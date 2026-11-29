@@ -75,18 +75,17 @@ extern "C" u32 equivalent(usize first,usize second,address nodes,address context
  requires nonzero(reset);
 
 // The borrow of the original topology covers every borrowed leaf value.
-enum RequiredState:u32 { Pending=0; Impossible=1; Ready=2; };
 struct RequiredValue { address payload; u32 owned; };
-struct RequiredSlot { usize users; usize remaining; RequiredState state; RequiredState additions; RequiredValue value; };
-struct RequiredGraph { ConditionNodes nodes; address slots; usize root; };
 struct RequiredInput {
  address environment;
  address roots;
  EqualityMembers members;
 };
 extern "C" void missing_call_bounds(address source,address candidates,address missing) on cpu;
-extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pending) on cpu;
-extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu;
+extern "C" address required_create(ConditionNodes nodes) on cpu;
+extern "C" void required_drop(address query) on cpu;
+extern "C" void required_prepare(address query,usize root) on cpu;
+extern "C" RequiredValue required_evaluate(address query,RequiredInput input) on cpu;
 
 extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu;
 

@@ -4,7 +4,7 @@ use super::equality::MemberStorage;
 use super::facts;
 use super::{
     CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
-    TraversalStack, internal_conflicts, map_domain, output_identity,
+    internal_conflicts, map_domain, output_identity,
 };
 use std::{
     ffi::c_void,
@@ -707,34 +707,14 @@ fn host(unsigned32: &super::Scalar) -> Host {
 }
 
 // Native evaluation owns every present value until its last graph consumer.
-#[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct RequiredValue {
     payload: Borrowed,
     owned: u32,
 }
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct RequiredSlot {
-    users: usize,
-    remaining: usize,
-    state: u32,
-    additions: u32,
-    value: RequiredValue,
-}
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct RequiredGraph {
-    nodes: super::codec::conditions::ConditionNodes,
-    slots: Slot,
-    root: usize,
-}
 pub(super) struct RequiredQuery<'a> {
     _index: super::codec::conditions::CanonicalGraph<'a>,
-    topology: super::codec::conditions::ConditionNodes,
-    nodes: Vec<RequiredSlot>,
-    root: usize,
-    pending: TraversalStack,
+    query: Slot,
 }
 struct RequiredClosure<'a, 'graph> {
     query: &'a mut RequiredQuery<'graph>,
@@ -806,10 +786,14 @@ struct RequiredInput<'a> {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.condition_graph::required_create"]
+    fn create_required(nodes: super::codec::conditions::ConditionNodes) -> Slot;
+    #[link_name = "bootstrap.condition_graph::required_drop"]
+    fn drop_required(query: Slot);
     #[link_name = "bootstrap.condition_graph::required_prepare"]
-    fn prepare_required(graph: RequiredGraph, pending: &mut TraversalStack);
+    fn prepare_required(query: Slot, root: usize);
     #[link_name = "bootstrap.condition_graph::required_evaluate"]
-    fn evaluate_required(graph: RequiredGraph, pending: &mut TraversalStack, input: RequiredInput<'_>) -> RequiredValue;
+    fn evaluate_required(query: Slot, input: RequiredInput<'_>) -> RequiredValue;
 }
 
 impl<'a> RequiredQuery<'a> {
@@ -833,28 +817,17 @@ impl<'a> RequiredQuery<'a> {
     ) -> (Self, R) {
         let mut index = super::codec::conditions::node_ids(roots, true);
         let roots = root_indices(&index);
-        let topology = index.seal();
-        let nodes = vec![RequiredSlot::default(); index.len()];
-        (Self { _index: index, topology, nodes, root: 0, pending: TraversalStack::default() }, roots)
+        let query = unsafe { create_required(index.seal()) };
+        (Self { _index: index, query }, roots)
     }
 
     pub(super) fn select(&mut self, root: usize) {
-        self.root = root;
-        let graph = self.graph();
-        unsafe { prepare_required(graph, &mut self.pending); }
+        unsafe { prepare_required(self.query, root); }
     }
 
-    fn graph(&mut self) -> RequiredGraph {
-        RequiredGraph {
-            nodes: self.topology,
-            slots: self.nodes.as_mut_ptr().cast(),
-            root: self.root,
-        }
-    }
     pub(super) fn evaluate(&mut self, environment: &Facts, roots: &super::EqualityRoots,
         members: MemberStorage) -> Option<super::QueryFacts<'a>> {
-        let graph = self.graph();
-        let result = unsafe { evaluate_required(graph, &mut self.pending,
+        let result = unsafe { evaluate_required(self.query,
             RequiredInput { environment, roots, members }) };
         if result.payload.is_null() { return None; }
         if result.owned != 0 {
@@ -864,5 +837,11 @@ impl<'a> RequiredQuery<'a> {
             // Borrowed values always refer to original Clause facts retained by the index.
             Some(super::QueryFacts::Borrowed(unsafe { &*result.payload.cast::<Facts>() }))
         }
+    }
+}
+
+impl Drop for RequiredQuery<'_> {
+    fn drop(&mut self) {
+        unsafe { drop_required(self.query); }
     }
 }

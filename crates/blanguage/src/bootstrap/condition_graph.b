@@ -847,6 +847,23 @@ extern "C" void missing_call_bounds(address source,address candidates,address mi
     condition_graph_drop(owner);
 }
 
+enum RequiredState:u32 { Pending=0; Impossible=1; Ready=2; };
+struct RequiredSlot { usize users; usize remaining; RequiredState state; RequiredState additions; RequiredValue value; };
+struct RequiredGraph { ConditionNodes nodes; address slots; };
+struct RequiredQuery { RequiredGraph graph; TraversalStack pending; usize root; };
+
+extern "C" address required_create(ConditionNodes nodes) on cpu {
+ address query=query_storage(size_of<RequiredQuery>()+nodes.count*size_of<RequiredSlot>());
+ address slots=stack_slot(query,1u64,size_of<RequiredQuery>());
+ unsafe_position<RequiredQuery>(query).graph=RequiredGraph(nodes,slots);
+ return query;
+}
+
+extern "C" void required_drop(address query) on cpu {
+ traversal_stack_drop(unsafe_position<RequiredQuery>(query).pending);
+ HeapFree(GetProcessHeap(),0,query);
+}
+
 address required_slot(RequiredGraph graph,usize index) on compute {
  return unsafe_address(address_bits(graph.slots)+u64(index)*size_of<RequiredSlot>());
 }
@@ -865,7 +882,7 @@ void required_add_user(RequiredGraph graph,inout TraversalStack pending,usize id
  unsafe_position<RequiredSlot>(slot).users=users+1u64;
 }
 
-extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pending) on cpu {
+void required_select(RequiredGraph graph,inout TraversalStack pending,usize root) on cpu {
  // The prefix is the previous root's reachable nodes. The solver has consumed their values.
  usize at=0u64;
  while(at<pending.length){
@@ -874,7 +891,7 @@ extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pendin
   at+=1u64;
  }
  pending.length=0u64;
- required_add_user(graph,pending,graph.root);
+ required_add_user(graph,pending,root);
  at=0u64;
  while(at<pending.length){
   usize id=word_at(Span(pending.records,pending.length),at);
@@ -886,6 +903,13 @@ extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pendin
   at+=1u64;
  }
 }
+
+extern "C" void required_prepare(address query,usize root) on cpu {
+ let graph=unsafe_position<RequiredQuery>(query).graph;
+ unsafe_position<RequiredQuery>(query).root=root;
+ required_select(graph,unsafe_position<RequiredQuery>(query).pending,root);
+}
+
 RequiredValue required_empty() on cpu { return RequiredValue(address(), 0); }
 
 address required_facts(RequiredValue value) on cpu {
@@ -1073,7 +1097,7 @@ address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredI
  return shared;
 }
 
-extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu {
+RequiredValue required_run(RequiredGraph graph,inout TraversalStack pending,usize index,RequiredInput input) on cpu {
  // Evaluation uses the suffix and leaves the reachable prefix for the next environment.
  usize prepared=pending.length;
  usize at=0u64;
@@ -1086,14 +1110,20 @@ extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalSt
   at+=1u64;
  }
  address shared=address();
- stack_push(pending,graph.root);
+ stack_push(pending,index);
  while(pending.length>prepared){
   shared=required_step(graph,pending,input,shared);
  }
- let root=required_slot(graph,graph.root);
+ let root=required_slot(graph,index);
  let result=take_required(root,required_consume(root));
  if(shared!=address()){clause_release(shared);}
  return result;
+}
+
+extern "C" RequiredValue required_evaluate(address query,RequiredInput input) on cpu {
+ let graph=unsafe_position<RequiredQuery>(query).graph;
+ let root=unsafe_position<RequiredQuery>(query).root;
+ return required_run(graph,unsafe_position<RequiredQuery>(query).pending,root,input);
 }
 
 FactView fact_equal(FactView value,i32 order) on cpu {
