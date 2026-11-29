@@ -3,7 +3,8 @@ import codec.scalar_ranges;
 import bootstrap.scalar_fold;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
-import bootstrap.output_bindings;
+
+struct CommonFactInputs { address environment; array<address,2> sides; array<address,2> roots; };
 
 address physical_key(address key) on cpu {
     return unsafe_address(address_bits(key));
@@ -259,7 +260,7 @@ void common_limits(CommonFactInputs input,address output) on cpu {
     }
 }
 
-extern "C" void common_facts(CommonFactInputs input,address output) on cpu {
+void common_facts(CommonFactInputs input,address output) on cpu {
     address left=input.sides[0];
     address right=input.sides[1];
     array<FactCursor,2> cursors=array<FactCursor,2>(fact_tree_cursor(left),fact_tree_cursor(right));
@@ -267,4 +268,79 @@ extern "C" void common_facts(CommonFactInputs input,address output) on cpu {
     common_equalities(input,output);
     common_known_bits(input,output);
     common_limits(input,output);
+}
+
+void append_common_facts(address output,address incoming) on cpu {
+    FactCursor cursor = fact_tree_cursor(incoming);
+    while (true) {
+        let key = fact_tree_next(incoming, address_of(cursor), 0);
+        if (key == address()) { break; }
+        fact_tree_insert(output, key);
+    }
+}
+
+address extend_common_side(CommonSide side,address projection) on cpu {
+    if (unsafe_position<OrderedTree>(projection).count == 0u64) { return side.facts; }
+    if (side.writable != 0) {
+        append_common_facts(side.facts, projection);
+        return side.facts;
+    }
+    OrderedTree added = unsafe_position<OrderedTree>(projection);
+    unsafe_position<OrderedTree>(projection) = OrderedTree(address(), 0u64, 0u64, 0u64);
+    fact_tree_copy(side.facts, projection);
+    append_common_facts(projection, address_of(added));
+    fact_tree_clear(address_of(added));
+    return projection;
+}
+
+struct PreparedCommonSide { address facts; address roots; };
+
+PreparedCommonSide prepare_common_side(DisjunctionInput input,CommonSide side,address new_roots,address projection) on cpu {
+    let changed = additional_equality_roots(input.environment, input.roots, side.facts, new_roots) != 0;
+    let roots = changed ? new_roots : input.roots;
+    let members = changed ? build_equality_members(roots) : input.members;
+    let previous = changed ? input.roots : address();
+    project_alias_facts(input.environment, side.facts, roots, members, previous, projection);
+    if (changed) { release_equality_members(members.records); }
+    return PreparedCommonSide(extend_common_side(side, projection), roots);
+}
+
+CommonResult fold_prepared_sides(DisjunctionInput input,PreparedCommonSide left,PreparedCommonSide right,address output) on cpu {
+    let sides = array<address,2>(left.facts, right.facts);
+    if (left.roots != input.roots || right.roots != input.roots || (input.cached == address() && input.new_cache == address())) {
+        common_facts(CommonFactInputs(input.environment, sides, array<address,2>(left.roots, right.roots)), output);
+        return CommonResult(CommonResultKind::Owned, 0);
+    }
+
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let empty_tree = physical_key(address_of(empty));
+    let created = input.cached == address();
+    let shared = created ? input.new_cache : input.cached;
+    if (created) {
+        common_facts(CommonFactInputs(input.environment, array<address,2>(empty_tree, empty_tree),
+            array<address,2>(input.roots, input.roots)), shared);
+    }
+    common_facts(CommonFactInputs(input.environment, sides, array<address,2>(empty_tree, empty_tree)), output);
+    if (unsafe_position<OrderedTree>(output).count == 0u64) { return CommonResult(CommonResultKind::Shared, u32(created)); }
+    append_common_facts(output, shared);
+    return CommonResult(CommonResultKind::Owned, u32(created));
+}
+
+extern "C" CommonResult fold_disjunction(DisjunctionInput input,address output) on cpu {
+    if (unsafe_position<OrderedTree>(input.environment).count == 0u64) {
+        if (unsafe_position<OrderedTree>(input.left.facts).count == 0u64) { return CommonResult(CommonResultKind::Left, 0); }
+        if (unsafe_position<OrderedTree>(input.right.facts).count == 0u64) { return CommonResult(CommonResultKind::Right, 0); }
+    }
+    OrderedTree left_roots = OrderedTree(address(), 0u64, 0u64, 0u64);
+    OrderedTree right_roots = OrderedTree(address(), 0u64, 0u64, 0u64);
+    OrderedTree left_projection = OrderedTree(address(), 0u64, 0u64, 0u64);
+    OrderedTree right_projection = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let left = prepare_common_side(input, input.left, address_of(left_roots), address_of(left_projection));
+    let right = prepare_common_side(input, input.right, address_of(right_roots), address_of(right_projection));
+    let result = fold_prepared_sides(input, left, right, output);
+    fact_tree_clear(address_of(left_projection));
+    fact_tree_clear(address_of(right_projection));
+    fact_tree_clear(address_of(left_roots));
+    fact_tree_clear(address_of(right_roots));
+    return result;
 }

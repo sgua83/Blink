@@ -2,7 +2,6 @@
 //! facts and passes borrowed or owned results to the query.
 use super::{Facts, OutputBindingEntries, OutputBindings, QueryFacts, ValueIdentity};
 use std::{
-    borrow::Cow,
     ffi::c_void,
     ptr,
 };
@@ -31,8 +30,6 @@ unsafe extern "C" {
     fn extend_roots(roots: &mut Roots, facts: &Facts) -> u32;
     #[link_name = "bootstrap.output_bindings::close_computed_facts"]
     fn close_computed(roots: &mut Roots, environment: &Facts, additions: *const Facts);
-    #[link_name = "bootstrap.output_bindings::additional_equality_roots"]
-    fn extend_additional(environment: &Facts, original: &Roots, additions: &Facts, output: &mut Roots) -> u32;
 }
 
 pub(super) fn extend(roots: &mut Roots, facts: &Facts) -> bool {
@@ -50,18 +47,9 @@ pub(super) fn roots(facts: &Facts) -> Roots {
     roots
 }
 
-pub(super) fn additional<'a>(environment: &Facts, original: &'a Roots, additions: &Facts) -> Cow<'a, Roots> {
-    let mut result = Roots::new();
-    if unsafe { extend_additional(environment, original, additions, &mut result) } != 0 {
-        Cow::Owned(result)
-    } else {
-        Cow::Borrowed(original)
-    }
-}
-
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct MemberStorage {
+pub(super) struct MemberStorage {
     records: Slot,
     count: usize,
 }
@@ -87,6 +75,8 @@ impl<'a> Members<'a> {
     }
 
     pub(super) fn roots(&self) -> &'a Roots { self.roots }
+
+    pub(super) fn storage(&self) -> MemberStorage { self.storage }
 }
 
 impl Drop for Members<'_> {

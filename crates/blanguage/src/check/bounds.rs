@@ -1447,9 +1447,6 @@ impl Fact {
     }
 }
 fn equality_roots(facts: &Facts) -> EqualityRoots { equality::roots(facts) }
-fn additional_equality_roots<'a>(environment: &Facts, environment_roots: &'a EqualityRoots, additions: &Facts) -> Cow<'a, EqualityRoots> {
-    equality::additional(environment, environment_roots, additions)
-}
 impl Proof {
     fn extend_equalities(&mut self, roots: &EqualityRoots) {
         for origins in &mut self.origins {
