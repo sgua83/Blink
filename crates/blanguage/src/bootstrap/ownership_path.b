@@ -650,6 +650,24 @@ extern "C" void refine_loop_origins(address context,LoopRefineOriginsHost host) 
     }
 }
 
+extern "C" RequirementAdmission admit_residency_requirement(address path, u32 target, address cursor,
+    RequirementAdmissionHost host) on cpu requires nonzero(host.possible) requires nonzero(host.next_group)
+    requires nonzero(host.next_condition) requires nonzero(host.overlaps) {
+    if (host.possible(path) == 0) { return RequirementAdmission::Inactive; }
+    RequirementGroup group = host.next_group(cursor);
+    while (group.present != 0) {
+        if (group.target != target) {
+            address condition = host.next_condition(cursor);
+            while (condition != address()) {
+                if (host.overlaps(path, condition) != 0) { return RequirementAdmission::Conflict; }
+                condition = host.next_condition(cursor);
+            }
+        }
+        group = host.next_group(cursor);
+    }
+    return RequirementAdmission::Accept;
+}
+
 extern "C" u32 check_residency_query_guards(address context,address cursor,ResidencyGuard first,ResidencyQueryGuardsHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.check) {
     ResidencyGuard guard=first;

@@ -277,6 +277,18 @@ extern "C" u32 bind_residency_origins(ResidencyBinding visit,address iterator,u6
     requires nonzero(host.next) requires nonzero(host.bound) requires nonzero(host.unknown)
     requires nonzero(host.input) requires nonzero(host.output) requires nonzero(host.concrete);
 
+enum RequirementAdmission:u32 { Inactive=0; Accept=1; Conflict=2; };
+struct RequirementGroup { u32 present; u32 target; };
+struct RequirementAdmissionHost {
+    cfn<u32,address> possible;
+    cfn<RequirementGroup,address> next_group;
+    cfn<address,address> next_condition;
+    cfn<u32,address,address> overlaps;
+};
+extern "C" RequirementAdmission admit_residency_requirement(address path, u32 target, address cursor,
+    RequirementAdmissionHost host) on cpu requires nonzero(host.possible) requires nonzero(host.next_group)
+    requires nonzero(host.next_condition) requires nonzero(host.overlaps);
+
 struct LoopRefineNode { address condition; address yes; address no; address origins; };
 struct LoopRefineHost {
     cfn<LoopRefineNode,address> inspect;

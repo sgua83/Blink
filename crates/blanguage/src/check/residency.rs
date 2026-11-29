@@ -674,23 +674,75 @@ fn known(value: &Residency, target: Target, path: &bounds::Clause) -> bool {
     let visit = ResidencyVisit::new(value, target, path, ResidencyCheckMode::Known);
     unsafe { visit.run(ptr::null_mut()) }.accepted != 0
 }
-fn insert(required: &mut Requirements, input: Input, target: Target, when: bounds::Condition) -> bool {
-    if !when.active() {
-        return true;
-    }
-    let targets = required.entry(input).or_default();
-    if targets.iter().any(|(place, guards)| {
-        if *place == target {
-            return false;
+#[allow(dead_code)] // Returned by the B requirement owner.
+#[repr(u32)]
+enum RequirementAdmission { Inactive, Accept, Conflict }
+
+#[repr(C)]
+struct RequirementGroup { present: u32, target: Target }
+
+#[repr(C)]
+struct RequirementAdmissionHost {
+    possible: unsafe extern "C" fn(Borrowed) -> u32,
+    next_group: unsafe extern "C" fn(Context) -> RequirementGroup,
+    next_condition: unsafe extern "C" fn(Context) -> Borrowed,
+    overlaps: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+}
+
+struct RequirementCursor<'a> {
+    targets: Option<std::collections::btree_map::Iter<'a, Target, BTreeSet<bounds::Condition>>>,
+    conditions: Option<std::collections::btree_set::Iter<'a, bounds::Condition>>,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_path::admit_residency_requirement"]
+    fn admit_requirement(path: Borrowed, target: Target, cursor: Context,
+        host: RequirementAdmissionHost) -> RequirementAdmission;
+}
+
+unsafe extern "C" fn next_requirement_group(context: Context) -> RequirementGroup {
+    let cursor = unsafe { &mut *context.cast::<RequirementCursor<'_>>() };
+    let next = cursor.targets.as_mut().and_then(Iterator::next);
+    cursor.conditions = next.map(|(_, conditions)| conditions.iter());
+    next.map_or(RequirementGroup { present: 0, target: Target::Cpu }, |(&target, _)| {
+        RequirementGroup { present: 1, target }
+    })
+}
+
+unsafe extern "C" fn next_requirement_condition(context: Context) -> Borrowed {
+    let cursor = unsafe { &mut *context.cast::<RequirementCursor<'_>>() };
+    cursor.conditions.as_mut().and_then(Iterator::next)
+        .map_or(ptr::null(), |condition| ptr::from_ref(condition).cast())
+}
+
+unsafe extern "C" fn requirement_overlap(path: Borrowed, condition: Borrowed) -> u32 {
+    let path = unsafe { &*path.cast::<bounds::Clause>() };
+    let condition = unsafe { &*condition.cast::<bounds::Condition>() };
+    u32::from(condition.assume(path, true).overlaps(&bounds::Clause::default()))
+}
+
+fn insert(required: &mut Requirements, input: &Input, target: Target, path: Cow<'_, bounds::Clause>) -> bool {
+    let existing = required.get_mut(input);
+    let admission = {
+        let mut cursor = RequirementCursor { targets: existing.as_deref().map(BTreeMap::iter), conditions: None };
+        let host = RequirementAdmissionHost {
+            possible: compare_possible, next_group: next_requirement_group,
+            next_condition: next_requirement_condition, overlaps: requirement_overlap,
+        };
+        unsafe { admit_requirement(ptr::from_ref(path.as_ref()).cast(), target, ptr::from_mut(&mut cursor).cast(), host) }
+    };
+    match admission {
+        RequirementAdmission::Inactive => true,
+        RequirementAdmission::Conflict => false,
+        RequirementAdmission::Accept => {
+            let targets = match existing {
+                Some(targets) => targets,
+                None => required.entry(input.clone()).or_default(),
+            };
+            targets.entry(target).or_default().insert(bounds::Condition::guard(path.into_owned()));
+            true
         }
-        let base = bounds::Clause::default();
-        let path = when.assume(&base, true);
-        guards.iter().any(|guard| guard.assume(&path, true).overlaps(&base))
-    }) {
-        return false;
     }
-    targets.entry(target).or_default().insert(when);
-    true
 }
 
 fn consume(required: &mut Requirements, value: &Residency, target: Target, path: &bounds::Clause) -> bool {
@@ -712,7 +764,8 @@ fn canonical(
         let input = input.at_call(&bindings);
         for (&target, guards) in targets {
             for guard in guards {
-                if !insert(&mut result, input.clone(), target, guard.guard_at_call(&bindings)) {
+                let projected = guard.projected_case(true, &bindings);
+                if !insert(&mut result, &input, target, Cow::Owned(projected)) {
                     return source.fail(span, "B266", "输入资源在同一接口条件下同时要求CPU和GPU存储");
                 }
             }
@@ -1551,7 +1604,7 @@ unsafe extern "C" fn visit_insert_requirement(context: Context, input: Borrowed,
     let input = unsafe { &*input.cast::<Input>() };
     let target = match target { 0 => Target::Cpu, 1 => Target::Gpu, _ => Target::Compute };
     let path = unsafe { &*path.cast::<bounds::Clause>() };
-    u32::from(insert(required, input.clone(), target, bounds::Condition::guard(path.clone())))
+    u32::from(insert(required, input, target, Cow::Borrowed(path)))
 }
 
 unsafe extern "C" fn visit_residency_origins(context: Context, visit: ResidencyVisit, origins: Borrowed) -> ResidencyVisitResult {
