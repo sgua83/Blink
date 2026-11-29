@@ -1,4 +1,5 @@
 module bootstrap.call_execution;
+import bootstrap.proof_facts;
 extern "C" Phase invoke_start() on cpu {return Phase(0);}
 extern "C" InvokeNeed invoke_step(inout Phase cursor,InvokeFacts facts) on cpu {
  if(cursor.phase==1){return facts.kernel==0 ? InvokeNeed::Native : InvokeNeed::Domain;}
@@ -309,9 +310,32 @@ extern "C" DomainWriteStep domain_write_step(DomainExecutionCursor state,DomainW
  return DomainWriteStep(cursor,DomainWriteNeed::Complete);
 }
 
+bool reference_sources(address borrow, ContractReferenceHost host) on cpu
+    requires nonzero(host.borrow) requires nonzero(host.source) requires nonzero(host.word) {
+    let input = host.borrow(borrow);
+    if (input.has_input != 0 || input.has_call != 0) { return false; }
+    FactCursor cursor = ordered_tree_cursor(input.tree, input.stride);
+    while (true) {
+        let edge = ordered_tree_step(input.tree, input.stride, address_of(cursor), 0);
+        if (edge == address()) { return true; }
+        let source = host.source(edge);
+        if (source.kind == ContractReferenceKind::ParameterStorage) { continue; }
+        if (source.kind == ContractReferenceKind::Other || source.words != source.parts) { return false; }
+        usize index = 0u64;
+        while (index < source.words) {
+            let word = host.word(source.position, index);
+            if (u64(word.offset) + u64(word.width) > u64(source.base_size)) { return false; }
+            index += 1u64;
+        }
+        if (source.kind == ContractReferenceKind::DerivedPosition && !reference_sources(source.parent, host)) {
+            return false;
+        }
+    }
+}
+
 extern "C" bool classify_contract_access(address context, ContractQuery query,
-    cfn<ContractEffect,address> next, cfn<bool,address> reference) on cpu
-    requires nonzero(next) requires nonzero(reference) {
+    cfn<ContractEffect,address> next, ContractReferenceHost reference) on cpu
+    requires nonzero(next) requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word) {
     let only_references = query == ContractQuery::ReferenceWrites;
     while (true) {
         let effect = next(context);
@@ -320,11 +344,11 @@ extern "C" bool classify_contract_access(address context, ContractQuery query,
         if (effect.kind == ContractEffectKind::Resource && only_references) { return false; }
         if (effect.kind == ContractEffectKind::Memory || effect.kind == ContractEffectKind::Dataset) {
             let writes = effect.access == CallAccess::Write || effect.access == CallAccess::InOut || effect.access == CallAccess::Atomic;
-            if (writes && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference(effect.borrow))) {
+            if (writes && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference_sources(effect.borrow, reference))) {
                 return false;
             }
         }
-        if (effect.kind == ContractEffectKind::WrittenPosition && (!only_references || !reference(effect.borrow))) {
+        if (effect.kind == ContractEffectKind::WrittenPosition && (!only_references || !reference_sources(effect.borrow, reference))) {
             return false;
         }
     }

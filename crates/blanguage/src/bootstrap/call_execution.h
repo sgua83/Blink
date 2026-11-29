@@ -65,6 +65,27 @@ extern "C" DomainWriteStep domain_write_step(DomainExecutionCursor state,DomainW
 enum ContractQuery:u32 { ReadOnly=0; ReferenceWrites=1; };
 enum ContractEffectKind:u32 { End=0; Neutral=1; Ownership=2; Resource=3; Memory=4; Dataset=5; WrittenPosition=6; };
 struct ContractEffect { ContractEffectKind kind; CallAccess access; address borrow; };
+struct ContractReferenceBorrow {
+    address tree;
+    usize stride;
+    u32 has_input;
+    u32 has_call;
+};
+enum ContractReferenceKind:u32 { Other=0; ParameterStorage=1; ParameterPosition=2; DerivedPosition=3; };
+struct ContractReferenceSource {
+    ContractReferenceKind kind;
+    u32 base_size;
+    usize words;
+    usize parts;
+    address position;
+    address parent;
+};
+struct ContractReferenceWord { u32 offset; u32 width; };
+struct ContractReferenceHost {
+    cfn<ContractReferenceBorrow,address> borrow;
+    cfn<ContractReferenceSource,address> source;
+    cfn<ContractReferenceWord,address,usize> word;
+};
 extern "C" bool classify_contract_access(address context, ContractQuery query,
-    cfn<ContractEffect,address> next, cfn<bool,address> reference) on cpu
-    requires nonzero(next) requires nonzero(reference);
+    cfn<ContractEffect,address> next, ContractReferenceHost reference) on cpu
+    requires nonzero(next) requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word);

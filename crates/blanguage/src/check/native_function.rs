@@ -74,23 +74,82 @@ unsafe extern "C" fn next_contract_effect(context: *mut c_void) -> ContractEffec
     ContractEffect { kind, access, borrow }
 }
 
-unsafe extern "C" fn reference_sources(borrow: *const view::Borrow) -> bool {
-    fn references(borrow: &view::Borrow) -> bool {
-        borrow.inputs.is_empty() && borrow.calls.is_empty() && borrow.sources.iter().all(|source| match source {
-            view::Source::Parameter(ValueIdentity::ParameterStorage(_), _) => true,
-            view::Source::Position(origin) => origin.words.len() == origin.layout.parts.len()
-                && origin.words.iter().zip(origin.layout.parts.iter()).all(|(word, (scalar, _))| {
-                    u64::from(*word) + u64::from(scalar.size()) <= u64::from(origin.base.size)
-                })
-                && match &origin.root {
-                    address::Root::Parameter(_) => true,
-                    address::Root::Derived(borrow) => references(borrow),
-                    _ => false,
-                },
-            _ => false,
-        })
+#[repr(C)]
+struct ContractReferenceBorrow {
+    tree: *const c_void,
+    stride: usize,
+    has_input: u32,
+    has_call: u32,
+}
+
+#[repr(u32)]
+#[derive(Default)]
+enum ContractReferenceKind {
+    #[default]
+    Other,
+    ParameterStorage,
+    ParameterPosition,
+    DerivedPosition,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ContractReferenceSource {
+    kind: ContractReferenceKind,
+    base_size: u32,
+    words: usize,
+    parts: usize,
+    position: *const address::Origin,
+    parent: *const view::Borrow,
+}
+
+#[repr(C)]
+struct ContractReferenceWord {
+    offset: u32,
+    width: u32,
+}
+
+#[repr(C)]
+struct ContractReferenceHost {
+    borrow: unsafe extern "C" fn(*const view::Borrow) -> ContractReferenceBorrow,
+    source: unsafe extern "C" fn(*const view::Source) -> ContractReferenceSource,
+    word: unsafe extern "C" fn(*const address::Origin, usize) -> ContractReferenceWord,
+}
+
+unsafe extern "C" fn contract_reference_borrow(borrow: *const view::Borrow) -> ContractReferenceBorrow {
+    let borrow = unsafe { &*borrow };
+    let (tree, stride) = view::BorrowEdgeGroup::from(&borrow.sources).traversal();
+    ContractReferenceBorrow {
+        tree, stride,
+        has_input: u32::from(!borrow.inputs.is_empty()),
+        has_call: u32::from(!borrow.calls.is_empty()),
     }
-    references(unsafe { &*borrow })
+}
+
+unsafe extern "C" fn contract_reference_source(source: *const view::Source) -> ContractReferenceSource {
+    use self::ContractReferenceKind as Kind;
+    let source = unsafe { &*source };
+    match source {
+        view::Source::Parameter(ValueIdentity::ParameterStorage(_), _) =>
+            ContractReferenceSource { kind: Kind::ParameterStorage, ..ContractReferenceSource::default() },
+        view::Source::Position(origin) => {
+            let (kind, parent) = match &origin.root {
+                address::Root::Parameter(_) => (Kind::ParameterPosition, std::ptr::null()),
+                address::Root::Derived(parent) => (Kind::DerivedPosition, std::ptr::from_ref(parent)),
+                _ => (Kind::Other, std::ptr::null()),
+            };
+            ContractReferenceSource {
+                kind, base_size: origin.base.size, words: origin.words.len(), parts: origin.layout.parts.len(),
+                position: std::ptr::from_ref(origin.as_ref()), parent,
+            }
+        }
+        _ => ContractReferenceSource::default(),
+    }
+}
+
+unsafe extern "C" fn contract_reference_word(position: *const address::Origin, index: usize) -> ContractReferenceWord {
+    let position = unsafe { &*position };
+    ContractReferenceWord { offset: position.words[index], width: position.layout.parts[index].0.size() }
 }
 
 unsafe extern "C" {
@@ -99,15 +158,18 @@ unsafe extern "C" {
         context: *mut c_void,
         query: ContractQuery,
         next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
-        reference: unsafe extern "C" fn(*const view::Borrow) -> bool,
+        reference: ContractReferenceHost,
     ) -> bool;
 }
 
 fn contract_access(access: Option<&BTreeSet<view_contracts::Access>>, query: ContractQuery) -> bool {
     access.is_some_and(|access| {
         let mut items = access.iter();
+        let reference = ContractReferenceHost {
+            borrow: contract_reference_borrow, source: contract_reference_source, word: contract_reference_word,
+        };
         unsafe {
-            classify_contract_access(std::ptr::from_mut(&mut items).cast(), query, next_contract_effect, reference_sources)
+            classify_contract_access(std::ptr::from_mut(&mut items).cast(), query, next_contract_effect, reference)
         }
     })
 }

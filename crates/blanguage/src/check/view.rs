@@ -509,6 +509,10 @@ impl<K: Ord> From<&Edges<K>> for BorrowEdgeGroup {
 }
 
 impl BorrowEdgeGroup {
+    pub(super) fn traversal(&self) -> (*const std::ffi::c_void, usize) {
+        (self.tree.cast(), self.stride)
+    }
+
     fn writable<K: Ord>(edges: &mut Edges<K>) -> Self {
         Self { tree: std::ptr::from_mut(&mut edges.0.tree), stride: EdgeTree::<K>::STRIDE,
             condition: std::mem::offset_of!(EdgePayload<K>, when) }
