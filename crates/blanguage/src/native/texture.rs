@@ -1,31 +1,13 @@
 //! CPU 采样降低为原生标量 IR；每次取样不调用宿主纹理函数。
 use super::*;
-use super::operands::{ScalarLocations, ScalarValueHost};
-use crate::ir::dataflow::View;
 use std::ffi::c_void;
 
-#[repr(C)]
-struct TextureAccessHost {
-    values: ScalarValueHost,
-    table: *const c_void,
-    offset: unsafe extern "C" fn(*const c_void, usize) -> u64,
-    stride: u32,
-}
-
-struct TextureTable<'a> {
-    buffers: usize,
-    textures: &'a [TextureBinding],
-}
-
-unsafe extern "C" fn descriptor_offset(context: *const c_void, binding: usize) -> u64 {
-    let table = unsafe { &*context.cast::<TextureTable<'_>>() };
-    let preceding: usize = table.textures[..binding].iter().map(|binding| binding.elements() as usize).sum();
-    (table.buffers + preceding) as u64 * u64::from(BUFFER_BYTES)
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.x64_instruction::emit_texture_access"]
-    fn emit_texture_access(instruction: View, host: TextureAccessHost, output: *mut u8) -> u64;
+pub(super) unsafe extern "C" fn descriptor_offset(context: *const c_void, binding: usize) -> u64 {
+    let emitter = context.cast::<Emitter<'_>>();
+    let textures = unsafe { (*emitter).textures };
+    let buffers = unsafe { (*emitter).buffer_count };
+    let preceding: usize = textures[..binding].iter().map(|binding| binding.elements() as usize).sum();
+    (buffers + preceding) as u64 * u64::from(BUFFER_BYTES)
 }
 
 #[allow(dead_code)]
@@ -218,22 +200,3 @@ pub(super) fn sample(
     output
 }
 
-impl Emitter<'_> {
-    pub(super) fn texture_access(&mut self, value: View) {
-        let locations = ScalarLocations {
-            allocation: &self.allocation, registers: self.registers, tiles: self.tiles,
-            frame: &self.frame, workgroup: self.workgroup,
-        };
-        let table = TextureTable { buffers: self.buffer_count, textures: self.textures };
-        let host = TextureAccessHost {
-            values: locations.host(), table: std::ptr::from_ref(&table).cast(),
-            offset: descriptor_offset, stride: BUFFER_BYTES,
-        };
-        let start = self.code.len();
-        self.code.reserve(248);
-        unsafe {
-            let length = emit_texture_access(value, host, self.code.as_mut_ptr().add(start));
-            self.code.set_len(start + length as usize);
-        }
-    }
-}

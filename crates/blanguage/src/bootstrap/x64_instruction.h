@@ -105,9 +105,6 @@ struct ControlHost {
 void patch_control_branches(address image, u64 target, u64 pending) on cpu;
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
-enum ScalarLeaf:u32 {
-    Call=0; Texture=1;
-};
 // The target identities are the original IR target-view tags.
 enum NativeReferenceKind:u32 { External=0; Defined=1; Indirect=2; Print=3; Math=4; };
 struct NativeReference {
@@ -453,18 +450,6 @@ struct ReductionRange {
 
 
 
-// The emitter owns the original descriptor table. B borrows the actual
-// lowered instruction, assigned locations and 248 writable bytes.
-struct TextureAccessHost {
-    ScalarValueHost values;
-    address table;
-    cfn<u64,address,usize> ensures memory(read) offset;
-    u32 stride;
-};
-extern "C" u64 emit_texture_access(View access, TextureAccessHost host, address output) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) requires nonzero(host.offset);
-
 enum TextureColor:u32 { Rgba8=1; Srgb=2; R8=3; Rg16=4; Rgb10A2=5; Rg11B10=6; R16=7; };
 enum SampleScalar:u32 { Word=0; Float=1; Bool=2; Index=3; };
 enum SampleOp:u32 {
@@ -716,11 +701,31 @@ extern "C" u64 emit_reference_address(Node reference, IndexedAddressHost host,
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
     requires nonzero(host.values.scalar) requires nonzero(local);
 
+struct AbiType {
+    u32 size;
+    u32 alignment;
+    bool value;
+    Span name;
+    Span components;
+};
+enum ResultLocation:u32 { None=0; Integer=1; Float=2; Indirect=3; };
+struct CallValueLoan { Span components; Span values; address emitter; };
+
+AbiType abi_type(Node source, Host ir) on cpu requires nonzero(ir.inspect);
+u32 abi_float_width(Span name) on cpu;
+bool abi_indirect(u32 size, u32 alignment) on cpu;
+bool abi_has_slot(AbiType value) on cpu;
+u64 abi_slot_home(u64 first_slot, u64 position) on cpu;
+ResultLocation abi_result_location(AbiType result, bool fallible) on cpu;
+MoveLocation abi_call_home(u64 offset) on cpu;
+u64 abi_call_value_at(u64 cursor, u32 home, CallValueLoan value, AbiMemoryMode mode,
+    cfn<AbiValueComponent,address,u64> component) on cpu requires nonzero(component);
+u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect);
+
 struct ScalarBodyHost {
     ControlHost control;
     cfn<ScalarCursor,address> mark;
     cfn<void,address,address,ScalarCursor> publish;
-    cfn<void,address,ScalarLeaf,View> emit;
     IndexedAddressHost addresses;
     cfn<MoveLocation,address,usize> ensures memory(read) local;
     cfn<NativeCodeBuffer,address,u64> reserve;
@@ -728,6 +733,8 @@ struct ScalarBodyHost {
     cfn<void,address,u64,u64,bool> literal;
     cfn<void,address,NativeReference> reference;
     TileBodyHost tile;
+    cfn<AbiValueComponent,address,u64> call_component;
+    cfn<u64,address,usize> ensures memory(read) texture_offset;
 };
 extern "C" u32 emit_scalar_body(address context, address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
@@ -735,7 +742,8 @@ extern "C" u32 emit_scalar_body(address context, address emitter, Span code, Con
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.literal) requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.mark) requires nonzero(host.publish) requires nonzero(host.emit)
+    requires nonzero(host.mark) requires nonzero(host.publish)
+    requires nonzero(host.call_component) requires nonzero(host.texture_offset)
     requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
     requires nonzero(host.control.commit);
 
@@ -762,7 +770,8 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.addresses.values.ir.inspect)
     requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
-    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish) requires nonzero(host.scalar.emit)
+    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
+    requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.literal) requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective)
     requires nonzero(host.scalar.control.emit) requires nonzero(host.scalar.control.load)
@@ -796,6 +805,7 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.literal) requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish) requires nonzero(scalar.emit)
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
+    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset)
     requires nonzero(scalar.control.emit) requires nonzero(scalar.control.load) requires nonzero(scalar.control.buffer)
     requires nonzero(scalar.control.commit);

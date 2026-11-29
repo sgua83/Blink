@@ -1,6 +1,5 @@
 //! Windows x64普通B与C ABI：实际机器参数先进入调用槽，再交给参数寄存器。
-use super::operands::{IndexedAddressHost, MoveLocation, ScalarLocations, value_local};
-use crate::ir::dataflow::{Node, Span};
+use crate::ir::dataflow::Span;
 use super::*;
 use crate::builtin_types::ScalarEncoding;
 use std::ffi::c_void;
@@ -8,36 +7,17 @@ use std::ffi::c_void;
 pub(super) struct CallValueLoan {
     components: Span,
     values: Span,
-    allocation: *const Allocation,
-    registers: *const c_void,
+    emitter: *const c_void,
 }
 
 impl CallValueLoan {
-    pub(super) fn new(fields: &[(Scalar, u32)], values: &[Reg], allocation: &Allocation, registers: &&[Scalar]) -> Self {
+    pub(super) fn new(fields: &[(Scalar, u32)], values: &[Reg], emitter: &Emitter<'_>) -> Self {
         Self {
             components: Span::slice(fields),
             values: Span::slice(values),
-            allocation: std::ptr::from_ref(allocation),
-            registers: std::ptr::from_ref(registers).cast(),
+            emitter: std::ptr::from_ref(emitter).cast(),
         }
     }
-}
-
-#[repr(C)]
-struct CallInput {
-    source: Node,
-    results: Span,
-    allocation: *const Allocation,
-    registers: *const c_void,
-}
-
-#[repr(C)]
-struct CallHost {
-    addresses: IndexedAddressHost,
-    local: unsafe extern "C" fn(*const c_void, usize) -> MoveLocation,
-    component: AbiComponent,
-    reserve: unsafe extern "C" fn(*mut c_void, usize) -> NativeCodeBuffer,
-    commit: unsafe extern "C" fn(*mut c_void, usize),
 }
 
 #[repr(u32)]
@@ -64,30 +44,20 @@ pub(super) struct AbiValueComponent {
 
 pub(super) type AbiComponent = unsafe extern "C" fn(*const c_void, u64) -> AbiValueComponent;
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.call_layout::emit_call"]
-    fn emit_call(context: *mut c_void, input: CallInput, host: CallHost) -> NativeReference;
-}
-
 pub(super) unsafe extern "C" fn abi_component(context: *const c_void, index: u64) -> AbiValueComponent {
     let loan = unsafe { &*context.cast::<CallValueLoan>() };
-    let allocation = unsafe { &*loan.allocation };
+    let emitter = loan.emitter.cast::<Emitter<'_>>();
+    // The B encoder lends its code buffer while this callback only reads allocation and types.
+    let allocation = unsafe { &(*emitter).allocation };
+    let registers = unsafe { (*emitter).registers };
     let reg = unsafe { loan.values.as_slice::<Reg>() }[index as usize];
     let (scalar, offset) = unsafe { loan.components.as_slice::<(Scalar, u32)>() }[index as usize];
     AbiValueComponent {
         location: allocation.location(PrivateSlot::Register(reg)).into(),
-        scalar: unsafe { *loan.registers.cast::<&[Scalar]>() }[reg].into(),
+        scalar: registers[reg].into(),
         field_scalar: scalar.into(),
         offset,
     }
-}
-
-unsafe extern "C" fn reserve_call(context: *mut c_void, capacity: usize) -> NativeCodeBuffer {
-    NativeCodeBuffer::reserve(unsafe { &mut *context.cast::<Vec<u8>>() }, capacity)
-}
-
-unsafe extern "C" fn commit_call(context: *mut c_void, end: usize) {
-    unsafe { (*context.cast::<Vec<u8>>()).set_len(end) };
 }
 
 fn native_name(name: Span) -> String {
@@ -119,23 +89,5 @@ impl Emitter<'_> {
         if invoke {
             self.calls.push(Some(offset));
         }
-    }
-    pub(super) fn native_call(&mut self, call: &Call) {
-        let locations = ScalarLocations {
-            allocation: &self.allocation, registers: self.registers, tiles: self.tiles,
-            frame: &self.frame, workgroup: self.workgroup,
-        };
-        let host = CallHost {
-            addresses: locations.indexed_host(), local: value_local,
-            component: abi_component, reserve: reserve_call, commit: commit_call,
-        };
-        let input = CallInput {
-            source: Node::call(call),
-            results: Span::slice(&call.values),
-            allocation: &self.allocation,
-            registers: std::ptr::from_ref(&self.registers).cast(),
-        };
-        let reference = unsafe { emit_call(std::ptr::from_mut(&mut self.code).cast(), input, host) };
-        self.record_reference(reference);
     }
 }

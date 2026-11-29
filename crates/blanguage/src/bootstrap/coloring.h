@@ -2,7 +2,6 @@ module bootstrap.coloring;
 import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion;
 import bootstrap.scalar_fold;
-import bootstrap.call_layout;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
 

@@ -123,7 +123,7 @@ unsafe extern "C" fn function_loan(context: *const c_void, index: usize, first: 
         CallParameterKind::Reference { .. } => &REFERENCE_FIELDS,
     };
     let e = &*state.emitter;
-    CallValueLoan::new(fields, &state.inputs[first..first + count], &e.allocation, &e.registers)
+    CallValueLoan::new(fields, &state.inputs[first..first + count], e)
 }
 
 unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange) {
@@ -176,7 +176,7 @@ unsafe extern "C" fn reserve_code(context: *mut c_void, count: usize) -> NativeC
 unsafe extern "C" fn result_value(context: *const c_void) -> CallValueLoan {
     let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
     let e = &*state.emitter;
-    CallValueLoan::new(state.fields, state.outputs, &e.allocation, &e.registers)
+    CallValueLoan::new(state.fields, state.outputs, e)
 }
 
 unsafe extern "C" fn commit_code(context: *mut c_void, end: usize) {

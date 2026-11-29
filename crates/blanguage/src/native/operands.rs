@@ -113,40 +113,6 @@ pub(super) struct ScalarValueHost {
     pub(super) scalar: unsafe extern "C" fn(*const std::ffi::c_void, Reg) -> ScalarEncoding,
 }
 
-pub(super) struct ScalarLocations<'a> {
-    pub(super) allocation: &'a Allocation,
-    pub(super) registers: &'a [Scalar],
-    pub(super) tiles: &'a [Tile],
-    pub(super) frame: &'a Frame,
-    pub(super) workgroup: u32,
-}
-
-impl<'a> ScalarLocations<'a> {
-    fn from_emitter(emitter: &'a Emitter<'_>) -> Self {
-        Self { allocation: &emitter.allocation, registers: emitter.registers, tiles: emitter.tiles,
-            frame: &emitter.frame, workgroup: emitter.workgroup }
-    }
-
-    pub(super) fn indexed_host(&self) -> IndexedAddressHost {
-        IndexedAddressHost::new(self.host(), TileSlots::new(self.tiles, self.frame), self.workgroup)
-    }
-
-    pub(super) fn host(&self) -> ScalarValueHost {
-        ScalarValueHost {
-            ir: HOST, context: std::ptr::from_ref(self).cast(),
-            location: value_location, scalar: value_scalar,
-        }
-    }
-
-    fn location(&self, slot: PrivateSlot) -> MoveLocation {
-        self.allocation.location(slot).into()
-    }
-
-    fn scalar(&self, reg: Reg) -> ScalarEncoding {
-        self.registers[reg].into()
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct TileSlots {
@@ -176,18 +142,6 @@ impl IndexedAddressHost {
     }
 }
 
-pub(super) unsafe extern "C" fn value_local(context: *const std::ffi::c_void, local: usize) -> MoveLocation {
-    unsafe { &*context.cast::<ScalarLocations<'_>>() }.location(PrivateSlot::Local(local))
-}
-
-unsafe extern "C" fn value_location(context: *const std::ffi::c_void, reg: Reg) -> MoveLocation {
-    unsafe { &*context.cast::<ScalarLocations<'_>>() }.location(PrivateSlot::Register(reg))
-}
-
-unsafe extern "C" fn value_scalar(context: *const std::ffi::c_void, reg: Reg) -> ScalarEncoding {
-    unsafe { &*context.cast::<ScalarLocations<'_>>() }.scalar(reg)
-}
-
 pub(super) fn scalar_body_addresses(context: *const std::ffi::c_void, workgroup: u32, tiles: TileSlots) -> IndexedAddressHost {
     IndexedAddressHost::new(
         ScalarValueHost { ir: HOST, context, location: body_value_location, scalar: body_value_scalar },
@@ -197,15 +151,18 @@ pub(super) fn scalar_body_addresses(context: *const std::ffi::c_void, workgroup:
 }
 
 pub(super) unsafe extern "C" fn scalar_body_local(context: *const std::ffi::c_void, local: usize) -> MoveLocation {
-    ScalarLocations::from_emitter(unsafe { &*context.cast::<Emitter<'_>>() }).location(PrivateSlot::Local(local))
+    let allocation = unsafe { &(*context.cast::<Emitter<'_>>()).allocation };
+    allocation.location(PrivateSlot::Local(local)).into()
 }
 
 pub(super) unsafe extern "C" fn body_value_location(context: *const std::ffi::c_void, reg: Reg) -> MoveLocation {
-    ScalarLocations::from_emitter(unsafe { &*context.cast::<Emitter<'_>>() }).location(PrivateSlot::Register(reg))
+    let allocation = unsafe { &(*context.cast::<Emitter<'_>>()).allocation };
+    allocation.location(PrivateSlot::Register(reg)).into()
 }
 
 pub(super) unsafe extern "C" fn body_value_scalar(context: *const std::ffi::c_void, reg: Reg) -> ScalarEncoding {
-    ScalarLocations::from_emitter(unsafe { &*context.cast::<Emitter<'_>>() }).scalar(reg)
+    let registers = unsafe { (*context.cast::<Emitter<'_>>()).registers };
+    registers[reg].into()
 }
 
 unsafe extern "C" {

@@ -3,10 +3,6 @@ import bootstrap.x64_instruction;
 import bootstrap.ir_dataflow;
 import bootstrap.frame_layout;
 
-// The original Call view lends its arguments and result; its target is a separate IR node.
-u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect);
-
-struct CallValueLoan { Span components; Span values; address allocation; address registers; };
 // The register prefix survives frame setup as part of this one prologue.
 struct FunctionParameter { Node ty; u64 values; };
 enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ResultAddress=3;
@@ -22,27 +18,6 @@ struct FunctionHost {
     cfn<void,address,FunctionRange> publish;
 };
 
-
-struct CallInput {
-    Node source;
-    Span results;
-    address allocation;
-    address registers;
-};
-
-struct CallHost {
-    IndexedAddressHost addresses;
-    cfn<MoveLocation,address,usize> ensures memory(read) local;
-    cfn<AbiValueComponent,address,u64> component;
-    cfn<NativeCodeBuffer,address,u64> reserve;
-    cfn<void,address,u64> commit;
-};
-// The emitted call carries its original symbolic field or indirect identity.
-extern "C" NativeReference emit_call(address context, CallInput input, CallHost host) on cpu
-    requires nonzero(host.addresses.values.ir.inspect)
-    requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
-    requires nonzero(host.local)
-    requires nonzero(host.component) requires nonzero(host.reserve) requires nonzero(host.commit);
 
 struct FunctionCodeInput {
     u64 data_end;

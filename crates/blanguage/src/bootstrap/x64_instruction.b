@@ -494,6 +494,218 @@ void emit_function_address(address emitter, View value, ScalarBodyHost host) on 
     }
 }
 
+AbiType abi_type(Node source, Host ir) on cpu requires nonzero(ir.inspect) {
+    if (address_bits(source.data) == 0u64) {
+        Span empty = Span(address(), 0u64, 0u64);
+        return AbiType(0, 1, false, empty, empty);
+    }
+    View ty = ir.inspect(source);
+    return AbiType(u32(ty.a), u32(ty.b), true, ty.first, ty.second);
+}
+
+u32 abi_float_width(Span name) on cpu {
+    // Intrinsic floating types in the checked IR have the canonical names f32 and f64.
+    if (name.count != 3) { return 0; }
+    BuiltinType builtin = recognize(name.data, u64(name.count));
+    if (builtin.kind != BuiltinKind::Numeric) { return 0; }
+    if (builtin.scalar == BuiltinScalar::F32) { return 4; }
+    if (builtin.scalar == BuiltinScalar::F64) { return 8; }
+    return 0;
+}
+
+u32 abi_padded(u32 size, u32 alignment) on cpu {
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+bool abi_indirect(u32 size, u32 alignment) on cpu {
+    u32 bytes = abi_padded(size, alignment);
+    return bytes != 0 && bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8;
+}
+bool abi_has_slot(AbiType value) on cpu {
+    return !value.value || value.size != 0;
+}
+
+u64 abi_slot_home(u64 first_slot, u64 position) on cpu {
+    return (first_slot + position) * 8u64;
+}
+
+ResultLocation abi_result_location(AbiType result, bool fallible) on cpu {
+    if (result.size == 0) { return ResultLocation::None; }
+    if (fallible || abi_indirect(result.size, result.alignment)) {
+        return ResultLocation::Indirect;
+    }
+    return abi_float_width(result.name) != 0 ? ResultLocation::Float : ResultLocation::Integer;
+}
+
+struct CallStack { u64 homes; u64 target; u64 bytes; };
+
+u64 copy_start(u64 end) on cpu { return (end + 15u64) & ~15u64; }
+
+CallStack call_stack(Span arguments, AbiType result, u64 first_slot, bool indirect_target,
+    bool count_payloads, Host ir) on cpu requires nonzero(ir.inspect) {
+    u64 slot = first_slot;
+    u64 end = first_slot != 0u64 ? u64(abi_padded(result.size, result.alignment)) : 0u64;
+    u64 index = 0u64;
+    while (index < u64(arguments.count)) {
+        View argument = ir.inspect(call_argument(arguments, index));
+        AbiType value = abi_type(argument.right, ir);
+        if (abi_has_slot(value)) {
+            slot += 1u64;
+            if (count_payloads && value.value && abi_indirect(value.size, value.alignment)) {
+                end = copy_start(end) + u64(abi_padded(value.size, value.alignment));
+            }
+        }
+        index += 1u64;
+    }
+    // Windows x64 always provides four home slots.
+    u64 homes = copy_start(max(4u64, slot) * 8u64);
+    end += homes;
+    u64 target = 0u64;
+    if (indirect_target) {
+        target = (end + 7u64) & ~7u64;
+        end = target + 8u64;
+    }
+    return CallStack(homes, target, copy_start(end));
+}
+
+u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect) {
+    AbiType result = abi_type(call.right, ir);
+    View target = ir.inspect(call.left);
+    u64 first_slot = abi_result_location(result, call.b != 0) == ResultLocation::Indirect ? 1u64 : 0u64;
+    return call_stack(call.first, result, first_slot, target.tag == u32(NativeReferenceKind::Indirect), true, ir).bytes;
+}
+
+Node call_argument(Span arguments, u64 index) on cpu {
+    address value = unsafe_address(address_bits(arguments.data) + index * u64(arguments.stride));
+    return Node(value, N_ARGUMENT);
+}
+
+MoveLocation abi_call_home(u64 offset) on cpu {
+    // MoveLocation kind 2 is the shared x64 memory operand, without an index.
+    return MoveLocation(offset, u8(2), u8(4), u8(255), u8(0));
+}
+
+u64 abi_call_value_at(u64 cursor, u32 home, CallValueLoan value, AbiMemoryMode mode,
+    cfn<AbiValueComponent,address,u64> component) on cpu requires nonzero(component) {
+    u64 count = min(u64(value.components.count), u64(value.values.count));
+    return cursor + abi_value(home, count, mode, address_of(value), component, unsafe_address(cursor));
+}
+
+NativeReference emit_call(address context, View instruction, ScalarBodyHost host) on cpu
+    requires nonzero(host.addresses.values.ir.inspect)
+    requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
+    requires nonzero(host.local) requires nonzero(host.call_component)
+    requires nonzero(host.reserve) requires nonzero(host.commit) {
+    ScalarValueHost values = host.addresses.values;
+    Span results = instruction.first;
+    View call = values.ir.inspect(instruction.left);
+    u64 count = u64(call.first.count);
+    AbiType result = abi_type(call.right, values.ir);
+    View target = values.ir.inspect(call.left);
+    bool fallible = call.b != 0;
+    ResultLocation location = abi_result_location(result, fallible);
+    bool hidden = location == ResultLocation::Indirect;
+    bool indirect_target = target.tag == u32(NativeReferenceKind::Indirect);
+    u64 first_slot = hidden ? 1u64 : 0u64;
+    CallStack frame = CallStack(32u64, 0u64, 32u64);
+    if (indirect_target || first_slot + count > 4u64) {
+        frame = call_stack(call.first, result, first_slot, indirect_target, indirect_target, values.ir);
+    }
+
+    MoveLocation rax = MoveLocation(0u64, u8(0), u8(0), u8(255), u8(0));
+    if (indirect_target || hidden) {
+        NativeCodeBuffer prefix = host.reserve(context, 48u64);
+        u64 start = address_bits(prefix.image) + prefix.end;
+        u64 cursor = start;
+        if (indirect_target) {
+            MoveEncoding saved = copy_scalar_move(abi_call_home(frame.target), values.location(values.context, target.a),
+                8, false, unsafe_address(cursor));
+            cursor += saved.length;
+        }
+        if (hidden) { cursor += abi_stack_pointer(u32(frame.homes), 0, unsafe_address(cursor)); }
+        host.commit(context, prefix.end + cursor - start);
+    }
+
+    array<u32,4> register_widths = array<u32,4>(0, 0, 0, 0);
+    u64 slot = first_slot;
+    u64 end = frame.homes + (hidden ? u64(abi_padded(result.size, result.alignment)) : 0u64);
+    u64 index = 0u64;
+    while (index < count) {
+        View argument = values.ir.inspect(call_argument(call.first, index));
+        AbiType value = abi_type(argument.right, values.ir);
+        if (abi_has_slot(value)) {
+            u64 home = abi_slot_home(0u64, slot);
+            // A reference uses at most 168 address bytes and a 24-byte move.
+            // A value needs at most two prefixes and 24 bytes per component.
+            u64 capacity = value.value ? 32u64 + 24u64 * u64(argument.first.count) : 192u64;
+            NativeCodeBuffer buffer = host.reserve(context, capacity);
+            u64 start = address_bits(buffer.image) + buffer.end;
+            u64 cursor = start;
+            if (!value.value) {
+                cursor += emit_reference_address(argument.left, host.addresses, host.local, unsafe_address(cursor));
+                MoveEncoding stored = copy_scalar_move(abi_call_home(home), rax, 8, false, unsafe_address(cursor));
+                cursor += stored.length;
+            } else {
+                CallValueLoan loan = CallValueLoan(value.components, argument.first, context);
+                if (abi_indirect(value.size, value.alignment)) {
+                    u64 payload = copy_start(end);
+                    end = payload + u64(abi_padded(value.size, value.alignment));
+                    cursor = abi_call_value_at(cursor, u32(payload), loan, AbiMemoryMode::StackStore, host.call_component);
+                    cursor += abi_stack_pointer(u32(payload), u32(home), unsafe_address(cursor));
+                } else {
+                    cursor = abi_call_value_at(cursor, u32(home), loan, AbiMemoryMode::StackStore, host.call_component);
+                }
+            }
+            host.commit(context, buffer.end + cursor - start);
+            if (slot < 4u64) { register_widths[u32(slot)] = abi_float_width(value.name); }
+            slot += 1u64;
+        }
+        index += 1u64;
+    }
+
+    NativeCodeBuffer terminal = host.reserve(context, 192u64 + 48u64 * u64(results.count));
+    u64 start = address_bits(terminal.image) + terminal.end;
+    u64 cursor = start;
+    for (reg in 0..4) {
+        if (u64(reg) == slot) { break; }
+        cursor += argument_register(u8(reg), register_widths[reg], false, unsafe_address(cursor));
+    }
+
+    u64 relocation = 0u64;
+    if (indirect_target) {
+        cursor += call_slot(u32(frame.target), unsafe_address(cursor));
+    } else {
+        SymbolEncoding symbol = symbol_target(true, unsafe_address(cursor));
+        relocation = terminal.end + (cursor - start) + symbol.field;
+        cursor += symbol.length;
+    }
+
+    u64 failed = 0u64;
+    if (fallible) {
+        ScalarEncoding scalar = values.scalar(values.context, call.a);
+        MoveEncoding stored = copy_scalar_move(values.location(values.context, call.a), rax,
+            scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
+        cursor += stored.length;
+        cursor += encode_branch(u8(0x85), 64, unsafe_address(cursor));
+        failed = cursor - 4u64;
+    }
+    CallValueLoan returned_values = CallValueLoan(result.components, results, context);
+    if (location == ResultLocation::Indirect) {
+        cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::StackLoad, host.call_component);
+    } else if (location == ResultLocation::Float) {
+        usize reg = unsafe_position<usize>(results.data);
+        ScalarEncoding scalar = values.scalar(values.context, reg);
+        MoveLocation xmm0 = MoveLocation(0u64, u8(1), u8(0), u8(255), u8(0));
+        MoveEncoding returned = copy_scalar_move(values.location(values.context, reg), xmm0,
+            scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
+        cursor += returned.length;
+    } else if (location == ResultLocation::Integer) {
+        cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::UnpackIntegerResult, host.call_component);
+    }
+    if (fallible) { patch_relative(unsafe_address(failed), failed - start, cursor - start); }
+    host.commit(context, terminal.end + cursor - start);
+    return NativeReference(target.first, target.second, relocation, 0u64, NativeReferenceKind(target.tag), true);
+}
+
 ControlKind native_control_kind(u32 tag) on cpu {
     if (tag == OP_LOOP_VALUE) { return ControlKind::Loop; }
     if (tag == OP_SCOPE) { return ControlKind::Scope; }
@@ -510,7 +722,8 @@ extern "C" u32 emit_scalar_body(address context, address emitter, Span code, Con
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.literal) requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.mark) requires nonzero(host.publish) requires nonzero(host.emit)
+    requires nonzero(host.mark) requires nonzero(host.publish)
+    requires nonzero(host.call_component) requires nonzero(host.texture_offset)
     requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
     requires nonzero(host.control.commit) {
     u64 index = 0u64;
@@ -520,13 +733,16 @@ extern "C" u32 emit_scalar_body(address context, address emitter, Span code, Con
         ScalarCursor cursor = host.mark(emitter);
         u32 kind = value.tag;
         if (kind == OP_INVOKE) {
-            host.emit(emitter, ScalarLeaf::Call, value);
+            NativeReference reference = emit_call(emitter, value, host);
+            host.reference(emitter, reference);
         } else if (kind == OP_PRINT) {
             emit_print_site(emitter, value, host);
         } else if (kind == OP_TEXTURE_SAMPLE || kind == OP_CLEANUP) {
             return u32(ScalarBodyStatus::Unlowered);
         } else if (kind <= OP_TEXTURE_FETCH) {
-            host.emit(emitter, ScalarLeaf::Texture, value);
+            NativeCodeBuffer buffer = host.reserve(emitter, 248u64);
+            address output = unsafe_address(address_bits(buffer.image) + buffer.end);
+            host.commit(emitter, buffer.end + emit_texture_access(value, host, output));
         } else if (kind == OP_APPEND) {
             NativeCodeBuffer buffer = host.reserve(emitter, 148u64 + u64(value.first.count) * 24u64);
             address output = unsafe_address(address_bits(buffer.image) + buffer.end);
@@ -4159,16 +4375,17 @@ extern "C" void texture_sample_ir(address coordinate, u32 dimensions, u64 lod, a
     }
 }
 
-extern "C" u64 emit_texture_access(View access, TextureAccessHost host, address output) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) requires nonzero(host.offset) {
-    ScalarValueHost values = host.values;
+// Borrows the assigned locations and 248 writable bytes from the scalar body.
+u64 emit_texture_access(View access, ScalarBodyHost host, address output) on cpu
+    requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
+    requires nonzero(host.addresses.values.scalar) requires nonzero(host.texture_offset) {
+    ScalarValueHost values = host.addresses.values;
     address context = values.context;
     View texture = values.ir.inspect(access.left);
     u64 start = address_bits(output);
     u64 cursor = start;
     if (texture.first.count == 0u64) {
-        cursor = texture_table_at(cursor, host.offset(host.table, texture.a));
+        cursor = texture_table_at(cursor, host.texture_offset(context, texture.a));
     } else {
         usize parameter = indexed_pair_word(texture.first, 0u64);
         MoveEncoding binding = copy_scalar_move(move_gpr(u8(15)), values.location(context, parameter), 8, false, output);
@@ -4180,7 +4397,7 @@ extern "C" u64 emit_texture_access(View access, TextureAccessHost host, address 
         MoveEncoding moved = copy_scalar_move(move_gpr(u8(0)), values.location(context, index),
             scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
         cursor += moved.length;
-        cursor += offset_address(host.stride, unsafe_address(cursor));
+        cursor += offset_address(host.addresses.buffer_bytes, unsafe_address(cursor));
     }
     u32 tag = access.tag;
     if (tag == OP_TEXTURE_BINDING_ADDRESS) {
@@ -5791,7 +6008,8 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.addresses.values.ir.inspect)
     requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
-    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish) requires nonzero(host.scalar.emit)
+    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
+    requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.literal) requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective)
     requires nonzero(host.scalar.control.emit) requires nonzero(host.scalar.control.load)
@@ -6219,7 +6437,8 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.literal) requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish) requires nonzero(scalar.emit)
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
+    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset)
     requires nonzero(scalar.control.emit) requires nonzero(scalar.control.load) requires nonzero(scalar.control.buffer)
     requires nonzero(scalar.control.commit) {
     RangePrologue entry = range_prologue(input.frame, input.saved, emitter, host.frame);

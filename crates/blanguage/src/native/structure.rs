@@ -1,8 +1,8 @@
 //! Synchronous access to the original x64 emitter and its scalar or packet blocks.
 use super::*;
-use super::external::NativeReference;
+use super::external::{abi_component, AbiComponent, NativeReference};
 use std::ffi::c_void;
-use crate::ir::dataflow::{Span, View};
+use crate::ir::dataflow::Span;
 
 type Slot = *mut c_void;
 
@@ -54,12 +54,6 @@ pub(super) fn control_host(
 
 #[repr(u32)]
 #[allow(dead_code)]
-pub(super) enum ScalarLeaf {
-    Call, Texture,
-}
-
-#[repr(u32)]
-#[allow(dead_code)]
 pub(super) enum ScalarBodyStatus { Done, Unlowered, Subgroup, RayQuery }
 
 impl ScalarBodyStatus {
@@ -82,7 +76,6 @@ pub(super) struct ScalarHost {
     control: Host,
     mark: unsafe extern "C" fn(Slot) -> ScalarCursor,
     publish: unsafe extern "C" fn(Slot, *const Inst, ScalarCursor),
-    emit: unsafe extern "C" fn(Slot, ScalarLeaf, View),
     addresses: operands::IndexedAddressHost,
     local: unsafe extern "C" fn(*const c_void, usize) -> MoveLocation,
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
@@ -90,6 +83,8 @@ pub(super) struct ScalarHost {
     literal: unsafe extern "C" fn(Slot, usize, Bits, u32),
     reference: unsafe extern "C" fn(Slot, NativeReference),
     tile: tile::BodyHost,
+    call_component: AbiComponent,
+    texture_offset: unsafe extern "C" fn(*const c_void, usize) -> u64,
 }
 
 pub(super) unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
@@ -126,14 +121,6 @@ pub(super) unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, cu
     unsafe { emitter(slot) }.operation_range(unsafe { &*inst }, cursor.start, cursor.ranges);
 }
 
-unsafe extern "C" fn emit_scalar(slot: Slot, leaf: ScalarLeaf, value: View) {
-    let e = unsafe { emitter(slot) };
-    match leaf {
-        ScalarLeaf::Call => e.native_call(unsafe { value.left_as() }),
-        ScalarLeaf::Texture => e.texture_access(value),
-    }
-}
-
 impl ScalarHost {
     pub(super) unsafe fn new(slot: Slot) -> Self {
         let e = unsafe { &*slot.cast::<Emitter<'_>>() };
@@ -142,7 +129,6 @@ impl ScalarHost {
             control: control_host(scalar_child, scalar_load),
             mark: mark_scalar,
             publish: publish_scalar,
-            emit: emit_scalar,
             addresses: operands::scalar_body_addresses(slot, e.workgroup, tiles),
             local: operands::scalar_body_local,
             reserve: reserve_scalar,
@@ -150,6 +136,8 @@ impl ScalarHost {
             literal: scalar_literal,
             reference: scalar_reference,
             tile: tile::BodyHost::new(e),
+            call_component: abi_component,
+            texture_offset: texture::descriptor_offset,
         }
     }
 }
