@@ -44,6 +44,7 @@ struct PublicParameter {
 };
 struct PublicValueRegisters { address ty; address data; u64 count; u64 components; };
 struct PublicProjectionHost {
+    address descriptions;
     cfn<address,address,u64> root;
     cfn<PublicContractModel,address> model;
     cfn<PublicContractElements,address> elements;

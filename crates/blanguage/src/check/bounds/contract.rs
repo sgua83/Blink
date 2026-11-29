@@ -2,6 +2,7 @@
 //! to the original Clause/Condition; no decision state survives the encoder.
 use super::*;
 mod native;
+use std::{ffi::c_void, ptr};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 // Typed bounds already use the scalar ordered-bit domain, including floats.
@@ -9,16 +10,37 @@ enum Variable { Range(ValueIdentity, Scalar), Atom(Fact) }
 impl Variable {
     fn end(self) -> u128 { match self { Self::Range(_, scalar) => u128::from(scalar.bit_mask())+1, Self::Atom(_) => 2 } }
 }
+#[derive(Default)]
+#[repr(C)]
+struct DescriptionTree {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+impl Drop for DescriptionTree {
+    fn drop(&mut self) {
+        unsafe { super::facts::clear_tree(ptr::from_mut(self).cast()) };
+    }
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct Descriptions {
+    scalars: DescriptionTree,
+    lengths: DescriptionTree,
+}
+
 pub(in crate::check) struct Normalizer {
-    types: BTreeMap<ValueIdentity, Option<Scalar>>,
-    lengths: BTreeMap<ValueIdentity, ValueIdentity>,
+    descriptions: Descriptions,
     decisions: native::DecisionTree,
     operations: native::OperationMemo,
     memo: native::ClauseMemo,
 }
 impl Normalizer {
     pub(in crate::check) fn new() -> Self {
-        Self { types: BTreeMap::new(), lengths: BTreeMap::new(), decisions: native::DecisionTree::default(),
+        Self { descriptions: Descriptions::default(), decisions: native::DecisionTree::default(),
             operations:native::OperationMemo::default(), memo: native::ClauseMemo::new() }
     }
     pub(in crate::check) fn storage(&self) -> crate::compiler::ConditionStorage {
@@ -34,17 +56,9 @@ impl Normalizer {
         }
     }
 
-    pub(in crate::check) fn scalar(&mut self, id:ValueIdentity, scalar:Scalar) {
-        self.types.entry(id).and_modify(|old| { if *old!=Some(scalar) { *old=None; } }).or_insert(Some(scalar));
-    }
-    pub(in crate::check) fn dataset(&mut self, root:ValueIdentity, length:ValueIdentity) {
-        // The original input ABI owns its length. A returned alias must not
-        // redefine that input using the length of a projected output view.
-        self.lengths.entry(root).or_insert(length);
-    }
-    fn integer_type(&self,id:ValueIdentity)->Option<Scalar> {
-        let scalar=match id { ValueIdentity::DataLength(_)|ValueIdentity::TileLength=>Some(Scalar::U32), _=>self.types.get(&id).copied().flatten() }?;
-        scalar.is_integer().then_some(scalar)
+    pub(in crate::check) unsafe fn descriptions(owner: *mut Self) -> *mut c_void {
+        // The describe pass exclusively uses this subobject before normalizing anything.
+        unsafe { (&raw mut (*owner).descriptions).cast() }
     }
     fn node(&mut self,variable:Variable,cells:Vec<native::DecisionCell>)->usize {native::node(self,variable,cells)}
     fn operation(&mut self,a:usize,b:usize,or:bool)->usize {native::operation(self,a,b,or)}

@@ -40,6 +40,7 @@ struct PublicElements { value: Slot, condition: Slot, left: Slot, right: Slot }
 
 #[repr(C)]
 struct PublicProjectionHost {
+    descriptions: Slot,
     root: unsafe extern "C" fn(Slot, usize) -> Slot,
     model: unsafe extern "C" fn(Slot) -> PublicModel,
     elements: unsafe extern "C" fn(Slot) -> PublicElements,
@@ -59,6 +60,12 @@ struct PublicProjectionHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.native_model::project_public_models"]
     fn project_public_models(roots: Slot, parameters: usize, count: usize, normal: Slot, host: PublicProjectionHost);
+    #[link_name = "bootstrap.contract_codec::describe_contract_scalar"]
+    fn describe_scalar(descriptions: Slot, register: Reg, scalar: Borrowed);
+    #[link_name = "bootstrap.contract_codec::describe_contract_input"]
+    fn describe_input(descriptions: Slot, root: Reg, length: Reg);
+    #[link_name = "bootstrap.contract_codec::describe_contract_length"]
+    fn describe_length(descriptions: Slot, root: &ValueIdentity, length: &ValueIdentity);
 }
 
 type Payloads = Vec<Option<Box<Returned>>>;
@@ -145,17 +152,6 @@ unsafe extern "C" fn public_component(ty: Borrowed, index: usize) -> Borrowed {
     std::ptr::from_ref(&ty.components[index].0).cast()
 }
 
-unsafe extern "C" fn public_scalar(context: Slot, register: Reg, scalar: Borrowed) {
-    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
-    let scalar = unsafe { *scalar.cast::<Scalar>() };
-    normal.scalar(ValueIdentity::Register(register), scalar);
-}
-
-unsafe extern "C" fn public_input_dataset(context: Slot, root: Reg, length: Reg) {
-    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
-    normal.dataset(ValueIdentity::Register(root), ValueIdentity::Register(length));
-}
-
 unsafe extern "C" fn public_value(context: Slot, value: Slot) {
     let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
     let value = unsafe { &mut *value.cast::<Value>() };
@@ -163,10 +159,9 @@ unsafe extern "C" fn public_value(context: Slot, value: Slot) {
 }
 
 unsafe extern "C" fn public_dataset(context: Slot, root: Borrowed, length: Borrowed) {
-    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
     let root = unsafe { &*root.cast::<Value>() };
     let length = unsafe { &*length.cast::<Value>() };
-    normal.dataset(root.identity(), length.identity());
+    unsafe { describe_length(context, &root.identity(), &length.identity()) };
 }
 
 unsafe extern "C" fn public_residency(context: Slot, residency: Slot) {
@@ -316,15 +311,17 @@ pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer
     let mut domain=original.domain.clone();
     let count = written.len() + 1;
     let mut roots = PublicRoots { parameters: &original.parameters, returned: &mut returned, written: &mut written };
+    let normal_slot = slot(&mut normal);
     let host = PublicProjectionHost {
+        descriptions: unsafe { bounds::Normalizer::descriptions(normal_slot.cast()) },
         root: public_root, model: public_model, elements: public_elements, payload: public_payload,
         parameter: public_parameter, registers: public_registers, component: public_component,
-        scalar: public_scalar, input_dataset: public_input_dataset, value: public_value,
+        scalar: describe_scalar, input_dataset: describe_input, value: public_value,
         dataset: public_dataset, residency: public_residency,
         prefixes: public_prefixes, condition: public_condition,
     };
     // Both passes borrow the same projected fields until the original encoder consumes them.
-    unsafe { project_public_models(slot(&mut roots), original.parameters.len(), count, slot(&mut normal), host) };
+    unsafe { project_public_models(slot(&mut roots), original.parameters.len(), count, normal_slot, host) };
     residency.normalize_contract(&mut normal);
     if let Some(access)=&mut view_access{accesses(access,&mut normal);}
     if let Some(values)=&mut initialized{initialization(values,&mut normal);}

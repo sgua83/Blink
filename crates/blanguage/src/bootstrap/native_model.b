@@ -75,7 +75,7 @@ bool public_type_name<const N:u32>(PublicParameter parameter,array<u8,N> pattern
     return true;
 }
 
-void describe_public_inputs(address roots,u64 count,address normal,PublicProjectionHost host) on cpu
+void describe_public_inputs(address roots,u64 count,PublicProjectionHost host) on cpu
     requires nonzero(host.parameter) requires nonzero(host.component)
     requires nonzero(host.scalar) requires nonzero(host.input_dataset) {
     u64 first=0u64;
@@ -87,13 +87,13 @@ void describe_public_inputs(address roots,u64 count,address normal,PublicProject
         }else{
             u64 component=0u64;
             while(component<parameter.components){
-                host.scalar(normal,first+component,host.component(parameter.ty,component));
+                host.scalar(host.descriptions,first+component,host.component(parameter.ty,component));
                 component+=1u64;
             }
             if(parameter.dataset!=0
                 || public_type_name(parameter,"__blink_borrowed_dataset")
                 || public_type_name(parameter,"__blink_address_dataset")){
-                host.input_dataset(normal,first,first+1u64);
+                host.input_dataset(host.descriptions,first,first+1u64);
             }
             first+=parameter.components;
         }
@@ -112,7 +112,7 @@ void project_public_value(address value,address normal,PublicProjectionPhase pha
     u64 index=0u64;
     while(index<registers.count && index<registers.components){
         u64 reg=unsafe_position<u64>(unsafe_address(address_bits(registers.data)+index*8u64));
-        host.scalar(normal,reg,host.component(registers.ty,index));
+        host.scalar(host.descriptions,reg,host.component(registers.ty,index));
         index+=1u64;
     }
 }
@@ -127,7 +127,7 @@ void public_model(address model,address normal,PublicProjectionPhase phase,Publi
     if(address_bits(row.length)!=0u64){
         project_public_value(row.length,normal,phase,host);
         if(phase==PublicProjectionPhase::Describe){
-            host.dataset(normal,row.value,row.length);
+            host.dataset(host.descriptions,row.value,row.length);
         }else{
             host.residency(normal,row.residency);
         }
@@ -168,7 +168,7 @@ extern "C" void project_public_models(address roots,u64 parameters,u64 count,add
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
     requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
-    describe_public_inputs(roots,parameters,normal,host);
+    describe_public_inputs(roots,parameters,host);
     for(pass in 0..2){
         PublicProjectionPhase phase=pass==0 ? PublicProjectionPhase::Describe : PublicProjectionPhase::Normalize;
         u64 index=0u64;

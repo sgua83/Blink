@@ -297,18 +297,13 @@ pub(super) fn not(normal: &mut Normalizer, root: usize) -> usize {
     }
 }
 
-struct Semantic {
-    normal: *mut Normalizer,
-    scalars: [*mut Scalar; 2],
-    length: *mut ValueIdentity,
-}
 unsafe extern "C" fn sem_atom(s: Slot, fact: fact_fields::Fields) -> usize {
     let fact = unsafe { fact_fields::key(fact) };
-    unsafe { &mut *frame::<Semantic>(s).normal }.node(Variable::Atom(fact), vec![DecisionCell::new(1, 0), DecisionCell::new(2, 1)])
+    unsafe { frame::<Normalizer>(s) }.node(Variable::Atom(fact), vec![DecisionCell::new(1, 0), DecisionCell::new(2, 1)])
 }
 unsafe extern "C" fn sem_range(s: Slot, id: Borrowed, scalar: Borrowed, upper: u64) -> usize {
     let (id, scalar) = unsafe { (*id.cast::<ValueIdentity>(), *scalar.cast::<Scalar>()) };
-    unsafe { &mut *frame::<Semantic>(s).normal }.node(
+    unsafe { frame::<Normalizer>(s) }.node(
         Variable::Range(id, scalar),
         vec![
             DecisionCell::new(u128::from(upper) + 1, 1),
@@ -317,43 +312,19 @@ unsafe extern "C" fn sem_range(s: Slot, id: Borrowed, scalar: Borrowed, upper: u
     )
 }
 unsafe extern "C" fn sem_operation(s: Slot, a: usize, b: usize, or: u32) -> usize {
-    unsafe { &mut *frame::<Semantic>(s).normal }.operation(a, b, or != 0)
+    unsafe { frame::<Normalizer>(s) }.operation(a, b, or != 0)
 }
 unsafe extern "C" fn sem_not(s: Slot, index: usize) -> usize {
-    unsafe { &mut *frame::<Semantic>(s).normal }.not(index)
+    unsafe { frame::<Normalizer>(s) }.not(index)
 }
-unsafe extern "C" fn sem_integer(s: Slot, id: Borrowed, pos: u32) -> Borrowed {
-    let c = unsafe { frame::<Semantic>(s) };
-    match unsafe { &*c.normal }.integer_type(unsafe { *id.cast::<ValueIdentity>() }) {
-        Some(v) => {
-            let p = c.scalars[pos as usize];
-            unsafe { p.write(v) };
-            p.cast()
-        }
-        None => ptr::null(),
-    }
+unsafe extern "C" fn sem_integer(s: Slot, id: Borrowed, _: u32) -> Borrowed {
+    unsafe { described_integer(&frame::<Normalizer>(s).descriptions, id, &Scalar::U32) }
 }
 unsafe extern "C" fn sem_boolean(s: Slot, id: Borrowed) -> u32 {
-    u32::from(
-        unsafe { &*frame::<Semantic>(s).normal }
-            .types
-            .get(unsafe { &*id.cast::<ValueIdentity>() })
-            == Some(&Some(Scalar::Bool)),
-    )
+    unsafe { described_boolean(&frame::<Normalizer>(s).descriptions, id) }
 }
 unsafe extern "C" fn sem_length(s: Slot, id: Borrowed) -> Borrowed {
-    let c = unsafe { frame::<Semantic>(s) };
-    match unsafe { &*c.normal }
-        .lengths
-        .get(unsafe { &*id.cast::<ValueIdentity>() })
-        .copied()
-    {
-        Some(v) => {
-            unsafe { c.length.write(v) };
-            c.length.cast()
-        }
-        None => ptr::null(),
-    }
+    unsafe { described_length(&frame::<Normalizer>(s).descriptions, id) }
 }
 #[repr(C)]
 struct SemanticHost {
@@ -374,20 +345,17 @@ struct SemanticHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::contract_fact"]
     fn b_fact(context: Slot, fact: fact_fields::Fields, host: SemanticHost) -> usize;
+    #[link_name = "bootstrap.contract_codec::described_contract_integer"]
+    fn described_integer(owner: &Descriptions, id: Borrowed, unsigned32: &Scalar) -> Borrowed;
+    #[link_name = "bootstrap.contract_codec::described_contract_boolean"]
+    fn described_boolean(owner: &Descriptions, id: Borrowed) -> u32;
+    #[link_name = "bootstrap.contract_codec::described_contract_length"]
+    fn described_length(owner: &Descriptions, id: Borrowed) -> Borrowed;
 }
 pub(super) fn fact(normal: &mut Normalizer, fact: Fact) -> usize {
-    let mut a = MaybeUninit::<Scalar>::uninit();
-    let mut b = MaybeUninit::<Scalar>::uninit();
-    let mut length = MaybeUninit::<ValueIdentity>::uninit();
-    let unsigned32 = Scalar::U32;
-    let mut c = Semantic {
-        normal,
-        scalars: [a.as_mut_ptr(), b.as_mut_ptr()],
-        length: length.as_mut_ptr(),
-    };
     unsafe {
         b_fact(
-            (&mut c as *mut Semantic).cast(),
+            ptr::from_mut(normal).cast(),
             fact_fields::Fields::from(&fact),
             SemanticHost {
                 atom: sem_atom,
@@ -402,7 +370,7 @@ pub(super) fn fact(normal: &mut Normalizer, fact: Fact) -> usize {
                 scalar: fact_fields::scalar,
                 predicate: fact_fields::predicate,
                 domain: fact_fields::domain,
-                unsigned32: borrow(&unsigned32),
+                unsigned32: borrow(&Scalar::U32),
             },
         )
     }
