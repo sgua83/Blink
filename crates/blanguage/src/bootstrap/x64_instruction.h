@@ -149,29 +149,33 @@ extern "C" FrameCreateCode frame_create_code(address output) on cpu;
 extern "C" ResourceTailCode resource_allocate_code(u32 index, address output) on cpu;
 extern "C" ResourceTailCode task_start_code(address output) on cpu;
 
-struct ProgramUniformArgument {
-    u32 tag;
-    ScalarEncoding scalar;
-};
-struct ProgramCallLayout {
-    u32 frame;
-    u32 datasets;
-    u32 values;
-    u32 textures;
-    u64 capacity;
-};
-struct ProgramCallCode {
+struct ResourceCallCode {
     u64 length;
     u32 function_end;
     u32 prolog;
+};
+enum ResourceCallStatus:u32 { Complete=0; NumberRange=1; StackRange=2; };
+struct ProgramCallInput {
+    usize index;
+    usize datasets;
+    usize textures;
+    Span uniforms;
+};
+struct ProgramCallHost {
+    Host ir;
+    address code;
+    cfn<address,address,u64> reserve;
+};
+struct ProgramCallImage {
+    ResourceCallCode code;
     u64 base_field;
     u64 call_field;
+    u32 frame;
+    ResourceCallStatus status;
 };
 
-// This layout bounds the Win64 stack displacements and code capacity.
-extern "C" ProgramCallLayout program_call_layout(u32 datasets, u32 values, u32 textures) on cpu;
-extern "C" ProgramCallCode program_call_code(ProgramCallLayout layout, u32 program_index,
-    u32 datasets, address arguments, u32 values, u32 textures, address output) on cpu;
+extern "C" ProgramCallImage emit_program_call(ProgramCallInput input, ProgramCallHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.reserve);
 
 struct CompletionLimit {
     usize parameter;
@@ -185,18 +189,12 @@ struct CompletionField {
     Span intervals;
     Span limits;
 };
-struct CompletionCode {
-    u64 length;
-    u32 function_end;
-    u32 prolog;
-};
 struct CompletionStorage { address code; address intervals; };
-enum CompletionStatus:u32 { Complete=0; NumberRange=1; StackRange=2; };
 struct CompletionImage {
-    CompletionCode code;
+    ResourceCallCode code;
     u64 interval_bytes;
     u32 frame;
-    CompletionStatus status;
+    ResourceCallStatus status;
 };
 struct CompletionHost {
     address output;

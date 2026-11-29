@@ -2210,7 +2210,7 @@ extern "C" u32 ray_result_queries(Span code,Span queries,Span ranges,RayHost hos
  return 1;
 }
 
-const u32 N_BUFFER=20;const u32 N_UNIFORM=21;const u32 N_VALUE_CODE=22;const u32 N_SCALAR=24;
+const u32 N_BUFFER=20;const u32 N_VALUE_CODE=22;const u32 N_SCALAR=24;
 void numeric_scalar(inout NumericRequirements flags,u32 scalar,bool code) on cpu {
  if(code && scalar==6){flags.float64=1;}
  if(scalar==7 || scalar==8){flags.integer8=1;}

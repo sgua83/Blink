@@ -1119,7 +1119,15 @@ extern "C" ResourceTailCode task_start_code(address output) on cpu {
 struct ProgramDatasetBinding { u32 handle; u32 offset; };
 struct ProgramUniformWord { u32 tag; u64 bits; };
 
-extern "C" ProgramCallLayout program_call_layout(u32 datasets, u32 values, u32 textures) on cpu {
+struct ProgramCallLayout {
+    u32 frame;
+    u32 datasets;
+    u32 values;
+    u32 textures;
+    u64 capacity;
+};
+
+ProgramCallLayout program_call_layout(u32 datasets, u32 values, u32 textures) on cpu {
     // Four home slots and the fifth blink_run argument.
     u64 data_start = 40u64;
     u64 values_start = data_start + u64(datasets) * size_of<ProgramDatasetBinding>();
@@ -1149,8 +1157,32 @@ u64 resource_stack_address(u64 at, u8 register, u32 offset) on cpu {
     return encode_operand_instruction(at, u16(0x8d), u8(0), true, register, resource_stack(u64(offset)));
 }
 
-extern "C" ProgramCallCode program_call_code(ProgramCallLayout layout, u32 program_index,
-    u32 datasets, address arguments, u32 values, u32 textures, address output) on cpu {
+Span program_uniform(Span uniforms, usize index, Host ir) on cpu requires nonzero(ir.inspect) {
+    return ir.inspect(node_at(uniforms, index, N_UNIFORM)).first;
+}
+
+extern "C" ProgramCallImage emit_program_call(ProgramCallInput input, ProgramCallHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.reserve) {
+    usize values = 0u64;
+    usize uniform = 0u64;
+    while (uniform < input.uniforms.count) {
+        values += program_uniform(input.uniforms, uniform, host.ir).count;
+        uniform += 1u64;
+    }
+    if (input.datasets > 4294967295u64 || input.textures > 4294967295u64 || values > 4294967295u64) {
+        return ProgramCallImage(ResourceCallCode(0u64, 0, 0), 0u64, 0u64, 0, ResourceCallStatus::NumberRange);
+    }
+    u32 datasets = u32(input.datasets);
+    u32 textures = u32(input.textures);
+    ProgramCallLayout layout = program_call_layout(datasets, u32(values), textures);
+    if (layout.capacity == 0u64) {
+        return ProgramCallImage(ResourceCallCode(0u64, 0, 0), 0u64, 0u64, 0, ResourceCallStatus::StackRange);
+    }
+    if (input.index > 4294967295u64) {
+        return ProgramCallImage(ResourceCallCode(0u64, 0, 0), 0u64, 0u64, 0, ResourceCallStatus::NumberRange);
+    }
+    u32 program_index = u32(input.index);
+    address output = host.reserve(host.code, layout.capacity);
     u64 start = address_bits(output);
     FrameEncoding prolog = allocate_frame(layout.frame, output);
     u64 cursor = start + prolog.length;
@@ -1163,23 +1195,33 @@ extern "C" ProgramCallCode program_call_code(ProgramCallLayout layout, u32 progr
         cursor = copy_bits(cursor, resource_stack(field + 4u64), program_argument(slot + 1u64, layout.frame, false), 4);
         slot += 2u64;
     }
-    for (index in 0..values) {
-        ProgramUniformArgument argument = unsafe_position<ProgramUniformArgument>(
-            unsafe_address(address_bits(arguments) + u64(index) * size_of<ProgramUniformArgument>()));
-        u64 field = u64(layout.values) + u64(index) * size_of<ProgramUniformWord>();
-        MoveLocation source = program_argument(slot, layout.frame, argument.scalar.kind == ScalarKind::Float);
-        MoveLocation accumulator = move_gpr(u8(0));
-        u32 width = argument.scalar.width / 8;
-        if (argument.scalar.kind == ScalarKind::Boolean) {
-            cursor += read_scalar_move(accumulator, source, 4, false, true, unsafe_address(cursor));
-        } else if (width < 4) {
-            cursor = load_extended(cursor, u8(0), source, width, false);
-        } else {
-            cursor = copy_bits(cursor, accumulator, source, width);
+    usize value = 0u64;
+    uniform = 0u64;
+    while (uniform < input.uniforms.count) {
+        Span components = program_uniform(input.uniforms, uniform, host.ir);
+        usize index = 0u64;
+        while (index < components.count) {
+            View component = host.ir.inspect(node_at(components, index, N_COMPONENT));
+            BuiltinScalar tag = BuiltinScalar(u32(component.c));
+            bool floating = tag == BuiltinScalar::F32 || tag == BuiltinScalar::F64;
+            u64 field = u64(layout.values) + u64(value) * size_of<ProgramUniformWord>();
+            MoveLocation source = program_argument(slot, layout.frame, floating);
+            MoveLocation accumulator = move_gpr(u8(0));
+            u32 width = u32(component.b);
+            if (tag == BuiltinScalar::Bool) {
+                cursor += read_scalar_move(accumulator, source, 4, false, true, unsafe_address(cursor));
+            } else if (width < 4) {
+                cursor = load_extended(cursor, u8(0), source, width, false);
+            } else {
+                cursor = copy_bits(cursor, accumulator, source, width);
+            }
+            cursor = store_immediate(cursor, resource_stack(field), u64(u32(tag)), 4);
+            cursor = store_bits(cursor, resource_stack(field + 8u64), u8(0), 8);
+            slot += 1u64;
+            value += 1u64;
+            index += 1u64;
         }
-        cursor = store_immediate(cursor, resource_stack(field), u64(argument.tag), 4);
-        cursor = store_bits(cursor, resource_stack(field + 8u64), u8(0), 8);
-        slot += 1u64;
+        uniform += 1u64;
     }
     for (index in 0..textures) {
         u64 field = u64(layout.textures) + u64(index) * 8u64;
@@ -1199,25 +1241,25 @@ extern "C" ProgramCallCode program_call_code(ProgramCallLayout layout, u32 progr
     u64 call_field = cursor + 1u64 - start;
     write_word(cursor + 1u64, 0);
     cursor += 5u64;
-    CompletionCode body = finish_resource_call(output, cursor, layout.frame, prolog);
-    return ProgramCallCode(body.length, body.function_end, body.prolog, base_field, call_field);
+    ResourceCallCode body = finish_resource_call(output, cursor, layout.frame, prolog);
+    return ProgramCallImage(body, base_field, call_field, layout.frame, ResourceCallStatus::Complete);
 }
 
 
-CompletionCode finish_resource_call(address output, u64 at, u32 frame, FrameEncoding prolog) on cpu {
+ResourceCallCode finish_resource_call(address output, u64 at, u32 frame, FrameEncoding prolog) on cpu {
     u64 cursor = at + release_frame(frame, unsafe_address(at));
     put_byte(cursor, u8(0xc3));
     u64 end = cursor + 1u64 - address_bits(output);
     u64 length = end;
     if (prolog.probe_field != 0u64) { length = append_stack_probe(output, end, prolog.probe_field); }
-    return CompletionCode(length, u32(end), u32(prolog.length));
+    return ResourceCallCode(length, u32(end), u32(prolog.length));
 }
 
 struct CompletionLayout {
     u32 frame;
     u64 capacity;
     u64 interval_bytes;
-    CompletionStatus status;
+    ResourceCallStatus status;
 };
 
 CompletionLayout completion_layout(address fields, u32 count, CompletionHost host) on cpu
@@ -1231,7 +1273,7 @@ CompletionLayout completion_layout(address fields, u32 count, CompletionHost hos
         u64 limits = u64(field.limits.count);
         u64 intervals = u64(field.intervals.count);
         if (limits > 4294967295u64 || intervals > 4294967295u64 || interval_bytes > 4294967295u64) {
-            return CompletionLayout(0, 0u64, 0u64, CompletionStatus::NumberRange);
+            return CompletionLayout(0, 0u64, 0u64, ResourceCallStatus::NumberRange);
         }
         interval_bytes += intervals * size_of<CompletionInterval>();
         if (limits > max_limits) { max_limits = limits; }
@@ -1240,7 +1282,7 @@ CompletionLayout completion_layout(address fields, u32 count, CompletionHost hos
         while (i < field.limits.count) {
             usize parameter = host.limit(field.limits.data, i).parameter;
             if (parameter > 4294967295u64) {
-                return CompletionLayout(0, 0u64, 0u64, CompletionStatus::NumberRange);
+                return CompletionLayout(0, 0u64, 0u64, ResourceCallStatus::NumberRange);
             }
             u64 end = 32u64 + u64(parameter) * 8u64;
             if (end > incoming) { incoming = end; }
@@ -1251,11 +1293,11 @@ CompletionLayout completion_layout(address fields, u32 count, CompletionHost hos
     u64 end = 72u64 + max_limits * 4u64;
     u64 frame = ((end + 7u64) / 16u64) * 16u64 + 8u64;
     if (frame + incoming > 2147483647u64 || capacity > 2147483647u64) {
-        return CompletionLayout(0, 0u64, 0u64, CompletionStatus::StackRange);
+        return CompletionLayout(0, 0u64, 0u64, ResourceCallStatus::StackRange);
     }
     // A zero-interval call still receives an aligned address in the read-only section.
     if (interval_bytes == 0u64) { interval_bytes = 8u64; }
-    return CompletionLayout(u32(frame), capacity, interval_bytes, CompletionStatus::Complete);
+    return CompletionLayout(u32(frame), capacity, interval_bytes, ResourceCallStatus::Complete);
 }
 
 u64 completion_value(u64 at, u64 slot, u64 bits) on cpu {
@@ -1297,8 +1339,8 @@ extern "C" CompletionImage emit_completion(address fields, u32 count, Completion
     requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
     requires nonzero(host.reserve) requires nonzero(host.relocate) {
     CompletionLayout layout = completion_layout(fields, count, host);
-    if (layout.status != CompletionStatus::Complete) {
-        return CompletionImage(CompletionCode(0u64, 0, 0), 0u64, 0, layout.status);
+    if (layout.status != ResourceCallStatus::Complete) {
+        return CompletionImage(ResourceCallCode(0u64, 0, 0), 0u64, 0, layout.status);
     }
 
     CompletionStorage storage = host.reserve(host.output, layout.capacity, layout.interval_bytes, count);
@@ -1350,14 +1392,14 @@ extern "C" CompletionImage emit_completion(address fields, u32 count, Completion
         write_word(address_bits(storage.intervals), 0);
         write_word(address_bits(storage.intervals) + 4u64, 0);
     }
-    CompletionCode code = finish_resource_call(output, cursor, layout.frame, prolog);
-    return CompletionImage(code, layout.interval_bytes, layout.frame, CompletionStatus::Complete);
+    ResourceCallCode code = finish_resource_call(output, cursor, layout.frame, prolog);
+    return CompletionImage(code, layout.interval_bytes, layout.frame, ResourceCallStatus::Complete);
 }
 
 LibraryEntryCode library_call(address output, u64 at, u32 frame, FrameEncoding prolog) on cpu {
     put_byte(at, u8(0xe8));
     write_word(at + 1u64, 0);
-    CompletionCode body = finish_resource_call(output, at + 5u64, frame, prolog);
+    ResourceCallCode body = finish_resource_call(output, at + 5u64, frame, prolog);
     return LibraryEntryCode(body.length, body.function_end, body.prolog, frame, at + 1u64 - address_bits(output));
 }
 

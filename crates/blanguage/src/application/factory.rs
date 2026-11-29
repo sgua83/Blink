@@ -1,6 +1,6 @@
 //! 资源工厂在原编译COFF持有已编码映像和代码地址表。
 use super::ElementCompletion;
-use crate::ir::dataflow::Span;
+use crate::ir::dataflow::{self, Span};
 use std::ffi::c_void;
 use crate::object::{CodeLayout, Definition, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
 pub(crate) struct ResourceFactory {
@@ -102,27 +102,33 @@ struct ResourceTailCode {
 }
 
 #[repr(C)]
-struct ProgramUniformArgument {
-    tag: u32,
-    scalar: crate::builtin_types::ScalarEncoding,
+struct ProgramCallInput {
+    index: usize,
+    datasets: usize,
+    textures: usize,
+    uniforms: Span,
 }
 
 #[repr(C)]
-struct ProgramCallLayout {
-    frame: u32,
-    datasets: u32,
-    values: u32,
-    textures: u32,
-    capacity: u64,
+struct ProgramCallHost {
+    ir: dataflow::Host,
+    code: *mut c_void,
+    reserve: unsafe extern "C" fn(*mut c_void, u64) -> *mut u8,
 }
 
 #[repr(C)]
-struct ProgramCallCode {
-    length: u64,
-    function_end: u32,
-    prolog: u32,
+struct ProgramCallImage {
+    code: ResourceCallCode,
     base_field: u64,
     call_field: u64,
+    frame: u32,
+    status: ResourceCallStatus,
+}
+
+unsafe extern "C" fn reserve_program_code(output: *mut c_void, capacity: u64) -> *mut u8 {
+    let code = unsafe { &mut *output.cast::<Vec<u8>>() };
+    code.reserve_exact(capacity as usize);
+    code.as_mut_ptr()
 }
 
 #[repr(C)]
@@ -147,7 +153,7 @@ struct CompletionField {
 }
 
 #[repr(C)]
-struct CompletionCode {
+struct ResourceCallCode {
     length: u64,
     function_end: u32,
     prolog: u32,
@@ -161,18 +167,28 @@ struct CompletionStorage {
 
 #[repr(u32)]
 #[allow(dead_code)]
-enum CompletionStatus {
+enum ResourceCallStatus {
     Complete,
     NumberRange,
     StackRange,
 }
 
+impl ResourceCallStatus {
+    fn check(self, stack_error: &'static str) -> crate::object::Result<()> {
+        match self {
+            Self::Complete => Ok(()),
+            Self::NumberRange => Err("out of range integral type conversion attempted".into()),
+            Self::StackRange => Err(stack_error.into()),
+        }
+    }
+}
+
 #[repr(C)]
 struct CompletionImage {
-    code: CompletionCode,
+    code: ResourceCallCode,
     interval_bytes: u64,
     frame: u32,
-    status: CompletionStatus,
+    status: ResourceCallStatus,
 }
 
 #[repr(C)]
@@ -242,18 +258,8 @@ unsafe extern "C" {
     fn resource_allocate_code(index: u32, output: *mut u8) -> ResourceTailCode;
     #[link_name = "bootstrap.x64_instruction::task_start_code"]
     fn task_start_code(output: *mut u8) -> ResourceTailCode;
-    #[link_name = "bootstrap.x64_instruction::program_call_layout"]
-    fn program_call_layout(datasets: u32, values: u32, textures: u32) -> ProgramCallLayout;
-    #[link_name = "bootstrap.x64_instruction::program_call_code"]
-    fn program_call_code(
-        layout: ProgramCallLayout,
-        program: u32,
-        datasets: u32,
-        arguments: *const ProgramUniformArgument,
-        values: u32,
-        textures: u32,
-        output: *mut u8,
-    ) -> ProgramCallCode;
+    #[link_name = "bootstrap.x64_instruction::emit_program_call"]
+    fn emit_program_call(input: ProgramCallInput, host: ProgramCallHost) -> ProgramCallImage;
     #[link_name = "bootstrap.x64_instruction::emit_completion"]
     fn emit_completion(fields: *const c_void, count: u32, host: CompletionHost) -> CompletionImage;
 }
@@ -313,29 +319,25 @@ pub(super) fn wrappers(
     }
     let base = format!("{prefix}_program_base");
     for (index, (_, program)) in resources.programs.iter().enumerate() {
-        let arguments: Vec<_> = program.uniforms.iter().flat_map(|uniform| &uniform.ty.components)
-            .map(|&(scalar, _)| ProgramUniformArgument {
-                tag: crate::resource::scalar_tag(scalar),
-                scalar: scalar.into(),
-            }).collect();
-        let datasets = u32::try_from(program.buffers.len())?;
-        let values = u32::try_from(arguments.len())?;
-        let textures = u32::try_from(program.textures.len())?;
-        let layout = unsafe { program_call_layout(datasets, values, textures) };
-        if layout.capacity == 0 {
-            return Err("应用程序包装超出 Windows x64 栈位移或代码范围".into());
-        }
-        let frame = layout.frame;
-        let mut code = Vec::with_capacity(layout.capacity as usize);
-        let row = unsafe {
-            let row = program_call_code(layout, u32::try_from(index)?, datasets, arguments.as_ptr(),
-                values, textures, code.as_mut_ptr());
-            code.set_len(row.length as usize);
-            row
+        let input = ProgramCallInput {
+            index,
+            datasets: program.buffers.len(),
+            textures: program.textures.len(),
+            uniforms: Span::slice(&program.uniforms),
         };
+        let mut code = Vec::new();
+        let host = ProgramCallHost {
+            ir: dataflow::HOST,
+            code: std::ptr::from_mut(&mut code).cast(),
+            reserve: reserve_program_code,
+        };
+        let image = unsafe { emit_program_call(input, host) };
+        image.status.check("应用程序包装超出 Windows x64 栈位移或代码范围")?;
+        // B writes the entire wrapper into the original COFF code buffer.
+        unsafe { code.set_len(image.code.length as usize) };
         wrapper(&mut sections, &mut symbols, format!("{prefix}_run_{index}"), code, vec![
-            external(row.base_field, &base), external(row.call_field, "blink_run"),
-        ], Some((row.function_end, call_unwind(row.prolog, frame))));
+            external(image.base_field, &base), external(image.call_field, "blink_run"),
+        ], Some((image.code.function_end, call_unwind(image.code.prolog, image.frame))));
     }
     for (index, fields) in resources.completions.iter().enumerate() {
         let mut output = CompletionOutput {
@@ -355,11 +357,7 @@ pub(super) fn wrappers(
                 relocate: completion_relocate,
             })
         };
-        match image.status {
-            CompletionStatus::Complete => {}
-            CompletionStatus::NumberRange => return Err("out of range integral type conversion attempted".into()),
-            CompletionStatus::StackRange => return Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),
-        }
+        image.status.check("应用完成包装超出 Windows x64 栈位移或代码范围")?;
         // B initialized both original section buffers before returning the layout.
         unsafe {
             output.code.set_len(image.code.length as usize);

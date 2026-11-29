@@ -11,7 +11,7 @@ enum SubgroupOperation:u32 {
 };
 const u32 N_INSTRUCTION=0;const u32 N_ARGUMENT=3;const u32 N_COMPARISON=32;
 const u32 ARGUMENT_REFERENCE=1;const u32 STORAGE_INDEXED=1;
-const u32 N_COMPONENT=16;const u32 N_TILE=25;
+const u32 N_COMPONENT=16;const u32 N_UNIFORM=21;const u32 N_TILE=25;
 const u32 N_MEMORY_ALIAS=11;const u32 N_MEMORY_EFFECT=12;
 const u32 INDEXED_DATA=0;const u32 INDEXED_POINTER=2;const u32 INDEXED_TILE=3;const u32 ALIAS_LOCAL=0;
 const u32 COMPARE_LESS=2;const u32 COMPARE_GREATER=3;const u32 COMPARE_GREATER_EQUAL=5;
@@ -35,6 +35,7 @@ const u32 OP_RAISE=47;const u32 OP_CLEANUP=48;
 
 struct Node { address data; u32 kind; };
 struct Span { address data; usize count; usize stride; };
+Node node_at(Span span,usize index,u32 kind) on cpu;
 // For LoadLocalIndexed and StoreLocalIndexed, first borrows the original u32 byte offset.
 // a/b/c/d retain the register and local-range fields of their respective instruction.
 // ViewLoad.c is the original byte offset. Indexed pointer.b and constant stride.a are byte strides.

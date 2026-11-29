@@ -1,4 +1,5 @@
 //! 模块资源 ABI：标量值与实际字节布局；不传递 Rust 容器表示。
+use crate::builtin_types::ScalarCode;
 use crate::codec::{self, Decode, Encode, Reader, Writer};
 use crate::{TemplateProgram, ir::*, native, spirv};
 #[cfg(feature = "compiler")]
@@ -38,31 +39,17 @@ pub struct DatasetBinding {
     pub handle: u32,
     pub offset: u32,
 }
-pub const F32: u32 = 0;
-pub const U32: u32 = 1;
-pub const I32: u32 = 2;
-pub const BOOL: u32 = 3;
-pub const U64: u32 = 4;
-pub const I64: u32 = 5;
-pub const F64: u32 = 6;
-pub const U8: u32 = 7;
-pub const I8: u32 = 8;
-pub const U16: u32 = 9;
-pub const I16: u32 = 10;
-pub(crate) const fn scalar_tag(scalar: Scalar) -> u32 {
-    match scalar {
-        Scalar::F32 => F32,
-        Scalar::U32 => U32,
-        Scalar::I32 => I32,
-        Scalar::Bool => BOOL,
-        Scalar::U64 => U64,
-        Scalar::I64 => I64, Scalar::F64 => F64,
-        Scalar::U8 => U8,
-        Scalar::I8 => I8,
-        Scalar::U16 => U16,
-        Scalar::I16 => I16,
-    }
-}
+pub const F32: u32 = ScalarCode::F32 as u32;
+pub const U32: u32 = ScalarCode::U32 as u32;
+pub const I32: u32 = ScalarCode::I32 as u32;
+pub const BOOL: u32 = ScalarCode::Bool as u32;
+pub const U64: u32 = ScalarCode::U64 as u32;
+pub const I64: u32 = ScalarCode::I64 as u32;
+pub const F64: u32 = ScalarCode::F64 as u32;
+pub const U8: u32 = ScalarCode::U8 as u32;
+pub const I8: u32 = ScalarCode::I8 as u32;
+pub const U16: u32 = ScalarCode::U16 as u32;
+pub const I16: u32 = ScalarCode::I16 as u32;
 #[derive(Clone, Debug)]
 pub enum Image<P = TemplateProgram, C = native::NativeCode> {
     Cpu(native::ProgramImage<P, C>),
