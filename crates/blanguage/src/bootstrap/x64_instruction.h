@@ -594,13 +594,34 @@ struct RangeProduct {
     RangeShape shape;
     u32 has_values;
     usize words;
+    usize source;
+    usize target;
+};
+struct RangeSource { Node operation; Span buffers; u32 buffer_bytes; u32 stride_field; Host ir; };
+struct RangeLeafStorage {
+    address context;
+    cfn<CollectiveLeafOutput,address,u64> reserve;
+};
+struct CustomSource {
+    address values;
+    address head;
+    usize count_binding;
+    u32 count_word;
+    u32 counted;
 };
 struct RangeSink {
     address context;
-    cfn<u32,address,RangeEntry,RangeDestination,usize> emit;
+    RangeLeafStorage leaf;
+    cfn<void,address,RangeDestination,CollectiveLeaf> publish;
+    cfn<u32,address> map;
+    cfn<u32,address,CustomSource,CpuRangePass,RangeDestination> custom;
 };
-extern "C" RangeProduct emit_ranges(RangeEntry entry, usize words_or_keys, u32 complete, RangeSink sink)
-    on cpu requires nonzero(sink.emit);
+extern "C" CollectiveLeaf emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve);
+extern "C" RangeProduct emit_ranges(RangeSource source, u32 complete, RangeSink sink)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
+    requires nonzero(sink.publish) requires nonzero(sink.map) requires nonzero(sink.custom);
+
 
 struct ScalarLiteral {
     u64 bits;

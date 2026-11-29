@@ -5941,53 +5941,192 @@ bool packet_plan(address context, Span code, PacketPlanHeader header, address ou
     return true;
 }
 
-extern "C" RangeProduct emit_ranges(RangeEntry entry, usize words_or_keys, u32 complete, RangeSink sink)
-    on cpu requires nonzero(sink.emit) {
-    RangeProduct single = RangeProduct(RangeShape::Element, 0, 0u64);
+const u32 RANGE_BUFFER = 20;
+const u32 RANGE_SORT_KEY = 42;
+
+u32 range_record_stride(RangeSource source, usize binding) on cpu
+    requires nonzero(source.ir.inspect) {
+    Span buffers = source.buffers;
+    address buffer = unsafe_address(address_bits(buffers.data) + binding * buffers.stride);
+    return u32(source.ir.inspect(Node(buffer, RANGE_BUFFER)).a);
+}
+
+ScalarEncoding range_scalar(View scalar) on cpu {
+    bool floating = scalar.tag == u32(BuiltinScalar::F32) || scalar.tag == u32(BuiltinScalar::F64);
+    ScalarKind kind = floating ? ScalarKind::Float : (scalar.c != 0u64 ? ScalarKind::Signed : ScalarKind::Unsigned);
+    if (scalar.tag == u32(BuiltinScalar::Bool)) { kind = ScalarKind::Boolean; }
+    return ScalarEncoding(kind, u32(scalar.b));
+}
+
+u32 range_words(usize bytes) on cpu {
+    return u32((bytes + 3u64) / 4u64);
+}
+
+ReductionRange reduction_range_input(View operation, View type, RangeSource source) on cpu
+    requires nonzero(source.ir.inspect) {
+    ScalarEncoding scalar = range_scalar(type);
+    u32 operator = source.ir.inspect(operation.right).tag;
+    u64 identity = collective_identity(CollectiveOperation(operator), scalar.width,
+        u32(scalar.kind == ScalarKind::Signed), u32(scalar.kind == ScalarKind::Float));
+    array<u32,4> offsets = array<u32,4>(0);
+    u32 index = 0;
+    while (index < 4 && u64(index) < operation.first.count) {
+        address component = unsafe_address(address_bits(operation.first.data) + u64(index) * operation.first.stride);
+        offsets[index] = u32(source.ir.inspect(Node(component, N_COMPONENT)).a);
+        index += 1;
+    }
+    return ReductionRange(identity, scalar, u32(operation.a) * source.buffer_bytes,
+        source.stride_field, u32(operation.c), ReductionOperator(operator), u32(operation.first.count), offsets);
+}
+
+CollectiveLeaf plain_range(LeafRange range) on cpu {
+    return CollectiveLeaf(range, range.end, 0u64, 0u64, 0u64);
+}
+
+CollectiveLeaf builtin_range_body(View operation, RangeSource source, RangeEntry entry, usize key,
+    RangeLeafStorage storage) on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) {
+    if (entry == RangeEntry::Reduce) {
+        ReductionRange input = reduction_range_input(operation, source.ir.inspect(operation.left), source);
+        return reduce_range(input, storage.reserve(storage.context, 263u64));
+    }
+    if (entry == RangeEntry::Scan || entry == RangeEntry::ScanAdd ||
+        entry == RangeEntry::SegmentedReduce || entry == RangeEntry::SegmentedFinish) {
+        View type = source.ir.inspect(operation.left);
+        ReductionRange values = reduction_range_input(operation, type, source);
+        u32 target = u32(operation.b) * source.buffer_bytes;
+        u32 target_word = u32(operation.d);
+        u32 parameters = u32(source.buffers.count) * source.buffer_bytes;
+        if (entry == RangeEntry::SegmentedReduce || entry == RangeEntry::SegmentedFinish) {
+            u32 head = unsafe_position<u32>(operation.second.data);
+            SegmentedRange input = SegmentedRange(values, target, target_word, parameters, head, range_words(type.a));
+            return plain_range(segmented_reduce_range(input, u32(entry == RangeEntry::SegmentedFinish),
+                storage.reserve(storage.context, 512u64).range));
+        }
+        ScanRange scan = ScanRange(values, target, target_word, parameters);
+        u32 add = u32(entry == RangeEntry::ScanAdd);
+        if (operation.second.count != 0u64) {
+            SegmentedScanRange input = SegmentedScanRange(scan, unsafe_position<u32>(operation.second.data), range_words(type.a));
+            return plain_range(segmented_scan_range(input, add, storage.reserve(storage.context, 512u64).range));
+        }
+        return scan_range(scan, add, storage.reserve(storage.context, 519u64));
+    }
+    if (entry == RangeEntry::Compact) {
+        return plain_range(compact_count(u32(operation.c) * source.buffer_bytes, source.stride_field,
+            u32(operation.d), storage.reserve(storage.context, 96u64).range));
+    }
+    if (entry == RangeEntry::CompactScatter) {
+        CompactScatter input = CompactScatter(u32(operation.a) * source.buffer_bytes,
+            u32(operation.b) * source.buffer_bytes, u32(operation.c) * source.buffer_bytes,
+            u32(source.buffers.count) * source.buffer_bytes, source.stride_field, u32(operation.d),
+            range_record_stride(source, operation.a));
+        return plain_range(compact_scatter(input, storage.reserve(storage.context, 224u64).range));
+    }
+    if (entry == RangeEntry::SortHistogram) {
+        return plain_range(sort_histogram(source.buffer_bytes, storage.reserve(storage.context, 96u64).range));
+    }
+    if (entry == RangeEntry::SortScatter) {
+        return plain_range(sort_scatter(source.buffer_bytes, storage.reserve(storage.context, 128u64).range));
+    }
+    if (entry == RangeEntry::SortGather) {
+        return plain_range(sort_gather(source.buffer_bytes, source.stride_field, range_record_stride(source, operation.a),
+            storage.reserve(storage.context, 192u64).range));
+    }
+    Span keys = operation.second;
+    address row = unsafe_address(address_bits(keys.data) + key * keys.stride);
+    View field = source.ir.inspect(Node(row, RANGE_SORT_KEY));
+    ScalarEncoding scalar = range_scalar(field);
+    u32 bias = scalar.kind == ScalarKind::Signed ? u32(1u64 << u64(scalar.width - 1)) : 0;
+    SortKeyEmission sort = SortKeyEmission(source.buffer_bytes, source.stride_field, u32(field.a), scalar.width / 8,
+        bias, u32(scalar.kind == ScalarKind::Float), u32(field.d), u32(entry == RangeEntry::Sort));
+    return plain_range(sort_key(sort, storage.reserve(storage.context, 160u64).range));
+}
+
+extern "C" CollectiveLeaf emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve) {
+    if (entry == RangeEntry::SortHistogram) {
+        return plain_range(sort_histogram(source.buffer_bytes, storage.reserve(storage.context, 96u64).range));
+    }
+    if (entry == RangeEntry::SortScatter) {
+        return plain_range(sort_scatter(source.buffer_bytes, storage.reserve(storage.context, 128u64).range));
+    }
+    return builtin_range_body(source.ir.inspect(source.operation), source, entry, key, storage);
+}
+
+void publish_builtin_range(View operation, RangeSource source, RangeEntry entry, usize key,
+    RangeDestination destination, RangeSink sink) on cpu
+    requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve) requires nonzero(sink.publish) {
+    sink.publish(sink.context, destination, builtin_range_body(operation, source, entry, key, sink.leaf));
+}
+
+extern "C" RangeProduct emit_ranges(RangeSource source, u32 complete, RangeSink sink)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
+    requires nonzero(sink.publish) requires nonzero(sink.map) requires nonzero(sink.custom) {
+    View operation = source.ir.inspect(source.operation);
+    RangeEntry entry = RangeEntry(operation.tag);
+    RangeProduct single = RangeProduct(RangeShape::Element, 0, 0u64, operation.a, operation.b);
+    if (entry == RangeEntry::Map) {
+        sink.map(sink.context);
+        return single;
+    }
     if (entry == RangeEntry::Sort) {
-        usize key = words_or_keys - 1u64;
+        usize key = operation.second.count - 1u64;
         RangeDestination first = complete == 0 ? RangeDestination::Main : RangeDestination::Initializers;
-        sink.emit(sink.context, RangeEntry::Sort, first, key);
+        publish_builtin_range(operation, source, entry, key, first, sink);
         if (complete == 0) { return single; }
         while (key != 0u64) {
             key -= 1u64;
-            sink.emit(sink.context, RangeEntry::SortKey, RangeDestination::Initializers, key);
+            publish_builtin_range(operation, source, RangeEntry::SortKey, key, RangeDestination::Initializers, sink);
         }
-        sink.emit(sink.context, RangeEntry::SortHistogram, RangeDestination::Histogram, 0u64);
-        sink.emit(sink.context, RangeEntry::SortScatter, RangeDestination::Scatter, 0u64);
-        sink.emit(sink.context, RangeEntry::SortGather, RangeDestination::Gather, 0u64);
-        return RangeProduct(RangeShape::Sort, 0, 0u64);
-    }
-    if (sink.emit(sink.context, entry, RangeDestination::Main, 0u64) == 0
-        || complete == 0 || entry == RangeEntry::Map) {
-        return single;
+        publish_builtin_range(operation, source, RangeEntry::SortHistogram, 0u64, RangeDestination::Histogram, sink);
+        publish_builtin_range(operation, source, RangeEntry::SortScatter, 0u64, RangeDestination::Scatter, sink);
+        publish_builtin_range(operation, source, RangeEntry::SortGather, 0u64, RangeDestination::Gather, sink);
+        return RangeProduct(RangeShape::Sort, 0, 0u64, operation.a, operation.b);
     }
 
     RangeShape shape = RangeShape::Element;
-    if (entry == RangeEntry::CustomReduce) {
-        sink.emit(sink.context, RangeEntry::ReduceTail, RangeDestination::Tail, 0u64);
-        shape = RangeShape::ReduceTail;
-    } else if (entry == RangeEntry::CustomScan) {
-        if (sink.emit(sink.context, RangeEntry::ScanPrefix, RangeDestination::Tail, 0u64) != 0) {
-            sink.emit(sink.context, RangeEntry::ScanApply, RangeDestination::Apply, 0u64);
+    usize words = 1u64;
+    if (entry == RangeEntry::CustomReduce || entry == RangeEntry::CustomScan || entry == RangeEntry::CustomSegmentedReduce) {
+        bool counted = entry == RangeEntry::CustomSegmentedReduce;
+        address head = operation.second.count != 0u64 ? operation.second.data : address();
+        CustomSource values = CustomSource(operation.left.data, head, operation.c, u32(operation.d), u32(counted));
+        CpuRangePass main = entry == RangeEntry::CustomReduce ? CpuRangePass::Reduce :
+            (counted ? CpuRangePass::SegmentReduce : CpuRangePass::Scan);
+        if (sink.custom(sink.context, values, main, RangeDestination::Main) == 0 || complete == 0) {
+            return single;
         }
-        shape = RangeShape::CustomScan;
-    } else if (entry == RangeEntry::CustomSegmentedReduce) {
-        if (sink.emit(sink.context, RangeEntry::SegmentPrefix, RangeDestination::Tail, 0u64) != 0) {
-            sink.emit(sink.context, RangeEntry::SegmentApply, RangeDestination::Apply, 0u64);
+        words = usize(range_words(source.ir.inspect(operation.left).b));
+        if (entry == RangeEntry::CustomReduce) {
+            sink.custom(sink.context, values, CpuRangePass::ReduceTail, RangeDestination::Tail);
+            shape = RangeShape::ReduceTail;
+        } else {
+            CpuRangePass prefix = counted ? CpuRangePass::SegmentPrefix : CpuRangePass::ScanPrefix;
+            if (sink.custom(sink.context, values, prefix, RangeDestination::Tail) != 0) {
+                CpuRangePass apply = counted ? CpuRangePass::SegmentFinish : CpuRangePass::ScanAdd;
+                sink.custom(sink.context, values, apply, RangeDestination::Apply);
+            }
+            words += counted ? 2u64 : operation.second.count;
+            shape = RangeShape::CustomScan;
         }
-        shape = RangeShape::CustomScan;
-    } else if (entry == RangeEntry::SegmentedReduce) {
-        sink.emit(sink.context, RangeEntry::SegmentedFinish, RangeDestination::Tail, 0u64);
-        shape = RangeShape::SegmentedFinish;
-    } else if (entry == RangeEntry::Scan) {
-        sink.emit(sink.context, RangeEntry::ScanAdd, RangeDestination::Tail, 0u64);
-        shape = RangeShape::ScanAdd;
-    } else if (entry == RangeEntry::Compact) {
-        sink.emit(sink.context, RangeEntry::CompactScatter, RangeDestination::Tail, 0u64);
-        shape = RangeShape::CompactScatter;
+    } else {
+        publish_builtin_range(operation, source, entry, 0u64, RangeDestination::Main, sink);
+        if (complete == 0) { return single; }
+        if (entry == RangeEntry::Compact) {
+            publish_builtin_range(operation, source, RangeEntry::CompactScatter, 0u64, RangeDestination::Tail, sink);
+            shape = RangeShape::CompactScatter;
+        } else {
+            words = usize(range_words(source.ir.inspect(operation.left).a));
+            if (entry == RangeEntry::SegmentedReduce) {
+                publish_builtin_range(operation, source, RangeEntry::SegmentedFinish, 0u64, RangeDestination::Tail, sink);
+                words += 2u64;
+                shape = RangeShape::SegmentedFinish;
+            } else if (entry == RangeEntry::Scan) {
+                publish_builtin_range(operation, source, RangeEntry::ScanAdd, 0u64, RangeDestination::Tail, sink);
+                words += operation.second.count;
+                shape = RangeShape::ScanAdd;
+            }
+        }
     }
-    return RangeProduct(shape, 1, words_or_keys);
+    return RangeProduct(shape, 1, words, operation.a, operation.b);
 }
 
 ScalarValueEncoding value_encoding(BinaryEncoding body, u64 left, bool left_wide,

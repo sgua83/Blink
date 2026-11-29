@@ -10,8 +10,6 @@ mod application;
 #[path="unwind.rs"]
 mod unwind;
 pub(crate) use unwind::{encode as unwind_info, Operation as UnwindOperation};
-#[path="compact.rs"]
-mod compact;
 #[path="custom_reduce.rs"]
 mod custom_reduce;
 #[path="external.rs"]
@@ -26,14 +24,6 @@ pub(crate) mod program;
 #[path="reads.rs"]
 mod reads;
 pub use program::{compile_program, emit};
-#[path="reduce.rs"]
-mod reduce;
-#[path="scan.rs"]
-mod scan;
-#[path="segmented_reduce.rs"]
-mod segmented_reduce;
-#[path="sort.rs"]
-mod sort;
 #[path="structure.rs"]
 mod structure;
 use structure::{ScalarBodyStatus, ScalarHost};
@@ -45,14 +35,14 @@ pub(crate) use application::{
 };
 #[path="tile.rs"]
 mod tile;
-pub use compact::emit_compact_scatter;
 pub use custom_reduce::{
     emit_custom_reduce_tail, emit_custom_scan_add, emit_custom_scan_prefix,
     emit_custom_segmented_finish, emit_custom_segmented_prefix,
 };
-pub use scan::emit_scan_add;
-pub use segmented_reduce::emit_segmented_reduce_finish;
-pub use sort::{emit_sort_gather, emit_sort_histogram, emit_sort_key, emit_sort_scatter};
+pub use program::{
+    emit_compact_scatter, emit_scan_add, emit_segmented_reduce_finish, emit_sort_gather,
+    emit_sort_histogram, emit_sort_key, emit_sort_scatter,
+};
 
 const BUFFER_BYTES: u32 = std::mem::size_of::<BufferAddress>() as u32;
 const BUFFER_STRIDE: u32 = std::mem::offset_of!(BufferAddress, stride) as u32;
@@ -177,56 +167,69 @@ struct CollectiveLeaf {
     region_count: usize,
 }
 
-fn leaf_buffers<T>(body_capacity: usize, emit: impl FnOnce(LeafOutput) -> (LeafRange, T)) -> (NativeCode, T) {
-    let mut bytes = Vec::with_capacity(body_capacity + 16);
-    let mut unwind = Vec::with_capacity(20);
-    let (range, facts) = emit(LeafOutput { image: bytes.as_mut_ptr(), unwind: unwind.as_mut_ptr() });
-    // The B encoder supplies the initialized lengths of the two original buffers.
-    unsafe {
-        bytes.set_len(range.end);
-        unwind.set_len(range.unwind_bytes);
-    }
-    let code = NativeCode {
-        bytes,
-        relocations: Vec::new(),
-        stack_bytes: range.stack_bytes,
-        calls: Vec::new(),
-        function_end: range.end,
-        unwind,
-        tail_regions: Some(Vec::new()),
-        tail_references: Some(Vec::new()),
-        sources: super::CodeSources::Emitted { operation_ranges: None, function_abi: None },
-    };
-    (code, facts)
+struct NativeLeaf {
+    bytes: Vec<u8>,
+    unwind: Vec<u8>,
+    references: [std::mem::MaybeUninit<usize>; 4],
+    regions: [std::mem::MaybeUninit<super::Region>; 2],
 }
 
-fn emit_leaf(body_capacity: usize, emit: impl FnOnce(LeafOutput) -> LeafRange) -> NativeCode {
-    leaf_buffers(body_capacity, |output| (emit(output), ())).0
+impl NativeLeaf {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            unwind: Vec::new(),
+            references: [std::mem::MaybeUninit::uninit(); 4],
+            regions: [std::mem::MaybeUninit::uninit(); 2],
+        }
+    }
+
+    fn storage(&mut self) -> LeafStorage {
+        LeafStorage { context: std::ptr::from_mut(self), reserve: reserve_leaf }
+    }
+
+    unsafe fn finish(&mut self, facts: CollectiveLeaf) -> NativeCode {
+        let tail = unsafe { std::slice::from_raw_parts(self.regions.as_ptr().cast(), facts.region_count) };
+        let fields = unsafe { std::slice::from_raw_parts(self.references.as_ptr().cast(), facts.reference_count) };
+        let references = if fields.is_empty() {
+            Vec::new()
+        } else {
+            vec![super::TailReference { target: facts.literal_target, rel32_fields: fields.to_vec() }]
+        };
+        unsafe {
+            self.bytes.set_len(facts.range.end);
+            self.unwind.set_len(facts.range.unwind_bytes);
+        }
+        NativeCode {
+            bytes: std::mem::take(&mut self.bytes),
+            relocations: Vec::new(),
+            stack_bytes: facts.range.stack_bytes,
+            calls: Vec::new(),
+            function_end: facts.function_end,
+            unwind: std::mem::take(&mut self.unwind),
+            tail_regions: Some(tail.to_vec()),
+            tail_references: Some(references),
+            sources: super::CodeSources::Emitted { operation_ranges: None, function_abi: None },
+        }
+    }
 }
 
-fn emit_collective_leaf(body_capacity: usize, emit: impl FnOnce(CollectiveLeafOutput) -> CollectiveLeaf) -> NativeCode {
-    let mut references = [std::mem::MaybeUninit::<usize>::uninit(); 4];
-    let mut regions = [std::mem::MaybeUninit::<super::Region>::uninit(); 2];
-    let (mut code, facts) = leaf_buffers(body_capacity + 7, |range| {
-        let facts = emit(CollectiveLeafOutput {
-            range,
-            references: references.as_mut_ptr().cast(),
-            regions: regions.as_mut_ptr().cast(),
-        });
-        (facts.range, facts)
-    });
-    code.function_end = facts.function_end;
-    if facts.reference_count != 0 {
-        // Only the reported prefixes of these output rows have been written.
-        let fields = unsafe { std::slice::from_raw_parts(references.as_ptr().cast(), facts.reference_count) };
-        let tail = unsafe { std::slice::from_raw_parts(regions.as_ptr().cast(), facts.region_count) };
-        code.tail_regions = Some(tail.to_vec());
-        code.tail_references = Some(vec![super::TailReference {
-            target: facts.literal_target,
-            rel32_fields: fields.to_vec(),
-        }]);
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LeafStorage {
+    context: *mut NativeLeaf,
+    reserve: unsafe extern "C" fn(*mut NativeLeaf, usize) -> CollectiveLeafOutput,
+}
+
+unsafe extern "C" fn reserve_leaf(leaf: *mut NativeLeaf, body_capacity: usize) -> CollectiveLeafOutput {
+    let leaf = unsafe { &mut *leaf };
+    leaf.bytes.reserve(body_capacity + 16);
+    leaf.unwind.reserve(20);
+    CollectiveLeafOutput {
+        range: LeafOutput { image: leaf.bytes.as_mut_ptr(), unwind: leaf.unwind.as_mut_ptr() },
+        references: leaf.references.as_mut_ptr().cast(),
+        regions: leaf.regions.as_mut_ptr().cast(),
     }
-    code
 }
 
 struct Emitter<'a> {

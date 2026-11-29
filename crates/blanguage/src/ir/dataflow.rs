@@ -4,7 +4,7 @@
 use super::*;
 use crate::builtin_types::ScalarCode;
 use tile::TileGroup;
-use std::{ffi::c_void, marker::PhantomData, mem::{MaybeUninit, size_of}, ptr};
+use std::{ffi::c_void, marker::PhantomData, mem::{MaybeUninit, size_of}, ptr, slice};
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -13,7 +13,7 @@ enum Kind {
     Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor, Words3,
     Component, Stage, RayRange, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
-    TilePublication, TileCollective, Type,
+    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -25,6 +25,10 @@ impl Node {
     pub(crate) fn call(value: &Call) -> Self { Self::of(value, Kind::Call) }
     pub(crate) fn ty(value: &Ty) -> Self { Self::of(value, Kind::Type) }
     pub(crate) fn operation(value: &Operation) -> Self { Self::of(value, Kind::Operation) }
+    pub(crate) fn scan(value: &Scan) -> Self { Self::of(value, Kind::Scan) }
+    pub(crate) fn segmented(value: &SegmentedReduction) -> Self { Self::of(value, Kind::SegmentedReduction) }
+    pub(crate) fn compaction(value: &Compaction) -> Self { Self::of(value, Kind::Compaction) }
+    pub(crate) fn sorting(value: &Sorting) -> Self { Self::of(value, Kind::Sorting) }
     pub(crate) const EMPTY: Self = Self { data: ptr::null(), kind: Kind::Instruction };
 }
 #[derive(Clone, Copy)]
@@ -318,37 +322,40 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.left = Node::of(&stage.operation, Kind::Operation);
             view.second = Span::slice(&stage.registers); view.c = ptr::from_ref(&stage.locals).addr(); view
         }
-        Kind::Operation => {
-            let pair = |tag, source, target| { let mut view = View::tag(tag); view.a = source; view.b = target; view };
-            let typed = |tag, values: &Reduction, ty: &Ty| {
-                let mut view = pair(tag, values.source, values.target);
-                view.first = Span::slice(&ty.components);
-                view.left = Node::of(ty, Kind::FirstComponentScalar); view
-            };
-            let custom = |tag, values: &CustomReduction| {
-                let mut view = pair(tag, values.fields.source, values.fields.target);
-                view.left = Node::of(values, Kind::CustomReduction); view
-            };
-            match unsafe { &*node.data.cast::<Operation>() } {
-                Operation::Map => View::tag(0),
-                Operation::Reduce(v) => typed(1, &v.fields, &v.ty),
-                Operation::CustomReduce(v) => custom(2, v),
-                Operation::CustomScan(v) => custom(3, &v.values),
-                Operation::CustomSegmentedReduce(v) => custom(4, &v.values),
-                Operation::SegmentedReduce(v) => typed(5, &v.values.fields, &v.values.ty),
-                Operation::ScanExclusive(v) => typed(6, &v.values, &v.ty),
-                Operation::Compact(v) => {
-                    let mut view = pair(7, v.source, v.target);
-                    view.c = v.flags;
-                    view.d = v.flag_word as usize;
-                    view
-                }
-                Operation::StableSort(v) => pair(8, v.source, v.target),
+        Kind::Operation => match unsafe { &*node.data.cast::<Operation>() } {
+            Operation::Map => View::tag(0),
+            Operation::Reduce(v) => numeric_range(1, &v.fields, &v.ty, &v.operator, &[]),
+            Operation::CustomReduce(v) => custom_range(2, v, &[]),
+            Operation::CustomScan(v) => custom_range(3, &v.values, v.head_word.as_slice()),
+            Operation::CustomSegmentedReduce(v) => {
+                let mut view = custom_range(4, &v.values, slice::from_ref(&v.head_word));
+                view.c = v.count.binding;
+                view.d = v.count.word as usize;
+                view
             }
+            Operation::SegmentedReduce(v) => segmented_range(v),
+            Operation::ScanExclusive(v) => scan_range(v),
+            Operation::Compact(v) => compaction_range(v),
+            Operation::StableSort(v) => sort_range(v),
+        }
+        Kind::CollectiveOperator => View::tag(unsafe { *node.data.cast::<CollectiveOperator>() } as u32),
+        Kind::Scan => scan_range(unsafe { &*node.data.cast::<Scan>() }),
+        Kind::SegmentedReduction => segmented_range(unsafe { &*node.data.cast::<SegmentedReduction>() }),
+        Kind::Compaction => compaction_range(unsafe { &*node.data.cast::<Compaction>() }),
+        Kind::Sorting => sort_range(unsafe { &*node.data.cast::<Sorting>() }),
+        Kind::SortKey => {
+            let &(word, scalar, order) = unsafe { &*node.data.cast::<(u32, Scalar, SortOrder)>() };
+            let mut view = View::tag(ScalarCode::from(scalar) as u32);
+            view.a = word as usize;
+            view.b = scalar.bit_width() as usize;
+            view.c = usize::from(scalar.is_signed());
+            view.d = usize::from(order == SortOrder::Descending);
+            view
         }
         Kind::Buffer => {
             let value = unsafe { &*node.data.cast::<Buffer>() };
-            let mut view = View::tag(0); view.first = Span::slice(&value.ty.components); view
+            let mut view = View::tag(0); view.first = Span::slice(&value.ty.components);
+            view.a = value.stride as usize; view
         }
         Kind::PageBuffer => {
             let buffer = unsafe { &*node.data.cast::<Buffer>() };
@@ -400,7 +407,8 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::CustomReduction => {
             let value = unsafe { &*node.data.cast::<CustomReduction>() };
             let mut view = View::tag(0); view.left = Node::of(&value.identity, Kind::ValueCode);
-            view.right = Node::of(&value.combine, Kind::ValueCode); view.first = Span::slice(value.project.as_slice()); view.a = value.ty.components.len(); view
+            view.right = Node::of(&value.combine, Kind::ValueCode); view.first = Span::slice(value.project.as_slice());
+            view.a = value.ty.components.len(); view.b = value.ty.size as usize; view
         }
         Kind::Registers => {
             let values = unsafe { &*node.data.cast::<Vec<Reg>>() };
@@ -409,7 +417,12 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::Scalar => View::tag(crate::builtin_types::ScalarCode::from(unsafe { *node.data.cast::<Scalar>() }) as u32),
         Kind::FirstComponentScalar => {
             let ty = unsafe { &*node.data.cast::<Ty>() };
-            View::tag(crate::builtin_types::ScalarCode::from(ty.components[0].0) as u32)
+            let scalar = ty.components[0].0;
+            let mut view = View::tag(ScalarCode::from(scalar) as u32);
+            view.a = ty.size as usize;
+            view.b = scalar.bit_width() as usize;
+            view.c = usize::from(scalar.is_signed());
+            view
         }
         Kind::Tile => {
             let tile = unsafe { &*node.data.cast::<Tile>() };
@@ -426,6 +439,53 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let mut view = View::tag(0); view.a = range.start; view.b = range.end; view
         }
     }
+}
+
+fn range_bindings(tag: u32, source: usize, target: usize) -> View {
+    let mut view = View::tag(tag);
+    view.a = source;
+    view.b = target;
+    view
+}
+
+fn numeric_range(tag: u32, fields: &Reduction, ty: &Ty, operator: &CollectiveOperator, head: &[u32]) -> View {
+    let mut view = range_bindings(tag, fields.source, fields.target);
+    view.c = fields.source_word as usize;
+    view.d = fields.target_word as usize;
+    view.first = Span::slice(&ty.components);
+    view.second = Span::slice(head);
+    view.left = Node::of(ty, Kind::FirstComponentScalar);
+    view.right = Node::of(operator, Kind::CollectiveOperator);
+    view
+}
+
+fn scan_range(value: &Scan) -> View {
+    numeric_range(6, &value.values, &value.ty, &value.operator, value.head_word.as_slice())
+}
+
+fn segmented_range(value: &SegmentedReduction) -> View {
+    let values = &value.values;
+    numeric_range(5, &values.fields, &values.ty, &values.operator, slice::from_ref(&value.head_word))
+}
+
+fn custom_range(tag: u32, value: &CustomReduction, head: &[u32]) -> View {
+    let mut view = range_bindings(tag, value.fields.source, value.fields.target);
+    view.left = Node::of(value, Kind::CustomReduction);
+    view.second = Span::slice(head);
+    view
+}
+
+fn compaction_range(value: &Compaction) -> View {
+    let mut view = range_bindings(7, value.source, value.target);
+    view.c = value.flags;
+    view.d = value.flag_word as usize;
+    view
+}
+
+fn sort_range(value: &Sorting) -> View {
+    let mut view = range_bindings(8, value.source, value.target);
+    view.second = Span::slice(&value.keys);
+    view
 }
 
 fn binary_code(op: BinaryOp) -> u32 {
