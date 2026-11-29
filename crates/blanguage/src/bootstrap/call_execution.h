@@ -61,3 +61,10 @@ struct DomainWriteFacts {u64 regions;u32 output;};
 enum DomainWriteNeed:u32 {Proof=0;Region=1;Complete=2;};
 struct DomainWriteStep {DomainExecutionCursor cursor;DomainWriteNeed need;};
 extern "C" DomainWriteStep domain_write_step(DomainExecutionCursor state,DomainWriteFacts facts) on cpu;
+
+enum ContractQuery:u32 { ReadOnly=0; ReferenceWrites=1; };
+enum ContractEffectKind:u32 { End=0; Neutral=1; Ownership=2; Resource=3; Memory=4; Dataset=5; WrittenPosition=6; };
+struct ContractEffect { ContractEffectKind kind; CallAccess access; address borrow; };
+extern "C" bool classify_contract_access(address context, ContractQuery query,
+    cfn<ContractEffect,address> next, cfn<bool,address> reference) on cpu
+    requires nonzero(next) requires nonzero(reference);

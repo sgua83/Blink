@@ -308,3 +308,24 @@ extern "C" DomainWriteStep domain_write_step(DomainExecutionCursor state,DomainW
  if(cursor.index<facts.regions){cursor.phase=2;return DomainWriteStep(cursor,DomainWriteNeed::Region);}
  return DomainWriteStep(cursor,DomainWriteNeed::Complete);
 }
+
+extern "C" bool classify_contract_access(address context, ContractQuery query,
+    cfn<ContractEffect,address> next, cfn<bool,address> reference) on cpu
+    requires nonzero(next) requires nonzero(reference) {
+    let only_references = query == ContractQuery::ReferenceWrites;
+    while (true) {
+        let effect = next(context);
+        if (effect.kind == ContractEffectKind::End) { return true; }
+        if (effect.kind == ContractEffectKind::Ownership) { return false; }
+        if (effect.kind == ContractEffectKind::Resource && only_references) { return false; }
+        if (effect.kind == ContractEffectKind::Memory || effect.kind == ContractEffectKind::Dataset) {
+            let writes = effect.access == CallAccess::Write || effect.access == CallAccess::InOut || effect.access == CallAccess::Atomic;
+            if (writes && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference(effect.borrow))) {
+                return false;
+            }
+        }
+        if (effect.kind == ContractEffectKind::WrittenPosition && (!only_references || !reference(effect.borrow))) {
+            return false;
+        }
+    }
+}

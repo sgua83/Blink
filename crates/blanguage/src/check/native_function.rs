@@ -40,23 +40,85 @@ struct PendingProgram {
     deferred_source: Option<std::path::PathBuf>,
 }
 
+#[repr(u32)]
+enum ContractQuery { ReadOnly, ReferenceWrites }
+
+#[repr(u32)]
+enum ContractEffectKind { End, Neutral, Ownership, Resource, Memory, Dataset, WrittenPosition }
+
+#[repr(C)]
+struct ContractEffect {
+    kind: ContractEffectKind,
+    access: Access,
+    borrow: *const view::Borrow,
+}
+
+unsafe extern "C" fn next_contract_effect(context: *mut c_void) -> ContractEffect {
+    use self::ContractEffectKind as Kind;
+    use view_contracts::Access as Effect;
+
+    let items = unsafe { &mut *context.cast::<std::collections::btree_set::Iter<'_, Effect>>() };
+    let none = std::ptr::null();
+    let (kind, access, borrow) = match items.next() {
+        None => (Kind::End, Access::Value, none),
+        Some(Effect::Resource { kind: view::Exclusion::Ownership, .. }) => (Kind::Ownership, Access::Value, none),
+        Some(Effect::Resource { kind: view::Exclusion::Position(_), .. }) => (Kind::Neutral, Access::Value, none),
+        Some(Effect::Resource { .. }) => (Kind::Resource, Access::Value, none),
+        Some(Effect::Memory { access, borrows, .. }) => (Kind::Memory, *access, std::ptr::from_ref(borrows)),
+        Some(Effect::Dataset { access, .. }) => (Kind::Dataset, *access, none),
+        Some(Effect::Position { position, borrows, .. }) if position.written.is_some() =>
+            (Kind::WrittenPosition, Access::Value, std::ptr::from_ref(borrows)),
+        Some(Effect::Position { .. } | Effect::Initialized { .. } | Effect::Stored { .. }) =>
+            (Kind::Neutral, Access::Value, none),
+    };
+    ContractEffect { kind, access, borrow }
+}
+
+unsafe extern "C" fn reference_sources(borrow: *const view::Borrow) -> bool {
+    fn references(borrow: &view::Borrow) -> bool {
+        borrow.inputs.is_empty() && borrow.calls.is_empty() && borrow.sources.iter().all(|source| match source {
+            view::Source::Parameter(ValueIdentity::ParameterStorage(_), _) => true,
+            view::Source::Position(origin) => origin.words.len() == origin.layout.parts.len()
+                && origin.words.iter().zip(origin.layout.parts.iter()).all(|(word, (scalar, _))| {
+                    u64::from(*word) + u64::from(scalar.size()) <= u64::from(origin.base.size)
+                })
+                && match &origin.root {
+                    address::Root::Parameter(_) => true,
+                    address::Root::Derived(borrow) => references(borrow),
+                    _ => false,
+                },
+            _ => false,
+        })
+    }
+    references(unsafe { &*borrow })
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_execution::classify_contract_access"]
+    fn classify_contract_access(
+        context: *mut c_void,
+        query: ContractQuery,
+        next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
+        reference: unsafe extern "C" fn(*const view::Borrow) -> bool,
+    ) -> bool;
+}
+
+fn contract_access(access: Option<&BTreeSet<view_contracts::Access>>, query: ContractQuery) -> bool {
+    access.is_some_and(|access| {
+        let mut items = access.iter();
+        unsafe {
+            classify_contract_access(std::ptr::from_mut(&mut items).cast(), query, next_contract_effect, reference_sources)
+        }
+    })
+}
+
 impl Module {
     fn access(&self, name: &str) -> Option<&BTreeSet<view_contracts::Access>> {
         self.units.get(name)?.as_ref()?.contract.view_access.as_ref()
     }
 
-    fn read_access(access: Option<&BTreeSet<view_contracts::Access>>) -> bool {
-        access.is_some_and(|access| access.iter().all(|access| match access {
-            view_contracts::Access::Resource { kind, .. } => *kind != view::Exclusion::Ownership,
-            view_contracts::Access::Memory { access, .. } => !access.writes(),
-            view_contracts::Access::Position { position, .. } => position.written.is_none(),
-            view_contracts::Access::Dataset { access, .. } => !access.writes(),
-            view_contracts::Access::Initialized { .. } | view_contracts::Access::Stored { .. } => true,
-        }))
-    }
-
     pub(super) fn read_only(&self, name: &str) -> bool {
-        Self::read_access(self.access(name))
+        contract_access(self.access(name), ContractQuery::ReadOnly)
     }
 
     fn effect_access(&self, world: &World, name: &str) -> Result<Option<&BTreeSet<view_contracts::Access>>> {
@@ -72,11 +134,11 @@ impl Module {
     }
 
     pub(super) fn effect_read_only(&self, world: &World, name: &str) -> Result<bool> {
-        Ok(Self::read_access(self.effect_access(world, name)?))
+        Ok(contract_access(self.effect_access(world, name)?, ContractQuery::ReadOnly))
     }
 
     pub(super) fn effect_writes_only_references(&self, world: &World, name: &str) -> Result<bool> {
-        Ok(Self::reference_access(self.effect_access(world, name)?))
+        Ok(contract_access(self.effect_access(world, name)?, ContractQuery::ReferenceWrites))
     }
     fn reference_read_only(&self,name:&str)->bool {
         fn read_only(borrow:&view::Borrow)->bool {
@@ -102,31 +164,9 @@ impl Module {
         self.read_only(name)&&self.units[name].as_ref().unwrap().contract.returned.as_ref().is_none_or(returned_read_only)
     }
     pub(super) fn writes_only_references(&self, name: &str) -> bool {
-        Self::reference_access(self.access(name))
+        contract_access(self.access(name), ContractQuery::ReferenceWrites)
     }
 
-    fn reference_access(access: Option<&BTreeSet<view_contracts::Access>>) -> bool {
-        fn references(borrow:&view::Borrow)->bool {
-            borrow.inputs.is_empty()&&borrow.calls.is_empty()&&borrow.sources.iter().all(|source|match source {
-                view::Source::Parameter(ValueIdentity::ParameterStorage(_),_)=>true,
-                view::Source::Position(origin)=>origin.words.len()==origin.layout.parts.len()
-                    && origin.words.iter().zip(origin.layout.parts.iter()).all(|(word,(scalar,_))|u64::from(*word)+u64::from(scalar.size())<=u64::from(origin.base.size))
-                    && match &origin.root {
-                        address::Root::Parameter(_)=>true,
-                        address::Root::Derived(borrow)=>references(borrow),
-                        _=>false,
-                    },
-                _=>false,
-            })
-        }
-        access.is_some_and(|access| access.iter().all(|access| match access {
-                view_contracts::Access::Resource{kind,..}=>matches!(kind,view::Exclusion::Position(_)),
-                view_contracts::Access::Memory{access,borrows,..}=>!access.writes()||references(borrows),
-                view_contracts::Access::Dataset{access,..}=>!access.writes(),
-                view_contracts::Access::Initialized{..}|view_contracts::Access::Stored{..}=>true,
-                view_contracts::Access::Position{position,borrows,..}=>position.written.is_none()||references(borrows),
-            }))
-    }
     #[inline(never)]
     fn declare(&mut self, name: &str) -> bool {
         if self.units.contains_key(name) {
