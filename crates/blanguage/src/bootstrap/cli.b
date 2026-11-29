@@ -678,7 +678,7 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
     return result;
 }
 
-extern "C" CompileCommandLine parse_compile_arguments(address arguments, u64 count, OperandSink operands, u32 inherited) on cpu
+CompileCommandLine parse_compile_arguments(address arguments, u64 count, OperandSink operands, u32 inherited) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor) {
     CompileCommandLine result = CompileCommandLine(
         CompileCommand::Unknown, CompileError::None, CompileError::None, 0,
@@ -761,6 +761,47 @@ extern "C" CompileCommandLine parse_compile_arguments(address arguments, u64 cou
         if (argument_at(arguments, result.entry_index).text == 0u64) { result.error = CompileError::EntryText; }
     }
     return result;
+}
+
+extern "C" void run_compile_command(address arguments, u64 count, OperandSink operands, u32 inherited,
+    CompileDispatchHost host) on cpu
+    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
+    requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
+    requires nonzero(host.inputs) requires nonzero(host.x64) requires nonzero(host.image)
+    requires nonzero(host.code) requires nonzero(host.spirv) requires nonzero(host.with_compiler)
+    requires nonzero(host.layout) requires nonzero(host.ir) requires nonzero(host.object) requires nonzero(host.program_command) {
+    CompileCommandLine line = parse_compile_arguments(arguments, count, operands, inherited);
+    if (line.prefix_error != CompileError::None) {
+        host.diagnostic(host.context, line.prefix_error, line.error_index);
+        return;
+    }
+
+    CompileCommand command = line.command;
+    if (command == CompileCommand::Version) {
+        host.version(host.context);
+    } else if (command == CompileCommand::Help) {
+        host.help(host.context);
+    } else if (command == CompileCommand::X64) {
+        host.x64(host.context);
+    } else if (command == CompileCommand::Code) {
+        host.code(host.context);
+    } else if (command == CompileCommand::Inputs || command == CompileCommand::Image || command == CompileCommand::Spirv) {
+        if (line.error != CompileError::None) {
+            host.diagnostic(host.context, line.error, line.error_index);
+        } else if (command == CompileCommand::Inputs) {
+            host.inputs(host.context, line.source_index);
+        } else if (command == CompileCommand::Image) {
+            host.image(host.context, line.source_index, line.output_index);
+        } else {
+            host.spirv(host.context, line.source_index);
+        }
+    } else {
+        cfn<void,address,address,address> action = host.program_command;
+        if (command == CompileCommand::Layout) { action = host.layout; }
+        else if (command == CompileCommand::Ir) { action = host.ir; }
+        else if (command == CompileCommand::Object) { action = host.object; }
+        host.with_compiler(host.context, address_of(line), action);
+    }
 }
 
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu

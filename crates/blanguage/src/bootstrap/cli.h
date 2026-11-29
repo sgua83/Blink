@@ -148,9 +148,31 @@ extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.write);
 
-// The caller owns the operands received synchronously during parsing.
-extern "C" CompileCommandLine parse_compile_arguments(address arguments, u64 count, OperandSink operands, u32 inherited) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor);
+struct CompileDispatchHost {
+    address context;
+    cfn<void,address,CompileError,u64> diagnostic;
+    cfn<void,address> version;
+    cfn<void,address> help;
+    cfn<void,address,u64> inputs;
+    cfn<void,address> x64;
+    cfn<void,address,u64,u64> image;
+    cfn<void,address> code;
+    cfn<void,address,u64> spirv;
+    cfn<void,address,address,cfn<void,address,address,address>> with_compiler;
+    cfn<void,address,address,address> layout;
+    cfn<void,address,address,address> ir;
+    cfn<void,address,address,address> object;
+    cfn<void,address,address,address> program_command;
+};
+
+// Arguments and operand storage belong to the caller for the synchronous command.
+extern "C" void run_compile_command(address arguments, u64 count, OperandSink operands, u32 inherited,
+    CompileDispatchHost host) on cpu
+    requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
+    requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
+    requires nonzero(host.inputs) requires nonzero(host.x64) requires nonzero(host.image)
+    requires nonzero(host.code) requires nonzero(host.spirv) requires nonzero(host.with_compiler)
+    requires nonzero(host.layout) requires nonzero(host.ir) requires nonzero(host.object) requires nonzero(host.program_command);
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };

@@ -70,10 +70,8 @@ unsafe fn parsed_text(arg: &OsStr) -> &str {
 }
 
 #[derive(Clone, Copy)]
-#[repr(u32)]
-enum CompileCommand {
-    Unknown, Version, Help, Inputs, X64, Image, Code, Spirv, Layout, Ir, Object, Check, Build,
-}
+#[repr(transparent)]
+struct CompileCommand(u32);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -117,14 +115,36 @@ struct CompileCommandLine {
     has_parameter_limit: u64,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.cli::parse_compile_arguments"]
-    fn parse_compile_arguments(
+type CommandResult = Result<(), Box<dyn std::error::Error>>;
+type CompilerAction = unsafe extern "C-unwind" fn(*mut c_void, *const c_void, &CompileCommandLine);
+
+#[repr(C)]
+struct CompileDispatchHost {
+    context: *mut c_void,
+    diagnostic: unsafe extern "C-unwind" fn(*mut c_void, CompileError, usize),
+    version: unsafe extern "C-unwind" fn(*mut c_void),
+    help: unsafe extern "C-unwind" fn(*mut c_void),
+    inputs: unsafe extern "C-unwind" fn(*mut c_void, usize),
+    x64: unsafe extern "C-unwind" fn(*mut c_void),
+    image: unsafe extern "C-unwind" fn(*mut c_void, usize, usize),
+    code: unsafe extern "C-unwind" fn(*mut c_void),
+    spirv: unsafe extern "C-unwind" fn(*mut c_void, usize),
+    with_compiler: unsafe extern "C-unwind" fn(*mut c_void, &CompileCommandLine, CompilerAction),
+    layout: CompilerAction,
+    ir: CompilerAction,
+    object: CompilerAction,
+    program_command: CompilerAction,
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "bootstrap.cli::run_compile_command"]
+    fn run_compile_command(
         arguments: *const Argument,
         count: usize,
         operands: OperandSink,
         inherited: u32,
-    ) -> CompileCommandLine;
+        host: CompileDispatchHost,
+    );
 }
 
 #[repr(C)]
@@ -216,7 +236,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+struct CompileInvocation<'a> {
+    args: &'a [OsString],
+    arguments: &'a [Argument],
+    operands: &'a mut Operands,
+    result: CommandResult,
+}
+
+fn run() -> CommandResult {
     let args = process_arguments::read();
     let arguments: Vec<_> = args.iter().map(|arg| {
         let bytes = arg.as_encoded_bytes();
@@ -224,52 +251,114 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }).collect();
     let inherited = std::env::var_os(worker_protocol::BOOTSTRAP_JOBSERVER).as_deref() == Some(OsStr::new("1"));
     let mut operands = Operands::default();
-    // The original argument bytes and operand receiver stay live through parsing.
-    let line = unsafe {
-        parse_compile_arguments(arguments.as_ptr(), args.len(), operands.sink(), u32::from(inherited))
+    let mut invocation = CompileInvocation {
+        args: &args, arguments: &arguments, operands: &mut operands, result: Ok(()),
     };
-    line.prefix_error.result(&args, line.error_index)?;
-    match line.command {
-        CompileCommand::Version => {
-            println!("Blink compiler {}", include_str!("../../../VERSION").trim());
-            return Ok(());
-        }
-        CompileCommand::Help => {
-            unsafe { write_compile_help(std::ptr::null_mut(), print_compile_help); }
-            println!("{}", worker_protocol::BOOTSTRAP_JOBSERVER_HELP);
-            return Ok(());
-        }
-        CompileCommand::Inputs => {
-            line.error.result(&args, line.error_index)?;
-            return input_facts::print(Path::new(&args[line.source_index]));
-        }
-        CompileCommand::X64 => return x64_facts::print(&args, &arguments),
-        CompileCommand::Image => {
-            line.error.result(&args, line.error_index)?;
-            return image_export::export(Path::new(&args[line.source_index]), Path::new(&args[line.output_index]));
-        }
-        CompileCommand::Code => return code_facts::print(&args, &arguments),
-        CompileCommand::Spirv => {
-            line.error.result(&args, line.error_index)?;
-            return spirv_facts::print(Path::new(&args[line.source_index]));
-        }
-        _ => {}
-    }
+    let host = CompileDispatchHost {
+        context: std::ptr::from_mut(&mut invocation).cast(),
+        diagnostic: command_diagnostic,
+        version: command_version,
+        help: command_help,
+        inputs: command_inputs,
+        x64: command_x64,
+        image: command_image,
+        code: command_code,
+        spirv: command_spirv,
+        with_compiler: with_compiler,
+        layout: command_layout,
+        ir: command_ir,
+        object: command_object,
+        program_command: command_program,
+    };
+    // B parses into the original operands before synchronously using the invocation.
+    unsafe { run_compile_command(arguments.as_ptr(), arguments.len(), invocation.operands.sink(), u32::from(inherited), host); }
+    invocation.result
+}
 
-    let compiler = line.compiler(std::mem::take(&mut operands.processors))?;
-    match line.command {
-        CompileCommand::Layout => return layout_facts::print(
-            &compiler, &args[line.command_index..], &arguments[line.command_index..],
-        ),
-        CompileCommand::Ir => return ir_facts::print(
-            &compiler, &args[line.command_index..], &arguments[line.command_index..],
-        ),
-        CompileCommand::Object => return build_object(&compiler, &args, operands, &line),
-        _ => line.error.result(&args, line.error_index)?,
-    }
+unsafe extern "C-unwind" fn command_diagnostic(context: *mut c_void, error: CompileError, index: usize) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = Err(error.message(invocation.args, index));
+}
+
+unsafe extern "C-unwind" fn command_version(_: *mut c_void) {
+    println!("Blink compiler {}", include_str!("../../../VERSION").trim());
+}
+
+unsafe extern "C-unwind" fn command_help(_: *mut c_void) {
+    unsafe { write_compile_help(std::ptr::null_mut(), print_compile_help); }
+    println!("{}", worker_protocol::BOOTSTRAP_JOBSERVER_HELP);
+}
+
+unsafe extern "C-unwind" fn command_inputs(context: *mut c_void, source: usize) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = input_facts::print(Path::new(&invocation.args[source]));
+}
+
+unsafe extern "C-unwind" fn command_x64(context: *mut c_void) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = x64_facts::print(invocation.args, invocation.arguments);
+}
+
+unsafe extern "C-unwind" fn command_image(context: *mut c_void, source: usize, output: usize) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = image_export::export(Path::new(&invocation.args[source]), Path::new(&invocation.args[output]));
+}
+
+unsafe extern "C-unwind" fn command_code(context: *mut c_void) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = code_facts::print(invocation.args, invocation.arguments);
+}
+
+unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, source: usize) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = spirv_facts::print(Path::new(&invocation.args[source]));
+}
+
+unsafe extern "C-unwind" fn with_compiler(context: *mut c_void, line: &CompileCommandLine, action: CompilerAction) {
+    let compiler = {
+        let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+        match line.compiler(std::mem::take(&mut invocation.operands.processors)) {
+            Ok(compiler) => compiler,
+            Err(error) => {
+                invocation.result = Err(error.into());
+                return;
+            }
+        }
+    };
+    unsafe { action(context, std::ptr::from_ref(&compiler).cast(), line); }
+}
+
+unsafe extern "C-unwind" fn command_layout(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
+    let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    let start = line.command_index;
+    invocation.result = layout_facts::print(compiler, &invocation.args[start..], &invocation.arguments[start..]);
+}
+
+unsafe extern "C-unwind" fn command_ir(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
+    let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    let start = line.command_index;
+    invocation.result = ir_facts::print(compiler, &invocation.args[start..], &invocation.arguments[start..]);
+}
+
+unsafe extern "C-unwind" fn command_object(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
+    let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = build_object(compiler, invocation.args, invocation.operands, line);
+}
+
+unsafe extern "C-unwind" fn command_program(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
+    let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = run_program(compiler, invocation.args, line);
+}
+
+fn run_program(compiler: &blanguage::Compiler, args: &[OsString], line: &CompileCommandLine) -> CommandResult {
+    line.error.result(args, line.error_index)?;
     let path = Path::new(&args[line.source_index]);
     let root = args.get(line.root_index).map(Path::new).unwrap_or_else(|| path.parent().unwrap());
-    let mut program = ProgramCommand { compiler: &compiler, args: &args, path, root, compilation: None, error: None };
+    let mut program = ProgramCommand { compiler, args, path, root, compilation: None, error: None };
     let host = ProgramCommandHost {
         context: std::ptr::from_mut(&mut program).cast(),
         compile: compile_programs,
@@ -438,10 +527,10 @@ struct ObjectCommand<'a> {
 fn build_object(
     compiler: &blanguage::Compiler,
     args: &[OsString],
-    operands: Operands,
+    operands: &Operands,
     line: &CompileCommandLine,
 ) -> ObjectCommandResult {
-    let mut command = ObjectCommand { compiler, args, operands: &operands, imports: Vec::new(), result: Ok(()) };
+    let mut command = ObjectCommand { compiler, args, operands, imports: Vec::new(), result: Ok(()) };
     let host = ObjectCommandHost { import_interface, diagnostic: object_diagnostic, compile: compile_requested_object };
     unsafe {
         run_object_command(line, operands.imports.as_ptr(), operands.imports.len(),
