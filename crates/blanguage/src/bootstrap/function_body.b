@@ -1785,28 +1785,41 @@ extern "C" RecordConstructStep record_construct_step(Cursor cursor,RecordConstru
    if(facts.matrix!=0){return RecordConstructStep(c,RecordConstructNeed::Matrix,0);}
    if(facts.c_function!=0||facts.numeric!=0){return RecordConstructStep(c,RecordConstructNeed::Numeric,0);}
    if(facts.array==0){return RecordConstructStep(c,RecordConstructNeed::Record,0);}
-   if(facts.arguments==1u64){c.phase=10;return RecordConstructStep(c,RecordConstructNeed::SameArray,0);}c.phase=11;c.index=0u64;c.flags=3;
+   if(facts.arguments==1u64){c.phase=10;return RecordConstructStep(c,RecordConstructNeed::SameArray,0);}
+   return RecordConstructStep(c,RecordConstructNeed::Array,0);
   }
   if(c.phase==8){c.phase=9;return RecordConstructStep(c,facts.same!=0?RecordConstructNeed::EnumReturn:RecordConstructNeed::EnumType,0);}
   if(c.phase==9){return RecordConstructStep(c,RecordConstructNeed::EnumReturn,0);}
-  if(c.phase==10){if(facts.same!=0){return RecordConstructStep(c,RecordConstructNeed::Single,0);}c.phase=11;c.index=0u64;c.flags=3;}
-  if(c.phase==11){
-   if(c.index<facts.arguments){c.phase=12;return RecordConstructStep(c,RecordConstructNeed::ArrayType,0);}
-   if(facts.arguments!=1u64&&facts.arguments!=facts.elements){return RecordConstructStep(c,RecordConstructNeed::BadArray,0);}
-   if(facts.empty!=0){if(facts.elements==0u64){c.flags=3;}return RecordConstructStep(c,RecordConstructNeed::EmptyArray,0);}
-   c.phase=13;c.index=0u64;c.part=0u64;return RecordConstructStep(c,RecordConstructNeed::ArrayBegin,0);
-  }
-  if(c.phase==12){c.flags=record_properties(c.flags,facts.uniform,facts.constant);c.index+=1u64;c.phase=11;}
-  if(c.phase==13){if(c.part<facts.elements){c.phase=14;return RecordConstructStep(c,RecordConstructNeed::ArrayElement,0);}return RecordConstructStep(c,RecordConstructNeed::ArrayValue,0);}
-  if(c.phase==14){c.part+=1u64;c.index+=1u64;if(c.index==facts.arguments){c.index=0u64;}c.phase=13;}
+  if(c.phase==10){return RecordConstructStep(c,facts.same!=0?RecordConstructNeed::Single:RecordConstructNeed::Array,0);}
  }
 }
-extern "C" RecordPackStep record_pack_step(Cursor cursor,RecordPackFacts facts) on cpu {
- Cursor c=cursor;
- if(c.phase==0){if(facts.values!=facts.fields){return RecordPackStep(c,RecordPackNeed::BadCount);}c.flags=3;c.phase=1;}
- if(c.phase==3){c.index+=1u64;c.phase=1;}
- if(c.phase==1){if(c.index<facts.values){c.phase=2;return RecordPackStep(c,RecordPackNeed::Field);}return RecordPackStep(c,RecordPackNeed::Value);}
- c.flags=record_properties(c.flags,facts.uniform,facts.constant);c.phase=3;return RecordPackStep(c,RecordPackNeed::Append);
+extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,AggregateHost host)
+    on cpu requires nonzero(host.field) requires nonzero(host.append) {
+    bool record=input.kind==AggregateKind::Record;
+    if(record && input.arguments!=input.fields) {
+        return AggregateResult(AggregateStatus::BadCount,0);
+    }
+    u32 flags=3;
+    usize index=0u64;
+    while(index<input.arguments) {
+        AggregateField field=host.field(context,index,input.kind);
+        if(field.accepted==0) { return AggregateResult(AggregateStatus::BadType,0); }
+        flags=record_properties(flags,field.uniform,field.constant);
+        if(record) { host.append(context,index,input.kind,flags&2); }
+        index+=1u64;
+    }
+    if(record) { return AggregateResult(AggregateStatus::Value,flags); }
+    if(input.arguments!=1u64 && input.arguments!=input.fields) {
+        return AggregateResult(AggregateStatus::BadCount,0);
+    }
+    if(input.empty==0) {
+        usize part=0u64;
+        while(part<input.fields) {
+            host.append(context,input.arguments==1u64?0u64:part,input.kind,flags&2);
+            part+=1u64;
+        }
+    }
+    return AggregateResult(AggregateStatus::Value,input.fields==0u64 && input.empty!=0?3:flags);
 }
 
 extern "C" u32 dataset_layout(u64 count,address context,cfn<u32,address,u64> part) on cpu requires nonzero(part) {

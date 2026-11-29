@@ -47,9 +47,8 @@ impl Builder<'_> {
     pub(super) async fn record_values(&mut self,ty:Ty,count:usize,span:Span,
         mut argument:impl std::ops::AsyncFnMut(&mut Self,usize,Option<&Ty>)->Result<Option<Value>>)->Result<Option<Value>> {
         let mut cursor=LexicalCursor {phase:0,flags:0,index:0,part:0};
-        let mut facts=RecordConstructFacts {arguments:count as u64,held:0,fields:ty.fields.len()as u64,elements:ty.array.as_ref().map_or(0,|_|u64::from(ty.values[0])),owns:u32::from(ty.owns_resources()),variants:u32::from(ty.has_variants()),enumeration:u32::from(ty.enumeration),matrix:u32::from(ty.matrix_shape().is_some()),c_function:u32::from(ty.is_c_function()),numeric:u32::from(ty.is_numeric()),array:u32::from(ty.array.is_some()),empty:u32::from(ty.components.is_empty()),present:0,borrows:0,same:0,uniform:0,constant:0};
+        let mut facts=RecordConstructFacts {arguments:count as u64,held:0,fields:ty.fields.len()as u64,owns:u32::from(ty.owns_resources()),variants:u32::from(ty.has_variants()),enumeration:u32::from(ty.enumeration),matrix:u32::from(ty.matrix_shape().is_some()),c_function:u32::from(ty.is_c_function()),numeric:u32::from(ty.is_numeric()),array:u32::from(ty.array.is_some()),present:0,borrows:0,same:0};
         let mut values:Vec<Value>=Vec::new();let mut held=Vec::new();let mut released:Option<std::vec::IntoIter<String>>=None;let mut value:Option<Value>=None;
-        let mut proof=bounds::Proof::default();let mut regs=Vec::new();let mut constant:Option<Vec<Bits>>=Some(Vec::new());
         loop {let step=unsafe {record_construct_step(cursor,RecordConstructFacts {..facts})};cursor=step.cursor;match step.need {
             RecordConstructNeed::Argument=>{
                 let expected=match step.expected {1=>ty.array.as_deref(),2=>Some(ty.fields[cursor.index as usize].2.as_ref()),_=>None};
@@ -68,38 +67,111 @@ impl Builder<'_> {
             RecordConstructNeed::Matrix|RecordConstructNeed::Numeric=>return self.construct_value(ty,values,span).map(Some),
             RecordConstructNeed::SameArray=>facts.same=u32::from(values[0].ty==ty),
             RecordConstructNeed::Single=>return Ok(values.pop()),
-            RecordConstructNeed::ArrayType=>{let value=&values[cursor.index as usize];self.require_same(ty.array.as_deref().unwrap(),&value.ty,span)?;facts.uniform=u32::from(value.uniform);facts.constant=u32::from(value.constant.is_some());},
-            RecordConstructNeed::BadArray=>return self.fail(span,"B157","array 构造需要全部元素，或一个填充值"),
-            RecordConstructNeed::EmptyArray=>return Ok(Some(Value {proof,literal:false,ty,regs,uniform:cursor.flags&1!=0,constant:if cursor.flags&2!=0 {constant}else{None}})),
-            RecordConstructNeed::ArrayBegin=>{if cursor.flags&2==0 {constant=None;}},
-            RecordConstructNeed::ArrayElement=>{let value=&values[cursor.index as usize];proof.append(value);regs.extend(value.regs.iter().copied());if let Some(bits)=&mut constant {bits.extend(value.constant.as_ref().unwrap().iter().copied());}},
-            RecordConstructNeed::ArrayValue=>return Ok(Some(Value {proof,literal:false,ty,regs,uniform:cursor.flags&1!=0,constant})),
+            RecordConstructNeed::Array=>return self.assemble(ty,values,span,AggregateKind::Array).map(Some),
             RecordConstructNeed::Record=>return self.pack_record(ty,values,span).map(Some),
             RecordConstructNeed::Empty=>return Ok(None),
         }}
     }
-    pub(super) fn pack_record(&mut self,ty:Ty,values:Vec<Value>,span:Span)->Result<Value> {
-        let mut cursor=LexicalCursor {phase:0,flags:0,index:0,part:0};
-        let mut facts=RecordPackFacts {fields:ty.aggregate_len()as u64,values:values.len()as u64,uniform:0,constant:0};
-        let mut items=values.into_iter();let mut pending:Option<Value>=None;let mut regs=Vec::new();let mut proof=bounds::Proof::default();let mut constant:Option<Vec<Bits>>=Some(Vec::new());
-        loop {let step=unsafe {record_pack_step(cursor,RecordPackFacts {..facts})};cursor=step.cursor;match step.need {
-            RecordPackNeed::BadCount=>return self.fail(span,"B157","记录构造需要按声明顺序提供每个字段"),
-            RecordPackNeed::Field=>{let value=items.next().unwrap();let (_,field)=ty.aggregate_part(cursor.index as usize);self.require_same(field,&value.ty,span)?;facts.uniform=u32::from(value.uniform);facts.constant=u32::from(value.constant.is_some());pending=Some(value);},
-            RecordPackNeed::Append=>{let value=pending.take().unwrap();proof.append(&value);regs.extend(value.regs);if cursor.flags&2!=0 {constant.as_mut().unwrap().extend(value.constant.unwrap());}else{constant=None;}},
-            RecordPackNeed::Value=>return Ok(Value {proof,literal:false,ty,regs,uniform:cursor.flags&1!=0,constant}),
-        }}
+    pub(super) fn pack_record(&self,ty:Ty,values:Vec<Value>,span:Span)->Result<Value> {
+        self.assemble(ty,values,span,AggregateKind::Record)
+    }
+
+    fn assemble(&self,ty:Ty,mut values:Vec<Value>,span:Span,kind:AggregateKind)->Result<Value> {
+        let input = AggregateInput {
+            arguments: values.len(),
+            fields: match kind { AggregateKind::Record => ty.aggregate_len(), AggregateKind::Array => ty.values[0] as usize },
+            kind,
+            empty: u32::from(ty.components.is_empty()),
+        };
+        let mut context = AggregateContext {
+            builder: self, ty: &ty, span, values: &mut values,
+            proof: bounds::Proof::default(), registers: Vec::new(), constant: Some(Vec::new()), error: None,
+        };
+        let result = unsafe { pack_aggregate(input, std::ptr::from_mut(&mut context).cast(), AggregateHost {
+            field: aggregate_field, append: append_aggregate_field,
+        }) };
+        let AggregateContext { proof, registers, constant, error, .. } = context;
+        match result.status {
+            AggregateStatus::BadCount => self.fail(span,"B157",match kind {
+                AggregateKind::Record => "记录构造需要按声明顺序提供每个字段",
+                AggregateKind::Array => "array 构造需要全部元素，或一个填充值",
+            }),
+            AggregateStatus::BadType => Err(error.unwrap()),
+            AggregateStatus::Value => Ok(Value {
+                ty, proof, regs: registers, literal: false,
+                uniform: result.flags & 1 != 0, constant: constant.filter(|_| result.flags & 2 != 0),
+            }),
+        }
     }
 }
 
-#[repr(C)]struct RecordConstructFacts {arguments:u64,held:u64,fields:u64,elements:u64,owns:u32,variants:u32,enumeration:u32,matrix:u32,c_function:u32,numeric:u32,array:u32,empty:u32,present:u32,borrows:u32,same:u32,uniform:u32,constant:u32}
-#[repr(u32)]enum RecordConstructNeed {Argument,Hold,Push,ReleaseBegin,Release,Owned,Variant,BadEnum,EnumValue,EnumType,EnumReturn,Matrix,Numeric,SameArray,Single,ArrayType,BadArray,EmptyArray,ArrayBegin,ArrayElement,ArrayValue,Record,Empty}
+#[repr(C)]struct RecordConstructFacts {arguments:u64,held:u64,fields:u64,owns:u32,variants:u32,enumeration:u32,matrix:u32,c_function:u32,numeric:u32,array:u32,present:u32,borrows:u32,same:u32}
+#[repr(u32)]enum RecordConstructNeed {Argument,Hold,Push,ReleaseBegin,Release,Owned,Variant,BadEnum,EnumValue,EnumType,EnumReturn,Matrix,Numeric,SameArray,Single,Array,Record,Empty}
 #[repr(C)]struct RecordConstructStep {cursor:LexicalCursor,need:RecordConstructNeed,expected:u32}
-#[repr(C)]struct RecordPackFacts {fields:u64,values:u64,uniform:u32,constant:u32}
-#[repr(u32)]enum RecordPackNeed {BadCount,Field,Append,Value}
-#[repr(C)]struct RecordPackStep {cursor:LexicalCursor,need:RecordPackNeed}
+#[derive(Clone,Copy)]
+#[repr(u32)]enum AggregateKind {Record,Array}
+#[repr(C)]struct AggregateInput {arguments:usize,fields:usize,kind:AggregateKind,empty:u32}
+#[repr(C)]struct AggregateField {accepted:u32,uniform:u32,constant:u32}
+#[repr(u32)]enum AggregateStatus {Value,BadCount,BadType}
+#[repr(C)]struct AggregateResult {status:AggregateStatus,flags:u32}
+#[repr(C)]
+struct AggregateHost {
+    field: unsafe extern "C" fn(*mut std::ffi::c_void,usize,AggregateKind)->AggregateField,
+    append: unsafe extern "C" fn(*mut std::ffi::c_void,usize,AggregateKind,u32),
+}
 unsafe extern "C" {
     #[link_name="bootstrap.function_body::record_construct_step"]fn record_construct_step(cursor:LexicalCursor,facts:RecordConstructFacts)->RecordConstructStep;
-    #[link_name="bootstrap.function_body::record_pack_step"]fn record_pack_step(cursor:LexicalCursor,facts:RecordPackFacts)->RecordPackStep;
+    #[link_name="bootstrap.function_body::pack_aggregate"]
+    fn pack_aggregate(input:AggregateInput,context:*mut std::ffi::c_void,host:AggregateHost)->AggregateResult;
+}
+
+struct AggregateContext<'a,'w> {
+    builder: &'a Builder<'w>,
+    ty: &'a Ty,
+    span: Span,
+    values: &'a mut [Value],
+    proof: bounds::Proof,
+    registers: Vec<Reg>,
+    constant: Option<Vec<Bits>>,
+    error: Option<Diagnostic>,
+}
+
+unsafe extern "C" fn aggregate_field(context:*mut std::ffi::c_void,index:usize,kind:AggregateKind)->AggregateField {
+    let context = unsafe { &mut *context.cast::<AggregateContext<'_, '_>>() };
+    let expected = match kind {
+        AggregateKind::Record => context.ty.aggregate_part(index).1,
+        AggregateKind::Array => context.ty.array.as_deref().unwrap(),
+    };
+    let value = &context.values[index];
+    context.error = context.builder.require_same(expected,&value.ty,context.span).err();
+    AggregateField {
+        accepted: u32::from(context.error.is_none()),
+        uniform: u32::from(value.uniform), constant: u32::from(value.constant.is_some()),
+    }
+}
+
+unsafe extern "C" fn append_aggregate_field(context:*mut std::ffi::c_void,index:usize,kind:AggregateKind,constant:u32) {
+    let context = unsafe { &mut *context.cast::<AggregateContext<'_, '_>>() };
+    let value = &mut context.values[index];
+    context.proof.append(value);
+    match kind {
+        AggregateKind::Record => {
+            context.registers.extend(std::mem::take(&mut value.regs));
+            let source = value.constant.take();
+            if constant != 0 {
+                context.constant.as_mut().unwrap().extend(source.unwrap());
+            }
+        }
+        AggregateKind::Array => {
+            context.registers.extend_from_slice(&value.regs);
+            if constant != 0 {
+                context.constant.as_mut().unwrap().extend_from_slice(value.constant.as_deref().unwrap());
+            }
+        }
+    }
+    if constant == 0 {
+        context.constant = None;
+    }
 }
 
 
