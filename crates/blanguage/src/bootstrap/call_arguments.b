@@ -1059,24 +1059,6 @@ extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,
     }
 }
 
-extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,address context,
-    BorrowEdgeMerge host,cfn<OrderedTree,address,address,address> read,cfn<void,address> release_key) on cpu
-    requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
-    requires nonzero(read) requires nonzero(release_key)
-{
-    FactCursor input = ordered_tree_cursor(source.tree,source.stride);
-    while (true) {
-        address origin = ordered_tree_step(source.tree,source.stride,address_of(input),0);
-        if (origin == address()) { return; }
-        address path = borrow_edge_condition(source,origin);
-        OrderedTree value = read(context,origin,path);
-        merge_owned_borrow_edges(output,address_of(value),path,host,release_key);
-    }
-}
-
 void restrict_borrow_edges(BorrowEdgeGroup group,address condition,cfn<address,address,address> both) on cpu
     requires nonzero(both) {
     FactCursor cursor = ordered_tree_cursor(group.tree,group.stride);
@@ -1141,6 +1123,41 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     address path = visible == address() ? address() : address_of(visible);
     move_borrow_output(output,input,path,host,drop);
     finish_read_write(remaining,paths,visible,conflict);
+}
+
+struct ProjectedBorrowTrees {
+    OrderedTree sources;
+    OrderedTree inputs;
+    OrderedTree calls;
+    OrderedTree reads;
+};
+
+extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
+    BorrowOutputMerge host,BorrowOutputDrop drop,cfn<address,address,address,address> map) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
+    requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
+    requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
+    requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
+    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
+    requires nonzero(drop.sources) requires nonzero(drop.inputs)
+    requires nonzero(drop.calls) requires nonzero(drop.reads) requires nonzero(map)
+{
+    FactCursor input = ordered_tree_cursor(source.tree,source.stride);
+    while (true) {
+        let origin = ordered_tree_step(source.tree,source.stride,address_of(input),0);
+        if (origin == address()) { return; }
+        let path = borrow_edge_condition(source,origin);
+        let value = map(context,origin,path);
+        let trees = BorrowOutputShape(
+            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).inputs),output.inputs.stride,output.inputs.condition),
+            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).calls),output.calls.stride,output.calls.condition),
+            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).reads),output.reads.stride,output.reads.condition),
+            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).sources),output.sources.stride,output.sources.condition));
+        move_borrow_output(output,trees,path,host,drop);
+    }
 }
 
 extern "C" void finish_borrow_history(inout address earlier,

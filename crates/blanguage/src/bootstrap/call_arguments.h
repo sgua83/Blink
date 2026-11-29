@@ -421,13 +421,6 @@ extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,
     requires nonzero(host.clauses.normalized)
     requires nonzero(evaluate) requires nonzero(move_key) requires nonzero(release_key);
 
-extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,address context,
-    BorrowEdgeMerge host,cfn<OrderedTree,address,address,address> read,cfn<void,address> release_key) on cpu
-    requires nonzero(output.stride)
-    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
-    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized)
-    requires nonzero(read) requires nonzero(release_key);
 
 extern "C" void restrict_borrow_output(BorrowOutputShape output,address path,cfn<address,address,address> both) on cpu
     requires nonzero(both);
@@ -451,6 +444,19 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(conflict);
+
+extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
+    BorrowOutputMerge host,BorrowOutputDrop drop,cfn<address,address,address,address> map) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
+    requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
+    requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
+    requires nonzero(host.inputs.compare) requires nonzero(host.inputs.key)
+    requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
+    requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
+    requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
+    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
+    requires nonzero(drop.sources) requires nonzero(drop.inputs)
+    requires nonzero(drop.calls) requires nonzero(drop.reads) requires nonzero(map);
 
 extern "C" void finish_borrow_history(inout address earlier,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu

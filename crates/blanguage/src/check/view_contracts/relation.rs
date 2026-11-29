@@ -2930,8 +2930,8 @@ impl<'g> Query<'g> {
         let value = match op {
             Op::Identity => return Cow::Borrowed(from),
             Op::Read { word, epoch, frame } => self.read(id, from_id, from, *word, epoch, *frame, evaluation),
-            Op::Resources => from.map_sources(|source| Borrow::source(source).resources()),
-            Op::Owners => from.map_sources(|source| Borrow::source(source).owners()),
+            Op::Resources => from.resources(),
+            Op::Owners => from.owners(),
             Op::Select(indices) => from.map_sources(|source| Borrow::source(source).select_elements(indices)),
             Op::Element { fields, index } => from.map_sources(|source| {
                 Borrow::selected_element(Borrow::source(source), fields.clone(), *index)
@@ -3029,7 +3029,7 @@ impl<'g> Query<'g> {
         evaluation: &mut BorrowEvaluation<'_>,
     ) -> Borrow {
         let location = std::cell::OnceCell::new();
-        let sources = from.sources.replay_reads(|source, path| {
+        from.replay_reads(|source, path| {
             let Origin::Position(origin) = source else { return None; };
             let position = content_position(origin, word);
             let mut history = ReadHistory {
@@ -3049,8 +3049,7 @@ impl<'g> Query<'g> {
                 if base.sources.iter().any(|s|matches!(s,Origin::Contents{..})){self.deferred(id)}else{content.with_initial(base)}
             };
             Some(value)
-        });
-        Borrow { sources, ..Borrow::default() }
+        })
     }
 }
 

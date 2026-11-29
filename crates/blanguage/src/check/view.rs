@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn release_edge_rows(tree: &mut OrderedEdgeTree);
 }
 
+#[repr(transparent)]
 struct EdgeTree<K: Ord> {
     tree: OrderedEdgeTree,
     entries: std::marker::PhantomData<EdgePayload<K>>,
@@ -314,6 +315,7 @@ impl<K: Ord> IntoIterator for EdgeTree<K> {
 
 // 来源边只持有该来源实际成立的条件。不存在的边和已知不成立的边仍可区分。
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
+#[repr(transparent)]
 pub(super) struct Edges<K:Ord>(EdgeTree<K>);
 impl<K:Ord> Default for Edges<K>{fn default()->Self{Self(EdgeTree::new())}}
 impl<K:Ord+Clone> Edges<K>{
@@ -412,6 +414,8 @@ impl<K:Ord+Clone+crate::module::codec::Decode> crate::module::codec::Decode for 
         }).collect()))
     }
 }
+// The four ordered trees are shared with the compiler's B source projection.
+#[repr(C)]
 #[derive(Clone,Default,PartialEq,Eq,PartialOrd,Ord)]
 pub(super) struct Borrow{
     pub sources:Edges<Source>,
@@ -729,12 +733,11 @@ unsafe extern "C" {
         evaluate: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> EvaluatedBorrowEdge,
         move_key: EdgeKey, release_key: unsafe extern "C" fn(*mut std::ffi::c_void),
     );
-    #[link_name = "bootstrap.call_arguments::replay_borrow_sources"]
-    fn replay_borrow_sources(
-        output: BorrowEdgeGroup, source: BorrowEdgeGroup, context: *mut std::ffi::c_void,
-        host: BorrowEdgeMerge,
-        read: unsafe extern "C" fn(*mut std::ffi::c_void, *const Source, &bounds::Clause) -> OrderedEdgeTree,
-        release_key: unsafe extern "C" fn(*mut std::ffi::c_void),
+    #[link_name = "bootstrap.call_arguments::project_borrow_sources"]
+    fn project_borrow_sources(
+        output: BorrowOutputShape, source: BorrowEdgeGroup, context: *mut std::ffi::c_void,
+        host: BorrowOutputMerge, drop: BorrowOutputDrop,
+        map: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, &bounds::Clause) -> *mut Borrow,
     );
 }
 
@@ -776,25 +779,6 @@ impl Edges<Source> {
         }
     }
 
-    pub(super) fn replay_reads<F>(&self, mut read: F) -> Self
-    where F: FnMut(&Source, &bounds::Clause) -> Option<Borrow> {
-        unsafe extern "C" fn read_source<F>(
-            context: *mut std::ffi::c_void, source: *const Source, path: &bounds::Clause,
-        ) -> OrderedEdgeTree
-        where F: FnMut(&Source, &bounds::Clause) -> Option<Borrow> {
-            let read = unsafe { &mut *context.cast::<F>() };
-            read(unsafe { &*source }, path).map_or_else(OrderedEdgeTree::default, |mut value| {
-                std::mem::take(&mut value.sources.0.tree)
-            })
-        }
-
-        let mut output = Self::default();
-        unsafe {
-            replay_borrow_sources(BorrowEdgeGroup::writable(&mut output), self.into(), std::ptr::from_mut(&mut read).cast(),
-                BorrowEdgeMerge::new::<Source>(move_edge_key::<Source>, std::ptr::null_mut()), read_source::<F>, drop_edge_key::<Source>);
-        }
-        output
-    }
 }
 
 #[repr(u32)]
@@ -1708,14 +1692,37 @@ impl Borrow{
     }
 
     pub(super) fn map_source_paths(&self, map: impl Fn(Source, &bounds::Clause) -> Self) -> Self {
-        let mut result = Self {
+        let output = Self {
             inputs: self.inputs.clone(), calls: self.calls.clone(),
             reads: self.reads.clone(), ..Self::default()
         };
-        for (source, condition) in &self.sources.0 {
-            result.union_restricted(&map(source.clone(), condition), condition);
+        self.project_source_values(output, |source, path| map(source.clone(), path))
+    }
+
+    pub(super) fn replay_reads(&self, mut read: impl FnMut(&Source, &bounds::Clause) -> Option<Self>) -> Self {
+        self.project_source_values(Self::default(), |source, path| {
+            read(source, path).map_or_else(Self::default, |value| Self { sources: value.sources, ..Self::default() })
+        })
+    }
+
+    fn project_source_values<F>(&self, mut output: Self, map: F) -> Self
+    where F: FnMut(&Source, &bounds::Clause) -> Self {
+        unsafe extern "C" fn project<F>(
+            context: *mut std::ffi::c_void, source: &Source, path: &bounds::Clause,
+        ) -> *mut Borrow
+        where F: FnMut(&Source, &bounds::Clause) -> Borrow {
+            let (map, value) = unsafe { &mut *context.cast::<(F, Borrow)>() };
+            *value = map(source, path);
+            std::ptr::from_mut(value)
         }
-        result
+
+        let mut projection = (map, Self::default());
+        // B consumes the projected trees before requesting the next source.
+        unsafe {
+            project_borrow_sources(BorrowOutputShape::writable(&mut output), (&self.sources).into(),
+                std::ptr::from_mut(&mut projection).cast(), BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS, project::<F>);
+        }
+        output
     }
     pub fn unresolved(&self) -> bool {
         let root = std::cell::LazyCell::new(bounds::Clause::default);
@@ -1748,26 +1755,35 @@ impl Borrow{
         unsafe { classify_borrow_source(std::ptr::from_ref(source).cast(), scope.host()) }
     }
 
-    pub fn view_resources(&self)->Self {
-        self.map_sources(|source|match source {
-            Source::Task{captures,..}=>captures.map_sources(|source|match source {
-                Source::Position(_)=>Self::default(),
-                source=>Self::source(source).view_resources(),
-            }),
-            Source::TaskOutput{..}=>Self::source(source),
-            source=>Self::source(source).resources(),
-        })
+    pub fn view_resources(&self) -> Self {
+        self.map_sources(Self::view_resource_source)
     }
-    pub fn resources(&self)->Self {
-        self.map_sources(|source|match source {
-            Source::Position(origin)=>origin.resources(),
-            Source::Relation(graph,root)=>graph.resources(root),
-            Source::Element{parent,fields,index}=>Self::selected_element(parent.resources(),fields,index),
-            Source::Projection{parent,..}=>parent.resources(),
-            Source::Task{captures,..}=>captures.resources(),
-            Source::TaskOutput{task,..}=>task.resources(),
-            source=>Self::source(source),
-        })
+
+    fn view_resource_source(source: Source) -> Self {
+        match source {
+            Source::Task { captures, .. } => captures.map_sources(|source| match source {
+                Source::Position(_) => Self::default(),
+                source => Self::view_resource_source(source),
+            }),
+            Source::TaskOutput { .. } => Self::source(source),
+            source => Self::resource_source(source),
+        }
+    }
+
+    pub fn resources(&self) -> Self {
+        self.map_sources(Self::resource_source)
+    }
+
+    fn resource_source(source: Source) -> Self {
+        match source {
+            Source::Position(origin) => origin.resources(),
+            Source::Relation(graph, root) => graph.resources(root),
+            Source::Element { parent, fields, index } => Self::selected_element(parent.resources(), fields, index),
+            Source::Projection { parent, .. } => parent.resources(),
+            Source::Task { captures, .. } => captures.resources(),
+            Source::TaskOutput { task, .. } => task.resources(),
+            source => Self::source(source),
+        }
     }
     pub fn owners(&self)->Self {
         self.map_sources(|source|match source{
