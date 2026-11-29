@@ -63,3 +63,61 @@ extern "C" void project(address parent,address child,address value,u32 offset,ad
   host.append(output,host.reg(value,selected));index+=1u64;
  }
 }
+
+void public_model(address model,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
+    requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
+    PublicContractModel row=host.model(model);
+    if(address_bits(row.value)!=0u64){host.value(normal,row.value,phase);}
+    if(address_bits(row.length)!=0u64){
+        host.value(normal,row.length,phase);
+        if(phase==PublicProjectionPhase::Describe){
+            host.dataset(normal,row.value,row.length);
+        }else{
+            host.residency(normal,row.residency);
+        }
+        public_elements(row.elements,normal,phase,host);
+        if(phase==PublicProjectionPhase::Normalize){host.prefixes(normal,row.prefixes);}
+        if(address_bits(row.stride)!=0u64){
+            host.value(normal,row.stride,phase);
+            host.value(normal,row.offset,phase);
+        }
+    }
+    u64 index=0u64;
+    while(index<row.payload_count){
+        address child=host.payload(row.payloads,index);
+        if(address_bits(child)!=0u64){public_model(child,normal,phase,host);}
+        index+=1u64;
+    }
+}
+
+void public_elements(address elements,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
+    requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
+    PublicContractElements row=host.elements(elements);
+    if(address_bits(row.value)!=0u64){public_model(row.value,normal,phase,host);}
+    if(phase==PublicProjectionPhase::Normalize && address_bits(row.condition)!=0u64){
+        host.condition(normal,row.condition);
+    }
+    if(address_bits(row.left)!=0u64){
+        public_elements(row.left,normal,phase,host);
+        public_elements(row.right,normal,phase,host);
+    }
+}
+
+extern "C" void project_public_models(address roots,u64 count,address normal,PublicProjectionHost host) on cpu
+    requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
+    for(pass in 0..2){
+        PublicProjectionPhase phase=pass==0 ? PublicProjectionPhase::Describe : PublicProjectionPhase::Normalize;
+        u64 index=0u64;
+        while(index<count){
+            address model=host.root(roots,index);
+            if(address_bits(model)!=0u64){public_model(model,normal,phase,host);}
+            index+=1u64;
+        }
+    }
+}

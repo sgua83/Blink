@@ -2,51 +2,144 @@
 //! only normalized fields need temporary copies for the original encoder.
 use super::*;
 
-fn describe_value(value:&Value,normal:&mut bounds::Normalizer) {
-    for(&reg,&(scalar,_))in value.regs.iter().zip(&value.ty.components){normal.scalar(ValueIdentity::Register(reg),scalar);}
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum ProjectionPhase { Describe, Normalize }
+
+#[derive(Default)]
+#[repr(C)]
+struct PublicModel {
+    value: Slot,
+    length: Slot,
+    residency: Slot,
+    elements: Slot,
+    prefixes: Slot,
+    stride: Slot,
+    offset: Slot,
+    payloads: Slot,
+    payload_count: usize,
 }
-fn describe_elements(elements:&application::ElementFacts,normal:&mut bounds::Normalizer) {
-    use application::ElementFacts;
-    match elements {
-        ElementFacts::Known(value)=>describe(value,normal),
-        ElementFacts::Common(a,b)|ElementFacts::Selected(_,a,b)=>{describe_elements(a,normal);describe_elements(b,normal);},
-        _=>{},
-    }
+
+#[derive(Default)]
+#[repr(C)]
+struct PublicElements { value: Slot, condition: Slot, left: Slot, right: Slot }
+
+#[repr(C)]
+struct PublicProjectionHost {
+    root: unsafe extern "C" fn(Slot, usize) -> Slot,
+    model: unsafe extern "C" fn(Slot) -> PublicModel,
+    elements: unsafe extern "C" fn(Slot) -> PublicElements,
+    payload: unsafe extern "C" fn(Slot, usize) -> Slot,
+    value: unsafe extern "C" fn(Slot, Slot, ProjectionPhase),
+    dataset: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
+    residency: unsafe extern "C" fn(Slot, Slot),
+    prefixes: unsafe extern "C" fn(Slot, Slot),
+    condition: unsafe extern "C" fn(Slot, Slot),
 }
-fn describe(value:&Returned,normal:&mut bounds::Normalizer) {
-    match value {
-        Returned::Unit=>{},Returned::Value(value)=>describe_value(value,normal),
-        Returned::Dataset(data)=>{
-            describe_value(&data.root,normal);describe_value(&data.length,normal);
-            normal.dataset(data.root.identity(),data.length.identity());describe_elements(&data.elements,normal);
-            if let application::DataLayout::Parameter{stride,offset,..}=&data.layout{describe_value(stride,normal);describe_value(offset,normal);}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_model::project_public_models"]
+    fn project_public_models(roots: Slot, count: usize, normal: Slot, host: PublicProjectionHost);
+}
+
+type Payloads = Vec<Option<Box<Returned>>>;
+
+struct PublicRoots<'a> {
+    returned: &'a mut Option<Returned>,
+    written: &'a mut [Option<Returned>],
+}
+
+fn slot<T>(value: &mut T) -> Slot { std::ptr::from_mut(value).cast() }
+
+unsafe extern "C" fn public_root(roots: Slot, index: usize) -> Slot {
+    let roots = unsafe { &mut *roots.cast::<PublicRoots<'_>>() };
+    let root = if index == 0 { &mut *roots.returned } else { &mut roots.written[index - 1] };
+    root.as_mut().map_or(std::ptr::null_mut(), slot)
+}
+
+unsafe extern "C" fn public_model(model: Slot) -> PublicModel {
+    match unsafe { &mut *model.cast::<Returned>() } {
+        Returned::Unit => PublicModel::default(),
+        Returned::Value(value) => PublicModel { value: slot(value.as_mut()), ..Default::default() },
+        Returned::OwnedValue(value) => PublicModel {
+            value: slot(&mut value.value), payloads: slot(&mut value.payloads),
+            payload_count: value.payloads.len(), ..Default::default()
         },
-        Returned::OwnedValue(value)=>{describe_value(&value.value,normal);for value in value.payloads.iter().flatten(){describe(value,normal);}},
+        Returned::Dataset(data) => {
+            let (stride, offset) = match &mut data.layout {
+                application::DataLayout::Parameter { stride, offset, .. } => (slot(stride), slot(offset)),
+                _ => (std::ptr::null_mut(), std::ptr::null_mut()),
+            };
+            PublicModel {
+                value: slot(&mut data.root), length: slot(&mut data.length),
+                residency: slot(&mut data.residency), elements: slot(&mut data.elements),
+                prefixes: slot(&mut data.prefixes), stride, offset, ..Default::default()
+            }
+        }
     }
 }
-fn value(value:&mut Value,normal:&mut bounds::Normalizer){normal.proof(&mut value.proof);}
-fn elements(elements:&mut application::ElementFacts,normal:&mut bounds::Normalizer) {
+
+unsafe extern "C" fn public_elements(elements: Slot) -> PublicElements {
     use application::ElementFacts;
-    match elements {
-        ElementFacts::Known(value)=>model(value,normal),
-        ElementFacts::Input(when)|ElementFacts::Cleanup(when)=>*when=normal.condition(when),
-        ElementFacts::Common(a,b)=>{self::elements(a,normal);self::elements(b,normal);},
-        ElementFacts::Selected(when,a,b)=>{**when=normal.condition(when);self::elements(a,normal);self::elements(b,normal);},
-        ElementFacts::Unknown=>{},
-    }
-}
-fn model(model:&mut Returned,normal:&mut bounds::Normalizer) {
-    match model {
-        Returned::Unit=>{},Returned::Value(v)=>value(v,normal),
-        Returned::Dataset(data)=>{
-            value(&mut data.root,normal);value(&mut data.length,normal);
-            data.residency.normalize_contract(normal);elements(&mut data.elements,normal);
-            for borrow in data.prefixes.values_mut(){borrow.normalize_contract(normal);}
-            if let application::DataLayout::Parameter{stride,offset,..}=&mut data.layout{value(stride,normal);value(offset,normal);}
+    match unsafe { &mut *elements.cast::<ElementFacts>() } {
+        ElementFacts::Unknown => PublicElements::default(),
+        ElementFacts::Known(value) => PublicElements { value: slot(value.as_mut()), ..Default::default() },
+        ElementFacts::Input(when) | ElementFacts::Cleanup(when) =>
+            PublicElements { condition: slot(when), ..Default::default() },
+        ElementFacts::Common(left, right) => PublicElements {
+            left: slot(left.as_mut()), right: slot(right.as_mut()), ..Default::default()
         },
-        Returned::OwnedValue(v)=>{value(&mut v.value,normal);for v in v.payloads.iter_mut().flatten(){self::model(v,normal);}},
+        ElementFacts::Selected(when, left, right) => PublicElements {
+            condition: slot(when.as_mut()), left: slot(left.as_mut()), right: slot(right.as_mut()),
+            ..Default::default()
+        },
     }
 }
+
+unsafe extern "C" fn public_payload(payloads: Slot, index: usize) -> Slot {
+    let payloads = unsafe { &mut *payloads.cast::<Payloads>() };
+    payloads[index].as_deref_mut().map_or(std::ptr::null_mut(), slot)
+}
+
+unsafe extern "C" fn public_value(context: Slot, value: Slot, phase: ProjectionPhase) {
+    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
+    let value = unsafe { &mut *value.cast::<Value>() };
+    match phase {
+        ProjectionPhase::Describe => {
+            for (&register, &(scalar, _)) in value.regs.iter().zip(&value.ty.components) {
+                normal.scalar(ValueIdentity::Register(register), scalar);
+            }
+        }
+        ProjectionPhase::Normalize => normal.proof(&mut value.proof),
+    }
+}
+
+unsafe extern "C" fn public_dataset(context: Slot, root: Borrowed, length: Borrowed) {
+    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
+    let root = unsafe { &*root.cast::<Value>() };
+    let length = unsafe { &*length.cast::<Value>() };
+    normal.dataset(root.identity(), length.identity());
+}
+
+unsafe extern "C" fn public_residency(context: Slot, residency: Slot) {
+    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
+    unsafe { &mut *residency.cast::<residency::Residency>() }.normalize_contract(normal);
+}
+
+unsafe extern "C" fn public_prefixes(context: Slot, prefixes: Slot) {
+    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
+    for borrow in unsafe { &mut *prefixes.cast::<prefix::Fields>() }.values_mut() {
+        borrow.normalize_contract(normal);
+    }
+}
+
+unsafe extern "C" fn public_condition(context: Slot, condition: Slot) {
+    let normal = unsafe { &mut *context.cast::<bounds::Normalizer>() };
+    let condition = unsafe { &mut *condition.cast::<bounds::Condition>() };
+    *condition = normal.condition(condition);
+}
+
 fn initialization(values:&mut [address::Initialization],normal:&mut bounds::Normalizer) {
     for value in values {
         match &mut value.source {
@@ -182,14 +275,21 @@ pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer
             CallParameterKind::Reference{..}=>first+=2,
         }
     }
-    for value in original.returned.iter().chain(original.written.iter().flatten()){describe(value,&mut normal);}
     let mut returned=original.returned.clone();
     let mut written=original.written.clone();
     let mut residency=original.residency.clone();
     let mut view_access=original.view_access.clone();
     let mut initialized=original.initialization.clone();
     let mut domain=original.domain.clone();
-    for value in returned.iter_mut().chain(written.iter_mut().flatten()){model(value,&mut normal);}
+    let count = written.len() + 1;
+    let mut roots = PublicRoots { returned: &mut returned, written: &mut written };
+    let host = PublicProjectionHost {
+        root: public_root, model: public_model, elements: public_elements, payload: public_payload,
+        value: public_value, dataset: public_dataset, residency: public_residency,
+        prefixes: public_prefixes, condition: public_condition,
+    };
+    // Both passes borrow the same projected fields until the original encoder consumes them.
+    unsafe { project_public_models(slot(&mut roots), count, slot(&mut normal), host) };
     residency.normalize_contract(&mut normal);
     if let Some(access)=&mut view_access{accesses(access,&mut normal);}
     if let Some(values)=&mut initialized{initialization(values,&mut normal);}

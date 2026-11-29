@@ -20,3 +20,32 @@ extern "C" Step<ValueNeed> value_step(Cursor state,u32 constant) on cpu;
 extern "C" Step<TranslateNeed> translate_step(Cursor state,TranslateFacts facts) on cpu;
 extern "C" void project(address parent,address child,address value,u32 offset,address output,ProjectionHost host) on cpu
  requires nonzero(host.count) requires nonzero(host.component) requires nonzero(host.reg) requires nonzero(host.append);
+
+enum PublicProjectionPhase:u32 { Describe=0; Normalize=1; };
+struct PublicContractModel {
+    address value;
+    address length;
+    address residency;
+    address elements;
+    address prefixes;
+    address stride;
+    address offset;
+    address payloads;
+    u64 payload_count;
+};
+struct PublicContractElements { address value; address condition; address left; address right; };
+struct PublicProjectionHost {
+    cfn<address,address,u64> root;
+    cfn<PublicContractModel,address> model;
+    cfn<PublicContractElements,address> elements;
+    cfn<address,address,u64> payload;
+    cfn<void,address,address,PublicProjectionPhase> value;
+    cfn<void,address,address,address> dataset;
+    cfn<void,address,address> residency;
+    cfn<void,address,address> prefixes;
+    cfn<void,address,address> condition;
+};
+extern "C" void project_public_models(address roots,u64 count,address normal,PublicProjectionHost host) on cpu
+    requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition);
