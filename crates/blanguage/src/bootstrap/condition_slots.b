@@ -93,3 +93,35 @@ extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cp
     address yes=branch==0 ? other : blocked;
     condition_slots_set(owner,index,clause_pair(StoredClauseKind::Condition,0,no,yes));
 }
+
+extern "C" void normalize_public_proof(address owner,ProofBorrowSpan views,ProofBorrowSpan addresses,
+    address context,ProofContractHost host) on cpu
+    requires nonzero(host.clause) requires nonzero(host.borrow) requires nonzero(host.storage) {
+    usize index=0u64;
+    usize count=unsafe_position<OrderedTree>(owner).count;
+    while(index<count){
+        address slot=slot_at(owner,index);
+        address previous=unsafe_position<address>(slot);
+        if(previous!=address()){
+            SourceNode cases=clause_source(address_of(previous));
+            address no=host.clause(context,unsafe_position<address>(cases.left));
+            address yes=host.clause(context,unsafe_position<address>(cases.right));
+            unsafe_position<address>(slot)=clause_pair(StoredClauseKind::Condition,0,no,yes);
+            clause_release(previous);
+        }
+        index+=1u64;
+    }
+    index=0u64;
+    while(index<views.count){
+        address borrow=unsafe_address(address_bits(views.data)+index*views.stride);
+        host.borrow(context,borrow);
+        index+=1u64;
+    }
+    index=0u64;
+    while(index<addresses.count){
+        address slot=unsafe_address(address_bits(addresses.data)+index*addresses.stride);
+        address borrow=host.storage(slot);
+        if(borrow!=address()){host.borrow(context,borrow);}
+        index+=1u64;
+    }
+}

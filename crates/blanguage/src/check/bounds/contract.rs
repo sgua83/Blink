@@ -33,6 +33,46 @@ struct Descriptions {
     lengths: DescriptionTree,
 }
 
+#[repr(C)]
+struct ProofBorrowSpan {
+    data: *mut c_void,
+    count: usize,
+    stride: usize,
+}
+
+impl ProofBorrowSpan {
+    fn of<T>(items: &mut [T]) -> Self {
+        Self { data: items.as_mut_ptr().cast(), count: items.len(), stride: size_of::<T>() }
+    }
+}
+
+#[repr(C)]
+struct ProofContractHost {
+    clause: unsafe extern "C" fn(*mut Normalizer, std::mem::ManuallyDrop<Clause>) -> Clause,
+    borrow: unsafe extern "C" fn(*mut Normalizer, *mut c_void),
+    storage: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.condition_slots::normalize_public_proof"]
+    fn normalize_public_proof(
+        slots: &mut ConditionSlots, views: ProofBorrowSpan, addresses: ProofBorrowSpan,
+        context: *mut Normalizer, host: ProofContractHost,
+    );
+}
+
+unsafe extern "C" fn normalize_borrow_field(normal: *mut Normalizer, borrow: *mut c_void) {
+    unsafe { &mut *borrow.cast::<view::Borrow>() }.normalize_contract(unsafe { &mut *normal });
+}
+
+unsafe extern "C" fn address_storage_borrow(slot: *mut c_void) -> *mut c_void {
+    use super::super::address::Identity;
+    match unsafe { &mut *slot.cast::<Option<Identity>>() } {
+        Some(Identity::Storage(borrow)) => ptr::from_mut(borrow).cast(),
+        _ => ptr::null_mut(),
+    }
+}
+
 pub(in crate::check) struct Normalizer {
     descriptions: Descriptions,
     decisions: native::DecisionTree,
@@ -70,15 +110,24 @@ impl Normalizer {
     pub(in crate::check) fn clause(&mut self,value:&Clause)->Clause { let root=self.import(value);self.emit(root) }
     pub(in crate::check) fn condition(&mut self,value:&Condition)->Condition { Condition {cases:value.cases.each_ref().map(|case|self.clause(case))} }
     pub(in crate::check) fn union(&mut self,a:&Condition,b:&Condition)->Condition {native::union(self,a,b)}
-    pub(in crate::check) fn proof(&mut self,proof:&mut Proof) {
-        for component in 0..proof.conditions.len() {
-            if let Some(condition) = proof.component_condition(component) {
-                let normalized = self.condition(condition);
-                proof.conditions.set(component, Some(normalized.shared()));
-            }
-        }
-        for borrow in &mut proof.views{borrow.normalize_contract(self);}
-        for identity in proof.addresses.iter_mut().flatten(){if let super::super::address::Identity::Storage(borrow)=identity{borrow.normalize_contract(self);}}
+    pub(in crate::check) unsafe extern "C" fn normalize_borrowed_clause(
+        normal: *mut Self, clause: std::mem::ManuallyDrop<Clause>,
+    ) -> Clause {
+        unsafe { &mut *normal }.clause(&clause)
+    }
+
+    pub(in crate::check) fn proof(&mut self, proof: &mut Proof) {
+        let host = ProofContractHost {
+            clause: Self::normalize_borrowed_clause,
+            borrow: normalize_borrow_field,
+            storage: address_storage_borrow,
+        };
+        unsafe {
+            normalize_public_proof(
+                &mut proof.conditions, ProofBorrowSpan::of(&mut proof.views),
+                ProofBorrowSpan::of(&mut proof.addresses), self, host,
+            )
+        };
     }
     pub(in crate::check) fn origin(&mut self,origin:&mut super::super::address::Origin) {
         use super::super::address::{Identity,Root};

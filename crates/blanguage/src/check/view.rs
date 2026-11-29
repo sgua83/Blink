@@ -535,7 +535,7 @@ struct BorrowEdgeClauses {
 impl BorrowEdgeClauses {
     const OPERATIONS: Self = Self {
         both: intersect_edge_clauses, either: join_edge_clauses,
-        canonical: canonical_edge_clause, normalized: normalize_edge_clause,
+        canonical: canonical_edge_clause, normalized: bounds::Normalizer::normalize_borrowed_clause,
     };
 }
 
@@ -565,10 +565,6 @@ pub(super) extern "C" fn join_edge_clauses(left: EdgeArgument, right: EdgeArgume
 }
 
 extern "C" fn canonical_edge_clause(clause: EdgeArgument) -> bounds::Clause { clause.canonical() }
-
-unsafe extern "C" fn normalize_edge_clause(normal: *mut bounds::Normalizer, clause: EdgeArgument) -> bounds::Clause {
-    unsafe { &mut *normal }.clause(&clause)
-}
 
 unsafe extern "C" fn move_edge_key<K>(input: *const std::ffi::c_void, slot: *mut std::ffi::c_void) {
     unsafe { slot.cast::<K>().write(input.cast::<K>().read()) };
