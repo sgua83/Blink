@@ -2,6 +2,7 @@
 use super::*;
 use cooperative::Argument;
 use returns::Returned;
+use std::ffi::c_void;
 mod call_effects;
 mod owned_cleanup;
 mod task_completion;
@@ -1575,90 +1576,125 @@ fn view_outputs(contract:&Contract)->view_contracts::Interface {
     }
     view_contracts::Interface{outputs,access:contract.view_access.as_ref().unwrap().clone(),initialization:contract.initialization.clone().unwrap()}
 }
-// Query the original code and call bindings; the returned Proof remains the owner.
-fn returned_input_aliases(module:&Module,name:&str)->Vec<(usize,usize)> {
-    fn walk<'a>(code:&'a [Inst],visit:&mut impl FnMut(&'a Inst)->bool)->bool {
-        code.iter().all(|inst|visit(inst)&&match &inst.kind {
-            InstKind::Scope(body)|InstKind::Cleanup{body,..}=>walk(body,visit),
-            InstKind::If{yes,no,..}=>walk(yes,visit)&&walk(no,visit),
-            InstKind::Loop{condition,body,..}=>walk(condition,visit)&&walk(body,visit),
-            _=>true,
-        })
-    }
-    fn part(model:&Returned,component:usize)->Option<(&Value,usize)> {
-        match model {
-            Returned::Value(value)=>Some((value,component)),
-            Returned::OwnedValue(value)=>Some((&value.value,component)),
-            Returned::Dataset(value)=>match component{0=>Some((&value.root,0)),1=>Some((&value.length,0)),_=>None},
-            Returned::Unit=>None,
-        }
-    }
-    fn output(module:&Module,name:&str,component:usize,input:usize,active:&mut BTreeSet<(String,Reg,Reg)>)->bool {
-        let Some(unit)=module.units.get(name).and_then(Option::as_ref)else{return false;};
-        if let Some(function)=&unit.function {
-            let(Some(value),Some(input))=(function.body.outputs.get(component),function.body.inputs.get(input))else{return false;};
-            same(module,name,*value,*input,active)
-        }else{
-            unit.contract.returned.as_ref().and_then(|model|part(model,component))
-                .is_some_and(|(value,component)|value.component_origins(component).contains(&ValueIdentity::Register(input)))
-        }
-    }
-    fn same(module:&Module,name:&str,value:Reg,input:Reg,active:&mut BTreeSet<(String,Reg,Reg)>)->bool {
-        if value==input{return true;}
-        let unit=module.units[name].as_ref().unwrap();
-        let function=unit.function.as_ref().unwrap();
-        let body=&function.body;
-        if body.registers[value]!=body.registers[input]{return false;}
-        let key=(name.to_owned(),value,input);
-        if !active.insert(key.clone()){return true;}
-        let mut producer=None;
-        walk(&body.code,&mut|inst|{
-            let found=match &inst.kind {
-                InstKind::LoadLocal(dst,_)|InstKind::Cast{dst,..}|InstKind::Select{dst,..}=>*dst==value,
-                InstKind::Call(call)=>call.values.contains(&value),
-                _=>false,
+#[repr(C)]
+struct ReturnAliasFunction {
+    unit: *const c_void,
+    body: crate::ir::dataflow::Node,
+}
+
+#[repr(C)]
+struct ReturnAliasCall {
+    function: ReturnAliasFunction,
+    bindings: *const c_void,
+    parameters: usize,
+}
+
+#[repr(C)]
+struct ReturnAliasOrigin { present: u32, value: Reg }
+
+#[repr(C)]
+struct ReturnAliasHost {
+    ir: crate::ir::dataflow::Host,
+    module: *const c_void,
+    call: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> ReturnAliasCall,
+    arguments: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::dataflow::Span,
+    origin: unsafe extern "C" fn(*const c_void) -> ReturnAliasOrigin,
+    compiled: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ir_dataflow::returned_input_aliases"]
+    fn b_returned_input_aliases(function: ReturnAliasFunction, host: ReturnAliasHost,
+        result: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, usize, usize));
+}
+
+unsafe extern "C" fn return_alias_call(
+    module: *const c_void, caller: *const c_void, call: *const c_void,
+) -> ReturnAliasCall {
+    use crate::ir::dataflow::Node;
+    let call = unsafe { &*call.cast::<Call>() };
+    let caller = unsafe { &*caller.cast::<Unit>() };
+    let module = unsafe { &*module.cast::<Module>() };
+    let mut result = ReturnAliasCall {
+        function: ReturnAliasFunction { unit: std::ptr::null(), body: Node::EMPTY },
+        bindings: std::ptr::null(),
+        parameters: 0,
+    };
+    if let CallTarget::Defined(name) = &call.target {
+        let bindings = call.memory_use.and_then(|memory| caller.view_model.call_at_memory(memory, false))
+            .map(|(_, entry)| entry);
+        if let Some((bindings, unit)) = bindings.zip(module.units.get(name).and_then(Option::as_ref)) {
+            result = ReturnAliasCall {
+                function: ReturnAliasFunction {
+                    unit: std::ptr::from_ref(unit).cast(),
+                    body: unit.function.as_ref().map_or(Node::EMPTY,
+                        |function| Node::value_code(&function.body)),
+                },
+                bindings: std::ptr::from_ref(bindings).cast(),
+                parameters: unit.contract.inputs.len(),
             };
-            if found{producer=Some(inst);}!found
-        });
-        let result=match producer.map(|inst|&inst.kind) {
-            Some(InstKind::LoadLocal(_,slot))=>{
-                let mut stored=false;
-                let same=walk(&body.code,&mut|inst|match &inst.kind {
-                    InstKind::StoreLocal(target,value)if target==slot=>{stored=true;same(module,name,*value,input,active)},
-                    _=>!inst.local_writes().any(|written| written == *slot),
-                });
-                stored&&same
-            },
-            Some(InstKind::Cast{dst,src})=>body.registers[*dst]==body.registers[*src]&&same(module,name,*src,input,active),
-            Some(InstKind::Select{a,b,..})=>same(module,name,*a,input,active)&&same(module,name,*b,input,active),
-            Some(InstKind::Call(call))=>{
-                if let CallTarget::Defined(callee)=&call.target {
-                    let context=call.memory_use.and_then(|memory| unit.view_model.call_at_memory(memory, false)).map(|(_, entry)| entry);
-                    let component=call.values.iter().position(|reg|*reg==value).unwrap();
-                    let callee_unit=module.units.get(callee).and_then(Option::as_ref);
-                    context.zip(callee_unit).is_some_and(|(context,callee_unit)|{
-                        (0..callee_unit.contract.inputs.len()).any(|parameter|{
-                            context.arguments.get(&ValueIdentity::Register(parameter)).is_some_and(|proof|{
-                                proof.origins.first().is_some_and(|origins|origins.iter().any(|id|match id{
-                                    ValueIdentity::Register(reg)=>same(module,name,*reg,input,active),
-                                    _=>false,
-                                }))&&output(module,callee,component,parameter,active)
-                            })
-                        })
-                    })
-                }else{false}
-            },
-            _=>false,
-        };
-        active.remove(&key);result
+        }
     }
-    let unit=module.units[name].as_ref().unwrap();
-    let Some(function)=&unit.function else{return Vec::new();};
-    (0..function.body.outputs.len()).flat_map(|component|{
-        (0..function.body.inputs.len()).filter_map(move|input|{
-            output(module,name,component,input,&mut BTreeSet::new()).then_some((component,input))
-        })
-    }).collect()
+    result
+}
+
+unsafe extern "C" fn return_alias_arguments(
+    call: *const c_void, parameter: usize,
+) -> crate::ir::dataflow::Span {
+    use crate::ir::dataflow::Span;
+    let call = unsafe { &*call.cast::<view_contracts::Call>() };
+    let origins = call.arguments.get(&ValueIdentity::Register(parameter))
+        .and_then(|proof| proof.origins.first()).map_or(&[][..], |origins| origins.as_slice());
+    Span::slice(origins)
+}
+
+unsafe extern "C" fn return_alias_origin(identity: *const c_void) -> ReturnAliasOrigin {
+    match unsafe { *identity.cast::<ValueIdentity>() } {
+        ValueIdentity::Register(value) => ReturnAliasOrigin { present: 1, value },
+        _ => ReturnAliasOrigin { present: 0, value: 0 },
+    }
+}
+
+unsafe extern "C" fn compiled_return_alias(unit: *const c_void, component: usize, input: usize) -> u32 {
+    let unit = unsafe { &*unit.cast::<Unit>() };
+    let part = match unit.contract.returned.as_ref() {
+        Some(Returned::Value(value)) => Some((value.as_ref(), component)),
+        Some(Returned::OwnedValue(value)) => Some((&value.value, component)),
+        Some(Returned::Dataset(value)) if component == 0 => Some((&value.root, 0)),
+        Some(Returned::Dataset(value)) if component == 1 => Some((&value.length, 0)),
+        _ => None,
+    };
+    let identity = ValueIdentity::Register(input);
+    u32::from(part.is_some_and(|(value, index)| {
+        match value.proof.origins.get(index).filter(|origins| !origins.is_empty()) {
+            Some(origins) => origins.contains(&identity),
+            None => ValueIdentity::Register(value.regs[index]) == identity,
+        }
+    }))
+}
+
+fn returned_input_aliases(module: &Module, name: &str) -> Vec<(usize, usize)> {
+    use crate::ir::dataflow::{HOST, Node};
+    let unit = module.units[name].as_ref().unwrap();
+    let mut aliases = Vec::new();
+    if let Some(function) = unit.function.as_ref().filter(|_| unit.contract.returned.is_some()) {
+        unsafe extern "C" fn emit(result: *mut c_void, component: usize, input: usize) {
+            unsafe { &mut *result.cast::<Vec<(usize, usize)>>() }.push((component, input));
+        }
+        // The module and its IR outlive the synchronous B query. Only the resulting
+        // component pairs survive so the original returned proof can be updated.
+        unsafe {
+            b_returned_input_aliases(
+                ReturnAliasFunction { unit: std::ptr::from_ref(unit).cast(), body: Node::value_code(&function.body) },
+                ReturnAliasHost {
+                    ir: HOST, module: std::ptr::from_ref(module).cast(), call: return_alias_call,
+                    arguments: return_alias_arguments, origin: return_alias_origin, compiled: compiled_return_alias,
+                },
+                std::ptr::from_mut(&mut aliases).cast(), emit,
+            );
+        }
+    }
+    aliases
 }
 
 type ViewOutputs = Vec<(String, view_contracts::SolvedFunction)>;

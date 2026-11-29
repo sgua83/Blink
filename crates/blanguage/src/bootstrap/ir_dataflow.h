@@ -178,6 +178,20 @@ extern "C" void visit_local_writes(Span code,Host host,address context,cfn<void,
  requires nonzero(host.inspect) requires nonzero(visit);
 extern "C" Word next_local(inout Locals state,Host host) on cpu requires nonzero(host.inspect);
 
+struct ReturnAliasFunction { address unit; Node body; };
+struct ReturnAliasCall { ReturnAliasFunction function; address bindings; usize parameters; };
+struct ReturnAliasHost {
+ Host ir; address module;
+ cfn<ReturnAliasCall,address,address,address> ensures memory(read) call;
+ cfn<Span,address,usize> ensures memory(read) arguments;
+ cfn<Word,address> ensures memory(read) origin;
+ cfn<u32,address,usize,usize> ensures memory(read) compiled;
+};
+extern "C" void returned_input_aliases(ReturnAliasFunction function, ReturnAliasHost host,
+ address result, cfn<void,address,usize,usize> emit) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.arguments)
+ requires nonzero(host.origin) requires nonzero(host.compiled) requires nonzero(emit);
+
 // Complete compaction borrows the original IR, Copy scalar records and root
 // indices. The two zeroed maps have one word per original register/local slot.
 // A declaration is owned by the host iterator until B moves it whole or emits
