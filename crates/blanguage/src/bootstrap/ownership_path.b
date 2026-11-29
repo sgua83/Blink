@@ -320,28 +320,28 @@ extern "C" void collect_residency_dependencies(address names,address cursor,Depe
     }
 }
 
-address residency_import_slot(address work,u64 index) on cpu {
-    return unsafe_address(address_bits(work)+index*size_of<ResidencyImportWork>());
+address residency_work_slot(address work,u64 index) on cpu {
+    return unsafe_address(address_bits(work)+index*size_of<ResidencyContractWork>());
 }
 
-extern "C" void import_residency_contracts(address context,ResidencyImportHost host) on cpu
+extern "C" void walk_residency_contracts(address context,address storage,ResidencyContractHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.begin)
     requires nonzero(host.next) requires nonzero(host.reserve) {
     address work=address();
     u64 capacity=0u64;
     u64 count=0u64;
-    ResidencyImportWork current=host.root(context);
+    ResidencyContractWork current=host.root(context);
     while(address_bits(current.name.bytes)!=0u64){
         host.begin(context,current);
-        ResidencyImportStep next=host.next(context,current.provider);
-        while(next.state!=ResidencyImportState::End){
-            if(next.state==ResidencyImportState::Failed){return;}
-            if(next.state==ResidencyImportState::Loaded){
+        ResidencyContractStep next=host.next(context,current.provider);
+        while(next.state!=ResidencyContractState::End){
+            if(next.state==ResidencyContractState::Failed){return;}
+            if(next.state==ResidencyContractState::Loaded){
                 if(count==capacity){
                     capacity=max(4u64,capacity*2u64);
-                    work=host.reserve(context,capacity);
+                    work=host.reserve(storage,capacity);
                 }
-                unsafe_position<ResidencyImportWork>(residency_import_slot(work,count))=next.work;
+                unsafe_position<ResidencyContractWork>(residency_work_slot(work,count))=next.work;
                 count+=1u64;
             }
             next=host.next(context,current.provider);
@@ -350,7 +350,7 @@ extern "C" void import_residency_contracts(address context,ResidencyImportHost h
             current=host.root(context);
         }else{
             count-=1u64;
-            current=unsafe_position<ResidencyImportWork>(residency_import_slot(work,count));
+            current=unsafe_position<ResidencyContractWork>(residency_work_slot(work,count));
         }
     }
 }

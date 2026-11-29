@@ -156,16 +156,16 @@ extern "C" void collect_residency_dependencies(address names,address cursor,Depe
     requires nonzero(host.model) requires nonzero(host.residency)
     requires nonzero(host.walk);
 
-struct ResidencyImportWork { NameBytes name; address provider; };
-enum ResidencyImportState:u32 { End=0; Known=1; Loaded=2; Failed=3; };
-struct ResidencyImportStep { ResidencyImportState state; ResidencyImportWork work; };
-struct ResidencyImportHost {
-    cfn<ResidencyImportWork,address> root;
-    cfn<void,address,ResidencyImportWork> begin;
-    cfn<ResidencyImportStep,address,address> next;
+struct ResidencyContractWork { NameBytes name; address provider; };
+enum ResidencyContractState:u32 { End=0; Known=1; Loaded=2; Failed=3; };
+struct ResidencyContractStep { ResidencyContractState state; ResidencyContractWork work; };
+struct ResidencyContractHost {
+    cfn<ResidencyContractWork,address> root;
+    cfn<void,address,ResidencyContractWork> begin;
+    cfn<ResidencyContractStep,address,address> next;
     cfn<address,address,u64> reserve;
 };
-extern "C" void import_residency_contracts(address context,ResidencyImportHost host) on cpu
+extern "C" void walk_residency_contracts(address context,address storage,ResidencyContractHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.begin)
     requires nonzero(host.next) requires nonzero(host.reserve);
 

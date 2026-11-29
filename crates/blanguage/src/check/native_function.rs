@@ -1873,12 +1873,12 @@ type ResidencyRoots<'a> = std::iter::Rev<std::collections::btree_map::Iter<'a, S
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct ResidencyImportWork {
+struct ResidencyContractWork {
     name: crate::names::Bytes,
     provider: *const std::ffi::c_void,
 }
 
-impl ResidencyImportWork {
+impl ResidencyContractWork {
     fn end() -> Self {
         Self { name: crate::names::Bytes::absent(), provider: std::ptr::null() }
     }
@@ -1889,27 +1889,27 @@ impl ResidencyImportWork {
 }
 
 #[repr(u32)]
-enum ResidencyImportState { End, Known, Loaded, Failed }
+enum ResidencyContractState { End, Known, Loaded, Failed }
 
 #[repr(C)]
-struct ResidencyImportStep {
-    state: ResidencyImportState,
-    work: ResidencyImportWork,
+struct ResidencyContractStep {
+    state: ResidencyContractState,
+    work: ResidencyContractWork,
 }
 
-type ImportContext = *mut std::ffi::c_void;
+type ResidencyContext = *mut std::ffi::c_void;
 
 #[repr(C)]
-struct ResidencyImportHost {
-    root: unsafe extern "C" fn(ImportContext) -> ResidencyImportWork,
-    begin: unsafe extern "C" fn(ImportContext, ResidencyImportWork),
-    next: unsafe extern "C" fn(ImportContext, *const std::ffi::c_void) -> ResidencyImportStep,
-    reserve: unsafe extern "C" fn(ImportContext, usize) -> *mut ResidencyImportWork,
+struct ResidencyContractHost {
+    root: unsafe extern "C" fn(ResidencyContext) -> ResidencyContractWork,
+    begin: unsafe extern "C" fn(ResidencyContext, ResidencyContractWork),
+    next: unsafe extern "C" fn(ResidencyContext, *const std::ffi::c_void) -> ResidencyContractStep,
+    reserve: unsafe extern "C" fn(ResidencyContext, usize) -> *mut ResidencyContractWork,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ownership_path::import_residency_contracts"]
-    fn import_residency_contracts(context: ImportContext, host: ResidencyImportHost);
+    #[link_name = "bootstrap.ownership_path::walk_residency_contracts"]
+    fn b_walk_residency_contracts(context: ResidencyContext, storage: ResidencyContext, host: ResidencyContractHost);
 }
 
 struct ResidencyImports<'a> {
@@ -1919,12 +1919,11 @@ struct ResidencyImports<'a> {
     roots: ResidencyRoots<'a>,
     decoded: BTreeMap<String, Contract>,
     dependencies: std::collections::btree_set::IntoIter<String>,
-    work: Vec<std::mem::MaybeUninit<ResidencyImportWork>>,
     error: Option<Diagnostic>,
 }
 
 impl ResidencyImports<'_> {
-    fn load(&mut self, name: String, owner: Option<&crate::Definition>) -> Result<ResidencyImportWork> {
+    fn load(&mut self, name: String, owner: Option<&crate::Definition>) -> Result<ResidencyContractWork> {
         use crate::module::codec::Decode;
         // A compiled call owns the table from which its private dependencies are read.
         let supplied = match owner {
@@ -1958,20 +1957,20 @@ impl ResidencyImports<'_> {
         }
         let inserted = self.decoded.entry(name).insert_entry(contract);
         // B owns work order. The decoded table retains the name's bytes until that work ends.
-        Ok(ResidencyImportWork::new(inserted.key(), Some(definition)))
+        Ok(ResidencyContractWork::new(inserted.key(), Some(definition)))
     }
 }
 
-unsafe extern "C" fn residency_import_root(context: ImportContext) -> ResidencyImportWork {
+unsafe extern "C" fn residency_import_root(context: ResidencyContext) -> ResidencyContractWork {
     let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
     let Some((name, _)) = query.roots.find(|(_, unit)| unit.is_some()) else {
-        return ResidencyImportWork::end();
+        return ResidencyContractWork::end();
     };
     let owner = query.world.declarations.compiled_function(name).map(|(_, declaration, _)| declaration);
-    ResidencyImportWork::new(name, owner)
+    ResidencyContractWork::new(name, owner)
 }
 
-unsafe extern "C" fn residency_import_begin(context: ImportContext, work: ResidencyImportWork) {
+unsafe extern "C" fn residency_import_begin(context: ResidencyContext, work: ResidencyContractWork) {
     let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
     let name = unsafe { work.name.text() };
     let contract = query.module.units.get(name).and_then(Option::as_ref)
@@ -1980,21 +1979,21 @@ unsafe extern "C" fn residency_import_begin(context: ImportContext, work: Reside
 }
 
 unsafe extern "C" fn residency_import_next(
-    context: ImportContext, owner: *const std::ffi::c_void,
-) -> ResidencyImportStep {
+    context: ResidencyContext, owner: *const std::ffi::c_void,
+) -> ResidencyContractStep {
     let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
-    let mut step = ResidencyImportStep { state: ResidencyImportState::End, work: ResidencyImportWork::end() };
+    let mut step = ResidencyContractStep { state: ResidencyContractState::End, work: ResidencyContractWork::end() };
     if let Some(name) = query.dependencies.next() {
         if query.module.units.get(&name).is_some_and(Option::is_some) || query.decoded.contains_key(&name) {
-            step.state = ResidencyImportState::Known;
+            step.state = ResidencyContractState::Known;
         } else {
             match query.load(name, unsafe { owner.cast::<crate::Definition>().as_ref() }) {
                 Ok(work) => {
-                    step.state = ResidencyImportState::Loaded;
+                    step.state = ResidencyContractState::Loaded;
                     step.work = work;
                 }
                 Err(error) => {
-                    step.state = ResidencyImportState::Failed;
+                    step.state = ResidencyContractState::Failed;
                     query.error = Some(error);
                 }
             }
@@ -2003,10 +2002,16 @@ unsafe extern "C" fn residency_import_next(
     step
 }
 
-unsafe extern "C" fn residency_import_reserve(context: ImportContext, capacity: usize) -> *mut ResidencyImportWork {
-    let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
-    query.work.resize_with(capacity, std::mem::MaybeUninit::uninit);
-    query.work.as_mut_ptr().cast()
+unsafe extern "C" fn residency_reserve(storage: ResidencyContext, capacity: usize) -> *mut ResidencyContractWork {
+    let storage = unsafe { &mut *storage.cast::<Vec<std::mem::MaybeUninit<ResidencyContractWork>>>() };
+    storage.resize_with(capacity, std::mem::MaybeUninit::uninit);
+    storage.as_mut_ptr().cast()
+}
+
+unsafe fn walk_residency_contracts(context: ResidencyContext, host: ResidencyContractHost) {
+    let mut storage = Vec::<std::mem::MaybeUninit<ResidencyContractWork>>::new();
+    // Each work row borrows from the original module or the call's contract table.
+    unsafe { b_walk_residency_contracts(context, std::ptr::from_mut(&mut storage).cast(), host) };
 }
 
 fn residency_contracts(
@@ -2016,13 +2021,13 @@ fn residency_contracts(
 ) -> Result<(BTreeMap<String, residency::Contract>, residency::Outputs)> {
     let mut query = ResidencyImports {
         world, module, imports, roots: module.units.iter().rev(), decoded: BTreeMap::new(),
-        dependencies: BTreeSet::new().into_iter(), work: Vec::new(), error: None,
+        dependencies: BTreeSet::new().into_iter(), error: None,
     };
-    let host = ResidencyImportHost {
+    let host = ResidencyContractHost {
         root: residency_import_root, begin: residency_import_begin, next: residency_import_next,
-        reserve: residency_import_reserve,
+        reserve: residency_reserve,
     };
-    unsafe { import_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
+    unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
     if let Some(error) = query.error {
         return Err(error);
     }
@@ -2034,6 +2039,69 @@ fn residency_contracts(
     }));
     Ok((query.decoded.into_iter().map(|(name, contract)| (name, contract.residency)).collect(), outputs))
 }
+
+struct ResidencyExports<'a> {
+    owner: &'a str,
+    units: &'a BTreeMap<String, Unit>,
+    entries: BTreeSet<String>,
+    dependencies: std::collections::btree_set::IntoIter<String>,
+    output: BTreeMap<String, Vec<u8>>,
+}
+
+unsafe extern "C" fn residency_export_root(context: ResidencyContext) -> ResidencyContractWork {
+    use crate::module::codec::Encode;
+    let query = unsafe { &mut *context.cast::<ResidencyExports<'_>>() };
+    let Some(name) = query.entries.pop_last() else {
+        return ResidencyContractWork::end();
+    };
+    let (symbol, unit) = query.units.get_key_value(&name).unwrap();
+    if unit.function.is_some() && unit.module == query.owner {
+        query.output.insert(name, unit.contract.bytes());
+    }
+    ResidencyContractWork::new(symbol, None)
+}
+
+unsafe extern "C" fn residency_export_begin(context: ResidencyContext, work: ResidencyContractWork) {
+    let query = unsafe { &mut *context.cast::<ResidencyExports<'_>>() };
+    let name = unsafe { work.name.text() };
+    query.dependencies = query.units[name].contract.residency_dependencies().into_iter();
+}
+
+unsafe extern "C" fn residency_export_next(
+    context: ResidencyContext, _owner: *const std::ffi::c_void,
+) -> ResidencyContractStep {
+    use crate::module::codec::Encode;
+    let query = unsafe { &mut *context.cast::<ResidencyExports<'_>>() };
+    let mut step = ResidencyContractStep { state: ResidencyContractState::End, work: ResidencyContractWork::end() };
+    if let Some(name) = query.dependencies.next() {
+        step.state = ResidencyContractState::Known;
+        if let Some((symbol, unit)) = query.units.get_key_value(&name)
+            && unit.function.is_some() && unit.module == query.owner
+            && !query.entries.contains(symbol)
+            && let std::collections::btree_map::Entry::Vacant(output) = query.output.entry(name)
+        {
+            output.insert(unit.contract.bytes());
+            step.state = ResidencyContractState::Loaded;
+            step.work = ResidencyContractWork::new(symbol, None);
+        }
+    }
+    step
+}
+
+fn export_residency_contracts(
+    owner: &str, units: &BTreeMap<String, Unit>, entries: BTreeSet<String>,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut query = ResidencyExports {
+        owner, units, entries, dependencies: BTreeSet::new().into_iter(),
+        output: BTreeMap::new(),
+    };
+    let host = ResidencyContractHost {
+        root: residency_export_root, begin: residency_export_begin, next: residency_export_next, reserve: residency_reserve,
+    };
+    unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
+    query.output
+}
+
 // 每个原函数持有自身Uses／Calls；调用者消费实际实参，不穷举递归后代。
 fn resolve_residencies(
     world: &World,
@@ -2620,19 +2688,7 @@ async fn finalize(
     drop(programs);
     resources.programs = pending_programs.into_iter().map(|pending| (pending.target, pending.program)).collect();
     units.retain(|name, _| reachable.contains(name));
-    let mut exported_contracts = entries;
-    if let Some(owner) = owner {
-        // The object keeps every native symbol. Only imported contracts need these bytes.
-        let mut pending = exported_contracts.iter().cloned().collect::<Vec<_>>();
-        while let Some(name) = pending.pop() {
-            for dependency in units[&name].contract.residency_dependencies() {
-                let local = units.get(&dependency).is_some_and(|unit| unit.function.is_some() && unit.module == owner);
-                if local && exported_contracts.insert(dependency.clone()) {
-                    pending.push(dependency);
-                }
-            }
-        }
-    }
+    let exports = owner.map_or_else(BTreeMap::new, |owner| export_residency_contracts(owner, &units, entries));
     let unframed = units.iter()
         .filter(|(name, unit)| unit.function.is_some() && !frame.contains(*name))
         .map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
@@ -2650,7 +2706,7 @@ async fn finalize(
     let mut result = Finalized {
         functions: Vec::new(),
         imports,
-        exports: BTreeMap::new(),
+        exports,
         resources,
     };
     for (name, mut unit) in units {
@@ -2667,12 +2723,7 @@ async fn finalize(
             crate::optimize::value_code(&mut function.body);
             result.functions.push(function);
             if owner.is_some() {
-                let contract = if exported_contracts.contains(&name) {
-                    unit.contract.bytes()
-                } else {
-                    Vec::new()
-                };
-                result.exports.insert(name, contract);
+                result.exports.entry(name).or_default();
             }
         }
     }
