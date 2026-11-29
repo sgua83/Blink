@@ -1,6 +1,5 @@
 //! B owns shared-Clause overlap and equivalence, including its numbered graph
 //! and search graph. Facts remain borrowed from the original Clause until the query returns.
-use super::equality::MemberStorage;
 use super::facts;
 use super::{
     CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
@@ -706,83 +705,28 @@ fn host(unsigned32: &super::Scalar) -> Host {
     }
 }
 
-// Native evaluation owns every present value until its last graph consumer.
-#[repr(C)]
-struct RequiredValue {
-    payload: Borrowed,
-    owned: u32,
-}
 pub(super) struct RequiredQuery<'a> {
     _index: super::codec::conditions::CanonicalGraph<'a>,
     query: Slot,
 }
-struct RequiredClosure<'a, 'graph> {
-    query: &'a mut RequiredQuery<'graph>,
-    required: Option<super::QueryFacts<'a>>,
-}
-
-#[repr(C)]
-struct RequiredClosureHost {
-    evaluate: unsafe extern "C" fn(Slot, &Facts, &super::EqualityRoots, MemberStorage) -> Borrowed,
-    adopt: unsafe extern "C" fn(Slot, Slot) -> Borrowed,
-    discard: unsafe extern "C" fn(Slot),
-    numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32,
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.clause_storage::required_fact_closure"]
-    fn close_required(context: Slot, input: &Facts, output: &mut Facts,
-        roots: &mut super::EqualityRoots, host: RequiredClosureHost) -> u32;
+    #[link_name = "bootstrap.condition_graph::required_fact_closure"]
+    fn close_required(query: Slot, input: &Facts, output: &mut Facts, roots: &mut super::EqualityRoots,
+        numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32) -> u32;
 }
 
 pub(super) fn required_closure(
     query: &mut RequiredQuery<'_>, environment: &Facts, mut roots: super::EqualityRoots,
 ) -> Option<super::RequiredFacts> {
-    let mut state = RequiredClosure { query, required: None };
     let mut facts = Facts::new();
-    let found = unsafe {
-        close_required(ptr::from_mut(&mut state).cast(), environment, &mut facts, &mut roots,
-            RequiredClosureHost {
-                evaluate: required_round, adopt: required_adopt, discard: required_drop_round,
-                numeric: required_numeric,
-            })
-    };
+    let found = unsafe { close_required(query.query, environment, &mut facts, &mut roots, required_numeric) };
     (found != 0).then_some(super::RequiredFacts { facts, roots })
-}
-
-unsafe extern "C" fn required_round(context: Slot, environment: &Facts,
-    roots: &super::EqualityRoots, storage: MemberStorage) -> Borrowed {
-    let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    state.required = state.query.evaluate(environment, roots, storage);
-    state.required.as_deref().map_or(ptr::null(), |facts| ptr::from_ref(facts).cast())
-}
-
-unsafe extern "C" fn required_adopt(context: Slot, output: Slot) -> Borrowed {
-    let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    match state.required.take().unwrap() {
-        super::QueryFacts::Borrowed(facts) => ptr::from_ref(facts).cast(),
-        super::QueryFacts::Owned(facts) => {
-            unsafe { *output.cast::<Facts>() = facts.into_facts(); }
-            output.cast_const()
-        }
-    }
-}
-
-unsafe extern "C" fn required_drop_round(context: Slot) {
-    unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() }.required = None;
 }
 
 unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment: &Facts, output: *mut Facts) -> u32 {
     let Some(facts) = super::integer_relation_facts(environment, roots) else { return 0 };
     unsafe { output.write(facts); }
     1
-}
-
-#[repr(C)]
-struct RequiredInput<'a> {
-    environment: &'a Facts,
-    roots: &'a super::EqualityRoots,
-    members: MemberStorage,
 }
 
 unsafe extern "C" {
@@ -792,8 +736,6 @@ unsafe extern "C" {
     fn drop_required(query: Slot);
     #[link_name = "bootstrap.condition_graph::required_prepare"]
     fn prepare_required(query: Slot, root: usize);
-    #[link_name = "bootstrap.condition_graph::required_evaluate"]
-    fn evaluate_required(query: Slot, input: RequiredInput<'_>) -> RequiredValue;
 }
 
 impl<'a> RequiredQuery<'a> {
@@ -823,20 +765,6 @@ impl<'a> RequiredQuery<'a> {
 
     pub(super) fn select(&mut self, root: usize) {
         unsafe { prepare_required(self.query, root); }
-    }
-
-    pub(super) fn evaluate(&mut self, environment: &Facts, roots: &super::EqualityRoots,
-        members: MemberStorage) -> Option<super::QueryFacts<'a>> {
-        let result = unsafe { evaluate_required(self.query,
-            RequiredInput { environment, roots, members }) };
-        if result.payload.is_null() { return None; }
-        if result.owned != 0 {
-            let owner = unsafe { std::ptr::NonNull::new_unchecked(result.payload.cast_mut().cast()) };
-            Some(super::QueryFacts::Owned(super::SharedFacts(Clause(owner))))
-        } else {
-            // Borrowed values always refer to original Clause facts retained by the index.
-            Some(super::QueryFacts::Borrowed(unsafe { &*result.payload.cast::<Facts>() }))
-        }
     }
 }
 

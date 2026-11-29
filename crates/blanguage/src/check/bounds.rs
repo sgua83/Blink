@@ -339,42 +339,6 @@ struct RequiredFacts {
     facts: Facts,
     roots: EqualityRoots,
 }
-// 固定点环境只由本轮持有；节点仅交接环境之外的事实，保持到最后消费。
-struct SharedFacts(Clause);
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.clause_storage::query_facts_read"]
-    fn query_facts_read(owner: *mut std::ffi::c_void) -> *const Facts;
-    #[link_name = "bootstrap.clause_storage::query_facts_take"]
-    fn query_facts_take(owner: *mut std::ffi::c_void, output: &mut Facts);
-}
-
-impl SharedFacts {
-    fn as_ref(&self) -> &Facts {
-        unsafe { &*query_facts_read(self.0.raw()) }
-    }
-
-    fn into_facts(self) -> Facts {
-        let mut result = Facts::new();
-        unsafe { query_facts_take(self.0.into_raw(), &mut result); }
-        result
-    }
-}
-
-enum QueryFacts<'a> {
-    Borrowed(&'a Facts),
-    Owned(SharedFacts),
-}
-impl<'a> std::ops::Deref for QueryFacts<'a> {
-    type Target = Facts;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Borrowed(facts) => facts,
-            Self::Owned(facts) => facts.as_ref(),
-        }
-    }
-}
 const FULL_INTERVALS: &[BitRange] = &[BitRange { lower: 0, upper: Bits::MAX }];
 
 #[derive(Clone, Copy)]

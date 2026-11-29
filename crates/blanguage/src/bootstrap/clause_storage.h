@@ -40,18 +40,6 @@ extern "C" u32 clause_possible(address value,cfn<u32,address> query) on cpu
 extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> query) on cpu
     requires nonzero(query);
 
-struct RequiredClosureHost {
-    cfn<address,address,address,address,EqualityMembers> evaluate;
-    cfn<address,address,address> adopt;
-    cfn<void,address> discard;
-    cfn<u32,address,address,address> numeric;
-};
-extern "C" u32 required_fact_closure(address context,address input,address output,address roots,RequiredClosureHost host) on cpu
-    requires nonzero(host.evaluate)
-    requires nonzero(host.adopt)
-    requires nonzero(host.discard)
-    requires nonzero(host.numeric);
-
 extern "C" address required_cache_lookup(address cache,address source,address environment,usize entry_stride) on cpu;
 extern "C" address required_cache_reserve(address cache,address source,address environment,usize entry_stride,
     cfn<void,address> drop_result) on cpu requires nonzero(drop_result)

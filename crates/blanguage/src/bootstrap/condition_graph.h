@@ -75,17 +75,12 @@ extern "C" u32 equivalent(usize first,usize second,address nodes,address context
  requires nonzero(reset);
 
 // The borrow of the original topology covers every borrowed leaf value.
-struct RequiredValue { address payload; u32 owned; };
-struct RequiredInput {
- address environment;
- address roots;
- EqualityMembers members;
-};
 extern "C" void missing_call_bounds(address source,address candidates,address missing) on cpu;
 extern "C" address required_create(ConditionNodes nodes) on cpu;
 extern "C" void required_drop(address query) on cpu;
 extern "C" void required_prepare(address query,usize root) on cpu;
-extern "C" RequiredValue required_evaluate(address query,RequiredInput input) on cpu;
+extern "C" u32 required_fact_closure(address query,address input,address output,address roots,
+    cfn<u32,address,address,address> numeric) on cpu requires nonzero(numeric);
 
 extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu;
 

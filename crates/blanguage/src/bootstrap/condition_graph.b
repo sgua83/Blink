@@ -847,6 +847,12 @@ extern "C" void missing_call_bounds(address source,address candidates,address mi
     condition_graph_drop(owner);
 }
 
+struct RequiredValue { address payload; u32 owned; };
+struct RequiredInput {
+ address environment;
+ address roots;
+ EqualityMembers members;
+};
 enum RequiredState:u32 { Pending=0; Impossible=1; Ready=2; };
 struct RequiredSlot { usize users; usize remaining; RequiredState state; RequiredState additions; RequiredValue value; };
 struct RequiredGraph { ConditionNodes nodes; address slots; };
@@ -1120,10 +1126,90 @@ RequiredValue required_run(RequiredGraph graph,inout TraversalStack pending,usiz
  return result;
 }
 
-extern "C" RequiredValue required_evaluate(address query,RequiredInput input) on cpu {
+RequiredValue required_evaluate(address query,RequiredInput input) on cpu {
  let graph=unsafe_position<RequiredQuery>(query).graph;
  let root=unsafe_position<RequiredQuery>(query).root;
  return required_run(graph,unsafe_position<RequiredQuery>(query).pending,root,input);
+}
+
+address extend_required_environment(address environment,address output,address additions) on cpu {
+    if (unsafe_position<OrderedTree>(additions).count == 0u64) { return environment; }
+    if (environment != output) { fact_tree_copy(environment, output); }
+    FactCursor cursor = fact_tree_cursor(additions);
+    while (true) {
+        let key = fact_tree_next(additions, address_of(cursor), 0);
+        if (key == address()) { return output; }
+        fact_tree_insert(output, key);
+    }
+}
+
+bool required_has_computed(address facts) on cpu {
+    FactCursor cursor = fact_tree_cursor(facts);
+    while (true) {
+        let fact = fact_tree_next(facts, address_of(cursor), 0);
+        if (fact == address()) { return false; }
+        if (unsafe_position<FactKind>(fact) == FactKind::Index) {
+            let domain = read_fact_fields(fact).payload;
+            if (unsafe_position<DomainKind>(domain) == DomainKind::Computed) { return true; }
+        }
+    }
+}
+
+address project_required_environment(address environment,address output,address roots,EqualityMembers members) on cpu {
+    if (members.count == 0u64) { return environment; }
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    OrderedTree projected = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let empty_tree = address_of(empty);
+    let projection = address_of(projected);
+    project_alias_facts(environment, empty_tree, roots, members, empty_tree, projection);
+    let result = extend_required_environment(environment, output, projection);
+    fact_tree_clear(projection);
+    return result;
+}
+
+extern "C" u32 required_fact_closure(address query,address input,address output,address roots,
+    cfn<u32,address,address,address> numeric) on cpu requires nonzero(numeric) {
+    address environment = input;
+    while (true) {
+        let members = build_equality_members(roots);
+        environment = project_required_environment(environment, output, roots, members);
+        let value = required_evaluate(query, RequiredInput(environment, roots, members));
+        release_equality_members(members.records);
+        let additions = required_facts(value);
+        if (additions == address()) { return 0; }
+
+        let added = unsafe_position<OrderedTree>(additions).count != 0u64;
+        if (added) {
+            let close_roots = extend_equality_roots(roots, additions) != 0 || required_has_computed(additions);
+            if (unsafe_position<OrderedTree>(environment).count == 0u64) {
+                if (value.owned != 0) {
+                    OrderedTree adopted = OrderedTree(address(), 0u64, 0u64, 0u64);
+                    query_facts_take(value.payload, address_of(adopted));
+                    fact_tree_clear(output);
+                    unsafe_position<OrderedTree>(output) = adopted;
+                    environment = output;
+                } else {
+                    environment = additions;
+                }
+            } else {
+                environment = extend_required_environment(environment, output, additions);
+                release_required(value);
+            }
+            if (close_roots) { close_computed_facts(roots, environment, address()); }
+        } else { release_required(value); }
+
+        OrderedTree numeric_facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+        let numeric_slot = address_of(numeric_facts);
+        if (numeric(roots, environment, numeric_slot) == 0) { return 0; }
+        let numeric_added = numeric_facts.count != 0u64;
+        environment = extend_required_environment(environment, output, numeric_slot);
+        fact_tree_clear(numeric_slot);
+        if (!added && !numeric_added) {
+            if (environment != output) { fact_tree_copy(environment, output); }
+            return 1;
+        }
+        if (contradictory_with_roots(environment, roots) != 0) { return 0; }
+    }
 }
 
 FactView fact_equal(FactView value,i32 order) on cpu {

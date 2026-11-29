@@ -1,10 +1,7 @@
 //! B owns equality roots and computed expression closure. Rust lends the original
 //! facts and passes borrowed or owned results to the query.
 use super::{Facts, OutputBindingEntries, OutputBindings, ValueIdentity};
-use std::{
-    ffi::c_void,
-    ptr,
-};
+use std::ptr;
 #[derive(Clone, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct Roots(OutputBindings);
@@ -39,11 +36,3 @@ pub(super) fn roots(facts: &Facts) -> Roots {
     }
     roots
 }
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct MemberStorage {
-    records: *const c_void,
-    count: usize,
-}
-
