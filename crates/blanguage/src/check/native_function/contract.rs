@@ -182,22 +182,101 @@ unsafe extern "C" fn public_condition(context: Slot, condition: Slot) {
     *condition = normal.condition(condition);
 }
 
-fn initialization(values:&mut [address::Initialization],normal:&mut bounds::Normalizer) {
-    for value in values {
-        match &mut value.source {
-            address::InitializationSource::Position(origin)=>normal.origin(origin),
-            address::InitializationSource::Task(borrow)=>borrow.normalize_contract(normal),
-        }
-        value.when=normal.condition(&value.when);
-    }
-}
 type PublicAccess = view_contracts::Access;
+type AccessKey = view_contracts::Access<()>;
 type Slot = *mut std::ffi::c_void;
 type Borrowed = *const std::ffi::c_void;
 
+#[derive(Default)]
+#[repr(C)]
+struct PublicInitializationSpan {
+    data: Slot,
+    count: usize,
+    stride: usize,
+}
+
+impl PublicInitializationSpan {
+    fn of(values: &mut [address::Initialization]) -> Self {
+        Self {
+            data: values.as_mut_ptr().cast(), count: values.len(),
+            stride: size_of::<address::Initialization>(),
+        }
+    }
+}
+
+#[repr(C)]
+struct PublicInitializationFields { origin: Slot, borrow: Slot, condition: Slot }
+
+#[repr(C)]
+struct PublicInitializationHost {
+    project: unsafe extern "C" fn(Slot) -> PublicInitializationFields,
+    origin: unsafe extern "C" fn(Slot, Slot),
+    borrow: unsafe extern "C" fn(Slot, Slot),
+    condition: unsafe extern "C" fn(Slot, Slot),
+}
+
+impl PublicInitializationHost {
+    const HOST: Self = Self {
+        project: initialization_fields, origin: normalize_origin, borrow: normalize_borrow,
+        condition: public_condition,
+    };
+}
+
+unsafe extern "C" fn initialization_fields(value: Slot) -> PublicInitializationFields {
+    let value = unsafe { &mut *value.cast::<address::Initialization>() };
+    let (origin, borrow) = match &mut value.source {
+        address::InitializationSource::Position(origin) => (slot(origin), std::ptr::null_mut()),
+        address::InitializationSource::Task(borrow) => (std::ptr::null_mut(), slot(borrow)),
+    };
+    PublicInitializationFields { origin, borrow, condition: slot(&mut value.when) }
+}
+
+unsafe extern "C" fn normalize_origin(normal: Slot, origin: Slot) {
+    unsafe { &mut *normal.cast::<bounds::Normalizer>() }.origin(unsafe { &mut *origin.cast::<address::Origin>() });
+}
+
+unsafe extern "C" fn normalize_borrow(normal: Slot, borrow: Slot) {
+    unsafe { &mut *borrow.cast::<view::Borrow>() }.normalize_contract(unsafe { &mut *normal.cast::<bounds::Normalizer>() });
+}
+
+unsafe extern "C" fn normalize_proof(normal: Slot, proof: Slot) {
+    unsafe { &mut *normal.cast::<bounds::Normalizer>() }.proof(unsafe { &mut *proof.cast::<bounds::Proof>() });
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct PublicAccessFields {
+    resources: Slot,
+    borrow: Slot,
+    proof: Slot,
+    stored: Slot,
+    initialized: PublicInitializationSpan,
+}
+
+unsafe extern "C" fn access_fields(access: Slot) -> PublicAccessFields {
+    use view_contracts::Access;
+    match unsafe { &mut *access.cast::<AccessKey>() } {
+        Access::Resource { resources, borrows, .. } => PublicAccessFields {
+            resources: slot(resources), borrow: slot(borrows), ..Default::default()
+        },
+        Access::Position { borrows, position, .. } => PublicAccessFields {
+            borrow: slot(borrows), proof: position.written.as_mut().map_or(std::ptr::null_mut(), slot),
+            ..Default::default()
+        },
+        Access::Memory { borrows, .. } | Access::Dataset { borrows, .. } =>
+            PublicAccessFields { borrow: slot(borrows), ..Default::default() },
+        Access::Initialized { borrows, initialized, .. } => PublicAccessFields {
+            borrow: slot(borrows), initialized: PublicInitializationSpan::of(initialized), ..Default::default()
+        },
+        Access::Stored { borrows, value, .. } => PublicAccessFields {
+            borrow: slot(borrows), stored: slot(value), ..Default::default()
+        },
+    }
+}
+
 #[repr(C)]
 struct AccessGroup {
-    key: PublicAccess,
+    key: AccessKey,
     condition: bounds::Condition,
 }
 
@@ -210,79 +289,64 @@ struct AccessGroupRow {
 #[repr(C)]
 struct AccessGroupHost {
     context: Slot,
-    next: unsafe extern "C" fn(Slot) -> Borrowed,
+    normal: Slot,
+    initialization: PublicInitializationHost,
+    next: unsafe extern "C" fn(Slot) -> Slot,
+    project: unsafe extern "C" fn(Slot) -> PublicAccessFields,
+    proof: unsafe extern "C" fn(Slot, Slot),
     compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
-    seed: unsafe extern "C" fn(Slot, Slot),
-    merge: unsafe extern "C" fn(Slot, Slot),
+    seed: unsafe extern "C" fn(Slot, Slot, Slot),
+    merge: unsafe extern "C" fn(Slot, Slot, Slot),
     emit: unsafe extern "C" fn(Slot, Slot),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_codec::group_public_access_conditions"]
     fn group_public_access_conditions(stride: usize, host: AccessGroupHost);
+    #[link_name = "bootstrap.contract_codec::normalize_public_initialization"]
+    fn normalize_public_initialization(
+        values: PublicInitializationSpan, normal: Slot, host: PublicInitializationHost,
+    );
 }
 
 struct AccessGrouping<'a> {
     input: std::collections::btree_set::IntoIter<PublicAccess>,
     output: &'a mut BTreeSet<PublicAccess>,
-    normal: &'a mut bounds::Normalizer,
     current: Option<AccessGroup>,
 }
 
 impl AccessGrouping<'_> {
-    unsafe extern "C" fn next(context: Slot) -> Borrowed {
+    unsafe extern "C" fn next(context: Slot) -> Slot {
         let state = unsafe { &mut *context.cast::<Self>() };
-        let Some(mut access) = state.input.next() else { return std::ptr::null(); };
-        let normal = &mut *state.normal;
-        match &mut access {
-            PublicAccess::Resource { resources, borrows, .. } => {
-                resources.normalize_contract(normal);
-                borrows.normalize_contract(normal);
-            }
-            PublicAccess::Position { borrows, position, .. } => {
-                borrows.normalize_contract(normal);
-                if let Some(value) = &mut position.written { normal.proof(value); }
-            }
-            PublicAccess::Memory { borrows, .. } | PublicAccess::Dataset { borrows, .. } => {
-                borrows.normalize_contract(normal);
-            }
-            PublicAccess::Initialized { borrows, initialized, .. } => {
-                borrows.normalize_contract(normal);
-                initialization(initialized, normal);
-            }
-            PublicAccess::Stored { borrows, value, .. } => {
-                borrows.normalize_contract(normal);
-                value.normalize_contract(normal);
-            }
-        }
-        let condition = std::mem::replace(access.when_mut(), bounds::Condition::constant(true));
-        let entry = state.current.insert(AccessGroup { key: access, condition });
-        std::ptr::from_ref(&entry.key).cast()
+        let Some(access) = state.input.next() else { return std::ptr::null_mut(); };
+        let (key, condition) = access.replace_when(());
+        slot(&mut state.current.insert(AccessGroup { key, condition }).key)
     }
 
     unsafe extern "C" fn compare(access: Borrowed, entry: Borrowed) -> i32 {
-        unsafe { (&*access.cast::<PublicAccess>()).cmp(&(*entry.cast::<AccessGroup>()).key) as i32 }
+        unsafe { (&*access.cast::<AccessKey>()).cmp(&(*entry.cast::<AccessGroup>()).key) as i32 }
     }
 
-    unsafe extern "C" fn seed(context: Slot, entry: Slot) {
+    unsafe extern "C" fn seed(context: Slot, normal: Slot, entry: Slot) {
         let state = unsafe { &mut *context.cast::<Self>() };
+        let normal = unsafe { &mut *normal.cast::<bounds::Normalizer>() };
         let mut group = state.current.take().unwrap();
-        group.condition = state.normal.condition(&group.condition);
+        group.condition = normal.condition(&group.condition);
         unsafe { entry.cast::<AccessGroup>().write(group) };
     }
 
-    unsafe extern "C" fn merge(context: Slot, entry: Slot) {
+    unsafe extern "C" fn merge(context: Slot, normal: Slot, entry: Slot) {
         let state = unsafe { &mut *context.cast::<Self>() };
+        let normal = unsafe { &mut *normal.cast::<bounds::Normalizer>() };
         let AccessGroup { condition, .. } = state.current.take().unwrap();
         let group = unsafe { &mut *entry.cast::<AccessGroup>() };
-        group.condition = state.normal.union(&group.condition, &condition);
+        group.condition = normal.union(&group.condition, &condition);
     }
 
     unsafe extern "C" fn emit(context: Slot, entry: Slot) {
         let state = unsafe { &mut *context.cast::<Self>() };
-        let AccessGroup { mut key, condition } = unsafe { entry.cast::<AccessGroup>().read() };
-        *key.when_mut() = condition;
-        state.output.insert(key);
+        let AccessGroup { key, condition } = unsafe { entry.cast::<AccessGroup>().read() };
+        state.output.insert(key.replace_when(condition).0);
     }
 }
 
@@ -292,11 +356,12 @@ fn accesses(values: &mut BTreeSet<PublicAccess>, normal: &mut bounds::Normalizer
         assert!(std::mem::offset_of!(AccessGroupRow, group) == 32);
         size_of::<AccessGroupRow>()
     };
-    let mut grouping = AccessGrouping { input: std::mem::take(values).into_iter(), output: values, normal, current: None };
+    let mut grouping = AccessGrouping { input: std::mem::take(values).into_iter(), output: values, current: None };
     let host = AccessGroupHost {
-        context: std::ptr::from_mut(&mut grouping).cast(), next: AccessGrouping::next,
-        compare: AccessGrouping::compare, seed: AccessGrouping::seed, merge: AccessGrouping::merge,
-        emit: AccessGrouping::emit,
+        context: slot(&mut grouping), normal: slot(normal), initialization: PublicInitializationHost::HOST,
+        next: AccessGrouping::next, project: access_fields, proof: normalize_proof,
+        compare: AccessGrouping::compare, seed: AccessGrouping::seed,
+        merge: AccessGrouping::merge, emit: AccessGrouping::emit,
     };
     unsafe { group_public_access_conditions(STRIDE, host) };
 }
@@ -324,7 +389,13 @@ pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer
     unsafe { project_public_models(slot(&mut roots), original.parameters.len(), count, normal_slot, host) };
     residency.normalize_contract(&mut normal);
     if let Some(access)=&mut view_access{accesses(access,&mut normal);}
-    if let Some(values)=&mut initialized{initialization(values,&mut normal);}
+    if let Some(values) = &mut initialized {
+        unsafe {
+            normalize_public_initialization(
+                PublicInitializationSpan::of(values), slot(&mut normal), PublicInitializationHost::HOST,
+            )
+        };
+    }
     if let Some(domain)=&mut domain{for proof in domain.elements.values_mut(){normal.proof(proof);}}
     drop(normal);
     unsafe{Contract::write_public(writer,&original.parameters,&original.result,&original.inputs,&original.element_inputs,&returned,&written,&original.requires,&original.target,&original.frame,&original.fallible,&domain,&residency,view_access.as_ref().unwrap(),initialized.as_ref().unwrap());}

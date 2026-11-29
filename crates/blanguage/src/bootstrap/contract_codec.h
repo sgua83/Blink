@@ -930,15 +930,40 @@ extern "C" address described_contract_integer(address owner,address identity,add
 extern "C" u32 described_contract_boolean(address owner,address identity) on cpu;
 extern "C" address described_contract_length(address owner,address identity) on cpu;
 
+struct PublicInitializationSpan { address data; usize count; usize stride; };
+struct PublicInitializationFields { address origin; address borrow; address condition; };
+struct PublicInitializationHost {
+    cfn<PublicInitializationFields,address> project;
+    cfn<void,address,address> origin;
+    cfn<void,address,address> borrow;
+    cfn<void,address,address> condition;
+};
+
+extern "C" void normalize_public_initialization(PublicInitializationSpan values,address normal,
+    PublicInitializationHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.origin)
+    requires nonzero(host.borrow) requires nonzero(host.condition);
+
+struct PublicAccessFields {
+    address resources; address borrow; address proof; address stored;
+    PublicInitializationSpan initialized;
+};
 struct PublicAccessGroupHost {
     address context;
+    address normal;
+    PublicInitializationHost initialization;
     cfn<address,address> next;
+    cfn<PublicAccessFields,address> project;
+    cfn<void,address,address> proof;
     cfn<i32,address,address> compare;
-    cfn<void,address,address> seed;
-    cfn<void,address,address> merge;
+    cfn<void,address,address,address> seed;
+    cfn<void,address,address,address> merge;
     cfn<void,address,address> emit;
 };
 
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
     requires nonzero(stride) requires nonzero(host.next) requires nonzero(host.compare)
+    requires nonzero(host.project) requires nonzero(host.proof)
+    requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
+    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.seed) requires nonzero(host.merge) requires nonzero(host.emit);

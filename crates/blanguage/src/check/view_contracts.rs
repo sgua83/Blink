@@ -62,7 +62,7 @@ pub(super) enum Access<Path = bounds::Condition> {
     Stored {borrows:Borrow,word:u32,value:Borrow,when:Path},
 }
 impl<Path> Access<Path> {
-    fn replace_when<T>(self, when: T) -> (Access<T>, Path) {
+    pub(super) fn replace_when<T>(self, when: T) -> (Access<T>, Path) {
         match self {
             Self::Resource { resources, borrows, kind, when: original } =>
                 (Access::Resource { resources, borrows, kind, when }, original),

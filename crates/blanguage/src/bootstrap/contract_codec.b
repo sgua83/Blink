@@ -1403,19 +1403,46 @@ extern "C" address described_contract_length(address owner,address identity) on 
     return address_of(unsafe_position<DescribedLength>(place.entry).length);
 }
 
+extern "C" void normalize_public_initialization(PublicInitializationSpan values,address normal,
+    PublicInitializationHost host) on cpu
+    requires nonzero(host.project) requires nonzero(host.origin)
+    requires nonzero(host.borrow) requires nonzero(host.condition) {
+    usize index=0u64;
+    while(index<values.count){
+        address entry=unsafe_address(address_bits(values.data)+index*values.stride);
+        PublicInitializationFields value=host.project(entry);
+        if(value.origin!=address()){
+            host.origin(normal,value.origin);
+        }else{
+            host.borrow(normal,value.borrow);
+        }
+        host.condition(normal,value.condition);
+        index+=1u64;
+    }
+}
+
 extern "C" void group_public_access_conditions(usize stride,PublicAccessGroupHost host) on cpu
     requires nonzero(stride) requires nonzero(host.next) requires nonzero(host.compare)
+    requires nonzero(host.project) requires nonzero(host.proof)
+    requires nonzero(host.initialization.project) requires nonzero(host.initialization.origin)
+    requires nonzero(host.initialization.borrow) requires nonzero(host.initialization.condition)
     requires nonzero(host.seed) requires nonzero(host.merge) requires nonzero(host.emit) {
     OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
     while(true){
         let access=host.next(host.context);
         if(access==address()){break;}
+        PublicAccessFields fields=host.project(access);
+        if(fields.resources!=address()){host.initialization.borrow(host.normal,fields.resources);}
+        host.initialization.borrow(host.normal,fields.borrow);
+        if(fields.proof!=address()){host.proof(host.normal,fields.proof);}
+        if(fields.initialized.count!=0u64){normalize_public_initialization(fields.initialized,host.normal,host.initialization);}
+        if(fields.stored!=address()){host.initialization.borrow(host.normal,fields.stored);}
         let place=ordered_tree_seek(address_of(groups),stride,access,host.compare);
         if(place.entry!=address()){
-            host.merge(host.context,place.entry);
+            host.merge(host.context,host.normal,place.entry);
         }else{
             let slot=ordered_tree_insert_slot(address_of(groups),stride,place.parent,place.order);
-            host.seed(host.context,slot);
+            host.seed(host.context,host.normal,slot);
         }
     }
     FactCursor cursor=ordered_tree_cursor(address_of(groups),stride);
