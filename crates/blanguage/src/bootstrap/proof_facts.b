@@ -111,9 +111,14 @@ void rebalance(TreeRows tree,u64 start) on cpu {
             if(height(tree,child.left)>height(tree,child.right)){rotate(tree,value.right,false);}
             top=rotate(tree,current,true);
         }else{
-            unsafe_position<OrderedNode>(slot).height=1u64+max(left,right);
+            u64 updated=1u64+max(left,right);
+            if(updated==value.height){return;}
+            unsafe_position<OrderedNode>(slot).height=updated;
+            current=value.parent;
+            continue;
         }
-        current=unsafe_position<OrderedNode>(row(tree.records,tree.stride,top)).parent;
+        if(height(tree,top)==value.height){return;}
+        current=value.parent;
     }
 }
 
