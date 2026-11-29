@@ -1,5 +1,6 @@
 module bootstrap.metadata_read;
 import blink.windows.coff;
+import bootstrap.metadata;
 
 ReadBytes empty() on cpu {return ReadBytes(unsafe_address(0u64),0u64);}
 address at(address bytes,u64 offset) on cpu {return unsafe_address(address_bits(bytes)+offset);}
@@ -283,10 +284,10 @@ extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fie
     return MetaRecovery(0, 1);
 }
 
-extern "C" BuildImage read_build_image(ReadBytes input,u64 magic) on cpu {
+extern "C" BuildImage read_build_image(ReadBytes input) on cpu {
     MetaCursor cursor=MetaCursor(input,0u64);
     MetaWord signature=number(cursor,8u64,1);
-    if(signature.error!=0 || signature.value!=magic){return BuildImage(empty(),empty(),1);}
+    if(signature.error!=0 || signature.value!=BUILD_IMAGE_MAGIC){return BuildImage(empty(),empty(),1);}
     MetaField identity=resource_range(cursor,false);
     if(identity.error!=0){return BuildImage(empty(),empty(),2);}
     MetaField image=resource_range(cursor,false);

@@ -432,21 +432,33 @@ u32 rename_host_file(handle file,address target,usize target_units,bool replace_
     }
 }
 
+HostWriteResult write_artifact(handle file, HostArtifact artifact) on cpu {
+    if (artifact.identity.data == address()) {
+        return write_host_bytes(file, artifact.data.data, artifact.data.bytes);
+    }
+
+    let header = array<u64,3>(BUILD_IMAGE_MAGIC, artifact.identity.bytes, artifact.data.bytes);
+    let parts = array<HostFilePart,4>(
+        HostFilePart(address_of(header[0]), 16u64), artifact.identity,
+        HostFilePart(address_of(header[2]), 8u64), artifact.data);
+    u32 index = 0;
+    while (index < 4) {
+        HostFilePart part = parts[index];
+        HostWriteResult written = write_host_bytes(file, part.data, part.bytes);
+        if (written.kind != HostWriteKind::Written) { return written; }
+        index += 1;
+    }
+    return HostWriteResult(HostWriteKind::Written, 0);
+}
+
 extern "C" HostPublishResult publish_host_file(address target,usize target_units,
-    address temporary,usize temporary_units,address parts,usize count,u32 replace_existing) on cpu {
+    address temporary,usize temporary_units,HostArtifact artifact,u32 replace_existing) on cpu {
     HostFileOpen opened = open_host_file(temporary, temporary_units, GENERIC_WRITE | DELETE_ACCESS,
         SHARE_ALL, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT);
     if (opened.file==INVALID_HANDLE_VALUE) {
         return HostPublishResult(HostWriteResult(HostWriteKind::OpenError,opened.status),0,0);
     }
-    HostWriteResult written = HostWriteResult(HostWriteKind::Written,0);
-    usize index = 0u64;
-    while (index<count) {
-        HostFilePart part = unsafe_position<HostFilePart>(unsafe_address(address_bits(parts)+index*size_of<HostFilePart>()));
-        written = write_host_bytes(opened.file,part.data,part.bytes);
-        if (written.kind!=HostWriteKind::Written) { break; }
-        index+=1u64;
-    }
+    HostWriteResult written = write_artifact(opened.file, artifact);
 
     u32 replacement = 0;
     if (written.kind==HostWriteKind::Written) {

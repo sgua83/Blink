@@ -31,7 +31,6 @@ pub struct Compilation {
     /// 根代码是否复用；当前模块代码仍由原链接器消费。
     pub reused: bool,
 }
-const BUILD_IMAGE_MAGIC: u64 = u64::from_le_bytes(*b"BLBI\x01\0\0\0");
 
 /// output 是调用方拥有的生成目录；按本次实际装入的源码和编译器实现复用入口。
 pub fn compile_entry(
@@ -140,7 +139,7 @@ fn compile_in<'object>(
                         && link_entry(link, dependencies, borrowed, &world.declarations)?
                     {
                         let encoded = resource::compiler_output(&image);
-                        write_artifact(&artifact, replace_existing, identity, &encoded)?;
+                        publish(&artifact, replace_existing, &encoded, Some(identity))?;
                     }
                     return Ok(images(image, artifact, true));
                 }
@@ -181,7 +180,7 @@ fn compile_in<'object>(
     let identity = identity::encode(&source, &imports_identity, None, &declarations);
     let encoded = resource::compiler_output(&image);
     crate::file_bytes::create_dir_all(artifact.parent().unwrap())?;
-    write_artifact(&artifact, replace_existing, &identity, &encoded)?;
+    publish(&artifact, replace_existing, &encoded, Some(&identity))?;
     Ok(images(image, artifact, false))
 }
 #[repr(C)]
@@ -300,22 +299,12 @@ struct BuildImage {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.metadata::build_image_header"]
-    fn build_image_header(magic: u64, identity_bytes: u64, image_bytes: u64, output: *mut u8);
     #[link_name = "bootstrap.metadata_read::read_build_image"]
-    fn read_build_image(input: ByteField, magic: u64) -> BuildImage;
-}
-
-fn write_artifact(path: &Path, replace_existing: bool, identity: &[u8], image: &[u8]) -> Result<()> {
-    let mut header = [0u8; 3 * size_of::<u64>()];
-    unsafe {
-        build_image_header(BUILD_IMAGE_MAGIC, identity.len() as u64, image.len() as u64, header.as_mut_ptr());
-    }
-    publish(path, replace_existing, [&header[..16], identity, &header[16..], image])
+    fn read_build_image(input: ByteField) -> BuildImage;
 }
 
 fn read_envelope(bytes: &[u8]) -> Result<Option<(&[u8], &[u8])>> {
-    let fields = unsafe { read_build_image(bytes.into(), BUILD_IMAGE_MAGIC) };
+    let fields = unsafe { read_build_image(bytes.into()) };
     match fields.status {
         BuildImageStatus::Read => {
             // B returns two ranges borrowed from this same input snapshot.
@@ -436,9 +425,9 @@ fn images(module: resource::Module, artifact: PathBuf, reused: bool) -> Compilat
         reused,
     }
 }
-fn publish<const N: usize>(path: &Path, replace_existing: bool, parts: [&[u8]; N]) -> Result<()> {
+fn publish(path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = format!(".blink-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let temporary = path.with_file_name(name);
-    Ok(crate::file_bytes::publish(path, &temporary, parts, replace_existing)?)
+    Ok(crate::file_bytes::publish(path, &temporary, data, identity, replace_existing)?)
 }

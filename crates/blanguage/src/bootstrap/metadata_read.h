@@ -55,7 +55,7 @@ extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fie
     requires nonzero(sink.call);
 
 struct BuildImage {ReadBytes identity;ReadBytes image;u32 status;};
-extern "C" BuildImage read_build_image(ReadBytes input,u64 magic) on cpu;
+extern "C" BuildImage read_build_image(ReadBytes input) on cpu;
 
 struct ManifestIdentity {
     ReadBytes path;

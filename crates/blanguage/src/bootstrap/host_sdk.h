@@ -80,8 +80,10 @@ extern "C" MsvcLinkResult link_msvc_inputs(MsvcLinkRequest request,
     requires nonzero(input) requires nonzero(arguments);
 
 struct HostPublishResult { HostWriteResult written; u32 replacement; u32 cleanup; };
+// A present identity selects a BLBI envelope around the original image.
+struct HostArtifact { HostFilePart data; HostFilePart identity; };
 extern "C" HostPublishResult publish_host_file(address target,usize target_units,
-    address temporary,usize temporary_units,address parts,usize count,u32 replace_existing) on cpu;
+    address temporary,usize temporary_units,HostArtifact artifact,u32 replace_existing) on cpu;
 
 struct HostProcessExit { u32 exit_code; u32 status; };
 // Arguments are consecutive NUL-terminated UTF-16 spans. stdio borrows three handles.

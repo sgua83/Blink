@@ -141,6 +141,6 @@ fn compile_importing(
     let stored = identity::encode(&source, &imports, native.as_ref(), &declarations);
     let bytes = object.build_bytes(&stored).map_err(error)?;
     crate::file_bytes::create_dir_all(artifact.parent().unwrap())?;
-    publish(&artifact, output.replace_existing, [&bytes])?;
+    publish(&artifact, output.replace_existing, &bytes, None)?;
     Ok(ObjectCompilation { object, artifact, reused: false })
 }

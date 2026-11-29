@@ -63,6 +63,18 @@ struct HostFilePart {
     bytes: usize,
 }
 
+impl From<&[u8]> for HostFilePart {
+    fn from(bytes: &[u8]) -> Self {
+        Self { data: bytes.as_ptr(), bytes: bytes.len() }
+    }
+}
+
+#[repr(C)]
+struct HostArtifact {
+    data: HostFilePart,
+    identity: HostFilePart,
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.host_sdk::open_shared_read"]
     fn open_host_shared_read(path: *const u16, units: usize) -> HostFileOpen;
@@ -72,8 +84,7 @@ unsafe extern "C" {
         target_units: usize,
         temporary: *const u16,
         temporary_units: usize,
-        parts: *const HostFilePart,
-        count: usize,
+        artifact: HostArtifact,
         replace_existing: u32,
     ) -> HostPublishResult;
     #[link_name = "blink.windows.path_core::create_output_directories"]
@@ -180,14 +191,19 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn publish<const N: usize>(path: &Path, temporary: &Path, parts: [&[u8]; N], replace_existing: bool) -> io::Result<()> {
-    let parts = parts.map(|bytes| HostFilePart { data: bytes.as_ptr(), bytes: bytes.len() });
+pub(crate) fn publish(
+    path: &Path, temporary: &Path, data: &[u8], identity: Option<&[u8]>, replace_existing: bool,
+) -> io::Result<()> {
+    let artifact = HostArtifact {
+        data: data.into(),
+        identity: identity.map_or(HostFilePart { data: std::ptr::null(), bytes: 0 }, HostFilePart::from),
+    };
     let temporary = host_path(temporary)?;
     let target = host_path(path)?;
     let published = unsafe {
         publish_host_file(
             target.as_ptr(), target.len() - 1, temporary.as_ptr(), temporary.len() - 1,
-            parts.as_ptr(), parts.len(), u32::from(replace_existing),
+            artifact, u32::from(replace_existing),
         )
     };
     let result = published.written.into_result().and_then(|()| {

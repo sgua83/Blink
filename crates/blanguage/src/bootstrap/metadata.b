@@ -311,12 +311,6 @@ extern "C" u64 rust_link_binding(MetadataBytes binding,MetadataBytes prefix,
     return written+remaining;
 }
 
-extern "C" void build_image_header(u64 magic,u64 identity_bytes,u64 image_bytes,address output) on cpu {
-    u64 at=wide_word(output,0u64,magic);
-    at=wide_word(output,at,identity_bytes);
-    wide_word(output,at,image_bytes);
-}
-
 struct ManifestWriter { address output; u64 cursor; };
 
 void manifest_word<const Emit: u32>(inout ManifestWriter writer, u32 value) on cpu {

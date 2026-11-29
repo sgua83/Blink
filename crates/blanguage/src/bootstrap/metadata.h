@@ -51,8 +51,8 @@ extern "C" void encode(MetadataInput input,address output,MetadataStackHost stac
 extern "C" u64 rust_link_binding(MetadataBytes binding,MetadataBytes prefix,
     MetadataBytes library,address output) on cpu;
 
-// The caller owns 24 header bytes, published around the two borrowed payloads.
-extern "C" void build_image_header(u64 magic,u64 identity_bytes,u64 image_bytes,address output) on cpu;
+// BLBI version 1, encoded as a little-endian word.
+const u64 BUILD_IMAGE_MAGIC = 0x0000000149424c42u64;
 
 struct ManifestSelection {
     MetadataBytes first; MetadataBytes second;
