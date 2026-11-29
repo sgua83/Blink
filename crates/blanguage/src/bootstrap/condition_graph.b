@@ -325,14 +325,9 @@ void query_terms(address plan,EquivalenceHost host,usize root,u32 kind,usize lis
  host.list_sort(plan,list);
 }
 
-void query_atoms(address plan,EquivalenceHost host,usize root,usize side) on cpu
- requires nonzero(host.node) requires nonzero(host.list_clear) requires nonzero(host.seen_clear)
- requires nonzero(host.visit) requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.list_push) requires nonzero(host.list_sort) requires nonzero(host.list)
+void query_atoms(address plan,EquivalenceHost host,Span terms,usize side) on cpu
  requires nonzero(host.atoms_clear) requires nonzero(host.atom_insert) {
- query_terms(plan,host,root,2,side);
  host.atoms_clear(plan,side);
- Span terms=host.list(plan,side);
  usize term_at=0u64;
  while(term_at<terms.count){
   usize i=term_at;term_at+=1u64;host.atom_insert(plan,side,word_at(terms,i));}
@@ -484,13 +479,20 @@ QueryRoots query_normalize(address plan,EquivalenceHost host,usize first,usize s
   if(node.kind>=2){
    node.left=word_at(indices,node.left);node.right=word_at(indices,node.right);
    if(node.left==node.right){set_word(indices,i,node.left);continue;}
-   if(node.kind==3){
-    if(host.node(plan,node.left).kind==2||host.node(plan,node.right).kind==2){
-     query_atoms(plan,host,node.left,LEFT_TERMS);
-     query_atoms(plan,host,node.right,RIGHT_TERMS);
-     if(host.atoms_subset(plan,LEFT_TERMS,RIGHT_TERMS)!=0){set_word(indices,i,node.left);continue;}
-     if(host.atoms_subset(plan,RIGHT_TERMS,LEFT_TERMS)!=0){set_word(indices,i,node.right);continue;}
+   u32 split=node.kind==2 ? 3 : 2;
+   if(host.node(plan,node.left).kind==split||host.node(plan,node.right).kind==split){
+    query_terms(plan,host,node.left,split,LEFT_TERMS);
+    query_terms(plan,host,node.right,split,RIGHT_TERMS);
+    Span left=host.list(plan,LEFT_TERMS);
+    Span right=host.list(plan,RIGHT_TERMS);
+    if(split==2){
+     query_atoms(plan,host,left,LEFT_TERMS);
+     query_atoms(plan,host,right,RIGHT_TERMS);
     }
+    u32 left_subset=split==2 ? host.atoms_subset(plan,LEFT_TERMS,RIGHT_TERMS) : query_subset(left,right);
+    if(left_subset!=0){set_word(indices,i,node.left);continue;}
+    u32 right_subset=split==2 ? host.atoms_subset(plan,RIGHT_TERMS,LEFT_TERMS) : query_subset(right,left);
+    if(right_subset!=0){set_word(indices,i,node.right);continue;}
    }
    host.write(plan,i,i,node);
   }
