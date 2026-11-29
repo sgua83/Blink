@@ -859,6 +859,30 @@ u32 cross_contains(address tree,FactView view) on cpu {
 bool cross_range(address tree,FactView first,FactView last,u32 exclude_first,u32 exclude_last) on cpu {
  return fact_tree_range_contains_view(tree,FactBound(address_of(first),exclude_first),FactBound(address_of(last),exclude_last));
 }
+bool integer_limit_excludes_zero(FactView limit) on cpu {
+ FactScalarView scalar=inspect_fact_scalar(limit.scalar);
+ return scalar.kind<2&&(limit.kind==FactKind::Minimum ? limit.value>scalar.bias : limit.value<scalar.bias);
+}
+
+bool cross_zero_excluded(address tree,FactView zero,FactKind kind,u32 reverse) on cpu {
+ // Bound keys are compared by their physical scalar byte after the identity.
+ u8 first=u8(0);
+ u8 last=u8(255);
+ FactView lower=zero;lower.kind=kind;lower.scalar=address_of(first);
+ FactView upper=lower;upper.scalar=address_of(last);upper.value=~0u64;
+ FactKey low_key;
+ FactKey high_key;
+ address low=unsafe_address(address_bits(address_of(low_key)));
+ address high=unsafe_address(address_bits(address_of(high_key)));
+ materialize_fact(lower,low);
+ materialize_fact(upper,high);
+ FactCursor cursor=fact_tree_range(tree,FactBound(low,0),FactBound(high,0));
+ while(true){
+  address row=fact_tree_next(tree,address_of(cursor),reverse);
+  if(row==address()){return false;}
+  if(integer_limit_excludes_zero(read_fact_fields(row))){return true;}
+ }
+}
 extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu {
  bool left_smaller=unsafe_position<OrderedTree>(left).count<unsafe_position<OrderedTree>(right).count;
  address side=left_smaller ? left : right;
@@ -876,6 +900,8 @@ extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu {
   }else if(fact.kind==FactKind::NonZero||fact.kind==FactKind::Zero){
    key.kind=fact.kind==FactKind::NonZero ? FactKind::Zero : FactKind::NonZero;
    if(cross_contains(other,key)!=0){return 1;}
+   if(fact.kind==FactKind::Zero&&(cross_zero_excluded(other,fact,FactKind::Minimum,1)||
+       cross_zero_excluded(other,fact,FactKind::Maximum,0))){return 1;}
   }else if(fact.kind==FactKind::Index||fact.kind==FactKind::Outside){
    key.kind=fact.kind==FactKind::Index ? FactKind::Outside : FactKind::Index;
    if(cross_contains(other,key)!=0){return 1;}
@@ -899,9 +925,13 @@ extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu {
   }else if(fact.kind==FactKind::NotEqual){
    if(cross_contains(other,fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
   }else if(fact.kind==FactKind::Minimum){
+   key.kind=FactKind::Zero;
+   if(integer_limit_excludes_zero(fact)&&cross_contains(other,key)!=0){return 1;}
    key.kind=FactKind::Maximum;FactView lower=key;lower.value=0u64;
    if(cross_range(other,lower,key,0,1)){return 1;}
   }else if(fact.kind==FactKind::Maximum){
+   key.kind=FactKind::Zero;
+   if(integer_limit_excludes_zero(fact)&&cross_contains(other,key)!=0){return 1;}
    key.kind=FactKind::Minimum;FactView upper=key;upper.value=fact.mask;
    if(cross_range(other,key,upper,1,0)){return 1;}
   }
