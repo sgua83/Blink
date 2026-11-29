@@ -30,18 +30,14 @@ extern "C" address query_facts_unique(address owner) on cpu;
 extern "C" MutableQueryFacts query_facts_make_unique(address owner) on cpu;
 extern "C" void query_facts_take(address owner,address output) on cpu;
 
-extern "C" address checked_clause_facts(address facts,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict);
-extern "C" address combine_clause_both(address left,address right,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict);
-extern "C" address combine_clause_either(address left,address right,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict);
+extern "C" address checked_clause_facts(address facts) on cpu;
+extern "C" address combine_clause_both(address left,address right) on cpu;
+extern "C" address combine_clause_either(address left,address right) on cpu;
 enum PathTruth:u32 { Unknown=0; False=1; True=2; };
 
 extern "C" u32 clause_possible(address value,cfn<u32,address> query) on cpu
     requires nonzero(query);
-extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> conflict,cfn<u32,address> query) on cpu
-    requires nonzero(conflict)
+extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> query) on cpu
     requires nonzero(query);
 
 struct RequiredClosureHost {
@@ -49,14 +45,12 @@ struct RequiredClosureHost {
     cfn<address,address,address> adopt;
     cfn<void,address> discard;
     cfn<u32,address,address,address> numeric;
-    cfn<u32,address,address> conflict;
 };
 extern "C" u32 required_fact_closure(address context,address input,address output,address roots,RequiredClosureHost host) on cpu
     requires nonzero(host.evaluate)
     requires nonzero(host.adopt)
     requires nonzero(host.discard)
-    requires nonzero(host.numeric)
-    requires nonzero(host.conflict);
+    requires nonzero(host.numeric);
 
 extern "C" address required_cache_lookup(address cache,address source,address environment,usize entry_stride) on cpu;
 extern "C" address required_cache_reserve(address cache,address source,address environment,usize entry_stride,

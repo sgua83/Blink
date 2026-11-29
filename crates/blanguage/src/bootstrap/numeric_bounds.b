@@ -1,5 +1,7 @@
 module bootstrap.numeric_bounds;
 import codec.scalar_ranges;
+import codec.builtin_type;
+import bootstrap.scalar_fold;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
 import bootstrap.output_bindings;
@@ -50,4 +52,228 @@ extern "C" BitRange numeric_limits(address owner,address identity,address scalar
     address upper=find_numeric_bound(owner,fact_bound(identity,scalar,0u64,0));
     return BitRange(lower==address() ? 0u64 : read_fact_fields(lower).value,
           upper==address() ? inspect_fact_scalar(scalar).mask : read_fact_fields(upper).value);
+}
+
+BinaryOperation predicate_operation(ComparisonKind comparison) on cpu {
+    if(comparison==ComparisonKind::Equal){return BinaryOperation::Equal;}
+    if(comparison==ComparisonKind::NotEqual){return BinaryOperation::NotEqual;}
+    if(comparison==ComparisonKind::Less){return BinaryOperation::Less;}
+    if(comparison==ComparisonKind::Greater){return BinaryOperation::Greater;}
+    if(comparison==ComparisonKind::LessEqual){return BinaryOperation::LessEqual;}
+    return BinaryOperation::GreaterEqual;
+}
+
+struct ConflictFacts { address owner; FactCursor cursor; u32 aliases; };
+
+FactView read_internal_fact(address key) on cpu {
+ if(key!=address()){return inspect_fact(key);}
+ return FactView(0,FactKind::Equal,address(),address(),address(),address(),0u64,0u64,0,0);
+}
+
+FactView next_internal_fact(inout ConflictFacts input) on cpu {
+ return read_internal_fact(conflict_fact_next(input.owner,address_of(input.cursor),input.aliases));
+}
+
+address select_internal_fact(ConflictFacts input,FactView query,u32 preceding) on cpu {
+ FactKey key;
+ address raw=unsafe_address(address_bits(address_of(key)));
+ materialize_fact(query,raw);
+ return conflict_fact_select(input.owner,raw,preceding,input.aliases);
+}
+
+u32 has_internal_fact(ConflictFacts input,FactView query) on cpu {
+ FactKey key;
+ address raw=unsafe_address(address_bits(address_of(key)));
+ materialize_fact(query,raw);
+ return u32(conflict_fact_contains(input.owner,raw,input.aliases));
+}
+
+FactView internal_key(FactKind kind,address identity,address scalar,u64 value) on cpu {
+ address nil=unsafe_address(0u64);
+ return FactView(1,kind,identity,nil,nil,scalar,value,0u64,0,0);
+}
+bool internal_same_limit(FactView fact,FactKind kind,address identity,address scalar) on cpu {
+ return fact.present!=0&&fact.kind==kind
+    &&order_identity(fact.first,identity)==i32(0)&&fact_scalar_tag(fact.scalar)==fact_scalar_tag(scalar);
+}
+FactView internal_limit(ConflictFacts input,FactView key,u32 preceding) on cpu {
+ FactView found=read_internal_fact(select_internal_fact(input,key,preceding));
+ if(!internal_same_limit(found,key.kind,key.first,key.scalar)){found.present=0;}
+ return found;
+}
+BitRange internal_clip(ConflictFacts input,address identity,address scalar,FactScalarView info,BitRange bounds) on cpu {
+ u64 lower=bounds.lower;u64 upper=bounds.upper;
+ if(info.kind==0&&has_internal_fact(input,internal_key(FactKind::NonZero,identity,scalar,0u64))!=0){lower=max(lower,1u64);}
+ if(has_internal_fact(input,internal_key(FactKind::Zero,identity,scalar,0u64))!=0){lower=max(lower,info.bias);upper=min(upper,info.bias);}
+ return BitRange(lower,upper);
+}
+BitRange internal_bounds(ConflictFacts input,address identity,address scalar,FactScalarView info) on cpu {
+ FactView lo=internal_limit(input,internal_key(FactKind::Minimum,identity,scalar,info.mask),1);
+ FactView hi=internal_limit(input,internal_key(FactKind::Maximum,identity,scalar,0u64),0);
+ BitRange bounds=BitRange(lo.present!=0 ? lo.value : 0u64,hi.present!=0 ? hi.value : info.mask);
+ return internal_clip(input,identity,scalar,info,bounds);
+}
+BitRange internal_operand(ConflictFacts input,NumericOperand operand,address scalar,FactScalarView info) on cpu {
+ if(operand.kind==OperandKind::Constant){
+  u64 value=info.kind==2 ? float_order(info.width,operand.bits) : operand.bits^info.bias;
+  return BitRange(value,value);
+ }
+ IdentityKey identity=make_key_identity(operand.identity);
+ address raw=unsafe_address(address_bits(address_of(identity)));
+ return internal_bounds(input,raw,scalar,info);
+}
+u32 internal_not_equal(ConflictFacts input,FactView fact) on cpu {
+ if(order_identity(fact.first,fact.second)==i32(0)){return 1;}
+ address nil=unsafe_address(0u64);
+ u32 left_zero=has_internal_fact(input,internal_key(FactKind::Zero,fact.first,nil,0u64));
+ u32 right_zero=has_internal_fact(input,internal_key(FactKind::Zero,fact.second,nil,0u64));
+ if(left_zero!=0&&right_zero!=0){return 1;}
+ for(truth in 0..2){
+  FactView left=internal_key(FactKind::Boolean,fact.first,nil,0u64);left.flag=truth;
+  FactView right=left;right.first=fact.second;
+  if(has_internal_fact(input,left)!=0&&has_internal_fact(input,right)!=0){return 1;}
+ }
+ let integers=array<u8,4>(u8(u32(BuiltinScalar::U32)),u8(u32(BuiltinScalar::I32)),
+     u8(u32(BuiltinScalar::U64)),u8(u32(BuiltinScalar::I64)));
+ for(i in 0..4){
+  address scalar=address_of(integers[i]);
+  FactScalarView info=inspect_fact_scalar(scalar);
+  BitRange left=left_zero!=0 ? BitRange(info.bias,info.bias) : internal_bounds(input,fact.first,scalar,info);
+  if(left.lower!=left.upper){continue;}
+  BitRange right=right_zero!=0 ? BitRange(info.bias,info.bias) : internal_bounds(input,fact.second,scalar,info);
+  if(right.lower==right.upper&&left.lower==right.lower){return 1;}
+ }
+ return 0;
+}
+u32 internal_conflict(address owner,u32 aliases) on cpu {
+ ConflictFacts input=ConflictFacts(owner,conflict_fact_cursor(owner,aliases),aliases);
+ FactView fact=next_internal_fact(input);
+ while(fact.present!=0){
+  FactView key=fact;
+  if(fact.kind==FactKind::Boolean||fact.kind==FactKind::Predicate){
+   key.flag=1-fact.flag;if(has_internal_fact(input,key)!=0){return 1;}
+   if(fact.kind==FactKind::Predicate){
+    NumericPredicate predicate=capture_key_predicate(fact.payload);
+    u8 tag=u8(u32(predicate.scalar));
+    address scalar=address_of(tag);
+    FactScalarView info=inspect_fact_scalar(scalar);
+    BitRange left=internal_operand(input,predicate.left,scalar,info);
+    BitRange right=internal_operand(input,predicate.right,scalar,info);
+    BinaryOperation operation=predicate_operation(predicate.operation);
+    if(info.kind==2){
+     if(float_comparison_possible(operation,info.width,left,right,fact.flag)==0){return 1;}
+    }else if(left.lower==left.upper&&right.lower==right.upper){
+     u64 result=binary(operation,info.width,info.kind==1 ? 1 : 0,left.lower^info.bias,right.lower^info.bias);
+     if(result!=u64(fact.flag)){return 1;}
+    }
+   }
+  }else if(fact.kind==FactKind::Zero||fact.kind==FactKind::NonZero){
+   key.kind=fact.kind==FactKind::Zero ? FactKind::NonZero : FactKind::Zero;
+   if(has_internal_fact(input,key)!=0){return 1;}
+  }else if(fact.kind==FactKind::Outside){
+   InternalUpper upper=inspect_fact_upper(fact.payload);
+   if(upper.present!=0&&upper.distance==0&&order_identity(fact.first,upper.identity)==i32(0)){return 1;}
+   key.kind=FactKind::Index;
+   if(has_internal_fact(input,key)!=0){return 1;}
+  }else if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum){
+   FactView first=fact;
+   FactScalarView info=inspect_fact_scalar(first.scalar);
+   u64 lower=0u64;
+   while(true){
+    if(first.kind==FactKind::Minimum&&fact.value<=info.mask){lower=fact.value;}
+    fact=next_internal_fact(input);
+    if(!internal_same_limit(fact,first.kind,first.first,first.scalar)){break;}
+   }
+   u64 upper=first.value;
+   if(first.kind==FactKind::Minimum){
+    FactView hi=internal_limit(input,internal_key(FactKind::Maximum,first.first,first.scalar,0u64),0);
+    upper=hi.present!=0 ? hi.value : info.mask;
+   }else{
+    // The Minimum segment precedes Maximum in both original ordered inputs.
+    FactView lo=internal_limit(input,internal_key(FactKind::Minimum,first.first,first.scalar,info.mask),1);
+    if(lo.present!=0){continue;}
+   }
+   if(lower>upper){return 1;}
+   if(info.bias<lower||info.bias>upper){
+    if(has_internal_fact(input,internal_key(FactKind::Zero,first.first,first.scalar,0u64))!=0){return 1;}
+   }else if(lower==upper&&has_internal_fact(input,internal_key(FactKind::NonZero,first.first,first.scalar,0u64))!=0){
+    return 1;
+   }
+   continue;
+  }else if(fact.kind==FactKind::NotEqual){
+   if(internal_not_equal(input,fact)!=0){return 1;}
+  }else if(fact.kind==FactKind::Below){
+   if(fact.flag!=0&&order_identity(fact.first,fact.second)==i32(0)){return 1;}
+   key.first=fact.second;key.second=fact.first;key.flag=1;
+   if(has_internal_fact(input,key)!=0){return 1;}
+   if(fact.flag!=0){key.flag=0;if(has_internal_fact(input,key)!=0){return 1;}}
+   FactScalarView info=inspect_fact_scalar(fact.scalar);
+   BitRange left=internal_bounds(input,fact.first,fact.scalar,info);
+   BitRange right=internal_bounds(input,fact.second,fact.scalar,info);
+   if(left.lower>right.upper||(fact.flag!=0&&left.lower==right.upper)){return 1;}
+  }
+  fact=next_internal_fact(input);
+ }
+ return 0;
+}
+
+void prepare_conflict_roots(address roots,address facts) on cpu {
+    extend_equality_roots(roots,facts);
+    close_computed_facts(roots,facts,address());
+}
+
+extern "C" u32 contradictory_with_roots(address facts,address roots) on cpu {
+    if(unsafe_position<OrderedTree>(roots).count==0){return internal_conflict(facts,0);}
+    OrderedTree aliases=OrderedTree(address(),0u64,0u64,0u64);
+    alias_facts_build(address_of(aliases),facts,roots,c_function(find_output_binding));
+    let result=internal_conflict(address_of(aliases),1);
+    fact_tree_clear(address_of(aliases));
+    return result;
+}
+
+extern "C" u32 contradictory_facts(address facts) on cpu {
+    OrderedTree roots=OrderedTree(address(),0u64,0u64,0u64);
+    prepare_conflict_roots(address_of(roots),facts);
+    let result=contradictory_with_roots(facts,address_of(roots));
+    fact_tree_clear(address_of(roots));
+    return result;
+}
+
+// A prepared query uses the equality roots of the initial environment for every edit.
+struct PreparedConflicts { OrderedTree roots; OrderedTree aliases; };
+
+extern "C" void prepare_conflicts(address owner,address facts) on cpu {
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    unsafe_position<PreparedConflicts>(owner)=PreparedConflicts(empty,empty);
+    address roots=address_of(unsafe_position<PreparedConflicts>(owner).roots);
+    prepare_conflict_roots(roots,facts);
+    if(unsafe_position<OrderedTree>(roots).count!=0){
+        alias_facts_build(address_of(unsafe_position<PreparedConflicts>(owner).aliases),
+            facts,roots,c_function(find_output_binding));
+    }
+}
+
+extern "C" u32 prepared_conflict(address owner,address facts) on cpu {
+    if(unsafe_position<PreparedConflicts>(owner).roots.count==0){return internal_conflict(facts,0);}
+    return internal_conflict(address_of(unsafe_position<PreparedConflicts>(owner).aliases),1);
+}
+
+extern "C" u32 prepared_insert_conflict_fact(address owner,address fact) on cpu {
+    address roots=address_of(unsafe_position<PreparedConflicts>(owner).roots);
+    if(unsafe_position<OrderedTree>(roots).count==0){return 1;}
+    return alias_facts_insert(address_of(unsafe_position<PreparedConflicts>(owner).aliases),
+        fact,roots,c_function(find_output_binding));
+}
+
+extern "C" void prepared_remove_conflict_fact(address owner,address fact) on cpu {
+    address roots=address_of(unsafe_position<PreparedConflicts>(owner).roots);
+    if(unsafe_position<OrderedTree>(roots).count!=0){
+        alias_facts_remove(address_of(unsafe_position<PreparedConflicts>(owner).aliases),
+            fact,roots,c_function(find_output_binding));
+    }
+}
+
+extern "C" void release_prepared_conflicts(address owner) on cpu {
+    fact_tree_clear(address_of(unsafe_position<PreparedConflicts>(owner).aliases));
+    fact_tree_clear(address_of(unsafe_position<PreparedConflicts>(owner).roots));
 }

@@ -172,7 +172,6 @@ extern "C" u32 clone_callback(address temporary,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -192,7 +191,6 @@ void combine_cloned(address output,address other,u32 any,u32 prepend,Host host) 
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -210,7 +208,6 @@ extern "C" u32 either_callback(address temporary,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -267,7 +264,6 @@ void apply_presence_match(address output, Selection original, PresenceReduction 
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -297,7 +293,6 @@ extern "C" u32 within_selected(address output, address other, Selection original
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -319,7 +314,6 @@ u32 with_saved_selection(address output, address other, Selection value, Host ho
     requires nonzero(argument3.clone_scope)
     requires nonzero(argument3.truth_scope)
     requires nonzero(argument3.position_equal)
-    requires nonzero(argument3.condition_conflict)
     requires nonzero(argument3.condition_input)
     requires nonzero(argument3.condition_index)
     requires nonzero(argument3.condition_substitute)
@@ -333,7 +327,6 @@ u32 with_saved_selection(address output, address other, Selection value, Host ho
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -352,7 +345,6 @@ u32 within(address output,address other,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -372,7 +364,6 @@ extern "C" void combine(address left,address right,u32 any,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -402,7 +393,6 @@ extern "C" u32 not_children(address output,address left,address right,address da
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -421,7 +411,6 @@ extern "C" void negate(address value,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -445,7 +434,6 @@ extern "C" u32 select_choice(address actual,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -464,7 +452,6 @@ extern "C" u32 select_predicate(address predicate,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -486,7 +473,6 @@ void project_position_choices(address output, address position, address wanted,
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -509,7 +495,6 @@ extern "C" void selected(address output,address position,address wanted,Host hos
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -549,15 +534,14 @@ void release_cases(ConditionCases cases) on cpu {
     clause_release(cases.yes);
 }
 
-ConditionCases join_cases(ConditionCases left, ConditionCases right, u32 either,
-    cfn<u32,address> conflict) on cpu requires nonzero(conflict) {
+ConditionCases join_cases(ConditionCases left, ConditionCases right, u32 either) on cpu {
     if (either != 0) {
-        let no = combine_clause_both(left.no, right.no, conflict);
-        let yes = combine_clause_either(left.yes, right.yes, conflict);
+        let no = combine_clause_both(left.no, right.no);
+        let yes = combine_clause_either(left.yes, right.yes);
         return ConditionCases(no, yes);
     }
-    let no = combine_clause_either(left.no, right.no, conflict);
-    let yes = combine_clause_both(left.yes, right.yes, conflict);
+    let no = combine_clause_either(left.no, right.no);
+    let yes = combine_clause_both(left.yes, right.yes);
     return ConditionCases(no, yes);
 }
 
@@ -601,7 +585,6 @@ extern "C" u32 project_selected(address temporary,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -621,7 +604,6 @@ void project(address output,address value,address inputs,u32 looped,Host host) o
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -653,7 +635,7 @@ Node node=read_presence(value, host.layout);
     }
     ConditionCases right = ConditionCases(address(), address());
     project(address_of(right), node.second, inputs, looped, host);
-    unsafe_position<ConditionCases>(output) = join_cases(left, right, node.kind == 6 ? 1 : 0, host.condition_conflict);
+    unsafe_position<ConditionCases>(output) = join_cases(left, right, node.kind == 6 ? 1 : 0);
     release_cases(right);
     release_cases(left);
 }
@@ -666,7 +648,6 @@ extern "C" void condition(address output,address value,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -683,7 +664,6 @@ extern "C" void loop_condition(address output,address value,address inputs,Host 
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -730,7 +710,6 @@ extern "C" u32 choice_right(address right,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -749,7 +728,6 @@ extern "C" u32 choice_left(address left,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -769,7 +747,6 @@ extern "C" u32 owner_second(address b,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -790,7 +767,6 @@ extern "C" u32 owner_first(address a,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -810,7 +786,6 @@ extern "C" void ownership_either(address output,address a,address b,address choi
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -831,7 +806,6 @@ extern "C" u32 restrict_right(address right,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -849,7 +823,6 @@ extern "C" u32 restrict_left(address left,address data,Host host) on cpu
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -869,7 +842,6 @@ extern "C" void ownership_restricted(address output,address value,address when,H
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -889,7 +861,6 @@ extern "C" u32 ownership_compatible(address a,address b,address inputs,address p
     requires nonzero(host.clone_scope)
     requires nonzero(host.truth_scope)
     requires nonzero(host.position_equal)
-    requires nonzero(host.condition_conflict)
     requires nonzero(host.condition_input)
     requires nonzero(host.condition_index)
     requires nonzero(host.condition_substitute)
@@ -906,12 +877,12 @@ OwnershipNode left=read_ownership(a, host.layout);OwnershipNode right=read_owner
     else { project_truth(address_of(actual), u32(right.kind != 0), address(), 0, host); }
 
     // Borrow the original cases in both directions. Only the joins produce new references.
-    let missing = join_cases(expected, flipped(actual), 0, host.condition_conflict);
-    let excess = join_cases(flipped(expected), actual, 0, host.condition_conflict);
-    let difference = join_cases(missing, excess, 1, host.condition_conflict);
+    let missing = join_cases(expected, flipped(actual), 0);
+    let excess = join_cases(flipped(expected), actual, 0);
+    let difference = join_cases(missing, excess, 1);
     release_cases(excess);
     release_cases(missing);
-    let matches = condition_truth_in(address_of(difference), path, host.condition_conflict, host.condition_query) == PathTruth::False;
+    let matches = condition_truth_in(address_of(difference), path, host.condition_query) == PathTruth::False;
     release_cases(difference);
     release_cases(actual);
     release_cases(expected);

@@ -190,7 +190,6 @@ struct Host {
     clone_scope: unsafe extern "C" fn(Address, Address, Host, Scoped) -> u32,
     truth_scope: unsafe extern "C" fn(u32, Address, Host, Scoped) -> u32,
     position_equal: unsafe extern "C" fn(Address, Address) -> u32,
-    condition_conflict: unsafe extern "C" fn(*const c_void) -> u32,
     condition_input: unsafe extern "C" fn(Address, Address),
     condition_index: unsafe extern "C" fn(Address, u32, PositionIndex, PositionIndex),
     condition_substitute: unsafe extern "C" fn(Address, Address, Address, PositionIndex, PositionIndex),
@@ -201,7 +200,6 @@ const HOST: Host = Host {
     layout: &PRESENCE_VIEW, input_mentions, clone_input, drop_payload,
     children_scope, clone_scope, truth_scope,
     position_equal,
-    condition_conflict: bounds::condition_conflict,
     condition_input, condition_index, condition_substitute,
     input_offset, condition_query: bounds::condition_query,
 };

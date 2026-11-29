@@ -27,8 +27,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.condition_slots::condition_slots_take"]
     fn take(owner: &mut ConditionSlots, index: usize) -> *mut StoredClause;
     #[link_name = "bootstrap.condition_slots::condition_slots_conjoin"]
-    fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void,
-               conflict: unsafe extern "C" fn(*const c_void) -> u32);
+    fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void);
     #[link_name = "bootstrap.condition_slots::condition_slots_deny"]
     fn deny(owner: &mut ConditionSlots, index: usize, branch: u32);
 }
@@ -68,7 +67,7 @@ impl ConditionSlots {
 
     fn conjoin(&mut self, index: usize, no: &Clause, yes: &Clause) {
         assert!(index < self.count);
-        unsafe { conjoin(self, index, no.raw(), yes.raw(), combination::conflict) }
+        unsafe { conjoin(self, index, no.raw(), yes.raw()) }
     }
 
     pub(super) fn deny(&mut self, index: usize, branch: u32) {

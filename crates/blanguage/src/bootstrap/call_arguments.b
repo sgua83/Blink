@@ -929,18 +929,16 @@ extern "C" void union_selected_borrow_sources(BorrowEdgeGroup source,BorrowEdgeM
     }
 }
 
-address read_write_visibility(address remaining,ReadWritePaths paths,cfn<u32,address> conflict) on cpu
-    requires nonzero(conflict) {
+address read_write_visibility(address remaining,ReadWritePaths paths) on cpu {
     address visible = paths.written;
     if (remaining != address()) {
         visible = paths.written == address() ? remaining
-            : combine_clause_both(remaining,paths.written,conflict);
+            : combine_clause_both(remaining,paths.written);
     }
     return visible;
 }
 
-void finish_read_write(inout address remaining,ReadWritePaths paths,address visible,cfn<u32,address> conflict) on cpu
-    requires nonzero(conflict) {
+void finish_read_write(inout address remaining,ReadWritePaths paths,address visible) on cpu {
     if (remaining != address() && paths.written != address()) {
         clause_release(visible);
     }
@@ -949,15 +947,14 @@ void finish_read_write(inout address remaining,ReadWritePaths paths,address visi
         clause_retain(paths.unwritten);
         remaining = paths.unwritten;
     } else {
-        address earlier = combine_clause_both(remaining,paths.unwritten,conflict);
+        address earlier = combine_clause_both(remaining,paths.unwritten);
         clause_release(remaining);
         remaining = earlier;
     }
 }
 
 extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths paths,
-    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host,
-    cfn<u32,address> conflict) on cpu
+    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
     requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
@@ -966,9 +963,8 @@ extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths path
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
     requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
-    requires nonzero(conflict)
 {
-    address visible = read_write_visibility(remaining,paths,conflict);
+    address visible = read_write_visibility(remaining,paths);
     address path = visible == address() ? address() : address_of(visible);
     union_borrow_edges(output.sources,input.sources,path,
         BorrowEdgeMerge(host.clauses,host.sources.compare,host.sources.key,address()));
@@ -978,7 +974,7 @@ extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths path
         BorrowEdgeMerge(host.clauses,host.calls.compare,host.calls.key,address()));
     union_borrow_edges(output.reads,input.reads,path,
         BorrowEdgeMerge(host.clauses,host.reads.compare,host.reads.key,address()));
-    finish_read_write(remaining,paths,visible,conflict);
+    finish_read_write(remaining,paths,visible);
 }
 
 void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
@@ -1105,8 +1101,7 @@ void move_borrow_output(BorrowOutputShape output,BorrowOutputShape input,address
 }
 
 extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
-    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop,
-    cfn<u32,address> conflict) on cpu
+    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
     requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
@@ -1117,12 +1112,11 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads)
-    requires nonzero(conflict)
 {
-    address visible = read_write_visibility(remaining,paths,conflict);
+    address visible = read_write_visibility(remaining,paths);
     address path = visible == address() ? address() : address_of(visible);
     move_borrow_output(output,input,path,host,drop);
-    finish_read_write(remaining,paths,visible,conflict);
+    finish_read_write(remaining,paths,visible);
 }
 
 extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
@@ -1174,16 +1168,16 @@ extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup sou
 }
 
 extern "C" void move_replayed_source_write(inout address remaining,ReadWritePaths paths,
-    BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop,cfn<u32,address> conflict) on cpu
+    BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
     requires nonzero(output.stride)
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(conflict)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop)
 {
-    address visible = read_write_visibility(remaining,paths,conflict);
+    address visible = read_write_visibility(remaining,paths);
     address path = visible == address() ? address() : address_of(visible);
     merge_owned_borrow_edges(output,incoming,path,host,drop);
-    finish_read_write(remaining,paths,visible,conflict);
+    finish_read_write(remaining,paths,visible);
 }
 
 extern "C" void finish_replayed_source_history(inout address earlier,

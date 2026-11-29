@@ -1,5 +1,5 @@
 //! The B Clause owner composes the original immutable nodes.
-use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts, Proof, Scalar, Ty, ValueIdentity, contradictory};
+use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts, Proof, Scalar, Ty, ValueIdentity};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr::{self, NonNull}};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
@@ -8,34 +8,29 @@ fn borrowed<T>(value: &T) -> Borrowed {
     ptr::from_ref(value).cast()
 }
 
-pub(in crate::check) unsafe extern "C" fn conflict(source: Borrowed) -> u32 {
-    u32::from(contradictory(unsafe { &*source.cast::<Facts>() }))
-}
-
-type Conflict = unsafe extern "C" fn(Borrowed) -> u32;
 
 unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::checked_clause_facts"]
-    fn checked_facts(value: *mut Facts, conflict: Conflict) -> NonNull<StoredClause>;
+    fn checked_facts(value: *mut Facts) -> NonNull<StoredClause>;
     #[link_name = "bootstrap.clause_storage::combine_clause_both"]
-    fn combine_both(left: Borrowed, right: Borrowed, conflict: Conflict) -> NonNull<StoredClause>;
+    fn combine_both(left: Borrowed, right: Borrowed) -> NonNull<StoredClause>;
     #[link_name = "bootstrap.clause_storage::combine_clause_either"]
-    fn combine_either(left: Borrowed, right: Borrowed, conflict: Conflict) -> NonNull<StoredClause>;
+    fn combine_either(left: Borrowed, right: Borrowed) -> NonNull<StoredClause>;
     #[link_name = "bootstrap.clause_storage::combine_clause_branch"]
     fn combine_branch(parent: Borrowed, condition: Borrowed, truth: u32) -> NonNull<StoredClause>;
 }
 
 pub(super) fn facts(value: Facts) -> Clause {
     let mut owner = ManuallyDrop::new(value);
-    Clause(unsafe { checked_facts(&mut *owner, conflict) })
+    Clause(unsafe { checked_facts(&mut *owner) })
 }
 
 pub(super) fn both(left: &Clause, right: &Clause) -> Clause {
-    Clause(unsafe { combine_both(left.raw(), right.raw(), conflict) })
+    Clause(unsafe { combine_both(left.raw(), right.raw()) })
 }
 
 pub(super) fn either(left: &Clause, right: &Clause) -> Clause {
-    Clause(unsafe { combine_either(left.raw(), right.raw(), conflict) })
+    Clause(unsafe { combine_either(left.raw(), right.raw()) })
 }
 
 pub(super) fn branch(parent: &Clause, condition: &SharedCondition, truth: bool) -> Clause {

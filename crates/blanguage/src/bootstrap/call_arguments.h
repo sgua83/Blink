@@ -392,8 +392,7 @@ struct BorrowOutputMerge {
 };
 
 extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths paths,
-    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host,
-    cfn<u32,address> conflict) on cpu
+    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
     requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
@@ -401,8 +400,7 @@ extern "C" void merge_borrow_output(inout address remaining, ReadWritePaths path
     requires nonzero(host.calls.compare) requires nonzero(host.calls.key)
     requires nonzero(host.reads.compare) requires nonzero(host.reads.key)
     requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
-    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
-    requires nonzero(conflict);
+    requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized);
 
 struct EvaluatedBorrowEdge {
     address path;
@@ -431,8 +429,7 @@ struct BorrowOutputDrop {
     cfn<void,address> reads;
 };
 extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
-    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop,
-    cfn<u32,address> conflict) on cpu
+    BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
     requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
@@ -442,8 +439,7 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(host.clauses.both) requires nonzero(host.clauses.either)
     requires nonzero(host.clauses.canonical) requires nonzero(host.clauses.normalized)
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
-    requires nonzero(drop.calls) requires nonzero(drop.reads)
-    requires nonzero(conflict);
+    requires nonzero(drop.calls) requires nonzero(drop.reads);
 
 struct ProjectedBorrowTrees {
     OrderedTree sources;
@@ -473,11 +469,11 @@ extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup sou
     requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(read);
 
 extern "C" void move_replayed_source_write(inout address remaining,ReadWritePaths paths,
-    BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop,cfn<u32,address> conflict) on cpu
+    BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
     requires nonzero(output.stride)
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
     requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
-    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(conflict);
+    requires nonzero(host.clauses.normalized) requires nonzero(drop);
 
 extern "C" void finish_replayed_source_history(inout address earlier,
     BorrowEdgeGroup initial,address writes,BorrowEdgeMerge host,cfn<void,address> drop) on cpu

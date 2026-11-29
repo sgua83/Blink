@@ -1160,7 +1160,6 @@ struct RequiredClosureHost {
     adopt: unsafe extern "C" fn(Slot, Slot) -> Borrowed,
     discard: unsafe extern "C" fn(Slot),
     numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32,
-    conflict: unsafe extern "C" fn(&super::EqualityRoots, &Facts) -> u32,
 }
 
 unsafe extern "C" {
@@ -1178,7 +1177,7 @@ pub(super) fn required_closure(
         close_required(ptr::from_mut(&mut state).cast(), environment, &mut facts, &mut roots,
             RequiredClosureHost {
                 evaluate: required_round, adopt: required_adopt, discard: required_drop_round,
-                numeric: required_numeric, conflict: required_conflict,
+                numeric: required_numeric,
             })
     };
     (found != 0).then_some(super::RequiredFacts { facts, roots })
@@ -1212,20 +1211,11 @@ unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment:
     1
 }
 
-unsafe extern "C" fn required_conflict(roots: &super::EqualityRoots, environment: &Facts) -> u32 {
-    u32::from(super::contradictory_with_roots(environment, roots))
-}
-
 #[repr(C)]
 struct RequiredInput<'a> {
     environment: &'a Facts,
     roots: &'a super::EqualityRoots,
     members: MemberStorage,
-    valid_additions: unsafe extern "C" fn(&Facts, &Facts) -> u32,
-}
-
-unsafe extern "C" fn required_valid_additions(environment: &Facts, facts: &Facts) -> u32 {
-    u32::from(!super::additions_conflict(environment, facts))
 }
 
 unsafe extern "C" {
@@ -1278,7 +1268,7 @@ impl<'a> RequiredQuery<'a> {
         members: MemberStorage) -> Option<super::QueryFacts<'a>> {
         let graph = self.graph();
         let result = unsafe { evaluate_required(graph, &mut self.pending,
-            RequiredInput { environment, roots, members, valid_additions: required_valid_additions }) };
+            RequiredInput { environment, roots, members }) };
         if result.payload.is_null() { return None; }
         if result.owned != 0 {
             let owner = unsafe { std::ptr::NonNull::new_unchecked(result.payload.cast_mut().cast()) };

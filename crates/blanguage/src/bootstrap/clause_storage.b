@@ -1,5 +1,6 @@
 module bootstrap.clause_storage;
 import bootstrap.fact_key;
+import bootstrap.numeric_bounds;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
@@ -239,25 +240,22 @@ address complementary_parent(address left,address right) on cpu {
 }
 
 // The caller transfers this tree. A contradictory tree is released here.
-extern "C" address checked_clause_facts(address facts,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict) {
-    if(conflict(facts)!=0){
+extern "C" address checked_clause_facts(address facts) on cpu {
+    if(contradictory_facts(facts)!=0){
         fact_tree_clear(facts);
         return clause_impossible();
     }
     return clause_facts(facts);
 }
 
-address unite_facts(address left,address right,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict) {
+address unite_facts(address left,address right) on cpu {
     array<FactCursor,2> cursors=array<FactCursor,2>(fact_tree_cursor(left),fact_tree_cursor(right));
     OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
     fact_tree_collect_merge(left,right,address_of(cursors[0]),0,address_of(facts));
-    return checked_clause_facts(address_of(facts),conflict);
+    return checked_clause_facts(address_of(facts));
 }
 
-extern "C" address combine_clause_both(address left,address right,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict) {
+extern "C" address combine_clause_both(address left,address right) on cpu {
     StoredClause a=clause_header(left);
     StoredClause b=clause_header(right);
     if(a.kind==StoredClauseKind::Impossible||b.kind==StoredClauseKind::Impossible){return clause_impossible();}
@@ -268,15 +266,14 @@ extern "C" address combine_clause_both(address left,address right,cfn<u32,addres
         return retain_payload(left);
     }
     if(a.kind==StoredClauseKind::Facts&&b.kind==StoredClauseKind::Facts){
-        return unite_facts(payload_fields(left),payload_fields(right),conflict);
+        return unite_facts(payload_fields(left),payload_fields(right));
     }
     if(left==right||contains_conjunct(a,left,right)){return retain_payload(left);}
     if(contains_conjunct(b,right,left)){return retain_payload(right);}
     return pair_of(StoredClauseKind::Both,0,left,right);
 }
 
-extern "C" address combine_clause_either(address left,address right,cfn<u32,address> conflict) on cpu
- requires nonzero(conflict) {
+extern "C" address combine_clause_either(address left,address right) on cpu {
     address parent=complementary_parent(left,right);
     if(parent!=address()){return retain_payload(parent);}
     StoredClause a=clause_header(left);
@@ -284,16 +281,16 @@ extern "C" address combine_clause_either(address left,address right,cfn<u32,addr
     if(a.kind==StoredClauseKind::Either){
         ClausePair pair=clause_edges(left);
         parent=complementary_parent(pair.second,right);
-        if(parent!=address()){return combine_clause_either(pair.first,parent,conflict);}
+        if(parent!=address()){return combine_clause_either(pair.first,parent);}
         parent=complementary_parent(pair.first,right);
-        if(parent!=address()){return combine_clause_either(parent,pair.second,conflict);}
+        if(parent!=address()){return combine_clause_either(parent,pair.second);}
     }
     if(b.kind==StoredClauseKind::Either){
         ClausePair pair=clause_edges(right);
         parent=complementary_parent(left,pair.first);
-        if(parent!=address()){return combine_clause_either(parent,pair.second,conflict);}
+        if(parent!=address()){return combine_clause_either(parent,pair.second);}
         parent=complementary_parent(left,pair.second);
-        if(parent!=address()){return combine_clause_either(pair.first,parent,conflict);}
+        if(parent!=address()){return combine_clause_either(pair.first,parent);}
     }
     if(a.kind==StoredClauseKind::Impossible){return retain_payload(right);}
     if(b.kind==StoredClauseKind::Impossible){return retain_payload(left);}
@@ -328,8 +325,8 @@ extern "C" address combine_clause_either(address left,address right,cfn<u32,addr
             common=x.second;first=x.first;second=y.first;
         }
         if(common!=address()){
-            address nested=combine_clause_either(first,second,conflict);
-            address result=combine_clause_both(common,nested,conflict);
+            address nested=combine_clause_either(first,second);
+            address result=combine_clause_both(common,nested);
             clause_release(nested);
             return result;
         }
@@ -345,22 +342,20 @@ extern "C" u32 clause_possible(address value,cfn<u32,address> query) on cpu
     return query(value);
 }
 
-bool case_possible_on_path(address path,address condition,cfn<u32,address> conflict,cfn<u32,address> query) on cpu
-    requires nonzero(conflict)
+bool case_possible_on_path(address path,address condition,cfn<u32,address> query) on cpu
     requires nonzero(query) {
-    let joined = combine_clause_both(path, condition, conflict);
+    let joined = combine_clause_both(path, condition);
     let possible = clause_possible(address_of(joined), query) != 0;
     clause_release(joined);
     return possible;
 }
 
-extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> conflict,cfn<u32,address> query) on cpu
-    requires nonzero(conflict)
+extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> query) on cpu
     requires nonzero(query) {
     let cases = unsafe_position<ClausePair>(value);
     let premise = unsafe_position<address>(path);
-    if (!case_possible_on_path(premise, cases.first, conflict, query)) { return PathTruth::True; }
-    if (!case_possible_on_path(premise, cases.second, conflict, query)) { return PathTruth::False; }
+    if (!case_possible_on_path(premise, cases.first, query)) { return PathTruth::True; }
+    if (!case_possible_on_path(premise, cases.second, query)) { return PathTruth::False; }
     return PathTruth::Unknown;
 }
 
@@ -414,8 +409,7 @@ extern "C" u32 required_fact_closure(address context,address input,address outpu
     requires nonzero(host.evaluate)
     requires nonzero(host.adopt)
     requires nonzero(host.discard)
-    requires nonzero(host.numeric)
-    requires nonzero(host.conflict) {
+    requires nonzero(host.numeric) {
     address environment = input;
     while (true) {
         let round = evaluate_required_round(context, environment, output, roots, host);
@@ -443,7 +437,7 @@ extern "C" u32 required_fact_closure(address context,address input,address outpu
             if (environment != output) { fact_tree_copy(environment, output); }
             return 1;
         }
-        if (host.conflict(roots, environment) != 0) { return 0; }
+        if (contradictory_with_roots(environment, roots) != 0) { return 0; }
     }
 }
 

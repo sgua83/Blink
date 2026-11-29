@@ -748,15 +748,14 @@ RequiredCommon required_common_values(RequiredInput input,address cache,Required
     return RequiredCommon(RequiredValue(clause_facts(address_of(result)), 1), shared);
 }
 
-RequiredState required_additions(address slot,RequiredInput input) on cpu
-    requires nonzero(input.valid_additions) {
+RequiredState required_additions(address slot,RequiredInput input) on cpu {
     let facts = required_facts(unsafe_position<RequiredSlot>(slot).value);
     if (unsafe_position<RequiredSlot>(slot).users == 1u64) {
-        return required_state(input.valid_additions(input.environment, facts));
+        return required_state(u32(contradictory_facts(facts) == 0 && cross_conflict(input.environment, facts, 0) == 0));
     }
     RequiredState additions = unsafe_position<RequiredSlot>(slot).additions;
     if (additions == RequiredState::Pending) {
-        additions = required_state(input.valid_additions(input.environment, facts));
+        additions = required_state(u32(contradictory_facts(facts) == 0 && cross_conflict(input.environment, facts, 0) == 0));
         unsafe_position<RequiredSlot>(slot).additions = additions;
     }
     return additions;
@@ -776,8 +775,7 @@ void required_abandon(RequiredGraph graph,inout TraversalStack pending,usize ind
   }
  }
 }
-address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredInput input,address cache) on cpu
- requires nonzero(input.valid_additions) {
+address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredInput input,address cache) on cpu {
  address shared=cache;
   usize id=stack_pop<usize>(pending);
   address slot=required_slot(graph,id);
@@ -827,8 +825,7 @@ address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredI
  return shared;
 }
 
-extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu
- requires nonzero(input.valid_additions) {
+extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu {
  // Evaluation uses the suffix and leaves the reachable prefix for the next environment.
  usize prepared=pending.length;
  usize at=0u64;
@@ -976,153 +973,6 @@ extern "C" void negate_graph(address root,address context,NegateHost host) on cp
   }else if(source.kind==3){host.both(context,pending.source,source.left,right);
   }else{host.either(context,pending.source,source.left,right);}
  }
-}
-
-struct ConflictFacts { address owner; FactCursor cursor; u32 aliases; };
-
-FactView read_internal_fact(address key) on cpu {
- if(key!=address()){return inspect_fact(key);}
- return FactView(0,FactKind::Equal,address(),address(),address(),address(),0u64,0u64,0,0);
-}
-
-FactView next_internal_fact(inout ConflictFacts input) on cpu {
- return read_internal_fact(conflict_fact_next(input.owner,address_of(input.cursor),input.aliases));
-}
-
-address select_internal_fact(ConflictFacts input,FactView query,u32 preceding) on cpu {
- FactKey key;
- address raw=unsafe_address(address_bits(address_of(key)));
- materialize_fact(query,raw);
- return conflict_fact_select(input.owner,raw,preceding,input.aliases);
-}
-
-u32 has_internal_fact(ConflictFacts input,FactView query) on cpu {
- FactKey key;
- address raw=unsafe_address(address_bits(address_of(key)));
- materialize_fact(query,raw);
- return u32(conflict_fact_contains(input.owner,raw,input.aliases));
-}
-
-FactView internal_key(FactKind kind,address identity,address scalar,u64 value) on cpu {
- address nil=unsafe_address(0u64);
- return FactView(1,kind,identity,nil,nil,scalar,value,0u64,0,0);
-}
-bool internal_same_limit(FactView fact,FactKind kind,address identity,address scalar) on cpu {
- return fact.present!=0&&fact.kind==kind
-    &&order_identity(fact.first,identity)==i32(0)&&fact_scalar_tag(fact.scalar)==fact_scalar_tag(scalar);
-}
-FactView internal_limit(ConflictFacts input,FactView key,u32 preceding) on cpu {
- FactView found=read_internal_fact(select_internal_fact(input,key,preceding));
- if(!internal_same_limit(found,key.kind,key.first,key.scalar)){found.present=0;}
- return found;
-}
-BitRange internal_clip(ConflictFacts input,address identity,address scalar,FactScalarView info,BitRange bounds) on cpu {
- u64 lower=bounds.lower;u64 upper=bounds.upper;
- if(info.kind==0&&has_internal_fact(input,internal_key(FactKind::NonZero,identity,scalar,0u64))!=0){lower=max(lower,1u64);}
- if(has_internal_fact(input,internal_key(FactKind::Zero,identity,scalar,0u64))!=0){lower=max(lower,info.bias);upper=min(upper,info.bias);}
- return BitRange(lower,upper);
-}
-BitRange internal_bounds(ConflictFacts input,address identity,address scalar,FactScalarView info) on cpu {
- FactView lo=internal_limit(input,internal_key(FactKind::Minimum,identity,scalar,info.mask),1);
- FactView hi=internal_limit(input,internal_key(FactKind::Maximum,identity,scalar,0u64),0);
- BitRange bounds=BitRange(lo.present!=0 ? lo.value : 0u64,hi.present!=0 ? hi.value : info.mask);
- return internal_clip(input,identity,scalar,info,bounds);
-}
-BitRange internal_operand(ConflictFacts input,InternalOperand operand,address scalar,FactScalarView info) on cpu {
- if(operand.is_constant!=0){
-  u64 value=info.kind==2 ? float_order(info.width,operand.bits) : operand.bits^info.bias;
-  return BitRange(value,value);
- }
- return internal_bounds(input,operand.identity,scalar,info);
-}
-u32 internal_not_equal(ConflictFacts input,FactView fact,CrossScalars integers) on cpu {
- if(order_identity(fact.first,fact.second)==i32(0)){return 1;}
- address nil=unsafe_address(0u64);
- u32 left_zero=has_internal_fact(input,internal_key(FactKind::Zero,fact.first,nil,0u64));
- u32 right_zero=has_internal_fact(input,internal_key(FactKind::Zero,fact.second,nil,0u64));
- if(left_zero!=0&&right_zero!=0){return 1;}
- for(truth in 0..2){
-  FactView left=internal_key(FactKind::Boolean,fact.first,nil,0u64);left.flag=truth;
-  FactView right=left;right.first=fact.second;
-  if(has_internal_fact(input,left)!=0&&has_internal_fact(input,right)!=0){return 1;}
- }
- for(i in 0..4){
-  address scalar=integers.values[i];FactScalarView info=inspect_fact_scalar(scalar);
-  BitRange left=left_zero!=0 ? BitRange(info.bias,info.bias) : internal_bounds(input,fact.first,scalar,info);
-  if(left.lower!=left.upper){continue;}
-  BitRange right=right_zero!=0 ? BitRange(info.bias,info.bias) : internal_bounds(input,fact.second,scalar,info);
-  if(right.lower==right.upper&&left.lower==right.lower){return 1;}
- }
- return 0;
-}
-extern "C" u32 internal_conflict(address owner,u32 aliases,CrossScalars integers,
- cfn<InternalPredicate,address> ensures memory(read) read_predicate) on cpu
- requires nonzero(read_predicate) {
- ConflictFacts input=ConflictFacts(owner,conflict_fact_cursor(owner,aliases),aliases);
- FactView fact=next_internal_fact(input);
- while(fact.present!=0){
-  FactView key=fact;
-  if(fact.kind==FactKind::Boolean||fact.kind==FactKind::Predicate){
-   key.flag=1-fact.flag;if(has_internal_fact(input,key)!=0){return 1;}
-   if(fact.kind==FactKind::Predicate){
-    InternalPredicate predicate=read_predicate(fact.payload);FactScalarView info=inspect_fact_scalar(predicate.scalar);
-    BitRange left=internal_operand(input,predicate.left,predicate.scalar,info);
-    BitRange right=internal_operand(input,predicate.right,predicate.scalar,info);
-    if(info.kind==2){
-     if(float_comparison_possible(predicate.operation,info.width,left,right,fact.flag)==0){return 1;}
-    }else if(left.lower==left.upper&&right.lower==right.upper){
-     u64 result=binary(predicate.operation,info.width,info.kind==1 ? 1 : 0,left.lower^info.bias,right.lower^info.bias);
-     if(result!=u64(fact.flag)){return 1;}
-    }
-   }
-  }else if(fact.kind==FactKind::Zero||fact.kind==FactKind::NonZero){
-   key.kind=fact.kind==FactKind::Zero ? FactKind::NonZero : FactKind::Zero;
-   if(has_internal_fact(input,key)!=0){return 1;}
-  }else if(fact.kind==FactKind::Outside){
-   InternalUpper upper=inspect_fact_upper(fact.payload);
-   if(upper.present!=0&&upper.distance==0&&order_identity(fact.first,upper.identity)==i32(0)){return 1;}
-   key.kind=FactKind::Index;
-   if(has_internal_fact(input,key)!=0){return 1;}
-  }else if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum){
-   FactView first=fact;
-   FactScalarView info=inspect_fact_scalar(first.scalar);
-   u64 lower=0u64;
-   while(true){
-    if(first.kind==FactKind::Minimum&&fact.value<=info.mask){lower=fact.value;}
-    fact=next_internal_fact(input);
-    if(!internal_same_limit(fact,first.kind,first.first,first.scalar)){break;}
-   }
-   u64 upper=first.value;
-   if(first.kind==FactKind::Minimum){
-    FactView hi=internal_limit(input,internal_key(FactKind::Maximum,first.first,first.scalar,0u64),0);
-    upper=hi.present!=0 ? hi.value : info.mask;
-   }else{
-    // The Minimum segment precedes Maximum in both original ordered inputs.
-    FactView lo=internal_limit(input,internal_key(FactKind::Minimum,first.first,first.scalar,info.mask),1);
-    if(lo.present!=0){continue;}
-   }
-   if(lower>upper){return 1;}
-   if(info.bias<lower||info.bias>upper){
-    if(has_internal_fact(input,internal_key(FactKind::Zero,first.first,first.scalar,0u64))!=0){return 1;}
-   }else if(lower==upper&&has_internal_fact(input,internal_key(FactKind::NonZero,first.first,first.scalar,0u64))!=0){
-    return 1;
-   }
-   continue;
-  }else if(fact.kind==FactKind::NotEqual){
-   if(internal_not_equal(input,fact,integers)!=0){return 1;}
-  }else if(fact.kind==FactKind::Below){
-   if(fact.flag!=0&&order_identity(fact.first,fact.second)==i32(0)){return 1;}
-   key.first=fact.second;key.second=fact.first;key.flag=1;
-   if(has_internal_fact(input,key)!=0){return 1;}
-   if(fact.flag!=0){key.flag=0;if(has_internal_fact(input,key)!=0){return 1;}}
-   FactScalarView info=inspect_fact_scalar(fact.scalar);
-   BitRange left=internal_bounds(input,fact.first,fact.scalar,info);
-   BitRange right=internal_bounds(input,fact.second,fact.scalar,info);
-   if(left.lower>right.upper||(fact.flag!=0&&left.lower==right.upper)){return 1;}
-  }
-  fact=next_internal_fact(input);
- }
- return 0;
 }
 
 extern "C" void task_return_sources(address context,TaskSourceHost host) on cpu

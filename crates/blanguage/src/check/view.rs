@@ -686,13 +686,12 @@ unsafe extern "C" {
     fn merge_borrow_output(
         remaining: &mut Option<bounds::Clause>, paths: ReadWritePaths,
         output: BorrowOutputShape, input: BorrowOutputShape, host: BorrowOutputMerge,
-        conflict: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
     );
     #[link_name = "bootstrap.call_arguments::move_borrow_write"]
     fn move_borrow_write(
         remaining: &mut Option<bounds::Clause>, paths: ReadWritePaths,
         output: BorrowOutputShape, input: BorrowOutputShape, host: BorrowOutputMerge,
-        drop: BorrowOutputDrop, conflict: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+        drop: BorrowOutputDrop,
     );
     #[link_name = "bootstrap.call_arguments::restrict_borrow_output"]
     fn restrict_borrow_output(output: BorrowOutputShape, path: &bounds::Clause, both: EdgeCombine);
@@ -750,7 +749,6 @@ unsafe extern "C" {
         remaining: &mut Option<bounds::Clause>, paths: ReadWritePaths, output: BorrowEdgeGroup,
         incoming: &mut OrderedEdgeTree, host: BorrowEdgeMerge,
         drop: unsafe extern "C" fn(*mut std::ffi::c_void),
-        conflict: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
     );
     #[link_name = "bootstrap.call_arguments::finish_replayed_source_history"]
     fn finish_replayed_source_history(
@@ -771,7 +769,7 @@ impl Edges<Source> {
         let host = BorrowEdgeMerge::new::<Source>(move_edge_key::<Source>, std::ptr::null_mut());
         unsafe {
             move_replayed_source_write(earlier, paths, BorrowEdgeGroup::writable(self), &mut incoming.0.tree,
-                host, drop_edge_key::<Source>, bounds::clause_conflict);
+                host, drop_edge_key::<Source>);
         }
     }
 
@@ -1617,11 +1615,11 @@ impl Borrow{
         unsafe {
             match incoming {
                 std::borrow::Cow::Borrowed(value) => merge_borrow_output(
-                    remaining, paths, output, value.into(), BorrowOutputMerge::OPERATIONS, bounds::clause_conflict,
+                    remaining, paths, output, value.into(), BorrowOutputMerge::OPERATIONS,
                 ),
                 std::borrow::Cow::Owned(mut value) => move_borrow_write(
                     remaining, paths, output, BorrowOutputShape::writable(&mut value),
-                    BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS, bounds::clause_conflict,
+                    BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS,
                 ),
             }
         }

@@ -1,14 +1,9 @@
-//! B owns the alias fact table and reads it during the original contradiction check.
-use super::{EqualityRoots as Roots, Fact, Facts, Scalar, ValueIdentity, fact_fields, facts};
-use super::output_bindings::{OutputBindings, find};
-use std::{ffi::c_void, ptr};
+//! B owns the original equality roots, alias table and contradiction checks.
+use super::{EqualityRoots, Fact, Facts};
+use std::{ffi::c_void, mem::MaybeUninit};
 
-type Borrowed = *const c_void;
-type Lookup = unsafe extern "C" fn(&OutputBindings, &ValueIdentity) -> *const ValueIdentity;
-
-#[derive(Default)]
 #[repr(C)]
-struct AliasFacts {
+struct ConflictTree {
     records: *mut c_void,
     root: usize,
     count: usize,
@@ -16,82 +11,60 @@ struct AliasFacts {
 }
 
 #[repr(C)]
-struct Scalars {
-    values: [Borrowed; 4],
+pub(super) struct Prepared {
+    roots: ConflictTree,
+    aliases: ConflictTree,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.proof_facts::alias_facts_build"]
-    fn build_aliases(result: &mut AliasFacts, source: &Facts, roots: &OutputBindings, lookup: Lookup);
-    #[link_name = "bootstrap.proof_facts::alias_facts_insert"]
-    fn insert_alias(table: &mut AliasFacts, fact: &Fact, roots: &OutputBindings, lookup: Lookup) -> u32;
-    #[link_name = "bootstrap.proof_facts::alias_facts_remove"]
-    fn remove_alias(table: &mut AliasFacts, fact: &Fact, roots: &OutputBindings, lookup: Lookup);
-    #[link_name = "bootstrap.condition_graph::internal_conflict"]
-    fn evaluate(owner: Borrowed, aliases: u32, integers: Scalars,
-        predicate: unsafe extern "C" fn(Borrowed) -> fact_fields::PredicateView) -> u32;
-}
-
-impl AliasFacts {
-    fn new(facts: &Facts, roots: &Roots) -> Self {
-        let mut result = Self::default();
-        unsafe { build_aliases(&mut result, facts, roots.bindings(), find) };
-        result
-    }
-}
-
-impl Drop for AliasFacts {
-    fn drop(&mut self) {
-        unsafe { facts::clear_tree(ptr::from_mut(self).cast()) };
-    }
-}
-
-struct Aliases {
-    roots: Roots,
-    facts: AliasFacts,
-}
-
-pub(super) struct Prepared {
-    aliases: Option<Aliases>,
+    #[link_name = "bootstrap.numeric_bounds::prepare_conflicts"]
+    fn prepare(owner: *mut Prepared, facts: &Facts);
+    #[link_name = "bootstrap.numeric_bounds::prepared_conflict"]
+    fn prepared(owner: &Prepared, facts: &Facts) -> u32;
+    #[link_name = "bootstrap.numeric_bounds::prepared_insert_conflict_fact"]
+    fn insert(owner: &mut Prepared, fact: &Fact) -> u32;
+    #[link_name = "bootstrap.numeric_bounds::prepared_remove_conflict_fact"]
+    fn remove(owner: &mut Prepared, fact: &Fact);
+    #[link_name = "bootstrap.numeric_bounds::release_prepared_conflicts"]
+    fn release(owner: &mut Prepared);
+    #[link_name = "bootstrap.numeric_bounds::contradictory_facts"]
+    fn check(facts: &Facts) -> u32;
+    #[link_name = "bootstrap.numeric_bounds::contradictory_with_roots"]
+    fn check_roots(facts: &Facts, roots: &EqualityRoots) -> u32;
 }
 
 impl Prepared {
     pub(super) fn new(facts: &Facts) -> Self {
-        let roots = super::equality_roots(facts);
-        let aliases = (!roots.is_empty()).then(|| Aliases { facts: AliasFacts::new(facts, &roots), roots });
-        Self { aliases }
+        let mut result = MaybeUninit::uninit();
+        unsafe {
+            prepare(result.as_mut_ptr(), facts);
+            result.assume_init()
+        }
     }
 
     pub(super) fn insert(&mut self, fact: Fact) -> bool {
-        self.aliases.as_mut().is_none_or(|aliases|
-            unsafe { insert_alias(&mut aliases.facts, &fact, aliases.roots.bindings(), find) != 0 })
+        unsafe { insert(self, &fact) != 0 }
     }
 
     pub(super) fn remove(&mut self, fact: Fact) {
-        if let Some(aliases) = &mut self.aliases {
-            unsafe { remove_alias(&mut aliases.facts, &fact, aliases.roots.bindings(), find) };
-        }
+        unsafe { remove(self, &fact) }
     }
 
     pub(super) fn conflict(&self, facts: &Facts) -> bool {
-        match &self.aliases {
-            Some(aliases) => check(ptr::from_ref(&aliases.facts).cast(), true),
-            None => check(ptr::from_ref(facts).cast(), false),
-        }
+        unsafe { prepared(self, facts) != 0 }
     }
 }
 
-pub(super) fn conflict(facts: &Facts, roots: &Roots) -> bool {
-    if roots.is_empty() {
-        check(ptr::from_ref(facts).cast(), false)
-    } else {
-        let aliases = AliasFacts::new(facts, roots);
-        check(ptr::from_ref(&aliases).cast(), true)
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        unsafe { release(self) }
     }
 }
 
-fn check(owner: Borrowed, aliases: bool) -> bool {
-    let integers = [Scalar::U32, Scalar::I32, Scalar::U64, Scalar::I64];
-    let scalars = Scalars { values: integers.each_ref().map(|value| ptr::from_ref(value).cast()) };
-    unsafe { evaluate(owner, u32::from(aliases), scalars, fact_fields::predicate) != 0 }
+pub(super) fn contradictory(facts: &Facts) -> bool {
+    unsafe { check(facts) != 0 }
+}
+
+pub(super) fn conflict(facts: &Facts, roots: &EqualityRoots) -> bool {
+    unsafe { check_roots(facts, roots) != 0 }
 }

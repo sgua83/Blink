@@ -1,7 +1,6 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
 mod selection_proof;
-mod cross_facts;
 mod fact_fields;
 use fact_fields::map_domain;
 pub(super) mod origin_store;
@@ -12,8 +11,6 @@ mod negation;
 mod internal_conflicts;
 mod task_sources;
 mod combination;
-pub(super) use combination::conflict as condition_conflict;
-pub(super) use combination::conflict as clause_conflict;
 mod canonical;
 mod equality;
 use equality::Roots as EqualityRoots;
@@ -1749,7 +1746,6 @@ unsafe extern "C" {
     fn native_clause_possible(value: &Clause, query: unsafe extern "C" fn(&Clause) -> u32) -> u32;
     #[link_name = "bootstrap.clause_storage::condition_truth_in"]
     fn native_condition_truth_in(value: &Condition, path: &Clause,
-        conflict: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
         query: unsafe extern "C" fn(&Clause) -> u32) -> u32;
     #[link_name = "bootstrap.clause_storage::clause_pair"]
     fn clause_pair(
@@ -2291,7 +2287,6 @@ impl Clause {
             #[link_name = "bootstrap.relation_order::select_read_path"]
             fn select(
                 left: *const c_void, right: *const c_void, left_proven: u32,
-                conflict: unsafe extern "C" fn(*const c_void) -> u32,
                 required: unsafe extern "C" fn(&Clause, u32) -> u32,
             ) -> *mut c_void;
         }
@@ -2304,7 +2299,7 @@ impl Clause {
                 required_roots::possible(clause, &empty, evaluate)
             })
         }
-        let selected = unsafe { select(left.raw(), right.raw(), u32::from(left_proven), clause_conflict, required) };
+        let selected = unsafe { select(left.raw(), right.raw(), u32::from(left_proven), required) };
         NonNull::new(selected).map(|path| unsafe { Self::from_raw(path) })
     }
 
@@ -2436,21 +2431,12 @@ pub(super) unsafe extern "C" fn condition_query(value: &Clause) -> u32 {
 }
 
 fn contradictory(facts: &Facts) -> bool {
-    contradictory_with_roots(facts, &equality_roots(facts))
+    internal_conflicts::contradictory(facts)
 }
 fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
     internal_conflicts::conflict(facts, roots)
 }
 
-// 环境已由本轮固定点检查；这里只处理新增事实内部及其与环境的关系。
-fn additions_conflict(environment: &Facts, additions: &Facts) -> bool {
-    // The query produces additions outside its fixed environment.
-    contradictory(additions) || cross_conflict(environment, additions, false)
-}
-// 两侧已各自完成内部检查；共有事实不会与另一侧冲突。
-fn cross_conflict(a: &Facts, b: &Facts, may_share: bool) -> bool {
-    cross_facts::conflict(a, b, may_share)
-}
 
 
 impl PartialEq for Clause {
@@ -2634,7 +2620,7 @@ impl Condition {
     pub(super) fn path(&self, truth: bool) -> &Clause { &self.cases[usize::from(truth)] }
     pub(super) fn assume(&self,path:&Clause,truth:bool)->Clause{Clause::both(path,self.path(truth))}
     pub(super) fn truth_in(&self, path: &Clause) -> Option<bool> {
-        match unsafe { native_condition_truth_in(self, path, condition_conflict, condition_query) } {
+        match unsafe { native_condition_truth_in(self, path, condition_query) } {
             1 => Some(false),
             2 => Some(true),
             _ => None,

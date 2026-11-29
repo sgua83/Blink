@@ -1,5 +1,16 @@
 module bootstrap.numeric_bounds;
 import codec.scalar_ranges;
+import bootstrap.fact_key;
 
 extern "C" void numeric_bounds(address source,address roots,address output) on cpu;
 extern "C" BitRange numeric_limits(address owner,address identity,address scalar) on cpu;
+
+FactView read_internal_fact(address key) on cpu;
+FactView internal_key(FactKind kind,address identity,address scalar,u64 value) on cpu;
+extern "C" u32 contradictory_facts(address facts) on cpu;
+extern "C" u32 contradictory_with_roots(address facts,address roots) on cpu;
+extern "C" void prepare_conflicts(address owner,address facts) on cpu;
+extern "C" u32 prepared_conflict(address owner,address facts) on cpu;
+extern "C" u32 prepared_insert_conflict_fact(address owner,address fact) on cpu;
+extern "C" void prepared_remove_conflict_fact(address owner,address fact) on cpu;
+extern "C" void release_prepared_conflicts(address owner) on cpu;

@@ -63,8 +63,7 @@ address retained_condition_case(address node) on cpu {
     return node;
 }
 
-extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes,cfn<u32,address> conflict) on cpu
-    requires nonzero(conflict) {
+extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu {
     address original=unsafe_position<address>(slot_at(owner,index));
     address first=address();
     address second=address();
@@ -73,8 +72,8 @@ extern "C" void condition_slots_conjoin(address owner,usize index,address no,add
         second=retained_condition_case(yes);
     }else{
         SourceNode current=clause_source(address_of(original));
-        first=combine_clause_both(unsafe_position<address>(current.left),no,conflict);
-        second=combine_clause_both(unsafe_position<address>(current.right),yes,conflict);
+        first=combine_clause_both(unsafe_position<address>(current.left),no);
+        second=combine_clause_both(unsafe_position<address>(current.right),yes);
     }
     condition_slots_set(owner,index,clause_pair(StoredClauseKind::Condition,0,first,second));
 }

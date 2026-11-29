@@ -114,14 +114,11 @@ struct RequiredInput {
  address environment;
  address roots;
  EqualityMembers members;
- cfn<u32,address,address> valid_additions;
 };
 extern "C" void missing_call_bounds(ConditionNodes nodes,usize root,address candidates,address covered,address missing) on cpu;
 extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pending) on cpu;
-extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu
- requires nonzero(input.valid_additions);
+extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu;
 
-struct CrossScalars { array<address,4> values; };
 extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu;
 
 struct FactHost {
@@ -155,9 +152,6 @@ extern "C" void negate_graph(address root,address context,NegateHost host) on cp
 struct InternalScalar { u32 kind; u32 width; u64 mask; u64 bias; };
 struct InternalOperand { address identity; u64 bits; address scalar; u32 is_constant; };
 struct InternalPredicate { address scalar; BinaryOperation operation; InternalOperand left; InternalOperand right; };
-extern "C" u32 internal_conflict(address owner,u32 aliases,CrossScalars integers,
- cfn<InternalPredicate,address> ensures memory(read) read_predicate) on cpu
- requires nonzero(read_predicate);
 
 // The original synchronous task-return query owns all sets and node results.
 struct TaskSourceSet { u32 known; address values; };
