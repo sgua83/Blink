@@ -18,16 +18,18 @@ extern "C" address clause_postorder_next(inout TraversalStack stack,address cont
 extern "C" void condition_node_ids(inout TraversalStack stack,address graph,u32 keep_pairs) on cpu;
 extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu;
 
+struct CallProjected { address clause; u32 private_numeric; };
 struct CallProjectionHost {
- cfn<u32,address,address> completed;
- cfn<void,address,address> impossible;
- cfn<void,address,address,address> facts;
- cfn<void,address,address,address,address> both;
- cfn<void,address,address,address,address> either;
+    cfn<CallProjected,address,address> leaf;
+    cfn<u32,address,address> numeric;
+    cfn<void,address,address,address> supplement;
+    cfn<void,address,address> emit;
 };
-extern "C" void project_call_graph(inout TraversalStack stack,address context,CallProjectionHost host) on cpu
- requires nonzero(host.completed) requires nonzero(host.impossible) requires nonzero(host.facts)
- requires nonzero(host.both) requires nonzero(host.either);
+extern "C" void project_call_graph(Span roots,address context,u32 shared,CallProjectionHost host) on cpu
+    requires nonzero(host.leaf) requires nonzero(host.numeric)
+    requires nonzero(host.supplement) requires nonzero(host.emit);
+
+
 struct Gate { usize left; usize right; u32 kind; usize parent_start; usize parent_count; };
 struct Graph { address nodes; usize stride; address values; address parents; };
 extern "C" void connect_parents(Graph graph,usize count,address storage,cfn<address,address,usize> allocate) on cpu

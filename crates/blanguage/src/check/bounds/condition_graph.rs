@@ -3,7 +3,7 @@
 use super::equality::MemberStorage;
 use super::facts;
 use super::{
-    CallBindings, Clause, ClausePostorder, Condition, ConditionSlots, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
+    CallBindings, Clause, Condition, ConditionSlots, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
     TraversalStack, internal_conflicts, map_domain, output_identity,
 };
 use std::{
@@ -459,72 +459,76 @@ pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, binding
     ctx.result
 }
 
-struct CallProjection<'a, P> {
+struct CallProjection<'a, P, N, R> {
     bindings: &'a P,
-    results: HashMap<usize, (Clause, bool)>,
+    numeric: N,
+    required: R,
+    output: Vec<Clause>,
 }
 
-unsafe extern "C" fn call_completed<P>(slot: Slot, source: Borrowed) -> u32 {
-    let ctx = unsafe { &*slot.cast::<CallProjection<'_, P>>() };
-    u32::from(ctx.results.contains_key(&unsafe { call_key(source) }))
+#[repr(C)]
+struct CallProjected {
+    clause: std::ptr::NonNull<super::StoredClause>,
+    private_numeric: u32,
 }
 
-unsafe fn call_key(source: Borrowed) -> usize {
-    unsafe { &*source.cast::<Clause>() }.key()
+unsafe extern "C" fn call_leaf<P: CallBindings, N, R>(slot: Slot, facts: Borrowed) -> CallProjected {
+    let projection = unsafe { &*slot.cast::<CallProjection<'_, P, N, R>>() };
+    let (clause, private) = Clause::project_call_leaf(unsafe { &*facts.cast::<Facts>() }, projection.bindings);
+    CallProjected { clause: std::mem::ManuallyDrop::new(clause).0, private_numeric: u32::from(private) }
 }
 
-unsafe extern "C" fn call_impossible<P>(slot: Slot, source: Borrowed) {
-    let ctx = unsafe { &mut *slot.cast::<CallProjection<'_, P>>() };
-    ctx.results.insert(unsafe { call_key(source) }, (Clause::impossible(), false));
+unsafe extern "C" fn call_numeric<P, N: FnMut(Option<&Clause>) -> bool, R>(slot: Slot, root: Borrowed) -> u32 {
+    let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
+    u32::from((projection.numeric)(unsafe { root.cast::<Clause>().as_ref() }))
 }
 
-unsafe extern "C" fn call_leaf<P: CallBindings>(slot: Slot, source: Borrowed, facts: Borrowed) {
-    let ctx = unsafe { &mut *slot.cast::<CallProjection<'_, P>>() };
-    let facts = unsafe { &*facts.cast::<Facts>() };
-    ctx.results.insert(unsafe { call_key(source) }, Clause::project_call_leaf(facts, ctx.bindings));
+unsafe extern "C" fn call_supplement<P: CallBindings, N, R: FnMut(&Clause) -> Option<Facts>>(
+    slot: Slot, root: Borrowed, output: Slot,
+) {
+    let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
+    let required = (projection.required)(unsafe { &*root.cast::<Clause>() });
+    Clause::supplement_call_bounds(unsafe { &mut *output.cast::<Clause>() }, projection.bindings, required);
 }
 
-unsafe extern "C" fn call_pair<P, const EITHER: bool>(slot: Slot, source: Borrowed, left: Borrowed, right: Borrowed) {
-    let ctx = unsafe { &mut *slot.cast::<CallProjection<'_, P>>() };
-    let (left, left_private) = &ctx.results[&unsafe { call_key(left) }];
-    let (right, right_private) = &ctx.results[&unsafe { call_key(right) }];
-    let mapped = if EITHER { Clause::either(left, right) } else { Clause::both(left, right) };
-    ctx.results.insert(unsafe { call_key(source) }, (mapped, *left_private || *right_private));
+unsafe extern "C" fn call_emit<P, N, R>(slot: Slot, clause: std::ptr::NonNull<super::StoredClause>) {
+    let projection = unsafe { &mut *slot.cast::<CallProjection<'_, P, N, R>>() };
+    projection.output.push(Clause(clause));
 }
 
 #[repr(C)]
 struct CallProjectionHost {
-    completed: unsafe extern "C" fn(Slot, Borrowed) -> u32,
-    impossible: unsafe extern "C" fn(Slot, Borrowed),
-    facts: unsafe extern "C" fn(Slot, Borrowed, Borrowed),
-    both: unsafe extern "C" fn(Slot, Borrowed, Borrowed, Borrowed),
-    either: unsafe extern "C" fn(Slot, Borrowed, Borrowed, Borrowed),
+    leaf: unsafe extern "C" fn(Slot, Borrowed) -> CallProjected,
+    numeric: unsafe extern "C" fn(Slot, Borrowed) -> u32,
+    supplement: unsafe extern "C" fn(Slot, Borrowed, Slot),
+    emit: unsafe extern "C" fn(Slot, std::ptr::NonNull<super::StoredClause>),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::project_call_graph"]
-    fn project_call_graph(stack: &mut TraversalStack, slot: Slot, host: CallProjectionHost);
+    fn project_call_graph(roots: Span, slot: Slot, shared: u32, host: CallProjectionHost);
 }
 
-pub(super) fn project_call<'a, P: CallBindings>(
-    roots: impl IntoIterator<Item = &'a Clause>, bindings: &'a P,
-) -> HashMap<usize, (Clause, bool)> {
-    let mut pending = ClausePostorder::new(roots);
-    let mut ctx = CallProjection {
-        bindings,
-        results: HashMap::new(),
+pub(super) fn project_call<P, N, R>(
+    roots: &[&Clause], bindings: &P, shared: bool, numeric: N, required: R,
+) -> Vec<Clause>
+where
+    P: CallBindings,
+    N: FnMut(Option<&Clause>) -> bool,
+    R: FnMut(&Clause) -> Option<Facts>,
+{
+    let mut projection = CallProjection {
+        bindings, numeric, required, output: Vec::with_capacity(roots.len()),
     };
-    unsafe {
-        project_call_graph(&mut pending.stack, ptr::from_mut(&mut ctx).cast(), CallProjectionHost {
-            completed: call_completed::<P>,
-            impossible: call_impossible::<P>,
-            facts: call_leaf::<P>,
-            both: call_pair::<P, false>,
-            either: call_pair::<P, true>,
-        })
+    let roots = Span { data: roots.as_ptr().cast(), count: roots.len() };
+    let host = CallProjectionHost {
+        leaf: call_leaf::<P, N, R>,
+        numeric: call_numeric::<P, N, R>, supplement: call_supplement::<P, N, R>, emit: call_emit::<P, N, R>,
     };
-    ctx.results
+    unsafe { project_call_graph(roots, ptr::from_mut(&mut projection).cast(), u32::from(shared), host) };
+    projection.output
 }
+
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::missing_call_bounds"]

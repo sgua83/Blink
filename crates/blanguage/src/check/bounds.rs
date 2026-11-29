@@ -2036,30 +2036,12 @@ impl Clause {
     fn at_calls(
         roots: &[&Self],
         bindings: &impl CallBindings,
-        numeric_context: impl FnOnce() -> bool,
-        mut required: impl FnMut(&Self) -> Option<Facts>,
+        mut numeric_context: impl FnMut() -> bool,
+        required: impl FnMut(&Self) -> Option<Facts>,
     ) -> Vec<Self> {
-        let mut clauses = condition_graph::project_call(roots.iter().copied(), bindings);
-        let private_numeric = roots.iter().any(|root| clauses[&root.key()].1);
-        // An impossible result has no consumer for supplementary bounds.
-        let mut outputs = roots.iter().copied()
-            .filter(|root| {
-                let (mapped, _) = &clauses[&root.key()];
-                !matches!(mapped.view(), ClauseNode::Impossible)
-            })
-            .peekable();
-        // The other case can trigger numeric projection without itself being projected.
-        if outputs.peek().is_some() && (private_numeric || numeric_context()) {
-            let mut roots: Vec<_> = outputs.collect();
-            // Consume the original numeric condition before private snapshots leave scope.
-            roots.sort_by_key(|root| root.key());
-            roots.dedup_by_key(|root| root.key());
-            for root in roots {
-                Self::supplement_call_bounds(&mut clauses.get_mut(&root.key()).unwrap().0, bindings, required(root));
-            }
-        }
-        roots.iter().map(|root| clauses[&root.key()].0.clone()).collect()
+        condition_graph::project_call(roots, bindings, true, |_| numeric_context(), required)
     }
+
 
     fn supplement_call_bounds(
         mapped: &mut Self,
@@ -2125,18 +2107,12 @@ impl Clause {
         bindings: &BTreeMap<ValueIdentity, Proof>,
     ) -> Vec<Self> {
         let roots = roots.into_iter().collect::<Vec<_>>();
-        let mut clauses = condition_graph::project_call(roots.iter().copied(), bindings);
-        let mut distinct = roots.clone();
-        distinct.sort_unstable_by_key(|root| root.key());
-        distinct.dedup_by_key(|root| root.key());
-        for root in distinct {
-            let (mapped, private) = clauses.get_mut(&root.key()).unwrap();
-            if !matches!(mapped.view(), ClauseNode::Impossible) && (*private || root.guard_needs_numeric(bindings)) {
-                Self::supplement_call_bounds(mapped, bindings, root.required());
-            }
-        }
-        roots.iter().map(|root| clauses[&root.key()].0.clone()).collect()
+        condition_graph::project_call(
+            &roots, bindings, false,
+            |root| root.is_some_and(|root| root.guard_needs_numeric(bindings)), Self::required,
+        )
     }
+
 
     fn call_facts(facts: impl IntoIterator<Item = Fact>, bindings: &impl CallBindings) -> Self {
         Self::fold_call_facts(facts.into_iter().filter_map(|fact| Proof::call_fact(fact, bindings)))
