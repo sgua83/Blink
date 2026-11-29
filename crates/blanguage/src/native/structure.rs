@@ -1,5 +1,6 @@
 //! Synchronous access to the original x64 emitter and its scalar or packet blocks.
 use super::*;
+use super::external::NativeReference;
 use std::ffi::c_void;
 use crate::ir::dataflow::{self, Span, View};
 
@@ -54,7 +55,7 @@ pub(super) fn control_host(
 #[repr(u32)]
 #[allow(dead_code)]
 pub(super) enum ScalarLeaf {
-    Call, Print, Texture, Publish, Collective, TileLength, TileLane, FunctionAddress,
+    Call, Texture, Publish, Collective, TileLength, TileLane,
 }
 
 #[repr(u32)]
@@ -87,11 +88,8 @@ pub(super) struct ScalarHost {
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
     literal: unsafe extern "C" fn(Slot, usize, Bits, u32),
-    math_symbol: unsafe extern "C" fn(Slot, usize, ScalarMathReference),
+    reference: unsafe extern "C" fn(Slot, NativeReference),
 }
-
-#[repr(C)]
-struct ScalarMathReference { field: u64, length: u32, name: [u8; 6] }
 
 pub(super) unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
     unsafe { emitter(slot) }.reserve_native_code(count)
@@ -105,12 +103,8 @@ unsafe extern "C" fn scalar_literal(slot: Slot, at: usize, bits: Bits, wide: u32
     unsafe { emitter(slot) }.record_literal_at(at, (bits, wide != 0));
 }
 
-unsafe extern "C" fn scalar_math_symbol(slot: Slot, start: usize, reference: ScalarMathReference) {
-    let symbol = unsafe { std::str::from_utf8_unchecked(&reference.name[..reference.length as usize]) };
-    let target = NativeSymbol::External(crate::ast::ExternalName {
-        library: "ucrtbase.dll".into(), symbol: symbol.into(),
-    });
-    unsafe { emitter(slot) }.record_symbol_target(start + reference.field as usize, target, true);
+unsafe extern "C" fn scalar_reference(slot: Slot, reference: NativeReference) {
+    unsafe { emitter(slot) }.record_reference(reference);
 }
 
 unsafe extern "C" fn scalar_child(context: Slot, slot: Slot, code: Span, targets: ControlTargets) -> u32 {
@@ -135,20 +129,11 @@ pub(super) unsafe extern "C" fn emit_scalar(slot: Slot, leaf: ScalarLeaf, value:
     let e = unsafe { emitter(slot) };
     match leaf {
         ScalarLeaf::Call => e.native_call(unsafe { value.left_as() }),
-        ScalarLeaf::Print => e.print_call(value.a, value.b),
         ScalarLeaf::Texture => e.texture_access(value),
         ScalarLeaf::Publish => e.publish_values(value),
         ScalarLeaf::Collective => e.tile_collective(value),
         ScalarLeaf::TileLength => e.tile_length(value.a),
         ScalarLeaf::TileLane => e.tile_lane(value.a),
-        ScalarLeaf::FunctionAddress => {
-            match unsafe { value.left_as() } {
-                CallTarget::Defined(name) => e.emit_symbol_target(NativeSymbol::Function(name.clone()), false),
-                CallTarget::External(name) => e.emit_symbol_target(NativeSymbol::External(name.clone()), false),
-                CallTarget::Indirect(reg) => e.load(*reg),
-            }
-            e.store(value.a);
-        }
     }
 }
 
@@ -164,7 +149,7 @@ impl ScalarHost {
             reserve: reserve_scalar,
             commit: commit_scalar,
             literal: scalar_literal,
-            math_symbol: scalar_math_symbol,
+            reference: scalar_reference,
         }
     }
 }

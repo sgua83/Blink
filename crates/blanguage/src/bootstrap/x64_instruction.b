@@ -435,19 +435,62 @@ u32 emit_control(address context, address emitter, ControlInstruction instructio
 void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
     requires nonzero(host.addresses.values.scalar) requires nonzero(host.reserve)
-    requires nonzero(host.commit) requires nonzero(host.literal) requires nonzero(host.math_symbol) {
+    requires nonzero(host.commit) requires nonzero(host.literal) requires nonzero(host.reference) {
     NativeCodeBuffer buffer = host.reserve(emitter, 128u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
     ScalarValueEncoding encoded = emit_scalar_value(value, host.addresses.values, output);
     host.commit(emitter, buffer.end + encoded.length);
     if (encoded.math.length != 0) {
-        host.math_symbol(emitter, buffer.end, encoded.math);
+        Span name = Span(address_of(encoded.math.name[0]), usize(encoded.math.length), 1u64);
+        host.reference(emitter, NativeReference(name, Span(unsafe_address(0u64), 0u64, 0u64),
+            buffer.end + encoded.math.field, 0u64, NativeReferenceKind::Math, true));
     }
     if (encoded.first.field != 0u64) {
         host.literal(emitter, buffer.end + encoded.first.field, encoded.first.bits, encoded.first.wide != 0);
     }
     if (encoded.second.field != 0u64) {
         host.literal(emitter, buffer.end + encoded.second.field, encoded.second.bits, encoded.second.wide != 0);
+    }
+}
+
+void emit_print_site(address emitter, View value, ScalarBodyHost host) on cpu
+    requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
+    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.reference) {
+    ScalarValueHost values = host.addresses.values;
+    NativeCodeBuffer buffer = host.reserve(emitter, 84u64);
+    SymbolEncoding code = print_call(values.location(values.context, value.a),
+        values.location(values.context, value.b), values.scalar(values.context, value.b),
+        values.scalar(values.context, value.a), unsafe_address(address_bits(buffer.image) + buffer.end));
+    host.commit(emitter, buffer.end + code.length);
+    Span empty = Span(unsafe_address(0u64), 0u64, 0u64);
+    host.reference(emitter, NativeReference(empty, empty, buffer.end + code.field, value.b, NativeReferenceKind::Print, true));
+}
+
+void emit_function_address(address emitter, View value, ScalarBodyHost host) on cpu
+    requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
+    requires nonzero(host.addresses.values.scalar)
+    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.reference) {
+    ScalarValueHost values = host.addresses.values;
+    View target = values.ir.inspect(value.left);
+    NativeReferenceKind kind = NativeReferenceKind(target.tag);
+    NativeCodeBuffer buffer = host.reserve(emitter, 48u64);
+    u64 start = address_bits(buffer.image) + buffer.end;
+    MoveLocation accumulator = move_gpr(u8(0));
+    SymbolEncoding code;
+    if (kind == NativeReferenceKind::Indirect) {
+        ScalarEncoding source = values.scalar(values.context, target.a);
+        MoveEncoding load = copy_scalar_move(accumulator, values.location(values.context, target.a),
+            source.width / 8, source.kind == ScalarKind::Signed, unsafe_address(start));
+        code = SymbolEncoding(load.length, 0u64);
+    } else {
+        code = symbol_target(false, unsafe_address(start));
+    }
+    ScalarEncoding result = values.scalar(values.context, value.a);
+    MoveEncoding store = copy_scalar_move(values.location(values.context, value.a), accumulator,
+        result.width / 8, result.kind == ScalarKind::Signed, unsafe_address(start + code.length));
+    host.commit(emitter, buffer.end + code.length + store.length);
+    if (kind != NativeReferenceKind::Indirect) {
+        host.reference(emitter, NativeReference(target.first, target.second, buffer.end + code.field, 0u64, kind, false));
     }
 }
 
@@ -465,7 +508,7 @@ extern "C" u32 emit_scalar_body(address context, address emitter, Span code, Con
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
     requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.literal) requires nonzero(host.math_symbol)
+    requires nonzero(host.literal) requires nonzero(host.reference)
     requires nonzero(host.mark) requires nonzero(host.publish) requires nonzero(host.emit)
     requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
     requires nonzero(host.control.commit) {
@@ -478,7 +521,7 @@ extern "C" u32 emit_scalar_body(address context, address emitter, Span code, Con
         if (kind == OP_INVOKE) {
             host.emit(emitter, ScalarLeaf::Call, value);
         } else if (kind == OP_PRINT) {
-            host.emit(emitter, ScalarLeaf::Print, value);
+            emit_print_site(emitter, value, host);
         } else if (kind == OP_TEXTURE_SAMPLE || kind == OP_CLEANUP) {
             return u32(ScalarBodyStatus::Unlowered);
         } else if (kind <= OP_TEXTURE_FETCH) {
@@ -513,7 +556,7 @@ extern "C" u32 emit_scalar_body(address context, address emitter, Span code, Con
             address output = unsafe_address(address_bits(buffer.image) + buffer.end);
             host.commit(emitter, buffer.end + emit_indexed_storage(value, host.addresses, host.local, output));
         } else if (kind == OP_FUNCTION_ADDRESS) {
-            host.emit(emitter, ScalarLeaf::FunctionAddress, value);
+            emit_function_address(emitter, value, host);
         } else if (kind == OP_CONSTANT || (kind >= OP_BUFFER_STRIDE && kind <= OP_STORE)) {
             NativeCodeBuffer buffer = host.reserve(emitter, 68u64);
             address output = unsafe_address(address_bits(buffer.image) + buffer.end);
@@ -1228,7 +1271,7 @@ extern "C" MoveEncoding copy_scalar_move(MoveLocation dst, MoveLocation src, u32
     return MoveEncoding(length, literal);
 }
 
-extern "C" SymbolEncoding print_call(MoveLocation dst, MoveLocation src, ScalarEncoding value,
+SymbolEncoding print_call(MoveLocation dst, MoveLocation src, ScalarEncoding value,
     ScalarEncoding result, address output) on cpu {
     u64 start = address_bits(output);
     MoveEncoding argument = copy_scalar_move(move_gpr(u8(1)), src, value.width / 8,
@@ -6145,7 +6188,7 @@ extern "C" CustomRangeProduct emit_custom_range(address emitter, CustomRangeInpu
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
     requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.literal) requires nonzero(scalar.math_symbol)
+    requires nonzero(scalar.literal) requires nonzero(scalar.reference)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish) requires nonzero(scalar.emit)
     requires nonzero(scalar.control.emit) requires nonzero(scalar.control.load) requires nonzero(scalar.control.buffer)
     requires nonzero(scalar.control.commit) {

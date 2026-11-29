@@ -3,7 +3,6 @@ use super::operands::{IndexedAddressHost, MoveLocation, ScalarLocations, value_l
 use crate::ir::dataflow::{Node, Span};
 use super::*;
 use crate::builtin_types::ScalarEncoding;
-use allocation::Location;
 use std::ffi::c_void;
 #[repr(C)]
 pub(super) struct CallValueLoan {
@@ -41,8 +40,19 @@ struct CallHost {
     commit: unsafe extern "C" fn(*mut c_void, usize),
 }
 
+#[repr(u32)]
+#[allow(dead_code)]
+enum NativeReferenceKind { External, Defined, Indirect, Print, Math }
+
 #[repr(C)]
-struct SymbolEncoding { length: u64, field: u64 }
+pub(super) struct NativeReference {
+    first: Span,
+    second: Span,
+    offset: usize,
+    source: Reg,
+    kind: NativeReferenceKind,
+    invoke: u32,
+}
 
 #[repr(C)]
 pub(super) struct AbiValueComponent {
@@ -55,13 +65,8 @@ pub(super) struct AbiValueComponent {
 pub(super) type AbiComponent = unsafe extern "C" fn(*const c_void, u64) -> AbiValueComponent;
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.x64_instruction::print_call"]
-    fn emit_print_call(dst: MoveLocation, src: MoveLocation, value: ScalarEncoding,
-        result: ScalarEncoding, output: *mut u8) -> SymbolEncoding;
-    #[link_name = "bootstrap.x64_instruction::symbol_target"]
-    fn encode_symbol_target(invoke: u32, output: *mut u8) -> SymbolEncoding;
     #[link_name = "bootstrap.call_layout::emit_call"]
-    fn emit_call(context: *mut c_void, input: CallInput, host: CallHost) -> usize;
+    fn emit_call(context: *mut c_void, input: CallInput, host: CallHost) -> NativeReference;
 }
 
 pub(super) unsafe extern "C" fn abi_component(context: *const c_void, index: u64) -> AbiValueComponent {
@@ -85,33 +90,31 @@ unsafe extern "C" fn commit_call(context: *mut c_void, end: usize) {
     unsafe { (*context.cast::<Vec<u8>>()).set_len(end) };
 }
 
+fn native_name(name: Span) -> String {
+    // B passes spans borrowed from the original typed IR strings.
+    unsafe { std::str::from_utf8_unchecked(name.as_slice::<u8>()) }.to_owned()
+}
+
 impl Emitter<'_> {
-    pub(super) fn print_call(&mut self, dst: Reg, value: Reg) {
-        let scalar = self.registers[value];
-        let target = self.location(dst).into();
-        let source = self.location(value).into();
-        let start = self.code.len();
-        self.code.reserve(84);
-        let field = unsafe {
-            let emission = emit_print_call(target, source, scalar.into(),
-                self.registers[dst].into(), self.code.as_mut_ptr().add(start));
-            self.code.set_len(start + emission.length as usize);
-            emission.field as usize
+    pub(super) fn record_reference(&mut self, reference: NativeReference) {
+        let target = match reference.kind {
+            NativeReferenceKind::External => NativeSymbol::External(crate::ast::ExternalName {
+                library: native_name(reference.first), symbol: native_name(reference.second),
+            }),
+            NativeReferenceKind::Defined => NativeSymbol::Function(native_name(reference.first)),
+            NativeReferenceKind::Print => NativeSymbol::Print(self.registers[reference.source]),
+            NativeReferenceKind::Math => NativeSymbol::External(crate::ast::ExternalName {
+                library: "ucrtbase.dll".into(), symbol: native_name(reference.first),
+            }),
+            NativeReferenceKind::Indirect => {
+                self.calls.push(None);
+                return;
+            }
         };
-        self.record_symbol_target(start + field, NativeSymbol::Print(scalar), true);
+        self.record_symbol_target(reference.offset, target, reference.invoke != 0);
     }
 
-    pub(super) fn emit_symbol_target(&mut self, target: NativeSymbol, invoke: bool) {
-        self.code.reserve(12);
-        let start = self.code.len();
-        let encoding = unsafe {
-            let encoding = encode_symbol_target(u32::from(invoke), self.code.as_mut_ptr().add(start));
-            self.code.set_len(start + encoding.length as usize);
-            encoding
-        };
-        self.record_symbol_target(start + encoding.field as usize, target, invoke);
-    }
-    pub(super) fn record_symbol_target(&mut self, offset: usize, target: NativeSymbol, invoke: bool) {
+    fn record_symbol_target(&mut self, offset: usize, target: NativeSymbol, invoke: bool) {
         self.relocations.push(Relocation { offset, target });
         if invoke {
             self.calls.push(Some(offset));
@@ -132,11 +135,7 @@ impl Emitter<'_> {
             allocation: &self.allocation,
             registers: std::ptr::from_ref(&self.registers).cast(),
         };
-        let field = unsafe { emit_call(std::ptr::from_mut(&mut self.code).cast(), input, host) };
-        match &call.target {
-            CallTarget::External(name) => self.record_symbol_target(field, NativeSymbol::External(name.clone()), true),
-            CallTarget::Defined(name) => self.record_symbol_target(field, NativeSymbol::Function(name.clone()), true),
-            CallTarget::Indirect(_) => self.calls.push(None),
-        }
+        let reference = unsafe { emit_call(std::ptr::from_mut(&mut self.code).cast(), input, host) };
+        self.record_reference(reference);
     }
 }

@@ -203,7 +203,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
                 view.second = Span::slice(name.symbol.as_bytes());
                 view
             }
-            CallTarget::Defined(_) => View::tag(1),
+            CallTarget::Defined(name) => {
+                let mut view = View::tag(1);
+                view.first = Span::slice(name.as_bytes());
+                view
+            },
             CallTarget::Indirect(reg) => { let mut view = View::tag(2); view.a = *reg; view }
         },
         Kind::Argument => match unsafe { &*node.data.cast::<CallArgument>() } {

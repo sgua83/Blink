@@ -60,12 +60,15 @@ extern "C" NativeObjectAssembly assemble_native_object(address context, usize fu
 enum NativeTargetKind:u32 { Print=0; External=1; Function=2; };
 enum NativeTargetBinding:u32 { Missing=0; Local=1; Import=2; };
 struct NativeObjectPlace { usize section; NativeTargetBinding binding; };
-struct NativeObjectImage { usize section; usize fields; };
+struct NativeObjectImage { usize section; usize fields; usize frame; usize calls; };
+struct NativeObjectCall { usize offset; bool direct; };
 struct NativeObjectField { usize offset; address target; BindingKey key; NativeTargetKind kind; };
 struct NativeTargetStorage { address nodes; usize capacity; };
 struct NativeObjectFixupHost {
     cfn<NativeObjectImage,address,usize> image;
     cfn<NativeObjectField,address,usize,usize> field;
+    cfn<NativeObjectCall,address,usize,usize> call_site;
+    cfn<void,address,usize,usize,bool> record_call;
     cfn<NativeTargetStorage,address,usize> reserve;
     cfn<usize,address,address,BindingKey> print;
     cfn<usize,address,address,BindingKey> external;
@@ -75,5 +78,6 @@ struct NativeObjectFixupHost {
 };
 extern "C" address bind_native_object_fixups(address context, usize images, NativeObjectFixupHost host) on cpu
     requires nonzero(host.image) requires nonzero(host.field) requires nonzero(host.reserve)
+    requires nonzero(host.call_site) requires nonzero(host.record_call)
     requires nonzero(host.print) requires nonzero(host.external) requires nonzero(host.function)
     requires nonzero(host.section) requires nonzero(host.symbol);

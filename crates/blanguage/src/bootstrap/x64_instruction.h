@@ -106,8 +106,17 @@ void patch_control_branches(address image, u64 target, u64 pending) on cpu;
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
 enum ScalarLeaf:u32 {
-    Call=0; Print=1; Texture=2; Publish=3; Collective=4;
-    TileLength=5; TileLane=6; FunctionAddress=7;
+    Call=0; Texture=1; Publish=2; Collective=3; TileLength=4; TileLane=5;
+};
+// The target identities are the original IR target-view tags.
+enum NativeReferenceKind:u32 { External=0; Defined=1; Indirect=2; Print=3; Math=4; };
+struct NativeReference {
+    Span first;
+    Span second;
+    u64 offset;
+    usize source;
+    NativeReferenceKind kind;
+    bool invoke;
 };
 struct ScalarCursor { u64 start; u64 ranges; };
 enum ScalarBodyStatus:u32 { Done=0; Unlowered=1; Subgroup=2; RayQuery=3; };
@@ -271,9 +280,6 @@ struct MoveEncoding {
 // The caller owns 24 output bytes. A nonzero literal_field is the offset
 // of a disp32 to the caller's original f32 literal, including its exact bits.
 extern "C" MoveEncoding copy_scalar_move(MoveLocation dst, MoveLocation src, u32 size, bool signed, address output) on cpu;
-// The 84-byte output holds the original argument moves, ABS64 call and return move.
-extern "C" SymbolEncoding print_call(MoveLocation dst, MoveLocation src, ScalarEncoding value,
-    ScalarEncoding result, address output) on cpu;
 extern "C" u64 read_scalar_move(MoveLocation dst, MoveLocation memory, u32 size, bool signed, bool boolean, address output) on cpu;
 extern "C" u64 write_scalar_move(MoveLocation memory, MoveLocation src, u32 size, address output) on cpu;
 
@@ -776,13 +782,13 @@ struct ScalarBodyHost {
     cfn<NativeCodeBuffer,address,u64> reserve;
     cfn<void,address,u64> commit;
     cfn<void,address,u64,u64,bool> literal;
-    cfn<void,address,u64,ScalarMathReference> math_symbol;
+    cfn<void,address,NativeReference> reference;
 };
 extern "C" u32 emit_scalar_body(address context, address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
     requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.literal) requires nonzero(host.math_symbol)
+    requires nonzero(host.literal) requires nonzero(host.reference)
     requires nonzero(host.mark) requires nonzero(host.publish) requires nonzero(host.emit)
     requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
     requires nonzero(host.control.commit);
@@ -815,7 +821,7 @@ extern "C" CustomRangeProduct emit_custom_range(address emitter, CustomRangeInpu
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
     requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.literal) requires nonzero(scalar.math_symbol)
+    requires nonzero(scalar.literal) requires nonzero(scalar.reference)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish) requires nonzero(scalar.emit)
     requires nonzero(scalar.control.emit) requires nonzero(scalar.control.load) requires nonzero(scalar.control.buffer)
     requires nonzero(scalar.control.commit);

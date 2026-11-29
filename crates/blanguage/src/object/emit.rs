@@ -179,18 +179,6 @@ pub(crate) fn module(
 ) -> Result<EmittedFunctions> {
     functions(None, defined, factory_entry_count, imports, prefix)
 }
-fn native_calls(calls: Vec<Option<usize>>, relocations: &[crate::native::Relocation]) -> Vec<Call> {
-    // The emitter appends both sequences in machine-field order.
-    let mut relocations = relocations.iter().enumerate();
-    calls.into_iter().map(|call| match call {
-        Some(offset) => {
-            let (relocation, _) = relocations.find(|(_, entry)| entry.offset == offset).unwrap();
-            Call::Reference { relocation, tail: false }
-        }
-        None => Call::Indirect,
-    }).collect()
-}
-
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct NativeTargetName { bytes: *const u8, length: usize }
@@ -213,8 +201,18 @@ struct NativeTargetKey { first: NativeTargetName, second: NativeTargetName }
 #[repr(u32)]
 enum NativeTargetKind { Print, External, Function }
 
+struct NativeImageBindings {
+    section: usize,
+    frame: usize,
+    relocations: Vec<crate::native::Relocation>,
+    calls: Vec<Option<usize>>,
+}
+
 #[repr(C)]
-struct NativeObjectImage { section: usize, fields: usize }
+struct NativeObjectImage { section: usize, fields: usize, frame: usize, calls: usize }
+
+#[repr(C)]
+struct NativeObjectCall { offset: usize, direct: u32 }
 
 #[repr(C)]
 struct NativeObjectField {
@@ -239,6 +237,8 @@ type WriteNativeHelper = unsafe extern "C" fn(*mut c_void, *const c_void, Native
 struct NativeObjectFixupHost {
     image: unsafe extern "C" fn(*const c_void, usize) -> NativeObjectImage,
     field: unsafe extern "C" fn(*const c_void, usize, usize) -> NativeObjectField,
+    call_site: unsafe extern "C" fn(*const c_void, usize, usize) -> NativeObjectCall,
+    record_call: unsafe extern "C" fn(*mut c_void, usize, usize, u32),
     reserve: unsafe extern "C" fn(*mut c_void, usize) -> NativeTargetStorage,
     print: WriteNativeHelper,
     external: WriteNativeHelper,
@@ -248,7 +248,7 @@ struct NativeObjectFixupHost {
 }
 
 struct NativeObjectFixups<'a> {
-    images: &'a [(usize, Vec<crate::native::Relocation>)],
+    images: &'a [NativeImageBindings],
     definitions: &'a BTreeMap<String, (usize, u32)>,
     imports: &'a BTreeMap<String, Vec<u8>>,
     sections: &'a mut Vec<Section>,
@@ -259,13 +259,15 @@ struct NativeObjectFixups<'a> {
 
 unsafe extern "C" fn native_image(context: *const c_void, index: usize) -> NativeObjectImage {
     let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_>>() };
-    let (section, fields) = &fixups.images[index];
-    NativeObjectImage { section: *section, fields: fields.len() }
+    let image = &fixups.images[index];
+    NativeObjectImage {
+        section: image.section, fields: image.relocations.len(), frame: image.frame, calls: image.calls.len(),
+    }
 }
 
 unsafe extern "C" fn native_field(context: *const c_void, image: usize, index: usize) -> NativeObjectField {
     let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_>>() };
-    let field = &fixups.images[image].1[index];
+    let field = &fixups.images[image].relocations[index];
     let symbol = ptr::from_ref(&field.target).cast();
     let empty = NativeTargetName::EMPTY;
     let (kind, target, first, second) = match &field.target {
@@ -282,6 +284,20 @@ unsafe extern "C" fn native_field(context: *const c_void, image: usize, index: u
         ),
     };
     NativeObjectField { offset: field.offset, target, key: NativeTargetKey { first, second }, kind }
+}
+
+unsafe extern "C" fn native_call_site(context: *const c_void, image: usize, index: usize) -> NativeObjectCall {
+    let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_>>() };
+    match fixups.images[image].calls[index] {
+        Some(offset) => NativeObjectCall { offset, direct: 1 },
+        None => NativeObjectCall { offset: 0, direct: 0 },
+    }
+}
+
+unsafe extern "C" fn record_object_call(context: *mut c_void, frame: usize, relocation: usize, direct: u32) {
+    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_>>() };
+    let call = if direct != 0 { Call::Reference { relocation, tail: false } } else { Call::Indirect };
+    fixups.frames[frame].calls.push(call);
 }
 
 unsafe extern "C" fn reserve_native_targets(context: *mut c_void, count: usize) -> NativeTargetStorage {
@@ -368,6 +384,8 @@ unsafe extern "C" fn fixup_symbol(context: *mut c_void, section: usize, offset: 
 const FIXUP_HOST: NativeObjectFixupHost = NativeObjectFixupHost {
     image: native_image,
     field: native_field,
+    call_site: native_call_site,
+    record_call: record_object_call,
     reserve: reserve_native_targets,
     print: write_native_print,
     external: write_native_thunk,
@@ -384,7 +402,7 @@ unsafe extern "C" {
 fn bind_object_targets(
     sections: &mut Vec<Section>,
     frames: &mut Vec<Frame>,
-    images: &[(usize, Vec<crate::native::Relocation>)],
+    images: &[NativeImageBindings],
     definitions: &BTreeMap<String, (usize, u32)>,
     imports: &BTreeMap<String, Vec<u8>>,
     prefix: &str,
@@ -430,7 +448,7 @@ struct ObjectEmission {
     defined: std::vec::IntoIter<(String, NativeCode)>,
     sections: Vec<Section>,
     frames: Vec<Frame>,
-    images: Vec<(usize, Vec<crate::native::Relocation>)>,
+    images: Vec<NativeImageBindings>,
     symbols: BTreeMap<String, (usize, u32)>,
     factory_entries: Vec<Relocation>,
     main: Option<usize>,
@@ -439,7 +457,6 @@ struct ObjectEmission {
 
 impl ObjectEmission {
     fn emit_body(&mut self, name: String, code: NativeCode) -> NativeObjectBody {
-        let calls = native_calls(code.calls, &code.relocations);
         let end = match u32::try_from(code.function_end) {
             Ok(end) => end,
             Err(error) => {
@@ -452,8 +469,8 @@ impl ObjectEmission {
             tails, references: code.tail_references, sources: code.sources,
         });
         let section = function(&mut self.sections, &mut self.frames, name, code.stack_bytes,
-            calls, code.bytes, Some((end, code.unwind)), layout);
-        self.images.push((section, code.relocations));
+            Vec::with_capacity(code.calls.len()), code.bytes, Some((end, code.unwind)), layout);
+        self.images.push(NativeImageBindings { section, frame, relocations: code.relocations, calls: code.calls });
         NativeObjectBody { section, frame, stack_bytes: code.stack_bytes, ready: 1 }
     }
 }

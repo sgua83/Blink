@@ -37,8 +37,8 @@ struct CallHost {
     cfn<NativeCodeBuffer,address,u64> reserve;
     cfn<void,address,u64> commit;
 };
-// Returns the absolute position of the emitted symbolic target field.
-extern "C" u64 emit_call(address context, CallInput input, CallHost host) on cpu
+// The emitted call carries its original symbolic field or indirect identity.
+extern "C" NativeReference emit_call(address context, CallInput input, CallHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
     requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local)

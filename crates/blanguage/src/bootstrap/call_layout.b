@@ -4,7 +4,6 @@ import bootstrap.ir_dataflow;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
 
-const u32 TARGET_INDIRECT = 2;
 
 struct AbiType {
     u32 size;
@@ -109,7 +108,7 @@ u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect) {
     AbiType result = abi_type(call.right, ir);
     View target = ir.inspect(call.left);
     u64 first_slot = result_location(result, call.b != 0) == ResultLocation::Indirect ? 1u64 : 0u64;
-    return call_stack(call.first, result, first_slot, target.tag == TARGET_INDIRECT, true, ir).bytes;
+    return call_stack(call.first, result, first_slot, target.tag == u32(NativeReferenceKind::Indirect), true, ir).bytes;
 }
 
 Node call_argument(Span arguments, u64 index) on cpu {
@@ -128,7 +127,7 @@ u64 call_value_at(u64 cursor, u32 home, CallValueLoan value, AbiMemoryMode mode,
     return cursor + abi_value(home, count, mode, address_of(value), component, unsafe_address(cursor));
 }
 
-extern "C" u64 emit_call(address context, CallInput input, CallHost host) on cpu
+extern "C" NativeReference emit_call(address context, CallInput input, CallHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
     requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local)
@@ -141,7 +140,7 @@ extern "C" u64 emit_call(address context, CallInput input, CallHost host) on cpu
     bool fallible = call.b != 0;
     ResultLocation location = result_location(result, fallible);
     bool hidden = location == ResultLocation::Indirect;
-    bool indirect_target = target.tag == TARGET_INDIRECT;
+    bool indirect_target = target.tag == u32(NativeReferenceKind::Indirect);
     u64 first_slot = hidden ? 1u64 : 0u64;
     CallStack frame = CallStack(32u64, 0u64, 32u64);
     if (indirect_target || first_slot + count > 4u64) {
@@ -240,7 +239,7 @@ extern "C" u64 emit_call(address context, CallInput input, CallHost host) on cpu
     }
     if (fallible) { patch_relative(unsafe_address(failed), failed - start, cursor - start); }
     host.commit(context, terminal.end + cursor - start);
-    return relocation;
+    return NativeReference(target.first, target.second, relocation, 0u64, NativeReferenceKind(target.tag), true);
 }
 
 struct HomeParameter { u64 index; u64 values; AbiMemoryMode mode; };

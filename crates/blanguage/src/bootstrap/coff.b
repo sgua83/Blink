@@ -443,8 +443,21 @@ void emit_native_helpers(BindingForest forest, u64 root, address context,
     }
 }
 
+NativeObjectCall next_direct_call(address context, usize source, NativeObjectImage image,
+    inout usize call, NativeObjectFixupHost host) on cpu
+    requires nonzero(host.call_site) requires nonzero(host.record_call) {
+    while (call < image.calls) {
+        NativeObjectCall site = host.call_site(context, source, call);
+        call += 1u64;
+        if (site.direct) { return site; }
+        host.record_call(context, image.frame, 0u64, false);
+    }
+    return NativeObjectCall(0u64, false);
+}
+
 extern "C" address bind_native_object_fixups(address context, usize images, NativeObjectFixupHost host) on cpu
     requires nonzero(host.image) requires nonzero(host.field) requires nonzero(host.reserve)
+    requires nonzero(host.call_site) requires nonzero(host.record_call)
     requires nonzero(host.print) requires nonzero(host.external) requires nonzero(host.function)
     requires nonzero(host.section) requires nonzero(host.symbol) {
     BindingForest forest = BindingForest(unsafe_address(0u64), 0u64, 0u64, 0u64);
@@ -482,9 +495,15 @@ extern "C" address bind_native_object_fixups(address context, usize images, Nati
     source = 0u64;
     while (source < images) {
         NativeObjectImage image = host.image(context, source);
+        usize call = 0u64;
+        NativeObjectCall site = next_direct_call(context, source, image, call, host);
         usize index = 0u64;
         while (index < image.fields) {
             NativeObjectField field = host.field(context, source, index);
+            if (site.direct && site.offset == field.offset) {
+                host.record_call(context, image.frame, index, true);
+                site = next_direct_call(context, source, image, call, host);
+            }
             if (field.kind == NativeTargetKind::Function) {
                 NativeObjectPlace place = host.function(context, field.target);
                 if (place.binding == NativeTargetBinding::Local) {
