@@ -36,8 +36,8 @@ mod segmented_reduce;
 mod sort;
 #[path="structure.rs"]
 mod structure;
-use structure::ScalarLeaf;
-use crate::ir::dataflow::{self, Node, Span, View};
+use structure::{ScalarBodyStatus, ScalarHost};
+use crate::ir::dataflow::{self, Node, Span};
 #[path="texture.rs"]
 mod texture;
 pub(crate) use application::{
@@ -143,7 +143,7 @@ unsafe extern "C" {
     fn finish_tail(end: usize, probe: usize, uses: *mut LiteralUse, use_count: usize,
         context: *mut std::ffi::c_void, host: TailHost) -> CodeTail;
     #[link_name = "bootstrap.x64_instruction::emit_map_range"]
-    fn emit_map_range(input: MapRangeInput, host: MapRangeHost) -> u32;
+    fn emit_map_range(input: MapRangeInput, host: MapRangeHost) -> RangeBodyProduct;
 
 }
 
@@ -324,19 +324,13 @@ impl Emitter<'_> {
 struct MapRangeInput {
     code: Span,
     inputs: Span,
-    placed: Span,
-    private_slots: Span,
     packet: *const std::ffi::c_void,
     phase_count: usize,
     binding: usize,
     word: u32,
     selected: u32,
     frame: u32,
-    slots: u32,
-    buffer_bytes: u32,
-    stride_field: u32,
     tile_scope: u32,
-    workgroup: u32,
     saved: usize,
 }
 
@@ -379,37 +373,41 @@ struct TilePrivatePlace {
 type MapRangeSlot = *mut std::ffi::c_void;
 
 #[repr(C)]
+struct RangeBodyProduct {
+    stack_bytes: u32,
+    status: ScalarBodyStatus,
+}
+
+#[repr(C)]
 struct MapRangeHost {
-    context: MapRangeSlot,
+    emitter: MapRangeSlot,
+    plan: *const std::ffi::c_void,
     frame: RangeFrameHost,
-    reserve: unsafe extern "C" fn(MapRangeSlot, usize) -> NativeCodeBuffer,
-    commit: unsafe extern "C" fn(MapRangeSlot, usize),
-    packet: unsafe extern "C" fn(MapRangeSlot, *const std::ffi::c_void, structure::ControlTargets),
-    scalar: unsafe extern "C" fn(MapRangeSlot, Span, structure::ControlTargets) -> u32,
+    scalar: ScalarHost,
+    packet: unsafe extern "C" fn(MapRangeSlot, *const std::ffi::c_void, u32, structure::ControlTargets),
     observe_input: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, u32, u32),
-    ir: dataflow::Host,
-    phase: unsafe extern "C" fn(MapRangeSlot, usize) -> TilePhaseView,
-    private_place: unsafe extern "C" fn(MapRangeSlot, PrivateSlot) -> TilePrivatePlace,
+    phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhaseView,
+    private_place: unsafe extern "C" fn(MapRangeSlot, *const std::ffi::c_void, PrivateSlot) -> TilePrivatePlace,
     observe_private: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, PrivateSlot, u32, *const Scalar),
-    tile_step: unsafe extern "C" fn(MapRangeSlot, *const Inst, ScalarLeaf, View),
     observe: unsafe extern "C" fn(MapRangeSlot, MapRangeObservation),
 }
 
-struct MapRange<'a, 'b> {
-    emitter: &'a mut Emitter<'b>,
+struct MapPlan<'a, 'b> {
     stage: &'b Stage,
     phases: &'a [TilePhase<'b>],
-    result: Result<(), &'static str>,
 }
 
-unsafe extern "C" fn map_range_frame(slot: MapRangeSlot, code_bytes: usize, operations: usize) -> FrameOutput {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    range.emitter.reserve_frame(code_bytes, operations)
+const RANGE_FRAME_HOST: RangeFrameHost = RangeFrameHost {
+    reserve: reserve_range_frame,
+    publish: publish_range_frame,
+};
+
+unsafe extern "C" fn reserve_range_frame(slot: MapRangeSlot, code_bytes: usize, operations: usize) -> FrameOutput {
+    unsafe { &mut *slot.cast::<Emitter<'_>>() }.reserve_frame(code_bytes, operations)
 }
 
-unsafe extern "C" fn map_range_publish_frame(slot: MapRangeSlot, entry: FrameEntry) {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    unsafe { range.emitter.publish_frame(entry) };
+unsafe extern "C" fn publish_range_frame(slot: MapRangeSlot, entry: FrameEntry) {
+    unsafe { (&mut *slot.cast::<Emitter<'_>>()).publish_frame(entry) };
 }
 
 impl Emitter<'_> {
@@ -422,41 +420,27 @@ impl Emitter<'_> {
     }
 }
 
-unsafe extern "C" fn map_range_reserve(slot: MapRangeSlot, count: usize) -> NativeCodeBuffer {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    range.emitter.reserve_native_code(count)
-}
-
-unsafe extern "C" fn map_range_commit(slot: MapRangeSlot, end: usize) {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    unsafe { range.emitter.commit_native_code(end) };
-}
-
-unsafe extern "C" fn map_range_packet(slot: MapRangeSlot, packet: *const std::ffi::c_void, targets: structure::ControlTargets) {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
+unsafe extern "C" fn map_range_packet(
+    slot: MapRangeSlot, packet: *const std::ffi::c_void, selected: u32, targets: structure::ControlTargets,
+) {
+    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
     let (plan, allocation) = unsafe { &*packet.cast::<(packet::Plan<'_>, PacketAllocation)>() };
-    range.emitter.emit_packet_plan(plan, allocation, u32::from(range.stage.selection.is_some()), targets);
-}
-
-unsafe extern "C" fn map_range_scalar(slot: MapRangeSlot, code: Span, targets: structure::ControlTargets) -> u32 {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    range.result = range.emitter.block(unsafe { code.as_slice() }, targets);
-    u32::from(range.result.is_ok())
+    e.emit_packet_plan(plan, allocation, selected, targets);
 }
 
 unsafe extern "C" fn map_range_observe_input(
     slot: MapRangeSlot, start: usize, end: usize, binding: usize,
     source_offset: u32, storage_offset: u32, unit_bytes: u32,
 ) {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    range.emitter.parallel_abi_range(start..end, super::ParallelRangePart::TileInputCopy {
+    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
+    e.parallel_abi_range(start..end, super::ParallelRangePart::TileInputCopy {
         binding, source_offset, storage_offset, unit_bytes,
     });
 }
 
-unsafe extern "C" fn map_range_phase(slot: MapRangeSlot, index: usize) -> TilePhaseView {
-    let range = unsafe { &*slot.cast::<MapRange<'_, '_>>() };
-    let phase = &range.phases[index];
+unsafe extern "C" fn map_range_phase(plan: *const std::ffi::c_void, index: usize) -> TilePhaseView {
+    let plan = unsafe { &*plan.cast::<MapPlan<'_, '_>>() };
+    let phase = &plan.phases[index];
     TilePhaseView {
         code: Span::slice(phase.code),
         step: phase.step.map_or(Node::EMPTY, Node::instruction),
@@ -465,11 +449,14 @@ unsafe extern "C" fn map_range_phase(slot: MapRangeSlot, index: usize) -> TilePh
     }
 }
 
-unsafe extern "C" fn map_range_private_place(slot: MapRangeSlot, value: PrivateSlot) -> TilePrivatePlace {
-    let range = unsafe { &*slot.cast::<MapRange<'_, '_>>() };
-    let scalar = value.scalar(range.emitter.registers, &range.stage.locals);
+unsafe extern "C" fn map_range_private_place(
+    slot: MapRangeSlot, plan: *const std::ffi::c_void, value: PrivateSlot,
+) -> TilePrivatePlace {
+    let e = unsafe { &*slot.cast::<Emitter<'_>>() };
+    let plan = unsafe { &*plan.cast::<MapPlan<'_, '_>>() };
+    let scalar = value.scalar(e.registers, &plan.stage.locals);
     TilePrivatePlace {
-        location: range.emitter.allocation.location(value).into(),
+        location: e.allocation.location(value).into(),
         scalar: (*scalar).into(),
         scalar_origin: scalar,
     }
@@ -479,30 +466,20 @@ unsafe extern "C" fn map_range_observe_private(
     slot: MapRangeSlot, start: usize, end: usize, phase: usize, restore: u32, value: PrivateSlot,
     storage_offset: u32, scalar: *const Scalar,
 ) {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
+    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
     let (local, index) = match value {
         PrivateSlot::Register(index) => (false, index),
         PrivateSlot::Local(index) => (true, index),
     };
-    range.emitter.parallel_abi_range(start..end, super::ParallelRangePart::TilePrivate {
+    e.parallel_abi_range(start..end, super::ParallelRangePart::TilePrivate {
         phase, restore: restore != 0, local, slot: index,
         storage_offset, scalar: unsafe { *scalar },
     });
 }
 
-unsafe extern "C" fn map_range_tile_step(slot: MapRangeSlot, inst: *const Inst, leaf: ScalarLeaf, value: View) {
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
-    let emitter = &mut *range.emitter;
-    let start = emitter.code.len();
-    let first = emitter.operation_ranges.len();
-    // The current phase lends its original step to the same leaf emitter as scalar code.
-    unsafe { structure::emit_scalar(std::ptr::from_mut(emitter).cast(), leaf, value) };
-    emitter.operation_range(unsafe { &*inst }, start, first);
-}
-
 unsafe extern "C" fn map_range_observe(slot: MapRangeSlot, event: MapRangeObservation) {
     use super::ParallelRangePart as Part;
-    let range = unsafe { &mut *slot.cast::<MapRange<'_, '_>>() };
+    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
     let part = match event.part {
         MapRangePart::Enter => Part::Enter { frame_bytes: event.value },
         MapRangePart::Exit => Part::Exit { frame_bytes: event.value },
@@ -521,7 +498,7 @@ unsafe extern "C" fn map_range_observe(slot: MapRangeSlot, event: MapRangeObserv
         MapRangePart::TileInputBoundary => Part::TileInputBoundary { width: event.value },
         MapRangePart::TilePrivatePointer => Part::TilePrivatePointer { phase: event.index, restore: event.value != 0 },
     };
-    range.emitter.parallel_abi_range(event.start..event.end, part);
+    e.parallel_abi_range(event.start..event.end, part);
 }
 
 
@@ -583,32 +560,27 @@ fn emit_map(
     let input = MapRangeInput {
         code: Span::slice(&code),
         inputs: Span::slice(inputs),
-        placed: e.frame.shared_words(),
-        private_slots: e.frame.private_slots(),
         phase_count: phases.len(),
         packet: packet.as_ref().map_or(std::ptr::null(), |packet| std::ptr::from_ref(packet).cast()),
-        binding, word, selected, frame, slots: e.frame.end as u32,
-        buffer_bytes: BUFFER_BYTES, stride_field: BUFFER_STRIDE,
-        tile_scope: u32::from(tile_scope), workgroup, saved: e.frame.saved_count,
+        binding, word, selected, frame,
+        tile_scope: u32::from(tile_scope), saved: e.frame.saved_count,
     };
-    let mut range = MapRange {
-        emitter: &mut e,
-        stage,
-        phases: &phases,
-        result: Ok(()),
-    };
-    let stack_bytes = unsafe {
+    let plan = MapPlan { stage, phases: &phases };
+    let emitter = std::ptr::from_mut(&mut e).cast();
+    let emitted = unsafe {
         emit_map_range(input, MapRangeHost {
-            context: std::ptr::from_mut(&mut range).cast(),
-            frame: RangeFrameHost { reserve: map_range_frame, publish: map_range_publish_frame },
-            reserve: map_range_reserve, commit: map_range_commit,
-            packet: map_range_packet, scalar: map_range_scalar,
+            emitter,
+            plan: std::ptr::from_ref(&plan).cast(),
+            frame: RANGE_FRAME_HOST,
+            scalar: ScalarHost::new(emitter),
+            packet: map_range_packet,
             observe_input: map_range_observe_input,
-            ir: dataflow::HOST, phase: map_range_phase,
-            private_place: map_range_private_place, observe_private: map_range_observe_private,
-            tile_step: map_range_tile_step, observe: map_range_observe,
+            phase: map_range_phase,
+            private_place: map_range_private_place,
+            observe_private: map_range_observe_private,
+            observe: map_range_observe,
         })
     };
-    range.result?;
-    Ok(e.finish(stack_bytes))
+    emitted.status.result()?;
+    Ok(e.finish(emitted.stack_bytes))
 }

@@ -290,9 +290,6 @@ impl Emitter<'_> {
             self.code.set_len(start + length as usize);
         }
     }
-    pub(super) fn copy(&mut self, dst: Location, src: Location) {
-        self.copy_move(dst, src, 4, false);
-    }
     pub(super) fn copy_scalar(&mut self, dst: Location, src: Location, scalar: Scalar) {
         self.copy_move(dst, src, scalar.size(), scalar.is_signed());
     }
@@ -311,9 +308,6 @@ impl Emitter<'_> {
     }
     pub(super) fn load(&mut self, r: Reg) {
         self.copy_scalar(Location::Gpr(0), self.location(r), self.registers[r]);
-    }
-    pub(super) fn store(&mut self, r: Reg) {
-        self.copy_scalar(self.location(r), Location::Gpr(0), self.registers[r]);
     }
     pub(super) fn literal_width(&mut self, dst: Location, bits: Bits, wide: bool) {
         self.copy_move(dst, Location::Immediate(bits), if wide { 8 } else { 4 }, false);

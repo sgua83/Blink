@@ -1,10 +1,8 @@
 //! 每个原生范围拥有完整逻辑 tile；发布后按阶段执行所有 lane，私有值随 lane 保存。
 use super::*;
 use crate::native::{ParallelRangePart, TileCollectivePart};
-use super::allocation::Location;
 use std::ffi::c_void;
 use crate::builtin_types::ScalarEncoding;
-use crate::ir::dataflow::{HOST, Host, View};
 
 #[repr(C)]
 struct TileCollectiveLayout {
@@ -53,83 +51,24 @@ struct TilePublishField {
 type TileSlot = *mut c_void;
 
 #[repr(C)]
-struct TilePublishHost {
-    reserve: unsafe extern "C" fn(TileSlot, usize) -> NativeCodeBuffer,
-    commit: unsafe extern "C" fn(TileSlot, usize),
-    scalar: unsafe extern "C" fn(*const c_void, Reg) -> ScalarEncoding,
-    location: unsafe extern "C" fn(*const c_void, Reg) -> operands::MoveLocation,
-    placed: Span,
+#[derive(Clone, Copy)]
+pub(super) struct BodyHost {
     reads: Span,
-    observe: unsafe extern "C" fn(TileSlot, usize, usize, usize, TilePublishCode, TilePublishField),
-}
-
-#[repr(C)]
-struct TileCollectiveHost {
-    ir: Host,
-    slots: operands::TileSlots,
     private_slots: Span,
-    reserve: unsafe extern "C" fn(TileSlot, usize) -> NativeCodeBuffer,
-    commit: unsafe extern "C" fn(TileSlot, usize),
-    scalar: unsafe extern "C" fn(*const c_void, Reg) -> ScalarEncoding,
-    observe: unsafe extern "C" fn(TileSlot, *const TileCollective, usize, TileCollectiveLayout, TileCollectiveCode,
-        TileCollectiveField, TileCollectiveInput),
+    stack_end: u32,
+    observe_publish: unsafe extern "C" fn(TileSlot, usize, usize, usize, TilePublishCode, TilePublishField),
+    observe_collective: unsafe extern "C" fn(TileSlot, *const TileCollective, usize, TileCollectiveLayout,
+        TileCollectiveCode, TileCollectiveField, TileCollectiveInput),
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.x64_instruction::emit_tile_publish"]
-    fn emit_tile_publish(context: TileSlot, publication: View, base_offset: u32, host: TilePublishHost);
-    #[link_name = "bootstrap.x64_instruction::tile_lane"]
-    fn encode_tile_lane(width: u32, output: *mut u8) -> u64;
-    #[link_name = "bootstrap.x64_instruction::emit_tile_collective"]
-    fn emit_tile_collective(context: TileSlot, collective: View, layout: TileCollectiveLayout, host: TileCollectiveHost);
-}
-
-impl Emitter<'_> {
-    fn tile_length_slot(&self) -> u32 {
-        self.frame.end as u32
-    }
-    pub(super) fn tile_length(&mut self, dst: Reg) {
-        self.copy(self.location(dst), Location::Stack(self.tile_length_slot()));
-    }
-    pub(super) fn tile_lane(&mut self, dst: Reg) {
-        let width = self.workgroup;
-        self.emit_bytes(16, |output| unsafe { encode_tile_lane(width, output) });
-        self.store(dst);
-    }
-    pub(super) fn publish_values(&mut self, publication: View) {
-        let base_offset = self.tile_length_slot() + 4;
-        let placed = self.frame.shared_words();
-        let reads = self.tile_reads;
-        unsafe {
-            emit_tile_publish(std::ptr::from_mut(self).cast(), publication, base_offset, TilePublishHost {
-                reserve: structure::reserve_scalar,
-                commit: structure::commit_scalar,
-                scalar: operands::body_value_scalar,
-                location: operands::body_value_location,
-                placed,
-                reads,
-                observe: observe_publish,
-            });
-        }
-    }
-
-    pub(super) fn tile_collective(&mut self, collective: View) {
-        let layout = TileCollectiveLayout {
-            length_offset: self.tile_length_slot(),
-            plane_stride: self.workgroup * 4,
-        };
-        let slots = operands::TileSlots::new(self.tiles, &self.frame);
-        let private_slots = self.frame.private_slots();
-        unsafe {
-            emit_tile_collective(std::ptr::from_mut(self).cast(), collective, layout, TileCollectiveHost {
-                ir: HOST,
-                slots,
-                private_slots,
-                reserve: structure::reserve_scalar,
-                commit: structure::commit_scalar,
-                scalar: operands::body_value_scalar,
-                observe: observe_collective,
-            });
+impl BodyHost {
+    pub(super) fn new(emitter: &Emitter<'_>) -> Self {
+        Self {
+            reads: emitter.tile_reads,
+            private_slots: emitter.frame.private_slots(),
+            stack_end: emitter.frame.end as u32,
+            observe_publish,
+            observe_collective,
         }
     }
 }

@@ -2,7 +2,7 @@
 use super::*;
 use super::external::NativeReference;
 use std::ffi::c_void;
-use crate::ir::dataflow::{self, Span, View};
+use crate::ir::dataflow::{Span, View};
 
 type Slot = *mut c_void;
 
@@ -55,7 +55,7 @@ pub(super) fn control_host(
 #[repr(u32)]
 #[allow(dead_code)]
 pub(super) enum ScalarLeaf {
-    Call, Texture, Publish, Collective, TileLength, TileLane,
+    Call, Texture,
 }
 
 #[repr(u32)]
@@ -89,6 +89,7 @@ pub(super) struct ScalarHost {
     commit: unsafe extern "C" fn(Slot, usize),
     literal: unsafe extern "C" fn(Slot, usize, Bits, u32),
     reference: unsafe extern "C" fn(Slot, NativeReference),
+    tile: tile::BodyHost,
 }
 
 pub(super) unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
@@ -125,41 +126,38 @@ pub(super) unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, cu
     unsafe { emitter(slot) }.operation_range(unsafe { &*inst }, cursor.start, cursor.ranges);
 }
 
-pub(super) unsafe extern "C" fn emit_scalar(slot: Slot, leaf: ScalarLeaf, value: View) {
+unsafe extern "C" fn emit_scalar(slot: Slot, leaf: ScalarLeaf, value: View) {
     let e = unsafe { emitter(slot) };
     match leaf {
         ScalarLeaf::Call => e.native_call(unsafe { value.left_as() }),
         ScalarLeaf::Texture => e.texture_access(value),
-        ScalarLeaf::Publish => e.publish_values(value),
-        ScalarLeaf::Collective => e.tile_collective(value),
-        ScalarLeaf::TileLength => e.tile_length(value.a),
-        ScalarLeaf::TileLane => e.tile_lane(value.a),
     }
 }
 
 impl ScalarHost {
-    pub(super) fn new(slot: Slot, workgroup: u32, tiles: operands::TileSlots) -> Self {
+    pub(super) unsafe fn new(slot: Slot) -> Self {
+        let e = unsafe { &*slot.cast::<Emitter<'_>>() };
+        let tiles = operands::TileSlots::new(e.tiles, &e.frame);
         Self {
             control: control_host(scalar_child, scalar_load),
             mark: mark_scalar,
             publish: publish_scalar,
             emit: emit_scalar,
-            addresses: operands::scalar_body_addresses(slot, workgroup, tiles),
+            addresses: operands::scalar_body_addresses(slot, e.workgroup, tiles),
             local: operands::scalar_body_local,
             reserve: reserve_scalar,
             commit: commit_scalar,
             literal: scalar_literal,
             reference: scalar_reference,
+            tile: tile::BodyHost::new(e),
         }
     }
 }
 
 impl Emitter<'_> {
     pub(super) fn block(&mut self, code: &[Inst], targets: ControlTargets) -> Result<(), &'static str> {
-        let workgroup = self.workgroup;
-        let tiles = operands::TileSlots::new(self.tiles, &self.frame);
         let slot = std::ptr::from_mut(self).cast();
-        let mut host = ScalarHost::new(slot, workgroup, tiles);
+        let mut host = unsafe { ScalarHost::new(slot) };
         unsafe { emit_scalar_body(std::ptr::from_mut(&mut host).cast(), slot, Span::slice(code), targets, host) }.result()
     }
 }

@@ -106,7 +106,7 @@ void patch_control_branches(address image, u64 target, u64 pending) on cpu;
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
 enum ScalarLeaf:u32 {
-    Call=0; Texture=1; Publish=2; Collective=3; TileLength=4; TileLane=5;
+    Call=0; Texture=1;
 };
 // The target identities are the original IR target-view tags.
 enum NativeReferenceKind:u32 { External=0; Defined=1; Indirect=2; Print=3; Math=4; };
@@ -452,8 +452,6 @@ struct ReductionRange {
 };
 
 
-// The caller owns 16 bytes for tile_lane and 48 for tile_input_boundary.
-extern "C" u64 tile_lane(u32 width, address output) on cpu;
 
 // The emitter owns the original descriptor table. B borrows the actual
 // lowered instruction, assigned locations and 248 writable bytes.
@@ -530,22 +528,6 @@ struct TilePublishField {
     u32 high_offset;
 };
 
-struct TilePublishHost {
-    cfn<NativeCodeBuffer,address,u64> reserve;
-    cfn<void,address,u64> commit;
-    cfn<ScalarEncoding,address,usize> ensures memory(read) scalar;
-    cfn<MoveLocation,address,usize> ensures memory(read) location;
-    Span placed;
-    Span reads;
-    cfn<void,address,usize,u64,u64,TilePublishCode,TilePublishField> observe;
-};
-
-// Borrows the original IR fields and the Frame slots of their live words.
-extern "C" void emit_tile_publish(address context, View publication, u32 base_offset, TilePublishHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.scalar) requires nonzero(host.location)
-    requires nonzero(host.observe);
-
 struct TileSlots {
     Span tiles;
     Span placed;
@@ -575,21 +557,13 @@ struct TileCollectiveCode {
     u64 fill_loop_start;
 };
 
-struct TileCollectiveHost {
-    Host ir;
-    TileSlots slots;
+struct TileBodyHost {
+    Span reads;
     Span private_slots;
-    cfn<NativeCodeBuffer,address,u64> reserve;
-    cfn<void,address,u64> commit;
-    cfn<ScalarEncoding,address,usize> ensures memory(read) scalar;
-    cfn<void,address,address,u64,TileCollectiveLayout,TileCollectiveCode,TileCollectiveField,TileCollectiveInput> observe;
+    u32 stack_end;
+    cfn<void,address,usize,u64,u64,TilePublishCode,TilePublishField> observe_publish;
+    cfn<void,address,address,u64,TileCollectiveLayout,TileCollectiveCode,TileCollectiveField,TileCollectiveInput> observe_collective;
 };
-
-extern "C" void emit_tile_collective(address context, View collective, TileCollectiveLayout layout,
-    TileCollectiveHost host) on cpu
-    requires nonzero(host.ir.inspect)
-    requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.scalar) requires nonzero(host.observe);
 
 // Reduction body capacity is 256 bytes.
 extern "C" CollectiveLeaf reduce_range(ReductionRange input, CollectiveLeafOutput output) on cpu;
@@ -706,19 +680,13 @@ enum MapRangePart:u32 {
 struct MapRangeInput {
     Span code;
     Span inputs;
-    Span placed;
-    Span private_slots;
     address packet;
     u64 phase_count;
     usize binding;
     u32 word;
     u32 selected;
     u32 frame;
-    u32 slots;
-    u32 buffer_bytes;
-    u32 stride_field;
     u32 tile_scope;
-    u32 workgroup;
     u64 saved;
 };
 struct MapRangeObservation { u64 start; u64 end; usize index; u32 value; MapRangePart part; };
@@ -728,30 +696,6 @@ struct TilePrivatePlace {
     ScalarEncoding scalar;
     address scalar_origin;
 };
-struct MapRangeHost {
-    address context;
-    RangeFrameHost frame;
-    cfn<NativeCodeBuffer,address,u64> reserve;
-    cfn<void,address,u64> commit;
-    cfn<void,address,address,ControlTargets> packet;
-    cfn<u32,address,Span,ControlTargets> scalar;
-    cfn<void,address,u64,u64,usize,u32,u32,u32> observe_input;
-    Host ir;
-    cfn<TilePhaseView,address,u64> phase;
-    cfn<TilePrivatePlace,address,TilePrivateKey> ensures memory(read) private_place;
-    cfn<void,address,u64,u64,u64,bool,TilePrivateKey,u32,address> observe_private;
-    cfn<void,address,address,ScalarLeaf,View> tile_step;
-    cfn<void,address,MapRangeObservation> observe;
-};
-// The emitter starts with an empty code buffer. A reserved image is lent only
-// until the bytes are committed. The original IR and phase slots remain borrowed.
-extern "C" u32 emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
-    requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish) requires nonzero(host.reserve)
-    requires nonzero(host.commit) requires nonzero(host.observe)
-    requires nonzero(host.packet) requires nonzero(host.scalar) requires nonzero(host.observe_input)
-    requires nonzero(host.ir.inspect) requires nonzero(host.phase)
-    requires nonzero(host.private_place) requires nonzero(host.observe_private) requires nonzero(host.tile_step);
-
 struct ScalarStorageEncoding { u64 length; u64 literal; u64 field; };
 struct ScalarStorageHost {
     ScalarValueHost values;
@@ -783,15 +727,46 @@ struct ScalarBodyHost {
     cfn<void,address,u64> commit;
     cfn<void,address,u64,u64,bool> literal;
     cfn<void,address,NativeReference> reference;
+    TileBodyHost tile;
 };
 extern "C" u32 emit_scalar_body(address context, address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
     requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.literal) requires nonzero(host.reference)
+    requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
     requires nonzero(host.mark) requires nonzero(host.publish) requires nonzero(host.emit)
     requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
     requires nonzero(host.control.commit);
+
+struct RangeBodyProduct { u32 stack_bytes; u32 status; };
+
+struct MapRangeHost {
+    address emitter;
+    address plan;
+    RangeFrameHost frame;
+    ScalarBodyHost scalar;
+    cfn<void,address,address,u32,ControlTargets> packet;
+    cfn<void,address,u64,u64,usize,u32,u32,u32> observe_input;
+    cfn<TilePhaseView,address,u64> phase;
+    cfn<TilePrivatePlace,address,address,TilePrivateKey> ensures memory(read) private_place;
+    cfn<void,address,u64,u64,u64,bool,TilePrivateKey,u32,address> observe_private;
+    cfn<void,address,MapRangeObservation> observe;
+};
+
+// The frame, range body and phase steps write to the same emitter.
+extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
+    requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
+    requires nonzero(host.packet) requires nonzero(host.observe) requires nonzero(host.observe_input)
+    requires nonzero(host.phase) requires nonzero(host.private_place) requires nonzero(host.observe_private)
+    requires nonzero(host.scalar.addresses.values.ir.inspect)
+    requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
+    requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
+    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish) requires nonzero(host.scalar.emit)
+    requires nonzero(host.scalar.literal) requires nonzero(host.scalar.reference)
+    requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective)
+    requires nonzero(host.scalar.control.emit) requires nonzero(host.scalar.control.load)
+    requires nonzero(host.scalar.control.buffer) requires nonzero(host.scalar.control.commit);
 
 struct CustomRangeInput {
     Span initialize;
@@ -810,11 +785,9 @@ struct CustomRangeHost {
     cfn<AbiValueComponent,address,u64> summary_component;
 };
 
-struct CustomRangeProduct { u32 stack_bytes; u32 status; };
-
 // B owns the frame and lexical control targets for this emission. The original
 // emitter lends its buffers and owns the final image and source observations.
-extern "C" CustomRangeProduct emit_custom_range(address emitter, CustomRangeInput input,
+extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput input,
     ScalarBodyHost scalar, CustomRangeHost host) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.summary_component)
@@ -822,6 +795,7 @@ extern "C" CustomRangeProduct emit_custom_range(address emitter, CustomRangeInpu
     requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.literal) requires nonzero(scalar.reference)
+    requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish) requires nonzero(scalar.emit)
     requires nonzero(scalar.control.emit) requires nonzero(scalar.control.load) requires nonzero(scalar.control.buffer)
     requires nonzero(scalar.control.commit);

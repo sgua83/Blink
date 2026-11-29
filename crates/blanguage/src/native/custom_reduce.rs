@@ -1,7 +1,7 @@
 //! 普通值 IR 直接成为范围累积与摘要合并机器码，不经宿主解释合并器。
 use super::*;
 use external::{AbiComponent, AbiValueComponent};
-use structure::{ScalarBodyStatus, ScalarHost};
+use structure::ScalarHost;
 use crate::ir::dataflow::Span;
 use std::{collections::BTreeSet, ffi::c_void};
 
@@ -257,17 +257,11 @@ struct CustomRangeHost {
     summary_component: AbiComponent,
 }
 
-#[repr(C)]
-struct CustomRangeProduct {
-    stack_bytes: u32,
-    status: ScalarBodyStatus,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::emit_custom_range"]
     fn emit_custom_range(
         emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost, host: CustomRangeHost,
-    ) -> CustomRangeProduct;
+    ) -> RangeBodyProduct;
 }
 
 struct RangeSummary<'a> {
@@ -290,14 +284,6 @@ unsafe extern "C" fn summary_component(context: *const c_void, index: u64) -> Ab
     AbiValueComponent {
         location: location.into(), scalar: scalar.into(), field_scalar: scalar.into(), offset,
     }
-}
-
-unsafe extern "C" fn range_frame(slot: *mut c_void, code_bytes: usize, operations: usize) -> FrameOutput {
-    unsafe { &mut *slot.cast::<Emitter<'_>>() }.reserve_frame(code_bytes, operations)
-}
-
-unsafe extern "C" fn publish_range_frame(slot: *mut c_void, entry: FrameEntry) {
-    unsafe { (&mut *slot.cast::<Emitter<'_>>()).publish_frame(entry) };
 }
 
 pub(super) fn emit(
@@ -377,7 +363,6 @@ pub(super) fn emit(
         frame: layout,
     };
     let saved = e.frame.saved_count;
-    let tiles = operands::TileSlots::new(e.tiles, &e.frame);
     let emitter = std::ptr::from_mut(&mut e);
     let summary = RangeSummary {
         emitter, first_slot: carry, fields: &r.ty.components, payload_words: k,
@@ -394,9 +379,9 @@ pub(super) fn emit(
         saved,
     };
     let emitted = unsafe {
-        emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast(), Stage::DEFAULT_WORKGROUP_WIDTH, tiles),
+        emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()),
             CustomRangeHost {
-                frame: RangeFrameHost { reserve: range_frame, publish: publish_range_frame },
+                frame: RANGE_FRAME_HOST,
                 summary_component,
             })
     };
