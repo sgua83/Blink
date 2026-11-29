@@ -247,9 +247,21 @@ unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::canonical_product"]
     fn b_product(context: Slot, host: ProductHost);
 }
+#[derive(Default)]
+struct CanonicalValue {
+    last_consumer: Option<usize>,
+    terms: Terms,
+}
+
 struct Graph<'a> {
     nodes: Vec<&'a Clause>,
-    values: *mut BTreeMap<usize, Terms>,
+    values: *mut BTreeMap<usize, CanonicalValue>,
+}
+
+fn term_inputs(node: &Clause) -> impl Iterator<Item = usize> + '_ {
+    node.query_inputs()
+        .into_iter()
+        .flat_map(|(left, right, _)| [left.key(), right.key()])
 }
 unsafe fn graph<'a, 'b>(slot: Slot) -> &'a mut Graph<'b> {
     unsafe { &mut *slot.cast() }
@@ -263,12 +275,18 @@ unsafe extern "C" fn source_at(slot: Slot, index: usize) -> Borrowed {
 unsafe extern "C" fn lookup(slot: Slot, source: Borrowed) -> Borrowed {
     let key = unsafe { &*source.cast::<Clause>() }.key();
     let values = unsafe { graph(slot) }.values;
-    borrowed(&unsafe { &*values }[&key])
+    borrowed(&unsafe { &*values }[&key].terms)
 }
 fn store(slot: Slot, index: usize, value: Terms) {
     let c = unsafe { graph(slot) };
-    let key = c.nodes[index].key();
-    unsafe { &mut *c.values }.insert(key, value);
+    let node = c.nodes[index];
+    let values = unsafe { &mut *c.values };
+    for input in term_inputs(node) {
+        if values.get(&input).and_then(|result| result.last_consumer) == Some(index) {
+            values.remove(&input);
+        }
+    }
+    values.entry(node.key()).or_default().terms = value;
 }
 unsafe extern "C" fn empty(slot: Slot, index: usize) {
     store(slot, index, Terms::new());
@@ -531,12 +549,15 @@ unsafe extern "C" {
     fn b_fold(context: Slot, host: FoldHost);
 }
 pub(super) fn canonical(root: &Clause) -> Clause {
-    let mut values = BTreeMap::new();
-    {
-        let mut c = Graph {
-            nodes: Clause::ordered([root]),
-            values: &mut values,
-        };
+    let mut terms = {
+        let nodes = Clause::ordered([root]);
+        let mut values = BTreeMap::<_, CanonicalValue>::new();
+        for (index, node) in nodes.iter().enumerate() {
+            for input in term_inputs(node) {
+                values.entry(input).or_default().last_consumer = Some(index);
+            }
+        }
+        let mut c = Graph { nodes, values: &mut values };
         unsafe {
             b_graph(
                 (&mut c as *mut Graph<'_>).cast(),
@@ -551,9 +572,8 @@ pub(super) fn canonical(root: &Clause) -> Clause {
                 },
             )
         };
-    }
-    let mut terms = values.remove(&root.key()).unwrap();
-    drop(values);
+        values.remove(&root.key()).unwrap().terms
+    };
     {
         let mut c = Closure { terms: &mut terms };
         unsafe { b_closure((&mut c as *mut Closure<'_>).cast(), ClosureHost { round }) };
