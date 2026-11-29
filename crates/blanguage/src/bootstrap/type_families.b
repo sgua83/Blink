@@ -109,3 +109,51 @@ extern "C" u32 named_set_member(address cursor, NameBytes expected, NameBytes ac
     }
     return 0;
 }
+
+address named_member_at(address rows, u64 index) on cpu {
+    return unsafe_address(address_bits(rows) + index * size_of<NamedMemberOrder>());
+}
+
+extern "C" bool named_member_before(address left, address right, address context) on cpu {
+    let first = unsafe_position<NamedMemberOrder>(left);
+    let second = unsafe_position<NamedMemberOrder>(right);
+    i32 ordering = compare_name(first.name, second.name);
+    return ordering == 0 ? first.source > second.source : ordering < 0;
+}
+
+extern "C" u64 finish_named_members(address rows, u64 count, address context,
+    cfn<void,address,u64,u64> swap) on cpu requires nonzero(swap) {
+    sort_rows<array<u64,3>>(rows, count, address(), c_function(named_member_before));
+    u64 unique = 0u64;
+    u64 index = 0u64;
+    NameBytes previous = NameBytes(address(), 0u64);
+    while (index < count) {
+        address position = named_member_at(rows, index);
+        let member = unsafe_position<NamedMemberOrder>(position);
+        if (unique == 0u64 || compare_name(previous, member.name) != 0) {
+            address destination = named_member_at(rows, unique);
+            unsafe_position<NamedMemberOrder>(position) = unsafe_position<NamedMemberOrder>(destination);
+            unsafe_position<NamedMemberOrder>(destination) = member;
+            previous = member.name;
+            unique += 1u64;
+        }
+        index += 1u64;
+    }
+
+    // Apply the permutation cycles that reach a retained row. Each completed
+    // cycle leaves identity indices behind, while the discarded suffix stays owned.
+    u64 target = 0u64;
+    while (target < unique) {
+        u64 position = target;
+        while (true) {
+            address slot = named_member_at(rows, position);
+            u64 source = unsafe_position<NamedMemberOrder>(slot).source;
+            unsafe_position<NamedMemberOrder>(slot).source = position;
+            if (source == target) { break; }
+            swap(context, position, source);
+            position = source;
+        }
+        target += 1u64;
+    }
+    return unique;
+}

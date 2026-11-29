@@ -1,7 +1,7 @@
 //! 类型集合属于编译期模块定义；按完整名义类型解析并去重，不生成运行时类型对象。
-use crate::{World, ast::*, generics::TypeArgument, ir::Ty};
+use crate::{World, ast::*, generics::TypeArgument, ir::Ty, names::Bytes};
 use crate::syntax::{FamilyKind, wire};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeSet, ffi::c_void};
 
 #[repr(u32)]
 enum NamedSetUse { Validate, Match, Enumerate }
@@ -23,27 +23,30 @@ struct NamedSetCursor {
 #[repr(C)]
 struct NamedSetStep { need: NamedSetNeed, matched: u32, member: wire::TypeRef }
 
-#[derive(Clone, Copy)]
 #[repr(C)]
-struct Name { bytes: *const u8, length: u64 }
-
-impl Name {
-    fn of(value: &str) -> Self { Self { bytes: value.as_ptr(), length: value.len() as u64 } }
-}
+struct NamedMemberOrder { name: Bytes, source: u64 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.type_families::named_set_next"]
     fn named_set_next(cursor: &mut NamedSetCursor, entered: u32) -> NamedSetStep;
     #[link_name = "bootstrap.type_families::named_set_member"]
-    fn named_set_member(cursor: &mut NamedSetCursor, expected: Name, actual: Name) -> u32;
+    fn named_set_member(cursor: &mut NamedSetCursor, expected: Bytes, actual: Bytes) -> u32;
+    #[link_name = "bootstrap.type_families::finish_named_members"]
+    fn finish_named_members(rows: *mut NamedMemberOrder, count: u64, context: *mut c_void,
+        swap: unsafe extern "C" fn(*mut c_void, usize, usize)) -> u64;
 }
 
 enum FamilyUse<'a> {
     Validate,
     Match(&'a str),
-    Enumerate(&'a mut BTreeMap<String, TypeName>),
+    Enumerate(&'a mut Vec<TypeArgument>),
 }
 
+unsafe extern "C" fn swap_named_member(context: *mut c_void, left: usize, right: usize) {
+    let members = context.cast::<TypeArgument>();
+    // The B permutation moves only initialized rows in this live vector.
+    unsafe { std::ptr::swap(members.add(left), members.add(right)); }
+}
 
 impl World {
     pub(crate) async fn family_accepts(
@@ -75,9 +78,15 @@ impl World {
     ) -> Result<Vec<TypeArgument>> {
         match family.kind() {
             FamilyKind::Named(name) => {
-                let mut members = BTreeMap::new();
+                let mut members = Vec::new();
                 self.named_family(name, (source, span, module, imports), stack, FamilyUse::Enumerate(&mut members)).await?;
-                Ok(members.into_iter().map(|(name, syntax)| TypeArgument { name, syntax }).collect())
+                let mut order: Vec<_> = members.iter().enumerate().map(|(source, member)| NamedMemberOrder {
+                    name: Bytes::new(&member.name), source: source as u64,
+                }).collect();
+                let unique = unsafe { finish_named_members(order.as_mut_ptr(), order.len() as u64,
+                    members.as_mut_ptr().cast(), swap_named_member) };
+                members.truncate(unique as usize);
+                Ok(members)
             }
             _ => Ok(family.builtin_names().iter().map(|name| TypeArgument {
                 name: name.to_owned(), syntax: TypeName::named(name),
@@ -131,7 +140,7 @@ impl World {
             FamilyUse::Match(name) => (NamedSetUse::Match, *name),
             FamilyUse::Enumerate(_) => (NamedSetUse::Enumerate, ""),
         };
-        let expected = Name::of(expected);
+        let expected = Bytes::new(expected);
         let mut cursor = NamedSetCursor { storage: members.source_view().storage(), members: members.source_slice(),
             next: 0, usage: mode, phase: 0, matched: 0 };
         let mut identity = String::new();
@@ -152,10 +161,10 @@ impl World {
                     let bindings = bindings.get_or_insert_with(|| std::sync::Arc::new(crate::generics::Bindings::default()));
                     let member = unsafe { self.call(bindings.type_name(self, &member, (source, module, imports), span)).await }?;
                     let ty = unsafe { self.call(self.ty_inner(&member, source, span, module, imports, stack)).await }?;
-                    if unsafe { named_set_member(&mut cursor, expected, Name::of(&ty.name)) } != 0 {
+                    if unsafe { named_set_member(&mut cursor, expected, Bytes::new(&ty.name)) } != 0 {
                         let FamilyUse::Enumerate(output) = &mut usage else { unreachable!() };
                         let syntax = ty.syntax();
-                        output.insert(ty.name, syntax);
+                        output.push(TypeArgument { name: ty.name, syntax });
                     }
                 }
                 NamedSetNeed::Done => {

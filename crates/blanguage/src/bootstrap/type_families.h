@@ -27,3 +27,7 @@ struct NamedSetStep { NamedSetNeed need; u32 matched; TypeRef member; };
 extern "C" NamedSetStep named_set_next(address cursor, u32 entered) on cpu;
 // Return whether the bound value has an enumeration consumer.
 extern "C" u32 named_set_member(address cursor, NameBytes expected, NameBytes actual) on cpu;
+
+struct NamedMemberOrder { NameBytes name; u64 source; };
+extern "C" u64 finish_named_members(address rows, u64 count, address context,
+    cfn<void,address,u64,u64> swap) on cpu requires nonzero(swap);
