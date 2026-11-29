@@ -1,5 +1,6 @@
 module bootstrap.clause_storage;
 import bootstrap.proof_facts;
+import bootstrap.output_bindings;
 
 enum StoredClauseKind : u32 {
     Impossible=0;
@@ -37,23 +38,17 @@ extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,addre
     requires nonzero(conflict)
     requires nonzero(query);
 
-struct RequiredRound { address environment; address additions; };
 struct RequiredClosureHost {
-    cfn<RequiredRound,address,address,address> evaluate;
-    cfn<u32,address> extend_roots;
+    cfn<address,address,address,address,EqualityMembers> evaluate;
     cfn<address,address,address> adopt;
     cfn<void,address> discard;
-    cfn<void,address,address> close_computed;
     cfn<u32,address,address,address> numeric;
     cfn<u32,address,address> conflict;
 };
-extern "C" address extend_required_environment(address environment,address output,address additions) on cpu;
-extern "C" u32 required_fact_closure(address context,address input,address output,RequiredClosureHost host) on cpu
+extern "C" u32 required_fact_closure(address context,address input,address output,address roots,RequiredClosureHost host) on cpu
     requires nonzero(host.evaluate)
-    requires nonzero(host.extend_roots)
     requires nonzero(host.adopt)
     requires nonzero(host.discard)
-    requires nonzero(host.close_computed)
     requires nonzero(host.numeric)
     requires nonzero(host.conflict);
 

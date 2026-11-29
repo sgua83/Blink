@@ -1,6 +1,6 @@
 //! B owns equality roots and computed expression closure. Rust lends the original
 //! facts and passes borrowed or owned results to the query.
-use super::{Facts, OutputBindingEntries, OutputBindings, QueryFacts, ValueIdentity};
+use super::{Facts, OutputBindingEntries, OutputBindings, ValueIdentity};
 use std::{
     ffi::c_void,
     ptr,
@@ -24,7 +24,6 @@ impl<'a> IntoIterator for &'a Roots {
     fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
-type Slot = *mut c_void;
 unsafe extern "C" {
     #[link_name = "bootstrap.output_bindings::extend_equality_roots"]
     fn extend_roots(roots: &mut Roots, facts: &Facts) -> u32;
@@ -32,25 +31,19 @@ unsafe extern "C" {
     fn close_computed(roots: &mut Roots, environment: &Facts, additions: *const Facts);
 }
 
-pub(super) fn extend(roots: &mut Roots, facts: &Facts) -> bool {
-    unsafe { extend_roots(roots, facts) != 0 }
-}
-
-pub(super) fn computed(roots: &mut Roots, facts: &Facts) {
-    unsafe { close_computed(roots, facts, ptr::null()) }
-}
-
 pub(super) fn roots(facts: &Facts) -> Roots {
     let mut roots = Roots::new();
-    extend(&mut roots, facts);
-    computed(&mut roots, facts);
+    unsafe {
+        extend_roots(&mut roots, facts);
+        close_computed(&mut roots, facts, ptr::null());
+    }
     roots
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct MemberStorage {
-    records: Slot,
+    records: *const c_void,
     count: usize,
 }
 
@@ -59,37 +52,12 @@ pub(super) struct Members<'a> {
     storage: MemberStorage,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.output_bindings::build_equality_members"]
-    fn build_members(roots: &Roots) -> MemberStorage;
-    #[link_name = "bootstrap.output_bindings::release_equality_members"]
-    fn release_members(records: Slot);
-    #[link_name = "bootstrap.output_bindings::project_alias_facts"]
-    fn project_aliases(environment: &Facts, facts: &Facts, roots: &Roots, members: MemberStorage,
-        previous: *const Roots, output: &mut Facts);
-}
-
 impl<'a> Members<'a> {
-    pub(super) fn new(roots: &'a Roots) -> Self {
-        Self { roots, storage: unsafe { build_members(roots) } }
+    pub(super) fn borrowed(roots: &'a Roots, storage: MemberStorage) -> Self {
+        Self { roots, storage }
     }
 
     pub(super) fn roots(&self) -> &'a Roots { self.roots }
 
     pub(super) fn storage(&self) -> MemberStorage { self.storage }
-}
-
-impl Drop for Members<'_> {
-    fn drop(&mut self) { unsafe { release_members(self.storage.records) } }
-}
-
-pub(super) fn equivalent<'a>(environment: &Facts, mut facts: QueryFacts<'a>, members: &Members<'_>,
-    inherited: Option<&Roots>) -> QueryFacts<'a> {
-    let mut inferred = Facts::new();
-    let previous = inherited.map_or(ptr::null(), ptr::from_ref);
-    unsafe { project_aliases(environment, &facts, members.roots, members.storage, previous, &mut inferred) };
-    if !inferred.is_empty() {
-        facts.extend(inferred);
-    }
-    facts
 }

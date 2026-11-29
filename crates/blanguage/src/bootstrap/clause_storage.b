@@ -332,7 +332,7 @@ extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,addre
     return PathTruth::Unknown;
 }
 
-extern "C" address extend_required_environment(address environment,address output,address additions) on cpu {
+address extend_required_environment(address environment,address output,address additions) on cpu {
     if (unsafe_position<OrderedTree>(additions).count == 0u64) { return environment; }
     if (environment != output) { fact_tree_copy(environment, output); }
     FactCursor cursor = fact_tree_cursor(additions);
@@ -355,34 +355,55 @@ bool required_has_computed(address facts) on cpu {
     }
 }
 
-extern "C" u32 required_fact_closure(address context,address input,address output,RequiredClosureHost host) on cpu
+address project_required_environment(address environment,address output,address roots,EqualityMembers members) on cpu {
+    if (members.count == 0u64) { return environment; }
+    OrderedTree empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    OrderedTree projected = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let empty_tree = address_of(empty);
+    let projection = address_of(projected);
+    project_alias_facts(environment, empty_tree, roots, members, empty_tree, projection);
+    let result = extend_required_environment(environment, output, projection);
+    fact_tree_clear(projection);
+    return result;
+}
+
+struct RequiredRound { address environment; address additions; };
+
+RequiredRound evaluate_required_round(address context,address environment,address output,address roots,RequiredClosureHost host) on cpu
+    requires nonzero(host.evaluate) {
+    let members = build_equality_members(roots);
+    let expanded = project_required_environment(environment, output, roots, members);
+    let additions = host.evaluate(context, expanded, roots, members);
+    release_equality_members(members.records);
+    return RequiredRound(expanded, additions);
+}
+
+extern "C" u32 required_fact_closure(address context,address input,address output,address roots,RequiredClosureHost host) on cpu
     requires nonzero(host.evaluate)
-    requires nonzero(host.extend_roots)
     requires nonzero(host.adopt)
     requires nonzero(host.discard)
-    requires nonzero(host.close_computed)
     requires nonzero(host.numeric)
     requires nonzero(host.conflict) {
     address environment = input;
     while (true) {
-        let round = host.evaluate(context, environment, output);
+        let round = evaluate_required_round(context, environment, output, roots, host);
         if (round.additions == address()) { return 0; }
         environment = round.environment;
         let added = unsafe_position<OrderedTree>(round.additions).count != 0u64;
         if (added) {
-            let close_roots = host.extend_roots(context) != 0 || required_has_computed(round.additions);
+            let close_roots = extend_equality_roots(roots, round.additions) != 0 || required_has_computed(round.additions);
             if (unsafe_position<OrderedTree>(environment).count == 0u64) {
                 environment = host.adopt(context, output);
             } else {
                 environment = extend_required_environment(environment, output, round.additions);
                 host.discard(context);
             }
-            if (close_roots) { host.close_computed(context, environment); }
+            if (close_roots) { close_computed_facts(roots, environment, address()); }
         } else { host.discard(context); }
 
         OrderedTree numeric = OrderedTree(address(), 0u64, 0u64, 0u64);
         let numeric_slot = address_of(numeric);
-        if (host.numeric(context, environment, numeric_slot) == 0) { return 0; }
+        if (host.numeric(roots, environment, numeric_slot) == 0) { return 0; }
         let numeric_added = numeric.count != 0u64;
         environment = extend_required_environment(environment, output, numeric_slot);
         fact_tree_clear(numeric_slot);
@@ -390,7 +411,7 @@ extern "C" u32 required_fact_closure(address context,address input,address outpu
             if (environment != output) { fact_tree_copy(environment, output); }
             return 1;
         }
-        if (host.conflict(context, environment) != 0) { return 0; }
+        if (host.conflict(roots, environment) != 0) { return 0; }
     }
 }
 

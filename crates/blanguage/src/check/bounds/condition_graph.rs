@@ -1,6 +1,6 @@
 //! B owns shared-Clause overlap and equivalence, including equivalence planning. The original query owns
 //! its physical containers and borrows immutable Clause/Fact fields until return.
-use super::equality::{self, Members};
+use super::equality::{MemberStorage, Members};
 use super::facts;
 use super::{
     CallBindings, Clause, ClausePostorder, Condition, ConditionSlots, SharedCondition, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
@@ -1152,72 +1152,45 @@ pub(super) struct RequiredQuery<'a> {
 }
 struct RequiredClosure<'a, 'graph> {
     query: &'a mut RequiredQuery<'graph>,
-    roots: super::EqualityRoots,
-    unexpanded: super::EqualityRoots,
     required: Option<super::QueryFacts<'a>>,
 }
 
 #[repr(C)]
-struct RequiredRound {
-    environment: Borrowed,
-    additions: Borrowed,
-}
-
-#[repr(C)]
 struct RequiredClosureHost {
-    evaluate: unsafe extern "C" fn(Slot, Borrowed, Slot) -> RequiredRound,
-    extend_roots: unsafe extern "C" fn(Slot) -> u32,
+    evaluate: unsafe extern "C" fn(Slot, &Facts, &super::EqualityRoots, MemberStorage) -> Borrowed,
     adopt: unsafe extern "C" fn(Slot, Slot) -> Borrowed,
     discard: unsafe extern "C" fn(Slot),
-    close_computed: unsafe extern "C" fn(Slot, &Facts),
-    numeric: unsafe extern "C" fn(Slot, &Facts, *mut Facts) -> u32,
-    conflict: unsafe extern "C" fn(Slot, &Facts) -> u32,
+    numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32,
+    conflict: unsafe extern "C" fn(&super::EqualityRoots, &Facts) -> u32,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.clause_storage::extend_required_environment"]
-    fn extend_environment(environment: Borrowed, output: Slot, additions: &Facts) -> Borrowed;
     #[link_name = "bootstrap.clause_storage::required_fact_closure"]
-    fn close_required(context: Slot, input: &Facts, output: Slot, host: RequiredClosureHost) -> u32;
+    fn close_required(context: Slot, input: &Facts, output: &mut Facts,
+        roots: &mut super::EqualityRoots, host: RequiredClosureHost) -> u32;
 }
 
 pub(super) fn required_closure(
-    query: &mut RequiredQuery<'_>, environment: &Facts, roots: super::EqualityRoots,
+    query: &mut RequiredQuery<'_>, environment: &Facts, mut roots: super::EqualityRoots,
 ) -> Option<super::RequiredFacts> {
-    let mut state = RequiredClosure {
-        query, roots, unexpanded: super::EqualityRoots::new(), required: None,
-    };
+    let mut state = RequiredClosure { query, required: None };
     let mut facts = Facts::new();
     let found = unsafe {
-        close_required(ptr::from_mut(&mut state).cast(), environment, ptr::from_mut(&mut facts).cast(),
+        close_required(ptr::from_mut(&mut state).cast(), environment, &mut facts, &mut roots,
             RequiredClosureHost {
-                evaluate: required_round, extend_roots: required_extend_roots, adopt: required_adopt,
-                discard: required_drop_round, close_computed: required_close_computed,
+                evaluate: required_round, adopt: required_adopt, discard: required_drop_round,
                 numeric: required_numeric, conflict: required_conflict,
             })
     };
-    (found != 0).then_some(super::RequiredFacts { facts, roots: state.roots })
+    (found != 0).then_some(super::RequiredFacts { facts, roots })
 }
 
-unsafe extern "C" fn required_round(context: Slot, environment: Borrowed, output: Slot) -> RequiredRound {
+unsafe extern "C" fn required_round(context: Slot, environment: &Facts,
+    roots: &super::EqualityRoots, storage: MemberStorage) -> Borrowed {
     let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    let roots = &state.roots;
-    let members = Members::new(roots);
-    let environment = {
-        let empty = Facts::new();
-        let facts = unsafe { &*environment.cast::<Facts>() };
-        let inherited = equality::equivalent(facts, super::QueryFacts::Borrowed(&empty),
-            &members, Some(&state.unexpanded));
-        unsafe { extend_environment(environment, output, &inherited) }
-    };
-    state.required = state.query.evaluate(unsafe { &*environment.cast::<Facts>() }, &members);
-    let additions = state.required.as_deref().map_or(ptr::null(), |facts| ptr::from_ref(facts).cast());
-    RequiredRound { environment, additions }
-}
-
-unsafe extern "C" fn required_extend_roots(context: Slot) -> u32 {
-    let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    u32::from(equality::extend(&mut state.roots, state.required.as_deref().unwrap()))
+    let members = Members::borrowed(roots, storage);
+    state.required = state.query.evaluate(environment, &members);
+    state.required.as_deref().map_or(ptr::null(), |facts| ptr::from_ref(facts).cast())
 }
 
 unsafe extern "C" fn required_adopt(context: Slot, output: Slot) -> Borrowed {
@@ -1235,21 +1208,14 @@ unsafe extern "C" fn required_drop_round(context: Slot) {
     unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() }.required = None;
 }
 
-unsafe extern "C" fn required_close_computed(context: Slot, environment: &Facts) {
-    let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    equality::computed(&mut state.roots, environment);
-}
-
-unsafe extern "C" fn required_numeric(context: Slot, environment: &Facts, output: *mut Facts) -> u32 {
-    let state = unsafe { &*context.cast::<RequiredClosure<'_, '_>>() };
-    let Some(facts) = super::integer_relation_facts(environment, &state.roots) else { return 0 };
+unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment: &Facts, output: *mut Facts) -> u32 {
+    let Some(facts) = super::integer_relation_facts(environment, roots) else { return 0 };
     unsafe { output.write(facts); }
     1
 }
 
-unsafe extern "C" fn required_conflict(context: Slot, environment: &Facts) -> u32 {
-    let state = unsafe { &*context.cast::<RequiredClosure<'_, '_>>() };
-    u32::from(super::contradictory_with_roots(environment, &state.roots))
+unsafe extern "C" fn required_conflict(roots: &super::EqualityRoots, environment: &Facts) -> u32 {
+    u32::from(super::contradictory_with_roots(environment, roots))
 }
 
 struct RequiredEvaluation<'a, 'b> {
