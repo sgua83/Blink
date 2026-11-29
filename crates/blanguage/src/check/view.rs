@@ -495,7 +495,7 @@ enum BorrowCallPart { Inputs, Calls, Reads, Sources }
 struct BorrowCallCounts { inputs: usize, calls: usize, reads: usize, sources: usize }
 
 #[repr(C)]
-struct BorrowEdgeGroup {
+pub(super) struct BorrowEdgeGroup {
     tree: *const OrderedEdgeTree,
     stride: usize,
     condition: usize,
@@ -521,7 +521,7 @@ enum BorrowEdgeMode { Union, Canonical, Normalized }
 // B owns the retained handles. Typed callbacks borrow them for the duration
 // of the call and return one owned handle under the Clause pointer ABI.
 type EdgeArgument = std::mem::ManuallyDrop<bounds::Clause>;
-type EdgeCombine = extern "C" fn(EdgeArgument, EdgeArgument) -> bounds::Clause;
+pub(super) type EdgeCombine = extern "C" fn(EdgeArgument, EdgeArgument) -> bounds::Clause;
 type EdgeKey = unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void);
 
 #[repr(C)]
@@ -556,11 +556,11 @@ impl BorrowEdgeMerge {
     }
 }
 
-extern "C" fn intersect_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> bounds::Clause {
+pub(super) extern "C" fn intersect_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> bounds::Clause {
     bounds::Clause::both(&left, &right)
 }
 
-extern "C" fn join_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> bounds::Clause {
+pub(super) extern "C" fn join_edge_clauses(left: EdgeArgument, right: EdgeArgument) -> bounds::Clause {
     bounds::Clause::either(&left, &right)
 }
 

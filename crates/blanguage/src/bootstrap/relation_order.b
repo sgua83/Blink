@@ -1,5 +1,6 @@
 module bootstrap.relation_order;
 import bootstrap.clause_storage;
+import bootstrap.proof_facts;
 
 extern "C" address calloc(usize count, usize bytes) on cpu from "ucrtbase.dll";
 extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";
@@ -834,6 +835,59 @@ extern "C" u32 replay_writes(address graph, address context, usize frame,
         at = current.parent;
     }
     return 1;
+}
+
+extern "C" u32 replay_initial_write(address context, address path, InitialWrite write, u32 publish,
+    InitialReplayHost host) on cpu requires nonzero(host.target) requires nonzero(host.field)
+    requires nonzero(host.emit) requires nonzero(host.advance) requires nonzero(host.both) requires nonzero(host.either) {
+    let opaque = write.fields.data == address();
+    let publishes = publish != 0;
+    address hit = clause_impossible();
+    address miss = clause_impossible();
+    bool stopped = false;
+
+    FactCursor rows = ordered_tree_cursor(write.targets, write.stride);
+    while (true) {
+        let entry = ordered_tree_step(write.targets, write.stride, address_of(rows), 0);
+        if (entry == address()) { break; }
+        let when = unsafe_position<address>(unsafe_address(address_bits(entry) + write.condition));
+        let active = host.both(unsafe_position<address>(path), when);
+        let selected = host.both(active, unsafe_position<address>(write.yes));
+        clause_release(active);
+
+        let target = host.target(context, entry, address_of(selected), u32(opaque));
+        bool covered = false;
+        if (target == InitialTarget::External) {
+            if (publishes) { host.emit(context, WALK_END, address_of(selected)); }
+            else { stopped = true; }
+        } else if (target == InitialTarget::Fields) {
+            usize field = 0u64;
+            while (field < write.fields.count) {
+                let current = host.field(context, write.fields.data, field, address_of(selected));
+                if (current.coverage != InitialCoverage::Disjoint) {
+                    if (!publishes) { stopped = true; break; }
+                    host.emit(context, current.value, address_of(selected));
+                    let combined = host.either(hit, selected);
+                    clause_release(hit);
+                    hit = combined;
+                    covered = covered || current.coverage == InitialCoverage::Complete;
+                }
+                field += 1u64;
+            }
+        }
+        if (publishes && !opaque && target != InitialTarget::Impossible && !covered) {
+            let combined = host.either(miss, selected);
+            clause_release(miss);
+            miss = combined;
+        }
+        clause_release(selected);
+        if (stopped) { break; }
+    }
+
+    if (publishes && !opaque) { host.advance(context, write.no, address_of(hit), address_of(miss)); }
+    clause_release(hit);
+    clause_release(miss);
+    return stopped ? REPLAY_STOP : 0;
 }
 
 const u32 WRITES_MEMORY = 1;

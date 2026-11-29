@@ -1,6 +1,6 @@
 use super::*;
 use bounds::RelationPath;
-use view::BorrowVisibility;
+use view::{BorrowEdgeGroup, BorrowVisibility, EdgeCombine};
 use std::{borrow::Cow, ffi::c_void, ptr};
 
 type Borrowed = *const c_void;
@@ -2525,6 +2525,139 @@ impl InitialDefinition<'_, '_> {
     }
 }
 
+#[repr(C)]
+struct InitialWrite {
+    targets: BorrowEdgeGroup,
+    fields: WalkSlice,
+    yes: *const bounds::Clause,
+    no: *const bounds::Clause,
+}
+
+#[repr(u32)]
+enum InitialTarget { Impossible, Other, Fields, External }
+
+#[repr(u32)]
+enum InitialCoverage { Disjoint, Partial, Complete }
+
+#[repr(C)]
+struct InitialField {
+    value: usize,
+    coverage: InitialCoverage,
+}
+
+#[repr(C)]
+struct InitialReplayHost {
+    target: unsafe extern "C" fn(Slot, &Origin, &bounds::Clause, u32) -> InitialTarget,
+    field: unsafe extern "C" fn(Slot, Borrowed, usize, &bounds::Clause) -> InitialField,
+    emit: unsafe extern "C" fn(Slot, usize, &bounds::Clause),
+    advance: unsafe extern "C" fn(Slot, &bounds::Clause, &bounds::Clause, &bounds::Clause),
+    both: EdgeCombine,
+    either: EdgeCombine,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.relation_order::replay_initial_write"]
+    fn replay_initial_write(context: Slot, path: *const bounds::Clause, write: InitialWrite,
+        publish: u32, host: InitialReplayHost) -> WriteReplay;
+}
+
+struct InitialReplay<'a, 'g> {
+    edge: &'a Edge,
+    query: &'a Query<'g>,
+    origin: &'a address::Origin,
+    position: Option<&'a Position>,
+    output: *mut Node,
+    target: Option<ContentWrite<'a>>,
+    earlier: bounds::Condition,
+    execution: Option<Cow<'a, bounds::Condition>>,
+}
+
+impl<'a, 'g> InitialReplay<'a, 'g> {
+    const HOST: InitialReplayHost = InitialReplayHost {
+        target: Self::target, field: Self::field, emit: Self::emit, advance: Self::advance,
+        both: view::intersect_edge_clauses, either: view::join_edge_clauses,
+    };
+
+    fn write(&mut self, write: &Write) -> WriteReplay {
+        let fields = write.fields.as_deref().map_or(WalkSlice { data: ptr::null(), count: 0 }, WalkSlice::of);
+        let write = InitialWrite {
+            targets: (&self.query.node(write.target).sources).into(), fields,
+            yes: write.when.path(true), no: write.when.path(false),
+        };
+        let path = self.edge.when.path();
+        let publish = u32::from(!self.output.is_null());
+        // The synchronous B visitor borrows both path handles and the original target tree.
+        let decision = unsafe { replay_initial_write(ptr::from_mut(self).cast(), path, write, publish, Self::HOST) };
+        self.target = None;
+        decision
+    }
+
+    unsafe extern "C" fn target(context: Slot, target: &Origin, selected: &bounds::Clause, opaque: u32) -> InitialTarget {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        if !selected.possible() { return InitialTarget::Impossible; }
+        match target {
+            Origin::External => InitialTarget::External,
+            Origin::Position(target) if !target.symbolic_input() || target.has_local() => {
+                if opaque != 0 {
+                    let effect = address::MemoryEffect::of(
+                        &Borrow::source(Origin::Position(target.clone())), super::super::Access::Write, None,
+                    );
+                    if effect.written_bytes(replay.position.unwrap(), Scalar::U64, None) != 0 {
+                        InitialTarget::External
+                    } else {
+                        InitialTarget::Other
+                    }
+                } else {
+                    // The source row is borrowed from the graph until this write's visit returns.
+                    let target = unsafe { &*ptr::from_ref(target) };
+                    replay.target = Some(ContentWrite::new(Some((replay.origin, 0)), replay.position, target));
+                    InitialTarget::Fields
+                }
+            }
+            _ => InitialTarget::Other,
+        }
+    }
+
+    unsafe extern "C" fn field(context: Slot, fields: Borrowed, index: usize, selected: &bounds::Clause) -> InitialField {
+        let replay = unsafe { &*context.cast::<Self>() };
+        let (word, value) = unsafe { *fields.cast::<(u32, usize)>().add(index) };
+        // B visits the fields only after the target callback provided a position.
+        let target = unsafe { replay.target.as_ref().unwrap_unchecked() };
+        let coverage = match target.overlap(word, selected) {
+            Some(true) => InitialCoverage::Complete,
+            Some(false) => InitialCoverage::Partial,
+            None => InitialCoverage::Disjoint,
+        };
+        InitialField { value, coverage }
+    }
+
+    unsafe extern "C" fn emit(context: Slot, value: usize, selected: &bounds::Clause) {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        let output = unsafe { &mut *replay.output };
+        if value == usize::MAX {
+            output.seeds.sources.union_when(Origin::External, &replay.earlier.assume(selected, true));
+        } else {
+            let visible = replay.earlier.clone().logical(bounds::Condition::guard(selected.clone()), false);
+            let execution = replay.execution.get_or_insert_with(|| replay.edge.when.condition());
+            let when = RelationPath::Cases(bounds::Condition::paths(
+                visible.assume(&bounds::Clause::default(), true),
+                bounds::Clause::either(
+                    &visible.assume(&bounds::Clause::default(), false),
+                    &execution.assume(&bounds::Clause::default(), false),
+                ),
+            ));
+            output.edges.push(Edge { from: value, op: Op::Identity, when });
+        }
+    }
+
+    unsafe extern "C" fn advance(context: Slot, unwritten: &bounds::Clause, hit: &bounds::Clause, miss: &bounds::Clause) {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        let no = bounds::Clause::either(&bounds::Clause::both(replay.edge.when.path(), unwritten), miss);
+        let earlier = std::mem::take(&mut replay.earlier);
+        replay.earlier = earlier.logical(bounds::Condition::paths(hit.clone(), no).negate(), false);
+    }
+}
+
 struct Query<'g> {
     graph: &'g Arc<Graph>,
     variables: &'g BTreeMap<usize, Borrow>,
@@ -2602,83 +2735,18 @@ impl<'g> Query<'g> {
     }
 
     fn replay_initial(
-        &self, edge: &Edge, origin: &address::Origin, frame: Option<usize>, mut output: Option<&mut Node>,
+        &self, edge: &Edge, origin: &address::Origin, frame: Option<usize>, output: Option<&mut Node>,
     ) -> bool {
-        let path = edge.when.path();
-        let execution = std::cell::LazyCell::new(|| edge.when.condition());
         let position = content_position(origin, 0);
-        let publishes = output.is_some();
-        let mut earlier = bounds::Condition::constant(true);
-        let complete = self.replay_writes(frame, |write| {
-            let targets = self.node(write.target);
-            let targets = targets.sources.entries().filter_map(|(target, selected)| {
-                let yes = write.when.assume(&bounds::Clause::both(path, &selected), true);
-                yes.possible().then_some((target, yes))
-            });
-            let Some(fields) = &write.fields else {
-                // A possible external write contributes a source while retaining the earlier value.
-                for (target, yes) in targets {
-                    let affected = match target {
-                        Origin::Position(target) if target.symbolic_input() && !target.has_local() => false,
-                        Origin::Position(target) => address::MemoryEffect::of(
-                            &Borrow::source(Origin::Position(target.clone())), super::super::Access::Write, None,
-                        ).written_bytes(position.as_ref().unwrap(), Scalar::U64, None) != 0,
-                        Origin::External => true,
-                        _ => false,
-                    };
-                    if affected {
-                        let Some(result) = output.as_deref_mut() else { return WriteReplay::Stop; };
-                        result.seeds.sources.union_when(Origin::External, &earlier.assume(&yes, true));
-                    }
-                }
-                return WriteReplay::Continue;
-            };
-
-            let mut hit = bounds::Clause::impossible();
-            let mut miss = bounds::Clause::impossible();
-            for (target, yes) in targets {
-                let mut covered = false;
-                if let Origin::Position(target) = target {
-                    // A formal input cannot reach this invocation's private slots.
-                    if target.symbolic_input() && !target.has_local() {
-                        if publishes { miss = bounds::Clause::either(&miss, &yes); }
-                        continue;
-                    }
-                    let coverage = ContentWrite::new(Some((origin, 0)), position.as_ref(), target);
-                    for (word, value) in fields {
-                        if let Some(full) = coverage.overlap(*word, &yes) {
-                            let Some(result) = output.as_deref_mut() else { return WriteReplay::Stop; };
-                            let visible = earlier.clone().logical(bounds::Condition::guard(yes.clone()), false);
-                            // The selected write already includes the read path.
-                            let when = RelationPath::Cases(bounds::Condition::paths(
-                                visible.assume(&bounds::Clause::default(), true),
-                                bounds::Clause::either(
-                                    &visible.assume(&bounds::Clause::default(), false),
-                                    &execution.assume(&bounds::Clause::default(), false),
-                                ),
-                            ));
-                            result.edges.push(Edge { from: *value, op: Op::Identity, when });
-                            hit = bounds::Clause::either(&hit, &yes);
-                            covered |= full;
-                        }
-                    }
-                } else if matches!(target, Origin::External) {
-                    let Some(result) = output.as_deref_mut() else { return WriteReplay::Stop; };
-                    result.seeds.sources.union_when(Origin::External, &earlier.assume(&yes, true));
-                }
-                if publishes && !covered {
-                    miss = bounds::Clause::either(&miss, &yes);
-                }
-            }
-            if publishes {
-                let no = bounds::Clause::either(&write.when.assume(path, false), &miss);
-                let previous = std::mem::take(&mut earlier);
-                earlier = previous.logical(bounds::Condition::paths(hit, no).negate(), false);
-            }
-            WriteReplay::Continue
-        });
-        if let Some(result) = output {
-            let when = RelationPath::Cases(earlier.logical((*execution).clone().into_owned(), false));
+        let mut replay = InitialReplay {
+            edge, query: self, origin, position: position.as_ref(),
+            output: output.map_or(ptr::null_mut(), ptr::from_mut),
+            target: None, earlier: bounds::Condition::constant(true), execution: None,
+        };
+        let complete = self.replay_writes(frame, |write| replay.write(write));
+        if let Some(result) = unsafe { replay.output.as_mut() } {
+            let execution = replay.execution.unwrap_or_else(|| edge.when.condition());
+            let when = RelationPath::Cases(replay.earlier.logical(execution.into_owned(), false));
             result.edges.push(Edge { from: edge.from, op: Op::Identity, when });
         }
         complete

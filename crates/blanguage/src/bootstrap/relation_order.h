@@ -160,6 +160,30 @@ extern "C" u32 replay_writes(address graph, address context, usize frame,
     cfn<WalkFrame,address,usize> frame_at, cfn<u32,address,address,usize> write) on cpu
     requires nonzero(frame_at) requires nonzero(write);
 
+struct InitialWrite {
+    address targets;
+    usize stride;
+    usize condition;
+    WalkSlice fields;
+    address yes;
+    address no;
+};
+enum InitialTarget:u32 { Impossible=0; Other=1; Fields=2; External=3; };
+enum InitialCoverage:u32 { Disjoint=0; Partial=1; Complete=2; };
+struct InitialField { usize value; InitialCoverage coverage; };
+struct InitialReplayHost {
+    cfn<InitialTarget,address,address,address,u32> target;
+    cfn<InitialField,address,address,usize,address> field;
+    cfn<void,address,usize,address> emit;
+    cfn<void,address,address,address,address> advance;
+    cfn<address,address,address> both;
+    cfn<address,address,address> either;
+};
+
+extern "C" u32 replay_initial_write(address context, address path, InitialWrite write, u32 publish,
+    InitialReplayHost host) on cpu requires nonzero(host.target) requires nonzero(host.field)
+    requires nonzero(host.emit) requires nonzero(host.advance) requires nonzero(host.both) requires nonzero(host.either);
+
 struct CarriedScope {
     usize first;
     usize end;
