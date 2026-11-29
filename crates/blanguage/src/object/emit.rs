@@ -3,7 +3,7 @@ use super::{Definition, Import, Relocation, Result, Section, SectionData, Symbol
 use crate::native::{NativeCode, NativeSymbol, unwind_info, UnwindOperation};
 use crate::builtin_types::ScalarEncoding;
 use super::coff::facts::observations::Layout;
-use std::{collections::{btree_map, BTreeMap}, ffi::c_void, ptr};
+use std::{collections::BTreeMap, ffi::c_void, mem::MaybeUninit, ptr};
 #[repr(C)]
 struct SymbolEncoding {
     length: u64,
@@ -191,196 +191,194 @@ fn native_calls(calls: Vec<Option<usize>>, relocations: &[crate::native::Relocat
     }).collect()
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
-struct NativeObjectPlace { section: usize, present: u32 }
+#[repr(C)]
+struct NativeTargetName { bytes: *const u8, length: usize }
 
-impl NativeObjectPlace {
-    const UNRESOLVED: Self = Self { section: 0, present: 0 };
+impl NativeTargetName {
+    const EMPTY: Self = Self { bytes: ptr::null(), length: 0 };
 
-    fn section(section: usize) -> Self {
-        Self { section, present: 1 }
+    fn string(value: &str) -> Self {
+        Self { bytes: value.as_ptr(), length: value.len() }
+    }
+
+    unsafe fn text<'a>(self) -> &'a str {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length)) }
     }
 }
 
+#[repr(C)]
+struct NativeTargetKey { first: NativeTargetName, second: NativeTargetName }
+
 #[repr(u32)]
-enum NativeObjectTargetKind { Done, External, Print }
+enum NativeTargetKind { Print, External, Function }
 
 #[repr(C)]
-struct NativeObjectTarget {
-    symbol: *const c_void,
-    payload: *const c_void,
-    output: *mut usize,
-    kind: NativeObjectTargetKind,
-}
+struct NativeObjectImage { section: usize, fields: usize }
 
 #[repr(C)]
-struct NativeObjectTargetHost {
-    next: unsafe extern "C" fn(*mut c_void) -> NativeObjectTarget,
-    external: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> usize,
-    print: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void) -> usize,
+struct NativeObjectField {
+    offset: usize,
+    target: *const c_void,
+    key: NativeTargetKey,
+    kind: NativeTargetKind,
 }
 
-type HelperSections<'a> = BTreeMap<&'a NativeSymbol, usize>;
+#[repr(u32)]
+enum NativeTargetBinding { Missing, Local, Import }
 
-struct TargetSelection<'a, 'source> {
-    targets: btree_map::IterMut<'a, &'source NativeSymbol, usize>,
+#[repr(C)]
+struct NativeObjectPlace { section: usize, binding: NativeTargetBinding }
+
+#[repr(C)]
+struct NativeTargetStorage { nodes: *mut MaybeUninit<[u64; 9]>, capacity: usize }
+
+type WriteNativeHelper = unsafe extern "C" fn(*mut c_void, *const c_void, NativeTargetKey) -> usize;
+
+#[repr(C)]
+struct NativeObjectFixupHost {
+    image: unsafe extern "C" fn(*const c_void, usize) -> NativeObjectImage,
+    field: unsafe extern "C" fn(*const c_void, usize, usize) -> NativeObjectField,
+    reserve: unsafe extern "C" fn(*mut c_void, usize) -> NativeTargetStorage,
+    print: WriteNativeHelper,
+    external: WriteNativeHelper,
+    function: unsafe extern "C" fn(*const c_void, *const c_void) -> NativeObjectPlace,
+    section: unsafe extern "C" fn(*mut c_void, usize, usize, usize),
+    symbol: unsafe extern "C" fn(*mut c_void, usize, usize, *const c_void),
+}
+
+struct NativeObjectFixups<'a> {
+    images: &'a [(usize, Vec<crate::native::Relocation>)],
+    definitions: &'a BTreeMap<String, (usize, u32)>,
+    imports: &'a BTreeMap<String, Vec<u8>>,
     sections: &'a mut Vec<Section>,
     frames: &'a mut Vec<Frame>,
     prefix: &'a str,
+    nodes: Vec<MaybeUninit<[u64; 9]>>,
 }
 
-unsafe extern "C" fn next_native_target(context: *mut c_void) -> NativeObjectTarget {
-    let selection = unsafe { &mut *context.cast::<TargetSelection<'_, '_>>() };
-    let Some((&symbol, output)) = selection.targets.next() else {
-        return NativeObjectTarget {
-            symbol: ptr::null(), payload: ptr::null(), output: ptr::null_mut(),
-            kind: NativeObjectTargetKind::Done,
-        };
+unsafe extern "C" fn native_image(context: *const c_void, index: usize) -> NativeObjectImage {
+    let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_>>() };
+    let (section, fields) = &fixups.images[index];
+    NativeObjectImage { section: *section, fields: fields.len() }
+}
+
+unsafe extern "C" fn native_field(context: *const c_void, image: usize, index: usize) -> NativeObjectField {
+    let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_>>() };
+    let field = &fixups.images[image].1[index];
+    let symbol = ptr::from_ref(&field.target).cast();
+    let empty = NativeTargetName::EMPTY;
+    let (kind, target, first, second) = match &field.target {
+        NativeSymbol::Print(scalar) => (
+            NativeTargetKind::Print, symbol,
+            NativeTargetName { bytes: ptr::from_ref(scalar).cast(), length: 1 }, empty,
+        ),
+        NativeSymbol::External(name) => (
+            NativeTargetKind::External, symbol,
+            NativeTargetName::string(&name.library), NativeTargetName::string(&name.symbol),
+        ),
+        NativeSymbol::Function(name) => (
+            NativeTargetKind::Function, ptr::from_ref(name).cast(), NativeTargetName::string(name), empty,
+        ),
     };
-    let (kind, payload) = match symbol {
-        NativeSymbol::External(name) => (NativeObjectTargetKind::External, ptr::from_ref(name).cast()),
-        NativeSymbol::Print(scalar) => (NativeObjectTargetKind::Print, ptr::from_ref(scalar).cast()),
-        NativeSymbol::Function(_) => unreachable!(),
-    };
-    NativeObjectTarget { symbol: ptr::from_ref(symbol).cast(), payload, output, kind }
+    NativeObjectField { offset: field.offset, target, key: NativeTargetKey { first, second }, kind }
+}
+
+unsafe extern "C" fn reserve_native_targets(context: *mut c_void, count: usize) -> NativeTargetStorage {
+    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_>>() };
+    // B has initialized the first count nodes and owns their logical length.
+    let nodes = &mut fixups.nodes;
+    unsafe { nodes.set_len(count) };
+    nodes.reserve(1);
+    NativeTargetStorage { nodes: nodes.as_mut_ptr(), capacity: nodes.capacity() }
 }
 
 unsafe extern "C" fn write_native_thunk(
-    context: *mut c_void, symbol: *const c_void, name: *const c_void,
+    context: *mut c_void, symbol: *const c_void, key: NativeTargetKey,
 ) -> usize {
-    let selection = unsafe { &mut *context.cast::<TargetSelection<'_, '_>>() };
-    let name = unsafe { &*name.cast::<crate::ast::ExternalName>() };
+    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_>>() };
     let symbol = unsafe { &*symbol.cast::<NativeSymbol>() };
-    let name = Import {
-        dll: name.library.clone(),
-        name: if name.library == crate::application::RUNTIME_LIBRARY
+    let library = unsafe { key.first.text() };
+    let name = unsafe { key.second.text() };
+    let import = Import {
+        dll: library.to_owned(),
+        name: if library == crate::application::RUNTIME_LIBRARY
             && ["blink_allocate_", "blink_run_", "blink_complete_"].iter().any(|prefix|
-                name.symbol.strip_prefix(prefix).is_some_and(|index| index.parse::<usize>().is_ok())) {
-            format!("{}_{}", selection.prefix, name.symbol.strip_prefix("blink_").unwrap())
+                name.strip_prefix(prefix).is_some_and(|index| index.parse::<usize>().is_ok())) {
+            format!("{}_{}", fixups.prefix, name.strip_prefix("blink_").unwrap())
         } else {
-            name.symbol.clone()
+            name.to_owned()
         },
     };
     let mut bytes = vec![0; 6];
     let encoded = unsafe { import_transfer(1, bytes.as_mut_ptr()) };
     bytes.truncate(encoded.length as usize);
     let calls = vec![Call::Reference { relocation: 0, tail: true }];
-    let text = function(selection.sections, selection.frames, format!("{symbol:?}"), 0, calls,
+    let text = function(fixups.sections, fixups.frames, format!("{symbol:?}"), 0, calls,
         bytes, None, Some(Layout::ImportThunk));
-    selection.sections[text].relocations.push(Relocation {
-        offset: encoded.field as usize, kind: 4, target: Target::Import(name),
+    fixups.sections[text].relocations.push(Relocation {
+        offset: encoded.field as usize, kind: 4, target: Target::Import(import),
     });
     text
 }
 
 unsafe extern "C" fn write_native_print(
-    context: *mut c_void, symbol: *const c_void, scalar: *const c_void,
+    context: *mut c_void, symbol: *const c_void, key: NativeTargetKey,
 ) -> usize {
-    let selection = unsafe { &mut *context.cast::<TargetSelection<'_, '_>>() };
-    let scalar = unsafe { *scalar.cast::<crate::ir::Scalar>() };
+    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_>>() };
     let symbol = unsafe { &*symbol.cast::<NativeSymbol>() };
+    let scalar = unsafe { *key.first.bytes.cast::<crate::ir::Scalar>() };
     let helper = print(scalar);
     let calls = (0..helper.patches.len())
         .map(|relocation| Call::Reference { relocation, tail: false }).collect();
-    let text = function(selection.sections, selection.frames, format!("{symbol:?}"), helper.local,
+    let text = function(fixups.sections, fixups.frames, format!("{symbol:?}"), helper.local,
         calls, helper.bytes, Some((helper.end, helper.unwind)), Some(Layout::Print(scalar)));
-    selection.sections[text].relocations.extend(helper.patches.into_iter()
+    fixups.sections[text].relocations.extend(helper.patches.into_iter()
         .map(|(offset, import)| Relocation { offset, kind: 4, target: Target::Import(import) }));
     text
 }
 
-const TARGET_HOST: NativeObjectTargetHost = NativeObjectTargetHost {
-    next: next_native_target,
-    external: write_native_thunk,
-    print: write_native_print,
-};
-
-#[repr(C)]
-struct NativeObjectImage { section: usize, fields: usize }
-
-#[repr(C)]
-struct NativeObjectFixup {
-    offset: usize,
-    name: *const c_void,
-    place: NativeObjectPlace,
-    imported: u32,
-}
-
-#[repr(C)]
-struct NativeObjectFixupHost {
-    image: unsafe extern "C" fn(*const c_void, usize) -> NativeObjectImage,
-    field: unsafe extern "C" fn(*const c_void, usize, usize) -> NativeObjectFixup,
-    section: unsafe extern "C" fn(*mut c_void, usize, usize, usize),
-    symbol: unsafe extern "C" fn(*mut c_void, usize, usize, *const c_void),
-    missing: unsafe extern "C" fn(*mut c_void, *const c_void),
-}
-
-struct NativeObjectFixups<'a, 'source> {
-    images: &'source [(usize, Vec<crate::native::Relocation>)],
-    helpers: &'a HelperSections<'source>,
-    definitions: &'a BTreeMap<String, (usize, u32)>,
-    imports: &'a BTreeMap<String, Vec<u8>>,
-    sections: &'a mut [Section],
-    missing: Option<&'source String>,
-}
-
-unsafe extern "C" fn native_image(context: *const c_void, index: usize) -> NativeObjectImage {
-    let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_, '_>>() };
-    let (section, fields) = &fixups.images[index];
-    NativeObjectImage { section: *section, fields: fields.len() }
-}
-
-unsafe extern "C" fn native_field(context: *const c_void, image: usize, index: usize) -> NativeObjectFixup {
-    let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_, '_>>() };
-    let field = &fixups.images[image].1[index];
-    let (name, place, imported) = match &field.target {
-        NativeSymbol::Function(name) => {
-            let place = fixups.definitions.get(name).map_or(NativeObjectPlace::UNRESOLVED,
-                |&(section, _)| NativeObjectPlace::section(section));
-            let imported = place.present == 0 && fixups.imports.contains_key(name);
-            (ptr::from_ref(name).cast(), place, u32::from(imported))
-        }
-        target => (ptr::null(), NativeObjectPlace::section(fixups.helpers[target]), 0),
+unsafe extern "C" fn function_place(context: *const c_void, name: *const c_void) -> NativeObjectPlace {
+    let fixups = unsafe { &*context.cast::<NativeObjectFixups<'_>>() };
+    let name = unsafe { &*name.cast::<String>() };
+    if let Some(&(section, _)) = fixups.definitions.get(name) {
+        return NativeObjectPlace { section, binding: NativeTargetBinding::Local };
+    }
+    let binding = if fixups.imports.contains_key(name) {
+        NativeTargetBinding::Import
+    } else {
+        NativeTargetBinding::Missing
     };
-    NativeObjectFixup { offset: field.offset, name, place, imported }
+    NativeObjectPlace { section: 0, binding }
 }
 
 unsafe extern "C" fn fixup_section(context: *mut c_void, section: usize, offset: usize, target: usize) {
-    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_, '_>>() };
+    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_>>() };
     let output = &mut fixups.sections[section];
     put64(&mut output.bytes, offset, 0);
     output.relocations.push(Relocation { offset, kind: 1, target: Target::Section(target, 0) });
 }
 
 unsafe extern "C" fn fixup_symbol(context: *mut c_void, section: usize, offset: usize, name: *const c_void) {
-    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_, '_>>() };
+    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_>>() };
     let target = Target::Symbol(unsafe { &*name.cast::<String>() }.clone());
     fixups.sections[section].relocations.push(Relocation { offset, kind: 1, target });
-}
-
-unsafe extern "C" fn missing_native_target(context: *mut c_void, name: *const c_void) {
-    let fixups = unsafe { &mut *context.cast::<NativeObjectFixups<'_, '_>>() };
-    let name = unsafe { &*name.cast::<String>() };
-    // Retain the same first diagnostic as the original name-ordered table.
-    if fixups.missing.is_none_or(|first| name < first) {
-        fixups.missing = Some(name);
-    }
 }
 
 const FIXUP_HOST: NativeObjectFixupHost = NativeObjectFixupHost {
     image: native_image,
     field: native_field,
+    reserve: reserve_native_targets,
+    print: write_native_print,
+    external: write_native_thunk,
+    function: function_place,
     section: fixup_section,
     symbol: fixup_symbol,
-    missing: missing_native_target,
 };
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.coff::resolve_native_object_targets"]
-    fn resolve_native_object_targets(context: *mut c_void, host: NativeObjectTargetHost);
     #[link_name = "bootstrap.coff::bind_native_object_fixups"]
-    fn bind_native_object_fixups(context: *mut c_void, images: usize, host: NativeObjectFixupHost);
+    fn bind_native_object_fixups(context: *mut c_void, images: usize, host: NativeObjectFixupHost) -> *const c_void;
 }
 
 fn bind_object_targets(
@@ -391,18 +389,9 @@ fn bind_object_targets(
     imports: &BTreeMap<String, Vec<u8>>,
     prefix: &str,
 ) -> Result<()> {
-    let mut helpers = HelperSections::new();
-    for field in images.iter().flat_map(|(_, fields)| fields) {
-        if !matches!(field.target, NativeSymbol::Function(_)) {
-            helpers.entry(&field.target).or_insert(0);
-        }
-    }
-    let mut selection = TargetSelection { targets: helpers.iter_mut(), sections, frames, prefix };
-    unsafe { resolve_native_object_targets(ptr::from_mut(&mut selection).cast(), TARGET_HOST) }
-
-    let mut fixups = NativeObjectFixups { images, helpers: &helpers, definitions, imports, sections, missing: None };
-    unsafe { bind_native_object_fixups(ptr::from_mut(&mut fixups).cast(), images.len(), FIXUP_HOST) };
-    if let Some(name) = fixups.missing {
+    let mut fixups = NativeObjectFixups { images, definitions, imports, sections, frames, prefix, nodes: Vec::new() };
+    let missing = unsafe { bind_native_object_fixups(ptr::from_mut(&mut fixups).cast(), images.len(), FIXUP_HOST) };
+    if let Some(name) = unsafe { missing.cast::<String>().as_ref() } {
         return Err(format!("缺少模块函数接口 {name}").into());
     }
     Ok(())

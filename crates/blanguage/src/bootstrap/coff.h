@@ -46,7 +46,6 @@ extern "C" void write(read CoffPlan plan,address output,MetadataStackHost stack)
     requires nonzero(stack.frame) requires nonzero(stack.call);
 extern "C" void host_headers(address output, u64 sections, u64 symbols, u64 cache_end, u64 cache_length) on cpu;
 
-struct NativeObjectPlace { usize section; u32 present; };
 struct NativeObjectBody { usize section; usize frame; u32 stack_bytes; u32 ready; };
 struct NativeObjectAssembly { usize first_factory_frame; u32 stack_bytes; u32 ready; };
 struct NativeObjectBodyHost {
@@ -58,31 +57,23 @@ extern "C" NativeObjectAssembly assemble_native_object(address context, usize fu
     u32 application, NativeObjectBodyHost host) on cpu
     requires nonzero(host.entry) requires nonzero(host.body) requires nonzero(host.factory);
 
-enum NativeObjectTargetKind:u32 { Done=0; External=1; Print=2; };
-struct NativeObjectTarget {
-    address symbol;
-    address payload;
-    address output;
-    NativeObjectTargetKind kind;
-};
-struct NativeObjectTargetHost {
-    cfn<NativeObjectTarget,address> next;
-    cfn<usize,address,address,address> external;
-    cfn<usize,address,address,address> print;
-};
-extern "C" void resolve_native_object_targets(address context, NativeObjectTargetHost host) on cpu
-    requires nonzero(host.next)
-    requires nonzero(host.external) requires nonzero(host.print);
-
+enum NativeTargetKind:u32 { Print=0; External=1; Function=2; };
+enum NativeTargetBinding:u32 { Missing=0; Local=1; Import=2; };
+struct NativeObjectPlace { usize section; NativeTargetBinding binding; };
 struct NativeObjectImage { usize section; usize fields; };
-struct NativeObjectFixup { usize offset; address name; NativeObjectPlace place; u32 imported; };
+struct NativeObjectField { usize offset; address target; BindingKey key; NativeTargetKind kind; };
+struct NativeTargetStorage { address nodes; usize capacity; };
 struct NativeObjectFixupHost {
     cfn<NativeObjectImage,address,usize> image;
-    cfn<NativeObjectFixup,address,usize,usize> field;
+    cfn<NativeObjectField,address,usize,usize> field;
+    cfn<NativeTargetStorage,address,usize> reserve;
+    cfn<usize,address,address,BindingKey> print;
+    cfn<usize,address,address,BindingKey> external;
+    cfn<NativeObjectPlace,address,address> function;
     cfn<void,address,usize,usize,usize> section;
     cfn<void,address,usize,usize,address> symbol;
-    cfn<void,address,address> missing;
 };
-extern "C" void bind_native_object_fixups(address context, usize images, NativeObjectFixupHost host) on cpu
-    requires nonzero(host.image) requires nonzero(host.field)
-    requires nonzero(host.section) requires nonzero(host.symbol) requires nonzero(host.missing);
+extern "C" address bind_native_object_fixups(address context, usize images, NativeObjectFixupHost host) on cpu
+    requires nonzero(host.image) requires nonzero(host.field) requires nonzero(host.reserve)
+    requires nonzero(host.print) requires nonzero(host.external) requires nonzero(host.function)
+    requires nonzero(host.section) requires nonzero(host.symbol);

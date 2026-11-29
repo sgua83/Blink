@@ -432,36 +432,77 @@ extern "C" NativeObjectAssembly assemble_native_object(address context, usize fu
     return assembly;
 }
 
-extern "C" void resolve_native_object_targets(address context, NativeObjectTargetHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.external) requires nonzero(host.print) {
-    NativeObjectTarget target = host.next(context);
-    while (target.kind != NativeObjectTargetKind::Done) {
-        usize section = target.kind == NativeObjectTargetKind::External
-            ? host.external(context, target.symbol, target.payload)
-            : host.print(context, target.symbol, target.payload);
-        unsafe_position<usize>(target.output) = section;
-        target = host.next(context);
+void emit_native_helpers(BindingForest forest, u64 root, address context,
+    cfn<usize,address,address,BindingKey> write) on cpu requires nonzero(write) {
+    u64 at = first(forest, root);
+    while (at != 0u64) {
+        BindingNode node = node_at(forest, at);
+        node.value = write(context, unsafe_address(node.value), node.key);
+        node_put(forest, at, node);
+        at = next(forest, at);
     }
 }
 
-extern "C" void bind_native_object_fixups(address context, usize images, NativeObjectFixupHost host) on cpu
-    requires nonzero(host.image) requires nonzero(host.field)
-    requires nonzero(host.section) requires nonzero(host.symbol) requires nonzero(host.missing) {
-    usize next = 0u64;
-    while (next < images) {
-        NativeObjectImage image = host.image(context, next);
+extern "C" address bind_native_object_fixups(address context, usize images, NativeObjectFixupHost host) on cpu
+    requires nonzero(host.image) requires nonzero(host.field) requires nonzero(host.reserve)
+    requires nonzero(host.print) requires nonzero(host.external) requires nonzero(host.function)
+    requires nonzero(host.section) requires nonzero(host.symbol) {
+    BindingForest forest = BindingForest(unsafe_address(0u64), 0u64, 0u64, 0u64);
+    usize capacity = 0u64;
+    usize source = 0u64;
+    while (source < images) {
+        NativeObjectImage image = host.image(context, source);
         usize index = 0u64;
         while (index < image.fields) {
-            NativeObjectFixup field = host.field(context, next, index);
-            if (field.place.present != 0) {
-                host.section(context, image.section, field.offset, field.place.section);
-            } else if (field.imported != 0) {
-                host.symbol(context, image.section, field.offset, field.name);
-            } else {
-                host.missing(context, field.name);
+            NativeObjectField field = host.field(context, source, index);
+            if (field.kind != NativeTargetKind::Function) {
+                bool print = field.kind == NativeTargetKind::Print;
+                u64 root = print ? forest.names : forest.imports;
+                if (forest.count != capacity || find(forest, root, field.key) == 0u64) {
+                    if (forest.count == capacity) {
+                        NativeTargetStorage storage = host.reserve(context, forest.count);
+                        forest.nodes = storage.nodes;
+                        capacity = storage.capacity;
+                    }
+                    root = insert_binding(forest, root, field.key, address_bits(field.target), false).root;
+                    if (print) { forest.names = root; }
+                    else { forest.imports = root; }
+                }
             }
             index += 1u64;
         }
-        next += 1u64;
+        source += 1u64;
     }
+    // The original COFF order is scalar printers, then DLL and symbol names.
+    emit_native_helpers(forest, forest.names, context, host.print);
+    emit_native_helpers(forest, forest.imports, context, host.external);
+
+    address missing = unsafe_address(0u64);
+    BindingBytes first_missing = BindingBytes(missing, 0u64);
+    source = 0u64;
+    while (source < images) {
+        NativeObjectImage image = host.image(context, source);
+        usize index = 0u64;
+        while (index < image.fields) {
+            NativeObjectField field = host.field(context, source, index);
+            if (field.kind == NativeTargetKind::Function) {
+                NativeObjectPlace place = host.function(context, field.target);
+                if (place.binding == NativeTargetBinding::Local) {
+                    host.section(context, image.section, field.offset, place.section);
+                } else if (place.binding == NativeTargetBinding::Import) {
+                    host.symbol(context, image.section, field.offset, field.target);
+                } else if (address_bits(missing) == 0u64 || bytes_compare(field.key.first, first_missing) < 0) {
+                    missing = field.target;
+                    first_missing = field.key.first;
+                }
+            } else {
+                u64 root = field.kind == NativeTargetKind::Print ? forest.names : forest.imports;
+                u64 section = node_at(forest, find(forest, root, field.key)).value;
+                host.section(context, image.section, field.offset, section);
+            }
+            index += 1u64;
+        }
+        source += 1u64;
+    }
+    return missing;
 }
