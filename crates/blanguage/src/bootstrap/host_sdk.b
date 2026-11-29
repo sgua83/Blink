@@ -234,6 +234,16 @@ extern "C" HostFileOpen open_shared_read(address path, usize units) on cpu {
     return open_host_file(path, units, GENERIC_READ, SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
 }
 
+extern "C" HostFileRead read_host_file(address path, usize units) on cpu {
+    HostFileOpen opened = open_host_file(path, units, GENERIC_READ, SHARE_ALL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+    if (opened.status != 0) {
+        return HostFileRead(SourceBytes(address(), 0u64, StorageError(0, 0)), opened.status);
+    }
+    SourceBytes bytes = read_source(opened.file);
+    CloseHandle(opened.file);
+    return HostFileRead(bytes, 0);
+}
+
 HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu {
     HostWriteResult result = HostWriteResult(HostWriteKind::Written, 0);
     usize completed = 0u64;
@@ -865,11 +875,10 @@ void locate_vc_tools(UnitSpan installation,inout MsvcTools tools) on cpu {
     if(tool_path_has_nul(file)){
         release_tool_path(file);tools.failure=MsvcDiscovery::InvalidPath;return;
     }
-    HostFileOpen opened=open_host_file(file.data,file.length,GENERIC_READ,SHARE_ALL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL);
+    HostFileRead input=read_host_file(file.data,file.length);
     release_tool_path(file);
-    if(opened.status!=0){tools.failure=MsvcDiscovery::System;tools.status=opened.status;return;}
-    SourceBytes bytes=read_source(opened.file);
-    CloseHandle(opened.file);
+    if(input.open_status!=0){tools.failure=MsvcDiscovery::System;tools.status=input.open_status;return;}
+    SourceBytes bytes=input.bytes;
     if(bytes.error.kind!=0){
         tools.output.stdout=bytes;tools.failure=MsvcDiscovery::FileRead;return;
     }

@@ -23,6 +23,12 @@ struct HostFileOpen {
     status: u32,
 }
 
+#[repr(C)]
+struct HostFileRead {
+    bytes: FileBytes,
+    open_status: u32,
+}
+
 #[repr(u32)]
 enum HostWriteKind {
     Written,
@@ -78,6 +84,8 @@ struct HostArtifact {
 unsafe extern "C" {
     #[link_name = "bootstrap.host_sdk::open_shared_read"]
     fn open_host_shared_read(path: *const u16, units: usize) -> HostFileOpen;
+    #[link_name = "bootstrap.host_sdk::read_host_file"]
+    fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
     #[link_name = "bootstrap.host_sdk::publish_host_file"]
     fn publish_host_file(
         target: *const u16,
@@ -106,7 +114,12 @@ unsafe impl Sync for FileBytes {}
 
 impl FileBytes {
     pub(crate) fn read_path(path: &Path) -> io::Result<Self> {
-        Self::read(&File::open(path)?)
+        let path = host_path(path)?;
+        let read = unsafe { read_host_file(path.as_ptr(), path.len() - 1) };
+        if read.open_status != 0 {
+            return Err(io::Error::from_raw_os_error(read.open_status as i32));
+        }
+        read.bytes.into_result()
     }
 
     pub(crate) fn read(file: &File) -> io::Result<Self> {

@@ -23,6 +23,10 @@ struct HostFileOpen { handle file; u32 status; };
 // The caller owns the returned handle, with only shared reading permitted.
 extern "C" HostFileOpen open_shared_read(address path, usize units) on cpu;
 
+// The handle ends before this call returns. A successful read transfers its buffer.
+struct HostFileRead { SourceBytes bytes; u32 open_status; };
+extern "C" HostFileRead read_host_file(address path, usize units) on cpu;
+
 struct SdkVersionResult { u32 units; u32 status; };
 
 // pattern borrows units UTF-16 code units followed by NUL. selected holds 260 units.
