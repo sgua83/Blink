@@ -756,48 +756,52 @@ fn used_loops(functions:&BTreeMap<String,&Function>,closed:&BTreeMap<String,Inte
         let needed=functions.iter().filter_map(|(name,function)|function.calls.iter().any(|call|contracts.contains(&call.function)).then_some(name.clone())).collect::<BTreeSet<_>>();
         let before=contracts.len();contracts.extend(needed);if before==contracts.len(){break;}
     }
-    functions.iter().map(|(name,function)|{
-        let mut roots=function.outputs.values().cloned().collect::<Vec<_>>();
-        for effect in &function.initialization{initialization_roots(effect,&mut roots);}
-        for usage in &function.uses {
-            if let Some(borrow)=usage.requirement.borrow(){roots.push(borrow.clone());}
-            match &usage.requirement {
-                Requirement::Unborrowed{resource,..}=>roots.push(resource.clone()),
-                Requirement::Return{owned,..}=>roots.push(owned.clone()),
-                Requirement::Initialized{read,..}=>{
-                    for position in &read.positions{position_roots(position,&mut roots);}
-                    for position in &read.initialized{position_roots(position,&mut roots);}
-                }
-                Requirement::Memory{snapshots,written,..}=>{
-                    if let Some(written)=written{roots.push(written.borrowed_view());}
-                    if let Some(snapshots)=snapshots{for snapshot in snapshots.iter(){position_roots(&snapshot.position,&mut roots);roots.push(snapshot.proof.borrowed_view());}}
-                },
-                Requirement::Address{..}|Requirement::Dataset{..}|Requirement::Nonzero{..}=>{},
-            }
-        }
-        for call in &function.calls {
-            roots.push(call.live_task_places.clone());
-            if contracts.contains(&call.function){roots.extend(call.arguments.values().map(bounds::Proof::borrowed_view));}
-        }
-        let mut loops=BTreeSet::new();let mut calls=BTreeSet::new();
-        while let Some(borrow)=roots.pop() {
-            for source in &borrow.sources {
-                match source {
-                    Origin::Element{parent,..}|Origin::Projection{parent,..}|Origin::TaskOutput{task:parent,..}=>roots.push(parent.as_ref().clone()),
-                    Origin::Task{captures,outputs,initialized,..}=>{roots.push(captures.as_ref().clone());roots.push(initialized.as_ref().clone());roots.extend(outputs.iter().cloned());},
-                    _=>{},
-                }
-                if let Origin::Contents{origin,..}=source{roots.push(origin.resources());}
-                if let Origin::Relation(graph,root)=source{roots.extend(graph.seed_borrows(*root).into_iter().cloned());}
-                if let Origin::Position(origin)=source {
-                    match &origin.root {address::Root::Resource{borrow,..}|address::Root::Derived(borrow)=>roots.push(borrow.clone()),_=>{}}
-                }
-            }
-            for input in &borrow.inputs{if loops.insert(*input){roots.push(function.loops[input].borrow.clone());}}
-            for result in &borrow.calls{if calls.insert(result.call){roots.extend(function.calls[result.call].arguments.values().map(bounds::Proof::borrowed_view));}}
-        }
-        (name.clone(),loops)
+    functions.iter().map(|(name, function)| {
+        (name.clone(), used_loop_inputs(function, |callee| contracts.contains(callee)))
     }).collect()
+}
+
+fn used_loop_inputs(function: &Function, needs_arguments: impl Fn(&str) -> bool) -> BTreeSet<LoopInput> {
+    let mut roots=function.outputs.values().cloned().collect::<Vec<_>>();
+    for effect in &function.initialization{initialization_roots(effect,&mut roots);}
+    for usage in &function.uses {
+        if let Some(borrow)=usage.requirement.borrow(){roots.push(borrow.clone());}
+        match &usage.requirement {
+            Requirement::Unborrowed{resource,..}=>roots.push(resource.clone()),
+            Requirement::Return{owned,..}=>roots.push(owned.clone()),
+            Requirement::Initialized{read,..}=>{
+                for position in &read.positions{position_roots(position,&mut roots);}
+                for position in &read.initialized{position_roots(position,&mut roots);}
+            }
+            Requirement::Memory{snapshots,written,..}=>{
+                if let Some(written)=written{roots.push(written.borrowed_view());}
+                if let Some(snapshots)=snapshots{for snapshot in snapshots.iter(){position_roots(&snapshot.position,&mut roots);roots.push(snapshot.proof.borrowed_view());}}
+            },
+            Requirement::Address{..}|Requirement::Dataset{..}|Requirement::Nonzero{..}=>{},
+        }
+    }
+    for call in &function.calls {
+        roots.push(call.live_task_places.clone());
+        if needs_arguments(&call.function){roots.extend(call.arguments.values().map(bounds::Proof::borrowed_view));}
+    }
+    let mut loops=BTreeSet::new();let mut calls=BTreeSet::new();
+    while let Some(borrow)=roots.pop() {
+        for source in &borrow.sources {
+            match source {
+                Origin::Element{parent,..}|Origin::Projection{parent,..}|Origin::TaskOutput{task:parent,..}=>roots.push(parent.as_ref().clone()),
+                Origin::Task{captures,outputs,initialized,..}=>{roots.push(captures.as_ref().clone());roots.push(initialized.as_ref().clone());roots.extend(outputs.iter().cloned());},
+                _=>{},
+            }
+            if let Origin::Contents{origin,..}=source{roots.push(origin.resources());}
+            if let Origin::Relation(graph,root)=source{roots.extend(graph.seed_borrows(*root).into_iter().cloned());}
+            if let Origin::Position(origin)=source {
+                match &origin.root {address::Root::Resource{borrow,..}|address::Root::Derived(borrow)=>roots.push(borrow.clone()),_=>{}}
+            }
+        }
+        for input in &borrow.inputs{if loops.insert(*input){roots.push(function.loops[input].borrow.clone());}}
+        for result in &borrow.calls{if calls.insert(result.call){roots.extend(function.calls[result.call].arguments.values().map(bounds::Proof::borrowed_view));}}
+    }
+    loops
 }
 
 
@@ -1975,7 +1979,7 @@ fn converge_initializations(
                     facts
                 };
                 Ok((facts != state.interface.initialization).then_some((name, facts)))
-            }).map_err(|error| borrow_worker_error(functions, error))?;
+            }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
             let changed = changed.into_iter().flatten().collect::<Vec<_>>();
             if changed.is_empty() {
                 break;
@@ -2096,7 +2100,7 @@ fn converge_access(
             if let Some(value)=value{insert(&mut access,value);}
         }
         Ok((name.as_str(), (parameters, access)))
-    }).map_err(|error| borrow_worker_error(functions, error))?
+    }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?
         .into_iter().collect::<BTreeMap<_, _>>();
 
     // Sources, stored writes and initialization are fixed; a call's projection
@@ -2255,7 +2259,7 @@ fn converge_access(
                     project_call(evaluation, call);
                     Ok::<(), crate::ast::Diagnostic>(())
                 },
-            ).map_err(|error| borrow_worker_error(functions, error))?;
+            ).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
             for projection in projections.values() {
                 for value in projection.access.iter().flatten().flatten() {
                     insert(&mut access, value.clone());
@@ -2272,7 +2276,7 @@ fn converge_access(
                 }
             }
             Ok((name, access))
-        }).map_err(|error| borrow_worker_error(functions, error))?;
+        }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
         let changed = bases.into_iter().filter_map(|(name, mut access)| {
             if let Some((_, invoked, inputs)) = components.get(name.as_str()) {
                 for (member, bindings) in inputs {
@@ -2379,13 +2383,13 @@ fn stored_outputs<'p>(
     Ok(results.into_iter().collect())
 }
 
-fn borrow_worker_error(
-    functions: &BTreeMap<String, &Function>, error: crate::parallel::Error<crate::ast::Diagnostic>,
+fn borrow_worker_error<'a>(
+    mut functions: impl Iterator<Item = &'a Function>, error: crate::parallel::Error<crate::ast::Diagnostic>,
 ) -> crate::ast::Diagnostic {
     match error {
         crate::parallel::Error::Work(error) => error,
         crate::parallel::Error::Resource(error) => {
-            let path = functions.values().find_map(|function| function.uses.first()
+            let path = functions.find_map(|function| function.uses.first()
                 .map(|usage| usage.source.path.as_path()))
                 .unwrap_or_else(|| std::path::Path::new("<borrow-solver>"));
             crate::compiler::diagnostic(path, error)
@@ -2445,7 +2449,7 @@ fn converge(
                 (output, value)
             }).collect::<Outputs>();
             let access = stored_outputs(worker, &mut evaluation, &exposed, || &parameters)
-                .map_err(|error| borrow_worker_error(functions, error))?;
+                .map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
             // 来源条件按语义收敛；等价路径的重新组合不是新的调用合同。
             let interface_changed = access != state.interface.access || outputs.iter().any(|(output, value)| {
                 let old = &state.interface.outputs[output];
@@ -2457,7 +2461,7 @@ fn converge(
             Ok((interface_changed || loops != state.loops || entries != state.entries)
                 .then_some(ConvergenceUpdate { name, loops, entries, outputs, stored: access, interface_changed }))
 
-        }).map_err(|error| borrow_worker_error(functions, error))?;
+        }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
         let changed = changed.into_iter().flatten().collect::<Vec<_>>();
         let interfaces: BTreeSet<_> = changed.iter().filter_map(|update| {
             update.interface_changed.then_some(update.name.as_str())
@@ -2601,11 +2605,28 @@ pub(super) fn solve_views(
     }).collect())
 }
 
-pub(super) fn solve_range_memory(
+pub(super) fn solve_range_memory<'a>(
     worker: &crate::compiler::Worker,
-    functions: &BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
-) -> Result<BTreeMap<String, MemoryEffects>> {
-    Ok(solve(worker, functions, closed, |_, _| false, None)?.memory)
+    ranges: impl ExactSizeIterator<Item = (usize, &'a Function)> + Clone + Send,
+    closed: BTreeMap<String, Interface>,
+) -> Result<Vec<(usize, MemoryEffects)>> {
+    let known = States {
+        functions: closed.into_iter().map(|(name, interface)|
+            (name, State { interface, ..State::default() })).collect(),
+        observe: None,
+    };
+    crate::parallel::try_map(worker, ranges.clone(), Clone::clone, |worker, (index, function)| {
+        let inputs = used_loop_inputs(function, |callee| {
+            let interface = &known[callee].interface;
+            !interface.access.is_empty() || !interface.initialization.is_empty()
+        });
+        let state = State {
+            loops: relation::Graph::loops(&inputs, function, "", &known),
+            ..State::default()
+        };
+        let (memory, _) = finish_function(worker, function, &state, &known)?;
+        Ok((index, memory))
+    }).map_err(|error| borrow_worker_error(ranges.map(|(_, function)| function), error))
 }
 
 struct Solved<'a> {
@@ -2743,8 +2764,8 @@ fn solve<'a>(
     converge_initializations(worker, functions, &mut known)?;
     converge_access(worker, functions, &mut known, &owns_input)?;
     let results = crate::parallel::try_map(worker, functions, Clone::clone,
-        |worker, (name, function)| finish_function(worker, name, function, &known),
-    ).map_err(|error| borrow_worker_error(functions, error))?;
+        |worker, (name, function)| finish_function(worker, function, &known[name], &known),
+    ).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
     let mut memory = BTreeMap::new();
     let mut scalar_values = BTreeMap::new();
     for (name, (effects, values)) in functions.keys().zip(results) {
@@ -2811,10 +2832,9 @@ fn prepare_returned_writes(
 }
 
 fn finish_function(
-    worker: &crate::compiler::Worker, name: &str, function: &Function, known: &States<'_>,
+    worker: &crate::compiler::Worker, function: &Function, state: &State<'_>, known: &States<'_>,
 ) -> Result<(MemoryEffects, Option<ScalarValues>)> {
     let _required_scope = bounds::required_scope();
-    let state = &known[name];
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
         loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),

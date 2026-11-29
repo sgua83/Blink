@@ -2668,12 +2668,9 @@ fn resolve_range_views(
             closed.insert(callee.clone(), view_outputs(contract));
         }
     }
-    let names = scopes.keys().map(|&index| (format!("{}@range{index}", program.name), index))
-        .collect::<BTreeMap<_, _>>();
-    let functions = names.iter().map(|(name, index)| (name.clone(), &scopes[index].view_model))
-        .collect::<BTreeMap<_, _>>();
-    for (name, memory) in view_contracts::solve_range_memory(worker, &functions, closed)? {
-        let stage = &mut program.stages[names[&name]];
+    let ranges = scopes.iter().map(|(&index, scope)| (index, &scope.view_model));
+    for (index, memory) in view_contracts::solve_range_memory(worker, ranges, closed)? {
+        let stage = &mut program.stages[index];
         address::apply_memory(&mut stage.code, &memory, &stage.locals);
     }
     Ok(())
