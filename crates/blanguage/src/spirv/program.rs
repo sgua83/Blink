@@ -1,6 +1,6 @@
 //! 编译完整阶段及实际消费的集合／间接启动入口；GPU 资源装载不再调用 Shader 发射器。
 use super::*;
-use crate::spirv::{ScanShader, scan_shaders};
+use crate::spirv::image::ScanShape;
 use std::{ffi::c_void, ops::Deref};
 
 pub fn compile_program<P: Deref<Target = Program>>(program: P) -> Result<ProgramImage<P>, String> {
@@ -52,16 +52,13 @@ enum EntryKernel { None, PrepareMain, PrepareTail, PrepareAdd, Temporary, Main, 
 
 #[repr(C)]
 struct StageEntryInput {
-    operation: EntryOperation,
-    selected: u32,
+    shape: ScanShape,
     prefix: u32,
     root_add: u32,
     keys: usize,
     prefix_binding: usize,
     prefix_word: u32,
-    root_scan: ScanShader,
-    tail_scan: ScanShader,
-    single_group: u32,
+    workgroup_width: u32,
 }
 
 #[repr(C)]
@@ -100,24 +97,20 @@ pub(crate) fn compile_stage(
     let (tile_layout, inputs) = shader_stage_inputs(stage);
     // Stage metadata describes the logical input words; the shader loads each placed wide cell once.
     let mut layout = ExecutionStage::from_stage(stage, crate::ir::dataflow::input_snapshot_words(&inputs));
-    let can_use_single_group = program.buffers[stage.domain].count
-        .is_none_or(|count| count <= layout.workgroup_width());
     let features = ProgramShaderFeatures::new(requirements, buffers);
-    let operation = EntryOperation::from(&stage.operation);
     let (root_add, keys) = match &stage.operation {
         Operation::ScanExclusive(scan) => (scan.needs_root_add(program), 0),
         Operation::CustomScan(scan) => (scan.needs_root_add(program), 0),
         Operation::StableSort(sort) => (false, sort.keys.len()),
         _ => (false, 0),
     };
-    let [root_scan, tail_scan] = scan_shaders(
-        operation, stage.selection.is_some(), program.buffers[stage.domain].count,
+    let shape = ScanShape::new(
+        (&stage.operation).into(), stage.selection.is_some(), program.buffers[stage.domain].count,
     );
     let (prefix_binding, prefix_word) = stage.prefix.map_or((0, 0), |prefix| (prefix.binding, prefix.word));
     let input = StageEntryInput {
-        operation, selected: u32::from(stage.selection.is_some()), prefix: u32::from(stage.prefix.is_some()),
-        root_add: u32::from(root_add), keys, prefix_binding, prefix_word, root_scan, tail_scan,
-        single_group: u32::from(can_use_single_group),
+        shape, prefix: u32::from(stage.prefix.is_some()), root_add: u32::from(root_add),
+        keys, prefix_binding, prefix_word, workgroup_width: layout.workgroup_width(),
     };
     let mut code = StageCode {
         main: Vec::new(), tail: None, scan_add: None, finish: None, dispatch: None, selector: None, additional: None,

@@ -1,6 +1,7 @@
 module bootstrap.spirv_envelope;
 import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion;
+import spirv.scan_roles;
 
 const u32 CAPABILITIES = 21;
 const array<u32,CAPABILITIES> CAPABILITY_CODES = array<u32,CAPABILITIES>(
@@ -6260,8 +6261,6 @@ StageEntries stage_entries(u32 operation,u32 selected,u32 prefix,u32 root_add,us
 const u32 ENTRY_SUMMARY = 1;
 const u32 ENTRY_RANKS = 2;
 const u32 ENTRY_SHARED_FACTS = 4;
-const u32 SCAN_TERMINAL = 1;
-const u32 SCAN_BOTH = 2;
 
 bool argument_pass(EntryPass pass) on cpu {
     return pass == EntryPass::DispatchArguments || pass == EntryPass::SelectionArguments;
@@ -6282,7 +6281,7 @@ bool send_stage_entry(StageEntrySink sink, EntryPass pass, EntryOutput output, E
     return sink.emit(sink.context, StageEntryRequest(shader_pass(pass, parameter, word), output, kernel, flags)) != 0;
 }
 
-StageEntryRequest sort_stage_entry(usize index, u32 root, u32 tail, u32 shared) on cpu {
+StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared) on cpu {
     EntryPass pass = EntryPass::SortGather;
     u32 flags = shared | ENTRY_SUMMARY;
     usize parameter = 0u64;
@@ -6294,10 +6293,10 @@ StageEntryRequest sort_stage_entry(usize index, u32 root, u32 tail, u32 shared) 
         parameter = (index - 8u64) * 4u64;
     } else if (index == 16u64) {
         pass = EntryPass::SortScan;
-        if (root == SCAN_TERMINAL) { flags = shared; }
+        if (roles.root == ScanShader::Terminal) { flags = shared; }
     } else if (index == 17u64) {
         pass = EntryPass::ScanTail;
-        if (tail == SCAN_TERMINAL) { flags = shared; }
+        if (roles.tail == ScanShader::Terminal) { flags = shared; }
     } else if (index == 18u64) {
         pass = EntryPass::ScanAdd;
     } else if (index >= 20u64) {
@@ -6308,8 +6307,11 @@ StageEntryRequest sort_stage_entry(usize index, u32 root, u32 tail, u32 shared) 
     return StageEntryRequest(shader_pass(pass, parameter, 0), EntryOutput::Additional, EntryKernel::None, flags);
 }
 
-extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) on cpu requires nonzero(sink.emit) {
-    StageEntries entries = stage_entries(input.operation, input.selected, input.prefix, input.root_add, input.keys);
+extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) on cpu
+    requires nonzero(sink.emit) requires nonzero(input.shape.width) {
+    StageEntries entries = stage_entries(u32(input.shape.operation), input.shape.selected,
+        input.prefix, input.root_add, input.keys);
+    ScanRoles roles = scan_roles(input.shape);
     bool custom = entries.original_main == 0;
     u32 shared = custom ? 0 : ENTRY_SHARED_FACTS;
     u32 summary = shared | ENTRY_SUMMARY;
@@ -6317,18 +6319,18 @@ extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) o
     bool selected = entries.dispatch == 2;
     usize index = 0u64;
     while (index < entries.sort_passes) {
-        StageEntryRequest request = sort_stage_entry(index, input.root_scan, input.tail_scan, shared);
+        StageEntryRequest request = sort_stage_entry(index, roles, shared);
         if (sink.emit(sink.context, request) == 0) { return; }
         index += 1u64;
     }
 
-    u32 main_flags = selected || sorting || input.root_scan != SCAN_TERMINAL ? summary : shared;
+    u32 main_flags = selected || sorting || roles.root != ScanShader::Terminal ? summary : shared;
     if (!send_stage_entry(sink, EntryPass::Main, EntryOutput::Main,
         custom ? EntryKernel::PrepareMain : EntryKernel::None, main_flags, 0u64, 0)) { return; }
 
     if (entries.tail != 0) {
         EntryPass pass = entries.tail == 1 ? EntryPass::ReductionTail : EntryPass::ScanTail;
-        u32 flags = input.tail_scan != SCAN_TERMINAL ? summary : shared;
+        u32 flags = roles.tail != ScanShader::Terminal ? summary : shared;
         if (!send_stage_entry(sink, pass, EntryOutput::Tail,
             custom ? EntryKernel::PrepareTail : EntryKernel::None, flags, 0u64, 0)) { return; }
     }
@@ -6353,24 +6355,25 @@ extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) o
             output = EntryOutput::Scatter;
         } else if (entries.finish == 3) {
             output = EntryOutput::SegmentedFinish;
-            if (input.single_group != 0 && !send_stage_entry(sink, EntryPass::SegmentedSingleGroup,
+            bool single_group = input.shape.fixed == 0 || input.shape.count <= input.workgroup_width;
+            if (single_group && !send_stage_entry(sink, EntryPass::SegmentedSingleGroup,
                 EntryOutput::Additional, kernel, summary, 0u64, 0)) { return; }
         }
         if (!send_stage_entry(sink, pass, output, kernel, summary, 0u64, 0)) { return; }
     }
 
-    if (input.root_scan == SCAN_BOTH) {
+    if (roles.root == ScanShader::Both) {
         EntryPass pass = sorting ? EntryPass::SortScan : (selected ? EntryPass::SelectionScan : EntryPass::Main);
         if (!send_stage_entry(sink, pass, EntryOutput::Additional,
             custom ? EntryKernel::Main : EntryKernel::None, shared, 0u64, 0)) { return; }
     }
-    if (input.tail_scan == SCAN_BOTH && !send_stage_entry(sink, EntryPass::ScanTail, EntryOutput::Additional,
+    if (roles.tail == ScanShader::Both && !send_stage_entry(sink, EntryPass::ScanTail, EntryOutput::Additional,
         custom ? EntryKernel::Tail : EntryKernel::None, shared, 0u64, 0)) { return; }
 
     if (selected) {
         if (!send_stage_entry(sink, EntryPass::SelectionArguments, EntryOutput::Dispatch,
             EntryKernel::None, summary, 0u64, 0)) { return; }
-        u32 flags = input.root_scan != SCAN_TERMINAL ? summary : shared;
+        u32 flags = roles.root != ScanShader::Terminal ? summary : shared;
         send_stage_entry(sink, EntryPass::SelectionScan, EntryOutput::Selector, EntryKernel::None, flags, 0u64, 0);
     } else if (entries.dispatch == 1) {
         send_stage_entry(sink, EntryPass::DispatchArguments, EntryOutput::Dispatch,

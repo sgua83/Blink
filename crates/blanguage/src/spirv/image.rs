@@ -75,7 +75,7 @@ pub fn sort_histogram_count(count: u32) -> u32 {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct ScanShape {
+pub(super) struct ScanShape {
     operation: EntryOperation,
     selected: u32,
     count: u32,
@@ -84,28 +84,12 @@ struct ScanShape {
 }
 
 impl ScanShape {
-    fn new(operation: EntryOperation, selected: bool, count: Option<u32>) -> Self {
+    pub(super) fn new(operation: EntryOperation, selected: bool, count: Option<u32>) -> Self {
         Self {
             operation, selected: u32::from(selected),
             count: count.unwrap_or_default(), fixed: u32::from(count.is_some()), width: SCAN_WIDTH,
         }
     }
-}
-
-#[cfg(feature = "compiler")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Returned by the B scan-role query.
-#[repr(u32)]
-pub(crate) enum ScanShader { Summary, Terminal, Both }
-
-#[cfg(feature = "compiler")]
-#[repr(C)]
-struct ScanRoles { root: ScanShader, tail: ScanShader }
-
-#[cfg(feature = "compiler")]
-pub(crate) fn scan_shaders(operation: EntryOperation, selected: bool, count: Option<u32>) -> [ScanShader; 2] {
-    let roles = unsafe { scan_roles(ScanShape::new(operation, selected, count)) };
-    [roles.root, roles.tail]
 }
 
 #[repr(C)]
@@ -144,9 +128,6 @@ struct AdditionalEntries {
 unsafe extern "C" {
     #[link_name = "spirv.scan_roles::histogram_count"]
     fn histogram_count(count: u32, width: u32) -> u32;
-    #[cfg(feature = "compiler")]
-    #[link_name = "spirv.scan_roles::scan_roles"]
-    fn scan_roles(shape: ScanShape) -> ScanRoles;
     #[link_name = "spirv.scan_roles::additional_entries"]
     fn additional_entries(input: StageShaders, context: *const c_void,
         additional: unsafe extern "C" fn(*const c_void, usize) -> ShaderWords) -> AdditionalEntries;

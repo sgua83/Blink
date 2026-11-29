@@ -2,6 +2,7 @@ module bootstrap.spirv_envelope;
 import bootstrap.ir_dataflow;
 import codec.builtin_type;
 import bootstrap.scalar_fold;
+import spirv.scan_roles;
 
 struct Features {
     u32 atomic64;
@@ -991,15 +992,16 @@ enum EntryKernel:u32 {
     Main=5; Tail=6; Add=7;
 };
 struct StageEntryInput {
-    u32 operation; u32 selected; u32 prefix; u32 root_add;
+    ScanShape shape; u32 prefix; u32 root_add;
     usize keys; usize prefix_binding; u32 prefix_word;
-    u32 root_scan; u32 tail_scan; u32 single_group;
+    u32 workgroup_width;
 };
 struct StageEntryRequest {
     ShaderPass pass; EntryOutput output; EntryKernel kernel; u32 flags;
 };
 struct StageEntrySink { address context; cfn<u32,address,StageEntryRequest> emit; };
-extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) on cpu requires nonzero(sink.emit);
+extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) on cpu
+    requires nonzero(sink.emit) requires nonzero(input.shape.width);
 
 struct WorkgroupLayout { u32 scan; u32 local_index; u32 ranks; u32 words; };
 struct ScanParameters {
