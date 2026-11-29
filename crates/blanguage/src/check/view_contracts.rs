@@ -2287,12 +2287,13 @@ fn converge_access(
                 }
             }
             let normalize = groups.get(name.as_str()).is_some_and(|members| {
-                // A finite self entry with no internal task projection consumes
-                // stable local and external contributions, with no access feedback.
-                members.len() > 1 || !components.contains_key(name.as_str()) ||
-                    call_accesses[name.as_str()].keys().any(|&index| {
-                        functions[name].calls[index].function == *name
+                // Finite entries consume local and external requirements directly.
+                // Only internal task projections feed new access back into their group.
+                !components.contains_key(name.as_str()) || members.iter().any(|&member| {
+                    call_accesses[member].keys().any(|&index| {
+                        members.contains(&functions[member].calls[index].function.as_str())
                     })
+                })
             });
             let next = access.into_iter().map(|(value, when)| {
                 let when = if normalize { normalized_condition(when) } else { when };
