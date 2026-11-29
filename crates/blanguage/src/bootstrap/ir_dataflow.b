@@ -717,22 +717,26 @@ usize compact_registers(Span values,address marks) on cpu {
 extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.next)
  requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.rewrite.inspect) {
- compact_roots(input.inputs,input.register_map,0);compact_roots(input.outputs,input.register_map,0);
- compact_marks(input.code,input.register_map,input.local_map,host.ir);
- number_used_slots(input.register_map,u64(input.registers.count));
- number_used_slots(input.local_map,u64(input.local_count));
- usize kept=compact_registers(input.registers,input.register_map);
+ ReadStorage maps=ReadStorage(address(),0u64);
+ reserve_reads(maps,input.registers.count+input.local_count,size_of<usize>(),READ_HEAP_ZERO);
+ address register_map=maps.data;
+ address local_map=read_row<usize>(maps,input.registers.count);
+ compact_roots(input.inputs,register_map,0);compact_roots(input.outputs,register_map,0);
+ compact_marks(input.code,register_map,local_map,host.ir);
+ number_used_slots(register_map,u64(input.registers.count));
+ number_used_slots(local_map,u64(input.local_count));
+ usize kept=compact_registers(input.registers,register_map);
  while(true){
   CompactDecl item=host.next(host.context);if(item.present==0){break;}
   if(item.count==0u64){continue;}
   usize begin=item.end-item.count;
-  usize first=compact_index(input.local_map,begin);
-  usize last=compact_index(input.local_map,item.end-1u64);
+  usize first=compact_index(local_map,begin);
+  usize last=compact_index(local_map,item.end-1u64);
   if(first!=0u64&&last==first+item.count-1u64){host.whole(host.context,last);}
   else{
    usize index=0u64;
    while(index<item.count){
-    usize position=compact_index(input.local_map,begin+index);
+    usize position=compact_index(local_map,begin+index);
     if(position!=0u64){host.scalar(host.context,index,position);}
     index+=1u64;
    }
@@ -740,8 +744,9 @@ extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
  }
  // No read-only instruction view or original local declaration remains live.
  rewrite_compact(RewriteSpan(input.code.data,input.code.count,input.code.stride),host.rewrite,
-  input.register_map,input.local_map);
- compact_roots(input.inputs,input.register_map,1);compact_roots(input.outputs,input.register_map,1);
+  register_map,local_map);
+ compact_roots(input.inputs,register_map,1);compact_roots(input.outputs,register_map,1);
+ release_reads(maps);
  return kept;
 }
 

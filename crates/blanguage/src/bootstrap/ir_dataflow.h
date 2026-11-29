@@ -207,7 +207,7 @@ struct RewriteView {
 struct RewriteHost { cfn<RewriteView,RewriteNode> ensures memory(read) inspect; };
 struct CompactInput {
  Span code; Span registers; Span inputs; Span outputs;
- address register_map; address local_map; usize local_count;
+ usize local_count;
 };
 struct CompactDecl { u32 present; usize end; usize count; };
 struct CompactHost {

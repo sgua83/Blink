@@ -13,7 +13,7 @@ impl Span {
 #[repr(C)]
 struct Input {
     code: Span, registers: Span, inputs: Span, outputs: Span,
-    register_map: *mut usize, local_map: *mut usize, local_count: usize,
+    local_count: usize,
 }
 #[repr(C)]
 struct Declaration { present: u32, end: usize, count: usize }
@@ -54,8 +54,7 @@ unsafe extern "C" fn scalar(context: *mut State, index: usize, end: usize) {
 }
 pub(super) fn run(code: &mut [Inst], registers: &mut Vec<Scalar>,
     locals: &mut BTreeMap<usize, Ty>, inputs: &mut [Reg], outputs: &mut [Reg]) {
-    let mut register_map = vec![0; registers.len()];
-    let mut local_map = vec![0; locals.last_key_value().map_or(0, |(&end, _)| end)];
+    let local_count = locals.last_key_value().map_or(0, |(&end, _)| end);
     let code_count = code.len();
     let code = code.as_mut_ptr();
     let mut state = State {
@@ -66,8 +65,7 @@ pub(super) fn run(code: &mut [Inst], registers: &mut Vec<Scalar>,
         code: Span { data: code.cast(), count: code_count, stride: size_of::<Inst>() },
         registers: Span::write(registers),
         inputs: Span::write(inputs), outputs: Span::write(outputs),
-        register_map: register_map.as_mut_ptr(), local_map: local_map.as_mut_ptr(),
-        local_count: local_map.len(),
+        local_count,
     };
     // Scalar records are Copy. B reads each original record before its stable
     // in-place move; the original Vec is resized after the last B consumer.
