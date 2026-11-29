@@ -10,7 +10,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::c_void,
     ptr,
-    sync::Arc,
 };
 
 type Slot = *mut c_void;
@@ -1198,7 +1197,7 @@ unsafe extern "C" fn required_adopt(context: Slot, output: Slot) -> Borrowed {
     match state.required.take().unwrap() {
         super::QueryFacts::Borrowed(facts) => ptr::from_ref(facts).cast(),
         super::QueryFacts::Owned(facts) => {
-            unsafe { *output.cast::<Facts>() = Arc::unwrap_or_clone(facts); }
+            unsafe { *output.cast::<Facts>() = facts.into_facts(); }
             output.cast_const()
         }
     }
@@ -1219,7 +1218,7 @@ unsafe extern "C" fn required_conflict(roots: &super::EqualityRoots, environment
 }
 
 struct RequiredEvaluation<'a, 'b> {
-    common_equalities: Option<std::cell::OnceCell<Arc<Facts>>>,
+    common_equalities: Option<std::cell::OnceCell<super::SharedFacts>>,
     nodes: *mut RequiredResult<'a>,
     environment: &'b Facts,
     members: &'b Members<'b>,
@@ -1245,7 +1244,7 @@ unsafe extern "C" fn required_leaf(slot: Slot, id: usize, facts: Borrowed) -> u3
     let required = if required.is_disjoint(evaluation.environment) {
         super::QueryFacts::Borrowed(required)
     } else {
-        super::QueryFacts::Owned(Arc::new(required.difference(evaluation.environment).into_facts()))
+        super::QueryFacts::Owned(super::SharedFacts::new(required.difference(evaluation.environment).into_facts()))
     };
     let value = if super::cross_conflict(evaluation.environment, &required, false) {
         None

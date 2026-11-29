@@ -1,6 +1,6 @@
 //! B merges both feasible alternatives. Rust retains the original query result owners.
-use super::{Facts, QueryFacts, equality::{MemberStorage, Members, Roots}};
-use std::{cell::OnceCell, ptr, sync::Arc};
+use super::{Facts, QueryFacts, SharedFacts, equality::{MemberStorage, Members, Roots}};
+use std::{cell::OnceCell, ptr};
 
 #[repr(C)]
 struct Side {
@@ -13,7 +13,7 @@ impl Side {
         match facts {
             QueryFacts::Borrowed(facts) => Self { facts: ptr::from_ref(*facts), writable: 0 },
             QueryFacts::Owned(facts) => {
-                if let Some(unique) = Arc::get_mut(facts) {
+                if let Some(unique) = facts.get_mut() {
                     return Self { facts: ptr::from_mut(unique), writable: 1 };
                 }
                 Self { facts: ptr::from_ref(facts.as_ref()), writable: 0 }
@@ -47,7 +47,7 @@ unsafe extern "C" {
 pub(super) fn either<'a>(
     environment: &Facts,
     members: &Members<'_>,
-    cache: Option<&OnceCell<Arc<Facts>>>,
+    cache: Option<&OnceCell<SharedFacts>>,
     a: Option<QueryFacts<'a>>,
     b: Option<QueryFacts<'a>>,
 ) -> Option<QueryFacts<'a>> {
@@ -70,12 +70,12 @@ pub(super) fn either<'a>(
         left: Side::prepare(&mut a), right: Side::prepare(&mut b), cached, new_cache,
     }, &mut output) };
     if result.cache_created != 0 {
-        cache.unwrap().get_or_init(|| Arc::new(shared));
+        cache.unwrap().get_or_init(|| SharedFacts::new(shared));
     }
     Some(match result.kind {
-        ResultKind::Owned => QueryFacts::Owned(Arc::new(output)),
+        ResultKind::Owned => QueryFacts::Owned(SharedFacts::new(output)),
         ResultKind::Left => a,
         ResultKind::Right => b,
-        ResultKind::Shared => QueryFacts::Owned(Arc::clone(cache.unwrap().get().unwrap())),
+        ResultKind::Shared => QueryFacts::Owned(cache.unwrap().get().unwrap().clone()),
     })
 }

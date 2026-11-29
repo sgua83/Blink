@@ -166,6 +166,38 @@ extern "C" void clause_release(address payload) on cpu {
     if (pending.records != address()) { HeapFree(GetProcessHeap(),0,pending.records); }
 }
 
+extern "C" address query_facts_read(address owner) on cpu {
+    return payload_fields(owner);
+}
+
+extern "C" address query_facts_unique(address owner) on cpu {
+    let strong = atomic_load(unsafe_position<atomic<u64>>(strong_at(owner)), acquire);
+    if (strong != 1u64) { return address(); }
+    let identities = atomic_load(unsafe_position<atomic<u64>>(identities_at(owner)), acquire);
+    return identities == 1u64 ? payload_fields(owner) : address();
+}
+
+extern "C" MutableQueryFacts query_facts_make_unique(address owner) on cpu {
+    let unique = query_facts_unique(owner);
+    if (unique != address()) { return MutableQueryFacts(owner, unique); }
+    OrderedTree copy = OrderedTree(address(), 0u64, 0u64, 0u64);
+    fact_tree_copy(payload_fields(owner), address_of(copy));
+    let replacement = clause_facts(address_of(copy));
+    clause_release(owner);
+    return MutableQueryFacts(replacement, payload_fields(replacement));
+}
+
+extern "C" void query_facts_take(address owner,address output) on cpu {
+    let unique = query_facts_unique(owner);
+    if (unique == address()) {
+        fact_tree_copy(payload_fields(owner), output);
+    } else {
+        unsafe_position<OrderedTree>(output) = unsafe_position<OrderedTree>(unique);
+        unsafe_position<OrderedTree>(unique) = OrderedTree(address(), 0u64, 0u64, 0u64);
+    }
+    clause_release(owner);
+}
+
 address retain_payload(address payload) on cpu {
     clause_retain(payload);
     return payload;

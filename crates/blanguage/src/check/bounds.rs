@@ -44,7 +44,7 @@ mod integer;
 mod contract;
 mod codec;
 pub(super) use contract::Normalizer;
-use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop, sync::Arc};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, mem::ManuallyDrop};
 
 pub(super) fn required_scope() -> impl Drop {
     required_roots::scope()
@@ -344,9 +344,56 @@ struct RequiredFacts {
 }
 // 固定点环境只由本轮持有；节点仅交接环境之外的事实，保持到最后消费。
 #[derive(Clone)]
+struct SharedFacts(Clause);
+
+#[repr(C)]
+struct MutableQueryFacts {
+    owner: std::ptr::NonNull<StoredClause>,
+    facts: std::ptr::NonNull<Facts>,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.clause_storage::query_facts_read"]
+    fn query_facts_read(owner: *mut std::ffi::c_void) -> *const Facts;
+    #[link_name = "bootstrap.clause_storage::query_facts_unique"]
+    fn query_facts_unique(owner: *mut std::ffi::c_void) -> *mut Facts;
+    #[link_name = "bootstrap.clause_storage::query_facts_make_unique"]
+    fn query_facts_make_unique(owner: *mut std::ffi::c_void) -> MutableQueryFacts;
+    #[link_name = "bootstrap.clause_storage::query_facts_take"]
+    fn query_facts_take(owner: *mut std::ffi::c_void, output: &mut Facts);
+}
+
+impl SharedFacts {
+    fn new(facts: Facts) -> Self {
+        let mut facts = ManuallyDrop::new(facts);
+        Self(Clause(unsafe { std::ptr::NonNull::new_unchecked(clause_facts(&mut *facts)) }))
+    }
+
+    fn as_ref(&self) -> &Facts {
+        unsafe { &*query_facts_read(self.0.raw()) }
+    }
+
+    fn get_mut(&mut self) -> Option<&mut Facts> {
+        unsafe { query_facts_unique(self.0.raw()).as_mut() }
+    }
+
+    fn make_mut(&mut self) -> &mut Facts {
+        let mut unique = unsafe { query_facts_make_unique(self.0.raw()) };
+        self.0.0 = unique.owner;
+        unsafe { unique.facts.as_mut() }
+    }
+
+    fn into_facts(self) -> Facts {
+        let mut result = Facts::new();
+        unsafe { query_facts_take(self.0.into_raw(), &mut result); }
+        result
+    }
+}
+
+#[derive(Clone)]
 enum QueryFacts<'a> {
     Borrowed(&'a Facts),
-    Owned(Arc<Facts>),
+    Owned(SharedFacts),
 }
 impl<'a> std::ops::Deref for QueryFacts<'a> {
     type Target = Facts;
@@ -354,7 +401,7 @@ impl<'a> std::ops::Deref for QueryFacts<'a> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(facts) => facts,
-            Self::Owned(facts) => facts,
+            Self::Owned(facts) => facts.as_ref(),
         }
     }
 }
@@ -362,9 +409,9 @@ impl QueryFacts<'_> {
     fn extend(&mut self, incoming: impl IntoIterator<Item = Fact>) {
         match self {
             Self::Borrowed(facts) => {
-                *self = Self::Owned(Arc::new(facts.iter().copied().chain(incoming).collect()));
+                *self = Self::Owned(SharedFacts::new(facts.iter().copied().chain(incoming).collect()));
             }
-            Self::Owned(facts) => Arc::make_mut(facts).extend(incoming),
+            Self::Owned(facts) => facts.make_mut().extend(incoming),
         }
     }
 }
@@ -2456,7 +2503,7 @@ fn combine_facts<'a>(mut a: QueryFacts<'a>, mut b: QueryFacts<'a>) -> Option<Que
     }
     if a.len() < b.len() { std::mem::swap(&mut a, &mut b); }
     if let QueryFacts::Borrowed(facts) = &a {
-        return Some(QueryFacts::Owned(Arc::new(facts.union(&b).into_facts())));
+        return Some(QueryFacts::Owned(SharedFacts::new(facts.union(&b).into_facts())));
     }
     a.extend(b.iter().copied());
     Some(a)
