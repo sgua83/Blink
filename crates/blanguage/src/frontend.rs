@@ -821,29 +821,22 @@ pub(crate) fn read_world<'a>(
     world.build_declarations = build_declarations;
     Ok((world, entry, requests))
 }
-pub(crate) async fn validate_types(world: &World) -> Result<()> {
-    for name in world.type_sets.keys() {
-        unsafe { world.call(world.validate_type_set(name, &mut BTreeSet::new())).await }?;
-    }
-    for (name, (record, source, module, imports)) in &world.records {
-        generics::validate_record_parameters(record, source)?;
-        unsafe { world.call(generics::for_each_combination(
-            world,
-            &record.types(),
-            &record.values(),
-            (source, record.span(), module, imports),
-            async |arguments, row| {
-                let mut ty = TypeName::named(name);
-                ty.arguments = arguments.into_iter().map(|argument| GenericArgument::Type(argument.syntax))
-                    .chain(row.iter().map(|&value| GenericArgument::Value(Shape::Literal(value))))
-                    .collect();
-                unsafe { world.call(world.ty(&ty, source, record.span(), module, imports)).await }?;
-                Ok(())
-            },
-        )).await }?;
-    }
-
-    Ok(())
+async fn validate_record(world: &World, name: &str, (record, source, module, imports): &RecordDeclaration) -> Result<()> {
+    generics::validate_record_parameters(record, source)?;
+    unsafe { world.call(generics::for_each_combination(
+        world,
+        &record.types(),
+        &record.values(),
+        (source, record.span(), module, imports),
+        async |arguments, row| {
+            let mut ty = TypeName::named(name);
+            ty.arguments = arguments.into_iter().map(|argument| GenericArgument::Type(argument.syntax))
+                .chain(row.iter().map(|&value| GenericArgument::Value(Shape::Literal(value))))
+                .collect();
+            unsafe { world.call(world.ty(&ty, source, record.span(), module, imports)).await }?;
+            Ok(())
+        },
+    )).await }.map(|_| ())
 }
 pub(crate) fn instance_error(mut error: Diagnostic, name: &str) -> Diagnostic {
     if name.contains('<') {

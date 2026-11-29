@@ -2,6 +2,7 @@ module bootstrap.module_load;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.names;
+import bootstrap.declarations;
 
 struct ModuleView {address owner;SignatureNode source;};
 struct LoadInput {
@@ -86,20 +87,20 @@ extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,Sour
     requires nonzero(host.signature) requires nonzero(host.function) requires nonzero(host.domain)
     requires nonzero(host.build_program) requires nonzero(host.application);
 
-enum WorldCheck:u32 { Constant=0; Interface=1; External=2; Types=3; };
-struct WorldFunction { NameBytes name; address definition; };
-struct WorldDeclaration { SignatureNode source; WorldFunction function; u32 present; u32 paired; };
+enum WorldCheck:u32 { Constant=0; Interface=1; External=2; TypeSet=3; Record=4; };
+struct WorldSignature { SignatureNode source; u32 paired; u32 valid; };
 struct WorldPreparation {
     address context;
-    u64 declarations;
-    cfn<WorldDeclaration,address> next;
-    cfn<u32,address,WorldFunction> signature;
+    address functions;
+    address type_sets;
+    address records;
+    cfn<WorldSignature,address,Entry> signature;
     cfn<void,address,u32> track;
     cfn<void,address> finish_interface;
-    cfn<u32,address,WorldCheck,WorldFunction> run;
+    cfn<u32,address,WorldCheck,Entry> run;
 };
 extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.next) requires nonzero(host.signature)
+    requires nonzero(host.signature)
     requires nonzero(host.track) requires nonzero(host.finish_interface) requires nonzero(host.run);
 
 struct ExportRange { Slice arguments; u64 remaining; };

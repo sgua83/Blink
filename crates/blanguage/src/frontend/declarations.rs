@@ -6,7 +6,7 @@ type Address = *mut c_void;
 
 #[repr(C)]
 #[derive(Default)]
-struct Catalog {
+pub(super) struct Catalog {
     slots: Address,
     capacity: u64,
     count: u64,
@@ -14,9 +14,9 @@ struct Catalog {
 }
 
 #[repr(C)]
-struct Entry {
-    name: Bytes,
-    value: Address,
+pub(super) struct Entry {
+    pub(super) name: Bytes,
+    pub(super) value: Address,
 }
 
 #[repr(C)]
@@ -115,6 +115,8 @@ impl<T> Deref for OrderedDirectory<T> {
 }
 
 impl<T> OrderedDirectory<T> {
+    pub(super) fn catalog(&self) -> &Catalog { &self.0.catalog }
+
     pub(crate) fn len(&self) -> usize { self.catalog.count as usize }
 
     pub(crate) fn iter(&self) -> Iter<'_, T> {

@@ -276,34 +276,27 @@ fn load_provider<'a>(
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct WorldFunction {
-    name: crate::names::Bytes,
-    definition: *const c_void,
-}
-
-#[repr(C)]
-struct WorldDeclaration {
+struct WorldSignature {
     source: wire::SignatureNode,
-    function: WorldFunction,
-    present: u32,
     paired: u32,
+    valid: u32,
 }
 
 #[allow(dead_code)] // The check kind is selected by B.
 #[repr(u32)]
 #[derive(Clone, Copy)]
-enum WorldCheck { Constant, Interface, External, Types }
+enum WorldCheck { Constant, Interface, External, TypeSet, Record }
 
 #[repr(C)]
 struct WorldPreparation {
     context: *mut c_void,
-    declarations: u64,
-    next: unsafe extern "C" fn(*mut c_void) -> WorldDeclaration,
-    signature: unsafe extern "C" fn(*mut c_void, WorldFunction) -> u32,
+    functions: *const declarations::Catalog,
+    type_sets: *const declarations::Catalog,
+    records: *const declarations::Catalog,
+    signature: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> WorldSignature,
     track: unsafe extern "C" fn(*mut c_void, u32),
     finish_interface: unsafe extern "C" fn(*mut c_void),
-    run: unsafe extern "C" fn(*mut c_void, WorldCheck, WorldFunction) -> u32,
+    run: unsafe extern "C" fn(*mut c_void, WorldCheck, declarations::Entry) -> u32,
 }
 
 unsafe extern "C" {
@@ -311,49 +304,26 @@ unsafe extern "C" {
     fn prepare_world_b(host: WorldPreparation) -> u64;
 }
 
-struct WorldChecks<'a, 'w> {
+struct WorldChecks<'w> {
     world: &'w mut World,
-    declarations: declarations::Iter<'a, Arc<Definition>>,
     bindings: Option<Arc<generics::Bindings>>,
     track_constants: bool,
     error: Option<Diagnostic>,
 }
 
-unsafe extern "C" fn next_declaration(raw: *mut c_void) -> WorldDeclaration {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_, '_>>() };
-    if let Some((name, definition)) = checks.declarations.next() {
-        WorldDeclaration {
-            source: definition.function.signature_node(),
-            function: WorldFunction {
-                name: crate::names::Bytes::new(name),
-                definition: std::ptr::from_ref(definition).cast(),
-            },
-            present: 1,
-            paired: u32::from(definition.interface_declaration.is_some()),
-        }
-    } else {
-        WorldDeclaration {
-            source: wire::SignatureNode { storage: wire::StorageView {
-                nodes: std::ptr::null_mut(), node_bytes: 0,
-                text: std::ptr::null_mut(), text_bytes: 0,
-                source: std::ptr::null_mut(), source_bytes: 0,
-            }, offset: 0 },
-            function: WorldFunction { name: crate::names::Bytes::absent(), definition: std::ptr::null() },
-            present: 0,
-            paired: 0,
-        }
+unsafe extern "C" fn check_signature(raw: *mut c_void, item: declarations::Entry) -> WorldSignature {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
+    checks.error = generics::validate_declaration(definition).err();
+    WorldSignature {
+        source: definition.function.signature_node(),
+        paired: u32::from(definition.interface_declaration.is_some()),
+        valid: u32::from(checks.error.is_none()),
     }
 }
 
-unsafe extern "C" fn check_signature(raw: *mut c_void, function: WorldFunction) -> u32 {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_, '_>>() };
-    let definition = unsafe { &*function.definition.cast::<Arc<Definition>>() };
-    checks.error = generics::validate_declaration(definition).err();
-    u32::from(checks.error.is_none())
-}
-
 unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_, '_>>() };
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
     if active == 0 {
         checks.world.build_declarations = None;
     } else if checks.track_constants {
@@ -362,26 +332,34 @@ unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
 }
 
 unsafe extern "C" fn finish_interface(raw: *mut c_void) {
-    unsafe { &mut *raw.cast::<WorldChecks<'_, '_>>() }.bindings = None;
+    unsafe { &mut *raw.cast::<WorldChecks<'_>>() }.bindings = None;
 }
 
-impl WorldChecks<'_, '_> {
-    fn run(&mut self, check: WorldCheck, function: WorldFunction) -> Result<()> {
+impl WorldChecks<'_> {
+    fn run(&mut self, check: WorldCheck, item: declarations::Entry) -> Result<()> {
         let world = &*self.world;
         match check {
             WorldCheck::Constant => {
-                let name = unsafe { function.name.text() };
+                let name = unsafe { item.name.text() };
                 unsafe { world.run(world.prepare_constant(name)) }.map(|_| ())
             }
             WorldCheck::Interface => {
-                let definition = unsafe { &*function.definition.cast::<Arc<Definition>>() };
+                let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
                 let bindings = self.bindings.get_or_insert_with(|| Arc::new(generics::Bindings::default()));
                 unsafe { world.run(world.check_interface_types(definition, bindings)) }
             }
-            WorldCheck::Types => unsafe { world.run(super::validate_types(world)) },
+            WorldCheck::TypeSet => {
+                let name = unsafe { item.name.text() };
+                unsafe { world.run(world.validate_type_set(name, &mut BTreeSet::new())) }
+            }
+            WorldCheck::Record => {
+                let name = unsafe { item.name.text() };
+                let record = unsafe { &*item.value.cast::<RecordDeclaration>() };
+                unsafe { world.run(super::validate_record(world, name, record)) }
+            }
             WorldCheck::External => {
-                let name = unsafe { function.name.text() };
-                let definition = unsafe { &*function.definition.cast::<Arc<Definition>>() };
+                let name = unsafe { item.name.text() };
+                let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
                 let instance = unsafe { world.run(generics::instantiate(world, name, definition, Vec::new(), &[])) }?;
                 unsafe { world.run(check::external::check_declaration(world, &instance)) }
             }
@@ -389,9 +367,9 @@ impl WorldChecks<'_, '_> {
     }
 }
 
-unsafe extern "C" fn run_world_check(raw: *mut c_void, check: WorldCheck, function: WorldFunction) -> u32 {
-    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_, '_>>() };
-    checks.error = checks.run(check, function).err();
+unsafe extern "C" fn run_world_check(raw: *mut c_void, check: WorldCheck, item: declarations::Entry) -> u32 {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    checks.error = checks.run(check, item).err();
     u32::from(checks.error.is_none())
 }
 
@@ -401,17 +379,16 @@ pub(super) fn prepare_world(world: &mut World, track_dependencies: bool) -> Resu
     let declarations = Arc::clone(&world.declarations);
     let mut checks = WorldChecks {
         world,
-        declarations: declarations.functions.iter(),
         bindings: None,
         track_constants: track_dependencies,
         error: None,
     };
-    let count = declarations.functions.len() as u64;
     let failed_allocation = unsafe {
         prepare_world_b(WorldPreparation {
             context: std::ptr::from_mut(&mut checks).cast(),
-            declarations: count,
-            next: next_declaration,
+            functions: declarations.functions.catalog(),
+            type_sets: declarations.type_sets.catalog(),
+            records: declarations.records.catalog(),
             signature: check_signature,
             track: track_constants,
             finish_interface,
@@ -420,7 +397,7 @@ pub(super) fn prepare_world(world: &mut World, track_dependencies: bool) -> Resu
     };
     if failed_allocation != 0 {
         std::alloc::handle_alloc_error(
-            std::alloc::Layout::from_size_align(failed_allocation as usize, std::mem::align_of::<WorldFunction>()).unwrap(),
+            std::alloc::Layout::from_size_align(failed_allocation as usize, std::mem::align_of::<declarations::Entry>()).unwrap(),
         );
     }
     checks.error.map_or(Ok(()), Err)

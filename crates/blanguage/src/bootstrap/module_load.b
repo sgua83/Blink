@@ -2,6 +2,7 @@ module bootstrap.module_load;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.names;
+import bootstrap.declarations;
 import codec.builtin_type;
 
 address at(address base,u64 offset) on cpu {return unsafe_address(address_bits(base)+offset);}
@@ -322,13 +323,13 @@ const u32 CHECK_CONSTANT=1;
 const u32 CHECK_INTERFACE=2;
 const u32 CHECK_EXTERNAL=4;
 
-struct PendingCheck { WorldFunction function; u32 kinds; };
+struct PendingCheck { Entry declaration; u32 kinds; };
 
 address pending_at(address rows,u64 index) on cpu {
     return at(rows,index*size_of<PendingCheck>());
 }
 
-u32 required_checks(WorldDeclaration candidate) on cpu {
+u32 required_checks(WorldSignature candidate) on cpu {
     let source=candidate.source;
     let declaration=unsafe_position<FunctionNode>(at(source.storage.nodes,source.offset));
     u32 kinds=0;
@@ -345,7 +346,19 @@ bool run_pending(WorldPreparation host,address rows,u64 count,u32 mask,WorldChec
     u64 index=0u64;
     while (index<count) {
         PendingCheck item=unsafe_position<PendingCheck>(pending_at(rows,index));
-        if ((item.kinds&mask)!=0 && host.run(host.context,check,item.function)==0) { return false; }
+        if ((item.kinds&mask)!=0 && host.run(host.context,check,item.declaration)==0) { return false; }
+        index+=1u64;
+    }
+    return true;
+}
+
+bool run_type_checks(WorldPreparation host,address catalog,WorldCheck check) on cpu
+    requires nonzero(host.run) {
+    let declarations=unsafe_position<Catalog>(catalog);
+    u64 index=0u64;
+    while (index<declarations.count) {
+        let item=ordered_entry(declarations.ordered,index);
+        if (host.run(host.context,check,item)==0) { return false; }
         index+=1u64;
     }
     return true;
@@ -359,28 +372,32 @@ void run_world_checks(WorldPreparation host,address rows,u64 count) on cpu
     bool interfaces=run_pending(host,rows,count,CHECK_INTERFACE,WorldCheck::Interface);
     host.finish_interface(host.context);
     if (!interfaces) { return; }
-    if (host.run(host.context,WorldCheck::Types,WorldFunction(NameBytes(address(),0u64),address()))==0) { return; }
+    if (!run_type_checks(host,host.type_sets,WorldCheck::TypeSet)) { return; }
+    if (!run_type_checks(host,host.records,WorldCheck::Record)) { return; }
     run_pending(host,rows,count,CHECK_EXTERNAL,WorldCheck::External);
 }
 
 extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.next) requires nonzero(host.signature)
+    requires nonzero(host.signature)
     requires nonzero(host.track) requires nonzero(host.finish_interface) requires nonzero(host.run) {
+    let functions=unsafe_position<Catalog>(host.functions);
     address rows=address();
     u64 count=0u64;
     bool valid=true;
-    while (true) {
-        let candidate=host.next(host.context);
-        if (candidate.present==0) { break; }
-        if (host.signature(host.context,candidate.function)==0) { valid=false; break; }
-        u32 kinds=required_checks(candidate);
+    u64 index=0u64;
+    while (index<functions.count) {
+        let item=ordered_entry(functions.ordered,index);
+        index+=1u64;
+        let signature=host.signature(host.context,item);
+        if (signature.valid==0) { valid=false; break; }
+        u32 kinds=required_checks(signature);
         if (kinds==0) { continue; }
         if (address_bits(rows)==0u64) {
-            u64 bytes=host.declarations*size_of<PendingCheck>();
+            u64 bytes=functions.count*size_of<PendingCheck>();
             rows=HeapAlloc(GetProcessHeap(),0,bytes);
             if (address_bits(rows)==0u64) { return bytes; }
         }
-        unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(candidate.function,kinds);
+        unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(item,kinds);
         count+=1u64;
     }
     if (valid) { run_world_checks(host,rows,count); }
