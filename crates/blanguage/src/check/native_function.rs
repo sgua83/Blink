@@ -51,6 +51,8 @@ struct ContractEffect {
     kind: ContractEffectKind,
     access: Access,
     borrow: *const view::Borrow,
+    when: *const bounds::Condition,
+    written: *const bounds::Proof,
 }
 
 unsafe extern "C" fn next_contract_effect(context: *mut c_void) -> ContractEffect {
@@ -58,20 +60,28 @@ unsafe extern "C" fn next_contract_effect(context: *mut c_void) -> ContractEffec
     use view_contracts::Access as Effect;
 
     let items = unsafe { &mut *context.cast::<std::collections::btree_set::Iter<'_, Effect>>() };
-    let none = std::ptr::null();
-    let (kind, access, borrow) = match items.next() {
-        None => (Kind::End, Access::Value, none),
-        Some(Effect::Resource { kind: view::Exclusion::Ownership, .. }) => (Kind::Ownership, Access::Value, none),
-        Some(Effect::Resource { kind: view::Exclusion::Position(_), .. }) => (Kind::Neutral, Access::Value, none),
-        Some(Effect::Resource { .. }) => (Kind::Resource, Access::Value, none),
-        Some(Effect::Memory { access, borrows, .. }) => (Kind::Memory, *access, std::ptr::from_ref(borrows)),
-        Some(Effect::Dataset { access, .. }) => (Kind::Dataset, *access, none),
-        Some(Effect::Position { position, borrows, .. }) if position.written.is_some() =>
-            (Kind::WrittenPosition, Access::Value, std::ptr::from_ref(borrows)),
-        Some(Effect::Position { .. } | Effect::Initialized { .. } | Effect::Stored { .. }) =>
-            (Kind::Neutral, Access::Value, none),
+    let neutral = ContractEffect {
+        kind: Kind::Neutral, access: Access::Value, borrow: std::ptr::null(),
+        when: std::ptr::null(), written: std::ptr::null(),
     };
-    ContractEffect { kind, access, borrow }
+    match items.next() {
+        None => ContractEffect { kind: Kind::End, ..neutral },
+        Some(Effect::Resource { kind: view::Exclusion::Ownership, .. }) =>
+            ContractEffect { kind: Kind::Ownership, ..neutral },
+        Some(Effect::Resource { kind: view::Exclusion::Position(_), .. }) => neutral,
+        Some(Effect::Resource { .. }) => ContractEffect { kind: Kind::Resource, ..neutral },
+        Some(Effect::Memory { access, borrows, when }) =>
+            ContractEffect { kind: Kind::Memory, access: *access, borrow: borrows, when, ..neutral },
+        Some(Effect::Dataset { access, borrows, when, .. }) =>
+            ContractEffect { kind: Kind::Dataset, access: *access, borrow: borrows, when, ..neutral },
+        Some(Effect::Position { position, borrows, when }) => match &position.written {
+            Some(written) => ContractEffect {
+                kind: Kind::WrittenPosition, access: Access::Write, borrow: borrows, when, written,
+            },
+            None => neutral,
+        },
+        Some(Effect::Initialized { .. } | Effect::Stored { .. }) => neutral,
+    }
 }
 
 #[repr(C)]
@@ -160,6 +170,31 @@ unsafe extern "C" {
         next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
         reference: ContractReferenceHost,
     ) -> bool;
+
+    #[link_name = "bootstrap.call_execution::project_contract_memory"]
+    fn project_contract_memory(
+        effects: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
+        output: *mut c_void,
+        project: unsafe extern "C" fn(*mut c_void, ContractEffect) -> bool,
+    ) -> bool;
+}
+
+fn project_contract_writes<F: FnMut(ContractEffect) -> bool>(
+    access: &BTreeSet<view_contracts::Access>,
+    mut project: F,
+) -> bool {
+    unsafe extern "C" fn write<F: FnMut(ContractEffect) -> bool>(output: *mut c_void, effect: ContractEffect) -> bool {
+        (unsafe { &mut *output.cast::<F>() })(effect)
+    }
+
+    let mut effects = access.iter();
+    unsafe {
+        project_contract_memory(
+            std::ptr::from_mut(&mut effects).cast(), next_contract_effect,
+            std::ptr::from_mut(&mut project).cast(), write::<F>,
+        )
+    }
 }
 
 fn contract_access(access: Option<&BTreeSet<view_contracts::Access>>, query: ContractQuery) -> bool {
@@ -605,25 +640,23 @@ impl Builder<'_> {
     }
     #[inline(never)]
     pub(super) fn native_call_memory(&self,name:&str,arguments:&BTreeMap<ValueIdentity,bounds::Proof>,project:impl Fn(usize)->bool)->Option<Vec<(view::Borrow,Option<Access>,Option<bounds::Proof>)>> {
-        let access=self.functions.units.get(name)?.as_ref()?.contract.view_access.as_ref()?;
-        let mut memory=Vec::new();
-        for access in access {
-            let(borrows,when,access,written)=match access {
-                view_contracts::Access::Memory{borrows,when,access}|view_contracts::Access::Dataset{borrows,when,access,..}if access.writes()=>(borrows,when,*access,None),
-                view_contracts::Access::Position{borrows,when,position}if position.written.is_some()=>(borrows,when,Access::Write,position.written.as_ref()),
-                _=>continue,
-            };
-            let path=when.projected_case(true, arguments);
-            if !path.possible(){continue;}
-            if borrows.content_inputs(){return None;}
-            let borrow=borrows.map_sources_at_call(arguments, |source, _| match &source {
-                view::Source::Position(origin)if matches!(&origin.root,address::Root::Parameter(parameter)if project(*parameter))=>view::Borrow::default(),
-                _=>source.at_call(arguments),
+        let access = self.functions.access(name)?;
+        let mut memory = Vec::new();
+        let complete = project_contract_writes(access, |effect| {
+            let (borrows, when, written) = unsafe { (&*effect.borrow, &*effect.when, effect.written.as_ref()) };
+            let path = when.projected_case(true, arguments);
+            if !path.possible() { return true; }
+            if borrows.content_inputs() { return false; }
+            let borrow = borrows.map_sources_at_call(arguments, |source, _| match &source {
+                view::Source::Position(origin) if matches!(&origin.root, address::Root::Parameter(parameter) if project(*parameter)) =>
+                    view::Borrow::default(),
+                _ => source.at_call(arguments),
             });
-            let borrow=self.current_address_borrow(&borrow);
-            memory.push((borrow.restricted(&path),Some(access),written.map(|proof|proof.at_call(arguments))));
-        }
-        Some(memory)
+            let borrow = self.current_address_borrow(&borrow);
+            memory.push((borrow.restricted(&path), Some(effect.access), written.map(|proof| proof.at_call(arguments))));
+            true
+        });
+        complete.then_some(memory)
     }
     async fn native_call(
         &mut self,

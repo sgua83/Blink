@@ -212,7 +212,7 @@ extern "C" InlineStep inline_step(InlineCursor state,InlineFacts facts) on cpu {
 }
 
 bool domain_reads(CallAccess access) on cpu {return access==CallAccess::Read||access==CallAccess::InOut||access==CallAccess::Atomic;}
-bool domain_writes(CallAccess access) on cpu {return access==CallAccess::Write||access==CallAccess::InOut||access==CallAccess::Atomic;}
+bool write_access(CallAccess access) on cpu {return access==CallAccess::Write||access==CallAccess::InOut||access==CallAccess::Atomic;}
 extern "C" DomainParameterStep domain_parameter_step(DomainParameterCursor state,DomainParameterFacts facts) on cpu {
  DomainParameterCursor cursor=state;
  while(true){
@@ -229,10 +229,10 @@ extern "C" DomainParameterStep domain_parameter_step(DomainParameterCursor state
   if(cursor.phase==2){if(facts.present==0){return DomainParameterStep(cursor,DomainParameterNeed::InvalidTexture);}cursor.phase=98;return DomainParameterStep(cursor,DomainParameterNeed::BindRoot);}
   if(cursor.phase==3){if(facts.dataset==0||facts.same==0){return DomainParameterStep(cursor,DomainParameterNeed::InvalidDataset);}if(facts.counted!=0){cursor.phase=4;return DomainParameterStep(cursor,DomainParameterNeed::Shape);}cursor.phase=5;}
   if(cursor.phase==4){if(facts.expected_count.present!=facts.actual_count.present||(facts.expected_count.present!=0&&facts.expected_count.value!=facts.actual_count.value)){return DomainParameterStep(cursor,DomainParameterNeed::InvalidShape);}cursor.phase=5;}
-  if(cursor.phase==5){if((domain_reads(facts.access)&&!domain_reads(facts.actual_access))||(domain_writes(facts.access)&&!domain_writes(facts.actual_access))){return DomainParameterStep(cursor,DomainParameterNeed::InvalidAccess);}cursor.phase=7;return DomainParameterStep(cursor,DomainParameterNeed::BindData);}
+  if(cursor.phase==5){if((domain_reads(facts.access)&&!domain_reads(facts.actual_access))||(write_access(facts.access)&&!write_access(facts.actual_access))){return DomainParameterStep(cursor,DomainParameterNeed::InvalidAccess);}cursor.phase=7;return DomainParameterStep(cursor,DomainParameterNeed::BindData);}
   if(cursor.phase==6){if(facts.dataset!=0||facts.same==0){return DomainParameterStep(cursor,DomainParameterNeed::InvalidValue);}cursor.phase=98;return DomainParameterStep(cursor,DomainParameterNeed::BindRoot);}
   if(cursor.phase==7){
-   if(facts.present!=0&&(domain_writes(facts.previous)||domain_writes(facts.access))
+   if(facts.present!=0&&(write_access(facts.previous)||write_access(facts.access))
       &&!(facts.previous==CallAccess::Atomic&&facts.access==CallAccess::Atomic)){
     cursor.alias_conflict=1;
    }
@@ -333,6 +333,11 @@ bool reference_sources(address borrow, ContractReferenceHost host) on cpu
     }
 }
 
+bool contract_memory_write(ContractEffect effect) on cpu {
+    return effect.kind == ContractEffectKind::WrittenPosition
+        || ((effect.kind == ContractEffectKind::Memory || effect.kind == ContractEffectKind::Dataset) && write_access(effect.access));
+}
+
 extern "C" bool classify_contract_access(address context, ContractQuery query,
     cfn<ContractEffect,address> next, ContractReferenceHost reference) on cpu
     requires nonzero(next) requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word) {
@@ -342,14 +347,19 @@ extern "C" bool classify_contract_access(address context, ContractQuery query,
         if (effect.kind == ContractEffectKind::End) { return true; }
         if (effect.kind == ContractEffectKind::Ownership) { return false; }
         if (effect.kind == ContractEffectKind::Resource && only_references) { return false; }
-        if (effect.kind == ContractEffectKind::Memory || effect.kind == ContractEffectKind::Dataset) {
-            let writes = effect.access == CallAccess::Write || effect.access == CallAccess::InOut || effect.access == CallAccess::Atomic;
-            if (writes && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference_sources(effect.borrow, reference))) {
-                return false;
-            }
-        }
-        if (effect.kind == ContractEffectKind::WrittenPosition && (!only_references || !reference_sources(effect.borrow, reference))) {
+        if (contract_memory_write(effect)
+            && (!only_references || effect.kind == ContractEffectKind::Dataset || !reference_sources(effect.borrow, reference))) {
             return false;
         }
+    }
+}
+
+extern "C" bool project_contract_memory(address effects, cfn<ContractEffect,address> next,
+    address output, cfn<bool,address,ContractEffect> project) on cpu
+    requires nonzero(next) requires nonzero(project) {
+    while (true) {
+        let effect = next(effects);
+        if (effect.kind == ContractEffectKind::End) { return true; }
+        if (contract_memory_write(effect) && !project(output, effect)) { return false; }
     }
 }
