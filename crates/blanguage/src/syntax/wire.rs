@@ -314,8 +314,10 @@ pub struct StorageCondition{pub value:ConditionRef, pub present:u32, pub error:S
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct InstanceDomains {
-    pub nodes: *const c_void,
-    pub parameters: Slice,
+    pub type_nodes: *const c_void,
+    pub types: Slice,
+    pub value_nodes: *const c_void,
+    pub values: Slice,
     pub type_sizes: *const u64,
     pub type_count: u64,
 }
@@ -324,6 +326,21 @@ pub struct InstanceDomains {
 pub struct InstanceRow {
     pub indices: *mut u64,
     pub values: *mut u32,
+}
+#[repr(C)]
+pub struct InstanceCursor {
+    pub next_type: u64,
+    pub open: u32,
+    pub first_row: u32,
+}
+#[allow(dead_code)] // Emitted by the B instance domain.
+#[repr(C, u32)]
+pub enum InstanceStep {
+    Validate(Text) = 0,
+    Collect(u64) = 1,
+    Row = 2,
+    Open = 3,
+    Done = 4,
 }
 #[repr(C, u32)]
 pub enum RecordMember {
@@ -377,8 +394,8 @@ unsafe extern "C" {
 #[link_name="bootstrap.ast_storage::create"] pub fn create(source:*mut c_void,length:u64)->StorageCreate;
 #[link_name="bootstrap.ast_storage::destroy"] pub fn destroy(storage:*mut c_void)->StorageError;
 #[link_name="bootstrap.ast_storage::view"] pub fn view(storage:*mut c_void)->StorageView;
-#[link_name="bootstrap.instance_domain::advance"]
-pub fn advance_instance_domain(domains:InstanceDomains, row:InstanceRow, first:u32)->u32;
+#[link_name="bootstrap.instance_domain::step"]
+pub fn instance_step(cursor: &mut InstanceCursor, domains: InstanceDomains, row: InstanceRow) -> InstanceStep;
 #[link_name="bootstrap.instance_domain::accepts_const"]
 pub fn accepts_const(nodes: *const c_void, choices: Optional<Slice>, value: u32) -> bool;
 }

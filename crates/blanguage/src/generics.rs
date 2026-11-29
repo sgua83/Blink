@@ -294,33 +294,31 @@ pub(crate) async fn for_each_combination(
     (source, span, module, imports): (&Source, Span, &str, &[String]),
     mut consume: impl std::ops::AsyncFnMut(Vec<TypeArgument>, &[u32]) -> Result<()>,
 ) -> Result<bool> {
-    let families = types.into_iter().filter_map(|parameter| parameter.family());
-    if is_open(types, values) {
-        for family in families {
-            if let crate::syntax::FamilyKind::Named(name) = family.kind() {
+    use crate::syntax::InstanceCombination;
+    let mut combinations = values.instance_combinations(types, is_open(types, values));
+    let mut domains = Vec::new();
+    let mut sizes = Vec::new();
+    loop {
+        match combinations.step(&sizes) {
+            InstanceCombination::Validate(name) => {
                 world.validate_named_family(
                     name, (source, span, module, imports), &mut BTreeSet::new(),
                 ).await?;
             }
+            InstanceCombination::Collect(family) => {
+                let members = unsafe {
+                    world.call(world.family_arguments(&family, source, span, module, imports, &mut BTreeSet::new())).await
+                }?;
+                sizes.push(members.len() as u64);
+                domains.push(members);
+            }
+            InstanceCombination::Row(indices, row) => {
+                let arguments = domains.iter().zip(indices)
+                    .map(|(domain, &index)| domain[index as usize].clone()).collect();
+                consume(arguments, row).await?;
+            }
+            InstanceCombination::Open => return Ok(true),
+            InstanceCombination::Done => return Ok(false),
         }
-        return Ok(true);
     }
-
-    let mut domains = Vec::with_capacity(types.len());
-    for family in families {
-        let members = unsafe {
-            world.call(world.family_arguments(&family, source, span, module, imports, &mut BTreeSet::new())).await
-        }?;
-        domains.push(members);
-    }
-    let sizes: Vec<_> = domains.iter().map(|domain| domain.len() as u64).collect();
-    let mut combinations=values.instance_combinations(&sizes);
-    let mut first=true;
-    while let Some((indices,row))=combinations.advance(first) {
-        let arguments=domains.iter().zip(indices)
-            .map(|(domain,&index)|domain[index as usize].clone()).collect();
-        consume(arguments,row).await?;
-        first=false;
-    }
-    Ok(false)
 }

@@ -291,36 +291,57 @@ impl ValueParameter {
     }
 }
 pub(crate) struct InstanceCombinations<'a> {
-    parameters: &'a List<wire::ValueParameterNode>,
-    type_sizes: &'a [u64],
+    types: &'a List<wire::TypeParameterNode>,
+    values: &'a List<wire::ValueParameterNode>,
+    type_nodes: *const c_void,
+    value_nodes: *const c_void,
+    cursor: wire::InstanceCursor,
     indices: Vec<u64>,
-    values: Vec<u32>,
+    row_values: Vec<u32>,
+}
+
+pub(crate) enum InstanceCombination<'a> {
+    Validate(&'a str),
+    Collect(TypeFamily),
+    Row(&'a [u64], &'a [u32]),
+    Open,
+    Done,
 }
 
 impl List<wire::ValueParameterNode> {
-    pub fn instance_combinations<'a>(&'a self, type_sizes: &'a [u64]) -> InstanceCombinations<'a> {
+    pub fn instance_combinations<'a>(&'a self, types: &'a List<wire::TypeParameterNode>, open: bool) -> InstanceCombinations<'a> {
+        let columns = usize::from(!open);
         InstanceCombinations {
-            parameters: self,
-            type_sizes,
-            indices: vec![0; type_sizes.len() + self.len()],
-            values: vec![0; self.len()],
+            types,
+            values: self,
+            type_nodes: types.owner.view().nodes,
+            value_nodes: self.owner.view().nodes,
+            cursor: wire::InstanceCursor { next_type: 0, open: u32::from(open), first_row: 1 },
+            indices: vec![0; columns * (types.len() + self.len())],
+            row_values: vec![0; columns * self.len()],
         }
     }
 }
 
 impl InstanceCombinations<'_> {
-    pub fn advance(&mut self, first: bool) -> Option<(&[u64], &[u32])> {
+    pub fn step(&mut self, type_sizes: &[u64]) -> InstanceCombination<'_> {
         let domains = wire::InstanceDomains {
-            nodes: self.parameters.owner.view().nodes,
-            parameters: self.parameters.value,
-            type_sizes: self.type_sizes.as_ptr(),
-            type_count: self.type_sizes.len() as u64,
+            type_nodes: self.type_nodes,
+            types: self.types.value,
+            value_nodes: self.value_nodes,
+            values: self.values.value,
+            type_sizes: type_sizes.as_ptr(),
+            type_count: type_sizes.len() as u64,
         };
-        let row = wire::InstanceRow { indices: self.indices.as_mut_ptr(), values: self.values.as_mut_ptr() };
-        // The sealed syntax and these actual row buffers outlive their consumer.
-        if unsafe { wire::advance_instance_domain(domains, row, u32::from(first)) } != 0 {
-            Some((&self.indices[..self.type_sizes.len()], &self.values))
-        } else { None }
+        let row = wire::InstanceRow { indices: self.indices.as_mut_ptr(), values: self.row_values.as_mut_ptr() };
+        // B only borrows the sealed source and the current row during this call.
+        match unsafe { wire::instance_step(&mut self.cursor, domains, row) } {
+            wire::InstanceStep::Validate(name) => InstanceCombination::Validate(self.types.owner.text(name)),
+            wire::InstanceStep::Collect(offset) => InstanceCombination::Collect(self.types.source_view().node(offset)),
+            wire::InstanceStep::Row => InstanceCombination::Row(&self.indices[..type_sizes.len()], &self.row_values),
+            wire::InstanceStep::Open => InstanceCombination::Open,
+            wire::InstanceStep::Done => InstanceCombination::Done,
+        }
     }
 }
 

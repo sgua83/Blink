@@ -2,8 +2,10 @@ module bootstrap.instance_domain;
 import bootstrap.ast_storage;
 
 struct InstanceDomains {
-    address nodes;
-    Slice parameters;
+    address type_nodes;
+    Slice types;
+    address value_nodes;
+    Slice values;
     address type_sizes;
     u64 type_count;
 };
@@ -13,9 +15,12 @@ struct InstanceRow {
     address values;
 };
 
-// Types precede the const parameters. The caller owns one index per axis
-// and one value per const parameter, and keeps the syntax store sealed.
-extern "C" u32 advance(InstanceDomains domains, InstanceRow row, u32 first) on cpu;
+struct InstanceCursor { u64 next_type; u32 open; u32 first_row; };
+enum InstanceStep:u32 { Validate(Text)=0; Collect(u64)=1; Row()=2; Open()=3; Done()=4; };
+
+// The source and each resolved family stay live for this expansion. The
+// caller owns the finite row and consumes it before the next step.
+extern "C" InstanceStep step(inout InstanceCursor cursor, InstanceDomains domains, InstanceRow row) on cpu;
 extern "C" bool accepts_const(address nodes, Optional<Slice> choices, u32 value) on cpu;
 
 struct NameBytes {

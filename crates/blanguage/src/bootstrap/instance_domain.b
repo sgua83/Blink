@@ -10,9 +10,9 @@ Slice domain_at(InstanceDomains domains, u64 column) on cpu {
         u64 count = unsafe_position<u64>(at(domains.type_sizes, column * size_of<u64>()));
         return Slice(0u64, count);
     }
-    u64 slot = domains.parameters.offset + (column - domains.type_count) * size_of<u64>();
-    u64 offset = unsafe_position<u64>(at(domains.nodes, slot));
-    Optional<Slice> choices = unsafe_position<ValueParameterNode>(at(domains.nodes, offset)).choices;
+    u64 slot = domains.values.offset + (column - domains.type_count) * size_of<u64>();
+    u64 offset = unsafe_position<u64>(at(domains.value_nodes, slot));
+    Optional<Slice> choices = unsafe_position<ValueParameterNode>(at(domains.value_nodes, offset)).choices;
     if (choices.present == 0) { return Slice(0u64, 0u64); }
     return choices.value;
 }
@@ -39,13 +39,13 @@ extern "C" bool accepts_const(address nodes, Optional<Slice> choices, u32 value)
 void select_choice(InstanceDomains domains, InstanceRow row, Slice domain, u64 column, u64 index) on cpu {
     unsafe_position<u64>(at(row.indices, column * size_of<u64>())) = index;
     if (column >= domains.type_count) {
-        u32 value = domain_value(domains.nodes, domain, index);
+        u32 value = domain_value(domains.value_nodes, domain, index);
         unsafe_position<u32>(at(row.values, (column - domains.type_count) * size_of<u32>())) = value;
     }
 }
 
-extern "C" u32 advance(InstanceDomains domains, InstanceRow row, u32 first) on cpu {
-    u64 count = domains.type_count + domains.parameters.count;
+u32 advance_row(InstanceDomains domains, InstanceRow row, u32 first) on cpu {
+    u64 count = domains.type_count + domains.values.count;
     if (first != 0) {
         u64 column = 0u64;
         while (column < count) {
@@ -69,6 +69,31 @@ extern "C" u32 advance(InstanceDomains domains, InstanceRow row, u32 first) on c
         select_choice(domains, row, domain, column, 0u64);
     }
     return 0;
+}
+
+extern "C" InstanceStep step(inout InstanceCursor cursor, InstanceDomains domains, InstanceRow row) on cpu {
+    while (cursor.next_type < domains.types.count) {
+        u64 slot = domains.types.offset + cursor.next_type * size_of<u64>();
+        u64 offset = unsafe_position<u64>(at(domains.type_nodes, slot));
+        let parameter = unsafe_position<TypeParameterNode>(at(domains.type_nodes, offset));
+        cursor.next_type += 1u64;
+        if (parameter.family.present == 0) { continue; }
+        u64 family_offset = parameter.family.value.offset;
+        if (cursor.open == 0) { return InstanceStep::Collect(family_offset); }
+        let family = unsafe_position<TypeFamilyNode>(at(domains.type_nodes, family_offset));
+        match (family) {
+            TypeFamilyNode::Named(name) { return InstanceStep::Validate(name); }
+            TypeFamilyNode::Numeric() {}
+            TypeFamilyNode::Floating() {}
+            TypeFamilyNode::Integer() {}
+            TypeFamilyNode::ScalarNumeric() {}
+            TypeFamilyNode::ScalarInteger() {}
+        }
+    }
+    if (cursor.open != 0) { return InstanceStep::Open(); }
+    u32 next = advance_row(domains, row, cursor.first_row);
+    cursor.first_row = 0;
+    return next != 0 ? InstanceStep::Row() : InstanceStep::Done();
 }
 
 u64 decimal_size(u32 value) on cpu {
