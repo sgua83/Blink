@@ -1,4 +1,7 @@
 //! 资源工厂在原编译COFF持有已编码映像和代码地址表。
+use super::ElementCompletion;
+use crate::ir::dataflow::Span;
+use std::ffi::c_void;
 use crate::object::{CodeLayout, Definition, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
 pub(crate) struct ResourceFactory {
     prefix: String,
@@ -124,30 +127,23 @@ struct ProgramCallCode {
 
 #[repr(C)]
 struct CompletionLimit {
-    parameter: u32,
+    parameter: usize,
     distance: u32,
+}
+
+#[repr(C)]
+struct CompletionInterval {
+    lower: u64,
+    upper: u64,
 }
 
 #[repr(C)]
 struct CompletionField {
     offset: u32,
-    interval_count: u32,
     known_mask: u64,
     known_value: u64,
-    limits: *const CompletionLimit,
-    limit_count: u32,
-}
-
-#[repr(C)]
-struct CompletionLayout {
-    frame: u32,
-    capacity: u64,
-}
-
-#[repr(C)]
-struct CompletionPatch {
-    intervals: u64,
-    call: u64,
+    intervals: Span,
+    limits: Span,
 }
 
 #[repr(C)]
@@ -155,6 +151,88 @@ struct CompletionCode {
     length: u64,
     function_end: u32,
     prolog: u32,
+}
+
+#[repr(C)]
+struct CompletionStorage {
+    code: *mut u8,
+    intervals: *mut u8,
+}
+
+#[repr(u32)]
+#[allow(dead_code)]
+enum CompletionStatus {
+    Complete,
+    NumberRange,
+    StackRange,
+}
+
+#[repr(C)]
+struct CompletionImage {
+    code: CompletionCode,
+    interval_bytes: u64,
+    frame: u32,
+    status: CompletionStatus,
+}
+
+#[repr(C)]
+struct CompletionHost {
+    output: *mut c_void,
+    field: unsafe extern "C" fn(*const c_void, u32) -> CompletionField,
+    limit: unsafe extern "C" fn(*const c_void, usize) -> CompletionLimit,
+    interval: unsafe extern "C" fn(*const c_void, usize) -> CompletionInterval,
+    reserve: unsafe extern "C" fn(*mut c_void, u64, u64, u32) -> CompletionStorage,
+    relocate: unsafe extern "C" fn(*mut c_void, u64, u64, u32),
+}
+
+struct CompletionOutput {
+    data_section: usize,
+    data: Vec<u8>,
+    code: Vec<u8>,
+    relocations: Vec<Relocation>,
+}
+
+unsafe extern "C" fn completion_field(fields: *const c_void, index: u32) -> CompletionField {
+    let field = unsafe { &*fields.cast::<ElementCompletion>().add(index as usize) };
+    CompletionField {
+        offset: field.offset,
+        known_mask: field.known_bits.0,
+        known_value: field.known_bits.1,
+        intervals: Span::slice(&field.intervals),
+        limits: Span::slice(&field.limits),
+    }
+}
+
+unsafe extern "C" fn completion_limit(limits: *const c_void, index: usize) -> CompletionLimit {
+    let (parameter, distance) = unsafe { *limits.cast::<(usize, u32)>().add(index) };
+    CompletionLimit { parameter, distance }
+}
+
+unsafe extern "C" fn completion_interval(intervals: *const c_void, index: usize) -> CompletionInterval {
+    let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
+    CompletionInterval { lower, upper }
+}
+
+unsafe extern "C" fn completion_storage(
+    output: *mut c_void, capacity: u64, intervals: u64, fields: u32,
+) -> CompletionStorage {
+    let output = unsafe { &mut *output.cast::<CompletionOutput>() };
+    output.code.reserve_exact(capacity as usize);
+    output.data.reserve_exact(intervals as usize);
+    output.relocations.reserve_exact(fields as usize * 2);
+    CompletionStorage { code: output.code.as_mut_ptr(), intervals: output.data.as_mut_ptr() }
+}
+
+unsafe extern "C" fn completion_relocate(
+    output: *mut c_void, interval_field: u64, call_field: u64, data_offset: u32,
+) {
+    let output = unsafe { &mut *output.cast::<CompletionOutput>() };
+    output.relocations.push(Relocation {
+        offset: interval_field as usize,
+        kind: 4,
+        target: Target::Section(output.data_section, data_offset),
+    });
+    output.relocations.push(external(call_field, "blink_complete_field"));
 }
 
 unsafe extern "C" {
@@ -176,16 +254,8 @@ unsafe extern "C" {
         textures: u32,
         output: *mut u8,
     ) -> ProgramCallCode;
-    #[link_name = "bootstrap.x64_instruction::completion_layout"]
-    fn completion_layout(fields: *const CompletionField, count: u32) -> CompletionLayout;
-    #[link_name = "bootstrap.x64_instruction::completion_code"]
-    fn completion_code(
-        layout: CompletionLayout,
-        fields: *const CompletionField,
-        count: u32,
-        output: *mut u8,
-        patches: *mut CompletionPatch,
-    ) -> CompletionCode;
+    #[link_name = "bootstrap.x64_instruction::emit_completion"]
+    fn emit_completion(fields: *const c_void, count: u32, host: CompletionHost) -> CompletionImage;
 }
 
 pub(crate) fn external(offset: u64, name: &str) -> Relocation {
@@ -268,58 +338,36 @@ pub(super) fn wrappers(
         ], Some((row.function_end, call_unwind(row.prolog, frame))));
     }
     for (index, fields) in resources.completions.iter().enumerate() {
-        let limits: Vec<Vec<_>> = fields.iter().map(|field| {
-            field.limits.iter().map(|&(parameter, distance)| {
-                Ok::<_, std::num::TryFromIntError>(CompletionLimit {
-                    parameter: u32::try_from(parameter)?,
-                    distance,
-                })
-            }).collect::<Result<Vec<_>, _>>()
-        }).collect::<Result<_, _>>()?;
-        let native_fields: Vec<_> = fields.iter().zip(&limits).map(|(field, limits)| {
-            Ok::<_, std::num::TryFromIntError>(CompletionField {
-                offset: field.offset,
-                interval_count: u32::try_from(field.intervals.len())?,
-                known_mask: field.known_bits.0,
-                known_value: field.known_bits.1,
-                limits: limits.as_ptr(),
-                limit_count: u32::try_from(limits.len())?,
-            })
-        }).collect::<Result<_, _>>()?;
-        let count = u32::try_from(native_fields.len())?;
-        let layout = unsafe { completion_layout(native_fields.as_ptr(), count) };
-        if layout.capacity == 0 {
-            return Err("应用完成包装超出 Windows x64 栈位移或代码范围".into());
-        }
-        let frame = layout.frame;
-        let mut code = Vec::with_capacity(layout.capacity as usize);
-        let mut patches = Vec::with_capacity(fields.len());
-        let row = unsafe {
-            let row = completion_code(layout, native_fields.as_ptr(), count, code.as_mut_ptr(), patches.as_mut_ptr());
-            code.set_len(row.length as usize);
-            patches.set_len(fields.len());
-            row
+        let mut output = CompletionOutput {
+            data_section: sections.len(),
+            data: Vec::new(),
+            code: Vec::new(),
+            relocations: Vec::new(),
         };
-
-        let data_section = sections.len();
-        let mut data = Vec::new();
-        let mut relocations = Vec::with_capacity(fields.len() * 2);
-        for (field, patch) in fields.iter().zip(patches) {
-            relocations.push(Relocation {
-                offset: patch.intervals as usize,
-                kind: 4,
-                target: Target::Section(data_section, u32::try_from(data.len())?),
-            });
-            relocations.push(external(patch.call, "blink_complete_field"));
-            for (lower, upper) in &field.intervals {
-                data.extend(lower.to_le_bytes());
-                data.extend(upper.to_le_bytes());
-            }
+        let count = u32::try_from(fields.len())?;
+        let image = unsafe {
+            emit_completion(fields.as_ptr().cast(), count, CompletionHost {
+                output: std::ptr::from_mut(&mut output).cast(),
+                field: completion_field,
+                limit: completion_limit,
+                interval: completion_interval,
+                reserve: completion_storage,
+                relocate: completion_relocate,
+            })
+        };
+        match image.status {
+            CompletionStatus::Complete => {}
+            CompletionStatus::NumberRange => return Err("out of range integral type conversion attempted".into()),
+            CompletionStatus::StackRange => return Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),
         }
-        if data.is_empty() { data.resize(8, 0); }
-        sections.push(read_only(data, Vec::new()));
-        wrapper(&mut sections, &mut symbols, format!("{prefix}_complete_{index}"), code,
-            relocations, Some((row.function_end, call_unwind(row.prolog, frame))));
+        // B initialized both original section buffers before returning the layout.
+        unsafe {
+            output.code.set_len(image.code.length as usize);
+            output.data.set_len(image.interval_bytes as usize);
+        }
+        sections.push(read_only(output.data, Vec::new()));
+        wrapper(&mut sections, &mut symbols, format!("{prefix}_complete_{index}"), output.code,
+            output.relocations, Some((image.code.function_end, call_unwind(image.code.prolog, image.frame))));
     }
     crate::object::encode_entry_archive(prefix, &sections, &symbols)
 }

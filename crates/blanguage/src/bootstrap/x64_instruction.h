@@ -174,35 +174,42 @@ extern "C" ProgramCallCode program_call_code(ProgramCallLayout layout, u32 progr
     u32 datasets, address arguments, u32 values, u32 textures, address output) on cpu;
 
 struct CompletionLimit {
-    u32 parameter;
+    usize parameter;
     u32 distance;
 };
+struct CompletionInterval { u64 lower; u64 upper; };
 struct CompletionField {
     u32 offset;
-    u32 interval_count;
     u64 known_mask;
     u64 known_value;
-    address limits;
-    u32 limit_count;
-};
-struct CompletionLayout {
-    u32 frame;
-    u64 capacity;
-};
-struct CompletionPatch {
-    u64 intervals;
-    u64 call;
+    Span intervals;
+    Span limits;
 };
 struct CompletionCode {
     u64 length;
     u32 function_end;
     u32 prolog;
 };
+struct CompletionStorage { address code; address intervals; };
+enum CompletionStatus:u32 { Complete=0; NumberRange=1; StackRange=2; };
+struct CompletionImage {
+    CompletionCode code;
+    u64 interval_bytes;
+    u32 frame;
+    CompletionStatus status;
+};
+struct CompletionHost {
+    address output;
+    cfn<CompletionField,address,u32> field;
+    cfn<CompletionLimit,address,usize> limit;
+    cfn<CompletionInterval,address,usize> interval;
+    cfn<CompletionStorage,address,u64,u64,u32> reserve;
+    cfn<void,address,u64,u64,u32> relocate;
+};
 
-extern "C" CompletionLayout completion_layout(address fields, u32 count) on cpu;
-// There is one patch row per field. The interval and call fields are REL32.
-extern "C" CompletionCode completion_code(CompletionLayout layout, address fields, u32 count,
-    address output, address patches) on cpu;
+extern "C" CompletionImage emit_completion(address fields, u32 count, CompletionHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
+    requires nonzero(host.reserve) requires nonzero(host.relocate);
 
 struct LibraryRunLayout {
     u32 frame;

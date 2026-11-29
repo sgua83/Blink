@@ -1213,37 +1213,49 @@ CompletionCode finish_resource_call(address output, u64 at, u32 frame, FrameEnco
     return CompletionCode(length, u32(end), u32(prolog.length));
 }
 
-CompletionField completion_at(address fields, u32 index) on cpu {
-    return unsafe_position<CompletionField>(
-        unsafe_address(address_bits(fields) + u64(index) * size_of<CompletionField>()));
-}
+struct CompletionLayout {
+    u32 frame;
+    u64 capacity;
+    u64 interval_bytes;
+    CompletionStatus status;
+};
 
-CompletionLimit completion_limit(CompletionField field, u32 index) on cpu {
-    return unsafe_position<CompletionLimit>(
-        unsafe_address(address_bits(field.limits) + u64(index) * size_of<CompletionLimit>()));
-}
-
-extern "C" CompletionLayout completion_layout(address fields, u32 count) on cpu {
+CompletionLayout completion_layout(address fields, u32 count, CompletionHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.limit) {
     u64 max_limits = 0u64;
     u64 incoming = 32u64;
     u64 capacity = 160u64 + u64(count) * 160u64;
+    u64 interval_bytes = 0u64;
     for (index in 0..count) {
-        CompletionField field = completion_at(fields, index);
-        u64 limits = u64(field.limit_count);
+        CompletionField field = host.field(fields, index);
+        u64 limits = u64(field.limits.count);
+        u64 intervals = u64(field.intervals.count);
+        if (limits > 4294967295u64 || intervals > 4294967295u64 || interval_bytes > 4294967295u64) {
+            return CompletionLayout(0, 0u64, 0u64, CompletionStatus::NumberRange);
+        }
+        interval_bytes += intervals * size_of<CompletionInterval>();
         if (limits > max_limits) { max_limits = limits; }
         capacity += limits * 64u64;
-        for (i in 0..field.limit_count) {
-            u64 end = 32u64 + u64(completion_limit(field, i).parameter) * 8u64;
+        usize i = 0u64;
+        while (i < field.limits.count) {
+            usize parameter = host.limit(field.limits.data, i).parameter;
+            if (parameter > 4294967295u64) {
+                return CompletionLayout(0, 0u64, 0u64, CompletionStatus::NumberRange);
+            }
+            u64 end = 32u64 + u64(parameter) * 8u64;
             if (end > incoming) { incoming = end; }
+            i += 1u64;
         }
     }
     // Nine outgoing arguments occupy 72 bytes. Actual limit values follow.
     u64 end = 72u64 + max_limits * 4u64;
     u64 frame = ((end + 7u64) / 16u64) * 16u64 + 8u64;
     if (frame + incoming > 2147483647u64 || capacity > 2147483647u64) {
-        return CompletionLayout(0, 0u64);
+        return CompletionLayout(0, 0u64, 0u64, CompletionStatus::StackRange);
     }
-    return CompletionLayout(u32(frame), capacity);
+    // A zero-interval call still receives an aligned address in the read-only section.
+    if (interval_bytes == 0u64) { interval_bytes = 8u64; }
+    return CompletionLayout(u32(frame), capacity, interval_bytes, CompletionStatus::Complete);
 }
 
 u64 completion_value(u64 at, u64 slot, u64 bits) on cpu {
@@ -1251,11 +1263,13 @@ u64 completion_value(u64 at, u64 slot, u64 bits) on cpu {
     return store_bits(cursor, resource_stack(slot), u8(0), 8);
 }
 
-u64 completion_limits(u64 at, u64 incoming, CompletionField field) on cpu {
+u64 completion_limits(u64 at, u64 incoming, CompletionField field, CompletionHost host) on cpu
+    requires nonzero(host.limit) {
     u64 cursor = register_instruction(at, u16(0x31), u8(0), false, u8(10), u8(10));
     MoveLocation output = MoveLocation(72u64, MOVE_MEMORY, u8(4), u8(10), u8(2));
-    for (i in 0..field.limit_count) {
-        CompletionLimit limit = completion_limit(field, i);
+    usize i = 0u64;
+    while (i < field.limits.count) {
+        CompletionLimit limit = host.limit(field.limits.data, i);
         u64 input = incoming + 32u64 + u64(limit.parameter) * 8u64;
         cursor = load_bits(cursor, u8(0), resource_stack(input), false);
 
@@ -1274,12 +1288,21 @@ u64 completion_limits(u64 at, u64 incoming, CompletionField field) on cpu {
         cursor = store_bits(cursor, output, u8(0), 4);
         cursor = integer_immediate(cursor, u8(0), u8(10), 1u64, false);
         if (omit != 0u64) { patch_relative(unsafe_address(omit), omit, cursor); }
+        i += 1u64;
     }
     return cursor;
 }
 
-extern "C" CompletionCode completion_code(CompletionLayout layout, address fields, u32 count,
-    address output, address patches) on cpu {
+extern "C" CompletionImage emit_completion(address fields, u32 count, CompletionHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
+    requires nonzero(host.reserve) requires nonzero(host.relocate) {
+    CompletionLayout layout = completion_layout(fields, count, host);
+    if (layout.status != CompletionStatus::Complete) {
+        return CompletionImage(CompletionCode(0u64, 0, 0), 0u64, 0, layout.status);
+    }
+
+    CompletionStorage storage = host.reserve(host.output, layout.capacity, layout.interval_bytes, count);
+    address output = storage.code;
     u64 start = address_bits(output);
     FrameEncoding prolog = allocate_frame(layout.frame, output);
     u64 cursor = start + prolog.length;
@@ -1289,10 +1312,11 @@ extern "C" CompletionCode completion_code(CompletionLayout layout, address field
     cursor = store_bits(cursor, resource_stack(incoming + 24u64), u8(8), 4);
     cursor = store_bits(cursor, resource_stack(incoming + 32u64), u8(9), 4);
 
+    u64 interval_offset = 0u64;
     for (index in 0..count) {
-        CompletionField field = completion_at(fields, index);
-        cursor = completion_limits(cursor, incoming, field);
-        cursor = completion_value(cursor, 32u64, u64(field.interval_count));
+        CompletionField field = host.field(fields, index);
+        cursor = completion_limits(cursor, incoming, field, host);
+        cursor = completion_value(cursor, 32u64, u64(field.intervals.count));
         cursor = resource_stack_address(cursor, u8(0), 72);
         cursor = store_bits(cursor, resource_stack(40u64), u8(0), 8);
         cursor = store_bits(cursor, resource_stack(48u64), u8(10), 8);
@@ -1309,10 +1333,25 @@ extern "C" CompletionCode completion_code(CompletionLayout layout, address field
         u64 call_field = cursor + 1u64 - start;
         write_word(cursor + 1u64, 0);
         cursor += 5u64;
-        unsafe_position<CompletionPatch>(unsafe_address(address_bits(patches)
-            + u64(index) * size_of<CompletionPatch>())) = CompletionPatch(interval_field, call_field);
+        host.relocate(host.output, interval_field, call_field, u32(interval_offset));
+        usize i = 0u64;
+        while (i < field.intervals.count) {
+            CompletionInterval interval = host.interval(field.intervals.data, i);
+            u64 at = address_bits(storage.intervals) + interval_offset;
+            write_word(at, u32(interval.lower));
+            write_word(at + 4u64, u32(interval.lower >> 32));
+            write_word(at + 8u64, u32(interval.upper));
+            write_word(at + 12u64, u32(interval.upper >> 32));
+            interval_offset += size_of<CompletionInterval>();
+            i += 1u64;
+        }
     }
-    return finish_resource_call(output, cursor, layout.frame, prolog);
+    if (interval_offset == 0u64) {
+        write_word(address_bits(storage.intervals), 0);
+        write_word(address_bits(storage.intervals) + 4u64, 0);
+    }
+    CompletionCode code = finish_resource_call(output, cursor, layout.frame, prolog);
+    return CompletionImage(code, layout.interval_bytes, layout.frame, CompletionStatus::Complete);
 }
 
 LibraryEntryCode library_call(address output, u64 at, u32 frame, FrameEncoding prolog) on cpu {
