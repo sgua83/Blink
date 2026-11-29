@@ -3,11 +3,11 @@
 use super::equality::MemberStorage;
 use super::facts;
 use super::{
-    CallBindings, Clause, ClausePostorder, Condition, ConditionSlots, SharedCondition, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
+    CallBindings, Clause, ClausePostorder, Condition, ConditionSlots, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
     TraversalStack, internal_conflicts, map_domain, output_identity,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::c_void,
     ptr,
 };
@@ -265,155 +265,36 @@ unsafe extern "C" fn allocate_parents(slot: Slot, count: usize) -> *mut usize {
     parents.as_mut_ptr()
 }
 
-// Source roots keep the borrowed addresses valid until the synchronous walk returns.
+// Source roots stay borrowed during the synchronous native walk.
 struct OutputRename<'a, 'out> {
-    bindings: &'a OutputBindings,
     roots: &'out mut dyn Iterator<Item = (usize, &'a Clause)>,
     emit: &'out mut dyn FnMut(usize, Clause),
     output_index: usize,
-    pending: Vec<(&'a Clause, bool)>,
-    clauses: BTreeMap<usize, Clause>,
-    conditions: BTreeMap<usize, SharedCondition>,
-    facts: facts::Iter<'a>,
-    renamed: Facts,
-}
-
-#[derive(Default)]
-#[repr(C)]
-struct OutputPending {
-    present: u32,
-    ready: u32,
-    source: Borrowed,
-}
-
-#[repr(u32)]
-enum OutputStatus {
-    Pending,
-    Original,
-    Replaced,
-}
-
-#[derive(PartialEq)]
-#[repr(u32)]
-#[allow(dead_code, reason = "the B traversal constructs these discriminants")]
-enum OutputBuild {
-    Original,
-    Facts,
-    Both,
-    Either,
-    Branch,
-    MappedBranch,
-}
-
-unsafe fn output_rename<'a, 'b, 'out>(slot: Slot) -> &'a mut OutputRename<'b, 'out> {
-    unsafe { &mut *slot.cast::<OutputRename<'b, 'out>>() }
-}
-
-unsafe fn source_clause<'a>(source: Borrowed) -> &'a Clause {
-    unsafe { &*source.cast::<Clause>() }
 }
 
 unsafe extern "C" fn output_root(slot: Slot) -> Borrowed {
-    let ctx = unsafe { output_rename(slot) };
+    let ctx = unsafe { &mut *slot.cast::<OutputRename<'_, '_>>() };
     let Some((index, root)) = ctx.roots.next() else { return ptr::null(); };
     ctx.output_index = index;
     ptr::from_ref(root).cast()
 }
 
-
-unsafe extern "C" fn output_push(slot: Slot, source: Borrowed, ready: u32) {
-    unsafe { output_rename(slot) }.pending.push((unsafe { source_clause(source) }, ready != 0));
-}
-
-unsafe extern "C" fn output_pop(slot: Slot) -> OutputPending {
-    unsafe { output_rename(slot) }.pending.pop().map_or_else(OutputPending::default, |(source, ready)| {
-        OutputPending { present: 1, ready: u32::from(ready), source: ptr::from_ref(source).cast() }
-    })
-}
-
-unsafe extern "C" fn output_status(slot: Slot, source: Borrowed) -> OutputStatus {
-    let ctx = unsafe { &*slot.cast::<OutputRename<'_, '_>>() };
-    let source = unsafe { source_clause(source) };
-    match ctx.clauses.get(&source.key()) {
-        None => OutputStatus::Pending,
-        Some(result) if source.same_node(result) => OutputStatus::Original,
-        Some(_) => OutputStatus::Replaced,
-    }
-}
-
-unsafe extern "C" fn output_begin_facts(slot: Slot, facts: Borrowed) {
-    let ctx = unsafe { output_rename(slot) };
-    ctx.renamed.clear();
-    ctx.facts = unsafe { &*facts.cast::<Facts>() }.iter();
-}
-
-unsafe extern "C" fn output_map_fact(slot: Slot) -> u32 {
-    let ctx = unsafe { output_rename(slot) };
-    let Some(fact) = ctx.facts.next() else { return 0; };
-    ctx.renamed.insert(super::fact_fields::map_fact(*fact, &|id| output_identity(id, ctx.bindings)));
-    1
-}
-
-unsafe extern "C" fn output_same_facts(slot: Slot, facts: Borrowed) -> u32 {
-    let ctx = unsafe { &*slot.cast::<OutputRename<'_, '_>>() };
-    u32::from(ctx.renamed == *unsafe { &*facts.cast::<Facts>() })
-}
-
-unsafe extern "C" fn output_build(slot: Slot, source: Borrowed, node: SourceNode, build: OutputBuild) {
-    let ctx = unsafe { output_rename(slot) };
-    let source = unsafe { source_clause(source) };
-    let result = match build {
-        OutputBuild::Original => source.clone(),
-        OutputBuild::Facts => Clause::facts(std::mem::take(&mut ctx.renamed)),
-        OutputBuild::Both | OutputBuild::Either => {
-            let left = &ctx.clauses[&unsafe { source_clause(node.left) }.key()];
-            let right = &ctx.clauses[&unsafe { source_clause(node.right) }.key()];
-            if build == OutputBuild::Both {
-                Clause::both(left, right)
-            } else {
-                Clause::either(left, right)
-            }
-        }
-        OutputBuild::Branch | OutputBuild::MappedBranch => {
-            let parent = &ctx.clauses[&unsafe { source_clause(node.left) }.key()];
-            let original = unsafe { &*node.condition.cast::<SharedCondition>() };
-            let condition = if build == OutputBuild::MappedBranch {
-                ctx.conditions.entry(original.key()).or_insert_with(|| {
-                    Condition {
-                        cases: original.cases.each_ref().map(|case| ctx.clauses[&case.key()].clone()),
-                    }.shared()
-                })
-            } else {
-                original
-            };
-            Clause::branch(parent, condition, node.truth != 0)
-        }
-    };
-    ctx.clauses.insert(source.key(), result);
-}
-
-unsafe extern "C" fn output_emit(slot: Slot, source: Borrowed) {
-    let ctx = unsafe { output_rename(slot) };
-    (ctx.emit)(ctx.output_index, ctx.clauses[&unsafe { source_clause(source) }.key()].clone());
+unsafe extern "C" fn output_emit(slot: Slot, result: std::ptr::NonNull<super::StoredClause>) {
+    let ctx = unsafe { &mut *slot.cast::<OutputRename<'_, '_>>() };
+    (ctx.emit)(ctx.output_index, Clause(result));
 }
 
 #[repr(C)]
 struct OutputRenameHost {
     root: unsafe extern "C" fn(Slot) -> Borrowed,
-    push: unsafe extern "C" fn(Slot, Borrowed, u32),
-    pop: unsafe extern "C" fn(Slot) -> OutputPending,
-    status: unsafe extern "C" fn(Slot, Borrowed) -> OutputStatus,
-    begin_facts: unsafe extern "C" fn(Slot, Borrowed),
-    map_fact: unsafe extern "C" fn(Slot) -> u32,
-    same_facts: unsafe extern "C" fn(Slot, Borrowed) -> u32,
-    build: unsafe extern "C" fn(Slot, Borrowed, SourceNode, OutputBuild),
-    emit: unsafe extern "C" fn(Slot, Borrowed),
+    emit: unsafe extern "C" fn(Slot, std::ptr::NonNull<super::StoredClause>),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::rename_output_graph"]
-    fn rename_output_graph(slot: Slot, host: OutputRenameHost);
+    fn rename_output_graph(slot: Slot, bindings: &OutputBindings, host: OutputRenameHost);
 }
+
 
 pub(super) fn rename_outputs(roots: &[Clause], bindings: &OutputBindings) -> Vec<Clause> {
     collect_output_roots(roots.iter(), bindings)
@@ -442,29 +323,12 @@ fn rename_output_roots<'a>(
     bindings: &'a OutputBindings,
     mut emit: impl FnMut(usize, Clause),
 ) {
-    let mut ctx = OutputRename {
-        bindings,
-        roots: &mut roots,
-        emit: &mut emit,
-        output_index: 0,
-        pending: Vec::new(),
-        clauses: BTreeMap::new(),
-        conditions: BTreeMap::new(),
-        facts: facts::Iter::default(),
-        renamed: Facts::new(),
-    };
+    let mut ctx = OutputRename { roots: &mut roots, emit: &mut emit, output_index: 0 };
     unsafe {
-        rename_output_graph(ptr::from_mut(&mut ctx).cast(), OutputRenameHost {
-            root: output_root,
-            push: output_push,
-            pop: output_pop,
-            status: output_status,
-            begin_facts: output_begin_facts,
-            map_fact: output_map_fact,
-            same_facts: output_same_facts,
-            build: output_build,
-            emit: output_emit,
-        });
+        rename_output_graph(
+            ptr::from_mut(&mut ctx).cast(), bindings,
+            OutputRenameHost { root: output_root, emit: output_emit },
+        );
     }
 }
 

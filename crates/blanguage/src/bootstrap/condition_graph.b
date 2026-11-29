@@ -2351,48 +2351,99 @@ extern "C" void call_fact(address context,FactView fact,CallFactHost host) on cp
  }
 }
 
-extern "C" void rename_output_graph(address context,OutputRenameHost host) on cpu
- requires nonzero(host.root) requires nonzero(host.push)
- requires nonzero(host.pop) requires nonzero(host.status) requires nonzero(host.begin_facts)
- requires nonzero(host.map_fact) requires nonzero(host.same_facts)
- requires nonzero(host.build) requires nonzero(host.emit) {
- while(true){
-  address root=host.root(context);
-  if(address_bits(root)==0u64){return;}
-  host.push(context,root,0);
-  while(true){
-   NegatePending pending=host.pop(context);
-   if(pending.present==0){break;}
-   if(host.status(context,pending.source)!=OutputStatus::Pending){continue;}
-   SourceNode node=clause_source(pending.source);
-   if(pending.ready==0&&node.kind>=2){
-    host.push(context,pending.source,1);
-    host.push(context,node.right,0);
-    if(node.kind==4){host.push(context,node.no,0);}
-    host.push(context,node.left,0);
-    continue;
-   }
-   OutputBuild build=OutputBuild::Original;
-   if(node.kind==1&&node.empty==0){
-    host.begin_facts(context,node.left);
-    while(host.map_fact(context)!=0){}
-    if(host.same_facts(context,node.left)==0){build=OutputBuild::Facts;}
-   }else if(node.kind>=2){
-    bool left_same=host.status(context,node.left)==OutputStatus::Original;
-    bool right_same=host.status(context,node.right)==OutputStatus::Original;
-    if(node.kind==4){
-     bool cases_same=right_same&&host.status(context,node.no)==OutputStatus::Original;
-     if(!cases_same){build=OutputBuild::MappedBranch;}
-     else if(!left_same){build=OutputBuild::Branch;}
-    }else if(!left_same||!right_same){
-     build=node.kind==2 ? OutputBuild::Both : OutputBuild::Either;
-    }
-   }
-   host.build(context,pending.source,node,build);
-  }
-  host.emit(context,root);
- }
+address output_result(address memo,address source) on cpu {
+    return contract_memo_emitted(memo,numbered_clause_key(source),0);
 }
+
+address output_condition(address memo,SourceNode node,address no,address yes) on cpu {
+    let key = numbered_clause_key(node.condition);
+    let previous = contract_memo_emitted(memo,key,0);
+    if (previous != address()) { return previous; }
+    clause_retain(no);
+    clause_retain(yes);
+    let result = clause_pair(StoredClauseKind::Condition,0,no,yes);
+    remember_contract_emission(memo,key,result);
+    return result;
+}
+
+address rename_output_facts(address original,address facts,address bindings) on cpu {
+    OrderedTree renamed = OrderedTree(address(),0u64,0u64,0u64);
+    let output = address_of(renamed);
+    FactCursor cursor = fact_tree_cursor(facts);
+    FactKey key;
+    let result = unsafe_address(address_bits(address_of(key)));
+    while (true) {
+        let fact = fact_tree_next(facts,address_of(cursor),0);
+        if (fact == address()) { break; }
+        rename_fact_key(fact,result,bindings,c_function(find_output_binding));
+        fact_tree_insert(output,result);
+    }
+    if (fact_tree_compare(output,facts) == i32(0)) {
+        fact_tree_clear(output);
+        clause_retain(original);
+        return original;
+    }
+    return checked_clause_facts(output);
+}
+
+address rename_output_node(address memo,address source,SourceNode node,address bindings) on cpu {
+    let original = unsafe_position<address>(source);
+    if (node.kind == 1 && node.empty == 0) {
+        return rename_output_facts(original,node.left,bindings);
+    }
+    if (node.kind >= 2) {
+        let left = output_result(memo,node.left);
+        let right = output_result(memo,node.right);
+        let left_same = left == unsafe_position<address>(node.left);
+        let right_same = right == unsafe_position<address>(node.right);
+        if (node.kind == 4) {
+            let no = output_result(memo,node.no);
+            let cases_same = right_same && no == unsafe_position<address>(node.no);
+            if (!left_same || !cases_same) {
+                let condition = cases_same ? unsafe_position<address>(node.condition)
+                    : output_condition(memo,node,no,right);
+                return combine_clause_branch(left,condition,node.truth);
+            }
+        } else if (!left_same || !right_same) {
+            return node.kind == 2 ? combine_clause_both(left,right)
+                : combine_clause_either(left,right);
+        }
+    }
+    clause_retain(original);
+    return original;
+}
+
+extern "C" void rename_output_graph(address context,address bindings,OutputRenameHost host) on cpu
+    requires nonzero(host.root) requires nonzero(host.emit) {
+    let empty = IdentityTable(address(),0u64,0u64);
+    ContractClauseMemo results = ContractClauseMemo(empty,empty,empty);
+    let memo = address_of(results);
+    TraversalStack stack = TraversalStack(address(),0u64,0u64);
+    while (true) {
+        let root = host.root(context);
+        if (root == address()) { break; }
+        stack_push(stack,PostorderFrame(root,0));
+        while (stack.length != 0u64) {
+            let frame = stack_pop<PostorderFrame>(stack);
+            let key = numbered_clause_key(frame.source);
+            if (contract_memo_emitted(memo,key,0) != address()) { continue; }
+            let node = clause_source(frame.source);
+            if (frame.expanded == 0 && node.kind >= 2) {
+                stack_push(stack,PostorderFrame(frame.source,1));
+                stack_push(stack,PostorderFrame(node.right,0));
+                if (node.kind == 4) { stack_push(stack,PostorderFrame(node.no,0)); }
+                stack_push(stack,PostorderFrame(node.left,0));
+                continue;
+            }
+            let result = rename_output_node(memo,frame.source,node,bindings);
+            remember_contract_emission(memo,key,result);
+        }
+        host.emit(context,contract_memo_emitted(memo,numbered_clause_key(root),1));
+    }
+    traversal_stack_drop(stack);
+    drop_contract_clause_memo(memo);
+}
+
 
 extern "C" void select_aggregate_proof(address context,usize choices,usize components,u32 publish,AggregateProofHost host) on cpu
  requires nonzero(host.project) requires nonzero(host.relate) requires nonzero(host.required)

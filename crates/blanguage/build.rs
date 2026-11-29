@@ -162,7 +162,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 "source_writes" => &["proof_facts"],
                 "numeric_bounds" => &["fact_key", "proof_facts", "output_bindings"],
                 "contract_apply" => &["condition_index"],
-                "condition_graph" => &["condition_index", "clause_storage", "proof_facts", "fact_key", "numeric_bounds"],
+                "condition_graph" => &["condition_index", "clause_storage", "proof_facts", "fact_key", "numeric_bounds", "output_bindings", "common_facts"],
                 "common_facts" => &["fact_key", "proof_facts", "scalar_fold", "output_bindings"],
                 "contract_codec" => &["value_format", "condition_index", "fact_key", "proof_facts", "scalar_fold"],
                 "condition_slots" => &["clause_storage", "proof_facts"],
