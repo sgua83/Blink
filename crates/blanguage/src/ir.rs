@@ -157,6 +157,11 @@ unsafe extern "C" {
     #[cfg(feature = "compiler")]
     #[link_name = "codec.type_layout::natural_size"]
     fn natural_record_size(size: u32, alignment: u32) -> u64;
+    #[link_name = "codec.type_layout::task_wait_size"]
+    fn task_wait_size(size: u32, alignment: u32, sources: usize) -> u64;
+    #[cfg(feature = "compiler")]
+    #[link_name = "codec.type_layout::task_completion"]
+    fn task_completion_layout(size: u32, alignment: u32, header_size: u32, header_alignment: u32) -> FieldPlacement;
     #[link_name = "codec.type_layout::vector"]
     fn vector_layout(scalar_size: u32, scalar_alignment: u32, count: u64) -> VectorLayout;
     #[link_name = "codec.type_layout::fixed_array"]
@@ -209,19 +214,19 @@ impl Ty {
         let mut ty=Self::unit();
         ty.name=Self::TASK_RETURN_SOURCE.into();
         ty.align=Scalar::U32.align();
-        ty.size=components.len() as u32*Scalar::U32.size();
-        ty.components=(0..components.len()).map(|index|(Scalar::U32,index as u32*Scalar::U32.size())).collect();
+        ty.size=unsafe { task_wait_size(0, ty.align, components.len()) } as u32;
+        ty.components=properties::vector_slots(Scalar::U32, components.len());
         ty
     }
     #[cfg(feature = "compiler")]
     pub(crate) fn task_wait_layout(&self) -> Option<Self> {
+        let sources=self.task_components().len();
+        let size=unsafe { task_wait_size(self.size, self.align, sources) };
+        let size=u32::try_from(size).ok()?;
         let mut ty=self.clone();
-        let components=self.task_components();
-        if !components.is_empty() {
-            let sources=Self::task_return_layout(&components);
-            ty.size=self.size.checked_add(sources.size)?.checked_next_multiple_of(self.align)?;
-            ty.components.extend(sources.components.into_iter().map(|(scalar,word)|(scalar,self.size+word)));
-        }
+        ty.size=size;
+        ty.components.reserve(sources);
+        properties::append_linear_slots(&mut ty.components, self.size, Scalar::U32, sources);
         Some(ty)
     }
     pub const TASK_COMPLETION_STATUS:u32=0;
@@ -234,12 +239,16 @@ impl Ty {
     pub(crate) fn task_completion(&self) -> Option<Self> {
         self.task_wait_layout()?.task_completion_storage()
     }
+    #[cfg(feature = "compiler")]
     pub(crate) fn task_completion_storage(&self) -> Option<Self> {
+        let header=Self::TASK_COMPLETION_PAYLOAD+Scalar::U32.size();
+        let placement=unsafe { task_completion_layout(self.size, self.align, header, Scalar::U32.align()) };
+        let size=u32::try_from(placement.end).ok()?;
+        let payload=placement.offset as u32;
         let mut ty=Self::unit();
         ty.name=Self::TASK_COMPLETION.into();
-        ty.align=self.align.max(Scalar::U32.align());
-        let payload=(Self::TASK_COMPLETION_PAYLOAD+Scalar::U32.size()).checked_next_multiple_of(ty.align)?;
-        ty.size=payload.checked_add(self.size)?.checked_next_multiple_of(ty.align)?;
+        ty.align=placement.alignment;
+        ty.size=size;
         ty.components.extend([
             (Scalar::U32,Self::TASK_COMPLETION_STATUS),
             (Scalar::U32,Self::TASK_COMPLETION_EXTENT),

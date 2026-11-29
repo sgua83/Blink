@@ -40,6 +40,10 @@ struct VariantLayout {
 
 extern "C" VariantLayout tagged_variant(u32 payload_size, u32 payload_alignment) on cpu;
 
+extern "C" u64 task_wait_size(u32 size, u32 alignment, usize sources) on cpu requires nonzero(alignment);
+extern "C" FieldPlacement task_completion(u32 size, u32 payload_alignment, u32 header_size, u32 header_alignment)
+    on cpu requires nonzero(header_alignment);
+
 enum Property:u32 { Dataset=0; Resources=1; Arrays=3; Views=4; Borrows=5; Task=6; };
 enum Child:u32 { Variant=0; Array=1; Field=2; };
 struct TypeNode {
@@ -94,7 +98,7 @@ bool same_name(Text a, Text b) on cpu;
 PathEntry named_entry(address value, Text name, Child kind, usize count,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu requires nonzero(entry);
 
-extern "C" void linear_positions(u32 stride, u64 count, address context,
+extern "C" void linear_positions(u32 base, u32 stride, u64 count, address context,
     cfn<void,address,u64,u32> emit) on cpu requires nonzero(emit);
 extern "C" VectorLayout ray_hit_fields(address context,
     cfn<void,address,Text,u32,BuiltinType> emit) on cpu requires nonzero(emit);

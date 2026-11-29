@@ -221,7 +221,7 @@ unsafe extern "C" {
     fn b_field_layout_at(value: *const c_void, offset: u32, expected: *const c_void, host: PathHost,
         equal: unsafe extern "C" fn(*const c_void, *const c_void) -> u32) -> *const c_void;
     #[link_name = "codec.type_layout::linear_positions"]
-    fn linear_positions(stride: u32, count: u64, context: *mut c_void,
+    fn linear_positions(base: u32, stride: u32, count: u64, context: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, u64, u32));
     #[link_name = "codec.type_layout::ray_hit_fields"]
     fn b_ray_hit_fields(context: *mut c_void,
@@ -461,18 +461,23 @@ pub(super) fn field_layout_at<'a>(value: &'a Ty, offset: u32, expected: &Ty) -> 
 }
 
 pub(super) fn vector_slots(scalar: Scalar, count: usize) -> Vec<(Scalar, u32)> {
-    struct Slots {
+    let mut result = Vec::with_capacity(count);
+    append_linear_slots(&mut result, 0, scalar, count);
+    result
+}
+
+pub(super) fn append_linear_slots(result: &mut Vec<(Scalar, u32)>, base: u32, scalar: Scalar, count: usize) {
+    struct Slots<'a> {
         scalar: Scalar,
-        result: Vec<(Scalar, u32)>,
+        result: &'a mut Vec<(Scalar, u32)>,
     }
     unsafe extern "C" fn append(context: *mut c_void, _: u64, offset: u32) {
-        let slots = unsafe { &mut *context.cast::<Slots>() };
+        let slots = unsafe { &mut *context.cast::<Slots<'_>>() };
         slots.result.push((slots.scalar, offset));
     }
 
-    let mut slots = Slots { scalar, result: Vec::with_capacity(count) };
-    unsafe { linear_positions(scalar.size(), count as u64, ptr::from_mut(&mut slots).cast(), append) };
-    slots.result
+    let mut slots = Slots { scalar, result };
+    unsafe { linear_positions(base, scalar.size(), count as u64, ptr::from_mut(&mut slots).cast(), append) };
 }
 
 pub(super) fn matrix_fields(row: &Ty, count: usize, stride: u32) -> Vec<(String, u32, Box<Ty>)> {
@@ -486,7 +491,7 @@ pub(super) fn matrix_fields(row: &Ty, count: usize, stride: u32) -> Vec<(String,
     }
 
     let mut fields = Fields { row, result: Vec::with_capacity(count) };
-    unsafe { linear_positions(stride, count as u64, ptr::from_mut(&mut fields).cast(), append) };
+    unsafe { linear_positions(0, stride, count as u64, ptr::from_mut(&mut fields).cast(), append) };
     fields.result
 }
 

@@ -46,12 +46,16 @@ extern "C" VectorLayout vector(u32 scalar_size, u32 scalar_alignment, u64 count)
     return VectorLayout(u64(scalar_size) * count, scalar_alignment * lanes);
 }
 
-extern "C" u64 natural_size(u32 size, u32 alignment) on cpu requires nonzero(alignment) {
-    u32 remainder = size % alignment;
+u64 round_size(u64 size, u32 alignment) on cpu requires nonzero(alignment) {
+    u64 remainder = size % u64(alignment);
     if (remainder == 0) {
-        return u64(size);
+        return size;
     }
-    return u64(size) + u64(alignment - remainder);
+    return size + u64(alignment) - remainder;
+}
+
+extern "C" u64 natural_size(u32 size, u32 alignment) on cpu requires nonzero(alignment) {
+    return round_size(u64(size), alignment);
 }
 
 extern "C" FieldPlacement place(u32 size, u32 alignment, u32 field_size, u32 field_alignment)
@@ -81,6 +85,19 @@ extern "C" VariantLayout tagged_variant(u32 payload_size, u32 payload_alignment)
         alignment = payload_alignment;
     }
     return VariantLayout(u64(alignment) + natural_size(payload_size, alignment), alignment);
+}
+
+extern "C" u64 task_wait_size(u32 size, u32 alignment, usize sources) on cpu requires nonzero(alignment) {
+    if (sources == 0u64) { return u64(size); }
+    return round_size(u64(size) + sources * size_of<u32>(), alignment);
+}
+
+extern "C" FieldPlacement task_completion(u32 size, u32 payload_alignment, u32 header_size, u32 header_alignment)
+    on cpu requires nonzero(header_alignment) {
+    u32 alignment = header_alignment;
+    if (payload_alignment > alignment) { alignment = payload_alignment; }
+    u64 offset = natural_size(header_size, alignment);
+    return FieldPlacement(offset, round_size(offset + u64(size), alignment), alignment);
 }
 
 extern "C" u32 contains(address value, Property property, TypeHost host) on cpu
@@ -229,11 +246,11 @@ extern "C" TypePart field(address value, Text path, address words, usize word_co
 }
 
 
-extern "C" void linear_positions(u32 stride, u64 count, address context,
+extern "C" void linear_positions(u32 base, u32 stride, u64 count, address context,
     cfn<void,address,u64,u32> emit) on cpu requires nonzero(emit) {
     u64 index = 0u64;
     while (index < count) {
-        emit(context, index, u32(index) * stride);
+        emit(context, index, base + u32(index) * stride);
         index += 1u64;
     }
 }
