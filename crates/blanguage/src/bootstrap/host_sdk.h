@@ -18,6 +18,14 @@ extern "C" HostWide read_sdk_root() on cpu;
 extern "C" HostWide decode_host_text(address input, i32 bytes, HostText kind) on cpu;
 extern "C" i32 release_host_wide(address data) on cpu;
 
+struct CompilerSlot { usize index; u32 status; };
+// The compiler owns the pool through the last worker and returns every held slot.
+extern "C" address create_compiler_slots(usize workers) on cpu;
+extern "C" CompilerSlot take_compiler_slot(address pool,u32 wait) on cpu;
+extern "C" void release_compiler_slot(address pool,usize slot) on cpu;
+extern "C" void drop_compiler_slots(address pool) on cpu;
+extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu;
+
 struct HostFileOpen { handle file; u32 status; };
 
 // The caller owns the returned handle, with only shared reading permitted.

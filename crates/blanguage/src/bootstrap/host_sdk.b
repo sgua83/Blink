@@ -29,6 +29,69 @@ extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes
 extern "C" i32 WideCharToMultiByte(u32 page, u32 flags, address input, i32 units,
     address output, i32 capacity, address default_character, address used_default) on cpu from "KERNEL32.dll";
 
+struct CompilerSlots { SRWLock lock; ConditionVariable ready; usize count; };
+const usize NO_COMPILER_SLOT = 0xffffffffffffffffu64;
+
+address compiler_slot_at(address pool,usize index) on cpu {
+    return unsafe_address(address_bits(pool)+size_of<CompilerSlots>()+index*size_of<usize>());
+}
+
+extern "C" address create_compiler_slots(usize workers) on cpu {
+    if(workers>(NO_COMPILER_SLOT-size_of<CompilerSlots>())/size_of<usize>()){return address();}
+    address pool=HeapAlloc(GetProcessHeap(),0,size_of<CompilerSlots>()+workers*size_of<usize>());
+    if(pool==address()){return pool;}
+    InitializeSRWLock(unsafe_position<CompilerSlots>(pool).lock);
+    InitializeConditionVariable(unsafe_position<CompilerSlots>(pool).ready);
+    unsafe_position<CompilerSlots>(pool).count=workers;
+    usize count=workers;
+    while(count!=0u64){
+        count-=1u64;
+        unsafe_position<usize>(compiler_slot_at(pool,count))=workers-1u64-count;
+    }
+    return pool;
+}
+
+extern "C" CompilerSlot take_compiler_slot(address pool,u32 wait) on cpu {
+    address lock=address_of(unsafe_position<CompilerSlots>(pool).lock);
+    address ready=address_of(unsafe_position<CompilerSlots>(pool).ready);
+    AcquireSRWLockExclusive(lock);
+    while(wait!=0&&unsafe_position<CompilerSlots>(pool).count==0u64){
+        if(SleepConditionVariableSRW(ready,lock,INFINITE,0)==0){
+            u32 status=GetLastError();
+            ReleaseSRWLockExclusive(lock);
+            return CompilerSlot(NO_COMPILER_SLOT,status);
+        }
+    }
+    usize count=unsafe_position<CompilerSlots>(pool).count;
+    usize slot=NO_COMPILER_SLOT;
+    if(count!=0u64){
+        count-=1u64;
+        slot=unsafe_position<usize>(compiler_slot_at(pool,count));
+        unsafe_position<CompilerSlots>(pool).count=count;
+    }
+    ReleaseSRWLockExclusive(lock);
+    return CompilerSlot(slot,0);
+}
+
+extern "C" void release_compiler_slot(address pool,usize slot) on cpu {
+    address lock=address_of(unsafe_position<CompilerSlots>(pool).lock);
+    AcquireSRWLockExclusive(lock);
+    usize count=unsafe_position<CompilerSlots>(pool).count;
+    unsafe_position<usize>(compiler_slot_at(pool,count))=slot;
+    unsafe_position<CompilerSlots>(pool).count=count+1u64;
+    ReleaseSRWLockExclusive(lock);
+    WakeConditionVariable(address_of(unsafe_position<CompilerSlots>(pool).ready));
+}
+
+extern "C" void drop_compiler_slots(address pool) on cpu {
+    HeapFree(GetProcessHeap(),0,pool);
+}
+
+extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu {
+    GroupAffinity affinity=GroupAffinity(mask,group,array<u16,3>(u16(0),u16(0),u16(0)));
+    return SetThreadGroupAffinity(GetCurrentThread(),affinity,address())==0 ? GetLastError() : 0;
+}
+
 const u32 UTF8 = 65001;
 const u32 REJECT_INVALID_UTF16 = 128;
 

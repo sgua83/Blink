@@ -1,8 +1,11 @@
 //! 调用方持有的本机编译资源；所有活动工作借用同一份执行许可。
 use std::{
+    alloc::{Layout, handle_alloc_error},
+    ffi::c_void,
     io,
     num::NonZeroUsize,
-    sync::{Arc, Condvar, Mutex},
+    ptr::NonNull,
+    sync::{Arc, Mutex},
     thread,
 };
 use crate::parallel::Error;
@@ -98,13 +101,62 @@ pub struct Compiler {
 struct Resources {
     workers: usize,
     processors: Option<Vec<Processor>>,
-    available: Mutex<Vec<usize>>,
-    released: Condvar,
+    local: LocalPermits,
     #[cfg(feature = "compiler")]
     bootstrap_jobserver: Option<jobserver::Client>,
     #[cfg(all(feature = "installed", feature = "compiler"))]
     sdk_input: Mutex<Option<crate::object::InstalledSdk>>,
 }
+
+#[repr(C)]
+struct CompilerSlot { index: usize, status: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.host_sdk::create_compiler_slots"]
+    fn create_compiler_slots(workers: usize) -> *mut c_void;
+    #[link_name = "bootstrap.host_sdk::take_compiler_slot"]
+    fn take_compiler_slot(pool: NonNull<c_void>, wait: u32) -> CompilerSlot;
+    #[link_name = "bootstrap.host_sdk::release_compiler_slot"]
+    fn release_compiler_slot(pool: NonNull<c_void>, slot: usize);
+    #[link_name = "bootstrap.host_sdk::drop_compiler_slots"]
+    fn drop_compiler_slots(pool: NonNull<c_void>);
+    #[cfg(windows)]
+    #[link_name = "bootstrap.host_sdk::bind_compiler_thread"]
+    fn bind_compiler_thread(group: u16, mask: usize) -> u32;
+}
+
+struct LocalPermits(NonNull<c_void>);
+// B synchronizes all accesses. Each worker keeps the Resources owner alive
+// while it can take, wait for, or return a slot.
+unsafe impl Send for LocalPermits {}
+unsafe impl Sync for LocalPermits {}
+
+impl LocalPermits {
+    fn new(workers: usize) -> Self {
+        let pool = unsafe { create_compiler_slots(workers) };
+        Self(NonNull::new(pool).unwrap_or_else(|| {
+            let layout = Layout::array::<usize>(workers).expect("capacity overflow");
+            handle_alloc_error(layout)
+        }))
+    }
+
+    fn try_take(&self) -> Option<usize> {
+        let slot = unsafe { take_compiler_slot(self.0, 0) }.index;
+        (slot != usize::MAX).then_some(slot)
+    }
+
+    fn take(&self) -> io::Result<usize> {
+        let slot = unsafe { take_compiler_slot(self.0, 1) };
+        if slot.status == 0 { Ok(slot.index) }
+        else { Err(io::Error::from_raw_os_error(slot.status as i32)) }
+    }
+}
+impl Drop for LocalPermits {
+    fn drop(&mut self) {
+        unsafe { drop_compiler_slots(self.0); }
+    }
+}
+
 enum CpuLease {
     Local(usize),
     #[cfg(feature = "compiler")]
@@ -118,9 +170,7 @@ impl Permit {
     fn release(&self, lease: CpuLease) {
         match lease {
             CpuLease::Local(slot) => {
-                let resources = &self.compiler.resources;
-                resources.available.lock().unwrap().push(slot);
-                resources.released.notify_one();
+                unsafe { release_compiler_slot(self.compiler.resources.local.0, slot); }
             }
             #[cfg(feature = "compiler")]
             CpuLease::Shared { .. } => drop(lease),
@@ -164,8 +214,7 @@ impl Compiler {
     fn resources(workers: usize, processors: Option<Vec<Processor>>) -> Self {
         Self { max_parameter_bytes: 128, resources: Arc::new(Resources {
             workers, processors,
-            available: Mutex::new((0..workers).rev().collect()),
-            released: Condvar::new(),
+            local: LocalPermits::new(workers),
             #[cfg(feature = "compiler")]
             bootstrap_jobserver: None,
             #[cfg(all(feature = "installed", feature = "compiler"))]
@@ -219,22 +268,12 @@ impl Compiler {
         self.with_lease(CpuLease::Local(slot))
     }
     pub(crate) fn try_worker(&self) -> Option<Worker> {
-        self.resources.available.lock().unwrap().pop().map(|slot| self.worker(slot))
-    }
-    fn acquire_slot(&self) -> usize {
-        let mut available = self.resources.available.lock().unwrap();
-        loop {
-            if let Some(slot) = available.pop() { return slot; }
-            available = self.resources.released.wait(available).unwrap();
-        }
-    }
-    fn acquire(&self) -> Worker {
-        self.worker(self.acquire_slot())
+        self.resources.local.try_take().map(|slot| self.worker(slot))
     }
     pub(crate) fn execute<T: Send, E: Send>(
         &self, compile: impl FnOnce(&Worker) -> Result<T, E> + Send,
     ) -> Result<T, Error<E>> {
-        let worker = self.acquire();
+        let worker = self.worker(self.resources.local.take().map_err(Error::Resource)?);
         if self.resources.processors.is_none() {
             return compile(&worker).map_err(Error::Work);
         }
@@ -291,7 +330,7 @@ impl Worker {
             let permit = self.compiler().bootstrap_jobserver().unwrap().acquire()?;
             CpuLease::Shared { _permit: permit }
         } else {
-            CpuLease::Local(self.compiler().acquire_slot())
+            CpuLease::Local(self.compiler().resources.local.take()?)
         };
         *self.permit.lease.lock().unwrap() = Some(lease);
         self.bind()?;
@@ -306,20 +345,9 @@ impl Processor {
 }
 #[cfg(windows)]
 fn bind(processor: Processor) -> io::Result<()> {
-    use std::{ffi::c_void, ptr::null_mut};
-    #[repr(C)]
-    struct Affinity { mask: usize, group: u16, reserved: [u16; 3] }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThread() -> *mut c_void;
-        fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const Affinity,
-            previous: *mut Affinity) -> i32;
-    }
-    let affinity = Affinity { mask: processor.mask()?, group: processor.group, reserved: [0; 3] };
-    if unsafe { SetThreadGroupAffinity(GetCurrentThread(), &affinity, null_mut()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let status = unsafe { bind_compiler_thread(processor.group, processor.mask()?) };
+    if status == 0 { Ok(()) }
+    else { Err(io::Error::from_raw_os_error(status as i32)) }
 }
 #[cfg(not(windows))]
 fn bind(_: Processor) -> io::Result<()> {
