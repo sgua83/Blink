@@ -64,14 +64,68 @@ extern "C" void project(address parent,address child,address value,u32 offset,ad
  }
 }
 
+bool public_type_name<const N:u32>(PublicParameter parameter,array<u8,N> pattern) on cpu {
+    if(parameter.name_len!=u64(N)){return false;}
+    u32 index=0;
+    while(index<N){
+        u8 byte=unsafe_position<u8>(unsafe_address(address_bits(parameter.name)+u64(index)));
+        if(byte!=pattern[index]){return false;}
+        index+=1;
+    }
+    return true;
+}
+
+void describe_public_inputs(address roots,u64 count,address normal,PublicProjectionHost host) on cpu
+    requires nonzero(host.parameter) requires nonzero(host.component)
+    requires nonzero(host.scalar) requires nonzero(host.input_dataset) {
+    u64 first=0u64;
+    u64 index=0u64;
+    while(index<count){
+        PublicParameter parameter=host.parameter(roots,index);
+        if(address_bits(parameter.ty)==0u64){
+            first+=2u64;
+        }else{
+            u64 component=0u64;
+            while(component<parameter.components){
+                host.scalar(normal,first+component,host.component(parameter.ty,component));
+                component+=1u64;
+            }
+            if(parameter.dataset!=0
+                || public_type_name(parameter,"__blink_borrowed_dataset")
+                || public_type_name(parameter,"__blink_address_dataset")){
+                host.input_dataset(normal,first,first+1u64);
+            }
+            first+=parameter.components;
+        }
+        index+=1u64;
+    }
+}
+
+void project_public_value(address value,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
+    requires nonzero(host.registers) requires nonzero(host.component)
+    requires nonzero(host.scalar) requires nonzero(host.value) {
+    if(phase==PublicProjectionPhase::Normalize){
+        host.value(normal,value);
+        return;
+    }
+    PublicValueRegisters registers=host.registers(value);
+    u64 index=0u64;
+    while(index<registers.count && index<registers.components){
+        u64 reg=unsafe_position<u64>(unsafe_address(address_bits(registers.data)+index*8u64));
+        host.scalar(normal,reg,host.component(registers.ty,index));
+        index+=1u64;
+    }
+}
+
 void public_model(address model,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
     requires nonzero(host.model) requires nonzero(host.elements)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
     PublicContractModel row=host.model(model);
-    if(address_bits(row.value)!=0u64){host.value(normal,row.value,phase);}
+    if(address_bits(row.value)!=0u64){project_public_value(row.value,normal,phase,host);}
     if(address_bits(row.length)!=0u64){
-        host.value(normal,row.length,phase);
+        project_public_value(row.length,normal,phase,host);
         if(phase==PublicProjectionPhase::Describe){
             host.dataset(normal,row.value,row.length);
         }else{
@@ -80,8 +134,8 @@ void public_model(address model,address normal,PublicProjectionPhase phase,Publi
         public_elements(row.elements,normal,phase,host);
         if(phase==PublicProjectionPhase::Normalize){host.prefixes(normal,row.prefixes);}
         if(address_bits(row.stride)!=0u64){
-            host.value(normal,row.stride,phase);
-            host.value(normal,row.offset,phase);
+            project_public_value(row.stride,normal,phase,host);
+            project_public_value(row.offset,normal,phase,host);
         }
     }
     u64 index=0u64;
@@ -95,6 +149,7 @@ void public_model(address model,address normal,PublicProjectionPhase phase,Publi
 void public_elements(address elements,address normal,PublicProjectionPhase phase,PublicProjectionHost host) on cpu
     requires nonzero(host.model) requires nonzero(host.elements)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
     PublicContractElements row=host.elements(elements);
     if(address_bits(row.value)!=0u64){public_model(row.value,normal,phase,host);}
@@ -107,10 +162,13 @@ void public_elements(address elements,address normal,PublicProjectionPhase phase
     }
 }
 
-extern "C" void project_public_models(address roots,u64 count,address normal,PublicProjectionHost host) on cpu
+extern "C" void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
+    requires nonzero(host.parameter) requires nonzero(host.input_dataset)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.registers) requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition) {
+    describe_public_inputs(roots,parameters,normal,host);
     for(pass in 0..2){
         PublicProjectionPhase phase=pass==0 ? PublicProjectionPhase::Describe : PublicProjectionPhase::Normalize;
         u64 index=0u64;

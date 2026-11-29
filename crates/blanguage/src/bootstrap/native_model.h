@@ -34,18 +34,34 @@ struct PublicContractModel {
     u64 payload_count;
 };
 struct PublicContractElements { address value; address condition; address left; address right; };
+
+struct PublicParameter {
+    address ty;
+    address name;
+    u64 name_len;
+    u64 components;
+    u32 dataset;
+};
+struct PublicValueRegisters { address ty; address data; u64 count; u64 components; };
 struct PublicProjectionHost {
     cfn<address,address,u64> root;
     cfn<PublicContractModel,address> model;
     cfn<PublicContractElements,address> elements;
     cfn<address,address,u64> payload;
-    cfn<void,address,address,PublicProjectionPhase> value;
+    cfn<PublicParameter,address,u64> parameter;
+    cfn<PublicValueRegisters,address> registers;
+    cfn<address,address,u64> component;
+    cfn<void,address,u64,address> scalar;
+    cfn<void,address,u64,u64> input_dataset;
+    cfn<void,address,address> value;
     cfn<void,address,address,address> dataset;
     cfn<void,address,address> residency;
     cfn<void,address,address> prefixes;
     cfn<void,address,address> condition;
 };
-extern "C" void project_public_models(address roots,u64 count,address normal,PublicProjectionHost host) on cpu
+extern "C" void project_public_models(address roots,u64 parameters,u64 count,address normal,PublicProjectionHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.model) requires nonzero(host.elements)
     requires nonzero(host.payload) requires nonzero(host.value) requires nonzero(host.dataset)
+    requires nonzero(host.parameter) requires nonzero(host.input_dataset) requires nonzero(host.registers)
+    requires nonzero(host.component) requires nonzero(host.scalar)
     requires nonzero(host.residency) requires nonzero(host.prefixes) requires nonzero(host.condition);
