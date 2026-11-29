@@ -30,13 +30,14 @@ struct NameBytes {
 
 struct InstanceName {
     NameBytes base;
-    address types;
+    address type_context;
+    cfn<NameBytes,address> next_type;
     u64 type_count;
     address values;
     u64 value_count;
 };
 
-// All input ranges and the final output belong to this synchronous caller.
-extern "C" u64 key_size(InstanceName name) on cpu;
-extern "C" void write_key(InstanceName name, address output) on cpu;
-extern "C" bool matches_key(InstanceName name, NameBytes actual) on cpu;
+// Each emitted part is borrowed through the synchronous consumer call.
+extern "C" bool emit_key(InstanceName name, address output, cfn<bool,address,NameBytes> append) on cpu
+    requires nonzero(name.next_type) requires nonzero(append);
+extern "C" bool matches_key(InstanceName name, NameBytes actual) on cpu requires nonzero(name.next_type);

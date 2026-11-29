@@ -96,102 +96,61 @@ extern "C" InstanceStep step(inout InstanceCursor cursor, InstanceDomains domain
     return next != 0 ? InstanceStep::Row() : InstanceStep::Done();
 }
 
-u64 decimal_size(u32 value) on cpu {
+bool key_mark(u8 value, address output, cfn<bool,address,NameBytes> append) on cpu
+    requires nonzero(append) {
+    return append(output, NameBytes(address_of(value), 1u64));
+}
+
+bool key_decimal(u32 value, address output, cfn<bool,address,NameBytes> append) on cpu
+    requires nonzero(append) {
+    array<u8,10> digits;
+    u64 cursor = 10u64;
     u32 remaining = value;
-    u64 count = 1u64;
-    while (remaining >= 10) {
+    while (cursor == 10u64 || remaining != 0) {
+        cursor -= 1u64;
+        unsafe_position<u8>(at(address_of(digits[0]), cursor)) = u8(48 + remaining % 10);
         remaining /= 10;
-        count += 1u64;
     }
-    return count;
+    return append(output, NameBytes(at(address_of(digits[0]), cursor), 10u64 - cursor));
 }
 
-extern "C" u64 key_size(InstanceName name) on cpu {
-    u64 size = name.base.length + 2u64;
-    u64 count = name.type_count + name.value_count;
-    if (count != 0u64) { size += count - 1u64; }
+extern "C" bool emit_key(InstanceName name, address output, cfn<bool,address,NameBytes> append) on cpu
+    requires nonzero(name.next_type) requires nonzero(append) {
+    if (!append(output, name.base) || !key_mark(u8(60), output, append)) { return false; }
     u64 index = 0u64;
     while (index < name.type_count) {
-        NameBytes text = unsafe_position<NameBytes>(at(name.types, index * size_of<NameBytes>()));
-        size += text.length;
+        if (index != 0u64 && !key_mark(u8(44), output, append)) { return false; }
+        if (!append(output, name.next_type(name.type_context))) { return false; }
         index += 1u64;
     }
     index = 0u64;
     while (index < name.value_count) {
-        size += decimal_size(unsafe_position<u32>(at(name.values, index * size_of<u32>())));
-        index += 1u64;
-    }
-    return size;
-}
-
-bool key_byte<const Compare:u32 in {0,1}>(address bytes, u64 offset, u8 value) on cpu {
-    address slot = unsafe_address(address_bits(bytes) + offset);
-    if (Compare == 1) { return unsafe_position<u8>(slot) == value; }
-    unsafe_position<u8>(slot) = value;
-    return true;
-}
-
-bool key_text<const Compare:u32 in {0,1}>(NameBytes text, address bytes, u64 offset) on cpu {
-    u64 index = 0u64;
-    while (index < text.length) {
-        u8 value = unsafe_position<u8>(unsafe_address(address_bits(text.bytes) + index));
-        address slot = unsafe_address(address_bits(bytes) + offset + index);
-        if (Compare == 1) {
-            if (unsafe_position<u8>(slot) != value) { return false; }
-        } else {
-            unsafe_position<u8>(slot) = value;
-        }
-        index += 1u64;
-    }
-    return true;
-}
-
-bool key_bytes<const Compare:u32 in {0,1}>(InstanceName name, address bytes) on cpu {
-    if (!key_text<Compare>(name.base, bytes, 0u64)) { return false; }
-    u64 offset = name.base.length;
-    if (!key_byte<Compare>(bytes, offset, u8(60))) { return false; }
-    offset += 1u64;
-    u64 index = 0u64;
-    while (index < name.type_count) {
-        if (index != 0u64) {
-            if (!key_byte<Compare>(bytes, offset, u8(44))) { return false; }
-            offset += 1u64;
-        }
-        NameBytes text = unsafe_position<NameBytes>(at(name.types, index * size_of<NameBytes>()));
-        if (!key_text<Compare>(text, bytes, offset)) { return false; }
-        offset += text.length;
-        index += 1u64;
-    }
-    index = 0u64;
-    while (index < name.value_count) {
-        if (name.type_count != 0u64 || index != 0u64) {
-            if (!key_byte<Compare>(bytes, offset, u8(44))) { return false; }
-            offset += 1u64;
-        }
+        if ((name.type_count != 0u64 || index != 0u64) && !key_mark(u8(44), output, append)) { return false; }
         u32 value = unsafe_position<u32>(at(name.values, index * size_of<u32>()));
-        u64 end = offset + decimal_size(value);
-        u64 cursor = end;
-        while (cursor > offset) {
-            cursor -= 1u64;
-            u8 digit = u8(48 + value % 10);
-            address slot = unsafe_address(address_bits(bytes) + cursor);
-            if (Compare == 1) {
-                if (unsafe_position<u8>(slot) != digit) { return false; }
-            } else {
-                unsafe_position<u8>(slot) = digit;
-            }
-            value /= 10;
-        }
-        offset = end;
+        if (!key_decimal(value, output, append)) { return false; }
         index += 1u64;
     }
-    return key_byte<Compare>(bytes, offset, u8(62));
+    return key_mark(u8(62), output, append);
 }
 
-extern "C" void write_key(InstanceName name, address output) on cpu {
-    key_bytes<0>(name, output);
+struct KeyComparison { NameBytes actual; u64 cursor; };
+
+extern "C" bool match_key_part(address output, NameBytes part) on cpu {
+    let current = unsafe_position<KeyComparison>(output);
+    if (part.length > current.actual.length - current.cursor) { return false; }
+    address actual = at(current.actual.bytes, current.cursor);
+    u64 index = 0u64;
+    while (index < part.length) {
+        if (unsafe_position<u8>(at(part.bytes, index)) != unsafe_position<u8>(at(actual, index))) {
+            return false;
+        }
+        index += 1u64;
+    }
+    unsafe_position<KeyComparison>(output).cursor += part.length;
+    return true;
 }
 
-extern "C" bool matches_key(InstanceName name, NameBytes actual) on cpu {
-    return actual.length == key_size(name) && key_bytes<1>(name, actual.bytes);
+extern "C" bool matches_key(InstanceName name, NameBytes actual) on cpu requires nonzero(name.next_type) {
+    KeyComparison compared = KeyComparison(actual, 0u64);
+    return emit_key(name, address_of(compared), c_function(match_key_part)) && compared.cursor == actual.length;
 }

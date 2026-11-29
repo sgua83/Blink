@@ -17,46 +17,58 @@ impl NameBytes {
 #[derive(Clone, Copy)]
 struct InstanceName {
     base: NameBytes,
-    types: *const NameBytes,
+    type_context: *mut c_void,
+    next_type: unsafe extern "C" fn(*mut c_void) -> NameBytes,
     type_count: u64,
     values: *const u32,
     value_count: u64,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.instance_domain::key_size"]
-    fn instance_key_size(name: InstanceName) -> u64;
-    #[link_name = "bootstrap.instance_domain::write_key"]
-    fn write_instance_key(name: InstanceName, output: *mut u8);
+    #[link_name = "bootstrap.instance_domain::emit_key"]
+    fn emit_instance_key(name: InstanceName, output: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, NameBytes) -> bool) -> bool;
     #[link_name = "bootstrap.instance_domain::matches_key"]
     fn matches_instance_key(name: InstanceName, actual: NameBytes) -> bool;
 }
 
-fn with_instance_name<'a, T>(
+unsafe extern "C" fn next_instance_type<'a, I: ExactSizeIterator<Item = &'a str>>(context: *mut c_void) -> NameBytes {
+    let types = unsafe { &mut *context.cast::<I>() };
+    // The encoder never reads past the exact number of original arguments.
+    NameBytes::new(unsafe { types.next().unwrap_unchecked() })
+}
+
+unsafe extern "C" fn append_instance_key(output: *mut c_void, part: NameBytes) -> bool {
+    let output = unsafe { &mut *output.cast::<String>() };
+    let bytes = unsafe { std::slice::from_raw_parts(part.bytes, part.length as usize) };
+    // Parts are original UTF-8 names or ASCII punctuation and digits.
+    output.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+    true
+}
+
+fn with_instance_name<'a, I: ExactSizeIterator<Item = &'a str>, T>(
     base: &str,
-    types: impl IntoIterator<Item = &'a str>,
+    mut types: I,
     values: &[u32],
     consume: impl FnOnce(InstanceName) -> T,
 ) -> T {
-    let types = types.into_iter().map(NameBytes::new).collect::<Vec<_>>();
     consume(InstanceName {
         base: NameBytes::new(base),
-        types: types.as_ptr(),
+        type_context: std::ptr::from_mut(&mut types).cast(),
+        next_type: next_instance_type::<I>,
         type_count: types.len() as u64,
         values: values.as_ptr(),
         value_count: values.len() as u64,
     })
 }
 
-pub(crate) fn key<'a>(base: &str, types: impl IntoIterator<Item = &'a str>, values: &[u32]) -> String {
-    with_instance_name(base, types, values, |name| {
-        // B initializes the final UTF-8 bytes while the input is still borrowed.
-        let length = unsafe { instance_key_size(name) } as usize;
-        let mut bytes = Vec::with_capacity(length);
-        unsafe {
-            write_instance_key(name, bytes.as_mut_ptr());
-            bytes.set_len(length);
-            String::from_utf8_unchecked(bytes)
-        }
+pub(crate) fn key<'a, I: IntoIterator<Item = &'a str>>(base: &str, types: I, values: &[u32]) -> String
+where
+    I::IntoIter: ExactSizeIterator,
+{
+    with_instance_name(base, types.into_iter(), values, |name| {
+        let mut output = String::with_capacity(base.len() + 2);
+        unsafe { emit_instance_key(name, std::ptr::from_mut(&mut output).cast(), append_instance_key) };
+        output
     })
 }
 
