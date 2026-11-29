@@ -737,7 +737,7 @@ unsafe extern "C" {
     fn project_borrow_sources(
         output: BorrowOutputShape, source: BorrowEdgeGroup, context: *mut std::ffi::c_void,
         host: BorrowOutputMerge, drop: BorrowOutputDrop,
-        map: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, &bounds::Clause) -> *mut Borrow,
+        map: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, &bounds::Clause, &mut Borrow),
     );
 }
 
@@ -1705,22 +1705,19 @@ impl Borrow{
         })
     }
 
-    fn project_source_values<F>(&self, mut output: Self, map: F) -> Self
+    fn project_source_values<F>(&self, mut output: Self, mut map: F) -> Self
     where F: FnMut(&Source, &bounds::Clause) -> Self {
         unsafe extern "C" fn project<F>(
-            context: *mut std::ffi::c_void, source: &Source, path: &bounds::Clause,
-        ) -> *mut Borrow
+            context: *mut std::ffi::c_void, source: &Source, path: &bounds::Clause, value: &mut Borrow,
+        )
         where F: FnMut(&Source, &bounds::Clause) -> Borrow {
-            let (map, value) = unsafe { &mut *context.cast::<(F, Borrow)>() };
+            let map = unsafe { &mut *context.cast::<F>() };
             *value = map(source, path);
-            std::ptr::from_mut(value)
         }
 
-        let mut projection = (map, Self::default());
-        // B consumes the projected trees before requesting the next source.
         unsafe {
             project_borrow_sources(BorrowOutputShape::writable(&mut output), (&self.sources).into(),
-                std::ptr::from_mut(&mut projection).cast(), BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS, project::<F>);
+                std::ptr::from_mut(&mut map).cast(), BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS, project::<F>);
         }
         output
     }

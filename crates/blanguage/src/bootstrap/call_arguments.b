@@ -1125,15 +1125,8 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     finish_read_write(remaining,paths,visible,conflict);
 }
 
-struct ProjectedBorrowTrees {
-    OrderedTree sources;
-    OrderedTree inputs;
-    OrderedTree calls;
-    OrderedTree reads;
-};
-
 extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
-    BorrowOutputMerge host,BorrowOutputDrop drop,cfn<address,address,address,address> map) on cpu
+    BorrowOutputMerge host,BorrowOutputDrop drop,cfn<void,address,address,address,inout<ProjectedBorrowTrees>> map) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
     requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
@@ -1146,16 +1139,18 @@ extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup 
     requires nonzero(drop.calls) requires nonzero(drop.reads) requires nonzero(map)
 {
     FactCursor input = ordered_tree_cursor(source.tree,source.stride);
+    let empty = OrderedTree(address(),0u64,0u64,0u64);
+    ProjectedBorrowTrees value = ProjectedBorrowTrees(empty,empty,empty,empty);
+    let trees = BorrowOutputShape(
+        BorrowEdgeGroup(address_of(value.inputs),output.inputs.stride,output.inputs.condition),
+        BorrowEdgeGroup(address_of(value.calls),output.calls.stride,output.calls.condition),
+        BorrowEdgeGroup(address_of(value.reads),output.reads.stride,output.reads.condition),
+        BorrowEdgeGroup(address_of(value.sources),output.sources.stride,output.sources.condition));
     while (true) {
         let origin = ordered_tree_step(source.tree,source.stride,address_of(input),0);
         if (origin == address()) { return; }
         let path = borrow_edge_condition(source,origin);
-        let value = map(context,origin,path);
-        let trees = BorrowOutputShape(
-            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).inputs),output.inputs.stride,output.inputs.condition),
-            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).calls),output.calls.stride,output.calls.condition),
-            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).reads),output.reads.stride,output.reads.condition),
-            BorrowEdgeGroup(address_of(unsafe_position<ProjectedBorrowTrees>(value).sources),output.sources.stride,output.sources.condition));
+        map(context,origin,path,value);
         move_borrow_output(output,trees,path,host,drop);
     }
 }

@@ -445,8 +445,15 @@ extern "C" void move_borrow_write(inout address remaining, ReadWritePaths paths,
     requires nonzero(drop.calls) requires nonzero(drop.reads)
     requires nonzero(conflict);
 
+struct ProjectedBorrowTrees {
+    OrderedTree sources;
+    OrderedTree inputs;
+    OrderedTree calls;
+    OrderedTree reads;
+};
+
 extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup source,address context,
-    BorrowOutputMerge host,BorrowOutputDrop drop,cfn<address,address,address,address> map) on cpu
+    BorrowOutputMerge host,BorrowOutputDrop drop,cfn<void,address,address,address,inout<ProjectedBorrowTrees>> map) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)
     requires nonzero(output.calls.stride) requires nonzero(output.reads.stride)
     requires nonzero(host.sources.compare) requires nonzero(host.sources.key)
