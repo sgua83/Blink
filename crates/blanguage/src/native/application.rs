@@ -16,6 +16,7 @@ pub(crate) fn emit_function(function: &FunctionBody) -> Result<NativeCode, &'sta
 }
 use super::external::{abi_component, AbiComponent, CallValueLoan};
 use crate::ir::dataflow::{self, Node};
+use structure::{ScalarBodyStatus, ScalarHost};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -48,6 +49,7 @@ struct FunctionHost {
     loan: unsafe extern "C" fn(*const c_void, usize, usize, usize) -> CallValueLoan,
     component: AbiComponent,
     publish: unsafe extern "C" fn(*mut c_void, FunctionRange),
+    result: unsafe extern "C" fn(*const c_void) -> CallValueLoan,
 }
 
 const FUNCTION_HOST: FunctionHost = FunctionHost {
@@ -56,11 +58,14 @@ const FUNCTION_HOST: FunctionHost = FunctionHost {
     loan: function_loan,
     component: abi_component,
     publish: publish_function,
+    result: result_value,
 };
 
 #[repr(C)]
 struct FunctionCodeInput {
     data_end: u64,
+    code: dataflow::Span,
+    emitter: *mut c_void,
     result: Node,
     flags: u32,
     parameters: usize,
@@ -70,39 +75,22 @@ struct FunctionCodeInput {
 }
 
 #[repr(C)]
-struct FunctionExitBuffer {
-    code: NativeCodeBuffer,
-    saved: allocation::SavedLayout,
-}
-
-#[repr(C)]
-struct FunctionCodeHost {
-    abi: FunctionHost,
-    entry: unsafe extern "C" fn(*mut c_void, usize, usize) -> FrameOutput,
-    body: unsafe extern "C" fn(*mut c_void, FrameEntry, structure::ControlTargets) -> u32,
-    reserve: unsafe extern "C" fn(*mut c_void, usize) -> NativeCodeBuffer,
-    result: unsafe extern "C" fn(*const c_void) -> CallValueLoan,
-    commit: unsafe extern "C" fn(*mut c_void, usize),
-    literal: unsafe extern "C" fn(*mut c_void, usize, Bits, usize),
-    exit_buffer: unsafe extern "C" fn(*mut c_void, usize) -> FunctionExitBuffer,
-}
-
-#[repr(C)]
-struct FunctionCode { stack: u64, oversized: u32 }
+struct FunctionCode { stack: u64, oversized: u32, status: ScalarBodyStatus }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_layout::emit_function_code"]
-    fn emit_function_code(context: *mut c_void, input: FunctionCodeInput, host: FunctionCodeHost) -> FunctionCode;
+    #[link_name = "bootstrap.x64_instruction::emit_function_code"]
+    fn emit_function_code(
+        context: *mut c_void, input: FunctionCodeInput, abi: FunctionHost,
+        storage: RangeFrameHost, scalar: ScalarHost,
+    ) -> FunctionCode;
 }
 
 struct FunctionEmission<'a, 'ir> {
-    emitter: &'a mut Emitter<'ir>,
+    emitter: *mut Emitter<'ir>,
     parameters: &'a [CallParameter],
     inputs: &'a [Reg],
-    code: &'a [Inst],
     outputs: &'a [Reg],
     fields: &'a [(Scalar, u32)],
-    body_result: Result<(), &'static str>,
 }
 
 // A native reference parameter carries the two original pointer words.
@@ -122,13 +110,13 @@ unsafe extern "C" fn function_loan(context: *const c_void, index: usize, first: 
         CallParameterKind::Value(ty) => ty.components.as_slice(),
         CallParameterKind::Reference { .. } => &REFERENCE_FIELDS,
     };
-    let e = &*state.emitter;
+    let e = unsafe { &*state.emitter };
     CallValueLoan::new(fields, &state.inputs[first..first + count], e)
 }
 
 unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange) {
     let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    let e = &mut *state.emitter;
+    let e = unsafe { &mut *state.emitter };
     let slot = range.position;
     let parameter_index = range.index;
     let kind = match range.kind {
@@ -155,57 +143,11 @@ unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange
     e.record_abi_range(range.start..range.end, kind);
 }
 
-unsafe extern "C" fn entry_buffer(context: *mut c_void, code_bytes: usize, operations: usize) -> FrameOutput {
-    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    state.emitter.reserve_frame(code_bytes, operations)
-}
-
-unsafe extern "C" fn emit_body(context: *mut c_void, entry: FrameEntry, targets: structure::ControlTargets) -> u32 {
-    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    let e = &mut *state.emitter;
-    unsafe { e.publish_frame(entry) };
-    state.body_result = e.block(state.code, targets);
-    u32::from(state.body_result.is_ok())
-}
-
-unsafe extern "C" fn reserve_code(context: *mut c_void, count: usize) -> NativeCodeBuffer {
-    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    NativeCodeBuffer::reserve(&mut state.emitter.code, count)
-}
-
 unsafe extern "C" fn result_value(context: *const c_void) -> CallValueLoan {
     let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
-    let e = &*state.emitter;
+    let e = unsafe { &*state.emitter };
     CallValueLoan::new(state.fields, state.outputs, e)
 }
-
-unsafe extern "C" fn commit_code(context: *mut c_void, end: usize) {
-    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    unsafe { state.emitter.code.set_len(end) };
-}
-
-unsafe extern "C" fn record_literal(context: *mut c_void, start: usize, bits: Bits, field: usize) {
-    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    state.emitter.record_literal(start, (bits, false), field);
-}
-
-unsafe extern "C" fn exit_buffer(context: *mut c_void, count: usize) -> FunctionExitBuffer {
-    let state = unsafe { &mut *context.cast::<FunctionEmission<'_, '_>>() };
-    let e = &mut *state.emitter;
-    let code = NativeCodeBuffer::reserve(&mut e.code, count);
-    FunctionExitBuffer { code, saved: e.frame.saved }
-}
-
-const FUNCTION_CODE_HOST: FunctionCodeHost = FunctionCodeHost {
-    abi: FUNCTION_HOST,
-    entry: entry_buffer,
-    body: emit_body,
-    reserve: reserve_code,
-    result: result_value,
-    commit: commit_code,
-    literal: record_literal,
-    exit_buffer,
-};
 
 fn emit_value(
     body: &ValueCode,
@@ -255,8 +197,11 @@ fn emit_value(
     };
 
     let fields = result.map_or(&[][..], |ty| ty.components.as_slice());
+    let emitter = std::ptr::from_mut(&mut e);
     let input = FunctionCodeInput {
         data_end: e.frame.end,
+        code: dataflow::Span::slice(&code),
+        emitter: emitter.cast(),
         result: result.map_or(Node::EMPTY, Node::ty),
         flags,
         parameters: parameters.len(),
@@ -265,15 +210,17 @@ fn emit_value(
         saved: e.frame.saved_count,
     };
     let mut emission = FunctionEmission {
-        emitter: &mut e, parameters, inputs: &body.inputs,
-        code: &code, outputs: &body.outputs, fields, body_result: Ok(()),
+        emitter, parameters, inputs: &body.inputs, outputs: &body.outputs, fields,
     };
     let compiled = unsafe {
-        emit_function_code(std::ptr::from_mut(&mut emission).cast(), input, FUNCTION_CODE_HOST)
+        emit_function_code(
+            std::ptr::from_mut(&mut emission).cast(), input, FUNCTION_HOST, RANGE_FRAME_HOST,
+            ScalarHost::new(emitter.cast()),
+        )
     };
     if compiled.oversized != 0 {
         return Err("应用栈帧超出x64地址编码");
     }
-    emission.body_result?;
+    compiled.status.result()?;
     Ok(e.finish(compiled.stack as u32))
 }

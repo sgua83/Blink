@@ -263,9 +263,6 @@ impl Emitter<'_> {
         };
         self.record_literal(start, literal, encoded.literal_field as usize);
     }
-    pub(super) fn load(&mut self, r: Reg) {
-        self.copy_scalar(Location::Gpr(0), self.location(r), self.registers[r]);
-    }
     pub(super) fn literal_width(&mut self, dst: Location, bits: Bits, wide: bool) {
         self.copy_move(dst, Location::Immediate(bits), if wide { 8 } else { 4 }, false);
     }

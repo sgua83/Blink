@@ -53,16 +53,6 @@ extern "C" u64 stack_register(u8 register, bool restore, address output) on cpu;
 // the caller's outgoing slot. The caller owns nine output bytes.
 extern "C" u64 argument_register(u8 slot, u32 float_size, bool to_home, address output) on cpu;
 
-enum AbiMemoryMode:u32 {
-    StackLoad=0;
-    StackStore=1;
-    IndirectParameter=2;
-    IndirectResult=3;
-    FallibleResult=4;
-    PackIntegerResult=5;
-    UnpackIntegerResult=6;
-    RangeSummary=7;
-};
 
 struct AbiValueComponent {
     MoveLocation location;
@@ -92,16 +82,6 @@ extern "C" void patch_branches(address image, u64 target, address fields, u64 co
 
 // condition is zero for JMP; test_bits is zero for flags, or 32/64 for EAX/RAX.
 // The caller owns nine output bytes. The returned length includes the rel32.
-enum ControlKind:u32 { If=0; Loop=1; Scope=2; Exit=3; Break=4; Continue=5; Raise=6; };
-enum ControlJump:u32 { Always=0; Zero=1; Nonzero=2; };
-struct ControlInstruction { Span first; Span second; u64 register; ControlKind kind; };
-struct ControlTargets { address function; address block; address loop_exit; u64 loop_begin; };
-struct ControlHost {
-    cfn<u32,address,address,Span,ControlTargets> emit;
-    cfn<void,address,address,u64> load;
-    cfn<NativeCodeBuffer,address,u64> buffer;
-    cfn<void,address,u64> commit;
-};
 void patch_control_branches(address image, u64 target, u64 pending) on cpu;
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
@@ -330,25 +310,8 @@ struct PacketPlanDecision {
 };
 enum ColorPlaceKind:u32 { Unseen=0; Immediate=1; Gpr=2; Xmm=3; Stack=4; Varying=5; };
 struct ColorPlace { u64 value; ColorPlaceKind kind; u8 width; u8 floating; };
-// The packet emission context begins with the original color table and local base.
 struct ColorPositions { Span rows; usize registers; };
-struct PacketLayout { u32 sparse; u32 slots; u32 buffer_bytes; u32 stride_field; };
-struct PacketBodyHost {
-    ControlHost control;
-    cfn<ScalarCursor,address> mark;
-    cfn<void,address,address,ScalarCursor> publish;
-    cfn<NativeCodeBuffer,address,u64> reserve;
-    cfn<void,address,u64> commit;
-    Host ir;
-    cfn<ScalarEncoding,address,usize> ensures memory(read) scalar;
-};
-extern "C" void emit_packet_body(address context, address emitter, Span code, ControlTargets targets, PacketLayout layout, PacketBodyHost host) on cpu
-    requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar)
-    requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
-    requires nonzero(host.control.commit);
-
+struct PacketPlanView { Span code; ColorPositions positions; };
 // The caller owns the output and consumes the returned native memory operand.
 // B retains no address after return; the emitter owns the code and memory operand.
 struct AddressEncoding { u64 length; u32 offset; u8 base; u8 index; u8 shift; };
@@ -378,7 +341,6 @@ extern "C" RangeEnd finish_range(address image, u64 at, u64 begin, u64 exit_fiel
 
 // Packet inputs use their original allocated XMM/stack lanes; no source is retained.
 // The condition emits the first packet lane into EAX and needs 16 output bytes.
-extern "C" u64 packet_condition(address context, usize register, address output) on cpu;
 // Either packet view entry needs 64 bytes.
 extern "C" AddressEncoding packet_view_memory(u8 base, MoveLocation index, u8 lane, u64 stride, u32 offset, address output) on cpu;
 extern "C" AddressEncoding packet_view_memory_dynamic(u8 base, MoveLocation index, MoveLocation low, MoveLocation high, u8 lane, u32 offset, address output) on cpu;
@@ -665,7 +627,7 @@ enum MapRangePart:u32 {
 struct MapRangeInput {
     Span code;
     Span inputs;
-    address packet;
+    address packet; // Optional PacketPlanView loan for this range.
     u64 phase_count;
     usize binding;
     u32 word;
@@ -701,29 +663,11 @@ extern "C" u64 emit_reference_address(Node reference, IndexedAddressHost host,
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
     requires nonzero(host.values.scalar) requires nonzero(local);
 
-struct AbiType {
-    u32 size;
-    u32 alignment;
-    bool value;
-    Span name;
-    Span components;
-};
-enum ResultLocation:u32 { None=0; Integer=1; Float=2; Indirect=3; };
 struct CallValueLoan { Span components; Span values; address emitter; };
 
-AbiType abi_type(Node source, Host ir) on cpu requires nonzero(ir.inspect);
-u32 abi_float_width(Span name) on cpu;
-bool abi_indirect(u32 size, u32 alignment) on cpu;
-bool abi_has_slot(AbiType value) on cpu;
-u64 abi_slot_home(u64 first_slot, u64 position) on cpu;
-ResultLocation abi_result_location(AbiType result, bool fallible) on cpu;
-MoveLocation abi_call_home(u64 offset) on cpu;
-u64 abi_call_value_at(u64 cursor, u32 home, CallValueLoan value, AbiMemoryMode mode,
-    cfn<AbiValueComponent,address,u64> component) on cpu requires nonzero(component);
 u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect);
 
 struct ScalarBodyHost {
-    ControlHost control;
     cfn<ScalarCursor,address> mark;
     cfn<void,address,address,ScalarCursor> publish;
     IndexedAddressHost addresses;
@@ -736,16 +680,47 @@ struct ScalarBodyHost {
     cfn<AbiValueComponent,address,u64> call_component;
     cfn<u64,address,usize> ensures memory(read) texture_offset;
 };
-extern "C" u32 emit_scalar_body(address context, address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
-    requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar)
-    requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.literal) requires nonzero(host.reference)
-    requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.call_component) requires nonzero(host.texture_offset)
-    requires nonzero(host.control.emit) requires nonzero(host.control.load) requires nonzero(host.control.buffer)
-    requires nonzero(host.control.commit);
+// The register prefix survives frame setup as part of this one prologue.
+struct FunctionParameter { Node ty; u64 values; };
+enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ResultAddress=3;
+    ScratchSave=4; FrameAllocate=5; NonvolatileSave=6; IntegerResult=7; FloatResult=8;
+    IndirectResult=9; SuccessStatus=10; NonvolatileRestore=11; FrameRelease=12;
+    ScratchRestore=13; FunctionReturn=14; };
+struct FunctionRange { u64 start; u64 end; u64 index; u64 position; FunctionRangeKind kind; };
+struct FunctionHost {
+    Host ir;
+    cfn<FunctionParameter,address,u64> ensures memory(read) parameter;
+    cfn<CallValueLoan,address,u64,u64,u64> ensures memory(read) loan;
+    cfn<AbiValueComponent,address,u64> component;
+    cfn<void,address,FunctionRange> publish;
+    cfn<CallValueLoan,address> result;
+};
+
+
+struct FunctionCodeInput {
+    u64 data_end;
+    Span code;
+    address emitter;
+    Node result;
+    u32 flags;
+    u64 parameters;
+    u64 inputs;
+    u64 outputs;
+    u64 saved;
+};
+struct FunctionCode { u64 stack; u32 oversized; u32 status; };
+
+extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
+    requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter) requires nonzero(abi.loan)
+    requires nonzero(abi.component) requires nonzero(abi.publish) requires nonzero(abi.result)
+    requires nonzero(storage.reserve) requires nonzero(storage.publish)
+    requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
+    requires nonzero(scalar.addresses.values.scalar)
+    requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
+    requires nonzero(scalar.literal) requires nonzero(scalar.reference)
+    requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
+    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset);
 
 struct RangeBodyProduct { u32 stack_bytes; u32 status; };
 
@@ -754,7 +729,6 @@ struct MapRangeHost {
     address plan;
     RangeFrameHost frame;
     ScalarBodyHost scalar;
-    cfn<void,address,address,u32,ControlTargets> packet;
     cfn<void,address,u64,u64,usize,u32,u32,u32> observe_input;
     cfn<TilePhaseView,address,u64> phase;
     cfn<TilePrivatePlace,address,address,TilePrivateKey> ensures memory(read) private_place;
@@ -765,7 +739,7 @@ struct MapRangeHost {
 // The frame, range body and phase steps write to the same emitter.
 extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
-    requires nonzero(host.packet) requires nonzero(host.observe) requires nonzero(host.observe_input)
+    requires nonzero(host.observe) requires nonzero(host.observe_input)
     requires nonzero(host.phase) requires nonzero(host.private_place) requires nonzero(host.observe_private)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
     requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
@@ -773,9 +747,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.literal) requires nonzero(host.scalar.reference)
-    requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective)
-    requires nonzero(host.scalar.control.emit) requires nonzero(host.scalar.control.load)
-    requires nonzero(host.scalar.control.buffer) requires nonzero(host.scalar.control.commit);
+    requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective);
 
 struct CustomRangeInput {
     Span initialize;
@@ -806,6 +778,4 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(scalar.literal) requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset)
-    requires nonzero(scalar.control.emit) requires nonzero(scalar.control.load) requires nonzero(scalar.control.buffer)
-    requires nonzero(scalar.control.commit);
+    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset);

@@ -1,55 +1,12 @@
-//! Synchronous access to the original x64 emitter and its scalar or packet blocks.
+//! Synchronous access to the original x64 emitter and its machine observations.
 use super::*;
 use super::external::{abi_component, AbiComponent, NativeReference};
 use std::ffi::c_void;
-use crate::ir::dataflow::Span;
 
 type Slot = *mut c_void;
 
-#[repr(u32)]
-#[allow(dead_code)]
-pub(super) enum ControlKind { If, Loop, Scope, Exit, Break, Continue, Raise }
-
-#[repr(C)]
-pub(super) struct Control {
-    pub(super) first: Span,
-    pub(super) second: Span,
-    pub(super) register: Reg,
-    pub(super) kind: ControlKind,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct ControlTargets {
-    function: *mut usize,
-    block: *mut usize,
-    loop_exit: *mut usize,
-    loop_begin: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Host {
-    emit: unsafe extern "C" fn(Slot, Slot, Span, ControlTargets) -> u32,
-    load: unsafe extern "C" fn(Slot, Slot, Reg),
-    buffer: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
-    commit: unsafe extern "C" fn(Slot, usize),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.x64_instruction::emit_scalar_body"]
-    fn emit_scalar_body(context: Slot, emitter: Slot, code: Span, targets: ControlTargets, host: ScalarHost) -> ScalarBodyStatus;
-}
-
 unsafe fn emitter<'a, 'b>(slot: Slot) -> &'a mut Emitter<'b> {
     unsafe { &mut *slot.cast() }
-}
-
-pub(super) fn control_host(
-    emit: unsafe extern "C" fn(Slot, Slot, Span, ControlTargets) -> u32,
-    load: unsafe extern "C" fn(Slot, Slot, Reg),
-) -> Host {
-    Host { emit, load, buffer: reserve_scalar, commit: commit_scalar }
 }
 
 #[repr(u32)]
@@ -73,7 +30,6 @@ pub(super) struct ScalarCursor { start: usize, ranges: usize }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ScalarHost {
-    control: Host,
     mark: unsafe extern "C" fn(Slot) -> ScalarCursor,
     publish: unsafe extern "C" fn(Slot, *const Inst, ScalarCursor),
     addresses: operands::IndexedAddressHost,
@@ -87,11 +43,11 @@ pub(super) struct ScalarHost {
     texture_offset: unsafe extern "C" fn(*const c_void, usize) -> u64,
 }
 
-pub(super) unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
+unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
     unsafe { emitter(slot) }.reserve_native_code(count)
 }
 
-pub(super) unsafe extern "C" fn commit_scalar(slot: Slot, end: usize) {
+unsafe extern "C" fn commit_scalar(slot: Slot, end: usize) {
     unsafe { emitter(slot).commit_native_code(end) };
 }
 
@@ -103,21 +59,12 @@ unsafe extern "C" fn scalar_reference(slot: Slot, reference: NativeReference) {
     unsafe { emitter(slot) }.record_reference(reference);
 }
 
-unsafe extern "C" fn scalar_child(context: Slot, slot: Slot, code: Span, targets: ControlTargets) -> u32 {
-    let host = unsafe { *context.cast::<ScalarHost>() };
-    unsafe { emit_scalar_body(context, slot, code, targets, host) as u32 }
-}
-
-unsafe extern "C" fn scalar_load(_: Slot, slot: Slot, register: Reg) {
-    unsafe { emitter(slot) }.load(register);
-}
-
-pub(super) unsafe extern "C" fn mark_scalar(slot: Slot) -> ScalarCursor {
+unsafe extern "C" fn mark_scalar(slot: Slot) -> ScalarCursor {
     let e = unsafe { emitter(slot) };
     ScalarCursor { start: e.code.len(), ranges: e.operation_ranges.len() }
 }
 
-pub(super) unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, cursor: ScalarCursor) {
+unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, cursor: ScalarCursor) {
     unsafe { emitter(slot) }.operation_range(unsafe { &*inst }, cursor.start, cursor.ranges);
 }
 
@@ -126,7 +73,6 @@ impl ScalarHost {
         let e = unsafe { &*slot.cast::<Emitter<'_>>() };
         let tiles = operands::TileSlots::new(e.tiles, &e.frame);
         Self {
-            control: control_host(scalar_child, scalar_load),
             mark: mark_scalar,
             publish: publish_scalar,
             addresses: operands::scalar_body_addresses(slot, e.workgroup, tiles),
@@ -139,13 +85,5 @@ impl ScalarHost {
             call_component: abi_component,
             texture_offset: texture::descriptor_offset,
         }
-    }
-}
-
-impl Emitter<'_> {
-    pub(super) fn block(&mut self, code: &[Inst], targets: ControlTargets) -> Result<(), &'static str> {
-        let slot = std::ptr::from_mut(self).cast();
-        let mut host = unsafe { ScalarHost::new(slot) };
-        unsafe { emit_scalar_body(std::ptr::from_mut(&mut host).cast(), slot, Span::slice(code), targets, host) }.result()
     }
 }

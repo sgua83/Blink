@@ -288,7 +288,6 @@ const MODULES: &[&str] = &[
     "world_evaluation",
     "x64_instruction",
     "coloring",
-    "call_layout",
     "spirv_envelope",
     "static_uses",
     "native_select",

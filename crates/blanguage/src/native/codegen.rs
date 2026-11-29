@@ -324,7 +324,7 @@ impl Emitter<'_> {
 struct MapRangeInput {
     code: Span,
     inputs: Span,
-    packet: *const std::ffi::c_void,
+    packet: *const packet::PlanView,
     phase_count: usize,
     binding: usize,
     word: u32,
@@ -384,7 +384,6 @@ struct MapRangeHost {
     plan: *const std::ffi::c_void,
     frame: RangeFrameHost,
     scalar: ScalarHost,
-    packet: unsafe extern "C" fn(MapRangeSlot, *const std::ffi::c_void, u32, structure::ControlTargets),
     observe_input: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, u32, u32),
     phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhaseView,
     private_place: unsafe extern "C" fn(MapRangeSlot, *const std::ffi::c_void, PrivateSlot) -> TilePrivatePlace,
@@ -418,14 +417,6 @@ impl Emitter<'_> {
     pub(super) unsafe fn commit_native_code(&mut self, end: usize) {
         unsafe { self.code.set_len(end) };
     }
-}
-
-unsafe extern "C" fn map_range_packet(
-    slot: MapRangeSlot, packet: *const std::ffi::c_void, selected: u32, targets: structure::ControlTargets,
-) {
-    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
-    let (plan, allocation) = unsafe { &*packet.cast::<(packet::Plan<'_>, PacketAllocation)>() };
-    e.emit_packet_plan(plan, allocation, selected, targets);
 }
 
 unsafe extern "C" fn map_range_observe_input(
@@ -557,11 +548,12 @@ fn emit_map(
     let (binding, word, selected) = stage.selection.map_or((0, 0, 0), |selection| {
         (selection.binding, selection.word, 1)
     });
+    let packet_input = packet.as_ref().map(|(plan, allocation)| plan.view(allocation));
     let input = MapRangeInput {
         code: Span::slice(&code),
         inputs: Span::slice(inputs),
         phase_count: phases.len(),
-        packet: packet.as_ref().map_or(std::ptr::null(), |packet| std::ptr::from_ref(packet).cast()),
+        packet: packet_input.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         binding, word, selected, frame,
         tile_scope: u32::from(tile_scope), saved: e.frame.saved_count,
     };
@@ -573,7 +565,6 @@ fn emit_map(
             plan: std::ptr::from_ref(&plan).cast(),
             frame: RANGE_FRAME_HOST,
             scalar: ScalarHost::new(emitter),
-            packet: map_range_packet,
             observe_input: map_range_observe_input,
             phase: map_range_phase,
             private_place: map_range_private_place,
