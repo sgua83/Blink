@@ -899,6 +899,88 @@ extern "C" u32 replay_initial_write(address context, address path, InitialWrite 
     return stopped ? REPLAY_STOP : 0;
 }
 
+u32 replay_selected_content_write(address context,address yes,WalkSlice fields,ReadReplayHost host)
+    on cpu requires nonzero(host.path) requires nonzero(host.bound) requires nonzero(host.targets)
+    requires nonzero(host.target) requires nonzero(host.field) requires nonzero(host.add)
+    requires nonzero(host.publish) requires nonzero(host.either) {
+    if (fields.count != 0u64 && host.bound(context) != 0) {
+        bool matched = false;
+        usize field = 0u64;
+        while (field < fields.count) {
+            let candidate = host.field(context,fields.data,field,address());
+            if (candidate.coverage == ReadReplayCoverage::Complete) {
+                matched = true;
+                if (host.add(context,candidate.value,address()) == 0) {
+                    host.publish(context,address(),0);
+                    return REPLAY_FINISH_FRAME;
+                }
+            }
+            field += 1u64;
+        }
+        if (matched) {
+            host.publish(context,address(),0);
+            return 0;
+        }
+    }
+
+    let targets = host.targets(context);
+    if (targets.empty != 0) { return REPLAY_STOP; }
+    address miss = clause_impossible();
+    u32 decision = 0;
+    bool delayed = false;
+    let opaque = fields.data == address();
+    FactCursor rows = ordered_tree_cursor(targets.tree,targets.stride);
+    while (true) {
+        let entry = ordered_tree_step(targets.tree,targets.stride,address_of(rows),0);
+        if (entry == address()) { break; }
+        let when = unsafe_address(address_bits(entry) + targets.condition);
+        let selected = host.path(address_of(yes),when,1);
+        if (selected == address()) { continue; }
+
+        let target = host.target(context,entry,address_of(selected),u32(opaque));
+        bool covered = false;
+        if (target == InitialTarget::Fields) {
+            usize field = 0u64;
+            while (field < fields.count) {
+                let candidate = host.field(context,fields.data,field,address_of(selected));
+                if (candidate.coverage == ReadReplayCoverage::Partial || candidate.coverage == ReadReplayCoverage::Complete) {
+                    if (host.add(context,candidate.value,address_of(selected)) == 0) {
+                        decision = REPLAY_FINISH_FRAME;
+                        break;
+                    }
+                    covered = covered || candidate.coverage == ReadReplayCoverage::Complete;
+                } else if (candidate.coverage == ReadReplayCoverage::Delayed) {
+                    delayed = true;
+                }
+                field += 1u64;
+            }
+        } else if (target == InitialTarget::External) {
+            host.add(context,WALK_END,address_of(selected));
+        }
+        if (!covered) {
+            let combined = host.either(miss,selected);
+            clause_release(miss);
+            miss = combined;
+        }
+        clause_release(selected);
+    }
+
+    host.publish(context,address_of(miss),u32(delayed));
+    clause_release(miss);
+    return decision;
+}
+
+extern "C" u32 replay_content_write(address context,address path,address written,WalkSlice fields,ReadReplayHost host)
+    on cpu requires nonzero(host.path) requires nonzero(host.bound) requires nonzero(host.targets)
+    requires nonzero(host.target) requires nonzero(host.field) requires nonzero(host.add)
+    requires nonzero(host.publish) requires nonzero(host.either) {
+    let selected = host.path(path,written,0);
+    if (selected == address()) { return 0; }
+    let decision = replay_selected_content_write(context,selected,fields,host);
+    clause_release(selected);
+    return decision;
+}
+
 const u32 WRITES_MEMORY = 1;
 const u32 HAS_WRITTEN_VALUE = 2;
 const u32 HAS_ADDRESS_FIELDS = 4;

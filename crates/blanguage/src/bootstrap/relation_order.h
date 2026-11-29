@@ -187,6 +187,30 @@ extern "C" u32 replay_initial_write(address context, address path, InitialWrite 
     InitialReplayHost host) on cpu requires nonzero(host.target) requires nonzero(host.field)
     requires nonzero(host.emit) requires nonzero(host.advance) requires nonzero(host.both) requires nonzero(host.either);
 
+struct ReadReplayTargets {
+    address tree;
+    usize stride;
+    usize condition;
+    u32 empty;
+};
+enum ReadReplayCoverage:u32 { Disjoint=0; Partial=1; Complete=2; Delayed=3; };
+struct ReadReplayField { usize value; ReadReplayCoverage coverage; };
+struct ReadReplayHost {
+    cfn<address,address,address,u32> path;
+    cfn<u32,address> bound;
+    cfn<ReadReplayTargets,address> targets;
+    cfn<InitialTarget,address,address,address,u32> target;
+    cfn<ReadReplayField,address,address,usize,address> field;
+    cfn<u32,address,usize,address> add;
+    cfn<void,address,address,u32> publish;
+    cfn<address,address,address> either;
+};
+
+extern "C" u32 replay_content_write(address context,address path,address written,WalkSlice fields,ReadReplayHost host)
+    on cpu requires nonzero(host.path) requires nonzero(host.bound) requires nonzero(host.targets)
+    requires nonzero(host.target) requires nonzero(host.field) requires nonzero(host.add)
+    requires nonzero(host.publish) requires nonzero(host.either);
+
 struct CarriedScope {
     usize first;
     usize end;

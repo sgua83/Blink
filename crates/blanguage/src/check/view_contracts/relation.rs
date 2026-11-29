@@ -109,6 +109,10 @@ pub(in crate::check) struct Graph { nodes:Vec<Node>, variables:BTreeSet<usize>, 
 struct WalkSlice { data: Borrowed, count: usize }
 impl WalkSlice {
     fn of<T>(values: &[T]) -> Self { Self { data: values.as_ptr().cast(), count: values.len() } }
+
+    fn optional<T>(values: Option<&[T]>) -> Self {
+        values.map_or(Self { data: ptr::null(), count: 0 }, Self::of)
+    }
 }
 
 #[repr(C)]
@@ -2616,7 +2620,7 @@ impl InitialReplay<'_, '_, '_> {
     };
 
     fn write(&mut self, write: &Write) -> WriteReplay {
-        let fields = write.fields.as_deref().map_or(WalkSlice { data: ptr::null(), count: 0 }, WalkSlice::of);
+        let fields = WalkSlice::optional(write.fields.as_deref());
         let write = InitialWrite {
             targets: (&self.query.node(write.target).sources).into(), fields,
             yes: write.when.path(true), no: write.when.path(false),
@@ -2700,6 +2704,195 @@ impl InitialReplay<'_, '_, '_> {
         let no = bounds::Clause::either(&bounds::Clause::both(replay.edge.when.path(), unwritten), miss);
         let earlier = std::mem::take(&mut replay.earlier);
         replay.earlier = earlier.logical(bounds::Condition::paths(hit.clone(), no).negate(), false);
+    }
+}
+
+#[repr(C)]
+struct ReadReplayTargets {
+    sources: BorrowEdgeGroup,
+    empty: u32,
+}
+
+#[repr(u32)]
+enum ReadReplayCoverage { Disjoint, Partial, Complete, Delayed }
+
+#[repr(C)]
+struct ReadReplayField {
+    value: usize,
+    coverage: ReadReplayCoverage,
+}
+
+#[repr(C)]
+struct ReadReplayHost {
+    path: extern "C" fn(&bounds::Clause, &bounds::Clause, u32) -> Option<bounds::Clause>,
+    bound: unsafe extern "C" fn(Slot) -> u32,
+    targets: unsafe extern "C" fn(Slot) -> ReadReplayTargets,
+    target: unsafe extern "C" fn(Slot, &Origin, &bounds::Clause, u32) -> InitialTarget,
+    field: unsafe extern "C" fn(Slot, Borrowed, usize, *const bounds::Clause) -> ReadReplayField,
+    add: unsafe extern "C" fn(Slot, usize, *const bounds::Clause) -> u32,
+    publish: unsafe extern "C" fn(Slot, *const bounds::Clause, u32),
+    either: EdgeCombine,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.relation_order::replay_content_write"]
+    fn replay_content_write(context: Slot, path: &bounds::Clause, written: &bounds::Clause,
+        fields: WalkSlice, host: ReadReplayHost) -> WriteReplay;
+}
+
+type HistoryLocation<'g> = (usize, &'g address::Origin, u32);
+
+struct ReadHistory<'a, 'g> {
+    query: &'a Query<'g>,
+    location: &'a std::cell::OnceCell<Option<HistoryLocation<'g>>>,
+    from: usize,
+    origin: &'a address::Origin,
+    word: u32,
+    position: Option<&'a Position>,
+    path: &'a bounds::Clause,
+    content: ContentAtRead,
+    delayed: bool,
+}
+
+impl ReadHistory<'_, '_> {
+    fn write(&mut self, write: &Write) -> WriteReplay {
+        let fields = WalkSlice::optional(write.fields.as_deref());
+        let path = self.path;
+        let mut replay = ReadHistoryWrite {
+            read: self, write, bound: None, target: None, not_written: None, incoming: Borrow::default(),
+        };
+        unsafe { replay_content_write(ptr::from_mut(&mut replay).cast(), path, write.when.path(true),
+            fields, ReadHistoryWrite::HOST) }
+    }
+}
+
+struct ReadHistoryWrite<'a, 'r, 'g> {
+    read: &'a mut ReadHistory<'r, 'g>,
+    write: &'a Write,
+    bound: Option<(&'g address::Origin, u32)>,
+    target: Option<ContentWrite<'r>>,
+    not_written: Option<bounds::Clause>,
+    incoming: Borrow,
+}
+
+impl ReadHistoryWrite<'_, '_, '_> {
+    const HOST: ReadReplayHost = ReadReplayHost {
+        path: Self::path, bound: Self::bound, targets: Self::targets, target: Self::target,
+        field: Self::field, add: Self::add, publish: Self::publish, either: view::join_edge_clauses,
+    };
+
+    fn unwritten(&mut self) -> &bounds::Clause {
+        self.not_written.get_or_insert_with(|| self.write.when.assume(self.read.path, false))
+    }
+
+    extern "C" fn path(left: &bounds::Clause, right: &bounds::Clause, proven: u32) -> Option<bounds::Clause> {
+        bounds::Clause::select_read_path(left, right, proven != 0)
+    }
+
+    unsafe extern "C" fn bound(context: Slot) -> u32 {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        let read = &*replay.read;
+        let query = read.query;
+        let candidate = read.location.get_or_init(|| {
+            let (binding, origin) = query.location(read.from)?;
+            Some((binding, origin, content_word(origin, read.word)?))
+        });
+        let Some((read_binding, origin, word)) = *candidate else { return 0; };
+        let Some((write_binding, target)) = query.location(replay.write.target) else { return 0; };
+        let graph = query.graph;
+        let same_binding = read_binding == write_binding
+            || (!graph.variables.contains(&read_binding) && !graph.variables.contains(&write_binding)
+                && graph.nodes[read_binding] == graph.nodes[write_binding]);
+        if same_binding && origin.root == target.root && origin.base == target.base {
+            replay.bound = Some((target, word));
+            1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "C" fn targets(context: Slot) -> ReadReplayTargets {
+        let replay = unsafe { &*context.cast::<Self>() };
+        let targets = replay.read.query.node(replay.write.target);
+        ReadReplayTargets { sources: (&targets.sources).into(), empty: u32::from(targets.empty()) }
+    }
+
+    unsafe extern "C" fn target(context: Slot, source: &Origin, selected: &bounds::Clause, opaque: u32) -> InitialTarget {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        match source {
+            Origin::External => InitialTarget::External,
+            Origin::Position(target) if opaque == 0 => {
+                // The source row is borrowed for the whole write's traversal.
+                let target = unsafe { &*ptr::from_ref(target) };
+                replay.target = Some(ContentWrite::new(Some((replay.read.origin, replay.read.word)), replay.read.position, target));
+                InitialTarget::Fields
+            }
+            Origin::Position(target) => {
+                let affected = replay.read.position.is_some_and(|position| {
+                    let source = Borrow::source(Origin::Position(target.clone())).restricted(selected);
+                    address::MemoryEffect::of(&source, super::super::Access::Write, None)
+                        .written_bytes(position, Scalar::U64, None) != 0
+                });
+                if affected { InitialTarget::External } else { InitialTarget::Other }
+            }
+            _ => InitialTarget::Other,
+        }
+    }
+
+    unsafe extern "C" fn field(context: Slot, fields: Borrowed, index: usize, selected: *const bounds::Clause) -> ReadReplayField {
+        let replay = unsafe { &*context.cast::<Self>() };
+        let (word, value) = unsafe { *fields.cast::<(u32, usize)>().add(index) };
+        let coverage = if let Some(selected) = unsafe { selected.as_ref() } {
+            let target = unsafe { replay.target.as_ref().unwrap_unchecked() };
+            match target.overlap(word, selected) {
+                Some(true) => ReadReplayCoverage::Complete,
+                Some(false) => ReadReplayCoverage::Partial,
+                None if replay.read.origin.symbolic_input() || target.target.symbolic_input()
+                    || matches!(replay.read.origin.root, address::Root::Parameter(_))
+                    || matches!(target.target.root, address::Root::Parameter(_)) => ReadReplayCoverage::Delayed,
+                None => ReadReplayCoverage::Disjoint,
+            }
+        } else {
+            let (target, read_word) = unsafe { replay.bound.unwrap_unchecked() };
+            if content_word(target, word) == Some(read_word) {
+                ReadReplayCoverage::Complete
+            } else {
+                ReadReplayCoverage::Disjoint
+            }
+        };
+        ReadReplayField { value, coverage }
+    }
+
+    unsafe extern "C" fn add(context: Slot, value: usize, path: *const bounds::Clause) -> u32 {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        let path = unsafe { path.as_ref() };
+        if value == usize::MAX {
+            // Opaque writes always carry the selected target path.
+            replay.incoming.sources.union_when(Origin::External, unsafe { path.unwrap_unchecked() });
+        } else {
+            let query = replay.read.query;
+            let value = query.node(value);
+            if value.empty() && !replay.unwritten().possible() { return 0; }
+            if let Some(path) = path {
+                replay.incoming.sources.union_restricted(&value.sources, path);
+            } else {
+                replay.incoming.sources.union(&value.sources);
+            }
+        }
+        1
+    }
+
+    unsafe extern "C" fn publish(context: Slot, miss: *const bounds::Clause, delayed: u32) {
+        let replay = unsafe { &mut *context.cast::<Self>() };
+        replay.read.delayed |= delayed != 0;
+        let incoming = Cow::Owned(std::mem::take(&mut replay.incoming));
+        if let Some(miss) = unsafe { miss.as_ref() } {
+            let no = bounds::Clause::either(replay.unwritten(), miss);
+            // The incoming sources already have their selected write paths.
+            replay.read.content.fold(incoming, None, Some(&no));
+        } else {
+            replay.read.content.write(incoming, &replay.write.when, true);
+        }
     }
 }
 
@@ -2835,88 +3028,16 @@ impl<'g> Query<'g> {
         &self, id: usize, from_id: usize, from: &Borrow, word: u32, epoch: &Epoch, frame: Option<usize>,
         evaluation: &mut BorrowEvaluation<'_>,
     ) -> Borrow {
-        let read_location = std::cell::LazyCell::new(|| {
-            let (binding, origin) = self.location(from_id)?;
-            let word = content_word(origin, word)?;
-            Some((binding, origin, word))
-        });
+        let location = std::cell::OnceCell::new();
         let sources = from.sources.replay_reads(|source, path| {
             let Origin::Position(origin) = source else { return None; };
             let position = content_position(origin, word);
-            let mut content = ContentAtRead::default();
-            let mut delayed = false;
-            let ready = self.replay_writes(frame, |write| {
-                let Some(yes) = bounds::Clause::select_read_path(path, write.when.path(true), false) else {
-                    return WriteReplay::Continue;
-                };
-                let not_written = std::cell::LazyCell::new(|| write.when.assume(path, false));
-                let mut decision = WriteReplay::Continue;
-                let matches = write.fields.as_deref().filter(|fields| !fields.is_empty()).and_then(|fields| {
-                    let (read_binding, read, read_word) = read_location.as_ref()?;
-                    let (write_binding, target) = self.location(write.target)?;
-                    let same_binding = *read_binding == write_binding
-                        || (!self.graph.variables.contains(read_binding)
-                            && !self.graph.variables.contains(&write_binding)
-                            && self.graph.nodes[*read_binding] == self.graph.nodes[write_binding]);
-                    if !same_binding || read.root != target.root || read.base != target.base {
-                        return None;
-                    }
-                    let read_word = *read_word;
-                    Some(fields.iter().filter_map(move |&(field, value)| {
-                        let word = content_word(target, field)?;
-                        (word == read_word).then_some(value)
-                    }).peekable())
-                });
-                if let Some(mut values) = matches && values.peek().is_some() {
-                    let mut incoming = Borrow::default();
-                    for value in values {
-                        let value = self.node(value);
-                        if value.empty() && !not_written.possible() {
-                            decision = WriteReplay::FinishFrame;
-                            break;
-                        }
-                        incoming.sources.union(&value.sources);
-                    }
-                    content.write(Cow::Owned(incoming), &write.when, true);
-                    return decision;
-                }
-                let targets = self.node(write.target);
-                if targets.empty() { return WriteReplay::Stop; }
-                let mut miss = bounds::Clause::impossible();
-                let mut incoming = Borrow::default();
-                for (target, selected) in targets.sources.entries() {
-                    let Some(selected) = bounds::Clause::select_read_path(&yes, &selected, true) else {
-                        continue;
-                    };
-                    let mut complete = false;
-                    if let Origin::Position(target)=target{
-                        if let Some(fields)=&write.fields{
-                            let coverage = ContentWrite::new(Some((origin, word)), position.as_ref(), target);
-                            for (field,value)in fields{
-                                if let Some(full) = coverage.overlap(*field, &selected) {
-                                    let v = self.node(*value);
-                                    if v.empty() && !not_written.possible() {
-                                        decision = WriteReplay::FinishFrame;
-                                        break;
-                                    }
-                                    incoming.sources.union_restricted(&v.sources, &selected);
-                                    complete |= full;
-                                } else if origin.symbolic_input() || target.symbolic_input()
-                                    || matches!(origin.root, address::Root::Parameter(_))
-                                    || matches!(target.root, address::Root::Parameter(_))
-                                {
-                                    delayed = true;
-                                }
-                            }
-                        }else if position.as_ref().is_some_and(|p|address::MemoryEffect::of(&Borrow::source(Origin::Position(target.clone())).restricted(&selected),super::super::Access::Write,None).written_bytes(p,Scalar::U64,None)!=0){incoming.sources.union_when(Origin::External, &selected);}
-                    }else if matches!(target,Origin::External){incoming.sources.union_when(Origin::External, &selected);}
-                    if !complete { miss = bounds::Clause::either(&miss, &selected); }
-                }
-                let no = bounds::Clause::either(&not_written, &miss);
-                // Each incoming source already has its matching write path.
-                content.fold(Cow::Owned(incoming), None, Some(&no));
-                decision
-            });
+            let mut history = ReadHistory {
+                query: self, location: &location, from: from_id, origin, word, position: position.as_ref(),
+                path, content: ContentAtRead::default(), delayed: false,
+            };
+            let ready = self.replay_writes(frame, |write| history.write(write));
+            let ReadHistory { content, delayed, .. } = history;
             let value=if !ready{Borrow::default()}else if delayed{self.deferred(id)}else if content.earlier.as_ref().is_some_and(|p|!p.possible()){content.with_initial(Borrow::default())}else if origin.symbolic_input(){self.deferred(id)}else{
                 let initial = match epoch {
                     Epoch::Input => None,
