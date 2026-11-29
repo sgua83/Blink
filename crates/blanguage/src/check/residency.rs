@@ -666,7 +666,7 @@ impl Inputs{
     }
     pub fn same(&mut self,a:&Residency,b:&Residency,source:&Source,span:Span,path:&bounds::Clause){
         if a != b {
-            self.uses.push(Use::Same{before:a.clone(),after:b.clone(),path:path.clone(),source:source.clone(),span});
+            self.uses.push(Use::Same(LoopBackedge { before: a.clone(), after: b.clone(), path: path.clone(), source: source.clone(), span }));
         }
     }
 }
@@ -774,10 +774,9 @@ fn canonical(
     Ok(result)
 }
 
-fn local_loop_requirements(
-    required: Requirements,
+fn loop_input_bindings(
     parameters: &BTreeMap<ValueIdentity, bounds::Proof>,
-) -> Requirements {
+) -> BTreeMap<ValueIdentity, bounds::Proof> {
     let mut inverse = BTreeMap::new();
     for (source, target) in parameters {
         let target = target.known_identity(0).unwrap();
@@ -786,16 +785,22 @@ fn local_loop_requirements(
             *entry = bounds::Proof::default().with_identity(*source);
         }
     }
-    let mut local = Requirements::new();
+    inverse
+}
+
+fn project_loop_requirements(
+    local: &mut Requirements,
+    required: &Requirements,
+    inverse: &BTreeMap<ValueIdentity, bounds::Proof>,
+) {
     for (input, targets) in required {
-        let bindings = scoped_indices(&inverse, input.depth());
+        let bindings = scoped_indices(inverse, input.depth());
         let local_targets = local.entry(input.at_call(&bindings)).or_default();
-        for (target, guards) in targets {
+        for (&target, guards) in targets {
             local_targets.entry(target).or_default()
-                .extend(guards.into_iter().map(|guard| guard.guard_at_call(&bindings)));
+                .extend(guards.iter().map(|guard| guard.guard_at_call(&bindings)));
         }
     }
-    local
 }
 
 pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Proof>,outputs:&Outputs,source:&Source,span:Span)->Result<Contract>{
@@ -805,7 +810,7 @@ pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Pr
             let value=evaluate(value,outputs,path);
             if !value.absent()&&!consume(&mut required,&value,*target,path){return source.fail(*span,"B266","实际资源来源不满足本次条件CPU／GPU位置要求");}
         },
-        Use::Same{before,after,path,source,span}=>{
+        Use::Same(LoopBackedge { before, after, path, source, span })=>{
             let before=evaluate(before,outputs,path);let after=evaluate(after,outputs,path);
             if !before.absent()&&!after.absent()&&!equal_under(&before,&after,path,&mut|a,b,path|{
                 if let Some(target)=physical_target(a){consume(&mut required,b,target,path)}
@@ -1843,6 +1848,102 @@ where
     };
     unsafe { compare_residency(ptr::from_mut(leaf).cast(), pair, compare_host::<F>()) != 0 }
 }
+#[repr(C)]
+struct LoopCheckHost {
+    next: unsafe extern "C" fn(Context) -> Borrowed,
+    begin: unsafe extern "C" fn(Context),
+    collect: unsafe extern "C" fn(Context, Borrowed) -> u32,
+    rewind: unsafe extern "C" fn(Context),
+    compare: unsafe extern "C" fn(Context, Borrowed) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_path::check_loop_residency"]
+    fn check_loop_residency(context: Context, host: LoopCheckHost);
+}
+
+struct LoopCheck<'a> {
+    name: &'a str,
+    uses: &'a [Use],
+    edges: std::slice::Iter<'a, Use>,
+    required: &'a Requirements,
+    parameters: &'a BTreeMap<ValueIdentity, bounds::Proof>,
+    outputs: &'a Outputs,
+    known: &'a super::native_function::ResidencyContracts<'a>,
+    parameter_count: usize,
+    local: Requirements,
+    inverse: BTreeMap<ValueIdentity, bounds::Proof>,
+    root: Option<Call>,
+    result: Result<()>,
+}
+
+impl LoopCheck<'_> {
+    fn collect(&mut self, edge: &LoopBackedge) -> Result<()> {
+        let mut wanted = BTreeSet::new();
+        let empty = bounds::Clause::default();
+        inputs(&evaluate(&edge.before, self.outputs, &empty), &mut wanted);
+        inputs(&evaluate(&edge.after, self.outputs, &empty), &mut wanted);
+        for input in wanted {
+            let input = input.at_call(self.parameters);
+            let call = self.root.get_or_insert_with(|| Call {
+                function: self.name.into(),
+                arguments: Arc::new((0..self.parameter_count).map(|parameter| {
+                    (Input::new(parameter), Residency::parameter(parameter))
+                }).collect()),
+                bindings: self.parameters.values().filter_map(|proof| proof.known_identity(0))
+                    .map(|id| (id, bounds::Proof::default().with_identity(id))).collect(),
+                path: bounds::Clause::default(), source: None, span: Span::default(),
+            });
+            let (queried, _) = query(call, self.known, self.outputs, Some(&input), &edge.source, edge.span, false)?;
+            project_loop_requirements(&mut self.local, &queried, &self.inverse);
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn next_loop_backedge(context: Context) -> Borrowed {
+    let check = unsafe { &mut *context.cast::<LoopCheck<'_>>() };
+    check.edges.find_map(|usage| match usage {
+        Use::Same(edge) => Some(ptr::from_ref(edge).cast()),
+        Use::At { .. } => None,
+    }).unwrap_or(ptr::null())
+}
+
+unsafe extern "C" fn begin_loop_check(context: Context) {
+    let check = unsafe { &mut *context.cast::<LoopCheck<'_>>() };
+    check.inverse = loop_input_bindings(check.parameters);
+    project_loop_requirements(&mut check.local, check.required, &check.inverse);
+}
+
+unsafe extern "C" fn collect_loop_backedge(context: Context, edge: Borrowed) -> u32 {
+    let check = unsafe { &mut *context.cast::<LoopCheck<'_>>() };
+    let edge = unsafe { &*edge.cast::<LoopBackedge>() };
+    check.result = check.collect(edge);
+    u32::from(check.result.is_ok())
+}
+
+unsafe extern "C" fn rewind_loop_backedges(context: Context) {
+    let check = unsafe { &mut *context.cast::<LoopCheck<'_>>() };
+    check.edges = check.uses.iter();
+}
+
+unsafe extern "C" fn compare_loop_backedge(context: Context, edge: Borrowed) -> u32 {
+    let check = unsafe { &mut *context.cast::<LoopCheck<'_>>() };
+    let edge = unsafe { &*edge.cast::<LoopBackedge>() };
+    let before = evaluate(&edge.before, check.outputs, &edge.path);
+    let after = evaluate(&edge.after, check.outputs, &edge.path);
+    if before.absent() || after.absent() {
+        return 1;
+    }
+    if equal_under(&refine(before, &check.local), &refine(after, &check.local), &edge.path,
+        &mut |_, _, path| !path.overlaps(&bounds::Clause::default()))
+    {
+        return 1;
+    }
+    check.result = edge.source.fail(edge.span, "B266", "循环真实回边没有在该路径归还入口相同的CPU／GPU存储位置");
+    0
+}
+
 pub(super) fn check_loops(
     name: &str,
     inputs: &Inputs,
@@ -1852,51 +1953,18 @@ pub(super) fn check_loops(
     known: &super::native_function::ResidencyContracts<'_>,
     parameter_count: usize,
 ) -> Result<()> {
-    let backedges = inputs.uses.iter().filter_map(|usage| match usage {
-        Use::Same { before, after, path, source, span } => Some((before, after, path, source, *span)),
-        _ => None,
-    });
-    if backedges.clone().next().is_none() {
-        return Ok(());
-    }
-
-    let mut required = contract.required.clone();
-    let mut root = None;
-    for (before, after, _, source, span) in backedges.clone() {
-        let mut wanted = BTreeSet::new();
-        self::inputs(&evaluate(before, outputs, &bounds::Clause::default()), &mut wanted);
-        self::inputs(&evaluate(after, outputs, &bounds::Clause::default()), &mut wanted);
-        for input in wanted {
-            let input = input.at_call(parameters);
-            let call = root.get_or_insert_with(|| Call {
-                function: name.into(),
-                arguments: Arc::new((0..parameter_count).map(|parameter| (Input::new(parameter), Residency::parameter(parameter))).collect()),
-                bindings: parameters.values().filter_map(|proof| proof.known_identity(0))
-                    .map(|id| (id, bounds::Proof::default().with_identity(id))).collect(),
-                path: bounds::Clause::default(), source: None, span: Span::default(),
-            });
-            let (queried, _) = query(call, known, outputs, Some(&input), source, span, false)?;
-            for (input, targets) in queried {
-                let required_targets = required.entry(input).or_default();
-                for (target, guards) in targets {
-                    required_targets.entry(target).or_default().extend(guards);
-                }
-            }
-        }
-    }
-    let required = local_loop_requirements(required, parameters);
-    for (before, after, path, source, span) in backedges {
-        let before = evaluate(before, outputs, path);
-        let after = evaluate(after, outputs, path);
-        if before.absent() || after.absent() {
-            continue;
-        }
-        if !equal_under(&refine(before, &required), &refine(after, &required), path,
-            &mut |_, _, path| !path.overlaps(&bounds::Clause::default())) {
-            return source.fail(span, "B266", "循环真实回边没有在该路径归还入口相同的CPU／GPU存储位置");
-        }
-    }
-    Ok(())
+    let mut check = LoopCheck {
+        name, uses: &inputs.uses, edges: inputs.uses.iter(), required: &contract.required,
+        parameters, outputs, known, parameter_count,
+        local: Requirements::new(), inverse: BTreeMap::new(), root: None, result: Ok(()),
+    };
+    let host = LoopCheckHost {
+        next: next_loop_backedge, begin: begin_loop_check, collect: collect_loop_backedge,
+        rewind: rewind_loop_backedges, compare: compare_loop_backedge,
+    };
+    // The backedge cursor and projected requirements belong to this invocation.
+    unsafe { check_loop_residency(ptr::from_mut(&mut check).cast(), host); }
+    check.result
 }
 pub(super) fn visit(
     value: &mut Returned,
@@ -2056,13 +2124,15 @@ pub(super) enum Use {
         source: Source,
         span: Span,
     },
-    Same {
-        before: Residency,
-        after: Residency,
-        path: bounds::Clause,
-        source: Source,
-        span: Span,
-    },
+    Same(LoopBackedge),
+}
+
+pub(super) struct LoopBackedge {
+    before: Residency,
+    after: Residency,
+    path: bounds::Clause,
+    source: Source,
+    span: Span,
 }
 
 type OutputPaths = BTreeMap<Vec<Part>, Residency>;

@@ -289,6 +289,17 @@ extern "C" RequirementAdmission admit_residency_requirement(address path, u32 ta
     RequirementAdmissionHost host) on cpu requires nonzero(host.possible) requires nonzero(host.next_group)
     requires nonzero(host.next_condition) requires nonzero(host.overlaps);
 
+struct LoopCheckHost {
+    cfn<address,address> next;
+    cfn<void,address> begin;
+    cfn<u32,address,address> collect;
+    cfn<void,address> rewind;
+    cfn<u32,address,address> compare;
+};
+extern "C" void check_loop_residency(address context, LoopCheckHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.collect)
+    requires nonzero(host.rewind) requires nonzero(host.compare);
+
 struct LoopRefineNode { address condition; address yes; address no; address origins; };
 struct LoopRefineHost {
     cfn<LoopRefineNode,address> inspect;

@@ -632,6 +632,26 @@ extern "C" u32 bind_residency_origins(ResidencyBinding visit,address iterator,u6
     return host.bound(visit.result);
 }
 
+extern "C" void check_loop_residency(address context, LoopCheckHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.collect)
+    requires nonzero(host.rewind) requires nonzero(host.compare) {
+    address edge = host.next(context);
+    if (edge == address()) { return; }
+
+    host.begin(context);
+    while (edge != address()) {
+        if (host.collect(context, edge) == 0) { return; }
+        edge = host.next(context);
+    }
+
+    host.rewind(context);
+    edge = host.next(context);
+    while (edge != address()) {
+        if (host.compare(context, edge) == 0) { return; }
+        edge = host.next(context);
+    }
+}
+
 extern "C" void refine_loop_residency(address required,address value,LoopRefineHost host) on cpu
     requires nonzero(host.inspect) requires nonzero(host.branch) requires nonzero(host.origins) {
     LoopRefineNode node=host.inspect(value);
