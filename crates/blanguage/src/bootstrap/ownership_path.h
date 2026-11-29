@@ -1,5 +1,21 @@
 module bootstrap.ownership_path;
 import bootstrap.names;
+enum ResidencyInputPart:u32 { Field=0; Family=1; Selected=2; };
+enum ResidencyInputMode:u32 { Family=0; Model=1; FamilyModel=2; ScopedModel=3; };
+enum ResidencyInputWrite:u32 { Original=0; Family=1; Model=2; };
+struct ResidencyInputPath {
+    address parts;
+    usize count;
+    usize stride;
+    cfn<ResidencyInputPart,address> kind;
+};
+extern "C" usize residency_input_depth(ResidencyInputPath path) on cpu requires nonzero(path.kind);
+extern "C" usize project_residency_input(ResidencyInputPath path, ResidencyInputMode mode, usize base,
+    address output, cfn<void,address,usize,address,ResidencyInputWrite,usize> emit) on cpu
+    requires nonzero(path.kind) requires nonzero(emit);
+extern "C" void select_residency_input(ResidencyInputPath path, address output,
+    cfn<void,address,address,usize> emit) on cpu requires nonzero(path.kind) requires nonzero(emit);
+
 struct Cursor {u32 phase;u64 index;};
 enum ResidencyNeed:u32 {Inspect=0;Query=1;Yes=2;No=3;Left=4;Right=5;Conditional=6;Copy=7;Complete=8;Next=9;};
 struct ResidencyFacts {u32 selected;u32 truth;};

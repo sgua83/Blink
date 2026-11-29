@@ -1,4 +1,60 @@
 module bootstrap.ownership_path;
+
+address input_path_part(ResidencyInputPath path, usize index) on cpu {
+    return unsafe_address(address_bits(path.parts) + index * path.stride);
+}
+
+extern "C" usize residency_input_depth(ResidencyInputPath path) on cpu requires nonzero(path.kind) {
+    usize count = 0u64;
+    usize index = 0u64;
+    while (index < path.count) {
+        if (path.kind(input_path_part(path, index)) != ResidencyInputPart::Field) { count += 1u64; }
+        index += 1u64;
+    }
+    return count;
+}
+
+extern "C" usize project_residency_input(ResidencyInputPath path, ResidencyInputMode mode, usize base,
+    address output, cfn<void,address,usize,address,ResidencyInputWrite,usize> emit) on cpu
+    requires nonzero(path.kind) requires nonzero(emit) {
+    usize index = path.count;
+    usize ordinal = base;
+    // Number logical elements from the leaf; fields never consume an ordinal.
+    while (index != 0u64) {
+        index -= 1u64;
+        address part = input_path_part(path, index);
+        ResidencyInputPart kind = path.kind(part);
+        ResidencyInputWrite action = ResidencyInputWrite::Original;
+        if (kind != ResidencyInputPart::Field) {
+            if (mode == ResidencyInputMode::Family) { action = ResidencyInputWrite::Family; }
+            if (mode == ResidencyInputMode::FamilyModel || kind == ResidencyInputPart::Family &&
+                (mode == ResidencyInputMode::Model || mode == ResidencyInputMode::ScopedModel)) {
+                action = ResidencyInputWrite::Model;
+            }
+        }
+        emit(output, index, part, action, ordinal);
+        if (kind != ResidencyInputPart::Field &&
+            (mode != ResidencyInputMode::ScopedModel || kind == ResidencyInputPart::Family)) {
+            ordinal += 1u64;
+        }
+    }
+    return ordinal - base;
+}
+
+extern "C" void select_residency_input(ResidencyInputPath path, address output,
+    cfn<void,address,address,usize> emit) on cpu requires nonzero(path.kind) requires nonzero(emit) {
+    usize index = path.count;
+    usize ordinal = 0u64;
+    while (index != 0u64) {
+        index -= 1u64;
+        address part = input_path_part(path, index);
+        if (path.kind(part) != ResidencyInputPart::Field) {
+            emit(output, part, ordinal);
+            ordinal += 1u64;
+        }
+    }
+}
+
 extern "C" Cursor start() on cpu {return Cursor(0,0u64);}
 extern "C" u32 ownership(u32 kind,u32 truth) on cpu {
  if(kind==3&&truth!=2){return truth!=0 ? 1 : 0;}return kind;

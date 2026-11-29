@@ -54,41 +54,105 @@ impl Part {
     }
 }
 
-fn path_family(fields: &[Part]) -> Vec<Part> {
-    fields.iter().map(|part| match part {
-        Part::Selected(_) => Part::Elements,
-        other => other.clone(),
-    }).collect()
+#[repr(u32)]
+enum InputPartKind { Field, Family, Selected }
+
+#[repr(u32)]
+enum InputPathMode { Family, Model, FamilyModel, ScopedModel }
+
+#[allow(dead_code)] // Produced by the B projection.
+#[repr(u32)]
+enum InputPathWrite { Original, Family, Model }
+
+#[repr(C)]
+struct InputPath {
+    parts: *const c_void,
+    count: usize,
+    stride: usize,
+    kind: unsafe extern "C" fn(*const c_void) -> InputPartKind,
 }
-fn path_model(fields: &[Part]) -> Vec<Part> {
-    let mut depth = fields.iter().filter(|part| !matches!(part, Part::Field(_))).count();
-    fields.iter().map(|part| match part {
-        Part::Elements => {
-            depth -= 1;
-            Part::Selected(Some(bounds::Selector::Direct(bounds::Operand::Value(ValueIdentity::ElementIndex(depth)))))
-        },
-        Part::Selected(_) => { depth -= 1; part.clone() },
-        other => other.clone(),
-    }).collect()
+
+impl InputPath {
+    fn borrow(fields: &[Part]) -> Self {
+        Self { parts: fields.as_ptr().cast(), count: fields.len(), stride: std::mem::size_of::<Part>(), kind: input_part_kind }
+    }
 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_path::residency_input_depth"]
+    fn input_depth(path: InputPath) -> usize;
+    #[link_name = "bootstrap.ownership_path::project_residency_input"]
+    fn project_input_path(path: InputPath, mode: InputPathMode, base: usize, output: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, usize, *const c_void, InputPathWrite, usize)) -> usize;
+    #[link_name = "bootstrap.ownership_path::select_residency_input"]
+    fn select_input_path(path: InputPath, output: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, *const c_void, usize));
+}
+
+unsafe extern "C" fn input_part_kind(part: *const c_void) -> InputPartKind {
+    match unsafe { &*part.cast::<Part>() } {
+        Part::Field(_) => InputPartKind::Field,
+        Part::Elements => InputPartKind::Family,
+        Part::Selected(_) => InputPartKind::Selected,
+    }
+}
+
+unsafe extern "C" fn write_input_part(
+    output: *mut c_void, index: usize, part: *const c_void, action: InputPathWrite, ordinal: usize,
+) {
+    let part = match action {
+        InputPathWrite::Original => unsafe { (*part.cast::<Part>()).clone() },
+        InputPathWrite::Family => Part::Elements,
+        InputPathWrite::Model => Part::Selected(Some(bounds::Selector::Direct(bounds::Operand::Value(
+            ValueIdentity::ElementIndex(ordinal),
+        )))),
+    };
+    unsafe { output.cast::<Part>().add(index).write(part) };
+}
+
+fn append_path(output: &mut Vec<Part>, fields: &[Part], mode: InputPathMode, base: usize) -> usize {
+    let count = output.len();
+    output.reserve(fields.len());
+    // For a path, B initializes every original position once in the spare suffix.
+    unsafe {
+        let destination = output.as_mut_ptr().add(count).cast();
+        let depth = project_input_path(InputPath::borrow(fields), mode, base, destination, write_input_part);
+        output.set_len(count + fields.len());
+        depth
+    }
+}
+
+fn project_path(fields: &[Part], mode: InputPathMode, base: usize) -> (Vec<Part>, usize) {
+    let mut output = Vec::new();
+    let depth = append_path(&mut output, fields, mode, base);
+    (output, depth)
+}
+
+fn path_depth(fields: &[Part]) -> usize {
+    unsafe { input_depth(InputPath::borrow(fields)) }
+}
+
+unsafe extern "C" fn bind_input_part(
+    output: *mut c_void, part: *const c_void, ordinal: usize,
+) {
+    let output = unsafe { &mut *output.cast::<BTreeMap<ValueIdentity, bounds::Proof>>() };
+    let proof = match unsafe { &*part.cast::<Part>() } {
+        Part::Selected(Some(bounds::Selector::Direct(index))) =>
+            bounds::Proof::element_operand(*index, (0, u32::MAX)),
+        Part::Selected(Some(index @ bounds::Selector::Affine { .. })) =>
+            bounds::Proof::default()
+                .with_domains(Domains::from([IndexDomain::Computed(bounds::IntegerExpression::selection(*index))])),
+        _ => bounds::Proof::default(),
+    };
+    output.insert(ValueIdentity::ElementIndex(ordinal), proof);
+}
+
 fn path_selection(fields: &[Part]) -> BTreeMap<ValueIdentity, bounds::Proof> {
-    let mut depth = fields.iter().filter(|part| !matches!(part, Part::Field(_))).count();
-    fields.iter().filter_map(|part| match part {
-        Part::Field(_) => None,
-        part => {
-            depth -= 1;
-            let ordinal = ValueIdentity::ElementIndex(depth);
-            let proof = match part {
-                Part::Selected(Some(bounds::Selector::Direct(index))) =>
-                    bounds::Proof::element_operand(*index, (0, u32::MAX)),
-                Part::Selected(Some(index @ bounds::Selector::Affine { .. })) =>
-                    bounds::Proof::default()
-                        .with_domains(Domains::from([IndexDomain::Computed(bounds::IntegerExpression::selection(*index))])),
-                _ => bounds::Proof::default(),
-            };
-            Some((ordinal, proof))
-        },
-    }).collect()
+    let mut output = BTreeMap::new();
+    unsafe {
+        select_input_path(InputPath::borrow(fields), ptr::from_mut(&mut output).cast(), bind_input_part);
+    }
+    output
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Input {
@@ -96,10 +160,10 @@ pub(super) struct Input {
     pub fields: Vec<Part>,
 }
 impl Input {
-    pub(super) fn depth(&self)->usize{self.fields.iter().filter(|part|!matches!(part,Part::Field(_))).count()}
-    pub(super) fn family(&self)->Self{Self{parameter:self.parameter,fields:path_family(&self.fields)}}
+    pub(super) fn depth(&self)->usize{path_depth(&self.fields)}
+    pub(super) fn family(&self)->Self{Self{parameter:self.parameter,fields:project_path(&self.fields, InputPathMode::Family, 0).0}}
     fn selection(&self)->BTreeMap<ValueIdentity,bounds::Proof>{path_selection(&self.fields)}
-    pub(super) fn model(&self)->Self{Self{parameter:self.parameter,fields:path_model(&self.fields)}}
+    pub(super) fn model(&self)->Self{Self{parameter:self.parameter,fields:project_path(&self.fields, InputPathMode::Model, 0).0}}
     fn at_call(&self,bindings:&BTreeMap<ValueIdentity,bounds::Proof>)->Self{
         Self{parameter:self.parameter,fields:self.fields.iter().map(|part|part.at_call(bindings)).collect()}
     }
@@ -251,7 +315,7 @@ impl Residency {
                         Origin::Input(input)=>{let mut input=input.clone();input.fields.extend_from_slice(fields);Self::input(input)},
                         Origin::Output(output)=>{
                             let mut output=output.clone();let depth=fields.iter().filter(|part|!matches!(part,Part::Field(_))).count();
-                            output.fields.extend(path_family(fields));
+                            append_path(&mut output.fields, fields, InputPathMode::Family, 0);
                             output.bindings=output.bindings.into_iter().map(|(id,proof)|(match id{ValueIdentity::ElementIndex(index)=>ValueIdentity::ElementIndex(index+depth),other=>other},proof)).collect();
                             output.bindings.extend(selection.iter().filter(|(id,_)|matches!(id,ValueIdentity::ElementIndex(index)if *index<depth)).map(|(id,proof)|(*id,proof.clone())));
                             Self::Origins(BTreeSet::from([Origin::Output(output)]))
@@ -333,7 +397,14 @@ impl Residency {
                 })),
                 Origin::Output(output)=>{
                     for proof in output.bindings.values(){names.extend(proof.scalar_identities());}
-                    for(input,value)in output.arguments.iter(){names.extend(value.index_names().into_iter().filter_map(|id|match id{ValueIdentity::ElementIndex(index)if index>=input.depth()=>Some(ValueIdentity::ElementIndex(index-input.depth())),_=>None}));}
+                    for (input, value) in output.arguments.iter() {
+                        let depth = input.depth();
+                        names.extend(value.index_names().into_iter().filter_map(|id| match id {
+                            ValueIdentity::ElementIndex(index) if index >= depth =>
+                                Some(ValueIdentity::ElementIndex(index - depth)),
+                            _ => None,
+                        }));
+                    }
                 },
                 _=>{},
             }},
@@ -501,8 +572,7 @@ fn argument_value(
     }
 
     let selection = selection();
-    let suffix = &input.fields[prefix.fields..];
-    let removed = suffix.iter().filter(|part| !matches!(part, Part::Field(_))).count();
+    let (mut selected, removed) = project_path(&input.fields[prefix.fields..], InputPathMode::FamilyModel, 0);
     let value = if removed == 0 {
         value.element_indices(&selection)
     } else {
@@ -513,12 +583,11 @@ fn argument_value(
         }).collect();
         value.element_indices(&prefix_selection)
     };
-    if suffix.is_empty() {
+    if selected.is_empty() {
         return Some(value);
     }
 
     // Model ordinals count from the end of the path. Only the selected suffix is needed here.
-    let mut selected = path_model(&path_family(suffix));
     for part in &mut selected {
         *part = part.element_indices(&selection);
     }
@@ -883,16 +952,7 @@ fn model_families(value: &Residency, depth: usize) -> Residency {
         ),
         Residency::Origins(origins) => Residency::Origins(origins.iter().map(|origin| {
             let Origin::Input(input) = origin else { return origin.clone(); };
-            let mut left = input.fields.iter().filter(|part| matches!(part, Part::Elements)).count();
-            let fields = input.fields.iter().map(|part| match part {
-                Part::Elements => {
-                    left -= 1;
-                    Part::Selected(Some(bounds::Selector::Direct(bounds::Operand::Value(
-                        ValueIdentity::ElementIndex(depth + left),
-                    ))))
-                }
-                other => other.clone(),
-            }).collect();
+            let (fields, _) = project_path(&input.fields, InputPathMode::ScopedModel, depth);
             Origin::Input(Input { parameter: input.parameter, fields })
         }).collect()),
         Residency::Absent => Residency::Absent,
@@ -975,14 +1035,14 @@ unsafe extern "C" fn bind_child(context: Context) {
     let binding = unsafe { &mut *context.cast::<ArgumentBinding<'_, '_>>() };
     binding.child_from_suffix();
     let prefix_depth = binding.prefix.depth();
-    let model = binding.child.model();
-    let depth = model.depth() - prefix_depth;
+    let (model, model_depth) = project_path(&binding.child.fields, InputPathMode::Model, 0);
+    let depth = model_depth - prefix_depth;
     let shift = (0..prefix_depth).map(|index| (
         ValueIdentity::ElementIndex(index),
         bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(index + depth)),
     )).collect();
     let value = model_families(&binding.value.element_indices(&shift), depth).project(
-        &model.fields[binding.prefix.fields.len()..], &model.selection(),
+        &model[binding.prefix.fields.len()..], &path_selection(&model),
     );
     let value = binding.resolve(&value);
     binding.result.insert(binding.child.clone(), value);
@@ -2108,8 +2168,7 @@ fn output_source(output: &Output, outputs: &Outputs) -> Option<Residency> {
     if value.absent() {
         return None;
     }
-    let fields = path_model(&output.fields);
-    let depth = fields.iter().filter(|part| !matches!(part, Part::Field(_))).count();
+    let (fields, depth) = project_path(&output.fields, InputPathMode::Model, 0);
     let selection = path_selection(&fields);
     let bindings = scoped_indices(
         output.bindings.iter().filter(|(id, _)| !matches!(id, ValueIdentity::ElementIndex(_))),
@@ -2119,7 +2178,7 @@ fn output_source(output: &Output, outputs: &Outputs) -> Option<Residency> {
         (input.clone(), value.scope_indices(depth, input.depth()))
     }).collect();
     let fields = &fields[prefix.fields..];
-    let removed = fields.iter().filter(|part| !matches!(part, Part::Field(_))).count();
+    let removed = path_depth(fields);
     let value = value.scope_indices(removed, 0).project(fields, &selection).at_call(&bindings);
     let selected = output.bindings.iter()
         .filter(|(id, _)| matches!(id, ValueIdentity::ElementIndex(index) if *index < depth))
