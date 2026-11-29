@@ -4,8 +4,17 @@ use view::{Borrow, LoopInput, Requirement, Source as Origin};
 // Resource identity is the original root plus its typed element-field path.
 // Model discovery order and the amount of known descendant facts do not name an output.
 pub(super) type ResourcePath=(usize,Vec<Vec<usize>>);
-#[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
-pub(super) enum Output { Returned(usize), Written(usize,usize), ReturnedResource(ResourcePath), WrittenResource(usize,ResourcePath) }
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ModelOutput {
+    Value(usize),
+    Resource(ResourcePath),
+    Element(ResourcePath, usize),
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Output {
+    Returned(ModelOutput),
+    Written(usize, ModelOutput),
+}
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 pub(super) struct CallResult { pub call:usize, pub output:Output }
 pub(super) type Outputs=BTreeMap<Output,Borrow>;
@@ -402,13 +411,24 @@ pub(super) fn root_resource(value:&returns::Returned,index:usize)->Option<&appli
     returns::Returned::OwnedValue(value)=>view::resource_path(&value.value.ty, index).and_then(|path|view::owned_data_at(value,&path)),_=>None,
 }}
 
-pub(super) fn resource_outputs(
-    value: &returns::Returned,
-    mut output: impl FnMut(ResourcePath, Borrow),
+pub(super) fn model_outputs(
+    model: &returns::Returned,
+    mut output: impl FnMut(ModelOutput, Borrow),
 ) {
-    visit_resource_outputs::<true>(value, |root, path, model| {
+    if let Some(value) = model.view_value() {
+        for component in components(&value.ty) {
+            output(ModelOutput::Value(component), value.proof.view_borrow(component));
+        }
+    }
+    visit_resource_outputs::<true>(model, |root, path, model| {
+        let resource = (root, path.to_vec());
         let borrow = match model {
             Some((root_data, data)) => {
+                if let Some(element) = data.elements.known().and_then(returns::Returned::view_value) {
+                    for component in components(&element.ty) {
+                        output(ModelOutput::Element(resource.clone(), component), element.proof.view_borrow(component));
+                    }
+                }
                 let name = std::cell::LazyCell::new(|| resource_output_name(root_data, path));
                 view::resource_borrow(data).map_sources(|source| match source {
                     Origin::Data(ValueIdentity::ElementComponent(_) | ValueIdentity::ElementParent(..)) =>
@@ -418,7 +438,7 @@ pub(super) fn resource_outputs(
             }
             None => Borrow::source(Origin::Inactive),
         };
-        output((root, path.to_vec()), borrow);
+        output(ModelOutput::Resource(resource), borrow);
     });
 }
 
@@ -438,8 +458,37 @@ fn resource_output_name(root: &application::Data, path: &[Vec<usize>]) -> Borrow
     }
     name
 }
-pub(super) fn set_resource_outputs(value:&mut returns::Returned,mut borrow:impl FnMut(ResourcePath)->Borrow){
-    for resource in resource_output_paths(value){if let Some(data)=resource_output_mut(value,&resource){data.root.proof.set_view_borrow(0,borrow(resource));}}
+pub(super) fn write_model_output(model: &mut returns::Returned, output: &ModelOutput, borrow: Borrow) {
+    let slot = match output {
+        ModelOutput::Value(component) => model.view_value_mut().map(|value| (value, *component)),
+        ModelOutput::Resource(path) => resource_output_mut(model, path).map(|data| (&mut data.root, 0)),
+        ModelOutput::Element(path, component) => resource_output_mut(model, path)
+            .and_then(|data| data.elements.known_mut())
+            .and_then(returns::Returned::view_value_mut)
+            .map(|value| (value, *component)),
+    };
+    if let Some((value, component)) = slot {
+        value.proof.set_view_borrow(component, borrow);
+    }
+}
+
+pub(super) fn defer_resource_outputs(
+    model: &mut returns::Returned,
+    roots: bool,
+    mut output: impl FnMut(ModelOutput) -> Borrow,
+) {
+    for resource in resource_output_paths(model) {
+        if let Some(data) = resource_output_mut(model, &resource) {
+            if roots {
+                data.root.proof.set_view_borrow(0, output(ModelOutput::Resource(resource.clone())));
+            }
+            if let Some(element) = data.elements.known_mut().and_then(returns::Returned::view_value_mut) {
+                for component in components(&element.ty) {
+                    element.proof.set_view_borrow(component, output(ModelOutput::Element(resource.clone(), component)));
+                }
+            }
+        }
+    }
 }
 fn disjoint(a:&Borrow,b:&Borrow,independent:&BTreeSet<LoopInput>,active:&BTreeSet<usize>)->bool {
     if !a.calls.is_empty()||!b.calls.is_empty(){return false;}
@@ -505,17 +554,14 @@ impl Function {
         self.calls[call].outputs.insert(output.clone());
         Borrow{calls:view::Edges::from([CallResult{call,output}]),..Borrow::default()}
     }
-    pub fn capture_resources(&mut self,value:&returns::Returned,output:impl Fn(ResourcePath)->Output){
-        resource_outputs(value, |resource, borrow| {
-            self.outputs.insert(output(resource), borrow);
+    pub fn capture(&mut self, value: &returns::Returned, output: impl Fn(ModelOutput) -> Output) {
+        model_outputs(value, |slot, borrow| {
+            self.outputs.insert(output(slot), borrow);
         });
-    }
-    pub fn capture(&mut self,proof:&bounds::Proof,ty:&Ty,output:impl Fn(usize)->Output) {
-        for component in components(ty) {self.outputs.insert(output(component),proof.view_borrow(component));}
     }
     fn input(&self,id:ValueIdentity)->bool {match id{ValueIdentity::Register(n)=>n<self.input_width,ValueIdentity::ParameterContent(..)|ValueIdentity::ResourceParameter(..)|ValueIdentity::ParameterStorage(..)|ValueIdentity::DatasetContent(..)=>true,_=>false}}
     fn forwards_recursive_output(&self, name: &str, output: &Output, definition: &Borrow) -> bool {
-        matches!(output, Output::Returned(_)) && definition.calls.iter().any(|result| {
+        matches!(output, Output::Returned(ModelOutput::Value(_) | ModelOutput::Element(..))) && definition.calls.iter().any(|result| {
             self.calls[result.call].function == name && result.output == *output
         })
     }
@@ -2390,7 +2436,7 @@ fn converge(
             let parameters = std::cell::LazyCell::new(|| public_parameters(function));
             let outputs = physical.into_iter().map(|(output, definition)| {
                 let projection = match output {
-                    Output::Returned(_) | Output::ReturnedResource(_) => BorrowProjection::Result,
+                    Output::Returned(_) => BorrowProjection::Result,
                     _ => BorrowProjection::Input,
                 };
                 let mut value = canonical_relation(definition, function, function.resource_names.get(&output), &exposed, &parameters, projection);
@@ -2962,7 +3008,7 @@ fn finish_function(
         }
         for output in &call.outputs{
             let borrow=known[&call.function].interface.outputs.get(output);
-            if matches!(output,Output::Returned(_)|Output::Written(..))&&borrow.is_none_or(|borrow|borrow.empty()||borrow.sources.contains(&Origin::Unresolved)){
+            if matches!(output, Output::Returned(ModelOutput::Value(_)) | Output::Written(_, ModelOutput::Value(_))) && borrow.is_none_or(|borrow|borrow.empty()||borrow.sources.contains(&Origin::Unresolved)){
                 return call.source.fail(call.span,"B271","view返回或输出没有可闭合的实际借用来源");
             }
         }

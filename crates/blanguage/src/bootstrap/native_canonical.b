@@ -4,19 +4,17 @@ extern "C" Step<CanonicalNeed> canonical_step(Cursor state) on cpu {
  Cursor c=state;c.phase+=1;
  if(state.phase==0){return Step<CanonicalNeed>(c,CanonicalNeed::Seed);}
  if(state.phase==1){return Step<CanonicalNeed>(c,CanonicalNeed::Parameters);}
- if(state.phase==2){return Step<CanonicalNeed>(c,CanonicalNeed::Values);}
- if(state.phase==3){return Step<CanonicalNeed>(c,CanonicalNeed::Elements);}
- if(state.phase==4){return Step<CanonicalNeed>(c,CanonicalNeed::Sources);}
- if(state.phase==5){return Step<CanonicalNeed>(c,CanonicalNeed::BindSources);}
- if(state.phase==6){return Step<CanonicalNeed>(c,CanonicalNeed::Resources);}
- if(state.phase==7){return Step<CanonicalNeed>(c,CanonicalNeed::Memory);}
- if(state.phase==8){return Step<CanonicalNeed>(c,CanonicalNeed::Models);}
- if(state.phase==9){return Step<CanonicalNeed>(c,CanonicalNeed::Names);}
- if(state.phase==10){return Step<CanonicalNeed>(c,CanonicalNeed::Initialization);}
- if(state.phase==11){return Step<CanonicalNeed>(c,CanonicalNeed::PublishNames);}
- if(state.phase==12){return Step<CanonicalNeed>(c,CanonicalNeed::PrefixBindings);}
- if(state.phase==13){return Step<CanonicalNeed>(c,CanonicalNeed::Translate);}
- if(state.phase==14){return Step<CanonicalNeed>(c,CanonicalNeed::Complete);}
+ if(state.phase==2){return Step<CanonicalNeed>(c,CanonicalNeed::Elements);}
+ if(state.phase==3){return Step<CanonicalNeed>(c,CanonicalNeed::Sources);}
+ if(state.phase==4){return Step<CanonicalNeed>(c,CanonicalNeed::BindSources);}
+ if(state.phase==5){return Step<CanonicalNeed>(c,CanonicalNeed::Capture);}
+ if(state.phase==6){return Step<CanonicalNeed>(c,CanonicalNeed::Memory);}
+ if(state.phase==7){return Step<CanonicalNeed>(c,CanonicalNeed::Models);}
+ if(state.phase==8){return Step<CanonicalNeed>(c,CanonicalNeed::Names);}
+ if(state.phase==9){return Step<CanonicalNeed>(c,CanonicalNeed::Initialization);}
+ if(state.phase==10){return Step<CanonicalNeed>(c,CanonicalNeed::PublishNames);}
+ if(state.phase==11){return Step<CanonicalNeed>(c,CanonicalNeed::PrefixBindings);}
+ if(state.phase==12){return Step<CanonicalNeed>(c,CanonicalNeed::Translate);}
  return Step<CanonicalNeed>(c,CanonicalNeed::Complete);
 }
 extern "C" Step<OutputNeed> output_step(Cursor state,OutputMode mode,OutputFacts facts) on cpu {
@@ -25,10 +23,9 @@ extern "C" Step<OutputNeed> output_step(Cursor state,OutputMode mode,OutputFacts
  if(c.phase==1){
   c.phase=3;
   if(mode==OutputMode::Models){if(facts.present!=0){return Step<OutputNeed>(c,OutputNeed::Model);}return Step<OutputNeed>(c,OutputNeed::Empty);}
-  if(mode==OutputMode::Values&&facts.view!=0){return Step<OutputNeed>(c,OutputNeed::Value);}
   if(facts.present!=0){
    if(mode==OutputMode::Sources){return Step<OutputNeed>(c,OutputNeed::Sources);}
-   if(mode==OutputMode::Resources){return Step<OutputNeed>(c,OutputNeed::Resources);}
+   if(mode==OutputMode::Capture){return Step<OutputNeed>(c,OutputNeed::Capture);}
    if(mode==OutputMode::Translate){c.phase=2;return Step<OutputNeed>(c,OutputNeed::Translate);}
   }
   return Step<OutputNeed>(c,OutputNeed::Continue);

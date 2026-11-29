@@ -13,6 +13,7 @@ mod model;
 mod canonical;
 pub(super) use canonical::{canonical,element_inputs};
 pub(super) use model::{rebind_model,translate_returned,translate_in_place};
+use view_contracts::ModelOutput;
 
 type Units = BTreeMap<String, Option<Unit>>;
 type InterruptedUnits = std::rc::Rc<std::cell::RefCell<Option<Units>>>;
@@ -1308,6 +1309,11 @@ impl Builder<'_> {
                 let mut updated=Returned::Dataset(data);
                 if let Some(Some(model))=writes.get(index){translate_returned(&mut updated,model,&bindings,false);}
                 residency::output(&mut updated,name,residency::OutputKind::Written(index),&mut locations,&view_arguments);
+                if !views_closed && let Some(call) = view_call {
+                    view_contracts::defer_resource_outputs(&mut updated, false, |slot| {
+                        self.view_model.result(call, view_contracts::Output::Written(index, slot))
+                    });
+                }
                 let Returned::Dataset(mut updated)=updated else{unreachable!()};
                 let ty = reference.element_layout().1;
                 let conditional = outputs::declared(d, index);
@@ -1348,7 +1354,7 @@ impl Builder<'_> {
             if let Some(call)=view_call {for component in view_contracts::components(place.ty()) {
                 let relation=model.view_borrow(component);
                 if relation.empty()||relation.pending()||relation.unresolved(){
-                    proof.set_view_borrow(component,self.view_model.result(call,view_contracts::Output::Written(index,component)));
+                    proof.set_view_borrow(component,self.view_model.result(call,view_contracts::Output::Written(index, ModelOutput::Value(component))));
                 }
             }}
             let mut owned_output=None;
@@ -1357,7 +1363,7 @@ impl Builder<'_> {
                 let mut result=unsafe { self.world.call(self.template_returned(Value{ty:place.ty().clone(),regs,proof:proof.clone(),uniform:false,literal:false,constant:None},true)).await }?;
                 if let Some(Some(model))=writes.get(index){translate_returned(&mut result,model,&bindings,false);residency::returned(&mut result,locations.as_deref());}
                 residency::output(&mut result,name,residency::OutputKind::Written(index),&mut locations,&view_arguments);
-                if !views_closed && let Some(call)=view_call{view_contracts::set_resource_outputs(&mut result,|resource|self.view_model.result(call,view_contracts::Output::WrittenResource(index,resource)));}
+                if !views_closed && let Some(call)=view_call{view_contracts::defer_resource_outputs(&mut result, true, |slot| self.view_model.result(call, view_contracts::Output::Written(index, slot)));}
                 if outputs::declared(d,index){outputs::apply_ownership(&mut result,place.ty(),0,&guards);}
                 let Returned::OwnedValue(mut value)=result else{unreachable!()};proof=bounds::Proof::capture(&value.value);value.value.proof=proof.clone();owned_output=Some(Returned::OwnedValue(value));
             }
@@ -1417,11 +1423,11 @@ impl Builder<'_> {
             residency::returned(&mut returned, locations.as_deref());
         }
         residency::output(&mut returned, name,residency::OutputKind::Returned, &mut locations,&view_arguments);
-        if !views_closed && let Some(call)=view_call{view_contracts::set_resource_outputs(&mut returned,|resource|self.view_model.result(call,view_contracts::Output::ReturnedResource(resource)));}
+        if !views_closed && let Some(call)=view_call{view_contracts::defer_resource_outputs(&mut returned, true, |slot| self.view_model.result(call, view_contracts::Output::Returned(slot)));}
         if let (Some(call),Some(value))=(view_call,returned.view_value_mut()) {
             for component in view_contracts::components(&value.ty){
                 let actual=value.proof.view_borrow(component);
-                let resolved=self.view_model.result(call,view_contracts::Output::Returned(component));
+                let resolved=self.view_model.result(call,view_contracts::Output::Returned(ModelOutput::Value(component)));
                 if actual.content_inputs()||actual.empty()||actual.pending()||actual.unresolved(){value.proof.set_view_borrow(component,resolved);}
             }
         }
@@ -1555,22 +1561,15 @@ fn append_actual(actual: &mut Vec<Option<bounds::Proof>>, value: &Value) {
 }
 fn view_outputs(contract:&Contract)->view_contracts::Interface {
     let mut outputs=BTreeMap::new();
-    if let Some(value)=contract.returned.as_ref().and_then(Returned::view_value) {
-        for component in view_contracts::components(&value.ty){outputs.insert(view_contracts::Output::Returned(component),value.proof.view_borrow(component));}
-    }
-    // 位置参数的实际类型由原CallParameter携带；值输出合同保留原形参编号。
-    for (parameter,model)in contract.written.iter().enumerate() {
-        if let Some(value)=model.as_ref().and_then(Returned::view_value){for component in view_contracts::components(&value.ty){outputs.insert(view_contracts::Output::Written(parameter,component),value.proof.view_borrow(component));}}
-    }
     if let Some(value) = &contract.returned {
-        view_contracts::resource_outputs(value, |resource, borrow| {
-            outputs.insert(view_contracts::Output::ReturnedResource(resource), borrow);
+        view_contracts::model_outputs(value, |slot, borrow| {
+            outputs.insert(view_contracts::Output::Returned(slot), borrow);
         });
     }
     for (parameter, value) in contract.written.iter().enumerate() {
         if let Some(value) = value {
-            view_contracts::resource_outputs(value, |resource, borrow| {
-                outputs.insert(view_contracts::Output::WrittenResource(parameter, resource), borrow);
+            view_contracts::model_outputs(value, |slot, borrow| {
+                outputs.insert(view_contracts::Output::Written(parameter, slot), borrow);
             });
         }
     }
@@ -1858,31 +1857,12 @@ fn publish_views(module: &mut Module, outputs: ViewOutputs) {
             if !origins.contains(&id){origins.push(id);}
         }}
         for (output, borrow) in interface.outputs {
-            match output {
-                view_contracts::Output::Returned(component) => {
-                    if let Some(value) = contract.returned.as_mut().and_then(Returned::view_value_mut) {
-                        value.proof.set_view_borrow(component, borrow);
-                    }
-                }
-                view_contracts::Output::Written(parameter, component) => {
-                    if let Some(value) = contract.written[parameter].as_mut().and_then(Returned::view_value_mut) {
-                        value.proof.set_view_borrow(component, borrow);
-                    }
-                }
-                view_contracts::Output::ReturnedResource(resource) => {
-                    if let Some(value) = contract.returned.as_mut()
-                        .and_then(|value| view_contracts::resource_output_mut(value, &resource))
-                    {
-                        value.root.proof.set_view_borrow(0, borrow);
-                    }
-                }
-                view_contracts::Output::WrittenResource(parameter, resource) => {
-                    if let Some(value) = contract.written[parameter].as_mut()
-                        .and_then(|value| view_contracts::resource_output_mut(value, &resource))
-                    {
-                        value.root.proof.set_view_borrow(0, borrow);
-                    }
-                }
+            let (model, slot) = match output {
+                view_contracts::Output::Returned(slot) => (contract.returned.as_mut(), slot),
+                view_contracts::Output::Written(parameter, slot) => (contract.written[parameter].as_mut(), slot),
+            };
+            if let Some(model) = model {
+                view_contracts::write_model_output(model, &slot, borrow);
             }
         }
         if let Some(function)=&mut unit.function {

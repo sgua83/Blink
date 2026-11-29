@@ -2161,7 +2161,7 @@ impl Builder<'_> {
         for component in view_contracts::components(&result) {
             let actual=outputs[component].at_call(&self.view_model.calls[call].arguments);
             outputs[component]=if actual.empty() || actual.pending() || actual.unresolved() {
-                self.view_model.result(call,view_contracts::Output::Returned(component))
+                self.view_model.result(call,view_contracts::Output::Returned(view_contracts::ModelOutput::Value(component)))
             } else {
                 actual
             };

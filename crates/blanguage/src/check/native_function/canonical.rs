@@ -2,9 +2,9 @@
 use super::*;
 use std::{ffi::c_void,ptr};
 type Bindings=BTreeMap<ValueIdentity,bounds::Proof>;
-#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum CanonicalNeed{Seed,Parameters,Values,Elements,Sources,BindSources,Resources,Memory,Models,Names,Initialization,PublishNames,PrefixBindings,Translate,Complete}
-#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum OutputMode{Values,Sources,Resources,Models,Translate}
-#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum OutputNeed{Inspect,Value,Sources,Resources,Model,Empty,Translate,Prefix,Continue,Complete}
+#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum CanonicalNeed{Seed,Parameters,Elements,Sources,BindSources,Capture,Memory,Models,Names,Initialization,PublishNames,PrefixBindings,Translate,Complete}
+#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum OutputMode{Sources,Capture,Models,Translate}
+#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum OutputNeed{Inspect,Sources,Capture,Model,Empty,Translate,Prefix,Continue,Complete}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum SourceAccess{Value,Read,InOut,Other}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum ResourceKind{None,Application,Owned}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum SourceNeed{Next,Bound,Storage,InspectContent,Content,InspectResources,Resource,Continue,Complete}
@@ -19,7 +19,7 @@ type Bindings=BTreeMap<ValueIdentity,bounds::Proof>;
 
 #[derive(Clone,Copy)]#[repr(C)]struct Cursor{phase:u32,index:u64,part:u64}
 #[repr(C)]struct Step<T>{cursor:Cursor,need:T}
-#[derive(Clone,Copy)]#[repr(C)]struct OutputFacts{present:u32,view:u32,count:u64}
+#[derive(Clone,Copy)]#[repr(C)]struct OutputFacts{present:u32,count:u64}
 #[derive(Clone,Copy)]#[repr(C)]struct SourceFacts{present:u32,access:SourceAccess,dataset:u32,tile:u32,resource:ResourceKind,content:u64,resources:u64}
 #[derive(Clone,Copy)]#[repr(C)]struct MemoryFacts{present:u32,kind:MemoryKind,width:u64}
 #[derive(Clone,Copy)]#[repr(C)]struct ModelFacts{present:u32,known:u32,root:u32,borrowed:u32,nested:u32,width:u64,paths:u64,depth:u64,base:u64,model_index:u64}
@@ -160,8 +160,8 @@ fn canonical_model(builder:&mut Builder<'_>,source:Option<Returned>,model_index:
    let root=unsafe{roots.unwrap_unchecked()};let target=ValueIdentity::Register(root.target);
    bindings.entry(root.identity).or_insert_with(||identity(target));bindings.entry(ValueIdentity::Register(root.source)).or_insert_with(||identity(target));
   }
-  ModelNeed::ReturnedName=>{builder.view_model.resource_names.insert(view_contracts::Output::ReturnedResource(paths[cursor.index as usize].clone()),unsafe{name.take().unwrap_unchecked()});}
-  ModelNeed::WrittenName=>{builder.view_model.resource_names.insert(view_contracts::Output::WrittenResource(cursor.part as usize,paths[cursor.index as usize].clone()),unsafe{name.take().unwrap_unchecked()});}
+  ModelNeed::ReturnedName=>{builder.view_model.resource_names.insert(view_contracts::Output::Returned(ModelOutput::Resource(paths[cursor.index as usize].clone())),unsafe{name.take().unwrap_unchecked()});}
+  ModelNeed::WrittenName=>{builder.view_model.resource_names.insert(view_contracts::Output::Written(cursor.part as usize, ModelOutput::Resource(paths[cursor.index as usize].clone())),unsafe{name.take().unwrap_unchecked()});}
   ModelNeed::Continue=>{},
   ModelNeed::Complete=>return(value,cursor.part as usize),
  }}
@@ -222,17 +222,17 @@ struct Outputs{
 }
 impl Outputs{
  fn run(&mut self,mode:OutputMode,builder:&mut Builder<'_>,bindings:&mut Bindings,sources:&mut BTreeSet<ValueIdentity>,resources:&Bindings){
-  let mut cursor=unsafe{start()};let mut facts=OutputFacts{present:0,view:0,count:if mode==OutputMode::Translate{self.models.len()}else{1+self.written.len()}as u64};
+  let mut cursor=unsafe{start()};let mut facts=OutputFacts{present:0,count:if mode==OutputMode::Translate{self.models.len()}else{1+self.written.len()}as u64};
   loop{let step=unsafe{output_step(cursor,mode,facts)};cursor=step.cursor;let index=cursor.index as usize;match step.need{
-   OutputNeed::Inspect=>{let model=if mode==OutputMode::Translate{self.models[index].as_ref()}else{source_model(&self.returned,&self.written,index)};facts.present=u32::from(model.is_some());facts.view=if mode==OutputMode::Values{u32::from(model.and_then(Returned::view_value).is_some())}else{0};}
-   OutputNeed::Value=>{
-    let value=unsafe{source_model(&self.returned,&self.written,index).and_then(Returned::view_value).unwrap_unchecked()};
-    if index==0{builder.view_model.capture(&value.proof,&value.ty,view_contracts::Output::Returned);}else{builder.view_model.capture(&value.proof,&value.ty,|component|view_contracts::Output::Written(index-1,component));}
-   }
+   OutputNeed::Inspect=>{let model=if mode==OutputMode::Translate{self.models[index].as_ref()}else{source_model(&self.returned,&self.written,index)};facts.present=u32::from(model.is_some());}
    OutputNeed::Sources=>element_sources(unsafe{source_model(&self.returned,&self.written,index).unwrap_unchecked()},sources),
-   OutputNeed::Resources=>{
+   OutputNeed::Capture=>{
     let value=unsafe{source_model(&self.returned,&self.written,index).unwrap_unchecked()};
-    if index==0{builder.view_model.capture_resources(value,view_contracts::Output::ReturnedResource);}else{builder.view_model.capture_resources(value,|resource|view_contracts::Output::WrittenResource(index-1,resource));}
+    if index==0{
+     builder.view_model.capture(value,view_contracts::Output::Returned);
+    }else{
+     builder.view_model.capture(value,|slot|view_contracts::Output::Written(index-1,slot));
+    }
    }
    OutputNeed::Model=>{let source=source_slot(&mut self.returned,&mut self.written,index).take();let(value,next)=canonical_model(builder,source,index,self.next,bindings);self.models.push(value);self.next=next;}
    OutputNeed::Empty=>self.models.push(None),
@@ -251,11 +251,10 @@ pub(in crate::check) async fn canonical(
  loop{let step=unsafe{canonical_step(cursor)};cursor=step.cursor;match step.need{
   CanonicalNeed::Seed=>{builder.view_model.input_width=inputs.len();seed_bindings(builder,output.returned.as_ref(),inputs,&mut bindings);}
   CanonicalNeed::Parameters=>unsafe{builder.world.call(source_bindings(builder,&mut bindings)).await}?,
-  CanonicalNeed::Values=>output.run(OutputMode::Values,builder,&mut bindings,&mut sources,&resources),
   CanonicalNeed::Elements=>element_inputs(builder,&mut bindings),
   CanonicalNeed::Sources=>output.run(OutputMode::Sources,builder,&mut bindings,&mut sources,&resources),
   CanonicalNeed::BindSources=>bind_element_sources(std::mem::take(&mut sources),&mut bindings),
-  CanonicalNeed::Resources=>output.run(OutputMode::Resources,builder,&mut bindings,&mut sources,&resources),
+  CanonicalNeed::Capture=>output.run(OutputMode::Capture,builder,&mut bindings,&mut sources,&resources),
   CanonicalNeed::Memory=>memory_bindings(builder,&mut bindings),
   CanonicalNeed::Models=>output.run(OutputMode::Models,builder,&mut bindings,&mut sources,&resources),
   CanonicalNeed::Names=>names=Some(self::names(&bindings)),
