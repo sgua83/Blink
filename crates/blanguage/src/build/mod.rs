@@ -85,14 +85,26 @@ fn entry_backend(target: Target) -> Result<&'static str> {
     }
 }
 
+unsafe extern "C" {
+    #[link_name = "bootstrap.build_digest::entry_image_name"]
+    fn entry_image_name(source: ByteField, root: ByteField, entry: ByteField, target: ByteField,
+        output: *mut u8);
+}
+
 fn entry_artifact(path: &Path, root: &Path, entry: &str, target: &str, output: &Path) -> PathBuf {
-    let request = [
-        path.as_os_str().as_encoded_bytes().into(),
-        root.as_os_str().as_encoded_bytes().into(),
-        entry.as_bytes().into(),
-        target.as_bytes().into(),
-    ];
-    output.join(format!("{}.blbi", hash::hex(&hash::fields(&request))))
+    let mut name = std::mem::MaybeUninit::<[u8; 69]>::uninit();
+    let name = unsafe {
+        entry_image_name(
+            path.as_os_str().as_encoded_bytes().into(),
+            root.as_os_str().as_encoded_bytes().into(),
+            entry.as_bytes().into(),
+            target.as_bytes().into(),
+            name.as_mut_ptr().cast(),
+        );
+        // B writes the fixed-width ASCII digest and suffix.
+        name.assume_init()
+    };
+    output.join(unsafe { std::str::from_utf8_unchecked(&name) })
 }
 
 fn compile_in<'object>(

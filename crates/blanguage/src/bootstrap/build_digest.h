@@ -4,7 +4,10 @@ module bootstrap.build_digest;
 extern "C" void sha256(address input,u64 length,address output) on cpu;
 
 struct DigestField { address bytes; u64 length; };
-extern "C" void sha256_fields(address fields,u64 count,address output) on cpu;
+
+// Write the 69 ASCII bytes of the cache filename into the caller's buffer.
+extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,
+    DigestField target, address output) on cpu;
 
 // One caller-owned state per input stream. Update borrows the bytes only for the call.
 struct DigestState {

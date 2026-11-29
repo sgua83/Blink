@@ -1,4 +1,5 @@
 module bootstrap.build_digest;
+import blink.text_core;
 
 address at(address base,u64 offset) on cpu {
     return unsafe_address(address_bits(base)+offset);
@@ -167,19 +168,18 @@ extern "C" void digest_field(inout DigestState state, DigestField field) on cpu 
     sha256_update(state,field.bytes,field.length);
 }
 
-void digest_fields(inout DigestState state,address fields,u64 count) on cpu {
-    u64 index=0u64;
-    while(index<count){
-        DigestField field=unsafe_position<DigestField>(at(fields,index*size_of<DigestField>()));
-        digest_field(state,field);
-        index+=1u64;
-    }
-}
-
-extern "C" void sha256_fields(address fields,u64 count,address output) on cpu {
-    DigestState state=sha256_start();
-    digest_fields(state,fields,count);
-    sha256_finish(state,output);
+extern "C" void entry_image_name(DigestField source, DigestField root, DigestField entry,
+    DigestField target, address output) on cpu {
+    DigestState state = sha256_start();
+    digest_field(state, source);
+    digest_field(state, root);
+    digest_field(state, entry);
+    digest_field(state, target);
+    array<u8,32> digest = array<u8,32>(u8(0));
+    address bytes = address_of(digest[0]);
+    sha256_finish(state, bytes);
+    write_hexadecimal(bytes, 32u64, output);
+    unsafe_position<array<u8,5>>(at(output, 64u64)) = ".blbi";
 }
 
 DigestField missing_reference() on cpu { return DigestField(unsafe_address(0u64), 0u64); }
