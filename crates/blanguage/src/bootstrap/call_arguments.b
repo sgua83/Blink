@@ -1155,6 +1155,54 @@ extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup 
     }
 }
 
+extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,address context,
+    BorrowEdgeMerge host,cfn<void,address> drop,cfn<void,address,address,address,inout<OrderedTree>> read) on cpu
+    requires nonzero(output.stride)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(read)
+{
+    FactCursor input = ordered_tree_cursor(source.tree,source.stride);
+    OrderedTree value = OrderedTree(address(),0u64,0u64,0u64);
+    while (true) {
+        let origin = ordered_tree_step(source.tree,source.stride,address_of(input),0);
+        if (origin == address()) { return; }
+        let path = borrow_edge_condition(source,origin);
+        read(context,origin,path,value);
+        merge_owned_borrow_edges(output,address_of(value),path,host,drop);
+    }
+}
+
+extern "C" void move_replayed_source_write(inout address remaining,ReadWritePaths paths,
+    BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop,cfn<u32,address> conflict) on cpu
+    requires nonzero(output.stride)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(conflict)
+{
+    address visible = read_write_visibility(remaining,paths,conflict);
+    address path = visible == address() ? address() : address_of(visible);
+    merge_owned_borrow_edges(output,incoming,path,host,drop);
+    finish_read_write(remaining,paths,visible,conflict);
+}
+
+extern "C" void finish_replayed_source_history(inout address earlier,
+    BorrowEdgeGroup initial,address writes,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
+    requires nonzero(initial.stride)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop)
+{
+    if (earlier != address()) {
+        restrict_borrow_edges(initial,earlier,host.clauses.both);
+        clause_release(earlier);
+        earlier = address();
+    }
+    merge_owned_borrow_edges(initial,writes,address(),host,drop);
+    unsafe_position<OrderedTree>(writes) = unsafe_position<OrderedTree>(initial.tree);
+    unsafe_position<OrderedTree>(initial.tree) = OrderedTree(address(),0u64,0u64,0u64);
+}
+
 extern "C" void finish_borrow_history(inout address earlier,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)

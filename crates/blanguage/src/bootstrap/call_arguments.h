@@ -465,6 +465,27 @@ extern "C" void project_borrow_sources(BorrowOutputShape output,BorrowEdgeGroup 
     requires nonzero(drop.sources) requires nonzero(drop.inputs)
     requires nonzero(drop.calls) requires nonzero(drop.reads) requires nonzero(map);
 
+extern "C" void replay_borrow_sources(BorrowEdgeGroup output,BorrowEdgeGroup source,address context,
+    BorrowEdgeMerge host,cfn<void,address> drop,cfn<void,address,address,address,inout<OrderedTree>> read) on cpu
+    requires nonzero(output.stride)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(read);
+
+extern "C" void move_replayed_source_write(inout address remaining,ReadWritePaths paths,
+    BorrowEdgeGroup output,address incoming,BorrowEdgeMerge host,cfn<void,address> drop,cfn<u32,address> conflict) on cpu
+    requires nonzero(output.stride)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop) requires nonzero(conflict);
+
+extern "C" void finish_replayed_source_history(inout address earlier,
+    BorrowEdgeGroup initial,address writes,BorrowEdgeMerge host,cfn<void,address> drop) on cpu
+    requires nonzero(initial.stride)
+    requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
+    requires nonzero(host.clauses.either) requires nonzero(host.clauses.canonical)
+    requires nonzero(host.clauses.normalized) requires nonzero(drop);
+
 extern "C" void finish_borrow_history(inout address earlier,
     BorrowOutputShape output, BorrowOutputShape input, BorrowOutputMerge host, BorrowOutputDrop drop) on cpu
     requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride)

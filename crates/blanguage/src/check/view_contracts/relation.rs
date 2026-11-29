@@ -1,6 +1,6 @@
 use super::*;
 use bounds::RelationPath;
-use view::{BorrowEdgeGroup, BorrowExpansion, BorrowVisibility, EdgeCombine};
+use view::{BorrowEdgeGroup, BorrowExpansion, BorrowVisibility, EdgeCombine, Edges};
 use std::{borrow::Cow, ffi::c_void, ptr};
 
 type Borrowed = *const c_void;
@@ -2750,7 +2750,8 @@ struct ReadHistory<'a, 'g> {
     word: u32,
     position: Option<&'a Position>,
     path: &'a bounds::Clause,
-    content: ContentAtRead,
+    sources: &'a mut Edges<Origin>,
+    earlier: Option<bounds::Clause>,
     delayed: bool,
 }
 
@@ -2759,7 +2760,7 @@ impl ReadHistory<'_, '_> {
         let fields = WalkSlice::optional(write.fields.as_deref());
         let path = self.path;
         let mut replay = ReadHistoryWrite {
-            read: self, write, bound: None, target: None, not_written: None, incoming: Borrow::default(),
+            read: self, write, bound: None, target: None, not_written: None, incoming: Edges::default(),
         };
         unsafe { replay_content_write(ptr::from_mut(&mut replay).cast(), path, write.when.path(true),
             fields, ReadHistoryWrite::HOST) }
@@ -2772,7 +2773,7 @@ struct ReadHistoryWrite<'a, 'r, 'g> {
     bound: Option<(&'g address::Origin, u32)>,
     target: Option<ContentWrite<'r>>,
     not_written: Option<bounds::Clause>,
-    incoming: Borrow,
+    incoming: Edges<Origin>,
 }
 
 impl ReadHistoryWrite<'_, '_, '_> {
@@ -2868,15 +2869,15 @@ impl ReadHistoryWrite<'_, '_, '_> {
         let path = unsafe { path.as_ref() };
         if value == usize::MAX {
             // Opaque writes always carry the selected target path.
-            replay.incoming.sources.union_when(Origin::External, unsafe { path.unwrap_unchecked() });
+            replay.incoming.union_when(Origin::External, unsafe { path.unwrap_unchecked() });
         } else {
             let query = replay.read.query;
             let value = query.node(value);
             if value.empty() && !replay.unwritten().possible() { return 0; }
             if let Some(path) = path {
-                replay.incoming.sources.union_restricted(&value.sources, path);
+                replay.incoming.union_restricted(&value.sources, path);
             } else {
-                replay.incoming.sources.union(&value.sources);
+                replay.incoming.union(&value.sources);
             }
         }
         1
@@ -2885,14 +2886,16 @@ impl ReadHistoryWrite<'_, '_, '_> {
     unsafe extern "C" fn publish(context: Slot, miss: *const bounds::Clause, delayed: u32) {
         let replay = unsafe { &mut *context.cast::<Self>() };
         replay.read.delayed |= delayed != 0;
-        let incoming = Cow::Owned(std::mem::take(&mut replay.incoming));
-        if let Some(miss) = unsafe { miss.as_ref() } {
-            let no = bounds::Clause::either(replay.unwritten(), miss);
+        let miss_path;
+        let (written, unwritten) = if let Some(miss) = unsafe { miss.as_ref() } {
+            miss_path = bounds::Clause::either(replay.unwritten(), miss);
             // The incoming sources already have their selected write paths.
-            replay.read.content.fold(incoming, None, Some(&no));
+            (None, &miss_path)
         } else {
-            replay.read.content.write(incoming, &replay.write.when, true);
-        }
+            (Some(replay.write.when.path(true)), replay.write.when.path(false))
+        };
+        let read = &mut *replay.read;
+        read.sources.record_read_write(&mut replay.incoming, written, unwritten, &mut read.earlier);
     }
 }
 
@@ -3029,16 +3032,29 @@ impl<'g> Query<'g> {
         evaluation: &mut BorrowEvaluation<'_>,
     ) -> Borrow {
         let location = std::cell::OnceCell::new();
-        from.replay_reads(|source, path| {
-            let Origin::Position(origin) = source else { return None; };
+        from.replay_reads(|source, path, sources| {
+            let Origin::Position(origin) = source else { return; };
             let position = content_position(origin, word);
             let mut history = ReadHistory {
                 query: self, location: &location, from: from_id, origin, word, position: position.as_ref(),
-                path, content: ContentAtRead::default(), delayed: false,
+                path, sources, earlier: None, delayed: false,
             };
-            let ready = self.replay_writes(frame, |write| history.write(write));
-            let ReadHistory { content, delayed, .. } = history;
-            let value=if !ready{Borrow::default()}else if delayed{self.deferred(id)}else if content.earlier.as_ref().is_some_and(|p|!p.possible()){content.with_initial(Borrow::default())}else if origin.symbolic_input(){self.deferred(id)}else{
+            if !self.replay_writes(frame, |write| history.write(write)) {
+                *history.sources = Edges::default();
+                return;
+            }
+            let ReadHistory { sources, earlier, delayed, .. } = history;
+            if delayed {
+                *sources = self.deferred(id).sources;
+                return;
+            }
+            let initial = if earlier.as_ref().is_some_and(|path| !path.possible()) {
+                Edges::default()
+            } else {
+                if origin.symbolic_input() {
+                    *sources = self.deferred(id).sources;
+                    return;
+                }
                 let initial = match epoch {
                     Epoch::Input => None,
                     Epoch::Local { memory, snapshots, replayed } => snapshots.as_ref().and_then(|snapshots| {
@@ -3046,9 +3062,13 @@ impl<'g> Query<'g> {
                     }),
                 };
                 let base = initial.unwrap_or_else(|| input_contents(origin, word));
-                if base.sources.iter().any(|s|matches!(s,Origin::Contents{..})){self.deferred(id)}else{content.with_initial(base)}
+                if base.sources.iter().any(|source| matches!(source, Origin::Contents { .. })) {
+                    *sources = self.deferred(id).sources;
+                    return;
+                }
+                base.sources
             };
-            Some(value)
+            sources.finish_read_history(initial, earlier);
         })
     }
 }

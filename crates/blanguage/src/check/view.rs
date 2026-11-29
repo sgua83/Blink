@@ -739,9 +739,50 @@ unsafe extern "C" {
         host: BorrowOutputMerge, drop: BorrowOutputDrop,
         map: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, &bounds::Clause, &mut Borrow),
     );
+    #[link_name = "bootstrap.call_arguments::replay_borrow_sources"]
+    fn replay_borrow_sources(
+        output: BorrowEdgeGroup, source: BorrowEdgeGroup, context: *mut std::ffi::c_void,
+        host: BorrowEdgeMerge, drop: unsafe extern "C" fn(*mut std::ffi::c_void),
+        read: unsafe extern "C" fn(*mut std::ffi::c_void, &Source, &bounds::Clause, &mut Edges<Source>),
+    );
+    #[link_name = "bootstrap.call_arguments::move_replayed_source_write"]
+    fn move_replayed_source_write(
+        remaining: &mut Option<bounds::Clause>, paths: ReadWritePaths, output: BorrowEdgeGroup,
+        incoming: &mut OrderedEdgeTree, host: BorrowEdgeMerge,
+        drop: unsafe extern "C" fn(*mut std::ffi::c_void),
+        conflict: unsafe extern "C" fn(*const std::ffi::c_void) -> u32,
+    );
+    #[link_name = "bootstrap.call_arguments::finish_replayed_source_history"]
+    fn finish_replayed_source_history(
+        earlier: &mut Option<bounds::Clause>, initial: BorrowEdgeGroup, writes: &mut OrderedEdgeTree,
+        host: BorrowEdgeMerge, drop: unsafe extern "C" fn(*mut std::ffi::c_void),
+    );
 }
 
 impl Edges<Source> {
+    pub(super) fn record_read_write(
+        &mut self, incoming: &mut Self, written: Option<&bounds::Clause>, unwritten: &bounds::Clause,
+        earlier: &mut Option<bounds::Clause>,
+    ) {
+        let paths = ReadWritePaths {
+            written: written.map_or(std::ptr::null_mut(), bounds::Clause::raw),
+            unwritten: unwritten.raw(),
+        };
+        let host = BorrowEdgeMerge::new::<Source>(move_edge_key::<Source>, std::ptr::null_mut());
+        unsafe {
+            move_replayed_source_write(earlier, paths, BorrowEdgeGroup::writable(self), &mut incoming.0.tree,
+                host, drop_edge_key::<Source>, bounds::clause_conflict);
+        }
+    }
+
+    pub(super) fn finish_read_history(&mut self, mut initial: Self, mut earlier: Option<bounds::Clause>) {
+        let host = BorrowEdgeMerge::new::<Source>(move_edge_key::<Source>, std::ptr::null_mut());
+        unsafe {
+            finish_replayed_source_history(&mut earlier, BorrowEdgeGroup::writable(&mut initial),
+                &mut self.0.tree, host, drop_edge_key::<Source>);
+        }
+    }
+
     pub(super) fn tree_address(&mut self) -> *mut std::ffi::c_void {
         std::ptr::from_mut(&mut self.0.tree).cast()
     }
@@ -1691,35 +1732,44 @@ impl Borrow{
         self.map_source_paths(|source,_| map(source))
     }
 
-    pub(super) fn map_source_paths(&self, map: impl Fn(Source, &bounds::Clause) -> Self) -> Self {
-        let output = Self {
-            inputs: self.inputs.clone(), calls: self.calls.clone(),
-            reads: self.reads.clone(), ..Self::default()
-        };
-        self.project_source_values(output, |source, path| map(source.clone(), path))
-    }
-
-    pub(super) fn replay_reads(&self, mut read: impl FnMut(&Source, &bounds::Clause) -> Option<Self>) -> Self {
-        self.project_source_values(Self::default(), |source, path| {
-            read(source, path).map_or_else(Self::default, |value| Self { sources: value.sources, ..Self::default() })
-        })
-    }
-
-    fn project_source_values<F>(&self, mut output: Self, mut map: F) -> Self
-    where F: FnMut(&Source, &bounds::Clause) -> Self {
+    pub(super) fn map_source_paths<F>(&self, mut map: F) -> Self
+    where F: Fn(Source, &bounds::Clause) -> Self {
         unsafe extern "C" fn project<F>(
             context: *mut std::ffi::c_void, source: &Source, path: &bounds::Clause, value: &mut Borrow,
         )
-        where F: FnMut(&Source, &bounds::Clause) -> Borrow {
-            let map = unsafe { &mut *context.cast::<F>() };
-            *value = map(source, path);
+        where F: Fn(Source, &bounds::Clause) -> Borrow {
+            let map = unsafe { &*context.cast::<F>() };
+            *value = map(source.clone(), path);
         }
 
+        let mut output = Self {
+            inputs: self.inputs.clone(), calls: self.calls.clone(),
+            reads: self.reads.clone(), ..Self::default()
+        };
         unsafe {
             project_borrow_sources(BorrowOutputShape::writable(&mut output), (&self.sources).into(),
                 std::ptr::from_mut(&mut map).cast(), BorrowOutputMerge::MOVE, BorrowOutputDrop::OPERATIONS, project::<F>);
         }
         output
+    }
+
+    pub(super) fn replay_reads<F>(&self, mut read: F) -> Self
+    where F: FnMut(&Source, &bounds::Clause, &mut Edges<Source>) {
+        unsafe extern "C" fn replay<F>(
+            context: *mut std::ffi::c_void, source: &Source, path: &bounds::Clause, value: &mut Edges<Source>,
+        )
+        where F: FnMut(&Source, &bounds::Clause, &mut Edges<Source>) {
+            let read = unsafe { &mut *context.cast::<F>() };
+            read(source, path, value);
+        }
+
+        let mut result = Self::default();
+        let host = BorrowEdgeMerge::new::<Source>(move_edge_key::<Source>, std::ptr::null_mut());
+        unsafe {
+            replay_borrow_sources(BorrowEdgeGroup::writable(&mut result.sources), (&self.sources).into(),
+                std::ptr::from_mut(&mut read).cast(), host, drop_edge_key::<Source>, replay::<F>);
+        }
+        result
     }
     pub fn unresolved(&self) -> bool {
         let root = std::cell::LazyCell::new(bounds::Clause::default);
