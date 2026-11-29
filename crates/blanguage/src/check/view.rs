@@ -700,6 +700,12 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
+pub(super) struct BorrowExpansion {
+    pub(super) edge: usize,
+    pub(super) end: usize,
+}
+
+#[repr(C)]
 struct EvaluatedBorrowEdge {
     path: *const bounds::Clause,
     borrowed: *const OrderedEdgeTree,
@@ -718,8 +724,9 @@ unsafe extern "C" {
     fn union_selected_borrow_sources(source: BorrowEdgeGroup, host: BorrowEdgeMerge, selection: BorrowSourceSelection);
     #[link_name = "bootstrap.call_arguments::merge_evaluated_borrow_edges"]
     fn merge_evaluated_borrow_edges(
-        output: BorrowEdgeGroup, count: usize, context: *mut std::ffi::c_void,
-        host: BorrowEdgeMerge, evaluate: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> EvaluatedBorrowEdge,
+        output: BorrowEdgeGroup, count: usize, expansions: *const BorrowExpansion, expanded_count: usize,
+        context: *mut std::ffi::c_void, host: BorrowEdgeMerge,
+        evaluate: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> EvaluatedBorrowEdge,
         move_key: EdgeKey, release_key: unsafe extern "C" fn(*mut std::ffi::c_void),
     );
     #[link_name = "bootstrap.call_arguments::replay_borrow_sources"]
@@ -746,12 +753,12 @@ impl Edges<Source> {
         unsafe { union_selected_borrow_sources(self.into(), host, selection) };
     }
 
-    pub(super) fn merge_evaluated<'a, F>(&mut self, count: usize, mut evaluate: F)
-    where F: FnMut(usize) -> (&'a bounds::Clause, std::borrow::Cow<'a, Borrow>) {
-        unsafe extern "C" fn edge<'a, F>(context: *mut std::ffi::c_void, index: usize) -> EvaluatedBorrowEdge
-        where F: FnMut(usize) -> (&'a bounds::Clause, std::borrow::Cow<'a, Borrow>) {
+    pub(super) fn merge_evaluated<'a, F>(&mut self, count: usize, expansions: &[BorrowExpansion], mut evaluate: F)
+    where F: FnMut(usize, bool) -> (&'a bounds::Clause, std::borrow::Cow<'a, Borrow>) {
+        unsafe extern "C" fn edge<'a, F>(context: *mut std::ffi::c_void, index: usize, expanded: u32) -> EvaluatedBorrowEdge
+        where F: FnMut(usize, bool) -> (&'a bounds::Clause, std::borrow::Cow<'a, Borrow>) {
             let evaluate = unsafe { &mut *context.cast::<F>() };
-            let (path, value) = evaluate(index);
+            let (path, value) = evaluate(index, expanded != 0);
             match value {
                 std::borrow::Cow::Borrowed(borrow) => EvaluatedBorrowEdge {
                     path, borrowed: &borrow.sources.0.tree, owned: OrderedEdgeTree::default(),
@@ -762,7 +769,8 @@ impl Edges<Source> {
             }
         }
         unsafe {
-            merge_evaluated_borrow_edges(BorrowEdgeGroup::writable(self), count, std::ptr::from_mut(&mut evaluate).cast(),
+            merge_evaluated_borrow_edges(BorrowEdgeGroup::writable(self), count, expansions.as_ptr(), expansions.len(),
+                std::ptr::from_mut(&mut evaluate).cast(),
                 BorrowEdgeMerge::new::<Source>(clone_edge_key::<Source>, std::ptr::null_mut()), edge::<F>,
                 move_edge_key::<Source>, drop_edge_key::<Source>);
         }

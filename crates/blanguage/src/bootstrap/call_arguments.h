@@ -410,8 +410,10 @@ struct EvaluatedBorrowEdge {
     OrderedTree owned;
 };
 
-extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,address context,
-    BorrowEdgeMerge host,cfn<EvaluatedBorrowEdge,address,usize> evaluate,cfn<void,address,address> move_key,
+struct BorrowExpansion { usize edge; usize end; };
+
+extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,address expansions,usize expanded_count,
+    address context,BorrowEdgeMerge host,cfn<EvaluatedBorrowEdge,address,usize,u32> evaluate,cfn<void,address,address> move_key,
     cfn<void,address> release_key) on cpu
     requires nonzero(output.stride)
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)

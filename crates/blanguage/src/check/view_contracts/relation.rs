@@ -1,6 +1,6 @@
 use super::*;
 use bounds::RelationPath;
-use view::{BorrowEdgeGroup, BorrowVisibility, EdgeCombine};
+use view::{BorrowEdgeGroup, BorrowExpansion, BorrowVisibility, EdgeCombine};
 use std::{borrow::Cow, ffi::c_void, ptr};
 
 type Borrowed = *const c_void;
@@ -2487,6 +2487,9 @@ struct InitialDefinitionHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.relation_order::expand_initial_definition"]
     fn expand_initial_definition(context: Slot, count: usize, host: InitialDefinitionHost) -> u32;
+
+    #[link_name = "bootstrap.relation_order::collect_initial_bindings"]
+    fn collect_initial_bindings(context: Slot, count: usize, visit: unsafe extern "C" fn(Slot, usize));
 }
 
 struct InitialDefinition<'q, 'g> {
@@ -2518,11 +2521,45 @@ impl InitialDefinition<'_, '_> {
         let edge = &definition.original.edges[index];
         match &edge.op {
             Op::Initial { origin, frame } => {
-                definition.query.replay_initial(edge, origin, *frame, Some(&mut definition.result));
+                let output = InitialOutput {
+                    sources: &mut definition.result.seeds.sources,
+                    edges: InitialEdges::Relation(&mut definition.result.edges),
+                };
+                definition.query.replay_initial(edge, origin, *frame, Some(output));
             }
             _ => definition.result.edges.push(edge.clone()),
         }
     }
+}
+
+struct InitialBindings<'a, 'g> {
+    query: &'a Query<'g>,
+    node: &'g Node,
+    sources: &'a mut view::Edges<Origin>,
+    spans: Vec<BorrowExpansion>,
+    values: Vec<(usize, bounds::Clause)>,
+}
+
+impl InitialBindings<'_, '_> {
+    unsafe extern "C" fn collect(context: Slot, index: usize) {
+        let bindings = unsafe { &mut *context.cast::<Self>() };
+        let edge = &bindings.node.edges[index];
+        if let Op::Initial { origin, frame } = &edge.op {
+            let output = InitialOutput { sources: bindings.sources, edges: InitialEdges::Values(&mut bindings.values) };
+            bindings.query.replay_initial(edge, origin, *frame, Some(output));
+            bindings.spans.push(BorrowExpansion { edge: index, end: bindings.values.len() });
+        }
+    }
+}
+
+enum InitialEdges<'a> {
+    Relation(&'a mut Vec<Edge>),
+    Values(&'a mut Vec<(usize, bounds::Clause)>),
+}
+
+struct InitialOutput<'a> {
+    sources: &'a mut view::Edges<Origin>,
+    edges: InitialEdges<'a>,
 }
 
 #[repr(C)]
@@ -2561,18 +2598,18 @@ unsafe extern "C" {
         publish: u32, host: InitialReplayHost) -> WriteReplay;
 }
 
-struct InitialReplay<'a, 'g> {
+struct InitialReplay<'a, 'g, 'out> {
     edge: &'a Edge,
     query: &'a Query<'g>,
     origin: &'a address::Origin,
     position: Option<&'a Position>,
-    output: *mut Node,
+    output: Option<InitialOutput<'out>>,
     target: Option<ContentWrite<'a>>,
     earlier: bounds::Condition,
     execution: Option<Cow<'a, bounds::Condition>>,
 }
 
-impl<'a, 'g> InitialReplay<'a, 'g> {
+impl InitialReplay<'_, '_, '_> {
     const HOST: InitialReplayHost = InitialReplayHost {
         target: Self::target, field: Self::field, emit: Self::emit, advance: Self::advance,
         both: view::intersect_edge_clauses, either: view::join_edge_clauses,
@@ -2585,7 +2622,7 @@ impl<'a, 'g> InitialReplay<'a, 'g> {
             yes: write.when.path(true), no: write.when.path(false),
         };
         let path = self.edge.when.path();
-        let publish = u32::from(!self.output.is_null());
+        let publish = u32::from(self.output.is_some());
         // The synchronous B visitor borrows both path handles and the original target tree.
         let decision = unsafe { replay_initial_write(ptr::from_mut(self).cast(), path, write, publish, Self::HOST) };
         self.target = None;
@@ -2633,20 +2670,28 @@ impl<'a, 'g> InitialReplay<'a, 'g> {
 
     unsafe extern "C" fn emit(context: Slot, value: usize, selected: &bounds::Clause) {
         let replay = unsafe { &mut *context.cast::<Self>() };
-        let output = unsafe { &mut *replay.output };
+        // The history writer publishes only when an output was supplied.
+        let output = unsafe { replay.output.as_mut().unwrap_unchecked() };
         if value == usize::MAX {
-            output.seeds.sources.union_when(Origin::External, &replay.earlier.assume(selected, true));
+            output.sources.union_when(Origin::External, &replay.earlier.assume(selected, true));
         } else {
-            let visible = replay.earlier.clone().logical(bounds::Condition::guard(selected.clone()), false);
-            let execution = replay.execution.get_or_insert_with(|| replay.edge.when.condition());
-            let when = RelationPath::Cases(bounds::Condition::paths(
-                visible.assume(&bounds::Clause::default(), true),
-                bounds::Clause::either(
-                    &visible.assume(&bounds::Clause::default(), false),
-                    &execution.assume(&bounds::Clause::default(), false),
-                ),
-            ));
-            output.edges.push(Edge { from: value, op: Op::Identity, when });
+            match &mut output.edges {
+                InitialEdges::Relation(edges) => {
+                    let visible = replay.earlier.clone().logical(bounds::Condition::guard(selected.clone()), false);
+                    let execution = replay.execution.get_or_insert_with(|| replay.edge.when.condition());
+                    let when = RelationPath::Cases(bounds::Condition::paths(
+                        visible.assume(&bounds::Clause::default(), true),
+                        bounds::Clause::either(
+                            &visible.assume(&bounds::Clause::default(), false),
+                            &execution.assume(&bounds::Clause::default(), false),
+                        ),
+                    ));
+                    edges.push(Edge { from: value, op: Op::Identity, when });
+                }
+                InitialEdges::Values(values) => {
+                    values.push((value, bounds::Clause::both(replay.earlier.path(true), selected)));
+                }
+            }
         }
     }
 
@@ -2669,13 +2714,17 @@ impl<'g> Query<'g> {
     }
 
     fn definition(&self, id: usize, evaluation: &mut BorrowEvaluation<'_>) -> Borrow {
-        let mut definition = self.local_definition(id);
-        let mut sources = match &mut definition {
-            Cow::Borrowed(node) => node.seeds.sources.clone(),
-            Cow::Owned(node) => std::mem::take(&mut node.seeds.sources),
-        };
-        sources.merge_evaluated(definition.edges.len(), |index| {
-            let edge = &definition.edges[index];
+        let node = &self.graph.nodes[id];
+        let mut sources = node.seeds.sources.clone();
+        let mut bindings = InitialBindings { query: self, node, sources: &mut sources, spans: Vec::new(), values: Vec::new() };
+        unsafe { collect_initial_bindings(ptr::from_mut(&mut bindings).cast(), node.edges.len(), InitialBindings::collect) };
+        let InitialBindings { spans, values, .. } = bindings;
+        sources.merge_evaluated(node.edges.len(), &spans, |index, expanded| {
+            if expanded {
+                let (from, path) = &values[index];
+                return (path, Cow::Borrowed(self.node(*from)));
+            }
+            let edge = &node.edges[index];
             let from = self.node(edge.from);
             (edge.when.path(), self.apply(id, edge.from, &edge.op, from, evaluation))
         });
@@ -2735,19 +2784,25 @@ impl<'g> Query<'g> {
     }
 
     fn replay_initial(
-        &self, edge: &Edge, origin: &address::Origin, frame: Option<usize>, output: Option<&mut Node>,
+        &self, edge: &Edge, origin: &address::Origin, frame: Option<usize>, output: Option<InitialOutput<'_>>,
     ) -> bool {
         let position = content_position(origin, 0);
         let mut replay = InitialReplay {
-            edge, query: self, origin, position: position.as_ref(),
-            output: output.map_or(ptr::null_mut(), ptr::from_mut),
+            edge, query: self, origin, position: position.as_ref(), output,
             target: None, earlier: bounds::Condition::constant(true), execution: None,
         };
         let complete = self.replay_writes(frame, |write| replay.write(write));
-        if let Some(result) = unsafe { replay.output.as_mut() } {
-            let execution = replay.execution.unwrap_or_else(|| edge.when.condition());
-            let when = RelationPath::Cases(replay.earlier.logical(execution.into_owned(), false));
-            result.edges.push(Edge { from: edge.from, op: Op::Identity, when });
+        if let Some(output) = replay.output {
+            match output.edges {
+                InitialEdges::Relation(edges) => {
+                    let execution = replay.execution.unwrap_or_else(|| edge.when.condition());
+                    let when = RelationPath::Cases(replay.earlier.logical(execution.into_owned(), false));
+                    edges.push(Edge { from: edge.from, op: Op::Identity, when });
+                }
+                InitialEdges::Values(values) => {
+                    values.push((edge.from, bounds::Clause::both(replay.earlier.path(true), edge.when.path())));
+                }
+            }
         }
         complete
     }

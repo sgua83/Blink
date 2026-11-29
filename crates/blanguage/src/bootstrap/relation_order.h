@@ -156,6 +156,9 @@ struct InitialDefinitionHost {
 extern "C" u32 expand_initial_definition(address context, usize count, InitialDefinitionHost host) on cpu
     requires nonzero(host.initial) requires nonzero(host.begin) requires nonzero(host.edge);
 
+extern "C" void collect_initial_bindings(address context, usize count, cfn<void,address,usize> visit) on cpu
+    requires nonzero(visit);
+
 extern "C" u32 replay_writes(address graph, address context, usize frame,
     cfn<WalkFrame,address,usize> frame_at, cfn<u32,address,address,usize> write) on cpu
     requires nonzero(frame_at) requires nonzero(write);

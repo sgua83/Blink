@@ -1018,8 +1018,8 @@ void merge_owned_borrow_edges(BorrowEdgeGroup output,address owner,address path,
     fact_tree_clear(owner);
 }
 
-extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,address context,
-    BorrowEdgeMerge host,cfn<EvaluatedBorrowEdge,address,usize> evaluate,cfn<void,address,address> move_key,
+extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,address expansions,usize expanded_count,
+    address context,BorrowEdgeMerge host,cfn<EvaluatedBorrowEdge,address,usize,u32> evaluate,cfn<void,address,address> move_key,
     cfn<void,address> release_key) on cpu
     requires nonzero(output.stride)
     requires nonzero(host.compare) requires nonzero(host.key) requires nonzero(host.clauses.both)
@@ -1029,15 +1029,33 @@ extern "C" void merge_evaluated_borrow_edges(BorrowEdgeGroup output,usize count,
 {
     BorrowEdgeMerge move_sources = BorrowEdgeMerge(host.clauses,host.compare,move_key,host.normal);
     usize index = 0u64;
+    usize expansion = 0u64;
+    usize binding = 0u64;
+    BorrowExpansion next = expanded_count == 0u64 ? BorrowExpansion(count,0u64) : unsafe_position<BorrowExpansion>(expansions);
     while (index < count) {
-        EvaluatedBorrowEdge edge = evaluate(context,index);
+        let expanded = index == next.edge;
+        usize selected = index;
+        if (expanded) {
+            if (binding == next.end) {
+                expansion += 1u64;
+                next = expansion == expanded_count ? BorrowExpansion(count,0u64)
+                    : unsafe_position<BorrowExpansion>(unsafe_address(address_bits(expansions) + expansion * size_of<BorrowExpansion>()));
+                index += 1u64;
+                continue;
+            }
+            selected = binding;
+            binding += 1u64;
+        } else {
+            index += 1u64;
+        }
+
+        EvaluatedBorrowEdge edge = evaluate(context,selected,u32(expanded));
         if (edge.borrowed == address()) {
             merge_owned_borrow_edges(output,address_of(edge.owned),edge.path,move_sources,release_key);
         } else {
             BorrowEdgeGroup source = BorrowEdgeGroup(edge.borrowed,output.stride,output.condition);
             union_borrow_edges(output,source,edge.path,host);
         }
-        index += 1u64;
     }
 }
 

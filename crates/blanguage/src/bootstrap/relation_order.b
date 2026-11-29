@@ -797,6 +797,15 @@ extern "C" u32 expand_initial_definition(address context, usize count, InitialDe
     return 1;
 }
 
+extern "C" void collect_initial_bindings(address context, usize count, cfn<void,address,usize> visit) on cpu
+    requires nonzero(visit) {
+    usize index = 0u64;
+    while (index < count) {
+        visit(context,index);
+        index += 1u64;
+    }
+}
+
 extern "C" address select_read_path(address left, address right, u32 left_proven, cfn<u32,address> conflict,
     cfn<u32,address,u32> required) on cpu
     requires nonzero(conflict) requires nonzero(required)
