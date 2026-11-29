@@ -850,7 +850,7 @@ void number_condition_order(address graph,ConditionOrderRoots roots) on cpu {
     ConditionOrderRoots remaining = roots;
     TraversalStack pending = TraversalStack(address(),0u64,0u64);
     clause_postorder_start(pending,address_of(remaining),c_function(next_condition_order_root));
-    condition_node_ids(pending,graph,0);
+    condition_node_ids(address_of(pending),graph,0);
     traversal_stack_drop(pending);
 }
 

@@ -15,7 +15,7 @@ extern "C" void clause_postorder_start(inout TraversalStack stack,address contex
     requires nonzero(next);
 extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
     cfn<u32,address,address> completed) on cpu requires nonzero(completed);
-extern "C" void condition_node_ids(inout TraversalStack stack,address graph,u32 keep_pairs) on cpu;
+extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs) on cpu;
 extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu;
 
 struct CallProjected { address clause; u32 private_numeric; };
@@ -117,7 +117,7 @@ struct RequiredInput {
  address roots;
  EqualityMembers members;
 };
-extern "C" void missing_call_bounds(ConditionNodes nodes,usize root,address candidates,address covered,address missing) on cpu;
+extern "C" void missing_call_bounds(address source,address candidates,address missing) on cpu;
 extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pending) on cpu;
 extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu;
 

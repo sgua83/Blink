@@ -95,13 +95,13 @@ NodeFields numbered_clause_shape(address graph,SourceNode source) on cpu {
     return NodeFields(kind,address(),first,second);
 }
 
-extern "C" void condition_node_ids(inout TraversalStack stack,address graph,u32 keep_pairs) on cpu {
+extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs) on cpu {
     OrderedTree order=OrderedTree(address(),0u64,0u64,0u64);
-    address source=clause_postorder_next(stack,graph,c_function(numbered_clause_completed));
+    address source=clause_postorder_next(unsafe_position<TraversalStack>(storage),graph,c_function(numbered_clause_completed));
     while(source!=address()){
         NodeFields shape=numbered_clause_shape(graph,clause_source(source));
         condition_index_insert(graph,address_of(order),numbered_clause_key(source),shape,keep_pairs);
-        source=clause_postorder_next(stack,graph,c_function(numbered_clause_completed));
+        source=clause_postorder_next(unsafe_position<TraversalStack>(storage),graph,c_function(numbered_clause_completed));
     }
     fact_tree_clear(address_of(order));
 }
@@ -561,7 +561,20 @@ extern "C" u32 equivalent(usize first,usize second,address plan,address context,
 NodeFields required_node(ConditionNodes nodes,usize index) on compute {
  return unsafe_position<NodeFields>(unsafe_address(address_bits(nodes.fields)+u64(index)*size_of<NodeFields>()));
 }
-extern "C" void missing_call_bounds(ConditionNodes nodes,usize root,address candidates,address covered,address missing) on cpu {
+extern "C" void missing_call_bounds(address source,address candidates,address missing) on cpu {
+    TraversalStack pending=TraversalStack(address(),0u64,0u64);
+    CanonicalGraph graph=CanonicalGraph(OrderedTree(address(),0u64,0u64,0u64),IdentityTable(address(),0u64,0u64));
+    let owner=address_of(graph);
+    let storage=address_of(pending);
+    stack_push(pending,PostorderFrame(source,0));
+    condition_node_ids(storage,owner,0);
+    traversal_stack_drop(unsafe_position<TraversalStack>(storage));
+    let root=condition_node_index(owner,numbered_clause_key(source));
+    let nodes=condition_seal(owner);
+
+    let heap=GetProcessHeap();
+    let covered=HeapAlloc(heap,0,(root+1u64)*size_of<u64>());
+    if(covered==address()){abort();return;}
     FactCursor cursor=fact_tree_cursor(candidates);
     u64 remaining=unsafe_position<OrderedTree>(candidates).count;
     while(remaining!=0u64){
@@ -597,6 +610,8 @@ extern "C" void missing_call_bounds(ConditionNodes nodes,usize root,address cand
         }
         remaining-=count;
     }
+    HeapFree(heap,0,covered);
+    condition_graph_drop(owner);
 }
 
 address required_slot(RequiredGraph graph,usize index) on compute {

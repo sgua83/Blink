@@ -532,23 +532,12 @@ where
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::missing_call_bounds"]
-    fn b_missing_call_bounds(
-        nodes: super::codec::conditions::ConditionNodes,
-        root: usize,
-        candidates: &Facts,
-        covered: *mut u64,
-        missing: &mut Facts,
-    );
+    fn b_missing_call_bounds(root: &Clause, candidates: &Facts, missing: &mut Facts);
 }
 
 pub(super) fn missing_call_bounds(root: &Clause, candidates: &Facts) -> Facts {
-    let mut index = super::codec::conditions::node_ids([root], false);
-    let root = index.index(root.key());
-    let nodes = index.seal();
-    // Every child has a lower node ID. B writes a batch's slots before reading them.
-    let mut covered = Vec::<u64>::with_capacity(root + 1);
     let mut missing = Facts::new();
-    unsafe { b_missing_call_bounds(nodes, root, candidates, covered.as_mut_ptr(), &mut missing); }
+    unsafe { b_missing_call_bounds(root, candidates, &mut missing) };
     missing
 }
 
