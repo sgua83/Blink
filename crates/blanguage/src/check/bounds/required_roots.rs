@@ -1,5 +1,5 @@
 use super::{Clause, Facts, RequiredFacts};
-use std::{cell::RefCell, ffi::c_void, mem::MaybeUninit};
+use std::{cell::RefCell, ffi::c_void, mem::MaybeUninit, ptr};
 
 #[repr(C)]
 #[derive(Default)]
@@ -10,42 +10,30 @@ struct Results {
     capacity: usize,
 }
 
-#[repr(C)]
-struct CachedResult {
-    // B owns this key and initializes the result tag before returning the slot.
-    _environment: Facts,
-    possible: u64,
-    value: MaybeUninit<RequiredFacts>,
+#[repr(u32)]
+enum CacheHit {
+    Miss = 0,
+    Impossible = 1,
+    Possible = 2,
 }
-
-#[repr(C)]
-struct CachedRow {
-    // The native OrderedNode links precede the actual cache entry.
-    _left: u64,
-    _right: u64,
-    _parent: u64,
-    _height: u64,
-    _entry: CachedResult,
-}
-
-const ENTRY_STRIDE: usize = size_of::<CachedRow>();
 
 unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::required_cache_lookup"]
-    fn lookup(cache: &Results, root: *mut c_void, environment: &Facts, stride: usize) -> *const CachedResult;
-    #[link_name = "bootstrap.clause_storage::required_cache_reserve"]
-    fn reserve(cache: &mut Results, root: *mut c_void, environment: &Facts, stride: usize,
-        drop_result: unsafe extern "C" fn(*mut CachedResult)) -> *mut CachedResult;
+    fn lookup(
+        cache: &Results, root: *mut c_void, environment: &Facts, output: *mut RequiredFacts,
+    ) -> CacheHit;
+    #[link_name = "bootstrap.clause_storage::required_cache_store"]
+    fn store(
+        cache: &mut Results, root: *mut c_void, environment: &Facts, value: *mut RequiredFacts, keep: u32,
+    );
     #[link_name = "bootstrap.clause_storage::required_cache_clear"]
-    fn clear(cache: &mut Results, stride: usize, drop_result: unsafe extern "C" fn(*mut CachedResult));
-}
-
-unsafe extern "C" fn drop_result(entry: *mut CachedResult) {
-    unsafe { (*entry).value.assume_init_drop(); }
+    fn clear(cache: &mut Results);
 }
 
 impl Drop for Results {
-    fn drop(&mut self) { unsafe { clear(self, ENTRY_STRIDE, drop_result) }; }
+    fn drop(&mut self) {
+        unsafe { clear(self) };
+    }
 }
 
 thread_local! {
@@ -62,32 +50,19 @@ pub(super) fn scope() -> impl Drop {
     Scope(RESULTS.replace(Some(Results::default())))
 }
 
-fn result<R>(
-    root: &Clause,
-    environment: &Facts,
-    read: impl FnOnce(Option<&RequiredFacts>) -> R,
-) -> Option<R> {
+fn cached(root: &Clause, environment: &Facts, output: *mut RequiredFacts) -> CacheHit {
     RESULTS.with_borrow(|active| {
-        let cache = active.as_ref()?;
-        let entry = unsafe { lookup(cache, root.raw(), environment, ENTRY_STRIDE).as_ref()? };
-        let value = (entry.possible != 0).then(|| unsafe { entry.value.assume_init_ref() });
-        Some(read(value))
+        active.as_ref().map_or(CacheHit::Miss, |cache| {
+            unsafe { lookup(cache, root.raw(), environment, output) }
+        })
     })
 }
 
-fn remember(
-    root: &Clause,
-    environment: &Facts,
-    value: impl FnOnce() -> Option<RequiredFacts>,
-) {
+fn remember(root: &Clause, environment: &Facts, value: &mut Option<RequiredFacts>, keep: bool) {
     RESULTS.with_borrow_mut(|active| {
         if let Some(cache) = active {
-            let value = value();
-            let entry = unsafe { &mut *reserve(cache, root.raw(), environment, ENTRY_STRIDE, drop_result) };
-            if let Some(value) = value {
-                entry.value.write(value);
-                entry.possible = 1;
-            }
+            let value = value.as_mut().map_or(ptr::null_mut(), ptr::from_mut);
+            unsafe { store(cache, root.raw(), environment, value, u32::from(keep)) };
         }
     });
 }
@@ -97,13 +72,16 @@ pub(super) fn possible(
     environment: &Facts,
     evaluate: impl FnOnce() -> Option<RequiredFacts>,
 ) -> bool {
-    if let Some(known) = result(root, environment, |known| known.is_some()) {
-        return known;
+    match cached(root, environment, ptr::null_mut()) {
+        CacheHit::Impossible => false,
+        CacheHit::Possible => true,
+        CacheHit::Miss => {
+            let mut value = evaluate();
+            let possible = value.is_some();
+            remember(root, environment, &mut value, false);
+            possible
+        }
     }
-    let value = evaluate();
-    let possible = value.is_some();
-    remember(root, environment, || value);
-    possible
 }
 
 pub(super) fn required(
@@ -111,10 +89,14 @@ pub(super) fn required(
     environment: &Facts,
     evaluate: impl FnOnce() -> Option<RequiredFacts>,
 ) -> Option<RequiredFacts> {
-    if let Some(known) = result(root, environment, |known| known.cloned()) {
-        return known;
+    let mut output = MaybeUninit::<RequiredFacts>::uninit();
+    match cached(root, environment, output.as_mut_ptr()) {
+        CacheHit::Impossible => None,
+        CacheHit::Possible => Some(unsafe { output.assume_init() }),
+        CacheHit::Miss => {
+            let mut value = evaluate();
+            remember(root, environment, &mut value, true);
+            value
+        }
     }
-    let value = evaluate();
-    remember(root, environment, || value.clone());
-    value
 }

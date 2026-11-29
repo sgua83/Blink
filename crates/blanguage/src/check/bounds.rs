@@ -334,7 +334,7 @@ unsafe extern "C" fn cleanup_zero(facts: *mut Facts, reg: Reg) {
 }
 
 
-#[derive(Clone)]
+#[repr(C)]
 struct RequiredFacts {
     facts: Facts,
     roots: EqualityRoots,

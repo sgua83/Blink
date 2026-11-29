@@ -40,12 +40,10 @@ extern "C" u32 clause_possible(address value,cfn<u32,address> query) on cpu
 extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,address> query) on cpu
     requires nonzero(query);
 
-extern "C" address required_cache_lookup(address cache,address source,address environment,usize entry_stride) on cpu;
-extern "C" address required_cache_reserve(address cache,address source,address environment,usize entry_stride,
-    cfn<void,address> drop_result) on cpu requires nonzero(drop_result)
-    requires nonzero(entry_stride);
-extern "C" void required_cache_clear(address cache,usize entry_stride,cfn<void,address> drop_result) on cpu
-    requires nonzero(drop_result);
+enum RequiredCacheHit : u32 { Miss=0; Impossible=1; Possible=2; };
+extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu;
+extern "C" void required_cache_store(address cache,address source,address environment,address value,u32 keep) on cpu;
+extern "C" void required_cache_clear(address cache) on cpu;
 
 extern "C" address combine_clause_branch(address parent,address condition,u32 truth) on cpu;
 

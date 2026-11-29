@@ -360,8 +360,36 @@ extern "C" PathTruth condition_truth_in(address value,address path,cfn<u32,addre
 }
 
 struct RequiredCacheRoot { address source; OrderedTree environments; };
-// The native key and result tag precede a typed payload written by the caller.
-struct RequiredCacheKey { OrderedTree environment; u64 possible; };
+struct RequiredResult { OrderedTree facts; OrderedTree roots; };
+struct RequiredCacheEntry {
+    OrderedTree environment;
+    u64 possible;
+    RequiredResult result;
+};
+
+u64 required_entry_stride() on cpu {
+    return size_of<OrderedNode>() + size_of<RequiredCacheEntry>();
+}
+
+RequiredResult empty_required_result() on cpu {
+    let empty = OrderedTree(address(), 0u64, 0u64, 0u64);
+    return RequiredResult(empty, empty);
+}
+
+void copy_required_result(address source, address output) on cpu {
+    unsafe_position<RequiredResult>(output) = empty_required_result();
+    fact_tree_copy(address_of(unsafe_position<RequiredResult>(source).facts),
+        address_of(unsafe_position<RequiredResult>(output).facts));
+    copy_output_bindings(address_of(unsafe_position<RequiredResult>(source).roots),
+        address_of(unsafe_position<RequiredResult>(output).roots));
+}
+
+void clear_required_result(address entry) on cpu {
+    if (unsafe_position<RequiredCacheEntry>(entry).possible != 0u64) {
+        fact_tree_clear(address_of(unsafe_position<RequiredCacheEntry>(entry).result.facts));
+        fact_tree_clear(address_of(unsafe_position<RequiredCacheEntry>(entry).result.roots));
+    }
+}
 
 extern "C" i32 order_required_root(address key,address entry) on cpu {
     let source = address_bits(unsafe_position<address>(key));
@@ -375,41 +403,55 @@ address required_cache_root(address cache,address source,bool insert) on cpu {
     let found = ordered_tree_seek(cache, stride, address_of(source), c_function(order_required_root));
     if (found.entry != address() || !insert) { return found.entry; }
     let root = ordered_tree_insert_slot(cache, stride, found.parent, found.order);
-    // A weak reference reserves the identity without keeping the Clause payload alive.
+    // The weak reference reserves the identity while the cache owns the entry.
     clause_retain_identity(source);
     unsafe_position<RequiredCacheRoot>(root) = RequiredCacheRoot(source, OrderedTree(address(), 0u64, 0u64, 0u64));
     return root;
 }
 
-extern "C" address required_cache_lookup(address cache,address source,address environment,usize entry_stride) on cpu {
+extern "C" RequiredCacheHit required_cache_lookup(address cache,address source,address environment,address output) on cpu {
     let root = required_cache_root(cache, source, false);
-    if (root == address()) { return address(); }
+    if (root == address()) { return RequiredCacheHit::Miss; }
     let environments = address_of(unsafe_position<RequiredCacheRoot>(root).environments);
-    let stride = entry_stride;
-    return ordered_tree_seek(environments, stride, environment, c_function(fact_tree_compare)).entry;
+    let entry = ordered_tree_seek(environments, required_entry_stride(), environment, c_function(fact_tree_compare)).entry;
+    if (entry == address()) { return RequiredCacheHit::Miss; }
+    if (unsafe_position<RequiredCacheEntry>(entry).possible == 0u64) { return RequiredCacheHit::Impossible; }
+    if (output != address()) {
+        copy_required_result(address_of(unsafe_position<RequiredCacheEntry>(entry).result), output);
+    }
+    return RequiredCacheHit::Possible;
 }
 
-extern "C" address required_cache_reserve(address cache,address source,address environment,usize entry_stride,
-    cfn<void,address> drop_result) on cpu requires nonzero(drop_result)
-    requires nonzero(entry_stride) {
+extern "C" void required_cache_store(address cache,address source,address environment,address value,u32 keep) on cpu {
     let root = required_cache_root(cache, source, true);
     let environments = address_of(unsafe_position<RequiredCacheRoot>(root).environments);
-    let stride = entry_stride;
+    let stride = required_entry_stride();
     let found = ordered_tree_seek(environments, stride, environment, c_function(fact_tree_compare));
-    if (found.entry != address()) {
-        if (unsafe_position<RequiredCacheKey>(found.entry).possible != 0u64) { drop_result(found.entry); }
-        unsafe_position<RequiredCacheKey>(found.entry).possible = 0u64;
-        return found.entry;
+    address entry = found.entry;
+    if (entry == address()) {
+        entry = ordered_tree_insert_slot(environments, stride, found.parent, found.order);
+        let key = address_of(unsafe_position<RequiredCacheEntry>(entry).environment);
+        unsafe_position<OrderedTree>(key) = OrderedTree(address(), 0u64, 0u64, 0u64);
+        fact_tree_copy(environment, key);
+    } else {
+        clear_required_result(entry);
     }
-    let entry = ordered_tree_insert_slot(environments, stride, found.parent, found.order);
-    unsafe_position<RequiredCacheKey>(entry) = RequiredCacheKey(OrderedTree(address(), 0u64, 0u64, 0u64), 0u64);
-    fact_tree_copy(environment, entry);
-    return entry;
+
+    unsafe_position<RequiredCacheEntry>(entry).possible = u64(value != address());
+    if (value != address()) {
+        let result = address_of(unsafe_position<RequiredCacheEntry>(entry).result);
+        if (keep != 0) {
+            copy_required_result(value, result);
+        } else {
+            unsafe_position<RequiredResult>(result) = unsafe_position<RequiredResult>(value);
+            unsafe_position<RequiredResult>(value) = empty_required_result();
+        }
+    }
 }
 
-extern "C" void required_cache_clear(address cache,usize entry_stride,cfn<void,address> drop_result) on cpu
-    requires nonzero(drop_result) {
+extern "C" void required_cache_clear(address cache) on cpu {
     let root_stride = size_of<OrderedNode>() + size_of<RequiredCacheRoot>();
+    let entry_stride = required_entry_stride();
     FactCursor roots = ordered_tree_cursor(cache, root_stride);
     while (true) {
         let root = ordered_tree_step(cache, root_stride, address_of(roots), 0);
@@ -419,15 +461,14 @@ extern "C" void required_cache_clear(address cache,usize entry_stride,cfn<void,a
         while (true) {
             let entry = ordered_tree_step(environments, entry_stride, address_of(entries), 0);
             if (entry == address()) { break; }
-            fact_tree_clear(entry);
-            if (unsafe_position<RequiredCacheKey>(entry).possible != 0u64) { drop_result(entry); }
+            fact_tree_clear(address_of(unsafe_position<RequiredCacheEntry>(entry).environment));
+            clear_required_result(entry);
         }
         fact_tree_clear(environments);
         clause_release_identity(unsafe_position<RequiredCacheRoot>(root).source);
     }
     fact_tree_clear(cache);
 }
-
 
 extern "C" address combine_clause_branch(address parent,address condition,u32 truth) on cpu {
     if(clause_header(parent).kind==StoredClauseKind::Impossible||
