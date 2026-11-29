@@ -47,6 +47,17 @@ extern "C" void write(read CoffPlan plan,address output,MetadataStackHost stack)
 extern "C" void host_headers(address output, u64 sections, u64 symbols, u64 cache_end, u64 cache_length) on cpu;
 
 struct NativeObjectPlace { usize section; u32 present; };
+struct NativeObjectBody { usize section; usize frame; u32 stack_bytes; u32 ready; };
+struct NativeObjectAssembly { usize first_factory_frame; u32 stack_bytes; u32 ready; };
+struct NativeObjectBodyHost {
+    cfn<NativeObjectBody,address> entry;
+    cfn<NativeObjectBody,address> body;
+    cfn<void,address,usize,usize> factory;
+};
+extern "C" NativeObjectAssembly assemble_native_object(address context, usize functions, usize factories,
+    u32 application, NativeObjectBodyHost host) on cpu
+    requires nonzero(host.entry) requires nonzero(host.body) requires nonzero(host.factory);
+
 enum NativeObjectTargetKind:u32 { Done=0; External=1; Print=2; };
 struct NativeObjectTarget {
     address symbol;

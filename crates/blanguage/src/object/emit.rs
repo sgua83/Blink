@@ -1,5 +1,5 @@
 //! 应用编译产物：入口、标准输出、导入跳板和展开信息都在编译阶段生成。
-use super::{Import, Relocation, Result, Section, SectionData, Target, stack::{Frame, Call}};
+use super::{Definition, Import, Relocation, Result, Section, SectionData, Symbol, Target, stack::{Frame, Call}};
 use crate::native::{NativeCode, NativeSymbol, unwind_info, UnwindOperation};
 use crate::builtin_types::ScalarEncoding;
 use super::coff::facts::observations::Layout;
@@ -144,6 +144,21 @@ pub(crate) struct EmittedFunctions {
     pub(crate) positions: BTreeMap<String, (usize, u32)>,
     pub(crate) stack: Vec<Frame>,
     pub(crate) factory_entries: Vec<Relocation>,
+    pub(crate) stack_bytes: u32,
+    first_factory_frame: usize,
+}
+
+impl EmittedFunctions {
+    pub(crate) fn factory_symbols(&self) -> impl Iterator<Item = Symbol> + '_ {
+        let start = self.first_factory_frame;
+        self.stack[start..start + self.factory_entries.len()].iter().map(|frame| {
+            let (section, value) = self.positions[&frame.name];
+            Symbol {
+                definition: Definition { name: frame.name.clone(), section, value, function: true },
+                contract: Vec::new(),
+            }
+        })
+    }
 }
 
 pub(crate) fn application(
@@ -393,6 +408,106 @@ fn bind_object_targets(
     Ok(())
 }
 
+#[repr(C)]
+struct NativeObjectBody {
+    section: usize,
+    frame: usize,
+    stack_bytes: u32,
+    ready: u32,
+}
+
+#[repr(C)]
+struct NativeObjectAssembly {
+    first_factory_frame: usize,
+    stack_bytes: u32,
+    ready: u32,
+}
+
+#[repr(C)]
+struct NativeObjectBodyHost {
+    entry: unsafe extern "C" fn(*mut c_void) -> NativeObjectBody,
+    body: unsafe extern "C" fn(*mut c_void) -> NativeObjectBody,
+    factory: unsafe extern "C" fn(*mut c_void, usize, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.coff::assemble_native_object"]
+    fn assemble_native_object(context: *mut c_void, functions: usize, factories: usize,
+        application: u32, host: NativeObjectBodyHost) -> NativeObjectAssembly;
+}
+
+struct ObjectEmission {
+    application: Option<(String, NativeCode)>,
+    defined: std::vec::IntoIter<(String, NativeCode)>,
+    sections: Vec<Section>,
+    frames: Vec<Frame>,
+    images: Vec<(usize, Vec<crate::native::Relocation>)>,
+    symbols: BTreeMap<String, (usize, u32)>,
+    factory_entries: Vec<Relocation>,
+    main: Option<usize>,
+    error: Option<std::num::TryFromIntError>,
+}
+
+impl ObjectEmission {
+    fn emit_body(&mut self, name: String, code: NativeCode) -> NativeObjectBody {
+        let calls = native_calls(code.calls, &code.relocations);
+        let end = match u32::try_from(code.function_end) {
+            Ok(end) => end,
+            Err(error) => {
+                self.error = Some(error);
+                return NativeObjectBody { section: 0, frame: 0, stack_bytes: 0, ready: 0 };
+            }
+        };
+        let frame = self.frames.len();
+        let layout = code.tail_regions.map(|tails| Layout::Function {
+            tails, references: code.tail_references, sources: code.sources,
+        });
+        let section = function(&mut self.sections, &mut self.frames, name, code.stack_bytes,
+            calls, code.bytes, Some((end, code.unwind)), layout);
+        self.images.push((section, code.relocations));
+        NativeObjectBody { section, frame, stack_bytes: code.stack_bytes, ready: 1 }
+    }
+}
+
+unsafe extern "C" fn emit_application_entry(context: *mut c_void) -> NativeObjectBody {
+    let output = unsafe { &mut *context.cast::<ObjectEmission>() };
+    let (name, native) = output.application.take().unwrap();
+    let mut bytes = vec![0; 17];
+    let layout = unsafe { application_entry(bytes.as_mut_ptr()) };
+    bytes.truncate(layout.length as usize);
+    let calls = vec![
+        Call::Reference { relocation: 0, tail: false },
+        Call::Reference { relocation: 1, tail: false },
+    ];
+    let unwind = unwind_info(layout.prolog as u8, &[UnwindOperation::allocate(layout.prolog as u8, layout.frame)]);
+    let entry = function(&mut output.sections, &mut output.frames, "mainCRTStartup".into(), layout.frame,
+        calls, bytes, Some((layout.length, unwind)), Some(Layout::Startup));
+    let main = output.emit_body(format!("entry {name}"), native);
+    if main.ready != 0 {
+        output.sections[entry].relocations.extend([
+            Relocation { offset: layout.main_field as usize, kind: 4, target: Target::Section(main.section, 0) },
+            Relocation { offset: layout.exit_field as usize, kind: 4, target: Target::Import(kernel("ExitProcess")) },
+        ]);
+        output.main = Some(main.section);
+    }
+    main
+}
+
+unsafe extern "C" fn emit_defined_body(context: *mut c_void) -> NativeObjectBody {
+    let output = unsafe { &mut *context.cast::<ObjectEmission>() };
+    let (name, code) = output.defined.next().unwrap();
+    let body = output.emit_body(name.clone(), code);
+    if body.ready != 0 {
+        output.symbols.insert(name, (body.section, 0));
+    }
+    body
+}
+
+unsafe extern "C" fn emit_factory_entry(context: *mut c_void, offset: usize, section: usize) {
+    let output = unsafe { &mut *context.cast::<ObjectEmission>() };
+    output.factory_entries.push(Relocation { offset, kind: 1, target: Target::Section(section, 0) });
+}
+
 fn functions(
     native: Option<(String, NativeCode)>,
     defined: Vec<(String, NativeCode)>,
@@ -400,50 +515,28 @@ fn functions(
     imports: &BTreeMap<String, Vec<u8>>,
     prefix: &str,
 ) -> Result<EmittedFunctions> {
-    let mut sections = Vec::new();
-    let mut frames = Vec::new();
-    let mut images = Vec::new();
-    let mut symbols = BTreeMap::new();
-    let main = if let Some((name, native)) = native {
-        let mut bytes = vec![0; 17];
-        let layout = unsafe { application_entry(bytes.as_mut_ptr()) };
-        bytes.truncate(layout.length as usize);
-        let calls = vec![
-            Call::Reference { relocation: 0, tail: false },
-            Call::Reference { relocation: 1, tail: false },
-        ];
-        let unwind = unwind_info(layout.prolog as u8, &[UnwindOperation::allocate(layout.prolog as u8, layout.frame)]);
-        let entry = function(&mut sections, &mut frames, "mainCRTStartup".into(), layout.frame, calls, bytes,
-            Some((layout.length, unwind)), Some(Layout::Startup));
-        let calls = native_calls(native.calls, &native.relocations);
-        let main = function(&mut sections, &mut frames, format!("entry {name}"), native.stack_bytes, calls, native.bytes, Some((native.function_end.try_into()?, native.unwind)), native.tail_regions.map(|tails| Layout::Function { tails, references: native.tail_references, sources: native.sources }));
-        sections[entry].relocations.extend([
-            Relocation { offset: layout.main_field as usize, kind: 4, target: Target::Section(main, 0) },
-            Relocation { offset: layout.exit_field as usize, kind: 4, target: Target::Import(kernel("ExitProcess")) },
-        ]);
-        images.push((main, native.relocations));
-        Some(main)
-    } else {
-        None
+    let count = defined.len();
+    let application = u32::from(native.is_some());
+    let mut output = ObjectEmission {
+        application: native, defined: defined.into_iter(), sections: Vec::new(), frames: Vec::new(),
+        images: Vec::new(), symbols: BTreeMap::new(), factory_entries: Vec::with_capacity(factory_entry_count),
+        main: None, error: None,
     };
-    // Callers append factory entries in the same order used by the encoded indices.
-    let first_factory_entry = defined.len() - factory_entry_count;
-    let mut factory_entries = Vec::with_capacity(factory_entry_count);
-    for (index, (name, code)) in defined.into_iter().enumerate() {
-        let calls = native_calls(code.calls, &code.relocations);
-        let text = function(&mut sections, &mut frames, name.clone(), code.stack_bytes, calls, code.bytes, Some((code.function_end.try_into()?, code.unwind)), code.tail_regions.map(|tails| Layout::Function { tails, references: code.tail_references, sources: code.sources }));
-        if let Some(entry) = index.checked_sub(first_factory_entry) {
-            factory_entries.push(Relocation {
-                offset: entry * 8, kind: 1, target: Target::Section(text, 0),
-            });
-        }
-        symbols.insert(name, (text, 0));
-        images.push((text, code.relocations));
+    let assembly = unsafe { assemble_native_object(ptr::from_mut(&mut output).cast(), count, factory_entry_count,
+        application, NativeObjectBodyHost {
+            entry: emit_application_entry, body: emit_defined_body, factory: emit_factory_entry,
+        })
+    };
+    if assembly.ready == 0 {
+        return Err(output.error.unwrap().into());
     }
-    bind_object_targets(&mut sections, &mut frames, &images, &symbols, imports, prefix)?;
-    if let Some(main) = main {
-        symbols.entry("main".into()).or_insert((main, 0));
+    bind_object_targets(&mut output.sections, &mut output.frames, &output.images, &output.symbols, imports, prefix)?;
+    if let Some(main) = output.main {
+        output.symbols.entry("main".into()).or_insert((main, 0));
     }
-    let sections = sections.into_iter().map(Section::initialized).collect();
-    Ok(EmittedFunctions { sections, positions: symbols, stack: frames, factory_entries })
+    Ok(EmittedFunctions {
+        sections: output.sections.into_iter().map(Section::initialized).collect(),
+        positions: output.symbols, stack: output.frames, factory_entries: output.factory_entries,
+        stack_bytes: assembly.stack_bytes, first_factory_frame: assembly.first_factory_frame,
+    })
 }

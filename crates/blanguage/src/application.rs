@@ -47,31 +47,25 @@ impl Application {
             &self.name, Some(&mut body), &self.functions, &self.imports, self.resources.as_ref(),
         ).map_err(std::io::Error::other)?;
         let code = native::emit_application(&body).map_err(std::io::Error::other)?;
-        let mut stack_bytes = code.stack_bytes;
         let mut functions = crate::parallel::try_map(worker, ordinary, |_| (), |_, function| function.emit())
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         let (compiled_resources, resource_code) = compile_resources(&self.name, self.resources.as_ref(), &task_types, true, worker, libraries)?;
         let factory_entry_count = resource_code.len();
-        let resource_names: Vec<_> = resource_code.iter().map(|(name, _)| name.clone()).collect();
         functions.extend(resource_code);
         let imports = self.imports.clone();
-        for (_, function) in &functions {
-            stack_bytes = stack_bytes.max(function.stack_bytes);
-        }
         let emitted = object::application_code(
             code, functions, factory_entry_count, &imports, &resource_prefix(&self.name), &self.name,
         )?;
-        let positions = emitted.positions;
-        let symbols = std::iter::once("main".to_owned()).chain(resource_names).map(|name| object::Symbol {
-            definition: object::Definition {
-                section: positions[&name].0, value: positions[&name].1, name, function: true,
-            },
+        let (section, value) = emitted.positions["main"];
+        let main = object::Symbol {
+            definition: object::Definition { section, value, name: "main".into(), function: true },
             contract: Vec::new(),
-        }).collect();
+        };
+        let symbols = std::iter::once(main).chain(emitted.factory_symbols()).collect();
         let (archive, factory) = compiled_resources.unzip();
         let mut object = Object {
             name: self.name.clone(),
-            kind: Kind::Application { stack_bytes },
+            kind: Kind::Application { stack_bytes: emitted.stack_bytes },
             sections: emitted.sections,
             stack: emitted.stack,
             symbols,

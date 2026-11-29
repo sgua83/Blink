@@ -93,33 +93,22 @@ impl Module {
         let (compiled_resources, resource_code) =
             crate::application::compile_resources(&self.name, self.resources.as_ref(), &task_types, false, worker, None)?;
         let factory_entry_count = resource_code.len();
-        let resource_names: Vec<_> = resource_code.iter().map(|(name, _)| name.clone()).collect();
         code.extend(resource_code);
         let imports = self.imports.clone();
-        let stack_bytes = code
-            .iter()
-            .map(|(_, code)| code.stack_bytes)
-            .max()
-            .unwrap_or(0);
         let emitted = object::module_code(
             code, factory_entry_count, &imports, &crate::application::resource_prefix(&self.name),
         )?;
-        let positions = emitted.positions;
         let symbols = self
             .exports
             .iter()
-            .map(|(name, contract)| Symbol {
-                definition: Definition {
-                    name: name.clone(), section: positions[name].0, value: positions[name].1, function: true,
-                },
-                contract: contract.clone(),
+            .map(|(name, contract)| {
+                let (section, value) = emitted.positions[name];
+                Symbol {
+                    definition: Definition { name: name.clone(), section, value, function: true },
+                    contract: contract.clone(),
+                }
             })
-            .chain(resource_names.into_iter().map(|name| Symbol {
-                definition: Definition {
-                    section: positions[&name].0, value: positions[&name].1, name, function: true,
-                },
-                contract: Vec::new(),
-            }))
+            .chain(emitted.factory_symbols())
             .collect();
         let (archive, factory) = compiled_resources.unzip();
         let mut object = Object {
@@ -127,7 +116,7 @@ impl Module {
             kind: Kind::Module {
                 interface: self.header.clone(),
                 requirements: self.requirements.clone(),
-                stack_bytes,
+                stack_bytes: emitted.stack_bytes,
             },
             sections: emitted.sections,
             stack: emitted.stack,

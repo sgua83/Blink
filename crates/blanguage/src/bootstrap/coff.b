@@ -408,6 +408,30 @@ extern "C" void host_headers(address output, u64 sections, u64 symbols, u64 cach
     }
 }
 
+extern "C" NativeObjectAssembly assemble_native_object(address context, usize functions, usize factories,
+    u32 application, NativeObjectBodyHost host) on cpu
+    requires nonzero(host.entry) requires nonzero(host.body) requires nonzero(host.factory) {
+    NativeObjectAssembly assembly=NativeObjectAssembly(0u64,0,1);
+    if(application!=0) {
+        NativeObjectBody entry=host.entry(context);
+        if(entry.ready==0) { return NativeObjectAssembly(0u64,0,0); }
+        assembly.stack_bytes=entry.stack_bytes;
+    }
+    usize first_factory=functions-factories;
+    usize index=0u64;
+    while(index<functions) {
+        NativeObjectBody body=host.body(context);
+        if(body.ready==0) { return NativeObjectAssembly(0u64,0,0); }
+        assembly.stack_bytes=max(assembly.stack_bytes,body.stack_bytes);
+        if(index>=first_factory) {
+            if(index==first_factory) { assembly.first_factory_frame=body.frame; }
+            host.factory(context,(index-first_factory)*size_of<u64>(),body.section);
+        }
+        index+=1u64;
+    }
+    return assembly;
+}
+
 extern "C" void resolve_native_object_targets(address context, NativeObjectTargetHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.external) requires nonzero(host.print) {
     NativeObjectTarget target = host.next(context);
