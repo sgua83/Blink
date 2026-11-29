@@ -8,6 +8,7 @@ import blink.windows.process;
 import blink.windows.process_extended;
 import blink.windows.thread;
 import bootstrap.metadata;
+import bootstrap.names;
 
 const handle INVALID_SEARCH = unsafe_handle(0xffffffffffffffffu64);
 const u32 ERROR_FILE_NOT_FOUND = 2;
@@ -29,26 +30,89 @@ extern "C" i32 MultiByteToWideChar(u32 page, u32 flags, address input, i32 bytes
 extern "C" i32 WideCharToMultiByte(u32 page, u32 flags, address input, i32 units,
     address output, i32 capacity, address default_character, address used_default) on cpu from "KERNEL32.dll";
 
-struct CompilerSlots { SRWLock lock; ConditionVariable ready; usize count; };
+struct CompilerSlots { SRWLock lock; ConditionVariable ready; usize count; address processors; };
 const usize NO_COMPILER_SLOT = 0xffffffffffffffffu64;
 
 address compiler_slot_at(address pool,usize index) on cpu {
     return unsafe_address(address_bits(pool)+size_of<CompilerSlots>()+index*size_of<usize>());
 }
 
-extern "C" address create_compiler_slots(usize workers) on cpu {
-    if(workers>(NO_COMPILER_SLOT-size_of<CompilerSlots>())/size_of<usize>()){return address();}
-    address pool=HeapAlloc(GetProcessHeap(),0,size_of<CompilerSlots>()+workers*size_of<usize>());
+address reserve_compiler_slots(usize workers,usize stride) on cpu requires nonzero(stride) {
+    if(workers>(NO_COMPILER_SLOT-size_of<CompilerSlots>())/stride){return address();}
+    address pool=HeapAlloc(GetProcessHeap(),0,size_of<CompilerSlots>()+workers*stride);
     if(pool==address()){return pool;}
     InitializeSRWLock(unsafe_position<CompilerSlots>(pool).lock);
     InitializeConditionVariable(unsafe_position<CompilerSlots>(pool).ready);
     unsafe_position<CompilerSlots>(pool).count=workers;
+    unsafe_position<CompilerSlots>(pool).processors=address();
     usize count=workers;
     while(count!=0u64){
         count-=1u64;
         unsafe_position<usize>(compiler_slot_at(pool,count))=workers-1u64-count;
     }
     return pool;
+}
+
+extern "C" address create_compiler_slots(usize workers) on cpu {
+    return reserve_compiler_slots(workers,size_of<usize>());
+}
+
+CompilerProcessor requested_processor(address processors,usize index) on cpu {
+    return unsafe_position<CompilerProcessor>(unsafe_address(address_bits(processors)+index*size_of<CompilerProcessor>()));
+}
+
+address processor_at(address processors,usize slot) on cpu {
+    return unsafe_address(address_bits(processors)+slot*size_of<AssignedProcessor>());
+}
+
+address processor_key_at(address processors,usize slot) on cpu {
+    return unsafe_address(address_bits(processors)+slot*size_of<u32>());
+}
+
+extern "C" bool processor_key_before(address left,address right,address context) on cpu {
+    return unsafe_position<u32>(left)<unsafe_position<u32>(right);
+}
+
+ProcessorSelectionError assign_compiler_processors(address output,address input,usize workers) on cpu {
+    // Use the unpublished destination for sort keys. The assigned rows keep request order.
+    usize index=0u64;
+    while(index<workers){
+        CompilerProcessor processor=requested_processor(input,index);
+        unsafe_position<u32>(processor_key_at(output,index))=(u32(processor.group)<<8)|u32(processor.number);
+        index+=1u64;
+    }
+    sort_rows<u32>(output,workers,address(),c_function(processor_key_before));
+    index=1u64;
+    while(index<workers){
+        if(unsafe_position<u32>(processor_key_at(output,index-1u64))==
+            unsafe_position<u32>(processor_key_at(output,index))){
+            return ProcessorSelectionError::Duplicate;
+        }
+        index+=1u64;
+    }
+    index=0u64;
+    while(index<workers){
+        CompilerProcessor processor=requested_processor(input,index);
+        if(processor.number>=u8(64)){return ProcessorSelectionError::OutsideMask;}
+        unsafe_position<AssignedProcessor>(processor_at(output,index))=
+            AssignedProcessor(1u64<<u64(processor.number),processor.group);
+        index+=1u64;
+    }
+    return ProcessorSelectionError::None;
+}
+
+extern "C" CompilerSlotSelection create_bound_compiler_slots(usize workers,address processors) on cpu {
+    if(workers==0u64){return CompilerSlotSelection(address(),ProcessorSelectionError::Empty);}
+    address pool=reserve_compiler_slots(workers,size_of<usize>()+size_of<AssignedProcessor>());
+    if(pool==address()){return CompilerSlotSelection(pool,ProcessorSelectionError::None);}
+    address selected=compiler_slot_at(pool,workers);
+    ProcessorSelectionError error=assign_compiler_processors(selected,processors,workers);
+    if(error!=ProcessorSelectionError::None){
+        drop_compiler_slots(pool);
+        return CompilerSlotSelection(address(),error);
+    }
+    unsafe_position<CompilerSlots>(pool).processors=selected;
+    return CompilerSlotSelection(pool,error);
 }
 
 extern "C" CompilerSlot take_compiler_slot(address pool,u32 wait) on cpu {
@@ -85,6 +149,12 @@ extern "C" void release_compiler_slot(address pool,usize slot) on cpu {
 
 extern "C" void drop_compiler_slots(address pool) on cpu {
     HeapFree(GetProcessHeap(),0,pool);
+}
+
+extern "C" AssignedProcessor compiler_slot_processor(address pool,usize slot) on cpu {
+    address processors=unsafe_position<CompilerSlots>(pool).processors;
+    if(processors==address()){return AssignedProcessor(0u64,u16(0));}
+    return unsafe_position<AssignedProcessor>(processor_at(processors,slot));
 }
 
 extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu {

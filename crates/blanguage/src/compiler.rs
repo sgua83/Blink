@@ -14,6 +14,7 @@ mod process;
 
 /// Windows处理器组中的一个逻辑处理器；不是跨机器地址。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C)]
 pub struct Processor {
     pub group: u16,
     pub number: u8,
@@ -100,7 +101,6 @@ pub struct Compiler {
 }
 struct Resources {
     workers: usize,
-    processors: Option<Vec<Processor>>,
     local: LocalPermits,
     #[cfg(feature = "compiler")]
     bootstrap_jobserver: Option<jobserver::Client>,
@@ -111,15 +111,30 @@ struct Resources {
 #[repr(C)]
 struct CompilerSlot { index: usize, status: u32 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct AssignedProcessor { mask: usize, group: u16 }
+
+#[allow(dead_code)] // Produced by bootstrap.host_sdk.
+#[repr(u32)]
+enum ProcessorSelectionError { None, Empty, Duplicate, OutsideMask }
+
+#[repr(C)]
+struct CompilerSlotSelection { pool: *mut c_void, error: ProcessorSelectionError }
+
 unsafe extern "C" {
     #[link_name = "bootstrap.host_sdk::create_compiler_slots"]
     fn create_compiler_slots(workers: usize) -> *mut c_void;
+    #[link_name = "bootstrap.host_sdk::create_bound_compiler_slots"]
+    fn create_bound_compiler_slots(workers: usize, processors: *const Processor) -> CompilerSlotSelection;
     #[link_name = "bootstrap.host_sdk::take_compiler_slot"]
     fn take_compiler_slot(pool: NonNull<c_void>, wait: u32) -> CompilerSlot;
     #[link_name = "bootstrap.host_sdk::release_compiler_slot"]
     fn release_compiler_slot(pool: NonNull<c_void>, slot: usize);
     #[link_name = "bootstrap.host_sdk::drop_compiler_slots"]
     fn drop_compiler_slots(pool: NonNull<c_void>);
+    #[link_name = "bootstrap.host_sdk::compiler_slot_processor"]
+    fn compiler_slot_processor(pool: NonNull<c_void>, slot: usize) -> AssignedProcessor;
     #[cfg(windows)]
     #[link_name = "bootstrap.host_sdk::bind_compiler_thread"]
     fn bind_compiler_thread(group: u16, mask: usize) -> u32;
@@ -133,11 +148,30 @@ unsafe impl Sync for LocalPermits {}
 
 impl LocalPermits {
     fn new(workers: usize) -> Self {
-        let pool = unsafe { create_compiler_slots(workers) };
+        Self::own(unsafe { create_compiler_slots(workers) }, workers)
+    }
+
+    fn own(pool: *mut c_void, workers: usize) -> Self {
         Self(NonNull::new(pool).unwrap_or_else(|| {
             let layout = Layout::array::<usize>(workers).expect("capacity overflow");
             handle_alloc_error(layout)
         }))
+    }
+
+    fn on_processors(processors: &[Processor]) -> io::Result<Self> {
+        let selected = unsafe { create_bound_compiler_slots(processors.len(), processors.as_ptr()) };
+        let message = match selected.error {
+            ProcessorSelectionError::None => return Ok(Self::own(selected.pool, processors.len())),
+            ProcessorSelectionError::Empty => "编译CPU集合不能为空",
+            ProcessorSelectionError::Duplicate => "编译CPU集合包含重复处理器",
+            ProcessorSelectionError::OutsideMask => "处理器编号超出Windows组掩码宽度",
+        };
+        Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+    }
+
+    fn processor(&self, slot: usize) -> Option<AssignedProcessor> {
+        let processor = unsafe { compiler_slot_processor(self.0, slot) };
+        (processor.mask != 0).then_some(processor)
     }
 
     fn try_take(&self) -> Option<usize> {
@@ -195,26 +229,16 @@ impl Compiler {
         Ok(Self::with_workers(thread::available_parallelism()?))
     }
     pub fn with_workers(workers: NonZeroUsize) -> Self {
-        Self::resources(workers.get(), None)
+        Self::resources(workers.get(), LocalPermits::new(workers.get()))
     }
     /// 每个活动工作绑定到所选处理器之一；OS拒绝真实绑定时直接报错。
     pub fn on_processors(processors: Vec<Processor>) -> io::Result<Self> {
-        if processors.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "编译CPU集合不能为空"));
-        }
-        let unique: std::collections::BTreeSet<_> = processors.iter().copied().collect();
-        if unique.len() != processors.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "编译CPU集合包含重复处理器"));
-        }
-        for processor in &processors {
-            processor.mask()?;
-        }
-        Ok(Self::resources(processors.len(), Some(processors)))
+        let local = LocalPermits::on_processors(&processors)?;
+        Ok(Self::resources(processors.len(), local))
     }
-    fn resources(workers: usize, processors: Option<Vec<Processor>>) -> Self {
+    fn resources(workers: usize, local: LocalPermits) -> Self {
         Self { max_parameter_bytes: 128, resources: Arc::new(Resources {
-            workers, processors,
-            local: LocalPermits::new(workers),
+            workers, local,
             #[cfg(feature = "compiler")]
             bootstrap_jobserver: None,
             #[cfg(all(feature = "installed", feature = "compiler"))]
@@ -273,14 +297,15 @@ impl Compiler {
     pub(crate) fn execute<T: Send, E: Send>(
         &self, compile: impl FnOnce(&Worker) -> Result<T, E> + Send,
     ) -> Result<T, Error<E>> {
-        let worker = self.worker(self.resources.local.take().map_err(Error::Resource)?);
-        if self.resources.processors.is_none() {
+        let slot = self.resources.local.take().map_err(Error::Resource)?;
+        let worker = self.worker(slot);
+        let Some(processor) = self.resources.local.processor(slot) else {
             return compile(&worker).map_err(Error::Work);
-        }
+        };
         thread::scope(|scope| {
             let current = &worker;
             let handle = thread::Builder::new().spawn_scoped(scope, move || {
-                current.bind().map_err(Error::Resource)?;
+                bind(processor).map_err(Error::Resource)?;
                 compile(current).map_err(Error::Work)
             }).map_err(Error::Resource)?;
             handle.join().unwrap_or_else(|error| std::panic::resume_unwind(error))
@@ -305,14 +330,14 @@ pub(crate) fn diagnostic(path: &std::path::Path, error: io::Error) -> crate::ast
 }
 impl Worker {
     pub(crate) fn compiler(&self) -> &Compiler { &self.permit.compiler }
-    fn processor(&self) -> Option<Processor> {
+    fn processor(&self) -> Option<AssignedProcessor> {
         let lease = self.permit.lease.lock().unwrap();
         let slot = match lease.as_ref()? {
             CpuLease::Local(slot) => *slot,
             #[cfg(feature = "compiler")]
             CpuLease::Shared { .. } => return None,
         };
-        self.compiler().resources.processors.as_ref().map(|processors| processors[slot])
+        self.compiler().resources.local.processor(slot)
     }
     pub(crate) fn bind(&self) -> io::Result<()> {
         if let Some(processor) = self.processor() {
@@ -337,19 +362,13 @@ impl Worker {
         Ok(result)
     }
 }
-impl Processor {
-    fn mask(self) -> io::Result<usize> {
-        1usize.checked_shl(self.number.into()).ok_or_else(||
-            io::Error::new(io::ErrorKind::InvalidInput, "处理器编号超出Windows组掩码宽度"))
-    }
-}
 #[cfg(windows)]
-fn bind(processor: Processor) -> io::Result<()> {
-    let status = unsafe { bind_compiler_thread(processor.group, processor.mask()?) };
+fn bind(processor: AssignedProcessor) -> io::Result<()> {
+    let status = unsafe { bind_compiler_thread(processor.group, processor.mask) };
     if status == 0 { Ok(()) }
     else { Err(io::Error::from_raw_os_error(status as i32)) }
 }
 #[cfg(not(windows))]
-fn bind(_: Processor) -> io::Result<()> {
+fn bind(_: AssignedProcessor) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "显式编译CPU选择仅实现Windows处理器组"))
 }
