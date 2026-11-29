@@ -30,10 +30,6 @@ extern "C" void project_call_graph(Span roots,address context,u32 shared,CallPro
     requires nonzero(host.supplement) requires nonzero(host.emit);
 
 
-struct Gate { usize left; usize right; u32 kind; usize parent_start; usize parent_count; };
-struct Graph { address nodes; usize stride; address values; address parents; };
-extern "C" void connect_parents(Graph graph,usize count,address storage,cfn<address,address,usize> allocate) on cpu
- requires nonzero(allocate);
 struct Assignment { u32 present; usize node; u32 truth; };
 struct Checkpoint { usize nodes; usize facts; usize negative; usize choice; };
 struct Alternative { u32 kind; usize node; u32 truth; Checkpoint checkpoint; };
@@ -46,10 +42,10 @@ struct Host {
  cfn<Span,address> ensures memory(read) trail;
  cfn<usize,address> ensures memory(read) additions;
  cfn<void,address> undo_addition;
- cfn<void,address,usize> add_leaf;
+ cfn<void,address,address> add_leaf;
  cfn<u32,address> contradictory;
  cfn<u32,address> add_next;
- cfn<void,address,usize> begin_facts;
+ cfn<void,address,address> begin_facts;
  cfn<address,address> next_fact;
  cfn<void,address,FactView> set_next_fact;
  FactHost facts;
@@ -58,7 +54,7 @@ struct Host {
  cfn<void,address,address,Checkpoint> push_fact;
  cfn<Alternative,address> pop_alternative;
 };
-extern "C" u32 overlap(usize first,usize second,u32 right_truth,address context,Graph graph,Host host) on cpu
+extern "C" u32 overlap(usize first,usize second,u32 right_truth,address context,ConditionNodes nodes,Host host) on cpu
  requires nonzero(host.pending_push) requires nonzero(host.pending_pop) requires nonzero(host.pending_clear)
  requires nonzero(host.trail_push) requires nonzero(host.trail_pop) requires nonzero(host.trail)
  requires nonzero(host.additions) requires nonzero(host.undo_addition) requires nonzero(host.add_leaf)
@@ -66,31 +62,9 @@ extern "C" u32 overlap(usize first,usize second,u32 right_truth,address context,
  requires nonzero(host.next_fact) requires nonzero(host.set_next_fact)
  requires nonzero(host.facts.compare) requires nonzero(host.remaining)
  requires nonzero(host.push_clause) requires nonzero(host.push_fact) requires nonzero(host.pop_alternative);
-// The preparation frame borrows the original facts and owns only query-local containers.
-struct QueryNode { usize left; usize right; u32 kind; };
-struct EquivalenceHost {
- cfn<QueryNode,address,usize> ensures memory(read) node;
- cfn<void,address,usize,usize,QueryNode> write;
- cfn<usize,address,QueryNode> append;
- cfn<usize,address,QueryNode> ensures memory(read) gate_get;
- cfn<void,address,QueryNode,usize> gate_put;
- cfn<usize,address> ensures memory(read) size;
- cfn<Span,address,usize> indices;
- cfn<void,address,usize> lists;
- cfn<Span,address,usize> ensures memory(read) list;
- cfn<void,address,usize,usize> list_push;
- cfn<void,address,usize> list_clear;
- cfn<void,address,usize> list_sort;
- cfn<void,address> seen_clear;
- cfn<u32,address,usize> visit;
- cfn<void,address,usize> push;
- cfn<usize,address> pop;
- cfn<void,address,usize> atoms_clear;
- cfn<void,address,usize,usize> atom_insert;
- cfn<u32,address,usize,usize> ensures memory(read) atoms_subset;
- cfn<Graph,address,address,usize> build;
-};
-extern "C" u32 equivalent(usize first,usize second,address plan,address context,usize count,EquivalenceHost preparation,Host host,cfn<void,address> reset) on cpu
+// The query uses the numbered topology and borrows facts from its original roots.
+extern "C" u32 equivalent(usize first,usize second,address nodes,address context,
+    Host host,cfn<void,address> reset) on cpu
  requires nonzero(host.pending_push) requires nonzero(host.pending_pop) requires nonzero(host.pending_clear)
  requires nonzero(host.trail_push) requires nonzero(host.trail_pop) requires nonzero(host.trail)
  requires nonzero(host.additions) requires nonzero(host.undo_addition) requires nonzero(host.add_leaf)
@@ -98,14 +72,7 @@ extern "C" u32 equivalent(usize first,usize second,address plan,address context,
  requires nonzero(host.next_fact) requires nonzero(host.set_next_fact)
  requires nonzero(host.facts.compare) requires nonzero(host.remaining)
  requires nonzero(host.push_clause) requires nonzero(host.push_fact) requires nonzero(host.pop_alternative)
- requires nonzero(reset)
- requires nonzero(preparation.node) requires nonzero(preparation.write) requires nonzero(preparation.indices)
- requires nonzero(preparation.list_clear) requires nonzero(preparation.seen_clear) requires nonzero(preparation.visit)
- requires nonzero(preparation.push) requires nonzero(preparation.pop) requires nonzero(preparation.list_push)
- requires nonzero(preparation.list_sort) requires nonzero(preparation.list) requires nonzero(preparation.lists)
- requires nonzero(preparation.atoms_clear) requires nonzero(preparation.atom_insert) requires nonzero(preparation.atoms_subset)
- requires nonzero(preparation.append) requires nonzero(preparation.gate_get) requires nonzero(preparation.gate_put)
- requires nonzero(preparation.size) requires nonzero(preparation.build);
+ requires nonzero(reset);
 
 // The borrow of the original topology covers every borrowed leaf value.
 enum RequiredState:u32 { Pending=0; Impossible=1; Ready=2; };

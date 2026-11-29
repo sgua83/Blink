@@ -4,6 +4,7 @@ import codec.builtin_type;
 import bootstrap.proof_facts;
 import bootstrap.numeric_bounds;
 import bootstrap.common_facts;
+import bootstrap.names;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
@@ -114,53 +115,80 @@ extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu {
 usize word_at(Span span,usize index) on cpu {
  return unsafe_position<usize>(unsafe_address(address_bits(span.data)+u64(index)*8u64));
 }
-address gate_address(Graph graph,usize index) on compute {
- return unsafe_address(address_bits(graph.nodes)+u64(index)*u64(graph.stride));
+struct Graph { ConditionNodes nodes; address offsets; address parents; address values; };
+
+address parent_address(address rows,usize index) on cpu {
+ return stack_slot(rows,index,size_of<usize>());
 }
-Gate node_at(Graph graph,usize index) on compute {
- return unsafe_position<Gate>(gate_address(graph,index));
+
+address query_storage(u64 bytes) on cpu {
+ address storage=HeapAlloc(GetProcessHeap(),8,bytes);
+ if(storage==address()){abort();}
+ return storage;
 }
-address parent_address(address parents,usize index) on cpu {
- return unsafe_address(address_bits(parents)+u64(index)*size_of<usize>());
+
+void write_parent(Graph graph,usize child,usize parent) on cpu {
+ address offset=parent_address(graph.offsets,child);
+ usize index=unsafe_position<usize>(offset)-1u64;
+ unsafe_position<usize>(offset)=index;
+ unsafe_position<usize>(parent_address(graph.parents,index))=parent;
 }
-void write_parent(Graph graph,address parents,usize child,usize parent) on cpu {
- address gate=gate_address(graph,child);
- usize index=unsafe_position<Gate>(gate).parent_start-1u64;
- unsafe_position<Gate>(gate).parent_start=index;
- unsafe_position<usize>(parent_address(parents,index))=parent;
-}
-extern "C" void connect_parents(Graph graph,usize count,address storage,cfn<address,address,usize> allocate) on cpu
- requires nonzero(allocate) {
+
+Graph connect_parents(ConditionNodes nodes) on cpu {
+ usize slots=nodes.count+1u64;
+ u64 offsets_bytes=slots*size_of<usize>();
+ address offsets=query_storage(offsets_bytes+nodes.count);
  usize index=0u64;
- while(index<count){
-  Gate gate=node_at(graph,index);
-  if(gate.kind>=2){
-   address left=gate_address(graph,gate.left);
-   address right=gate_address(graph,gate.right);
-   unsafe_position<Gate>(left).parent_count+=1u64;
-   unsafe_position<Gate>(right).parent_count+=1u64;
+ while(index<nodes.count){
+  NodeFields node=condition_fields(nodes,index);
+  if(u32(node.kind)>=2){
+   unsafe_position<usize>(parent_address(offsets,node.first))+=1u64;
+   unsafe_position<usize>(parent_address(offsets,node.second))+=1u64;
   }
   index+=1u64;
  }
  usize end=0u64;
  index=0u64;
- while(index<count){
-  address gate=gate_address(graph,index);
-  end+=unsafe_position<Gate>(gate).parent_count;
-  unsafe_position<Gate>(gate).parent_start=end;
+ while(index<nodes.count){
+  address offset=parent_address(offsets,index);
+  end+=unsafe_position<usize>(offset);
+  unsafe_position<usize>(offset)=end;
   index+=1u64;
  }
- address parents=allocate(storage,end);
- // Fill each segment backwards so propagation sees the original parent order.
- while(index>0u64){
+ unsafe_position<usize>(parent_address(offsets,nodes.count))=end;
+ address parents=end==0u64 ? address() : query_storage(end*size_of<usize>());
+ address values=stack_slot(offsets,offsets_bytes,1u64);
+ Graph graph=Graph(nodes,offsets,parents,values);
+ // Fill backwards so each segment preserves the original parent order.
+ while(index!=0u64){
   index-=1u64;
-  Gate gate=node_at(graph,index);
-  if(gate.kind>=2){
-   write_parent(graph,parents,gate.right,index);
-   write_parent(graph,parents,gate.left,index);
+  NodeFields node=condition_fields(nodes,index);
+  if(u32(node.kind)>=2){
+   write_parent(graph,node.second,index);
+   write_parent(graph,node.first,index);
   }
  }
+ return graph;
 }
+
+void drop_query_graph(Graph graph) on cpu {
+ if(graph.parents!=address()){HeapFree(GetProcessHeap(),0,graph.parents);}
+ HeapFree(GetProcessHeap(),0,graph.offsets);
+}
+
+void seed_query(address context,ConditionNodes nodes,cfn<void,address,usize,u32> push) on cpu
+ requires nonzero(push) {
+ usize id=0u64;
+ while(id<nodes.count){
+  NodeFields node=condition_fields(nodes,id);
+  if(node.kind==NodeKind::Impossible){push(context,id,0);}
+  else if(node.kind==NodeKind::Facts&&unsafe_position<OrderedTree>(node.facts).count==0u64){
+   push(context,id,1);
+  }
+  id+=1u64;
+ }
+}
+
 u32 value_at(address values,usize index) on compute {
  return u32(unsafe_position<u8>(unsafe_address(address_bits(values)+u64(index))));
 }
@@ -179,13 +207,15 @@ u32 propagate(address context,Graph graph,Host host) on cpu
   u32 old=value_at(values,id);
   if(old!=0){if(old!=truth){return 0;}continue;}
   set_value(values,id,truth);host.trail_push(context,id);
-  Gate node=node_at(graph,id);
-  usize own=node.kind>=2 ? 1u64 : 0u64;
+  NodeFields node=condition_fields(graph.nodes,id);
+  usize start=unsafe_position<usize>(parent_address(graph.offsets,id));
+  usize limit=unsafe_position<usize>(parent_address(graph.offsets,id+1u64));
+  usize own=u32(node.kind)>=2 ? 1u64 : 0u64;
   usize at=0u64;
-  while(at<own+node.parent_count){
-   usize parent=at<own ? id : unsafe_position<usize>(parent_address(graph.parents,node.parent_start+at-own));
-   Gate gate=node_at(graph,parent);u32 either=gate.kind==3 ? 2 : 1;
-   u32 left=value_at(values,gate.left);u32 right=value_at(values,gate.right);
+  while(at<own+limit-start){
+   usize parent=at<own ? id : unsafe_position<usize>(parent_address(graph.parents,start+at-own));
+   NodeFields gate=condition_fields(graph.nodes,parent);u32 either=gate.kind==NodeKind::Either ? 2 : 1;
+   u32 left=value_at(values,gate.first);u32 right=value_at(values,gate.second);
    u32 result=0;
    if(left==either||right==either){result=either;}
    else if(left!=0&&right!=0){result=3-either;}
@@ -193,8 +223,8 @@ u32 propagate(address context,Graph graph,Host host) on cpu
    if(required!=0&&result!=0){if(required!=result){return 0;}}
    else if(required==0&&result!=0){host.pending_push(context,parent,result-1);}
    else if(required!=0){
-    if(left==0&&(required!=either||right!=0)){host.pending_push(context,gate.left,required-1);}
-    if(right==0&&(required!=either||left!=0)){host.pending_push(context,gate.right,required-1);}
+    if(left==0&&(required!=either||right!=0)){host.pending_push(context,gate.first,required-1);}
+    if(right==0&&(required!=either||left!=0)){host.pending_push(context,gate.second,required-1);}
    }
    at+=1u64;
   }
@@ -210,6 +240,7 @@ u32 query_search(usize first,usize second,u32 right_truth,address context,Graph 
  requires nonzero(host.facts.compare) requires nonzero(host.remaining)
  requires nonzero(host.push_clause) requires nonzero(host.push_fact) requires nonzero(host.pop_alternative) {
  address values=graph.values;usize at=0u64;
+ seed_query(context,graph.nodes,host.pending_push);
  host.pending_push(context,first,1);host.pending_push(context,second,right_truth);
  usize consumed=0u64;usize negative=0u64;usize choice=0u64;
  while(true){
@@ -217,8 +248,8 @@ u32 query_search(usize first,usize second,u32 right_truth,address context,Graph 
    usize before=host.additions(context);Span trail=host.trail(context);
    at=consumed;
    while(at<trail.count){
-    usize id=word_at(trail,at);Gate node=node_at(graph,id);
-    if(value_at(values,id)==2&&node.kind==1){host.add_leaf(context,id);}
+    usize id=word_at(trail,at);NodeFields node=condition_fields(graph.nodes,id);
+    if(value_at(values,id)==2&&node.kind==NodeKind::Facts){host.add_leaf(context,node.facts);}
     at+=1u64;
    }
    u32 remaining=host.add_next(context);consumed=trail.count;
@@ -229,9 +260,9 @@ u32 query_search(usize first,usize second,u32 right_truth,address context,Graph 
     if(found==0){
      while(negative<trail.count){
       usize id=word_at(trail,negative);negative+=1u64;
-      Gate node=node_at(graph,id);
-      if(node.kind==1&&value_at(values,id)==1){
-       host.begin_facts(context,id);found=1;break;
+      NodeFields node=condition_fields(graph.nodes,id);
+      if(node.kind==NodeKind::Facts&&value_at(values,id)==1){
+       host.begin_facts(context,node.facts);found=1;break;
       }
      }
     }
@@ -253,12 +284,12 @@ u32 query_search(usize first,usize second,u32 right_truth,address context,Graph 
      // Assignments already scanned remain fixed until a rollback.
      at=choice;
      while(at<trail.count){
-      usize id=word_at(trail,at);Gate node=node_at(graph,id);u32 either=node.kind==3 ? 1 : 0;
-      if(node.kind>=2&&value_at(values,id)==either+1
-         &&value_at(values,node.left)==0&&value_at(values,node.right)==0){
+      usize id=word_at(trail,at);NodeFields node=condition_fields(graph.nodes,id);u32 either=node.kind==NodeKind::Either ? 1 : 0;
+      if(u32(node.kind)>=2&&value_at(values,id)==either+1
+         &&value_at(values,node.first)==0&&value_at(values,node.second)==0){
        Checkpoint checkpoint=Checkpoint(trail.count,host.additions(context),negative,at);
-       host.push_clause(context,node.left,1-either,checkpoint);
-       host.pending_push(context,node.left,either);chosen=1;break;
+       host.push_clause(context,node.first,1-either,checkpoint);
+       host.pending_push(context,node.first,either);chosen=1;break;
       }
       at+=1u64;
      }
@@ -282,7 +313,7 @@ u32 query_search(usize first,usize second,u32 right_truth,address context,Graph 
  }
 }
 
-extern "C" u32 overlap(usize first,usize second,u32 right_truth,address context,Graph graph,Host host) on cpu
+extern "C" u32 overlap(usize first,usize second,u32 right_truth,address context,ConditionNodes nodes,Host host) on cpu
  requires nonzero(host.pending_push) requires nonzero(host.pending_pop) requires nonzero(host.pending_clear)
  requires nonzero(host.trail_push) requires nonzero(host.trail_pop) requires nonzero(host.trail)
  requires nonzero(host.additions) requires nonzero(host.undo_addition) requires nonzero(host.add_leaf)
@@ -290,7 +321,10 @@ extern "C" u32 overlap(usize first,usize second,u32 right_truth,address context,
  requires nonzero(host.next_fact) requires nonzero(host.set_next_fact)
  requires nonzero(host.facts.compare) requires nonzero(host.remaining)
  requires nonzero(host.push_clause) requires nonzero(host.push_fact) requires nonzero(host.pop_alternative) {
- return query_search(first,second,right_truth,context,graph,host);
+ Graph graph=connect_parents(nodes);
+ u32 found=query_search(first,second,right_truth,context,graph,host);
+ drop_query_graph(graph);
+ return found;
 }
 
 const usize NO_QUERY_NODE=0xffffffffffffffffu64;
@@ -302,35 +336,169 @@ const usize COMMON=4u64;
 const usize SUFFIX=5u64;
 const usize PATHS=6u64;
 
+struct QueryAtom { address fact; usize node; };
+struct QueryAtomRow { OrderedNode link; QueryAtom atom; };
+struct QueryGate { NodeKind kind; usize first; usize second; usize node; };
+struct QueryGateRow { OrderedNode link; QueryGate gate; };
+struct QueryPlan {
+    address graph;
+    TraversalStack indices;
+    TraversalStack lists;
+    TraversalStack pending;
+    TraversalStack seen;
+    array<OrderedTree,2> atoms;
+    OrderedTree gates;
+};
+
 void set_word(Span span,usize index,usize value) on cpu {
- unsafe_position<usize>(unsafe_address(address_bits(span.data)+u64(index)*8u64))=value;
+    unsafe_position<usize>(stack_slot(span.data,index,size_of<usize>()))=value;
 }
 
-void query_terms(address plan,EquivalenceHost host,usize root,u32 kind,usize list) on cpu
- requires nonzero(host.node) requires nonzero(host.list_clear) requires nonzero(host.seen_clear)
- requires nonzero(host.visit) requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.list_push) requires nonzero(host.list_sort) {
- host.list_clear(plan,list);host.seen_clear(plan);host.push(plan,root);
- while(true){
-  usize id=host.pop(plan);
-  if(id==NO_QUERY_NODE){break;}
-  if(host.visit(plan,id)==0){continue;}
-  QueryNode node=host.node(plan,id);
-  if(node.kind==kind){
-   host.push(plan,node.left);host.push(plan,node.right);
-  }else{
-   host.list_push(plan,list,id);
-  }
- }
- host.list_sort(plan,list);
+address query_nodes(address plan) on cpu {
+    return address_of(unsafe_position<CanonicalGraph>(unsafe_position<QueryPlan>(plan).graph).nodes);
 }
 
-void query_atoms(address plan,EquivalenceHost host,Span terms,usize side) on cpu
- requires nonzero(host.atoms_clear) requires nonzero(host.atom_insert) {
- host.atoms_clear(plan,side);
- usize term_at=0u64;
- while(term_at<terms.count){
-  usize i=term_at;term_at+=1u64;host.atom_insert(plan,side,word_at(terms,i));}
+NodeFields query_node(address plan,usize id) on cpu {
+    return condition_node_at(unsafe_position<QueryPlan>(plan).graph,id);
+}
+
+void query_write(address plan,usize id,NodeFields node) on cpu {
+    address rows=unsafe_position<OrderedTree>(query_nodes(plan)).records;
+    unsafe_position<NodeFields>(stack_slot(rows,id,size_of<NodeFields>()))=node;
+}
+
+Span query_indices(address plan,usize count) on cpu {
+    address storage=address_of(unsafe_position<QueryPlan>(plan).indices);
+    usize old=unsafe_position<TraversalStack>(storage).length;
+    while(unsafe_position<TraversalStack>(storage).length<count){
+        stack_push(unsafe_position<TraversalStack>(storage),0u64);
+    }
+    Span indices=Span(unsafe_position<TraversalStack>(storage).records,count);
+    usize i=0u64;
+    while(i<old){
+        set_word(indices,i,0u64);
+        i+=1u64;
+    }
+    return indices;
+}
+
+void query_lists(address plan,usize count) on cpu {
+    address storage=address_of(unsafe_position<QueryPlan>(plan).lists);
+    while(unsafe_position<TraversalStack>(storage).length<count){
+        stack_push(unsafe_position<TraversalStack>(storage),TraversalStack(address(),0u64,0u64));
+    }
+}
+
+address query_list_slot(address plan,usize index) on cpu {
+    return stack_slot(unsafe_position<QueryPlan>(plan).lists.records,index,size_of<TraversalStack>());
+}
+
+Span query_list(address plan,usize index) on cpu {
+    TraversalStack list=unsafe_position<TraversalStack>(query_list_slot(plan,index));
+    return Span(list.records,list.length);
+}
+
+void query_list_push(address plan,usize list,usize id) on cpu {
+    stack_push(unsafe_position<TraversalStack>(query_list_slot(plan,list)),id);
+}
+
+void query_enqueue(address seen,address pending,usize id) on cpu {
+    address mark=stack_slot(seen,id,1u64);
+    if(unsafe_position<u8>(mark)==u8(0)){
+        unsafe_position<u8>(mark)=u8(1);
+        stack_push(unsafe_position<TraversalStack>(pending),id);
+    }
+}
+
+extern "C" bool query_word_less(address left,address right,address context) on cpu {
+    return unsafe_position<usize>(left)<unsafe_position<usize>(right);
+}
+
+void query_terms(address plan,usize root,NodeKind kind,usize list) on cpu {
+    address output=query_list_slot(plan,list);
+    unsafe_position<TraversalStack>(output).length=0u64;
+    address pending=address_of(unsafe_position<QueryPlan>(plan).pending);
+    address seen=unsafe_position<QueryPlan>(plan).seen.records;
+    query_enqueue(seen,pending,root);
+    usize next=0u64;
+    while(next<unsafe_position<TraversalStack>(pending).length){
+        address rows=unsafe_position<TraversalStack>(pending).records;
+        usize id=unsafe_position<usize>(stack_slot(rows,next,size_of<usize>()));
+        next+=1u64;
+        NodeFields node=query_node(plan,id);
+        if(node.kind==kind){
+            query_enqueue(seen,pending,node.first);
+            query_enqueue(seen,pending,node.second);
+        }else{
+            stack_push(unsafe_position<TraversalStack>(output),id);
+        }
+    }
+    while(unsafe_position<TraversalStack>(pending).length!=0u64){
+        usize id=stack_pop<usize>(unsafe_position<TraversalStack>(pending));
+        unsafe_position<u8>(stack_slot(seen,id,1u64))=u8(0);
+    }
+    TraversalStack result=unsafe_position<TraversalStack>(output);
+    sort_rows<u64>(result.records,result.length,address(),c_function(query_word_less));
+}
+
+i32 query_word_order(usize left,usize right) on cpu {
+    return left==right ? i32(0) : (left<right ? -i32(1) : i32(1));
+}
+
+extern "C" i32 query_atom_order(address left,address right) on cpu {
+    QueryAtom a=unsafe_position<QueryAtom>(left);
+    QueryAtom b=unsafe_position<QueryAtom>(right);
+    if(a.fact==address()){
+        return b.fact==address() ? query_word_order(a.node,b.node) : i32(1);
+    }
+    return b.fact==address() ? -i32(1) : order_fact<0>(a.fact,b.fact);
+}
+
+void query_atom_insert(address atoms,QueryAtom atom) on cpu {
+    OrderedPlace place=ordered_tree_seek(atoms,size_of<QueryAtomRow>(),address_of(atom),c_function(query_atom_order));
+    if(place.entry==address()){
+        address entry=ordered_tree_insert_slot(atoms,size_of<QueryAtomRow>(),place.parent,place.order);
+        unsafe_position<QueryAtom>(entry)=atom;
+    }
+}
+
+address query_atom_set(address plan,usize side) on cpu {
+    return stack_slot(address_of(unsafe_position<QueryPlan>(plan).atoms),side,size_of<OrderedTree>());
+}
+
+void query_atoms(address plan,Span terms,usize side) on cpu {
+    address atoms=query_atom_set(plan,side);
+    fact_tree_clear(atoms);
+    usize at=0u64;
+    while(at<terms.count){
+        usize id=word_at(terms,at);
+        at+=1u64;
+        NodeFields node=query_node(plan,id);
+        if(node.kind==NodeKind::Facts){
+            FactCursor cursor=fact_tree_cursor(node.facts);
+            address fact=fact_tree_next(node.facts,address_of(cursor),0);
+            while(fact!=address()){
+                query_atom_insert(atoms,QueryAtom(fact,0u64));
+                fact=fact_tree_next(node.facts,address_of(cursor),0);
+            }
+        }else{
+            query_atom_insert(atoms,QueryAtom(address(),id));
+        }
+    }
+}
+
+u32 query_atoms_subset(address plan,usize left,usize right) on cpu {
+    address first=query_atom_set(plan,left);
+    address second=query_atom_set(plan,right);
+    if(unsafe_position<OrderedTree>(first).count>unsafe_position<OrderedTree>(second).count){return 0;}
+    FactCursor cursor=ordered_tree_cursor(first,size_of<QueryAtomRow>());
+    address atom=ordered_tree_step(first,size_of<QueryAtomRow>(),address_of(cursor),0);
+    while(atom!=address()){
+        OrderedPlace place=ordered_tree_seek(second,size_of<QueryAtomRow>(),atom,c_function(query_atom_order));
+        if(place.entry==address()){return 0;}
+        atom=ordered_tree_step(first,size_of<QueryAtomRow>(),address_of(cursor),0);
+    }
+    return 1;
 }
 
 u32 query_contains(Span terms,usize id) on cpu {
@@ -354,83 +522,103 @@ u32 query_subset(Span left,Span right) on cpu {
  return 1;
 }
 
-QueryNode query_gate_key(QueryNode node) on cpu {
- if(node.left>node.right){return QueryNode(node.right,node.left,node.kind);}
- return node;
+QueryGate query_gate_key(NodeFields node,usize id) on cpu {
+    return QueryGate(node.kind,min(node.first,node.second),max(node.first,node.second),id);
 }
 
-usize query_join(address plan,EquivalenceHost host,u32 kind,usize left,usize right) on cpu
- requires nonzero(host.append) requires nonzero(host.gate_get) requires nonzero(host.gate_put) {
- if(left==right){return left;}
- QueryNode node=QueryNode(left,right,kind);QueryNode key=query_gate_key(node);
- usize id=host.gate_get(plan,key);
- if(id==NO_QUERY_NODE){id=host.append(plan,node);host.gate_put(plan,key,id);}
- return id;
+extern "C" i32 query_gate_order(address left,address right) on cpu {
+    QueryGate a=unsafe_position<QueryGate>(left);
+    QueryGate b=unsafe_position<QueryGate>(right);
+    i32 order=query_word_order(u64(u32(a.kind)),u64(u32(b.kind)));
+    if(order!=i32(0)){return order;}
+    order=query_word_order(a.first,b.first);
+    return order!=i32(0) ? order : query_word_order(a.second,b.second);
 }
 
-usize query_join_terms(address plan,EquivalenceHost host,u32 kind,Span terms) on cpu
- requires nonzero(host.append) requires nonzero(host.gate_get) requires nonzero(host.gate_put) {
- if(terms.count==0u64){return NO_QUERY_NODE;}
- usize root=word_at(terms,0u64);
- usize term_at=1u64;
- while(term_at<terms.count){
-  usize i=term_at;term_at+=1u64;
-  root=query_join(plan,host,kind,root,word_at(terms,i));
- }
- return root;
+void query_store_gate(address gates,OrderedPlace place,QueryGate key) on cpu {
+    address entry=place.entry==address()
+        ? ordered_tree_insert_slot(gates,size_of<QueryGateRow>(),place.parent,place.order)
+        : place.entry;
+    unsafe_position<QueryGate>(entry)=key;
+}
+
+usize query_join(address plan,NodeKind kind,usize left,usize right) on cpu {
+    if(left==right){return left;}
+    NodeFields node=NodeFields(kind,address(),left,right);
+    address nodes=query_nodes(plan);
+    usize id=unsafe_position<OrderedTree>(nodes).count;
+    QueryGate key=query_gate_key(node,id);
+    address gates=address_of(unsafe_position<QueryPlan>(plan).gates);
+    OrderedPlace place=ordered_tree_seek(gates,size_of<QueryGateRow>(),address_of(key),c_function(query_gate_order));
+    if(place.entry!=address()){return unsafe_position<QueryGate>(place.entry).node;}
+    address entry=ordered_tree_prepare(nodes,size_of<NodeFields>());
+    unsafe_position<NodeFields>(entry)=node;
+    unsafe_position<OrderedTree>(nodes).count+=1u64;
+    query_store_gate(gates,place,key);
+    return id;
+}
+
+usize query_join_terms(address plan,NodeKind kind,Span terms) on cpu {
+    usize root=word_at(terms,0u64);
+    usize term_at=1u64;
+    while(term_at<terms.count){
+        root=query_join(plan,kind,root,word_at(terms,term_at));
+        term_at+=1u64;
+    }
+    return root;
 }
 
 struct QueryRoots {usize first;usize second;u32 directions;};
 
-QueryRoots query_comparison(address plan,EquivalenceHost host,usize first,usize second,usize count) on cpu
- requires nonzero(host.node) requires nonzero(host.list_clear) requires nonzero(host.seen_clear)
- requires nonzero(host.visit) requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.list_push) requires nonzero(host.list_sort) requires nonzero(host.list)
- requires nonzero(host.lists) requires nonzero(host.append)
- requires nonzero(host.gate_get) requires nonzero(host.gate_put) {
- query_terms(plan,host,first,3,LEFT_TERMS);
- query_terms(plan,host,second,3,RIGHT_TERMS);
- Span older=host.list(plan,LEFT_TERMS);Span newer=host.list(plan,RIGHT_TERMS);
+QueryRoots query_comparison(address plan,usize first,usize second,usize count) on cpu {
+ query_terms(plan,first,NodeKind::Either,LEFT_TERMS);
+ query_terms(plan,second,NodeKind::Either,RIGHT_TERMS);
+ Span older=query_list(plan,LEFT_TERMS);Span newer=query_list(plan,RIGHT_TERMS);
  usize narrower=first;
  if(query_subset(older,newer)==0){
   if(query_subset(newer,older)==0){return QueryRoots(first,second,2);}
   Span swap=older;older=newer;newer=swap;narrower=second;
  }
  // All old disjuncts must be false in the only remaining direction.
- host.lists(plan,PATHS+older.count);
+ query_lists(plan,PATHS+older.count);
  usize old_at=0u64;
  while(old_at<older.count){
   usize i=old_at;old_at+=1u64;
-  query_terms(plan,host,word_at(older,i),2,PATHS+i);
+  query_terms(plan,word_at(older,i),NodeKind::Both,PATHS+i);
  }
  usize new_at=0u64;
  while(new_at<newer.count){
   usize i=new_at;new_at+=1u64;
   usize id=word_at(newer,i);
   if(query_contains(older,id)!=0){continue;}
-  query_terms(plan,host,id,2,REQUIREMENTS);
-  Span requirements=host.list(plan,REQUIREMENTS);
+  query_terms(plan,id,NodeKind::Both,REQUIREMENTS);
+  Span requirements=query_list(plan,REQUIREMENTS);
   if(query_contains(requirements,narrower)!=0){continue;}
   u32 covered=0;
   usize path_at=0u64;
   while(path_at<older.count){
    usize p=path_at;path_at+=1u64;
-   if(query_subset(host.list(plan,PATHS+p),requirements)!=0){covered=1;break;}
+   if(query_subset(query_list(plan,PATHS+p),requirements)!=0){covered=1;break;}
   }
-  if(covered==0){host.list_push(plan,DELTA,id);}
+  if(covered==0){query_list_push(plan,DELTA,id);}
  }
- Span difference=host.list(plan,DELTA);
+ Span difference=query_list(plan,DELTA);
  if(difference.count==0u64){return QueryRoots(0u64,0u64,0);}
  usize gate_at=0u64;
  while(gate_at<count){
   usize i=gate_at;gate_at+=1u64;
-  QueryNode node=host.node(plan,i);
-  if(node.kind>=2){host.gate_put(plan,query_gate_key(node),i);}
+  NodeFields node=query_node(plan,i);
+  if(u32(node.kind)>=2){
+   address gates=address_of(unsafe_position<QueryPlan>(plan).gates);
+   QueryGate key=query_gate_key(node,i);
+   OrderedPlace place=ordered_tree_seek(gates,size_of<QueryGateRow>(),address_of(key),c_function(query_gate_order));
+   query_store_gate(gates,place,key);
+  }
  }
- usize delta=query_join_terms(plan,host,3,difference);
+ usize delta=query_join_terms(plan,NodeKind::Either,difference);
  if(older.count==1u64){return QueryRoots(delta,narrower,1);}
 
- Span first_path=host.list(plan,PATHS);
+ Span first_path=query_list(plan,PATHS);
  usize first_at=0u64;
  while(first_at<first_path.count){
   usize i=first_at;first_at+=1u64;
@@ -438,100 +626,126 @@ QueryRoots query_comparison(address plan,EquivalenceHost host,usize first,usize 
   usize path_at=1u64;
   while(path_at<older.count){
    usize p=path_at;path_at+=1u64;
-   if(query_contains(host.list(plan,PATHS+p),id)==0){common=0;break;}
+   if(query_contains(query_list(plan,PATHS+p),id)==0){common=0;break;}
   }
-  if(common!=0){host.list_push(plan,COMMON,id);}
+  if(common!=0){query_list_push(plan,COMMON,id);}
  }
- Span common=host.list(plan,COMMON);
+ Span common=query_list(plan,COMMON);
  if(common.count==0u64){return QueryRoots(delta,narrower,1);}
  // A false shared prefix rules out every old disjunct.
- usize prefix=query_join_terms(plan,host,2,common);
+ usize prefix=query_join_terms(plan,NodeKind::Both,common);
  usize suffix_at=0u64;
  while(suffix_at<older.count){
   usize p=suffix_at;suffix_at+=1u64;
-  Span path=host.list(plan,PATHS+p);
+  Span path=query_list(plan,PATHS+p);
   usize residual=NO_QUERY_NODE;usize at=0u64;
   while(at<path.count){
    usize id=word_at(path,at);at+=1u64;
    if(query_contains(common,id)!=0){continue;}
-   residual=residual==NO_QUERY_NODE ? id : query_join(plan,host,2,residual,id);
+   residual=residual==NO_QUERY_NODE ? id : query_join(plan,NodeKind::Both,residual,id);
   }
   if(residual==NO_QUERY_NODE){return QueryRoots(delta,prefix,1);}
-  host.list_push(plan,SUFFIX,residual);
+  query_list_push(plan,SUFFIX,residual);
  }
- usize suffix=query_join_terms(plan,host,3,host.list(plan,SUFFIX));
- return QueryRoots(delta,query_join(plan,host,2,prefix,suffix),1);
+ usize suffix=query_join_terms(plan,NodeKind::Either,query_list(plan,SUFFIX));
+ return QueryRoots(delta,query_join(plan,NodeKind::Both,prefix,suffix),1);
 }
 
-QueryRoots query_normalize(address plan,EquivalenceHost host,usize first,usize second,usize count) on cpu
- requires nonzero(host.node) requires nonzero(host.write) requires nonzero(host.indices)
- requires nonzero(host.list_clear) requires nonzero(host.seen_clear) requires nonzero(host.visit)
- requires nonzero(host.push) requires nonzero(host.pop) requires nonzero(host.list_push)
- requires nonzero(host.list_sort) requires nonzero(host.list) requires nonzero(host.lists)
- requires nonzero(host.atoms_clear) requires nonzero(host.atom_insert) requires nonzero(host.atoms_subset)
- requires nonzero(host.append) requires nonzero(host.gate_get) requires nonzero(host.gate_put) {
- Span indices=host.indices(plan,count);
- host.lists(plan,PATHS);
- usize source_at=0u64;
- while(source_at<count){
-  usize i=source_at;source_at+=1u64;
-  QueryNode node=host.node(plan,i);
-  if(node.kind>=2){
-   node.left=word_at(indices,node.left);node.right=word_at(indices,node.right);
-   if(node.left==node.right){set_word(indices,i,node.left);continue;}
-   u32 split=node.kind==2 ? 3 : 2;
-   if(host.node(plan,node.left).kind==split||host.node(plan,node.right).kind==split){
-    query_terms(plan,host,node.left,split,LEFT_TERMS);
-    query_terms(plan,host,node.right,split,RIGHT_TERMS);
-    Span left=host.list(plan,LEFT_TERMS);
-    Span right=host.list(plan,RIGHT_TERMS);
-    if(split==2){
-     query_atoms(plan,host,left,LEFT_TERMS);
-     query_atoms(plan,host,right,RIGHT_TERMS);
+QueryRoots query_normalize(address plan,usize first,usize second,usize count) on cpu {
+    Span indices=query_indices(plan,count);
+    query_lists(plan,PATHS);
+    usize i=0u64;
+    while(i<count){
+        usize source=i;
+        i+=1u64;
+        NodeFields node=query_node(plan,source);
+        if(u32(node.kind)>=2){
+            node.first=word_at(indices,node.first);
+            node.second=word_at(indices,node.second);
+            if(node.first==node.second){set_word(indices,source,node.first);continue;}
+            NodeKind split=node.kind==NodeKind::Both ? NodeKind::Either : NodeKind::Both;
+            if(query_node(plan,node.first).kind==split||query_node(plan,node.second).kind==split){
+                query_terms(plan,node.first,split,LEFT_TERMS);
+                query_terms(plan,node.second,split,RIGHT_TERMS);
+                Span left=query_list(plan,LEFT_TERMS);
+                Span right=query_list(plan,RIGHT_TERMS);
+                if(split==NodeKind::Both){
+                    query_atoms(plan,left,LEFT_TERMS);
+                    query_atoms(plan,right,RIGHT_TERMS);
+                }
+                u32 left_subset=split==NodeKind::Both
+                    ? query_atoms_subset(plan,LEFT_TERMS,RIGHT_TERMS) : query_subset(left,right);
+                if(left_subset!=0){set_word(indices,source,node.first);continue;}
+                u32 right_subset=split==NodeKind::Both
+                    ? query_atoms_subset(plan,RIGHT_TERMS,LEFT_TERMS) : query_subset(right,left);
+                if(right_subset!=0){set_word(indices,source,node.second);continue;}
+            }
+            query_write(plan,source,node);
+        }
+        set_word(indices,source,source);
     }
-    u32 left_subset=split==2 ? host.atoms_subset(plan,LEFT_TERMS,RIGHT_TERMS) : query_subset(left,right);
-    if(left_subset!=0){set_word(indices,i,node.left);continue;}
-    u32 right_subset=split==2 ? host.atoms_subset(plan,RIGHT_TERMS,LEFT_TERMS) : query_subset(right,left);
-    if(right_subset!=0){set_word(indices,i,node.right);continue;}
-   }
-   host.write(plan,i,i,node);
-  }
-  set_word(indices,i,i);
- }
- usize left=word_at(indices,first);usize right=word_at(indices,second);
- if(left==right){return QueryRoots(0u64,0u64,0);}
- return query_comparison(plan,host,left,right,count);
+    usize left=word_at(indices,first);
+    usize right=word_at(indices,second);
+    if(left==right){return QueryRoots(0u64,0u64,0);}
+    return query_comparison(plan,left,right,count);
 }
 
-struct PackedQuery {usize first;usize second;usize count;};
+struct PackedQuery { usize first; usize second; };
 
-PackedQuery query_pack(address plan,EquivalenceHost host,QueryRoots roots) on cpu
- requires nonzero(host.node) requires nonzero(host.write)
- requires nonzero(host.size) requires nonzero(host.indices) {
- usize count=host.size(plan);Span indices=host.indices(plan,count);
- set_word(indices,roots.first,1u64);set_word(indices,roots.second,1u64);
- usize remaining=count;
- while(remaining!=0u64){
-  remaining-=1u64;
-  if(word_at(indices,remaining)==0u64){continue;}
-  QueryNode node=host.node(plan,remaining);
-  if(node.kind>=2){set_word(indices,node.left,1u64);set_word(indices,node.right,1u64);}
- }
- // Parents have larger indices than their children, so the same slots can hold the final remap.
- usize destination=0u64;
- usize source_at=0u64;
- while(source_at<count){
-  usize i=source_at;source_at+=1u64;
-  if(word_at(indices,i)==0u64){continue;}
-  QueryNode node=host.node(plan,i);
-  if(node.kind>=2){node.left=word_at(indices,node.left);node.right=word_at(indices,node.right);}
-  host.write(plan,i,destination,node);
-  set_word(indices,i,destination);destination+=1u64;
- }
- return PackedQuery(word_at(indices,roots.first),word_at(indices,roots.second),destination);
+PackedQuery query_pack(address plan,QueryRoots roots) on cpu {
+    address nodes=query_nodes(plan);
+    usize count=unsafe_position<OrderedTree>(nodes).count;
+    Span indices=query_indices(plan,count);
+    set_word(indices,roots.first,1u64);
+    set_word(indices,roots.second,1u64);
+    usize remaining=count;
+    while(remaining!=0u64){
+        remaining-=1u64;
+        if(word_at(indices,remaining)==0u64){continue;}
+        NodeFields node=query_node(plan,remaining);
+        if(u32(node.kind)>=2){
+            set_word(indices,node.first,1u64);
+            set_word(indices,node.second,1u64);
+        }
+    }
+    // Parents follow their children, so each live slot can hold its final index.
+    usize destination=0u64;
+    usize i=0u64;
+    while(i<count){
+        usize source=i;
+        i+=1u64;
+        if(word_at(indices,source)==0u64){continue;}
+        NodeFields node=query_node(plan,source);
+        if(u32(node.kind)>=2){
+            node.first=word_at(indices,node.first);
+            node.second=word_at(indices,node.second);
+        }
+        query_write(plan,destination,node);
+        set_word(indices,source,destination);
+        destination+=1u64;
+    }
+    unsafe_position<OrderedTree>(nodes).count=destination;
+    return PackedQuery(word_at(indices,roots.first),word_at(indices,roots.second));
 }
 
-extern "C" u32 equivalent(usize first,usize second,address plan,address context,usize count,EquivalenceHost preparation,Host host,cfn<void,address> reset) on cpu
+void query_drop(address plan) on cpu {
+    usize count=unsafe_position<QueryPlan>(plan).lists.length;
+    usize i=0u64;
+    while(i<count){
+        traversal_stack_drop(unsafe_position<TraversalStack>(query_list_slot(plan,i)));
+        i+=1u64;
+    }
+    traversal_stack_drop(unsafe_position<QueryPlan>(plan).lists);
+    traversal_stack_drop(unsafe_position<QueryPlan>(plan).indices);
+    traversal_stack_drop(unsafe_position<QueryPlan>(plan).pending);
+    traversal_stack_drop(unsafe_position<QueryPlan>(plan).seen);
+    fact_tree_clear(query_atom_set(plan,LEFT_TERMS));
+    fact_tree_clear(query_atom_set(plan,RIGHT_TERMS));
+    fact_tree_clear(address_of(unsafe_position<QueryPlan>(plan).gates));
+}
+
+extern "C" u32 equivalent(usize first,usize second,address nodes,address context,
+    Host host,cfn<void,address> reset) on cpu
  requires nonzero(host.pending_push) requires nonzero(host.pending_pop) requires nonzero(host.pending_clear)
  requires nonzero(host.trail_push) requires nonzero(host.trail_pop) requires nonzero(host.trail)
  requires nonzero(host.additions) requires nonzero(host.undo_addition) requires nonzero(host.add_leaf)
@@ -539,28 +753,45 @@ extern "C" u32 equivalent(usize first,usize second,address plan,address context,
  requires nonzero(host.next_fact) requires nonzero(host.set_next_fact)
  requires nonzero(host.facts.compare) requires nonzero(host.remaining)
  requires nonzero(host.push_clause) requires nonzero(host.push_fact) requires nonzero(host.pop_alternative)
- requires nonzero(reset)
- requires nonzero(preparation.node) requires nonzero(preparation.write) requires nonzero(preparation.indices)
- requires nonzero(preparation.list_clear) requires nonzero(preparation.seen_clear) requires nonzero(preparation.visit)
- requires nonzero(preparation.push) requires nonzero(preparation.pop) requires nonzero(preparation.list_push)
- requires nonzero(preparation.list_sort) requires nonzero(preparation.list) requires nonzero(preparation.lists)
- requires nonzero(preparation.atoms_clear) requires nonzero(preparation.atom_insert) requires nonzero(preparation.atoms_subset)
- requires nonzero(preparation.append) requires nonzero(preparation.gate_get) requires nonzero(preparation.gate_put)
- requires nonzero(preparation.size) requires nonzero(preparation.build) {
- if(first==second){return 1;}
- QueryRoots roots=query_normalize(plan,preparation,first,second,count);
- if(roots.directions==0){return 1;}
- PackedQuery packed=query_pack(plan,preparation,roots);
- Graph graph=preparation.build(plan,context,packed.count);
- if(query_search(packed.first,packed.second,0,context,graph,host)!=0){return 0;}
- if(roots.directions==1){return 1;}
- Span assigned=host.trail(context);usize at=assigned.count;
- while(at>0u64){at-=1u64;set_value(graph.values,word_at(assigned,at),0);}
- reset(context);
- return query_search(packed.second,packed.first,0,context,graph,host)==0 ? 1 : 0;
+ requires nonzero(reset) {
+    usize count=condition_seal(nodes).count;
+    TraversalStack empty=TraversalStack(address(),0u64,0u64);
+    OrderedTree empty_tree=OrderedTree(address(),0u64,0u64,0u64);
+    QueryPlan plan=QueryPlan(nodes,empty,empty,empty,empty,array<OrderedTree,2>(empty_tree,empty_tree),empty_tree);
+    usize i=0u64;
+    while(i<count){
+        stack_push(plan.seen,u8(0));
+        i+=1u64;
+    }
+    address local=address_of(plan);
+    QueryRoots roots=query_normalize(local,first,second,count);
+    if(roots.directions==0){
+        query_drop(local);
+        return 1;
+    }
+    PackedQuery packed=query_pack(local,roots);
+    OrderedTree stored=unsafe_position<OrderedTree>(query_nodes(local));
+    ConditionNodes packed_nodes=ConditionNodes(stored.records,stored.count);
+    query_drop(local);
+    Graph graph=connect_parents(packed_nodes);
+    u32 different=query_search(packed.first,packed.second,0,context,graph,host);
+    if(different!=0||roots.directions==1){
+        drop_query_graph(graph);
+        return u32(different==0);
+    }
+    Span assigned=host.trail(context);
+    usize at=assigned.count;
+    while(at>0u64){
+        at-=1u64;
+        set_value(graph.values,word_at(assigned,at),0);
+    }
+    reset(context);
+    different=query_search(packed.second,packed.first,0,context,graph,host);
+    drop_query_graph(graph);
+    return u32(different==0);
 }
 
-NodeFields required_node(ConditionNodes nodes,usize index) on compute {
+NodeFields condition_fields(ConditionNodes nodes,usize index) on compute {
  return unsafe_position<NodeFields>(unsafe_address(address_bits(nodes.fields)+u64(index)*size_of<NodeFields>()));
 }
 extern "C" void missing_call_bounds(address source,address candidates,address missing) on cpu {
@@ -583,7 +814,7 @@ extern "C" void missing_call_bounds(address source,address candidates,address mi
         u64 count=min(remaining,64u64);
         usize index=0u64;
         while(index<=root){
-            NodeFields node=required_node(nodes,index);
+            NodeFields node=condition_fields(nodes,index);
             u64 mask=0u64;
             if(node.kind==NodeKind::Impossible){
                 mask=~0u64;
@@ -647,7 +878,7 @@ extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pendin
  at=0u64;
  while(at<pending.length){
   usize id=word_at(Span(pending.records,pending.length),at);
-  NodeFields node=required_node(graph.nodes,id);
+  NodeFields node=condition_fields(graph.nodes,id);
   if(node.kind==NodeKind::Both||node.kind==NodeKind::Either){
    required_add_user(graph,pending,node.first);
    required_add_user(graph,pending,node.second);
@@ -787,7 +1018,7 @@ void required_abandon(RequiredGraph graph,inout TraversalStack pending,usize ind
   RequiredState state=unsafe_position<RequiredSlot>(slot).state;
   if(state==RequiredState::Ready){discard_required(slot);}
   if(state==RequiredState::Pending){
-   NodeFields node=required_node(graph.nodes,id);
+   NodeFields node=condition_fields(graph.nodes,id);
    if(node.kind==NodeKind::Both||node.kind==NodeKind::Either){stack_push(pending,node.first);stack_push(pending,node.second);}
   }
  }
@@ -797,7 +1028,7 @@ address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredI
   usize id=stack_pop<usize>(pending);
   address slot=required_slot(graph,id);
   if(unsafe_position<RequiredSlot>(slot).state!=RequiredState::Pending){return shared;}
-  NodeFields node=required_node(graph.nodes,id);
+  NodeFields node=condition_fields(graph.nodes,id);
   if(node.kind==NodeKind::Impossible){unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;return shared;}
   if(node.kind==NodeKind::Facts){
    store_required(slot, required_leaf_value(input.environment,node.facts));return shared;
@@ -816,9 +1047,9 @@ address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredI
   u32 valid=1;
   if(node.kind==NodeKind::Both){
    if(b!=RequiredState::Ready){valid=0;}
-   else if(required_node(graph.nodes,node.first).kind==NodeKind::Either&&
+   else if(condition_fields(graph.nodes,node.first).kind==NodeKind::Either&&
        required_additions(left,input)==RequiredState::Impossible){valid=0;}
-   else if(required_node(graph.nodes,node.second).kind==NodeKind::Either&&
+   else if(condition_fields(graph.nodes,node.second).kind==NodeKind::Either&&
        required_additions(right,input)==RequiredState::Impossible){valid=0;}
   }
   u32 left_last=required_consume(left);u32 right_last=required_consume(right);

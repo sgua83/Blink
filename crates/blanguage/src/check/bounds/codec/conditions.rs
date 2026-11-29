@@ -4,23 +4,6 @@ use super::*;
 use crate::codec::{Result, Writer};
 use std::{ffi::c_void, ptr};
 
-#[repr(u32)]
-#[derive(Clone, Copy, Default)]
-enum NodeKind {
-    #[default]
-    Impossible = 0,
-    Facts = 1,
-    Both = 2,
-    Either = 3,
-}
-#[repr(C)]
-#[derive(Default)]
-struct NodeFields {
-    kind: NodeKind,
-    facts: *const c_void,
-    first: usize,
-    second: usize,
-}
 #[repr(C)]
 #[derive(Default)]
 struct RootFields {
@@ -65,8 +48,6 @@ unsafe extern "C" {
     fn canonical_ids(stack: &mut TraversalStack, graph: Slot, keep_pairs: u32);
     #[link_name = "bootstrap.condition_index::condition_node_index"]
     fn canonical_index(graph: *const c_void, key: usize) -> usize;
-    #[link_name = "bootstrap.condition_index::condition_node_at"]
-    fn canonical_node(graph: *const c_void, index: usize) -> NodeFields;
     #[link_name = "bootstrap.condition_index::condition_seal"]
     fn canonical_seal(graph: Slot) -> ConditionNodes;
     #[link_name = "bootstrap.condition_index::condition_graph_drop"]
@@ -84,18 +65,6 @@ impl<'a> CanonicalGraph<'a> {
 
     pub(in super::super) fn seal(&mut self) -> ConditionNodes {
         unsafe { canonical_seal(slot(self)) }
-    }
-
-    pub(in super::super) fn nodes(&self) -> impl ExactSizeIterator<Item = EncodedClause<&'a Facts>> + '_ {
-        (0..self.len()).map(|index| {
-            let value = unsafe { canonical_node(ptr::from_ref(self).cast(), index) };
-            match value.kind {
-                NodeKind::Impossible => EncodedClause::Impossible,
-                NodeKind::Facts => EncodedClause::Facts(unsafe { &*value.facts.cast::<Facts>() }),
-                NodeKind::Both => EncodedClause::Both(value.first, value.second),
-                NodeKind::Either => EncodedClause::Either(value.first, value.second),
-            }
-        })
     }
 }
 

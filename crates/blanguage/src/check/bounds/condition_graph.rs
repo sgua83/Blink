@@ -1,13 +1,12 @@
-//! B owns shared-Clause overlap and equivalence, including equivalence planning. The original query owns
-//! its physical containers and borrows immutable Clause/Fact fields until return.
+//! B owns shared-Clause overlap and equivalence, including its numbered graph
+//! and search graph. Facts remain borrowed from the original Clause until the query returns.
 use super::equality::MemberStorage;
 use super::facts;
 use super::{
-    CallBindings, Clause, Condition, ConditionSlots, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
+    CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
     TraversalStack, internal_conflicts, map_domain, output_identity,
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
     ffi::c_void,
     ptr,
 };
@@ -122,22 +121,6 @@ pub(super) fn any_scalar_identity<'a>(
     input_identities(roots, true, test)
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Gate {
-    left: usize,
-    right: usize,
-    kind: u32,
-    parent_start: usize,
-    parent_count: usize,
-}
-#[repr(C)]
-struct Graph {
-    nodes: *mut Gate,
-    stride: usize,
-    values: *mut u8,
-    parents: *const usize,
-}
 #[repr(C)]
 struct Assignment {
     present: u32,
@@ -160,20 +143,13 @@ struct AlternativeView {
     checkpoint: Checkpoint,
 }
 
-struct Node<'a> {
-    facts: Option<&'a Facts>,
-    view: Gate,
-}
 enum Alternative<'a> {
     Clause(usize, bool),
     Fact(&'a Fact, facts::Iter<'a>),
 }
 #[derive(Default)]
 struct Context<'a> {
-    nodes: Vec<Node<'a>>,
-    parents: Vec<usize>,
     pending: Vec<(usize, bool)>,
-    values: Vec<u8>,
     trail: Vec<usize>,
     alternatives: Vec<(Alternative<'a>, Checkpoint)>,
     facts: Facts,
@@ -183,58 +159,6 @@ struct Context<'a> {
     next_fact: Option<(Fact, Option<facts::Iter<'a>>)>,
 }
 impl<'a> Context<'a> {
-    fn new(sources: impl ExactSizeIterator<Item = EncodedClause<&'a Facts>>) -> Self {
-        let count = sources.len();
-        let nodes = sources.map(|source| {
-            let (kind, facts, left, right) = match source {
-                EncodedClause::Impossible => (0, None, 0, 0),
-                EncodedClause::Facts(facts) => (1, Some(facts), 0, 0),
-                EncodedClause::Both(left, right) => (2, None, left, right),
-                EncodedClause::Either(left, right) => (3, None, left, right),
-            };
-            Node {
-                facts,
-                view: Gate {
-                    left,
-                    right,
-                    kind,
-                    parent_start: 0,
-                    parent_count: 0,
-                },
-            }
-        }).collect();
-        let mut context = Self {
-            nodes,
-            values: vec![0; count],
-            ..Self::default()
-        };
-        let graph = context.graph();
-        // The B constructor writes the declared Gate fields and the single parent
-        // allocation. The source facts and all node addresses stay fixed.
-        unsafe { connect_parents(graph, count, ptr::from_mut(&mut context.parents).cast(), allocate_parents) };
-        context.seed_constants();
-        context
-    }
-
-    fn seed_constants(&mut self) {
-        for (id, node) in self.nodes.iter().enumerate() {
-            if node.view.kind == 0 {
-                self.pending.push((id, false));
-            } else if node.facts.is_some_and(Facts::is_empty) {
-                self.pending.push((id, true));
-            }
-        }
-    }
-
-    fn graph(&mut self) -> Graph {
-        Graph {
-            nodes: ptr::addr_of_mut!(self.nodes[0].view),
-            stride: std::mem::size_of::<Node<'_>>(),
-            values: self.values.as_mut_ptr(),
-            parents: self.parents.as_ptr(),
-        }
-    }
-
     fn add(&mut self, fact: Fact) {
         let affects_aliases = Self::affects_aliases(fact);
         if !affects_aliases
@@ -257,12 +181,6 @@ impl<'a> Context<'a> {
 }
 unsafe fn context<'a, 'b>(slot: Slot) -> &'a mut Context<'b> {
     unsafe { &mut *slot.cast::<Context<'b>>() }
-}
-
-unsafe extern "C" fn allocate_parents(slot: Slot, count: usize) -> *mut usize {
-    let parents = unsafe { &mut *slot.cast::<Vec<usize>>() };
-    *parents = vec![0; count];
-    parents.as_mut_ptr()
 }
 
 // Source roots stay borrowed during the synchronous native walk.
@@ -571,7 +489,6 @@ unsafe extern "C" fn reset_search(slot: Slot) {
     context.conflict_input = None;
     context.required = None;
     context.next_fact = None;
-    context.seed_constants();
 }
 unsafe extern "C" fn trail_push(slot: Slot, id: usize) {
     unsafe { context(slot) }.trail.push(id);
@@ -599,12 +516,12 @@ unsafe extern "C" fn undo_addition(slot: Slot) {
         input.remove(fact);
     }
 }
-unsafe extern "C" fn add_leaf(slot: Slot, id: usize) {
+unsafe extern "C" fn add_leaf(slot: Slot, facts: Borrowed) {
     let context = unsafe { context(slot) };
-    if let Some(facts) = context.nodes[id].facts {
-        facts.iter().copied().for_each(|fact| context.add(fact));
-    }
+    let facts = unsafe { &*facts.cast::<Facts>() };
+    facts.iter().copied().for_each(|fact| context.add(fact));
 }
+
 unsafe extern "C" fn conflict(slot: Slot) -> u32 {
     let context = unsafe { context(slot) };
     let input = context.conflict_input
@@ -619,12 +536,10 @@ unsafe extern "C" fn add_next(slot: Slot) -> u32 {
     });
     u32::from(context.required.is_some())
 }
-unsafe extern "C" fn begin_facts(slot: Slot, id: usize) {
-    let context = unsafe { context(slot) };
-    if let Some(facts) = context.nodes[id].facts {
-        context.required = Some(facts.iter());
-    }
+unsafe extern "C" fn begin_facts(slot: Slot, facts: Borrowed) {
+    unsafe { context(slot) }.required = Some(unsafe { &*facts.cast::<Facts>() }.iter());
 }
+
 unsafe extern "C" fn next_fact(slot: Slot) -> Borrowed {
     unsafe { context(slot) }
         .required
@@ -698,10 +613,10 @@ struct Host {
     trail: unsafe extern "C" fn(Slot) -> Span,
     additions: unsafe extern "C" fn(Slot) -> usize,
     undo_addition: unsafe extern "C" fn(Slot),
-    add_leaf: unsafe extern "C" fn(Slot, usize),
+    add_leaf: unsafe extern "C" fn(Slot, Borrowed),
     contradictory: unsafe extern "C" fn(Slot) -> u32,
     add_next: unsafe extern "C" fn(Slot) -> u32,
-    begin_facts: unsafe extern "C" fn(Slot, usize),
+    begin_facts: unsafe extern "C" fn(Slot, Borrowed),
     next_fact: unsafe extern "C" fn(Slot) -> Borrowed,
     set_next_fact: unsafe extern "C" fn(Slot, super::fact_fields::Fields),
     facts: super::fact_fields::Host,
@@ -711,19 +626,14 @@ struct Host {
     pop_alternative: unsafe extern "C" fn(Slot) -> AlternativeView,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::connect_parents"]
-    fn connect_parents(graph: Graph, count: usize, storage: Slot,
-                       allocate: unsafe extern "C" fn(Slot, usize) -> *mut usize);
     #[link_name = "bootstrap.condition_graph::overlap"]
-    fn query(first: usize, second: usize, truth: u32, context: Slot, graph: Graph, host: Host) -> u32;
+    fn query(first: usize, second: usize, truth: u32, context: Slot, nodes: super::codec::conditions::ConditionNodes, host: Host) -> u32;
     #[link_name = "bootstrap.condition_graph::equivalent"]
     fn query_equivalent(
         first: usize,
         second: usize,
-        plan: Slot,
+        nodes: Slot,
         search: Slot,
-        count: usize,
-        preparation: EquivalenceHost,
         host: Host,
         reset: unsafe extern "C" fn(Slot),
     ) -> u32;
@@ -739,216 +649,36 @@ fn query_sources<'a>(
 
 pub(super) fn overlap(left: &Clause, right: &Clause, truth: bool) -> bool {
     let unsigned32 = super::Scalar::U32;
-    let (first, second, sources) = query_sources(left, right);
-    let mut context = Context::new(sources.nodes());
-    let graph = context.graph();
+    let (first, second, mut sources) = query_sources(left, right);
+    let mut context = Context::default();
     unsafe {
-        query(first, second, u32::from(truth), (&mut context as *mut Context<'_>).cast(),
-            graph, host(&unsigned32)) != 0
+        query(first, second, u32::from(truth), ptr::from_mut(&mut context).cast(),
+            sources.seal(), host(&unsigned32)) != 0
     }
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Conjunct<'a> {
-    Fact(&'a Fact),
-    Node(usize),
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct QueryNode {
-    left: usize,
-    right: usize,
-    kind: u32,
-}
-
-#[derive(Default)]
-struct Equivalence<'a> {
-    sources: Vec<EncodedClause<&'a Facts>>,
-    indices: Vec<usize>,
-    seen: HashSet<usize>,
-    pending: Vec<usize>,
-    lists: Vec<Vec<usize>>,
-    atoms: [BTreeSet<Conjunct<'a>>; 2],
-    gates: HashMap<(u32, usize, usize), usize>,
-}
-
-unsafe fn equivalence<'a, 'b>(slot: Slot) -> &'a mut Equivalence<'b> {
-    unsafe { &mut *slot.cast() }
-}
-
-unsafe extern "C" fn plan_node(slot: Slot, id: usize) -> QueryNode {
-    let (kind, left, right) = match unsafe { equivalence(slot) }.sources[id] {
-        EncodedClause::Impossible => (0, 0, 0),
-        EncodedClause::Facts(_) => (1, 0, 0),
-        EncodedClause::Both(left, right) => (2, left, right),
-        EncodedClause::Either(left, right) => (3, left, right),
-    };
-    QueryNode { left, right, kind }
-}
-
-fn plan_gate(node: QueryNode) -> EncodedClause<&'static Facts> {
-    if node.kind == 2 {
-        EncodedClause::Both(node.left, node.right)
-    } else {
-        EncodedClause::Either(node.left, node.right)
-    }
-}
-
-unsafe extern "C" fn plan_write(slot: Slot, from: usize, to: usize, node: QueryNode) {
-    let plan = unsafe { equivalence(slot) };
-    plan.sources[to] = if node.kind >= 2 { plan_gate(node) } else { plan.sources[from] };
-}
-
-unsafe extern "C" fn plan_append(slot: Slot, node: QueryNode) -> usize {
-    let plan = unsafe { equivalence(slot) };
-    let id = plan.sources.len();
-    plan.sources.push(plan_gate(node));
-    id
-}
-
-unsafe extern "C" fn plan_gate_get(slot: Slot, key: QueryNode) -> usize {
-    unsafe { equivalence(slot) }.gates.get(&(key.kind, key.left, key.right)).copied().unwrap_or(usize::MAX)
-}
-
-unsafe extern "C" fn plan_gate_put(slot: Slot, key: QueryNode, id: usize) {
-    unsafe { equivalence(slot) }.gates.insert((key.kind, key.left, key.right), id);
-}
-
-unsafe extern "C" fn plan_size(slot: Slot) -> usize {
-    unsafe { equivalence(slot) }.sources.len()
-}
-
-unsafe extern "C" fn plan_indices(slot: Slot, count: usize) -> Span {
-    let indices = &mut unsafe { equivalence(slot) }.indices;
-    indices.clear();
-    indices.resize(count, 0);
-    Span { data: indices.as_mut_ptr(), count }
-}
-
-unsafe extern "C" fn plan_lists(slot: Slot, count: usize) {
-    unsafe { equivalence(slot) }.lists.resize_with(count, Vec::new);
-}
-
-unsafe extern "C" fn plan_list(slot: Slot, list: usize) -> Span {
-    let items = &unsafe { equivalence(slot) }.lists[list];
-    Span { data: items.as_ptr(), count: items.len() }
-}
-
-unsafe extern "C" fn plan_list_push(slot: Slot, list: usize, id: usize) {
-    unsafe { equivalence(slot) }.lists[list].push(id);
-}
-
-unsafe extern "C" fn plan_list_clear(slot: Slot, list: usize) {
-    unsafe { equivalence(slot) }.lists[list].clear();
-}
-
-unsafe extern "C" fn plan_list_sort(slot: Slot, list: usize) {
-    unsafe { equivalence(slot) }.lists[list].sort_unstable();
-}
-
-unsafe extern "C" fn plan_seen_clear(slot: Slot) {
-    unsafe { equivalence(slot) }.seen.clear();
-}
-
-unsafe extern "C" fn plan_visit(slot: Slot, id: usize) -> u32 {
-    u32::from(unsafe { equivalence(slot) }.seen.insert(id))
-}
-
-unsafe extern "C" fn plan_push(slot: Slot, id: usize) {
-    unsafe { equivalence(slot) }.pending.push(id);
-}
-
-unsafe extern "C" fn plan_pop(slot: Slot) -> usize {
-    unsafe { equivalence(slot) }.pending.pop().unwrap_or(usize::MAX)
-}
-
-unsafe extern "C" fn plan_atoms_clear(slot: Slot, side: usize) {
-    unsafe { equivalence(slot) }.atoms[side].clear();
-}
-
-unsafe extern "C" fn plan_atom_insert(slot: Slot, side: usize, id: usize) {
-    let plan = unsafe { equivalence(slot) };
-    let atoms = &mut plan.atoms[side];
-    match plan.sources[id] {
-        EncodedClause::Facts(facts) => atoms.extend(facts.iter().map(Conjunct::Fact)),
-        _ => { atoms.insert(Conjunct::Node(id)); }
-    }
-}
-
-unsafe extern "C" fn plan_atoms_subset(slot: Slot, left: usize, right: usize) -> u32 {
-    let atoms = &unsafe { equivalence(slot) }.atoms;
-    u32::from(atoms[left].is_subset(&atoms[right]))
-}
-
-unsafe extern "C" fn plan_build(slot: Slot, search: Slot, count: usize) -> Graph {
-    let Equivalence { mut sources, .. } = std::mem::take(unsafe { equivalence(slot) });
-    sources.truncate(count);
-    let search = unsafe { context(search) };
-    *search = Context::new(sources.into_iter());
-    search.graph()
-}
-
-#[repr(C)]
-struct EquivalenceHost {
-    node: unsafe extern "C" fn(Slot, usize) -> QueryNode,
-    write: unsafe extern "C" fn(Slot, usize, usize, QueryNode),
-    append: unsafe extern "C" fn(Slot, QueryNode) -> usize,
-    gate_get: unsafe extern "C" fn(Slot, QueryNode) -> usize,
-    gate_put: unsafe extern "C" fn(Slot, QueryNode, usize),
-    size: unsafe extern "C" fn(Slot) -> usize,
-    indices: unsafe extern "C" fn(Slot, usize) -> Span,
-    lists: unsafe extern "C" fn(Slot, usize),
-    list: unsafe extern "C" fn(Slot, usize) -> Span,
-    list_push: unsafe extern "C" fn(Slot, usize, usize),
-    list_clear: unsafe extern "C" fn(Slot, usize),
-    list_sort: unsafe extern "C" fn(Slot, usize),
-    seen_clear: unsafe extern "C" fn(Slot),
-    visit: unsafe extern "C" fn(Slot, usize) -> u32,
-    push: unsafe extern "C" fn(Slot, usize),
-    pop: unsafe extern "C" fn(Slot) -> usize,
-    atoms_clear: unsafe extern "C" fn(Slot, usize),
-    atom_insert: unsafe extern "C" fn(Slot, usize, usize),
-    atoms_subset: unsafe extern "C" fn(Slot, usize, usize) -> u32,
-    build: unsafe extern "C" fn(Slot, Slot, usize) -> Graph,
 }
 
 pub(super) fn equivalent(left: &Clause, right: &Clause) -> bool {
     if left.key() == right.key() {
         return true;
     }
-    let (first, second, sources) = query_sources(left, right);
-    let count = sources.len();
-    let mut plan = Equivalence { sources: sources.nodes().collect(), ..Equivalence::default() };
+    let (first, second, mut nodes) = query_sources(left, right);
+    if first == second {
+        return true;
+    }
     let mut search = Context::default();
     let unsigned32 = super::Scalar::U32;
-    let preparation = EquivalenceHost {
-        node: plan_node,
-        write: plan_write,
-        append: plan_append,
-        gate_get: plan_gate_get,
-        gate_put: plan_gate_put,
-        size: plan_size,
-        indices: plan_indices,
-        lists: plan_lists,
-        list: plan_list,
-        list_push: plan_list_push,
-        list_clear: plan_list_clear,
-        list_sort: plan_list_sort,
-        seen_clear: plan_seen_clear,
-        visit: plan_visit,
-        push: plan_push,
-        pop: plan_pop,
-        atoms_clear: plan_atoms_clear,
-        atom_insert: plan_atom_insert,
-        atoms_subset: plan_atoms_subset,
-        build: plan_build,
-    };
     unsafe {
-        query_equivalent(first, second, (&mut plan as *mut Equivalence<'_>).cast(),
-            (&mut search as *mut Context<'_>).cast(), count, preparation, host(&unsigned32), reset_search) != 0
+        query_equivalent(
+            first,
+            second,
+            ptr::from_mut(&mut nodes).cast(),
+            ptr::from_mut(&mut search).cast(),
+            host(&unsigned32),
+            reset_search,
+        ) != 0
     }
 }
+
 fn host(unsigned32: &super::Scalar) -> Host {
     Host {
         pending_push,
