@@ -320,6 +320,41 @@ extern "C" void collect_residency_dependencies(address names,address cursor,Depe
     }
 }
 
+address residency_import_slot(address work,u64 index) on cpu {
+    return unsafe_address(address_bits(work)+index*size_of<ResidencyImportWork>());
+}
+
+extern "C" void import_residency_contracts(address context,ResidencyImportHost host) on cpu
+    requires nonzero(host.root) requires nonzero(host.begin)
+    requires nonzero(host.next) requires nonzero(host.reserve) {
+    address work=address();
+    u64 capacity=0u64;
+    u64 count=0u64;
+    ResidencyImportWork current=host.root(context);
+    while(address_bits(current.name.bytes)!=0u64){
+        host.begin(context,current);
+        ResidencyImportStep next=host.next(context,current.provider);
+        while(next.state!=ResidencyImportState::End){
+            if(next.state==ResidencyImportState::Failed){return;}
+            if(next.state==ResidencyImportState::Loaded){
+                if(count==capacity){
+                    capacity=max(4u64,capacity*2u64);
+                    work=host.reserve(context,capacity);
+                }
+                unsafe_position<ResidencyImportWork>(residency_import_slot(work,count))=next.work;
+                count+=1u64;
+            }
+            next=host.next(context,current.provider);
+        }
+        if(count==0u64){
+            current=host.root(context);
+        }else{
+            count-=1u64;
+            current=unsafe_position<ResidencyImportWork>(residency_import_slot(work,count));
+        }
+    }
+}
+
 bool same_residency_condition(address a,address b,ResidencyAlgebraHost host) on cpu
     requires nonzero(host.condition_equal) {
     return address_bits(a)!=0u64 && host.condition_equal(a,b)!=0;

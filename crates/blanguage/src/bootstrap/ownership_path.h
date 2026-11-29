@@ -1,4 +1,5 @@
 module bootstrap.ownership_path;
+import bootstrap.names;
 struct Cursor {u32 phase;u64 index;};
 enum ResidencyNeed:u32 {Inspect=0;Query=1;Yes=2;No=3;Left=4;Right=5;Conditional=6;Copy=7;Complete=8;Next=9;};
 struct ResidencyFacts {u32 selected;u32 truth;};
@@ -154,6 +155,19 @@ extern "C" void collect_residency_dependencies(address names,address cursor,Depe
     requires nonzero(host.next) requires nonzero(host.insert)
     requires nonzero(host.model) requires nonzero(host.residency)
     requires nonzero(host.walk);
+
+struct ResidencyImportWork { NameBytes name; address provider; };
+enum ResidencyImportState:u32 { End=0; Known=1; Loaded=2; Failed=3; };
+struct ResidencyImportStep { ResidencyImportState state; ResidencyImportWork work; };
+struct ResidencyImportHost {
+    cfn<ResidencyImportWork,address> root;
+    cfn<void,address,ResidencyImportWork> begin;
+    cfn<ResidencyImportStep,address,address> next;
+    cfn<address,address,u64> reserve;
+};
+extern "C" void import_residency_contracts(address context,ResidencyImportHost host) on cpu
+    requires nonzero(host.root) requires nonzero(host.begin)
+    requires nonzero(host.next) requires nonzero(host.reserve);
 
 enum ChoiceAction:u32 { Absent=0; Yes=1; No=2; Join=3; Select=4; };
 enum JoinAction:u32 { Keep=0; Copy=1; Clear=2; Extend=3; Select=4; };
