@@ -1,5 +1,6 @@
 module bootstrap.condition_index;
 import bootstrap.clause_storage;
+import bootstrap.fact_key;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
@@ -186,7 +187,26 @@ void condition_index_insert(address graph,address order,u64 key,NodeFields shape
 }
 
 struct ContractDecisionRow { OrderedNode links; address decision; };
-struct ContractDecisionKey { ContractDecision value; cfn<i32,address,address> compare_variable; };
+enum ContractVariableKind:u32 { Range=0; Atom=1; };
+struct ContractVariableKey { ContractVariableKind kind; FactKey payload; };
+struct ContractRangeKey { IdentityKey identity; u8 scalar; };
+struct OwnedContractDecision { ContractDecision decision; ContractVariableKey variable; };
+
+extern "C" i32 order_contract_variable(address left,address right) on cpu {
+    let a=unsafe_position<ContractVariableKey>(left).kind;
+    let b=unsafe_position<ContractVariableKey>(right).kind;
+    i32 order=ordered_word(u64(u32(a)),u64(u32(b)));
+    if(order!=i32(0)){return order;}
+    address first=unsafe_address(address_bits(left)+size_of<u64>());
+    address second=unsafe_address(address_bits(right)+size_of<u64>());
+    if(a==ContractVariableKind::Atom){return order_fact<0>(first,second);}
+
+    order=order_identity(first,second);
+    if(order!=i32(0)){return order;}
+    return ordered_word(u64(unsafe_position<ContractRangeKey>(first).scalar),
+                        u64(unsafe_position<ContractRangeKey>(second).scalar));
+}
+
 
 ContractDecisionCell decision_cell(ContractDecision value,usize index) on cpu {
     return unsafe_position<ContractDecisionCell>(
@@ -194,12 +214,9 @@ ContractDecisionCell decision_cell(ContractDecision value,usize index) on cpu {
 }
 
 extern "C" i32 decision_compare(address key,address entry) on cpu {
-    let query=unsafe_position<ContractDecisionKey>(key);
+    let left=unsafe_position<ContractDecision>(key);
     let right=unsafe_position<ContractDecision>(unsafe_position<address>(entry));
-    let left=query.value;
-    let compare=query.compare_variable;
-    if(compare==cfn<i32,address,address>()){abort();return i32(0);}
-    i32 order=compare(left.variable,right.variable);
+    i32 order=order_contract_variable(left.variable,right.variable);
     if(order!=i32(0)){return order;}
 
     usize index=0u64;
@@ -215,28 +232,22 @@ extern "C" i32 decision_compare(address key,address entry) on cpu {
     return ordered_word(left.count,right.count);
 }
 
-extern "C" usize intern_contract_decision(
-    address tree,ContractDecision value,usize variable_bytes,cfn<i32,address,address> compare_variable
-) on cpu requires nonzero(compare_variable) {
-    ContractDecisionKey key=ContractDecisionKey(value,compare_variable);
+extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu {
     let stride=size_of<ContractDecisionRow>();
-    let place=ordered_tree_seek(tree,stride,address_of(key),c_function(decision_compare));
+    let place=ordered_tree_seek(tree,stride,address_of(value),c_function(decision_compare));
     let rows=unsafe_position<OrderedTree>(tree);
     if(place.entry!=address()){
         return (address_bits(place.entry)-address_bits(rows.records)-size_of<OrderedNode>())/stride+2u64;
     }
 
-    // Windows x64 heap and the payload offset preserve the typed variable alignment.
-    let variable_offset=(size_of<ContractDecision>()+15u64)&~15u64;
-    let cells_offset=variable_offset+((variable_bytes+7u64)&~7u64);
     let cells_bytes=value.count*size_of<ContractDecisionCell>();
-    address saved=HeapAlloc(GetProcessHeap(),0,cells_offset+cells_bytes);
+    address saved=HeapAlloc(GetProcessHeap(),0,size_of<OwnedContractDecision>()+cells_bytes);
     if(saved==address()){abort();return 0u64;}
-    address variable=unsafe_address(address_bits(saved)+variable_offset);
-    address cells=unsafe_address(address_bits(saved)+cells_offset);
-    RtlMoveMemory(variable,value.variable,variable_bytes);
+    address variable=address_of(unsafe_position<OwnedContractDecision>(saved).variable);
+    address cells=unsafe_address(address_bits(saved)+size_of<OwnedContractDecision>());
+    RtlMoveMemory(variable,value.variable,size_of<ContractVariableKey>());
     RtlMoveMemory(cells,value.cells,cells_bytes);
-    unsafe_position<ContractDecision>(saved)=ContractDecision(variable,cells,value.count);
+    unsafe_position<OwnedContractDecision>(saved).decision=ContractDecision(variable,cells,value.count);
 
     // The tree may grow. Its numbered rows point to fixed decision allocations.
     address entry=ordered_tree_insert_slot(tree,stride,place.parent,place.order);

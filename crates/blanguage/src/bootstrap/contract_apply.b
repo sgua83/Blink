@@ -120,11 +120,11 @@ bool earlier_end(ContractDecisionCell a,ContractDecisionCell b) on cpu {
 }
 
 address split_apply_operands(
-    address decisions,ApplyWork work,inout ApplyBuffer pairs,cfn<i32,address,address> compare
-) on cpu requires nonzero(compare) {
+    address decisions,ApplyWork work,inout ApplyBuffer pairs
+) on cpu {
     let left=contract_decision_at(decisions,work.left);
     let right=contract_decision_at(decisions,work.right);
-    let order=compare(left.variable,right.variable);
+    let order=order_contract_variable(left.variable,right.variable);
     pairs.count=0u64;
     if(order!=i32(0)){
         let split=order<i32(0)?left:right;
@@ -151,9 +151,8 @@ address split_apply_operands(
 }
 
 usize evaluate_apply(
-    address decisions,inout ContractOperationMemo memo,usize variable_bytes,ApplyWork root,
-    cfn<i32,address,address> compare
-) on cpu requires nonzero(compare) {
+    address decisions,inout ContractOperationMemo memo,ApplyWork root
+) on cpu {
     let cached=apply_answer(memo,root);
     if(cached!=0u64){return cached-1u64;}
 
@@ -181,7 +180,7 @@ usize evaluate_apply(
             remember_apply_answer(memo,work,value);
             continue;
         }
-        let variable=split_apply_operands(decisions,work,pairs,compare);
+        let variable=split_apply_operands(decisions,work,pairs);
         if(work.ready==0){
             work.ready=1;
             push_apply_work(pending,work);
@@ -201,7 +200,7 @@ usize evaluate_apply(
                 unsafe_position<ContractDecisionCell>(slot)=ContractDecisionCell(pair.low,pair.high,child);
                 index+=1u64;
             }
-            value=normalize_contract_decision(decisions,ContractDecision(variable,cells.data,cells.count),variable_bytes,compare);
+            value=normalize_contract_decision(decisions,ContractDecision(variable,cells.data,cells.count));
             remember_apply_answer(memo,work,value);
         }
     }
@@ -212,16 +211,15 @@ usize evaluate_apply(
 }
 
 extern "C" usize apply_contract_decisions(
-    address decisions,address memo,usize variable_bytes,usize left,usize right,u32 either,
-    cfn<i32,address,address> compare
-) on cpu requires nonzero(compare) {
-    return evaluate_apply(decisions,unsafe_position<ContractOperationMemo>(memo),variable_bytes,
-        apply_work(left,right,either),compare);
+    address decisions,address memo,usize left,usize right,u32 either
+) on cpu {
+    return evaluate_apply(decisions,unsafe_position<ContractOperationMemo>(memo),
+        apply_work(left,right,either));
 }
 
 extern "C" usize normalize_contract_decision(
-    address decisions,ContractDecision value,usize variable_bytes,cfn<i32,address,address> compare
-) on cpu requires nonzero(compare) {
+    address decisions,ContractDecision value
+) on cpu {
     usize merged=0u64;
     usize index=0u64;
     while(index<value.count){
@@ -239,7 +237,7 @@ extern "C" usize normalize_contract_decision(
         index+=1u64;
     }
     if(merged==1u64){return read_decision_cell(value,0u64).child;}
-    return intern_contract_decision(decisions,ContractDecision(value.variable,value.cells,merged),variable_bytes,compare);
+    return intern_contract_decision(decisions,ContractDecision(value.variable,value.cells,merged));
 }
 
 extern "C" void drop_contract_operations(address memo) on cpu {
@@ -256,8 +254,8 @@ void push_negate_work(inout ApplyBuffer pending,usize node,u32 ready) on cpu {
 }
 
 extern "C" usize negate_contract_decision(
-    address decisions,address memo,usize variable_bytes,usize root,cfn<i32,address,address> compare
-) on cpu requires nonzero(compare) {
+    address decisions,address memo,usize root
+) on cpu {
     let cached=contract_memo_negative(memo,root);
     if(cached!=18446744073709551615u64){return cached;}
 
@@ -287,7 +285,7 @@ extern "C" usize negate_contract_decision(
                 index+=1u64;
             }
             let inverse=normalize_contract_decision(decisions,
-                ContractDecision(decision.variable,cells.data,cells.count),variable_bytes,compare);
+                ContractDecision(decision.variable,cells.data,cells.count));
             remember_contract_negative(memo,work.node,inverse);
             remember_contract_negative(memo,inverse,work.node);
         }

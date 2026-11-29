@@ -193,8 +193,7 @@ pub(super) struct DecisionTree {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_apply::normalize_contract_decision"]
-    fn normalize_decision(tree: &mut DecisionTree, key: Decision, variable_bytes: usize,
-        compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32) -> usize;
+    fn normalize_decision(tree: &mut DecisionTree, key: Decision) -> usize;
     #[link_name = "bootstrap.condition_index::contract_decision_at"]
     fn decision_at(tree: &DecisionTree, node: usize) -> Decision;
     #[link_name = "bootstrap.condition_index::drop_contract_decisions"]
@@ -205,16 +204,10 @@ unsafe extern "C" {
 unsafe impl Send for DecisionTree {}
 unsafe impl Sync for DecisionTree {}
 
-unsafe extern "C" fn compare_decision_variable(left: Borrowed, right: Borrowed) -> i32 {
-    unsafe { (&*left.cast::<Variable>()).cmp(&*right.cast::<Variable>()) as i32 }
-}
-
 impl DecisionTree {
     fn normalize(&mut self, variable: &Variable, cells: &mut [DecisionCell]) -> usize {
-        // The B owner copies only Copy payloads and reserves 16-byte alignment.
-        const { assert!(std::mem::align_of::<Variable>() <= 16); }
         let key = Decision { variable: borrow(variable), cells: cells.as_mut_ptr(), count: cells.len() };
-        unsafe { normalize_decision(self, key, std::mem::size_of::<Variable>(), compare_decision_variable) }
+        unsafe { normalize_decision(self, key) }
     }
 
     fn get(&self, node: usize) -> Decision {
@@ -256,8 +249,8 @@ unsafe impl Sync for OperationMemo {}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_apply::apply_contract_decisions"]
-    fn apply_decisions(decisions: &mut DecisionTree, memo: &mut OperationMemo, variable_bytes: usize,
-        left: usize, right: usize, either: u32, compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32) -> usize;
+    fn apply_decisions(decisions: &mut DecisionTree, memo: &mut OperationMemo,
+        left: usize, right: usize, either: u32) -> usize;
     #[link_name = "bootstrap.contract_apply::drop_contract_operations"]
     fn drop_operations(memo: &mut OperationMemo);
 }
@@ -279,21 +272,18 @@ impl Drop for OperationMemo {
 
 pub(super) fn operation(normal: &mut Normalizer, a: usize, b: usize, or: bool) -> usize {
     unsafe {
-        apply_decisions(&mut normal.decisions, &mut normal.operations, std::mem::size_of::<Variable>(),
-            a, b, u32::from(or), compare_decision_variable)
+        apply_decisions(&mut normal.decisions, &mut normal.operations, a, b, u32::from(or))
     }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_apply::negate_contract_decision"]
-    fn negate_decision(decisions: &mut DecisionTree, memo: &mut ClauseMemo, variable_bytes: usize,
-        root: usize, compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32) -> usize;
+    fn negate_decision(decisions: &mut DecisionTree, memo: &mut ClauseMemo, root: usize) -> usize;
 }
 
 pub(super) fn not(normal: &mut Normalizer, root: usize) -> usize {
     unsafe {
-        negate_decision(&mut normal.decisions, &mut normal.memo, std::mem::size_of::<Variable>(),
-            root, compare_decision_variable)
+        negate_decision(&mut normal.decisions, &mut normal.memo, root)
     }
 }
 

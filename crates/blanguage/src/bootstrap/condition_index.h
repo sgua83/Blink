@@ -32,8 +32,7 @@ extern "C" void remember_contract_negative(address memo,u64 node,u64 negative) o
 struct ContractDecisionCell { u64 low; u64 high; usize child; };
 struct ContractDecision { address variable; address cells; usize count; };
 
-extern "C" usize intern_contract_decision(
-    address tree,ContractDecision value,usize variable_bytes,cfn<i32,address,address> compare_variable
-) on cpu requires nonzero(compare_variable);
+extern "C" i32 order_contract_variable(address left,address right) on cpu;
+extern "C" usize intern_contract_decision(address tree,ContractDecision value) on cpu;
 extern "C" ContractDecision contract_decision_at(address tree,usize node) on cpu;
 extern "C" void drop_contract_decisions(address tree) on cpu;

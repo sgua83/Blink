@@ -4,8 +4,9 @@ use super::*;
 mod native;
 use std::{ffi::c_void, ptr};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-// Typed bounds already use the scalar ordered-bit domain, including floats.
+// The B owner compares this C layout using the existing identity and fact keys.
+#[derive(Clone, Copy)]
+#[repr(C, u32)]
 enum Variable { Range(ValueIdentity, Scalar), Atom(Fact) }
 impl Variable {
     fn end(self) -> u128 { match self { Self::Range(_, scalar) => u128::from(scalar.bit_mask())+1, Self::Atom(_) => 2 } }
