@@ -246,10 +246,7 @@ extern "C" FactScalarView inspect_fact_scalar(address scalar) on cpu {
     bool signed = tag == BuiltinScalar::I8 || tag == BuiltinScalar::I16 || tag == BuiltinScalar::I32 || tag == BuiltinScalar::I64;
     bool floating = tag == BuiltinScalar::F32 || tag == BuiltinScalar::F64;
     u32 kind = floating ? 2 : signed ? 1 : tag == BuiltinScalar::Bool ? 3 : 0;
-    u32 width = 32;
-    if (tag == BuiltinScalar::U8 || tag == BuiltinScalar::I8) { width = 8; }
-    else if (tag == BuiltinScalar::U16 || tag == BuiltinScalar::I16) { width = 16; }
-    else if (tag == BuiltinScalar::U64 || tag == BuiltinScalar::I64 || tag == BuiltinScalar::F64) { width = 64; }
+    u32 width = scalar_storage_bits(u32(tag));
     u64 mask = 18446744073709551615u64 >> u64(64 - width);
     u64 bias = signed ? 1u64 << u64(width - 1) : 0u64;
     return FactScalarView(kind,width,mask,bias);

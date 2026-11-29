@@ -17,8 +17,8 @@ extern "C" MipExtent mip_extent(MipExtent base, u32 level) on cpu {
 
 extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
-    cfn<u32,address,StageSpan,usize> ensures memory(read) scalar_bytes) on cpu
-    requires nonzero(inspect) requires nonzero(scalar_bytes) {
+    cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu
+    requires nonzero(inspect) requires nonzero(scalar_type) {
     u32 lane_bytes = 0;
     usize at = 0u64;
     while (at < code.count) {
@@ -27,7 +27,7 @@ extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
             u32 bytes = 0;
             usize index = 0u64;
             while (index < instruction.first.count) {
-                u32 size = scalar_bytes(registers, instruction.first, index);
+                u32 size = scalar_storage_bits(u32(scalar_type(registers, instruction.first, index))) / 8;
                 u32 field = ((size + 3) / 4) * 4;
                 bytes = instruction.operand == u32(CollectiveOperation::Sum) ? max(bytes, field) : bytes + field;
                 index += 1u64;
@@ -427,7 +427,7 @@ extern "C" SubgroupFlags subgroup_flags(u32 used) on cpu {
 }
 
 extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append_only,
-    StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_bytes) {
+    StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_type) {
     u32 used = initial;
     usize index = 0u64;
     while (index < source.code.count && (append_only == 0 || used == 0)) {
@@ -435,7 +435,7 @@ extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append
         if (instruction.kind == StageInstruction::Subgroup && append_only == 0) {
             used |= 1 << instruction.operand;
             if (source.registers != address() && (used & SUBGROUP_EXTENDED) == 0
-                && host.scalar_bytes(source.registers, instruction.index) != 4) {
+                && scalar_storage_bits(u32(host.scalar_type(source.registers, instruction.index))) != 32) {
                 used |= SUBGROUP_EXTENDED;
             }
         } else if (instruction.kind == StageInstruction::Append) {
@@ -452,7 +452,7 @@ extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append
 extern "C" u32 program_subgroup_uses(StageSpan stages, u32 append_only,
     cfn<StageSubgroupSource,StageSpan,usize> ensures memory(read) stage,
     StageSubgroupHost host) on cpu
-    requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_bytes) {
+    requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_type) {
     u32 used = 0;
     usize index = 0u64;
     while (index < stages.count && (append_only == 0 || used == 0)) {

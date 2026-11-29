@@ -147,8 +147,8 @@ struct StageInstructionFields {
 };
 extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
-    cfn<u32,address,StageSpan,usize> ensures memory(read) scalar_bytes) on cpu
-    requires nonzero(inspect) requires nonzero(scalar_bytes);
+    cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu
+    requires nonzero(inspect) requires nonzero(scalar_type);
 extern "C" u32 tile_uses(StageSpan code, u32 has_tiles,
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
     address output, cfn<void,address,usize> include) on cpu
@@ -169,14 +169,14 @@ extern "C" SubgroupFlags subgroup_flags(u32 used) on cpu;
 struct StageSubgroupSource { StageSpan code; address registers; };
 struct StageSubgroupHost {
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect;
-    cfn<u32,address,usize> ensures memory(read) scalar_bytes;
+    cfn<BuiltinScalar,address,usize> ensures memory(read) scalar_type;
 };
 extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append_only,
-    StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_bytes);
+    StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_type);
 extern "C" u32 program_subgroup_uses(StageSpan stages, u32 append_only,
     cfn<StageSubgroupSource,StageSpan,usize> ensures memory(read) stage,
     StageSubgroupHost host) on cpu
-    requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_bytes);
+    requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_type);
 
 enum StorageInstruction : u32 { Ordinary = 0; Read = 1; Components = 2; Collective = 3; Publish = 4; Barrier = 5; Preserve = 6; Block = 7; };
 struct StorageStep {

@@ -1,4 +1,5 @@
 module bootstrap.contract_condition;
+import codec.builtin_type;
 
 address nil() on cpu {return unsafe_address(0u64);}
 bool empty(address value) on cpu {return address_bits(value)==0u64;}
@@ -21,16 +22,12 @@ bool comparison(Bytes op) on cpu {
     return text_is(op,61,61,2u64)||text_is(op,33,61,2u64)||text_is(op,60,0,1u64)
         ||text_is(op,62,0,1u64)||text_is(op,60,61,2u64)||text_is(op,62,61,2u64);
 }
-u32 scalar_width(u32 scalar) on cpu {
-    if(scalar==4||scalar==5||scalar==6){return 64;}
-    if(scalar==7||scalar==8){return 8;}if(scalar==9||scalar==10){return 16;}return 32;
-}
 ScalarEncoding encoding(u32 scalar) on cpu {
     ScalarKind kind=ScalarKind::Unsigned;
     if(scalar==0||scalar==6){kind=ScalarKind::Float;}
     else if(scalar==2||scalar==5||scalar==8||scalar==10){kind=ScalarKind::Signed;}
     else if(scalar==3){kind=ScalarKind::Boolean;}
-    return ScalarEncoding(kind,scalar_width(scalar));
+    return ScalarEncoding(kind,scalar_storage_bits(scalar));
 }
 u32 literal_scalar(LiteralKind kind) on cpu {
     if(kind==LiteralKind::F32){return 0;}if(kind==LiteralKind::F64){return 6;}
@@ -77,7 +74,7 @@ TypeResult number_type(address context,Bytes text,bool negative,Host host) on cp
     requires nonzero(host.scalar_type)
 {
     Literal decoded=number_value(context,text,negative,host);if(decoded.error!=LiteralError::None){return failed_type();}
-    u32 scalar=literal_scalar(decoded.kind);return TypeResult(host.scalar_type(scalar,1u64),scalar_width(scalar)==32 ? 1 : 0,1);
+    u32 scalar=literal_scalar(decoded.kind);return TypeResult(host.scalar_type(scalar,1u64),scalar_storage_bits(scalar)==32 ? 1 : 0,1);
 }
 Term number_term(address context,address original,Bytes text,bool negative,Host host) on cpu
     requires nonzero(host.bits)
@@ -89,7 +86,7 @@ Term number_term(address context,address original,Bytes text,bool negative,Host 
 {
     Literal decoded=number_value(context,text,negative,host);if(decoded.error!=LiteralError::None){return failed();}
     u32 scalar=literal_scalar(decoded.kind);
-    return scalar_term(original,scalar,decoded.bits,scalar_width(scalar)==32 ? 1 : 0,host);
+    return scalar_term(original,scalar,decoded.bits,scalar_storage_bits(scalar)==32 ? 1 : 0,host);
 }
 Term cast_term(Term term,u32 scalar,Host host) on cpu
     requires nonzero(host.bits)
@@ -111,7 +108,7 @@ Term cast_term(Term term,u32 scalar,Host host) on cpu
     u64 i=0u64;while(i<value.count){
         u64 current=bit_at(value.bits,i);
         if(source.scalar==scalar){
-            u32 width=scalar_width(scalar);if(width<64){current=current&((1u64<<u64(width))-1u64);}host.push_bit(bits,current);
+            u32 width=scalar_storage_bits(scalar);if(width<64){current=current&((1u64<<u64(width))-1u64);}host.push_bit(bits,current);
         }
         else {
             FoldedCast casted=cast(encoding(source.scalar),encoding(scalar),current);
@@ -249,7 +246,8 @@ Term binary_identity(address context,address value,Node node,Term left_input,Ter
                 u64 i=0u64;while(i<info.components){
                     u64 x=host.broadcast_bit(a_value.left,i);u64 y=host.broadcast_bit(b_value.left,i);u64 folded=0u64;
                     if(rule.operation!=0){
-                        folded=binary(binary_operation(rule.operation),scalar_width(rule.scalar),encoding(rule.scalar).kind==ScalarKind::Signed ? 1 : 0,x,y);
+                        ScalarEncoding scalar=encoding(rule.scalar);
+                        folded=binary(binary_operation(rule.operation),scalar.width,scalar.kind==ScalarKind::Signed ? 1 : 0,x,y);
                     }
                     else {
                         if(y==0u64){host.fail(context,4,node.text);host.drop_bits(bits);host.drop_type(ty);drop_term(left,host);drop_term(right,host);return failed();}

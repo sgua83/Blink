@@ -58,6 +58,13 @@ extern "C" BuiltinType recognize(address name, u64 length) on cpu {
     return BuiltinType(BuiltinKind::Missing, BuiltinScalar::F32, 0, 0);
 }
 
+u32 scalar_storage_bits(u32 scalar) on cpu {
+    if (scalar == u32(BuiltinScalar::U8) || scalar == u32(BuiltinScalar::I8)) { return 8; }
+    if (scalar == u32(BuiltinScalar::U16) || scalar == u32(BuiltinScalar::I16)) { return 16; }
+    if (scalar == u32(BuiltinScalar::U64) || scalar == u32(BuiltinScalar::I64) || scalar == u32(BuiltinScalar::F64)) { return 64; }
+    return 32;
+}
+
 extern "C" u64 collective_identity(CollectiveOperation operation, u32 width,
     u32 signed, u32 floating) on cpu {
     if (operation == CollectiveOperation::Sum || operation == CollectiveOperation::BitOr

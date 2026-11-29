@@ -428,7 +428,7 @@ impl Stage {
         unsafe {
             tile_scratch_bytes(
                 width, StageSpan::borrow(&self.code), std::ptr::from_ref(&self.registers).cast(),
-                stage_instruction, scratch_field_bytes,
+                stage_instruction, scratch_field_type,
             )
         }
     }
@@ -461,16 +461,16 @@ unsafe extern "C" {
     fn tile_scratch_bytes(
         width: u32, code: StageSpan, registers: *const c_void,
         inspect: unsafe extern "C" fn(StageSpan, usize) -> StageInstructionFields,
-        scalar_bytes: unsafe extern "C" fn(*const c_void, StageSpan, usize) -> u32,
+        scalar_type: unsafe extern "C" fn(*const c_void, StageSpan, usize) -> crate::builtin_types::ScalarCode,
     ) -> u64;
 }
 
-unsafe extern "C" fn scratch_field_bytes(
+unsafe extern "C" fn scratch_field_type(
     registers: *const c_void, results: StageSpan, index: usize,
-) -> u32 {
+) -> crate::builtin_types::ScalarCode {
     let registers = unsafe { &*registers.cast::<Vec<Scalar>>() };
     let (_, reg) = unsafe { *results.data.cast::<(u32, Reg)>().add(index) };
-    registers[reg].size()
+    registers[reg].into()
 }
 
 impl Inst {

@@ -1609,11 +1609,11 @@ struct StageSubgroupSource {
 #[repr(C)]
 struct StageSubgroupHost {
     inspect: unsafe extern "C" fn(StageSpan, usize) -> StageInstructionFields,
-    scalar_bytes: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    scalar_type: unsafe extern "C" fn(*const c_void, usize) -> crate::builtin_types::ScalarCode,
 }
 
 const STAGE_SUBGROUP_HOST: StageSubgroupHost = StageSubgroupHost {
-    inspect: stage_instruction, scalar_bytes: subgroup_scalar_bytes,
+    inspect: stage_instruction, scalar_type: subgroup_scalar_type,
 };
 
 fn stage_subgroup_uses(code: &[Inst], append_only: bool) -> u32 {
@@ -1637,8 +1637,8 @@ fn subgroup_flags(used: u32) -> SubgroupCapabilities {
     unsafe { b_subgroup_flags(used).into() }
 }
 
-unsafe extern "C" fn subgroup_scalar_bytes(registers: *const c_void, result: usize) -> u32 {
-    unsafe { &*registers.cast::<Scalar>().add(result) }.size()
+unsafe extern "C" fn subgroup_scalar_type(registers: *const c_void, result: usize) -> crate::builtin_types::ScalarCode {
+    unsafe { *registers.cast::<Scalar>().add(result) }.into()
 }
 
 unsafe extern "C" {

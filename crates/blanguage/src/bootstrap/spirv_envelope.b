@@ -178,10 +178,7 @@ extern "C" u64 encode(Envelope input, address interfaces, u64 count, address wor
 struct ScalarDefinition { u32 opcode; u32 width; u32 signed; };
 
 ScalarDefinition scalar_definition(BuiltinScalar scalar) on cpu {
-    u32 width = 32;
-    if (scalar == BuiltinScalar::U64 || scalar == BuiltinScalar::I64 || scalar == BuiltinScalar::F64) { width = 64; }
-    if (scalar == BuiltinScalar::U8 || scalar == BuiltinScalar::I8) { width = 8; }
-    if (scalar == BuiltinScalar::U16 || scalar == BuiltinScalar::I16) { width = 16; }
+    u32 width = scalar_storage_bits(u32(scalar));
     u32 signed = u32(scalar == BuiltinScalar::I8 || scalar == BuiltinScalar::I16 || scalar == BuiltinScalar::I32 || scalar == BuiltinScalar::I64);
     u32 opcode = 21;
     if (scalar == BuiltinScalar::F32 || scalar == BuiltinScalar::F64) { opcode = 22; }

@@ -12,6 +12,7 @@ enum TexelFormat:u32 {
 };
 struct BuiltinType { BuiltinKind kind; BuiltinScalar scalar; u32 rows; u32 columns; };
 extern "C" BuiltinType recognize(address name, u64 length) on cpu;
+u32 scalar_storage_bits(u32 scalar) on cpu;
 
 u8 name_byte(address name, u64 index) on cpu;
 
