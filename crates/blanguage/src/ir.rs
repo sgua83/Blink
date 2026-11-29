@@ -13,7 +13,7 @@ mod properties;
 pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths};
 pub use layout::interface_layout_json;
 #[cfg(feature = "compiler")]
-pub(crate) use layout::ExpandedLayout;
+pub(crate) use layout::{ExpandedLayout, dll_identifier};
 mod external;
 pub(crate) use external::DatasetBorrow;
 #[cfg(feature = "compiler")]

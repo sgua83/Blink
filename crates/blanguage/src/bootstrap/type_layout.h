@@ -1,5 +1,7 @@
 module bootstrap.type_layout;
 import codec.type_layout;
+import codec.layout;
+import codec.builtin_type;
 
 enum StorageMode:u32 { Borrow=0; CleanupBorrow=1; CleanupRequirement=2; };
 enum StorageNeed:u32 {
@@ -79,3 +81,23 @@ extern "C" MemberSelection source_member(address value, Text name, MemberHost ho
 struct VariantMember { u32 present; u32 discriminant; };
 extern "C" VariantMember declared_variant(address value, Text name, usize count,
     cfn<PathEntry,address,Child,usize> ensures memory(read) entry) on cpu requires nonzero(entry);
+
+struct DllComponent { BuiltinScalar scalar; u32 offset; u32 size; };
+struct DllText {
+    address output;
+    cfn<void,address,LayoutText> append;
+};
+struct DllLayoutHost {
+    DllText c;
+    DllText rust;
+    cfn<LayoutMatchNode,address> shape;
+    cfn<LayoutField,address,u64> field;
+    cfn<address,address> array_element;
+    cfn<u32,address,u64> value;
+    cfn<DllComponent,address,u64> component;
+};
+extern "C" bool dll_identifier(LayoutText name) on cpu;
+extern "C" LayoutText dll_write_layout(address ty, LayoutText name, DllLayoutHost host) on cpu
+    requires nonzero(host.c.append) requires nonzero(host.rust.append)
+    requires nonzero(host.shape) requires nonzero(host.field) requires nonzero(host.array_element)
+    requires nonzero(host.value) requires nonzero(host.component);

@@ -497,6 +497,89 @@ unsafe extern "C" fn match_node(value: *const c_void) -> LayoutMatchNode {
     }
 }
 
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct DllComponent {
+    scalar: crate::builtin_types::ScalarCode,
+    offset: u32,
+    size: u32,
+}
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct DllText {
+    output: *mut c_void,
+    append: unsafe extern "C" fn(*mut c_void, Text),
+}
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct DllLayoutHost {
+    c: DllText,
+    rust: DllText,
+    shape: unsafe extern "C" fn(*const c_void) -> LayoutMatchNode,
+    field: unsafe extern "C" fn(*const c_void, usize) -> LayoutField,
+    array_element: unsafe extern "C" fn(*const c_void) -> *const c_void,
+    value: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    component: unsafe extern "C" fn(*const c_void, usize) -> DllComponent,
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.type_layout::dll_identifier"]
+    fn b_dll_identifier(name: Text) -> bool;
+    #[link_name = "bootstrap.type_layout::dll_write_layout"]
+    fn b_dll_write_layout(ty: *const c_void, name: Text, host: DllLayoutHost) -> Text;
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" fn dll_append(output: *mut c_void, text: Text) {
+    unsafe { &mut *output.cast::<String>() }.push_str(unsafe { text.as_str() });
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" fn dll_component(ty: *const c_void, index: usize) -> DllComponent {
+    let (scalar, offset) = unsafe { &*ty.cast::<Ty>() }.components[index];
+    DllComponent { scalar: scalar.into(), offset, size: scalar.size() }
+}
+
+#[cfg(feature = "compiler")]
+fn invalid_dll_identifier(value: &str) -> Box<dyn std::error::Error> {
+    format!("DLL 接口标识符需要 ASCII 字母、数字和下划线：{value}").into()
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn dll_identifier(value: &str) -> Result<&str, Box<dyn std::error::Error>> {
+    if unsafe { b_dll_identifier(value.into()) } {
+        Ok(value)
+    } else {
+        Err(invalid_dll_identifier(value))
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl Ty {
+    pub(crate) fn append_dll_layout(
+        &self, name: &str, c: &mut String, rust: &mut String,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let host = DllLayoutHost {
+            c: DllText { output: ptr::from_mut(c).cast(), append: dll_append },
+            rust: DllText { output: ptr::from_mut(rust).cast(), append: dll_append },
+            shape: match_node,
+            field,
+            array_element: array,
+            value,
+            component: dll_component,
+        };
+        let invalid = unsafe { b_dll_write_layout(ptr::from_ref(self).cast(), name.into(), host) };
+        if invalid.bytes.is_null() {
+            Ok(())
+        } else {
+            Err(invalid_dll_identifier(unsafe { invalid.as_str() }))
+        }
+    }
+}
+
 unsafe extern "C" fn argument_type(value: *const c_void, index: usize) -> *const c_void {
     let ty = unsafe { &*value.cast::<Ty>() };
     ptr::from_ref(&ty.arguments[index]).cast()
