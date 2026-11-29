@@ -2143,7 +2143,7 @@ extern "C" ParallelBuildStep parallel_build_step(LocalCursor state,ParallelBuild
   if(cursor.phase==9){cursor.phase=10;return ParallelBuildStep(cursor,ParallelBuildNeed::Frame,0);}
   if(cursor.phase==10){cursor.phase=11;if(facts.frame!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::FrameUse,0);}}
   if(cursor.phase==11){cursor.phase=12;if(facts.used!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::BindFrame,facts.has_native!=0?facts.native_frame:(facts.uniform_bytes+7)&4294967288);}}
-  if(cursor.phase==12){cursor.phase=13;if(facts.used==0){return ParallelBuildStep(cursor,ParallelBuildNeed::Scope,0);}}
+  if(cursor.phase==12){cursor.phase=13;if(facts.used==0&&facts.scope==0){return ParallelBuildStep(cursor,ParallelBuildNeed::Scope,0);}}
   if(cursor.phase==13){cursor.phase=20;return ParallelBuildStep(cursor,ParallelBuildNeed::Seal,0);}
   if(cursor.phase==20){cursor.phase=21;if(facts.used!=0||facts.scope!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::BindScope,0);}}
   if(cursor.phase==21){cursor.phase=22;if(facts.used!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::CommitFrame,0);}}

@@ -763,7 +763,10 @@ async fn expand_stages(
                     ParallelBuildNeed::Tiles=>{tiles=b.lower_tiles(statement.span())?;control.tiles=u32::from(!tiles.is_empty());},
                     ParallelBuildNeed::BadSparseTile=>return d.source.fail(statement.span(),"B250","where 稀疏域尚未定义 tile 邻接与发布语义"),
                     ParallelBuildNeed::Selection=>{let selection=selection.unwrap();b.reads.insert(selection.binding);b.cross_access.insert(selection.binding);},
-                    ParallelBuildNeed::Frame=>control.frame=u32::from(b.application.as_ref().and_then(|context|context.frame.as_ref()).is_some()),
+                    ParallelBuildNeed::Frame => {
+                        control.frame = u32::from(b.application.as_ref().and_then(|context| context.frame.as_ref()).is_some());
+                        control.scope = u32::from(!b.view_model.uses.is_empty() || !b.view_model.calls.is_empty());
+                    },
                     ParallelBuildNeed::FrameUse=>control.used=u32::from(ir::dataflow::parallel_frame_used(&b.code,b.application.as_ref().unwrap().frame.as_ref().unwrap())),
                     ParallelBuildNeed::BindFrame=>{let frame=b.application.as_ref().unwrap().frame.as_ref().unwrap();b.code.splice(0..0,[Inst::new(InstKind::Uniform(frame[0],step.offset)),Inst::new(InstKind::Uniform(frame[1],step.offset+4))]);range_frame=Some(step.offset);},
                     ParallelBuildNeed::Scope=>control.scope=u32::from(ir::dataflow::parallel_scope_required(&b.code)),
