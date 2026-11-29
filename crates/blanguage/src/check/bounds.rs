@@ -1447,9 +1447,6 @@ impl Fact {
     }
 }
 fn equality_roots(facts: &Facts) -> EqualityRoots { equality::roots(facts) }
-fn extend_equality_roots<'a>(roots: &mut EqualityRoots, facts: impl IntoIterator<Item = &'a Fact>) -> bool {
-    equality::extend(roots, facts)
-}
 fn additional_equality_roots<'a>(environment: &Facts, environment_roots: &'a EqualityRoots, additions: &Facts) -> Cow<'a, EqualityRoots> {
     equality::additional(environment, environment_roots, additions)
 }

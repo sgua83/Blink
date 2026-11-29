@@ -186,21 +186,6 @@ extern "C" void task_return_sources(address context,TaskSourceHost host) on cpu
  requires nonzero(host.copy) requires nonzero(host.intersection) requires nonzero(host.union)
  requires nonzero(host.same_scalar) requires nonzero(host.facts.compare);
 
-struct AdditionalEqualityHost {
- cfn<FactView,address> next;
- cfn<address,address,address> ensures memory(read) lookup;
- cfn<address,address> ensures memory(read) expression;
- cfn<i32,address,address> ensures memory(read) compare;
- cfn<void,address> own;
- cfn<void,address> extend;
- cfn<void,address> computed;
- cfn<u32,address> ensures memory(read) unchanged;
- cfn<void,address> borrow;
-};
-extern "C" void additional_equalities(address context,AdditionalEqualityHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.lookup) requires nonzero(host.expression)
- requires nonzero(host.compare) requires nonzero(host.own) requires nonzero(host.extend)
- requires nonzero(host.computed) requires nonzero(host.unchanged) requires nonzero(host.borrow);
 // Original typed source-path terms remain owned by the synchronous native caller.
 struct CanonicalTerm { u32 present; address value; };
 enum CanonicalInsertion : u32 { Reject=0; Insert=1; RetainInsert=2; };

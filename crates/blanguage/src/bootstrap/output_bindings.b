@@ -155,27 +155,16 @@ EqualityChanges add_equality_root(address roots,address key,EqualityChanges prio
     return EqualityChanges(prior.merged || child.present, 1);
 }
 
-extern "C" u32 extend_equality_roots(address roots,address context,cfn<address,address> next) on cpu
-    requires nonzero(next) {
+extern "C" u32 extend_equality_roots(address roots,address facts) on cpu {
+    FactCursor cursor = fact_tree_cursor(facts);
     EqualityChanges changes = EqualityChanges(false, 0);
     while (true) {
-        let key = next(context);
+        let key = fact_tree_next(facts, address_of(cursor), 0);
         if (key == address() || unsafe_position<FactKind>(key) != FactKind::Equal) { break; }
         changes = add_equality_root(roots, key, changes);
     }
     if (changes.merged) { flatten_equality_roots(roots); }
     return changes.changed;
-}
-
-void apply_computed_equalities(address roots,address equalities) on cpu {
-    FactCursor cursor = fact_tree_cursor(equalities);
-    EqualityChanges changes = EqualityChanges(false, 0);
-    while (true) {
-        let key = fact_tree_next(equalities, address_of(cursor), 0);
-        if (key == address()) { break; }
-        changes = add_equality_root(roots, key, changes);
-    }
-    if (changes.merged) { flatten_equality_roots(roots); }
 }
 
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
@@ -248,7 +237,7 @@ void remember_expression(address roots,address produced,address equalities,addre
     if (mapped != address()) { remember_inverse(produced, equalities, domain, mapped); }
 }
 
-extern "C" void resolve_computed_roots(address roots,address sources,usize count) on cpu {
+void resolve_computed_roots(address roots,address sources,usize count) on cpu {
     OrderedTree produced = OrderedTree(address(), 0u64, 0u64, 0u64);
     OrderedTree equalities = OrderedTree(address(), 0u64, 0u64, 0u64);
     while (true) {
@@ -259,7 +248,7 @@ extern "C" void resolve_computed_roots(address roots,address sources,usize count
             index += 1u64;
         }
         if (equalities.count == 0u64) { break; }
-        apply_computed_equalities(roots, address_of(equalities));
+        extend_equality_roots(roots, address_of(equalities));
         produced.root = 0u64;
         produced.count = 0u64;
         equalities.root = 0u64;
@@ -272,8 +261,79 @@ extern "C" void resolve_computed_roots(address roots,address sources,usize count
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address records,u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
+
+
+bool is_computed_fact(FactView fact) on cpu {
+    return fact.kind == FactKind::Index && unsafe_position<DomainKind>(fact.payload) == DomainKind::Computed;
+}
+
+struct ComputedSources { address records; usize count; usize capacity; };
+
+void append_computed_source(inout ComputedSources sources,address fact) on cpu {
+    if (sources.count == sources.capacity) {
+        let heap = GetProcessHeap();
+        let capacity = sources.capacity == 0u64 ? 8u64 : sources.capacity * 2u64;
+        let bytes = capacity * size_of<address>();
+        let records = sources.count == 0u64 ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, sources.records, bytes);
+        if (records == address()) { abort(); }
+        sources.records = records;
+        sources.capacity = capacity;
+    }
+    unsafe_position<address>(computed_field(sources.records, sources.count * size_of<address>())) = fact;
+    sources.count += 1u64;
+}
+
+void collect_computed_sources(inout ComputedSources sources,address facts) on cpu {
+    FactCursor cursor = fact_tree_cursor(facts);
+    while (true) {
+        let key = fact_tree_next(facts, address_of(cursor), 0);
+        if (key == address()) { break; }
+        let kind = unsafe_position<FactKind>(key);
+        if (kind == FactKind::Equal) { continue; }
+        if (kind != FactKind::Index) { break; }
+        if (is_computed_fact(read_fact_fields(key))) { append_computed_source(sources, key); }
+    }
+}
+
+extern "C" void close_computed_facts(address roots,address environment,address additions) on cpu {
+    ComputedSources sources = ComputedSources(address(), 0u64, 0u64);
+    collect_computed_sources(sources, environment);
+    if (additions != address()) { collect_computed_sources(sources, additions); }
+    if (sources.count == 0u64) { return; }
+    resolve_computed_roots(roots, sources.records, sources.count);
+    HeapFree(GetProcessHeap(), 0, sources.records);
+}
+
+bool adds_equality_roots(address original,address additions) on cpu {
+    FactCursor cursor = fact_tree_cursor(additions);
+    while (true) {
+        let key = fact_tree_next(additions, address_of(cursor), 0);
+        if (key == address()) { return false; }
+        let fact = read_fact_fields(key);
+        if (fact.kind == FactKind::Equal) {
+            let left = find_output_binding(original, fact.first);
+            let right = find_output_binding(original, fact.second);
+            if (left == address() || right == address() || order_identity(left, right) != 0) { return true; }
+        } else if (fact.kind == FactKind::Index) {
+            if (is_computed_fact(fact)) { return true; }
+        } else { return false; }
+    }
+}
+
+extern "C" u32 additional_equality_roots(address environment,address original,address additions,address output) on cpu {
+    if (!adds_equality_roots(original, additions)) { return 0; }
+    copy_output_bindings(original, output);
+    extend_equality_roots(output, additions);
+    close_computed_facts(output, environment, additions);
+    if (same_output_bindings(original, output) != 0) {
+        fact_tree_clear(output);
+        return 0;
+    }
+    return 1;
+}
 
 address member_slot(EqualityMembers members,usize index) on cpu {
     return unsafe_address(address_bits(members.records) + index * size_of<OutputBindingEntry>());

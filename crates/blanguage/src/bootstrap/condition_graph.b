@@ -1038,25 +1038,6 @@ extern "C" void task_return_sources(address context,TaskSourceHost host) on cpu
  }
 }
 
-extern "C" void additional_equalities(address context,AdditionalEqualityHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.lookup) requires nonzero(host.expression)
- requires nonzero(host.compare) requires nonzero(host.own) requires nonzero(host.extend)
- requires nonzero(host.computed) requires nonzero(host.unchanged) requires nonzero(host.borrow) {
- u32 changes=0;
- while(true){
-  FactView fact=host.next(context);
-  // The fact tree orders Equal and Index before every other kind.
-  if(fact.present==0||(fact.kind!=FactKind::Equal&&fact.kind!=FactKind::Index)){break;}
-  if(fact.kind==FactKind::Equal){
-   address left=host.lookup(context,fact.first);address right=host.lookup(context,fact.second);
-   if(left==address()||right==address()){changes=1;break;}
-   if(host.compare(left,right)!=0){changes=1;break;}
-  }else if(fact.kind==FactKind::Index&&host.expression(fact.payload)!=address()){changes=1;break;}
- }
- if(changes==0){return;}
- host.own(context);host.extend(context);host.computed(context);
- if(host.unchanged(context)!=0){host.borrow(context);}
-}
 extern "C" u32 canonical_term_overlap(address context,CanonicalTermHost host) on cpu
  requires nonzero(host.same) requires nonzero(host.conflict) requires nonzero(host.next)
  requires nonzero(host.insert) requires nonzero(host.remove) requires nonzero(host.remaining)

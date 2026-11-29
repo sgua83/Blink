@@ -1217,7 +1217,7 @@ unsafe extern "C" fn required_round(context: Slot, environment: Borrowed, output
 
 unsafe extern "C" fn required_extend_roots(context: Slot) -> u32 {
     let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    u32::from(super::extend_equality_roots(&mut state.roots, state.required.as_deref().unwrap().iter()))
+    u32::from(equality::extend(&mut state.roots, state.required.as_deref().unwrap()))
 }
 
 unsafe extern "C" fn required_adopt(context: Slot, output: Slot) -> Borrowed {
@@ -1237,7 +1237,7 @@ unsafe extern "C" fn required_drop_round(context: Slot) {
 
 unsafe extern "C" fn required_close_computed(context: Slot, environment: &Facts) {
     let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    super::equality::computed(&mut state.roots, [environment]);
+    equality::computed(&mut state.roots, environment);
 }
 
 unsafe extern "C" fn required_numeric(context: Slot, environment: &Facts, output: *mut Facts) -> u32 {
