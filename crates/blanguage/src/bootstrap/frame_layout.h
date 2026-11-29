@@ -8,9 +8,20 @@ struct FrameSaveLayout { SavedLayout saved; u64 count; u64 end; };
 // Both the prologue and epilogue consume the same masks and aligned starts.
 extern "C" FrameSaveLayout frame_save_layout(ColorLayout scalar, ColorLayout packet) on cpu;
 
-// The ordered shared rows become frame byte positions. Private rows receive
-// their byte offsets in the same pass, with one plane per 32-bit part.
-extern "C" u64 tile_frame(u64 data_end, u64 width, bool steps, Span shared, Span private_slots) on cpu;
+struct TileFrameSource {
+    usize phases;
+    usize registers;
+    usize slots;
+    address context;
+    cfn<Span,address,usize> ensures memory(read) live;
+    cfn<u32,address,TilePrivateKey> ensures memory(read) bytes;
+};
+struct TileFrameLayout { u64 end; Span private_slots; };
+// Shared positions become byte offsets in place. The returned private slots
+// are owned by the frame until its last emission consumer finishes.
+extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, TileFrameSource source) on cpu
+    requires nonzero(source.live) requires nonzero(source.bytes);
+extern "C" void drop_tile_private(Span placed) on cpu;
 u32 tile_private_offset(Span placed, TilePrivateKey key) on cpu;
 
 // Code and unwind rows both belong to the original emitter. Offsets use

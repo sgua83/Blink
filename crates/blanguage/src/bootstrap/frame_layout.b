@@ -5,6 +5,9 @@ import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion;
 
 extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 
 u64 preserve_registers(SavedLayout saved, u64 offset, address operations, address output) on cpu {
     u64 start = address_bits(output);
@@ -62,12 +65,13 @@ extern "C" FrameSaveLayout frame_save_layout(ColorLayout scalar, ColorLayout pac
     return FrameSaveLayout(SavedLayout(gpr_base, xmm_base, gpr, xmm), gprs + xmms, xmm_base + 16u64 * xmms);
 }
 
-struct TileFramePrivateSlot { TilePrivateKey key; u32 bytes; u32 offset; };
+struct TileFramePrivateSlot { TilePrivateKey key; u32 offset; };
 
-extern "C" u64 tile_frame(u64 data_end, u64 width, bool steps, Span shared, Span private_slots) on cpu {
+extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, TileFrameSource source) on cpu
+    requires nonzero(source.live) requires nonzero(source.bytes) {
     u64 stride = width * 4u64;
     u64 base = data_end + 4u64;
-    if (steps) { base += 4u64; }
+    if (source.phases != 0u64) { base += 4u64; }
     u64 end = base;
     usize index = 0u64;
     while (index < shared.count) {
@@ -77,15 +81,61 @@ extern "C" u64 tile_frame(u64 data_end, u64 width, bool steps, Span shared, Span
         end = max(end, position + stride);
         index += 1u64;
     }
+    usize words = (source.slots + 63u64) / 64u64;
+    address used = address();
+    usize count = 0u64;
+    usize phase = 1u64;
+    while (phase < source.phases) {
+        Span live = source.live(source.context, phase);
+        if (live.count != 0u64 && used == address()) {
+            used = HeapAlloc(GetProcessHeap(), 8, words * size_of<u64>());
+            if (used == address()) { abort(); }
+        }
+        index = 0u64;
+        while (index < live.count) {
+            TilePrivateKey key = tile_private_at(live, index);
+            usize slot = key.space == TilePrivateSpace::Register ? key.index : source.registers + key.index;
+            address word = unsafe_address(address_bits(used) + (slot / 64u64) * size_of<u64>());
+            u64 mask = 1u64 << (slot % 64u64);
+            u64 bits = unsafe_position<u64>(word);
+            if ((bits & mask) == 0u64) {
+                unsafe_position<u64>(word) = bits | mask;
+                count += 1u64;
+            }
+            index += 1u64;
+        }
+        phase += 1u64;
+    }
+    if (count == 0u64) { return TileFrameLayout(end, Span(address(), 0u64, 0u64)); }
+
+    usize row_size = size_of<TileFramePrivateSlot>();
+    address rows = HeapAlloc(GetProcessHeap(), 0, count * row_size);
+    if (rows == address()) { abort(); }
+    usize placed = 0u64;
     index = 0u64;
-    while (index < private_slots.count) {
-        address row = unsafe_address(address_bits(private_slots.data) + index * private_slots.stride);
-        u64 bytes = u64(unsafe_position<TileFramePrivateSlot>(row).bytes);
-        unsafe_position<TileFramePrivateSlot>(row).offset = u32(end);
-        end += ((bytes + 3u64) / 4u64) * stride;
+    while (index < words) {
+        u64 bits = unsafe_position<u64>(unsafe_address(address_bits(used) + index * size_of<u64>()));
+        usize slot = index * 64u64;
+        while (bits != 0u64) {
+            if ((bits & 1u64) != 0u64) {
+                TilePrivateKey key = slot < source.registers ? TilePrivateKey(TilePrivateSpace::Register, slot)
+                    : TilePrivateKey(TilePrivateSpace::Local, slot - source.registers);
+                address row = unsafe_address(address_bits(rows) + placed * row_size);
+                unsafe_position<TileFramePrivateSlot>(row) = TileFramePrivateSlot(key, u32(end));
+                end += ((u64(source.bytes(source.context, key)) + 3u64) / 4u64) * stride;
+                placed += 1u64;
+            }
+            bits >>= 1;
+            slot += 1u64;
+        }
         index += 1u64;
     }
-    return end;
+    HeapFree(GetProcessHeap(), 0, used);
+    return TileFrameLayout(end, Span(rows, count, row_size));
+}
+
+extern "C" void drop_tile_private(Span placed) on cpu {
+    if (placed.data != address()) { HeapFree(GetProcessHeap(), 0, placed.data); }
 }
 
 u32 tile_private_offset(Span placed, TilePrivateKey key) on cpu {

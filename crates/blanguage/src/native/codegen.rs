@@ -518,7 +518,7 @@ fn emit_map(
         packet.as_ref().map(|(_, allocation)| allocation),
     );
     let data_end = if tile_scope {
-        frame_layout.layout_tile(&registers, &stage.locals, workgroup, &phases, layout)
+        frame_layout.layout_tile(&allocation, &registers, &stage.locals, workgroup, &phases, layout)
     } else {
         frame_layout.end
     };

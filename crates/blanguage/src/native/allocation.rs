@@ -50,22 +50,49 @@ struct FrameSaveLayout {
 }
 
 #[repr(C)]
-struct TileFramePrivateSlot { key: PrivateSlot, bytes: u32, offset: u32 }
+struct TileFrameSource {
+    phases: usize,
+    registers: usize,
+    slots: usize,
+    context: *const c_void,
+    live: unsafe extern "C" fn(*const c_void, usize) -> Span,
+    bytes: unsafe extern "C" fn(*const c_void, PrivateSlot) -> u32,
+}
+
+#[repr(C)]
+struct TileFrameLayout { end: u64, private_slots: Span }
+
+struct TileFacts<'a, 'code> {
+    registers: &'a [Scalar],
+    locals: &'a BTreeMap<usize, Ty>,
+    phases: &'a [TilePhase<'code>],
+}
+
+unsafe extern "C" fn tile_frame_live(context: *const c_void, phase: usize) -> Span {
+    let facts = unsafe { &*context.cast::<TileFacts<'_, '_>>() };
+    Span::slice(&facts.phases[phase].live_in)
+}
+
+unsafe extern "C" fn tile_frame_bytes(context: *const c_void, key: PrivateSlot) -> u32 {
+    let facts = unsafe { &*context.cast::<TileFacts<'_, '_>>() };
+    key.scalar(facts.registers, facts.locals).size()
+}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.frame_layout::frame_save_layout"]
     fn frame_save_layout(scalar: ColorLayout, packet: ColorLayout) -> FrameSaveLayout;
     #[link_name = "bootstrap.frame_layout::tile_frame"]
-    fn tile_frame(data_end: u64, width: u64, steps: u32, shared: Span, private_slots: Span) -> u64;
+    fn tile_frame(data_end: u64, width: u64, shared: Span, source: TileFrameSource) -> TileFrameLayout;
+    #[link_name = "bootstrap.frame_layout::drop_tile_private"]
+    fn drop_tile_private(placed: Span);
 }
 
-#[derive(Default)]
 pub(super) struct Frame {
     pub saved: SavedLayout,
     pub saved_count: usize,
     pub end: u64,
     tile_shared: TileLayout,
-    tile_private: Vec<TileFramePrivateSlot>,
+    tile_private: Span,
 }
 pub(super) struct Graph {
     pub(super) state: *mut c_void,
@@ -189,21 +216,19 @@ impl Drop for PacketAllocation {
 }
 impl Frame {
     pub fn layout_tile(
-        &mut self, registers: &[Scalar], locals: &BTreeMap<usize, Ty>,
+        &mut self, allocation: &Allocation, registers: &[Scalar], locals: &BTreeMap<usize, Ty>,
         workgroup: u32, phases: &[TilePhase<'_>], mut shared: TileLayout,
     ) -> u64 {
-        // Multiple phase entries can restore the same physical private stream.
-        let private: BTreeSet<_> = phases.iter().skip(1)
-            .flat_map(|phase| phase.live_in.iter().copied()).collect();
-        self.tile_private = private.into_iter().map(|key| TileFramePrivateSlot {
-            key, bytes: key.scalar(registers, locals).size(), offset: 0,
-        }).collect();
-        let end = unsafe {
-            tile_frame(self.end, u64::from(workgroup), u32::from(!phases.is_empty()),
-                Span::mutable(&mut shared), Span::mutable(&mut self.tile_private))
+        let facts = TileFacts { registers, locals, phases };
+        let source = TileFrameSource {
+            phases: phases.len(), registers: allocation.positions.registers,
+            slots: allocation.positions.rows.count, context: ptr::from_ref(&facts).cast(),
+            live: tile_frame_live, bytes: tile_frame_bytes,
         };
+        let layout = unsafe { tile_frame(self.end, u64::from(workgroup), Span::mutable(&mut shared), source) };
+        self.tile_private = layout.private_slots;
         self.tile_shared = shared;
-        end
+        layout.end
     }
 
     pub(super) fn shared_words(&self) -> Span {
@@ -211,7 +236,7 @@ impl Frame {
     }
 
     pub(super) fn private_slots(&self) -> Span {
-        Span::slice(&self.tile_private)
+        self.tile_private
     }
 
     pub fn new(scalar: &Allocation, packet: Option<&PacketAllocation>) -> Self {
@@ -222,7 +247,12 @@ impl Frame {
             saved_count: count,
             end,
             tile_shared: Vec::new(),
-            tile_private: Vec::new(),
+            tile_private: Span::EMPTY,
         }
+    }
+}
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { drop_tile_private(self.tile_private) };
     }
 }
