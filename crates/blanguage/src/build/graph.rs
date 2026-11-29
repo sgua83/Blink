@@ -1,7 +1,7 @@
 //! 调用方持有的一次编译图；只调度本次真实依赖，不保留后台消费者。
 use super::{ByteField, Compilation, ObjectCompilation, ObjectKind, Result, inputs::{Capture, CapturedUnit, ProviderInterface}};
 use crate::{Compiler, ast::Target, object::Object, source_path};
-use std::{collections::BTreeMap, ffi::{OsStr, c_void}, marker::PhantomData, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::{Arc, Condvar, Mutex, MutexGuard}, thread};
+use std::{ffi::{OsStr, c_void}, io, marker::PhantomData, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::{Arc, Condvar, Mutex, MutexGuard}, thread};
 #[derive(Clone, Copy)]
 pub enum Dependency<'a> {
     Unit(usize),
@@ -39,6 +39,46 @@ struct Prepared<'a> {
     artifact: PathBuf,
     replace_existing: bool,
     kind: UnitKind<'a>,
+}
+
+// The B ordered tree owns its copied Windows names for this preparation only.
+#[repr(C)]
+#[derive(Default)]
+struct Destinations {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+#[repr(u32)]
+enum DestinationKind { Available, MissingName, Conflict, SystemError }
+
+#[repr(C)]
+struct DestinationRegistration {
+    kind: DestinationKind,
+    status: u32,
+    first: usize,
+    exists: u32,
+}
+
+impl Destinations {
+    fn register(&mut self, path: &Path, unit: usize) -> Result<bool> {
+        let mut units = source_path::path_units(path.as_os_str())?;
+        let result = unsafe { register_destination(self, units.as_mut_ptr(), units.len() - 1, unit) };
+        match result.kind {
+            DestinationKind::Available => Ok(result.exists != 0),
+            DestinationKind::MissingName => Err(io::Error::new(io::ErrorKind::InvalidInput, "产物路径缺少文件名").into()),
+            DestinationKind::Conflict => Err(format!("构建图单元 {} 与 {unit} 使用同一产物路径：{}", result.first, path.display()).into()),
+            DestinationKind::SystemError => Err(io::Error::from_raw_os_error(result.status as i32).into()),
+        }
+    }
+}
+
+impl Drop for Destinations {
+    fn drop(&mut self) {
+        unsafe { release_destinations(self) };
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -138,6 +178,10 @@ struct GraphPlan<'object> {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.build_graph::register_destination"]
+    fn register_destination(owner: *mut Destinations, path: *mut u16, units: usize, unit: usize) -> DestinationRegistration;
+    #[link_name = "bootstrap.build_graph::release_destinations"]
+    fn release_destinations(owner: *mut Destinations);
     #[link_name = "bootstrap.build_graph::plan"]
     fn build_dependency_plan<'object>(source: GraphSource<'object>) -> GraphPlan<'object>;
     #[link_name = "bootstrap.build_graph::release_plan"]
@@ -465,7 +509,7 @@ impl Compiler {
         if units.is_empty() { return Ok(Vec::new()); }
         let (prepared, inputs, dependency_plan) = self.execute(|_| {
         let dependency_plan = dependency_plan(units)?;
-        let mut destinations = BTreeMap::new();
+        let mut destinations = Destinations::default();
         let prepared = units.iter().enumerate().map(|(index, unit)| {
             let header = source_path::canonicalize(&source_path::with_extension(unit.path, u16::from(b'h')))?;
             let extension: Vec<_> = unit.path.extension().unwrap_or_else(|| OsStr::new("b")).encode_wide().collect();
@@ -478,11 +522,7 @@ impl Compiler {
                     super::entry_artifact(&path, &root, entry, super::entry_backend(target)?, &output),
             };
             let replace_existing = if units.len() > 1 {
-                let (destination, exists) = source_path::output_destination(&artifact)?;
-                if let Some(first) = destinations.insert(destination, index) {
-                    return Err(format!("构建图单元 {first} 与 {index} 使用同一产物路径：{}", artifact.display()).into());
-                }
-                exists
+                destinations.register(&artifact, index)?
             } else {
                 true
             };

@@ -1,16 +1,86 @@
 module bootstrap.build_graph;
 import bootstrap.build_schedule;
 import bootstrap.names;
+import bootstrap.proof_facts;
+import blink.windows.path_core;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
 
 const u64 OUT_OF_RANGE = 1u64;
 const u64 DEPENDENCY_CYCLE = 2u64;
 const u64 ENTRY_PROVIDER = 3u64;
 const u64 ERROR_NOT_ENOUGH_MEMORY = 8u64;
+
+struct DestinationEntry { UnitSpan directory; UnitSpan name; u32 case_sensitive; u64 unit; };
+
+u64 destination_stride() on cpu {
+    return size_of<OrderedNode>()+size_of<DestinationEntry>();
+}
+
+extern "C" i32 order_destination(address key,address entry) on cpu {
+    DestinationEntry left=unsafe_position<DestinationEntry>(key);
+    DestinationEntry right=unsafe_position<DestinationEntry>(entry);
+    i32 directory=output_name_order(left.directory,right.directory,1);
+    if (directory!=i32(0)) { return directory; }
+    if (left.case_sensitive!=right.case_sensitive) {
+        return left.case_sensitive<right.case_sensitive ? i32(-1) : i32(1);
+    }
+    return output_name_order(left.name,right.name,left.case_sensitive);
+}
+
+extern "C" DestinationRegistration register_destination(address owner,address path,u64 units,u64 unit) on cpu {
+    array<u16,512> file=array<u16,512>(u16(0));
+    array<u16,512> directory=array<u16,512>(u16(0));
+    OutputDestination selected=output_destination(path,units,address_of(file[0]),address_of(directory[0]),512);
+    if (selected.directory.status!=0) {
+        return DestinationRegistration(DestinationKind::SystemError,selected.directory.status,0u64,0);
+    }
+    if (selected.name.units==0u64) {
+        return DestinationRegistration(DestinationKind::MissingName,0,0u64,0);
+    }
+    DestinationEntry key=DestinationEntry(UnitSpan(selected.directory.name,selected.directory.units),
+        UnitSpan(selected.name.name,selected.name.units),selected.case_sensitive,unit);
+    u64 stride=destination_stride();
+    OrderedPlace place=ordered_tree_seek(owner,stride,address_of(key),c_function(order_destination));
+    DestinationRegistration result;
+    if (place.entry!=address()) {
+        result=DestinationRegistration(DestinationKind::Conflict,0,unsafe_position<DestinationEntry>(place.entry).unit,0);
+    } else {
+        u64 directory_bytes=key.directory.length*2u64;
+        u64 name_bytes=key.name.length*2u64;
+        address bytes=HeapAlloc(GetProcessHeap(),0,directory_bytes+name_bytes);
+        if (bytes==address()) {
+            result=DestinationRegistration(DestinationKind::SystemError,u32(ERROR_NOT_ENOUGH_MEMORY),0u64,0);
+        } else {
+            address suffix=unsafe_address(address_bits(bytes)+directory_bytes);
+            RtlMoveMemory(bytes,key.directory.data,directory_bytes);
+            RtlMoveMemory(suffix,key.name.data,name_bytes);
+            key.directory.data=bytes;
+            key.name.data=suffix;
+            address slot=ordered_tree_insert_slot(owner,stride,place.parent,place.order);
+            unsafe_position<DestinationEntry>(slot)=key;
+            result=DestinationRegistration(DestinationKind::Available,0,0u64,selected.exists);
+        }
+    }
+    release_native_path(selected.name);
+    release_native_path(selected.directory);
+    return result;
+}
+
+extern "C" void release_destinations(address owner) on cpu {
+    u64 stride=destination_stride();
+    FactCursor cursor=ordered_tree_cursor(owner,stride);
+    address entry=ordered_tree_step(owner,stride,address_of(cursor),0);
+    while (entry!=address()) {
+        HeapFree(GetProcessHeap(),0,unsafe_position<DestinationEntry>(entry).directory.data);
+        entry=ordered_tree_step(owner,stride,address_of(cursor),0);
+    }
+    fact_tree_clear(owner);
+}
 
 struct GraphUnit { GraphRange dependencies; u64 object; };
 struct GraphInput { address units; address edges; u64 count; };

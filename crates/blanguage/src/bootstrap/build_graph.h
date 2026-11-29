@@ -28,6 +28,16 @@ extern "C" GraphPlan plan(GraphSource source) on cpu
     requires nonzero(source.row) requires nonzero(source.edge);
 extern "C" void release_plan(address ids,address storage) on cpu;
 
+enum DestinationKind : u32 { Available=0; MissingName=1; Conflict=2; SystemError=3; };
+struct DestinationRegistration {
+    DestinationKind kind;
+    u32 status;
+    u64 first;
+    u32 exists;
+};
+extern "C" DestinationRegistration register_destination(address owner,address path,u64 units,u64 unit) on cpu;
+extern "C" void release_destinations(address owner) on cpu;
+
 // The host only lends the canonical paths for the current entry.
 struct CapturePath { NameBytes path; NameBytes root; };
 // Borrowed only while the original unit capture callback is running.

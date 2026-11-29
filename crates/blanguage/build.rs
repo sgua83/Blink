@@ -171,6 +171,10 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                     &["path_core", "ast_storage", "coff", "bindings", "names", "metadata", "native_select"]
                 }
                 "metadata_read" | "object_read" => &["coff_read"],
+                "build_graph" => {
+                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
+                    &["build_schedule", "names", "path_core", "proof_facts"]
+                }
                 "build_digest" => &["text_core"],
                 "pe" => &["coff_read", "combine"],
                 "parser" => &["unicode_scalar", "lexer", "ast_storage"],

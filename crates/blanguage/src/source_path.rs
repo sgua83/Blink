@@ -1,5 +1,5 @@
 //! Windows encoding and caller-owned buffers for the shared B path algorithms.
-use std::{cmp::Ordering, ffi::{OsStr, OsString}, io, mem::MaybeUninit, os::windows::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}};
+use std::{ffi::{OsStr, OsString}, io, mem::MaybeUninit, os::windows::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -20,24 +20,11 @@ struct NativePath {
     units: usize,
     status: u32,
 }
-#[repr(C)]
-struct DestinationPaths {
-    directory: NativePath,
-    name: NativePath,
-    case_sensitive: u32,
-    exists: u32,
-}
-
 unsafe extern "C" {
     #[link_name = "blink.windows.path_core::absolute_path"]
     fn absolute_path(path: *const u16, units: usize) -> NativePath;
     #[link_name = "blink.windows.path_core::canonicalize_path"]
     fn canonicalize_path(path: *const u16, units: usize, scratch: *mut u16, capacity: u32) -> NativePath;
-    #[link_name = "blink.windows.path_core::output_destination"]
-    fn resolve_output_destination(path: *mut u16, units: usize, file_scratch: *mut u16,
-        directory_scratch: *mut u16, capacity: u32) -> DestinationPaths;
-    #[link_name = "blink.windows.path_core::output_name_order"]
-    fn output_name_order(left: UnitSpan, right: UnitSpan, case_sensitive: u32) -> i32;
     #[link_name = "blink.windows.path_core::release_native_path"]
     fn release_native_path(path: NativePath);
     #[link_name = "blink.windows.path_core::module_tail"]
@@ -105,7 +92,7 @@ pub(crate) fn with_extension_wide(path: &[u16], tail: &[u16]) -> Vec<u16> {
     output
 }
 
-fn path_units(path: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn path_units(path: &OsStr) -> io::Result<Vec<u16>> {
     if path.as_encoded_bytes().contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "strings passed to WinAPI cannot contain NULs"));
     }
@@ -139,43 +126,3 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     native_path_result(resolved)
 }
 
-pub(crate) struct OutputDestination {
-    directory: PathBuf,
-    case_sensitive: bool,
-    name: Vec<u16>,
-}
-
-impl Ord for OutputDestination {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.directory.cmp(&other.directory)
-            .then_with(|| self.case_sensitive.cmp(&other.case_sensitive))
-            .then_with(|| unsafe {
-                output_name_order(UnitSpan::of(&self.name), UnitSpan::of(&other.name), u32::from(self.case_sensitive))
-            }.cmp(&0))
-    }
-}
-impl PartialOrd for OutputDestination {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
-}
-impl PartialEq for OutputDestination {
-    fn eq(&self, other: &Self) -> bool { self.cmp(other) == Ordering::Equal }
-}
-impl Eq for OutputDestination {}
-
-pub(crate) fn output_destination(path: &Path) -> io::Result<(OutputDestination, bool)> {
-    let mut file = [MaybeUninit::<u16>::uninit(); 512];
-    let mut directory = [MaybeUninit::<u16>::uninit(); 512];
-    let mut units = path_units(path.as_os_str())?;
-    let selected = unsafe {
-        resolve_output_destination(units.as_mut_ptr(), units.len() - 1, file.as_mut_ptr().cast(),
-            directory.as_mut_ptr().cast(), file.len() as u32)
-    };
-    if selected.directory.status == 0 && selected.name.units == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "产物路径缺少文件名"));
-    }
-    let directory = native_path_result(selected.directory)?;
-    // The name may borrow the original input or scratch, or own a long native name.
-    let name = unsafe { std::slice::from_raw_parts(selected.name.name, selected.name.units) }.to_vec();
-    unsafe { release_native_path(selected.name); }
-    Ok((OutputDestination { directory, name, case_sensitive: selected.case_sensitive != 0 }, selected.exists != 0))
-}
