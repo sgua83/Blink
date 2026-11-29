@@ -1369,15 +1369,39 @@ RelationAffine relation_plus(RelationAffine a,RelationAffine b,cfn<i32,address,a
  IntegerWideChecked offset=integer_wide_checked_add(a.offset,b.offset);if(offset.present==0){return relation_none();}
  return RelationAffine(1,relation_wide_nonzero(scale.value) ? source : address(),scale.value,offset.value);
 }
-bool relation_affine_equal(RelationAffine a,RelationAffine b,cfn<i32,address,address> ensures memory(read) compare) on cpu requires nonzero(compare) {
+bool relation_affine_equal(RelationAffine a,RelationAffine b) on cpu {
  if((a.source==address())!=(b.source==address())){return false;}
- if(a.source!=address()&&compare(a.source,b.source)!=0){return false;}
+ if(a.source!=address()&&order_identity(a.source,b.source)!=0){return false;}
  return relation_wide_equal(a.scale,b.scale)&&relation_wide_equal(a.offset,b.offset);
 }
-extern "C" RelationRange relation_interval(address context,RelationAffine value,RelationIntervalHost host) on cpu
- requires nonzero(host.bounds) {
+InternalScalar relation_scalar_info(address scalar) on cpu {
+ FactScalarView view=inspect_fact_scalar(scalar);
+ return InternalScalar(view.kind,view.width,view.mask,view.bias);
+}
+
+address relation_root(RelationBoundStore store,address id) on cpu {
+ address root=find_output_binding(store.roots,id);
+ return root==address() ? id : root;
+}
+
+RelationRange relation_root_bounds(address limits,address root,address scalar,InternalScalar info) on cpu {
+ BitRange ordered=numeric_limits(limits,root,scalar);
+ return RelationRange(1,relation_number(info,ordered.lower^info.bias),relation_number(info,ordered.upper^info.bias));
+}
+
+RelationRange relation_bounds(RelationBoundStore store,address id,address scalar,InternalScalar info) on cpu {
+ return relation_root_bounds(store.limits,relation_root(store,id),scalar,info);
+}
+
+RelationRange relation_operand_range(RelationBoundStore store,InternalOperand operand,address scalar,InternalScalar info) on cpu {
+ if(operand.is_constant==0){return relation_bounds(store,operand.identity,scalar,info);}
+ let value=relation_number(info,operand.bits);
+ return RelationRange(1,value,value);
+}
+
+extern "C" RelationRange relation_interval(RelationBoundStore store,RelationAffine value,address scalar) on cpu {
  if(value.source==address()){return RelationRange(1,value.offset,value.offset);}
- RelationRange bounds=host.bounds(context,value.source);
+ RelationRange bounds=relation_bounds(store,value.source,scalar,relation_scalar_info(scalar));
  IntegerWideChecked a=integer_wide_checked_multiply(bounds.lower,value.scale);if(a.present==0){return RelationRange(0,relation_zero(),relation_zero());}
  a=integer_wide_checked_add(a.value,value.offset);if(a.present==0){return RelationRange(0,relation_zero(),relation_zero());}
  IntegerWideChecked b=integer_wide_checked_multiply(bounds.upper,value.scale);if(b.present==0){return RelationRange(0,relation_zero(),relation_zero());}
@@ -1385,20 +1409,118 @@ extern "C" RelationRange relation_interval(address context,RelationAffine value,
  return RelationRange(1,range_min(a.value,b.value),range_max(a.value,b.value));
 }
 
-extern "C" RelationAffine relation_operand(address context,InternalOperand operand,InternalScalar info,RelationOperandHost host) on cpu
- requires nonzero(host.cache) requires nonzero(host.root) requires nonzero(host.enter) requires nonzero(host.bounds) requires nonzero(host.begin) requires nonzero(host.next) requires nonzero(host.computed) requires nonzero(host.expression) requires nonzero(host.end) requires nonzero(host.leave) requires nonzero(host.remember) requires nonzero(host.compare) {
- if(operand.is_constant!=0){return relation_constant(relation_number(info,operand.bits));}
- address id=operand.identity;RelationAffine cached=host.cache(context,id);if(cached.present!=0){return cached;}
- RelationAffine symbol=RelationAffine(1,host.root(context,id),relation_one(),relation_zero());
- if(host.enter(context,id)==0){return symbol;}
- RelationRange bounds=host.bounds(context,id);RelationAffine value=relation_wide_equal(bounds.lower,bounds.upper) ? relation_constant(bounds.lower) : symbol;
- if(relation_affine_equal(value,symbol,host.compare)){
-  host.begin(context,id);
-  while(true){FactView fact=host.next(context);if(fact.present==0||fact.kind!=FactKind::Index){break;}if(host.compare(fact.first,id)!=0){break;}
-   RelationExpression expression=host.computed(fact.payload);if(expression.present==0){continue;}
-   RelationAffine candidate=host.expression(context,expression.definition);if(candidate.present!=0&&!relation_affine_equal(candidate,symbol,host.compare)){value=candidate;break;}
-  }host.end(context);
- }host.leave(context,id);host.remember(context,id,value);return value;
+// These views borrow the existing physical Computed domain and its binary operands.
+struct ComputedRelationBinary {
+ u32 kind;
+ u8 operation;
+ u8 scalar;
+ OperandKey left;
+ OperandKey right;
+};
+
+address computed_relation_definition(address domain) on cpu {
+ if(unsafe_position<DomainKind>(domain)!=DomainKind::Computed){return address();}
+ return unsafe_address(address_bits(domain)+8u64);
+}
+
+InternalOperand borrow_relation_operand(address value) on cpu {
+ if(unsafe_position<OperandKey>(value).kind==OperandKind::Constant){
+  return InternalOperand(address(),unsafe_position<OperandKey>(value).first,
+      address_of(unsafe_position<OperandKey>(value).scalar),1);
+ }
+ return InternalOperand(unsafe_address(address_bits(address_of(unsafe_position<OperandKey>(value).first))),
+     0u64,address(),0);
+}
+
+RelationExpression read_relation_expression(address domain,address selection_scalar) on cpu {
+ address definition=computed_relation_definition(domain);
+ InternalOperand empty=InternalOperand(address(),0u64,address(),0);
+ if(definition==address()){return RelationExpression(0,0,address(),empty,empty,address());}
+ if(unsafe_position<ComputedRelationBinary>(definition).kind!=0){
+  return RelationExpression(1,10,selection_scalar,empty,empty,definition);
+ }
+ let left=borrow_relation_operand(address_of(unsafe_position<ComputedRelationBinary>(definition).left));
+ let right=borrow_relation_operand(address_of(unsafe_position<ComputedRelationBinary>(definition).right));
+ return RelationExpression(1,u32(unsafe_position<ComputedRelationBinary>(definition).operation),
+     address_of(unsafe_position<ComputedRelationBinary>(definition).scalar),left,right,definition);
+}
+
+struct RelationMemoEntry {
+ IdentityKey subject;
+ BuiltinScalar scalar;
+ u32 complete;
+ u32 has_source;
+ IdentityKey source;
+ IntegerWide scale;
+ IntegerWide offset;
+};
+
+extern "C" i32 order_relation_memo(address left,address right) on cpu {
+ let order=order_identity(left,right);
+ if(order!=0){return order;}
+ let a=u32(unsafe_position<RelationMemoEntry>(left).scalar);
+ let b=u32(unsafe_position<RelationMemoEntry>(right).scalar);
+ return a<b ? i32(-1) : (a==b ? i32(0) : i32(1));
+}
+
+RelationAffine relation_definition(address facts,address id,address context,RelationAffine symbol,
+ cfn<RelationAffine,address,address> expression) on cpu requires nonzero(expression) {
+ IndexDomainKey first=IndexDomainKey(array<u64,13>(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64));
+ FactKey key;
+ address start=unsafe_address(address_bits(address_of(key)));
+ address domain=unsafe_address(address_bits(address_of(first)));
+ materialize_fact(FactView(1,FactKind::Index,id,address(),domain,address(),0u64,0u64,0,0),start);
+ FactCursor cursor=fact_tree_range(facts,FactBound(start,0),FactBound(address(),0));
+ address position=unsafe_address(address_bits(address_of(cursor)));
+ while(true){
+  address entry=fact_tree_next(facts,position,0);
+  if(entry==address()){break;}
+  FactView fact=inspect_fact(entry);
+  if(fact.kind!=FactKind::Index||order_identity(fact.first,id)!=0){break;}
+  address definition=computed_relation_definition(fact.payload);
+  if(definition==address()){continue;}
+  RelationAffine candidate=expression(context,definition);
+  if(candidate.present!=0&&!relation_affine_equal(candidate,symbol)){return candidate;}
+ }
+ return symbol;
+}
+
+extern "C" RelationAffine relation_operand(address context,RelationOperandInput input,InternalOperand operand,address scalar,
+ cfn<RelationAffine,address,address> expression) on cpu requires nonzero(expression) {
+ if(operand.is_constant!=0){return relation_constant(relation_number(relation_scalar_info(scalar),operand.bits));}
+ address id=operand.identity;
+ IdentityKey zero=IdentityKey(IdentityKind::Register,0,0u64,0u64,0u64);
+ RelationMemoEntry key=RelationMemoEntry(make_key_identity(capture_key_identity(id)),fact_scalar_tag(scalar),0,0,zero,relation_zero(),relation_zero());
+ address key_ref=unsafe_address(address_bits(address_of(key)));
+ let stride=size_of<OrderedNode>()+size_of<RelationMemoEntry>();
+ OrderedPlace location=ordered_tree_seek(input.memo,stride,key_ref,c_function(order_relation_memo));
+ if(location.entry!=address()&&unsafe_position<RelationMemoEntry>(location.entry).complete!=0){
+  let saved=unsafe_position<RelationMemoEntry>(location.entry);
+  address source=address();
+  if(saved.has_source!=0){
+   unsafe_position<IdentityKey>(input.source_scratch)=saved.source;
+   source=input.source_scratch;
+  }
+  return RelationAffine(1,source,saved.scale,saved.offset);
+ }
+ RelationAffine symbol=RelationAffine(1,relation_root(input.bounds,id),relation_one(),relation_zero());
+ if(location.entry!=address()){return symbol;}
+ address inserted=ordered_tree_insert_slot(input.memo,stride,location.parent,location.order);
+ unsafe_position<RelationMemoEntry>(inserted)=key;
+ RelationRange bounds=relation_root_bounds(input.bounds.limits,symbol.source,scalar,relation_scalar_info(scalar));
+ RelationAffine value=symbol;
+ if(relation_wide_equal(bounds.lower,bounds.upper)){value=relation_constant(bounds.lower);}
+ else{value=relation_definition(input.facts,id,context,symbol,expression);}
+ // Recursive expression queries may grow the memo and relocate its records.
+ address entry=ordered_tree_seek(input.memo,stride,key_ref,c_function(order_relation_memo)).entry;
+ unsafe_position<RelationMemoEntry>(entry).scale=value.scale;
+ unsafe_position<RelationMemoEntry>(entry).offset=value.offset;
+ if(value.source!=address()){
+  unsafe_position<RelationMemoEntry>(entry).source=make_key_identity(capture_key_identity(value.source));
+  unsafe_position<RelationMemoEntry>(entry).has_source=1;
+ }
+ unsafe_position<RelationMemoEntry>(entry).complete=1;
+ return value;
 }
 
 extern "C" RelationAffine relation_expression(address context,RelationExpression expression,address scalar,InternalScalar info,RelationExpressionHost host) on cpu
@@ -1414,24 +1536,35 @@ extern "C" RelationAffine relation_expression(address context,RelationExpression
  if(range_less(range.lower,bounds.lower)||range_less(range.upper,range.lower)||range_less(bounds.upper,range.upper)){return relation_none();}return value;
 }
 
-extern "C" u32 relation_retain(address context,IntegerWide lower,IntegerWide upper,InternalScalar info,RelationRetainHost host) on cpu
- requires nonzero(host.bounds) requires nonzero(host.emit) {
- RelationRange before=host.bounds(context);
- if(range_less(before.upper,lower)||range_less(upper,before.lower)||range_less(upper,lower)){return 0;}
- if(range_less(before.lower,lower)){host.emit(context,1,(lower.low&info.mask)^info.bias);}
- if(range_less(upper,before.upper)){host.emit(context,0,(upper.low&info.mask)^info.bias);}return 1;
+void emit_relation_bound(address output,address id,address scalar,u64 value,u32 minimum) on cpu {
+ FactKey key;
+ address raw=unsafe_address(address_bits(address_of(key)));
+ materialize_fact(fact_bound(id,scalar,value,minimum),raw);
+ fact_tree_insert(output,raw);
 }
 
-extern "C" u32 relation_quotient(address context,address id,InternalOperand numerator,InternalOperand divisor,InternalScalar info,RelationQuotientHost host) on cpu
- requires nonzero(host.bounds) requires nonzero(host.operand_bounds) requires nonzero(host.retain) {
+u32 relation_retain(RelationBoundStore store,address output,address id,address scalar,
+ IntegerWide lower,IntegerWide upper,InternalScalar info) on cpu {
+ address key=relation_root(store,id);
+ RelationRange before=relation_bounds(store,key,scalar,info);
+ if(range_less(before.upper,lower)||range_less(upper,before.lower)||range_less(upper,lower)){return 0;}
+ if(range_less(before.lower,lower)){emit_relation_bound(output,key,scalar,(lower.low&info.mask)^info.bias,1);}
+ if(range_less(upper,before.upper)){emit_relation_bound(output,key,scalar,(upper.low&info.mask)^info.bias,0);}
+ return 1;
+}
+
+u32 relation_quotient(RelationBoundStore store,address output,address id,address scalar_ref,
+ InternalOperand numerator,InternalOperand divisor,InternalScalar info) on cpu {
  if(numerator.is_constant!=0){return 1;}
- RelationRange q=host.bounds(context,id);RelationRange d=host.operand_bounds(context,divisor);RelationRange scalar=relation_scalar_bounds(info);
+ RelationRange q=relation_bounds(store,id,scalar_ref,info);
+ RelationRange d=relation_operand_range(store,divisor,scalar_ref,info);
+ RelationRange scalar=relation_scalar_bounds(info);
  if(info.kind!=1){
   IntegerWide dl=range_max(d.lower,relation_one());if(integer_wide_unsigned_less(d.upper,dl)){return 0;}
   IntegerWide lower=range_product(q.lower.low,dl.low);IntegerWide upper=range_subtract(range_add(range_product(q.upper.low,d.upper.low),d.upper),relation_one());
   if(integer_wide_unsigned_less(scalar.upper,lower)){return 0;}
   if(integer_wide_unsigned_less(scalar.upper,upper)){upper=scalar.upper;}
-  return host.retain(context,numerator.identity,lower,upper);
+  return relation_retain(store,output,numerator.identity,scalar_ref,lower,upper,info);
  }
  RelationRange result=RelationRange(0,relation_zero(),relation_zero());u32 side=0;
  while(side<2){
@@ -1452,11 +1585,10 @@ extern "C" u32 relation_quotient(address context,address id,InternalOperand nume
  if(!range_less(scalar.lower,q.lower)&&!range_less(q.upper,scalar.lower)&&!range_less(minus_one,d.lower)&&!range_less(d.upper,minus_one)){
   if(result.present!=0){result.lower=scalar.lower;}else{result=RelationRange(1,scalar.lower,scalar.lower);}
  }
- if(result.present==0){return 0;}return host.retain(context,numerator.identity,result.lower,result.upper);
+ if(result.present==0){return 0;}return relation_retain(store,output,numerator.identity,scalar_ref,result.lower,result.upper,info);
 }
 
-extern "C" u32 relation_at_most_zero(address context,RelationAffine value,InternalScalar info,RelationAtMostHost host) on cpu
- requires nonzero(host.retain) {
+u32 relation_at_most_zero(RelationBoundStore store,address output,RelationAffine value,address scalar,InternalScalar info) on cpu {
  if(value.source==address()){return !range_less(relation_zero(),value.offset) ? 1 : 0;}
  RelationRange bounds=relation_scalar_bounds(info);IntegerWide magnitude=(value.offset.high>>63u64)!=0u64 ? range_negate(value.offset) : value.offset;
  IntegerWide divisor=(value.scale.high>>63u64)!=0u64 ? range_negate(value.scale) : value.scale;
@@ -1468,7 +1600,7 @@ extern "C" u32 relation_at_most_zero(address context,RelationAffine value,Intern
   }else{
    if(relation_wide_nonzero(divided.remainder)){quotient=range_add(quotient,relation_one());}
    IntegerWide limit=range_negate(bounds.lower);if(integer_wide_unsigned_less(limit,quotient)){return 0;}upper=range_negate(quotient);
-  }return host.retain(context,value.source,bounds.lower,upper);
+  }return relation_retain(store,output,value.source,scalar,bounds.lower,upper,info);
  }
  IntegerWide lower;
  if(!range_less(value.offset,relation_zero())){
@@ -1476,35 +1608,51 @@ extern "C" u32 relation_at_most_zero(address context,RelationAffine value,Intern
   if(integer_wide_unsigned_less(bounds.upper,quotient)){return 0;}lower=quotient;
  }else{
   IntegerWide limit=range_negate(bounds.lower);if(!integer_wide_unsigned_less(quotient,limit)){return 1;}lower=range_negate(quotient);
- }return host.retain(context,value.source,lower,bounds.upper);
+ }return relation_retain(store,output,value.source,scalar,lower,bounds.upper,info);
 }
 
-extern "C" u32 relation_facts(address context,RelationFactsHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.computed) requires nonzero(host.operand) requires nonzero(host.expression) requires nonzero(host.at_most) requires nonzero(host.quotient) requires nonzero(host.root) requires nonzero(host.interval) requires nonzero(host.retain) requires nonzero(host.compare) requires nonzero(host.finish) {
- while(true){FactView fact=host.next(context);if(fact.present==0){break;}
-  if(fact.kind==FactKind::Below&&host.scalar(fact.scalar).kind<2){
+extern "C" u32 keep_inferred_relation(address facts,address key) on cpu {
+ return u32(fact_tree_contains(facts,key)==0);
+}
+
+extern "C" u32 relation_facts(address context,RelationFactInput input,RelationFactsHost host) on cpu
+ requires nonzero(host.operand) requires nonzero(host.expression) requires nonzero(host.compare) {
+ u8 selection_scalar=u8(u32(BuiltinScalar::U32));
+ FactCursor cursor=fact_tree_cursor(input.facts);
+ while(true){
+  address key=fact_tree_next(input.facts,address_of(cursor),0);
+  if(key==address()){break;}
+  FactView fact=inspect_fact(key);
+  if(fact.kind==FactKind::Below){
+   let info=relation_scalar_info(fact.scalar);
+   if(info.kind>=2){continue;}
    RelationAffine a=host.operand(context,0,InternalOperand(fact.first,0u64,address(),0),fact.scalar);
    RelationAffine b=host.operand(context,1,InternalOperand(fact.second,0u64,address(),0),fact.scalar);
    RelationAffine difference=relation_plus(a,relation_scaled(b,relation_minus_one()),host.compare);
    if(difference.present!=0){IntegerWideChecked offset=integer_wide_checked_add(difference.offset,IntegerWide(u64(fact.flag),0u64));
-    if(offset.present!=0){difference.offset=offset.value;if(host.at_most(context,fact.scalar,difference)==0){return 0;}}
+    if(offset.present!=0){difference.offset=offset.value;if(relation_at_most_zero(input.bounds,input.output,difference,fact.scalar,info)==0){return 0;}}
    }
   }else if(fact.kind==FactKind::Index){
-   RelationExpression expression=host.computed(fact.payload);if(expression.present==0||host.scalar(expression.scalar).kind>=2){continue;}
-   if(expression.operation==3&&host.quotient(context,fact.first,expression.scalar,expression.left,expression.right)==0){return 0;}
+   RelationExpression expression=read_relation_expression(fact.payload,address_of(selection_scalar));
+   if(expression.present==0){continue;}
+   let info=relation_scalar_info(expression.scalar);
+   if(info.kind>=2){continue;}
+   if(expression.operation==3&&relation_quotient(input.bounds,input.output,fact.first,expression.scalar,expression.left,expression.right,info)==0){return 0;}
    RelationAffine value=host.expression(context,expression.definition,expression.scalar);if(value.present==0){continue;}
-   address id=host.root(context,fact.first);
+   address id=relation_root(input.bounds,fact.first);
    if(value.source!=address()&&host.compare(value.source,id)==0){
     RelationAffine difference=relation_plus(value,RelationAffine(1,id,relation_minus_one(),relation_zero()),host.compare);
     if(difference.present!=0){
-     if(host.at_most(context,expression.scalar,difference)==0){return 0;}
-     RelationAffine reverse=relation_scaled(difference,relation_minus_one());if(reverse.present!=0&&host.at_most(context,expression.scalar,reverse)==0){return 0;}
+     if(relation_at_most_zero(input.bounds,input.output,difference,expression.scalar,info)==0){return 0;}
+     RelationAffine reverse=relation_scaled(difference,relation_minus_one());if(reverse.present!=0&&relation_at_most_zero(input.bounds,input.output,reverse,expression.scalar,info)==0){return 0;}
     }
    }else{
-    RelationRange range=host.interval(context,value,expression.scalar);if(range.present!=0&&host.retain(context,id,expression.scalar,range.lower,range.upper)==0){return 0;}
+    RelationRange range=relation_interval(input.bounds,value,expression.scalar);if(range.present!=0&&relation_retain(input.bounds,input.output,id,expression.scalar,range.lower,range.upper,info)==0){return 0;}
    }
   }
- }host.finish(context);return 1;
+ }
+ fact_tree_retain(input.output,input.facts,c_function(keep_inferred_relation));
+ return 1;
 }
 
 
@@ -1518,7 +1666,7 @@ FactView fact_numeric_alias(FactView input,u32 scalar_kind) on cpu {
 }
 
 extern "C" u32 relation_source_plan(address context,RelationSourcePlanHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.bounds) requires nonzero(host.enter) requires nonzero(host.computed) requires nonzero(host.root) requires nonzero(host.select) requires nonzero(host.emit) requires nonzero(host.clear) requires nonzero(host.compare) {
+ requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.bounds) requires nonzero(host.enter) requires nonzero(host.computed) requires nonzero(host.root) requires nonzero(host.select) requires nonzero(host.emit) requires nonzero(host.compare) {
  address source=address();u32 known=1;
  while(true){
   RelationSourceWork work=host.pop(context);if(work.present==0){break;}
@@ -1537,7 +1685,7 @@ extern "C" u32 relation_source_plan(address context,RelationSourcePlanHost host)
    if(source==address()){source=host.select(context,root);}
   }
  }
- host.clear(context);return known!=0&&source!=address() ? 1 : 0;
+ return known!=0&&source!=address() ? 1 : 0;
 }
 RelationRange source_operand_range(address context,InternalOperand operand,address scalar,InternalScalar info,
  cfn<RelationRange,address,address> ensures memory(read) bounds,

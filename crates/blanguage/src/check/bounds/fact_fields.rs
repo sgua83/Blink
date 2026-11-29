@@ -281,13 +281,6 @@ pub(super) fn expression(value: &super::IntegerExpression) -> ExpressionView {
         definition: ptr::from_ref(value).cast(),
     }
 }
-pub(super) unsafe extern "C" fn computed(value: Borrowed) -> ExpressionView {
-    match unsafe { &*value.cast::<IndexDomain>() } {
-        IndexDomain::Computed(value) => expression(value),
-        _ => ExpressionView::default(),
-    }
-}
-
 // Both value and comparison conditions borrow this same original domain field.
 #[derive(Default)]
 #[repr(C)]

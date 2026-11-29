@@ -145,7 +145,8 @@ impl Selector {
     }
 
     fn affine_equality(self, other: Self, required: &RequiredFacts) -> Option<bool> {
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
+        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
         let a = self.affine(&mut query)?;
         let b = other.affine(&mut query)?;
         let same_base = a.source == b.source && a.scale == b.scale;
@@ -2530,7 +2531,8 @@ impl Condition {
     pub(super) fn return_selector(&self, id: ValueIdentity, source: &Clause) -> Option<Selector> {
         let path = Clause::both(&self.cases[1], source);
         let required = path.required_in(&Facts::new())?;
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
+        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
         let value = query.operand(Operand::Value(id), Scalar::U32);
         match value.source {
             Some(base) if base != id => Some(Selector::Affine { base, scale: value.scale, offset: value.offset }),
@@ -2545,7 +2547,8 @@ impl Condition {
         let offset = if matches!(index, Selector::Prefix(_)) { 0 } else { -1 };
         let path = Clause::both(&self.cases[1], source);
         let required = path.required_in(&Facts::new())?;
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
+        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
         let value = index.affine(&mut query)?;
         let base = value.source?;
         (value.scale == 1 && value.offset <= offset).then_some(Selector::Prefix(Operand::Value(base)))
@@ -2735,17 +2738,23 @@ struct IntegerAffine {
     scale: i128,
     offset: i128,
 }
+struct IntegerQueryStorage {
+    bounds: numeric_bounds::Bounds,
+    memo: integer_relations::RelationMemo,
+}
+impl IntegerQueryStorage {
+    fn new(facts: &Facts, roots: &EqualityRoots) -> Self {
+        Self { bounds: numeric_bounds::Bounds::collect(facts, roots), memo: Default::default() }
+    }
+}
 struct IntegerQuery<'a> {
     facts: &'a Facts,
     roots: &'a EqualityRoots,
-    bounds: numeric_bounds::Bounds,
-    coefficients: BTreeMap<(ValueIdentity, Scalar), IntegerAffine>,
-    expanding: BTreeSet<(ValueIdentity, Scalar)>,
+    storage: &'a IntegerQueryStorage,
 }
 impl<'a> IntegerQuery<'a> {
-    fn new(facts: &'a Facts, roots: &'a EqualityRoots) -> Self {
-        let bounds = numeric_bounds::Bounds::collect(facts, roots);
-        Self { facts, roots, bounds, coefficients: BTreeMap::new(), expanding: BTreeSet::new() }
+    fn new(facts: &'a Facts, roots: &'a EqualityRoots, storage: &'a IntegerQueryStorage) -> Self {
+        Self { facts, roots, storage }
     }
     fn root(&self, id: ValueIdentity) -> ValueIdentity { self.roots.get(&id).copied().unwrap_or(id) }
     fn number(scalar: Scalar, bits: Bits) -> i128 {
@@ -2762,7 +2771,7 @@ impl<'a> IntegerQuery<'a> {
     }
     fn source_plan(&mut self,left:ValueIdentity,right:ValueIdentity,scalar:Scalar)->Option<(ValueIdentity,Vec<ValueIdentity>)> {integer_relations::source_plan(self,left,right,scalar)}
     fn ordered_bounds(&self, root: ValueIdentity, scalar: Scalar) -> BitRange {
-        self.bounds.limits(root, scalar)
+        self.storage.bounds.limits(root, scalar)
     }
     fn bounds(&self, id: ValueIdentity, scalar: Scalar) -> (i128, i128) {
         let range = self.ordered_bounds(self.root(id), scalar);
@@ -2772,15 +2781,7 @@ impl<'a> IntegerQuery<'a> {
     fn interval(&self,value:IntegerAffine,scalar:Scalar)->Option<(i128,i128)> {integer_relations::interval(self,value,scalar)}
     fn operand(&mut self,operand:Operand,scalar:Scalar)->IntegerAffine {integer_relations::operand(self,operand,scalar)}
     fn expression(&mut self,expression:IntegerExpression,scalar:Scalar)->Option<IntegerAffine> {integer_relations::expression(self,expression,scalar)}
-    fn retain(&self,output:&mut Facts,id:ValueIdentity,scalar:Scalar,lower:i128,upper:i128)->Option<()> {integer_relations::retain(self,output,id,scalar,lower,upper)}
-    fn operand_bounds(&self, operand: Operand, scalar: Scalar) -> (i128, i128) {
-        match operand {
-            Operand::Constant(_, bits) => { let value = Self::number(scalar, bits); (value, value) }
-            Operand::Value(id) => self.bounds(id, scalar),
-        }
-    }
-    fn quotient(&self,output:&mut Facts,id:ValueIdentity,scalar:Scalar,numerator:Operand,divisor:Operand)->Option<()> {integer_relations::quotient(self,output,id,scalar,numerator,divisor)}
-    fn at_most_zero(&self,output:&mut Facts,value:IntegerAffine,scalar:Scalar)->Option<()> {integer_relations::at_most_zero(self,output,value,scalar)}
+
 }
 
 fn integer_relation_facts(facts:&Facts,roots:&EqualityRoots)->Option<Facts> {integer_relations::facts(facts,roots)}
@@ -2978,7 +2979,8 @@ impl Builder<'_> {
     fn integer_below(&self, left: ValueIdentity, right: ValueIdentity, scalar: Scalar) -> bool {
         let environment = environment_facts(&self.env);
         let Some(RequiredFacts { facts, roots }) = self.path.required_in(&environment) else { return false; };
-        let mut query = IntegerQuery::new(&facts, &roots);
+        let storage = IntegerQueryStorage::new(&facts, &roots);
+        let mut query = IntegerQuery::new(&facts, &roots, &storage);
         if query.bounds(left, scalar).1 < query.bounds(right, scalar).0 { return true; }
         let Some((source, order)) = query.source_plan(left, right, scalar) else { return false; };
         let mut ranges: Option<ScalarRanges> = None;
@@ -3198,7 +3200,8 @@ impl Builder<'_> {
         let input = Clause::facts(Proof::capture(value).facts(&value.ty));
         let path = Clause::both(&self.path, &input);
         let required = path.required_in(&Facts::new())?;
-        let mut query = IntegerQuery::new(&required.facts, &required.roots);
+        let storage = IntegerQueryStorage::new(&required.facts, &required.roots);
+        let mut query = IntegerQuery::new(&required.facts, &required.roots, &storage);
         let id = value.identity();
         let affine = query.operand(Operand::of(value, 0), Scalar::U32);
         let index = match affine.source {
@@ -3596,7 +3599,8 @@ impl Builder<'_> {
         let Some(RequiredFacts { facts, roots }) = condition.cases[1].required_in(&Facts::new()) else {
             return Some(0);
         };
-        let query = IntegerQuery::new(&facts, &roots);
+        let storage = IntegerQueryStorage::new(&facts, &roots);
+        let query = IntegerQuery::new(&facts, &roots, &storage);
         integer::tile_nonzero_count(&facts, query, ValueIdentity::Register(self.global_index), width, maximum)
     }
     pub(super) fn common_tile_proof(&self, tile: usize, words: &[u32]) -> Option<Proof> {

@@ -19,6 +19,8 @@ impl Bounds {
         Self(result)
     }
 
+    pub(super) fn facts(&self) -> &Facts { &self.0 }
+
     pub(super) fn limits(&self, identity: ValueIdentity, scalar: Scalar) -> BitRange {
         unsafe { limits(&self.0, &identity, &scalar) }
     }
