@@ -346,40 +346,24 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg);
 
-// Synchronous flag sampling and call propagation over the original IR.
-struct EffectSeed { u32 present; u32 enabled; address name; };
-struct EffectFunction { u32 present; address flag; Span body; };
-struct EffectNode { Span first; Span second; address target; u32 error; };
-struct EffectSeedHost {
- address iterator; address known;
- cfn<EffectSeed,address> next;
- cfn<void,address,address> remember;
-};
-struct EffectHost {
- address iterator; address known;
- cfn<EffectFunction,address> next;
- cfn<EffectNode,address> ensures memory(read) inspect;
- cfn<u32,address,address> ensures memory(read) contains;
-};
-extern "C" void seed_effect_flags(EffectSeedHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.remember);
-extern "C" u32 mark_effects(EffectHost host,u32 explicit_errors) on cpu
- requires nonzero(host.next) requires nonzero(host.inspect) requires nonzero(host.contains);
-extern "C" void propagate_effects(address context,cfn<u32,address> round) on cpu
- requires nonzero(round);
+struct DependencyText { address data; usize length; };
 
-// Only the original known set and physical IR reader are needed by a body query.
+// In key order, each row borrows a unit's original name, body and effect flag.
+struct EffectUnit { DependencyText name; Span code; Span roots; Span outputs; address flag; };
+extern "C" void infer_call_effects(usize count,address cursor,cfn<EffectUnit,address> next,Host ir,u32 failures) on cpu
+ requires nonzero(next) requires nonzero(ir.inspect);
+
+// Failure lowering queries its current closed effects through the same original IR.
 struct EffectRead {
- address known;
- cfn<EffectNode,address> ensures memory(read) inspect;
- cfn<u32,address,address> ensures memory(read) contains;
+ address known; Host ir;
+ cfn<u32,address,DependencyText> contains;
 };
 
 // A lowering cursor owns the original node, not a second IR representation.
 struct LowerNode {
  u32 present; u32 kind; address source;
  address first; address second; Span body; usize slot;
- Word error; address error_slot; address target;
+ Word error; address error_slot;
  u32 continuation; address payload;
 };
 struct LowerBranch { u32 kind; usize error; usize slot; u32 existing; usize previous; usize joined; };
@@ -401,14 +385,8 @@ struct LowerHost {
  cfn<void,address,address,usize,usize,usize> join;
  cfn<void,address,address,usize,address,address> finish_if;
 };
-struct FoldNode {
- EffectNode structure; u32 kind; usize reg; usize slot;
- DependencyText library; DependencyText symbol; u32 value_argument;
- Span arguments; Span outputs;
-};
 struct FoldHost {
- address reads; DependencyText runtime;
- cfn<FoldNode,address> ensures memory(read) inspect;
+ address reads; DependencyText runtime; Host ir;
  cfn<void,address,usize> insert;
  cfn<u32,address,usize> ensures memory(read) contains;
  cfn<void,address,usize,u32> replace;
@@ -428,22 +406,21 @@ extern "C" void cleanup_success_facts(Span code,usize slot,address facts,Cleanup
 
 extern "C" LowerNeed lower_failure_start(address state,address block,address output,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains);
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains);
 extern "C" LowerNeed lower_failure_child(address state,address block,address output,u32 nested,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains);
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains);
 extern "C" LowerNeed lower_failure_branch(address state,address block,address output,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains);
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains);
 extern "C" FailureBranchNeed failure_branch_prepare(address block,address yes,LowerBranch branch,LowerHost host) on cpu
  requires nonzero(host.reg) requires nonzero(host.raise) requires nonzero(host.load) requires nonzero(host.constant) requires nonzero(host.compare) requires nonzero(host.join) requires nonzero(host.store);
 extern "C" void failure_branch_finish(address block,address output,address yes,address no,Word test,LowerBranch branch,LowerHost host) on cpu
  requires nonzero(host.reg) requires nonzero(host.constant) requires nonzero(host.compare) requires nonzero(host.store) requires nonzero(host.finish_if);
 extern "C" void fold_empty_status(Span code,usize slot,FoldHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.insert) requires nonzero(host.contains) requires nonzero(host.replace);
+ requires nonzero(host.ir.inspect) requires nonzero(host.insert) requires nonzero(host.contains) requires nonzero(host.replace);
 
 // Direct native dependencies and their single-owner transitive selection.
-struct DependencyText { address data; usize length; };
 struct DependencyOwner { u32 present; DependencyText name; };
 struct DependencyNode { Span first; Span second; address target; };
 struct DependencyStage { Span body; Span project; Span identity; Span combine; };
@@ -478,27 +455,6 @@ extern "C" void seed_dependencies(DependencySeedHost host) on cpu
 extern "C" void expand_dependencies(DependencyClosureHost host) on cpu
  requires nonzero(host.inspect) requires nonzero(host.lookup) requires nonzero(host.insert)
  requires nonzero(host.push) requires nonzero(host.pop);
-
-// Frame inference consumes the same lowered original IR and flag fields.
-struct FrameMeta { u32 present; u32 enabled; u32 has_body; address name; };
-struct FrameImportHost {
- address iterator; address output;
- cfn<FrameMeta,address> next;
- cfn<void,address,address> remember;
-};
-struct FrameFunction { u32 present; address flag; Span code; Span roots; Span outputs; };
-struct FrameSourceHost {
- address iterator; Host data; address imported;
- cfn<FrameFunction,address> next;
- cfn<EffectNode,address> ensures memory(read) inspect;
- cfn<Span,address> ensures memory(read) arguments;
- cfn<u32,address,address> ensures memory(read) contains;
-};
-extern "C" void seed_frame_imports(FrameImportHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.remember);
-extern "C" void mark_frame_sources(FrameSourceHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.data.inspect) requires nonzero(host.inspect)
- requires nonzero(host.arguments) requires nonzero(host.contains);
 
 // Optimized floating requirements borrow each original body's own registers.
 struct RegisterFacts { u32 kind; u32 integer; u32 floating; u32 bytes; };

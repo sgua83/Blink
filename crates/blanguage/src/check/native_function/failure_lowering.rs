@@ -1,29 +1,34 @@
 //! Physical owners and constructors for B's native failure IR lowering.
-use super::{FailureContext, FailureContinuation, FailureScope, Module, World, Result, fallibility};
+use super::{FailureContext, FailureContinuation, FailureScope, Module, World, Result};
+use super::call_effects::Text;
 use crate::check::application;
-use crate::ir::{BinaryOp, CallArgument, CallTarget, Comparison, GeneratedOrigin, Inst, InstKind, Reg, Scalar, SourceSite, Ty, ValueCode};
-use fallibility::{Span, Node as EffectNode};
+use crate::ir::{BinaryOp, CallArgument, Comparison, GeneratedOrigin, Inst, InstKind, Reg, Scalar, SourceSite, Ty, ValueCode};
+use crate::ir::dataflow::{self, Host, Span};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, ptr, sync::Arc};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Word { present: u32, value: usize }
 #[repr(C)]
-struct Text { data: *const u8, length: usize }
-impl Text {
-    fn of(value: &str) -> Self { Self { data: value.as_ptr(), length: value.len() } }
-}
-#[repr(C)]
 struct EffectRead {
-    known: *const c_void,
-    inspect: unsafe extern "C-unwind" fn(*const Inst) -> EffectNode,
-    contains: unsafe extern "C-unwind" fn(*const c_void, *const c_void) -> u32,
+    known: *const BTreeSet<String>,
+    ir: Host,
+    contains: unsafe extern "C-unwind" fn(*const BTreeSet<String>, Text) -> u32,
 }
+
+unsafe extern "C-unwind" fn contains_effect(known: *const BTreeSet<String>, name: Text) -> u32 {
+    // A defined target lends the bytes of its original String.
+    let name = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.data, name.length))
+    };
+    u32::from(unsafe { &*known }.contains(name))
+}
+
 #[repr(C)]
 struct LowerNode {
     present: u32, kind: u32, source: *mut Inst,
     first: *mut Vec<Inst>, second: *mut Vec<Inst>, body: Span, slot: usize,
-    error: Word, error_slot: *mut Option<Reg>, target: *const c_void,
+    error: Word, error_slot: *mut Option<Reg>,
     continuation: u32, payload: *mut c_void,
 }
 #[derive(Clone, Copy)]
@@ -49,15 +54,9 @@ struct LowerHost {
     finish_if: unsafe extern "C-unwind" fn(*mut c_void, *mut Vec<Inst>, Reg, *mut Vec<Inst>, *mut Vec<Inst>),
 }
 #[repr(C)]
-struct FoldNode {
-    structure: EffectNode, kind: u32, reg: Reg, slot: usize,
-    library: Text, symbol: Text, value_argument: u32,
-    arguments: Span, outputs: Span,
-}
-#[repr(C)]
 struct FoldHost {
     reads: *mut BTreeSet<Reg>, runtime: Text,
-    inspect: unsafe extern "C-unwind" fn(*const Inst) -> FoldNode,
+    ir: Host,
     insert: unsafe extern "C-unwind" fn(*mut BTreeSet<Reg>, Reg),
     contains: unsafe extern "C-unwind" fn(*const BTreeSet<Reg>, Reg) -> u32,
     replace: unsafe extern "C-unwind" fn(*mut Inst, Reg, u32),
@@ -98,7 +97,7 @@ struct LowerNeed { kind: u32, flags: u32, child: *mut Vec<Inst>, test: Word, bra
 struct FailureBranchNeed { kind: u32, test: Word, branch: Branch }
 fn host(known: &BTreeSet<String>) -> LowerHost {
     LowerHost {
-        effects: EffectRead { known: ptr::from_ref(known).cast(), inspect: fallibility::inspect, contains: fallibility::contains },
+        effects: EffectRead { known, ir: dataflow::HOST, contains: contains_effect },
         next, reg, capture, set_error, original, cleanup_body, cleanup_scope,
         fold, constant, load, store, compare, raise, join, finish_if,
     }
@@ -149,20 +148,19 @@ unsafe extern "C-unwind" fn next(context: *mut c_void) -> LowerNode {
     owner.origin=None; owner.scope=None; owner.current=owner.input.next();
     let mut node=LowerNode {
         present: 0, kind: 0, source: ptr::null_mut(), first: ptr::null_mut(), second: ptr::null_mut(),
-        body: (&[] as &[Inst]).into(), slot: 0, error: Word { present: 0, value: 0 },
-        error_slot: ptr::null_mut(), target: ptr::null(), continuation: 0, payload: ptr::null_mut(),
+        body: Span::EMPTY, slot: 0, error: Word { present: 0, value: 0 },
+        error_slot: ptr::null_mut(), continuation: 0, payload: ptr::null_mut(),
     };
     if let Some(instruction)=owner.current.as_mut() {
         node.present=1; node.source=ptr::from_mut(instruction);
         match &mut instruction.kind {
             InstKind::Cleanup { slot, body, failure } => {
-                node.kind=1; node.slot=*slot; node.body=body.as_slice().into(); node.first=ptr::from_mut(body);
+                node.kind=1; node.slot=*slot; node.body=Span::slice(body); node.first=ptr::from_mut(body);
                 node.continuation=if failure.is_some() {2} else {0}; node.payload=ptr::from_mut(failure).cast();
             }
             InstKind::Call(call) => {
                 node.kind=2; node.error=Word { present: u32::from(call.error.is_some()), value: call.error.unwrap_or(0) };
                 node.error_slot=ptr::from_mut(&mut call.error); node.payload=ptr::from_mut(&mut call.failure).cast();
-                if let CallTarget::Defined(name)=&call.target { node.target=ptr::from_ref(name).cast(); }
                 node.continuation=match &call.failure {
                     None => 0, Some(FailureContinuation::Return) => 1,
                     Some(FailureContinuation::Scope(_)) => 2,
@@ -237,24 +235,8 @@ unsafe extern "C-unwind" fn finish_if(context: *mut c_void, output: *mut Vec<Ins
     let instruction=generated(context,InstKind::If { condition, yes, no });unsafe { (&mut *output).push(instruction); }
 }
 unsafe extern "C-unwind" fn fold(code: *mut Vec<Inst>, slot: usize) {
-    let span=unsafe { (&*code).as_slice() }.into();let mut reads=BTreeSet::new();
-    unsafe { b_fold(span,slot,FoldHost { reads: &mut reads, runtime: Text::of(crate::application::RUNTIME_LIBRARY), inspect: fold_node, insert: insert_read, contains: contains_read, replace: replace_read }); }
-}
-unsafe extern "C-unwind" fn fold_node(source: *const Inst) -> FoldNode {
-    let instruction=unsafe { &*source };
-    let mut node=FoldNode { structure: unsafe { fallibility::inspect(source) }, kind: 0, reg: 0, slot: 0,
-        library: Text::of(""), symbol: Text::of(""), value_argument: 0,
-        arguments: (&[] as &[Reg]).into(), outputs: (&[] as &[Reg]).into() };
-    match &instruction.kind {
-        InstKind::LoadLocal(reg,slot) => { node.kind=1;node.reg=*reg;node.slot=*slot; }
-        InstKind::Call(call) => {
-            node.kind=2;node.outputs=call.values.as_slice().into();
-            if let CallTarget::External(name)=&call.target {node.library=Text::of(&name.library);node.symbol=Text::of(&name.symbol);}
-            if let Some(CallArgument::Value { values, .. })=call.arguments.first() {node.value_argument=1;node.arguments=values.as_slice().into();}
-        }
-        _ => {}
-    }
-    node
+    let span=Span::mutable(unsafe { &mut *code });let mut reads=BTreeSet::new();
+    unsafe { b_fold(span,slot,FoldHost { reads: &mut reads, runtime: Text::of(crate::application::RUNTIME_LIBRARY), ir: dataflow::HOST, insert: insert_read, contains: contains_read, replace: replace_read }); }
 }
 unsafe extern "C-unwind" fn insert_read(reads: *mut BTreeSet<Reg>, value: Reg) { unsafe { (&mut *reads).insert(value); } }
 unsafe extern "C-unwind" fn contains_read(reads: *const BTreeSet<Reg>, value: Reg) -> u32 { u32::from(unsafe { (&*reads).contains(&value) }) }

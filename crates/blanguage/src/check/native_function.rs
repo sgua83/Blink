@@ -2,12 +2,11 @@
 use super::*;
 use cooperative::Argument;
 use returns::Returned;
-mod fallibility;
+mod call_effects;
 mod owned_cleanup;
 mod task_completion;
 mod task_callbacks;
 mod dependencies;
-mod frame_effects;
 mod failure_lowering;
 mod model;
 mod canonical;
@@ -2162,7 +2161,7 @@ fn lower_dataset_borrows<'a>(
 
 // The existing Module owns the closed effect; no second call graph is built.
 fn failure_effects(module: &mut Module) {
-    fallibility::run(module);
+    call_effects::fallibility(module);
 }
 struct FailureContext<'a> {
     program: &'a Program,
@@ -2480,7 +2479,7 @@ async fn finalize(
     if let Some((body,model))=&mut root {
         lower_dataset_borrows(body,model,&|callee|&units[callee].contract);
     }
-    let frame=frame_effects::run(&mut units);
+    let frame=call_effects::frame(&mut units);
     for (name, unit) in &mut units {
         if unit.c_abi && unit.contract.frame {
             return unit.source.fail(unit.span, "B263", "C入口的实际调用闭包需要Frame；C ABI不能隐式取得执行上下文");

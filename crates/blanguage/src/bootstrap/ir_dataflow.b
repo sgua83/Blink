@@ -1533,58 +1533,70 @@ extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Spa
 extern "C" void rewrite_operands(RewriteNode source,RewriteHost host,RewriteInputMap mapping) on cpu
  requires nonzero(host.inspect) requires nonzero(mapping.reg) {rewrite_inputs(host.inspect(source),host,mapping);}
 
-extern "C" void seed_effect_flags(EffectSeedHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.remember) {
- while(true) {
-  EffectSeed item=host.next(host.iterator);
-  if(item.present==0){return;}
-  if(item.enabled!=0){host.remember(host.known,item.name);}
+// Only these instruction views lend nested code to the effect passes.
+bool effect_blocks(u32 kind) on cpu {
+ return kind==OP_SCOPE || kind==OP_CLEANUP || kind==OP_BRANCH || kind==OP_LOOP_VALUE;
+}
+
+DependencyText effect_text(Span bytes) on cpu {
+ return DependencyText(bytes.data,bytes.count);
+}
+
+i32 compare_effect_name(DependencyText left,DependencyText right) on cpu {
+ usize count=left.length<right.length ? left.length : right.length;
+ usize index=0u64;
+ while(index<count){
+  u8 a=unsafe_position<u8>(unsafe_address(address_bits(left.data)+u64(index)));
+  u8 b=unsafe_position<u8>(unsafe_address(address_bits(right.data)+u64(index)));
+  if(a!=b){return i32(a)-i32(b);}
+  index+=1u64;
  }
+ return i32(left.length>right.length)-i32(left.length<right.length);
+}
+
+address find_effect_unit(Span units,DependencyText name) on cpu {
+ usize first=0u64;
+ usize end=units.count;
+ while(first<end){
+  usize middle=first+(end-first)/2u64;
+  address row=node_at(units,middle,N_INSTRUCTION).data;
+  i32 order=compare_effect_name(unsafe_position<EffectUnit>(row).name,name);
+  if(order==0){return row;}
+  if(order<0){first=middle+1u64;}else{end=middle;}
+ }
+ return unsafe_address(0u64);
+}
+
+extern "C" u32 effect_enabled(address context,DependencyText name) on cpu {
+ address row=find_effect_unit(unsafe_position<Span>(context),name);
+ if(address_bits(row)==0u64){return 0;}
+ return u32(unsafe_position<u8>(unsafe_position<EffectUnit>(row).flag));
+}
+
+bool effect_call(Node source,EffectRead host,u32 explicit_errors) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.contains) {
+ View call=host.ir.inspect(source);
+ if(explicit_errors!=0 && call.b!=0u64){return true;}
+ View target=host.ir.inspect(call.left);
+ return target.tag==1 && host.contains(host.known,effect_text(target.first))!=0;
 }
 
 bool effect_body(Span code,EffectRead host,u32 explicit_errors) on cpu
- requires nonzero(host.inspect) requires nonzero(host.contains) {
+ requires nonzero(host.ir.inspect) requires nonzero(host.contains) {
  usize index=0u64;
  while(index<code.count) {
-  address instruction=unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride));
-  EffectNode item=host.inspect(instruction);
-  if(explicit_errors!=0 && item.error!=0){return true;}
-  if(address_bits(item.target)!=0u64 && host.contains(host.known,item.target)!=0){return true;}
-  if(effect_body(item.first,host,explicit_errors)||effect_body(item.second,host,explicit_errors)){return true;}
+  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  if(instruction.tag==OP_INVOKE){
+   if(effect_call(instruction.left,host,explicit_errors)){return true;}
+  }else if(effect_blocks(instruction.tag)){
+   if(effect_body(instruction.first,host,explicit_errors)
+      || effect_body(instruction.second,host,explicit_errors)){return true;}
+  }
   index+=1u64;
  }
  return false;
 }
 
-extern "C" u32 mark_effects(EffectHost host,u32 explicit_errors) on cpu
- requires nonzero(host.next) requires nonzero(host.inspect) requires nonzero(host.contains) {
- u32 changed=0;
- while(true) {
-  EffectFunction item=host.next(host.iterator);
-  if(item.present==0){return changed;}
-  if(unsafe_position<u8>(item.flag)==u8(0) && effect_body(item.body,EffectRead(host.known,host.inspect,host.contains),explicit_errors)) {
-   unsafe_position<u8>(item.flag)=u8(1);
-   changed=1;
-  }
- }
-}
-
-extern "C" void propagate_effects(address context,cfn<u32,address> round) on cpu
- requires nonzero(round) {
- while(round(context)!=0){}
-}
-
-bool failure_name(DependencyText left,DependencyText right) on cpu {
- if(left.length!=right.length){return false;}
- usize index=0u64;
- while(index<left.length){
-  u8 a=unsafe_position<u8>(unsafe_address(address_bits(left.data)+u64(index)));
-  u8 b=unsafe_position<u8>(unsafe_address(address_bits(right.data)+u64(index)));
-  if(a!=b){return false;}
-  index+=1u64;
- }
- return true;
-}
 bool failure_token<const N:u32 in {20}>(DependencyText text,read array<u8,N> expected) on cpu {
  if(text.length!=usize(N)){return false;}
  u32 index=0;
@@ -1595,37 +1607,48 @@ bool failure_token<const N:u32 in {20}>(DependencyText text,read array<u8,N> exp
  return true;
 }
 void collect_status_reads(Span code,usize slot,FoldHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.insert) {
+ requires nonzero(host.ir.inspect) requires nonzero(host.insert) {
  usize index=0u64;
  while(index<code.count){
-  address instruction=unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride));
-  FoldNode node=host.inspect(instruction);
-  if(node.kind==1 && node.slot==slot){host.insert(host.reads,node.reg);}
-  collect_status_reads(node.structure.first,slot,host);
-  collect_status_reads(node.structure.second,slot,host);
+  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  if(instruction.tag==OP_LOAD_LOCAL && instruction.b==slot){host.insert(host.reads,instruction.a);}
+  if(effect_blocks(instruction.tag)){
+   collect_status_reads(instruction.first,slot,host);
+   collect_status_reads(instruction.second,slot,host);
+  }
   index+=1u64;
  }
 }
+bool consumed_status(View instruction,FoldHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.contains) {
+ View call=host.ir.inspect(instruction.left);
+ View target=host.ir.inspect(call.left);
+ if(target.tag!=0 || compare_effect_name(effect_text(target.first),host.runtime)!=0
+    || !failure_token(effect_text(target.second),"blink_error_consumed") || call.first.count==0u64){
+  return false;
+ }
+ View argument=host.ir.inspect(node_at(call.first,0u64,N_ARGUMENT));
+ return argument.tag==0 && host.contains(host.reads,word_at(argument.first,0u64))!=0;
+}
 void replace_status_reads(Span code,FoldHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.contains) requires nonzero(host.replace) {
+ requires nonzero(host.ir.inspect) requires nonzero(host.contains) requires nonzero(host.replace) {
  usize index=0u64;
  while(index<code.count){
-  address instruction=unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride));
-  FoldNode node=host.inspect(instruction);
-  if(node.kind==1 && host.contains(host.reads,node.reg)!=0){host.replace(instruction,node.reg,0);}
-  else if(node.kind==2 && failure_name(node.library,host.runtime)
-       && failure_token(node.symbol,"blink_error_consumed") && node.value_argument!=0
-       && host.contains(host.reads,word_at(node.arguments,0u64))!=0){
-   host.replace(instruction,word_at(node.outputs,0u64),1);
-  }else{
-   replace_status_reads(node.structure.first,host);
-   replace_status_reads(node.structure.second,host);
+  Node node=node_at(code,index,N_INSTRUCTION);
+  View instruction=host.ir.inspect(node);
+  if(instruction.tag==OP_LOAD_LOCAL && host.contains(host.reads,instruction.a)!=0){
+   host.replace(node.data,instruction.a,0);
+  }else if(instruction.tag==OP_INVOKE && consumed_status(instruction,host)){
+   host.replace(node.data,word_at(instruction.first,0u64),1);
+  }else if(effect_blocks(instruction.tag)){
+   replace_status_reads(instruction.first,host);
+   replace_status_reads(instruction.second,host);
   }
   index+=1u64;
  }
 }
 extern "C" void fold_empty_status(Span code,usize slot,FoldHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.insert) requires nonzero(host.contains) requires nonzero(host.replace) {
+ requires nonzero(host.ir.inspect) requires nonzero(host.insert) requires nonzero(host.contains) requires nonzero(host.replace) {
  collect_status_reads(code,slot,host);
  replace_status_reads(code,host);
 }
@@ -1638,7 +1661,7 @@ LowerNeed lower_give(address state,LowerCursor cursor,LowerNeed need) on cpu {
 }
 LowerNeed lower_continue(address state,LowerCursor original,address block,address output,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains) {
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains) {
  LowerCursor cursor=original;
  while(true){
   if(cursor.phase==3){cursor.flags|=1;cursor.node=host.next(block);cursor.phase=0;}
@@ -1668,8 +1691,11 @@ LowerNeed lower_continue(address state,LowerCursor original,address block,addres
    cursor.phase=2;
    return lower_give(state,cursor,LowerNeed(1,0,node.second,Word(0,0u64),LowerBranch(0,0u64,0u64,0,0u64,0u64)));
   }
-  bool lower=node.kind==2&&node.continuation!=0&&(node.error.present!=0
-      ||(address_bits(node.target)!=0u64&&host.effects.contains(host.effects.known,node.target)!=0));
+  bool lower=false;
+  if(node.kind==2 && node.continuation!=0){
+   View instruction=host.effects.ir.inspect(Node(node.source,N_INSTRUCTION));
+   lower=effect_call(instruction.left,host.effects,1);
+  }
   if(!lower){host.original(block,output);cursor.node=host.next(block);cursor.phase=0;continue;}
   usize error=node.error.value;
   if(node.error.present==0){error=host.reg(block,0);host.set_error(node.error_slot,error);}
@@ -1701,18 +1727,18 @@ extern "C" void cleanup_success_facts(Span code,usize slot,address facts,Cleanup
 
 extern "C" LowerNeed lower_failure_start(address state,address block,address output,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains) {
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains) {
  return lower_continue(state,LowerCursor(host.next(block),0,0),block,output,host);
 }
 extern "C" LowerNeed lower_failure_child(address state,address block,address output,u32 nested,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains) {
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains) {
  LowerCursor cursor=unsafe_position<LowerCursor>(state);cursor.flags|=nested;
  return lower_continue(state,cursor,block,output,host);
 }
 extern "C" LowerNeed lower_failure_branch(address state,address block,address output,LowerHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.reg) requires nonzero(host.capture) requires nonzero(host.set_error) requires nonzero(host.original) requires nonzero(host.cleanup_body) requires nonzero(host.cleanup_scope) requires nonzero(host.fold) requires nonzero(host.constant) requires nonzero(host.load) requires nonzero(host.store) requires nonzero(host.compare)
- requires nonzero(host.effects.inspect) requires nonzero(host.effects.contains) {
+ requires nonzero(host.effects.ir.inspect) requires nonzero(host.effects.contains) {
  return lower_continue(state,unsafe_position<LowerCursor>(state),block,output,host);
 }
 extern "C" FailureBranchNeed failure_branch_prepare(address block,address yes,LowerBranch branch,LowerHost host) on cpu
@@ -1814,62 +1840,93 @@ extern "C" void expand_dependencies(DependencyClosureHost host) on cpu
  }
 }
 
-extern "C" void seed_frame_imports(FrameImportHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.remember) {
- while(true) {
-  FrameMeta item=host.next(host.iterator);
-  if(item.present==0){return;}
-  if(item.has_body==0 && item.enabled==0){host.remember(host.output,item.name);}
- }
-}
-
 extern "C" u32 frame_other(address roots,usize reg) on cpu {
  usize first=unsafe_position<usize>(roots);
  usize second=unsafe_position<usize>(unsafe_address(address_bits(roots)+u64(size_of<usize>())));
  return reg!=first && reg!=second ? 1 : 0;
 }
 
-bool frame_code(Span code,Span roots,FrameSourceHost host) on cpu
- requires nonzero(host.data.inspect) requires nonzero(host.inspect)
- requires nonzero(host.arguments) requires nonzero(host.contains) {
- usize index=0u64;
- while(index<code.count) {
-  address instruction=unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride));
-  EffectNode item=host.inspect(instruction);
-  if(address_bits(item.target)!=0u64) {
-   Span arguments=host.arguments(instruction);
-   usize argument=host.contains(host.imported,item.target)!=0 ? 0u64 : 1u64;
-   while(argument<arguments.count) {
-    View value=host.data.inspect(node_at(arguments,argument,N_ARGUMENT));
-    u32 other=1;
-    if(value.tag==0){other=visit_span(value.first,roots.data,c_function(frame_other));}
-    else {other=visit_reference(value.left,host.data,roots.data,c_function(frame_other));}
-    if(other==0){return true;}
-    argument+=1u64;
+u32 frame_operands(View instruction,address roots,Span units,Host ir) on cpu
+ requires nonzero(ir.inspect) {
+ if(instruction.tag==OP_INVOKE){
+  View call=ir.inspect(instruction.left);
+  View target=ir.inspect(call.left);
+  if(target.tag==1){
+   usize index=1u64;
+   address row=find_effect_unit(units,effect_text(target.first));
+   if(address_bits(row)!=0u64){
+    EffectUnit callee=unsafe_position<EffectUnit>(row);
+    if(callee.roots.count==0u64 && unsafe_position<u8>(callee.flag)==u8(0)){index=0u64;}
    }
-  }else if(operands(Node(instruction,N_INSTRUCTION),host.data,roots.data,c_function(frame_other))==0){return true;}
-  if(frame_code(item.first,roots,host)||frame_code(item.second,roots,host)){return true;}
+   while(index<call.first.count){
+    View argument=ir.inspect(node_at(call.first,index,N_ARGUMENT));
+    u32 other=argument.tag==0
+     ? visit_span(argument.first,roots,c_function(frame_other))
+     : visit_reference(argument.left,ir,roots,c_function(frame_other));
+    if(other==0){return 0;}
+    index+=1u64;
+   }
+   return 1;
+  }
+ }
+ return visit_instruction(instruction,ir,roots,c_function(frame_other));
+}
+
+bool frame_code(Span code,address roots,Span units,Host ir) on cpu
+ requires nonzero(ir.inspect) {
+ usize index=0u64;
+ while(index<code.count){
+  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
+  if(frame_operands(instruction,roots,units,ir)==0){return true;}
+  if(effect_blocks(instruction.tag)){
+   if(frame_code(instruction.first,roots,units,ir)
+      || frame_code(instruction.second,roots,units,ir)){return true;}
+  }
   index+=1u64;
  }
  return false;
 }
 
-extern "C" void mark_frame_sources(FrameSourceHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.data.inspect) requires nonzero(host.inspect)
- requires nonzero(host.arguments) requires nonzero(host.contains) {
- while(true) {
-  FrameFunction item=host.next(host.iterator);
-  if(item.present==0){return;}
-  if(unsafe_position<u8>(item.flag)==u8(0)) {
-   bool required=frame_code(item.code,item.roots,host);
-   usize index=0u64;
-   while(!required && index<item.outputs.count) {
-    required=frame_other(item.roots.data,word_at(item.outputs,index))==0;
-    index+=1u64;
+void mark_frame_roots(Span units,Host ir) on cpu requires nonzero(ir.inspect) {
+ usize index=0u64;
+ while(index<units.count){
+  EffectUnit unit=unsafe_position<EffectUnit>(node_at(units,index,N_INSTRUCTION).data);
+  if(unit.roots.count!=0u64 && unsafe_position<u8>(unit.flag)==u8(0)){
+   if(frame_code(unit.code,unit.roots.data,units,ir)
+      || visit_span(unit.outputs,unit.roots.data,c_function(frame_other))==0){
+    unsafe_position<u8>(unit.flag)=u8(1);
    }
-   if(required){unsafe_position<u8>(item.flag)=u8(1);}
+  }
+  index+=1u64;
+ }
+}
+
+extern "C" void infer_call_effects(usize count,address cursor,cfn<EffectUnit,address> next,Host ir,u32 failures) on cpu
+ requires nonzero(next) requires nonzero(ir.inspect) {
+ ReadStorage storage=ReadStorage(unsafe_address(0u64),0u64);
+ reserve_reads(storage,count,size_of<EffectUnit>(),0);
+ Span units=Span(storage.data,count,size_of<EffectUnit>());
+ usize index=0u64;
+ while(index<count){
+  unsafe_position<EffectUnit>(read_row<EffectUnit>(storage,index))=next(cursor);
+  index+=1u64;
+ }
+ if(failures==0){mark_frame_roots(units,ir);}
+ EffectRead effects=EffectRead(address_of(units),ir,c_function(effect_enabled));
+ bool changed=true;
+ while(changed){
+  changed=false;
+  index=0u64;
+  while(index<count){
+   EffectUnit unit=unsafe_position<EffectUnit>(read_row<EffectUnit>(storage,index));
+   if(unsafe_position<u8>(unit.flag)==u8(0) && effect_body(unit.code,effects,failures)){
+    unsafe_position<u8>(unit.flag)=u8(1);
+    changed=true;
+   }
+   index+=1u64;
   }
  }
+ release_reads(storage);
 }
 
 u32 float_kind(u32 kind) on cpu { return u32(1)<<kind; }
