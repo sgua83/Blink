@@ -10,7 +10,6 @@ mod condition_slots;
 use condition_slots::ConditionSlots;
 mod negation;
 mod internal_conflicts;
-mod common_facts;
 mod task_sources;
 mod combination;
 pub(super) use combination::conflict as condition_conflict;
@@ -343,44 +342,18 @@ struct RequiredFacts {
     roots: EqualityRoots,
 }
 // 固定点环境只由本轮持有；节点仅交接环境之外的事实，保持到最后消费。
-#[derive(Clone)]
 struct SharedFacts(Clause);
-
-#[repr(C)]
-struct MutableQueryFacts {
-    owner: std::ptr::NonNull<StoredClause>,
-    facts: std::ptr::NonNull<Facts>,
-}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::query_facts_read"]
     fn query_facts_read(owner: *mut std::ffi::c_void) -> *const Facts;
-    #[link_name = "bootstrap.clause_storage::query_facts_unique"]
-    fn query_facts_unique(owner: *mut std::ffi::c_void) -> *mut Facts;
-    #[link_name = "bootstrap.clause_storage::query_facts_make_unique"]
-    fn query_facts_make_unique(owner: *mut std::ffi::c_void) -> MutableQueryFacts;
     #[link_name = "bootstrap.clause_storage::query_facts_take"]
     fn query_facts_take(owner: *mut std::ffi::c_void, output: &mut Facts);
 }
 
 impl SharedFacts {
-    fn new(facts: Facts) -> Self {
-        let mut facts = ManuallyDrop::new(facts);
-        Self(Clause(unsafe { std::ptr::NonNull::new_unchecked(clause_facts(&mut *facts)) }))
-    }
-
     fn as_ref(&self) -> &Facts {
         unsafe { &*query_facts_read(self.0.raw()) }
-    }
-
-    fn get_mut(&mut self) -> Option<&mut Facts> {
-        unsafe { query_facts_unique(self.0.raw()).as_mut() }
-    }
-
-    fn make_mut(&mut self) -> &mut Facts {
-        let mut unique = unsafe { query_facts_make_unique(self.0.raw()) };
-        self.0.0 = unique.owner;
-        unsafe { unique.facts.as_mut() }
     }
 
     fn into_facts(self) -> Facts {
@@ -390,7 +363,6 @@ impl SharedFacts {
     }
 }
 
-#[derive(Clone)]
 enum QueryFacts<'a> {
     Borrowed(&'a Facts),
     Owned(SharedFacts),
@@ -402,16 +374,6 @@ impl<'a> std::ops::Deref for QueryFacts<'a> {
         match self {
             Self::Borrowed(facts) => facts,
             Self::Owned(facts) => facts.as_ref(),
-        }
-    }
-}
-impl QueryFacts<'_> {
-    fn extend(&mut self, incoming: impl IntoIterator<Item = Fact>) {
-        match self {
-            Self::Borrowed(facts) => {
-                *self = Self::Owned(SharedFacts::new(facts.iter().copied().chain(incoming).collect()));
-            }
-            Self::Owned(facts) => facts.make_mut().extend(incoming),
         }
     }
 }
@@ -2491,23 +2453,6 @@ fn cross_conflict(a: &Facts, b: &Facts, may_share: bool) -> bool {
 }
 
 
-fn combine_facts<'a>(mut a: QueryFacts<'a>, mut b: QueryFacts<'a>) -> Option<QueryFacts<'a>> {
-    if a.is_subset(&b) {
-        return Some(b);
-    }
-    if b.is_subset(&a) {
-        return Some(a);
-    }
-    if cross_conflict(&a, &b, true) {
-        return None;
-    }
-    if a.len() < b.len() { std::mem::swap(&mut a, &mut b); }
-    if let QueryFacts::Borrowed(facts) = &a {
-        return Some(QueryFacts::Owned(SharedFacts::new(facts.union(&b).into_facts())));
-    }
-    a.extend(b.iter().copied());
-    Some(a)
-}
 impl PartialEq for Clause {
     fn eq(&self, other: &Self) -> bool { same_condition_roots([self], [other]) }
 }

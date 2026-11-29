@@ -1,6 +1,6 @@
 //! B owns shared-Clause overlap and equivalence, including equivalence planning. The original query owns
 //! its physical containers and borrows immutable Clause/Fact fields until return.
-use super::equality::{MemberStorage, Members};
+use super::equality::MemberStorage;
 use super::facts;
 use super::{
     CallBindings, Clause, ClausePostorder, Condition, ConditionSlots, SharedCondition, EncodedClause, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
@@ -1119,7 +1119,13 @@ fn host(unsigned32: &super::Scalar) -> Host {
     }
 }
 
-// The original index retains the topology. B uses the prefix of each Rust-owned slot.
+// Native evaluation owns every present value until its last graph consumer.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct RequiredValue {
+    payload: Borrowed,
+    owned: u32,
+}
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct RequiredSlot {
@@ -1127,25 +1133,19 @@ struct RequiredSlot {
     remaining: usize,
     state: u32,
     additions: u32,
+    value: RequiredValue,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct RequiredGraph {
     nodes: super::codec::conditions::ConditionNodes,
     slots: Slot,
-    stride: usize,
     root: usize,
-}
-#[derive(Default)]
-#[repr(C)]
-struct RequiredResult<'a> {
-    slot: RequiredSlot,
-    value: Option<super::QueryFacts<'a>>,
 }
 pub(super) struct RequiredQuery<'a> {
     _index: super::codec::conditions::CanonicalGraph<'a>,
     topology: super::codec::conditions::ConditionNodes,
-    nodes: Vec<RequiredResult<'a>>,
+    nodes: Vec<RequiredSlot>,
     root: usize,
     pending: TraversalStack,
 }
@@ -1187,8 +1187,7 @@ pub(super) fn required_closure(
 unsafe extern "C" fn required_round(context: Slot, environment: &Facts,
     roots: &super::EqualityRoots, storage: MemberStorage) -> Borrowed {
     let state = unsafe { &mut *context.cast::<RequiredClosure<'_, '_>>() };
-    let members = Members::borrowed(roots, storage);
-    state.required = state.query.evaluate(environment, &members);
+    state.required = state.query.evaluate(environment, roots, storage);
     state.required.as_deref().map_or(ptr::null(), |facts| ptr::from_ref(facts).cast())
 }
 
@@ -1217,91 +1216,25 @@ unsafe extern "C" fn required_conflict(roots: &super::EqualityRoots, environment
     u32::from(super::contradictory_with_roots(environment, roots))
 }
 
-struct RequiredEvaluation<'a, 'b> {
-    common_equalities: Option<std::cell::OnceCell<super::SharedFacts>>,
-    nodes: *mut RequiredResult<'a>,
-    environment: &'b Facts,
-    members: &'b Members<'b>,
+#[repr(C)]
+struct RequiredInput<'a> {
+    environment: &'a Facts,
+    roots: &'a super::EqualityRoots,
+    members: MemberStorage,
+    valid_additions: unsafe extern "C" fn(&Facts, &Facts) -> u32,
 }
-impl<'a> RequiredEvaluation<'a, '_> {
-    fn put(&mut self, id: usize, value: Option<super::QueryFacts<'a>>) -> u32 {
-        let present = u32::from(value.is_some());
-        *self.value(id) = value;
-        present
-    }
-    fn value(&mut self, id: usize) -> &mut Option<super::QueryFacts<'a>> {
-        // The native solver supplies its slot number and owns only the prefix.
-        unsafe { &mut (*self.nodes.add(id)).value }
-    }
-}
-unsafe fn required_evaluation<'a, 'b, 'c>(slot: Slot) -> &'a mut RequiredEvaluation<'b, 'c> {
-    unsafe { &mut *slot.cast::<RequiredEvaluation<'b, 'c>>() }
-}
-unsafe extern "C" fn required_leaf(slot: Slot, id: usize, facts: Borrowed) -> u32 {
-    let evaluation = unsafe { required_evaluation(slot) };
-    // Fact leaves in the borrowed topology refer to the original Clause's Facts.
-    let required = unsafe { &*facts.cast::<Facts>() };
-    let required = if required.is_disjoint(evaluation.environment) {
-        super::QueryFacts::Borrowed(required)
-    } else {
-        super::QueryFacts::Owned(super::SharedFacts::new(required.difference(evaluation.environment).into_facts()))
-    };
-    let value = if super::cross_conflict(evaluation.environment, &required, false) {
-        None
-    } else {
-        Some(required)
-    };
-    evaluation.put(id, value)
-}
-fn take_required<'a>(value: &mut Option<super::QueryFacts<'a>>, last: u32) -> Option<super::QueryFacts<'a>> {
-    if last != 0 {
-        value.take()
-    } else {
-        value.clone()
-    }
-}
-unsafe extern "C" fn required_union(slot: Slot, id: usize, left: usize, right: usize, left_last: u32, right_last: u32) -> u32 {
-    let evaluation = unsafe { required_evaluation(slot) };
-    let a = take_required(evaluation.value(left), left_last).unwrap();
-    let b = take_required(evaluation.value(right), right_last).unwrap();
-    evaluation.put(id, super::combine_facts(a, b))
-}
-unsafe extern "C" fn required_common(slot: Slot, id: usize, left: usize, right: usize, left_last: u32, right_last: u32) -> u32 {
-    let evaluation = unsafe { required_evaluation(slot) };
-    let a = take_required(evaluation.value(left), left_last);
-    let b = take_required(evaluation.value(right), right_last);
-    let value = super::common_facts::either(
-        evaluation.environment,
-        evaluation.members,
-        evaluation.common_equalities.as_ref(),
-        a,
-        b,
-    );
-    evaluation.put(id, value)
-}
-unsafe extern "C" fn required_valid_additions(slot: Slot, id: usize) -> u32 {
-    let evaluation = unsafe { required_evaluation(slot) };
-    let environment = evaluation.environment;
-    let facts = evaluation.value(id).as_ref().unwrap();
+
+unsafe extern "C" fn required_valid_additions(environment: &Facts, facts: &Facts) -> u32 {
     u32::from(!super::additions_conflict(environment, facts))
 }
-unsafe extern "C" fn required_discard(slot: Slot, id: usize) {
-    *unsafe { required_evaluation(slot) }.value(id) = None;
-}
-#[repr(C)]
-struct RequiredHost {
-    leaf: unsafe extern "C" fn(Slot, usize, Borrowed) -> u32,
-    union: unsafe extern "C" fn(Slot, usize, usize, usize, u32, u32) -> u32,
-    common: unsafe extern "C" fn(Slot, usize, usize, usize, u32, u32) -> u32,
-    valid_additions: unsafe extern "C" fn(Slot, usize) -> u32,
-    discard: unsafe extern "C" fn(Slot, usize),
-}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::required_prepare"]
     fn prepare_required(graph: RequiredGraph, pending: &mut TraversalStack);
     #[link_name = "bootstrap.condition_graph::required_evaluate"]
-    fn evaluate_required(graph: RequiredGraph, pending: &mut TraversalStack, context: Slot, host: RequiredHost);
+    fn evaluate_required(graph: RequiredGraph, pending: &mut TraversalStack, input: RequiredInput<'_>) -> RequiredValue;
 }
+
 impl<'a> RequiredQuery<'a> {
     pub(super) fn new(root: &'a Clause) -> Self {
         let (mut query, root) = Self::indexed([root], |index| index.index(root.key()));
@@ -1324,7 +1257,7 @@ impl<'a> RequiredQuery<'a> {
         let mut index = super::codec::conditions::node_ids(roots, true);
         let roots = root_indices(&index);
         let topology = index.seal();
-        let nodes = (0..index.len()).map(|_| RequiredResult::default()).collect();
+        let nodes = vec![RequiredSlot::default(); index.len()];
         (Self { _index: index, topology, nodes, root: 0, pending: TraversalStack::default() }, roots)
     }
 
@@ -1338,36 +1271,21 @@ impl<'a> RequiredQuery<'a> {
         RequiredGraph {
             nodes: self.topology,
             slots: self.nodes.as_mut_ptr().cast(),
-            stride: std::mem::size_of::<RequiredResult>(),
             root: self.root,
         }
     }
-    pub(super) fn evaluate(
-        &mut self,
-        environment: &Facts,
-        members: &Members<'_>,
-    ) -> Option<super::QueryFacts<'a>> {
+    pub(super) fn evaluate(&mut self, environment: &Facts, roots: &super::EqualityRoots,
+        members: MemberStorage) -> Option<super::QueryFacts<'a>> {
         let graph = self.graph();
-        let mut evaluation = RequiredEvaluation {
-            common_equalities: (!members.roots().is_empty()).then(std::cell::OnceCell::new),
-            nodes: graph.slots.cast(),
-            environment,
-            members,
-        };
-        unsafe {
-            evaluate_required(
-                graph,
-                &mut self.pending,
-                (&mut evaluation as *mut RequiredEvaluation<'_, '_>).cast(),
-                RequiredHost {
-                    leaf: required_leaf,
-                    union: required_union,
-                    common: required_common,
-                    valid_additions: required_valid_additions,
-                    discard: required_discard,
-                },
-            );
+        let result = unsafe { evaluate_required(graph, &mut self.pending,
+            RequiredInput { environment, roots, members, valid_additions: required_valid_additions }) };
+        if result.payload.is_null() { return None; }
+        if result.owned != 0 {
+            let owner = unsafe { std::ptr::NonNull::new_unchecked(result.payload.cast_mut().cast()) };
+            Some(super::QueryFacts::Owned(super::SharedFacts(Clause(owner))))
+        } else {
+            // Borrowed values always refer to original Clause facts retained by the index.
+            Some(super::QueryFacts::Borrowed(unsafe { &*result.payload.cast::<Facts>() }))
         }
-        self.nodes[self.root].value.take()
     }
 }

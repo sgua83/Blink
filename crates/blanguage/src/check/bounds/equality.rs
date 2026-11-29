@@ -47,17 +47,3 @@ pub(super) struct MemberStorage {
     count: usize,
 }
 
-pub(super) struct Members<'a> {
-    roots: &'a Roots,
-    storage: MemberStorage,
-}
-
-impl<'a> Members<'a> {
-    pub(super) fn borrowed(roots: &'a Roots, storage: MemberStorage) -> Self {
-        Self { roots, storage }
-    }
-
-    pub(super) fn roots(&self) -> &'a Roots { self.roots }
-
-    pub(super) fn storage(&self) -> MemberStorage { self.storage }
-}

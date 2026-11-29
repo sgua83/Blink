@@ -4,6 +4,7 @@ import bootstrap.scalar_fold;
 import bootstrap.fact_key;
 import bootstrap.condition_index;
 import bootstrap.clause_storage;
+import bootstrap.output_bindings;
 
 // These descriptors borrow the original Clause query and its physical buffers.
 // They are private native fields, not a stored condition or public graph format.
@@ -104,23 +105,21 @@ extern "C" u32 equivalent(usize first,usize second,address plan,address context,
  requires nonzero(preparation.append) requires nonzero(preparation.gate_get) requires nonzero(preparation.gate_put)
  requires nonzero(preparation.size) requires nonzero(preparation.build);
 
-// The original index owns the topology. Each result slot starts with the solver's state.
+// The borrow of the original topology covers every borrowed leaf value.
 enum RequiredState:u32 { Pending=0; Impossible=1; Ready=2; };
-struct RequiredSlot { usize users; usize remaining; RequiredState state; RequiredState additions; };
-struct RequiredGraph { ConditionNodes nodes; address slots; usize stride; usize root; };
-struct RequiredHost {
- cfn<u32,address,usize,address> leaf;
- cfn<u32,address,usize,usize,usize,u32,u32> union;
- cfn<u32,address,usize,usize,usize,u32,u32> common;
- cfn<u32,address,usize> valid_additions;
- cfn<void,address,usize> discard;
+struct RequiredValue { address payload; u32 owned; };
+struct RequiredSlot { usize users; usize remaining; RequiredState state; RequiredState additions; RequiredValue value; };
+struct RequiredGraph { ConditionNodes nodes; address slots; usize root; };
+struct RequiredInput {
+ address environment;
+ address roots;
+ EqualityMembers members;
+ cfn<u32,address,address> valid_additions;
 };
-
 extern "C" void missing_call_bounds(ConditionNodes nodes,usize root,address candidates,address covered,address missing) on cpu;
 extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pending) on cpu;
-extern "C" void required_evaluate(RequiredGraph graph,inout TraversalStack pending,address context,RequiredHost host) on cpu
- requires nonzero(host.leaf) requires nonzero(host.union) requires nonzero(host.common)
- requires nonzero(host.valid_additions) requires nonzero(host.discard);
+extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu
+ requires nonzero(input.valid_additions);
 
 struct CrossScalars { array<address,4> values; };
 extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu;

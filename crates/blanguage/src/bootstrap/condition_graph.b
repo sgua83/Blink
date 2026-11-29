@@ -3,6 +3,7 @@ import codec.scalar_ranges;
 import codec.builtin_type;
 import bootstrap.proof_facts;
 import bootstrap.numeric_bounds;
+import bootstrap.common_facts;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
@@ -599,7 +600,7 @@ extern "C" void missing_call_bounds(ConditionNodes nodes,usize root,address cand
 }
 
 address required_slot(RequiredGraph graph,usize index) on compute {
- return unsafe_address(address_bits(graph.slots)+u64(index)*u64(graph.stride));
+ return unsafe_address(address_bits(graph.slots)+u64(index)*size_of<RequiredSlot>());
 }
 u32 required_consume(address slot) on compute {
  usize remaining=unsafe_position<RequiredSlot>(slot).remaining-1u64;
@@ -637,18 +638,130 @@ extern "C" void required_prepare(RequiredGraph graph,inout TraversalStack pendin
   at+=1u64;
  }
 }
-RequiredState required_additions(address slot,address context,RequiredHost host,usize id) on cpu
- requires nonzero(host.valid_additions) {
- if(unsafe_position<RequiredSlot>(slot).users==1u64){return required_state(host.valid_additions(context,id));}
- RequiredState additions=unsafe_position<RequiredSlot>(slot).additions;
- if(additions==RequiredState::Pending){
-  additions=required_state(host.valid_additions(context,id));
-  unsafe_position<RequiredSlot>(slot).additions=additions;
- }
- return additions;
+RequiredValue required_empty() on cpu { return RequiredValue(address(), 0); }
+
+address required_facts(RequiredValue value) on cpu {
+    return value.owned != 0 ? query_facts_read(value.payload) : value.payload;
 }
-void required_abandon(RequiredGraph graph,inout TraversalStack pending,address context,RequiredHost host,usize index) on cpu
- requires nonzero(host.discard) {
+
+void release_required(RequiredValue value) on cpu {
+    if (value.owned != 0) { clause_release(value.payload); }
+}
+
+void discard_required(address slot) on cpu {
+    release_required(unsafe_position<RequiredSlot>(slot).value);
+    unsafe_position<RequiredSlot>(slot).value = required_empty();
+}
+
+RequiredValue take_required(address slot,u32 last) on cpu {
+    let value = unsafe_position<RequiredSlot>(slot).value;
+    if (last != 0) { unsafe_position<RequiredSlot>(slot).value = required_empty(); }
+    else if (value.owned != 0) { clause_retain(value.payload); }
+    return value;
+}
+
+void store_required(address slot,RequiredValue value) on cpu {
+    unsafe_position<RequiredSlot>(slot).value = value;
+    unsafe_position<RequiredSlot>(slot).state = required_state(u32(value.payload != address()));
+}
+
+void collect_required(address left,address right,u32 operation,address output) on cpu {
+    array<FactCursor,2> cursors = array<FactCursor,2>(fact_tree_cursor(left), fact_tree_cursor(right));
+    fact_tree_collect_merge(left, right, address_of(cursors[0]), operation, output);
+}
+
+RequiredValue required_leaf_value(address environment,address facts) on cpu {
+    if (fact_tree_relation(facts, environment, 0) != 0) {
+        return cross_conflict(environment, facts, 0) == 0 ? RequiredValue(facts, 0) : required_empty();
+    }
+    OrderedTree result = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let output = address_of(result);
+    collect_required(facts, environment, 2, output);
+    if (cross_conflict(environment, output, 0) != 0) {
+        fact_tree_clear(output);
+        return required_empty();
+    }
+    return RequiredValue(clause_facts(output), 1);
+}
+
+void append_required(address output,address source) on cpu {
+    FactCursor cursor = fact_tree_cursor(source);
+    while (true) {
+        let key = fact_tree_next(source, address_of(cursor), 0);
+        if (key == address()) { break; }
+        fact_tree_insert(output, key);
+    }
+}
+
+RequiredValue required_union_values(RequiredValue left,RequiredValue right) on cpu {
+    let a = required_facts(left);
+    let b = required_facts(right);
+    if (fact_tree_relation(a, b, 1) != 0) { release_required(left); return right; }
+    if (fact_tree_relation(b, a, 1) != 0) { release_required(right); return left; }
+    if (cross_conflict(a, b, 1) != 0) {
+        release_required(left);
+        release_required(right);
+        return required_empty();
+    }
+    let swap = unsafe_position<OrderedTree>(a).count < unsafe_position<OrderedTree>(b).count;
+    let larger = swap ? right : left;
+    let smaller = swap ? left : right;
+    if (larger.owned != 0) {
+        let unique = query_facts_make_unique(larger.payload);
+        append_required(unique.facts, required_facts(smaller));
+        release_required(smaller);
+        return RequiredValue(unique.owner, 1);
+    }
+    OrderedTree result = OrderedTree(address(), 0u64, 0u64, 0u64);
+    collect_required(a, b, 0, address_of(result));
+    release_required(left);
+    release_required(right);
+    return RequiredValue(clause_facts(address_of(result)), 1);
+}
+
+CommonSide required_common_side(RequiredValue value) on cpu {
+    let writable = value.owned != 0 ? query_facts_unique(value.payload) : address();
+    return CommonSide(writable == address() ? required_facts(value) : writable, u32(writable != address()));
+}
+
+struct RequiredCommon { RequiredValue value; address shared; };
+
+RequiredCommon required_common_values(RequiredInput input,address cache,RequiredValue left,RequiredValue right) on cpu {
+    if (left.payload == address()) { return RequiredCommon(right, cache); }
+    if (right.payload == address()) { return RequiredCommon(left, cache); }
+    address shared = cache;
+    let cached = shared == address() ? address() : query_facts_read(shared);
+    OrderedTree created = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let new_cache = shared == address() && unsafe_position<OrderedTree>(input.roots).count != 0u64 ? address_of(created) : address();
+    OrderedTree result = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let fold = fold_disjunction(DisjunctionInput(input.environment, input.roots, input.members,
+        required_common_side(left), required_common_side(right), cached, new_cache), address_of(result));
+    if (fold.cache_created != 0) { shared = clause_facts(address_of(created)); }
+    if (fold.kind == CommonResultKind::Left) { release_required(right); return RequiredCommon(left, shared); }
+    if (fold.kind == CommonResultKind::Right) { release_required(left); return RequiredCommon(right, shared); }
+    release_required(left);
+    release_required(right);
+    if (fold.kind == CommonResultKind::Shared) {
+        clause_retain(shared);
+        return RequiredCommon(RequiredValue(shared, 1), shared);
+    }
+    return RequiredCommon(RequiredValue(clause_facts(address_of(result)), 1), shared);
+}
+
+RequiredState required_additions(address slot,RequiredInput input) on cpu
+    requires nonzero(input.valid_additions) {
+    let facts = required_facts(unsafe_position<RequiredSlot>(slot).value);
+    if (unsafe_position<RequiredSlot>(slot).users == 1u64) {
+        return required_state(input.valid_additions(input.environment, facts));
+    }
+    RequiredState additions = unsafe_position<RequiredSlot>(slot).additions;
+    if (additions == RequiredState::Pending) {
+        additions = required_state(input.valid_additions(input.environment, facts));
+        unsafe_position<RequiredSlot>(slot).additions = additions;
+    }
+    return additions;
+}
+void required_abandon(RequiredGraph graph,inout TraversalStack pending,usize index) on cpu {
  usize before=pending.length;
  stack_push(pending,index);
  while(pending.length>before){
@@ -656,16 +769,66 @@ void required_abandon(RequiredGraph graph,inout TraversalStack pending,address c
   address slot=required_slot(graph,id);
   if(required_consume(slot)==0){continue;}
   RequiredState state=unsafe_position<RequiredSlot>(slot).state;
-  if(state==RequiredState::Ready){host.discard(context,id);}
+  if(state==RequiredState::Ready){discard_required(slot);}
   if(state==RequiredState::Pending){
    NodeFields node=required_node(graph.nodes,id);
    if(node.kind==NodeKind::Both||node.kind==NodeKind::Either){stack_push(pending,node.first);stack_push(pending,node.second);}
   }
  }
 }
-extern "C" void required_evaluate(RequiredGraph graph,inout TraversalStack pending,address context,RequiredHost host) on cpu
- requires nonzero(host.leaf) requires nonzero(host.union) requires nonzero(host.common)
- requires nonzero(host.valid_additions) requires nonzero(host.discard) {
+address required_step(RequiredGraph graph,inout TraversalStack pending,RequiredInput input,address cache) on cpu
+ requires nonzero(input.valid_additions) {
+ address shared=cache;
+  usize id=stack_pop<usize>(pending);
+  address slot=required_slot(graph,id);
+  if(unsafe_position<RequiredSlot>(slot).state!=RequiredState::Pending){return shared;}
+  NodeFields node=required_node(graph.nodes,id);
+  if(node.kind==NodeKind::Impossible){unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;return shared;}
+  if(node.kind==NodeKind::Facts){
+   store_required(slot, required_leaf_value(input.environment,node.facts));return shared;
+  }
+  address left=required_slot(graph,node.first);
+  RequiredState a=unsafe_position<RequiredSlot>(left).state;
+  if(a==RequiredState::Pending){stack_push(pending,id);stack_push(pending,node.first);return shared;}
+  if(node.kind==NodeKind::Both&&a==RequiredState::Impossible){
+   u32 last=required_consume(left);
+   required_abandon(graph,pending,node.second);
+   unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;return shared;
+  }
+  address right=required_slot(graph,node.second);
+  RequiredState b=unsafe_position<RequiredSlot>(right).state;
+  if(b==RequiredState::Pending){stack_push(pending,id);stack_push(pending,node.second);return shared;}
+  u32 valid=1;
+  if(node.kind==NodeKind::Both){
+   if(b!=RequiredState::Ready){valid=0;}
+   else if(required_node(graph.nodes,node.first).kind==NodeKind::Either&&
+       required_additions(left,input)==RequiredState::Impossible){valid=0;}
+   else if(required_node(graph.nodes,node.second).kind==NodeKind::Either&&
+       required_additions(right,input)==RequiredState::Impossible){valid=0;}
+  }
+  u32 left_last=required_consume(left);u32 right_last=required_consume(right);
+  if(node.kind==NodeKind::Either){
+   let first=take_required(left,left_last);
+   let second=take_required(right,right_last);
+   let result=required_common_values(input,shared,first,second);
+   shared=result.shared;
+   store_required(slot,result.value);
+  }
+  else if(valid!=0){
+   let first=take_required(left,left_last);
+   let second=take_required(right,right_last);
+   store_required(slot, required_union_values(first,second));
+  }
+  else{
+   if(left_last!=0){discard_required(left);}
+   if(right_last!=0&&b==RequiredState::Ready){discard_required(right);}
+   unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;
+  }
+ return shared;
+}
+
+extern "C" RequiredValue required_evaluate(RequiredGraph graph,inout TraversalStack pending,RequiredInput input) on cpu
+ requires nonzero(input.valid_additions) {
  // Evaluation uses the suffix and leaves the reachable prefix for the next environment.
  usize prepared=pending.length;
  usize at=0u64;
@@ -677,49 +840,15 @@ extern "C" void required_evaluate(RequiredGraph graph,inout TraversalStack pendi
   unsafe_position<RequiredSlot>(slot).additions=RequiredState::Pending;
   at+=1u64;
  }
+ address shared=address();
  stack_push(pending,graph.root);
  while(pending.length>prepared){
-  usize id=stack_pop<usize>(pending);
-  address slot=required_slot(graph,id);
-  if(unsafe_position<RequiredSlot>(slot).state!=RequiredState::Pending){continue;}
-  NodeFields node=required_node(graph.nodes,id);
-  if(node.kind==NodeKind::Impossible){unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;continue;}
-  if(node.kind==NodeKind::Facts){
-   unsafe_position<RequiredSlot>(slot).state=required_state(host.leaf(context,id,node.facts));continue;
-  }
-  address left=required_slot(graph,node.first);
-  RequiredState a=unsafe_position<RequiredSlot>(left).state;
-  if(a==RequiredState::Pending){stack_push(pending,id);stack_push(pending,node.first);continue;}
-  if(node.kind==NodeKind::Both&&a==RequiredState::Impossible){
-   u32 last=required_consume(left);
-   required_abandon(graph,pending,context,host,node.second);
-   unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;continue;
-  }
-  address right=required_slot(graph,node.second);
-  RequiredState b=unsafe_position<RequiredSlot>(right).state;
-  if(b==RequiredState::Pending){stack_push(pending,id);stack_push(pending,node.second);continue;}
-  u32 valid=1;
-  if(node.kind==NodeKind::Both){
-   if(b!=RequiredState::Ready){valid=0;}
-   else if(required_node(graph.nodes,node.first).kind==NodeKind::Either&&
-       required_additions(left,context,host,node.first)==RequiredState::Impossible){valid=0;}
-   else if(required_node(graph.nodes,node.second).kind==NodeKind::Either&&
-       required_additions(right,context,host,node.second)==RequiredState::Impossible){valid=0;}
-  }
-  u32 left_last=required_consume(left);u32 right_last=required_consume(right);
-  if(node.kind==NodeKind::Either){
-   unsafe_position<RequiredSlot>(slot).state=required_state(host.common(context,id,node.first,node.second,left_last,right_last));
-  }
-  else if(valid!=0){
-   unsafe_position<RequiredSlot>(slot).state=required_state(host.union(context,id,node.first,node.second,left_last,right_last));
-  }
-  else{
-   if(left_last!=0){host.discard(context,node.first);}
-   if(right_last!=0&&b==RequiredState::Ready){host.discard(context,node.second);}
-   unsafe_position<RequiredSlot>(slot).state=RequiredState::Impossible;
-  }
+  shared=required_step(graph,pending,input,shared);
  }
- u32 root_last=required_consume(required_slot(graph,graph.root));
+ let root=required_slot(graph,graph.root);
+ let result=take_required(root,required_consume(root));
+ if(shared!=address()){clause_release(shared);}
+ return result;
 }
 
 FactView fact_equal(FactView value,i32 order) on cpu {
