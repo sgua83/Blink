@@ -769,7 +769,7 @@ impl Proof {
     ) -> Self {
         let mut proof = Self::capture_output(value, bindings);
         if let Some(registers) = registers {
-            proof.origins.ensure_registers(registers);
+            proof.origins.bind_registers(registers, registers.len(), origin_store::RegisterOriginOrder::Preserve);
         }
         proof.under_path(&value.ty, aliases);
         proof

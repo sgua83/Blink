@@ -62,12 +62,7 @@ unsafe extern "C" fn project(context: *mut c_void, choice: usize) {
     };
     let mut proof = state.proof.project(components, state.source.components.len());
     if let Some(registers) = state.registers {
-        proof.origins.resize(width);
-        for (origins, register) in proof.origins.iter_mut().zip(registers) {
-            let identity = ValueIdentity::Register(*register);
-            origins.retain(|origin| *origin != identity);
-            origins.insert(0, identity);
-        }
+        proof.origins.bind_registers(registers, width, super::origin_store::RegisterOriginOrder::Primary);
     }
     let condition = Clause::both(condition, &Clause::facts(proof.facts(state.element)));
     state.current = Some(Candidate { proof, condition, facts: None });

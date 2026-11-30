@@ -37,8 +37,9 @@ unsafe extern "C" {
               accept: unsafe extern "C" fn(*mut c_void, &ValueIdentity) -> u32);
     #[link_name = "bootstrap.proof_origins::origin_rows_push"]
     fn push_row(rows: &mut OriginRows, list: &mut OriginList);
-    #[link_name = "bootstrap.proof_origins::origin_rows_ensure_registers"]
-    fn ensure_registers(owner: &mut OriginRows, registers: *const super::Reg, width: usize);
+    #[link_name = "bootstrap.proof_origins::origin_rows_bind_registers"]
+    fn bind_registers(owner: &mut OriginRows, registers: *const super::Reg, width: usize,
+                      register_count: usize, order: RegisterOriginOrder);
     #[link_name = "bootstrap.proof_origins::origin_rows_resize"]
     fn resize_rows(rows: &mut OriginRows, length: usize);
     #[link_name = "bootstrap.proof_origins::origin_rows_copy"]
@@ -82,9 +83,12 @@ impl OriginList {
     }
 }
 
+#[repr(u32)]
+pub(super) enum RegisterOriginOrder { Preserve, Primary }
+
 impl OriginRows {
-    pub(super) fn ensure_registers(&mut self, registers: &[super::Reg]) {
-        unsafe { ensure_registers(self, registers.as_ptr(), registers.len()); }
+    pub(super) fn bind_registers(&mut self, registers: &[super::Reg], width: usize, order: RegisterOriginOrder) {
+        unsafe { bind_registers(self, registers.as_ptr(), width, registers.len(), order); }
     }
 
     pub(in crate::check) const fn new() -> Self {

@@ -8,14 +8,18 @@ address origin_at(address records,usize index) on cpu {
     return unsafe_address(address_bits(records)+index*size_of<IdentityKey>());
 }
 
-bool origin_list_contains(address list,address identity) on cpu {
-    let row=unsafe_position<OrderedTree>(list);
+usize origin_list_index(OrderedTree row,address identity) on cpu {
     usize index=0u64;
     while(index<row.count){
-        if(order_identity(origin_at(row.records,index),identity)==0){return true;}
+        if(order_identity(origin_at(row.records,index),identity)==0){return index;}
         index+=1u64;
     }
-    return false;
+    return row.count;
+}
+
+bool origin_list_contains(address list,address identity) on cpu {
+    OrderedTree row=unsafe_position<OrderedTree>(list);
+    return origin_list_index(row,identity)!=row.count;
 }
 
 extern "C" void origin_list_insert(address list,usize index,address identity) on cpu {
@@ -78,17 +82,41 @@ extern "C" void origin_rows_resize(address rows,usize length) on cpu {
     }
 }
 
-extern "C" void origin_rows_ensure_registers(address rows,address registers,usize width) on cpu {
+void promote_register_origin(address list,OrderedTree row,address identity,usize first) on cpu {
+    if(first!=0u64){
+        RtlMoveMemory(origin_at(row.records,1u64),row.records,first*size_of<IdentityKey>());
+    }
+    RtlMoveMemory(row.records,identity,size_of<IdentityKey>());
+    usize read=first+1u64;
+    usize write=read;
+    while(read<row.count){
+        address source=origin_at(row.records,read);
+        if(order_identity(source,identity)!=0){
+            if(write!=read){RtlMoveMemory(origin_at(row.records,write),source,size_of<IdentityKey>());}
+            write+=1u64;
+        }
+        read+=1u64;
+    }
+    unsafe_position<OrderedTree>(list).count=write;
+}
+
+extern "C" void origin_rows_bind_registers(address rows,address registers,usize width,usize register_count,
+                                            RegisterOriginOrder order) on cpu {
     origin_rows_resize(rows,width);
+    usize count=min(width,register_count);
     usize component=0u64;
-    while(component<width){
+    while(component<count){
         address register=unsafe_address(address_bits(registers)+component*size_of<usize>());
-        usize result=unsafe_position<usize>(register);
-        IdentityKey key=make_key_identity(NumericIdentity(IdentityKind::Register,result,0u64,0u64));
+        IdentityKey key=make_key_identity(NumericIdentity(IdentityKind::Register,unsafe_position<usize>(register),0u64,0u64));
         address identity=unsafe_address(address_bits(address_of(key)));
         address slot=origin_row(rows,component);
         OrderedTree row=unsafe_position<OrderedTree>(slot);
-        if(!origin_list_contains(slot,identity)){origin_list_insert(slot,row.count,identity);}
+        usize first=origin_list_index(row,identity);
+        if(first==row.count){
+            origin_list_insert(slot,order==RegisterOriginOrder::Primary ? 0u64 : row.count,identity);
+        }else if(order==RegisterOriginOrder::Primary){
+            promote_register_origin(slot,row,identity,first);
+        }
         component+=1u64;
     }
 }
