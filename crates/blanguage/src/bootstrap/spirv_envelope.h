@@ -32,17 +32,19 @@ struct Envelope {
 };
 struct Words { address data; u64 count; };
 
-// The declaration stream and its backing allocation belong to this shader.
-struct ShaderDefinitions { address data; usize capacity; usize used; };
-extern "C" void release_shader_definitions(inout ShaderDefinitions definitions) on cpu;
-// Interfaces points at the actual Words slices in entry-operand order.
-struct ModuleParts { Words interfaces; Words decorations; Words body; };
-extern "C" u64 shader_module_capacity(Envelope input,ModuleParts parts,read ShaderDefinitions definitions) on cpu;
-extern "C" u64 assemble_shader(Envelope input,ModuleParts parts,read ShaderDefinitions definitions,address output) on cpu;
+// Word streams remain owned by one shader until assembly or failure.
+struct ShaderWordStream { address data; usize capacity; usize used; };
+struct ShaderStreams { ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body; };
+extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
+extern "C" address shader_body_tail(address streams,usize count) on cpu;
+extern "C" void finish_shader_body(address streams,u64 count) on cpu;
+// Parts points at the actual Words slices in entry-operand order.
+extern "C" u64 shader_module_capacity(Envelope input,Words parts,read ShaderStreams streams) on cpu;
+extern "C" u64 assemble_shader(Envelope input,Words parts,read ShaderStreams streams,address output) on cpu;
 
 struct ScalarDeclarations { u32 void_id; u32 next; };
 extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8, u32 integer16,
-    inout ShaderDefinitions definitions, address types, address pointers) on cpu;
+    inout ShaderStreams streams, address types, address pointers) on cpu;
 
 struct ShaderConstant { BuiltinScalar scalar; u32 type_id; u32 next; u64 bits; };
 struct ConstantIds { u32 id; u32 next; };
@@ -52,11 +54,11 @@ struct ShaderConstants { address pool; };
 extern "C" void drop_shader_constants(inout ShaderConstantPool pool) on cpu;
 extern "C" bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu;
 extern "C" ConstantIds shader_constant(ShaderConstant input, ShaderConstants constants,
-    inout ShaderDefinitions definitions) on cpu;
+    inout ShaderStreams streams) on cpu;
 
 enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; };
 
-extern "C" void shader_type(TypeShape shape,u32 id,u32 first,u32 second,inout ShaderDefinitions definitions) on cpu;
+extern "C" void shader_type(TypeShape shape,u32 id,u32 first,u32 second,inout ShaderStreams streams) on cpu;
 // A zero length ID selects the runtime array for the page table.
 struct ShaderResourceInput {
     usize buffers;
@@ -77,7 +79,6 @@ struct ShaderResourceInput {
     u32 grid;
 };
 struct ResourceStreams {
-    address decorations;
     address pages;
     address textures;
     address accelerations;
@@ -90,7 +91,6 @@ struct ShaderResourceHost {
 };
 struct SampledType { u32 sampled; u32 pointer; };
 struct ShaderResourceIds {
-    u64 decorations;
     u32 next;
     u32 vec3;
     u32 vec2;
@@ -112,7 +112,7 @@ struct ShaderResourceIds {
 };
 // Borrow the original texture list and constant pool. Initialize every interface slot
 // and write declarations into the emitter's definition and decoration buffers.
-extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams, inout ShaderDefinitions definitions) on cpu
+extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams resources, inout ShaderStreams streams) on cpu
     requires nonzero(host.texture);
 
 enum StorageClass:u32 {
@@ -129,25 +129,24 @@ struct FunctionStorageInput {
     address pointers;
     usize rays; u32 next; u32 ray_pointer; u32 word_type; u32 byte_type; u32 short_type;
 };
-struct FunctionStorageWords { u64 body; usize arrays; u32 next; u32 ray_base; };
-struct FunctionStorageStreams { address body; address arrays; };
+struct FunctionStorageWords { usize arrays; u32 next; u32 ray_base; };
 struct FunctionStorageHost {
     address context;
     Host ir;
-    cfn<FunctionStorageStreams,address,u64,usize> reserve;
+    cfn<address,address,usize> reserve_arrays;
     cfn<Node,address,usize> ensures memory(read) local_type;
     cfn<FunctionLocal,address> next_local;
 };
 // The original locals buffer is zeroed before function storage is assigned.
 extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
-    ShaderConstants constants, inout ShaderDefinitions definitions) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.reserve) requires nonzero(host.local_type)
+    ShaderConstants constants, inout ShaderStreams streams) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.reserve_arrays) requires nonzero(host.local_type)
     requires nonzero(host.next_local);
 // Output has room for four definition words and eleven decoration words.
 
 enum FlagDecoration:u32 { NoContraction=42; NonUniform=5300; };
 // Appends one flag to the borrowed decoration words and returns the new end.
-extern "C" u64 flag_decoration(address decorations, u64 at, FlagDecoration decoration, u32 id) on cpu;
+extern "C" void shader_decoration(inout ShaderStreams streams,FlagDecoration decoration,u32 id) on cpu;
 
 struct BinaryEmission {
     BinaryOperation operation;
@@ -165,7 +164,7 @@ struct ScalarHost {
     address types;
     address physical_pointers;
     cfn<u32,address,u32> ids;
-    cfn<ScalarStreams,address,usize,usize> reserve;
+    address streams;
 };
 struct CastEmission {
     BuiltinScalar from;
@@ -186,11 +185,9 @@ struct CollectivePair {
     u32 right;
     u32 next;
 };
-struct CollectiveWords { u64 body; u64 decorations; u32 next; u32 value; };
-
-// The inputs and result carry the original unsigned payload bits. The emitter
-// supplies the next ID and room for nineteen body and three decoration words.
-extern "C" CollectiveWords collective_pair(CollectivePair input, address body, address decorations) on cpu;
+// The inputs and result carry the original unsigned payload bits.
+struct CollectiveIds { u32 next; u32 value; };
+extern "C" CollectiveIds shader_collective_pair(CollectivePair input,inout ShaderStreams streams) on cpu;
 
 struct ScalarDivision {
     BuiltinScalar scalar;
@@ -293,19 +290,15 @@ struct PhysicalAccess {
     u32 value;
     u32 value_type;
 };
-struct MemoryHost {
-    ScalarHost scalars;
-    cfn<void,address,u64> finish_body;
-};
 // An absent result ID returns a raw payload to the existing shared-word consumer.
-extern "C" u32 physical_scalar_read(PhysicalAccess input, MemoryHost host) on cpu
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve)
-    requires nonzero(host.finish_body);
-extern "C" void physical_scalar_write(PhysicalAccess input, MemoryHost host) on cpu
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve)
-    requires nonzero(host.finish_body);
+extern "C" u32 physical_scalar_read(PhysicalAccess input, ScalarHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids)
+   ;
+extern "C" void physical_scalar_write(PhysicalAccess input, ScalarHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids)
+   ;
 struct UniformRead {
     u32 next;
     u32 push_pointer;
@@ -330,9 +323,9 @@ struct PackedField { u32 value; u32 offset; u32 raw_type; u32 bytes; };
 // (write) body words. Only a Words write uses the output-ID buffer.
 // Summary cells are consecutive u32 result IDs or borrowed u32 value IDs.
 struct PayloadShape { PayloadAccess access; BuiltinScalar scalar; BuiltinScalar unit; u32 count; };
-extern "C" void emit_payload_store(PayloadShape shape, u32 value, address pointers, address output, MemoryHost host) on cpu
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve) requires nonzero(host.finish_body);
+extern "C" void emit_payload_store(PayloadShape shape, u32 value, address pointers, address output, ScalarHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids);
 
 extern "C" u64 plain_load(address body, u64 at, u32 type_id, u32 result, u32 pointer) on cpu;
 extern "C" u64 plain_store(address body, u64 at, u32 pointer, u32 value) on cpu;
@@ -352,9 +345,8 @@ enum BlockFlow:u32 { Error=0; Stop=1; Next=2; };
 struct StructuredHost {
     address context;
     cfn<u32,address,u32> labels;
-    cfn<address,address,usize> reserve_words;
-    cfn<void,address,ControlWords> finish_words;
-    // Preserve only the initialized prefix when the B edge buffer grows.
+    address streams;
+    cfn<void,address,u32> set_label;
 };
 enum BlockRejection:u32 { Print=0; CpuCall=1; CpuTexture=2; CpuAddress=3; CpuFunction=4; FloatMath=5; AtomicAddress=6; };
 struct BlockValues {
@@ -362,7 +354,6 @@ struct BlockValues {
     ScalarHost scalars;
     cfn<BuiltinScalar,address,usize> scalar;
     cfn<BinaryOperation,address> binary;
-    cfn<void,address,ScalarWords> finish;
     u32 index;
     u32 push_pointer;
     u32 push_block;
@@ -371,7 +362,6 @@ struct BlockValues {
 struct BlockPaging {
     PageInputs base;
     address descriptors;
-    cfn<void,address,u64> finish_body;
     cfn<u32,address> current_label;
 };
 struct BlockSubgroup { u32 lane; u32 size; u32 id; u32 ballot_type; };
@@ -389,9 +379,9 @@ struct TileInputLayout {
 struct TileInputRange { u32 lane; u32 length; u32 label; };
 struct TileInputSource { Span cells; Span fragments; };
 // Borrow the original ordered placement and source fragments.
-extern "C" TileInputRange emit_tile_input(TileInputLayout input, TileInputSource source, MemoryHost memory) on cpu
-    requires nonzero(memory.scalars.constant)
-    requires nonzero(memory.scalars.ids) requires nonzero(memory.scalars.reserve) requires nonzero(memory.finish_body);
+extern "C" TileInputRange emit_tile_input(TileInputLayout input, TileInputSource source, ScalarHost memory) on cpu
+    requires nonzero(memory.constant)
+    requires nonzero(memory.ids);
 
 struct TileStorage {
     Span placed;
@@ -441,12 +431,11 @@ extern "C" BlockFlow emit_instruction_block(Span code, StructuredHost host, Bloc
     requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
     requires nonzero(emit.textures.declaration) requires nonzero(emit.rays.declare_type)
     requires nonzero(emit.tile.components)
-    requires nonzero(emit.paging.finish_body)
     requires nonzero(emit.paging.current_label)
-    requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary) requires nonzero(emit.values.finish)
+    requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
     requires nonzero(emit.values.scalars.constant)
-    requires nonzero(emit.values.scalars.ids) requires nonzero(emit.values.scalars.reserve)
-    requires nonzero(host.labels) requires nonzero(host.reserve_words) requires nonzero(host.finish_words);
+    requires nonzero(emit.values.scalars.ids)
+    requires nonzero(host.labels) requires nonzero(host.set_label);
 
 struct TilePhaseView { Span code; Node step; Span saved; };
 struct TilePhaseValue { u32 value; u32 value_type; u32 module_constant; };
@@ -459,12 +448,11 @@ extern "C" void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHo
     requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
     requires nonzero(emit.textures.declaration) requires nonzero(emit.rays.declare_type)
     requires nonzero(emit.tile.components)
-    requires nonzero(emit.paging.finish_body)
     requires nonzero(emit.paging.current_label)
-    requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary) requires nonzero(emit.values.finish)
+    requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
     requires nonzero(emit.values.scalars.constant)
-    requires nonzero(emit.values.scalars.ids) requires nonzero(emit.values.scalars.reserve)
-    requires nonzero(control.labels) requires nonzero(control.reserve_words) requires nonzero(control.finish_words)
+    requires nonzero(emit.values.scalars.ids)
+    requires nonzero(control.labels) requires nonzero(control.set_label)
     requires nonzero(host.phase) requires nonzero(host.value);
 
 struct AppendEmission {
@@ -575,7 +563,7 @@ struct TreeLayer {
     u32 down;
     u32 next;
 };
-struct TreeWords { u64 body; u64 decorations; u32 next; u32 label; };
+struct TreeExit { u32 next; u32 label; };
 
 
 struct CollectiveField {
@@ -641,16 +629,16 @@ struct CollectiveBindings {
 };
 struct NumericScanOptions { u32 target_word; u32 root_operation; u32 normalized_input; };
 struct NumericOutput { usize binding; u32 word; u32 push_pointer; u32 push; };
-extern "C" TreeWords emit_numeric_scan(NumericGroupInput input, CollectiveBindings bindings, NumericScanOptions options,
-    PageInputs raw_page, WordScratch temporary, MemoryHost host) on cpu
+extern "C" TreeExit emit_numeric_scan(NumericGroupInput input, CollectiveBindings bindings, NumericScanOptions options,
+    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
     requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve);
-extern "C" TreeWords emit_numeric_reduction(NumericGroupInput input, u32 source, NumericOutput output,
-    PageInputs raw_page, WordScratch temporary, MemoryHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids);
+extern "C" TreeExit emit_numeric_reduction(NumericGroupInput input, u32 source, NumericOutput output,
+    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
     requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve);
+    requires nonzero(host.constant)
+    requires nonzero(host.ids);
 
 struct ScanPrefix {
     PageAddress target;
@@ -680,11 +668,11 @@ struct NumericPrefix {
     CollectiveOperation operation;
     u32 target_word; u32 value_bytes; u32 root; u32 segmented; u32 label;
 };
-extern "C" TreeWords emit_numeric_prefix(NumericPrefix input, CollectiveBindings bindings,
-    PageInputs raw_page, WordScratch temporary, MemoryHost host) on cpu
+extern "C" TreeExit emit_numeric_prefix(NumericPrefix input, CollectiveBindings bindings,
+    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
     requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve);
+    requires nonzero(host.constant)
+    requires nonzero(host.ids);
 
 struct CustomInput {
     PageInputs source;
@@ -837,10 +825,10 @@ struct ScatterInput {
 extern "C" StageWords encode_record_scatter(ScatterInput input, address record_copy,
     u32 count_descriptor, u32 count_word, address body) on cpu;
 extern "C" u32 encode_index_scatter(ScatterInput input, u32 target_descriptor,
-    DispatchLayout layout, u32 max_x, u32 max_y, u32 first_byte, usize scatter_words, MemoryHost host) on cpu
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve)
-    requires nonzero(host.finish_body);
+    DispatchLayout layout, u32 max_x, u32 max_y, u32 first_byte, usize scatter_words, ScalarHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids)
+   ;
 
 struct SortRankEmission {
     PageAddress source;
@@ -881,10 +869,10 @@ struct SortKeyInput {
     u32 active;
 };
 
-extern "C" u32 sort_initialize(SortKeyInput input, MemoryHost host) on cpu
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve)
-    requires nonzero(host.finish_body);
+extern "C" u32 sort_initialize(SortKeyInput input, ScalarHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids)
+   ;
 
 extern "C" StageWords encode_sort_gather(PageAddress indices, address layout, u32 active, address body) on cpu;
 
@@ -932,12 +920,12 @@ struct DispatchArgumentInput {
     u32 histogram_byte;
 };
 struct DispatchArgumentResult { u32 label; u32 collective; };
-extern "C" DispatchArgumentResult emit_dispatch_arguments(DispatchArgumentInput input, MemoryHost host) on cpu
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve)
-    requires nonzero(host.finish_body);
+extern "C" DispatchArgumentResult emit_dispatch_arguments(DispatchArgumentInput input, ScalarHost host) on cpu
+    requires nonzero(host.constant)
+    requires nonzero(host.ids)
+   ;
 extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
-    inout ShaderDefinitions definitions, address decorations) on cpu;
+    inout ShaderStreams streams) on cpu;
 extern "C" PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 field, u32 first, address body) on cpu;
 extern "C" PrefixIndexWords encode_linear_index(DispatchPush push, u32 wide_type, u32 bool_type,
     u32 local, u32 one, u32 first, address body) on cpu;
@@ -977,11 +965,11 @@ struct SegmentDispatch {
     u32 lane; u32 shared; u32 pointer; u32 active; u32 count;
     u32 run; u32 end; u32 before;
 };
-extern "C" TreeWords emit_segmented(EntryPass pass, u32 single_group, SegmentLayout layout,
-    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, WordScratch scratch, MemoryHost host) on cpu
+extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayout layout,
+    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, WordScratch scratch, ScalarHost host) on cpu
     requires nonzero(layout.fields.component) requires nonzero(scratch.reserve)
-    requires nonzero(host.scalars.constant)
-    requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve);
+    requires nonzero(host.constant)
+    requires nonzero(host.ids);
 
 enum EntryOutput:u32 {
     Main=0; Tail=1; ScanAdd=2; Scatter=3; SegmentedFinish=4; RootAdd=5;
@@ -1051,12 +1039,11 @@ struct CustomCollective {
 };
 
 extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveBindings bindings,
-    NumericDispatch dispatch, PageInputs page, WordScratch temporary, MemoryHost memory, CustomCollectiveHost host) on cpu
+    NumericDispatch dispatch, PageInputs page, WordScratch temporary, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
-    requires nonzero(temporary.reserve) requires nonzero(memory.scalars.constant)
-    requires nonzero(memory.scalars.ids)
-    requires nonzero(memory.scalars.reserve)
-    requires nonzero(memory.finish_body) requires nonzero(host.scalar) requires nonzero(host.emit);
+    requires nonzero(temporary.reserve) requires nonzero(memory.constant)
+    requires nonzero(memory.ids)
+    requires nonzero(host.scalar) requires nonzero(host.emit);
 
 enum BodyStepResult:u32 { Error=0; No=1; Yes=2; };
 enum ShaderBodyEnd:u32 { Plain=0; Prepared=1; BadSortPass=2; BadSegmentedPass=3; };
@@ -1085,7 +1072,6 @@ struct WorkgroupDeclaration {
 };
 struct SharedArray { u32 variable; u32 pointer; };
 struct WorkgroupVariables {
-    u64 decorations;
     u64 shared_bytes;
     u32 next;
     u32 local;
@@ -1101,8 +1087,8 @@ struct WorkgroupVariables {
     SharedArray tile_wide;
 };
 // Initialize the result and append words when the tile arrays fit SPIR-V lengths.
-extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, inout ShaderDefinitions definitions,
-    address decorations, address output) on cpu;
+extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, inout ShaderStreams streams,
+    address output) on cpu;
 
 // The pass class is Main, Add, Root, Arguments, or the remaining identity-bearing pass.
 enum KernelPreparation:u32 { Original=0; ProjectIdentity=1; Identity=2; Combine=3; };

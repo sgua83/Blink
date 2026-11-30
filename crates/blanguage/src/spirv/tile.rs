@@ -98,7 +98,7 @@ struct TileInputSource {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_tile_input"]
-    fn emit_tile_input(input: TileInputLayout, source: TileInputSource, memory: MemoryHost) -> TileInputRange;
+    fn emit_tile_input(input: TileInputLayout, source: TileInputSource, memory: ScalarHost) -> TileInputRange;
 }
 
 impl Emitter<'_> {
@@ -111,7 +111,7 @@ impl Emitter<'_> {
             cells: Span::slice(self.tile_layout),
             fragments: Span::slice(inputs),
         };
-        let range = unsafe { emit_tile_input(input, source, self.memory_host()) };
+        let range = unsafe { emit_tile_input(input, source, self.scalar_host()) };
         self.tile_lane = range.lane;
         self.tile_length = range.length;
         self.current_label = range.label;

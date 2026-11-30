@@ -19,7 +19,7 @@ struct SortKeyInput {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::sort_initialize"]
-    fn initialize_sort_key(input: SortKeyInput, host: MemoryHost) -> u32;
+    fn initialize_sort_key(input: SortKeyInput, host: ScalarHost) -> u32;
 }
 
 impl Emitter<'_> {
@@ -42,7 +42,7 @@ impl Emitter<'_> {
             descending: u32::from(order == SortOrder::Descending),
             first: u32::from(first), active,
         };
-        self.current_label = unsafe { initialize_sort_key(input, self.memory_host()) };
+        self.current_label = unsafe { initialize_sort_key(input, self.scalar_host()) };
     }
 
     pub(super) fn sort_gather(&mut self, s: &Sorting, active: u32) {

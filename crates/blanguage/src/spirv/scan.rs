@@ -16,9 +16,7 @@ pub(super) struct TreeComponent {
 }
 
 #[repr(C)]
-pub(super) struct TreeWords {
-    pub(super) body: u64,
-    pub(super) decorations: u64,
+pub(super) struct TreeExit {
     pub(super) next: u32,
     pub(super) label: u32,
 }
@@ -74,10 +72,10 @@ struct NumericPrefix {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_numeric_scan"]
     fn emit_numeric_scan(input: NumericGroupInput, bindings: CollectiveBindings, options: NumericScanOptions,
-        page: PageInputs, temporary: WordScratch, host: MemoryHost) -> TreeWords;
+        page: PageInputs, temporary: WordScratch, host: ScalarHost) -> TreeExit;
     #[link_name = "bootstrap.spirv_envelope::emit_numeric_prefix"]
     fn emit_numeric_prefix(input: NumericPrefix, bindings: CollectiveBindings, page: PageInputs,
-        temporary: WordScratch, host: MemoryHost) -> TreeWords;
+        temporary: WordScratch, host: ScalarHost) -> TreeExit;
 }
 
 impl Emitter<'_> {
@@ -111,7 +109,7 @@ impl Emitter<'_> {
         let mut words = Vec::new();
         let result = unsafe {
             emit_numeric_scan(input, bindings, options, page,
-                WordScratch::borrow(&mut words), self.memory_host())
+                WordScratch::borrow(&mut words), self.scalar_host())
         };
         self.finish_tree(result);
     }
@@ -146,7 +144,7 @@ impl Emitter<'_> {
         let mut words = Vec::new();
         let result = unsafe {
             emit_numeric_prefix(input, bindings, page,
-                WordScratch::borrow(&mut words), self.memory_host())
+                WordScratch::borrow(&mut words), self.scalar_host())
         };
         self.finish_tree(result);
     }

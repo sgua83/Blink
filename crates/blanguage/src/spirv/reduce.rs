@@ -1,5 +1,5 @@
 //! 全域数值归约：分量共用 64 路树的同步，递归结果在设备驻留。
-use super::{scan::TreeWords, *};
+use super::{scan::TreeExit, *};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -15,9 +15,7 @@ struct CollectivePair {
 }
 
 #[repr(C)]
-struct CollectiveWords {
-    body: u64,
-    decorations: u64,
+struct CollectiveIds {
     next: u32,
     value: u32,
 }
@@ -107,9 +105,9 @@ struct NumericOutput {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_numeric_reduction"]
     fn emit_numeric_reduction(input: NumericGroupInput, source: u32, output: NumericOutput,
-        page: PageInputs, temporary: WordScratch, host: MemoryHost) -> TreeWords;
-    #[link_name = "bootstrap.spirv_envelope::collective_pair"]
-    fn emit_collective_pair(input: CollectivePair, body: *mut u32, decorations: *mut u32) -> CollectiveWords;
+        page: PageInputs, temporary: WordScratch, host: ScalarHost) -> TreeExit;
+    #[link_name = "bootstrap.spirv_envelope::shader_collective_pair"]
+    fn emit_collective_pair(input: CollectivePair, streams: *mut ShaderStreams) -> CollectiveIds;
 }
 
 impl Emitter<'_> {
@@ -126,17 +124,7 @@ impl Emitter<'_> {
             right,
             next: self.next,
         };
-        let body = self.body.len();
-        let decorations = self.decorations.len();
-        self.body.reserve(19);
-        self.decorations.reserve(3);
-        let result = unsafe {
-            let result = emit_collective_pair(input, self.body.as_mut_ptr().add(body),
-                self.decorations.as_mut_ptr().add(decorations));
-            self.body.set_len(body + result.body as usize);
-            self.decorations.set_len(decorations + result.decorations as usize);
-            result
-        };
+        let result = unsafe { emit_collective_pair(input, self.streams) };
         self.next = result.next;
         result.value
     }
@@ -158,7 +146,7 @@ impl Emitter<'_> {
         let mut words = Vec::new();
         let result = unsafe {
             emit_numeric_reduction(input, self.buffers[r.source], self.numeric_output(r), page,
-                WordScratch::borrow(&mut words), self.memory_host())
+                WordScratch::borrow(&mut words), self.scalar_host())
         };
         self.finish_tree(result);
     }
@@ -167,12 +155,7 @@ impl Emitter<'_> {
         NumericOutput { binding: r.target, word: r.target_word, push_pointer: self.ptr_push_u32, push: self.push }
     }
 
-    pub(super) fn finish_tree(&mut self, result: TreeWords) {
-        unsafe {
-            finish_value(std::ptr::from_mut(self).cast(), ScalarWords {
-                body: result.body, decorations: result.decorations,
-            });
-        }
+    pub(super) fn finish_tree(&mut self, result: TreeExit) {
         self.next = result.next;
         self.current_label = result.label;
     }

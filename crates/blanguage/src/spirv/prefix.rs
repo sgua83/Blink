@@ -26,7 +26,7 @@ struct DispatchArgumentResult {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_dispatch_arguments"]
-    fn emit_dispatch_arguments(input: DispatchArgumentInput, host: MemoryHost) -> DispatchArgumentResult;
+    fn emit_dispatch_arguments(input: DispatchArgumentInput, host: ScalarHost) -> DispatchArgumentResult;
 }
 
 impl Emitter<'_> {
@@ -42,16 +42,12 @@ impl Emitter<'_> {
     pub(super) fn linear_index(&mut self, local: u32) -> (u32, u32, [u32; 2]) {
         let scalars = self.dispatch_scalars();
         let push = self.dispatch_push(scalars.zero);
-        let at = self.body.len();
-        self.body.reserve(46);
-        let emitted = unsafe {
-            let emitted = encode_linear_index(
-                push, self.u64_type, scalars.bool_type, local, scalars.one, self.next,
-                self.body.as_mut_ptr().add(at),
-            );
-            self.body.set_len(at + emitted.words as usize);
-            emitted
-        };
+        let ty = self.u64_type;
+        let next = self.next;
+        let emitted = self.append_body(46, |body| {
+            let emitted = unsafe { encode_linear_index(push, ty, scalars.bool_type, local, scalars.one, next, body) };
+            (emitted.words, emitted)
+        });
         self.next = emitted.next;
         self.index = emitted.index;
         (emitted.count, emitted.active, [0; 2])
@@ -86,7 +82,7 @@ impl Emitter<'_> {
             fixed: capacity.unwrap_or(0), has_fixed: u32::from(capacity.is_some()),
             scan_count, scan_width: SCAN_WIDTH, count_word: 2 + domain as u32, histogram_byte,
         };
-        let emitted = unsafe { emit_dispatch_arguments(input, self.memory_host()) };
+        let emitted = unsafe { emit_dispatch_arguments(input, self.scalar_host()) };
         self.current_label = emitted.label;
         emitted.collective != 0
     }
@@ -94,12 +90,8 @@ impl Emitter<'_> {
     pub(super) fn continuation_byte(&mut self) -> u32 {
         let id = self.id();
         let legacy = (PREFIX_LEVELS * DISPATCH_RECORD_BYTES) as u32;
-        let decorations = self.decorations.len();
-        self.decorations.reserve(4);
         unsafe {
-            declare_dispatch_continuation(self.u64_type, id, DISPATCH_CONTINUATION_SPEC_ID,
-                legacy, &mut self.defs, self.decorations.as_mut_ptr().add(decorations));
-            self.decorations.set_len(decorations + 4);
+            declare_dispatch_continuation(self.u64_type, id, DISPATCH_CONTINUATION_SPEC_ID, legacy, self.streams);
         }
         id
     }
@@ -128,13 +120,11 @@ impl Emitter<'_> {
         let zero = self.constant(Scalar::U32, 0);
         let y_limit = self.constant(Scalar::U32, 1);
         let push = self.dispatch_push(zero);
-        let at = self.body.len();
-        self.body.reserve(15);
-        let index = unsafe {
-            let index = dispatch_count_index(push, y_limit, three, self.next, self.body.as_mut_ptr().add(at));
-            self.body.set_len(at + index.words as usize);
-            index
-        };
+        let next = self.next;
+        let index = self.append_body(15, |body| {
+            let index = unsafe { dispatch_count_index(push, y_limit, three, next, body) };
+            (index.words, index)
+        });
         self.next = index.next;
         let word = index.value;
         let count_pointer = self.address_scalar(Scalar::U32, self.execution_buffers.indirect, word, 0);
@@ -154,13 +144,11 @@ impl Emitter<'_> {
             collective: u32::from(collective),
             next: self.next,
         };
-        let at = self.body.len();
-        self.body.reserve(if collective { 134 } else { 88 });
-        let emitted = unsafe {
-            let emitted = encode_prefix_index(input, self.body.as_mut_ptr().add(at));
-            self.body.set_len(at + emitted.words as usize);
-            emitted
-        };
+        let capacity = if collective { 134 } else { 88 };
+        let emitted = self.append_body(capacity, |body| {
+            let emitted = unsafe { encode_prefix_index(input, body) };
+            (emitted.words, emitted)
+        });
         self.next = emitted.next;
         self.index = emitted.index;
         if collective {

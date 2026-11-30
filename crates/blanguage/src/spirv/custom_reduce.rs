@@ -43,7 +43,7 @@ struct CustomCollectiveHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_custom_collective"]
     fn emit_custom_collective(input: CustomCollective, bindings: CollectiveBindings, dispatch: NumericDispatch,
-        page: PageInputs, temporary: WordScratch, memory: MemoryHost, host: CustomCollectiveHost) -> u32;
+        page: PageInputs, temporary: WordScratch, memory: ScalarHost, host: CustomCollectiveHost) -> u32;
 }
 
 struct CheckedCollective<'stage> {
@@ -94,10 +94,10 @@ impl Emitter<'_> {
         let bindings = self.collective_bindings(fields.source, fields.target);
         let page = self.page_inputs(0, self.index, None, 0);
         let registers = self.regs.as_mut_ptr();
-        let memory = self.memory_host();
+        let memory = self.scalar_host();
         let definitions = kernel.prefix_definitions();
         let code = &kernel.stage.code;
-        let mut context = CheckedCollective { emitter: memory.scalars.context.cast(), error: None };
+        let mut context = CheckedCollective { emitter: memory.context.cast(), error: None };
         let host = CustomCollectiveHost {
             context: std::ptr::from_mut(&mut context).cast(), registers,
             definitions: definitions.as_ptr(),
