@@ -1,7 +1,7 @@
 //! B owns equality roots and computed expression closure. Rust lends the original
 //! facts and passes borrowed or owned results to the query.
-use super::{Facts, OriginRows, OutputBindingEntries, OutputBindings, ValueIdentity};
-use std::ptr;
+use super::{BitRange, Facts, OriginList, OriginRows, Proof, RequiredFacts, OutputBindingEntries, OutputBindings, ValueIdentity};
+use std::{ffi::c_void, ptr};
 #[derive(Clone, PartialEq, Eq)]
 #[repr(transparent)]
 pub(super) struct Roots(OutputBindings);
@@ -38,4 +38,60 @@ pub(super) fn roots(facts: &Facts) -> Roots {
         close_computed(&mut roots, facts, ptr::null());
     }
     roots
+}
+
+#[repr(C)]
+struct LengthProofInput {
+    origins: *const ValueIdentity,
+    origin_count: usize,
+    ranges: *const BitRange,
+    range_count: usize,
+}
+
+impl LengthProofInput {
+    fn new(proof: &Proof) -> Self {
+        let origins = proof.origins.first().map(OriginList::as_slice).unwrap_or_default();
+        let ranges = proof.interval_source(0);
+        Self { origins: origins.as_ptr(), origin_count: origins.len(),
+            ranges: ranges.as_ptr(), range_count: ranges.len() }
+    }
+}
+
+#[repr(C)]
+struct LengthProofPath {
+    facts: *const Facts,
+    roots: *const Roots,
+}
+
+type RequiredLengthPath = unsafe extern "C" fn(*mut c_void) -> LengthProofPath;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.output_bindings::equal_length_proofs"]
+    fn equal_length_proofs(left: LengthProofInput, right: LengthProofInput, context: *mut c_void,
+        required: RequiredLengthPath) -> bool;
+}
+
+pub(super) fn length_proofs_equal<F>(left: &Proof, right: &Proof, required: F) -> bool
+where
+    F: FnMut() -> Option<RequiredFacts>,
+{
+    struct LengthContext<F> {
+        required: F,
+        path: Option<RequiredFacts>,
+    }
+
+    unsafe extern "C" fn require<F: FnMut() -> Option<RequiredFacts>>(context: *mut c_void) -> LengthProofPath {
+        let state = unsafe { &mut *context.cast::<LengthContext<F>>() };
+        state.path = (state.required)();
+        state.path.as_ref().map_or(
+            LengthProofPath { facts: ptr::null(), roots: ptr::null() },
+            |path| LengthProofPath { facts: ptr::from_ref(&path.facts), roots: ptr::from_ref(&path.roots) },
+        )
+    }
+
+    let mut context = LengthContext { required, path: None };
+    unsafe {
+        equal_length_proofs(LengthProofInput::new(left), LengthProofInput::new(right),
+            ptr::from_mut(&mut context).cast(), require::<F>)
+    }
 }

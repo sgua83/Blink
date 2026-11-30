@@ -8,6 +8,18 @@ extern "C" address find_output_binding(address owner,address source) on cpu;
 extern "C" OutputBindingEntry next_output_binding(address owner,address cursor) on cpu;
 
 extern "C" void extend_proof_origins(address roots,address rows) on cpu;
+struct LengthProofInput {
+    address origins;
+    usize origin_count;
+    address ranges;
+    usize range_count;
+};
+
+struct LengthProofPath { address facts; address roots; };
+
+extern "C" bool equal_length_proofs(LengthProofInput left,LengthProofInput right,address context,
+    cfn<LengthProofPath,address> required) on cpu requires nonzero(required);
+
 extern "C" void copy_output_bindings(address original,address output) on cpu;
 extern "C" u32 same_output_bindings(address left,address right) on cpu;
 extern "C" u32 extend_equality_roots(address roots,address facts) on cpu;

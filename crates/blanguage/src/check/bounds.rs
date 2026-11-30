@@ -2804,30 +2804,15 @@ fn integer_result_range(range:(i128,i128),bias:Bits,width:u32)->ScalarRanges {
 pub(super) fn indices_below(domains:&Domains,strict:bool)->Domains {index_domains::below(domains,strict)}
 impl Builder<'_> {
     pub(super) fn length_proofs_equal(&self, a: &Proof, b: &Proof) -> bool {
-        let equal = |a: &Proof, b: &Proof| {
-            let ar = a.range_set(0).hull();
-            let br = b.range_set(0).hull();
-            ar.0 == ar.1 && ar == br
-                || a.origins.first().into_iter().flatten()
-                    .any(|id| b.origins.first().is_some_and(|origins| origins.contains(id)))
-        };
-        if equal(a,b) { return true; }
-        let mut environment = environment_facts(&self.env);
-        environment.extend(a.facts(&Ty::scalar(Scalar::U32)));
-        environment.extend(b.facts(&Ty::scalar(Scalar::U32)));
-        let Some(RequiredFacts { facts, roots }) = self.path.required_in(&environment) else { return false; };
-        let mut a = a.clone();
-        let mut b = b.clone();
-        for proof in [&mut a, &mut b] {
-            proof.extend_equalities(&roots);
-            for fact in &facts {
-                if fact.identity().is_some_and(|identity| proof.origins.first().is_some_and(|origins| origins.contains(&identity))) {
-                    proof.refine(&Ty::scalar(Scalar::U32),0,*fact);
-                }
-            }
-        }
-        equal(&a,&b)
+        equality::length_proofs_equal(a, b, || {
+            let ty = Ty::scalar(Scalar::U32);
+            let mut environment = environment_facts(&self.env);
+            environment.extend(a.facts(&ty));
+            environment.extend(b.facts(&ty));
+            self.path.required_in(&environment)
+        })
     }
+
     pub(super) fn lengths_equal(&self, a: &Value, b: &Value) -> bool {
         self.length_proofs_equal(&Proof::capture(a), &Proof::capture(b))
     }
