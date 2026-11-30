@@ -347,7 +347,7 @@ struct ReuseName { name: ReadBytes, defined: u64 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.object_read::object_sections"]
-    fn object_sections(input: ReadBytes, headers: ReadBytes, rows: *mut ObjectSection, loadable: *mut u8,
+    fn object_sections(input: ReadBytes, headers: ReadBytes, rows: *mut ObjectSection,
         parts: &mut ObjectParts, table: &mut ReadSymbols, context: *mut c_void, validate: ValidateObjectName) -> ObjectScanStatus;
     #[link_name = "bootstrap.object_read::object_metadata_sections"]
     fn object_metadata_sections(input: ReadBytes, headers: ReadBytes, include_runtime: u32,
@@ -395,33 +395,47 @@ unsafe extern "C" fn validate_symbol_name(context: *mut c_void, bytes: ReadBytes
     unsafe { validate_object_name(context, bytes) }
 }
 
-struct ArchiveExports<'sections, F> {
-    loadable: &'sections [u8],
-    emit: F,
-    invalid_name: Option<std::str::Utf8Error>,
-    invalid_section: bool,
+#[repr(u32)]
+enum ArchiveExportState { Other, Module, MissingMetadata, InvalidSection, Allocation }
+
+#[repr(C)]
+struct ArchiveExportScan {
+    format_error: ReadError,
+    metadata_error: MetadataReadError,
+    state: ArchiveExportState,
 }
 
-unsafe extern "C" fn collect_archive_export<'a, F: FnMut(&'a str)>(
-    context: *mut c_void, bytes: ReadBytes, section: usize,
-) -> u32 {
-    let exports = unsafe { &mut *context.cast::<ArchiveExports<'_, F>>() };
-    let name = match std::str::from_utf8(unsafe { bytes.borrowed() }) {
-        Ok(name) => name,
-        Err(error) => {
-            exports.invalid_name = Some(error);
-            return 0;
-        }
-    };
-    // Keep scanning names and physical rows even after an invalid export target.
-    if section != 0 && !exports.invalid_section {
-        if exports.loadable.get(section - 1) == Some(&1) {
-            (exports.emit)(name);
-        } else {
-            exports.invalid_section = true;
+impl ArchiveExportScan {
+    fn module(self) -> Result<bool> {
+        self.metadata_error.check()?;
+        match self.state {
+            ArchiveExportState::Module => Ok(true),
+            ArchiveExportState::Other => Ok(false),
+            ArchiveExportState::MissingMetadata => Err("缺少 Blink 目标文件元数据".into()),
+            ArchiveExportState::InvalidSection => Err("导出符号引用不可装载的节".into()),
+            ArchiveExportState::Allocation => Err("归档导出暂存内存分配失败".into()),
         }
     }
-    1
+}
+
+#[repr(C)]
+struct ArchiveExportSink {
+    names: *mut c_void,
+    validate: ValidateObjectName,
+    context: *mut c_void,
+    emit: unsafe extern "C" fn(*mut c_void, ReadBytes),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.object_read::archive_kind"]
+    fn archive_kind(metadata: ReadBytes, format: u64) -> ArchiveExportScan;
+    #[link_name = "bootstrap.object_read::archive_exports"]
+    fn archive_exports(input: ReadBytes, headers: ReadBytes, format: u64, sink: ArchiveExportSink) -> ArchiveExportScan;
+}
+
+unsafe extern "C" fn emit_archive_export<'a, F: FnMut(&'a str)>(context: *mut c_void, bytes: ReadBytes) {
+    // The native scan validates every symbol name before selecting the export.
+    unsafe { (*context.cast::<F>())(validated_text(bytes)); }
 }
 
 fn read_object_names(read: impl FnOnce(*mut c_void) -> ObjectScanStatus) -> Result<()> {
@@ -430,15 +444,32 @@ fn read_object_names(read: impl FnOnce(*mut c_void) -> ObjectScanStatus) -> Resu
     invalid.map_or(Ok(()), |error| Err(error.into()))
 }
 
-fn object_index(rows: &[ObjectSection], index: usize) -> Option<usize> {
-    rows.get(index)?.mapped.checked_sub(1)
+#[repr(C)]
+struct HostArchiveExport { name: ReadBytes, member: usize, section: u64, value: u64, function: u64 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.object_read::host_archive_exports"]
+    fn host_archive_exports(
+        rows: ObjectRows, symbols: ObjectSymbols<'_>, positions: *const c_void, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, HostArchiveExport),
+    ) -> bool;
 }
-fn export_names<'a>(rows: &[ObjectSection], symbols: &[ObjectSymbol<'a>]) -> Result<Vec<Cow<'a, str>>> {
-    symbols.iter().filter(|symbol| symbol.external != 0 && symbol.section > 0)
-        .map(|symbol| {
-            object_index(rows, symbol.section as usize - 1).ok_or("导出符号引用不可装载的节")?;
-            Ok(Cow::Borrowed(unsafe { symbol.validated_name() }))
-        }).collect()
+
+fn emit_host_exports<F: FnMut(HostArchiveExport)>(
+    rows: &[ObjectSection], symbols: &[ObjectSymbol<'_>], positions: *const c_void, mut emit: F,
+) -> Result<()> {
+    unsafe extern "C" fn receive<F: FnMut(HostArchiveExport)>(context: *mut c_void, export: HostArchiveExport) {
+        unsafe { (*context.cast::<F>())(export); }
+    }
+
+    let valid = unsafe {
+        host_archive_exports(
+            ObjectRows::new(rows), ObjectSymbols { values: symbols.as_ptr(), count: symbols.len() },
+            positions, std::ptr::from_mut(&mut emit).cast(), receive::<F>,
+        )
+    };
+    if valid { Ok(()) }
+    else { Err("导出符号引用不可装载的节".into()) }
 }
 
 fn read_text(bytes: ReadBytes) -> Result<String> {
@@ -1120,24 +1151,17 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         })
     }
 
-    fn read_sections(
-        &self, rows: *mut ObjectSection, loadable: *mut u8, table: &mut ReadSymbols,
-    ) -> Result<ObjectParts> {
-        let mut parts = ObjectParts::default();
-        read_object_names(|context| unsafe {
-            object_sections(
-                ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), rows, loadable,
-                &mut parts, table, context, validate_object_name,
-            )
-        })?;
-        Ok(parts)
-    }
-
     fn sections(&self) -> Result<(ObjectParts, Vec<ObjectSection>, ReadSymbols)> {
         let count = self.headers.len() / 40;
         let mut rows = Vec::with_capacity(count);
+        let mut parts = ObjectParts::default();
         let mut table = ReadSymbols::default();
-        let parts = self.read_sections(rows.as_mut_ptr(), std::ptr::null_mut(), &mut table)?;
+        read_object_names(|context| unsafe {
+            object_sections(
+                ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), rows.as_mut_ptr(),
+                &mut parts, &mut table, context, validate_object_name,
+            )
+        })?;
         unsafe { rows.set_len(count) };
         Ok((parts, rows, table))
     }
@@ -1196,38 +1220,30 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         status.format.check()?;
         status.object.check()
     }
-    fn is_module(&self, section: ReadBytes) -> Result<bool> {
-        let metadata = Metadata::read(self.metadata(section)?, MetadataNames::default().sink(0))?;
-        Ok(matches!(metadata.prefix.header.kind, ReadObjectKind::Module))
-    }
-
-    /// B archives preserve member bytes and borrow names into the physical directory.
-    pub(crate) fn archive_symbols<F: FnMut(&'a str)>(&self, emit: F) -> Result<bool> {
-        let section_count = self.headers.len() / 40;
-        let mut loadable = Vec::with_capacity(section_count);
-        let mut table = ReadSymbols::default();
-        let parts = self.read_sections(std::ptr::null_mut(), loadable.as_mut_ptr(), &mut table)?;
-        if !self.is_module(parts.metadata)? { return Ok(false); }
-        unsafe { loadable.set_len(section_count) };
-
-        let input = ReadBytes::new(self.bytes.as_ref());
-        let table = self.symbol_table(table)?;
-        let mut exports = ArchiveExports { loadable: &loadable, emit, invalid_name: None, invalid_section: false };
-        let error = unsafe {
-            object_symbols(input, table, std::ptr::null_mut(), std::ptr::null_mut(), 0,
-                std::ptr::from_mut(&mut exports).cast(), collect_archive_export::<F>)
+    /// The native scanner passes names that belong to loadable sections.
+    pub(crate) fn archive_symbols<F: FnMut(&'a str)>(&self, mut emit: F) -> Result<bool> {
+        let mut invalid = None::<std::str::Utf8Error>;
+        let scan = unsafe {
+            archive_exports(
+                ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), u64::from(FORMAT),
+                ArchiveExportSink {
+                    names: std::ptr::from_mut(&mut invalid).cast(),
+                    validate: validate_object_name,
+                    context: std::ptr::from_mut(&mut emit).cast(),
+                    emit: emit_archive_export::<F>,
+                },
+            )
         };
-        error.error.check()?;
-        if let Some(error) = exports.invalid_name { return Err(error.into()); }
-        if exports.invalid_section { return Err("导出符号引用不可装载的节".into()); }
-        Ok(true)
+        scan.format_error.check()?;
+        if let Some(error) = invalid { return Err(error.into()); }
+        scan.module()
     }
     /// Native archives additionally consume the actual DLL import relocations.
     pub(super) fn append_host_members(
         &self, name: &'a str, imports: &mut Vec<ImportKey<'a>>, members: &mut Vec<HostMember<'a>>,
     ) -> Result<bool> {
         let (parts, raw, table) = self.sections()?;
-        if !self.is_module(parts.metadata)? { return Ok(false); }
+        if !unsafe { archive_kind(parts.metadata, u64::from(FORMAT)) }.module()? { return Ok(false); }
         let mut definitions = vec![SectionDefinition::default(); self.headers.len() / 40];
         let (symbols, offset) = self.symbol_rows(&mut definitions, table)?;
         let mode = unsafe {
@@ -1239,7 +1255,12 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
             HostArchiveMode::Group | HostArchiveMode::Materialize =>
                 host::Groups::new(&raw, &definitions, matches!(mode, HostArchiveMode::Materialize))?,
         };
-        let names = if groups.is_none() { export_names(&raw, &symbols)? } else { Vec::new() };
+        let mut names = Vec::new();
+        if groups.is_none() {
+            emit_host_exports(&raw, &symbols, std::ptr::null(), |export| {
+                names.push(Cow::Borrowed(unsafe { validated_text(export.name) }));
+            })?;
+        }
         for row in raw.iter().filter(|row| row.mapped != 0) {
             self.relocations(&raw, &symbols, row, |section, offset, kind, target| {
                 if matches!(target.kind, ObjectTargetKind::Import) {

@@ -22,12 +22,22 @@ struct ObjectTarget {
     u64 kind;u64 section;u64 value;ReadBytes dll;ReadBytes name;u32 error;
 };
 struct ObjectScanStatus { u32 error; u32 complete; };
-// Full readers borrow the first metadata and runtime sections with the
-// actual logical rows or one loadable byte per physical section.
+// Full readers borrow the first metadata and runtime sections with the actual logical rows.
 // Table borrows from this input when already read or first used by a long name.
-extern "C" ObjectScanStatus object_sections(ReadBytes input, ReadBytes headers, address rows, address loadable,
+extern "C" ObjectScanStatus object_sections(ReadBytes input, ReadBytes headers, address rows,
     inout ObjectParts parts, inout ReadSymbols table, address context, cfn<u32,address,ReadBytes> validate) on cpu
     requires nonzero(validate);
+enum ArchiveExportState:u32 { Other=0; Module=1; MissingMetadata=2; InvalidSection=3; Allocation=4; };
+struct ArchiveExportScan {u32 format_error;u32 metadata_error;ArchiveExportState state;};
+struct ArchiveExportSink {
+    address names;
+    cfn<u32,address,ReadBytes> validate;
+    address context;
+    cfn<void,address,ReadBytes> emit;
+};
+extern "C" ArchiveExportScan archive_kind(ReadBytes metadata,u64 format) on cpu;
+extern "C" ArchiveExportScan archive_exports(ReadBytes input,ReadBytes headers,u64 format,ArchiveExportSink sink) on cpu
+    requires nonzero(sink.validate) requires nonzero(sink.emit);
 extern "C" ObjectScanStatus object_metadata_sections(ReadBytes input, ReadBytes headers, u32 include_runtime,
     inout ObjectParts parts, inout ReadSymbols table, address context, cfn<u32,address,ReadBytes> validate) on cpu
     requires nonzero(validate);
@@ -44,6 +54,9 @@ extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols tabl
 extern "C" ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows,
     address definitions, u64 definition_count, address context,
     cfn<u32,address,ReadBytes,u64> consume) on cpu requires nonzero(consume);
+struct HostArchiveExport {ReadBytes name;u64 member;u64 section;u64 value;u64 function;};
+extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions,address context,
+    cfn<void,address,HostArchiveExport> emit) on cpu requires nonzero(emit);
 enum HostArchiveMode : u32 { Borrow = 0; Group = 1; Materialize = 2; };
 extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu;
 // One output row per mapped section, in its original logical order.

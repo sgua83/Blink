@@ -206,17 +206,14 @@ impl Groups {
         }
         let mut definitions: Vec<Vec<BindingDefinition>> = self.members.iter().map(|_| Vec::new()).collect();
         let mut names: Vec<Vec<Cow<'a, str>>> = self.members.iter().map(|_| Vec::new()).collect();
-        for symbol in symbols.iter().filter(|symbol| symbol.external != 0 && symbol.section > 0) {
-            let index = object_index(raw, symbol.section as usize - 1)
-                .ok_or("导出符号引用不可装载的节")?;
-            let HostSection { member, local: section, .. } = self.positions[index];
-            let name = unsafe { symbol.validated_name() };
-            definitions[member].push(BindingDefinition {
-                name: BindingBytes::new(name.as_bytes()), section: section as u64,
-                value: u64::from(symbol.value), function: u64::from(symbol.is_function()),
+        emit_host_exports(raw, symbols, self.positions.as_ptr().cast(), |export| {
+            let name = unsafe { validated_text(export.name) };
+            definitions[export.member].push(BindingDefinition {
+                name: BindingBytes::new(name.as_bytes()), section: export.section,
+                value: export.value, function: export.function,
             });
-            names[member].push(Cow::Borrowed(name));
-        }
+            names[export.member].push(Cow::Borrowed(name));
+        })?;
         for ((index, value), name) in anchors.names {
             let HostSection { member, local: section, .. } = self.positions[index];
             definitions[member].push(BindingDefinition {

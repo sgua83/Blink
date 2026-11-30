@@ -72,10 +72,14 @@ ObjectSymbolResult object_symbol(
     return ObjectSymbolResult(primary,row.next,row.error);
 }
 
+bool defined_external(ObjectSymbol value) on cpu {
+    return value.external!=u8(0)&&value.section>i16(0);
+}
+
 struct ObjectSectionResult {ObjectSection value;u32 error;};
 struct ObjectSymbolResult {ObjectSymbol value;u64 next;u32 error;};
 
-extern "C" ObjectScanStatus object_sections(ReadBytes input, ReadBytes headers, address rows, address loadable,
+ObjectScanStatus scan_sections(ReadBytes input, ReadBytes headers, address rows, address loadable,
     inout ObjectParts parts, inout ReadSymbols table, address context, cfn<u32,address,ReadBytes> validate) on cpu
     requires nonzero(validate) {
     u64 mapped = 0u64;
@@ -97,6 +101,69 @@ extern "C" ObjectScanStatus object_sections(ReadBytes input, ReadBytes headers, 
         index += 1u64;
     }
     return ObjectScanStatus(0, 1);
+}
+
+extern "C" ObjectScanStatus object_sections(ReadBytes input,ReadBytes headers,address rows,
+    inout ObjectParts parts,inout ReadSymbols table,address context,cfn<u32,address,ReadBytes> validate) on cpu
+    requires nonzero(validate) {
+    return scan_sections(input,headers,rows,address(),parts,table,context,validate);
+}
+
+extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address bytes) on cpu from "ucrtbase.dll";
+
+extern "C" void discard_archive_names(address context,MetaNameGroup group,ReadBytes name,u64 tag) on cpu {}
+
+extern "C" ArchiveExportScan archive_kind(ReadBytes metadata,u64 format) on cpu {
+    if(metadata.bytes==address()){return ArchiveExportScan(0,0,ArchiveExportState::MissingMetadata);}
+    MetaCursor cursor=MetaCursor(metadata,0u64);
+    MetaPrefix result=prefix(cursor,format,MetaNameSink(address(),c_function(discard_archive_names),0));
+    ArchiveExportState state=result.header.kind==2u64 ? ArchiveExportState::Module : ArchiveExportState::Other;
+    return ArchiveExportScan(0,result.header.error,state);
+}
+
+ArchiveExportScan select_archive_exports(ReadBytes input,ReadBytes headers,u64 format,
+    address loadable,u64 section_count,ArchiveExportSink sink) on cpu
+    requires nonzero(sink.validate) requires nonzero(sink.emit) {
+    ObjectParts parts=ObjectParts(empty_bytes(),empty_bytes(),0u64);
+    ReadSymbols table=ReadSymbols(empty_bytes(),0u64,0u64,0);
+    ObjectScanStatus scanned=scan_sections(input,headers,address(),loadable,parts,table,sink.names,sink.validate);
+    if(scanned.complete==0){return ArchiveExportScan(scanned.error,0,ArchiveExportState::Other);}
+    ArchiveExportScan kind=archive_kind(parts.metadata,format);
+    if(kind.metadata_error!=0||kind.state!=ArchiveExportState::Module){return kind;}
+
+    if(table.strings.bytes==address()){table=symbols(input);}
+    if(table.error!=0){return ArchiveExportScan(table.error,0,ArchiveExportState::Other);}
+    u64 index=0u64;
+    while(index<table.count){
+        ObjectSymbolResult primary=object_symbol(input,table,index,address(),0u64);
+        if(primary.error!=0){return ArchiveExportScan(primary.error,0,ArchiveExportState::Other);}
+        ObjectSymbol value=primary.value;
+        if(sink.validate(sink.names,value.name)==0){return ArchiveExportScan(0,0,ArchiveExportState::Other);}
+        // Continue validating physical symbols after capturing an invalid export.
+        if(defined_external(value)&&kind.state==ArchiveExportState::Module){
+            u64 section=u64(value.section);
+            if(section>section_count||byte_at(ReadBytes(loadable,section_count),section-1u64)==0){
+                kind.state=ArchiveExportState::InvalidSection;
+            }else{
+                sink.emit(sink.context,value.name);
+            }
+        }
+        index=primary.next;
+    }
+    return kind;
+}
+
+extern "C" ArchiveExportScan archive_exports(ReadBytes input,ReadBytes headers,u64 format,ArchiveExportSink sink) on cpu
+    requires nonzero(sink.validate) requires nonzero(sink.emit) {
+    u64 section_count=headers.length/40u64;
+    address loadable=malloc(section_count);
+    if(loadable==address()&&section_count!=0u64){
+        return ArchiveExportScan(0,0,ArchiveExportState::Allocation);
+    }
+    ArchiveExportScan result=select_archive_exports(input,headers,format,loadable,section_count,sink);
+    free(loadable);
+    return result;
 }
 
 extern "C" ObjectScanStatus object_metadata_sections(ReadBytes input, ReadBytes headers, u32 include_runtime,
@@ -207,7 +274,7 @@ extern "C" ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, a
         let primary = object_symbol(input, table, index, definitions, definition_count);
         if (primary.error != 0) { return ObjectScanStatus(primary.error, 0); }
         let value = primary.value;
-        u64 export_section = value.external != u8(0) && value.section > i16(0) ? u64(value.section) : 0u64;
+        u64 export_section = defined_external(value) ? u64(value.section) : 0u64;
         if (consume(context, value.name, export_section) == 0) { return ObjectScanStatus(0, 0); }
         if (keep_rows) {
             address slot = unsafe_address(address_bits(rows) + index * size_of<ObjectSymbol>());
@@ -241,6 +308,31 @@ ObjectAssociation association(ObjectRows rows,address definitions,u64 index) on 
 }
 address host_section(address output,u64 index) on cpu {
     return unsafe_address(address_bits(output)+index*size_of<HostSection>());
+}
+
+extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions,address context,
+    cfn<void,address,HostArchiveExport> emit) on cpu requires nonzero(emit) {
+    u64 index=0u64;
+    while(index<symbols.count){
+        address slot=unsafe_address(address_bits(symbols.values)+index*size_of<ObjectSymbol>());
+        ObjectSymbol symbol=unsafe_position<ObjectSymbol>(slot);
+        if(defined_external(symbol)){
+            u64 physical=u64(symbol.section)-1u64;
+            if(physical>=rows.count){return false;}
+            u64 logical=row_at(rows,physical).mapped;
+            if(logical==0u64){return false;}
+            u64 member=0u64;
+            u64 section=logical-1u64;
+            if(positions!=address()){
+                HostSection position=unsafe_position<HostSection>(host_section(positions,section));
+                member=position.member;
+                section=position.local;
+            }
+            emit(context,HostArchiveExport(symbol.name,member,section,u64(symbol.value),u64(symbol.role==u8(1))));
+        }
+        index+=1u64;
+    }
+    return true;
 }
 
 extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu {
@@ -716,7 +808,7 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
     if (scanned_symbols.complete == 0) { return RestoreObjectStatus(scanned_symbols.error, 0, 0); }
     let rows = sink.sections(sink.context, section_count);
     ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
-    let scanned_sections = object_sections(source.input, source.headers, rows.values, address(), parts, table,
+    let scanned_sections = object_sections(source.input, source.headers, rows.values, parts, table,
         sink.name_context, sink.section_name);
     if (scanned_sections.complete == 0) { return RestoreObjectStatus(scanned_sections.error, 0, 0); }
     bool native = address_bits(source.native_name.bytes) != 0u64;
