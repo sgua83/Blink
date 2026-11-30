@@ -1,5 +1,6 @@
 module bootstrap.ownership_path;
 import bootstrap.names;
+import codec.type_layout;
 enum ResidencyInputPart:u32 { Field=0; Family=1; Selected=2; };
 enum ResidencyInputMode:u32 { Family=0; Model=1; FamilyModel=2; ScopedModel=3; };
 enum ResidencyInputWrite:u32 { Original=0; Family=1; Model=2; };
@@ -307,6 +308,22 @@ struct LoopRefineHost {
     cfn<void,address,address,address> origins;
 };
 struct LoopRefineOrigin { u32 present; address requirements; };
+struct ResourceOutputSource { address model; address ty; };
+struct ResourceOutputElement { address model; address ty; };
+struct ResourceOutputHost {
+    TypeHost types;
+    cfn<address,address,address,usize> select;
+    cfn<ResourceOutputElement,address> element;
+    cfn<u32,address> nonempty;
+    cfn<void,address,usize,address,usize,address,address> emit;
+};
+// The last path segment and its parents are borrowed only during emit.
+extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, address context,
+    ResourceOutputHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.select) requires nonzero(host.element)
+    requires nonzero(host.nonempty) requires nonzero(host.emit);
+
 struct LoopRefineOriginsHost {
     cfn<LoopRefineOrigin,address> next;
     cfn<void,address> empty;

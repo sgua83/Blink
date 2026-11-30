@@ -350,54 +350,115 @@ pub(super) fn resource_value_mut(value:&mut returns::Returned,index:usize)->Opti
     returns::Returned::Dataset(value)if index==0=>Some(value),
     returns::Returned::OwnedValue(value)=>{let path=view::resource_path(&value.value.ty, index)?;view::owned_data_at_mut(value,&path)},_=>None,
 }}
+#[repr(C)]
+struct OutputSegment {
+    parent: *const OutputSegment,
+    fields: *const usize,
+    count: usize,
+}
+
+pub(super) struct OutputPath<'a> {
+    tail: Option<&'a OutputSegment>,
+    depth: usize,
+}
+
+impl OutputPath<'_> {
+    pub(super) fn to_vec(&self) -> Vec<Vec<usize>> {
+        let mut path = Vec::with_capacity(self.depth);
+        let mut segment = self.tail;
+        while let Some(part) = segment {
+            path.push(unsafe { crate::ir::dataset_indices(part.fields, part.count) }.to_vec());
+            segment = unsafe { part.parent.as_ref() };
+        }
+        path.reverse();
+        path
+    }
+}
+
+#[repr(C)]
+struct ResourceOutputSource {
+    model: *const std::ffi::c_void,
+    ty: *const Ty,
+}
+
+#[repr(C)]
+struct ResourceOutputElement {
+    model: *const returns::Returned,
+    ty: *const Ty,
+}
+
+#[repr(C)]
+struct ResourceOutputHost {
+    types: crate::ir::DatasetPathTypeHost,
+    select: unsafe extern "C" fn(*const returns::Returned, *const usize, usize) -> *const application::Data,
+    element: unsafe extern "C" fn(*const application::Data) -> ResourceOutputElement,
+    nonempty: unsafe extern "C" fn(*const application::Data) -> u32,
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const OutputSegment, usize,
+        *const application::Data, *const application::Data),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_path::visit_return_resources"]
+    fn native_visit_return_resources(source: ResourceOutputSource, borrow: u32,
+        context: *mut std::ffi::c_void, host: ResourceOutputHost);
+}
+
 pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
     value: &'a returns::Returned,
-    mut visit: impl FnMut(usize, &[Vec<usize>], Option<(&'a application::Data, &'a application::Data)>),
+    visit: impl FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
 ) {
-    fn children<'a, const BORROW: bool>(
-        root: (usize, &'a application::Data),
-        parent: &'a application::Data,
-        available: bool,
-        path: &mut Vec<Vec<usize>>,
-        visit: &mut impl FnMut(usize, &[Vec<usize>], Option<(&'a application::Data, &'a application::Data)>),
-    ) {
-        let child_available = std::cell::LazyCell::new(|| {
-            available && (!BORROW || parent.length.maximum() != 0)
-        });
-        for fields in view::resource_paths(&parent.ty) {
-            if let Some(child) = application::model_data(parent.elements.known(), &fields) {
-                path.push(fields);
-                visit(root.0, path, (*child_available).then_some((root.1, child)));
-                children::<BORROW>(root, child, *child_available, path, visit);
-                path.pop();
-            }
+    unsafe extern "C" fn select(model: *const returns::Returned, fields: *const usize, count: usize)
+        -> *const application::Data
+    {
+        let fields = unsafe { crate::ir::dataset_indices(fields, count) };
+        application::model_data(Some(unsafe { &*model }), fields)
+            .map_or(std::ptr::null(), std::ptr::from_ref)
+    }
+    unsafe extern "C" fn element(data: *const application::Data) -> ResourceOutputElement {
+        let data = unsafe { &*data };
+        ResourceOutputElement {
+            model: data.elements.known().map_or(std::ptr::null(), std::ptr::from_ref),
+            ty: &data.ty,
+        }
+    }
+    unsafe extern "C" fn nonempty(data: *const application::Data) -> u32 {
+        u32::from(unsafe { &*data }.length.maximum() != 0)
+    }
+    fn walk<'a, F>(value: &'a returns::Returned, borrow: bool, mut visit: F)
+    where
+        F: FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
+    {
+        unsafe extern "C" fn emit<'a, F>(context: *mut std::ffi::c_void, ordinal: usize,
+            tail: *const OutputSegment, depth: usize, root: *const application::Data,
+            data: *const application::Data)
+        where
+            F: FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
+        {
+            // Both data pointers borrow the caller's model. The path borrows B's active frames.
+            let visit = unsafe { &mut *context.cast::<F>() };
+            let path = OutputPath { tail: unsafe { tail.as_ref() }, depth };
+            let source = unsafe { data.as_ref() }.map(|data| (unsafe { &*root }, data));
+            visit(ordinal, path, source);
+        }
+
+        let source = match value {
+            returns::Returned::Dataset(data) => ResourceOutputSource {
+                model: std::ptr::from_ref(data).cast(),
+                ty: std::ptr::null(),
+            },
+            returns::Returned::OwnedValue(model) => ResourceOutputSource {
+                model: std::ptr::from_ref(value).cast(),
+                ty: &model.value.ty,
+            },
+            _ => return,
+        };
+        unsafe {
+            native_visit_return_resources(source, u32::from(borrow), std::ptr::from_mut(&mut visit).cast(),
+                ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty, emit: emit::<F> });
         }
     }
 
-    let single;
-    let owned;
-    let roots: &[Option<&application::Data>] = match value {
-        returns::Returned::Dataset(data) => {
-            single = [Some(data)];
-            &single
-        }
-        returns::Returned::OwnedValue(value) => {
-            owned = view::resource_paths(&value.value.ty).into_iter()
-                .map(|path| view::owned_data_at(value, &path)).collect::<Vec<_>>();
-            &owned
-        }
-        _ => return,
-    };
-    // Reserve the original slot identity even when that variant has no data.
-    for (root, data) in roots.iter().copied().enumerate() {
-        visit(root, &[], data.map(|data| (data, data)));
-    }
-    let mut path = Vec::new();
-    for (root, data) in roots.iter().copied().enumerate() {
-        if let Some(data) = data {
-            children::<BORROW>((root, data), data, true, &mut path, &mut visit);
-        }
-    }
+    walk(value, BORROW, visit);
 }
 
 pub(super) fn resource_output_paths(value: &returns::Returned) -> Vec<ResourcePath> {
@@ -429,7 +490,7 @@ pub(super) fn model_outputs(
                         output(ModelOutput::Element(resource.clone(), component), element.proof.view_borrow(component));
                     }
                 }
-                let name = std::cell::LazyCell::new(|| resource_output_name(root_data, path));
+                let name = std::cell::LazyCell::new(|| resource_output_name(root_data, &resource.1));
                 view::resource_borrow(data).map_sources(|source| match source {
                     Origin::Data(ValueIdentity::ElementComponent(_) | ValueIdentity::ElementParent(..)) =>
                         (*name).clone(),

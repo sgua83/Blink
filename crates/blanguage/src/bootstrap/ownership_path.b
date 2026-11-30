@@ -1,4 +1,11 @@
 module bootstrap.ownership_path;
+import bootstrap.type_layout;
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap, u32 flags, address rows, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address rows) on cpu from "KERNEL32.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
 
 address input_path_part(ResidencyInputPath path, usize index) on cpu {
     return unsafe_address(address_bits(path.parts) + index * path.stride);
@@ -563,6 +570,111 @@ extern "C" void walk_resource_paths(address context,AvailabilityNode node,EmptyE
         if(child!=address()){host.edge(context,PathPart::Field,field,child);}
         field+=1u64;
     }
+}
+
+struct ResourceOutputSegment { address parent; address fields; usize count; };
+struct ResourceOutputWalk { address context; ResourceOutputHost host; u32 borrow; };
+struct ReturnPaths { address words; usize count; usize capacity; };
+
+address return_path_word(address words, usize index) on cpu {
+    return unsafe_address(address_bits(words) + index * size_of<usize>());
+}
+
+extern "C" void collect_return_path(address context, address fields, usize count) on cpu {
+    ReturnPaths paths = unsafe_position<ReturnPaths>(context);
+    usize end = paths.count + count + 1u64;
+    if (end > paths.capacity) {
+        paths.capacity = max(end, max(paths.capacity * 2u64, 4u64));
+        usize bytes = paths.capacity * size_of<usize>();
+        handle heap = GetProcessHeap();
+        address words = paths.words == address()
+            ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, paths.words, bytes);
+        if (words == address()) { abort(); }
+        paths.words = words;
+    }
+    unsafe_position<usize>(return_path_word(paths.words, paths.count)) = count;
+    usize index = 0u64;
+    while (index < count) {
+        unsafe_position<usize>(return_path_word(paths.words, paths.count + 1u64 + index)) =
+            unsafe_position<usize>(return_path_word(fields, index));
+        index += 1u64;
+    }
+    paths.count = end;
+    unsafe_position<ReturnPaths>(context) = paths;
+}
+
+ReturnPaths return_paths(address ty, TypeHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) {
+    ReturnPaths paths = ReturnPaths(address(), 0u64, 0u64);
+    dataset_paths(ty, host, address_of(paths), c_function(collect_return_path));
+    return paths;
+}
+
+void walk_return_children(ResourceOutputWalk walk, address root, usize ordinal, address parent,
+        address path, usize depth, bool parent_available) on cpu
+    requires nonzero(walk.host.types.inspect) requires nonzero(walk.host.types.child)
+    requires nonzero(walk.host.select) requires nonzero(walk.host.element)
+    requires nonzero(walk.host.nonempty) requires nonzero(walk.host.emit) {
+    ResourceOutputElement element = walk.host.element(parent);
+    if (element.model == address()) { return; }
+
+    ReturnPaths paths = return_paths(element.ty, walk.host.types);
+    bool available = parent_available;
+    bool check_parent = available && walk.borrow != 0;
+    usize cursor = 0u64;
+    while (cursor < paths.count) {
+        usize count = unsafe_position<usize>(return_path_word(paths.words, cursor));
+        address fields = return_path_word(paths.words, cursor + 1u64);
+        cursor += count + 1u64;
+        address child = walk.host.select(element.model, fields, count);
+        if (child != address()) {
+            if (check_parent) {
+                available = walk.host.nonempty(parent) != 0;
+                check_parent = false;
+            }
+            ResourceOutputSegment part = ResourceOutputSegment(path, fields, count);
+            address data = available ? child : address();
+            walk.host.emit(walk.context, ordinal, address_of(part), depth + 1u64, root, data);
+            walk_return_children(walk, root, ordinal, child, address_of(part), depth + 1u64, available);
+        }
+    }
+    if (paths.words != address()) { HeapFree(GetProcessHeap(), 0, paths.words); }
+}
+
+extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, address context,
+        ResourceOutputHost host) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.select) requires nonzero(host.element)
+    requires nonzero(host.nonempty) requires nonzero(host.emit) {
+    ResourceOutputWalk walk = ResourceOutputWalk(context, host, borrow);
+    if (source.ty == address()) {
+        host.emit(context, 0u64, address(), 0u64, source.model, source.model);
+        walk_return_children(walk, source.model, 0u64, source.model, address(), 0u64, true);
+        return;
+    }
+
+    ReturnPaths paths = return_paths(source.ty, host.types);
+    usize cursor = 0u64;
+    usize roots = 0u64;
+    // Emit every root before its descendants. Reuse each consumed path row's space for its slot.
+    while (cursor < paths.count) {
+        usize count = unsafe_position<usize>(return_path_word(paths.words, cursor));
+        address fields = return_path_word(paths.words, cursor + 1u64);
+        cursor += count + 1u64;
+        address data = host.select(source.model, fields, count);
+        unsafe_position<address>(return_path_word(paths.words, roots)) = data;
+        host.emit(context, roots, address(), 0u64, data, data);
+        roots += 1u64;
+    }
+    usize ordinal = 0u64;
+    while (ordinal < roots) {
+        address data = unsafe_position<address>(return_path_word(paths.words, ordinal));
+        if (data != address()) {
+            walk_return_children(walk, data, ordinal, data, address(), 0u64, true);
+        }
+        ordinal += 1u64;
+    }
+    if (paths.words != address()) { HeapFree(GetProcessHeap(), 0, paths.words); }
 }
 
 extern "C" ResidencyPrefix find_residency_prefix(address context,u64 fields,cfn<address,address,u64> lookup) on cpu

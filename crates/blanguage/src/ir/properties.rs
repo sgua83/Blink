@@ -18,10 +18,14 @@ struct Node {
     variants: usize, fields: usize, count: u32, alignment: u32,
 }
 #[repr(C)]
-struct Host {
+pub(crate) struct Host {
     inspect: unsafe extern "C" fn(*const c_void) -> Node,
     child: unsafe extern "C" fn(*const c_void, Child, usize) -> *const c_void,
 }
+
+#[cfg(feature = "compiler")]
+pub(crate) const DATASET_PATH_TYPES: Host = Host { inspect, child };
+
 #[repr(C)]
 struct NumericNode {
     name:*const u8,length:usize,function:u32,enumeration:u32,variants:usize,
@@ -221,23 +225,23 @@ unsafe extern "C" {
 
 #[cfg(feature = "compiler")]
 pub(crate) fn dataset_count(value: &Ty) -> usize {
-    unsafe { source_dataset_count(address(value), Host { inspect, child }) }
+    unsafe { source_dataset_count(address(value), DATASET_PATH_TYPES) }
 }
 
 #[cfg(feature = "compiler")]
-unsafe fn own_dataset_path(indices: *const usize, count: usize) -> Vec<usize> {
-    if count == 0 { return Vec::new(); }
-    unsafe { std::slice::from_raw_parts(indices, count) }.to_vec()
+pub(crate) unsafe fn dataset_indices<'a>(indices: *const usize, count: usize) -> &'a [usize] {
+    if count == 0 { return &[]; }
+    unsafe { std::slice::from_raw_parts(indices, count) }
 }
 
 #[cfg(feature = "compiler")]
 pub(crate) fn dataset_path(value: &Ty, ordinal: usize) -> Option<Vec<usize>> {
     unsafe extern "C" fn emit(context: *mut c_void, indices: *const usize, count: usize) {
-        *unsafe { &mut *context.cast::<Option<Vec<usize>>>() } = Some(unsafe { own_dataset_path(indices, count) });
+        *unsafe { &mut *context.cast::<Option<Vec<usize>>>() } = Some(unsafe { dataset_indices(indices, count) }.to_vec());
     }
     let mut path = None;
     unsafe {
-        source_dataset_path(address(value), ordinal, Host { inspect, child }, ptr::from_mut(&mut path).cast(), emit);
+        source_dataset_path(address(value), ordinal, DATASET_PATH_TYPES, ptr::from_mut(&mut path).cast(), emit);
     }
     path
 }
@@ -245,11 +249,11 @@ pub(crate) fn dataset_path(value: &Ty, ordinal: usize) -> Option<Vec<usize>> {
 #[cfg(feature = "compiler")]
 pub(crate) fn dataset_paths(value: &Ty) -> Vec<Vec<usize>> {
     unsafe extern "C" fn emit(context: *mut c_void, indices: *const usize, count: usize) {
-        unsafe { &mut *context.cast::<Vec<Vec<usize>>>() }.push(unsafe { own_dataset_path(indices, count) });
+        unsafe { &mut *context.cast::<Vec<Vec<usize>>>() }.push(unsafe { dataset_indices(indices, count) }.to_vec());
     }
     let mut rows = Vec::new();
     unsafe {
-        source_dataset_paths(address(value), Host { inspect, child }, ptr::from_mut(&mut rows).cast(), emit);
+        source_dataset_paths(address(value), DATASET_PATH_TYPES, ptr::from_mut(&mut rows).cast(), emit);
     }
     rows
 }
