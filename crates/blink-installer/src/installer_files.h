@@ -7,3 +7,6 @@ extern "C" PackResult pack_directory(UnitSpan root,address output,u64 output_uni
 
 // A successful text conversion owns its UTF-8 allocation.
 extern "C" PayloadBytes package_path_text(UnitSpan name) on cpu;
+
+// The returned NUL-terminated path belongs to the caller.
+extern "C" UnitSpan package_module_name() on cpu;

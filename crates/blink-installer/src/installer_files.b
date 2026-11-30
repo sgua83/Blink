@@ -36,7 +36,7 @@ UnitSpan join_units(UnitSpan base,UnitSpan tail) on cpu {
     return UnitSpan(path,total);
 }
 
-UnitSpan package_module_name() on cpu {
+extern "C" UnitSpan package_module_name() on cpu {
     address path=HeapAlloc(GetProcessHeap(),0,65536u64);
     if (path==address()) { return UnitSpan(address(),0u64); }
     u32 size=GetModuleFileNameW(handle(),path,32768);
