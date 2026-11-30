@@ -32,33 +32,31 @@ struct Envelope {
 };
 struct Words { address data; u64 count; };
 
-// Fixed-word capacity excludes the interface IDs. The slices are borrowed in
-// the declared interface order. A zero ID is an absent optional variable.
-extern "C" u64 envelope_capacity() on cpu;
-extern "C" u64 encode(Envelope input, address interfaces, u64 count, address words) on cpu;
+// The declaration stream and its backing allocation belong to this shader.
+struct ShaderDefinitions { address data; usize capacity; usize used; };
+extern "C" void release_shader_definitions(inout ShaderDefinitions definitions) on cpu;
+// Interfaces points at the actual Words slices in entry-operand order.
+struct ModuleParts { Words interfaces; Words decorations; Words body; };
+extern "C" u64 shader_module_capacity(Envelope input,ModuleParts parts,read ShaderDefinitions definitions) on cpu;
+extern "C" u64 assemble_shader(Envelope input,ModuleParts parts,read ShaderDefinitions definitions,address output) on cpu;
 
-// The compiler supplies an existing concrete scalar and already allocated IDs.
-// Storage has room for 8 type/pointer words or 5 constant words respectively.
-// The caller supplies space for the void type and scalar declarations,
-// and the original scalar-code indexed type and pointer slots.
-struct ScalarDeclarations { u64 words; u32 void_id; u32 next; };
+struct ScalarDeclarations { u32 void_id; u32 next; };
 extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8, u32 integer16,
-    address definitions, address types, address pointers) on cpu;
+    inout ShaderDefinitions definitions, address types, address pointers) on cpu;
 
 struct ShaderConstant { BuiltinScalar scalar; u32 type_id; u32 next; u64 bits; };
-struct ConstantWords { u64 words; u32 id; u32 next; };
+struct ConstantIds { u32 id; u32 next; };
 // Each shader owns its constant table from first use through final module assembly.
 struct ShaderConstantPool { address rows; usize slots; usize used; };
 struct ShaderConstants { address pool; };
 extern "C" void drop_shader_constants(inout ShaderConstantPool pool) on cpu;
 extern "C" bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu;
-extern "C" ConstantWords shader_constant(ShaderConstant input, ShaderConstants constants,
-    address definitions, cfn<address,address> reserve) on cpu requires nonzero(reserve);
+extern "C" ConstantIds shader_constant(ShaderConstant input, ShaderConstants constants,
+    inout ShaderDefinitions definitions) on cpu;
 
 enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; };
 
-// The existing shader supplies result IDs and type operands. Output has room for 9 words.
-extern "C" u64 type_declaration(TypeShape shape, u32 id, u32 first, u32 second, address words) on cpu;
+extern "C" void shader_type(TypeShape shape,u32 id,u32 first,u32 second,inout ShaderDefinitions definitions) on cpu;
 // A zero length ID selects the runtime array for the page table.
 struct ShaderResourceInput {
     usize buffers;
@@ -79,7 +77,6 @@ struct ShaderResourceInput {
     u32 grid;
 };
 struct ResourceStreams {
-    address definitions;
     address decorations;
     address pages;
     address textures;
@@ -93,7 +90,6 @@ struct ShaderResourceHost {
 };
 struct SampledType { u32 sampled; u32 pointer; };
 struct ShaderResourceIds {
-    u64 definitions;
     u64 decorations;
     u32 next;
     u32 vec3;
@@ -116,7 +112,7 @@ struct ShaderResourceIds {
 };
 // Borrow the original texture list and constant pool. Initialize every interface slot
 // and write declarations into the emitter's definition and decoration buffers.
-extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams) on cpu
+extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams, inout ShaderDefinitions definitions) on cpu
     requires nonzero(host.texture);
 
 enum StorageClass:u32 {
@@ -133,18 +129,18 @@ struct FunctionStorageInput {
     address pointers;
     usize rays; u32 next; u32 ray_pointer; u32 word_type; u32 byte_type; u32 short_type;
 };
-struct FunctionStorageWords { u64 definitions; u64 body; usize arrays; u32 next; u32 ray_base; };
-struct FunctionStorageStreams { address definitions; address body; address arrays; };
+struct FunctionStorageWords { u64 body; usize arrays; u32 next; u32 ray_base; };
+struct FunctionStorageStreams { address body; address arrays; };
 struct FunctionStorageHost {
     address context;
     Host ir;
-    cfn<FunctionStorageStreams,address,u64,u64,usize> reserve;
+    cfn<FunctionStorageStreams,address,u64,usize> reserve;
     cfn<Node,address,usize> ensures memory(read) local_type;
     cfn<FunctionLocal,address> next_local;
 };
 // The original locals buffer is zeroed before function storage is assigned.
 extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
-    ShaderConstants constants) on cpu
+    ShaderConstants constants, inout ShaderDefinitions definitions) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.reserve) requires nonzero(host.local_type)
     requires nonzero(host.next_local);
 // Output has room for four definition words and eleven decoration words.
@@ -941,7 +937,7 @@ extern "C" DispatchArgumentResult emit_dispatch_arguments(DispatchArgumentInput 
     requires nonzero(host.scalars.ids) requires nonzero(host.scalars.reserve)
     requires nonzero(host.finish_body);
 extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
-    address definitions, address decorations) on cpu;
+    inout ShaderDefinitions definitions, address decorations) on cpu;
 extern "C" PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 field, u32 first, address body) on cpu;
 extern "C" PrefixIndexWords encode_linear_index(DispatchPush push, u32 wide_type, u32 bool_type,
     u32 local, u32 one, u32 first, address body) on cpu;
@@ -1089,7 +1085,6 @@ struct WorkgroupDeclaration {
 };
 struct SharedArray { u32 variable; u32 pointer; };
 struct WorkgroupVariables {
-    u64 definitions;
     u64 decorations;
     u64 shared_bytes;
     u32 next;
@@ -1106,7 +1101,7 @@ struct WorkgroupVariables {
     SharedArray tile_wide;
 };
 // Initialize the result and append words when the tile arrays fit SPIR-V lengths.
-extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, address definitions,
+extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, inout ShaderDefinitions definitions,
     address decorations, address output) on cpu;
 
 // The pass class is Main, Add, Root, Arguments, or the remaining identity-bearing pass.

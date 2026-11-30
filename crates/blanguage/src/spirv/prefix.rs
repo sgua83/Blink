@@ -94,14 +94,11 @@ impl Emitter<'_> {
     pub(super) fn continuation_byte(&mut self) -> u32 {
         let id = self.id();
         let legacy = (PREFIX_LEVELS * DISPATCH_RECORD_BYTES) as u32;
-        let defs = self.defs.len();
         let decorations = self.decorations.len();
-        self.defs.reserve(5);
         self.decorations.reserve(4);
         unsafe {
             declare_dispatch_continuation(self.u64_type, id, DISPATCH_CONTINUATION_SPEC_ID,
-                legacy, self.defs.as_mut_ptr().add(defs), self.decorations.as_mut_ptr().add(decorations));
-            self.defs.set_len(defs + 5);
+                legacy, &mut self.defs, self.decorations.as_mut_ptr().add(decorations));
             self.decorations.set_len(decorations + 4);
         }
         id

@@ -32,7 +32,7 @@ const array<array<u32,EXTENSION_WIDTH>,EXTENSIONS> EXTENSION_WORDS =
     array<u32,EXTENSION_WIDTH>(0x0009000a, 0x5f565053, 0x5f52484b, 0x73796870, 0x6c616369, 0x6f74735f, 0x65676172, 0x6675625f, 0x00726566, 0)
 );
 
-extern "C" u64 envelope_capacity() on cpu {
+u64 envelope_capacity() on cpu {
     // Header, capabilities, extension rows, import, memory model, entry and modes.
     return u64(5 + 2 * CAPABILITIES + EXTENSIONS * EXTENSION_WIDTH + 6 + 3 + 5 + 6 + 3 + 16);
 }
@@ -125,7 +125,7 @@ void float_modes(address output, u64 at, u32 entry, u32 width) on cpu {
     put(output, at + 7u64, width);
 }
 
-extern "C" u64 encode(Envelope input, address interfaces, u64 count, address words) on cpu {
+u64 encode(Envelope input, address interfaces, u64 count, address words) on cpu {
     put(words, 0u64, 0x07230203);
     put(words, 1u64, 0x00010400);
     put(words, 2u64, 0);
@@ -234,7 +234,7 @@ u64 words_three(address words, u64 at, u32 opcode, u32 id, u32 first, u32 second
     return at + 4u64;
 }
 
-extern "C" u64 type_declaration(TypeShape shape, u32 id, u32 first, u32 second, address words) on cpu {
+u64 type_declaration(TypeShape shape, u32 id, u32 first, u32 second, address words) on cpu {
     if (shape == TypeShape::Void) { return words_one(words, 0u64, 19, id); }
     if (shape == TypeShape::Vector) { return words_three(words, 0u64, 23, id, first, second); }
     if (shape == TypeShape::Matrix) { return words_three(words, 0u64, 24, id, first, second); }
@@ -344,13 +344,13 @@ ConstantEntry constant_entry(ShaderConstant input, ShaderConstants constants) on
     return ConstantEntry(type, bits, id);
 }
 
-extern "C" ConstantWords shader_constant(ShaderConstant input, ShaderConstants constants,
-    address definitions, cfn<address,address> reserve) on cpu requires nonzero(reserve) {
+extern "C" ConstantIds shader_constant(ShaderConstant input, ShaderConstants constants,
+    inout ShaderDefinitions definitions) on cpu {
     ConstantEntry entry = constant_entry(input, constants);
-    if (entry.id != input.next) { return ConstantWords(0u64, entry.id, input.next); }
-    address output = reserve(definitions);
-    u64 words = constant_declaration(entry.type, input.type_id, entry.id, entry.bits, output);
-    return ConstantWords(words, entry.id, input.next + 1);
+    if (entry.id != input.next) { return ConstantIds(entry.id, input.next); }
+    address output = definition_tail(definitions, 5u64);
+    definitions.used += constant_declaration(entry.type, input.type_id, entry.id, entry.bits, output);
+    return ConstantIds(entry.id, input.next + 1);
 }
 
 u32 define_word(inout ResourceCursor out, ShaderConstants constants, u32 word_type, u32 bits) on cpu
@@ -375,8 +375,10 @@ void define_scalar(inout ResourceCursor out, BuiltinScalar scalar, address types
 }
 
 extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8, u32 integer16,
-    address definitions, address types, address pointers) on cpu {
-    ResourceCursor out = ResourceCursor(definitions, address(), 0u64, 0u64, next);
+    inout ShaderDefinitions definitions, address types, address pointers) on cpu {
+    u64 capacity = 2u64 + 8u64 * (u64(u32(BuiltinScalar::I16)) + 1u64);
+    address output = definition_tail(definitions, capacity);
+    ResourceCursor out = ResourceCursor(output, address(), 0u64, 0u64, next);
     u32 void_id = define_type(out, TypeShape::Void, 0, 0);
     define_scalar(out, BuiltinScalar::F32, types, pointers);
     define_scalar(out, BuiltinScalar::U32, types, pointers);
@@ -393,7 +395,8 @@ extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8
         define_scalar(out, BuiltinScalar::U16, types, pointers);
         define_scalar(out, BuiltinScalar::I16, types, pointers);
     }
-    return ScalarDeclarations(out.words, void_id, out.next);
+    definitions.used += out.words;
+    return ScalarDeclarations(void_id, out.next);
 }
 
 u32 define_resource_block(inout ResourceCursor out, u32 element, u32 length) on cpu {
@@ -421,9 +424,11 @@ SampledType texture_type(inout ResourceCursor out, u32 float_type, u32 dimension
     return SampledType(sampled, pointer);
 }
 
-extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams) on cpu
+extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams, inout ShaderDefinitions definitions) on cpu
     requires nonzero(host.texture) {
-    ResourceCursor out = ResourceCursor(streams.definitions, streams.decorations, 0u64, 0u64, input.next);
+    u64 capacity = 96u64 + 32u64 * input.textures + 4u64 * (input.accelerations + input.slots);
+    address output = definition_tail(definitions, capacity);
+    ResourceCursor out = ResourceCursor(output, streams.decorations, 0u64, 0u64, input.next);
     u32 vec3 = define_type(out, TypeShape::Vector, input.float_type, 3);
     u32 vec2 = define_type(out, TypeShape::Vector, input.float_type, 2);
     u32 vec4 = 0;
@@ -501,7 +506,8 @@ extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderR
     variable_declaration(StorageClass::PushConstant, push_block, push, word_at(out.definitions, out.words));
     out.words += 4u64;
     u32 push_pointer = define_pointer(out, StorageClass::PushConstant, input.word_type);
-    return ShaderResourceIds(out.words, out.annotations, out.next, vec3, vec2, vec4, acceleration,
+    definitions.used += out.words;
+    return ShaderResourceIds(out.annotations, out.next, vec3, vec2, vec4, acceleration,
         ray_pointer, index_type, global, num_groups, words32, words64, bytes, shorts,
         table_pointer, push, push_pointer, sampled2, sampled3);
 }
@@ -533,16 +539,16 @@ address private_array_at(address arrays, usize index) on cpu {
 }
 
 extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
-    ShaderConstants constants) on cpu
+    ShaderConstants constants, inout ShaderDefinitions definitions) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.reserve) requires nonzero(host.local_type)
     requires nonzero(host.next_local) {
     address locals = input.locals.data;
     FunctionArrayMarks marks = FunctionArrayMarks(locals, 0u64);
     // Each complete declaration marks its final local slot. Duplicate uses share that slot.
     private_spans(input.code, host.ir, address_of(marks), c_function(mark_function_array));
-    FunctionStorageStreams streams = host.reserve(host.context, 12u64 * marks.count,
-        4u64 * (input.rays + input.locals.count), marks.count);
-    ResourceCursor out = ResourceCursor(streams.definitions, address(), 0u64, 0u64, input.next);
+    FunctionStorageStreams streams = host.reserve(host.context, 4u64 * (input.rays + input.locals.count), marks.count);
+    address output = definition_tail(definitions, 12u64 * marks.count);
+    ResourceCursor out = ResourceCursor(output, address(), 0u64, 0u64, input.next);
     u64 words = 0u64;
     usize ray = 0u64;
     while (ray < input.rays) {
@@ -600,7 +606,8 @@ extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, Fun
         group = host.next_local(host.context);
     }
 
-    return FunctionStorageWords(out.words, words, count, out.next, input.next);
+    definitions.used += out.words;
+    return FunctionStorageWords(words, count, out.next, input.next);
 }
 
 extern "C" u64 flag_decoration(address decorations, u64 at, FlagDecoration decoration, u32 id) on cpu {
@@ -1501,6 +1508,53 @@ void reserve_emit_storage(inout EmitStorage storage, usize needed, usize stride)
 
 void release_emit_storage(EmitStorage storage) on cpu {
     if (storage.capacity != 0u64) { HeapFree(GetProcessHeap(), 0, storage.data); }
+}
+
+address definition_tail(inout ShaderDefinitions definitions,usize count) on cpu {
+    EmitStorage storage = EmitStorage(definitions.data, definitions.capacity);
+    reserve_emit_storage(storage, definitions.used + count, 4u64);
+    definitions.data = storage.data;
+    definitions.capacity = storage.capacity;
+    return word_at(storage.data, definitions.used);
+}
+
+extern "C" void release_shader_definitions(inout ShaderDefinitions definitions) on cpu {
+    release_emit_storage(EmitStorage(definitions.data, definitions.capacity));
+    definitions = ShaderDefinitions(address(), 0u64, 0u64);
+}
+
+extern "C" void shader_type(TypeShape shape,u32 id,u32 first,u32 second,inout ShaderDefinitions definitions) on cpu {
+    address output = definition_tail(definitions, 9u64);
+    definitions.used += type_declaration(shape, id, first, second, output);
+}
+
+extern "C" u64 shader_module_capacity(Envelope input,ModuleParts parts,read ShaderDefinitions definitions) on cpu {
+    u64 interfaces = 0u64;
+    u64 index = 0u64;
+    while (index < parts.interfaces.count) {
+        address row = unsafe_address(address_bits(parts.interfaces.data) + index * size_of<Words>());
+        interfaces += unsafe_position<Words>(row).count;
+        index += 1u64;
+    }
+    u64 entry_words = interfaces;
+    if (input.prepare != 0) { entry_words += 5u64 + interfaces; }
+    return envelope_capacity() + entry_words + parts.decorations.count + definitions.used + parts.body.count;
+}
+
+extern "C" void RtlMoveMemory(address output,address input,usize bytes) on cpu from "KERNEL32.dll";
+
+u64 append_module_words(address output,u64 offset,Words input) on cpu {
+    if (input.count != 0u64) {
+        RtlMoveMemory(word_at(output, offset), input.data, input.count * 4u64);
+    }
+    return offset + input.count;
+}
+
+extern "C" u64 assemble_shader(Envelope input,ModuleParts parts,read ShaderDefinitions definitions,address output) on cpu {
+    u64 at = encode(input, parts.interfaces.data, parts.interfaces.count, output);
+    at = append_module_words(output, at, parts.decorations);
+    at = append_module_words(output, at, Words(definitions.data, definitions.used));
+    return append_module_words(output, at, parts.body);
 }
 
 struct ConstantSlot { u64 bits; BuiltinScalar scalar; u32 id; };
@@ -3199,9 +3253,10 @@ u32 dispatch_push_word(inout StageCursor out, DispatchPush push, u32 word) on cp
 }
 
 extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
-    address definitions, address decorations) on cpu {
+    inout ShaderDefinitions definitions, address decorations) on cpu {
     words_three(decorations, 0u64, 71, result, 1, spec_id);
-    words_four(definitions, 0u64, 50, type_id, result, bytes, 0);
+    address output = definition_tail(definitions, 5u64);
+    definitions.used += words_four(output, 0u64, 50, type_id, result, bytes, 0);
 }
 
 extern "C" PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 field, u32 first, address body) on cpu {
@@ -6614,14 +6669,15 @@ SharedArray define_shared(inout ResourceCursor out, ShaderConstants constants, u
     return SharedArray(variable, pointer);
 }
 
-extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, address definitions,
+extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, inout ShaderDefinitions definitions,
     address decorations, address output) on cpu {
     u64 tile_words = input.narrow_cells * u64(input.width);
     u64 narrow_words = tile_words + input.scratch_words;
     u64 wide_words = input.wide_cells * u64(input.width);
     if (narrow_words > 4294967295u64 || wide_words > 4294967295u64) { return 0; }
 
-    ResourceCursor out = ResourceCursor(definitions, decorations, 0u64, 0u64, input.next);
+    address tail = definition_tail(definitions, 108u64);
+    ResourceCursor out = ResourceCursor(tail, decorations, 0u64, 0u64, input.next);
     u32 local = input.layout.local_index != 0 ? define_scalar_input(out, input.word_type, 29) : 0;
     u32 rank_id = 0;
     u32 rank_lane = 0;
@@ -6649,7 +6705,8 @@ extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstant
     if (wide_words != 0u64) {
         tile_wide = define_shared(out, constants, input.word_type, input.wide_type, u32(wide_words));
     }
-    unsafe_position<WorkgroupVariables>(output) = WorkgroupVariables(out.words, out.annotations, bytes, out.next,
+    definitions.used += out.words;
+    unsafe_position<WorkgroupVariables>(output) = WorkgroupVariables(out.annotations, bytes, out.next,
         local, rank_id, rank_lane, ballot, lane, size, id, u32(tile_words), reduction, tile, tile_wide);
     return 1;
 }
