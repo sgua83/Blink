@@ -8,7 +8,22 @@ struct ProofDomainOperand {
     usize range_count;
 };
 
-extern "C" u32 join_proof_domain_sets(address output,ProofDomainOperand left,ProofDomainOperand right) on cpu;
+struct NumericProofOutput {
+    address origins;
+    address domains;
+    address ranges;
+    address nonzero;
+};
+struct NumericProofInput {
+    address origins;
+    address domains;
+    usize domain_count;
+    address ranges;
+    usize range_count;
+    address nonzero;
+    usize nonzero_count;
+};
+extern "C" void join_numeric_proof(NumericProofOutput output,NumericProofInput input,usize width) on cpu;
 
 struct LoopProofRetention { u32 lower; u32 upper; u32 nonzero; };
 

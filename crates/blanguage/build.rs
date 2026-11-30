@@ -158,7 +158,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 "capture_inputs" => &["declarations"],
                 "output_bindings" => &["builtin_type", "scalar_ranges", "fact_key", "proof_facts", "proof_origins", "scalar_fold"],
                 "proof_origins" => &["fact_key", "proof_facts"],
-                "proof_domain_join" => &["proof_facts", "fact_key", "scalar_fold"],
+                "proof_domain_join" => &["proof_facts", "fact_key", "scalar_fold", "proof_origins"],
                 "application_snapshot" => &["ir_dataflow", "source_writes"],
                 "call_aliases" => &["fact_key"],
                 "call_arguments" => &["proof_facts", "output_bindings", "clause_storage"],

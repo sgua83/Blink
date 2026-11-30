@@ -166,6 +166,7 @@ struct RangeSetOutput {
 // A count of zero or one uses an inline BitRange. A larger count owns the
 // heap view at the same payload offset. The compiler borrows the records.
 struct ProofRangeStorage { u64 count; BitRange payload; };
+extern "C" address proof_range_records(address storage) on cpu;
 extern "C" BitRange proof_range_record(address records, u64 index) on cpu;
 extern "C" BitRange proof_range_side(address sides, u32 side, u64 index) on cpu;
 extern "C" BitRange proof_range_get(address storage, u64 index) on cpu;

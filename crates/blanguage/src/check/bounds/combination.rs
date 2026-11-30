@@ -225,22 +225,6 @@ impl<'a> ProofDomainOperand<'a> {
     }
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.proof_domain_join::join_proof_domain_sets"]
-    fn join_proof_domain_sets(output: &mut Domains, left: ProofDomainOperand<'_>, right: ProofDomainOperand<'_>) -> u32;
-}
-
-fn join_domains(left: &Proof, right: &Proof, component: usize) -> (Domains, u32) {
-    let a = left.domains(component);
-    let b = right.domains(component);
-    let mut result = Domains::new();
-    let nonzero = unsafe {
-        join_proof_domain_sets(&mut result, ProofDomainOperand::new(left, &a, component),
-                              ProofDomainOperand::new(right, &b, component))
-    };
-    (result, nonzero)
-}
-
 #[repr(C)]
 struct LoopProofRetention {
     lower: u32,
@@ -286,58 +270,49 @@ pub(super) fn retain_loop_bounds(proof: &mut Proof, entry: &Proof, component: us
 }
 
 #[repr(C)]
-struct NumericJoinFacts {
-    left_nonzero: u32,
-    right_nonzero: u32,
-    bits_nonzero: u32,
+struct NumericProofOutput<'a> {
+    origins: &'a mut super::OriginRows,
+    domains: *mut Domains,
+    ranges: *mut ScalarRanges,
+    nonzero: *mut bool,
 }
 
 #[repr(C)]
-struct NumericJoinHost {
-    domains: unsafe extern "C" fn(Slot, usize) -> NumericJoinFacts,
-    store: unsafe extern "C" fn(Slot, usize, u32),
-}
-
-struct NumericJoin<'a> {
-    left: &'a mut Proof,
-    right: &'a Proof,
+struct NumericProofInput<'a> {
+    origins: &'a super::OriginRows,
+    domains: *const Domains,
+    domain_count: usize,
+    ranges: *const ScalarRanges,
+    range_count: usize,
+    nonzero: *const bool,
+    nonzero_count: usize,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::join_proof_numeric"]
-    fn b_join_proof_numeric(context: Slot, width: usize, host: NumericJoinHost);
-}
-
-unsafe extern "C" fn joined_domains(context: Slot, component: usize) -> NumericJoinFacts {
-    let state = unsafe { &mut *context.cast::<NumericJoin<'_>>() };
-    let (domains, bits) = join_domains(state.left, state.right, component);
-    state.left.domains[component] = domains;
-    NumericJoinFacts {
-        left_nonzero: u32::from(state.left.nonzero[component]),
-        right_nonzero: u32::from(state.right.nonzero.get(component) == Some(&true)),
-        bits_nonzero: bits,
-    }
-}
-
-unsafe extern "C" fn store_joined_numeric(context: Slot, component: usize, nonzero: u32) {
-    let state = unsafe { &mut *context.cast::<NumericJoin<'_>>() };
-    state.left.origins[component].retain_shared(state.right.origins.get(component));
-    state.left.ranges[component] = state.left.ranges[component].union(&state.right.range_set(component));
-    state.left.nonzero[component] = nonzero != 0;
+    #[link_name = "bootstrap.proof_domain_join::join_numeric_proof"]
+    fn join_numeric_proof(output: NumericProofOutput<'_>, input: NumericProofInput<'_>, width: usize);
 }
 
 pub(super) fn join_numeric(left: &mut Proof, right: &Proof, width: usize) {
     left.origins.resize(width);
     left.domains.resize_with(width, Domains::new);
-    left.ranges.resize_with(width, super::ScalarRanges::default);
+    left.ranges.resize_with(width, ScalarRanges::default);
     left.nonzero.resize(width, false);
 
-    let mut state = NumericJoin { left, right };
-    unsafe {
-        b_join_proof_numeric(
-            ptr::from_mut(&mut state).cast(),
-            width,
-            NumericJoinHost { domains: joined_domains, store: store_joined_numeric },
-        )
-    }
+    let output = NumericProofOutput {
+        origins: &mut left.origins,
+        domains: left.domains.as_mut_ptr(),
+        ranges: left.ranges.as_mut_ptr(),
+        nonzero: left.nonzero.as_mut_ptr(),
+    };
+    let input = NumericProofInput {
+        origins: &right.origins,
+        domains: right.domains.as_ptr(),
+        domain_count: right.domains.len(),
+        ranges: right.ranges.as_ptr(),
+        range_count: right.ranges.len(),
+        nonzero: right.nonzero.as_ptr(),
+        nonzero_count: right.nonzero.len(),
+    };
+    unsafe { join_numeric_proof(output, input, width); }
 }

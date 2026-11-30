@@ -19,7 +19,7 @@ address proof_range_payload(address storage) on cpu {
     return proof_range_address(storage, size_of<u64>());
 }
 
-address proof_range_records(address storage) on cpu {
+extern "C" address proof_range_records(address storage) on cpu {
     address payload = proof_range_payload(storage);
     if (unsafe_position<u64>(storage) <= 1u64) { return payload; }
     return unsafe_position<ProofRangeHeap>(payload).records;

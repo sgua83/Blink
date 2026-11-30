@@ -471,6 +471,7 @@ pub(super) fn numeric_intervals(scalar: Scalar, intervals: impl IntoIterator<Ite
 }
 
 #[derive(Clone)]
+#[repr(transparent)]
 pub(super) struct ScalarRanges(range_sets::RangeStorage);
 impl Default for ScalarRanges {
     fn default()->Self {range_sets::full()}
@@ -484,7 +485,6 @@ impl ScalarRanges {
     fn interval(lower:Bits,upper:Bits)->Self {range_sets::interval(lower,upper)}
     fn hull(&self)->(Bits,Bits) {range_sets::hull(&self.0)}
     fn contains(&self,value:Bits)->bool {range_sets::contains(&self.0,value)}
-    fn union(&self,other:&Self)->Self {range_sets::union(&self.0,&other.0)}
     fn intersection(&self, other: &Self) -> Self { range_sets::intersection(&self.0, &other.0) }
     fn restrict(&self,lower:Bits,upper:Bits)->Self {range_sets::restrict(&self.0,lower,upper)}
     fn without(&self,value:Bits)->Self {range_sets::without(&self.0,value)}

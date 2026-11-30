@@ -621,14 +621,6 @@ struct ConditionJoinHost {
 extern "C" void join_proof_conditions(address context,usize width,u32 selected,ConditionJoinHost host) on cpu
  requires nonzero(host.present) requires nonzero(host.empty) requires nonzero(host.common) requires nonzero(host.selected);
 
-struct NumericJoinFacts { u32 left_nonzero; u32 right_nonzero; u32 bits_nonzero; };
-struct NumericJoinHost {
- cfn<NumericJoinFacts,address,usize> domains;
- cfn<void,address,usize,u32> store;
-};
-extern "C" void join_proof_numeric(address context,usize width,NumericJoinHost host) on cpu
- requires nonzero(host.domains) requires nonzero(host.store);
-
 struct ProofCallWidths { usize origins; usize domains; };
 struct ProofCallDomain { address original; u32 kind; };
 struct ProofCallHost {

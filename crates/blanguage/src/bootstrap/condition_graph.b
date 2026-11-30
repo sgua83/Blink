@@ -3042,18 +3042,6 @@ extern "C" void join_proof_conditions(address context,usize width,u32 selected,C
  }
 }
 
-extern "C" void join_proof_numeric(address context,usize width,NumericJoinHost host) on cpu
- requires nonzero(host.domains) requires nonzero(host.store) {
- usize component=0u64;
- while(component<width){
-  NumericJoinFacts facts=host.domains(context,component);
-  u32 nonzero=facts.bits_nonzero;
-  if(facts.left_nonzero!=0&&facts.right_nonzero!=0){nonzero=1;}
-  host.store(context,component,nonzero);
-  component+=1u64;
- }
-}
-
 extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
  requires nonzero(host.range) requires nonzero(host.sum) {

@@ -1,5 +1,6 @@
 module bootstrap.proof_domain_join;
 import bootstrap.proof_facts;
+import bootstrap.proof_origins;
 import bootstrap.fact_key;
 import bootstrap.scalar_fold;
 import codec.scalar_ranges;
@@ -101,7 +102,7 @@ BitPattern proof_join_bits(ProofDomainOperand operand,FactScalarView scalar) on 
         c_function(proof_range_record),address_of(domains),c_function(next_join_known_domain));
 }
 
-extern "C" u32 join_proof_domain_sets(address output,ProofDomainOperand left,ProofDomainOperand right) on cpu {
+u32 join_proof_domain_sets(address output,ProofDomainOperand left,ProofDomainOperand right) on cpu {
     FactCursor a=domain_tree_cursor(left.domains);
     FactCursor b=domain_tree_cursor(right.domains);
     while(true){
@@ -126,6 +127,59 @@ extern "C" u32 join_proof_domain_sets(address output,ProofDomainOperand left,Pro
     write_known_bits_cast(raw,unsafe_position<u8>(scalar),common.mask,common.value);
     domain_tree_insert(output,raw);
     return u32(common.value!=0u64);
+}
+
+address numeric_row(address rows,usize component,usize stride) on cpu {
+    return unsafe_address(address_bits(rows)+component*stride);
+}
+
+ProofDomainOperand numeric_operand(address domains,address row,address ranges) on cpu {
+    OrderedTree origins=unsafe_position<OrderedTree>(row);
+    return ProofDomainOperand(domains,origins.records,origins.count,
+        proof_range_records(ranges),unsafe_position<ProofRangeStorage>(ranges).count);
+}
+
+extern "C" void join_numeric_proof(NumericProofOutput output,NumericProofInput input,usize width) on cpu {
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    ProofRangeStorage full=ProofRangeStorage(1u64,BitRange(0u64,18446744073709551615u64));
+    let empty_row=unsafe_address(address_bits(address_of(empty)));
+    let full_row=unsafe_address(address_bits(address_of(full)));
+    usize origins=unsafe_position<OrderedTree>(input.origins).count;
+    usize component=0u64;
+    while(component<width){
+        address left_origin=origin_row(output.origins,component);
+        address right_origin=component<origins ? origin_row(input.origins,component) : empty_row;
+        address left_domain=numeric_row(output.domains,component,size_of<OrderedTree>());
+        address right_domain=component<input.domain_count
+            ? numeric_row(input.domains,component,size_of<OrderedTree>()) : empty_row;
+        address left_range=numeric_row(output.ranges,component,size_of<ProofRangeStorage>());
+        address right_range=component<input.range_count
+            ? numeric_row(input.ranges,component,size_of<ProofRangeStorage>()) : full_row;
+        address left_nonzero=numeric_row(output.nonzero,component,1u64);
+        ProofDomainOperand left=numeric_operand(left_domain,left_origin,left_range);
+        ProofDomainOperand right=numeric_operand(right_domain,right_origin,right_range);
+
+        OrderedTree domains=OrderedTree(address(),0u64,0u64,0u64);
+        bool known=join_proof_domain_sets(address_of(domains),left,right)!=0;
+        fact_tree_clear(left_domain);
+        unsafe_position<OrderedTree>(left_domain)=domains;
+
+        if(component<origins){origin_list_keep_common(left_origin,right_origin);}
+        else{origin_list_truncate(left_origin,0u64);}
+
+        array<address,2> sources=array<address,2>(left.ranges,right.ranges);
+        address sides=unsafe_address(address_bits(address_of(sources)));
+        ProofRangeStorage ranges=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+        range_set_union(sides,left.range_count,right.range_count,c_function(proof_range_side),
+            address_of(ranges),c_function(proof_range_push));
+        proof_range_drop(left_range);
+        unsafe_position<ProofRangeStorage>(left_range)=ranges;
+
+        bool right_nonzero=component<input.nonzero_count&&
+            unsafe_position<u8>(numeric_row(input.nonzero,component,1u64))!=0;
+        unsafe_position<u8>(left_nonzero)=u8(known||(unsafe_position<u8>(left_nonzero)!=0&&right_nonzero));
+        component+=1u64;
+    }
 }
 
 bool retain_loop_domains(address output,ProofDomainOperand entry,LoopProofRetention retention) on cpu {
