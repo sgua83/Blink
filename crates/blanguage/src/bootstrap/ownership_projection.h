@@ -1,5 +1,6 @@
 module bootstrap.ownership_projection;
 import bootstrap.ast_storage;
+import bootstrap.numeric_literal;
 struct Source {address nodes;address source;address stored;ExprRef expression;};
 struct Bytes {address data;u64 count;};
 enum PlaceRootKind:u32 { Other=0; Named=1; Address=2; Temporary=3; };
@@ -31,6 +32,17 @@ extern "C" LoopSelection loop_projection(Source source,address context,Host host
     requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
     requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
 extern "C" PlaceRoot place_root(Source source) on cpu;
+enum LoopIndexBinding:u32 { Missing=0; Value=1; Stored=2; };
+enum LoopIndexWrite:u32 { Unchanged()=0; External()=1; Memory(u32)=2; Position(Source)=3; };
+struct LoopIndexLiteral { Text token; Literal literal; };
+enum LoopIndexSelection:u32 { Missing()=0; Constant(u32)=1; Invalid(LoopIndexLiteral)=2; Bound()=3; Operand()=4; };
+struct LoopIndexHost {
+    address context;
+    cfn<LoopIndexBinding,address,Bytes> bind;
+    cfn<LoopIndexWrite,address,u64> write;
+};
+extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, LoopIndexHost host, u64 count) on cpu
+    requires nonzero(host.bind) requires nonzero(host.write);
 extern "C" Part field_layout(address root,address fields,u64 count,Host host) on cpu
     requires nonzero(host.element);
 extern "C" void components(address root,address selected,u32 offset,address output,Host host) on cpu

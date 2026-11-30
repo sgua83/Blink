@@ -1,6 +1,6 @@
 //! 从已声明的 write／inout 参数追踪调用方位置写入，覆盖表达式与各控制流入口。
 use super::*;
-use super::owned_records::{PlaceRoot, place_root, root_name};
+use super::owned_records::{PlaceRoot, ProjectionBytes, ProjectionSource, place_root, projection_source, root_name};
 use crate::syntax::wire::{ExprRef, Optional, SignatureNode, Slice, StmtRef, StorageView, Text, TypeRef};
 use std::ops::ControlFlow;
 mod collection;
@@ -38,6 +38,78 @@ enum Write {
         effect: std::cell::OnceCell<Option<address::MemoryEffect>>,
     },
     Generator(Expr),
+}
+
+#[repr(u32)]
+enum LoopIndexBinding { Missing, Value, Stored }
+
+#[repr(C, u32)]
+enum LoopIndexWrite {
+    Unchanged,
+    External,
+    Memory(u32),
+    Position(ProjectionSource),
+}
+
+#[repr(C)]
+struct LoopIndexLiteral {
+    token: Text,
+    literal: numeric_literal::Literal,
+}
+
+#[repr(C, u32)]
+#[allow(dead_code)] // Constructed by the B source query.
+enum LoopIndexSelection {
+    Missing,
+    Constant(u32),
+    Invalid(LoopIndexLiteral),
+    Bound,
+    Operand,
+}
+
+#[repr(C)]
+struct LoopIndexHost {
+    context: *mut std::ffi::c_void,
+    bind: unsafe extern "C" fn(*mut std::ffi::c_void, ProjectionBytes) -> LoopIndexBinding,
+    write: unsafe extern "C" fn(*const std::ffi::c_void, u64) -> LoopIndexWrite,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_projection::loop_index"]
+    fn b_loop_index(source: ProjectionSource, preserve_value: bool, host: LoopIndexHost, count: u64) -> LoopIndexSelection;
+}
+
+struct LoopIndexQuery<'a, 'w> {
+    builder: &'a Builder<'w>,
+    writes: &'a [Write],
+    binding: Option<&'a Binding>,
+}
+
+impl LoopIndexQuery<'_, '_> {
+    unsafe extern "C" fn bind(context: *mut std::ffi::c_void, name: ProjectionBytes) -> LoopIndexBinding {
+        let query = unsafe { &mut *context.cast::<Self>() };
+        query.binding = query.builder.env.get(unsafe { name.text() });
+        match query.binding {
+            Some(Binding::Value(value)) if value.ty == Ty::scalar(Scalar::U32) => LoopIndexBinding::Value,
+            Some(Binding::Owned(owner)) if *owner.place.ty() == Ty::scalar(Scalar::U32) => LoopIndexBinding::Stored,
+            _ => LoopIndexBinding::Missing,
+        }
+    }
+
+    unsafe extern "C" fn write(context: *const std::ffi::c_void, index: u64) -> LoopIndexWrite {
+        let query = unsafe { &*context.cast::<Self>() };
+        let write = &query.writes[index as usize];
+        match write {
+            Write::External { .. } | Write::Generator(_) => LoopIndexWrite::External,
+            Write::Memory { .. } => {
+                let changed = query.binding.and_then(Binding::stored_place).is_some_and(|owner|
+                    !query.builder.memory_effect_components(write.memory_effect(), &owner, false).is_empty());
+                LoopIndexWrite::Memory(changed.into())
+            }
+            Write::Position { contents: false, place, .. } => LoopIndexWrite::Position(projection_source(place)),
+            _ => LoopIndexWrite::Unchanged,
+        }
+    }
 }
 
 // The existing write consumer borrows its captures through one original call.
@@ -298,42 +370,39 @@ impl Builder<'_> {
         }
     }
     fn constant_index(&self, index: &Expr, writes: &[Write]) -> Result<Option<u32>> {
-        Ok(match index.kind() {
-            ExprKind::StaticU32(value) => Some(value),
-            ExprKind::Number(text) => {
-                let (ty, value) = number(self.scope.source(), index.span(), text)?;
-                (ty == Ty::scalar(Scalar::U32)).then_some(value as u32)
+        Ok(match self.query_loop_index(index, writes, false)? {
+            Some(bounds::Operand::Constant(_, value)) => Some(value as u32),
+            _ => None,
+        })
+    }
+
+    fn query_loop_index(&self, index: &Expr, writes: &[Write], preserve_value: bool) -> Result<Option<bounds::Operand>> {
+        let mut query = LoopIndexQuery { builder: self, writes, binding: None };
+        let host = LoopIndexHost {
+            context: std::ptr::from_mut(&mut query).cast(),
+            bind: LoopIndexQuery::bind,
+            write: LoopIndexQuery::write,
+        };
+        let selected = unsafe { b_loop_index(projection_source(index), preserve_value, host, writes.len() as u64) };
+        let constant = |value| bounds::Operand::Constant(Scalar::U32, value);
+        Ok(match (selected, query.binding) {
+            (LoopIndexSelection::Constant(value), _) => Some(constant(Bits::from(value))),
+            (LoopIndexSelection::Invalid(invalid), _) => {
+                return numeric_literal::finish(self.scope.source(), index.span(),
+                    index.source_view().text(invalid.token), invalid.literal)
+                    .map(|(_, value)| Some(constant(value)));
             }
-            ExprKind::Name(name)
-                if !writes
-                    .iter()
-                    .any(|write| match write {
-                        Write::External{..}|Write::Generator(_)=>true,
-                        Write::Memory{..}=>self.env.get(name).and_then(Binding::stored_place).is_some_and(|owner|!self.memory_effect_components(write.memory_effect(), &owner, false).is_empty()),
-                        Write::Position{contents:false,place,..}=>match place_root(place) {
-                            PlaceRoot::Name(root) => root == name,
-                            PlaceRoot::Address => true,
-                            _ => false,
-                        },
-                        _=>false,
-                    }) =>
-            {
-                match self.env.get(name) {
-                    Some(Binding::Value(value)) if value.ty == Ty::scalar(Scalar::U32) => {
-                        value.constant.as_ref().map(|bits| bits[0] as u32)
-                    }
-                    Some(Binding::Owned(owner)) if *owner.place.ty() == Ty::scalar(Scalar::U32) => {
-                        owner
-                            .proof
-                            .known_value(owner.place.ty())
-                            .map(|bits| bits[0] as u32)
-                    }
-                    _ => None,
-                }
+            (LoopIndexSelection::Operand, Some(Binding::Value(value))) => Some(bounds::Operand::of(value, 0)),
+            (LoopIndexSelection::Bound, Some(Binding::Value(value))) => {
+                value.constant.as_ref().map(|bits| constant(bits[0]))
+            }
+            (LoopIndexSelection::Bound, Some(Binding::Owned(owner))) => {
+                owner.proof.known_value(owner.place.ty()).map(|bits| constant(bits[0]))
             }
             _ => None,
         })
     }
+
     fn written_application_data(&self, expr: &Expr) -> Option<(&application::Data,u32,&Ty)> {
         if let ExprKind::Name(name) = expr.kind() {
             match self.env.get(name) {
@@ -1154,15 +1223,8 @@ fn join_numeric_paths(left: Option<NumericEffect>, right: Option<NumericEffect>)
     NumericEffect::combine(left, right, joined)
 }
 impl Builder<'_> {
-    fn loop_index_operand(&self,index:&Expr,writes:&[Write])->Result<Option<bounds::Operand>> {
-        Ok(match index.kind() {
-            ExprKind::Name(name)=>match self.env.get(name){
-                Some(Binding::Value(value))if value.ty==Ty::scalar(Scalar::U32)=>Some(bounds::Operand::of(value,0)),
-                _=>self.constant_index(index,writes)?.map(|value|bounds::Operand::Constant(Scalar::U32,Bits::from(value))),
-            },
-            ExprKind::StaticU32(_)|ExprKind::Number(_)=>self.constant_index(index,writes)?.map(|value|bounds::Operand::Constant(Scalar::U32,Bits::from(value))),
-            _=>None,
-        })
+    fn loop_index_operand(&self, index: &Expr, writes: &[Write]) -> Result<Option<bounds::Operand>> {
+        self.query_loop_index(index, writes, true)
     }
     async fn loop_element_proof(&mut self,target:&DataProjection<'_>,component:usize,environment:&BTreeMap<String,Binding>,path:&bounds::Clause)->Result<bounds::Proof> {
         let mut result:Option<bounds::Proof>=None;

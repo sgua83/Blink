@@ -151,6 +151,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
             let inputs: &[&str] = match name {
                 "condition_index" => &["proof_facts", "clause_storage", "fact_key"],
                 "ownership_position" => &["fact_key"],
+                "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts"],
                 "clause_storage" => &["proof_facts", "fact_key"],
                 "capture_inputs" => &["declarations"],

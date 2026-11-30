@@ -4,6 +4,7 @@ use application::Ownership;
 use owned_values::{OwnedValue,ReadName as MemberName,read_field as member_field,read_field_name as member_field_name};
 use returns::Returned;
 mod projection;
+pub(super) use projection::{Bytes as ProjectionBytes, SyntaxSource as ProjectionSource, source as projection_source};
 pub(super) use projection::{PlaceRoot, components as field_components, field_layout, initial_loop_write, path_components, place_root, root_name};
 
 #[derive(Clone)]

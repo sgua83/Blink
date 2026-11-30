@@ -4,10 +4,10 @@ use crate::check::owned_values::{self, InitialWrite, LoopTarget};
 use std::{ffi::c_void,ptr};
 type Address=*const c_void;
 #[derive(Clone,Copy)]
-#[repr(C)]struct SyntaxSource{nodes:Address,source:Address,stored:Address,expression:crate::syntax::wire::ExprRef}
+#[repr(C)]pub(in crate::check) struct SyntaxSource{nodes:Address,source:Address,stored:Address,expression:crate::syntax::wire::ExprRef}
 #[derive(Clone,Copy)]
-#[repr(C)]struct Bytes{data:*const u8,count:u64}
-impl Bytes{unsafe fn text<'a>(self)->&'a str{unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count as usize))}}}
+#[repr(C)]pub(in crate::check) struct Bytes{data:*const u8,count:u64}
+impl Bytes{pub(in crate::check) unsafe fn text<'a>(self)->&'a str{unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count as usize))}}}
 
 #[repr(u32)]
 #[allow(dead_code)] // Produced by the B syntax query.
@@ -68,7 +68,7 @@ unsafe extern "C"{
  fn b_components(root:Address,selected:Address,offset:u32,output:*mut c_void,host:Host);
 }
 fn address<T>(value:&T)->Address{ptr::from_ref(value).cast()}
-fn source(expr:&Expr)->SyntaxSource{
+pub(in crate::check) fn source(expr:&Expr)->SyntaxSource{
  let node=expr.signature_node();
  SyntaxSource{nodes:node.storage.nodes.cast_const(),source:node.storage.source.cast_const(),
   stored:node.storage.text.cast_const(),expression:crate::syntax::wire::ExprRef{offset:node.offset}}

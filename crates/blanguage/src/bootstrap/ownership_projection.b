@@ -39,6 +39,61 @@ bool same(Bytes left,Bytes right) on cpu {
     while(i<left.count){if(byte(left,i)!=byte(right,i)){return false;}i+=1u64;}
     return true;
 }
+extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, LoopIndexHost host, u64 count) on cpu
+    requires nonzero(host.bind) requires nonzero(host.write) {
+    match (expression(source, source.expression).kind) {
+        ExprKind::StaticU32(value) { return LoopIndexSelection::Constant(value); }
+        ExprKind::Number(value) {
+            Bytes spelling = text(source, value);
+            Literal decoded = decode(spelling.data, spelling.count, false);
+            if (decoded.error != LiteralError::None) {
+                return LoopIndexSelection::Invalid(LoopIndexLiteral(value, decoded));
+            }
+            if (decoded.kind == LiteralKind::U32) { return LoopIndexSelection::Constant(u32(decoded.bits)); }
+            return LoopIndexSelection::Missing();
+        }
+        ExprKind::Name(value) {
+            Bytes name = text(source, value);
+            LoopIndexBinding binding = host.bind(host.context, name);
+            if (binding == LoopIndexBinding::Missing) { return LoopIndexSelection::Missing(); }
+            if (preserve_value && binding == LoopIndexBinding::Value) { return LoopIndexSelection::Operand(); }
+            u64 i = 0u64;
+            while (i < count) {
+                match (host.write(host.context, i)) {
+                    LoopIndexWrite::Unchanged() {}
+                    LoopIndexWrite::External() { return LoopIndexSelection::Missing(); }
+                    LoopIndexWrite::Memory(changed) {
+                        if (changed != 0) { return LoopIndexSelection::Missing(); }
+                    }
+                    LoopIndexWrite::Position(position) {
+                        PlaceRoot root = place_root(position);
+                        if (root.kind == PlaceRootKind::Address
+                            || (root.kind == PlaceRootKind::Named && same(root.name, name))) {
+                            return LoopIndexSelection::Missing();
+                        }
+                    }
+                }
+                i += 1u64;
+            }
+            return LoopIndexSelection::Bound();
+        }
+        ExprKind::Bool(unused) {}
+        ExprKind::Member(unused) {}
+        ExprKind::Index(unused) {}
+        ExprKind::Call(unused) {}
+        ExprKind::Invoke(unused) {}
+        ExprKind::Construct(unused) {}
+        ExprKind::Specialize(unused) {}
+        ExprKind::FunctionRef(unused) {}
+        ExprKind::Cooperate(unused) {}
+        ExprKind::Target(unused) {}
+        ExprKind::Unary(unused) {}
+        ExprKind::Binary(unused) {}
+        ExprKind::Select(unused) {}
+    }
+    return LoopIndexSelection::Missing();
+}
+
 Projection absent() on cpu {return Projection(unsafe_address(0u64),Text(0,Span(0u64,0u64)),0);}
 KnownIndex decimal(Bytes value) on cpu {
     u64 i=0u64;

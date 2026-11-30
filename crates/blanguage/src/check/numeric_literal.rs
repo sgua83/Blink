@@ -17,13 +17,17 @@ impl Kind {
 #[repr(u32)]
 enum Error { None, Integer, Float, NonFinite, NegativeRange }
 #[repr(C)]
-struct Literal { bits: Bits, kind: Kind, error: Error }
+pub(super) struct Literal { bits: Bits, kind: Kind, error: Error }
 unsafe extern "C" {
     #[link_name = "bootstrap.numeric_literal::decode"]
     fn decode(bytes: *const u8, length: u64, negative: u32) -> Literal;
 }
 pub(super) fn number(source: &Source, span: Span, text: &str, negative: bool) -> Result<(Ty, Bits)> {
     let value = unsafe { decode(text.as_ptr(), text.len() as u64, u32::from(negative)) };
+    finish(source, span, text, value)
+}
+
+pub(super) fn finish(source: &Source, span: Span, text: &str, value: Literal) -> Result<(Ty, Bits)> {
     match value.error {
         Error::None => Ok((Ty::scalar(value.kind.scalar()), value.bits)),
         Error::Integer => source.fail(span, "B123", format!("非法 {} 常量 {text}", value.kind.scalar().name())),
