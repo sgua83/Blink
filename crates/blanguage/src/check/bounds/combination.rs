@@ -203,29 +203,6 @@ pub(super) fn join_conditions(
 }
 
 #[repr(C)]
-struct ProofDomainOperand<'a> {
-    domains: &'a Domains,
-    origins: *const ValueIdentity,
-    origin_count: usize,
-    ranges: *const super::BitRange,
-    range_count: usize,
-}
-
-impl<'a> ProofDomainOperand<'a> {
-    fn new(proof: &'a Proof, domains: &'a Domains, component: usize) -> Self {
-        let origins = proof.origins.get(component).map(super::OriginList::as_slice).unwrap_or_default();
-        let ranges = proof.interval_source(component);
-        Self {
-            domains,
-            origins: origins.as_ptr(),
-            origin_count: origins.len(),
-            ranges: ranges.as_ptr(),
-            range_count: ranges.len(),
-        }
-    }
-}
-
-#[repr(C)]
 struct LoopProofRetention {
     lower: u32,
     upper: u32,
@@ -234,32 +211,29 @@ struct LoopProofRetention {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.proof_domain_join::retain_loop_proof"]
-    fn retain_loop_proof(ranges: &mut range_sets::RangeStorage, domains: &mut Domains,
-        entry: ProofDomainOperand<'_>, current: *const super::BitRange, count: usize,
-        retention: LoopProofRetention) -> u32;
+    fn retain_loop_proof(
+        ranges: &mut range_sets::RangeStorage,
+        domains: &mut Domains,
+        origins: &super::OriginRows,
+        entry_domains: Option<&Domains>,
+        entry_ranges: Option<&range_sets::RangeStorage>,
+        retention: LoopProofRetention,
+    ) -> u32;
 }
 
 pub(super) fn retain_loop_bounds(proof: &mut Proof, entry: &Proof, component: usize, lower: bool, upper: bool) {
     proof.ranges.resize_with(proof.ranges.len().max(component + 1), ScalarRanges::default);
-    if !lower && !upper {
-        return;
-    }
-
-    let mut range = ScalarRanges::empty();
     let mut new_domains = Domains::new();
     let domains = proof.domains.get_mut(component).unwrap_or(&mut new_domains);
-    let entry_domains = entry.domains(0);
-    let current = proof.ranges[component].0.as_slice();
     let retention = LoopProofRetention {
         lower: u32::from(lower),
         upper: u32::from(upper),
         nonzero: u32::from(entry.nonzero.first() == Some(&true)),
     };
     let nonzero = unsafe {
-        retain_loop_proof(&mut range.0, domains, ProofDomainOperand::new(entry, &entry_domains, 0),
-            current.as_ptr(), current.len(), retention)
+        retain_loop_proof(&mut proof.ranges[component].0, domains, &entry.origins,
+            entry.domains.first(), entry.ranges.first().map(|ranges| &ranges.0), retention)
     };
-    proof.ranges[component] = range;
     if !new_domains.is_empty() {
         proof.domains.resize_with(component + 1, Domains::new);
         proof.domains[component] = new_domains;

@@ -182,12 +182,12 @@ extern "C" void join_numeric_proof(NumericProofOutput output,NumericProofInput i
     }
 }
 
-bool retain_loop_domains(address output,ProofDomainOperand entry,LoopProofRetention retention) on cpu {
-    if(retention.lower!=0&&entry.origin_count!=0u64){add_bound(output,DomainKind::Lower,entry.origins,0);}
+bool retain_loop_domains(address output,address domains,address origin,LoopProofRetention retention) on cpu {
+    if(retention.lower!=0&&origin!=address()){add_bound(output,DomainKind::Lower,origin,0);}
     bool bounded=false;
-    FactCursor cursor=domain_tree_cursor(entry.domains);
+    FactCursor cursor=domain_tree_cursor(domains);
     while(true){
-        let key=domain_tree_next(entry.domains,address_of(cursor),0);
+        let key=domain_tree_next(domains,address_of(cursor),0);
         if(key==address()){break;}
         let kind=unsafe_position<DomainKind>(key);
         if(retention.lower!=0){
@@ -207,19 +207,37 @@ bool retain_loop_domains(address output,ProofDomainOperand entry,LoopProofRetent
             }
         }
     }
-    if(retention.upper!=0&&entry.origin_count!=0u64){add_bound(output,DomainKind::Upper,entry.origins,0);}
+    if(retention.upper!=0&&origin!=address()){add_bound(output,DomainKind::Upper,origin,0);}
     return bounded;
 }
 
-extern "C" u32 retain_loop_proof(address ranges,address domains,ProofDomainOperand entry,
-        address current,usize count,LoopProofRetention retention) on cpu {
-    address initial=entry.ranges;
-    let hull=range_set_projected_hull(address_of(initial),entry.range_count,c_function(proof_range_side),
-        RangeSetProjection(0u64,4294967295u64,0u64,0));
+extern "C" u32 retain_loop_proof(address ranges,address domains,address entry_origins,
+        address entry_domains,address entry_ranges,LoopProofRetention retention) on cpu {
+    if(retention.lower==0&&retention.upper==0){return 0;}
+
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    ProofRangeStorage full=ProofRangeStorage(1u64,BitRange(0u64,18446744073709551615u64));
+    let domain_input=entry_domains!=address() ? entry_domains : unsafe_address(address_bits(address_of(empty)));
+    let range_input=entry_ranges!=address() ? entry_ranges : unsafe_address(address_bits(address_of(full)));
+    let origin_rows=unsafe_position<OrderedTree>(entry_origins);
+    address origin=address();
+    if(origin_rows.count!=0u64){
+        let first=unsafe_position<OrderedTree>(origin_rows.records);
+        if(first.count!=0u64){origin=first.records;}
+    }
+
+    address initial=proof_range_records(range_input);
+    let hull=range_set_projected_hull(address_of(initial),unsafe_position<ProofRangeStorage>(range_input).count,
+        c_function(proof_range_side),RangeSetProjection(0u64,4294967295u64,0u64,0));
     let lower=retention.lower!=0 ? max(hull.lower,u64(retention.nonzero)) : 0u64;
     u64 upper=retention.upper!=0 ? hull.upper : 4294967295u64;
-    if(retain_loop_domains(domains,entry,retention)){upper=min(upper,4294967294u64);}
-    range_set_project(address_of(current),count,c_function(proof_range_side),ranges,
-        c_function(proof_range_push),RangeSetProjection(lower,upper,0u64,0));
+    if(retain_loop_domains(domains,domain_input,origin,retention)){upper=min(upper,4294967294u64);}
+
+    address current=proof_range_records(ranges);
+    ProofRangeStorage result=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+    range_set_project(address_of(current),unsafe_position<ProofRangeStorage>(ranges).count,c_function(proof_range_side),
+        address_of(result),c_function(proof_range_push),RangeSetProjection(lower,upper,0u64,0));
+    proof_range_drop(ranges);
+    unsafe_position<ProofRangeStorage>(ranges)=result;
     return u32(lower!=0u64);
 }
