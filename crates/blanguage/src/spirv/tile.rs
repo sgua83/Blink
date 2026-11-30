@@ -104,7 +104,7 @@ unsafe extern "C" {
 impl Emitter<'_> {
     pub(super) fn tile_input(&mut self, count: u32, active: u32, inputs: &InputFragments) {
         let input = TileInputLayout {
-            page: self.page_inputs(0, self.index, Some(0), 0), descriptors: self.buffers.as_ptr(),
+            page: self.page_inputs(0, self.index, Some(0), 0), descriptors: self.buffer_descriptors().as_ptr(),
             planes: self.tile_planes(), count, active, width: self.workgroup_width, label: self.current_label(),
         };
         let source = TileInputSource {

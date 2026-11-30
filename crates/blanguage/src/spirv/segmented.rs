@@ -62,7 +62,7 @@ impl Emitter<'_> {
             head_byte: head, count_byte: count.map_or(0, |field| field.word),
         };
         let bindings = SegmentBindings {
-            descriptors: self.buffers.as_ptr(), source: values.source,
+            descriptors: self.buffer_descriptors().as_ptr(), source: values.source,
             prefix: self.scan_input_binding(values.source, values.target), target: values.target,
             summary: self.program.buffers.len(), counter: count.map_or(0, |field| field.binding),
         };

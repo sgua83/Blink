@@ -30,74 +30,8 @@ struct Envelope {
     u32 prepare;
     Features features;
 };
-struct Words { address data; u64 count; };
-
-// Word streams remain owned by one shader until assembly or failure.
-struct ShaderWordStream { address data; usize capacity; usize used; };
-struct ShaderLocals { address slots; address arrays; usize array_count; };
-struct ShaderStreams {
-    ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
-    ShaderLocals locals;
-    u32 next_id; u32 current_label;
-};
-extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
-extern "C" address shader_body_tail(address streams,usize count) on cpu;
-extern "C" void finish_shader_body(address streams,u64 count) on cpu;
-extern "C" u32 shader_ids(address streams,u32 count) on cpu;
-// Parts points at the actual Words slices in entry-operand order.
-extern "C" u64 shader_module_capacity(Envelope input,Words parts,read ShaderStreams streams) on cpu;
-extern "C" u64 assemble_shader(Envelope input,Words parts,read ShaderStreams streams,address output) on cpu;
-
-struct ScalarDeclarations { u32 void_id; u32 next; };
-extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8, u32 integer16,
-    inout ShaderStreams streams, address types, address pointers) on cpu;
-
-struct ShaderConstant { BuiltinScalar scalar; u32 type_id; u32 next; u64 bits; };
-struct ConstantIds { u32 id; u32 next; };
-// Each shader owns its constant table from first use through final module assembly.
-struct ShaderConstantPool { address rows; usize slots; usize used; };
-struct ShaderConstants { address pool; };
-extern "C" void drop_shader_constants(inout ShaderConstantPool pool) on cpu;
-extern "C" bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu;
-extern "C" ConstantIds shader_constant(ShaderConstant input, ShaderConstants constants,
-    inout ShaderStreams streams) on cpu;
-
-enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; };
-
-extern "C" void shader_type(TypeShape shape,u32 id,u32 first,u32 second,inout ShaderStreams streams) on cpu;
-// A zero length ID selects the runtime array for the page table.
-struct ShaderResourceInput {
-    usize buffers;
-    usize slots;
-    usize indirect;
-    usize textures;
-    usize accelerations;
-    u32 next;
-    u32 float_type;
-    u32 word_type;
-    u32 wide_type;
-    u32 byte_type;
-    u32 short_type;
-    u32 uniform_bytes;
-    u32 publishes_summary;
-    u32 single_group;
-    u32 argument_pass;
-    u32 grid;
-};
-struct ResourceStreams {
-    address pages;
-    address textures;
-    address accelerations;
-};
-struct TextureDeclaration { u32 dimensions; u32 arrayed; u32 length; };
-struct ShaderResourceHost {
-    address textures;
-    cfn<TextureDeclaration,address,usize> texture;
-    ShaderConstants words;
-};
 struct SampledType { u32 sampled; u32 pointer; };
 struct ShaderResourceIds {
-    u32 next;
     u32 vec3;
     u32 vec2;
     u32 vec4;
@@ -116,9 +50,78 @@ struct ShaderResourceIds {
     SampledType sampled2;
     SampledType sampled3;
 };
+struct ShaderEntryIds {
+    array<u32,2> workgroup_inputs;
+    array<u32,2> subgroup_inputs;
+    array<u32,3> subgroup_builtins;
+    array<u32,2> tile_inputs;
+};
+struct ShaderResourceTable { address data; usize pages; usize accelerations; usize textures; };
+
+// Word streams remain owned by one shader until assembly or failure.
+struct ShaderWordStream { address data; usize capacity; usize used; };
+struct ShaderLocals { address slots; address arrays; usize array_count; };
+struct ShaderStreams {
+    ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
+    ShaderLocals locals;
+    u32 next_id; u32 current_label;
+    ShaderResourceTable resources;
+    ShaderResourceIds resource_ids;
+    array<u32,2> ray_types;
+    u32 ray_base;
+};
+extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
+extern "C" address shader_body_tail(address streams,usize count) on cpu;
+extern "C" void finish_shader_body(address streams,u64 count) on cpu;
+extern "C" u32 shader_ids(address streams,u32 count) on cpu;
+extern "C" u64 shader_module_capacity(Envelope input,read ShaderStreams streams) on cpu;
+extern "C" u64 assemble_shader(Envelope input,read ShaderEntryIds builtins,read ShaderStreams streams,address output) on cpu;
+extern "C" u32 shader_physical_pointer(address streams,BuiltinScalar scalar) on cpu;
+
+struct ScalarDeclarations { u32 void_id; u32 next; };
+extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8, u32 integer16,
+    inout ShaderStreams streams, address types, address pointers) on cpu;
+
+struct ShaderConstant { BuiltinScalar scalar; u32 type_id; u32 next; u64 bits; };
+struct ConstantIds { u32 id; u32 next; };
+// Each shader owns its constant table from first use through final module assembly.
+struct ShaderConstantPool { address rows; usize slots; usize used; };
+struct ShaderConstants { address pool; };
+extern "C" void drop_shader_constants(inout ShaderConstantPool pool) on cpu;
+extern "C" bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu;
+extern "C" ConstantIds shader_constant(ShaderConstant input, ShaderConstants constants,
+    inout ShaderStreams streams) on cpu;
+
+enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; };
+
+extern "C" u32 declare_shader_type(address streams,TypeShape shape,u32 first,u32 second) on cpu;
+// A zero length ID selects the runtime array for the page table.
+struct ShaderResourceInput {
+    usize buffers;
+    usize slots;
+    usize indirect;
+    usize textures;
+    usize accelerations;
+    u32 float_type;
+    u32 word_type;
+    u32 wide_type;
+    u32 byte_type;
+    u32 short_type;
+    u32 uniform_bytes;
+    u32 publishes_summary;
+    u32 single_group;
+    u32 argument_pass;
+    u32 grid;
+};
+struct TextureDeclaration { u32 dimensions; u32 arrayed; u32 length; };
+struct ShaderResourceHost {
+    address textures;
+    cfn<TextureDeclaration,address,usize> texture;
+    ShaderConstants words;
+};
 // Borrow the original texture list and constant pool. Initialize every interface slot
 // and write declarations into the emitter's definition and decoration buffers.
-extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams resources, inout ShaderStreams streams) on cpu
+extern "C" void shader_resources(ShaderResourceInput input, ShaderResourceHost host, inout ShaderStreams streams) on cpu
     requires nonzero(host.texture);
 
 enum StorageClass:u32 {
@@ -133,9 +136,8 @@ struct FunctionStorageInput {
     Span code;
     usize slots;
     address pointers;
-    usize rays; u32 next; u32 ray_pointer; u32 word_type; u32 byte_type; u32 short_type;
+    usize rays; u32 ray_pointer; u32 word_type; u32 byte_type; u32 short_type;
 };
-struct FunctionStorageIds { u32 next; u32 ray_base; };
 struct FunctionStorageHost {
     address context;
     Host ir;
@@ -143,7 +145,7 @@ struct FunctionStorageHost {
     cfn<FunctionLocal,address> next_local;
 };
 // The shader owns the local slots and sorted private array descriptors through emission.
-extern "C" FunctionStorageIds function_storage(FunctionStorageInput input, FunctionStorageHost host,
+extern "C" void function_storage(FunctionStorageInput input, FunctionStorageHost host,
     ShaderConstants constants, inout ShaderStreams streams) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.local_type)
     requires nonzero(host.next_local);
@@ -167,7 +169,6 @@ struct ScalarHost {
     address context;
     cfn<u32,address,BuiltinScalar,u64> constant;
     address types;
-    address physical_pointers;
     address streams;
 };
 struct CastEmission {
@@ -355,13 +356,7 @@ struct BlockValues {
     cfn<BuiltinScalar,address,usize> scalar;
     cfn<BinaryOperation,address> binary;
     u32 index;
-    u32 push_pointer;
-    u32 push_block;
     u32 extended_set;
-};
-struct BlockPaging {
-    PageInputs base;
-    address descriptors;
 };
 struct BlockSubgroup { u32 lane; u32 size; u32 id; u32 ballot_type; };
 struct TilePlanes { u32 narrow; u32 narrow_pointer; u32 wide; u32 wide_pointer; };
@@ -394,39 +389,22 @@ struct TileStorage {
 struct TextureSampling {
     address bindings;
     cfn<TextureDeclaration,address,usize> declaration;
-    address variables;
-    SampledType sampled2;
-    SampledType sampled3;
-    u32 vec2;
-    u32 vec3;
-    u32 vec4;
-};
-
-struct RayBindings {
-    address accelerations;
-    u32 acceleration_type;
-    u32 vec2;
-    u32 vec3;
-    address types;
-    Span queries;
-    u32 base;
-    cfn<u32,address,TypeShape,u32,u32> declare_type;
 };
 
 struct BlockHost {
     Host ir;
     BlockValues values;
-    BlockPaging paging;
+    PageInputs paging;
     address function_pointers;
     TileStorage tile;
     BlockSubgroup subgroup;
     TextureSampling textures;
-    RayBindings rays;
+    Span rays;
     cfn<BlockFlow,address,BlockRejection> reject;
 };
 extern "C" BlockFlow emit_instruction_block(Span code, StructuredHost host, BlockHost emit) on cpu
     requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
-    requires nonzero(emit.textures.declaration) requires nonzero(emit.rays.declare_type)
+    requires nonzero(emit.textures.declaration)
     requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
     requires nonzero(emit.values.scalars.constant);
@@ -440,7 +418,7 @@ struct TilePhaseHost {
 };
 extern "C" void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHost host, BlockHost emit) on cpu
     requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
-    requires nonzero(emit.textures.declaration) requires nonzero(emit.rays.declare_type)
+    requires nonzero(emit.textures.declaration)
     requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
     requires nonzero(emit.values.scalars.constant)

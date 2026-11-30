@@ -15,7 +15,7 @@ impl Emitter<'_> {
     ) {
         let first = self.continuation_byte();
         let layout = self.dispatch_layout();
-        let target = self.buffers[self.program.buffers.len()];
+        let target = self.buffer_descriptors()[self.program.buffers.len()];
         let input = self.scatter_input(
             selection.binding, selection.word, self.execution_buffers.selection(), count, active,
         );

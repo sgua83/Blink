@@ -30,18 +30,18 @@ impl Emitter<'_> {
     ) -> ScatterInput {
         ScatterInput {
             flag: self.page_input(
-                Scalar::U32, self.buffers[flag], self.index, Some(flag_word), 0,
+                Scalar::U32, self.buffer_descriptors()[flag], self.index, Some(flag_word), 0,
             ),
             count,
             active,
             bool_type: self.types[&Scalar::Bool],
-            prefix_descriptor: self.buffers[prefix],
+            prefix_descriptor: self.buffer_descriptors()[prefix],
         }
     }
 
     pub(super) fn compact_scatter(&mut self, c: &Compaction, count: u32, active: u32) {
         let count_word = self.constant(Scalar::U32, c.count_word);
-        let count_descriptor = self.buffers[c.count];
+        let count_descriptor = self.buffer_descriptors()[c.count];
         let copy = self.record_copy_input(c.source, c.target);
         let input = self.scatter_input(c.flags, c.flag_word, self.program.buffers.len(), count, active);
         let capacity = ScatterInput::WORD_CAPACITY + 2 * ScatterInput::STORE_CAPACITY

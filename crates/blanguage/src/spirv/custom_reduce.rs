@@ -89,7 +89,7 @@ impl Emitter<'_> {
             source_word: fields.source_word, target_word: fields.target_word, head_word: head.unwrap_or(0),
             counter_word: counter.map_or(0, |field| field.word),
             counter_binding: counter.map_or(0, |field| field.binding),
-            push_pointer: self.ptr_push_u32, push: self.push,
+            push_pointer: self.resource_ids().push_pointer, push: self.resource_ids().push,
         };
         let bindings = self.collective_bindings(fields.source, fields.target);
         let page = self.page_inputs(0, self.index, None, 0);

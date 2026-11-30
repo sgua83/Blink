@@ -124,15 +124,15 @@ impl Emitter<'_> {
         let dispatch = NumericDispatch { lane, shared, pointer, active, count, before: self.current_label() };
         let input = NumericGroupInput::new(CollectiveLayout::borrow(&reduction.ty), reduction.operator,
             r.source_word, tail, dispatch);
-        let page = self.page_inputs(self.buffers[r.target], self.index, None, 0);
+        let page = self.page_inputs(self.buffer_descriptors()[r.target], self.index, None, 0);
         let result = unsafe {
-            emit_numeric_reduction(input, self.buffers[r.source], self.numeric_output(r), page, self.scalar_host())
+            emit_numeric_reduction(input, self.buffer_descriptors()[r.source], self.numeric_output(r), page, self.scalar_host())
         };
         self.finish_tree(result);
     }
 
     fn numeric_output(&self, r: &Reduction) -> NumericOutput {
-        NumericOutput { binding: r.target, word: r.target_word, push_pointer: self.ptr_push_u32, push: self.push }
+        NumericOutput { binding: r.target, word: r.target_word, push_pointer: self.resource_ids().push_pointer, push: self.resource_ids().push }
     }
 
     pub(super) fn finish_tree(&mut self, result: TreeExit) {

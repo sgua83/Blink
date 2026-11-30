@@ -122,7 +122,7 @@ impl Emitter<'_> {
 
     pub(super) fn collective_bindings(&self, source: usize, target: usize) -> CollectiveBindings {
         CollectiveBindings {
-            descriptors: self.buffers.as_ptr(), source, prefix: self.scan_input_binding(source, target),
+            descriptors: self.buffer_descriptors().as_ptr(), source, prefix: self.scan_input_binding(source, target),
             target, summary: self.program.buffers.len(),
         }
     }

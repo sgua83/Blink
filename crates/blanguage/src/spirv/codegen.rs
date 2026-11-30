@@ -160,14 +160,11 @@ struct ShaderEnvelope {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct ShaderWords {
-    data: *const u32,
-    count: u64,
-}
-
-impl ShaderWords {
-    fn borrow(words: &[u32]) -> Self { Self { data: words.as_ptr(), count: words.len() as u64 } }
+struct ShaderEntryIds {
+    workgroup_inputs: [u32; 2],
+    subgroup_inputs: [u32; 2],
+    subgroup_builtins: [u32; 3],
+    tile_inputs: [u32; 2],
 }
 
 #[repr(C)]
@@ -188,6 +185,15 @@ struct ShaderLocals {
 
 #[repr(C)]
 #[derive(Default)]
+struct ShaderResourceTable {
+    data: *mut u32,
+    pages: usize,
+    accelerations: usize,
+    textures: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct ShaderStreams {
     definitions: ShaderWordStream,
     decorations: ShaderWordStream,
@@ -195,6 +201,10 @@ struct ShaderStreams {
     locals: ShaderLocals,
     next_id: u32,
     current_label: u32,
+    resources: ShaderResourceTable,
+    resource_ids: ShaderResourceIds,
+    ray_types: [u32; 2],
+    ray_base: u32,
 }
 
 impl Drop for ShaderStreams {
@@ -205,9 +215,7 @@ impl Drop for ShaderStreams {
 
 #[repr(u32)]
 enum TypeShape {
-    Matrix = 2,
-    Array = 4,
-    Function,
+    Function = 5,
 }
 
 #[repr(C)]
@@ -217,7 +225,6 @@ struct ShaderResourceInput {
     indirect: usize,
     textures: usize,
     accelerations: usize,
-    next: u32,
     float_type: u32,
     word_type: u32,
     wide_type: u32,
@@ -228,13 +235,6 @@ struct ShaderResourceInput {
     single_group: u32,
     argument_pass: u32,
     grid: u32,
-}
-
-#[repr(C)]
-struct ResourceStreams {
-    pages: *mut u32,
-    textures: *mut u32,
-    accelerations: *mut u32,
 }
 
 #[repr(C)]
@@ -319,8 +319,8 @@ struct SampledType {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct ShaderResourceIds {
-    next: u32,
     vec3: u32,
     vec2: u32,
     vec4: u32,
@@ -356,7 +356,6 @@ struct ScalarHost {
     context: *mut std::ffi::c_void,
     constant: unsafe extern "C" fn(*mut std::ffi::c_void, ScalarCode, Bits) -> u32,
     types: *const u32,
-    physical_pointers: *const u32,
     streams: *mut ShaderStreams,
 }
 
@@ -486,8 +485,6 @@ struct BlockValues {
     scalar: unsafe extern "C" fn(*mut std::ffi::c_void, Reg) -> ScalarCode,
     binary: unsafe extern "C" fn(*const BinaryOp) -> ScalarBinaryOp,
     index: u32,
-    push_pointer: u32,
-    push_block: u32,
     extended_set: u32,
 }
 
@@ -497,12 +494,6 @@ unsafe extern "C" fn value_scalar(context: *mut std::ffi::c_void, register: Reg)
 
 unsafe extern "C" fn value_binary(op: *const BinaryOp) -> ScalarBinaryOp {
     unsafe { (*op).into() }
-}
-
-#[repr(C)]
-struct BlockPaging {
-    base: PageInputs,
-    descriptors: *const u32,
 }
 
 #[repr(C)]
@@ -517,36 +508,18 @@ struct BlockSubgroup {
 struct TextureSampling {
     bindings: *const std::ffi::c_void,
     declaration: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TextureDeclaration,
-    variables: *const u32,
-    sampled2: SampledType,
-    sampled3: SampledType,
-    vec2: u32,
-    vec3: u32,
-    vec4: u32,
-}
-
-#[repr(C)]
-struct RayBindings {
-    accelerations: *const u32,
-    acceleration_type: u32,
-    vec2: u32,
-    vec3: u32,
-    types: *mut u32,
-    queries: Span,
-    base: u32,
-    declare_type: unsafe extern "C" fn(*mut std::ffi::c_void, TypeShape, u32, u32) -> u32,
 }
 
 #[repr(C)]
 struct BlockHost {
     ir: dataflow::Host,
     values: BlockValues,
-    paging: BlockPaging,
+    paging: PageInputs,
     function_pointers: *const u32,
     tile: tile::TileStorage,
     subgroup: BlockSubgroup,
     textures: TextureSampling,
-    rays: RayBindings,
+    rays: Span,
     reject: unsafe extern "C" fn(StructuredContext, BlockRejection) -> BlockFlow,
 }
 
@@ -560,14 +533,9 @@ fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
             scalar: value_scalar,
             binary: value_binary,
             index: emitter.index,
-            push_pointer: emitter.ptr_push_u32,
-            push_block: emitter.push,
             extended_set: emitter.ext,
         },
-        paging: BlockPaging {
-            base: emitter.page_inputs(0, 0, None, 0),
-            descriptors: emitter.buffers.as_ptr(),
-        },
+        paging: emitter.page_inputs(0, 0, None, 0),
         function_pointers: emitter.pointers.0.as_ptr(),
         tile: emitter.tile_storage(),
         subgroup: BlockSubgroup { lane, size, id, ballot_type: emitter.ballot_type },
@@ -575,23 +543,8 @@ fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
         textures: TextureSampling {
             bindings: emitter.program.textures.as_ptr().cast(),
             declaration: texture_declaration,
-            variables: emitter.textures.as_ptr(),
-            sampled2: emitter.texture_types[0],
-            sampled3: emitter.texture_types[1],
-            vec2: emitter.vec2_type,
-            vec3: emitter.vec3_type,
-            vec4: emitter.vec4_type,
         },
-        rays: RayBindings {
-            accelerations: emitter.accelerations.as_ptr(),
-            acceleration_type: emitter.acceleration_type,
-            vec2: emitter.vec2_type,
-            vec3: emitter.vec3_type,
-            types: emitter.ray_types.as_mut_ptr(),
-            queries: Span::slice(emitter.ray_queries),
-            base: emitter.ray_base,
-            declare_type: block_declare_type,
-        },
+        rays: Span::slice(emitter.ray_queries),
     }
 }
 
@@ -606,12 +559,6 @@ unsafe extern "C" fn block_reject(context: StructuredContext, rejection: BlockRe
         BlockRejection::FloatMath => "GPU f64 超越函数尚未实现；GLSL.std.450 对应指令不接受64位浮点，不能隐式降低精度",
     });
     BlockFlow::Error
-}
-
-unsafe extern "C" fn block_declare_type(
-    context: *mut std::ffi::c_void, shape: TypeShape, first: u32, second: u32,
-) -> u32 {
-    unsafe { &mut *context.cast::<Emitter<'_>>() }.declare_type(shape, first, second)
 }
 
 #[repr(u32)]
@@ -733,16 +680,18 @@ unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::finish_control_words"]
     fn finish_control_words(streams: *mut ShaderStreams, words: ControlWords);
     #[link_name = "bootstrap.spirv_envelope::shader_module_capacity"]
-    fn shader_module_capacity(input: ShaderEnvelope, interfaces: ShaderWords, streams: *const ShaderStreams) -> u64;
+    fn shader_module_capacity(input: ShaderEnvelope, streams: *const ShaderStreams) -> u64;
     #[link_name = "bootstrap.spirv_envelope::assemble_shader"]
-    fn assemble_shader(input: ShaderEnvelope, interfaces: ShaderWords, streams: *const ShaderStreams, output: *mut u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::shader_type"]
-    fn shader_type(shape: TypeShape, id: u32, first: u32, second: u32, streams: *mut ShaderStreams);
+    fn assemble_shader(input: ShaderEnvelope, interfaces: &ShaderEntryIds, streams: *const ShaderStreams, output: *mut u32) -> u64;
+    #[link_name = "bootstrap.spirv_envelope::declare_shader_type"]
+    fn declare_shader_type(streams: *mut ShaderStreams, shape: TypeShape, first: u32, second: u32) -> u32;
+    #[link_name = "bootstrap.spirv_envelope::shader_physical_pointer"]
+    fn shader_physical_pointer(streams: *const ShaderStreams, scalar: ScalarCode) -> u32;
     #[link_name = "bootstrap.spirv_envelope::shader_resources"]
-    fn shader_resources(input: ShaderResourceInput, host: ShaderResourceHost, resources: ResourceStreams, streams: *mut ShaderStreams) -> ShaderResourceIds;
+    fn shader_resources(input: ShaderResourceInput, host: ShaderResourceHost, streams: *mut ShaderStreams);
     #[link_name = "bootstrap.spirv_envelope::function_storage"]
     fn function_storage(input: FunctionStorageInput, host: FunctionStorageHost,
-        constants: ShaderConstants, streams: *mut ShaderStreams) -> FunctionStorageIds;
+        constants: ShaderConstants, streams: *mut ShaderStreams);
     #[link_name = "bootstrap.spirv_envelope::prepare_page"]
     fn prepare_page(input: PageInputs, result_pointer: u32, host: ScalarHost) -> PageAddress;
     #[link_name = "bootstrap.spirv_envelope::physical_scalar_read"]
@@ -797,17 +746,10 @@ struct FunctionStorageInput {
     slots: usize,
     pointers: *const u32,
     rays: usize,
-    next: u32,
     ray_pointer: u32,
     word_type: u32,
     byte_type: u32,
     short_type: u32,
-}
-
-#[repr(C)]
-struct FunctionStorageIds {
-    next: u32,
-    ray_base: u32,
 }
 
 type FunctionStorageContext = *mut std::ffi::c_void;
@@ -841,21 +783,7 @@ struct Emitter<'a> {
     pointers: ScalarIds,
     constants: ConstantIds,
     streams: *mut ShaderStreams,
-    buffers: Vec<u32>,
-    accelerations: Vec<u32>,
-    textures: Vec<u32>,
-    texture_types: [SampledType; 2],
-    vec4_type: u32,
-    acceleration_type: u32,
     ray_queries: &'a [dataflow::RayQuery],
-    ray_base: u32,
-    ray_types: [u32; 2],
-    vec3_type: u32,
-    vec2_type: u32,
-    push: u32,
-    ptr_push_u32: u32,
-    physical_pointers: ScalarIds,
-    ptr_table_u64: u32,
     u64_type: u32,
     index: u32,
     regs: Vec<u32>,
@@ -918,40 +846,47 @@ impl<'ir> Emitter<'ir> {
         result.void
     }
     fn declare_type(&mut self, shape: TypeShape, first: u32, second: u32) -> u32 {
-        let id = self.id();
-        unsafe { shader_type(shape, id, first, second, self.streams); }
-        id
+        unsafe { declare_shader_type(self.streams, shape, first, second) }
+    }
+    fn resource_ids(&self) -> &ShaderResourceIds {
+        unsafe { &(*self.streams).resource_ids }
+    }
+    fn buffer_descriptors(&self) -> &[u32] {
+        let resources = unsafe { &(*self.streams).resources };
+        if resources.pages == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(resources.data, resources.pages) }
+    }
+    fn physical_pointer(&self, scalar: Scalar) -> u32 {
+        unsafe { shader_physical_pointer(self.streams, scalar.into()) }
     }
     fn declare_function_storage(
         &mut self, ray_pointer: u32, code: &[Inst],
         declarations: &'ir BTreeMap<usize, Ty>,
     ) {
         let slots = declarations.last_key_value().map_or(0, |(end, _)| *end);
-        let result = {
-            let mut storage = FunctionStorage {
-                declarations, locals: declarations.iter(),
-            };
-            let host = FunctionStorageHost {
-                context: std::ptr::from_mut(&mut storage).cast(),
-                ir: dataflow::HOST,
-                local_type: function_local_type,
-                next_local: next_function_local,
-            };
-            let input = FunctionStorageInput {
-                code: Span::slice(code),
-                slots,
-                pointers: self.pointers.0.as_ptr(),
-                rays: self.ray_queries.len(), next: self.next_id(), ray_pointer,
-                word_type: self.types[&Scalar::U32],
-                byte_type: self.types[&Scalar::U8],
-                short_type: self.types[&Scalar::U16],
-            };
-            unsafe {
-                function_storage(input, host, ShaderConstants::new(&mut self.constants), self.streams)
-            }
+        let mut storage = FunctionStorage {
+            declarations, locals: declarations.iter(),
         };
-        self.set_next_id(result.next);
-        self.ray_base = result.ray_base;
+        let host = FunctionStorageHost {
+            context: std::ptr::from_mut(&mut storage).cast(),
+            ir: dataflow::HOST,
+            local_type: function_local_type,
+            next_local: next_function_local,
+        };
+        let input = FunctionStorageInput {
+            code: Span::slice(code),
+            slots,
+            pointers: self.pointers.0.as_ptr(),
+            rays: self.ray_queries.len(), ray_pointer,
+            word_type: self.types[&Scalar::U32],
+            byte_type: self.types[&Scalar::U8],
+            short_type: self.types[&Scalar::U16],
+        };
+        unsafe {
+            function_storage(input, host, ShaderConstants::new(&mut self.constants), self.streams);
+        }
     }
     fn declare_workgroup(&mut self, input: WorkgroupDeclaration) -> Result<WorkgroupVariables, &'static str> {
         let mut output = std::mem::MaybeUninit::<WorkgroupVariables>::uninit();
@@ -978,7 +913,7 @@ impl<'ir> Emitter<'ir> {
     }
     fn declare_shader_resources(
         &mut self, publishes_summary: bool, single_group: bool, argument_pass: bool,
-    ) -> ShaderResourceIds {
+    ) {
         let program = self.program;
         let buffers = program.buffers.len();
         let slots = buffers + self.execution_buffers.auxiliary;
@@ -986,7 +921,6 @@ impl<'ir> Emitter<'ir> {
         let accelerations = program.accelerations.len();
         let input = ShaderResourceInput {
             buffers, slots, indirect: self.execution_buffers.indirect, textures, accelerations,
-            next: self.next_id(),
             float_type: self.types[&Scalar::F32],
             word_type: self.types[&Scalar::U32],
             wide_type: self.u64_type,
@@ -998,41 +932,12 @@ impl<'ir> Emitter<'ir> {
             argument_pass: u32::from(argument_pass),
             grid: u32::from(self.stage.prefix.is_some() || self.stage.selection.is_some()),
         };
-        self.buffers.reserve(slots);
-        self.accelerations.reserve(accelerations);
-        self.textures.reserve(textures);
-        let streams = ResourceStreams {
-            pages: self.buffers.as_mut_ptr(),
-            textures: self.textures.as_mut_ptr(),
-            accelerations: self.accelerations.as_mut_ptr(),
-        };
         let host = ShaderResourceHost {
             textures: program.textures.as_ptr().cast(),
             texture: texture_declaration,
             words: ShaderConstants::new(&mut self.constants),
         };
-        let ids = unsafe { shader_resources(input, host, streams, self.streams) };
-        unsafe {
-            self.buffers.set_len(slots);
-            self.textures.set_len(textures);
-            self.accelerations.set_len(accelerations);
-        }
-        self.set_next_id(ids.next);
-        self.vec3_type = ids.vec3;
-        self.vec2_type = ids.vec2;
-        self.vec4_type = ids.vec4;
-        self.texture_types = [ids.sampled2, ids.sampled3];
-        self.acceleration_type = ids.acceleration;
-        self.ptr_table_u64 = ids.table_pointer;
-        self.push = ids.push;
-        self.ptr_push_u32 = ids.push_pointer;
-        for (scalar, pointer) in [(Scalar::U32, ids.words32), (Scalar::U64, ids.words64),
-                                  (Scalar::U8, ids.bytes), (Scalar::U16, ids.shorts)] {
-            if pointer != 0 {
-                self.physical_pointers.0[ScalarCode::from(scalar) as usize] = pointer;
-            }
-        }
-        ids
+        unsafe { shader_resources(input, host, self.streams); }
     }
     fn append_body<T>(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> (u64, T)) -> T {
         let body = unsafe { shader_body_tail(self.streams, capacity) };
@@ -1075,18 +980,16 @@ impl<'ir> Emitter<'ir> {
         let emitter = std::ptr::from_mut(self);
         // Both tables stay fixed after declarations and share the callback context's borrow.
         let types = unsafe { (&raw const (*emitter).types.0).cast::<u32>() };
-        let physical_pointers = unsafe { (&raw const (*emitter).physical_pointers.0).cast::<u32>() };
         ScalarHost {
             context: emitter.cast(),
             constant: scalar_constant,
             types,
-            physical_pointers,
             streams: unsafe { (*emitter).streams },
         }
     }
 
     fn address_scalar(&mut self, unit: Scalar, binding: usize, index: u32, word: u32) -> u32 {
-        self.page_address(unit, self.buffers[binding], index, word, 0)
+        self.page_address(unit, self.buffer_descriptors()[binding], index, word, 0)
     }
 
     fn page_address(&mut self, unit: Scalar, descriptor: u32, index: u32, word: u32, extra: u32) -> u32 {
@@ -1101,8 +1004,8 @@ impl<'ir> Emitter<'ir> {
 
     fn page_inputs(&self, descriptor: u32, index: u32, word: Option<u32>, extra: u32) -> PageInputs {
         PageInputs {
-            descriptor_pointer: self.ptr_table_u64,
-            page_pointer: self.physical_pointers[&Scalar::U64],
+            descriptor_pointer: self.resource_ids().table_pointer,
+            page_pointer: self.physical_pointer(Scalar::U64),
             descriptor, low: 0, high: 0, stride: 0, index,
             word: word.unwrap_or(0), has_word: u32::from(word.is_some()), extra, page_bytes: PAGE_BYTES,
         }
@@ -1112,7 +1015,7 @@ impl<'ir> Emitter<'ir> {
         &mut self, unit: Scalar, descriptor: u32, index: u32, word: Option<u32>, extra: u32,
     ) -> PageAddress {
         let input = self.page_inputs(descriptor, index, word, extra);
-        let result_pointer = self.physical_pointers[&unit];
+        let result_pointer = self.physical_pointer(unit);
         unsafe { prepare_page(input, result_pointer, self.scalar_host()) }
     }
     // 记录页不拆分记录。两端沿原物理地址与对齐复制全部字节。
@@ -1131,11 +1034,11 @@ impl<'ir> Emitter<'ir> {
         let count = stride / unit_bytes;
         let step = if count > 1 { self.constant(Scalar::U64, unit_bytes) } else { 0 };
         let source = self.page_input(
-            scalar, self.buffers[source_binding], self.index, None, 0,
+            scalar, self.buffer_descriptors()[source_binding], self.index, None, 0,
         );
         Some(RecordCopy {
             source,
-            target_descriptor: self.buffers[target_binding],
+            target_descriptor: self.buffer_descriptors()[target_binding],
             unit_type: self.types[&scalar],
             unit_bytes,
             count,
@@ -1535,21 +1438,7 @@ fn emit_shader(
         pointers: ScalarIds::default(),
         constants: ConstantIds::default(),
         streams: std::ptr::from_mut(&mut shader_streams),
-        buffers: Vec::new(),
-        accelerations: Vec::new(),
-        textures: Vec::new(),
-        texture_types: [SampledType::default(); 2],
-        vec4_type: 0,
-        acceleration_type: 0,
         ray_queries: &facts.ray_queries.rows,
-        ray_base: 0,
-        ray_types: [0; 2],
-        vec3_type: 0,
-        vec2_type: 0,
-        push: 0,
-        ptr_push_u32: 0,
-        physical_pointers: ScalarIds::default(),
-        ptr_table_u64: 0,
         u64_type: 0,
         index: 0,
         regs: Vec::new(),
@@ -1617,8 +1506,8 @@ fn emit_shader(
     let void = e.declare_scalars(float64, integer8, integer16);
     let u = e.types[&Scalar::U32];
     e.u64_type = e.types[&Scalar::U64];
-    let resources = e.declare_shader_resources(publishes_summary, single_group, argument_pass);
-    let ShaderResourceIds { ray_pointer, index_type: v3, global, num_groups, .. } = resources;
+    e.declare_shader_resources(publishes_summary, single_group, argument_pass);
+    let ShaderResourceIds { ray_pointer, index_type: v3, global, num_groups, .. } = *e.resource_ids();
     let (narrow_cells, wide_cells, scratch_words) = if pass == EntryPass::Main {
         let scratch_words = tile_width.map_or(0, |_| stage.tile_scratch_bytes() / 4);
         (tile_layout.extents.narrow as u64, tile_layout.extents.wide as u64, scratch_words)
@@ -1647,22 +1536,19 @@ fn emit_shader(
     let end = e.id();
     let finish = |mut e: Emitter<'_>, prepare: bool| {
         e.emit_control(2, |body| unsafe { end_shader_body(body) });
-        let global_inputs = [global, num_groups];
-        let workgroup_inputs = [e.push, shared, local_input];
-        let tile_inputs = [e.tile_shared, e.tile_shared64];
-        let parts: [&[u32]; 8] = [
-            &global_inputs, &e.buffers, &e.accelerations, &e.textures,
-            &workgroup_inputs, &subgroup_inputs, &e.subgroup_inputs, &tile_inputs,
-        ];
-        let interface_rows = parts.map(ShaderWords::borrow);
-        let interfaces = ShaderWords { data: interface_rows.as_ptr().cast(), count: interface_rows.len() as u64 };
+        let interfaces = ShaderEntryIds {
+            workgroup_inputs: [shared, local_input],
+            subgroup_inputs,
+            subgroup_builtins: e.subgroup_inputs,
+            tile_inputs: [e.tile_shared, e.tile_shared64],
+        };
         let input = ShaderEnvelope {
             bound: e.next_id(), ext: e.ext, entry: main, workgroup_width: e.workgroup_width,
             prepare: u32::from(prepare), features,
         };
-        let mut out = Vec::with_capacity(unsafe { shader_module_capacity(input, interfaces, e.streams) } as usize);
+        let mut out = Vec::with_capacity(unsafe { shader_module_capacity(input, e.streams) } as usize);
         unsafe {
-            let used = assemble_shader(input, interfaces, e.streams, out.as_mut_ptr());
+            let used = assemble_shader(input, &interfaces, e.streams, out.as_mut_ptr());
             out.set_len(used as usize);
         }
         Ok((out, shared_bytes))

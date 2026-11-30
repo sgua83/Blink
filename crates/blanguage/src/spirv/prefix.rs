@@ -33,8 +33,8 @@ impl Emitter<'_> {
     fn dispatch_push(&self, zero: u32) -> DispatchPush {
         DispatchPush {
             uint_type: self.types[&Scalar::U32],
-            pointer_type: self.ptr_push_u32,
-            block: self.push,
+            pointer_type: self.resource_ids().push_pointer,
+            block: self.resource_ids().push,
             zero,
         }
     }
@@ -71,7 +71,7 @@ impl Emitter<'_> {
         };
         let zero = self.constant(Scalar::U32, 0);
         let (descriptor, word) = prefix.map_or((0, None), |count| {
-            (self.buffers[count.binding], Some(count.word))
+            (self.buffer_descriptors()[count.binding], Some(count.word))
         });
         let input = DispatchArgumentInput {
             layout: self.dispatch_layout(),
@@ -98,10 +98,10 @@ impl Emitter<'_> {
 
     pub(super) fn dispatch_layout(&self) -> DispatchLayout {
         DispatchLayout {
-            table_pointer: self.ptr_table_u64,
-            page_pointer: self.physical_pointers[&Scalar::U64],
-            word_pointer: self.physical_pointers[&Scalar::U32],
-            descriptor: self.buffers[self.execution_buffers.indirect],
+            table_pointer: self.resource_ids().table_pointer,
+            page_pointer: self.physical_pointer(Scalar::U64),
+            word_pointer: self.physical_pointer(Scalar::U32),
+            descriptor: self.buffer_descriptors()[self.execution_buffers.indirect],
             width: self.workgroup_width,
             width_shift: SCAN_WIDTH.trailing_zeros(),
             record_bytes: DISPATCH_RECORD_BYTES as u32,
