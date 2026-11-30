@@ -387,8 +387,6 @@ unsafe extern "C" {
     pub fn compare_condition(left: SignatureNode, right: SignatureNode) -> i32;
     #[link_name = "bootstrap.signatures::compare_predicate"]
     pub fn compare_predicate(left: SignatureNode, right: SignatureNode) -> i32;
-    #[link_name = "bootstrap.signatures::same_signature"]
-    pub fn same_signature(left: SignatureNode, right: SignatureNode, left_contracts: *mut u64, right_contracts: *mut u64) -> bool;
 }
 unsafe extern "C" {
 #[link_name="bootstrap.ast_storage::create"] pub fn create(source:*mut c_void,length:u64)->StorageCreate;

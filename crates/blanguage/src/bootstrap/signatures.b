@@ -3,6 +3,11 @@ import bootstrap.ast_storage;
 import bootstrap.names;
 import codec.builtin_type;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
 T read_node<T>(StorageView store, u64 offset) on cpu {
     return unsafe_position<T>(unsafe_address(address_bits(store.nodes) + offset));
 }
@@ -192,8 +197,7 @@ bool same_value_parameter(StorageView left, ValueParameterNode a, StorageView ri
     return true;
 }
 
-extern "C" bool same_signature(SignatureNode left, SignatureNode right,
-    address left_contracts, address right_contracts) on cpu {
+extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu {
     StorageView a_store = left.storage;
     StorageView b_store = right.storage;
     FunctionNode a = read_node<FunctionNode>(a_store, left.offset);
@@ -228,17 +232,25 @@ extern "C" bool same_signature(SignatureNode left, SignatureNode right,
         if (first.access != second.access || text_order(a_store, first.name, b_store, second.name) != i32(0)) { return false; }
         index += 1u64;
     }
+    if (a.contracts.count == 0u64 || b.contracts.count == 0u64) {
+        return a.contracts.count == b.contracts.count;
+    }
+    handle heap = GetProcessHeap();
+    address left_contracts = HeapAlloc(heap, 0, (a.contracts.count + b.contracts.count) * size_of<u64>());
+    if (left_contracts == address()) { abort(); }
+    address right_contracts = offset_slot(left_contracts, a.contracts.count);
     u64 left_count = order_contracts(a_store, a.contracts, left_contracts);
     u64 right_count = order_contracts(b_store, b.contracts, right_contracts);
-    if (left_count != right_count) { return false; }
+    bool equal = left_count == right_count;
     index = 0u64;
-    while (index < left_count) {
+    while (equal && index < left_count) {
         u64 first = unsafe_position<u64>(offset_slot(left_contracts, index));
         u64 second = unsafe_position<u64>(offset_slot(right_contracts, index));
-        if (contract_order(a_store, first, b_store, second) != i32(0)) { return false; }
+        equal = contract_order(a_store, first, b_store, second) == i32(0);
         index += 1u64;
     }
-    return true;
+    HeapFree(heap, 0, left_contracts);
+    return equal;
 }
 
 extern "C" RecordMember record_member(SignatureNode record, address bytes, u64 length) on cpu {

@@ -146,6 +146,63 @@ extern "C" address provider(address loaded,address compiled,address source) on c
     return source;
 }
 
+void store_function_names(ModuleView module,Slice functions,address names,u64 first) on cpu {
+    u64 index=0u64;
+    while(index<functions.count){
+        u64 offset=member(module,functions,index);
+        FunctionNode function=node<FunctionNode>(module,offset);
+        u64 ordinal=first+index;
+        unsafe_position<FunctionName>(at(names,ordinal*size_of<FunctionName>()))=
+            FunctionName(text(module,function.name),ordinal);
+        index+=1u64;
+    }
+}
+
+address make_function_pairs(ModuleView interface,Slice declarations,ModuleView implementation,Slice definitions) on cpu {
+    u64 count=declarations.count+definitions.count;
+    u64 pair_bytes=count*size_of<u64>();
+    address pairs=HeapAlloc(GetProcessHeap(),0,pair_bytes+count*size_of<FunctionName>());
+    if(pairs==address()){abort();}
+    address names=at(pairs,pair_bytes);
+    store_function_names(interface,declarations,names,0u64);
+    store_function_names(implementation,definitions,names,declarations.count);
+    pair_functions(names,declarations.count,definitions.count,pairs);
+    return pairs;
+}
+
+bool check_function_declarations(LoadInput input,Slice declarations,Slice definitions,address pairs,address context,
+    cfn<void,address,LoadFailure,address,Span,NameBytes,NameBytes> report) on cpu
+    requires nonzero(report) {
+    NameBytes empty=NameBytes(address(),0u64);
+    u64 declaration_index=0u64;
+    while(declaration_index<declarations.count){
+        u64 offset=member(input.interface,declarations,declaration_index);
+        FunctionNode function=node<FunctionNode>(input.interface,offset);
+        if(function.kind!=2&&function.external.present==0){
+            NameBytes function_name=text(input.interface,function.name);
+            if(function.body.present!=0){
+                report(context,LoadFailure::InterfaceBody,input.interface.owner,function.span,empty,empty);return false;
+            }
+            if(input.compiled==0){
+                u64 paired_index=definitions.count;
+                if(address_bits(pairs)!=0u64){paired_index=unsafe_position<u64>(at(pairs,declaration_index*size_of<u64>()));}
+                if(paired_index>=definitions.count){
+                    report(context,LoadFailure::MissingBody,input.interface.owner,function.span,function_name,empty);return false;
+                }
+                u64 body_offset=member(input.implementation,definitions,paired_index);
+                let declaration=SignatureNode(input.interface.source.storage,offset);
+                let implementation=SignatureNode(input.implementation.source.storage,body_offset);
+                if(!same_signature(declaration,implementation)){
+                    FunctionNode body=node<FunctionNode>(input.implementation,body_offset);
+                    report(context,LoadFailure::Signature,input.implementation.owner,body.span,function_name,empty);return false;
+                }
+            }
+        }
+        declaration_index+=1u64;
+    }
+    return true;
+}
+
 extern "C" void load(LoadInput input,address context,
     cfn<bool,address> contains,
     cfn<void,address> enter,
@@ -153,22 +210,22 @@ extern "C" void load(LoadInput input,address context,
     cfn<Imported,address,u64> import_module,
     cfn<bool,address,NameBytes,u32> prepare,
     cfn<void,address,address,u64,u32> insert_type,
-    cfn<address,address> pair,
-    cfn<bool,address,address,u64,u64> signature,
     cfn<u32,address> requirement,
     cfn<void,address,address,u64,Optional<FunctionRef>,u32,u32,u32> insert_function,
     cfn<void,address,LoadFailure,address,Span,NameBytes,NameBytes> report) on cpu
     requires nonzero(contains) requires nonzero(enter) requires nonzero(imports)
     requires nonzero(import_module) requires nonzero(prepare) requires nonzero(insert_type)
-    requires nonzero(pair) requires nonzero(signature) requires nonzero(requirement)
+    requires nonzero(requirement)
     requires nonzero(insert_function) requires nonzero(report) {
     NameBytes empty=NameBytes(unsafe_address(0u64),0u64);
     ModuleNode interface=node<ModuleNode>(input.interface,input.interface.source.offset);
     NameBytes name=text(input.interface,interface.name);
     address source_owner=input.interface.owner;
+    Slice definitions=Slice(0u64,0u64);
     if(input.has_implementation!=0){
         source_owner=input.implementation.owner;
         ModuleNode body=node<ModuleNode>(input.implementation,input.implementation.source.offset);
+        definitions=body.functions;
         if(compare_name(text(input.implementation,body.name),name)!=0){
             report(context,LoadFailure::ModuleName,source_owner,Span(0u64,0u64),empty,empty);return;
         }
@@ -193,44 +250,20 @@ extern "C" void load(LoadInput input,address context,
     if(input.has_implementation!=0){
         if(!load_sets(input.implementation,context,prepare,insert_type,report)){return;}
     }
-    address pairs=pair(context);
-    u64 implementation_count=0u64;
-    if(input.has_implementation!=0){
-        ModuleNode implementation=node<ModuleNode>(input.implementation,input.implementation.source.offset);
-        implementation_count=implementation.functions.count;
+    address pairs=address();
+    if(interface.functions.count!=0u64&&definitions.count!=0u64){
+        pairs=make_function_pairs(input.interface,interface.functions,input.implementation,definitions);
     }
-    u64 declaration_index=0u64;
-    while(declaration_index<interface.functions.count){
-        u64 offset=member(input.interface,interface.functions,declaration_index);
-        FunctionNode function=node<FunctionNode>(input.interface,offset);
-        if(function.kind!=2&&function.external.present==0){
-            NameBytes function_name=text(input.interface,function.name);
-            if(function.body.present!=0){
-                report(context,LoadFailure::InterfaceBody,input.interface.owner,function.span,empty,empty);return;
-            }
-            if(input.compiled==0){
-                u64 paired_index=implementation_count;
-                if(address_bits(pairs)!=0u64){paired_index=unsafe_position<u64>(at(pairs,declaration_index*size_of<u64>()));}
-                if(paired_index>=implementation_count){
-                    report(context,LoadFailure::MissingBody,input.interface.owner,function.span,function_name,empty);return;
-                }
-                ModuleNode implementation=node<ModuleNode>(input.implementation,input.implementation.source.offset);
-                u64 body_offset=member(input.implementation,implementation.functions,paired_index);
-                if(!signature(context,input.implementation.owner,offset,body_offset)){
-                    FunctionNode body=node<FunctionNode>(input.implementation,body_offset);
-                    report(context,LoadFailure::Signature,input.implementation.owner,body.span,function_name,empty);return;
-                }
-            }
-        }
-        declaration_index+=1u64;
+    if(check_function_declarations(input,interface.functions,definitions,pairs,context,report)
+        &&load_functions(input.interface,input.interface,0,input.compiled,pairs,context,
+            prepare,requirement,insert_function,report)
+        &&input.has_implementation!=0){
+        load_functions(input.implementation,input.interface,1,input.compiled,pairs,context,
+            prepare,requirement,insert_function,report);
     }
-    if(!load_functions(input.interface,input.interface,0,input.compiled,pairs,context,
-        prepare,requirement,insert_function,report)){return;}
-    if(input.has_implementation!=0){
-        if(!load_functions(input.implementation,input.interface,1,input.compiled,pairs,context,
-            prepare,requirement,insert_function,report)){return;}
-    }
+    if(pairs!=address()){HeapFree(GetProcessHeap(),0,pairs);}
 }
+
 
 bool source_definition(FunctionNode definition) on cpu {
     return definition.kind != 2 && definition.external.present == 0;
@@ -318,6 +351,7 @@ extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,Sour
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
 
 const u32 CHECK_CONSTANT=1;
 const u32 CHECK_INTERFACE=2;

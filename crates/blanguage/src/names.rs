@@ -1,5 +1,4 @@
 //! Shared name spans and the original ordered name and dependency operations.
-use crate::syntax::{List, wire::FunctionNode};
 use std::{cell::UnsafeCell, ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]
 #[repr(C)]
@@ -27,11 +26,6 @@ impl<'a> ModuleName<'a> {
     }
 }
 
-#[repr(C)]
-struct FunctionName {
-    name: Bytes,
-    ordinal: u64,
-}
 unsafe extern "C" {
     #[link_name = "bootstrap.names::collect_external_module_names"]
     fn collect_external_module_names(
@@ -47,8 +41,6 @@ unsafe extern "C" {
     fn release_dependencies(path: *mut DependencyPath);
     #[link_name = "bootstrap.names::order_imports"]
     fn order_imports(names: *mut Bytes, count: u64) -> u64;
-    #[link_name = "bootstrap.names::pair_functions"]
-    fn pair_functions(names: *mut FunctionName, declarations: u64, implementations: u64, output: *mut u64);
 }
 
 #[repr(C)]
@@ -119,26 +111,6 @@ pub(crate) fn module_imports(
     names.into_iter().map(|name| unsafe { name.text() }.to_owned()).collect()
 }
 
-
-pub(crate) fn function_pairs(
-    declarations: &List<FunctionNode>,
-    implementations: Option<&List<FunctionNode>>,
-) -> Option<Vec<u64>> {
-    let implementations = implementations?;
-    if declarations.is_empty() || implementations.is_empty() {
-        return None;
-    }
-    let mut names = declarations.iter().chain(implementations.iter()).enumerate()
-        .map(|(ordinal, function)| FunctionName { name: Bytes::new(function.name()), ordinal: ordinal as u64 })
-        .collect::<Vec<_>>();
-    // The two lists retain the source storage through this synchronous call.
-    // Each row receives the first matching index in the other list, or the length of that list.
-    let mut pairs = vec![0; names.len()];
-    unsafe {
-        pair_functions(names.as_mut_ptr(), declarations.len() as u64, implementations.len() as u64, pairs.as_mut_ptr());
-    }
-    Some(pairs)
-}
 
 unsafe extern "C" fn next_module_reference<'a, I: Iterator<Item = &'a str>>(source: *mut c_void) -> Bytes {
     let references = unsafe { &mut *source.cast::<I>() };

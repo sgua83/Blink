@@ -50,8 +50,6 @@ unsafe extern "C" {
         import_module: unsafe extern "C" fn(*mut c_void, u64) -> Imported,
         prepare: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> bool,
         insert_type: unsafe extern "C" fn(*mut c_void, *const c_void, u64, u32),
-        pair: unsafe extern "C" fn(*mut c_void) -> *const u64,
-        signature: unsafe extern "C" fn(*mut c_void, *const c_void, u64, u64) -> bool,
         requirement: unsafe extern "C" fn(*mut c_void) -> u32,
         insert_function: unsafe extern "C" fn(*mut c_void, *const c_void, u64, wire::Optional<wire::FunctionRef>, u32, u32, u32),
         report: unsafe extern "C" fn(*mut c_void, LoadFailure, *const c_void, wire::Span, Bytes, Bytes),
@@ -63,7 +61,6 @@ struct Loaded {
     implementation: Option<Arc<syntax::Module>>,
     imports: Arc<[String]>,
     captured_imports: Option<Arc<[String]>>,
-    pairs: Option<Vec<u64>>,
     key: String,
 }
 struct Context<'a> {
@@ -132,20 +129,6 @@ unsafe extern "C" fn insert_type(raw: *mut c_void, owner: *const c_void, offset:
         context.world.type_sets.insert(&key, (module.root.child::<wire::TypeSetNode>(offset),
             module.source.clone(), data.interface.name().to_owned(), data.imports.clone()));
     }
-}
-unsafe extern "C" fn pair(raw: *mut c_void) -> *const u64 {
-    let context = unsafe { context(raw) };
-    let data = &mut context.data;
-    let implementations = data.implementation.as_ref().map(|module| module.functions());
-    data.pairs = crate::names::function_pairs(&data.interface.functions(), implementations.as_ref());
-    data.pairs.as_ref().map_or(std::ptr::null(), |pairs| pairs.as_ptr())
-}
-unsafe extern "C" fn signature(raw: *mut c_void, owner: *const c_void, declaration: u64, implementation: u64) -> bool {
-    let context = unsafe { context(raw) };
-    let data = &context.data;
-    let interface = data.interface.root.child::<wire::FunctionNode>(declaration);
-    let body = unsafe { source_module(owner) }.root.child::<wire::FunctionNode>(implementation);
-    interface.same_signature(&body)
 }
 unsafe extern "C" fn requirement(raw: *mut c_void) -> u32 {
     let context = unsafe { context(raw) };
@@ -260,7 +243,7 @@ fn load_provider<'a>(
     };
     let mut context = Context { root, world, imported, inputs, compiled,
         data: Loaded { interface, implementation, imports: Arc::from([]), captured_imports,
-            pairs: None, key: String::new() }, error: None };
+            key: String::new() }, error: None };
     let interface = ModuleView::new(&context.data.interface);
     let input = LoadInput { interface,
         implementation: context.data.implementation.as_deref().map_or(interface, ModuleView::new),
@@ -268,7 +251,7 @@ fn load_provider<'a>(
         compiled: u32::from(compiled.is_some()),
     };
     unsafe { load_b(input, (&mut context as *mut Context<'_>).cast(),
-        contains, enter, imports, import_module, prepare, insert_type, pair, signature, requirement, insert_function, report); }
+        contains, enter, imports, import_module, prepare, insert_type, requirement, insert_function, report); }
     match context.error.take() {
         Some(error) => Err(error),
         None => Ok(context.world.modules[context.data.interface.name()].interface.as_ref()),

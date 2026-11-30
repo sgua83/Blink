@@ -32,14 +32,12 @@ extern "C" void load(LoadInput input,address context,
     cfn<Imported,address,u64> import_module,
     cfn<bool,address,NameBytes,u32> prepare,
     cfn<void,address,address,u64,u32> insert_type,
-    cfn<address,address> pair,
-    cfn<bool,address,address,u64,u64> signature,
     cfn<u32,address> requirement,
     cfn<void,address,address,u64,Optional<FunctionRef>,u32,u32,u32> insert_function,
     cfn<void,address,LoadFailure,address,Span,NameBytes,NameBytes> report) on cpu
     requires nonzero(contains) requires nonzero(enter) requires nonzero(imports)
     requires nonzero(import_module) requires nonzero(prepare) requires nonzero(insert_type)
-    requires nonzero(pair) requires nonzero(signature) requires nonzero(requirement)
+    requires nonzero(requirement)
     requires nonzero(insert_function) requires nonzero(report);
 
 enum ModuleEntry:u32 { Native=0; DomainProgram=1; Check=2; Reject=3; };

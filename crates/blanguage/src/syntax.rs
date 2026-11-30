@@ -349,16 +349,6 @@ impl MatchArm {pub fn binding(&self)->Option<&str>{let value=self.row().binding;
 impl Param {pub fn access(&self)->crate::ast::Access{self.row().access}}
 impl Contract {pub fn kind(&self)->crate::ast::ContractKind{self.row().kind}}
 impl Function {pub fn signature_end(&self)->usize{self.row().signature_end as usize} pub fn kind(&self)->crate::ast::FunctionKind{self.row().kind} pub fn target(&self)->crate::ast::Target{self.row().target} pub fn c_abi(&self)->bool{self.row().c_abi!=0}}
-impl Function {
-    pub(crate) fn same_signature(&self, other: &Self) -> bool {
-        let mut left = Vec::<u64>::with_capacity(self.row().contracts.count as usize);
-        let mut right = Vec::<u64>::with_capacity(other.row().contracts.count as usize);
-        // B initializes and sorts these scratch offsets while both source owners stay live.
-        unsafe {
-            wire::same_signature(self.signature_node(), other.signature_node(), left.as_mut_ptr(), right.as_mut_ptr())
-        }
-    }
-}
 impl Module {
     pub fn name(&self)->&str {self.root.owner.text(self.root.row().name)}
     pub fn imports(&self)->impl ExactSizeIterator<Item=&str>{self.root.owner.array::<wire::Text>(self.root.row().imports).iter().map(|&text|self.root.owner.text(text))}
