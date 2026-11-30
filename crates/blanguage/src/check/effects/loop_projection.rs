@@ -314,6 +314,154 @@ fn record_components(
 #[derive(Default)]
 struct LoopMemoryUse { raw: u32, deferred: u32 }
 
+#[repr(C)]
+struct LoopProofHost {
+    context: *mut std::ffi::c_void,
+    deferred: unsafe extern "C" fn(*mut std::ffi::c_void),
+    external: unsafe extern "C" fn(*mut std::ffi::c_void),
+    forget: unsafe extern "C" fn(*mut std::ffi::c_void, u32),
+}
+
+#[repr(C)]
+struct LoopProofWords {
+    context: *const Ty,
+    count: usize,
+    word: unsafe extern "C" fn(*const Ty, usize) -> u32,
+}
+
+impl LoopProofWords {
+    fn new(ty: &Ty) -> Self {
+        unsafe extern "C" fn word(ty: *const Ty, component: usize) -> u32 {
+            let ty = unsafe { &*ty };
+            ty.components[component].1
+        }
+        Self { context: ty, count: ty.components.len(), word }
+    }
+}
+
+#[repr(C)]
+struct LoopProofMetadata {
+    context: *const std::ffi::c_void,
+    count: usize,
+    range: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopBytes,
+}
+
+impl LoopProofMetadata {
+    fn new(ranges: &&[std::ops::Range<u32>]) -> Self {
+        unsafe extern "C" fn range(context: *const std::ffi::c_void, index: usize) -> LoopBytes {
+            let ranges = unsafe { &*context.cast::<&[std::ops::Range<u32>]>() };
+            LoopBytes { begin: ranges[index].start.into(), end: ranges[index].end.into() }
+        }
+        Self { context: std::ptr::from_ref(ranges).cast(), count: ranges.len(), range }
+    }
+}
+
+#[repr(C)]
+struct LoopProofField { word: u32, present: u32 }
+
+#[repr(C)]
+struct LoopProofFields {
+    context: *const std::ffi::c_void,
+    count: usize,
+    field: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopProofField,
+}
+
+impl LoopProofFields {
+    fn new(fields: &&[(u32, &Ty)]) -> Self {
+        unsafe extern "C" fn field(context: *const std::ffi::c_void, index: usize) -> LoopProofField {
+            let fields = unsafe { &*context.cast::<&[(u32, &Ty)]>() };
+            let (word, field) = fields[index];
+            LoopProofField { word, present: field.is_address().into() }
+        }
+        Self { context: std::ptr::from_ref(fields).cast(), count: fields.len(), field }
+    }
+}
+
+#[repr(C)]
+struct LoopProofOutput {
+    context: *mut std::ffi::c_void,
+    apply: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+}
+
+fn project_loop_proof<F: FnMut(usize)>(mut apply: F, project: impl FnOnce(LoopProofOutput)) {
+    unsafe extern "C" fn write<F: FnMut(usize)>(context: *mut std::ffi::c_void, component: usize) {
+        unsafe { (&mut *context.cast::<F>())(component) };
+    }
+    project(LoopProofOutput { context: std::ptr::from_mut(&mut apply).cast(), apply: write::<F> });
+}
+
+struct LoopProofApply<'a> {
+    name: &'a str,
+    binding: &'a mut Binding,
+    entry: Option<&'a Binding>,
+    scope: usize,
+    inputs: &'a mut Vec<view::InputSlot>,
+    borrowed: Option<ValueIdentity>,
+    parts: &'a [usize],
+    locals: &'a LoopSlots,
+}
+
+impl LoopProofApply<'_> {
+    unsafe extern "C" fn deferred(context: *mut std::ffi::c_void) {
+        let host = unsafe { &mut *context.cast::<Self>() };
+        let Some(entry) = host.entry else { return; };
+        view::for_each_data_path(entry, |path, data, _| {
+            let Some(value) = data.elements.known().and_then(returns::Returned::view_value) else { return; };
+            let Some(target) = view::data_at_mut(host.binding, path).and_then(|data| data.elements.known_mut())
+                .and_then(returns::Returned::view_value_mut) else { return; };
+            let metadata = address::resource_metadata(&value.ty, view::resource_paths(&value.ty).into_iter()
+                .filter(|fields| application::model_data(data.elements.known(), fields).is_some()).collect());
+            let ranges = metadata.as_slice();
+            project_loop_proof(|component| {
+                let scalar = value.ty.components[component].0;
+                target.proof.forget_value(&[component], target.ty.components.len());
+                let id = flow::LoopContext::write_value_input(host.inputs, host.scope, host.name,
+                    Some(path.to_vec()), component, scalar);
+                target.proof = std::mem::take(&mut target.proof).with_component_identity(component, id);
+            }, |output| unsafe {
+                loop_deferred_components(LoopProofWords::new(&value.ty), LoopProofMetadata::new(&ranges), output);
+            });
+            target.constant = None;
+            target.uniform = false;
+        });
+    }
+
+    unsafe extern "C" fn external(context: *mut std::ffi::c_void) {
+        let host = unsafe { &mut *context.cast::<Self>() };
+        let Some((proof, _, storage)) = host.binding.proof_storage() else { return; };
+        let ty = storage.ty();
+        let fields = ty.borrow_fields();
+        let fields = fields.as_slice();
+        project_loop_proof(|component| proof.mark_external_borrow(component), |output| unsafe {
+            loop_external_components(host.parts.as_ptr(), host.parts.len(), LoopProofWords::new(ty),
+                LoopProofFields::new(&fields), output);
+        });
+    }
+
+    unsafe extern "C" fn forget(context: *mut std::ffi::c_void, loop_inputs: u32) {
+        let host = unsafe { &mut *context.cast::<Self>() };
+        match host.binding {
+            Binding::Owned(owner) => {
+                let ty = owner.place.ty();
+                owner.uniform = false;
+                owner.proof.forget_value(host.parts, ty.components.len());
+                if loop_inputs != 0 && let Place::Local(_, slots, ..) = owner.place.storage() {
+                    project_loop_proof(|component| {
+                        let scalar = ty.components[component].0;
+                        let id = flow::LoopContext::write_value_input(host.inputs, host.scope, host.name,
+                            None, component, scalar);
+                        owner.proof = std::mem::take(&mut owner.proof).with_component_identity(component, id);
+                    }, |output| unsafe {
+                        loop_local_inputs(host.parts.as_ptr(), host.parts.len(), slots.as_ptr(), host.locals, output);
+                    });
+                }
+            }
+            Binding::OwnedValue(owner) => owner.invalidate_components(host.parts, host.borrowed),
+            _ => {}
+        }
+    }
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::advance_loop_projection"]
     fn advance_loop_projection(cursor: &mut LoopProjectionCursor, storage: &mut LoopStorage,
@@ -346,14 +494,16 @@ unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::advance_loop_components"]
     fn advance_loop_components(cursor: &mut LoopComponentCursor, owner: &LoopComponentOwner,
         count: usize, writes: LoopComponentInput, same_element: u32) -> LoopComponentRequest;
-    #[link_name = "bootstrap.source_writes::loop_deferred_input"]
-    fn loop_deferred_input(deferred: u32, view_scope: u32) -> u32;
-    #[link_name = "bootstrap.source_writes::loop_metadata_contains"]
-    fn loop_metadata_contains(begin: u32, size: u32, word: u32) -> u32;
-    #[link_name = "bootstrap.source_writes::loop_external_proof"]
-    fn loop_external_proof(raw: u32, view_scope: u32) -> u32;
-    #[link_name = "bootstrap.source_writes::loop_local_input"]
-    fn loop_local_input(view_scope: u32, entry: u32, direct: u32) -> u32;
+    #[link_name = "bootstrap.source_writes::apply_loop_proof"]
+    fn apply_loop_proof(raw: u32, deferred: u32, scoped: u32, entry: u32, count: usize, host: LoopProofHost);
+    #[link_name = "bootstrap.source_writes::loop_deferred_components"]
+    fn loop_deferred_components(layout: LoopProofWords, metadata: LoopProofMetadata, output: LoopProofOutput);
+    #[link_name = "bootstrap.source_writes::loop_external_components"]
+    fn loop_external_components(selected: *const usize, count: usize, layout: LoopProofWords,
+        fields: LoopProofFields, output: LoopProofOutput);
+    #[link_name = "bootstrap.source_writes::loop_local_inputs"]
+    fn loop_local_inputs(selected: *const usize, count: usize, slots: *const usize, locals: &LoopSlots,
+        output: LoopProofOutput);
 }
 
 impl Builder<'_> {
@@ -667,67 +817,22 @@ impl Builder<'_> {
         modified: &BTreeMap<String, BTreeSet<usize>>,
     ) {
         let context = self.loop_contexts.last_mut().unwrap();
-        let view_scope = u32::from(context.view_scope.is_some());
+        let scoped = u32::from(context.view_scope.is_some());
+        let scope = context.view_scope.unwrap_or_default();
         for (name, binding) in &mut self.env {
-            if unsafe { loop_deferred_input(memory.deferred, view_scope) } != 0 {
-                let mut paths = Vec::new();
-                if let Some(entry) = context.entry.env.get(name) {
-                    view::for_each_data_path(entry, |path, data, _| {
-                        let Some(value) = data.elements.known().and_then(returns::Returned::view_value) else { return; };
-                        let metadata = address::resource_metadata(&value.ty, view::resource_paths(&value.ty).into_iter()
-                            .filter(|fields| application::model_data(data.elements.known(), fields).is_some()).collect());
-                        let components = value.ty.components.iter().enumerate().filter_map(|(component, (scalar, word))| {
-                            (!metadata.iter().any(|range| unsafe { loop_metadata_contains(range.start, range.end, *word) } != 0))
-                                .then_some((component, *scalar))
-                        }).collect::<Vec<_>>();
-                        paths.push((path.to_vec(), components));
-                    });
-                }
-                for (path, components) in paths {
-                    let Some(target) = view::data_at_mut(binding, &path).and_then(|data| data.elements.known_mut())
-                        .and_then(returns::Returned::view_value_mut) else { continue; };
-                    for (component, scalar) in components {
-                        target.proof.forget_value(&[component], target.ty.components.len());
-                        let id = context.value_input(name, Some(path.clone()), component, scalar);
-                        target.proof = std::mem::take(&mut target.proof).with_component_identity(component, id);
-                    }
-                    target.constant = None;
-                    target.uniform = false;
-                }
-            }
-            let Some(components) = modified.get(name) else { continue; };
-            let components: Vec<_> = components.iter().copied().collect();
-            // Inputs with a view scope receive actual writes through their backedges.
-            if unsafe { loop_external_proof(memory.raw, view_scope) } != 0
-                && let Some((proof, _, storage)) = binding.proof_storage()
-            {
-                for (offset, field) in storage.ty().borrow_fields() {
-                    if field.is_address() {
-                        let component = storage.ty().components.iter().position(|(_, at)| *at == offset).unwrap();
-                        if components.contains(&component) {
-                            proof.mark_external_borrow(component);
-                        }
-                    }
-                }
-            }
-            match binding {
-                Binding::Owned(owner) => {
-                    owner.uniform = false;
-                    owner.proof.forget_value(&components, owner.place.ty().components.len());
-                    if let Place::Local(_, slots, ..) = owner.place.storage() {
-                        let entry = u32::from(context.entry.env.contains_key(name));
-                        for component in components {
-                            if unsafe { loop_local_input(view_scope, entry, effect.locals.contains(&slots[component]).into()) } != 0 {
-                                let scalar = owner.place.ty().components[component].0;
-                                let id = context.value_input(name, None, component, scalar);
-                                owner.proof = std::mem::take(&mut owner.proof).with_component_identity(component, id);
-                            }
-                        }
-                    }
-                }
-                Binding::OwnedValue(owner) => owner.invalidate_components(&components, borrowed_data),
-                _ => {}
-            }
+            let entry = context.entry.env.get(name);
+            let parts = modified.get(name).map(|parts| parts.iter().copied().collect::<Vec<_>>()).unwrap_or_default();
+            let mut apply = LoopProofApply {
+                name, binding, entry, scope, inputs: &mut context.view_inputs,
+                borrowed: borrowed_data, parts: &parts, locals: &effect.locals,
+            };
+            let host = LoopProofHost {
+                context: std::ptr::from_mut(&mut apply).cast(),
+                deferred: LoopProofApply::deferred,
+                external: LoopProofApply::external,
+                forget: LoopProofApply::forget,
+            };
+            unsafe { apply_loop_proof(memory.raw, memory.deferred, scoped, entry.is_some().into(), parts.len(), host) };
         }
     }
 }

@@ -224,11 +224,23 @@ impl LoopContext {
         self.names.contains(name) || self.iterator.as_ref().is_some_and(|(iterator, _)| iterator == name)
     }
 
-    pub(super) fn value_input(&mut self,name:&str,contents:Option<Vec<usize>>,component:usize,scalar:Scalar)->ValueIdentity {
-        let index=self.view_inputs.iter().position(|slot|matches!(slot,InputSlot::Value{name:target,contents:path,component:part,..}if target==name&&path==&contents&&*part==component)).unwrap_or(self.view_inputs.len());
-        let identity=ValueIdentity::LoopValue(self.view_scope.unwrap(),index);
-        let slot=InputSlot::Value{name:name.to_owned(),contents,component,identity:Some((identity,scalar))};
-        if index==self.view_inputs.len(){self.view_inputs.push(slot);}else{self.view_inputs[index]=slot;}
+    pub(super) fn value_input(&mut self, name: &str, contents: Option<Vec<usize>>, component: usize,
+        scalar: Scalar) -> ValueIdentity {
+        Self::write_value_input(&mut self.view_inputs, self.view_scope.unwrap(), name, contents, component, scalar)
+    }
+
+    pub(super) fn write_value_input(inputs: &mut Vec<view::InputSlot>, scope: usize, name: &str,
+        contents: Option<Vec<usize>>, component: usize, scalar: Scalar) -> ValueIdentity {
+        let index = inputs.iter().position(|slot| matches!(slot,
+            InputSlot::Value { name: target, contents: path, component: part, .. }
+                if target == name && path == &contents && *part == component)).unwrap_or(inputs.len());
+        let identity = ValueIdentity::LoopValue(scope, index);
+        let slot = InputSlot::Value { name: name.to_owned(), contents, component, identity: Some((identity, scalar)) };
+        if index == inputs.len() {
+            inputs.push(slot);
+        } else {
+            inputs[index] = slot;
+        }
         identity
     }
 }

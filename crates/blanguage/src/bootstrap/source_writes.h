@@ -197,10 +197,27 @@ struct LoopComponentInput { address context; cfn<LoopWriteKind,address,usize> ki
 extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCursor cursor,
     read LoopComponentOwner owner, usize count, LoopComponentInput writes, u32 same_element) on cpu
     requires nonzero(writes.kind);
-extern "C" u32 loop_deferred_input(u32 deferred, u32 view_scope) on cpu;
-extern "C" u32 loop_metadata_contains(u32 begin, u32 end, u32 word) on cpu;
-extern "C" u32 loop_external_proof(u32 raw, u32 view_scope) on cpu;
-extern "C" u32 loop_local_input(u32 view_scope, u32 entry, u32 direct) on cpu;
+struct LoopProofHost {
+    address context;
+    cfn<void,address> deferred;
+    cfn<void,address> external;
+    cfn<void,address,u32> forget;
+};
+struct LoopProofWords { address context; usize count; cfn<u32,address,usize> ensures memory(read) word; };
+struct LoopProofMetadata { address context; usize count; cfn<LoopBytes,address,usize> ensures memory(read) range; };
+struct LoopProofField { u32 word; u32 present; };
+struct LoopProofFields { address context; usize count; cfn<LoopProofField,address,usize> ensures memory(read) field; };
+struct LoopProofOutput { address context; cfn<void,address,usize> apply; };
+extern "C" void apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry,
+    usize count, LoopProofHost host) on cpu
+    requires nonzero(host.deferred) requires nonzero(host.external) requires nonzero(host.forget);
+extern "C" void loop_deferred_components(LoopProofWords layout, LoopProofMetadata metadata, LoopProofOutput output) on cpu
+    requires nonzero(layout.word) requires nonzero(metadata.range) requires nonzero(output.apply);
+extern "C" void loop_external_components(address selected, usize count, LoopProofWords layout,
+    LoopProofFields fields, LoopProofOutput output) on cpu
+    requires nonzero(layout.word) requires nonzero(fields.field) requires nonzero(output.apply);
+extern "C" void loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals,
+    LoopProofOutput output) on cpu requires nonzero(output.apply);
 
 extern "C" bool numeric_contains_expression(SignatureNode root, SignatureNode selected) on cpu;
 extern "C" bool numeric_contains_statement(SignatureNode root, SignatureNode selected) on cpu;

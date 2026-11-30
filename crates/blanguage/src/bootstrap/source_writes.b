@@ -310,20 +310,67 @@ extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCurso
     return LoopComponentRequest(0u64, LoopComponentWrite::Done);
 }
 
-extern "C" u32 loop_deferred_input(u32 deferred, u32 view_scope) on cpu {
-    return u32(deferred != 0 && view_scope != 0);
+extern "C" void apply_loop_proof(u32 raw, u32 deferred, u32 scoped, u32 entry,
+    usize count, LoopProofHost host) on cpu
+    requires nonzero(host.deferred) requires nonzero(host.external) requires nonzero(host.forget) {
+    if (scoped != 0 && deferred != 0) { host.deferred(host.context); }
+    if (count == 0u64) { return; }
+    if (scoped == 0 && raw != 0) { host.external(host.context); }
+    host.forget(host.context, u32(scoped != 0 && entry != 0));
 }
 
-extern "C" u32 loop_metadata_contains(u32 begin, u32 end, u32 word) on cpu {
-    return u32(begin <= word && word < end);
+usize proof_component(address components, usize index) on cpu {
+    return unsafe_position<usize>(unsafe_address(address_bits(components) + index * size_of<usize>()));
 }
 
-extern "C" u32 loop_external_proof(u32 raw, u32 view_scope) on cpu {
-    return u32(raw != 0 && view_scope == 0);
+extern "C" void loop_deferred_components(LoopProofWords layout, LoopProofMetadata metadata,
+    LoopProofOutput output) on cpu
+    requires nonzero(layout.word) requires nonzero(metadata.range) requires nonzero(output.apply) {
+    usize component = 0u64;
+    while (component < layout.count) {
+        let word = u64(layout.word(layout.context, component));
+        usize index = 0u64;
+        while (index < metadata.count) {
+            let range = metadata.range(metadata.context, index);
+            if (range.begin <= word && word < range.end) { break; }
+            index += 1u64;
+        }
+        if (index == metadata.count) { output.apply(output.context, component); }
+        component += 1u64;
+    }
 }
 
-extern "C" u32 loop_local_input(u32 view_scope, u32 entry, u32 direct) on cpu {
-    return u32(view_scope != 0 && entry != 0 && direct == 0);
+extern "C" void loop_external_components(address selected, usize count, LoopProofWords layout,
+    LoopProofFields fields, LoopProofOutput output) on cpu
+    requires nonzero(layout.word) requires nonzero(fields.field) requires nonzero(output.apply) {
+    usize index = 0u64;
+    while (index < fields.count) {
+        let field = fields.field(fields.context, index);
+        index += 1u64;
+        if (field.present == 0) { continue; }
+        usize component = 0u64;
+        while (layout.word(layout.context, component) != field.word) { component += 1u64; }
+        usize candidate = 0u64;
+        while (candidate < count) {
+            if (proof_component(selected, candidate) == component) {
+                output.apply(output.context, component);
+                break;
+            }
+            candidate += 1u64;
+        }
+    }
+}
+
+extern "C" void loop_local_inputs(address selected, usize count, address slots, read OrderedTree locals,
+    LoopProofOutput output) on cpu requires nonzero(output.apply) {
+    usize index = 0u64;
+    while (index < count) {
+        let component = proof_component(selected, index);
+        if (find_loop_slot(locals, proof_component(slots, component)).order != 0) {
+            output.apply(output.context, component);
+        }
+        index += 1u64;
+    }
 }
 
 address at(address base, u64 offset) on cpu {
