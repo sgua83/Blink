@@ -1395,18 +1395,7 @@ impl Fact {
 fn equality_roots(facts: &Facts) -> EqualityRoots { equality::roots(facts) }
 impl Proof {
     fn extend_equalities(&mut self, roots: &EqualityRoots) {
-        for origins in &mut self.origins {
-            let groups: BTreeSet<_> = origins
-                .iter()
-                .filter_map(|id| roots.get(id))
-                .copied()
-                .collect();
-            for (id, root) in roots {
-                if groups.contains(root) && !origins.contains(id) {
-                    origins.push(*id);
-                }
-            }
-        }
+        roots.extend_proof_origins(&mut self.origins);
     }
 }
 pub(super) const INTEGER_DIVISOR_MESSAGE:&str="整数除数的每个分量都必须是非零常量或在当前作用域已证明非零的值";

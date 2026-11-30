@@ -8,6 +8,16 @@ address origin_at(address records,usize index) on cpu {
     return unsafe_address(address_bits(records)+index*size_of<IdentityKey>());
 }
 
+bool origin_list_contains(address list,address identity) on cpu {
+    let row=unsafe_position<OrderedTree>(list);
+    usize index=0u64;
+    while(index<row.count){
+        if(order_identity(origin_at(row.records,index),identity)==0){return true;}
+        index+=1u64;
+    }
+    return false;
+}
+
 extern "C" void origin_list_insert(address list,usize index,address identity) on cpu {
     ordered_tree_prepare(list,size_of<IdentityKey>());
     OrderedTree current=unsafe_position<OrderedTree>(list);
@@ -78,16 +88,7 @@ extern "C" void origin_rows_ensure_registers(address rows,address registers,usiz
         address identity=unsafe_address(address_bits(address_of(key)));
         address slot=origin_row(rows,component);
         OrderedTree row=unsafe_position<OrderedTree>(slot);
-        bool present=false;
-        usize index=0u64;
-        while(index<row.count){
-            if(order_identity(origin_at(row.records,index),identity)==0){
-                present=true;
-                break;
-            }
-            index+=1u64;
-        }
-        if(!present){origin_list_insert(slot,row.count,identity);}
+        if(!origin_list_contains(slot,identity)){origin_list_insert(slot,row.count,identity);}
         component+=1u64;
     }
 }

@@ -87,6 +87,58 @@ extern "C" OutputBindingEntry next_output_binding(address owner,address cursor) 
         unsafe_address(address_bits(address_of(unsafe_position<OutputBindingCell>(cell).target))));
 }
 
+struct ProofEqualityGroup { OrderedNode links; address representative; };
+
+extern "C" i32 order_proof_equality_group(address key,address entry) on cpu {
+    return order_identity(key,unsafe_position<address>(entry));
+}
+
+void collect_proof_equality_groups(address row,address roots,address groups) on cpu {
+    let origins=unsafe_position<OrderedTree>(row);
+    usize index=0u64;
+    while(index<origins.count){
+        let identity=unsafe_address(address_bits(origins.records)+index*size_of<IdentityKey>());
+        let root=find_output_binding(roots,identity);
+        if(root!=address()){
+            let place=ordered_tree_seek(groups,size_of<ProofEqualityGroup>(),root,c_function(order_proof_equality_group));
+            if(place.entry==address()){
+                let slot=ordered_tree_insert_slot(groups,size_of<ProofEqualityGroup>(),place.parent,place.order);
+                unsafe_position<address>(slot)=root;
+            }
+        }
+        index+=1u64;
+    }
+}
+
+void append_proof_equality_members(address row,address roots,address groups) on cpu {
+    u64 cursor=0u64;
+    while(true){
+        let member=next_output_binding(roots,address_of(cursor));
+        if(member.source==address()){return;}
+        let place=ordered_tree_seek(groups,size_of<ProofEqualityGroup>(),member.target,c_function(order_proof_equality_group));
+        if(place.entry!=address()&&!origin_list_contains(row,member.source)){
+            origin_list_insert(row,unsafe_position<OrderedTree>(row).count,member.source);
+        }
+    }
+}
+
+extern "C" void extend_proof_origins(address roots,address rows) on cpu {
+    if(unsafe_position<OrderedTree>(roots).count==0u64){return;}
+    OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
+    usize component=0u64;
+    while(component<unsafe_position<OrderedTree>(rows).count){
+        let row=origin_row(rows,component);
+        collect_proof_equality_groups(row,roots,address_of(groups));
+        if(groups.count!=0u64){
+            append_proof_equality_members(row,roots,address_of(groups));
+            groups.root=0u64;
+            groups.count=0u64;
+        }
+        component+=1u64;
+    }
+    fact_tree_clear(address_of(groups));
+}
+
 extern "C" void copy_output_bindings(address original,address output) on cpu {
     ordered_tree_copy(original,output,size_of<OutputBindingCell>());
 }
