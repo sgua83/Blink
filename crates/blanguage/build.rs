@@ -179,6 +179,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                     &["build_schedule", "names", "path_core", "proof_facts"]
                 }
                 "build_digest" => &["text_core"],
+                "stack_report" => &["names"],
                 "pe" => &["coff_read", "combine"],
                 "parser" => &["unicode_scalar", "lexer", "ast_storage"],
                 _ => &[],

@@ -13,6 +13,15 @@ enum StackBudget:u32 { NotSupplied=0; LocalExceeds=1; UpperFits=2; UpperExceeds=
 struct StackAmount { u64 low; u64 high; };
 struct StackMetric { StackAmount amount; u32 closed; u32 upper; StackBudget capacity; };
 struct StackScratch { u64 pending; u64 ready; };
+enum StackLabels:u32 { Reasons=0; Callees=1; };
+struct StackReport {
+    StackName name;
+    u64 budget;
+    u64 reserve;
+    u32 has_budget;
+    u32 has_reserve;
+    u32 runtime;
+};
 struct StackHost {
     cfn<StackFrame,address,u64> frame;
     cfn<StackCall,address,u64,u64> call;
@@ -26,13 +35,19 @@ struct StackHost {
     cfn<void,address,u64,StackNotice,StackCall> notice;
     cfn<void,address,u64,u64> union_unknown;
     cfn<u32,address,u64> unknown_empty;
+    cfn<u32,address,u64,StackLabels,address,cfn<void,address,address,u64>,
+        cfn<void,address,StackName,u32,cfn<void,address,address,u64>> requires nonzero(argument3)>
+        requires nonzero(argument4) labels;
+    cfn<void,address,address,u64> append;
 };
-// The original object and containers stay with this synchronous caller. Metrics
-// are its final rows; scratch has one pending count and queue slot per frame.
-extern "C" void analyze(address context,u64 frames,u64 symbols,u32 has_budget,u64 budget,
-    address metrics,address scratch,StackHost host) on cpu
+// The object and label sets are borrowed through the synchronous report.
+// Each frame has a metric, scratch slot and borrowed name. After traversal,
+// the report reuses the scratch prefix for sorted frame ordinals.
+extern "C" void report(address context,u64 frames,u64 symbols,StackReport input,
+    address metrics,address scratch,address names,address output,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call)
     requires nonzero(host.register_frame) requires nonzero(host.register_symbol)
     requires nonzero(host.symbol) requires nonzero(host.position) requires nonzero(host.edge)
     requires nonzero(host.parent_count) requires nonzero(host.parent) requires nonzero(host.notice)
-    requires nonzero(host.union_unknown) requires nonzero(host.unknown_empty);
+    requires nonzero(host.union_unknown) requires nonzero(host.unknown_empty)
+    requires nonzero(host.labels) requires nonzero(host.append);

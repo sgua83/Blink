@@ -32,15 +32,25 @@ struct Index {value:u64,present:u32}
 struct Parent {parent:u64,tail:u32}
 #[repr(u32)]
 enum Notice {Unreported,Indirect,UnresolvedModule,External,MissingBody}
-#[repr(u32)]
-pub(super) enum Budget {NotSupplied,LocalExceeds,UpperFits,UpperExceeds,Unknown}
 #[repr(C)]
-pub(super) struct Amount {low:u64,high:u64}
+struct Amount {low:u64,high:u64}
 #[repr(C)]
-pub(super) struct Metric {amount:Amount,pub closed:u32,pub upper:u32,pub capacity:Budget}
-impl Metric {pub fn bytes(&self)->u128 {u128::from(self.amount.low)|(u128::from(self.amount.high)<<64)}}
+struct Metric {amount:Amount,closed:u32,upper:u32,capacity:u32}
 #[repr(C)]
 struct Scratch {pending:u64,ready:u64}
+#[repr(C)]
+struct Report {
+    name: Name,
+    budget: u64,
+    reserve: u64,
+    has_budget: u32,
+    has_reserve: u32,
+    runtime: u32,
+}
+#[repr(u32)]
+enum LabelGroup { Reasons, Callees }
+type Append = unsafe extern "C" fn(*mut c_void, *const u8, u64);
+type LabelSink = unsafe extern "C" fn(*mut c_void, Name, u32, Append);
 #[repr(C)]
 struct Host {
     frame:unsafe extern "C" fn(*mut c_void,u64)->FrameInfo,
@@ -55,23 +65,34 @@ struct Host {
     notice:unsafe extern "C" fn(*mut c_void,u64,Notice,CallInfo),
     union_unknown:unsafe extern "C" fn(*mut c_void,u64,u64),
     unknown_empty:unsafe extern "C" fn(*mut c_void,u64)->u32,
+    labels: unsafe extern "C" fn(*mut c_void, u64, LabelGroup, *mut c_void, Append, LabelSink) -> u32,
+    append: Append,
 }
 unsafe extern "C" {
-    #[link_name="bootstrap.stack_report::analyze"]
-    fn analyze_graph(context:*mut c_void,frames:u64,symbols:u64,has_budget:u32,budget:u64,
-        metrics:*mut Metric,scratch:*mut Scratch,host:Host);
+    #[link_name = "bootstrap.stack_report::report"]
+    fn write_report(
+        context: *mut c_void,
+        frames: u64,
+        symbols: u64,
+        input: Report,
+        metrics: *mut Metric,
+        scratch: *mut Scratch,
+        names: *const Name,
+        output: *mut c_void,
+        host: Host,
+    );
 }
 const EXTERNAL_PREFIX: &str = "external ";
 
 #[derive(Clone)]
-pub(super) enum Label<'a> {
+enum Label<'a> {
     Borrowed(&'a str),
     Generated(Rc<String>),
     ImportName(Rc<String>),
 }
 
 impl Label<'_> {
-    pub(super) fn as_str(&self) -> &str {
+    fn as_str(&self) -> &str {
         match self {
             Self::Borrowed(text) => text,
             Self::Generated(text) => text.as_str(),
@@ -177,17 +198,83 @@ unsafe extern "C" fn union_unknown(slot:*mut c_void,parent:u64,child:u64) {
     target.extend(source.iter().cloned());
 }
 unsafe extern "C" fn unknown_empty(slot:*mut c_void,index:u64)->u32 {u32::from(unsafe{&*slot.cast::<Context<'_>>()}.unknown[index as usize].is_empty())}
-pub(super) struct Analysis<'a> {
-    pub metrics: Vec<Metric>,
-    pub unknown: Vec<BTreeSet<Label<'a>>>,
-    pub callees: Vec<BTreeSet<Label<'a>>>,
+
+unsafe extern "C" fn read_labels(
+    slot: *mut c_void,
+    index: u64,
+    group: LabelGroup,
+    output: *mut c_void,
+    append: Append,
+    sink: LabelSink,
+) -> u32 {
+    let context = unsafe { &*slot.cast::<Context<'_>>() };
+    let labels = match group {
+        LabelGroup::Reasons => &context.unknown[index as usize],
+        LabelGroup::Callees => &context.callees[index as usize],
+    };
+    for (ordinal, label) in labels.iter().enumerate() {
+        unsafe { sink(output, Name::new(label.as_str()), u32::from(ordinal == 0), append) };
+    }
+    u32::from(!labels.is_empty())
 }
-pub(super) fn analyze<'a>(code: Code<'a>, capacity: Option<u64>) -> Analysis<'a> {
+
+unsafe extern "C" fn append_text(output: *mut c_void, data: *const u8, length: u64) {
+    let output = unsafe { &mut *output.cast::<String>() };
+    // B writes UTF-8 literals, decimal digits and spans borrowed from strings.
+    output.push_str(unsafe { text(Name { data, length }) });
+}
+
+pub(crate) fn report(name: &str, code: Code<'_>, budget: Option<u64>, reserve: Option<u64>, runtime: bool) -> String {
     let count = code.frames.len();
     let symbol_count = code.definitions.len();
-    let mut context=Context{code,positions:BTreeMap::new(),symbols:BTreeMap::new(),parents:vec![Vec::new();count],unknown:vec![BTreeSet::new();count],callees:vec![BTreeSet::new();count]};
-    let mut metrics=Vec::with_capacity(count);let mut scratch=Vec::<Scratch>::with_capacity(count);
-    let host=Host{frame:read_frame,call:read_call,register_frame,register_symbol,symbol:lookup_symbol,position:lookup_position,edge,parent_count,parent:read_parent,notice,union_unknown,unknown_empty};
-    unsafe{analyze_graph(std::ptr::from_mut(&mut context).cast(),count as u64,symbol_count as u64,u32::from(capacity.is_some()),capacity.unwrap_or(0),metrics.as_mut_ptr(),scratch.as_mut_ptr(),host);metrics.set_len(count);}
-    Analysis{metrics,unknown:context.unknown,callees:context.callees}
+    let names: Vec<_> = code.frames.iter().map(|frame| Name::new(&frame.name)).collect();
+    let mut context = Context {
+        code,
+        positions: BTreeMap::new(),
+        symbols: BTreeMap::new(),
+        parents: vec![Vec::new(); count],
+        unknown: vec![BTreeSet::new(); count],
+        callees: vec![BTreeSet::new(); count],
+    };
+    let input = Report {
+        name: Name::new(name),
+        budget: budget.unwrap_or(0),
+        reserve: reserve.unwrap_or(0),
+        has_budget: u32::from(budget.is_some()),
+        has_reserve: u32::from(reserve.is_some()),
+        runtime: u32::from(runtime),
+    };
+    let mut metrics = Vec::<Metric>::with_capacity(count);
+    let mut scratch = Vec::<Scratch>::with_capacity(count);
+    let mut output = String::new();
+    let host = Host {
+        frame: read_frame,
+        call: read_call,
+        register_frame,
+        register_symbol,
+        symbol: lookup_symbol,
+        position: lookup_position,
+        edge,
+        parent_count,
+        parent: read_parent,
+        notice,
+        union_unknown,
+        unknown_empty,
+        labels: read_labels,
+        append: append_text,
+    };
+    unsafe {
+        write_report(
+            std::ptr::from_mut(&mut context).cast(),
+            count as u64,
+            symbol_count as u64,
+            input,
+            metrics.as_mut_ptr(),
+            scratch.as_mut_ptr(),
+            names.as_ptr(),
+            std::ptr::from_mut(&mut output).cast(),
+            host,
+        );
+    }
+    output
 }
