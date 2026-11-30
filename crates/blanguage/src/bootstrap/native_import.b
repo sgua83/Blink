@@ -2,6 +2,19 @@ module bootstrap.native_import;
 import bootstrap.bindings;
 import bootstrap.coff;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
+struct NativeImportOutput {
+    address sections;
+    address relocations;
+    address associated;
+    address names;
+    u64 name_length;
+    address body;
+};
+
 u8 byte_at(address bytes,u64 i) on cpu {return unsafe_position<u8>(unsafe_address(address_bits(bytes)+i));}
 void put(address bytes,u64 i,u8 value) on cpu {unsafe_position<u8>(unsafe_address(address_bits(bytes)+i))=value;}
 bool equal(BindingBytes a,BindingBytes b) on cpu {
@@ -11,13 +24,12 @@ void copy(address output,u64 at,BindingBytes bytes) on cpu {u64 i=0u64;while(i<b
 void literal(address output,u64 at,u64 value,u64 length) on cpu {u64 i=0u64;while(i<length){put(output,at+i,u8(value>>(i*8u64)));i+=1u64;}}
 void section_put(NativeImportOutput output,u64 index,u64 name_index,u64 length,u64 flags,
     u64 first,u64 count,u64 associated_count) on cpu {
-    address name_row = unsafe_address(address_bits(output.names)+name_index*size_of<BindingBytes>());
-    BindingBytes name = unsafe_position<BindingBytes>(name_row);
+    address name = unsafe_address(address_bits(output.names)+name_index*output.name_length);
     address relocations = unsafe_address(address_bits(output.relocations)+first*size_of<BindingRelocation>());
     address row = unsafe_address(address_bits(output.sections)+index*size_of<CoffSection>());
-    unsafe_position<CoffSection>(row) = CoffSection(name.bytes,name.length,length,flags,
+    unsafe_position<CoffSection>(row) = CoffSection(name,output.name_length,length,flags,
         count,0u64,0u64,0u64,relocations,output.associated,associated_count,0u64,0u64,
-        unsafe_address(0u64),0u64);
+        output.body,2u64);
 }
 
 void relocation_put(NativeImportOutput output,u64 index,BindingRelocation relocation) on cpu {
@@ -38,23 +50,22 @@ const u64 DLL_DESCRIPTOR = 3u64;
 const u64 DLL_NAMES = 4u64;
 const u64 DLL_SECTIONS = 5u64;
 
-extern "C" NativeImportPlan plan_import(NativeImportInput input,NativeImportOutput output) on cpu {
+NativeImportPlan plan_import(NativeImportInput input) on cpu {
     bool frame = equal(input.dll,input.runtime);
     u64 slot_start = 15u64; // "@blink.imports@"
     u64 slot_end = slot_start+import_name_size(input.dll,input.name);
     u64 hint = frame ? 0u64 : (input.dll.length+2u64)&(0u64-2u64);
     u64 names = frame ? 0u64 : hint+3u64+input.name.length;
-    NativeImportPlan plan = NativeImportPlan(slot_start,slot_end,slot_end+4u64,hint,
-        frame ? 1u64 : DLL_SECTIONS,0u64);
-    if(names>4294967295u64 || plan.member>4294967295u64){
-        plan.error=1u64;
-        return plan;
-    }
-    if(frame){
-        section_put(output,0u64,5u64,8u64,0x40401040u64,0u64,1u64,0u64);
+    u64 error = names>4294967295u64 || slot_end+4u64>4294967295u64 ? 1u64 : 0u64;
+    return NativeImportPlan(slot_start,slot_end,slot_end+4u64,hint,frame ? 1u64 : DLL_SECTIONS,error);
+}
+
+void write_sections(NativeImportInput input,NativeImportPlan plan,NativeImportOutput output) on cpu {
+    if(plan.sections==1u64){
+        section_put(output,0u64,0u64,8u64,0x40401040u64,0u64,1u64,0u64);
         BindingBytes empty = BindingBytes(unsafe_address(0u64),0u64);
         relocation_put(output,0u64,BindingRelocation(0u64,u16(1),u16(1),0,0u64,input.name,empty));
-        return plan;
+        return;
     }
 
     u64 index=1u64;
@@ -67,20 +78,80 @@ extern "C" NativeImportPlan plan_import(NativeImportInput input,NativeImportOutp
     section_put(output,DLL_TERMINATOR,1u64,20u64,0xc0301040u64,1u64,0u64,0u64);
     section_put(output,DLL_LOOKUP,2u64,16u64,0xc0401040u64,1u64,1u64,0u64);
     section_put(output,DLL_DESCRIPTOR,0u64,20u64,0xc0301040u64,2u64,3u64,0u64);
+    u64 names=plan.hint+3u64+input.name.length;
     section_put(output,DLL_NAMES,4u64,names,0xc0201040u64,5u64,0u64,0u64);
     relative_relocation(output,0u64,0u64,DLL_NAMES);
     relative_relocation(output,1u64,0u64,DLL_NAMES);
     relative_relocation(output,2u64,0u64,DLL_LOOKUP);
     relative_relocation(output,3u64,12u64,DLL_NAMES);
     relative_relocation(output,4u64,16u64,DLL_IAT);
-    return plan;
 }
 
-extern "C" void encode_member_name(NativeImportInput input,NativeImportPlan plan,address output) on cpu {
+void encode_member_name(NativeImportInput input,NativeImportPlan plan,address output) on cpu {
     literal(output,0u64,7579113344870408768u64,8u64);
     literal(output,8u64,18141342482788461u64,7u64);
     import_name(input.dll,input.name,unsafe_address(address_bits(output)+plan.slot_start));
     literal(output,plan.slot_end,1784835886u64,4u64); // ".obj"
+}
+
+NativeImportMemberName member_error(u64 error) on cpu {
+    return NativeImportMemberName(address(),0u64,0u64,0u64,error);
+}
+
+u64 emit_member(NativeImportInput input,NativeImportPlan plan,address member,address context,
+    cfn<void,address,address,u64,BindingBytes,BindingDefinition> emit) on cpu requires nonzero(emit) {
+    handle heap=GetProcessHeap();
+    u64 section_bytes=plan.sections*size_of<CoffSection>();
+    u64 relocation_count=plan.sections==1u64 ? 1u64 : 5u64;
+    u64 relocation_bytes=relocation_count*size_of<BindingRelocation>();
+    u64 association_bytes=(plan.sections-1u64)*size_of<u64>();
+    u64 name_length=plan.sections==1u64 ? 6u64 : 8u64;
+    u64 names_bytes=plan.sections*name_length;
+    address sections=HeapAlloc(heap,0,section_bytes+relocation_bytes+association_bytes+
+        size_of<NativeImportBody>()+names_bytes);
+    if(address_bits(sections)==0u64){return 2u64;}
+
+    address relocations=unsafe_address(address_bits(sections)+section_bytes);
+    address associated=unsafe_address(address_bits(relocations)+relocation_bytes);
+    address body=unsafe_address(address_bits(associated)+association_bytes);
+    address names=unsafe_address(address_bits(body)+size_of<NativeImportBody>());
+    unsafe_position<NativeImportBody>(body)=NativeImportBody(input,plan);
+    if(plan.sections==1u64){
+        literal(names,0u64,107152478073390u64,6u64); // ".rdata"
+    }else{
+        u64 index=0u64;
+        while(index<DLL_SECTIONS){
+            literal(names,index*8u64,10240251639654702u64,7u64); // ".idata$"
+            put(names,index*8u64+7u64,u8(50u64+index));
+            index+=1u64;
+        }
+    }
+    write_sections(input,plan,NativeImportOutput(sections,relocations,associated,names,name_length,body));
+    encode_member_name(input,plan,member);
+    BindingBytes symbol=BindingBytes(unsafe_address(address_bits(member)+plan.slot_start),plan.slot_end-plan.slot_start);
+    emit(context,sections,plan.sections,BindingBytes(member,plan.slot_end),BindingDefinition(symbol,0u64,0u64,0u64));
+
+    HeapFree(heap,0,sections);
+    return 0u64;
+}
+
+extern "C" NativeImportMemberName build_member(NativeImportInput input,address context,
+    cfn<void,address,address,u64,BindingBytes,BindingDefinition> emit) on cpu requires nonzero(emit) {
+    NativeImportPlan plan=plan_import(input);
+    if(plan.error!=0u64){return member_error(plan.error);}
+    handle heap=GetProcessHeap();
+    address member=HeapAlloc(heap,0,plan.member);
+    if(address_bits(member)==0u64){return member_error(2u64);}
+    u64 error=emit_member(input,plan,member,context,emit);
+    if(error!=0u64){
+        HeapFree(heap,0,member);
+        return member_error(error);
+    }
+    return NativeImportMemberName(member,plan.member,plan.slot_start,plan.slot_end,0u64);
+}
+
+extern "C" void release_member(address bytes) on cpu {
+    HeapFree(GetProcessHeap(),0,bytes);
 }
 
 extern "C" void encode_section(NativeImportInput input,NativeImportPlan plan,u64 section,u64 length,address output) on cpu {

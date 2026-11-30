@@ -1,53 +1,71 @@
 //! Native import members use the same binding and COFF writer as other objects.
 use super::*;
 use crate::object::static_library::MemberView;
-use std::{mem::MaybeUninit, ops::Range};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 struct NativeImportInput { dll: BindingBytes, name: BindingBytes, runtime: BindingBytes }
 
 #[repr(C)]
-struct NativeImportOutput {
-    sections: *mut CoffSectionView,
-    relocations: *mut BindingRelocation,
-    associated: *mut usize,
-    names: *const BindingBytes,
+struct NativeImportMemberName {
+    bytes: *const u8,
+    length: usize,
+    slot_start: usize,
+    slot_end: usize,
+    error: u64,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NativeImportPlan {
-    slot_start: u64, slot_end: u64, member: u64, hint: u64, sections: u64, error: u64,
+impl NativeImportMemberName {
+    fn text(&self) -> &str {
+        // The generated name combines UTF-8 input with fixed ASCII components.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length)) }
+    }
 }
+
+impl Drop for NativeImportMemberName {
+    fn drop(&mut self) {
+        if !self.bytes.is_null() {
+            unsafe { release_member(self.bytes); }
+        }
+    }
+}
+
+type Emit = unsafe extern "C" fn(*mut c_void, *mut CoffSectionView, usize, BindingBytes, BindingDefinition);
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.native_import::plan_import"]
-    fn plan_import(input: NativeImportInput, output: NativeImportOutput) -> NativeImportPlan;
-    #[link_name = "bootstrap.native_import::encode_member_name"]
-    fn encode_member_name(input: NativeImportInput, plan: NativeImportPlan, output: *mut u8);
-}
-
-#[repr(C)]
-struct PlannedImport {
-    input: NativeImportInput,
-    plan: NativeImportPlan,
+    #[link_name = "bootstrap.native_import::build_member"]
+    fn build_member(input: NativeImportInput, context: *mut c_void, emit: Emit) -> NativeImportMemberName;
+    #[link_name = "bootstrap.native_import::release_member"]
+    fn release_member(bytes: *const u8);
 }
 
 pub(crate) struct NativeImportMember {
-    name: String,
+    name: NativeImportMemberName,
     bytes: Vec<u8>,
-    slot: Range<usize>,
 }
 
 impl NativeImportMember {
     pub(crate) fn view(&self) -> MemberView<'_> {
-        MemberView::new(&self.name, &self.bytes)
+        MemberView::new(self.name.text(), &self.bytes)
     }
 
     pub(crate) fn symbol(&self) -> &str {
-        &self.name[self.slot.clone()]
+        &self.name.text()[self.name.slot_start..self.name.slot_end]
     }
+}
+
+unsafe extern "C" fn emit(
+    output: *mut c_void, sections: *mut CoffSectionView, count: usize,
+    module: BindingBytes, slot: BindingDefinition,
+) {
+    // B keeps its section rows and the module name alive through this call.
+    let module = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(module.bytes, module.length))
+    };
+    let bytes = encode_coff(
+        module, sections, count, count, None::<std::iter::Empty<CoffSectionView>>,
+        1, std::iter::once(slot), None, None, owned_output,
+    );
+    unsafe { *output.cast::<Option<Result<Vec<u8>>>>() = Some(bytes); }
 }
 
 pub(crate) fn member(import: ImportKey<'_>) -> Result<NativeImportMember> {
@@ -56,42 +74,13 @@ pub(crate) fn member(import: ImportKey<'_>) -> Result<NativeImportMember> {
         name: BindingBytes::new(import.symbol().as_bytes()),
         runtime: BindingBytes::new(crate::application::RUNTIME_LIBRARY.as_bytes()),
     };
-    let names = [".idata$2", ".idata$3", ".idata$4", ".idata$5", ".idata$6", ".rdata"]
-        .map(|name| BindingBytes::new(name.as_bytes()));
-    let mut sections = Vec::with_capacity(5);
-    let mut relocations = [const { MaybeUninit::<BindingRelocation>::uninit() }; 5];
-    let mut associated = [0; 4];
-    let output = NativeImportOutput {
-        sections: sections.as_mut_ptr(),
-        relocations: relocations.as_mut_ptr().cast(), associated: associated.as_mut_ptr(),
-        names: names.as_ptr(),
-    };
-    let plan = unsafe { plan_import(input, output) };
-    match plan.error {
+    let mut bytes: Option<Result<Vec<u8>>> = None;
+    let name = unsafe { build_member(input, std::ptr::from_mut(&mut bytes).cast(), emit) };
+    match name.error {
         0 => (),
         1 => return Err("原生导入材料超出COFF格式范围".into()),
+        2 => return Err("无法为原生导入成员分配内存".into()),
         code => return Err(format!("原生导入布局失败 {code}").into()),
     }
-    let slot = plan.slot_start as usize..plan.slot_end as usize;
-    let mut member = Vec::with_capacity(plan.member as usize);
-    let member = unsafe {
-        // B initialized the actual binding prefix and the one final member name.
-        sections.set_len(plan.sections as usize);
-        encode_member_name(input, plan, member.as_mut_ptr());
-        member.set_len(plan.member as usize);
-        String::from_utf8_unchecked(member)
-    };
-    let import = PlannedImport { input, plan };
-    for section in &mut sections {
-        section.body = std::ptr::from_ref(&import).cast();
-        section.body_kind = CoffBody::NativeImport;
-    }
-    let definition = BindingDefinition {
-        name: BindingBytes::new(member[slot.clone()].as_bytes()), section: 0, value: 0, function: 0,
-    };
-    let bytes = encode_coff(
-        &member[..slot.end], sections.as_mut_ptr(), sections.len(), sections.len(),
-        None::<std::iter::Empty<CoffSectionView>>, 1, std::iter::once(definition), None, None, owned_output,
-    )?;
-    Ok(NativeImportMember { name: member, bytes, slot })
+    Ok(NativeImportMember { name, bytes: bytes.expect("native COFF encoder completed")? })
 }
