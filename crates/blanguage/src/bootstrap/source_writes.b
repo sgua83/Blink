@@ -287,6 +287,33 @@ extern "C" AddressElementStep advance_address_element(AddressElementHost host) o
     return AddressElementStep(source, WriteIndexRange(0, 0));
 }
 
+extern "C" void select_write_components(usize count, address words, usize word_count, u32 memory,
+    WriteComponentHost host) on cpu
+    requires nonzero(host.word) requires nonzero(host.written) requires nonzero(host.emit) {
+    if (memory != 0) {
+        usize component = 0u64;
+        while (component < count) {
+            if (host.written(host.context, component) != 0) { host.emit(host.context, component); }
+            component += 1u64;
+        }
+        return;
+    }
+
+    usize index = 0u64;
+    while (index < word_count) {
+        let word = unsafe_position<u32>(unsafe_address(address_bits(words) + index * size_of<u32>()));
+        usize component = 0u64;
+        while (component < count) {
+            if (host.word(host.context, component) == word) {
+                host.emit(host.context, component);
+                break;
+            }
+            component += 1u64;
+        }
+        index += 1u64;
+    }
+}
+
 bool same_loop_name(bootstrap.c_function::Text left, bootstrap.c_function::Text right) on cpu {
     if (right.bytes == address() || left.length != right.length) { return false; }
     u64 offset = 0u64;

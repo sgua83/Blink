@@ -207,6 +207,16 @@ struct AddressElementHost {
 extern "C" AddressElementStep advance_address_element(AddressElementHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.possible);
 
+struct WriteComponentHost {
+    address context;
+    cfn<u32,address,usize> ensures memory(read) word;
+    cfn<u32,address,usize> written;
+    cfn<void,address,usize> emit;
+};
+extern "C" void select_write_components(usize count, address words, usize word_count, u32 memory,
+    WriteComponentHost host) on cpu
+    requires nonzero(host.word) requires nonzero(host.written) requires nonzero(host.emit);
+
 enum LoopResourceBorrow:u32 { Free=0; Held=1; Check=2; };
 enum LoopRebind:u32 { Keep=0; Borrow=1; Forget=2; };
 struct LoopRebindInput { address context; cfn<bootstrap.c_function::Text,address,usize> ensures memory(read) target; };

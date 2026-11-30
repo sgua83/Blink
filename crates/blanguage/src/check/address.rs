@@ -1599,16 +1599,16 @@ unsafe extern "C" {
     fn b_written_memory_value(facts: WrittenValueFacts, host: WrittenValueHost) -> u32;
 }
 
-struct WrittenValue<'a> {
+struct WrittenValue<'a, P> {
     coverage: EffectCoverage<'a>,
-    previous: &'a bounds::Proof,
+    previous_numeric: P,
     source: usize,
     regions: Option<Option<Vec<MemoryRegion>>>,
     incoming: Option<bounds::Proof>,
     combined: Option<(bounds::Proof, bounds::Proof)>,
 }
 
-impl WrittenValue<'_> {
+impl<P: Fn() -> bounds::Proof> WrittenValue<'_, P> {
     unsafe extern "C" fn access(context: *mut std::ffi::c_void, at: usize) -> Access {
         let query = unsafe { &*context.cast::<Self>() };
         query.coverage.effect.known[at].2
@@ -1657,7 +1657,7 @@ impl WrittenValue<'_> {
     unsafe extern "C" fn merge(context: *mut std::ffi::c_void, bits: WrittenValueBits) {
         let query = unsafe { &mut *context.cast::<Self>() };
         let (old_numeric, result) = query.combined.get_or_insert_with(|| {
-            let old_numeric = query.previous.numeric_at_call(&BTreeMap::new());
+            let old_numeric = (query.previous_numeric)();
             let result = old_numeric.clone();
             (old_numeric, result)
         });
@@ -1672,7 +1672,7 @@ impl WrittenValue<'_> {
         result.join(&proof, 1, None);
     }
 
-    fn value(mut self) -> bounds::Proof {
+    fn value(mut self) -> Option<bounds::Proof> {
         let scalar = self.coverage.scalar;
         let facts = WrittenValueFacts {
             count: self.coverage.effect.known.len(),
@@ -1693,9 +1693,9 @@ impl WrittenValue<'_> {
         };
         // The callbacks borrow the original sources and keep only the current source's temporary proof.
         if unsafe { b_written_memory_value(facts, host) } != 0 {
-            return bounds::Proof::default();
+            return Some(bounds::Proof::default());
         }
-        self.combined.map_or_else(|| self.previous.clone(), |(_, result)| result)
+        self.combined.map(|(_, result)| result)
     }
 }
 
@@ -2027,9 +2027,18 @@ impl MemoryEffect {
     pub(super) fn written_value(
         &self, position: &Position, scalar: Scalar, index: Option<bounds::Operand>, previous: &bounds::Proof,
     ) -> bounds::Proof {
+        self.written_numeric_value(position, scalar, index, || previous.numeric_at_call(&BTreeMap::new()))
+            .unwrap_or_else(|| previous.clone())
+    }
+
+    // Coverage and the written numeric result come from the same traversal.
+    pub(super) fn written_numeric_value(
+        &self, position: &Position, scalar: Scalar, index: Option<bounds::Operand>,
+        previous_numeric: impl Fn() -> bounds::Proof,
+    ) -> Option<bounds::Proof> {
         WrittenValue {
             coverage: EffectCoverage { effect: self, position, scalar, index },
-            previous,
+            previous_numeric,
             source: 0,
             regions: None,
             incoming: None,
@@ -2894,6 +2903,58 @@ pub(super) fn resource_metadata(ty:&Ty,resources:Vec<Vec<usize>>)->Vec<std::ops:
     }).collect()
 }
 #[repr(C)]
+struct WriteComponentHost {
+    context: *mut std::ffi::c_void,
+    word: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> u32,
+    written: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u32,
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::select_write_components"]
+    fn b_select_write_components(count: usize, words: *const u32, word_count: usize,
+        memory: u32, host: WriteComponentHost);
+}
+
+pub(super) fn select_write_components<F: FnMut(usize) -> bool>(
+    layout: &[(Scalar, u32)], words: Option<&[u32]>, written: F,
+) -> Vec<usize> {
+    struct Input<'a, F> {
+        layout: &'a [(Scalar, u32)],
+        written: F,
+        selected: Vec<usize>,
+    }
+
+    unsafe extern "C" fn word<F>(context: *const std::ffi::c_void, component: usize) -> u32 {
+        let input = unsafe { &*context.cast::<Input<'_, F>>() };
+        input.layout[component].1
+    }
+
+    unsafe extern "C" fn was_written<F: FnMut(usize) -> bool>(context: *mut std::ffi::c_void, component: usize) -> u32 {
+        let input = unsafe { &mut *context.cast::<Input<'_, F>>() };
+        (input.written)(component).into()
+    }
+
+    unsafe extern "C" fn emit<F>(context: *mut std::ffi::c_void, component: usize) {
+        let input = unsafe { &mut *context.cast::<Input<'_, F>>() };
+        input.selected.push(component);
+    }
+
+    let mut input = Input { layout, written, selected: Vec::new() };
+    let host = WriteComponentHost {
+        context: std::ptr::from_mut(&mut input).cast(),
+        word: word::<F>,
+        written: was_written::<F>,
+        emit: emit::<F>,
+    };
+    let memory = words.is_none().into();
+    let words = words.unwrap_or_default();
+    // B borrows the layout and requested words for this selection only.
+    unsafe { b_select_write_components(layout.len(), words.as_ptr(), words.len(), memory, host) };
+    input.selected
+}
+
+#[repr(C)]
 pub(super) struct WriteIndexRange { pub(super) low: u32, pub(super) high: u32 }
 
 #[derive(Default)]
@@ -3099,31 +3160,45 @@ impl Builder<'_> {
         }
         }else{
         unsafe { self.world.call(self.update_address_elements(&borrow,&effect)).await }?;
-        let selected=self.env.iter().filter_map(|(name,binding)|{
-            let place=binding.stored_place()?;
+        let selected = self.env.iter().filter_map(|(name, binding)| {
+            let previous = match binding {
+                Binding::Owned(owner) => &owner.proof,
+                Binding::OwnedValue(owner) => &owner.value.proof,
+                _ => return None,
+            };
+            let place = binding.stored_place()?;
             if place.immutable_local() { return None; }
-            let(positions,index)=self.value_memory_location(&place);
-            let components=positions.iter().zip(place.ty().components.iter()).enumerate().filter_map(|(component,(position,(scalar,_)))|{
-                let bytes=effect.written_bytes(position,*scalar,index);(bytes!=0).then_some((component,position.clone(),index))
-            }).collect::<Vec<_>>();
-            (!components.is_empty()).then(||(name.clone(),components))
-        }).collect::<BTreeMap<_,_>>();
-        for(name,written)in selected {
-            let components=written.iter().map(|(component,_,_)|*component).collect::<Vec<_>>();
-            match self.env.get_mut(&name).unwrap(){
-                Binding::Owned(owner)=>{
-                    let ty=owner.place.ty();let mut ranges=bounds::Proof::default();
-                    for(component,position,index)in &written{ranges.assign(&[*component],ty.components.len(),effect.written_value(position,ty.components[*component].0,*index,&owner.proof.project(&[*component],ty.components.len())));}
-                    owner.uniform=false;owner.proof.forget_value(&components,ty.components.len());owner.proof.constrain_common_ranges(&ranges,ty.components.len());
-                },
-                Binding::OwnedValue(owner)=>{
-                    let ty=&owner.value.ty;let mut ranges=bounds::Proof::default();
-                    for(component,position,index)in &written{ranges.assign(&[*component],ty.components.len(),effect.written_value(position,ty.components[*component].0,*index,&owner.value.proof.project(&[*component],ty.components.len())));}
-                    owner.invalidate_components(&components,None);owner.value.proof.constrain_common_ranges(&ranges,owner.value.ty.components.len());
-                },
-                _=>{},
+            let (positions, index) = self.value_memory_location(&place);
+            let layout = &place.ty().components;
+            let width = layout.len();
+            let mut ranges = bounds::Proof::default();
+            let components = select_write_components(&layout[..width.min(positions.len())], None, |component| {
+                let proof = effect.written_numeric_value(&positions[component], layout[component].0, index, || {
+                    previous.project(&[component], width).numeric_at_call(&BTreeMap::new())
+                });
+                if let Some(proof) = proof {
+                    ranges.assign(&[component], width, proof);
+                    true
+                } else {
+                    false
+                }
+            });
+            (!components.is_empty()).then(|| (name.clone(), components, ranges))
+        }).collect::<Vec<_>>();
+        for (name, components, ranges) in selected {
+            match self.env.get_mut(&name).unwrap() {
+                Binding::Owned(owner) => {
+                    let width = owner.place.ty().components.len();
+                    owner.uniform = false;
+                    owner.proof.forget_value(&components, width);
+                    owner.proof.constrain_common_ranges(&ranges, width);
+                }
+                Binding::OwnedValue(owner) => {
+                    owner.invalidate_components(&components, None);
+                    owner.value.proof.constrain_common_ranges(&ranges, owner.value.ty.components.len());
+                }
+                _ => {}
             }
-
         }
         }
         Ok(())

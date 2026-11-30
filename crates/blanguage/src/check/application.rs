@@ -5241,63 +5241,86 @@ impl Builder<'_> {
                     };
                 }
                 let Some(data)=selected_data else{continue;};unsafe { self.world.call(self.expand_current_element_facts(data)).await }?;
-                let byte_writes=if let ElementUpdate::Bytes{effect,..}=&update {
-                    let borrow=Arc::new(resource.clone());let layout=address::Layout::of(&data.ty);
-                    data.ty.components.iter().enumerate().filter_map(|(component,(scalar,word))|{
-                        let position=Position::Borrowed(borrow.clone(),layout.clone(),*word);let bytes=effect.written_bytes(&position,*scalar,None);
-                        (bytes!=0).then_some((component,bytes))
-                    }).collect::<Vec<_>>()
-                }else{Vec::new()};
-                let components=if matches!(update,ElementUpdate::Bytes{..}){byte_writes.iter().map(|(component,_)|*component).collect::<Vec<_>>()}else{words.iter().filter_map(|word|data.ty.components.iter().position(|(_,at)|at==word)).collect::<Vec<_>>()};
-                if components.is_empty(){continue;}
-                data.prefixes.retain(|word,_|!components.iter().any(|component|data.ty.components[*component].1==*word));
-                let Some(elements)=data.elements.known()else{continue;};
-                let old=self.returned_storage(elements);let mut updated=old.clone();updated.constant=None;
-                let mut bindings=element_scope_bindings(&self.element_owner_bindings(data),old.regs.len(),false);
-                for component in 0..old.regs.len(){if !components.contains(&component){for id in old.component_origins(component){
-                    if !matches!(id,ValueIdentity::ElementComponent(at) if components.contains(&at)){
-                        bindings.entry(id).or_insert_with(||bounds::Proof::default().with_identity(id));
+                let current = data.elements.known().map(|elements| std::cell::LazyCell::new(|| {
+                    let old = self.returned_storage(elements);
+                    let previous = bounds::Proof::capture(&old);
+                    (old, previous)
+                }));
+                let mut byte_values = Vec::new();
+                let components = match &update {
+                    ElementUpdate::Bytes { effect, .. } => {
+                        let borrow = Arc::new(resource.clone());
+                        let layout = address::Layout::of(&data.ty);
+                        address::select_write_components(&data.ty.components, None, |component| {
+                            let (scalar, word) = data.ty.components[component];
+                            let position = Position::Borrowed(borrow.clone(), layout.clone(), word);
+                            let Some(current) = &current else {
+                                return effect.written_bytes(&position, scalar, None) != 0;
+                            };
+                            let proof = effect.written_numeric_value(&position, scalar, None, || {
+                                current.1.project(&[component], current.0.regs.len()).numeric_at_call(&BTreeMap::new())
+                            });
+                            if let Some(proof) = proof {
+                                byte_values.push(proof);
+                                true
+                            } else {
+                                false
+                            }
+                        })
                     }
-                }}}
-                let previous=bounds::Proof::capture(&old);
-                for id in previous.scalar_identities().into_iter().filter(|id|matches!(id,ValueIdentity::ElementIndex(_))){
-                    bindings.insert(id,bounds::Proof::default().with_identity(id));
-                }
-                updated.proof=previous.at_call(&bindings);
-                let written=if let ElementUpdate::Element{proof:fresh,..}=&update{
-                    let mut bindings=self.element_owner_bindings(data);
-                    for(index,component)in components.iter().enumerate(){
-                        let proof=fresh.project(&[index],components.len());
-                        if proof.known_identity(0).is_some(){
-                            let value=Value{ty:Ty::scalar(data.ty.components[*component].0),regs:vec![0],proof,uniform:false,literal:false,constant:None};
-                            for id in value.component_origins(0){bindings.entry(id).or_insert_with(||bounds::Proof::default().with_identity(ValueIdentity::ElementComponent(*component)));}
-                        }
-                    }
-                    fresh.at_call(&bindings)
-                }else if let ElementUpdate::Bytes{effect,..}=&update{
-                    let mut proof=bounds::Proof::default();
-                    let borrow=Arc::new(resource.clone());let layout=address::Layout::of(&data.ty);
-                    for(target,(component,_))in byte_writes.iter().enumerate(){
-                        let(scalar,word)=data.ty.components[*component];let position=Position::Borrowed(borrow.clone(),layout.clone(),word);
-                        proof.assign(&[target],components.len(),effect.written_value(&position,scalar,None,&previous.project(&[*component],old.regs.len())));
-                    }
-                    proof
-                }else{bounds::Proof::default()};
-                updated.proof.assign(&components,old.regs.len(),written);
-                if let ElementUpdate::WholeFacts(proof)=&update {
-                    updated.proof.assign_elements(&components,old.regs.len(),proof);
-                }
-                let complete=match &update {
-                    ElementUpdate::WholeFacts(_)=>bounds::Condition::constant(unique).logical(complete_scope,false),
-                    _=>match &one{Some(one)=>bounds::Condition::constant(unique).logical(complete_scope,false).logical(bounds::Condition::comparison(Comparison::Equal,&data.length,one),false),None=>bounds::Condition::constant(false)},
+                    _ => address::select_write_components(&data.ty.components, Some(words), |_| false),
                 };
-                let complete=if let Some(when)=when{complete.logical(when.clone(),false)}else{complete};
-                let truth=complete.truth_in(&self.path);
-                if truth!=Some(true){
-                    let mut proof=updated.proof.project(&components,old.regs.len());
-                    proof.join_condition(&previous.project(&components,old.regs.len()),components.len(),selected.as_ref());
-                    updated.proof.assign(&components,old.regs.len(),proof);
-                }
+                if components.is_empty() { continue; }
+                data.prefixes.retain(|word, _| !components.iter().any(|part| data.ty.components[*part].1 == *word));
+                let mut updated = {
+                    let Some(current) = current else { continue; };
+                    let (old, previous) = &*current;
+                    let mut updated = old.clone();
+                    updated.constant = None;
+                    let mut bindings=element_scope_bindings(&self.element_owner_bindings(data),old.regs.len(),false);
+                    for component in 0..old.regs.len(){if !components.contains(&component){for id in old.component_origins(component){
+                        if !matches!(id,ValueIdentity::ElementComponent(at) if components.contains(&at)){
+                            bindings.entry(id).or_insert_with(||bounds::Proof::default().with_identity(id));
+                        }
+                    }}}
+                    for id in previous.scalar_identities().into_iter().filter(|id|matches!(id,ValueIdentity::ElementIndex(_))){
+                        bindings.insert(id,bounds::Proof::default().with_identity(id));
+                    }
+                    updated.proof=previous.at_call(&bindings);
+                    let written=if let ElementUpdate::Element{proof:fresh,..}=&update{
+                        let mut bindings=self.element_owner_bindings(data);
+                        for(index,component)in components.iter().enumerate(){
+                            let proof=fresh.project(&[index],components.len());
+                            if proof.known_identity(0).is_some(){
+                                let value=Value{ty:Ty::scalar(data.ty.components[*component].0),regs:vec![0],proof,uniform:false,literal:false,constant:None};
+                                for id in value.component_origins(0){bindings.entry(id).or_insert_with(||bounds::Proof::default().with_identity(ValueIdentity::ElementComponent(*component)));}
+                            }
+                        }
+                        fresh.at_call(&bindings)
+                    } else if matches!(update, ElementUpdate::Bytes { .. }) {
+                        let mut proof = bounds::Proof::default();
+                        for (target, value) in byte_values.into_iter().enumerate() {
+                            proof.assign(&[target], components.len(), value);
+                        }
+                        proof
+                    } else { bounds::Proof::default() };
+                    updated.proof.assign(&components,old.regs.len(),written);
+                    if let ElementUpdate::WholeFacts(proof)=&update {
+                        updated.proof.assign_elements(&components,old.regs.len(),proof);
+                    }
+                    let complete=match &update {
+                        ElementUpdate::WholeFacts(_)=>bounds::Condition::constant(unique).logical(complete_scope,false),
+                        _=>match &one{Some(one)=>bounds::Condition::constant(unique).logical(complete_scope,false).logical(bounds::Condition::comparison(Comparison::Equal,&data.length,one),false),None=>bounds::Condition::constant(false)},
+                    };
+                    let complete=if let Some(when)=when{complete.logical(when.clone(),false)}else{complete};
+                    let truth=complete.truth_in(&self.path);
+                    if truth!=Some(true){
+                        let mut proof=updated.proof.project(&components,old.regs.len());
+                        proof.join_condition(&previous.project(&components,old.regs.len()),components.len(),selected.as_ref());
+                        updated.proof.assign(&components,old.regs.len(),proof);
+                    }
+                    updated
+                };
                 updated.proof.origins.resize(updated.regs.len());
                 for(component,origins)in updated.proof.origins.iter_mut().enumerate(){
                     let identity=ValueIdentity::ElementComponent(updated.regs[component]);
