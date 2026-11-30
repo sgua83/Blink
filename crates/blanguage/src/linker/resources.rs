@@ -5,18 +5,6 @@ use crate::object::{Archive, Definition, Kind, Object, Relocation, Section, Symb
 #[repr(C)]
 pub(super) struct ImportBytes {pub(super) bytes:*const u8,pub(super) length:u64}
 impl ImportBytes {pub(super) fn new(text:&str)->Self{Self{bytes:text.as_ptr(),length:text.len() as u64}}}
-unsafe extern "C" {
-    #[link_name="bootstrap.bindings::import_name_size"]
-    fn binding_import_name_size(dll:ImportBytes,name:ImportBytes)->u64;
-    #[link_name="bootstrap.bindings::import_name"]
-    fn binding_import_name(dll:ImportBytes,name:ImportBytes,output:*mut u8);
-}
-pub(super) fn import_symbol(dll:&str,name:&str)->String {
-    let dll=ImportBytes::new(dll);let name=ImportBytes::new(name);
-    let length=unsafe{binding_import_name_size(dll,name)} as usize;
-    let mut output=Vec::with_capacity(length);
-    unsafe{binding_import_name(dll,name,output.as_mut_ptr());output.set_len(length);String::from_utf8_unchecked(output)}
-}
 #[derive(Clone,Copy)]
 #[repr(C)]
 struct ResourceModule {

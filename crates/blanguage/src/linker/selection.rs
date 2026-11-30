@@ -3,7 +3,7 @@
 use super::{EntryPlan, EntryProduct, Inputs, LibraryBinding, Result, Roots, Selected, Selection, Source, resources};
 use crate::{names::ModuleName, object::{self, Object, Kind, Target, Library, ReadSection}};
 use resources::ImportBytes as Bytes;
-use std::{ffi::c_void, marker::PhantomData, mem::MaybeUninit};
+use std::{ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]#[repr(C)]
 struct ObjectView {
     kind:u64,name:Bytes,section_start:u64,section_count:u64,symbol_start:u64,symbol_count:u64,
@@ -66,10 +66,10 @@ where
 }
 #[repr(C)]
 struct View {
-    objects:*mut ObjectView,object_count:u64,sections:*mut SectionView,
-    relocations:*mut RelocationView,symbols:*mut SymbolView,imports:*mut ImportView,
-    exports:*mut ExportView,code:*mut Bytes,frames:*mut FrameView,nodes:*mut [u64;9],pending:*mut u64,
-    locals:*mut LocalView,runtime:*mut RuntimeView,runtime_count:u64,library_count:u64,
+    objects:*mut ObjectView,object_count:u64,sections:*mut SectionView,section_count:u64,
+    relocations:*mut RelocationView,symbols:*mut SymbolView,symbol_count:u64,imports:*mut ImportView,
+    exports:*mut ExportView,code:*mut Bytes,frames:*mut FrameView,
+    runtime:*mut RuntimeView,runtime_count:u64,library_count:u64,
 }
 #[derive(Clone,Copy)]#[repr(C)]
 struct Params<'a> {native_mode:u64,roots:*const RootView<'a>,root_count:u64,types:u64,programs:u64,runtime_library:Bytes}
@@ -77,43 +77,49 @@ struct Params<'a> {native_mode:u64,roots:*const RootView<'a>,root_count:u64,type
 enum AppendStatus { Unchanged, Appended, Failed }
 #[derive(Clone,Copy)]#[repr(C)]
 struct ResourceRequest {runtime:*const RuntimeView,runtime_count:u64,locals:*const LocalView,local_count:u64,types:u64,programs:u64}
-#[derive(Clone,Copy)]#[repr(C)]
-struct SelectionResult {error:u64,name:Bytes,owner:Bytes,entry:u64,plan:EntryPlan}
+#[repr(C)]
+#[derive(Clone,Copy)]
+struct LocalSlots {rows:*const LocalView,count:u64}
+impl LocalSlots {
+    fn target(&self, view: &RelocationView) -> Option<Target> {
+        if view.rewrite == 0 {
+            return None;
+        }
+        let slot = unsafe { &*self.rows.add((view.rewrite - 1) as usize) };
+        Some(Target::Symbol(text(&slot.slot).to_owned()))
+    }
+}
+#[repr(C)]
+struct SelectionResult {error:u64,name:Bytes,owner:Bytes,entry:u64,plan:EntryPlan,slots:LocalSlots}
+impl Drop for SelectionResult {
+    fn drop(&mut self) {
+        unsafe { release_slots(self.slots); }
+    }
+}
 type Extract = unsafe extern "C" fn(*mut c_void, *mut View, u64, Bytes) -> AppendStatus;
 type NativeArchive = unsafe extern "C" fn(*mut c_void, u64) -> u64;
 type ResourceBinding = unsafe extern "C" fn(*mut c_void, *mut View, ResourceRequest) -> AppendStatus;
-type Slot=unsafe extern "C" fn(*mut c_void,*mut View,Bytes)->Bytes;
 unsafe extern "C" {
     #[link_name="bootstrap.native_select::choose"]
-    fn choose(input:View,params:Params<'_>,context:*mut c_void,extract:Extract,native_archive:NativeArchive,resources:ResourceBinding,slot:Slot)->SelectionResult;
+    fn choose(input:View,params:Params<'_>,context:*mut c_void,extract:Extract,native_archive:NativeArchive,resources:ResourceBinding)->SelectionResult;
+    #[link_name="bootstrap.native_select::release_slots"]
+    fn release_slots(slots:LocalSlots);
 }
 fn borrowed(bytes:&[u8])->Bytes {Bytes{bytes:bytes.as_ptr(),length:bytes.len() as u64}}
 fn text(bytes:&Bytes)->&str {unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes.bytes,bytes.length as usize))}}
-struct NativeWork {
-    locals: Vec<MaybeUninit<LocalView>>,
-    runtime: Vec<RuntimeView>,
-    slots: Vec<String>,
-}
-impl NativeWork {
-    fn new() -> Self {
-        let runtime = crate::resource::MODULE_RUNTIME_SYMBOLS.iter()
-            .map(|name| RuntimeView { name: Bytes::new(name), used: 0 }).collect();
-        Self { locals: Vec::new(), runtime, slots: Vec::new() }
-    }
-}
 struct Context<'a, Payload> {
     sources:Vec<Source<'a, Payload>>,libraries:Vec<Library>,objects:Vec<ObjectView>,sections:Vec<SectionView>,
     relocations:Vec<RelocationView>,symbols:Vec<SymbolView>,imports:Vec<ImportView>,
     exports:Vec<ExportView>,code:Vec<Bytes>,frames:Option<Vec<FrameView>>,
-    nodes:Vec<MaybeUninit<[u64;9]>>,pending:Vec<MaybeUninit<u64>>,
-    native:Option<NativeWork>,error:Option<Box<dyn std::error::Error>>,
+    runtime:Option<Vec<RuntimeView>>,error:Option<Box<dyn std::error::Error>>,
 }
 impl<'a, Payload> Context<'a, Payload> {
     fn new(inputs: Inputs<'a, Payload>, stack_output: bool, native: bool)->Self {
         let Inputs { sources, libraries } = inputs;
         let mut context=Self{sources:Vec::new(),libraries,objects:Vec::new(),sections:Vec::new(),relocations:Vec::new(),
-            symbols:Vec::new(),imports:Vec::new(),exports:Vec::new(),code:Vec::new(),frames:stack_output.then(Vec::new),nodes:Vec::new(),pending:Vec::new(),
-            native:native.then(NativeWork::new),error:None};
+            symbols:Vec::new(),imports:Vec::new(),exports:Vec::new(),code:Vec::new(),frames:stack_output.then(Vec::new),
+            runtime:native.then(|| crate::resource::MODULE_RUNTIME_SYMBOLS.iter()
+                .map(|name| RuntimeView { name: Bytes::new(name), used: 0 }).collect()),error:None};
         for (index, source) in sources.iter().enumerate() {
             match source {
                 Source::Owned(object) => context.describe(index, object, false),
@@ -121,7 +127,7 @@ impl<'a, Payload> Context<'a, Payload> {
             }
         }
         context.sources = sources;
-        context.grow();context
+        context
     }
     fn describe<SectionPayload>(&mut self, index: usize, object: &Object<SectionPayload>, borrowed_source: bool) {
         let empty=Bytes::new("");
@@ -170,23 +176,15 @@ impl<'a, Payload> Context<'a, Payload> {
         }
         self.objects.push(row);
     }
-    fn grow(&mut self) {
-        // Previously selected local slots share the tree with new object definitions.
-        let local_slots = self.native.as_ref().map_or(0, |work| work.locals.len());
-        let nodes = self.symbols.len() + local_slots;
-        // B initializes each node or queue entry before making it reachable.
-        self.nodes.resize_with(nodes, MaybeUninit::uninit);
-        self.pending.resize_with(self.sections.len(), MaybeUninit::uninit);
-    }
     fn view(&mut self)->View {
-        let (locals, runtime, runtime_count) = self.native.as_mut().map_or(
-            (std::ptr::null_mut(), std::ptr::null_mut(), 0),
-            |work| (work.locals.as_mut_ptr().cast(), work.runtime.as_mut_ptr(), work.runtime.len() as u64),
+        let (runtime, runtime_count) = self.runtime.as_mut().map_or(
+            (std::ptr::null_mut(), 0),
+            |runtime| (runtime.as_mut_ptr(), runtime.len() as u64),
         );
-        View{objects:self.objects.as_mut_ptr(),object_count:self.objects.len() as u64,sections:self.sections.as_mut_ptr(),
-            relocations:self.relocations.as_mut_ptr(),symbols:self.symbols.as_mut_ptr(),imports:self.imports.as_mut_ptr(),
-            exports:self.exports.as_mut_ptr(),code:self.code.as_mut_ptr(),frames:self.frames.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr),nodes:self.nodes.as_mut_ptr().cast(),pending:self.pending.as_mut_ptr().cast(),
-            locals,runtime,runtime_count,library_count:self.libraries.len() as u64}
+        View{objects:self.objects.as_mut_ptr(),object_count:self.objects.len() as u64,sections:self.sections.as_mut_ptr(),section_count:self.sections.len() as u64,
+            relocations:self.relocations.as_mut_ptr(),symbols:self.symbols.as_mut_ptr(),symbol_count:self.symbols.len() as u64,imports:self.imports.as_mut_ptr(),
+            exports:self.exports.as_mut_ptr(),code:self.code.as_mut_ptr(),frames:self.frames.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr),
+            runtime,runtime_count,library_count:self.libraries.len() as u64}
     }
     fn append_result(&mut self, view: &mut View, result: Result<Option<Object<Payload>>>) -> AppendStatus {
         match result {
@@ -194,7 +192,6 @@ impl<'a, Payload> Context<'a, Payload> {
                 let index = self.sources.len();
                 self.describe(index, &object, false);
                 self.sources.push(Source::Owned(object));
-                self.grow();
                 // Appending can move the buffers borrowed by the B selector.
                 *view = self.view();
                 AppendStatus::Appended
@@ -211,16 +208,9 @@ impl<'a, Payload> Context<'a, Payload> {
         &self.relocations[start..start + row.relocation_count as usize]
     }
 
-    fn slot_target(&self, view: &RelocationView) -> Option<Target> {
-        if view.rewrite == 0 {
-            return None;
-        }
-        let work = self.native.as_ref().unwrap();
-        Some(Target::Symbol(work.slots[view.rewrite as usize - 1].clone()))
-    }
     fn materialize(
         &self, source: Source<'a, Payload>, row: ObjectView,
-        borrowed: &impl Fn(&'a Vec<u8>) -> Payload, write_coff: bool,
+        borrowed: &impl Fn(&'a Vec<u8>) -> Payload, write_coff: bool, slots: &LocalSlots,
     ) -> Selected<Payload> {
         let sections=&self.sections[row.section_start as usize..(row.section_start+row.section_count) as usize];
         let symbols=&self.symbols[row.symbol_start as usize..(row.symbol_start+row.symbol_count) as usize];
@@ -238,7 +228,7 @@ impl<'a, Payload> Context<'a, Payload> {
                         section.associated = Vec::new();
                     }
                     for (relocation, view) in section.relocations.iter_mut().zip(self.selected_relocations(row)) {
-                        if let Some(target) = self.slot_target(view) {
+                        if let Some(target) = slots.target(view) {
                             relocation.target = target;
                         } else if let Target::Section(index, _) = &mut relocation.target {
                             *index = view.section as usize;
@@ -278,7 +268,7 @@ impl<'a, Payload> Context<'a, Payload> {
                     if row.live == 0 { return None; }
                     let relocations = section.relocations.iter().zip(self.selected_relocations(row))
                         .map(|(relocation, view)| {
-                            let target = self.slot_target(view).unwrap_or_else(|| match &relocation.target {
+                            let target = slots.target(view).unwrap_or_else(|| match &relocation.target {
                                 Target::Section(_, value) => Target::Section(view.section as usize, *value),
                                 Target::Symbol(name) => Target::Symbol(name.clone()),
                                 Target::Import(import) => Target::Import(import.clone()),
@@ -330,25 +320,16 @@ unsafe extern "C" fn native_archive<Payload>(context: *mut c_void, index: u64) -
         }
     }
 }
-unsafe extern "C" fn slot<Payload>(context:*mut c_void,view:*mut View,name:Bytes)->Bytes {
-    let context=unsafe{&mut *context.cast::<Context<'_, Payload>>()};
-    let work = context.native.as_mut().unwrap();
-    work.slots.push(resources::import_symbol(crate::application::RUNTIME_LIBRARY, text(&name)));
-    work.locals.push(MaybeUninit::uninit());
-    context.nodes.push(MaybeUninit::uninit());
-    // B initializes the slot and its tree node through these refreshed pointers.
-    unsafe {
-        (*view).locals = work.locals.as_mut_ptr().cast();
-        (*view).nodes = context.nodes.as_mut_ptr().cast();
-    }
-    Bytes::new(work.slots.last().unwrap())
-}
 unsafe extern "C" fn binding<Payload: ReadSection>(
     context: *mut c_void, view: *mut View, request: ResourceRequest,
 ) -> AppendStatus {
     let context=unsafe{&mut *context.cast::<Context<'_, Payload>>()};
     let runtime=unsafe{std::slice::from_raw_parts(request.runtime,request.runtime_count as usize)};
-    let locals=unsafe{std::slice::from_raw_parts(request.locals,request.local_count as usize)};
+    let locals = if request.local_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(request.locals, request.local_count as usize) }
+    };
     // B activates archives from live sections. Borrow those sources in their original order.
     let archives = context.objects.iter().zip(&context.sources)
         .filter(|(object, _)| object.active_archive != 0)
@@ -379,7 +360,7 @@ pub(super) fn select<'a, Payload: ReadSection>(
     let mut context=Context::new(inputs, stack_output, native_mode != 0);
     let params=Params{native_mode,types,programs,roots:roots.as_ptr(),root_count:roots.len() as u64,runtime_library:Bytes::new(crate::application::RUNTIME_LIBRARY)};
     let input=context.view();
-    let result=unsafe{choose(input,params,std::ptr::from_mut(&mut context).cast(), extract::<Payload>, native_archive::<Payload>, binding::<Payload>, slot::<Payload>)};
+    let result=unsafe{choose(input,params,std::ptr::from_mut(&mut context).cast(), extract::<Payload>, native_archive::<Payload>, binding::<Payload>)};
     match result.error{
         0=>{},
         1=>return Err("原生链接需要且只能有一个实际应用或算法库入口对象".into()),
@@ -390,12 +371,13 @@ pub(super) fn select<'a, Payload: ReadSection>(
         6=>return Err(format!("模块资源缺少所属CPU入口 {}",text(&result.name)).into()),
         7=>return Err(context.error.take().unwrap()),
         8=>return Err(format!("模块 {} 的实际引用缺少导入合同 {}",text(&result.owner),text(&result.name)).into()),
+        9=>return Err("无法为链接选择分配内存".into()),
         code=>return Err(format!("原生链接选择失败 {code}").into()),
     }
     if native_mode==0{context.sources.swap(0,result.entry as usize);context.objects.swap(0,result.entry as usize);}
     let write_coff = !stack_output
         && matches!(result.plan.product, EntryProduct::HostApplication | EntryProduct::Dll);
     let sources=std::mem::take(&mut context.sources);let mut output=Vec::new();
-    for(source,row)in sources.into_iter().zip(&context.objects){if row.selected!=0{output.push(context.materialize(source,*row,&borrowed,write_coff));}}
+    for(source,row)in sources.into_iter().zip(&context.objects){if row.selected!=0{output.push(context.materialize(source,*row,&borrowed,write_coff,&result.slots));}}
     Ok(Selection { objects: output, plan: result.plan })
 }
