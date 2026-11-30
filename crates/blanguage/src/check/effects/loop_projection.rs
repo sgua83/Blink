@@ -249,21 +249,99 @@ where
 
 #[repr(u32)]
 #[allow(dead_code)]
-enum LoopInvalidation { Elements, Rebind, Select, Apply, Done }
-
-#[repr(u32)]
-#[allow(dead_code)]
-enum LoopElementWrite { None, Bytes, Unknown, Contents, Position }
+enum LoopElementWrite { Done, Bytes, Unknown, Contents, Position }
 
 #[repr(C)]
-struct LoopElementEffect { action: LoopElementWrite, raw: u32, deferred: u32 }
+#[derive(Default)]
+struct LoopElementCursor {
+    next: usize,
+    raw: u32,
+    deferred: u32,
+}
+
+#[repr(C)]
+struct LoopElementInfo {
+    kind: LoopWriteKind,
+    address_write: u32,
+    memory: *const address::MemoryEffect,
+}
+
+#[repr(C)]
+struct LoopElementRequest {
+    index: usize,
+    action: LoopElementWrite,
+    memory: *const address::MemoryEffect,
+}
+
+#[repr(C)]
+struct LoopElementInput {
+    context: *const std::ffi::c_void,
+    write: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopElementInfo,
+}
+
+impl LoopElementCursor {
+    fn advance<'a>(&mut self, writes: &'a [Write]) -> (usize, LoopElementWrite, Option<&'a address::MemoryEffect>) {
+        unsafe extern "C" fn write(context: *const std::ffi::c_void, index: usize) -> LoopElementInfo {
+            let writes = unsafe { &*context.cast::<&[Write]>() };
+            let source = &writes[index];
+            LoopElementInfo {
+                kind: source.loop_kind(),
+                address_write: u32::from(matches!(source, Write::Position { contents: false, place, .. }
+                    if place_root(place).is_address())),
+                memory: source.memory_effect().map_or(std::ptr::null(), std::ptr::from_ref),
+            }
+        }
+
+        let input = LoopElementInput { context: std::ptr::from_ref(&writes).cast(), write };
+        let request = unsafe { advance_loop_elements(self, writes.len(), input) };
+        (request.index, request.action, unsafe { request.memory.as_ref() })
+    }
+}
 
 #[repr(C)]
 struct LoopIndexRange { low: u32, high: u32 }
 
 #[repr(u32)]
+enum LoopResourceBorrow { Free, Held, Check }
+
+#[repr(u32)]
 #[allow(dead_code)]
-enum LoopRebind { Keep, CheckBorrow, Scan, Forget }
+enum LoopRebind { Keep, Borrow, Forget }
+
+#[repr(C)]
+struct LoopName {
+    bytes: *const u8,
+    length: usize,
+}
+
+impl From<&str> for LoopName {
+    fn from(name: &str) -> Self {
+        Self { bytes: name.as_ptr(), length: name.len() }
+    }
+}
+
+#[repr(C)]
+struct LoopRebindInput {
+    context: *const std::ffi::c_void,
+    target: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopName,
+}
+
+impl LoopRebindInput {
+    fn select(writes: &[Write], name: &str, borrowed: LoopResourceBorrow) -> LoopRebind {
+        unsafe extern "C" fn target(context: *const std::ffi::c_void, index: usize) -> LoopName {
+            let writes = unsafe { &*context.cast::<&[Write]>() };
+            if let Write::Position { contents: false, place, .. } = &writes[index]
+                && let ExprKind::Name(name) = place.kind()
+            {
+                return name.into();
+            }
+            LoopName { bytes: std::ptr::null(), length: 0 }
+        }
+
+        let input = LoopRebindInput { context: std::ptr::from_ref(&writes).cast(), target };
+        unsafe { select_loop_rebind(borrowed, name.into(), writes.len(), input) }
+    }
+}
 
 #[repr(u32)]
 #[allow(dead_code)]
@@ -310,9 +388,6 @@ fn record_components(
         selected.extend(components);
     }
 }
-
-#[derive(Default)]
-struct LoopMemoryUse { raw: u32, deferred: u32 }
 
 #[repr(C)]
 struct LoopProofHost {
@@ -483,14 +558,12 @@ unsafe extern "C" {
     fn record_loop_resource(cursor: &mut LoopProjectionCursor, located: u32);
     #[link_name = "bootstrap.source_writes::record_loop_position"]
     fn record_loop_position(cursor: &mut LoopProjectionCursor, position: LoopPosition, written: u32, has_binding: u32, direct: u32);
-    #[link_name = "bootstrap.source_writes::loop_invalidation_next"]
-    fn loop_invalidation_next(phase: LoopInvalidation) -> LoopInvalidation;
-    #[link_name = "bootstrap.source_writes::loop_element_effect"]
-    fn loop_element_effect(kind: LoopWriteKind, address_write: u32, resolved: u32) -> LoopElementEffect;
+    #[link_name = "bootstrap.source_writes::advance_loop_elements"]
+    fn advance_loop_elements(cursor: &mut LoopElementCursor, count: usize, input: LoopElementInput) -> LoopElementRequest;
     #[link_name = "bootstrap.source_writes::loop_index_range"]
     fn loop_index_range(constant: u32, index: u32) -> LoopIndexRange;
-    #[link_name = "bootstrap.source_writes::loop_rebind"]
-    fn loop_rebind(held: u32, identity: u32, borrowed: u32, checked: u32, written: u32) -> LoopRebind;
+    #[link_name = "bootstrap.source_writes::select_loop_rebind"]
+    fn select_loop_rebind(borrowed: LoopResourceBorrow, name: LoopName, count: usize, input: LoopRebindInput) -> LoopRebind;
     #[link_name = "bootstrap.source_writes::advance_loop_components"]
     fn advance_loop_components(cursor: &mut LoopComponentCursor, owner: &LoopComponentOwner,
         count: usize, writes: LoopComponentInput, same_element: u32) -> LoopComponentRequest;
@@ -628,40 +701,21 @@ impl Builder<'_> {
         condition: Option<&Expr>,
         cursor: Option<&str>,
     ) -> Result<()> {
-        let mut phase = LoopInvalidation::Elements;
-        let mut memory = LoopMemoryUse::default();
-        let mut modified = BTreeMap::new();
+        let mut elements = LoopElementCursor::default();
         loop {
-            match phase {
-                LoopInvalidation::Elements => {
-                    for write in writes {
-                        self.invalidate_loop_elements(write, writes, &mut memory).await?;
-                    }
-                }
-                LoopInvalidation::Rebind => {
-                    self.invalidate_loop_rebindings(writes, borrowed_data).await?;
-                }
-                LoopInvalidation::Select => {
-                    modified = self.loop_modified_components(writes, condition.is_some(), cursor).await?;
-                }
-                LoopInvalidation::Apply => {
-                    self.invalidate_loop_proofs(&memory, borrowed_data, effect, &modified);
-                }
-                LoopInvalidation::Done => return Ok(()),
-            }
-            phase = unsafe { loop_invalidation_next(phase) };
+            let (index, action, memory) = elements.advance(writes);
+            if let LoopElementWrite::Done = action { break; }
+            self.invalidate_loop_element(&writes[index], writes, action, memory).await?;
         }
+        self.invalidate_loop_rebindings(writes, borrowed_data).await?;
+        let modified = self.loop_modified_components(writes, condition.is_some(), cursor).await?;
+        self.invalidate_loop_proofs(&elements, borrowed_data, effect, &modified);
+        Ok(())
     }
 
-    async fn invalidate_loop_elements(&mut self, write: &Write, writes: &[Write], usage: &mut LoopMemoryUse) -> Result<()> {
-        let memory = write.memory_effect();
-        let address = matches!(write, Write::Position { contents: false, place, .. } if place_root(place).is_address());
-        // The address effect borrows the normalized write. It is independent
-        // of Data updates, so the later proof pass uses this same classification.
-        let effect = unsafe { loop_element_effect(write.loop_kind(), address.into(), memory.is_some().into()) };
-        usage.raw |= effect.raw;
-        usage.deferred |= effect.deferred;
-        let changed = match (effect.action, write, memory) {
+    async fn invalidate_loop_element(&mut self, write: &Write, writes: &[Write], action: LoopElementWrite,
+        memory: Option<&address::MemoryEffect>) -> Result<()> {
+        let changed = match (action, write, memory) {
             (LoopElementWrite::Bytes, Write::Memory { borrow, .. }, Some(memory)) => {
                 return unsafe { self.world.call(self.update_address_elements(borrow, memory)).await };
             }
@@ -708,16 +762,21 @@ impl Builder<'_> {
             let Binding::ApplicationData(data) = binding else { continue; };
             let held = borrowed_data == Some(data.root.identity());
             let identity = data.root.proof.known_identity(0);
-            let mut action = unsafe { loop_rebind(held.into(), identity.is_some().into(), 0, 0, 0) };
-            if let (LoopRebind::CheckBorrow, Some(identity)) = (&action, identity) {
-                let borrowed = unsafe { self.world.call(self.application_borrowed(identity)).await }?;
-                action = unsafe { loop_rebind(held.into(), 1, borrowed.into(), 1, 0) };
-            }
-            if let LoopRebind::Scan = action {
-                let written = writes.iter().any(|write| matches!(write,
-                    Write::Position { contents: false, place, .. }
-                        if matches!(place.kind(), ExprKind::Name(target) if target == name)));
-                action = unsafe { loop_rebind(held.into(), identity.is_some().into(), 0, 2, written.into()) };
+            let borrowed = if held {
+                LoopResourceBorrow::Held
+            } else if identity.is_some() {
+                LoopResourceBorrow::Check
+            } else {
+                LoopResourceBorrow::Free
+            };
+            let mut action = LoopRebindInput::select(writes, name, borrowed);
+            if let (LoopRebind::Borrow, Some(identity)) = (&action, identity) {
+                let borrowed = if unsafe { self.world.call(self.application_borrowed(identity)).await }? {
+                    LoopResourceBorrow::Held
+                } else {
+                    LoopResourceBorrow::Free
+                };
+                action = LoopRebindInput::select(writes, name, borrowed);
             }
             if let LoopRebind::Forget = action {
                 resources.push(name.clone());
@@ -811,7 +870,7 @@ impl Builder<'_> {
 
     fn invalidate_loop_proofs(
         &mut self,
-        memory: &LoopMemoryUse,
+        memory: &LoopElementCursor,
         borrowed_data: Option<ValueIdentity>,
         effect: &LoopWrites,
         modified: &BTreeMap<String, BTreeSet<usize>>,

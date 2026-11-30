@@ -178,16 +178,21 @@ extern "C" LoopMemoryRequest advance_loop_memory(inout LoopMemoryCursor cursor, 
 extern "C" void record_loop_resource(inout LoopProjectionCursor cursor, u32 located) on cpu;
 extern "C" void record_loop_position(inout LoopProjectionCursor cursor, LoopPosition position,
     u32 written, u32 has_binding, u32 direct) on cpu;
-enum LoopInvalidation:u32 { Elements=0; Rebind=1; Select=2; Apply=3; Done=4; };
-extern "C" LoopInvalidation loop_invalidation_next(LoopInvalidation phase) on cpu;
-enum LoopElementWrite:u32 { None=0; Bytes=1; Unknown=2; Contents=3; Position=4; };
-struct LoopElementEffect { LoopElementWrite action; u32 raw; u32 deferred; };
-extern "C" LoopElementEffect loop_element_effect(LoopWriteKind kind, u32 address_write, u32 resolved) on cpu;
+enum LoopElementWrite:u32 { Done=0; Bytes=1; Unknown=2; Contents=3; Position=4; };
+struct LoopElementCursor { usize next; u32 raw; u32 deferred; };
+struct LoopElementInfo { LoopWriteKind kind; u32 address_write; address memory; };
+struct LoopElementRequest { usize index; LoopElementWrite action; address memory; };
+struct LoopElementInput { address context; cfn<LoopElementInfo,address,usize> write; };
+extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor cursor, usize count,
+    LoopElementInput input) on cpu requires nonzero(input.write);
 struct LoopIndexRange { u32 low; u32 high; };
 extern "C" LoopIndexRange loop_index_range(u32 constant, u32 index) on cpu;
 
-enum LoopRebind:u32 { Keep=0; CheckBorrow=1; Scan=2; Forget=3; };
-extern "C" LoopRebind loop_rebind(u32 held, u32 identity, u32 borrowed, u32 checked, u32 written) on cpu;
+enum LoopResourceBorrow:u32 { Free=0; Held=1; Check=2; };
+enum LoopRebind:u32 { Keep=0; Borrow=1; Forget=2; };
+struct LoopRebindInput { address context; cfn<bootstrap.c_function::Text,address,usize> ensures memory(read) target; };
+extern "C" LoopRebind select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
+    usize count, LoopRebindInput input) on cpu requires nonzero(input.target);
 enum LoopComponentWrite:u32 { Done=0; All=1; Memory=2; OutsideElement=3; Contents=4; Position=5; Inspect=6; };
 enum LoopComponentPhase:u32 { Begin=0; Scan=1; Inspect=2; };
 struct LoopComponentCursor { usize next; LoopComponentPhase phase; };

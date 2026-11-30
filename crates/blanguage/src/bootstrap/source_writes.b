@@ -243,22 +243,30 @@ extern "C" void record_loop_position(inout LoopProjectionCursor cursor, LoopPosi
     }
 }
 
-extern "C" LoopInvalidation loop_invalidation_next(LoopInvalidation phase) on cpu {
-    if (phase == LoopInvalidation::Elements) { return LoopInvalidation::Rebind; }
-    if (phase == LoopInvalidation::Rebind) { return LoopInvalidation::Select; }
-    if (phase == LoopInvalidation::Select) { return LoopInvalidation::Apply; }
-    return LoopInvalidation::Done;
-}
-
-extern "C" LoopElementEffect loop_element_effect(LoopWriteKind kind, u32 address_write, u32 resolved) on cpu {
-    if (kind == LoopWriteKind::Move) { return LoopElementEffect(LoopElementWrite::None, 0, 0); }
-    if (kind == LoopWriteKind::Memory) {
-        if (resolved != 0) { return LoopElementEffect(LoopElementWrite::Bytes, 1, 0); }
-        return LoopElementEffect(LoopElementWrite::Unknown, 1, 1);
+extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor cursor, usize count,
+    LoopElementInput input) on cpu requires nonzero(input.write) {
+    while (cursor.next < count) {
+        let index = cursor.next;
+        cursor.next += 1u64;
+        let write = input.write(input.context, index);
+        if (write.kind == LoopWriteKind::Move) { continue; }
+        if (write.kind == LoopWriteKind::Memory) {
+            cursor.raw = 1;
+            if (write.memory != address()) { return LoopElementRequest(index, LoopElementWrite::Bytes, write.memory); }
+            cursor.deferred = 1;
+            return LoopElementRequest(index, LoopElementWrite::Unknown, address());
+        }
+        if (write.kind == LoopWriteKind::External) {
+            cursor.raw = 1;
+            return LoopElementRequest(index, LoopElementWrite::Unknown, address());
+        }
+        if (write.kind == LoopWriteKind::Contents) {
+            return LoopElementRequest(index, LoopElementWrite::Contents, address());
+        }
+        cursor.raw |= write.address_write;
+        return LoopElementRequest(index, LoopElementWrite::Position, address());
     }
-    if (kind == LoopWriteKind::External) { return LoopElementEffect(LoopElementWrite::Unknown, 1, 0); }
-    if (kind == LoopWriteKind::Contents) { return LoopElementEffect(LoopElementWrite::Contents, 0, 0); }
-    return LoopElementEffect(LoopElementWrite::Position, address_write, 0);
+    return LoopElementRequest(0u64, LoopElementWrite::Done, address());
 }
 
 extern "C" LoopIndexRange loop_index_range(u32 constant, u32 index) on cpu {
@@ -266,11 +274,26 @@ extern "C" LoopIndexRange loop_index_range(u32 constant, u32 index) on cpu {
     return LoopIndexRange(0, 0xffffffff);
 }
 
-extern "C" LoopRebind loop_rebind(u32 held, u32 identity, u32 borrowed, u32 checked, u32 written) on cpu {
-    if (held != 0 || borrowed != 0) { return LoopRebind::Keep; }
-    if (identity != 0 && checked == 0) { return LoopRebind::CheckBorrow; }
-    if (checked < 2) { return LoopRebind::Scan; }
-    if (written != 0) { return LoopRebind::Forget; }
+bool same_loop_name(bootstrap.c_function::Text left, bootstrap.c_function::Text right) on cpu {
+    if (right.bytes == address() || left.length != right.length) { return false; }
+    u64 offset = 0u64;
+    while (offset < left.length) {
+        if (unsafe_position<u8>(unsafe_address(address_bits(left.bytes) + offset)) !=
+            unsafe_position<u8>(unsafe_address(address_bits(right.bytes) + offset))) { return false; }
+        offset += 1u64;
+    }
+    return true;
+}
+
+extern "C" LoopRebind select_loop_rebind(LoopResourceBorrow borrowed, bootstrap.c_function::Text name,
+    usize count, LoopRebindInput input) on cpu requires nonzero(input.target) {
+    if (borrowed == LoopResourceBorrow::Held) { return LoopRebind::Keep; }
+    if (borrowed == LoopResourceBorrow::Check) { return LoopRebind::Borrow; }
+    usize index = 0u64;
+    while (index < count) {
+        if (same_loop_name(name, input.target(input.context, index))) { return LoopRebind::Forget; }
+        index += 1u64;
+    }
     return LoopRebind::Keep;
 }
 
