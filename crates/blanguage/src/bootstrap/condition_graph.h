@@ -345,6 +345,8 @@ struct RelationFactsHost {
  cfn<i32,address,address> ensures memory(read) compare;
 };
 
+extern "C" RelationRange relation_value_bounds(RelationBoundStore store,address id,address scalar) on cpu;
+
 extern "C" RelationRange relation_interval(RelationBoundStore store,RelationAffine value,address scalar) on cpu;
 
 extern "C" RelationAffine relation_operand(address context,RelationOperandInput input,InternalOperand operand,address scalar,
@@ -356,33 +358,12 @@ extern "C" RelationAffine relation_expression(address context,RelationExpression
 extern "C" u32 relation_facts(address context,RelationFactInput input,RelationFactsHost host) on cpu
  requires nonzero(host.operand) requires nonzero(host.expression) requires nonzero(host.compare);
 
-struct RelationSourceWork {u32 present;u32 ready;InternalOperand operand;};
-struct RelationSourcePlanHost {
- cfn<RelationSourceWork,address> pop;
- cfn<void,address,InternalOperand,u32> push;
- cfn<RelationRange,address,address> ensures memory(read) bounds;
- cfn<u32,address,address> enter;
- cfn<RelationExpression,address,address> computed;
- cfn<address,address,address> root;
- cfn<address,address,address> select;
- cfn<void,address,address> emit;
- cfn<i32,address,address> ensures memory(read) compare;
-};
-struct RelationSourceBelowHost {
- cfn<void,address,address,BitRange> seed;
- cfn<address,address,u64> next;
- cfn<RelationRange,address,address> ensures memory(read) bounds;
- cfn<RelationExpression,address,address> computed;
- cfn<u32,address,address> ensures memory(read) same_scalar;
- cfn<void,address,address,u64,u64> store;
-};
-extern "C" u32 relation_source_plan(address context,RelationSourcePlanHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.bounds) requires nonzero(host.enter) requires nonzero(host.computed) requires nonzero(host.root) requires nonzero(host.select) requires nonzero(host.emit) requires nonzero(host.compare);
-extern "C" bool relation_source_below(address context, address left, address right, address source,
-    RangeInput intervals, address scalar, InternalScalar info, RelationSourceBelowHost host) on cpu
-    requires nonzero(intervals.get) requires nonzero(host.seed) requires nonzero(host.next)
-    requires nonzero(host.bounds) requires nonzero(host.computed) requires nonzero(host.same_scalar)
-    requires nonzero(host.store);
+struct RelationSourceQuery { address facts; RelationBoundStore bounds; address scalar; };
+enum RelationSourceState:u32 { Absent=0; SingleSource=1; Proven=2; };
+struct RelationSourcePlan { RelationSourceState state; IdentityKey source; TraversalStack order; };
+extern "C" RelationSourcePlan relation_source_plan(RelationSourceQuery input,address left,address right) on cpu;
+extern "C" u32 relation_source_below(RelationSourceQuery input,address left,address right,address plan_ref,RangeInput intervals) on cpu
+ requires nonzero(intervals.get);
 
 struct IndexFields {u32 present;u32 kind;address original;address payload;address first;address second;u64 distance;};
 enum IndexOutput:u32 {Original=0;Data=1;Tile=2;View=3;ApplicationData=4;Upper=5;Shifted=6;Sum=7;Offset=8;Room=9;};

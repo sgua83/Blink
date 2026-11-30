@@ -94,10 +94,6 @@ fn range(value: Option<(i128, i128)>) -> Range {
 fn decoded(v: Range) -> Option<(i128, i128)> {
     (v.present != 0).then(|| (v.lower.into(), v.upper.into()))
 }
-unsafe fn bounds(q: *const IntegerQuery<'_>, scalar: Scalar, id: Borrowed) -> Range {
-    unsafe { (&*q).bounds(*id.cast::<ValueIdentity>(), scalar) }.into()
-}
-
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct RelationBoundStore<'a> {
@@ -112,8 +108,15 @@ impl<'a> From<&IntegerQuery<'a>> for RelationBoundStore<'a> {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.condition_graph::relation_value_bounds"]
+    fn b_value_bounds(store: RelationBoundStore<'_>, id: &ValueIdentity, scalar: &Scalar) -> Range;
     #[link_name = "bootstrap.condition_graph::relation_interval"]
     fn b_interval(store: RelationBoundStore<'_>, value: Affine, scalar: &Scalar) -> Range;
+}
+
+pub(super) fn bounds(query: &IntegerQuery<'_>, id: ValueIdentity, scalar: Scalar) -> (i128, i128) {
+    let range = unsafe { b_value_bounds(query.into(), &id, &scalar) };
+    (range.lower.into(), range.upper.into())
 }
 
 pub(super) fn interval(
@@ -362,247 +365,48 @@ pub(super) fn facts(
 }
 
 #[repr(C)]
-struct SourceWork {
-    present: u32,
-    ready: u32,
-    operand: fact_fields::OperandView,
+struct RelationSourceQuery<'a> {
+    facts: &'a Facts,
+    bounds: RelationBoundStore<'a>,
+    scalar: &'a Scalar,
 }
-struct SourcePlan<'a> {
-    query: *mut IntegerQuery<'a>,
-    scalar: Scalar,
-    pending: Vec<(Operand, bool)>,
-    seen: BTreeSet<ValueIdentity>,
-    order: Vec<ValueIdentity>,
-    current: *mut Operand,
-    root: *mut ValueIdentity,
-    source: *mut ValueIdentity,
-    expression: *mut IntegerExpression,
-}
-unsafe extern "C" fn source_pop(s: Slot) -> SourceWork {
-    let c = unsafe { frame::<SourcePlan<'_>>(s) };
-    match c.pending.pop() {
-        Some((value, ready)) => {
-            unsafe { c.current.write(value) };
-            SourceWork {
-                present: 1,
-                ready: u32::from(ready),
-                operand: fact_fields::operand(unsafe { &*c.current }),
-            }
-        }
-        None => SourceWork {
-            present: 0,
-            ready: 0,
-            operand: fact_fields::OperandView::default(),
-        },
-    }
-}
-unsafe extern "C" fn source_push(s: Slot, value: fact_fields::OperandView, ready: u32) {
-    let value = unsafe { fact_fields::operand_key(value) };
-    unsafe { frame::<SourcePlan<'_>>(s) }
-        .pending
-        .push((value, ready != 0));
-}
-unsafe extern "C" fn source_bounds(s: Slot, id: Borrowed) -> Range {
-    let c = unsafe { frame::<SourcePlan<'_>>(s) };
-    unsafe { bounds(c.query, c.scalar, id) }
-}
-unsafe extern "C" fn source_enter(s: Slot, id: Borrowed) -> u32 {
-    let id = unsafe { *id.cast::<ValueIdentity>() };
-    let c = unsafe { frame::<SourcePlan<'_>>(s) };
-    u32::from(c.seen.insert(unsafe { &*c.query }.root(id)))
-}
-unsafe fn selected_expression(
-    query: *const IntegerQuery<'_>,
-    scalar: Scalar,
-    id: Borrowed,
-    target: *mut IntegerExpression,
-) -> fact_fields::ExpressionView {
-    match unsafe { &*query }.computed(unsafe { *id.cast::<ValueIdentity>() }, scalar) {
-        Some(expression) => {
-            unsafe { target.write(expression) };
-            fact_fields::expression(unsafe { &*target })
-        }
-        None => fact_fields::ExpressionView::default(),
-    }
-}
-unsafe extern "C" fn source_computed(s: Slot, id: Borrowed) -> fact_fields::ExpressionView {
-    let c = unsafe { frame::<SourcePlan<'_>>(s) };
-    unsafe { selected_expression(c.query, c.scalar, id, c.expression) }
-}
-unsafe extern "C" fn source_root(s: Slot, id: Borrowed) -> Borrowed {
-    let id = unsafe { *id.cast::<ValueIdentity>() };
-    let c = unsafe { frame::<SourcePlan<'_>>(s) };
-    unsafe { c.root.write((&*c.query).root(id)) };
-    c.root.cast()
-}
-unsafe extern "C" fn source_select(s: Slot, id: Borrowed) -> Borrowed {
-    let id = unsafe { *id.cast::<ValueIdentity>() };
-    let c = unsafe { frame::<SourcePlan<'_>>(s) };
-    unsafe { c.source.write(id) };
-    c.source.cast()
-}
-unsafe extern "C" fn source_emit(s: Slot, id: Borrowed) {
-    let id = unsafe { *id.cast::<ValueIdentity>() };
-    unsafe { frame::<SourcePlan<'_>>(s) }.order.push(id);
-}
+
 #[repr(C)]
-struct SourcePlanHost {
-    pop: unsafe extern "C" fn(Slot) -> SourceWork,
-    push: unsafe extern "C" fn(Slot, fact_fields::OperandView, u32),
-    bounds: unsafe extern "C" fn(Slot, Borrowed) -> Range,
-    enter: unsafe extern "C" fn(Slot, Borrowed) -> u32,
-    computed: unsafe extern "C" fn(Slot, Borrowed) -> fact_fields::ExpressionView,
-    root: unsafe extern "C" fn(Slot, Borrowed) -> Borrowed,
-    select: unsafe extern "C" fn(Slot, Borrowed) -> Borrowed,
-    emit: unsafe extern "C" fn(Slot, Borrowed),
-    compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
+pub(super) struct SourcePlan {
+    state: u32,
+    source: ValueIdentity,
+    order: TraversalStack,
 }
-unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::relation_source_plan"]
-    fn b_source_plan(context: Slot, host: SourcePlanHost) -> u32;
-}
-pub(super) fn source_plan(
-    query: &mut IntegerQuery<'_>,
-    left: ValueIdentity,
-    right: ValueIdentity,
-    scalar: Scalar,
-) -> Option<(ValueIdentity, Vec<ValueIdentity>)> {
-    let mut current = MaybeUninit::<Operand>::uninit();
-    let mut root = MaybeUninit::<ValueIdentity>::uninit();
-    let mut source = MaybeUninit::<ValueIdentity>::uninit();
-    let mut expression = MaybeUninit::<IntegerExpression>::uninit();
-    let mut c = SourcePlan {
-        query,
-        scalar,
-        pending: vec![
-            (Operand::Value(left), false),
-            (Operand::Value(right), false),
-        ],
-        seen: BTreeSet::new(),
-        order: Vec::new(),
-        current: current.as_mut_ptr(),
-        root: root.as_mut_ptr(),
-        source: source.as_mut_ptr(),
-        expression: expression.as_mut_ptr(),
-    };
-    let result = unsafe {
-        b_source_plan(
-            (&mut c as *mut SourcePlan<'_>).cast(),
-            SourcePlanHost {
-                pop: source_pop,
-                push: source_push,
-                bounds: source_bounds,
-                enter: source_enter,
-                computed: source_computed,
-                root: source_root,
-                select: source_select,
-                emit: source_emit,
-                compare: fact_fields::compare,
-            },
-        )
-    };
-    if result != 0 {
-        Some((unsafe { source.assume_init() }, c.order))
-    } else {
-        None
+
+impl SourcePlan {
+    pub(super) fn proves_below(&self) -> bool { self.state == 2 }
+    pub(super) fn source(&self) -> Option<ValueIdentity> {
+        (self.state == 1).then_some(self.source)
     }
 }
 
-struct SourceBelow<'a, 'b> {
-    query: &'b IntegerQuery<'a>,
-    scalar: Scalar,
-    order: &'b [ValueIdentity],
-    piece: BTreeMap<ValueIdentity, BitRange>,
-    expression: *mut IntegerExpression,
-}
-unsafe extern "C" fn source_seed(s: Slot, id: Borrowed, interval: BitRange) {
-    let id = unsafe { *id.cast::<ValueIdentity>() };
-    let c = unsafe { frame::<SourceBelow<'_, '_>>(s) };
-    let base = c.query.ordered_bounds(id, c.scalar);
-    c.piece.clear();
-    c.piece.insert(id, BitRange {
-        lower: base.lower.max(interval.lower),
-        upper: base.upper.min(interval.upper),
-    });
-}
-unsafe extern "C" fn source_next(s: Slot, index: usize) -> Borrowed {
-    unsafe { frame::<SourceBelow<'_, '_>>(s) }.order.get(index).map(borrow).unwrap_or(ptr::null())
-}
-unsafe extern "C" fn below_bounds(s: Slot, id: Borrowed) -> Range {
-    let c = unsafe { frame::<SourceBelow<'_, '_>>(s) };
-    let id = c.query.root(unsafe { *id.cast::<ValueIdentity>() });
-    let bits = c.piece.get(&id).copied().unwrap_or_else(|| c.query.ordered_bounds(id, c.scalar));
-    let bias = c.scalar.order_bias();
-    (
-        IntegerQuery::number(c.scalar, bits.lower ^ bias),
-        IntegerQuery::number(c.scalar, bits.upper ^ bias),
-    ).into()
-}
-unsafe extern "C" fn below_computed(s: Slot, id: Borrowed) -> fact_fields::ExpressionView {
-    let c = unsafe { frame::<SourceBelow<'_, '_>>(s) };
-    unsafe { selected_expression(c.query, c.scalar, id, c.expression) }
-}
-unsafe extern "C" fn source_store(s: Slot, id: Borrowed, lower: u64, upper: u64) {
-    let id = unsafe { *id.cast::<ValueIdentity>() };
-    let c = unsafe { frame::<SourceBelow<'_, '_>>(s) };
-    c.piece.insert(c.query.root(id), BitRange { lower, upper });
-}
-#[repr(C)]
-struct SourceBelowHost {
-    seed: unsafe extern "C" fn(Slot, Borrowed, BitRange),
-    next: unsafe extern "C" fn(Slot, usize) -> Borrowed,
-    bounds: unsafe extern "C" fn(Slot, Borrowed) -> Range,
-    computed: unsafe extern "C" fn(Slot, Borrowed) -> fact_fields::ExpressionView,
-    same_scalar: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
-    store: unsafe extern "C" fn(Slot, Borrowed, u64, u64),
-}
 unsafe extern "C" {
+    #[link_name = "bootstrap.condition_graph::relation_source_plan"]
+    fn b_source_plan(query: RelationSourceQuery<'_>, left: &ValueIdentity, right: &ValueIdentity) -> SourcePlan;
     #[link_name = "bootstrap.condition_graph::relation_source_below"]
     fn b_source_below(
-        context: Slot,
-        left: Borrowed,
-        right: Borrowed,
-        source: Borrowed,
-        intervals: crate::ir::scalar_ranges::RangeInput,
-        scalar: Borrowed,
-        info: fact_fields::ScalarView,
-        host: SourceBelowHost,
+        query: RelationSourceQuery<'_>, left: &ValueIdentity, right: &ValueIdentity,
+        plan: &SourcePlan, intervals: crate::ir::scalar_ranges::RangeInput,
     ) -> u32;
 }
+
+pub(super) fn source_plan(
+    query: &IntegerQuery<'_>, left: ValueIdentity, right: ValueIdentity, scalar: Scalar,
+) -> SourcePlan {
+    let input = RelationSourceQuery { facts: query.facts, bounds: query.into(), scalar: &scalar };
+    unsafe { b_source_plan(input, &left, &right) }
+}
+
 pub(super) fn below_in(
-    query: &IntegerQuery<'_>,
-    left: ValueIdentity,
-    right: ValueIdentity,
-    scalar: Scalar,
-    source: ValueIdentity,
-    ranges: &[BitRange],
-    order: &[ValueIdentity],
+    query: &IntegerQuery<'_>, left: ValueIdentity, right: ValueIdentity, scalar: Scalar,
+    ranges: &[BitRange], plan: &SourcePlan,
 ) -> bool {
-    let mut expression = MaybeUninit::<IntegerExpression>::uninit();
-    let mut c = SourceBelow {
-        query,
-        scalar,
-        order,
-        piece: BTreeMap::new(),
-        expression: expression.as_mut_ptr(),
-    };
-    unsafe {
-        b_source_below(
-            ptr::from_mut(&mut c).cast(),
-            borrow(&left),
-            borrow(&right),
-            borrow(&source),
-            crate::ir::scalar_ranges::RangeInput::records(ranges, range_sets::read_record),
-            borrow(&scalar),
-            fact_fields::scalar(borrow(&scalar)),
-            SourceBelowHost {
-                seed: source_seed,
-                next: source_next,
-                bounds: below_bounds,
-                computed: below_computed,
-                same_scalar: fact_fields::same_scalar,
-                store: source_store,
-            },
-        ) != 0
-    }
+    let input = RelationSourceQuery { facts: query.facts, bounds: query.into(), scalar: &scalar };
+    let intervals = crate::ir::scalar_ranges::RangeInput::records(ranges, range_sets::read_record);
+    unsafe { b_source_below(input, &left, &right, plan, intervals) != 0 }
 }

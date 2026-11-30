@@ -1873,6 +1873,10 @@ RelationRange relation_bounds(RelationBoundStore store,address id,address scalar
  return relation_root_bounds(store.limits,relation_root(store,id),scalar,info);
 }
 
+extern "C" RelationRange relation_value_bounds(RelationBoundStore store,address id,address scalar) on cpu {
+ return relation_bounds(store,id,scalar,relation_scalar_info(scalar));
+}
+
 RelationRange relation_operand_range(RelationBoundStore store,InternalOperand operand,address scalar,InternalScalar info) on cpu {
  if(operand.is_constant==0){return relation_bounds(store,operand.identity,scalar,info);}
  let value=relation_number(info,operand.bits);
@@ -2145,77 +2149,148 @@ FactView fact_numeric_alias(FactView input,u32 scalar_kind) on cpu {
  }return fact;
 }
 
-extern "C" u32 relation_source_plan(address context,RelationSourcePlanHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.bounds) requires nonzero(host.enter) requires nonzero(host.computed) requires nonzero(host.root) requires nonzero(host.select) requires nonzero(host.emit) requires nonzero(host.compare) {
- address source=address();u32 known=1;
+RelationExpression select_relation_source_expression(RelationSourceQuery input,address id) on cpu {
+ address root=relation_root(input.bounds,id);
+ let tag=fact_scalar_tag(input.scalar);
+ FactCursor cursor=fact_tree_cursor(input.facts);
  while(true){
-  RelationSourceWork work=host.pop(context);if(work.present==0){break;}
-  address id=work.operand.identity;RelationRange bounds=host.bounds(context,id);
+  address key=fact_tree_next(input.facts,address_of(cursor),0);
+  if(key==address()){break;}
+  FactView fact=inspect_fact(key);
+  if(fact.kind!=FactKind::Index){continue;}
+  address definition=computed_relation_definition(fact.payload);
+  if(definition==address()||unsafe_position<ComputedRelationBinary>(definition).kind!=0){continue;}
+  address actual=address_of(unsafe_position<ComputedRelationBinary>(definition).scalar);
+  if(fact_scalar_tag(actual)!=tag||order_identity(relation_root(input.bounds,fact.first),root)!=0){continue;}
+  return read_relation_expression(fact.payload,input.scalar);
+ }
+ InternalOperand empty=InternalOperand(address(),0u64,address(),0);
+ return RelationExpression(0,0,address(),empty,empty,address());
+}
+
+struct RelationSourceWork { address identity; u32 ready; };
+
+extern "C" RelationSourcePlan relation_source_plan(RelationSourceQuery input,address left,address right) on cpu {
+ InternalScalar info=relation_scalar_info(input.scalar);
+ RelationRange a=relation_bounds(input.bounds,left,input.scalar,info);
+ RelationRange b=relation_bounds(input.bounds,right,input.scalar,info);
+ IdentityKey zero=IdentityKey(IdentityKind::Register,0,0u64,0u64,0u64);
+ RelationSourcePlan plan=RelationSourcePlan(RelationSourceState::Absent,zero,TraversalStack(address(),0u64,0u64));
+ if(range_less(a.upper,b.lower)){plan.state=RelationSourceState::Proven;return plan;}
+ TraversalStack work=TraversalStack(address(),0u64,0u64);
+ OrderedTree seen=OrderedTree(address(),0u64,0u64,0u64);
+ address seen_ref=unsafe_address(address_bits(address_of(seen)));
+ let stride=size_of<OrderedNode>()+size_of<IdentityKey>();
+ stack_push(work,RelationSourceWork(left,0));
+ stack_push(work,RelationSourceWork(right,0));
+ address source=address();
+ bool resolved=true;
+ while(work.length!=0u64){
+  RelationSourceWork frame=stack_pop<RelationSourceWork>(work);
+  address root=relation_root(input.bounds,frame.identity);
+  RelationRange bounds=relation_root_bounds(input.bounds.limits,root,input.scalar,info);
   if(relation_wide_equal(bounds.lower,bounds.upper)){continue;}
-  if(work.ready!=0){host.emit(context,id);continue;}
-  if(host.enter(context,id)==0){continue;}
-  RelationExpression expression=host.computed(context,id);
+  if(frame.ready!=0){stack_push(plan.order,make_key_identity(capture_key_identity(frame.identity)));continue;}
+  OrderedPlace place=ordered_tree_seek(seen_ref,stride,root,c_function(order_identity));
+  if(place.entry!=address()){continue;}
+  address entry=ordered_tree_insert_slot(seen_ref,stride,place.parent,place.order);
+  unsafe_position<IdentityKey>(entry)=make_key_identity(capture_key_identity(root));
+  RelationExpression expression=select_relation_source_expression(input,frame.identity);
   if(expression.present!=0){
-   host.push(context,work.operand,1);
-   if(expression.left.is_constant==0){host.push(context,expression.left,0);}
-   if(expression.right.is_constant==0){host.push(context,expression.right,0);}
+   stack_push(work,RelationSourceWork(frame.identity,1));
+   if(expression.left.is_constant==0){stack_push(work,RelationSourceWork(expression.left.identity,0));}
+   if(expression.right.is_constant==0){stack_push(work,RelationSourceWork(expression.right.identity,0));}
   }else{
-   address root=host.root(context,id);
-   if(source!=address()&&host.compare(source,root)!=0){known=0;break;}
-   if(source==address()){source=host.select(context,root);}
+   if(source!=address()&&order_identity(source,root)!=0){resolved=false;break;}
+   source=root;
   }
  }
- return known!=0&&source!=address() ? 1 : 0;
+ fact_tree_clear(seen_ref);
+ traversal_stack_drop(work);
+ if(resolved&&source!=address()){
+  plan.state=RelationSourceState::SingleSource;
+  plan.source=make_key_identity(capture_key_identity(source));
+ }
+ return plan;
 }
-RelationRange source_operand_range(address context,InternalOperand operand,address scalar,InternalScalar info,
- cfn<RelationRange,address,address> ensures memory(read) bounds,
- cfn<u32,address,address> ensures memory(read) same_scalar) on cpu requires nonzero(bounds) requires nonzero(same_scalar) {
+
+struct RelationPiece { IdentityKey key; BitRange ordered; };
+
+void put_relation_piece(address pieces,address id,BitRange ordered) on cpu {
+ let stride=size_of<OrderedNode>()+size_of<RelationPiece>();
+ OrderedPlace place=ordered_tree_seek(pieces,stride,id,c_function(order_identity));
+ address entry=place.entry;
+ if(entry==address()){
+  entry=ordered_tree_insert_slot(pieces,stride,place.parent,place.order);
+  unsafe_position<RelationPiece>(entry).key=make_key_identity(capture_key_identity(id));
+ }
+ unsafe_position<RelationPiece>(entry).ordered=ordered;
+}
+
+RelationRange read_relation_piece(RelationSourceQuery input,address pieces,address id,InternalScalar info) on cpu {
+ address root=relation_root(input.bounds,id);
+ let stride=size_of<OrderedNode>()+size_of<RelationPiece>();
+ address entry=ordered_tree_seek(pieces,stride,root,c_function(order_identity)).entry;
+ if(entry==address()){return relation_root_bounds(input.bounds.limits,root,input.scalar,info);}
+ BitRange ordered=unsafe_position<RelationPiece>(entry).ordered;
+ return RelationRange(1,relation_number(info,ordered.lower^info.bias),relation_number(info,ordered.upper^info.bias));
+}
+
+RelationRange source_operand_range(RelationSourceQuery input,address pieces,InternalOperand operand,InternalScalar info) on cpu {
  if(operand.is_constant!=0){
-  if(same_scalar(operand.scalar,scalar)==0){return RelationRange(0,relation_zero(),relation_zero());}
+  if(fact_scalar_tag(operand.scalar)!=fact_scalar_tag(input.scalar)){return RelationRange(0,relation_zero(),relation_zero());}
   IntegerWide at=IntegerWide(operand.bits^info.bias,0u64);return RelationRange(1,at,at);
  }
- RelationRange value=bounds(context,operand.identity);
+ RelationRange value=read_relation_piece(input,pieces,operand.identity,info);
  return RelationRange(1,IntegerWide((value.lower.low&info.mask)^info.bias,0u64),IntegerWide((value.upper.low&info.mask)^info.bias,0u64));
 }
-bool source_below_at(address context, address left, address right, address scalar,
-    InternalScalar info, ComputedIntegerType encoding, RelationSourceBelowHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.bounds) requires nonzero(host.computed)
-    requires nonzero(host.same_scalar) requires nonzero(host.store) {
+
+bool source_below_at(RelationSourceQuery input,address left,address right,Span order,address pieces,
+    InternalScalar info,ComputedIntegerType encoding) on cpu {
  u64 index=0u64;
- while(true){
-  address id=host.next(context,index);if(id==address()){break;}
+ while(index<order.count){
+  address id=stack_slot(order.data,index,size_of<IdentityKey>());
   index+=1u64;
-  RelationRange bounds=host.bounds(context,id);
+  RelationRange bounds=read_relation_piece(input,pieces,id,info);
   if(range_less(bounds.upper,bounds.lower)){return true;}
   if(relation_wide_equal(bounds.lower,bounds.upper)){continue;}
-  RelationExpression expression=host.computed(context,id);if(expression.present==0){return false;}
-  RelationRange a=source_operand_range(context,expression.left,scalar,info,host.bounds,host.same_scalar);
+  RelationExpression expression=select_relation_source_expression(input,id);
+  if(expression.present==0){return false;}
+  RelationRange a=source_operand_range(input,pieces,expression.left,info);
   if(a.present==0){return false;}
-  RelationRange b=source_operand_range(context,expression.right,scalar,info,host.bounds,host.same_scalar);
+  RelationRange b=source_operand_range(input,pieces,expression.right,info);
   if(b.present==0){return false;}
   if((expression.operation==3||expression.operation==4)&&b.lower.low<=info.bias&&info.bias<=b.upper.low){return false;}
   BitRange value=computed_range_hull(expression.operation,encoding,BitRange(a.lower.low,a.upper.low),
    BitRange(b.lower.low,b.upper.low),BitRange((bounds.lower.low&info.mask)^info.bias,(bounds.upper.low&info.mask)^info.bias));
   if(value.lower>value.upper){return true;}
-  host.store(context,id,value.lower,value.upper);
+  put_relation_piece(pieces,relation_root(input.bounds,id),value);
  }
- RelationRange a=host.bounds(context,left);RelationRange b=host.bounds(context,right);
+ RelationRange a=read_relation_piece(input,pieces,left,info);
+ RelationRange b=read_relation_piece(input,pieces,right,info);
  return range_less(a.upper,a.lower)||range_less(b.upper,b.lower)||range_less(a.upper,b.lower);
 }
 
-extern "C" bool relation_source_below(address context, address left, address right, address source,
-    RangeInput intervals, address scalar, InternalScalar info, RelationSourceBelowHost host) on cpu
-    requires nonzero(intervals.get) requires nonzero(host.seed) requires nonzero(host.next)
-    requires nonzero(host.bounds) requires nonzero(host.computed) requires nonzero(host.same_scalar)
-    requires nonzero(host.store) {
+extern "C" u32 relation_source_below(RelationSourceQuery input,address left,address right,address plan_ref,RangeInput intervals) on cpu
+ requires nonzero(intervals.get) {
+ InternalScalar info=relation_scalar_info(input.scalar);
  ComputedIntegerType encoding=ComputedIntegerType(info.width,info.kind==1 ? 1 : 0,0,info.mask,info.bias);
+ let plan=unsafe_position<RelationSourcePlan>(plan_ref);
+ address source=unsafe_address(address_bits(address_of(unsafe_position<RelationSourcePlan>(plan_ref).source)));
+ Span order=Span(plan.order.records,plan.order.length);
+ BitRange base=numeric_limits(input.bounds.limits,source,input.scalar);
  u64 index=0u64;
  while(index<intervals.count){
-  host.seed(context,source,intervals.get(intervals.values,index));
-  if(!source_below_at(context,left,right,scalar,info,encoding,host)){return false;}
+  BitRange interval=intervals.get(intervals.values,index);
+  OrderedTree pieces=OrderedTree(address(),0u64,0u64,0u64);
+  address borrowed=unsafe_address(address_bits(address_of(pieces)));
+  put_relation_piece(borrowed,source,BitRange(max(base.lower,interval.lower),min(base.upper,interval.upper)));
+  bool below=source_below_at(input,left,right,order,borrowed,info,encoding);
+  fact_tree_clear(borrowed);
+  if(!below){return 0;}
   index+=1u64;
  }
- return true;
+ return 1;
 }
 
 struct IndexProjection {u32 present;IndexOutput output;IndexFields fields;};

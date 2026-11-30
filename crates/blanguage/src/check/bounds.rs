@@ -2697,26 +2697,8 @@ impl<'a> IntegerQuery<'a> {
         Self { facts, roots, storage }
     }
     fn root(&self, id: ValueIdentity) -> ValueIdentity { self.roots.get(&id).copied().unwrap_or(id) }
-    fn number(scalar: Scalar, bits: Bits) -> i128 {
-        if scalar.is_signed() { i128::from(scalar.signed(bits)) }
-        else { i128::from(scalar.truncate(bits)) }
-    }
-    fn computed(&self, id: ValueIdentity, scalar: Scalar) -> Option<IntegerExpression> {
-        let root = self.root(id);
-        self.facts.iter().find_map(|fact| match fact {
-            Fact::Index(value, IndexDomain::Computed(expression @ IntegerExpression::Binary(_, actual, _, _)))
-                if self.root(*value) == root && *actual == scalar => Some(*expression),
-            _ => None,
-        })
-    }
-    fn source_plan(&mut self,left:ValueIdentity,right:ValueIdentity,scalar:Scalar)->Option<(ValueIdentity,Vec<ValueIdentity>)> {integer_relations::source_plan(self,left,right,scalar)}
-    fn ordered_bounds(&self, root: ValueIdentity, scalar: Scalar) -> BitRange {
-        self.storage.bounds.limits(root, scalar)
-    }
     fn bounds(&self, id: ValueIdentity, scalar: Scalar) -> (i128, i128) {
-        let range = self.ordered_bounds(self.root(id), scalar);
-        let bias = scalar.order_bias();
-        (Self::number(scalar, range.lower ^ bias), Self::number(scalar, range.upper ^ bias))
+        integer_relations::bounds(self, id, scalar)
     }
     fn interval(&self,value:IntegerAffine,scalar:Scalar)->Option<(i128,i128)> {integer_relations::interval(self,value,scalar)}
     fn operand(&mut self,operand:Operand,scalar:Scalar)->IntegerAffine {integer_relations::operand(self,operand,scalar)}
@@ -2920,9 +2902,10 @@ impl Builder<'_> {
         let environment = environment_facts(&self.env);
         let Some(RequiredFacts { facts, roots }) = self.path.required_in(&environment) else { return false; };
         let storage = IntegerQueryStorage::new(&facts, &roots);
-        let mut query = IntegerQuery::new(&facts, &roots, &storage);
-        if query.bounds(left, scalar).1 < query.bounds(right, scalar).0 { return true; }
-        let Some((source, order)) = query.source_plan(left, right, scalar) else { return false; };
+        let query = IntegerQuery::new(&facts, &roots, &storage);
+        let plan = integer_relations::source_plan(&query, left, right, scalar);
+        if plan.proves_below() { return true; }
+        let Some(source) = plan.source() else { return false; };
         let mut ranges: Option<ScalarRanges> = None;
         for binding in self.env.values() {
             let (proof, ty, value) = match binding {
@@ -2951,7 +2934,7 @@ impl Builder<'_> {
             }
         }
         let Some(ranges) = ranges else { return false; };
-        integer_relations::below_in(&query, left, right, scalar, source, ranges.0.as_slice(), &order)
+        integer_relations::below_in(&query, left, right, scalar, ranges.0.as_slice(), &plan)
     }
     pub(super) fn observe_bounds(&mut self, value: &Value) {
         self.path = Clause::observed(&self.path,proof_facts::value(value));
