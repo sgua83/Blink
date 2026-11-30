@@ -879,16 +879,13 @@ impl Proof {
     }
 
 
+    fn known_component(&self, scalar: Scalar, component: usize) -> range_sets::KnownProofValue {
+        range_sets::known_value(scalar, self.interval_source(component), self.component_condition(component))
+    }
+
     pub(super) fn known_value(&self, ty: &Ty) -> Option<Vec<Bits>> {
-        ty.components
-            .iter()
-            .enumerate()
-            .map(|(component, (scalar, _))| {
-                if *scalar == Scalar::Bool {
-                    return self.known_boolean_component(component).map(|(bits, _)| bits);
-                }
-                self.known_integer_component(*scalar, component).map(|(bits, _)| bits)
-            })
+        ty.components.iter().enumerate()
+            .map(|(component, (scalar, _))| self.known_component(*scalar, component).bits())
             .collect()
     }
     pub(super) fn known_boolean_component(&self, component: usize) -> Option<(Bits, [bool; 2])> {
@@ -898,22 +895,23 @@ impl Proof {
         Self::known_boolean(&Condition::component(value, component))
     }
     fn known_boolean(condition: &Condition) -> Option<(Bits, [bool; 2])> {
-        let cases = condition.cases.each_ref().map(Clause::possible);
-        let bits = match cases { [false, true] => 1, [true, false] => 0, _ => return None };
-        Some((bits, cases))
+        let bits = range_sets::known_value(Scalar::Bool, &[], Some(condition)).bits()?;
+        Some((bits, [bits == 0, bits != 0]))
     }
     pub(super) fn known_boolean_value(&self, width: usize) -> Option<Vec<(Bits, [bool; 2])>> {
         (0..width).map(|component| self.known_boolean_component(component)).collect()
     }
     pub(super) fn known_integer_component(&self, scalar: Scalar, component: usize) -> Option<(Bits, IntegerKnownValueBasis)> {
         if !scalar.is_integer() { return None; }
-        let bias = scalar.order_bias();
-        match self.range_set(component).restrict(0, scalar.bit_mask()).0.as_slice() {
-            [BitRange { lower, upper }] if lower == upper => Some((lower ^ bias, IntegerKnownValueBasis::SingletonRange)),
-            _ if self.component_condition(component).is_some_and(|condition|!condition.cases[1].possible()&&condition.cases[0].possible()) => Some((0, IntegerKnownValueBasis::ZeroCondition)),
-            _ => None,
-        }
+        let known = self.known_component(scalar, component);
+        let basis = match known.source {
+            range_sets::KnownProofSource::SingletonRange => IntegerKnownValueBasis::SingletonRange,
+            range_sets::KnownProofSource::ZeroCondition => IntegerKnownValueBasis::ZeroCondition,
+            _ => return None,
+        };
+        Some((known.bits, basis))
     }
+
     pub(super) fn known_integer_value(&self, ty: &Ty) -> Option<Vec<(Bits, IntegerKnownValueBasis)>> {
         ty.components.iter().enumerate().map(|(component, (scalar, _))| self.known_integer_component(*scalar, component)).collect()
     }

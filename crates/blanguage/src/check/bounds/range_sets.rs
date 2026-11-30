@@ -450,6 +450,40 @@ pub(super) fn restricted_hull(values: &[Range], (lower, upper): Pair, excluded: 
         projected_hull(source, count, read, projection).into()
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+#[allow(dead_code)] // Constructed by the B proof query.
+pub(super) enum KnownProofSource { Unknown, BooleanCondition, SingletonRange, ZeroCondition }
+
+#[repr(C)]
+pub(super) struct KnownProofValue {
+    pub(super) bits: Bits,
+    pub(super) source: KnownProofSource,
+}
+
+impl KnownProofValue {
+    pub(super) fn bits(self) -> Option<Bits> {
+        (self.source != KnownProofSource::Unknown).then_some(self.bits)
+    }
+}
+
+type Possible = unsafe extern "C" fn(Borrowed, u32) -> bool;
+
+unsafe extern "C" fn condition_possible(condition: Borrowed, side: u32) -> bool {
+    unsafe { &*condition.cast::<super::Condition>() }.cases[side as usize].possible()
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.scalar_fold::proof_known_value"]
+    fn proof_known_value(scalar: crate::builtin_types::ScalarEncoding, ranges: *const Range, count: usize,
+        condition: Borrowed, possible: Possible) -> KnownProofValue;
+}
+
+pub(super) fn known_value(scalar: Scalar, ranges: &[Range], condition: Option<&super::Condition>) -> KnownProofValue {
+    let condition = condition.map_or(ptr::null(), |value| ptr::from_ref(value).cast());
+    unsafe { proof_known_value(scalar.into(), ranges.as_ptr(), ranges.len(), condition, condition_possible) }
+}
+
 pub(super) fn covers_element(
     values: &[Range], scalar: Scalar, excluded: Option<Bits>, known: Pair, intervals: &[Pair], required: Pair,
 ) -> bool {

@@ -1413,6 +1413,31 @@ extern "C" void range_set_restrict(address input,u64 count,cfn<BitRange,address,
     range_set_project(input,count,get,output,push,RangeSetProjection(lower,upper,0u64,0));
 }
 
+extern "C" KnownProofValue proof_known_value(ScalarEncoding scalar, address ranges, u64 count,
+        address condition, cfn<bool,address,u32> possible) on cpu requires nonzero(possible) {
+    KnownProofValue unknown = KnownProofValue(0u64, KnownProofSource::Unknown);
+    if (scalar.kind == ScalarKind::Float) { return unknown; }
+    if (scalar.kind == ScalarKind::Boolean) {
+        if (condition == address()) { return unknown; }
+        bool no = possible(condition, 0);
+        bool yes = possible(condition, 1);
+        if (no == yes) { return unknown; }
+        return KnownProofValue(u64(yes), KnownProofSource::BooleanCondition);
+    }
+
+    u64 mask = truncate(18446744073709551615u64, scalar.width);
+    BitRange range = range_set_projected_hull(address_of(ranges), count, c_function(proof_range_side),
+        RangeSetProjection(0u64, mask, 0u64, 0));
+    if (range.lower == range.upper) {
+        u64 bias = scalar.kind == ScalarKind::Signed ? fp_sign(scalar.width) : 0u64;
+        return KnownProofValue(range.lower ^ bias, KnownProofSource::SingletonRange);
+    }
+    if (condition != address() && !possible(condition, 1) && possible(condition, 0)) {
+        return KnownProofValue(0u64, KnownProofSource::ZeroCondition);
+    }
+    return unknown;
+}
+
 extern "C" void range_set_without(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 value) on cpu
     requires nonzero(get) requires nonzero(push) {
     u64 index=0u64;

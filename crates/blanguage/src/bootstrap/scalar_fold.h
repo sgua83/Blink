@@ -232,6 +232,12 @@ extern "C" bool range_set_covers_projected(address input,u64 count,cfn<BitRange,
     requires nonzero(get) requires nonzero(requirement.interval);
 extern "C" void range_set_restrict(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 lower,u64 upper) on cpu
     requires nonzero(get) requires nonzero(push);
+enum KnownProofSource : u32 { Unknown = 0; BooleanCondition = 1; SingletonRange = 2; ZeroCondition = 3; };
+struct KnownProofValue { u64 bits; KnownProofSource source; };
+
+extern "C" KnownProofValue proof_known_value(ScalarEncoding scalar, address ranges, u64 count,
+    address condition, cfn<bool,address,u32> possible) on cpu requires nonzero(possible);
+
 extern "C" void range_set_without(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 value) on cpu
     requires nonzero(get) requires nonzero(push);
 extern "C" u64 range_set_cast(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,RangeSetOutput host,RangeSetCastInfo query) on cpu
