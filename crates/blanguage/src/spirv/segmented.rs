@@ -1,5 +1,5 @@
 //! 原内置分段着色器从 Rust 借用布局、绑定和单位元。
-use super::{reduce::{CollectiveLayout, WordScratch}, scan::TreeExit, *};
+use super::{reduce::CollectiveLayout, scan::TreeExit, *};
 
 #[repr(C)]
 struct SegmentLayout {
@@ -38,7 +38,7 @@ pub(super) struct SegmentDispatch {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_segmented"]
     fn emit_segmented(pass: EntryPass, single_group: u32, layout: SegmentLayout, bindings: SegmentBindings,
-        dispatch: SegmentDispatch, page: PageInputs, scratch: WordScratch, host: ScalarHost) -> TreeExit;
+        dispatch: SegmentDispatch, page: PageInputs, host: ScalarHost) -> TreeExit;
 }
 
 impl Emitter<'_> {
@@ -67,10 +67,8 @@ impl Emitter<'_> {
             summary: self.program.buffers.len(), counter: count.map_or(0, |field| field.binding),
         };
         let page = self.page_inputs(0, self.index, None, 0);
-        let mut words = Vec::new();
-        let scratch = WordScratch::borrow(&mut words);
         let result = unsafe {
-            emit_segmented(pass, u32::from(single_group), layout, bindings, dispatch, page, scratch, self.scalar_host())
+            emit_segmented(pass, u32::from(single_group), layout, bindings, dispatch, page, self.scalar_host())
         };
         self.finish_tree(result);
     }

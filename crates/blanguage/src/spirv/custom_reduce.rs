@@ -1,5 +1,5 @@
 //! 已检查的用户值函数由原 IR 发射器借给 B 集合阶段。
-use super::{reduce::{CollectiveLayout, NumericDispatch, WordScratch}, scan::CollectiveBindings, *};
+use super::{reduce::{CollectiveLayout, NumericDispatch}, scan::CollectiveBindings, *};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -43,7 +43,7 @@ struct CustomCollectiveHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_custom_collective"]
     fn emit_custom_collective(input: CustomCollective, bindings: CollectiveBindings, dispatch: NumericDispatch,
-        page: PageInputs, temporary: WordScratch, memory: ScalarHost, host: CustomCollectiveHost) -> u32;
+        page: PageInputs, memory: ScalarHost, host: CustomCollectiveHost) -> u32;
 }
 
 struct CheckedCollective<'stage> {
@@ -112,9 +112,8 @@ impl Emitter<'_> {
             right: Span::slice(&kernel.right), result: Span::slice(&kernel.result),
             scalar: value_scalar, emit: emit_checked_block,
         };
-        let mut words = Vec::new();
         let label = unsafe {
-            emit_custom_collective(input, bindings, dispatch, page, WordScratch::borrow(&mut words), memory, host)
+            emit_custom_collective(input, bindings, dispatch, page, memory, host)
         };
         if let Some(error) = context.error {
             return Err(error);

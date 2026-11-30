@@ -511,7 +511,6 @@ struct CollectiveLayout {
     cfn<CollectiveComponent,address,usize> component;
 };
 struct CollectiveTree { u32 shared; u32 pointer; CollectiveOperation operation; };
-struct WordScratch { address context; cfn<address,address,usize> reserve; };
 struct CustomTree {
     u32 lane;
     u32 shared;
@@ -630,13 +629,13 @@ struct CollectiveBindings {
 struct NumericScanOptions { u32 target_word; u32 root_operation; u32 normalized_input; };
 struct NumericOutput { usize binding; u32 word; u32 push_pointer; u32 push; };
 extern "C" TreeExit emit_numeric_scan(NumericGroupInput input, CollectiveBindings bindings, NumericScanOptions options,
-    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids);
 extern "C" TreeExit emit_numeric_reduction(NumericGroupInput input, u32 source, NumericOutput output,
-    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids);
 
@@ -669,8 +668,8 @@ struct NumericPrefix {
     u32 target_word; u32 value_bytes; u32 root; u32 segmented; u32 label;
 };
 extern "C" TreeExit emit_numeric_prefix(NumericPrefix input, CollectiveBindings bindings,
-    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids);
 
@@ -966,8 +965,8 @@ struct SegmentDispatch {
     u32 run; u32 end; u32 before;
 };
 extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayout layout,
-    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, WordScratch scratch, ScalarHost host) on cpu
-    requires nonzero(layout.fields.component) requires nonzero(scratch.reserve)
+    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(layout.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids);
 
@@ -1039,9 +1038,9 @@ struct CustomCollective {
 };
 
 extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveBindings bindings,
-    NumericDispatch dispatch, PageInputs page, WordScratch temporary, ScalarHost memory, CustomCollectiveHost host) on cpu
+    NumericDispatch dispatch, PageInputs page, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
-    requires nonzero(temporary.reserve) requires nonzero(memory.constant)
+    requires nonzero(memory.constant)
     requires nonzero(memory.ids)
     requires nonzero(host.scalar) requires nonzero(host.emit);
 

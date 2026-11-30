@@ -5929,6 +5929,15 @@ SegmentMerge segment_merge(SegmentLayout layout, u32 value_words, ScalarHost hos
         scalar_id(host.types, BuiltinScalar::Bool), zero, value_words, layout.counted);
 }
 
+void release_collective_words(address data) on cpu {
+    if (address_bits(data) != 0u64) { HeapFree(GetProcessHeap(), 0, data); }
+}
+
+owned<address,release_collective_words> allocate_collective_words(usize words) on cpu {
+    address data = words == 0u64 ? address() : HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS, words * 4u64);
+    return own(data,release_collective_words);
+}
+
 void clear_workspace(address workspace, u64 words) on cpu {
     u64 index = 0u64;
     while (index < words) {
@@ -5938,14 +5947,15 @@ void clear_workspace(address workspace, u64 words) on cpu {
 }
 
 TreeWords emit_segment_add(SegmentLayout layout, SegmentBindings bindings, SegmentDispatch dispatch,
-    PageInputs raw_page, WordScratch scratch, ScalarHost host, u32 value_words, u64 field_words, u64 span) on cpu
-    requires nonzero(layout.fields.component) requires nonzero(scratch.reserve)
+    PageInputs raw_page, ScalarHost host, u32 value_words, u64 field_words, u64 span) on cpu
+    requires nonzero(layout.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids) {
     ScalarHost stream = host;
     address context = stream.context;
     u64 count = layout.fields.count;
-    address fields = scratch.reserve(scratch.context, field_words + 5u64 * span);
+    let storage = allocate_collective_words(field_words + 5u64 * span);
+    address fields = storage.value;
     address workspace = word_at(fields, field_words);
     segment_fields(layout.fields, stream, fields);
     clear_workspace(workspace, 5u64 * span);
@@ -5963,8 +5973,8 @@ TreeWords emit_segment_add(SegmentLayout layout, SegmentBindings bindings, Segme
 }
 
 extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayout layout,
-    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, WordScratch scratch, ScalarHost host) on cpu
-    requires nonzero(layout.fields.component) requires nonzero(scratch.reserve)
+    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(layout.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids) {
     u32 value_words = layout.value_bytes / 4 + u32(layout.value_bytes % 4 != 0);
@@ -5972,7 +5982,7 @@ extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayo
     u64 count = layout.fields.count;
     u64 field_words = count * size_of<SegmentField>() / 4u64;
     if (pass == EntryPass::ScanAdd) {
-        return finish_tree_words(host.streams, emit_segment_add(layout, bindings, dispatch, raw_page, scratch, host, value_words, field_words, span));
+        return finish_tree_words(host.streams, emit_segment_add(layout, bindings, dispatch, raw_page, host, value_words, field_words, span));
     }
 
     ScalarHost stream = host;
@@ -5984,8 +5994,8 @@ extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayo
     u64 field_storage = count * size_of<SegmentStorageField>() / 4u64;
     u64 source_words = tail ? 0u64 : field_storage;
     u64 target_words = writes ? field_storage : 0u64;
-    address fields = scratch.reserve(scratch.context,
-        field_words + source_words + target_words + 9u64 * span + 6u64 * size_of<ScanLevel>() / 4u64);
+    let storage = allocate_collective_words(field_words + source_words + target_words + 9u64 * span + 6u64 * size_of<ScanLevel>() / 4u64);
+    address fields = storage.value;
     address source_fields = word_at(fields, field_words);
     address target_fields = word_at(source_fields, source_words);
     address identity = word_at(target_fields, target_words);
@@ -6041,19 +6051,21 @@ extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayo
 
 struct NumericWorkspace {
     array<u32,2> identity;
-    address components; address fields; address values; address levels;
+    owned<address,release_collective_words> storage;
+    address fields; address values; address levels;
 };
 
-NumericWorkspace numeric_workspace(NumericGroupInput input, u64 level_words, WordScratch temporary,
+NumericWorkspace numeric_workspace(NumericGroupInput input, u64 level_words,
     ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant) {
     ScalarHost stream = host;
     address context = stream.context;
     u64 count = input.fields.count;
     u64 tree_words = count * size_of<TreeComponent>() / 4u64;
     u64 field_words = count * size_of<CollectiveField>() / 4u64;
-    address components = temporary.reserve(temporary.context, tree_words + field_words + 4u64 * count + level_words);
+    let storage = allocate_collective_words(tree_words + field_words + 4u64 * count + level_words);
+    address components = storage.value;
     address fields = word_at(components, tree_words);
     address values = word_at(fields, field_words);
     address levels = word_at(values, 4u64 * count);
@@ -6067,7 +6079,7 @@ NumericWorkspace numeric_workspace(NumericGroupInput input, u64 level_words, Wor
     collective_tree(input.fields, tree, stream, components);
     collective_fields(input.fields, input.tail == 0 ? input.source_word : 0, 1, host, fields);
     clear_workspace(values, 4u64 * count);
-    return NumericWorkspace(array<u32,2>(low, high), components, fields, values, levels);
+    return NumericWorkspace(array<u32,2>(low, high), storage, fields, values, levels);
 }
 
 CollectiveInput numeric_lanes(NumericDispatch dispatch, array<u32,2> identity, u32 source, ScalarHost stream) on cpu
@@ -6083,14 +6095,14 @@ u32 collective_descriptor(CollectiveBindings bindings, usize index) on cpu {
 }
 
 extern "C" TreeExit emit_numeric_scan(NumericGroupInput input, CollectiveBindings bindings, NumericScanOptions options,
-    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids) {
     ScalarHost stream = host;
     address context = stream.context;
     u64 count = input.fields.count;
-    NumericWorkspace work = numeric_workspace(input, 6u64 * size_of<ScanLevel>() / 4u64, temporary, host);
+    NumericWorkspace work = numeric_workspace(input, 6u64 * size_of<ScanLevel>() / 4u64, host);
     scan_levels(stream, work.levels);
     u32 last = stream.constant(context, BuiltinScalar::U32, 63u64);
     u32 width = stream.constant(context, BuiltinScalar::U32, 64u64);
@@ -6106,7 +6118,7 @@ extern "C" TreeExit emit_numeric_scan(NumericGroupInput input, CollectiveBinding
         last, scalar_id(stream.types, BuiltinScalar::Bool), u32(!tail && options.normalized_input != 0));
     ScalarStreams words = reserve_scalar_words(stream.streams, 12u64 * (42u64 + 176u64 * count) + 430u64 + 128u64 * count,
         36u64 * count);
-    return finish_tree_words(host.streams, scan_group(group, work.levels, work.components, work.fields, u32(count), work.values, words.body, words.decorations));
+    return finish_tree_words(host.streams, scan_group(group, work.levels, work.storage.value, work.fields, u32(count), work.values, words.body, words.decorations));
 }
 
 ReductionWriteback numeric_writeback(NumericOutput output, PageInputs page, ScalarHost host) on cpu
@@ -6123,14 +6135,14 @@ ReductionWriteback numeric_writeback(NumericOutput output, PageInputs page, Scal
 }
 
 extern "C" TreeExit emit_numeric_reduction(NumericGroupInput input, u32 source, NumericOutput output,
-    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids) {
     ScalarHost stream = host;
     address context = stream.context;
     u64 count = input.fields.count;
-    NumericWorkspace work = numeric_workspace(input, 6u64, temporary, host);
+    NumericWorkspace work = numeric_workspace(input, 6u64, host);
     for (index in 0..6) {
         put(work.levels, u64(index), stream.constant(context, BuiltinScalar::U32, u64(32 >> index)));
     }
@@ -6138,21 +6150,22 @@ extern "C" TreeExit emit_numeric_reduction(NumericGroupInput input, u32 source, 
     ReductionGroup group = ReductionGroup(numeric_writeback(output, raw_page, host), lanes);
     ScalarStreams words = reserve_scalar_words(stream.streams, 6u64 * (42u64 + 176u64 * count) + 350u64 + 108u64 * count,
         18u64 * count);
-    return finish_tree_words(host.streams, reduction_group(group, work.levels, work.components, work.fields, u32(count), work.values,
+    return finish_tree_words(host.streams, reduction_group(group, work.levels, work.storage.value, work.fields, u32(count), work.values,
         words.body, words.decorations));
 }
 
 
 extern "C" TreeExit emit_numeric_prefix(NumericPrefix input, CollectiveBindings bindings,
-    PageInputs raw_page, WordScratch temporary, ScalarHost host) on cpu
-    requires nonzero(input.fields.component) requires nonzero(temporary.reserve)
+    PageInputs raw_page, ScalarHost host) on cpu
+    requires nonzero(input.fields.component)
     requires nonzero(host.constant)
     requires nonzero(host.ids) {
     ScalarHost stream = host;
     address context = stream.context;
     u64 count = input.fields.count;
     u32 width = stream.constant(context, BuiltinScalar::U32, 64u64);
-    address fields = temporary.reserve(temporary.context, count * size_of<PhysicalField>() / 4u64);
+    let storage = allocate_collective_words(count * size_of<PhysicalField>() / 4u64);
+    address fields = storage.value;
     physical_fields(input.fields, 0, host, fields);
     u32 head_descriptor = 0;
     u32 head_word = 0;
@@ -6231,8 +6244,7 @@ SummaryRootWords emit_custom_root(PageInputs page, u32 descriptor, u32 word, Sum
 }
 
 u32 emit_custom_prefix_stage(CustomCollective input, CollectiveBindings bindings, NumericDispatch dispatch,
-    PageInputs page, u32 value_words, WordScratch temporary, ScalarHost memory, CustomCollectiveHost host) on cpu
-    requires nonzero(temporary.reserve)
+    PageInputs page, u32 value_words, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(memory.constant)
     requires nonzero(memory.ids)
     requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
@@ -6245,7 +6257,8 @@ u32 emit_custom_prefix_stage(CustomCollective input, CollectiveBindings bindings
     u64 field_count = root ? host.layout.count : 0u64;
     u64 field_words = field_count * size_of<CollectiveField>() / 4u64;
     u64 location_words = root ? 2u64 * field_count : span;
-    address fields = temporary.reserve(temporary.context, field_words + 3u64 * span + location_words);
+    let storage = allocate_collective_words(field_words + 3u64 * span + location_words);
+    address fields = storage.value;
     address prefix = word_at(fields, field_words);
     address target_words = word_at(prefix, span);
     address locations = word_at(target_words, span);
@@ -6413,15 +6426,15 @@ u32 emit_custom_scan_pass(CustomCollective input, CollectiveBindings bindings, N
 }
 
 extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveBindings bindings,
-    NumericDispatch dispatch, PageInputs page, WordScratch temporary, ScalarHost memory, CustomCollectiveHost host) on cpu
+    NumericDispatch dispatch, PageInputs page, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
-    requires nonzero(temporary.reserve) requires nonzero(memory.constant)
+    requires nonzero(memory.constant)
     requires nonzero(memory.ids)
     requires nonzero(host.scalar) requires nonzero(host.emit) {
     u32 value_words = input.value_bytes / 4 + u32(input.value_bytes % 4 != 0);
     bool counted = input.step == BodyStep::CustomSegmented;
     if (input.step == BodyStep::CustomScanAdd || (counted && input.pass == EntryPass::ScanAdd)) {
-        return emit_custom_prefix_stage(input, bindings, dispatch, page, value_words, temporary, memory, host);
+        return emit_custom_prefix_stage(input, bindings, dispatch, page, value_words, memory, host);
     }
 
     bool tail = input.pass == EntryPass::ScanTail || input.pass == EntryPass::ReductionTail;
@@ -6435,7 +6448,8 @@ extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveBindings
     u64 target_words = target_count * size_of<CollectiveField>() / 4u64;
     u64 field_words = source_words > target_words ? source_words : target_words;
     u64 item_words = (source_count > u64(value_words) ? source_count : u64(value_words)) + u64(input.tags);
-    address fields = temporary.reserve(temporary.context, field_words + 7u64 * span + item_words);
+    let storage = allocate_collective_words(field_words + 7u64 * span + item_words);
+    address fields = storage.value;
     address own = word_at(fields, field_words);
     address identity = word_at(own, span);
     address item = word_at(identity, span);

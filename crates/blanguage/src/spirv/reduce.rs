@@ -45,24 +45,6 @@ unsafe extern "C" fn layout_component(source: *const c_void, index: usize) -> Co
 }
 
 #[repr(C)]
-pub(super) struct WordScratch {
-    context: *mut c_void,
-    reserve: unsafe extern "C" fn(*mut c_void, usize) -> *mut u32,
-}
-
-impl WordScratch {
-    pub(super) fn borrow(words: &mut Vec<u32>) -> Self {
-        Self { context: std::ptr::from_mut(words).cast(), reserve: reserve_words }
-    }
-}
-
-unsafe extern "C" fn reserve_words(context: *mut c_void, count: usize) -> *mut u32 {
-    let words = unsafe { &mut *context.cast::<Vec<u32>>() };
-    words.reserve_exact(count);
-    words.as_mut_ptr()
-}
-
-#[repr(C)]
 pub(super) struct NumericDispatch {
     pub(super) lane: u32,
     pub(super) shared: u32,
@@ -105,7 +87,7 @@ struct NumericOutput {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_numeric_reduction"]
     fn emit_numeric_reduction(input: NumericGroupInput, source: u32, output: NumericOutput,
-        page: PageInputs, temporary: WordScratch, host: ScalarHost) -> TreeExit;
+        page: PageInputs, host: ScalarHost) -> TreeExit;
     #[link_name = "bootstrap.spirv_envelope::shader_collective_pair"]
     fn emit_collective_pair(input: CollectivePair, streams: *mut ShaderStreams) -> CollectiveIds;
 }
@@ -143,10 +125,8 @@ impl Emitter<'_> {
         let input = NumericGroupInput::new(CollectiveLayout::borrow(&reduction.ty), reduction.operator,
             r.source_word, tail, dispatch);
         let page = self.page_inputs(self.buffers[r.target], self.index, None, 0);
-        let mut words = Vec::new();
         let result = unsafe {
-            emit_numeric_reduction(input, self.buffers[r.source], self.numeric_output(r), page,
-                WordScratch::borrow(&mut words), self.scalar_host())
+            emit_numeric_reduction(input, self.buffers[r.source], self.numeric_output(r), page, self.scalar_host())
         };
         self.finish_tree(result);
     }

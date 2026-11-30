@@ -1,5 +1,5 @@
 //! 64 线程 work-efficient Blelloch 独占扫描，工作组间由设备递归前缀传播。
-use super::{reduce::{CollectiveLayout, NumericDispatch, NumericGroupInput, WordScratch}, *};
+use super::{reduce::{CollectiveLayout, NumericDispatch, NumericGroupInput}, *};
 #[repr(C)]
 pub(super) struct TreeComponent {
     shared: u32,
@@ -72,10 +72,10 @@ struct NumericPrefix {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_numeric_scan"]
     fn emit_numeric_scan(input: NumericGroupInput, bindings: CollectiveBindings, options: NumericScanOptions,
-        page: PageInputs, temporary: WordScratch, host: ScalarHost) -> TreeExit;
+        page: PageInputs, host: ScalarHost) -> TreeExit;
     #[link_name = "bootstrap.spirv_envelope::emit_numeric_prefix"]
     fn emit_numeric_prefix(input: NumericPrefix, bindings: CollectiveBindings, page: PageInputs,
-        temporary: WordScratch, host: ScalarHost) -> TreeExit;
+        host: ScalarHost) -> TreeExit;
 }
 
 impl Emitter<'_> {
@@ -106,10 +106,8 @@ impl Emitter<'_> {
         let input = NumericGroupInput::new(scan.fields, scan.operation, scan.source_word, tail, dispatch);
         let options = NumericScanOptions { target_word: scan.target_word, root_operation, normalized_input };
         let page = self.page_inputs(0, self.index, None, 0);
-        let mut words = Vec::new();
         let result = unsafe {
-            emit_numeric_scan(input, bindings, options, page,
-                WordScratch::borrow(&mut words), self.scalar_host())
+            emit_numeric_scan(input, bindings, options, page, self.scalar_host())
         };
         self.finish_tree(result);
     }
@@ -141,10 +139,8 @@ impl Emitter<'_> {
             label: self.current_label,
         };
         let page = self.page_inputs(0, self.index, None, 0);
-        let mut words = Vec::new();
         let result = unsafe {
-            emit_numeric_prefix(input, bindings, page,
-                WordScratch::borrow(&mut words), self.scalar_host())
+            emit_numeric_prefix(input, bindings, page, self.scalar_host())
         };
         self.finish_tree(result);
     }
