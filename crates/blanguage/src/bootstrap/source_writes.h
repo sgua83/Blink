@@ -188,10 +188,15 @@ extern "C" LoopIndexRange loop_index_range(u32 constant, u32 index) on cpu;
 
 enum LoopRebind:u32 { Keep=0; CheckBorrow=1; Scan=2; Forget=3; };
 extern "C" LoopRebind loop_rebind(u32 held, u32 identity, u32 borrowed, u32 checked, u32 written) on cpu;
-enum LoopComponentWrite:u32 { None=0; All=1; Memory=2; OutsideElement=3; Contents=4; Position=5; };
-extern "C" u32 loop_scalar_header(u32 conditional, u32 owned, u32 unsigned_scalar, LoopPosition position) on cpu;
-extern "C" u32 loop_cursor_query(LoopWriteKind kind, u32 cursor, u32 application_element) on cpu;
-extern "C" LoopComponentWrite loop_component_write(LoopWriteKind kind, u32 cursor, u32 same_resource, u32 same_layout, u32 same_index) on cpu;
+enum LoopComponentWrite:u32 { Done=0; All=1; Memory=2; OutsideElement=3; Contents=4; Position=5; Inspect=6; };
+enum LoopComponentPhase:u32 { Begin=0; Scan=1; Inspect=2; };
+struct LoopComponentCursor { usize next; LoopComponentPhase phase; };
+struct LoopComponentOwner { u32 conditional; u32 owned; u32 unsigned_scalar; LoopPosition position; u32 cursor; };
+struct LoopComponentRequest { usize index; LoopComponentWrite action; };
+struct LoopComponentInput { address context; cfn<LoopWriteKind,address,usize> kind; };
+extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCursor cursor,
+    read LoopComponentOwner owner, usize count, LoopComponentInput writes, u32 same_element) on cpu
+    requires nonzero(writes.kind);
 extern "C" u32 loop_deferred_input(u32 deferred, u32 view_scope) on cpu;
 extern "C" u32 loop_metadata_contains(u32 begin, u32 end, u32 word) on cpu;
 extern "C" u32 loop_external_proof(u32 raw, u32 view_scope) on cpu;

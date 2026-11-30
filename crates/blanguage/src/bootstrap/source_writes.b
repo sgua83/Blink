@@ -274,26 +274,40 @@ extern "C" LoopRebind loop_rebind(u32 held, u32 identity, u32 borrowed, u32 chec
     return LoopRebind::Keep;
 }
 
-extern "C" u32 loop_scalar_header(u32 conditional, u32 owned, u32 unsigned_scalar, LoopPosition position) on cpu {
-    return u32(conditional != 0 && owned != 0 && unsigned_scalar != 0
-        && (position == LoopPosition::Local || position == LoopPosition::Reference));
-}
-
-extern "C" u32 loop_cursor_query(LoopWriteKind kind, u32 cursor, u32 application_element) on cpu {
-    return u32(kind == LoopWriteKind::Position && cursor != 0 && application_element != 0);
-}
-
-extern "C" LoopComponentWrite loop_component_write(LoopWriteKind kind, u32 cursor, u32 same_resource, u32 same_layout, u32 same_index) on cpu {
-    if (kind == LoopWriteKind::Move || (cursor != 0 && same_resource != 0 && same_layout != 0 && same_index != 0)) {
-        return LoopComponentWrite::None;
+extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCursor cursor,
+    read LoopComponentOwner owner, usize count, LoopComponentInput writes, u32 same_element) on cpu
+    requires nonzero(writes.kind) {
+    if (cursor.phase == LoopComponentPhase::Begin) {
+        cursor.phase = LoopComponentPhase::Scan;
+        if (owner.conditional != 0 && owner.owned != 0 && owner.unsigned_scalar != 0
+            && (owner.position == LoopPosition::Local || owner.position == LoopPosition::Reference)) {
+            return LoopComponentRequest(0u64, LoopComponentWrite::Done);
+        }
+    } else if (cursor.phase == LoopComponentPhase::Inspect) {
+        cursor.phase = LoopComponentPhase::Scan;
+        if (same_element == 0) {
+            return LoopComponentRequest(cursor.next - 1u64, LoopComponentWrite::Position);
+        }
     }
-    if (kind == LoopWriteKind::External) { return LoopComponentWrite::All; }
-    if (kind == LoopWriteKind::Memory) {
-        if (cursor != 0) { return LoopComponentWrite::OutsideElement; }
-        return LoopComponentWrite::Memory;
+
+    while (cursor.next < count) {
+        let index = cursor.next;
+        cursor.next += 1u64;
+        let kind = writes.kind(writes.context, index);
+        if (kind == LoopWriteKind::Move) { continue; }
+        if (kind == LoopWriteKind::External) { return LoopComponentRequest(index, LoopComponentWrite::All); }
+        if (kind == LoopWriteKind::Memory) {
+            let action = owner.cursor != 0 ? LoopComponentWrite::OutsideElement : LoopComponentWrite::Memory;
+            return LoopComponentRequest(index, action);
+        }
+        if (kind == LoopWriteKind::Contents) { return LoopComponentRequest(index, LoopComponentWrite::Contents); }
+        if (owner.cursor != 0) {
+            cursor.phase = LoopComponentPhase::Inspect;
+            return LoopComponentRequest(index, LoopComponentWrite::Inspect);
+        }
+        return LoopComponentRequest(index, LoopComponentWrite::Position);
     }
-    if (kind == LoopWriteKind::Contents) { return LoopComponentWrite::Contents; }
-    return LoopComponentWrite::Position;
+    return LoopComponentRequest(0u64, LoopComponentWrite::Done);
 }
 
 extern "C" u32 loop_deferred_input(u32 deferred, u32 view_scope) on cpu {

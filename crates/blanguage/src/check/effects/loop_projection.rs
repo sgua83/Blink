@@ -267,7 +267,49 @@ enum LoopRebind { Keep, CheckBorrow, Scan, Forget }
 
 #[repr(u32)]
 #[allow(dead_code)]
-enum LoopComponentWrite { None, All, Memory, OutsideElement, Contents, Position }
+enum LoopComponentWrite { Done, All, Memory, OutsideElement, Contents, Position, Inspect }
+
+#[repr(C)]
+#[derive(Default)]
+struct LoopComponentCursor {
+    next: usize,
+    phase: u32,
+}
+
+#[repr(C)]
+struct LoopComponentOwner {
+    conditional: u32,
+    owned: u32,
+    unsigned_scalar: u32,
+    position: LoopPosition,
+    cursor: u32,
+}
+
+#[repr(C)]
+struct LoopComponentRequest { index: usize, action: LoopComponentWrite }
+
+#[repr(C)]
+struct LoopComponentInput {
+    context: *const std::ffi::c_void,
+    kind: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopWriteKind,
+}
+
+unsafe extern "C" fn loop_component_kind(context: *const std::ffi::c_void, index: usize) -> LoopWriteKind {
+    let writes = unsafe { &*context.cast::<&[Write]>() };
+    writes[index].loop_kind()
+}
+
+fn record_components(
+    modified: &mut BTreeMap<String, BTreeSet<usize>>,
+    name: &str,
+    mut components: impl Iterator<Item = usize>,
+) {
+    if let Some(first) = components.next() {
+        let selected = modified.entry(name.to_owned()).or_default();
+        selected.insert(first);
+        selected.extend(components);
+    }
+}
 
 #[derive(Default)]
 struct LoopMemoryUse { raw: u32, deferred: u32 }
@@ -301,12 +343,9 @@ unsafe extern "C" {
     fn loop_index_range(constant: u32, index: u32) -> LoopIndexRange;
     #[link_name = "bootstrap.source_writes::loop_rebind"]
     fn loop_rebind(held: u32, identity: u32, borrowed: u32, checked: u32, written: u32) -> LoopRebind;
-    #[link_name = "bootstrap.source_writes::loop_scalar_header"]
-    fn loop_scalar_header(conditional: u32, owned: u32, unsigned_scalar: u32, position: LoopPosition) -> u32;
-    #[link_name = "bootstrap.source_writes::loop_cursor_query"]
-    fn loop_cursor_query(kind: LoopWriteKind, cursor: u32, application_element: u32) -> u32;
-    #[link_name = "bootstrap.source_writes::loop_component_write"]
-    fn loop_component_write(kind: LoopWriteKind, cursor: u32, same_resource: u32, same_layout: u32, same_index: u32) -> LoopComponentWrite;
+    #[link_name = "bootstrap.source_writes::advance_loop_components"]
+    fn advance_loop_components(cursor: &mut LoopComponentCursor, owner: &LoopComponentOwner,
+        count: usize, writes: LoopComponentInput, same_element: u32) -> LoopComponentRequest;
     #[link_name = "bootstrap.source_writes::loop_deferred_input"]
     fn loop_deferred_input(deferred: u32, view_scope: u32) -> u32;
     #[link_name = "bootstrap.source_writes::loop_metadata_contains"]
@@ -551,54 +590,69 @@ impl Builder<'_> {
         conditional: bool,
         cursor: Option<&str>,
     ) -> Result<BTreeMap<String, BTreeSet<usize>>> {
-        let mut modified: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut modified = BTreeMap::new();
         for (name, binding) in &self.env {
             let Some(owner) = binding.stored_place() else { continue; };
             if owner.immutable_local() {
                 continue;
             }
             let storage = owner.storage();
-            if unsafe { loop_scalar_header(conditional.into(), matches!(binding, Binding::Owned(_)).into(),
-                (owner.ty() == &Ty::scalar(Scalar::U32)).into(), position(Some(storage))) } != 0
-            {
-                continue;
-            }
-            let cursor_name = cursor == Some(name.as_str());
-            let application_element = matches!(storage, Place::ApplicationElement { .. });
-            for write in writes {
-                let kind = write.loop_kind();
-                let mut cursor_component = (false, false, false);
-                if unsafe { loop_cursor_query(kind, cursor_name.into(), application_element.into()) } != 0
-                    && let Place::ApplicationElement { identity, index_value, element_layout, .. } = storage
-                    && let Write::Position { place, .. } = write
-                    && let Some((written, _, _)) = unsafe { self.world.call(self.loop_write_projection(place,
-                        &async |index, _| self.loop_index_operand(index, writes).map(|index| (index, None)))).await }?
-                {
-                    let same_resource = written.data.is_some_and(|data| data.root.identity() == *identity);
-                    let same_layout = same_resource && address::Layout::of(&written.base) == *element_layout;
-                    let same_index = same_layout && written.index.is_some_and(|index|
-                        bounds::Condition::index_equal(index, *index_value).truth_in(&self.path) == Some(true));
-                    cursor_component = (same_resource, same_layout, same_index);
-                }
-                let (same_resource, same_layout, same_index) = cursor_component;
-                let action = unsafe { loop_component_write(kind, (cursor_name && application_element).into(),
-                    same_resource.into(), same_layout.into(), same_index.into()) };
-                let components = match (&action, write) {
-                    (LoopComponentWrite::All, _) => vec![(0..owner.ty().components.len()).collect()],
-                    (LoopComponentWrite::Memory | LoopComponentWrite::OutsideElement, _) => vec![self.memory_effect_components(
-                        write.memory_effect(), &owner, matches!(action, LoopComponentWrite::OutsideElement))],
-                    (LoopComponentWrite::Contents, Write::Position { place, .. }) => {
-                        self.application_write_projection(place, &owner).map(|(_, components)| components).unwrap_or_default()
-                    }
-                    (LoopComponentWrite::Position, Write::Position { place, iterator, .. }) => {
-                        let iterator = iterator.as_ref().map(|(name, index)| (name.as_str(), index));
-                        unsafe { self.world.call(self.written_projection(place, name, &owner, iterator, writes)).await }?
-                            .map(|(_, components)| components).unwrap_or_default()
-                    }
-                    _ => continue,
+            let input = LoopComponentOwner {
+                conditional: conditional.into(),
+                owned: matches!(binding, Binding::Owned(_)).into(),
+                unsigned_scalar: (owner.ty() == &Ty::scalar(Scalar::U32)).into(),
+                position: position(Some(storage)),
+                cursor: (cursor == Some(name.as_str()) && matches!(storage, Place::ApplicationElement { .. })).into(),
+            };
+            let mut scan = LoopComponentCursor::default();
+            let mut same_element = 0;
+            loop {
+                let request = unsafe {
+                    advance_loop_components(&mut scan, &input, writes.len(), LoopComponentInput {
+                        context: std::ptr::from_ref(&writes).cast(),
+                        kind: loop_component_kind,
+                    }, same_element)
                 };
-                for component in components.into_iter().flatten() {
-                    modified.entry(name.clone()).or_default().insert(component);
+                match request.action {
+                    LoopComponentWrite::Done => break,
+                    LoopComponentWrite::Inspect => {
+                        same_element = u32::from(if let Place::ApplicationElement { identity, index_value, element_layout, .. } = storage
+                            && let Write::Position { place, .. } = &writes[request.index]
+                            && let Some((written, _, _)) = unsafe { self.world.call(self.loop_write_projection(place,
+                                &async |index, _| self.loop_index_operand(index, writes).map(|index| (index, None)))).await }?
+                        {
+                            written.data.is_some_and(|data| data.root.identity() == *identity)
+                                && address::Layout::of(&written.base) == *element_layout
+                                && written.index.is_some_and(|index| bounds::Condition::index_equal(index, *index_value)
+                                    .truth_in(&self.path) == Some(true))
+                        } else {
+                            false
+                        });
+                    }
+                    LoopComponentWrite::All => record_components(&mut modified, name, 0..owner.ty().components.len()),
+                    LoopComponentWrite::Memory | LoopComponentWrite::OutsideElement => {
+                        let write = &writes[request.index];
+                        let outside = matches!(request.action, LoopComponentWrite::OutsideElement);
+                        let components = self.memory_effect_components(write.memory_effect(), &owner, outside);
+                        record_components(&mut modified, name, components.into_iter());
+                    }
+                    LoopComponentWrite::Contents => {
+                        if let Write::Position { place, .. } = &writes[request.index]
+                            && let Some((_, components)) = self.application_write_projection(place, &owner)
+                        {
+                            record_components(&mut modified, name, components.into_iter().flatten());
+                        }
+                    }
+                    LoopComponentWrite::Position => {
+                        if let Write::Position { place, iterator, .. } = &writes[request.index] {
+                            let iterator = iterator.as_ref().map(|(name, index)| (name.as_str(), index));
+                            if let Some((_, components)) = unsafe { self.world.call(
+                                self.written_projection(place, name, &owner, iterator, writes),
+                            ).await }? {
+                                record_components(&mut modified, name, components.into_iter().flatten());
+                            }
+                        }
+                    }
                 }
             }
         }
