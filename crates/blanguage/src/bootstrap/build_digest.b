@@ -1,5 +1,13 @@
 module bootstrap.build_digest;
 import blink.text_core;
+import bootstrap.proof_facts;
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
+const u32 SOURCE_HEAP_EXCEPTIONS = 4;
 
 address at(address base,u64 offset) on cpu {
     return unsafe_address(address_bits(base)+offset);
@@ -353,6 +361,51 @@ SourceScope source_scope(SourceFile file) on cpu {
     return SourceScope::Full;
 }
 
+struct SourceSignature { DigestField name; DigestField signature; };
+struct SignatureSpan { address signatures; u64 count; };
+struct SourceRegion {
+    address source;
+    u64 preamble_end;
+    u32 include_signatures;
+    SignatureSpan rows;
+    u64 capacity;
+};
+struct SourceRegionCell { OrderedNode node; SourceRegion region; };
+
+OrderedPlace source_region(address regions, address source, cfn<i32,address,address> compare) on cpu
+    requires nonzero(compare) {
+    return ordered_tree_seek(regions, size_of<SourceRegionCell>(), address_of(source), compare);
+}
+
+void append_source_signature(address slot, SourceSignature signature) on cpu {
+    SourceRegion region = unsafe_position<SourceRegion>(slot);
+    if (region.rows.count == region.capacity) {
+        let capacity = max(4u64, region.capacity * 2u64);
+        let bytes = capacity * size_of<SourceSignature>();
+        let heap = GetProcessHeap();
+        region.rows.signatures = region.capacity == 0u64
+            ? HeapAlloc(heap, SOURCE_HEAP_EXCEPTIONS, bytes)
+            : HeapReAlloc(heap, SOURCE_HEAP_EXCEPTIONS, region.rows.signatures, bytes);
+        region.capacity = capacity;
+    }
+    unsafe_position<SourceSignature>(at(region.rows.signatures, region.rows.count * size_of<SourceSignature>())) = signature;
+    region.rows.count += 1u64;
+    unsafe_position<SourceRegion>(slot) = region;
+}
+
+void release_source_regions(address regions) on cpu {
+    let heap = GetProcessHeap();
+    let stride = size_of<SourceRegionCell>();
+    FactCursor cursor = ordered_tree_cursor(regions, stride);
+    address slot = ordered_tree_step(regions, stride, address_of(cursor), 0);
+    while (slot != address()) {
+        let rows = unsafe_position<SourceRegion>(slot).rows;
+        if (rows.count != 0u64) { HeapFree(heap, 0, rows.signatures); }
+        slot = ordered_tree_step(regions, stride, address_of(cursor), 0);
+    }
+    fact_tree_clear(regions);
+}
+
 void sha256_source(DigestField prefix, SignatureSpan input, address output) on cpu {
     DigestState state = sha256_start();
     digest_field(state, prefix);
@@ -370,35 +423,37 @@ void sha256_source(DigestField prefix, SignatureSpan input, address output) on c
 extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
     requires nonzero(host.next_file) requires nonzero(host.rewind_files)
     requires nonzero(host.next_definition) requires nonzero(host.next_requirement)
-    requires nonzero(host.register_region) requires nonzero(host.region) requires nonzero(host.signature)
-    requires nonzero(host.prefix) requires nonzero(host.signatures) requires nonzero(host.emit_source)
+    requires nonzero(host.path_order) requires nonzero(host.text_range)
+    requires nonzero(host.emit_source)
     requires nonzero(host.emit_requirement) {
+    OrderedTree table = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let regions = address_of(table);
     SourceFile file = host.next_file(host.files);
-    while (address_bits(file.source) != 0u64) {
-        SourceScope scope = source_scope(file);
+    while (file.source != address()) {
+        let scope = source_scope(file);
         if (file.shares_interface == 0 && scope != SourceScope::Full) {
-            address region = host.register_region(host.output, file.source);
-            if (scope == SourceScope::Signatures) {
-                SourceExtent extent = unsafe_position<SourceExtent>(region);
-                extent.include_signatures = 1;
-                unsafe_position<SourceExtent>(region) = extent;
+            let place = source_region(regions, file.source, host.path_order);
+            address slot = place.entry;
+            if (slot == address()) {
+                slot = ordered_tree_insert_slot(regions, size_of<SourceRegionCell>(), place.parent, place.order);
+                unsafe_position<SourceRegion>(slot) = SourceRegion(file.source, 0xffffffffffffffffu64, 0,
+                    SignatureSpan(address(), 0u64), 0u64);
             }
+            if (scope == SourceScope::Signatures) { unsafe_position<SourceRegion>(slot).include_signatures = 1; }
         }
         file = host.next_file(host.files);
     }
 
     SourceDefinition definition = host.next_definition(host.declarations);
-    while (address_bits(definition.source) != 0u64) {
-        address region = host.region(host.output, definition.source);
-        if (address_bits(region) != 0u64) {
-            SourceExtent extent = unsafe_position<SourceExtent>(region);
-            if (definition.start < extent.preamble_end) {
-                extent.preamble_end = definition.start;
-                unsafe_position<SourceExtent>(region) = extent;
-            }
-            if (extent.include_signatures != 0 && address_bits(definition.function) != 0u64
+    while (definition.source != address()) {
+        let slot = source_region(regions, definition.source, host.path_order).entry;
+        if (slot != address()) {
+            let region = unsafe_position<SourceRegion>(slot);
+            unsafe_position<SourceRegion>(slot).preamble_end = min(region.preamble_end, definition.start);
+            if (region.include_signatures != 0 && definition.signature_end != 0xffffffffffffffffu64
                 && definition.constant == 0 && definition.external == 0) {
-                host.signature(region, definition);
+                let signature = host.text_range(definition.source, definition.start, definition.signature_end);
+                append_source_signature(slot, SourceSignature(definition.name, signature));
             }
         }
         definition = host.next_definition(host.declarations);
@@ -412,12 +467,11 @@ extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
             DigestField prefix = file.text;
             SignatureSpan signatures = SignatureSpan(unsafe_address(0u64), 0u64);
             if (scope != SourceScope::Full) {
-                address region = host.region(host.output, file.source);
-                SourceExtent extent = unsafe_position<SourceExtent>(region);
-                u64 end = extent.preamble_end;
-                if (end == 0xffffffffffffffffu64) { end = file.text.length; }
-                prefix = host.prefix(file.source, end);
-                if (scope == SourceScope::Signatures) { signatures = host.signatures(region); }
+                let slot = source_region(regions, file.source, host.path_order).entry;
+                let region = unsafe_position<SourceRegion>(slot);
+                let end = region.preamble_end == 0xffffffffffffffffu64 ? file.text.length : region.preamble_end;
+                prefix = host.text_range(file.source, 0u64, end);
+                if (scope == SourceScope::Signatures) { signatures = region.rows; }
             }
             array<u64,4> fingerprint = array<u64,4>(0u64, 0u64, 0u64, 0u64);
             address output = address_of(fingerprint[0]);
@@ -426,6 +480,8 @@ extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
         }
         file = host.next_file(host.files);
     }
+
+    release_source_regions(regions);
 
     if (exports != 0) {
         SourceRequirement row = host.next_requirement(host.requirements);

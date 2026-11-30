@@ -90,17 +90,13 @@ extern "C" u32 matches_object_reuse(u64 declarations, u32 imported, ReferenceHos
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.query) requires nonzero(reuse.load_runtime);
 
-struct SourceExtent { u64 preamble_end; u32 include_signatures; };
-struct SourceSignature { DigestField name; DigestField signature; };
-struct SignatureSpan { address signatures; u64 count; };
-
 struct SourceFile {
     address source; DigestField name; DigestField text;
     u32 root; u32 implementation; u32 shares_interface;
 };
 
 struct SourceDefinition {
-    address source; address function; DigestField name; u64 start; u32 constant; u32 external;
+    address source; DigestField name; u64 start; u64 signature_end; u32 constant; u32 external;
 };
 
 struct SourceRequirement { DigestField name; u32 public; u32 root; u32 execution; };
@@ -115,11 +111,8 @@ struct SourceHost {
     cfn<void,address> rewind_files;
     cfn<SourceDefinition,address> next_definition;
     cfn<SourceRequirement,address> next_requirement;
-    cfn<address,address,address> register_region;
-    cfn<address,address,address> region;
-    cfn<void,address,SourceDefinition> signature;
-    cfn<DigestField,address,u64> ensures memory(read) prefix;
-    cfn<SignatureSpan,address> ensures memory(read) signatures;
+    cfn<i32,address,address> path_order;
+    cfn<DigestField,address,u64,u64> ensures memory(read) text_range;
     cfn<void,address,SourceFile,SourceScope,address> emit_source;
     cfn<void,address,DigestField,u32> emit_requirement;
 };
@@ -127,8 +120,8 @@ struct SourceHost {
 extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
     requires nonzero(host.next_file) requires nonzero(host.rewind_files)
     requires nonzero(host.next_definition) requires nonzero(host.next_requirement)
-    requires nonzero(host.register_region) requires nonzero(host.region) requires nonzero(host.signature)
-    requires nonzero(host.prefix) requires nonzero(host.signatures) requires nonzero(host.emit_source)
+    requires nonzero(host.path_order) requires nonzero(host.text_range)
+    requires nonzero(host.emit_source)
     requires nonzero(host.emit_requirement);
 
 // The receiver borrows original cached input entries for one build.

@@ -353,31 +353,6 @@ impl ReuseInputs<'_> {
 }
 
 #[repr(C)]
-struct SourceExtent {
-    preamble_end: usize,
-    include_signatures: u32,
-}
-
-// Only the extent prefix is shared with B. The host owns the borrowed signature list.
-#[repr(C)]
-struct SourceRegion {
-    extent: SourceExtent,
-    signatures: Vec<SourceSignature>,
-}
-
-#[repr(C)]
-struct SourceSignature {
-    name: ByteField,
-    signature: ByteField,
-}
-
-#[repr(C)]
-struct SignatureSpan {
-    signatures: *const SourceSignature,
-    count: usize,
-}
-
-#[repr(C)]
 struct SourceFile {
     source: *const c_void,
     name: ByteField,
@@ -390,17 +365,17 @@ struct SourceFile {
 #[repr(C)]
 struct SourceDefinition {
     source: *const c_void,
-    function: *const c_void,
     name: ByteField,
     start: usize,
+    signature_end: usize,
     constant: u32,
     external: u32,
 }
 
 impl SourceDefinition {
     fn declaration(source: &crate::ast::Source, start: usize) -> Self {
-        Self { source: ptr::from_ref(source).cast(), function: ptr::null(), name: ABSENT,
-            start, constant: 0, external: 0 }
+        Self { source: ptr::from_ref(source).cast(), name: ABSENT,
+            start, signature_end: usize::MAX, constant: 0, external: 0 }
     }
 }
 
@@ -426,11 +401,8 @@ struct SourceHost {
     rewind_files: unsafe extern "C" fn(*mut c_void),
     next_definition: unsafe extern "C" fn(*mut c_void) -> SourceDefinition,
     next_requirement: unsafe extern "C" fn(*mut c_void) -> SourceRequirement,
-    register_region: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-    region: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-    signature: unsafe extern "C" fn(*mut c_void, SourceDefinition),
-    prefix: unsafe extern "C" fn(*const c_void, usize) -> ByteField,
-    signatures: unsafe extern "C" fn(*const c_void) -> SignatureSpan,
+    path_order: unsafe extern "C" fn(*const *const crate::ast::Source, *const *const crate::ast::Source) -> i32,
+    text_range: unsafe extern "C" fn(*const c_void, usize, usize) -> ByteField,
     emit_source: unsafe extern "C" fn(*mut c_void, SourceFile, SourceScope, *const [u8; 32]),
     emit_requirement: unsafe extern "C" fn(*mut c_void, ByteField, u32),
 }
@@ -481,7 +453,7 @@ unsafe extern "C" fn rewind_source_files(context: *mut c_void) {
 
 unsafe extern "C" fn next_source_definition<I: Iterator<Item = SourceDefinition>>(context: *mut c_void) -> SourceDefinition {
     unsafe { &mut *context.cast::<I>() }.next().unwrap_or(SourceDefinition {
-        source: ptr::null(), function: ptr::null(), name: ABSENT, start: 0, constant: 0, external: 0,
+        source: ptr::null(), name: ABSENT, start: 0, signature_end: usize::MAX, constant: 0, external: 0,
     })
 }
 
@@ -490,48 +462,23 @@ unsafe extern "C" fn next_source_requirement<I: Iterator<Item = SourceRequiremen
 }
 
 #[derive(Default)]
-struct CapturedSources<'a> {
-    regions: BTreeMap<&'a std::path::Path, SourceRegion>,
+struct CapturedSources {
     sources: Vec<SourceInput>,
     requirements: Vec<(String, String)>,
 }
 
-unsafe extern "C" fn register_source_region(context: *mut c_void, source: *const c_void) -> *mut c_void {
-    let output = unsafe { &mut *context.cast::<CapturedSources<'_>>() };
-    let path = unsafe { &*source.cast::<crate::ast::Source>() }.path.as_path();
-    let region = output.regions.entry(path).or_insert_with(|| SourceRegion {
-        extent: SourceExtent { preamble_end: usize::MAX, include_signatures: 0 },
-        signatures: Vec::new(),
-    });
-    ptr::from_mut(region).cast()
+unsafe extern "C" fn source_path_order(left: *const *const crate::ast::Source, right: *const *const crate::ast::Source) -> i32 {
+    let (left, right) = unsafe { (&**left, &**right) };
+    left.path.cmp(&right.path) as i32
 }
 
-unsafe extern "C" fn find_source_region(context: *mut c_void, source: *const c_void) -> *mut c_void {
-    let output = unsafe { &mut *context.cast::<CapturedSources<'_>>() };
-    let path = unsafe { &*source.cast::<crate::ast::Source>() }.path.as_path();
-    output.regions.get_mut(path).map_or(ptr::null_mut(), |region| ptr::from_mut(region).cast())
-}
-
-unsafe extern "C" fn keep_source_signature(region: *mut c_void, declaration: SourceDefinition) {
-    let region = unsafe { &mut *region.cast::<SourceRegion>() };
-    let source = unsafe { &*declaration.source.cast::<crate::ast::Source>() };
-    let function = unsafe { &*declaration.function.cast::<crate::syntax::Function>() };
-    let signature = source.text[declaration.start..function.signature_end()].trim_end().as_bytes().into();
-    region.signatures.push(SourceSignature { name: declaration.name, signature });
-}
-
-unsafe extern "C" fn source_prefix(source: *const c_void, end: usize) -> ByteField {
+unsafe extern "C" fn source_text_range(source: *const c_void, start: usize, end: usize) -> ByteField {
     let source = unsafe { &*source.cast::<crate::ast::Source>() };
-    source.text[..end].trim_end().as_bytes().into()
-}
-
-unsafe extern "C" fn source_signatures(region: *const c_void) -> SignatureSpan {
-    let region = unsafe { &*region.cast::<SourceRegion>() };
-    SignatureSpan { signatures: region.signatures.as_ptr(), count: region.signatures.len() }
+    source.text[start..end].trim_end().as_bytes().into()
 }
 
 unsafe extern "C" fn emit_source(context: *mut c_void, file: SourceFile, scope: SourceScope, fingerprint: *const [u8; 32]) {
-    let out = unsafe { &mut *context.cast::<CapturedSources<'_>>() };
+    let out = unsafe { &mut *context.cast::<CapturedSources>() };
     let source = unsafe { &*file.source.cast::<crate::ast::Source>() };
     let scope = match scope {
         SourceScope::Full => "full_source",
@@ -547,13 +494,13 @@ unsafe extern "C" fn emit_source(context: *mut c_void, file: SourceFile, scope: 
 }
 
 unsafe extern "C" fn emit_source_requirement(context: *mut c_void, name: ByteField, execution: u32) {
-    let out = unsafe { &mut *context.cast::<CapturedSources<'_>>() };
+    let out = unsafe { &mut *context.cast::<CapturedSources>() };
     let name = unsafe { reference_text(&name) };
     let label = ["invocation", "domain", "host"][execution as usize];
     out.requirements.push((name.into(), label.into()));
 }
 
-fn capture<'a, I, R>(world: &'a crate::World, module: &str, mut declarations: I, mut requirements: R, exports: bool) -> CapturedSources<'a>
+fn capture<I, R>(world: &crate::World, module: &str, mut declarations: I, mut requirements: R, exports: bool) -> CapturedSources
 where
     I: Iterator<Item = SourceDefinition>,
     R: Iterator<Item = SourceRequirement>,
@@ -569,11 +516,8 @@ where
         rewind_files: rewind_source_files,
         next_definition: next_source_definition::<I>,
         next_requirement: next_source_requirement::<R>,
-        register_region: register_source_region,
-        region: find_source_region,
-        signature: keep_source_signature,
-        prefix: source_prefix,
-        signatures: source_signatures,
+        path_order: source_path_order,
+        text_range: source_text_range,
         emit_source,
         emit_requirement: emit_source_requirement,
     };
@@ -589,9 +533,9 @@ pub(super) fn sources(path: &std::path::Path, root: &std::path::Path,
         let function = &definition.function;
         SourceDefinition {
             source: ptr::from_ref(&definition.source).cast(),
-            function: ptr::from_ref(function).cast(),
             name: name.as_bytes().into(),
             start: function.span().start,
+            signature_end: function.signature_end(),
             constant: u32::from(function.kind() == crate::ast::FunctionKind::Constant),
             external: u32::from(function.external().is_some()),
         }
@@ -605,7 +549,7 @@ pub(super) fn sources(path: &std::path::Path, root: &std::path::Path,
         public: u32::from(definition.public), root: u32::from(definition.module == module),
         execution: definition.execution as u32,
     });
-    let CapturedSources { sources, requirements, .. } = capture(world, module, declarations, requirements, exports);
+    let CapturedSources { sources, requirements } = capture(world, module, declarations, requirements, exports);
     Ok(SourceInputs {
         path: path.as_os_str().as_encoded_bytes().to_vec(),
         root: root.as_os_str().as_encoded_bytes().to_vec(),
