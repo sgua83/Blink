@@ -3,9 +3,9 @@ use std::{ffi::{OsStr, OsString}, io, mem::MaybeUninit, os::windows::ffi::{OsStr
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct UnitSpan { data: *const u16, length: u64 }
+pub(crate) struct UnitSpan { data: *const u16, length: u64 }
 impl UnitSpan {
-    fn of(units: &[u16]) -> Self { Self { data: units.as_ptr(), length: units.len() as u64 } }
+    pub(crate) fn of(units: &[u16]) -> Self { Self { data: units.as_ptr(), length: units.len() as u64 } }
 }
 #[repr(C)]
 struct JoinComponent { from_base: bool, start: u64, length: u64, kind: u64 }

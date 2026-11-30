@@ -608,23 +608,9 @@ struct ObjectCompletion<'a> {
     result: ObjectCommandResult,
 }
 
-impl ObjectCompletion<'_> {
-    fn report(&self, path: &Path, budget: Option<u64>) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        #[cfg(windows)]
-        let _object_input = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).share_mode(1).open(&self.compiled.artifact)?
-        };
-        std::fs::write(path, self.compiled.object.stack_report(budget))
-    }
-}
-
 unsafe extern "C" fn write_object_report(context: *mut c_void, index: usize, budget: u64, has_budget: u64) -> u32 {
     let output = unsafe { &mut *context.cast::<ObjectCompletion<'_>>() };
-    output.result = output.report(Path::new(&output.args[index]), (has_budget != 0).then_some(budget))
+    output.result = output.compiled.write_stack_report(Path::new(&output.args[index]), (has_budget != 0).then_some(budget))
         .map_err(Into::into);
     u32::from(output.result.is_ok())
 }

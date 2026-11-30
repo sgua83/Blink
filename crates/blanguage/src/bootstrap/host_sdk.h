@@ -70,6 +70,9 @@ extern "C" HostProcessOutput capture_host_process(address executable, usize unit
 
 struct HostFilePart { address data; usize bytes; };
 
+extern "C" HostWriteResult write_object_stack_report(UnitSpan input, UnitSpan output, UnitSpan parent,
+    address context, cfn<HostFilePart,address> render) on cpu requires nonzero(render);
+
 struct LinkBindings { MetadataBytes header; MetadataBytes rust; MetadataBytes prefix; };
 enum LinkOutputFailure:u32 { None=0; Native=1; MissingArchive=2; LibraryName=3; NoProduct=4; };
 struct LinkOutputResult { HostWriteResult written; LinkOutputFailure failure; };

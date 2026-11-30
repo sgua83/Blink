@@ -1,6 +1,7 @@
 //! 正式COFF对象的构建输入与最终产物复用；链接端不参与。
 use super::{identity, publish, Result};
-use crate::{module::{CompiledInterface, Imports}, object::Object, source_path};
+use crate::{file_bytes::{host_path, HostFilePart, HostWriteResult}, module::{CompiledInterface, Imports},
+    object::Object, source_path::{self, UnitSpan}};
 use std::{fs, io::{ErrorKind, Error}, path::{Path, PathBuf}};
 /// 与现有三个-c分支相同的产物选择。
 #[derive(Clone, Copy)]
@@ -14,6 +15,43 @@ pub struct ObjectCompilation {
     pub artifact: PathBuf,
     pub reused: bool,
 }
+unsafe extern "C" {
+    #[link_name = "bootstrap.host_sdk::write_object_stack_report"]
+    fn write_object_stack_report(input: UnitSpan, output: UnitSpan, parent: UnitSpan,
+        context: *mut std::ffi::c_void, render: unsafe extern "C" fn(*mut std::ffi::c_void) -> HostFilePart)
+        -> HostWriteResult;
+}
+
+impl ObjectCompilation {
+    #[doc(hidden)]
+    pub fn write_stack_report(&self, output: &Path, budget: Option<u64>) -> std::io::Result<()> {
+        struct Report<'a> {
+            object: &'a Object,
+            budget: Option<u64>,
+            text: String,
+        }
+
+        unsafe extern "C" fn render(context: *mut std::ffi::c_void) -> HostFilePart {
+            let report = unsafe { &mut *context.cast::<Report<'_>>() };
+            report.text = report.object.stack_report(report.budget);
+            report.text.as_bytes().into()
+        }
+
+        let input = host_path(&self.artifact)?;
+        let parent = host_path(output.parent().unwrap_or(Path::new("")))?;
+        let output = host_path(output)?;
+        let mut report = Report { object: &self.object, budget, text: String::new() };
+        unsafe {
+            write_object_stack_report(
+                UnitSpan::of(&input[..input.len() - 1]),
+                UnitSpan::of(&output[..output.len() - 1]),
+                UnitSpan::of(&parent[..parent.len() - 1]),
+                std::ptr::from_mut(&mut report).cast(), render,
+            )
+        }.into_result()
+    }
+}
+
 fn error(value: impl ToString) -> Error { Error::other(value.to_string()) }
 pub fn compile_object(
     path: &Path, root: &Path, dependencies: &[Object], kind: ObjectKind<'_>, output: &Path,

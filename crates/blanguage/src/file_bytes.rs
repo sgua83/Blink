@@ -64,7 +64,7 @@ struct HostPublishResult {
 }
 
 #[repr(C)]
-struct HostFilePart {
+pub(crate) struct HostFilePart {
     data: *const u8,
     bytes: usize,
 }
