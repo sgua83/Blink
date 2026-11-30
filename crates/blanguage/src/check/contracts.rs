@@ -653,7 +653,10 @@ async fn holds(builder:&Builder<'_>,requirement:&Requirement,span:Span)->Result<
     Ok(match &requirement.predicate {
             Predicate::Prefix(Prefix::Application{known,required,..})=>prefix::covers(known,required,&builder.path),
             Predicate::Prefix(Prefix::Domain(relation))=>{
-                let available=match builder.prefix_facts{Some(facts)=>facts.iter().any(|known|known.covers(relation,&builder.program.buffers)),None=>builder.program.prefix_requirements.iter().any(|known|known.covers(relation,&builder.program.buffers))};
+                let available = match builder.prefix_facts {
+                    Some(scope) => scope.holds(*relation, builder.program),
+                    None => prefix::covered_by(&builder.program.prefix_requirements, *relation, builder.program),
+                };
                 available&&!builder.memory_regions.get(&relation.count.binding).is_some_and(|(_,writes)|writes.keys().any(|&(start,end)|u64::from(start)<u64::from(relation.count.word)+4&&u64::from(relation.count.word)<u64::from(end)))
             },
             Predicate::Cleanup{when,required,..}=>builder.condition_truth(&when.clone().negate().logical(required.clone(),true),None)==Some(true),

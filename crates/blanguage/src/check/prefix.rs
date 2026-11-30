@@ -1,18 +1,122 @@
 //! 函数类型作用域持有域关系与真实完成效果；模块只交接原输入／输出能力。
 use super::*;
+use std::ffi::c_void;
+
+#[repr(C)]
+struct PrefixRow {
+    domain: u64,
+    counter: u64,
+    start: u32,
+    bytes: u32,
+    word: u32,
+    projected: u32,
+}
+
+impl From<PrefixRelation> for PrefixRow {
+    fn from(relation: PrefixRelation) -> Self {
+        let (start, bytes) = relation.domain_region.unwrap_or_default();
+        Self {
+            domain: relation.domain as u64,
+            counter: relation.count.binding as u64,
+            start,
+            bytes,
+            word: relation.count.word,
+            projected: u32::from(relation.domain_region.is_some()),
+        }
+    }
+}
+
+impl From<PrefixRow> for PrefixRelation {
+    fn from(row: PrefixRow) -> Self {
+        Self {
+            domain: row.domain as usize,
+            domain_region: (row.projected != 0).then_some((row.start, row.bytes)),
+            count: PrefixCount { binding: row.counter as usize, word: row.word },
+        }
+    }
+}
+
+unsafe extern "C" fn read_prefix_row(rows: *const c_void, index: u64) -> PrefixRow {
+    unsafe { *rows.cast::<PrefixRelation>().add(index as usize) }.into()
+}
+
+unsafe extern "C" fn emit_prefix_row(output: *mut c_void, row: PrefixRow) {
+    unsafe { &mut *output.cast::<Vec<PrefixRelation>>() }.push(row.into());
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::push_scope"]
+    fn push_scope(
+        parent: *mut c_void, outputs: u64, rows: *const c_void, count: u64,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
+    ) -> *mut c_void;
+    #[link_name = "bootstrap.prefix_facts::pop_scope"]
+    fn pop_scope(scope: *mut c_void) -> *mut c_void;
+    #[link_name = "bootstrap.prefix_facts::release_scopes"]
+    fn release_scopes(scope: *mut c_void);
+    #[link_name = "bootstrap.prefix_facts::grant"]
+    fn grant_relation(scope: *mut c_void, relation: PrefixRow);
+    #[link_name = "bootstrap.prefix_facts::invalidate"]
+    fn invalidate_relations(scope: *mut c_void, binding: u64, start: u32, end: u32);
+    #[link_name = "bootstrap.prefix_facts::outputs_start"]
+    fn outputs_start(scope: *const c_void) -> u64;
+    #[link_name = "bootstrap.prefix_facts::holds"]
+    fn holds_relation(scope: *const c_void, required: PrefixRow, domain_bytes: u32) -> u32;
+    #[link_name = "bootstrap.prefix_facts::covers_input"]
+    fn covers_input(
+        rows: *const c_void, count: u64,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
+        required: PrefixRow, domain_bytes: u32,
+    ) -> u32;
+    #[link_name = "bootstrap.prefix_facts::collect_relations"]
+    fn collect_relations(
+        scope: *const c_void, output: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
+    );
+}
+
+pub(super) fn covered_by(relations: &[PrefixRelation], required: PrefixRelation, program: &Program) -> bool {
+    unsafe {
+        covers_input(relations.as_ptr().cast(), relations.len() as u64, read_prefix_row,
+            required.into(), program.buffers[required.domain].ty.size) != 0
+    }
+}
+
+pub(super) struct Scopes(*mut c_void);
+
+impl Scopes {
+    pub(super) fn holds(&self, relation: PrefixRelation, program: &Program) -> bool {
+        unsafe { holds_relation(self.0, relation.into(), program.buffers[relation.domain].ty.size) != 0 }
+    }
+
+    pub(super) fn outputs_start(&self) -> usize {
+        unsafe { outputs_start(self.0) as usize }
+    }
+}
+
+impl Drop for Scopes {
+    fn drop(&mut self) {
+        unsafe { release_scopes(self.0) };
+    }
+}
+
 pub(super) struct Facts {
-    pub(super) scopes: Vec<(BTreeSet<PrefixRelation>, usize)>,
+    pub(super) scopes: Scopes,
     pub outputs: Vec<crate::module::domain::Output>,
     pub elements: BTreeMap<usize, bounds::Proof>,
 }
+
 impl Facts {
     pub fn new(relations: &[PrefixRelation]) -> Self {
-        Self {
-            scopes: vec![(relations.iter().copied().collect(), 0)],
+        let mut facts = Self {
+            scopes: Scopes(std::ptr::null_mut()),
             outputs: Vec::new(),
             elements: BTreeMap::new(),
-        }
+        };
+        facts.enter(relations);
+        facts
     }
+
     pub fn written(&mut self, program: &Program, binding: usize, start: u32, end: u32, output: Option<&bounds::Proof>) {
         let proof = match output {
             Some(_) => Some(self.elements.entry(binding).or_default()),
@@ -29,39 +133,35 @@ impl Facts {
                 proof.assign_elements(&components, ty.components.len(), &output.project(&components, ty.components.len()));
             }
         }
-        for (scope, _) in &mut self.scopes {
-            scope.retain(|r| r.count.binding != binding
-                || u64::from(r.count.word) >= u64::from(end)
-                || u64::from(start) >= u64::from(r.count.word) + 4);
-        }
+        unsafe { invalidate_relations(self.scopes.0, binding as u64, start, end) };
     }
-    pub fn holds(&self, relation: PrefixRelation,program:&Program) -> bool {
-        self.scopes.last().unwrap().0.iter().any(|known|known.covers(&relation,&program.buffers))
-    }
+
     pub fn grant(&mut self, relation: PrefixRelation) {
-        self.scopes.last_mut().unwrap().0.insert(relation);
+        unsafe { grant_relation(self.scopes.0, relation.into()) };
     }
+
     pub fn enter(&mut self, relations: &[PrefixRelation]) {
-        self.scopes
-            .push((relations.iter().copied().collect(), self.outputs.len()));
+        self.scopes.0 = unsafe {
+            push_scope(self.scopes.0, self.outputs.len() as u64, relations.as_ptr().cast(), relations.len() as u64, read_prefix_row)
+        };
     }
+
     pub fn leave(&mut self) {
-        self.scopes.pop();
+        self.scopes.0 = unsafe { pop_scope(self.scopes.0) };
     }
+
     pub fn initialized(&self, program: &Program, binding: usize, word: u32) -> bool {
-        initialized(program,&self.outputs[self.scopes.last().unwrap().1..],binding,word)
+        let start = self.scopes.outputs_start();
+        initialized(program, &self.outputs[start..], binding, word)
     }
+
     pub fn relations(&self) -> Vec<PrefixRelation> {
-        self.scopes
-            .iter()
-            .map(|(scope, _)| scope)
-            .flatten()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        let mut output = Vec::new();
+        unsafe { collect_relations(self.scopes.0, std::ptr::from_mut(&mut output).cast(), emit_prefix_row) };
+        output
     }
 }
+
 struct Initialization<'a>{program:&'a Program,outputs:&'a [crate::module::domain::Output]}
 #[repr(C)]struct StageKnownOutput{binding:u64,domain:u64,words:u64,has_domain:u32}
 unsafe extern "C" fn initialized_output(context:*const Initialization<'_>,index:u64)->StageKnownOutput {
@@ -106,7 +206,7 @@ pub(super) fn prove(
     source: &Source,
     span: Span,
 ) -> Result<PrefixCount> {
-    if facts.holds(PrefixRelation { domain_region: None, domain, count },program) {
+    if facts.scopes.holds(PrefixRelation { domain_region: None, domain, count },program) {
         return Ok(count);
     }
     source.fail(
@@ -230,7 +330,7 @@ pub(super) fn proved_guarantees(
     guarantees
         .map(|binding| {
             let (relation, span) = binding?;
-            if !facts.holds(relation, program) {
+            if !facts.scopes.holds(relation, program) {
                 return d.source.fail(span, "B193", "ensures prefix 未由本函数当前生产证明或有效输入能力支持");
             }
             Ok(relation)

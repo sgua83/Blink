@@ -1,0 +1,144 @@
+module bootstrap.prefix_facts;
+import bootstrap.proof_facts;
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
+struct PrefixCell { OrderedNode node; PrefixRow row; };
+struct PrefixScope { address parent; OrderedTree relations; u64 outputs; };
+struct CountWrite { u64 binding; u32 start; u32 end; };
+
+extern "C" i32 compare_rows(address left, address right) on cpu {
+    PrefixRow a = unsafe_position<PrefixRow>(left);
+    PrefixRow b = unsafe_position<PrefixRow>(right);
+    if (a.domain != b.domain) { return a.domain < b.domain ? i32(-1) : i32(1); }
+    if (a.projected != b.projected) { return a.projected < b.projected ? i32(-1) : i32(1); }
+    if (a.start != b.start) { return a.start < b.start ? i32(-1) : i32(1); }
+    if (a.bytes != b.bytes) { return a.bytes < b.bytes ? i32(-1) : i32(1); }
+    if (a.counter != b.counter) { return a.counter < b.counter ? i32(-1) : i32(1); }
+    return a.word < b.word ? i32(-1) : a.word > b.word ? i32(1) : i32(0);
+}
+
+void insert_relation(address tree, PrefixRow row) on cpu {
+    let stride = size_of<PrefixCell>();
+    let found = ordered_tree_seek(tree, stride, address_of(row), c_function(compare_rows));
+    if (found.entry == address()) {
+        let entry = ordered_tree_insert_slot(tree, stride, found.parent, found.order);
+        unsafe_position<PrefixRow>(entry) = row;
+    }
+}
+
+address relations(address scope) on cpu {
+    return address_of(unsafe_position<PrefixScope>(scope).relations);
+}
+
+extern "C" address push_scope(address parent, u64 outputs, address rows, u64 count,
+    cfn<PrefixRow,address,u64> read_row) on cpu requires nonzero(read_row) {
+    let scope = HeapAlloc(GetProcessHeap(), 0, size_of<PrefixScope>());
+    if (scope == address()) { abort(); }
+    unsafe_position<PrefixScope>(scope) = PrefixScope(parent, OrderedTree(address(),0u64,0u64,0u64), outputs);
+    let tree = relations(scope);
+    u64 index = 0u64;
+    while (index < count) {
+        insert_relation(tree, read_row(rows, index));
+        index += 1u64;
+    }
+    return scope;
+}
+
+extern "C" address pop_scope(address scope) on cpu {
+    let parent = unsafe_position<PrefixScope>(scope).parent;
+    fact_tree_clear(relations(scope));
+    HeapFree(GetProcessHeap(), 0, scope);
+    return parent;
+}
+
+extern "C" void release_scopes(address scope) on cpu {
+    address current = scope;
+    while (current != address()) {
+        current = pop_scope(current);
+    }
+}
+
+extern "C" void grant(address scope, PrefixRow row) on cpu {
+    insert_relation(relations(scope), row);
+}
+
+extern "C" u32 keep_relation(address context, address input) on cpu {
+    CountWrite write = unsafe_position<CountWrite>(context);
+    PrefixRow row = unsafe_position<PrefixRow>(input);
+    return u32(row.counter != write.binding || row.word >= write.end
+        || u64(write.start) >= u64(row.word) + 4u64);
+}
+
+extern "C" void invalidate(address scope, u64 binding, u32 start, u32 end) on cpu {
+    let write = CountWrite(binding, start, end);
+    address current = scope;
+    while (current != address()) {
+        ordered_tree_retain_owned(relations(current), size_of<PrefixCell>(), address_of(write), c_function(keep_relation));
+        current = unsafe_position<PrefixScope>(current).parent;
+    }
+}
+
+extern "C" u64 outputs_start(address scope) on cpu {
+    return unsafe_position<PrefixScope>(scope).outputs;
+}
+
+bool covers(PrefixRow known, PrefixRow required, u32 domain_bytes) on cpu {
+    let known_bytes = known.projected == 0 ? domain_bytes : known.bytes;
+    let required_bytes = required.projected == 0 ? domain_bytes : required.bytes;
+    return known.domain == required.domain && known.counter == required.counter && known.word == required.word
+        && known.start <= required.start
+        && u64(required.start) + u64(required_bytes) <= u64(known.start) + u64(known_bytes);
+}
+
+extern "C" u32 holds(address scope, PrefixRow required, u32 domain_bytes) on cpu {
+    let tree = relations(scope);
+    let stride = size_of<PrefixCell>();
+    FactCursor cursor = ordered_tree_cursor(tree, stride);
+    address entry = ordered_tree_step(tree, stride, address_of(cursor), 0);
+    while (entry != address()) {
+        let known = unsafe_position<PrefixRow>(entry);
+        if (known.domain > required.domain) { break; }
+        if (covers(known, required, domain_bytes)) { return 1; }
+        entry = ordered_tree_step(tree, stride, address_of(cursor), 0);
+    }
+    return 0;
+}
+
+extern "C" u32 covers_input(address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
+    PrefixRow required, u32 domain_bytes) on cpu requires nonzero(read_row) {
+    u64 index = 0u64;
+    while (index < count) {
+        if (covers(read_row(rows, index), required, domain_bytes)) { return 1; }
+        index += 1u64;
+    }
+    return 0;
+}
+
+extern "C" void collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
+    requires nonzero(emit) {
+    OrderedTree combined = OrderedTree(address(),0u64,0u64,0u64);
+    let target = address_of(combined);
+    let stride = size_of<PrefixCell>();
+    address current = scope;
+    while (current != address()) {
+        let tree = relations(current);
+        FactCursor cursor = ordered_tree_cursor(tree, stride);
+        address entry = ordered_tree_step(tree, stride, address_of(cursor), 0);
+        while (entry != address()) {
+            insert_relation(target, unsafe_position<PrefixRow>(entry));
+            entry = ordered_tree_step(tree, stride, address_of(cursor), 0);
+        }
+        current = unsafe_position<PrefixScope>(current).parent;
+    }
+    FactCursor sorted = ordered_tree_cursor(target, stride);
+    address entry = ordered_tree_step(target, stride, address_of(sorted), 0);
+    while (entry != address()) {
+        emit(output, unsafe_position<PrefixRow>(entry));
+        entry = ordered_tree_step(target, stride, address_of(sorted), 0);
+    }
+    fact_tree_clear(target);
+}

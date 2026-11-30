@@ -748,7 +748,7 @@ async fn expand_stages(
                 begin_segment(program, facts, calls);
                 let (mut b, domain, prefix, selection, operation_source, index) = unsafe { world.call(parallel_environment(
                     world, input, &statement, name, &syntax, env, program, facts,
-                    &facts.elements, &facts.scopes.last().unwrap().0, domain_path, functions,
+                    &facts.elements, &facts.scopes, domain_path, functions,
                 )).await }?;
                 let mut cursor=SourceValueCursor{phase:0};let mut control=ParallelBuildFacts{prefix:u32::from(prefix.is_some()),selection:u32::from(selection.is_some()),tiles:0,frame:0,used:0,scope:0,has_native:u32::from(program.native_frame.is_some()),native_frame:program.native_frame.unwrap_or(0),uniform_bytes:program.uniform_bytes};
                 let mut inputs=0;let mut appended=Vec::new();let mut tiles=Vec::new();let mut range_frame=None;
@@ -759,7 +759,7 @@ async fn expand_stages(
                     ParallelBuildNeed::Body=>unsafe{world.call(b.block(&body.slice(inputs..))).await}?,
                     ParallelBuildNeed::Access=>b.parallel_access(statement.span())?,
                     ParallelBuildNeed::Appends=>appended=parallel_relations(&b.appends,facts,program,d,statement.span())?,
-                    ParallelBuildNeed::Initialize=>parallel_initialized_outputs(&b,&mut facts.outputs,facts.scopes.last().unwrap().1,domain,prefix.is_some(),selection.is_some()),
+                    ParallelBuildNeed::Initialize=>parallel_initialized_outputs(&b,&mut facts.outputs,facts.scopes.outputs_start(),domain,prefix.is_some(),selection.is_some()),
                     ParallelBuildNeed::Tiles=>{tiles=b.lower_tiles(statement.span())?;control.tiles=u32::from(!tiles.is_empty());},
                     ParallelBuildNeed::BadSparseTile=>return d.source.fail(statement.span(),"B250","where 稀疏域尚未定义 tile 邻接与发布语义"),
                     ParallelBuildNeed::Selection=>{let selection=selection.unwrap();b.reads.insert(selection.binding);b.cross_access.insert(selection.binding);},
@@ -1144,7 +1144,7 @@ fn initialize_parallel(b:&mut Builder<'_>,name:&str,domain:usize,access:Access,i
 async fn parallel_environment<'a>(
     world:&'a World,input:DomainInput<'_>,statement:&Stmt,name:&str,syntax:&ParallelDomain,
     env:&BTreeMap<String,Root>,program:&'a Program,facts:&prefix::Facts,
-    elements:&'a BTreeMap<usize,bounds::Proof>,scoped:&'a BTreeSet<PrefixRelation>,path:&Arc<[DomainSite]>,functions:&mut native_function::Module,
+    elements:&'a BTreeMap<usize,bounds::Proof>,scoped:&'a prefix::Scopes,path:&Arc<[DomainSite]>,functions:&mut native_function::Module,
 )->Result<(Builder<'a>,usize,Option<PrefixCount>,Option<Selection>,Option<Arc<SourceSite>>,Reg)> {
     let d=&input.owner().definition;let source=syntax.source_view();let mut cursor=SourceValueCursor{phase:0};
     let mut control=ParallelPrepareFacts{present:0,access:0,initialized:0,cpu:u32::from(program.target==Target::Cpu),known_domain:0,domain_count:0,known_selection:0,selection_count:0};
@@ -1729,7 +1729,7 @@ struct Builder<'a> {
     scope: LexicalScope,
     program: &'a Program,
     element_facts: Option<&'a BTreeMap<usize, bounds::Proof>>,
-    prefix_facts: Option<&'a BTreeSet<PrefixRelation>>,
+    prefix_facts: Option<&'a prefix::Scopes>,
     domain: usize,
     element_domains: BTreeSet<usize>,
     env: BTreeMap<String, Binding>,
