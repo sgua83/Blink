@@ -19,3 +19,6 @@ struct VersionOutput { PayloadBytes output; VersionError error; u32 code; };
 // A successful result owns the child's unmodified UTF-8 stdout.
 extern "C" VersionOutput installer_check_version(address tool,u64 units,PayloadBytes expected) on cpu;
 extern "C" void release_version_output(PayloadBytes output) on cpu;
+
+// UTF-8 text is written as UTF-16 on a Windows console and as bytes on redirected output.
+extern "C" void installer_write_text(handle stream,PayloadBytes text) on cpu;

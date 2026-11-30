@@ -235,3 +235,40 @@ extern "C" VersionOutput installer_check_version(address tool,u64 units,PayloadB
     }
     return VersionOutput(output,VersionError::None,0);
 }
+
+extern "C" i32 GetConsoleMode(handle stream,write u32 mode) on cpu
+    ensures initialized(mode,returned!=0) from "KERNEL32.dll";
+extern "C" i32 WriteConsoleW(handle stream,address units,u32 count,write u32 written,address reserved) on cpu
+    ensures initialized(written,returned!=0) from "KERNEL32.dll";
+extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address input,i32 bytes,address output,i32 capacity) on cpu
+    from "KERNEL32.dll";
+
+extern "C" void installer_write_text(handle stream,PayloadBytes text) on cpu {
+    u32 mode=0;
+    if (GetConsoleMode(stream,mode)==i32(0)) {
+        write_host_bytes(stream,text.data,text.length);
+        return;
+    }
+    array<u16,512> units=array<u16,512>(u16(0));
+    u64 first=0u64;
+    while (first<text.length) {
+        u64 remaining=text.length-first;
+        u64 last=first+(remaining>512u64 ? 512u64 : remaining);
+        // Keep a UTF-8 character whole when crossing a conversion buffer.
+        if (last<text.length) {
+            while ((u32(unsafe_position<u8>(unsafe_address(address_bits(text.data)+last)))&0xc0)==0x80) { last-=1u64; }
+        }
+        address input=unsafe_address(address_bits(text.data)+first);
+        address output=address_of(units[0]);
+        i32 count=MultiByteToWideChar(65001,8,input,i32(last-first),output,i32(512));
+        if (count==i32(0)) { return; }
+        u32 offset=0;
+        while (offset<u32(count)) {
+            u32 written=0;
+            if (WriteConsoleW(stream,unsafe_address(address_bits(output)+u64(offset)*2u64),
+                    u32(count)-offset,written,address())==i32(0) || written==0) { return; }
+            offset+=written;
+        }
+        first=last;
+    }
+}

@@ -44,7 +44,7 @@ UnitSpan package_module_name() on cpu {
     return UnitSpan(path,u64(size));
 }
 
-PayloadBytes package_path_text(UnitSpan name) on cpu {
+extern "C" PayloadBytes package_path_text(UnitSpan name) on cpu {
     i32 size=WideCharToMultiByte(65001,128,name.data,i32(name.length),address(),i32(0),address(),address());
     if (size==0) { return PayloadBytes(address(),0u64); }
     address bytes=HeapAlloc(GetProcessHeap(),0,u64(size));

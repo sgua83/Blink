@@ -1,4 +1,4 @@
-use std::{env, fs, io, os::windows::ffi::OsStrExt, path::Path, slice};
+use std::{env, fs, io, os::windows::ffi::OsStrExt, path::Path};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -17,24 +17,16 @@ struct UnitSpan { data: *const u16, length: u64 }
 pub(super) struct PackResult { error: u32, pub(super) files: u32, pub(super) bytes: u64 }
 
 #[repr(C)]
-struct RawEntry { name: Bytes, data: Bytes }
-
-#[repr(C)]
 pub(super) struct Buffer { bytes: Bytes, error: u32, os_error: u32 }
 
 #[repr(C)]
 struct OpenPayload { content: Buffer, stub_length: u64, entries: u32 }
-
-#[repr(C)]
-struct Cursor { offset: u64, remaining: u32 }
 
 unsafe extern "C" {
     #[link_name = "installer_files::pack_directory"]
     fn pack_directory(root: UnitSpan, output: *const u16, output_units: u64) -> PackResult;
     #[link_name = "installer_payload::open_payload"]
     fn open_payload(image: Bytes) -> OpenPayload;
-    #[link_name = "installer_payload::next_payload_entry"]
-    fn next_entry(content: Bytes, cursor: &mut Cursor) -> RawEntry;
     #[link_name = "installer_payload::release_payload"]
     fn release_payload(bytes: Bytes);
 }
@@ -69,7 +61,6 @@ pub(super) fn pack(root: &Path, destination: &Path) -> io::Result<PackResult> {
     Ok(result)
 }
 
-pub(super) struct Entry<'a> { pub(super) name: &'a str, pub(super) data: &'a [u8] }
 pub(super) struct Package { content: Buffer, count: u32 }
 
 impl Package {
@@ -81,44 +72,10 @@ impl Package {
         let OpenPayload { content, entries, .. } = unsafe { open_payload(Bytes::borrow(input)) };
         Ok(Self { content: content.checked()?, count: entries })
     }
-
-    pub(super) fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        let mut cursor = Cursor { offset: 4, remaining: self.count };
-        std::iter::from_fn(move || {
-            if cursor.remaining == 0 { return None; }
-            let entry = unsafe { next_entry(self.content.bytes, &mut cursor) };
-            // The Blink reader validated the complete payload and each UTF-8 name.
-            // These views retain the immutable payload for the iterator lifetime.
-            let name = unsafe { slice::from_raw_parts(entry.name.data, entry.name.length as usize) };
-            let data = unsafe { slice::from_raw_parts(entry.data.data, entry.data.length as usize) };
-            Some(Entry { name: unsafe { std::str::from_utf8_unchecked(name) }, data })
-        })
-    }
-
-    pub(super) fn file(&self, name: &str) -> super::Result<&[u8]> {
-        self.entries().find(|entry| entry.name == name).map(|entry| entry.data)
-            .ok_or_else(|| super::error(format!("安装包缺少{name}")).into())
-    }
 }
 
-#[repr(C)]
-struct RecordIdentity { error: u32, has_commit: u32 }
-
-#[repr(C)]
-pub(super) struct RecordFiles { names: Bytes, count: u64, error: u32 }
-
-unsafe extern "C" {
-    #[link_name = "installer_payload::read_release_identity"]
-    fn read_release_identity(record: Bytes) -> RecordIdentity;
-    #[link_name = "installer_payload::read_release_files"]
-    fn read_release_files(record: Bytes) -> RecordFiles;
-    #[link_name = "installer_payload::next_release_file"]
-    fn next_release_file(names: Bytes, offset: &mut u64) -> Bytes;
-}
-
-fn record_status(error: u32) -> io::Result<()> {
-    if error == 0 { return Ok(()); }
-    Err(io::Error::other(match error {
+fn record_error(error: u32) -> io::Error {
+    io::Error::other(match error {
         1 => "安装记录不是UTF-8",
         2 => "安装记录缺少文件清单",
         3 => "安装记录files无值",
@@ -132,67 +89,41 @@ fn record_status(error: u32) -> io::Result<()> {
         11 => "安装记录内存分配失败",
         12 => "安装记录缺少Git身份",
         _ => "安装记录Git身份无值",
-    }))
-}
-
-pub(super) fn published(record: &[u8]) -> io::Result<bool> {
-    let result = unsafe { read_release_identity(Bytes::borrow(record)) };
-    record_status(result.error)?;
-    Ok(result.has_commit != 0)
-}
-
-pub(super) fn installed_files(record: &[u8]) -> io::Result<RecordFiles> {
-    let result = unsafe { read_release_files(Bytes::borrow(record)) };
-    record_status(result.error)?;
-    Ok(result)
-}
-
-impl RecordFiles {
-    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        let mut offset = 0;
-        (0..self.count).map(move |_| {
-            let name = unsafe { next_release_file(self.names, &mut offset) };
-            // Blink validates every name before returning the owned allocation.
-            let bytes = unsafe { slice::from_raw_parts(name.data, name.length as usize) };
-            unsafe { std::str::from_utf8_unchecked(bytes) }
-        })
-    }
-}
-
-impl Drop for RecordFiles {
-    fn drop(&mut self) { unsafe { release_payload(self.names) }; }
+    })
 }
 
 #[repr(C)]
-struct VersionOutput { output: Bytes, error: u32, code: u32 }
+struct InstallResult { error: u32, code: u32, tool: u32, already: bool }
 
 unsafe extern "C" {
-    #[link_name = "installer_windows::installer_check_version"]
-    fn check_version(tool: *const u16, units: u64, expected: Bytes) -> VersionOutput;
-    #[link_name = "installer_windows::release_version_output"]
-    fn release_version_output(output: Bytes);
+    #[link_name = "installer_install::install_release"]
+    fn install_release(content: Bytes, count: u32, root: UnitSpan, expected: Bytes) -> InstallResult;
 }
 
-pub(super) fn check_tool_version(tool: &Path, version: &str) -> io::Result<()> {
-    let name = tool.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let result = unsafe { check_version(name.as_ptr(), (name.len() - 1) as u64, Bytes::borrow(version.as_bytes())) };
-    match result.error {
-        0 => {
-            // The native check retains the original stdout after validating the full UTF-8 span.
-            let bytes = unsafe { slice::from_raw_parts(result.output.data, result.output.length as usize) };
-            print!("{}", unsafe { std::str::from_utf8_unchecked(bytes) });
-            Ok(())
-        }
-        1 | 2 if result.code != 0 => Err(io::Error::from_raw_os_error(result.code as i32)),
-        1 | 2 => Err(io::Error::other("无法读取工具版本输出")),
-        3 => Err(io::Error::other("工具版本输出不是UTF-8")),
-        _ => {
-            let name = tool.file_stem().unwrap_or_default().to_string_lossy();
-            Err(io::Error::other(format!("{name}未报告发行版本{version}")))
+impl Package {
+    pub(super) fn install(&self, root: Option<&Path>, version: &str) -> io::Result<bool> {
+        let wide = root.map(|path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>());
+        let root = match wide.as_ref() {
+            Some(path) => UnitSpan { data: path.as_ptr(), length: (path.len() - 1) as u64 },
+            None => UnitSpan { data: std::ptr::null(), length: 0 },
+        };
+        let result = unsafe { install_release(self.content.bytes, self.count, root, Bytes::borrow(version.as_bytes())) };
+        match result.error {
+            0 => Ok(result.already),
+            1 => Err(io::Error::from_raw_os_error(result.code as i32)),
+            2 => Err(io::Error::other("安装包缺少VERSION")),
+            3 => Err(io::Error::other("VERSION不是UTF-8")),
+            4 => Err(io::Error::other("安装内容与安装程序版本不符")),
+            5 => Err(io::Error::other("缺少ProgramFiles安装根")),
+            6 => Err(io::Error::other("安装包缺少release.json")),
+            7 => Err(record_error(result.code)),
+            8 => Err(io::Error::other("无法完成安装文件或工具输出的读写")),
+            9 => Err(io::Error::other("工具版本输出不是UTF-8")),
+            10 => {
+                let name = ["bc", "blink", "brun"][result.tool as usize];
+                Err(io::Error::other(format!("{name}未报告发行版本{version}")))
+            }
+            _ => Err(super::windows::install_path_error(result.code)),
         }
     }
-}
-
-impl Drop for VersionOutput {
-    fn drop(&mut self) { unsafe { release_version_output(self.output) }; }
 }

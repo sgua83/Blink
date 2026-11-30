@@ -353,7 +353,7 @@ const u32 SHARE_READ = 1;
 const u32 SHARE_ALL = 7;
 const u32 FILE_ATTRIBUTE_NORMAL = 128;
 
-HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu {
+extern "C" HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu {
     NativePath name = native_path(path, units, true);
     if (name.status != 0) { return HostFileOpen(INVALID_HANDLE_VALUE, name.status); }
 
@@ -377,7 +377,7 @@ extern "C" HostFileRead read_host_file(address path, usize units) on cpu {
     return HostFileRead(bytes, 0);
 }
 
-HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu {
+extern "C" HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu {
     HostWriteResult result = HostWriteResult(HostWriteKind::Written, 0);
     usize completed = 0u64;
     while (completed < bytes) {
@@ -891,7 +891,7 @@ void release_tool_path(UnitSpan path) on cpu {
     if(address_bits(path.data)!=0u64){release_host_wide(path.data);}
 }
 
-UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu {
+extern "C" UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu {
     handle heap=GetProcessHeap();
     usize rows=join_scratch(base,tail);
     address scratch=address();

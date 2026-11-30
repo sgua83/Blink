@@ -124,3 +124,9 @@ struct MsvcTools {
     u32 status;
 };
 extern "C" MsvcTools discover_msvc_tools(UnitSpan program_files) on cpu;
+
+extern "C" HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu;
+
+extern "C" HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu;
+
+extern "C" UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu;

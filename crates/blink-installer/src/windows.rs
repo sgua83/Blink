@@ -1,4 +1,4 @@
-use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, path::Path};
+use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt};
 
 #[repr(C)]
 struct Status { error: u32, code: u32 }
@@ -12,10 +12,6 @@ unsafe extern "C" {
     fn request_elevation(executable: *const u16) -> Status;
     #[link_name = "installer_windows::installer_message"]
     fn show_message(text: *const u16, failed: u32);
-    #[link_name = "installer_windows::installer_replace"]
-    fn replace_owned(candidate: *const u16, destination: *const u16) -> Status;
-    #[link_name = "installer_windows::installer_configure_path"]
-    fn set_install_path(binary: *const u16, units: u64) -> Status;
     #[link_name = "installer_windows::installer_refresh_environment"]
     fn notify_environment() -> Status;
 }
@@ -51,15 +47,8 @@ pub fn message(text: &str, failed: bool) {
     unsafe { show_message(wide(text).as_ptr(), u32::from(failed)) };
 }
 
-pub fn replace(candidate: &Path, destination: &Path) -> io::Result<()> {
-    unsafe { replace_owned(wide(candidate).as_ptr(), wide(destination).as_ptr()) }.finish()
-}
-
-pub fn configure_path(binary: &Path) -> io::Result<()> {
-    let path = binary.as_os_str().encode_wide().collect::<Vec<_>>();
-    unsafe { set_install_path(path.as_ptr(), path.len() as u64) }.finish()?;
-    println!("PATH_CONFIGURED {}", binary.display());
-    Ok(())
+pub(super) fn install_path_error(error: u32) -> io::Error {
+    Status { error, code: 0 }.finish().unwrap_err()
 }
 
 pub fn refresh_environment() -> io::Result<()> {
