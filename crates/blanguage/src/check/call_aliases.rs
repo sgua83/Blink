@@ -10,11 +10,15 @@ struct StageInfo{present:u32,binding:u64,count:u64}
 #[repr(C)]
 struct StageWord{start:u32,end:u32}
 #[repr(C)]
-struct RegionInfo{present:u32,sources:u64,words:u64}
+struct IdentitySpan { values: *const ValueIdentity, count: u64 }
+impl IdentitySpan {
+ fn borrowed(values: &[ValueIdentity]) -> Self {
+  Self { values: values.as_ptr(), count: values.len() as u64 }
+ }
+}
 #[repr(C)]
-struct HandleValues{values:*const ValueIdentity,count:u64}
-type Equal=unsafe extern "C" fn(Address,u64,Address,u64)->u32;
-type HandleQuery=unsafe extern "C" fn(HandleValues,HandleValues,Equal)->u32;
+struct RegionInfo{present:u32,sources:IdentitySpan,words:u64}
+type HandleQuery=unsafe extern "C" fn(IdentitySpan,IdentitySpan)->u32;
 #[repr(C)]
 struct AliasHost{
  argument:unsafe extern "C" fn(Address,u64)->ArgumentInfo,
@@ -22,7 +26,6 @@ struct AliasHost{
  stage_word:unsafe extern "C" fn(Address,u64,u64)->StageWord,
  place_overlap:unsafe extern "C" fn(Address,u64,u64)->u32,
  region:unsafe extern "C" fn(Address,u64)->RegionInfo,
- source_equal:unsafe extern "C" fn(Address,u64,u64,u64,u64)->u32,
  region_word:unsafe extern "C" fn(Address,u64,u64)->u32,
  with_handles:unsafe extern "C" fn(Address,u64,u64,HandleQuery)->u32,
 }
@@ -39,7 +42,7 @@ pub(super) fn conflict<P:Fn(usize)->(Access,bool)>(builder:&Builder<'_>,paramete
  let context=Context{builder,arguments,parameter};
  let index=unsafe{first_conflict((&context as *const Context<'_,'_,P>).cast(),arguments.len()as u64,AliasHost{
   argument:argument::<P>,stage:stage_info::<P>,stage_word:stage_word::<P>,place_overlap:place_overlap::<P>,
-  region:region_info::<P>,source_equal:source_equal::<P>,region_word:region_word::<P>,with_handles:with_handles::<P>,
+  region:region_info::<P>,region_word:region_word::<P>,with_handles:with_handles::<P>,
  })}as usize;
  (index<arguments.len()).then_some(index)
 }
@@ -109,14 +112,8 @@ fn region(argument:&Argument)->Option<Region<'_>>{
 }
 unsafe extern "C" fn region_info<P>(value:Address,index:u64)->RegionInfo{
  let cx=unsafe{context::<P>(value)};
- region(&cx.arguments[index as usize]).map_or(RegionInfo{present:0,sources:0,words:0},|view|
-  RegionInfo{present:1,sources:view.sources.len()as u64,words:view.words.len()as u64})
-}
-unsafe extern "C" fn source_equal<P>(value:Address,a:u64,i:u64,b:u64,j:u64)->u32{
- let cx=unsafe{context::<P>(value)};
- let first=unsafe{region(&cx.arguments[a as usize]).unwrap_unchecked()};
- let second=unsafe{region(&cx.arguments[b as usize]).unwrap_unchecked()};
- u32::from(first.sources[i as usize]==second.sources[j as usize])
+ region(&cx.arguments[index as usize]).map_or(RegionInfo{present:0,sources:IdentitySpan::borrowed(&[]),words:0},|view|
+  RegionInfo{present:1,sources:IdentitySpan::borrowed(view.sources),words:view.words.len()as u64})
 }
 unsafe extern "C" fn region_word<P>(value:Address,index:u64,word:u64)->u32{
  let cx=unsafe{context::<P>(value)};unsafe{region(&cx.arguments[index as usize]).unwrap_unchecked()}.words.at(word as usize)
@@ -155,11 +152,8 @@ fn handles(argument:&Argument)->Vec<ValueIdentity>{
   _=>Vec::new(),
  }
 }
-unsafe extern "C" fn equal_handles(a:Address,i:u64,b:Address,j:u64)->u32{
- u32::from(unsafe{&*a.cast::<ValueIdentity>().add(i as usize)}==unsafe{&*b.cast::<ValueIdentity>().add(j as usize)})
-}
 unsafe extern "C" fn with_handles<P>(value:Address,a:u64,b:u64,query:HandleQuery)->u32{
  let cx=unsafe{context::<P>(value)};
  let first=handles(&cx.arguments[a as usize]);let second=handles(&cx.arguments[b as usize]);
- unsafe{query(HandleValues{values:first.as_ptr(),count:first.len()as u64},HandleValues{values:second.as_ptr(),count:second.len()as u64},equal_handles)}
+ unsafe{query(IdentitySpan::borrowed(&first),IdentitySpan::borrowed(&second))}
 }
