@@ -37,97 +37,72 @@ pub(super) fn branch(parent: &Clause, condition: &SharedCondition, truth: bool) 
     Clause(unsafe { combine_branch(parent.raw(), condition.raw(), u32::from(truth)) })
 }
 
+type PathEnvironment = std::collections::BTreeMap<String, super::Binding>;
+
 #[repr(C)]
-struct PathComponent {
-    existing: u32,
-    boolean: u32,
-    integer: u32,
+enum PathConditionKind {
+    Other,
+    Boolean,
+    Integer,
 }
 
 #[repr(C)]
-struct PathHost {
+struct PathComponent {
+    kind: PathConditionKind,
+    identity: Borrowed,
+}
+
+#[repr(C)]
+struct PathSource {
+    context: Borrowed,
+    environment: Borrowed,
     component: unsafe extern "C" fn(Borrowed, usize) -> PathComponent,
-    identity: unsafe extern "C" fn(Borrowed, usize) -> Borrowed,
-    merge: unsafe extern "C" fn(Slot, usize),
-    share: unsafe extern "C" fn(Slot, usize),
-    boolean: unsafe extern "C" fn(Slot, usize, Borrowed),
-    integer: unsafe extern "C" fn(Slot, usize, Borrowed),
+    capture: unsafe extern "C" fn(Borrowed) -> Slot,
 }
 
 struct PathBinding<'a> {
     scalars: &'a [(Scalar, u32)],
     origins: &'a [super::OriginList],
-    conditions: &'a mut ConditionSlots,
-    path: &'a Clause,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::bind_proof_path"]
-    fn b_bind_proof_path(context: Slot, count: usize, host: PathHost);
+    #[link_name = "bootstrap.condition_slots::condition_slots_bind_path"]
+    fn b_bind_proof_path(conditions: &mut ConditionSlots, width: usize, path: Borrowed, source: PathSource);
 }
 
 unsafe extern "C" fn path_component(context: Borrowed, index: usize) -> PathComponent {
     let binding = unsafe { &*context.cast::<PathBinding<'_>>() };
-    let scalar = binding.scalars[index].0;
-    PathComponent {
-        existing: u32::from(binding.conditions[index].is_some()),
-        boolean: u32::from(scalar == Scalar::Bool),
-        integer: u32::from(scalar.is_integer()),
-    }
+    let kind = match binding.scalars[index].0 {
+        Scalar::Bool => PathConditionKind::Boolean,
+        scalar if scalar.is_integer() => PathConditionKind::Integer,
+        _ => return PathComponent { kind: PathConditionKind::Other, identity: ptr::null() },
+    };
+    let identity = binding.origins.get(index).and_then(|row| row.first()).map_or(ptr::null(), borrowed);
+    PathComponent { kind, identity }
 }
 
-unsafe extern "C" fn path_identity(context: Borrowed, index: usize) -> Borrowed {
-    let binding = unsafe { &*context.cast::<PathBinding<'_>>() };
-    binding.origins.get(index).and_then(|origins| origins.first()).map_or(ptr::null(), borrowed)
+unsafe extern "C" fn capture_path_environment(environment: Borrowed) -> Slot {
+    let environment = unsafe { &*environment.cast::<PathEnvironment>() };
+    Clause::facts(super::environment_facts(environment)).into_raw()
 }
 
-unsafe extern "C" fn merge_path(context: Slot, index: usize) {
-    let binding = unsafe { &mut *context.cast::<PathBinding<'_>>() };
-    binding.conditions.constrain(index, binding.path);
-}
-
-unsafe extern "C" fn share_path(context: Slot, index: usize) {
-    let binding = unsafe { &mut *context.cast::<PathBinding<'_>>() };
-    let path = binding.path.clone();
-    binding.conditions.set(index, Some(Condition::paths(path.clone(), path).shared()));
-}
-
-fn bind_path_facts(binding: &mut PathBinding<'_>, index: usize, facts: [Fact; 2]) {
-    let cases = facts.map(|fact| Clause::both(&Clause::facts([fact].into()), binding.path));
-    binding.conditions.set(index, Some(Condition { cases }.shared()));
-}
-
-unsafe extern "C" fn bind_path_boolean(context: Slot, index: usize, origin: Borrowed) {
-    let binding = unsafe { &mut *context.cast::<PathBinding<'_>>() };
-    let origin = unsafe { *origin.cast::<ValueIdentity>() };
-    bind_path_facts(binding, index, [Fact::Boolean(origin, false), Fact::Boolean(origin, true)]);
-}
-
-unsafe extern "C" fn bind_path_integer(context: Slot, index: usize, origin: Borrowed) {
-    let binding = unsafe { &mut *context.cast::<PathBinding<'_>>() };
-    let origin = unsafe { *origin.cast::<ValueIdentity>() };
-    bind_path_facts(binding, index, [Fact::Zero(origin), Fact::NonZero(origin)]);
-}
-
-pub(super) fn bind_proof_path(proof: &mut Proof, ty: &Ty, path: &Clause) {
-    bind_path_conditions(&proof.origins, &mut proof.conditions, ty, path);
+pub(super) fn bind_proof_path(proof: &mut Proof, ty: &Ty, path: &Clause, environment: Option<&PathEnvironment>) {
+    bind_path_conditions(&proof.origins, &mut proof.conditions, ty, path, environment);
 }
 
 fn bind_path_conditions(
     origins: &[super::OriginList], conditions: &mut ConditionSlots,
-    ty: &Ty, path: &Clause,
+    ty: &Ty, path: &Clause, environment: Option<&PathEnvironment>,
 ) {
-    conditions.resize(conditions.len().max(ty.components.len()));
-    let mut binding = PathBinding { scalars: &ty.components, origins, conditions, path };
-    unsafe {
-        b_bind_proof_path(
-            ptr::from_mut(&mut binding).cast(), ty.components.len(),
-            PathHost { component: path_component, identity: path_identity, merge: merge_path,
-                share: share_path, boolean: bind_path_boolean, integer: bind_path_integer },
-        );
-    }
+    let binding = PathBinding { scalars: &ty.components, origins };
+    let source = PathSource {
+        context: borrowed(&binding),
+        environment: environment.map_or(ptr::null(), borrowed),
+        component: path_component,
+        capture: capture_path_environment,
+    };
+    unsafe { b_bind_proof_path(conditions, ty.components.len(), path.raw(), source); }
 }
-
 
 #[repr(C)]
 struct ConditionJoinHost {
@@ -150,7 +125,7 @@ impl<'a> ConditionOperand<'a> {
                 return None;
             }
             let mut conditions = proof.conditions.clone();
-            bind_path_conditions(&proof.origins, &mut conditions, ty, &Clause::facts(facts));
+            bind_path_conditions(&proof.origins, &mut conditions, ty, &Clause::facts(facts), None);
             Some(conditions)
         });
         Self { proof, bound }

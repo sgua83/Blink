@@ -1282,19 +1282,11 @@ impl Proof {
             addresses: value.proof.addresses.clone(),
             conditions: (0..value.regs.len()).map(|i| Self::value_condition(value, i)).collect(),
         };
-        if proof.conditions.iter().any(Option::is_some) {
-            let facts = Clause::facts(environment_facts(environment));
-            for component in 0..proof.conditions.len() {
-                if proof.conditions[component].is_some() {
-                    proof.conditions.constrain(component, &facts);
-                }
-            }
-        }
-        proof.under_path(&value.ty, path);
+        combination::bind_proof_path(&mut proof, &value.ty, path, Some(environment));
         proof
     }
     pub(super) fn under_path(&mut self, ty: &Ty, path: &Clause) {
-        combination::bind_proof_path(self, ty, path);
+        combination::bind_proof_path(self, ty, path, None);
     }
     pub(super) fn append(&mut self, value: &Value) {
         if !self.addresses.is_empty()||!value.proof.addresses.is_empty(){self.addresses.resize_with(self.origins.len(),||None);self.addresses.extend((0..value.regs.len()).map(|i|value.proof.addresses.get(i).cloned().flatten()));}

@@ -1,5 +1,6 @@
 module bootstrap.condition_slots;
 import bootstrap.proof_facts;
+import bootstrap.fact_key;
 import bootstrap.clause_storage;
 
 address slot_at(address owner,usize index) on cpu {
@@ -63,8 +64,15 @@ address retained_condition_case(address node) on cpu {
     return node;
 }
 
-extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu {
-    address original=unsafe_position<address>(slot_at(owner,index));
+address combine_path_case(address original,address path,address environment) on cpu {
+    if(environment==address()){return combine_clause_both(original,path);}
+    address captured=combine_clause_both(original,environment);
+    address result=combine_clause_both(captured,path);
+    clause_release(captured);
+    return result;
+}
+
+void conjoin_slot(address slot,address original,address no,address yes,address environment) on cpu {
     address first=address();
     address second=address();
     if(original==address()){
@@ -72,10 +80,64 @@ extern "C" void condition_slots_conjoin(address owner,usize index,address no,add
         second=retained_condition_case(yes);
     }else{
         SourceNode current=clause_source(address_of(original));
-        first=combine_clause_both(unsafe_position<address>(current.left),no);
-        second=combine_clause_both(unsafe_position<address>(current.right),yes);
+        first=combine_path_case(unsafe_position<address>(current.left),no,environment);
+        second=combine_path_case(unsafe_position<address>(current.right),yes,environment);
+        clause_release(original);
     }
-    condition_slots_set(owner,index,clause_pair(StoredClauseKind::Condition,0,first,second));
+    unsafe_position<address>(slot)=clause_pair(StoredClauseKind::Condition,0,first,second);
+}
+
+extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu {
+    address slot=slot_at(owner,index);
+    conjoin_slot(slot,unsafe_position<address>(slot),no,yes,address());
+}
+
+address bind_fact_to_path(address path,address identity,FactKind kind,u32 truth) on cpu {
+    FactKey key;
+    address raw=unsafe_address(address_bits(address_of(key)));
+    materialize_fact(FactView(1,kind,identity,address(),address(),address(),0u64,0u64,truth,0),raw);
+    OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
+    fact_tree_insert(address_of(facts),raw);
+    address predicate=clause_facts(address_of(facts));
+    address result=combine_clause_both(predicate,path);
+    clause_release(predicate);
+    return result;
+}
+
+extern "C" void condition_slots_bind_path(address owner,usize width,address path,PathConditionSource source) on cpu
+    requires nonzero(source.component) requires nonzero(source.capture) {
+    if(unsafe_position<OrderedTree>(owner).count<width){condition_slots_resize(owner,width);}
+    address environment=address();
+    usize index=0u64;
+    while(index<width){
+        address slot=slot_at(owner,index);
+        address original=unsafe_position<address>(slot);
+        if(original!=address()){
+            if(environment==address()&&source.environment!=address()){
+                environment=source.capture(source.environment);
+            }
+            conjoin_slot(slot,original,path,path,environment);
+        }else{
+            PathConditionComponent component=source.component(source.context,index);
+            if(component.kind!=PathConditionKind::Other){
+                address no=address();
+                address yes=address();
+                if(component.identity==address()){
+                    no=retained_condition_case(path);
+                    yes=retained_condition_case(path);
+                }else if(component.kind==PathConditionKind::Boolean){
+                    no=bind_fact_to_path(path,component.identity,FactKind::Boolean,0);
+                    yes=bind_fact_to_path(path,component.identity,FactKind::Boolean,1);
+                }else{
+                    no=bind_fact_to_path(path,component.identity,FactKind::Zero,0);
+                    yes=bind_fact_to_path(path,component.identity,FactKind::NonZero,0);
+                }
+                unsafe_position<address>(slot)=clause_pair(StoredClauseKind::Condition,0,no,yes);
+            }
+        }
+        index+=1u64;
+    }
+    if(environment!=address()){clause_release(environment);}
 }
 
 extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cpu {

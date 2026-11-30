@@ -9,6 +9,17 @@ extern "C" address condition_slots_take(address owner,usize index) on cpu;
 extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu;
 extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cpu;
 
+enum PathConditionKind:u32 { Other=0; Boolean=1; Integer=2; };
+struct PathConditionComponent { PathConditionKind kind; address identity; };
+struct PathConditionSource {
+    address context;
+    address environment;
+    cfn<PathConditionComponent,address,usize> component;
+    cfn<address,address> capture;
+};
+extern "C" void condition_slots_bind_path(address owner,usize width,address path,PathConditionSource source) on cpu
+    requires nonzero(source.component) requires nonzero(source.capture);
+
 struct ProofBorrowSpan { address data; usize count; usize stride; };
 struct ProofContractHost {
     cfn<address,address,address> clause;
