@@ -287,8 +287,9 @@ address extend_common_side(CommonSide side,address projection) on cpu {
     }
     OrderedTree added = unsafe_position<OrderedTree>(projection);
     unsafe_position<OrderedTree>(projection) = OrderedTree(address(), 0u64, 0u64, 0u64);
-    fact_tree_copy(side.facts, projection);
-    append_common_facts(projection, address_of(added));
+    let incoming = address_of(added);
+    array<FactCursor,2> cursors = array<FactCursor,2>(fact_tree_cursor(side.facts), fact_tree_cursor(incoming));
+    fact_tree_collect_merge(side.facts, incoming, physical_key(address_of(cursors)), 0, projection);
     fact_tree_clear(address_of(added));
     return projection;
 }
