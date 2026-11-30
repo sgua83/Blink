@@ -34,7 +34,11 @@ struct Words { address data; u64 count; };
 
 // Word streams remain owned by one shader until assembly or failure.
 struct ShaderWordStream { address data; usize capacity; usize used; };
-struct ShaderStreams { ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body; };
+struct ShaderLocals { address slots; address arrays; usize array_count; };
+struct ShaderStreams {
+    ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
+    ShaderLocals locals;
+};
 extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
 extern "C" address shader_body_tail(address streams,usize count) on cpu;
 extern "C" void finish_shader_body(address streams,u64 count) on cpu;
@@ -125,22 +129,21 @@ struct FunctionLocal { usize end; Node ty; };
 struct PrivateArray { usize end; Span components; u32 variable; BuiltinScalar unit; };
 struct FunctionStorageInput {
     Span code;
-    Span locals;
+    usize slots;
     address pointers;
     usize rays; u32 next; u32 ray_pointer; u32 word_type; u32 byte_type; u32 short_type;
 };
-struct FunctionStorageWords { usize arrays; u32 next; u32 ray_base; };
+struct FunctionStorageIds { u32 next; u32 ray_base; };
 struct FunctionStorageHost {
     address context;
     Host ir;
-    cfn<address,address,usize> reserve_arrays;
     cfn<Node,address,usize> ensures memory(read) local_type;
     cfn<FunctionLocal,address> next_local;
 };
-// The original locals buffer is zeroed before function storage is assigned.
-extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
+// The shader owns the local slots and sorted private array descriptors through emission.
+extern "C" FunctionStorageIds function_storage(FunctionStorageInput input, FunctionStorageHost host,
     ShaderConstants constants, inout ShaderStreams streams) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.reserve_arrays) requires nonzero(host.local_type)
+    requires nonzero(host.ir.inspect) requires nonzero(host.local_type)
     requires nonzero(host.next_local);
 // Output has room for four definition words and eleven decoration words.
 
@@ -365,7 +368,6 @@ struct BlockPaging {
     cfn<u32,address> current_label;
 };
 struct BlockSubgroup { u32 lane; u32 size; u32 id; u32 ballot_type; };
-struct BlockLocals { address slots; Span arrays; address pointers; };
 struct TilePlanes { u32 narrow; u32 narrow_pointer; u32 wide; u32 wide_pointer; };
 struct TileInputLayout {
     PageInputs page;
@@ -420,7 +422,7 @@ struct BlockHost {
     Host ir;
     BlockValues values;
     BlockPaging paging;
-    BlockLocals locals;
+    address function_pointers;
     TileStorage tile;
     BlockSubgroup subgroup;
     TextureSampling textures;

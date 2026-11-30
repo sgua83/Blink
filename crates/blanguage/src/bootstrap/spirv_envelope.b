@@ -541,16 +541,19 @@ address private_array_at(address arrays, usize index) on cpu {
     return unsafe_address(address_bits(arrays) + index * size_of<PrivateArray>());
 }
 
-extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
+extern "C" FunctionStorageIds function_storage(FunctionStorageInput input, FunctionStorageHost host,
     ShaderConstants constants, inout ShaderStreams streams) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.reserve_arrays) requires nonzero(host.local_type)
+    requires nonzero(host.ir.inspect) requires nonzero(host.local_type)
     requires nonzero(host.next_local) {
-    address locals = input.locals.data;
+    handle heap = GetProcessHeap();
+    address locals = input.slots == 0u64 ? address() :
+        HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS | HEAP_ZERO_MEMORY, input.slots * 4u64);
     FunctionArrayMarks marks = FunctionArrayMarks(locals, 0u64);
     // Each complete declaration marks its final local slot. Duplicate uses share that slot.
     private_spans(input.code, host.ir, address_of(marks), c_function(mark_function_array));
-    address arrays = host.reserve_arrays(host.context, marks.count);
-    address body = shader_stream_tail(streams.body, 4u64 * (input.rays + input.locals.count));
+    address arrays = marks.count == 0u64 ? address() :
+        HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS, marks.count * size_of<PrivateArray>());
+    address body = shader_stream_tail(streams.body, 4u64 * (input.rays + input.slots));
     address output = shader_stream_tail(streams.definitions, 12u64 * marks.count);
     ResourceCursor out = ResourceCursor(output, address(), 0u64, 0u64, input.next);
     u64 words = 0u64;
@@ -563,7 +566,7 @@ extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, Fun
     // Array declarations precede scalar variables, both in original local order.
     usize count = 0u64;
     usize slot = 0u64;
-    while (slot < input.locals.count) {
+    while (slot < input.slots) {
         if (unsafe_position<u32>(word_at(locals, slot)) != 0) {
             usize end = slot + 1u64;
             Node shape = host.local_type(host.context, end);
@@ -612,7 +615,8 @@ extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, Fun
 
     streams.definitions.used += out.words;
     streams.body.used += words;
-    return FunctionStorageWords(count, out.next, input.next);
+    streams.locals = ShaderLocals(locals, arrays, count);
+    return FunctionStorageIds(out.next, input.next);
 }
 
 u64 flag_decoration(address decorations, u64 at, FlagDecoration decoration, u32 id) on cpu {
@@ -1499,6 +1503,7 @@ extern "C" address HeapReAlloc(handle heap, u32 flags, address data, usize bytes
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 
 const u32 EMIT_HEAP_EXCEPTIONS = 4;
+const u32 HEAP_ZERO_MEMORY = 8;
 
 struct EmitStorage { address data; usize capacity; };
 
@@ -1534,6 +1539,9 @@ extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu {
     clear_shader_stream(streams.definitions);
     clear_shader_stream(streams.decorations);
     clear_shader_stream(streams.body);
+    release_emit_memory(streams.locals.arrays);
+    release_emit_memory(streams.locals.slots);
+    streams.locals = ShaderLocals(address(), address(), 0u64);
 }
 
 extern "C" address shader_body_tail(address streams,usize count) on cpu {
@@ -1929,23 +1937,23 @@ void block_append(View instruction, BlockValues values, BlockPaging paging, u32 
 
 struct PrivateField { u32 variable; u32 pointer_type; BuiltinScalar unit; u32 offset; };
 
-PrivateField private_array_field(BlockLocals locals, usize base, Host ir) on cpu requires nonzero(ir.inspect) {
+PrivateField private_array_field(ShaderLocals locals, address pointers, usize base, Host ir) on cpu requires nonzero(ir.inspect) {
     usize low = 0u64;
-    usize high = locals.arrays.count;
+    usize high = locals.array_count;
     while (low < high) {
         usize mid = low + (high - low) / 2u64;
-        PrivateArray array = unsafe_position<PrivateArray>(private_array_at(locals.arrays.data, mid));
+        PrivateArray array = unsafe_position<PrivateArray>(private_array_at(locals.arrays, mid));
         if (array.end <= base) { low = mid + 1u64; }
         else { high = mid; }
     }
-    PrivateArray array = unsafe_position<PrivateArray>(private_array_at(locals.arrays.data, low));
+    PrivateArray array = unsafe_position<PrivateArray>(private_array_at(locals.arrays, low));
     usize start = array.end - array.components.count;
     View component = function_component(array.components, base - start, ir);
-    u32 pointer = scalar_id(locals.pointers, array.unit);
+    u32 pointer = scalar_id(pointers, array.unit);
     return PrivateField(array.variable, pointer, array.unit, u32(component.a));
 }
 
-void block_private_storage(View instruction, BlockValues values, BlockLocals locals, ScalarHost memory, Host ir) on cpu
+void block_private_storage(View instruction, BlockValues values, address pointers, ScalarHost memory, Host ir) on cpu
     requires nonzero(values.scalar) requires nonzero(ir.inspect)
     requires nonzero(memory.constant)
     requires nonzero(memory.ids) {
@@ -1957,6 +1965,7 @@ void block_private_storage(View instruction, BlockValues values, BlockLocals loc
     usize reg = write ? (indexed ? instruction.d : instruction.b) : instruction.a;
     BuiltinScalar scalar = values.scalar(context, reg);
     u32 value = block_register(values.registers, reg);
+    ShaderLocals locals = unsafe_position<ShaderStreams>(memory.streams).locals;
     if (!indexed) {
         u32 pointer = block_register(locals.slots, base);
         if (pointer != 0) {
@@ -1968,7 +1977,7 @@ void block_private_storage(View instruction, BlockValues values, BlockLocals loc
         }
     }
 
-    PrivateField field = private_array_field(locals, base, ir);
+    PrivateField field = private_array_field(locals, pointers, base, ir);
     u32 bytes = scalar_definition(field.unit).width / 8;
     u32 scalar_bytes = scalar_definition(scalar).width / 8;
     u32 count = (scalar_bytes + bytes - 1) / bytes;
@@ -2150,7 +2159,7 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
     } else if (kind == OP_UNIFORM) {
         block_uniform(value, emit.values);
     } else if (kind >= OP_LOAD_LOCAL && kind <= OP_STORE_LOCAL_INDEXED) {
-        block_private_storage(value, emit.values, emit.locals, memory, emit.ir);
+        block_private_storage(value, emit.values, emit.function_pointers, memory, emit.ir);
     } else if (kind == OP_LOAD || kind == OP_STORE) {
         bool write = kind == OP_STORE;
         PageInputs page = block_dataset_page(emit.paging, write ? value.a : value.b);
@@ -5929,13 +5938,13 @@ SegmentMerge segment_merge(SegmentLayout layout, u32 value_words, ScalarHost hos
         scalar_id(host.types, BuiltinScalar::Bool), zero, value_words, layout.counted);
 }
 
-void release_collective_words(address data) on cpu {
+void release_emit_memory(address data) on cpu {
     if (address_bits(data) != 0u64) { HeapFree(GetProcessHeap(), 0, data); }
 }
 
-owned<address,release_collective_words> allocate_collective_words(usize words) on cpu {
+owned<address,release_emit_memory> allocate_collective_words(usize words) on cpu {
     address data = words == 0u64 ? address() : HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS, words * 4u64);
-    return own(data,release_collective_words);
+    return own(data,release_emit_memory);
 }
 
 void clear_workspace(address workspace, u64 words) on cpu {
@@ -6051,7 +6060,7 @@ extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayo
 
 struct NumericWorkspace {
     array<u32,2> identity;
-    owned<address,release_collective_words> storage;
+    owned<address,release_emit_memory> storage;
     address fields; address values; address levels;
 };
 

@@ -180,10 +180,19 @@ struct ShaderWordStream {
 
 #[repr(C)]
 #[derive(Default)]
+struct ShaderLocals {
+    slots: *mut u32,
+    arrays: *mut std::ffi::c_void,
+    array_count: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct ShaderStreams {
     definitions: ShaderWordStream,
     decorations: ShaderWordStream,
     body: ShaderWordStream,
+    locals: ShaderLocals,
 }
 
 impl Drop for ShaderStreams {
@@ -526,13 +535,6 @@ struct BlockSubgroup {
 }
 
 #[repr(C)]
-struct BlockLocals {
-    slots: *const u32,
-    arrays: Span,
-    pointers: *const u32,
-}
-
-#[repr(C)]
 struct TextureSampling {
     bindings: *const std::ffi::c_void,
     declaration: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TextureDeclaration,
@@ -561,7 +563,7 @@ struct BlockHost {
     ir: dataflow::Host,
     values: BlockValues,
     paging: BlockPaging,
-    locals: BlockLocals,
+    function_pointers: *const u32,
     tile: tile::TileStorage,
     subgroup: BlockSubgroup,
     textures: TextureSampling,
@@ -588,11 +590,7 @@ fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
             descriptors: emitter.buffers.as_ptr(),
             current_label: block_current_label,
         },
-        locals: BlockLocals {
-            slots: emitter.locals.as_ptr(),
-            arrays: Span::slice(&emitter.private_arrays),
-            pointers: emitter.pointers.0.as_ptr(),
-        },
+        function_pointers: emitter.pointers.0.as_ptr(),
         tile: emitter.tile_storage(),
         subgroup: BlockSubgroup { lane, size, id, ballot_type: emitter.ballot_type },
         reject: block_reject,
@@ -766,7 +764,7 @@ unsafe extern "C" {
     fn shader_resources(input: ShaderResourceInput, host: ShaderResourceHost, resources: ResourceStreams, streams: *mut ShaderStreams) -> ShaderResourceIds;
     #[link_name = "bootstrap.spirv_envelope::function_storage"]
     fn function_storage(input: FunctionStorageInput, host: FunctionStorageHost,
-        constants: ShaderConstants, streams: *mut ShaderStreams) -> FunctionStorageWords;
+        constants: ShaderConstants, streams: *mut ShaderStreams) -> FunctionStorageIds;
     #[link_name = "bootstrap.spirv_envelope::prepare_page"]
     fn prepare_page(input: PageInputs, result_pointer: u32, host: ScalarHost) -> PageAddress;
     #[link_name = "bootstrap.spirv_envelope::physical_scalar_read"]
@@ -810,14 +808,6 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
-struct PrivateArray {
-    end: usize,
-    components: Span,
-    variable: u32,
-    unit: ScalarCode,
-}
-
-#[repr(C)]
 struct FunctionLocal {
     end: usize,
     ty: Node,
@@ -826,7 +816,7 @@ struct FunctionLocal {
 #[repr(C)]
 struct FunctionStorageInput {
     code: Span,
-    locals: Span,
+    slots: usize,
     pointers: *const u32,
     rays: usize,
     next: u32,
@@ -837,8 +827,7 @@ struct FunctionStorageInput {
 }
 
 #[repr(C)]
-struct FunctionStorageWords {
-    arrays: usize,
+struct FunctionStorageIds {
     next: u32,
     ray_base: u32,
 }
@@ -849,32 +838,22 @@ type FunctionStorageContext = *mut std::ffi::c_void;
 struct FunctionStorageHost {
     context: FunctionStorageContext,
     ir: dataflow::Host,
-    reserve_arrays: unsafe extern "C" fn(FunctionStorageContext, usize) -> *mut PrivateArray,
     local_type: unsafe extern "C" fn(FunctionStorageContext, usize) -> Node,
     next_local: unsafe extern "C" fn(FunctionStorageContext) -> FunctionLocal,
 }
 
-struct FunctionStorage<'a, 'emit> {
+struct FunctionStorage<'a> {
     declarations: &'a BTreeMap<usize, Ty>,
     locals: std::collections::btree_map::Iter<'a, usize, Ty>,
-    arrays: &'emit mut Vec<PrivateArray>,
-}
-
-unsafe extern "C" fn reserve_function_arrays(
-    context: FunctionStorageContext, count: usize,
-) -> *mut PrivateArray {
-    let source = unsafe { &mut *context.cast::<FunctionStorage<'_, '_>>() };
-    source.arrays.reserve(count);
-    source.arrays.as_mut_ptr()
 }
 
 unsafe extern "C" fn function_local_type(context: FunctionStorageContext, end: usize) -> Node {
-    let source = unsafe { &*context.cast::<FunctionStorage<'_, '_>>() };
+    let source = unsafe { &*context.cast::<FunctionStorage<'_>>() };
     Node::ty(&source.declarations[&end])
 }
 
 unsafe extern "C" fn next_function_local(context: FunctionStorageContext) -> FunctionLocal {
-    let source = unsafe { &mut *context.cast::<FunctionStorage<'_, '_>>() };
+    let source = unsafe { &mut *context.cast::<FunctionStorage<'_>>() };
     source.locals.next().map_or(FunctionLocal { end: 0, ty: Node::EMPTY },
         |(&end, ty)| FunctionLocal { end, ty: Node::ty(ty) })
 }
@@ -903,8 +882,6 @@ struct Emitter<'a> {
     u64_type: u32,
     index: u32,
     regs: Vec<u32>,
-    locals: Vec<u32>,
-    private_arrays: Vec<PrivateArray>,
     stage: &'a Stage,
     registers: &'a [Scalar],
     program: &'a Program,
@@ -964,21 +941,19 @@ impl<'ir> Emitter<'ir> {
         declarations: &'ir BTreeMap<usize, Ty>,
     ) {
         let slots = declarations.last_key_value().map_or(0, |(end, _)| *end);
-        self.locals.resize(slots, 0);
         let result = {
             let mut storage = FunctionStorage {
-                declarations, locals: declarations.iter(), arrays: &mut self.private_arrays,
+                declarations, locals: declarations.iter(),
             };
             let host = FunctionStorageHost {
                 context: std::ptr::from_mut(&mut storage).cast(),
                 ir: dataflow::HOST,
-                reserve_arrays: reserve_function_arrays,
                 local_type: function_local_type,
                 next_local: next_function_local,
             };
             let input = FunctionStorageInput {
                 code: Span::slice(code),
-                locals: Span::mutable(&mut self.locals),
+                slots,
                 pointers: self.pointers.0.as_ptr(),
                 rays: self.ray_queries.len(), next: self.next, ray_pointer,
                 word_type: self.types[&Scalar::U32],
@@ -989,9 +964,6 @@ impl<'ir> Emitter<'ir> {
                 function_storage(input, host, ShaderConstants::new(&mut self.constants), self.streams)
             }
         };
-        unsafe {
-            self.private_arrays.set_len(result.arrays);
-        }
         self.next = result.next;
         self.ray_base = result.ray_base;
     }
@@ -1599,8 +1571,6 @@ fn emit_shader(
         u64_type: 0,
         index: 0,
         regs: Vec::new(),
-        locals: Vec::new(),
-        private_arrays: Vec::new(),
         stage,
         registers,
         program,
