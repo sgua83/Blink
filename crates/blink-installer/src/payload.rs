@@ -100,3 +100,65 @@ impl Package {
             .ok_or_else(|| super::error(format!("安装包缺少{name}")).into())
     }
 }
+
+#[repr(C)]
+struct RecordIdentity { error: u32, has_commit: u32 }
+
+#[repr(C)]
+pub(super) struct RecordFiles { names: Bytes, count: u64, error: u32 }
+
+unsafe extern "C" {
+    #[link_name = "installer_payload::read_release_identity"]
+    fn read_release_identity(record: Bytes) -> RecordIdentity;
+    #[link_name = "installer_payload::read_release_files"]
+    fn read_release_files(record: Bytes) -> RecordFiles;
+    #[link_name = "installer_payload::next_release_file"]
+    fn next_release_file(names: Bytes, offset: &mut u64) -> Bytes;
+}
+
+fn record_status(error: u32) -> io::Result<()> {
+    if error == 0 { return Ok(()); }
+    Err(io::Error::other(match error {
+        1 => "安装记录不是UTF-8",
+        2 => "安装记录缺少文件清单",
+        3 => "安装记录files无值",
+        4 => "安装记录files不是数组",
+        5 => "安装文件清单不是字符串",
+        6 => "安装文件名未结束",
+        7 => "安装文件名转义无效",
+        8 => "安装文件名Unicode无效",
+        9 => "安装文件必须位于Blink目录内",
+        10 => "安装文件数组未结束",
+        11 => "安装记录内存分配失败",
+        12 => "安装记录缺少Git身份",
+        _ => "安装记录Git身份无值",
+    }))
+}
+
+pub(super) fn published(record: &[u8]) -> io::Result<bool> {
+    let result = unsafe { read_release_identity(Bytes::borrow(record)) };
+    record_status(result.error)?;
+    Ok(result.has_commit != 0)
+}
+
+pub(super) fn installed_files(record: &[u8]) -> io::Result<RecordFiles> {
+    let result = unsafe { read_release_files(Bytes::borrow(record)) };
+    record_status(result.error)?;
+    Ok(result)
+}
+
+impl RecordFiles {
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        let mut offset = 0;
+        (0..self.count).map(move |_| {
+            let name = unsafe { next_release_file(self.names, &mut offset) };
+            // Blink validates every name before returning the owned allocation.
+            let bytes = unsafe { slice::from_raw_parts(name.data, name.length as usize) };
+            unsafe { std::str::from_utf8_unchecked(bytes) }
+        })
+    }
+}
+
+impl Drop for RecordFiles {
+    fn drop(&mut self) { unsafe { release_payload(self.names) }; }
+}

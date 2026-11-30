@@ -1,4 +1,5 @@
 module installer_payload;
+import blink.unicode_scalar;
 import blink.windows.error;
 import blink.windows.file;
 import blink.windows.path_core;
@@ -75,8 +76,8 @@ bool valid_utf8(PayloadBytes name) on cpu {
     return true;
 }
 
-bool valid_name(PayloadBytes name) on cpu {
-    if (name.length==0u64 || !valid_utf8(name)) { return false; }
+bool relative_name(PayloadBytes name) on cpu {
+    if (name.length==0u64) { return false; }
     u32 first=filename_byte(name,0u64);
     if (path_separator(first)) { return false; }
     if (name.length>=2u64 && filename_byte(name,1u64)==58 && (first|32)>=97 && (first|32)<=122) { return false; }
@@ -91,6 +92,8 @@ bool valid_name(PayloadBytes name) on cpu {
     }
     return true;
 }
+
+bool valid_name(PayloadBytes name) on cpu { return valid_utf8(name) && relative_name(name); }
 
 PayloadBuffer failed(PayloadError error,u32 os_error) on cpu {
     return PayloadBuffer(PayloadBytes(address(),0u64),error,os_error);
@@ -286,4 +289,190 @@ extern "C" PayloadBuffer pack_files(PayloadBytes stub,address files,u32 count) o
     PayloadBuffer result=compress_payload(stub,bytes);
     release_payload(bytes);
     return result;
+}
+
+struct RecordField { u64 offset; bool name; bool value; };
+struct RecordScalar { u32 value; RecordError error; };
+
+RecordField record_field<const LENGTH:u32>(PayloadBytes record,array<u8,LENGTH> key) on cpu {
+    u64 start=0u64;
+    while (u64(LENGTH)<=record.length-start) {
+        u32 index=0;
+        while (index<LENGTH && filename_byte(record,start+u64(index))==u32(key[index])) { index+=1; }
+        if (index==LENGTH) {
+            u64 cursor=start+u64(LENGTH);
+            while (cursor<record.length && filename_byte(record,cursor)!=58) { cursor+=1u64; }
+            if (cursor==record.length) { return RecordField(cursor,true,false); }
+            return RecordField(cursor+1u64,true,true);
+        }
+        start+=1u64;
+    }
+    return RecordField(record.length,false,false);
+}
+
+bool is_space(u32 value) on cpu {
+    return value==32 || (value>=9 && value<=13) || value==0x85 || value==0xa0 || value==0x1680 ||
+        (value>=0x2000 && value<=0x200a) || value==0x2028 || value==0x2029 || value==0x202f ||
+        value==0x205f || value==0x3000;
+}
+
+u64 skip_record_space(PayloadBytes record,u64 start) on cpu {
+    u64 cursor=start;
+    while (cursor<record.length) {
+        u32 lead=filename_byte(record,cursor);
+        u64 length=1u64;
+        u32 value=lead;
+        if (lead>=128) {
+            length=lead<224 ? 2u64 : (lead<240 ? 3u64 : 4u64);
+            value=lead&(length==2u64 ? 31 : (length==3u64 ? 15 : 7));
+            u64 index=1u64;
+            while (index<length) {
+                value=(value<<6)|(filename_byte(record,cursor+index)&63);
+                index+=1u64;
+            }
+        }
+        if (!is_space(value)) { break; }
+        cursor+=length;
+    }
+    return cursor;
+}
+
+extern "C" RecordIdentity read_release_identity(PayloadBytes record) on cpu {
+    if (!valid_utf8(record)) { return RecordIdentity(RecordError::Text,0); }
+    array<u8,12> key=array<u8,12>(u8(34),u8(103),u8(105),u8(116),u8(95),u8(99),u8(111),u8(109),u8(109),u8(105),u8(116),u8(34));
+    RecordField field=record_field(record,key);
+    if (!field.name) { return RecordIdentity(RecordError::MissingCommit,0); }
+    if (!field.value) { return RecordIdentity(RecordError::CommitField,0); }
+    u64 value=skip_record_space(record,field.offset);
+    return RecordIdentity(RecordError::None,u32(value<record.length && filename_byte(record,value)==34));
+}
+
+bool append_record_bytes(inout RawPayload output,address bytes,u64 length) on cpu {
+    if (length==0u64) { return true; }
+    if (length>max_length-output.size || !reserve_raw(output,output.size+length)) { return false; }
+    RtlMoveMemory(payload_at(output.data,output.size),bytes,length);
+    output.size+=length;
+    return true;
+}
+
+RecordScalar unicode_unit(PayloadBytes record,inout u64 offset) on cpu {
+    if (record.length-offset<4u64) { return RecordScalar(0,RecordError::Unicode); }
+    u32 value=0;
+    u32 index=0;
+    if (filename_byte(record,offset)==43) { index=1; }
+    while (index<4) {
+        u32 byte=filename_byte(record,offset+u64(index));
+        u32 digit=0;
+        if (byte>=48 && byte<=57) { digit=byte-48; }
+        else {
+            u32 lower=byte|32;
+            if (lower<97 || lower>102) { return RecordScalar(0,RecordError::Unicode); }
+            digit=lower-87;
+        }
+        value=(value<<4)|digit;
+        index+=1;
+    }
+    offset+=4u64;
+    return RecordScalar(value,RecordError::None);
+}
+
+RecordScalar escaped_unicode(PayloadBytes record,inout u64 offset) on cpu {
+    RecordScalar first=unicode_unit(record,offset);
+    if (first.error!=RecordError::None) { return first; }
+    if (first.value<0xd800 || first.value>0xdfff) { return first; }
+    if (first.value>0xdbff || record.length-offset<2u64 || filename_byte(record,offset)!=92 ||
+        filename_byte(record,offset+1u64)!=117) { return RecordScalar(0,RecordError::Unicode); }
+    offset+=2u64;
+    RecordScalar second=unicode_unit(record,offset);
+    if (second.error!=RecordError::None || second.value<0xdc00 || second.value>0xdfff) {
+        return RecordScalar(0,RecordError::Unicode);
+    }
+    u32 value=65536+((first.value-0xd800)<<10)+(second.value-0xdc00);
+    return RecordScalar(value,RecordError::None);
+}
+
+RecordScalar record_escape(PayloadBytes record,inout u64 offset) on cpu {
+    if (offset==record.length) { return RecordScalar(0,RecordError::Escape); }
+    u32 byte=filename_byte(record,offset);
+    offset+=1u64;
+    if (byte==117) { return escaped_unicode(record,offset); }
+    if (byte==34 || byte==92 || byte==47) { return RecordScalar(byte,RecordError::None); }
+    if (byte==98) { return RecordScalar(8,RecordError::None); }
+    if (byte==102) { return RecordScalar(12,RecordError::None); }
+    if (byte==110) { return RecordScalar(10,RecordError::None); }
+    if (byte==114) { return RecordScalar(13,RecordError::None); }
+    if (byte==116) { return RecordScalar(9,RecordError::None); }
+    return RecordScalar(0,RecordError::Escape);
+}
+
+RecordError read_record_name(PayloadBytes record,inout u64 cursor,inout RawPayload output) on cpu {
+    while (cursor<record.length) {
+        u64 start=cursor;
+        while (cursor<record.length) {
+            u32 byte=filename_byte(record,cursor);
+            if (byte==34 || byte==92) { break; }
+            cursor+=1u64;
+        }
+        if (cursor==record.length) { return RecordError::Unterminated; }
+        if (!append_record_bytes(output,payload_at(record.data,start),cursor-start)) { return RecordError::Allocation; }
+        u32 marker=filename_byte(record,cursor);
+        cursor+=1u64;
+        if (marker==34) { return RecordError::None; }
+        RecordScalar escaped=record_escape(record,cursor);
+        if (escaped.error!=RecordError::None) { return escaped.error; }
+        Utf8Units encoded=utf8_units(escaped.value);
+        if (!append_record_bytes(output,address_of(encoded.bits),u64(encoded.length))) { return RecordError::Allocation; }
+    }
+    return RecordError::Unterminated;
+}
+
+RecordFiles failed_record(RecordError error) on cpu { return RecordFiles(PayloadBytes(address(),0u64),0u64,error); }
+
+extern "C" RecordFiles read_release_files(PayloadBytes record) on cpu {
+    if (!valid_utf8(record)) { return failed_record(RecordError::Text); }
+    array<u8,7> key=array<u8,7>(u8(34),u8(102),u8(105),u8(108),u8(101),u8(115),u8(34));
+    RecordField field=record_field(record,key);
+    if (!field.name) { return failed_record(RecordError::MissingFiles); }
+    if (!field.value) { return failed_record(RecordError::FileField); }
+    u64 cursor=skip_record_space(record,field.offset);
+    if (cursor==record.length || filename_byte(record,cursor)!=91) { return failed_record(RecordError::NotArray); }
+    cursor+=1u64;
+    RawPayload output=RawPayload(address(),0u64,0u64);
+    u64 count=0u64;
+    RecordError error=RecordError::None;
+    while (true) {
+        cursor=skip_record_space(record,cursor);
+        if (cursor==record.length) { error=RecordError::NotString; break; }
+        u32 next=filename_byte(record,cursor);
+        if (next==93) { break; }
+        if (next!=34) { error=RecordError::NotString; break; }
+        cursor+=1u64;
+        u64 length_at=output.size;
+        if (output.size>max_length-8u64 || !reserve_raw(output,output.size+8u64)) { error=RecordError::Allocation; break; }
+        output.size+=8u64;
+        u64 name_at=output.size;
+        error=read_record_name(record,cursor,output);
+        if (error!=RecordError::None) { break; }
+        u64 length=output.size-name_at;
+        if (!relative_name(PayloadBytes(payload_at(output.data,name_at),length))) { error=RecordError::Path; break; }
+        store_size(output.data,length_at,length);
+        count+=1u64;
+        cursor=skip_record_space(record,cursor);
+        if (cursor==record.length) { error=RecordError::Unclosed; break; }
+        next=filename_byte(record,cursor);
+        if (next==93) { break; }
+        if (next!=44) { error=RecordError::Unclosed; break; }
+        cursor+=1u64;
+    }
+    PayloadBytes names=PayloadBytes(output.data,output.size);
+    if (error!=RecordError::None) { release_payload(names); return failed_record(error); }
+    return RecordFiles(names,count,RecordError::None);
+}
+
+extern "C" PayloadBytes next_release_file(PayloadBytes names,inout u64 offset) on cpu {
+    u64 length=load_size(names.data,offset);
+    offset+=8u64;
+    address result=payload_at(names.data,offset);
+    offset+=length;
+    return PayloadBytes(result,length);
 }

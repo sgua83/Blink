@@ -16,3 +16,16 @@ extern "C" PayloadEntry next_payload_entry(PayloadBytes content,inout PayloadCur
 extern "C" PayloadBuffer pack_files(PayloadBytes stub,address files,u32 count) on cpu;
 extern "C" void release_payload(PayloadBytes bytes) on cpu;
 extern "C" PayloadBuffer read_installer_file(address name,u64 units) on cpu;
+
+enum RecordError:u32 {
+    None=0; Text=1; MissingFiles=2; FileField=3; NotArray=4; NotString=5;
+    Unterminated=6; Escape=7; Unicode=8; Path=9; Unclosed=10; Allocation=11;
+    MissingCommit=12; CommitField=13;
+};
+struct RecordIdentity { RecordError error; u32 has_commit; };
+struct RecordFiles { PayloadBytes names; u64 count; RecordError error; };
+
+extern "C" RecordIdentity read_release_identity(PayloadBytes record) on cpu;
+// The complete list is validated before its single allocation is transferred.
+extern "C" RecordFiles read_release_files(PayloadBytes record) on cpu;
+extern "C" PayloadBytes next_release_file(PayloadBytes names,inout u64 offset) on cpu;

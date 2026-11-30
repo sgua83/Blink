@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 mod payload;
 mod windows;
-use std::{env, fs::{self, OpenOptions}, io, path::{Path, PathBuf, Component}, process::{Command, ExitCode}};
+use std::{env, fs::{self, OpenOptions}, io, path::{Path, PathBuf}, process::{Command, ExitCode}};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 
@@ -14,63 +14,15 @@ fn pack(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn relative_path(name: &str) -> io::Result<&Path> {
-    let path = Path::new(name);
-    if name.is_empty() || !path.components().all(|part| matches!(part, Component::Normal(_))) {
-        return Err(error(format!("安装文件必须位于Blink目录内：{name}")));
-    }
-    Ok(path)
-}
-// Read the string array owned by the release record, without a second file inventory.
-fn installed_files(record: &str) -> Result<Vec<String>> {
-    let (_, value) = record.split_once("\"files\"").ok_or_else(|| error("安装记录缺少文件清单"))?;
-    let (_, value) = value.split_once(':').ok_or_else(|| error("安装记录files无值"))?;
-    let mut chars = value.trim_start().chars().peekable();
-    if chars.next() != Some('[') { return Err(error("安装记录files不是数组").into()); }
-    let mut result = Vec::new();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) { chars.next(); }
-        if chars.peek() == Some(&']') { break; }
-        if chars.next() != Some('"') { return Err(error("安装文件清单不是字符串").into()); }
-        let mut text = String::new();
-        loop {
-            match chars.next().ok_or_else(|| error("安装文件名未结束"))? {
-                '"' => break,
-                '\\' => match chars.next().ok_or_else(|| error("安装文件名转义未结束"))? {
-                    '"' => text.push('"'), '\\' => text.push('\\'), '/' => text.push('/'),
-                    'b' => text.push('\u{8}'), 'f' => text.push('\u{c}'), 'n' => text.push('\n'), 'r' => text.push('\r'), 't' => text.push('\t'),
-                    'u' => {
-                        let digits = chars.by_ref().take(4).collect::<String>();
-                        let first = u16::from_str_radix(&digits, 16)?;
-                        if (0xd800..=0xdbff).contains(&first) {
-                            if chars.next() != Some('\\') || chars.next() != Some('u') { return Err(error("安装文件名Unicode不完整").into()); }
-                            let digits = chars.by_ref().take(4).collect::<String>();
-                            let second = u16::from_str_radix(&digits, 16)?;
-                            for value in char::decode_utf16([first, second]) { text.push(value?); }
-                        } else { text.push(char::from_u32(first as u32).ok_or_else(|| error("安装文件名Unicode无效"))?); }
-                    }
-                    _ => return Err(error("安装文件名转义无效").into()),
-                },
-                c => text.push(c),
-            }
-        }
-        relative_path(&text)?; result.push(text);
-        while chars.peek().is_some_and(|c| c.is_whitespace()) { chars.next(); }
-        match chars.peek() { Some(',') => { chars.next(); }, Some(']') => break, _ => return Err(error("安装文件数组未结束").into()) }
-    }
-    Ok(result)
-}
 fn install(package: &payload::Package) -> Result<String> {
     let version = std::str::from_utf8(package.file("VERSION")?)?.trim();
     if version != VERSION.trim() { return Err(error("安装内容与安装程序版本不符").into()); }
     let root = PathBuf::from(env::var_os("ProgramFiles").ok_or_else(|| error("缺少ProgramFiles安装根"))?).join("Blink");
     let record = package.file("release.json")?;
-    let record_text = std::str::from_utf8(record)?;
-    let (_, commit) = record_text.split_once("\"git_commit\"").ok_or_else(|| error("安装记录缺少Git身份"))?;
-    let (_, commit) = commit.split_once(':').ok_or_else(|| error("安装记录Git身份无值"))?;
+    let published = payload::published(record)?;
     let record_path = root.join("release.json");
     let version_path = root.join("VERSION");
-    if commit.trim_start().starts_with('"') && version_path.try_exists()? && record_path.try_exists()?
+    if published && version_path.try_exists()? && record_path.try_exists()?
         && fs::read_to_string(&version_path)?.trim() == version && fs::read(&record_path)? == record {
         windows::configure_path(&root.join("bin"))?;
         println!("ALREADY_INSTALLED {version} {}", root.display());
@@ -83,9 +35,10 @@ fn install(package: &payload::Package) -> Result<String> {
     let result = (|| -> Result<()> {
         let current = if record_path.try_exists()? { Some(fs::read(&record_path)?) } else { None };
         if let Some(current) = current {
-            for name in installed_files(std::str::from_utf8(&current)?)? {
+            let installed = payload::installed_files(&current)?;
+            for name in installed.names() {
                 if name == "VERSION" || package.entries().any(|entry| entry.name == name) { continue; }
-                let file = root.join(relative_path(&name)?);
+                let file = root.join(name);
                 if file.is_file() { changed = true; fs::remove_file(file)?; }
             }
         }
