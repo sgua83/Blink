@@ -424,3 +424,65 @@ fn complete_nonzero(output: &mut Proof) {
     }
 }
 
+#[repr(u32)]
+pub(super) enum AddressPriority { Bound, Original }
+#[repr(u32)]
+#[allow(dead_code)] // Created by the B selector.
+enum AddressSource { Bound, Original }
+
+#[repr(C)]
+struct AddressHost {
+    original: unsafe extern "C" fn(Slot, usize) -> *const address::Identity,
+    bound: unsafe extern "C" fn(Slot, &ValueIdentity) -> *const address::Identity,
+    write: unsafe extern "C" fn(Slot, usize, &address::Identity, AddressSource),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.proof_origins::select_proof_addresses"]
+    fn select_proof_addresses(rows: &super::OriginRows, addresses: usize, priority: AddressPriority,
+        context: Slot, host: AddressHost);
+}
+
+pub(super) fn addresses<P, F>(proof: &Proof, bindings: &P, priority: AddressPriority, transform: F)
+    -> Vec<Option<address::Identity>>
+where
+    P: CallBindings,
+    F: FnMut(&address::Identity) -> address::Identity,
+{
+    struct Addresses<'a, P, F> {
+        proof: &'a Proof,
+        bindings: &'a P,
+        transform: F,
+        output: Vec<Option<address::Identity>>,
+    }
+    unsafe extern "C" fn original<P, F>(context: Slot, component: usize) -> *const address::Identity {
+        let source = unsafe { &*context.cast::<Addresses<'_, P, F>>() };
+        source.proof.addresses[component].as_ref().map_or(ptr::null(), ptr::from_ref)
+    }
+    unsafe extern "C" fn bound<P: CallBindings, F>(context: Slot, origin: &ValueIdentity) -> *const address::Identity {
+        let source = unsafe { &*context.cast::<Addresses<'_, P, F>>() };
+        source.bindings.input(*origin).and_then(CallInput::proof)
+            .and_then(|proof| proof.addresses.first()).and_then(Option::as_ref)
+            .map_or(ptr::null(), ptr::from_ref)
+    }
+    unsafe extern "C" fn write<P, F>(context: Slot, component: usize, address: &address::Identity, source: AddressSource)
+    where
+        F: FnMut(&address::Identity) -> address::Identity,
+    {
+        let target = unsafe { &mut *context.cast::<Addresses<'_, P, F>>() };
+        let identity = match source {
+            AddressSource::Bound => address.clone(),
+            AddressSource::Original => (target.transform)(address),
+        };
+        target.output.resize_with(target.output.len().max(component + 1), || None);
+        target.output[component] = Some(identity);
+    }
+
+    let width = proof.addresses.len();
+    let mut context = Addresses { proof, bindings, transform, output: vec![None; width] };
+    unsafe {
+        select_proof_addresses(&proof.origins, width, priority, ptr::from_mut(&mut context).cast(),
+            AddressHost { original: original::<P, F>, bound: bound::<P, F>, write: write::<P, F> });
+    }
+    context.output
+}

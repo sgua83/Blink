@@ -798,10 +798,8 @@ impl Proof {
         let bindings = Substitution(&lookup);
         let mut proof = self.project_call(&bindings, None);
         proof.views = self.views.iter().map(|borrow| borrow.substitute_values(values)).collect();
-        proof.addresses = self.call_addresses(&bindings, |component, incoming| {
-            self.addresses.get(component).and_then(Option::as_ref)
-                .map(|address| address.substitute_values(values)).or_else(|| incoming.cloned())
-        });
+        proof.addresses = call_projection::addresses(self, &bindings, call_projection::AddressPriority::Original,
+            |address| address.substitute_values(values));
         proof
     }
     fn call_identity(
@@ -856,10 +854,8 @@ impl Proof {
     pub(super) fn at_call(&self, bindings: &BTreeMap<ValueIdentity, Proof>) -> Self {
         let mut proof = self.numeric_at_call(bindings);
         proof.views = self.views.iter().map(|borrow| borrow.at_call(bindings)).collect();
-        proof.addresses = self.call_addresses(bindings, |component, incoming| {
-            incoming.cloned().or_else(|| self.addresses.get(component).and_then(Option::as_ref)
-                .map(|address| address.at_call(bindings)))
-        });
+        proof.addresses = call_projection::addresses(self, bindings, call_projection::AddressPriority::Bound,
+            |address| address.at_call(bindings));
         proof
     }
 
@@ -872,25 +868,6 @@ impl Proof {
     ) -> Self {
         let selected = (!components.iter().copied().eq(0..width)).then_some(components);
         self.project_call(bindings, selected)
-    }
-
-    fn call_addresses(
-        &self,
-        bindings: &impl CallBindings,
-        mut address: impl FnMut(usize, Option<&address::Identity>) -> Option<address::Identity>,
-    ) -> Vec<Option<address::Identity>> {
-        let mut addresses = Vec::with_capacity(self.addresses.len());
-        for component in 0..self.addresses.len().max(self.origins.len()) {
-            let incoming = self.origins.get(component).into_iter().flatten()
-                .filter_map(|id| bindings.input(*id).and_then(CallInput::proof)
-                    .and_then(|proof| proof.addresses.first()).and_then(Option::as_ref)).last();
-            let value = address(component, incoming);
-            if component < self.addresses.len() || value.is_some() {
-                addresses.resize_with(component + 1, || None);
-                addresses[component] = value;
-            }
-        }
-        addresses
     }
 
     fn project_call(

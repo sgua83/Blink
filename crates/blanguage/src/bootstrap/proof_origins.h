@@ -12,3 +12,14 @@ address origin_row(address rows,usize index) on cpu;
 extern "C" void origin_rows_ensure_registers(address rows,address registers,usize width) on cpu;
 extern "C" void origin_rows_copy(address original,address output) on cpu;
 extern "C" void origin_rows_clear(address rows) on cpu;
+
+enum ProofAddressPriority:u32 { Bound=0; Original=1; };
+enum ProofAddressSource:u32 { Bound=0; Original=1; };
+struct ProofAddressHost {
+    cfn<address,address,usize> original;
+    cfn<address,address,address> bound;
+    cfn<void,address,usize,address,ProofAddressSource> write;
+};
+extern "C" void select_proof_addresses(address rows, usize addresses, ProofAddressPriority priority,
+    address context, ProofAddressHost host) on cpu
+    requires nonzero(host.original) requires nonzero(host.bound) requires nonzero(host.write);

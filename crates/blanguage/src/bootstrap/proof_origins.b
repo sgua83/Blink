@@ -108,3 +108,36 @@ extern "C" void origin_rows_clear(address rows) on cpu {
     origin_rows_resize(rows,0u64);
     fact_tree_clear(rows);
 }
+
+extern "C" void select_proof_addresses(address rows, usize addresses, ProofAddressPriority priority,
+        address context, ProofAddressHost host) on cpu
+    requires nonzero(host.original) requires nonzero(host.bound) requires nonzero(host.write) {
+    usize origins = unsafe_position<OrderedTree>(rows).count;
+    usize count = max(origins, addresses);
+    usize component = 0u64;
+    while (component < count) {
+        address chosen = address();
+        if (priority == ProofAddressPriority::Original && component < addresses) {
+            chosen = host.original(context, component);
+        }
+        if (chosen != address()) {
+            host.write(context, component, chosen, ProofAddressSource::Original);
+        } else {
+            if (component < origins) {
+                OrderedTree row = unsafe_position<OrderedTree>(origin_row(rows, component));
+                usize index = row.count;
+                while (index != 0u64 && chosen == address()) {
+                    index -= 1u64;
+                    chosen = host.bound(context, origin_at(row.records, index));
+                }
+            }
+            if (chosen != address()) {
+                host.write(context, component, chosen, ProofAddressSource::Bound);
+            } else if (priority == ProofAddressPriority::Bound && component < addresses) {
+                address source = host.original(context, component);
+                if (source != address()) { host.write(context, component, source, ProofAddressSource::Original); }
+            }
+        }
+        component += 1u64;
+    }
+}
