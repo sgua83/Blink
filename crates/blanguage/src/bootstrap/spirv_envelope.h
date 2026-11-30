@@ -47,9 +47,13 @@ extern "C" ScalarDeclarations shader_scalars(u32 next, u32 float64, u32 integer8
 
 struct ShaderConstant { BuiltinScalar scalar; u32 type_id; u32 next; u64 bits; };
 struct ConstantWords { u64 words; u32 id; u32 next; };
-struct ShaderConstants { address context; cfn<u32,address,BuiltinScalar,u64,u32> intern; };
+// Each shader owns its constant table from first use through final module assembly.
+struct ShaderConstantPool { address rows; usize slots; usize used; };
+struct ShaderConstants { address pool; };
+extern "C" void drop_shader_constants(inout ShaderConstantPool pool) on cpu;
+extern "C" bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu;
 extern "C" ConstantWords shader_constant(ShaderConstant input, ShaderConstants constants,
-    address definitions, cfn<address,address> reserve) on cpu requires nonzero(constants.intern) requires nonzero(reserve);
+    address definitions, cfn<address,address> reserve) on cpu requires nonzero(reserve);
 
 enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; };
 
@@ -113,7 +117,7 @@ struct ShaderResourceIds {
 // Borrow the original texture list and constant pool. Initialize every interface slot
 // and write declarations into the emitter's definition and decoration buffers.
 extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams) on cpu
-    requires nonzero(host.texture) requires nonzero(host.words.intern);
+    requires nonzero(host.texture);
 
 enum StorageClass:u32 {
     UniformConstant=0; Input=1; Workgroup=4; Function=7; PushConstant=9; StorageBuffer=12; PhysicalStorageBuffer=5349;
@@ -142,7 +146,7 @@ struct FunctionStorageHost {
 extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
     ShaderConstants constants) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.reserve) requires nonzero(host.local_type)
-    requires nonzero(host.next_local) requires nonzero(constants.intern);
+    requires nonzero(host.next_local);
 // Output has room for four definition words and eleven decoration words.
 
 enum FlagDecoration:u32 { NoContraction=42; NonUniform=5300; };
@@ -1103,7 +1107,7 @@ struct WorkgroupVariables {
 };
 // Initialize the result and append words when the tile arrays fit SPIR-V lengths.
 extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, address definitions,
-    address decorations, address output) on cpu requires nonzero(constants.intern);
+    address decorations, address output) on cpu;
 
 // The pass class is Main, Add, Root, Arguments, or the remaining identity-bearing pass.
 enum KernelPreparation:u32 { Original=0; ProjectIdentity=1; Identity=2; Combine=3; };

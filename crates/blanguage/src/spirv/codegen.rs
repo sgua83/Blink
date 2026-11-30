@@ -215,18 +215,34 @@ struct ShaderResourceHost {
     words: ShaderConstants,
 }
 
-type ConstantIds = BTreeMap<(u32, Bits), u32>;
+#[derive(Default)]
+#[repr(C)]
+struct ConstantIds {
+    rows: *mut std::ffi::c_void,
+    slots: usize,
+    used: usize,
+}
+
+impl Drop for ConstantIds {
+    fn drop(&mut self) {
+        unsafe { drop_shader_constants(self) };
+    }
+}
 
 #[repr(C)]
 struct ShaderConstants {
-    context: *mut std::ffi::c_void,
-    intern: unsafe extern "C" fn(*mut std::ffi::c_void, ScalarCode, Bits, u32) -> u32,
+    pool: *mut ConstantIds,
 }
 
 impl ShaderConstants {
-    fn new(pool: &mut ConstantIds) -> Self {
-        Self { context: std::ptr::from_mut(pool).cast(), intern: intern_shader_constant }
-    }
+    fn new(pool: &mut ConstantIds) -> Self { Self { pool } }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.spirv_envelope::drop_shader_constants"]
+    fn drop_shader_constants(pool: &mut ConstantIds);
+    #[link_name = "bootstrap.spirv_envelope::is_shader_constant"]
+    fn is_shader_constant(pool: &ConstantIds, id: u32) -> bool;
 }
 
 #[derive(Default)]
@@ -303,13 +319,6 @@ unsafe extern "C" fn texture_declaration(
         arrayed: u32::from(texture.count.is_some()),
         length: texture.count.unwrap_or(0),
     }
-}
-
-unsafe extern "C" fn intern_shader_constant(
-    constants: *mut std::ffi::c_void, scalar: ScalarCode, bits: Bits, next: u32,
-) -> u32 {
-    let pool = unsafe { &mut *constants.cast::<ConstantIds>() };
-    *pool.entry((scalar as u32, bits)).or_insert(next)
 }
 
 unsafe extern "C" fn reserve_constant_words(definitions: *mut std::ffi::c_void) -> *mut u32 {
@@ -1684,7 +1693,7 @@ fn emit_shader(
         next: 1,
         types: ScalarIds::default(),
         pointers: ScalarIds::default(),
-        constants: BTreeMap::new(),
+        constants: ConstantIds::default(),
         defs: Vec::new(),
         decorations: Vec::new(),
         body: Vec::new(),

@@ -41,7 +41,7 @@ unsafe extern "C" fn tile_phase_value(context: StructuredContext, register: Reg)
     TilePhaseValue {
         value,
         value_type: emitter.ty(register),
-        module_constant: u32::from(emitter.constants.values().any(|&constant| constant == value)),
+        module_constant: u32::from(unsafe { is_shader_constant(&emitter.constants, value) }),
     }
 }
 

@@ -334,18 +334,18 @@ u32 define_pointer(inout ResourceCursor out, StorageClass storage, u32 pointee) 
 
 struct ConstantEntry { ScalarDefinition type; u64 bits; u32 id; };
 
-ConstantEntry constant_entry(ShaderConstant input, ShaderConstants constants) on cpu requires nonzero(constants.intern) {
+ConstantEntry constant_entry(ShaderConstant input, ShaderConstants constants) on cpu {
     ScalarDefinition type = scalar_definition(input.scalar);
     u64 bits = input.bits;
     if (type.width == 8) { bits = bits & 255u64; }
     if (type.width == 16) { bits = bits & 65535u64; }
     if (type.width == 32) { bits = u64(u32(bits)); }
-    u32 id = constants.intern(constants.context, input.scalar, bits, input.next);
+    u32 id = intern_shader_constant(unsafe_position<ShaderConstantPool>(constants.pool), input.scalar, bits, input.next);
     return ConstantEntry(type, bits, id);
 }
 
 extern "C" ConstantWords shader_constant(ShaderConstant input, ShaderConstants constants,
-    address definitions, cfn<address,address> reserve) on cpu requires nonzero(constants.intern) requires nonzero(reserve) {
+    address definitions, cfn<address,address> reserve) on cpu requires nonzero(reserve) {
     ConstantEntry entry = constant_entry(input, constants);
     if (entry.id != input.next) { return ConstantWords(0u64, entry.id, input.next); }
     address output = reserve(definitions);
@@ -354,7 +354,7 @@ extern "C" ConstantWords shader_constant(ShaderConstant input, ShaderConstants c
 }
 
 u32 define_word(inout ResourceCursor out, ShaderConstants constants, u32 word_type, u32 bits) on cpu
-    requires nonzero(constants.intern) {
+    {
     ShaderConstant input = ShaderConstant(BuiltinScalar::U32, word_type, out.next, u64(bits));
     ConstantEntry entry = constant_entry(input, constants);
     if (entry.id == out.next) {
@@ -422,7 +422,7 @@ SampledType texture_type(inout ResourceCursor out, u32 float_type, u32 dimension
 }
 
 extern "C" ShaderResourceIds shader_resources(ShaderResourceInput input, ShaderResourceHost host, ResourceStreams streams) on cpu
-    requires nonzero(host.texture) requires nonzero(host.words.intern) {
+    requires nonzero(host.texture) {
     ResourceCursor out = ResourceCursor(streams.definitions, streams.decorations, 0u64, 0u64, input.next);
     u32 vec3 = define_type(out, TypeShape::Vector, input.float_type, 3);
     u32 vec2 = define_type(out, TypeShape::Vector, input.float_type, 2);
@@ -535,7 +535,7 @@ address private_array_at(address arrays, usize index) on cpu {
 extern "C" FunctionStorageWords function_storage(FunctionStorageInput input, FunctionStorageHost host,
     ShaderConstants constants) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.reserve) requires nonzero(host.local_type)
-    requires nonzero(host.next_local) requires nonzero(constants.intern) {
+    requires nonzero(host.next_local) {
     address locals = input.locals.data;
     FunctionArrayMarks marks = FunctionArrayMarks(locals, 0u64);
     // Each complete declaration marks its final local slot. Duplicate uses share that slot.
@@ -1501,6 +1501,76 @@ void reserve_emit_storage(inout EmitStorage storage, usize needed, usize stride)
 
 void release_emit_storage(EmitStorage storage) on cpu {
     if (storage.capacity != 0u64) { HeapFree(GetProcessHeap(), 0, storage.data); }
+}
+
+struct ConstantSlot { u64 bits; BuiltinScalar scalar; u32 id; };
+
+address constant_slot_at(address rows,usize slot) on cpu {
+    return unsafe_address(address_bits(rows) + slot * size_of<ConstantSlot>());
+}
+
+address constant_slot(address rows,usize slots,BuiltinScalar scalar,u64 bits) on cpu {
+    // The scalar type participates in the same key as the normalized value bits.
+    u64 hash = bits ^ (u64(u32(scalar)) << 56u64);
+    hash = (hash ^ (hash >> 33u64)) * 0xff51afd7ed558ccdu64;
+    hash ^= hash >> 33u64;
+    usize mask = slots - 1u64;
+    usize slot = usize(hash) & mask;
+    while (true) {
+        address at = constant_slot_at(rows, slot);
+        ConstantSlot value = unsafe_position<ConstantSlot>(at);
+        if (value.id == 0 || (value.scalar == scalar && value.bits == bits)) { return at; }
+        slot = (slot + 1u64) & mask;
+    }
+}
+
+void grow_shader_constants(inout ShaderConstantPool pool) on cpu {
+    usize slots = max(8u64, pool.slots * 2u64);
+    // Free slots have ID zero, which SPIR-V never allocates.
+    address rows = HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS | 8, slots * size_of<ConstantSlot>());
+    usize index = 0u64;
+    while (index < pool.slots) {
+        ConstantSlot value = unsafe_position<ConstantSlot>(constant_slot_at(pool.rows, index));
+        if (value.id != 0) {
+            address at = constant_slot(rows, slots, value.scalar, value.bits);
+            unsafe_position<ConstantSlot>(at) = value;
+        }
+        index += 1u64;
+    }
+    if (pool.slots != 0u64) { HeapFree(GetProcessHeap(), 0, pool.rows); }
+    pool.rows = rows;
+    pool.slots = slots;
+}
+
+u32 intern_shader_constant(inout ShaderConstantPool pool,BuiltinScalar scalar,u64 bits,u32 next) on cpu {
+    address at = address();
+    if (pool.slots != 0u64) {
+        at = constant_slot(pool.rows, pool.slots, scalar, bits);
+        u32 existing = unsafe_position<ConstantSlot>(at).id;
+        if (existing != 0) { return existing; }
+    }
+    if (pool.used == pool.slots / 2u64) {
+        grow_shader_constants(pool);
+        at = constant_slot(pool.rows, pool.slots, scalar, bits);
+    }
+    unsafe_position<ConstantSlot>(at) = ConstantSlot(bits, scalar, next);
+    pool.used += 1u64;
+    return next;
+}
+
+extern "C" void drop_shader_constants(inout ShaderConstantPool pool) on cpu {
+    if (pool.slots != 0u64) { HeapFree(GetProcessHeap(), 0, pool.rows); }
+    pool = ShaderConstantPool(address(), 0u64, 0u64);
+}
+
+extern "C" bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu {
+    if (id == 0) { return false; }
+    usize index = 0u64;
+    while (index < pool.slots) {
+        if (unsafe_position<ConstantSlot>(constant_slot_at(pool.rows, index)).id == id) { return true; }
+        index += 1u64;
+    }
+    return false;
 }
 
 struct ReturnEdges { EmitStorage storage; usize used; };
@@ -6533,7 +6603,7 @@ u32 define_scalar_input(inout ResourceCursor out, u32 type_id, u32 builtin) on c
 }
 
 SharedArray define_shared(inout ResourceCursor out, ShaderConstants constants, u32 word_type, u32 element, u32 words)
-    on cpu requires nonzero(constants.intern) {
+    on cpu {
     u32 length = define_word(out, constants, word_type, words);
     u32 array = define_type(out, TypeShape::Array, element, length);
     u32 array_pointer = define_pointer(out, StorageClass::Workgroup, array);
@@ -6545,7 +6615,7 @@ SharedArray define_shared(inout ResourceCursor out, ShaderConstants constants, u
 }
 
 extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, ShaderConstants constants, address definitions,
-    address decorations, address output) on cpu requires nonzero(constants.intern) {
+    address decorations, address output) on cpu {
     u64 tile_words = input.narrow_cells * u64(input.width);
     u64 narrow_words = tile_words + input.scratch_words;
     u64 wide_words = input.wide_cells * u64(input.width);
