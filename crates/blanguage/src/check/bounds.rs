@@ -37,6 +37,7 @@ use crate::ir::scalar_ranges::BitRange;
 mod floating;
 mod known_bits;
 mod integer;
+pub(super) use integer::Wide as IntegerWide;
 mod contract;
 mod codec;
 pub(super) use contract::Normalizer;
@@ -1078,12 +1079,12 @@ impl Proof {
             ..Self::default()
         }
     }
-    pub(super) fn unsigned_shifted(&self, low: i128, high: i128) -> Self {
+    pub(super) fn unsigned_shifted(&self, range: (IntegerWide, IntegerWide)) -> Self {
         let scalar = Scalar::U32;
         Self {
             ranges: vec![arithmetic_ranges("+", scalar,
                 &self.range_set(0).cast(scalar,scalar,self.nonzero.get(0)==Some(&true)),
-                &integer_result_range((low,high),0,scalar.bit_width()))],
+                &integer::project(range, 0, scalar.bit_width()))],
             ..Self::default()
         }
     }
@@ -1337,14 +1338,17 @@ impl Proof {
     pub(super) fn mark_domain(&mut self, component: usize, domain: IndexDomain) {
         fact_fields::bind_domain(self, component, &domain);
     }
-    fn unsigned_hull(&self, component: usize) -> (Bits, Bits) {
-        range_sets::restricted_hull(self.interval_source(component), (0, Bits::from(u32::MAX)), None)
+    pub(super) fn unsigned_bounds(&self, component: usize) -> (u32, u32) {
+        let (lower, upper) = range_sets::restricted_hull(
+            self.interval_source(component), (0, Bits::from(u32::MAX)), None,
+        );
+        (lower.max(Bits::from(self.nonzero.get(component) == Some(&true))) as u32, upper as u32)
     }
     pub(super) fn unsigned_maximum(&self, component: usize) -> u32 {
-        self.unsigned_hull(component).1 as u32
+        self.unsigned_bounds(component).1
     }
     pub(super) fn unsigned_minimum(&self, component: usize) -> u32 {
-        self.unsigned_hull(component).0.max(Bits::from(self.nonzero.get(component) == Some(&true))) as u32
+        self.unsigned_bounds(component).0
     }
     fn refine(&mut self, ty: &Ty, component: usize, fact: Fact) {
         fact_fields::refine(self, component, ty.components[component].0, &fact);
@@ -2787,9 +2791,6 @@ pub(super) fn unary(op: UnaryOp, value: &Value) -> Proof {
             operation.map_or_else(ScalarRanges::default,|operation|integer::unary(operation,scalar,range)))).collect();
     }
     proof
-}
-fn integer_result_range(range:(i128,i128),bias:Bits,width:u32)->ScalarRanges {
-    integer::project(range,bias,width)
 }
 pub(super) fn indices_below(domains:&Domains,strict:bool)->Domains {index_domains::below(domains,strict)}
 impl Builder<'_> {

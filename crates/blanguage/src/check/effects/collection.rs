@@ -563,7 +563,7 @@ impl Scope<'_, '_> {
             unsafe { builder.world.call(builder.numeric_loop_paths(after,Some(NumericEffect::Assign(input)),&mut None,name,&target,&future,false,&mut prefix_scope,&bounds::Clause::default(),Some(&expr),&mut prefix)).await }?;
             let Some(NumericEffect::Assign(input))=prefix else{continue;};
             let before=unsafe { builder.world.call(builder.numeric_expression_effect(&expr,name,&target,&future)).await }?;
-            if !matches!(before,NumericEffect::Shift{low:0,high:0,..}){continue;}
+            if !before.zero_delta(){continue;}
             let guard=unsafe { self.world.call(scope.input_snapshot(&expr,scope.bindings.len(),Access::Value,None,Some(name))).await }?
                 .and_then(|(_,proof,_)|proof.component_condition(0).cloned())
                 .map(|condition|bounds::scoped_proof(&Ty::scalar(Scalar::U32),bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)),&condition.assume(&bounds::Clause::default(),true),&BTreeMap::new())).unwrap_or_default();
@@ -586,7 +586,7 @@ impl Scope<'_, '_> {
                 unsafe { builder.world.call(builder.numeric_loop_paths(root,Some(NumericEffect::Assign(owner.proof.clone())),&mut None,name,&target,&future,false,&mut point_scope,&bounds::Clause::default(),Some(&expr),&mut input)).await }?;
                 let Some(NumericEffect::Assign(input))=input else{continue;};
                 let before=unsafe { builder.world.call(builder.numeric_expression_effect(&expr,name,&target,&future)).await }?;
-                if !matches!(before,NumericEffect::Shift{low:0,high:0,..}){continue;}
+                if !before.zero_delta(){continue;}
                 let guard=unsafe { self.world.call(scope.input_snapshot(&expr,scope.bindings.len(),Access::Value,None,Some(name))).await }?
                     .and_then(|(_,proof,_)|proof.component_condition(0).cloned())
                     .map(|condition|bounds::scoped_proof(&Ty::scalar(Scalar::U32),bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)),&condition.assume(&bounds::Clause::default(),true),&BTreeMap::new())).unwrap_or_default();
@@ -626,7 +626,7 @@ impl Scope<'_, '_> {
                     unsafe { builder.world.call(builder.numeric_loop_paths(&body,Some(before),&mut None,name,&target,&future,false,&mut numeric_scope,&bounds::Clause::default(),Some(place),&mut observed)).await }?;
                     let condition=match observed {
                         None=>Some(bounds::Condition::constant(false)),
-                        Some(NumericEffect::Shift{low:0,high:0,..})=>Some(condition),
+                        Some(effect) if effect.zero_delta()=>Some(condition),
                         _=>None,
                     };
                     Ok((operand,condition))

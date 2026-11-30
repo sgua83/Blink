@@ -23,8 +23,9 @@ impl From<(Bits, Bits)> for Range {
         Self { lower, upper }
     }
 }
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct Wide {
+pub(in crate::check) struct Wide {
     low: Bits,
     high: Bits,
 }
@@ -240,6 +241,6 @@ pub(super) fn tile_sum(
     })
 }
 
-pub(super) fn project((lower, upper): (i128, i128), bias: Bits, width: u32) -> ScalarRanges {
-    decoded(unsafe { project_values(width, bias, lower.into(), upper.into()) })
+pub(super) fn project((lower, upper): (Wide, Wide), bias: Bits, width: u32) -> ScalarRanges {
+    decoded(unsafe { project_values(width, bias, lower, upper) })
 }

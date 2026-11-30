@@ -916,25 +916,17 @@ enum LoopPlace { Stored(Place, usize), Local, Length, Element(DataProjection<'st
 #[repr(u32)]
 enum NumericKind { Missing, Unknown, Ordered, Assign, Reflect, Shift }
 
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct NumericWide { low: u64, high: u64 }
-
-impl NumericWide {
-    fn signed(self) -> i128 { ((self.high as i128) << 64) | self.low as i128 }
-    fn from_signed(value: i128) -> Self { Self { low: value as u64, high: (value >> 64) as u64 } }
-}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct NumericTransfer {
-    kind: NumericKind, flags: u32, low: NumericWide, high: NumericWide, least: NumericWide, most: NumericWide,
+    kind: NumericKind, flags: u32, low: bounds::IntegerWide, high: bounds::IntegerWide, least: bounds::IntegerWide, most: bounds::IntegerWide,
 }
 
 impl NumericTransfer {
     fn kind(kind: NumericKind, flags: u32) -> Self {
-        Self { kind, flags, low: NumericWide::default(), high: NumericWide::default(),
-            least: NumericWide::default(), most: NumericWide::default() }
+        Self { kind, flags, low: bounds::IntegerWide::default(), high: bounds::IntegerWide::default(),
+            least: bounds::IntegerWide::default(), most: bounds::IntegerWide::default() }
     }
 }
 
@@ -951,7 +943,8 @@ struct NumericRange { lower: u32, upper: u32 }
 
 impl From<&bounds::Proof> for NumericRange {
     fn from(proof: &bounds::Proof) -> Self {
-        Self { lower: proof.unsigned_minimum(0), upper: proof.unsigned_maximum(0) }
+        let (lower, upper) = proof.unsigned_bounds(0);
+        Self { lower, upper }
     }
 }
 
@@ -1045,39 +1038,24 @@ unsafe extern "C" {
 
 #[derive(Clone)]
 enum NumericEffect {
-    Unknown,
-    Ordered { lower: bool, upper: bool },
+    Transfer(NumericTransfer),
     Assign(bounds::Proof),
-    Reflect(u32),
-    Shift { low: i128, high: i128, least: i128, most: i128 },
 }
 
 impl NumericEffect {
-    fn transfer(&self) -> NumericTransfer {
-        match *self {
-            Self::Unknown => NumericTransfer::kind(NumericKind::Unknown, 0),
-            Self::Ordered { lower, upper } =>
-                NumericTransfer::kind(NumericKind::Ordered, u32::from(lower) | (u32::from(upper) << 1)),
-            Self::Assign(_) => NumericTransfer::kind(NumericKind::Assign, 0),
-            Self::Reflect(amount) => NumericTransfer::kind(NumericKind::Reflect, amount),
-            Self::Shift { low, high, least, most } => NumericTransfer {
-                kind: NumericKind::Shift, flags: 0,
-                low: NumericWide::from_signed(low), high: NumericWide::from_signed(high),
-                least: NumericWide::from_signed(least), most: NumericWide::from_signed(most),
-            },
-        }
+    fn unknown() -> Self {
+        Self::Transfer(NumericTransfer::kind(NumericKind::Unknown, 0))
     }
 
-    fn from_transfer(transfer: NumericTransfer, proof: Option<bounds::Proof>) -> Option<Self> {
-        Some(match transfer.kind {
-            NumericKind::Missing => return None,
-            NumericKind::Unknown => Self::Unknown,
-            NumericKind::Ordered => Self::Ordered { lower: transfer.flags & 1 != 0, upper: transfer.flags & 2 != 0 },
-            NumericKind::Assign => Self::Assign(proof.unwrap()),
-            NumericKind::Reflect => Self::Reflect(transfer.flags),
-            NumericKind::Shift => Self::Shift { low: transfer.low.signed(), high: transfer.high.signed(),
-                least: transfer.least.signed(), most: transfer.most.signed() },
-        })
+    fn reflect(amount: u32) -> Self {
+        Self::Transfer(NumericTransfer::kind(NumericKind::Reflect, amount))
+    }
+
+    fn transfer(&self) -> NumericTransfer {
+        match self {
+            Self::Transfer(transfer) => *transfer,
+            Self::Assign(_) => NumericTransfer::kind(NumericKind::Assign, 0),
+        }
     }
 
     fn into_proof(self) -> Option<bounds::Proof> {
@@ -1085,36 +1063,37 @@ impl NumericEffect {
     }
 
     fn shift(amount: u32, subtract: bool) -> Self {
-        Self::from_transfer(unsafe { numeric_shift(amount, u32::from(subtract)) }, None).unwrap()
+        Self::Transfer(unsafe { numeric_shift(amount, u32::from(subtract)) })
     }
 
     fn preserve() -> Self { Self::shift(0, false) }
+    fn is_unknown(&self) -> bool { self.transfer().kind == NumericKind::Unknown }
     fn is_identity(&self) -> bool { unsafe { numeric_identity(self.transfer()) } }
     fn zero_delta(&self) -> bool { unsafe { numeric_zero_delta(self.transfer()) } }
 
     fn combine(left: Option<Self>, right: Option<Self>, combined: NumericCombination) -> Option<Self> {
-        let proof = match combined.proof {
-            NumericProofAction::None => None,
-            NumericProofAction::Left => left.and_then(Self::into_proof),
-            NumericProofAction::Right => right.and_then(Self::into_proof),
+        match combined.proof {
+            NumericProofAction::None => Some(Self::Transfer(combined.effect)),
+            NumericProofAction::Left => left,
+            NumericProofAction::Right => right,
             NumericProofAction::Join => {
                 let mut proof = left.unwrap().into_proof().unwrap();
                 proof.join(&right.unwrap().into_proof().unwrap(), 1, None);
-                Some(proof)
+                Some(Self::Assign(proof))
             }
             NumericProofAction::Retain => {
                 let mut proof = bounds::Proof::default();
                 let flags = right.unwrap().transfer().flags;
                 proof.retain_loop_bounds(&left.unwrap().into_proof().unwrap(), 0, flags & 1 != 0, flags & 2 != 0);
-                Some(proof)
+                Some(Self::Assign(proof))
             }
             NumericProofAction::Shift => {
                 let shift = right.unwrap().transfer();
-                Some(left.unwrap().into_proof().unwrap().unsigned_shifted(shift.low.signed(), shift.high.signed()))
+                let proof = left.unwrap().into_proof().unwrap().unsigned_shifted((shift.low, shift.high));
+                Some(Self::Assign(proof))
             }
             NumericProofAction::Reflect => unreachable!(),
-        };
-        Self::from_transfer(combined.effect, proof)
+        }
     }
 
     fn then(self, other: Self) -> Self {
@@ -1125,7 +1104,7 @@ impl NumericEffect {
     fn nested_order(effect: Option<&Self>, guard: &bounds::Proof) -> Self {
         let transfer = transfer_path(effect);
         let assigned = match effect { Some(Self::Assign(proof)) => proof.into(), _ => NumericRange::default() };
-        Self::from_transfer(unsafe { numeric_nested_order(transfer, guard.into(), assigned) }, None).unwrap()
+        Self::Transfer(unsafe { numeric_nested_order(transfer, guard.into(), assigned) })
     }
 }
 
@@ -1367,7 +1346,7 @@ impl Builder<'_> {
             Write::Position{call,..}=>call.as_ref().is_some_and(|call|contains_expression(expr,call)),
             Write::Move{..}=>false,
         }) {
-            if unsafe { self.world.call(self.numeric_write(write,name,target,writes)).await }? { return Ok(NumericEffect::Unknown); }
+            if unsafe { self.world.call(self.numeric_write(write,name,target,writes)).await }? { return Ok(NumericEffect::unknown()); }
         }
         Ok(NumericEffect::preserve())
     }
@@ -1382,15 +1361,15 @@ impl Builder<'_> {
                     let place = LoopPlace::Stored(value.place.clone(), 0);
                     for write in writes {
                         if unsafe { self.world.call(self.numeric_write(write, source, &place, writes)).await }? {
-                            return Ok(NumericEffect::Unknown);
+                            return Ok(NumericEffect::unknown());
                         }
                     }
                     value.proof.clone()
                 }
-                _ => return Ok(NumericEffect::Unknown),
+                _ => return Ok(NumericEffect::unknown()),
             }
         } else {
-            return Ok(NumericEffect::Unknown);
+            return Ok(NumericEffect::unknown());
         };
         Ok(NumericEffect::Assign(value))
     }
@@ -1402,7 +1381,7 @@ impl Builder<'_> {
         let StmtKind::Assign(lhs, _, rhs) = statement.kind() else { unreachable!() };
         if matches!(target, LoopPlace::Element(..))
             && let Some(local) = unsafe { self.world.call(scope.local_value_write(&lhs)).await }? {
-            return Ok(if local { NumericEffect::preserve() } else { NumericEffect::Unknown });
+            return Ok(if local { NumericEffect::preserve() } else { NumericEffect::unknown() });
         }
         let length = matches!(target, LoopPlace::Length);
         let projection = match target {
@@ -1415,13 +1394,13 @@ impl Builder<'_> {
             }
             LoopPlace::Local => {
                 match place_root(&lhs) {
-                    PlaceRoot::Address => return Ok(NumericEffect::Unknown),
+                    PlaceRoot::Address => return Ok(NumericEffect::unknown()),
                     PlaceRoot::Name(root) if root == name => {}
                     _ => return Ok(NumericEffect::preserve()),
                 }
                 if !matches!(lhs.kind(), ExprKind::Name(bound) if bound == name)
                     || unsafe { self.world.call(scope.named(name, lhs.span())).await }? != Some(Ty::scalar(Scalar::U32)) {
-                    return Ok(NumericEffect::Unknown);
+                    return Ok(NumericEffect::unknown());
                 }
                 Some((Ty::scalar(Scalar::U32), vec![vec![0]], 0))
             }
@@ -1438,11 +1417,11 @@ impl Builder<'_> {
                 }
                 let Some((actual, _, _)) = unsafe { self.world.call(self.loop_write_projection(&lhs,
                     &async |index, _| self.loop_index_operand(index, writes).map(|index| (index, None)))).await }?
-                    else { return Ok(NumericEffect::Unknown); };
+                    else { return Ok(NumericEffect::unknown()); };
                 if expected.base != actual.base || expected.resource.restricted(&self.path) != actual.resource.restricted(&self.path)
                     || !expected.index.zip(actual.index).is_some_and(|(a, b)|
                         bounds::Condition::index_equal(a, b).truth_in(&self.path) == Some(true)) {
-                    return Ok(NumericEffect::Unknown);
+                    return Ok(NumericEffect::unknown());
                 }
                 Some((actual.value.0, actual.value.1, *component))
             }
@@ -1451,7 +1430,7 @@ impl Builder<'_> {
             if !parts.iter().any(|part| part.contains(component)) { return Ok(NumericEffect::preserve()); }
             // A possible location is not necessarily the position selected by this write.
             if place_root(&lhs).is_address() || parts.iter().any(|part| part.contains(component) && part.len() != 1) {
-                return Ok(NumericEffect::Unknown);
+                return Ok(NumericEffect::unknown());
             }
         }
         let source = statement.signature_node();
@@ -1463,7 +1442,7 @@ impl Builder<'_> {
             phase = step.phase;
             let value: Expr = statement.child(step.value.offset);
             match step.action {
-                NumericRhsAction::Unknown => return Ok(NumericEffect::Unknown),
+                NumericRhsAction::Unknown => return Ok(NumericEffect::unknown()),
                 NumericRhsAction::Preserve => return Ok(NumericEffect::preserve()),
                 NumericRhsAction::Relative => {
                     let (ty, parts, _) = projection.as_ref().unwrap();
@@ -1484,9 +1463,9 @@ impl Builder<'_> {
                     };
                 }
                 NumericRhsAction::Shift | NumericRhsAction::Subtract | NumericRhsAction::Reflect => {
-                    let Some(amount) = self.constant_index(&value, writes)? else { return Ok(NumericEffect::Unknown); };
+                    let Some(amount) = self.constant_index(&value, writes)? else { return Ok(NumericEffect::unknown()); };
                     return Ok(match step.action {
-                        NumericRhsAction::Reflect => NumericEffect::Reflect(amount),
+                        NumericRhsAction::Reflect => NumericEffect::reflect(amount),
                         NumericRhsAction::Subtract => NumericEffect::shift(amount, true),
                         _ => NumericEffect::shift(amount, false),
                     });
@@ -1497,7 +1476,7 @@ impl Builder<'_> {
                 }
                 NumericRhsAction::Length => {
                     if matches!(value.kind(), ExprKind::Name(source) if scope.bindings.iter().any(|(bound, _)| bound == source)) {
-                        return Ok(NumericEffect::Unknown);
+                        return Ok(NumericEffect::unknown());
                     }
                     return unsafe { self.world.call(self.numeric_assigned_value(&value, writes, absolute)).await };
                 }
@@ -1626,7 +1605,7 @@ impl Builder<'_> {
                     } else if step.local != 0 {
                         let condition = child();
                         let body = block();
-                        nested = Some(NumericEffect::Unknown);
+                        nested = Some(NumericEffect::unknown());
                         if unsafe { self.world.call(scope.named(name, condition.span())).await }? == Some(Ty::scalar(Scalar::U32))
                             && !has_numeric_loop_control(&body, false) && !has_numeric_loop_control(&body, true)
                             && unsafe { self.world.call(self.numeric_expression_effect(&condition, name, target, writes)).await }?.is_identity() {
@@ -1645,7 +1624,7 @@ impl Builder<'_> {
                             nested = Some(NumericEffect::nested_order(joined.as_ref(), &guard));
                         }
                     } else {
-                        nested = Some(NumericEffect::Unknown);
+                        nested = Some(NumericEffect::unknown());
                     }
                 }
                 NumericPathAction::NestedPoint => {
@@ -1685,7 +1664,7 @@ impl Builder<'_> {
                 .and_then(|(_,proof,_)|proof.component_condition(0).cloned())
                 .map(|condition|bounds::scoped_proof(&Ty::scalar(Scalar::U32),bounds::Proof::default().with_identity(ValueIdentity::ElementIndex(0)),&condition.assume(&bounds::Clause::default(),true),&BTreeMap::new())).unwrap_or_default()}else{bounds::Proof::default()};
             let mut continues=None;
-            let next=if pure{unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut continues,&name,&target,writes,!has_numeric_loop_control(body,true),&mut scope,&bounds::Clause::default(),None,&mut None)).await }?}else{Some(NumericEffect::Unknown)};
+            let next=if pure{unsafe { self.world.call(self.numeric_loop_paths(body,Some(NumericEffect::preserve()),&mut continues,&name,&target,writes,!has_numeric_loop_control(body,true),&mut scope,&bounds::Clause::default(),None,&mut None)).await }?}else{Some(NumericEffect::unknown())};
             let transfer = join_numeric_paths(next, continues);
             iterations.include(transfer.as_ref(), &input, &guard, NumericLimitUse::Repeat);
             retained.push((name, input, guard, transfer));
@@ -1759,7 +1738,7 @@ impl Builder<'_> {
         for(name,target,mut input,guard)in candidates {
             let mut written=false;for write in &writes{if unsafe { self.world.call(self.numeric_write(write,&name,&target,&writes)).await }?{written=true;break;}}
             if !written{continue;}
-            if let Some(condition)=condition&&matches!(unsafe { self.world.call(self.numeric_expression_effect(condition,&name,&target,&writes)).await }?,NumericEffect::Unknown){continue;}
+            if let Some(condition)=condition&&unsafe { self.world.call(self.numeric_expression_effect(condition,&name,&target,&writes)).await }?.is_unknown(){continue;}
             if let LoopPlace::Element(element,component)=&target {
                 unsafe { self.world.call(self.retain_loop_element(element,*component,&empty,header,(&entry_path,initial),&|_|input.clone())).await }?;
             }
