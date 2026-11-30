@@ -7,7 +7,6 @@ enum ResourceKind:u32 {None=0;Application=1;Owned=2;};
 enum SourceNeed:u32 {Next=0;Bound=1;Storage=2;InspectContent=3;Content=4;InspectResources=5;Resource=6;Continue=7;Complete=8;};
 enum MemoryKind:u32 {None=0;Snapshot=1;Dataset=2;};
 enum MemoryNeed:u32 {Next=0;Bind=1;Continue=2;Complete=3;};
-enum ModelNeed:u32 {Capture=0;Rebind=1;Register=2;Identity=3;Paths=4;Root=5;BorrowedName=6;OwnedName=7;Element=8;InspectNested=9;Nested=10;RootIdentities=11;ReturnedName=12;WrittenName=13;Continue=14;Complete=15;};
 enum InitialNeed:u32 {Next=0;Keep=1;Incomplete=2;Complete=3;};
 enum BoundNeed:u32 {Next=0;When=1;Bind=2;Yield=3;Continue=4;Complete=5;};
 enum PrefixParameterNeed:u32 {Next=0;Bound=1;Bind=2;Continue=3;Complete=4;};
@@ -20,7 +19,6 @@ struct Step<T> {Cursor cursor;T need;};
 struct OutputFacts {u32 present;u64 count;};
 struct SourceFacts {u32 present;SourceAccess access;u32 dataset;u32 tile;ResourceKind resource;u64 content;u64 resources;};
 struct MemoryFacts {u32 present;MemoryKind kind;u64 width;};
-struct ModelFacts {u32 present;u32 known;u32 root;u32 borrowed;u32 nested;u64 width;u64 paths;u64 depth;u64 base;u64 model_index;};
 struct InitialFacts {u32 present;u32 position;u32 pending;};
 struct BoundFacts {u32 present;u32 local;};
 struct PrefixParameterFacts {u32 present;u32 origin;u32 reference;u32 dataset;u64 width;};
@@ -40,7 +38,30 @@ extern "C" Step<CanonicalNeed> canonical_step(Cursor state) on cpu;
 extern "C" Step<OutputNeed> output_step(Cursor state,OutputMode mode,OutputFacts facts) on cpu;
 extern "C" Step<SourceNeed> source_step(Cursor state,SourceFacts facts) on cpu;
 extern "C" Step<MemoryNeed> memory_step(Cursor state,MemoryFacts facts) on cpu;
-extern "C" Step<ModelNeed> model_step(Cursor state,ModelFacts facts) on cpu;
+struct ReturnModelHost {
+    cfn<usize,address> capture;
+    cfn<void,address,usize,usize> rebind;
+    cfn<u32,address,usize,usize> register_binding;
+    cfn<void,address,usize> identity;
+    cfn<void,address> resources;
+};
+struct ReturnResourceHost {
+    cfn<void,address> borrowed;
+    cfn<void,address> owned;
+    cfn<void,address,usize,usize> element;
+    cfn<void,address> nested;
+    cfn<void,address> root;
+    cfn<void,address> returned;
+    cfn<void,address,usize> written;
+};
+extern "C" usize bind_return_model(address context, usize base, ReturnModelHost host) on cpu
+    requires nonzero(host.capture) requires nonzero(host.rebind)
+    requires nonzero(host.register_binding) requires nonzero(host.identity) requires nonzero(host.resources);
+extern "C" void bind_return_resource(address context, usize depth, usize model, u32 borrowed,
+    ReturnResourceHost host) on cpu
+    requires nonzero(host.borrowed) requires nonzero(host.owned) requires nonzero(host.element)
+    requires nonzero(host.nested) requires nonzero(host.root)
+    requires nonzero(host.returned) requires nonzero(host.written);
 extern "C" Step<InitialNeed> initial_step(Cursor state,InitialFacts facts) on cpu;
 extern "C" Step<BoundNeed> bound_step(Cursor state,BoundFacts facts) on cpu;
 extern "C" Step<PrefixParameterNeed> prefix_parameter_step(Cursor state,PrefixParameterFacts facts) on cpu;

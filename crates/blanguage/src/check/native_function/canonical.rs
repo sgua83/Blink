@@ -10,7 +10,6 @@ type Bindings=BTreeMap<ValueIdentity,bounds::Proof>;
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum SourceNeed{Next,Bound,Storage,InspectContent,Content,InspectResources,Resource,Continue,Complete}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum MemoryKind{None,Snapshot,Dataset}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum MemoryNeed{Next,Bind,Continue,Complete}
-#[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum ModelNeed{Capture,Rebind,Register,Identity,Paths,Root,BorrowedName,OwnedName,Element,InspectNested,Nested,RootIdentities,ReturnedName,WrittenName,Continue,Complete}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum InitialNeed{Next,Keep,Incomplete,Complete}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum BoundNeed{Next,When,Bind,Yield,Continue,Complete}
 #[derive(Clone,Copy,PartialEq,Eq)]#[repr(u32)]enum PrefixParameterNeed{Next,Bound,Bind,Continue,Complete}
@@ -22,7 +21,6 @@ type Bindings=BTreeMap<ValueIdentity,bounds::Proof>;
 #[derive(Clone,Copy)]#[repr(C)]struct OutputFacts{present:u32,count:u64}
 #[derive(Clone,Copy)]#[repr(C)]struct SourceFacts{present:u32,access:SourceAccess,dataset:u32,tile:u32,resource:ResourceKind,content:u64,resources:u64}
 #[derive(Clone,Copy)]#[repr(C)]struct MemoryFacts{present:u32,kind:MemoryKind,width:u64}
-#[derive(Clone,Copy)]#[repr(C)]struct ModelFacts{present:u32,known:u32,root:u32,borrowed:u32,nested:u32,width:u64,paths:u64,depth:u64,base:u64,model_index:u64}
 #[derive(Clone,Copy)]#[repr(C)]struct InitialFacts{present:u32,position:u32,pending:u32}
 #[derive(Clone,Copy)]#[repr(C)]struct BoundFacts{present:u32,local:u32}
 #[derive(Clone,Copy)]#[repr(C)]struct PrefixParameterFacts{present:u32,origin:u32,reference:u32,dataset:u32,width:u64}
@@ -42,7 +40,6 @@ unsafe extern "C"{
  #[link_name="bootstrap.native_canonical::output_step"]fn output_step(cursor:Cursor,mode:OutputMode,facts:OutputFacts)->Step<OutputNeed>;
  #[link_name="bootstrap.native_canonical::source_step"]fn source_step(cursor:Cursor,facts:SourceFacts)->Step<SourceNeed>;
  #[link_name="bootstrap.native_canonical::memory_step"]fn memory_step(cursor:Cursor,facts:MemoryFacts)->Step<MemoryNeed>;
- #[link_name="bootstrap.native_canonical::model_step"]fn model_step(cursor:Cursor,facts:ModelFacts)->Step<ModelNeed>;
  #[link_name="bootstrap.native_canonical::initial_step"]fn initial_step(cursor:Cursor,facts:InitialFacts)->Step<InitialNeed>;
  #[link_name="bootstrap.native_canonical::bound_step"]fn bound_step(cursor:Cursor,facts:BoundFacts)->Step<BoundNeed>;
  #[link_name="bootstrap.native_canonical::prefix_parameter_step"]fn prefix_parameter_step(cursor:Cursor,facts:PrefixParameterFacts)->Step<PrefixParameterNeed>;
@@ -121,50 +118,177 @@ unsafe extern "C" fn nested_apply<I>(context:*mut c_void){
 fn nested_bindings<'s,I:Iterator<Item=&'s view::Source>>(iter:I,name:&view::Borrow,bindings:&mut Bindings){
  let mut context=Nested{iter,current:None,name,bindings};unsafe{apply_known(ptr::from_mut(&mut context).cast(),BindingHost{next:nested_next::<I>,apply:nested_apply::<I>})};
 }
-#[derive(Clone,Copy)]struct Roots{identity:ValueIdentity,source:Reg,target:Reg}
-fn canonical_model(builder:&mut Builder<'_>,source:Option<Returned>,model_index:usize,base:usize,bindings:&mut Bindings)->(Option<Returned>,usize){
- let mut cursor=unsafe{start()};let mut facts=ModelFacts{present:u32::from(source.is_some()),known:0,root:0,borrowed:0,nested:0,width:0,paths:0,depth:0,base:base as u64,model_index:model_index as u64};
- let mut proof:Option<bounds::Proof>=None;let mut registers=Vec::new();let mut value=None;let mut known=None;
- let mut paths=Vec::new();let mut roots:Option<Roots>=None;let mut name:Option<view::Borrow>=None;
- loop{let step=unsafe{model_step(cursor,facts)};cursor=step.cursor;match step.need{
-  ModelNeed::Capture=>{let model=unsafe{source.as_ref().unwrap_unchecked()};proof=Some(bounds::Proof::capture(&builder.returned_storage(model)));registers=model.registers();facts.width=registers.len()as u64;}
-  ModelNeed::Rebind=>{let mut model=unsafe{source.as_ref().unwrap_unchecked()}.clone();rebind_model(&mut model,(base..base+facts.width as usize).collect());value=Some(model);}
-  ModelNeed::Register=>{
-   let component=cursor.part as usize-base;let source=registers[component];let target=ValueIdentity::Register(cursor.part as usize);
-   bindings.entry(ValueIdentity::Register(source)).or_insert_with(||identity(target));known=unsafe{proof.as_ref().unwrap_unchecked()}.known_identity(component);facts.known=u32::from(known.is_some());
-  }
-  ModelNeed::Identity=>{let target=ValueIdentity::Register(cursor.part as usize);bindings.entry(unsafe{known.unwrap_unchecked()}).or_insert_with(||identity(target));}
-  ModelNeed::Paths=>{proof=None;registers=Vec::new();paths=view_contracts::resource_output_paths(unsafe{source.as_ref().unwrap_unchecked()});facts.paths=paths.len()as u64;}
-  ModelNeed::Root=>{
-   let(root,scope)=&paths[cursor.index as usize];facts.depth=scope.len()as u64;facts.nested=0;name=None;
-   roots=match(view_contracts::root_resource(unsafe{source.as_ref().unwrap_unchecked()},*root),view_contracts::root_resource(unsafe{value.as_ref().unwrap_unchecked()},*root)){
-    (Some(source),Some(target))=>{facts.borrowed=u32::from(source.ownership==application::Ownership::Borrowed);Some(Roots{identity:source.root.identity(),source:source.root.regs[0],target:target.root.regs[0]})}
-    _=>None,
-   };facts.root=u32::from(roots.is_some());
-  }
-  ModelNeed::BorrowedName=>{
-   let root=unsafe{roots.unwrap_unchecked()};let bound=bindings[&root.identity].clone();bindings.insert(ValueIdentity::Register(root.source),bound);
-   name=Some(view::Borrow::source(view::Source::Data(root.identity)).at_call(bindings));
-  }
-  ModelNeed::OwnedName=>name=Some(view::Borrow::source(view::Source::Data(ValueIdentity::Register(unsafe{roots.unwrap_unchecked()}.target)))),
-  ModelNeed::Element=>{
-   let scope=&paths[cursor.index as usize].1;let fields=&scope[scope.len()-1-cursor.part as usize];
-   name=Some(view::Borrow::element(unsafe{name.take().unwrap_unchecked()},fields.clone(),Some(bounds::Operand::Value(ValueIdentity::ElementIndex(cursor.part as usize)))));
-  }
-  ModelNeed::InspectNested=>facts.nested=u32::from(view_contracts::resource_output(unsafe{source.as_ref().unwrap_unchecked()},&paths[cursor.index as usize]).is_some()),
-  ModelNeed::Nested=>{
-   let data=unsafe{view_contracts::resource_output(source.as_ref().unwrap_unchecked(),&paths[cursor.index as usize]).unwrap_unchecked()};
-   let borrow=data.root.proof.view_borrow(0);nested_bindings((&borrow.sources).into_iter(),unsafe{name.as_ref().unwrap_unchecked()},bindings);
-  }
-  ModelNeed::RootIdentities=>{
-   let root=unsafe{roots.unwrap_unchecked()};let target=ValueIdentity::Register(root.target);
-   bindings.entry(root.identity).or_insert_with(||identity(target));bindings.entry(ValueIdentity::Register(root.source)).or_insert_with(||identity(target));
-  }
-  ModelNeed::ReturnedName=>{builder.view_model.resource_names.insert(view_contracts::Output::Returned(ModelOutput::Resource(paths[cursor.index as usize].clone())),unsafe{name.take().unwrap_unchecked()});}
-  ModelNeed::WrittenName=>{builder.view_model.resource_names.insert(view_contracts::Output::Written(cursor.part as usize, ModelOutput::Resource(paths[cursor.index as usize].clone())),unsafe{name.take().unwrap_unchecked()});}
-  ModelNeed::Continue=>{},
-  ModelNeed::Complete=>return(value,cursor.part as usize),
- }}
+#[derive(Clone, Copy)]
+struct Roots {
+    identity: ValueIdentity,
+    source: Reg,
+    target: Reg,
+}
+
+#[repr(C)]
+struct ReturnModelHost {
+    capture: unsafe extern "C" fn(*mut c_void) -> usize,
+    rebind: unsafe extern "C" fn(*mut c_void, usize, usize),
+    register_binding: unsafe extern "C" fn(*mut c_void, usize, usize) -> u32,
+    identity: unsafe extern "C" fn(*mut c_void, usize),
+    resources: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct ReturnResourceHost {
+    borrowed: unsafe extern "C" fn(*mut c_void),
+    owned: unsafe extern "C" fn(*mut c_void),
+    element: unsafe extern "C" fn(*mut c_void, usize, usize),
+    nested: unsafe extern "C" fn(*mut c_void),
+    root: unsafe extern "C" fn(*mut c_void),
+    returned: unsafe extern "C" fn(*mut c_void),
+    written: unsafe extern "C" fn(*mut c_void, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_canonical::bind_return_model"]
+    fn bind_return_model(context: *mut c_void, base: usize, host: ReturnModelHost) -> usize;
+    #[link_name = "bootstrap.native_canonical::bind_return_resource"]
+    fn bind_return_resource(context: *mut c_void, depth: usize, model: usize, borrowed: u32,
+        host: ReturnResourceHost);
+}
+
+struct ReturnModel<'a, 'world> {
+    builder: &'a mut Builder<'world>,
+    source: &'a Returned,
+    value: Option<Returned>,
+    index: usize,
+    proof: Option<bounds::Proof>,
+    registers: Vec<Reg>,
+    known: Option<ValueIdentity>,
+    bindings: &'a mut Bindings,
+}
+
+unsafe extern "C" fn capture_model(context: *mut c_void) -> usize {
+    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
+    let storage = model.builder.returned_storage(model.source);
+    model.proof = Some(bounds::Proof::capture(&storage));
+    model.registers = storage.regs;
+    model.registers.len()
+}
+
+unsafe extern "C" fn rebind_return_model(context: *mut c_void, base: usize, width: usize) {
+    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
+    let mut value = model.source.clone();
+    rebind_model(&mut value, (base..base + width).collect());
+    model.value = Some(value);
+}
+
+unsafe extern "C" fn bind_model_register(context: *mut c_void, component: usize, target: usize) -> u32 {
+    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
+    let source = ValueIdentity::Register(model.registers[component]);
+    model.bindings.entry(source).or_insert_with(|| identity(ValueIdentity::Register(target)));
+    model.known = unsafe { model.proof.as_ref().unwrap_unchecked() }.known_identity(component);
+    u32::from(model.known.is_some())
+}
+
+unsafe extern "C" fn bind_model_identity(context: *mut c_void, target: usize) {
+    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
+    let source = unsafe { model.known.unwrap_unchecked() };
+    model.bindings.entry(source).or_insert_with(|| identity(ValueIdentity::Register(target)));
+}
+
+struct ReturnResource<'a> {
+    roots: Roots,
+    data: &'a application::Data,
+    path: view_contracts::ResourcePath,
+    name: Option<view::Borrow>,
+    bindings: &'a mut Bindings,
+    names: &'a mut BTreeMap<view_contracts::Output, view::Borrow>,
+}
+
+unsafe extern "C" fn borrowed_resource_name(context: *mut c_void) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    let root = resource.roots;
+    let bound = resource.bindings[&root.identity].clone();
+    resource.bindings.insert(ValueIdentity::Register(root.source), bound);
+    resource.name = Some(view::Borrow::source(view::Source::Data(root.identity)).at_call(resource.bindings));
+}
+
+unsafe extern "C" fn owned_resource_name(context: *mut c_void) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    resource.name = Some(view::Borrow::source(view::Source::Data(ValueIdentity::Register(resource.roots.target))));
+}
+
+unsafe extern "C" fn resource_element_name(context: *mut c_void, field: usize, index: usize) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    let parent = unsafe { resource.name.take().unwrap_unchecked() };
+    let index = bounds::Operand::Value(ValueIdentity::ElementIndex(index));
+    resource.name = Some(view::Borrow::element(parent, resource.path.1[field].clone(), Some(index)));
+}
+
+unsafe extern "C" fn bind_nested_resource(context: *mut c_void) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    let borrow = resource.data.root.proof.view_borrow(0);
+    nested_bindings((&borrow.sources).into_iter(), unsafe { resource.name.as_ref().unwrap_unchecked() }, resource.bindings);
+}
+
+unsafe extern "C" fn bind_resource_root(context: *mut c_void) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    let root = resource.roots;
+    let target = ValueIdentity::Register(root.target);
+    resource.bindings.entry(root.identity).or_insert_with(|| identity(target));
+    resource.bindings.entry(ValueIdentity::Register(root.source)).or_insert_with(|| identity(target));
+}
+
+unsafe extern "C" fn publish_returned_resource(context: *mut c_void) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    let model = ModelOutput::Resource(std::mem::take(&mut resource.path));
+    resource.names.insert(view_contracts::Output::Returned(model), unsafe { resource.name.take().unwrap_unchecked() });
+}
+
+unsafe extern "C" fn publish_written_resource(context: *mut c_void, written: usize) {
+    let resource = unsafe { &mut *context.cast::<ReturnResource<'_>>() };
+    let model = ModelOutput::Resource(std::mem::take(&mut resource.path));
+    resource.names.insert(view_contracts::Output::Written(written, model), unsafe { resource.name.take().unwrap_unchecked() });
+}
+
+unsafe extern "C" fn bind_model_resources(context: *mut c_void) {
+    let model = unsafe { &mut *context.cast::<ReturnModel<'_, '_>>() };
+    model.proof = None;
+    model.registers = Vec::new();
+    let target = unsafe { model.value.as_ref().unwrap_unchecked() };
+    view_contracts::visit_resource_outputs::<false>(model.source, |ordinal, path, data| {
+        let Some((root, data)) = data else { return; };
+        let Some(target) = view_contracts::root_resource(target, ordinal) else { return; };
+        let roots = Roots { identity: root.root.identity(), source: root.root.regs[0], target: target.root.regs[0] };
+        let borrowed = u32::from(root.ownership == application::Ownership::Borrowed);
+        let path = path.to_vec();
+        let depth = path.len();
+        let mut resource = ReturnResource {
+            roots, data, path: (ordinal, path), name: None,
+            bindings: model.bindings, names: &mut model.builder.view_model.resource_names,
+        };
+        unsafe {
+            bind_return_resource(ptr::from_mut(&mut resource).cast(), depth, model.index, borrowed, ReturnResourceHost {
+                borrowed: borrowed_resource_name, owned: owned_resource_name,
+                element: resource_element_name, nested: bind_nested_resource, root: bind_resource_root,
+                returned: publish_returned_resource, written: publish_written_resource,
+            });
+        }
+    });
+}
+
+fn canonical_model(builder: &mut Builder<'_>, source: Option<Returned>, index: usize, base: usize,
+    bindings: &mut Bindings) -> (Option<Returned>, usize)
+{
+    let Some(source) = source.as_ref() else { return (None, base); };
+    let mut model = ReturnModel {
+        builder, source, value: None, index, bindings,
+        proof: None, registers: Vec::new(), known: None,
+    };
+    let next = unsafe {
+        bind_return_model(ptr::from_mut(&mut model).cast(), base, ReturnModelHost {
+            capture: capture_model, rebind: rebind_return_model, register_binding: bind_model_register,
+            identity: bind_model_identity, resources: bind_model_resources,
+        })
+    };
+    (model.value, next)
 }
 
 fn initialization(builder:&Builder<'_>,names:&bounds::OutputBindings)->Option<Vec<address::Initialization>>{

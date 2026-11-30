@@ -503,10 +503,6 @@ pub(super) fn model_outputs(
     });
 }
 
-pub(super) fn resource_output<'a>(value:&'a returns::Returned,resource:&ResourcePath)->Option<&'a application::Data>{
-    let(root,path)=resource;let mut data=root_resource(value,*root)?;
-    for fields in path{data=application::model_data(data.elements.known(),fields)?;}Some(data)
-}
 pub(super) fn resource_output_mut<'a>(value:&'a mut returns::Returned,resource:&ResourcePath)->Option<&'a mut application::Data>{
     let(root,path)=resource;let mut data=resource_value_mut(value,*root)?;
     for fields in path{data=application::model_data_mut(data.elements.known_mut(),fields)?;}Some(data)

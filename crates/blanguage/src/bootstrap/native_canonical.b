@@ -62,37 +62,39 @@ extern "C" Step<MemoryNeed> memory_step(Cursor state,MemoryFacts facts) on cpu {
  }
  c.part+=1u64;c.phase=2;return Step<MemoryNeed>(c,MemoryNeed::Continue);
 }
-extern "C" Step<ModelNeed> model_step(Cursor state,ModelFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){if(facts.present==0){c.part=facts.base;return Step<ModelNeed>(c,ModelNeed::Complete);}c.phase=1;return Step<ModelNeed>(c,ModelNeed::Capture);}
- if(c.phase==1){c.phase=2;c.part=facts.base;return Step<ModelNeed>(c,ModelNeed::Rebind);}
- if(c.phase==2){if(c.part<facts.base+facts.width){c.phase=3;return Step<ModelNeed>(c,ModelNeed::Register);}c.phase=5;return Step<ModelNeed>(c,ModelNeed::Paths);}
- if(c.phase==3){c.phase=4;if(facts.known!=0){return Step<ModelNeed>(c,ModelNeed::Identity);}return Step<ModelNeed>(c,ModelNeed::Continue);}
- if(c.phase==4){c.part+=1u64;c.phase=2;return Step<ModelNeed>(c,ModelNeed::Continue);}
- if(c.phase==5){c.phase=6;c.index=0u64;return Step<ModelNeed>(c,ModelNeed::Continue);}
- if(c.phase==6){if(c.index<facts.paths){c.phase=7;c.part=0u64;return Step<ModelNeed>(c,ModelNeed::Root);}c.part=facts.base+facts.width;return Step<ModelNeed>(c,ModelNeed::Complete);}
- if(c.phase==7){
-  c.phase=8;c.part=facts.depth;
-  if(facts.root==0){c.phase=10;return Step<ModelNeed>(c,ModelNeed::Continue);}
-  if(facts.borrowed!=0){return Step<ModelNeed>(c,ModelNeed::BorrowedName);}
-  return Step<ModelNeed>(c,ModelNeed::OwnedName);
- }
- if(c.phase==8){if(c.part!=0u64){c.part-=1u64;c.phase=9;return Step<ModelNeed>(c,ModelNeed::Element);}c.phase=10;return Step<ModelNeed>(c,ModelNeed::Continue);}
- if(c.phase==9){c.phase=8;return Step<ModelNeed>(c,ModelNeed::Continue);}
- if(c.phase==10){
-  c.phase=12;
-  if(facts.depth!=0u64){c.phase=11;return Step<ModelNeed>(c,ModelNeed::InspectNested);}
-  if(facts.root!=0){return Step<ModelNeed>(c,ModelNeed::RootIdentities);}
-  return Step<ModelNeed>(c,ModelNeed::Continue);
- }
- if(c.phase==11){c.phase=12;if(facts.nested!=0){return Step<ModelNeed>(c,ModelNeed::Nested);}return Step<ModelNeed>(c,ModelNeed::Continue);}
- if(c.phase==12){
-  c.phase=13;
-  if(facts.root!=0){if(facts.model_index==0u64){return Step<ModelNeed>(c,ModelNeed::ReturnedName);}c.part=facts.model_index-1u64;return Step<ModelNeed>(c,ModelNeed::WrittenName);}
-  return Step<ModelNeed>(c,ModelNeed::Continue);
- }
- c.index+=1u64;c.phase=6;return Step<ModelNeed>(c,ModelNeed::Continue);
+extern "C" usize bind_return_model(address context, usize base, ReturnModelHost host) on cpu
+    requires nonzero(host.capture) requires nonzero(host.rebind)
+    requires nonzero(host.register_binding) requires nonzero(host.identity) requires nonzero(host.resources) {
+    usize width = host.capture(context);
+    host.rebind(context, base, width);
+    usize component = 0u64;
+    while (component < width) {
+        usize target = base + component;
+        if (host.register_binding(context, component, target) != 0) { host.identity(context, target); }
+        component += 1u64;
+    }
+    host.resources(context);
+    return base + width;
 }
+
+extern "C" void bind_return_resource(address context, usize depth, usize model, u32 borrowed,
+        ReturnResourceHost host) on cpu
+    requires nonzero(host.borrowed) requires nonzero(host.owned) requires nonzero(host.element)
+    requires nonzero(host.nested) requires nonzero(host.root)
+    requires nonzero(host.returned) requires nonzero(host.written) {
+    if (borrowed != 0) { host.borrowed(context); }
+    else { host.owned(context); }
+    usize field = 0u64;
+    while (field < depth) {
+        host.element(context, field, depth - 1u64 - field);
+        field += 1u64;
+    }
+    if (depth == 0u64) { host.root(context); }
+    else { host.nested(context); }
+    if (model == 0u64) { host.returned(context); }
+    else { host.written(context, model - 1u64); }
+}
+
 extern "C" Step<InitialNeed> initial_step(Cursor state,InitialFacts facts) on cpu {
  Cursor c=state;
  if(c.phase==0){c.phase=1;return Step<InitialNeed>(c,InitialNeed::Next);}
