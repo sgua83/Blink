@@ -134,8 +134,19 @@ struct LoopStorageHost {
 };
 extern "C" void project_loop_storage(inout LoopStorage output, LoopStorageHost host, usize count, u32 constant_index, u32 index) on cpu
     requires nonzero(host.site) requires nonzero(host.start_parts) requires nonzero(host.next_part);
-extern "C" LoopBytes loop_array_elements(u64 length, u32 exact, u32 index) on cpu;
-extern "C" u32 loop_part_matches(u32 source_scalar, u32 source_word, u32 target_scalar, u32 target_word, u32 offset) on cpu;
+struct LoopRowsOutput { address context; cfn<void,address,usize,usize> append; };
+struct LoopLayoutPart { u32 scalar; u32 word; };
+struct LoopLayoutInput { address context; usize count; cfn<LoopLayoutPart,address,u32,usize> part; };
+struct LoopRowInput { address values; usize count; };
+struct LoopRowsInput { address context; usize count; cfn<LoopRowInput,address,usize> read; };
+extern "C" void loop_field_rows(address indices, usize count, LoopRowsOutput output) on cpu
+    requires nonzero(output.append);
+extern "C" void loop_array_rows(u32 length, usize width, u32 exact, u32 index, LoopRowsOutput output) on cpu
+    requires nonzero(output.append);
+extern "C" void loop_layout_rows(LoopLayoutInput layout, u32 offset, LoopRowsOutput output) on cpu
+    requires nonzero(layout.part) requires nonzero(output.append);
+extern "C" u32 loop_layout_covers(LoopLayoutInput layout, u32 offset, LoopRowsInput rows) on cpu
+    requires nonzero(layout.part) requires nonzero(rows.read);
 enum LoopProjectionAction:u32 { Done=0; Memory=1; Position=2; };
 struct LoopProjectionCursor { usize next; u32 unknown_storage; u32 external; };
 struct LoopProjectionRequest { usize index; LoopProjectionAction action; };

@@ -80,15 +80,73 @@ extern "C" void project_loop_storage(inout LoopStorage output, LoopStorageHost h
     }
 }
 
-extern "C" LoopBytes loop_array_elements(u64 length, u32 exact, u32 index) on cpu {
+LoopBytes loop_array_elements(u64 length, u32 exact, u32 index) on cpu {
     if (exact == 0) { return LoopBytes(0u64, length); }
     let element = u64(index);
     if (element < length) { return LoopBytes(element, element + 1u64); }
     return LoopBytes(0u64, 0u64);
 }
 
-extern "C" u32 loop_part_matches(u32 source_scalar, u32 source_word, u32 target_scalar, u32 target_word, u32 offset) on cpu {
-    return u32(source_scalar == target_scalar && source_word == target_word + offset);
+bool loop_part_matches(LoopLayoutPart source, LoopLayoutPart target, u32 offset) on cpu {
+    return source.scalar == target.scalar && source.word == target.word + offset;
+}
+
+extern "C" void loop_field_rows(address indices, usize count, LoopRowsOutput output) on cpu
+    requires nonzero(output.append) {
+    usize row = 0u64;
+    while (row < count) {
+        let selected = unsafe_position<usize>(unsafe_address(address_bits(indices) + row * size_of<usize>()));
+        output.append(output.context, row, selected);
+        row += 1u64;
+    }
+}
+
+extern "C" void loop_array_rows(u32 length, usize width, u32 exact, u32 index, LoopRowsOutput output) on cpu
+    requires nonzero(output.append) {
+    let elements = loop_array_elements(u64(length), exact, index);
+    usize row = 0u64;
+    while (row < width) {
+        u64 element = elements.begin;
+        while (element < elements.end) {
+            output.append(output.context, row, element * width + row);
+            element += 1u64;
+        }
+        row += 1u64;
+    }
+}
+
+extern "C" void loop_layout_rows(LoopLayoutInput layout, u32 offset, LoopRowsOutput output) on cpu
+    requires nonzero(layout.part) requires nonzero(output.append) {
+    usize row = 0u64;
+    while (row < layout.count) {
+        let target = layout.part(layout.context, 1, row);
+        usize selected = 0u64;
+        while (!loop_part_matches(layout.part(layout.context, 0, selected), target, offset)) {
+            selected += 1u64;
+        }
+        output.append(output.context, row, selected);
+        row += 1u64;
+    }
+}
+
+extern "C" u32 loop_layout_covers(LoopLayoutInput layout, u32 offset, LoopRowsInput rows) on cpu
+    requires nonzero(layout.part) requires nonzero(rows.read) {
+    usize row = 0u64;
+    let count = min(layout.count, rows.count);
+    while (row < count) {
+        let target = layout.part(layout.context, 1, row);
+        let candidates = rows.read(rows.context, row);
+        usize candidate = 0u64;
+        while (candidate < candidates.count) {
+            let selected = unsafe_position<usize>(unsafe_address(
+                address_bits(candidates.values) + candidate * size_of<usize>()));
+            if (loop_part_matches(layout.part(layout.context, 0, selected), target, offset)) { break; }
+            candidate += 1u64;
+        }
+        if (candidate == candidates.count) { return 0; }
+        row += 1u64;
+    }
+    return 1;
 }
 
 extern "C" LoopProjectionRequest advance_loop_projection(inout LoopProjectionCursor cursor,

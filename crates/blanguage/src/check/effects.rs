@@ -411,7 +411,7 @@ impl Builder<'_> {
                     let source: Expr = expr.child(member.expression.offset);
                     let field = expr.source_view().text(member.field);
                     let (selected, indices) = member_type(&ty, field, self.scope.source(), source.span())?;
-                    components = indices.iter().map(|i| components[*i].clone()).collect();
+                    components = loop_projection::field_rows(&components, &indices);
                     ty = selected;
                 }
                 WriteProjectionStep::Index(index) => {
@@ -419,10 +419,7 @@ impl Builder<'_> {
                     let index = expr.child(index.index.offset);
                     let constant = known_index(&index)?;
                     let width = element.components.len();
-                    let elements = loop_projection::array_elements(ty.values[0], constant);
-                    components = (0..width).map(|component| {
-                        elements.clone().flat_map(|i| components[i * width + component].iter().copied()).collect()
-                    }).collect();
+                    components = loop_projection::array_rows(&components, ty.values[0], width, constant);
                     ty = (**element).clone();
                 }
             }
@@ -554,9 +551,7 @@ impl Builder<'_> {
             }
             WriteProjectionHead::Anchor(index) => {
                 let Some((data, offset, ty)) = anchor else { return Ok(None); };
-                let components = ty.components.iter().map(|part| vec![
-                    data.ty.components.iter().position(|base| loop_projection::part_matches(*base, *part, offset)).unwrap()
-                ]).collect();
+                let components = loop_projection::layout_rows(&data.ty, ty, offset);
                 let index = expr.child(index.offset);
                 let (index, when) = known_index(&index, true).await?;
                 (DataProjection {
@@ -572,7 +567,7 @@ impl Builder<'_> {
                     let source: Expr = expr.child(member.expression.offset);
                     let field = expr.source_view().text(member.field);
                     let (ty, selected) = member_type(&projection.value.0, field, self.scope.source(), source.span())?;
-                    projection.value = (ty, selected.iter().map(|i| projection.value.1[*i].clone()).collect());
+                    projection.value = (ty, loop_projection::field_rows(&projection.value.1, &selected));
                 }
                 WriteProjectionStep::Index(step) => {
                     let index = expr.child(step.index.offset);
@@ -580,14 +575,8 @@ impl Builder<'_> {
                     if let Some(element) = &ty.dataset {
                         let mut resource = view::Borrow::default();
                         for fields in view::resource_paths(&projection.base) {
-                            let (mut offset, mut field) = (0, &projection.base);
-                            for at in &fields {
-                                let (word, next) = field.aggregate_part(*at);
-                                offset += word;
-                                field = next;
-                            }
-                            if field.components.iter().zip(&components).all(|(part, parts)| parts.iter().any(|i|
-                                loop_projection::part_matches(projection.base.components[*i], *part, offset))) {
+                            let (offset, field) = super::owned_records::field_layout(&projection.base, &fields);
+                            if loop_projection::layout_covers(&projection.base, field, offset, &components) {
                                 resource.union(&view::Borrow::element(projection.resource.clone(), fields, projection.index));
                             }
                         }
@@ -616,9 +605,7 @@ impl Builder<'_> {
                             _ => None,
                         };
                         let width = element.components.len();
-                        let elements = loop_projection::array_elements(ty.values[0], constant);
-                        let selected = (0..width).map(|component| elements.clone()
-                            .flat_map(|i| components[i * width + component].iter().copied()).collect()).collect();
+                        let selected = loop_projection::array_rows(&components, ty.values[0], width, constant);
                         projection.value = ((**element).clone(), selected);
                     }
                 }

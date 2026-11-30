@@ -278,10 +278,14 @@ unsafe extern "C" {
         count: usize, host: LoopProjectionHost) -> LoopProjectionRequest;
     #[link_name = "bootstrap.source_writes::project_loop_storage"]
     fn project_loop_storage(output: &mut LoopStorage, host: LoopStorageHost, count: usize, constant_index: u32, index: u32);
-    #[link_name = "bootstrap.source_writes::loop_array_elements"]
-    fn loop_array_elements(length: u64, exact: u32, index: u32) -> LoopBytes;
-    #[link_name = "bootstrap.source_writes::loop_part_matches"]
-    fn loop_part_matches(source_scalar: u32, source_word: u32, target_scalar: u32, target_word: u32, offset: u32) -> u32;
+    #[link_name = "bootstrap.source_writes::loop_field_rows"]
+    fn loop_field_rows(indices: *const usize, count: usize, output: LoopRowsOutput);
+    #[link_name = "bootstrap.source_writes::loop_array_rows"]
+    fn loop_array_rows(length: u32, width: usize, exact: u32, index: u32, output: LoopRowsOutput);
+    #[link_name = "bootstrap.source_writes::loop_layout_rows"]
+    fn loop_layout_rows(layout: LoopLayoutInput, offset: u32, output: LoopRowsOutput);
+    #[link_name = "bootstrap.source_writes::loop_layout_covers"]
+    fn loop_layout_covers(layout: LoopLayoutInput, offset: u32, rows: LoopRowsInput) -> u32;
     #[link_name = "bootstrap.source_writes::advance_loop_memory"]
     fn advance_loop_memory(cursor: &mut LoopMemoryCursor, projection: &mut LoopProjectionCursor,
         locals: &mut LoopSlots, origins: usize, host: LoopMemoryHost, resolved: u32, located: u32) -> LoopMemoryRequest;
@@ -683,11 +687,103 @@ fn element_index_range(index: bounds::Operand) -> (bounds::Operand, (u32, u32)) 
     (index, (range.low, range.high))
 }
 
-pub(super) fn array_elements(length: u32, index: Option<u32>) -> std::ops::Range<usize> {
-    let selected = unsafe { loop_array_elements(length.into(), index.is_some().into(), index.unwrap_or_default()) };
-    selected.begin as usize..selected.end as usize
+#[repr(C)]
+struct LoopRowsOutput {
+    context: *mut std::ffi::c_void,
+    append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
 }
 
-pub(super) fn part_matches(source: (Scalar, u32), target: (Scalar, u32), offset: u32) -> bool {
-    unsafe { loop_part_matches(source.0 as u32, source.1, target.0 as u32, target.1, offset) != 0 }
+#[repr(C)]
+struct LoopLayoutPart { scalar: u32, word: u32 }
+
+#[repr(C)]
+struct LoopLayoutInput {
+    context: *const std::ffi::c_void,
+    count: usize,
+    part: unsafe extern "C" fn(*const std::ffi::c_void, u32, usize) -> LoopLayoutPart,
+}
+
+#[repr(C)]
+struct LoopRowInput { values: *const usize, count: usize }
+
+#[repr(C)]
+struct LoopRowsInput {
+    context: *const std::ffi::c_void,
+    count: usize,
+    read: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> LoopRowInput,
+}
+
+struct RowProjection<'a> {
+    source: &'a [Vec<usize>],
+    target: &'a mut [Vec<usize>],
+}
+
+unsafe extern "C" fn append_row(context: *mut std::ffi::c_void, row: usize, selected: usize) {
+    let projection = unsafe { &mut *context.cast::<RowProjection<'_>>() };
+    projection.target[row].extend_from_slice(&projection.source[selected]);
+}
+
+unsafe extern "C" fn push_part(context: *mut std::ffi::c_void, row: usize, selected: usize) {
+    let target = unsafe { &mut *context.cast::<Vec<Vec<usize>>>() };
+    target[row].push(selected);
+}
+
+type LayoutParts<'a> = [&'a [(Scalar, u32)]; 2];
+
+unsafe extern "C" fn read_part(context: *const std::ffi::c_void, side: u32, index: usize) -> LoopLayoutPart {
+    let layouts = unsafe { &*context.cast::<LayoutParts<'_>>() };
+    let (scalar, word) = layouts[side as usize][index];
+    LoopLayoutPart { scalar: scalar as u32, word }
+}
+
+unsafe extern "C" fn read_row(context: *const std::ffi::c_void, index: usize) -> LoopRowInput {
+    let rows = unsafe { &*context.cast::<&[Vec<usize>]>() };
+    let row = &rows[index];
+    LoopRowInput { values: row.as_ptr(), count: row.len() }
+}
+
+fn project_rows(source: &[Vec<usize>], count: usize, emit: impl FnOnce(LoopRowsOutput)) -> Vec<Vec<usize>> {
+    let mut target = vec![Vec::new(); count];
+    let mut projection = RowProjection { source, target: &mut target };
+    emit(LoopRowsOutput {
+        context: std::ptr::from_mut(&mut projection).cast(),
+        append: append_row,
+    });
+    target
+}
+
+pub(super) fn field_rows(source: &[Vec<usize>], selected: &[usize]) -> Vec<Vec<usize>> {
+    project_rows(source, selected.len(), |output| unsafe {
+        loop_field_rows(selected.as_ptr(), selected.len(), output)
+    })
+}
+
+pub(super) fn array_rows(source: &[Vec<usize>], length: u32, width: usize, index: Option<u32>) -> Vec<Vec<usize>> {
+    project_rows(source, width, |output| unsafe {
+        loop_array_rows(length, width, index.is_some().into(), index.unwrap_or_default(), output)
+    })
+}
+
+pub(super) fn layout_rows(source: &Ty, target: &Ty, offset: u32) -> Vec<Vec<usize>> {
+    let layouts: LayoutParts<'_> = [&source.components, &target.components];
+    let layout = LoopLayoutInput {
+        context: std::ptr::from_ref(&layouts).cast(),
+        count: target.components.len(),
+        part: read_part,
+    };
+    let mut rows = vec![Vec::new(); layout.count];
+    let output = LoopRowsOutput { context: std::ptr::from_mut(&mut rows).cast(), append: push_part };
+    unsafe { loop_layout_rows(layout, offset, output) };
+    rows
+}
+
+pub(super) fn layout_covers(source: &Ty, target: &Ty, offset: u32, rows: &[Vec<usize>]) -> bool {
+    let layouts: LayoutParts<'_> = [&source.components, &target.components];
+    let layout = LoopLayoutInput {
+        context: std::ptr::from_ref(&layouts).cast(),
+        count: target.components.len(),
+        part: read_part,
+    };
+    let input = LoopRowsInput { context: std::ptr::from_ref(&rows).cast(), count: rows.len(), read: read_row };
+    unsafe { loop_layout_covers(layout, offset, input) != 0 }
 }
