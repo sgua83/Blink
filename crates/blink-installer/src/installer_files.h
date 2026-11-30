@@ -1,0 +1,6 @@
+module installer_files;
+import installer_payload;
+import blink.windows.path_core;
+
+struct PackResult { u32 error; u32 files; u64 bytes; };
+extern "C" PackResult pack_directory(UnitSpan root,address output,u64 output_units) on cpu;

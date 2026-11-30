@@ -1,4 +1,4 @@
-use std::{env, fs, io, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, slice};
+use std::{env, fs, io, os::windows::ffi::OsStrExt, path::Path, slice};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -11,7 +11,10 @@ impl Bytes {
 }
 
 #[repr(C)]
-struct SourceFile { name: Bytes, path: *const u16, units: u64 }
+struct UnitSpan { data: *const u16, length: u64 }
+
+#[repr(C)]
+pub(super) struct PackResult { error: u32, pub(super) files: u32, pub(super) bytes: u64 }
 
 #[repr(C)]
 struct RawEntry { name: Bytes, data: Bytes }
@@ -26,8 +29,8 @@ struct OpenPayload { content: Buffer, stub_length: u64, entries: u32 }
 struct Cursor { offset: u64, remaining: u32 }
 
 unsafe extern "C" {
-    #[link_name = "installer_payload::pack_files"]
-    fn pack_files(stub: Bytes, files: *const SourceFile, count: u32) -> Buffer;
+    #[link_name = "installer_files::pack_directory"]
+    fn pack_directory(root: UnitSpan, output: *const u16, output_units: u64) -> PackResult;
     #[link_name = "installer_payload::open_payload"]
     fn open_payload(image: Bytes) -> OpenPayload;
     #[link_name = "installer_payload::next_payload_entry"]
@@ -51,28 +54,19 @@ impl Buffer {
         }))
     }
 
-    pub(super) fn as_slice(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.bytes.data, self.bytes.length as usize) }
-    }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) { unsafe { release_payload(self.bytes) }; }
 }
 
-pub(super) fn pack(root: &Path, files: &[PathBuf]) -> super::Result<Buffer> {
-    let names = files.iter().map(|relative| relative.to_str()
-        .map(|name| name.replace('\\', "/"))
-        .ok_or_else(|| super::error("安装文件名不是UTF-8"))).collect::<io::Result<Vec<_>>>()?;
-    let paths = files.iter().map(|relative|
-        root.join(relative).as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()
-    ).collect::<Vec<_>>();
-    let inputs = names.iter().zip(&paths).map(|(name, path)| SourceFile {
-        name: Bytes::borrow(name.as_bytes()), path: path.as_ptr(), units: (path.len() - 1) as u64,
-    }).collect::<Vec<_>>();
-    let stub = fs::read(env::current_exe()?)?;
-    let count = u32::try_from(inputs.len())?;
-    Ok(unsafe { pack_files(Bytes::borrow(&stub), inputs.as_ptr(), count) }.checked()?)
+pub(super) fn pack(root: &Path, destination: &Path) -> io::Result<PackResult> {
+    let input = root.as_os_str().encode_wide().collect::<Vec<_>>();
+    let output = destination.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let span = UnitSpan { data: input.as_ptr(), length: input.len() as u64 };
+    let result = unsafe { pack_directory(span, output.as_ptr(), (output.len() - 1) as u64) };
+    if result.error != 0 { return Err(io::Error::from_raw_os_error(result.error as i32)); }
+    Ok(result)
 }
 
 pub(super) struct Entry<'a> { pub(super) name: &'a str, pub(super) data: &'a [u8] }

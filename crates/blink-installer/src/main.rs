@@ -1,31 +1,16 @@
 #![windows_subsystem = "windows"]
 mod payload;
 mod windows;
-use std::{env, fs::{self, File, OpenOptions}, io::{self, Write}, path::{Path, PathBuf, Component}, process::{Command, ExitCode}};
+use std::{env, fs::{self, OpenOptions}, io, path::{Path, PathBuf, Component}, process::{Command, ExitCode}};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 
 const VERSION: &str = include_str!("../../../VERSION");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn error(text: impl Into<String>) -> io::Error { io::Error::other(text.into()) }
-fn list(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() { list(root, &entry.path(), files)?; }
-        else if entry.file_type()?.is_file() { files.push(entry.path().strip_prefix(root).unwrap().into()); }
-        else { return Err(error("安装包只接受实际文件")); }
-    }
-    Ok(())
-}
 fn pack(root: &Path, output: &Path) -> Result<()> {
-    let mut files = Vec::new();
-    list(root, root, &mut files)?;
-    files.sort();
-    let image = payload::pack(root, &files)?;
-    let mut destination = File::create(output)?;
-    destination.write_all(image.as_slice())?;
-    destination.sync_all()?;
-    println!("PACKED {} files={} bytes={}", output.display(), files.len(), destination.metadata()?.len());
+    let result = payload::pack(root, output)?;
+    println!("PACKED {} files={} bytes={}", output.display(), result.files, result.bytes);
     Ok(())
 }
 

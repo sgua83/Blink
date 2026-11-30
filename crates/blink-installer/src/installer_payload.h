@@ -15,3 +15,4 @@ extern "C" OpenPayload open_payload(PayloadBytes image) on cpu;
 extern "C" PayloadEntry next_payload_entry(PayloadBytes content,inout PayloadCursor cursor) on cpu;
 extern "C" PayloadBuffer pack_files(PayloadBytes stub,address files,u32 count) on cpu;
 extern "C" void release_payload(PayloadBytes bytes) on cpu;
+extern "C" PayloadBuffer read_installer_file(address name,u64 units) on cpu;

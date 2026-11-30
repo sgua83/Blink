@@ -1,4 +1,5 @@
 module blink.windows.directory;
+import blink.windows.file;
 import blink.windows.time;
 
 struct FindData {
@@ -14,8 +15,9 @@ struct FindData {
     array<u16,14> alternate_name;
 };
 
-extern "C" handle FindFirstFileW(address pattern,inout FindData data) on cpu
+extern "C" handle FindFirstFileW(address pattern,write FindData data) on cpu
+    ensures initialized(data,returned != INVALID_HANDLE_VALUE)
     from "KERNEL32.dll";
-extern "C" i32 FindNextFileW(handle search,inout FindData data) on cpu
-    from "KERNEL32.dll";
+extern "C" i32 FindNextFileW(handle search,write FindData data) on cpu
+    ensures initialized(data,returned != 0) from "KERNEL32.dll";
 extern "C" i32 FindClose(handle search) on cpu from "KERNEL32.dll";

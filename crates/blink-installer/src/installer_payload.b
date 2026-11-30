@@ -229,6 +229,28 @@ PayloadStatus stream_file(handle input,inout RawPayload raw) on cpu {
     }
 }
 
+PayloadStatus read_owned_file(address name,u64 units,inout RawPayload raw) on cpu {
+    NativePath path=native_path(name,units,true);
+    if (path.status!=0) { return PayloadStatus(PayloadError::File,path.status); }
+    handle input=CreateFileW(path.name,0x80000000,7,address(),3,0x80,handle());
+    u32 error=input==INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    release_native_path(path);
+    if (input==INVALID_HANDLE_VALUE) { return PayloadStatus(PayloadError::File,error); }
+    PayloadStatus status=stream_file(input,raw);
+    i32 closed=CloseHandle(input);
+    if (status.error!=PayloadError::None) { return status; }
+    if (closed==0) { return PayloadStatus(PayloadError::File,GetLastError()); }
+    return status;
+}
+
+extern "C" PayloadBuffer read_installer_file(address name,u64 units) on cpu {
+    RawPayload raw=RawPayload(address(),0u64,0u64);
+    PayloadStatus status=read_owned_file(name,units,raw);
+    PayloadBytes bytes=PayloadBytes(raw.data,raw.size);
+    if (status.error!=PayloadError::None) { release_payload(bytes); return failed(status.error,status.os_error); }
+    return PayloadBuffer(bytes,PayloadError::None,0);
+}
+
 PayloadStatus append_file(PayloadFile source,inout RawPayload raw) on cpu {
     if (source.name.length>4294967295u64 || !valid_name(source.name)) { return PayloadStatus(PayloadError::Name,0); }
     u64 header=12u64+source.name.length;
@@ -240,16 +262,8 @@ PayloadStatus append_file(PayloadFile source,inout RawPayload raw) on cpu {
     u64 length_field=name_start+source.name.length;
     raw.size+=header;
     u64 start=raw.size;
-    NativePath path=native_path(source.path,source.path_units,true);
-    if (path.status!=0) { return PayloadStatus(PayloadError::File,path.status); }
-    handle input=CreateFileW(path.name,0x80000000,7,address(),3,0x80,handle());
-    u32 error=input==INVALID_HANDLE_VALUE ? GetLastError() : 0;
-    release_native_path(path);
-    if (input==INVALID_HANDLE_VALUE) { return PayloadStatus(PayloadError::File,error); }
-    PayloadStatus status=stream_file(input,raw);
-    i32 closed=CloseHandle(input);
+    PayloadStatus status=read_owned_file(source.path,source.path_units,raw);
     if (status.error!=PayloadError::None) { return status; }
-    if (closed==0) { return PayloadStatus(PayloadError::File,GetLastError()); }
     store_size(raw.data,length_field,raw.size-start);
     return status;
 }
