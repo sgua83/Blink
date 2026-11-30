@@ -3,6 +3,9 @@ import blink.windows.error;
 import blink.windows.path_core;
 import blink.windows.process;
 import blink.windows.system;
+import bootstrap.ast_storage;
+import bootstrap.host_sdk;
+import installer_payload;
 
 extern "C" i32 OpenProcessToken(handle process,u32 access,write handle token) on cpu
     ensures initialized(token,returned!=0) from "ADVAPI32.dll";
@@ -184,4 +187,51 @@ extern "C" InstallerStatus installer_configure_path(address binary,u64 units) on
     i32 closed=RegCloseKey(key);
     if (result.error!=InstallerError::None) { return result; }
     return closed==0 ? result : system_error(u32(closed));
+}
+
+VersionOutput failed_version(VersionError error,u32 code) on cpu {
+    return VersionOutput(PayloadBytes(address(),0u64),error,code);
+}
+
+extern "C" void release_version_output(PayloadBytes output) on cpu {
+    if (output.data!=address()) { release_source(output.data); }
+}
+
+bool matches_version(PayloadBytes text,PayloadBytes expected) on cpu {
+    if (text.length<expected.length) { return false; }
+    u64 end=text.length-expected.length;
+    u64 index=0u64;
+    while (index<expected.length) {
+        u8 report=unsafe_position<u8>(unsafe_address(address_bits(text.data)+end+index));
+        u8 wanted=unsafe_position<u8>(unsafe_address(address_bits(expected.data)+index));
+        if (report!=wanted) { return false; }
+        index+=1u64;
+    }
+    return true;
+}
+
+extern "C" VersionOutput installer_check_version(address tool,u64 units,PayloadBytes expected) on cpu {
+    let arguments=array<u16,10>(u16(45),u16(45),u16(118),u16(101),u16(114),u16(115),u16(105),u16(111),u16(110),u16(0));
+    HostProcessOutput captured=capture_host_process(tool,units,address_of(arguments[0]),10u64,CREATE_NO_WINDOW);
+    if (captured.stderr.data!=address()) { release_source(captured.stderr.data); }
+    PayloadBytes output=PayloadBytes(captured.stdout.data,captured.stdout.length);
+    if (captured.status!=0) {
+        release_version_output(output);
+        return failed_version(VersionError::Process,captured.status);
+    }
+    StorageError capture_error=captured.stdout.error.kind!=0 ? captured.stdout.error : captured.stderr.error;
+    if (capture_error.kind!=0) {
+        release_version_output(output);
+        return failed_version(VersionError::Output,capture_error.native_code);
+    }
+    VersionText report=read_version_text(output);
+    if (!report.valid) {
+        release_version_output(output);
+        return failed_version(VersionError::Text,0);
+    }
+    if (captured.exit_code!=0 || !matches_version(report.bytes,expected)) {
+        release_version_output(output);
+        return failed_version(VersionError::Version,0);
+    }
+    return VersionOutput(output,VersionError::None,0);
 }

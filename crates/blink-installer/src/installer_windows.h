@@ -1,4 +1,5 @@
 module installer_windows;
+import installer_payload;
 
 enum InstallerError:u32 {
     None=0; System=1; RegistryValueType=2; RegistryText=3; InstallPath=4; PathLength=5; Elevation=6;
@@ -12,3 +13,9 @@ extern "C" void installer_message(address text,u32 failed) on cpu;
 extern "C" InstallerStatus installer_replace(address candidate,address destination) on cpu;
 extern "C" InstallerStatus installer_configure_path(address binary,u64 units) on cpu;
 extern "C" InstallerStatus installer_refresh_environment() on cpu;
+
+enum VersionError:u32 { None=0; Process=1; Output=2; Text=3; Version=4; };
+struct VersionOutput { PayloadBytes output; VersionError error; u32 code; };
+// A successful result owns the child's unmodified UTF-8 stdout.
+extern "C" VersionOutput installer_check_version(address tool,u64 units,PayloadBytes expected) on cpu;
+extern "C" void release_version_output(PayloadBytes output) on cpu;

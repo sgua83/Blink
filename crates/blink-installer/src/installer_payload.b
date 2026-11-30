@@ -476,3 +476,16 @@ extern "C" PayloadBytes next_release_file(PayloadBytes names,inout u64 offset) o
     offset+=length;
     return PayloadBytes(result,length);
 }
+
+extern "C" VersionText read_version_text(PayloadBytes text) on cpu {
+    if (!valid_utf8(text)) { return VersionText(PayloadBytes(address(),0u64),false); }
+    u64 start=skip_record_space(text,0u64);
+    u64 end=text.length;
+    while (end>start) {
+        u64 last=end-1u64;
+        while ((filename_byte(text,last)&0xc0)==0x80) { last-=1u64; }
+        if (skip_record_space(PayloadBytes(text.data,end),last)==last) { break; }
+        end=last;
+    }
+    return VersionText(PayloadBytes(payload_at(text.data,start),end-start),true);
+}

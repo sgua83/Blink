@@ -29,3 +29,7 @@ extern "C" RecordIdentity read_release_identity(PayloadBytes record) on cpu;
 // The complete list is validated before its single allocation is transferred.
 extern "C" RecordFiles read_release_files(PayloadBytes record) on cpu;
 extern "C" PayloadBytes next_release_file(PayloadBytes names,inout u64 offset) on cpu;
+
+struct VersionText { PayloadBytes bytes; bool valid; };
+// Returns a trimmed borrow of the validated input.
+extern "C" VersionText read_version_text(PayloadBytes text) on cpu;

@@ -1,9 +1,8 @@
 #![windows_subsystem = "windows"]
 mod payload;
 mod windows;
-use std::{env, fs::{self, OpenOptions}, io, path::{Path, PathBuf}, process::{Command, ExitCode}};
+use std::{env, fs::{self, OpenOptions}, io, path::{Path, PathBuf}, process::ExitCode};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::process::CommandExt;
 
 const VERSION: &str = include_str!("../../../VERSION");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -49,10 +48,7 @@ fn install(package: &payload::Package) -> Result<String> {
             changed = true; fs::write(file, entry.data)?;
         }
         for name in ["bc", "blink", "brun"] {
-            let output = Command::new(root.join(format!("bin/{name}.exe"))).arg("--version").creation_flags(0x08000000).output()?;
-            let text = String::from_utf8(output.stdout)?;
-            if !output.status.success() || !text.trim_end().ends_with(version) { return Err(error(format!("{name}未报告发行版本{version}")).into()); }
-            print!("{text}");
+            payload::check_tool_version(&root.join(format!("bin/{name}.exe")), version)?;
         }
         windows::configure_path(&root.join("bin"))?;
         let candidate = root.join("VERSION.installing"); fs::write(&candidate, package.file("VERSION")?)?;

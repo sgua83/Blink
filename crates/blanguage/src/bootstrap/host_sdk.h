@@ -65,6 +65,8 @@ struct HostProcessOutput {
 // The caller borrows a NUL-terminated executable and consecutive NUL-terminated UTF-16 arguments.
 extern "C" HostProcessOutput run_host_process(address executable, usize units,
     address arguments, usize argument_units) on cpu;
+extern "C" HostProcessOutput capture_host_process(address executable, usize units,
+    address arguments, usize argument_units, u32 flags) on cpu;
 
 struct HostFilePart { address data; usize bytes; };
 

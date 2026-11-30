@@ -764,7 +764,7 @@ address host_command_line(address executable, usize units, address arguments, us
 }
 
 HostChild start_host_child(address executable, usize units, address arguments,
-    usize argument_units, handle stdout, handle stderr) on cpu {
+    usize argument_units, handle stdout, handle stderr, u32 flags) on cpu {
     NativePath path = native_path(executable, units, true);
     if (path.status != 0) { return HostChild(handle(), path.status); }
 
@@ -782,7 +782,7 @@ HostChild start_host_child(address executable, usize units, address arguments,
             if (address_bits(command_line) == 0u64) {
                 child.status = u32(ERROR_NOT_ENOUGH_MEMORY);
             } else {
-                child = create_host_child(path.name,command_line,address(),DETACHED_PROCESS,stdio,handle());
+                child = create_host_child(path.name,command_line,address(),flags,stdio,handle());
                 release_host_wide(command_line);
             }
         }
@@ -804,6 +804,11 @@ extern "C" u32 read_host_stderr(address parameter) on cpu {
 
 extern "C" HostProcessOutput run_host_process(address executable, usize units,
     address arguments, usize argument_units) on cpu {
+    return capture_host_process(executable,units,arguments,argument_units,DETACHED_PROCESS);
+}
+
+extern "C" HostProcessOutput capture_host_process(address executable, usize units,
+    address arguments, usize argument_units, u32 flags) on cpu {
     SourceBytes empty = SourceBytes(address(), 0u64, StorageError(0, 0));
     HostPipe stdout = host_pipe();
     if (stdout.status != 0) { return HostProcessOutput(empty, empty, 0, stdout.status); }
@@ -815,7 +820,7 @@ extern "C" HostProcessOutput run_host_process(address executable, usize units,
     }
 
     HostChild child = start_host_child(executable, units, arguments, argument_units,
-        stdout.write_end, stderr.write_end);
+        stdout.write_end, stderr.write_end, flags);
     CloseHandle(stdout.write_end);
     CloseHandle(stderr.write_end);
     if (child.status != 0) {

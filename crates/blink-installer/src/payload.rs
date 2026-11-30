@@ -162,3 +162,37 @@ impl RecordFiles {
 impl Drop for RecordFiles {
     fn drop(&mut self) { unsafe { release_payload(self.names) }; }
 }
+
+#[repr(C)]
+struct VersionOutput { output: Bytes, error: u32, code: u32 }
+
+unsafe extern "C" {
+    #[link_name = "installer_windows::installer_check_version"]
+    fn check_version(tool: *const u16, units: u64, expected: Bytes) -> VersionOutput;
+    #[link_name = "installer_windows::release_version_output"]
+    fn release_version_output(output: Bytes);
+}
+
+pub(super) fn check_tool_version(tool: &Path, version: &str) -> io::Result<()> {
+    let name = tool.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let result = unsafe { check_version(name.as_ptr(), (name.len() - 1) as u64, Bytes::borrow(version.as_bytes())) };
+    match result.error {
+        0 => {
+            // The native check retains the original stdout after validating the full UTF-8 span.
+            let bytes = unsafe { slice::from_raw_parts(result.output.data, result.output.length as usize) };
+            print!("{}", unsafe { std::str::from_utf8_unchecked(bytes) });
+            Ok(())
+        }
+        1 | 2 if result.code != 0 => Err(io::Error::from_raw_os_error(result.code as i32)),
+        1 | 2 => Err(io::Error::other("无法读取工具版本输出")),
+        3 => Err(io::Error::other("工具版本输出不是UTF-8")),
+        _ => {
+            let name = tool.file_stem().unwrap_or_default().to_string_lossy();
+            Err(io::Error::other(format!("{name}未报告发行版本{version}")))
+        }
+    }
+}
+
+impl Drop for VersionOutput {
+    fn drop(&mut self) { unsafe { release_version_output(self.output) }; }
+}
