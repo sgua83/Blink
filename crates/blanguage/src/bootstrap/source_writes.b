@@ -386,6 +386,49 @@ usize proof_component(address components, usize index) on cpu {
     return unsafe_position<usize>(unsafe_address(address_bits(components) + index * size_of<usize>()));
 }
 
+bool written_element_component(address writes, usize count, usize component) on cpu {
+    usize index = 0u64;
+    while (index < count) {
+        if (proof_component(writes, index) == component) { return true; }
+        index += 1u64;
+    }
+    return false;
+}
+
+void bind_element_origin_row(ElementOriginHost host, usize component, usize target, u32 incoming,
+    address writes, usize count) on cpu
+    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) {
+    host.row(host.context, component);
+    ElementOriginSource origin = host.next(host.context);
+    while (origin.identity != address()) {
+        if (incoming != 0 || origin.element == 0 || !written_element_component(writes, count, origin.component)) {
+            host.keep(host.context, origin.identity, target, incoming);
+        }
+        origin = host.next(host.context);
+    }
+}
+
+extern "C" void bind_element_origins(usize width, address writes, usize count, u32 incoming,
+    ElementOriginHost host) on cpu
+    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) {
+    if (incoming != 0) {
+        usize index = 0u64;
+        while (index < count) {
+            bind_element_origin_row(host, index, proof_component(writes, index), incoming, writes, count);
+            index += 1u64;
+        }
+        return;
+    }
+
+    usize component = 0u64;
+    while (component < width) {
+        if (!written_element_component(writes, count, component)) {
+            bind_element_origin_row(host, component, component, incoming, writes, count);
+        }
+        component += 1u64;
+    }
+}
+
 extern "C" void loop_deferred_components(LoopProofWords layout, LoopProofMetadata metadata,
     LoopProofOutput output) on cpu
     requires nonzero(layout.word) requires nonzero(metadata.range) requires nonzero(output.apply) {

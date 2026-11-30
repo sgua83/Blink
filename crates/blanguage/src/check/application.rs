@@ -4470,26 +4470,112 @@ pub(super) fn each_binding_data(binding:&mut Binding,visit:&mut impl FnMut(usize
         _=>{},
     }
 }
-pub(super) fn element_scope_bindings(bindings:&ElementBindings,width:usize,parent_stored:bool)->ElementBindings {
-    fn parent(id:ValueIdentity)->ValueIdentity {
-        match id {
-            ValueIdentity::ElementComponent(component)=>ValueIdentity::ElementParent(0,component),
-            ValueIdentity::ElementParent(depth,component)=>ValueIdentity::ElementParent(depth+1,component),
-            ValueIdentity::ElementIndex(depth)=>ValueIdentity::ElementIndex(depth+1),
-            other=>other,
+#[repr(C)]
+#[derive(Default)]
+struct ElementOriginSource {
+    identity: *const ValueIdentity,
+    component: usize,
+    element: u32,
+}
+
+#[repr(C)]
+struct ElementOriginHost {
+    context: *mut std::ffi::c_void,
+    row: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> ElementOriginSource,
+    keep: unsafe extern "C" fn(*mut std::ffi::c_void, *const ValueIdentity, usize, u32),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::bind_element_origins"]
+    fn b_bind_element_origins(width: usize, writes: *const usize, count: usize, incoming: u32,
+        host: ElementOriginHost);
+}
+
+fn bind_element_origins(bindings: &mut ElementBindings, proof: &bounds::Proof,
+    registers: Option<&[Reg]>, components: &[usize],
+) {
+    struct Input<'a> {
+        bindings: &'a mut ElementBindings,
+        proof: &'a bounds::Proof,
+        registers: Option<&'a [Reg]>,
+        row: std::slice::Iter<'a, ValueIdentity>,
+        register: Option<ValueIdentity>,
+        current: Option<ValueIdentity>,
+    }
+
+    unsafe extern "C" fn row(context: *mut std::ffi::c_void, component: usize) {
+        let input = unsafe { &mut *context.cast::<Input<'_>>() };
+        let origins = input.proof.origins.get(component).map(|row| row.as_slice()).unwrap_or_default();
+        input.row = origins.iter();
+        input.register = if origins.is_empty() {
+            input.registers.map(|registers| ValueIdentity::Register(registers[component]))
+        } else {
+            None
+        };
+    }
+
+    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> ElementOriginSource {
+        let input = unsafe { &mut *context.cast::<Input<'_>>() };
+        input.current = input.row.next().copied().or_else(|| input.register.take());
+        match input.current.as_ref() {
+            Some(identity @ ValueIdentity::ElementComponent(component)) => ElementOriginSource {
+                identity, component: *component, element: 1,
+            },
+            Some(identity) => ElementOriginSource { identity, ..Default::default() },
+            None => ElementOriginSource::default(),
         }
     }
-    let shifts=bindings.keys().copied().filter(|id|matches!(id,ValueIdentity::ElementComponent(_)|ValueIdentity::ElementParent(..)|ValueIdentity::ElementIndex(_)))
-        .map(|id|(id,parent(id))).collect::<bounds::OutputBindings>();
-    let mut out=bindings.iter().map(|(id,proof)|{
-        if parent_stored&&!matches!(id,ValueIdentity::DatasetContent(..)){(parent(*id),proof.output_bound(&shifts))}
-        else{(*id,proof.clone())}
-    }).collect::<ElementBindings>();
-    let ordinal=ValueIdentity::ElementIndex(0);out.insert(ordinal,bounds::Proof::default().with_identity(ordinal));
-    for component in 0..width {
-        let id=ValueIdentity::ElementComponent(component);
-        out.insert(id,bounds::Proof::default().with_identity(id));
+
+    unsafe extern "C" fn keep(context: *mut std::ffi::c_void, source: *const ValueIdentity, target: usize, incoming: u32) {
+        let source = unsafe { *source };
+        let input = unsafe { &mut *context.cast::<Input<'_>>() };
+        let identity = if incoming != 0 { ValueIdentity::ElementComponent(target) } else { source };
+        input.bindings.entry(source).or_insert_with(|| bounds::Proof::default().with_identity(identity));
     }
+
+    let mut input = Input {
+        bindings, proof, registers, row: [].iter(), register: None, current: None,
+    };
+    let host = ElementOriginHost { context: std::ptr::from_mut(&mut input).cast(), row, next, keep };
+    unsafe { b_bind_element_origins(registers.map_or(0, |slots| slots.len()), components.as_ptr(), components.len(),
+        registers.is_none().into(), host) };
+}
+
+fn install_element_scope_inputs(bindings: &mut ElementBindings, width: usize) {
+    let ordinal = ValueIdentity::ElementIndex(0);
+    bindings.insert(ordinal, bounds::Proof::default().with_identity(ordinal));
+    for component in 0..width {
+        let identity = ValueIdentity::ElementComponent(component);
+        bindings.insert(identity, bounds::Proof::default().with_identity(identity));
+    }
+}
+
+pub(super) fn element_scope_bindings(bindings: &ElementBindings, width: usize, parent_stored: bool) -> ElementBindings {
+    fn parent(id: ValueIdentity) -> ValueIdentity {
+        match id {
+            ValueIdentity::ElementComponent(component) => ValueIdentity::ElementParent(0, component),
+            ValueIdentity::ElementParent(depth, component) => ValueIdentity::ElementParent(depth + 1, component),
+            ValueIdentity::ElementIndex(depth) => ValueIdentity::ElementIndex(depth + 1),
+            other => other,
+        }
+    }
+
+    let mut out = if parent_stored {
+        let shifts = bindings.keys().copied().filter(|id| matches!(id,
+            ValueIdentity::ElementComponent(_) | ValueIdentity::ElementParent(..) | ValueIdentity::ElementIndex(_)))
+            .map(|id| (id, parent(id))).collect::<bounds::OutputBindings>();
+        bindings.iter().map(|(id, proof)| {
+            if matches!(id, ValueIdentity::DatasetContent(..)) {
+                (*id, proof.clone())
+            } else {
+                (parent(*id), proof.output_bound(&shifts))
+            }
+        }).collect()
+    } else {
+        bindings.clone()
+    };
+    install_element_scope_inputs(&mut out, width);
     out
 }
 pub(super) fn element_input_bindings(builder:&mut Builder<'_>,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>,paths:&BTreeSet<residency::Input>,declared:Option<&BTreeMap<residency::Input,(usize,usize)>>)->(ElementBindings,view::Borrow) {
@@ -5242,7 +5328,10 @@ impl Builder<'_> {
                 }
                 let Some(data)=selected_data else{continue;};unsafe { self.world.call(self.expand_current_element_facts(data)).await }?;
                 let current = data.elements.known().map(|elements| std::cell::LazyCell::new(|| {
-                    let old = self.returned_storage(elements);
+                    let old = match elements.view_value() {
+                        Some(value) => std::borrow::Cow::Borrowed(value),
+                        None => std::borrow::Cow::Owned(self.returned_storage(elements)),
+                    };
                     let previous = bounds::Proof::capture(&old);
                     (old, previous)
                 }));
@@ -5275,35 +5364,33 @@ impl Builder<'_> {
                 let mut updated = {
                     let Some(current) = current else { continue; };
                     let (old, previous) = &*current;
-                    let mut updated = old.clone();
-                    updated.constant = None;
-                    let mut bindings=element_scope_bindings(&self.element_owner_bindings(data),old.regs.len(),false);
-                    for component in 0..old.regs.len(){if !components.contains(&component){for id in old.component_origins(component){
-                        if !matches!(id,ValueIdentity::ElementComponent(at) if components.contains(&at)){
-                            bindings.entry(id).or_insert_with(||bounds::Proof::default().with_identity(id));
-                        }
-                    }}}
-                    for id in previous.scalar_identities().into_iter().filter(|id|matches!(id,ValueIdentity::ElementIndex(_))){
-                        bindings.insert(id,bounds::Proof::default().with_identity(id));
-                    }
-                    updated.proof=previous.at_call(&bindings);
-                    let written=if let ElementUpdate::Element{proof:fresh,..}=&update{
-                        let mut bindings=self.element_owner_bindings(data);
-                        for(index,component)in components.iter().enumerate(){
-                            let proof=fresh.project(&[index],components.len());
-                            if proof.known_identity(0).is_some(){
-                                let value=Value{ty:Ty::scalar(data.ty.components[*component].0),regs:vec![0],proof,uniform:false,literal:false,constant:None};
-                                for id in value.component_origins(0){bindings.entry(id).or_insert_with(||bounds::Proof::default().with_identity(ValueIdentity::ElementComponent(*component)));}
-                            }
-                        }
-                        fresh.at_call(&bindings)
+                    let mut bindings = self.element_owner_bindings(data);
+                    let written = if let ElementUpdate::Element { proof: fresh, .. } = &update {
+                        let mut incoming = bindings.clone();
+                        bind_element_origins(&mut incoming, fresh, None, &components);
+                        fresh.at_call(&incoming)
                     } else if matches!(update, ElementUpdate::Bytes { .. }) {
                         let mut proof = bounds::Proof::default();
                         for (target, value) in byte_values.into_iter().enumerate() {
                             proof.assign(&[target], components.len(), value);
                         }
                         proof
-                    } else { bounds::Proof::default() };
+                    } else {
+                        bounds::Proof::default()
+                    };
+                    install_element_scope_inputs(&mut bindings, old.regs.len());
+                    bind_element_origins(&mut bindings, &old.proof, Some(&old.regs), &components);
+                    for id in previous.scalar_identities().into_iter().filter(|id| matches!(id, ValueIdentity::ElementIndex(_))) {
+                        bindings.insert(id, bounds::Proof::default().with_identity(id));
+                    }
+                    let mut updated = Value {
+                        ty: old.ty.clone(),
+                        regs: old.regs.clone(),
+                        proof: previous.at_call(&bindings),
+                        uniform: old.uniform,
+                        literal: old.literal,
+                        constant: None,
+                    };
                     updated.proof.assign(&components,old.regs.len(),written);
                     if let ElementUpdate::WholeFacts(proof)=&update {
                         updated.proof.assign_elements(&components,old.regs.len(),proof);
@@ -5327,11 +5414,6 @@ impl Builder<'_> {
                     if !origins.contains(&identity){origins.push(identity);}
                 }
                 updated.proof.retain_view_borrows(&updated.ty);
-                match data.elements.known_mut(){
-                    Some(returns::Returned::Value(value))=>**value=updated.clone(),
-                    Some(returns::Returned::OwnedValue(value))=>value.value=updated.clone(),
-                    Some(returns::Returned::Dataset(_)|returns::Returned::Unit)|None=>{},
-                }
                 for path in view::resource_paths(&updated.ty){
                     if let Some(inner)=model_data_mut(data.elements.known_mut(),&path){
                         let handle=inner.root.regs[0];let length=inner.length.regs[0];
@@ -5347,6 +5429,9 @@ impl Builder<'_> {
                             inner.elements=ElementFacts::Known(elements);
                         }
                     }
+                }
+                if let Some(value) = data.elements.known_mut().and_then(returns::Returned::view_value_mut) {
+                    *value = updated;
                 }
                 }
             }

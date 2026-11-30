@@ -231,6 +231,17 @@ struct LoopComponentInput { address context; cfn<LoopWriteKind,address,usize> ki
 extern "C" LoopComponentRequest advance_loop_components(inout LoopComponentCursor cursor,
     read LoopComponentOwner owner, usize count, LoopComponentInput writes, u32 same_element) on cpu
     requires nonzero(writes.kind);
+struct ElementOriginSource { address identity; usize component; u32 element; };
+struct ElementOriginHost {
+    address context;
+    cfn<void,address,usize> row;
+    cfn<ElementOriginSource,address> next;
+    cfn<void,address,address,usize,u32> keep;
+};
+extern "C" void bind_element_origins(usize width, address writes, usize count, u32 incoming,
+    ElementOriginHost host) on cpu
+    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep);
+
 struct LoopProofHost {
     address context;
     cfn<void,address> deferred;
