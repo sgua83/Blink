@@ -318,6 +318,8 @@ struct ResourceOutputHost {
     cfn<void,address,usize,address,usize,address,address> emit;
 };
 // The last path segment and its parents are borrowed only during emit.
+// With borrow=0, exclusive callers can update metadata in the selected slot in place.
+// Types and slots remain at their original addresses throughout the traversal.
 extern "C" void visit_return_resources(ResourceOutputSource source, u32 borrow, address context,
     ResourceOutputHost host) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)

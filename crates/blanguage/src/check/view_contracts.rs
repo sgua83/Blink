@@ -403,6 +403,10 @@ unsafe extern "C" {
         context: *mut std::ffi::c_void, host: ResourceOutputHost);
 }
 
+unsafe extern "C" fn resource_output_nonempty(data: *const application::Data) -> u32 {
+    u32::from(unsafe { &*data }.length.maximum() != 0)
+}
+
 pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
     value: &'a returns::Returned,
     visit: impl FnMut(usize, OutputPath<'_>, Option<(&'a application::Data, &'a application::Data)>),
@@ -420,9 +424,6 @@ pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
             model: data.elements.known().map_or(std::ptr::null(), std::ptr::from_ref),
             ty: &data.ty,
         }
-    }
-    unsafe extern "C" fn nonempty(data: *const application::Data) -> u32 {
-        u32::from(unsafe { &*data }.length.maximum() != 0)
     }
     fn walk<'a, F>(value: &'a returns::Returned, borrow: bool, mut visit: F)
     where
@@ -454,17 +455,11 @@ pub(super) fn visit_resource_outputs<'a, const BORROW: bool>(
         };
         unsafe {
             native_visit_return_resources(source, u32::from(borrow), std::ptr::from_mut(&mut visit).cast(),
-                ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty, emit: emit::<F> });
+                ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element, nonempty: resource_output_nonempty, emit: emit::<F> });
         }
     }
 
     walk(value, BORROW, visit);
-}
-
-pub(super) fn resource_output_paths(value: &returns::Returned) -> Vec<ResourcePath> {
-    let mut paths = Vec::new();
-    visit_resource_outputs::<false>(value, |root, path, _| paths.push((root, path.to_vec())));
-    paths
 }
 
 pub(super) fn root_resource(value:&returns::Returned,index:usize)->Option<&application::Data>{match value{
@@ -529,24 +524,88 @@ pub(super) fn write_model_output(model: &mut returns::Returned, output: &ModelOu
     }
 }
 
-pub(super) fn defer_resource_outputs(
-    model: &mut returns::Returned,
-    roots: bool,
-    mut output: impl FnMut(ModelOutput) -> Borrow,
-) {
-    for resource in resource_output_paths(model) {
-        if let Some(data) = resource_output_mut(model, &resource) {
-            if roots {
-                data.root.proof.set_view_borrow(0, output(ModelOutput::Resource(resource.clone())));
-            }
-            if let Some(element) = data.elements.known_mut().and_then(returns::Returned::view_value_mut) {
-                for component in components(&element.ty) {
-                    element.proof.set_view_borrow(component, output(ModelOutput::Element(resource.clone(), component)));
-                }
-            }
+/// Lends each active slot during the synchronous B traversal.
+/// # Safety
+/// The visitor preserves the slot, its type, and the shape and ownership of its descendants.
+pub(super) unsafe fn visit_resource_outputs_mut<F>(model: &mut returns::Returned, mut visit: F)
+where
+    F: FnMut(usize, OutputPath<'_>, &mut application::Data),
+{
+    unsafe extern "C" fn select(
+        model: *const returns::Returned,
+        fields: *const usize,
+        count: usize,
+    ) -> *const application::Data {
+        let fields = unsafe { crate::ir::dataset_indices(fields, count) };
+        let model = unsafe { &mut *model.cast_mut() };
+        application::model_data_mut(Some(model), fields)
+            .map_or(std::ptr::null(), |slot| std::ptr::from_mut(slot).cast_const())
+    }
+
+    unsafe extern "C" fn element(data: *const application::Data) -> ResourceOutputElement {
+        let data = unsafe { &mut **data.cast_mut() };
+        ResourceOutputElement {
+            model: data.elements.known_mut()
+                .map_or(std::ptr::null(), |model| std::ptr::from_mut(model).cast_const()),
+            ty: &data.ty,
         }
     }
+
+    unsafe extern "C" fn emit<F>(
+        context: *mut std::ffi::c_void,
+        ordinal: usize,
+        tail: *const OutputSegment,
+        depth: usize,
+        _root: *const application::Data,
+        data: *const application::Data,
+    ) where
+        F: FnMut(usize, OutputPath<'_>, &mut application::Data),
+    {
+        let Some(data) = (unsafe { data.cast_mut().as_mut() }) else { return; };
+        let visit = unsafe { &mut *context.cast::<F>() };
+        visit(ordinal, OutputPath { tail: unsafe { tail.as_ref() }, depth }, data);
+    }
+
+    let original = std::ptr::from_mut(model);
+    let source = match unsafe { &mut *original } {
+        returns::Returned::Dataset(data) => ResourceOutputSource {
+            model: std::ptr::from_mut(data).cast(),
+            ty: std::ptr::null(),
+        },
+        returns::Returned::OwnedValue(value) => ResourceOutputSource {
+            model: original.cast(),
+            ty: &value.value.ty,
+        },
+        _ => return,
+    };
+    // Each selected slot is in its own original box, or is the single dataset root.
+    // The consumer only updates proof metadata. The B traversal still uses the same slots after emit.
+    unsafe {
+        native_visit_return_resources(source, 0, std::ptr::from_mut(&mut visit).cast(),
+            ResourceOutputHost { types: crate::ir::DATASET_PATH_TYPES, select, element,
+                nonempty: resource_output_nonempty, emit: emit::<F> });
+    }
 }
+
+pub(super) fn defer_resource_outputs(
+    model: &mut returns::Returned, roots: bool, mut output: impl FnMut(ModelOutput) -> Borrow,
+) {
+    // Only proof fields change while B visits the original slots.
+    unsafe { visit_resource_outputs_mut(model, |ordinal, path, data| {
+        let resource = || (ordinal, path.to_vec());
+        if roots {
+            let borrow = output(ModelOutput::Resource(resource()));
+            data.root.proof.set_view_borrow(0, borrow);
+        }
+        if let Some(element) = data.elements.known_mut().and_then(returns::Returned::view_value_mut) {
+            for component in components(&element.ty) {
+                let borrow = output(ModelOutput::Element(resource(), component));
+                element.proof.set_view_borrow(component, borrow);
+            }
+        }
+    }) };
+}
+
 fn disjoint(a:&Borrow,b:&Borrow,independent:&BTreeSet<LoopInput>,active:&BTreeSet<usize>)->bool {
     if !a.calls.is_empty()||!b.calls.is_empty(){return false;}
     if a.sources.is_empty()&&b.sources.is_empty()&&!a.inputs.is_empty()&&!b.inputs.is_empty()

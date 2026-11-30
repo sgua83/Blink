@@ -3217,32 +3217,43 @@ impl Builder<'_> {
             capture(proof,uniform,owner.ty(),CapturePositions::Binding(&positions), index, resources);
             if capture_kind==Capture::Write && let Binding::OwnedValue(owner)=binding{owner.value.constant=None;}
         }
-        for binding in self.env.values_mut(){application::each_binding_data(binding,&mut|_,_,data|{
-            let source=view::resource_borrow(data);let fields=view::resource_paths(&data.ty);
-            let paths=std::iter::once(None).chain(data.elements.known().map(view_contracts::resource_output_paths).into_iter().flatten().map(Some)).collect::<Vec<_>>();
-            for path in paths {
-                let(borrow,selected)=match path {
-                    None=>(source.clone(),&mut *data),
-                    Some(resource)=>{
-                        let(root,path)=&resource;
-                        let mut borrow=view::Borrow::element(source.clone(),fields[*root].clone(),None);
-                        for fields in path{borrow=view::Borrow::element(borrow,fields.clone(),None);}
-                        let Some(selected)=data.elements.known_mut().and_then(|model|view_contracts::resource_output_mut(model,&resource))else{continue;};(borrow,selected)
-                    },
+        for binding in self.env.values_mut() {
+            application::each_binding_data(binding, &mut |_, _, data| {
+                let source = view::resource_borrow(data);
+                let fields = view::resource_paths(&data.ty);
+                let mut capture_selected = |selected: &mut application::Data, borrow: view::Borrow| {
+                    if selected.ownership == application::Ownership::Moved { return; }
+                    selected.prefixes.clear();
+                    let layout = Layout::of(&selected.ty);
+                    let borrow = Arc::new(borrow);
+                    let resources = view::resource_paths(&selected.ty).into_iter()
+                        .filter(|fields| application::model_data(selected.elements.known(), fields).is_some())
+                        .collect();
+                    if let Some(value) = selected.elements.known_mut().and_then(returns::Returned::view_value_mut) {
+                        let positions = CapturePositions::Element { borrow: &borrow, layout: &layout };
+                        value.proof = bounds::Proof::capture(value);
+                        capture(&mut value.proof, &mut value.uniform, &value.ty, positions,
+                            Some(bounds::Operand::Value(ValueIdentity::ElementIndex(0))), resources);
+                        if writing {
+                            value.constant = None;
+                            value.proof = bounds::Proof::capture(value);
+                        }
+                    }
                 };
-                if selected.ownership==application::Ownership::Moved{continue;}
-                selected.prefixes.clear();
-                let layout=Layout::of(&selected.ty);let borrow=Arc::new(borrow);
-                let resources=view::resource_paths(&selected.ty).into_iter().filter(|fields|application::model_data(selected.elements.known(),fields).is_some()).collect();
-                if let Some(value)=selected.elements.known_mut().and_then(returns::Returned::view_value_mut){
-                    let positions = CapturePositions::Element { borrow: &borrow, layout: &layout };
-                    value.proof = bounds::Proof::capture(value);
-                    capture(&mut value.proof, &mut value.uniform, &value.ty, positions,
-                        Some(bounds::Operand::Value(ValueIdentity::ElementIndex(0))), resources);
-                    if writing { value.constant = None; value.proof = bounds::Proof::capture(value); }
+
+                capture_selected(data, source.clone());
+                if let Some(model) = data.elements.known_mut() {
+                    // Capturing changes only the visited slot's metadata.
+                    unsafe { view_contracts::visit_resource_outputs_mut(model, |root, path, selected| {
+                        let mut borrow = view::Borrow::element(source.clone(), fields[root].clone(), None);
+                        for fields in path.to_vec() {
+                            borrow = view::Borrow::element(borrow, fields, None);
+                        }
+                        capture_selected(selected, borrow);
+                    }) };
                 }
-            }
-        });}
+            });
+        }
         snapshots
     }
     pub(super) async fn call_address_memory(&mut self,memory:impl IntoIterator<Item=(view::Borrow,Option<Access>)>,span:Span)->Result<usize> {
