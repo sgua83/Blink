@@ -1,9 +1,9 @@
 //! B owns layout and rebasing for both reports and native outputs.
 //! Native output writes the selected COFF bytes directly into its own sections.
-use super::{Result, Selected, pe};
+use super::{Result, Selected};
 use crate::{
     names::ModuleName,
-    native::{ModuleCode, ModuleRelocation, ModuleSection, ModuleTarget},
+    native::{CoffRelocationStatus, ModuleCode, ModuleRelocation, ModuleSection, ModuleTarget},
     object::{LinkSectionBytes, Relocation, SectionData, Target, stack::{self, Call, CallTarget}},
 };
 use std::collections::BTreeMap;
@@ -92,9 +92,69 @@ pub(super) fn module(
     Ok(ModuleCode { sections, symbols: defined })
 }
 
+#[repr(C)]
+struct PeLinkSource {
+    rows: *const CombineSection,
+    row_count: usize,
+    groups: *const CombineGroup,
+    group_count: usize,
+    relocations: *mut CombineRelocation,
+    relocation_count: usize,
+    import_count: usize,
+    absolute_count: usize,
+    stack_reserve: u64,
+}
+
+#[repr(C)]
+struct PeOutput {
+    context: *mut std::ffi::c_void,
+    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut u8,
+}
+
+#[repr(C)]
+struct PeWriteResult {
+    error: u64,
+    status: CoffRelocationStatus,
+    kind: u32,
+    length: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.pe::link"]
+    fn write_pe(source: PeLinkSource, output: PeOutput) -> PeWriteResult;
+}
+
+unsafe extern "C" fn reserve_pe(context: *mut std::ffi::c_void, bytes: usize) -> *mut u8 {
+    let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+    match output.try_reserve_exact(bytes) {
+        Ok(()) => output.as_mut_ptr(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 pub(super) fn link_pe(objects: Vec<Selected<LinkSectionBytes<'_>>>, stack_reserve: u64) -> Result<Vec<u8>> {
     let Prepared { rows, groups, mut relocations, plan, .. } = prepare(&objects, &[], extent, true)?;
-    pe::link(&rows, &groups, &mut relocations, &plan, stack_reserve)
+    let source = PeLinkSource {
+        rows: rows.as_ptr(), row_count: rows.len(),
+        groups: groups.as_ptr(), group_count: groups.len(),
+        relocations: relocations.as_mut_ptr(), relocation_count: relocations.len(),
+        import_count: plan.imports, absolute_count: plan.absolutes, stack_reserve,
+    };
+    let mut output = Vec::new();
+    // The synchronous writer borrows the final capacity and initializes the file on success.
+    let destination = PeOutput { context: std::ptr::from_mut(&mut output).cast(), reserve: reserve_pe };
+    let written = unsafe { write_pe(source, destination) };
+    match written.error {
+        0 => {}
+        1 => return Err("PE映像或节目录超出格式范围".into()),
+        2 => return Err("重定位引用未知节".into()),
+        3 => return Err("无法分配PE链接工作区或输出缓冲".into()),
+        4 => return Err("应用目标文件缺少展开信息".into()),
+        code => return Err(format!("PE格式生成失败 {code}").into()),
+    }
+    written.status.result(written.kind)?;
+    unsafe { output.set_len(written.length); }
+    Ok(output)
 }
 
 pub(super) fn report(

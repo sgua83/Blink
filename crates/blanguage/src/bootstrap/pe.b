@@ -3,6 +3,36 @@ module bootstrap.pe;
 import blink.windows.coff;
 import bootstrap.combine;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address memory) on cpu from "KERNEL32.dll";
+
+const u64 IMPORT_BYTES=64u64;
+struct PeSection {
+    u64 rva;u64 data_offset;u64 relocation_start;
+};
+// Compacted rows reuse the relocation index for a relative thunk. Only a
+// DLL's first written row retains its DLL source and directory location.
+struct PeImport {
+    address dll;u64 dll_length;address name;u64 name_length;u64 relocation_or_thunk;
+    u64 hint;u64 dll_at;u64 directory;
+};
+// The original order is used only for sorting. Layout then stores the
+// exclusive end index in the first row of each page.
+struct PeAbsolute {u64 location;u64 order_or_page_end;};
+struct PeInput {
+    address sections;u64 group_count;address relocations;
+    address imports;u64 import_count;address absolutes;u64 absolute_count;u64 stack_reserve;
+};
+struct PeLayout {
+    u64 length;u64 header;u64 idata;u64 idata_length;u64 import_directory_size;u64 import_count;
+    u64 iat_start;u64 iat_size;u64 reloc;u64 reloc_length;u64 pdata;u64 pdata_length;
+    u64 section_count;u64 image_size;u64 image_base;u64 error;
+    u64 idata_file;u64 reloc_file;u64 uninitialized;
+};
+struct PeRelocationResult { u32 status; u32 kind; };
+
+
 u64 align(u64 n,u64 by) on cpu requires nonzero(by) {return ((n+by-1u64)/by)*by;}
 PeSection section_at(PeInput input,u64 i) on cpu {return unsafe_position<PeSection>(unsafe_address(address_bits(input.sections)+i*size_of<PeSection>()));}
 void section_put(PeInput input,u64 i,PeSection value) on cpu {unsafe_position<PeSection>(unsafe_address(address_bits(input.sections)+i*size_of<PeSection>()))=value;}
@@ -166,7 +196,7 @@ void pack_relocations(PeInput input,u64 relocation_count) on cpu {
     }
 }
 
-extern "C" PeLayout layout(PeInput input,address rows,address groups,u64 relocation_count) on cpu {
+PeLayout layout(PeInput input,address rows,address groups,u64 relocation_count) on cpu {
     PeLayout result=invalid(0u64);
     // The generated import section and optional base relocation section follow the data groups.
     result.section_count=1u64+(input.absolute_count==0u64 ? 0u64 : 1u64);
@@ -347,7 +377,7 @@ void encode_headers(PeInput input,PeLayout layout,address rows,address groups,ad
     }
 }
 
-extern "C" PeRelocationResult encode(PeInput input,PeLayout layout,address rows,address groups,u64 row_count,address output) on cpu {
+PeRelocationResult encode(PeInput input,PeLayout layout,address rows,address groups,u64 row_count,address output) on cpu {
     encode_headers(input,layout,rows,groups,output);
     address payload=unsafe_address(address_bits(output)+layout.header);
     u64 i=0u64;
@@ -360,4 +390,31 @@ extern "C" PeRelocationResult encode(PeInput input,PeLayout layout,address rows,
         i+=1u64;
     }
     return relocate_sections(input,groups,layout.image_base,payload);
+}
+
+extern "C" PeWriteResult link(PeLinkSource source, PeOutput output) on cpu
+    requires nonzero(output.reserve) {
+    u64 section_bytes=source.group_count*size_of<PeSection>();
+    u64 import_bytes=source.import_count*size_of<PeImport>();
+    u64 temporary_bytes=section_bytes+import_bytes+source.absolute_count*size_of<PeAbsolute>();
+    handle heap=GetProcessHeap();
+    address temporary=HeapAlloc(heap,0,temporary_bytes);
+    if(temporary==address()){return PeWriteResult(3u64,0,0,0u64);}
+    u64 start=address_bits(temporary);
+    PeInput input=PeInput(temporary,source.group_count,source.relocations,
+        unsafe_address(start+section_bytes),source.import_count,
+        unsafe_address(start+section_bytes+import_bytes),source.absolute_count,source.stack_reserve);
+    PeLayout planned=layout(input,source.rows,source.groups,source.relocation_count);
+    PeWriteResult result=PeWriteResult(planned.error,0,0,0u64);
+    if(planned.error==0u64){
+        address file=output.reserve(output.context,planned.length);
+        if(file==address()){
+            result=PeWriteResult(3u64,0,0,0u64);
+        }else{
+            PeRelocationResult relocation=encode(input,planned,source.rows,source.groups,source.row_count,file);
+            result=PeWriteResult(0u64,relocation.status,relocation.kind,planned.length);
+        }
+    }
+    HeapFree(heap,0,temporary);
+    return result;
 }

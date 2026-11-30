@@ -7,7 +7,6 @@ pub(crate) use selection::{RootView, bind_root_contracts};
 mod msvc;
 mod imports;
 pub use imports::host_archive;
-mod pe;
 mod resources;
 pub(crate) mod native;
 use crate::{
