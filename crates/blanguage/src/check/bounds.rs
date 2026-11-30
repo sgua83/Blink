@@ -1080,19 +1080,14 @@ impl Proof {
         }
     }
     pub(super) fn unsigned_shifted(&self, range: (IntegerWide, IntegerWide)) -> Self {
-        let scalar = Scalar::U32;
         Self {
-            ranges: vec![arithmetic_ranges("+", scalar,
-                &self.range_set(0).cast(scalar,scalar,self.nonzero.get(0)==Some(&true)),
-                &integer::project(range, 0, scalar.bit_width()))],
+            ranges: vec![range_sets::loop_shift(self.interval_source(0), range, self.nonzero.first() == Some(&true))],
             ..Self::default()
         }
     }
     pub(super) fn unsigned_reflected(&self, amount: u32) -> Self {
-        let amount = Bits::from(amount);
         Self {
-            ranges: vec![arithmetic_ranges("-", Scalar::U32,
-                &ScalarRanges::interval(amount, amount), &self.range_set(0))],
+            ranges: vec![range_sets::loop_reflect(self.interval_source(0), amount)],
             ..Self::default()
         }
     }

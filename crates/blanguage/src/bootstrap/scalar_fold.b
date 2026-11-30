@@ -1451,6 +1451,42 @@ u64 range_set_parts(address output,cfn<void,address,BitRange> push,IntegerRangeP
     if(pieces.count>1){push(output,pieces.second);}
     return u64(pieces.count);
 }
+void loop_ranges(RangeInput input, address output, IntegerRangePieces operand,
+    u32 nonzero, bool reflected) on cpu requires nonzero(input.get) {
+    RangeSetOutput storage = RangeSetOutput(c_function(proof_range_get), c_function(proof_range_set),
+        c_function(proof_range_push));
+    u64 count = 0u64;
+    u64 index = 0u64;
+    while (index < input.count) {
+        BitRange value = input.get(input.values, index);
+        if (reflected) {
+            count += range_set_parts(output, storage.push,
+                integer_range(IntegerRangeOperation::Subtract, 32, 0, operand.first, value));
+        } else {
+            BitRange clipped = BitRange(max(value.lower, u64(nonzero)), min(value.upper, 4294967295u64));
+            if (clipped.lower <= clipped.upper) {
+                count += range_set_parts(output, storage.push,
+                    integer_range(IntegerRangeOperation::Add, 32, 0, clipped, operand.first));
+                if (operand.count == 2) {
+                    count += range_set_parts(output, storage.push,
+                        integer_range(IntegerRangeOperation::Add, 32, 0, clipped, operand.second));
+                }
+            }
+        }
+        index += 1u64;
+    }
+    proof_range_truncate(output, range_set_normalize(output, count, storage));
+}
+
+extern "C" void loop_shift_ranges(RangeInput input, address output, IntegerWide lower, IntegerWide upper,
+    u32 nonzero) on cpu requires nonzero(input.get) {
+    loop_ranges(input, output, integer_range_project(32, 0u64, lower, upper), nonzero, false);
+}
+
+extern "C" void loop_reflect_ranges(RangeInput input, address output, u32 amount) on cpu requires nonzero(input.get) {
+    loop_ranges(input, output, range_single(u64(amount), u64(amount)), 0, true);
+}
+
 RangeSetCastStep range_set_cast_step(RangeSetCastInfo query) on cpu {
     return RangeSetCastStep(query.source_width,query.source_signed,query.target_width,query.same,query.target_bias);
 }

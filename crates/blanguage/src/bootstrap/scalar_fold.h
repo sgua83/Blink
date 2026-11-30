@@ -178,6 +178,9 @@ extern "C" void proof_range_drop(address storage) on cpu;
 extern "C" u64 proof_range_append(address storage, address source) on cpu;
 extern "C" void proof_range_collect(address input, cfn<RangeSetNext,address> pull, address storage) on cpu
     requires nonzero(pull);
+extern "C" void loop_shift_ranges(RangeInput input, address output, IntegerWide lower, IntegerWide upper,
+    u32 nonzero) on cpu requires nonzero(input.get);
+extern "C" void loop_reflect_ranges(RangeInput input, address output, u32 amount) on cpu requires nonzero(input.get);
 struct IntegerBinaryProof {
     IntegerRangeOperation operation;
     u32 width;

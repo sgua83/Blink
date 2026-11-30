@@ -1,5 +1,6 @@
 //! Borrows of the canonical scalar interval records owned by B.
 use super::{Bits, CallBindings, IntegerExpression, IntegerOperation, Operand, Scalar, ScalarRanges, ValueIdentity};
+use super::integer::Wide;
 use std::{ffi::c_void, ops::Deref, ptr, slice};
 use crate::ir::scalar_ranges::{self, BitPattern as Pattern, BitRange as Range, Pair, RangeInput};
 type Slot=*mut c_void;
@@ -406,6 +407,10 @@ unsafe extern "C" {
     fn counts(input: RangeInput, output: Slot, host: Output, width: u32, bias: u64) -> usize;
     #[link_name="bootstrap.scalar_fold::range_set_map"]
     fn mapped(input: RangeInput, operation: Slot, invoke: Invoke, output: Slot, host: Output) -> usize;
+    #[link_name = "bootstrap.scalar_fold::loop_shift_ranges"]
+    fn shift_loop_u32(input: RangeInput, output: Slot, lower: Wide, upper: Wide, nonzero: u32);
+    #[link_name = "bootstrap.scalar_fold::loop_reflect_ranges"]
+    fn reflect_loop_u32(input: RangeInput, output: Slot, amount: u32);
     #[link_name="bootstrap.scalar_fold::range_set_integer_binary"]
     fn integer_binary(left: RangeInput, right: RangeInput, right_counts: RangeInput,
         output: Slot, host: Output, proof: BinaryProof) -> BinaryResult;
@@ -501,6 +506,15 @@ pub(super) fn covers_element(
     })
 }
 pub(super) fn without(values:&[Range],value:u64)->ScalarRanges {inputs(values,&[],|s,n,_|output(|o|unsafe{excluded(s,n,read,o,push,value)}))}
+pub(super) fn loop_shift(values: &[Range], (lower, upper): (Wide, Wide), nonzero: bool) -> ScalarRanges {
+    output(|out| unsafe {
+        shift_loop_u32(RangeInput::records(values, read_record), out, lower, upper, u32::from(nonzero))
+    })
+}
+pub(super) fn loop_reflect(values: &[Range], amount: u32) -> ScalarRanges {
+    output(|out| unsafe { reflect_loop_u32(RangeInput::records(values, read_record), out, amount) })
+}
+
 pub(super) fn cast(values:&[Range],source:Scalar,target:Scalar,nonzero:bool)->ScalarRanges {
     let query = Cast::new(source, target, nonzero);
     inputs(values,&[],|s,n,_|normalized_output(|o,h|unsafe{converted(s,n,read,o,h,query)}))

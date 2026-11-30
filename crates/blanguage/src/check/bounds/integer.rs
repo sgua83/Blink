@@ -195,8 +195,6 @@ unsafe extern "C" {
     ) -> TileNonzeroBound;
     #[link_name = "bootstrap.scalar_fold::integer_range_tile_sum"]
     fn evaluate_tile_sum(width: u32, signed: u32, values: Range, lanes: TileSumLanes) -> Pieces;
-    #[link_name = "bootstrap.scalar_fold::integer_range_project"]
-    fn project_values(width: u32, bias: Bits, lower: Wide, upper: Wide) -> Pieces;
 }
 pub(super) fn unary(operation: Unary, scalar: Scalar, value: (Bits, Bits)) -> ScalarRanges {
     decoded(unsafe {
@@ -241,6 +239,3 @@ pub(super) fn tile_sum(
     })
 }
 
-pub(super) fn project((lower, upper): (Wide, Wide), bias: Bits, width: u32) -> ScalarRanges {
-    decoded(unsafe { project_values(width, bias, lower, upper) })
-}
