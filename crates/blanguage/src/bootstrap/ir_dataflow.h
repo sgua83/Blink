@@ -233,8 +233,6 @@ struct ReductionHost {
  cfn<RewriteSpan,address,usize,Node,usize> clone;
  RewriteHost rewrite;
  cfn<void,address,usize,usize> push_root;
- cfn<address,usize> alloc_uniform;
- cfn<void,address,usize> release_uniform;
  cfn<Span,address,usize> open_part;
  cfn<void,address,usize,address,u32,usize> hoist;
  cfn<void,address,address> move_instruction;
@@ -244,7 +242,7 @@ struct ReductionHost {
 
 extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitions) on cpu
  requires nonzero(ir.inspect);
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.alloc_uniform) requires nonzero(host.release_uniform) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.move_instruction) requires nonzero(host.close_part) requires nonzero(host.value_flow);
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.move_instruction) requires nonzero(host.close_part) requires nonzero(host.value_flow);
 
 // Complete Select control borrows one original Stage. Scratch is overwritten
 // before every plan; output rows live only until that branch is emitted.

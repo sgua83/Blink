@@ -17,8 +17,6 @@ struct Host {
     clone: unsafe extern "C" fn(*mut c_void, usize, Node, usize) -> crate::ir::rewrite::Span,
     rewrite: crate::ir::rewrite::Host,
     push_root: unsafe extern "C" fn(*mut c_void, usize, Reg),
-    alloc_uniform: extern "C" fn(usize) -> *mut u8,
-    release_uniform: unsafe extern "C" fn(*mut u8, usize),
     open_part: unsafe extern "C" fn(*mut c_void, usize) -> BlockSpan,
     hoist: unsafe extern "C" fn(*mut c_void, usize, *mut Inst, u32, usize),
     move_instruction: unsafe extern "C" fn(*mut Inst, *mut Inst),
@@ -35,7 +33,7 @@ struct State<'a> {
 impl State<'_> {
     fn host(&mut self) -> Host {
         Host { ir: crate::ir::dataflow::HOST, context: ptr::from_mut(self).cast(),
-            header, clone, rewrite: crate::ir::rewrite::HOST, push_root, alloc_uniform, release_uniform,
+            header, clone, rewrite: crate::ir::rewrite::HOST, push_root,
             open_part, hoist, move_instruction, close_part, value_flow }
     }
 }
@@ -71,14 +69,6 @@ fn root_values(kernel: &mut ReductionParts, root: usize) -> &mut Vec<Reg> {
 unsafe extern "C" fn push_root(context: *mut c_void, root: usize, reg: Reg) {
     root_values(unsafe { &mut (*context.cast::<State<'_>>()).kernel }, root).push(reg);
 }
-extern "C" fn alloc_uniform(count: usize) -> *mut u8 {
-    Box::into_raw(vec![0u8; count].into_boxed_slice()).cast()
-}
-
-unsafe extern "C" fn release_uniform(buffer: *mut u8, count: usize) {
-    unsafe { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(buffer, count))); }
-}
-
 unsafe extern "C" fn open_part(context: *mut c_void, part: usize) -> BlockSpan {
     let code = unsafe { &mut (*context.cast::<State<'_>>()).kernel.parts[part - 1] };
     let span = unsafe { instruction_span(code) };

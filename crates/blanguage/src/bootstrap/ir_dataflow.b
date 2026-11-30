@@ -810,7 +810,7 @@ extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitio
  }
 }
 
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.alloc_uniform) requires nonzero(host.release_uniform) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.move_instruction) requires nonzero(host.close_part) requires nonzero(host.value_flow) {
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.move_instruction) requires nonzero(host.close_part) requires nonzero(host.value_flow) {
  View source=host.ir.inspect(input.source);
  if(input.identity!=0){
   host.clone(host.context,1u64,source.left,0u64);
@@ -841,11 +841,11 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu
   index+=1u64;
  }
  reduction_copy_roots(host.ir.inspect(combine.right).first,base.registers,5u64,host);
- usize register_count=host.header(host.context).registers;
- address uniform=host.alloc_uniform(register_count);
+ ReadStorage uniform=ReadStorage(address(),0u64);
+ reserve_reads(uniform,host.header(host.context).registers,size_of<u8>(),READ_HEAP_ZERO);
  usize partition=1u64;
- while(partition<4u64){reduction_extract_part(partition,uniform,host);partition+=1u64;}
- host.release_uniform(uniform,register_count);
+ while(partition<4u64){reduction_extract_part(partition,uniform.data,host);partition+=1u64;}
+ release_reads(uniform);
  host.value_flow(host.context);
 }
 
