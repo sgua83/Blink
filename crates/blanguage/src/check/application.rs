@@ -4603,6 +4603,23 @@ unsafe extern "C" fn element_coverage_complete(context: *const c_void) -> u32 {
     u32::from(query.condition.truth_in(query.path) == Some(true))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum DatasetModelAction { Replace, Project, Merge }
+
+#[repr(C)]
+struct DatasetModelWrite {
+    action: DatasetModelAction,
+    precise: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::dataset_model_write"]
+    fn dataset_model_write(scopes: usize, exact: u32, projected: usize) -> DatasetModelWrite;
+    #[link_name = "bootstrap.source_writes::limit_dataset_model_write"]
+    fn limit_dataset_model_write(action: DatasetModelAction, minimum: u32, maximum: u32) -> DatasetModelAction;
+}
+
 fn install_element_scope_inputs(bindings: &mut ElementBindings, width: usize) {
     let ordinal = ValueIdentity::ElementIndex(0);
     bindings.insert(ordinal, bounds::Proof::default().with_identity(ordinal));
@@ -5522,10 +5539,13 @@ impl Builder<'_> {
         }
         Ok(())
     }
-    fn projected_element_model(&mut self, model: &returns::Returned, projection: &[usize]) -> returns::Returned {
-        projection.iter().fold(model.clone(), |model, field| match model {
-            returns::Returned::OwnedValue(parent) => self.unpack_record(&parent, *field),
-            model => returns::Returned::value(self.record_component(&self.returned_storage(&model), *field)),
+    fn projected_element_model<'a>(&mut self, model: &'a returns::Returned, projection: &[usize]) -> std::borrow::Cow<'a, returns::Returned> {
+        use std::borrow::Cow;
+        projection.iter().fold(Cow::Borrowed(model), |model, field| {
+            Cow::Owned(match model.as_ref() {
+                returns::Returned::OwnedValue(parent) => self.unpack_record(parent, *field),
+                value => returns::Returned::value(self.record_component(&self.returned_storage(value), *field)),
+            })
         })
     }
     fn replace_element_model(&self, stored: &mut returns::Returned, projection: &[usize], fresh: returns::Returned) {
@@ -5568,43 +5588,64 @@ impl Builder<'_> {
         }
         Ok(())
     }
-    pub(super) async fn apply_application_dataset_model(&mut self,reference:&DataReference,model:ElementFacts)->Result<()>{
-        let resource=view::resource_borrow(&reference.data);let names=self.env.keys().cloned().collect::<Vec<_>>();
-        for name in names{
-            let mut binding=self.env[&name].clone();
-            for index in 0..binding_element_count(&binding){
-                let Some(data)=binding_element_data_mut(&mut binding,index)else{continue;};
-                let scopes=self.application_element_scopes(&reference.sources,&resource,data,(&self.path,&self.env));let unique=scopes.len()==1;
-                for(scope,mut complete,_)in scopes{
-                    let count=scope.len()+1;
-                    let qualifier=if unique&&complete{bounds::Condition::constant(true)}else{bounds::Condition::default()};
-                    let selection=self.element_selection(reference.data.place.as_ref(),1,scope.len(),|_,_,_|{});
-                    let selected=qualifier.logical(match selection{Some(selection)=>selection.condition(),None=>bounds::Condition::default()},false);
-                    let mut selected_data=Some(&mut *data);
-                    for fields in scope{selected_data=match selected_data{
-                        Some(data)=>{unsafe { self.world.call(self.expand_current_element_facts(data)).await }?;complete&=data.length.minimum()==1&&data.length.maximum()==1;model_data_mut(data.elements.known_mut(),&fields)},
-                        None=>None,
-                    };}
-                    let Some(data)=selected_data else{continue;};
-                    if reference.projection.is_empty()&&unique&&complete{
-                        data.elements=model.clone().map(&mut |model|self.capture_element_model(data,&reference.projection,*model,None),&mut |when|when);continue;
+    pub(super) async fn apply_application_dataset_model(&mut self, reference: &DataReference, model: ElementFacts) -> Result<()> {
+        let resource = view::resource_borrow(&reference.data);
+        let names = self.env.keys().cloned().collect::<Vec<_>>();
+        for name in names {
+            let mut binding = self.env[&name].clone();
+            for index in 0..binding_element_count(&binding) {
+                let Some(root) = binding_element_data_mut(&mut binding, index) else { continue; };
+                let scopes = self.application_element_scopes(&reference.sources, &resource, root, (&self.path, &self.env));
+                let scope_count = scopes.len();
+                for (scope, exact, _) in scopes {
+                    let parents = scope.len();
+                    let write = unsafe { dataset_model_write(scope_count, u32::from(exact), reference.projection.len()) };
+                    let mut action = write.action;
+                    let mut selected_data = Some(&mut *root);
+                    for fields in scope {
+                        let Some(parent) = selected_data else { break; };
+                        unsafe { self.world.call(self.expand_current_element_facts(parent)).await }?;
+                        if action != DatasetModelAction::Merge {
+                            action = unsafe { limit_dataset_model_write(action, parent.length.minimum(), parent.length.maximum()) };
+                        }
+                        selected_data = model_data_mut(parent.elements.known_mut(), &fields);
                     }
-                    let incoming=unsafe { self.world.call(self.element_model(reference.element_layout().1,&model,(&reference.residency,&reference.projection),self.scope.span())).await }?;let model=incoming.as_ref();
-                    let mut fresh=self.capture_element_model(data,&reference.projection,model.clone(),None);
-                    if reference.projection.is_empty()&&unique&&complete{data.elements=application::ElementFacts::Known(fresh);continue;}
-                    // A real partial write supplies new facts; only its enclosing model is materialized.
-                    // Invalidating absent facts above does not manufacture an unknown element tree.
-                    if data.elements.known().is_none(){data.elements=application::ElementFacts::Known(unsafe { self.world.call(self.element_model(&data.ty,&data.elements,(&data.residency,&[]),self.scope.span())).await }?);}
-                    let stored=data.elements.known_mut().unwrap();
-                    if !unique||!complete{
-                        let incoming=fresh.clone();let previous=self.projected_element_model(stored,&reference.projection);
-                        fresh.join(previous.clone(),true,None);
-                        residency::select_elements(&mut fresh,&incoming,&previous,&selected,count);
+                    let Some(data) = selected_data else { continue; };
+                    if action == DatasetModelAction::Replace {
+                        data.elements = model.clone().map(
+                            &mut |value| self.capture_element_model(data, &reference.projection, *value, None),
+                            &mut |when| when,
+                        );
+                        continue;
                     }
-                    self.replace_element_model(stored,&reference.projection,*fresh);
+
+                    let incoming = unsafe { self.world.call(self.element_model(reference.element_layout().1, &model,
+                        (&reference.residency, &reference.projection), self.scope.span())).await }?;
+                    let mut fresh = self.capture_element_model(data, &reference.projection, *incoming, None);
+                    if data.elements.known().is_none() {
+                        data.elements = ElementFacts::Known(unsafe { self.world.call(self.element_model(
+                            &data.ty, &data.elements, (&data.residency, &[]), self.scope.span())).await }?);
+                    }
+                    let stored = data.elements.known_mut().unwrap();
+                    if action == DatasetModelAction::Merge {
+                        let qualifier = if write.precise != 0 {
+                            bounds::Condition::constant(true)
+                        } else {
+                            bounds::Condition::default()
+                        };
+                        let selection = self.element_selection(reference.data.place.as_ref(), 1, parents, |_, _, _| {});
+                        let selected = qualifier.logical(
+                            selection.map(|selection| selection.condition()).unwrap_or_default(), false,
+                        );
+                        let incoming = fresh.clone();
+                        let previous = self.projected_element_model(stored, &reference.projection);
+                        fresh.join(previous.as_ref().clone(), true, None);
+                        residency::select_elements(&mut fresh, &incoming, previous.as_ref(), &selected, parents + 1);
+                    }
+                    self.replace_element_model(stored, &reference.projection, *fresh);
                 }
             }
-            self.env.insert(name,binding);
+            self.env.insert(name, binding);
         }
         Ok(())
     }

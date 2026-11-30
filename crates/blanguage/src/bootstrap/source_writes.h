@@ -300,3 +300,8 @@ enum ElementCoverageTerm:u32 { Length=0; When=1; };
 extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, address when, address context,
     cfn<void,address,ElementCoverageTerm,address> include, cfn<u32,address> complete) on cpu
     requires nonzero(include) requires nonzero(complete);
+
+enum DatasetModelAction:u32 { Replace=0; Project=1; Merge=2; };
+struct DatasetModelWrite { DatasetModelAction action; u32 precise; };
+extern "C" DatasetModelWrite dataset_model_write(usize scopes, u32 exact, usize projected) on cpu;
+extern "C" DatasetModelAction limit_dataset_model_write(DatasetModelAction action, u32 minimum, u32 maximum) on cpu;

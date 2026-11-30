@@ -1594,3 +1594,12 @@ extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, 
     if (when != address()) { include(context, ElementCoverageTerm::When, when); }
     return complete(context) == 0 ? 1 : 0;
 }
+
+extern "C" DatasetModelWrite dataset_model_write(usize scopes, u32 exact, usize projected) on cpu {
+    if (scopes != 1u64 || exact == 0) { return DatasetModelWrite(DatasetModelAction::Merge, 0); }
+    return DatasetModelWrite(projected == 0u64 ? DatasetModelAction::Replace : DatasetModelAction::Project, 1);
+}
+
+extern "C" DatasetModelAction limit_dataset_model_write(DatasetModelAction action, u32 minimum, u32 maximum) on cpu {
+    return minimum == 1 && maximum == 1 ? action : DatasetModelAction::Merge;
+}
