@@ -80,9 +80,6 @@ struct WorkgroupLayout {
 #[repr(C)]
 struct WorkgroupDeclaration {
     layout: WorkgroupLayout,
-    next: u32,
-    word_type: u32,
-    wide_type: u32,
     subgroup_mask: u32,
     ballot: u32,
     width: u32,
@@ -100,7 +97,6 @@ struct SharedArray {
 #[repr(C)]
 struct WorkgroupVariables {
     shared_bytes: u64,
-    next: u32,
     local: u32,
     rank_id: u32,
     rank_lane: u32,
@@ -117,7 +113,7 @@ struct WorkgroupVariables {
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::workgroup_declarations"]
     fn workgroup_declarations(
-        input: WorkgroupDeclaration, constants: ShaderConstants, streams: *mut ShaderStreams,
+        input: WorkgroupDeclaration, streams: *mut ShaderStreams,
         output: *mut WorkgroupVariables,
     ) -> u32;
 
@@ -194,6 +190,21 @@ struct ShaderResourceTable {
 
 #[repr(C)]
 #[derive(Default)]
+struct ShaderScalarTypes {
+    types: [u32; ScalarCode::I16 as usize + 1],
+    pointers: [u32; ScalarCode::I16 as usize + 1],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ShaderConstantPool {
+    rows: *mut std::ffi::c_void,
+    slots: usize,
+    used: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct ShaderStreams {
     definitions: ShaderWordStream,
     decorations: ShaderWordStream,
@@ -205,6 +216,8 @@ struct ShaderStreams {
     resource_ids: ShaderResourceIds,
     ray_types: [u32; 2],
     ray_base: u32,
+    scalar_types: ShaderScalarTypes,
+    constants: ShaderConstantPool,
 }
 
 impl Drop for ShaderStreams {
@@ -225,11 +238,6 @@ struct ShaderResourceInput {
     indirect: usize,
     textures: usize,
     accelerations: usize,
-    float_type: u32,
-    word_type: u32,
-    wide_type: u32,
-    byte_type: u32,
-    short_type: u32,
     uniform_bytes: u32,
     publishes_summary: u32,
     single_group: u32,
@@ -248,67 +256,6 @@ struct TextureDeclaration {
 struct ShaderResourceHost {
     textures: *const std::ffi::c_void,
     texture: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TextureDeclaration,
-    words: ShaderConstants,
-}
-
-#[derive(Default)]
-#[repr(C)]
-struct ConstantIds {
-    rows: *mut std::ffi::c_void,
-    slots: usize,
-    used: usize,
-}
-
-impl Drop for ConstantIds {
-    fn drop(&mut self) {
-        unsafe { drop_shader_constants(self) };
-    }
-}
-
-#[repr(C)]
-struct ShaderConstants {
-    pool: *mut ConstantIds,
-}
-
-impl ShaderConstants {
-    fn new(pool: &mut ConstantIds) -> Self { Self { pool } }
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::drop_shader_constants"]
-    fn drop_shader_constants(pool: &mut ConstantIds);
-    #[link_name = "bootstrap.spirv_envelope::is_shader_constant"]
-    fn is_shader_constant(pool: &ConstantIds, id: u32) -> bool;
-}
-
-#[derive(Default)]
-struct ScalarIds([u32; ScalarCode::I16 as usize + 1]);
-
-impl std::ops::Index<&Scalar> for ScalarIds {
-    type Output = u32;
-    fn index(&self, scalar: &Scalar) -> &Self::Output {
-        &self.0[ScalarCode::from(*scalar) as usize]
-    }
-}
-
-#[repr(C)]
-struct ScalarDeclarations {
-    void: u32,
-    next: u32,
-}
-
-#[repr(C)]
-struct ShaderConstant {
-    scalar: ScalarCode,
-    type_id: u32,
-    next: u32,
-    bits: Bits,
-}
-
-#[repr(C)]
-struct ConstantSelection {
-    id: u32,
-    next: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -354,13 +301,7 @@ unsafe extern "C" fn texture_declaration(
 #[repr(C)]
 struct ScalarHost {
     context: *mut std::ffi::c_void,
-    constant: unsafe extern "C" fn(*mut std::ffi::c_void, ScalarCode, Bits) -> u32,
-    types: *const u32,
     streams: *mut ShaderStreams,
-}
-
-unsafe extern "C" fn scalar_constant(context: *mut std::ffi::c_void, scalar: ScalarCode, bits: Bits) -> u32 {
-    unsafe { &mut *context.cast::<Emitter<'_>>() }.constant_code(scalar, bits)
 }
 
 #[repr(C)]
@@ -515,7 +456,6 @@ struct BlockHost {
     ir: dataflow::Host,
     values: BlockValues,
     paging: PageInputs,
-    function_pointers: *const u32,
     tile: tile::TileStorage,
     subgroup: BlockSubgroup,
     textures: TextureSampling,
@@ -536,7 +476,6 @@ fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
             extended_set: emitter.ext,
         },
         paging: emitter.page_inputs(0, 0, None, 0),
-        function_pointers: emitter.pointers.0.as_ptr(),
         tile: emitter.tile_storage(),
         subgroup: BlockSubgroup { lane, size, id, ballot_type: emitter.ballot_type },
         reject: block_reject,
@@ -690,8 +629,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::shader_resources"]
     fn shader_resources(input: ShaderResourceInput, host: ShaderResourceHost, streams: *mut ShaderStreams);
     #[link_name = "bootstrap.spirv_envelope::function_storage"]
-    fn function_storage(input: FunctionStorageInput, host: FunctionStorageHost,
-        constants: ShaderConstants, streams: *mut ShaderStreams);
+    fn function_storage(input: FunctionStorageInput, host: FunctionStorageHost, streams: *mut ShaderStreams);
     #[link_name = "bootstrap.spirv_envelope::prepare_page"]
     fn prepare_page(input: PageInputs, result_pointer: u32, host: ScalarHost) -> PageAddress;
     #[link_name = "bootstrap.spirv_envelope::physical_scalar_read"]
@@ -726,12 +664,10 @@ unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_instruction_block"]
     fn emit_instruction_block(code: Span, host: StructuredHost, emit: BlockHost) -> BlockFlow;
     #[link_name = "bootstrap.spirv_envelope::shader_scalars"]
-    fn shader_scalars(next: u32, float64: u32, integer8: u32, integer16: u32,
-        streams: *mut ShaderStreams, types: *mut u32, pointers: *mut u32) -> ScalarDeclarations;
+    fn shader_scalars(float64: u32, integer8: u32, integer16: u32, streams: *mut ShaderStreams) -> u32;
 
     #[link_name = "bootstrap.spirv_envelope::shader_constant"]
-    fn shader_constant(input: ShaderConstant, constants: ShaderConstants,
-        streams: *mut ShaderStreams) -> ConstantSelection;
+    fn shader_constant(streams: *mut ShaderStreams, scalar: ScalarCode, bits: Bits) -> u32;
 }
 
 #[repr(C)]
@@ -744,12 +680,8 @@ struct FunctionLocal {
 struct FunctionStorageInput {
     code: Span,
     slots: usize,
-    pointers: *const u32,
     rays: usize,
     ray_pointer: u32,
-    word_type: u32,
-    byte_type: u32,
-    short_type: u32,
 }
 
 type FunctionStorageContext = *mut std::ffi::c_void;
@@ -779,12 +711,8 @@ unsafe extern "C" fn next_function_local(context: FunctionStorageContext) -> Fun
 }
 
 struct Emitter<'a> {
-    types: ScalarIds,
-    pointers: ScalarIds,
-    constants: ConstantIds,
     streams: *mut ShaderStreams,
     ray_queries: &'a [dataflow::RayQuery],
-    u64_type: u32,
     index: u32,
     regs: Vec<u32>,
     stage: &'a Stage,
@@ -825,25 +753,14 @@ impl<'ir> Emitter<'ir> {
         self.constant_bits(s, Bits::from(bits))
     }
     fn constant_bits(&mut self, scalar: Scalar, bits: Bits) -> u32 {
-        self.constant_code(scalar.into(), bits)
+        unsafe { shader_constant(self.streams, scalar.into(), bits) }
     }
-    fn constant_code(&mut self, scalar: ScalarCode, bits: Bits) -> u32 {
-        let input = ShaderConstant {
-            scalar, type_id: self.types.0[scalar as usize], next: self.next_id(), bits,
-        };
-        let result = unsafe {
-            shader_constant(input, ShaderConstants::new(&mut self.constants), self.streams)
-        };
-        self.set_next_id(result.next);
-        result.id
+    fn scalar_type(&self, scalar: Scalar) -> u32 {
+        let types = unsafe { &(*self.streams).scalar_types.types };
+        types[ScalarCode::from(scalar) as usize]
     }
     fn declare_scalars(&mut self, float64: bool, integer8: bool, integer16: bool) -> u32 {
-        let result = unsafe {
-            shader_scalars(self.next_id(), u32::from(float64), u32::from(integer8), u32::from(integer16),
-                self.streams, self.types.0.as_mut_ptr(), self.pointers.0.as_mut_ptr())
-        };
-        self.set_next_id(result.next);
-        result.void
+        unsafe { shader_scalars(u32::from(float64), u32::from(integer8), u32::from(integer16), self.streams) }
     }
     fn declare_type(&mut self, shape: TypeShape, first: u32, second: u32) -> u32 {
         unsafe { declare_shader_type(self.streams, shape, first, second) }
@@ -878,27 +795,21 @@ impl<'ir> Emitter<'ir> {
         let input = FunctionStorageInput {
             code: Span::slice(code),
             slots,
-            pointers: self.pointers.0.as_ptr(),
             rays: self.ray_queries.len(), ray_pointer,
-            word_type: self.types[&Scalar::U32],
-            byte_type: self.types[&Scalar::U8],
-            short_type: self.types[&Scalar::U16],
         };
         unsafe {
-            function_storage(input, host, ShaderConstants::new(&mut self.constants), self.streams);
+            function_storage(input, host, self.streams);
         }
     }
     fn declare_workgroup(&mut self, input: WorkgroupDeclaration) -> Result<WorkgroupVariables, &'static str> {
         let mut output = std::mem::MaybeUninit::<WorkgroupVariables>::uninit();
         let success = unsafe {
-            workgroup_declarations(input, ShaderConstants::new(&mut self.constants),
-                self.streams, output.as_mut_ptr())
+            workgroup_declarations(input, self.streams, output.as_mut_ptr())
         };
         if success == 0 {
             return Err("tile 共享数组超过 SPIR-V 长度范围");
         }
         let ids = unsafe { output.assume_init() };
-        self.set_next_id(ids.next);
         self.subgroup_inputs = [ids.lane, ids.size, ids.id];
         self.ballot_type = ids.ballot;
         self.tile_shared = ids.tile.variable;
@@ -921,11 +832,6 @@ impl<'ir> Emitter<'ir> {
         let accelerations = program.accelerations.len();
         let input = ShaderResourceInput {
             buffers, slots, indirect: self.execution_buffers.indirect, textures, accelerations,
-            float_type: self.types[&Scalar::F32],
-            word_type: self.types[&Scalar::U32],
-            wide_type: self.u64_type,
-            byte_type: self.types[&Scalar::U8],
-            short_type: self.types[&Scalar::U16],
             uniform_bytes: program.uniform_bytes,
             publishes_summary: u32::from(publishes_summary),
             single_group: u32::from(single_group),
@@ -935,7 +841,6 @@ impl<'ir> Emitter<'ir> {
         let host = ShaderResourceHost {
             textures: program.textures.as_ptr().cast(),
             texture: texture_declaration,
-            words: ShaderConstants::new(&mut self.constants),
         };
         unsafe { shader_resources(input, host, self.streams); }
     }
@@ -957,7 +862,7 @@ impl<'ir> Emitter<'ir> {
         result
     }
     fn load_aligned_word(&mut self, pointer: u32) -> u32 {
-        let ty = self.types[&Scalar::U32];
+        let ty = self.scalar_type(Scalar::U32);
         let result = self.id();
         self.emit_body(6, |body| unsafe { aligned_load(body, 0, ty, result, pointer, 4) });
         result
@@ -974,17 +879,12 @@ impl<'ir> Emitter<'ir> {
         self.regs[r]
     }
     fn ty(&self, r: Reg) -> u32 {
-        self.types[&self.registers[r]]
+        self.scalar_type(self.registers[r])
     }
     fn scalar_host(&mut self) -> ScalarHost {
-        let emitter = std::ptr::from_mut(self);
-        // Both tables stay fixed after declarations and share the callback context's borrow.
-        let types = unsafe { (&raw const (*emitter).types.0).cast::<u32>() };
         ScalarHost {
-            context: emitter.cast(),
-            constant: scalar_constant,
-            types,
-            streams: unsafe { (*emitter).streams },
+            context: std::ptr::from_mut(self).cast(),
+            streams: self.streams,
         }
     }
 
@@ -1039,7 +939,7 @@ impl<'ir> Emitter<'ir> {
         Some(RecordCopy {
             source,
             target_descriptor: self.buffer_descriptors()[target_binding],
-            unit_type: self.types[&scalar],
+            unit_type: self.scalar_type(scalar),
             unit_bytes,
             count,
             step,
@@ -1083,7 +983,7 @@ impl<'ir> Emitter<'ir> {
         match scalar.size() { 1 => Scalar::U8, 2 => Scalar::U16, 4 => Scalar::U32, _ => Scalar::U64 }
     }
     fn raw_type(&self, scalar: Scalar) -> u32 {
-        self.types[&Self::raw_scalar(scalar)]
+        self.scalar_type(Self::raw_scalar(scalar))
     }
 }
 pub fn emit(program: &Program, stage_index: usize) -> Result<Vec<u32>, &'static str> {
@@ -1342,7 +1242,7 @@ impl ShaderBodyEmission<'_, '_> {
                 let kernel = self.kernel.unwrap();
                 e.block(&kernel.stage.code[..kernel.invariant_end])?;
             }
-            BodyStep::Local => self.local = e.load_pointer(e.types[&Scalar::U32], self.local_input),
+            BodyStep::Local => self.local = e.load_pointer(e.scalar_type(Scalar::U32), self.local_input),
             BodyStep::Open => e.open_active(active, execute, end),
             BodyStep::Merge => e.merge_active(end, flag),
             BodyStep::SelectionScatter => e.selection_scatter(unsafe { *selection }, count, active, self.groups),
@@ -1434,12 +1334,8 @@ fn emit_shader(
     let mut shader_streams = ShaderStreams::default();
     shader_streams.next_id = 1;
     let mut e = Emitter {
-        types: ScalarIds::default(),
-        pointers: ScalarIds::default(),
-        constants: ConstantIds::default(),
         streams: std::ptr::from_mut(&mut shader_streams),
         ray_queries: &facts.ray_queries.rows,
-        u64_type: 0,
         index: 0,
         regs: Vec::new(),
         stage,
@@ -1504,8 +1400,7 @@ fn emit_shader(
     };
     e.ext = e.id();
     let void = e.declare_scalars(float64, integer8, integer16);
-    let u = e.types[&Scalar::U32];
-    e.u64_type = e.types[&Scalar::U64];
+    let u = e.scalar_type(Scalar::U32);
     e.declare_shader_resources(publishes_summary, single_group, argument_pass);
     let ShaderResourceIds { ray_pointer, index_type: v3, global, num_groups, .. } = *e.resource_ids();
     let (narrow_cells, wide_cells, scratch_words) = if pass == EntryPass::Main {
@@ -1515,7 +1410,7 @@ fn emit_shader(
         (0, 0, 0)
     };
     let groups = e.declare_workgroup(WorkgroupDeclaration {
-        layout: workgroup, next: e.next_id(), word_type: u, wide_type: e.u64_type,
+        layout: workgroup,
         subgroup_mask: u32::from(subgroups.uses_builtin(SubgroupOp::Lane))
             | (u32::from(subgroups.uses_builtin(SubgroupOp::Size)) << 1)
             | (u32::from(subgroups.uses_builtin(SubgroupOp::Id)) << 2),

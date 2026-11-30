@@ -11,17 +11,9 @@ struct TilePhaseView {
 }
 
 #[repr(C)]
-struct TilePhaseValue {
-    value: u32,
-    value_type: u32,
-    module_constant: u32,
-}
-
-#[repr(C)]
 struct TilePhaseHost {
     phases: Span,
     phase: unsafe extern "C" fn(*const c_void, usize) -> TilePhaseView,
-    value: unsafe extern "C" fn(StructuredContext, Reg) -> TilePhaseValue,
 }
 
 unsafe extern "C" {
@@ -33,16 +25,6 @@ unsafe extern "C" fn tile_phase(phases: *const c_void, index: usize) -> TilePhas
     let phase = unsafe { &*phases.cast::<TilePhase<'_>>().add(index) };
     let step = phase.step.map_or(dataflow::Node::EMPTY, dataflow::Node::instruction);
     TilePhaseView { code: Span::slice(phase.code), step, saved: Span::slice(&phase.saved) }
-}
-
-unsafe extern "C" fn tile_phase_value(context: StructuredContext, register: Reg) -> TilePhaseValue {
-    let emitter = &unsafe { &*context.cast::<StructuredEmission<'_, '_>>() }.emitter;
-    let value = emitter.value(register);
-    TilePhaseValue {
-        value,
-        value_type: emitter.ty(register),
-        module_constant: u32::from(unsafe { is_shader_constant(&emitter.constants, value) }),
-    }
 }
 
 #[repr(C)]
@@ -140,7 +122,6 @@ impl Emitter<'_> {
         let host = TilePhaseHost {
             phases: Span::slice(&phases),
             phase: tile_phase,
-            value: tile_phase_value,
         };
         unsafe { emit_tile_phases(active, control, host, emit); }
         emission.error.map_or(Ok(()), Err)

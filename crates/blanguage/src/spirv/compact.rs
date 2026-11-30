@@ -34,7 +34,7 @@ impl Emitter<'_> {
             ),
             count,
             active,
-            bool_type: self.types[&Scalar::Bool],
+            bool_type: self.scalar_type(Scalar::Bool),
             prefix_descriptor: self.buffer_descriptors()[prefix],
         }
     }

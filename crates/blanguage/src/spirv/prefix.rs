@@ -32,7 +32,7 @@ unsafe extern "C" {
 impl Emitter<'_> {
     fn dispatch_push(&self, zero: u32) -> DispatchPush {
         DispatchPush {
-            uint_type: self.types[&Scalar::U32],
+            uint_type: self.scalar_type(Scalar::U32),
             pointer_type: self.resource_ids().push_pointer,
             block: self.resource_ids().push,
             zero,
@@ -42,7 +42,7 @@ impl Emitter<'_> {
     pub(super) fn linear_index(&mut self, local: u32) -> (u32, u32, [u32; 2]) {
         let scalars = self.dispatch_scalars();
         let push = self.dispatch_push(scalars.zero);
-        let ty = self.u64_type;
+        let ty = self.scalar_type(Scalar::U64);
         let next = self.next_id();
         let emitted = self.append_body(46, |body| {
             let emitted = unsafe { encode_linear_index(push, ty, scalars.bool_type, local, scalars.one, next, body) };
@@ -54,8 +54,8 @@ impl Emitter<'_> {
     }
     pub(super) fn dispatch_scalars(&mut self) -> DispatchScalars {
         DispatchScalars {
-            uint_type: self.types[&Scalar::U32],
-            bool_type: self.types[&Scalar::Bool],
+            uint_type: self.scalar_type(Scalar::U32),
+            bool_type: self.scalar_type(Scalar::Bool),
             zero: self.constant(Scalar::U32, 0),
             one: self.constant(Scalar::U32, 1),
         }
@@ -91,7 +91,7 @@ impl Emitter<'_> {
         let id = self.id();
         let legacy = (PREFIX_LEVELS * DISPATCH_RECORD_BYTES) as u32;
         unsafe {
-            declare_dispatch_continuation(self.u64_type, id, DISPATCH_CONTINUATION_SPEC_ID, legacy, self.streams);
+            declare_dispatch_continuation(self.scalar_type(Scalar::U64), id, DISPATCH_CONTINUATION_SPEC_ID, legacy, self.streams);
         }
         id
     }
@@ -129,9 +129,9 @@ impl Emitter<'_> {
         let word = index.value;
         let count_pointer = self.address_scalar(Scalar::U32, self.execution_buffers.indirect, word, 0);
         let input = PrefixIndexEmission {
-            uint_type: self.types[&Scalar::U32],
-            wide_type: self.u64_type,
-            bool_type: self.types[&Scalar::Bool],
+            uint_type: self.scalar_type(Scalar::U32),
+            wide_type: self.scalar_type(Scalar::U64),
+            bool_type: self.scalar_type(Scalar::Bool),
             vector_type,
             global,
             global_x,
