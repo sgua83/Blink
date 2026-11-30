@@ -185,8 +185,27 @@ struct LoopElementRequest { usize index; LoopElementWrite action; address memory
 struct LoopElementInput { address context; cfn<LoopElementInfo,address,usize> write; };
 extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor cursor, usize count,
     LoopElementInput input) on cpu requires nonzero(input.write);
-struct LoopIndexRange { u32 low; u32 high; };
-extern "C" LoopIndexRange loop_index_range(u32 constant, u32 index) on cpu;
+struct WriteIndexRange { u32 low; u32 high; };
+extern "C" WriteIndexRange write_index_range(u32 constant, u32 index) on cpu;
+
+enum AddressElementKind:u32 { End=0; Ignore=1; Direct=2; External=3; };
+struct AddressElementOrigin {
+    address resource;
+    address condition;
+    address operand;
+    AddressElementKind kind;
+    u32 writable;
+    u32 constant;
+    u32 index;
+};
+struct AddressElementStep { AddressElementOrigin origin; WriteIndexRange range; };
+struct AddressElementHost {
+    address context;
+    cfn<AddressElementOrigin,address> next;
+    cfn<u32,address> possible;
+};
+extern "C" AddressElementStep advance_address_element(AddressElementHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.possible);
 
 enum LoopResourceBorrow:u32 { Free=0; Held=1; Check=2; };
 enum LoopRebind:u32 { Keep=0; Borrow=1; Forget=2; };

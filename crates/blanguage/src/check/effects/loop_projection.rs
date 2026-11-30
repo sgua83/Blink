@@ -298,9 +298,6 @@ impl LoopElementCursor {
     }
 }
 
-#[repr(C)]
-struct LoopIndexRange { low: u32, high: u32 }
-
 #[repr(u32)]
 enum LoopResourceBorrow { Free, Held, Check }
 
@@ -560,8 +557,8 @@ unsafe extern "C" {
     fn record_loop_position(cursor: &mut LoopProjectionCursor, position: LoopPosition, written: u32, has_binding: u32, direct: u32);
     #[link_name = "bootstrap.source_writes::advance_loop_elements"]
     fn advance_loop_elements(cursor: &mut LoopElementCursor, count: usize, input: LoopElementInput) -> LoopElementRequest;
-    #[link_name = "bootstrap.source_writes::loop_index_range"]
-    fn loop_index_range(constant: u32, index: u32) -> LoopIndexRange;
+    #[link_name = "bootstrap.source_writes::write_index_range"]
+    fn write_index_range(constant: u32, index: u32) -> address::WriteIndexRange;
     #[link_name = "bootstrap.source_writes::select_loop_rebind"]
     fn select_loop_rebind(borrowed: LoopResourceBorrow, name: LoopName, count: usize, input: LoopRebindInput) -> LoopRebind;
     #[link_name = "bootstrap.source_writes::advance_loop_components"]
@@ -901,7 +898,7 @@ fn element_index_range(index: bounds::Operand) -> (bounds::Operand, (u32, u32)) 
         bounds::Operand::Constant(_, value) => Some(value as u32),
         _ => None,
     };
-    let range = unsafe { loop_index_range(constant.is_some().into(), constant.unwrap_or_default()) };
+    let range = unsafe { write_index_range(constant.is_some().into(), constant.unwrap_or_default()) };
     (index, (range.low, range.high))
 }
 

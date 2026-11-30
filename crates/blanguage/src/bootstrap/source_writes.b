@@ -269,9 +269,22 @@ extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor curs
     return LoopElementRequest(0u64, LoopElementWrite::Done, address());
 }
 
-extern "C" LoopIndexRange loop_index_range(u32 constant, u32 index) on cpu {
-    if (constant != 0) { return LoopIndexRange(index, index); }
-    return LoopIndexRange(0, 0xffffffff);
+extern "C" WriteIndexRange write_index_range(u32 constant, u32 index) on cpu {
+    if (constant != 0) { return WriteIndexRange(index, index); }
+    return WriteIndexRange(0, 0xffffffff);
+}
+
+extern "C" AddressElementStep advance_address_element(AddressElementHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.possible) {
+    AddressElementOrigin source = host.next(host.context);
+    while (source.kind != AddressElementKind::End) {
+        if (source.kind != AddressElementKind::Ignore && source.writable != 0
+            && host.possible(source.condition) != 0) {
+            return AddressElementStep(source, write_index_range(source.constant, source.index));
+        }
+        source = host.next(host.context);
+    }
+    return AddressElementStep(source, WriteIndexRange(0, 0));
 }
 
 bool same_loop_name(bootstrap.c_function::Text left, bootstrap.c_function::Text right) on cpu {

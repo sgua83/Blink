@@ -2893,6 +2893,96 @@ pub(super) fn resource_metadata(ty:&Ty,resources:Vec<Vec<usize>>)->Vec<std::ops:
         offset..offset+ty.size
     }).collect()
 }
+#[repr(C)]
+pub(super) struct WriteIndexRange { pub(super) low: u32, pub(super) high: u32 }
+
+#[derive(Default)]
+#[repr(u32)]
+enum AddressElementKind {
+    #[default]
+    End,
+    Ignore,
+    Direct,
+    External,
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct AddressElementOrigin {
+    resource: *const view::Borrow,
+    condition: *const bounds::Clause,
+    operand: *const bounds::Operand,
+    kind: AddressElementKind,
+    writable: u32,
+    constant: u32,
+    index: u32,
+}
+
+#[repr(C)]
+struct AddressElementStep {
+    origin: AddressElementOrigin,
+    range: WriteIndexRange,
+}
+
+#[repr(C)]
+struct AddressElementHost {
+    context: *mut std::ffi::c_void,
+    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> AddressElementOrigin,
+    possible: unsafe extern "C" fn(&bounds::Clause) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_writes::advance_address_element"]
+    fn advance_address_element(host: AddressElementHost) -> AddressElementStep;
+}
+
+fn address_element_update<'a, I>(sources: &mut I) -> Option<(view::Borrow, Option<(bounds::Operand, (u32, u32))>)>
+where
+    I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>,
+{
+    unsafe extern "C" fn next<'a, I>(context: *mut std::ffi::c_void) -> AddressElementOrigin
+    where
+        I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>,
+    {
+        let sources = unsafe { &mut *context.cast::<I>() };
+        let Some((source, condition)) = sources.next() else { return AddressElementOrigin::default(); };
+        let skipped = AddressElementOrigin { kind: AddressElementKind::Ignore, ..Default::default() };
+        let view::Source::Position(origin) = source else { return skipped; };
+        let (kind, resource, operand) = match &origin.root {
+            Root::Resource { borrow, index } | Root::Dataset { borrow, index } =>
+                (AddressElementKind::Direct, borrow, index.as_ref()),
+            Root::External(Identity::Storage(resource)) =>
+                (AddressElementKind::External, resource, None),
+            _ => return skipped,
+        };
+        let constant = match operand {
+            Some(bounds::Operand::Constant(_, value)) => Some(*value as u32),
+            _ => None,
+        };
+        AddressElementOrigin {
+            resource, condition, operand: operand.map_or(std::ptr::null(), std::ptr::from_ref), kind,
+            writable: origin.writable.into(), constant: constant.is_some().into(), index: constant.unwrap_or_default(),
+        }
+    }
+
+    unsafe extern "C" fn possible(when: &bounds::Clause) -> u32 {
+        when.possible().into()
+    }
+
+    let host = AddressElementHost { context: std::ptr::from_mut(sources).cast(), next: next::<I>, possible };
+    let step = unsafe { advance_address_element(host) };
+    if let AddressElementKind::End = step.origin.kind { return None; }
+
+    // The selected fields borrow the unchanged source record, not the iterator.
+    let (resource, condition) = unsafe { (&*step.origin.resource, &*step.origin.condition) };
+    let resource = match step.origin.kind {
+        AddressElementKind::External => resource.resources().restricted(condition),
+        _ => resource.restricted(condition),
+    };
+    let index = unsafe { step.origin.operand.as_ref() }.map(|index| (*index, (step.range.low, step.range.high)));
+    Some((resource, index))
+}
+
 impl Builder<'_> {
     pub(super) fn address_write_positions(&self, borrow: &view::Borrow) -> Option<Vec<Position>> {
         let mut positions = Vec::new();
@@ -2978,21 +3068,16 @@ impl Builder<'_> {
         self.positions(place).iter().enumerate().filter_map(|(i,position)|positions.iter().any(|written|
             owned_presence::Presence::selected(written,position)!=owned_presence::Presence::None).then_some(i)).collect()
     }
-    pub(super) async fn update_address_elements(&mut self,borrow:&view::Borrow,effect:&MemoryEffect)->Result<()> {
-        let data=borrow.sources.entries().filter_map(|(source,when)|{
-            let view::Source::Position(origin)=source else{return None;};
-            if !origin.writable{return None;}
-            match &origin.root {
-                Root::Resource{borrow:resource,index}|Root::Dataset{borrow:resource,index} if when.possible()=>Some((resource.restricted(&when),origin.words.to_vec(),index.map(|index|{
-                    let range=match index{bounds::Operand::Constant(_,value)=>(value as u32,value as u32),_ =>(0,u32::MAX)};(index,range)
-                }))),
-                Root::External(Identity::Storage(resource)) if when.possible()=>Some((resource.resources().restricted(&when),resource.sources.iter().filter_map(|source|match source{view::Source::Position(parent)=>Some(parent.words.iter().copied()),_=>None}).flatten().collect(),None)),
-                _=>None,
-            }
-        }).collect::<Vec<_>>();
-        for(resource,words,index)in data {unsafe { self.world.call(self.update_application_elements(&[],&resource,&words,application::ElementUpdate::Bytes{effect,index})).await }?;}
+    pub(super) async fn update_address_elements(&mut self, borrow: &view::Borrow, effect: &MemoryEffect) -> Result<()> {
+        let mut sources = borrow.sources.borrowed_entries();
+        while let Some((resource, index)) = address_element_update(&mut sources) {
+            unsafe { self.world.call(self.update_application_elements(
+                &[], &resource, &[], application::ElementUpdate::Bytes { effect, index },
+            )).await }?;
+        }
         Ok(())
     }
+
     pub(super) async fn write_address_values(&mut self,borrow:&view::Borrow,memory:&[(view::Borrow,Option<Access>,Option<bounds::Proof>)])->Result<()> {
         let borrow=self.current_address_borrow(borrow);let mut effect=MemoryEffect::default();
         for(source,access,written)in memory{if let Some(access)=access.filter(|access|access.writes()){
