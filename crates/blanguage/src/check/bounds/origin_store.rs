@@ -30,6 +30,10 @@ unsafe extern "C" {
     fn insert(list: &mut OriginList, index: usize, identity: &ValueIdentity);
     #[link_name = "bootstrap.proof_origins::origin_list_copy"]
     fn copy_list(source: &OriginList, output: &mut OriginList);
+    #[link_name = "bootstrap.proof_origins::origin_list_promote"]
+    fn promote(list: &mut OriginList, identity: &ValueIdentity);
+    #[link_name = "bootstrap.proof_origins::origin_list_keep_common"]
+    fn keep_common(list: &mut OriginList, other: &OriginList);
     #[link_name = "bootstrap.proof_origins::origin_list_truncate"]
     fn truncate(list: &mut OriginList, length: usize);
     #[link_name = "bootstrap.proof_origins::origin_list_retain"]
@@ -59,9 +63,15 @@ impl OriginList {
         unsafe { insert(self, self.count, &value) }
     }
 
-    pub(in crate::check) fn insert(&mut self, index: usize, value: ValueIdentity) {
-        assert!(index <= self.count);
-        unsafe { insert(self, index, &value) }
+    pub(super) fn promote(&mut self, identity: ValueIdentity) {
+        unsafe { promote(self, &identity); }
+    }
+
+    pub(super) fn retain_shared(&mut self, other: Option<&OriginList>) {
+        match other {
+            Some(other) => unsafe { keep_common(self, other) },
+            None => self.clear(),
+        }
     }
 
     pub(in crate::check) fn truncate(&mut self, length: usize) {

@@ -346,8 +346,7 @@ unsafe extern "C" fn joined_domains(context: Slot, component: usize) -> NumericJ
 
 unsafe extern "C" fn store_joined_numeric(context: Slot, component: usize, nonzero: u32) {
     let state = unsafe { &mut *context.cast::<NumericJoin<'_>>() };
-    let other = state.right.origins.get(component).map(super::OriginList::as_slice).unwrap_or_default();
-    state.left.origins[component].retain(|identity| other.contains(identity));
+    state.left.origins[component].retain_shared(state.right.origins.get(component));
     state.left.ranges[component] = state.left.ranges[component].union(&state.right.range_set(component));
     state.left.nonzero[component] = nonzero != 0;
 }

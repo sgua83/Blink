@@ -82,7 +82,29 @@ extern "C" void origin_rows_resize(address rows,usize length) on cpu {
     }
 }
 
-void promote_register_origin(address list,OrderedTree row,address identity,usize first) on cpu {
+extern "C" void origin_list_keep_common(address list,address other) on cpu {
+    OrderedTree input=unsafe_position<OrderedTree>(list);
+    OrderedTree shared=unsafe_position<OrderedTree>(other);
+    usize write=0u64;
+    usize read=0u64;
+    while(read<input.count){
+        address source=origin_at(input.records,read);
+        if(origin_list_index(shared,source)!=shared.count){
+            if(write!=read){RtlMoveMemory(origin_at(input.records,write),source,size_of<IdentityKey>());}
+            write+=1u64;
+        }
+        read+=1u64;
+    }
+    unsafe_position<OrderedTree>(list).count=write;
+}
+
+extern "C" void origin_list_promote(address list,address identity) on cpu {
+    OrderedTree row=unsafe_position<OrderedTree>(list);
+    usize first=origin_list_index(row,identity);
+    if(first==row.count){
+        origin_list_insert(list,0u64,identity);
+        return;
+    }
     if(first!=0u64){
         RtlMoveMemory(origin_at(row.records,1u64),row.records,first*size_of<IdentityKey>());
     }
@@ -110,12 +132,10 @@ extern "C" void origin_rows_bind_registers(address rows,address registers,usize 
         IdentityKey key=make_key_identity(NumericIdentity(IdentityKind::Register,unsafe_position<usize>(register),0u64,0u64));
         address identity=unsafe_address(address_bits(address_of(key)));
         address slot=origin_row(rows,component);
-        OrderedTree row=unsafe_position<OrderedTree>(slot);
-        usize first=origin_list_index(row,identity);
-        if(first==row.count){
-            origin_list_insert(slot,order==RegisterOriginOrder::Primary ? 0u64 : row.count,identity);
-        }else if(order==RegisterOriginOrder::Primary){
-            promote_register_origin(slot,row,identity,first);
+        if(order==RegisterOriginOrder::Primary){
+            origin_list_promote(slot,identity);
+        }else if(!origin_list_contains(slot,identity)){
+            origin_list_insert(slot,unsafe_position<OrderedTree>(slot).count,identity);
         }
         component+=1u64;
     }

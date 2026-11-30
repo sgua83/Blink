@@ -1105,10 +1105,8 @@ impl Proof {
         self.origins[component]=[identity].into();self
     }
     pub(super) fn with_identity(mut self, identity: ValueIdentity) -> Self {
-        let mut origins = self.origins.first_mut().map(std::mem::take).unwrap_or_default();
-        origins.retain(|origin| *origin != identity);
-        origins.insert(0, identity);
-        self.origins = [origins].into();
+        self.origins.resize(1);
+        self.origins[0].promote(identity);
         self
     }
     pub(super) fn parameter_content(parameter: usize, width: usize) -> Self {
@@ -3528,12 +3526,7 @@ impl Builder<'_> {
                     (Some((proof, _)), None) | (None, Some(proof)) => proof,
                     (None, None) => projected(self),
                 };
-                proof.origins.resize(regs.len());
-                for (origins, snapshot) in proof.origins.iter_mut().zip(snapshots) {
-                    let identity = ValueIdentity::Register(snapshot);
-                    origins.retain(|origin| *origin != identity);
-                    origins.insert(0, identity);
-                }
+                proof.origins.bind_registers(&snapshots, regs.len(), origin_store::RegisterOriginOrder::Primary);
                 (self.path_proof(place.ty(), proof), false)
             }
             Place::Element { binding, words, .. } => {
