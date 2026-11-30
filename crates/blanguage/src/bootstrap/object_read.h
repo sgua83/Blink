@@ -33,6 +33,11 @@ extern "C" ObjectScanStatus object_metadata_sections(ReadBytes input, ReadBytes 
     requires nonzero(validate);
 extern "C" ObjectScanStatus object_definitions(ReadBytes input, ReadSymbols table, address context,
     cfn<u32,address,ReadBytes> consume) on cpu requires nonzero(consume);
+struct ReuseName { ReadBytes name; u64 defined; };
+// Binding names already borrow validated metadata. Keep the unique imported
+// names in the same array's prefix, in byte order.
+extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols table, address rows,
+    inout u64 count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate);
 // The callback receives every primary name and the one-based section of a
 // defined external symbol. Full object consumers also request physical rows
 // and section definitions for relocation and association lookup.

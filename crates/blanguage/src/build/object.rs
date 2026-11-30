@@ -105,7 +105,7 @@ fn compile_importing(
             if let Some(bytes) = reader.build_inputs().map_err(error)? {
                 if let Some(stored) = identity::match_source(bytes, &source)? {
                     let inputs = reader.reuse_inputs().map_err(error)?;
-                    if stored.matches_object(definitions, imported, inputs.imports.iter().copied(), || {
+                    if stored.matches_object(definitions, imported, inputs.imports(), || {
                         let actual = crate::object::runtime_libraries(worker).map_err(error)?;
                         let digest = crate::object::runtime_fingerprint(&actual);
                         libraries = Some(actual);

@@ -342,6 +342,8 @@ impl<'a> ObjectTarget<'a> {
 struct ObjectRelocationStatus { format: ReadError, object: ObjectReadError }
 #[repr(C)]
 struct ObjectScanStatus { error: ReadError, complete: u32 }
+#[repr(C)]
+struct ReuseName { name: ReadBytes, defined: u64 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.object_read::object_sections"]
@@ -353,6 +355,9 @@ unsafe extern "C" {
     #[link_name = "bootstrap.object_read::object_definitions"]
     fn object_definitions(input: ReadBytes, table: ReadSymbols, context: *mut c_void,
         consume: ValidateObjectName) -> ObjectScanStatus;
+    #[link_name = "bootstrap.object_read::reuse_import_names"]
+    fn reuse_import_names(input: ReadBytes, table: ReadSymbols, rows: *mut ReuseName, count: &mut usize,
+        context: *mut c_void, validate: ValidateObjectName) -> ObjectScanStatus;
     #[link_name = "bootstrap.object_read::object_symbols"]
     fn object_symbols<'a>(input: ReadBytes, table: ReadSymbols, rows: *mut ObjectSymbol<'a>,
         definitions: *mut SectionDefinition, definition_count: usize, context: *mut c_void,
@@ -1018,14 +1023,19 @@ impl<'a> Metadata<'a> {
 }
 
 pub(crate) struct ReuseInputs<'a> {
-    pub(crate) imports: BTreeSet<&'a str>,
+    imports: Vec<ReuseName>,
     reader: Reader<'a, super::ObjectBytes>,
     metadata: Metadata<'a>,
     table: ReadSymbols,
     has_archive: bool,
 }
 
-impl ReuseInputs<'_> {
+impl<'a> ReuseInputs<'a> {
+    pub(crate) fn imports(&self) -> impl Iterator<Item = &'a str> + '_ {
+        // The validated names borrow the same COFF input as the reader.
+        self.imports.iter().map(|row| unsafe { validated_text(row.name) })
+    }
+
     pub(crate) fn restore(self) -> Result<Option<Object>> {
         drop(self.imports);
         let mut names = MetadataNames { archive: self.has_archive, ..Default::default() };
@@ -1302,12 +1312,13 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
 }
 unsafe extern "C" fn collect_binding_name(context: *mut c_void, item: MetadataReadBinding, _: u32) -> u32 {
     let (names, invalid) = unsafe {
-        &mut *context.cast::<(&mut BTreeSet<&str>, &mut Option<std::str::Utf8Error>)>()
+        &mut *context.cast::<(&mut Vec<ReuseName>, &mut Option<std::str::Utf8Error>)>()
     };
-    match std::str::from_utf8(unsafe { item.name.borrowed() }) {
-        Ok(name) => { names.insert(name); 1 }
-        Err(error) => { **invalid = Some(error); 0 }
+    let valid = unsafe { validate_object_name(std::ptr::from_mut(*invalid).cast(), item.name) };
+    if valid != 0 {
+        names.push(ReuseName { name: item.name, defined: 0 });
     }
+    valid
 }
 
 impl<'a> Reader<'a, super::ObjectBytes> {
@@ -1316,7 +1327,7 @@ impl<'a> Reader<'a, super::ObjectBytes> {
         let (parts, table) = self.metadata_sections(true)?;
         let metadata = Metadata::read(self.metadata(parts.metadata)?, MetadataNames::default().sink(0))?;
         let mut cursor = metadata.bindings_cursor();
-        let mut names = BTreeSet::new();
+        let mut names = Vec::new();
         let mut invalid = None::<std::str::Utf8Error>;
         let mut context = (&mut names, &mut invalid);
         let bindings = unsafe {
@@ -1326,10 +1337,12 @@ impl<'a> Reader<'a, super::ObjectBytes> {
         bindings.error.check()?;
         if let Some(error) = invalid { return Err(error.into()); }
         let table = self.symbol_table(table)?;
-        self.for_each_definition(table, |name| {
-            names.remove(name);
-            Ok(())
+        let mut count = names.len();
+        read_object_names(|context| unsafe {
+            reuse_import_names(ReadBytes::new(self.bytes.as_ref()), table, names.as_mut_ptr(), &mut count,
+                context, validate_object_name)
         })?;
+        names.truncate(count);
         Ok(ReuseInputs {
             imports: names,
             reader: self,

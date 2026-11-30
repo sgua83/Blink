@@ -3,6 +3,7 @@ import blink.windows.coff;
 import bootstrap.metadata_read;
 import bootstrap.bindings;
 import bootstrap.coff;
+import bootstrap.names;
 
 const u8 SYMBOL_IMPORT = u8(2);
 const u8 SYMBOL_INVALID_IMPORT = u8(3);
@@ -131,6 +132,71 @@ extern "C" ObjectScanStatus object_definitions(ReadBytes input, ReadSymbols tabl
         if (consume(context, row.bytes) == 0) { return ObjectScanStatus(0, 0); }
     }
 }
+
+address reuse_name_at(address rows, u64 index) on cpu {
+    return unsafe_address(address_bits(rows) + index * size_of<ReuseName>());
+}
+
+i32 compare_reuse_name(ReadBytes left, ReadBytes right) on cpu {
+    return bytes_compare(BindingBytes(left.bytes, left.length), BindingBytes(right.bytes, right.length));
+}
+
+extern "C" bool reuse_name_before(address left, address right, address unused) on cpu {
+    return compare_reuse_name(unsafe_position<ReuseName>(left).name,
+        unsafe_position<ReuseName>(right).name) < 0;
+}
+
+extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols table, address rows,
+    inout u64 count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate) {
+    u64 index = 1u64;
+    while (index < count) {
+        if (reuse_name_before(reuse_name_at(rows, index), reuse_name_at(rows, index - 1u64), address())) {
+            sort_rows<array<u64,3>>(rows, count, address(), c_function(reuse_name_before));
+            break;
+        }
+        index += 1u64;
+    }
+
+    u64 symbol = 0u64;
+    while (true) {
+        let row = next_export(input, table, symbol);
+        if (row.error != 0) { return ObjectScanStatus(row.error, 0); }
+        if (row.bytes.bytes == address()) { break; }
+        if (validate(context, row.bytes) == 0) { return ObjectScanStatus(0, 0); }
+        u64 start = 0u64;
+        u64 end = count;
+        while (start < end) {
+            let middle = start + (end - start) / 2u64;
+            let name = unsafe_position<ReuseName>(reuse_name_at(rows, middle)).name;
+            if (compare_reuse_name(name, row.bytes) < 0) { start = middle + 1u64; }
+            else { end = middle; }
+        }
+        if (start < count) {
+            let slot = reuse_name_at(rows, start);
+            if (compare_reuse_name(unsafe_position<ReuseName>(slot).name, row.bytes) == 0) {
+                unsafe_position<ReuseName>(slot).defined = 1u64;
+            }
+        }
+    }
+
+    ReadBytes previous = empty_bytes();
+    u64 retained = 0u64;
+    index = 0u64;
+    while (index < count) {
+        let row = unsafe_position<ReuseName>(reuse_name_at(rows, index));
+        if (previous.bytes == address() || compare_reuse_name(previous, row.name) != 0) {
+            previous = row.name;
+            if (row.defined == 0u64) {
+                unsafe_position<ReuseName>(reuse_name_at(rows, retained)) = row;
+                retained += 1u64;
+            }
+        }
+        index += 1u64;
+    }
+    count = retained;
+    return ObjectScanStatus(0, 1);
+}
+
 extern "C" ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows,
     address definitions, u64 definition_count, address context,
     cfn<u32,address,ReadBytes,u64> consume) on cpu requires nonzero(consume) {
