@@ -43,12 +43,12 @@ impl Emitter<'_> {
         let scalars = self.dispatch_scalars();
         let push = self.dispatch_push(scalars.zero);
         let ty = self.u64_type;
-        let next = self.next;
+        let next = self.next_id();
         let emitted = self.append_body(46, |body| {
             let emitted = unsafe { encode_linear_index(push, ty, scalars.bool_type, local, scalars.one, next, body) };
             (emitted.words, emitted)
         });
-        self.next = emitted.next;
+        self.set_next_id(emitted.next);
         self.index = emitted.index;
         (emitted.count, emitted.active, [0; 2])
     }
@@ -83,7 +83,7 @@ impl Emitter<'_> {
             scan_count, scan_width: SCAN_WIDTH, count_word: 2 + domain as u32, histogram_byte,
         };
         let emitted = unsafe { emit_dispatch_arguments(input, self.scalar_host()) };
-        self.current_label = emitted.label;
+        self.set_current_label(emitted.label);
         emitted.collective != 0
     }
 
@@ -120,12 +120,12 @@ impl Emitter<'_> {
         let zero = self.constant(Scalar::U32, 0);
         let y_limit = self.constant(Scalar::U32, 1);
         let push = self.dispatch_push(zero);
-        let next = self.next;
+        let next = self.next_id();
         let index = self.append_body(15, |body| {
             let index = unsafe { dispatch_count_index(push, y_limit, three, next, body) };
             (index.words, index)
         });
-        self.next = index.next;
+        self.set_next_id(index.next);
         let word = index.value;
         let count_pointer = self.address_scalar(Scalar::U32, self.execution_buffers.indirect, word, 0);
         let input = PrefixIndexEmission {
@@ -142,17 +142,17 @@ impl Emitter<'_> {
             zero: self.constant(Scalar::U32, 0),
             one: self.constant(Scalar::U32, 1),
             collective: u32::from(collective),
-            next: self.next,
+            next: self.next_id(),
         };
         let capacity = if collective { 134 } else { 88 };
         let emitted = self.append_body(capacity, |body| {
             let emitted = unsafe { encode_prefix_index(input, body) };
             (emitted.words, emitted)
         });
-        self.next = emitted.next;
+        self.set_next_id(emitted.next);
         self.index = emitted.index;
         if collective {
-            self.current_label = emitted.label;
+            self.set_current_label(emitted.label);
         }
         (emitted.count, emitted.active, [emitted.groups_x, emitted.groups_y])
     }

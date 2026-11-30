@@ -104,10 +104,10 @@ impl Emitter<'_> {
             bool_type: self.types[&Scalar::Bool],
             left,
             right,
-            next: self.next,
+            next: self.next_id(),
         };
         let result = unsafe { emit_collective_pair(input, self.streams) };
-        self.next = result.next;
+        self.set_next_id(result.next);
         result.value
     }
     pub(super) fn reduce(
@@ -121,7 +121,7 @@ impl Emitter<'_> {
         count: u32,
     ) {
         let r = &reduction.fields;
-        let dispatch = NumericDispatch { lane, shared, pointer, active, count, before: self.current_label };
+        let dispatch = NumericDispatch { lane, shared, pointer, active, count, before: self.current_label() };
         let input = NumericGroupInput::new(CollectiveLayout::borrow(&reduction.ty), reduction.operator,
             r.source_word, tail, dispatch);
         let page = self.page_inputs(self.buffers[r.target], self.index, None, 0);
@@ -136,7 +136,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn finish_tree(&mut self, result: TreeExit) {
-        self.next = result.next;
-        self.current_label = result.label;
+        self.set_next_id(result.next);
+        self.set_current_label(result.label);
     }
 }

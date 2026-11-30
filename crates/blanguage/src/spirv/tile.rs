@@ -105,7 +105,7 @@ impl Emitter<'_> {
     pub(super) fn tile_input(&mut self, count: u32, active: u32, inputs: &InputFragments) {
         let input = TileInputLayout {
             page: self.page_inputs(0, self.index, Some(0), 0), descriptors: self.buffers.as_ptr(),
-            planes: self.tile_planes(), count, active, width: self.workgroup_width, label: self.current_label,
+            planes: self.tile_planes(), count, active, width: self.workgroup_width, label: self.current_label(),
         };
         let source = TileInputSource {
             cells: Span::slice(self.tile_layout),
@@ -114,7 +114,7 @@ impl Emitter<'_> {
         let range = unsafe { emit_tile_input(input, source, self.scalar_host()) };
         self.tile_lane = range.lane;
         self.tile_length = range.length;
-        self.current_label = range.label;
+        self.set_current_label(range.label);
     }
 
     fn tile_planes(&self) -> TilePlanes {

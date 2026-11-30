@@ -54,9 +54,9 @@ struct CheckedCollective<'stage> {
 unsafe extern "C" fn emit_checked_block(context: *mut c_void, code: Span, label: u32) -> u32 {
     let context = unsafe { &mut *context.cast::<CheckedCollective<'_>>() };
     let emitter = unsafe { &mut *context.emitter };
-    emitter.current_label = label;
+    emitter.set_current_label(label);
     match emitter.block(unsafe { code.as_slice() }) {
-        Ok(_) => emitter.current_label,
+        Ok(_) => emitter.current_label(),
         Err(error) => {
             context.error = Some(error);
             0
@@ -118,7 +118,7 @@ impl Emitter<'_> {
         if let Some(error) = context.error {
             return Err(error);
         }
-        self.current_label = label;
+        self.set_current_label(label);
         Ok(())
     }
 }

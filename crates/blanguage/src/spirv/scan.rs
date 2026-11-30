@@ -136,7 +136,7 @@ impl Emitter<'_> {
             value_bytes: scan.value_bytes,
             root: u32::from(root),
             segmented: u32::from(segmented),
-            label: self.current_label,
+            label: self.current_label(),
         };
         let page = self.page_inputs(0, self.index, None, 0);
         let result = unsafe {

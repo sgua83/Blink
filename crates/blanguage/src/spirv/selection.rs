@@ -20,8 +20,9 @@ impl Emitter<'_> {
             selection.binding, selection.word, self.execution_buffers.selection(), count, active,
         );
         let scatter_words = ScatterInput::WORD_CAPACITY + ScatterInput::STORE_CAPACITY;
-        self.current_label = unsafe {
+        let label = unsafe {
             encode_index_scatter(input, target, layout, groups[0], groups[1], first, scatter_words, self.scalar_host())
         };
+        self.set_current_label(label);
     }
 }

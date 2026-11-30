@@ -42,7 +42,8 @@ impl Emitter<'_> {
             descending: u32::from(order == SortOrder::Descending),
             first: u32::from(first), active,
         };
-        self.current_label = unsafe { initialize_sort_key(input, self.scalar_host()) };
+        let label = unsafe { initialize_sort_key(input, self.scalar_host()) };
+        self.set_current_label(label);
     }
 
     pub(super) fn sort_gather(&mut self, s: &Sorting, active: u32) {
@@ -81,7 +82,7 @@ impl Emitter<'_> {
             histogram: u32::from(histogram),
             count,
             index: self.index,
-            label: self.current_label,
+            label: self.current_label(),
             wave_input: inputs[0],
             lane_input: inputs[1],
             ballot_type,
@@ -97,7 +98,7 @@ impl Emitter<'_> {
             workgroup_scope: self.constant(Scalar::U32, 2),
             shared_semantics: self.constant(Scalar::U32, 0x108),
             pair_step: self.constant(Scalar::U64, 4),
-            next: self.next,
+            next: self.next_id(),
         };
         // At most two paired addresses, one single address, and the fixed rank instructions.
         self.emit_stage(1024, |body| unsafe { encode_sort_rank(input, body) });

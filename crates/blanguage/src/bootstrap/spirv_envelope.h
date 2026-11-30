@@ -38,10 +38,12 @@ struct ShaderLocals { address slots; address arrays; usize array_count; };
 struct ShaderStreams {
     ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
     ShaderLocals locals;
+    u32 next_id; u32 current_label;
 };
 extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
 extern "C" address shader_body_tail(address streams,usize count) on cpu;
 extern "C" void finish_shader_body(address streams,u64 count) on cpu;
+extern "C" u32 shader_ids(address streams,u32 count) on cpu;
 // Parts points at the actual Words slices in entry-operand order.
 extern "C" u64 shader_module_capacity(Envelope input,Words parts,read ShaderStreams streams) on cpu;
 extern "C" u64 assemble_shader(Envelope input,Words parts,read ShaderStreams streams,address output) on cpu;
@@ -166,7 +168,6 @@ struct ScalarHost {
     cfn<u32,address,BuiltinScalar,u64> constant;
     address types;
     address physical_pointers;
-    cfn<u32,address,u32> ids;
     address streams;
 };
 struct CastEmission {
@@ -260,7 +261,7 @@ struct PageInputs {
     u32 page_bytes;
 };
 extern "C" PageAddress prepare_page(PageInputs input, u32 result_pointer, ScalarHost host) on cpu
-    requires nonzero(host.constant) requires nonzero(host.ids);
+    requires nonzero(host.constant);
 // A descriptor ID selects the dataset header. Otherwise the input contains the
 // view page table and stride IDs. The extra byte offset is an optional ID.
 // A nonzero step ID adds a second pointer from the same physical address.
@@ -296,11 +297,9 @@ struct PhysicalAccess {
 // An absent result ID returns a raw payload to the existing shared-word consumer.
 extern "C" u32 physical_scalar_read(PhysicalAccess input, ScalarHost host) on cpu
     requires nonzero(host.constant)
-    requires nonzero(host.ids)
    ;
 extern "C" void physical_scalar_write(PhysicalAccess input, ScalarHost host) on cpu
     requires nonzero(host.constant)
-    requires nonzero(host.ids)
    ;
 struct UniformRead {
     u32 next;
@@ -327,8 +326,7 @@ struct PackedField { u32 value; u32 offset; u32 raw_type; u32 bytes; };
 // Summary cells are consecutive u32 result IDs or borrowed u32 value IDs.
 struct PayloadShape { PayloadAccess access; BuiltinScalar scalar; BuiltinScalar unit; u32 count; };
 extern "C" void emit_payload_store(PayloadShape shape, u32 value, address pointers, address output, ScalarHost host) on cpu
-    requires nonzero(host.constant)
-    requires nonzero(host.ids);
+    requires nonzero(host.constant);
 
 extern "C" u64 plain_load(address body, u64 at, u32 type_id, u32 result, u32 pointer) on cpu;
 extern "C" u64 plain_store(address body, u64 at, u32 pointer, u32 value) on cpu;
@@ -336,6 +334,7 @@ extern "C" u64 aligned_load(address body, u64 at, u32 type_id, u32 result, u32 p
 extern "C" u64 read_shader_index(u32 vector_type, u32 uint_type, u32 input, u32 global, u32 x, address body) on cpu;
 
 struct ControlWords { u64 words; u32 label; u32 reaches_next; };
+extern "C" void finish_control_words(address streams,ControlWords words) on cpu;
 // The emitter supplies allocated labels and the actual exit status of each
 // child block. A zero result label means the fragment opened no new block.
 // The return edge slice contains label/returned u32 pairs.
@@ -347,9 +346,7 @@ extern "C" ControlWords next_control_block(u32 target, u32 label, u32 reaches, a
 enum BlockFlow:u32 { Error=0; Stop=1; Next=2; };
 struct StructuredHost {
     address context;
-    cfn<u32,address,u32> labels;
     address streams;
-    cfn<void,address,u32> set_label;
 };
 enum BlockRejection:u32 { Print=0; CpuCall=1; CpuTexture=2; CpuAddress=3; CpuFunction=4; FloatMath=5; AtomicAddress=6; };
 struct BlockValues {
@@ -365,7 +362,6 @@ struct BlockValues {
 struct BlockPaging {
     PageInputs base;
     address descriptors;
-    cfn<u32,address> current_label;
 };
 struct BlockSubgroup { u32 lane; u32 size; u32 id; u32 ballot_type; };
 struct TilePlanes { u32 narrow; u32 narrow_pointer; u32 wide; u32 wide_pointer; };
@@ -382,8 +378,7 @@ struct TileInputRange { u32 lane; u32 length; u32 label; };
 struct TileInputSource { Span cells; Span fragments; };
 // Borrow the original ordered placement and source fragments.
 extern "C" TileInputRange emit_tile_input(TileInputLayout input, TileInputSource source, ScalarHost memory) on cpu
-    requires nonzero(memory.constant)
-    requires nonzero(memory.ids);
+    requires nonzero(memory.constant);
 
 struct TileStorage {
     Span placed;
@@ -433,11 +428,8 @@ extern "C" BlockFlow emit_instruction_block(Span code, StructuredHost host, Bloc
     requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
     requires nonzero(emit.textures.declaration) requires nonzero(emit.rays.declare_type)
     requires nonzero(emit.tile.components)
-    requires nonzero(emit.paging.current_label)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
-    requires nonzero(emit.values.scalars.constant)
-    requires nonzero(emit.values.scalars.ids)
-    requires nonzero(host.labels) requires nonzero(host.set_label);
+    requires nonzero(emit.values.scalars.constant);
 
 struct TilePhaseView { Span code; Node step; Span saved; };
 struct TilePhaseValue { u32 value; u32 value_type; u32 module_constant; };
@@ -450,11 +442,8 @@ extern "C" void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHo
     requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
     requires nonzero(emit.textures.declaration) requires nonzero(emit.rays.declare_type)
     requires nonzero(emit.tile.components)
-    requires nonzero(emit.paging.current_label)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
     requires nonzero(emit.values.scalars.constant)
-    requires nonzero(emit.values.scalars.ids)
-    requires nonzero(control.labels) requires nonzero(control.set_label)
     requires nonzero(host.phase) requires nonzero(host.value);
 
 struct AppendEmission {
@@ -633,13 +622,11 @@ struct NumericOutput { usize binding; u32 word; u32 push_pointer; u32 push; };
 extern "C" TreeExit emit_numeric_scan(NumericGroupInput input, CollectiveBindings bindings, NumericScanOptions options,
     PageInputs raw_page, ScalarHost host) on cpu
     requires nonzero(input.fields.component)
-    requires nonzero(host.constant)
-    requires nonzero(host.ids);
+    requires nonzero(host.constant);
 extern "C" TreeExit emit_numeric_reduction(NumericGroupInput input, u32 source, NumericOutput output,
     PageInputs raw_page, ScalarHost host) on cpu
     requires nonzero(input.fields.component)
-    requires nonzero(host.constant)
-    requires nonzero(host.ids);
+    requires nonzero(host.constant);
 
 struct ScanPrefix {
     PageAddress target;
@@ -672,8 +659,7 @@ struct NumericPrefix {
 extern "C" TreeExit emit_numeric_prefix(NumericPrefix input, CollectiveBindings bindings,
     PageInputs raw_page, ScalarHost host) on cpu
     requires nonzero(input.fields.component)
-    requires nonzero(host.constant)
-    requires nonzero(host.ids);
+    requires nonzero(host.constant);
 
 struct CustomInput {
     PageInputs source;
@@ -828,7 +814,6 @@ extern "C" StageWords encode_record_scatter(ScatterInput input, address record_c
 extern "C" u32 encode_index_scatter(ScatterInput input, u32 target_descriptor,
     DispatchLayout layout, u32 max_x, u32 max_y, u32 first_byte, usize scatter_words, ScalarHost host) on cpu
     requires nonzero(host.constant)
-    requires nonzero(host.ids)
    ;
 
 struct SortRankEmission {
@@ -872,7 +857,6 @@ struct SortKeyInput {
 
 extern "C" u32 sort_initialize(SortKeyInput input, ScalarHost host) on cpu
     requires nonzero(host.constant)
-    requires nonzero(host.ids)
    ;
 
 extern "C" StageWords encode_sort_gather(PageAddress indices, address layout, u32 active, address body) on cpu;
@@ -923,7 +907,6 @@ struct DispatchArgumentInput {
 struct DispatchArgumentResult { u32 label; u32 collective; };
 extern "C" DispatchArgumentResult emit_dispatch_arguments(DispatchArgumentInput input, ScalarHost host) on cpu
     requires nonzero(host.constant)
-    requires nonzero(host.ids)
    ;
 extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
     inout ShaderStreams streams) on cpu;
@@ -969,8 +952,7 @@ struct SegmentDispatch {
 extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayout layout,
     SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, ScalarHost host) on cpu
     requires nonzero(layout.fields.component)
-    requires nonzero(host.constant)
-    requires nonzero(host.ids);
+    requires nonzero(host.constant);
 
 enum EntryOutput:u32 {
     Main=0; Tail=1; ScanAdd=2; Scatter=3; SegmentedFinish=4; RootAdd=5;
@@ -1043,7 +1025,6 @@ extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveBindings
     NumericDispatch dispatch, PageInputs page, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
     requires nonzero(memory.constant)
-    requires nonzero(memory.ids)
     requires nonzero(host.scalar) requires nonzero(host.emit);
 
 enum BodyStepResult:u32 { Error=0; No=1; Yes=2; };
