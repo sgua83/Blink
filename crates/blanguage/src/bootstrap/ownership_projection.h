@@ -43,6 +43,18 @@ struct LoopIndexHost {
 };
 extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, LoopIndexHost host, u64 count) on cpu
     requires nonzero(host.bind) requires nonzero(host.write);
+struct WriteProjectionIndex { ExprRef expression; ExprRef index; };
+struct WriteProjectionMember { ExprRef expression; Text field; };
+struct WriteProjectionAddress { ExprRef expression; Slice types; };
+enum WriteProjectionStep:u32 { Member(WriteProjectionMember)=0; Index(WriteProjectionIndex)=1; };
+enum WriteProjectionHead:u32 { Missing()=0; Name(Text)=1; Anchor(ExprRef)=2; Address(WriteProjectionAddress)=3; };
+struct WriteProjectionHost {
+    address context;
+    cfn<bool,address,ExprRef,Optional<Text>> anchor;
+    cfn<void,address,WriteProjectionStep> push;
+};
+extern "C" WriteProjectionHead write_projection_path(Source source, bool address_projection,
+    WriteProjectionHost host) on cpu requires nonzero(host.anchor) requires nonzero(host.push);
 extern "C" Part field_layout(address root,address fields,u64 count,Host host) on cpu
     requires nonzero(host.element);
 extern "C" void components(address root,address selected,u32 offset,address output,Host host) on cpu

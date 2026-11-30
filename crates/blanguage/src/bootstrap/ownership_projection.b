@@ -94,6 +94,69 @@ extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, Loo
     return LoopIndexSelection::Missing();
 }
 
+extern "C" WriteProjectionHead write_projection_path(Source source, bool address_projection,
+    WriteProjectionHost host) on cpu requires nonzero(host.anchor) requires nonzero(host.push) {
+    ExprRef current = source.expression;
+    ExprNode node = expression(source, current);
+    while (true) {
+        match (node.kind) {
+            ExprKind::Name(name) { return WriteProjectionHead::Name(name); }
+            ExprKind::Member(value) {
+                host.push(host.context, WriteProjectionStep::Member(WriteProjectionMember(current, value.field)));
+                current = value.base;
+                node = expression(source, current);
+            }
+            ExprKind::Index(value) {
+                Optional<Text> name = Optional<Text>(0, Text(0, Span(0u64, 0u64)));
+                ExprNode base = expression(source, value.base);
+                match (base.kind) {
+                    ExprKind::Name(root) { name = Optional<Text>(1, root); }
+                    ExprKind::Bool(unused) {}
+                    ExprKind::Member(unused) {}
+                    ExprKind::Index(unused) {}
+                    ExprKind::Call(unused) {}
+                    ExprKind::Invoke(unused) {}
+                    ExprKind::Construct(unused) {}
+                    ExprKind::Specialize(unused) {}
+                    ExprKind::FunctionRef(unused) {}
+                    ExprKind::Cooperate(unused) {}
+                    ExprKind::Target(unused) {}
+                    ExprKind::Unary(unused) {}
+                    ExprKind::Binary(unused) {}
+                    ExprKind::Select(unused) {}
+                    ExprKind::StaticU32(unused) {}
+                    ExprKind::Number(unused) {}
+                }
+                if (host.anchor(host.context, value.base, name)) {
+                    return WriteProjectionHead::Anchor(value.index);
+                }
+                host.push(host.context, WriteProjectionStep::Index(WriteProjectionIndex(current, value.index)));
+                current = value.base;
+                node = base;
+            }
+            ExprKind::Specialize(value) {
+                if (address_projection && value.arguments.count == 1u64
+                    && unsafe_position_name(text(source, value.name))) {
+                    return WriteProjectionHead::Address(WriteProjectionAddress(current, value.types));
+                }
+                return WriteProjectionHead::Missing();
+            }
+            ExprKind::Bool(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Call(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Invoke(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Construct(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::FunctionRef(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Cooperate(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Target(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Unary(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Binary(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Select(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::StaticU32(unused) { return WriteProjectionHead::Missing(); }
+            ExprKind::Number(unused) { return WriteProjectionHead::Missing(); }
+        }
+    }
+}
+
 Projection absent() on cpu {return Projection(unsafe_address(0u64),Text(0,Span(0u64,0u64)),0);}
 KnownIndex decimal(Bytes value) on cpu {
     u64 i=0u64;

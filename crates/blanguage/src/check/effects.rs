@@ -76,7 +76,7 @@ struct LoopIndexHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_projection::loop_index"]
-    fn b_loop_index(source: ProjectionSource, preserve_value: bool, host: LoopIndexHost, count: u64) -> LoopIndexSelection;
+    fn b_loop_index(source: ProjectionSource, preserve_value: u32, host: LoopIndexHost, count: u64) -> LoopIndexSelection;
 }
 
 struct LoopIndexQuery<'a, 'w> {
@@ -109,6 +109,72 @@ impl LoopIndexQuery<'_, '_> {
             Write::Position { contents: false, place, .. } => LoopIndexWrite::Position(projection_source(place)),
             _ => LoopIndexWrite::Unchanged,
         }
+    }
+}
+
+#[repr(C)]
+struct WriteProjectionIndex { expression: ExprRef, index: ExprRef }
+
+#[repr(C)]
+struct WriteProjectionMember { expression: ExprRef, field: Text }
+
+#[repr(C)]
+struct WriteProjectionAddress { expression: ExprRef, types: Slice }
+
+#[repr(C, u32)]
+#[allow(dead_code)] // Constructed from sealed syntax by the B projection.
+enum WriteProjectionStep {
+    Member(WriteProjectionMember),
+    Index(WriteProjectionIndex),
+}
+
+#[repr(C, u32)]
+#[allow(dead_code)] // Constructed from sealed syntax by the B projection.
+enum WriteProjectionHead {
+    Missing,
+    Name(Text),
+    Anchor(ExprRef),
+    Address(WriteProjectionAddress),
+}
+
+#[repr(C)]
+struct WriteProjectionHost {
+    context: *mut std::ffi::c_void,
+    anchor: unsafe extern "C" fn(*mut std::ffi::c_void, ExprRef, Optional<Text>) -> u32,
+    push: unsafe extern "C" fn(*mut std::ffi::c_void, WriteProjectionStep),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_projection::write_projection_path"]
+    fn b_write_projection_path(source: ProjectionSource, address_projection: u32, host: WriteProjectionHost) -> WriteProjectionHead;
+}
+
+struct WriteProjectionWalk<'a, F> {
+    source: &'a Expr,
+    anchor: F,
+    steps: Vec<WriteProjectionStep>,
+}
+
+impl<F: FnMut(&Expr, Option<&str>) -> bool> WriteProjectionWalk<'_, F> {
+    unsafe extern "C" fn anchor(context: *mut std::ffi::c_void, base: ExprRef, name: Optional<Text>) -> u32 {
+        let walk = unsafe { &mut *context.cast::<Self>() };
+        let base = walk.source.child(base.offset);
+        let name = (name.present != 0).then(|| walk.source.source_view().text(name.value));
+        (walk.anchor)(&base, name).into()
+    }
+
+    unsafe extern "C" fn push(context: *mut std::ffi::c_void, step: WriteProjectionStep) {
+        unsafe { &mut *context.cast::<Self>() }.steps.push(step);
+    }
+
+    fn path(mut self, address_projection: bool) -> (WriteProjectionHead, Vec<WriteProjectionStep>) {
+        let host = WriteProjectionHost {
+            context: std::ptr::from_mut(&mut self).cast(),
+            anchor: Self::anchor,
+            push: Self::push,
+        };
+        let head = unsafe { b_write_projection_path(projection_source(self.source), address_projection.into(), host) };
+        (head, self.steps)
     }
 }
 
@@ -255,26 +321,49 @@ impl Builder<'_> {
         root_ty: &Ty,
         owner: Option<&Place>,
         iterator: Option<(&str, &Expr)>,
-        known_index: &impl Fn(&Expr)->Result<Option<u32>>,
+        known_index: &impl Fn(&Expr) -> Result<Option<u32>>,
     ) -> Result<Option<ComponentProjection>> {
-        match expr.kind() {
-            ExprKind::Name(root) => {
-                if let Some((iterator, source)) = iterator
-                    && root == iterator
-                {
-                    return Ok(owner.and_then(|owner|self.application_write_projection(source,owner)));
+        let mut anchor = None;
+        let walk = WriteProjectionWalk {
+            source: expr,
+            steps: Vec::new(),
+            anchor: |base: &Expr, root: Option<&str>| {
+                if let Some(selected) = owner.and_then(|owner| self.application_write_projection(base, owner)) {
+                    anchor = Some((selected, true));
+                    return true;
                 }
-                if root == name {
-                    let ty = root_ty.clone();
-                    let components = (0..ty.components.len()).map(|i| vec![i]).collect();
-                    return Ok(Some((ty, components)));
-                }
-                if let Some(Binding::Owned(source)) = self.env.get(root)
-                    && let Place::ApplicationElement { identity: source_id, words: source_words, index_range: source_range, .. } = &source.place
-                    && let Some(owner) = owner
-                    && let Place::ApplicationElement { identity, words, index_range, .. } = owner.storage()
-                    && source_id == identity
+                let Some(Binding::Data(view)) = root.and_then(|root| self.env.get(root)) else { return false; };
+                if let Some(Place::Element { binding, words, .. }) = owner
+                    && *binding == view.binding
                 {
+                    let (base, ty) = self.dataset_layout(view);
+                    let components = ty.components.iter().map(|(_, offset)| {
+                        words.iter().enumerate().filter_map(|(i, word)| (*word == base + offset).then_some(i)).collect()
+                    }).collect();
+                    anchor = Some(((ty.clone(), components), false));
+                }
+                true
+            },
+        };
+        let (head, steps) = walk.path(owner.is_some());
+        let (mut ty, mut components) = match head {
+            WriteProjectionHead::Missing => return Ok(None),
+            WriteProjectionHead::Name(root) => {
+                let root = expr.source_view().text(root);
+                if let Some((iterator, source)) = iterator && root == iterator {
+                    let Some(selected) = owner.and_then(|owner| self.application_write_projection(source, owner))
+                    else { return Ok(None); };
+                    selected
+                } else if root == name {
+                    (root_ty.clone(), (0..root_ty.components.len()).map(|i| vec![i]).collect())
+                } else {
+                    let Some(Binding::Owned(source)) = self.env.get(root) else { return Ok(None); };
+                    let Place::ApplicationElement { identity: source_id, words: source_words,
+                        index_range: source_range, .. } = &source.place else { return Ok(None); };
+                    let Some(owner) = owner else { return Ok(None); };
+                    let Place::ApplicationElement { identity, words, index_range, .. } = owner.storage()
+                    else { return Ok(None); };
+                    if source_id != identity { return Ok(None); }
                     let overlaps = source_range.0 <= index_range.1 && index_range.0 <= source_range.1;
                     let components = source_words.iter().map(|word| {
                         if !overlaps { Vec::new() }
@@ -283,91 +372,62 @@ impl Builder<'_> {
                         } else if words.contains(word) { (0..owner.ty().components.len()).collect() }
                         else { Vec::new() }
                     }).collect();
-                    return Ok(Some((source.place.ty().clone(), components)));
+                    (source.place.ty().clone(), components)
                 }
-                Ok(None)
             }
-            ExprKind::Member(base, field) => {
-                let Some((ty, components)) =
-                    unsafe { self.world.call(self.component_projection(&base,name,root_ty,owner,iterator,known_index)).await }?
-                else {
-                    return Ok(None);
-                };
-                let (ty, selected) = member_type(&ty, field, self.scope.source(), expr.span())?;
-                Ok(Some((
-                    ty,
-                    selected.iter().map(|i| components[*i].clone()).collect(),
-                )))
-            }
-            ExprKind::Index(base, index) => {
-                if let Some((ty, mut components)) = owner.and_then(|owner|self.application_write_projection(&base,owner)) {
-                    if let (Some(index), Some(Place::ApplicationElement { index_range, .. })) =
+            WriteProjectionHead::Anchor(index) => {
+                let Some(((ty, mut components), application)) = anchor else { return Ok(None); };
+                if application {
+                    let index = expr.child(index.offset);
+                    if let (Some(value), Some(Place::ApplicationElement { index_range, .. })) =
                         (known_index(&index)?, owner.map(Place::storage))
-                        && (index < index_range.0 || index > index_range.1)
+                        && (value < index_range.0 || value > index_range.1)
                     {
-                        for selected in &mut components {
-                            selected.clear();
-                        }
+                        for selected in &mut components { selected.clear(); }
                     }
-                    return Ok(Some((ty, components)));
                 }
-                if let ExprKind::Name(root) = base.kind()
-                    && let Some(Binding::Data(view)) = self.env.get(root)
-                {
-                    if let Some(Place::Element { binding, words, .. }) = owner
-                        && *binding == view.binding
-                    {
-                        let (base, ty) = self.dataset_layout(view);
-                        let ty = ty.clone();
-                        let components = ty
-                            .components
-                            .iter()
-                            .map(|(_, offset)| {
-                                words
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, word)| (*word == base + offset).then_some(i))
-                                    .collect()
-                            })
-                            .collect();
-                        return Ok(Some((ty, components)));
-                    }
-                    return Ok(None);
+                (ty, components)
+            }
+            WriteProjectionHead::Address(address) => {
+                let Some(owner) = owner else { return Ok(None); };
+                let source: Expr = expr.child(address.expression.offset);
+                let explicit = expr.source_view().list(address.types);
+                let location = (self.scope.source(), self.scope.module(), self.scope.imports());
+                let explicit = unsafe { self.world.call(self.scope.bindings().arguments(
+                    self.world, &explicit, location, source.span(),
+                )).await }?;
+                let [GenericArgument::Type(syntax)] = explicit.as_slice() else { return Ok(None); };
+                let ty = unsafe { self.world.call(self.world.ty(
+                    &syntax, self.scope.source(), source.span(), self.scope.module(), self.scope.imports(),
+                )).await }?;
+                // Actual Memory and loop producers resolve the address writes.
+                let components = vec![(0..owner.ty().components.len()).collect(); ty.components.len()];
+                (ty, components)
+            }
+        };
+        for step in steps.into_iter().rev() {
+            match step {
+                WriteProjectionStep::Member(member) => {
+                    let source: Expr = expr.child(member.expression.offset);
+                    let field = expr.source_view().text(member.field);
+                    let (selected, indices) = member_type(&ty, field, self.scope.source(), source.span())?;
+                    components = indices.iter().map(|i| components[*i].clone()).collect();
+                    ty = selected;
                 }
-                let Some((ty, components)) =
-                    unsafe { self.world.call(self.component_projection(&base,name,root_ty,owner,iterator,known_index)).await }?
-                else {
-                    return Ok(None);
-                };
-                let Some(element) = &ty.array else {
-                    return Ok(None);
-                };
-                let constant = known_index(&index)?;
-                let width = element.components.len();
-                let elements = loop_projection::array_elements(ty.values[0], constant);
-                let selected = (0..width)
-                    .map(|component| {
-                        elements
-                            .clone()
-                            .flat_map(|i| components[i * width + component].iter().copied())
-                            .collect()
-                    })
-                    .collect();
-                Ok(Some(((**element).clone(), selected)))
+                WriteProjectionStep::Index(index) => {
+                    let Some(element) = &ty.array else { return Ok(None); };
+                    let index = expr.child(index.index.offset);
+                    let constant = known_index(&index)?;
+                    let width = element.components.len();
+                    let elements = loop_projection::array_elements(ty.values[0], constant);
+                    components = (0..width).map(|component| {
+                        elements.clone().flat_map(|i| components[i * width + component].iter().copied()).collect()
+                    }).collect();
+                    ty = (**element).clone();
+                }
             }
-            ExprKind::Specialize(name,explicit,args) if name=="unsafe_position"=>{
-                let Some(owner)=owner else{return Ok(None);};
-                if args.len()!=1{return Ok(None);}
-                let explicit=unsafe { self.world.call(self.scope.bindings().arguments(self.world,&explicit,
-                    (self.scope.source(),self.scope.module(),self.scope.imports()),expr.span())).await }?;
-                let [GenericArgument::Type(syntax)]=explicit.as_slice() else{return Ok(None);};
-                let ty=unsafe { self.world.call(self.world.ty(&syntax,self.scope.source(),expr.span(),self.scope.module(),self.scope.imports())).await }?;
-                // Syntax has not read the address; actual Memory and loop producers resolve its writes.
-                let components=vec![(0..owner.ty().components.len()).collect();ty.components.len()];
-                Ok(Some((ty,components)))
-            }
-            _ => Ok(None),
         }
+        Ok(Some((ty, components)))
     }
     fn constant_index(&self, index: &Expr, writes: &[Write]) -> Result<Option<u32>> {
         Ok(match self.query_loop_index(index, writes, false)? {
@@ -383,7 +443,7 @@ impl Builder<'_> {
             bind: LoopIndexQuery::bind,
             write: LoopIndexQuery::write,
         };
-        let selected = unsafe { b_loop_index(projection_source(index), preserve_value, host, writes.len() as u64) };
+        let selected = unsafe { b_loop_index(projection_source(index), preserve_value.into(), host, writes.len() as u64) };
         let constant = |value| bounds::Operand::Constant(Scalar::U32, value);
         Ok(match (selected, query.binding) {
             (LoopIndexSelection::Constant(value), _) => Some(constant(Bits::from(value))),
@@ -462,60 +522,109 @@ impl Builder<'_> {
             .collect();
         Some((ty.clone(), components))
     }
-    async fn loop_write_projection<'a,'e>(
-        &'a self,expr:&Expr,known_index:&impl std::ops::AsyncFn(&Expr,bool)->Result<(Option<bounds::Operand>,Option<bounds::Condition>)>,
-    )->Result<Option<(DataProjection<'a>,&'a application::Data,Option<bounds::Condition>)>> {
-        match expr.kind() {
-            ExprKind::Name(name)=>{
-                let Some(Binding::Owned(owner))=self.env.get(name)else{return Ok(None);};
-                let Place::ApplicationElement{identity,words,index_value,..}=&owner.place else{return Ok(None);};
-                let Some(data)=self.env.values().flat_map(Binding::application_resources)
-                    .find(|data|data.root.identity()==*identity)else{return Ok(None);};
-                let components=words.iter().map(|word|data.ty.components.iter().enumerate()
-                    .filter_map(|(i,(_,offset))|(word==offset).then_some(i)).collect()).collect();
-                let index=Some(*index_value);
-                Ok(Some((DataProjection{data:Some(data),resource:view::resource_borrow(data),base:data.ty.clone(),access:data.access,index,value:(owner.place.ty().clone(),components)},data,None)))
+    async fn loop_write_projection<'a>(
+        &'a self,
+        expr: &Expr,
+        known_index: &impl std::ops::AsyncFn(&Expr, bool) -> Result<(Option<bounds::Operand>, Option<bounds::Condition>)>,
+    ) -> Result<Option<(DataProjection<'a>, &'a application::Data, Option<bounds::Condition>)>> {
+        let mut anchor = None;
+        let walk = WriteProjectionWalk {
+            source: expr,
+            steps: Vec::new(),
+            anchor: |base: &Expr, _: Option<&str>| {
+                anchor = self.written_application_data(base);
+                anchor.is_some()
             },
-            ExprKind::Index(base,index)=>{
-                if let Some((data,offset,ty))=self.written_application_data(&base) {
-                    let components=ty.components.iter().map(|part|vec![data.ty.components.iter().position(|base|loop_projection::part_matches(*base,*part,offset)).unwrap()]).collect();
-                    let(index,when)=known_index(&index,true).await?;
-                    return Ok(Some((DataProjection{data:Some(data),resource:view::resource_borrow(data),base:data.ty.clone(),access:data.access,index,value:(ty.clone(),components)},data,when)));
+        };
+        let (head, steps) = walk.path(false);
+        let (mut projection, input, mut when) = match head {
+            WriteProjectionHead::Name(name) => {
+                let name = expr.source_view().text(name);
+                let Some(Binding::Owned(owner)) = self.env.get(name) else { return Ok(None); };
+                let Place::ApplicationElement { identity, words, index_value, .. } = &owner.place
+                else { return Ok(None); };
+                let Some(data) = self.env.values().flat_map(Binding::application_resources)
+                    .find(|data| data.root.identity() == *identity) else { return Ok(None); };
+                let components = words.iter().map(|word| data.ty.components.iter().enumerate()
+                    .filter_map(|(i, (_, offset))| (word == offset).then_some(i)).collect()).collect();
+                (DataProjection {
+                    data: Some(data), resource: view::resource_borrow(data), base: data.ty.clone(),
+                    access: data.access, index: Some(*index_value), value: (owner.place.ty().clone(), components),
+                }, data, None)
+            }
+            WriteProjectionHead::Anchor(index) => {
+                let Some((data, offset, ty)) = anchor else { return Ok(None); };
+                let components = ty.components.iter().map(|part| vec![
+                    data.ty.components.iter().position(|base| loop_projection::part_matches(*base, *part, offset)).unwrap()
+                ]).collect();
+                let index = expr.child(index.offset);
+                let (index, when) = known_index(&index, true).await?;
+                (DataProjection {
+                    data: Some(data), resource: view::resource_borrow(data), base: data.ty.clone(),
+                    access: data.access, index, value: (ty.clone(), components),
+                }, data, when)
+            }
+            WriteProjectionHead::Missing | WriteProjectionHead::Address(_) => return Ok(None),
+        };
+        for step in steps.into_iter().rev() {
+            match step {
+                WriteProjectionStep::Member(member) => {
+                    let source: Expr = expr.child(member.expression.offset);
+                    let field = expr.source_view().text(member.field);
+                    let (ty, selected) = member_type(&projection.value.0, field, self.scope.source(), source.span())?;
+                    projection.value = (ty, selected.iter().map(|i| projection.value.1[*i].clone()).collect());
                 }
-                let Some((mut projection,input,mut when))=unsafe { self.world.call(self.loop_write_projection(&base,known_index)).await }? else{return Ok(None);};
-                let (ty,components)=projection.value;
-                if let Some(element)=&ty.dataset {
-                    let mut resource=view::Borrow::default();
-                    for fields in view::resource_paths(&projection.base) {
-                        let (mut offset,mut field)=(0,&projection.base);
-                        for at in &fields{let(word,next)=field.aggregate_part(*at);offset+=word;field=next;}
-                        if field.components.iter().zip(&components).all(|(part,parts)|parts.iter().any(|i|loop_projection::part_matches(projection.base.components[*i],*part,offset))) {
-                            resource.union(&view::Borrow::element(projection.resource.clone(),fields,projection.index));
+                WriteProjectionStep::Index(step) => {
+                    let index = expr.child(step.index.offset);
+                    let (ty, components) = projection.value;
+                    if let Some(element) = &ty.dataset {
+                        let mut resource = view::Borrow::default();
+                        for fields in view::resource_paths(&projection.base) {
+                            let (mut offset, mut field) = (0, &projection.base);
+                            for at in &fields {
+                                let (word, next) = field.aggregate_part(*at);
+                                offset += word;
+                                field = next;
+                            }
+                            if field.components.iter().zip(&components).all(|(part, parts)| parts.iter().any(|i|
+                                loop_projection::part_matches(projection.base.components[*i], *part, offset))) {
+                                resource.union(&view::Borrow::element(projection.resource.clone(), fields, projection.index));
+                            }
                         }
+                        let source: Expr = expr.child(step.expression.offset);
+                        let element = unsafe { self.world.call(self.world.ty(
+                            element, self.scope.source(), source.span(), self.scope.module(), self.scope.imports(),
+                        )).await }?;
+                        let components = (0..element.components.len()).map(|i| vec![i]).collect();
+                        let (index, selection) = known_index(&index, true).await?;
+                        when = when.map(|when| when.scope_element_indices(1));
+                        if let Some(selection) = selection {
+                            when = Some(match when {
+                                Some(previous) => previous.logical(selection, false),
+                                None => selection,
+                            });
+                        }
+                        projection.data = None;
+                        projection.resource = resource;
+                        projection.base = element.clone();
+                        projection.index = index;
+                        projection.value = (element, components);
+                    } else {
+                        let Some(element) = &ty.array else { return Ok(None); };
+                        let constant = match known_index(&index, false).await?.0 {
+                            Some(bounds::Operand::Constant(Scalar::U32, value)) => Some(value as u32),
+                            _ => None,
+                        };
+                        let width = element.components.len();
+                        let elements = loop_projection::array_elements(ty.values[0], constant);
+                        let selected = (0..width).map(|component| elements.clone()
+                            .flat_map(|i| components[i * width + component].iter().copied()).collect()).collect();
+                        projection.value = ((**element).clone(), selected);
                     }
-                    let element=unsafe { self.world.call(self.world.ty(element,self.scope.source(),expr.span(),self.scope.module(),self.scope.imports())).await }?;
-                    let components=(0..element.components.len()).map(|i|vec![i]).collect();
-                    let(index,selection)=known_index(&index,true).await?;
-                    when=when.map(|when|when.scope_element_indices(1));
-                    if let Some(selection)=selection{when=Some(match when{Some(previous)=>previous.logical(selection,false),None=>selection});}
-                    projection.data=None;projection.resource=resource;projection.base=element.clone();projection.index=index;projection.value=(element,components);
-                } else {
-                    let Some(element)=&ty.array else{return Ok(None);};
-                    let constant=match known_index(&index,false).await?.0{Some(bounds::Operand::Constant(Scalar::U32,value))=>Some(value as u32),_=>None};let width=element.components.len();
-                    let elements=loop_projection::array_elements(ty.values[0],constant);
-                    let selected=(0..width).map(|component|elements.clone().flat_map(|i|components[i*width+component].iter().copied()).collect()).collect();
-                    projection.value=((**element).clone(),selected);
                 }
-                Ok(Some((projection,input,when)))
-            },
-            ExprKind::Member(base,field)=>{
-                let Some((mut projection,input,when))=unsafe { self.world.call(self.loop_write_projection(&base,known_index)).await }? else{return Ok(None);};
-                let(ty,selected)=member_type(&projection.value.0,field,self.scope.source(),expr.span())?;
-                projection.value=(ty,selected.iter().map(|i|projection.value.1[*i].clone()).collect());
-                Ok(Some((projection,input,when)))
-            },
-            _=>Ok(None),
+            }
         }
+        Ok(Some((projection, input, when)))
     }
     async fn normalize_writes(&mut self,writes:Vec<Write>)->Result<Vec<Write>>{
         let mut normalized=Vec::new();
