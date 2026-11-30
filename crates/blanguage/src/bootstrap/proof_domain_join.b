@@ -38,10 +38,10 @@ bool has_origin(ProofDomainOperand operand,address limit) on cpu {
     return false;
 }
 
-void add_upper(address output,address origin,u32 distance) on cpu {
+void add_bound(address output,DomainKind kind,address origin,u32 distance) on cpu {
     IndexDomainKey key;
     address raw=unsafe_address(address_bits(address_of(key)));
-    write_domain_upper(raw,origin,distance);
+    write_domain_bound(raw,kind,origin,distance);
     domain_tree_insert(output,raw);
 }
 
@@ -54,16 +54,16 @@ void join_upper_domains(address output,ProofDomainOperand left,ProofDomainOperan
         i32 order=x.present==0 ? i32(1) : y.present==0 ? -i32(1) : order_identity(x.identity,y.identity);
         if(order<0){
             UpperGroup row=upper_group(address_of(a),x);
-            if(has_origin(right,row.limit.identity)){add_upper(output,row.limit.identity,0);}
+            if(has_origin(right,row.limit.identity)){add_bound(output,DomainKind::Upper,row.limit.identity,0);}
             x=row.following;
         }else if(order>0){
             UpperGroup row=upper_group(address_of(b),y);
-            if(has_origin(left,row.limit.identity)){add_upper(output,row.limit.identity,0);}
+            if(has_origin(left,row.limit.identity)){add_bound(output,DomainKind::Upper,row.limit.identity,0);}
             y=row.following;
         }else{
             UpperGroup first=upper_group(address_of(a),x);
             UpperGroup second=upper_group(address_of(b),y);
-            add_upper(output,first.limit.identity,min(first.limit.distance,second.limit.distance));
+            add_bound(output,DomainKind::Upper,first.limit.identity,min(first.limit.distance,second.limit.distance));
             x=first.following;
             y=second.following;
         }
@@ -126,4 +126,46 @@ extern "C" u32 join_proof_domain_sets(address output,ProofDomainOperand left,Pro
     write_known_bits_cast(raw,unsafe_position<u8>(scalar),common.mask,common.value);
     domain_tree_insert(output,raw);
     return u32(common.value!=0u64);
+}
+
+bool retain_loop_domains(address output,ProofDomainOperand entry,LoopProofRetention retention) on cpu {
+    if(retention.lower!=0&&entry.origin_count!=0u64){add_bound(output,DomainKind::Lower,entry.origins,0);}
+    bool bounded=false;
+    FactCursor cursor=domain_tree_cursor(entry.domains);
+    while(true){
+        let key=domain_tree_next(entry.domains,address_of(cursor),0);
+        if(key==address()){break;}
+        let kind=unsafe_position<DomainKind>(key);
+        if(retention.lower!=0){
+            if(kind==DomainKind::Lower){domain_tree_insert(output,key);}
+            else if(kind==DomainKind::Offset){
+                IndexDomainKey lower;
+                let raw=unsafe_address(address_bits(address_of(lower)));
+                project_domain_lower(raw,key);
+                domain_tree_insert(output,raw);
+            }
+        }
+        if(retention.upper!=0){
+            bool resource=kind==DomainKind::Data||kind==DomainKind::Tile||kind==DomainKind::View||kind==DomainKind::ApplicationData;
+            if(resource||kind==DomainKind::Room||kind==DomainKind::Upper||kind==DomainKind::Shifted){
+                domain_tree_insert(output,key);
+                bounded=bounded||resource;
+            }
+        }
+    }
+    if(retention.upper!=0&&entry.origin_count!=0u64){add_bound(output,DomainKind::Upper,entry.origins,0);}
+    return bounded;
+}
+
+extern "C" u32 retain_loop_proof(address ranges,address domains,ProofDomainOperand entry,
+        address current,usize count,LoopProofRetention retention) on cpu {
+    address initial=entry.ranges;
+    let hull=range_set_projected_hull(address_of(initial),entry.range_count,c_function(proof_range_side),
+        RangeSetProjection(0u64,4294967295u64,0u64,0));
+    let lower=retention.lower!=0 ? max(hull.lower,u64(retention.nonzero)) : 0u64;
+    u64 upper=retention.upper!=0 ? hull.upper : 4294967295u64;
+    if(retain_loop_domains(domains,entry,retention)){upper=min(upper,4294967294u64);}
+    range_set_project(address_of(current),count,c_function(proof_range_side),ranges,
+        c_function(proof_range_push),RangeSetProjection(lower,upper,0u64,0));
+    return u32(lower!=0u64);
 }

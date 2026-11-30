@@ -924,23 +924,9 @@ impl Proof {
     // 数值事实失效不改变仍存在的view所借用的实际存储。
     // initial为实际标量的共有数值界；当前值不继承入口常量、相等身份或变体选择。
     pub(super) fn retain_loop_bounds(&mut self, initial: &Self, component: usize, lower: bool, upper: bool) {
-        self.ranges.resize_with(self.ranges.len().max(component + 1), ScalarRanges::default);
-        if lower {
-            self.ranges[component] = self.ranges[component].restrict(Bits::from(initial.unsigned_minimum(0)), Bits::from(u32::MAX));
-            if initial.unsigned_minimum(0) != 0 { self.mark_nonzero(component); }
-            if let Some(id)=initial.known_identity(0){self.mark_domain(component,IndexDomain::Lower(id,0));}
-            for domain in initial.domains(0).iter().copied() {
-                if let IndexDomain::Lower(base, distance) | IndexDomain::Offset(base, distance) = domain {
-                    self.mark_domain(component, IndexDomain::Lower(base, distance));
-                }
-            }
-        }
-        if upper {
-            self.ranges[component] = self.ranges[component].restrict(0, Bits::from(initial.unsigned_maximum(0)));
-            for domain in indices_below(&initial.domains(0), false) { self.mark_domain(component, domain); }
-            if let Some(id) = initial.known_identity(0) { self.mark_domain(component, IndexDomain::Upper(id, 0)); }
-        }
+        combination::retain_loop_bounds(self, initial, component, lower, upper);
     }
+
     fn known_bits(&self, component: usize, scalar: Scalar) -> Option<KnownBits> {
         let ranges = self.interval_source(component);
         let domains = self.domains.get(component).map(Domains::iter).unwrap_or_default();
@@ -1351,10 +1337,14 @@ impl Proof {
     pub(super) fn mark_domain(&mut self, component: usize, domain: IndexDomain) {
         fact_fields::bind_domain(self, component, &domain);
     }
-    pub(super) fn unsigned_maximum(&self, component: usize) -> u32 { self.range_set(component).restrict(0, Bits::from(u32::MAX)).hull().1 as u32 }
+    fn unsigned_hull(&self, component: usize) -> (Bits, Bits) {
+        range_sets::restricted_hull(self.interval_source(component), (0, Bits::from(u32::MAX)), None)
+    }
+    pub(super) fn unsigned_maximum(&self, component: usize) -> u32 {
+        self.unsigned_hull(component).1 as u32
+    }
     pub(super) fn unsigned_minimum(&self, component: usize) -> u32 {
-        self.range_set(component).restrict(0, Bits::from(u32::MAX)).hull().0
-            .max(Bits::from(self.nonzero.get(component) == Some(&true))) as u32
+        self.unsigned_hull(component).0.max(Bits::from(self.nonzero.get(component) == Some(&true))) as u32
     }
     fn refine(&mut self, ty: &Ty, component: usize, fact: Fact) {
         fact_fields::refine(self, component, ty.components[component].0, &fact);

@@ -1,5 +1,5 @@
 //! The B Clause owner composes the original immutable nodes.
-use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts, Proof, Scalar, Ty, ValueIdentity};
+use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts, Proof, Scalar, ScalarRanges, Ty, ValueIdentity, range_sets};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr::{self, NonNull}};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
@@ -264,6 +264,50 @@ fn join_domains(left: &Proof, right: &Proof, component: usize) -> (Domains, u32)
                               ProofDomainOperand::new(right, &b, component))
     };
     (result, nonzero)
+}
+
+#[repr(C)]
+struct LoopProofRetention {
+    lower: u32,
+    upper: u32,
+    nonzero: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.proof_domain_join::retain_loop_proof"]
+    fn retain_loop_proof(ranges: &mut range_sets::RangeStorage, domains: &mut Domains,
+        entry: ProofDomainOperand<'_>, current: *const super::BitRange, count: usize,
+        retention: LoopProofRetention) -> u32;
+}
+
+pub(super) fn retain_loop_bounds(proof: &mut Proof, entry: &Proof, component: usize, lower: bool, upper: bool) {
+    proof.ranges.resize_with(proof.ranges.len().max(component + 1), ScalarRanges::default);
+    if !lower && !upper {
+        return;
+    }
+
+    let mut range = ScalarRanges::empty();
+    let mut new_domains = Domains::new();
+    let domains = proof.domains.get_mut(component).unwrap_or(&mut new_domains);
+    let entry_domains = entry.domains(0);
+    let current = proof.ranges[component].0.as_slice();
+    let retention = LoopProofRetention {
+        lower: u32::from(lower),
+        upper: u32::from(upper),
+        nonzero: u32::from(entry.nonzero.first() == Some(&true)),
+    };
+    let nonzero = unsafe {
+        retain_loop_proof(&mut range.0, domains, ProofDomainOperand::new(entry, &entry_domains, 0),
+            current.as_ptr(), current.len(), retention)
+    };
+    proof.ranges[component] = range;
+    if !new_domains.is_empty() {
+        proof.domains.resize_with(component + 1, Domains::new);
+        proof.domains[component] = new_domains;
+    }
+    if nonzero != 0 {
+        proof.mark_nonzero(component);
+    }
 }
 
 #[repr(C)]

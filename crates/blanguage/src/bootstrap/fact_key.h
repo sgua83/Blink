@@ -58,4 +58,5 @@ extern "C" NumericPredicate capture_key_predicate(address source) on cpu;
 
 struct InternalUpper { address identity; u32 distance; u32 present; };
 InternalUpper inspect_fact_upper(address source) on cpu;
-void write_domain_upper(address output,address identity,u32 distance) on cpu;
+void write_domain_bound(address output,DomainKind kind,address identity,u32 distance) on cpu;
+void project_domain_lower(address output,address source) on cpu;

@@ -380,10 +380,14 @@ InternalUpper inspect_fact_upper(address source) on cpu {
     return InternalUpper(field(source,8u64),unsafe_position<u32>(field(source,40u64)),1);
 }
 
-void write_domain_upper(address output,address identity,u32 distance) on cpu {
-    unsafe_position<DomainKind>(output)=DomainKind::Upper;
+void write_domain_bound(address output,DomainKind kind,address identity,u32 distance) on cpu {
+    unsafe_position<DomainKind>(output)=kind;
     unsafe_position<IdentityKey>(field(output,8u64))=unsafe_position<IdentityKey>(identity);
     unsafe_position<u32>(field(output,40u64))=distance;
+}
+
+void project_domain_lower(address output,address source) on cpu {
+    write_domain_bound(output,DomainKind::Lower,field(source,8u64),unsafe_position<u32>(field(source,40u64)));
 }
 
 address operand_identity(address operand) on cpu {
