@@ -9,11 +9,11 @@ pub(crate) struct InstalledSdk {
 
 impl InstalledSdk {
     pub(crate) fn open() -> std::io::Result<Self> {
-        let program_files = std::env::var_os("ProgramFiles").ok_or_else(||
-            std::io::Error::new(std::io::ErrorKind::NotFound, "缺少Windows ProgramFiles安装根"))?;
-        let root = crate::source_path::absolute(&PathBuf::from(program_files).join("Blink"))?;
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let root = executable.parent().and_then(Path::parent).ok_or_else(||
+            std::io::Error::new(std::io::ErrorKind::NotFound, "没有找到安装工具所属的 SDK 根"))?;
         let version = crate::file_bytes::open_shared_read(&root.join("VERSION"))?;
-        Ok(Self { root, _version: version })
+        Ok(Self { root: root.to_path_buf(), _version: version })
     }
 }
 
