@@ -288,3 +288,15 @@ extern "C" NumericPathStep numeric_path_step(StorageView storage, Slice block, N
 enum NumericRhsAction:u32 { Unknown=0; Preserve=1; Relative=2; Shift=3; Subtract=4; Reflect=5; Value=6; Resize=7; Length=8; };
 struct NumericRhsStep { u32 phase; NumericRhsAction action; ExprRef value; };
 extern "C" NumericRhsStep numeric_rhs_step(SignatureNode source, u32 phase, u32 accepted, u32 length, u32 same_name) on cpu;
+
+enum ElementWriteTerm:u32 { Parents=0; Index=1; Unknown=2; When=3; };
+enum ElementWriteCoverage:u32 { Partial=0; Whole=1; Singleton=2; };
+
+extern "C" ElementWriteCoverage begin_element_write(u32 unique, u32 exact, u32 whole, u32 singleton,
+    address index, address when, address context, cfn<void,address,ElementWriteTerm,address> select) on cpu
+    requires nonzero(select);
+enum ElementCoverageTerm:u32 { Length=0; When=1; };
+
+extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, address when, address context,
+    cfn<void,address,ElementCoverageTerm,address> include, cfn<u32,address> complete) on cpu
+    requires nonzero(include) requires nonzero(complete);

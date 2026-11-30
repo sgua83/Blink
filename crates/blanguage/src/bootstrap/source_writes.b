@@ -1569,3 +1569,28 @@ extern "C" NumericRhsStep numeric_rhs_step(SignatureNode source, u32 phase, u32 
     }
     return NumericRhsStep(0, NumericRhsAction::Unknown, ExprRef(0u64));
 }
+
+extern "C" ElementWriteCoverage begin_element_write(u32 unique, u32 exact, u32 whole, u32 singleton,
+    address index, address when, address context, cfn<void,address,ElementWriteTerm,address> select) on cpu
+    requires nonzero(select) {
+    let scoped = unique != 0 && exact != 0;
+    if (scoped) {
+        select(context, ElementWriteTerm::Parents, address());
+        select(context, index != address() ? ElementWriteTerm::Index : ElementWriteTerm::Unknown, index);
+    } else if (when != address()) {
+        select(context, ElementWriteTerm::Unknown, address());
+    }
+    if (when != address()) { select(context, ElementWriteTerm::When, when); }
+
+    if (!scoped) { return ElementWriteCoverage::Partial; }
+    if (whole != 0) { return ElementWriteCoverage::Whole; }
+    return singleton != 0 ? ElementWriteCoverage::Singleton : ElementWriteCoverage::Partial;
+}
+
+extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, address when, address context,
+    cfn<void,address,ElementCoverageTerm,address> include, cfn<u32,address> complete) on cpu
+    requires nonzero(include) requires nonzero(complete) {
+    if (coverage == ElementWriteCoverage::Singleton) { include(context, ElementCoverageTerm::Length, one); }
+    if (when != address()) { include(context, ElementCoverageTerm::When, when); }
+    return complete(context) == 0 ? 1 : 0;
+}
