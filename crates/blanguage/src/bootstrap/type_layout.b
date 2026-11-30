@@ -1,5 +1,11 @@
 module bootstrap.type_layout;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap, u32 flags, address rows, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address rows) on cpu from "KERNEL32.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
 extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read ReferenceShape shape) on cpu {
     if (cursor.phase == 0) {
         if (shape.arguments == 0u64 && shape.fields == 0u64 && shape.variants == 0u64
@@ -106,76 +112,109 @@ extern "C" usize dataset_count(address value, TypeHost host) on cpu
     return count;
 }
 
-struct DatasetPath { usize remaining; u32 found; };
+struct DatasetPathScratch { address indices; usize capacity; };
 
-DatasetPath select_dataset_path(address value, usize ordinal, TypeHost host, address context,
-        cfn<void,address,usize> push) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(push) {
+void reserve_dataset_path(inout DatasetPathScratch scratch, usize count) on cpu {
+    if (count <= scratch.capacity) { return; }
+    usize capacity = max(count, scratch.capacity * 2u64);
+    handle heap = GetProcessHeap();
+    usize bytes = capacity * size_of<usize>();
+    address indices = scratch.indices == address()
+        ? HeapAlloc(heap, 0, bytes) : HeapReAlloc(heap, 0, scratch.indices, bytes);
+    if (indices == address()) { abort(); }
+    scratch.indices = indices;
+    scratch.capacity = capacity;
+}
+
+void write_dataset_index(DatasetPathScratch scratch, usize depth, usize index) on cpu {
+    unsafe_position<usize>(unsafe_address(address_bits(scratch.indices) + depth * size_of<usize>())) = index;
+}
+
+struct DatasetPath { usize remaining; usize depth; u32 found; };
+
+DatasetPath select_dataset_path(address value, usize ordinal, TypeHost host,
+        inout DatasetPathScratch scratch, usize depth) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) {
     TypeNode node = host.inspect(value);
     if (node.dataset != 0) {
-        if (ordinal == 0u64) { return DatasetPath(0u64, 1); }
-        return DatasetPath(ordinal - 1u64, 0);
+        if (ordinal == 0u64) {
+            reserve_dataset_path(scratch, depth);
+            return DatasetPath(0u64, depth, 1);
+        }
+        return DatasetPath(ordinal - 1u64, 0u64, 0);
     }
     DatasetBranch branch = dataset_branch(node);
     if (branch.kind == Child::Array && branch.count != 0u64) {
         address element = host.child(value, Child::Array, 0u64);
         usize width = dataset_count(element, host);
-        if (width == 0u64) { return DatasetPath(ordinal, 0); }
+        if (width == 0u64) { return DatasetPath(ordinal, 0u64, 0); }
         usize index = ordinal / width;
-        if (index >= branch.count) { return DatasetPath(ordinal - branch.count * width, 0); }
-        DatasetPath selected = select_dataset_path(element, ordinal % width, host, context, push);
-        push(context, index);
+        if (index >= branch.count) { return DatasetPath(ordinal - branch.count * width, 0u64, 0); }
+        DatasetPath selected = select_dataset_path(element, ordinal % width, host, scratch, depth + 1u64);
+        write_dataset_index(scratch, depth, index);
         return selected;
     }
     usize index = 0u64;
     usize remaining = ordinal;
     while (index < branch.count) {
         DatasetPath selected = select_dataset_path(host.child(value, branch.kind, index),
-            remaining, host, context, push);
+            remaining, host, scratch, depth + 1u64);
         if (selected.found != 0) {
-            push(context, index);
+            write_dataset_index(scratch, depth, index);
             return selected;
         }
         remaining = selected.remaining;
         index += 1u64;
     }
-    return DatasetPath(remaining, 0);
+    return DatasetPath(remaining, 0u64, 0);
 }
 
-extern "C" u32 dataset_path(address value, usize ordinal, TypeHost host, address context,
-        cfn<void,address,usize> push) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(push) {
-    return select_dataset_path(value, ordinal, host, context, push).found;
+extern "C" void dataset_path(address value, usize ordinal, TypeHost host, address context,
+        cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit) {
+    DatasetPathScratch scratch = DatasetPathScratch(address(), 0u64);
+    DatasetPath selected = select_dataset_path(value, ordinal, host, scratch, 0u64);
+    if (selected.found != 0) { emit(context, scratch.indices, selected.depth); }
+    if (scratch.indices != address()) { HeapFree(GetProcessHeap(), 0, scratch.indices); }
 }
 
-extern "C" void dataset_paths(address value, address context, DatasetPathsHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.push) requires nonzero(host.pop) requires nonzero(host.emit) {
-    TypeNode node = host.types.inspect(value);
+void walk_dataset_paths(address value, TypeHost host, address context, cfn<void,address,address,usize> emit,
+        inout DatasetPathScratch scratch, usize depth) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit) {
+    TypeNode node = host.inspect(value);
     if (node.dataset != 0) {
-        host.emit(context);
+        emit(context, scratch.indices, depth);
         return;
     }
     DatasetBranch branch = dataset_branch(node);
-    if (branch.kind == Child::Array && branch.count != 0u64) {
-        address element = host.types.child(value, Child::Array, 0u64);
-        if (contains(element, Property::Dataset, host.types) == 0) { return; }
+    if (branch.count == 0u64) { return; }
+    if (branch.kind == Child::Array) {
+        address element = host.child(value, Child::Array, 0u64);
+        if (contains(element, Property::Dataset, host) == 0) { return; }
+        reserve_dataset_path(scratch, depth + 1u64);
         usize index = 0u64;
         while (index < branch.count) {
-            host.push(context, index);
-            dataset_paths(element, context, host);
-            host.pop(context);
+            write_dataset_index(scratch, depth, index);
+            walk_dataset_paths(element, host, context, emit, scratch, depth + 1u64);
             index += 1u64;
         }
         return;
     }
+    reserve_dataset_path(scratch, depth + 1u64);
     usize index = 0u64;
     while (index < branch.count) {
-        host.push(context, index);
-        dataset_paths(host.types.child(value, branch.kind, index), context, host);
-        host.pop(context);
+        write_dataset_index(scratch, depth, index);
+        walk_dataset_paths(host.child(value, branch.kind, index), host, context, emit, scratch, depth + 1u64);
         index += 1u64;
     }
+}
+
+extern "C" void dataset_paths(address value, TypeHost host, address context,
+        cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit) {
+    DatasetPathScratch scratch = DatasetPathScratch(address(), 0u64);
+    walk_dataset_paths(value, host, context, emit, scratch, 0u64);
+    if (scratch.indices != address()) { HeapFree(GetProcessHeap(), 0, scratch.indices); }
 }
 
 extern "C" void visit_fields(address value, FieldHost host, FieldSelection selection, address context,

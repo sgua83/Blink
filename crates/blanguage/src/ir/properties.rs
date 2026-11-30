@@ -45,14 +45,8 @@ struct FieldHost {
     part: unsafe extern "C" fn(*const c_void, usize) -> Part,
 }
 
-#[repr(C)]
 #[cfg(feature = "compiler")]
-struct DatasetPathsHost {
-    types: Host,
-    push: unsafe extern "C" fn(*mut c_void, usize),
-    pop: unsafe extern "C" fn(*mut c_void),
-    emit: unsafe extern "C" fn(*mut c_void),
-}
+type DatasetPathEmit = unsafe extern "C" fn(*mut c_void, *const usize, usize);
 #[repr(C)]
 struct Text { bytes: *const u8, length: usize }
 #[repr(C)]
@@ -207,13 +201,10 @@ unsafe extern "C" {
     fn source_dataset_count(value: *const c_void, host: Host) -> usize;
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.type_layout::dataset_path"]
-    fn source_dataset_path(
-        value: *const c_void, ordinal: usize, host: Host, context: *mut c_void,
-        push: unsafe extern "C" fn(*mut c_void, usize),
-    ) -> u32;
+    fn source_dataset_path(value: *const c_void, ordinal: usize, host: Host, context: *mut c_void, emit: DatasetPathEmit);
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.type_layout::dataset_paths"]
-    fn source_dataset_paths(value: *const c_void, context: *mut c_void, host: DatasetPathsHost);
+    fn source_dataset_paths(value: *const c_void, host: Host, context: *mut c_void, emit: DatasetPathEmit);
     #[link_name = "codec.type_layout::field"]
     fn b_field(value: *const c_void, path: Text, words: *const u32, word_count: usize,
         active: u32, host: PathHost) -> Part;
@@ -234,47 +225,33 @@ pub(crate) fn dataset_count(value: &Ty) -> usize {
 }
 
 #[cfg(feature = "compiler")]
+unsafe fn own_dataset_path(indices: *const usize, count: usize) -> Vec<usize> {
+    if count == 0 { return Vec::new(); }
+    unsafe { std::slice::from_raw_parts(indices, count) }.to_vec()
+}
+
+#[cfg(feature = "compiler")]
 pub(crate) fn dataset_path(value: &Ty, ordinal: usize) -> Option<Vec<usize>> {
-    unsafe extern "C" fn push(out: *mut c_void, index: usize) {
-        unsafe { &mut *out.cast::<Vec<usize>>() }.push(index);
+    unsafe extern "C" fn emit(context: *mut c_void, indices: *const usize, count: usize) {
+        *unsafe { &mut *context.cast::<Option<Vec<usize>>>() } = Some(unsafe { own_dataset_path(indices, count) });
     }
-    let mut path = Vec::new();
-    let found = unsafe {
-        source_dataset_path(address(value), ordinal, Host { inspect, child }, ptr::from_mut(&mut path).cast(), push)
-    };
-    if found == 0 {
-        return None;
+    let mut path = None;
+    unsafe {
+        source_dataset_path(address(value), ordinal, Host { inspect, child }, ptr::from_mut(&mut path).cast(), emit);
     }
-    // B appends only the chosen indices while returning from the leaf.
-    path.reverse();
-    Some(path)
+    path
 }
 
 #[cfg(feature = "compiler")]
 pub(crate) fn dataset_paths(value: &Ty) -> Vec<Vec<usize>> {
-    #[derive(Default)]
-    struct Paths {
-        path: Vec<usize>,
-        output: Vec<Vec<usize>>,
+    unsafe extern "C" fn emit(context: *mut c_void, indices: *const usize, count: usize) {
+        unsafe { &mut *context.cast::<Vec<Vec<usize>>>() }.push(unsafe { own_dataset_path(indices, count) });
     }
-    unsafe extern "C" fn push(context: *mut c_void, index: usize) {
-        unsafe { &mut *context.cast::<Paths>() }.path.push(index);
-    }
-    unsafe extern "C" fn pop(context: *mut c_void) {
-        unsafe { &mut *context.cast::<Paths>() }.path.pop();
-    }
-    unsafe extern "C" fn emit(context: *mut c_void) {
-        let paths = unsafe { &mut *context.cast::<Paths>() };
-        paths.output.push(paths.path.clone());
-    }
-
-    let mut paths = Paths::default();
+    let mut rows = Vec::new();
     unsafe {
-        source_dataset_paths(address(value), ptr::from_mut(&mut paths).cast(), DatasetPathsHost {
-            types: Host { inspect, child }, push, pop, emit,
-        });
+        source_dataset_paths(address(value), Host { inspect, child }, ptr::from_mut(&mut rows).cast(), emit);
     }
-    paths.output
+    rows
 }
 
 pub(super) fn contains(value: &Ty, query: Query) -> bool {

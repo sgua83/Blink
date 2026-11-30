@@ -26,19 +26,13 @@ extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read Refer
 
 extern "C" usize dataset_count(address value, TypeHost host) on cpu
     requires nonzero(host.inspect) requires nonzero(host.child);
-extern "C" u32 dataset_path(address value, usize ordinal, TypeHost host, address context,
-    cfn<void,address,usize> push) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(push);
-
-struct DatasetPathsHost {
-    TypeHost types;
-    cfn<void,address,usize> push;
-    cfn<void,address> pop;
-    cfn<void,address> emit;
-};
-extern "C" void dataset_paths(address value, address context, DatasetPathsHost host) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.push) requires nonzero(host.pop) requires nonzero(host.emit);
+// Each path is borrowed for the duration of emit. A dataset root emits zero indices.
+extern "C" void dataset_path(address value, usize ordinal, TypeHost host, address context,
+    cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit);
+extern "C" void dataset_paths(address value, TypeHost host, address context,
+    cfn<void,address,address,usize> emit) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit);
 
 enum FieldSelection:u32 { Borrow=0; Address=1; Task=2; };
 extern "C" void visit_fields(address value, FieldHost host, FieldSelection selection, address context,
