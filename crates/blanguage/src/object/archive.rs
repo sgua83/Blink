@@ -137,12 +137,8 @@ pub(crate) fn encode_entry(
     name: &str, sections: &[super::Section], definitions: &[super::Definition],
 ) -> Result<super::ObjectBytes> {
     super::coff::with_native(name, sections, definitions, |output| {
-        // COFF binding writes the declared external definitions in this same order.
-        let symbols = definitions.iter()
-            .map(|definition| super::static_library::ArchiveSymbol::new(0, &definition.name))
-            .collect();
-        let members = std::iter::once(super::static_library::MemberView::generated("entry.obj", &output));
-        super::static_library::encode(members, symbols)
+        let member = super::static_library::MemberView::generated("entry.obj", &output, definitions);
+        super::static_library::encode(std::iter::once(member))
     }).map(super::ObjectBytes::generated)
 }
 

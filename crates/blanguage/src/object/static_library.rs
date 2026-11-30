@@ -1,7 +1,7 @@
 //! 标准 COFF 静态库保存原对象；目录归库所有，实际符号绑定仍归链接器。
 use super::{Kind, Object, ReadSection, Result, coff};
 use crate::{file_bytes::FileBytes, module::CompiledInterface};
-use std::{borrow::Cow, fs::File, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, ffi::c_void, fs::File, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
 fn has_signature(bytes: &[u8]) -> bool {
     unsafe { archive_has_signature(bytes.as_ptr(), bytes.len()) }
 }
@@ -150,34 +150,73 @@ pub(crate) struct MemberView<'a> {
 
 #[derive(Clone, Copy)]
 enum MemberBody<'a> {
-    Existing { bytes: &'a [u8], build: Option<&'a coff::HostBuildSection> },
-    Generated(&'a coff::CoffOutput<'a>),
+    Original(Member<'a>),
+    Host(&'a HostMember<'a>),
+    Import { bytes: &'a [u8], symbol: &'a str },
+    Generated { plan: &'a coff::CoffOutput<'a>, definitions: &'a [super::Definition] },
 }
 
 impl<'a> MemberView<'a> {
-    pub(crate) fn new(name: &'a str, bytes: &'a [u8]) -> Self {
-        Self { name, body: MemberBody::Existing { bytes, build: None } }
+    pub(crate) fn import(name: &'a str, bytes: &'a [u8], symbol: &'a str) -> Self {
+        Self { name, body: MemberBody::Import { bytes, symbol } }
     }
 
-    pub(super) fn generated(name: &'a str, body: &'a coff::CoffOutput<'a>) -> Self {
-        Self { name, body: MemberBody::Generated(body) }
+    pub(super) fn generated(
+        name: &'a str, plan: &'a coff::CoffOutput<'a>, definitions: &'a [super::Definition],
+    ) -> Self {
+        Self { name, body: MemberBody::Generated { plan, definitions } }
     }
 
     fn output_length(&self) -> usize {
         match self.body {
-            MemberBody::Existing { bytes, build } => build.map_or(bytes.len(), |build| build.length(bytes)),
-            MemberBody::Generated(plan) => plan.len(),
+            MemberBody::Original(member) => member.bytes.len(),
+            MemberBody::Host(member) => member.build.as_ref().map_or(
+                member.bytes.len(), |build| build.length(&member.bytes),
+            ),
+            MemberBody::Import { bytes, .. } => bytes.len(),
+            MemberBody::Generated { plan, .. } => plan.len(),
         }
+    }
+
+    fn symbols(&self, mut expose: impl FnMut(&'a str)) -> Result<()> {
+        match self.body {
+            MemberBody::Original(member) => {
+                if !member.archive_symbols(expose)? {
+                    return Err(format!("{} 不是独立模块产物", self.name).into());
+                }
+            }
+            MemberBody::Host(member) => {
+                for name in &member.names {
+                    expose(name);
+                }
+            }
+            MemberBody::Import { symbol, .. } => expose(symbol),
+            MemberBody::Generated { definitions, .. } => {
+                for definition in definitions {
+                    expose(&definition.name);
+                }
+            }
+        }
+        Ok(())
     }
 
     unsafe fn write(&self, output: *mut u8) {
         unsafe {
             match self.body {
-                MemberBody::Existing { bytes, build: Some(build) } => build.write(bytes, output),
-                MemberBody::Existing { bytes, build: None } => {
+                MemberBody::Original(member) => {
+                    std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), output, member.bytes.len());
+                }
+                MemberBody::Host(member) => {
+                    if let Some(build) = &member.build {
+                        build.write(&member.bytes, output);
+                    } else {
+                        std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), output, member.bytes.len());
+                    }
+                }
+                MemberBody::Import { bytes, .. } => {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
                 }
-                MemberBody::Generated(plan) => plan.write(output),
+                MemberBody::Generated { plan, .. } => plan.write(output),
             }
         }
     }
@@ -191,18 +230,14 @@ pub(crate) struct HostMember<'a> {
 }
 
 impl HostMember<'_> {
-    pub(crate) fn symbols(&self, index: usize) -> impl Iterator<Item = ArchiveSymbol<'_>> {
-        self.names.iter().map(move |name| ArchiveSymbol::new(index, name))
-    }
-
     pub(crate) fn view(&self) -> MemberView<'_> {
-        MemberView { name: &self.name, body: MemberBody::Existing { bytes: &self.bytes, build: self.build.as_ref() } }
+        MemberView { name: &self.name, body: MemberBody::Host(self) }
     }
 }
 
 impl<'a> Member<'a> {
     fn view(self) -> MemberView<'a> {
-        MemberView::new(self.name, self.bytes)
+        MemberView { name: self.name, body: MemberBody::Original(self) }
     }
 
     pub(crate) fn append_host_members(
@@ -365,56 +400,74 @@ impl Library {
         Ok(Some(object))
     }
 }
-// The C layout borrows the existing names/objects for one synchronous B call.
-// Only the caller owns the views and final Vec; B retains no pointer.
+// The archive writer owns its directory. The callbacks borrow the source and
+// write each original payload into the final output range.
 #[repr(C)]
-struct ArchiveMember {
+struct ArchiveEntry {
     name: *const u8,
     name_length: usize,
     byte_length: usize,
-    offset: usize,
+    status: u32,
+}
+#[repr(u32)]
+enum ArchiveError {
+    None, MemberField, MemberOffset, SymbolCount, MemberCount, MemberIndex, Allocation, Source,
 }
 #[repr(C)]
-pub(crate) struct ArchiveSymbol<'a> {
-    name: *const u8,
-    name_length: usize,
-    member: usize,
-    borrowed_name: std::marker::PhantomData<&'a str>,
+struct ArchiveWriteResult { length: usize, error: ArchiveError }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.archive::declare_symbol"]
+    fn declare_symbol(writer: *mut c_void, name: *const u8, length: usize);
+    #[link_name = "bootstrap.archive::write_archive"]
+    fn write_archive(
+        context: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void, *mut c_void) -> ArchiveEntry,
+        allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+        body: unsafe extern "C" fn(*mut c_void, *mut u8),
+    ) -> ArchiveWriteResult;
 }
-impl<'a> ArchiveSymbol<'a> {
-    pub(crate) fn new(member: usize, name: &'a str) -> Self {
-        Self {
-            name: name.as_ptr(), name_length: name.len(), member,
-            borrowed_name: std::marker::PhantomData,
+
+struct ArchiveSource<I> {
+    listing: I,
+    contents: I,
+    output: Vec<u8>,
+    error: Option<Box<dyn std::error::Error>>,
+}
+
+unsafe extern "C" fn next_entry<'a, I: Iterator<Item = MemberView<'a>>>(
+    context: *mut c_void, writer: *mut c_void,
+) -> ArchiveEntry {
+    let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
+    if let Some(member) = source.listing.next() {
+        match member.symbols(|name| unsafe { declare_symbol(writer, name.as_ptr(), name.len()) }) {
+            Ok(()) => return ArchiveEntry {
+                name: member.name.as_ptr(), name_length: member.name.len(),
+                byte_length: member.output_length(), status: 1,
+            },
+            Err(error) => source.error = Some(error),
         }
     }
+    ArchiveEntry {
+        name: std::ptr::null(), name_length: 0, byte_length: 0,
+        status: if source.error.is_some() { 2 } else { 0 },
+    }
 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ArchiveInput<'a> {
-    members: *mut ArchiveMember,
-    member_count: usize,
-    symbols: *mut ArchiveSymbol<'a>,
-    symbol_count: usize,
+
+unsafe extern "C" fn reserve_output<I>(context: *mut c_void, length: usize) -> *mut u8 {
+    let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
+    if source.output.try_reserve_exact(length).is_err() {
+        return std::ptr::null_mut();
+    }
+    source.output.as_mut_ptr()
 }
-// Discriminants and field layout are shared with bootstrap/archive.h.
-#[repr(u32)]
-#[derive(Clone, Copy)]
-enum ArchiveError { None, MemberField, MemberOffset, SymbolCount, MemberCount, MemberIndex }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ArchiveLayout {
-    length: usize,
-    first: usize,
-    second: usize,
-    names: usize,
-    error: ArchiveError,
-}
-unsafe extern "C" {
-    #[link_name = "bootstrap.archive::layout"]
-    fn archive_layout(input: ArchiveInput<'_>) -> ArchiveLayout;
-    #[link_name = "bootstrap.archive::encode"]
-    fn archive_encode(input: ArchiveInput<'_>, layout: ArchiveLayout, output: *mut u8);
+
+unsafe extern "C" fn member_body<'a, I: Iterator<Item = MemberView<'a>>>(
+    context: *mut c_void, bytes: *mut u8,
+) {
+    let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
+    // The iterator repeats the member enumeration that set the B directory.
+    unsafe { source.contents.next().unwrap().write(bytes); }
 }
 
 unsafe extern "C" fn visit_member<Emit: FnMut(ArchiveReadMember)>(
@@ -439,14 +492,7 @@ fn visit_archive<Emit: FnMut(ArchiveReadMember)>(source: &[u8], mut emit: Emit) 
 pub fn archive(inputs: &[impl AsRef<Path>], path: &Path) -> Result<()> {
     let output = {
         let sources = member_sources(inputs)?;
-        let members = sources.iter().flat_map(MemberSource::members);
-        let mut symbols = Vec::new();
-        for (index, member) in members.clone().enumerate() {
-            if !member.archive_symbols(|name| symbols.push(ArchiveSymbol::new(index, name)))? {
-                return Err(format!("{} 不是独立模块产物", member.name).into());
-            }
-        }
-        encode(members.map(Member::view), symbols)?
+        encode(sources.iter().flat_map(MemberSource::members).map(Member::view))?
     };
     if let Some(parent) = path.parent() {
         crate::file_bytes::create_dir_all(parent)?;
@@ -500,38 +546,29 @@ pub(crate) fn member_sources(inputs: &[impl AsRef<Path>]) -> Result<Vec<MemberSo
     Ok(sources)
 }
 
-pub(crate) fn encode<'a>(
-    members: impl Iterator<Item = MemberView<'a>> + Clone,
-    mut symbols: Vec<ArchiveSymbol<'a>>,
-) -> Result<Vec<u8>> {
-    let mut member_views: Vec<_> = members.clone().map(|member| ArchiveMember {
-        name: member.name.as_ptr(), name_length: member.name.len(),
-        byte_length: member.output_length(),
-        offset: 0,
-    }).collect();
-    let input = ArchiveInput {
-        members: member_views.as_mut_ptr(), member_count: member_views.len(),
-        symbols: symbols.as_mut_ptr(), symbol_count: symbols.len(),
+pub(crate) fn encode<'a, I: Iterator<Item = MemberView<'a>> + Clone>(members: I) -> Result<Vec<u8>> {
+    let mut source = ArchiveSource {
+        listing: members.clone(), contents: members, output: Vec::new(), error: None,
     };
-    let layout = unsafe { archive_layout(input) };
-    match layout.error {
+    let result = unsafe {
+        write_archive(
+            std::ptr::from_mut(&mut source).cast(),
+            next_entry::<I>, reserve_output::<I>, member_body::<I>,
+        )
+    };
+    if let Some(error) = source.error {
+        return Err(error);
+    }
+    match result.error {
         ArchiveError::None => {}
         ArchiveError::MemberField => return Err("静态库成员头字段超出 COFF 格式".into()),
         ArchiveError::MemberOffset => return Err("静态库成员偏移超出 COFF u32 范围".into()),
         ArchiveError::SymbolCount => return Err("静态库符号数量超出 COFF u32 范围".into()),
         ArchiveError::MemberCount => return Err("静态库成员数量超出 COFF u32 范围".into()),
         ArchiveError::MemberIndex => return Err("静态库符号的成员编号超出 COFF u16 范围".into()),
+        ArchiveError::Allocation => return Err("静态库写出内存分配失败".into()),
+        ArchiveError::Source => return Err("静态库成员生成失败".into()),
     }
-    let mut output = Vec::<u8>::with_capacity(layout.length);
-    // B initializes the archive envelope and the layout supplies each member's
-    // final span. Its owner writes the payload there before the Vec takes length.
-    unsafe {
-        archive_encode(input, layout, output.as_mut_ptr());
-        for (member, view) in members.zip(member_views) {
-            member.write(output.as_mut_ptr().add(view.offset + 60));
-        }
-        output.set_len(layout.length);
-    }
-    Ok(output)
+    unsafe { source.output.set_len(result.length); }
+    Ok(source.output)
 }
-

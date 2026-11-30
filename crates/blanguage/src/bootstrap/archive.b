@@ -25,7 +25,7 @@ void symbol_put(address symbols,u64 at,ArchiveSymbol value) on cpu {
 u64 member_span(u64 bytes) on cpu {return MEMBER_HEADER_BYTES+bytes+bytes%2u64;}
 ArchiveLayout invalid(u32 code) on cpu {return ArchiveLayout(0u64,0u64,0u64,0u64,code);}
 
-extern "C" ArchiveLayout layout(ArchiveInput input) on cpu {
+ArchiveLayout layout(ArchiveInput input) on cpu {
     if(input.symbol_count>4294967295u64){return invalid(3);}
     if(input.member_count>4294967295u64){return invalid(4);}
     u64 strings=0u64;
@@ -116,7 +116,7 @@ void sort_symbols(address symbols,u64 count,bool input_order) on cpu {
     u64 end=count;
     while(end>1u64){end-=1u64;exchange(symbols,0u64,end);sift(symbols,0u64,end,input_order);}
 }
-extern "C" void encode(ArchiveInput input,ArchiveLayout layout,address out) on cpu {
+void encode(ArchiveInput input,ArchiveLayout layout,address out) on cpu {
     for (index in 0..8) {
         put(out, u64(index), signature_byte(u64(index)));
     }
@@ -152,6 +152,76 @@ extern "C" void encode(ArchiveInput input,ArchiveLayout layout,address out) on c
     }
 }
 
+
+extern "C" address realloc(address bytes,u64 size) on cpu from "ucrtbase.dll";
+struct WriteBuffer {address bytes;u64 count;u64 capacity;};
+struct ArchiveWriter {WriteBuffer members;WriteBuffer symbols;bool allocation_failed;};
+
+bool extend(inout WriteBuffer buffer,u64 stride) on cpu requires nonzero(stride) {
+    if(buffer.count<buffer.capacity){return true;}
+    u64 limit=18446744073709551615u64/stride;
+    if(buffer.count==limit){return false;}
+    u64 capacity=buffer.count+1u64;
+    if(buffer.capacity<=limit/2u64 && buffer.capacity*2u64>capacity){
+        capacity=buffer.capacity*2u64;
+    }
+    address bytes=realloc(buffer.bytes,capacity*stride);
+    if(address_bits(bytes)==0u64){return false;}
+    buffer.bytes=bytes;
+    buffer.capacity=capacity;
+    return true;
+}
+
+extern "C" void declare_symbol(address writer,address name,u64 length) on cpu {
+    ArchiveWriter state=unsafe_position<ArchiveWriter>(writer);
+    if(state.allocation_failed){return;}
+    if(extend(state.symbols,SYMBOL_BYTES)){
+        symbol_put(state.symbols.bytes,state.symbols.count,ArchiveSymbol(name,length,state.members.count));
+        state.symbols.count+=1u64;
+    }else{
+        state.allocation_failed=true;
+    }
+    unsafe_position<ArchiveWriter>(writer)=state;
+}
+
+ArchiveWriteResult assemble(address context,inout ArchiveWriter writer,cfn<ArchiveEntry,address,address> next,
+    cfn<address,address,u64> allocate,cfn<void,address,address> body) on cpu
+    requires nonzero(next) requires nonzero(allocate) requires nonzero(body) {
+    while(true){
+        ArchiveEntry entry=next(context,address_of(writer));
+        if(entry.status==2){return ArchiveWriteResult(0u64,7);}
+        if(entry.status==0){break;}
+        if(writer.allocation_failed||!extend(writer.members,MEMBER_BYTES)){return ArchiveWriteResult(0u64,6);}
+        address at=unsafe_address(address_bits(writer.members.bytes)+writer.members.count*MEMBER_BYTES);
+        unsafe_position<ArchiveMember>(at)=ArchiveMember(entry.name,entry.name_length,entry.byte_length,0u64);
+        writer.members.count+=1u64;
+    }
+
+    ArchiveInput input=ArchiveInput(writer.members.bytes,writer.members.count,writer.symbols.bytes,writer.symbols.count);
+    ArchiveLayout shape=layout(input);
+    if(shape.error!=0){return ArchiveWriteResult(0u64,shape.error);}
+    address output=allocate(context,shape.length);
+    if(address_bits(output)==0u64){return ArchiveWriteResult(0u64,6);}
+    encode(input,shape,output);
+    u64 index=0u64;
+    while(index<input.member_count){
+        ArchiveMember member=member_at(input,index);
+        body(context,unsafe_address(address_bits(output)+member.offset+MEMBER_HEADER_BYTES));
+        index+=1u64;
+    }
+    return ArchiveWriteResult(shape.length,0);
+}
+
+extern "C" ArchiveWriteResult write_archive(address context,cfn<ArchiveEntry,address,address> next,
+    cfn<address,address,u64> allocate,cfn<void,address,address> body) on cpu
+    requires nonzero(next) requires nonzero(allocate) requires nonzero(body) {
+    WriteBuffer empty=WriteBuffer(address(),0u64,0u64);
+    ArchiveWriter writer=ArchiveWriter(empty,empty,false);
+    ArchiveWriteResult result=assemble(context,writer,next,allocate,body);
+    free(writer.members.bytes);
+    free(writer.symbols.bytes);
+    return result;
+}
 
 struct ArchiveReadHeader {ArchiveRange name;ArchiveRange body;u64 next;u32 error;u64 at;};
 struct ArchiveReadNumber {u64 value;bool valid;};

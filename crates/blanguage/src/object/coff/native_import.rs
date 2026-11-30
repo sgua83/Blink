@@ -45,11 +45,8 @@ pub(crate) struct NativeImportMember {
 
 impl NativeImportMember {
     pub(crate) fn view(&self) -> MemberView<'_> {
-        MemberView::new(self.name.text(), &self.bytes)
-    }
-
-    pub(crate) fn symbol(&self) -> &str {
-        &self.name.text()[self.name.slot_start..self.name.slot_end]
+        let name = self.name.text();
+        MemberView::import(name, &self.bytes, &name[self.name.slot_start..self.name.slot_end])
     }
 }
 

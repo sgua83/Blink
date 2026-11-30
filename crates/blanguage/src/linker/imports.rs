@@ -1,6 +1,6 @@
 //! Share native import members between static hosts and MSVC.
 use super::Result;
-use crate::object::{self, ArchiveSymbol, HostMember, ImportKey};
+use crate::object::{self, HostMember, ImportKey};
 use std::path::Path;
 
 unsafe extern "C" {
@@ -13,13 +13,8 @@ pub(super) fn archive_with_imports(
 ) -> Result<Vec<u8>> {
     let count = unsafe { order_import_keys(keys.as_mut_ptr(), keys.len() as u64) } as usize;
     let imported = keys.into_iter().take(count).map(object::native_import_member).collect::<Result<Vec<_>>>()?;
-    let slots = imported.iter().enumerate().map(|(index, member)| {
-        ArchiveSymbol::new(members.len() + index, member.symbol())
-    });
-    let symbols = members.iter().enumerate().flat_map(|(index, member)| member.symbols(index))
-        .chain(slots).collect();
     let views = members.iter().map(HostMember::view).chain(imported.iter().map(|member| member.view()));
-    object::library_bytes(views, symbols)
+    object::library_bytes(views)
 }
 
 /// 保存已编译模块及其原生导入材料，供C／C++／Rust静态宿主链接。

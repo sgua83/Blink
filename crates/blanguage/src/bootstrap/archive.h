@@ -10,8 +10,12 @@ struct ArchiveMember {
 struct ArchiveSymbol {address name;u64 name_length;u64 member;};
 struct ArchiveInput {address members;u64 member_count;address symbols;u64 symbol_count;};
 struct ArchiveLayout {u64 length;u64 first;u64 second;u64 names;u32 error;};
-extern "C" ArchiveLayout layout(ArchiveInput input) on cpu;
-extern "C" void encode(ArchiveInput input,ArchiveLayout layout,address out) on cpu;
+struct ArchiveEntry {address name;u64 name_length;u64 byte_length;u32 status;};
+struct ArchiveWriteResult {u64 length;u32 error;};
+extern "C" void declare_symbol(address writer,address name,u64 length) on cpu;
+extern "C" ArchiveWriteResult write_archive(address context,cfn<ArchiveEntry,address,address> next,
+    cfn<address,address,u64> allocate,cfn<void,address,address> body) on cpu
+    requires nonzero(next) requires nonzero(allocate) requires nonzero(body);
 
 struct ArchiveRange {u64 start;u64 length;};
 struct ArchiveReadMember {ArchiveRange name;ArchiveRange body;};
