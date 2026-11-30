@@ -1,14 +1,5 @@
 use std::{ffi::{c_void, OsStr}, io, os::windows::ffi::OsStrExt, path::Path, ptr};
 type Handle = *mut c_void;
-#[link(name = "cabinet")]
-unsafe extern "system" {
-    fn CreateCompressor(algorithm: u32, allocation: *const c_void, handle: *mut Handle) -> i32;
-    fn CloseCompressor(handle: Handle) -> i32;
-    fn Compress(handle: Handle, input: *const u8, length: usize, output: *mut u8, capacity: usize, written: *mut usize) -> i32;
-    fn CreateDecompressor(algorithm: u32, allocation: *const c_void, handle: *mut Handle) -> i32;
-    fn CloseDecompressor(handle: Handle) -> i32;
-    fn Decompress(handle: Handle, input: *const u8, length: usize, output: *mut u8, capacity: usize, written: *mut usize) -> i32;
-}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
@@ -34,31 +25,6 @@ unsafe extern "system" {
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> { text.as_ref().encode_wide().chain(Some(0)).collect() }
 fn success(value: i32) -> io::Result<()> { if value == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }
 fn registry(value: i32) -> io::Result<()> { if value == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(value)) } }
-pub fn compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    unsafe {
-        let mut handle = ptr::null_mut(); success(CreateCompressor(4, ptr::null(), &mut handle))?;
-        let result = (|| {
-            let mut length = 0;
-            let status = Compress(handle, input.as_ptr(), input.len(), ptr::null_mut(), 0, &mut length);
-            if status == 0 && io::Error::last_os_error().raw_os_error() != Some(122) { return Err(io::Error::last_os_error()); }
-            let mut output = vec![0; length]; success(Compress(handle, input.as_ptr(), input.len(), output.as_mut_ptr(), output.len(), &mut length))?;
-            output.truncate(length); Ok(output)
-        })();
-        let closed = success(CloseCompressor(handle)); result.and_then(|output| closed.map(|_| output))
-    }
-}
-pub fn decompress(input: &[u8], length: usize) -> io::Result<Vec<u8>> {
-    unsafe {
-        let mut handle = ptr::null_mut(); success(CreateDecompressor(4, ptr::null(), &mut handle))?;
-        let result = (|| {
-            let mut output = vec![0; length]; let mut written = 0;
-            success(Decompress(handle, input.as_ptr(), input.len(), output.as_mut_ptr(), output.len(), &mut written))?;
-            if written != length { return Err(io::Error::other("解压长度与安装内容不符")); }
-            Ok(output)
-        })();
-        let closed = success(CloseDecompressor(handle)); result.and_then(|output| closed.map(|_| output))
-    }
-}
 pub fn elevated() -> io::Result<bool> {
     unsafe {
         let mut token = ptr::null_mut(); success(OpenProcessToken(GetCurrentProcess(), 8, &mut token))?;

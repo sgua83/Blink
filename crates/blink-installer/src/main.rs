@@ -1,14 +1,13 @@
 #![windows_subsystem = "windows"]
+mod payload;
 mod windows;
-use std::{env, fs::{self, File, OpenOptions}, io::{self, Read, Write, Seek, SeekFrom, Cursor}, path::{Path, PathBuf, Component}, process::{Command, ExitCode}};
+use std::{env, fs::{self, File, OpenOptions}, io::{self, Write}, path::{Path, PathBuf, Component}, process::{Command, ExitCode}};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 
 const VERSION: &str = include_str!("../../../VERSION");
-const MAGIC: &[u8; 8] = b"BLNKEXE1";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn error(text: impl Into<String>) -> io::Error { io::Error::other(text.into()) }
-fn number<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> { let mut value = [0; N]; input.read_exact(&mut value)?; Ok(value) }
 fn list(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -19,63 +18,17 @@ fn list(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<(
     Ok(())
 }
 fn pack(root: &Path, output: &Path) -> Result<()> {
-    let mut files = Vec::new(); list(root, root, &mut files)?; files.sort();
-    let mut raw = Vec::new(); raw.write_all(&u32::try_from(files.len())?.to_le_bytes())?;
-    for relative in &files {
-        let name = relative.to_str().ok_or_else(|| error("安装文件名不是UTF-8"))?.replace('\\', "/");
-        raw.write_all(&u32::try_from(name.len())?.to_le_bytes())?; raw.write_all(name.as_bytes())?;
-        let length_at = raw.len();
-        raw.extend_from_slice(&0u64.to_le_bytes());
-        let bytes = File::open(root.join(relative))?.read_to_end(&mut raw)?;
-        raw[length_at..length_at + size_of::<u64>()].copy_from_slice(&(bytes as u64).to_le_bytes());
-    }
-    let compressed = windows::compress(&raw)?;
-    let mut executable = File::open(env::current_exe()?)?;
+    let mut files = Vec::new();
+    list(root, root, &mut files)?;
+    files.sort();
+    let image = payload::pack(root, &files)?;
     let mut destination = File::create(output)?;
-    let offset = io::copy(&mut executable, &mut destination)?;
-    destination.write_all(&compressed)?; destination.write_all(MAGIC)?;
-    destination.write_all(&offset.to_le_bytes())?;
-    destination.write_all(&(raw.len() as u64).to_le_bytes())?;
-    destination.write_all(&(compressed.len() as u64).to_le_bytes())?;
+    destination.write_all(image.as_slice())?;
     destination.sync_all()?;
     println!("PACKED {} files={} bytes={}", output.display(), files.len(), destination.metadata()?.len());
     Ok(())
 }
-struct Entry { name: String, start: usize, length: usize }
-struct Package { data: Vec<u8>, entries: Vec<Entry> }
-impl Package {
-    fn open() -> Result<Self> {
-        let mut executable = File::open(env::current_exe()?)?;
-        let end = executable.metadata()?.len(); executable.seek(SeekFrom::End(-32))?;
-        if &number::<8>(&mut executable)? != MAGIC { return Err(error("安装程序没有Blink安装内容").into()); }
-        let offset = u64::from_le_bytes(number(&mut executable)?);
-        let raw = u64::from_le_bytes(number(&mut executable)?);
-        let length = u64::from_le_bytes(number(&mut executable)?);
-        if offset.checked_add(length).and_then(|n| n.checked_add(32)) != Some(end) { return Err(error("安装内容长度与程序不符").into()); }
-        executable.seek(SeekFrom::Start(offset))?;
-        let mut compressed = vec![0; usize::try_from(length)?]; executable.read_exact(&mut compressed)?;
-        let data = windows::decompress(&compressed, usize::try_from(raw)?)?;
-        let mut input = Cursor::new(data.as_slice());
-        let count = u32::from_le_bytes(number(&mut input)?);
-        let mut entries = Vec::new();
-        for _ in 0..count {
-            let length = u32::from_le_bytes(number(&mut input)?) as usize;
-            let mut name = vec![0; length]; input.read_exact(&mut name)?;
-            let name = String::from_utf8(name)?; relative_path(&name)?;
-            let length = usize::try_from(u64::from_le_bytes(number(&mut input)?))?;
-            let start = usize::try_from(input.position())?;
-            let end = start.checked_add(length).ok_or_else(|| error("安装文件长度溢出"))?;
-            if end > data.len() { return Err(error("安装文件超出包内容").into()); }
-            input.set_position(end as u64); entries.push(Entry { name, start, length });
-        }
-        if input.position() != data.len() as u64 { return Err(error("安装内容存在未解释的数据").into()); }
-        Ok(Self { data, entries })
-    }
-    fn file(&self, name: &str) -> Result<&[u8]> {
-        let entry = self.entries.iter().find(|entry| entry.name == name).ok_or_else(|| error(format!("安装包缺少{name}")))?;
-        Ok(&self.data[entry.start..entry.start + entry.length])
-    }
-}
+
 fn relative_path(name: &str) -> io::Result<&Path> {
     let path = Path::new(name);
     if name.is_empty() || !path.components().all(|part| matches!(part, Component::Normal(_))) {
@@ -122,7 +75,7 @@ fn installed_files(record: &str) -> Result<Vec<String>> {
     }
     Ok(result)
 }
-fn install(package: &Package) -> Result<String> {
+fn install(package: &payload::Package) -> Result<String> {
     let version = std::str::from_utf8(package.file("VERSION")?)?.trim();
     if version != VERSION.trim() { return Err(error("安装内容与安装程序版本不符").into()); }
     let root = PathBuf::from(env::var_os("ProgramFiles").ok_or_else(|| error("缺少ProgramFiles安装根"))?).join("Blink");
@@ -146,16 +99,16 @@ fn install(package: &Package) -> Result<String> {
         let current = if record_path.try_exists()? { Some(fs::read(&record_path)?) } else { None };
         if let Some(current) = current {
             for name in installed_files(std::str::from_utf8(&current)?)? {
-                if name == "VERSION" || package.entries.iter().any(|entry| entry.name == name) { continue; }
+                if name == "VERSION" || package.entries().any(|entry| entry.name == name) { continue; }
                 let file = root.join(relative_path(&name)?);
                 if file.is_file() { changed = true; fs::remove_file(file)?; }
             }
         }
-        for entry in &package.entries {
+        for entry in package.entries() {
             if entry.name == "VERSION" { continue; }
-            let file = root.join(relative_path(&entry.name)?);
+            let file = root.join(entry.name);
             fs::create_dir_all(file.parent().unwrap())?;
-            changed = true; fs::write(file, &package.data[entry.start..entry.start + entry.length])?;
+            changed = true; fs::write(file, entry.data)?;
         }
         for name in ["bc", "blink", "brun"] {
             let output = Command::new(root.join(format!("bin/{name}.exe"))).arg("--version").creation_flags(0x08000000).output()?;
@@ -183,7 +136,7 @@ fn run(args: &[String]) -> Result<()> {
         if quiet { return Err(error("静默安装需要由现有管理员入口启动").into()); }
         return windows::elevate();
     }
-    let message = install(&Package::open()?)?;
+    let message = install(&payload::Package::open()?)?;
     if !quiet { windows::refresh_environment()?; windows::message(&message, false); }
     Ok(())
 }

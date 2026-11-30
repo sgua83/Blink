@@ -1,0 +1,17 @@
+module installer_payload;
+
+struct PayloadBytes { address data; u64 length; };
+struct PayloadEntry { PayloadBytes name; PayloadBytes contents; };
+struct PayloadFile { PayloadBytes name; address path; u64 path_units; };
+enum PayloadError:u32 {
+    None=0; Trailer=1; Layout=2; Name=3; Allocation=4; Compression=5; Decompression=6; File=7;
+};
+struct PayloadBuffer { PayloadBytes bytes; PayloadError error; u32 os_error; };
+struct OpenPayload { PayloadBuffer content; u64 stub_length; u32 entries; };
+struct PayloadCursor { u64 offset; u32 remaining; };
+
+// A successful result owns its single allocation. Entries borrow from it.
+extern "C" OpenPayload open_payload(PayloadBytes image) on cpu;
+extern "C" PayloadEntry next_payload_entry(PayloadBytes content,inout PayloadCursor cursor) on cpu;
+extern "C" PayloadBuffer pack_files(PayloadBytes stub,address files,u32 count) on cpu;
+extern "C" void release_payload(PayloadBytes bytes) on cpu;
