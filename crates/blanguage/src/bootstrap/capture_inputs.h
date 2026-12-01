@@ -30,3 +30,18 @@ extern "C" address find_capture_row(address owner, address key, u32 bytes,
     cfn<i32,address,address> compare) on cpu requires nonzero(compare);
 extern "C" void release_capture_rows(address owner, u32 bytes, cfn<void,address> destroy) on cpu
     requires nonzero(destroy);
+
+struct EntryCheckKey { NameBytes name; u32 route; u32 cpu_signature; };
+struct EntryCheckLease { address job; u32 producer; };
+struct EntryCheckHost {
+    address context;
+    cfn<void,address,address> produce;
+    cfn<void,address,address> wait;
+};
+
+extern "C" EntryCheckLease select_entry_check(address owner, EntryCheckKey key, u32 job_bytes) on cpu;
+extern "C" address finish_entry_check(EntryCheckLease lease, u32 value_offset, EntryCheckHost host) on cpu
+    requires nonzero(host.produce) requires nonzero(host.wait);
+extern "C" void wait_entry_check(address job) on cpu;
+extern "C" void release_entry_checks(address owner, u32 value_offset, cfn<void,address> destroy) on cpu
+    requires nonzero(destroy);

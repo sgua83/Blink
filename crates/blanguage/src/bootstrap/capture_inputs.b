@@ -8,6 +8,14 @@ extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERN
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize size) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 
+extern "C" void AcquireSRWLockExclusive(address lock) on cpu from "KERNEL32.dll";
+extern "C" void ReleaseSRWLockExclusive(address lock) on cpu from "KERNEL32.dll";
+extern "C" void AcquireSRWLockShared(address lock) on cpu from "KERNEL32.dll";
+extern "C" void ReleaseSRWLockShared(address lock) on cpu from "KERNEL32.dll";
+extern "C" u8 TryAcquireSRWLockShared(address lock) on cpu from "KERNEL32.dll";
+extern "C" address memcpy(address target, address source, u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
 const u32 CAPTURE_OUT_OF_MEMORY=8;
 
 extern "C" void discard_capture_value(address value) on cpu {}
@@ -162,4 +170,79 @@ extern "C" void release_capture_rows(address owner, u32 bytes, cfn<void,address>
         slot = ordered_tree_step(owner, stride, address_of(cursor), 0);
     }
     fact_tree_clear(owner);
+}
+
+// The ordered key table may move. A job's address and lock stay fixed while workers share it.
+struct EntryCheckTable { u64 lock; OrderedTree rows; };
+struct EntryCheckRow { EntryCheckKey key; address job; };
+
+extern "C" i32 order_entry_check(address left, address right) on cpu {
+    let a = unsafe_position<EntryCheckKey>(left);
+    let b = unsafe_position<EntryCheckKey>(right);
+    let name = compare_name(a.name, b.name);
+    if (name != 0) { return name; }
+    if (a.route < b.route) { return -1; }
+    if (a.route > b.route) { return i32(1); }
+    return i32(a.cpu_signature) - i32(b.cpu_signature);
+}
+
+address entry_check_address(address base, u64 offset) on cpu {
+    return unsafe_address(address_bits(base) + offset);
+}
+
+extern "C" EntryCheckLease select_entry_check(address owner, EntryCheckKey key, u32 job_bytes) on cpu {
+    let lock = address_of(unsafe_position<EntryCheckTable>(owner).lock);
+    let rows = address_of(unsafe_position<EntryCheckTable>(owner).rows);
+    AcquireSRWLockExclusive(lock);
+    let slot = reserve_capture_row(rows, address_of(key), u32(size_of<EntryCheckRow>()), c_function(order_entry_check));
+    if (slot.occupied != 0) {
+        let job = unsafe_position<EntryCheckRow>(slot.record).job;
+        ReleaseSRWLockExclusive(lock);
+        return EntryCheckLease(job, 0);
+    }
+
+    let job = HeapAlloc(GetProcessHeap(), 0, u64(job_bytes) + key.name.length);
+    if (job == address()) { abort(); }
+    unsafe_position<u64>(job) = 0u64;
+    AcquireSRWLockExclusive(job);
+    let name = entry_check_address(job, u64(job_bytes));
+    memcpy(name, key.name.bytes, key.name.length);
+    unsafe_position<EntryCheckRow>(slot.record) = EntryCheckRow(EntryCheckKey(NameBytes(name, key.name.length), key.route, key.cpu_signature), job);
+    ReleaseSRWLockExclusive(lock);
+    return EntryCheckLease(job, 1);
+}
+
+extern "C" void wait_entry_check(address job) on cpu {
+    AcquireSRWLockShared(job);
+    ReleaseSRWLockShared(job);
+}
+
+extern "C" address finish_entry_check(EntryCheckLease lease, u32 value_offset, EntryCheckHost host) on cpu
+    requires nonzero(host.produce) requires nonzero(host.wait) {
+    let value = entry_check_address(lease.job, u64(value_offset));
+    if (lease.producer != 0) {
+        host.produce(host.context, value);
+        ReleaseSRWLockExclusive(lease.job);
+    } else if (TryAcquireSRWLockShared(lease.job) != u8(0)) {
+        ReleaseSRWLockShared(lease.job);
+    } else {
+        host.wait(host.context, lease.job);
+    }
+    return value;
+}
+
+extern "C" void release_entry_checks(address owner, u32 value_offset, cfn<void,address> destroy) on cpu
+    requires nonzero(destroy) {
+    let rows = address_of(unsafe_position<EntryCheckTable>(owner).rows);
+    let stride = size_of<OrderedNode>() + size_of<EntryCheckRow>();
+    let heap = GetProcessHeap();
+    FactCursor cursor = ordered_tree_cursor(rows, stride);
+    address slot = ordered_tree_step(rows, stride, address_of(cursor), 0);
+    while (slot != address()) {
+        let job = unsafe_position<EntryCheckRow>(slot).job;
+        destroy(entry_check_address(job, u64(value_offset)));
+        HeapFree(heap, 0, job);
+        slot = ordered_tree_step(rows, stride, address_of(cursor), 0);
+    }
+    fact_tree_clear(rows);
 }

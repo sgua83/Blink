@@ -686,9 +686,9 @@ pub(crate) fn compile_world(
             && let Job::Instance(instance, route @ (SourceRoute::Function | SourceRoute::ValidateProgram), cpu_signature) = &job
         {
             let worker = world.worker.clone();
-            let name = instance.name.clone();
             let source = instance.definition.source.path.clone();
-            let inputs = checks.run(name, *route, *cpu_signature, &worker, &source,
+            let check = checks.select(&instance.name, *route, *cpu_signature);
+            let inputs = check.run(&worker, &source,
                 || compile(world, job).map(|(_, used)| used))?;
             return Ok((Output::Checked, JobInputs::Shared(inputs)));
         }
