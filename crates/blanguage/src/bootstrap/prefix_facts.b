@@ -6,6 +6,29 @@ extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KER
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
+BoundPrefix bind_problem(BindProblem problem) on cpu {
+    return BoundPrefix(PrefixRow(0u64, 0u64, 0, 0, 0, 0), problem);
+}
+
+extern "C" BoundPrefix bind_prefix(Text data, Text count, Text counter_path, u32 requires_access,
+    address context, BindHost host) on cpu
+    requires nonzero(host.buffer) requires nonzero(host.counter_type)
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.part)
+    requires nonzero(host.paths.entry) requires nonzero(host.paths.tag) {
+    ContractBuffer domain = host.buffer(context, data);
+    if (domain.value == address()) { return bind_problem(BindProblem::Domain); }
+
+    ContractBuffer counter = host.buffer(context, count);
+    if (counter.value == address()) { return bind_problem(BindProblem::Counter); }
+    TypePart selected = field(counter.value, counter_path, address(), 0u64, 0, host.paths);
+    if (selected.value == address()) { return bind_problem(BindProblem::CounterField); }
+    if (host.counter_type(selected.value) == 0) { return bind_problem(BindProblem::CounterType); }
+    if (domain.binding == counter.binding || counter.single == 0) { return bind_problem(BindProblem::CounterShape); }
+    if (requires_access != 0 && counter.readable == 0) { return bind_problem(BindProblem::CounterAccess); }
+
+    return BoundPrefix(PrefixRow(domain.binding, counter.binding, 0, 0, selected.offset, 0), BindProblem::None);
+}
+
 struct PrefixCell { OrderedNode node; PrefixRow row; };
 struct PrefixScope { address parent; OrderedTree relations; u64 outputs; };
 struct CountWrite { u64 binding; u32 start; u32 end; };

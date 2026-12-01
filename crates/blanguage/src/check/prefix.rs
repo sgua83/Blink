@@ -229,7 +229,58 @@ pub(super) fn required_relation(
         Some((index, program.buffers[index].access))
     })
 }
-fn bind_relation(
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ContractText { bytes: *const u8, length: usize }
+
+impl From<&str> for ContractText {
+    fn from(text: &str) -> Self { Self { bytes: text.as_ptr(), length: text.len() } }
+}
+
+#[repr(C)]
+struct ContractBuffer { ty: *const Ty, binding: u64, single: u32, readable: u32 }
+
+#[repr(u32)]
+enum BindProblem { None, Domain, Counter, CounterField, CounterType, CounterShape, CounterAccess }
+
+#[repr(C)]
+struct BoundPrefix { row: PrefixRow, problem: BindProblem }
+
+#[repr(C)]
+struct BindHost {
+    paths: crate::ir::PathHost,
+    buffer: unsafe extern "C" fn(*const c_void, ContractText) -> ContractBuffer,
+    counter_type: unsafe extern "C" fn(*const Ty) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::bind_prefix"]
+    fn bind_prefix(data: ContractText, count: ContractText, field: ContractText,
+        requires_access: u32, context: *const c_void, host: BindHost) -> BoundPrefix;
+}
+
+struct BindContext<'a, F> { program: &'a Program, binding: F }
+
+unsafe extern "C" fn contract_buffer<F>(context: *const c_void, name: ContractText) -> ContractBuffer
+where F: Fn(&str) -> Option<(usize, Access)> {
+    let context = unsafe { &*context.cast::<BindContext<'_, F>>() };
+    // Both names are borrowed from the original UTF-8 contract.
+    let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.bytes, name.length)) };
+    match (context.binding)(name) {
+        Some((binding, access)) => {
+            let buffer = &context.program.buffers[binding];
+            ContractBuffer { ty: &buffer.ty, binding: binding as u64,
+                single: u32::from(buffer.count == Some(1)), readable: u32::from(access.reads()) }
+        }
+        None => ContractBuffer { ty: std::ptr::null(), binding: 0, single: 0, readable: 0 },
+    }
+}
+
+unsafe extern "C" fn counter_type(ty: *const Ty) -> u32 {
+    u32::from(unsafe { &*ty } == &Ty::scalar(Scalar::U32))
+}
+
+fn bind_relation<F>(
     program: &Program,
     d: &Definition,
     data: &str,
@@ -237,53 +288,25 @@ fn bind_relation(
     field: &str,
     span: Span,
     kind: ContractKind,
-    buffer: impl Fn(&str) -> Option<(usize, Access)>,
-) -> Result<PrefixRelation> {
-    let mut selected = data.split('.');
-    let name = selected.next().unwrap();
-    let Some((domain, _)) = buffer(name) else {
-        return d.source.fail(span, "B192", "前缀域约束需要命名 dataset 参数");
+    buffer: F,
+) -> Result<PrefixRelation>
+where F: Fn(&str) -> Option<(usize, Access)> {
+    let context = BindContext { program, binding: buffer };
+    let host = BindHost { paths: crate::ir::path_host(), buffer: contract_buffer::<F>, counter_type };
+    let result = unsafe {
+        bind_prefix(data.into(), count.into(), field.into(), u32::from(kind == ContractKind::Requires),
+            std::ptr::from_ref(&context).cast(), host)
     };
-    let mut domain_ty = &program.buffers[domain].ty;
-    let mut offset = 0;
-    let mut projected = false;
-    for field in selected {
-        let Some((_, at, ty)) = domain_ty.fields.iter().find(|(name, ..)| name == field) else {
-            return d.source.fail(span, "B192", "prefix需要实际dataset字段投影");
-        };
-        offset += *at;
-        domain_ty = ty;
-        projected = true;
-    }
-    let Some((binding, access)) = buffer(count) else {
-        return d.source.fail(span, "B173", "未知集合运算数据集");
+    let (code, message) = match result.problem {
+        BindProblem::None => return Ok(result.row.into()),
+        BindProblem::Domain => ("B192", "前缀域约束需要命名 dataset 参数"),
+        BindProblem::Counter => ("B173", "未知集合运算数据集"),
+        BindProblem::CounterField => ("B174", "未知集合运算字段"),
+        BindProblem::CounterType => ("B175", "集合运算字段需要 U32"),
+        BindProblem::CounterShape => ("B192", "前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
+        BindProblem::CounterAccess => ("B192", "requires prefix 的计数参数需要 read 或 inout 能力"),
     };
-    let count = &program.buffers[binding];
-    let Some((word, ty)) = count.ty.field(field) else {
-        return d.source.fail(span, "B174", "未知集合运算字段");
-    };
-    if ty != &Ty::scalar(Scalar::U32) {
-        return d.source.fail(span, "B175", format!("集合运算字段需要 {:?}", Scalar::U32));
-    }
-    if domain == binding || count.count != Some(1) {
-        return d.source.fail(
-            span,
-            "B192",
-            "前缀域约束需要独立形状 1 资源中的 u32 计数字段",
-        );
-    }
-    if kind == ContractKind::Requires && !access.reads() {
-        return d.source.fail(
-            span,
-            "B192",
-            "requires prefix 的计数参数需要 read 或 inout 能力",
-        );
-    }
-    Ok(PrefixRelation {
-        domain_region: projected.then_some((offset, domain_ty.size)),
-        domain,
-        count: PrefixCount { binding, word },
-    })
+    d.source.fail(span, code, message)
 }
 pub(super) fn bindings<'a>(
     program: &'a Program,

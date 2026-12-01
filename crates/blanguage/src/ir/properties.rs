@@ -56,7 +56,7 @@ struct Text { bytes: *const u8, length: usize }
 #[repr(C)]
 struct PathEntry { name: Text, part: Part, discriminant: u32 }
 #[repr(C)]
-struct PathHost {
+pub(crate) struct PathHost {
     fields: FieldHost,
     entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
     tag: unsafe extern "C" fn(*const c_void, u32) -> u32,
@@ -429,7 +429,7 @@ unsafe extern "C" fn tag(value: *const c_void, bits: u32) -> u32 {
     unsafe { &*value.cast::<Ty>() }.variant_tag(bits)
 }
 
-fn path_host() -> PathHost {
+pub(crate) fn path_host() -> PathHost {
     PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry, tag }
 }
 
