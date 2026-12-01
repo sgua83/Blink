@@ -1,7 +1,6 @@
 //! Windows x64普通B与C ABI：实际机器参数先进入调用槽，再交给参数寄存器。
 use crate::ir::dataflow::Span;
 use super::*;
-use crate::builtin_types::ScalarEncoding;
 use std::ffi::c_void;
 #[repr(C)]
 pub(super) struct CallValueLoan {
@@ -37,8 +36,8 @@ pub(super) struct NativeReference {
 #[repr(C)]
 pub(super) struct AbiValueComponent {
     pub(super) location: MoveLocation,
-    pub(super) scalar: ScalarEncoding,
-    pub(super) field_scalar: ScalarEncoding,
+    pub(super) scalar: u32,
+    pub(super) field_scalar: u32,
     pub(super) offset: u32,
 }
 
@@ -54,8 +53,8 @@ pub(super) unsafe extern "C" fn abi_component(context: *const c_void, index: u64
     let (scalar, offset) = unsafe { loan.components.as_slice::<(Scalar, u32)>() }[index as usize];
     AbiValueComponent {
         location: allocation.location(PrivateSlot::Register(reg)).into(),
-        scalar: registers[reg].into(),
-        field_scalar: scalar.into(),
+        scalar: registers[reg] as u32,
+        field_scalar: scalar as u32,
         offset,
     }
 }

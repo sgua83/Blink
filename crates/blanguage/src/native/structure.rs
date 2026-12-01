@@ -72,7 +72,7 @@ impl ScalarHost {
         Self {
             mark: mark_scalar,
             publish: publish_scalar,
-            addresses: operands::scalar_body_addresses(slot, e.workgroup, tiles),
+            addresses: operands::scalar_body_addresses(slot, e.registers, e.workgroup, tiles),
             local: operands::scalar_body_local,
             reserve: reserve_scalar,
             commit: commit_scalar,

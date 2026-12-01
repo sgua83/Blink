@@ -10,7 +10,7 @@ import bootstrap.frame_layout;
 extern "C" void graph_release(address graph) on cpu;
 struct PacketStage { u32 writes; u32 tile; u32 selected; };
 extern "C" bool prepare_packet(address graph, address context, Span code, PacketStage stage, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) requires nonzero(host.scalar);
+    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written);
 extern "C" void color_places_drop(Span places) on cpu;
 
 // The original declaration supplies the layout of a marked local.

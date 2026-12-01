@@ -3,11 +3,16 @@ import bootstrap.unwind;
 import bootstrap.ir_dataflow;
 import bootstrap.names;
 import bootstrap.stage_fusion;
+import bootstrap.scalar_fold;
 import codec.builtin_type;
 
 extern "C" void abort() on cpu from "ucrtbase.dll";
 extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address data) on cpu from "ucrtbase.dll";
+
+ScalarEncoding register_encoding(address registers, usize register) on cpu {
+    return scalar_encoding(u32(unsafe_position<u8>(unsafe_address(address_bits(registers) + register))));
+}
 
 struct BinaryEncoding {
     u64 length;
@@ -384,7 +389,7 @@ struct PacketOperands { ColorPositions positions; PacketLayout layout; };
 void load_control_value<const Packet:u32 in {0,1}>(address emitter, usize register,
     ScalarBodyHost host, ColorPositions positions) on cpu
     requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar) {
+    requires nonzero(host.addresses.values.location) {
     if (Packet == 1) {
         NativeCodeBuffer buffer = host.reserve(emitter, 16u64);
         u64 start = address_bits(buffer.image) + buffer.end;
@@ -393,7 +398,7 @@ void load_control_value<const Packet:u32 in {0,1}>(address emitter, usize regist
     } else {
         ScalarValueHost values = host.addresses.values;
         MoveLocation source = values.location(values.context, register);
-        ScalarEncoding scalar = values.scalar(values.context, register);
+        ScalarEncoding scalar = register_encoding(values.registers, register);
         NativeCodeBuffer buffer = host.reserve(emitter, 24u64);
         address output = unsafe_address(address_bits(buffer.image) + buffer.end);
         MoveEncoding copy = copy_scalar_move(move_gpr(u8(0)), source, scalar.width / 8,
@@ -442,7 +447,6 @@ void patch_control_here(NativeCodeBuffer buffer, u64 field) on cpu {
 u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
     ControlTargets targets, ScalarBodyHost host, PacketOperands packet) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
@@ -508,7 +512,7 @@ u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
 
 void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar) requires nonzero(host.reserve)
+    requires nonzero(host.reserve)
     requires nonzero(host.commit) requires nonzero(host.reference) {
     NativeCodeBuffer buffer = host.reserve(emitter, 128u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
@@ -528,13 +532,13 @@ void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
 }
 
 void emit_print_site(address emitter, View value, ScalarBodyHost host) on cpu
-    requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
+    requires nonzero(host.addresses.values.location)
     requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.reference) {
     ScalarValueHost values = host.addresses.values;
     NativeCodeBuffer buffer = host.reserve(emitter, 84u64);
     SymbolEncoding code = print_call(values.location(values.context, value.a),
-        values.location(values.context, value.b), values.scalar(values.context, value.b),
-        values.scalar(values.context, value.a), unsafe_address(address_bits(buffer.image) + buffer.end));
+        values.location(values.context, value.b), register_encoding(values.registers, value.b),
+        register_encoding(values.registers, value.a), unsafe_address(address_bits(buffer.image) + buffer.end));
     host.commit(emitter, buffer.end + code.length);
     Span empty = Span(unsafe_address(0u64), 0u64, 0u64);
     host.reference(emitter, NativeReference(empty, empty, buffer.end + code.field, value.b, NativeReferenceKind::Print, true));
@@ -542,7 +546,6 @@ void emit_print_site(address emitter, View value, ScalarBodyHost host) on cpu
 
 void emit_function_address(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.reference) {
     ScalarValueHost values = host.addresses.values;
     View target = values.ir.inspect(value.left);
@@ -552,14 +555,14 @@ void emit_function_address(address emitter, View value, ScalarBodyHost host) on 
     MoveLocation accumulator = move_gpr(u8(0));
     SymbolEncoding code;
     if (kind == NativeReferenceKind::Indirect) {
-        ScalarEncoding source = values.scalar(values.context, target.a);
+        ScalarEncoding source = register_encoding(values.registers, target.a);
         MoveEncoding load = copy_scalar_move(accumulator, values.location(values.context, target.a),
             source.width / 8, source.kind == ScalarKind::Signed, unsafe_address(start));
         code = SymbolEncoding(load.length, 0u64);
     } else {
         code = symbol_target(false, unsafe_address(start));
     }
-    ScalarEncoding result = values.scalar(values.context, value.a);
+    ScalarEncoding result = register_encoding(values.registers, value.a);
     MoveEncoding store = copy_scalar_move(values.location(values.context, value.a), accumulator,
         result.width / 8, result.kind == ScalarKind::Signed, unsafe_address(start + code.length));
     host.commit(emitter, buffer.end + code.length + store.length);
@@ -666,7 +669,7 @@ u64 abi_call_value_at(u64 cursor, u32 home, CallValueLoan value, AbiMemoryMode m
 
 NativeReference emit_call(address context, View instruction, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
-    requires nonzero(host.addresses.values.location) requires nonzero(host.addresses.values.scalar)
+    requires nonzero(host.addresses.values.location)
     requires nonzero(host.local) requires nonzero(host.call_component)
     requires nonzero(host.reserve) requires nonzero(host.commit) {
     ScalarValueHost values = host.addresses.values;
@@ -755,7 +758,7 @@ NativeReference emit_call(address context, View instruction, ScalarBodyHost host
 
     u64 failed = 0u64;
     if (fallible) {
-        ScalarEncoding scalar = values.scalar(values.context, call.a);
+        ScalarEncoding scalar = register_encoding(values.registers, call.a);
         MoveEncoding stored = copy_scalar_move(values.location(values.context, call.a), rax,
             scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
         cursor += stored.length;
@@ -767,7 +770,7 @@ NativeReference emit_call(address context, View instruction, ScalarBodyHost host
         cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::StackLoad, host.call_component);
     } else if (location == ResultLocation::Float) {
         usize reg = unsafe_position<usize>(results.data);
-        ScalarEncoding scalar = values.scalar(values.context, reg);
+        ScalarEncoding scalar = register_encoding(values.registers, reg);
         MoveLocation xmm0 = MoveLocation(0u64, u8(1), u8(0), u8(255), u8(0));
         MoveEncoding returned = copy_scalar_move(values.location(values.context, reg), xmm0,
             scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
@@ -782,7 +785,6 @@ NativeReference emit_call(address context, View instruction, ScalarBodyHost host
 
 u32 emit_scalar_step(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
@@ -2817,7 +2819,7 @@ MoveLocation packet_location(ColorPositions positions, usize slot) on cpu {
 
 u64 emit_packet_step(View value, PacketPlanDecision decision, PacketOperands packet,
     ScalarValueHost host, address output) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) {
     ColorPositions positions = packet.positions;
     PacketLayout layout = packet.layout;
     PacketPlanOperation operation = decision.operation;
@@ -2827,7 +2829,7 @@ u64 emit_packet_step(View value, PacketPlanDecision decision, PacketOperands pac
         MoveLocation second = result.tag == 2 ? packet_location(positions, result.b) : first;
         DivisionOutputs outputs = DivisionOutputs(first, second, result.tag + 1);
         MoveLocation numerator = packet_location(positions, value.a);
-        ScalarEncoding scalar = host.scalar(host.context, value.a);
+        ScalarEncoding scalar = register_encoding(host.registers, value.a);
         bool signed = scalar.kind == ScalarKind::Signed;
         View divisor = host.ir.inspect(value.left);
         u32 constant = division_literal32(divisor, scalar);
@@ -2851,7 +2853,7 @@ u64 emit_packet_step(View value, PacketPlanDecision decision, PacketOperands pac
         return packet_index(target, layout.sparse != 0, layout.slots, output);
     }
     if (operation == PacketPlanOperation::Uniform) {
-        return packet_uniform(target, u32(value.b), host.scalar(host.context, value.a).kind == ScalarKind::Boolean, output);
+        return packet_uniform(target, u32(value.b), register_encoding(host.registers, value.a).kind == ScalarKind::Boolean, output);
     }
     if (operation == PacketPlanOperation::LocalLoad) {
         return packet_copy(target, packet_location(positions, positions.registers + value.b), output);
@@ -2867,7 +2869,7 @@ u64 emit_packet_step(View value, PacketPlanDecision decision, PacketOperands pac
             input.stride_low = packet_location(positions, indexed_pair_word(stride.first, 0u64));
             input.stride_high = packet_location(positions, indexed_pair_word(stride.first, 1u64));
         }
-        return packet_view(target, input, host.scalar(host.context, value.a).kind == ScalarKind::Boolean, output);
+        return packet_view(target, input, register_encoding(host.registers, value.a).kind == ScalarKind::Boolean, output);
     }
     if (operation == PacketPlanOperation::Load) {
         MoveLocation index = MoveLocation(0u64, MOVE_IMMEDIATE, u8(0), NO_INDEX, u8(0));
@@ -2876,7 +2878,7 @@ u64 emit_packet_step(View value, PacketPlanDecision decision, PacketOperands pac
         }
         u32 data = u32(value.b) * layout.buffer_bytes;
         PacketMemory memory = PacketMemory(index, data, data + layout.stride_field, layout.slots, u32(value.d), decision.dataset);
-        return packet_read(target, memory, host.scalar(host.context, value.a).kind == ScalarKind::Boolean, output);
+        return packet_read(target, memory, register_encoding(host.registers, value.a).kind == ScalarKind::Boolean, output);
     }
     if (operation == PacketPlanOperation::Math) {
         MoveLocation first = packet_location(positions, indexed_pair_word(value.first, 0u64));
@@ -2891,12 +2893,12 @@ u64 emit_packet_step(View value, PacketPlanDecision decision, PacketOperands pac
         return packet_unary(target, first, ValueUnaryOperation(u32(value.c)), output);
     }
     if (operation == PacketPlanOperation::Cast) {
-        return packet_cast(target, first, host.scalar(host.context, value.b), host.scalar(host.context, value.a), output);
+        return packet_cast(target, first, register_encoding(host.registers, value.b), register_encoding(host.registers, value.a), output);
     }
     MoveLocation second = packet_location(positions, value.c);
     if (operation == PacketPlanOperation::Binary) {
         BinaryOperation binary = value_binary_operation(host.ir.inspect(value.right).tag);
-        return packet_binary(target, first, second, host.scalar(host.context, value.b), binary, decision.uniform_count != 0, output);
+        return packet_binary(target, first, second, register_encoding(host.registers, value.b), binary, decision.uniform_count != 0, output);
     }
     return packet_select(target, first, second, packet_location(positions, value.d), output);
 }
@@ -2914,7 +2916,6 @@ struct PacketBodyStep {
 u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, ControlTargets targets,
     ScalarBodyHost host, PacketOperands packet) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
@@ -2964,7 +2965,6 @@ u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, Cont
 
 u32 emit_scalar_body(address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar)
     requires nonzero(host.local) requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
@@ -3084,7 +3084,7 @@ FunctionReturn function_result(FunctionFrame frame, u32 flags, CallValueLoan val
     } else if (frame.result_location == ResultLocation::Float) {
         AbiValueComponent scalar = component(address_of(value), 0u64);
         MoveLocation xmm0 = MoveLocation(0u64, u8(1), u8(0), u8(255), u8(0));
-        MoveEncoding copy = copy_scalar_move(xmm0, scalar.location, scalar.scalar.width / 8, false, output);
+        MoveEncoding copy = copy_scalar_move(xmm0, scalar.location, scalar_storage_bits(scalar.scalar) / 8, false, output);
         cursor += copy.length;
         literal = scalar.location.value;
         field = copy.literal_field;
@@ -3105,7 +3105,6 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(abi.component) requires nonzero(abi.publish) requires nonzero(abi.result)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
-    requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
@@ -4268,12 +4267,13 @@ extern "C" u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, address contex
     while (index < count) {
         AbiValueComponent value = component(context, index);
         MoveLocation field = MoveLocation(u64(offset + value.offset), MOVE_MEMORY, base, NO_INDEX, u8(0));
-        u32 size = value.scalar.width / 8;
+        ScalarEncoding scalar = scalar_encoding(value.scalar);
+        u32 size = scalar.width / 8;
         if (writing) {
             cursor += write_scalar_move(field, value.location, size, unsafe_address(cursor));
         } else {
-            cursor += read_scalar_move(value.location, field, size, value.scalar.kind == ScalarKind::Signed,
-                value.scalar.kind == ScalarKind::Boolean, unsafe_address(cursor));
+            cursor += read_scalar_move(value.location, field, size, scalar.kind == ScalarKind::Signed,
+                scalar.kind == ScalarKind::Boolean, unsafe_address(cursor));
         }
         index += 1u64;
     }
@@ -4297,9 +4297,10 @@ u64 abi_integer_result(u64 count, bool pack, address context,
         u64 index = 0u64;
         while (index < count) {
             AbiValueComponent value = component(context, index);
-            MoveEncoding moved = copy_scalar_move(rax, value.location, value.scalar.width / 8,
-                value.scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
-            cursor = pack_integer_component(cursor + moved.length, value.field_scalar,
+            ScalarEncoding scalar = scalar_encoding(value.scalar);
+            MoveEncoding moved = copy_scalar_move(rax, value.location, scalar.width / 8,
+                scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
+            cursor = pack_integer_component(cursor + moved.length, scalar_encoding(value.field_scalar),
                 value.offset, index != 0u64);
             if (index == 0u64 && multiple) {
                 cursor = load_bits(cursor, u8(1), rax, true);
@@ -4313,9 +4314,10 @@ u64 abi_integer_result(u64 count, bool pack, address context,
         while (index < count) {
             AbiValueComponent value = component(context, index);
             if (multiple) { cursor = load_bits(cursor, u8(0), rcx, true); }
-            cursor = unpack_integer_component(cursor, value.field_scalar, value.offset);
-            MoveEncoding moved = copy_scalar_move(value.location, rax, value.scalar.width / 8,
-                value.scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
+            cursor = unpack_integer_component(cursor, scalar_encoding(value.field_scalar), value.offset);
+            ScalarEncoding scalar = scalar_encoding(value.scalar);
+            MoveEncoding moved = copy_scalar_move(value.location, rax, scalar.width / 8,
+                scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
             cursor += moved.length;
             index += 1u64;
         }
@@ -4723,7 +4725,7 @@ extern "C" void texture_sample_ir(address coordinate, u32 dimensions, u64 lod, a
 // Borrows the assigned locations and 248 writable bytes from the scalar body.
 u64 emit_texture_access(View access, ScalarBodyHost host, address output) on cpu
     requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.location)
-    requires nonzero(host.addresses.values.scalar) requires nonzero(host.texture_offset) {
+    requires nonzero(host.texture_offset) {
     ScalarValueHost values = host.addresses.values;
     address context = values.context;
     View texture = values.ir.inspect(access.left);
@@ -4738,7 +4740,7 @@ u64 emit_texture_access(View access, ScalarBodyHost host, address output) on cpu
     }
     if (texture.second.count != 0u64) {
         usize index = indexed_pair_word(texture.second, 0u64);
-        ScalarEncoding scalar = values.scalar(context, index);
+        ScalarEncoding scalar = register_encoding(values.registers, index);
         MoveEncoding moved = copy_scalar_move(move_gpr(u8(0)), values.location(context, index),
             scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
         cursor += moved.length;
@@ -4855,7 +4857,7 @@ u32 tile_publication_offset(usize tile, u32 word, Span reads, Span placed) on cp
 
 void emit_tile_publish(address context, View publication, ScalarBodyHost host) on cpu
     requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.addresses.values.scalar) requires nonzero(host.addresses.values.location)
+    requires nonzero(host.addresses.values.location)
     requires nonzero(host.tile.observe_publish) {
     ScalarValueHost values = host.addresses.values;
     Span placed = host.addresses.tiles.placed;
@@ -4867,7 +4869,7 @@ void emit_tile_publish(address context, View publication, ScalarBodyHost host) o
         u32 word = unsafe_position<u32>(unsafe_address(address_bits(words.data) + u64(index) * u64(words.stride)));
         usize value = indexed_pair_word(publication.first, index);
         index += 1u64;
-        ScalarEncoding scalar = values.scalar(values.context, value);
+        ScalarEncoding scalar = register_encoding(values.registers, value);
         u32 low = tile_publication_offset(publication.a, word, host.tile.reads, placed);
         u32 high = scalar.width == 64
             ? tile_publication_offset(publication.a, word + 4, host.tile.reads, placed) : 0xffffffff;
@@ -4939,7 +4941,7 @@ u64 tile_lane(u32 width, address output) on cpu {
 
 void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu
     requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.addresses.values.scalar) requires nonzero(host.addresses.values.location) {
+    requires nonzero(host.addresses.values.location) {
     ScalarValueHost values = host.addresses.values;
     MoveLocation dst = values.location(values.context, query.a);
     NativeCodeBuffer buffer = host.reserve(context, 40u64);
@@ -4950,7 +4952,7 @@ void emit_tile_query(address context, View query, ScalarBodyHost host) on cpu
         cursor += copy_scalar_move(dst, length, 4, false, unsafe_address(cursor)).length;
     } else {
         cursor += tile_lane(host.addresses.workgroup, unsafe_address(cursor));
-        ScalarEncoding scalar = values.scalar(values.context, query.a);
+        ScalarEncoding scalar = register_encoding(values.registers, query.a);
         cursor += copy_scalar_move(dst, move_gpr(u8(0)), scalar.width / 8,
             scalar.kind == ScalarKind::Signed, unsafe_address(cursor)).length;
     }
@@ -5014,7 +5016,7 @@ u32 tile_slot(TileSlots slots, TileKey key) on cpu {
 }
 
 TileCollectiveCode tile_collective(ReductionOperator operation, bool exclusive,
-    TileCollectiveLayout layout, TileCollectiveField field,
+    TileCollectiveLayout layout, TileCollectiveField field, ScalarEncoding scalar,
     TileCollectiveInput input, address output) on cpu {
     u64 start = address_bits(output);
     MoveLocation source = MoveLocation(u64(input.offset), MOVE_MEMORY, u8(4), NO_INDEX, u8(0));
@@ -5024,8 +5026,8 @@ TileCollectiveCode tile_collective(ReductionOperator operation, bool exclusive,
     cursor = encode_operand_instruction(cursor, u16(0x8d), u8(0), true, u8(11), target);
     u64 identity = load_bits(cursor, u8(1), length, false);
 
-    bool wide = field.scalar.width == 64;
-    bool floating = field.scalar.kind == ScalarKind::Float;
+    bool wide = scalar.width == 64;
+    bool floating = scalar.kind == ScalarKind::Float;
     if (field.identity == 0u64) {
         u16 opcode = floating ? u16(0x570f) : u16(0x31);
         cursor = register_instruction(identity, opcode, u8(0), false, u8(0), u8(0));
@@ -5038,7 +5040,7 @@ TileCollectiveCode tile_collective(ReductionOperator operation, bool exclusive,
 
     u64 begin = cursor;
     if (exclusive) {
-        cursor = tile_collective_store(cursor, field.scalar, layout.plane_stride);
+        cursor = tile_collective_store(cursor, scalar, layout.plane_stride);
         cursor = tile_stream_advance(cursor, u8(11));
     }
     u64 accumulate = cursor;
@@ -5056,14 +5058,14 @@ TileCollectiveCode tile_collective(ReductionOperator operation, bool exclusive,
             operand = packet_register(u8(1));
         }
     }
-    cursor = collective_accumulate(cursor, operation, field.scalar, u8(0), operand);
+    cursor = collective_accumulate(cursor, operation, scalar, u8(0), operand);
     cursor = tile_stream_advance(cursor, u8(10));
     u64 fill = tile_counted_back_edge(cursor, begin);
     u64 fill_loop = fill;
     cursor = fill;
     if (!exclusive) {
         fill_loop = load_bits(cursor, u8(1), length, false);
-        cursor = tile_collective_store(fill_loop, field.scalar, layout.plane_stride);
+        cursor = tile_collective_store(fill_loop, scalar, layout.plane_stride);
         cursor = tile_stream_advance(cursor, u8(11));
         cursor = tile_counted_back_edge(cursor, fill_loop);
     }
@@ -5072,7 +5074,7 @@ TileCollectiveCode tile_collective(ReductionOperator operation, bool exclusive,
 }
 
 void emit_tile_collective(address context, View collective, ScalarBodyHost host) on cpu
-    requires nonzero(host.addresses.values.ir.inspect) requires nonzero(host.addresses.values.scalar)
+    requires nonzero(host.addresses.values.ir.inspect)
     requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.tile.observe_collective) {
     ScalarValueHost values = host.addresses.values;
     TileSlots slots = host.addresses.tiles;
@@ -5086,11 +5088,11 @@ void emit_tile_collective(address context, View collective, ScalarBodyHost host)
         usize result = indexed_pair_word(collective.first, index);
         index += 1u64;
 
-        ScalarEncoding scalar = values.scalar(values.context, result);
+        ScalarEncoding scalar = register_encoding(values.registers, result);
         u64 identity = collective_identity(CollectiveOperation(u32(operation)), scalar.width,
             u32(scalar.kind == ScalarKind::Signed), u32(scalar.kind == ScalarKind::Float));
         u32 offset = tile_private_offset(host.tile.private_slots, TilePrivateKey(TilePrivateSpace::Register, result));
-        TileCollectiveField field = TileCollectiveField(identity, scalar, offset, word, result);
+        TileCollectiveField field = TileCollectiveField(identity, offset, word, result);
         TileKey key = tile_key(slots.tiles, collective.a, word, values.ir);
         u32 low = tile_slot(slots, key);
         u32 high_delta = scalar.width == 64
@@ -5099,7 +5101,7 @@ void emit_tile_collective(address context, View collective, ScalarBodyHost host)
 
         NativeCodeBuffer buffer = host.reserve(context, 128u64);
         address output = unsafe_address(address_bits(buffer.image) + buffer.end);
-        TileCollectiveCode encoding = tile_collective(operation, exclusive, layout, field, input, output);
+        TileCollectiveCode encoding = tile_collective(operation, exclusive, layout, field, scalar, input, output);
         host.commit(context, buffer.end + encoding.length);
         host.tile.observe_collective(context, collective.left.data, buffer.end, layout, encoding, field, input);
     }
@@ -5564,7 +5566,8 @@ void patch_output_jump(u64 field, u64 target) on cpu {
     patch_relative(unsafe_address(field), field, target);
 }
 
-extern "C" PrintEncoding print_helper(ScalarEncoding scalar, address output, address unwind) on cpu {
+extern "C" PrintEncoding print_helper(u32 scalar_code, address output, address unwind) on cpu {
+    ScalarEncoding scalar = scalar_encoding(scalar_code);
     u64 start = address_bits(output);
     bool signed = scalar.kind == ScalarKind::Signed;
     bool wide = scalar.width == 64;
@@ -5949,7 +5952,7 @@ usize packet_plan_slot(inout PacketPlanRecords records) on cpu {
 
 bool packet_plan_build(address context, Span code, PacketPlanHeader header, address uniform, address uses,
     inout PacketPlanRecords records, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) {
     u64 index = 0u64;
     while(index<code.count){
         address instruction = packet_plan_instruction(code, index);
@@ -5978,7 +5981,7 @@ bool packet_plan_build(address context, Span code, PacketPlanHeader header, addr
         }else if(value.tag==OP_UNARY){decision.operation=PacketPlanOperation::Unary;
         }else if(value.tag==OP_BINARY){decision.operation=PacketPlanOperation::Binary;decision.uniform_count=packet_plan_byte(uniform,value.c)!=u8(0)?1:0;
         }else if(value.tag==OP_INTEGER_DIVIDE){decision.operation=PacketPlanOperation::Divide;
-        }else if(value.tag==OP_CAST){decision.operation=bit_copy(host.scalar(context,value.b),host.scalar(context,value.a))?PacketPlanOperation::Copy:PacketPlanOperation::Cast;
+        }else if(value.tag==OP_CAST){decision.operation=bit_copy(register_encoding(host.registers, value.b),register_encoding(host.registers, value.a))?PacketPlanOperation::Copy:PacketPlanOperation::Cast;
         }else if(value.tag==OP_MATH){
             decision.operation=PacketPlanOperation::Math;
             if(value.b==9){decision.math=PacketMathOperation::Sqrt;
@@ -6018,7 +6021,7 @@ extern "C" void packet_plan_drop(Span plan) on cpu {
 }
 
 bool packet_plan(address context, Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) {
     PacketPlanState definitions = packet_plan_state(header.registers, HEAP_ZERO_MEMORY);
     PacketPlanState state = packet_plan_state(header.slots, HEAP_ZERO_MEMORY);
     PacketPlanFlow flow = packet_plan_uniform_block(context, code, header, state, definitions.bytes, true, host);
@@ -6247,10 +6250,10 @@ BinaryOperation value_binary_operation(u32 operation) on cpu {
 }
 
 ScalarValueEncoding emit_scalar_math_value(View value, ScalarValueHost host,
-    MoveLocation dst, address output) on cpu requires nonzero(host.location) requires nonzero(host.scalar) {
+    MoveLocation dst, address output) on cpu requires nonzero(host.location) {
     usize operand = unsafe_position<usize>(value.first.data);
     MoveLocation left = host.location(host.context, operand);
-    u32 size = host.scalar(host.context, operand).width / 8;
+    u32 size = register_encoding(host.registers, operand).width / 8;
     MoveLocation right = MoveLocation(0u64, MOVE_IMMEDIATE, u8(0), NO_INDEX, u8(0));
     if (value.first.count > usize(1)) {
         usize other = unsafe_position<usize>(unsafe_address(address_bits(value.first.data) + u64(value.first.stride)));
@@ -6271,14 +6274,14 @@ u32 division_literal32(View divisor, ScalarEncoding scalar) on cpu {
 }
 
 u64 emit_scalar_integer_division(View value, ScalarValueHost host, address output) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.location) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.location) {
     View result = host.ir.inspect(value.right);
     MoveLocation first = host.location(host.context, result.a);
     MoveLocation second = first;
     if (result.tag == 2) { second = host.location(host.context, result.b); }
     DivisionOutputs outputs = DivisionOutputs(first, second, result.tag + 1);
     MoveLocation numerator = host.location(host.context, value.a);
-    ScalarEncoding scalar = host.scalar(host.context, value.a);
+    ScalarEncoding scalar = register_encoding(host.registers, value.a);
     View divisor = host.ir.inspect(value.left);
     if (scalar.width != 64) {
         u32 constant = division_literal32(divisor, scalar);
@@ -6291,11 +6294,11 @@ u64 emit_scalar_integer_division(View value, ScalarValueHost host, address outpu
     }
 
     MoveLocation right = host.location(host.context, divisor.a);
-    return divide_value(outputs, numerator, right, scalar, host.scalar(host.context, divisor.a), output);
+    return divide_value(outputs, numerator, right, scalar, register_encoding(host.registers, divisor.a), output);
 }
 ScalarValueEncoding emit_scalar_value(View value,
     ScalarValueHost host, address output) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.location) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.location) {
     if (value.tag == OP_INTEGER_DIVIDE) {
         u64 length = emit_scalar_integer_division(value, host, output);
         return value_encoding(BinaryEncoding(length, 0u64, 0u64), 0u64, false, 0u64, false);
@@ -6306,7 +6309,7 @@ ScalarValueEncoding emit_scalar_value(View value,
     }
     bool comparison = value.tag == OP_BINARY && value.left.kind == N_COMPARISON;
     usize scalar_reg = comparison ? value.b : value.a;
-    ScalarEncoding scalar = host.scalar(host.context, scalar_reg);
+    ScalarEncoding scalar = register_encoding(host.registers, scalar_reg);
     MoveLocation first = host.location(host.context, value.b);
     if (value.tag == OP_UNARY) {
         MoveEncoding emitted = value_unary(dst, first, scalar, ValueUnaryOperation(u32(value.c)), output);
@@ -6314,7 +6317,7 @@ ScalarValueEncoding emit_scalar_value(View value,
         return value_encoding(body, first.value, false, 0u64, false);
     }
     if (value.tag == OP_CAST) {
-        ScalarEncoding from = host.scalar(host.context, value.b);
+        ScalarEncoding from = register_encoding(host.registers, value.b);
         BinaryEncoding emitted = value_cast(dst, first, from, scalar, output);
         return value_encoding(emitted, first.value, from.width == 64, 0x5f000000u64, false);
     }
@@ -6326,7 +6329,7 @@ ScalarValueEncoding emit_scalar_value(View value,
                 scalar.kind == ScalarKind::Signed, scalar.kind == ScalarKind::Float, operation, output);
             return value_encoding(emitted, first.value, false, second.value, scalar.width == 64);
         }
-        ScalarEncoding count = host.scalar(host.context, value.c);
+        ScalarEncoding count = register_encoding(host.registers, value.c);
         BinaryEncoding emitted = scalar_binary(dst, first, second, scalar.width / 8,
             scalar.kind == ScalarKind::Signed, scalar.kind == ScalarKind::Float, count.width / 8,
             count.kind == ScalarKind::Signed, operation, output);
@@ -6359,7 +6362,7 @@ u64 close_map_loop(MapRangeHost host, u64 begin, u64 exit_field, u64 skip_field,
 
 void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targets, u32 data, u32 stride) on cpu
     requires nonzero(host.scalar.addresses.values.ir.inspect)
-    requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
+    requires nonzero(host.scalar.addresses.values.location)
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
@@ -6466,7 +6469,8 @@ void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool res
         TilePrivatePlace place = host.private_place(host.emitter, host.plan, slot);
         buffer = host.scalar.reserve(host.emitter, 64u64);
         output = unsafe_address(address_bits(buffer.image) + buffer.end);
-        TilePrivateCopy copy = TilePrivateCopy(place.location, place.scalar, offset, stride, restore);
+        ScalarEncoding scalar = scalar_encoding(u32(unsafe_position<u8>(place.scalar_origin)));
+        TilePrivateCopy copy = TilePrivateCopy(place.location, scalar, offset, stride, restore);
         end = buffer.end + tile_private_copy(copy, output);
         host.scalar.commit(host.emitter, end);
         host.observe_private(host.emitter, buffer.end, end, phase, restore, slot, offset, place.scalar_origin);
@@ -6499,7 +6503,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.observe) requires nonzero(host.observe_input)
     requires nonzero(host.phase) requires nonzero(host.private_place) requires nonzero(host.observe_private)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
-    requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
+    requires nonzero(host.scalar.addresses.values.location)
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
@@ -6579,13 +6583,13 @@ ScalarStorageEncoding scalar_storage_copy(MoveLocation dst, MoveLocation src, Sc
 ScalarStorageEncoding emit_scalar_storage(View value, ScalarStorageHost host,
     address output) on cpu
     requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) requires nonzero(host.local) {
+    requires nonzero(host.local) {
     ScalarValueHost values = host.values;
     address context = values.context;
     u32 kind = value.tag;
     if (kind == OP_CONSTANT) {
         MoveLocation immediate = MoveLocation(u64(value.b), MOVE_IMMEDIATE, u8(0), NO_INDEX, u8(0));
-        return scalar_storage_copy(values.location(context, value.a), immediate, values.scalar(context, value.a), output);
+        return scalar_storage_copy(values.location(context, value.a), immediate, register_encoding(values.registers, value.a), output);
     }
     if (kind == OP_INDEX_VALUE) {
         MoveEncoding move = copy_scalar_move(values.location(context, value.a), move_gpr(u8(3)), 4, false, output);
@@ -6593,13 +6597,13 @@ ScalarStorageEncoding emit_scalar_storage(View value, ScalarStorageHost host,
     }
     if (kind == OP_UNIFORM) {
         MoveLocation memory = MoveLocation(u64(value.b), MOVE_MEMORY, u8(13), NO_INDEX, u8(0));
-        u64 length = scalar_storage_read(values.location(context, value.a), memory, values.scalar(context, value.a), output);
+        u64 length = scalar_storage_read(values.location(context, value.a), memory, register_encoding(values.registers, value.a), output);
         return ScalarStorageEncoding(length, 0u64, 0u64);
     }
     if (kind == OP_LOAD_LOCAL) {
         MoveLocation src = host.local(context, value.b);
         MoveLocation dst = values.location(context, value.a);
-        ScalarEncoding scalar = values.scalar(context, value.a);
+        ScalarEncoding scalar = register_encoding(values.registers, value.a);
         if (src.kind == MOVE_MEMORY && scalar.kind == ScalarKind::Boolean) {
             u64 length = scalar_storage_read(dst, src, scalar, output);
             return ScalarStorageEncoding(length, 0u64, 0u64);
@@ -6608,14 +6612,14 @@ ScalarStorageEncoding emit_scalar_storage(View value, ScalarStorageHost host,
     }
     if (kind == OP_STORE_LOCAL) {
         return scalar_storage_copy(host.local(context, value.a), values.location(context, value.b),
-            values.scalar(context, value.b), output);
+            register_encoding(values.registers, value.b), output);
     }
     u64 start = address_bits(output);
     if (kind == OP_BUFFER_STRIDE) {
         u32 offset = u32(value.b) * host.buffer_bytes + host.stride_field;
         u64 cursor = buffer_field_at(start, offset, u16(0x8b), u8(0));
         ScalarStorageEncoding stored = scalar_storage_copy(values.location(context, value.a),
-            move_gpr(u8(0)), values.scalar(context, value.a), unsafe_address(cursor));
+            move_gpr(u8(0)), register_encoding(values.registers, value.a), unsafe_address(cursor));
         return ScalarStorageEncoding(cursor - start + stored.length, 0u64, 0u64);
     }
 
@@ -6636,12 +6640,12 @@ ScalarStorageEncoding emit_scalar_storage(View value, ScalarStorageHost host,
         usize index = read ? value.c : value.b;
         u32 data = u32(binding) * host.buffer_bytes;
         prefix = dataset_index(data, data + host.stride_field, values.location(context, index),
-            values.scalar(context, index), false, output);
+            register_encoding(values.registers, index), false, output);
         memory = buffer_element_operand(u32(read ? value.d : value.c));
     }
     usize reg = read ? value.a : value.d;
     MoveLocation location = values.location(context, reg);
-    ScalarEncoding scalar = values.scalar(context, reg);
+    ScalarEncoding scalar = register_encoding(values.registers, reg);
     address cursor = unsafe_address(start + prefix);
     u64 length = read ? scalar_storage_read(location, memory, scalar, cursor)
         : write_scalar_move(memory, location, scalar.width / 8, cursor);
@@ -6679,7 +6683,7 @@ enum IndexedAddressMode:u32 { Base=0; Memory=1; Address=2; };
 AddressEncoding indexed_operand(View base, usize offset, u32 word,
     IndexedAddressMode mode, IndexedAddressHost host, address output) on cpu
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) {
+    {
     ScalarValueHost values = host.values;
     address context = values.context;
     u64 prefix;
@@ -6687,14 +6691,14 @@ AddressEncoding indexed_operand(View base, usize offset, u32 word,
     if (base.tag == INDEXED_DATA) {
         u32 data = u32(base.a) * host.buffer_bytes;
         prefix = dataset_index(data, data + host.stride_field, values.location(context, base.b),
-            values.scalar(context, base.b), true, output);
+            register_encoding(values.registers, base.b), true, output);
     } else if (base.tag == INDEXED_POINTER) {
         MoveLocation low = values.location(context, indexed_pair_word(base.first, 0u64));
         MoveLocation high = values.location(context, indexed_pair_word(base.first, 1u64));
         prefix = pointer_element_base(low, high, values.location(context, base.a),
-            values.scalar(context, base.a), u32(base.b), output);
+            register_encoding(values.registers, base.a), u32(base.b), output);
     } else if (base.tag == INDEXED_TILE) {
-        prefix = tile_index_base(values.location(context, base.b), values.scalar(context, base.b),
+        prefix = tile_index_base(values.location(context, base.b), register_encoding(values.registers, base.b),
             indexed_tile_word(host, base.a, 0).offset, output);
         scale = host.workgroup;
     } else {
@@ -6707,7 +6711,7 @@ AddressEncoding indexed_operand(View base, usize offset, u32 word,
     }
     address cursor = unsafe_address(address_bits(output) + prefix);
     MoveLocation index = values.location(context, offset);
-    ScalarEncoding scalar = values.scalar(context, offset);
+    ScalarEncoding scalar = register_encoding(values.registers, offset);
     if (mode == IndexedAddressMode::Address) {
         u64 length = indexed_address(index, scalar, scale, word, cursor);
         return AddressEncoding(prefix + length, 0, u8(15), NO_INDEX, u8(0));
@@ -6720,7 +6724,7 @@ AddressEncoding indexed_operand(View base, usize offset, u32 word,
 extern "C" u64 emit_reference_address(Node reference, IndexedAddressHost host,
     cfn<MoveLocation,address,usize> ensures memory(read) local, address output) on cpu
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) requires nonzero(local) {
+    requires nonzero(local) {
     ScalarValueHost values = host.values;
     View address_view = values.ir.inspect(reference);
     View storage = values.ir.inspect(address_view.left);
@@ -6755,10 +6759,10 @@ MoveLocation indexed_move_location(AddressEncoding memory) on cpu {
 
 u64 indexed_tile_read(View inst, View source, bool dynamic, IndexedAddressHost host, address output) on cpu
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) {
+    {
     ScalarValueHost values = host.values;
     address context = values.context;
-    ScalarEncoding scalar = values.scalar(context, inst.a);
+    ScalarEncoding scalar = register_encoding(values.registers, inst.a);
     MoveLocation dst = values.location(context, inst.a);
     u64 start = address_bits(output);
     u64 prefix;
@@ -6766,8 +6770,8 @@ u64 indexed_tile_read(View inst, View source, bool dynamic, IndexedAddressHost h
     if (dynamic) {
         if (scalar.width < 32) {
             IndexedTileWord row = indexed_tile_word(host, source.a, 0);
-            prefix = tile_index_base(values.location(context, source.b), values.scalar(context, source.b), row.offset, output);
-            ScalarEncoding offset = values.scalar(context, inst.b);
+            prefix = tile_index_base(values.location(context, source.b), register_encoding(values.registers, source.b), row.offset, output);
+            ScalarEncoding offset = register_encoding(values.registers, inst.b);
             MoveEncoding moved = copy_scalar_move(move_gpr(u8(0)), values.location(context, inst.b),
                 offset.width / 8, offset.kind == ScalarKind::Signed, unsafe_address(start + prefix));
             prefix += moved.length;
@@ -6779,7 +6783,7 @@ u64 indexed_tile_read(View inst, View source, bool dynamic, IndexedAddressHost h
             low = indexed_move_location(memory);
         }
     } else {
-        prefix = tile_index_base(values.location(context, inst.c), values.scalar(context, inst.c), 0, output);
+        prefix = tile_index_base(values.location(context, inst.c), register_encoding(values.registers, inst.c), 0, output);
         IndexedTileWord word = indexed_tile_word(host, inst.b, u32(inst.d));
         low = MoveLocation(u64(word.offset + word.byte_offset), MOVE_MEMORY, u8(15), NO_INDEX, u8(0));
     }
@@ -6796,12 +6800,12 @@ u64 indexed_tile_read(View inst, View source, bool dynamic, IndexedAddressHost h
 u64 emit_indexed_storage(View inst, IndexedAddressHost host,
     cfn<MoveLocation,address,usize> ensures memory(read) local, address output) on cpu
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) requires nonzero(local) {
+    requires nonzero(local) {
     ScalarValueHost values = host.values;
     address context = values.context;
     if (inst.tag == OP_POSITION_ADDRESS) {
         u64 prefix = emit_reference_address(inst.left, host, local, output);
-        ScalarEncoding scalar = values.scalar(context, inst.a);
+        ScalarEncoding scalar = register_encoding(values.registers, inst.a);
         MoveEncoding moved = copy_scalar_move(values.location(context, inst.a), move_gpr(u8(0)),
             scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(address_bits(output) + prefix));
         return prefix + moved.length;
@@ -6817,7 +6821,7 @@ u64 emit_indexed_storage(View inst, IndexedAddressHost host,
     AddressEncoding memory = indexed_operand(source, offset, u32(inst.c), IndexedAddressMode::Memory, host, output);
     MoveLocation operand = indexed_move_location(memory);
     MoveLocation location = values.location(context, reg);
-    ScalarEncoding scalar = values.scalar(context, reg);
+    ScalarEncoding scalar = register_encoding(values.registers, reg);
     address cursor = unsafe_address(address_bits(output) + memory.length);
     u64 length = read ? scalar_storage_read(location, operand, scalar, cursor)
         : write_scalar_move(operand, location, scalar.width / 8, cursor);
@@ -6825,18 +6829,18 @@ u64 emit_indexed_storage(View inst, IndexedAddressHost host,
 }
 
 u64 emit_view_load(View load, ScalarValueHost host, address output) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.location) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.location) {
     ViewElement view = indexed_view_element(load.first, load.b, host.ir.inspect(load.left), host);
     AddressEncoding memory = view_element_memory(view, u32(load.c), output);
     MoveLocation operand = MoveLocation(u64(memory.offset), MOVE_MEMORY, memory.base, memory.index, memory.shift);
     address cursor = unsafe_address(address_bits(output) + memory.length);
     return memory.length + scalar_storage_read(host.location(host.context, load.a), operand,
-        host.scalar(host.context, load.a), cursor);
+        register_encoding(host.registers, load.a), cursor);
 }
 
 u64 emit_atomic(View value, IndexedAddressHost host, address output) on cpu
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) {
+    {
     ScalarValueHost values = host.values;
     address context = values.context;
     View target = values.ir.inspect(value.left);
@@ -6851,7 +6855,7 @@ u64 emit_atomic(View value, IndexedAddressHost host, address output) on cpu
         usize offset = indexed_pair_word(value.second, 0u64);
         prefix = indexed_operand(target, offset, word, IndexedAddressMode::Address, host, output).length;
     } else if (tile) {
-        prefix = tile_index_base(values.location(context, target.b), values.scalar(context, target.b), 0, output);
+        prefix = tile_index_base(values.location(context, target.b), register_encoding(values.registers, target.b), 0, output);
         low_word = indexed_tile_word(host, target.a, word).offset;
     } else {
         prefix = indexed_operand(target, 0u64, 0, IndexedAddressMode::Base, host, output).length;
@@ -6882,7 +6886,7 @@ u64 emit_atomic(View value, IndexedAddressHost host, address output) on cpu
     cursor = storage == AtomicStorage::Split ? atomic_split_at(cursor, input) : atomic_contiguous_at(cursor, input);
     if (value.first.count != 0u64) {
         usize reg = indexed_pair_word(value.first, 0u64);
-        ScalarEncoding result = values.scalar(context, reg);
+        ScalarEncoding result = register_encoding(values.registers, reg);
         MoveEncoding stored = copy_scalar_move(values.location(context, reg), move_gpr(u8(0)),
             result.width / 8, result.kind == ScalarKind::Signed, unsafe_address(cursor));
         cursor += stored.length;
@@ -6892,7 +6896,7 @@ u64 emit_atomic(View value, IndexedAddressHost host, address output) on cpu
 
 u64 emit_append(View value, ScalarValueHost host, u32 buffer_bytes,
     u32 stride_field, address output) on cpu
-    requires nonzero(host.location) requires nonzero(host.scalar) {
+    requires nonzero(host.location) {
     u32 target = u32(value.c) * buffer_bytes;
     // R13 contains the runtime's two header words, then one length per binding.
     u32 capacity = (2 + u32(value.c)) * 4;
@@ -6905,13 +6909,13 @@ u64 emit_append(View value, ScalarValueHost host, u32 buffer_bytes,
         u32 word = unsafe_position<u32>(unsafe_address(address_bits(value.second.data) + index * u64(value.second.stride)));
         MoveLocation memory = MoveLocation(u64(word), MOVE_MEMORY, u8(15), NO_INDEX, u8(0));
         cursor += write_scalar_move(memory, host.location(host.context, reg),
-            host.scalar(host.context, reg).width / 8, unsafe_address(cursor));
+            register_encoding(host.registers, reg).width / 8, unsafe_address(cursor));
         index += 1u64;
     }
     AppendBranch result = append_result(unsafe_address(cursor));
     patch_relative(unsafe_address(start + reservation.full), reservation.full, cursor - start + result.full);
     cursor += result.length;
-    ScalarEncoding flag = host.scalar(host.context, value.a);
+    ScalarEncoding flag = register_encoding(host.registers, value.a);
     MoveEncoding stored = copy_scalar_move(host.location(host.context, value.a), move_gpr(u8(0)),
         flag.width / 8, flag.kind == ScalarKind::Signed, unsafe_address(cursor));
     return cursor + stored.length - start;
@@ -6922,7 +6926,6 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.summary_component)
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
-    requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)

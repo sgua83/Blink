@@ -424,7 +424,7 @@ extern "C" ScalarAllocation finish_scalar(address graph,u32 mode,address locals,
 struct PreparedPacket { Span code; Span places; ColorLayout layout; };
 
 extern "C" bool prepare_packet(address graph, address context, Span code, PacketStage stage, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) requires nonzero(host.scalar) {
+    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) {
     if (stage.tile != 0 || stage.writes == 0 || (unsafe_position<GraphData>(graph).scalar_widths | 32) != 32) {
         return false;
     }

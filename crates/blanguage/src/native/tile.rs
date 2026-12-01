@@ -2,7 +2,6 @@
 use super::*;
 use crate::native::{ParallelRangePart, TileCollectivePart};
 use std::ffi::c_void;
-use crate::builtin_types::ScalarEncoding;
 
 #[repr(C)]
 struct TileCollectiveLayout {
@@ -13,7 +12,6 @@ struct TileCollectiveLayout {
 #[repr(C)]
 struct TileCollectiveField {
     identity: u64,
-    scalar: ScalarEncoding,
     output_offset: u32,
     word: u32,
     result: Reg,

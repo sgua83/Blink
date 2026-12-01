@@ -282,7 +282,7 @@ unsafe extern "C" fn summary_component(context: *const c_void, index: u64) -> Ab
     let allocation = unsafe { &(*input.emitter).allocation };
     let location = allocation.location(PrivateSlot::Local(input.first_slot + index));
     AbiValueComponent {
-        location: location.into(), scalar: scalar.into(), field_scalar: scalar.into(), offset,
+        location: location.into(), scalar: scalar as u32, field_scalar: scalar as u32, offset,
     }
 }
 

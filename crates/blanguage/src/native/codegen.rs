@@ -1,5 +1,4 @@
 //! Windows x64 原生机器码后端。每个阶段编译为独立原生范围函数。
-use crate::builtin_types::ScalarEncoding;
 use crate::ir::*;
 use super::{BufferAddress,NativeCode,NativeSymbol,Relocation,ContinuationCode,ProgramImage,RangeResult,SortCode,StageCode};
 #[path="allocation.rs"]
@@ -385,7 +384,6 @@ struct TilePhaseView { code: Span, step: Node, live_in: Span, saved: Span }
 #[repr(C)]
 struct TilePrivatePlace {
     location: operands::MoveLocation,
-    scalar: ScalarEncoding,
     scalar_origin: *const Scalar,
 }
 
@@ -467,7 +465,6 @@ unsafe extern "C" fn map_range_private_place(
     let scalar = value.scalar(e.registers, &plan.stage.locals);
     TilePrivatePlace {
         location: e.allocation.location(value).into(),
-        scalar: (*scalar).into(),
         scalar_origin: scalar,
     }
 }

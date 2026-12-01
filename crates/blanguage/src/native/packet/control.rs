@@ -8,12 +8,11 @@ struct Host {
     ir: crate::ir::dataflow::Host,
     stride: unsafe extern "C" fn(*const Context<'_>, usize) -> u32,
     written: unsafe extern "C" fn(*const Context<'_>, usize) -> u32,
-    scalar: unsafe extern "C" fn(*const Context<'_>, Reg) -> ScalarEncoding,
+    registers: *const Scalar,
 }
 struct Context<'a> {
     program: &'a Program,
     stage: &'a Stage,
-    registers: &'a [Scalar],
 }
 #[repr(C)]
 struct PreparedPacket {
@@ -30,13 +29,14 @@ unsafe extern "C" {
 pub(super) fn run<'a>(
     program: &Program, stage: &Stage, code: &'a [Inst], registers: &'a [Scalar], tile_scope: bool, graph: &Graph,
 ) -> Option<(Plan<'a>, PacketAllocation)> {
-    let context = Context { program, stage, registers };
+    let context = Context { program, stage };
+    let host = Host { ir: crate::ir::dataflow::HOST, stride, written, registers: registers.as_ptr() };
     let packet_stage = PacketStage {
         writes: u32::from(!stage.writes.is_empty()), tile: u32::from(tile_scope),
         selected: u32::from(stage.selection.is_some()),
     };
     let mut product = std::mem::MaybeUninit::<PreparedPacket>::uninit();
-    if !unsafe { prepare_packet(graph.state, &context, Span::slice(code), packet_stage, product.as_mut_ptr(), PLAN_HOST) } {
+    if !unsafe { prepare_packet(graph.state, &context, Span::slice(code), packet_stage, product.as_mut_ptr(), host) } {
         return None;
     }
     let PreparedPacket { code, places, layout } = unsafe { product.assume_init() };
@@ -50,9 +50,3 @@ unsafe extern "C" fn stride(context: *const Context<'_>, binding: usize) -> u32 
 unsafe extern "C" fn written(context: *const Context<'_>, binding: usize) -> u32 {
     u32::from(unsafe { &*context }.stage.writes.contains(&binding))
 }
-
-unsafe extern "C" fn scalar(context: *const Context<'_>, register: Reg) -> ScalarEncoding {
-    unsafe { &*context }.registers[register].into()
-}
-
-const PLAN_HOST: Host = Host { ir: crate::ir::dataflow::HOST, stride, written, scalar };

@@ -1,7 +1,6 @@
 //! 应用编译产物：入口、标准输出、导入跳板和展开信息都在编译阶段生成。
 use super::{Definition, Import, Relocation, Result, Section, SectionData, Symbol, Target, stack::{Frame, Call}};
 use crate::native::{NativeCode, NativeSymbol, unwind_info, UnwindOperation};
-use crate::builtin_types::ScalarEncoding;
 use super::coff::facts::observations::Layout;
 use std::{collections::BTreeMap, ffi::c_void, mem::MaybeUninit, ptr};
 #[repr(C)]
@@ -43,7 +42,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.unwind::runtime_function"]
     fn runtime_function(end: u32, output: *mut u8) -> RuntimeFunctionFields;
     #[link_name = "bootstrap.x64_instruction::print_helper"]
-    fn print_helper(scalar: ScalarEncoding, output: *mut u8, unwind: *mut u8) -> PrintEncoding;
+    fn print_helper(scalar: u32, output: *mut u8, unwind: *mut u8) -> PrintEncoding;
     #[link_name = "bootstrap.x64_instruction::import_transfer"]
     fn import_transfer(tail: u32, output: *mut u8) -> SymbolEncoding;
     #[link_name = "bootstrap.x64_instruction::application_entry"]
@@ -120,7 +119,7 @@ fn print(scalar: crate::ir::Scalar) -> Helper {
     let mut bytes = Vec::with_capacity(224);
     let mut unwind = Vec::with_capacity(12);
     let encoded = unsafe {
-        let encoded = print_helper(scalar.into(), bytes.as_mut_ptr(), unwind.as_mut_ptr());
+        let encoded = print_helper(scalar as u32, bytes.as_mut_ptr(), unwind.as_mut_ptr());
         bytes.set_len(encoded.length as usize);
         unwind.set_len(encoded.unwind_length as usize);
         encoded

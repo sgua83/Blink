@@ -1,7 +1,6 @@
 //! 指令直接消费分配位置；两地址写入保留右操作数，位复制不改变标量数值。
 use super::*;
 use allocation::Location;
-use crate::builtin_types::ScalarEncoding;
 use crate::ir::dataflow::{HOST, Host, Span, View};
 
 const NO_INDEX: u8 = u8::MAX;
@@ -36,7 +35,7 @@ pub(super) struct ScalarValueHost {
     pub(super) ir: Host,
     pub(super) context: *const std::ffi::c_void,
     pub(super) location: unsafe extern "C" fn(*const std::ffi::c_void, Reg) -> MoveLocation,
-    pub(super) scalar: unsafe extern "C" fn(*const std::ffi::c_void, Reg) -> ScalarEncoding,
+    pub(super) registers: *const Scalar,
 }
 
 #[repr(C)]
@@ -68,9 +67,11 @@ impl IndexedAddressHost {
     }
 }
 
-pub(super) fn scalar_body_addresses(context: *const std::ffi::c_void, workgroup: u32, tiles: TileSlots) -> IndexedAddressHost {
+pub(super) fn scalar_body_addresses(
+    context: *const std::ffi::c_void, registers: &[Scalar], workgroup: u32, tiles: TileSlots,
+) -> IndexedAddressHost {
     IndexedAddressHost::new(
-        ScalarValueHost { ir: HOST, context, location: body_value_location, scalar: body_value_scalar },
+        ScalarValueHost { ir: HOST, context, location: body_value_location, registers: registers.as_ptr() },
         tiles,
         workgroup,
     )
@@ -84,11 +85,6 @@ pub(super) unsafe extern "C" fn scalar_body_local(context: *const std::ffi::c_vo
 pub(super) unsafe extern "C" fn body_value_location(context: *const std::ffi::c_void, reg: Reg) -> MoveLocation {
     let allocation = unsafe { &(*context.cast::<Emitter<'_>>()).allocation };
     allocation.location(PrivateSlot::Register(reg)).into()
-}
-
-pub(super) unsafe extern "C" fn body_value_scalar(context: *const std::ffi::c_void, reg: Reg) -> ScalarEncoding {
-    let registers = unsafe { (*context.cast::<Emitter<'_>>()).registers };
-    registers[reg].into()
 }
 
 unsafe extern "C" {

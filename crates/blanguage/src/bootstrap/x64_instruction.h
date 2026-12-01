@@ -63,8 +63,8 @@ extern "C" u64 argument_register(u8 slot, u32 float_size, bool to_home, address 
 
 struct AbiValueComponent {
     MoveLocation location;
-    ScalarEncoding scalar;
-    ScalarEncoding field_scalar;
+    u32 scalar;
+    u32 field_scalar;
     u32 offset;
 };
 
@@ -309,7 +309,7 @@ struct ScalarValueHost {
     Host ir;
     address context;
     cfn<MoveLocation,address,usize> ensures memory(read) location;
-    cfn<ScalarEncoding,address,usize> ensures memory(read) scalar;
+    address registers;
 };
 
 enum PacketPlanOperation:u32 {
@@ -499,7 +499,6 @@ struct TileCollectiveLayout {
 
 struct TileCollectiveField {
     u64 identity;
-    ScalarEncoding scalar;
     u32 output_offset;
     u32 word;
     usize result;
@@ -571,7 +570,7 @@ struct PrintEncoding {
 
 // The caller owns 224 code bytes and 12 unwind bytes. UCRT offsets are zero
 // for integer and boolean output. Other fields are relative to output.
-extern "C" PrintEncoding print_helper(ScalarEncoding scalar, address output, address unwind) on cpu;
+extern "C" PrintEncoding print_helper(u32 scalar_code, address output, address unwind) on cpu;
 
 struct PacketPlanHeader {u64 registers;u64 slots;u32 selected;};
 struct PacketPlanState {address bytes;u64 count;};
@@ -580,12 +579,12 @@ struct PacketPlanHost {
     Host ir;
     cfn<u32,address,usize> stride;
     cfn<u32,address,usize> written;
-    cfn<ScalarEncoding,address,usize> scalar;
+    address registers;
 };
 struct PacketPlanProduct { Span code; Span uses; };
 // Coloring consumes the uses. The code borrows the original instructions through emission.
 bool packet_plan(address context, Span code, PacketPlanHeader header, address output, PacketPlanHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written) requires nonzero(host.scalar);
+    requires nonzero(host.ir.inspect) requires nonzero(host.stride) requires nonzero(host.written);
 extern "C" void packet_plan_drop(Span plan) on cpu;
 extern "C" u32 packet_plan_uniform_operand(address bytes,u64 reg) on cpu;
 extern "C" u32 packet_plan_mark_operand(address bytes,u64 reg) on cpu;
@@ -673,7 +672,6 @@ struct MapRangeObservation { u64 start; u64 end; usize index; u32 value; MapRang
 struct TilePhaseView { Span code; Node step; Span live_in; Span saved; };
 struct TilePrivatePlace {
     MoveLocation location;
-    ScalarEncoding scalar;
     address scalar_origin;
 };
 struct ScalarStorageEncoding { u64 length; u64 literal; u64 field; };
@@ -694,7 +692,7 @@ struct IndexedAddressHost {
 extern "C" u64 emit_reference_address(Node reference, IndexedAddressHost host,
     cfn<MoveLocation,address,usize> ensures memory(read) local, address output) on cpu
     requires nonzero(host.values.ir.inspect) requires nonzero(host.values.location)
-    requires nonzero(host.values.scalar) requires nonzero(local);
+    requires nonzero(local);
 
 struct CallValueLoan { Span components; Span values; address emitter; };
 
@@ -748,7 +746,6 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(abi.component) requires nonzero(abi.publish) requires nonzero(abi.result)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
-    requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
@@ -775,7 +772,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.observe) requires nonzero(host.observe_input)
     requires nonzero(host.phase) requires nonzero(host.private_place) requires nonzero(host.observe_private)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
-    requires nonzero(host.scalar.addresses.values.location) requires nonzero(host.scalar.addresses.values.scalar)
+    requires nonzero(host.scalar.addresses.values.location)
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
@@ -806,7 +803,6 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.summary_component)
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
-    requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
