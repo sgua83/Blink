@@ -45,8 +45,6 @@ struct FloatRange { u64 lower; u64 upper; u32 state; };
 extern "C" u64 float_order(u32 width,u64 value) on cpu;
 extern "C" u64 float_bits(u32 width,u64 value) on cpu;
 extern "C" f64 float_number(u32 width,u64 value) on cpu;
-extern "C" bool float_ranges_require_preserve(u32 width, RangeInput values, BitRange clip) on cpu
-    requires nonzero(values.get);
 extern "C" f64 float_rounded(u32 width,f64 value,u32 lower) on cpu;
 extern "C" f64 float_sum_bound(u32 width,f64 left,f64 right,u32 lower) on cpu;
 extern "C" FloatRange float_interval(u32 width,f64 low,f64 high) on cpu;
@@ -60,12 +58,13 @@ extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
     address domains, address origin, address context, cfn<address,address> output_domains) on cpu
     requires nonzero(output_domains);
 struct FloatProofInput { address records; u64 count; u64 bits; u32 constant; };
+extern "C" bool float_ranges_require_preserve(u32 scalar, FloatProofInput input, address domains) on cpu;
 extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
     FloatProofInput left, FloatProofInput right) on cpu;
-extern "C" FloatRange float_sum_range(u32 width,BitRange range,u64 maximum) on cpu;
-struct TextureSampleBounds { BitRange x; BitRange y; BitRange z; BitRange lod; u32 has_z; };
-extern "C" FloatRange texture_sample_range(TexelFormat format, TextureSampleBounds input) on cpu;
-extern "C" FloatRange float_negate(u32 width,BitRange range) on cpu;
+extern "C" FloatRange float_sum_range(u32 scalar, FloatProofInput source, u64 maximum) on cpu;
+struct TextureSampleInput { FloatProofInput x; FloatProofInput y; FloatProofInput z; FloatProofInput lod; u32 has_z; };
+extern "C" FloatRange texture_sample_range(TexelFormat format, TextureSampleInput input) on cpu;
+extern "C" FloatRange float_negate(u32 scalar, FloatProofInput source) on cpu;
 struct FloatBoundProjection { BitRange source; FloatRange range; };
 extern "C" FloatBoundProjection float_bound_at_call(RangeInput input, u64 maximum, BitRange source,
     f64 scale, f64 offset, f64 reciprocal, bool include_numeric) on cpu requires nonzero(input.get);
@@ -75,7 +74,7 @@ struct FloatArithmeticHost {
     address context;
     cfn<bool,address,address,address,address> below;
 };
-extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, BitRange left, BitRange right,
+extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, FloatProofInput left, FloatProofInput right,
     address left_domains, address right_domains, FloatArithmeticHost host) on cpu requires nonzero(host.below);
 
 enum IntegerBitwise : u32 { And = 0; Or = 1; Xor = 2; };

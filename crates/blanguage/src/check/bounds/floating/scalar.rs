@@ -4,21 +4,37 @@ use std::{ffi::c_void, ptr};
 use crate::ast::TextureFormat;
 use crate::builtin_types::ScalarBinaryOp;
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct RawRange { lower: Bits, upper: Bits }
-#[repr(C)]
-struct TextureSampleBounds { x: BitRange, y: BitRange, z: BitRange, lod: BitRange, has_z: u32 }
+struct TextureSampleInput {
+    x: FloatProofInput,
+    y: FloatProofInput,
+    z: FloatProofInput,
+    lod: FloatProofInput,
+    has_z: u32,
+}
 #[repr(C)]
 pub(super) struct NumericalRange { lower: Bits, upper: Bits, state: u32 }
 #[repr(C)]
 #[derive(Default)]
-struct FloatProofInput {
+pub(super) struct FloatProofInput {
     records: *const BitRange,
     count: usize,
     bits: Bits,
     constant: u32,
 }
-fn raw(range: (Bits, Bits)) -> RawRange { RawRange { lower: range.0, upper: range.1 } }
+impl FloatProofInput {
+    pub(super) fn new(records: &[BitRange], constant: Option<Bits>) -> Self {
+        Self {
+            records: records.as_ptr(),
+            count: records.len(),
+            bits: constant.unwrap_or_default(),
+            constant: u32::from(constant.is_some()),
+        }
+    }
+
+    pub(super) fn value(value: &Value, component: usize) -> Self {
+        Self::new(value.proof.interval_source(component), value.constant.as_ref().map(|bits| bits[component]))
+    }
+}
 pub(super) fn decoded(value: NumericalRange) -> ScalarRanges {
     match value.state {
         1 => ScalarRanges::interval(value.lower, value.upper),
@@ -52,10 +68,12 @@ unsafe extern "C" {
     ) -> CastEffect;
     #[link_name = "bootstrap.scalar_fold::float_math"]
     fn source_math(operation: u32, scalar: u32, left: FloatProofInput, right: FloatProofInput) -> NumericalRange;
-    #[link_name="bootstrap.scalar_fold::float_sum_range"] fn source_sum(width:u32,range:RawRange,maximum:Bits)->NumericalRange;
+    #[link_name = "bootstrap.scalar_fold::float_sum_range"]
+    fn source_sum(scalar: u32, input: FloatProofInput, maximum: Bits) -> NumericalRange;
     #[link_name = "bootstrap.scalar_fold::texture_sample_range"]
-    fn source_texture_sample(format: TextureFormat, input: TextureSampleBounds) -> NumericalRange;
-    #[link_name="bootstrap.scalar_fold::float_negate"] fn source_negate(width:u32,range:RawRange)->NumericalRange;
+    fn source_texture_sample(format: TextureFormat, input: TextureSampleInput) -> NumericalRange;
+    #[link_name = "bootstrap.scalar_fold::float_negate"]
+    fn source_negate(scalar: u32, input: FloatProofInput) -> NumericalRange;
 }
 pub(in crate::check::bounds) fn bits(scalar:Scalar,value:Bits)->Bits {unsafe{source_bits(scalar.bit_width(),value)}}
 pub(in crate::check::bounds) fn order(scalar:Scalar,value:Bits)->Bits {unsafe{source_order(scalar.bit_width(),value)}}
@@ -116,44 +134,30 @@ pub(super) fn arithmetic_operation(op: &str) -> Option<ScalarBinaryOp> {
     }
 }
 pub(in crate::check::bounds) fn math(op: MathOp, args: &[Value], component: usize) -> ScalarRanges {
-    let input = |value: &Value| {
-        let component = component % value.regs.len();
-        let records = value.proof.interval_source(component);
-        let constant = value.constant.as_ref().map(|bits| bits[component]);
-        FloatProofInput {
-            records: records.as_ptr(), count: records.len(),
-            bits: constant.unwrap_or_default(), constant: u32::from(constant.is_some()),
-        }
-    };
+    let input = |value: &Value| FloatProofInput::value(value, component % value.regs.len());
     let scalar = args[0].ty.components[0].0;
     let right = args.get(1).map_or_else(FloatProofInput::default, input);
     decoded(unsafe { source_math(op as u32, scalar as u32, input(&args[0]), right) })
 }
 pub(in crate::check::bounds) fn sum(input:&Proof,component:usize,scalar:Scalar,maximum:Bits)->ScalarRanges {
-    let hull = input.element_hull(component, scalar);
-    decoded(unsafe { source_sum(scalar.bit_width(), raw(hull), maximum) })
+    let input = FloatProofInput::new(input.interval_source(component), None);
+    decoded(unsafe { source_sum(scalar as u32, input, maximum) })
 }
 pub(super) fn texture_sample(format: Option<TextureFormat>, coordinate: &Value, lod: &Value) -> Option<ScalarRanges> {
     let format = format?;
-    let hull = |value: &Value, component: usize| {
-        let clip = value.constant.as_ref().map_or((0, u64::from(u32::MAX)), |values| {
-            let point = order(Scalar::F32, values[component]);
-            (point, point)
-        });
-        range_sets::restricted_hull(value.proof.interval_source(component), clip, None).into()
-    };
-    let z = (coordinate.regs.len() == 3).then(|| hull(coordinate, 2));
-    let input = TextureSampleBounds {
-        x: hull(coordinate, 0),
-        y: hull(coordinate, 1),
-        z: z.unwrap_or_default(),
-        lod: hull(lod, 0),
+    let z = (coordinate.regs.len() == 3).then(|| FloatProofInput::value(coordinate, 2));
+    let input = TextureSampleInput {
+        x: FloatProofInput::value(coordinate, 0),
+        y: FloatProofInput::value(coordinate, 1),
         has_z: u32::from(z.is_some()),
+        z: z.unwrap_or_default(),
+        lod: FloatProofInput::value(lod, 0),
     };
     let range = unsafe { source_texture_sample(format, input) };
     (range.state == 1).then(|| decoded(range))
 }
 
-pub(in crate::check::bounds) fn negate(value:&Value,component:usize)->ScalarRanges {
-    decoded(unsafe{source_negate(value.ty.components[component].0.bit_width(),raw(super::ranges(value,component).hull()))})
+pub(in crate::check::bounds) fn negate(value: &Value, component: usize) -> ScalarRanges {
+    let scalar = value.ty.components[component].0;
+    decoded(unsafe { source_negate(scalar as u32, FloatProofInput::value(value, component)) })
 }
