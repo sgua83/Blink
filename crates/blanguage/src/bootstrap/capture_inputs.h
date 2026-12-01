@@ -20,10 +20,13 @@ extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes
     requires nonzero(host.open) requires nonzero(host.bind)
     requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.provider);
 
-extern "C" address capture_source_file(address owner, address path, u32 bytes,
-    cfn<i32,address,address> compare, cfn<void,address,address> read_file) on cpu
-    requires nonzero(compare) requires nonzero(read_file);
-extern "C" address find_source_file(address owner, address path, u32 bytes,
+extern "C" address capture_row(address owner, address key, address data, u32 bytes,
+    cfn<i32,address,address> compare, cfn<void,address,address> construct) on cpu
+    requires nonzero(compare) requires nonzero(construct);
+extern "C" void store_capture_row(address owner, address key, address data, u32 bytes,
+    cfn<i32,address,address> compare, cfn<void,address,address,u32> store) on cpu
+    requires nonzero(compare) requires nonzero(store);
+extern "C" address find_capture_row(address owner, address key, u32 bytes,
     cfn<i32,address,address> compare) on cpu requires nonzero(compare);
-extern "C" void release_source_files(address owner, u32 bytes, cfn<void,address> destroy) on cpu
+extern "C" void release_capture_rows(address owner, u32 bytes, cfn<void,address> destroy) on cpu
     requires nonzero(destroy);

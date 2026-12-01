@@ -121,23 +121,38 @@ extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes
     return result==1 ? 2 : result;
 }
 
-extern "C" address capture_source_file(address owner, address path, u32 bytes,
-    cfn<i32,address,address> compare, cfn<void,address,address> read_file) on cpu
-    requires nonzero(compare) requires nonzero(read_file) {
+struct CaptureSlot { address record; u32 occupied; };
+
+CaptureSlot reserve_capture_row(address owner, address key, u32 bytes, cfn<i32,address,address> compare) on cpu
+    requires nonzero(compare) {
     let stride = size_of<OrderedNode>() + u64(bytes);
-    let place = ordered_tree_seek(owner, stride, path, compare);
-    if (place.entry != address()) { return place.entry; }
-    let slot = ordered_tree_insert_slot(owner, stride, place.parent, place.order);
-    read_file(slot, path);
-    return slot;
+    let place = ordered_tree_seek(owner, stride, key, compare);
+    if (place.entry != address()) { return CaptureSlot(place.entry, 1); }
+    let record = ordered_tree_insert_slot(owner, stride, place.parent, place.order);
+    return CaptureSlot(record, 0);
 }
 
-extern "C" address find_source_file(address owner, address path, u32 bytes,
+extern "C" address capture_row(address owner, address key, address data, u32 bytes,
+    cfn<i32,address,address> compare, cfn<void,address,address> construct) on cpu
+    requires nonzero(compare) requires nonzero(construct) {
+    let slot = reserve_capture_row(owner, key, bytes, compare);
+    if (slot.occupied == 0) { construct(slot.record, data); }
+    return slot.record;
+}
+
+extern "C" void store_capture_row(address owner, address key, address data, u32 bytes,
+    cfn<i32,address,address> compare, cfn<void,address,address,u32> store) on cpu
+    requires nonzero(compare) requires nonzero(store) {
+    let slot = reserve_capture_row(owner, key, bytes, compare);
+    store(slot.record, data, slot.occupied);
+}
+
+extern "C" address find_capture_row(address owner, address key, u32 bytes,
     cfn<i32,address,address> compare) on cpu requires nonzero(compare) {
-    return ordered_tree_seek(owner, size_of<OrderedNode>() + u64(bytes), path, compare).entry;
+    return ordered_tree_seek(owner, size_of<OrderedNode>() + u64(bytes), key, compare).entry;
 }
 
-extern "C" void release_source_files(address owner, u32 bytes, cfn<void,address> destroy) on cpu
+extern "C" void release_capture_rows(address owner, u32 bytes, cfn<void,address> destroy) on cpu
     requires nonzero(destroy) {
     let stride = size_of<OrderedNode>() + u64(bytes);
     FactCursor cursor = ordered_tree_cursor(owner, stride);
