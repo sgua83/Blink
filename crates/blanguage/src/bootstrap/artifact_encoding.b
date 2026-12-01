@@ -170,4 +170,4 @@ extern "C" RelocationText encode_relocations(address source,u64 count,cfn<Reloca
         return RelocationText(EncodedBytes(address(),0u64),1);
     }
     return RelocationText(EncodedBytes(output.data,output.length),0);
-}
+}

@@ -27,4 +27,4 @@ struct RelocationText {
 
 // The source and both symbol names are borrowed through this synchronous encoding.
 extern "C" RelocationText encode_relocations(address source,u64 count,cfn<RelocationRow,address,u64> row) on cpu
-    requires nonzero(row);
+    requires nonzero(row);
