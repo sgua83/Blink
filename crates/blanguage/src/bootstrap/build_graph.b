@@ -10,6 +10,21 @@ extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) o
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
 
+extern "C" BuiltEntry build_entry_image(address context,bool replace,EntryBuildHost host) on cpu
+    requires nonzero(host.cached) requires nonzero(host.generate) requires nonzero(host.publish) {
+    if (replace) {
+        let cached = host.cached(context);
+        if (cached == CachedEntry::Failed) { return BuiltEntry::Failed; }
+        if (cached == CachedEntry::Matched) { return BuiltEntry::Reused; }
+        if (cached == CachedEntry::Relinked) {
+            if (!host.publish(context,false)) { return BuiltEntry::Failed; }
+            return BuiltEntry::Reused;
+        }
+    }
+    if (!host.generate(context) || !host.publish(context,true)) { return BuiltEntry::Failed; }
+    return BuiltEntry::Fresh;
+}
+
 const u64 OUT_OF_RANGE = 1u64;
 const u64 DEPENDENCY_CYCLE = 2u64;
 const u64 ENTRY_PROVIDER = 3u64;

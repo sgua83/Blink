@@ -126,61 +126,189 @@ fn compile_in<'object>(
     let source = identity::sources(&path, &root,
         Selection::Entry { entry: entry.into(), target: target_name.into() },
         worker.compiler().max_parameter_bytes(), &world, &module, false)?;
-    match replace_existing.then(|| FileBytes::read_path(&artifact)) {
-        Some(Ok(bytes)) => {
-            let (identity, stored_image) = decode(&bytes)?;
-            if let Some(inputs) = identity::match_source(identity, &source)? {
-                let mut image = unsafe { resource::from_compiler_output(stored_image) }
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let link = entry_link(&mut image);
-                if inputs.matches_entry(&world.declarations, imported, referenced_symbols(link.as_ref())) {
-                    if imported.is_some() && let Some(link) = link
-                        && link_entry(link, dependencies, borrowed, &world.declarations)?
-                    {
-                        let encoded = resource::compiler_output(&image);
-                        publish(&artifact, replace_existing, &encoded, Some(identity))?;
-                    }
-                    return Ok(images(image, artifact, true));
-                }
+    EntryBuild {
+        worker, world: &world, module, entry, target, entry_checks, imported, dependencies, borrowed,
+        artifact, replace_existing, source, prepared: None, error: None,
+    }.build()
+}
+
+#[repr(u32)]
+enum CachedEntry {
+    Missing = 0,
+    Matched = 1,
+    Relinked = 2,
+    Failed = 3,
+}
+
+#[repr(u32)]
+#[allow(dead_code)] // Produced by the Blink build entry.
+enum BuiltEntry {
+    Fresh = 0,
+    Reused = 1,
+    Failed = 2,
+}
+
+#[repr(C)]
+struct EntryBuildHost {
+    cached: unsafe extern "C" fn(*mut c_void) -> CachedEntry,
+    generate: unsafe extern "C" fn(*mut c_void) -> bool,
+    publish: unsafe extern "C" fn(*mut c_void, bool) -> bool,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.build_graph::build_entry_image"]
+    fn build_entry_image(context: *mut c_void, replace: bool, host: EntryBuildHost) -> BuiltEntry;
+}
+
+enum EntryManifest {
+    Cached { bytes: FileBytes, identity: std::ops::Range<usize> },
+    Generated(Vec<u8>),
+}
+
+struct PreparedEntry {
+    image: resource::Module,
+    manifest: Option<EntryManifest>,
+}
+
+struct EntryBuild<'request, I> {
+    worker: &'request crate::compiler::Worker,
+    world: &'request crate::frontend::World,
+    module: String,
+    entry: &'request str,
+    target: Target,
+    entry_checks: Option<&'request crate::frontend::EntryChecks>,
+    imported: Option<&'request crate::module::Imports>,
+    dependencies: Vec<crate::object::Input>,
+    borrowed: I,
+    artifact: PathBuf,
+    replace_existing: bool,
+    source: SourceInputs,
+    prepared: Option<PreparedEntry>,
+    error: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl<'object, I: Iterator<Item = &'object crate::object::Object> + Clone> EntryBuild<'_, I> {
+    fn build(mut self) -> Result<Compilation> {
+        let result = unsafe {
+            build_entry_image(ptr::from_mut(&mut self).cast(), self.replace_existing, EntryBuildHost {
+                cached: Self::cached, generate: Self::generate, publish: Self::publish,
+            })
+        };
+        match result {
+            BuiltEntry::Failed => Err(self.error.unwrap()),
+            BuiltEntry::Fresh | BuiltEntry::Reused => {
+                Ok(images(self.prepared.unwrap().image, self.artifact, matches!(result, BuiltEntry::Reused)))
             }
         }
-        Some(Err(error)) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
     }
-    let compilation =
-        crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), entry_checks)?;
-    let compiled_images = compilation
-        .programs
-        .into_iter()
-        .map(|p| TemplateProgram(p.0))
-        .chain(compilation.templates)
-        .map(|p| {
-            if target == Target::Cpu {
-                crate::native::program::compile_in(worker, p).map(resource::Image::Cpu)
-            } else {
-                crate::spirv::program::compile_in(worker, &p).map(resource::Image::Gpu)
+
+    fn read_cached(&mut self) -> Result<Option<PreparedEntry>> {
+        let bytes = match FileBytes::read_path(&self.artifact) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let (identity, stored_image) = decode(&bytes)?;
+        let Some(inputs) = identity::match_source(identity, &self.source)? else { return Ok(None); };
+        let mut image = unsafe { resource::from_compiler_output(stored_image) }
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let link = entry_link(&mut image);
+        if !inputs.matches_entry(&self.world.declarations, self.imported, referenced_symbols(link.as_ref())) {
+            return Ok(None);
+        }
+        let manifest = if self.imported.is_some() && let Some(link) = link
+            && link_entry(link, std::mem::take(&mut self.dependencies), self.borrowed.clone(), &self.world.declarations)?
+        {
+            let start = identity.as_ptr().addr() - bytes.as_ptr().addr();
+            let identity = start..start + identity.len();
+            Some(EntryManifest::Cached { bytes, identity })
+        } else {
+            None
+        };
+        Ok(Some(PreparedEntry { image, manifest }))
+    }
+
+    fn compile(&mut self) -> Result<PreparedEntry> {
+        let module = std::mem::take(&mut self.module);
+        let compilation = crate::compile_world(self.world, module, true,
+            Some((crate::EntryKind::Domain, self.entry)), self.entry_checks)?;
+        let compiled_images = compilation.programs.into_iter()
+            .map(|program| TemplateProgram(program.0))
+            .chain(compilation.templates)
+            .map(|program| {
+                if self.target == Target::Cpu {
+                    crate::native::program::compile_in(self.worker, program).map(resource::Image::Cpu)
+                } else {
+                    crate::spirv::program::compile_in(self.worker, &program).map(resource::Image::Gpu)
+                }
+                .map_err(std::io::Error::other)
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut image = resource::Module { types: Vec::new(), images: compiled_images };
+        let direct = self.world.build_declarations.as_ref().unwrap().borrow();
+        let declarations = used_declarations(self.world, &direct);
+        let link = entry_link(&mut image);
+        let imports_identity = identity::references(&self.world.declarations, self.imported,
+            referenced_symbols(link.as_ref()), declarations.iter());
+        if self.imported.is_some() && let Some(link) = link {
+            link_entry(link, std::mem::take(&mut self.dependencies), self.borrowed.clone(), &self.world.declarations)?;
+        }
+        let identity = identity::encode(&self.source, &imports_identity, None, &declarations);
+        Ok(PreparedEntry { image, manifest: Some(EntryManifest::Generated(identity)) })
+    }
+
+    unsafe extern "C" fn cached(context: *mut c_void) -> CachedEntry {
+        let build = unsafe { &mut *context.cast::<Self>() };
+        match build.read_cached() {
+            Ok(None) => CachedEntry::Missing,
+            Ok(Some(prepared)) => {
+                let status = if prepared.manifest.is_some() { CachedEntry::Relinked } else { CachedEntry::Matched };
+                build.prepared = Some(prepared);
+                status
             }
-            .map_err(std::io::Error::other)
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut image = resource::Module {
-        types: Vec::new(),
-        images: compiled_images,
-    };
-    let direct = world.build_declarations.as_ref().unwrap().borrow();
-    let declarations = used_declarations(&world, &direct);
-    let link = entry_link(&mut image);
-    let imports_identity = identity::references(
-        &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter(),
-    );
-    if imported.is_some() && let Some(link) = link {
-        link_entry(link, dependencies, borrowed, &world.declarations)?;
+            Err(error) => {
+                build.error = Some(error);
+                CachedEntry::Failed
+            }
+        }
     }
-    let identity = identity::encode(&source, &imports_identity, None, &declarations);
-    let encoded = resource::compiler_output(&image);
-    crate::file_bytes::create_dir_all(artifact.parent().unwrap())?;
-    publish(&artifact, replace_existing, &encoded, Some(&identity))?;
-    Ok(images(image, artifact, false))
+
+    unsafe extern "C" fn generate(context: *mut c_void) -> bool {
+        let build = unsafe { &mut *context.cast::<Self>() };
+        match build.compile() {
+            Ok(prepared) => {
+                build.prepared = Some(prepared);
+                true
+            }
+            Err(error) => {
+                build.error = Some(error);
+                false
+            }
+        }
+    }
+
+    unsafe extern "C" fn publish(context: *mut c_void, fresh: bool) -> bool {
+        let build = unsafe { &mut *context.cast::<Self>() };
+        if let Err(error) = build.write(fresh) {
+            build.error = Some(error);
+            return false;
+        }
+        true
+    }
+
+    fn write(&mut self, fresh: bool) -> Result<()> {
+        let prepared = self.prepared.as_mut().unwrap();
+        let manifest = prepared.manifest.take().unwrap();
+        let identity = match &manifest {
+            EntryManifest::Cached { bytes, identity } => &bytes[identity.clone()],
+            EntryManifest::Generated(identity) => identity,
+        };
+        let encoded = resource::compiler_output(&prepared.image);
+        if fresh {
+            crate::file_bytes::create_dir_all(self.artifact.parent().unwrap())?;
+        }
+        publish(&self.artifact, self.replace_existing, &encoded, Some(identity))
+    }
 }
 #[repr(C)]
 #[derive(Default)]
