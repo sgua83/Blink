@@ -1,5 +1,5 @@
 module bootstrap.cli;
-import bootstrap.spirv_export;
+import bootstrap.artifact_encoding;
 import bootstrap.export_output;
 import bootstrap.program_description;
 
@@ -177,7 +177,7 @@ bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
         array<u8,36> reason = "cannot allocate SPIR-V export buffer";
         host.spirv_error(host.context,encoded.word_offset,ExportSpan(address_of(reason[0]),36u64));
     }
-    release_spirv(encoded.bytes.data);
+    release_artifact_bytes(encoded.bytes.data);
     return written;
 }
 
@@ -247,7 +247,7 @@ extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image
 }
 
 bool export_native(ExportHost host, ExportSpan stem, address code, bool relocations) on cpu
-    requires nonzero(host.render) requires nonzero(host.io_error) {
+    requires nonzero(host.render) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
     ExportSpan data = ExportSpan(code, 0u64);
     ExportSpan name = stem;
     export_ascii(name, ".x64");
@@ -257,18 +257,26 @@ bool export_native(ExportHost host, ExportSpan stem, address code, bool relocati
     if (!relocations) { return true; }
     name.length = stem.length;
     export_ascii(name, ".reloc");
-    return write_export_file(host, name, ExportContent::Relocations, data);
+    ExportSpan rows = host.relocations(code);
+    RelocationText encoded = encode_relocations(rows.data,rows.length,host.relocation);
+    if (encoded.failed != 0) {
+        host.io_error(host.context,2,8);
+        return false;
+    }
+    bool written = write_export_bytes(host,name,ExportSpan(encoded.bytes.data,encoded.bytes.length));
+    release_artifact_bytes(encoded.bytes.data);
+    return written;
 }
 
 bool export_named_native<const N:u32 in {4,5,7,8,10}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix,
-    address code, bool relocations) on cpu requires nonzero(host.render) requires nonzero(host.io_error) {
+    address code, bool relocations) on cpu requires nonzero(host.render) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
     return export_native(host, name, code, relocations);
 }
 
 bool export_cpu_sort(ExportHost host, ExportSpan name, ExportCpuStage stage) on cpu
-    requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) {
+    requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
     if (!export_native(host, name, host.cpu_initializer(stage.initialize, 0u64), true)) { return false; }
     u64 remaining = stage.initialize.length - 1u64;
     u64 key = 0u64;
@@ -283,7 +291,7 @@ bool export_cpu_sort(ExportHost host, ExportSpan name, ExportCpuStage stage) on 
 }
 
 bool export_cpu_element(ExportHost host, ExportSpan name, ExportCpuStage stage) on cpu
-    requires nonzero(host.render) requires nonzero(host.io_error) {
+    requires nonzero(host.render) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
     if (!export_native(host, name, stage.main, true)) { return false; }
     if (stage.continuation == ExportContinuation::ReductionTail) {
         return export_named_native(host, name, ".tail", stage.first, true);
@@ -306,7 +314,7 @@ bool export_cpu_element(ExportHost host, ExportSpan name, ExportCpuStage stage) 
 }
 
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
     u64 index = 0u64;
     while (index < count) {
         ExportCpuStage stage = host.cpu_stage(image, index);

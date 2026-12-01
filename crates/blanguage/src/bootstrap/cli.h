@@ -1,6 +1,7 @@
 module bootstrap.cli;
 import codec.number_text;
 import bootstrap.export_output;
+import bootstrap.artifact_encoding;
 
 // Argument bytes and the input index array are borrowed for the duration of the call.
 struct CliArgument {
@@ -92,7 +93,7 @@ struct CompileCommandLine {
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
 enum ExportContent:u32 {
-    Native=0; NativeJson=1; Relocations=2; Layout=3; LayoutJson=4;
+    Native=0; NativeJson=1; Layout=2; LayoutJson=3;
 };
 
 struct ExportGpuStage {
@@ -140,6 +141,8 @@ struct ExportHost {
     cfn<ExportSpan,ExportSpan,u64> gpu_sort_shader;
     cfn<ExportCpuStage,address,u64> cpu_stage;
     cfn<address,ExportSpan,u64> cpu_initializer;
+    cfn<ExportSpan,address> relocations;
+    cfn<RelocationRow,address,u64> relocation;
     cfn<void,address,u64,ExportSpan> spirv_error;
     cfn<ExportPayload,address,ExportContent,ExportSpan> render;
     cfn<void,address,u32,u32> io_error;
@@ -154,7 +157,8 @@ extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image
     requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error);
 
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error);
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error)
+    requires nonzero(host.relocations) requires nonzero(host.relocation);
 
 struct CompileDispatchHost {
     address context;

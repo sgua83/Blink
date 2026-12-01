@@ -3,7 +3,7 @@ use blanguage::{
     Compiler,
     ast::Target,
     ir::{Operation, Program, interface_layout_json},
-    native::{self, ContinuationCode, NativeCode, StageCode},
+    native::{self, ContinuationCode, NativeCode, NativeSymbol, Relocation, StageCode},
     spirv::{self, ShaderCode, TerminalScan},
 };
 use std::{ffi::c_void, io, ptr, slice};
@@ -93,7 +93,6 @@ struct CpuStage {
 enum FileContent {
     Native,
     NativeJson,
-    Relocations,
     Layout,
     LayoutJson,
 }
@@ -131,6 +130,8 @@ struct ExportHost {
     gpu_sort_shader: unsafe extern "C" fn(Span, usize) -> Span,
     cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
     cpu_initializer: unsafe extern "C" fn(Span, usize) -> *const NativeCode,
+    relocations: unsafe extern "C" fn(*const NativeCode) -> Span,
+    relocation: unsafe extern "C" fn(*const Relocation, usize) -> RelocationRow,
     spirv_error: unsafe extern "C" fn(*mut c_void, u64, Span),
     render: unsafe extern "C" fn(*mut c_void, FileContent, Span) -> ExportPayload,
     io_error: unsafe extern "C" fn(*mut c_void, u32, u32),
@@ -205,6 +206,8 @@ fn host(context: *mut c_void, directory: OutputDirectory) -> ExportHost {
         gpu_sort_shader,
         cpu_stage,
         cpu_initializer,
+        relocations,
+        relocation,
         spirv_error,
         render,
         io_error,
@@ -356,6 +359,42 @@ unsafe extern "C" fn cpu_initializer(codes: Span, index: usize) -> *const Native
     &codes[index]
 }
 
+#[repr(u32)]
+enum RelocationKind {
+    Print,
+    External,
+    Function,
+}
+
+#[repr(C)]
+struct RelocationRow {
+    first: Span,
+    second: Span,
+    offset: usize,
+    kind: RelocationKind,
+    scalar: u32,
+}
+
+unsafe extern "C" fn relocations(code: *const NativeCode) -> Span {
+    Span::new(&unsafe { &*code }.relocations)
+}
+
+unsafe extern "C" fn relocation(rows: *const Relocation, index: usize) -> RelocationRow {
+    let row = unsafe { &*rows.add(index) };
+    let (kind, scalar, first, second) = match &row.target {
+        NativeSymbol::Print(scalar) => (RelocationKind::Print, *scalar as u32, "", ""),
+        NativeSymbol::External(name) => (RelocationKind::External, 0, name.library.as_str(), name.symbol.as_str()),
+        NativeSymbol::Function(name) => (RelocationKind::Function, 0, name.as_str(), ""),
+    };
+    RelocationRow {
+        first: Span::new(first.as_bytes()),
+        second: Span::new(second.as_bytes()),
+        offset: row.offset,
+        kind,
+        scalar,
+    }
+}
+
 unsafe extern "C" fn spirv_error(context: *mut c_void, word_offset: u64, reason: Span) {
     let export = unsafe { &mut *context.cast::<Export>() };
     let reason = unsafe { std::str::from_utf8_unchecked(reason.as_slice()) };
@@ -397,12 +436,6 @@ unsafe extern "C" fn render(context: *mut c_void, content: FileContent, data: Sp
                 return ExportPayload { bytes: Span::absent(), ready: 0 };
             }
         },
-        FileContent::Relocations => {
-            let text = unsafe { &*code }.relocations.iter()
-                .map(|r| format!("{} {:?}\n", r.offset, r.target))
-                .collect::<String>();
-            export.generated(text)
-        }
         FileContent::Layout => Span::new(export.layout.as_bytes()),
         FileContent::LayoutJson => export.generated(interface_layout_json(export.program)),
     };
