@@ -411,13 +411,23 @@ InternalUpper inspect_cast_upper(address key, u8 scalar) on cpu {
     return InternalUpper(address(),0,0);
 }
 
-IndexDomainKey floating_cast_key(address origin, u8 scalar, u64 lower, u64 upper,
-    u64 scale, u64 offset, bool upper_form) on cpu {
+IndexDomainKey floating_bound_key(address origin, u8 scalar, u64 lower, u64 upper,
+    u64 scale, u64 offset, u64 reciprocal, bool upper_form) on cpu {
     u64 flags = u64(scalar) | (u64(upper_form) << 8u64);
     IndexDomainKey key = IndexDomainKey(array<u64,13>(u64(u32(DomainKind::Floating)),
-        0u64, 0u64, 0u64, 0u64, lower, upper, scale, offset, 0u64, flags, 0u64, 0u64));
+        0u64, 0u64, 0u64, 0u64, lower, upper, scale, offset, reciprocal, flags, 0u64, 0u64));
     RtlMoveMemory(address_of(key.words[1]), origin, size_of<IdentityKey>());
     return key;
+}
+
+FloatingBoundView inspect_floating_bound(address key) on cpu {
+    if (unsafe_position<DomainKind>(key) != DomainKind::Floating) {
+        return FloatingBoundView(address(),address(),0u64,0u64,0u64,0u64,0u64,0);
+    }
+    return FloatingBoundView(field(key,8u64), field(key,80u64),
+        unsafe_position<u64>(field(key,40u64)), unsafe_position<u64>(field(key,48u64)),
+        unsafe_position<u64>(field(key,56u64)), unsafe_position<u64>(field(key,64u64)),
+        unsafe_position<u64>(field(key,72u64)), u32(unsafe_position<u8>(field(key,81u64))));
 }
 
 array<address,3> expression_identities(address expression) on cpu {

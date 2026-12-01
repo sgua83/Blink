@@ -68,27 +68,13 @@ struct FloatBoundProjection { BitRange source; FloatRange range; };
 extern "C" FloatBoundProjection float_bound_at_call(RangeInput input, u64 maximum, BitRange source,
     f64 scale, f64 offset, f64 reciprocal, bool include_numeric) on cpu requires nonzero(input.get);
 
-enum FloatArithmeticForm : u32 { End = 0; Cast = 1; Upper = 2; };
-struct FloatArithmeticBound {
-    address origin;
-    address scalar;
-    BitRange range;
-    f64 scale;
-    f64 offset;
-    f64 reciprocal;
-    FloatArithmeticForm form;
-};
 struct FloatArithmeticHost {
-    cfn<void,address,u32> rewind;
-    cfn<FloatArithmeticBound,address,u32> next;
-    cfn<u32,address,address> same_scalar;
+    address output;
+    address context;
     cfn<bool,address,address,address,address> below;
-    cfn<void,address,FloatArithmeticBound> emit;
 };
-extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 width, BitRange left, BitRange right,
-    bool with_domains, address context, FloatArithmeticHost host) on cpu
-    requires nonzero(host.rewind) requires nonzero(host.next) requires nonzero(host.same_scalar)
-    requires nonzero(host.below) requires nonzero(host.emit);
+extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, BitRange left, BitRange right,
+    address left_domains, address right_domains, FloatArithmeticHost host) on cpu requires nonzero(host.below);
 
 enum IntegerBitwise : u32 { And = 0; Or = 1; Xor = 2; };
 // Inputs are the original integer Scalar width/bias and ordered intervals.

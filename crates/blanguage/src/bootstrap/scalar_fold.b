@@ -618,10 +618,10 @@ InternalUpper next_cast_upper(address domains, address cursor, u8 scalar) on cpu
     return InternalUpper(address(),0,0);
 }
 
-void insert_cast_source(address tree, address origin, u8 scalar, BitRange range,
-    f64 scale, f64 offset, bool upper) on cpu {
-    IndexDomainKey key = floating_cast_key(origin, scalar, range.lower, range.upper,
-        bitcast_u64(scale), bitcast_u64(offset), upper);
+void insert_floating_bound(address tree, address origin, u8 scalar, BitRange range,
+    f64 scale, f64 offset, f64 reciprocal, bool upper) on cpu {
+    IndexDomainKey key = floating_bound_key(origin, scalar, range.lower, range.upper,
+        bitcast_u64(scale), bitcast_u64(offset), bitcast_u64(reciprocal), upper);
     domain_tree_insert(tree, unsafe_address(address_bits(address_of(key))));
 }
 
@@ -633,7 +633,7 @@ FloatRange float_cast_range(ScalarEncoding source, ScalarEncoding target, u8 sou
         if (range.lower > range.upper) { return fp_empty(); }
         if (source.kind == ScalarKind::Unsigned && target.width == 32) {
             address output = output_domains(context);
-            insert_cast_source(output, origin, source_code, range, 0.0f64, 0.0f64, false);
+            insert_floating_bound(output, origin, source_code, range, 0.0f64, 0.0f64, 0.0f64, false);
             if (domains != address()) {
                 FactCursor cursor = domain_tree_cursor(domains);
                 InternalUpper relation = next_cast_upper(domains, address_of(cursor), source_code);
@@ -643,7 +643,7 @@ FloatRange float_cast_range(ScalarEncoding source, ScalarEncoding target, u8 sou
                     while (relation.present != 0) {
                         BitRange valid = BitRange(u64(relation.distance), maximum);
                         f64 offset = float_multiply_up(-f64(relation.distance), factor);
-                        insert_cast_source(output, relation.identity, source_code, valid, factor, offset, true);
+                        insert_floating_bound(output, relation.identity, source_code, valid, factor, offset, 0.0f64, true);
                         relation = next_cast_upper(domains, address_of(cursor), source_code);
                     }
                 }
@@ -787,6 +787,36 @@ extern "C" FloatBoundProjection float_bound_at_call(RangeInput input, u64 maximu
 
 f64 float_conversion_error(u64 upper) on cpu {return upper<=16777216u64 ? 0.0f64 : fp_power(-23);}
 
+enum FloatArithmeticForm : u32 { End = 0; Cast = 1; Upper = 2; };
+struct FloatArithmeticBound {
+    address origin;
+    address scalar;
+    BitRange range;
+    f64 scale;
+    f64 offset;
+    f64 reciprocal;
+    FloatArithmeticForm form;
+};
+
+FactCursor float_domain_cursor(address domains) on cpu {
+    return domains == address() ? FactCursor(0u64,0u64) : domain_tree_cursor(domains);
+}
+
+FloatArithmeticBound next_float_bound(address domains, address cursor) on cpu {
+    address key = domain_tree_next(domains, cursor, 0);
+    while (key != address()) {
+        FloatingBoundView bound = inspect_floating_bound(key);
+        if (bound.origin != address()) {
+            return FloatArithmeticBound(bound.origin, bound.scalar, BitRange(bound.lower, bound.upper),
+                bitcast_f64(bound.scale), bitcast_f64(bound.offset), bitcast_f64(bound.reciprocal),
+                bound.upper_form == 0 ? FloatArithmeticForm::Cast : FloatArithmeticForm::Upper);
+        }
+        key = domain_tree_next(domains, cursor, 0);
+    }
+    return FloatArithmeticBound(address(), address(), BitRange(0u64,0u64),
+        0.0f64, 0.0f64, 0.0f64, FloatArithmeticForm::End);
+}
+
 // Form and bounds here describe the original domain's integer source.
 FloatArithmeticBound rounded_float_bound(FloatArithmeticBound bound, f64 factor, f64 extra) on cpu {
     return FloatArithmeticBound(bound.origin, bound.scalar, bound.range,
@@ -794,13 +824,13 @@ FloatArithmeticBound rounded_float_bound(FloatArithmeticBound bound, f64 factor,
         float_multiply_up(bound.reciprocal, factor), FloatArithmeticForm::Upper);
 }
 
-void emit_finite_float_bound(address context, FloatArithmeticHost host, FloatArithmeticBound bound,
-    inout FloatRange result) on cpu requires nonzero(host.emit) {
+void emit_finite_float_bound(address output, FloatArithmeticBound bound, inout FloatRange result) on cpu {
     // The same finite endpoint establishes the fact and narrows the result.
     f64 limit = fp_maximum(32);
     f64 maximum = float_upper_maximum(bound.range, bound.scale, bound.offset, bound.reciprocal);
     if (!fp_finite(maximum) || maximum > limit) { return; }
-    host.emit(context, bound);
+    insert_floating_bound(output, bound.origin, unsafe_position<u8>(bound.scalar), bound.range,
+        bound.scale, bound.offset, bound.reciprocal, true);
     FloatRange range = float_interval(32, -limit, maximum);
     if (range.state == 0) { return; }
     if (result.state == 0) {
@@ -812,9 +842,10 @@ void emit_finite_float_bound(address context, FloatArithmeticHost host, FloatAri
     }
 }
 
-void float_shifted_domains(address context, FloatArithmeticHost host, u32 side, BinaryOperation op,
-    FloatInterval other, inout FloatRange result) on cpu requires nonzero(host.next) requires nonzero(host.emit) {
-    FloatArithmeticBound bound = host.next(context, side);
+void float_shifted_domains(address domains, address output, BinaryOperation op,
+    FloatInterval other, inout FloatRange result) on cpu {
+    FactCursor cursor = float_domain_cursor(domains);
+    FloatArithmeticBound bound = next_float_bound(domains, address_of(cursor));
     while (bound.form != FloatArithmeticForm::End) {
         if (op == BinaryOperation::Add) {
             if (bound.form == FloatArithmeticForm::Cast) {
@@ -823,64 +854,62 @@ void float_shifted_domains(address context, FloatArithmeticHost host, u32 side, 
             }
             bound = FloatArithmeticBound(bound.origin, bound.scalar, bound.range, bound.scale,
                 float_add_up(bound.offset, other.upper), bound.reciprocal, FloatArithmeticForm::Upper);
-            emit_finite_float_bound(context, host, rounded_float_bound(bound, 1.0f64 + fp_power(-23), fp_power(-149)), result);
+            emit_finite_float_bound(output, rounded_float_bound(bound, 1.0f64 + fp_power(-23), fp_power(-149)), result);
         } else if (bound.form == FloatArithmeticForm::Upper) {
             bound = rounded_float_bound(bound, other.upper, 0.0f64);
-            emit_finite_float_bound(context, host, rounded_float_bound(bound, 1.0f64 + fp_power(-23), fp_power(-149)), result);
+            emit_finite_float_bound(output, rounded_float_bound(bound, 1.0f64 + fp_power(-23), fp_power(-149)), result);
         }
-        bound = host.next(context, side);
+        bound = next_float_bound(domains, address_of(cursor));
     }
 }
 
-void float_divided_domains(address context, FloatArithmeticHost host, f64 maximum, inout FloatRange result) on cpu
-    requires nonzero(host.rewind) requires nonzero(host.next) requires nonzero(host.same_scalar)
-    requires nonzero(host.emit) {
+void float_divided_domains(address numerator_domains, address divisor_domains, address output,
+    f64 maximum, inout FloatRange result) on cpu {
     f64 minimum_positive = 3.0f64 * fp_power(-149);
-    FloatArithmeticBound divisor = host.next(context, 1);
+    FactCursor divisor_cursor = float_domain_cursor(divisor_domains);
+    FloatArithmeticBound divisor = next_float_bound(divisor_domains, address_of(divisor_cursor));
     while (divisor.form != FloatArithmeticForm::End) {
         if (divisor.form == FloatArithmeticForm::Cast && divisor.range.lower != 0u64) {
             f64 factor = float_divide_up(1.0f64 + 3.0f64 * fp_power(-23), 1.0f64 - float_conversion_error(divisor.range.upper));
-            emit_finite_float_bound(context, host, FloatArithmeticBound(divisor.origin, divisor.scalar, divisor.range,
+            emit_finite_float_bound(output, FloatArithmeticBound(divisor.origin, divisor.scalar, divisor.range,
                 0.0f64, minimum_positive, float_multiply_up(maximum, factor), FloatArithmeticForm::Upper), result);
-            host.rewind(context, 0);
-            FloatArithmeticBound numerator = host.next(context, 0);
+            FactCursor numerator_cursor = float_domain_cursor(numerator_domains);
+            FloatArithmeticBound numerator = next_float_bound(numerator_domains, address_of(numerator_cursor));
             while (numerator.form != FloatArithmeticForm::End) {
                 if (numerator.form == FloatArithmeticForm::Upper && numerator.reciprocal == 0.0f64
-                    && host.same_scalar(numerator.scalar, divisor.scalar) != 0
+                    && unsafe_position<u8>(numerator.scalar) == unsafe_position<u8>(divisor.scalar)
                     && order_identity(numerator.origin, divisor.origin) == 0) {
                     BitRange range = BitRange(max(numerator.range.lower, divisor.range.lower), min(numerator.range.upper, divisor.range.upper));
                     if (range.lower <= range.upper) {
-                        emit_finite_float_bound(context, host, FloatArithmeticBound(numerator.origin, numerator.scalar, range, 0.0f64,
+                        emit_finite_float_bound(output, FloatArithmeticBound(numerator.origin, numerator.scalar, range, 0.0f64,
                             float_add_up(float_multiply_up(numerator.scale, factor), minimum_positive),
                             float_multiply_up(numerator.offset, factor), FloatArithmeticForm::Upper), result);
                     }
                 }
-                numerator = host.next(context, 0);
+                numerator = next_float_bound(numerator_domains, address_of(numerator_cursor));
             }
         }
-        divisor = host.next(context, 1);
+        divisor = next_float_bound(divisor_domains, address_of(divisor_cursor));
     }
 }
 
-void float_multiplied_domains(address context, FloatArithmeticHost host, u32 side, inout FloatRange result) on cpu
-    requires nonzero(host.rewind) requires nonzero(host.next) requires nonzero(host.same_scalar)
-    requires nonzero(host.below) requires nonzero(host.emit) {
-    u32 opposite = side ^ 1;
-    host.rewind(context, side);
-    FloatArithmeticBound left = host.next(context, side);
+void float_multiplied_domains(address left_domains, address right_domains, FloatArithmeticHost host,
+    inout FloatRange result) on cpu requires nonzero(host.below) {
+    FactCursor left_cursor = float_domain_cursor(left_domains);
+    FloatArithmeticBound left = next_float_bound(left_domains, address_of(left_cursor));
     while (left.form != FloatArithmeticForm::End) {
         if (left.form == FloatArithmeticForm::Upper && left.reciprocal == 0.0f64) {
-            host.rewind(context, opposite);
-            FloatArithmeticBound right = host.next(context, opposite);
+            FactCursor right_cursor = float_domain_cursor(right_domains);
+            FloatArithmeticBound right = next_float_bound(right_domains, address_of(right_cursor));
             while (right.form != FloatArithmeticForm::End) {
                 if (right.form == FloatArithmeticForm::Upper && right.scale == 0.0f64 && right.offset >= 0.0f64
-                    && host.same_scalar(left.scalar, right.scalar) != 0) {
+                    && unsafe_position<u8>(left.scalar) == unsafe_position<u8>(right.scalar)) {
                     f64 offset = left.offset;
                     BitRange range = BitRange(max(left.range.lower, right.range.lower), min(left.range.upper, right.range.upper));
                     if (order_identity(left.origin, right.origin) != 0) {
                         range = BitRange(1u64, 0u64);
                         if (left.scale >= 0.0f64 && right.reciprocal != 0.0f64
-                            && host.below(context, left.origin, right.origin, left.scalar)) {
+                            && host.below(host.context, left.origin, right.origin, left.scalar)) {
                             offset = float_add_up(offset, -left.scale);
                             range = right.range;
                         }
@@ -890,36 +919,37 @@ void float_multiplied_domains(address context, FloatArithmeticHost host, u32 sid
                             float_multiply_up(left.scale, right.offset),
                             float_add_up(float_multiply_up(left.scale, right.reciprocal), float_multiply_up(offset, right.offset)),
                             float_multiply_up(offset, right.reciprocal), FloatArithmeticForm::Upper);
-                        emit_finite_float_bound(context, host, rounded_float_bound(product, 1.0f64 + fp_power(-23), fp_power(-149)), result);
+                        emit_finite_float_bound(host.output, rounded_float_bound(product, 1.0f64 + fp_power(-23), fp_power(-149)), result);
                     }
                 }
-                right = host.next(context, opposite);
+                right = next_float_bound(right_domains, address_of(right_cursor));
             }
         }
-        left = host.next(context, side);
+        left = next_float_bound(left_domains, address_of(left_cursor));
     }
 }
 
-extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 width, BitRange left, BitRange right,
-    bool with_domains, address context, FloatArithmeticHost host) on cpu
-    requires nonzero(host.rewind) requires nonzero(host.next) requires nonzero(host.same_scalar)
-    requires nonzero(host.below) requires nonzero(host.emit) {
+extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, BitRange left, BitRange right,
+    address left_domains, address right_domains, FloatArithmeticHost host) on cpu requires nonzero(host.below) {
+    u32 width = scalar_storage_bits(scalar_code);
     FloatInterval a = float_finite(width, left);
     FloatInterval b = float_finite(width, right);
     FloatRange result = float_interval_arithmetic(op, width, a, b);
-    if (!with_domains || a.present == 0 || b.present == 0 || a.lower < 0.0f64 || b.lower < 0.0f64) {
+    if (scalar_code != u32(BuiltinScalar::F32) || a.present == 0 || b.present == 0
+        || a.lower < 0.0f64 || b.lower < 0.0f64
+        || (left_domains == address() && right_domains == address())) {
         return result;
     }
     if (op == BinaryOperation::Add) {
-        float_shifted_domains(context, host, 0, op, b, result);
-        float_shifted_domains(context, host, 1, op, a, result);
+        float_shifted_domains(left_domains, host.output, op, b, result);
+        float_shifted_domains(right_domains, host.output, op, a, result);
     } else if (op == BinaryOperation::Multiply) {
-        if (b.lower == b.upper) { float_shifted_domains(context, host, 0, op, b, result); }
-        if (a.lower == a.upper) { float_shifted_domains(context, host, 1, op, a, result); }
-        float_multiplied_domains(context, host, 0, result);
-        float_multiplied_domains(context, host, 1, result);
+        if (b.lower == b.upper) { float_shifted_domains(left_domains, host.output, op, b, result); }
+        if (a.lower == a.upper) { float_shifted_domains(right_domains, host.output, op, a, result); }
+        float_multiplied_domains(left_domains, right_domains, host, result);
+        float_multiplied_domains(right_domains, left_domains, host, result);
     } else if (op == BinaryOperation::Divide && b.lower > 0.0f64) {
-        float_divided_domains(context, host, a.upper, result);
+        float_divided_domains(left_domains, right_domains, host.output, a.upper, result);
     }
     return result;
 }

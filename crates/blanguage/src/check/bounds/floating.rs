@@ -110,85 +110,30 @@ impl FloatingBound {
         Some((mapped, include_numeric.then(|| scalar::decoded(range))))
     }
 }
-type ArithmeticSlot = *mut std::ffi::c_void;
 type ArithmeticBorrow = *const std::ffi::c_void;
-
-#[derive(Default)]
-#[repr(C)]
-struct ArithmeticBound {
-    origin: ArithmeticBorrow,
-    scalar: ArithmeticBorrow,
-    range: BitRange,
-    scale: f64,
-    offset: f64,
-    reciprocal: f64,
-    form: u32,
-}
 
 #[repr(C)]
 struct ArithmeticHost {
-    rewind: unsafe extern "C" fn(ArithmeticSlot, u32),
-    next: unsafe extern "C" fn(ArithmeticSlot, u32) -> ArithmeticBound,
-    same_scalar: unsafe extern "C" fn(ArithmeticBorrow, ArithmeticBorrow) -> u32,
-    below: unsafe extern "C" fn(ArithmeticSlot, ArithmeticBorrow, ArithmeticBorrow, ArithmeticBorrow) -> u32,
-    emit: unsafe extern "C" fn(ArithmeticSlot, ArithmeticBound),
-}
-
-struct ArithmeticDomains<'a, 'program> {
-    builder: &'a Builder<'program>,
-    inputs: [&'a Domains; 2],
-    iterators: [domain_store::Iter<'a>; 2],
-    result: Domains,
+    output: *mut Domains,
+    context: ArithmeticBorrow,
+    below: unsafe extern "C" fn(ArithmeticBorrow, ArithmeticBorrow, ArithmeticBorrow, ArithmeticBorrow) -> u32,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::float_arithmetic_proof"]
     fn produce_arithmetic(
-        op: u32, width: u32, left: BitRange, right: BitRange,
-        with_domains: u32, context: ArithmeticSlot, host: ArithmeticHost,
+        op: u32, scalar_code: u32, left: BitRange, right: BitRange,
+        left_domains: *const Domains, right_domains: *const Domains, host: ArithmeticHost,
     ) -> scalar::NumericalRange;
 }
 
-unsafe extern "C" fn rewind_arithmetic_operand(context: ArithmeticSlot, side: u32) {
-    let state = unsafe { &mut *context.cast::<ArithmeticDomains<'_, '_>>() };
-    state.iterators[side as usize] = state.inputs[side as usize].iter();
-}
-
-unsafe extern "C" fn next_arithmetic_bound(context: ArithmeticSlot, side: u32) -> ArithmeticBound {
-    let state = unsafe { &mut *context.cast::<ArithmeticDomains<'_, '_>>() };
-    state.iterators[side as usize].find_map(|domain| {
-        let IndexDomain::Floating(bound) = domain else { return None; };
-        let [scale, offset, reciprocal] = bound.coefficients();
-        Some(ArithmeticBound {
-            origin: std::ptr::from_ref(&bound.source).cast(),
-            scalar: std::ptr::from_ref(&bound.scalar).cast(),
-            range: BitRange { lower: bound.lower, upper: bound.upper },
-            scale, offset, reciprocal,
-            form: u32::from(bound.form == FloatingForm::Upper) + 1,
-        })
-    }).unwrap_or_default()
-}
-
 unsafe extern "C" fn arithmetic_origin_below(
-    context: ArithmeticSlot, left: ArithmeticBorrow, right: ArithmeticBorrow, scalar: ArithmeticBorrow,
+    context: ArithmeticBorrow, left: ArithmeticBorrow, right: ArithmeticBorrow, scalar: ArithmeticBorrow,
 ) -> u32 {
-    let state = unsafe { &*context.cast::<ArithmeticDomains<'_, '_>>() };
+    let builder = unsafe { &*context.cast::<Builder<'_>>() };
     u32::from(unsafe {
-        state.builder.integer_below(*left.cast::<ValueIdentity>(), *right.cast::<ValueIdentity>(), *scalar.cast::<Scalar>())
+        builder.integer_below(*left.cast::<ValueIdentity>(), *right.cast::<ValueIdentity>(), *scalar.cast::<Scalar>())
     })
-}
-
-unsafe extern "C" fn emit_arithmetic_bound(context: ArithmeticSlot, value: ArithmeticBound) {
-    let state = unsafe { &mut *context.cast::<ArithmeticDomains<'_, '_>>() };
-    let bound = FloatingBound {
-        source: unsafe { *value.origin.cast::<ValueIdentity>() },
-        scalar: unsafe { *value.scalar.cast::<Scalar>() },
-        lower: value.range.lower,
-        upper: value.range.upper,
-        terms: [value.scale, value.offset, value.reciprocal].map(f64::to_bits),
-        form: FloatingForm::Upper,
-    };
-    state.result.insert(IndexDomain::Floating(bound));
 }
 
 pub(super) fn arithmetic(
@@ -202,30 +147,27 @@ pub(super) fn arithmetic(
         return proof;
     };
     let operation = operation as u32;
-    let width = scalar.bit_width();
     let mut proof = Proof {
         ranges: Vec::with_capacity(count),
         domains: Vec::with_capacity(if tracks_domains { count } else { 0 }),
         ..Proof::default()
     };
-    let empty = Domains::new();
     for component in 0..count {
         let (ai, bi) = (component % a.regs.len(), component % b.regs.len());
-        let inputs = [a.proof.domains.get(ai).unwrap_or(&empty), b.proof.domains.get(bi).unwrap_or(&empty)];
-        let with_domains = tracks_domains && inputs.iter().any(|domains| !domains.is_empty());
-        let mut state = ArithmeticDomains { builder, inputs, iterators: inputs.map(Domains::iter), result: Domains::new() };
+        let left_domains = a.proof.domains.get(ai).map_or(std::ptr::null(), std::ptr::from_ref);
+        let right_domains = b.proof.domains.get(bi).map_or(std::ptr::null(), std::ptr::from_ref);
+        let mut result = Domains::new();
         let range = unsafe {
             produce_arithmetic(
-                operation, width, ranges(a, ai).hull().into(), ranges(b, bi).hull().into(),
-                u32::from(with_domains), std::ptr::from_mut(&mut state).cast(),
+                operation, scalar as u32, ranges(a, ai).hull().into(), ranges(b, bi).hull().into(),
+                left_domains, right_domains,
                 ArithmeticHost {
-                    rewind: rewind_arithmetic_operand, next: next_arithmetic_bound,
-                    same_scalar: fact_fields::same_scalar, below: arithmetic_origin_below, emit: emit_arithmetic_bound,
+                    output: &mut result, context: std::ptr::from_ref(builder).cast(), below: arithmetic_origin_below,
                 },
             )
         };
         proof.ranges.push(scalar::decoded(range));
-        if tracks_domains { proof.domains.push(state.result); }
+        if tracks_domains { proof.domains.push(result); }
     }
     proof
 }
