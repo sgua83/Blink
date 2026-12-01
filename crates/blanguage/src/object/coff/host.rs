@@ -1,5 +1,6 @@
 //! Project a module's linked code groups into independently extractable native members.
 use super::*;
+use std::ptr::NonNull;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -10,61 +11,22 @@ struct HostSection {
 }
 
 #[repr(C)]
-struct HostGroupResult {
-    count: usize,
-    error: ObjectReadError,
-}
-
-#[repr(C)]
-struct HostGroupSpan { rows: *const std::ffi::c_void, count: usize }
-
+struct HostGroupSpan { rows: *const c_void, count: usize }
 impl HostGroupSpan {
-    fn borrowed<T>(rows: &[T]) -> Self { Self { rows: rows.as_ptr().cast(), count: rows.len() } }
-}
-
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct HostGroupState { start: usize, end: usize, seen: usize, required: usize }
-
-#[repr(C)]
-struct HostGroupLinks {
-    sections: ObjectRows,
-    positions: *const HostSection,
-    states: *mut HostGroupState,
-    count: usize,
-    runtime: BindingBytes,
-}
-
-struct HostGroupStorage<'a> {
-    members: &'a [Vec<usize>],
-    relocations: &'a [Vec<BindingRelocation>],
-    edges: Vec<usize>,
+    unsafe fn borrowed<'a, T>(self) -> &'a [T] {
+        if self.count == 0 { &[] }
+        else { unsafe { std::slice::from_raw_parts(self.rows.cast(), self.count) } }
+    }
 }
 
 #[repr(C)]
-struct HostGroupSources {
-    context: *mut std::ffi::c_void,
-    members: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> HostGroupSpan,
-    relocations: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> HostGroupSpan,
-    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
-}
+struct HostGroupCreate { groups: *mut c_void, error: ObjectReadError }
 
-unsafe extern "C" fn host_member_sections(storage: *const std::ffi::c_void, group: usize) -> HostGroupSpan {
-    let storage = unsafe { &*storage.cast::<HostGroupStorage<'_>>() };
-    HostGroupSpan::borrowed(&storage.members[group])
-}
+#[repr(C)]
+struct HostGroupView { positions: *const HostSection, section_count: usize, member_count: usize }
 
-unsafe extern "C" fn host_section_relocations(storage: *const std::ffi::c_void, section: usize) -> HostGroupSpan {
-    let storage = unsafe { &*storage.cast::<HostGroupStorage<'_>>() };
-    HostGroupSpan::borrowed(&storage.relocations[section])
-}
-
-unsafe extern "C" fn reserve_host_group_edges(storage: *mut std::ffi::c_void, count: usize) -> *mut usize {
-    let storage = unsafe { &mut *storage.cast::<HostGroupStorage<'_>>() };
-    let edges = &mut storage.edges;
-    edges.reserve_exact(count);
-    edges.as_mut_ptr()
-}
+#[repr(C)]
+struct HostGroupJoin { first: usize, error: ObjectReadError }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,114 +61,78 @@ unsafe extern "C" {
     fn host_anchor_name_size(name: HostAnchorName) -> usize;
     #[link_name = "bootstrap.bindings::write_host_anchor_name"]
     fn write_host_anchor_name(name: HostAnchorName, output: *mut u8);
-    #[link_name = "bootstrap.object_read::rebind_host_relocations"]
-    fn rebind_host_relocations(positions: *const HostSection, member: usize,
-        records: *mut BindingRelocation, count: usize, context: *mut std::ffi::c_void,
-        anchor: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> BindingBytes);
-    #[link_name = "bootstrap.object_read::host_group_resolution"]
-    fn host_group_resolution(input: HostGroupLinks, source: HostGroupSources) -> usize;
-    #[link_name = "bootstrap.object_read::host_groups"]
-    fn host_groups(rows: ObjectRows, definitions: *const SectionDefinition,
-        output: *mut HostSection, count: usize) -> HostGroupResult;
+    #[link_name = "bootstrap.object_read::host_group_create"]
+    fn host_group_create(rows: ObjectRows, definitions: *const SectionDefinition, needs_body: bool) -> HostGroupCreate;
+    #[link_name = "bootstrap.object_read::host_group_destroy"]
+    fn host_group_destroy(groups: *mut c_void);
+    #[link_name = "bootstrap.object_read::host_group_view"]
+    fn host_group_view(groups: *const c_void) -> HostGroupView;
+    #[link_name = "bootstrap.object_read::host_group_members"]
+    fn host_group_members(groups: *const c_void, member: usize) -> HostGroupSpan;
+    #[link_name = "bootstrap.object_read::host_group_relocations"]
+    fn host_group_relocations(groups: *const c_void, section: usize) -> HostGroupSpan;
+    #[link_name = "bootstrap.object_read::host_group_append"]
+    fn host_group_append(groups: *mut c_void, section: usize, offset: usize, kind: u32, target: ObjectTarget<'_>);
+    #[link_name = "bootstrap.object_read::host_group_join"]
+    fn host_group_join(groups: *mut c_void, runtime: BindingBytes) -> HostGroupJoin;
+    #[link_name = "bootstrap.object_read::host_group_rebind"]
+    fn host_group_rebind(groups: *mut c_void, context: *mut c_void,
+        anchor: unsafe extern "C" fn(*mut c_void, usize, u32) -> BindingBytes);
 }
 
-pub(super) struct Groups {
-    members: Vec<Vec<usize>>,
-    positions: Vec<HostSection>,
-    relocations: Vec<Vec<BindingRelocation>>,
+pub(super) struct Groups<'rows> {
+    storage: NonNull<c_void>,
+    raw: &'rows [ObjectSection],
 }
 
-impl Groups {
+impl Drop for Groups<'_> {
+    fn drop(&mut self) {
+        unsafe { host_group_destroy(self.storage.as_ptr()); }
+    }
+}
+
+impl<'rows> Groups<'rows> {
     pub(super) fn new(
-        raw: &[ObjectSection], definitions: &[SectionDefinition], needs_body: bool,
+        raw: &'rows [ObjectSection], definitions: &[SectionDefinition], needs_body: bool,
     ) -> Result<Option<Self>> {
-        let count = raw.iter().rev().find(|row| row.mapped != 0).map_or(0, |row| row.mapped);
-        let mut positions = Vec::<HostSection>::with_capacity(count);
-        let plan = unsafe { host_groups(ObjectRows::new(raw), definitions.as_ptr(), positions.as_mut_ptr(), count) };
+        let plan = unsafe { host_group_create(ObjectRows::new(raw), definitions.as_ptr(), needs_body) };
         plan.error.check()?;
-        if plan.count < 2 && !needs_body {
-            return Ok(None);
-        }
-        // The B reader writes each mapped slot before returning a complete plan.
-        unsafe { positions.set_len(count) };
-        let mut members: Vec<Vec<usize>> = (0..plan.count).map(|_| Vec::new()).collect();
-        for (index, row) in raw.iter().enumerate().filter(|(_, row)| row.mapped != 0) {
-            let position = &mut positions[row.mapped - 1];
-            let member = &mut members[position.member];
-            position.local = member.len();
-            member.push(index);
-        }
-        let relocations = (0..count).map(|_| Vec::new()).collect();
-        Ok(Some(Self { members, positions, relocations }))
+        Ok(NonNull::new(plan.groups).map(|storage| Self { storage, raw }))
     }
 
     pub(super) fn relocation(&mut self, section: usize, offset: usize, kind: u16, target: ObjectTarget<'_>) {
-        let target_kind = match target.kind {
-            ObjectTargetKind::Section => BindingTarget::Section,
-            ObjectTargetKind::Symbol => BindingTarget::Symbol,
-            ObjectTargetKind::Import => BindingTarget::Import,
-        };
-        self.relocations[section].push(BindingRelocation {
-            offset: offset as u64, kind, target: target_kind,
-            value: target.value as u32, section: target.section as u64,
-            name: target.name.as_binding(), dll: target.dll.as_binding(),
-        });
+        unsafe { host_group_append(self.storage.as_ptr(), section, offset, u32::from(kind), target); }
     }
 
-    fn combine_closed_groups(&mut self, raw: &[ObjectSection]) -> Option<usize> {
-        let count = self.members.len();
-        let mut states = vec![HostGroupState::default(); count];
-        let first = {
-            let mut storage = HostGroupStorage {
-                members: &self.members, relocations: &self.relocations, edges: Vec::new(),
-            };
-            let input = HostGroupLinks {
-                sections: ObjectRows::new(raw), positions: self.positions.as_ptr(), states: states.as_mut_ptr(),
-                count, runtime: BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()),
-            };
-            let source = HostGroupSources {
-                context: std::ptr::from_mut(&mut storage).cast(),
-                members: host_member_sections, relocations: host_section_relocations,
-                reserve: reserve_host_group_edges,
-            };
-            unsafe { host_group_resolution(input, source) }
-        };
-        if first == count {
-            return None;
-        }
-        for (member, state) in states.iter().enumerate().skip(first + 1) {
-            if state.required == 0 {
-                let group = std::mem::take(&mut self.members[member]);
-                self.members[first].extend(group);
-            }
-        }
-        self.members[first].sort_unstable();
-        for (index, &section) in self.members[first].iter().enumerate() {
-            let position = &mut self.positions[raw[section].mapped - 1];
-            position.member = first;
-            position.local = index;
-        }
-        Some(first)
+    fn members(&self, group: usize) -> &[usize] {
+        unsafe { host_group_members(self.storage.as_ptr(), group).borrowed() }
+    }
+
+    fn relocations(&self, section: usize) -> &[BindingRelocation] {
+        unsafe { host_group_relocations(self.storage.as_ptr(), section).borrowed() }
     }
 
     pub(super) fn encode_into<'a>(
-        mut self, bytes: &[u8], raw: &[ObjectSection], symbols: &[ObjectSymbol<'a>],
+        self, bytes: &[u8], symbols: &[ObjectSymbol<'a>],
         build: Option<&HostBuildSection>, name: &str, output: &mut Vec<HostMember<'a>>,
     ) -> Result<()> {
+        let raw = self.raw;
         let build_index = build.map(|section| section.index);
-        let combined = self.combine_closed_groups(raw);
+        let joined = unsafe {
+            host_group_join(self.storage.as_ptr(), BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()))
+        };
+        joined.error.check()?;
+        let view = unsafe { host_group_view(self.storage.as_ptr()) };
+        let positions = unsafe { std::slice::from_raw_parts(view.positions, view.section_count) };
         let identity = member_identity(bytes, raw, build);
         let mut anchors = HostAnchors { identity: BindingBytes::new(identity.as_bytes()), names: BTreeMap::new() };
-        for (source, relocations) in self.relocations.iter_mut().enumerate() {
-            unsafe {
-                rebind_host_relocations(self.positions.as_ptr(), self.positions[source].member,
-                    relocations.as_mut_ptr(), relocations.len(), std::ptr::from_mut(&mut anchors).cast(),
-                    host_anchor_name);
-            }
+        unsafe {
+            host_group_rebind(self.storage.as_ptr(), std::ptr::from_mut(&mut anchors).cast(), host_anchor_name);
         }
-        let mut definitions: Vec<Vec<BindingDefinition>> = self.members.iter().map(|_| Vec::new()).collect();
-        let mut names: Vec<Vec<Cow<'a, str>>> = self.members.iter().map(|_| Vec::new()).collect();
-        emit_host_exports(raw, symbols, self.positions.as_ptr().cast(), |export| {
+
+        let mut definitions: Vec<Vec<BindingDefinition>> = (0..view.member_count).map(|_| Vec::new()).collect();
+        let mut names: Vec<Vec<Cow<'a, str>>> = (0..view.member_count).map(|_| Vec::new()).collect();
+        emit_host_exports(raw, symbols, positions.as_ptr().cast(), |export| {
             let name = unsafe { validated_text(export.name) };
             definitions[export.member].push(BindingDefinition {
                 name: BindingBytes::new(name.as_bytes()), section: export.section,
@@ -215,7 +141,7 @@ impl Groups {
             names[export.member].push(Cow::Borrowed(name));
         })?;
         for ((index, value), name) in anchors.names {
-            let HostSection { member, local: section, .. } = self.positions[index];
+            let HostSection { member, local: section, .. } = positions[index];
             definitions[member].push(BindingDefinition {
                 name: BindingBytes::new(name.as_bytes()), section: section as u64, value: u64::from(value), function: 0,
             });
@@ -224,7 +150,8 @@ impl Groups {
         }
 
         let first = output.len();
-        for (member, physical) in self.members.iter().enumerate() {
+        for member in 0..view.member_count {
+            let physical = self.members(member);
             if physical.is_empty() {
                 continue;
             }
@@ -232,9 +159,9 @@ impl Groups {
                 let row = &raw[index];
                 let section = row.mapped - 1;
                 let mut view = CoffSectionView::extra(row_name(row), row_payload(row), row.flags as u32)
-                    .with_relocations(&self.relocations[section], &[]);
-                view.owner = self.positions[section].owner.checked_sub(1)
-                    .map_or(0, |owner| self.positions[owner].local as u64 + 1);
+                    .with_relocations(self.relocations(section), &[]);
+                view.owner = positions[section].owner.checked_sub(1)
+                    .map_or(0, |owner| positions[owner].local as u64 + 1);
                 view
             });
             let extra_rows = if member == 0 { raw } else { &[] };
@@ -245,7 +172,7 @@ impl Groups {
             let sections = sections.chain(extra.map(|row|
                 CoffSectionView::extra(row_name(row), row_payload(row), row.flags as u32)));
             // Retain the original COMDAT namespace of each independent member.
-            let group_name = if combined == Some(member) {
+            let group_name = if joined.first == member {
                 format!("{identity}$closed${member}")
             } else {
                 format!("{identity}${member}")

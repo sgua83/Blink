@@ -17,7 +17,6 @@ struct ObjectSymbol {ReadBytes name;u32 value;i16 section;u8 external;u8 role;};
 struct ObjectSymbols {address values;u64 count;};
 struct SectionDefinition {u16 owner;u8 selection;u8 present;};
 struct HostSection {u64 owner;u64 member;u64 local;};
-struct HostGroupResult {u64 count;u32 error;};
 struct ObjectTarget {
     u64 kind;u64 section;u64 value;ReadBytes dll;ReadBytes name;u32 error;
 };
@@ -59,30 +58,20 @@ extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,addre
     cfn<void,address,HostArchiveExport> emit) on cpu requires nonzero(emit);
 enum HostArchiveMode : u32 { Borrow = 0; Group = 1; Materialize = 2; };
 extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu;
-// One output row per mapped section, in its original logical order.
-extern "C" HostGroupResult host_groups(ObjectRows rows,address definitions,address output,u64 count) on cpu;
-
 struct HostGroupSpan {address rows;u64 count;};
-struct HostGroupState {u64 start;u64 end;u64 seen;u64 required;};
-struct HostGroupLinks {
-    ObjectRows sections;
-    address positions;
-    address states;
-    u64 count;
-    BindingBytes runtime;
-};
-struct HostGroupSources {
-    address context;
-    cfn<HostGroupSpan,address,u64> members;
-    cfn<HostGroupSpan,address,u64> relocations;
-    cfn<address,address,u64> reserve;
-};
-// Return the first of multiple closed groups, or count if no merge is needed.
-extern "C" u64 host_group_resolution(HostGroupLinks input,HostGroupSources source) on cpu
-    requires nonzero(source.members) requires nonzero(source.relocations) requires nonzero(source.reserve);
-// Preserve the original target offset. The anchor callback borrows its final name.
-extern "C" void rebind_host_relocations(address positions,u64 member,address records,u64 count,
-    address context,cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor);
+struct HostGroupCreate {address groups;u32 error;};
+struct HostGroupView {address positions;u64 section_count;u64 member_count;};
+struct HostGroupJoin {u64 first;u32 error;};
+extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions,bool needs_body) on cpu;
+extern "C" void host_group_destroy(address groups) on cpu;
+extern "C" HostGroupView host_group_view(address groups) on cpu;
+extern "C" HostGroupSpan host_group_members(address groups,u64 member) on cpu;
+extern "C" HostGroupSpan host_group_relocations(address groups,u64 section) on cpu;
+extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu;
+extern "C" HostGroupJoin host_group_join(address groups,BindingBytes runtime) on cpu;
+extern "C" void host_group_rebind(address groups,address context,
+    cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor);
+
 struct ObjectRelocationStatus { u32 format; u32 object; };
 // The accepted record borrows the original bytes only through the synchronous consumer.
 extern "C" ObjectRelocationStatus object_relocations(

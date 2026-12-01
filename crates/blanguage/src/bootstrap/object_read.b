@@ -357,7 +357,24 @@ extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbo
     return HostArchiveMode::Borrow;
 }
 
-extern "C" HostGroupResult host_groups(ObjectRows rows,address definitions,address output,u64 count) on cpu {
+struct HostGroupResult {u64 count;u32 error;};
+struct HostGroupRange {u64 start;u64 count;};
+struct HostGroupState {u64 start;u64 end;u64 seen;u64 required;};
+struct HostRelocations {address rows;u64 count;u64 capacity;};
+struct HostGroupWork {
+    ObjectRows source;
+    u64 sections;
+    u64 groups;
+    address positions;
+    address group_ranges;
+    address physical;
+    address relocations;
+    address states;
+    bool allocation_failed;
+};
+extern "C" address realloc(address bytes,u64 size) on cpu from "ucrtbase.dll";
+
+HostGroupResult host_groups(ObjectRows rows,address definitions,address output,u64 count) on cpu {
     u64 unassigned=18446744073709551615u64;
     u64 index=0u64;
     while(index<rows.count){
@@ -424,16 +441,159 @@ address host_group_state(address states,u64 group) on cpu {
 address host_group_word(address words,u64 index) on cpu {
     return unsafe_address(address_bits(words)+index*size_of<u64>());
 }
-void reverse_host_links(HostGroupLinks input,HostGroupSources source,address edges,bool fill) on cpu
-    requires nonzero(source.members) requires nonzero(source.relocations) {
+address host_group_range(address ranges,u64 group) on cpu {
+    return unsafe_address(address_bits(ranges)+group*size_of<HostGroupRange>());
+}
+address host_relocation_span(HostGroupWork work,u64 section) on cpu {
+    return unsafe_address(address_bits(work.relocations)+section*size_of<HostRelocations>());
+}
+
+void project_host_groups(HostGroupWork work) on cpu {
     u64 member=0u64;
-    while(member<input.count){
-        HostGroupSpan sections=source.members(source.context,member);
+    while(member<work.groups){
+        unsafe_position<HostGroupRange>(host_group_range(work.group_ranges,member))=HostGroupRange(0u64,0u64);
+        member+=1u64;
+    }
+    u64 section=0u64;
+    while(section<work.sections){
+        HostSection position=unsafe_position<HostSection>(host_section(work.positions,section));
+        unsafe_position<HostGroupRange>(host_group_range(work.group_ranges,position.member)).count+=1u64;
+        section+=1u64;
+    }
+    u64 start=0u64;
+    member=0u64;
+    while(member<work.groups){
+        address range=host_group_range(work.group_ranges,member);
+        unsafe_position<HostGroupRange>(range).start=start;
+        start+=unsafe_position<HostGroupRange>(range).count;
+        unsafe_position<HostGroupRange>(range).count=0u64;
+        member+=1u64;
+    }
+
+    u64 index=0u64;
+    while(index<work.source.count){
+        u64 mapped=row_at(work.source,index).mapped;
+        if(mapped!=0u64){
+            address position=host_section(work.positions,mapped-1u64);
+            address range=host_group_range(work.group_ranges,unsafe_position<HostSection>(position).member);
+            u64 local=unsafe_position<HostGroupRange>(range).count;
+            u64 entry=unsafe_position<HostGroupRange>(range).start+local;
+            unsafe_position<u64>(host_group_word(work.physical,entry))=index;
+            unsafe_position<HostSection>(position).local=local;
+            unsafe_position<HostGroupRange>(range).count=local+1u64;
+        }
+        index+=1u64;
+    }
+}
+
+extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions,bool needs_body) on cpu {
+    u64 at=rows.count;
+    u64 sections=0u64;
+    while(at!=0u64&&sections==0u64){
+        at-=1u64;
+        sections=row_at(rows,at).mapped;
+    }
+    u64 work_bytes=size_of<HostGroupWork>();
+    u64 position_bytes=sections*size_of<HostSection>();
+    u64 range_bytes=sections*size_of<HostGroupRange>();
+    u64 member_bytes=sections*size_of<u64>();
+    u64 relocation_bytes=sections*size_of<HostRelocations>();
+    u64 state_bytes=sections*size_of<HostGroupState>();
+    address storage=malloc(work_bytes+position_bytes+range_bytes+member_bytes+relocation_bytes+state_bytes);
+    if(storage==address()){return HostGroupCreate(address(),23);}
+    address positions=unsafe_address(address_bits(storage)+work_bytes);
+    HostGroupResult plan=host_groups(rows,definitions,positions,sections);
+    if(plan.error!=0||(plan.count<2u64&&!needs_body)){
+        free(storage);
+        return HostGroupCreate(address(),plan.error);
+    }
+    address ranges=unsafe_address(address_bits(positions)+position_bytes);
+    address physical=unsafe_address(address_bits(ranges)+range_bytes);
+    address relocations=unsafe_address(address_bits(physical)+member_bytes);
+    address states=unsafe_address(address_bits(relocations)+relocation_bytes);
+    HostGroupWork work=HostGroupWork(rows,sections,plan.count,positions,ranges,physical,relocations,states,false);
+    u64 section=0u64;
+    while(section<sections){
+        unsafe_position<HostRelocations>(host_relocation_span(work,section))=HostRelocations(address(),0u64,0u64);
+        section+=1u64;
+    }
+    project_host_groups(work);
+    unsafe_position<HostGroupWork>(storage)=work;
+    return HostGroupCreate(storage,0);
+}
+
+extern "C" void host_group_destroy(address groups) on cpu {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    u64 section=0u64;
+    while(section<work.sections){
+        free(unsafe_position<HostRelocations>(host_relocation_span(work,section)).rows);
+        section+=1u64;
+    }
+    free(groups);
+}
+
+extern "C" HostGroupView host_group_view(address groups) on cpu {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    return HostGroupView(work.positions,work.sections,work.groups);
+}
+
+HostGroupSpan group_members(HostGroupWork work,u64 member) on cpu {
+    HostGroupRange span=unsafe_position<HostGroupRange>(host_group_range(work.group_ranges,member));
+    return HostGroupSpan(host_group_word(work.physical,span.start),span.count);
+}
+
+extern "C" HostGroupSpan host_group_members(address groups,u64 member) on cpu {
+    return group_members(unsafe_position<HostGroupWork>(groups),member);
+}
+
+HostGroupSpan group_relocations(HostGroupWork work,u64 section) on cpu {
+    HostRelocations span=unsafe_position<HostRelocations>(host_relocation_span(work,section));
+    return HostGroupSpan(span.rows,span.count);
+}
+
+extern "C" HostGroupSpan host_group_relocations(address groups,u64 section) on cpu {
+    return group_relocations(unsafe_position<HostGroupWork>(groups),section);
+}
+
+extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    if(work.allocation_failed){return;}
+    address slot=host_relocation_span(work,section);
+    HostRelocations span=unsafe_position<HostRelocations>(slot);
+    if(span.count==span.capacity){
+        u64 stride=size_of<BindingRelocation>();
+        u64 limit=18446744073709551615u64/size_of<BindingRelocation>();
+        if(span.count==limit){
+            unsafe_position<HostGroupWork>(groups).allocation_failed=true;
+            return;
+        }
+        u64 capacity=span.capacity<=limit/2u64&&span.capacity!=0u64 ? span.capacity*2u64 : span.count+1u64;
+        address rows=realloc(span.rows,capacity*stride);
+        if(rows==address()){
+            unsafe_position<HostGroupWork>(groups).allocation_failed=true;
+            return;
+        }
+        span.rows=rows;
+        span.capacity=capacity;
+    }
+    u16 binding=u16(0);
+    if(target.kind!=0u64){binding=target.kind==1u64 ? u16(2) : u16(1);}
+    address at=unsafe_address(address_bits(span.rows)+span.count*size_of<BindingRelocation>());
+    unsafe_position<BindingRelocation>(at)=BindingRelocation(offset,u16(kind),binding,u32(target.value),target.section,
+        BindingBytes(target.name.bytes,target.name.length),BindingBytes(target.dll.bytes,target.dll.length));
+    span.count+=1u64;
+    unsafe_position<HostRelocations>(slot)=span;
+}
+
+void reverse_host_links(HostGroupWork input,BindingBytes runtime,address edges,bool fill) on cpu {
+    u64 member=0u64;
+    while(member<input.groups){
+        HostGroupSpan sections=group_members(input,member);
         u64 section=0u64;
         while(section<sections.count){
             u64 physical=unsafe_position<u64>(host_group_word(sections.rows,section));
-            u64 logical=row_at(input.sections,physical).mapped-1u64;
-            HostGroupSpan relocations=source.relocations(source.context,logical);
+            u64 logical=row_at(input.source,physical).mapped-1u64;
+            HostGroupSpan relocations=group_relocations(input,logical);
             u64 i=0u64;
             while(i<relocations.count){
                 address pos=unsafe_address(address_bits(relocations.rows)+i*size_of<BindingRelocation>());
@@ -447,7 +607,7 @@ void reverse_host_links(HostGroupLinks input,HostGroupSources source,address edg
                         if(fill){unsafe_position<u64>(host_group_word(edges,next))=member;}
                         unsafe_position<HostGroupState>(at).end=next+1u64;
                     }
-                }else if(!fill && (relocation.target==u16(1) || bytes_compare(relocation.dll,input.runtime)==0)){
+                }else if(!fill && (relocation.target==u16(1) || bytes_compare(relocation.dll,runtime)==0)){
                     unsafe_position<HostGroupState>(host_group_state(input.states,member)).required=1u64;
                 }
                 i+=1u64;
@@ -458,12 +618,18 @@ void reverse_host_links(HostGroupLinks input,HostGroupSources source,address edg
     }
 }
 
-extern "C" u64 host_group_resolution(HostGroupLinks input,HostGroupSources source) on cpu
-    requires nonzero(source.members) requires nonzero(source.relocations) requires nonzero(source.reserve) {
-    reverse_host_links(input,source,address(),false);
-    u64 edges_count=0u64;
+extern "C" HostGroupJoin host_group_join(address groups,BindingBytes runtime) on cpu {
+    HostGroupWork input=unsafe_position<HostGroupWork>(groups);
+    if(input.allocation_failed){return HostGroupJoin(input.groups,23);}
     u64 member=0u64;
-    while(member<input.count){
+    while(member<input.groups){
+        unsafe_position<HostGroupState>(host_group_state(input.states,member))=HostGroupState(0u64,0u64,0u64,0u64);
+        member+=1u64;
+    }
+    reverse_host_links(input,runtime,address(),false);
+    u64 edges_count=0u64;
+    member=0u64;
+    while(member<input.groups){
         address at=host_group_state(input.states,member);
         u64 start=edges_count;
         edges_count+=unsafe_position<HostGroupState>(at).end;
@@ -472,14 +638,15 @@ extern "C" u64 host_group_resolution(HostGroupLinks input,HostGroupSources sourc
         unsafe_position<HostGroupState>(at).seen=0u64;
         member+=1u64;
     }
-    address edges=source.reserve(source.context,edges_count);
-    reverse_host_links(input,source,edges,true);
+    address edges=malloc(edges_count*size_of<u64>());
+    if(edges==address()&&edges_count!=0u64){return HostGroupJoin(input.groups,23);}
+    reverse_host_links(input,runtime,edges,true);
 
     // Counting and filling use the stamp. Once filled, the same word
     // links groups that still need to propagate their external dependency.
     u64 pending=0u64;
     member=0u64;
-    while(member<input.count){
+    while(member<input.groups){
         address at=host_group_state(input.states,member);
         if(unsafe_position<HostGroupState>(at).required!=0u64){
             unsafe_position<HostGroupState>(at).seen=pending;
@@ -503,19 +670,33 @@ extern "C" u64 host_group_resolution(HostGroupLinks input,HostGroupSources sourc
         }
     }
 
-    u64 first=input.count;
+    free(edges);
+    u64 first=input.groups;
+    u64 closed=0u64;
     member=0u64;
-    while(member<input.count){
+    while(member<input.groups){
         if(unsafe_position<HostGroupState>(host_group_state(input.states,member)).required==0u64){
-            if(first!=input.count){return first;}
-            first=member;
+            if(closed==0u64){first=member;}
+            closed+=1u64;
         }
         member+=1u64;
     }
-    return input.count;
+    if(closed<2u64){return HostGroupJoin(input.groups,0);}
+
+    u64 section=0u64;
+    while(section<input.sections){
+        address position=host_section(input.positions,section);
+        member=unsafe_position<HostSection>(position).member;
+        if(unsafe_position<HostGroupState>(host_group_state(input.states,member)).required==0u64){
+            unsafe_position<HostSection>(position).member=first;
+        }
+        section+=1u64;
+    }
+    project_host_groups(input);
+    return HostGroupJoin(first,0);
 }
 
-extern "C" void rebind_host_relocations(address positions,u64 member,address records,u64 count,
+void rebind_host_relocations(address positions,u64 member,address records,u64 count,
     address context,cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor) {
     u64 index=0u64;
     while(index<count){
@@ -532,6 +713,18 @@ extern "C" void rebind_host_relocations(address positions,u64 member,address rec
             }
         }
         index+=1u64;
+    }
+}
+
+extern "C" void host_group_rebind(address groups,address context,
+    cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor) {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    u64 section=0u64;
+    while(section<work.sections){
+        HostGroupSpan span=group_relocations(work,section);
+        u64 member=unsafe_position<HostSection>(host_section(work.positions,section)).member;
+        rebind_host_relocations(work.positions,member,span.rows,span.count,context,anchor);
+        section+=1u64;
     }
 }
 

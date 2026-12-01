@@ -244,7 +244,7 @@ enum ObjectReadError {
     DllLengthMissing, DllLengthEmpty, DllLengthDigit, DllLengthOverflow, DllLength,
     StackSection, StackPosition, StackNoLocation, StackRelocation, RelocationSymbol,
     MissingSectionDefinition, RelocationBounds, MetadataMissing, ExportContract, ExportSection, ImportContract,
-    AssociationCycle,
+    AssociationCycle, HostGroupAllocation,
 }
 impl ObjectReadError {
     fn check(self) -> Result<()> {
@@ -272,6 +272,7 @@ impl ObjectReadError {
             Self::ExportSection => Err("导出符号引用不可装载的节".into()),
             Self::ImportContract => Err("未定义符号缺少模块接口合同".into()),
             Self::AssociationCycle => Err("COFF关联节形成循环".into()),
+            Self::HostGroupAllocation => Err("宿主分组工作区内存分配失败".into()),
         }
     }
 }
@@ -1274,7 +1275,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         let build = parts.build_section.checked_sub(1)
             .map(|index| self.host_build_section(index, &raw[index], offset)).transpose()?;
         match groups {
-            Some(groups) => groups.encode_into(self.bytes.as_ref(), &raw, &symbols, build.as_ref(), name, members)?,
+            Some(groups) => groups.encode_into(self.bytes.as_ref(), &symbols, build.as_ref(), name, members)?,
             None => members.push(HostMember {
                 name: Cow::Borrowed(name),
                 bytes: Cow::Borrowed(self.bytes.as_ref()),
