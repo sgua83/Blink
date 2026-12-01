@@ -266,7 +266,193 @@ struct DatasetPositionCleanup {
 unsafe extern "C" fn drop_position(value: Address) { drop(unsafe { Box::from_raw(value.cast::<Position>()) }); }
 unsafe extern "C" fn drop_position_vector(value: Address) { drop(unsafe { Box::from_raw(value.cast::<Vec<Position>>()) }); }
 
+#[repr(C)]
+struct OutputWritePresence {
+    truth: unsafe extern "C" fn(u32) -> Address,
+    copy: unsafe extern "C" fn(Address) -> Address,
+    compare: unsafe extern "C" fn(Address, PositionIndex, PositionIndex) -> Address,
+    selection: unsafe extern "C" fn(PositionIndex, u32) -> Address,
+    combine: unsafe extern "C" fn(Address, Address, u32) -> Address,
+    negate: unsafe extern "C" fn(Address) -> Address,
+    release: unsafe extern "C" fn(Address),
+}
+
+#[repr(C)]
+struct OutputInitializationParts {
+    fact: Address,
+    origin: Address,
+    count: usize,
+}
+
+#[repr(C)]
+struct OutputInitializationPart {
+    owner: Address,
+    position: Address,
+}
+
+#[repr(C)]
+struct OutputInitializationHost {
+    context: Address,
+    positions: Host,
+    presence: OutputWritePresence,
+    select_position: unsafe extern "C" fn(Address, Address, Address) -> Address,
+    join_positions: unsafe extern "C" fn(Address, Address) -> Address,
+    release_position: unsafe extern "C" fn(Address),
+    parts: unsafe extern "C" fn(Address) -> OutputInitializationParts,
+    part: unsafe extern "C" fn(Address, Address, Address, usize) -> OutputInitializationPart,
+    publish_part: unsafe extern "C" fn(Address, Address) -> Address,
+    release_part: unsafe extern "C" fn(Address),
+    publish_position: unsafe extern "C" fn(Address, Address),
+}
+
+type OutputPart = (address::Initialization, Option<Position>);
+
+struct OutputInitialization<'work, 'program> {
+    builder: &'work mut Builder<'program>,
+    span: Span,
+    error: Option<crate::ast::Diagnostic>,
+}
+
+impl OutputInitialization<'_, '_> {
+    const PRESENCE: OutputWritePresence = OutputWritePresence {
+        truth: Self::truth, copy: Self::copy, compare: Self::compare,
+        selection: Self::selection, combine: Self::combine, negate: Self::negate,
+        release: Self::release_presence,
+    };
+
+    fn owned<T>(value: T) -> Address { Box::into_raw(Box::new(value)).cast() }
+
+    unsafe fn take<T>(value: Address) -> T { *unsafe { Box::from_raw(value.cast::<T>()) } }
+
+    unsafe extern "C" fn truth(value: u32) -> Address {
+        Self::owned(if value == 0 { Presence::None } else { Presence::All })
+    }
+
+    unsafe extern "C" fn copy(value: Address) -> Address {
+        Self::owned(unsafe { &*value.cast::<Presence>() }.clone())
+    }
+
+    fn index_value(builder: &mut Builder<'_>, index: ApplicationIndex) -> Value {
+        match index {
+            ApplicationIndex::Constant(value) => builder.constant(Scalar::U32, Bits::from(value)),
+            ApplicationIndex::Value(id, reg) => Value {
+                ty: Ty::scalar(Scalar::U32),
+                regs: vec![reg],
+                proof: bounds::Proof::default().with_identity(id),
+                uniform: false,
+                literal: false,
+                constant: None,
+            },
+        }
+    }
+
+    unsafe extern "C" fn compare(context: Address, a: PositionIndex, b: PositionIndex) -> Address {
+        let output = unsafe { &mut *context.cast::<Self>() };
+        let a = Self::index_value(output.builder, unsafe { required_index(a) });
+        let b = Self::index_value(output.builder, unsafe { required_index(b) });
+        match output.builder.binary("==", a, b, output.span, None) {
+            Ok(value) => Self::owned(Presence::input(&value)),
+            Err(error) => {
+                output.error = Some(error);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    unsafe extern "C" fn selection(index: PositionIndex, element: u32) -> Address {
+        Self::owned(Presence::indices(Comparison::Equal, unsafe { required_index(index) }, ApplicationIndex::Constant(element)))
+    }
+
+    unsafe extern "C" fn combine(left: Address, right: Address, either: u32) -> Address {
+        let output = unsafe { &mut *left.cast::<Presence>() };
+        let first = std::mem::replace(output, Presence::None);
+        let second = unsafe { Self::take::<Presence>(right) };
+        *output = if either == 0 { first.and(second) } else { first.or(second) };
+        left
+    }
+
+    unsafe extern "C" fn negate(value: Address) -> Address {
+        let output = unsafe { &mut *value.cast::<Presence>() };
+        *output = std::mem::replace(output, Presence::None).not();
+        value
+    }
+
+    unsafe extern "C" fn release_presence(value: Address) {
+        drop(unsafe { Box::from_raw(value.cast::<Presence>()) });
+    }
+
+    unsafe extern "C" fn select_position(when: Address, a: Address, b: Address) -> Address {
+        let when = unsafe { &*when.cast::<Presence>() }.clone();
+        Self::owned(Position::selected(when, unsafe { Self::take(a) }, unsafe { Self::take(b) }))
+    }
+
+    unsafe extern "C" fn join_positions(a: Address, b: Address) -> Address {
+        Self::owned(Position::both(unsafe { Self::take(a) }, unsafe { Self::take(b) }))
+    }
+
+    unsafe extern "C" fn parts(payload: Address) -> OutputInitializationParts {
+        let effect = unsafe { &*payload.cast::<Arc<address::InitializationEffect>>() };
+        if let address::InitializationEffect::Position(fact) = effect.as_ref()
+            && let address::InitializationSource::Position(origin) = &fact.source
+        {
+            return OutputInitializationParts {
+                fact: pointer(fact), origin: pointer(origin), count: origin.layout.parts.len(),
+            };
+        }
+        OutputInitializationParts { fact: std::ptr::null_mut(), origin: std::ptr::null_mut(), count: 0 }
+    }
+
+    unsafe extern "C" fn part(context: Address, fact: Address, origin: Address, index: usize) -> OutputInitializationPart {
+        let output = unsafe { &*context.cast::<Self>() };
+        let fact = unsafe { &*fact.cast::<address::Initialization>() };
+        let origin = unsafe { &*origin.cast::<address::Origin>() };
+        let owner = Box::new(fact.position_part(origin, index, &output.builder.path));
+        let position = owner.1.as_ref().map_or(std::ptr::null_mut(), pointer);
+        OutputInitializationPart { owner: Box::into_raw(owner).cast(), position }
+    }
+
+    unsafe extern "C" fn publish_part(owner: Address, retained: Address) -> Address {
+        let (mut fact, _) = unsafe { Self::take::<OutputPart>(owner) };
+        if !retained.is_null() {
+            let retained = unsafe { Self::take::<Presence>(retained) }.condition();
+            fact.when = fact.when.logical(retained, false);
+        }
+        if fact.when.active() {
+            Self::owned(Position::Initialization(Arc::new(address::InitializationEffect::Position(fact))))
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    unsafe extern "C" fn release_part(owner: Address) {
+        drop(unsafe { Box::from_raw(owner.cast::<OutputPart>()) });
+    }
+
+    unsafe extern "C" fn publish_position(context: Address, value: Address) {
+        let output = unsafe { &mut *context.cast::<Self>() };
+        output.builder.initialized.insert(unsafe { Self::take(value) });
+    }
+}
+
+pub(in crate::check) fn forget_output_positions(builder: &mut Builder<'_>, writes: &[Position], span: Span) -> Result<()> {
+    let previous = std::mem::take(&mut builder.initialized);
+    let mut output = OutputInitialization { builder, span, error: None };
+    let host = OutputInitializationHost {
+        context: std::ptr::from_mut(&mut output).cast(), positions: HOST,
+        presence: OutputInitialization::PRESENCE,
+        select_position: OutputInitialization::select_position, join_positions: OutputInitialization::join_positions,
+        release_position: drop_position, parts: OutputInitialization::parts, part: OutputInitialization::part,
+        publish_part: OutputInitialization::publish_part, release_part: OutputInitialization::release_part,
+        publish_position: OutputInitialization::publish_position,
+    };
+    let writes = SharedPositionSpan { positions: writes.as_ptr().cast_mut().cast(), count: writes.len() };
+    unsafe { source_forget_output_initialization(pointer(&previous), writes, host) };
+    output.error.map_or(Ok(()), Err)
+}
+
 unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_position::forget_output_initialization"]
+    fn source_forget_output_initialization(previous: Address, writes: SharedPositionSpan, host: OutputInitializationHost);
     #[link_name = "bootstrap.ownership_position::compare_position_index"]
     fn source_compare_index(a: PositionIndex, b: PositionIndex) -> i32;
     #[link_name="bootstrap.ownership_position::select"] fn source_select(when:Address,a:Address,b:Address,equal:EqualPosition)->u32;

@@ -64,6 +64,41 @@ extern "C" address word(address value,PositionIndex selected,u32 field,Host host
     requires nonzero(host.make_position)
     requires nonzero(host.clone_position);
 struct SharedPositionSpan { address positions; usize count; };
+struct OutputWritePresence {
+    cfn<address,u32> truth;
+    cfn<address,address> copy;
+    cfn<address,address,PositionIndex,PositionIndex> compare;
+    cfn<address,PositionIndex,u32> selection;
+    cfn<address,address,address,u32> combine;
+    cfn<address,address> negate;
+    cfn<void,address> release;
+};
+struct OutputInitializationParts { address fact; address origin; usize count; };
+struct OutputInitializationPart { address owner; address position; };
+struct OutputInitializationHost {
+    address context;
+    Host positions;
+    OutputWritePresence presence;
+    cfn<address,address,address,address> select_position;
+    cfn<address,address,address> join_positions;
+    cfn<void,address> release_position;
+    cfn<OutputInitializationParts,address> parts;
+    cfn<OutputInitializationPart,address,address,address,usize> part;
+    cfn<address,address,address> publish_part;
+    cfn<void,address> release_part;
+    cfn<void,address,address> publish_position;
+};
+extern "C" void forget_output_initialization(address previous, SharedPositionSpan writes, OutputInitializationHost host) on cpu
+    requires nonzero(host.positions.equal) requires nonzero(host.positions.iterate)
+    requires nonzero(host.positions.next) requires nonzero(host.positions.drop_iterator)
+    requires nonzero(host.positions.make_position) requires nonzero(host.positions.clone_position)
+    requires nonzero(host.presence.truth) requires nonzero(host.presence.copy) requires nonzero(host.presence.compare)
+    requires nonzero(host.presence.selection) requires nonzero(host.presence.combine)
+    requires nonzero(host.presence.negate) requires nonzero(host.presence.release)
+    requires nonzero(host.select_position) requires nonzero(host.join_positions) requires nonzero(host.release_position)
+    requires nonzero(host.parts) requires nonzero(host.part) requires nonzero(host.publish_part)
+    requires nonzero(host.release_part) requires nonzero(host.publish_position);
+
 enum SharedNodeKind:u32 { Position=0; Presence=1; };
 extern "C" address allocate_shared_positions(usize bytes) on cpu;
 extern "C" void retain_shared_positions(address positions) on cpu;

@@ -2627,21 +2627,19 @@ impl Initialization {
     pub fn output_bound(&self,bindings:&bounds::OutputBindings)->Self {
         Self{source:self.source.bind_outputs(bindings),when:self.when.guaranteed_at_call(&bindings.iter().map(|(source,target)|(*source,bounds::Proof::default().with_identity(*target))).collect())}
     }
-    pub(super) fn position_parts(&self,path:&bounds::Clause)->Option<Vec<(Self,Option<Position>)>> {
-        let InitializationSource::Position(origin)=&self.source else {return None;};
-        Some(origin.layout.parts.iter().enumerate().map(|(component,(scalar,_))| {
-            let size=scalar.size();
-            let source=InitializationSource::Position(Origin{
-                layout:Layout{size,align:size,parts:Arc::from([(*scalar,0)])},
-                words:Arc::from([origin.words[component]]),
-                positions:origin.positions.get(component).cloned().into_iter().collect(),
-                initialized:Arc::from([origin.initialized[component]]),
-                ..origin.clone()
-            });
-            let part=Self{source,when:self.when.clone()};
-            let position=part.positions(path).into_iter().next();
-            (part,position)
-        }).collect())
+    pub(super) fn position_part(&self, origin: &Origin, component: usize, path: &bounds::Clause) -> (Self, Option<Position>) {
+        let (scalar, _) = origin.layout.parts[component];
+        let size = scalar.size();
+        let source = InitializationSource::Position(Origin {
+            layout: Layout { size, align: size, parts: Arc::from([(scalar, 0)]) },
+            words: Arc::from([origin.words[component]]),
+            positions: origin.positions.get(component).cloned().into_iter().collect(),
+            initialized: Arc::from([origin.initialized[component]]),
+            ..origin.clone()
+        });
+        let part = Self { source, when: self.when.clone() };
+        let position = part.positions(path).into_iter().next();
+        (part, position)
     }
 
     pub fn positions(&self,path:&bounds::Clause)->Vec<Position> {

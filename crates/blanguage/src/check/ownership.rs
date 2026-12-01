@@ -8,7 +8,7 @@ use owned_presence::PresenceNode;
 use position::PositionChild;
 pub(in crate::check) use position::{
     PositionIndex, PositionView, POSITION_VIEW,
-    equal as position_equal, position_index, required_index, retain_shared_positions,
+    equal as position_equal, forget_output_positions, position_index, required_index, retain_shared_positions,
 };
 
 #[repr(C, u32)]
