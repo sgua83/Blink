@@ -10,8 +10,6 @@ struct RawRange { lower: Bits, upper: Bits }
 struct TextureSampleBounds { x: BitRange, y: BitRange, z: BitRange, lod: BitRange, has_z: u32 }
 #[repr(C)]
 pub(super) struct NumericalRange { lower: Bits, upper: Bits, state: u32 }
-#[repr(C)]
-struct Pieces { first: RawRange, second: RawRange, count: u32 }
 fn raw(range: (Bits, Bits)) -> RawRange { RawRange { lower: range.0, upper: range.1 } }
 pub(super) fn decoded(value: NumericalRange) -> ScalarRanges {
     match value.state {
@@ -25,7 +23,11 @@ unsafe extern "C" {
     #[link_name="bootstrap.scalar_fold::float_order"] fn source_order(width:u32,value:Bits)->Bits;
     #[link_name="bootstrap.scalar_fold::float_interval"] fn source_interval(width:u32,lower:f64,upper:f64)->NumericalRange;
     #[link_name="bootstrap.scalar_fold::float_comparison_possible"] fn source_comparison(operation:u32,width:u32,left:RawRange,right:RawRange,truth:u32)->u32;
-    #[link_name="bootstrap.scalar_fold::float_bitcast"] fn source_bitcast(width:u32,range:RawRange,source_float:u32)->Pieces;
+    #[link_name = "bootstrap.scalar_fold::proof_bitcast_component"]
+    fn source_bitcast(
+        target_code: u32, records: *const BitRange, count: usize, nonzero: u32,
+        output: *mut range_sets::RangeStorage,
+    );
     #[link_name = "bootstrap.scalar_fold::proof_cast_component"]
     fn source_cast(
         source_code: u32,
@@ -54,13 +56,12 @@ pub(in crate::check::bounds) fn comparison_possible(op:Comparison,scalar:Scalar,
     let operation=match op{Comparison::Equal=>10,Comparison::NotEqual=>11,Comparison::Less=>12,Comparison::Greater=>13,Comparison::LessEqual=>14,Comparison::GreaterEqual=>15};
     unsafe{source_comparison(operation,scalar.bit_width(),raw(left),raw(right),u32::from(truth))!=0}
 }
-pub(in crate::check::bounds) fn bitcast(value:&Value,component:usize,target:Scalar)->ScalarRanges {
-    let source=value.ty.components[component].0;
-    let (scalar,ranges)=if source.is_float(){(source,super::ranges(value,component))}else{(target,value.component_ranges(component))};
-    ranges.map(|range|{
-        let result=unsafe{source_bitcast(scalar.bit_width(),raw(range),u32::from(source.is_float()))};
-        ScalarRanges::from_intervals([result.first,result.second].into_iter().take(result.count as usize).map(|value|(value.lower,value.upper)))
-    })
+pub(in crate::check::bounds) fn bitcast(value: &Value, component: usize, target: Scalar) -> ScalarRanges {
+    let records = value.proof.interval_source(component);
+    let nonzero = u32::from(value.proof.nonzero.get(component) == Some(&true));
+    let mut ranges = range_sets::RangeStorage::empty();
+    unsafe { source_bitcast(target as u32, records.as_ptr(), records.len(), nonzero, &mut ranges); }
+    ScalarRanges(ranges)
 }
 #[repr(u32)]
 pub(in crate::check::bounds) enum CastOrigin { Discard, Preserve, Relate }

@@ -41,7 +41,6 @@ extern "C" FoldedCast cast(ScalarEncoding source, ScalarEncoding target, u64 bit
 struct FloatInterval { f64 lower; f64 upper; u32 present; };
 // state: 0 unknown, 1 one bounded interval, 2 empty set.
 struct FloatRange { u64 lower; u64 upper; u32 state; };
-struct FloatPieces { BitRange first; BitRange second; u32 count; };
 extern "C" u64 float_order(u32 width,u64 value) on cpu;
 extern "C" u64 float_bits(u32 width,u64 value) on cpu;
 extern "C" f64 float_number(u32 width,u64 value) on cpu;
@@ -51,7 +50,8 @@ extern "C" f64 float_rounded(u32 width,f64 value,u32 lower) on cpu;
 extern "C" f64 float_sum_bound(u32 width,f64 left,f64 right,u32 lower) on cpu;
 extern "C" FloatRange float_interval(u32 width,f64 low,f64 high) on cpu;
 extern "C" u32 float_comparison_possible(BinaryOperation operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu;
-extern "C" FloatPieces float_bitcast(u32 width,BitRange range,u32 source_float) on cpu;
+extern "C" void proof_bitcast_component(u32 target_code, address records, u64 count,
+    u32 nonzero, address output) on cpu;
 enum CastOrigin : u32 { Discard = 0; Preserve = 1; Relate = 2; };
 struct CastEffect { CastOrigin origin; u32 address_preserved; u32 condition_preserved; u32 nonzero; };
 extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,

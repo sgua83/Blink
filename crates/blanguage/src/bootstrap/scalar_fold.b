@@ -570,19 +570,40 @@ extern "C" u32 float_comparison_possible(BinaryOperation operation,u32 width,Bit
     else {possible=a.lower!=a.upper||b.lower!=b.upper||a.lower!=b.lower;}
     return possible ? 1 : 0;
 }
-BitRange fp_converted(u32 width,u64 lower,u64 upper,u32 source_float) on cpu {
-    u64 a=source_float!=0 ? float_bits(width,lower) : float_order(width,lower);
-    u64 b=source_float!=0 ? float_bits(width,upper) : float_order(width,upper);
-    return a<b ? BitRange(a,b) : BitRange(b,a);
+BitRange fp_converted(u32 width, u64 lower, u64 upper, bool source_float) on cpu {
+    u64 a = source_float ? float_bits(width,lower) : float_order(width,lower);
+    u64 b = source_float ? float_bits(width,upper) : float_order(width,upper);
+    return a < b ? BitRange(a,b) : BitRange(b,a);
 }
-extern "C" FloatPieces float_bitcast(u32 width,BitRange range,u32 source_float) on cpu {
-    u64 sign=fp_sign(width);u64 low_upper=range.upper<sign-1u64 ? range.upper : sign-1u64;
-    u64 high_lower=range.lower>sign ? range.lower : sign;
-    BitRange first=BitRange(0u64,0u64);BitRange second=BitRange(0u64,0u64);u32 count=0;
-    if(range.lower<=low_upper){first=fp_converted(width,range.lower,low_upper,source_float);count=1;}
-    if(high_lower<=range.upper){BitRange next=fp_converted(width,high_lower,range.upper,source_float);if(count==0){first=next;}else{second=next;}count+=1;}
-    return FloatPieces(first,second,count);
+
+extern "C" void proof_bitcast_component(u32 target_code, address records, u64 count,
+    u32 nonzero, address output) on cpu {
+    ScalarEncoding target = scalar_encoding(target_code);
+    bool source_float = target.kind != ScalarKind::Float;
+    u32 width = target.width;
+    u64 maximum = truncate(18446744073709551615u64, width);
+    u64 minimum = source_float ? 0u64 : u64(nonzero);
+    u64 sign = fp_sign(width);
+    u64 index = 0u64;
+    while (index < count) {
+        BitRange input = proof_range_side(address_of(records), 0, index);
+        u64 lower = max(input.lower, minimum);
+        u64 upper = min(input.upper, maximum);
+        u64 low_upper = min(upper, sign - 1u64);
+        u64 high_lower = max(lower, sign);
+        if (lower <= low_upper) {
+            proof_range_push(output, fp_converted(width, lower, low_upper, source_float));
+        }
+        if (high_lower <= upper) {
+            proof_range_push(output, fp_converted(width, high_lower, upper, source_float));
+        }
+        index += 1u64;
+    }
+    RangeSetOutput storage = RangeSetOutput(c_function(proof_range_get), c_function(proof_range_set),
+        c_function(proof_range_push));
+    proof_range_truncate(output, range_set_normalize(output, unsafe_position<u64>(output), storage));
 }
+
 // Compare an integer's rounded floating value without introducing an i128 ABI.
 // The original integer magnitude is at most u64::MAX; exponent 64 denotes 2^64.
 i32 fp_integer_relation(f64 converted,u64 magnitude,bool negative) on cpu {
