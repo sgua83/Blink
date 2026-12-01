@@ -1,4 +1,5 @@
 module bootstrap.cli;
+import bootstrap.spirv_export;
 
 enum LinkCommand:u32 {
     Link=0;
@@ -141,29 +142,43 @@ ExportSpan export_key_name(ExportSpan stem, u64 key) on cpu {
 }
 
 bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
-    requires nonzero(host.prepare_spirv) requires nonzero(host.write) {
-    if (!host.prepare_spirv(host.context, words)) { return false; }
-    ExportSpan name = stem;
-    export_ascii(name, ".spv");
-    if (!host.write(host.context, name, ExportContent::Spirv, words)) { return false; }
-    export_ascii(name, ".json");
-    return host.write(host.context, name, ExportContent::SpirvJson, words);
+    requires nonzero(host.spirv_error) requires nonzero(host.write) {
+    Encoding encoded = encode_spirv(words.data,words.length);
+    bool written = false;
+    if (encoded.status == EncodeStatus::Ready) {
+        ExportSpan name = stem;
+        export_ascii(name, ".spv");
+        // The native Windows word span already has the on-disk byte order.
+        ExportSpan binary = ExportSpan(words.data,words.length * 4u64);
+        if (host.write(host.context,name,ExportContent::Bytes,binary)) {
+            export_ascii(name, ".json");
+            ExportSpan json = ExportSpan(encoded.bytes.data,encoded.bytes.length);
+            written = host.write(host.context,name,ExportContent::Bytes,json);
+        }
+    } else if (encoded.status == EncodeStatus::FormatError) {
+        host.spirv_error(host.context,encoded.word_offset,ExportSpan(encoded.bytes.data,encoded.bytes.length));
+    } else {
+        array<u8,36> reason = "cannot allocate SPIR-V export buffer";
+        host.spirv_error(host.context,encoded.word_offset,ExportSpan(address_of(reason[0]),36u64));
+    }
+    release_spirv(encoded.bytes.data);
+    return written;
 }
 
 bool export_named_shader<const N:u32 in {4,5,7,8,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words) on cpu
-    requires nonzero(host.prepare_spirv) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.write) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
     return export_shader(host, name, words);
 }
 
 bool export_optional_shader<const N:u32 in {4,5,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words) on cpu
-    requires nonzero(host.prepare_spirv) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.write) {
     return address_bits(words.data) == 0u64 || export_named_shader(host, stem, suffix, words);
 }
 
 bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
-    requires nonzero(host.gpu_sort_shader) requires nonzero(host.prepare_spirv) requires nonzero(host.write) {
+    requires nonzero(host.gpu_sort_shader) requires nonzero(host.spirv_error) requires nonzero(host.write) {
     if (sort.length == 0u64) { return true; }
     if (!export_named_shader(host, name, ".scan", host.gpu_sort_shader(sort, 16u64))) { return false; }
     if (!export_named_shader(host, name, ".tail", host.gpu_sort_shader(sort, 17u64))) { return false; }
@@ -186,7 +201,7 @@ bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
 
 extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.gpu_stage) requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
-    requires nonzero(host.prepare_spirv) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.write) {
     u64 index = 0u64;
     while (index < count) {
         ExportGpuStage stage = host.gpu_stage(host.context, image, index);

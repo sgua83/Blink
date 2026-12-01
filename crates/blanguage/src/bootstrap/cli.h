@@ -91,7 +91,7 @@ struct CompileCommandLine {
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
 enum ExportContent:u32 {
-    Spirv=0; SpirvJson=1; Native=2; NativeJson=3; Relocations=4; Layout=5; LayoutJson=6;
+    Bytes=0; Native=1; NativeJson=2; Relocations=3; Layout=4; LayoutJson=5;
 };
 
 struct ExportGpuStage {
@@ -134,7 +134,7 @@ struct ExportHost {
     cfn<ExportSpan,ExportSpan,u64> gpu_sort_shader;
     cfn<ExportCpuStage,address,u64> cpu_stage;
     cfn<address,ExportSpan,u64> cpu_initializer;
-    cfn<bool,address,ExportSpan> prepare_spirv;
+    cfn<void,address,u64,ExportSpan> spirv_error;
     cfn<bool,address,ExportSpan,ExportContent,ExportSpan> write;
 };
 
@@ -143,7 +143,7 @@ extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal
 
 extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.gpu_stage) requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
-    requires nonzero(host.prepare_spirv) requires nonzero(host.write);
+    requires nonzero(host.spirv_error) requires nonzero(host.write);
 
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.write);

@@ -91,8 +91,7 @@ struct CpuStage {
 #[repr(u32)]
 #[expect(dead_code, reason = "the B command module supplies the ABI discriminants")]
 enum FileContent {
-    Spirv,
-    SpirvJson,
+    Bytes,
     Native,
     NativeJson,
     Relocations,
@@ -110,7 +109,7 @@ struct ExportHost {
     gpu_sort_shader: unsafe extern "C" fn(Span, usize) -> Span,
     cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
     cpu_initializer: unsafe extern "C" fn(Span, usize) -> *const NativeCode,
-    prepare_spirv: unsafe extern "C" fn(*mut c_void, Span) -> bool,
+    spirv_error: unsafe extern "C" fn(*mut c_void, u64, Span),
     write: unsafe extern "C" fn(*mut c_void, Span, FileContent, Span) -> bool,
 }
 
@@ -134,7 +133,6 @@ struct Export<'a> {
     program: &'a Program,
     out: &'a Path,
     layout: String,
-    spirv_json: String,
     error: Option<Error>,
 }
 
@@ -153,7 +151,6 @@ pub fn program(
         program,
         out,
         layout: program.describe(),
-        spirv_json: String::new(),
         error: None,
     };
     // B only borrows these objects synchronously. The image outlives every
@@ -180,7 +177,7 @@ fn host(context: *mut c_void) -> ExportHost {
         gpu_sort_shader,
         cpu_stage,
         cpu_initializer,
-        prepare_spirv,
+        spirv_error,
         write,
     }
 }
@@ -332,18 +329,13 @@ unsafe extern "C" fn cpu_initializer(codes: Span, index: usize) -> *const Native
     &codes[index]
 }
 
-unsafe extern "C" fn prepare_spirv(context: *mut c_void, words: Span) -> bool {
+unsafe extern "C" fn spirv_error(context: *mut c_void, word_offset: u64, reason: Span) {
     let export = unsafe { &mut *context.cast::<Export>() };
-    match spirv::module_json(unsafe { words.as_slice() }) {
-        Ok(json) => {
-            export.spirv_json = json;
-            true
-        }
-        Err(error) => {
-            export.error = Some(error.into());
-            false
-        }
-    }
+    let reason = unsafe { std::str::from_utf8_unchecked(reason.as_slice()) };
+    export.error = Some(spirv::DecodeError {
+        offset_words: (word_offset != u64::MAX).then_some(word_offset as usize),
+        reason: reason.to_owned(),
+    }.into());
 }
 
 unsafe extern "C" fn write(
@@ -358,13 +350,7 @@ unsafe extern "C" fn write(
     let code = data.data.cast::<NativeCode>();
     let result: Result<(), Error> = (|| {
         let bytes: Cow<'_, [u8]> = match content {
-            FileContent::Spirv => {
-                let words = unsafe { data.as_slice::<u32>() };
-                Cow::Owned(words.iter().flat_map(|word| word.to_le_bytes()).collect())
-            }
-            FileContent::SpirvJson => {
-                Cow::Owned(std::mem::take(&mut export.spirv_json).into_bytes())
-            }
+            FileContent::Bytes => Cow::Borrowed(unsafe { data.as_slice() }),
             FileContent::Native => Cow::Borrowed(&unsafe { &*code }.bytes),
             FileContent::NativeJson => Cow::Owned(unsafe { &*code }.code_json(0)?.into_bytes()),
             FileContent::Relocations => {
