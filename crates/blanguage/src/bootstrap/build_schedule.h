@@ -8,20 +8,30 @@ struct WorkQueue {
  address following;
  address followers;
  address counts;
- u64 failure;
 };
-struct WorkResult { u64 failure; u32 success; };
+struct WorkState {
+ WorkQueue queue;
+ u64 lock;
+ u64 changed;
+ u64 failure;
+ address outputs;
+ u64 stride;
+ address error;
+};
 struct WorkHost {
- cfn<WorkQueue,address> acquire;
- cfn<WorkQueue,address> wait;
- cfn<WorkResult,address,u64> execute;
- cfn<WorkQueue,address,u32> retire;
- cfn<void,address> release;
+ cfn<u32,address,u64,address,address,address> execute;
+ cfn<void,address,address> move_error;
+ cfn<void,address> drop_error;
+ cfn<void,address,u32> system_error;
 };
 
-extern "C" void run_worker(address context,WorkHost host) on cpu
- requires nonzero(host.acquire) requires nonzero(host.wait) requires nonzero(host.execute)
- requires nonzero(host.retire) requires nonzero(host.release);
+extern "C" void run_worker(address owner,address context,address error,WorkHost host) on cpu
+ requires nonzero(host.execute) requires nonzero(host.move_error)
+ requires nonzero(host.drop_error) requires nonzero(host.system_error);
+extern "C" void fail_worker_start(address owner,address error,WorkHost host) on cpu
+ requires nonzero(host.move_error) requires nonzero(host.drop_error);
+extern "C" u32 finish_work(address owner,u64 units,cfn<void,address> drop_output) on cpu
+ requires nonzero(drop_output);
 
 // Existing CPU and GPU workers claim ordinals in the original stage order.
 struct ResourceProgram { u64 stages; u32 cpu; };

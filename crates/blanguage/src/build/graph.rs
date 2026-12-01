@@ -1,7 +1,7 @@
 //! 调用方持有的一次编译图；只调度本次真实依赖，不保留后台消费者。
 use super::{ByteField, Compilation, ObjectCompilation, ObjectKind, Result, inputs::{Capture, CapturedUnit, ProviderInterface}};
 use crate::{Compiler, ast::Target, object::Object, source_path};
-use std::{ffi::{OsStr, c_void}, io, marker::PhantomData, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::{Arc, Condvar, Mutex, MutexGuard}, thread};
+use std::{cell::UnsafeCell, ffi::{OsStr, c_void}, io, marker::PhantomData, mem::{MaybeUninit, size_of}, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, ptr, sync::Arc, thread};
 #[derive(Clone, Copy)]
 pub enum Dependency<'a> {
     Unit(usize),
@@ -191,7 +191,11 @@ unsafe extern "C" {
     #[link_name = "bootstrap.build_graph::lookup_capture_provider"]
     fn lookup_capture_provider(providers: ProviderNames, name: ByteField) -> usize;
     #[link_name = "bootstrap.build_schedule::run_worker"]
-    fn run_worker(context: *mut c_void, host: WorkHost);
+    fn run_worker(owner: *mut WorkState, context: *const c_void, error: *mut c_void, host: WorkHost);
+    #[link_name = "bootstrap.build_schedule::fail_worker_start"]
+    fn fail_worker_start(owner: *mut WorkState, error: *mut c_void, host: WorkHost);
+    #[link_name = "bootstrap.build_schedule::finish_work"]
+    fn finish_work(owner: *mut WorkState, units: usize, drop_output: unsafe extern "C" fn(*mut c_void)) -> u32;
 }
 
 // The allocation moves into the graph state. Workers access its mutable
@@ -219,7 +223,7 @@ impl<'object> GraphPlan<'object> {
         }
     }
 
-    fn dependencies(&self, unit: usize) -> impl Iterator<Item = Dependency<'object>> + '_ {
+    fn dependencies(&self, unit: usize) -> impl ExactSizeIterator<Item = Dependency<'object>> + Clone + '_ {
         let ids = self.ids();
         // A successful B plan initializes one provider row per input unit.
         let rows = unsafe { std::slice::from_raw_parts(self.storage.providers, self.units) };
@@ -275,29 +279,7 @@ fn dependency_plan<'a>(units: &[Unit<'a>]) -> Result<GraphPlan<'a>> {
     Ok(plan)
 }
 
-enum Provider<'a> {
-    Built(Arc<ObjectCompilation>),
-    Object(&'a Object),
-}
-impl Provider<'_> {
-    fn object(&self) -> &Object {
-        match self { Self::Built(value) => &value.object, Self::Object(value) => value }
-    }
-}
-
-struct State<'source> {
-    plan: GraphPlan<'source>,
-    outputs: Vec<Option<Output>>,
-    // Zero gives a worker-start error precedence over any unit error.
-    // Unit positions use index + 1, so the original input order breaks ties
-    // between failures from work already in flight.
-    failure: Option<(usize, Box<dyn std::error::Error + Send + Sync>)>,
-}
-impl State<'_> {
-    fn failure_rank(&self) -> usize {
-        self.failure.as_ref().map_or(usize::MAX, |(rank, _)| *rank)
-    }
-}
+type GraphError = Box<dyn std::error::Error + Send + Sync>;
 
 #[repr(C)]
 struct WorkQueue {
@@ -306,133 +288,112 @@ struct WorkQueue {
     following: *const GraphRange,
     followers: *const usize,
     counts: *mut ScheduleCounts,
-    failure: usize,
 }
+
 #[repr(C)]
-struct WorkResult {
+struct WorkState {
+    queue: WorkQueue,
+    lock: usize,
+    changed: usize,
     failure: usize,
-    success: u32,
+    outputs: *mut c_void,
+    stride: usize,
+    error: *mut c_void,
 }
+
 #[repr(C)]
 struct WorkHost {
-    acquire: unsafe extern "C" fn(*mut c_void) -> WorkQueue,
-    wait: unsafe extern "C" fn(*mut c_void) -> WorkQueue,
-    execute: unsafe extern "C" fn(*mut c_void, usize) -> WorkResult,
-    retire: unsafe extern "C" fn(*mut c_void, u32) -> WorkQueue,
-    release: unsafe extern "C" fn(*mut c_void),
+    execute: unsafe extern "C" fn(*const c_void, usize, *const c_void, *mut c_void, *mut c_void) -> u32,
+    move_error: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    drop_error: unsafe extern "C" fn(*mut c_void),
+    system_error: unsafe extern "C" fn(*mut c_void, u32),
 }
+
+const WORK_HOST: WorkHost = WorkHost { execute: execute_unit, move_error, drop_error, system_error };
 
 struct GraphExecution<'graph, 'source> {
     compiler: &'graph Compiler,
     prepared: &'graph [Prepared<'source>],
     inputs: &'graph [super::Inputs],
-    state: Mutex<State<'source>>,
-    changed: Condvar,
+    plan: GraphPlan<'source>,
+    state: UnsafeCell<WorkState>,
 }
+
+// Blink synchronizes the scheduling rows and result publication. Rust only
+// reads the plan's frozen provider and capture indices during execution.
+unsafe impl Sync for GraphExecution<'_, '_> {}
+
+struct Published(*const Output);
+
+// A worker sees a provider only after Blink has published it. The graph owns
+// that immutable slot until all scoped workers have returned.
+unsafe impl Sync for Published {}
+
+impl Published {
+    fn object(&self, index: usize) -> &Object {
+        let output = unsafe { &*self.0.add(index) };
+        match output {
+            Output::Object(value) => &value.object,
+            Output::Entry(_) => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
+}
+
 impl GraphExecution<'_, '_> {
     fn run_worker(&self) {
-        let mut worker = GraphWorker { execution: self, guard: None, result: None };
-        unsafe { run_worker(ptr::from_mut(&mut worker).cast(), WorkHost {
-            acquire: acquire_graph, wait: wait_graph, execute: execute_unit,
-            retire: retire_unit, release: release_graph,
-        }); }
+        let mut error = MaybeUninit::<GraphError>::uninit();
+        unsafe { run_worker(self.state.get(), ptr::from_ref(self).cast(), error.as_mut_ptr().cast(), WORK_HOST) };
     }
 
-    fn compile(&self, index: usize, inputs: &super::Inputs, providers: &[Provider<'_>]) -> Result<Output> {
+    fn compile(&self, index: usize, published: &Published) -> Result<Output> {
         let unit = &self.prepared[index];
+        let inputs = &self.inputs[self.plan.capture_index(index)];
         let artifact = super::Artifact { path: &unit.artifact, replace_existing: unit.replace_existing };
-        self.compiler.execute(|worker| match unit.kind {
-            UnitKind::Object(kind) => super::object::compile(worker, &unit.path, &unit.root,
-                providers.iter().map(Provider::object), kind, artifact, Some(inputs))
-                .map(|value| Output::Object(Arc::new(value))),
-            UnitKind::Entry { entry, target } => super::compile_in(worker, &unit.path, &unit.root,
-                entry, target, super::EntryOutput::Artifact(artifact), Vec::new(), providers.iter().map(Provider::object),
-                Some(inputs), inputs.entry_checks()).map(Output::Entry),
+        self.compiler.execute(|worker| {
+            let providers = self.plan.dependencies(index).map(|dependency| match dependency {
+                Dependency::Unit(id) => published.object(id),
+                Dependency::Object(object) => object,
+            });
+            match unit.kind {
+                UnitKind::Object(kind) => super::object::compile(worker, &unit.path, &unit.root,
+                    providers, kind, artifact, Some(inputs))
+                    .map(|value| Output::Object(Arc::new(value))),
+                UnitKind::Entry { entry, target } => super::compile_in(worker, &unit.path, &unit.root,
+                    entry, target, super::EntryOutput::Artifact(artifact), Vec::new(), providers,
+                    Some(inputs), inputs.entry_checks()).map(Output::Entry),
+            }
         }).map_err(|error| match error {
             crate::parallel::Error::Work(error) => error,
-            crate::parallel::Error::Resource(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
+            crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
         })
     }
 }
 
-// One synchronous B worker owns the same guard across observation and wait.
-// Queue pointers expire before the next host call; they never cross a lock
-// release or borrow of the protected state inside that call.
-struct GraphWorker<'graph, 'source> {
-    execution: &'graph GraphExecution<'graph, 'source>,
-    guard: Option<MutexGuard<'graph, State<'source>>>,
-    result: Option<(usize, Result<Output>)>,
-}
-
-impl GraphWorker<'_, '_> {
-    fn queue(&mut self) -> WorkQueue {
-        let state = self.guard.as_deref_mut().unwrap();
-        let failure = state.failure_rank();
-        let storage = &mut state.plan.storage;
-        WorkQueue {
-            ready: storage.ready,
-            waiting: storage.waiting,
-            following: storage.following,
-            followers: storage.followers,
-            counts: storage.counts,
-            failure,
-        }
+unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, outputs: *const c_void,
+    output: *mut c_void, error: *mut c_void) -> u32 {
+    let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
+    match graph.compile(index, &Published(outputs.cast())) {
+        Ok(value) => { unsafe { output.cast::<Output>().write(value) }; 1 }
+        Err(value) => { unsafe { error.cast::<GraphError>().write(value) }; 0 }
     }
 }
 
-unsafe extern "C" fn acquire_graph(context: *mut c_void) -> WorkQueue {
-    let worker = unsafe { &mut *context.cast::<GraphWorker<'_, '_>>() };
-    worker.guard = Some(worker.execution.state.lock().unwrap());
-    worker.queue()
+unsafe extern "C" fn move_error(target: *mut c_void, source: *mut c_void) {
+    unsafe { target.cast::<GraphError>().write(source.cast::<GraphError>().read()) };
 }
 
-unsafe extern "C" fn wait_graph(context: *mut c_void) -> WorkQueue {
-    let worker = unsafe { &mut *context.cast::<GraphWorker<'_, '_>>() };
-    let guard = worker.guard.take().unwrap();
-    worker.guard = Some(worker.execution.changed.wait(guard).unwrap());
-    worker.queue()
+unsafe extern "C" fn drop_error(error: *mut c_void) {
+    unsafe { ptr::drop_in_place(error.cast::<GraphError>()) };
 }
 
-unsafe extern "C" fn execute_unit(context: *mut c_void, index: usize) -> WorkResult {
-    let worker = unsafe { &mut *context.cast::<GraphWorker<'_, '_>>() };
-    let graph = worker.execution;
-    let state = worker.guard.take().unwrap();
-    let inputs = &graph.inputs[state.plan.capture_index(index)];
-    let providers = state.plan.dependencies(index).map(|dependency| match dependency {
-        Dependency::Unit(id) => match state.outputs[id].as_ref().unwrap() {
-            Output::Object(value) => Provider::Built(value.clone()),
-            Output::Entry(_) => unreachable!(),
-        },
-        Dependency::Object(value) => Provider::Object(value),
-    }).collect::<Vec<_>>();
-    drop(state);
-    let result = graph.compile(index, inputs, &providers);
-    let success = u32::from(result.is_ok());
-    worker.result = Some((index, result));
-    let guard = graph.state.lock().unwrap();
-    let failure = guard.failure_rank();
-    worker.guard = Some(guard);
-    WorkResult { failure, success }
+unsafe extern "C" fn system_error(error: *mut c_void, status: u32) {
+    unsafe { error.cast::<GraphError>().write(Box::new(io::Error::from_raw_os_error(status as i32))) };
 }
 
-unsafe extern "C" fn retire_unit(context: *mut c_void, keep: u32) -> WorkQueue {
-    let worker = unsafe { &mut *context.cast::<GraphWorker<'_, '_>>() };
-    let (index, result) = worker.result.take().unwrap();
-    if keep != 0 {
-        let state = worker.guard.as_deref_mut().unwrap();
-        match result {
-            Ok(output) => state.outputs[index] = Some(output),
-            Err(error) => state.failure = Some((index + 1, error)),
-        }
-    }
-    worker.queue()
+unsafe extern "C" fn drop_output(output: *mut c_void) {
+    unsafe { ptr::drop_in_place(output.cast::<Output>()) };
 }
 
-unsafe extern "C" fn release_graph(context: *mut c_void) {
-    let worker = unsafe { &mut *context.cast::<GraphWorker<'_, '_>>() };
-    worker.execution.changed.notify_all();
-    drop(worker.guard.take());
-}
 struct GraphCapture<'graph, 'source> {
     prepared: &'graph [Prepared<'source>],
     dependencies: &'graph GraphPlan<'source>,
@@ -549,26 +510,34 @@ impl Compiler {
             crate::parallel::Error::Work(error) => error,
             crate::parallel::Error::Resource(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
         })?;
+        let mut outputs = Vec::<Output>::with_capacity(units.len());
+        let mut error = MaybeUninit::<GraphError>::uninit();
+        let storage = &dependency_plan.storage;
+        let state = WorkState {
+            queue: WorkQueue { ready: storage.ready, waiting: storage.waiting, following: storage.following,
+                followers: storage.followers, counts: storage.counts },
+            lock: 0, changed: 0, failure: usize::MAX,
+            outputs: outputs.as_mut_ptr().cast(), stride: size_of::<Output>(), error: error.as_mut_ptr().cast(),
+        };
         let graph = GraphExecution {
-            compiler: self, prepared: &prepared, inputs: &inputs,
-            state: Mutex::new(State {
-                plan: dependency_plan, outputs: (0..units.len()).map(|_| None).collect(), failure: None,
-            }),
-            changed: Condvar::new(),
+            compiler: self, prepared: &prepared, inputs: &inputs, plan: dependency_plan, state: UnsafeCell::new(state),
         };
         let work = || graph.run_worker();
         thread::scope(|scope| {
             for _ in 1..units.len().min(self.workers()) {
                 if let Err(error) = thread::Builder::new().spawn_scoped(scope, &work) {
-                    graph.state.lock().unwrap().failure = Some((0, Box::new(error)));
-                    graph.changed.notify_all();
+                    let mut error = MaybeUninit::new(Box::new(error) as GraphError);
+                    unsafe { fail_worker_start(graph.state.get(), error.as_mut_ptr().cast(), WORK_HOST) };
                     break;
                 }
             }
             work();
         });
-        let state = graph.state.into_inner().unwrap();
-        if let Some((_, error)) = state.failure { return Err(error); }
-        Ok(state.outputs.into_iter().map(Option::unwrap).collect())
+        if unsafe { finish_work(graph.state.get(), units.len(), drop_output) } != 0 {
+            return Err(unsafe { error.assume_init() });
+        }
+        // The successful schedule published each final slot exactly once.
+        unsafe { outputs.set_len(units.len()) };
+        Ok(outputs)
     }
 }

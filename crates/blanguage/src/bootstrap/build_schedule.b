@@ -1,4 +1,8 @@
 module bootstrap.build_schedule;
+import blink.windows.system;
+import blink.windows.error;
+
+extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
 
 address offset(address data,u64 bytes) on cpu {
     return unsafe_address(address_bits(data)+bytes);
@@ -55,29 +59,82 @@ void complete_unit(address ready,inout u64 count,address waiting,address followe
 
 const u64 NO_UNIT=0xffffffffffffffffu64;
 
-extern "C" void run_worker(address context,WorkHost host) on cpu
- requires nonzero(host.acquire) requires nonzero(host.wait) requires nonzero(host.execute)
- requires nonzero(host.retire) requires nonzero(host.release) {
-    while (true) {
-        WorkQueue queue=host.acquire(context);
-        u64 index=NO_UNIT;
-        while (true) {
-            if (queue.failure!=NO_UNIT || unsafe_position<ScheduleCounts>(queue.counts).unfinished==0u64) { return; }
-            index=take_ready(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready);
-            if (index!=NO_UNIT) { break; }
-            queue=host.wait(context);
-        }
-        WorkResult result=host.execute(context,index);
-        bool keep=result.success!=0 || index+1u64<result.failure;
-        queue=host.retire(context,keep ? 1 : 0);
-        unsafe_position<ScheduleCounts>(queue.counts).unfinished-=1u64;
-        if (result.success!=0) {
-            UnitRange following=unsafe_position<UnitRange>(offset(queue.following,index*16u64));
-            complete_unit(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready,queue.waiting,
-                offset(queue.followers,following.start*8u64),following.count);
-        }
-        host.release(context);
+// The waiting count is no longer needed once this row owns a published output.
+const u64 PUBLISHED = 0xffffffffffffffffu64;
+
+void retain_failure(address owner,u64 rank,address error,WorkHost host) on cpu
+ requires nonzero(host.move_error) requires nonzero(host.drop_error) {
+    let previous=unsafe_position<WorkState>(owner).failure;
+    if (rank<previous) {
+        let destination=unsafe_position<WorkState>(owner).error;
+        if (previous!=NO_UNIT) { host.drop_error(destination); }
+        host.move_error(destination,error);
+        unsafe_position<WorkState>(owner).failure=rank;
+    } else {
+        host.drop_error(error);
     }
+}
+
+extern "C" void fail_worker_start(address owner,address error,WorkHost host) on cpu
+ requires nonzero(host.move_error) requires nonzero(host.drop_error) {
+    let lock=address_of(unsafe_position<WorkState>(owner).lock);
+    let changed=address_of(unsafe_position<WorkState>(owner).changed);
+    AcquireSRWLockExclusive(lock);
+    retain_failure(owner,0u64,error,host);
+    WakeAllConditionVariable(changed);
+    ReleaseSRWLockExclusive(lock);
+}
+
+extern "C" void run_worker(address owner,address context,address error,WorkHost host) on cpu
+ requires nonzero(host.execute) requires nonzero(host.move_error)
+ requires nonzero(host.drop_error) requires nonzero(host.system_error) {
+    let lock=address_of(unsafe_position<WorkState>(owner).lock);
+    let changed=address_of(unsafe_position<WorkState>(owner).changed);
+    let queue=unsafe_position<WorkState>(owner).queue;
+    let outputs=unsafe_position<WorkState>(owner).outputs;
+    let stride=unsafe_position<WorkState>(owner).stride;
+
+    AcquireSRWLockExclusive(lock);
+    while (unsafe_position<WorkState>(owner).failure==NO_UNIT &&
+           unsafe_position<ScheduleCounts>(queue.counts).unfinished!=0u64) {
+        let index=take_ready(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready);
+        if (index==NO_UNIT) {
+            if (SleepConditionVariableSRW(changed,lock,INFINITE,0)==0) {
+                host.system_error(error,GetLastError());
+                retain_failure(owner,0u64,error,host);
+                WakeAllConditionVariable(changed);
+            }
+        } else {
+            ReleaseSRWLockExclusive(lock);
+            let success=host.execute(context,index,outputs,offset(outputs,index*stride),error);
+            AcquireSRWLockExclusive(lock);
+            unsafe_position<ScheduleCounts>(queue.counts).unfinished-=1u64;
+            if (success!=0) {
+                put_word(queue.waiting,index,PUBLISHED);
+                let following=unsafe_position<UnitRange>(offset(queue.following,index*size_of<UnitRange>()));
+                complete_unit(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready,queue.waiting,
+                    offset(queue.followers,following.start*8u64),following.count);
+            } else {
+                retain_failure(owner,index+1u64,error,host);
+            }
+            WakeAllConditionVariable(changed);
+        }
+    }
+    ReleaseSRWLockExclusive(lock);
+}
+
+extern "C" u32 finish_work(address owner,u64 units,cfn<void,address> drop_output) on cpu
+ requires nonzero(drop_output) {
+    let state=unsafe_position<WorkState>(owner);
+    if (state.failure==NO_UNIT) { return 0; }
+    u64 index=0u64;
+    while (index<units) {
+        if (word(state.queue.waiting,index)==PUBLISHED) {
+            drop_output(offset(state.outputs,index*state.stride));
+        }
+        index+=1u64;
+    }
+    return 1;
 }
 
 extern "C" ResourceJob resource_job(address rows,u64 count,u64 stride,u64 ordinal) on cpu {
