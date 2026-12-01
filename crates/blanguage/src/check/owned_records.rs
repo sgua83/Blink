@@ -34,7 +34,7 @@ impl Builder<'_> {
         let components=projection::components(&value.ty,ty,offset);
         self.component_value(value,ty,&components)
     }
-    fn component_value(&self,value:&Value,ty:&Ty,components:&[usize])->Value {
+    pub(super) fn component_value(&self,value:&Value,ty:&Ty,components:&[usize])->Value {
         Value {ty:ty.clone(),regs:components.iter().map(|i|value.regs[*i]).collect(),
             proof:value.projected_proof(components),uniform:value.uniform,literal:false,
             constant:value.constant.as_ref().map(|v|components.iter().map(|i|v[*i]).collect())}

@@ -84,45 +84,72 @@ extern "C" GeometryPlan geometry_plan(GeometryBuiltin builtin,usize count,Geomet
     if (builtin==GeometryBuiltin::Normalize) { result.result_width=result.width; }
     return result;
 }
+struct GeometryOperand { u32 slot; usize component; u32 projected; u32 take; };
+
 GeometryOperand geometry_slot(u32 slot,u32 take) on cpu { return GeometryOperand(slot,0u64,0,take); }
 GeometryOperand geometry_component(u32 slot,usize component,u32 take) on cpu { return GeometryOperand(slot,component,1,take); }
+
+void load_geometry_operand(GeometryOperand operand,u32 destination,GeometryEmitter emitter) on cpu
+    requires nonzero(emitter.copy_value) requires nonzero(emitter.move_value)
+    requires nonzero(emitter.project_component) requires nonzero(emitter.release_value) {
+    if (operand.projected != 0) {
+        emitter.project_component(emitter.context,destination,operand.slot,operand.component);
+        if (operand.take != 0) { emitter.release_value(emitter.context,operand.slot); }
+    } else if (operand.take != 0) {
+        emitter.move_value(emitter.context,destination,operand.slot);
+    } else {
+        emitter.copy_value(emitter.context,destination,operand.slot);
+    }
+}
+
+void geometry_step(GeometryEmitter emitter,GeometryAction action,GeometryOperand left,GeometryOperand right,
+    u32 destination,usize width) on cpu
+    requires nonzero(emitter.emit) requires nonzero(emitter.copy_value) requires nonzero(emitter.move_value)
+    requires nonzero(emitter.project_component) requires nonzero(emitter.release_value) {
+    load_geometry_operand(left,5,emitter);
+    if (action != GeometryAction::Sqrt) { load_geometry_operand(right,6,emitter); }
+    emitter.emit(emitter.context,action,destination,width);
+}
+
 extern "C" void expand_geometry(GeometryBuiltin builtin,usize width,GeometryEmitter emitter) on cpu
-    requires nonzero(emitter.emit) requires nonzero(emitter.output) {
+    requires nonzero(emitter.emit) requires nonzero(emitter.output)
+    requires nonzero(emitter.copy_value) requires nonzero(emitter.move_value)
+    requires nonzero(emitter.project_component) requires nonzero(emitter.release_value) {
     if (builtin==GeometryBuiltin::Cross) {
         for (axis in 0..3) {
             usize i=usize((axis+1)%3);usize j=usize((axis+2)%3);
-            emitter.emit(emitter.context,GeometryStep(GeometryAction::Multiply,
-                geometry_component(0,i,0),geometry_component(1,j,0),2,1u64));
+            geometry_step(emitter,GeometryAction::Multiply,
+                geometry_component(0,i,0),geometry_component(1,j,0),2,1u64);
             u32 last=axis==2 ? 1 : 0;
-            emitter.emit(emitter.context,GeometryStep(GeometryAction::Multiply,
-                geometry_component(0,j,last),geometry_component(1,i,last),3,1u64));
-            emitter.emit(emitter.context,GeometryStep(GeometryAction::Subtract,
-                geometry_slot(2,1),geometry_slot(3,1),4,1u64));
+            geometry_step(emitter,GeometryAction::Multiply,
+                geometry_component(0,j,last),geometry_component(1,i,last),3,1u64);
+            geometry_step(emitter,GeometryAction::Subtract,
+                geometry_slot(2,1),geometry_slot(3,1),4,1u64);
             emitter.output(emitter.context,4,1);
         }
         return;
     }
     if (builtin==GeometryBuiltin::Dot) {
-        emitter.emit(emitter.context,GeometryStep(GeometryAction::Multiply,
-            geometry_slot(0,1),geometry_slot(1,1),2,width));
+        geometry_step(emitter,GeometryAction::Multiply,
+            geometry_slot(0,1),geometry_slot(1,1),2,width);
     } else {
-        emitter.emit(emitter.context,GeometryStep(GeometryAction::Multiply,
-            geometry_slot(0,0),geometry_slot(0,builtin==GeometryBuiltin::Length ? 1 : 0),2,width));
+        geometry_step(emitter,GeometryAction::Multiply,
+            geometry_slot(0,0),geometry_slot(0,builtin==GeometryBuiltin::Length ? 1 : 0),2,width);
     }
     GeometryOperand first=geometry_component(2,0u64,width==1u64 ? 1 : 0);
-    emitter.emit(emitter.context,GeometryStep(GeometryAction::Copy,first,first,3,1u64));
+    load_geometry_operand(first,3,emitter);
     usize index=1u64;
     while (index<width) {
-        emitter.emit(emitter.context,GeometryStep(GeometryAction::Add,
-            geometry_slot(3,1),geometry_component(2,index,index+1u64==width ? 1 : 0),3,1u64));
+        geometry_step(emitter,GeometryAction::Add,
+            geometry_slot(3,1),geometry_component(2,index,index+1u64==width ? 1 : 0),3,1u64);
         index+=1u64;
     }
     if (builtin!=GeometryBuiltin::Dot) {
-        emitter.emit(emitter.context,GeometryStep(GeometryAction::Sqrt,
-            geometry_slot(3,1),geometry_slot(3,1),3,1u64));
+        geometry_step(emitter,GeometryAction::Sqrt,
+            geometry_slot(3,1),geometry_slot(3,1),3,1u64);
         if (builtin==GeometryBuiltin::Normalize) {
-            emitter.emit(emitter.context,GeometryStep(GeometryAction::Divide,
-                geometry_slot(0,1),geometry_slot(3,1),3,width));
+            geometry_step(emitter,GeometryAction::Divide,
+                geometry_slot(0,1),geometry_slot(3,1),3,width);
         }
     }
     emitter.output(emitter.context,3,0);
@@ -132,6 +159,8 @@ extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,usize count,Ge
     requires nonzero(host.queries.values.numeric) requires nonzero(host.queries.values.scalar)
     requires nonzero(host.queries.values.width) requires nonzero(host.queries.same) requires nonzero(host.queries.float3)
     requires nonzero(host.emitter.emit) requires nonzero(host.emitter.output)
+    requires nonzero(host.emitter.copy_value) requires nonzero(host.emitter.move_value)
+    requires nonzero(host.emitter.project_component) requires nonzero(host.emitter.release_value)
     requires nonzero(host.uniform) requires nonzero(host.inputs) requires nonzero(host.cross) {
     GeometryPlan plan=geometry_plan(builtin,count,host.queries);
     if(plan.status!=GeometryStatus::Valid){return GeometryOutcome(plan.status,plan.side);}

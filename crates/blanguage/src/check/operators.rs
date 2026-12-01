@@ -222,16 +222,15 @@ unsafe extern "C" fn geometry_uniform(context:*const c_void,index:usize)->u32 {
     u32::from(unsafe { &*context.cast::<GeometryValues<'_,'_>>() }.args[index].uniform)
 }
 #[repr(u32)]
-enum GeometryAction { Copy,Add,Subtract,Multiply,Divide,Sqrt }
-#[repr(C)]
-#[derive(Clone,Copy)]
-struct GeometryOperand { slot:u32, component:usize, projected:u32, take:u32 }
-#[repr(C)]
-struct GeometryStep { action:GeometryAction, left:GeometryOperand, right:GeometryOperand, destination:u32, width:usize }
+enum GeometryAction { Add,Subtract,Multiply,Divide,Sqrt }
 #[repr(C)]
 struct GeometryEmitter<'a,'w> {
     context:*mut GeometryValues<'a,'w>,
-    emit:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,GeometryStep),
+    copy_value:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,u32,u32),
+    move_value:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,u32,u32),
+    project_component:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,u32,u32,usize),
+    release_value:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,u32),
+    emit:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,GeometryAction,u32,usize),
     output:unsafe extern "C" fn(*mut GeometryValues<'a,'w>,u32,u32),
 }
 #[repr(C)]
@@ -251,10 +250,10 @@ unsafe extern "C" {
 impl GeometryBuiltin {
     pub(super) fn recognize(name:&str)->Self { unsafe { source_geometry(name.as_ptr(),name.len()) } }
 }
-// These five positions hold only the actual input, product and accumulator values.
-// B decides every read, final move and emitted component during this synchronous call.
+// B selects the live input, product and accumulator slots. Slots 5 and 6
+// carry the current instruction's operands only until it consumes them.
 struct GeometryValues<'a,'w> {
-    builder:&'a mut Builder<'w>,args:Vec<Value>,slots:[Option<Value>;5],output:Option<Value>,
+    builder:&'a mut Builder<'w>,args:Vec<Value>,slots:[Option<Value>;7],output:Option<Value>,
 }
 unsafe extern "C" fn geometry_inputs(context:*mut GeometryValues<'_,'_>) {
     let values=unsafe { &mut *context };
@@ -265,36 +264,44 @@ unsafe extern "C" fn geometry_cross(context:*mut GeometryValues<'_,'_>,width:usi
     unsafe { &mut *context }.output=Some(Value {proof:bounds::Proof::default(),literal:false,
         ty:Ty::vector(Scalar::F32,width),regs:Vec::with_capacity(width),uniform:uniform!=0,constant:None});
 }
-impl GeometryValues<'_,'_> {
-    fn binary(&mut self,token:&str,operation:BinaryOp,left:Value,right:GeometryOperand,width:usize)->Value {
-        let right=self.operand(right);
-        self.builder.lower_numeric_binary(token,Ty::vector(Scalar::F32,width),&left,&right,
-            Scalar::F32,false,Some(operation),false,None,None)
-    }
-    fn operand(&mut self,operand:GeometryOperand)->Value {
-        let slot=&mut self.slots[operand.slot as usize];
-        if operand.projected!=0 {
-            let input=slot.as_ref().unwrap();
-            let value=Value { proof:bounds::Proof::default(),literal:false,ty:Ty::scalar(Scalar::F32),
-                regs:vec![input.regs[operand.component]],uniform:input.uniform,constant:None };
-            if operand.take!=0 { *slot=None; }
-            value
-        } else if operand.take!=0 { slot.take().unwrap() }
-        else { slot.as_ref().unwrap().clone() }
-    }
-}
-unsafe extern "C" fn emit_geometry(context:*mut GeometryValues<'_,'_>,step:GeometryStep) {
+unsafe extern "C" fn copy_geometry_value(context:*mut GeometryValues<'_,'_>,destination:u32,source:u32) {
     let values=unsafe { &mut *context };
-    let left=values.operand(step.left);
-    let value=match step.action {
-        GeometryAction::Copy=>left,
-        GeometryAction::Sqrt=>values.builder.lower_math(MathOp::Sqrt,vec![left],Scalar::F32,1),
-        GeometryAction::Add=>values.binary("+",BinaryOp::FAdd,left,step.right,step.width),
-        GeometryAction::Subtract=>values.binary("-",BinaryOp::FSub,left,step.right,step.width),
-        GeometryAction::Multiply=>values.binary("*",BinaryOp::FMul,left,step.right,step.width),
-        GeometryAction::Divide=>values.binary("/",BinaryOp::FDiv,left,step.right,step.width),
+    values.slots[destination as usize]=values.slots[source as usize].clone();
+}
+unsafe extern "C" fn move_geometry_value(context:*mut GeometryValues<'_,'_>,destination:u32,source:u32) {
+    let values=unsafe { &mut *context };
+    values.slots[destination as usize]=values.slots[source as usize].take();
+}
+unsafe extern "C" fn project_geometry_component(
+    context:*mut GeometryValues<'_,'_>,destination:u32,source:u32,component:usize,
+) {
+    let values=unsafe { &mut *context };
+    let input=values.slots[source as usize].as_ref().unwrap();
+    let projected=values.builder.component_value(input,&Ty::scalar(Scalar::F32),&[component]);
+    values.slots[destination as usize]=Some(projected);
+}
+unsafe extern "C" fn release_geometry_value(context:*mut GeometryValues<'_,'_>,source:u32) {
+    unsafe { &mut *context }.slots[source as usize]=None;
+}
+unsafe extern "C" fn emit_geometry(
+    context:*mut GeometryValues<'_,'_>,action:GeometryAction,destination:u32,width:usize,
+) {
+    let values=unsafe { &mut *context };
+    let left=values.slots[5].take().unwrap();
+    let (token,operation)=match action {
+        GeometryAction::Add=>("+",BinaryOp::FAdd),
+        GeometryAction::Subtract=>("-",BinaryOp::FSub),
+        GeometryAction::Multiply=>("*",BinaryOp::FMul),
+        GeometryAction::Divide=>("/",BinaryOp::FDiv),
+        GeometryAction::Sqrt=>{
+            values.slots[destination as usize]=Some(values.builder.lower_math(MathOp::Sqrt,vec![left],Scalar::F32,1));
+            return;
+        }
     };
-    values.slots[step.destination as usize]=Some(value);
+    let right=values.slots[6].take().unwrap();
+    values.slots[destination as usize]=Some(values.builder.lower_numeric_binary(
+        token,Ty::vector(Scalar::F32,width),&left,&right,Scalar::F32,false,Some(operation),false,None,None,
+    ));
 }
 unsafe extern "C" fn output_geometry(context:*mut GeometryValues<'_,'_>,slot:u32,components:u32) {
     let values=unsafe { &mut *context };
@@ -305,12 +312,14 @@ unsafe extern "C" fn output_geometry(context:*mut GeometryValues<'_,'_>,slot:u32
 impl Builder<'_> {
     pub(super) fn geometry_value(&mut self,builtin:GeometryBuiltin,values:Vec<Value>,span:Span)->Result<Value> {
         let count=values.len();
-        let mut context=GeometryValues {builder:self,args:values,slots:[None,None,None,None,None],output:None};
+        let mut context=GeometryValues {builder:self,args:values,slots:std::array::from_fn(|_|None),output:None};
         let pointer=std::ptr::from_mut(&mut context);
         let outcome=unsafe { source_geometry_value(builtin,count,GeometryHost {
             queries:GeometryQueries {values:MathQueries {context:pointer.cast(),numeric:geometry_numeric,
                 scalar:geometry_scalar,width:geometry_width},same:geometry_same,float3:geometry_float3},
-            emitter:GeometryEmitter {context:pointer,emit:emit_geometry,output:output_geometry},
+            emitter:GeometryEmitter {context:pointer,copy_value:copy_geometry_value,move_value:move_geometry_value,
+                project_component:project_geometry_component,release_value:release_geometry_value,
+                emit:emit_geometry,output:output_geometry},
             uniform:geometry_uniform,inputs:geometry_inputs,cross:geometry_cross,
         }) };
         match outcome.status {

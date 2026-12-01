@@ -50,18 +50,20 @@ extern "C" GeometryPlan geometry_plan(GeometryBuiltin builtin,usize count,Geomet
     requires nonzero(queries.values.numeric) requires nonzero(queries.values.scalar)
     requires nonzero(queries.values.width) requires nonzero(queries.same) requires nonzero(queries.float3);
 
-enum GeometryAction:u32 { Copy=0; Add=1; Subtract=2; Multiply=3; Divide=4; Sqrt=5; };
-struct GeometryOperand { u32 slot; usize component; u32 projected; u32 take; };
-struct GeometryStep {
-    GeometryAction action; GeometryOperand left; GeometryOperand right; u32 destination; usize width;
-};
+enum GeometryAction:u32 { Add=0; Subtract=1; Multiply=2; Divide=3; Sqrt=4; };
 struct GeometryEmitter {
     address context;
-    cfn<void,address,GeometryStep> emit;
+    cfn<void,address,u32,u32> copy_value;
+    cfn<void,address,u32,u32> move_value;
+    cfn<void,address,u32,u32,usize> project_component;
+    cfn<void,address,u32> release_value;
+    cfn<void,address,GeometryAction,u32,usize> emit;
     cfn<void,address,u32,u32> output;
 };
 extern "C" void expand_geometry(GeometryBuiltin builtin,usize width,GeometryEmitter emitter) on cpu
-    requires nonzero(emitter.emit) requires nonzero(emitter.output);
+    requires nonzero(emitter.emit) requires nonzero(emitter.output)
+    requires nonzero(emitter.copy_value) requires nonzero(emitter.move_value)
+    requires nonzero(emitter.project_component) requires nonzero(emitter.release_value);
 struct GeometryOutcome {GeometryStatus status;u32 side;};
 struct GeometryHost {
     GeometryQueries queries;
@@ -74,6 +76,8 @@ extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,usize count,Ge
     requires nonzero(host.queries.values.numeric) requires nonzero(host.queries.values.scalar)
     requires nonzero(host.queries.values.width) requires nonzero(host.queries.same) requires nonzero(host.queries.float3)
     requires nonzero(host.emitter.emit) requires nonzero(host.emitter.output)
+    requires nonzero(host.emitter.copy_value) requires nonzero(host.emitter.move_value)
+    requires nonzero(host.emitter.project_component) requires nonzero(host.emitter.release_value)
     requires nonzero(host.uniform) requires nonzero(host.inputs) requires nonzero(host.cross);
 
 enum FixedProjectionKind:u32 { Components=0; Vector=1; Array=2; };
