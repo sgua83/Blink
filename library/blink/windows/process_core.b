@@ -1,6 +1,10 @@
 module blink.windows.process_core;
 
 extern "C" address GetCommandLineW() on cpu from "KERNEL32.dll";
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
 
 u16 command_line_at(CommandLineSpan line,u32 index) on cpu {
     return unsafe_position<u16>(unsafe_address(address_bits(line.data)+usize(index)*2));
@@ -74,55 +78,79 @@ CommandLineState command_line_unit(CommandLineSpan line,CommandLineState state,b
     return current;
 }
 
-extern "C" CommandLineSizes blink_process_arguments_size(CommandLineSpan line) on cpu {
-    u32 cursor=0;
-    u32 units=0;
-    u32 arguments=0;
-    bool first=true;
-    while (first || cursor<line.length) {
-        if (!first) {
-            while (cursor<line.length) {
-                u16 unit=command_line_at(line,cursor);
-                if (unit != u16(32) && unit != u16(9)) { break; }
-                cursor+=1;
-            }
-            if (cursor == line.length) { break; }
-        }
-        CommandLineState state=CommandLineState(cursor,false,0,false,u16(0),false);
-        while (true) {
-            state=command_line_unit(line,state,first);
-            if (state.ended) { break; }
-            units+=1;
-        }
-        cursor=state.next;
-        arguments+=1;
-        first=false;
+u32 command_line_skip_space(CommandLineSpan line, u32 start) on cpu {
+    u32 cursor = start;
+    while (cursor < line.length) {
+        u16 unit = command_line_at(line, cursor);
+        if (unit != u16(32) && unit != u16(9)) { break; }
+        cursor += 1;
     }
-    return CommandLineSizes(units,arguments);
+    return cursor;
 }
 
-extern "C" void blink_process_arguments_write(CommandLineSpan line,CommandLineSizes sizes,
-    address units,address ranges) on cpu {
-    u32 cursor=0;
-    u32 written=0;
-    for (range_index in 0..sizes.arguments) {
-        bool first=range_index == 0;
-        if (!first) {
-            while (cursor<line.length) {
-                u16 unit=command_line_at(line,cursor);
-                if (unit != u16(32) && unit != u16(9)) { break; }
-                cursor+=1;
-            }
+struct DecodedArgument { u32 next; u32 length; };
+
+DecodedArgument decode_argument<const Store:u32>(
+    CommandLineSpan line, u32 start, bool first, address output
+) on cpu {
+    CommandLineState state = CommandLineState(start, false, 0, false, u16(0), false);
+    u32 length = 0;
+    while (true) {
+        state = command_line_unit(line, state, first);
+        if (state.ended) { return DecodedArgument(state.next, length); }
+        if (Store != 0) {
+            unsafe_position<u16>(unsafe_address(address_bits(output) + usize(length) * 2)) = state.unit;
         }
-        CommandLineState state=CommandLineState(cursor,false,0,false,u16(0),false);
-        u32 start=written;
-        for (index in written..sizes.units) {
-            state=command_line_unit(line,state,first);
-            if (state.ended) { break; }
-            unsafe_position<u16>(unsafe_address(address_bits(units)+usize(index)*2))=state.unit;
-            written=index+1;
-        }
-        cursor=state.next;
-        unsafe_position<ArgumentRange>(unsafe_address(address_bits(ranges)+usize(range_index)*size_of<ArgumentRange>()))=ArgumentRange(start,written-start);
+        length += 1;
     }
+}
+
+extern "C" CommandLineSizes blink_process_arguments_size(CommandLineSpan line) on cpu {
+    DecodedArgument item = decode_argument<0>(line, 0, true, address());
+    u32 units = item.length;
+    u32 arguments = 1;
+    u32 cursor = command_line_skip_space(line, item.next);
+    while (cursor < line.length) {
+        item = decode_argument<0>(line, cursor, false, address());
+        units += item.length;
+        arguments += 1;
+        cursor = command_line_skip_space(line, item.next);
+    }
+    return CommandLineSizes(units, arguments);
+}
+
+extern "C" void blink_process_arguments_write(
+    CommandLineSpan line, CommandLineSizes sizes, address units, address ranges
+) on cpu {
+    u32 cursor = 0;
+    u32 written = 0;
+    for (index in 0..sizes.arguments) {
+        address output = unsafe_address(address_bits(units) + usize(written) * 2);
+        DecodedArgument item = decode_argument<1>(line, cursor, index == 0, output);
+        unsafe_position<ArgumentRange>(
+            unsafe_address(address_bits(ranges) + usize(index) * size_of<ArgumentRange>())
+        ) = ArgumentRange(written, item.length);
+        written += item.length;
+        cursor = command_line_skip_space(line, item.next);
+    }
+}
+
+extern "C" void blink_process_arguments_visit(
+    address context, cfn<void,address,CommandLineSpan> accept
+) on cpu requires nonzero(accept) {
+    CommandLineSpan line = blink_process_command_line();
+    DecodedArgument executable = decode_argument<0>(line, 0, true, address());
+    u32 cursor = command_line_skip_space(line, executable.next);
+    if (cursor == line.length) { return; }
+
+    handle heap = GetProcessHeap();
+    address scratch = HeapAlloc(heap, 0, usize(line.length - cursor) * 2);
+    if (scratch == address()) { abort(); }
+
+    while (cursor < line.length) {
+        DecodedArgument item = decode_argument<1>(line, cursor, false, scratch);
+        accept(context, CommandLineSpan(scratch, item.length));
+        cursor = command_line_skip_space(line, item.next);
+    }
+    HeapFree(heap, 0, scratch);
 }

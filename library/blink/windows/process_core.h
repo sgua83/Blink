@@ -14,3 +14,9 @@ extern "C" CommandLineSizes blink_process_arguments_size(CommandLineSpan line) o
 // empty units are not accessed. No pointer is retained or released here.
 extern "C" void blink_process_arguments_write(CommandLineSpan line,CommandLineSizes sizes,
     address units,address ranges) on cpu;
+
+// Visit arguments after argv[0] in Windows command line order. Each UTF-16
+// span is borrowed only for its synchronous callback.
+extern "C" void blink_process_arguments_visit(
+    address context, cfn<void,address,CommandLineSpan> accept
+) on cpu requires nonzero(accept);
