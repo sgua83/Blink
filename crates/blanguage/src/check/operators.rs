@@ -645,11 +645,11 @@ enum MathPreparationStatus { Valid,Arity,Type }
 #[repr(C)]
 struct MathPreparation { status:MathPreparationStatus,path:MathPath,pair:u32 }
 #[repr(u32)]
-enum MathAction { IntegerProof,IntegerConstant,KnownOrigin,CompareMinimum,CompareMaximum,Select,FloatBegin,FloatInput,FloatEnd,FloatingProof }
+enum MathAction { IntegerProof,IntegerConstant,KnownOrigin,CompareMinimum,CompareMaximum,Select,FloatBegin,FloatInput,FloatEnd,FloatingProof,InputPreserve,ResultPreserve }
 #[repr(C)]
 struct MathValueFacts { width:usize,literal:u32,uniform:u32 }
 #[repr(C)]
-struct MathStep { action:MathAction,component:usize,left:usize,right:usize }
+struct MathStep { action:MathAction,component:usize,left:usize,right:usize,float_preserve:u32 }
 #[repr(C)]
 struct MathEmitter<'a,'w> {
     context:*mut MathValues<'a,'w>,
@@ -664,7 +664,7 @@ unsafe extern "C" {
     #[link_name="bootstrap.operator_types::math_shape"]
     fn source_math_shape(path:MathPath,count:usize,queries:MathQueries)->MathShape;
     #[link_name="bootstrap.operator_types::expand_math"]
-    fn expand_math(path:MathPath,count:usize,width:usize,emitter:MathEmitter<'_,'_>)->MathOutcome;
+    fn expand_math(path:MathPath,operation:u32,count:usize,width:usize,emitter:MathEmitter<'_,'_>)->MathOutcome;
 }
 struct MathValues<'a,'w> {
     builder:&'a mut Builder<'w>,name:&'a str,args:Vec<Value>,operation:Option<MathOp>,scalar:Scalar,width:usize,
@@ -725,13 +725,13 @@ unsafe extern "C" fn math_action(context:*mut MathValues<'_,'_>,step:MathStep)->
             let op = values.operation.unwrap();
             let instruction = values.builder.code.len();
             values.builder.emit(InstKind::Math { dst, op, args: std::mem::take(&mut values.current) });
-            // Floor maps normal finite inputs to finite integers, including positive zero.
-            if op == MathOp::Floor {
-                values.builder.code[instruction].float_preserve = values.args[0].requires_float_preserve(step.component);
-            }
+            values.builder.code[instruction].float_preserve = step.float_preserve!=0;
             values.registers.push(dst);
         },
         MathAction::FloatingProof=>values.proof=Some(bounds::math(values.operation.unwrap(),&values.args)),
+        MathAction::InputPreserve=>return usize::from(values.args[0].requires_float_preserve(step.component)),
+        MathAction::ResultPreserve=>return usize::from(values.proof.as_ref().unwrap()
+            .result_requires_float_preserve(values.scalar,step.component)),
     }
     0
 }
@@ -763,7 +763,7 @@ impl Builder<'_> {
         let count=args.len();
         let mut values=MathValues { builder:self,name,args,operation,scalar,width,ty:Some(Ty::vector(scalar,width)),proof:None,known:None,
             comparison:None,registers:Vec::new(),current:Vec::new(),pending:None,first:0,output:None };
-        let outcome=unsafe { expand_math(path,count,width,MathEmitter {context:&mut values,value:math_value_facts,action:math_action}) };
+        let outcome=unsafe { expand_math(path,operation.map_or(u32::MAX,|op|op as u32),count,width,MathEmitter {context:&mut values,value:math_value_facts,action:math_action}) };
         if outcome.constant!=0 {
             let mut value=values.output.unwrap();value.literal=outcome.literal!=0;value.uniform=outcome.uniform!=0;value
         } else { Value {proof:values.proof.unwrap(),literal:outcome.literal!=0,ty:values.ty.unwrap(),regs:values.registers,

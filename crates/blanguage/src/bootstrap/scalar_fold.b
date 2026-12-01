@@ -786,6 +786,14 @@ extern "C" void proof_component_observation(u32 scalar, ProofComponentInput inpu
     }
 }
 
+f64 sqrt_endpoint(f64 value, bool lower) on cpu {
+    f64 root = sqrt(value);
+    // Vulkan sqrt inherits inverse sqrt (2 ULP) and division (2.5 ULP).
+    // Five single-precision relative ULPs also enclose the CPU endpoint.
+    f64 error = float_multiply_up(root, 5.0f64 * fp_power(-23));
+    return lower ? -float_add_up(-root, error) : float_add_up(root, error);
+}
+
 extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
     ProofComponentInput left, ProofComponentInput right) on cpu {
     u32 width = scalar_storage_bits(scalar);
@@ -802,6 +810,9 @@ extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
     } else if (operation == BuiltinMath::Abs) {
         lower = a.lower <= 0.0f64 && a.upper >= 0.0f64 ? 0.0f64 : fp_min(fp_abs(a.lower), fp_abs(a.upper));
         upper = fp_max(fp_abs(a.lower), fp_abs(a.upper));
+    } else if (operation == BuiltinMath::Sqrt && a.lower >= fp_normal(width)) {
+        lower = sqrt_endpoint(a.lower, true);
+        upper = sqrt_endpoint(a.upper, false);
     } else if (operation == BuiltinMath::Floor) {
         lower = fp_floor(a.lower);
         upper = fp_floor(a.upper);

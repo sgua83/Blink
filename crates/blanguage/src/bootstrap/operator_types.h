@@ -250,17 +250,17 @@ extern "C" MathShape math_shape(MathPath path,usize count,MathQueries queries) o
     requires nonzero(queries.scalar) requires nonzero(queries.width);
 enum MathAction:u32 {
     IntegerProof=0; IntegerConstant=1; KnownOrigin=2; CompareMinimum=3; CompareMaximum=4;
-    Select=5; FloatBegin=6; FloatInput=7; FloatEnd=8; FloatingProof=9;
+    Select=5; FloatBegin=6; FloatInput=7; FloatEnd=8; FloatingProof=9; InputPreserve=10; ResultPreserve=11;
 };
 struct MathValueFacts { usize width; u32 literal; u32 uniform; };
-struct MathStep { MathAction action; usize component; usize left; usize right; };
+struct MathStep { MathAction action; usize component; usize left; usize right; u32 float_preserve; };
 struct MathEmitter {
     address context;
     cfn<MathValueFacts,address,usize> ensures memory(read) value;
     cfn<usize,address,MathStep> action;
 };
 struct MathOutcome { u32 constant; u32 literal; u32 uniform; };
-extern "C" MathOutcome expand_math(MathPath path,usize count,usize width,MathEmitter emitter) on cpu
+extern "C" MathOutcome expand_math(MathPath path,u32 operation,usize count,usize width,MathEmitter emitter) on cpu
     requires nonzero(emitter.value) requires nonzero(emitter.action);
 
 

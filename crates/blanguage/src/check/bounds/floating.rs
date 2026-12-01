@@ -30,11 +30,13 @@ impl Proof {
         &self, scalar: Scalar, component: usize, a: &Value, b: &Value, comparison: bool,
     ) -> bool {
         a.requires_float_preserve(component) || b.requires_float_preserve(component)
-            || (!comparison && unsafe {
-                let input = ProofComponentInput::new(self.interval_source(component), None);
-                let domains = self.domains.get(component).map_or(std::ptr::null(), std::ptr::from_ref);
-                ranges_require_preserve(scalar as u32, input, domains)
-            })
+            || (!comparison && self.result_requires_float_preserve(scalar, component))
+    }
+
+    pub(in crate::check) fn result_requires_float_preserve(&self, scalar: Scalar, component: usize) -> bool {
+        let input = ProofComponentInput::new(self.interval_source(component), None);
+        let domains = self.domains.get(component).map_or(std::ptr::null(), std::ptr::from_ref);
+        unsafe { ranges_require_preserve(scalar as u32, input, domains) }
     }
 }
 
