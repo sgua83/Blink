@@ -73,6 +73,15 @@ struct HostFilePart { address data; usize bytes; };
 extern "C" HostWriteResult write_object_stack_report(UnitSpan input, UnitSpan output, UnitSpan parent,
     address context, cfn<HostFilePart,address> render) on cpu requires nonzero(render);
 
+struct ReportFile { UnitSpan path; handle file; };
+
+// A false result leaves the consumer's diagnostic in its context.
+extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan output, UnitSpan parent,
+    address context, cfn<bool,address,SourceBytes> accept, cfn<HostFilePart,address> render,
+    write HostWriteResult written) on cpu
+    requires nonzero(accept) requires nonzero(render)
+    ensures initialized(written, returned);
+
 struct LinkBindings { MetadataBytes header; MetadataBytes rust; MetadataBytes prefix; };
 enum LinkOutputFailure:u32 { None=0; Native=1; MissingArchive=2; LibraryName=3; NoProduct=4; };
 struct LinkOutputResult { HostWriteResult written; LinkOutputFailure failure; };

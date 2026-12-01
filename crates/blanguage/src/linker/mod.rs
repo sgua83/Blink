@@ -27,11 +27,7 @@ fn read_inputs<Bytes: ReadSection>(
 ) -> Result<Inputs<'static, Bytes>> {
     let mut inputs = Inputs { sources: Vec::new(), libraries: Vec::new() };
     for source in bytes {
-        source?.decode_input(
-            stack_output,
-            |object| inputs.sources.push(Source::Owned(object)),
-            |library| inputs.libraries.push(library),
-        )?;
+        inputs.read(source?, stack_output)?;
     }
     Ok(inputs)
 }
@@ -42,6 +38,13 @@ struct Inputs<'a, Bytes> {
 }
 
 impl<Payload: ReadSection> Inputs<'_, Payload> {
+    fn read(&mut self, source: ObjectBytes, stack_output: bool) -> Result<()> {
+        source.decode_input(
+            stack_output,
+            |object| self.sources.push(Source::Owned(object)),
+            |library| self.libraries.push(library),
+        )
+    }
     fn push(&mut self, input: Input) {
         match input {
             Input::Object(object) => self.sources.push(Source::Owned(Payload::from_generated(object))),
@@ -113,18 +116,72 @@ pub fn stack_report_inputs(inputs: &[impl AsRef<Path>], budget: Option<u64>) -> 
     stack_report(read_inputs(bytes, true)?, budget)
 }
 
-/// Read each input through the handle held until the report has been written.
+/// The B host holds each input open for shared reading through report publication.
 pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Option<u64>) -> Result<()> {
-    use crate::file_bytes;
+    use crate::{
+        file_bytes::{FileBytes, HostFilePart, HostWriteResult, host_path},
+        source_path::UnitSpan,
+    };
+    use std::{ffi::c_void, mem::MaybeUninit, ptr};
 
-    let input_files = inputs.iter().map(|path| file_bytes::open_shared_read(path.as_ref()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let report = stack_report(read_inputs(input_files.iter().map(ObjectBytes::capture), true)?, budget)?;
-    if let Some(parent) = output.parent() {
-        file_bytes::create_dir_all(parent)?;
+    #[repr(C)]
+    struct ReportFile {
+        path: UnitSpan,
+        file: *mut c_void,
     }
-    file_bytes::write(output, report.as_bytes())?;
-    Ok(())
+    struct Report {
+        inputs: Inputs<'static, usize>,
+        budget: Option<u64>,
+        text: Result<String>,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.host_sdk::write_disk_stack_report"]
+        fn write_disk_stack_report(
+            files: *mut ReportFile, count: usize, output: UnitSpan, parent: UnitSpan,
+            context: *mut c_void, accept: unsafe extern "C" fn(*mut c_void, FileBytes) -> bool,
+            render: unsafe extern "C" fn(*mut c_void) -> HostFilePart,
+            written: *mut HostWriteResult,
+        ) -> bool;
+    }
+    unsafe extern "C" fn accept(context: *mut c_void, bytes: FileBytes) -> bool {
+        let report = unsafe { &mut *context.cast::<Report>() };
+        let result = bytes.into_result().map(ObjectBytes::captured).map_err(Into::into)
+            .and_then(|source| report.inputs.read(source, true));
+        if let Err(error) = result {
+            report.text = Err(error);
+            return false;
+        }
+        true
+    }
+    unsafe extern "C" fn render(context: *mut c_void) -> HostFilePart {
+        let report = unsafe { &mut *context.cast::<Report>() };
+        let inputs = std::mem::replace(&mut report.inputs, Inputs { sources: Vec::new(), libraries: Vec::new() });
+        report.text = stack_report(inputs, report.budget);
+        report.text.as_ref().map_or_else(|_| HostFilePart::absent(), |text| text.as_bytes().into())
+    }
+
+    let paths = inputs.iter().map(|path| host_path(path.as_ref())).collect::<std::io::Result<Vec<_>>>()?;
+    let mut files: Vec<_> = paths.iter().map(|path| ReportFile {
+        path: UnitSpan::of(&path[..path.len() - 1]),
+        file: ptr::null_mut(),
+    }).collect();
+    let parent = host_path(output.parent().unwrap_or(Path::new("")))?;
+    let output = host_path(output)?;
+    let mut report = Report { inputs: Inputs { sources: Vec::new(), libraries: Vec::new() }, budget, text: Ok(String::new()) };
+    let mut written = MaybeUninit::uninit();
+    // B owns the opened handles and synchronously hands each source to accept.
+    // A false result leaves the diagnostic from accept or render in report.text.
+    let completed = unsafe {
+        write_disk_stack_report(
+            files.as_mut_ptr(), files.len(), UnitSpan::of(&output[..output.len() - 1]),
+            UnitSpan::of(&parent[..parent.len() - 1]), ptr::from_mut(&mut report).cast(),
+            accept, render, written.as_mut_ptr(),
+        )
+    };
+    if completed {
+        unsafe { written.assume_init() }.into_result()?;
+    }
+    report.text.map(|_| ())
 }
 
 fn stack_report(inputs: Inputs<'_, usize>, budget: Option<u64>) -> Result<String> {

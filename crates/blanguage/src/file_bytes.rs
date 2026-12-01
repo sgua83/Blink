@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, RawHandle},
+        io::{FromRawHandle, RawHandle},
     },
     path::Path,
 };
@@ -69,6 +69,12 @@ pub(crate) struct HostFilePart {
     bytes: usize,
 }
 
+impl HostFilePart {
+    pub(crate) fn absent() -> Self {
+        Self { data: std::ptr::null(), bytes: 0 }
+    }
+}
+
 impl From<&[u8]> for HostFilePart {
     fn from(bytes: &[u8]) -> Self {
         Self { data: bytes.as_ptr(), bytes: bytes.len() }
@@ -101,8 +107,6 @@ unsafe extern "C" {
     fn write_host_output(path: *const u16, units: usize, data: *const u8, bytes: usize) -> HostWriteResult;
     #[link_name = "bootstrap.host_sdk::create_host_output"]
     fn create_host_output(path: *const u16, units: usize, data: *const u8, bytes: usize) -> HostWriteResult;
-    #[link_name = "bootstrap.ast_storage::read_source"]
-    fn read_source(file: RawHandle) -> FileBytes;
     #[link_name = "bootstrap.ast_storage::release_source"]
     fn release_source(data: *mut u8) -> i32;
 }
@@ -132,10 +136,6 @@ impl FileBytes {
             return Err(io::Error::from_raw_os_error(read.open_status as i32));
         }
         Ok(read.bytes)
-    }
-
-    pub(crate) fn read(file: &File) -> io::Result<Self> {
-        unsafe { read_source(file.as_raw_handle()) }.into_result()
     }
 
     pub(crate) fn into_result(self) -> io::Result<Self> {

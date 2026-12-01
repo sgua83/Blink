@@ -2,7 +2,7 @@
 use super::{identity, publish, Result};
 use crate::{file_bytes::{host_path, HostFilePart, HostWriteResult}, module::{CompiledInterface, Imports},
     object::Object, source_path::{self, UnitSpan}};
-use std::{fs, io::{ErrorKind, Error}, path::{Path, PathBuf}};
+use std::{io::Error, path::{Path, PathBuf}};
 /// 与现有三个-c分支相同的产物选择。
 #[derive(Clone, Copy)]
 pub enum ObjectKind<'a> {
@@ -136,26 +136,21 @@ fn compile_importing(
         worker.compiler().max_parameter_bytes(), &world, &module, matches!(kind, ObjectKind::Module(_)))?;
     let runtime = !matches!(kind, ObjectKind::Module(_));
     let mut libraries = None;
-    match output.replace_existing.then(|| fs::File::open(&artifact)) {
-        Some(Ok(file)) => {
-            let bytes = crate::object::ObjectBytes::capture(&file).map_err(error)?;
-            let reader = crate::object::ObjectReader::new(&bytes).map_err(error)?;
-            if let Some(bytes) = reader.build_inputs().map_err(error)? {
-                if let Some(stored) = identity::match_source(bytes, &source)? {
-                    let inputs = reader.reuse_inputs().map_err(error)?;
-                    if stored.matches_object(definitions, imported, inputs.imports(), || {
-                        let actual = crate::object::runtime_libraries(worker).map_err(error)?;
-                        let digest = crate::object::runtime_fingerprint(&actual);
-                        libraries = Some(actual);
-                        Ok(digest)
-                    })? && let Some(object) = inputs.restore().map_err(error)? {
-                        return Ok(ObjectCompilation { object, artifact, reused: true });
-                    }
+    if output.replace_existing && let Some(bytes) = crate::object::ObjectBytes::read_optional(&artifact)? {
+        let reader = crate::object::ObjectReader::new(&bytes).map_err(error)?;
+        if let Some(bytes) = reader.build_inputs().map_err(error)? {
+            if let Some(stored) = identity::match_source(bytes, &source)? {
+                let inputs = reader.reuse_inputs().map_err(error)?;
+                if stored.matches_object(definitions, imported, inputs.imports(), || {
+                    let actual = crate::object::runtime_libraries(worker).map_err(error)?;
+                    let digest = crate::object::runtime_fingerprint(&actual);
+                    libraries = Some(actual);
+                    Ok(digest)
+                })? && let Some(object) = inputs.restore().map_err(error)? {
+                    return Ok(ObjectCompilation { object, artifact, reused: true });
                 }
             }
         }
-        Some(Err(value)) if value.kind() != ErrorKind::NotFound => return Err(value.into()),
-        _ => {}
     }
     let object = match kind {
         ObjectKind::Module(_) => {

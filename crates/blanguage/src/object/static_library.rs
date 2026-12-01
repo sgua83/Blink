@@ -1,7 +1,7 @@
 //! 标准 COFF 静态库保存原对象；目录归库所有，实际符号绑定仍归链接器。
 use super::{Kind, Object, ReadSection, Result, coff};
 use crate::{file_bytes::FileBytes, module::CompiledInterface};
-use std::{borrow::Cow, ffi::c_void, fs::File, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
+use std::{borrow::Cow, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
 fn has_signature(bytes: &[u8]) -> bool {
     unsafe { archive_has_signature(bytes.as_ptr(), bytes.len()) }
 }
@@ -87,13 +87,16 @@ pub(crate) struct ObjectBytes {
 
 impl ObjectBytes {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        Self::capture(&File::open(path)?)
+        Ok(Self::captured(FileBytes::read_path(path)?))
     }
 
-    pub(crate) fn capture(file: &File) -> Result<Self> {
-        let bytes = FileBytes::read(file)?;
+    pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<Self>> {
+        FileBytes::read_optional_path(path).map(|bytes| bytes.map(Self::captured))
+    }
+
+    pub(crate) fn captured(bytes: FileBytes) -> Self {
         let range = 0..bytes.len();
-        Ok(Self { storage: Storage::Captured(Arc::new(bytes)), range })
+        Self { storage: Storage::Captured(Arc::new(bytes)), range }
     }
 
     pub(crate) fn decode_input<Bytes: ReadSection, Output>(

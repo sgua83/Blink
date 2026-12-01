@@ -455,6 +455,60 @@ extern "C" HostWriteResult write_object_stack_report(UnitSpan input, UnitSpan ou
     return written;
 }
 
+address report_file_at(address files, usize index) on cpu {
+    return unsafe_address(address_bits(files) + index * size_of<ReportFile>());
+}
+
+extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan output, UnitSpan parent,
+    address context, cfn<bool,address,SourceBytes> accept, cfn<HostFilePart,address> render,
+    write HostWriteResult written) on cpu
+    requires nonzero(accept) requires nonzero(render)
+    ensures initialized(written, returned) {
+    usize opened = 0u64;
+    HostWriteResult result = HostWriteResult(HostWriteKind::Written, 0);
+    while (opened < count) {
+        address slot = report_file_at(files, opened);
+        UnitSpan path = unsafe_position<ReportFile>(slot).path;
+        HostFileOpen source = open_shared_read(path.data, path.length);
+        if (source.status != 0) {
+            result = HostWriteResult(HostWriteKind::OpenError, source.status);
+            break;
+        }
+        unsafe_position<ReportFile>(slot).file = source.file;
+        opened += 1u64;
+    }
+
+    bool completed = true;
+    if (opened == count) {
+        usize input = 0u64;
+        while (input < count) {
+            SourceBytes data = read_source(unsafe_position<ReportFile>(report_file_at(files, input)).file);
+            if (!accept(context, data)) {
+                completed = false;
+                break;
+            }
+            input += 1u64;
+        }
+        if (completed) {
+            HostFilePart report = render(context);
+            completed = report.data != address();
+            if (completed) {
+                u32 status = create_output_directories(parent.data, parent.length);
+                result = status == 0
+                    ? write_host_output(output.data, output.length, report.data, report.bytes)
+                    : HostWriteResult(HostWriteKind::OpenError, status);
+            }
+        }
+    }
+
+    while (opened != 0u64) {
+        opened -= 1u64;
+        CloseHandle(unsafe_position<ReportFile>(report_file_at(files, opened)).file);
+    }
+    if (completed) { written = result; }
+    return completed;
+}
+
 LinkOutputResult link_output_result(LinkOutputFailure failure) on cpu {
     return LinkOutputResult(HostWriteResult(HostWriteKind::Written, 0), failure);
 }
