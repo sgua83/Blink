@@ -33,7 +33,6 @@ pub(super) struct ScalarHost {
     mark: unsafe extern "C" fn(Slot) -> ScalarCursor,
     publish: unsafe extern "C" fn(Slot, *const Inst, ScalarCursor),
     addresses: operands::IndexedAddressHost,
-    local: unsafe extern "C" fn(*const c_void, usize) -> MoveLocation,
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
     literals: *mut LiteralUses,
@@ -72,8 +71,7 @@ impl ScalarHost {
         Self {
             mark: mark_scalar,
             publish: publish_scalar,
-            addresses: operands::scalar_body_addresses(slot, e.registers, e.workgroup, tiles),
-            local: operands::scalar_body_local,
+            addresses: operands::scalar_body_addresses(slot, e.allocation.positions, e.registers, e.workgroup, tiles),
             reserve: reserve_scalar,
             commit: commit_scalar,
             literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },

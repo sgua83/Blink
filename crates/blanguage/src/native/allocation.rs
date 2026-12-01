@@ -20,7 +20,7 @@ pub(super) struct ColorLayout {
 
 #[repr(C)]
 pub(super) struct Allocation {
-    positions: ColorPositions,
+    pub(super) positions: ColorPositions,
     layout: ColorLayout,
 }
 #[repr(C)]
