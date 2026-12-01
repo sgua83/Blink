@@ -256,15 +256,6 @@ extern "C" PageAddress prepare_page(PageInputs input, u32 result_pointer, Scalar
 // A nonzero step ID adds a second pointer from the same physical address.
 // The emitter owns the next ID and up to 118 output words.
 extern "C" PageAddressResult page_address(PageAddress input, u32 step, address body) on cpu;
-struct RecordCopy {
-    PageAddress source;
-    u32 target_descriptor;
-    u32 unit_type;
-    u32 unit_bytes;
-    u32 count;
-    u32 step;
-};
-
 enum PayloadAccess:u32 { Words=0; Local=1; Physical=2; };
 struct PayloadEmission {
     PayloadAccess access;
@@ -753,18 +744,6 @@ struct DispatchScalars {
     u32 one;
 };
 
-struct ScatterInput {
-    PageAddress flag;
-    u32 count;
-    u32 active;
-    u32 bool_type;
-    u32 prefix_descriptor;
-};
-
-// Record copy is absent for a zero-byte record. Both calls write directly to
-// the shader body and return its next ID and final active-merge label.
-extern "C" StageWords encode_record_scatter(ScatterInput input, address record_copy,
-    u32 count_descriptor, u32 count_word, address body) on cpu;
 struct SortRankEmission {
     PageAddress source;
     PageAddress totals;
@@ -793,20 +772,6 @@ struct SortRankEmission {
 };
 struct StageWords { u64 words; u32 next; u32 label; };
 extern "C" u64 workgroup_barrier(address body, u64 at, u32 scope, u32 semantics) on cpu;
-
-struct SortKeyInput {
-    PageInputs target;
-    PageInputs source;
-    BuiltinScalar scalar;
-    u32 descending;
-    u32 first;
-    u32 active;
-};
-
-extern "C" u32 sort_initialize(SortKeyInput input, ScalarHost host) on cpu
-   ;
-
-extern "C" StageWords encode_sort_gather(PageAddress indices, address layout, u32 active, address body) on cpu;
 
 struct PrefixIndexEmission {
     u32 uint_type;
@@ -937,6 +902,7 @@ struct ShaderBodyInput {
     u32 tile_scope;
     address ordinary_scan;
     Node source_operation;
+    Span buffers;
     Host ir;
     usize selection_source;
     usize selection_target;
@@ -950,13 +916,13 @@ struct ShaderBodyInput {
     u32 shared_pointer;
     array<u32,2> rank_inputs;
     u32 ballot_type;
-    u32 sort_shift;
+    usize sort_parameter;
 };
 enum BodyStep:u32 {
-    Invariants=4; SortKey=9; SortGather=10;
+    Invariants=4;
     SegmentedScan=14; SegmentedAdd=15; SegmentedRoot=16;
     CustomSegmented=17; CustomScan=18; CustomScanAdd=19; CustomReduce=20; Reduce=21;
-    SegmentedReduce=22; SegmentedReduceAdd=23; CompactScatter=24; TileInput=25; TilePhases=26;
+    SegmentedReduce=22; SegmentedReduceAdd=23; TileInput=25; TilePhases=26;
     Map=28;
 };
 struct CustomCollective {

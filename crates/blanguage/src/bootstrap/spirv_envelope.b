@@ -1091,9 +1091,25 @@ extern "C" PageAddressResult page_address(PageAddress input, u32 step, address b
 
 struct StageCursor { address body; u64 words; u32 next; };
 
-void copy_record(inout StageCursor out, address layout, u32 source_index, u32 target_index) on cpu {
-    if (address_bits(layout) == 0) { return; }
-    let input = unsafe_position<RecordCopy>(layout);
+struct RecordCopy {
+    PageAddress source;
+    u32 target_descriptor;
+    u32 unit_type;
+    u32 unit_bytes;
+    u32 count;
+    u32 step;
+};
+
+enum RecordCopyPlan:u32 { Empty()=0; Copy(RecordCopy)=1; };
+
+u64 record_copy_capacity(read RecordCopyPlan plan) on cpu {
+    match (plan) {
+        RecordCopyPlan::Empty() { return 0u64; }
+        RecordCopyPlan::Copy(input) { return 182u64 + 29u64 * u64(input.count); }
+    }
+}
+
+void copy_record_data(inout StageCursor out, read RecordCopy input, u32 source_index, u32 target_index) on cpu {
     PageAddress source = input.source;
     source.index = source_index;
     PageAddress target = source;
@@ -1126,6 +1142,13 @@ void copy_record(inout StageCursor out, address layout, u32 source_index, u32 ta
     }
     out.words = at;
     out.next = next;
+}
+
+void copy_record(inout StageCursor out, read RecordCopyPlan plan, u32 source_index, u32 target_index) on cpu {
+    match (plan) {
+        RecordCopyPlan::Empty() { return; }
+        RecordCopyPlan::Copy(input) { copy_record_data(out, input, source_index, target_index); }
+    }
 }
 
 u32 read_word(address words, u32 part) on cpu {
@@ -3194,7 +3217,16 @@ StageWords encode_sort_key(SortKeyWords key_input, u32 active, u32 first, u32 ne
     return StageWords(out.words, out.next, run.end);
 }
 
-extern "C" u32 sort_initialize(SortKeyInput input, ScalarHost host) on cpu {
+struct SortKeyInput {
+    PageInputs target;
+    PageInputs source;
+    BuiltinScalar scalar;
+    u32 descending;
+    u32 first;
+    u32 active;
+};
+
+u32 sort_initialize(SortKeyInput input, ScalarHost host) on cpu {
     ScalarDefinition definition = scalar_definition(input.scalar);
     PhysicalShape shape = physical_shape(input.scalar);
     bool wide_float = input.scalar == BuiltinScalar::F64;
@@ -3219,7 +3251,7 @@ extern "C" u32 sort_initialize(SortKeyInput input, ScalarHost host) on cpu {
     return out.label;
 }
 
-extern "C" StageWords encode_sort_gather(PageAddress indices, address layout, u32 active, address body) on cpu {
+StageWords encode_sort_gather(PageAddress indices, read RecordCopyPlan layout, u32 active, address body) on cpu {
     StageCursor out = StageCursor(body, 0u64, indices.next);
     StageBranch run = stage_open(out, active);
     PageAddressResult at = stage_address(out, indices, indices.index, 0);
@@ -3228,6 +3260,14 @@ extern "C" StageWords encode_sort_gather(PageAddress indices, address layout, u3
     stage_close(out, run.end);
     return StageWords(out.words, out.next, run.end);
 }
+
+struct ScatterInput {
+    PageAddress flag;
+    u32 count;
+    u32 active;
+    u32 bool_type;
+    u32 prefix_descriptor;
+};
 
 struct ScatterRecords { address copy; u32 count_descriptor; u32 count_word; };
 struct ScatterIndices { u32 descriptor; DispatchGrid grid; };
@@ -3253,7 +3293,7 @@ void scatter_count(inout StageCursor out, PageAddress flag, read ScatterTarget t
 void scatter_selected(inout StageCursor out, PageAddress flag, read ScatterTarget target, u32 prefix) on cpu {
     match (target) {
         ScatterTarget::Records(records) {
-            copy_record(out, records.copy, flag.index, prefix);
+            copy_record(out, unsafe_position<RecordCopyPlan>(records.copy), flag.index, prefix);
         }
         ScatterTarget::Indices(indices) {
             PageAddress field = flag;
@@ -3303,7 +3343,7 @@ StageWords emit_scatter(ScatterInput input, read ScatterTarget target, u32 next,
     return StageWords(out.words, out.next, active_branch.end);
 }
 
-extern "C" StageWords encode_record_scatter(ScatterInput input, address record_copy,
+StageWords encode_record_scatter(ScatterInput input, address record_copy,
     u32 count_descriptor, u32 count_word, address body) on cpu {
     let target = ScatterTarget::Records(ScatterRecords(record_copy, count_descriptor, count_word));
     return emit_scatter(input, target, input.flag.next, body);
@@ -6694,6 +6734,80 @@ void shader_entry_scatter(read ShaderBodyInput input, ShaderInvocation invocatio
     unsafe_position<ShaderStreams>(streams).current_label = label;
 }
 
+// These node tags identify the original Buffer and (word, scalar, order) IR rows.
+const u32 TRANSFER_BUFFER = 20;
+const u32 TRANSFER_SORT_KEY = 42;
+
+Node transfer_row(Span rows, usize index, u32 kind) on cpu {
+    return Node(unsafe_address(address_bits(rows.data) + index * rows.stride), kind);
+}
+
+RecordCopyPlan shader_record_copy(read ShaderBodyInput input, Host ir, usize source, usize target) on cpu
+    requires nonzero(ir.inspect) {
+    View layout = ir.inspect(transfer_row(input.buffers, source, TRANSFER_BUFFER));
+    if (layout.a == 0u64) { return RecordCopyPlan::Empty(); }
+    address streams = input.streams;
+    BuiltinScalar scalar = layout.b == 1u64 ? BuiltinScalar::U8 :
+        (layout.b == 2u64 ? BuiltinScalar::U16 : BuiltinScalar::U32);
+    u32 bytes = physical_shape(scalar).bytes;
+    u32 count = u32(layout.a) / bytes;
+    u32 step = count > 1 ? shader_constant(streams, BuiltinScalar::U64, u64(bytes)) : 0;
+    u32 index = unsafe_position<ShaderStreams>(streams).index;
+    PageInputs page = shader_entry_page(streams, input.domain.page_bytes, shader_entry_descriptor(streams, source), index, 0, 0);
+    PageAddress from = prepare_page(page, shader_physical_pointer(streams, scalar), ScalarHost(address(), streams));
+    return RecordCopyPlan::Copy(RecordCopy(from, shader_entry_descriptor(streams, target),
+        shader_scalar_id(streams, scalar), bytes, count, step));
+}
+
+void finish_record_stage(address streams, StageWords emitted) on cpu {
+    finish_shader_body(streams, emitted.words);
+    unsafe_position<ShaderStreams>(streams).next_id = emitted.next;
+    unsafe_position<ShaderStreams>(streams).current_label = emitted.label;
+}
+
+void shader_sort_key(read ShaderBodyInput input, Host ir, View sort, u32 active, bool first) on cpu
+    requires nonzero(ir.inspect) {
+    usize key_index = first ? sort.second.count - 1u64 : input.sort_parameter;
+    View key = ir.inspect(transfer_row(sort.second, key_index, TRANSFER_SORT_KEY));
+    address streams = input.streams;
+    u32 index = unsafe_position<ShaderStreams>(streams).index;
+    PageInputs target = shader_entry_page(streams, input.domain.page_bytes, shader_entry_descriptor(streams, sort.b), index, 0, 1);
+    PageInputs source = shader_entry_page(streams, input.domain.page_bytes, shader_entry_descriptor(streams, sort.a), index, u32(key.a), 1);
+    u32 label = sort_initialize(SortKeyInput(target, source, BuiltinScalar(key.tag), u32(key.d), u32(first), active),
+        ScalarHost(address(), streams));
+    unsafe_position<ShaderStreams>(streams).current_label = label;
+}
+
+void shader_sort_gather(read ShaderBodyInput input, Host ir, View sort, u32 active) on cpu
+    requires nonzero(ir.inspect) {
+    RecordCopyPlan layout = shader_record_copy(input, ir, sort.a, sort.b);
+    address streams = input.streams;
+    u32 index = unsafe_position<ShaderStreams>(streams).index;
+    u32 descriptor = shader_entry_descriptor(streams, input.domain.selection_binding);
+    PageInputs page = shader_entry_page(streams, input.domain.page_bytes, descriptor, index, 4, 1);
+    PageAddress indices = prepare_page(page, shader_physical_pointer(streams, BuiltinScalar::U32), ScalarHost(address(), streams));
+    // The active branch, index load, and complete physical record.
+    address body = shader_body_tail(streams, 128u64 + record_copy_capacity(layout));
+    finish_record_stage(streams, encode_sort_gather(indices, layout, active, body));
+}
+
+void shader_compact_scatter(read ShaderBodyInput input, Host ir, View compact, ShaderInvocation invocation) on cpu
+    requires nonzero(ir.inspect) {
+    address streams = input.streams;
+    u32 count_word = shader_constant(streams, BuiltinScalar::U32, u64(unsafe_position<u32>(compact.second.data)));
+    u32 counter = shader_entry_descriptor(streams, unsafe_position<usize>(compact.first.data));
+    RecordCopyPlan layout = shader_record_copy(input, ir, compact.a, compact.b);
+    u32 index = unsafe_position<ShaderStreams>(streams).index;
+    u32 source = shader_entry_descriptor(streams, compact.c);
+    PageInputs flag = shader_entry_page(streams, input.domain.page_bytes, source, index, u32(compact.d), 1);
+    PageAddress prepared = prepare_page(flag, shader_physical_pointer(streams, BuiltinScalar::U32), ScalarHost(address(), streams));
+    ScatterInput scatter = ScatterInput(prepared, invocation.count, invocation.active,
+        shader_scalar_id(streams, BuiltinScalar::Bool), shader_entry_descriptor(streams, input.domain.selection_binding));
+    // The fixed scatter control, both stores, and the complete physical record.
+    address body = shader_body_tail(streams, 554u64 + record_copy_capacity(layout));
+    finish_record_stage(streams, encode_record_scatter(scatter, address_of(layout), counter, count_word, body));
+}
+
 void shader_entry_sort_rank(read ShaderBodyInput input, ShaderInvocation invocation, View sort, bool histogram) on cpu {
     address streams = input.streams;
     u32 index = unsafe_position<ShaderStreams>(streams).index;
@@ -6707,7 +6821,7 @@ void shader_entry_sort_rank(read ShaderBodyInput input, ShaderInvocation invocat
     u32 one = shader_constant(streams, BuiltinScalar::U32, 1u64);
     DispatchScalars scalars = DispatchScalars(shader_scalar_id(streams, BuiltinScalar::U32),
         shader_scalar_id(streams, BuiltinScalar::Bool), zero, one);
-    u32 shift = shader_constant(streams, BuiltinScalar::U32, u64(input.sort_shift));
+    u32 shift = shader_constant(streams, BuiltinScalar::U32, u64(u32(input.sort_parameter)));
     u32 width = shader_constant(streams, BuiltinScalar::U32, 64u64);
     u32 wave_width = shader_constant(streams, BuiltinScalar::U32, 32u64);
     u32 bins = shader_constant(streams, BuiltinScalar::U32, 16u64);
@@ -6774,12 +6888,12 @@ void shader_selected_entry(read ShaderBodyInput input, ShaderBodySink sink, Shad
 }
 
 ShaderBodyEnd shader_sort_entry(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation) on cpu
-    requires nonzero(ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan) {
+    requires nonzero(ir.inspect) requires nonzero(sink.scan) {
     EntryPass pass = input.pass;
     if (pass == EntryPass::Main || pass == EntryPass::SortKey) {
-        body_step(sink, BodyStep::SortKey, u32(pass == EntryPass::Main), invocation);
+        shader_sort_key(input, ir, ir.inspect(input.source_operation), invocation.active, pass == EntryPass::Main);
     } else if (pass == EntryPass::SortGather) {
-        body_step(sink, BodyStep::SortGather, 0, invocation);
+        shader_sort_gather(input, ir, ir.inspect(input.source_operation), invocation.active);
     } else if (pass == EntryPass::SortHistogram || pass == EntryPass::SortScatter) {
         shader_entry_sort_rank(input, invocation, ir.inspect(input.source_operation), pass == EntryPass::SortHistogram);
     } else if (pass == EntryPass::SortScan || pass == EntryPass::ScanTail || pass == EntryPass::ScanAdd) {
@@ -6813,9 +6927,9 @@ void shader_reduction_entry(read ShaderBodyInput input, ShaderBodySink sink, Sha
 }
 
 void shader_compact_entry(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation) on cpu
-    requires nonzero(ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan) {
+    requires nonzero(ir.inspect) requires nonzero(sink.scan) {
     if (input.pass == EntryPass::CompactScatter) {
-        body_step(sink, BodyStep::CompactScatter, 0, invocation);
+        shader_compact_scatter(input, ir, ir.inspect(input.source_operation), invocation);
     } else {
         View source = ir.inspect(input.source_operation);
         body_scan(input, sink, invocation, count_scan(source.c, source.b, u32(source.d)),

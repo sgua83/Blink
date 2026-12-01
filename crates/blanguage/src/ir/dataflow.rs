@@ -362,7 +362,9 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::Buffer => {
             let value = unsafe { &*node.data.cast::<Buffer>() };
             let mut view = View::tag(0); view.first = Span::slice(&value.ty.components);
-            view.a = value.stride as usize; view
+            view.a = value.stride as usize;
+            view.b = value.ty.align as usize;
+            view
         }
         Kind::PageBuffer => {
             let buffer = unsafe { &*node.data.cast::<Buffer>() };
@@ -486,6 +488,8 @@ fn compaction_range(value: &Compaction) -> View {
     let mut view = range_bindings(7, value.source, value.target);
     view.c = value.flags;
     view.d = value.flag_word as usize;
+    view.first = Span::slice(slice::from_ref(&value.count));
+    view.second = Span::slice(slice::from_ref(&value.count_word));
     view
 }
 

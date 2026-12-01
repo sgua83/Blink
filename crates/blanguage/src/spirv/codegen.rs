@@ -4,8 +4,6 @@ use crate::ir::dataflow::{self, Node, Span};
 use super::image::{EntryOperation, entry_operation};
 use crate::builtin_types::{ScalarBinaryOp, ScalarCode};
 use super::{PAGE_BYTES, PREFIX_LEVELS, SCAN_WIDTH, ProgramImage, ShaderCode, StageCode};
-#[path = "compact.rs"]
-mod compact;
 #[path = "custom_reduce.rs"]
 mod custom_reduce;
 #[path = "program.rs"]
@@ -17,8 +15,6 @@ mod reduce;
 mod scan;
 #[path = "segmented.rs"]
 mod segmented;
-#[path = "sort.rs"]
-mod sort;
 #[path = "tile.rs"]
 mod tile;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -370,23 +366,6 @@ struct PageAddress {
 }
 
 #[repr(C)]
-struct RecordCopy {
-    source: PageAddress,
-    target_descriptor: u32,
-    unit_type: u32,
-    unit_bytes: u32,
-    count: u32,
-    step: u32,
-}
-
-impl RecordCopy {
-    fn word_capacity(&self) -> usize {
-        // Two record origins and up to 29 words per scalar copy.
-        182 + 29 * self.count as usize
-    }
-}
-
-#[repr(C)]
 struct ControlWords {
     words: u64,
     label: u32,
@@ -509,9 +488,6 @@ unsafe extern "C" fn block_reject(context: StructuredContext, rejection: BlockRe
 enum FlagDecoration {
     NoContraction = 42,
 }
-
-#[repr(C)]
-struct StageWords { words: u64, next: u32, label: u32 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::workgroup_barrier"]
@@ -778,50 +754,6 @@ impl<'ir> Emitter<'ir> {
         }
     }
 
-    fn page_input(
-        &mut self, unit: Scalar, descriptor: u32, index: u32, word: Option<u32>, extra: u32,
-    ) -> PageAddress {
-        let input = self.page_inputs(descriptor, index, word, extra);
-        let result_pointer = self.physical_pointer(unit);
-        unsafe { prepare_page(input, result_pointer, self.scalar_host()) }
-    }
-    // 记录页不拆分记录。两端沿原物理地址与对齐复制全部字节。
-    fn record_copy_input(
-        &mut self,
-        source_binding: usize,
-        target_binding: usize,
-    ) -> Option<RecordCopy> {
-        let stride = self.program.buffers[source_binding].stride;
-        if stride == 0 {
-            return None;
-        }
-        let align = self.program.buffers[source_binding].ty.align;
-        let scalar = match align { 1 => Scalar::U8, 2 => Scalar::U16, _ => Scalar::U32 };
-        let unit_bytes = scalar.size();
-        let count = stride / unit_bytes;
-        let step = if count > 1 { self.constant(Scalar::U64, unit_bytes) } else { 0 };
-        let source = self.page_input(
-            scalar, self.buffer_descriptors()[source_binding], self.index(), None, 0,
-        );
-        Some(RecordCopy {
-            source,
-            target_descriptor: self.buffer_descriptors()[target_binding],
-            unit_type: self.scalar_type(scalar),
-            unit_bytes,
-            count,
-            step,
-        })
-    }
-
-    fn emit_stage(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> StageWords) {
-        let emitted = self.append_body(capacity, |body| {
-            let emitted = encode(body);
-            (emitted.words, emitted)
-        });
-        self.set_next_id(emitted.next);
-        self.set_current_label(emitted.label);
-    }
-
     fn emit_control(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> ControlWords) -> bool {
         let body = unsafe { shader_body_tail(self.streams, capacity) };
         let emitted = encode(body);
@@ -1011,6 +943,7 @@ struct ShaderBodyInput {
     tile_scope: u32,
     ordinary_scan: *const scan::ScanParameters,
     source_operation: Node,
+    buffers: Span,
     ir: dataflow::Host,
     selection_source: usize,
     selection_target: usize,
@@ -1024,16 +957,16 @@ struct ShaderBodyInput {
     shared_pointer: u32,
     rank_inputs: [u32; 2],
     ballot_type: u32,
-    sort_shift: u32,
+    sort_parameter: usize,
 }
 
 #[allow(dead_code)] // Discriminants are selected by the B stage control.
 #[repr(u32)]
 enum BodyStep {
-    Invariants = 4, SortKey = 9, SortGather,
+    Invariants = 4,
     SegmentedScan = 14, SegmentedAdd, SegmentedRoot,
     CustomSegmented, CustomScan, CustomScanAdd, CustomReduce, Reduce,
-    SegmentedReduce, SegmentedReduceAdd, CompactScatter, TileInput, TilePhases,
+    SegmentedReduce, SegmentedReduceAdd, TileInput = 25, TilePhases,
     Map = 28,
 }
 
@@ -1062,7 +995,6 @@ struct ShaderBodyEmission<'a, 'ir> {
     operation: *const std::ffi::c_void,
     kernel: Option<&'ir PreparedReductionKernel>,
     segment_head: u32,
-    request: ShaderPass,
     pass: EntryPass,
     single_group: bool,
     error: Option<&'static str>,
@@ -1110,12 +1042,6 @@ impl ShaderBodyEmission<'_, '_> {
                 let kernel = self.kernel.unwrap();
                 e.block(&kernel.stage.code[..kernel.invariant_end])?;
             }
-            BodyStep::SortKey => {
-                let sort = unsafe { &*operation.cast::<Sorting>() };
-                let key = if flag { sort.keys.len() - 1 } else { self.request.parameter };
-                e.sort_initialize(sort, key, flag, active);
-            }
-            BodyStep::SortGather => e.sort_gather(unsafe { &*operation.cast::<Sorting>() }, active),
             BodyStep::SegmentedScan | BodyStep::SegmentedAdd
             | BodyStep::SegmentedReduce | BodyStep::SegmentedReduceAdd => {
                 let dispatch = segmented::SegmentDispatch {
@@ -1138,7 +1064,6 @@ impl ShaderBodyEmission<'_, '_> {
             BodyStep::Reduce => e.reduce(
                 unsafe { &*operation.cast::<ReductionSpec>() }, flag, local, shared, pointer, active, count,
             ),
-            BodyStep::CompactScatter => e.compact_scatter(unsafe { &*operation.cast::<Compaction>() }, count, active),
             BodyStep::TileInput => e.tile_input(count, active, self.inputs),
             BodyStep::TilePhases => {
                 let phases = e.stage.tile_phases();
@@ -1330,15 +1255,15 @@ fn emit_shader(
         invariants: u32::from(custom_kernel.is_some()),
         tile_scope: u32::from(tile_width.is_some()),
         ordinary_scan: ordinary_scan.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-        source_operation: Node::operation(&stage.operation), ir: dataflow::HOST,
+        source_operation: Node::operation(&stage.operation), buffers: Span::slice(&program.buffers), ir: dataflow::HOST,
         selection_source, selection_target: e.execution_buffers.selection(), selection_word,
         streams: e.streams, domain, local_input, run: execute, end, shared, shared_pointer,
-        rank_inputs: subgroup_inputs, ballot_type, sort_shift: request.parameter as u32,
+        rank_inputs: subgroup_inputs, ballot_type, sort_parameter: request.parameter,
     };
     let mut emission = ShaderBodyEmission {
         emitter: &mut e, inputs, operation: operation_data,
         kernel: custom_kernel, segment_head: segment_head.unwrap_or_default(),
-        request, pass, single_group,
+        pass, single_group,
         error: None,
     };
     let sink = ShaderBodySink {
