@@ -1,9 +1,11 @@
 module bootstrap.metadata;
 
-MetadataBytes bytes_at(address values,u64 index) on cpu {
-    return unsafe_position<MetadataBytes>(unsafe_address(address_bits(values)+index*BYTES_BYTES));
-}
-MetadataRequirement requirement_at(MetadataInput input,u64 index) on cpu {
+extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
+
+struct BindingOrder {u64 count;u64 conflict;};
+struct MetadataLayout {u64 length;u32 error;};
+MetadataRequirement requirement_at(read MetadataInput input,u64 index) on cpu {
     return unsafe_position<MetadataRequirement>(unsafe_address(address_bits(input.requirements)+index*REQUIREMENT_BYTES));
 }
 MetadataBinding binding_at(address bindings, u64 index) on cpu {
@@ -24,7 +26,7 @@ extern "C" bool binding_before(address left, address right, address bindings) on
     i32 names = compare_binding_bytes(binding_at(bindings, a).name, binding_at(bindings, b).name);
     return names < 0 || (names == 0 && a < b);
 }
-extern "C" BindingOrder order_bindings(address bindings, u64 definitions, u64 count, address order) on cpu {
+BindingOrder order_bindings(address bindings, u64 definitions, u64 count, address order) on cpu {
     // Place the definition permutation after enough space for all imports.
     // Each output consumes at least one input, so the write cursor stays
     // behind the unread definition indices throughout the merge.
@@ -80,26 +82,26 @@ extern "C" BindingOrder order_bindings(address bindings, u64 definitions, u64 co
     }
     return BindingOrder(unique, count);
 }
-MetadataBinding ordered_binding_at(MetadataInput input, u64 index) on cpu {
+MetadataBinding ordered_binding_at(read MetadataInput input, u64 index) on cpu {
     return binding_at(input.bindings, binding_index(input.binding_order, index));
 }
 MetadataLayout invalid(u32 error) on cpu {return MetadataLayout(0u64,error);}
 
-extern "C" MetadataLayout layout(MetadataInput input,MetadataStackHost stack) on cpu
-    requires nonzero(stack.frame) requires nonzero(stack.call) {
-    if(input.name.length>4294967295u64){return invalid(2);}
-    u64 at=16u64+input.name.length;
-    if(input.kind==0u64){at+=4u64;}
-    else if(input.kind==1u64){
-        if(input.prefix.length>4294967295u64 || input.header.length>4294967295u64 || input.binding.length>4294967295u64){return invalid(2);}
-        at+=12u64+input.prefix.length+input.header.length+input.binding.length;
+MetadataLayout layout(read MetadataInput input,MetadataObjectHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name) {
+    if(input.object.name.length>4294967295u64){return invalid(2);}
+    u64 at=16u64+input.object.name.length;
+    if(input.object.kind==0u64){at+=4u64;}
+    else if(input.object.kind==1u64){
+        if(input.object.prefix.length>4294967295u64 || input.object.header.length>4294967295u64 || input.object.binding.length>4294967295u64){return invalid(2);}
+        at+=12u64+input.object.prefix.length+input.object.header.length+input.object.binding.length;
     }else{
-        if(input.interface.length>4294967295u64){return invalid(2);}
-        if(input.requirement_count>4294967295u64){return invalid(1);}
-        at+=12u64+input.interface.length;
+        if(input.object.interface.length>4294967295u64){return invalid(2);}
+        if(input.object.requirement_count>4294967295u64){return invalid(1);}
+        at+=12u64+input.object.interface.length;
         if(at>4294967295u64){return invalid(3);}
         u64 i=0u64;
-        while(i<input.requirement_count){
+        while(i<input.object.requirement_count){
             MetadataRequirement requirement=requirement_at(input,i);
             if(requirement.name.length>4294967295u64){return invalid(2);}
             at+=8u64+requirement.name.length;
@@ -108,26 +110,26 @@ extern "C" MetadataLayout layout(MetadataInput input,MetadataStackHost stack) on
         }
     }
     if(at>4294967295u64){return invalid(3);}
-    if(input.library_count>4294967295u64 || input.export_count>4294967295u64 || input.binding_count>4294967295u64 || input.frame_count>4294967295u64){return invalid(1);}
+    if(input.object.library_count>4294967295u64 || input.object.export_count>4294967295u64 || input.binding_count>4294967295u64 || input.object.frame_count>4294967295u64){return invalid(1);}
     at+=4u64;u64 i=0u64;
-    while(i<input.library_count){
-        MetadataBytes value=bytes_at(input.libraries,i);
+    while(i<input.object.library_count){
+        MetadataBytes value=host.name(input.source,MetadataStringGroup::Library,i);
         if(value.length>4294967295u64){return invalid(2);}
         at+=4u64+value.length;if(at>4294967295u64){return invalid(3);}i+=1u64;
     }
     at+=4u64;i=0u64;
-    while(i<input.export_count){
-        MetadataBytes value=bytes_at(input.exports,i);
+    while(i<input.object.export_count){
+        MetadataBytes value=host.name(input.source,MetadataStringGroup::Export,i);
         if(value.length>4294967295u64){return invalid(2);}
         at+=4u64+value.length;if(at>4294967295u64){return invalid(3);}i+=1u64;
     }
     u64 resource_length=1u64;
-    if(input.resource.present!=0u64){
-        resource_length+=32u64+input.resource.prefix.length+input.resource.abi.length;
+    if(input.object.resource.present!=0u64){
+        resource_length+=32u64+input.object.resource.prefix.length+input.object.resource.abi.length;
         if(resource_length>4294967295u64){return invalid(2);}
         i=0u64;
-        while(i<input.resource.code_count){
-            resource_length+=8u64+bytes_at(input.resource.code,i).length;
+        while(i<input.object.resource.code_count){
+            resource_length+=8u64+host.name(input.source,MetadataStringGroup::Code,i).length;
             if(resource_length>4294967295u64){return invalid(2);}
             i+=1u64;
         }
@@ -142,8 +144,8 @@ extern "C" MetadataLayout layout(MetadataInput input,MetadataStackHost stack) on
         if(at>4294967295u64){return invalid(3);}i+=1u64;
     }
     at+=4u64;i=0u64;
-    while(i<input.frame_count){
-        MetadataFrame frame=stack.frame(input.stack,i);
+    while(i<input.object.frame_count){
+        MetadataFrame frame=host.frame(input.source,i);
         if(frame.name.length>4294967295u64){return invalid(2);}
         if(frame.call_count>4294967295u64){return invalid(1);}
         at+=16u64+frame.name.length;
@@ -154,7 +156,7 @@ extern "C" MetadataLayout layout(MetadataInput input,MetadataStackHost stack) on
         if(at>4294967295u64){return invalid(3);}
         u64 call_index=0u64;
         while(call_index<frame.call_count){
-            MetadataCall call=stack.call(input.stack,i,call_index);
+            MetadataCall call=host.call(input.source,i,call_index);
             at+=4u64;
             if(call.kind<2u64){
                 if(call.offset>4294967295u64){return invalid(2);}
@@ -170,6 +172,45 @@ extern "C" MetadataLayout layout(MetadataInput input,MetadataStackHost stack) on
     if(at>4294967295u64){return invalid(3);}
     return MetadataLayout(at,0);
 }
+MetadataPreparation prepare_object(MetadataObject object,address source,address context,MetadataObjectHost host,
+    MetadataRowsHost rows,address memory,u64 count) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name)
+    requires nonzero(rows.requirement) requires nonzero(rows.binding) requires nonzero(rows.consume) {
+    address requirements=unsafe_address(address_bits(memory)+size_of<MetadataInput>());
+    address bindings=unsafe_address(address_bits(requirements)+object.requirement_count*REQUIREMENT_BYTES);
+    address order=unsafe_address(address_bits(bindings)+count*BINDING_BYTES);
+    u64 i=0u64;
+    while(i<object.requirement_count){
+        address at=unsafe_address(address_bits(requirements)+i*REQUIREMENT_BYTES);
+        unsafe_position<MetadataRequirement>(at)=rows.requirement(context);
+        i+=1u64;
+    }
+    i=0u64;
+    while(i<count){
+        address at=unsafe_address(address_bits(bindings)+i*BINDING_BYTES);
+        unsafe_position<MetadataBinding>(at)=rows.binding(context,i);
+        i+=1u64;
+    }
+    BindingOrder ordered=order_bindings(bindings,object.definition_count,count,order);
+    if(ordered.conflict!=count){return MetadataPreparation(4,binding_at(bindings,ordered.conflict).name);}
+    unsafe_position<MetadataInput>(memory)=MetadataInput(object,source,requirements,bindings,order,ordered.count);
+    MetadataLayout shape=layout(unsafe_position<MetadataInput>(memory),host);
+    if(shape.error==0){rows.consume(context,memory,shape.length);}
+    return MetadataPreparation(shape.error,MetadataBytes(address(),0u64));
+}
+
+extern "C" MetadataPreparation with_object(MetadataObject object,address source,address context,
+    MetadataObjectHost host,MetadataRowsHost rows) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name)
+    requires nonzero(rows.requirement) requires nonzero(rows.binding) requires nonzero(rows.consume) {
+    u64 count=object.definition_count+object.import_count;
+    address memory=malloc(size_of<MetadataInput>()+object.requirement_count*REQUIREMENT_BYTES+count*(BINDING_BYTES+8u64));
+    if(memory==address()){return MetadataPreparation(5,MetadataBytes(address(),0u64));}
+    MetadataPreparation result=prepare_object(object,source,context,host,rows,memory,count);
+    free(memory);
+    return result;
+}
+
 u64 word(address output,u64 at,u64 value) on cpu {
     u64 i=0u64;
     while(i<4u64){
@@ -197,7 +238,8 @@ u64 resource_field(address output,u64 at,MetadataBytes value) on cpu {
     copy(output,begin,value);
     return begin+value.length;
 }
-u64 encode_resource(address output,u64 at,MetadataResource resource) on cpu {
+u64 encode_resource(address output,u64 at,MetadataResource resource,address source,MetadataObjectHost host) on cpu
+    requires nonzero(host.name) {
     u64 begin=at+4u64;
     unsafe_position<u8>(unsafe_address(address_bits(output)+begin))=u8(resource.present);
     u64 next=begin+1u64;
@@ -209,47 +251,47 @@ u64 encode_resource(address output,u64 at,MetadataResource resource) on cpu {
         next=wide_word(output,next,resource.code_count);
         u64 i=0u64;
         while(i<resource.code_count){
-            next=resource_field(output,next,bytes_at(resource.code,i));
+            next=resource_field(output,next,host.name(source,MetadataStringGroup::Code,i));
             i+=1u64;
         }
     }
     word(output,at,next-begin);
     return next;
 }
-extern "C" void encode(MetadataInput input,address output,MetadataStackHost stack) on cpu
-    requires nonzero(stack.frame) requires nonzero(stack.call) {
+extern "C" void encode(read MetadataInput input,address output,MetadataObjectHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name) {
     u64 at=word(output,0u64,1329810498u64);
-    at=word(output,at,input.format_version);at=bytes(output,at,input.name);at=word(output,at,input.kind);
-    if(input.kind==0u64){at=word(output,at,input.stack_bytes);}
-    else if(input.kind==1u64){
-        at=bytes(output,at,input.prefix);at=bytes(output,at,input.header);at=bytes(output,at,input.binding);
+    at=word(output,at,input.object.format_version);at=bytes(output,at,input.object.name);at=word(output,at,input.object.kind);
+    if(input.object.kind==0u64){at=word(output,at,input.object.stack_bytes);}
+    else if(input.object.kind==1u64){
+        at=bytes(output,at,input.object.prefix);at=bytes(output,at,input.object.header);at=bytes(output,at,input.object.binding);
     }else{
-        at=bytes(output,at,input.interface);at=word(output,at,input.requirement_count);
+        at=bytes(output,at,input.object.interface);at=word(output,at,input.object.requirement_count);
         u64 i=0u64;
-        while(i<input.requirement_count){
+        while(i<input.object.requirement_count){
             MetadataRequirement requirement=requirement_at(input,i);
             at=bytes(output,at,requirement.name);at=word(output,at,requirement.kind);i+=1u64;
         }
-        at=word(output,at,input.stack_bytes);
+        at=word(output,at,input.object.stack_bytes);
     }
-    at=word(output,at,input.library_count);u64 i=0u64;
-    while(i<input.library_count){at=bytes(output,at,bytes_at(input.libraries,i));i+=1u64;}
-    at=word(output,at,input.export_count);i=0u64;
-    while(i<input.export_count){at=bytes(output,at,bytes_at(input.exports,i));i+=1u64;}
-    at=encode_resource(output,at,input.resource);at=word(output,at,input.binding_count);i=0u64;
+    at=word(output,at,input.object.library_count);u64 i=0u64;
+    while(i<input.object.library_count){at=bytes(output,at,host.name(input.source,MetadataStringGroup::Library,i));i+=1u64;}
+    at=word(output,at,input.object.export_count);i=0u64;
+    while(i<input.object.export_count){at=bytes(output,at,host.name(input.source,MetadataStringGroup::Export,i));i+=1u64;}
+    at=encode_resource(output,at,input.object.resource,input.source,host);at=word(output,at,input.binding_count);i=0u64;
     while(i<input.binding_count){
         MetadataBinding binding=ordered_binding_at(input,i);
         at=bytes(output,at,binding.name);at=bytes(output,at,binding.value);i+=1u64;
     }
-    at=word(output,at,input.frame_count);i=0u64;
-    while(i<input.frame_count){
-        MetadataFrame frame=stack.frame(input.stack,i);
+    at=word(output,at,input.object.frame_count);i=0u64;
+    while(i<input.object.frame_count){
+        MetadataFrame frame=host.frame(input.source,i);
         at=bytes(output,at,frame.name);at=word(output,at,frame.has_coff);
         if(frame.has_coff!=0u64){at=word(output,at,frame.section);at=word(output,at,frame.start);}
         at=word(output,at,frame.local);at=word(output,at,frame.call_count);
         u64 call_index=0u64;
         while(call_index<frame.call_count){
-            MetadataCall call=stack.call(input.stack,i,call_index);at=word(output,at,call.kind);
+            MetadataCall call=host.call(input.source,i,call_index);at=word(output,at,call.kind);
             if(call.kind<2u64){at=word(output,at,call.offset);}
             else if(call.kind==3u64){at=bytes(output,at,call.reason);}
             call_index+=1u64;

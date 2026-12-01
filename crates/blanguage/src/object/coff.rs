@@ -71,7 +71,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.coff::with_output"]
     fn coff_with_output(source: CoffSource, work: CoffWork<'_>) -> CoffError;
     #[link_name = "bootstrap.coff::write"]
-    fn coff_write(plan: &CoffOutput<'_>, output: *mut u8, stack: MetadataStackHost);
+    fn coff_write(plan: &CoffOutput<'_>, output: *mut u8, stack: MetadataObjectHost);
     #[link_name = "bootstrap.coff::relocation_symbol"]
     fn relocation_symbol(binding: &CoffBindingSource, section: usize, relocation: usize) -> usize;
     #[link_name = "bootstrap.coff::write_generated_name"]
@@ -596,8 +596,6 @@ struct MetadataRequirement { name: MetadataBytes, kind: u64 }
 #[repr(C)]
 struct MetadataBinding { name: MetadataBytes, value: MetadataBytes }
 #[repr(C)]
-struct BindingOrder { count: usize, conflict: usize }
-#[repr(C)]
 struct MetadataCall { kind: u64, offset: u64, reason: MetadataBytes }
 #[repr(C)]
 struct MetadataFrame {
@@ -612,47 +610,69 @@ struct MetadataResource {
     types: u64,
     programs: u64,
     abi: MetadataBytes,
-    code: *const MetadataBytes,
     code_count: usize,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MetadataInput {
+struct MetadataObject {
     format_version: u64, name: MetadataBytes, kind: u64,
     interface: MetadataBytes, stack_bytes: u64,
     prefix: MetadataBytes, header: MetadataBytes, binding: MetadataBytes,
-    requirements: *const MetadataRequirement, requirement_count: usize,
-    libraries: *const MetadataBytes, library_count: usize,
-    exports: *const MetadataBytes, export_count: usize,
     resource: MetadataResource,
-    bindings: *const MetadataBinding, binding_order: *const usize, binding_count: usize,
-    stack: *const c_void, frame_count: usize,
-}
-#[repr(u32)]
-#[derive(Clone, Copy)]
-enum MetadataError { None, Count, Field, SectionSize }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MetadataLayout { length: usize, error: MetadataError }
-unsafe extern "C" {
-    #[link_name = "bootstrap.metadata::order_bindings"]
-    fn metadata_order_bindings(
-        bindings: *const MetadataBinding, definitions: usize, count: usize, order: *mut usize,
-    ) -> BindingOrder;
-    #[link_name = "bootstrap.metadata::layout"]
-    fn metadata_layout(input: MetadataInput, stack: MetadataStackHost) -> MetadataLayout;
+    requirement_count: usize, library_count: usize, export_count: usize,
+    definition_count: usize, import_count: usize, frame_count: usize,
 }
 
 #[repr(C)]
-struct MetadataStackHost {
+struct MetadataPlan { _private: [u8; 0] }
+
+#[repr(u32)]
+enum MetadataError { None, Count, Field, SectionSize, Conflict, Allocation }
+
+#[repr(C)]
+struct MetadataPreparation { error: MetadataError, conflict: MetadataBytes }
+
+#[repr(u32)]
+enum MetadataStringGroup { Library, Export, Code }
+
+#[repr(C)]
+struct MetadataObjectHost {
     frame: unsafe extern "C" fn(*const c_void, usize) -> MetadataFrame,
     call: unsafe extern "C" fn(*const c_void, usize, usize) -> MetadataCall,
+    name: unsafe extern "C" fn(*const c_void, MetadataStringGroup, usize) -> MetadataBytes,
 }
 
-const METADATA_STACK: MetadataStackHost = MetadataStackHost {
+#[repr(C)]
+struct MetadataRowsHost {
+    requirement: unsafe extern "C" fn(*mut c_void) -> MetadataRequirement,
+    binding: unsafe extern "C" fn(*mut c_void, usize) -> MetadataBinding,
+    consume: unsafe extern "C" fn(*mut c_void, &MetadataPlan, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.metadata::with_object"]
+    fn metadata_object(
+        object: MetadataObject, source: *const c_void, context: *mut c_void,
+        host: MetadataObjectHost, rows: MetadataRowsHost,
+    ) -> MetadataPreparation;
+}
+
+const METADATA_OBJECT: MetadataObjectHost = MetadataObjectHost {
     frame: metadata_frame,
     call: metadata_call,
+    name: metadata_name,
 };
+
+unsafe extern "C" fn metadata_name(source: *const c_void, group: MetadataStringGroup, index: usize) -> MetadataBytes {
+    let object = unsafe { &*source.cast::<Object>() };
+    let archive = object.archive.as_ref().unwrap();
+    let names = match group {
+        MetadataStringGroup::Library => &archive.libraries,
+        MetadataStringGroup::Export => &archive.exports,
+        MetadataStringGroup::Code => &archive.resources.as_ref().unwrap().code,
+    };
+    MetadataBytes::new(names[index].as_bytes())
+}
 
 unsafe extern "C" fn metadata_frame(source: *const c_void, index: usize) -> MetadataFrame {
     let object = unsafe { &*source.cast::<Object>() };
@@ -683,95 +703,113 @@ unsafe extern "C" fn metadata_call(source: *const c_void, frame: usize, index: u
     MetadataCall { kind, offset, reason }
 }
 
-fn metadata<T>(o: &Object, consume: impl FnOnce(MetadataInput, usize) -> Result<T>) -> Result<T> {
-    let binding = o.archive.as_ref().and_then(|archive| archive.resources.as_ref());
-    let empty = MetadataBytes::new(&[]);
-    let code = binding.iter().flat_map(|binding| &binding.code)
-        .map(|name| MetadataBytes::new(name.as_bytes())).collect::<Vec<_>>();
-    let resource = MetadataResource {
-        present: u64::from(binding.is_some()),
-        prefix: binding.map_or(empty, |binding| MetadataBytes::new(binding.prefix.as_bytes())),
-        types: binding.map_or(0, |binding| u64::from(binding.types)),
-        programs: binding.map_or(0, |binding| u64::from(binding.programs)),
-        abi: binding.map_or(empty, |binding| MetadataBytes::new(&binding.abi)),
-        code: code.as_ptr(),
-        code_count: code.len(),
-    };
-    // B sorts the definition prefix and merges the original ordered, unique imports.
-    let bindings = o.symbols.iter().map(|symbol| (symbol.definition.name.as_str(), symbol.contract.as_slice()))
-        .chain(o.imports.iter().map(|(name, contract)| (name.as_str(), contract.as_slice())))
-        .map(|(name, value)| MetadataBinding {
-            name: MetadataBytes::new(name.as_bytes()), value: MetadataBytes::new(value),
-        }).collect::<Vec<_>>();
-    let mut binding_order = Vec::with_capacity(bindings.len());
-    let order = unsafe {
-        metadata_order_bindings(bindings.as_ptr(), o.symbols.len(), bindings.len(), binding_order.as_mut_ptr())
-    };
-    if order.conflict != bindings.len() {
-        let name = bindings[order.conflict].name;
-        // The binding name borrows the original symbol or import String.
-        let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.bytes, name.length)) };
-        return Err(format!("对象内模块接口冲突 {name}").into());
-    }
-    let libraries = o.archive.iter().flat_map(|a| &a.libraries)
-        .map(|name| MetadataBytes::new(name.as_bytes())).collect::<Vec<_>>();
-    let exports = o.archive.iter().flat_map(|a| &a.exports)
-        .map(|name| MetadataBytes::new(name.as_bytes())).collect::<Vec<_>>();
-    let requirements = if let Kind::Module { requirements, .. } = &o.kind {
-        requirements.iter().map(|(name, requirement)| MetadataRequirement {
+struct MetadataRows<'a> {
+    object: &'a Object,
+    build: Option<&'a [u8]>,
+    requirements: Option<std::collections::btree_map::Iter<'a, String, crate::execution::Requirement>>,
+    imports: std::collections::btree_map::Iter<'a, String, Vec<u8>>,
+    result: Option<Result<Vec<u8>>>,
+}
+
+impl MetadataRows<'_> {
+    unsafe extern "C" fn requirement(context: *mut c_void) -> MetadataRequirement {
+        let rows = unsafe { &mut *context.cast::<Self>() };
+        let (name, requirement) = rows.requirements.as_mut().unwrap().next().unwrap();
+        MetadataRequirement {
             name: MetadataBytes::new(name.as_bytes()),
             kind: match requirement {
                 crate::execution::Requirement::Invocation => 0,
                 crate::execution::Requirement::Domain => 1,
                 crate::execution::Requirement::Host => 2,
             },
-        }).collect::<Vec<_>>()
-    } else { Vec::new() };
-    let mut input = MetadataInput {
-        format_version: u64::from(FORMAT), name: MetadataBytes::new(o.name.as_bytes()), kind: 0,
-        interface: empty, stack_bytes: 0, prefix: empty, header: empty, binding: empty,
-        requirements: requirements.as_ptr(), requirement_count: requirements.len(),
-        libraries: libraries.as_ptr(), library_count: libraries.len(),
-        exports: exports.as_ptr(), export_count: exports.len(), resource,
-        bindings: bindings.as_ptr(), binding_order: binding_order.as_ptr(), binding_count: order.count,
-        stack: std::ptr::from_ref(o).cast(), frame_count: o.stack.len(),
-    };
-    match &o.kind {
-        Kind::Application { stack_bytes } => input.stack_bytes = u64::from(*stack_bytes),
-        Kind::Library { prefix, header, binding } => {
-            input.kind = 1;
-            input.prefix = MetadataBytes::new(prefix.as_bytes());
-            input.header = MetadataBytes::new(header.as_bytes());
-            input.binding = MetadataBytes::new(binding.as_bytes());
-        }
-        Kind::Module { interface, stack_bytes, .. } => {
-            input.kind = 2;
-            input.interface = MetadataBytes::new(interface.as_bytes());
-            input.stack_bytes = u64::from(*stack_bytes);
         }
     }
-    let layout = unsafe { metadata_layout(input, METADATA_STACK) };
-    match layout.error {
-        MetadataError::None => (),
-        MetadataError::Count => return Err("对象元数据条目数量超过32位字段".into()),
-        MetadataError::Field => return Err("对象元数据字段超过32位编码".into()),
-        MetadataError::SectionSize => return Err("COFF元数据节超过32位长度字段".into()),
+
+    unsafe extern "C" fn binding(context: *mut c_void, index: usize) -> MetadataBinding {
+        let rows = unsafe { &mut *context.cast::<Self>() };
+        let (name, value) = if let Some(symbol) = rows.object.symbols.get(index) {
+            (&symbol.definition.name, &symbol.contract)
+        } else {
+            rows.imports.next().unwrap()
+        };
+        MetadataBinding {
+            name: MetadataBytes::new(name.as_bytes()), value: MetadataBytes::new(value),
+        }
     }
-    consume(input, layout.length)
+
+    unsafe extern "C" fn consume(context: *mut c_void, input: &MetadataPlan, length: usize) {
+        let rows = unsafe { &mut *context.cast::<Self>() };
+        let object = rows.object;
+        let extra = std::iter::once(CoffSectionView::extra(META, CoffPayload::Metadata(input, length), 0x840))
+            .chain(rows.build.map(|bytes| CoffSectionView::extra(BUILD, CoffPayload::Borrowed(bytes), 0x840)))
+            .chain(object.archive.as_ref().map(|archive|
+                CoffSectionView::extra(ARCHIVE, CoffPayload::Borrowed(archive.bytes.as_ref()), 0x840)));
+        let extra_count = 1 + usize::from(rows.build.is_some()) + usize::from(object.archive.is_some());
+        rows.result = Some(with_object_sections(object, extra, extra_count, owned_output));
+    }
 }
 
 pub(super) fn encode(o: &Object) -> Result<Vec<u8>> {
     encode_build(o, None)
 }
 pub(super) fn encode_build(o: &Object, build: Option<&[u8]>) -> Result<Vec<u8>> {
-    metadata(o, |input, length| {
-        let extra = std::iter::once(CoffSectionView::extra(META, CoffPayload::Metadata(&input, length), 0x840))
-            .chain(build.map(|bytes| CoffSectionView::extra(BUILD, CoffPayload::Borrowed(bytes), 0x840)))
-            .chain(o.archive.as_ref().map(|archive|
-                CoffSectionView::extra(ARCHIVE, CoffPayload::Borrowed(archive.bytes.as_ref()), 0x840)));
-        let extra_count = 1 + usize::from(build.is_some()) + usize::from(o.archive.is_some());
-        with_object_sections(o, extra, extra_count, owned_output)
-    })
+    let archive = o.archive.as_ref();
+    let resource = archive.and_then(|archive| archive.resources.as_ref());
+    let empty = MetadataBytes::new(&[]);
+    let mut object = MetadataObject {
+        format_version: u64::from(FORMAT), name: MetadataBytes::new(o.name.as_bytes()), kind: 0,
+        interface: empty, stack_bytes: 0, prefix: empty, header: empty, binding: empty,
+        resource: MetadataResource {
+            present: u64::from(resource.is_some()),
+            prefix: resource.map_or(empty, |value| MetadataBytes::new(value.prefix.as_bytes())),
+            types: resource.map_or(0, |value| u64::from(value.types)),
+            programs: resource.map_or(0, |value| u64::from(value.programs)),
+            abi: resource.map_or(empty, |value| MetadataBytes::new(&value.abi)),
+            code_count: resource.map_or(0, |value| value.code.len()),
+        },
+        requirement_count: 0,
+        library_count: archive.map_or(0, |value| value.libraries.len()),
+        export_count: archive.map_or(0, |value| value.exports.len()),
+        definition_count: o.symbols.len(), import_count: o.imports.len(), frame_count: o.stack.len(),
+    };
+    let mut rows = MetadataRows { object: o, build, requirements: None, imports: o.imports.iter(), result: None };
+    match &o.kind {
+        Kind::Application { stack_bytes } => object.stack_bytes = u64::from(*stack_bytes),
+        Kind::Library { prefix, header, binding } => {
+            object.kind = 1;
+            object.prefix = MetadataBytes::new(prefix.as_bytes());
+            object.header = MetadataBytes::new(header.as_bytes());
+            object.binding = MetadataBytes::new(binding.as_bytes());
+        }
+        Kind::Module { interface, requirements, stack_bytes } => {
+            object.kind = 2;
+            object.interface = MetadataBytes::new(interface.as_bytes());
+            object.stack_bytes = u64::from(*stack_bytes);
+            object.requirement_count = requirements.len();
+            rows.requirements = Some(requirements.iter());
+        }
+    }
+    let host = MetadataRowsHost {
+        requirement: MetadataRows::requirement,
+        binding: MetadataRows::binding,
+        consume: MetadataRows::consume,
+    };
+    let prepared = unsafe {
+        metadata_object(object, std::ptr::from_ref(o).cast(), std::ptr::from_mut(&mut rows).cast(), METADATA_OBJECT, host)
+    };
+    match prepared.error {
+        MetadataError::None => rows.result.unwrap(),
+        MetadataError::Count => Err("对象元数据条目数量超过32位字段".into()),
+        MetadataError::Field => Err("对象元数据字段超过32位编码".into()),
+        MetadataError::SectionSize => Err("COFF元数据节超过32位长度字段".into()),
+        MetadataError::Conflict => {
+            let name = prepared.conflict;
+            // B reports a range in the original definition or import.
+            let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.bytes, name.length)) };
+            Err(format!("对象内模块接口冲突 {name}").into())
+        }
+        MetadataError::Allocation => Err("COFF对象元数据工作区内存分配失败".into()),
+    }
 }
 
 fn with_object_sections<'a>(
@@ -824,7 +862,7 @@ unsafe extern "C" fn collect_import<'a>(context: *mut c_void, key: ImportKey<'a>
 enum CoffPayload<'a> {
     Borrowed(&'a [u8]),
     ZeroFill(usize),
-    Metadata(&'a MetadataInput, usize),
+    Metadata(&'a MetadataPlan, usize),
 }
 fn coff_payload<Bytes: AsRef<[u8]>>(data: &SectionData<Bytes>) -> CoffPayload<'_> {
     match data {
@@ -956,7 +994,7 @@ impl CoffOutput<'_> {
 
     /// The caller owns this exclusive, non-overlapping range of len() bytes.
     pub(super) unsafe fn write(&self, output: *mut u8) {
-        unsafe { coff_write(self, output, METADATA_STACK); }
+        unsafe { coff_write(self, output, METADATA_OBJECT); }
     }
 }
 

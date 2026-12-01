@@ -18,34 +18,39 @@ struct MetadataResource {
     u64 types;
     u64 programs;
     MetadataBytes abi;
-    address code;
     u64 code_count;
 };
-struct MetadataInput {
+struct MetadataObject {
     u64 format_version;MetadataBytes name;u64 kind;
     MetadataBytes interface;u64 stack_bytes;
     MetadataBytes prefix;MetadataBytes header;MetadataBytes binding;
-    address requirements;u64 requirement_count;
-    address libraries;u64 library_count;
-    address exports;u64 export_count;
     MetadataResource resource;
-    address bindings;address binding_order;u64 binding_count;
-    address stack;u64 frame_count;
+    u64 requirement_count;u64 library_count;u64 export_count;
+    u64 definition_count;u64 import_count;u64 frame_count;
 };
-struct BindingOrder {u64 count;u64 conflict;};
-// Rows borrow original object contracts. Definitions precede unique imports sorted by name.
-// order has room for count indices. The returned prefix is in name order.
-// conflict is the original input index of the first conflicting import, or count.
-extern "C" BindingOrder order_bindings(address bindings,u64 definitions,u64 count,address order) on cpu;
-struct MetadataLayout {u64 length;u32 error;};
-struct MetadataStackHost {
+struct MetadataInput {
+    MetadataObject object;
+    address source;address requirements;address bindings;address binding_order;u64 binding_count;
+};
+enum MetadataStringGroup:u32 {Library=0;Export=1;Code=2;};
+struct MetadataObjectHost {
     cfn<MetadataFrame,address,u64> ensures memory(read) frame;
     cfn<MetadataCall,address,u64,u64> ensures memory(read) call;
+    cfn<MetadataBytes,address,MetadataStringGroup,u64> ensures memory(read) name;
 };
-extern "C" MetadataLayout layout(MetadataInput input,MetadataStackHost stack) on cpu
-    requires nonzero(stack.frame) requires nonzero(stack.call);
-extern "C" void encode(MetadataInput input,address output,MetadataStackHost stack) on cpu
-    requires nonzero(stack.frame) requires nonzero(stack.call);
+struct MetadataRowsHost {
+    cfn<MetadataRequirement,address> requirement;
+    cfn<MetadataBinding,address,u64> binding;
+    cfn<void,address,address,u64> consume;
+};
+struct MetadataPreparation {u32 error;MetadataBytes conflict;};
+// The source names and contracts are borrowed until the consumer returns.
+extern "C" MetadataPreparation with_object(MetadataObject object,address source,address context,
+    MetadataObjectHost host,MetadataRowsHost rows) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name)
+    requires nonzero(rows.requirement) requires nonzero(rows.binding) requires nonzero(rows.consume);
+extern "C" void encode(read MetadataInput input,address output,MetadataObjectHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name);
 
 // A null output measures the result. Zero means the original bytes are sufficient.
 extern "C" u64 rust_link_binding(MetadataBytes binding,MetadataBytes prefix,
