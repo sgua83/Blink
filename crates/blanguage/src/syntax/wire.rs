@@ -244,6 +244,12 @@ pub struct StorageError{pub kind:u32, pub native_code:u32,}
 #[derive(Clone,Copy)]
 pub struct StorageCreate{pub storage:*mut c_void, pub error:StorageError,}
 #[repr(C)]
+pub struct StorageRelease {
+    pub source: *mut c_void,
+    pub source_bytes: u64,
+    pub error: StorageError,
+}
+#[repr(C)]
 #[derive(Clone,Copy)]
 pub struct StorageView{pub nodes:*mut c_void, pub node_bytes:u64, pub text:*mut c_void, pub text_bytes:u64, pub source:*mut c_void, pub source_bytes:u64,}
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,7 +396,8 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
 #[link_name="bootstrap.ast_storage::create"] pub fn create(source:*mut c_void,length:u64)->StorageCreate;
-#[link_name="bootstrap.ast_storage::destroy"] pub fn destroy(storage:*mut c_void)->StorageError;
+#[link_name="bootstrap.ast_storage::retain"] pub fn retain(storage:*mut c_void);
+#[link_name="bootstrap.ast_storage::release"] pub fn release(storage:*mut c_void)->StorageRelease;
 #[link_name="bootstrap.ast_storage::view"] pub fn view(storage:*mut c_void)->StorageView;
 #[link_name="bootstrap.instance_domain::step"]
 pub fn instance_step(cursor: &mut InstanceCursor, domains: InstanceDomains, row: InstanceRow) -> InstanceStep;

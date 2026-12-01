@@ -15,9 +15,9 @@ type Result<T> = std::result::Result<T,StorageFailure>;
 fn checked(error:wire::StorageError)->Result<()> {
     if error.kind==0 {Ok(())} else {Err(StorageFailure{kind:error.kind,native_code:error.native_code})}
 }
-struct Owner {raw:NonNull<c_void>,source:Option<Arc<str>>}
-// An Owner enters Arc only when its unique builder is consumed. All later
-// access is read-only; its source snapshot and B allocations outlive every view.
+struct Owner {raw:NonNull<c_void>}
+// The builder owns its store until it publishes the first view. Published
+// nodes are immutable; the B store retains them and their source snapshot.
 unsafe impl Send for Owner {}
 unsafe impl Sync for Owner {}
 impl Owner {
@@ -39,16 +39,27 @@ impl Owner {
             base.cast::<u8>().add(value.range.start as usize),(value.range.end-value.range.start)as usize))}
     }
 }
+impl Clone for Owner {
+    fn clone(&self) -> Self {
+        unsafe { wire::retain(self.raw.as_ptr()) };
+        Self { raw: self.raw }
+    }
+}
 impl Drop for Owner {
     fn drop(&mut self) {
-        let result=unsafe{wire::destroy(self.raw.as_ptr())};
-        if let Err(error)=checked(result) {panic!("{error}");}
+        let result = unsafe { wire::release(self.raw.as_ptr()) };
+        if !result.source.is_null() {
+            let bytes = std::ptr::slice_from_raw_parts(result.source.cast::<u8>(), result.source_bytes as usize);
+            // The last native view returns the reference transferred by Builder::new.
+            unsafe { drop(Arc::from_raw(bytes as *const str)) };
+        }
+        if let Err(error) = checked(result.error) { panic!("{error}"); }
     }
 }
 // A synchronous native adapter borrows the same source owner; it does not
 // publish another tree or retain a raw B view after the source consumer ends.
 #[derive(Clone,Copy)]
-pub(crate) struct SourceView<'a> {owner:&'a Arc<Owner>}
+pub(crate) struct SourceView<'a> {owner:&'a Owner}
 impl<'a> SourceView<'a> {
     pub(crate) fn storage(self)->wire::StorageView {self.owner.view()}
     pub(crate) fn text(self,value:wire::Text)->&'a str {self.owner.text(value)}
@@ -60,16 +71,17 @@ impl Builder {
     pub fn new(source:Option<Source>)->Result<Self> {
         let (data,length)=source.as_ref().map_or((std::ptr::null_mut(),0),|s|(s.text.as_ptr().cast_mut().cast(),s.text.len()as u64));
         let created=unsafe{wire::create(data,length)};checked(created.error)?;
-        Ok(Self{owner:Owner{raw:unsafe{NonNull::new_unchecked(created.storage)},source:source.map(|source|source.text)}})
+        if let Some(source) = source { let _ = Arc::into_raw(source.text); }
+        Ok(Self{owner:Owner{raw:unsafe{NonNull::new_unchecked(created.storage)}}})
     }
     pub fn read_text(&self,text:wire::Text)->&str {self.owner.text(text)}
-    pub fn finish<T>(self,offset:u64)->Node<T> {Node{owner:Arc::new(self.owner),offset,marker:PhantomData}}
-    pub fn finish_list<T>(self,value:wire::Slice)->List<T> {List{owner:Arc::new(self.owner),value,marker:PhantomData}}
+    pub fn finish<T>(self,offset:u64)->Node<T> {Node{owner:self.owner,offset,marker:PhantomData}}
+    pub fn finish_list<T>(self,value:wire::Slice)->List<T> {List{owner:self.owner,value,marker:PhantomData}}
 }
 
-pub(crate) struct Node<T> {owner:Arc<Owner>,offset:u64,marker:PhantomData<T>}
+pub(crate) struct Node<T> {owner:Owner,offset:u64,marker:PhantomData<T>}
 impl<T> Node<T> {
-    pub fn same_node(&self,other:&Self)->bool{Arc::ptr_eq(&self.owner,&other.owner)&&self.offset==other.offset}
+    pub fn same_node(&self,other:&Self)->bool{self.owner.raw==other.owner.raw&&self.offset==other.offset}
     pub(crate) fn source_view(&self)->SourceView<'_> {SourceView{owner:&self.owner}}
 }
 impl<T> Clone for Node<T> {fn clone(&self)->Self {Self{owner:self.owner.clone(),offset:self.offset,marker:PhantomData}}}
@@ -87,7 +99,7 @@ impl<T:Copy> Node<T> {
     pub(crate) fn child<U>(&self,offset:u64)->Node<U> {Node{owner:self.owner.clone(),offset,marker:PhantomData}}
     pub(crate) fn list<U>(&self,value:wire::Slice)->List<U> {List{owner:self.owner.clone(),value,marker:PhantomData}}
 }
-pub(crate) struct List<T> {owner:Arc<Owner>,value:wire::Slice,marker:PhantomData<T>}
+pub(crate) struct List<T> {owner:Owner,value:wire::Slice,marker:PhantomData<T>}
 impl<T> Clone for List<T> {fn clone(&self)->Self {Self{owner:self.owner.clone(),value:self.value,marker:PhantomData}}}
 impl<T> fmt::Debug for List<T> {fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_list().entries(self.iter()).finish()}}
 impl<T> List<T> {

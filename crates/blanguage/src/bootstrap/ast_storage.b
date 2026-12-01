@@ -11,7 +11,7 @@ const u32 ERROR_HANDLE_EOF = 38;
 const u32 ERROR_BROKEN_PIPE = 109;
 const u32 SOURCE_READ_ERROR = 4;
 struct Buffer {address data;u64 length;u64 capacity;};
-struct Store {handle heap;address source;u64 source_bytes;Buffer nodes;Buffer text;};
+struct Store {u64 references;handle heap;address source;u64 source_bytes;Buffer nodes;Buffer text;};
 StorageError success() on cpu {return StorageError(0,0);}
 address at(address bytes,u64 offset) on cpu {return unsafe_address(address_bits(bytes)+offset);}
 StorageError reserve(handle heap,inout Buffer buffer,u64 required) on cpu {
@@ -97,10 +97,17 @@ extern "C" StorageCreate create(address source,u64 length) on cpu {
     handle heap=GetProcessHeap();address memory=HeapAlloc(heap,0,size_of<Store>());
     if(address_bits(memory)==0u64){return StorageCreate(memory,StorageError(2,0));}
     Buffer empty=Buffer(unsafe_address(0u64),0u64,0u64);
-    unsafe_position<Store>(memory)=Store(heap,source,length,empty,empty);
+    unsafe_position<Store>(memory)=Store(1u64,heap,source,length,empty,empty);
     return StorageCreate(memory,success());
 }
-extern "C" StorageError destroy(address storage) on cpu {
+extern "C" void retain(address storage) on cpu {
+    atomic_add(unsafe_position<atomic<u64>>(storage), 1u64, relaxed);
+}
+
+extern "C" StorageRelease release(address storage) on cpu {
+    if (atomic_sub(unsafe_position<atomic<u64>>(storage), 1u64, acq_rel) != 1u64) {
+        return StorageRelease(address(), 0u64, success());
+    }
     Store store=unsafe_position<Store>(storage);StorageError error=success();
     if(store.nodes.capacity!=0u64){
         if(HeapFree(store.heap,0,store.nodes.data)==0){error=StorageError(3,GetLastError());}
@@ -109,11 +116,13 @@ extern "C" StorageError destroy(address storage) on cpu {
         if(HeapFree(store.heap,0,store.text.data)==0){if(error.kind==0){error=StorageError(3,GetLastError());}}
     }
     if(HeapFree(store.heap,0,storage)==0){if(error.kind==0){error=StorageError(3,GetLastError());}}
-    return error;
+    return StorageRelease(store.source, store.source_bytes, error);
 }
 extern "C" StorageView view(address storage) on cpu {
-    Store store=unsafe_position<Store>(storage);
-    return StorageView(store.nodes.data,store.nodes.length,store.text.data,store.text.length,store.source,store.source_bytes);
+    let nodes = unsafe_position<Store>(storage).nodes;
+    let text = unsafe_position<Store>(storage).text;
+    return StorageView(nodes.data, nodes.length, text.data, text.length,
+        unsafe_position<Store>(storage).source, unsafe_position<Store>(storage).source_bytes);
 }
 extern "C" StorageSlice indices(address storage,address values,u64 count) on cpu {return append_array<u64>(storage,values,count);}
 extern "C" bool choice_before(address left, address right, address context) on cpu {

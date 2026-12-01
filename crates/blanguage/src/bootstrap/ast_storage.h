@@ -118,7 +118,10 @@ struct StorageSlice {Slice value;StorageError error;};
 struct StorageText {Text value;StorageError error;};
 struct StorageView {address nodes;u64 node_bytes;address text;u64 text_bytes;address source;u64 source_bytes;};
 extern "C" StorageCreate create(address source,u64 length) on cpu;
-extern "C" StorageError destroy(address storage) on cpu;
+struct StorageRelease {address source;u64 source_bytes;StorageError error;};
+extern "C" void retain(address storage) on cpu;
+// Only the last release returns the source snapshot supplied at creation.
+extern "C" StorageRelease release(address storage) on cpu;
 extern "C" StorageView view(address storage) on cpu;
 extern "C" StorageSlice indices(address storage,address values,u64 count) on cpu;
 // The caller lends mutable values. Store only their sorted, unique prefix.
