@@ -69,8 +69,11 @@ extern "C" HostGroupSpan host_group_members(address groups,u64 member) on cpu;
 extern "C" HostGroupSpan host_group_relocations(address groups,u64 section) on cpu;
 extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu;
 extern "C" HostGroupJoin host_group_join(address groups,BindingBytes runtime) on cpu;
-extern "C" void host_group_rebind(address groups,address context,
-    cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor);
+extern "C" u32 host_group_rebind(address groups,BindingBytes identity) on cpu;
+extern "C" address host_group_anchors(address groups,u64 member) on cpu;
+extern "C" address host_take_anchors(address groups,u64 member) on cpu;
+extern "C" HostGroupSpan host_anchor_definitions(address anchors) on cpu;
+extern "C" void host_release_anchors(address anchors) on cpu;
 
 struct ObjectRelocationStatus { u32 format; u32 object; };
 // The accepted record borrows the original bytes only through the synchronous consumer.

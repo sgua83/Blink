@@ -28,39 +28,24 @@ struct HostGroupView { positions: *const HostSection, section_count: usize, memb
 #[repr(C)]
 struct HostGroupJoin { first: usize, error: ObjectReadError }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct HostAnchorName {
-    identity: BindingBytes,
-    section: usize,
-    value: u32,
+pub(in crate::object) struct HostAnchors(NonNull<c_void>);
+
+impl HostAnchors {
+    pub(in crate::object) fn names(&self) -> impl Iterator<Item = &str> {
+        let definitions: &[BindingDefinition] = unsafe { host_anchor_definitions(self.0.as_ptr()).borrowed() };
+        definitions.iter().map(|definition| unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(definition.name.bytes, definition.name.length))
+        })
+    }
 }
 
-struct HostAnchors {
-    identity: BindingBytes,
-    names: BTreeMap<(usize, u32), String>,
-}
-
-unsafe extern "C" fn host_anchor_name(
-    context: *mut std::ffi::c_void, section: usize, value: u32,
-) -> BindingBytes {
-    let anchors = unsafe { &mut *context.cast::<HostAnchors>() };
-    let name = anchors.names.entry((section, value)).or_insert_with(|| {
-        let fields = HostAnchorName { identity: anchors.identity, section, value };
-        let length = unsafe { host_anchor_name_size(fields) };
-        let mut bytes = Box::<[u8]>::new_uninit_slice(length);
-        unsafe { write_host_anchor_name(fields, bytes.as_mut_ptr().cast()) };
-        // The writer fills this slice with the ASCII identity and decimal fields.
-        unsafe { String::from_utf8_unchecked(bytes.assume_init().into_vec()) }
-    });
-    BindingBytes::new(name.as_bytes())
+impl Drop for HostAnchors {
+    fn drop(&mut self) {
+        unsafe { host_release_anchors(self.0.as_ptr()); }
+    }
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.bindings::host_anchor_name_size"]
-    fn host_anchor_name_size(name: HostAnchorName) -> usize;
-    #[link_name = "bootstrap.bindings::write_host_anchor_name"]
-    fn write_host_anchor_name(name: HostAnchorName, output: *mut u8);
     #[link_name = "bootstrap.object_read::host_group_create"]
     fn host_group_create(rows: ObjectRows, definitions: *const SectionDefinition, needs_body: bool) -> HostGroupCreate;
     #[link_name = "bootstrap.object_read::host_group_destroy"]
@@ -76,8 +61,15 @@ unsafe extern "C" {
     #[link_name = "bootstrap.object_read::host_group_join"]
     fn host_group_join(groups: *mut c_void, runtime: BindingBytes) -> HostGroupJoin;
     #[link_name = "bootstrap.object_read::host_group_rebind"]
-    fn host_group_rebind(groups: *mut c_void, context: *mut c_void,
-        anchor: unsafe extern "C" fn(*mut c_void, usize, u32) -> BindingBytes);
+    fn host_group_rebind(groups: *mut c_void, identity: BindingBytes) -> ObjectReadError;
+    #[link_name = "bootstrap.object_read::host_group_anchors"]
+    fn host_group_anchors(groups: *const c_void, member: usize) -> *const c_void;
+    #[link_name = "bootstrap.object_read::host_take_anchors"]
+    fn host_take_anchors(groups: *mut c_void, member: usize) -> *mut c_void;
+    #[link_name = "bootstrap.object_read::host_anchor_definitions"]
+    fn host_anchor_definitions(anchors: *const c_void) -> HostGroupSpan;
+    #[link_name = "bootstrap.object_read::host_release_anchors"]
+    fn host_release_anchors(anchors: *mut c_void);
 }
 
 pub(super) struct Groups<'rows> {
@@ -125,30 +117,18 @@ impl<'rows> Groups<'rows> {
         let view = unsafe { host_group_view(self.storage.as_ptr()) };
         let positions = unsafe { std::slice::from_raw_parts(view.positions, view.section_count) };
         let identity = member_identity(bytes, raw, build);
-        let mut anchors = HostAnchors { identity: BindingBytes::new(identity.as_bytes()), names: BTreeMap::new() };
-        unsafe {
-            host_group_rebind(self.storage.as_ptr(), std::ptr::from_mut(&mut anchors).cast(), host_anchor_name);
-        }
+        unsafe { host_group_rebind(self.storage.as_ptr(), BindingBytes::new(identity.as_bytes())) }.check()?;
 
         let mut definitions: Vec<Vec<BindingDefinition>> = (0..view.member_count).map(|_| Vec::new()).collect();
-        let mut names: Vec<Vec<Cow<'a, str>>> = (0..view.member_count).map(|_| Vec::new()).collect();
+        let mut names: Vec<Vec<&'a str>> = (0..view.member_count).map(|_| Vec::new()).collect();
         emit_host_exports(raw, symbols, positions.as_ptr().cast(), |export| {
             let name = unsafe { validated_text(export.name) };
             definitions[export.member].push(BindingDefinition {
                 name: BindingBytes::new(name.as_bytes()), section: export.section,
                 value: export.value, function: export.function,
             });
-            names[export.member].push(Cow::Borrowed(name));
+            names[export.member].push(name);
         })?;
-        for ((index, value), name) in anchors.names {
-            let HostSection { member, local: section, .. } = positions[index];
-            definitions[member].push(BindingDefinition {
-                name: BindingBytes::new(name.as_bytes()), section: section as u64, value: u64::from(value), function: 0,
-            });
-            // The same buffer stays live for the relocation and definition views.
-            names[member].push(Cow::Owned(name));
-        }
-
         let first = output.len();
         for member in 0..view.member_count {
             let physical = self.members(member);
@@ -178,10 +158,14 @@ impl<'rows> Groups<'rows> {
                 format!("{identity}${member}")
             };
             let declarations = &definitions[member];
+            let anchors: &[BindingDefinition] = unsafe {
+                host_anchor_definitions(host_group_anchors(self.storage.as_ptr(), member)).borrowed()
+            };
             let code = with_sections(
-                &group_name, physical.len(), extra_count, sections, declarations.len(),
-                declarations.iter().copied(), None, None, owned_output,
+                &group_name, physical.len(), extra_count, sections, declarations.len() + anchors.len(),
+                declarations.iter().chain(anchors).copied(), None, None, owned_output,
             )?;
+            let anchors = NonNull::new(unsafe { host_take_anchors(self.storage.as_ptr(), member) }).map(HostAnchors);
             let number = output.len() - first + 1;
             // Later groups can still borrow the anchor names from these members.
             output.push(HostMember {
@@ -189,6 +173,7 @@ impl<'rows> Groups<'rows> {
                 bytes: Cow::Owned(code),
                 build: None,
                 names: std::mem::take(&mut names[member]),
+                anchors,
             });
         }
         Ok(())

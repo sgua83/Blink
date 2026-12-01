@@ -1259,7 +1259,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         let mut names = Vec::new();
         if groups.is_none() {
             emit_host_exports(&raw, &symbols, std::ptr::null(), |export| {
-                names.push(Cow::Borrowed(unsafe { validated_text(export.name) }));
+                names.push(unsafe { validated_text(export.name) });
             })?;
         }
         for row in raw.iter().filter(|row| row.mapped != 0) {
@@ -1281,6 +1281,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
                 bytes: Cow::Borrowed(self.bytes.as_ref()),
                 build,
                 names,
+                anchors: None,
             }),
         }
         Ok(true)
@@ -1755,5 +1756,6 @@ impl Reader<'_, super::ObjectBytes> {
 
 pub(super) mod facts;
 mod host;
+pub(super) use host::HostAnchors;
 mod native_import;
 pub(crate) use native_import::member as native_import_member;

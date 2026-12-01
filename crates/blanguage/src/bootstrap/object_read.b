@@ -360,7 +360,7 @@ extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbo
 struct HostGroupResult {u64 count;u32 error;};
 struct HostGroupRange {u64 start;u64 count;};
 struct HostGroupState {u64 start;u64 end;u64 seen;u64 required;};
-struct HostRelocations {address rows;u64 count;u64 capacity;};
+struct HostBuffer {address rows;u64 count;u64 capacity;};
 struct HostGroupWork {
     ObjectRows source;
     u64 sections;
@@ -370,6 +370,7 @@ struct HostGroupWork {
     address physical;
     address relocations;
     address states;
+    address anchors;
     bool allocation_failed;
 };
 extern "C" address realloc(address bytes,u64 size) on cpu from "ucrtbase.dll";
@@ -445,7 +446,7 @@ address host_group_range(address ranges,u64 group) on cpu {
     return unsafe_address(address_bits(ranges)+group*size_of<HostGroupRange>());
 }
 address host_relocation_span(HostGroupWork work,u64 section) on cpu {
-    return unsafe_address(address_bits(work.relocations)+section*size_of<HostRelocations>());
+    return unsafe_address(address_bits(work.relocations)+section*size_of<HostBuffer>());
 }
 
 void project_host_groups(HostGroupWork work) on cpu {
@@ -497,9 +498,10 @@ extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions
     u64 position_bytes=sections*size_of<HostSection>();
     u64 range_bytes=sections*size_of<HostGroupRange>();
     u64 member_bytes=sections*size_of<u64>();
-    u64 relocation_bytes=sections*size_of<HostRelocations>();
+    u64 relocation_bytes=sections*size_of<HostBuffer>();
     u64 state_bytes=sections*size_of<HostGroupState>();
-    address storage=malloc(work_bytes+position_bytes+range_bytes+member_bytes+relocation_bytes+state_bytes);
+    u64 anchor_bytes=sections*size_of<address>();
+    address storage=malloc(work_bytes+position_bytes+range_bytes+member_bytes+relocation_bytes+state_bytes+anchor_bytes);
     if(storage==address()){return HostGroupCreate(address(),23);}
     address positions=unsafe_address(address_bits(storage)+work_bytes);
     HostGroupResult plan=host_groups(rows,definitions,positions,sections);
@@ -511,10 +513,16 @@ extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions
     address physical=unsafe_address(address_bits(ranges)+range_bytes);
     address relocations=unsafe_address(address_bits(physical)+member_bytes);
     address states=unsafe_address(address_bits(relocations)+relocation_bytes);
-    HostGroupWork work=HostGroupWork(rows,sections,plan.count,positions,ranges,physical,relocations,states,false);
+    address anchors=unsafe_address(address_bits(states)+state_bytes);
+    HostGroupWork work=HostGroupWork(rows,sections,plan.count,positions,ranges,physical,relocations,states,anchors,false);
+    u64 member=0u64;
+    while(member<plan.count){
+        unsafe_position<address>(host_group_word(anchors,member))=address();
+        member+=1u64;
+    }
     u64 section=0u64;
     while(section<sections){
-        unsafe_position<HostRelocations>(host_relocation_span(work,section))=HostRelocations(address(),0u64,0u64);
+        unsafe_position<HostBuffer>(host_relocation_span(work,section))=HostBuffer(address(),0u64,0u64);
         section+=1u64;
     }
     project_host_groups(work);
@@ -526,8 +534,13 @@ extern "C" void host_group_destroy(address groups) on cpu {
     HostGroupWork work=unsafe_position<HostGroupWork>(groups);
     u64 section=0u64;
     while(section<work.sections){
-        free(unsafe_position<HostRelocations>(host_relocation_span(work,section)).rows);
+        free(unsafe_position<HostBuffer>(host_relocation_span(work,section)).rows);
         section+=1u64;
+    }
+    u64 member=0u64;
+    while(member<work.groups){
+        free(unsafe_position<address>(host_group_word(work.anchors,member)));
+        member+=1u64;
     }
     free(groups);
 }
@@ -547,7 +560,7 @@ extern "C" HostGroupSpan host_group_members(address groups,u64 member) on cpu {
 }
 
 HostGroupSpan group_relocations(HostGroupWork work,u64 section) on cpu {
-    HostRelocations span=unsafe_position<HostRelocations>(host_relocation_span(work,section));
+    HostBuffer span=unsafe_position<HostBuffer>(host_relocation_span(work,section));
     return HostGroupSpan(span.rows,span.count);
 }
 
@@ -555,26 +568,26 @@ extern "C" HostGroupSpan host_group_relocations(address groups,u64 section) on c
     return group_relocations(unsafe_position<HostGroupWork>(groups),section);
 }
 
+bool reserve_host_record(inout HostBuffer span,u64 stride) on cpu requires nonzero(stride) {
+    if(span.count<span.capacity){return true;}
+    u64 limit=18446744073709551615u64/stride;
+    if(span.count==limit){return false;}
+    u64 capacity=span.capacity<=limit/2u64&&span.capacity!=0u64 ? span.capacity*2u64 : span.count+1u64;
+    address rows=realloc(span.rows,capacity*stride);
+    if(rows==address()){return false;}
+    span.rows=rows;
+    span.capacity=capacity;
+    return true;
+}
+
 extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu {
     HostGroupWork work=unsafe_position<HostGroupWork>(groups);
     if(work.allocation_failed){return;}
     address slot=host_relocation_span(work,section);
-    HostRelocations span=unsafe_position<HostRelocations>(slot);
-    if(span.count==span.capacity){
-        u64 stride=size_of<BindingRelocation>();
-        u64 limit=18446744073709551615u64/size_of<BindingRelocation>();
-        if(span.count==limit){
-            unsafe_position<HostGroupWork>(groups).allocation_failed=true;
-            return;
-        }
-        u64 capacity=span.capacity<=limit/2u64&&span.capacity!=0u64 ? span.capacity*2u64 : span.count+1u64;
-        address rows=realloc(span.rows,capacity*stride);
-        if(rows==address()){
-            unsafe_position<HostGroupWork>(groups).allocation_failed=true;
-            return;
-        }
-        span.rows=rows;
-        span.capacity=capacity;
+    HostBuffer span=unsafe_position<HostBuffer>(slot);
+    if(!reserve_host_record(span,size_of<BindingRelocation>())){
+        unsafe_position<HostGroupWork>(groups).allocation_failed=true;
+        return;
     }
     u16 binding=u16(0);
     if(target.kind!=0u64){binding=target.kind==1u64 ? u16(2) : u16(1);}
@@ -582,7 +595,7 @@ extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind
     unsafe_position<BindingRelocation>(at)=BindingRelocation(offset,u16(kind),binding,u32(target.value),target.section,
         BindingBytes(target.name.bytes,target.name.length),BindingBytes(target.dll.bytes,target.dll.length));
     span.count+=1u64;
-    unsafe_position<HostRelocations>(slot)=span;
+    unsafe_position<HostBuffer>(slot)=span;
 }
 
 void reverse_host_links(HostGroupWork input,BindingBytes runtime,address edges,bool fill) on cpu {
@@ -696,37 +709,143 @@ extern "C" HostGroupJoin host_group_join(address groups,BindingBytes runtime) on
     return HostGroupJoin(first,0);
 }
 
-void rebind_host_relocations(address positions,u64 member,address records,u64 count,
-    address context,cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor) {
-    u64 index=0u64;
-    while(index<count){
-        address at=unsafe_address(address_bits(records)+index*size_of<BindingRelocation>());
-        BindingRelocation relocation=unsafe_position<BindingRelocation>(at);
-        if(relocation.target==u16(0)){
-            HostSection target=unsafe_position<HostSection>(host_section(positions,relocation.section));
-            if(target.member==member){
-                unsafe_position<BindingRelocation>(at).section=target.local;
-            }else{
-                BindingBytes name=anchor(context,relocation.section,relocation.value);
-                unsafe_position<BindingRelocation>(at).target=u16(1);
-                unsafe_position<BindingRelocation>(at).name=name;
-            }
-        }
-        index+=1u64;
-    }
+struct HostAnchorPatch { address relocation; u64 member; u64 section; u64 value; };
+
+address host_patch_address(address rows,u64 index) on cpu {
+    return unsafe_address(address_bits(rows)+index*size_of<HostAnchorPatch>());
+}
+HostAnchorPatch host_patch(address rows,u64 index) on cpu {
+    return unsafe_position<HostAnchorPatch>(host_patch_address(rows,index));
 }
 
-extern "C" void host_group_rebind(address groups,address context,
-    cfn<BindingBytes,address,u64,u32> anchor) on cpu requires nonzero(anchor) {
-    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+extern "C" bool host_patch_before(address left,address right,address context) on cpu {
+    HostAnchorPatch a=unsafe_position<HostAnchorPatch>(left);
+    HostAnchorPatch b=unsafe_position<HostAnchorPatch>(right);
+    if(a.member!=b.member){return a.member<b.member;}
+    if(a.section!=b.section){return a.section<b.section;}
+    return a.value<b.value;
+}
+
+bool same_host_anchor(HostAnchorPatch a,HostAnchorPatch b) on cpu {
+    return a.section==b.section&&a.value==b.value;
+}
+
+bool record_host_patches(HostGroupWork work,inout HostBuffer patches) on cpu {
     u64 section=0u64;
     while(section<work.sections){
         HostGroupSpan span=group_relocations(work,section);
         u64 member=unsafe_position<HostSection>(host_section(work.positions,section)).member;
-        rebind_host_relocations(work.positions,member,span.rows,span.count,context,anchor);
+        u64 index=0u64;
+        while(index<span.count){
+            address at=unsafe_address(address_bits(span.rows)+index*size_of<BindingRelocation>());
+            BindingRelocation relocation=unsafe_position<BindingRelocation>(at);
+            if(relocation.target==u16(0)){
+                HostSection target=unsafe_position<HostSection>(host_section(work.positions,relocation.section));
+                if(target.member==member){
+                    unsafe_position<BindingRelocation>(at).section=target.local;
+                }else{
+                    if(!reserve_host_record(patches,size_of<HostAnchorPatch>())){return false;}
+                    unsafe_position<HostAnchorPatch>(host_patch_address(patches.rows,patches.count))=
+                        HostAnchorPatch(at,target.member,relocation.section,u64(relocation.value));
+                    patches.count+=1u64;
+                }
+            }
+            index+=1u64;
+        }
         section+=1u64;
     }
+    return true;
 }
+
+address anchor_rows(address anchors) on cpu {
+    return unsafe_address(address_bits(anchors)+size_of<u64>());
+}
+
+u64 write_host_anchors(HostGroupWork work,HostBuffer patches,BindingBytes identity,u64 start) on cpu {
+    HostAnchorPatch first=host_patch(patches.rows,start);
+    HostAnchorPatch previous=first;
+    u64 end=start;
+    u64 count=0u64;
+    u64 string_bytes=0u64;
+    while(end<patches.count){
+        HostAnchorPatch patch=host_patch(patches.rows,end);
+        if(patch.member!=first.member){break;}
+        if(end==start||!same_host_anchor(previous,patch)){
+            string_bytes+=host_anchor_name_size(HostAnchorName(identity,patch.section,u32(patch.value)));
+            count+=1u64;
+        }
+        previous=patch;
+        end+=1u64;
+    }
+    u64 definitions_bytes=count*size_of<BindingDefinition>();
+    address anchors=malloc(size_of<u64>()+definitions_bytes+string_bytes);
+    if(anchors==address()){return 0u64;}
+    unsafe_position<u64>(anchors)=count;
+    address definitions=anchor_rows(anchors);
+    address strings=unsafe_address(address_bits(definitions)+definitions_bytes);
+    BindingBytes name=BindingBytes(address(),0u64);
+    u64 index=start;
+    u64 ordinal=0u64;
+    while(index<end){
+        HostAnchorPatch patch=host_patch(patches.rows,index);
+        if(index==start||!same_host_anchor(previous,patch)){
+            HostAnchorName key=HostAnchorName(identity,patch.section,u32(patch.value));
+            u64 length=host_anchor_name_size(key);
+            write_host_anchor_name(key,strings);
+            name=BindingBytes(strings,length);
+            strings=unsafe_address(address_bits(strings)+length);
+            HostSection position=unsafe_position<HostSection>(host_section(work.positions,patch.section));
+            address at=unsafe_address(address_bits(definitions)+ordinal*size_of<BindingDefinition>());
+            unsafe_position<BindingDefinition>(at)=BindingDefinition(name,position.local,patch.value,0u64);
+            ordinal+=1u64;
+        }
+        unsafe_position<BindingRelocation>(patch.relocation).target=u16(1);
+        unsafe_position<BindingRelocation>(patch.relocation).name=name;
+        previous=patch;
+        index+=1u64;
+    }
+    unsafe_position<address>(host_group_word(work.anchors,first.member))=anchors;
+    return end;
+}
+
+u32 rebind_host_anchors(HostGroupWork work,inout HostBuffer patches,BindingBytes identity) on cpu {
+    if(!record_host_patches(work,patches)){return 23;}
+    sort_rows<array<u64,4>>(patches.rows,patches.count,address(),c_function(host_patch_before));
+    u64 index=0u64;
+    while(index<patches.count){
+        index=write_host_anchors(work,patches,identity,index);
+        if(index==0u64){return 23;}
+    }
+    return 0;
+}
+
+extern "C" u32 host_group_rebind(address groups,BindingBytes identity) on cpu {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    HostBuffer patches=HostBuffer(address(),0u64,0u64);
+    u32 error=rebind_host_anchors(work,patches,identity);
+    free(patches.rows);
+    return error;
+}
+
+extern "C" address host_group_anchors(address groups,u64 member) on cpu {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    return unsafe_position<address>(host_group_word(work.anchors,member));
+}
+
+extern "C" address host_take_anchors(address groups,u64 member) on cpu {
+    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+    address slot=host_group_word(work.anchors,member);
+    address anchors=unsafe_position<address>(slot);
+    unsafe_position<address>(slot)=address();
+    return anchors;
+}
+
+extern "C" HostGroupSpan host_anchor_definitions(address anchors) on cpu {
+    if(anchors==address()){return HostGroupSpan(address(),0u64);}
+    return HostGroupSpan(anchor_rows(anchors),unsafe_position<u64>(anchors));
+}
+
+extern "C" void host_release_anchors(address anchors) on cpu {free(anchors);}
 
 ObjectTarget failure(u32 error) on cpu {
     return ObjectTarget(0u64,0u64,0u64,empty_bytes(),empty_bytes(),error);
