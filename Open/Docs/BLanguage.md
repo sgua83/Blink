@@ -1211,7 +1211,7 @@ compiler SDK的`spirv::module_json(words: &[u32]) -> Result<String, spirv::Decod
 
 每个operands条目保存格式kind、原offset_words／word_count／words，以及适用的id、bits、string、value、opcode或symbolic。32／64位字面量用精确十六进制bits保持整数、浮点负零等原位模式，不通过JSON浮点数重算；字符串按原UTF-8解释，原字仍完整保留。entry_points交接原执行模型数值／名称、entry_id、入口名和interface_ids。OpExtInst交接原集合ID、可知集合名、编号及可知扩展名；当前解释GLSL.std.450名称，未取得的名称为null，原编号与操作数仍保留。
 
-单模块查询使用编译工具内的 B 只读解码器和固定 SPIR-V 语法数据。普通运行 SDK 不包含该观察角色。实际支持由所用语法版本决定，未知opcode／枚举、未支持编码或损坏明确失败，不跳过并拼接成功；结构解码不验证完整shader语义、实际设备能力或执行结果，SPIR-V不等同驱动最终GPU ISA。原StageCode／ProgramImage的完整模块查询及bc build配对导出见下节；单模块解码不额外重建shader集合。
+单模块查询使用编译工具内的 B 只读解码器和固定 SPIR-V 语法数据。`bc spirv` 直接读取原文件字节并检查末尾是否为完整小端字；原 `module_json(&[u32])` 借用调用者已有字。普通运行 SDK 不包含该观察角色。实际支持由所用语法版本决定，未知opcode／枚举、未支持编码或损坏明确失败，不跳过并拼接成功；结构解码不验证完整shader语义、实际设备能力或执行结果，SPIR-V不等同驱动最终GPU ISA。原StageCode／ProgramImage的完整模块查询及bc build配对导出见下节；单模块解码不额外重建shader集合。
 
 ### 原GPU映像全部模块的结构查询
 

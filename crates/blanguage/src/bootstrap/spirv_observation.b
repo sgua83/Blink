@@ -1426,6 +1426,17 @@ extern "C" ReadOutcome read_module(Words input,Host host) on cpu requires nonzer
     return ReadOutcome(fault.word_offset,valid);
 }
 
+extern "C" BytesOutcome read_bytes(address data,u64 length,Host host) on cpu requires nonzero(host.append) {
+    u64 words = length / 4u64;
+    if (length % 4u64 != 0u64) {
+        Sink out = Sink(host.diagnostic,host.append);
+        literal(out,"SPIR-V file ends with an incomplete word at byte ");
+        decimal(out,words * 4u64);
+        return BytesOutcome(ReadOutcome(0u64,false),true);
+    }
+    return BytesOutcome(read_module(Words(data,words),host),false);
+}
+
 extern "C" void finish(address output,Text instructions,cfn<void,address,address,u64> append)
     on cpu requires nonzero(append) {
     Sink out = Sink(output,append);

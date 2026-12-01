@@ -8,7 +8,6 @@ mod json;
 mod text;
 mod layout_facts;
 mod x64_facts;
-mod spirv_facts;
 
 use std::{ffi::{OsStr, OsString, c_void}, io::Write, num::NonZeroUsize, path::Path, process::ExitCode};
 
@@ -311,7 +310,8 @@ unsafe extern "C-unwind" fn command_code(context: *mut c_void) {
 
 unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, source: usize) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = spirv_facts::print(Path::new(&invocation.args[source]));
+    invocation.result = blanguage::spirv::module_json_file(Path::new(&invocation.args[source]))
+        .map(|facts| println!("{facts}"));
 }
 
 unsafe extern "C-unwind" fn with_compiler(context: *mut c_void, line: &CompileCommandLine, action: CompilerAction) {

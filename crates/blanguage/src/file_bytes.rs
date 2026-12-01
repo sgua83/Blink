@@ -136,12 +136,16 @@ impl FileBytes {
     }
 
     pub(crate) fn read_error(&self) -> io::Error {
-        const SOURCE_READ_ERROR: u32 = 4;
-        let native_code = self.error.native_code;
-        match self.error.kind {
-            SOURCE_READ_ERROR => io::Error::from_raw_os_error(native_code as i32),
-            kind => io::Error::other(syntax::StorageFailure { kind, native_code }),
-        }
+        source_read_error(self.error)
+    }
+}
+
+pub(crate) fn source_read_error(error: syntax::wire::StorageError) -> io::Error {
+    const SOURCE_READ_ERROR: u32 = 4;
+    let native_code = error.native_code;
+    match error.kind {
+        SOURCE_READ_ERROR => io::Error::from_raw_os_error(native_code as i32),
+        kind => io::Error::other(syntax::StorageFailure { kind, native_code }),
     }
 }
 
