@@ -189,7 +189,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 "build_digest" => &["text_core", "proof_facts", "declarations", "names"],
                 "stack_report" => &["names", "bindings"],
                 "spirv_observation" => &["bindings"],
-                "artifact_encoding" => &["spirv_observation", "bindings"],
+                "artifact_encoding" => &["spirv_observation", "bindings", "text_core"],
                 "export_output" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]

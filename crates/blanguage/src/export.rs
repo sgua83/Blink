@@ -8,6 +8,10 @@ use blanguage::{
 };
 use std::{ffi::c_void, io, ptr, slice};
 
+#[path = "native/relocation_view.rs"]
+mod relocation_view;
+use relocation_view::{RelocationRow, relocation};
+
 type Error = Box<dyn std::error::Error>;
 type GpuImage<'a> = spirv::ProgramImage<&'a Program>;
 type CpuImage<'a> = native::ProgramImage<&'a Program>;
@@ -359,40 +363,8 @@ unsafe extern "C" fn cpu_initializer(codes: Span, index: usize) -> *const Native
     &codes[index]
 }
 
-#[repr(u32)]
-enum RelocationKind {
-    Print,
-    External,
-    Function,
-}
-
-#[repr(C)]
-struct RelocationRow {
-    first: Span,
-    second: Span,
-    offset: usize,
-    kind: RelocationKind,
-    scalar: u32,
-}
-
 unsafe extern "C" fn relocations(code: *const NativeCode) -> Span {
     Span::new(&unsafe { &*code }.relocations)
-}
-
-unsafe extern "C" fn relocation(rows: *const Relocation, index: usize) -> RelocationRow {
-    let row = unsafe { &*rows.add(index) };
-    let (kind, scalar, first, second) = match &row.target {
-        NativeSymbol::Print(scalar) => (RelocationKind::Print, *scalar as u32, "", ""),
-        NativeSymbol::External(name) => (RelocationKind::External, 0, name.library.as_str(), name.symbol.as_str()),
-        NativeSymbol::Function(name) => (RelocationKind::Function, 0, name.as_str(), ""),
-    };
-    RelocationRow {
-        first: Span::new(first.as_bytes()),
-        second: Span::new(second.as_bytes()),
-        offset: row.offset,
-        kind,
-        scalar,
-    }
 }
 
 unsafe extern "C" fn spirv_error(context: *mut c_void, word_offset: u64, reason: Span) {

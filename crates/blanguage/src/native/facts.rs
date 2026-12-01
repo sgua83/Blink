@@ -1,7 +1,12 @@
 //! Queries borrow the original emitted image; execution ABI bytes carry no observation ranges.
-use super::{CodeSources, ContinuationCode, DecodeError, NativeCode, NativeSymbol, ProgramImage, RangeResult, RegionKind, StageCode};
+use super::{CodeSources, ContinuationCode, DecodeError, NativeCode, NativeSymbol, ProgramImage, RangeResult, RegionKind, Relocation, StageCode};
 use super::disassemble::{array, bits, bytes, object, text};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[path = "image_json.rs"]
+mod image_json;
+#[path = "relocation_view.rs"]
+mod relocation_view;
 
 fn region(code: &[u8], kind: &str, start: usize, end: usize, ip: u64, instructions: bool) -> Result<Vec<(&'static str, String)>> {
     let raw = &code[start..end];
@@ -12,14 +17,6 @@ fn region(code: &[u8], kind: &str, start: usize, end: usize, ip: u64, instructio
     } else { "null".into() };
     Ok(vec![("kind", text(kind)), ("offset_bytes", start.to_string()),
         ("length_bytes", raw.len().to_string()), ("bytes", bytes(raw)), ("instructions", decoded)])
-}
-fn symbol(value: &NativeSymbol) -> String {
-    match value {
-        NativeSymbol::Print(scalar) => object(&[("kind", text("print")), ("scalar", text(&format!("{scalar:?}")))]),
-        NativeSymbol::External(name) => object(&[("kind", text("external")),
-            ("library", text(&name.library)), ("symbol", text(&name.symbol))]),
-        NativeSymbol::Function(name) => object(&[("kind", text("function")), ("name", text(name))]),
-    }
 }
 fn function_abi(value: &super::FunctionAbi, selected: Option<&std::ops::Range<usize>>) -> String {
     object(&[("kind", text("function_abi")),
@@ -179,32 +176,7 @@ impl NativeCode {
     /// Queries this actual compiler result. `ip` is the caller's address for byte zero.
     /// Execution-only deserialization does not retain these observation facts.
     pub fn code_json(&self, ip: u64) -> Result<String> {
-        let tails = self.tail_regions.as_ref().ok_or("native image observation ranges were not retained")?;
-        let mut regions = vec![object(&region(&self.bytes, "main_function", 0, self.function_end, ip, true)?)];
-        let mut start = self.function_end;
-        for part in tails {
-            let (kind, instructions) = match part.kind {
-                RegionKind::StackProbe => ("stack_probe", true),
-                RegionKind::Alignment => ("alignment", false),
-                RegionKind::Literal => ("literal", false),
-            };
-            regions.push(object(&region(&self.bytes, kind, start, part.end, ip, instructions)?));
-            start = part.end;
-        }
-        Ok(object(&[("kind", text("native_code")), ("bitness", "64".into()),
-            ("origin_ip", bits(ip)), ("byte_length", self.bytes.len().to_string()),
-            ("function_end", self.function_end.to_string()), ("stack_bytes", self.stack_bytes.to_string()),
-            ("call_sites", array(self.calls.iter().map(|value| value.map_or_else(|| "null".into(), |offset| offset.to_string())))),
-            ("unwind_bytes", bytes(&self.unwind)),
-            ("relocations", array(self.relocations.iter().map(|value| object(&[
-                ("offset_bytes", value.offset.to_string()), ("target", symbol(&value.target)),
-            ])))), ("regions", array(regions)),
-            ("operation_ranges", self.sources.operation_ranges_json(None)),
-            ("function_abi", self.sources.function_abi_json(None)),
-            ("tail_references", self.tail_references.as_ref().map_or_else(|| "null".into(), |references| array(references.iter().map(|reference| object(&[
-                ("target_offset_bytes", reference.target.to_string()),
-                ("rel32_field_offsets_bytes", array(reference.rel32_fields.iter().map(usize::to_string))),
-            ])))))]))
+        image_json::encode(self, ip)
     }
 }
 impl StageCode {
