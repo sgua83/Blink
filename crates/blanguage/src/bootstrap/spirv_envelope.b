@@ -2890,7 +2890,7 @@ void stage_barrier(inout StageCursor out, u32 scope, u32 semantics) on cpu {
     out.words = workgroup_barrier(out.body, out.words, scope, semantics);
 }
 
-extern "C" StageWords encode_sort_rank(SortRankEmission input, address body) on cpu {
+StageWords encode_sort_rank(SortRankEmission input, address body) on cpu {
     StageCursor out = StageCursor(body, 0u64, input.next);
     DispatchScalars types = input.scalars;
     u32 u = types.uint_type;
@@ -3309,10 +3309,12 @@ extern "C" StageWords encode_record_scatter(ScatterInput input, address record_c
     return emit_scatter(input, target, input.flag.next, body);
 }
 
-extern "C" u32 encode_index_scatter(ScatterInput input, u32 target_descriptor,
-    DispatchLayout layout, u32 max_x, u32 max_y, u32 first_byte, usize scatter_words, ScalarHost host) on cpu {
+u32 encode_index_scatter(ScatterInput input, u32 target_descriptor,
+    DispatchLayout layout, u32 max_x, u32 max_y, u32 first_byte, ScalarHost host) on cpu {
     DispatchGrid grid = prepare_dispatch_grid(layout, max_x, max_y, 0, false, first_byte, 0, host);
     u32 next = shader_next_id(host.streams);
+    // Fixed scatter and one paged index store.
+    u64 scatter_words = 326u64 + 109u64 + 5u64;
     address body = reserve_scalar_words(host.streams, scatter_words + 2u64 * dispatch_grid_capacity(grid), 0u64).body;
     let target = ScatterTarget::Indices(ScatterIndices(target_descriptor, grid));
     StageWords emitted = emit_scatter(input, target, next, body);
@@ -3335,7 +3337,7 @@ u32 dispatch_push_word(inout StageCursor out, DispatchPush push, u32 word) on cp
     return stage_load(out, push.uint_type, pointer, false);
 }
 
-extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
+void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
     inout ShaderStreams streams) on cpu {
     address decorations = shader_stream_tail(streams.decorations, 4u64);
     streams.decorations.used += words_three(decorations, 0u64, 71, result, 1, spec_id);
@@ -3343,7 +3345,7 @@ extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_
     streams.definitions.used += words_four(output, 0u64, 50, type_id, result, bytes, 0);
 }
 
-extern "C" PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 field, u32 first, address body) on cpu {
+PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 field, u32 first, address body) on cpu {
     StageCursor out = StageCursor(body, 0u64, first);
     u32 base = dispatch_push_word(out, push, word);
     u32 index = stage_op(out, 128, push.uint_type, base, field);
@@ -3352,57 +3354,34 @@ extern "C" PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 fie
 
 struct DispatchArguments { u32 count; u32 max_x; u32 max_y; u32 capacity; };
 
-DispatchArguments read_dispatch_arguments(DispatchArgumentInput input, bool prefixed, bool levels, ScalarHost host) on cpu {
-    bool read_domain = levels && input.has_fixed == 0 && prefixed;
-    u32 zero = input.push.zero;
-    u32 count = prefixed ? physical_scalar_read(PhysicalAccess(input.prefix, BuiltinScalar::U32, 0, 0), host) : 0;
+DispatchArguments read_dispatch_arguments(PageInputs prefix, DispatchPush push, u32 fixed,
+    u32 has_fixed, u32 domain_word, bool levels, ScalarHost host) on cpu {
+    bool prefixed = prefix.descriptor != 0;
+    bool read_domain = levels && has_fixed == 0 && prefixed;
+    u32 zero = push.zero;
+    u32 count = prefixed ? physical_scalar_read(PhysicalAccess(prefix, BuiltinScalar::U32, 0, 0), host) : 0;
     u32 count_word = !prefixed || read_domain
-        ? shader_constant(host.streams, BuiltinScalar::U32, u64(input.count_word)) : 0;
+        ? shader_constant(host.streams, BuiltinScalar::U32, u64(domain_word)) : 0;
     u32 one = shader_constant(host.streams, BuiltinScalar::U32, 1u64);
     u32 next = shader_next_id(host.streams);
     u64 read_words = prefixed && !read_domain ? 20u64 : 30u64;
     address reads = reserve_scalar_words(host.streams, read_words, 0u64).body;
     StageCursor out = StageCursor(reads, 0u64, next);
-    if (!prefixed) { count = dispatch_push_word(out, input.push, count_word); }
-    u32 max_x = dispatch_push_word(out, input.push, zero);
-    u32 max_y = dispatch_push_word(out, input.push, one);
-    u32 capacity = read_domain ? dispatch_push_word(out, input.push, count_word)
-        : levels && input.has_fixed == 0 ? count : 0;
+    if (!prefixed) { count = dispatch_push_word(out, push, count_word); }
+    u32 max_x = dispatch_push_word(out, push, zero);
+    u32 max_y = dispatch_push_word(out, push, one);
+    u32 capacity = read_domain ? dispatch_push_word(out, push, count_word)
+        : levels && has_fixed == 0 ? count : 0;
     finish_shader_body(host.streams, out.words);
     shader_ids(host.streams, out.next - next);
-    if (levels && input.has_fixed != 0) {
-        capacity = shader_constant(host.streams, BuiltinScalar::U32, u64(input.fixed));
+    if (levels && has_fixed != 0) {
+        capacity = shader_constant(host.streams, BuiltinScalar::U32, u64(fixed));
     }
 
     return DispatchArguments(count, max_x, max_y, capacity);
 }
 
-extern "C" DispatchArgumentResult emit_dispatch_arguments(DispatchArgumentInput input, ScalarHost host) on cpu {
-    bool prefixed = input.prefix.descriptor != 0;
-    bool collective = input.operation != ENTRY_MAP || input.selected != 0;
-    bool levels = collective && (input.has_fixed == 0 || input.scan_count > input.scan_width);
-    u32 zero = input.push.zero;
-    u32 bool_type = shader_scalar_id(host.streams, BuiltinScalar::Bool);
-    u32 first = shader_ids(host.streams, 3);
-    u32 end = first + 2;
-    address head = reserve_scalar_words(host.streams, 14u64, 0u64).body;
-    ControlWords opened = open_index_selection(bool_type, first, input.invocation, zero, false, first + 1, end, head);
-    finish_shader_body(host.streams, opened.words);
-
-    DispatchArguments arguments = read_dispatch_arguments(input, prefixed, levels, host);
-    DispatchGrid grid = prepare_dispatch_grid(input.layout, arguments.max_x, arguments.max_y, arguments.capacity,
-        collective, 0, input.histogram_byte, host);
-    u32 next = shader_next_id(host.streams);
-    address body = shader_body_tail(host.streams, dispatch_grid_capacity(grid) + 4u64);
-    DispatchValue emitted = encode_dispatch_grid(grid, arguments.count, next, body);
-    StageCursor out = StageCursor(body, emitted.words, emitted.next);
-    stage_close(out, end);
-    finish_shader_body(host.streams, out.words);
-    shader_ids(host.streams, out.next - next);
-    return DispatchArgumentResult(end, u32(collective));
-}
-
-extern "C" PrefixIndexWords encode_linear_index(DispatchPush push, u32 wide_type, u32 bool_type,
+PrefixIndexWords encode_linear_index(DispatchPush push, u32 wide_type, u32 bool_type,
     u32 local, u32 one, u32 first, address body) on cpu {
     StageCursor out = StageCursor(body, 0u64, first);
     u32 base = dispatch_push_word(out, push, one);
@@ -3416,7 +3395,7 @@ extern "C" PrefixIndexWords encode_linear_index(DispatchPush push, u32 wide_type
     return PrefixIndexWords(out.words, out.next, index, count, active, 0, 0, 0);
 }
 
-extern "C" PrefixIndexWords encode_prefix_index(PrefixIndexEmission input, address body) on cpu {
+PrefixIndexWords encode_prefix_index(PrefixIndexEmission input, address body) on cpu {
     u32 groups = input.next;
     u32 x = groups + 1;
     u32 y = x + 2;
@@ -6529,9 +6508,229 @@ extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) o
     }
 }
 
-BodyStepResult body_step(ShaderBodySink sink, BodyStep action, u32 flag) on cpu
+u32 shader_entry_descriptor(address streams, usize binding) on cpu {
+    return block_register(unsafe_position<ShaderStreams>(streams).resources.data, binding);
+}
+
+PageInputs shader_entry_page(address streams, u32 page_bytes, u32 descriptor,
+    u32 index, u32 word, u32 has_word) on cpu {
+    u32 table = unsafe_position<ShaderStreams>(streams).resource_ids.table_pointer;
+    return PageInputs(table, shader_physical_pointer(streams, BuiltinScalar::U64),
+        descriptor, 0, 0, 0, index, word, has_word, 0, page_bytes);
+}
+
+DispatchPush shader_entry_push(address streams, u32 zero) on cpu {
+    u32 pointer = unsafe_position<ShaderStreams>(streams).resource_ids.push_pointer;
+    u32 block = unsafe_position<ShaderStreams>(streams).resource_ids.push;
+    return DispatchPush(shader_scalar_id(streams, BuiltinScalar::U32), pointer, block, zero);
+}
+
+u32 shader_invocation_ids(address streams) on cpu {
+    ShaderResourceIds ids = unsafe_position<ShaderStreams>(streams).resource_ids;
+    u32 first = shader_ids(streams, 2);
+    address body = shader_body_tail(streams, 9u64);
+    u64 words = read_shader_index(ids.index_type, shader_scalar_id(streams, BuiltinScalar::U32),
+        ids.global, first, first + 1, body);
+    finish_shader_body(streams, words);
+    return first;
+}
+
+u32 shader_entry_continuation(address streams, u32 descriptor, u32 bytes) on cpu {
+    u32 id = shader_ids(streams, 1);
+    declare_dispatch_continuation(shader_scalar_id(streams, BuiltinScalar::U64), id,
+        descriptor, bytes, unsafe_position<ShaderStreams>(streams));
+    return id;
+}
+
+DispatchLayout shader_entry_layout(address streams, ShaderBodyDomain domain) on cpu {
+    u32 table = unsafe_position<ShaderStreams>(streams).resource_ids.table_pointer;
+    u32 descriptor = shader_entry_descriptor(streams, domain.indirect);
+    return DispatchLayout(table, shader_physical_pointer(streams, BuiltinScalar::U64),
+        shader_physical_pointer(streams, BuiltinScalar::U32), descriptor,
+        domain.width, domain.width_shift, domain.record_bytes);
+}
+
+u32 open_shader_dispatch(address streams, u32 invocation, u32 zero) on cpu {
+    u32 bool_type = shader_scalar_id(streams, BuiltinScalar::Bool);
+    u32 first = shader_ids(streams, 3);
+    u32 end = first + 2;
+    address head = shader_body_tail(streams, 14u64);
+    ControlWords opened = open_index_selection(bool_type, first, invocation, zero, false, first + 1, end, head);
+    finish_shader_body(streams, opened.words);
+    return end;
+}
+
+void write_shader_dispatch(address streams, DispatchGrid grid, u32 count, u32 end) on cpu {
+    u32 next = shader_next_id(streams);
+    address body = shader_body_tail(streams, dispatch_grid_capacity(grid) + 4u64);
+    DispatchValue emitted = encode_dispatch_grid(grid, count, next, body);
+    StageCursor out = StageCursor(body, emitted.words, emitted.next);
+    stage_close(out, end);
+    finish_shader_body(streams, out.words);
+    shader_ids(streams, out.next - next);
+    unsafe_position<ShaderStreams>(streams).current_label = end;
+}
+
+u32 shader_dispatch_histogram(address streams, u32 id, u32 bytes, bool sort) on cpu {
+    if (!sort) { return 0; }
+    return shader_entry_continuation(streams, id, bytes);
+}
+
+PageInputs shader_dispatch_prefix(address streams, u32 zero, ShaderBodyDomain domain) on cpu {
+    if (domain.has_prefix == 0) {
+        return shader_entry_page(streams, domain.page_bytes, 0, zero, domain.prefix_word, domain.has_prefix);
+    }
+    u32 descriptor = shader_entry_descriptor(streams, domain.prefix_binding);
+    return shader_entry_page(streams, domain.page_bytes, descriptor, zero, domain.prefix_word, domain.has_prefix);
+}
+
+bool shader_dispatch_levels(ShaderBodyDomain domain, bool collective) on cpu {
+    return collective && (domain.has_fixed == 0 || domain.scan_count > domain.scan_width);
+}
+
+void shader_entry_arguments(address streams, ShaderBodyDomain domain, bool sort, bool collective,
+    u32 invocation) on cpu {
+    u32 histogram = shader_dispatch_histogram(streams, domain.continuation_id, domain.continuation_bytes, sort);
+    u32 zero = shader_constant(streams, BuiltinScalar::U32, 0u64);
+    PageInputs prefix = shader_dispatch_prefix(streams, zero, domain);
+    DispatchLayout layout = shader_entry_layout(streams, domain);
+    DispatchPush push = shader_entry_push(streams, zero);
+
+    u32 end = open_shader_dispatch(streams, invocation, zero);
+    bool levels = shader_dispatch_levels(domain, collective);
+    ScalarHost host = ScalarHost(address(), streams);
+    DispatchArguments arguments = read_dispatch_arguments(prefix, push, domain.fixed,
+        domain.has_fixed, domain.count_word, levels, host);
+    DispatchGrid grid = prepare_dispatch_grid(layout, arguments.max_x, arguments.max_y, arguments.capacity,
+        collective, 0, histogram, host);
+    write_shader_dispatch(streams, grid, arguments.count, end);
+}
+
+PrefixIndexWords shader_entry_linear(address streams, u32 invocation) on cpu {
+    u32 zero = shader_constant(streams, BuiltinScalar::U32, 0u64);
+    u32 one = shader_constant(streams, BuiltinScalar::U32, 1u64);
+    u32 next = shader_next_id(streams);
+    return encode_linear_index(shader_entry_push(streams, zero), shader_scalar_id(streams, BuiltinScalar::U64),
+        shader_scalar_id(streams, BuiltinScalar::Bool), invocation, one, next, shader_body_tail(streams, 46u64));
+}
+
+PrefixIndexWords shader_entry_prefix(read ShaderBodyInput input, u32 gid, bool collective) on cpu {
+    address streams = input.streams;
+    u32 three = shader_constant(streams, BuiltinScalar::U32, 3u64);
+    u32 zero = shader_constant(streams, BuiltinScalar::U32, 0u64);
+    u32 one = shader_constant(streams, BuiltinScalar::U32, 1u64);
+    DispatchPush push = shader_entry_push(streams, zero);
+    u32 next = shader_next_id(streams);
+    PayloadRead count = dispatch_count_index(push, one, three, next, shader_body_tail(streams, 15u64));
+    finish_shader_body(streams, count.words);
+    shader_ids(streams, count.next - next);
+    u32 descriptor = shader_entry_descriptor(streams, input.domain.indirect);
+    PageInputs page = shader_entry_page(streams, input.domain.page_bytes, descriptor, count.value, 0, 1);
+    ScalarHost host = ScalarHost(address(), streams);
+    u32 count_pointer = locate_scalar(page, physical_shape(BuiltinScalar::U32), host).pointer;
+    u32 width = collective ? shader_constant(streams, BuiltinScalar::U32, u64(input.domain.width)) : 0;
+    u32 wide = shader_constant(streams, BuiltinScalar::U64, u64(input.domain.width));
+    ShaderResourceIds ids = unsafe_position<ShaderStreams>(streams).resource_ids;
+    PrefixIndexEmission index = PrefixIndexEmission(push.uint_type, shader_scalar_id(streams, BuiltinScalar::U64),
+        shader_scalar_id(streams, BuiltinScalar::Bool), ids.index_type, gid, gid + 1, ids.num_groups, count_pointer,
+        width, wide, zero, one, u32(collective), shader_next_id(streams));
+    return encode_prefix_index(index, shader_body_tail(streams, collective ? 134u64 : 88u64));
+}
+
+ShaderInvocation shader_entry_invocation(read ShaderBodyInput input, u32 gid) on cpu {
+    address streams = input.streams;
+    bool prefixed = unsafe_position<ShaderStreams>(streams).resource_ids.num_groups != 0;
+    bool collective = input.operation != ENTRY_MAP || (input.selection != 0 && input.pass != EntryPass::Main);
+    PrefixIndexWords index = prefixed ? shader_entry_prefix(input, gid, collective) : shader_entry_linear(streams, gid + 1);
+    finish_shader_body(streams, index.words);
+    unsafe_position<ShaderStreams>(streams).next_id = index.next;
+    unsafe_position<ShaderStreams>(streams).index = index.index;
+    if (index.label != 0) { unsafe_position<ShaderStreams>(streams).current_label = index.label; }
+    return ShaderInvocation(index.count, index.active, array<u32,2>(index.groups_x, index.groups_y),
+        0, input.run, input.end, input.shared, input.shared_pointer);
+}
+
+u32 shader_workgroup_lane(read ShaderBodyInput input) on cpu {
+    address streams = input.streams;
+    u32 lane = shader_ids(streams, 1);
+    address body = shader_body_tail(streams, 4u64);
+    finish_shader_body(streams, plain_load(body, 0u64, shader_scalar_id(streams, BuiltinScalar::U32), lane, input.local_input));
+    return lane;
+}
+
+void open_shader_invocation(address streams, ShaderInvocation invocation) on cpu {
+    address body = shader_body_tail(streams, 9u64);
+    finish_control_words(streams, open_selection(invocation.end, invocation.active, invocation.run, invocation.end, body));
+}
+
+void close_shader_invocation(address streams, ShaderInvocation invocation, u32 reaches) on cpu {
+    address body = shader_body_tail(streams, 4u64);
+    finish_control_words(streams, next_control_block(invocation.end, invocation.end, reaches, body));
+}
+
+void shader_selection_index(read ShaderBodyInput input) on cpu {
+    address streams = input.streams;
+    u32 descriptor = shader_entry_descriptor(streams, input.domain.selection_binding);
+    PageInputs page = shader_entry_page(streams, input.domain.page_bytes, descriptor, unsafe_position<ShaderStreams>(streams).index, 0, 1);
+    u32 pointer = locate_scalar(page, physical_shape(BuiltinScalar::U32), ScalarHost(address(), streams)).pointer;
+    u32 value = shader_ids(streams, 1);
+    address body = shader_body_tail(streams, 6u64);
+    finish_shader_body(streams, aligned_load(body, 0u64, shader_scalar_id(streams, BuiltinScalar::U32), value, pointer, 4));
+    unsafe_position<ShaderStreams>(streams).index = value;
+}
+
+void shader_entry_scatter(read ShaderBodyInput input, ShaderInvocation invocation) on cpu {
+    address streams = input.streams;
+    u32 first = shader_entry_continuation(streams, input.domain.continuation_id, input.domain.continuation_bytes);
+    DispatchLayout layout = shader_entry_layout(streams, input.domain);
+    u32 target = shader_entry_descriptor(streams, input.domain.selection_binding);
+    u32 source = shader_entry_descriptor(streams, input.selection_source);
+    PageInputs flag = shader_entry_page(streams, input.domain.page_bytes, source, unsafe_position<ShaderStreams>(streams).index, input.selection_word, 1);
+    ScalarHost host = ScalarHost(address(), streams);
+    PageAddress prepared = prepare_page(flag, shader_physical_pointer(streams, BuiltinScalar::U32), host);
+    ScatterInput scatter = ScatterInput(prepared, invocation.count, invocation.active,
+        shader_scalar_id(streams, BuiltinScalar::Bool), shader_entry_descriptor(streams, input.selection_target));
+    u32 label = encode_index_scatter(scatter, target, layout, invocation.groups[0], invocation.groups[1], first, host);
+    unsafe_position<ShaderStreams>(streams).current_label = label;
+}
+
+void shader_entry_sort_rank(read ShaderBodyInput input, ShaderInvocation invocation, View sort, bool histogram) on cpu {
+    address streams = input.streams;
+    u32 index = unsafe_position<ShaderStreams>(streams).index;
+    PageInputs page = shader_entry_page(streams, input.domain.page_bytes, shader_entry_descriptor(streams, sort.a), index, 0, 0);
+    PageAddress source = prepare_page(page, shader_physical_pointer(streams, BuiltinScalar::U32), ScalarHost(address(), streams));
+    PageAddress totals = source;
+    totals.descriptor = shader_entry_descriptor(streams, input.domain.selection_binding);
+    PageAddress target = source;
+    target.descriptor = shader_entry_descriptor(streams, sort.b);
+    u32 zero = shader_constant(streams, BuiltinScalar::U32, 0u64);
+    u32 one = shader_constant(streams, BuiltinScalar::U32, 1u64);
+    DispatchScalars scalars = DispatchScalars(shader_scalar_id(streams, BuiltinScalar::U32),
+        shader_scalar_id(streams, BuiltinScalar::Bool), zero, one);
+    u32 shift = shader_constant(streams, BuiltinScalar::U32, u64(input.sort_shift));
+    u32 width = shader_constant(streams, BuiltinScalar::U32, 64u64);
+    u32 wave_width = shader_constant(streams, BuiltinScalar::U32, 32u64);
+    u32 bins = shader_constant(streams, BuiltinScalar::U32, 16u64);
+    u32 mask = shader_constant(streams, BuiltinScalar::U32, 15u64);
+    array<u32,4> bits = array<u32,4>(one, shader_constant(streams, BuiltinScalar::U32, 2u64),
+        shader_constant(streams, BuiltinScalar::U32, 4u64), shader_constant(streams, BuiltinScalar::U32, 8u64));
+    u32 subgroup_scope = shader_constant(streams, BuiltinScalar::U32, 3u64);
+    u32 workgroup_scope = bits[1];
+    u32 semantics = shader_constant(streams, BuiltinScalar::U32, 0x108u64);
+    u32 step = shader_constant(streams, BuiltinScalar::U64, 4u64);
+    SortRankEmission rank = SortRankEmission(source, totals, target, scalars, u32(histogram), invocation.count,
+        index, shader_label(streams), input.rank_inputs[0], input.rank_inputs[1], input.ballot_type,
+        invocation.shared, invocation.shared_pointer, shift, width, wave_width, bins, mask, bits,
+        subgroup_scope, workgroup_scope, semantics, step, shader_next_id(streams));
+    StageWords emitted = encode_sort_rank(rank, shader_body_tail(streams, 1024u64));
+    finish_shader_body(streams, emitted.words);
+    unsafe_position<ShaderStreams>(streams).next_id = emitted.next;
+    unsafe_position<ShaderStreams>(streams).current_label = emitted.label;
+}
+
+BodyStepResult body_step(ShaderBodySink sink, BodyStep action, u32 flag, ShaderInvocation invocation) on cpu
     requires nonzero(sink.emit) {
-    return sink.emit(sink.context, action, flag);
+    return sink.emit(sink.context, action, flag, invocation);
 }
 
 extern "C" CollectiveComponent count_component(address source, usize index) on cpu {
@@ -6543,120 +6742,156 @@ ScanParameters count_scan(usize source, usize target, u32 source_word) on cpu {
     return ScanParameters(layout, source, target, source_word, 0, CollectiveOperation::Sum, 4);
 }
 
-void body_scan(ShaderBodyInput input, ShaderBodySink sink, ScanParameters parameters, u32 local, u32 tail, u32 root) on cpu
-    requires nonzero(sink.emit) requires nonzero(sink.scan) {
+void body_scan(read ShaderBodyInput input, ShaderBodySink sink, ShaderInvocation invocation, ScanParameters parameters, u32 local, u32 tail, u32 root) on cpu
+    requires nonzero(sink.scan) {
     if (local != 0) {
-        body_step(sink, BodyStep::Local, 0);
+        ShaderInvocation indexed = invocation;
+        indexed.local = shader_workgroup_lane(input);
         u32 ordinary = u32(input.operation == ENTRY_SCAN);
         u32 normalized = u32(input.operation == ENTRY_COMPACT || input.selection != 0);
-        sink.scan(sink.context, parameters, 1, tail, ordinary, normalized);
+        sink.scan(sink.context, parameters, indexed, 1, tail, ordinary, normalized);
     } else {
-        body_step(sink, BodyStep::Open, 0);
-        sink.scan(sink.context, parameters, 0, root, 0, 0);
-        body_step(sink, BodyStep::Merge, 1);
+        open_shader_invocation(input.streams, invocation);
+        sink.scan(sink.context, parameters, invocation, 0, root, 0, 0);
+        close_shader_invocation(input.streams, invocation, 1);
+    }
+}
+
+ShaderBodyEnd shader_argument_entry(read ShaderBodyInput input, u32 gid) on cpu {
+    bool collective = input.operation != ENTRY_MAP || input.selection != 0;
+    shader_entry_arguments(input.streams, input.domain, input.operation == ENTRY_SORT, collective, gid + 1);
+    return collective ? ShaderBodyEnd::Prepared : ShaderBodyEnd::Plain;
+}
+
+void shader_selected_entry(read ShaderBodyInput input, ShaderBodySink sink, ShaderInvocation invocation) on cpu
+    requires nonzero(sink.scan) {
+    if (input.pass == EntryPass::SelectionScatter) {
+        shader_entry_scatter(input, invocation);
+    } else {
+        ScanParameters parameters = count_scan(input.selection_source, input.selection_target, input.selection_word);
+        body_scan(input, sink, invocation, parameters, input.scan_local, u32(input.pass == EntryPass::ScanTail), 0);
+    }
+}
+
+ShaderBodyEnd shader_sort_entry(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation) on cpu
+    requires nonzero(ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan) {
+    EntryPass pass = input.pass;
+    if (pass == EntryPass::Main || pass == EntryPass::SortKey) {
+        body_step(sink, BodyStep::SortKey, u32(pass == EntryPass::Main), invocation);
+    } else if (pass == EntryPass::SortGather) {
+        body_step(sink, BodyStep::SortGather, 0, invocation);
+    } else if (pass == EntryPass::SortHistogram || pass == EntryPass::SortScatter) {
+        shader_entry_sort_rank(input, invocation, ir.inspect(input.source_operation), pass == EntryPass::SortHistogram);
+    } else if (pass == EntryPass::SortScan || pass == EntryPass::ScanTail || pass == EntryPass::ScanAdd) {
+        View source = ir.inspect(input.source_operation);
+        u32 local = u32(pass != EntryPass::ScanAdd);
+        body_scan(input, sink, invocation, count_scan(source.a, source.b, 0), local, local, 0);
+    } else {
+        return ShaderBodyEnd::BadSortPass;
+    }
+    return ShaderBodyEnd::Plain;
+}
+
+void shader_reduction_entry(read ShaderBodyInput input, ShaderBodySink sink, ShaderInvocation invocation) on cpu
+    requires nonzero(sink.emit) {
+    ShaderInvocation indexed = invocation;
+    if (input.operation == ENTRY_CUSTOM_SEGMENTED) {
+        if (input.scan_local != 0) { indexed.local = shader_workgroup_lane(input); }
+        body_step(sink, BodyStep::CustomSegmented, 0, indexed);
+    } else if (input.operation == ENTRY_SEGMENTED) {
+        if (input.pass == EntryPass::ScanAdd) {
+            body_step(sink, BodyStep::SegmentedReduceAdd, 0, invocation);
+        } else {
+            if (input.scan_local != 0) { indexed.local = shader_workgroup_lane(input); }
+            body_step(sink, BodyStep::SegmentedReduce, 0, indexed);
+        }
+    } else {
+        indexed.local = shader_workgroup_lane(input);
+        BodyStep step = input.operation == ENTRY_CUSTOM_REDUCE ? BodyStep::CustomReduce : BodyStep::Reduce;
+        body_step(sink, step, u32(input.pass == EntryPass::ReductionTail), indexed);
+    }
+}
+
+void shader_compact_entry(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation) on cpu
+    requires nonzero(ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan) {
+    if (input.pass == EntryPass::CompactScatter) {
+        body_step(sink, BodyStep::CompactScatter, 0, invocation);
+    } else {
+        View source = ir.inspect(input.source_operation);
+        body_scan(input, sink, invocation, count_scan(source.c, source.b, u32(source.d)),
+            input.scan_local, u32(input.pass == EntryPass::ScanTail), 0);
+    }
+}
+
+ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, ShaderBodySink sink, ShaderInvocation invocation) on cpu
+    requires nonzero(sink.emit) requires nonzero(sink.scan) {
+    EntryPass pass = input.pass;
+    u32 tail = u32(pass == EntryPass::ScanTail);
+    u32 root = u32(pass == EntryPass::ScanRootAdd);
+    if (input.operation == ENTRY_CUSTOM_SCAN) {
+        if (input.scan_local != 0) {
+            ShaderInvocation indexed = invocation;
+            indexed.local = shader_workgroup_lane(input);
+            body_step(sink, BodyStep::CustomScan, tail, indexed);
+        } else {
+            body_step(sink, BodyStep::CustomScanAdd, root, invocation);
+        }
+    } else if (input.segmented_scan == 0) {
+        ScanParameters parameters = unsafe_position<ScanParameters>(input.ordinary_scan);
+        body_scan(input, sink, invocation, parameters, input.scan_local, tail, root);
+    } else if (input.scan_local != 0) {
+        ShaderInvocation indexed = invocation;
+        indexed.local = shader_workgroup_lane(input);
+        body_step(sink, BodyStep::SegmentedScan, tail, indexed);
+    } else if (pass == EntryPass::ScanAdd) {
+        body_step(sink, BodyStep::SegmentedAdd, 0, invocation);
+    } else if (pass == EntryPass::ScanRootAdd) {
+        open_shader_invocation(input.streams, invocation);
+        body_step(sink, BodyStep::SegmentedRoot, 0, invocation);
+        close_shader_invocation(input.streams, invocation, 1);
+    } else {
+        return ShaderBodyEnd::BadSegmentedPass;
+    }
+    return ShaderBodyEnd::Plain;
+}
+
+void shader_map_entry(read ShaderBodyInput input, ShaderBodySink sink, ShaderInvocation invocation) on cpu
+    requires nonzero(sink.emit) {
+    if (input.tile_scope != 0) { body_step(sink, BodyStep::TileInput, 0, invocation); }
+    if (body_step(sink, BodyStep::TilePhases, 0, invocation) != BodyStepResult::No) { return; }
+    open_shader_invocation(input.streams, invocation);
+    if (input.selection != 0) { shader_selection_index(input); }
+    BodyStepResult flow = body_step(sink, BodyStep::Map, 0, invocation);
+    if (flow != BodyStepResult::Error) {
+        close_shader_invocation(input.streams, invocation, u32(flow == BodyStepResult::Yes));
     }
 }
 
 extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
     requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan) {
     EntryPass pass = input.pass;
-    u32 operation = input.operation;
+    u32 gid = shader_invocation_ids(input.streams);
     if (pass == EntryPass::DispatchArguments || pass == EntryPass::SelectionArguments) {
-        BodyStep step = pass == EntryPass::DispatchArguments ? BodyStep::DispatchArguments : BodyStep::SelectionArguments;
-        BodyStepResult result = body_step(sink, step, 0);
-        return result == BodyStepResult::Yes ? ShaderBodyEnd::Prepared : ShaderBodyEnd::Plain;
+        return shader_argument_entry(input, gid);
     }
-    if (input.prefix_index != 0) {
-        bool linear = operation != ENTRY_MAP || (input.selection != 0 && pass != EntryPass::Main);
-        body_step(sink, BodyStep::PrefixIndex, u32(linear));
-    } else {
-        body_step(sink, BodyStep::LinearIndex, 0);
-    }
-    if (input.invariants != 0 && body_step(sink, BodyStep::Invariants, 0) == BodyStepResult::Error) {
+    ShaderInvocation invocation = shader_entry_invocation(input, gid);
+    if (input.invariants != 0 && body_step(sink, BodyStep::Invariants, 0, invocation) == BodyStepResult::Error) {
         return ShaderBodyEnd::Plain;
     }
-    u32 tail = u32(pass == EntryPass::ScanTail);
-    u32 root = u32(pass == EntryPass::ScanRootAdd);
     if (input.selection != 0 && pass != EntryPass::Main) {
-        if (pass == EntryPass::SelectionScatter) {
-            body_step(sink, BodyStep::SelectionScatter, 0);
-        } else {
-            ScanParameters parameters = count_scan(input.selection_source, input.selection_target, input.selection_word);
-            body_scan(input, sink, parameters, input.scan_local, tail, 0);
-        }
+        shader_selected_entry(input, sink, invocation);
         return ShaderBodyEnd::Plain;
     }
-    if (operation == ENTRY_SORT) {
-        if (pass == EntryPass::Main || pass == EntryPass::SortKey) {
-            body_step(sink, BodyStep::SortKey, u32(pass == EntryPass::Main));
-        } else if (pass == EntryPass::SortGather) {
-            body_step(sink, BodyStep::SortGather, 0);
-        } else if (pass == EntryPass::SortHistogram || pass == EntryPass::SortScatter) {
-            body_step(sink, BodyStep::SortRank, u32(pass == EntryPass::SortHistogram));
-        } else if (pass == EntryPass::SortScan || pass == EntryPass::ScanTail || pass == EntryPass::ScanAdd) {
-            View source = input.ir.inspect(input.source_operation);
-            u32 local = u32(pass != EntryPass::ScanAdd);
-            body_scan(input, sink, count_scan(source.a, source.b, 0), local, local, 0);
-        } else {
-            return ShaderBodyEnd::BadSortPass;
-        }
-        return ShaderBodyEnd::Plain;
-    }
-    if (operation == ENTRY_CUSTOM_SEGMENTED) {
-        if (input.scan_local != 0) { body_step(sink, BodyStep::Local, 0); }
-        body_step(sink, BodyStep::CustomSegmented, 0);
-    } else if (operation == ENTRY_CUSTOM_SCAN) {
-        if (input.scan_local != 0) {
-            body_step(sink, BodyStep::Local, 0);
-            body_step(sink, BodyStep::CustomScan, tail);
-        } else {
-            body_step(sink, BodyStep::CustomScanAdd, root);
-        }
-    } else if (operation == ENTRY_CUSTOM_REDUCE || operation == ENTRY_REDUCE) {
-        body_step(sink, BodyStep::Local, 0);
-        BodyStep step = operation == ENTRY_CUSTOM_REDUCE ? BodyStep::CustomReduce : BodyStep::Reduce;
-        body_step(sink, step, u32(pass == EntryPass::ReductionTail));
-    } else if (operation == ENTRY_SEGMENTED) {
-        if (pass == EntryPass::ScanAdd) {
-            body_step(sink, BodyStep::SegmentedReduceAdd, 0);
-        } else {
-            if (input.scan_local != 0) { body_step(sink, BodyStep::Local, 0); }
-            body_step(sink, BodyStep::SegmentedReduce, 0);
-        }
+    u32 operation = input.operation;
+    if (operation == ENTRY_SORT) { return shader_sort_entry(input, input.ir, sink, invocation); }
+    if (operation == ENTRY_SCAN || operation == ENTRY_CUSTOM_SCAN) { return shader_scan_entry(input, sink, invocation); }
+    if (operation == ENTRY_REDUCE || operation == ENTRY_CUSTOM_REDUCE ||
+        operation == ENTRY_SEGMENTED || operation == ENTRY_CUSTOM_SEGMENTED) {
+        shader_reduction_entry(input, sink, invocation);
     } else if (operation == ENTRY_COMPACT) {
-        if (pass == EntryPass::CompactScatter) {
-            body_step(sink, BodyStep::CompactScatter, 0);
-        } else {
-            View source = input.ir.inspect(input.source_operation);
-            body_scan(input, sink, count_scan(source.c, source.b, u32(source.d)), input.scan_local, tail, 0);
-        }
-    } else if (operation == ENTRY_SCAN) {
-        if (input.segmented_scan == 0) {
-            ScanParameters parameters = unsafe_position<ScanParameters>(input.ordinary_scan);
-            body_scan(input, sink, parameters, input.scan_local, tail, root);
-        } else if (input.scan_local != 0) {
-            body_step(sink, BodyStep::Local, 0);
-            body_step(sink, BodyStep::SegmentedScan, tail);
-        } else if (pass == EntryPass::ScanAdd) {
-            body_step(sink, BodyStep::SegmentedAdd, 0);
-        } else if (pass == EntryPass::ScanRootAdd) {
-            body_step(sink, BodyStep::Open, 0);
-            body_step(sink, BodyStep::SegmentedRoot, 0);
-            body_step(sink, BodyStep::Merge, 1);
-        } else {
-            return ShaderBodyEnd::BadSegmentedPass;
-        }
+        shader_compact_entry(input, input.ir, sink, invocation);
     } else {
-        if (input.tile_scope != 0) { body_step(sink, BodyStep::TileInput, 0); }
-        if (body_step(sink, BodyStep::TilePhases, 0) != BodyStepResult::No) {
-            return ShaderBodyEnd::Plain;
-        }
-        body_step(sink, BodyStep::Open, 0);
-        if (input.selection != 0) { body_step(sink, BodyStep::SelectedIndex, 0); }
-        BodyStepResult flow = body_step(sink, BodyStep::Map, 0);
-        if (flow != BodyStepResult::Error) {
-            body_step(sink, BodyStep::Merge, u32(flow == BodyStepResult::Yes));
-        }
+        shader_map_entry(input, sink, invocation);
     }
     return ShaderBodyEnd::Plain;
 }

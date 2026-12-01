@@ -92,7 +92,7 @@ impl Emitter<'_> {
             push_pointer: self.resource_ids().push_pointer, push: self.resource_ids().push,
         };
         let bindings = self.collective_bindings(fields.source, fields.target);
-        let page = self.page_inputs(0, self.index, None, 0);
+        let page = self.page_inputs(0, self.index(), None, 0);
         let registers = self.regs.as_mut_ptr();
         let memory = self.scalar_host();
         let definitions = kernel.prefix_definitions();

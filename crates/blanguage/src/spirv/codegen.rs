@@ -8,8 +8,6 @@ use super::{PAGE_BYTES, PREFIX_LEVELS, SCAN_WIDTH, ProgramImage, ShaderCode, Sta
 mod compact;
 #[path = "custom_reduce.rs"]
 mod custom_reduce;
-#[path = "prefix.rs"]
-mod prefix;
 #[path = "program.rs"]
 pub(crate) mod program;
 pub use program::compile_program;
@@ -19,8 +17,6 @@ mod reduce;
 mod scan;
 #[path = "segmented.rs"]
 mod segmented;
-#[path = "selection.rs"]
-mod selection;
 #[path = "sort.rs"]
 mod sort;
 #[path = "tile.rs"]
@@ -241,6 +237,7 @@ struct ShaderStreams {
     ray_base: u32,
     scalar_types: ShaderScalarTypes,
     constants: ShaderConstantPool,
+    index: u32,
 }
 
 impl Drop for ShaderStreams {
@@ -390,21 +387,6 @@ impl RecordCopy {
 }
 
 #[repr(C)]
-struct PageAddressResult {
-    words: u64,
-    next: u32,
-    pointer: u32,
-    second: u32,
-}
-
-#[repr(C)]
-struct PayloadRead {
-    words: u64,
-    next: u32,
-    value: u32,
-}
-
-#[repr(C)]
 struct ControlWords {
     words: u64,
     label: u32,
@@ -495,7 +477,7 @@ fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
             scalars: emitter.scalar_host(),
             scalar: value_scalar,
             binary: value_binary,
-            index: emitter.index,
+            index: emitter.index(),
             extended_set: emitter.ext,
         },
         paging: emitter.page_inputs(0, 0, None, 0),
@@ -529,106 +511,11 @@ enum FlagDecoration {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct DispatchScalars {
-    uint_type: u32,
-    bool_type: u32,
-    zero: u32,
-    one: u32,
-}
-
-#[repr(C)]
-struct SortRankEmission {
-    source: PageAddress,
-    totals: PageAddress,
-    target: PageAddress,
-    scalars: DispatchScalars,
-    histogram: u32,
-    count: u32,
-    index: u32,
-    label: u32,
-    wave_input: u32,
-    lane_input: u32,
-    ballot_type: u32,
-    shared: u32,
-    shared_pointer: u32,
-    shift: u32,
-    width: u32,
-    wave_width: u32,
-    bins: u32,
-    mask: u32,
-    bit_masks: [u32; 4],
-    subgroup_scope: u32,
-    workgroup_scope: u32,
-    shared_semantics: u32,
-    pair_step: u32,
-    next: u32,
-}
-
-#[repr(C)]
 struct StageWords { words: u64, next: u32, label: u32 }
-
-#[repr(C)]
-struct DispatchLayout {
-    table_pointer: u32,
-    page_pointer: u32,
-    word_pointer: u32,
-    descriptor: u32,
-    width: u32,
-    width_shift: u32,
-    record_bytes: u32,
-}
-
-#[repr(C)]
-struct DispatchPush {
-    uint_type: u32,
-    pointer_type: u32,
-    block: u32,
-    zero: u32,
-}
-
-#[repr(C)]
-struct PrefixIndexEmission {
-    uint_type: u32,
-    wide_type: u32,
-    bool_type: u32,
-    vector_type: u32,
-    global: u32,
-    global_x: u32,
-    num_groups: u32,
-    count_pointer: u32,
-    width: u32,
-    wide_width: u32,
-    zero: u32,
-    one: u32,
-    collective: u32,
-    next: u32,
-}
-
-#[repr(C)]
-struct PrefixIndexWords {
-    words: u64,
-    next: u32,
-    index: u32,
-    count: u32,
-    active: u32,
-    label: u32,
-    groups_x: u32,
-    groups_y: u32,
-}
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::workgroup_barrier"]
     fn encode_workgroup_barrier(body: *mut u32, at: u64, scope: u32, semantics: u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::encode_sort_rank"]
-    fn encode_sort_rank(input: SortRankEmission, body: *mut u32) -> StageWords;
-    #[link_name = "bootstrap.spirv_envelope::encode_linear_index"]
-    fn encode_linear_index(
-        push: DispatchPush, wide_type: u32, bool_type: u32, local: u32, one: u32, first: u32,
-        body: *mut u32,
-    ) -> PrefixIndexWords;
-    #[link_name = "bootstrap.spirv_envelope::encode_prefix_index"]
-    fn encode_prefix_index(input: PrefixIndexEmission, body: *mut u32) -> PrefixIndexWords;
     #[link_name = "bootstrap.spirv_envelope::shader_decoration"]
     fn shader_decoration(streams: *mut ShaderStreams, decoration: FlagDecoration, id: u32);
     #[link_name = "bootstrap.spirv_envelope::release_shader_streams"]
@@ -659,31 +546,14 @@ unsafe extern "C" {
     fn physical_scalar_read(input: PhysicalAccess, host: ScalarHost) -> u32;
     #[link_name = "bootstrap.spirv_envelope::physical_scalar_write"]
     fn physical_scalar_write(input: PhysicalAccess, host: ScalarHost);
-    #[link_name = "bootstrap.spirv_envelope::page_address"]
-    fn page_address(input: PageAddress, step: u32, body: *mut u32) -> PageAddressResult;
     #[link_name = "bootstrap.spirv_envelope::begin_shader_body"]
     fn begin_shader_body(
         result_type: u32, function: u32, signature: u32, entry: u32, body: *mut u32,
     ) -> ControlWords;
     #[link_name = "bootstrap.spirv_envelope::end_shader_body"]
     fn end_shader_body(body: *mut u32) -> ControlWords;
-    #[link_name = "bootstrap.spirv_envelope::plain_load"]
-    fn plain_load(body: *mut u32, at: u64, type_id: u32, result: u32, pointer: u32) -> u64;
     #[link_name = "bootstrap.spirv_envelope::plain_store"]
     fn plain_store(body: *mut u32, at: u64, pointer: u32, value: u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::aligned_load"]
-    fn aligned_load(body: *mut u32, at: u64, type_id: u32, result: u32, pointer: u32, alignment: u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::read_shader_index"]
-    fn read_shader_index(vector_type: u32, uint_type: u32, input: u32, global: u32, x: u32, body: *mut u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::open_selection"]
-    fn open_selection(merge: u32, condition: u32, yes: u32, no: u32, body: *mut u32) -> ControlWords;
-    #[link_name = "bootstrap.spirv_envelope::next_control_block"]
-    fn next_control_block(target: u32, label: u32, reaches: u32, body: *mut u32) -> ControlWords;
-    #[link_name = "bootstrap.spirv_envelope::declare_dispatch_continuation"]
-    fn declare_dispatch_continuation(type_id: u32, result: u32, spec_id: u32, bytes: u32,
-        streams: *mut ShaderStreams);
-    #[link_name = "bootstrap.spirv_envelope::dispatch_count_index"]
-    fn dispatch_count_index(push: DispatchPush, word: u32, field: u32, first: u32, body: *mut u32) -> PayloadRead;
     #[link_name = "bootstrap.spirv_envelope::emit_instruction_block"]
     fn emit_instruction_block(code: Span, host: StructuredHost, emit: BlockHost) -> BlockFlow;
     #[link_name = "bootstrap.spirv_envelope::shader_scalars"]
@@ -736,7 +606,6 @@ unsafe extern "C" fn next_function_local(context: FunctionStorageContext) -> Fun
 struct Emitter<'a> {
     streams: *mut ShaderStreams,
     ray_queries: &'a [dataflow::RayQuery],
-    index: u32,
     regs: Vec<u32>,
     stage: &'a Stage,
     registers: &'a [Scalar],
@@ -765,6 +634,9 @@ impl<'ir> Emitter<'ir> {
     }
     fn set_next_id(&mut self, next: u32) {
         unsafe { (*self.streams).next_id = next; }
+    }
+    fn index(&self) -> u32 {
+        unsafe { (*self.streams).index }
     }
     fn current_label(&self) -> u32 {
         unsafe { (*self.streams).current_label }
@@ -876,20 +748,6 @@ impl<'ir> Emitter<'ir> {
     fn emit_body(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> u64) {
         self.append_body(capacity, |body| (encode(body), ()));
     }
-    fn read_pointer(&mut self, ty: u32, result: u32, pointer: u32) {
-        self.emit_body(4, |body| unsafe { plain_load(body, 0, ty, result, pointer) });
-    }
-    fn load_pointer(&mut self, ty: u32, pointer: u32) -> u32 {
-        let result = self.id();
-        self.read_pointer(ty, result, pointer);
-        result
-    }
-    fn load_aligned_word(&mut self, pointer: u32) -> u32 {
-        let ty = self.scalar_type(Scalar::U32);
-        let result = self.id();
-        self.emit_body(6, |body| unsafe { aligned_load(body, 0, ty, result, pointer, 4) });
-        result
-    }
     fn store_pointer(&mut self, pointer: u32, value: u32) {
         self.emit_body(3, |body| unsafe { plain_store(body, 0, pointer, value) });
     }
@@ -909,20 +767,6 @@ impl<'ir> Emitter<'ir> {
             context: std::ptr::from_mut(self).cast(),
             streams: self.streams,
         }
-    }
-
-    fn address_scalar(&mut self, unit: Scalar, binding: usize, index: u32, word: u32) -> u32 {
-        self.page_address(unit, self.buffer_descriptors()[binding], index, word, 0)
-    }
-
-    fn page_address(&mut self, unit: Scalar, descriptor: u32, index: u32, word: u32, extra: u32) -> u32 {
-        let input = self.page_input(unit, descriptor, index, Some(word), extra);
-        let address = self.append_body(109, |body| {
-            let address = unsafe { page_address(input, 0, body) };
-            (address.words, address)
-        });
-        self.set_next_id(address.next);
-        address.pointer
     }
 
     fn page_inputs(&self, descriptor: u32, index: u32, word: Option<u32>, extra: u32) -> PageInputs {
@@ -957,7 +801,7 @@ impl<'ir> Emitter<'ir> {
         let count = stride / unit_bytes;
         let step = if count > 1 { self.constant(Scalar::U64, unit_bytes) } else { 0 };
         let source = self.page_input(
-            scalar, self.buffer_descriptors()[source_binding], self.index, None, 0,
+            scalar, self.buffer_descriptors()[source_binding], self.index(), None, 0,
         );
         Some(RecordCopy {
             source,
@@ -984,14 +828,6 @@ impl<'ir> Emitter<'ir> {
         let reaches_next = emitted.reaches_next != 0;
         unsafe { finish_control_words(self.streams, emitted); }
         reaches_next
-    }
-
-    fn open_active(&mut self, condition: u32, run: u32, merge: u32) {
-        self.emit_control(9, |body| unsafe { open_selection(merge, condition, run, merge, body) });
-    }
-
-    fn merge_active(&mut self, merge: u32, reaches: bool) {
-        self.emit_control(4, |body| unsafe { next_control_block(merge, merge, u32::from(reaches), body) });
     }
 
     fn block(&mut self, code: &[Inst]) -> Result<bool, &'static str> {
@@ -1133,6 +969,38 @@ fn prepare_reduction(stage: &Stage, pass: ShaderPass) -> Option<PreparedReductio
 }
 
 #[repr(C)]
+struct ShaderBodyDomain {
+    indirect: usize,
+    selection_binding: usize,
+    prefix_binding: usize,
+    prefix_word: u32,
+    has_prefix: u32,
+    fixed: u32,
+    has_fixed: u32,
+    scan_count: u32,
+    count_word: u32,
+    width: u32,
+    scan_width: u32,
+    width_shift: u32,
+    record_bytes: u32,
+    page_bytes: u32,
+    continuation_id: u32,
+    continuation_bytes: u32,
+}
+
+#[repr(C)]
+struct ShaderInvocation {
+    count: u32,
+    active: u32,
+    groups: [u32; 2],
+    local: u32,
+    run: u32,
+    end: u32,
+    shared: u32,
+    shared_pointer: u32,
+}
+
+#[repr(C)]
 struct ShaderBodyInput {
     operation: EntryOperation,
     pass: EntryPass,
@@ -1141,24 +1009,32 @@ struct ShaderBodyInput {
     segmented_scan: u32,
     invariants: u32,
     tile_scope: u32,
-    prefix_index: u32,
     ordinary_scan: *const scan::ScanParameters,
     source_operation: Node,
     ir: dataflow::Host,
     selection_source: usize,
     selection_target: usize,
     selection_word: u32,
+    streams: *mut ShaderStreams,
+    domain: ShaderBodyDomain,
+    local_input: u32,
+    run: u32,
+    end: u32,
+    shared: u32,
+    shared_pointer: u32,
+    rank_inputs: [u32; 2],
+    ballot_type: u32,
+    sort_shift: u32,
 }
 
 #[allow(dead_code)] // Discriminants are selected by the B stage control.
 #[repr(u32)]
 enum BodyStep {
-    DispatchArguments, SelectionArguments, PrefixIndex, LinearIndex, Invariants,
-    Local, Open, Merge, SelectionScatter, SortKey, SortGather, SortRank,
+    Invariants = 4, SortKey = 9, SortGather,
     SegmentedScan = 14, SegmentedAdd, SegmentedRoot,
     CustomSegmented, CustomScan, CustomScanAdd, CustomReduce, Reduce,
     SegmentedReduce, SegmentedReduceAdd, CompactScatter, TileInput, TilePhases,
-    SelectedIndex, Map,
+    Map = 28,
 }
 
 #[repr(u32)]
@@ -1171,8 +1047,8 @@ enum ShaderBodyEnd { Plain, Prepared, BadSortPass, BadSegmentedPass }
 #[repr(C)]
 struct ShaderBodySink {
     context: *mut std::ffi::c_void,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, BodyStep, u32) -> BodyStepResult,
-    scan: unsafe extern "C" fn(*mut std::ffi::c_void, scan::ScanParameters, u32, u32, u32, u32),
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, BodyStep, u32, ShaderInvocation) -> BodyStepResult,
+    scan: unsafe extern "C" fn(*mut std::ffi::c_void, scan::ScanParameters, ShaderInvocation, u32, u32, u32, u32),
 }
 
 unsafe extern "C" {
@@ -1184,34 +1060,19 @@ struct ShaderBodyEmission<'a, 'ir> {
     emitter: &'a mut Emitter<'ir>,
     inputs: &'a crate::ir::dataflow::InputFragments,
     operation: *const std::ffi::c_void,
-    selection: *const Selection,
     kernel: Option<&'ir PreparedReductionKernel>,
     segment_head: u32,
     request: ShaderPass,
     pass: EntryPass,
     single_group: bool,
-    gid: u32,
-    local_index: u32,
-    local_input: u32,
-    num_groups: u32,
-    vector_type: u32,
-    labels: [u32; 2],
-    shared: u32,
-    shared_pointer: u32,
-    subgroup_inputs: [u32; 2],
-    ballot_type: u32,
-    local: u32,
-    count: u32,
-    active: u32,
-    groups: [u32; 2],
     error: Option<&'static str>,
 }
 
 unsafe extern "C" fn shader_body_step(
-    context: *mut std::ffi::c_void, step: BodyStep, flag: u32,
+    context: *mut std::ffi::c_void, step: BodyStep, flag: u32, invocation: ShaderInvocation,
 ) -> BodyStepResult {
     let emission = unsafe { &mut *context.cast::<ShaderBodyEmission<'_, '_>>() };
-    match emission.emit(step, flag != 0) {
+    match emission.emit(step, flag != 0, invocation) {
         Ok(true) => BodyStepResult::Yes,
         Ok(false) => BodyStepResult::No,
         Err(error) => {
@@ -1222,15 +1083,15 @@ unsafe extern "C" fn shader_body_step(
 }
 
 unsafe extern "C" fn shader_body_scan(
-    context: *mut std::ffi::c_void, parameters: scan::ScanParameters, local: u32, flag: u32,
+    context: *mut std::ffi::c_void, parameters: scan::ScanParameters, invocation: ShaderInvocation, local: u32, flag: u32,
     root_operation: u32, normalized: u32,
 ) {
     let emission = unsafe { &mut *context.cast::<ShaderBodyEmission<'_, '_>>() };
     let e = &mut *emission.emitter;
     if local != 0 {
         let dispatch = reduce::NumericDispatch {
-            lane: emission.local, shared: emission.shared, pointer: emission.shared_pointer,
-            active: emission.active, count: emission.count, before: e.current_label(),
+            lane: invocation.local, shared: invocation.shared, pointer: invocation.shared_pointer,
+            active: invocation.active, count: invocation.count, before: e.current_label(),
         };
         e.scan(parameters, flag != 0, root_operation, normalized, dispatch);
     } else {
@@ -1239,46 +1100,22 @@ unsafe extern "C" fn shader_body_scan(
 }
 
 impl ShaderBodyEmission<'_, '_> {
-    fn emit(&mut self, step: BodyStep, flag: bool) -> Result<bool, &'static str> {
+    fn emit(&mut self, step: BodyStep, flag: bool, invocation: ShaderInvocation) -> Result<bool, &'static str> {
         // B selects steps using the discriminant paired with this borrowed operation.
         let operation = self.operation;
-        let selection = self.selection;
         let e = &mut *self.emitter;
-        let [execute, end] = self.labels;
-        let (local, shared, pointer, active, count) =
-            (self.local, self.shared, self.shared_pointer, self.active, self.count);
+        let ShaderInvocation { count, active, local, run: execute, end, shared, shared_pointer: pointer, .. } = invocation;
         match step {
-            BodyStep::DispatchArguments => {
-                let prefix = PrefixCount { binding: self.request.parameter, word: self.request.word };
-                return Ok(e.prefix_arguments(Some(&prefix), self.local_index));
-            }
-            BodyStep::SelectionArguments => return Ok(e.prefix_arguments(e.stage.prefix.as_ref(), self.local_index)),
-            BodyStep::PrefixIndex => {
-                (self.count, self.active, self.groups) = e.prefix_index(
-                    self.gid, self.local_index, self.num_groups, self.vector_type, flag,
-                );
-            }
-            BodyStep::LinearIndex => {
-                (self.count, self.active, self.groups) = e.linear_index(self.local_index);
-            }
             BodyStep::Invariants => {
                 let kernel = self.kernel.unwrap();
                 e.block(&kernel.stage.code[..kernel.invariant_end])?;
             }
-            BodyStep::Local => self.local = e.load_pointer(e.scalar_type(Scalar::U32), self.local_input),
-            BodyStep::Open => e.open_active(active, execute, end),
-            BodyStep::Merge => e.merge_active(end, flag),
-            BodyStep::SelectionScatter => e.selection_scatter(unsafe { *selection }, count, active, self.groups),
             BodyStep::SortKey => {
                 let sort = unsafe { &*operation.cast::<Sorting>() };
                 let key = if flag { sort.keys.len() - 1 } else { self.request.parameter };
                 e.sort_initialize(sort, key, flag, active);
             }
             BodyStep::SortGather => e.sort_gather(unsafe { &*operation.cast::<Sorting>() }, active),
-            BodyStep::SortRank => e.sort_rank(
-                unsafe { &*operation.cast::<Sorting>() }, self.request.parameter as u32, flag,
-                count, &self.subgroup_inputs, self.ballot_type, shared, pointer,
-            ),
             BodyStep::SegmentedScan | BodyStep::SegmentedAdd
             | BodyStep::SegmentedReduce | BodyStep::SegmentedReduceAdd => {
                 let dispatch = segmented::SegmentDispatch {
@@ -1307,10 +1144,6 @@ impl ShaderBodyEmission<'_, '_> {
                 let phases = e.stage.tile_phases();
                 if phases.is_empty() { return Ok(false); }
                 e.tile_phases(active, phases)?;
-            }
-            BodyStep::SelectedIndex => {
-                let at = e.address_scalar(Scalar::U32, e.program.buffers.len(), e.index, 0);
-                e.index = e.load_aligned_word(at);
             }
             BodyStep::Map => return e.block(&e.stage.code),
         }
@@ -1359,7 +1192,6 @@ fn emit_shader(
     let mut e = Emitter {
         streams: std::ptr::from_mut(&mut shader_streams),
         ray_queries: &facts.ray_queries.rows,
-        index: 0,
         regs: Vec::new(),
         stage,
         registers,
@@ -1413,9 +1245,8 @@ fn emit_shader(
     let features = plan.features;
     e.ext = e.id();
     let void = e.declare_scalars(float64, integer8, integer16);
-    let u = e.scalar_type(Scalar::U32);
     e.declare_shader_resources(publishes_summary, single_group, argument_pass);
-    let ShaderResourceIds { ray_pointer, index_type: v3, global, num_groups, .. } = *e.resource_ids();
+    let ray_pointer = e.resource_ids().ray_pointer;
     let (narrow_cells, wide_cells, scratch_words) = if pass == EntryPass::Main {
         let scratch_words = tile_width.map_or(0, |_| stage.tile_scratch_bytes() / 4);
         (tile_layout.extents.narrow as u64, tile_layout.extents.wide as u64, scratch_words)
@@ -1464,33 +1295,50 @@ fn emit_shader(
         e.regs = (0..registers.len()).map(|_| e.id()).collect();
         e.declare_function_storage(ray_pointer, code, locals);
     }
-    let gid = e.id();
-    let local_index = e.id();
-    e.emit_body(9, |body| unsafe { read_shader_index(v3, u, global, gid, local_index, body) });
-    let selection = stage.selection.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let (segment_head, ordinary_scan) = match &stage.operation {
         Operation::ScanExclusive(scan) => (scan.head_word, Some(scan::ScanParameters::borrow(scan))),
         _ => (None, None),
     };
     let selection_source = stage.selection.map_or(0, |source| source.binding);
     let selection_word = stage.selection.map_or(0, |source| source.word);
+    let prefix = match pass {
+        EntryPass::DispatchArguments => Some(PrefixCount { binding: request.parameter, word: request.word }),
+        EntryPass::SelectionArguments => stage.prefix,
+        _ => None,
+    };
+    let capacity = if argument_pass { program.buffers[stage.domain].count } else { None };
+    let scan_count = match operation {
+        EntryOperation::Sort => capacity.map_or(0, super::sort_histogram_count),
+        _ => capacity.unwrap_or(0),
+    };
+    let domain = ShaderBodyDomain {
+        indirect: e.execution_buffers.indirect,
+        selection_binding: program.buffers.len(),
+        prefix_binding: prefix.as_ref().map_or(0, |count| count.binding),
+        prefix_word: prefix.as_ref().map_or(0, |count| count.word),
+        has_prefix: u32::from(prefix.is_some()), fixed: capacity.unwrap_or(0),
+        has_fixed: u32::from(capacity.is_some()), scan_count, count_word: 2 + stage.domain as u32,
+        width: e.workgroup_width, scan_width: SCAN_WIDTH, width_shift: SCAN_WIDTH.trailing_zeros(),
+        record_bytes: super::DISPATCH_RECORD_BYTES as u32, page_bytes: PAGE_BYTES,
+        continuation_id: super::DISPATCH_CONTINUATION_SPEC_ID,
+        continuation_bytes: (PREFIX_LEVELS * super::DISPATCH_RECORD_BYTES) as u32,
+    };
     let input = ShaderBodyInput {
         operation, pass,
-        selection: u32::from(!selection.is_null()), scan_local,
+        selection: u32::from(stage.selection.is_some()), scan_local,
         segmented_scan: u32::from(segment_head.is_some()),
         invariants: u32::from(custom_kernel.is_some()),
         tile_scope: u32::from(tile_width.is_some()),
-        prefix_index: u32::from(num_groups != 0),
         ordinary_scan: ordinary_scan.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         source_operation: Node::operation(&stage.operation), ir: dataflow::HOST,
         selection_source, selection_target: e.execution_buffers.selection(), selection_word,
+        streams: e.streams, domain, local_input, run: execute, end, shared, shared_pointer,
+        rank_inputs: subgroup_inputs, ballot_type, sort_shift: request.parameter as u32,
     };
     let mut emission = ShaderBodyEmission {
-        emitter: &mut e, inputs, operation: operation_data, selection,
+        emitter: &mut e, inputs, operation: operation_data,
         kernel: custom_kernel, segment_head: segment_head.unwrap_or_default(),
-        request, pass, single_group, gid, local_index, local_input,
-        num_groups, vector_type: v3, labels: [execute, end], shared, shared_pointer,
-        subgroup_inputs, ballot_type, local: 0, count: 0, active: 0, groups: [0; 2],
+        request, pass, single_group,
         error: None,
     };
     let sink = ShaderBodySink {

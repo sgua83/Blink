@@ -66,7 +66,7 @@ impl Emitter<'_> {
             prefix: self.scan_input_binding(values.source, values.target), target: values.target,
             summary: self.program.buffers.len(), counter: count.map_or(0, |field| field.binding),
         };
-        let page = self.page_inputs(0, self.index, None, 0);
+        let page = self.page_inputs(0, self.index(), None, 0);
         let result = unsafe {
             emit_segmented(pass, u32::from(single_group), layout, bindings, dispatch, page, self.scalar_host())
         };

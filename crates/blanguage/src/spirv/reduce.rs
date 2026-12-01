@@ -124,7 +124,7 @@ impl Emitter<'_> {
         let dispatch = NumericDispatch { lane, shared, pointer, active, count, before: self.current_label() };
         let input = NumericGroupInput::new(CollectiveLayout::borrow(&reduction.ty), reduction.operator,
             r.source_word, tail, dispatch);
-        let page = self.page_inputs(self.buffer_descriptors()[r.target], self.index, None, 0);
+        let page = self.page_inputs(self.buffer_descriptors()[r.target], self.index(), None, 0);
         let result = unsafe {
             emit_numeric_reduction(input, self.buffer_descriptors()[r.source], self.numeric_output(r), page, self.scalar_host())
         };

@@ -105,7 +105,7 @@ impl Emitter<'_> {
         let bindings = self.collective_bindings(scan.source, scan.target);
         let input = NumericGroupInput::new(scan.fields, scan.operation, scan.source_word, tail, dispatch);
         let options = NumericScanOptions { target_word: scan.target_word, root_operation, normalized_input };
-        let page = self.page_inputs(0, self.index, None, 0);
+        let page = self.page_inputs(0, self.index(), None, 0);
         let result = unsafe {
             emit_numeric_scan(input, bindings, options, page, self.scalar_host())
         };
@@ -138,7 +138,7 @@ impl Emitter<'_> {
             segmented: u32::from(segmented),
             label: self.current_label(),
         };
-        let page = self.page_inputs(0, self.index, None, 0);
+        let page = self.page_inputs(0, self.index(), None, 0);
         let result = unsafe {
             emit_numeric_prefix(input, bindings, page, self.scalar_host())
         };

@@ -77,6 +77,7 @@ struct ShaderStreams {
     u32 ray_base;
     ShaderScalarTypes scalar_types;
     ShaderConstantPool constants;
+    u32 index;
 };
 extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
 extern "C" address shader_body_tail(address streams,usize count) on cpu;
@@ -764,10 +765,6 @@ struct ScatterInput {
 // the shader body and return its next ID and final active-merge label.
 extern "C" StageWords encode_record_scatter(ScatterInput input, address record_copy,
     u32 count_descriptor, u32 count_word, address body) on cpu;
-extern "C" u32 encode_index_scatter(ScatterInput input, u32 target_descriptor,
-    DispatchLayout layout, u32 max_x, u32 max_y, u32 first_byte, usize scatter_words, ScalarHost host) on cpu
-   ;
-
 struct SortRankEmission {
     PageAddress source;
     PageAddress totals;
@@ -795,7 +792,6 @@ struct SortRankEmission {
     u32 next;
 };
 struct StageWords { u64 words; u32 next; u32 label; };
-extern "C" StageWords encode_sort_rank(SortRankEmission input, address body) on cpu;
 extern "C" u64 workgroup_barrier(address body, u64 at, u32 scope, u32 semantics) on cpu;
 
 struct SortKeyInput {
@@ -841,30 +837,6 @@ struct PrefixIndexWords {
 };
 
 struct DispatchPush { u32 uint_type; u32 pointer_type; u32 block; u32 zero; };
-struct DispatchArgumentInput {
-    DispatchLayout layout;
-    PageInputs prefix;
-    DispatchPush push;
-    u32 invocation;
-    u32 operation;
-    u32 selected;
-    u32 fixed;
-    u32 has_fixed;
-    u32 scan_count;
-    u32 scan_width;
-    u32 count_word;
-    u32 histogram_byte;
-};
-struct DispatchArgumentResult { u32 label; u32 collective; };
-extern "C" DispatchArgumentResult emit_dispatch_arguments(DispatchArgumentInput input, ScalarHost host) on cpu
-   ;
-extern "C" void declare_dispatch_continuation(u32 type_id, u32 result, u32 spec_id, u32 bytes,
-    inout ShaderStreams streams) on cpu;
-extern "C" PayloadRead dispatch_count_index(DispatchPush push, u32 word, u32 field, u32 first, address body) on cpu;
-extern "C" PrefixIndexWords encode_linear_index(DispatchPush push, u32 wide_type, u32 bool_type,
-    u32 local, u32 one, u32 first, address body) on cpu;
-extern "C" PrefixIndexWords encode_prefix_index(PrefixIndexEmission input, address body) on cpu;
-
 // Requests are sent in the native emitter's order, stopping at its first error.
 enum EntryPass:u32 {
     Main=0; ReductionTail=1; ScanTail=2; ScanAdd=3; ScanRootAdd=4;
@@ -930,6 +902,31 @@ struct ScanParameters {
     u32 source_word; u32 target_word;
     CollectiveOperation operation; u32 value_bytes;
 };
+struct ShaderBodyDomain {
+    usize indirect;
+    usize selection_binding;
+    usize prefix_binding;
+    u32 prefix_word;
+    u32 has_prefix;
+    u32 fixed;
+    u32 has_fixed;
+    u32 scan_count;
+    u32 count_word;
+    u32 width;
+    u32 scan_width;
+    u32 width_shift;
+    u32 record_bytes;
+    u32 page_bytes;
+    u32 continuation_id;
+    u32 continuation_bytes;
+};
+struct ShaderInvocation {
+    u32 count; u32 active;
+    array<u32,2> groups;
+    u32 local; u32 run; u32 end;
+    u32 shared; u32 shared_pointer;
+};
+
 struct ShaderBodyInput {
     u32 operation;
     EntryPass pass;
@@ -938,21 +935,29 @@ struct ShaderBodyInput {
     u32 segmented_scan;
     u32 invariants;
     u32 tile_scope;
-    u32 prefix_index;
     address ordinary_scan;
     Node source_operation;
     Host ir;
     usize selection_source;
     usize selection_target;
     u32 selection_word;
+    address streams;
+    ShaderBodyDomain domain;
+    u32 local_input;
+    u32 run;
+    u32 end;
+    u32 shared;
+    u32 shared_pointer;
+    array<u32,2> rank_inputs;
+    u32 ballot_type;
+    u32 sort_shift;
 };
 enum BodyStep:u32 {
-    DispatchArguments=0; SelectionArguments=1; PrefixIndex=2; LinearIndex=3; Invariants=4;
-    Local=5; Open=6; Merge=7; SelectionScatter=8; SortKey=9; SortGather=10; SortRank=11;
+    Invariants=4; SortKey=9; SortGather=10;
     SegmentedScan=14; SegmentedAdd=15; SegmentedRoot=16;
     CustomSegmented=17; CustomScan=18; CustomScanAdd=19; CustomReduce=20; Reduce=21;
     SegmentedReduce=22; SegmentedReduceAdd=23; CompactScatter=24; TileInput=25; TilePhases=26;
-    SelectedIndex=27; Map=28;
+    Map=28;
 };
 struct CustomCollective {
     CollectiveLayout source_layout;
@@ -979,8 +984,8 @@ enum BodyStepResult:u32 { Error=0; No=1; Yes=2; };
 enum ShaderBodyEnd:u32 { Plain=0; Prepared=1; BadSortPass=2; BadSegmentedPass=3; };
 struct ShaderBodySink {
     address context;
-    cfn<BodyStepResult,address,BodyStep,u32> emit;
-    cfn<void,address,ScanParameters,u32,u32,u32,u32> scan;
+    cfn<BodyStepResult,address,BodyStep,u32,ShaderInvocation> emit;
+    cfn<void,address,ScanParameters,ShaderInvocation,u32,u32,u32,u32> scan;
 };
 extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
     requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan);
