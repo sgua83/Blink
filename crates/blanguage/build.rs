@@ -150,6 +150,8 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
             let name = jobs[index].name;
             let inputs: &[&str] = match name {
                 "condition_index" => &["proof_facts", "clause_storage", "fact_key"],
+                "active_types" => &["names", "proof_facts"],
+                "type_value" | "type_families" => &["active_types"],
                 "prefix_facts" => &["proof_facts"],
                 "ownership_position" => &["fact_key"],
                 "ownership_projection" => &["numeric_literal"],
@@ -345,6 +347,7 @@ const MODULES: &[&str] = &[
     "ownership_place",
     "fact_key",
     "proof_facts",
+    "active_types",
     "prefix_facts",
     "proof_origins",
     "output_bindings",

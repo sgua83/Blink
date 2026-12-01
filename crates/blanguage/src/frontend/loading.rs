@@ -333,7 +333,7 @@ impl WorldChecks<'_> {
             }
             WorldCheck::TypeSet => {
                 let name = unsafe { item.name.text() };
-                unsafe { world.run(world.validate_type_set(name, &mut BTreeSet::new())) }
+                unsafe { world.run(world.validate_type_set(name)) }
             }
             WorldCheck::Record => {
                 let name = unsafe { item.name.text() };

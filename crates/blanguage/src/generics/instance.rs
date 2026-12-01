@@ -530,7 +530,7 @@ async fn family(c: Context<'_>, index: u64, value: &Ty, span: Span) -> Result<bo
         span,
         &c.callee.module,
         &c.callee.imports,
-        &mut BTreeSet::new(),
+        &mut crate::frontend::ActiveTypes::default(),
     )).await }
 }
 fn record_base(c: Context<'_>, formal: wire::SignatureNode, value: bool) -> Result<String> {

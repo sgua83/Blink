@@ -1,4 +1,5 @@
 module bootstrap.type_families;
+import bootstrap.active_types;
 
 const u32 FLOATING = 1;
 const u32 INTEGER = 2;
@@ -79,16 +80,16 @@ extern "C" bool builtin_has_member(read TypeFamilyNode family, address name, usi
     return false;
 }
 
-extern "C" NamedSetStep named_set_next(address cursor, u32 entered) on cpu {
+extern "C" NamedSetStep named_set_next(address cursor, address active, NameBytes name) on cpu {
     NamedSetCursor set=unsafe_position<NamedSetCursor>(cursor);
     TypeRef none=TypeRef(0u64);
     if (set.phase==0) {
         if (set.members.count==0u64) { return NamedSetStep(NamedSetNeed::Empty,0,none); }
+        if (!enter_type(active, TypeIdentity::NamedSet, name)) { return NamedSetStep(NamedSetNeed::Recursive,0,none); }
         unsafe_position<NamedSetCursor>(cursor).phase=1;
-        return NamedSetStep(NamedSetNeed::Enter,0,none);
     }
-    if (entered==0) { return NamedSetStep(NamedSetNeed::Recursive,0,none); }
     if (set.next==set.members.count) {
+        leave_type(active, TypeIdentity::NamedSet, name);
         return NamedSetStep(NamedSetNeed::Done,set.matched,none);
     }
     u64 nodes=address_bits(set.storage.nodes);

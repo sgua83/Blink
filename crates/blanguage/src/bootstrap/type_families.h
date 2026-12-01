@@ -14,7 +14,7 @@ extern "C" bool builtin_has_member(read TypeFamilyNode family, address name, usi
 
 // The live declaration owns the storage borrowed by the cursor.
 enum NamedSetUse:u32 { Validate=0; Match=1; Enumerate=2; };
-enum NamedSetNeed:u32 { Empty=0; Enter=1; Recursive=2; Wrapped=3; Bind=4; Done=5; };
+enum NamedSetNeed:u32 { Empty=0; Recursive=1; Wrapped=2; Bind=3; Done=4; };
 struct NamedSetCursor {
     StorageView storage;
     Slice members;
@@ -24,7 +24,7 @@ struct NamedSetCursor {
     u32 matched;
 };
 struct NamedSetStep { NamedSetNeed need; u32 matched; TypeRef member; };
-extern "C" NamedSetStep named_set_next(address cursor, u32 entered) on cpu;
+extern "C" NamedSetStep named_set_next(address cursor, address active, NameBytes name) on cpu;
 // Return whether the bound value has an enumeration consumer.
 extern "C" u32 named_set_member(address cursor, NameBytes expected, NameBytes actual) on cpu;
 

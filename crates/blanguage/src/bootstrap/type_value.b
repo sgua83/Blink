@@ -1,4 +1,5 @@
 module bootstrap.type_value;
+import bootstrap.active_types;
 
 bool word<const N:u32 in {3,4,9}>(Text text, read array<u8,N> expected) on cpu {
     if (text.length != u64(N)) { return false; }
@@ -26,14 +27,14 @@ Request complete(Cursor cursor,Host host,address context,bool success) on cpu
     if(success&&cursor.wrap!=0){host.view(context);}
     return Request(Query::Complete,Site::Root,Binding::Representation,0u64);
 }
-extern "C" Request type_step(address state,Host host,address context) on cpu
+extern "C" Request type_step(address state,Host host,address context,address active) on cpu
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
-    requires nonzero(host.owner) requires nonzero(host.enter_cleanup) requires nonzero(host.leave_cleanup) requires nonzero(host.owner_matches)
+    requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
     requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.array_size) requires nonzero(host.array)
     requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
-    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.enter_record)
-    requires nonzero(host.leave_record) requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
+    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
+    requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
     requires nonzero(host.unique_variant_name) requires nonzero(host.unique_variant_tag)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
     requires nonzero(host.unique_field) requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
@@ -118,7 +119,7 @@ extern "C" Request type_step(address state,Host host,address context) on cpu
         }
         if(cursor.stage==Stage::OwnedSave){
             host.owner(context);
-            if(!host.enter_cleanup(context)){host.failure(context,Site::Root,0u64,Problem::OwnedCycle,0u64);return complete(cursor,host,context,false);}
+            if(!enter_type(active,TypeIdentity::Cleanup,host.cleanup_identity(context))){host.failure(context,Site::Root,0u64,Problem::OwnedCycle,0u64);return complete(cursor,host,context,false);}
             cursor.stage=Stage::OwnedBindResult;return request(state,cursor,Query::SpecializeCleanup,Site::Root,Binding::Representation,0u64);
         }
         if(cursor.stage==Stage::OwnedBindResult){
@@ -135,7 +136,7 @@ extern "C" Request type_step(address state,Host host,address context) on cpu
             cursor.stage=Stage::OwnedFinish;
             if((cursor.temporary.flags&1)!=0){return request(state,cursor,Query::Dataset,Site::CleanupParameter,Binding::Representation,0u64);}
         }
-        host.leave_cleanup(context);
+        leave_type(active,TypeIdentity::Cleanup,host.cleanup_identity(context));
         if(!host.owner_matches(context)){host.failure(context,Site::Root,0u64,Problem::ReleasePayload,0u64);return complete(cursor,host,context,false);}
         host.use_owner(context);return complete(cursor,host,context,true);
     }
@@ -232,7 +233,7 @@ extern "C" Request type_step(address state,Host host,address context) on cpu
                 cursor.stage=Stage::RecordConstStore;return request(state,cursor,Query::ShapeArgument,Site::Root,Binding::Representation,cursor.record.types+cursor.index);
             }
             host.arguments_done(context);
-            if(!host.enter_record(context)){host.failure(context,Site::Root,0u64,Problem::RecordCycle,0u64);return complete(cursor,host,context,false);}
+            if(!enter_type(active,TypeIdentity::Record,host.record_identity(context))){host.failure(context,Site::Root,0u64,Problem::RecordCycle,0u64);return complete(cursor,host,context,false);}
             if(cursor.record.enumeration!=0){cursor.stage=Stage::RecordRepresentation;return request(state,cursor,Query::Bind,Site::Root,Binding::Representation,0u64);}
             host.begin_record(context);cursor.index=0u64;cursor.stage=Stage::FieldItem;
         }
@@ -244,14 +245,14 @@ extern "C" Request type_step(address state,Host host,address context) on cpu
         if(cursor.stage==Stage::RecordRepresentationReady){
             Facts actual=host.facts(context);
             if(actual.numeric==0||actual.components!=1u64||actual.integer==0){host.failure(context,Site::Record,0u64,Problem::EnumScalar,0u64);return complete(cursor,host,context,false);}
-            if(cursor.record.variants==0u64){host.simple_enum(context);host.leave_record(context);return complete(cursor,host,context,true);}
+            if(cursor.record.variants==0u64){host.simple_enum(context);leave_type(active,TypeIdentity::Record,host.record_identity(context));return complete(cursor,host,context,true);}
             if(!word(actual.name,"u32")&&!word(actual.name,"i32")){host.failure(context,Site::Record,0u64,Problem::VariantScalar,0u64);return complete(cursor,host,context,false);}
             host.begin_variants(context);cursor.index=0u64;cursor.stage=Stage::VariantItem;
         }
         if(cursor.stage==Stage::VariantItem){
             if(cursor.index==cursor.record.variants){
                 if(!host.variants_done(context)){host.failure(context,Site::Record,0u64,Problem::VariantOverflow,0u64);return complete(cursor,host,context,false);}
-                host.leave_record(context);host.use_record(context);return complete(cursor,host,context,true);
+                leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
             }
             if(!host.unique_variant_name(context,cursor.index)){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateVariantName,0u64);return complete(cursor,host,context,false);}
             cursor.stage=Stage::VariantTagged;return request(state,cursor,Query::VariantTag,Site::Variant,Binding::Representation,cursor.index);
@@ -281,7 +282,7 @@ extern "C" Request type_step(address state,Host host,address context) on cpu
             }
             if(!host.record_done(context)){host.failure(context,Site::Root,0u64,Problem::AlignedOverflow,0u64);return complete(cursor,host,context,false);}
             if(cursor.record.stride!=0){cursor.stage=Stage::RecordStride;return request(state,cursor,Query::RecordStride,Site::Record,Binding::Representation,0u64);}
-            host.leave_record(context);host.use_record(context);return complete(cursor,host,context,true);
+            leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
         }
         if(cursor.stage==Stage::FieldBound){
             if((cursor.temporary.flags&1)!=0){
@@ -298,7 +299,7 @@ extern "C" Request type_step(address state,Host host,address context) on cpu
         }
         if(cursor.stage==Stage::RecordStride){
             if(!host.stride_accepts(context,cursor.scalar)){host.failure(context,Site::Record,0u64,Problem::Stride,u64(cursor.scalar));return complete(cursor,host,context,false);}
-            host.set_stride(context,cursor.scalar);host.leave_record(context);host.use_record(context);return complete(cursor,host,context,true);
+            host.set_stride(context,cursor.scalar);leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
         }
     }
 }

@@ -1,8 +1,9 @@
 module bootstrap.type_value;
 import codec.builtin_type;
+import bootstrap.names;
 
-// Descriptors borrow the actual semantic input. Host owns the original maps,
-// sets, bound temporaries and final Ty containers for this synchronous call.
+// Descriptors borrow the actual semantic input. Host owns bound temporaries
+// and the final Ty containers.
 struct Text { address bytes; u64 length; };
 struct Type { address value; Text name; u64 arguments; u32 flags; u32 canonical; };
 struct Facts { u32 numeric; u32 integer; u64 components; Text name; };
@@ -54,8 +55,7 @@ struct Host {
     cfn<Type,address,u64> argument;
     cfn<Cleanup,address,Type> cleanup;
     cfn<void,address> owner;
-    cfn<bool,address> enter_cleanup;
-    cfn<void,address> leave_cleanup;
+    cfn<NameBytes,address> cleanup_identity;
     cfn<bool,address> owner_matches;
     cfn<void,address> use_owner;
     cfn<void,address> save_payload;
@@ -67,8 +67,7 @@ struct Host {
     cfn<bool,address,u64,u32> const_domain;
     cfn<void,address,u64,u32> const_argument;
     cfn<void,address> arguments_done;
-    cfn<bool,address> enter_record;
-    cfn<void,address> leave_record;
+    cfn<NameBytes,address> record_identity;
     cfn<void,address> simple_enum;
     cfn<void,address> begin_variants;
     cfn<bool,address,u64> unique_variant_name;
@@ -91,14 +90,14 @@ struct Host {
 
 
 extern "C" Cursor type_start(Type value,BuiltinKind kind) on cpu;
-extern "C" Request type_step(address state,Host host,address context) on cpu
+extern "C" Request type_step(address state,Host host,address context,address active) on cpu
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
-    requires nonzero(host.owner) requires nonzero(host.enter_cleanup) requires nonzero(host.leave_cleanup) requires nonzero(host.owner_matches)
+    requires nonzero(host.owner) requires nonzero(host.cleanup_identity) requires nonzero(host.owner_matches)
     requires nonzero(host.use_owner) requires nonzero(host.save_payload) requires nonzero(host.result) requires nonzero(host.array_size) requires nonzero(host.array)
     requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
-    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.enter_record)
-    requires nonzero(host.leave_record) requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
+    requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
+    requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
     requires nonzero(host.unique_variant_name) requires nonzero(host.unique_variant_tag)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
     requires nonzero(host.unique_field) requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)

@@ -1,6 +1,6 @@
 //! 从声明绑定具体类型与静态值；具体实例沿原入口检查和 IR 执行。
 use crate::{World, ast::*, ir::Ty};
-use std::{collections::BTreeSet, ffi::c_void, fmt, marker::PhantomData};
+use std::{ffi::c_void, fmt, marker::PhantomData};
 
 mod source_bind;
 mod instance;
@@ -314,12 +314,12 @@ pub(crate) async fn for_each_combination(
         match combinations.step(&sizes) {
             InstanceCombination::Validate(name) => {
                 world.validate_named_family(
-                    name, (source, span, module, imports), &mut BTreeSet::new(),
+                    name, (source, span, module, imports),
                 ).await?;
             }
             InstanceCombination::Collect(family) => {
                 let members = unsafe {
-                    world.call(world.family_arguments(&family, source, span, module, imports, &mut BTreeSet::new())).await
+                    world.call(world.family_arguments(&family, source, span, module, imports)).await
                 }?;
                 sizes.push(members.len() as u64);
                 domains.push(members);

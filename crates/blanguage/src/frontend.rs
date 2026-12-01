@@ -2,6 +2,8 @@ mod evaluation;
 pub(crate) use evaluation::Call;
 mod type_reference;
 mod type_value;
+mod active_types;
+pub(crate) use active_types::ActiveTypes;
 mod loading;
 pub(crate) mod declarations;
 mod entry_checks;
@@ -879,7 +881,7 @@ impl World {
         let mut layout = ir::ExpandedLayout::new(value);
         while let Some(reference) = layout.next() {
             let element = unsafe {
-                self.call(self.ty_inner(reference, source, span, module, imports, &mut BTreeSet::new())).await
+                self.call(self.ty_inner(reference, source, span, module, imports, &mut ActiveTypes::default())).await
             }?;
             layout.expand(element);
         }
@@ -933,7 +935,7 @@ impl World {
                     let (source, span, module, imports) = origin;
                     let reference = ty.dataset.as_deref().unwrap();
                     let element = unsafe { self.call(self.ty_inner(reference, source, span, module, imports,
-                        &mut BTreeSet::new())).await }?;
+                        &mut ActiveTypes::default())).await }?;
                     found = unsafe { self.call(self.storage_query(&element, origin, consumed, walk.mode())).await }?;
                     continue;
                 }
@@ -986,7 +988,7 @@ impl World {
                 ReferenceNeed::Dataset => {
                     let reference = ty.dataset.as_deref().unwrap();
                     let element = unsafe {
-                        self.call(self.ty_inner(reference, source, span, module, imports, &mut BTreeSet::new())).await
+                        self.call(self.ty_inner(reference, source, span, module, imports, &mut ActiveTypes::default())).await
                     }?;
                     return unsafe {
                         self.call(self.validate_type_references(&element, source, span, module, imports, consumed)).await
@@ -1006,7 +1008,7 @@ impl World {
         module: &str,
         imports: &[String],
     ) -> Result<ir::Ty> {
-        let ty = unsafe { self.call(self.ty_inner(name, source, span, module, imports, &mut BTreeSet::new())) .await }?;
+        let ty = unsafe { self.call(self.ty_inner(name, source, span, module, imports, &mut ActiveTypes::default())) .await }?;
         unsafe { self.call(self.validate_type_references(&ty, source, span, module, imports, &mut BTreeSet::new())) .await }?;
         Ok(ty)
     }
@@ -1017,7 +1019,7 @@ impl World {
         span: Span,
         module: &str,
         imports: &[String],
-        stack: &mut BTreeSet<String>,
+        stack: &mut ActiveTypes,
     ) -> Result<ir::Ty> {
         unsafe { self.call(type_value::resolve(self, name, source, span, module, imports, stack)) .await }
     }

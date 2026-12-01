@@ -1,7 +1,7 @@
 //! B selects nominal C signatures and classifies actual physical layouts.
 //! World children execute outside native stepping; actual containers stay here.
 use crate::{ast::*,ir::{CFunctionType,CallParameter,Ty},Source,World,Diagnostic,Result};
-use std::{borrow::Cow, collections::BTreeSet, ffi::c_void, ptr};
+use std::{borrow::Cow, ffi::c_void, ptr};
 
 #[repr(C)]
 #[derive(Clone,Copy)]
@@ -88,7 +88,7 @@ impl Context<'_> {
         unsafe { self.world.call(self.world.type_reference(input,self.source,self.span,self.module,self.imports)).await }
     }
     async fn layout(&self,input:&TypeName)->Result<Ty> {
-        unsafe { self.world.call(self.world.ty_inner(input,self.source,self.span,self.module,self.imports,&mut BTreeSet::new())).await }
+        unsafe { self.world.call(self.world.ty_inner(input,self.source,self.span,self.module,self.imports,&mut crate::frontend::ActiveTypes::default())).await }
     }
     async fn declared_layout(&self, input: &TypeName) -> Result<Ty> {
         if input.dataset || input.tile || input.is_acceleration() || input.is_texture_resource() {

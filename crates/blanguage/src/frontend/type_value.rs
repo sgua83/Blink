@@ -1,6 +1,8 @@
 //! B controls ordinary type expansion. This file lends the original World,
 //! declared source and single semantic containers to that query. B returns real
 //! semantic child requests; those World queries run after native stepping returns.
+use super::ActiveTypes;
+use crate::names::Bytes;
 use crate::{
     Diagnostic, Result, Source, World,
     ast::*,
@@ -197,7 +199,6 @@ struct RecordState<'a> {
 struct ReleaseState {
     name: String,
     owner: Option<Ty>,
-    identity: Option<String>,
     instance: Option<generics::Instance>,
 }
 enum InputOwner<'a> {Borrowed(&'a TypeName),Shared(Arc<TypeName>)}
@@ -225,7 +226,7 @@ struct Frame<'a> {
     input: TypeInput<'a>,
     builtin: Builtin,
     referenced: bool,
-    stack: *mut BTreeSet<String>,
+    stack: *mut ActiveTypes,
     current: Option<Ty>,
     record: Option<RecordState<'a>>,
     release: Option<ReleaseState>,
@@ -246,7 +247,7 @@ impl Frame<'_> {
 // cannot move the source tree or a shared bound input referenced by a cursor.
 struct ActiveFrame<'a> {cursor:Cursor,data:Frame<'a>}
 impl<'a> ActiveFrame<'a> {
-    fn new(context:Context<'a>,input:TypeInput<'a>,stack:*mut BTreeSet<String>,referenced:bool)->Self {
+    fn new(context:Context<'a>,input:TypeInput<'a>,stack:*mut ActiveTypes,referenced:bool)->Self {
         let descriptor=TypeInfo::of(&input);
         let builtin=Builtin::recognize(&input.name);
         let cursor=unsafe{type_start(descriptor,builtin.kind)};
@@ -520,7 +521,6 @@ unsafe extern "C" fn cleanup(raw: *mut c_void, value: TypeInfo) -> CleanupInfo {
     f.release = Some(ReleaseState {
         name: key,
         owner: None,
-        identity: None,
         instance: None,
     });
     info
@@ -535,13 +535,9 @@ unsafe extern "C" fn owner(raw: *mut c_void) {
     }
     r.owner = Some(ty);
 }
-unsafe extern "C" fn enter_cleanup(raw: *mut c_void) -> u32 {
+unsafe extern "C" fn cleanup_identity(raw: *mut c_void) -> Bytes {
     let f = unsafe { frame(raw) };
-    let r = f.release.as_mut().unwrap();
-    let identity = format!("owned contract:{}", r.owner.as_ref().unwrap().name);
-    let entered = unsafe{&mut *f.stack}.insert(identity.clone());
-    r.identity = Some(identity);
-    u32::from(entered)
+    Bytes::new(&f.release.as_ref().unwrap().owner.as_ref().unwrap().name)
 }
 async fn specialize_cleanup(f:&mut Frame<'_>)->Result<()> {
     let r=f.release.as_mut().unwrap();
@@ -581,11 +577,6 @@ async fn bind(f:&mut Frame<'_>,which:Binding,index:u64)->Result<TypeInfo> {
     f.bound=Some(Arc::new(value));Ok(TypeInfo::of(f.bound.as_ref().unwrap()))
 }
 
-unsafe extern "C" fn leave_cleanup(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    unsafe{&mut *f.stack}
-        .remove(f.release.as_ref().unwrap().identity.as_ref().unwrap());
-}
 unsafe extern "C" fn owner_matches(raw: *mut c_void) -> u32 {
     let f = unsafe { frame(raw) };
     let expected = f.current.as_ref().unwrap();
@@ -672,8 +663,7 @@ struct Host {
     argument: unsafe extern "C" fn(*mut c_void, u64) -> TypeInfo,
     cleanup: unsafe extern "C" fn(*mut c_void, TypeInfo) -> CleanupInfo,
     owner: unsafe extern "C" fn(*mut c_void) -> (),
-    enter_cleanup: unsafe extern "C" fn(*mut c_void) -> u32,
-    leave_cleanup: unsafe extern "C" fn(*mut c_void) -> (),
+    cleanup_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     owner_matches: unsafe extern "C" fn(*mut c_void) -> u32,
     use_owner: unsafe extern "C" fn(*mut c_void) -> (),
     save_payload: unsafe extern "C" fn(*mut c_void) -> (),
@@ -685,8 +675,7 @@ struct Host {
     const_domain: unsafe extern "C" fn(*mut c_void, u64, u32) -> u32,
     const_argument: unsafe extern "C" fn(*mut c_void, u64, u32) -> (),
     arguments_done: unsafe extern "C" fn(*mut c_void) -> (),
-    enter_record: unsafe extern "C" fn(*mut c_void) -> u32,
-    leave_record: unsafe extern "C" fn(*mut c_void) -> (),
+    record_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     simple_enum: unsafe extern "C" fn(*mut c_void) -> (),
     begin_variants: unsafe extern "C" fn(*mut c_void) -> (),
     unique_variant_name: unsafe extern "C" fn(*mut c_void, u64) -> u32,
@@ -710,7 +699,7 @@ unsafe extern "C" {
     #[link_name="bootstrap.type_value::type_start"]
     fn type_start(value:TypeInfo,kind:Kind)->Cursor;
     #[link_name="bootstrap.type_value::type_step"]
-    fn type_step(state:*mut Cursor,host:Host,context:*mut c_void)->Request;
+    fn type_step(state:*mut Cursor,host:Host,context:*mut c_void,active:*mut ActiveTypes)->Request;
 }
 fn host() -> Host {
     Host {
@@ -721,8 +710,7 @@ fn host() -> Host {
         argument,
         cleanup,
         owner,
-        enter_cleanup,
-        leave_cleanup,
+        cleanup_identity,
         owner_matches,
         use_owner,
         save_payload,
@@ -734,8 +722,7 @@ fn host() -> Host {
         const_domain,
         const_argument,
         arguments_done,
-        enter_record,
-        leave_record,
+        record_identity,
         simple_enum,
         begin_variants,
         unique_variant_name,
@@ -863,13 +850,8 @@ unsafe extern "C" fn arguments_done(raw: *mut c_void) {
         );
     }
 }
-unsafe extern "C" fn enter_record(raw: *mut c_void) -> u32 {
-    let f = unsafe { frame(raw) };
-    u32::from(unsafe{&mut *f.stack}.insert(f.record.as_ref().unwrap().key.clone()))
-}
-unsafe extern "C" fn leave_record(raw: *mut c_void) {
-    let f = unsafe { frame(raw) };
-    unsafe{&mut *f.stack}.remove(&f.record.as_ref().unwrap().key);
+unsafe extern "C" fn record_identity(raw: *mut c_void) -> Bytes {
+    Bytes::new(&unsafe { frame(raw) }.record.as_ref().unwrap().key)
 }
 unsafe extern "C" fn simple_enum(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
@@ -1058,13 +1040,13 @@ unsafe extern "C" fn task(raw: *mut c_void, error: u32) -> u32 {
 
 pub(super) async fn resolve(
     world:&World,value:&TypeName,source:&Source,span:Span,module:&str,imports:&[String],
-    stack:&mut BTreeSet<String>,
+    stack:&mut ActiveTypes,
 )->Result<Ty> {
     let context=Context{world,source,span,module,imports};
     let mut frames=vec![ActiveFrame::new(context,TypeInput::borrowed(value),stack,false)];
     loop {
         let active=frames.last_mut().unwrap();
-        let request=unsafe{type_step(&mut active.cursor,host(),(&mut active.data as *mut Frame<'_>).cast())};
+        let request=unsafe{type_step(&mut active.cursor,host(),(&mut active.data as *mut Frame<'_>).cast(),active.data.stack)};
         if let Some(error)=active.data.error.take(){return Err(error);}
         match request.kind {
             Query::Complete=>{
