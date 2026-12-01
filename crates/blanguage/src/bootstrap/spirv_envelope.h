@@ -180,8 +180,6 @@ struct CollectivePair {
     u32 next;
 };
 // The inputs and result carry the original unsigned payload bits.
-struct CollectiveIds { u32 next; u32 value; };
-extern "C" CollectiveIds shader_collective_pair(CollectivePair input,inout ShaderStreams streams) on cpu;
 
 struct ScalarDivision {
     BuiltinScalar scalar;
@@ -561,19 +559,13 @@ struct NumericGroupInput {
     u32 tail;
     NumericDispatch dispatch;
 };
+struct CollectiveSource { usize source; usize target; usize summary; usize scan_source; };
 struct CollectiveBindings {
     address descriptors;
     usize source; usize prefix; usize target; usize summary;
 };
 struct NumericScanOptions { u32 target_word; u32 root_operation; u32 normalized_input; };
 struct NumericOutput { usize binding; u32 word; u32 push_pointer; u32 push; };
-extern "C" TreeExit emit_numeric_scan(NumericGroupInput input, CollectiveBindings bindings, NumericScanOptions options,
-    PageInputs raw_page, ScalarHost host) on cpu
-    requires nonzero(input.fields.component);
-extern "C" TreeExit emit_numeric_reduction(NumericGroupInput input, u32 source, NumericOutput output,
-    PageInputs raw_page, ScalarHost host) on cpu
-    requires nonzero(input.fields.component);
-
 struct ScanPrefix {
     PageAddress target;
     u32 prefix_descriptor;
@@ -602,10 +594,6 @@ struct NumericPrefix {
     CollectiveOperation operation;
     u32 target_word; u32 value_bytes; u32 root; u32 segmented; u32 label;
 };
-extern "C" TreeExit emit_numeric_prefix(NumericPrefix input, CollectiveBindings bindings,
-    PageInputs raw_page, ScalarHost host) on cpu
-    requires nonzero(input.fields.component);
-
 struct CustomInput {
     PageInputs source;
     CollectiveLayout layout;
@@ -836,10 +824,6 @@ struct SegmentDispatch {
     u32 lane; u32 shared; u32 pointer; u32 active; u32 count;
     u32 run; u32 end; u32 before;
 };
-extern "C" TreeExit emit_segmented(EntryPass pass, u32 single_group, SegmentLayout layout,
-    SegmentBindings bindings, SegmentDispatch dispatch, PageInputs raw_page, ScalarHost host) on cpu
-    requires nonzero(layout.fields.component);
-
 enum EntryOutput:u32 {
     Main=0; Tail=1; ScanAdd=2; Scatter=3; SegmentedFinish=4; RootAdd=5;
     Dispatch=6; Selector=7; Additional=8;
@@ -861,12 +845,6 @@ extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) o
     requires nonzero(sink.emit) requires nonzero(input.shape.width);
 
 struct WorkgroupLayout { u32 scan; u32 local_index; u32 ranks; u32 words; };
-struct ScanParameters {
-    CollectiveLayout fields;
-    usize source; usize target;
-    u32 source_word; u32 target_word;
-    CollectiveOperation operation; u32 value_bytes;
-};
 struct ShaderBodyDomain {
     usize indirect;
     usize selection_binding;
@@ -897,12 +875,14 @@ struct ShaderBodyInput {
     EntryPass pass;
     u32 selection;
     u32 scan_local;
-    u32 segmented_scan;
     u32 invariants;
     u32 tile_scope;
-    address ordinary_scan;
     Node source_operation;
     Span buffers;
+    usize scan_source;
+    usize segment_counter;
+    u32 segment_count_word;
+    u32 single_group;
     Host ir;
     usize selection_source;
     usize selection_target;
@@ -920,9 +900,8 @@ struct ShaderBodyInput {
 };
 enum BodyStep:u32 {
     Invariants=4;
-    SegmentedScan=14; SegmentedAdd=15; SegmentedRoot=16;
-    CustomSegmented=17; CustomScan=18; CustomScanAdd=19; CustomReduce=20; Reduce=21;
-    SegmentedReduce=22; SegmentedReduceAdd=23; TileInput=25; TilePhases=26;
+    CustomSegmented=17; CustomScan=18; CustomScanAdd=19; CustomReduce=20;
+    TileInput=25; TilePhases=26;
     Map=28;
 };
 struct CustomCollective {
@@ -941,7 +920,7 @@ struct CustomCollective {
     u32 push;
 };
 
-extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveBindings bindings,
+extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveSource source_slots,
     NumericDispatch dispatch, PageInputs page, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
     requires nonzero(host.scalar) requires nonzero(host.emit);
@@ -950,11 +929,11 @@ enum BodyStepResult:u32 { Error=0; No=1; Yes=2; };
 enum ShaderBodyEnd:u32 { Plain=0; Prepared=1; BadSortPass=2; BadSegmentedPass=3; };
 struct ShaderBodySink {
     address context;
-    cfn<BodyStepResult,address,BodyStep,u32,ShaderInvocation> emit;
-    cfn<void,address,ScanParameters,ShaderInvocation,u32,u32,u32,u32> scan;
+    cfn<BodyStepResult,address,BodyStep,ShaderInvocation> emit;
+    cfn<CollectiveComponent,address,usize> component;
 };
 extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
-    requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan);
+    requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.component);
 struct ShaderModuleRequest {
     u32 operation;
     EntryPass pass;

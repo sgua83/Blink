@@ -1,5 +1,5 @@
 //! 已检查的用户值函数由原 IR 发射器借给 B 集合阶段。
-use super::{reduce::{CollectiveLayout, NumericDispatch}, scan::CollectiveBindings, *};
+use super::*;
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -42,7 +42,7 @@ struct CustomCollectiveHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_custom_collective"]
-    fn emit_custom_collective(input: CustomCollective, bindings: CollectiveBindings, dispatch: NumericDispatch,
+    fn emit_custom_collective(input: CustomCollective, slots: CollectiveSource, dispatch: NumericDispatch,
         page: PageInputs, memory: ScalarHost, host: CustomCollectiveHost) -> u32;
 }
 
@@ -91,7 +91,7 @@ impl Emitter<'_> {
             counter_binding: counter.map_or(0, |field| field.binding),
             push_pointer: self.resource_ids().push_pointer, push: self.resource_ids().push,
         };
-        let bindings = self.collective_bindings(fields.source, fields.target);
+        let slots = self.collective_source(fields.source, fields.target);
         let page = self.page_inputs(0, self.index(), None, 0);
         let registers = self.regs.as_mut_ptr();
         let memory = self.scalar_host();
@@ -113,7 +113,7 @@ impl Emitter<'_> {
             scalar: value_scalar, emit: emit_checked_block,
         };
         let label = unsafe {
-            emit_custom_collective(input, bindings, dispatch, page, memory, host)
+            emit_custom_collective(input, slots, dispatch, page, memory, host)
         };
         if let Some(error) = context.error {
             return Err(error);

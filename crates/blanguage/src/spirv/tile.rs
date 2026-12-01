@@ -36,10 +36,25 @@ struct TilePlanes {
 }
 
 #[repr(C)]
+pub(super) struct TreeComponent {
+    shared: u32,
+    pointer_type: u32,
+    low: u32,
+    high: u32,
+    scale: u32,
+    shift: u32,
+    count: u32,
+    operation: u32,
+    scalar: ScalarCode,
+    raw_type: u32,
+    value_type: u32,
+}
+
+#[repr(C)]
 pub(super) struct TileStorage {
     placed: Span,
     tiles: Span,
-    components: unsafe extern "C" fn(*mut c_void, usize) -> *mut scan::TreeComponent,
+    components: unsafe extern "C" fn(*mut c_void, usize) -> *mut TreeComponent,
     planes: TilePlanes,
     width: u32,
     lane: u32,
@@ -47,7 +62,7 @@ pub(super) struct TileStorage {
     data_words: u32,
 }
 
-unsafe extern "C" fn tile_tree_components(context: *mut c_void, count: usize) -> *mut scan::TreeComponent {
+unsafe extern "C" fn tile_tree_components(context: *mut c_void, count: usize) -> *mut TreeComponent {
     let emitter = unsafe { &mut *context.cast::<Emitter<'_>>() };
     // The B emitter writes and consumes the active prefix during one collection.
     emitter.tile_tree_components.reserve(count);

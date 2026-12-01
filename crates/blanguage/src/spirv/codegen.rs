@@ -9,12 +9,6 @@ mod custom_reduce;
 #[path = "program.rs"]
 pub(crate) mod program;
 pub use program::compile_program;
-#[path = "reduce.rs"]
-mod reduce;
-#[path = "scan.rs"]
-mod scan;
-#[path = "segmented.rs"]
-mod segmented;
 #[path = "tile.rs"]
 mod tile;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -490,8 +484,6 @@ enum FlagDecoration {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::workgroup_barrier"]
-    fn encode_workgroup_barrier(body: *mut u32, at: u64, scope: u32, semantics: u32) -> u64;
     #[link_name = "bootstrap.spirv_envelope::shader_decoration"]
     fn shader_decoration(streams: *mut ShaderStreams, decoration: FlagDecoration, id: u32);
     #[link_name = "bootstrap.spirv_envelope::release_shader_streams"]
@@ -534,9 +526,6 @@ unsafe extern "C" {
     fn emit_instruction_block(code: Span, host: StructuredHost, emit: BlockHost) -> BlockFlow;
     #[link_name = "bootstrap.spirv_envelope::shader_scalars"]
     fn shader_scalars(float64: u32, integer8: u32, integer16: u32, streams: *mut ShaderStreams) -> u32;
-
-    #[link_name = "bootstrap.spirv_envelope::shader_constant"]
-    fn shader_constant(streams: *mut ShaderStreams, scalar: ScalarCode, bits: Bits) -> u32;
 }
 
 #[repr(C)]
@@ -597,7 +586,7 @@ struct Emitter<'a> {
     tile_shared: u32,
     tile_pointer: u32,
     tile_data_words: u32,
-    tile_tree_components: Vec<scan::TreeComponent>,
+    tile_tree_components: Vec<tile::TreeComponent>,
     tile_length: u32,
     tile_lane: u32,
 }
@@ -608,9 +597,6 @@ impl<'ir> Emitter<'ir> {
     fn next_id(&self) -> u32 {
         unsafe { (*self.streams).next_id }
     }
-    fn set_next_id(&mut self, next: u32) {
-        unsafe { (*self.streams).next_id = next; }
-    }
     fn index(&self) -> u32 {
         unsafe { (*self.streams).index }
     }
@@ -619,12 +605,6 @@ impl<'ir> Emitter<'ir> {
     }
     fn set_current_label(&mut self, label: u32) {
         unsafe { (*self.streams).current_label = label; }
-    }
-    fn constant(&mut self, s: Scalar, bits: u32) -> u32 {
-        self.constant_bits(s, Bits::from(bits))
-    }
-    fn constant_bits(&mut self, scalar: Scalar, bits: Bits) -> u32 {
-        unsafe { shader_constant(self.streams, scalar.into(), bits) }
     }
     fn scalar_type(&self, scalar: Scalar) -> u32 {
         let types = unsafe { &(*self.streams).scalar_types.types };
@@ -727,11 +707,6 @@ impl<'ir> Emitter<'ir> {
     fn store_pointer(&mut self, pointer: u32, value: u32) {
         self.emit_body(3, |body| unsafe { plain_store(body, 0, pointer, value) });
     }
-    fn workgroup_barrier(&mut self, memory_semantics: u32) {
-        let scope = self.constant(Scalar::U32, 2);
-        let semantics = self.constant(Scalar::U32, memory_semantics);
-        self.emit_body(4, |body| unsafe { encode_workgroup_barrier(body, 0, scope, semantics) });
-    }
     fn value(&self, r: Reg) -> u32 {
         self.regs[r]
     }
@@ -770,12 +745,7 @@ impl<'ir> Emitter<'ir> {
         emission.error.map_or(Ok(matches!(flow, BlockFlow::Next)), Err)
     }
 
-    fn raw_scalar(scalar: Scalar) -> Scalar {
-        match scalar.size() { 1 => Scalar::U8, 2 => Scalar::U16, 4 => Scalar::U32, _ => Scalar::U64 }
-    }
-    fn raw_type(&self, scalar: Scalar) -> u32 {
-        self.scalar_type(Self::raw_scalar(scalar))
-    }
+
 }
 pub fn emit(program: &Program, stage_index: usize) -> Result<Vec<u32>, &'static str> {
     emit_pass(program, stage_index, Pass::Main)
@@ -933,17 +903,70 @@ struct ShaderInvocation {
 }
 
 #[repr(C)]
+struct CollectiveComponent {
+    scalar: ScalarCode,
+    offset: u32,
+}
+
+#[repr(C)]
+struct CollectiveLayout {
+    source: *const std::ffi::c_void,
+    count: usize,
+    component: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> CollectiveComponent,
+}
+
+impl CollectiveLayout {
+    fn borrow(ty: &Ty) -> Self {
+        Self { source: ty.components.as_ptr().cast(), count: ty.components.len(), component: layout_component }
+    }
+}
+
+unsafe extern "C" fn layout_component(source: *const std::ffi::c_void, index: usize) -> CollectiveComponent {
+    let (scalar, offset) = unsafe { *source.cast::<(Scalar, u32)>().add(index) };
+    CollectiveComponent { scalar: scalar.into(), offset }
+}
+
+#[repr(C)]
+struct NumericDispatch {
+    lane: u32,
+    shared: u32,
+    pointer: u32,
+    active: u32,
+    count: u32,
+    before: u32,
+}
+
+#[repr(C)]
+struct CollectiveSource {
+    source: usize,
+    target: usize,
+    summary: usize,
+    scan_source: usize,
+}
+
+impl Emitter<'_> {
+    fn collective_source(&self, source: usize, target: usize) -> CollectiveSource {
+        CollectiveSource {
+            source, target, summary: self.program.buffers.len(),
+            scan_source: self.execution_buffers.scan_source(),
+        }
+    }
+}
+
+#[repr(C)]
 struct ShaderBodyInput {
     operation: EntryOperation,
     pass: EntryPass,
     selection: u32,
     scan_local: u32,
-    segmented_scan: u32,
     invariants: u32,
     tile_scope: u32,
-    ordinary_scan: *const scan::ScanParameters,
     source_operation: Node,
     buffers: Span,
+    scan_source: usize,
+    segment_counter: usize,
+    segment_count_word: u32,
+    single_group: u32,
     ir: dataflow::Host,
     selection_source: usize,
     selection_target: usize,
@@ -964,9 +987,8 @@ struct ShaderBodyInput {
 #[repr(u32)]
 enum BodyStep {
     Invariants = 4,
-    SegmentedScan = 14, SegmentedAdd, SegmentedRoot,
-    CustomSegmented, CustomScan, CustomScanAdd, CustomReduce, Reduce,
-    SegmentedReduce, SegmentedReduceAdd, TileInput = 25, TilePhases,
+    CustomSegmented = 17, CustomScan, CustomScanAdd, CustomReduce,
+    TileInput = 25, TilePhases,
     Map = 28,
 }
 
@@ -980,8 +1002,8 @@ enum ShaderBodyEnd { Plain, Prepared, BadSortPass, BadSegmentedPass }
 #[repr(C)]
 struct ShaderBodySink {
     context: *mut std::ffi::c_void,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, BodyStep, u32, ShaderInvocation) -> BodyStepResult,
-    scan: unsafe extern "C" fn(*mut std::ffi::c_void, scan::ScanParameters, ShaderInvocation, u32, u32, u32, u32),
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, BodyStep, ShaderInvocation) -> BodyStepResult,
+    component: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> CollectiveComponent,
 }
 
 unsafe extern "C" {
@@ -994,17 +1016,16 @@ struct ShaderBodyEmission<'a, 'ir> {
     inputs: &'a crate::ir::dataflow::InputFragments,
     operation: *const std::ffi::c_void,
     kernel: Option<&'ir PreparedReductionKernel>,
-    segment_head: u32,
     pass: EntryPass,
     single_group: bool,
     error: Option<&'static str>,
 }
 
 unsafe extern "C" fn shader_body_step(
-    context: *mut std::ffi::c_void, step: BodyStep, flag: u32, invocation: ShaderInvocation,
+    context: *mut std::ffi::c_void, step: BodyStep, invocation: ShaderInvocation,
 ) -> BodyStepResult {
     let emission = unsafe { &mut *context.cast::<ShaderBodyEmission<'_, '_>>() };
-    match emission.emit(step, flag != 0, invocation) {
+    match emission.emit(step, invocation) {
         Ok(true) => BodyStepResult::Yes,
         Ok(false) => BodyStepResult::No,
         Err(error) => {
@@ -1014,25 +1035,8 @@ unsafe extern "C" fn shader_body_step(
     }
 }
 
-unsafe extern "C" fn shader_body_scan(
-    context: *mut std::ffi::c_void, parameters: scan::ScanParameters, invocation: ShaderInvocation, local: u32, flag: u32,
-    root_operation: u32, normalized: u32,
-) {
-    let emission = unsafe { &mut *context.cast::<ShaderBodyEmission<'_, '_>>() };
-    let e = &mut *emission.emitter;
-    if local != 0 {
-        let dispatch = reduce::NumericDispatch {
-            lane: invocation.local, shared: invocation.shared, pointer: invocation.shared_pointer,
-            active: invocation.active, count: invocation.count, before: e.current_label(),
-        };
-        e.scan(parameters, flag != 0, root_operation, normalized, dispatch);
-    } else {
-        e.scan_add(parameters, flag != 0);
-    }
-}
-
 impl ShaderBodyEmission<'_, '_> {
-    fn emit(&mut self, step: BodyStep, flag: bool, invocation: ShaderInvocation) -> Result<bool, &'static str> {
+    fn emit(&mut self, step: BodyStep, invocation: ShaderInvocation) -> Result<bool, &'static str> {
         // B selects steps using the discriminant paired with this borrowed operation.
         let operation = self.operation;
         let e = &mut *self.emitter;
@@ -1042,28 +1046,10 @@ impl ShaderBodyEmission<'_, '_> {
                 let kernel = self.kernel.unwrap();
                 e.block(&kernel.stage.code[..kernel.invariant_end])?;
             }
-            BodyStep::SegmentedScan | BodyStep::SegmentedAdd
-            | BodyStep::SegmentedReduce | BodyStep::SegmentedReduceAdd => {
-                let dispatch = segmented::SegmentDispatch {
-                    lane: local, shared, pointer, active, count,
-                    run: execute, end, before: e.current_label(),
-                };
-                if matches!(step, BodyStep::SegmentedScan | BodyStep::SegmentedAdd) {
-                    let scan = unsafe { &*operation.cast::<Scan>() };
-                    e.segmented_scan(scan, self.segment_head, self.pass, dispatch);
-                } else {
-                    let reduction = unsafe { &*operation.cast::<SegmentedReduction>() };
-                    e.segmented_reduce(reduction, self.pass, self.single_group, dispatch);
-                }
-            }
-            BodyStep::SegmentedRoot => e.segmented_root_add(unsafe { &*operation.cast::<Scan>() }),
             BodyStep::CustomSegmented | BodyStep::CustomScan | BodyStep::CustomScanAdd | BodyStep::CustomReduce => {
-                let dispatch = reduce::NumericDispatch { lane: local, shared, pointer, active, count, before: e.current_label() };
+                let dispatch = NumericDispatch { lane: local, shared, pointer, active, count, before: e.current_label() };
                 e.custom_collective(step, operation, self.kernel.unwrap(), self.pass, self.single_group, dispatch)?;
             }
-            BodyStep::Reduce => e.reduce(
-                unsafe { &*operation.cast::<ReductionSpec>() }, flag, local, shared, pointer, active, count,
-            ),
             BodyStep::TileInput => e.tile_input(count, active, self.inputs),
             BodyStep::TilePhases => {
                 let phases = e.stage.tile_phases();
@@ -1220,10 +1206,6 @@ fn emit_shader(
         e.regs = (0..registers.len()).map(|_| e.id()).collect();
         e.declare_function_storage(ray_pointer, code, locals);
     }
-    let (segment_head, ordinary_scan) = match &stage.operation {
-        Operation::ScanExclusive(scan) => (scan.head_word, Some(scan::ScanParameters::borrow(scan))),
-        _ => (None, None),
-    };
     let selection_source = stage.selection.map_or(0, |source| source.binding);
     let selection_word = stage.selection.map_or(0, |source| source.word);
     let prefix = match pass {
@@ -1248,26 +1230,32 @@ fn emit_shader(
         continuation_id: super::DISPATCH_CONTINUATION_SPEC_ID,
         continuation_bytes: (PREFIX_LEVELS * super::DISPATCH_RECORD_BYTES) as u32,
     };
+    let segment_count = match &stage.operation {
+        Operation::SegmentedReduce(reduction) => Some(&reduction.count),
+        _ => None,
+    };
     let input = ShaderBodyInput {
         operation, pass,
         selection: u32::from(stage.selection.is_some()), scan_local,
-        segmented_scan: u32::from(segment_head.is_some()),
         invariants: u32::from(custom_kernel.is_some()),
         tile_scope: u32::from(tile_width.is_some()),
-        ordinary_scan: ordinary_scan.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-        source_operation: Node::operation(&stage.operation), buffers: Span::slice(&program.buffers), ir: dataflow::HOST,
+        source_operation: Node::operation(&stage.operation), buffers: Span::slice(&program.buffers),
+        scan_source: e.execution_buffers.scan_source(),
+        segment_counter: segment_count.map_or(0, |count| count.binding),
+        segment_count_word: segment_count.map_or(0, |count| count.word),
+        single_group: u32::from(single_group), ir: dataflow::HOST,
         selection_source, selection_target: e.execution_buffers.selection(), selection_word,
         streams: e.streams, domain, local_input, run: execute, end, shared, shared_pointer,
         rank_inputs: subgroup_inputs, ballot_type, sort_parameter: request.parameter,
     };
     let mut emission = ShaderBodyEmission {
         emitter: &mut e, inputs, operation: operation_data,
-        kernel: custom_kernel, segment_head: segment_head.unwrap_or_default(),
+        kernel: custom_kernel,
         pass, single_group,
         error: None,
     };
     let sink = ShaderBodySink {
-        context: std::ptr::from_mut(&mut emission).cast(), emit: shader_body_step, scan: shader_body_scan,
+        context: std::ptr::from_mut(&mut emission).cast(), emit: shader_body_step, component: layout_component,
     };
     let result = unsafe { emit_shader_body(input, sink) };
     if let Some(error) = emission.error { return Err(error); }
