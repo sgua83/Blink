@@ -1,5 +1,6 @@
 module bootstrap.cli;
 import bootstrap.spirv_export;
+import bootstrap.export_output;
 
 enum LinkCommand:u32 {
     Link=0;
@@ -141,8 +142,22 @@ ExportSpan export_key_name(ExportSpan stem, u64 key) on cpu {
     return name;
 }
 
+bool write_export_bytes(ExportHost host,ExportSpan name,ExportSpan bytes) on cpu
+    requires nonzero(host.io_error) {
+    OutputIo result = write_export_output(host.directory,name.data,name.length,bytes.data,bytes.length);
+    if (result.kind == 0) { return true; }
+    host.io_error(host.context,result.kind,result.status);
+    return false;
+}
+
+bool write_export_file(ExportHost host,ExportSpan name,ExportContent kind,ExportSpan data) on cpu
+    requires nonzero(host.render) requires nonzero(host.io_error) {
+    ExportPayload payload = host.render(host.context,kind,data);
+    return payload.ready != 0 && write_export_bytes(host,name,payload.bytes);
+}
+
 bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
-    requires nonzero(host.spirv_error) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
     Encoding encoded = encode_spirv(words.data,words.length);
     bool written = false;
     if (encoded.status == EncodeStatus::Ready) {
@@ -150,10 +165,10 @@ bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
         export_ascii(name, ".spv");
         // The native Windows word span already has the on-disk byte order.
         ExportSpan binary = ExportSpan(words.data,words.length * 4u64);
-        if (host.write(host.context,name,ExportContent::Bytes,binary)) {
+        if (write_export_bytes(host,name,binary)) {
             export_ascii(name, ".json");
             ExportSpan json = ExportSpan(encoded.bytes.data,encoded.bytes.length);
-            written = host.write(host.context,name,ExportContent::Bytes,json);
+            written = write_export_bytes(host,name,json);
         }
     } else if (encoded.status == EncodeStatus::FormatError) {
         host.spirv_error(host.context,encoded.word_offset,ExportSpan(encoded.bytes.data,encoded.bytes.length));
@@ -166,19 +181,19 @@ bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
 }
 
 bool export_named_shader<const N:u32 in {4,5,7,8,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words) on cpu
-    requires nonzero(host.spirv_error) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
     return export_shader(host, name, words);
 }
 
 bool export_optional_shader<const N:u32 in {4,5,9,10,13,14}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix, ExportSpan words) on cpu
-    requires nonzero(host.spirv_error) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
     return address_bits(words.data) == 0u64 || export_named_shader(host, stem, suffix, words);
 }
 
 bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
-    requires nonzero(host.gpu_sort_shader) requires nonzero(host.spirv_error) requires nonzero(host.write) {
+    requires nonzero(host.gpu_sort_shader) requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
     if (sort.length == 0u64) { return true; }
     if (!export_named_shader(host, name, ".scan", host.gpu_sort_shader(sort, 16u64))) { return false; }
     if (!export_named_shader(host, name, ".tail", host.gpu_sort_shader(sort, 17u64))) { return false; }
@@ -201,7 +216,7 @@ bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
 
 extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.gpu_stage) requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
-    requires nonzero(host.spirv_error) requires nonzero(host.write) {
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
     u64 index = 0u64;
     while (index < count) {
         ExportGpuStage stage = host.gpu_stage(host.context, image, index);
@@ -229,28 +244,28 @@ extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image
 }
 
 bool export_native(ExportHost host, ExportSpan stem, address code, bool relocations) on cpu
-    requires nonzero(host.write) {
+    requires nonzero(host.render) requires nonzero(host.io_error) {
     ExportSpan data = ExportSpan(code, 0u64);
     ExportSpan name = stem;
     export_ascii(name, ".x64");
-    if (!host.write(host.context, name, ExportContent::Native, data)) { return false; }
+    if (!write_export_file(host, name, ExportContent::Native, data)) { return false; }
     export_ascii(name, ".json");
-    if (!host.write(host.context, name, ExportContent::NativeJson, data)) { return false; }
+    if (!write_export_file(host, name, ExportContent::NativeJson, data)) { return false; }
     if (!relocations) { return true; }
     name.length = stem.length;
     export_ascii(name, ".reloc");
-    return host.write(host.context, name, ExportContent::Relocations, data);
+    return write_export_file(host, name, ExportContent::Relocations, data);
 }
 
 bool export_named_native<const N:u32 in {4,5,7,8,10}>(ExportHost host, ExportSpan stem, read array<u8,N> suffix,
-    address code, bool relocations) on cpu requires nonzero(host.write) {
+    address code, bool relocations) on cpu requires nonzero(host.render) requires nonzero(host.io_error) {
     ExportSpan name = stem;
     export_ascii(name, suffix);
     return export_native(host, name, code, relocations);
 }
 
 bool export_cpu_sort(ExportHost host, ExportSpan name, ExportCpuStage stage) on cpu
-    requires nonzero(host.cpu_initializer) requires nonzero(host.write) {
+    requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) {
     if (!export_native(host, name, host.cpu_initializer(stage.initialize, 0u64), true)) { return false; }
     u64 remaining = stage.initialize.length - 1u64;
     u64 key = 0u64;
@@ -265,7 +280,7 @@ bool export_cpu_sort(ExportHost host, ExportSpan name, ExportCpuStage stage) on 
 }
 
 bool export_cpu_element(ExportHost host, ExportSpan name, ExportCpuStage stage) on cpu
-    requires nonzero(host.write) {
+    requires nonzero(host.render) requires nonzero(host.io_error) {
     if (!export_native(host, name, stage.main, true)) { return false; }
     if (stage.continuation == ExportContinuation::ReductionTail) {
         return export_named_native(host, name, ".tail", stage.first, true);
@@ -288,7 +303,7 @@ bool export_cpu_element(ExportHost host, ExportSpan name, ExportCpuStage stage) 
 }
 
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.write) {
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) {
     u64 index = 0u64;
     while (index < count) {
         ExportCpuStage stage = host.cpu_stage(image, index);
@@ -304,7 +319,7 @@ extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image
 }
 
 extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, address output, ExportHost host) on cpu
-    requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.write) {
+    requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.render) requires nonzero(host.io_error) {
     ExportSpan stem = ExportSpan(output, 0u64);
     export_stem(stem, name, ordinal);
     if (target != ExportTarget::Cpu && !host.gpu(host.context, stem)) { return; }
@@ -312,9 +327,9 @@ extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal
     ExportSpan file = stem;
     ExportSpan empty = ExportSpan(unsafe_address(0u64), 0u64);
     export_ascii(file, ".layout");
-    if (host.write(host.context, file, ExportContent::Layout, empty)) {
+    if (write_export_file(host, file, ExportContent::Layout, empty)) {
         export_ascii(file, ".json");
-        host.write(host.context, file, ExportContent::LayoutJson, empty);
+        write_export_file(host, file, ExportContent::LayoutJson, empty);
     }
 }
 
@@ -821,7 +836,7 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
 
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
     requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.prepare_output) requires nonzero(host.export_program) requires nonzero(host.report_library) {
+    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program) requires nonzero(host.report_library) {
     bool build = command == CompileCommand::Build;
     ProgramRequest request = entry < arguments ? ProgramRequest::Entry : (build ? ProgramRequest::All : ProgramRequest::Check);
     ProgramResults programs = host.compile(host.context, request, entry);
@@ -833,10 +848,16 @@ extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 e
         index += 1u64;
     }
     if (build) {
-        if (host.prepare_output(host.context, output) == 0) { return; }
+        OutputDirectory directory = host.output_directory(host.context,output);
+        if (directory.data == address()) { return; }
+        u32 status = prepare_export_directory(directory);
+        if (status != 0) {
+            host.output_error(host.context,1,status);
+            return;
+        }
         index = 0u64;
         while (index < programs.count) {
-            if (host.export_program(host.context, output, index) == 0) { return; }
+            if (host.export_program(host.context,directory,index) == 0) { return; }
             index += 1u64;
         }
     } else if (programs.count == 0u64) {

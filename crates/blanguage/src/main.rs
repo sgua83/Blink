@@ -9,7 +9,7 @@ mod text;
 mod layout_facts;
 mod x64_facts;
 
-use std::{ffi::{OsStr, OsString, c_void}, io::Write, num::NonZeroUsize, path::Path, process::ExitCode};
+use std::{ffi::{OsStr, OsString, c_void}, io::Write, num::NonZeroUsize, os::windows::ffi::OsStrExt, path::Path, process::ExitCode};
 
 #[repr(C)]
 struct Argument {
@@ -358,13 +358,14 @@ fn run_program(compiler: &blanguage::Compiler, args: &[OsString], line: &Compile
     line.error.result(args, line.error_index)?;
     let path = Path::new(&args[line.source_index]);
     let root = args.get(line.root_index).map(Path::new).unwrap_or_else(|| path.parent().unwrap());
-    let mut program = ProgramCommand { compiler, args, path, root, compilation: None, error: None };
+    let mut program = ProgramCommand { compiler, args, path, root, compilation: None, output_units: Vec::new(), error: None };
     let host = ProgramCommandHost {
         context: std::ptr::from_mut(&mut program).cast(),
         compile: compile_programs,
         report_generics: report_open_generics,
         describe: describe_program,
-        prepare_output: prepare_output_directory,
+        output_directory,
+        output_error: program_output_error,
         export_program: export_requested_program,
         report_library: report_checked_library,
     };
@@ -393,8 +394,9 @@ struct ProgramCommandHost {
     compile: unsafe extern "C" fn(*mut c_void, ProgramRequest, usize) -> ProgramResults,
     report_generics: unsafe extern "C" fn(*mut c_void) -> u32,
     describe: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    prepare_output: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    export_program: unsafe extern "C" fn(*mut c_void, usize, usize) -> u32,
+    output_directory: unsafe extern "C" fn(*mut c_void, usize) -> export::OutputDirectory,
+    output_error: unsafe extern "C" fn(*mut c_void, u32, u32),
+    export_program: unsafe extern "C" fn(*mut c_void, export::OutputDirectory, usize) -> u32,
     report_library: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -409,6 +411,7 @@ struct ProgramCommand<'a> {
     path: &'a Path,
     root: &'a Path,
     compilation: Option<blanguage::Compilation>,
+    output_units: Vec<u16>,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -477,16 +480,24 @@ unsafe extern "C" fn describe_program(context: *mut c_void, index: usize) -> u32
     command.report(format_args!("{description}"))
 }
 
-unsafe extern "C" fn prepare_output_directory(context: *mut c_void, output: usize) -> u32 {
+unsafe extern "C" fn output_directory(context: *mut c_void, output: usize) -> export::OutputDirectory {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
-    let result = command.args.get(output).ok_or_else(|| "缺少输出目录".into())
-        .and_then(|path| std::fs::create_dir_all(path).map_err(Into::into));
-    command.record(result)
+    let Some(path) = command.args.get(output) else {
+        command.error = Some("缺少输出目录".into());
+        return export::OutputDirectory::MISSING;
+    };
+    command.output_units = path.encode_wide().chain([0]).collect();
+    export::OutputDirectory::new(&command.output_units)
 }
 
-unsafe extern "C" fn export_requested_program(context: *mut c_void, output: usize, index: usize) -> u32 {
+unsafe extern "C" fn program_output_error(context: *mut c_void, kind: u32, status: u32) {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
-    let result = export::program(command.compiler, command.program(index), Path::new(&command.args[output]), index);
+    command.error = Some(export::output_error(kind, status).into());
+}
+
+unsafe extern "C" fn export_requested_program(context: *mut c_void, directory: export::OutputDirectory, index: usize) -> u32 {
+    let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
+    let result = export::program(command.compiler, command.program(index), directory, index);
     command.record(result)
 }
 

@@ -6,7 +6,7 @@ use blanguage::{
     native::{self, ContinuationCode, NativeCode, StageCode},
     spirv::{self, ShaderCode, TerminalScan},
 };
-use std::{borrow::Cow, ffi::c_void, path::Path, ptr, slice};
+use std::{ffi::c_void, io, ptr, slice};
 
 type Error = Box<dyn std::error::Error>;
 type GpuImage<'a> = spirv::ProgramImage<&'a Program>;
@@ -86,12 +86,10 @@ struct CpuStage {
     gather: *const NativeCode,
 }
 
-// B chooses the file type, name, order and pairing. Each case supplies just
-// the requested bytes for the original synchronous file write.
+// B selects the next payload and borrows its bytes during its synchronous write.
 #[repr(u32)]
 #[expect(dead_code, reason = "the B command module supplies the ABI discriminants")]
 enum FileContent {
-    Bytes,
     Native,
     NativeJson,
     Relocations,
@@ -100,8 +98,30 @@ enum FileContent {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OutputDirectory {
+    data: *const u16,
+    length: usize,
+}
+
+impl OutputDirectory {
+    pub(crate) const MISSING: Self = Self { data: ptr::null(), length: 0 };
+
+    pub(crate) fn new(units: &[u16]) -> Self {
+        Self { data: units.as_ptr(), length: units.len() - 1 }
+    }
+}
+
+#[repr(C)]
+struct ExportPayload {
+    bytes: Span,
+    ready: u32,
+}
+
+#[repr(C)]
 struct ExportHost {
     context: *mut c_void,
+    directory: OutputDirectory,
     gpu: unsafe extern "C" fn(*mut c_void, Span) -> bool,
     cpu: unsafe extern "C" fn(*mut c_void, Span) -> bool,
     gpu_stage: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> GpuStage,
@@ -110,7 +130,8 @@ struct ExportHost {
     cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
     cpu_initializer: unsafe extern "C" fn(Span, usize) -> *const NativeCode,
     spirv_error: unsafe extern "C" fn(*mut c_void, u64, Span),
-    write: unsafe extern "C" fn(*mut c_void, Span, FileContent, Span) -> bool,
+    render: unsafe extern "C" fn(*mut c_void, FileContent, Span) -> ExportPayload,
+    io_error: unsafe extern "C" fn(*mut c_void, u32, u32),
 }
 
 unsafe extern "C" {
@@ -131,15 +152,16 @@ unsafe extern "C" {
 struct Export<'a> {
     compiler: &'a Compiler,
     program: &'a Program,
-    out: &'a Path,
+    directory: OutputDirectory,
     layout: String,
+    material: Vec<u8>,
     error: Option<Error>,
 }
 
 pub fn program(
     compiler: &Compiler,
     program: &Program,
-    out: &Path,
+    directory: OutputDirectory,
     ordinal: usize,
 ) -> Result<(), Error> {
     let name = program.name().as_bytes();
@@ -149,8 +171,9 @@ pub fn program(
     let mut export = Export {
         compiler,
         program,
-        out,
+        directory,
         layout: program.describe(),
+        material: Vec::new(),
         error: None,
     };
     // B only borrows these objects synchronously. The image outlives every
@@ -161,15 +184,16 @@ pub fn program(
             Span::new(name),
             ordinal,
             output.as_mut_ptr(),
-            host(ptr::from_mut(&mut export).cast()),
+            host(ptr::from_mut(&mut export).cast(), directory),
         );
     }
     export.error.map_or(Ok(()), Err)
 }
 
-fn host(context: *mut c_void) -> ExportHost {
+fn host(context: *mut c_void, directory: OutputDirectory) -> ExportHost {
     ExportHost {
         context,
+        directory,
         gpu,
         cpu,
         gpu_stage,
@@ -178,7 +202,8 @@ fn host(context: *mut c_void) -> ExportHost {
         cpu_stage,
         cpu_initializer,
         spirv_error,
-        write,
+        render,
+        io_error,
     }
 }
 
@@ -187,7 +212,7 @@ unsafe extern "C" fn gpu(context: *mut c_void, stem: Span) -> bool {
     match export.compiler.spirv(export.program) {
         Ok(image) => unsafe {
             export_gpu_image(
-                host(context),
+                host(context, export.directory),
                 stem,
                 ptr::from_ref(&image).cast(),
                 image.stages().len(),
@@ -205,7 +230,7 @@ unsafe extern "C" fn cpu(context: *mut c_void, stem: Span) -> bool {
     match export.compiler.native(export.program) {
         Ok(image) => unsafe {
             export_cpu_image(
-                host(context),
+                host(context, export.directory),
                 stem,
                 ptr::from_ref(&image).cast(),
                 image.stages().len(),
@@ -338,42 +363,46 @@ unsafe extern "C" fn spirv_error(context: *mut c_void, word_offset: u64, reason:
     }.into());
 }
 
-unsafe extern "C" fn write(
-    context: *mut c_void,
-    name: Span,
-    content: FileContent,
-    data: Span,
-) -> bool {
-    let export = unsafe { &mut *context.cast::<Export>() };
-    // The name consists of the UTF-8 program name and B's ASCII components.
-    let name = unsafe { std::str::from_utf8_unchecked(name.as_slice()) };
-    let code = data.data.cast::<NativeCode>();
-    let result: Result<(), Error> = (|| {
-        let bytes: Cow<'_, [u8]> = match content {
-            FileContent::Bytes => Cow::Borrowed(unsafe { data.as_slice() }),
-            FileContent::Native => Cow::Borrowed(&unsafe { &*code }.bytes),
-            FileContent::NativeJson => Cow::Owned(unsafe { &*code }.code_json(0)?.into_bytes()),
-            FileContent::Relocations => {
-                let text = unsafe { &*code }
-                    .relocations
-                    .iter()
-                    .map(|r| format!("{} {:?}\n", r.offset, r.target))
-                    .collect::<String>();
-                Cow::Owned(text.into_bytes())
-            }
-            FileContent::Layout => Cow::Borrowed(export.layout.as_bytes()),
-            FileContent::LayoutJson => {
-                Cow::Owned(interface_layout_json(export.program).into_bytes())
-            }
-        };
-        std::fs::write(export.out.join(name), bytes)?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => true,
-        Err(error) => {
-            export.error = Some(error);
-            false
-        }
+pub(crate) fn output_error(kind: u32, status: u32) -> io::Error {
+    if kind == 3 {
+        io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")
+    } else {
+        io::Error::from_raw_os_error(status as i32)
     }
+}
+
+unsafe extern "C" fn io_error(context: *mut c_void, kind: u32, status: u32) {
+    let export = unsafe { &mut *context.cast::<Export>() };
+    export.error = Some(output_error(kind, status).into());
+}
+
+impl Export<'_> {
+    fn generated(&mut self, text: String) -> Span {
+        self.material = text.into_bytes();
+        Span::new(&self.material)
+    }
+}
+
+unsafe extern "C" fn render(context: *mut c_void, content: FileContent, data: Span) -> ExportPayload {
+    let export = unsafe { &mut *context.cast::<Export>() };
+    let code = data.data.cast::<NativeCode>();
+    let bytes = match content {
+        FileContent::Native => Span::new(&unsafe { &*code }.bytes),
+        FileContent::NativeJson => match unsafe { &*code }.code_json(0) {
+            Ok(text) => export.generated(text),
+            Err(error) => {
+                export.error = Some(error.into());
+                return ExportPayload { bytes: Span::absent(), ready: 0 };
+            }
+        },
+        FileContent::Relocations => {
+            let text = unsafe { &*code }.relocations.iter()
+                .map(|r| format!("{} {:?}\n", r.offset, r.target))
+                .collect::<String>();
+            export.generated(text)
+        }
+        FileContent::Layout => Span::new(export.layout.as_bytes()),
+        FileContent::LayoutJson => export.generated(interface_layout_json(export.program)),
+    };
+    ExportPayload { bytes, ready: 1 }
 }

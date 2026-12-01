@@ -1,5 +1,6 @@
 module bootstrap.cli;
 import codec.number_text;
+import bootstrap.export_output;
 
 // Argument bytes and the input index array are borrowed for the duration of the call.
 struct CliArgument {
@@ -91,7 +92,7 @@ struct CompileCommandLine {
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
 enum ExportContent:u32 {
-    Bytes=0; Native=1; NativeJson=2; Relocations=3; Layout=4; LayoutJson=5;
+    Native=0; NativeJson=1; Relocations=2; Layout=3; LayoutJson=4;
 };
 
 struct ExportGpuStage {
@@ -125,8 +126,11 @@ struct ExportCpuStage {
     address gather;
 };
 
+struct ExportPayload { ExportSpan bytes; u32 ready; };
+
 struct ExportHost {
     address context;
+    OutputDirectory directory;
     cfn<bool,address,ExportSpan> gpu;
     cfn<bool,address,ExportSpan> cpu;
     cfn<ExportGpuStage,address,address,u64> gpu_stage;
@@ -135,18 +139,19 @@ struct ExportHost {
     cfn<ExportCpuStage,address,u64> cpu_stage;
     cfn<address,ExportSpan,u64> cpu_initializer;
     cfn<void,address,u64,ExportSpan> spirv_error;
-    cfn<bool,address,ExportSpan,ExportContent,ExportSpan> write;
+    cfn<ExportPayload,address,ExportContent,ExportSpan> render;
+    cfn<void,address,u32,u32> io_error;
 };
 
 extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, address output, ExportHost host) on cpu
-    requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.write);
+    requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.render) requires nonzero(host.io_error);
 
 extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.gpu_stage) requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
-    requires nonzero(host.spirv_error) requires nonzero(host.write);
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error);
 
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.write);
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error);
 
 struct CompileDispatchHost {
     address context;
@@ -181,13 +186,14 @@ struct ProgramCommandHost {
     cfn<ProgramResults,address,ProgramRequest,u64> compile;
     cfn<u32,address> report_generics;
     cfn<u32,address,u64> describe;
-    cfn<u32,address,u64> prepare_output;
-    cfn<u32,address,u64,u64> export_program;
+    cfn<OutputDirectory,address,u64> output_directory;
+    cfn<void,address,u32,u32> output_error;
+    cfn<u32,address,OutputDirectory,u64> export_program;
     cfn<void,address> report_library;
 };
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
     requires nonzero(host.compile) requires nonzero(host.report_generics) requires nonzero(host.describe)
-    requires nonzero(host.prepare_output) requires nonzero(host.export_program) requires nonzero(host.report_library);
+    requires nonzero(host.output_directory) requires nonzero(host.output_error) requires nonzero(host.export_program) requires nonzero(host.report_library);
 
 struct ObjectCommandHost {
     cfn<u32,address,u64> import_interface;
