@@ -67,13 +67,12 @@ fn development_runtime(
         "--lib".into(), "--no-default-features".into(), "--config".into(), "profile.release.lto=false".into(),
         "--color".into(), "never".into(), "--message-format=json-render-diagnostics".into(),
     ].into();
-    if let Some(directory) = option_env!("BLINK_BUILT_SHARED_OBJECTS") {
-        let directory = directory.replace('\\', "\\\\");
+    if let Some(archive) = option_env!("BLINK_BUILT_VALUE_ARCHIVE") {
         arguments.extend([
             "--config".into(),
-            format!(r#"env.BLINK_DEVELOPMENT_SHARED_OBJECTS.value="{directory}""#).into(),
+            format!("env.BLINK_DEVELOPMENT_VALUE_ARCHIVE.value={}", serde_json::to_string(archive)?).into(),
             "--config".into(),
-            "env.BLINK_DEVELOPMENT_SHARED_OBJECTS.force=true".into(),
+            "env.BLINK_DEVELOPMENT_VALUE_ARCHIVE.force=true".into(),
         ]);
     }
     arguments.extend(["--", "--print", "native-static-libs"].map(OsString::from));

@@ -39,7 +39,7 @@ fn archive(name: &'static str, members: Range<usize>, output: &Path) -> Job {
     }
 }
 
-fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
+fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     // Cargo already owns one job for this build script and exposes the remaining budget.
     let cargo = unsafe { jobserver::Client::from_env() }
@@ -61,7 +61,6 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
     for name in ["VERSION", "bin/bc.exe", "bin/blink.exe"] {
         println!("cargo:rerun-if-changed={}", seed.join(name).display());
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("缺少OUT_DIR")?);
     let value_archive = out.join("blink_value_format.lib");
     let compiler_archive = out.join("blink_compiler_bootstrap.lib");
     let object = |name: &str| out.join(format!("blink_compiler_{name}.obj"));
@@ -125,9 +124,8 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
     collective.inputs.push(jobs.iter().position(|job| job.name == "builtin_type").unwrap());
     jobs.push(collective);
     let compiler_start = jobs.len();
-    let compiler = env::var_os("CARGO_FEATURE_COMPILER").is_some();
     if compiler {
-        println!("cargo:rustc-env=BLINK_BUILT_SHARED_OBJECTS={}", out.display());
+        println!("cargo:rustc-env=BLINK_BUILT_VALUE_ARCHIVE={}", value_archive.display());
         println!("cargo:rerun-if-changed=src/bootstrap");
         println!("cargo:rerun-if-changed=../../library/blink");
         for (name, source) in [
@@ -241,25 +239,6 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    if !compiler && let Some(directory) = env::var_os("BLINK_DEVELOPMENT_SHARED_OBJECTS") {
-        let directory = Path::new(&directory);
-        for job in &jobs[..compiler_start] {
-            let output = &job.output;
-            if output.try_exists()? {
-                continue;
-            }
-            let source = directory.join(output.file_name().unwrap());
-            let mut source = match fs::File::open(source) {
-                Ok(source) => source,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            // Publish a complete object for bc to validate against its actual inputs.
-            let staged = output.with_extension("seed.obj");
-            io::copy(&mut source, &mut fs::File::create(&staged)?)?;
-            fs::rename(staged, output)?;
-        }
-    }
     let compiler_end = jobs.len();
     jobs.push(archive(
         "blink_value_format.lib",
@@ -274,8 +253,6 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     bootstrap_jobs::run(&seed, &jobs, cargo, cpu_budget.get())?;
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=blink_value_format");
     if compiler {
         println!("cargo:rustc-link-lib=static=blink_compiler_bootstrap");
         let mut identity = compiler_identity::Identity::new()?;
@@ -392,5 +369,18 @@ const MODULES: &[&str] = &[
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/build/bootstrap_jobs.rs");
-    native_modules()
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("缺少OUT_DIR")?);
+    let compiler = env::var_os("CARGO_FEATURE_COMPILER").is_some();
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=blink_value_format");
+    if !compiler {
+        println!("cargo:rerun-if-env-changed=BLINK_DEVELOPMENT_VALUE_ARCHIVE");
+        if let Some(archive) = env::var_os("BLINK_DEVELOPMENT_VALUE_ARCHIVE") {
+            let archive = Path::new(&archive);
+            println!("cargo:rerun-if-changed={}", archive.display());
+            fs::copy(archive, out.join("blink_value_format.lib"))?;
+            return Ok(());
+        }
+    }
+    native_modules(&out, compiler)
 }
