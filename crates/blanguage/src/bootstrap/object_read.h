@@ -36,10 +36,13 @@ extern "C" ObjectScanStatus object_metadata_sections(ReadBytes input, ReadBytes 
 extern "C" ObjectScanStatus object_definitions(ReadBytes input, ReadSymbols table, address context,
     cfn<u32,address,ReadBytes> consume) on cpu requires nonzero(consume);
 struct ReuseName { ReadBytes name; u64 defined; };
-// Binding names already borrow validated metadata. Keep the unique imported
-// names in the same array's prefix, in byte order.
-extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols table, address rows,
-    inout u64 count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate);
+struct ReuseNames { address rows; u64 count; };
+struct ReuseRead { ReuseNames names; ReadSymbols table; u32 metadata_error; u32 object_error; };
+// The result owns the rows, including on error. Names borrow the original COFF
+// bytes until the caller finishes the reuse decision and releases the rows.
+extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, MetaCursor bindings,
+    u64 binding_count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate);
+extern "C" void release_reuse_names(address rows) on cpu;
 enum HostBuildError:u32 { None=0; Truncated=1; Placement=2; };
 struct HostBuildSection {
     u64 index;u64 sections;u64 start;u64 end;u64 symbols;u64 length;HostBuildError error;

@@ -114,6 +114,7 @@ ObjectScanStatus object_sections(ReadBytes input,ReadBytes headers,address rows,
 
 extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address bytes) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
 
 extern "C" void discard_archive_names(address context,MetaNameGroup group,ReadBytes name,u64 tag) on cpu {}
 
@@ -216,7 +217,7 @@ extern "C" bool reuse_name_before(address left, address right, address unused) o
         unsafe_position<ReuseName>(right).name) < 0;
 }
 
-extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols table, address rows,
+ObjectScanStatus retain_reuse_import_names(ReadBytes input, ReadSymbols table, address rows,
     inout u64 count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate) {
     u64 index = 1u64;
     while (index < count) {
@@ -266,6 +267,43 @@ extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols tabl
     count = retained;
     return ObjectScanStatus(0, 1);
 }
+
+extern "C" ReuseRead reuse_import_names(ReadBytes input, ReadSymbols table, MetaCursor bindings,
+    u64 binding_count, address context, cfn<u32,address,ReadBytes> validate) on cpu requires nonzero(validate) {
+    // Each binding has two four-byte length fields, even when both ranges are empty.
+    u64 capacity = min(binding_count, (bindings.input.length - bindings.position) / 8u64);
+    address rows = address();
+    if (capacity != 0u64) {
+        rows = malloc(capacity * size_of<ReuseName>());
+        if (rows == address()) { abort(); }
+    }
+    ReuseRead output = ReuseRead(ReuseNames(rows,0u64),table,0,0);
+    MetaCursor cursor = bindings;
+    u64 index = 0u64;
+    while (index < binding_count) {
+        let item = binding(cursor);
+        if (item.error != 0) {
+            output.metadata_error = item.error;
+            return output;
+        }
+        if (validate(context,item.name) == 0) { return output; }
+        unsafe_position<ReuseName>(reuse_name_at(rows,index)) = ReuseName(item.name,0u64);
+        index += 1u64;
+    }
+
+    if (output.table.strings.bytes == address()) { output.table = symbols(input); }
+    if (output.table.error != 0) {
+        output.object_error = output.table.error;
+        return output;
+    }
+    u64 retained = binding_count;
+    let status = retain_reuse_import_names(input,output.table,rows,retained,context,validate);
+    output.object_error = status.error;
+    if (status.complete != 0) { output.names.count = retained; }
+    return output;
+}
+
+extern "C" void release_reuse_names(address rows) on cpu { free(rows); }
 
 ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows,
     address definitions, u64 definition_count, address context,
