@@ -103,9 +103,75 @@ struct Resources {
     workers: usize,
     local: LocalPermits,
     #[cfg(feature = "compiler")]
-    bootstrap_jobserver: Option<jobserver::Client>,
+    bootstrap_jobserver: Option<JobserverHandle>,
     #[cfg(all(feature = "installed", feature = "compiler"))]
     sdk_input: Mutex<Option<crate::object::InstalledSdk>>,
+}
+
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct JobserverEvent { event: *mut c_void, status: u32 }
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct JobserverWait { acquired: u32, status: u32 }
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.build_schedule::open_inherited_jobserver"]
+    fn open_inherited_jobserver() -> *mut c_void;
+    #[link_name = "bootstrap.build_schedule::close_jobserver_handle"]
+    fn close_jobserver_handle(object: *mut c_void);
+    #[link_name = "bootstrap.build_schedule::create_jobserver_event"]
+    fn create_jobserver_event() -> JobserverEvent;
+    #[link_name = "bootstrap.build_schedule::finish_jobserver_batch"]
+    fn finish_jobserver_batch(event: *mut c_void);
+    #[link_name = "bootstrap.build_schedule::wait_jobserver_batch"]
+    fn wait_jobserver_batch(event: *mut c_void, semaphore: *mut c_void) -> JobserverWait;
+    #[link_name = "bootstrap.build_schedule::acquire_jobserver_permit"]
+    fn acquire_jobserver_permit(semaphore: *mut c_void) -> u32;
+    #[link_name = "bootstrap.build_schedule::release_jobserver_permit"]
+    fn release_jobserver_permit(semaphore: *mut c_void);
+}
+
+#[cfg(feature = "compiler")]
+struct JobserverHandle(NonNull<c_void>);
+
+// A Windows wait handle can be shared with threads until its owning scope closes it.
+#[cfg(feature = "compiler")]
+unsafe impl Send for JobserverHandle {}
+#[cfg(feature = "compiler")]
+unsafe impl Sync for JobserverHandle {}
+
+#[cfg(feature = "compiler")]
+impl Drop for JobserverHandle {
+    fn drop(&mut self) {
+        unsafe { close_jobserver_handle(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) struct SharedBatch<'a> {
+    compiler: &'a Compiler,
+    semaphore: &'a JobserverHandle,
+    done: JobserverHandle,
+}
+
+#[cfg(feature = "compiler")]
+impl SharedBatch<'_> {
+    pub(crate) fn finish(&self) {
+        unsafe { finish_jobserver_batch(self.done.0.as_ptr()) };
+    }
+
+    pub(crate) fn take(&self) -> io::Result<Option<Worker>> {
+        let semaphore = self.semaphore.0.as_ptr();
+        let waited = unsafe { wait_jobserver_batch(self.done.0.as_ptr(), semaphore) };
+        if waited.status != 0 {
+            return Err(io::Error::from_raw_os_error(waited.status as i32));
+        }
+        Ok((waited.acquired != 0).then(|| self.compiler.with_lease(CpuLease::Shared(semaphore))))
+    }
 }
 
 #[repr(C)]
@@ -194,8 +260,11 @@ impl Drop for LocalPermits {
 enum CpuLease {
     Local(usize),
     #[cfg(feature = "compiler")]
-    Shared { _permit: jobserver::Acquired },
+    Shared(*mut c_void),
 }
+
+// A shared lease borrows the semaphore owned by its enclosing Permit.compiler.
+unsafe impl Send for CpuLease {}
 struct Permit {
     compiler: Compiler,
     lease: Mutex<Option<CpuLease>>,
@@ -207,7 +276,7 @@ impl Permit {
                 unsafe { release_compiler_slot(self.compiler.resources.local.0, slot); }
             }
             #[cfg(feature = "compiler")]
-            CpuLease::Shared { .. } => drop(lease),
+            CpuLease::Shared(semaphore) => unsafe { release_jobserver_permit(semaphore) },
         }
     }
 }
@@ -253,20 +322,21 @@ impl Compiler {
     #[doc(hidden)]
     pub fn bootstrap_worker() -> io::Result<Self> {
         // The launcher retains the one permit for this process's initial work.
-        let jobserver = unsafe { jobserver::Client::from_env() }
+        let semaphore = NonNull::new(unsafe { open_inherited_jobserver() })
             .ok_or_else(|| io::Error::other("B引导编译缺少继承的Cargo工作许可"))?;
         let mut compiler = Self::with_workers(NonZeroUsize::MIN);
-        Arc::get_mut(&mut compiler.resources).unwrap().bootstrap_jobserver = Some(jobserver);
+        Arc::get_mut(&mut compiler.resources).unwrap().bootstrap_jobserver = Some(JobserverHandle(semaphore));
         Ok(compiler)
     }
+
     #[cfg(feature = "compiler")]
-    pub(crate) fn bootstrap_jobserver(&self) -> Option<&jobserver::Client> {
-        self.resources.bootstrap_jobserver.as_ref()
+    pub(crate) fn shared_batch(&self) -> io::Result<Option<SharedBatch<'_>>> {
+        let Some(semaphore) = &self.resources.bootstrap_jobserver else { return Ok(None) };
+        let event = unsafe { create_jobserver_event() };
+        let done = NonNull::new(event.event).ok_or_else(|| io::Error::from_raw_os_error(event.status as i32))?;
+        Ok(Some(SharedBatch { compiler: self, semaphore, done: JobserverHandle(done) }))
     }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn shared_worker(&self, permit: jobserver::Acquired) -> Worker {
-        self.with_lease(CpuLease::Shared { _permit: permit })
-    }
+
     /// 本次新生成参数布局的字节上限；不会查询或改变执行设备。
     pub fn with_max_parameter_bytes(mut self, bytes: u32) -> Self {
         self.max_parameter_bytes = bytes;
@@ -335,7 +405,7 @@ impl Worker {
         let slot = match lease.as_ref()? {
             CpuLease::Local(slot) => *slot,
             #[cfg(feature = "compiler")]
-            CpuLease::Shared { .. } => return None,
+            CpuLease::Shared(_) => return None,
         };
         self.compiler().resources.local.processor(slot)
     }
@@ -348,12 +418,16 @@ impl Worker {
     #[cfg(feature = "compiler")]
     pub(crate) fn wait_for_work<T>(&self, wait: impl FnOnce() -> T) -> io::Result<T> {
         let lease = self.permit.lease.lock().unwrap().take().unwrap();
-        let shared = matches!(lease, CpuLease::Shared { .. });
+        let shared = match &lease {
+            CpuLease::Shared(semaphore) => Some(*semaphore),
+            CpuLease::Local(_) => None,
+        };
         self.permit.release(lease);
         let result = wait();
-        let lease = if shared {
-            let permit = self.compiler().bootstrap_jobserver().unwrap().acquire()?;
-            CpuLease::Shared { _permit: permit }
+        let lease = if let Some(semaphore) = shared {
+            let status = unsafe { acquire_jobserver_permit(semaphore) };
+            if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+            CpuLease::Shared(semaphore)
         } else {
             CpuLease::Local(self.compiler().resources.local.take()?)
         };

@@ -1,6 +1,7 @@
 module bootstrap.build_schedule;
 import blink.windows.system;
 import blink.windows.error;
+import blink.windows.environment;
 
 extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
 
@@ -226,4 +227,104 @@ extern "C" void release_batch_outputs(BatchValues values,u64 count,cfn<void,addr
         }
         ordinal+=1u64;
     }
+}
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+extern "C" handle OpenSemaphoreW(u32 access,i32 inherit,address name) on cpu from "KERNEL32.dll";
+extern "C" i32 ReleaseSemaphore(handle semaphore,i32 amount,address previous) on cpu from "KERNEL32.dll";
+extern "C" handle CreateEventW(address attributes,i32 manual_reset,i32 initial,address name) on cpu from "KERNEL32.dll";
+extern "C" i32 SetEvent(handle event) on cpu from "KERNEL32.dll";
+extern "C" u32 WaitForMultipleObjects(u32 count,address objects,i32 wait_all,u32 milliseconds) on cpu from "KERNEL32.dll";
+
+const u32 ENVVAR_NOT_FOUND=203;
+const u32 JOBSERVER_ACCESS=0x00100002;
+
+u16 jobserver_unit(address value,u64 index) on cpu {
+    return unsafe_position<u16>(offset(value,index*2u64));
+}
+
+u64 last_jobserver_argument(address value,u64 length,address argument,u64 width) on cpu {
+    if (length<width) { return NO_UNIT; }
+    u64 cursor=length-width;
+    while (true) {
+        u64 matched=0u64;
+        while (matched<width && jobserver_unit(value,cursor+matched)==jobserver_unit(argument,matched)) {
+            matched+=1u64;
+        }
+        if (matched==width) { return cursor+width; }
+        if (cursor==0u64) { return NO_UNIT; }
+        cursor-=1u64;
+    }
+}
+
+extern "C" handle open_inherited_jobserver() on cpu {
+    let cargo=array<u16,16>(u16(67),u16(65),u16(82),u16(71),u16(79),u16(95),u16(77),u16(65),u16(75),u16(69),u16(70),u16(76),u16(65),u16(71),u16(83),u16(0));
+    let make=array<u16,10>(u16(77),u16(65),u16(75),u16(69),u16(70),u16(76),u16(65),u16(71),u16(83),u16(0));
+    let legacy=array<u16,7>(u16(77),u16(70),u16(76),u16(65),u16(71),u16(83),u16(0));
+    address name=address_of(cargo[0]);
+    u32 capacity=GetEnvironmentVariableW(name,address(),0);
+    if (capacity==0 && GetLastError()==ENVVAR_NOT_FOUND) {
+        name=address_of(make[0]);
+        capacity=GetEnvironmentVariableW(name,address(),0);
+    }
+    if (capacity==0 && GetLastError()==ENVVAR_NOT_FOUND) {
+        name=address_of(legacy[0]);
+        capacity=GetEnvironmentVariableW(name,address(),0);
+    }
+    if (capacity==0) { return unsafe_handle(0u64); }
+
+    let heap=GetProcessHeap();
+    let flags=HeapAlloc(heap,0,u64(capacity)*2u64);
+    if (flags==address()) { return unsafe_handle(0u64); }
+    let written=GetEnvironmentVariableW(name,flags,capacity);
+    handle semaphore=unsafe_handle(0u64);
+    if (written<capacity) {
+        let auth=array<u16,17>(u16(45),u16(45),u16(106),u16(111),u16(98),u16(115),u16(101),u16(114),u16(118),u16(101),u16(114),u16(45),u16(97),u16(117),u16(116),u16(104),u16(61));
+        let fds=array<u16,16>(u16(45),u16(45),u16(106),u16(111),u16(98),u16(115),u16(101),u16(114),u16(118),u16(101),u16(114),u16(45),u16(102),u16(100),u16(115),u16(61));
+        u64 start=last_jobserver_argument(flags,u64(written),address_of(auth[0]),17u64);
+        if (start==NO_UNIT) {
+            start=last_jobserver_argument(flags,u64(written),address_of(fds[0]),16u64);
+        }
+        if (start!=NO_UNIT) {
+            u64 end=start;
+            while (end<u64(written) && jobserver_unit(flags,end)!=u16(32)) { end+=1u64; }
+            unsafe_position<u16>(offset(flags,end*2u64))=u16(0);
+            semaphore=OpenSemaphoreW(JOBSERVER_ACCESS,i32(0),offset(flags,start*2u64));
+        }
+    }
+    HeapFree(heap,0,flags);
+    return semaphore;
+}
+
+extern "C" void close_jobserver_handle(handle object) on cpu {
+    CloseHandle(object);
+}
+
+extern "C" JobserverEvent create_jobserver_event() on cpu {
+    let event=CreateEventW(address(),i32(1),i32(0),address());
+    return JobserverEvent(event,event==unsafe_handle(0u64) ? GetLastError() : 0);
+}
+
+extern "C" void finish_jobserver_batch(handle event) on cpu {
+    SetEvent(event);
+}
+
+extern "C" JobserverWait wait_jobserver_batch(handle event,handle semaphore) on cpu {
+    // The terminal batch wins when both objects are signaled.
+    let objects=array<handle,2>(event,semaphore);
+    let status=WaitForMultipleObjects(2,address_of(objects[0]),i32(0),INFINITE);
+    if (status==0) { return JobserverWait(0,0); }
+    if (status==1) { return JobserverWait(1,0); }
+    return JobserverWait(0,GetLastError());
+}
+
+extern "C" u32 acquire_jobserver_permit(handle semaphore) on cpu {
+    if (WaitForSingleObject(semaphore,INFINITE)==0) { return 0; }
+    return GetLastError();
+}
+
+extern "C" void release_jobserver_permit(handle semaphore) on cpu {
+    ReleaseSemaphore(semaphore,i32(1),address());
 }

@@ -6,7 +6,7 @@ impl Worker {
         let processor = self.processor();
         let compiler = self.compiler();
         let mut helpers = Vec::new();
-        if processor.is_none() && compiler.bootstrap_jobserver().is_none() {
+        if processor.is_none() && compiler.resources.bootstrap_jobserver.is_none() {
             helpers.extend(std::iter::from_fn(|| compiler.try_worker()));
         }
         arguments.insert(1, format!("--jobs={}", 1 + helpers.len()).into());

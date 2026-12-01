@@ -1,14 +1,6 @@
 //! 本阶段真实工作借用编译会话的空闲许可，汇合后没有后台消费者。
 use crate::compiler::Worker;
-#[cfg(feature = "compiler")]
-use std::sync::mpsc;
 use std::{ffi::c_void, fmt, io, mem::size_of, ptr, sync::Mutex, thread};
-
-#[cfg(feature = "compiler")]
-enum WorkEvent {
-    Exhausted,
-    Permit(io::Result<jobserver::Acquired>),
-}
 
 struct StopOnUnwind<F: Fn()>(F);
 impl<F: Fn()> Drop for StopOnUnwind<F> {
@@ -135,19 +127,13 @@ where
         order: BatchOrder { claimed: 0, limit: count, failure: usize::MAX },
     });
     let outputs = BatchOutputs::new(count);
-    #[cfg(feature = "compiler")]
-    let shared = current
-        .compiler()
-        .bootstrap_jobserver()
-        .filter(|_| count > 1)
-        .map(|cargo| (cargo.clone(), mpsc::channel()));
-    #[cfg(feature = "compiler")]
-    let notify = shared.as_ref().map(|(_, (send, _))| send.clone());
+    let dispatch = if count > 1 {
+        current.compiler().shared_batch().map_err(Error::Resource)?
+    } else {
+        None
+    };
     let exhausted = || {
-        #[cfg(feature = "compiler")]
-        if let Some(send) = &notify {
-            let _ = send.send(WorkEvent::Exhausted);
-        }
+        if let Some(batch) = &dispatch { batch.finish(); }
     };
     let stop = || {
         let pending = {
@@ -224,8 +210,8 @@ where
             handles.push(handle);
         }
         #[cfg(feature = "compiler")]
-        let dispatcher = shared
-            .map(|(cargo, (send, receive))| {
+        let dispatcher = dispatch.as_ref()
+            .map(|batch| {
                 let worker = &worker;
                 let queue = &queue;
                 let stop = &stop;
@@ -233,37 +219,21 @@ where
                     .spawn_scoped(scope, move || {
                         let _unwind = StopOnUnwind(stop);
                         let result = (|| {
-                            let waiter = cargo.into_helper_thread(move |permit| {
-                                let _ = send.send(WorkEvent::Permit(permit));
-                            })?;
                             let mut helpers = Vec::new();
                             while queue.lock().unwrap().jobs.is_some() {
-                                waiter.request_token();
-                                let WorkEvent::Permit(permit) =
-                                    receive.recv().map_err(io::Error::other)?
-                                else {
-                                    break;
-                                };
-                                let permit = permit?;
-                                if queue.lock().unwrap().jobs.is_none() {
-                                    break;
-                                }
-                                let executing = current.compiler().shared_worker(permit);
+                                let Some(executing) = batch.take()? else { break };
+                                if queue.lock().unwrap().jobs.is_none() { break; }
                                 helpers.push(
                                     thread::Builder::new()
                                         .spawn_scoped(scope, move || worker(&executing))?,
                                 );
                             }
-                            drop(waiter);
-                            drop(receive);
                             for handle in helpers {
                                 handle.join().unwrap_or_else(|error| std::panic::resume_unwind(error));
                             }
                             Ok::<_, io::Error>(())
                         })();
-                        if result.is_err() {
-                            stop();
-                        }
+                        if result.is_err() { stop(); }
                         result
                     })
                     .map_err(|error| {

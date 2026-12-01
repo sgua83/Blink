@@ -64,3 +64,14 @@ extern "C" BatchFailure fail_batch(address order,u64 ordinal) on cpu;
 extern "C" address batch_output_slot(BatchValues values,u64 ordinal) on cpu;
 extern "C" void release_batch_outputs(BatchValues values,u64 count,cfn<void,address> destroy) on cpu
  requires nonzero(destroy);
+
+struct JobserverEvent { handle event; u32 status; };
+struct JobserverWait { u32 acquired; u32 status; };
+
+extern "C" handle open_inherited_jobserver() on cpu;
+extern "C" void close_jobserver_handle(handle object) on cpu;
+extern "C" JobserverEvent create_jobserver_event() on cpu;
+extern "C" void finish_jobserver_batch(handle event) on cpu;
+extern "C" JobserverWait wait_jobserver_batch(handle event,handle semaphore) on cpu;
+extern "C" u32 acquire_jobserver_permit(handle semaphore) on cpu;
+extern "C" void release_jobserver_permit(handle semaphore) on cpu;
