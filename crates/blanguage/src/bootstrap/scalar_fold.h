@@ -25,6 +25,8 @@ struct ScalarEncoding {
     u32 width;
 };
 
+extern "C" ScalarEncoding scalar_encoding(u32 scalar) on cpu;
+
 extern "C" bool cast_index_domain(address domain, address path, u64 count) on cpu;
 
 struct FoldedCast {

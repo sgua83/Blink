@@ -819,14 +819,11 @@ extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitt
         while (index<input.constant_count) {
             u64 bits=unsafe_position<u64>(unsafe_address(address_bits(input.constants)+u64(index)*8u64));
             ScalarEncoding source=emitter.source(emitter.context,index,ConversionSource::Type);
-                FoldedCast value;
-                if (same_conversion_scalar(source,input.target)) {
-                    value=FoldedCast(bits & (18446744073709551615u64 >> u64(64-input.target.width)),1);
-                } else { value=bootstrap.scalar_fold::cast(source,input.target,bits); }
-                if (value.present==0) {
-                    emitter.action(emitter.context,ConversionAction::DiscardConstants,0u64);constant=false;break;
-                }
-                bits=value.bits;
+            FoldedCast value=bootstrap.scalar_fold::cast(source,input.target,bits);
+            if (value.present==0) {
+                emitter.action(emitter.context,ConversionAction::DiscardConstants,0u64);constant=false;break;
+            }
+            bits=value.bits;
             emitter.constant(emitter.context,bits);index+=1u64;
         }
     }

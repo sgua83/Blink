@@ -1,6 +1,5 @@
 //! 标量常量按实际类型与位宽求值；已知值直接成为既有 IR 常量。
 use super::*;
-use crate::builtin_types::{ScalarBinaryOp, ScalarEncoding};
 mod model;
 
 impl Builder<'_> {
@@ -135,46 +134,6 @@ impl World {
     )->Result<Option<u32>>{
         borrowed_shape(self,shape.as_ref().map(Shape::borrowed),source,span,module,imports).await
     }
-}
-
-#[repr(C)]
-struct FoldedCast {
-    bits: Bits,
-    present: u32,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::cast"]
-    fn fold_cast(source: ScalarEncoding, target: ScalarEncoding, bits: Bits) -> FoldedCast;
-    #[link_name = "bootstrap.scalar_fold::binary"]
-    fn fold_integer_binary(operation: ScalarBinaryOp, width: u32, signed: u32, left: Bits, right: Bits) -> Bits;
-    #[link_name = "bootstrap.scalar_fold::float_binary"]
-    fn fold_float_binary(operation: ScalarBinaryOp, width: u32, left: Bits, right: Bits) -> Bits;
-}
-
-pub(super) fn cast(from: Scalar, into: Scalar, bits: Bits) -> Option<Bits> {
-    if from == into {
-        return Some(into.truncate(bits));
-    }
-    let result = unsafe { fold_cast(from.into(), into.into(), bits) };
-    (result.present != 0).then_some(result.bits)
-}
-pub(super) fn binary(op: BinaryOp, scalar: Scalar, a: Bits, b: Bits) -> Option<Bits> {
-    let floating = scalar.is_float();
-    match (op, floating) {
-        (BinaryOp::FAdd | BinaryOp::FSub | BinaryOp::FMul | BinaryOp::FDiv, false)
-        | (BinaryOp::IAdd | BinaryOp::ISub | BinaryOp::IMul | BinaryOp::And | BinaryOp::Or
-            | BinaryOp::Xor | BinaryOp::ShiftLeft | BinaryOp::ShiftRightLogical
-            | BinaryOp::ShiftRightArithmetic, true) => return None,
-        _ => {}
-    }
-    let operation = ScalarBinaryOp::from(op);
-    let width = scalar.bit_width();
-    Some(if floating {
-        unsafe { fold_float_binary(operation, width, a, b) }
-    } else {
-        unsafe { fold_integer_binary(operation, width, u32::from(scalar.is_signed()), a, b) }
-    })
 }
 
 // 编号与形状共享原整数表达式、类型及常量求值所有者。

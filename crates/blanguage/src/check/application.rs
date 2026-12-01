@@ -970,15 +970,11 @@ struct RegisterHost {
     writes_local: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> u32,
     writes_load: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> u32,
     loop_effects: unsafe extern "C" fn(*const c_void, usize) -> LoopEffects,
-    scalar_bytes: unsafe extern "C" fn(*const c_void, Reg) -> u32,
-    cast: unsafe extern "C" fn(*const c_void, Reg, Reg, usize) -> AddressWord,
 }
 
 const REGISTER_HOST: RegisterHost = RegisterHost {
     ir: dataflow::HOST, block: snapshot_block, writes_local: snapshot_writes_local,
     writes_load: snapshot_writes_load, loop_effects: snapshot_loop_effects,
-    scalar_bytes: snapshot_scalar_bytes,
-    cast: snapshot_cast,
 };
 
 #[repr(u32)]
@@ -1020,17 +1016,6 @@ unsafe extern "C" fn snapshot_writes_load(context: *const c_void, inst: *const c
 unsafe extern "C" fn snapshot_loop_effects(context: *const c_void, at: usize) -> LoopEffects {
     let loads = unsafe { &*context.cast::<ApplicationLoads<'_, '_>>() };
     (&loads.0.loop_contexts[at].writes).into()
-}
-
-unsafe extern "C" fn snapshot_scalar_bytes(context: *const c_void, reg: Reg) -> u32 {
-    let loads = unsafe { &*context.cast::<ApplicationLoads<'_, '_>>() };
-    loads.0.registers[reg].size()
-}
-
-unsafe extern "C" fn snapshot_cast(context: *const c_void, source: Reg, target: Reg, bits: usize) -> AddressWord {
-    let loads = unsafe { &*context.cast::<ApplicationLoads<'_, '_>>() };
-    let registers = &loads.0.registers;
-    AddressWord::from_option(constant::cast(registers[source], registers[target], bits as Bits).map(|b| b as usize))
 }
 
 unsafe extern "C" fn snapshot_truth(context: *mut c_void, reg: Reg) -> SnapshotTruth {

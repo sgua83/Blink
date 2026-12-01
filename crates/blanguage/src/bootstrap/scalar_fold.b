@@ -384,7 +384,23 @@ extern "C" bool cast_index_domain(address domain, address path, u64 count) on cp
     return true;
 }
 
+extern "C" ScalarEncoding scalar_encoding(u32 scalar) on cpu {
+    ScalarKind kind = ScalarKind::Unsigned;
+    if (scalar == u32(BuiltinScalar::F32) || scalar == u32(BuiltinScalar::F64)) {
+        kind = ScalarKind::Float;
+    } else if (scalar == u32(BuiltinScalar::I8) || scalar == u32(BuiltinScalar::I16)
+        || scalar == u32(BuiltinScalar::I32) || scalar == u32(BuiltinScalar::I64)) {
+        kind = ScalarKind::Signed;
+    } else if (scalar == u32(BuiltinScalar::Bool)) {
+        kind = ScalarKind::Boolean;
+    }
+    return ScalarEncoding(kind, scalar_storage_bits(scalar));
+}
+
 extern "C" FoldedCast cast(ScalarEncoding source, ScalarEncoding target, u64 bits) on cpu {
+    if (source.kind == target.kind && source.width == target.width) {
+        return FoldedCast(truncate(bits, target.width), 1);
+    }
     if (target.kind == ScalarKind::Boolean) {
         if (source.kind == ScalarKind::Float) {
             return FoldedCast(u64(floating_value(bits, source.width) != f64(0)), 1);
