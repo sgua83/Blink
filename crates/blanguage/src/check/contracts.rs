@@ -716,13 +716,7 @@ pub(super) async fn resolve(
 async fn holds(builder:&Builder<'_>,requirement:&Requirement,span:Span)->Result<bool>{
     Ok(match &requirement.predicate {
             Predicate::Prefix(Prefix::Application{known,required,..})=>prefix::covers(known,required,&builder.path),
-            Predicate::Prefix(Prefix::Domain(relation))=>{
-                let available = match builder.prefix_facts {
-                    Some(scope) => scope.holds(*relation, builder.program),
-                    None => prefix::covered_by(&builder.program.prefix_requirements, *relation, builder.program),
-                };
-                available&&!builder.memory_regions.get(&relation.count.binding).is_some_and(|(_,writes)|writes.keys().any(|&(start,end)|u64::from(start)<u64::from(relation.count.word)+4&&u64::from(relation.count.word)<u64::from(end)))
-            },
+            Predicate::Prefix(Prefix::Domain(relation))=>prefix::holds_domain(builder,*relation),
             Predicate::Cleanup{when,required,..}=>builder.condition_truth(&when.clone().negate().logical(required.clone(),true),None)==Some(true),
             Predicate::SameLength(left, right) => builder.length_proofs_equal(&left.proof, &right.proof),
             Predicate::Contiguous(place) => unsafe { builder.world.call(builder.reference_is_contiguous(place, span)).await }?,

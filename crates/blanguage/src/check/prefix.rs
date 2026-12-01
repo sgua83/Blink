@@ -62,24 +62,11 @@ unsafe extern "C" {
     fn outputs_start(scope: *const c_void) -> u64;
     #[link_name = "bootstrap.prefix_facts::holds"]
     fn holds_relation(scope: *const c_void, required: PrefixRow, domain_bytes: u32) -> u32;
-    #[link_name = "bootstrap.prefix_facts::covers_input"]
-    fn covers_input(
-        rows: *const c_void, count: u64,
-        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
-        required: PrefixRow, domain_bytes: u32,
-    ) -> u32;
     #[link_name = "bootstrap.prefix_facts::collect_relations"]
     fn collect_relations(
         scope: *const c_void, output: *mut c_void,
         emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
     );
-}
-
-pub(super) fn covered_by(relations: &[PrefixRelation], required: PrefixRelation, program: &Program) -> bool {
-    unsafe {
-        covers_input(relations.as_ptr().cast(), relations.len() as u64, read_prefix_row,
-            required.into(), program.buffers[required.domain].ty.size) != 0
-    }
 }
 
 pub(super) struct Scopes(*mut c_void);
@@ -584,31 +571,129 @@ pub(super) fn common(a: &view::Borrow, b: &view::Borrow) -> view::Borrow {
     }
     out
 }
+#[repr(C)]
+struct CoverageBorrow {
+    sources: view::BorrowEdgeGroup,
+    inputs: view::BorrowEdgeGroup,
+    calls: view::BorrowEdgeGroup,
+    empty: u32,
+}
+
+#[repr(u32)]
+enum CoverageKind { Excluded, Root, Projection }
+
+#[repr(C)]
+struct CoverageSource {
+    parent: *const view::Borrow,
+    fields: *const usize,
+    count: usize,
+    kind: CoverageKind,
+}
+
+type CoverageClause = std::mem::ManuallyDrop<bounds::Clause>;
+
+#[repr(C)]
+struct CoverageHost {
+    borrow_edges: extern "C" fn(&view::Borrow) -> CoverageBorrow,
+    source: extern "C" fn(&view::Source) -> CoverageSource,
+    same_source: extern "C" fn(&view::Source, &view::Source) -> u32,
+    input_order: extern "C" fn(&view::LoopInput, &view::LoopInput) -> i32,
+    call_order: extern "C" fn(&view_contracts::CallResult, &view_contracts::CallResult) -> i32,
+    unconditional: extern "C" fn() -> bounds::Clause,
+    implied: extern "C" fn(CoverageClause, CoverageClause, &bounds::Clause) -> u32,
+}
+
+extern "C" fn coverage_edges(borrow: &view::Borrow) -> CoverageBorrow {
+    CoverageBorrow {
+        sources: (&borrow.sources).into(),
+        inputs: (&borrow.inputs).into(),
+        calls: (&borrow.calls).into(),
+        empty: u32::from(borrow.empty()),
+    }
+}
+
+extern "C" fn coverage_source(source: &view::Source) -> CoverageSource {
+    let kind = match source {
+        view::Source::Unresolved | view::Source::External | view::Source::Inactive => CoverageKind::Excluded,
+        view::Source::Projection { parent, fields } => {
+            return CoverageSource {
+                parent: &**parent, fields: fields.as_ptr(), count: fields.len(),
+                kind: CoverageKind::Projection,
+            };
+        }
+        _ => CoverageKind::Root,
+    };
+    CoverageSource { parent: std::ptr::null(), fields: std::ptr::null(), count: 0, kind }
+}
+
+extern "C" fn coverage_equal(left: &view::Source, right: &view::Source) -> u32 {
+    u32::from(left == right)
+}
+
+extern "C" fn coverage_order<K: Ord>(left: &K, right: &K) -> i32 {
+    left.cmp(right) as i32
+}
+
+extern "C" fn coverage_unconditional() -> bounds::Clause {
+    bounds::Clause::default()
+}
+
+extern "C" fn coverage_implied(available: CoverageClause, when: CoverageClause, path: &bounds::Clause) -> u32 {
+    u32::from(bounds::Condition::guard((*available).clone()).truth_in(&bounds::Clause::both(path, &when)) == Some(true))
+}
+
+#[repr(C)]
+struct PrefixWrite { start: u32, end: u32, present: u32 }
+
+unsafe extern "C" fn next_prefix_write<'a, I: Iterator<Item = &'a (u32, u32)>>(writes: *mut c_void) -> PrefixWrite {
+    match unsafe { &mut *writes.cast::<I>() }.next() {
+        Some(&(start, end)) => PrefixWrite { start, end, present: 1 },
+        None => PrefixWrite { start: 0, end: 0, present: 0 },
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::covers_application"]
+    fn covers_application(known: &view::Borrow, required: &view::Borrow, path: &bounds::Clause, host: CoverageHost) -> u32;
+
+    #[link_name = "bootstrap.prefix_facts::proves_domain"]
+    fn proves_domain(
+        scope: *const c_void, rows: *const c_void, count: u64,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
+        required: PrefixRow, domain_bytes: u32, writes: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void) -> PrefixWrite,
+    ) -> u32;
+}
+
 pub(super) fn covers(known: &view::Borrow, required: &view::Borrow, path: &bounds::Clause) -> bool {
-    fn source_covers(known:&view::Source,required:&view::Source,path:&bounds::Clause)->bool {
-        if matches!(known,view::Source::Unresolved|view::Source::External|view::Source::Inactive)
-            ||matches!(required,view::Source::Unresolved|view::Source::External|view::Source::Inactive){return false;}
-        if known==required{return true;}
-        match required {
-            view::Source::Projection{parent,fields} => match known {
-                view::Source::Projection{parent:other,fields:prefix} =>
-                    fields.starts_with(prefix)&&covers(other,parent,path),
-                _ => covers(&view::Borrow::source(known.clone()),parent,path),
-            },
-            _ => false,
+    let host = CoverageHost {
+        borrow_edges: coverage_edges,
+        source: coverage_source,
+        same_source: coverage_equal,
+        input_order: coverage_order,
+        call_order: coverage_order,
+        unconditional: coverage_unconditional,
+        implied: coverage_implied,
+    };
+    unsafe { covers_application(known, required, path, host) != 0 }
+}
+
+pub(super) fn holds_domain(builder: &Builder<'_>, required: PrefixRelation) -> bool {
+    let scope = builder.prefix_facts.map_or(std::ptr::null_mut(), |scope| scope.0);
+    let rows = &builder.program.prefix_requirements;
+    let writes = builder.memory_regions.get(&required.count.binding).into_iter()
+        .flat_map(|(_, writes)| writes.keys());
+    fn prove<'a, I: Iterator<Item = &'a (u32, u32)>>(
+        scope: *const c_void, rows: &[PrefixRelation], required: PrefixRelation, bytes: u32, mut writes: I,
+    ) -> bool {
+        unsafe {
+            proves_domain(scope, rows.as_ptr().cast(), rows.len() as u64, read_prefix_row,
+                required.into(), bytes, std::ptr::from_mut(&mut writes).cast(), next_prefix_write::<I>) != 0
         }
     }
-    fn implied(available:bounds::Clause,when:bounds::Clause,path:&bounds::Clause)->bool {
-        bounds::Condition::guard(available).truth_in(&bounds::Clause::both(path,&when))==Some(true)
-    }
-    if required.empty(){return false;}
-    required.sources.entries().all(|(source,when)| {
-        let available=known.sources.entries().filter(|(candidate,_)|source_covers(candidate,source,path))
-            .fold(bounds::Clause::impossible(),|all,(_,when)|bounds::Clause::either(&all,&when));
-        implied(available,when,path)
-    }) && required.inputs.entries().all(|(input,when)|implied(known.inputs.when(input),when,path))
-      && required.calls.entries().all(|(call,when)|implied(known.calls.when(call),when,path))
+    prove(scope, rows, required, builder.program.buffers[required.domain].ty.size, writes)
 }
+
 
 
 pub(super) type Fields = BTreeMap<u32, view::Borrow>;

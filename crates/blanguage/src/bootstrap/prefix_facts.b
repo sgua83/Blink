@@ -1,6 +1,7 @@
 module bootstrap.prefix_facts;
 import bootstrap.proof_facts;
 import bootstrap.names;
+import bootstrap.clause_storage;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
@@ -167,11 +168,12 @@ extern "C" void grant(address scope, PrefixRow row) on cpu {
     insert_relation(relations(scope), row);
 }
 
+bool counter_disjoint(PrefixRow row, CountWrite write) on cpu {
+    return row.counter != write.binding || row.word >= write.end || u64(write.start) >= u64(row.word) + 4u64;
+}
+
 extern "C" u32 keep_relation(address context, address input) on cpu {
-    CountWrite write = unsafe_position<CountWrite>(context);
-    PrefixRow row = unsafe_position<PrefixRow>(input);
-    return u32(row.counter != write.binding || row.word >= write.end
-        || u64(write.start) >= u64(row.word) + 4u64);
+    return u32(counter_disjoint(unsafe_position<PrefixRow>(input), unsafe_position<CountWrite>(context)));
 }
 
 extern "C" void invalidate(address scope, u64 binding, u32 start, u32 end) on cpu {
@@ -209,7 +211,7 @@ extern "C" u32 holds(address scope, PrefixRow required, u32 domain_bytes) on cpu
     return 0;
 }
 
-extern "C" u32 covers_input(address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
+u32 covers_input(address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes) on cpu requires nonzero(read_row) {
     u64 index = 0u64;
     while (index < count) {
@@ -242,4 +244,126 @@ extern "C" void collect_relations(address scope, address output, cfn<void,addres
         entry = ordered_tree_step(target, stride, address_of(sorted), 0);
     }
     fact_tree_clear(target);
+}
+
+address edge_clause(BorrowEdgeGroup group, address entry) on cpu {
+    return unsafe_position<address>(unsafe_address(address_bits(entry) + group.condition));
+}
+
+bool field_prefix(CoverageSource known, CoverageSource required) on cpu {
+    if (known.count > required.count) { return false; }
+    usize index = 0u64;
+    while (index < known.count) {
+        let offset = index * size_of<usize>();
+        if (unsafe_position<usize>(unsafe_address(address_bits(known.fields) + offset))
+            != unsafe_position<usize>(unsafe_address(address_bits(required.fields) + offset))) {
+            return false;
+        }
+        index += 1u64;
+    }
+    return true;
+}
+
+bool source_covers(address known, address required, address path, CoverageHost host) on cpu
+    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
+    requires nonzero(host.input_order) requires nonzero(host.call_order)
+    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    let left = host.source(known);
+    let right = host.source(required);
+    if (left.kind == CoverageKind::Excluded || right.kind == CoverageKind::Excluded) { return false; }
+    if (host.same_source(known, required) != 0) { return true; }
+    if (right.kind != CoverageKind::Projection) { return false; }
+    if (left.kind == CoverageKind::Projection) {
+        return field_prefix(left, right) && cover_borrow(left.parent, 0, right.parent, path, host);
+    }
+    return cover_borrow(known, 1, right.parent, path, host);
+}
+
+address covering_sources(BorrowEdgeGroup group, address required, address path, CoverageHost host) on cpu
+    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
+    requires nonzero(host.input_order) requires nonzero(host.call_order)
+    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    address available = clause_impossible();
+    FactCursor cursor = ordered_tree_cursor(group.tree, group.stride);
+    address entry = ordered_tree_step(group.tree, group.stride, address_of(cursor), 0);
+    while (entry != address()) {
+        if (source_covers(entry, required, path, host)) {
+            let next = combine_clause_either(available, edge_clause(group, entry));
+            clause_release(available);
+            available = next;
+        }
+        entry = ordered_tree_step(group.tree, group.stride, address_of(cursor), 0);
+    }
+    return available;
+}
+
+bool cover_keys(BorrowEdgeGroup known, BorrowEdgeGroup required, address path,
+    cfn<i32,address,address> compare, cfn<u32,address,address,address> implied) on cpu
+    requires nonzero(compare) requires nonzero(implied) {
+    FactCursor cursor = ordered_tree_cursor(required.tree, required.stride);
+    address entry = ordered_tree_step(required.tree, required.stride, address_of(cursor), 0);
+    while (entry != address()) {
+        address found = address();
+        if (known.tree != address()) {
+            found = ordered_tree_seek(known.tree, known.stride, entry, compare).entry;
+        }
+        bool holds;
+        if (found == address()) {
+            let none = clause_impossible();
+            holds = implied(none, edge_clause(required, entry), path) != 0;
+            clause_release(none);
+        } else {
+            holds = implied(edge_clause(known, found), edge_clause(required, entry), path) != 0;
+        }
+        if (!holds) { return false; }
+        entry = ordered_tree_step(required.tree, required.stride, address_of(cursor), 0);
+    }
+    return true;
+}
+
+bool cover_borrow(address known, u32 single, address required, address path, CoverageHost host) on cpu
+    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
+    requires nonzero(host.input_order) requires nonzero(host.call_order)
+    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    let right = host.borrow_edges(required);
+    if (right.empty != 0) { return false; }
+    let empty = BorrowEdgeGroup(address(), 0u64, 0u64);
+    let left = single == 0 ? host.borrow_edges(known) : CoverageBorrow(empty, empty, empty, 0);
+    FactCursor cursor = ordered_tree_cursor(right.sources.tree, right.sources.stride);
+    address entry = ordered_tree_step(right.sources.tree, right.sources.stride, address_of(cursor), 0);
+    while (entry != address()) {
+        address available;
+        if (single == 0) {
+            available = covering_sources(left.sources, entry, path, host);
+        } else {
+            available = source_covers(known, entry, path, host) ? host.unconditional() : clause_impossible();
+        }
+        let holds = host.implied(available, edge_clause(right.sources, entry), path);
+        clause_release(available);
+        if (holds == 0) { return false; }
+        entry = ordered_tree_step(right.sources.tree, right.sources.stride, address_of(cursor), 0);
+    }
+    return cover_keys(left.inputs, right.inputs, path, host.input_order, host.implied)
+        && cover_keys(left.calls, right.calls, path, host.call_order, host.implied);
+}
+
+extern "C" u32 covers_application(address known, address required, address path, CoverageHost host) on cpu
+    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
+    requires nonzero(host.input_order) requires nonzero(host.call_order)
+    requires nonzero(host.unconditional) requires nonzero(host.implied) {
+    return u32(cover_borrow(known, 0, required, path, host));
+}
+
+extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
+    PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
+    requires nonzero(read_row) requires nonzero(next_write) {
+    let available = scope == address() ? covers_input(rows, count, read_row, required, domain_bytes)
+        : holds(scope, required, domain_bytes);
+    if (available == 0) { return 0; }
+    PrefixWrite write = next_write(writes);
+    while (write.present != 0) {
+        if (!counter_disjoint(required, CountWrite(required.counter, write.start, write.end))) { return 0; }
+        write = next_write(writes);
+    }
+    return 1;
 }

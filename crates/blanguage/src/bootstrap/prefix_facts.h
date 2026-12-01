@@ -1,6 +1,7 @@
 module bootstrap.prefix_facts;
 import codec.type_layout;
 import bootstrap.type_layout;
+import bootstrap.call_arguments;
 
 struct PrefixRow {
     u64 domain;
@@ -67,7 +68,35 @@ extern "C" void grant(address scope, PrefixRow row) on cpu;
 extern "C" void invalidate(address scope, u64 binding, u32 start, u32 end) on cpu;
 extern "C" u64 outputs_start(address scope) on cpu;
 extern "C" u32 holds(address scope, PrefixRow required, u32 domain_bytes) on cpu;
-extern "C" u32 covers_input(address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
-    PrefixRow required, u32 domain_bytes) on cpu requires nonzero(read_row);
 extern "C" void collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(emit);
+
+struct CoverageBorrow {
+    BorrowEdgeGroup sources;
+    BorrowEdgeGroup inputs;
+    BorrowEdgeGroup calls;
+    u32 empty;
+};
+
+enum CoverageKind:u32 { Excluded=0; Root=1; Projection=2; };
+struct CoverageSource { address parent; address fields; usize count; CoverageKind kind; };
+struct CoverageHost {
+    cfn<CoverageBorrow,address> borrow_edges;
+    cfn<CoverageSource,address> source;
+    cfn<u32,address,address> same_source;
+    cfn<i32,address,address> input_order;
+    cfn<i32,address,address> call_order;
+    cfn<address> unconditional;
+    cfn<u32,address,address,address> implied;
+};
+
+extern "C" u32 covers_application(address known, address required, address path, CoverageHost host) on cpu
+    requires nonzero(host.borrow_edges) requires nonzero(host.source) requires nonzero(host.same_source)
+    requires nonzero(host.input_order) requires nonzero(host.call_order)
+    requires nonzero(host.unconditional) requires nonzero(host.implied);
+
+struct PrefixWrite { u32 start; u32 end; u32 present; };
+
+extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
+    PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
+    requires nonzero(read_row) requires nonzero(next_write);

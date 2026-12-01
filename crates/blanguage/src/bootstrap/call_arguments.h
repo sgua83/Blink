@@ -2,6 +2,7 @@ module bootstrap.call_arguments;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.ir_dataflow;
+import bootstrap.proof_facts;
 enum CallAccess:u32 {Value=0;Read=1;Write=2;InOut=3;Atomic=4;};
 enum ParameterForm:u32 {Ordinary=0;Dataset=1;Tile=2;Acceleration=3;Texture=4;};
 enum ArgumentKind:u32 {BorrowedData=0;Acceleration=1;Texture=2;Value=3;Dataset=4;Data=5;Scoped=6;OwnedValue=7;OwnedReference=8;Tile=9;Atomic=10;Reference=11;};
