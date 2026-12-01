@@ -356,3 +356,268 @@ extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource
     ascii(sink,"}");
     return NativeEncoding::Ready;
 }
+
+void json_boolean(ArtifactSink sink,bool value) on cpu requires nonzero(sink.append) {
+    if (value) { ascii(sink,"true"); }
+    else { ascii(sink,"false"); }
+}
+
+void json_register(ArtifactSink sink,X64NamedSize value) on cpu requires nonzero(sink.append) {
+    if (value.name.length == 0u64) { ascii(sink,"null"); return; }
+    ascii(sink,"{\"name\":");
+    json_string(sink,value.name);
+    ascii(sink,",\"size_bytes\":");
+    decimal(sink,value.bytes);
+    ascii(sink,"}");
+}
+
+void json_memory_size(ArtifactSink sink,X64NamedSize value) on cpu requires nonzero(sink.append) {
+    ascii(sink,"{\"name\":");
+    json_string(sink,value.name);
+    ascii(sink,",\"size_bytes\":");
+    if (value.bytes == 0u64) { ascii(sink,"null"); }
+    else { decimal(sink,value.bytes); }
+    ascii(sink,"}");
+}
+
+void json_memory_address(ArtifactSink sink,X64Memory memory) on cpu requires nonzero(sink.append) {
+    ascii(sink,"\"segment\":");
+    json_register(sink,memory.segment);
+    ascii(sink,",\"base\":");
+    json_register(sink,memory.base);
+    ascii(sink,",\"index\":");
+    json_register(sink,memory.index);
+    ascii(sink,",\"scale\":");
+    decimal(sink,u64(memory.scale));
+}
+
+void json_operand_memory(ArtifactSink sink,X64Memory memory) on cpu requires nonzero(sink.append) {
+    ascii(sink,"{");
+    json_memory_address(sink,memory);
+    if (memory.ip_relative != 0) { ascii(sink,",\"displacement\":{\"kind\":\"ip_relative_target\",\"address\":"); }
+    else { ascii(sink,",\"displacement\":{\"kind\":\"displacement\",\"bits\":"); }
+    json_address(sink,memory.displacement);
+    ascii(sink,"},\"size\":");
+    json_memory_size(sink,memory.size);
+    ascii(sink,"}");
+}
+
+void json_operand(ArtifactSink sink,X64InstructionView view,u32 index) on cpu
+    requires nonzero(sink.append) requires nonzero(view.operand) requires nonzero(view.operand_memory) {
+    X64Operand operand = view.operand(view.context,index);
+    ascii(sink,"{\"kind\":");
+    json_string(sink,operand.name);
+    ascii(sink,",\"value\":");
+    if (operand.kind == X64OperandKind::Register) {
+        ascii(sink,"{\"register\":");
+        json_register(sink,operand.register);
+        ascii(sink,"}");
+    } else if (operand.kind == X64OperandKind::Memory) {
+        json_operand_memory(sink,view.operand_memory(view.context,index));
+    } else {
+        if (operand.kind == X64OperandKind::Near) { ascii(sink,"{\"target_ip\":"); }
+        else if (operand.kind == X64OperandKind::Far) {
+            ascii(sink,"{\"selector\":");
+            decimal(sink,u64(operand.selector));
+            ascii(sink,",\"offset_bits\":");
+        } else { ascii(sink,"{\"value_bits\":"); }
+        json_address(sink,operand.bits);
+        ascii(sink,"}");
+    }
+    ascii(sink,"}");
+}
+
+void json_constant(ArtifactSink sink,X64Constant value) on cpu requires nonzero(sink.append) {
+    if (value.bytes.length == 0u64) { ascii(sink,"null"); return; }
+    ascii(sink,"{\"offset_bytes\":");
+    decimal(sink,value.offset);
+    ascii(sink,",\"length_bytes\":");
+    decimal(sink,value.bytes.length);
+    ascii(sink,",\"bytes\":");
+    json_hex(sink,value.bytes);
+    ascii(sink,"}");
+}
+
+void json_x64_modifiers(ArtifactSink sink,X64Modifiers modifiers) on cpu requires nonzero(sink.append) {
+    ascii(sink,",\"prefixes\":{\"lock\":");
+    json_boolean(sink,(modifiers.prefixes & 1) != 0);
+    ascii(sink,",\"rep\":");
+    json_boolean(sink,(modifiers.prefixes & 2) != 0);
+    ascii(sink,",\"repne\":");
+    json_boolean(sink,(modifiers.prefixes & 4) != 0);
+    ascii(sink,",\"xacquire\":");
+    json_boolean(sink,(modifiers.prefixes & 8) != 0);
+    ascii(sink,",\"xrelease\":");
+    json_boolean(sink,(modifiers.prefixes & 16) != 0);
+    ascii(sink,",\"segment\":");
+    json_register(sink,modifiers.segment);
+    ascii(sink,"},\"vector\":{\"op_mask\":");
+    json_register(sink,modifiers.op_mask);
+    ascii(sink,",\"zeroing\":");
+    json_boolean(sink,(modifiers.vector & 1) != 0);
+    ascii(sink,",\"broadcast\":");
+    json_boolean(sink,(modifiers.vector & 2) != 0);
+    ascii(sink,",\"rounding\":");
+    json_string(sink,modifiers.rounding);
+    ascii(sink,",\"suppress_all_exceptions\":");
+    json_boolean(sink,(modifiers.vector & 4) != 0);
+    ascii(sink,"}");
+}
+
+void json_flag<const N:u32>(ArtifactSink sink,u32 mask,u32 bit,read array<u8,N> name,inout bool written) on cpu
+    requires nonzero(sink.append) {
+    if ((mask & bit) == 0) { return; }
+    if (written) { ascii(sink,","); }
+    ascii(sink,name);
+    written = true;
+}
+
+void json_flags(ArtifactSink sink,u32 mask) on cpu requires nonzero(sink.append) {
+    // Bits follow the current decoder's RflagsBits; the output order is the observation contract.
+    ascii(sink,"[");
+    bool written = false;
+    json_flag(sink,mask,0x0001,"\"OF\"",written);
+    json_flag(sink,mask,0x0002,"\"SF\"",written);
+    json_flag(sink,mask,0x0004,"\"ZF\"",written);
+    json_flag(sink,mask,0x0008,"\"AF\"",written);
+    json_flag(sink,mask,0x0010,"\"CF\"",written);
+    json_flag(sink,mask,0x0020,"\"PF\"",written);
+    json_flag(sink,mask,0x0040,"\"DF\"",written);
+    json_flag(sink,mask,0x0080,"\"IF\"",written);
+    json_flag(sink,mask,0x0100,"\"AC\"",written);
+    json_flag(sink,mask,0x0200,"\"UIF\"",written);
+    json_flag(sink,mask,0x0400,"\"C0\"",written);
+    json_flag(sink,mask,0x0800,"\"C1\"",written);
+    json_flag(sink,mask,0x1000,"\"C2\"",written);
+    json_flag(sink,mask,0x2000,"\"C3\"",written);
+    ascii(sink,"]");
+}
+
+extern "C" void write_x64_instruction(X64InstructionView view,u64 ordinal,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) requires nonzero(view.header) requires nonzero(view.operand)
+    requires nonzero(view.operand_memory) requires nonzero(view.operand_access) requires nonzero(view.constants)
+    requires nonzero(view.modifiers) requires nonzero(view.effects) requires nonzero(view.used_register)
+    requires nonzero(view.used_memory) requires nonzero(view.memory_use) {
+    X64Header head = view.header(view.context);
+    if (ordinal != 0u64) { ascii(sink,","); }
+    ascii(sink,"{\"offset_bytes\":");
+    decimal(sink,head.offset);
+    ascii(sink,",\"ip\":");
+    json_address(sink,head.ip);
+    ascii(sink,",\"next_ip\":");
+    json_address(sink,head.next_ip);
+    ascii(sink,",\"length_bytes\":");
+    decimal(sink,head.bytes.length);
+    ascii(sink,",\"bytes\":");
+    json_hex(sink,head.bytes);
+    ascii(sink,",\"code\":");
+    json_string(sink,head.code);
+    ascii(sink,",\"mnemonic\":");
+    json_string(sink,head.mnemonic);
+    ascii(sink,",\"encoding\":");
+    json_string(sink,head.encoding);
+    ascii(sink,",\"flow_control\":");
+    json_string(sink,head.flow);
+    ascii(sink,",\"operands\":[");
+    u32 operand = 0;
+    while (operand < head.operands) {
+        if (operand != 0) { ascii(sink,","); }
+        json_operand(sink,view,operand);
+        operand += 1;
+    }
+    ascii(sink,"],\"operand_access\":[");
+    operand = 0;
+    while (operand < head.operands) {
+        if (operand != 0) { ascii(sink,","); }
+        json_string(sink,view.operand_access(view.context,operand));
+        operand += 1;
+    }
+
+    X64Constants constants = view.constants(view.context);
+    ascii(sink,"],\"encoded_constants\":{\"displacement\":");
+    json_constant(sink,constants.displacement);
+    ascii(sink,",\"immediate\":");
+    json_constant(sink,constants.immediate);
+    ascii(sink,",\"immediate2\":");
+    json_constant(sink,constants.immediate2);
+    ascii(sink,"}");
+    json_x64_modifiers(sink,view.modifiers(view.context));
+
+    X64Effects effects = view.effects(view.context);
+    ascii(sink,",\"used_registers\":[");
+    u64 index = 0u64;
+    while (index < effects.registers) {
+        if (index != 0u64) { ascii(sink,","); }
+        X64RegisterUse row = view.used_register(view.context,index);
+        ascii(sink,"{\"register\":");
+        json_register(sink,row.register);
+        ascii(sink,",\"access\":");
+        json_string(sink,row.access);
+        ascii(sink,"}");
+        index += 1u64;
+    }
+    ascii(sink,"],\"used_memory\":[");
+    index = 0u64;
+    while (index < effects.memory) {
+        if (index != 0u64) { ascii(sink,","); }
+        X64Memory memory = view.used_memory(view.context,index);
+        ascii(sink,"{");
+        json_memory_address(sink,memory);
+        ascii(sink,",\"displacement_bits\":");
+        json_address(sink,memory.displacement);
+        ascii(sink,",\"size\":");
+        json_memory_size(sink,memory.size);
+        X64MemoryUse access = view.memory_use(view.context,index);
+        ascii(sink,",\"access\":");
+        json_string(sink,access.access);
+        ascii(sink,",\"address_size\":");
+        json_string(sink,access.address_size);
+        ascii(sink,",\"vsib_size\":");
+        decimal(sink,u64(access.vsib));
+        ascii(sink,"}");
+        index += 1u64;
+    }
+    ascii(sink,"],\"flags\":{\"read\":");
+    json_flags(sink,effects.read_flags);
+    ascii(sink,",\"written\":");
+    json_flags(sink,effects.written_flags);
+    ascii(sink,",\"cleared\":");
+    json_flags(sink,effects.cleared_flags);
+    ascii(sink,",\"set\":");
+    json_flags(sink,effects.set_flags);
+    ascii(sink,",\"undefined\":");
+    json_flags(sink,effects.undefined_flags);
+    ascii(sink,"}}");
+}
+
+extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,address,ArtifactSink,u64> next,
+    u64 ip,u64 bytes,ArtifactSink sink) on cpu requires nonzero(next) requires nonzero(sink.append) {
+    // Count is published before the array. Encode the array once, then transfer its bytes.
+    Buffer body = Buffer(address(),0u64,0u64,false);
+    ArtifactSink rows = ArtifactSink(address_of(body),c_function(append_encoded));
+    u64 count = 0u64;
+    while (!body.failed) {
+        X64Step step = next(context,rows,count);
+        if (step == X64Step::End) { break; }
+        if (step == X64Step::DecodeFailed) {
+            release_artifact_bytes(body.data);
+            return X64Encoding::DecodeFailed;
+        }
+        count += 1u64;
+    }
+    if (body.failed) {
+        release_artifact_bytes(body.data);
+        return X64Encoding::NoMemory;
+    }
+    ascii(sink,"{\"kind\":\"x64_instructions\",\"bitness\":64,\"decoder\":\"iced-x86\",\"origin_ip\":");
+    json_address(sink,ip);
+    ascii(sink,",\"byte_length\":");
+    decimal(sink,bytes);
+    ascii(sink,",\"instruction_count\":");
+    decimal(sink,count);
+    ascii(sink,",\"instructions\":[");
+    if (body.length != 0u64) { sink.append(sink.context,body.data,body.length); }
+    release_artifact_bytes(body.data);
+    ascii(sink,"]}");
+    return X64Encoding::Ready;
+}

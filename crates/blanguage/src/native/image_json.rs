@@ -1,5 +1,6 @@
 use super::{DecodeError, NativeCode, Relocation, Result, relocation_view::{BorrowedBytes, RelocationRow, relocation}};
-use std::{ffi::c_void, ptr, slice, str};
+use super::super::disassemble::{Sink, emit};
+use std::{ffi::c_void, ptr};
 
 #[repr(C)]
 struct View {
@@ -41,18 +42,6 @@ struct Source {
     reference_at: unsafe extern "C" fn(*const c_void, usize) -> Reference,
     decode: unsafe extern "C" fn(*mut c_void, Sink, usize, usize, u64) -> u32,
     origin: unsafe extern "C" fn(*const c_void, Sink, Origin),
-}
-
-#[repr(C)]
-struct Sink {
-    context: *mut c_void,
-    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-}
-
-impl Sink {
-    fn append(&self, text: &str) {
-        unsafe { (self.append)(self.context, text.as_ptr(), text.len()) }
-    }
 }
 
 #[repr(u32)]
@@ -97,7 +86,7 @@ pub(super) fn encode(code: &NativeCode, ip: u64) -> Result<String> {
         origin,
     };
     let mut output = String::new();
-    let sink = Sink { context: ptr::from_mut(&mut output).cast(), append };
+    let sink = Sink::string(&mut output);
     match unsafe { write_native_code(view, source, ip, sink) } {
         Encoding::Ready => Ok(output),
         Encoding::DecodeFailed => match query.error {
@@ -106,12 +95,6 @@ pub(super) fn encode(code: &NativeCode, ip: u64) -> Result<String> {
         },
         Encoding::InvalidRegion => Err("native image observation range exceeds emitted bytes".into()),
     }
-}
-
-unsafe extern "C" fn append(output: *mut c_void, data: *const u8, length: usize) {
-    // The B writer sends ASCII or whole UTF-8 spans from the original facts.
-    let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(data, length)) };
-    unsafe { &mut *output.cast::<String>() }.push_str(text);
 }
 
 unsafe extern "C" fn call_site(context: *const c_void, index: usize) -> Offset {
@@ -128,11 +111,8 @@ unsafe extern "C" fn reference_at(context: *const c_void, index: usize) -> Refer
 
 unsafe extern "C" fn decode(context: *mut c_void, sink: Sink, start: usize, end: usize, ip: u64) -> u32 {
     let query = unsafe { &mut *context.cast::<Query<'_>>() };
-    match super::super::instructions_json(&query.code.bytes[start..end], ip.wrapping_add(start as u64)) {
-        Ok(text) => {
-            sink.append(&text);
-            1
-        }
+    match emit(&query.code.bytes[start..end], ip.wrapping_add(start as u64), sink) {
+        Ok(()) => 1,
         Err(error) => {
             query.error = Some(DecodeError { offset: start + error.offset, ip: error.ip, reason: error.reason });
             0

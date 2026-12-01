@@ -68,3 +68,87 @@ enum NativeEncoding:u32 { Ready=0; DecodeFailed=1; InvalidRegion=2; };
 extern "C" NativeEncoding write_native_code(NativeCodeView code,NativeCodeSource source,u64 ip,ArtifactSink sink) on cpu
     requires nonzero(sink.append) requires nonzero(source.call_site) requires nonzero(source.relocation)
     requires nonzero(source.reference_at) requires nonzero(source.decode) requires nonzero(source.origin);
+
+struct X64Header {
+    EncodedBytes bytes;
+    EncodedBytes code;
+    EncodedBytes mnemonic;
+    EncodedBytes encoding;
+    EncodedBytes flow;
+    u64 offset;
+    u64 ip;
+    u64 next_ip;
+    u32 operands;
+};
+
+struct X64NamedSize { EncodedBytes name; u64 bytes; };
+enum X64OperandKind:u32 { Register=0; Near=1; Far=2; Immediate=3; Memory=4; };
+struct X64Operand {
+    EncodedBytes name;
+    X64NamedSize register;
+    u64 bits;
+    u32 selector;
+    X64OperandKind kind;
+};
+
+struct X64Memory {
+    X64NamedSize segment;
+    X64NamedSize base;
+    X64NamedSize index;
+    X64NamedSize size;
+    u64 displacement;
+    u32 scale;
+    u32 ip_relative;
+};
+
+struct X64MemoryUse { EncodedBytes access; EncodedBytes address_size; u32 vsib; };
+struct X64RegisterUse { X64NamedSize register; EncodedBytes access; };
+
+struct X64Constant { u64 offset; EncodedBytes bytes; };
+struct X64Constants { X64Constant displacement; X64Constant immediate; X64Constant immediate2; };
+
+struct X64Modifiers {
+    X64NamedSize segment;
+    X64NamedSize op_mask;
+    EncodedBytes rounding;
+    u32 prefixes;
+    u32 vector;
+};
+
+struct X64Effects {
+    u64 registers;
+    u64 memory;
+    u32 read_flags;
+    u32 written_flags;
+    u32 cleared_flags;
+    u32 set_flags;
+    u32 undefined_flags;
+};
+
+struct X64InstructionView {
+    address context;
+    cfn<X64Header,address> header;
+    cfn<X64Operand,address,u32> operand;
+    cfn<X64Memory,address,u32> operand_memory;
+    cfn<EncodedBytes,address,u32> operand_access;
+    cfn<X64Constants,address> constants;
+    cfn<X64Modifiers,address> modifiers;
+    cfn<X64Effects,address> effects;
+    cfn<X64RegisterUse,address,u64> used_register;
+    cfn<X64Memory,address,u64> used_memory;
+    cfn<X64MemoryUse,address,u64> memory_use;
+};
+
+enum X64Step:u32 { End=0; Instruction=1; DecodeFailed=2; };
+enum X64Encoding:u32 { Ready=0; DecodeFailed=1; NoMemory=2; };
+
+// The current decoded instruction and its borrowed names live through this call.
+// Names from one query are consumed before asking for another query.
+extern "C" void write_x64_instruction(X64InstructionView view,u64 ordinal,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) requires nonzero(view.header) requires nonzero(view.operand)
+    requires nonzero(view.operand_memory) requires nonzero(view.operand_access) requires nonzero(view.constants)
+    requires nonzero(view.modifiers) requires nonzero(view.effects) requires nonzero(view.used_register)
+    requires nonzero(view.used_memory) requires nonzero(view.memory_use);
+
+extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,address,ArtifactSink,u64> next,
+    u64 ip,u64 bytes,ArtifactSink sink) on cpu requires nonzero(next) requires nonzero(sink.append);
