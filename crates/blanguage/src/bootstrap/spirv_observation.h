@@ -50,8 +50,10 @@ struct Host {
     cfn<Text,address,u32> extension;
     cfn<void,address,address,u64> append;
 };
-enum Step:u32 { Complete=0; InstructionExtent=1; OperandExtent=2; OperandCoverage=3; };
+enum Step:u32 { Complete=0; OperandExtent=1; OperandCoverage=2; };
 
+// The grammar decoder receives the original words through this boundary.
+extern "C" u64 complete_instruction_prefix(Words input) on cpu;
 extern "C" void begin(inout Observation state,Words input,address output,
     cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" Step write_instruction(inout Observation state,Words input,Instruction inst,Host host) on cpu

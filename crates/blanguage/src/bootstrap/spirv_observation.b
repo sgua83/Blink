@@ -23,6 +23,24 @@ u32 word(Words input, u64 index) on cpu {
     return unsafe_position<u32>(word_location(input, index));
 }
 
+const u64 HEADER_WORDS = 5u64;
+const u32 SPIRV_MAGIC = 0x07230203;
+
+extern "C" u64 complete_instruction_prefix(Words input) on cpu {
+    if (input.count < HEADER_WORDS || word(input,0u64) != SPIRV_MAGIC) {
+        return input.count;
+    }
+    u64 cursor = HEADER_WORDS;
+    while (cursor < input.count) {
+        u64 length = u64(word(input,cursor) >> 16);
+        // The grammar decoder reports the zero-length instruction itself.
+        if (length == 0u64) { return input.count; }
+        if (length > input.count - cursor) { break; }
+        cursor += length;
+    }
+    return cursor;
+}
+
 void literal<const N:u32>(Sink out, read array<u8,N> value) on cpu requires nonzero(out.append) {
     out.append(out.output, address_of(value[0]), u64(N));
 }
@@ -124,7 +142,7 @@ extern "C" void begin(inout Observation state, Words input, address output,
     literal(out, ",\"byte_length\":");
     decimal(out, input.count * 4u64);
     literal(out, ",\"header\":{\"words\":");
-    words(out,input,0u64,5u64);
+    words(out,input,0u64,HEADER_WORDS);
     literal(out, ",\"magic\":");
     quoted_bits(out,u64(word(input,0u64)),8u64);
     literal(out, ",\"version_word\":");
@@ -136,7 +154,7 @@ extern "C" void begin(inout Observation state, Words input, address output,
     literal(out, ",\"schema\":");
     decimal(out,u64(word(input,4u64)));
     literal(out, "},\"entry_points\":[");
-    state.cursor = 5u64;
+    state.cursor = HEADER_WORDS;
 }
 
 u64 string_words(u64 count) on cpu {
@@ -187,7 +205,7 @@ void write_operand(Sink out, Words input, u64 start, u64 length, Operand operand
 
 void write_operation(Sink out, Words input, u64 start, u64 length, Instruction inst)
     on cpu requires nonzero(out.append) {
-    if (start != 5u64) { literal(out, ","); }
+    if (start != HEADER_WORDS) { literal(out, ","); }
     literal(out, "{\"offset_words\":");
     decimal(out,start);
     literal(out, ",\"offset_bytes\":");
@@ -282,9 +300,7 @@ void write_extension(Sink out,Words input,u64 first,Detail detail,BindingForest 
 extern "C" Step write_instruction(inout Observation state,Words input,Instruction inst,Host host) on cpu
     requires nonzero(host.operand) requires nonzero(host.extension) requires nonzero(host.append) {
     u64 start = state.cursor;
-    if (start >= input.count) { return Step::InstructionExtent; }
     u64 length = u64(word(input,start) >> 16);
-    if (length > input.count - start) { return Step::InstructionExtent; }
     u64 end = start + length;
 
     Sink out = Sink(host.instructions,host.append);

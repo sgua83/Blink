@@ -111,6 +111,8 @@ struct Host<'a> {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.spirv_observation::complete_instruction_prefix"]
+    fn complete_instruction_prefix(input: Words) -> u64;
     #[link_name = "bootstrap.spirv_observation::begin"]
     fn begin(state: &mut Observation, input: Words, output: *mut String, append: Append);
     #[link_name = "bootstrap.spirv_observation::write_instruction"]
@@ -255,8 +257,7 @@ impl Consumer for Query {
         };
         let reason = match status {
             0 => return Action::Continue,
-            1 => "instruction extends past the original module",
-            2 => "decoded operand is outside its original instruction",
+            1 => "decoded operand is outside its original instruction",
             _ => "decoded operands do not cover the original instruction",
         };
         Action::Error(Box::new(DecodeError {
@@ -269,20 +270,28 @@ impl Consumer for Query {
 /// Reads every original instruction in order. The grammar decoder and the
 /// original words are borrowed synchronously by the Blink output writer.
 pub fn module_json(input: &[u32]) -> Result<String, DecodeError> {
+    let words = Words { data: input.as_ptr(), count: input.len() as u64 };
+    let prefix = unsafe { complete_instruction_prefix(words) };
     let mut query = Query {
-        input: Words { data: input.as_ptr(), count: input.len() as u64 },
+        input: Words { count: prefix, ..words },
         state: Observation::default(),
         header: false,
         output: String::new(),
         instructions: String::new(),
     };
-    rspirv::binary::parse_words(input, &mut query).map_err(|error| DecodeError {
+    rspirv::binary::parse_words(&input[..prefix as usize], &mut query).map_err(|error| DecodeError {
         offset_words: match error {
             rspirv::binary::ParseState::HeaderIncorrect | rspirv::binary::ParseState::EndiannessUnsupported => Some(0),
             _ => query.header.then_some(query.state.cursor as usize),
         },
         reason: error.to_string(),
     })?;
+    if prefix != words.count {
+        return Err(DecodeError {
+            offset_words: Some(prefix as usize),
+            reason: "instruction extends past the original module".into(),
+        });
+    }
     unsafe { end(&mut query.output, Text::new(&query.instructions), append) };
     Ok(query.output)
 }
