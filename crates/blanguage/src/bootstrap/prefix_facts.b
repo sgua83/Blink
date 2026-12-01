@@ -751,3 +751,130 @@ extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count
     fact_tree_clear(address_of(canonical));
     return PrefixDeclarationProblem(0u64, BindProblem::None);
 }
+
+u8 element_path_byte(Text path,u64 at) on cpu {
+    return unsafe_position<u8>(unsafe_address(address_bits(path.bytes)+at));
+}
+
+Text element_path_slice(Text path,u64 at,u64 end) on cpu {
+    return Text(unsafe_address(address_bits(path.bytes)+at),end-at);
+}
+
+extern "C" ElementDeclaration bind_element_declaration(address rows, u64 count, u64 first,
+    address context, ElementDeclarationHost host) on cpu
+    requires nonzero(host.read) requires nonzero(host.dataset) requires nonzero(host.member)
+    requires nonzero(host.selected) requires nonzero(host.component_u32) {
+    u64 index = first;
+    while (index < count) {
+        let declaration = host.read(rows,index);
+        if (declaration.predicate != PrefixPredicate::Index
+            && declaration.predicate != PrefixPredicate::Range
+            && declaration.predicate != PrefixPredicate::Nonzero) {
+            index += 1u64;
+            continue;
+        }
+        if (declaration.kind != 0) {
+            return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Output);
+        }
+
+        let path = declaration.data;
+        u64 root_end = 0u64;
+        while (root_end + 2u64 < path.length) {
+            if (element_path_byte(path,root_end) == 91
+                && element_path_byte(path,root_end+1u64) == 42
+                && element_path_byte(path,root_end+2u64) == 93) { break; }
+            root_end += 1u64;
+        }
+        if (root_end + 2u64 >= path.length) {
+            return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Path);
+        }
+
+        let dataset = host.dataset(context,element_path_slice(path,0u64,root_end),1);
+        if (dataset.found == 0) {
+            return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Resource);
+        }
+        if (dataset.readable == 0) {
+            return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Access);
+        }
+
+        u64 start = root_end + 3u64;
+        u64 end = start;
+        while (end < path.length) {
+            if (element_path_byte(path,end) == 46) {
+                if (end != start && host.member(context,element_path_slice(path,start,end),index) == 0) {
+                    return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Member);
+                }
+                start = end + 1u64;
+            }
+            end += 1u64;
+        }
+        if (end != start && host.member(context,element_path_slice(path,start,end),index) == 0) {
+            return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::Member);
+        }
+
+        u64 target = 0u64;
+        if (declaration.predicate == PrefixPredicate::Index) {
+            let layout = host.selected(context);
+            if (layout.numeric == 0) {
+                return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::IndexType);
+            }
+            u64 component = 0u64;
+            while (component < layout.components) {
+                if (host.component_u32(context,component) == 0) {
+                    return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::IndexType);
+                }
+                component += 1u64;
+            }
+            let resource = host.dataset(context,declaration.count,0);
+            if (resource.found == 0) {
+                return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::IndexTarget);
+            }
+            target = resource.binding;
+        }
+        return ElementDeclaration(index,dataset.binding,target,ElementDeclarationState::Ready);
+    }
+    return ElementDeclaration(index,0u64,0u64,ElementDeclarationState::End);
+}
+
+extern "C" u64 order_element_requirements(address facts,u64 count,ElementOrderHost host) on cpu
+    requires nonzero(host.before) requires nonzero(host.swap) {
+    if (count < 2u64) { return count; }
+    let heap = GetProcessHeap();
+    let indices = HeapAlloc(heap,0,count*size_of<u64>());
+    if (indices == address()) { abort(); }
+    u64 at = 0u64;
+    while (at < count) {
+        unsafe_position<u64>(unsafe_address(address_bits(indices)+at*size_of<u64>())) = at;
+        at += 1u64;
+    }
+    sort_rows<u64>(indices,count,facts,host.before);
+
+    at = 0u64;
+    while (at < count) {
+        u64 slot = at;
+        address entry = unsafe_address(address_bits(indices)+slot*size_of<u64>());
+        u64 next = unsafe_position<u64>(entry);
+        while (next != at) {
+            host.swap(facts,slot,next);
+            unsafe_position<u64>(entry) = slot;
+            slot = next;
+            entry = unsafe_address(address_bits(indices)+slot*size_of<u64>());
+            next = unsafe_position<u64>(entry);
+        }
+        unsafe_position<u64>(entry) = slot;
+        at += 1u64;
+    }
+    HeapFree(heap,0,indices);
+
+    u64 unique = 1u64;
+    u64 read = 1u64;
+    while (read < count) {
+        u64 prior = unique - 1u64;
+        if (host.before(address_of(prior),address_of(read),facts)) {
+            if (unique != read) { host.swap(facts,unique,read); }
+            unique += 1u64;
+        }
+        read += 1u64;
+    }
+    return unique;
+}

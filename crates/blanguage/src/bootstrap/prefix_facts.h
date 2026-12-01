@@ -182,3 +182,39 @@ extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count
     address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
     cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit);
+
+enum ElementDeclarationState:u32 {
+    End=0; Ready=1; Output=2; Path=3; Resource=4; Access=5;
+    Member=6; IndexType=7; IndexTarget=8;
+};
+
+struct ElementDeclaration {
+    u64 index;
+    u64 binding;
+    u64 target;
+    ElementDeclarationState state;
+};
+
+struct ElementDataset { u64 binding; u32 found; u32 readable; };
+struct ElementType { u64 components; u32 numeric; };
+
+struct ElementDeclarationHost {
+    cfn<PrefixDeclaration,address,u64> read;
+    cfn<ElementDataset,address,Text,u32> dataset;
+    cfn<u32,address,Text,u64> member;
+    cfn<ElementType,address> selected;
+    cfn<u32,address,u64> component_u32;
+};
+
+extern "C" ElementDeclaration bind_element_declaration(address rows, u64 count, u64 first,
+    address context, ElementDeclarationHost host) on cpu
+    requires nonzero(host.read) requires nonzero(host.dataset) requires nonzero(host.member)
+    requires nonzero(host.selected) requires nonzero(host.component_u32);
+
+struct ElementOrderHost {
+    cfn<bool,address,address,address> before;
+    cfn<void,address,u64,u64> swap;
+};
+
+extern "C" u64 order_element_requirements(address facts,u64 count,ElementOrderHost host) on cpu
+    requires nonzero(host.before) requires nonzero(host.swap);

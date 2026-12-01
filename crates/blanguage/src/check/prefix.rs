@@ -346,9 +346,9 @@ unsafe extern "C" fn read_prefix_declaration(rows: *const c_void, index: u64) ->
         ContractPredicate::Prefix { data, count, field } =>
             (PrefixPredicate::Prefix, data.as_str(), count.as_str(), field.as_str()),
         ContractPredicate::SameLength { .. } => (PrefixPredicate::SameLength, "", "", ""),
-        ContractPredicate::Index { .. } => (PrefixPredicate::Index, "", "", ""),
-        ContractPredicate::Range { .. } => (PrefixPredicate::Range, "", "", ""),
-        ContractPredicate::Nonzero(_) => (PrefixPredicate::Nonzero, "", "", ""),
+        ContractPredicate::Index { value, resource } => (PrefixPredicate::Index, value.as_str(), resource.as_str(), ""),
+        ContractPredicate::Range { value, .. } => (PrefixPredicate::Range, value.as_str(), "", ""),
+        ContractPredicate::Nonzero(value) => (PrefixPredicate::Nonzero, value.as_str(), "", ""),
         _ => (PrefixPredicate::Other, "", "", ""),
     };
     PrefixDeclaration { data: data.into(), count: count.into(), field: field.into(), kind: row.kind, predicate }
@@ -448,65 +448,168 @@ pub(super) fn proved_guarantees(
     Ok(output)
 }
 
-pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env: &BTreeMap<String, Root>, instance:&crate::generics::Instance, contracts: &[FunctionContract]) -> Result<Vec<ElementFact>> {
-    let d=&instance.definition;
+#[repr(u32)]
+enum ElementDeclarationState { End, Ready, Output, Path, Resource, Access, Member, IndexType, IndexTarget }
+
+#[repr(C)]
+struct ElementDeclaration {
+    index: u64,
+    binding: u64,
+    target: u64,
+    state: ElementDeclarationState,
+}
+
+#[repr(C)]
+struct ElementDataset { binding: u64, found: u32, readable: u32 }
+
+#[repr(C)]
+struct ElementType { components: u64, numeric: u32 }
+
+#[repr(C)]
+struct ElementDeclarationHost {
+    read: unsafe extern "C" fn(*const c_void, u64) -> PrefixDeclaration,
+    dataset: unsafe extern "C" fn(*mut c_void, ContractText, u32) -> ElementDataset,
+    member: unsafe extern "C" fn(*mut c_void, ContractText, u64) -> u32,
+    selected: unsafe extern "C" fn(*const c_void) -> ElementType,
+    component_u32: unsafe extern "C" fn(*const c_void, u64) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::bind_element_declaration"]
+    fn bind_element_declaration(rows: *const c_void, count: u64, index: u64,
+        context: *mut c_void, host: ElementDeclarationHost) -> ElementDeclaration;
+}
+
+struct ElementBinding<'a> {
+    buffers: &'a [Buffer],
+    env: &'a BTreeMap<String, Root>,
+    source: &'a Source,
+    contracts: &'a [FunctionContract],
+    projected: Option<(Ty, Vec<usize>)>,
+    diagnostic: Option<crate::ast::Diagnostic>,
+}
+
+unsafe extern "C" fn element_dataset(context: *mut c_void, text: ContractText, project: u32) -> ElementDataset {
+    let context = unsafe { &mut *context.cast::<ElementBinding<'_>>() };
+    let Some(Root::Data(binding, access)) = context.env.get(unsafe { text.as_str() }) else {
+        return ElementDataset { binding: 0, found: 0, readable: 0 };
+    };
+    let readable = access.reads() && *access != Access::Atomic;
+    if project != 0 && readable {
+        let ty = context.buffers[*binding].ty.clone();
+        let components = (0..ty.components.len()).collect();
+        context.projected = Some((ty, components));
+    }
+    ElementDataset { binding: *binding as u64, found: 1, readable: u32::from(readable) }
+}
+
+unsafe extern "C" fn element_member(context: *mut c_void, field: ContractText, row: u64) -> u32 {
+    let context = unsafe { &mut *context.cast::<ElementBinding<'_>>() };
+    let (ty, components) = context.projected.as_mut().unwrap();
+    match member_type(ty, unsafe { field.as_str() }, context.source, context.contracts[row as usize].span) {
+        Ok((selected, indices)) => {
+            *components = indices.into_iter().map(|index| components[index]).collect();
+            *ty = selected;
+            1
+        }
+        Err(diagnostic) => {
+            context.diagnostic = Some(diagnostic);
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn element_selected(context: *const c_void) -> ElementType {
+    let binding = unsafe { &*context.cast::<ElementBinding<'_>>() };
+    let (ty, _) = binding.projected.as_ref().unwrap();
+    ElementType { components: ty.components.len() as u64, numeric: u32::from(ty.is_numeric()) }
+}
+
+unsafe extern "C" fn element_component_u32(context: *const c_void, index: u64) -> u32 {
+    let binding = unsafe { &*context.cast::<ElementBinding<'_>>() };
+    let (ty, _) = binding.projected.as_ref().unwrap();
+    u32::from(ty.components[index as usize].0 == Scalar::U32)
+}
+
+#[repr(C)]
+struct ElementOrderHost {
+    before: unsafe extern "C" fn(*const u64, *const u64, *const c_void) -> bool,
+    swap: unsafe extern "C" fn(*mut c_void, u64, u64),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::order_element_requirements"]
+    fn order_element_requirements(facts: *mut c_void, count: u64, host: ElementOrderHost) -> u64;
+}
+
+unsafe extern "C" fn element_before(first: *const u64, second: *const u64, facts: *const c_void) -> bool {
+    let facts = unsafe { &*facts.cast::<Vec<ElementFact>>() };
+    facts[unsafe { *first } as usize] < facts[unsafe { *second } as usize]
+}
+
+unsafe extern "C" fn swap_elements(facts: *mut c_void, first: u64, second: u64) {
+    unsafe { &mut *facts.cast::<Vec<ElementFact>>() }.swap(first as usize, second as usize);
+}
+
+pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env: &BTreeMap<String, Root>, instance: &crate::generics::Instance, contracts: &[FunctionContract]) -> Result<Vec<ElementFact>> {
+    let d = &instance.definition;
+    let mut context = ElementBinding { buffers, env, source: &d.source, contracts, projected: None, diagnostic: None };
     let mut requirements = Vec::new();
-    for contract in contracts {
-        let value = match &contract.predicate {
-            ContractPredicate::Nonzero(value) | ContractPredicate::Index { value, .. } | ContractPredicate::Range { value, .. } => value,
-            _ => continue,
+    let mut index = 0;
+    loop {
+        let declaration = unsafe { bind_element_declaration(contracts.as_ptr().cast(), contracts.len() as u64, index,
+            std::ptr::from_mut(&mut context).cast(), ElementDeclarationHost {
+                read: read_prefix_declaration, dataset: element_dataset, member: element_member,
+                selected: element_selected, component_u32: element_component_u32,
+            }) };
+        use ElementDeclarationState as State;
+        let error = match declaration.state {
+            State::End => break,
+            State::Ready => None,
+            State::Output => Some("整域字段值条件声明实际输入前提；输出由完整真实写入推导"),
+            State::Path => Some("整域字段值条件需要实际dataset共同元素的[*]字段选择"),
+            State::Resource => Some("整域字段值条件需要实际dataset共同元素源"),
+            State::Access => Some("共同输入字段需要普通read或inout访问"),
+            State::Member => return Err(context.diagnostic.take().unwrap()),
+            State::IndexType => Some("index字段需要u32标量或向量分量"),
+            State::IndexTarget => Some("整域index需要独立dataset目标"),
         };
-        if contract.kind != ContractKind::Requires {
-            return d.source.fail(contract.span, "B225", "整域字段值条件声明实际输入前提；输出由完整真实写入推导");
-        }
-        let Some((root, fields)) = value.split_once("[*]") else {
-            return d.source.fail(contract.span, "B225", "整域字段值条件需要实际dataset共同元素的[*]字段选择");
-        };
-        let Some(Root::Data(binding, access)) = env.get(root) else {
-            return d.source.fail(contract.span, "B225", "整域字段值条件需要实际dataset共同元素源");
-        };
-        if !access.reads() || *access == Access::Atomic {
-            return d.source.fail(contract.span, "B225", "共同输入字段需要普通read或inout访问");
-        }
-        let mut ty = buffers[*binding].ty.clone();
-        let mut components: Vec<_> = (0..ty.components.len()).collect();
-        for field in fields.trim_start_matches('.').split('.').filter(|field| !field.is_empty()) {
-            let (selected, indices) = member_type(&ty, field, &d.source, contract.span)?;
-            components = indices.iter().map(|&i| components[i]).collect();
-            ty = selected;
-        }
+        let contract = &contracts[declaration.index as usize];
+        if let Some(error) = error { return d.source.fail(contract.span, "B225", error); }
+
+        let (ty, components) = context.projected.take().unwrap();
+        let binding = declaration.binding as usize;
+        let data = &buffers[binding].ty;
         match &contract.predicate {
             ContractPredicate::Nonzero(_) => {
                 contracts::validate_nonzero_type(&ty, &d.source, contract.span)?;
                 let mut proof = bounds::Proof::default();
                 for component in components { proof.mark_nonzero(component); }
-                requirements.extend(proof.element_ranges(*binding, &buffers[*binding].ty)
-                    .into_iter().map(ElementFact::Range));
+                requirements.extend(proof.element_ranges(binding, data).into_iter().map(ElementFact::Range));
             }
-            ContractPredicate::Index { resource, .. } => {
-                if !ty.is_numeric() || ty.components.iter().any(|(scalar, _)| *scalar != Scalar::U32) {
-                    return d.source.fail(contract.span, "B225", "index字段需要u32标量或向量分量");
-                }
-                let Some(Root::Data(target, _)) = env.get(resource) else {
-                    return d.source.fail(contract.span, "B225", "整域index需要独立dataset目标");
-                };
+            ContractPredicate::Index { .. } => {
+                let target = declaration.target as usize;
                 requirements.extend(components.into_iter().map(|component| ElementFact::Index {
-                    binding: *binding, offset: buffers[*binding].ty.components[component].1, target: *target,
+                    binding, offset: data.components[component].1, target,
                 }));
             }
             ContractPredicate::Range { intervals, .. } => {
                 let scalar = bounds::range_scalar(&ty, &d.source, contract.span)?;
-                let constants = unsafe { world.call(outputs::range_constants(world,instance.into(),&LexicalScope::Function(instance.clone()),Some(scalar),intervals,contract.span)).await }?;
+                let constants = unsafe { world.call(outputs::range_constants(world, instance.into(),
+                    &LexicalScope::Function(instance.clone()), Some(scalar), intervals, contract.span)).await }?;
                 let intervals = bounds::numeric_intervals(scalar, constants.iter().map(|(a,b)| (a.bits[0],b.bits[0])), &d.source, contract.span)?;
                 requirements.extend(components.into_iter().map(|component| ElementFact::Range(ElementRange {
-                    binding: *binding, offset: buffers[*binding].ty.components[component].1, scalar, intervals: intervals.clone(), known_bits:(0,0),
+                    binding, offset: data.components[component].1, scalar, intervals: intervals.clone(), known_bits: (0,0),
                 })));
             }
             _ => unreachable!(),
         }
+        index = declaration.index + 1;
     }
-    requirements.sort();
-    requirements.dedup();
+    let count = requirements.len() as u64;
+    let unique = unsafe { order_element_requirements(std::ptr::from_mut(&mut requirements).cast(), count,
+        ElementOrderHost { before: element_before, swap: swap_elements }) };
+    requirements.truncate(unique as usize);
     Ok(requirements)
 }
 impl Facts {
