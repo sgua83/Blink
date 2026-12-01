@@ -7,8 +7,6 @@ use super::{PAGE_BYTES, PREFIX_LEVELS, SCAN_WIDTH, ProgramImage, ShaderCode, Sta
 #[path = "program.rs"]
 pub(crate) mod program;
 pub use program::compile_program;
-#[path = "tile.rs"]
-mod tile;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
     Main,
@@ -212,6 +210,21 @@ struct ShaderConstantPool {
 
 #[repr(C)]
 #[derive(Default)]
+struct EmitStorage {
+    data: *mut std::ffi::c_void,
+    capacity: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ShaderTileState {
+    components: EmitStorage,
+    lane: u32,
+    length: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct ShaderStreams {
     definitions: ShaderWordStream,
     decorations: ShaderWordStream,
@@ -225,6 +238,8 @@ struct ShaderStreams {
     ray_base: u32,
     scalar_types: ShaderScalarTypes,
     constants: ShaderConstantPool,
+    tile: ShaderTileState,
+    rejection: BlockRejection,
     index: u32,
 }
 
@@ -308,7 +323,7 @@ unsafe extern "C" fn texture_declaration(
 
 #[repr(C)]
 struct ScalarHost {
-    context: *mut std::ffi::c_void,
+    context: *const std::ffi::c_void,
     streams: *mut ShaderStreams,
 }
 
@@ -364,49 +379,48 @@ struct ControlWords {
     reaches_next: u32,
 }
 
+#[derive(Default)]
 #[repr(u32)]
-enum BlockFlow { Error, #[allow(dead_code)] Stop, Next }
-
-#[repr(C)]
-struct StructuredHost {
-    context: StructuredContext,
-    streams: *mut ShaderStreams,
+#[allow(dead_code)] // The B block emitter stores the diagnostic in the shader state.
+enum BlockRejection {
+    #[default]
+    None,
+    Print,
+    CpuCall,
+    CpuTexture,
+    CpuAddress,
+    CpuFunction,
+    FloatMath,
+    AtomicAddress,
 }
 
-struct StructuredEmission<'a, 'program> {
-    emitter: &'a mut Emitter<'program>,
-    error: Option<&'static str>,
-}
-
-impl StructuredEmission<'_, '_> {
-    fn host(&mut self) -> StructuredHost {
-        let streams = self.emitter.streams;
-        StructuredHost {
-            context: std::ptr::from_mut(self).cast(),
-            streams,
-        }
+impl BlockRejection {
+    fn message(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::None => return None,
+            Self::Print => "GPU 后端不能执行 CPU 标准输出",
+            Self::CpuCall => "GPU 后端不能执行普通 CPU ABI 调用或其函数退出",
+            Self::CpuTexture => "CPU纹理降低指令不能进入SPIR-V",
+            Self::CpuAddress => "CPU原生位置地址不能在GPU内核中使用",
+            Self::AtomicAddress => "GPU原子不能使用CPU原生地址",
+            Self::CpuFunction => "CPU函数符号地址不能在GPU内核中生成",
+            Self::FloatMath => "GPU f64 超越函数尚未实现；GLSL.std.450 对应指令不接受64位浮点，不能隐式降低精度",
+        })
     }
 }
-
-type StructuredContext = *mut std::ffi::c_void;
-// The B block emitter selects each operation. These callbacks borrow the corresponding
-// payload or resolve its operands in the original emitter and invoke a single encoder.
-#[repr(u32)]
-#[allow(dead_code)] // Selected by the B block emitter.
-enum BlockRejection { Print, CpuCall, CpuTexture, CpuAddress, CpuFunction, FloatMath, AtomicAddress }
 
 #[repr(C)]
 struct BlockValues {
     registers: *mut u32,
+    count: usize,
     scalars: ScalarHost,
-    scalar: unsafe extern "C" fn(*mut std::ffi::c_void, Reg) -> ScalarCode,
+    scalar: unsafe extern "C" fn(*const std::ffi::c_void, Reg) -> ScalarCode,
     binary: unsafe extern "C" fn(*const BinaryOp) -> ScalarBinaryOp,
-    index: u32,
     extended_set: u32,
 }
 
-unsafe extern "C" fn value_scalar(context: *mut std::ffi::c_void, register: Reg) -> ScalarCode {
-    unsafe { &*context.cast::<Emitter<'_>>() }.registers[register].into()
+unsafe extern "C" fn value_scalar(context: *const std::ffi::c_void, register: Reg) -> ScalarCode {
+    unsafe { *context.cast::<Scalar>().add(register) }.into()
 }
 
 unsafe extern "C" fn value_binary(op: *const BinaryOp) -> ScalarBinaryOp {
@@ -428,15 +442,31 @@ struct TextureSampling {
 }
 
 #[repr(C)]
+struct TilePlanes {
+    narrow: u32,
+    narrow_pointer: u32,
+    wide: u32,
+    wide_pointer: u32,
+}
+
+#[repr(C)]
+struct TileStorage {
+    placed: Span,
+    tiles: Span,
+    planes: TilePlanes,
+    width: u32,
+    data_words: u32,
+}
+
+#[repr(C)]
 struct BlockHost {
     ir: dataflow::Host,
     values: BlockValues,
     paging: PageInputs,
-    tile: tile::TileStorage,
+    tile: TileStorage,
     subgroup: BlockSubgroup,
     textures: TextureSampling,
     rays: Span,
-    reject: unsafe extern "C" fn(StructuredContext, BlockRejection) -> BlockFlow,
 }
 
 fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
@@ -445,35 +475,30 @@ fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
         ir: dataflow::HOST,
         values: BlockValues {
             registers: emitter.regs.as_mut_ptr(),
-            scalars: emitter.scalar_host(),
+            count: emitter.regs.len(),
+            scalars: ScalarHost { context: emitter.registers.as_ptr().cast(), streams: emitter.streams },
             scalar: value_scalar,
             binary: value_binary,
-            index: emitter.index(),
             extended_set: emitter.ext,
         },
         paging: emitter.page_inputs(0, 0, None, 0),
-        tile: emitter.tile_storage(),
+        tile: TileStorage {
+            placed: Span::slice(emitter.tile_layout),
+            tiles: Span::slice(&emitter.stage.tiles),
+            planes: TilePlanes {
+                narrow: emitter.tile_shared, narrow_pointer: emitter.tile_pointer,
+                wide: emitter.tile_shared64, wide_pointer: emitter.tile_pointer64,
+            },
+            width: emitter.workgroup_width,
+            data_words: emitter.tile_data_words,
+        },
         subgroup: BlockSubgroup { lane, size, id, ballot_type: emitter.ballot_type },
-        reject: block_reject,
         textures: TextureSampling {
             bindings: emitter.program.textures.as_ptr().cast(),
             declaration: texture_declaration,
         },
         rays: Span::slice(emitter.ray_queries),
     }
-}
-
-unsafe extern "C" fn block_reject(context: StructuredContext, rejection: BlockRejection) -> BlockFlow {
-    unsafe { &mut *context.cast::<StructuredEmission<'_, '_>>() }.error = Some(match rejection {
-        BlockRejection::Print => "GPU 后端不能执行 CPU 标准输出",
-        BlockRejection::CpuCall => "GPU 后端不能执行普通 CPU ABI 调用或其函数退出",
-        BlockRejection::CpuTexture => "CPU纹理降低指令不能进入SPIR-V",
-        BlockRejection::CpuAddress => "CPU原生位置地址不能在GPU内核中使用",
-        BlockRejection::AtomicAddress => "GPU原子不能使用CPU原生地址",
-        BlockRejection::CpuFunction => "CPU函数符号地址不能在GPU内核中生成",
-        BlockRejection::FloatMath => "GPU f64 超越函数尚未实现；GLSL.std.450 对应指令不接受64位浮点，不能隐式降低精度",
-    });
-    BlockFlow::Error
 }
 
 #[repr(u32)]
@@ -520,8 +545,6 @@ unsafe extern "C" {
     fn end_shader_body(body: *mut u32) -> ControlWords;
     #[link_name = "bootstrap.spirv_envelope::plain_store"]
     fn plain_store(body: *mut u32, at: u64, pointer: u32, value: u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::emit_instruction_block"]
-    fn emit_instruction_block(code: Span, host: StructuredHost, emit: BlockHost) -> BlockFlow;
     #[link_name = "bootstrap.spirv_envelope::shader_scalars"]
     fn shader_scalars(float64: u32, integer8: u32, integer16: u32, streams: *mut ShaderStreams) -> u32;
 }
@@ -584,9 +607,6 @@ struct Emitter<'a> {
     tile_shared: u32,
     tile_pointer: u32,
     tile_data_words: u32,
-    tile_tree_components: Vec<tile::TreeComponent>,
-    tile_length: u32,
-    tile_lane: u32,
 }
 impl<'ir> Emitter<'ir> {
     fn id(&mut self) -> u32 {
@@ -594,15 +614,6 @@ impl<'ir> Emitter<'ir> {
     }
     fn next_id(&self) -> u32 {
         unsafe { (*self.streams).next_id }
-    }
-    fn index(&self) -> u32 {
-        unsafe { (*self.streams).index }
-    }
-    fn current_label(&self) -> u32 {
-        unsafe { (*self.streams).current_label }
-    }
-    fn set_current_label(&mut self, label: u32) {
-        unsafe { (*self.streams).current_label = label; }
     }
     fn scalar_type(&self, scalar: Scalar) -> u32 {
         let types = unsafe { &(*self.streams).scalar_types.types };
@@ -616,13 +627,6 @@ impl<'ir> Emitter<'ir> {
     }
     fn resource_ids(&self) -> &ShaderResourceIds {
         unsafe { &(*self.streams).resource_ids }
-    }
-    fn buffer_descriptors(&self) -> &[u32] {
-        let resources = unsafe { &(*self.streams).resources };
-        if resources.pages == 0 {
-            return &[];
-        }
-        unsafe { std::slice::from_raw_parts(resources.data, resources.pages) }
     }
     fn physical_pointer(&self, scalar: Scalar) -> u32 {
         unsafe { shader_physical_pointer(self.streams, scalar.into()) }
@@ -711,13 +715,6 @@ impl<'ir> Emitter<'ir> {
     fn ty(&self, r: Reg) -> u32 {
         self.scalar_type(self.registers[r])
     }
-    fn scalar_host(&mut self) -> ScalarHost {
-        ScalarHost {
-            context: std::ptr::from_mut(self).cast(),
-            streams: self.streams,
-        }
-    }
-
     fn page_inputs(&self, descriptor: u32, index: u32, word: Option<u32>, extra: u32) -> PageInputs {
         PageInputs {
             descriptor_pointer: self.resource_ids().table_pointer,
@@ -733,14 +730,6 @@ impl<'ir> Emitter<'ir> {
         let reaches_next = emitted.reaches_next != 0;
         unsafe { finish_control_words(self.streams, emitted); }
         reaches_next
-    }
-
-    fn block(&mut self, code: &[Inst]) -> Result<bool, &'static str> {
-        let mut emission = StructuredEmission { emitter: self, error: None };
-        let host = emission.host();
-        let block = block_host(emission.emitter);
-        let flow = unsafe { emit_instruction_block(Span::slice(code), host, block) };
-        emission.error.map_or(Ok(matches!(flow, BlockFlow::Next)), Err)
     }
 
 
@@ -890,18 +879,6 @@ struct ShaderBodyDomain {
 }
 
 #[repr(C)]
-struct ShaderInvocation {
-    count: u32,
-    active: u32,
-    groups: [u32; 2],
-    local: u32,
-    run: u32,
-    end: u32,
-    shared: u32,
-    shared_pointer: u32,
-}
-
-#[repr(C)]
 struct CollectiveComponent {
     scalar: ScalarCode,
     offset: u32,
@@ -915,8 +892,6 @@ unsafe extern "C" fn layout_component(source: *const std::ffi::c_void, index: us
 #[repr(C)]
 struct CustomKernel {
     code: Span,
-    register_types: Span,
-    registers: *mut u32,
     source_fields: Span,
     value_fields: Span,
     invariant_end: usize,
@@ -934,13 +909,11 @@ struct CustomKernel {
 }
 
 impl PreparedReduction<'_> {
-    fn borrow(&self, registers: *mut u32) -> CustomKernel {
+    fn borrow(&self) -> CustomKernel {
         let kernel = &self.kernel;
         let source = self.source;
         CustomKernel {
             code: Span::slice(&kernel.stage.code),
-            register_types: Span::slice(&kernel.stage.registers),
-            registers,
             source_fields: Span::slice(&source.source_ty.components),
             value_fields: Span::slice(&source.ty.components),
             invariant_end: kernel.invariant_end,
@@ -959,10 +932,6 @@ impl PreparedReduction<'_> {
     }
 }
 
-unsafe extern "C" fn custom_scalar(data: *const std::ffi::c_void, index: usize) -> ScalarCode {
-    unsafe { *data.cast::<Scalar>().add(index) }.into()
-}
-
 #[repr(C)]
 struct ShaderBodyInput {
     operation: EntryOperation,
@@ -970,6 +939,7 @@ struct ShaderBodyInput {
     selection: u32,
     scan_local: u32,
     tile_scope: u32,
+    tile_fragments: Span,
     source_operation: Node,
     code: Span,
     custom_kernel: *const CustomKernel,
@@ -978,7 +948,6 @@ struct ShaderBodyInput {
     segment_counter: usize,
     segment_count_word: u32,
     single_group: u32,
-    ir: dataflow::Host,
     selection_source: usize,
     selection_target: usize,
     selection_word: u32,
@@ -994,77 +963,51 @@ struct ShaderBodyInput {
     sort_parameter: usize,
 }
 
-#[allow(dead_code)] // Discriminants are selected by the B stage control.
-#[repr(u32)]
-enum BodyStep { TileInput = 25, TilePhases }
-
-#[repr(u32)]
-enum BodyStepResult { Error, No, Yes }
-
 #[allow(dead_code)]
 #[repr(u32)]
 enum ShaderBodyEnd { Plain, Prepared, BadSortPass, BadSegmentedPass }
 
 #[repr(C)]
-struct ShaderBodySink {
+struct TilePhaseView {
+    code: Span,
+    step: Node,
+    saved: Span,
+}
+
+#[repr(C)]
+struct TilePhaseSource {
     context: *mut std::ffi::c_void,
-    emit: unsafe extern "C" fn(*mut std::ffi::c_void, BodyStep, ShaderInvocation) -> BodyStepResult,
-    block: unsafe extern "C" fn(*mut std::ffi::c_void, Span) -> BlockFlow,
+    load: unsafe extern "C" fn(*mut std::ffi::c_void) -> Span,
+    phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhaseView,
+}
+
+struct ShaderTilePhases<'stage> {
+    stage: &'stage Stage,
+    phases: Vec<TilePhase<'stage>>,
+}
+
+unsafe extern "C" fn load_tile_phases(context: *mut std::ffi::c_void) -> Span {
+    let source = unsafe { &mut *context.cast::<ShaderTilePhases<'_>>() };
+    source.phases = source.stage.tile_phases();
+    Span::slice(&source.phases)
+}
+
+unsafe extern "C" fn tile_phase(phases: *const std::ffi::c_void, index: usize) -> TilePhaseView {
+    let phase = unsafe { &*phases.cast::<TilePhase<'_>>().add(index) };
+    let step = phase.step.map_or(Node::EMPTY, Node::instruction);
+    TilePhaseView { code: Span::slice(phase.code), step, saved: Span::slice(&phase.saved) }
+}
+
+#[repr(C)]
+struct ShaderBodySource {
+    block: BlockHost,
+    phases: TilePhaseSource,
     component: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> CollectiveComponent,
-    scalar: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> ScalarCode,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.spirv_envelope::emit_shader_body"]
-    fn emit_shader_body(input: ShaderBodyInput, sink: ShaderBodySink) -> ShaderBodyEnd;
-}
-
-struct ShaderBodyEmission<'a, 'ir> {
-    emitter: &'a mut Emitter<'ir>,
-    inputs: &'a crate::ir::dataflow::InputFragments,
-    error: Option<&'static str>,
-}
-
-unsafe extern "C" fn shader_body_step(
-    context: *mut std::ffi::c_void, step: BodyStep, invocation: ShaderInvocation,
-) -> BodyStepResult {
-    let emission = unsafe { &mut *context.cast::<ShaderBodyEmission<'_, '_>>() };
-    match emission.emit(step, invocation) {
-        Ok(true) => BodyStepResult::Yes,
-        Ok(false) => BodyStepResult::No,
-        Err(error) => {
-            emission.error = Some(error);
-            BodyStepResult::Error
-        }
-    }
-}
-
-unsafe extern "C" fn shader_body_block(context: *mut std::ffi::c_void, code: Span) -> BlockFlow {
-    let emission = unsafe { &mut *context.cast::<ShaderBodyEmission<'_, '_>>() };
-    match emission.emitter.block(unsafe { code.as_slice() }) {
-        Ok(true) => BlockFlow::Next,
-        Ok(false) => BlockFlow::Stop,
-        Err(error) => {
-            emission.error = Some(error);
-            BlockFlow::Error
-        }
-    }
-}
-
-impl ShaderBodyEmission<'_, '_> {
-    fn emit(&mut self, step: BodyStep, invocation: ShaderInvocation) -> Result<bool, &'static str> {
-        let e = &mut *self.emitter;
-        let ShaderInvocation { count, active, .. } = invocation;
-        match step {
-            BodyStep::TileInput => e.tile_input(count, active, self.inputs),
-            BodyStep::TilePhases => {
-                let phases = e.stage.tile_phases();
-                if phases.is_empty() { return Ok(false); }
-                e.tile_phases(active, phases)?;
-            }
-        }
-        Ok(true)
-    }
+    fn emit_shader_body(input: ShaderBodyInput, sources: ShaderBodySource) -> ShaderBodyEnd;
 }
 
 fn emit_shader(
@@ -1123,9 +1066,6 @@ fn emit_shader(
         tile_shared: 0,
         tile_pointer: 0,
         tile_data_words: 0,
-        tile_tree_components: Vec::new(),
-        tile_length: 0,
-        tile_lane: 0,
     };
     let ProgramShaderFeatures { float64, integer8, integer16, acceleration, descriptor_indexing, .. } = program_features;
     let summary_words = match &stage.operation {
@@ -1239,11 +1179,12 @@ fn emit_shader(
         Operation::SegmentedReduce(reduction) => Some(&reduction.count),
         _ => None,
     };
-    let kernel = reduction.map(|prepared| prepared.borrow(e.regs.as_mut_ptr()));
+    let kernel = reduction.map(PreparedReduction::borrow);
     let input = ShaderBodyInput {
         operation, pass,
         selection: u32::from(stage.selection.is_some()), scan_local,
         tile_scope: u32::from(tile_width.is_some()),
+        tile_fragments: Span::slice(inputs),
         source_operation: Node::operation(&stage.operation),
         code: Span::slice(code),
         custom_kernel: kernel.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
@@ -1251,20 +1192,23 @@ fn emit_shader(
         scan_source: e.execution_buffers.scan_source(),
         segment_counter: segment_count.map_or(0, |count| count.binding),
         segment_count_word: segment_count.map_or(0, |count| count.word),
-        single_group: u32::from(single_group), ir: dataflow::HOST,
+        single_group: u32::from(single_group),
         selection_source, selection_target: e.execution_buffers.selection(), selection_word,
         streams: e.streams, domain, local_input, run: execute, end, shared, shared_pointer,
         rank_inputs: subgroup_inputs, ballot_type, sort_parameter: request.parameter,
     };
-    let mut emission = ShaderBodyEmission {
-        emitter: &mut e, inputs, error: None,
+    let mut phases = ShaderTilePhases { stage, phases: Vec::new() };
+    let sources = ShaderBodySource {
+        block: block_host(&mut e),
+        phases: TilePhaseSource {
+            context: std::ptr::from_mut(&mut phases).cast(),
+            load: load_tile_phases,
+            phase: tile_phase,
+        },
+        component: layout_component,
     };
-    let sink = ShaderBodySink {
-        context: std::ptr::from_mut(&mut emission).cast(), emit: shader_body_step,
-        block: shader_body_block, component: layout_component, scalar: custom_scalar,
-    };
-    let result = unsafe { emit_shader_body(input, sink) };
-    if let Some(error) = emission.error { return Err(error); }
+    let result = unsafe { emit_shader_body(input, sources) };
+    if let Some(error) = shader_streams.rejection.message() { return Err(error); }
     match result {
         ShaderBodyEnd::Plain => finish(e, false),
         ShaderBodyEnd::Prepared => finish(e, true),

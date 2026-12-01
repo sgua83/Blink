@@ -1529,8 +1529,6 @@ extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNE
 const u32 EMIT_HEAP_EXCEPTIONS = 4;
 const u32 HEAP_ZERO_MEMORY = 8;
 
-struct EmitStorage { address data; usize capacity; };
-
 void reserve_emit_storage(inout EmitStorage storage, usize needed, usize stride) on cpu {
     if (needed > storage.capacity) {
         usize capacity = max(needed, max(8u64, storage.capacity * 2u64));
@@ -1563,6 +1561,8 @@ extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu {
     clear_shader_stream(streams.definitions);
     clear_shader_stream(streams.decorations);
     clear_shader_stream(streams.body);
+    release_emit_storage(streams.tile.components);
+    streams.tile = ShaderTileState(EmitStorage(address(), 0u64), 0, 0);
     release_emit_memory(streams.locals.arrays);
     release_emit_memory(streams.locals.slots);
     streams.locals = ShaderLocals(address(), address(), 0u64);
@@ -2089,28 +2089,31 @@ void finish_return_loop(ControlTargets targets, usize first, u32 predecessor, in
     }
 }
 
+BlockFlow reject_shader_block(address streams, BlockRejection rejection) on cpu {
+    unsafe_position<ShaderStreams>(streams).rejection = rejection;
+    return BlockFlow::Error;
+}
+
 BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
-    requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
+    requires nonzero(emit.ir.inspect)
     requires nonzero(emit.textures.declaration)
-    requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary) {
-    address context = host.context;
     ScalarHost memory = emit.values.scalars;
     u32 kind = value.tag;
     if (kind == OP_PRINT) {
-        return emit.reject(context, BlockRejection::Print);
+        return reject_shader_block(host.streams, BlockRejection::Print);
     } else if (kind == OP_INVOKE || kind == OP_RAISE || kind == OP_CLEANUP) {
-        return emit.reject(context, BlockRejection::CpuCall);
+        return reject_shader_block(host.streams, BlockRejection::CpuCall);
     } else if (kind == OP_TEXTURE_SAMPLE) {
         block_texture_sample(value, emit.ir.inspect(value.left), emit.values, emit.textures);
     } else if (kind <= OP_TEXTURE_FETCH) {
-        return emit.reject(context, BlockRejection::CpuTexture);
+        return reject_shader_block(host.streams, BlockRejection::CpuTexture);
     } else if (kind == OP_APPEND) {
         block_append(value, emit.values, emit.paging, emit.subgroup.ballot_type, memory, host);
     } else if (kind == OP_ATOMIC) {
         View target = emit.ir.inspect(value.left);
         if (target.tag != INDEXED_DATA && target.tag != INDEXED_TILE) {
-            return emit.reject(context, BlockRejection::AtomicAddress);
+            return reject_shader_block(host.streams, BlockRejection::AtomicAddress);
         }
         block_atomic(value, target, emit.ir.inspect(value.right), emit, memory);
     } else if (kind == OP_TILE_BARRIER) {
@@ -2123,7 +2126,8 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
         ScalarHost stream = memory;
         u32 type_id = shader_scalar_id(stream.streams, emit.values.scalar(stream.context, value.a));
         u32 result = block_register(emit.values.registers, value.a);
-        u32 id = kind == OP_TILE_LANE ? emit.tile.lane : emit.tile.length;
+        ShaderTileState tile = unsafe_position<ShaderStreams>(stream.streams).tile;
+        u32 id = kind == OP_TILE_LANE ? tile.lane : tile.length;
         address body = reserve_scalar_words(stream.streams, 4u64, 0u64).body;
         finish_shader_body(memory.streams, copy_shader_value(body, 0u64, type_id, result, id));
     } else if (kind == OP_TILE_LOAD) {
@@ -2142,11 +2146,11 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
     } else if (kind == OP_RAY_QUERY) {
         block_ray_query(value, emit.ir.inspect(value.left).first, emit.values, emit.rays, host);
     } else if (kind == OP_POSITION_ADDRESS || kind == OP_BUFFER_STRIDE) {
-        return emit.reject(context, BlockRejection::CpuAddress);
+        return reject_shader_block(host.streams, BlockRejection::CpuAddress);
     } else if (kind == OP_LOAD_INDEXED || kind == OP_STORE_INDEXED) {
         View source = emit.ir.inspect(value.left);
         if (source.tag == INDEXED_POINTER) {
-            return emit.reject(context, BlockRejection::CpuAddress);
+            return reject_shader_block(host.streams, BlockRejection::CpuAddress);
         }
         bool write = kind == OP_STORE_INDEXED;
         if (source.tag == INDEXED_TILE) {
@@ -2174,7 +2178,7 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
             block_physical_access(page, write ? value.b : value.a, write, emit.values, memory);
         }
     } else if (kind == OP_FUNCTION_ADDRESS) {
-        return emit.reject(context, BlockRejection::CpuFunction);
+        return reject_shader_block(host.streams, BlockRejection::CpuFunction);
     } else if (kind == OP_CONSTANT) {
         BuiltinScalar scalar = BuiltinScalar(u32(value.c));
         if (scalar == BuiltinScalar::F32 || scalar == BuiltinScalar::F64) {
@@ -2188,7 +2192,7 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
         u32 type_id = shader_scalar_id(stream.streams, emit.values.scalar(stream.context, value.a));
         u32 result = block_register(emit.values.registers, value.a);
         address body = reserve_scalar_words(stream.streams, 4u64, 0u64).body;
-        u64 length = copy_shader_value(body, 0u64, type_id, result, emit.values.index);
+        u64 length = copy_shader_value(body, 0u64, type_id, result, unsafe_position<ShaderStreams>(host.streams).index);
         finish_scalar_words(emit.values.scalars.streams, ScalarWords(length, 0u64));
     } else if (kind == OP_UNIFORM) {
         block_uniform(value, emit.values);
@@ -2204,7 +2208,7 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
     } else if (kind >= OP_UNARY && kind <= OP_SELECT_VALUE) {
         ScalarWords written = block_calculation(value, emit.values, emit.ir);
         if (kind == OP_MATH && written.body == 0u64) {
-            return emit.reject(context, BlockRejection::FloatMath);
+            return reject_shader_block(host.streams, BlockRejection::FloatMath);
         }
         finish_scalar_words(emit.values.scalars.streams, written);
     }
@@ -2245,9 +2249,8 @@ LoopLabels block_loop_labels(u32 head) on cpu {
 }
 
 BlockFlow emit_block(Span input, inout BlockScratch scratch, StructuredHost host, BlockHost emit) on cpu
-    requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
+    requires nonzero(emit.ir.inspect)
     requires nonzero(emit.textures.declaration)
-    requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary) {
     ScalarHost scalars = emit.values.scalars;
     Span code = input;
@@ -2367,10 +2370,9 @@ BlockFlow emit_block(Span input, inout BlockScratch scratch, StructuredHost host
     return flow;
 }
 
-extern "C" BlockFlow emit_instruction_block(Span code, StructuredHost host, BlockHost emit) on cpu
-    requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
+BlockFlow emit_instruction_block(Span code, StructuredHost host, BlockHost emit) on cpu
+    requires nonzero(emit.ir.inspect)
     requires nonzero(emit.textures.declaration)
-    requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary) {
     BlockScratch scratch = block_scratch();
     BlockFlow flow = emit_block(code, scratch, host, emit);
@@ -2378,10 +2380,9 @@ extern "C" BlockFlow emit_instruction_block(Span code, StructuredHost host, Bloc
     return flow;
 }
 
-extern "C" void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHost host, BlockHost emit) on cpu
-    requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
+void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHost host, BlockHost emit) on cpu
+    requires nonzero(emit.ir.inspect)
     requires nonzero(emit.textures.declaration)
-    requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
     requires nonzero(host.phase) {
     ScalarHost stream = emit.values.scalars;
@@ -4041,7 +4042,7 @@ void pack_record_field(PackedField field, u32 word_type, u32 zero, address packe
     shader_ids(stream.streams, out.next - next);
 }
 
-extern "C" TileInputRange emit_tile_input(TileInputLayout input, TileInputSource source, ScalarHost memory) on cpu {
+void emit_tile_input(TileInputLayout input, TileInputSource source, ScalarHost memory) on cpu {
     ScalarHost stream = memory;
     u32 width = shader_constant(stream.streams, BuiltinScalar::U32, u64(input.width));
     u32 uint_type = shader_scalar_id(stream.streams, BuiltinScalar::U32);
@@ -4123,12 +4124,14 @@ extern "C" TileInputRange emit_tile_input(TileInputLayout input, TileInputSource
         TileCell cell = TileCell(row.unit, u32(row.position), row.part, 1);
         emit_shared_store(cell, input.planes, range.lane, input.width, value, memory);
     }
-    if (!loading) { return TileInputRange(range.lane, range.length, input.label); }
-
-    address merge = reserve_scalar_words(stream.streams, 4u64, 0u64).body;
-    finish_shader_body(memory.streams, next_control_block(end, end, 1, merge).words);
-    tile_workgroup_sync(0x148, memory);
-    return TileInputRange(range.lane, range.length, end);
+    if (loading) {
+        address merge = reserve_scalar_words(stream.streams, 4u64, 0u64).body;
+        finish_shader_body(memory.streams, next_control_block(end, end, 1, merge).words);
+        tile_workgroup_sync(0x148, memory);
+    }
+    unsafe_position<ShaderStreams>(stream.streams).tile.lane = range.lane;
+    unsafe_position<ShaderStreams>(stream.streams).tile.length = range.length;
+    unsafe_position<ShaderStreams>(stream.streams).current_label = end;
 }
 
 void tile_workgroup_sync(u32 semantics_value, ScalarHost memory) on cpu {
@@ -4142,6 +4145,7 @@ void tile_workgroup_sync(u32 semantics_value, ScalarHost memory) on cpu {
 void block_tile_publish(View publication, BlockValues values, TileStorage storage, ScalarHost memory) on cpu
     requires nonzero(values.scalar) {
     ScalarHost stream = memory;
+    u32 lane = unsafe_position<ShaderStreams>(stream.streams).tile.lane;
     address context = stream.context;
     Span registers = publication.first;
     Span offsets = publication.second;
@@ -4156,7 +4160,7 @@ void block_tile_publish(View publication, BlockValues values, TileStorage storag
         u32 word = offset - offset % 4;
         if (packed != 0 && word != packed_word) {
             TileKey key = TileKey(1u64, publication.a, packed_word);
-            emit_shared_store(tile_storage_cell(storage, key), storage.planes, storage.lane, storage.width, packed, memory);
+            emit_shared_store(tile_storage_cell(storage, key), storage.planes, lane, storage.width, packed, memory);
             packed = 0;
         }
         address reg = unsafe_address(address_bits(registers.data) + i * registers.stride);
@@ -4167,7 +4171,7 @@ void block_tile_publish(View publication, BlockValues values, TileStorage storag
         if (width == 64) {
             TileKey key = TileKey(1u64, publication.a, offset);
             TileCell cell = tile_storage_cell(storage, key);
-            if (cell.present != 0) { emit_shared_store(cell, storage.planes, storage.lane, storage.width, raw, memory); }
+            if (cell.present != 0) { emit_shared_store(cell, storage.planes, lane, storage.width, raw, memory); }
         } else {
             u32 raw_type = shader_scalar_id(stream.streams, unsigned_scalar(width));
             packed_word = word;
@@ -4177,7 +4181,7 @@ void block_tile_publish(View publication, BlockValues values, TileStorage storag
     }
     if (packed != 0) {
         TileKey key = TileKey(1u64, publication.a, packed_word);
-        emit_shared_store(tile_storage_cell(storage, key), storage.planes, storage.lane, storage.width, packed, memory);
+        emit_shared_store(tile_storage_cell(storage, key), storage.planes, lane, storage.width, packed, memory);
     }
 }
 
@@ -4279,7 +4283,7 @@ void physical_fields(CollectiveLayout layout, u32 first, ScalarHost host, addres
 }
 
 void tile_collective_layer(u32 stride, u32 padded, u32 down, address components, u32 count,
-    BlockHost emit, ScalarHost memory, StructuredHost control) on cpu {
+    ScalarHost memory, StructuredHost control) on cpu {
     ScalarHost stream = memory;
     u32 selector = shader_constant(stream.streams, BuiltinScalar::U32, u64(stride * 2));
     u32 capacity = shader_constant(stream.streams, BuiltinScalar::U32, u64(padded));
@@ -4288,19 +4292,19 @@ void tile_collective_layer(u32 stride, u32 padded, u32 down, address components,
     u32 scope = shader_constant(stream.streams, BuiltinScalar::U32, 2u64);
     u32 semantics = shader_constant(stream.streams, BuiltinScalar::U32, 0x108u64);
     u32 start = shader_next_id(stream.streams);
+    ShaderTileState tile = unsafe_position<ShaderStreams>(stream.streams).tile;
     TreeLayer input = TreeLayer(shader_scalar_id(stream.streams, BuiltinScalar::U32), shader_scalar_id(stream.streams, BuiltinScalar::Bool),
-        emit.tile.lane, distance, selector, capacity, emit.tile.length, one, scope, semantics, down, start);
+        tile.lane, distance, selector, capacity, tile.length, one, scope, semantics, down, start);
     ScalarStreams words = reserve_scalar_words(stream.streams, 42u64 + 176u64 * u64(count), 3u64 * u64(count));
     StageCursor out = StageCursor(words.body, 0u64, start);
     TreeWords result = stage_tree_layer(out, input, 0, components, count, address(), words.decorations);
     finish_control_words(control.streams, ControlWords(result.body, result.label, 1));
-    finish_scalar_words(emit.values.scalars.streams, ScalarWords(0u64, result.decorations));
+    finish_scalar_words(stream.streams, ScalarWords(0u64, result.decorations));
     shader_ids(stream.streams, result.next - start);
 }
 
 void block_tile_collective(View operation, BlockHost emit, ScalarHost memory, StructuredHost control) on cpu
     requires nonzero(emit.ir.inspect)
-    requires nonzero(emit.tile.components)
     requires nonzero(emit.values.scalar) {
     if (operation.first.count == 0u64) {
         tile_workgroup_sync(0x148, memory);
@@ -4317,7 +4321,11 @@ void block_tile_collective(View operation, BlockHost emit, ScalarHost memory, St
     while (padded_width < u64(storage.width)) { padded_width *= 2u64; }
     u32 padded = u32(padded_width);
     u32 batch = opcode == CollectiveOperation::Sum ? 1 : u32(operation.first.count);
-    address components = storage.components(context, u64(batch));
+    u32 lane = unsafe_position<ShaderStreams>(stream.streams).tile.lane;
+    u32 length = unsafe_position<ShaderStreams>(stream.streams).tile.length;
+    reserve_emit_storage(unsafe_position<ShaderStreams>(stream.streams).tile.components,
+        u64(batch), size_of<TreeComponent>());
+    address components = unsafe_position<ShaderStreams>(stream.streams).tile.components.data;
     usize first = 0u64;
     while (first < operation.first.count) {
         u32 word = storage.data_words;
@@ -4346,15 +4354,15 @@ void block_tile_collective(View operation, BlockHost emit, ScalarHost memory, St
             u32 read = test + 1;
             u32 end = test + 2;
             address branch = shader_body_tail(control.streams, 14u64);
-            finish_control_words(control.streams, open_index_selection(bool_type, test, storage.lane, storage.length, true, read, end, branch));
+            finish_control_words(control.streams, open_index_selection(bool_type, test, lane, length, true, read, end, branch));
             TileKey key = tile_key(storage.tiles, operation.a, offset, emit.ir);
-            u32 input = tile_storage_read(storage, key, storage.lane, 0, scalar, memory);
+            u32 input = tile_storage_read(storage, key, lane, 0, scalar, memory);
             finish_control_words(control.streams, next_control_block(end, end, 1, shader_body_tail(control.streams, 4u64)));
             u32 value = shader_ids(stream.streams, 1);
             address merge = shader_body_tail(control.streams, 7u64);
             finish_control_words(control.streams, ControlWords(phi_two(merge, 0u64, component.raw_type,
                 value, input, read, identity, before), 0, 1));
-            tile_tree_store(component, storage.lane, value, uint_type, memory);
+            tile_tree_store(component, lane, value, uint_type, memory);
 
             if (padded > storage.width) {
                 u32 capacity = shader_constant(stream.streams, BuiltinScalar::U32, u64(padded));
@@ -4362,7 +4370,7 @@ void block_tile_collective(View operation, BlockHost emit, ScalarHost memory, St
                 u32 index = shader_ids(control.streams, 4);
                 u32 pad_end = index + 3;
                 address body = shader_body_tail(control.streams, 19u64);
-                finish_control_words(control.streams, open_tile_padding(uint_type, bool_type, storage.lane, width, capacity,
+                finish_control_words(control.streams, open_tile_padding(uint_type, bool_type, lane, width, capacity,
                     index, index + 1, index + 2, pad_end, body));
                 tile_tree_store(component, index, identity, uint_type, memory);
                 finish_control_words(control.streams, next_control_block(pad_end, pad_end, 1, shader_body_tail(control.streams, 4u64)));
@@ -4371,15 +4379,15 @@ void block_tile_collective(View operation, BlockHost emit, ScalarHost memory, St
         tile_workgroup_sync(0x148, memory);
         u32 stride = 1;
         while (stride < padded) {
-            tile_collective_layer(stride, padded, 0, components, batch, emit, memory, control);
+            tile_collective_layer(stride, padded, 0, components, batch, memory, control);
             stride *= 2;
         }
-        u32 index = storage.lane;
+        u32 index = lane;
         if (operation.c != 0u64) {
             u32 test = shader_ids(control.streams, 3);
             u32 end = test + 2;
             address branch = shader_body_tail(control.streams, 14u64);
-            finish_control_words(control.streams, open_index_selection(bool_type, test, storage.lane, zero, false, test + 1, end, branch));
+            finish_control_words(control.streams, open_index_selection(bool_type, test, lane, zero, false, test + 1, end, branch));
             u32 root = shader_constant(stream.streams, BuiltinScalar::U32, u64(padded - 1));
             for (slot in 0..batch) {
                 TreeComponent component = unsafe_position<TreeComponent>(
@@ -4394,7 +4402,7 @@ void block_tile_collective(View operation, BlockHost emit, ScalarHost memory, St
             tile_workgroup_sync(0x108, memory);
             stride = padded / 2;
             while (stride != 0) {
-                tile_collective_layer(stride, padded, 1, components, batch, emit, memory, control);
+                tile_collective_layer(stride, padded, 1, components, batch, memory, control);
                 stride /= 2;
             }
         } else {
@@ -4761,7 +4769,7 @@ usize collective_register(Span registers, usize index) on cpu {
 }
 
 void custom_pack_values(CustomCollectiveHost host, Span registers, address output, u32 count, ScalarHost memory) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar) {
     ScalarHost stream = memory;
     u32 zero = shader_constant(stream.streams, BuiltinScalar::U32, 0u64);
     u32 word_type = shader_scalar_id(stream.streams, BuiltinScalar::U32);
@@ -4770,8 +4778,8 @@ void custom_pack_values(CustomCollectiveHost host, Span registers, address outpu
     while (index < registers.count && index < host.layout.count) {
         CollectiveComponent component = host.layout.component(host.layout.source, index);
         usize reg = collective_register(registers, index);
-        BuiltinScalar scalar = host.scalar(host.register_types, reg);
-        u32 raw = encode_raw_bits(scalar, block_register(host.registers, reg), memory);
+        BuiltinScalar scalar = host.block.values.scalar(host.block.values.scalars.context, reg);
+        u32 raw = encode_raw_bits(scalar, block_register(host.block.values.registers, reg), memory);
         u32 width = scalar_definition(component.scalar).width;
         u32 raw_type = shader_scalar_id(stream.streams, unsigned_scalar(width));
         pack_record_field(PackedField(raw, component.offset, raw_type, width / 8), word_type, zero, output, memory);
@@ -4780,14 +4788,14 @@ void custom_pack_values(CustomCollectiveHost host, Span registers, address outpu
 }
 
 void custom_read_arguments(CustomCollectiveHost host, Span registers, address values, ScalarHost memory) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar) {
     ScalarHost stream = memory;
     u32 word_type = shader_scalar_id(stream.streams, BuiltinScalar::U32);
     usize index = 0u64;
     while (index < registers.count && index < host.layout.count) {
         CollectiveComponent component = host.layout.component(host.layout.source, index);
         usize reg = collective_register(registers, index);
-        BuiltinScalar scalar = host.scalar(host.register_types, reg);
+        BuiltinScalar scalar = host.block.values.scalar(host.block.values.scalars.context, reg);
         u32 bits = component.offset % 4 * 8;
         address operands = word_at(values, u64(component.offset / 4));
         u32 count = scalar_definition(component.scalar).width > 32 ? 2 : 1;
@@ -4801,25 +4809,28 @@ void custom_read_arguments(CustomCollectiveHost host, Span registers, address va
             operands = address_of(raw);
         }
         emit_payload_load(PayloadShape(PayloadAccess::Words, scalar, BuiltinScalar::U32, count), operands,
-            block_register(host.registers, reg), memory);
+            block_register(host.block.values.registers, reg), memory);
         index += 1u64;
     }
 }
 
 u32 emit_collective_value(CustomCollectiveHost host, Span code, u32 label, address streams) on cpu
-    requires nonzero(host.emit) {
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.scalar) requires nonzero(host.block.values.binary) {
     unsafe_position<ShaderStreams>(streams).current_label = label;
-    if (host.emit(host.context, code) == BlockFlow::Error) { return 0; }
+    if (emit_instruction_block(code, StructuredHost(streams), host.block) == BlockFlow::Error) { return 0; }
     return shader_label(streams);
 }
 
 u32 emit_checked_combine(CustomCollectiveHost host, address left, address right, address result,
     u32 count, u32 label, ScalarHost memory) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     usize reg = host.combine_first;
     while (reg < host.combine_end) {
         u8 defined = unsafe_position<u8>(unsafe_address(address_bits(host.definitions) + reg));
-        if (defined == 0) { put(host.registers, reg, shader_ids(memory.streams, 1)); }
+        if (defined == 0) { put(host.block.values.registers, reg, shader_ids(memory.streams, 1)); }
         reg += 1u64;
     }
     custom_read_arguments(host, host.left, left, memory);
@@ -4831,14 +4842,16 @@ u32 emit_checked_combine(CustomCollectiveHost host, address left, address right,
 }
 
 u32 emit_checked_projection(CustomCollectiveHost host, address values, u32 fields, u32 count, u32 label, ScalarHost memory) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     usize index = 0u64;
     while (index < host.source.count && index < u64(fields)) {
         usize reg = collective_register(host.source, index);
-        BuiltinScalar scalar = host.scalar(host.register_types, reg);
+        BuiltinScalar scalar = host.block.values.scalar(host.block.values.scalars.context, reg);
         BuiltinScalar unit = unsigned_scalar(scalar_definition(scalar).width);
         emit_payload_load(PayloadShape(PayloadAccess::Words, scalar, unit, 1), word_at(values, index),
-            block_register(host.registers, reg), memory);
+            block_register(host.block.values.registers, reg), memory);
         index += 1u64;
     }
     u32 from = emit_collective_value(host, host.project_code, label, memory.streams);
@@ -4889,7 +4902,9 @@ StageWords close_custom_segment(CustomSegmentJoin input, address left, address r
 
 u32 emit_custom_merge(CustomMerge input, address left, address right, address result,
     ScalarHost memory, CustomCollectiveHost host) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     u32 count = input.value_words;
     if (input.tag_words == 0) {
         return emit_checked_combine(host, left, right, result, count, input.label, memory);
@@ -5071,7 +5086,9 @@ void custom_plane_offsets(u32 words, address offsets, ScalarHost stream) on cpu 
 
 u32 emit_custom_tree(CustomTree tree, address own, address workspace,
     ScalarHost memory, CustomCollectiveHost host) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     u32 uint_type = shader_scalar_id(memory.streams, BuiltinScalar::U32);
     u32 bool_type = shader_scalar_id(memory.streams, BuiltinScalar::Bool);
     u32 one = shader_constant(memory.streams, BuiltinScalar::U32, 1u64);
@@ -5427,7 +5444,9 @@ StageWords custom_collective_join(CustomCollectiveJoin input, address values,
 u32 emit_custom_input(CustomInput input, address own, address identity,
     address values, address fields, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.layout.component) requires nonzero(host.layout.component)
-    requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     u32 inactive = emit_collective_value(host, host.identity_code, input.before, memory.streams);
     if (inactive == 0) { return 0; }
     custom_pack_values(host, host.initial, identity, input.value_words, memory);
@@ -6166,7 +6185,9 @@ SummaryRootWords emit_custom_root(PageInputs page, u32 descriptor, u32 word, Sum
 
 u32 emit_custom_prefix_stage(CustomCollective input, CollectiveBindings bindings, NumericDispatch dispatch,
     PageInputs page, u32 value_words, ScalarHost memory, CustomCollectiveHost host) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     ScalarHost stream = memory;
     bool root = input.pass == EntryPass::ScanRootAdd;
     u32 tags = root ? 0 : input.tags;
@@ -6214,7 +6235,9 @@ u32 emit_custom_prefix_stage(CustomCollective input, CollectiveBindings bindings
 
 u32 emit_custom_finish_stage(CustomCollective input, CollectiveBindings bindings, NumericDispatch dispatch,
     PageInputs page, u32 group, u32 value_words, CustomWorkspace slots, ScalarHost memory, CustomCollectiveHost host) on cpu
-    requires nonzero(host.layout.component) requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.layout.component) requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     ScalarHost stream = memory;
     u32 words = value_words + input.tags;
     u64 span = u64(words);
@@ -6314,7 +6337,9 @@ u32 emit_custom_scan_pass(CustomCollective input, CollectiveBindings bindings, N
     PageInputs page, u32 descriptor, CustomPass pass, CustomTree tree, CustomWorkspace slots,
     ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(host.layout.component)
-    requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     bool counted_end = pass.counted && !pass.tail && !pass.publish_only;
     usize binding = counted_end ? input.counter_binding : bindings.summary;
     u32 word = counted_end ? input.counter_word : 0;
@@ -6338,7 +6363,9 @@ u32 emit_custom_scan_pass(CustomCollective input, CollectiveBindings bindings, N
 u32 emit_custom_collective(CustomCollective input, CollectiveSource source_slots,
     NumericDispatch dispatch, PageInputs page, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
-    requires nonzero(host.scalar) requires nonzero(host.emit) {
+    requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
     CollectiveBindings bindings = collective_bindings(memory.streams, source_slots, input.phase != CustomCollectivePhase::Reduce);
     u32 value_words = input.value_bytes / 4 + u32(input.value_bytes % 4 != 0);
     bool counted = input.phase == CustomCollectivePhase::Segmented;
@@ -6847,11 +6874,6 @@ void shader_entry_sort_rank(read ShaderBodyInput input, ShaderInvocation invocat
     unsafe_position<ShaderStreams>(streams).current_label = emitted.label;
 }
 
-BodyStepResult body_step(ShaderBodySink sink, BodyStep action, ShaderInvocation invocation) on cpu
-    requires nonzero(sink.emit) {
-    return sink.emit(sink.context, action, invocation);
-}
-
 extern "C" CollectiveComponent count_component(address source, usize index) on cpu {
     return CollectiveComponent(BuiltinScalar::U32, 0);
 }
@@ -7008,9 +7030,11 @@ Span collective_code_span(Span code, usize first, usize end) on cpu {
     return Span(data, end - first, code.stride);
 }
 
-void shader_custom_body(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation,
+void shader_custom_body(read ShaderBodyInput input, Host ir, ShaderBodySource sources, ShaderInvocation invocation,
     CustomCollectivePhase phase) on cpu
-    requires nonzero(ir.inspect) requires nonzero(sink.block) requires nonzero(sink.component) requires nonzero(sink.scalar) {
+    requires nonzero(ir.inspect) requires nonzero(sources.component)
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary) {
     CustomKernel kernel = unsafe_position<CustomKernel>(input.custom_kernel);
     View source = ir.inspect(input.source_operation);
     View value = ir.inspect(source.left);
@@ -7019,48 +7043,49 @@ void shader_custom_body(read ShaderBodyInput input, Host ir, ShaderBodySink sink
     u32 head_word = has_head ? unsafe_position<u32>(source.second.data) : 0;
     address streams = input.streams;
     ShaderResourceIds ids = unsafe_position<ShaderStreams>(streams).resource_ids;
-    CollectiveLayout fields = CollectiveLayout(kernel.source_fields.data, kernel.source_fields.count, sink.component);
+    CollectiveLayout fields = CollectiveLayout(kernel.source_fields.data, kernel.source_fields.count, sources.component);
     CustomCollective collective = CustomCollective(fields, u32(value.b), input.pass, phase,
         u32(has_head) + u32(counted), input.single_group, kernel.source_word, kernel.target_word,
         head_word, u32(source.d), source.c, ids.push_pointer, ids.push);
     CollectiveSource slots = CollectiveSource(source.a, source.b, input.domain.selection_binding, input.scan_source);
-    usize register_count = kernel.register_types.count;
+    usize register_count = sources.block.values.count;
     usize definition_words = register_count / 4u64 + u64(register_count % 4u64 != 0u64);
     let definitions = allocate_collective_words(definition_words);
     address mask = definitions.value;
     clear_workspace(mask, definition_words);
     reduction_prefix_definitions(collective_code_span(kernel.code, 0u64, kernel.invariant_end), ir, mask);
-    CustomCollectiveHost host = CustomCollectiveHost(sink.context, kernel.registers, kernel.register_types.data, mask,
+    CustomCollectiveHost host = CustomCollectiveHost(sources.block, mask,
         register_count - kernel.combine_registers, register_count,
-        CollectiveLayout(kernel.value_fields.data, kernel.value_fields.count, sink.component),
+        CollectiveLayout(kernel.value_fields.data, kernel.value_fields.count, sources.component),
         collective_code_span(kernel.code, kernel.invariant_end, kernel.initialize_end),
         collective_code_span(kernel.code, kernel.initialize_end, kernel.project_end),
         collective_code_span(kernel.code, kernel.project_end, kernel.code.count),
-        kernel.initial, kernel.source, kernel.projected, kernel.left, kernel.right, kernel.result,
-        sink.scalar, sink.block);
+        kernel.initial, kernel.source, kernel.projected, kernel.left, kernel.right, kernel.result);
     NumericDispatch dispatch = shader_numeric_dispatch(streams, invocation);
     u32 label = emit_custom_collective(collective, slots, dispatch, shader_numeric_page(input, 0),
         ScalarHost(address(), streams), host);
     if (label != 0) { unsafe_position<ShaderStreams>(streams).current_label = label; }
 }
 
-void shader_reduction_entry(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation) on cpu
-    requires nonzero(ir.inspect) requires nonzero(sink.block) requires nonzero(sink.component) requires nonzero(sink.scalar) {
+void shader_reduction_entry(read ShaderBodyInput input, Host ir, ShaderBodySource sources, ShaderInvocation invocation) on cpu
+    requires nonzero(ir.inspect) requires nonzero(sources.component)
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary) {
     ShaderInvocation indexed = invocation;
     if (input.operation == ENTRY_CUSTOM_SEGMENTED) {
         if (input.scan_local != 0) { indexed.local = shader_workgroup_lane(input); }
-        shader_custom_body(input, ir, sink, indexed, CustomCollectivePhase::Segmented);
+        shader_custom_body(input, ir, sources, indexed, CustomCollectivePhase::Segmented);
     } else if (input.operation == ENTRY_SEGMENTED) {
         if (input.pass != EntryPass::ScanAdd && input.scan_local != 0) {
             indexed.local = shader_workgroup_lane(input);
         }
-        shader_segmented(input, ir.inspect(input.source_operation), ir, indexed, sink.component, true);
+        shader_segmented(input, ir.inspect(input.source_operation), ir, indexed, sources.component, true);
     } else {
         indexed.local = shader_workgroup_lane(input);
         if (input.operation == ENTRY_CUSTOM_REDUCE) {
-            shader_custom_body(input, ir, sink, indexed, CustomCollectivePhase::Reduce);
+            shader_custom_body(input, ir, sources, indexed, CustomCollectivePhase::Reduce);
         } else {
-            shader_numeric_reduce(input, indexed, ir, sink.component);
+            shader_numeric_reduce(input, indexed, ir, sources.component);
         }
     }
 }
@@ -7076,8 +7101,10 @@ void shader_compact_entry(read ShaderBodyInput input, Host ir, ShaderInvocation 
     }
 }
 
-ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodySink sink, ShaderInvocation invocation) on cpu
-    requires nonzero(ir.inspect) requires nonzero(sink.block) requires nonzero(sink.component) requires nonzero(sink.scalar) {
+ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodySource sources, ShaderInvocation invocation) on cpu
+    requires nonzero(ir.inspect) requires nonzero(sources.component)
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary) {
     EntryPass pass = input.pass;
     u32 tail = u32(pass == EntryPass::ScanTail);
     u32 root = u32(pass == EntryPass::ScanRootAdd);
@@ -7085,24 +7112,24 @@ ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodyS
         if (input.scan_local != 0) {
             ShaderInvocation indexed = invocation;
             indexed.local = shader_workgroup_lane(input);
-            shader_custom_body(input, ir, sink, indexed, CustomCollectivePhase::Scan);
+            shader_custom_body(input, ir, sources, indexed, CustomCollectivePhase::Scan);
         } else {
-            shader_custom_body(input, ir, sink, invocation, CustomCollectivePhase::ScanAdd);
+            shader_custom_body(input, ir, sources, invocation, CustomCollectivePhase::ScanAdd);
         }
         return ShaderBodyEnd::Plain;
     }
     View source = ir.inspect(input.source_operation);
     if (source.second.count == 0u64) {
-        body_scan(input, invocation, scan_parameters(source, ir), sink.component, input.scan_local, tail, root);
+        body_scan(input, invocation, scan_parameters(source, ir), sources.component, input.scan_local, tail, root);
     } else if (input.scan_local != 0) {
         ShaderInvocation indexed = invocation;
         indexed.local = shader_workgroup_lane(input);
-        shader_segmented(input, source, ir, indexed, sink.component, false);
+        shader_segmented(input, source, ir, indexed, sources.component, false);
     } else if (pass == EntryPass::ScanAdd) {
-        shader_segmented(input, source, ir, invocation, sink.component, false);
+        shader_segmented(input, source, ir, invocation, sources.component, false);
     } else if (pass == EntryPass::ScanRootAdd) {
         open_shader_invocation(input.streams, invocation);
-        shader_numeric_prefix(input, scan_parameters(source, ir), sink.component, 1, 1, u32(ir.inspect(source.left).a));
+        shader_numeric_prefix(input, scan_parameters(source, ir), sources.component, 1, 1, u32(ir.inspect(source.left).a));
         close_shader_invocation(input.streams, invocation, 1);
     } else {
         return ShaderBodyEnd::BadSegmentedPass;
@@ -7110,21 +7137,38 @@ ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodyS
     return ShaderBodyEnd::Plain;
 }
 
-void shader_map_entry(read ShaderBodyInput input, ShaderBodySink sink, ShaderInvocation invocation) on cpu
-    requires nonzero(sink.emit) requires nonzero(sink.block) {
-    if (input.tile_scope != 0) { body_step(sink, BodyStep::TileInput, invocation); }
-    if (body_step(sink, BodyStep::TilePhases, invocation) != BodyStepResult::No) { return; }
-    open_shader_invocation(input.streams, invocation);
+void shader_map_entry(read ShaderBodyInput input, ShaderBodySource sources, ShaderInvocation invocation) on cpu
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
+    requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) {
+    address streams = input.streams;
+    StructuredHost control = StructuredHost(streams);
+    if (input.tile_scope != 0) {
+        u32 index = unsafe_position<ShaderStreams>(streams).index;
+        PageInputs page = shader_entry_page(streams, input.domain.page_bytes, 0, index, 0, 1);
+        address descriptors = unsafe_position<ShaderStreams>(streams).resources.data;
+        TileStorage tile = sources.block.tile;
+        TileInputLayout layout = TileInputLayout(page, descriptors, tile.planes, invocation.count,
+            invocation.active, tile.width, shader_label(streams));
+        emit_tile_input(layout, TileInputSource(tile.placed, input.tile_fragments), ScalarHost(address(), streams));
+    }
+    Span phases = sources.phases.load(sources.phases.context);
+    if (phases.count != 0u64) {
+        emit_tile_phases(invocation.active, control, TilePhaseHost(phases, sources.phases.phase), sources.block);
+        return;
+    }
+    open_shader_invocation(streams, invocation);
     if (input.selection != 0) { shader_selection_index(input); }
-    BlockFlow flow = sink.block(sink.context, input.code);
+    BlockFlow flow = emit_instruction_block(input.code, control, sources.block);
     if (flow != BlockFlow::Error) {
-        close_shader_invocation(input.streams, invocation, u32(flow == BlockFlow::Next));
+        close_shader_invocation(streams, invocation, u32(flow == BlockFlow::Next));
     }
 }
 
-extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
-    requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.block)
-    requires nonzero(sink.component) requires nonzero(sink.scalar) {
+extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySource sources) on cpu
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
+    requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component) {
     EntryPass pass = input.pass;
     u32 gid = shader_invocation_ids(input.streams);
     if (pass == EntryPass::DispatchArguments || pass == EntryPass::SelectionArguments) {
@@ -7133,7 +7177,8 @@ extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink 
     ShaderInvocation invocation = shader_entry_invocation(input, gid);
     if (address_bits(input.custom_kernel) != 0u64) {
         CustomKernel kernel = unsafe_position<CustomKernel>(input.custom_kernel);
-        if (sink.block(sink.context, collective_code_span(kernel.code, 0u64, kernel.invariant_end)) == BlockFlow::Error) {
+        Span invariants = collective_code_span(kernel.code, 0u64, kernel.invariant_end);
+        if (emit_instruction_block(invariants, StructuredHost(input.streams), sources.block) == BlockFlow::Error) {
             return ShaderBodyEnd::Plain;
         }
     }
@@ -7142,15 +7187,15 @@ extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink 
         return ShaderBodyEnd::Plain;
     }
     u32 operation = input.operation;
-    if (operation == ENTRY_SORT) { return shader_sort_entry(input, input.ir, invocation); }
-    if (operation == ENTRY_SCAN || operation == ENTRY_CUSTOM_SCAN) { return shader_scan_entry(input, input.ir, sink, invocation); }
+    if (operation == ENTRY_SORT) { return shader_sort_entry(input, sources.block.ir, invocation); }
+    if (operation == ENTRY_SCAN || operation == ENTRY_CUSTOM_SCAN) { return shader_scan_entry(input, sources.block.ir, sources, invocation); }
     if (operation == ENTRY_REDUCE || operation == ENTRY_CUSTOM_REDUCE ||
         operation == ENTRY_SEGMENTED || operation == ENTRY_CUSTOM_SEGMENTED) {
-        shader_reduction_entry(input, input.ir, sink, invocation);
+        shader_reduction_entry(input, sources.block.ir, sources, invocation);
     } else if (operation == ENTRY_COMPACT) {
-        shader_compact_entry(input, input.ir, invocation);
+        shader_compact_entry(input, sources.block.ir, invocation);
     } else {
-        shader_map_entry(input, sink, invocation);
+        shader_map_entry(input, sources, invocation);
     }
     return ShaderBodyEnd::Plain;
 }

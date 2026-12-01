@@ -67,6 +67,9 @@ struct ShaderScalarTypes {
     array<u32,SHADER_SCALAR_COUNT> pointers;
 };
 struct ShaderConstantPool { address rows; usize slots; usize used; };
+struct EmitStorage { address data; usize capacity; };
+struct ShaderTileState { EmitStorage components; u32 lane; u32 length; };
+enum BlockRejection:u32 { None=0; Print=1; CpuCall=2; CpuTexture=3; CpuAddress=4; CpuFunction=5; FloatMath=6; AtomicAddress=7; };
 struct ShaderStreams {
     ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
     ShaderLocals locals;
@@ -77,6 +80,8 @@ struct ShaderStreams {
     u32 ray_base;
     ShaderScalarTypes scalar_types;
     ShaderConstantPool constants;
+    ShaderTileState tile;
+    BlockRejection rejection;
     u32 index;
 };
 extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
@@ -319,17 +324,13 @@ extern "C" ControlWords open_selection(u32 merge, u32 condition, u32 yes, u32 no
 extern "C" ControlWords next_control_block(u32 target, u32 label, u32 reaches, address body) on cpu;
 // Borrowed original blocks. The host owns instruction storage and word buffers.
 enum BlockFlow:u32 { Error=0; Stop=1; Next=2; };
-struct StructuredHost {
-    address context;
-    address streams;
-};
-enum BlockRejection:u32 { Print=0; CpuCall=1; CpuTexture=2; CpuAddress=3; CpuFunction=4; FloatMath=5; AtomicAddress=6; };
+struct StructuredHost { address streams; };
 struct BlockValues {
     address registers;
+    usize count;
     ScalarHost scalars;
     cfn<BuiltinScalar,address,usize> scalar;
     cfn<BinaryOperation,address> binary;
-    u32 index;
     u32 extended_set;
 };
 struct BlockSubgroup { u32 lane; u32 size; u32 id; u32 ballot_type; };
@@ -343,19 +344,14 @@ struct TileInputLayout {
     u32 width;
     u32 label;
 };
-struct TileInputRange { u32 lane; u32 length; u32 label; };
-struct TileInputSource { Span cells; Span fragments; };
 // Borrow the original ordered placement and source fragments.
-extern "C" TileInputRange emit_tile_input(TileInputLayout input, TileInputSource source, ScalarHost memory) on cpu;
+struct TileInputSource { Span cells; Span fragments; };
 
 struct TileStorage {
     Span placed;
     Span tiles;
-    cfn<address,address,usize> components;
     TilePlanes planes;
     u32 width;
-    u32 lane;
-    u32 length;
     u32 data_words;
 };
 
@@ -372,26 +368,12 @@ struct BlockHost {
     BlockSubgroup subgroup;
     TextureSampling textures;
     Span rays;
-    cfn<BlockFlow,address,BlockRejection> reject;
 };
-extern "C" BlockFlow emit_instruction_block(Span code, StructuredHost host, BlockHost emit) on cpu
-    requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
-    requires nonzero(emit.textures.declaration)
-    requires nonzero(emit.tile.components)
-    requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary);
-
 struct TilePhaseView { Span code; Node step; Span saved; };
 struct TilePhaseHost {
     Span phases;
     cfn<TilePhaseView,address,usize> ensures memory(read) phase;
 };
-extern "C" void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHost host, BlockHost emit) on cpu
-    requires nonzero(emit.ir.inspect) requires nonzero(emit.reject)
-    requires nonzero(emit.textures.declaration)
-    requires nonzero(emit.tile.components)
-    requires nonzero(emit.values.scalar) requires nonzero(emit.values.binary)
-    requires nonzero(host.phase);
-
 struct AppendEmission {
     u32 uint_type;
     u32 bool_type;
@@ -465,9 +447,7 @@ struct CustomMerge {
 };
 
 struct CustomCollectiveHost {
-    address context;
-    address registers;
-    address register_types;
+    BlockHost block;
     address definitions;
     usize combine_first;
     usize combine_end;
@@ -481,8 +461,6 @@ struct CustomCollectiveHost {
     Span left;
     Span right;
     Span result;
-    cfn<BuiltinScalar,address,usize> scalar;
-    cfn<BlockFlow,address,Span> emit;
 };
 
 struct TreeLayer {
@@ -872,8 +850,6 @@ struct ShaderInvocation {
 
 struct CustomKernel {
     Span code;
-    Span register_types;
-    address registers;
     Span source_fields;
     Span value_fields;
     usize invariant_end;
@@ -895,6 +871,7 @@ struct ShaderBodyInput {
     u32 selection;
     u32 scan_local;
     u32 tile_scope;
+    Span tile_fragments;
     Node source_operation;
     Span code;
     address custom_kernel;
@@ -903,7 +880,6 @@ struct ShaderBodyInput {
     usize segment_counter;
     u32 segment_count_word;
     u32 single_group;
-    Host ir;
     usize selection_source;
     usize selection_target;
     u32 selection_word;
@@ -918,7 +894,6 @@ struct ShaderBodyInput {
     u32 ballot_type;
     usize sort_parameter;
 };
-enum BodyStep:u32 { TileInput=25; TilePhases=26; };
 enum CustomCollectivePhase:u32 { Segmented=0; Scan=1; ScanAdd=2; Reduce=3; };
 struct CustomCollective {
     CollectiveLayout source_layout;
@@ -936,18 +911,21 @@ struct CustomCollective {
     u32 push;
 };
 
-enum BodyStepResult:u32 { Error=0; No=1; Yes=2; };
 enum ShaderBodyEnd:u32 { Plain=0; Prepared=1; BadSortPass=2; BadSegmentedPass=3; };
-struct ShaderBodySink {
+struct TilePhaseSource {
     address context;
-    cfn<BodyStepResult,address,BodyStep,ShaderInvocation> emit;
-    cfn<BlockFlow,address,Span> block;
-    cfn<CollectiveComponent,address,usize> component;
-    cfn<BuiltinScalar,address,usize> scalar;
+    cfn<Span,address> load;
+    cfn<TilePhaseView,address,usize> ensures memory(read) phase;
 };
-extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
-    requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.block)
-    requires nonzero(sink.component) requires nonzero(sink.scalar);
+struct ShaderBodySource {
+    BlockHost block;
+    TilePhaseSource phases;
+    cfn<CollectiveComponent,address,usize> component;
+};
+extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySource sources) on cpu
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
+    requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component);
 struct ShaderModuleRequest {
     u32 operation;
     EntryPass pass;
