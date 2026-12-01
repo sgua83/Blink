@@ -553,20 +553,20 @@ FloatInterval fp_numeric(u32 width,BitRange range) on cpu {
     if(a>0.0f64&&a<normal){a=0.0f64;}if(b<0.0f64&&b>-normal){b=0.0f64;}
     return FloatInterval(a,b,1);
 }
-extern "C" u32 float_comparison_possible(BinaryOperation operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu {
+extern "C" u32 float_comparison_possible(ComparisonKind operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu {
     if(left.lower>left.upper||right.lower>right.upper){return 0;}
     u64 first=float_order(width,fp_raw(width,bitcast_f64(0xfff0000000000000u64)));
     u64 last=float_order(width,fp_raw(width,bitcast_f64(0x7ff0000000000000u64)));
     bool nan=left.lower<first||left.upper>last||right.lower<first||right.upper>last;bool truth=truth_code!=0;
-    if(nan&&truth==(operation==BinaryOperation::NotEqual)){return 1;}
+    if(nan&&truth==(operation==ComparisonKind::NotEqual)){return 1;}
     FloatInterval a=fp_numeric(width,left);FloatInterval b=fp_numeric(width,right);
     if(a.present==0||b.present==0){return 0;}
     bool possible=false;
-    if(operation==BinaryOperation::Less){possible=truth ? a.lower<b.upper : a.upper>=b.lower;}
-    else if(operation==BinaryOperation::LessEqual){possible=truth ? a.lower<=b.upper : a.upper>b.lower;}
-    else if(operation==BinaryOperation::Greater){possible=truth ? a.upper>b.lower : a.lower<=b.upper;}
-    else if(operation==BinaryOperation::GreaterEqual){possible=truth ? a.upper>=b.lower : a.lower<b.upper;}
-    else if(truth==(operation==BinaryOperation::Equal)){possible=a.lower<=b.upper&&b.lower<=a.upper;}
+    if(operation==ComparisonKind::Less){possible=truth ? a.lower<b.upper : a.upper>=b.lower;}
+    else if(operation==ComparisonKind::LessEqual){possible=truth ? a.lower<=b.upper : a.upper>b.lower;}
+    else if(operation==ComparisonKind::Greater){possible=truth ? a.upper>b.lower : a.lower<=b.upper;}
+    else if(operation==ComparisonKind::GreaterEqual){possible=truth ? a.upper>=b.lower : a.lower<b.upper;}
+    else if(truth==(operation==ComparisonKind::Equal)){possible=a.lower<=b.upper&&b.lower<=a.upper;}
     else {possible=a.lower!=a.upper||b.lower!=b.upper||a.lower!=b.lower;}
     return possible ? 1 : 0;
 }
@@ -713,17 +713,44 @@ FloatRange float_interval_arithmetic(BinaryOperation operation, u32 width, Float
     }else{return fp_unknown();}
     return float_interval(width,lower,upper);
 }
-extern "C" FloatRange float_math(u32 operation,u32 width,BitRange left,BitRange right) on cpu {
-    FloatInterval a=float_finite(width,left);if(a.present==0){return fp_unknown();}f64 lower=0.0f64;f64 upper=0.0f64;
-    if(operation==1||operation==2){
-        FloatInterval b=float_finite(width,right);if(b.present==0){return fp_unknown();}
-        lower=operation==1 ? fp_min(a.lower,b.lower) : fp_max(a.lower,b.lower);upper=operation==1 ? fp_min(a.upper,b.upper) : fp_max(a.upper,b.upper);
-    }else if(operation==3){lower=a.lower<=0.0f64&&a.upper>=0.0f64 ? 0.0f64 : fp_min(fp_abs(a.lower),fp_abs(a.upper));upper=fp_max(fp_abs(a.lower),fp_abs(a.upper));}
-    else if(operation==4){lower=fp_floor(a.lower);upper=fp_floor(a.upper);}
-    else if(operation==7){lower=fp_ceil(a.lower);upper=fp_ceil(a.upper);}
-    else if((operation==5||operation==6)&&a.lower>0.0f64){lower=-fp_maximum(width);upper=fp_maximum(width);}
-    else{return fp_unknown();}
-    return float_interval(width,lower,upper);
+BitRange float_proof_hull(u32 width, FloatProofInput input) on cpu {
+    u64 maximum = truncate(18446744073709551615u64, width);
+    u64 lower = input.constant == 0 ? 0u64 : float_order(width, input.bits);
+    u64 upper = input.constant == 0 ? maximum : min(lower, maximum);
+    address records = input.records;
+    return range_set_projected_hull(address_of(records), input.count, c_function(proof_range_side),
+        RangeSetProjection(lower, upper, 0u64, 0));
+}
+
+extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
+    FloatProofInput left, FloatProofInput right) on cpu {
+    u32 width = scalar_storage_bits(scalar);
+    FloatInterval a = float_finite(width, float_proof_hull(width, left));
+    if (a.present == 0) { return fp_unknown(); }
+    f64 lower = 0.0f64;
+    f64 upper = 0.0f64;
+    if (operation == BuiltinMath::Min || operation == BuiltinMath::Max) {
+        FloatInterval b = float_finite(width, float_proof_hull(width, right));
+        if (b.present == 0) { return fp_unknown(); }
+        bool minimum = operation == BuiltinMath::Min;
+        lower = minimum ? fp_min(a.lower, b.lower) : fp_max(a.lower, b.lower);
+        upper = minimum ? fp_min(a.upper, b.upper) : fp_max(a.upper, b.upper);
+    } else if (operation == BuiltinMath::Abs) {
+        lower = a.lower <= 0.0f64 && a.upper >= 0.0f64 ? 0.0f64 : fp_min(fp_abs(a.lower), fp_abs(a.upper));
+        upper = fp_max(fp_abs(a.lower), fp_abs(a.upper));
+    } else if (operation == BuiltinMath::Floor) {
+        lower = fp_floor(a.lower);
+        upper = fp_floor(a.upper);
+    } else if (operation == BuiltinMath::Ceil) {
+        lower = fp_ceil(a.lower);
+        upper = fp_ceil(a.upper);
+    } else if ((operation == BuiltinMath::Log || operation == BuiltinMath::Log2) && a.lower > 0.0f64) {
+        lower = -fp_maximum(width);
+        upper = fp_maximum(width);
+    } else {
+        return fp_unknown();
+    }
+    return float_interval(width, lower, upper);
 }
 extern "C" FloatRange float_sum_range(u32 width,BitRange range,u64 maximum) on cpu {
     if(range.lower>range.upper){return fp_empty();}

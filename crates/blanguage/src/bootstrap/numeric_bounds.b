@@ -159,10 +159,10 @@ u32 internal_conflict(address owner,u32 aliases) on cpu {
     FactScalarView info=inspect_fact_scalar(scalar);
     BitRange left=internal_operand(input,predicate.left,scalar,info);
     BitRange right=internal_operand(input,predicate.right,scalar,info);
-    BinaryOperation operation=predicate_operation(predicate.operation);
     if(info.kind==2){
-     if(float_comparison_possible(operation,info.width,left,right,fact.flag)==0){return 1;}
+     if(float_comparison_possible(predicate.operation,info.width,left,right,fact.flag)==0){return 1;}
     }else if(left.lower==left.upper&&right.lower==right.upper){
+     BinaryOperation operation=predicate_operation(predicate.operation);
      u64 result=binary(operation,info.width,info.kind==1 ? 1 : 0,left.lower^info.bias,right.lower^info.bias);
      if(result!=u64(fact.flag)){return 1;}
     }

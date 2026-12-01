@@ -1,6 +1,7 @@
 module bootstrap.scalar_fold;
 import codec.builtin_type;
 import codec.scalar_ranges;
+import bootstrap.fact_key;
 
 enum UnaryOperation : u32 {
     Negate = 0; LogicalNot = 1; BitNot = 2; FloatNegate = 3;
@@ -49,7 +50,7 @@ extern "C" bool float_ranges_require_preserve(u32 width, RangeInput values, BitR
 extern "C" f64 float_rounded(u32 width,f64 value,u32 lower) on cpu;
 extern "C" f64 float_sum_bound(u32 width,f64 left,f64 right,u32 lower) on cpu;
 extern "C" FloatRange float_interval(u32 width,f64 low,f64 high) on cpu;
-extern "C" u32 float_comparison_possible(BinaryOperation operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu;
+extern "C" u32 float_comparison_possible(ComparisonKind operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu;
 extern "C" void proof_bitcast_component(u32 target_code, address records, u64 count,
     u32 nonzero, address output) on cpu;
 enum CastOrigin : u32 { Discard = 0; Preserve = 1; Relate = 2; };
@@ -58,8 +59,9 @@ extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
     address records, u64 count, address output, u64 constant_bits, u32 has_constant, u32 nonzero,
     address domains, address origin, address context, cfn<address,address> output_domains) on cpu
     requires nonzero(output_domains);
-// math: 1 min, 2 max, 3 abs, 4 floor, 5 log, 6 log2, 7 ceil; other operations remain unknown.
-extern "C" FloatRange float_math(u32 operation,u32 width,BitRange left,BitRange right) on cpu;
+struct FloatProofInput { address records; u64 count; u64 bits; u32 constant; };
+extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
+    FloatProofInput left, FloatProofInput right) on cpu;
 extern "C" FloatRange float_sum_range(u32 width,BitRange range,u64 maximum) on cpu;
 struct TextureSampleBounds { BitRange x; BitRange y; BitRange z; BitRange lod; u32 has_z; };
 extern "C" FloatRange texture_sample_range(TexelFormat format, TextureSampleBounds input) on cpu;

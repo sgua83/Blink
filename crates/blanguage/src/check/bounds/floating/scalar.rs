@@ -10,6 +10,14 @@ struct RawRange { lower: Bits, upper: Bits }
 struct TextureSampleBounds { x: BitRange, y: BitRange, z: BitRange, lod: BitRange, has_z: u32 }
 #[repr(C)]
 pub(super) struct NumericalRange { lower: Bits, upper: Bits, state: u32 }
+#[repr(C)]
+#[derive(Default)]
+struct FloatProofInput {
+    records: *const BitRange,
+    count: usize,
+    bits: Bits,
+    constant: u32,
+}
 fn raw(range: (Bits, Bits)) -> RawRange { RawRange { lower: range.0, upper: range.1 } }
 pub(super) fn decoded(value: NumericalRange) -> ScalarRanges {
     match value.state {
@@ -22,7 +30,6 @@ unsafe extern "C" {
     #[link_name="bootstrap.scalar_fold::float_bits"] fn source_bits(width:u32,value:Bits)->Bits;
     #[link_name="bootstrap.scalar_fold::float_order"] fn source_order(width:u32,value:Bits)->Bits;
     #[link_name="bootstrap.scalar_fold::float_interval"] fn source_interval(width:u32,lower:f64,upper:f64)->NumericalRange;
-    #[link_name="bootstrap.scalar_fold::float_comparison_possible"] fn source_comparison(operation:u32,width:u32,left:RawRange,right:RawRange,truth:u32)->u32;
     #[link_name = "bootstrap.scalar_fold::proof_bitcast_component"]
     fn source_bitcast(
         target_code: u32, records: *const BitRange, count: usize, nonzero: u32,
@@ -43,7 +50,8 @@ unsafe extern "C" {
         context: *mut c_void,
         output_domains: unsafe extern "C" fn(*mut c_void) -> *mut Domains,
     ) -> CastEffect;
-    #[link_name="bootstrap.scalar_fold::float_math"] fn source_math(operation:u32,width:u32,left:RawRange,right:RawRange)->NumericalRange;
+    #[link_name = "bootstrap.scalar_fold::float_math"]
+    fn source_math(operation: u32, scalar: u32, left: FloatProofInput, right: FloatProofInput) -> NumericalRange;
     #[link_name="bootstrap.scalar_fold::float_sum_range"] fn source_sum(width:u32,range:RawRange,maximum:Bits)->NumericalRange;
     #[link_name = "bootstrap.scalar_fold::texture_sample_range"]
     fn source_texture_sample(format: TextureFormat, input: TextureSampleBounds) -> NumericalRange;
@@ -52,10 +60,6 @@ unsafe extern "C" {
 pub(in crate::check::bounds) fn bits(scalar:Scalar,value:Bits)->Bits {unsafe{source_bits(scalar.bit_width(),value)}}
 pub(in crate::check::bounds) fn order(scalar:Scalar,value:Bits)->Bits {unsafe{source_order(scalar.bit_width(),value)}}
 pub(in crate::check::bounds) fn interval(scalar:Scalar,lower:f64,upper:f64)->ScalarRanges {decoded(unsafe{source_interval(scalar.bit_width(),lower,upper)})}
-pub(in crate::check::bounds) fn comparison_possible(op:Comparison,scalar:Scalar,left:(Bits,Bits),right:(Bits,Bits),truth:bool)->bool {
-    let operation=match op{Comparison::Equal=>10,Comparison::NotEqual=>11,Comparison::Less=>12,Comparison::Greater=>13,Comparison::LessEqual=>14,Comparison::GreaterEqual=>15};
-    unsafe{source_comparison(operation,scalar.bit_width(),raw(left),raw(right),u32::from(truth))!=0}
-}
 pub(in crate::check::bounds) fn bitcast(value: &Value, component: usize, target: Scalar) -> ScalarRanges {
     let records = value.proof.interval_source(component);
     let nonzero = u32::from(value.proof.nonzero.get(component) == Some(&true));
@@ -111,11 +115,19 @@ pub(super) fn arithmetic_operation(op: &str) -> Option<ScalarBinaryOp> {
         _ => None,
     }
 }
-pub(in crate::check::bounds) fn math(op:MathOp,args:&[Value],component:usize)->ScalarRanges {
-    let a=&args[0];let left=super::ranges(a,component%a.regs.len());
-    let right=if matches!(op,MathOp::Min|MathOp::Max){let b=&args[1];raw(super::ranges(b,component%b.regs.len()).hull())}else{RawRange{lower:0,upper:0}};
-    let operation=match op{MathOp::Min=>1,MathOp::Max=>2,MathOp::Abs=>3,MathOp::Floor=>4,MathOp::Log=>5,MathOp::Log2=>6,MathOp::Ceil=>7,_=>0};
-    decoded(unsafe{source_math(operation,a.ty.components[0].0.bit_width(),raw(left.hull()),right)})
+pub(in crate::check::bounds) fn math(op: MathOp, args: &[Value], component: usize) -> ScalarRanges {
+    let input = |value: &Value| {
+        let component = component % value.regs.len();
+        let records = value.proof.interval_source(component);
+        let constant = value.constant.as_ref().map(|bits| bits[component]);
+        FloatProofInput {
+            records: records.as_ptr(), count: records.len(),
+            bits: constant.unwrap_or_default(), constant: u32::from(constant.is_some()),
+        }
+    };
+    let scalar = args[0].ty.components[0].0;
+    let right = args.get(1).map_or_else(FloatProofInput::default, input);
+    decoded(unsafe { source_math(op as u32, scalar as u32, input(&args[0]), right) })
 }
 pub(in crate::check::bounds) fn sum(input:&Proof,component:usize,scalar:Scalar,maximum:Bits)->ScalarRanges {
     let hull = input.element_hull(component, scalar);
