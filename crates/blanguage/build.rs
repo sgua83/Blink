@@ -194,7 +194,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
                 }
-                "cli" => &["spirv_export", "export_output"],
+                "cli" => &["spirv_export", "export_output", "program_description"],
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
@@ -336,6 +336,7 @@ const MODULES: &[&str] = &[
     "generic_instance",
     "participation",
     "export_output",
+    "program_description",
     "cli",
     "numeric_literal",
     "build_graph",

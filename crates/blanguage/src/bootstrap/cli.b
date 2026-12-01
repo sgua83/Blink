@@ -1,6 +1,7 @@
 module bootstrap.cli;
 import bootstrap.spirv_export;
 import bootstrap.export_output;
+import bootstrap.program_description;
 
 enum LinkCommand:u32 {
     Link=0;
@@ -215,11 +216,13 @@ bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
 }
 
 extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.gpu_stage) requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
+    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
     requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
     u64 index = 0u64;
     while (index < count) {
-        ExportGpuStage stage = host.gpu_stage(host.context, image, index);
+        ExportGpuStage stage = host.gpu_stage(image, index);
+        describe_gpu_stage(ReportSink(host.context,host.append_layout),index,stage.shared_bytes);
         ExportSpan name = export_stage_name(stem, index);
         if (!export_shader(host, name, stage.main)) { return false; }
         if (!export_optional_shader(host, name, ".tail", stage.tail)) { return false; }
@@ -844,7 +847,7 @@ extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 e
     if (programs.generics != 0 && host.report_generics(host.context) == 0) { return; }
     u64 index = 0u64;
     while (index < programs.count) {
-        if (host.describe(host.context, index) == 0) { return; }
+        if (host.describe(host.context, index, build ? 1 : 0) == 0) { return; }
         index += 1u64;
     }
     if (build) {

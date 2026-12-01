@@ -8,6 +8,8 @@ pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, Sou
 #[cfg(feature = "compiler")]
 pub(crate) use origin::SourceContext;
 mod layout;
+#[cfg(feature = "compiler")]
+mod program_description;
 mod properties;
 #[cfg(feature = "compiler")]
 pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths, dataset_indices, Host as DatasetPathTypeHost, DATASET_PATH_TYPES};
@@ -1775,101 +1777,7 @@ impl Program {
     }
     #[cfg(feature = "compiler")]
     pub fn describe(&self) -> String {
-        let mut out = format!(
-            "program {} on {:?}\npush_constants={} bytes, source_stages={}, executable_stages={}\n",
-            self.name,
-            self.target,
-            self.uniform_bytes,
-            self.source_stages,
-            self.stages.len()
-        );
-        for (i, b) in self.buffers.iter().enumerate() {
-            out += &format!(
-                "  binding {i}: {:?} {} : {}, stride={}, shape={:?}\n",
-                b.access, b.name, b.ty.name, b.stride, b.count
-            );
-            for (name, off, ty) in &b.ty.fields {
-                out += &format!("    {name}: {} @ {off}\n", ty.name);
-            }
-        }
-        for u in &self.uniforms {
-            out += &format!("  uniform {} : {} @ {}\n", u.name, u.ty.name, u.offset);
-        }
-        for (i, name) in self.accelerations.iter().enumerate() {
-            out += &format!(
-                "  binding {}: read acceleration {name}\n",
-                self.buffers.len() + i
-            );
-        }
-        for (i, texture) in self.textures.iter().enumerate() {
-            let name = &texture.name;
-            out += &format!(
-                "  texture {}: Read {name} : {}{}\n",
-                self.buffers.len() + self.accelerations.len() + i, texture.dimension.name(),
-                texture.format.map(|format| format!("<{}>", format.name())).unwrap_or_default()
-            );
-            if let Some(count) = texture.count {
-                out += &format!("    array elements={count}\n");
-            }
-        }
-        for (kind, relations) in [
-            ("requires", &self.prefix_requirements),
-            ("ensures", &self.prefix_guarantees),
-        ] {
-            for relation in relations {
-                out += &format!(
-                    "  {kind} prefix({} region {:?}, {} word {})\n",
-                    self.buffers[relation.domain].name, relation.domain_layout(&self.buffers),
-                    self.buffers[relation.count.binding].name,
-                    relation.count.word
-                );
-            }
-        }
-        let subgroup = self.subgroup_capabilities();
-        if subgroup.basic {
-            out += &format!("  subgroup={subgroup:?}\n");
-        }
-        for (i, s) in self.stages.iter().enumerate() {
-            out += &format!(
-                "  stage {i}: {:?}, domain={}, reads={:?}, writes={:?}, scalar_values={}, locals={}, prefix={:?}, selection={:?}\n",
-                s.operation,
-                self.buffers[s.domain].name,
-                s.reads,
-                s.writes,
-                s.registers.len(),
-                s.locals.len(),
-                s.prefix,
-                s.selection
-            );
-            let mut tiles = BTreeSet::new();
-            if tile::inspect_tile_uses(&s.code, !s.tiles.is_empty(), Some(&mut tiles)) {
-                let width = s.tiles[0].width;
-                let scratch = s.tile_scratch_bytes_for(width);
-                out += &format!(
-                    "    tile_width={}, shared_values={}, phases={}, tile_word_bytes={}, collective_scratch_bytes={}\n",
-                    width,
-                    tiles.len(),
-                    s.code.iter().filter(|inst| matches!(&inst.kind, InstKind::TilePublish(_) | InstKind::TileCollective(_) | InstKind::TileBarrier)).count() + 1,
-                    s.tile_data_bytes_for(width) + scratch,
-                    scratch
-                );
-                for tile in tiles {
-                    let t = &s.tiles[tile];
-                    match t.source {
-                        TileSource::Input { binding, word } => {
-                            out += &format!(
-                                "      input {} word {} : {}\n",
-                                self.buffers[binding].name, word, t.ty.name
-                            )
-                        }
-                        TileSource::Published => {
-                            out += &format!("      publication {tile} : {}\n", t.ty.name)
-                        }
-                    }
-                }
-            }
-        }
-        out
+        program_description::describe(self)
     }
 }
 pub fn align_up(n: u32, a: u32) -> u32 {

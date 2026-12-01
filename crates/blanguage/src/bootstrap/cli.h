@@ -103,6 +103,7 @@ struct ExportGpuStage {
     ExportSpan selector;
     ExportSpan finish_name;
     ExportSpan finish;
+    u64 shared_bytes;
 };
 
 struct ExportGpuAdditional {
@@ -133,7 +134,8 @@ struct ExportHost {
     OutputDirectory directory;
     cfn<bool,address,ExportSpan> gpu;
     cfn<bool,address,ExportSpan> cpu;
-    cfn<ExportGpuStage,address,address,u64> gpu_stage;
+    cfn<ExportGpuStage,address,u64> gpu_stage;
+    cfn<void,address,address,u64> append_layout;
     cfn<ExportGpuAdditional,address,u64> gpu_additional;
     cfn<ExportSpan,ExportSpan,u64> gpu_sort_shader;
     cfn<ExportCpuStage,address,u64> cpu_stage;
@@ -147,7 +149,8 @@ extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal
     requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.render) requires nonzero(host.io_error);
 
 extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.gpu_stage) requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
+    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
     requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error);
 
 extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
@@ -185,7 +188,7 @@ struct ProgramCommandHost {
     address context;
     cfn<ProgramResults,address,ProgramRequest,u64> compile;
     cfn<u32,address> report_generics;
-    cfn<u32,address,u64> describe;
+    cfn<u32,address,u64,u32> describe;
     cfn<OutputDirectory,address,u64> output_directory;
     cfn<void,address,u32,u32> output_error;
     cfn<u32,address,OutputDirectory,u64> export_program;

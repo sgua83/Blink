@@ -53,6 +53,7 @@ struct GpuStage {
     selector: Span,
     finish_name: Span,
     finish: Span,
+    shared_bytes: u64,
 }
 
 #[repr(C)]
@@ -124,7 +125,8 @@ struct ExportHost {
     directory: OutputDirectory,
     gpu: unsafe extern "C" fn(*mut c_void, Span) -> bool,
     cpu: unsafe extern "C" fn(*mut c_void, Span) -> bool,
-    gpu_stage: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> GpuStage,
+    gpu_stage: unsafe extern "C" fn(*const c_void, usize) -> GpuStage,
+    append_layout: unsafe extern "C" fn(*mut c_void, *const u8, usize),
     gpu_additional: unsafe extern "C" fn(*const c_void, usize) -> GpuAdditional,
     gpu_sort_shader: unsafe extern "C" fn(Span, usize) -> Span,
     cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
@@ -163,6 +165,7 @@ pub fn program(
     program: &Program,
     directory: OutputDirectory,
     ordinal: usize,
+    layout: String,
 ) -> Result<(), Error> {
     let name = program.name().as_bytes();
     // The longest suffix includes the instance, stage, key, and file extension.
@@ -172,7 +175,7 @@ pub fn program(
         compiler,
         program,
         directory,
-        layout: program.describe(),
+        layout,
         material: Vec::new(),
         error: None,
     };
@@ -197,6 +200,7 @@ fn host(context: *mut c_void, directory: OutputDirectory) -> ExportHost {
         gpu,
         cpu,
         gpu_stage,
+        append_layout,
         gpu_additional,
         gpu_sort_shader,
         cpu_stage,
@@ -243,18 +247,15 @@ unsafe extern "C" fn cpu(context: *mut c_void, stem: Span) -> bool {
     }
 }
 
-unsafe extern "C" fn gpu_stage(
-    context: *mut c_void,
-    image: *const c_void,
-    index: usize,
-) -> GpuStage {
+unsafe extern "C" fn append_layout(context: *mut c_void, data: *const u8, length: usize) {
     let export = unsafe { &mut *context.cast::<Export>() };
+    let text = unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(data, length)) };
+    export.layout.push_str(text);
+}
+
+unsafe extern "C" fn gpu_stage(image: *const c_void, index: usize) -> GpuStage {
     let image = unsafe { &*image.cast::<GpuImage>() };
     let stage = &image.stages()[index];
-    export.layout.push_str(&format!(
-        "gpu_stage={index}, shared_bytes={}\n",
-        image.program().stages()[index].shared_bytes()
-    ));
     let (finish_name, finish) = match &stage.finish {
         Some((name, words)) => (Span::new(name.as_bytes()), Span::new(words)),
         None => (Span::absent(), Span::absent()),
@@ -267,6 +268,7 @@ unsafe extern "C" fn gpu_stage(
         selector: Span::words(stage.selector.as_deref()),
         finish_name,
         finish,
+        shared_bytes: image.program().stages()[index].shared_bytes(),
     }
 }
 

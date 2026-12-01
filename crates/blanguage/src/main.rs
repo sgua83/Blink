@@ -358,7 +358,7 @@ fn run_program(compiler: &blanguage::Compiler, args: &[OsString], line: &Compile
     line.error.result(args, line.error_index)?;
     let path = Path::new(&args[line.source_index]);
     let root = args.get(line.root_index).map(Path::new).unwrap_or_else(|| path.parent().unwrap());
-    let mut program = ProgramCommand { compiler, args, path, root, compilation: None, output_units: Vec::new(), error: None };
+    let mut program = ProgramCommand { compiler, args, path, root, compilation: None, descriptions: Vec::new(), output_units: Vec::new(), error: None };
     let host = ProgramCommandHost {
         context: std::ptr::from_mut(&mut program).cast(),
         compile: compile_programs,
@@ -393,7 +393,7 @@ struct ProgramCommandHost {
     context: *mut c_void,
     compile: unsafe extern "C" fn(*mut c_void, ProgramRequest, usize) -> ProgramResults,
     report_generics: unsafe extern "C" fn(*mut c_void) -> u32,
-    describe: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    describe: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
     output_directory: unsafe extern "C" fn(*mut c_void, usize) -> export::OutputDirectory,
     output_error: unsafe extern "C" fn(*mut c_void, u32, u32),
     export_program: unsafe extern "C" fn(*mut c_void, export::OutputDirectory, usize) -> u32,
@@ -411,6 +411,7 @@ struct ProgramCommand<'a> {
     path: &'a Path,
     root: &'a Path,
     compilation: Option<blanguage::Compilation>,
+    descriptions: Vec<String>,
     output_units: Vec<u16>,
     error: Option<Box<dyn std::error::Error>>,
 }
@@ -474,10 +475,14 @@ unsafe extern "C" fn report_open_generics(context: *mut c_void) -> u32 {
     command.report(format_args!("open generic declarations (body checked on instantiation): {names}\n"))
 }
 
-unsafe extern "C" fn describe_program(context: *mut c_void, index: usize) -> u32 {
+unsafe extern "C" fn describe_program(context: *mut c_void, index: usize, retain_for_export: u32) -> u32 {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
     let description = command.program(index).describe();
-    command.report(format_args!("{description}"))
+    let result = command.report(format_args!("{description}"));
+    if result != 0 && retain_for_export != 0 {
+        command.descriptions.push(description);
+    }
+    result
 }
 
 unsafe extern "C" fn output_directory(context: *mut c_void, output: usize) -> export::OutputDirectory {
@@ -497,7 +502,8 @@ unsafe extern "C" fn program_output_error(context: *mut c_void, kind: u32, statu
 
 unsafe extern "C" fn export_requested_program(context: *mut c_void, directory: export::OutputDirectory, index: usize) -> u32 {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
-    let result = export::program(command.compiler, command.program(index), directory, index);
+    let description = std::mem::take(&mut command.descriptions[index]);
+    let result = export::program(command.compiler, command.program(index), directory, index, description);
     command.record(result)
 }
 
