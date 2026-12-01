@@ -186,11 +186,8 @@ impl<'a> MemberView<'a> {
                 }
             }
             MemberBody::Host(member) => {
-                for &name in &member.names {
-                    expose(name);
-                }
-                if let Some(anchors) = &member.anchors {
-                    for name in anchors.names() {
+                if let Some(symbols) = &member.symbols {
+                    for name in symbols.names() {
                         expose(name);
                     }
                 }
@@ -231,8 +228,7 @@ pub(crate) struct HostMember<'a> {
     pub(super) name: Cow<'a, str>,
     pub(super) bytes: Cow<'a, [u8]>,
     pub(super) build: Option<coff::HostBuildSection>,
-    pub(super) names: Vec<&'a str>,
-    pub(super) anchors: Option<coff::HostAnchors>,
+    pub(super) symbols: Option<coff::HostSymbols<'a>>,
 }
 
 impl HostMember<'_> {

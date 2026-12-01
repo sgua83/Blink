@@ -308,35 +308,6 @@ ObjectAssociation association(ObjectRows rows,address definitions,u64 index) on 
     if((value.flags&4096u64)==0u64){return ObjectAssociation(0u64,0u64,3);}
     return ObjectAssociation(1u64,value.mapped-1u64,0);
 }
-address host_section(address output,u64 index) on cpu {
-    return unsafe_address(address_bits(output)+index*size_of<HostSection>());
-}
-
-extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions,address context,
-    cfn<void,address,HostArchiveExport> emit) on cpu requires nonzero(emit) {
-    u64 index=0u64;
-    while(index<symbols.count){
-        address slot=unsafe_address(address_bits(symbols.values)+index*size_of<ObjectSymbol>());
-        ObjectSymbol symbol=unsafe_position<ObjectSymbol>(slot);
-        if(defined_external(symbol)){
-            u64 physical=u64(symbol.section)-1u64;
-            if(physical>=rows.count){return false;}
-            u64 logical=row_at(rows,physical).mapped;
-            if(logical==0u64){return false;}
-            u64 member=0u64;
-            u64 section=logical-1u64;
-            if(positions!=address()){
-                HostSection position=unsafe_position<HostSection>(host_section(positions,section));
-                member=position.member;
-                section=position.local;
-            }
-            emit(context,HostArchiveExport(symbol.name,member,section,u64(symbol.value),u64(symbol.role==u8(1))));
-        }
-        index+=1u64;
-    }
-    return true;
-}
-
 HostBuildSection host_build_error(HostBuildError error) on cpu {
     return HostBuildSection(0u64,0u64,0u64,0u64,0u64,0u64,error);
 }
@@ -380,7 +351,7 @@ void host_digest_field(inout DigestState digest,ReadBytes field) on cpu {
     digest_field(digest,DigestField(field.bytes,field.length));
 }
 
-extern "C" void host_member_identity(ReadBytes input,ReadBytes headers,address build,address output) on cpu {
+void host_member_identity(ReadBytes input,ReadBytes headers,address build,address output) on cpu {
     DigestState digest=sha256_start();
     bool remove=build!=address();
     HostBuildSection trim=host_build_error(HostBuildError::None);
@@ -441,10 +412,37 @@ extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbo
     return HostArchiveMode::Borrow;
 }
 
+struct HostSection {u64 owner;u64 member;u64 local;};
+struct HostGroupJoin {u64 first;u32 error;};
+address host_section(address output,u64 index) on cpu {
+    return unsafe_address(address_bits(output)+index*size_of<HostSection>());
+}
+
 struct HostGroupResult {u64 count;u32 error;};
 struct HostGroupRange {u64 start;u64 count;};
 struct HostGroupState {u64 start;u64 end;u64 seen;u64 required;};
 struct HostBuffer {address rows;u64 count;u64 capacity;};
+struct HostSymbolStore {HostBuffer external;address anchors;};
+
+address ensure_host_symbols(inout address owner) on cpu {
+    if(owner==address()){
+        owner=malloc(size_of<HostSymbolStore>());
+        if(owner!=address()){
+            unsafe_position<HostSymbolStore>(owner)=HostSymbolStore(HostBuffer(address(),0u64,0u64),address());
+        }
+    }
+    return owner;
+}
+
+extern "C" void host_release_symbols(address symbols) on cpu {
+    if(symbols!=address()){
+        HostSymbolStore store=unsafe_position<HostSymbolStore>(symbols);
+        free(store.external.rows);
+        free(store.anchors);
+        free(symbols);
+    }
+}
+
 struct HostGroupWork {
     ObjectRows source;
     u64 sections;
@@ -454,7 +452,7 @@ struct HostGroupWork {
     address physical;
     address relocations;
     address states;
-    address anchors;
+    address exports;
     bool allocation_failed;
 };
 extern "C" address realloc(address bytes,u64 size) on cpu from "ucrtbase.dll";
@@ -584,8 +582,8 @@ extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions
     u64 member_bytes=sections*size_of<u64>();
     u64 relocation_bytes=sections*size_of<HostBuffer>();
     u64 state_bytes=sections*size_of<HostGroupState>();
-    u64 anchor_bytes=sections*size_of<address>();
-    address storage=malloc(work_bytes+position_bytes+range_bytes+member_bytes+relocation_bytes+state_bytes+anchor_bytes);
+    u64 export_bytes=sections*size_of<address>();
+    address storage=malloc(work_bytes+position_bytes+range_bytes+member_bytes+relocation_bytes+state_bytes+export_bytes);
     if(storage==address()){return HostGroupCreate(address(),23);}
     address positions=unsafe_address(address_bits(storage)+work_bytes);
     HostGroupResult plan=host_groups(rows,definitions,positions,sections);
@@ -597,11 +595,11 @@ extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions
     address physical=unsafe_address(address_bits(ranges)+range_bytes);
     address relocations=unsafe_address(address_bits(physical)+member_bytes);
     address states=unsafe_address(address_bits(relocations)+relocation_bytes);
-    address anchors=unsafe_address(address_bits(states)+state_bytes);
-    HostGroupWork work=HostGroupWork(rows,sections,plan.count,positions,ranges,physical,relocations,states,anchors,false);
+    address exports=unsafe_address(address_bits(states)+state_bytes);
+    HostGroupWork work=HostGroupWork(rows,sections,plan.count,positions,ranges,physical,relocations,states,exports,false);
     u64 member=0u64;
     while(member<plan.count){
-        unsafe_position<address>(host_group_word(anchors,member))=address();
+        unsafe_position<address>(host_group_word(exports,member))=address();
         member+=1u64;
     }
     u64 section=0u64;
@@ -623,15 +621,10 @@ extern "C" void host_group_destroy(address groups) on cpu {
     }
     u64 member=0u64;
     while(member<work.groups){
-        free(unsafe_position<address>(host_group_word(work.anchors,member)));
+        host_release_symbols(unsafe_position<address>(host_group_word(work.exports,member)));
         member+=1u64;
     }
     free(groups);
-}
-
-extern "C" HostGroupView host_group_view(address groups) on cpu {
-    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
-    return HostGroupView(work.positions,work.sections,work.groups);
 }
 
 HostGroupSpan group_members(HostGroupWork work,u64 member) on cpu {
@@ -639,17 +632,9 @@ HostGroupSpan group_members(HostGroupWork work,u64 member) on cpu {
     return HostGroupSpan(host_group_word(work.physical,span.start),span.count);
 }
 
-extern "C" HostGroupSpan host_group_members(address groups,u64 member) on cpu {
-    return group_members(unsafe_position<HostGroupWork>(groups),member);
-}
-
 HostGroupSpan group_relocations(HostGroupWork work,u64 section) on cpu {
     HostBuffer span=unsafe_position<HostBuffer>(host_relocation_span(work,section));
     return HostGroupSpan(span.rows,span.count);
-}
-
-extern "C" HostGroupSpan host_group_relocations(address groups,u64 section) on cpu {
-    return group_relocations(unsafe_position<HostGroupWork>(groups),section);
 }
 
 bool reserve_host_record(inout HostBuffer span,u64 stride) on cpu requires nonzero(stride) {
@@ -715,7 +700,7 @@ void reverse_host_links(HostGroupWork input,BindingBytes runtime,address edges,b
     }
 }
 
-extern "C" HostGroupJoin host_group_join(address groups,BindingBytes runtime) on cpu {
+HostGroupJoin host_group_join(address groups,BindingBytes runtime) on cpu {
     HostGroupWork input=unsafe_position<HostGroupWork>(groups);
     if(input.allocation_failed){return HostGroupJoin(input.groups,23);}
     u64 member=0u64;
@@ -861,6 +846,8 @@ u64 write_host_anchors(HostGroupWork work,HostBuffer patches,BindingBytes identi
         previous=patch;
         end+=1u64;
     }
+    address owner=ensure_host_symbols(unsafe_position<address>(host_group_word(work.exports,first.member)));
+    if(owner==address()){return 0u64;}
     u64 definitions_bytes=count*size_of<BindingDefinition>();
     address anchors=malloc(size_of<u64>()+definitions_bytes+string_bytes);
     if(anchors==address()){return 0u64;}
@@ -888,7 +875,7 @@ u64 write_host_anchors(HostGroupWork work,HostBuffer patches,BindingBytes identi
         previous=patch;
         index+=1u64;
     }
-    unsafe_position<address>(host_group_word(work.anchors,first.member))=anchors;
+    unsafe_position<HostSymbolStore>(owner).anchors=anchors;
     return end;
 }
 
@@ -903,33 +890,173 @@ u32 rebind_host_anchors(HostGroupWork work,inout HostBuffer patches,BindingBytes
     return 0;
 }
 
-extern "C" u32 host_group_rebind(address groups,BindingBytes identity) on cpu {
-    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+u32 host_group_rebind(HostGroupWork work,BindingBytes identity) on cpu {
     HostBuffer patches=HostBuffer(address(),0u64,0u64);
     u32 error=rebind_host_anchors(work,patches,identity);
     free(patches.rows);
     return error;
 }
 
-extern "C" address host_group_anchors(address groups,u64 member) on cpu {
+extern "C" HostSymbolView host_symbol_view(address symbols) on cpu {
+    HostGroupSpan empty=HostGroupSpan(address(),0u64);
+    if(symbols==address()){return HostSymbolView(empty,empty);}
+    HostSymbolStore store=unsafe_position<HostSymbolStore>(symbols);
+    HostGroupSpan anchors=empty;
+    if(store.anchors!=address()){
+        anchors=HostGroupSpan(anchor_rows(store.anchors),unsafe_position<u64>(store.anchors));
+    }
+    return HostSymbolView(HostGroupSpan(store.external.rows,store.external.count),anchors);
+}
+
+bool record_host_export(inout address owner,BindingDefinition definition) on cpu {
+    address symbols=ensure_host_symbols(owner);
+    if(symbols==address()){return false;}
+    HostBuffer records=unsafe_position<HostSymbolStore>(symbols).external;
+    if(!reserve_host_record(records,size_of<BindingDefinition>())){return false;}
+    address target=unsafe_address(address_bits(records.rows)+records.count*size_of<BindingDefinition>());
+    unsafe_position<BindingDefinition>(target)=definition;
+    records.count+=1u64;
+    unsafe_position<HostSymbolStore>(symbols).external=records;
+    return true;
+}
+
+u32 host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions,address owners,inout address plain) on cpu {
+    u64 index=0u64;
+    while(index<symbols.count){
+        address slot=unsafe_address(address_bits(symbols.values)+index*size_of<ObjectSymbol>());
+        ObjectSymbol symbol=unsafe_position<ObjectSymbol>(slot);
+        if(defined_external(symbol)){
+            u64 physical=u64(symbol.section)-1u64;
+            if(physical>=rows.count){return 20;}
+            u64 logical=row_at(rows,physical).mapped;
+            if(logical==0u64){return 20;}
+            BindingBytes name=BindingBytes(symbol.name.bytes,symbol.name.length);
+            u64 function=u64(symbol.role==u8(1));
+            if(positions==address()){
+                if(!record_host_export(plain,BindingDefinition(name,logical-1u64,u64(symbol.value),function))){return 23;}
+            }else{
+                HostSection position=unsafe_position<HostSection>(host_section(positions,logical-1u64));
+                address owner=host_group_word(owners,position.member);
+                if(!record_host_export(unsafe_position<address>(owner),
+                    BindingDefinition(name,position.local,u64(symbol.value),function))){return 23;}
+            }
+        }
+        index+=1u64;
+    }
+    return 0;
+}
+
+extern "C" HostPlainExports host_plain_exports(ObjectRows rows,ObjectSymbols symbols) on cpu {
+    address owner=address();
+    u32 error=host_archive_exports(rows,symbols,address(),address(),owner);
+    if(error!=0){host_release_symbols(owner);return HostPlainExports(address(),error);}
+    return HostPlainExports(owner,0);
+}
+
+void write_host_coff_section(address sections,u64 index,ObjectSection row,HostGroupSpan relocations,u64 owner) on cpu {
+    u64 length=row.bytes.length;
+    u64 uninitialized=0u64;
+    address body=row.bytes.bytes;
+    if(row.zero_fill!=0u64){
+        length=row.zero_fill;
+        uninitialized=1u64;
+        body=address();
+    }
+    address at=unsafe_address(address_bits(sections)+index*size_of<CoffSection>());
+    unsafe_position<CoffSection>(at)=CoffSection(row.name.bytes,row.name.length,length,row.flags,
+        relocations.count,uninitialized,0u64,0u64,relocations.rows,address(),0u64,owner,0u64,body,0u64);
+}
+
+u64 assemble_host_coff(HostGroupWork work,HostGroupSpan physical,u64 member,u64 build,address sections) on cpu {
+    u64 index=0u64;
+    while(index<physical.count){
+        u64 raw=unsafe_position<u64>(host_group_word(physical.rows,index));
+        ObjectSection row=row_at(work.source,raw);
+        u64 logical=row.mapped-1u64;
+        u64 parent=unsafe_position<HostSection>(host_section(work.positions,logical)).owner;
+        u64 owner=0u64;
+        if(parent!=0u64){owner=unsafe_position<HostSection>(host_section(work.positions,parent-1u64)).local+1u64;}
+        write_host_coff_section(sections,index,row,group_relocations(work,logical),owner);
+        index+=1u64;
+    }
+    if(member==0u64){
+        u64 raw=0u64;
+        while(raw<work.source.count){
+            ObjectSection row=row_at(work.source,raw);
+            if(row.mapped==0u64&&raw!=build){
+                write_host_coff_section(sections,index,row,HostGroupSpan(address(),0u64),0u64);
+                index+=1u64;
+            }
+            raw+=1u64;
+        }
+    }
+    return index;
+}
+
+BindingBytes host_group_namespace(address text,u64 member,bool closed) on cpu {
+    address suffix=unsafe_address(address_bits(text)+64u64);
+    u64 length=65u64;
+    unsafe_position<u8>(suffix)=u8(36);
+    if(closed){
+        unsafe_position<array<u8,8>>(suffix)="$closed$";
+        length=72u64;
+    }
+    u64 value=member;
+    u64 digits=1u64;
+    while(value>=10u64){value/=10u64;digits+=1u64;}
+    value=member;
+    u64 cursor=digits;
+    while(cursor>0u64){
+        cursor-=1u64;
+        unsafe_position<u8>(unsafe_address(address_bits(text)+length+cursor))=u8(48u64+value%10u64);
+        value/=10u64;
+    }
+    return BindingBytes(text,length+digits);
+}
+
+u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,address build,
+    u64 closed,address sections,address text,address context,cfn<bool,address,HostCoffMember> emit) on cpu
+    requires nonzero(emit) {
+    host_member_identity(input,headers,build,text);
+    u32 error=host_group_rebind(work,BindingBytes(text,64u64));
+    if(error!=0){return error;}
+    address plain=address();
+    error=host_archive_exports(work.source,symbols,work.positions,work.exports,plain);
+    if(error!=0){return error;}
+    u64 build_index=work.source.count;
+    if(build!=address()){build_index=unsafe_position<HostBuildSection>(build).index;}
+    u64 member=0u64;
+    u64 ordinal=1u64;
+    while(member<work.groups){
+        HostGroupSpan physical=group_members(work,member);
+        if(physical.count!=0u64){
+            u64 count=assemble_host_coff(work,physical,member,build_index,sections);
+            BindingBytes scope=host_group_namespace(text,member,member==closed);
+            address slot=host_group_word(work.exports,member);
+            address owner=unsafe_position<address>(slot);
+            if(!emit(context,HostCoffMember(sections,count,physical.count,owner,scope,ordinal))){break;}
+            unsafe_position<address>(slot)=address();
+            ordinal+=1u64;
+        }
+        member+=1u64;
+    }
+    return 0;
+}
+
+extern "C" u32 host_group_emit(address groups,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,address build,
+    BindingBytes runtime,address context,cfn<bool,address,HostCoffMember> emit) on cpu requires nonzero(emit) {
+    HostGroupJoin joined=host_group_join(groups,runtime);
+    if(joined.error!=0){return joined.error;}
     HostGroupWork work=unsafe_position<HostGroupWork>(groups);
-    return unsafe_position<address>(host_group_word(work.anchors,member));
+    u64 section_bytes=work.source.count*size_of<CoffSection>();
+    // The namespace is a hex identity, a suffix of at most eight bytes, and a u64 in decimal.
+    address sections=malloc(section_bytes+64u64+8u64+20u64);
+    if(sections==address()){return 23;}
+    address text=unsafe_address(address_bits(sections)+section_bytes);
+    u32 error=emit_host_coff(work,input,headers,symbols,build,joined.first,sections,text,context,emit);
+    free(sections);
+    return error;
 }
-
-extern "C" address host_take_anchors(address groups,u64 member) on cpu {
-    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
-    address slot=host_group_word(work.anchors,member);
-    address anchors=unsafe_position<address>(slot);
-    unsafe_position<address>(slot)=address();
-    return anchors;
-}
-
-extern "C" HostGroupSpan host_anchor_definitions(address anchors) on cpu {
-    if(anchors==address()){return HostGroupSpan(address(),0u64);}
-    return HostGroupSpan(anchor_rows(anchors),unsafe_position<u64>(anchors));
-}
-
-extern "C" void host_release_anchors(address anchors) on cpu {free(anchors);}
 
 ObjectTarget failure(u32 error) on cpu {
     return ObjectTarget(0u64,0u64,0u64,empty_bytes(),empty_bytes(),error);

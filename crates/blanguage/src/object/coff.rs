@@ -443,34 +443,6 @@ fn read_object_names(read: impl FnOnce(*mut c_void) -> ObjectScanStatus) -> Resu
     invalid.map_or(Ok(()), |error| Err(error.into()))
 }
 
-#[repr(C)]
-struct HostArchiveExport { name: ReadBytes, member: usize, section: u64, value: u64, function: u64 }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::host_archive_exports"]
-    fn host_archive_exports(
-        rows: ObjectRows, symbols: ObjectSymbols<'_>, positions: *const c_void, context: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, HostArchiveExport),
-    ) -> bool;
-}
-
-fn emit_host_exports<F: FnMut(HostArchiveExport)>(
-    rows: &[ObjectSection], symbols: &[ObjectSymbol<'_>], positions: *const c_void, mut emit: F,
-) -> Result<()> {
-    unsafe extern "C" fn receive<F: FnMut(HostArchiveExport)>(context: *mut c_void, export: HostArchiveExport) {
-        unsafe { (*context.cast::<F>())(export); }
-    }
-
-    let valid = unsafe {
-        host_archive_exports(
-            ObjectRows::new(rows), ObjectSymbols { values: symbols.as_ptr(), count: symbols.len() },
-            positions, std::ptr::from_mut(&mut emit).cast(), receive::<F>,
-        )
-    };
-    if valid { Ok(()) }
-    else { Err("导出符号引用不可装载的节".into()) }
-}
-
 fn read_text(bytes: ReadBytes) -> Result<String> {
     Ok(std::str::from_utf8(unsafe { bytes.borrowed() })?.to_owned())
 }
@@ -1243,12 +1215,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
             HostArchiveMode::Group | HostArchiveMode::Materialize =>
                 host::Groups::new(&raw, &definitions, matches!(mode, HostArchiveMode::Materialize))?,
         };
-        let mut names = Vec::new();
-        if groups.is_none() {
-            emit_host_exports(&raw, &symbols, std::ptr::null(), |export| {
-                names.push(unsafe { validated_text(export.name) });
-            })?;
-        }
+        let exports = if groups.is_none() { HostSymbols::read(&raw, &symbols)? } else { None };
         for row in raw.iter().filter(|row| row.mapped != 0) {
             self.relocations(&raw, &symbols, row, |section, offset, kind, target| {
                 if matches!(target.kind, ObjectTargetKind::Import) {
@@ -1267,8 +1234,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
                 name: Cow::Borrowed(name),
                 bytes: Cow::Borrowed(self.bytes.as_ref()),
                 build,
-                names,
-                anchors: None,
+                symbols: exports,
             }),
         }
         Ok(true)
@@ -1743,6 +1709,6 @@ impl Reader<'_, super::ObjectBytes> {
 
 pub(super) mod facts;
 mod host;
-pub(super) use host::HostAnchors;
+pub(super) use host::HostSymbols;
 mod native_import;
 pub(crate) use native_import::member as native_import_member;

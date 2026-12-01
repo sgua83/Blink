@@ -16,7 +16,6 @@ struct ObjectRows {address values;u64 count;};
 struct ObjectSymbol {ReadBytes name;u32 value;i16 section;u8 external;u8 role;};
 struct ObjectSymbols {address values;u64 count;};
 struct SectionDefinition {u16 owner;u8 selection;u8 present;};
-struct HostSection {u64 owner;u64 member;u64 local;};
 struct ObjectTarget {
     u64 kind;u64 section;u64 value;ReadBytes dll;ReadBytes name;u32 error;
 };
@@ -53,9 +52,6 @@ extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols tabl
 extern "C" ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows,
     address definitions, u64 definition_count, address context,
     cfn<u32,address,ReadBytes,u64> consume) on cpu requires nonzero(consume);
-struct HostArchiveExport {ReadBytes name;u64 member;u64 section;u64 value;u64 function;};
-extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions,address context,
-    cfn<void,address,HostArchiveExport> emit) on cpu requires nonzero(emit);
 enum HostBuildError:u32 { None=0; Truncated=1; Placement=2; };
 struct HostBuildSection {
     u64 index;u64 sections;u64 start;u64 end;u64 symbols;u64 length;HostBuildError error;
@@ -63,25 +59,24 @@ struct HostBuildSection {
 extern "C" HostBuildSection host_build_section(ReadBytes input,ReadBytes headers,u64 index,
     read ObjectSection build,u64 symbols) on cpu;
 extern "C" void write_host_member(ReadBytes input,read HostBuildSection build,address output) on cpu;
-extern "C" void host_member_identity(ReadBytes input,ReadBytes headers,address build,address output) on cpu;
 enum HostArchiveMode : u32 { Borrow = 0; Group = 1; Materialize = 2; };
 extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu;
 struct HostGroupSpan {address rows;u64 count;};
+struct HostSymbolView {HostGroupSpan external;HostGroupSpan anchors;};
+struct HostPlainExports {address symbols;u32 error;};
 struct HostGroupCreate {address groups;u32 error;};
-struct HostGroupView {address positions;u64 section_count;u64 member_count;};
-struct HostGroupJoin {u64 first;u32 error;};
+struct HostCoffMember {
+    address sections;u64 section_count;u64 bound_count;address symbols;BindingBytes namespace;u64 ordinal;
+};
+extern "C" HostPlainExports host_plain_exports(ObjectRows rows,ObjectSymbols symbols) on cpu;
+extern "C" HostSymbolView host_symbol_view(address symbols) on cpu;
+extern "C" void host_release_symbols(address symbols) on cpu;
 extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions,bool needs_body) on cpu;
 extern "C" void host_group_destroy(address groups) on cpu;
-extern "C" HostGroupView host_group_view(address groups) on cpu;
-extern "C" HostGroupSpan host_group_members(address groups,u64 member) on cpu;
-extern "C" HostGroupSpan host_group_relocations(address groups,u64 section) on cpu;
 extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu;
-extern "C" HostGroupJoin host_group_join(address groups,BindingBytes runtime) on cpu;
-extern "C" u32 host_group_rebind(address groups,BindingBytes identity) on cpu;
-extern "C" address host_group_anchors(address groups,u64 member) on cpu;
-extern "C" address host_take_anchors(address groups,u64 member) on cpu;
-extern "C" HostGroupSpan host_anchor_definitions(address anchors) on cpu;
-extern "C" void host_release_anchors(address anchors) on cpu;
+// Sections and namespace are scratch. A successful receiver takes the member's symbol storage.
+extern "C" u32 host_group_emit(address groups,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,address build,
+    BindingBytes runtime,address context,cfn<bool,address,HostCoffMember> emit) on cpu requires nonzero(emit);
 
 struct ObjectRelocationStatus { u32 format; u32 object; };
 // The accepted record borrows the original bytes only through the synchronous consumer.
