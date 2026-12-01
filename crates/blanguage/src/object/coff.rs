@@ -236,7 +236,7 @@ enum ObjectReadError {
     DllLengthMissing, DllLengthEmpty, DllLengthDigit, DllLengthOverflow, DllLength,
     StackSection, StackPosition, StackNoLocation, StackRelocation, RelocationSymbol,
     MissingSectionDefinition, RelocationBounds, MetadataMissing, ExportContract, ExportSection, ImportContract,
-    AssociationCycle, HostGroupAllocation,
+    AssociationCycle, HostGroupAllocation, RestoreAllocation,
 }
 impl ObjectReadError {
     fn check(self) -> Result<()> {
@@ -265,6 +265,7 @@ impl ObjectReadError {
             Self::ImportContract => Err("未定义符号缺少模块接口合同".into()),
             Self::AssociationCycle => Err("COFF关联节形成循环".into()),
             Self::HostGroupAllocation => Err("宿主分组工作区内存分配失败".into()),
+            Self::RestoreAllocation => Err("COFF读回工作区内存分配失败".into()),
         }
     }
 }
@@ -446,7 +447,7 @@ fn read_text(bytes: ReadBytes) -> Result<String> {
 struct MetadataReadCursor { input: ReadBytes, position: usize }
 #[repr(u32)]
 #[derive(Clone, Copy)]
-enum MetadataReadError { None, Word, Field, Version, Kind, Requirement, Coff, Call, ModuleTruncated, ModuleLength, ResourceFlag }
+enum MetadataReadError { None, Word, Field, Version, Kind, Requirement, Coff, Call, ModuleTruncated, ModuleLength, ResourceFlag, StackAllocation }
 impl MetadataReadError {
     fn check(self) -> Result<()> {
         match self {
@@ -461,6 +462,7 @@ impl MetadataReadError {
             Self::ModuleTruncated => Err("模块接口被截断".into()),
             Self::ModuleLength => Err("模块接口长度溢出".into()),
             Self::ResourceFlag => Err("模块布尔值编码错误".into()),
+            Self::StackAllocation => Err("目标文件栈元数据内存分配失败".into()),
         }
     }
 }
@@ -512,12 +514,6 @@ unsafe extern "C" {
     fn metadata_restore_bindings(cursor: &mut MetadataReadCursor, count: u64, same_producer: u32,
         context: *mut c_void, consume: unsafe extern "C" fn(*mut c_void, MetadataReadBinding, u32) -> u32,
     ) -> MetadataRecovery;
-}
-
-#[derive(Default)]
-struct StackMetadata {
-    frames: Vec<MetadataReadFrame>,
-    calls: Vec<MetadataReadCall>,
 }
 
 impl MetadataReadCursor {
@@ -1353,8 +1349,6 @@ struct MetadataReceiver {
     binding: unsafe extern "C" fn(*mut c_void, MetadataReadBinding, u32) -> u32,
     resource: unsafe extern "C" fn(*mut c_void, ReadBytes, MetadataReadResourceBody),
     code: unsafe extern "C" fn(*mut c_void, ReadBytes),
-    frame: unsafe extern "C" fn(*mut c_void, MetadataReadFrame),
-    call: unsafe extern "C" fn(*mut c_void, MetadataReadCall),
 }
 
 #[derive(Default)]
@@ -1363,7 +1357,6 @@ struct MetadataOutput {
     identity: Option<(String, Kind)>,
     bindings: BTreeMap<String, Vec<u8>>,
     resources: Option<ResourceBinding>,
-    stack: StackMetadata,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -1371,7 +1364,7 @@ impl MetadataOutput {
     fn receiver(context: *mut c_void) -> MetadataReceiver {
         MetadataReceiver {
             context, kind: Self::kind, valid_text: Self::validate_text, binding: Self::binding,
-            resource: Self::resource, code: Self::code, frame: Self::frame, call: Self::call,
+            resource: Self::resource, code: Self::code,
         }
     }
 
@@ -1450,13 +1443,6 @@ impl MetadataOutput {
         output.resources.as_mut().unwrap().code.push(unsafe { validated_text(text) }.to_owned());
     }
 
-    unsafe extern "C" fn frame(context: *mut c_void, frame: MetadataReadFrame) {
-        unsafe { &mut *context.cast::<Self>() }.stack.frames.push(frame);
-    }
-
-    unsafe extern "C" fn call(context: *mut c_void, call: MetadataReadCall) {
-        unsafe { &mut *context.cast::<Self>() }.stack.calls.push(call);
-    }
 }
 
 // All callers borrow the reader input for the synchronous restore and only
@@ -1466,13 +1452,7 @@ unsafe fn validated_text<'a>(bytes: ReadBytes) -> &'a str {
 }
 
 #[repr(C)]
-struct RestoreSymbols<'a> { rows: ObjectSymbols<'a>, definitions: *mut SectionDefinition }
-#[repr(C)]
 struct RestoreRelocations { values: *const Relocation, count: usize }
-#[repr(C)]
-struct RestoreStack {
-    frames: *mut MetadataReadFrame, count: usize, calls: *mut MetadataReadCall, nodes: *mut [u64; 9],
-}
 #[repr(C)]
 struct RestoreSource {
     input: ReadBytes,
@@ -1491,8 +1471,6 @@ struct RestoreObjectSink<'a> {
     name_context: *mut c_void,
     symbol_name: ValidateSymbolName,
     section_name: ValidateObjectName,
-    symbols: unsafe extern "C" fn(*mut c_void, usize, usize) -> RestoreSymbols<'a>,
-    sections: unsafe extern "C" fn(*mut c_void, usize) -> ObjectRows,
     archive: unsafe extern "C" fn(*mut c_void, ReadBytes),
     section: unsafe extern "C" fn(*mut c_void, ReadBytes, ReadBytes, u64, usize),
     associate: unsafe extern "C" fn(*mut c_void, usize, usize),
@@ -1501,7 +1479,6 @@ struct RestoreObjectSink<'a> {
     bind_import: unsafe extern "C" fn(*mut c_void, ReadBytes, u32) -> u32,
     take_contract: unsafe extern "C" fn(*mut c_void, ReadBytes) -> u32,
     definition: unsafe extern "C" fn(*mut c_void, ObjectSymbol<'a>, usize, u32),
-    stack: unsafe extern "C" fn(*mut c_void) -> RestoreStack,
     frame: unsafe extern "C" fn(*mut c_void, MetadataReadFrame),
     call: unsafe extern "C" fn(*mut c_void, MetadataReadCall),
 }
@@ -1517,15 +1494,11 @@ unsafe extern "C" {
 struct ObjectOwner<'reader, 'input, Bytes> {
     reader: &'reader Reader<'input, super::ObjectBytes>,
     metadata: *mut MetadataOutput,
-    raw: Vec<ObjectSection>,
-    primary: Vec<ObjectSymbol<'input>>,
-    definitions: Vec<SectionDefinition>,
     sections: Vec<Section<SectionData<Bytes>>>,
     symbols: Vec<Symbol>,
     archive: Option<super::ObjectBytes>,
     contract: Option<(String, Vec<u8>)>,
     stack: Vec<stack::Frame>,
-    positions: Vec<[u64; 9]>,
 }
 
 impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
@@ -1534,30 +1507,11 @@ impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
             context: std::ptr::from_mut(self).cast(),
             name_context: std::ptr::from_mut(invalid).cast(),
             symbol_name: validate_symbol_name, section_name: validate_object_name,
-            symbols: Self::symbols, sections: Self::sections,
             archive: Self::archive, section: Self::section, associate: Self::associate,
             relocation: Self::relocation, relocated: Self::relocated,
             bind_import: Self::bind_import, take_contract: Self::take_contract,
-            definition: Self::definition, stack: Self::stack, frame: Self::frame, call: Self::call,
+            definition: Self::definition, frame: Self::frame, call: Self::call,
         }
-    }
-
-    // B initializes and borrows these Copy rows within the same call. The
-    // owner keeps the allocations and does not read elements or drop them.
-    unsafe extern "C" fn symbols(context: *mut c_void, count: usize, sections: usize) -> RestoreSymbols<'input> {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        owner.primary = Vec::with_capacity(count);
-        owner.definitions = vec![SectionDefinition::default(); sections];
-        RestoreSymbols {
-            rows: ObjectSymbols { values: owner.primary.as_mut_ptr(), count },
-            definitions: owner.definitions.as_mut_ptr(),
-        }
-    }
-
-    unsafe extern "C" fn sections(context: *mut c_void, count: usize) -> ObjectRows {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        owner.raw = Vec::with_capacity(count);
-        ObjectRows { values: owner.raw.as_mut_ptr(), count }
     }
 
     unsafe extern "C" fn archive(context: *mut c_void, range: ReadBytes) {
@@ -1639,16 +1593,6 @@ impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
         });
     }
 
-    unsafe extern "C" fn stack(context: *mut c_void) -> RestoreStack {
-        let owner = unsafe { &mut *context.cast::<Self>() };
-        let stack = &mut unsafe { &mut *owner.metadata }.stack;
-        owner.positions = vec![[0; 9]; stack.frames.len()];
-        RestoreStack {
-            frames: stack.frames.as_mut_ptr(), count: stack.frames.len(),
-            calls: stack.calls.as_mut_ptr(), nodes: owner.positions.as_mut_ptr(),
-        }
-    }
-
     unsafe extern "C" fn frame(context: *mut c_void, frame: MetadataReadFrame) {
         let owner = unsafe { &mut *context.cast::<Self>() };
         owner.stack.push(stack::Frame {
@@ -1682,9 +1626,8 @@ impl Reader<'_, super::ObjectBytes> {
         let mut output = MetadataOutput { names: MetadataNames { libraries, ..Default::default() }, ..Default::default() };
         let metadata: *mut c_void = std::ptr::from_mut(&mut output).cast();
         let mut owner = ObjectOwner {
-            reader: self, metadata: metadata.cast(), raw: Vec::new(), primary: Vec::new(),
-            definitions: Vec::new(), sections: Vec::new(), symbols: Vec::new(), archive: None,
-            contract: None, stack: Vec::new(), positions: Vec::new(),
+            reader: self, metadata: metadata.cast(), sections: Vec::new(), symbols: Vec::new(),
+            archive: None, contract: None, stack: Vec::new(),
         };
         let source = RestoreSource {
             input: ReadBytes::new(self.bytes.as_ref()),

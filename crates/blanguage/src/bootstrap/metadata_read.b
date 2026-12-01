@@ -1,4 +1,6 @@
 module bootstrap.metadata_read;
+
+extern "C" address realloc(address memory,u64 bytes) on cpu from "ucrtbase.dll";
 import blink.windows.coff;
 import bootstrap.metadata;
 
@@ -251,11 +253,23 @@ MetaRecovery restore_resource(ReadBytes input, u32 archive, MetaReceiver sink) o
     return MetaRecovery(0, 1);
 }
 
+address append_stack_row(inout MetaRows rows,u64 stride) on cpu requires nonzero(stride) {
+    if(rows.count==rows.capacity){
+        u64 capacity=rows.capacity==0u64 ? 8u64 : 2u64*rows.capacity;
+        address values=realloc(rows.values,capacity*stride);
+        if(values==address()){return address();}
+        rows.values=values;
+        rows.capacity=capacity;
+    }
+    address at=unsafe_address(address_bits(rows.values)+rows.count*stride);
+    rows.count+=1u64;
+    return at;
+}
+
 extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fields, u32 archive,
-    u32 same_producer, MetaReceiver sink) on cpu
+    u32 same_producer, MetaReceiver sink, inout MetaStack stack) on cpu
     requires nonzero(sink.kind) requires nonzero(sink.valid_text) requires nonzero(sink.binding)
-    requires nonzero(sink.resource) requires nonzero(sink.code) requires nonzero(sink.frame)
-    requires nonzero(sink.call) {
+    requires nonzero(sink.resource) requires nonzero(sink.code) {
     if (restore_kind(fields.header, sink) == 0) { return MetaRecovery(0, 0); }
     let resource = restore_resource(fields.resource, archive, sink);
     if (resource.complete == 0) { return resource; }
@@ -275,10 +289,14 @@ extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fie
             if (site.kind == 3u64 && sink.valid_text(sink.context, site.reason) == 0) {
                 return MetaRecovery(0, 0);
             }
-            sink.call(sink.context, site);
+            address record=append_stack_row(stack.calls,size_of<MetaCall>());
+            if(record==address()){return MetaRecovery(11,0);}
+            unsafe_position<MetaCall>(record)=site;
             calls -= 1u64;
         }
-        sink.frame(sink.context, entry);
+        address record=append_stack_row(stack.frames,size_of<MetaFrame>());
+        if(record==address()){return MetaRecovery(11,0);}
+        unsafe_position<MetaFrame>(record)=entry;
         frames -= 1u64;
     }
     return MetaRecovery(0, 1);

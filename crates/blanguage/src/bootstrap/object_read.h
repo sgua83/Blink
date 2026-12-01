@@ -84,13 +84,7 @@ extern "C" ObjectRelocationStatus object_relocations(
     ReadBytes input, ObjectRows rows, ObjectSymbols symbols, read ObjectSection row,
     address context, cfn<void,address,u64,u64,u32,ObjectTarget> consume
 ) on cpu requires nonzero(consume);
-// Decoded relocations borrow each owning section's records. Offset is their
-// first field and stride is the size of one complete owning record.
-extern "C" u32 recover_stack(ObjectRows rows,address frames,u64 count,address calls,address nodes,u64 stride,u32 stack_output) on cpu;
-
-struct RestoreSymbols { ObjectSymbols rows; address definitions; };
 struct RestoreRelocations { address values; u64 count; };
-struct RestoreStack { address frames; u64 count; address calls; address nodes; };
 struct RestoreSource {
     ReadBytes input;
     ReadBytes headers;
@@ -107,8 +101,6 @@ struct RestoreObjectSink {
     address name_context;
     cfn<u32,address,ReadBytes,u64> symbol_name;
     cfn<u32,address,ReadBytes> section_name;
-    cfn<RestoreSymbols,address,u64,u64> symbols;
-    cfn<ObjectRows,address,u64> sections;
     cfn<void,address,ReadBytes> archive;
     cfn<void,address,ReadBytes,ReadBytes,u64,u64> section;
     cfn<void,address,u64,u64> associate;
@@ -117,7 +109,6 @@ struct RestoreObjectSink {
     cfn<u32,address,ReadBytes,u32> bind_import;
     cfn<u32,address,ReadBytes> take_contract;
     cfn<void,address,ObjectSymbol,u64,u32> definition;
-    cfn<RestoreStack,address> stack;
     cfn<void,address,MetaFrame> frame;
     cfn<void,address,MetaCall> call;
 };
@@ -125,11 +116,10 @@ struct RestoreObjectStatus { u32 format; u32 object; u32 metadata; };
 extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjectSink sink,
     MetaNameSink names, MetaReceiver metadata) on cpu
     requires nonzero(sink.symbol_name) requires nonzero(sink.section_name)
-    requires nonzero(sink.symbols) requires nonzero(sink.sections) requires nonzero(sink.archive)
+    requires nonzero(sink.archive)
     requires nonzero(sink.section) requires nonzero(sink.associate) requires nonzero(sink.relocation)
     requires nonzero(sink.relocated) requires nonzero(sink.bind_import) requires nonzero(sink.take_contract) requires nonzero(sink.definition)
-    requires nonzero(sink.stack) requires nonzero(sink.frame) requires nonzero(sink.call)
+    requires nonzero(sink.frame) requires nonzero(sink.call)
     requires nonzero(names.emit)
     requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code) requires nonzero(metadata.frame)
-    requires nonzero(metadata.call);
+    requires nonzero(metadata.resource) requires nonzero(metadata.code);

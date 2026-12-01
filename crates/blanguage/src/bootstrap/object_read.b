@@ -1150,7 +1150,7 @@ extern "C" ObjectRelocationStatus object_relocations(
 }
 
 address stack_frame_address(address frames,u64 index) on cpu {
-    return unsafe_address(address_bits(frames)+index*64u64);
+    return unsafe_address(address_bits(frames)+index*size_of<MetaFrame>());
 }
 address stack_call_address(address calls,u64 index) on cpu {
     return unsafe_address(address_bits(calls)+index*size_of<MetaCall>());
@@ -1164,7 +1164,7 @@ u64 stack_relocation(ObjectSection section,u64 offset,u64 stride) on cpu {
     }
     return section.decoded_count;
 }
-extern "C" u32 recover_stack(ObjectRows rows,address frames,u64 count,address calls,address nodes,u64 stride,u32 stack_output) on cpu {
+u32 recover_stack(ObjectRows rows,address frames,u64 count,address calls,address nodes,u64 stride,u32 stack_output) on cpu {
     // Resolve all section identities before interpreting positions and calls.
     u64 i=0u64;
     while(i<count){
@@ -1225,11 +1225,10 @@ extern "C" u32 recover_stack(ObjectRows rows,address frames,u64 count,address ca
 }
 
 MetaRecovery restore_blink_metadata(RestoreSource source, ObjectParts parts, MetaNameSink names,
-    MetaReceiver metadata) on cpu
+    MetaReceiver metadata, inout MetaStack stack) on cpu
     requires nonzero(names.emit)
     requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code) requires nonzero(metadata.frame)
-    requires nonzero(metadata.call) {
+    requires nonzero(metadata.resource) requires nonzero(metadata.code) {
     u32 archive = address_bits(parts.runtime.bytes) == 0u64 ? 0 : 1;
     u32 groups = u32(MetaNameGroup::Requirement) | u32(MetaNameGroup::Export);
     if (address_bits(source.reused_prefix) != 0u64) {
@@ -1237,12 +1236,12 @@ MetaRecovery restore_blink_metadata(RestoreSource source, ObjectParts parts, Met
         let fields = unsafe_position<MetaPrefix>(source.reused_prefix);
         u32 error = project_names(fields, MetaNameSink(names.context, names.emit, groups));
         if (error != 0) { return MetaRecovery(error, 0); }
-        return restore_metadata(cursor, fields, archive, 1, metadata);
+        return restore_metadata(cursor, fields, archive, 1, metadata, stack);
     }
     MetaCursor cursor = MetaCursor(parts.metadata, 0u64);
     let fields = prefix(cursor, source.format, MetaNameSink(names.context, names.emit, groups | u32(MetaNameGroup::Library)));
     if (fields.header.error != 0) { return MetaRecovery(fields.header.error, 0); }
-    return restore_metadata(cursor, fields, archive, 0, metadata);
+    return restore_metadata(cursor, fields, archive, 0, metadata, stack);
 }
 
 u32 emit_sections(ObjectRows rows, address definitions, RestoreObjectSink sink) on cpu
@@ -1289,47 +1288,47 @@ u32 emit_definitions(ObjectRows rows, ObjectSymbols symbols, bool native, Restor
     return 0;
 }
 
-u32 emit_stack(ObjectRows rows, RestoreSource source, RestoreObjectSink sink) on cpu
-    requires nonzero(sink.stack) requires nonzero(sink.frame) requires nonzero(sink.call) {
-    let buffers = sink.stack(sink.context);
-    u32 error = recover_stack(rows, buffers.frames, buffers.count, buffers.calls,
-        buffers.nodes, source.relocation_stride, source.stack_output);
-    if (error != 0 || source.stack_output == 0) { return error; }
-    u64 frame_index = 0u64;
-    u64 call_index = 0u64;
-    while (frame_index < buffers.count) {
-        let frame = unsafe_position<MetaFrame>(stack_frame_address(buffers.frames, frame_index));
-        sink.frame(sink.context, frame);
-        u64 calls = frame.calls;
-        while (calls != 0u64) {
-            let call = unsafe_position<MetaCall>(stack_call_address(buffers.calls, call_index));
-            sink.call(sink.context, call);
-            call_index += 1u64;
-            calls -= 1u64;
+u32 emit_stack(ObjectRows rows, RestoreSource source, RestoreObjectSink sink, read MetaStack stack) on cpu
+    requires nonzero(sink.frame) requires nonzero(sink.call) {
+    if(stack.frames.count==0u64){return 0;}
+    address nodes=malloc(stack.frames.count*size_of<BindingNode>());
+    if(nodes==address()){return 24;}
+    u32 error=recover_stack(rows,stack.frames.values,stack.frames.count,stack.calls.values,
+        nodes,source.relocation_stride,source.stack_output);
+    free(nodes);
+    if(error!=0||source.stack_output==0){return error;}
+    u64 frame_index=0u64;
+    u64 call_index=0u64;
+    while(frame_index<stack.frames.count){
+        let frame=unsafe_position<MetaFrame>(stack_frame_address(stack.frames.values,frame_index));
+        sink.frame(sink.context,frame);
+        u64 calls=frame.calls;
+        while(calls!=0u64){
+            let call=unsafe_position<MetaCall>(stack_call_address(stack.calls.values,call_index));
+            sink.call(sink.context,call);
+            call_index+=1u64;
+            calls-=1u64;
         }
-        frame_index += 1u64;
+        frame_index+=1u64;
     }
     return 0;
 }
 
-extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjectSink sink,
-    MetaNameSink names, MetaReceiver metadata) on cpu
+RestoreObjectStatus restore_rows(RestoreSource source, RestoreObjectSink sink,
+    MetaNameSink names, MetaReceiver metadata,ObjectRows rows,ObjectSymbols symbols,address definitions,
+    inout MetaStack stack) on cpu
     requires nonzero(sink.symbol_name) requires nonzero(sink.section_name)
-    requires nonzero(sink.symbols) requires nonzero(sink.sections) requires nonzero(sink.archive)
+    requires nonzero(sink.archive)
     requires nonzero(sink.section) requires nonzero(sink.associate) requires nonzero(sink.relocation)
     requires nonzero(sink.relocated) requires nonzero(sink.bind_import) requires nonzero(sink.take_contract) requires nonzero(sink.definition)
-    requires nonzero(sink.stack) requires nonzero(sink.frame) requires nonzero(sink.call)
+    requires nonzero(sink.frame) requires nonzero(sink.call)
     requires nonzero(names.emit)
     requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
-    requires nonzero(metadata.resource) requires nonzero(metadata.code) requires nonzero(metadata.frame)
-    requires nonzero(metadata.call) {
-    u64 section_count = source.headers.length / 40u64;
-    ReadSymbols table = source.table;
-    let storage = sink.symbols(sink.context, table.count, section_count);
-    let scanned_symbols = object_symbols(source.input, table, storage.rows.values,
-        storage.definitions, section_count, sink.name_context, sink.symbol_name);
+    requires nonzero(metadata.resource) requires nonzero(metadata.code) {
+    ReadSymbols table=source.table;
+    let scanned_symbols=object_symbols(source.input,table,symbols.values,definitions,rows.count,
+        sink.name_context,sink.symbol_name);
     if (scanned_symbols.complete == 0) { return RestoreObjectStatus(scanned_symbols.error, 0, 0); }
-    let rows = sink.sections(sink.context, section_count);
     ObjectParts parts = ObjectParts(empty_bytes(), empty_bytes(), 0u64);
     let scanned_sections = object_sections(source.input, source.headers, rows.values, parts, table,
         sink.name_context, sink.section_name);
@@ -1345,17 +1344,17 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
         if (address_bits(source.reused_prefix) == 0u64 && address_bits(parts.metadata.bytes) == 0u64) {
             return RestoreObjectStatus(0, 18, 0);
         }
-        let recovered = restore_blink_metadata(source, parts, names, metadata);
+        let recovered = restore_blink_metadata(source, parts, names, metadata, stack);
         if (recovered.complete == 0) { return RestoreObjectStatus(0, 0, recovered.error); }
     }
-    u32 error = emit_sections(rows, storage.definitions, sink);
+    u32 error = emit_sections(rows, definitions, sink);
     if (error != 0) { return RestoreObjectStatus(0, error, 0); }
     u64 index = 0u64;
     while (index < rows.count) {
         let slot = row_address(rows, index);
         ObjectSection row = unsafe_position<ObjectSection>(slot);
         if (row.mapped != 0u64) {
-            let status = read_object_relocations(source.input, rows, storage.rows, row, sink.context,
+            let status = read_object_relocations(source.input, rows, symbols, row, sink.context,
                 sink.relocation, sink.bind_import, native ? 1 : 0);
             if (status.format != 0 || status.object != 0) {
                 return RestoreObjectStatus(status.format, status.object, 0);
@@ -1367,7 +1366,40 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
         }
         index += 1u64;
     }
-    error = emit_definitions(rows, storage.rows, native, sink);
+    error = emit_definitions(rows, symbols, native, sink);
     if (error != 0) { return RestoreObjectStatus(0, error, 0); }
-    return RestoreObjectStatus(0, emit_stack(rows, source, sink), 0);
+    return RestoreObjectStatus(0, emit_stack(rows, source, sink, stack), 0);
+}
+
+extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjectSink sink,
+    MetaNameSink names, MetaReceiver metadata) on cpu
+    requires nonzero(sink.symbol_name) requires nonzero(sink.section_name)
+    requires nonzero(sink.archive)
+    requires nonzero(sink.section) requires nonzero(sink.associate) requires nonzero(sink.relocation)
+    requires nonzero(sink.relocated) requires nonzero(sink.bind_import) requires nonzero(sink.take_contract) requires nonzero(sink.definition)
+    requires nonzero(sink.frame) requires nonzero(sink.call)
+    requires nonzero(names.emit)
+    requires nonzero(metadata.kind) requires nonzero(metadata.valid_text) requires nonzero(metadata.binding)
+    requires nonzero(metadata.resource) requires nonzero(metadata.code) {
+    u64 section_count=source.headers.length/40u64;
+    u64 symbol_bytes=source.table.count*size_of<ObjectSymbol>();
+    u64 section_bytes=section_count*size_of<ObjectSection>();
+    address memory=malloc(symbol_bytes+section_bytes+section_count*size_of<SectionDefinition>());
+    if(memory==address()){return RestoreObjectStatus(0,24,0);}
+    address sections=unsafe_address(address_bits(memory)+symbol_bytes);
+    address definitions=unsafe_address(address_bits(sections)+section_bytes);
+    u64 index=0u64;
+    while(index<section_count){
+        address slot=unsafe_address(address_bits(definitions)+index*size_of<SectionDefinition>());
+        unsafe_position<SectionDefinition>(slot)=SectionDefinition(u16(0),u8(0),u8(0));
+        index+=1u64;
+    }
+    MetaRows empty=MetaRows(address(),0u64,0u64);
+    MetaStack stack=MetaStack(empty,empty);
+    RestoreObjectStatus status=restore_rows(source,sink,names,metadata,ObjectRows(sections,section_count),
+        ObjectSymbols(memory,source.table.count),definitions,stack);
+    free(stack.calls.values);
+    free(stack.frames.values);
+    free(memory);
+    return status;
 }
