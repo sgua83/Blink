@@ -1,6 +1,6 @@
 //! Read-only SPIR-V module facts; parsing is independent of shader generation and execution.
 use rspirv::{binary::{ParseAction as Action, Consumer}, dr::{Instruction, ModuleHeader, Operand}, spirv::Op};
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{error::Error, ffi::c_void, fmt, ptr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
@@ -17,13 +17,116 @@ impl fmt::Display for DecodeError {
     }
 }
 impl Error for DecodeError {}
-fn text(value: &str) -> String { let mut out = String::new(); crate::json::string(&mut out, value); out }
-fn array(values: impl IntoIterator<Item = String>) -> String { format!("[{}]", values.into_iter().collect::<Vec<_>>().join(",")) }
-fn words(values: &[u32]) -> String { array(values.iter().map(u32::to_string)) }
-fn object(values: &[(&str, String)]) -> String {
-    format!("{{{}}}", values.iter().map(|(key, value)| format!("{}:{value}", text(key))).collect::<Vec<_>>().join(","))
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Text {
+    bytes: *const u8,
+    count: u64,
 }
-fn id(value: Option<u32>) -> String { value.map_or_else(|| "null".into(), |id| id.to_string()) }
+
+impl Text {
+    const MISSING: Self = Self { bytes: ptr::null(), count: 0 };
+
+    fn new(value: &str) -> Self {
+        Self { bytes: value.as_ptr(), count: value.len() as u64 }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Words {
+    data: *const u32,
+    count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Bindings {
+    nodes: *mut c_void,
+    count: u64,
+    names: u64,
+    imports: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Observation {
+    cursor: u64,
+    entry_count: u64,
+    sets: Bindings,
+    set_capacity: u64,
+}
+
+impl Drop for Observation {
+    fn drop(&mut self) {
+        unsafe { release(self) };
+    }
+}
+
+#[repr(u32)]
+enum OperandForm { Symbol, Id, Bits32, Bits64, String, ExtInteger, SpecOpcode }
+
+#[repr(C)]
+struct OperandFacts {
+    kind: Text,
+    text: Text,
+    number: u64,
+    form: OperandForm,
+}
+
+#[repr(u32)]
+enum DetailKind { None, Entry, Import, Extended }
+
+#[repr(C)]
+struct Detail {
+    name: Text,
+    model: Text,
+    first: u32,
+    second: u32,
+    kind: DetailKind,
+}
+
+#[repr(C)]
+struct InstructionFacts {
+    name: Text,
+    detail: Detail,
+    operands: u64,
+    type_id: u32,
+    result_id: u32,
+    has_type: u32,
+    has_result: u32,
+}
+
+type Append = unsafe extern "C" fn(*mut String, *const u8, u64);
+
+#[repr(C)]
+struct Host<'a> {
+    context: *mut Frame<'a>,
+    summary: *mut String,
+    instructions: *mut String,
+    operand: unsafe extern "C" fn(*mut Frame<'a>, u64) -> OperandFacts,
+    extension: unsafe extern "C" fn(*mut Frame<'a>, u32) -> Text,
+    append: Append,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.spirv_observation::begin"]
+    fn begin(state: &mut Observation, input: Words, output: *mut String, append: Append);
+    #[link_name = "bootstrap.spirv_observation::write_instruction"]
+    fn write_instruction(state: &mut Observation, input: Words, instruction: InstructionFacts, host: Host<'_>) -> u32;
+    #[link_name = "bootstrap.spirv_observation::end"]
+    fn end(output: *mut String, instructions: Text, append: Append);
+    #[link_name = "bootstrap.spirv_observation::release"]
+    fn release(state: &mut Observation);
+}
+
+unsafe extern "C" fn append(output: *mut String, bytes: *const u8, count: u64) {
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, count as usize) };
+    // B writes complete UTF-8 spans, ASCII literals and ASCII escapes.
+    unsafe { &mut *output }.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+}
+
 fn kind(value: &Operand) -> &'static str {
     macro_rules! kinds { ($($name:ident),* $(,)?) => { match value { $(Operand::$name(_) => stringify!($name),)* } }; }
     kinds!(ImageOperands, FPFastMathMode, SelectionControl, LoopControl, FunctionControl,
@@ -41,94 +144,145 @@ fn kind(value: &Operand) -> &'static str {
         IdMemorySemantics, IdScope, IdRef, LiteralBit32, LiteralBit64, LiteralExtInstInteger,
         LiteralSpecConstantOpInteger, LiteralString)
 }
-struct Query<'a> {
-    input: &'a [u32],
-    cursor: usize,
-    header: bool,
-    instructions: Vec<String>,
-    entries: Vec<String>,
-    sets: BTreeMap<u32, String>,
+struct Frame<'a> {
+    instruction: &'a Instruction,
+    label: String,
 }
-impl Query<'_> {
-    fn instruction(&mut self, inst: Instruction) -> Result<(), DecodeError> {
-        let start = self.cursor;
-        let length = (self.input[start] >> 16) as usize;
-        let raw = self.input.get(start..start + length).ok_or_else(|| DecodeError {
-            offset_words: Some(start), reason: "instruction extends past the original module".into(),
-        })?;
-        let mut offset = 1 + usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
-        let mut operands = Vec::new();
-        for operand in &inst.operands {
-            let length = match operand {
-                Operand::LiteralString(value) => (value.len() + 1).div_ceil(4),
-                Operand::LiteralBit64(_) => 2,
-                _ => 1,
+
+unsafe extern "C" fn operand(context: *mut Frame<'_>, index: u64) -> OperandFacts {
+    let frame = unsafe { &mut *context };
+    let value = &frame.instruction.operands[index as usize];
+    use OperandForm::*;
+    let (form, number, text) = match value {
+        Operand::IdRef(value) | Operand::IdScope(value) | Operand::IdMemorySemantics(value) =>
+            (Id, u64::from(*value), Text::MISSING),
+        Operand::LiteralBit32(value) => (Bits32, u64::from(*value), Text::MISSING),
+        Operand::LiteralBit64(value) => (Bits64, *value, Text::MISSING),
+        Operand::LiteralString(value) => (String, 0, Text::new(value)),
+        Operand::LiteralExtInstInteger(value) => (ExtInteger, u64::from(*value), Text::MISSING),
+        Operand::LiteralSpecConstantOpInteger(value) => (SpecOpcode, *value as u64, Text::MISSING),
+        _ => {
+            frame.label.clear();
+            fmt::Write::write_fmt(&mut frame.label, format_args!("{value:?}")).unwrap();
+            (Symbol, 0, Text::new(&frame.label))
+        }
+    };
+    OperandFacts { kind: Text::new(kind(value)), text, number, form }
+}
+
+unsafe extern "C" fn extension(context: *mut Frame<'_>, number: u32) -> Text {
+    let Some(value) = rspirv::spirv::GlslStd450Op::from_u32(number) else {
+        return Text::MISSING;
+    };
+    let label = unsafe { &mut (*context).label };
+    label.clear();
+    fmt::Write::write_fmt(label, format_args!("{value:?}")).unwrap();
+    Text::new(label)
+}
+
+fn annotation(inst: &Instruction, model_label: &mut String) -> Detail {
+    let mut detail = Detail {
+        name: Text::MISSING,
+        model: Text::MISSING,
+        first: 0,
+        second: 0,
+        kind: DetailKind::None,
+    };
+    match (inst.class.opcode, inst.operands.as_slice()) {
+        (Op::ExtInstImport, [Operand::LiteralString(_)]) => {
+            detail.kind = DetailKind::Import;
+        }
+        (Op::EntryPoint, [Operand::ExecutionModel(model), Operand::IdRef(entry), Operand::LiteralString(name), ..]) => {
+            fmt::Write::write_fmt(model_label, format_args!("{model:?}")).unwrap();
+            detail = Detail {
+                name: Text::new(name),
+                model: Text::new(model_label),
+                first: *model as u32,
+                second: *entry,
+                kind: DetailKind::Entry,
             };
-            let encoded = raw.get(offset..offset + length).ok_or_else(|| DecodeError {
-                offset_words: Some(start), reason: "decoded operand is outside its original instruction".into(),
-            })?;
-            let mut fields = vec![("kind", text(kind(operand))), ("offset_words", (start + offset).to_string()),
-                ("word_count", length.to_string()), ("words", words(encoded))];
-            match operand {
-                Operand::IdRef(value) | Operand::IdScope(value) | Operand::IdMemorySemantics(value) => fields.push(("id", value.to_string())),
-                Operand::LiteralBit32(value) => fields.push(("bits", text(&format!("0x{value:08x}")))),
-                Operand::LiteralBit64(value) => fields.push(("bits", text(&format!("0x{value:016x}")))),
-                Operand::LiteralString(value) => fields.push(("string", text(value))),
-                Operand::LiteralExtInstInteger(value) => fields.push(("value", value.to_string())),
-                Operand::LiteralSpecConstantOpInteger(value) => fields.push(("opcode", (*value as u32).to_string())),
-                _ => fields.push(("symbolic", text(&format!("{operand:?}")))),
-            }
-            operands.push(object(&fields)); offset += length;
         }
-        if offset != raw.len() { return Err(DecodeError { offset_words: Some(start), reason: "decoded operands do not cover the original instruction".into() }); }
-        let mut fields = vec![("offset_words", start.to_string()), ("offset_bytes", (start * 4).to_string()),
-            ("word_count", raw.len().to_string()), ("words", words(raw)),
-            ("opcode", (raw[0] & 0xffff).to_string()), ("name", text(&format!("Op{:?}", inst.class.opcode))),
-            ("result_type_id", id(inst.result_type)), ("result_id", id(inst.result_id)), ("operands", array(operands))];
-        match (inst.class.opcode, inst.operands.as_slice()) {
-            (Op::ExtInstImport, [Operand::LiteralString(name)]) => {
-                self.sets.insert(inst.result_id.unwrap(), name.clone());
-            }
-            (Op::EntryPoint, [Operand::ExecutionModel(model), Operand::IdRef(entry), Operand::LiteralString(name), interface @ ..]) => {
-                self.entries.push(object(&[("offset_words", start.to_string()), ("execution_model", (*model as u32).to_string()),
-                    ("execution_model_name", text(&format!("{model:?}"))), ("entry_id", entry.to_string()),
-                    ("name", text(name)), ("interface_ids", array(interface.iter().map(|value| value.id_ref_any().unwrap().to_string())))]));
-            }
-            (Op::ExtInst, [Operand::IdRef(set), Operand::LiteralExtInstInteger(number), ..]) => {
-                let set_name = self.sets.get(set);
-                let name = set_name.filter(|name| name.as_str() == "GLSL.std.450")
-                    .and_then(|_| rspirv::spirv::GlslStd450Op::from_u32(*number)).map(|op| text(&format!("{op:?}")));
-                fields.push(("extended_instruction", object(&[("set_id", set.to_string()),
-                    ("set_name", set_name.map_or_else(|| "null".into(), |name| text(name))),
-                    ("number", number.to_string()), ("name", name.unwrap_or_else(|| "null".into()))])));
-            }
-            _ => {}
+        (Op::ExtInst, [Operand::IdRef(set), Operand::LiteralExtInstInteger(number), ..]) => {
+            detail.first = *set;
+            detail.second = *number;
+            detail.kind = DetailKind::Extended;
         }
-        self.instructions.push(object(&fields)); self.cursor += raw.len(); Ok(())
+        _ => {}
     }
+    detail
 }
-impl Consumer for Query<'_> {
+
+struct Query {
+    input: Words,
+    state: Observation,
+    header: bool,
+    output: String,
+    instructions: String,
+}
+
+impl Consumer for Query {
     fn initialize(&mut self) -> Action { Action::Continue }
     fn finalize(&mut self) -> Action { Action::Continue }
-    fn consume_header(&mut self, _: ModuleHeader) -> Action { self.header = true; self.cursor = 5; Action::Continue }
+
+    fn consume_header(&mut self, _: ModuleHeader) -> Action {
+        self.header = true;
+        unsafe { begin(&mut self.state, self.input, &mut self.output, append) };
+        Action::Continue
+    }
+
     fn consume_instruction(&mut self, inst: Instruction) -> Action {
-        match self.instruction(inst) { Ok(()) => Action::Continue, Err(error) => Action::Error(Box::new(error)) }
+        let opcode = format!("Op{:?}", inst.class.opcode);
+        let mut model_label = String::new();
+        let facts = InstructionFacts {
+            name: Text::new(&opcode),
+            detail: annotation(&inst, &mut model_label),
+            operands: inst.operands.len() as u64,
+            type_id: inst.result_type.unwrap_or(0),
+            result_id: inst.result_id.unwrap_or(0),
+            has_type: u32::from(inst.result_type.is_some()),
+            has_result: u32::from(inst.result_id.is_some()),
+        };
+        let mut frame = Frame { instruction: &inst, label: String::new() };
+        let status = unsafe {
+            write_instruction(&mut self.state, self.input, facts, Host {
+                context: &mut frame,
+                summary: &mut self.output,
+                instructions: &mut self.instructions,
+                operand,
+                extension,
+                append,
+            })
+        };
+        let reason = match status {
+            0 => return Action::Continue,
+            1 => "instruction extends past the original module",
+            2 => "decoded operand is outside its original instruction",
+            _ => "decoded operands do not cover the original instruction",
+        };
+        Action::Error(Box::new(DecodeError {
+            offset_words: Some(self.state.cursor as usize),
+            reason: reason.into(),
+        }))
     }
 }
-/// Reads every original instruction in order. This does not validate shader semantics,
-/// create compiler/device state, or prove final GPU instructions or actual execution.
+
+/// Reads every original instruction in order. The grammar decoder and the
+/// original words are borrowed synchronously by the Blink output writer.
 pub fn module_json(input: &[u32]) -> Result<String, DecodeError> {
-    let mut query = Query { input, cursor: 0, header: false, instructions: Vec::new(), entries: Vec::new(), sets: BTreeMap::new() };
+    let mut query = Query {
+        input: Words { data: input.as_ptr(), count: input.len() as u64 },
+        state: Observation::default(),
+        header: false,
+        output: String::new(),
+        instructions: String::new(),
+    };
     rspirv::binary::parse_words(input, &mut query).map_err(|error| DecodeError {
         offset_words: match error {
             rspirv::binary::ParseState::HeaderIncorrect | rspirv::binary::ParseState::EndiannessUnsupported => Some(0),
-            _ => query.header.then_some(query.cursor),
-        }, reason: error.to_string(),
+            _ => query.header.then_some(query.state.cursor as usize),
+        },
+        reason: error.to_string(),
     })?;
-    Ok(object(&[("kind", text("spirv_module")), ("representation", text("spirv_intermediate")),
-        ("endianness", text("little")), ("word_count", input.len().to_string()), ("byte_length", (input.len() * 4).to_string()),
-        ("header", object(&[("words", words(&input[..5])), ("magic", text(&format!("0x{:08x}", input[0]))),
-            ("version_word", text(&format!("0x{:08x}", input[1]))), ("generator", input[2].to_string()),
-            ("id_bound", input[3].to_string()), ("schema", input[4].to_string())])),
-        ("entry_points", array(query.entries)), ("instructions", array(query.instructions))]))
+    unsafe { end(&mut query.output, Text::new(&query.instructions), append) };
+    Ok(query.output)
 }

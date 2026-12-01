@@ -188,6 +188,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "build_digest" => &["text_core", "proof_facts"],
                 "stack_report" => &["names", "bindings"],
+                "spirv_observation" => &["bindings"],
                 "pe" => &["coff_read", "combine"],
                 "parser" => &["unicode_scalar", "lexer", "ast_storage"],
                 _ => &[],
@@ -305,6 +306,7 @@ const MODULES: &[&str] = &[
     "x64_instruction",
     "coloring",
     "spirv_envelope",
+    "spirv_observation",
     "static_uses",
     "native_select",
     "host_sdk",
