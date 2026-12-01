@@ -1,5 +1,6 @@
 module bootstrap.scalar_fold;
 import bootstrap.fact_key;
+import bootstrap.proof_facts;
 import codec.scalar_ranges;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -607,26 +608,44 @@ f64 fp_integer_endpoint(ScalarEncoding source,u32 width,u64 ordered,u32 lower) o
     if(lower==0&&relation<0){return fp_next_scalar(width,result,1);}
     return result;
 }
-FloatRange float_cast_range(ScalarEncoding source, ScalarEncoding target, BitRange range,
-    address origin, address context, cfn<FloatCastRelation,address> next, cfn<void,address,FloatCastFact> emit) on cpu
-    requires nonzero(next) requires nonzero(emit) {
+InternalUpper next_cast_upper(address domains, address cursor, u8 scalar) on cpu {
+    address key = domain_tree_next(domains, cursor, 0);
+    while (key != address()) {
+        InternalUpper relation = inspect_cast_upper(key, scalar);
+        if (relation.present != 0) { return relation; }
+        key = domain_tree_next(domains, cursor, 0);
+    }
+    return InternalUpper(address(),0,0);
+}
+
+void insert_cast_source(address tree, address origin, u8 scalar, BitRange range,
+    f64 scale, f64 offset, bool upper) on cpu {
+    IndexDomainKey key = floating_cast_key(origin, scalar, range.lower, range.upper,
+        bitcast_u64(scale), bitcast_u64(offset), upper);
+    domain_tree_insert(tree, unsafe_address(address_bits(address_of(key))));
+}
+
+FloatRange float_cast_range(ScalarEncoding source, ScalarEncoding target, u8 source_code, BitRange range,
+    address domains, address origin, address context, cfn<address,address> output_domains) on cpu
+    requires nonzero(output_domains) {
     bool integer = source.kind == ScalarKind::Unsigned || source.kind == ScalarKind::Signed;
     if (integer && target.kind == ScalarKind::Float) {
         if (range.lower > range.upper) { return fp_empty(); }
         if (source.kind == ScalarKind::Unsigned && target.width == 32) {
-            emit(context, FloatCastFact(origin, range, 0.0f64, 0.0f64, 0));
-            FloatCastRelation relation = next(context);
-            if (relation.kind != FloatCastRelationKind::End) {
-                f64 factor = 1.0f64 + float_conversion_error(range.upper);
-                u64 maximum = truncate(0xffffffffffffffffu64, source.width);
-                while (relation.kind != FloatCastRelationKind::End) {
-                    if (relation.kind == FloatCastRelationKind::Upper
-                        || (relation.encoding.kind == source.kind && relation.encoding.width == source.width)) {
+            address output = output_domains(context);
+            insert_cast_source(output, origin, source_code, range, 0.0f64, 0.0f64, false);
+            if (domains != address()) {
+                FactCursor cursor = domain_tree_cursor(domains);
+                InternalUpper relation = next_cast_upper(domains, address_of(cursor), source_code);
+                if (relation.present != 0) {
+                    f64 factor = 1.0f64 + float_conversion_error(range.upper);
+                    u64 maximum = truncate(0xffffffffffffffffu64, source.width);
+                    while (relation.present != 0) {
                         BitRange valid = BitRange(u64(relation.distance), maximum);
                         f64 offset = float_multiply_up(-f64(relation.distance), factor);
-                        emit(context, FloatCastFact(relation.origin, valid, factor, offset, 1));
+                        insert_cast_source(output, relation.identity, source_code, valid, factor, offset, true);
+                        relation = next_cast_upper(domains, address_of(cursor), source_code);
                     }
-                    relation = next(context);
                 }
             }
         }
@@ -1563,11 +1582,12 @@ extern "C" void push_cast_proof_range(address context, BitRange range) on cpu {
     }
 }
 
-extern "C" CastEffect proof_cast_component(ScalarEncoding source, ScalarEncoding target,
+extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
     address records, u64 count, address output, u64 constant_bits, u32 has_constant, u32 nonzero,
-    address origin, address context,
-    cfn<FloatCastRelation,address> next, cfn<void,address,FloatCastFact> emit) on cpu
-    requires nonzero(next) requires nonzero(emit) {
+    address domains, address origin, address context, cfn<address,address> output_domains) on cpu
+    requires nonzero(output_domains) {
+    ScalarEncoding source = scalar_encoding(source_code);
+    ScalarEncoding target = scalar_encoding(target_code);
     bool source_integer = source.kind == ScalarKind::Unsigned || source.kind == ScalarKind::Signed;
     bool target_integer = target.kind == ScalarKind::Unsigned || target.kind == ScalarKind::Signed;
     u64 bias = target.kind == ScalarKind::Signed ? fp_sign(target.width) : 0u64;
@@ -1598,7 +1618,7 @@ extern "C" CastEffect proof_cast_component(ScalarEncoding source, ScalarEncoding
         proof_range_push(output, BitRange(bias, bias + 1u64));
     } else {
         BitRange hull = range_set_projected_hull(address_of(records), count, c_function(proof_range_side), projection);
-        FloatRange range = float_cast_range(source, target, hull, origin, context, next, emit);
+        FloatRange range = float_cast_range(source, target, u8(source_code), hull, domains, origin, context, output_domains);
         if (range.state == 1) {
             proof_range_push(output, BitRange(range.lower, range.upper));
         } else if (range.state == 0) {

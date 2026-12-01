@@ -52,16 +52,12 @@ extern "C" f64 float_sum_bound(u32 width,f64 left,f64 right,u32 lower) on cpu;
 extern "C" FloatRange float_interval(u32 width,f64 low,f64 high) on cpu;
 extern "C" u32 float_comparison_possible(BinaryOperation operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu;
 extern "C" FloatPieces float_bitcast(u32 width,BitRange range,u32 source_float) on cpu;
-enum FloatCastRelationKind : u32 { End = 0; Upper = 1; Remainder = 2; };
-struct FloatCastRelation { FloatCastRelationKind kind; ScalarEncoding encoding; address origin; u32 distance; };
-struct FloatCastFact { address origin; BitRange range; f64 scale; f64 offset; u32 upper; };
 enum CastOrigin : u32 { Discard = 0; Preserve = 1; Relate = 2; };
 struct CastEffect { CastOrigin origin; u32 address_preserved; u32 condition_preserved; u32 nonzero; };
-extern "C" CastEffect proof_cast_component(ScalarEncoding source, ScalarEncoding target,
+extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
     address records, u64 count, address output, u64 constant_bits, u32 has_constant, u32 nonzero,
-    address origin, address context,
-    cfn<FloatCastRelation,address> next, cfn<void,address,FloatCastFact> emit) on cpu
-    requires nonzero(next) requires nonzero(emit);
+    address domains, address origin, address context, cfn<address,address> output_domains) on cpu
+    requires nonzero(output_domains);
 // math: 1 min, 2 max, 3 abs, 4 floor, 5 log, 6 log2, 7 ceil; other operations remain unknown.
 extern "C" FloatRange float_math(u32 operation,u32 width,BitRange left,BitRange right) on cpu;
 extern "C" FloatRange float_sum_range(u32 width,BitRange range,u64 maximum) on cpu;

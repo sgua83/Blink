@@ -12,13 +12,6 @@ struct TextureSampleBounds { x: BitRange, y: BitRange, z: BitRange, lod: BitRang
 pub(super) struct NumericalRange { lower: Bits, upper: Bits, state: u32 }
 #[repr(C)]
 struct Pieces { first: RawRange, second: RawRange, count: u32 }
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Encoding { kind: u32, width: u32 }
-fn encoding(value: Scalar) -> Encoding {
-    Encoding { kind: if value.is_float() { 2 } else if value == Scalar::Bool { 3 }
-        else if value.is_signed() { 1 } else { 0 }, width: value.bit_width() }
-}
 fn raw(range: (Bits, Bits)) -> RawRange { RawRange { lower: range.0, upper: range.1 } }
 pub(super) fn decoded(value: NumericalRange) -> ScalarRanges {
     match value.state {
@@ -35,18 +28,18 @@ unsafe extern "C" {
     #[link_name="bootstrap.scalar_fold::float_bitcast"] fn source_bitcast(width:u32,range:RawRange,source_float:u32)->Pieces;
     #[link_name = "bootstrap.scalar_fold::proof_cast_component"]
     fn source_cast(
-        source: Encoding,
-        target: Encoding,
+        source_code: u32,
+        target_code: u32,
         records: *const BitRange,
         count: usize,
         output: *mut range_sets::RangeStorage,
         constant: Bits,
         has_constant: u32,
         nonzero: u32,
+        domains: *const Domains,
         origin: *const ValueIdentity,
         context: *mut c_void,
-        next: unsafe extern "C" fn(*mut c_void) -> FloatCastRelation,
-        emit: unsafe extern "C" fn(*mut c_void, FloatCastFact),
+        output_domains: unsafe extern "C" fn(*mut c_void) -> *mut Domains,
     ) -> CastEffect;
     #[link_name="bootstrap.scalar_fold::float_math"] fn source_math(operation:u32,width:u32,left:RawRange,right:RawRange)->NumericalRange;
     #[link_name="bootstrap.scalar_fold::float_sum_range"] fn source_sum(width:u32,range:RawRange,maximum:Bits)->NumericalRange;
@@ -70,26 +63,6 @@ pub(in crate::check::bounds) fn bitcast(value:&Value,component:usize,target:Scal
     })
 }
 #[repr(u32)]
-enum FloatCastRelationKind { End, Upper, Remainder }
-
-#[repr(C)]
-struct FloatCastRelation {
-    kind: FloatCastRelationKind,
-    encoding: Encoding,
-    origin: *const ValueIdentity,
-    distance: u32,
-}
-
-#[repr(C)]
-struct FloatCastFact {
-    origin: *const ValueIdentity,
-    range: RawRange,
-    scale: f64,
-    offset: f64,
-    upper: u32,
-}
-
-#[repr(u32)]
 pub(in crate::check::bounds) enum CastOrigin { Discard, Preserve, Relate }
 
 #[repr(C)]
@@ -101,50 +74,14 @@ pub(in crate::check::bounds) struct CastEffect {
 }
 
 struct FloatCast<'a> {
-    source: Scalar,
     component: usize,
-    relations: domain_store::Iter<'a>,
     domains: &'a mut Vec<Domains>,
 }
 
-unsafe extern "C" fn cast_relation(context: *mut c_void) -> FloatCastRelation {
+unsafe extern "C" fn cast_output_domains(context: *mut c_void) -> *mut Domains {
     let input = unsafe { &mut *context.cast::<FloatCast<'_>>() };
-    input.relations.find_map(|domain| match domain {
-        IndexDomain::Upper(origin, distance) => Some(FloatCastRelation {
-            kind: FloatCastRelationKind::Upper,
-            encoding: encoding(input.source),
-            origin,
-            distance: *distance,
-        }),
-        IndexDomain::Computed(IntegerExpression::Binary(
-            IntegerOperation::Remainder, scalar, _, Operand::Value(origin),
-        )) => Some(FloatCastRelation {
-            kind: FloatCastRelationKind::Remainder,
-            encoding: encoding(*scalar),
-            origin,
-            distance: 1,
-        }),
-        _ => None,
-    }).unwrap_or(FloatCastRelation {
-        kind: FloatCastRelationKind::End,
-        encoding: encoding(input.source),
-        origin: ptr::null(),
-        distance: 0,
-    })
-}
-
-unsafe extern "C" fn cast_fact(context: *mut c_void, fact: FloatCastFact) {
-    let input = unsafe { &mut *context.cast::<FloatCast<'_>>() };
-    let domain = FloatingBound {
-        source: unsafe { *fact.origin },
-        lower: fact.range.lower,
-        upper: fact.range.upper,
-        terms: [fact.scale.to_bits(), fact.offset.to_bits(), 0],
-        scalar: input.source,
-        form: if fact.upper == 0 { FloatingForm::Cast } else { FloatingForm::Upper },
-    };
     input.domains.resize_with(input.domains.len().max(input.component + 1), Domains::new);
-    input.domains[input.component].insert(IndexDomain::Floating(domain));
+    &mut input.domains[input.component]
 }
 
 pub(in crate::check::bounds) fn cast(
@@ -154,17 +91,13 @@ pub(in crate::check::bounds) fn cast(
     let records = value.proof.interval_source(component);
     let constant = value.constant.as_ref().map(|bits| bits[component]);
     let mut ranges = range_sets::RangeStorage::empty();
-    let mut input = FloatCast {
-        source,
-        component,
-        relations: value.proof.domains.get(component).map(Domains::iter).unwrap_or_default(),
-        domains,
-    };
+    let source_domains = value.proof.domains.get(component).map_or(ptr::null(), ptr::from_ref);
+    let mut input = FloatCast { component, domains };
     let effect = unsafe {
-        source_cast(encoding(source), encoding(target), records.as_ptr(), records.len(), &mut ranges,
+        source_cast(source as u32, target as u32, records.as_ptr(), records.len(), &mut ranges,
             constant.unwrap_or_default(), u32::from(constant.is_some()),
-            u32::from(value.proof.nonzero.get(component) == Some(&true)), origin,
-            ptr::from_mut(&mut input).cast(), cast_relation, cast_fact)
+            u32::from(value.proof.nonzero.get(component) == Some(&true)), source_domains, origin,
+            ptr::from_mut(&mut input).cast(), cast_output_domains)
     };
     (ScalarRanges(ranges), effect)
 }

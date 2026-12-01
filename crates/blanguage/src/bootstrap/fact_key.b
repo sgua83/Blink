@@ -394,6 +394,32 @@ address operand_identity(address operand) on cpu {
     return unsafe_position<OperandKind>(operand)==OperandKind::Value ? field(operand,8u64) : address();
 }
 
+const u8 COMPUTED_REMAINDER = u8(4);
+
+InternalUpper inspect_cast_upper(address key, u8 scalar) on cpu {
+    DomainKind kind = unsafe_position<DomainKind>(key);
+    if (kind == DomainKind::Upper) { return inspect_fact_upper(key); }
+    if (kind == DomainKind::Computed) {
+        address expression = field(key,8u64);
+        if (unsafe_position<u32>(expression) == 0
+            && unsafe_position<u8>(field(expression,4u64)) == COMPUTED_REMAINDER
+            && unsafe_position<u8>(field(expression,5u64)) == scalar) {
+            address origin = operand_identity(field(expression,48u64));
+            return InternalUpper(origin,1,u32(origin != address()));
+        }
+    }
+    return InternalUpper(address(),0,0);
+}
+
+IndexDomainKey floating_cast_key(address origin, u8 scalar, u64 lower, u64 upper,
+    u64 scale, u64 offset, bool upper_form) on cpu {
+    u64 flags = u64(scalar) | (u64(upper_form) << 8u64);
+    IndexDomainKey key = IndexDomainKey(array<u64,13>(u64(u32(DomainKind::Floating)),
+        0u64, 0u64, 0u64, 0u64, lower, upper, scale, offset, 0u64, flags, 0u64, 0u64));
+    RtlMoveMemory(address_of(key.words[1]), origin, size_of<IdentityKey>());
+    return key;
+}
+
 array<address,3> expression_identities(address expression) on cpu {
     address first=field(expression,8u64);
     if(unsafe_position<u32>(expression)==0){
