@@ -57,14 +57,18 @@ extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
     address records, u64 count, address output, u64 constant_bits, u32 has_constant, u32 nonzero,
     address domains, address origin, address context, cfn<address,address> output_domains) on cpu
     requires nonzero(output_domains);
-struct FloatProofInput { address records; u64 count; u64 bits; u32 constant; };
-extern "C" bool float_ranges_require_preserve(u32 scalar, FloatProofInput input, address domains) on cpu;
+struct ProofComponentInput { address records; u64 count; u64 bits; u32 constant; };
+BitRange component_hull(ScalarEncoding scalar, ProofComponentInput input, bool nonzero) on cpu;
+extern "C" bool proof_component_ranges(u32 scalar, ProofComponentInput input, bool nonzero, bool check_zero, address output) on cpu;
+extern "C" void proof_component_observation(u32 scalar, ProofComponentInput input, bool nonzero,
+    address output, cfn<void,address,BitRange> append) on cpu requires nonzero(append);
+extern "C" bool float_ranges_require_preserve(u32 scalar, ProofComponentInput input, address domains) on cpu;
 extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
-    FloatProofInput left, FloatProofInput right) on cpu;
-extern "C" FloatRange float_sum_range(u32 scalar, FloatProofInput source, u64 maximum) on cpu;
-struct TextureSampleInput { FloatProofInput x; FloatProofInput y; FloatProofInput z; FloatProofInput lod; u32 has_z; };
+    ProofComponentInput left, ProofComponentInput right) on cpu;
+extern "C" FloatRange float_sum_range(u32 scalar, ProofComponentInput source, u64 maximum) on cpu;
+struct TextureSampleInput { ProofComponentInput x; ProofComponentInput y; ProofComponentInput z; ProofComponentInput lod; u32 has_z; };
 extern "C" FloatRange texture_sample_range(TexelFormat format, TextureSampleInput input) on cpu;
-extern "C" FloatRange float_negate(u32 scalar, FloatProofInput source) on cpu;
+extern "C" FloatRange float_negate(u32 scalar, ProofComponentInput source) on cpu;
 struct FloatBoundProjection { BitRange source; FloatRange range; };
 extern "C" FloatBoundProjection float_bound_at_call(RangeInput input, u64 maximum, BitRange source,
     f64 scale, f64 offset, f64 reciprocal, bool include_numeric) on cpu requires nonzero(input.get);
@@ -74,7 +78,7 @@ struct FloatArithmeticHost {
     address context;
     cfn<bool,address,address,address,address> below;
 };
-extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, FloatProofInput left, FloatProofInput right,
+extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, ProofComponentInput left, ProofComponentInput right,
     address left_domains, address right_domains, FloatArithmeticHost host) on cpu requires nonzero(host.below);
 
 enum IntegerBitwise : u32 { And = 0; Or = 1; Xor = 2; };

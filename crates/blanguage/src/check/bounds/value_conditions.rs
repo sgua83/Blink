@@ -1,23 +1,15 @@
 //! B selects live value cases and facts; original Proof and Clause own their data.
 use super::*;
+use range_sets::ProofComponentInput;
 use std::{ffi::c_void, mem::MaybeUninit, ptr};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
 #[repr(C)]
-struct Constant {
-    present: u32,
-    bits: u64,
-}
-#[repr(C)]
 struct Input {
     scalar: fact_fields::ScalarView,
-    constant: Constant,
+    component: ProofComponentInput,
     base_cases: u32,
-}
-#[repr(C)]
-struct Bounds {
-    lower: u64,
-    upper: u64,
+    nonzero: u32,
 }
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -42,7 +34,7 @@ struct Component<'a> {
     base: Option<&'a Condition>,
     domains: Option<&'a Domains>,
     intervals: &'a [BitRange],
-    excluded: Option<Bits>,
+    nonzero: bool,
 }
 
 #[derive(Clone)]
@@ -52,13 +44,13 @@ pub(in crate::check) struct CapturedConditionInput {
     base: Option<SharedCondition>,
     domains: Domains,
     ranges: Option<ScalarRanges>,
-    excluded: Option<Bits>,
+    nonzero: bool,
 }
 
 impl CapturedConditionInput {
     pub(in crate::check) fn capture(value: &Value, component: usize) -> Self {
         let scalar = value.ty.components[component].0;
-        let (_, excluded) = value.proof.element_intervals(component, scalar);
+        let nonzero = value.proof.nonzero.get(component) == Some(&true);
         let ranges = if scalar.is_integer() { value.proof.ranges.get(component).cloned() } else { None };
         Self {
             scalar,
@@ -66,7 +58,7 @@ impl CapturedConditionInput {
             base: value.proof.conditions.get(component).cloned().flatten(),
             domains: value.proof.domains.get(component).cloned().unwrap_or_default(),
             ranges,
-            excluded,
+            nonzero,
         }
     }
 
@@ -77,7 +69,7 @@ impl CapturedConditionInput {
             base: self.base.as_deref(),
             domains: Some(&self.domains),
             intervals: self.ranges.as_ref().map_or(FULL_INTERVALS, |ranges| ranges.0.as_slice()),
-            excluded: self.excluded,
+            nonzero: self.nonzero,
         })
     }
 }
@@ -110,13 +102,6 @@ unsafe extern "C" fn domain(s: Slot, mask: u32, original: Borrowed) {
     let c = unsafe { frame(s) };
     let fact = Fact::Index(c.identity, unsafe { *original.cast::<IndexDomain>() });
     insert(c, mask, fact);
-}
-unsafe extern "C" fn bounds(s: Slot) -> Bounds {
-    let c = unsafe { frame(s) };
-    let input = &c.component;
-    let projection = integer_projection(input.scalar, input.constant, input.excluded);
-    let (lower, upper) = range_sets::project(input.intervals, projection).hull();
-    Bounds { lower, upper }
 }
 unsafe extern "C" fn emit(s: Slot, mask: u32, output: Output, bits: u64) {
     let c = unsafe { frame(s) };
@@ -154,7 +139,6 @@ unsafe extern "C" fn finish(s: Slot, truth: u32, mode: Finish) {
 struct Host {
     next: unsafe extern "C" fn(Slot) -> fact_fields::ConditionDomain,
     domain: unsafe extern "C" fn(Slot, u32, Borrowed),
-    bounds: unsafe extern "C" fn(Slot) -> Bounds,
     emit: unsafe extern "C" fn(Slot, u32, Output, u64),
     finish: unsafe extern "C" fn(Slot, u32, Finish),
 }
@@ -164,14 +148,13 @@ unsafe extern "C" {
 }
 pub(super) fn component(value: &Value, component: usize) -> Condition {
     let scalar = value.ty.components[component].0;
-    let (intervals, excluded) = value.proof.element_intervals(component, scalar);
     project(value.component_identity(component), Component {
         scalar,
         constant: value.constant.as_ref().map(|bits| bits[component]),
         base: value.proof.component_condition(component),
         domains: value.proof.domains.get(component),
-        intervals,
-        excluded,
+        intervals: value.proof.interval_source(component),
+        nonzero: value.proof.nonzero.get(component) == Some(&true),
     })
 }
 
@@ -190,14 +173,11 @@ fn project(identity: ValueIdentity, component: Component<'_>) -> Condition {
                 })
         })
         .unwrap_or(3);
-    let constant = component.constant.map_or(
-        Constant { present: 0, bits: 0 },
-        |bits| Constant { present: 1, bits },
-    );
     let input = Input {
         scalar: unsafe { fact_fields::scalar(ptr::from_ref(&component.scalar).cast()) },
-        constant,
+        component: ProofComponentInput::new(component.intervals, component.constant),
         base_cases,
+        nonzero: u32::from(component.nonzero),
     };
     let domains = component.domains.map(Domains::iter).unwrap_or_default();
     let mut context = Context {
@@ -214,7 +194,6 @@ fn project(identity: ValueIdentity, component: Component<'_>) -> Condition {
             Host {
                 next,
                 domain,
-                bounds,
                 emit,
                 finish,
             },

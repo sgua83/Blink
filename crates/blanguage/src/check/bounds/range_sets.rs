@@ -1,5 +1,5 @@
 //! Borrows of the canonical scalar interval records owned by B.
-use super::{Bits, CallBindings, IntegerExpression, IntegerOperation, Operand, Scalar, ScalarRanges, ValueIdentity};
+use super::{Bits, CallBindings, IntegerExpression, IntegerOperation, Operand, Scalar, ScalarRanges, Value, ValueIdentity};
 use super::integer::Wide;
 use std::{ffi::c_void, ops::Deref, ptr, slice};
 use crate::ir::scalar_ranges::{self, BitPattern as Pattern, BitRange as Range, Pair, RangeInput};
@@ -15,6 +15,30 @@ type Read=unsafe extern "C" fn(Borrowed,u32,usize)->Range;
 type Push=unsafe extern "C" fn(Slot,Range);
 type Pull=unsafe extern "C" fn(Slot)->Next;
 type Invoke=unsafe extern "C" fn(Slot,Range,Slot)->usize;
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct ProofComponentInput {
+    records: *const Range,
+    count: usize,
+    bits: Bits,
+    constant: u32,
+}
+
+impl ProofComponentInput {
+    pub(super) fn new(records: &[Range], constant: Option<Bits>) -> Self {
+        Self {
+            records: records.as_ptr(),
+            count: records.len(),
+            bits: constant.unwrap_or_default(),
+            constant: u32::from(constant.is_some()),
+        }
+    }
+
+    pub(super) fn value(value: &Value, component: usize) -> Self {
+        Self::new(value.proof.interval_source(component), value.constant.as_ref().map(|bits| bits[component]))
+    }
+}
 #[repr(C)]
 struct Output {
     get:unsafe extern "C" fn(Slot,usize)->Range,
@@ -384,9 +408,12 @@ unsafe extern "C" {
     fn clipped(input:Borrowed,count:usize,read:Read,output:Slot,push:Push,lower:u64,upper:u64);
     #[link_name="bootstrap.scalar_fold::range_set_project"]
     fn projected(input:Borrowed,count:usize,read:Read,output:Slot,push:Push,projection:Projection);
-    #[link_name="bootstrap.scalar_fold::range_set_project_contains"]
-    fn projected_contains(input: Borrowed, count: usize, read: Read, output: Slot, push: Push,
-        projection: Projection, point: Bits) -> bool;
+    #[link_name = "bootstrap.scalar_fold::proof_component_ranges"]
+    fn proof_component_ranges(scalar: u32, input: ProofComponentInput, nonzero: bool,
+        check_zero: bool, output: Slot) -> bool;
+    #[link_name = "bootstrap.scalar_fold::proof_component_observation"]
+    fn proof_component_observation(scalar: u32, input: ProofComponentInput, nonzero: bool,
+        output: Slot, append: Push);
     #[link_name="bootstrap.scalar_fold::range_set_projected_hull"]
     fn projected_hull(input: Borrowed, count: usize, read: Read, projection: Projection) -> Range;
     #[link_name="bootstrap.scalar_fold::range_set_covers_projected"]
@@ -439,13 +466,30 @@ pub(super) fn project(values: &[Range], projection: Projection) -> ScalarRanges 
         output(|dest| unsafe { projected(source, count, read, dest, push, projection) })
     })
 }
-pub(super) fn project_contains(values: &[Range], projection: Projection, point: Bits) -> (ScalarRanges, bool) {
-    let mut result = RangeStorage::empty();
-    let contains = inputs(values, &[], |source, count, _| unsafe {
-        projected_contains(source, count, read, result.slot(), push, projection, point)
-    });
-    (ScalarRanges(result), contains)
+pub(super) fn component(value: &Value, component: usize, check_zero: bool) -> (ScalarRanges, bool) {
+    let mut output = RangeStorage::empty();
+    let input = ProofComponentInput::value(value, component);
+    let scalar = value.ty.components[component].0;
+    let nonzero = value.proof.nonzero.get(component) == Some(&true);
+    let proof = unsafe { proof_component_ranges(scalar as u32, input, nonzero, check_zero, output.slot()) };
+    (ScalarRanges(output), proof)
 }
+
+unsafe extern "C" fn observation_pair(output: Slot, range: Range) {
+    unsafe { &mut *output.cast::<Vec<Pair>>() }.push(range.into());
+}
+
+pub(super) fn component_observation(value: &Value, component: usize) -> Vec<Pair> {
+    let mut output = Vec::new();
+    let input = ProofComponentInput::value(value, component);
+    let scalar = value.ty.components[component].0;
+    let nonzero = value.proof.nonzero.get(component) == Some(&true);
+    unsafe {
+        proof_component_observation(scalar as u32, input, nonzero, ptr::from_mut(&mut output).cast(), observation_pair);
+    }
+    output
+}
+
 pub(super) fn restricted_hull(values: &[Range], (lower, upper): Pair, excluded: Option<Bits>) -> Pair {
     let projection = Projection::new(lower, upper, excluded);
     inputs(values, &[], |source, count, _| unsafe {

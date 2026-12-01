@@ -488,7 +488,7 @@ extern "C" u64 float_bits(u32 width,u64 value) on cpu {
 }
 extern "C" f64 float_number(u32 width,u64 value) on cpu {return floating_value(float_bits(width,value),width);}
 
-extern "C" bool float_ranges_require_preserve(u32 scalar, FloatProofInput input, address domains) on cpu {
+extern "C" bool float_ranges_require_preserve(u32 scalar, ProofComponentInput input, address domains) on cpu {
     u32 width = scalar_storage_bits(scalar);
     // Unsigned integer conversion to f32 only produces +0 or normal values.
     if (width == 32 && domains != address()) {
@@ -500,7 +500,7 @@ extern "C" bool float_ranges_require_preserve(u32 scalar, FloatProofInput input,
             key = domain_tree_next(domains, address_of(cursor), 0);
         }
     }
-    BitRange clip = float_proof_clip(width, input);
+    RangeSetProjection clip = component_projection(ScalarEncoding(ScalarKind::Float, width), input, false);
     u64 first = fp_raw(width, fp_normal(width));
     u64 last = fp_raw(width, fp_maximum(width));
     u64 sign = fp_sign(width);
@@ -724,29 +724,77 @@ FloatRange float_interval_arithmetic(BinaryOperation operation, u32 width, Float
     }else{return fp_unknown();}
     return float_interval(width,lower,upper);
 }
-BitRange float_proof_clip(u32 width, FloatProofInput input) on cpu {
-    u64 maximum = truncate(18446744073709551615u64, width);
-    u64 lower = input.constant == 0 ? 0u64 : float_order(width, input.bits);
-    u64 upper = input.constant == 0 ? maximum : min(lower, maximum);
-    return BitRange(lower, upper);
+RangeSetProjection component_projection(ScalarEncoding scalar, ProofComponentInput input, bool nonzero) on cpu {
+    u64 maximum = truncate(18446744073709551615u64, scalar.width);
+    u64 zero = scalar.kind == ScalarKind::Signed ? fp_sign(scalar.width) : 0u64;
+    u64 lower = 0u64;
+    u64 upper = maximum;
+    if (input.constant != 0) {
+        lower = scalar.kind == ScalarKind::Float ? float_order(scalar.width, input.bits) : input.bits ^ zero;
+        upper = min(lower, maximum);
+    }
+    return RangeSetProjection(lower, upper, zero, u32(nonzero && scalar.kind != ScalarKind::Float));
 }
 
-BitRange float_proof_hull(u32 width, FloatProofInput input) on cpu {
-    BitRange clip = float_proof_clip(width, input);
+BitRange component_hull(ScalarEncoding scalar, ProofComponentInput input, bool nonzero) on cpu {
     address records = input.records;
     return range_set_projected_hull(address_of(records), input.count, c_function(proof_range_side),
-        RangeSetProjection(clip.lower, clip.upper, 0u64, 0));
+        component_projection(scalar, input, nonzero));
+}
+
+extern "C" bool proof_component_ranges(u32 scalar, ProofComponentInput input, bool nonzero, bool check_zero,
+    address output) on cpu {
+    ScalarEncoding encoding = scalar_encoding(scalar);
+    if (encoding.kind == ScalarKind::Boolean) {
+        proof_range_push(output, BitRange(0u64, 18446744073709551615u64));
+        return false;
+    }
+    RangeSetProjection projection = component_projection(encoding, input, nonzero);
+    address records = input.records;
+    if (check_zero && encoding.kind != ScalarKind::Float) {
+        return !range_set_project_contains(address_of(records), input.count, c_function(proof_range_side),
+            output, c_function(proof_range_push), projection, projection.excluded);
+    }
+    range_set_project(address_of(records), input.count, c_function(proof_range_side),
+        output, c_function(proof_range_push), projection);
+    return false;
+}
+
+BitRange component_observation_bits(BitRange range, ScalarEncoding encoding, u64 zero) on cpu {
+    if (encoding.kind == ScalarKind::Float) {
+        return BitRange(float_bits(encoding.width, range.lower), float_bits(encoding.width, range.upper));
+    }
+    return BitRange(range.lower ^ zero, range.upper ^ zero);
+}
+
+extern "C" void proof_component_observation(u32 scalar, ProofComponentInput input, bool nonzero,
+    address output, cfn<void,address,BitRange> append) on cpu requires nonzero(append) {
+    ScalarEncoding encoding = scalar_encoding(scalar);
+    if (encoding.kind == ScalarKind::Boolean) {
+        append(output, BitRange(0u64, 18446744073709551615u64));
+        return;
+    }
+    RangeSetProjection projection = component_projection(encoding, input, nonzero);
+    RangeSetCursor cursor = RangeSetCursor(0u64, RangeSetNext(BitRange(0u64, 0u64), 0));
+    address records = input.records;
+    while (true) {
+        RangeSetNext next = range_set_next(address_of(records), input.count, c_function(proof_range_side), projection, cursor);
+        if (next.present == 0) { return; }
+        IntegerRangePieces pieces = range_set_excluding(next.value, projection.excluded, projection.exclude);
+        if (pieces.count != 0) { append(output, component_observation_bits(pieces.first, encoding, projection.excluded)); }
+        if (pieces.count > 1) { append(output, component_observation_bits(pieces.second, encoding, projection.excluded)); }
+    }
 }
 
 extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
-    FloatProofInput left, FloatProofInput right) on cpu {
+    ProofComponentInput left, ProofComponentInput right) on cpu {
     u32 width = scalar_storage_bits(scalar);
-    FloatInterval a = float_finite(width, float_proof_hull(width, left));
+    FloatInterval a = float_finite(width, component_hull(ScalarEncoding(ScalarKind::Float, width), left, false));
     if (a.present == 0) { return fp_unknown(); }
     f64 lower = 0.0f64;
     f64 upper = 0.0f64;
     if (operation == BuiltinMath::Min || operation == BuiltinMath::Max) {
-        FloatInterval b = float_finite(width, float_proof_hull(width, right));
+        FloatInterval b = float_finite(width, component_hull(ScalarEncoding(ScalarKind::Float, width), right, false));
         if (b.present == 0) { return fp_unknown(); }
         bool minimum = operation == BuiltinMath::Min;
         lower = minimum ? fp_min(a.lower, b.lower) : fp_max(a.lower, b.lower);
@@ -768,9 +816,9 @@ extern "C" FloatRange float_math(BuiltinMath operation, u32 scalar,
     }
     return float_interval(width, lower, upper);
 }
-extern "C" FloatRange float_sum_range(u32 scalar, FloatProofInput source, u64 maximum) on cpu {
+extern "C" FloatRange float_sum_range(u32 scalar, ProofComponentInput source, u64 maximum) on cpu {
     u32 width = scalar_storage_bits(scalar);
-    BitRange range = float_proof_hull(width, source);
+    BitRange range = component_hull(ScalarEncoding(ScalarKind::Float, width), source, false);
     if(range.lower>range.upper){return fp_empty();}
     FloatInterval input=float_finite(width,range);if(input.present==0){return fp_unknown();}
     if(maximum==1u64){return float_interval(width,input.lower,input.upper);}
@@ -785,8 +833,8 @@ extern "C" FloatRange float_sum_range(u32 scalar, FloatProofInput source, u64 ma
     f64 upper=input.upper<=0.0f64 ? input.upper : float_add_up(float_multiply_up(input.upper,count),error);
     return float_interval(width,lower,upper);
 }
-bool texture_coordinates_bounded(FloatProofInput input) on cpu {
-    FloatInterval coordinates = float_finite(32, float_proof_hull(32, input));
+bool texture_coordinates_bounded(ProofComponentInput input) on cpu {
+    FloatInterval coordinates = float_finite(32, component_hull(ScalarEncoding(ScalarKind::Float, 32), input, false));
     return coordinates.present != 0 && coordinates.lower >= -1.0f64 && coordinates.upper <= 1.0f64;
 }
 
@@ -800,7 +848,7 @@ extern "C" FloatRange texture_sample_range(TexelFormat format, TextureSampleInpu
         || (input.has_z != 0 && !texture_coordinates_bounded(input.z))) {
         return fp_unknown();
     }
-    FloatInterval lod = float_finite(32, float_proof_hull(32, input.lod));
+    FloatInterval lod = float_finite(32, component_hull(ScalarEncoding(ScalarKind::Float, 32), input.lod, false));
     if (lod.present == 0 || lod.lower < -4294967296.0f64 || lod.upper > 4294967296.0f64) {
         return fp_unknown();
     }
@@ -811,9 +859,9 @@ extern "C" FloatRange texture_sample_range(TexelFormat format, TextureSampleInpu
     return FloatRange(float_order(32, 0x80000000u64), float_order(32, upper), 1);
 }
 
-extern "C" FloatRange float_negate(u32 scalar, FloatProofInput source) on cpu {
+extern "C" FloatRange float_negate(u32 scalar, ProofComponentInput source) on cpu {
     u32 width = scalar_storage_bits(scalar);
-    FloatInterval input = float_finite(width, float_proof_hull(width, source));
+    FloatInterval input = float_finite(width, component_hull(ScalarEncoding(ScalarKind::Float, width), source, false));
     return input.present != 0 ? float_interval(width, -input.upper, -input.lower) : fp_unknown();
 }
 f64 evaluate_float_upper(f64 input, f64 scale, f64 offset, f64 reciprocal) on cpu {
@@ -997,11 +1045,11 @@ void float_multiplied_domains(address left_domains, address right_domains, Float
     }
 }
 
-extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, FloatProofInput left, FloatProofInput right,
+extern "C" FloatRange float_arithmetic_proof(BinaryOperation op, u32 scalar_code, ProofComponentInput left, ProofComponentInput right,
     address left_domains, address right_domains, FloatArithmeticHost host) on cpu requires nonzero(host.below) {
     u32 width = scalar_storage_bits(scalar_code);
-    FloatInterval a = float_finite(width, float_proof_hull(width, left));
-    FloatInterval b = float_finite(width, float_proof_hull(width, right));
+    FloatInterval a = float_finite(width, component_hull(ScalarEncoding(ScalarKind::Float, width), left, false));
+    FloatInterval b = float_finite(width, component_hull(ScalarEncoding(ScalarKind::Float, width), right, false));
     FloatRange result = float_interval_arithmetic(op, width, a, b);
     if (scalar_code != u32(BuiltinScalar::F32) || a.present == 0 || b.present == 0
         || a.lower < 0.0f64 || b.lower < 0.0f64

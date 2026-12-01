@@ -3,8 +3,8 @@ use super::*;
 use crate::ir::scalar_ranges::RangeInput;
 #[path="floating/scalar.rs"]
 mod scalar;
-use scalar::FloatProofInput;
-pub(super) use scalar::{CastOrigin,order,bits,interval,bitcast,cast,math,sum,negate};
+use range_sets::ProofComponentInput;
+pub(super) use scalar::{CastOrigin,order,interval,bitcast,cast,math,sum,negate};
 
 unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::float_bound_at_call"]
@@ -13,7 +13,7 @@ unsafe extern "C" {
         scale: f64, offset: f64, reciprocal: f64, include_numeric: u32,
     ) -> FloatBoundProjection;
     #[link_name = "bootstrap.scalar_fold::float_ranges_require_preserve"]
-    fn ranges_require_preserve(scalar: u32, input: FloatProofInput, domains: *const Domains) -> bool;
+    fn ranges_require_preserve(scalar: u32, input: ProofComponentInput, domains: *const Domains) -> bool;
 }
 
 impl Value {
@@ -21,7 +21,7 @@ impl Value {
         let component = component % self.regs.len();
         let scalar = self.ty.components[component].0;
         let domains = self.proof.domains.get(component).map_or(std::ptr::null(), std::ptr::from_ref);
-        unsafe { ranges_require_preserve(scalar as u32, FloatProofInput::value(self, component), domains) }
+        unsafe { ranges_require_preserve(scalar as u32, ProofComponentInput::value(self, component), domains) }
     }
 }
 
@@ -31,19 +31,10 @@ impl Proof {
     ) -> bool {
         a.requires_float_preserve(component) || b.requires_float_preserve(component)
             || (!comparison && unsafe {
-                let input = FloatProofInput::new(self.interval_source(component), None);
+                let input = ProofComponentInput::new(self.interval_source(component), None);
                 let domains = self.domains.get(component).map_or(std::ptr::null(), std::ptr::from_ref);
                 ranges_require_preserve(scalar as u32, input, domains)
             })
-    }
-}
-
-pub(super) fn ranges(value: &Value, component: usize) -> ScalarRanges {
-    let scalar = value.ty.components[component].0;
-    let ranges = value.proof.range_set(component).restrict(0, scalar.bit_mask());
-    match &value.constant {
-        Some(values) => { let at = order(scalar, values[component]); ranges.restrict(at, at) }
-        None => ranges,
     }
 }
 
@@ -109,7 +100,7 @@ struct ArithmeticHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::float_arithmetic_proof"]
     fn produce_arithmetic(
-        op: u32, scalar_code: u32, left: FloatProofInput, right: FloatProofInput,
+        op: u32, scalar_code: u32, left: ProofComponentInput, right: ProofComponentInput,
         left_domains: *const Domains, right_domains: *const Domains, host: ArithmeticHost,
     ) -> scalar::NumericalRange;
 }
@@ -146,7 +137,7 @@ pub(super) fn arithmetic(
         let mut result = Domains::new();
         let range = unsafe {
             produce_arithmetic(
-                operation, scalar as u32, FloatProofInput::value(a, ai), FloatProofInput::value(b, bi),
+                operation, scalar as u32, ProofComponentInput::value(a, ai), ProofComponentInput::value(b, bi),
                 left_domains, right_domains,
                 ArithmeticHost {
                     output: &mut result, context: std::ptr::from_ref(builder).cast(), below: arithmetic_origin_below,

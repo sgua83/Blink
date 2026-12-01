@@ -1456,30 +1456,15 @@ impl Value {
         element_range_fact(binding, offset, scalar, intervals, known_bits)
     }
     pub(super) fn component_range_intervals(&self, component: usize) -> Vec<(Bits, Bits)> {
-        let scalar = self.ty.components[component].0;
-        let bits = |ordered| if scalar.is_float() { floating::bits(scalar, ordered) } else { ordered ^ scalar.order_bias() };
-        self.component_ranges(component).0.iter().map(|range| (bits(range.lower), bits(range.upper))).collect()
+        range_sets::component_observation(self, component)
     }
+
     pub(super) fn component_ranges(&self, component: usize) -> ScalarRanges {
-        let scalar = self.ty.components[component].0;
-        if scalar.is_float() { return floating::ranges(self, component); }
-        if !scalar.is_integer() { return ScalarRanges::default(); }
-        let (ranges, projection) = self.integer_projection(component, scalar);
-        range_sets::project(ranges, projection)
+        range_sets::component(self, component, false).0
     }
-    fn integer_projection(&self, component: usize, scalar: Scalar) -> (&[BitRange], range_sets::Projection) {
-        let (ranges, excluded) = self.proof.element_intervals(component, scalar);
-        let constant = self.constant.as_ref().map(|bits| bits[component]);
-        (ranges, integer_projection(scalar, constant, excluded))
-    }
+
     fn component_numeric_facts(&self, component: usize) -> (ScalarRanges, bool) {
-        let scalar = self.ty.components[component].0;
-        if !scalar.is_integer() {
-            return (self.component_ranges(component), false);
-        }
-        let (ranges, projection) = self.integer_projection(component, scalar);
-        let (ranges, contains_zero) = range_sets::project_contains(ranges, projection, scalar.order_bias());
-        (ranges, !contains_zero)
+        range_sets::component(self, component, true)
     }
     pub(super) fn identity(&self) -> ValueIdentity {
         self.component_identity(0)
@@ -1532,15 +1517,6 @@ impl Value {
         }
     }
 }
-fn integer_projection(scalar: Scalar, constant: Option<Bits>, excluded: Option<Bits>) -> range_sets::Projection {
-    let mask = scalar.bit_mask();
-    let (lower, upper) = constant.map_or((0, mask), |bits| {
-        let value = bits ^ scalar.order_bias();
-        (value, value.min(mask))
-    });
-    range_sets::Projection::new(lower, upper, excluded)
-}
-
 #[derive(Clone)]
 #[repr(C)]
 pub(super) struct Condition {
