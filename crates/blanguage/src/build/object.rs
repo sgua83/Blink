@@ -175,7 +175,7 @@ fn compile_importing(
         .map(|archive| crate::object::runtime_fingerprint(&archive.libraries));
     let direct = world.build_declarations.as_ref().unwrap().borrow();
     let declarations = super::used_declarations(&world, &direct);
-    let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter().copied());
+    let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
     let stored = identity::encode(&source, &imports, native.as_ref(), &declarations);
     let bytes = object.build_bytes(&stored).map_err(error)?;
     crate::file_bytes::create_dir_all(artifact.parent().unwrap())?;

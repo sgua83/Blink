@@ -124,11 +124,10 @@ extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
     requires nonzero(host.emit_source)
     requires nonzero(host.emit_requirement);
 
-// The receiver borrows original cached input entries for one build.
-struct DeclarationHost {
-    cfn<address,address> next;
-    cfn<bool,address,address> retain;
-    cfn<void,address,address> expand;
-};
-extern "C" void complete_declarations(address context, DeclarationHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.retain) requires nonzero(host.expand);
+// The original declaration and constant name are borrowed through the ordered output.
+struct UsedDeclaration { address declaration; DigestField constant; };
+extern "C" void insert_used_declaration(address owner, UsedDeclaration row, cfn<i32,address,address> compare) on cpu
+    requires nonzero(compare);
+extern "C" void complete_declarations(address owner, address world, cfn<void,address,address,DigestField> inputs) on cpu
+    requires nonzero(inputs);
+extern "C" address next_used_declaration(address owner, address cursor) on cpu;

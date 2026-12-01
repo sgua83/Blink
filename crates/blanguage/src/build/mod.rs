@@ -172,7 +172,7 @@ fn compile_in<'object>(
     let declarations = used_declarations(&world, &direct);
     let link = entry_link(&mut image);
     let imports_identity = identity::references(
-        &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter().copied(),
+        &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter(),
     );
     if imported.is_some() && let Some(link) = link {
         link_entry(link, dependencies, borrowed, &world.declarations)?;
@@ -184,67 +184,95 @@ fn compile_in<'object>(
     Ok(images(image, artifact, false))
 }
 #[repr(C)]
-struct DeclarationHost {
-    next: unsafe extern "C" fn(*mut c_void) -> *const c_void,
-    retain: unsafe extern "C" fn(*mut c_void, *const c_void) -> bool,
-    expand: unsafe extern "C" fn(*mut c_void, *const c_void),
+#[derive(Default)]
+struct UsedDeclarations<'a> {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+    sources: std::marker::PhantomData<&'a Declaration>,
 }
+
+#[repr(C)]
+struct UsedDeclaration<'a> {
+    declaration: &'a Declaration,
+    constant: ByteField,
+}
+
+type DeclarationOrder = unsafe extern "C" fn(*const UsedDeclaration<'_>, *const UsedDeclaration<'_>) -> i32;
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.build_digest::insert_used_declaration"]
+    fn insert_used_declaration(owner: &mut UsedDeclarations<'_>, row: UsedDeclaration<'_>, compare: DeclarationOrder);
     #[link_name = "bootstrap.build_digest::complete_declarations"]
-    fn complete_declarations(context: *mut c_void, host: DeclarationHost);
+    fn complete_declarations(owner: &mut UsedDeclarations<'_>, world: *const c_void,
+        inputs: unsafe extern "C" fn(*const c_void, *mut c_void, ByteField));
+    #[link_name = "bootstrap.build_digest::next_used_declaration"]
+    fn next_used_declaration(owner: &UsedDeclarations<'_>, cursor: &mut usize) -> *const Declaration;
+    #[link_name = "bootstrap.proof_facts::fact_tree_clear"]
+    fn release_used_declarations(owner: &mut UsedDeclarations<'_>);
 }
 
-struct DeclarationClosure<'a> {
-    world: &'a crate::frontend::World,
-    direct: std::collections::btree_set::Iter<'a, Declaration>,
-    pending: Vec<std::collections::btree_set::Iter<'a, Declaration>>,
-    used: BTreeSet<&'a Declaration>,
+unsafe extern "C" fn declaration_order(left: *const UsedDeclaration<'_>, right: *const UsedDeclaration<'_>) -> i32 {
+    unsafe { (*left).declaration.cmp((*right).declaration) as i32 }
 }
 
-fn constant_inputs<'a>(world: &'a crate::frontend::World, declaration: &Declaration) -> Option<&'a BTreeSet<Declaration>> {
-    let Declaration::Constant(key) = declaration else { return None; };
-    world.functions[key].constant.get().map(|value| &value.inputs).filter(|inputs| !inputs.is_empty())
-}
-
-unsafe extern "C" fn next_declaration(context: *mut c_void) -> *const c_void {
-    let closure = unsafe { &mut *context.cast::<DeclarationClosure<'_>>() };
-    while let Some(inputs) = closure.pending.last_mut() {
-        if let Some(declaration) = inputs.next() {
-            return ptr::from_ref(declaration).cast();
+impl<'a> UsedDeclarations<'a> {
+    fn extend(&mut self, declarations: &'a BTreeSet<Declaration>) {
+        for declaration in declarations {
+            let constant = match declaration {
+                Declaration::Constant(name) => name.as_bytes().into(),
+                _ => identity::ABSENT,
+            };
+            unsafe { insert_used_declaration(self, UsedDeclaration { declaration, constant }, declaration_order) };
         }
-        closure.pending.pop();
     }
-    closure.direct.next().map_or(ptr::null(), |declaration| ptr::from_ref(declaration).cast())
+
+    fn iter(&self) -> UsedDeclarationIter<'_> {
+        UsedDeclarationIter { owner: self, index: 0, remaining: self.count }
+    }
+
+    fn len(&self) -> usize { self.count }
 }
 
-unsafe extern "C" fn retain_declaration(context: *mut c_void, declaration: *const c_void) -> bool {
-    let closure = unsafe { &mut *context.cast::<DeclarationClosure<'_>>() };
-    // The cached inputs remain owned by the world for this closure.
-    let declaration = unsafe { &*declaration.cast::<Declaration>() };
-    closure.used.insert(declaration)
+impl Drop for UsedDeclarations<'_> {
+    fn drop(&mut self) { unsafe { release_used_declarations(self) } }
 }
 
-unsafe extern "C" fn expand_declaration(context: *mut c_void, declaration: *const c_void) {
-    let closure = unsafe { &mut *context.cast::<DeclarationClosure<'_>>() };
-    let declaration = unsafe { &*declaration.cast::<Declaration>() };
-    if let Some(inputs) = constant_inputs(closure.world, declaration) {
-        closure.pending.push(inputs.iter());
+struct UsedDeclarationIter<'a> {
+    owner: &'a UsedDeclarations<'a>,
+    index: usize,
+    remaining: usize,
+}
+
+impl<'a> Iterator for UsedDeclarationIter<'a> {
+    type Item = &'a Declaration;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        let declaration = unsafe { &*next_used_declaration(self.owner, &mut self.index) };
+        self.remaining -= 1;
+        Some(declaration)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
+}
+impl ExactSizeIterator for UsedDeclarationIter<'_> {}
+
+unsafe extern "C" fn add_constant_inputs(world: *const c_void, owner: *mut c_void, name: ByteField) {
+    let world = unsafe { &*world.cast::<crate::frontend::World>() };
+    let owner = unsafe { &mut *owner.cast::<UsedDeclarations<'_>>() };
+    let name = unsafe { identity::reference_text(&name) };
+    if let Some(value) = world.functions[name].constant.get() {
+        owner.extend(&value.inputs);
     }
 }
 
-fn used_declarations<'a>(
-    world: &'a crate::frontend::World, direct: &'a BTreeSet<Declaration>,
-) -> BTreeSet<&'a Declaration> {
-    let mut closure = DeclarationClosure {
-        world, direct: direct.iter(), pending: Vec::new(), used: BTreeSet::new(),
-    };
-    unsafe {
-        complete_declarations(ptr::from_mut(&mut closure).cast(), DeclarationHost {
-            next: next_declaration, retain: retain_declaration, expand: expand_declaration,
-        });
-    }
-    closure.used
+fn used_declarations<'a>(world: &'a crate::frontend::World, direct: &'a BTreeSet<Declaration>) -> UsedDeclarations<'a> {
+    let mut used = UsedDeclarations::default();
+    used.extend(direct);
+    unsafe { complete_declarations(&mut used, ptr::from_ref(world).cast(), add_constant_inputs) };
+    used
 }
 
 fn entry_link(image: &mut resource::Module) -> Option<ModuleLink<'_>> {

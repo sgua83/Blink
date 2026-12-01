@@ -494,13 +494,38 @@ extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
     }
 }
 
-extern "C" void complete_declarations(address context, DeclarationHost host) on cpu
-    requires nonzero(host.next) requires nonzero(host.retain) requires nonzero(host.expand) {
-    address declaration = host.next(context);
-    while (address_bits(declaration) != 0u64) {
-        if (host.retain(context,declaration)) {
-            host.expand(context,declaration);
-        }
-        declaration = host.next(context);
+struct UsedDeclarationCell { OrderedNode node; UsedDeclaration row; };
+
+UsedDeclaration used_declaration(OrderedTree tree, u64 offset) on cpu {
+    return unsafe_position<UsedDeclarationCell>(at(tree.records, offset * size_of<UsedDeclarationCell>())).row;
+}
+
+extern "C" void insert_used_declaration(address owner, UsedDeclaration row, cfn<i32,address,address> compare) on cpu
+    requires nonzero(compare) {
+    let stride = size_of<UsedDeclarationCell>();
+    let place = ordered_tree_seek(owner, stride, address_of(row), compare);
+    if (place.entry != address()) { return; }
+    let slot = ordered_tree_insert_slot(owner, stride, place.parent, place.order);
+    unsafe_position<UsedDeclaration>(slot) = row;
+}
+
+extern "C" void complete_declarations(address owner, address world, cfn<void,address,address,DigestField> inputs) on cpu
+    requires nonzero(inputs) {
+    u64 index = 0u64;
+    // Insertion appends one packed cell. The next cell is read after the callback,
+    // which can grow the table while contributing the original constant inputs.
+    while (index < unsafe_position<OrderedTree>(owner).count) {
+        let row = used_declaration(unsafe_position<OrderedTree>(owner), index);
+        if (row.constant.bytes != address()) { inputs(world, owner, row.constant); }
+        index += 1u64;
     }
+}
+
+extern "C" address next_used_declaration(address owner, address cursor) on cpu {
+    let tree = unsafe_position<OrderedTree>(owner);
+    let stride = size_of<UsedDeclarationCell>();
+    let previous = unsafe_position<u64>(cursor);
+    let index = previous == 0u64 ? ordered_tree_first(tree, stride) : ordered_tree_next(tree, stride, previous);
+    unsafe_position<u64>(cursor) = index;
+    return used_declaration(tree, index - 1u64).declaration;
 }

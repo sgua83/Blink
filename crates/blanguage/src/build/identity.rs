@@ -1,6 +1,6 @@
 //! 构建输入只交接已消费的声明与实际实现；COFF和入口映像共用同一编码。
-use super::{ByteField, hash, Result};
-use std::{collections::{BTreeMap, BTreeSet, btree_set}, ffi::c_void, io::Error, ptr};
+use super::{ByteField, UsedDeclarations, UsedDeclarationIter, hash, Result};
+use std::{ffi::c_void, io::Error, ptr};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Declaration {
     Constant(String),
@@ -135,9 +135,9 @@ struct ReferenceSources<'a> {
     imported: Option<&'a crate::module::Imports>,
 }
 
-const ABSENT: ByteField = ByteField { bytes: ptr::null(), length: 0 };
+pub(super) const ABSENT: ByteField = ByteField { bytes: ptr::null(), length: 0 };
 
-unsafe fn reference_text(field: &ByteField) -> &str {
+pub(super) unsafe fn reference_text(field: &ByteField) -> &str {
     unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(field.bytes, field.length)) }
 }
 
@@ -872,8 +872,6 @@ struct ManifestHost {
     declaration: unsafe extern "C" fn(*mut c_void) -> ManifestDeclaration,
 }
 
-type ManifestDeclarations<'a> = btree_set::Iter<'a, &'a Declaration>;
-
 unsafe extern "C" fn manifest_source(context: *const c_void, index: usize) -> ManifestSource {
     let input = unsafe { &*context.cast::<SourceInputs>() };
     let source = &input.sources[index];
@@ -892,7 +890,7 @@ unsafe extern "C" fn manifest_requirement(context: *const c_void, index: usize) 
 }
 
 unsafe extern "C" fn manifest_declaration(context: *mut c_void) -> ManifestDeclaration {
-    let declarations = unsafe { &mut *context.cast::<ManifestDeclarations<'_>>() };
+    let declarations = unsafe { &mut *context.cast::<UsedDeclarationIter<'_>>() };
     // The B writer calls this once per entry in the original set for each pass.
     let (tag, name, query) = unsafe { declarations.next().unwrap_unchecked() }.fields();
     let (module, names) = query.unwrap_or(("", &[]));
@@ -941,7 +939,7 @@ impl ManifestSelection {
 }
 
 pub(super) fn encode(
-    source: &SourceInputs, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &BTreeSet<&Declaration>,
+    source: &SourceInputs, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &UsedDeclarations<'_>,
 ) -> Vec<u8> {
     let identity = ManifestIdentity::borrow(source);
     let mut measure_rows = declarations.iter();
