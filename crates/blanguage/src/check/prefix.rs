@@ -236,7 +236,7 @@ impl From<&str> for ContractText {
 struct ContractBuffer { ty: *const Ty, binding: u64, single: u32, readable: u32 }
 
 #[repr(u32)]
-enum BindProblem { None, Domain, Counter, CounterField, CounterType, CounterShape, CounterAccess }
+enum BindProblem { None, Domain, Counter, CounterField, CounterType, CounterShape, CounterAccess, UnsupportedContract, Unproved }
 
 #[repr(C)]
 struct BoundPrefix { row: PrefixRow, problem: BindProblem }
@@ -291,74 +291,161 @@ where F: Fn(&str) -> Option<(usize, Access)> {
         bind_prefix(data.into(), count.into(), field.into(), u32::from(kind == ContractKind::Requires),
             std::ptr::from_ref(&context).cast(), host)
     };
-    let (code, message) = match result.problem {
-        BindProblem::None => return Ok(result.row.into()),
+    if let Some((code, message)) = bind_diagnostic(result.problem) {
+        return d.source.fail(span, code, message);
+    }
+    Ok(result.row.into())
+}
+
+fn bind_diagnostic(problem: BindProblem) -> Option<(&'static str, &'static str)> {
+    let (code, message) = match problem {
+        BindProblem::None => return None,
         BindProblem::Domain => ("B192", "前缀域约束需要命名 dataset 参数"),
         BindProblem::Counter => ("B173", "未知集合运算数据集"),
         BindProblem::CounterField => ("B174", "未知集合运算字段"),
         BindProblem::CounterType => ("B175", "集合运算字段需要 U32"),
         BindProblem::CounterShape => ("B192", "前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
         BindProblem::CounterAccess => ("B192", "requires prefix 的计数参数需要 read 或 inout 能力"),
+        BindProblem::UnsupportedContract => ("B225",
+                    "整域接口接受prefix域约束及same_length长度前提；值约束用于普通／cooperative函数"),
+        BindProblem::Unproved => ("B193", "ensures prefix 未由本函数当前生产证明或有效输入能力支持"),
     };
-    d.source.fail(span, code, message)
+    Some((code, message))
 }
-pub(super) fn bindings<'a>(
-    program: &'a Program,
-    env: &'a BTreeMap<String, Root>,
-    d: &'a Definition,
-    contracts: &'a [FunctionContract],
+
+#[repr(u32)]
+enum PrefixDeclarationMode { Require, BindEnsure, ProveInline }
+
+#[repr(u32)]
+enum PrefixPredicate { Prefix, SameLength, Index, Range, Nonzero, Other }
+
+#[repr(C)]
+struct PrefixDeclaration {
+    data: ContractText,
+    count: ContractText,
+    field: ContractText,
     kind: ContractKind,
-) -> impl Iterator<Item = Result<(PrefixRelation, Span)>> + 'a {
-    contracts.iter()
-        .filter(move |c| c.kind == kind && !matches!(c.predicate, ContractPredicate::SameLength { .. } | ContractPredicate::Index { .. } | ContractPredicate::Range { .. } | ContractPredicate::Nonzero(_)))
-        .map(move |c| {
-            let ContractPredicate::Prefix { data, count, field } = &c.predicate else {
-                return d.source.fail(c.span, "B225",
-                    "整域接口接受prefix域约束及same_length长度前提；值约束用于普通／cooperative函数");
-            };
-            let relation = bind_relation(program, d, data, count, field, c.span, kind, |name| {
-                match env.get(name) {
-                    Some(Root::Data(index, access)) => Some((*index, *access)),
-                    _ => None,
-                }
-            })?;
-            Ok((relation, c.span))
-        })
+    predicate: PrefixPredicate,
+}
+
+#[repr(C)]
+struct PrefixDeclarationProblem { index: u64, problem: BindProblem }
+
+#[repr(C)]
+struct PrefixDeclarationHost {
+    bind: BindHost,
+    read: unsafe extern "C" fn(*const c_void, u64) -> PrefixDeclaration,
+    bytes: unsafe extern "C" fn(*const c_void, u64) -> u32,
+    emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
+    emit_bound: unsafe extern "C" fn(*mut c_void, *const c_void, PrefixRow, u64),
+}
+
+unsafe extern "C" fn read_prefix_declaration(rows: *const c_void, index: u64) -> PrefixDeclaration {
+    let row = unsafe { &*rows.cast::<FunctionContract>().add(index as usize) };
+    let (predicate, data, count, field) = match &row.predicate {
+        ContractPredicate::Prefix { data, count, field } =>
+            (PrefixPredicate::Prefix, data.as_str(), count.as_str(), field.as_str()),
+        ContractPredicate::SameLength { .. } => (PrefixPredicate::SameLength, "", "", ""),
+        ContractPredicate::Index { .. } => (PrefixPredicate::Index, "", "", ""),
+        ContractPredicate::Range { .. } => (PrefixPredicate::Range, "", "", ""),
+        ContractPredicate::Nonzero(_) => (PrefixPredicate::Nonzero, "", "", ""),
+        _ => (PrefixPredicate::Other, "", "", ""),
+    };
+    PrefixDeclaration { data: data.into(), count: count.into(), field: field.into(), kind: row.kind, predicate }
+}
+
+unsafe extern "C" fn prefix_domain_bytes(program: *const c_void, domain: u64) -> u32 {
+    unsafe { &*program.cast::<Program>() }.buffers[domain as usize].ty.size
+}
+
+unsafe extern "C" fn emit_bound_prefix(output: *mut c_void, rows: *const c_void, row: PrefixRow, index: u64) {
+    let span = unsafe { &*rows.cast::<FunctionContract>().add(index as usize) }.span;
+    unsafe { &mut *output.cast::<Vec<(PrefixRelation, Span)>>() }.push((row.into(), span));
+}
+
+unsafe extern "C" fn read_bound_prefix(rows: *const c_void, index: u64) -> PrefixRow {
+    unsafe { &*rows.cast::<(PrefixRelation, Span)>().add(index as usize) }.0.into()
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::select_prefix_declarations"]
+    fn select_prefix_declarations(
+        rows: *const c_void, count: u64, mode: PrefixDeclarationMode, binding: *const c_void,
+        program: *const c_void, scope: *const c_void, relations: *mut c_void, bound: *mut c_void,
+        host: PrefixDeclarationHost,
+    ) -> PrefixDeclarationProblem;
+    #[link_name = "bootstrap.prefix_facts::prove_bound_prefixes"]
+    fn prove_bound_prefixes(
+        rows: *const c_void, count: u64, program: *const c_void, scope: *const c_void, output: *mut c_void,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
+        bytes: unsafe extern "C" fn(*const c_void, u64) -> u32,
+        emit: unsafe extern "C" fn(*mut c_void, PrefixRow),
+    ) -> PrefixDeclarationProblem;
+}
+
+fn declare_prefixes(
+    program: &Program, env: &BTreeMap<String, Root>, d: &Definition, contracts: &[FunctionContract],
+    mode: PrefixDeclarationMode, scope: *const c_void,
+) -> Result<(Vec<PrefixRelation>, Vec<(PrefixRelation, Span)>)> {
+    fn select<F: Fn(&str) -> Option<(usize, Access)>>(
+        binding: BindContext<'_, F>, contracts: &[FunctionContract], mode: PrefixDeclarationMode,
+        scope: *const c_void, output: &mut Vec<PrefixRelation>, bound: &mut Vec<(PrefixRelation, Span)>,
+    ) -> PrefixDeclarationProblem {
+        let host = PrefixDeclarationHost {
+            bind: BindHost { paths: crate::ir::path_host(), buffer: contract_buffer::<F>, counter_type },
+            read: read_prefix_declaration, bytes: prefix_domain_bytes,
+            emit: emit_prefix_row, emit_bound: emit_bound_prefix,
+        };
+        unsafe { select_prefix_declarations(contracts.as_ptr().cast(), contracts.len() as u64, mode,
+            std::ptr::from_ref(&binding).cast(), std::ptr::from_ref(binding.program).cast(), scope,
+            std::ptr::from_mut(output).cast(), std::ptr::from_mut(bound).cast(), host) }
+    }
+
+    let binding = BindContext { program, binding: |name: &str| match env.get(name) {
+        Some(Root::Data(index, access)) => Some((*index, *access)),
+        _ => None,
+    }};
+    let mut output = Vec::new();
+    let mut bound = Vec::new();
+    let error = select(binding, contracts, mode, scope, &mut output, &mut bound);
+    if let Some((code, message)) = bind_diagnostic(error.problem) {
+        return d.source.fail(contracts[error.index as usize].span, code, message);
+    }
+    Ok((output, bound))
 }
 
 pub(super) fn requirements(
-    program: &Program,
-    env: &BTreeMap<String, Root>,
-    d: &Definition,
-    contracts: &[FunctionContract],
+    program: &Program, env: &BTreeMap<String, Root>, d: &Definition, contracts: &[FunctionContract],
 ) -> Result<Vec<PrefixRelation>> {
-    let relations = bindings(program, env, d, contracts, ContractKind::Requires)
-        .map(|binding| binding.map(|(relation, _)| relation))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(canonical_relations(relations))
+    declare_prefixes(program, env, d, contracts, PrefixDeclarationMode::Require, std::ptr::null()).map(|(rows, _)| rows)
+}
+
+pub(super) fn declared_guarantees(
+    program: &Program, env: &BTreeMap<String, Root>, d: &Definition, contracts: &[FunctionContract],
+) -> Result<Vec<(PrefixRelation, Span)>> {
+    declare_prefixes(program, env, d, contracts, PrefixDeclarationMode::BindEnsure, std::ptr::null())
+        .map(|(_, bound)| bound)
+}
+
+pub(super) fn proved_inline_guarantees(
+    program: &Program, env: &BTreeMap<String, Root>, d: &Definition, contracts: &[FunctionContract], facts: &Facts,
+) -> Result<Vec<PrefixRelation>> {
+    declare_prefixes(program, env, d, contracts, PrefixDeclarationMode::ProveInline, facts.scopes.0)
+        .map(|(rows, _)| rows)
 }
 
 pub(super) fn proved_guarantees(
-    program: &Program,
-    d: &Definition,
-    facts: &Facts,
-    guarantees: impl Iterator<Item = Result<(PrefixRelation, Span)>>,
+    program: &Program, d: &Definition, facts: &Facts, guarantees: &[(PrefixRelation, Span)],
 ) -> Result<Vec<PrefixRelation>> {
-    guarantees
-        .map(|binding| {
-            let (relation, span) = binding?;
-            if !facts.scopes.holds(relation, program) {
-                return d.source.fail(span, "B193", "ensures prefix 未由本函数当前生产证明或有效输入能力支持");
-            }
-            Ok(relation)
-        })
-        .collect()
-}
-
-pub(super) fn canonical_relations(mut relations: Vec<PrefixRelation>) -> Vec<PrefixRelation> {
-    relations.sort();
-    relations.dedup();
-    relations
+    let mut output = Vec::new();
+    let error = unsafe {
+        prove_bound_prefixes(guarantees.as_ptr().cast(), guarantees.len() as u64, std::ptr::from_ref(program).cast(),
+            facts.scopes.0, std::ptr::from_mut(&mut output).cast(), read_bound_prefix, prefix_domain_bytes, emit_prefix_row)
+    };
+    if let Some((code, message)) = bind_diagnostic(error.problem) {
+        return d.source.fail(guarantees[error.index as usize].1, code, message);
+    }
+    Ok(output)
 }
 
 pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env: &BTreeMap<String, Root>, instance:&crate::generics::Instance, contracts: &[FunctionContract]) -> Result<Vec<ElementFact>> {
@@ -732,7 +819,7 @@ struct CapturedField { ty: *const Ty, offset: u32 }
 struct CapturedRegion { domain: usize, ty: *const Ty, start: u32, projected: u32 }
 
 #[repr(C)]
-struct CapturedVisit { region: CapturedRegion, counters: *mut c_void, count: usize }
+struct CapturedVisit { region: CapturedRegion, counters: *mut c_void, count: usize, rows: *mut c_void }
 
 #[repr(C)]
 struct CapturedHost {
@@ -810,8 +897,6 @@ pub(super) fn captured_requirements(parameters: &[(Access, &application::DataRef
     let mut result = Vec::new();
     let context = CapturedPrefixes { parameters, path, output: &mut result };
     unsafe { collect_captured_prefixes(std::ptr::from_ref(&context).cast(), parameters.len(), CapturedPrefixes::HOST) };
-    result.sort();
-    result.dedup();
     result
 }
 

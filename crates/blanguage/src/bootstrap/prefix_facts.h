@@ -13,7 +13,7 @@ struct PrefixRow {
 };
 
 struct ContractBuffer { address value; u64 binding; u32 single; u32 readable; };
-enum BindProblem:u32 { None=0; Domain=1; Counter=2; CounterField=3; CounterType=4; CounterShape=5; CounterAccess=6; };
+enum BindProblem:u32 { None=0; Domain=1; Counter=2; CounterField=3; CounterType=4; CounterShape=5; CounterAccess=6; UnsupportedContract=7; Unproved=8; };
 struct BoundPrefix { PrefixRow row; BindProblem problem; };
 struct BindHost {
     PathHost paths;
@@ -126,7 +126,7 @@ struct CapturedLayout { address ty; PrefixFieldTree facts; u32 base; u32 readabl
 struct CapturedType { usize fields; u32 bytes; };
 struct CapturedField { address ty; u32 offset; };
 struct CapturedRegion { u64 domain; address ty; u32 start; u32 projected; };
-struct CapturedVisit { CapturedRegion region; address counters; usize count; };
+struct CapturedVisit { CapturedRegion region; address counters; usize count; address rows; };
 struct CapturedHost {
     cfn<CapturedLayout,address,usize> capture;
     cfn<CapturedType,address> type_layout;
@@ -139,7 +139,7 @@ struct CapturedHost {
 extern "C" void collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
     requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
     requires nonzero(host.counter_type)
-    requires nonzero(host.project);
+    requires nonzero(host.project) requires nonzero(host.emit);
 
 extern "C" void collect_captured_region(address context, address resource, address path, CapturedVisit visit,
     CapturedHost host, CoverageHost coverage) on cpu
@@ -158,3 +158,27 @@ struct PrefixPublicationHost {
 extern "C" void group_prefix_publications(address rows, usize count, usize bindings,
     cfn<PrefixRow,address,u64> read_row, address context, PrefixPublicationHost host) on cpu
     requires nonzero(read_row) requires nonzero(host.begin) requires nonzero(host.emit);
+
+enum PrefixDeclarationMode:u32 { Require=0; BindEnsure=1; ProveInline=2; };
+enum PrefixPredicate:u32 { Prefix=0; SameLength=1; Index=2; Range=3; Nonzero=4; Other=5; };
+struct PrefixDeclaration { Text data; Text count; Text field; u32 kind; PrefixPredicate predicate; };
+struct PrefixDeclarationProblem { u64 index; BindProblem problem; };
+struct PrefixDeclarationHost {
+    BindHost bind;
+    cfn<PrefixDeclaration,address,u64> read;
+    cfn<u32,address,u64> bytes;
+    cfn<void,address,PrefixRow> emit;
+    cfn<void,address,address,PrefixRow,u64> emit_bound;
+};
+
+extern "C" PrefixDeclarationProblem select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
+    address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
+    requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
+    requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
+    requires nonzero(host.bind.paths.entry) requires nonzero(host.bind.paths.tag)
+    requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound);
+
+extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
+    address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
+    cfn<void,address,PrefixRow> emit) on cpu
+    requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit);

@@ -531,7 +531,7 @@ pub(super) async fn execute_domain_call(
   DomainExecutionNeed::InvalidPrefix=>return d.source.fail(call_span,"B192","前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
   DomainExecutionNeed::Enter=>{let requirements=required.take().unwrap();facts.enter(&requirements);context.take();},
   DomainExecutionNeed::Expand=>{unsafe{world.call(expand_program(world,instance,&mut child,program,stack,boundary,facts,calls,child_path.take().unwrap(),functions,scopes)).await}?;},
-  DomainExecutionNeed::Proved=>{guarantees=Some(prefix::proved_guarantees(program,callee,facts,prefix::bindings(program,&child,callee,contracts.as_ref().unwrap(),ContractKind::Ensures))?);contracts.take();},
+  DomainExecutionNeed::Proved=>{guarantees=Some(prefix::proved_inline_guarantees(program,&child,callee,contracts.as_ref().unwrap(),facts)?);contracts.take();},
   DomainExecutionNeed::Leave=>facts.leave(),
   DomainExecutionNeed::Grants=>{let values=guarantees.take().unwrap();control.items=values.len()as u64;grants=Some(values.into_iter());},
   DomainExecutionNeed::Grant=>facts.grant(grants.as_mut().unwrap().next().unwrap()),

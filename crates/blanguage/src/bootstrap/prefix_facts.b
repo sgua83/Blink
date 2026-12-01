@@ -222,6 +222,17 @@ u32 covers_input(address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     return 0;
 }
 
+void emit_relation_rows(address target, address output, cfn<void,address,PrefixRow> emit) on cpu
+    requires nonzero(emit) {
+    let stride = size_of<PrefixCell>();
+    FactCursor sorted = ordered_tree_cursor(target, stride);
+    address entry = ordered_tree_step(target, stride, address_of(sorted), 0);
+    while (entry != address()) {
+        emit(output, unsafe_position<PrefixRow>(entry));
+        entry = ordered_tree_step(target, stride, address_of(sorted), 0);
+    }
+}
+
 extern "C" void collect_relations(address scope, address output, cfn<void,address,PrefixRow> emit) on cpu
     requires nonzero(emit) {
     OrderedTree combined = OrderedTree(address(),0u64,0u64,0u64);
@@ -238,12 +249,7 @@ extern "C" void collect_relations(address scope, address output, cfn<void,addres
         }
         current = unsafe_position<PrefixScope>(current).parent;
     }
-    FactCursor sorted = ordered_tree_cursor(target, stride);
-    address entry = ordered_tree_step(target, stride, address_of(sorted), 0);
-    while (entry != address()) {
-        emit(output, unsafe_position<PrefixRow>(entry));
-        entry = ordered_tree_step(target, stride, address_of(sorted), 0);
-    }
+    emit_relation_rows(target, output, emit);
     fact_tree_clear(target);
 }
 
@@ -559,7 +565,7 @@ void finish_captured_counter(address entries, usize index, inout usize active) o
 extern "C" void collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
     requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
     requires nonzero(host.counter_type)
-    requires nonzero(host.project) {
+    requires nonzero(host.project) requires nonzero(host.emit) {
     CapturedCounters counters = CapturedCounters(address(), 0u64, 0u64);
     usize binding = 0u64;
     while (binding < count) {
@@ -570,6 +576,7 @@ extern "C" void collect_captured_prefixes(address context, usize count, Captured
         binding += 1u64;
     }
     if (counters.count == 0u64) { return; }
+    OrderedTree rows = OrderedTree(address(),0u64,0u64,0u64);
     usize domain = 0u64;
     while (domain < count) {
         usize active = counters.count;
@@ -585,11 +592,13 @@ extern "C" void collect_captured_prefixes(address context, usize count, Captured
         if (active != 0u64) {
             let layout = host.capture(context, domain);
             let region = CapturedRegion(domain, layout.ty, 0, 0);
-            host.project(context, address(), 0u64, CapturedVisit(region, counters.entries, active));
+            host.project(context, address(), 0u64, CapturedVisit(region, counters.entries, active, address_of(rows)));
         }
         domain += 1u64;
     }
     HeapFree(GetProcessHeap(), 0, counters.entries);
+    emit_relation_rows(address_of(rows), context, host.emit);
+    fact_tree_clear(address_of(rows));
 }
 
 extern "C" void collect_captured_region(address context, address resource, address path, CapturedVisit visit,
@@ -605,7 +614,7 @@ extern "C" void collect_captured_region(address context, address resource, addre
     while (index < active) {
         let item = unsafe_position<CapturedCounter>(captured_counter_at(visit.counters, index));
         if (covers_application(item.fact, resource, path, coverage) != 0) {
-            host.emit(context, PrefixRow(region.domain, item.binding, region.start, shape.bytes, item.word, region.projected));
+            insert_relation(visit.rows, PrefixRow(region.domain, item.binding, region.start, shape.bytes, item.word, region.projected));
             finish_captured_counter(visit.counters, index, active);
         } else {
             index += 1u64;
@@ -616,7 +625,7 @@ extern "C" void collect_captured_region(address context, address resource, addre
     while (field_index < shape.fields) {
         let field = host.field(region.ty, field_index);
         let child = CapturedRegion(region.domain, field.ty, region.start + field.offset, 1);
-        host.project(context, resource, field_index, CapturedVisit(child, visit.counters, active));
+        host.project(context, resource, field_index, CapturedVisit(child, visit.counters, active, visit.rows));
         field_index += 1u64;
     }
 }
@@ -672,4 +681,73 @@ extern "C" void group_prefix_publications(address rows, usize count, usize bindi
         index += 1u64;
     }
     HeapFree(GetProcessHeap(), 0, heads);
+}
+
+extern "C" PrefixDeclarationProblem select_prefix_declarations(address rows, u64 count, PrefixDeclarationMode mode,
+    address binding, address layouts, address scope, address relations, address bound, PrefixDeclarationHost host) on cpu
+    requires nonzero(host.bind.buffer) requires nonzero(host.bind.counter_type)
+    requires nonzero(host.bind.paths.fields.types.inspect) requires nonzero(host.bind.paths.fields.part)
+    requires nonzero(host.bind.paths.entry) requires nonzero(host.bind.paths.tag)
+    requires nonzero(host.read) requires nonzero(host.bytes) requires nonzero(host.emit) requires nonzero(host.emit_bound) {
+    let required = mode == PrefixDeclarationMode::Require;
+    let kind = required ? 0 : 1;
+    OrderedTree canonical = OrderedTree(address(),0u64,0u64,0u64);
+    PrefixDeclarationProblem failure = PrefixDeclarationProblem(0u64, BindProblem::None);
+    u64 index = 0u64;
+    while (index < count) {
+        let item = host.read(rows, index);
+        if (item.kind != kind || item.predicate == PrefixPredicate::SameLength
+            || item.predicate == PrefixPredicate::Index || item.predicate == PrefixPredicate::Range
+            || item.predicate == PrefixPredicate::Nonzero) {
+            index += 1u64;
+            continue;
+        }
+        if (item.predicate != PrefixPredicate::Prefix) {
+            failure = PrefixDeclarationProblem(index, BindProblem::UnsupportedContract);
+            break;
+        }
+        let resolved = bind_prefix(item.data, item.count, item.field, u32(required), binding, host.bind);
+        if (resolved.problem != BindProblem::None) {
+            failure = PrefixDeclarationProblem(index, resolved.problem);
+            break;
+        }
+        let relation = resolved.row;
+        if (required) {
+            insert_relation(address_of(canonical), relation);
+        } else if (mode == PrefixDeclarationMode::BindEnsure) {
+            host.emit_bound(bound, rows, relation, index);
+        } else {
+            if (holds(scope, relation, host.bytes(layouts, relation.domain)) == 0) {
+                failure = PrefixDeclarationProblem(index, BindProblem::Unproved);
+                break;
+            }
+            host.emit(relations, relation);
+        }
+        index += 1u64;
+    }
+    if (required && failure.problem == BindProblem::None) {
+        emit_relation_rows(address_of(canonical), relations, host.emit);
+    }
+    fact_tree_clear(address_of(canonical));
+    return failure;
+}
+
+extern "C" PrefixDeclarationProblem prove_bound_prefixes(address rows, u64 count, address layouts, address scope,
+    address output, cfn<PrefixRow,address,u64> read_row, cfn<u32,address,u64> bytes,
+    cfn<void,address,PrefixRow> emit) on cpu
+    requires nonzero(read_row) requires nonzero(bytes) requires nonzero(emit) {
+    OrderedTree canonical = OrderedTree(address(),0u64,0u64,0u64);
+    u64 index = 0u64;
+    while (index < count) {
+        let row = read_row(rows, index);
+        if (holds(scope, row, bytes(layouts, row.domain)) == 0) {
+            fact_tree_clear(address_of(canonical));
+            return PrefixDeclarationProblem(index, BindProblem::Unproved);
+        }
+        insert_relation(address_of(canonical), row);
+        index += 1u64;
+    }
+    emit_relation_rows(address_of(canonical), output, emit);
+    fact_tree_clear(address_of(canonical));
+    return PrefixDeclarationProblem(0u64, BindProblem::None);
 }

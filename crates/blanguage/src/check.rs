@@ -523,7 +523,7 @@ unsafe extern "C" fn declare_domain_contracts(context: *mut std::ffi::c_void) {
     c.guarantees = (|| {
         c.program.length_requirements = contracts::root_lengths(c.roots, d, &c.bound)?;
         c.program.prefix_requirements = prefix::requirements(c.program, c.roots, d, &c.bound)?;
-        prefix::bindings(c.program, c.roots, d, &c.bound, ContractKind::Ensures).collect()
+        prefix::declared_guarantees(c.program, c.roots, d, &c.bound)
     })();
 }
 
@@ -551,10 +551,10 @@ unsafe extern "C" fn publish_domain_guarantees(context: *mut std::ffi::c_void, s
     let c = unsafe { &mut *context.cast::<DomainCompletion<'_>>() };
     c.program.source_stages = stages;
     match prefix::proved_guarantees(
-        c.program, c.definition, c.facts, std::mem::take(&mut c.guarantees).into_iter().map(Ok),
+        c.program, c.definition, c.facts, &std::mem::take(&mut c.guarantees),
     ) {
         Ok(guarantees) => {
-            c.program.prefix_guarantees = prefix::canonical_relations(guarantees);
+            c.program.prefix_guarantees = guarantees;
             true
         }
         Err(error) => {
