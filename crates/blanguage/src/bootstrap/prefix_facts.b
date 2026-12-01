@@ -1,5 +1,6 @@
 module bootstrap.prefix_facts;
 import bootstrap.proof_facts;
+import bootstrap.names;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
@@ -27,6 +28,83 @@ extern "C" BoundPrefix bind_prefix(Text data, Text count, Text counter_path, u32
     if (requires_access != 0 && counter.readable == 0) { return bind_problem(BindProblem::CounterAccess); }
 
     return BoundPrefix(PrefixRow(domain.binding, counter.binding, 0, 0, selected.offset, 0), BindProblem::None);
+}
+
+CallPrefix call_prefix_status(CallPrefixKind kind) on cpu {
+    return CallPrefix(PrefixRow(0u64,0u64,0,0,0,0), address(), address(), Text(address(),0u64),
+        kind, CounterMemberIssue::Missing);
+}
+
+extern "C" CallPrefix bind_call_prefix(Text domain, Text count, Text field, address context, CallPrefixHost host) on cpu
+    requires nonzero(host.layout) requires nonzero(host.component_offset)
+    requires nonzero(host.materialize) requires nonzero(host.counter_type)
+    requires nonzero(host.members.inspect) requires nonzero(host.members.entry)
+    requires nonzero(host.members.swizzle_width) {
+    if (compare_name(NameBytes(domain.bytes,domain.length),NameBytes(count.bytes,count.length)) == 0) {
+        return call_prefix_status(CallPrefixKind::Alias);
+    }
+    CallLayout data = host.layout(context,domain);
+    CallLayout counter = host.layout(context,count);
+    if (data.kind == CallBindingKind::Missing || data.kind != counter.kind) {
+        return call_prefix_status(CallPrefixKind::Missing);
+    }
+
+    address value = counter.value;
+    u32 offset = counter.offset;
+    bool remapped = false;
+    array<u32,4> offsets = array<u32,4>(0,0,0,0);
+    usize start = 0u64;
+    while (true) {
+        usize end = start;
+        while (end < field.length && unsafe_position<u8>(unsafe_address(address_bits(field.bytes)+end)) != u8(46)) {
+            end += 1u64;
+        }
+        Text name = Text(unsafe_address(address_bits(field.bytes)+start),end-start);
+        MemberSelection member = source_member(value,name,host.members);
+        if (member.kind == MemberKind::Declared) {
+            offset += member.part.offset;
+            value = member.part.value;
+        } else if (member.kind == MemberKind::Length) {
+            offsets[0] = offset + host.component_offset(value,2);
+            remapped = true;
+            value = host.materialize(context,value,CounterProjection::Length,1);
+        } else if (member.kind == MemberKind::Swizzle) {
+            array<u32,4> projected = array<u32,4>(0,0,0,0);
+            for (index in 0..4) {
+                if (index >= member.count) { break; }
+                u32 lane = member.lanes[index];
+                // The original member selector has already resolved and bounded each lane.
+                projected[index] = remapped
+                    ? unsafe_position<u32>(unsafe_address(address_bits(address_of(offsets[0]))+u64(lane)*4u64))
+                    : offset + host.component_offset(value,lane);
+            }
+            offsets = projected;
+            remapped = true;
+            value = host.materialize(context,value,CounterProjection::Swizzle,member.count);
+        } else {
+            CallPrefix result = call_prefix_status(CallPrefixKind::Member);
+            result.member_type = value;
+            result.member_name = name;
+            result.issue = CounterMemberIssue(u32(member.kind));
+            return result;
+        }
+        if (end == field.length) { break; }
+        start = end + 1u64;
+    }
+
+    if (host.counter_type(value) == 0 || counter.readable_count == 0) {
+        return call_prefix_status(CallPrefixKind::InvalidCounter);
+    }
+    u32 word = remapped ? offsets[0] : offset + host.component_offset(value,0);
+    if (data.kind == CallBindingKind::Domain) {
+        CallPrefix result = call_prefix_status(CallPrefixKind::Domain);
+        result.row = PrefixRow(data.binding,counter.binding,data.offset,data.bytes,word,1);
+        return result;
+    }
+    CallPrefix result = call_prefix_status(CallPrefixKind::Application);
+    result.row.word = word;
+    result.application = counter.application;
+    return result;
 }
 
 struct PrefixCell { OrderedNode node; PrefixRow row; };

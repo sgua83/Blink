@@ -501,54 +501,118 @@ enum Prefix {
     Application { count:String, word:u32, known:view::Borrow, required:view::Borrow },
     Domain(PrefixRelation),
 }
-fn prefix_count_word(
-    ty: &Ty, path: &str, readable_count: bool, source: &Source, span: Span,
-) -> Result<u32> {
-    let mut fields = path.split('.');
-    let (mut selected, mut components) = member_type(ty, fields.next().unwrap(), source, span)?;
-    for field in fields {
-        let (next, indices) = member_type(&selected, field, source, span)?;
-        components = indices.into_iter().map(|i| components[i]).collect();
-        selected = next;
-    }
-    if selected != Ty::scalar(Scalar::U32) || !readable_count {
-        return source.fail(span, "B192", "requires prefix需要可读独立形状1资源中的u32计数字段");
-    }
-    Ok(ty.components[components[0]].1)
+#[repr(u32)]
+enum CallBindingKind { Missing, Domain, Application }
+
+#[repr(C)]
+struct CallLayout {
+    kind: CallBindingKind,
+    value: *const Ty,
+    application: *const application::Data,
+    binding: u64,
+    offset: u32,
+    bytes: u32,
+    readable_count: u32,
 }
 
-async fn prefix_requirement(builder:&Builder<'_>,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>,resources:&BTreeMap<ValueIdentity,bounds::Proof>,data:&str,count:&str,field:&str,span:Span)->Result<Prefix> {
-    fn application(binding: &Binding) -> Option<&application::Data> {
-        match binding {
-            Binding::ApplicationData(data) => Some(data),
-            Binding::DataReference(reference) => Some(&reference.data),
-            _ => None,
+#[repr(u32)]
+enum CounterProjection { Length, Swizzle }
+
+#[repr(u32)]
+enum CallPrefixKind { Missing, Alias, InvalidCounter, Member, Domain, Application }
+
+#[repr(C)]
+struct CallPrefix {
+    row: prefix::PrefixRow,
+    application: *const application::Data,
+    member_type: *const Ty,
+    member_name: prefix::ContractText,
+    kind: CallPrefixKind,
+    issue: crate::ir::MemberIssue,
+}
+
+#[repr(C)]
+struct CallPrefixHost {
+    members: crate::ir::MemberHost,
+    layout: unsafe extern "C" fn(*const std::ffi::c_void, prefix::ContractText) -> CallLayout,
+    component_offset: unsafe extern "C" fn(*const Ty, u32) -> u32,
+    materialize: unsafe extern "C" fn(*mut std::ffi::c_void, *const Ty, CounterProjection, u32) -> *const Ty,
+    counter_type: unsafe extern "C" fn(*const Ty) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::bind_call_prefix"]
+    fn bind_call_prefix(data: prefix::ContractText, count: prefix::ContractText, field: prefix::ContractText,
+        context: *mut std::ffi::c_void, host: CallPrefixHost) -> CallPrefix;
+}
+
+struct CallPrefixInput<'a, 'w> {
+    builder: &'a Builder<'w>,
+    bindings: &'a BTreeMap<String, Binding>,
+    projected: Option<Ty>,
+}
+
+unsafe extern "C" fn call_prefix_layout(context: *const std::ffi::c_void, name: prefix::ContractText) -> CallLayout {
+    let input = unsafe { &*context.cast::<CallPrefixInput<'_, '_>>() };
+    let (data, offset, value) = match input.bindings.get(unsafe { name.as_str() }) {
+        Some(Binding::Data(view)) => {
+            let (offset, value) = input.builder.dataset_layout(view);
+            let single = input.builder.program.buffers[view.binding].count == Some(1);
+            return CallLayout { kind: CallBindingKind::Domain, value, application: std::ptr::null(),
+                binding: view.binding as u64, offset, bytes: value.size,
+                readable_count: u32::from(single && view.access.reads()) };
+        }
+        Some(Binding::DataReference(reference)) => {
+            let (offset, value) = reference.element_layout();
+            (&reference.data, offset, value)
+        }
+        Some(Binding::ApplicationData(data)) => (data, 0, &data.ty),
+        _ => return CallLayout { kind: CallBindingKind::Missing, value: std::ptr::null(), application: std::ptr::null(),
+            binding: 0, offset: 0, bytes: 0, readable_count: 0 },
+    };
+    CallLayout { kind: CallBindingKind::Application, value, application: data, binding: 0, offset, bytes: value.size,
+        readable_count: u32::from(data.count == Some(1) && data.access.reads()) }
+}
+
+unsafe extern "C" fn call_prefix_component(value: *const Ty, lane: u32) -> u32 {
+    unsafe { &*value }.components[lane as usize].1
+}
+
+unsafe extern "C" fn call_prefix_materialize(context: *mut std::ffi::c_void, value: *const Ty,
+    projection: CounterProjection, count: u32) -> *const Ty {
+    let ty = match projection {
+        CounterProjection::Length => Ty::scalar(Scalar::U32),
+        CounterProjection::Swizzle => Ty::vector(unsafe { &*value }.components[0].0, count as usize),
+    };
+    unsafe { &mut *context.cast::<CallPrefixInput<'_, '_>>() }.projected.insert(ty)
+}
+
+fn prefix_requirement(builder: &Builder<'_>, definition: outputs::Contract<'_>, env: &BTreeMap<String, Binding>,
+    resources: &BTreeMap<ValueIdentity, bounds::Proof>, data: &str, count: &str, field: &str, span: Span) -> Result<Prefix> {
+    let mut input = CallPrefixInput { builder, bindings: env, projected: None };
+    let host = CallPrefixHost { members: crate::ir::member_host(), layout: call_prefix_layout,
+        component_offset: call_prefix_component, materialize: call_prefix_materialize, counter_type: prefix::counter_type };
+    let result = unsafe {
+        bind_call_prefix(data.into(), count.into(), field.into(), std::ptr::from_mut(&mut input).cast(), host)
+    };
+    match result.kind {
+        CallPrefixKind::Missing => definition.source.fail(span, "B192", "前缀域约束需要命名dataset参数"),
+        CallPrefixKind::Alias => definition.source.fail(span, "B192", "前缀域约束需要独立形状1资源中的u32计数字段"),
+        CallPrefixKind::InvalidCounter => definition.source.fail(span, "B192", "requires prefix需要可读独立形状1资源中的u32计数字段"),
+        CallPrefixKind::Member => member_issue(result.issue, unsafe { &*result.member_type },
+            unsafe { result.member_name.as_str() }, &definition.source, span),
+        CallPrefixKind::Domain => Ok(Prefix::Domain(result.row.into())),
+        CallPrefixKind::Application => {
+            let word = PrefixRelation::from(result.row).count.word;
+            let counter = unsafe { &*result.application };
+            let parameter = definition.parameters().position(|p| p.name() == data).unwrap();
+            let required = resources[&ValueIdentity::ResourceParameter(parameter, 0)].view_borrow(0);
+            Ok(Prefix::Application { count: count.into(), word,
+                known: counter.prefixes.get(&word).cloned().unwrap_or_default(), required })
         }
     }
-    if data==count{return definition.source.fail(span,"B192","前缀域约束需要独立形状1资源中的u32计数字段");}
-    let data_binding=env.get(data);let count_binding=env.get(count);
-    match (data_binding,count_binding,data_binding.and_then(application),count_binding.and_then(application)) {
-        (Some(Binding::Data(data)),Some(Binding::Data(count)),_,_)=>{
-            let (offset,ty)=builder.dataset_layout(count);
-            let word = offset + prefix_count_word(ty, field,
-                builder.program.buffers[count.binding].count == Some(1) && count.access.reads(), &definition.source, span)?;
-            let (data_offset,data_ty)=builder.dataset_layout(data);
-            Ok(Prefix::Domain(PrefixRelation{ domain_region: Some((data_offset,data_ty.size)),domain:data.binding,count:PrefixCount{binding:count.binding,word}}))
-        },
-        (_,Some(binding),Some(_),Some(count_reference))=>{
-            let (offset, ty) = match binding {
-                Binding::DataReference(reference) => reference.element_layout(),
-                _ => (0, &count_reference.ty),
-            };
-            let word = offset + prefix_count_word(ty, field,
-                count_reference.count == Some(1) && count_reference.access.reads(), &definition.source, span)?;
-            let parameter=definition.parameters().position(|p|p.name()==data).unwrap();
-            let required=resources[&ValueIdentity::ResourceParameter(parameter,0)].view_borrow(0);
-            Ok(Prefix::Application{count:count.into(),word,known:count_reference.prefixes.get(&word).cloned().unwrap_or_default(),required})
-        },
-        _=>definition.source.fail(span,"B192","前缀域约束需要命名dataset参数"),
-    }
 }
+
 pub(super) async fn resolve(
     builder: &mut Builder<'_>,
     definition: outputs::Contract<'_>,
@@ -636,7 +700,7 @@ pub(super) async fn resolve(
                 )
             }
             ContractPredicate::Prefix { data,count,field } => (
-                Predicate::Prefix(unsafe { builder.world.call(prefix_requirement(builder,definition,env,resources,data,count,field,contract.span)).await }?),
+                Predicate::Prefix(prefix_requirement(builder,definition,env,resources,data,count,field,contract.span)?),
                 format!("prefix({data},{count}.{field})"),
             ),
             ContractPredicate::Initialized { .. } => unreachable!(),

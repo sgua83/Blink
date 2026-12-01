@@ -101,12 +101,19 @@ fn select_member<'a>(
             }
             Ok(Cow::Owned(Ty::vector(ty.components[0].0, count as usize)))
         }
-        SourceMember::Variant => source.fail(span, "B269",
+        SourceMember::Issue(issue) => member_issue(issue, ty, field, source, span),
+    }
+}
+
+fn member_issue<T>(issue: crate::ir::MemberIssue, ty: &Ty, field: &str, source: &Source, span: Span) -> Result<T> {
+    use crate::ir::MemberIssue;
+    match issue {
+        MemberIssue::Variant => source.fail(span, "B269",
             "结果载荷通过 match 或 try 使用，不公开原始判别字／载荷字段"),
-        SourceMember::HiddenView => source.fail(span, "B185", "view 只公开只读 length，不公开设备地址分量"),
-        SourceMember::UnknownComponent => source.fail(span, "B139", format!("未知字段 {field}")),
-        SourceMember::ComponentBounds => source.fail(span, "B140", "向量分量越界"),
-        SourceMember::Missing => source.fail(span, "B141", format!("{} 没有字段 {field}", ty.name)),
+        MemberIssue::HiddenView => source.fail(span, "B185", "view 只公开只读 length，不公开设备地址分量"),
+        MemberIssue::UnknownComponent => source.fail(span, "B139", format!("未知字段 {field}")),
+        MemberIssue::ComponentBounds => source.fail(span, "B140", "向量分量越界"),
+        MemberIssue::Missing => source.fail(span, "B141", format!("{} 没有字段 {field}", ty.name)),
     }
 }
 

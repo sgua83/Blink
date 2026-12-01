@@ -152,7 +152,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 "condition_index" => &["proof_facts", "clause_storage", "fact_key"],
                 "active_types" => &["names", "proof_facts"],
                 "type_value" | "type_families" => &["active_types"],
-                "prefix_facts" => &["proof_facts", "shared_type_layout"],
+                "prefix_facts" => &["proof_facts", "shared_type_layout", "type_layout", "names"],
                 "ownership_position" => &["fact_key"],
                 "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts"],

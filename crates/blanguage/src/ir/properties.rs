@@ -509,22 +509,28 @@ struct MemberSelection {
 }
 #[repr(C)]
 #[cfg(feature = "compiler")]
-struct MemberHost {
+pub(crate) struct MemberHost {
     inspect: unsafe extern "C" fn(*const c_void) -> Node,
     entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
     swizzle_width: unsafe extern "C" fn(*const c_void) -> usize,
 }
 
 #[cfg(feature = "compiler")]
+#[repr(u32)]
+pub(crate) enum MemberIssue {
+    Missing = 0,
+    Variant = 1,
+    HiddenView = 2,
+    UnknownComponent = 6,
+    ComponentBounds = 7,
+}
+
+#[cfg(feature = "compiler")]
 pub(crate) enum SourceMember<'a> {
-    Missing,
-    Variant,
-    HiddenView,
+    Issue(MemberIssue),
     Length,
     Declared { ty: &'a Ty, offset: u32 },
     Swizzle { lanes: [u32; 4], count: u32 },
-    UnknownComponent,
-    ComponentBounds,
 }
 #[cfg(feature = "compiler")]
 unsafe extern "C" {
@@ -537,22 +543,27 @@ unsafe extern "C" fn swizzle_width(value: *const c_void) -> usize {
     if ty.is_handle() { 0 } else { ty.components.len() }
 }
 #[cfg(feature = "compiler")]
+pub(crate) fn member_host() -> MemberHost {
+    MemberHost { inspect, entry, swizzle_width }
+}
+
+#[cfg(feature = "compiler")]
 pub(crate) fn source_member<'a>(value: &'a Ty, name: &str) -> SourceMember<'a> {
     let selected = unsafe {
         b_source_member(address(value), Text { bytes: name.as_ptr(), length: name.len() },
-            MemberHost { inspect, entry, swizzle_width })
+            member_host())
     };
     match selected.kind {
-        MemberKind::Missing => SourceMember::Missing,
-        MemberKind::Variant => SourceMember::Variant,
-        MemberKind::HiddenView => SourceMember::HiddenView,
+        MemberKind::Missing => SourceMember::Issue(MemberIssue::Missing),
+        MemberKind::Variant => SourceMember::Issue(MemberIssue::Variant),
+        MemberKind::HiddenView => SourceMember::Issue(MemberIssue::HiddenView),
         MemberKind::Length => SourceMember::Length,
         MemberKind::Declared => SourceMember::Declared {
             ty: unsafe { &*selected.part.value.cast::<Ty>() }, offset: selected.part.offset,
         },
         MemberKind::Swizzle => SourceMember::Swizzle { lanes: selected.lanes, count: selected.count },
-        MemberKind::UnknownComponent => SourceMember::UnknownComponent,
-        MemberKind::ComponentBounds => SourceMember::ComponentBounds,
+        MemberKind::UnknownComponent => SourceMember::Issue(MemberIssue::UnknownComponent),
+        MemberKind::ComponentBounds => SourceMember::Issue(MemberIssue::ComponentBounds),
     }
 }
 

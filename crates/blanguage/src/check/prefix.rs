@@ -3,7 +3,7 @@ use super::*;
 use std::ffi::c_void;
 
 #[repr(C)]
-struct PrefixRow {
+pub(super) struct PrefixRow {
     domain: u64,
     counter: u64,
     start: u32,
@@ -231,7 +231,14 @@ pub(super) fn required_relation(
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ContractText { bytes: *const u8, length: usize }
+pub(super) struct ContractText { bytes: *const u8, length: usize }
+
+impl ContractText {
+    // The B selection borrows full source text or slices it on ASCII dots.
+    pub(super) unsafe fn as_str(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length)) }
+    }
+}
 
 impl From<&str> for ContractText {
     fn from(text: &str) -> Self { Self { bytes: text.as_ptr(), length: text.len() } }
@@ -264,8 +271,7 @@ struct BindContext<'a, F> { program: &'a Program, binding: F }
 unsafe extern "C" fn contract_buffer<F>(context: *const c_void, name: ContractText) -> ContractBuffer
 where F: Fn(&str) -> Option<(usize, Access)> {
     let context = unsafe { &*context.cast::<BindContext<'_, F>>() };
-    // Both names are borrowed from the original UTF-8 contract.
-    let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.bytes, name.length)) };
+    let name = unsafe { name.as_str() };
     match (context.binding)(name) {
         Some((binding, access)) => {
             let buffer = &context.program.buffers[binding];
@@ -276,7 +282,7 @@ where F: Fn(&str) -> Option<(usize, Access)> {
     }
 }
 
-unsafe extern "C" fn counter_type(ty: *const Ty) -> u32 {
+pub(super) unsafe extern "C" fn counter_type(ty: *const Ty) -> u32 {
     u32::from(unsafe { &*ty } == &Ty::scalar(Scalar::U32))
 }
 
