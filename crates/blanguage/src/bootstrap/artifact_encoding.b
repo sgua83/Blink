@@ -47,30 +47,77 @@ extern "C" void release_artifact_bytes(address data) on cpu {
     if (data != address()) { HeapFree(GetProcessHeap(),0,data); }
 }
 
-extern "C" Encoding encode_spirv(address words,u64 count) on cpu {
-    Buffer summary = Buffer(address(),0u64,0u64,false);
-    Buffer instructions = Buffer(address(),0u64,0u64,false);
-    Buffer diagnostic = Buffer(address(),0u64,0u64,false);
-    let append = c_function(append_encoded);
-    Host host = Host(address_of(summary),address_of(instructions),address_of(diagnostic),append);
-    ReadOutcome decoded = read_module(Words(words,count),host);
+struct SpirvBuffers {
+    Buffer summary;
+    Buffer instructions;
+    Buffer diagnostic;
+    Buffer early;
+};
 
-    if (decoded.valid && !instructions.failed) {
-        finish(host.summary,Text(instructions.data,instructions.length),append);
-    }
-    release_artifact_bytes(instructions.data);
+SpirvBuffers spirv_buffers() on cpu {
+    Buffer empty = Buffer(address(),0u64,0u64,false);
+    return SpirvBuffers(empty,empty,empty,empty);
+}
 
-    if (summary.failed || instructions.failed || diagnostic.failed) {
-        release_artifact_bytes(summary.data);
-        release_artifact_bytes(diagnostic.data);
+extern "C" Text view_spirv_buffer(address context) on cpu {
+    let buffer = unsafe_position<Buffer>(context);
+    return Text(buffer.data,buffer.length);
+}
+
+extern "C" void clear_spirv_buffer(address context) on cpu {
+    unsafe_position<Buffer>(context).length = 0u64;
+}
+
+Encoding take_spirv_encoding(ReadOutcome decoded,SpirvBuffers buffers) on cpu {
+    release_artifact_bytes(buffers.instructions.data);
+    release_artifact_bytes(buffers.early.data);
+    if (buffers.summary.failed || buffers.instructions.failed || buffers.diagnostic.failed || buffers.early.failed) {
+        release_artifact_bytes(buffers.summary.data);
+        release_artifact_bytes(buffers.diagnostic.data);
         return Encoding(EncodedBytes(address(),0u64),0xffffffffffffffffu64,EncodeStatus::NoMemory);
     }
     if (decoded.valid) {
-        release_artifact_bytes(diagnostic.data);
-        return Encoding(EncodedBytes(summary.data,summary.length),decoded.word_offset,EncodeStatus::Ready);
+        release_artifact_bytes(buffers.diagnostic.data);
+        return Encoding(EncodedBytes(buffers.summary.data,buffers.summary.length),decoded.word_offset,EncodeStatus::Ready);
     }
-    release_artifact_bytes(summary.data);
-    return Encoding(EncodedBytes(diagnostic.data,diagnostic.length),decoded.word_offset,EncodeStatus::FormatError);
+    release_artifact_bytes(buffers.summary.data);
+    return Encoding(EncodedBytes(buffers.diagnostic.data,buffers.diagnostic.length),decoded.word_offset,EncodeStatus::FormatError);
+}
+
+extern "C" SpirvByteEncoding encode_spirv_bytes(address data,u64 length) on cpu {
+    SpirvBuffers buffers = spirv_buffers();
+    Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
+        address_of(buffers.diagnostic),c_function(append_encoded));
+    BytesOutcome outcome = read_bytes(data,length,host);
+    if (outcome.decoded.valid && !buffers.instructions.failed) {
+        finish(host.summary,Text(buffers.instructions.data,buffers.instructions.length),c_function(append_encoded));
+    }
+    return SpirvByteEncoding(take_spirv_encoding(outcome.decoded,buffers),outcome.partial_word);
+}
+
+extern "C" Encoding encode_spirv(address words,u64 count) on cpu {
+    return encode_spirv_bytes(words,count * 4u64).report;
+}
+
+extern "C" Encoding encode_shader(ShaderView shader) on cpu {
+    SpirvBuffers buffers = spirv_buffers();
+    Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
+        address_of(buffers.diagnostic),c_function(append_encoded));
+    ImageOutput output = ImageOutput(host,address_of(buffers.early),
+        c_function(view_spirv_buffer),c_function(clear_spirv_buffer));
+    ReadOutcome decoded = write_shader(shader,output);
+    return take_spirv_encoding(decoded,buffers);
+}
+
+extern "C" Encoding encode_spirv_image(Text name,u64 count,ImageSource source) on cpu
+    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted) {
+    SpirvBuffers buffers = spirv_buffers();
+    Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
+        address_of(buffers.diagnostic),c_function(append_encoded));
+    ImageOutput output = ImageOutput(host,address_of(buffers.early),
+        c_function(view_spirv_buffer),c_function(clear_spirv_buffer));
+    ReadOutcome decoded = write_image(name,count,source,output);
+    return take_spirv_encoding(decoded,buffers);
 }
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {

@@ -197,12 +197,12 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 "cli" => &["artifact_encoding", "export_output", "program_description"],
                 "x64_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["cli", "artifact_encoding", "number_text", "export_output", "host_sdk",
+                    &["cli", "artifact_encoding", "spirv_observation", "number_text", "export_output", "host_sdk",
                         "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
                 }
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
+                    &["artifact_encoding", "spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
                 }
                 "pe" => &["coff_read", "combine"],
                 "parser" => &["unicode_scalar", "lexer", "ast_storage"],

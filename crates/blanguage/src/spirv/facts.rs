@@ -1,30 +1,8 @@
 //! Borrow the original GPU image and its selected shader entries for the B query.
 use super::{DecodeError, ProgramImage, ShaderCode, StageCode, TerminalScan,
-    decode::{Host, Output, ReadOutcome, Text, Words}};
+    decode::{Encoding, Text, Words}};
 use crate::ir::ExecutionPlan;
 use std::{ffi::c_void, ptr};
-
-#[repr(C)]
-struct ImageOutput {
-    host: Host,
-    early: *mut c_void,
-    view: unsafe extern "C" fn(*const c_void) -> Text,
-    clear: unsafe extern "C" fn(*mut c_void),
-}
-
-impl ImageOutput {
-    fn new(out: &mut Output, early: &mut String) -> Self {
-        Self { host: out.host(), early: ptr::from_mut(early).cast(), view, clear }
-    }
-}
-
-unsafe extern "C" fn view(buffer: *const c_void) -> Text {
-    Text::new(unsafe { &*buffer.cast::<String>() })
-}
-
-unsafe extern "C" fn clear(buffer: *mut c_void) {
-    unsafe { &mut *buffer.cast::<String>() }.clear();
-}
 
 #[repr(C)]
 struct ShaderView {
@@ -127,19 +105,16 @@ unsafe extern "C" fn sorted(shaders: *const c_void, index: u64) -> ShaderView {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_observation::write_shader"]
-    fn write_shader(shader: ShaderView, output: ImageOutput) -> ReadOutcome;
-    #[link_name = "bootstrap.spirv_observation::write_image"]
-    fn write_image(name: Text, count: u64, source: ImageSource, output: ImageOutput) -> ReadOutcome;
+    #[link_name = "bootstrap.artifact_encoding::encode_shader"]
+    fn encode_shader(shader: ShaderView) -> Encoding;
+    #[link_name = "bootstrap.artifact_encoding::encode_spirv_image"]
+    fn encode_spirv_image(name: Text, count: u64, source: ImageSource) -> Encoding;
 }
 
 impl ShaderCode {
     /// Reads these original words and the optional subgroup rank requirement.
     pub fn code_json(&self) -> Result<String, DecodeError> {
-        let mut output = Output::default();
-        let mut early = String::new();
-        let outcome = unsafe { write_shader(self.into(), ImageOutput::new(&mut output, &mut early)) };
-        output.into_result(outcome)
+        unsafe { encode_shader(self.into()) }.into_result()
     }
 }
 
@@ -149,11 +124,6 @@ impl<P> ProgramImage<P> {
         let original = Original { plan: self.program(), stages: self.stages() };
         let source = ImageSource { context: ptr::from_ref(&original).cast(), stage, additional, sorted };
         let count = original.stages.len().min(original.plan.stages().len()) as u64;
-        let mut output = Output::default();
-        let mut early = String::new();
-        let outcome = unsafe {
-            write_image(Text::new(original.plan.name()), count, source, ImageOutput::new(&mut output, &mut early))
-        };
-        output.into_result(outcome)
+        unsafe { encode_spirv_image(Text::new(original.plan.name()), count, source) }.into_result()
     }
 }
