@@ -2,7 +2,7 @@
 //! Rust keeps the original objects/libraries and only hands their current borrowed views across the synchronous call.
 use super::{EntryPlan, EntryProduct, Inputs, LibraryBinding, Result, Roots, Selected, Selection, Source, resources};
 use crate::{names::ModuleName, object::{self, Object, Kind, Target, Library, ReadSection}};
-use resources::ImportBytes as Bytes;
+use resources::{ImportBytes as Bytes, ResourceLocal as LocalView, ResourceRuntime as RuntimeView};
 use std::{ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]#[repr(C)]
 struct ObjectView {
@@ -22,10 +22,6 @@ struct ImportView {name:Bytes,contract:Bytes}
 struct ExportView {name:Bytes,keep:u64}
 #[derive(Clone,Copy)]#[repr(C)]
 struct FrameView {section:u64,present:u64,keep:u64,mapping:u64}
-#[derive(Clone,Copy)]#[repr(C)]
-struct LocalView {slot:Bytes,name:Bytes}
-#[repr(C)]
-struct RuntimeView {name:Bytes,used:u64}
 #[derive(Clone,Copy)]#[repr(C)]
 pub(crate) struct RootView<'a> {
     name: ModuleName<'a>,
@@ -336,8 +332,7 @@ unsafe extern "C" fn binding<Payload: ReadSection>(
         .map(|(_, source)| source.archive().unwrap());
     let result = resources::resources(
         archives, request.types as u32, request.programs as u32,
-        runtime.iter().filter(|row| row.used != 0).map(|row| text(&row.name)),
-        locals.iter().map(|row| (text(&row.slot), text(&row.name))),
+        runtime, locals,
         Some(crate::resource::ABI),
     );
     // The B selector requests generated bindings only for a native image.

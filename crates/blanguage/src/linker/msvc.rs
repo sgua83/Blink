@@ -440,7 +440,7 @@ pub(super) fn link(
     objects: &[Selected<LinkSectionBytes<'_>>], path: &Path, output: &[u16], stack_reserve: u64, import_library: bool,
 ) -> Result<()> {
     let archives = objects.iter().filter_map(|object| object.archive.as_ref());
-    let binding = super::resources::resources(archives.clone(), 0, 0, std::iter::empty(), std::iter::empty(), None)?;
+    let binding = super::resources::resources(archives.clone(), 0, 0, &[], &[], None)?;
     let tools = tools()?;
     let (names, archive_count) = MsvcNames::from_archives(archives);
     let sdk = if names.needs_sdk {
