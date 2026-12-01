@@ -794,7 +794,7 @@ fn assume_values(env:&mut BTreeMap<String,Binding>,requirement:&Requirement){
                     assume_length(name, binding, right, left);
                 }
                 Predicate::Prefix(Prefix::Application{count,word,required,..})=>{
-                    if name==count {application::each_binding_data(binding,&mut|_,_,data|{data.prefixes.entry(*word).or_default().union(required);});}
+                    if name==count {application::each_binding_data(binding,&mut|_,_,data|{data.prefixes.field(*word).union(required);});}
                 },
                 Predicate::Prefix(Prefix::Domain(_))|Predicate::Contiguous(_)|Predicate::Cleanup{..} => {}
                 Predicate::Nonzero(selection) => {

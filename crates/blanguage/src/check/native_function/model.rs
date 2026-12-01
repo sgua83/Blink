@@ -93,7 +93,8 @@ fn translate_model(
   }
   TranslateNeed::Prefixes=>{
    let value=data_mut(value);
-   value.prefixes=match model{Some(model)=>data(model).prefixes.iter().map(|(word,fact)|(*word,fact.at_call(bindings))).collect(),None=>std::mem::take(&mut value.prefixes).into_iter().map(|(word,fact)|(word,fact.at_call(bindings))).collect()};
+   let prefixes = model.map_or(&value.prefixes, |model| &data(model).prefixes);
+   value.prefixes = prefixes.iter().map(|(&word, fact)| (word, fact.at_call(bindings))).collect();
   }
   TranslateNeed::Count=>{if let Some(model)=model{data_mut(value).count=data(model).count;}}
   TranslateNeed::Elements=>{

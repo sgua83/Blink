@@ -101,11 +101,19 @@ extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixR
     PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
     requires nonzero(read_row) requires nonzero(next_write);
 
-struct PrefixEntry { address value; u32 word; };
+struct PrefixFieldTree { address owner; usize stride; usize value; };
+struct PrefixFieldSpot { address row; u32 inserted; };
 
-extern "C" void join_prefix_fields(address left, address right, address output, address choice,
-    cfn<PrefixEntry,address> next, cfn<void,address,u32,address,address,address> emit) on cpu
-    requires nonzero(next) requires nonzero(emit);
+extern "C" PrefixFieldSpot prefix_field_at(PrefixFieldTree tree, u32 word, u32 create) on cpu
+    requires nonzero(tree.stride);
+extern "C" void clear_prefix_fields(PrefixFieldTree fields,cfn<void,address> drop) on cpu
+    requires nonzero(drop);
+extern "C" void invalidate_prefix_fields(PrefixFieldTree tree, address written, usize count,
+    address layout, cfn<u32,address,usize> word, cfn<void,address> drop) on cpu
+    requires nonzero(tree.stride) requires nonzero(word) requires nonzero(drop);
+
+extern "C" void join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
+    cfn<void,address,u32,address,address,address> emit) on cpu requires nonzero(emit);
 
 extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape left, BorrowOutputShape right,
     BorrowOutputKey sources, BorrowOutputKey inputs, BorrowOutputKey calls, cfn<u32,address> possible) on cpu
@@ -114,7 +122,7 @@ extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape
     requires nonzero(sources.key) requires nonzero(inputs.key) requires nonzero(calls.key)
     requires nonzero(possible);
 
-struct CapturedLayout { address ty; u32 base; u32 readable_single; };
+struct CapturedLayout { address ty; PrefixFieldTree facts; u32 base; u32 readable_single; };
 struct CapturedType { usize fields; u32 bytes; };
 struct CapturedField { address ty; u32 offset; };
 struct CapturedRegion { u64 domain; address ty; u32 start; u32 projected; };
@@ -124,15 +132,13 @@ struct CapturedHost {
     cfn<CapturedType,address> type_layout;
     cfn<CapturedField,address,usize> field;
     cfn<u32,address> counter_type;
-    cfn<u32,address,usize,u32,u32> has_fact;
-    cfn<address,address,usize,u32> fact;
     cfn<void,address,address,usize,CapturedVisit> project;
     cfn<void,address,PrefixRow> emit;
 };
 
 extern "C" void collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
     requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
-    requires nonzero(host.counter_type) requires nonzero(host.has_fact) requires nonzero(host.fact)
+    requires nonzero(host.counter_type)
     requires nonzero(host.project);
 
 extern "C" void collect_captured_region(address context, address resource, address path, CapturedVisit visit,

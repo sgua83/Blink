@@ -681,18 +681,7 @@ pub(super) fn holds_domain(builder: &Builder<'_>, required: PrefixRelation) -> b
     prove(scope, rows, required, builder.program.buffers[required.domain].ty.size, writes)
 }
 
-pub(super) type Fields = BTreeMap<u32, view::Borrow>;
-type PrefixFields<'a> = std::collections::btree_map::Iter<'a, u32, view::Borrow>;
-
-#[repr(C)]
-struct PrefixEntry { value: *const view::Borrow, word: u32 }
-
-extern "C" fn next_prefix_field(fields: &mut PrefixFields<'_>) -> PrefixEntry {
-    match fields.next() {
-        Some((&word, value)) => PrefixEntry { value, word },
-        None => PrefixEntry { value: std::ptr::null(), word: 0 },
-    }
-}
+pub(super) use super::view::PrefixFields as Fields;
 
 #[derive(Default)]
 struct JoinedPrefixFields {
@@ -712,26 +701,26 @@ unsafe extern "C" fn collect_prefix_field(
         }
         None => view::common_prefix_borrow(unsafe { &*left }, unsafe { &*right }),
     };
-    if !joined.empty() { result.output.insert(word, joined); }
+    if !joined.empty() { *result.output.field(word) = joined; }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::join_prefix_fields"]
     fn join_prefix_fields(
-        left: &mut PrefixFields<'_>, right: &mut PrefixFields<'_>, output: &mut JoinedPrefixFields,
-        choice: Option<&bounds::Condition>, next: extern "C" fn(&mut PrefixFields<'_>) -> PrefixEntry,
+        left: view::PrefixFieldTree, right: view::PrefixFieldTree, output: &mut JoinedPrefixFields,
+        choice: Option<&bounds::Condition>,
         emit: unsafe extern "C" fn(&mut JoinedPrefixFields, u32, *const view::Borrow, *const view::Borrow, Option<&bounds::Condition>),
     );
 }
 
 pub(super) fn join_fields(left: &Fields, right: &Fields, choice: Option<&bounds::Condition>) -> Fields {
     let mut result = JoinedPrefixFields::default();
-    unsafe { join_prefix_fields(&mut left.iter(), &mut right.iter(), &mut result, choice, next_prefix_field, collect_prefix_field) };
+    unsafe { join_prefix_fields(left.tree(), right.tree(), &mut result, choice, collect_prefix_field) };
     result.output
 }
 
 #[repr(C)]
-struct CapturedLayout { ty: *const Ty, base: u32, readable_single: u32 }
+struct CapturedLayout { ty: *const Ty, facts: view::PrefixFieldTree, base: u32, readable_single: u32 }
 
 #[repr(C)]
 struct CapturedType { fields: usize, bytes: u32 }
@@ -751,8 +740,6 @@ struct CapturedHost {
     type_layout: extern "C" fn(&Ty) -> CapturedType,
     field: extern "C" fn(&Ty, usize) -> CapturedField,
     counter_type: unsafe extern "C" fn(*const Ty) -> u32,
-    has_fact: unsafe extern "C" fn(*const c_void, usize, u32, u32) -> u32,
-    fact: unsafe extern "C" fn(*const c_void, usize, u32) -> *const view::Borrow,
     project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
     emit: unsafe extern "C" fn(*const c_void, PrefixRow),
 }
@@ -769,8 +756,6 @@ impl CapturedPrefixes<'_> {
         type_layout: Self::type_layout,
         field: Self::field,
         counter_type,
-        has_fact: Self::has_fact,
-        fact: Self::fact,
         project: Self::project,
         emit: Self::emit,
     };
@@ -779,7 +764,7 @@ impl CapturedPrefixes<'_> {
         let context = unsafe { &*context.cast::<Self>() };
         let (access, data) = context.parameters[binding];
         let (base, ty) = data.element_layout();
-        CapturedLayout { ty, base, readable_single: u32::from(data.count == Some(1) && access.reads()) }
+        CapturedLayout { ty, facts: data.prefixes.tree(), base, readable_single: u32::from(data.count == Some(1) && access.reads()) }
     }
 
     extern "C" fn type_layout(ty: &Ty) -> CapturedType {
@@ -789,17 +774,6 @@ impl CapturedPrefixes<'_> {
     extern "C" fn field(ty: &Ty, index: usize) -> CapturedField {
         let (_, offset, ty) = &ty.fields[index];
         CapturedField { ty: ty.as_ref(), offset: *offset }
-    }
-
-    unsafe extern "C" fn has_fact(context: *const c_void, binding: usize, start: u32, end: u32) -> u32 {
-        let context = unsafe { &*context.cast::<Self>() };
-        let facts = &context.parameters[binding].1.prefixes;
-        u32::from(facts.range(start..end).next().is_some())
-    }
-
-    unsafe extern "C" fn fact(context: *const c_void, binding: usize, word: u32) -> *const view::Borrow {
-        let context = unsafe { &*context.cast::<Self>() };
-        context.parameters[binding].1.prefixes.get(&word).map_or(std::ptr::null(), std::ptr::from_ref)
     }
 
     unsafe extern "C" fn project(context: *const c_void, parent: *const view::Borrow, field: usize, visit: CapturedVisit) {

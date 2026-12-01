@@ -35,7 +35,7 @@ struct EdgePlace {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EdgeCursor {
     front: usize,
     back: usize,
@@ -679,6 +679,160 @@ pub(super) fn common_prefix_borrow(left: &Borrow, right: &Borrow) -> Borrow {
             sources, inputs, calls, possible);
     }
     result
+}
+
+#[repr(C)]
+#[derive(Clone)]
+struct PrefixFieldRow {
+    word: u32,
+    value: Borrow,
+}
+
+#[repr(C)]
+struct PrefixFieldCell {
+    links: [usize; 4],
+    row: PrefixFieldRow,
+}
+
+#[repr(C)]
+pub(super) struct PrefixFieldTree {
+    owner: *const OrderedEdgeTree,
+    stride: usize,
+    value: usize,
+}
+
+impl PrefixFieldTree {
+    fn new(owner: *const OrderedEdgeTree) -> Self {
+        Self { owner, stride: size_of::<PrefixFieldCell>(), value: std::mem::offset_of!(PrefixFieldRow, value) }
+    }
+}
+
+#[repr(C)]
+struct PrefixFieldSpot {
+    row: *mut PrefixFieldRow,
+    inserted: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::prefix_field_at"]
+    fn prefix_field_at(tree: PrefixFieldTree, word: u32, create: u32) -> PrefixFieldSpot;
+    #[link_name = "bootstrap.prefix_facts::clear_prefix_fields"]
+    fn clear_prefix_fields(tree: PrefixFieldTree, drop: unsafe extern "C" fn(*mut PrefixFieldRow));
+    #[link_name = "bootstrap.prefix_facts::invalidate_prefix_fields"]
+    fn invalidate_prefix_fields(tree: PrefixFieldTree, written: *const usize, count: usize,
+        layout: *const std::ffi::c_void, word: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> u32,
+        drop: unsafe extern "C" fn(*mut PrefixFieldRow));
+}
+
+#[derive(Default)]
+pub(super) struct PrefixFields(OrderedEdgeTree);
+
+// The B storage moves and releases only its own rows. Rust borrows and owns
+// their Borrow values under the same rules as the original field map.
+unsafe impl Send for PrefixFields where Borrow: Send {}
+unsafe impl Sync for PrefixFields where Borrow: Sync {}
+
+impl PrefixFields {
+    pub(super) fn tree(&self) -> PrefixFieldTree { PrefixFieldTree::new(&self.0) }
+
+    pub(super) fn is_empty(&self) -> bool { self.0.count == 0 }
+
+    pub(super) fn get(&self, word: &u32) -> Option<&Borrow> {
+        unsafe { prefix_field_at(self.tree(), *word, 0).row.as_ref() }.map(|row| &row.value)
+    }
+
+    pub(super) fn field(&mut self, word: u32) -> &mut Borrow {
+        let spot = unsafe { prefix_field_at(PrefixFieldTree::new(std::ptr::from_mut(&mut self.0)), word, 1) };
+        if spot.inserted != 0 {
+            unsafe { spot.row.write(PrefixFieldRow { word, value: Borrow::default() }) };
+        }
+        unsafe { &mut (*spot.row).value }
+    }
+
+    unsafe extern "C" fn drop_row(row: *mut PrefixFieldRow) { unsafe { row.drop_in_place() }; }
+
+    pub(super) fn clear(&mut self) {
+        unsafe { clear_prefix_fields(PrefixFieldTree::new(std::ptr::from_mut(&mut self.0)), Self::drop_row) };
+    }
+
+    pub(super) fn invalidate(&mut self, layout: &[(Scalar, u32)], written: &[usize]) {
+        unsafe extern "C" fn word(layout: *const std::ffi::c_void, component: usize) -> u32 {
+            unsafe { (*layout.cast::<(Scalar, u32)>().add(component)).1 }
+        }
+        unsafe {
+            invalidate_prefix_fields(PrefixFieldTree::new(std::ptr::from_mut(&mut self.0)), written.as_ptr(),
+                written.len(), layout.as_ptr().cast(), word, Self::drop_row);
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&u32, &Borrow)> + Clone {
+        let stride = size_of::<PrefixFieldCell>();
+        let mut cursor = unsafe { edge_cursor(&self.0, stride) };
+        std::iter::from_fn(move || {
+            unsafe { edge_step(&self.0, stride, &mut cursor, 0).cast::<PrefixFieldRow>().as_ref() }
+                .map(|row| (&row.word, &row.value))
+        })
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Borrow> {
+        let stride = size_of::<PrefixFieldCell>();
+        let mut cursor = unsafe { edge_cursor(&self.0, stride) };
+        std::iter::from_fn(move || {
+            unsafe { edge_step(&self.0, stride, &mut cursor, 0).cast::<PrefixFieldRow>().as_mut() }
+                .map(|row| &mut row.value)
+        })
+    }
+}
+
+impl Clone for PrefixFields {
+    fn clone(&self) -> Self {
+        unsafe extern "C" fn clone_row(input: *const std::ffi::c_void, output: *mut std::ffi::c_void) {
+            unsafe { output.cast::<PrefixFieldRow>().write((&*input.cast::<PrefixFieldRow>()).clone()) };
+        }
+        let mut output = Self::default();
+        unsafe { clone_edge_tree(&self.0, &mut output.0, size_of::<PrefixFieldCell>(), clone_row) };
+        output
+    }
+}
+
+impl Drop for PrefixFields {
+    fn drop(&mut self) { self.clear(); }
+}
+
+impl FromIterator<(u32, Borrow)> for PrefixFields {
+    fn from_iter<T: IntoIterator<Item = (u32, Borrow)>>(items: T) -> Self {
+        let mut output = Self::default();
+        for (word, borrow) in items { *output.field(word) = borrow; }
+        output
+    }
+}
+
+impl crate::codec::contracts::Native for PrefixFields {
+    fn empty() -> Self { Self::default() }
+
+    unsafe fn write(&self, output: crate::codec::contracts::Slot) {
+        use crate::codec::contracts::{self, Address, Slot};
+        unsafe extern "C" fn write_row(source: Address, output: Slot) {
+            let (word, value) = unsafe { *source.cast::<(&u32, &Borrow)>() };
+            unsafe { contracts::write_pair_with(contracts::address(word), contracts::address(value), output,
+                contracts::write_value::<u32>, contracts::write_value::<Borrow>) };
+        }
+        unsafe { contracts::write_entries(self.0.count, self.iter(), output, write_row) };
+    }
+
+    unsafe fn read(context: crate::codec::contracts::Slot, output: &mut Self) -> crate::codec::ReadStatus {
+        use crate::codec::contracts::{self, Native, Slot};
+        use crate::codec::ReadStatus;
+        unsafe extern "C" fn read_row(context: Slot, output: Slot) -> ReadStatus {
+            let mut row = <(u32, Borrow)>::empty();
+            let status = unsafe { <(u32, Borrow)>::read(context, &mut row) };
+            if status == ReadStatus::Success {
+                *unsafe { &mut *output.cast::<PrefixFields>() }.field(row.0) = row.1;
+            }
+            status
+        }
+        unsafe { contracts::read_entries(context, contracts::slot(output), read_row) }
+    }
 }
 
 #[repr(C)]

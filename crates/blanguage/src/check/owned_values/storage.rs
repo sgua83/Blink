@@ -95,7 +95,7 @@ impl Builder<'_>{
    TemplateNeed::LengthProof=>{let v=unsafe{length.as_mut().unwrap_unchecked()};v.proof=bounds::Proof::capture(v).with_domains(Domains::from([IndexDomain::ApplicationLength(unsafe{handle.as_ref().unwrap_unchecked()}.identity())]));}
    TemplateNeed::DataOwned|TemplateNeed::DataMoved=>{
     let ownership=if matches!(need,TemplateNeed::DataOwned){Ownership::Owned}else{Ownership::Moved};
-    return Ok(Returned::Dataset(Box::new(DataPayload{prefixes:BTreeMap::new(),elements:application::ElementFacts::Unknown,root:unsafe{handle.take().unwrap_unchecked()},length:unsafe{length.take().unwrap_unchecked()},ty:unsafe{element.take().unwrap_unchecked()},count:value.ty.values.first().copied(),layout:application::DataLayout::Declared,residency:residency::Residency::default(),ownership,access:Access::InOut,place:None,initialization:None})));
+    return Ok(Returned::Dataset(Box::new(DataPayload{prefixes:Default::default(),elements:application::ElementFacts::Unknown,root:unsafe{handle.take().unwrap_unchecked()},length:unsafe{length.take().unwrap_unchecked()},ty:unsafe{element.take().unwrap_unchecked()},count:value.ty.values.first().copied(),layout:application::DataLayout::Declared,residency:residency::Residency::default(),ownership,access:Access::InOut,place:None,initialization:None})));
    }
    TemplateNeed::InspectField=>{facts.child_owns=u32::from(value.ty.aggregate_part(cursor.index as usize).1.owns_resources());}
    TemplateNeed::Field=>{field=Some(self.record_component(&value,cursor.index as usize));}

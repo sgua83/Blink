@@ -369,32 +369,102 @@ extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixR
     return 1;
 }
 
-extern "C" void join_prefix_fields(address left, address right, address output, address choice,
-    cfn<PrefixEntry,address> next, cfn<void,address,u32,address,address,address> emit) on cpu
-    requires nonzero(next) requires nonzero(emit) {
-    PrefixEntry a = next(left);
-    PrefixEntry b = next(right);
-    while (a.value != address() && b.value != address()) {
-        if (a.word < b.word) {
-            if (choice != address()) { emit(output, a.word, a.value, address(), choice); }
-            a = next(left);
-        } else if (a.word > b.word) {
-            if (choice != address()) { emit(output, b.word, address(), b.value, choice); }
-            b = next(right);
+extern "C" i32 compare_prefix_word(address key,address row) on cpu {
+    let a = unsafe_position<u32>(key);
+    let b = unsafe_position<u32>(row);
+    return a < b ? i32(-1) : a > b ? i32(1) : i32(0);
+}
+
+address prefix_field_row(PrefixFieldTree fields, OrderedTree tree, usize position) on cpu {
+    return unsafe_address(address_bits(tree.records) + (position - 1u64) * fields.stride + size_of<OrderedNode>());
+}
+
+address prefix_field_value(PrefixFieldTree tree, address row) on cpu {
+    return row == address() ? address() : unsafe_address(address_bits(row) + tree.value);
+}
+
+OrderedPlace seek_prefix_field(PrefixFieldTree tree, u32 word) on cpu {
+    return ordered_tree_seek(tree.owner, tree.stride, address_of(word), c_function(compare_prefix_word));
+}
+
+extern "C" PrefixFieldSpot prefix_field_at(PrefixFieldTree tree, u32 word, u32 create) on cpu
+    requires nonzero(tree.stride) {
+    let at = seek_prefix_field(tree, word);
+    if (at.entry != address() || create == 0) { return PrefixFieldSpot(at.entry, 0); }
+    return PrefixFieldSpot(ordered_tree_insert_slot(tree.owner, tree.stride, at.parent, at.order), 1);
+}
+
+bool prefix_field_range(PrefixFieldTree fields, u32 low, u32 high) on cpu {
+    let tree = unsafe_position<OrderedTree>(fields.owner);
+    usize index = tree.root;
+    while (index != 0u64) {
+        let row = prefix_field_row(fields, tree, index);
+        let word = unsafe_position<u32>(row);
+        let links = unsafe_address(address_bits(row) - size_of<OrderedNode>());
+        if (word < low) {
+            index = unsafe_position<OrderedNode>(links).right;
+        } else if (word >= high) {
+            index = unsafe_position<OrderedNode>(links).left;
         } else {
-            emit(output, a.word, a.value, b.value, choice);
-            a = next(left);
-            b = next(right);
+            return true;
         }
     }
-    if (choice != address()) {
-        while (a.value != address()) {
-            emit(output, a.word, a.value, address(), choice);
-            a = next(left);
+    return false;
+}
+
+extern "C" void clear_prefix_fields(PrefixFieldTree fields,cfn<void,address> drop) on cpu
+    requires nonzero(drop) {
+    let tree = unsafe_position<OrderedTree>(fields.owner);
+    usize index = 1u64;
+    while (index <= tree.count) {
+        drop(prefix_field_row(fields, tree, index));
+        index += 1u64;
+    }
+    fact_tree_clear(fields.owner);
+}
+
+extern "C" void invalidate_prefix_fields(PrefixFieldTree tree, address written, usize count,
+    address layout, cfn<u32,address,usize> word, cfn<void,address> drop) on cpu
+    requires nonzero(tree.stride) requires nonzero(word) requires nonzero(drop) {
+    if (unsafe_position<OrderedTree>(tree.owner).count == 0u64) { return; }
+    usize index = 0u64;
+    while (index < count) {
+        let component = unsafe_position<usize>(unsafe_address(address_bits(written) + index * size_of<usize>()));
+        let at = prefix_field_at(tree, word(layout, component), 0);
+        if (at.row != address()) {
+            drop(at.row);
+            ordered_tree_erase_slot(tree.owner, tree.stride, at.row);
         }
-        while (b.value != address()) {
-            emit(output, b.word, address(), b.value, choice);
-            b = next(right);
+        index += 1u64;
+    }
+}
+
+extern "C" void join_prefix_fields(PrefixFieldTree left, PrefixFieldTree right, address output, address choice,
+    cfn<void,address,u32,address,address,address> emit) on cpu requires nonzero(emit) {
+    FactCursor lc = ordered_tree_cursor(left.owner, left.stride);
+    FactCursor rc = ordered_tree_cursor(right.owner, right.stride);
+    address a = ordered_tree_step(left.owner, left.stride, address_of(lc), 0);
+    address b = ordered_tree_step(right.owner, right.stride, address_of(rc), 0);
+    while (a != address() && b != address()) {
+        let x = unsafe_position<u32>(a);
+        let y = unsafe_position<u32>(b);
+        if (x == y) {
+            emit(output, x, prefix_field_value(left, a), prefix_field_value(right, b), choice);
+        } else if (choice != address()) {
+            if (x < y) { emit(output, x, prefix_field_value(left, a), address(), choice); }
+            else { emit(output, y, address(), prefix_field_value(right, b), choice); }
+        }
+        if (x <= y) { a = ordered_tree_step(left.owner, left.stride, address_of(lc), 0); }
+        if (x >= y) { b = ordered_tree_step(right.owner, right.stride, address_of(rc), 0); }
+    }
+    if (choice != address()) {
+        while (a != address()) {
+            emit(output, unsafe_position<u32>(a), prefix_field_value(left, a), address(), choice);
+            a = ordered_tree_step(left.owner, left.stride, address_of(lc), 0);
+        }
+        while (b != address()) {
+            emit(output, unsafe_position<u32>(b), address(), prefix_field_value(right, b), choice);
+            b = ordered_tree_step(right.owner, right.stride, address_of(rc), 0);
         }
     }
 }
@@ -457,21 +527,21 @@ void add_captured_counter(inout CapturedCounters counters, CapturedCounter count
     counters.count += 1u64;
 }
 
-void capture_counter_fields(address context, usize binding, address ty, u32 base, u32 start,
+void capture_counter_fields(usize binding, address ty, PrefixFieldTree facts, u32 base, u32 start,
     inout CapturedCounters counters, CapturedHost host) on cpu
     requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.counter_type)
-    requires nonzero(host.has_fact) requires nonzero(host.fact) {
+    {
     let shape = host.type_layout(ty);
-    if (shape.fields == 0u64 || host.has_fact(context, binding, start, start + shape.bytes) == 0) { return; }
+    if (shape.fields == 0u64 || !prefix_field_range(facts, start, start + shape.bytes)) { return; }
     usize field_index = 0u64;
     while (field_index < shape.fields) {
         let field = host.field(ty, field_index);
         let word = start + field.offset;
-        let fact = host.fact(context, binding, word);
+        let fact = prefix_field_value(facts, seek_prefix_field(facts, word).entry);
         if (fact != address() && host.counter_type(field.ty) != 0) {
             add_captured_counter(counters, CapturedCounter(binding, fact, word - base));
         } else {
-            capture_counter_fields(context, binding, field.ty, base, word, counters, host);
+            capture_counter_fields(binding, field.ty, facts, base, word, counters, host);
         }
         field_index += 1u64;
     }
@@ -488,14 +558,14 @@ void finish_captured_counter(address entries, usize index, inout usize active) o
 
 extern "C" void collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
     requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
-    requires nonzero(host.counter_type) requires nonzero(host.has_fact) requires nonzero(host.fact)
+    requires nonzero(host.counter_type)
     requires nonzero(host.project) {
     CapturedCounters counters = CapturedCounters(address(), 0u64, 0u64);
     usize binding = 0u64;
     while (binding < count) {
         let parameter = host.capture(context, binding);
         if (parameter.readable_single != 0) {
-            capture_counter_fields(context, binding, parameter.ty, parameter.base, parameter.base, counters, host);
+            capture_counter_fields(binding, parameter.ty, parameter.facts, parameter.base, parameter.base, counters, host);
         }
         binding += 1u64;
     }

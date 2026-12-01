@@ -1742,7 +1742,7 @@ impl Builder<'_> {
         }
         let elements = ElementFacts::Known(model);
         Ok(Box::new(DataPayload {
-            prefixes: BTreeMap::new(),
+            prefixes: prefix::Fields::default(),
             elements,
             root: handle,
             place: None,
@@ -2777,7 +2777,7 @@ impl Builder<'_> {
         self.env.insert(
             name.into(),
             Binding::ApplicationData(Box::new(DataPayload {
-            prefixes: BTreeMap::new(),
+            prefixes: prefix::Fields::default(),
                 elements,
                 root: value(handle),
                 length: value(length),
@@ -2967,7 +2967,7 @@ impl Builder<'_> {
             IndexDomain::ApplicationLength(handle.identity()),
         ]));
         let data = Box::new(DataPayload {
-            prefixes: BTreeMap::new(),
+            prefixes: prefix::Fields::default(),
             elements,
             root: handle, place: None, initialization: None, ty, length,
             ownership: Ownership::Owned, access: Access::InOut, count: None, residency: residency::Residency::cpu(), layout:DataLayout::Declared,
@@ -3096,7 +3096,7 @@ impl Builder<'_> {
         ]));
         let elements=ElementFacts::Unknown;
         let mut data=Box::new(DataPayload {
-            prefixes: BTreeMap::new(),
+            prefixes: prefix::Fields::default(),
             elements,
             root: handle,
             place: None,
@@ -3365,7 +3365,7 @@ impl Builder<'_> {
             layout: DataLayout::Parameter {
                 parameter: 0, stride: self.application_root(descriptor[2]), offset: self.application_root(descriptor[3]),
             },
-            elements: ElementFacts::Known(model), prefixes: BTreeMap::new(),
+            elements: ElementFacts::Known(model), prefixes: prefix::Fields::default(),
         }));
         unsafe { self.world.call(self.drop_application_elements_with(&data, span, async |builder, data, place| {
             let mut element = unsafe { builder.world.call(builder.materialize_element(data, None, &place)).await }?;
@@ -5389,7 +5389,7 @@ impl Builder<'_> {
                     _ => address::select_write_components(&data.ty.components, Some(words), |_| false),
                 };
                 if components.is_empty() { continue; }
-                data.prefixes.retain(|word, _| !components.iter().any(|part| data.ty.components[*part].1 == *word));
+                data.prefixes.invalidate(&data.ty.components, &components);
                 let mut updated = {
                     let Some(current) = current else { continue; };
                     let (old, previous) = &*current;
@@ -5521,7 +5521,7 @@ impl Builder<'_> {
                     let when = if action == DatasetModelAction::Replace { bounds::Clause::default() }
                         else { bounds::Clause::impossible() };
                     for (word, fact) in facts.clone() {
-                        data.prefixes.entry(word).or_default().union_restricted(fact, &when);
+                        data.prefixes.field(word).union_restricted(fact, &when);
                     }
                 }
             }
