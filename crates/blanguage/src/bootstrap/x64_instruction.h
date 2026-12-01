@@ -298,7 +298,6 @@ struct ColorPositions { Span rows; usize registers; };
 
 struct ScalarValueHost {
     Host ir;
-    address context;
     ColorPositions positions;
     address registers;
 };
@@ -698,7 +697,8 @@ struct ScalarBodyHost {
     TileBodyHost tile;
     u32 abi_scalar_offset;
     u32 abi_field_offset;
-    cfn<u64,address,usize> ensures memory(read) texture_offset;
+    Span textures;
+    usize buffer_count;
 };
 // The register prefix survives frame setup as part of this one prologue.
 struct FunctionParameter { Node ty; Span components; };
@@ -735,8 +735,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.texture_offset);
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish);
 
 struct RangeBodyProduct { u32 stack_bytes; u32 status; };
 
@@ -760,7 +759,6 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective);
 
@@ -787,5 +785,4 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.texture_offset);
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish);

@@ -40,7 +40,8 @@ pub(super) struct ScalarHost {
     tile: tile::BodyHost,
     abi_scalar_offset: u32,
     abi_field_offset: u32,
-    texture_offset: unsafe extern "C" fn(*const c_void, usize) -> u64,
+    textures: Span,
+    buffer_count: usize,
 }
 
 unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffer {
@@ -72,7 +73,7 @@ impl ScalarHost {
         Self {
             mark: mark_scalar,
             publish: publish_scalar,
-            addresses: operands::scalar_body_addresses(slot, e.allocation.positions, e.registers, e.workgroup, tiles),
+            addresses: operands::scalar_body_addresses(e.allocation.positions, e.registers, e.workgroup, tiles),
             reserve: reserve_scalar,
             commit: commit_scalar,
             literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
@@ -80,7 +81,8 @@ impl ScalarHost {
             tile: tile::BodyHost::new(e),
             abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
             abi_field_offset: std::mem::offset_of!((Scalar, u32), 1) as u32,
-            texture_offset: texture::descriptor_offset,
+            textures: Span::slice(e.textures),
+            buffer_count: e.buffer_count,
         }
     }
 }

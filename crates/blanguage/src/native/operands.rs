@@ -7,7 +7,6 @@ use crate::ir::dataflow::{HOST, Host, Span, View};
 #[derive(Clone, Copy)]
 pub(super) struct ScalarValueHost {
     pub(super) ir: Host,
-    pub(super) context: *const std::ffi::c_void,
     pub(super) positions: ColorPositions,
     pub(super) registers: *const Scalar,
 }
@@ -42,10 +41,10 @@ impl IndexedAddressHost {
 }
 
 pub(super) fn scalar_body_addresses(
-    context: *const std::ffi::c_void, positions: ColorPositions, registers: &[Scalar], workgroup: u32, tiles: TileSlots,
+    positions: ColorPositions, registers: &[Scalar], workgroup: u32, tiles: TileSlots,
 ) -> IndexedAddressHost {
     IndexedAddressHost::new(
-        ScalarValueHost { ir: HOST, context, positions, registers: registers.as_ptr() },
+        ScalarValueHost { ir: HOST, positions, registers: registers.as_ptr() },
         tiles,
         workgroup,
     )

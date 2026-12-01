@@ -2,14 +2,6 @@
 use super::*;
 use std::ffi::c_void;
 
-pub(super) unsafe extern "C" fn descriptor_offset(context: *const c_void, binding: usize) -> u64 {
-    let emitter = context.cast::<Emitter<'_>>();
-    let textures = unsafe { (*emitter).textures };
-    let buffers = unsafe { (*emitter).buffer_count };
-    let preceding: usize = textures[..binding].iter().map(|binding| binding.elements() as usize).sum();
-    (buffers + preceding) as u64 * u64::from(BUFFER_BYTES)
-}
-
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 #[repr(u32)]

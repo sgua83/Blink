@@ -13,7 +13,7 @@ enum Kind {
     Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor, Words3,
     Component, Stage, RayRange, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
-    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey,
+    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -351,6 +351,12 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.b = scalar.bit_width() as usize;
             view.c = usize::from(scalar.is_signed());
             view.d = usize::from(order == SortOrder::Descending);
+            view
+        }
+        Kind::TextureBinding => {
+            let texture = unsafe { &*node.data.cast::<TextureBinding>() };
+            let mut view = View::tag(u32::from(texture.count.is_some()));
+            view.a = texture.count.unwrap_or(0) as usize;
             view
         }
         Kind::Buffer => {

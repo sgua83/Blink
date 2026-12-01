@@ -449,8 +449,7 @@ u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.texture_offset) {
+    requires nonzero(host.mark) requires nonzero(host.publish) {
     u32 kind = instruction.tag;
     if (kind == OP_BRANCH) {
         load_control_value<Packet>(emitter, instruction.a, host, packet.positions);
@@ -814,8 +813,7 @@ u32 emit_scalar_step(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
-    requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.texture_offset) {
+    requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective) {
     u32 kind = value.tag;
     if (kind == OP_INVOKE) {
         NativeReference reference = emit_call(emitter, value, host);
@@ -2966,8 +2964,7 @@ u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, Cont
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.texture_offset) {
+    requires nonzero(host.mark) requires nonzero(host.publish) {
     u64 index = 0u64;
     while (index < code.count) {
         address entry = unsafe_address(address_bits(code.data) + index * u64(code.stride));
@@ -3015,8 +3012,7 @@ u32 emit_scalar_body(address emitter, Span code, ControlTargets targets, ScalarB
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.texture_offset) {
+    requires nonzero(host.mark) requires nonzero(host.publish) {
     PacketOperands unused = PacketOperands(ColorPositions(Span(address(), 0u64, 0u64), 0u64),
         PacketLayout(0, 0, 0, 0));
     return emit_native_body<0>(emitter, code, targets, host, unused);
@@ -3155,8 +3151,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.texture_offset) {
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish) {
     AbiType result_type = abi_type(input.result, abi.ir);
     FunctionFrame frame = function_frame(input.data_end, result_type, input.flags);
     if (frame.bytes > 2147483647u64) { return FunctionCode(0u64, 1, 0); }
@@ -4806,14 +4801,20 @@ extern "C" void texture_sample_ir(address coordinate, u32 dimensions, u64 lod, a
 
 // Borrows the assigned locations and 248 writable bytes from the scalar body.
 u64 emit_texture_access(View access, ScalarBodyHost host, address output) on cpu
-    requires nonzero(host.addresses.values.ir.inspect)
-    requires nonzero(host.texture_offset) {
+    requires nonzero(host.addresses.values.ir.inspect) {
     ScalarValueHost values = host.addresses.values;
     View texture = values.ir.inspect(access.left);
     u64 start = address_bits(output);
     u64 cursor = start;
     if (texture.first.count == 0u64) {
-        cursor = texture_table_at(cursor, host.texture_offset(values.context, texture.a));
+        usize slot = host.buffer_count;
+        usize binding = 0u64;
+        while (binding < texture.a) {
+            View declaration = values.ir.inspect(node_at(host.textures, binding, N_TEXTURE_BINDING));
+            slot += declaration.tag == 0 ? 1u64 : declaration.a;
+            binding += 1u64;
+        }
+        cursor = texture_table_at(cursor, slot * u64(host.addresses.buffer_bytes));
     } else {
         usize parameter = indexed_pair_word(texture.first, 0u64);
         MoveEncoding binding = copy_scalar_move(move_gpr(u8(15)), scalar_position(values.positions, parameter), 8, false, output);
@@ -6445,7 +6446,6 @@ void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targ
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective)
     requires nonzero(host.observe) {
@@ -6588,7 +6588,6 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective) {
     u64 exits = 0u64;
@@ -6998,8 +6997,7 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.texture_offset) {
+    requires nonzero(scalar.mark) requires nonzero(scalar.publish) {
     RangePrologue entry = range_prologue(input.frame, input.saved, emitter, frame);
     u32 stack_bytes = entry.stack_bytes;
     u64 exits = 0u64;
