@@ -367,3 +367,70 @@ extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixR
     }
     return 1;
 }
+
+extern "C" void join_prefix_fields(address left, address right, address output, address choice,
+    cfn<PrefixEntry,address> next, cfn<void,address,u32,address,address,address> emit) on cpu
+    requires nonzero(next) requires nonzero(emit) {
+    PrefixEntry a = next(left);
+    PrefixEntry b = next(right);
+    while (a.value != address() && b.value != address()) {
+        if (a.word < b.word) {
+            if (choice != address()) { emit(output, a.word, a.value, address(), choice); }
+            a = next(left);
+        } else if (a.word > b.word) {
+            if (choice != address()) { emit(output, b.word, address(), b.value, choice); }
+            b = next(right);
+        } else {
+            emit(output, a.word, a.value, b.value, choice);
+            a = next(left);
+            b = next(right);
+        }
+    }
+    if (choice != address()) {
+        while (a.value != address()) {
+            emit(output, a.word, a.value, address(), choice);
+            a = next(left);
+        }
+        while (b.value != address()) {
+            emit(output, b.word, address(), b.value, choice);
+            b = next(right);
+        }
+    }
+}
+
+void common_prefix_edges(BorrowEdgeGroup output, BorrowEdgeGroup left, BorrowEdgeGroup right,
+    BorrowOutputKey key, cfn<u32,address> possible) on cpu
+    requires nonzero(output.stride)
+    requires nonzero(key.compare) requires nonzero(key.key) requires nonzero(possible) {
+    FactCursor a_cursor = ordered_tree_cursor(left.tree, left.stride);
+    FactCursor b_cursor = ordered_tree_cursor(right.tree, right.stride);
+    address a = ordered_tree_step(left.tree, left.stride, address_of(a_cursor), 0);
+    address b = ordered_tree_step(right.tree, right.stride, address_of(b_cursor), 0);
+    usize position = 0u64;
+    while (a != address() && b != address()) {
+        let order = key.compare(a, b);
+        if (order == 0) {
+            let rhs = edge_clause(right, b);
+            if (possible(rhs) != 0) {
+                let when = combine_clause_both(edge_clause(left, a), rhs);
+                let place = ordered_tree_seek_next(output.tree, output.stride, a, position, key.compare);
+                let slot = ordered_tree_insert_slot(output.tree, output.stride, place.parent, place.order);
+                key.key(a, slot);
+                unsafe_position<address>(unsafe_address(address_bits(slot) + output.condition)) = when;
+            }
+        }
+        if (order <= 0) { a = ordered_tree_step(left.tree, left.stride, address_of(a_cursor), 0); }
+        if (order >= 0) { b = ordered_tree_step(right.tree, right.stride, address_of(b_cursor), 0); }
+    }
+}
+
+extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape left, BorrowOutputShape right,
+    BorrowOutputKey sources, BorrowOutputKey inputs, BorrowOutputKey calls, cfn<u32,address> possible) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride) requires nonzero(output.calls.stride)
+    requires nonzero(sources.compare) requires nonzero(inputs.compare) requires nonzero(calls.compare)
+    requires nonzero(sources.key) requires nonzero(inputs.key) requires nonzero(calls.key)
+    requires nonzero(possible) {
+    common_prefix_edges(output.sources, left.sources, right.sources, sources, possible);
+    common_prefix_edges(output.inputs, left.inputs, right.inputs, inputs, possible);
+    common_prefix_edges(output.calls, left.calls, right.calls, calls, possible);
+}

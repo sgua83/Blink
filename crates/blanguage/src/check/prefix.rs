@@ -556,21 +556,6 @@ pub(super) fn fields_overlap(
 pub(super) fn domain(data: &application::DataReference) -> view::Borrow {
     view::Borrow::projection(view::resource_borrow(&data.data), data.projection.clone())
 }
-pub(super) fn common(a: &view::Borrow, b: &view::Borrow) -> view::Borrow {
-    let mut out=view::Borrow::default();
-    for (source,when) in a.sources.entries() {
-        if b.sources.contains(source) {
-            out.sources.insert_when(source.clone(),bounds::Clause::both(&when,&b.sources.when(source)));
-        }
-    }
-    for (input,when) in a.inputs.entries() {
-        if b.inputs.contains(input) { out.inputs.insert_when(*input,bounds::Clause::both(&when,&b.inputs.when(input))); }
-    }
-    for (call,when) in a.calls.entries() {
-        if b.calls.contains(call) { out.calls.insert_when(call.clone(),bounds::Clause::both(&when,&b.calls.when(call))); }
-    }
-    out
-}
 #[repr(C)]
 struct CoverageBorrow {
     sources: view::BorrowEdgeGroup,
@@ -694,14 +679,51 @@ pub(super) fn holds_domain(builder: &Builder<'_>, required: PrefixRelation) -> b
     prove(scope, rows, required, builder.program.buffers[required.domain].ty.size, writes)
 }
 
-
-
 pub(super) type Fields = BTreeMap<u32, view::Borrow>;
-pub(super) fn join_fields(a:&Fields,b:&Fields,choice:Option<&bounds::Condition>)->Fields {
-    a.keys().chain(b.keys()).copied().collect::<BTreeSet<_>>().into_iter().filter_map(|word| {
-        let empty=view::Borrow::default();
-        let a=a.get(&word).unwrap_or(&empty);let b=b.get(&word).unwrap_or(&empty);
-        let known=match choice {Some(choice)=>a.clone().selected(choice,b),None=>common(a,b)};
-        (!known.empty()).then_some((word,known))
-    }).collect()
+type PrefixFields<'a> = std::collections::btree_map::Iter<'a, u32, view::Borrow>;
+
+#[repr(C)]
+struct PrefixEntry { value: *const view::Borrow, word: u32 }
+
+extern "C" fn next_prefix_field(fields: &mut PrefixFields<'_>) -> PrefixEntry {
+    match fields.next() {
+        Some((&word, value)) => PrefixEntry { value, word },
+        None => PrefixEntry { value: std::ptr::null(), word: 0 },
+    }
+}
+
+#[derive(Default)]
+struct JoinedPrefixFields {
+    output: Fields,
+    missing: view::Borrow,
+}
+
+unsafe extern "C" fn collect_prefix_field(
+    result: &mut JoinedPrefixFields, word: u32, left: *const view::Borrow, right: *const view::Borrow,
+    choice: Option<&bounds::Condition>,
+) {
+    let joined = match choice {
+        Some(choice) => {
+            let left = unsafe { left.as_ref() }.unwrap_or(&result.missing);
+            let right = unsafe { right.as_ref() }.unwrap_or(&result.missing);
+            left.clone().selected(choice, right)
+        }
+        None => view::common_prefix_borrow(unsafe { &*left }, unsafe { &*right }),
+    };
+    if !joined.empty() { result.output.insert(word, joined); }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::join_prefix_fields"]
+    fn join_prefix_fields(
+        left: &mut PrefixFields<'_>, right: &mut PrefixFields<'_>, output: &mut JoinedPrefixFields,
+        choice: Option<&bounds::Condition>, next: extern "C" fn(&mut PrefixFields<'_>) -> PrefixEntry,
+        emit: unsafe extern "C" fn(&mut JoinedPrefixFields, u32, *const view::Borrow, *const view::Borrow, Option<&bounds::Condition>),
+    );
+}
+
+pub(super) fn join_fields(left: &Fields, right: &Fields, choice: Option<&bounds::Condition>) -> Fields {
+    let mut result = JoinedPrefixFields::default();
+    unsafe { join_prefix_fields(&mut left.iter(), &mut right.iter(), &mut result, choice, next_prefix_field, collect_prefix_field) };
+    result.output
 }

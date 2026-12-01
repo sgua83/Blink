@@ -660,6 +660,27 @@ impl BorrowOutputMerge {
     };
 }
 
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::common_prefix_borrow"]
+    fn b_common_prefix_borrow(output: BorrowOutputShape, left: BorrowOutputShape, right: BorrowOutputShape,
+        sources: BorrowOutputKey, inputs: BorrowOutputKey, calls: BorrowOutputKey,
+        possible: extern "C" fn(EdgeArgument) -> u32);
+}
+
+pub(super) fn common_prefix_borrow(left: &Borrow, right: &Borrow) -> Borrow {
+    extern "C" fn possible(when: EdgeArgument) -> u32 {
+        u32::from(when.possible())
+    }
+
+    let mut result = Borrow::default();
+    let BorrowOutputMerge { sources, inputs, calls, .. } = BorrowOutputMerge::OPERATIONS;
+    unsafe {
+        b_common_prefix_borrow(BorrowOutputShape::writable(&mut result), left.into(), right.into(),
+            sources, inputs, calls, possible);
+    }
+    result
+}
+
 #[repr(C)]
 struct BorrowOutputDrop {
     sources: unsafe extern "C" fn(*mut std::ffi::c_void),

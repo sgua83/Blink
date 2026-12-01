@@ -100,3 +100,16 @@ struct PrefixWrite { u32 start; u32 end; u32 present; };
 extern "C" u32 proves_domain(address scope, address rows, u64 count, cfn<PrefixRow,address,u64> read_row,
     PrefixRow required, u32 domain_bytes, address writes, cfn<PrefixWrite,address> next_write) on cpu
     requires nonzero(read_row) requires nonzero(next_write);
+
+struct PrefixEntry { address value; u32 word; };
+
+extern "C" void join_prefix_fields(address left, address right, address output, address choice,
+    cfn<PrefixEntry,address> next, cfn<void,address,u32,address,address,address> emit) on cpu
+    requires nonzero(next) requires nonzero(emit);
+
+extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape left, BorrowOutputShape right,
+    BorrowOutputKey sources, BorrowOutputKey inputs, BorrowOutputKey calls, cfn<u32,address> possible) on cpu
+    requires nonzero(output.sources.stride) requires nonzero(output.inputs.stride) requires nonzero(output.calls.stride)
+    requires nonzero(sources.compare) requires nonzero(inputs.compare) requires nonzero(calls.compare)
+    requires nonzero(sources.key) requires nonzero(inputs.key) requires nonzero(calls.key)
+    requires nonzero(possible);
