@@ -107,6 +107,7 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
         ("cpu_image", "library/blink/windows/cpu_image"),
         ("cpu_sort", "library/blink/windows/cpu_sort"),
         ("cpu_work", "library/blink/windows/work"),
+        ("text_core", "library/blink/text_core"),
     ] {
         for extension in ["b", "h"] {
             println!("cargo:rerun-if-changed=../../{source}.{extension}");
@@ -133,7 +134,6 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
             ("unicode_scalar", "../../library/blink/unicode_scalar"),
             ("path_core", "../../library/blink/windows/path_core"),
             ("process_core", "../../library/blink/windows/process_core"),
-            ("text_core", "../../library/blink/text_core"),
         ] {
             jobs.push(compile(
                 name,

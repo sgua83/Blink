@@ -5,13 +5,12 @@ use crate::{ast::Span, build::hash, codec::{Encode, Writer, record, variants}, i
 #[derive(Clone, Debug)]
 struct Position { line: usize, column: usize }
 record!(Position { line, column });
-impl Position {
-    fn capture(source: &str, offset: usize) -> Self {
-        let before = &source[..offset];
-        let start = before.rfind('\n').map_or(0, |at| at + 1);
-        Self { line: before.bytes().filter(|b| *b == b'\n').count() + 1,
-            column: before[start..].chars().count() + 1 }
+impl From<crate::ast::SourcePoint> for Position {
+    fn from(point: crate::ast::SourcePoint) -> Self {
+        Self { line: point.line, column: point.column }
     }
+}
+impl Position {
     fn json(&self) -> String {
         object(&[("line", self.line.to_string()), ("column", self.column.to_string())])
     }
@@ -21,8 +20,11 @@ pub(super) struct Range { span: Span, start: Option<Position>, end: Option<Posit
 record!(Range { span, start, end });
 impl Range {
     pub(super) fn capture(source: Option<&str>, span: Span) -> Self {
-        Self { span, start: source.map(|text| Position::capture(text, span.start)),
-            end: source.map(|text| Position::capture(text, span.end)) }
+        let (start, end) = source.map_or((None, None), |text| {
+            let coordinates = crate::ast::source_span(text, span);
+            (Some(coordinates.first.into()), Some(coordinates.last.into()))
+        });
+        Self { span, start, end }
     }
     pub(super) fn fields(&self) -> Vec<(&'static str, String)> {
         vec![("span_unit", text("utf8_byte")), ("span_range", text("half_open")),

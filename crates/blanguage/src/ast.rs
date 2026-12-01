@@ -22,13 +22,9 @@ pub struct Diagnostic {
 }
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let prefix = &self.source.text[..self.span.start.min(self.source.text.len())];
-        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
-        let start = prefix.rfind('\n').map_or(0, |i| i + 1);
-        let column = prefix[start..].chars().count() + 1;
-        let tail = &self.source.text[start..];
-        let end = tail.find('\n').map_or(tail.len(), |i| i);
-        let content = &tail[..end];
+        let SourceLine { point, line_end } = source_line(&self.source.text, self.span.start);
+        let (line, column) = (point.line, point.column);
+        let content = &self.source.text[point.line_start..line_end];
         write!(
             f,
             "{}:{line}:{column}: {}: {}\n  {content}\n  {}^",
@@ -50,6 +46,46 @@ impl Source {
             message: message.into(),
         })
     }
+}
+
+#[repr(C)]
+pub(crate) struct SourcePoint {
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    line_start: usize,
+}
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+pub(crate) struct SourceSpan {
+    pub(crate) first: SourcePoint,
+    pub(crate) last: SourcePoint,
+}
+
+#[repr(C)]
+struct SourceLine {
+    point: SourcePoint,
+    line_end: usize,
+}
+
+unsafe extern "C" {
+    #[cfg(feature = "compiler")]
+    #[link_name = "blink.text_core::source_span"]
+    fn resolve_span(input: *const u8, start: usize, end: usize) -> SourceSpan;
+    #[link_name = "blink.text_core::source_line"]
+    fn resolve_line(input: *const u8, count: usize, offset: usize) -> SourceLine;
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn source_span(text: &str, span: Span) -> SourceSpan {
+    let prefix = &text[..span.end];
+    let start = prefix[..span.start].len();
+    unsafe { resolve_span(prefix.as_ptr(), start, prefix.len()) }
+}
+
+fn source_line(text: &str, offset: usize) -> SourceLine {
+    let offset = text[..offset.min(text.len())].len();
+    unsafe { resolve_line(text.as_ptr(), text.len(), offset) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

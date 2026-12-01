@@ -9,11 +9,8 @@ pub struct SourceOrigin {
     pub(crate) definition: String,
 }
 fn text(value: &str) -> String { let mut out = String::new(); crate::json::string(&mut out, value); out }
-fn position(source: &str, offset: usize) -> String {
-    let before = &source[..offset];
-    let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
-    let start = before.rfind('\n').map_or(0, |at| at + 1);
-    let column = before[start..].chars().count() + 1;
+fn position(point: crate::ast::SourcePoint) -> String {
+    let (line, column) = (point.line, point.column);
     format!("{{\"line\":{line},\"column\":{column}}}")
 }
 impl SourceOrigin {
@@ -57,6 +54,7 @@ fn source_json(kind: &str, name_field: &str, name: &str, module: &str,
             DeclarationRepresentation::Source => "source", DeclarationRepresentation::CompiledInterface => "compiled_interface",
         })));
     }
+    let coordinates = crate::ast::source_span(&source.text, span);
     fields.extend([
         ("source_path", source.path.to_str().map_or_else(|| "null".into(), text)),
         ("source_sha256", text(&crate::build::hash::hex(&crate::build::hash::digest(source.text.as_bytes())))),
@@ -64,7 +62,7 @@ fn source_json(kind: &str, name_field: &str, name: &str, module: &str,
         ("span_unit", text("utf8_byte")), ("span_range", text("half_open")),
         ("start_byte", span.start.to_string()), ("end_byte", span.end.to_string()),
         ("column_unit", text("unicode_scalar")), ("position_base", "1".into()),
-        ("start", position(&source.text, span.start)), ("end", position(&source.text, span.end)),
+        ("start", position(coordinates.first)), ("end", position(coordinates.last)),
     ]);
     #[cfg(windows)] {
         use std::os::windows::ffi::OsStrExt;
@@ -135,9 +133,15 @@ pub struct SourceSite {
     pub(crate) syntax: SourceSyntax,
 }
 fn range_fields(source: Option<&str>, span: Span) -> String {
-    format!("\"span_unit\":\"utf8_byte\",\"span_range\":\"half_open\",\"start_byte\":{},\"end_byte\":{},\"column_unit\":\"unicode_scalar\",\"position_base\":1,\"start\":{},\"end\":{}",
-        span.start, span.end, source.map_or_else(|| "null".into(), |s| position(s, span.start)),
-        source.map_or_else(|| "null".into(), |s| position(s, span.end)))
+    let (start, end) = match source {
+        Some(text) => {
+            let coordinates = crate::ast::source_span(text, span);
+            (position(coordinates.first), position(coordinates.last))
+        }
+        None => ("null".into(), "null".into()),
+    };
+    format!("\"span_unit\":\"utf8_byte\",\"span_range\":\"half_open\",\"start_byte\":{},\"end_byte\":{},\"column_unit\":\"unicode_scalar\",\"position_base\":1,\"start\":{start},\"end\":{end}",
+        span.start, span.end)
 }
 impl InlineSite {
     pub fn origin(&self) -> Option<&SourceOrigin> { self.origin.as_deref() }
