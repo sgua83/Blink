@@ -222,7 +222,7 @@ extern "C" void range_set_restrict(address input,u64 count,cfn<BitRange,address,
 enum KnownProofSource : u32 { Unknown = 0; BooleanCondition = 1; SingletonRange = 2; ZeroCondition = 3; };
 struct KnownProofValue { u64 bits; KnownProofSource source; };
 
-extern "C" KnownProofValue proof_known_value(ScalarEncoding scalar, address ranges, u64 count,
+extern "C" KnownProofValue proof_known_value(u32 scalar_code, address ranges, u64 count,
     address condition, cfn<bool,address,u32> possible) on cpu requires nonzero(possible);
 
 extern "C" void range_set_without(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 value) on cpu

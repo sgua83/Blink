@@ -1,6 +1,5 @@
 //! Physical projections borrow original Fact fields until the synchronous consumer returns.
 use super::{Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, ValueIdentity, numeric_domain};
-use crate::builtin_types::ScalarEncoding;
 use std::{ffi::c_void, mem::MaybeUninit, ptr};
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
@@ -319,7 +318,6 @@ struct ProofDomainHost {
 #[repr(C)]
 struct ProofRefinementHost {
     domains: ProofDomainHost,
-    scalar: unsafe extern "C" fn(Borrowed) -> ScalarEncoding,
     deny: unsafe extern "C" fn(Slot, u32),
     range: unsafe extern "C" fn(Slot, u64, u64),
 }
@@ -342,7 +340,7 @@ unsafe extern "C" {
     fn b_bind_proof_domain(context: Slot, domain: Borrowed, host: ProofDomainHost);
     #[link_name = "bootstrap.condition_graph::refine_proof_fact"]
     fn b_refine_proof_fact(
-        context: Slot, scalar: ScalarEncoding, zero: u64, fact: Fields, host: ProofRefinementHost,
+        context: Slot, scalar: u32, fact: Fields, host: ProofRefinementHost,
     );
 }
 
@@ -377,10 +375,6 @@ unsafe extern "C" fn retain_domain(context: Slot, domain: Borrowed) {
     domains[state.component].insert(unsafe { *domain.cast::<IndexDomain>() });
 }
 
-unsafe extern "C" fn refinement_scalar(scalar: Borrowed) -> ScalarEncoding {
-    unsafe { (*scalar.cast::<Scalar>()).into() }
-}
-
 unsafe extern "C" fn deny_condition(context: Slot, branch: u32) {
     let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
     let conditions = &mut state.proof.conditions;
@@ -410,8 +404,8 @@ pub(super) fn refine(proof: &mut Proof, component: usize, scalar: Scalar, fact: 
     let mut state = Refinement { proof, component };
     unsafe {
         b_refine_proof_fact(
-            ptr::from_mut(&mut state).cast(), scalar.into(), scalar.order_bias(), Fields::from(fact),
-            ProofRefinementHost { domains: PROOF_DOMAINS, scalar: refinement_scalar,
+            ptr::from_mut(&mut state).cast(), scalar as u32, Fields::from(fact),
+            ProofRefinementHost { domains: PROOF_DOMAINS,
                 deny: deny_condition, range: restrict_range },
         );
     }

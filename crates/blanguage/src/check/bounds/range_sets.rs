@@ -477,13 +477,13 @@ unsafe extern "C" fn condition_possible(condition: Borrowed, side: u32) -> bool 
 
 unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::proof_known_value"]
-    fn proof_known_value(scalar: crate::builtin_types::ScalarEncoding, ranges: *const Range, count: usize,
+    fn proof_known_value(scalar: u32, ranges: *const Range, count: usize,
         condition: Borrowed, possible: Possible) -> KnownProofValue;
 }
 
 pub(super) fn known_value(scalar: Scalar, ranges: &[Range], condition: Option<&super::Condition>) -> KnownProofValue {
     let condition = condition.map_or(ptr::null(), |value| ptr::from_ref(value).cast());
-    unsafe { proof_known_value(scalar.into(), ranges.as_ptr(), ranges.len(), condition, condition_possible) }
+    unsafe { proof_known_value(scalar as u32, ranges.as_ptr(), ranges.len(), condition, condition_possible) }
 }
 
 pub(super) fn covers_element(

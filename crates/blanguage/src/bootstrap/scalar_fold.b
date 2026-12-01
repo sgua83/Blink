@@ -1547,8 +1547,9 @@ extern "C" void range_set_restrict(address input,u64 count,cfn<BitRange,address,
     range_set_project(input,count,get,output,push,RangeSetProjection(lower,upper,0u64,0));
 }
 
-extern "C" KnownProofValue proof_known_value(ScalarEncoding scalar, address ranges, u64 count,
+extern "C" KnownProofValue proof_known_value(u32 scalar_code, address ranges, u64 count,
         address condition, cfn<bool,address,u32> possible) on cpu requires nonzero(possible) {
+    ScalarEncoding scalar = scalar_encoding(scalar_code);
     KnownProofValue unknown = KnownProofValue(0u64, KnownProofSource::Unknown);
     if (scalar.kind == ScalarKind::Float) { return unknown; }
     if (scalar.kind == ScalarKind::Boolean) {
