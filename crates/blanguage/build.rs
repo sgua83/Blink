@@ -189,12 +189,17 @@ fn native_modules() -> Result<(), Box<dyn std::error::Error>> {
                 "build_digest" => &["text_core", "proof_facts", "declarations", "names"],
                 "stack_report" => &["names", "bindings"],
                 "spirv_observation" => &["bindings"],
-                "artifact_encoding" => &["spirv_observation", "bindings", "text_core"],
+                "artifact_encoding" => &["spirv_observation", "bindings", "text_core", "unicode_scalar"],
                 "export_output" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
                 }
                 "cli" => &["artifact_encoding", "export_output", "program_description"],
+                "x64_file" => {
+                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
+                    &["cli", "artifact_encoding", "number_text", "export_output", "host_sdk",
+                        "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
+                }
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
@@ -338,6 +343,7 @@ const MODULES: &[&str] = &[
     "export_output",
     "program_description",
     "cli",
+    "x64_file",
     "numeric_literal",
     "build_graph",
     "build_schedule",

@@ -1,47 +1,79 @@
-//! A file/range adapter; it does not infer instruction boundaries from a container format.
+//! Native argv, decoder and stdout adapters for the B x64 file command.
 use super::{Argument, CompileError};
-use std::{ffi::OsString, fmt::Write, path::Path};
+use std::{ffi::{OsString, c_void}, io::{self, Write}, os::windows::ffi::OsStrExt, ptr, slice};
 
-#[derive(Clone, Copy)]
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
 #[repr(C)]
-struct X64CommandLine {
-    error: CompileError,
-    error_index: usize,
-    ip: u64,
-    offset: u64,
-    length: u64,
-    has_length: u64,
+struct Bytes {
+    data: *const u8,
+    length: usize,
 }
 
 #[repr(C)]
-struct X64Range {
-    end: usize,
-    start_ip: u64,
+struct Sink {
+    context: *mut c_void,
+    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+}
+
+#[repr(C)]
+struct Host {
+    context: *mut c_void,
+    decode: unsafe extern "C" fn(*mut c_void, Bytes, u64, Sink) -> u32,
+    report: unsafe extern "C" fn(*mut c_void, Bytes),
+}
+
+#[repr(u32)]
+#[expect(dead_code, reason = "the B file command supplies the ABI discriminants")]
+enum Status {
+    Ready,
+    Argument,
+    System,
+    DecodeFailed,
+}
+
+#[repr(C)]
+struct Outcome {
+    argument: usize,
     error: CompileError,
+    status: Status,
+    native: u32,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.cli::parse_x64_arguments"]
-    fn parse_x64_arguments(arguments: *const Argument, count: usize) -> X64CommandLine;
-    #[link_name = "bootstrap.cli::resolve_x64_range"]
-    fn resolve_x64_range(line: X64CommandLine, file_size: usize) -> X64Range;
+    #[link_name = "bootstrap.x64_file::run_x64_file"]
+    fn run_x64_file(path: *const u16, units: usize, arguments: *const Argument, count: usize, host: Host) -> Outcome;
 }
 
-pub(super) fn print(args: &[OsString], arguments: &[Argument]) -> Result<(), Box<dyn std::error::Error>> {
-    let path = blanguage::canonicalize_source_path(Path::new(args.get(1).ok_or_else(|| CompileError::X64_USAGE.message(args, 0))?))?;
-    let line = unsafe { parse_x64_arguments(arguments.as_ptr(), arguments.len()) };
-    line.error.result(args, line.error_index)?;
-    let raw = std::fs::read(&path)?;
-    let range = unsafe { resolve_x64_range(line, raw.len()) };
-    range.error.result(args, line.error_index)?;
-    let offset = line.offset as usize;
-    // On success B returns an end in offset..=raw.len() for this same buffer.
-    let bytes = unsafe { raw.get_unchecked(offset..range.end) };
-    let length = bytes.len();
-    let ip = line.ip;
-    let decode = blanguage::native::instructions_json(bytes, range.start_ip)?;
-    let mut out = String::from("{\"kind\":\"x64_query\",");
-    crate::json::path(&mut out, "source_path", &path);
-    write!(&mut out, ",\"file_base_ip\":\"0x{ip:016x}\",\"offset_bytes\":{offset},\"length_bytes\":{length},\"decode\":{decode}}}").unwrap();
-    println!("{out}"); Ok(())
+pub(super) fn print(args: &[OsString], arguments: &[Argument]) -> Result {
+    let path = args.get(1).ok_or_else(|| CompileError::X64_USAGE.message(args, 0))?;
+    let units: Vec<u16> = path.encode_wide().chain([0]).collect();
+    let mut result: Result = Ok(());
+    let host = Host { context: ptr::from_mut(&mut result).cast(), decode, report };
+    let outcome = unsafe { run_x64_file(units.as_ptr(), units.len() - 1, arguments.as_ptr(), arguments.len(), host) };
+    match outcome.status {
+        Status::Argument => outcome.error.result(args, outcome.argument),
+        Status::System => Err(io::Error::from_raw_os_error(outcome.native as i32).into()),
+        Status::Ready | Status::DecodeFailed => result,
+    }
+}
+
+unsafe extern "C" fn decode(context: *mut c_void, input: Bytes, ip: u64, sink: Sink) -> u32 {
+    let bytes = unsafe { slice::from_raw_parts(input.data, input.length) };
+    match blanguage::native::instructions_json(bytes, ip) {
+        Ok(text) => {
+            unsafe { (sink.append)(sink.context, text.as_ptr(), text.len()); }
+            1
+        }
+        Err(error) => {
+            unsafe { *context.cast::<Result>() = Err(error.into()); }
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn report(context: *mut c_void, output: Bytes) {
+    let bytes = unsafe { slice::from_raw_parts(output.data, output.length) };
+    let result = io::stdout().lock().write_all(bytes);
+    unsafe { *context.cast::<Result>() = result.map_err(Into::into); }
 }

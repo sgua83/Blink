@@ -1,6 +1,7 @@
 module bootstrap.artifact_encoding;
 import bootstrap.spirv_observation;
 import blink.text_core;
+import blink.unicode_scalar;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -620,4 +621,78 @@ extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,addres
     release_artifact_bytes(body.data);
     ascii(sink,"]}");
     return X64Encoding::Ready;
+}
+
+struct WindowsText {
+    Buffer bytes;
+    bool valid;
+};
+
+u32 path_unit(address path,u64 index) on cpu {
+    return u32(unsafe_position<u16>(unsafe_address(address_bits(path) + index * 2u64)));
+}
+
+WindowsText encode_windows_text(address path,u64 units) on cpu {
+    Buffer bytes = Buffer(address(),0u64,0u64,false);
+    bool valid = true;
+    u64 index = 0u64;
+    while (index < units && !bytes.failed) {
+        u32 scalar = path_unit(path,index);
+        index += 1u64;
+        if (scalar >= 0xd800 && scalar <= 0xdbff && index < units) {
+            u32 low = path_unit(path,index);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
+                index += 1u64;
+            }
+        }
+        // Windows path identity includes unpaired surrogates. They have an
+        // encoded byte representation but cannot appear in JSON text.
+        if (!is_scalar(scalar)) { valid = false; }
+        Utf8Units encoding = utf8_units(scalar);
+        array<u8,4> encoded = array<u8,4>(u8(encoding.bits),u8(encoding.bits >> 8),
+            u8(encoding.bits >> 16),u8(encoding.bits >> 24));
+        append_encoded(address_of(bytes),address_of(encoded[0]),u64(encoding.length));
+    }
+    return WindowsText(bytes,valid);
+}
+
+extern "C" X64Report encode_x64_report(address path,u64 units,u64 ip,u64 offset,u64 start_ip,
+    EncodedBytes input,address context,cfn<u32,address,EncodedBytes,u64,ArtifactSink> decode) on cpu
+    requires nonzero(decode) {
+    WindowsText name = encode_windows_text(path,units);
+    if (name.bytes.failed) {
+        release_artifact_bytes(name.bytes.data);
+        return X64Report(EncodedBytes(address(),0u64),X64Encoding::NoMemory);
+    }
+    Buffer output = Buffer(address(),0u64,0u64,false);
+    ArtifactSink sink = ArtifactSink(address_of(output),c_function(append_encoded));
+    EncodedBytes text = EncodedBytes(name.bytes.data,name.bytes.length);
+    ascii(sink,"{\"kind\":\"x64_query\",\"source_path\":");
+    if (name.valid) { json_string(sink,text); }
+    else { ascii(sink,"null"); }
+    ascii(sink,",\"source_path_encoded_bytes\":");
+    json_hex(sink,text);
+    release_artifact_bytes(name.bytes.data);
+    ascii(sink,",\"file_base_ip\":");
+    json_address(sink,ip);
+    ascii(sink,",\"offset_bytes\":");
+    decimal(sink,offset);
+    ascii(sink,",\"length_bytes\":");
+    decimal(sink,input.length);
+    ascii(sink,",\"decode\":");
+    if (output.failed) {
+        release_artifact_bytes(output.data);
+        return X64Report(EncodedBytes(address(),0u64),X64Encoding::NoMemory);
+    }
+    if (decode(context,input,start_ip,sink) == 0) {
+        release_artifact_bytes(output.data);
+        return X64Report(EncodedBytes(address(),0u64),X64Encoding::DecodeFailed);
+    }
+    ascii(sink,"}\n");
+    if (output.failed) {
+        release_artifact_bytes(output.data);
+        return X64Report(EncodedBytes(address(),0u64),X64Encoding::NoMemory);
+    }
+    return X64Report(EncodedBytes(output.data,output.length),X64Encoding::Ready);
 }

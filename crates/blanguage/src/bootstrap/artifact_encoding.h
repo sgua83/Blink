@@ -152,3 +152,14 @@ extern "C" void write_x64_instruction(X64InstructionView view,u64 ordinal,Artifa
 
 extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,address,ArtifactSink,u64> next,
     u64 ip,u64 bytes,ArtifactSink sink) on cpu requires nonzero(next) requires nonzero(sink.append);
+
+struct X64Report {
+    EncodedBytes bytes;
+    X64Encoding status;
+};
+
+// The path borrows its original Windows UTF-16 units, excluding NUL.
+// The caller releases the successful report with release_artifact_bytes.
+extern "C" X64Report encode_x64_report(address path,u64 units,u64 ip,u64 offset,u64 start_ip,
+    EncodedBytes input,address context,cfn<u32,address,EncodedBytes,u64,ArtifactSink> decode) on cpu
+    requires nonzero(decode);
