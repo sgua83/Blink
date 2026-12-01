@@ -6,12 +6,15 @@ struct Node {
  address data_values; address owned_values; address layout; address ty;
  u32 low; u32 high;
 };
+// Reference nodes borrow their type component count in data and external identities
+// in sources/source_values, or the constant base in second.
+struct ReferenceWord { u32 offset; u32 size; };
 struct Host {
  cfn<Node,address> inspect;
  cfn<u64,address,u64,u32> word;
  cfn<u32,u32,address,address> equal;
  cfn<u32,address,u64,address,u64> source_equal;
- cfn<u32,Node,Node> reference_overlap;
+ cfn<ReferenceWord,address,address,u64> reference_word;
  cfn<address,address> storage;
  cfn<void,address,u64> append_component;
  cfn<void,address,u64,u32> append_element;
@@ -26,7 +29,7 @@ struct Host {
     requires nonzero(argument2.word)
     requires nonzero(argument2.equal)
     requires nonzero(argument2.source_equal)
-    requires nonzero(argument2.reference_overlap)
+    requires nonzero(argument2.reference_word)
     requires nonzero(argument2.storage)
     requires nonzero(argument2.append_component)
     requires nonzero(argument2.append_element)
@@ -46,7 +49,7 @@ struct Host {
     requires nonzero(argument2.word)
     requires nonzero(argument2.equal)
     requires nonzero(argument2.source_equal)
-    requires nonzero(argument2.reference_overlap)
+    requires nonzero(argument2.reference_word)
     requires nonzero(argument2.storage)
     requires nonzero(argument2.append_component)
     requires nonzero(argument2.append_element)
@@ -70,7 +73,7 @@ struct Host {
     requires nonzero(argument2.word)
     requires nonzero(argument2.equal)
     requires nonzero(argument2.source_equal)
-    requires nonzero(argument2.reference_overlap)
+    requires nonzero(argument2.reference_word)
     requires nonzero(argument2.storage)
     requires nonzero(argument2.append_component)
     requires nonzero(argument2.append_element)
@@ -90,7 +93,7 @@ struct Host {
     requires nonzero(argument2.word)
     requires nonzero(argument2.equal)
     requires nonzero(argument2.source_equal)
-    requires nonzero(argument2.reference_overlap)
+    requires nonzero(argument2.reference_word)
     requires nonzero(argument2.storage)
     requires nonzero(argument2.append_component)
     requires nonzero(argument2.append_element)
@@ -116,7 +119,7 @@ extern "C" u32 has_owned(address place,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -137,7 +140,7 @@ extern "C" u32 positions(address output,address place,u32 owned,Host host) on cp
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -158,7 +161,7 @@ extern "C" u32 components(address output,address place,address owner,Host host) 
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -179,7 +182,7 @@ extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)

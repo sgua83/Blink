@@ -8,7 +8,7 @@ extern "C" u32 has_owned(address place,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -31,7 +31,7 @@ extern "C" u32 fill_borrowed(address borrow,address data,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -56,7 +56,7 @@ extern "C" u32 positions(address output,address place,u32 owned,Host host) on cp
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -108,7 +108,7 @@ u32 map_words(address output,Node selected,Node root,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -142,7 +142,7 @@ extern "C" u32 map_positions(address root,address data,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -173,7 +173,7 @@ extern "C" u32 selected_positions(address selected,address data,Host host) on cp
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -198,7 +198,7 @@ extern "C" u32 components(address output,address place,address owner,Host host) 
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -236,7 +236,7 @@ u32 common_words(Node a,Node b,Host host) on cpu
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -260,12 +260,69 @@ u64 i=0u64;
  }
  return 0;
 }
+const u32 REFERENCE_ABSOLUTE = 16;
+const u32 REFERENCE_VALUES = 32;
+
+u32 common_sources(Node left, Node right, Host host) on cpu
+    requires nonzero(host.source_equal) {
+ u64 i = 0u64;
+ while (i < left.sources) {
+  u64 j = 0u64;
+  while (j < right.sources) {
+   if (host.source_equal(left.source_values, i, right.source_values, j) != 0) { return 1; }
+   j += 1u64;
+  }
+  i += 1u64;
+ }
+ return 0;
+}
+
+u32 reference_overlap(Node a, Node b, Host host) on cpu
+    requires nonzero(host.equal)
+    requires nonzero(host.source_equal)
+    requires nonzero(host.reference_word) {
+ Node first = a;
+ Node second = b;
+ u64 distance = 0u64;
+ if ((a.flags & REFERENCE_ABSOLUTE) != 0 && (b.flags & REFERENCE_ABSOLUTE) != 0) {
+  if (a.second > b.second) {
+   first = b;
+   second = a;
+  }
+  distance = second.second - first.second;
+ } else if (host.equal(0, a.primary, b.primary) == 0) {
+  if ((a.flags & REFERENCE_VALUES) == 0 || (b.flags & REFERENCE_VALUES) == 0 || common_sources(a, b, host) == 0) {
+   return 0;
+  }
+ }
+ u64 first_count = first.data < first.words ? first.data : first.words;
+ u64 second_count = second.data < second.words ? second.data : second.words;
+ u64 i = 0u64;
+ while (i < first_count) {
+  ReferenceWord field = host.reference_word(first.ty, first.word_values, i);
+  u64 begin = u64(field.offset);
+  u64 end = begin + u64(field.size);
+  // Nothing at or beyond the farther base can intersect this field.
+  if (distance < end) {
+   u64 j = 0u64;
+   while (j < second_count) {
+    ReferenceWord other = host.reference_word(second.ty, second.word_values, j);
+    u64 other_begin = distance + u64(other.offset);
+    if (begin < other_begin + u64(other.size) && other_begin < end) { return 1; }
+    j += 1u64;
+   }
+  }
+  i += 1u64;
+ }
+ return 0;
+}
+
 extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.inspect)
     requires nonzero(host.word)
     requires nonzero(host.equal)
     requires nonzero(host.source_equal)
-    requires nonzero(host.reference_overlap)
+    requires nonzero(host.reference_word)
     requires nonzero(host.storage)
     requires nonzero(host.append_component)
     requires nonzero(host.append_element)
@@ -282,15 +339,9 @@ extern "C" u32 overlaps(address a,address b,Host host) on cpu
     requires nonzero(host.position_count)
     requires nonzero(host.position_equal) {
 Node left=host.inspect(a);Node right=host.inspect(b);
- if(left.kind==0&&right.kind==0){return host.reference_overlap(left,right);}
+ if(left.kind==0&&right.kind==0){return reference_overlap(left,right,host);}
  if(left.kind==1&&right.kind==1){
-  u64 i=0u64;u32 found=0;
-  while(i<left.sources&&found==0){
-   u64 j=0u64;
-   while(j<right.sources){if(host.source_equal(left.source_values,i,right.source_values,j)!=0){found=1;break;}j+=1u64;}
-   i+=1u64;
-  }
-  return found!=0&&left.high>=right.low&&right.high>=left.low&&common_words(left,right,host)!=0 ? 1 : 0;
+  return common_sources(left,right,host)!=0&&left.high>=right.low&&right.high>=left.low&&common_words(left,right,host)!=0 ? 1 : 0;
  }
  if(left.kind==7){return overlaps(left.primary,host.storage(b),host);}
  if(right.kind==7){return overlaps(host.storage(a),right.primary,host);}

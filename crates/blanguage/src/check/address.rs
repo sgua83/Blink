@@ -2874,27 +2874,6 @@ impl PartialEq for ReferenceAddress {
         }
     }
 }
-impl ReferenceAddress {
-    pub(super) fn overlaps(&self, ty: &Ty, words: &[u32], other: &Self, other_ty: &Ty, other_words: &[u32]) -> bool {
-        let (base, other_base) = match (self, other) {
-            (Self::External { identity: Identity::Constant(a), .. },
-             Self::External { identity: Identity::Constant(b), .. }) => (u128::from(*a), u128::from(*b)),
-            (Self::External { identity: Identity::Value(a), .. },
-             Self::External { identity: Identity::Value(b), .. })
-                if a.iter().any(|identity| b.contains(identity)) => (0, 0),
-            _ if self == other => (0, 0),
-            _ => return false,
-        };
-        ty.components.iter().zip(words).any(|((scalar, _), word)| {
-            let begin = base + u128::from(*word);
-            other_ty.components.iter().zip(other_words).any(|((other_scalar, _), other_word)| {
-                let other_begin = other_base + u128::from(*other_word);
-                begin < other_begin + u128::from(other_scalar.size())
-                    && other_begin < begin + u128::from(scalar.size())
-            })
-        })
-    }
-}
 pub(super) fn resource_metadata(ty:&Ty,resources:Vec<Vec<usize>>)->Vec<std::ops::Range<u32>> {
     resources.into_iter().map(|fields|{
         let(mut offset,mut ty)=(0,ty);
