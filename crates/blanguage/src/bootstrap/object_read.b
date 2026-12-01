@@ -3,6 +3,7 @@ import blink.windows.coff;
 import bootstrap.metadata_read;
 import bootstrap.bindings;
 import bootstrap.coff;
+import bootstrap.native_import;
 import bootstrap.names;
 import bootstrap.build_digest;
 import blink.text_core;
@@ -1123,7 +1124,7 @@ struct ObjectRelocationSink {
     cfn<u32,address,ReadBytes,u32> binding;
     u32 native;
     address groups;
-    cfn<void,address,BindingKey> emit_import;
+    address imports;
 };
 ObjectRelocationStatus read_object_relocations(
     ReadBytes input, ObjectRows rows, ObjectSymbols symbols, read ObjectSection row, ObjectRelocationSink sink
@@ -1150,10 +1151,10 @@ ObjectRelocationStatus read_object_relocations(
         if(sink.consume!=cfn<void,address,u64,u64,u32,ObjectTarget>()){
             sink.consume(sink.context,row.mapped-1u64,record.offset,kind,target);
         }
-        if(target.kind==1u64&&sink.emit_import!=cfn<void,address,BindingKey>()){
+        if(target.kind==1u64&&sink.imports!=address()){
             BindingKey key=BindingKey(BindingBytes(target.dll.bytes,target.dll.length),
                 BindingBytes(target.name.bytes,target.name.length));
-            sink.emit_import(sink.context,key);
+            if(!collect_import(sink.imports,key)){return ObjectRelocationStatus(0,24);}
         }
         if(sink.groups!=address()){
             host_group_append(sink.groups,row.mapped-1u64,record.offset,kind,target);
@@ -1369,7 +1370,7 @@ RestoreObjectStatus restore_rows(RestoreSource source, RestoreObjectSink sink,
         ObjectSection row = unsafe_position<ObjectSection>(slot);
         if (row.mapped != 0u64) {
             ObjectRelocationSink relocation=ObjectRelocationSink(sink.context,sink.relocation,sink.bind_import,
-                native ? 1 : 0,address(),cfn<void,address,BindingKey>());
+                native ? 1 : 0,address(),address());
             let status=read_object_relocations(source.input,rows,symbols,row,relocation);
             if (status.format != 0 || status.object != 0) {
                 return RestoreObjectStatus(status.format, status.object, 0);
@@ -1435,9 +1436,9 @@ HostArchiveStatus host_module_error(u32 format,u32 error) on cpu {
 HostArchiveStatus emit_host_reader(ReadBytes input,ReadBytes headers,ObjectParts parts,ReadSymbols table,
     ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime,HostArchiveSink sink,address groups,
     inout address exports) on cpu
-    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group) {
-    ObjectRelocationSink output=ObjectRelocationSink(sink.import_context,cfn<void,address,u64,u64,u32,ObjectTarget>(),
-        cfn<u32,address,ReadBytes,u32>(),0,groups,sink.emit_import);
+    requires nonzero(sink.whole) requires nonzero(sink.group) {
+    ObjectRelocationSink output=ObjectRelocationSink(address(),cfn<void,address,u64,u64,u32,ObjectTarget>(),
+        cfn<u32,address,ReadBytes,u32>(),0,groups,sink.imports);
     u64 index=0u64;
     while(index<rows.count){
         ObjectSection row=row_at(rows,index);
@@ -1467,7 +1468,7 @@ HostArchiveStatus emit_host_reader(ReadBytes input,ReadBytes headers,ObjectParts
 
 HostArchiveStatus read_host_symbols(ReadBytes input,ReadBytes headers,ObjectParts parts,ReadSymbols table,
     ObjectRows rows,ObjectSymbols symbols,address definitions,BindingBytes runtime,HostArchiveSink sink) on cpu
-    requires nonzero(sink.symbol_name) requires nonzero(sink.emit_import)
+    requires nonzero(sink.symbol_name)
     requires nonzero(sink.whole) requires nonzero(sink.group) {
     ObjectScanStatus scan=object_symbols(input,table,symbols.values,definitions,rows.count,sink.names,sink.symbol_name);
     if(scan.complete==0){return host_module_error(scan.error,0);}
@@ -1494,7 +1495,7 @@ HostArchiveStatus read_host_symbols(ReadBytes input,ReadBytes headers,ObjectPart
 HostArchiveStatus read_host_rows(ReadBytes input,ReadBytes headers,u64 format,BindingBytes runtime,
     HostArchiveSink sink,ObjectRows rows) on cpu
     requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
-    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group) {
+    requires nonzero(sink.whole) requires nonzero(sink.group) {
     ObjectParts parts=ObjectParts(empty_bytes(),empty_bytes(),0u64);
     ReadSymbols table=ReadSymbols(empty_bytes(),0u64,0u64,0);
     ObjectScanStatus scan=object_sections(input,headers,rows.values,parts,table,sink.names,sink.section_name);
@@ -1517,7 +1518,7 @@ HostArchiveStatus read_host_rows(ReadBytes input,ReadBytes headers,u64 format,Bi
 extern "C" HostArchiveStatus read_host_archive(ReadBytes input,ReadBytes headers,u64 format,
     BindingBytes runtime,HostArchiveSink sink) on cpu
     requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
-    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group) {
+    requires nonzero(sink.whole) requires nonzero(sink.group) {
     u64 count=headers.length/40u64;
     address sections=malloc(count*size_of<ObjectSection>());
     if(sections==address()){return host_input_error(0,24);}

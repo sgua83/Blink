@@ -243,7 +243,7 @@ impl<'a> Member<'a> {
     }
 
     pub(crate) fn append_host_members(
-        self, imports: &mut Vec<coff::ImportKey<'a>>, members: &mut Vec<HostMember<'a>>,
+        self, imports: &mut coff::NativeImports<'a>, members: &mut Vec<HostMember<'a>>,
     ) -> Result<()> {
         let module = coff::Reader::new(self.bytes)
             .and_then(|reader| reader.append_host_members(self.name, imports, members))

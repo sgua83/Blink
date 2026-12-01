@@ -2,7 +2,7 @@
 use super::{Result, Selected, resources::Generated};
 use crate::{
     file_bytes::{FileBytes, HostWriteResult, host_path},
-    object::{Archive, ImportKey, LinkSectionBytes, encode_native, encode_native_with_imports},
+    object::{Archive, LinkSectionBytes, NativeImports, encode_native, encode_native_with_imports},
 };
 use std::{
     ffi::{OsStr, c_void},
@@ -352,7 +352,7 @@ struct LinkHost<'a, 'code> {
     import_library: bool,
     id: String,
     filename: Vec<u16>,
-    imports: Vec<ImportKey<'a>>,
+    imports: NativeImports<'a>,
     bytes: Vec<u8>,
     arguments: Vec<u16>,
     error: Result<()>,
@@ -375,7 +375,7 @@ impl LinkHost<'_, '_> {
                     return Ok(None);
                 }
                 // The host archive and the MSVC inputs share one import-slot producer.
-                self.bytes = super::imports::archive_with_imports(&[], std::mem::take(&mut self.imports))?;
+                self.bytes = std::mem::take(&mut self.imports).append_archive(&[])?;
                 "imports.lib".into()
             }
             MsvcInputKind::Resources => {
@@ -460,7 +460,7 @@ pub(super) fn link(
     let mut host = LinkHost {
         archive_objects: objects.iter(), objects, binding, tools: &tools, output, names: &names,
         sdk: sdk.as_ref().map(|sdk| sdk.root.as_path()), stack_reserve, import_library,
-        id, filename: Vec::new(), imports: Vec::new(), bytes: Vec::new(),
+        id, filename: Vec::new(), imports: NativeImports::default(), bytes: Vec::new(),
         arguments: Vec::new(), error: Ok(()),
     };
     let request = MsvcLinkRequest {

@@ -62,17 +62,16 @@ unsafe extern "C" {
     fn host_release_symbols(symbols: *mut c_void);
     #[link_name = "bootstrap.object_read::read_host_archive"]
     fn read_host_archive(input: ReadBytes, headers: ReadBytes, format: u64, runtime: BindingBytes,
-        sink: HostArchiveSink<'_>) -> HostArchiveStatus;
+        sink: HostArchiveSink) -> HostArchiveStatus;
 }
 
 #[repr(C)]
-struct HostArchiveSink<'a> {
+struct HostArchiveSink {
     names: *mut c_void,
     section_name: ValidateObjectName,
     symbol_name: ValidateSymbolName,
     context: *mut c_void,
-    import_context: *mut c_void,
-    emit_import: EmitImport<'a>,
+    imports: *mut c_void,
     whole: unsafe extern "C" fn(*mut c_void, *mut c_void, HostBuildSection, bool),
     group: unsafe extern "C" fn(*mut c_void, HostCoffMember) -> bool,
 }
@@ -126,7 +125,7 @@ unsafe extern "C" fn emit_member(context: *mut c_void, member: HostCoffMember) -
 
 pub(super) fn append<'a>(
     bytes: &'a [u8], headers: &[u8], name: &'a str,
-    imports: &mut Vec<ImportKey<'a>>, members: &mut Vec<HostMember<'a>>,
+    imports: &mut NativeImports<'a>, members: &mut Vec<HostMember<'a>>,
 ) -> Result<bool> {
     let mut invalid = None::<std::str::Utf8Error>;
     let mut sink = HostMemberSink { input: bytes, name, output: members, error: Ok(()) };
@@ -138,7 +137,7 @@ pub(super) fn append<'a>(
                 names: std::ptr::from_mut(&mut invalid).cast(),
                 section_name: validate_object_name, symbol_name: validate_symbol_name,
                 context: std::ptr::from_mut(&mut sink).cast(),
-                import_context: std::ptr::from_mut(imports).cast(), emit_import: collect_import,
+                imports: imports.slot(),
                 whole: emit_whole, group: emit_member,
             },
         )

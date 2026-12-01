@@ -31,7 +31,7 @@ struct CoffPlan {CoffInput input;CoffLayout layout;CoffBindingSource binding;};
 struct CoffWork {
     address context;
     cfn<void,address,CoffPlan> consume;
-    address import_context;cfn<void,address,BindingKey> emit_import;
+    address imports;
 };
 extern "C" u32 with_output(CoffSource source,CoffWork work) on cpu
     requires nonzero(source.next_definition) requires nonzero(work.consume);

@@ -57,8 +57,7 @@ struct HostArchiveSink {
     cfn<u32,address,ReadBytes> section_name;
     cfn<u32,address,ReadBytes,u64> symbol_name;
     address context;
-    address import_context;
-    cfn<void,address,BindingKey> emit_import;
+    address imports;
     cfn<void,address,address,HostBuildSection,bool> whole;
     cfn<bool,address,HostCoffMember> group;
 };
@@ -67,7 +66,7 @@ struct HostArchiveStatus {ArchiveExportScan scan;u32 object;HostBuildError build
 extern "C" HostArchiveStatus read_host_archive(ReadBytes input,ReadBytes headers,u64 format,
     BindingBytes runtime,HostArchiveSink sink) on cpu
     requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
-    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group);
+    requires nonzero(sink.whole) requires nonzero(sink.group);
 struct RestoreRelocations { address values; u64 count; };
 struct RestoreSource {
     ReadBytes input;

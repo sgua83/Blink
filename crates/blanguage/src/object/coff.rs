@@ -60,16 +60,15 @@ struct CoffSource {
     read_relocation: Option<ReadRelocationView>,
 }
 #[repr(C)]
-struct CoffWork<'a> {
+struct CoffWork {
     context: *mut c_void,
     consume: unsafe extern "C" fn(*mut c_void, CoffOutput<'_>),
-    import_context: *mut c_void,
-    emit_import: Option<EmitImport<'a>>,
+    imports: *mut c_void,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.coff::with_output"]
-    fn coff_with_output(source: CoffSource, work: CoffWork<'_>) -> CoffError;
+    fn coff_with_output(source: CoffSource, work: CoffWork) -> CoffError;
     #[link_name = "bootstrap.coff::write"]
     fn coff_write(plan: &CoffOutput<'_>, output: *mut u8, stack: MetadataObjectHost);
     #[link_name = "bootstrap.coff::relocation_symbol"]
@@ -85,23 +84,6 @@ struct BindingBytes { bytes: *const u8, length: usize }
 impl BindingBytes {
     fn new(bytes: &[u8]) -> Self { Self { bytes: bytes.as_ptr(), length: bytes.len() } }
 }
-// The key borrows the typed names in the selected relocation owner.
-#[repr(C)]
-pub(crate) struct ImportKey<'a> {
-    dll: BindingBytes,
-    symbol: BindingBytes,
-    source: std::marker::PhantomData<&'a str>,
-}
-
-impl<'a> ImportKey<'a> {
-    fn text(bytes: BindingBytes) -> &'a str {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes.bytes, bytes.length)) }
-    }
-
-    pub(crate) fn dll(&self) -> &'a str { Self::text(self.dll) }
-    pub(crate) fn symbol(&self) -> &'a str { Self::text(self.symbol) }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BindingDefinition { name: BindingBytes, section: u64, value: u64, function: u64 }
@@ -142,8 +124,6 @@ unsafe extern "C" fn borrow_relocation(records: *const c_void, index: usize) -> 
     };
     BindingRelocation { offset: relocation.offset as u64, kind: relocation.kind, target, value, section, name, dll }
 }
-
-type EmitImport<'a> = unsafe extern "C" fn(*mut c_void, ImportKey<'a>);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -294,12 +274,8 @@ struct ObjectTarget<'a> {
 impl<'a> ObjectTarget<'a> {
     // Only import targets have both ranges. B splits the already validated
     // primary name at a UTF-8 boundary, and both ranges borrow the reader input.
-    unsafe fn import_key(&self) -> ImportKey<'a> {
-        ImportKey {
-            dll: self.dll.as_binding(),
-            symbol: self.name.as_binding(),
-            source: std::marker::PhantomData,
-        }
+    unsafe fn import_names(&self) -> (&'a str, &'a str) {
+        unsafe { (validated_text(self.dll), validated_text(self.name)) }
     }
 }
 #[repr(C)]
@@ -786,7 +762,7 @@ pub(super) fn with_native(
 
 pub(crate) fn encode_native_with_imports<'a>(
     name: &str, source: &'a [Section<SectionData<LinkSectionBytes<'_>>>], declared: &'a [Definition],
-    imports: &mut Vec<ImportKey<'a>>,
+    imports: &mut NativeImports<'a>,
 ) -> Result<Vec<u8>> {
     with_sections(
         name, source.len(), 0,
@@ -794,10 +770,6 @@ pub(crate) fn encode_native_with_imports<'a>(
         declared.len(), declared.iter().map(BindingDefinition::from),
         Some(borrow_relocation), Some(imports), owned_output,
     )
-}
-
-unsafe extern "C" fn collect_import<'a>(context: *mut c_void, key: ImportKey<'a>) {
-    unsafe { &mut *context.cast::<Vec<ImportKey<'a>>>() }.push(key);
 }
 
 enum CoffPayload<'a> {
@@ -844,7 +816,7 @@ impl CoffSectionView {
 fn with_sections<'a>(
     name: &str, bound_count: usize, extra_count: usize, sections: impl Iterator<Item = CoffSectionView>,
     definition_count: usize, definitions: impl Iterator<Item = BindingDefinition>,
-    read_relocation: Option<ReadRelocationView>, imports: Option<&mut Vec<ImportKey<'a>>>,
+    read_relocation: Option<ReadRelocationView>, imports: Option<&mut NativeImports<'a>>,
     finish: impl FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let section_count = bound_count + extra_count;
@@ -886,7 +858,7 @@ where
 fn encode_coff<'a, S, D, F>(
     name: &str, physical: *mut CoffSectionView, section_count: usize, bound_count: usize, sections: Option<S>,
     definition_count: usize, definitions: D, read_relocation: Option<ReadRelocationView>,
-    imports: Option<&mut Vec<ImportKey<'a>>>, finish: F,
+    imports: Option<&mut NativeImports<'a>>, finish: F,
 ) -> Result<Vec<u8>>
 where
     S: Iterator<Item = CoffSectionView>,
@@ -900,13 +872,10 @@ where
         name: BindingBytes::new(name.as_bytes()), sections: physical, section_count, bound_count, definition_count,
         next_section, next_definition: CoffContext::<S, D, F>::definition, read_relocation,
     };
-    let (import_context, emit_import): (*mut c_void, Option<EmitImport<'a>>) = match imports {
-        Some(imports) => (std::ptr::from_mut(imports).cast(), Some(collect_import)),
-        None => (std::ptr::null_mut(), None),
-    };
     let work = CoffWork {
         context: std::ptr::from_mut(&mut context).cast(),
-        consume: CoffContext::<S, D, F>::consume, import_context, emit_import,
+        consume: CoffContext::<S, D, F>::consume,
+        imports: imports.map_or(std::ptr::null_mut(), NativeImports::slot),
     };
     match unsafe { coff_with_output(source, work) } {
         CoffError::None => context.result.unwrap(),
@@ -1090,7 +1059,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
     }
     /// Native archives additionally consume the actual DLL import relocations.
     pub(super) fn append_host_members(
-        &self, name: &'a str, imports: &mut Vec<ImportKey<'a>>, members: &mut Vec<HostMember<'a>>,
+        &self, name: &'a str, imports: &mut NativeImports<'a>, members: &mut Vec<HostMember<'a>>,
     ) -> Result<bool> {
         host::append(self.bytes.as_ref(), self.headers, name, imports, members)
     }
@@ -1396,8 +1365,8 @@ impl<'input, Bytes: super::ReadSection> ObjectOwner<'_, 'input, Bytes> {
         let target = match value.kind {
             ObjectTargetKind::Section => Target::Section(value.section, value.value as u32),
             ObjectTargetKind::Import => {
-                let key = unsafe { value.import_key() };
-                Target::Import(Import { dll: key.dll().to_owned(), name: key.symbol().to_owned() })
+                let (dll, name) = unsafe { value.import_names() };
+                Target::Import(Import { dll: dll.to_owned(), name: name.to_owned() })
             }
             ObjectTargetKind::Symbol => Target::Symbol(unsafe { validated_text(value.name) }.to_owned()),
         };
@@ -1513,4 +1482,4 @@ pub(super) mod facts;
 mod host;
 pub(super) use host::HostSymbols;
 mod native_import;
-pub(crate) use native_import::member as native_import_member;
+pub(crate) use native_import::NativeImports;

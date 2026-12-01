@@ -3,15 +3,11 @@ use super::*;
 use crate::object::static_library::MemberView;
 
 #[repr(C)]
-struct NativeImportInput { dll: BindingBytes, name: BindingBytes, runtime: BindingBytes }
-
-#[repr(C)]
 struct NativeImportMemberName {
     bytes: *const u8,
     length: usize,
     slot_start: usize,
     slot_end: usize,
-    error: u64,
 }
 
 impl NativeImportMemberName {
@@ -21,24 +17,28 @@ impl NativeImportMemberName {
     }
 }
 
-impl Drop for NativeImportMemberName {
-    fn drop(&mut self) {
-        if !self.bytes.is_null() {
-            unsafe { release_member(self.bytes); }
-        }
-    }
+#[repr(C)]
+struct NativeImportView {
+    name: NativeImportMemberName,
+    sections: *mut CoffSectionView,
+    count: usize,
+    module: BindingBytes,
+    slot: BindingDefinition,
 }
 
-type Emit = unsafe extern "C" fn(*mut c_void, *mut CoffSectionView, usize, BindingBytes, BindingDefinition);
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.native_import::build_member"]
-    fn build_member(input: NativeImportInput, context: *mut c_void, emit: Emit) -> NativeImportMemberName;
+    #[link_name = "bootstrap.native_import::build_members"]
+    fn build_members(
+        rows: *mut c_void, runtime: BindingBytes, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, NativeImportView) -> bool,
+    ) -> u64;
+    #[link_name = "bootstrap.native_import::release_imports"]
+    fn release_imports(rows: *mut c_void);
     #[link_name = "bootstrap.native_import::release_member"]
     fn release_member(bytes: *const u8);
 }
 
-pub(crate) struct NativeImportMember {
+pub(super) struct NativeImportMember {
     name: NativeImportMemberName,
     bytes: Vec<u8>,
 }
@@ -50,34 +50,68 @@ impl NativeImportMember {
     }
 }
 
-unsafe extern "C" fn emit(
-    output: *mut c_void, sections: *mut CoffSectionView, count: usize,
-    module: BindingBytes, slot: BindingDefinition,
-) {
-    // B keeps its section rows and the module name alive through this call.
-    let module = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(module.bytes, module.length))
-    };
-    let bytes = encode_coff(
-        module, sections, count, count, None::<std::iter::Empty<CoffSectionView>>,
-        1, std::iter::once(slot), None, None, owned_output,
-    );
-    unsafe { *output.cast::<Option<Result<Vec<u8>>>>() = Some(bytes); }
+impl Drop for NativeImportMember {
+    fn drop(&mut self) {
+        unsafe { release_member(self.name.bytes); }
+    }
 }
 
-pub(crate) fn member(import: ImportKey<'_>) -> Result<NativeImportMember> {
-    let input = NativeImportInput {
-        dll: BindingBytes::new(import.dll().as_bytes()),
-        name: BindingBytes::new(import.symbol().as_bytes()),
-        runtime: BindingBytes::new(crate::application::RUNTIME_LIBRARY.as_bytes()),
-    };
-    let mut bytes: Option<Result<Vec<u8>>> = None;
-    let name = unsafe { build_member(input, std::ptr::from_mut(&mut bytes).cast(), emit) };
-    match name.error {
-        0 => (),
-        1 => return Err("原生导入材料超出COFF格式范围".into()),
-        2 => return Err("无法为原生导入成员分配内存".into()),
-        code => return Err(format!("原生导入布局失败 {code}").into()),
+struct Members {
+    values: Vec<NativeImportMember>,
+    result: Result<()>,
+}
+
+unsafe extern "C" fn emit(output: *mut c_void, object: NativeImportView) -> bool {
+    let output = unsafe { &mut *output.cast::<Members>() };
+    // B keeps its rows and name alive for the synchronous COFF write.
+    let module = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(object.module.bytes, object.module.length)) };
+    match encode_coff(
+        module, object.sections, object.count, object.count, None::<std::iter::Empty<CoffSectionView>>,
+        1, std::iter::once(object.slot), None, None, owned_output,
+    ) {
+        Ok(bytes) => {
+            output.values.push(NativeImportMember { name: object.name, bytes });
+            true
+        }
+        Err(error) => {
+            output.result = Err(error);
+            false
+        }
     }
-    Ok(NativeImportMember { name, bytes: bytes.expect("native COFF encoder completed")? })
+}
+
+/// B owns the key rows, which borrow the original relocations for 'a.
+#[derive(Default)]
+pub(crate) struct NativeImports<'a> {
+    rows: *mut c_void,
+    source: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl NativeImports<'_> {
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_null() }
+
+    pub(super) fn slot(&mut self) -> *mut c_void {
+        std::ptr::from_mut(&mut self.rows).cast()
+    }
+
+    pub(crate) fn append_archive(self, members: &[HostMember<'_>]) -> Result<Vec<u8>> {
+        let mut output = Members { values: Vec::new(), result: Ok(()) };
+        let runtime = BindingBytes::new(crate::application::RUNTIME_LIBRARY.as_bytes());
+        let code = unsafe { build_members(self.rows, runtime, std::ptr::from_mut(&mut output).cast(), emit) };
+        output.result?;
+        match code {
+            0 => (),
+            1 => return Err("原生导入材料超出COFF格式范围".into()),
+            2 => return Err("无法为原生导入成员分配内存".into()),
+            code => return Err(format!("原生导入布局失败 {code}").into()),
+        }
+        let views = members.iter().map(HostMember::view).chain(output.values.iter().map(NativeImportMember::view));
+        crate::object::library_bytes(views)
+    }
+}
+
+impl Drop for NativeImports<'_> {
+    fn drop(&mut self) {
+        unsafe { release_imports(self.rows); }
+    }
 }
