@@ -1,7 +1,7 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
 use super::graph::ProviderBindings;
 use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, object::{Kind, Object}, parser, syntax};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, ffi::c_void, mem, path::{Path, PathBuf}, ptr, sync::Arc};
 pub(super) enum ProviderInterface<'a> {
     Unit(&'a Arc<syntax::Module>),
     Object(&'a Object),
@@ -15,7 +15,69 @@ struct CapturedBody {
     implementation: Option<Arc<syntax::Module>>,
     imports: Arc<[String]>,
 }
-type Sources = BTreeMap<std::path::PathBuf, ast::Result<SourceInput>>;
+struct SourceFile {
+    path: PathBuf,
+    input: ast::Result<SourceInput>,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Sources {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+// Capture mutates the table before sharing it. All entries are Send + Sync
+// and workers only borrow them through the frozen table.
+unsafe impl Send for Sources {}
+unsafe impl Sync for Sources {}
+
+const SOURCE_FILE_BYTES: u32 = size_of::<SourceFile>() as u32;
+
+type SourceOrder = unsafe extern "C" fn(*const PathBuf, *const SourceFile) -> i32;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.capture_inputs::capture_source_file"]
+    fn capture_source_file(owner: &mut Sources, path: *mut PathBuf, bytes: u32, compare: SourceOrder,
+        read_file: unsafe extern "C" fn(*mut SourceFile, *mut PathBuf)) -> *mut SourceFile;
+    #[link_name = "bootstrap.capture_inputs::find_source_file"]
+    fn find_source_file(owner: &Sources, path: *const PathBuf, bytes: u32, compare: SourceOrder) -> *const SourceFile;
+    #[link_name = "bootstrap.capture_inputs::release_source_files"]
+    fn release_source_files(owner: &mut Sources, bytes: u32, destroy: unsafe extern "C" fn(*mut SourceFile));
+}
+
+unsafe extern "C" fn compare_source_path(path: *const PathBuf, record: *const SourceFile) -> i32 {
+    unsafe { (*path).cmp(&(*record).path) as i32 }
+}
+
+unsafe extern "C" fn load_source(record: *mut SourceFile, path: *mut PathBuf) {
+    let path = unsafe { mem::take(&mut *path) };
+    let input = crate::read(&path).and_then(parser::parse)
+        .map(|interface| SourceInput { interface: Arc::new(interface), body: None });
+    unsafe { record.write(SourceFile { path, input }); }
+}
+
+unsafe extern "C" fn drop_source(record: *mut SourceFile) {
+    unsafe { ptr::drop_in_place(record); }
+}
+
+impl Sources {
+    fn capture(&mut self, mut header: PathBuf) -> &mut ast::Result<SourceInput> {
+        let record = unsafe { capture_source_file(self, &mut header, SOURCE_FILE_BYTES, compare_source_path, load_source) };
+        unsafe { &mut (*record).input }
+    }
+
+    fn get(&self, header: &PathBuf) -> Option<&ast::Result<SourceInput>> {
+        let record = unsafe { find_source_file(self, header, SOURCE_FILE_BYTES, compare_source_path) };
+        unsafe { record.as_ref() }.map(|record| &record.input)
+    }
+}
+
+impl Drop for Sources {
+    fn drop(&mut self) { unsafe { release_source_files(self, SOURCE_FILE_BYTES, drop_source) }; }
+}
 type Interfaces<T> = BTreeMap<String, BTreeMap<Arc<str>, T>>;
 type CapturedInterface = (Arc<syntax::Module>, Option<Arc<[String]>>);
 
@@ -43,15 +105,7 @@ impl Capture {
     }
 
     fn source_input(&mut self, path: &Path) -> &mut ast::Result<SourceInput> {
-        use std::collections::btree_map::Entry;
-        match self.sources.entry(crate::source_path::with_extension(path, u16::from(b'h'))) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let input = crate::read(entry.key()).and_then(parser::parse)
-                    .map(|interface| SourceInput { interface: Arc::new(interface), body: None });
-                entry.insert(input)
-            }
-        }
+        self.sources.capture(crate::source_path::with_extension(path, u16::from(b'h')))
     }
 
     pub(super) fn capture(

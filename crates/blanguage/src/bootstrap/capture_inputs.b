@@ -1,6 +1,7 @@
 module bootstrap.capture_inputs;
 import bootstrap.names;
 import bootstrap.declarations;
+import bootstrap.proof_facts;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
@@ -118,4 +119,32 @@ extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes
     if (host.provider(host.context,name)==0 || find(visited,name)!=address()) { return 1; }
     u32 result=capture_branch(host,visited,name);
     return result==1 ? 2 : result;
+}
+
+extern "C" address capture_source_file(address owner, address path, u32 bytes,
+    cfn<i32,address,address> compare, cfn<void,address,address> read_file) on cpu
+    requires nonzero(compare) requires nonzero(read_file) {
+    let stride = size_of<OrderedNode>() + u64(bytes);
+    let place = ordered_tree_seek(owner, stride, path, compare);
+    if (place.entry != address()) { return place.entry; }
+    let slot = ordered_tree_insert_slot(owner, stride, place.parent, place.order);
+    read_file(slot, path);
+    return slot;
+}
+
+extern "C" address find_source_file(address owner, address path, u32 bytes,
+    cfn<i32,address,address> compare) on cpu requires nonzero(compare) {
+    return ordered_tree_seek(owner, size_of<OrderedNode>() + u64(bytes), path, compare).entry;
+}
+
+extern "C" void release_source_files(address owner, u32 bytes, cfn<void,address> destroy) on cpu
+    requires nonzero(destroy) {
+    let stride = size_of<OrderedNode>() + u64(bytes);
+    FactCursor cursor = ordered_tree_cursor(owner, stride);
+    address slot = ordered_tree_step(owner, stride, address_of(cursor), 0);
+    while (slot != address()) {
+        destroy(slot);
+        slot = ordered_tree_step(owner, stride, address_of(cursor), 0);
+    }
+    fact_tree_clear(owner);
 }

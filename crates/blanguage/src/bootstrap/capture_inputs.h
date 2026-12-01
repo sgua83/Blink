@@ -19,3 +19,11 @@ extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
     requires nonzero(host.open) requires nonzero(host.bind)
     requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.provider);
+
+extern "C" address capture_source_file(address owner, address path, u32 bytes,
+    cfn<i32,address,address> compare, cfn<void,address,address> read_file) on cpu
+    requires nonzero(compare) requires nonzero(read_file);
+extern "C" address find_source_file(address owner, address path, u32 bytes,
+    cfn<i32,address,address> compare) on cpu requires nonzero(compare);
+extern "C" void release_source_files(address owner, u32 bytes, cfn<void,address> destroy) on cpu
+    requires nonzero(destroy);
