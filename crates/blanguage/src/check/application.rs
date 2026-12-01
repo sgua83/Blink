@@ -4077,60 +4077,7 @@ impl Builder<'_> {
         let captured = args.iter().zip(&params).filter_map(|(argument, parameter)| {
             match argument { Argument::BorrowedData(data) => Some((parameter.access, data)), _ => None }
         }).collect::<Vec<_>>();
-        let mut prefix_requirements = Vec::new();
-        fn count_fields(
-            ty: &Ty, base: u32, facts: &prefix::Fields, visit: &mut impl FnMut(u32, &view::Borrow),
-        ) {
-            if facts.range(base..base + ty.size).next().is_none() {
-                return;
-            }
-            for (_, relative, field) in &ty.fields {
-                let word = base + relative;
-                if let Some(fact) = facts.get(&word) && field.as_ref() == &Ty::scalar(Scalar::U32) {
-                    visit(word, fact);
-                } else if !field.fields.is_empty() {
-                    count_fields(field, word, facts, visit);
-                }
-            }
-        }
-        fn domain_regions(
-            resource: &view::Borrow, ty: &Ty, requirement: PrefixRelation, known: &view::Borrow,
-            path: &bounds::Clause, selected: &mut Vec<usize>, out: &mut Vec<PrefixRelation>,
-        ) {
-            let projected = view::Borrow::projection(resource.clone(), selected.clone());
-            if prefix::covers(known, &projected, path) {
-                out.push(requirement);
-                return;
-            }
-            let base = requirement.domain_region.map_or(0, |(start, _)| start);
-            for (index, (_, offset, field)) in ty.fields.iter().enumerate() {
-                selected.push(index);
-                let region = PrefixRelation {
-                    domain_region: Some((base + offset, field.size)),
-                    ..requirement
-                };
-                domain_regions(resource, field, region, known, path, selected, out);
-                selected.pop();
-            }
-        }
-        for (binding, (access, count)) in captured.iter().enumerate() {
-            if count.count != Some(1) || !access.reads() || count.prefixes.is_empty() {
-                continue;
-            }
-            let (base, ty) = count.element_layout();
-            count_fields(ty, base, &count.prefixes, &mut |word, known| {
-                let count = PrefixCount { binding, word: word - base };
-                for (domain, (_, data)) in captured.iter().enumerate() {
-                    if domain != binding {
-                        domain_regions(&prefix::domain(data), data.element_layout().1,
-                            PrefixRelation { domain, domain_region: None, count },
-                            known, &self.path, &mut Vec::new(), &mut prefix_requirements);
-                    }
-                }
-            });
-        }
-        prefix_requirements.sort();
-        prefix_requirements.dedup();
+        let prefix_requirements = prefix::captured_requirements(&captured, &self.path);
 
         let mut length_requirements = Vec::new();
         let mut groups: Vec<usize> = Vec::new();

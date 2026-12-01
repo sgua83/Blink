@@ -5,6 +5,7 @@ import bootstrap.clause_storage;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
@@ -433,4 +434,119 @@ extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape
     common_prefix_edges(output.sources, left.sources, right.sources, sources, possible);
     common_prefix_edges(output.inputs, left.inputs, right.inputs, inputs, possible);
     common_prefix_edges(output.calls, left.calls, right.calls, calls, possible);
+}
+
+struct CapturedCounter { usize binding; address fact; u32 word; };
+struct CapturedCounters { address entries; usize count; usize capacity; };
+
+address captured_counter_at(address counters, usize index) on cpu {
+    return unsafe_address(address_bits(counters) + index * size_of<CapturedCounter>());
+}
+
+void add_captured_counter(inout CapturedCounters counters, CapturedCounter counter) on cpu {
+    if (counters.count == counters.capacity) {
+        let capacity = counters.capacity == 0u64 ? 8u64 : counters.capacity * 2u64;
+        let bytes = capacity * size_of<CapturedCounter>();
+        let entries = counters.entries == address() ? HeapAlloc(GetProcessHeap(), 0, bytes)
+            : HeapReAlloc(GetProcessHeap(), 0, counters.entries, bytes);
+        if (entries == address()) { abort(); }
+        counters.entries = entries;
+        counters.capacity = capacity;
+    }
+    unsafe_position<CapturedCounter>(captured_counter_at(counters.entries, counters.count)) = counter;
+    counters.count += 1u64;
+}
+
+void capture_counter_fields(address context, usize binding, address ty, u32 base, u32 start,
+    inout CapturedCounters counters, CapturedHost host) on cpu
+    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.counter_type)
+    requires nonzero(host.has_fact) requires nonzero(host.fact) {
+    let shape = host.type_layout(ty);
+    if (shape.fields == 0u64 || host.has_fact(context, binding, start, start + shape.bytes) == 0) { return; }
+    usize field_index = 0u64;
+    while (field_index < shape.fields) {
+        let field = host.field(ty, field_index);
+        let word = start + field.offset;
+        let fact = host.fact(context, binding, word);
+        if (fact != address() && host.counter_type(field.ty) != 0) {
+            add_captured_counter(counters, CapturedCounter(binding, fact, word - base));
+        } else {
+            capture_counter_fields(context, binding, field.ty, base, word, counters, host);
+        }
+        field_index += 1u64;
+    }
+}
+
+void finish_captured_counter(address entries, usize index, inout usize active) on cpu {
+    active -= 1u64;
+    let current = captured_counter_at(entries, index);
+    let last = captured_counter_at(entries, active);
+    let finished = unsafe_position<CapturedCounter>(current);
+    unsafe_position<CapturedCounter>(current) = unsafe_position<CapturedCounter>(last);
+    unsafe_position<CapturedCounter>(last) = finished;
+}
+
+extern "C" void collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
+    requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
+    requires nonzero(host.counter_type) requires nonzero(host.has_fact) requires nonzero(host.fact)
+    requires nonzero(host.project) {
+    CapturedCounters counters = CapturedCounters(address(), 0u64, 0u64);
+    usize binding = 0u64;
+    while (binding < count) {
+        let parameter = host.capture(context, binding);
+        if (parameter.readable_single != 0) {
+            capture_counter_fields(context, binding, parameter.ty, parameter.base, parameter.base, counters, host);
+        }
+        binding += 1u64;
+    }
+    if (counters.count == 0u64) { return; }
+    usize domain = 0u64;
+    while (domain < count) {
+        usize active = counters.count;
+        usize index = 0u64;
+        while (index < active) {
+            let item = unsafe_position<CapturedCounter>(captured_counter_at(counters.entries, index));
+            if (item.binding == domain) {
+                finish_captured_counter(counters.entries, index, active);
+            } else {
+                index += 1u64;
+            }
+        }
+        if (active != 0u64) {
+            let layout = host.capture(context, domain);
+            let region = CapturedRegion(domain, layout.ty, 0, 0);
+            host.project(context, address(), 0u64, CapturedVisit(region, counters.entries, active));
+        }
+        domain += 1u64;
+    }
+    HeapFree(GetProcessHeap(), 0, counters.entries);
+}
+
+extern "C" void collect_captured_region(address context, address resource, address path, CapturedVisit visit,
+    CapturedHost host, CoverageHost coverage) on cpu
+    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project) requires nonzero(host.emit)
+    requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
+    requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
+    requires nonzero(coverage.unconditional) requires nonzero(coverage.implied) {
+    let region = visit.region;
+    let shape = host.type_layout(region.ty);
+    usize active = visit.count;
+    usize index = 0u64;
+    while (index < active) {
+        let item = unsafe_position<CapturedCounter>(captured_counter_at(visit.counters, index));
+        if (covers_application(item.fact, resource, path, coverage) != 0) {
+            host.emit(context, PrefixRow(region.domain, item.binding, region.start, shape.bytes, item.word, region.projected));
+            finish_captured_counter(visit.counters, index, active);
+        } else {
+            index += 1u64;
+        }
+    }
+    if (active == 0u64) { return; }
+    usize field_index = 0u64;
+    while (field_index < shape.fields) {
+        let field = host.field(region.ty, field_index);
+        let child = CapturedRegion(region.domain, field.ty, region.start + field.offset, 1);
+        host.project(context, resource, field_index, CapturedVisit(child, visit.counters, active));
+        field_index += 1u64;
+    }
 }

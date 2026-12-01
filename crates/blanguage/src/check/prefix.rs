@@ -1,5 +1,6 @@
 //! 函数类型作用域持有域关系与真实完成效果；模块只交接原输入／输出能力。
 use super::*;
+use std::borrow::Cow;
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -650,17 +651,18 @@ unsafe extern "C" {
     ) -> u32;
 }
 
+const COVERAGE_HOST: CoverageHost = CoverageHost {
+    borrow_edges: coverage_edges,
+    source: coverage_source,
+    same_source: coverage_equal,
+    input_order: coverage_order,
+    call_order: coverage_order,
+    unconditional: coverage_unconditional,
+    implied: coverage_implied,
+};
+
 pub(super) fn covers(known: &view::Borrow, required: &view::Borrow, path: &bounds::Clause) -> bool {
-    let host = CoverageHost {
-        borrow_edges: coverage_edges,
-        source: coverage_source,
-        same_source: coverage_equal,
-        input_order: coverage_order,
-        call_order: coverage_order,
-        unconditional: coverage_unconditional,
-        implied: coverage_implied,
-    };
-    unsafe { covers_application(known, required, path, host) != 0 }
+    unsafe { covers_application(known, required, path, COVERAGE_HOST) != 0 }
 }
 
 pub(super) fn holds_domain(builder: &Builder<'_>, required: PrefixRelation) -> bool {
@@ -726,4 +728,115 @@ pub(super) fn join_fields(left: &Fields, right: &Fields, choice: Option<&bounds:
     let mut result = JoinedPrefixFields::default();
     unsafe { join_prefix_fields(&mut left.iter(), &mut right.iter(), &mut result, choice, next_prefix_field, collect_prefix_field) };
     result.output
+}
+
+#[repr(C)]
+struct CapturedLayout { ty: *const Ty, base: u32, readable_single: u32 }
+
+#[repr(C)]
+struct CapturedType { fields: usize, bytes: u32 }
+
+#[repr(C)]
+struct CapturedField { ty: *const Ty, offset: u32 }
+
+#[repr(C)]
+struct CapturedRegion { domain: usize, ty: *const Ty, start: u32, projected: u32 }
+
+#[repr(C)]
+struct CapturedVisit { region: CapturedRegion, counters: *mut c_void, count: usize }
+
+#[repr(C)]
+struct CapturedHost {
+    capture: unsafe extern "C" fn(*const c_void, usize) -> CapturedLayout,
+    type_layout: extern "C" fn(&Ty) -> CapturedType,
+    field: extern "C" fn(&Ty, usize) -> CapturedField,
+    counter_type: unsafe extern "C" fn(*const Ty) -> u32,
+    has_fact: unsafe extern "C" fn(*const c_void, usize, u32, u32) -> u32,
+    fact: unsafe extern "C" fn(*const c_void, usize, u32) -> *const view::Borrow,
+    project: unsafe extern "C" fn(*const c_void, *const view::Borrow, usize, CapturedVisit),
+    emit: unsafe extern "C" fn(*const c_void, PrefixRow),
+}
+
+struct CapturedPrefixes<'a> {
+    parameters: &'a [(Access, &'a application::DataReference)],
+    path: &'a bounds::Clause,
+    output: *mut Vec<PrefixRelation>,
+}
+
+impl CapturedPrefixes<'_> {
+    const HOST: CapturedHost = CapturedHost {
+        capture: Self::capture,
+        type_layout: Self::type_layout,
+        field: Self::field,
+        counter_type,
+        has_fact: Self::has_fact,
+        fact: Self::fact,
+        project: Self::project,
+        emit: Self::emit,
+    };
+
+    unsafe extern "C" fn capture(context: *const c_void, binding: usize) -> CapturedLayout {
+        let context = unsafe { &*context.cast::<Self>() };
+        let (access, data) = context.parameters[binding];
+        let (base, ty) = data.element_layout();
+        CapturedLayout { ty, base, readable_single: u32::from(data.count == Some(1) && access.reads()) }
+    }
+
+    extern "C" fn type_layout(ty: &Ty) -> CapturedType {
+        CapturedType { fields: ty.fields.len(), bytes: ty.size }
+    }
+
+    extern "C" fn field(ty: &Ty, index: usize) -> CapturedField {
+        let (_, offset, ty) = &ty.fields[index];
+        CapturedField { ty: ty.as_ref(), offset: *offset }
+    }
+
+    unsafe extern "C" fn has_fact(context: *const c_void, binding: usize, start: u32, end: u32) -> u32 {
+        let context = unsafe { &*context.cast::<Self>() };
+        let facts = &context.parameters[binding].1.prefixes;
+        u32::from(facts.range(start..end).next().is_some())
+    }
+
+    unsafe extern "C" fn fact(context: *const c_void, binding: usize, word: u32) -> *const view::Borrow {
+        let context = unsafe { &*context.cast::<Self>() };
+        context.parameters[binding].1.prefixes.get(&word).map_or(std::ptr::null(), std::ptr::from_ref)
+    }
+
+    unsafe extern "C" fn project(context: *const c_void, parent: *const view::Borrow, field: usize, visit: CapturedVisit) {
+        let input = unsafe { &*context.cast::<Self>() };
+        let resource = if let Some(parent) = unsafe { parent.as_ref() } {
+            Cow::Owned(view::Borrow::projection(parent.clone(), vec![field]))
+        } else {
+            let data = input.parameters[visit.region.domain].1;
+            let root = view::resource_borrow_ref(&data.data);
+            if data.projection.is_empty() { root }
+            else { Cow::Owned(view::Borrow::projection(root.into_owned(), data.projection.clone())) }
+        };
+        unsafe { collect_captured_region(context, &resource, input.path, visit, Self::HOST, COVERAGE_HOST) };
+    }
+
+    unsafe extern "C" fn emit(context: *const c_void, row: PrefixRow) {
+        let context = unsafe { &*context.cast::<Self>() };
+        unsafe { &mut *context.output }.push(row.into());
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::collect_captured_prefixes"]
+    fn collect_captured_prefixes(context: *const c_void, count: usize, host: CapturedHost);
+
+    #[link_name = "bootstrap.prefix_facts::collect_captured_region"]
+    fn collect_captured_region(
+        context: *const c_void, resource: &view::Borrow, path: &bounds::Clause,
+        visit: CapturedVisit, host: CapturedHost, coverage: CoverageHost,
+    );
+}
+
+pub(super) fn captured_requirements(parameters: &[(Access, &application::DataReference)], path: &bounds::Clause) -> Vec<PrefixRelation> {
+    let mut result = Vec::new();
+    let context = CapturedPrefixes { parameters, path, output: &mut result };
+    unsafe { collect_captured_prefixes(std::ptr::from_ref(&context).cast(), parameters.len(), CapturedPrefixes::HOST) };
+    result.sort();
+    result.dedup();
+    result
 }

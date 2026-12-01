@@ -113,3 +113,31 @@ extern "C" void common_prefix_borrow(BorrowOutputShape output, BorrowOutputShape
     requires nonzero(sources.compare) requires nonzero(inputs.compare) requires nonzero(calls.compare)
     requires nonzero(sources.key) requires nonzero(inputs.key) requires nonzero(calls.key)
     requires nonzero(possible);
+
+struct CapturedLayout { address ty; u32 base; u32 readable_single; };
+struct CapturedType { usize fields; u32 bytes; };
+struct CapturedField { address ty; u32 offset; };
+struct CapturedRegion { u64 domain; address ty; u32 start; u32 projected; };
+struct CapturedVisit { CapturedRegion region; address counters; usize count; };
+struct CapturedHost {
+    cfn<CapturedLayout,address,usize> capture;
+    cfn<CapturedType,address> type_layout;
+    cfn<CapturedField,address,usize> field;
+    cfn<u32,address> counter_type;
+    cfn<u32,address,usize,u32,u32> has_fact;
+    cfn<address,address,usize,u32> fact;
+    cfn<void,address,address,usize,CapturedVisit> project;
+    cfn<void,address,PrefixRow> emit;
+};
+
+extern "C" void collect_captured_prefixes(address context, usize count, CapturedHost host) on cpu
+    requires nonzero(host.capture) requires nonzero(host.type_layout) requires nonzero(host.field)
+    requires nonzero(host.counter_type) requires nonzero(host.has_fact) requires nonzero(host.fact)
+    requires nonzero(host.project);
+
+extern "C" void collect_captured_region(address context, address resource, address path, CapturedVisit visit,
+    CapturedHost host, CoverageHost coverage) on cpu
+    requires nonzero(host.type_layout) requires nonzero(host.field) requires nonzero(host.project) requires nonzero(host.emit)
+    requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
+    requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
+    requires nonzero(coverage.unconditional) requires nonzero(coverage.implied);
