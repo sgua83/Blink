@@ -1,5 +1,9 @@
 module bootstrap.lexer;
 
+extern "C" address realloc(address rows, u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address rows) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
 u32 byte_at(address source, u64 at) on cpu {
     return u32(unsafe_position<u8>(unsafe_address(address_bits(source) + at)));
 }
@@ -31,12 +35,26 @@ bool single_operator(u32 value) on cpu {
         || value == 47 || value == 37 || value == 33 || value == 61 || value == 60
         || value == 62 || value == 38 || value == 124 || value == 94 || value == 126;
 }
-void token(address output, u64 index, u64 start, u64 end) on cpu {
-    unsafe_position<TokenSpan>(unsafe_address(address_bits(output) + index * 16u64)) = TokenSpan(start,end);
+struct TokenBuffer { TokenSpans tokens; u64 capacity; };
+
+void token(inout TokenBuffer output, u64 start, u64 end) on cpu {
+    if (output.tokens.count == output.capacity) {
+        let capacity = output.capacity == 0u64 ? 16u64 : output.capacity * 2u64;
+        let rows = realloc(output.tokens.rows, capacity * size_of<TokenSpan>());
+        if (rows == address()) { abort(); }
+        output.tokens.rows = rows;
+        output.capacity = capacity;
+    }
+    let slot = unsafe_address(address_bits(output.tokens.rows) + output.tokens.count * size_of<TokenSpan>());
+    unsafe_position<TokenSpan>(slot) = TokenSpan(start, end);
+    output.tokens.count += 1u64;
 }
-extern "C" ScanResult scan(address source, u64 length, address tokens) on cpu {
+
+extern "C" void release_tokens(address rows) on cpu { free(rows); }
+
+extern "C" ScanResult scan(address source, u64 length) on cpu {
+    TokenBuffer output = TokenBuffer(TokenSpans(address(), 0u64), 0u64);
     u64 at = 0u64;
-    u64 count = 0u64;
     while (at < length) {
         u64 start = at;
         u32 c = byte_at(source,at);
@@ -50,7 +68,7 @@ extern "C" ScanResult scan(address source, u64 length, address tokens) on cpu {
             while (at + 1u64 < length && !(byte_at(source,at) == 42 && byte_at(source,at+1u64) == 47)) {
                 at += 1u64;
             }
-            if (at + 1u64 >= length) { return ScanResult(0u64,start,at,1); }
+            if (at + 1u64 >= length) { return ScanResult(output.tokens,start,at,1); }
             at += 2u64;
             continue;
         }
@@ -60,12 +78,12 @@ extern "C" ScanResult scan(address source, u64 length, address tokens) on cpu {
                 if (byte_at(source,at) == 92) { at += 1u64; }
                 at += 1u64;
             }
-            if (at >= length) { return ScanResult(0u64,start,length,3); }
+            if (at >= length) { return ScanResult(output.tokens,start,length,3); }
             at += 1u64;
         } else if (alphabetic(c) || c == 95) {
             at += 1u64;
             while (at < length && word(byte_at(source,at))) { at += 1u64; }
-            if (removed_word(source,start,at)) { return ScanResult(0u64,start,at,4); }
+            if (removed_word(source,start,at)) { return ScanResult(output.tokens,start,at,4); }
         } else if (digit(c) || c == 46 && at + 1u64 < length && digit(byte_at(source,at+1u64))) {
             bool hexadecimal = c == 48 && at + 1u64 < length && byte_at(source,at+1u64) == 120;
             at += 1u64;
@@ -84,10 +102,9 @@ extern "C" ScanResult scan(address source, u64 length, address tokens) on cpu {
         } else if (at + 1u64 < length && double_operator(c,byte_at(source,at+1u64))) {
             at += 2u64;
         } else if (single_operator(c)) { at += 1u64; }
-        else { return ScanResult(0u64,start,start+1u64,2); }
-        token(tokens,count,start,at);
-        count += 1u64;
+        else { return ScanResult(output.tokens,start,start+1u64,2); }
+        token(output, start, at);
     }
-    token(tokens,count,at,at);
-    return ScanResult(count+1u64,0u64,0u64,0);
+    token(output, at, at);
+    return ScanResult(output.tokens,0u64,0u64,0);
 }

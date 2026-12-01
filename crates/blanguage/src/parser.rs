@@ -1,7 +1,7 @@
 use crate::{
     ast::{Diagnostic,Result,Source,Span},
     syntax::{self,wire},
-    lexer::{self,Token},
+    lexer::{self,Tokens},
 };
 
 pub fn parse(source:Source)->Result<syntax::Module>{
@@ -21,9 +21,9 @@ pub(crate) fn type_query(source:Source)->Result<syntax::Type>{
     let ty=host.invoke(|input,state|unsafe{b_type_query(input,state)})?;
     Ok(host.storage.finish(ty.offset))
 }
-// The host owns Source, lexer tokens and the unpublished B store for one call.
-// All cursor movement and syntax production belong to the B parser.
-struct ParseHost{source:Source,tokens:Vec<Token>,storage:syntax::Builder}
+// The host keeps the source and the native token and syntax storage alive
+// until the B parser finishes the call.
+struct ParseHost{source:Source,tokens:Tokens,storage:syntax::Builder}
 impl ParseHost{
     fn new(source:Source)->Result<Self>{
         let tokens=lexer::lex(&source)?;
@@ -31,7 +31,7 @@ impl ParseHost{
         Ok(Self{source,tokens,storage})
     }
     fn invoke<T>(&mut self,call:impl FnOnce(&ParseInputs,&mut ParseState)->T)->Result<T>{
-        let input=ParseInputs{source:self.source.text.as_ptr(),tokens:self.tokens.as_mut_ptr(),count:self.tokens.len()as u64,storage:self.storage.raw_for_parser()};
+        let input=ParseInputs{source:self.source.text.as_ptr(),tokens:self.tokens.rows,count:self.tokens.count,storage:self.storage.raw_for_parser()};
         let mut state=ParseState{at:0,error:no_error()};
         let value=call(&input,&mut state);
         if state.error.kind!=0{return Err(parse_error(&state,&self.source,&self.storage));}
@@ -42,7 +42,7 @@ impl ParseHost{
 #[derive(Clone,Copy)]
 struct ParseError{kind:u32,detail:u32,storage:wire::StorageError,cleanup:wire::StorageError,span:wire::Span,expected:wire::Text}
 #[repr(C)]
-struct ParseInputs{source:*const u8,tokens:*mut Token,count:u64,storage:*mut std::ffi::c_void}
+struct ParseInputs{source:*const u8,tokens:*mut Span,count:u64,storage:*mut std::ffi::c_void}
 #[repr(C)]
 struct ParseState{at:u64,error:ParseError}
 #[repr(C)]

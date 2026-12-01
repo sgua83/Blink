@@ -1,13 +1,14 @@
-use crate::ast::*;
+use crate::ast::{Result, Source, Span};
 
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug)]
-pub struct Token {
-    pub span: Span,
+#[repr(C)]
+pub(crate) struct Tokens {
+    pub(crate) rows: *mut Span,
+    pub(crate) count: u64,
 }
-impl Token {
-    pub fn text<'a>(&self, source: &'a Source) -> &'a str {
-        &source.text[self.span.start..self.span.end]
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        unsafe { release_tokens(self.rows) };
     }
 }
 
@@ -23,27 +24,23 @@ enum ScanError {
 }
 #[repr(C)]
 struct ScanResult {
-    count: usize,
+    tokens: Tokens,
     start: usize,
     end: usize,
     error: ScanError,
 }
 unsafe extern "C" {
     #[link_name = "bootstrap.lexer::scan"]
-    fn scan(source: *const u8, length: usize, tokens: *mut Token) -> ScanResult;
+    fn scan(source: *const u8, length: usize) -> ScanResult;
+    #[link_name = "bootstrap.lexer::release_tokens"]
+    fn release_tokens(rows: *mut Span);
 }
-pub fn lex(source: &Source) -> Result<Vec<Token>> {
-    // Every non-EOF token consumes at least one byte. B writes into this
-    // caller-owned storage synchronously and retains neither address.
-    let mut out = Vec::<Token>::with_capacity(source.text.len() + 1);
-    let result = unsafe { scan(source.text.as_ptr(), source.text.len(), out.as_mut_ptr()) };
+
+pub(crate) fn lex(source: &Source) -> Result<Tokens> {
+    let result = unsafe { scan(source.text.as_ptr(), source.text.len()) };
     let span = Span { start: result.start, end: result.end };
     let (code, message) = match result.error {
-        ScanError::None => {
-            // The scanner initialized exactly count C-layout spans, including EOF.
-            unsafe { out.set_len(result.count); }
-            return Ok(out);
-        }
+        ScanError::None => return Ok(result.tokens),
         ScanError::BlockComment => ("B001", "块注释没有结束"),
         ScanError::SourceCharacter => ("B002", "不支持的源字符；标识符使用 ASCII，中文可写在文本字面量或注释中"),
         ScanError::QuotedString => ("B003", "字符串没有结束"),
