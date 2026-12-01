@@ -1,4 +1,5 @@
 module bootstrap.build_digest;
+import bootstrap.declarations;
 
 // The caller borrows the input and owns the 32 output bytes.
 extern "C" void sha256(address input,u64 length,address output) on cpu;
@@ -90,10 +91,9 @@ extern "C" u32 matches_object_reuse(u64 declarations, u32 imported, ReferenceHos
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.query) requires nonzero(reuse.load_runtime);
 
-struct SourceFile {
-    address source; DigestField name; DigestField text;
-    u32 root; u32 implementation; u32 shares_interface;
-};
+struct SourceContent { address source; DigestField text; };
+struct ModuleSources { SourceContent interface; SourceContent implementation; };
+struct SourceFile { address source; DigestField name; };
 
 struct SourceDefinition {
     address source; DigestField name; u64 start; u64 signature_end; u32 constant; u32 external;
@@ -104,11 +104,9 @@ enum SourceScope : u32 { Full = 0; Preamble = 1; Signatures = 2; };
 
 struct SourceHost {
     address output;
-    address files;
     address declarations;
     address requirements;
-    cfn<SourceFile,address> next_file;
-    cfn<void,address> rewind_files;
+    cfn<ModuleSources,address> ensures memory(read) module_sources;
     cfn<SourceDefinition,address> next_definition;
     cfn<SourceRequirement,address> next_requirement;
     cfn<i32,address,address> path_order;
@@ -117,8 +115,8 @@ struct SourceHost {
     cfn<void,address,DigestField,u32> emit_requirement;
 };
 
-extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
-    requires nonzero(host.next_file) requires nonzero(host.rewind_files)
+extern "C" void capture_sources(read Catalog modules, DigestField root, SourceHost host, u32 exports) on cpu
+    requires nonzero(host.module_sources)
     requires nonzero(host.next_definition) requires nonzero(host.next_requirement)
     requires nonzero(host.path_order) requires nonzero(host.text_range)
     requires nonzero(host.emit_source)

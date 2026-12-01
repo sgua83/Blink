@@ -356,10 +356,18 @@ impl ReuseInputs<'_> {
 struct SourceFile {
     source: *const c_void,
     name: ByteField,
+}
+
+#[repr(C)]
+struct SourceContent {
+    source: *const c_void,
     text: ByteField,
-    root: u32,
-    implementation: u32,
-    shares_interface: u32,
+}
+
+#[repr(C)]
+struct ModuleSources {
+    interface: SourceContent,
+    implementation: SourceContent,
 }
 
 #[repr(C)]
@@ -394,11 +402,9 @@ enum SourceScope { Full, Preamble, Signatures }
 #[repr(C)]
 struct SourceHost {
     output: *mut c_void,
-    files: *mut c_void,
     declarations: *mut c_void,
     requirements: *mut c_void,
-    next_file: unsafe extern "C" fn(*mut c_void) -> SourceFile,
-    rewind_files: unsafe extern "C" fn(*mut c_void),
+    module_sources: unsafe extern "C" fn(*const c_void) -> ModuleSources,
     next_definition: unsafe extern "C" fn(*mut c_void) -> SourceDefinition,
     next_requirement: unsafe extern "C" fn(*mut c_void) -> SourceRequirement,
     path_order: unsafe extern "C" fn(*const *const crate::ast::Source, *const *const crate::ast::Source) -> i32,
@@ -409,46 +415,18 @@ struct SourceHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_digest::capture_sources"]
-    fn capture_sources(host: SourceHost, exports: u32);
+    fn capture_sources(
+        modules: &crate::frontend::declarations::Catalog, root: ByteField, host: SourceHost, exports: u32,
+    );
 }
 
-struct SourceFiles<'a> {
-    world: &'a crate::World,
-    module: &'a str,
-    interfaces: crate::frontend::declarations::Iter<'a, crate::ModuleDeclaration>,
-    implementations: crate::frontend::declarations::Iter<'a, crate::ModuleDeclaration>,
-}
-
-impl<'a> SourceFiles<'a> {
-    fn new(world: &'a crate::World, module: &'a str) -> Self {
-        Self { world, module, interfaces: world.modules.iter(), implementations: world.modules.iter() }
-    }
-}
-
-fn source_file(name: &str, source: &crate::ast::Source, root: bool, implementation: bool, shares_interface: bool) -> SourceFile {
-    SourceFile {
-        source: ptr::from_ref(source).cast(), name: name.as_bytes().into(), text: source.text.as_bytes().into(),
-        root: u32::from(root), implementation: u32::from(implementation), shares_interface: u32::from(shares_interface),
-    }
-}
-
-unsafe extern "C" fn next_source_file(context: *mut c_void) -> SourceFile {
-    let stream = unsafe { &mut *context.cast::<SourceFiles<'_>>() };
-    if let Some((name, declaration)) = stream.interfaces.next() {
-        return source_file(name, &declaration.interface.source, name == stream.module, false, false);
-    }
-    if let Some((name, declaration)) = stream.implementations.next() {
-        let source = declaration.source();
-        let same_path = source.path == declaration.interface.source.path;
-        return source_file(name, source, name == stream.module, true, same_path);
-    }
-    SourceFile { source: ptr::null(), name: ABSENT, text: ABSENT, root: 0, implementation: 0, shares_interface: 0 }
-}
-
-unsafe extern "C" fn rewind_source_files(context: *mut c_void) {
-    let rows = unsafe { &mut *context.cast::<SourceFiles<'_>>() };
-    rows.interfaces = rows.world.modules.iter();
-    rows.implementations = rows.world.modules.iter();
+unsafe extern "C" fn module_sources(module: *const c_void) -> ModuleSources {
+    let module = unsafe { &*module.cast::<crate::ModuleDeclaration>() };
+    let content = |source: &crate::ast::Source| SourceContent {
+        source: ptr::from_ref(source).cast(),
+        text: source.text.as_bytes().into(),
+    };
+    ModuleSources { interface: content(&module.interface.source), implementation: content(module.source()) }
 }
 
 unsafe extern "C" fn next_source_definition<I: Iterator<Item = SourceDefinition>>(context: *mut c_void) -> SourceDefinition {
@@ -505,15 +483,12 @@ where
     I: Iterator<Item = SourceDefinition>,
     R: Iterator<Item = SourceRequirement>,
 {
-    let mut files = SourceFiles::new(world, module);
     let mut output = CapturedSources::default();
     let host = SourceHost {
         output: ptr::from_mut(&mut output).cast(),
-        files: ptr::from_mut(&mut files).cast(),
         declarations: ptr::from_mut(&mut declarations).cast(),
         requirements: ptr::from_mut(&mut requirements).cast(),
-        next_file: next_source_file,
-        rewind_files: rewind_source_files,
+        module_sources,
         next_definition: next_source_definition::<I>,
         next_requirement: next_source_requirement::<R>,
         path_order: source_path_order,
@@ -521,7 +496,7 @@ where
         emit_source,
         emit_requirement: emit_source_requirement,
     };
-    unsafe { capture_sources(host, u32::from(exports)) };
+    unsafe { capture_sources(world.modules.catalog(), module.as_bytes().into(), host, u32::from(exports)) };
     output
 }
 
