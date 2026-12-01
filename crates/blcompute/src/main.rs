@@ -1,5 +1,5 @@
 use blanguage::{
-    ExecutableProgram,
+    ExecutableProgram, ToolArgument, ToolArguments,
     ast::{Access, TextureDimension},
     ir::Scalar,
 };
@@ -13,13 +13,6 @@ use std::{
     path::Path,
     time::Instant,
 };
-
-#[repr(C)]
-struct CliArgument {
-    bytes: *const u8,
-    length: usize,
-    text: u64,
-}
 
 #[repr(u32)]
 enum RunnerProgramStatus {
@@ -84,7 +77,7 @@ struct RunnerCommandHost {
 
 unsafe extern "C-unwind" {
     #[link_name = "bootstrap.cli::run_runner_command"]
-    fn run_runner_command(args: *const CliArgument, count: usize, host: RunnerCommandHost);
+    fn run_runner_command(args: *const ToolArgument, count: usize, host: RunnerCommandHost);
 }
 
 enum RunnerResult {
@@ -93,8 +86,8 @@ enum RunnerResult {
 }
 
 #[derive(Default)]
-struct RunnerInvocation {
-    arguments: Vec<OsString>,
+struct RunnerInvocation<'a> {
+    arguments: &'a [OsString],
     program: Option<ExecutableProgram>,
     datasets: Vec<Dataset>,
     textures: Vec<TextureInput>,
@@ -109,7 +102,7 @@ fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync>
     std::io::Error::other(message.into()).into()
 }
 
-impl RunnerInvocation {
+impl RunnerInvocation<'_> {
     fn program(&self) -> &ExecutableProgram {
         self.program.as_ref().unwrap()
     }
@@ -229,7 +222,7 @@ impl RunnerInvocation {
 // refer to the arguments or the live program in that same invocation.
 unsafe extern "C-unwind" fn diagnostic(ctx: *mut c_void, bytes: *const u8, length: usize) {
     let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, length)) };
-    unsafe { &mut *ctx.cast::<RunnerInvocation>() }.failure = Some(error(text));
+    unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() }.failure = Some(error(text));
 }
 
 unsafe extern "C-unwind" fn help(_: *mut c_void, bytes: *const u8, length: usize) {
@@ -248,7 +241,7 @@ unsafe extern "C-unwind" fn compile(
     name: usize,
     out: *mut RunnerProgram,
 ) -> RunnerProgramStatus {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let compiled = blanguage::compile_entry(
         Path::new(&run.arguments[module]),
         Path::new(&run.arguments[root]),
@@ -286,7 +279,7 @@ unsafe extern "C-unwind" fn compile(
 }
 
 unsafe extern "C-unwind" fn named_error(ctx: *mut c_void, kind: RunnerDiagnostic, index: usize) {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     run.failure = Some(error(match kind {
         RunnerDiagnostic::MissingProgram => {
             let name = run.arguments[index].to_str().unwrap();
@@ -309,14 +302,14 @@ unsafe extern "C-unwind" fn named_error(ctx: *mut c_void, kind: RunnerDiagnostic
 }
 
 unsafe extern "C-unwind" fn texture_elements(ctx: *mut c_void, index: usize) -> usize {
-    unsafe { &*ctx.cast::<RunnerInvocation>() }
+    unsafe { &*ctx.cast::<RunnerInvocation<'_>>() }
         .program()
         .textures()[index]
         .elements() as usize
 }
 
 unsafe extern "C-unwind" fn uniform_elements(ctx: *mut c_void, index: usize) -> usize {
-    unsafe { &*ctx.cast::<RunnerInvocation>() }
+    unsafe { &*ctx.cast::<RunnerInvocation<'_>>() }
         .program()
         .uniforms()[index]
         .ty
@@ -331,13 +324,13 @@ unsafe extern "C-unwind" fn bind(
     component: usize,
     arg: usize,
 ) -> u32 {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let result = run.bind(kind, binding, component, arg);
     run.remember(result)
 }
 
 unsafe extern "C-unwind" fn keep_output(ctx: *mut c_void, index: usize) -> u32 {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let buffer = &run.program().buffers()[index];
     if buffer.access == Access::Read {
         return 0;
@@ -347,37 +340,37 @@ unsafe extern "C-unwind" fn keep_output(ctx: *mut c_void, index: usize) -> u32 {
 }
 
 unsafe extern "C-unwind" fn begin(ctx: *mut c_void) {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     println!("{}", run.program().describe());
     run.start = Some(Instant::now());
 }
 
 unsafe extern "C-unwind" fn run_cpu(ctx: *mut c_void) -> u32 {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let result = run.run_cpu();
     run.remember(result)
 }
 
 unsafe extern "C-unwind" fn run_gpu(ctx: *mut c_void, timestamps: u32) -> u32 {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let result = run.run_gpu(timestamps != 0);
     run.remember(result)
 }
 
 unsafe extern "C-unwind" fn make_output_dir(ctx: *mut c_void, index: usize) -> u32 {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let result = std::fs::create_dir_all(Path::new(&run.arguments[index])).map_err(Into::into);
     run.remember(result)
 }
 
 unsafe extern "C-unwind" fn write_output(ctx: *mut c_void, path: usize, index: usize) -> u32 {
-    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let result = run.write_output(path, index);
     run.remember(result)
 }
 
 unsafe extern "C-unwind" fn finish(ctx: *mut c_void) {
-    let run = unsafe { &*ctx.cast::<RunnerInvocation>() };
+    let run = unsafe { &*ctx.cast::<RunnerInvocation<'_>>() };
     println!(
         "compute_elapsed_ms={:.3}",
         run.start.unwrap().elapsed().as_secs_f64() * 1000.0
@@ -385,19 +378,12 @@ unsafe extern "C-unwind" fn finish(ctx: *mut c_void) {
 }
 
 fn main() -> Result<()> {
+    let tool_args = ToolArguments::read();
+    let args = tool_args.native();
     let mut invocation = RunnerInvocation {
-        arguments: std::env::args_os().skip(1).collect(),
+        arguments: tool_args.values(),
         ..RunnerInvocation::default()
     };
-    let args: Vec<_> = invocation
-        .arguments
-        .iter()
-        .map(|arg| CliArgument {
-            bytes: arg.as_encoded_bytes().as_ptr(),
-            length: arg.as_encoded_bytes().len(),
-            text: u64::from(arg.to_str().is_some()),
-        })
-        .collect();
     let host = RunnerCommandHost {
         context: std::ptr::from_mut(&mut invocation).cast(),
         diagnostic,

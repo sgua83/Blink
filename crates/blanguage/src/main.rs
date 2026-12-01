@@ -1,4 +1,3 @@
-mod process_arguments;
 mod export;
 mod input_facts;
 mod image_export;
@@ -11,12 +10,7 @@ mod x64_facts;
 
 use std::{ffi::{OsStr, OsString, c_void}, io::Write, num::NonZeroUsize, os::windows::ffi::OsStrExt, path::Path, process::ExitCode};
 
-#[repr(C)]
-struct Argument {
-    bytes: *const u8,
-    length: u64,
-    text: u64,
-}
+use blanguage::{ToolArgument as Argument, ToolArguments};
 
 #[repr(C)]
 struct OperandSink {
@@ -243,15 +237,13 @@ struct CompileInvocation<'a> {
 }
 
 fn run() -> CommandResult {
-    let args = process_arguments::read();
-    let arguments: Vec<_> = args.iter().map(|arg| {
-        let bytes = arg.as_encoded_bytes();
-        Argument { bytes: bytes.as_ptr(), length: bytes.len() as u64, text: u64::from(arg.to_str().is_some()) }
-    }).collect();
+    let tool_args = ToolArguments::read();
+    let args = tool_args.values();
+    let arguments = tool_args.native();
     let inherited = std::env::var_os(worker_protocol::BOOTSTRAP_JOBSERVER).as_deref() == Some(OsStr::new("1"));
     let mut operands = Operands::default();
     let mut invocation = CompileInvocation {
-        args: &args, arguments: &arguments, operands: &mut operands, result: Ok(()),
+        args, arguments, operands: &mut operands, result: Ok(()),
     };
     let host = CompileDispatchHost {
         context: std::ptr::from_mut(&mut invocation).cast(),

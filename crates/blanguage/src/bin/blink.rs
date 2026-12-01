@@ -1,15 +1,7 @@
-#[path = "../process_arguments.rs"]
-mod process_arguments;
+use blanguage::{ToolArgument, ToolArguments};
 use std::{ffi::{OsString, c_void}, io::Write, path::Path, process::ExitCode, ptr, slice, str};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
-
-#[repr(C)]
-struct LinkArgument {
-    bytes: *const u8,
-    length: usize,
-    text: u64,
-}
 
 #[repr(C)]
 struct LinkCommandHost {
@@ -27,7 +19,7 @@ struct LinkCommandHost {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.cli::run_link_command"]
-    fn run_link_command(arguments: *const LinkArgument, count: usize, host: LinkCommandHost);
+    fn run_link_command(arguments: *const ToolArgument, count: usize, host: LinkCommandHost);
 }
 
 struct LinkInvocation<'a> {
@@ -47,12 +39,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result {
-    let args = process_arguments::read();
-    let arguments: Vec<_> = args.iter().map(|argument| {
-        let bytes = argument.as_encoded_bytes();
-        LinkArgument { bytes: bytes.as_ptr(), length: bytes.len(), text: u64::from(argument.to_str().is_some()) }
-    }).collect();
-    let mut invocation = LinkInvocation { args: &args, paths: Vec::new(), result: Ok(()) };
+    let tool_args = ToolArguments::read();
+    let args = tool_args.values();
+    let arguments = tool_args.native();
+    let mut invocation = LinkInvocation { args, paths: Vec::new(), result: Ok(()) };
     let host = LinkCommandHost {
         context: ptr::from_mut(&mut invocation).cast(),
         append_input,
