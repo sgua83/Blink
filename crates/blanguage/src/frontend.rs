@@ -16,8 +16,6 @@ use std::{
     cell::RefCell,
     fmt::Write,
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -167,23 +165,21 @@ fn source_error(path: &Path, error: impl std::fmt::Display) -> Diagnostic {
     }
 }
 
-fn read_opened(path: &Path, file: &File) -> Result<Source> {
-    let bytes = FileBytes::read(file).map_err(|error| source_error(path, error))?;
+fn decode_source(path: &Path, bytes: FileBytes) -> Result<Source> {
     let text = std::str::from_utf8(&bytes).map_err(|_| source_error(path, "stream did not contain valid UTF-8"))?;
     Ok(Source { path: path.into(), text: text.into() })
 }
 
 pub(crate) fn read(path: &Path) -> Result<Source> {
-    let file = File::open(path).map_err(|error| source_error(path, error))?;
-    read_opened(path, &file)
+    let bytes = FileBytes::read_path(path).map_err(|error| source_error(path, error))?;
+    decode_source(path, bytes)
 }
 
 pub(crate) fn read_implementation(path: &Path) -> Result<Option<Arc<syntax::Module>>> {
-    match File::open(path) {
-        Ok(file) => parser::parse(read_opened(path, &file)?).map(|module| Some(Arc::new(module))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(source_error(path, error)),
-    }
+    let Some(bytes) = FileBytes::read_optional_path(path).map_err(|error| source_error(path, error))? else {
+        return Ok(None);
+    };
+    parser::parse(decode_source(path, bytes)?).map(|module| Some(Arc::new(module)))
 }
 
 pub fn compile(path: &Path, module_root: &Path) -> Result<Compilation> {

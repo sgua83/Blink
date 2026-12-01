@@ -114,12 +114,24 @@ unsafe impl Sync for FileBytes {}
 
 impl FileBytes {
     pub(crate) fn read_path(path: &Path) -> io::Result<Self> {
+        Self::read_host_path(path)?.into_result()
+    }
+
+    pub(crate) fn read_optional_path(path: &Path) -> io::Result<Option<Self>> {
+        match Self::read_host_path(path) {
+            Ok(bytes) => bytes.into_result().map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_host_path(path: &Path) -> io::Result<Self> {
         let path = host_path(path)?;
         let read = unsafe { read_host_file(path.as_ptr(), path.len() - 1) };
         if read.open_status != 0 {
             return Err(io::Error::from_raw_os_error(read.open_status as i32));
         }
-        read.bytes.into_result()
+        Ok(read.bytes)
     }
 
     pub(crate) fn read(file: &File) -> io::Result<Self> {
