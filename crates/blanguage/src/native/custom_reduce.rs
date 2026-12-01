@@ -1,6 +1,5 @@
 //! 普通值 IR 直接成为范围累积与摘要合并机器码，不经宿主解释合并器。
 use super::*;
-use external::{AbiComponent, AbiValueComponent};
 use structure::ScalarHost;
 use crate::ir::dataflow::Span;
 use std::{collections::BTreeSet, ffi::c_void};
@@ -247,43 +246,17 @@ struct CustomRangeInput {
     break_on_head: u32,
     publish: u32,
     summary_count: usize,
-    summary: *const c_void,
+    summary: Span,
+    summary_first: usize,
+    summary_words: usize,
     saved: usize,
-}
-
-#[repr(C)]
-struct CustomRangeHost {
-    frame: RangeFrameHost,
-    summary_component: AbiComponent,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::emit_custom_range"]
     fn emit_custom_range(
-        emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost, host: CustomRangeHost,
+        emitter: *mut c_void, input: CustomRangeInput, scalar: ScalarHost, frame: RangeFrameHost,
     ) -> RangeBodyProduct;
-}
-
-struct RangeSummary<'a> {
-    emitter: *mut Emitter<'a>,
-    first_slot: usize,
-    fields: &'a [(Scalar, u32)],
-    payload_words: usize,
-}
-
-unsafe extern "C" fn summary_component(context: *const c_void, index: u64) -> AbiValueComponent {
-    let input = unsafe { &*context.cast::<RangeSummary<'_>>() };
-    let index = index as usize;
-    let (scalar, offset) = match input.fields.get(index) {
-        Some(&field) => field,
-        None => (Scalar::U32, (input.payload_words + index - input.fields.len()) as u32 * 4),
-    };
-    // The image has been lent to the B writer. Borrow only the disjoint allocation.
-    let allocation = unsafe { &(*input.emitter).allocation };
-    let location = allocation.location(PrivateSlot::Local(input.first_slot + index));
-    AbiValueComponent {
-        location: location.into(), scalar: scalar as u32, field_scalar: scalar as u32, offset,
-    }
 }
 
 pub(super) fn emit(
@@ -364,9 +337,6 @@ pub(super) fn emit(
     };
     let saved = e.frame.saved_count;
     let emitter = std::ptr::from_mut(&mut e);
-    let summary = RangeSummary {
-        emitter, first_slot: carry, fields: &r.ty.components, payload_words: k,
-    };
     let input = CustomRangeInput {
         initialize: Span::slice(&lowered.code[..initialize_end]),
         body: Span::slice(&lowered.code[initialize_end..loop_end]),
@@ -375,15 +345,13 @@ pub(super) fn emit(
         break_on_head: body.break_on_head,
         publish: plan.publish,
         summary_count: fields + (plan.summary - k),
-        summary: std::ptr::from_ref(&summary).cast(),
+        summary: Span::slice(&r.ty.components),
+        summary_first: carry,
+        summary_words: k,
         saved,
     };
     let emitted = unsafe {
-        emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()),
-            CustomRangeHost {
-                frame: RANGE_FRAME_HOST,
-                summary_component,
-            })
+        emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()), RANGE_FRAME_HOST)
     };
     emitted.status.result()?;
     Ok(e.finish(emitted.stack_bytes))

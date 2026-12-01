@@ -1,24 +1,6 @@
 //! Windows x64普通B与C ABI：实际机器参数先进入调用槽，再交给参数寄存器。
 use crate::ir::dataflow::Span;
 use super::*;
-use std::ffi::c_void;
-#[repr(C)]
-pub(super) struct CallValueLoan {
-    components: Span,
-    values: Span,
-    emitter: *const c_void,
-}
-
-impl CallValueLoan {
-    pub(super) fn new(fields: &[(Scalar, u32)], values: &[Reg], emitter: &Emitter<'_>) -> Self {
-        Self {
-            components: Span::slice(fields),
-            values: Span::slice(values),
-            emitter: std::ptr::from_ref(emitter).cast(),
-        }
-    }
-}
-
 #[repr(u32)]
 #[allow(dead_code)]
 enum NativeReferenceKind { External, Defined, Indirect, Print, Math }
@@ -31,32 +13,6 @@ pub(super) struct NativeReference {
     source: Reg,
     kind: NativeReferenceKind,
     invoke: u32,
-}
-
-#[repr(C)]
-pub(super) struct AbiValueComponent {
-    pub(super) location: MoveLocation,
-    pub(super) scalar: u32,
-    pub(super) field_scalar: u32,
-    pub(super) offset: u32,
-}
-
-pub(super) type AbiComponent = unsafe extern "C" fn(*const c_void, u64) -> AbiValueComponent;
-
-pub(super) unsafe extern "C" fn abi_component(context: *const c_void, index: u64) -> AbiValueComponent {
-    let loan = unsafe { &*context.cast::<CallValueLoan>() };
-    let emitter = loan.emitter.cast::<Emitter<'_>>();
-    // The B encoder lends its code buffer while this callback only reads allocation and types.
-    let allocation = unsafe { &(*emitter).allocation };
-    let registers = unsafe { (*emitter).registers };
-    let reg = unsafe { loan.values.as_slice::<Reg>() }[index as usize];
-    let (scalar, offset) = unsafe { loan.components.as_slice::<(Scalar, u32)>() }[index as usize];
-    AbiValueComponent {
-        location: allocation.location(PrivateSlot::Register(reg)).into(),
-        scalar: registers[reg] as u32,
-        field_scalar: scalar as u32,
-        offset,
-    }
 }
 
 fn native_name(name: Span) -> String {

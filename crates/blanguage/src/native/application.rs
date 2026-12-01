@@ -14,7 +14,6 @@ pub(crate) fn emit_function(function: &FunctionBody) -> Result<NativeCode, &'sta
         Some(&function.name),
     )
 }
-use super::external::{abi_component, AbiComponent, CallValueLoan};
 use crate::ir::dataflow::{self, Node};
 use structure::{ScalarBodyStatus, ScalarHost};
 use std::ffi::c_void;
@@ -22,7 +21,7 @@ use std::ffi::c_void;
 #[repr(C)]
 struct FunctionParameter {
     ty: Node,
-    values: usize,
+    components: dataflow::Span,
 }
 
 #[repr(u32)]
@@ -46,19 +45,13 @@ struct FunctionRange {
 struct FunctionHost {
     ir: dataflow::Host,
     parameter: unsafe extern "C" fn(*const c_void, usize) -> FunctionParameter,
-    loan: unsafe extern "C" fn(*const c_void, usize, usize, usize) -> CallValueLoan,
-    component: AbiComponent,
     publish: unsafe extern "C" fn(*mut c_void, FunctionRange),
-    result: unsafe extern "C" fn(*const c_void) -> CallValueLoan,
 }
 
 const FUNCTION_HOST: FunctionHost = FunctionHost {
     ir: dataflow::HOST,
     parameter: function_parameter,
-    loan: function_loan,
-    component: abi_component,
     publish: publish_function,
-    result: result_value,
 };
 
 #[repr(C)]
@@ -69,8 +62,8 @@ struct FunctionCodeInput {
     result: Node,
     flags: u32,
     parameters: usize,
-    inputs: usize,
-    outputs: usize,
+    inputs: dataflow::Span,
+    outputs: dataflow::Span,
     saved: usize,
 }
 
@@ -88,9 +81,6 @@ unsafe extern "C" {
 struct FunctionEmission<'a, 'ir> {
     emitter: *mut Emitter<'ir>,
     parameters: &'a [CallParameter],
-    inputs: &'a [Reg],
-    outputs: &'a [Reg],
-    fields: &'a [(Scalar, u32)],
 }
 
 // A native reference parameter carries the two original pointer words.
@@ -99,19 +89,13 @@ const REFERENCE_FIELDS: [(Scalar, u32); 2] = [(Scalar::U32, 0), (Scalar::U32, 4)
 unsafe extern "C" fn function_parameter(context: *const c_void, index: usize) -> FunctionParameter {
     let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
     match &state.parameters[index].kind {
-        CallParameterKind::Value(ty) => FunctionParameter { ty: Node::ty(ty), values: ty.components.len() },
-        CallParameterKind::Reference { .. } => FunctionParameter { ty: Node::EMPTY, values: REFERENCE_FIELDS.len() },
+        CallParameterKind::Value(ty) => FunctionParameter {
+            ty: Node::ty(ty), components: dataflow::Span::slice(&ty.components),
+        },
+        CallParameterKind::Reference { .. } => FunctionParameter {
+            ty: Node::EMPTY, components: dataflow::Span::slice(&REFERENCE_FIELDS),
+        },
     }
-}
-
-unsafe extern "C" fn function_loan(context: *const c_void, index: usize, first: usize, count: usize) -> CallValueLoan {
-    let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
-    let fields = match &state.parameters[index].kind {
-        CallParameterKind::Value(ty) => ty.components.as_slice(),
-        CallParameterKind::Reference { .. } => &REFERENCE_FIELDS,
-    };
-    let e = unsafe { &*state.emitter };
-    CallValueLoan::new(fields, &state.inputs[first..first + count], e)
 }
 
 unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange) {
@@ -141,12 +125,6 @@ unsafe extern "C" fn publish_function(context: *mut c_void, range: FunctionRange
         FunctionRangeKind::FunctionReturn => AbiRangeKind::FunctionReturn,
     };
     e.record_abi_range(range.start..range.end, kind);
-}
-
-unsafe extern "C" fn result_value(context: *const c_void) -> CallValueLoan {
-    let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
-    let e = unsafe { &*state.emitter };
-    CallValueLoan::new(state.fields, state.outputs, e)
 }
 
 fn emit_value(
@@ -196,7 +174,6 @@ fn emit_value(
         frame: layout,
     };
 
-    let fields = result.map_or(&[][..], |ty| ty.components.as_slice());
     let emitter = std::ptr::from_mut(&mut e);
     let input = FunctionCodeInput {
         data_end: e.frame.end,
@@ -205,13 +182,11 @@ fn emit_value(
         result: result.map_or(Node::EMPTY, Node::ty),
         flags,
         parameters: parameters.len(),
-        inputs: body.inputs.len(),
-        outputs: body.outputs.len(),
+        inputs: dataflow::Span::slice(&body.inputs),
+        outputs: dataflow::Span::slice(&body.outputs),
         saved: e.frame.saved_count,
     };
-    let mut emission = FunctionEmission {
-        emitter, parameters, inputs: &body.inputs, outputs: &body.outputs, fields,
-    };
+    let mut emission = FunctionEmission { emitter, parameters };
     let compiled = unsafe {
         emit_function_code(
             std::ptr::from_mut(&mut emission).cast(), input, FUNCTION_HOST, RANGE_FRAME_HOST,

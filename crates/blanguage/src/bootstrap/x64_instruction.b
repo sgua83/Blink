@@ -450,7 +450,7 @@ u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
     requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.call_component) requires nonzero(host.texture_offset) {
+    requires nonzero(host.texture_offset) {
     u32 kind = instruction.tag;
     if (kind == OP_BRANCH) {
         load_control_value<Packet>(emitter, instruction.a, host, packet.positions);
@@ -660,18 +660,46 @@ MoveLocation abi_call_home(u64 offset) on cpu {
     return MoveLocation(offset, u8(2), u8(4), u8(255), u8(0));
 }
 
-u64 abi_call_value_at(u64 cursor, u32 home, CallValueLoan value, AbiMemoryMode mode,
-    cfn<AbiValueComponent,address,u64> component) on cpu requires nonzero(component) {
+struct AbiOperands { ColorPositions positions; address registers; u32 scalar_offset; u32 field_offset; };
+struct AbiValue { Span components; Span values; u64 first_slot; u64 payload_words; };
+struct AbiValueComponent { MoveLocation location; u32 scalar; u32 field_scalar; u32 offset; };
+
+AbiOperands abi_operands(ScalarBodyHost host) on cpu {
+    return AbiOperands(host.addresses.values.positions, host.addresses.values.registers,
+        host.abi_scalar_offset, host.abi_field_offset);
+}
+
+AbiValueComponent abi_component(AbiValue source, AbiOperands operands, u64 index, bool summary) on cpu {
+    u32 field_scalar = u32(BuiltinScalar::U32);
+    u32 offset;
+    if (summary && index >= u64(source.components.count)) {
+        // The summary appends its additional 32-bit words after the original payload.
+        offset = u32(source.payload_words + index - u64(source.components.count)) * 4;
+    } else {
+        u64 field = address_bits(source.components.data) + index * u64(source.components.stride);
+        field_scalar = u32(unsafe_position<u8>(unsafe_address(field + u64(operands.scalar_offset))));
+        offset = unsafe_position<u32>(unsafe_address(field + u64(operands.field_offset)));
+    }
+    if (summary) {
+        return AbiValueComponent(scalar_local_position(operands.positions, source.first_slot + index),
+            field_scalar, field_scalar, offset);
+    }
+    usize reg = indexed_pair_word(source.values, index);
+    u32 scalar = u32(unsafe_position<u8>(unsafe_address(address_bits(operands.registers) + reg)));
+    return AbiValueComponent(scalar_position(operands.positions, reg), scalar, field_scalar, offset);
+}
+
+u64 abi_call_value_at(u64 cursor, u32 home, AbiValue value, AbiMemoryMode mode, AbiOperands operands) on cpu {
     u64 count = min(u64(value.components.count), u64(value.values.count));
-    return cursor + abi_value(home, count, mode, address_of(value), component, unsafe_address(cursor));
+    return cursor + abi_value(home, count, mode, value, operands, unsafe_address(cursor));
 }
 
 NativeReference emit_call(address context, View instruction, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
 
- requires nonzero(host.call_component)
     requires nonzero(host.reserve) requires nonzero(host.commit) {
     ScalarValueHost values = host.addresses.values;
+    AbiOperands operands = abi_operands(host);
     Span results = instruction.first;
     View call = values.ir.inspect(instruction.left);
     u64 count = u64(call.first.count);
@@ -721,14 +749,14 @@ NativeReference emit_call(address context, View instruction, ScalarBodyHost host
                 MoveEncoding stored = copy_scalar_move(abi_call_home(home), rax, 8, false, unsafe_address(cursor));
                 cursor += stored.length;
             } else {
-                CallValueLoan loan = CallValueLoan(value.components, argument.first, context);
+                AbiValue loan = AbiValue(value.components, argument.first, 0u64, 0u64);
                 if (abi_indirect(value.size, value.alignment)) {
                     u64 payload = copy_start(end);
                     end = payload + u64(abi_padded(value.size, value.alignment));
-                    cursor = abi_call_value_at(cursor, u32(payload), loan, AbiMemoryMode::StackStore, host.call_component);
+                    cursor = abi_call_value_at(cursor, u32(payload), loan, AbiMemoryMode::StackStore, operands);
                     cursor += abi_stack_pointer(u32(payload), u32(home), unsafe_address(cursor));
                 } else {
-                    cursor = abi_call_value_at(cursor, u32(home), loan, AbiMemoryMode::StackStore, host.call_component);
+                    cursor = abi_call_value_at(cursor, u32(home), loan, AbiMemoryMode::StackStore, operands);
                 }
             }
             host.commit(context, buffer.end + cursor - start);
@@ -764,9 +792,9 @@ NativeReference emit_call(address context, View instruction, ScalarBodyHost host
         cursor += encode_branch(u8(0x85), 64, unsafe_address(cursor));
         failed = cursor - 4u64;
     }
-    CallValueLoan returned_values = CallValueLoan(result.components, results, context);
+    AbiValue returned_values = AbiValue(result.components, results, 0u64, 0u64);
     if (location == ResultLocation::Indirect) {
-        cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::StackLoad, host.call_component);
+        cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::StackLoad, operands);
     } else if (location == ResultLocation::Float) {
         usize reg = unsafe_position<usize>(results.data);
         ScalarEncoding scalar = register_encoding(values.registers, reg);
@@ -775,7 +803,7 @@ NativeReference emit_call(address context, View instruction, ScalarBodyHost host
             scalar.width / 8, scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
         cursor += returned.length;
     } else if (location == ResultLocation::Integer) {
-        cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::UnpackIntegerResult, host.call_component);
+        cursor = abi_call_value_at(cursor, u32(frame.homes), returned_values, AbiMemoryMode::UnpackIntegerResult, operands);
     }
     if (fallible) { patch_relative(unsafe_address(failed), failed - start, cursor - start); }
     host.commit(context, terminal.end + cursor - start);
@@ -787,7 +815,7 @@ u32 emit_scalar_step(address emitter, View value, ScalarBodyHost host) on cpu
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
-    requires nonzero(host.call_component) requires nonzero(host.texture_offset) {
+    requires nonzero(host.texture_offset) {
     u32 kind = value.tag;
     if (kind == OP_INVOKE) {
         NativeReference reference = emit_call(emitter, value, host);
@@ -2939,7 +2967,7 @@ u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, Cont
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
     requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.call_component) requires nonzero(host.texture_offset) {
+    requires nonzero(host.texture_offset) {
     u64 index = 0u64;
     while (index < code.count) {
         address entry = unsafe_address(address_bits(code.data) + index * u64(code.stride));
@@ -2988,7 +3016,7 @@ u32 emit_scalar_body(address emitter, Span code, ControlTargets targets, ScalarB
     requires nonzero(host.reference)
     requires nonzero(host.tile.observe_publish) requires nonzero(host.tile.observe_collective)
     requires nonzero(host.mark) requires nonzero(host.publish)
-    requires nonzero(host.call_component) requires nonzero(host.texture_offset) {
+    requires nonzero(host.texture_offset) {
     PacketOperands unused = PacketOperands(ColorPositions(Span(address(), 0u64, 0u64), 0u64),
         PacketLayout(0, 0, 0, 0));
     return emit_native_body<0>(emitter, code, targets, host, unused);
@@ -3011,7 +3039,7 @@ FunctionFrame function_frame(u64 data_end, AbiType result, u32 flags) on cpu {
     return FunctionFrame(bytes, home, result_at, bytes + (scratch ? 8u64 : 0u64), location);
 }
 
-struct HomeParameter { u64 index; u64 values; AbiMemoryMode mode; };
+struct HomeParameter { u64 index; Span components; AbiMemoryMode mode; };
 
 AbiMemoryMode parameter_mode(AbiType abi) on cpu {
     return abi.value && abi_indirect(abi.size, abi.alignment)
@@ -3019,19 +3047,20 @@ AbiMemoryMode parameter_mode(AbiType abi) on cpu {
 }
 
 u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inout u64 first,
-    u64 count, AbiMemoryMode mode, FunctionHost host, u64 image, u64 start) on cpu
-    requires nonzero(host.loan) requires nonzero(host.component) requires nonzero(host.publish) {
-    CallValueLoan value = host.loan(context, index, first, count);
-    u64 cursor = abi_call_value_at(image + start, u32(home + abi_slot_home(0u64, slot)), value, mode, host.component) - image;
+    Span components, Span inputs, AbiMemoryMode mode, AbiOperands operands, FunctionHost host,
+    u64 image, u64 start) on cpu requires nonzero(host.publish) {
+    Span registers = Span(unsafe_address(address_bits(inputs.data) + first * u64(inputs.stride)),
+        components.count, inputs.stride);
+    AbiValue value = AbiValue(components, registers, 0u64, 0u64);
+    u64 cursor = abi_call_value_at(image + start, u32(home + abi_slot_home(0u64, slot)), value, mode, operands) - image;
     host.publish(context, FunctionRange(start, cursor, index, slot, FunctionRangeKind::Input));
-    first += count;
+    first += u64(components.count);
     return cursor;
 }
 
 FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
-    u32 flags, FrameOutput output, FunctionHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.loan)
-    requires nonzero(host.component) requires nonzero(host.publish) {
+    u32 flags, FrameOutput output, Span inputs, AbiOperands operands, FunctionHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.publish) {
     u64 image = address_bits(output.code);
     u64 cursor = 0u64;
     bool hidden = frame.result_location == ResultLocation::Indirect;
@@ -3040,7 +3069,7 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
         host.publish(context, FunctionRange(0u64, cursor, 0u64, 0u64, FunctionRangeKind::HiddenHome));
     }
     u64 first_slot = hidden ? 1u64 : 0u64;
-    HomeParameter empty = HomeParameter(0u64, 0u64, AbiMemoryMode::StackLoad);
+    HomeParameter empty = HomeParameter(0u64, Span(address(), 0u64, 0u64), AbiMemoryMode::StackLoad);
     array<HomeParameter,4> homes = array<HomeParameter,4>(empty,empty,empty,empty);
     u64 slot = first_slot;
     u64 index = 0u64;
@@ -3048,7 +3077,7 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
         FunctionParameter parameter = host.parameter(context,index);
         AbiType abi = abi_type(parameter.ty, host.ir);
         if (abi_has_slot(abi)) {
-            homes[u32(slot)] = HomeParameter(index,parameter.values,parameter_mode(abi));
+            homes[u32(slot)] = HomeParameter(index, parameter.components, parameter_mode(abi));
             u64 end = cursor + argument_register(u8(slot), abi_float_width(abi.name), true, unsafe_address(image + cursor));
             host.publish(context, FunctionRange(cursor, end, index, slot, FunctionRangeKind::Home));
             cursor = end;
@@ -3074,13 +3103,13 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
     for (home_slot in u32(first_slot)..4) {
         if (u64(home_slot) == slot) { break; }
         HomeParameter row = homes[home_slot];
-        cursor = move_function_parameter(context,row.index,u64(home_slot),frame.home,value,row.values,row.mode,host,image,cursor);
+        cursor = move_function_parameter(context,row.index,u64(home_slot),frame.home, value, row.components, inputs, row.mode, operands, host, image, cursor);
     }
     while (index < count) {
         FunctionParameter parameter = host.parameter(context,index);
         AbiType abi = abi_type(parameter.ty, host.ir);
         if (abi_has_slot(abi)) {
-            cursor = move_function_parameter(context,index,slot,frame.home,value,parameter.values,parameter_mode(abi),host,image,cursor);
+            cursor = move_function_parameter(context,index,slot,frame.home, value, parameter.components, inputs, parameter_mode(abi), operands, host, image, cursor);
             slot += 1u64;
         }
         index += 1u64;
@@ -3089,9 +3118,8 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
     return FrameEntry(cursor, saved.probe_field, saved.operations, prolog);
 }
 
-FunctionReturn function_result(FunctionFrame frame, u32 flags, CallValueLoan value,
-    cfn<AbiValueComponent,address,u64> component, address output)
-    on cpu requires nonzero(component) {
+FunctionReturn function_result(FunctionFrame frame, u32 flags, AbiValue value,
+    AbiOperands operands, address output) on cpu {
     u64 start = address_bits(output);
     u64 cursor = start;
     u64 literal = 0u64;
@@ -3099,16 +3127,16 @@ FunctionReturn function_result(FunctionFrame frame, u32 flags, CallValueLoan val
     bool fallible = (flags & 1) != 0;
     if (frame.result_location == ResultLocation::Indirect) {
         AbiMemoryMode mode = fallible ? AbiMemoryMode::FallibleResult : AbiMemoryMode::IndirectResult;
-        cursor = abi_call_value_at(start, u32(frame.result), value, mode, component);
+        cursor = abi_call_value_at(start, u32(frame.result), value, mode, operands);
     } else if (frame.result_location == ResultLocation::Float) {
-        AbiValueComponent scalar = component(address_of(value), 0u64);
+        AbiValueComponent scalar = abi_component(value, operands, 0u64, false);
         MoveLocation xmm0 = MoveLocation(0u64, u8(1), u8(0), u8(255), u8(0));
         MoveEncoding copy = copy_scalar_move(xmm0, scalar.location, scalar_storage_bits(scalar.scalar) / 8, false, output);
         cursor += copy.length;
         literal = scalar.location.value;
         field = copy.literal_field;
     } else if (frame.result_location == ResultLocation::Integer) {
-        cursor = abi_call_value_at(start, 0, value, AbiMemoryMode::PackIntegerResult, component);
+        cursor = abi_call_value_at(start, 0, value, AbiMemoryMode::PackIntegerResult, operands);
     }
     u64 value_length = cursor - start;
     if (fallible) {
@@ -3120,32 +3148,34 @@ FunctionReturn function_result(FunctionFrame frame, u32 flags, CallValueLoan val
 }
 
 extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
-    requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter) requires nonzero(abi.loan)
-    requires nonzero(abi.component) requires nonzero(abi.publish) requires nonzero(abi.result)
+    requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
+    requires nonzero(abi.publish)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset) {
+    requires nonzero(scalar.texture_offset) {
     AbiType result_type = abi_type(input.result, abi.ir);
     FunctionFrame frame = function_frame(input.data_end, result_type, input.flags);
     if (frame.bytes > 2147483647u64) { return FunctionCode(0u64, 1, 0); }
 
     u64 entry_bytes = 2u64 + 17u64 + 9u64 * input.saved + 4u64 * 9u64 + 24u64
-        + 16u64 * input.parameters + 24u64 * input.inputs;
+        + 16u64 * input.parameters + 24u64 * u64(input.inputs.count);
     FrameOutput entry = storage.reserve(input.emitter, entry_bytes, 2u64 + input.saved);
-    FrameEntry prologue = function_prologue(context, input.parameters, frame, input.flags, entry, abi);
+    AbiOperands operands = abi_operands(scalar);
+    FrameEntry prologue = function_prologue(context, input.parameters, frame, input.flags, entry, input.inputs, operands, abi);
     u64 exits = 0u64;
     ControlTargets targets = ControlTargets(address_of(exits), address_of(exits), address(), 0u64);
     storage.publish(input.emitter, prologue);
     u32 status = emit_scalar_body(input.emitter, input.code, targets, scalar);
     if (status != 0) { return FunctionCode(0u64, 0, status); }
 
-    u64 result_fields = min(u64(result_type.components.count), input.outputs);
+    u64 result_fields = min(u64(result_type.components.count), u64(input.outputs.count));
     NativeCodeBuffer buffer = scalar.reserve(input.emitter, 26u64 + 48u64 * result_fields);
-    FunctionReturn result = function_result(frame, input.flags, abi.result(context), abi.component,
+    AbiValue returned = AbiValue(result_type.components, input.outputs, 0u64, 0u64);
+    FunctionReturn result = function_result(frame, input.flags, returned, operands,
         unsafe_address(address_bits(buffer.image) + buffer.end));
     u64 value_end = buffer.end + result.value_length;
     u64 result_end = buffer.end + result.length;
@@ -4262,10 +4292,10 @@ u64 tile_private_copy(TilePrivateCopy input, address output) on cpu {
     return store_bits(cursor, low, u8(0), 4) - start;
 }
 
-extern "C" u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, address context,
-    cfn<AbiValueComponent,address,u64> component, address output) on cpu requires nonzero(component) {
+u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, AbiValue source,
+    AbiOperands operands, address output) on cpu {
     if (mode == AbiMemoryMode::PackIntegerResult || mode == AbiMemoryMode::UnpackIntegerResult) {
-        return abi_integer_result(count, mode == AbiMemoryMode::PackIntegerResult, context, component, output);
+        return abi_integer_result(count, mode == AbiMemoryMode::PackIntegerResult, source, operands, output);
     }
     u64 start = address_bits(output);
     u64 cursor = start;
@@ -4284,7 +4314,7 @@ extern "C" u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, address contex
         || mode == AbiMemoryMode::FallibleResult || range;
     u64 index = 0u64;
     while (index < count) {
-        AbiValueComponent value = component(context, index);
+        AbiValueComponent value = abi_component(source, operands, index, range);
         MoveLocation field = MoveLocation(u64(offset + value.offset), MOVE_MEMORY, base, NO_INDEX, u8(0));
         ScalarEncoding scalar = scalar_encoding(value.scalar);
         u32 size = scalar.width / 8;
@@ -4302,8 +4332,7 @@ extern "C" u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, address contex
     return cursor - start;
 }
 
-u64 abi_integer_result(u64 count, bool pack, address context,
-    cfn<AbiValueComponent,address,u64> component, address output) on cpu requires nonzero(component) {
+u64 abi_integer_result(u64 count, bool pack, AbiValue source, AbiOperands operands, address output) on cpu {
     u64 start = address_bits(output);
     u64 cursor = start;
     MoveLocation rax = move_gpr(u8(0));
@@ -4315,7 +4344,7 @@ u64 abi_integer_result(u64 count, bool pack, address context,
         }
         u64 index = 0u64;
         while (index < count) {
-            AbiValueComponent value = component(context, index);
+            AbiValueComponent value = abi_component(source, operands, index, false);
             ScalarEncoding scalar = scalar_encoding(value.scalar);
             MoveEncoding moved = copy_scalar_move(rax, value.location, scalar.width / 8,
                 scalar.kind == ScalarKind::Signed, unsafe_address(cursor));
@@ -4331,7 +4360,7 @@ u64 abi_integer_result(u64 count, bool pack, address context,
         if (multiple) { cursor = load_bits(cursor, u8(1), rax, true); }
         u64 index = 0u64;
         while (index < count) {
-            AbiValueComponent value = component(context, index);
+            AbiValueComponent value = abi_component(source, operands, index, false);
             if (multiple) { cursor = load_bits(cursor, u8(0), rcx, true); }
             cursor = unpack_integer_component(cursor, scalar_encoding(value.field_scalar), value.offset);
             ScalarEncoding scalar = scalar_encoding(value.scalar);
@@ -6381,7 +6410,7 @@ void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targ
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
+    requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective)
     requires nonzero(host.observe) {
@@ -6522,7 +6551,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
+    requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective) {
     u64 exits = 0u64;
@@ -6926,16 +6955,15 @@ u64 emit_append(View value, ScalarValueHost host, u32 buffer_bytes,
 }
 
 extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput input,
-    ScalarBodyHost scalar, CustomRangeHost host) on cpu
-    requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
-    requires nonzero(host.summary_component)
+    ScalarBodyHost scalar, RangeFrameHost frame) on cpu
+    requires nonzero(frame.reserve) requires nonzero(frame.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset) {
-    RangePrologue entry = range_prologue(input.frame, input.saved, emitter, host.frame);
+    requires nonzero(scalar.texture_offset) {
+    RangePrologue entry = range_prologue(input.frame, input.saved, emitter, frame);
     u32 stack_bytes = entry.stack_bytes;
     u64 exits = 0u64;
     ControlTargets targets = ControlTargets(address_of(exits), address_of(exits), address(), 0u64);
@@ -6965,8 +6993,10 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     if (input.publish != 0) {
         buffer = scalar.reserve(emitter, 16u64 + 24u64 * input.summary_count);
         output = unsafe_address(address_bits(buffer.image) + buffer.end);
+        Span empty = Span(address(), 0u64, 0u64);
+        AbiValue summary = AbiValue(input.summary, empty, input.summary_first, input.summary_words);
         u64 bytes = abi_value(stack_bytes, input.summary_count, AbiMemoryMode::RangeSummary,
-            input.summary, host.summary_component, output);
+            summary, abi_operands(scalar), output);
         scalar.commit(emitter, buffer.end + bytes);
     }
     finish_range_frame(input.frame, entry, exits, emitter, scalar.reserve, scalar.commit);

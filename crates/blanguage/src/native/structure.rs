@@ -1,6 +1,6 @@
 //! Synchronous access to the original x64 emitter and its machine observations.
 use super::*;
-use super::external::{abi_component, AbiComponent, NativeReference};
+use super::external::NativeReference;
 use std::ffi::c_void;
 
 type Slot = *mut c_void;
@@ -38,7 +38,8 @@ pub(super) struct ScalarHost {
     literals: *mut LiteralUses,
     reference: unsafe extern "C" fn(Slot, NativeReference),
     tile: tile::BodyHost,
-    call_component: AbiComponent,
+    abi_scalar_offset: u32,
+    abi_field_offset: u32,
     texture_offset: unsafe extern "C" fn(*const c_void, usize) -> u64,
 }
 
@@ -77,7 +78,8 @@ impl ScalarHost {
             literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
             reference: scalar_reference,
             tile: tile::BodyHost::new(e),
-            call_component: abi_component,
+            abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
+            abi_field_offset: std::mem::offset_of!((Scalar, u32), 1) as u32,
             texture_offset: texture::descriptor_offset,
         }
     }

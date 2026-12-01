@@ -61,19 +61,6 @@ extern "C" u64 stack_register(u8 register, bool restore, address output) on cpu;
 extern "C" u64 argument_register(u8 slot, u32 float_size, bool to_home, address output) on cpu;
 
 
-struct AbiValueComponent {
-    MoveLocation location;
-    u32 scalar;
-    u32 field_scalar;
-    u32 offset;
-};
-
-// Components borrow their locations from the original allocation. For a
-// range summary the slot is the actual saved stack size; the output pointer
-// is the fifth Win64 parameter. Reserve sixteen bytes plus twenty-four per
-// component, or forty-eight per component for packed integer results.
-extern "C" u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, address context,
-    cfn<AbiValueComponent,address,u64> component, address output) on cpu requires nonzero(component);
 // The caller owns sixteen bytes for computing and writing a frame address.
 extern "C" u64 abi_stack_pointer(u32 offset, u32 slot, address output) on cpu;
 
@@ -688,7 +675,6 @@ struct IndexedAddressHost {
     u32 stride_field;
     u32 workgroup;
 };
-struct CallValueLoan { Span components; Span values; address emitter; };
 
 u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect);
 
@@ -701,11 +687,12 @@ struct ScalarBodyHost {
     address literals;
     cfn<void,address,NativeReference> reference;
     TileBodyHost tile;
-    cfn<AbiValueComponent,address,u64> call_component;
+    u32 abi_scalar_offset;
+    u32 abi_field_offset;
     cfn<u64,address,usize> ensures memory(read) texture_offset;
 };
 // The register prefix survives frame setup as part of this one prologue.
-struct FunctionParameter { Node ty; u64 values; };
+struct FunctionParameter { Node ty; Span components; };
 enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ResultAddress=3;
     ScratchSave=4; FrameAllocate=5; NonvolatileSave=6; IntegerResult=7; FloatResult=8;
     IndirectResult=9; SuccessStatus=10; NonvolatileRestore=11; FrameRelease=12;
@@ -714,10 +701,7 @@ struct FunctionRange { u64 start; u64 end; u64 index; u64 position; FunctionRang
 struct FunctionHost {
     Host ir;
     cfn<FunctionParameter,address,u64> ensures memory(read) parameter;
-    cfn<CallValueLoan,address,u64,u64,u64> ensures memory(read) loan;
-    cfn<AbiValueComponent,address,u64> component;
     cfn<void,address,FunctionRange> publish;
-    cfn<CallValueLoan,address> result;
 };
 
 
@@ -728,22 +712,22 @@ struct FunctionCodeInput {
     Node result;
     u32 flags;
     u64 parameters;
-    u64 inputs;
-    u64 outputs;
+    Span inputs;
+    Span outputs;
     u64 saved;
 };
 struct FunctionCode { u64 stack; u32 oversized; u32 status; };
 
 extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput input, FunctionHost abi, RangeFrameHost storage, ScalarBodyHost scalar) on cpu
-    requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter) requires nonzero(abi.loan)
-    requires nonzero(abi.component) requires nonzero(abi.publish) requires nonzero(abi.result)
+    requires nonzero(abi.ir.inspect) requires nonzero(abi.parameter)
+    requires nonzero(abi.publish)
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset);
+    requires nonzero(scalar.texture_offset);
 
 struct RangeBodyProduct { u32 stack_bytes; u32 status; };
 
@@ -768,7 +752,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
+    requires nonzero(host.scalar.texture_offset)
     requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective);
 
@@ -780,24 +764,20 @@ struct CustomRangeInput {
     u32 break_on_head;
     u32 publish;
     u64 summary_count;
-    address summary;
+    Span summary;
+    u64 summary_first;
+    u64 summary_words;
     u64 saved;
-};
-
-struct CustomRangeHost {
-    RangeFrameHost frame;
-    cfn<AbiValueComponent,address,u64> summary_component;
 };
 
 // B owns the frame and lexical control targets for this emission. The original
 // emitter lends its buffers and owns the final image and source observations.
 extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput input,
-    ScalarBodyHost scalar, CustomRangeHost host) on cpu
-    requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
-    requires nonzero(host.summary_component)
+    ScalarBodyHost scalar, RangeFrameHost frame) on cpu
+    requires nonzero(frame.reserve) requires nonzero(frame.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
-    requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset);
+    requires nonzero(scalar.texture_offset);
