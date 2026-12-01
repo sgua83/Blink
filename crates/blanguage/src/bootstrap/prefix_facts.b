@@ -550,3 +550,56 @@ extern "C" void collect_captured_region(address context, address resource, addre
         field_index += 1u64;
     }
 }
+
+struct PrefixPublicationHead { usize first; usize last; };
+
+address publication_head(address heads, u64 binding) on cpu {
+    return unsafe_address(address_bits(heads) + binding * size_of<PrefixPublicationHead>());
+}
+
+address publication_next(address links, usize row) on cpu {
+    return unsafe_address(address_bits(links) + (row - 1u64) * size_of<usize>());
+}
+
+extern "C" void group_prefix_publications(address rows, usize count, usize bindings,
+    cfn<PrefixRow,address,u64> read_row, address context, PrefixPublicationHost host) on cpu
+    requires nonzero(read_row) requires nonzero(host.begin) requires nonzero(host.emit) {
+    if (count == 0u64) { return; }
+    let head_bytes = bindings * size_of<PrefixPublicationHead>();
+    let heads = HeapAlloc(GetProcessHeap(), 8, head_bytes + count * size_of<usize>());
+    if (heads == address()) { abort(); }
+    let links = unsafe_address(address_bits(heads) + head_bytes);
+
+    usize index = 0u64;
+    while (index < count) {
+        let row = read_row(rows, index);
+        let head = publication_head(heads, row.counter);
+        let last = unsafe_position<PrefixPublicationHead>(head).last;
+        let offset = index + 1u64;
+        if (last == 0u64) {
+            unsafe_position<PrefixPublicationHead>(head).first = offset;
+        } else {
+            unsafe_position<usize>(publication_next(links, last)) = offset;
+        }
+        unsafe_position<PrefixPublicationHead>(head).last = offset;
+        index += 1u64;
+    }
+
+    index = 0u64;
+    while (index < count) {
+        let row = read_row(rows, index);
+        let head = publication_head(heads, row.counter);
+        if (unsafe_position<PrefixPublicationHead>(head).first == index + 1u64) {
+            let batch = host.begin(context, row.counter);
+            host.emit(batch.output, row.domain, batch.base + row.word);
+            usize next = unsafe_position<usize>(publication_next(links, index + 1u64));
+            while (next != 0u64) {
+                let related = read_row(rows, next - 1u64);
+                host.emit(batch.output, related.domain, batch.base + related.word);
+                next = unsafe_position<usize>(publication_next(links, next));
+            }
+        }
+        index += 1u64;
+    }
+    HeapFree(GetProcessHeap(), 0, heads);
+}

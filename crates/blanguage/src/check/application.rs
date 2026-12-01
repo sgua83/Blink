@@ -4018,12 +4018,11 @@ impl Builder<'_> {
             }
         }
         self.call_domain(input.name(), target, physical, memory_use);
-        for relation in &interface.prefix_guarantees {
-            let count=&data[relation.count.binding];
-            let word=count.element_layout().0+relation.count.word;
-            let domain = prefix::domain(&data[relation.domain]);
-            let facts = std::iter::once((word, &domain));
-            unsafe { self.world.call(self.apply_application_prefixes(count, facts)).await }?;
+        for batch in prefix::application_guarantees(&data, &interface.prefix_guarantees) {
+            let facts = batch.facts.into_iter().map(|(word, domain)| (word, prefix::domain(&data[domain])))
+                .collect::<Vec<_>>();
+            let facts = facts.iter().map(|(word, fact)| (*word, fact));
+            unsafe { self.world.call(self.apply_application_prefixes(&data[batch.binding], facts)).await }?;
         }
         for name in held {
             unsafe { self.world.call(self.finish_scoped_argument(&name, span)).await }?;
@@ -5497,26 +5496,38 @@ impl Builder<'_> {
     pub(super) async fn apply_application_prefixes<'a>(
         &mut self, reference: &DataReference, facts: impl Iterator<Item = (u32, &'a view::Borrow)> + Clone,
     ) -> Result<()> {
-        let resource=view::resource_borrow(&reference.data);let names=self.env.keys().cloned().collect::<Vec<_>>();
+        let resource = view::resource_borrow_ref(&reference.data);
+        let names = self.env.keys().cloned().collect::<Vec<_>>();
         for name in names {
-            let mut binding=self.env[&name].clone();
-            for index in 0..binding_element_count(&binding){
-                let Some(data)=binding_element_data_mut(&mut binding,index)else{continue;};
-                let scopes=self.application_element_scopes(&reference.sources,&resource,data,(&self.path,&self.env));let unique=scopes.len()==1;
-                for(scope,mut complete,_)in scopes {
-                    let mut data=&mut *data;
+            let mut written = None;
+            for index in 0..binding_element_count(&self.env[&name]) {
+                let binding = written.as_ref().unwrap_or_else(|| &self.env[&name]);
+                let Some(data) = binding_element_data(binding, index) else { continue; };
+                let scopes = self.application_element_scopes(&reference.sources, &resource, data, (&self.path, &self.env));
+                if scopes.is_empty() { continue; }
+                let binding = written.get_or_insert_with(|| self.env[&name].clone());
+                let root = binding_element_data_mut(binding, index).unwrap();
+                let count = scopes.len();
+                for (scope, complete, _) in scopes {
+                    let mut action = unsafe { dataset_model_write(count, u32::from(complete), 0) }.action;
+                    let mut data = &mut *root;
                     for fields in scope {
                         unsafe { self.world.call(self.expand_current_element_facts(data)).await }?;
-                        complete&=data.length.minimum()==1&&data.length.maximum()==1;
-                        data=model_data_mut(data.elements.known_mut(),&fields).unwrap();
+                        if action != DatasetModelAction::Merge {
+                            action = unsafe { limit_dataset_model_write(action, data.length.minimum(), data.length.maximum()) };
+                        }
+                        data = model_data_mut(data.elements.known_mut(), &fields).unwrap();
                     }
-                    let when=bounds::Condition::constant(unique&&complete).assume(&bounds::Clause::default(),true);
+                    let when = if action == DatasetModelAction::Replace { bounds::Clause::default() }
+                        else { bounds::Clause::impossible() };
                     for (word, fact) in facts.clone() {
                         data.prefixes.entry(word).or_default().union_restricted(fact, &when);
                     }
                 }
             }
-            self.env.insert(name,binding);
+            if let Some(binding) = written {
+                self.env.insert(name, binding);
+            }
         }
         Ok(())
     }

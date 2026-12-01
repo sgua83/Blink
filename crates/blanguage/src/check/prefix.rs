@@ -840,3 +840,56 @@ pub(super) fn captured_requirements(parameters: &[(Access, &application::DataRef
     result.dedup();
     result
 }
+
+pub(super) struct PrefixPublication {
+    pub(super) binding: usize,
+    pub(super) facts: Vec<(u32, usize)>,
+}
+
+struct PublicationInput<'a> {
+    data: &'a [application::DataReference],
+    output: *mut Vec<PrefixPublication>,
+}
+
+#[repr(C)]
+struct PublicationBatch { output: *mut PrefixPublication, base: u32 }
+
+#[repr(C)]
+struct PublicationHost {
+    begin: unsafe extern "C" fn(*const c_void, u64) -> PublicationBatch,
+    emit: extern "C" fn(&mut PrefixPublication, u64, u32),
+}
+
+impl PublicationInput<'_> {
+    unsafe extern "C" fn begin(context: *const c_void, binding: u64) -> PublicationBatch {
+        let input = unsafe { &*context.cast::<Self>() };
+        let binding = binding as usize;
+        let base = input.data[binding].element_layout().0;
+        let output = unsafe { &mut *input.output };
+        let index = output.len();
+        output.push(PrefixPublication { binding, facts: Vec::new() });
+        PublicationBatch { output: &mut output[index], base }
+    }
+
+    extern "C" fn emit(output: &mut PrefixPublication, binding: u64, word: u32) {
+        output.facts.push((word, binding as usize));
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::group_prefix_publications"]
+    fn group_prefix_publications(
+        rows: *const c_void, count: usize, bindings: usize,
+        read: unsafe extern "C" fn(*const c_void, u64) -> PrefixRow,
+        context: *const c_void, host: PublicationHost,
+    );
+}
+
+pub(super) fn application_guarantees(data: &[application::DataReference], rows: &[PrefixRelation]) -> Vec<PrefixPublication> {
+    let mut output = Vec::new();
+    let input = PublicationInput { data, output: &mut output };
+    let host = PublicationHost { begin: PublicationInput::begin, emit: PublicationInput::emit };
+    unsafe { group_prefix_publications(rows.as_ptr().cast(), rows.len(), data.len(), read_prefix_row,
+        std::ptr::from_ref(&input).cast(), host) };
+    output
+}

@@ -141,3 +141,14 @@ extern "C" void collect_captured_region(address context, address resource, addre
     requires nonzero(coverage.borrow_edges) requires nonzero(coverage.source) requires nonzero(coverage.same_source)
     requires nonzero(coverage.input_order) requires nonzero(coverage.call_order)
     requires nonzero(coverage.unconditional) requires nonzero(coverage.implied);
+
+struct PrefixPublicationBatch { address output; u32 base; };
+
+struct PrefixPublicationHost {
+    cfn<PrefixPublicationBatch,address,u64> begin;
+    cfn<void,address,u64,u32> emit;
+};
+
+extern "C" void group_prefix_publications(address rows, usize count, usize bindings,
+    cfn<PrefixRow,address,u64> read_row, address context, PrefixPublicationHost host) on cpu
+    requires nonzero(read_row) requires nonzero(host.begin) requires nonzero(host.emit);
