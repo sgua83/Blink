@@ -1,6 +1,5 @@
 //! Borrowed IR and primitive access to the one native allocation graph.
 use super::*;
-use crate::builtin_types::ScalarEncoding;
 use crate::ir::dataflow::Span;
 use crate::ir::{PRIVATE_LIVE_HOST, PrivateLiveHost};
 
@@ -20,7 +19,6 @@ struct Core {
 struct Host {
     core: Core,
     live: PrivateLiveHost,
-    scalar: unsafe extern "C" fn(*const Scalar) -> ScalarEncoding,
     next_local: unsafe extern "C" fn(*mut c_void) -> Span,
     register_operand: unsafe extern "C" fn(*mut c_void, Reg) -> u32,
 }
@@ -69,10 +67,6 @@ pub(super) fn phase_interference(graph: &mut Graph, live: &[PrivateSlot]) {
 }
 pub(super) fn inputs(graph: &mut Graph, inputs: &[Reg]) { unsafe { graph_inputs(graph.state, inputs.as_ptr(), inputs.len()) } }
 
-unsafe extern "C" fn scalar(value: *const Scalar) -> ScalarEncoding {
-    unsafe { *value }.into()
-}
-
 unsafe extern "C" fn next_local(context: *mut c_void) -> Span {
     let types = unsafe { &mut *context.cast::<btree_map::Values<'_, usize, Ty>>() };
     types.next().map_or(Span::EMPTY, |ty| Span::field(&ty.components, |component| &component.0))
@@ -100,6 +94,6 @@ unsafe extern "C" fn register_operand(context: *mut c_void, register: Reg) -> u3
 
 const CORE: Core = Core { visit_set };
 const HOST: Host = Host {
-    core: CORE, live: PRIVATE_LIVE_HOST, scalar, next_local,
+    core: CORE, live: PRIVATE_LIVE_HOST, next_local,
     register_operand,
 };

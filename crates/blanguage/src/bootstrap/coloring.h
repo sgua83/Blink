@@ -1,7 +1,6 @@
 module bootstrap.coloring;
 import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion;
-import bootstrap.scalar_fold;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
 
@@ -27,7 +26,6 @@ struct GraphCore {
 struct GraphHost {
     GraphCore core;
     LiveHost live;
-    cfn<ScalarEncoding,address> ensures memory(read) scalar;
     cfn<Span,address> next_local;
     cfn<u32,address,usize> register_operand;
 };
@@ -38,7 +36,7 @@ struct GraphRequest {
 };
 struct GraphBuilt {address state;u32 uses_r15;};
 extern "C" GraphBuilt graph_create(address request,GraphHost host) on cpu
-    requires nonzero(host.core.visit_set) requires nonzero(host.live.ir.inspect) requires nonzero(host.scalar)
+    requires nonzero(host.core.visit_set) requires nonzero(host.live.ir.inspect)
     requires nonzero(host.next_local)
     requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
     requires nonzero(host.live.insert_register) requires nonzero(host.register_operand);

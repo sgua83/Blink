@@ -4,6 +4,7 @@ import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
+import bootstrap.scalar_fold;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -592,7 +593,7 @@ bool graph_call_uses_r15(Span arguments, Host ir) on cpu requires nonzero(ir.ins
 u32 graph_instruction(address graph,View node,Span registers,address live,
     u64 weight,GraphHost host) on cpu
     requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.scalar)
+    requires nonzero(host.live.ir.inspect)
     requires nonzero(host.register_operand) requires nonzero(host.live.change) {
     u32 uses_r15=0;
     u64 outgoing=0u64;
@@ -613,7 +614,7 @@ u32 graph_instruction(address graph,View node,Span registers,address live,
     u64 source=node.b;
     if(node.tag==OP_LOAD_LOCAL){transfer=1;source+=unsafe_position<GraphData>(graph).registers;}
     else if(node.tag==OP_STORE_LOCAL){transfer=1;destination+=unsafe_position<GraphData>(graph).registers;}
-    else if(node.tag==OP_CAST && bit_copy(graph_scalar(registers,node.b,host.scalar),graph_scalar(registers,node.a,host.scalar))){
+    else if(node.tag==OP_CAST && bit_copy(graph_scalar(registers,node.b),graph_scalar(registers,node.a))){
         transfer=1;
     }
     if(transfer!=0 && (unsafe_position<ColorPlace>(place_at(unsafe_position<GraphData>(graph).places,destination)).width==0 ||
@@ -757,7 +758,7 @@ void walk_replace(WalkReplace replace,GraphHost host) on cpu
 }
 u32 walk_block(address graph,address work,WalkBlock block,Span registers,address empty,GraphHost host) on cpu
     requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.scalar)
+    requires nonzero(host.live.ir.inspect)
     requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
     requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
     u32 uses_r15=0;
@@ -794,7 +795,7 @@ u32 walk_block(address graph,address work,WalkBlock block,Span registers,address
 }
 u32 walk_step(address graph,address work,GraphWork step,Span registers,address empty,GraphHost host) on cpu
     requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.scalar)
+    requires nonzero(host.live.ir.inspect)
     requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
     requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
     match(step){
@@ -807,7 +808,7 @@ u32 walk_step(address graph,address work,GraphWork step,Span registers,address e
 }
 u32 walk_graph(address graph,GraphRequest input,GraphHost host) on cpu
     requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.scalar)
+    requires nonzero(host.live.ir.inspect)
     requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
     requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
     address work=color_offset(graph,size_of<GraphData>());
@@ -821,16 +822,14 @@ u32 walk_graph(address graph,GraphRequest input,GraphHost host) on cpu
     unsafe_position<GraphWalk>(work)=GraphWalk(address(),0u64,0u64);
     return uses_r15;
 }
-ScalarEncoding graph_scalar(Span scalars,usize index,cfn<ScalarEncoding,address> ensures memory(read) scalar) on cpu
-    requires nonzero(scalar) {
-    return scalar(color_offset(scalars.data,index*u64(scalars.stride)));
+ScalarEncoding graph_scalar(Span scalars,usize index) on cpu {
+    return scalar_encoding(u32(unsafe_position<u8>(color_offset(scalars.data,index*u64(scalars.stride)))));
 }
 
-usize initialize_scalar_span(address places,usize first,Span scalars,inout u32 widths,
-    cfn<ScalarEncoding,address> ensures memory(read) scalar) on cpu requires nonzero(scalar) {
+usize initialize_scalar_span(address places,usize first,Span scalars,inout u32 widths) on cpu {
     usize index=0u64;
     while(index<scalars.count){
-        ScalarEncoding input=graph_scalar(scalars,index,scalar);
+        ScalarEncoding input=graph_scalar(scalars,index);
         widths|=input.width;
         unsafe_position<ColorPlace>(place_at(places,first+index))=
             ColorPlace(0u64,ColorPlaceKind::Unseen,u8(input.width/8),input.kind==ScalarKind::Float?u8(1):u8(0));
@@ -852,14 +851,14 @@ extern "C" void mark_private(address graph, usize begin, usize end) on cpu {
 }
 
 void initialize_scalar_places(address graph,GraphRequest input,GraphHost host) on cpu
-    requires nonzero(host.scalar) requires nonzero(host.next_local) requires nonzero(host.live.ir.inspect) {
+    requires nonzero(host.next_local) requires nonzero(host.live.ir.inspect) {
     address places=unsafe_position<GraphData>(graph).places;
     u32 widths=0;
-    usize first=initialize_scalar_span(places,0u64,input.registers,widths,host.scalar);
+    usize first=initialize_scalar_span(places,0u64,input.registers,widths);
     while(true){
         Span scalars=host.next_local(input.locals);
         if(address_bits(scalars.data)==0u64){break;}
-        first=initialize_scalar_span(places,first,scalars,widths,host.scalar);
+        first=initialize_scalar_span(places,first,scalars,widths);
     }
     // Keep logical widths before marking addressable places.
     unsafe_position<GraphData>(graph).scalar_widths=widths;
@@ -868,7 +867,7 @@ void initialize_scalar_places(address graph,GraphRequest input,GraphHost host) o
 
 extern "C" GraphBuilt graph_create(address request,GraphHost host) on cpu
     requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.scalar)
+    requires nonzero(host.live.ir.inspect)
     requires nonzero(host.next_local)
     requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
     requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
