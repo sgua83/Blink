@@ -15,6 +15,20 @@ extern "C" MipExtent mip_extent(MipExtent base, u32 level) on cpu {
         max(base.depth >> level, 1));
 }
 
+extern "C" u64 staged_image_mips(MipExtent base, u32 levels, u64 texel_bytes, u32 alignment,
+    address context, cfn<void,address,u32,StagedImageMip> record) on cpu
+    requires nonzero(alignment) requires nonzero(record) {
+    u64 end = 0u64;
+    for (level in 0..levels) {
+        MipExtent extent = mip_extent(base, level);
+        u64 bytes = u64(extent.width) * u64(extent.height) * u64(extent.depth) * texel_bytes;
+        u64 offset = round_size(end, alignment);
+        record(context, level, StagedImageMip(extent, offset, bytes));
+        end = offset + bytes;
+    }
+    return end;
+}
+
 extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
     cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu

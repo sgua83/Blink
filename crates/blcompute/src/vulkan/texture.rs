@@ -24,32 +24,50 @@ pub(super) struct BufferImageCopy {
     pub(super) image_offset: [i32; 3],
     pub(super) extent: VkExtent3D,
 }
-fn mip_copies(dimensions: [u32; 3], levels: u32, texel_bytes: u64) -> (Vec<BufferImageCopy>, u64) {
-    let mut offset = 0u64;
-    let mut copies = Vec::with_capacity(levels as usize);
-    for mip in 0..levels {
-        let [width, height, depth] = mip_extent(dimensions, mip);
-        offset = (offset + 3) & !3;
-        copies.push(BufferImageCopy {
-            offset,
-            row_length: 0,
-            image_height: 0,
-            subresource: Subresource {
-                aspect: 1,
-                mip,
-                base_layer: 0,
-                layers: 1,
-            },
-            image_offset: [0; 3],
-            extent: VkExtent3D {
-                width,
-                height,
-                depth,
-            },
-        });
-        offset += width as u64 * height as u64 * depth as u64 * texel_bytes;
-    }
-    (copies, offset)
+#[repr(C)]
+struct StagedImageMip {
+    extent: VkExtent3D,
+    offset: u64,
+    bytes: u64,
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "codec.type_layout::staged_image_mips"]
+    fn staged_image_mips(
+        base: VkExtent3D, levels: u32, texel_bytes: u64, alignment: u32, context: *mut c_void,
+        record: unsafe extern "C-unwind" fn(*mut c_void, u32, StagedImageMip),
+    ) -> u64;
+}
+
+struct MipCopies {
+    regions: Vec<BufferImageCopy>,
+    payloads: Vec<usize>,
+}
+
+unsafe extern "C-unwind" fn record_mip_copy(context: *mut c_void, mip: u32, plan: StagedImageMip) {
+    let copies = unsafe { &mut *context.cast::<MipCopies>() };
+    copies.regions.push(BufferImageCopy {
+        offset: plan.offset,
+        row_length: 0,
+        image_height: 0,
+        subresource: Subresource { aspect: 1, mip, base_layer: 0, layers: 1 },
+        image_offset: [0; 3],
+        extent: plan.extent,
+    });
+    copies.payloads.push(plan.bytes as usize);
+}
+
+fn mip_copies(dimensions: [u32; 3], levels: u32, texel_bytes: u64) -> (MipCopies, u64) {
+    let mut copies = MipCopies {
+        regions: Vec::with_capacity(levels as usize),
+        payloads: Vec::with_capacity(levels as usize),
+    };
+    let [width, height, depth] = dimensions;
+    let bytes = unsafe {
+        staged_image_mips(VkExtent3D { width, height, depth }, levels, texel_bytes, 4,
+            std::ptr::from_mut(&mut copies).cast(), record_mip_copy)
+    };
+    (copies, bytes)
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -437,11 +455,11 @@ impl Device {
         let (copies, bytes) = mip_copies(dimensions, texture.mips, format.texel_bytes() as u64);
         let staging = Allocation::new(self.inner.clone(), bytes, 1, 6, 1)?;
         let mapped = staging.mapping()?;
-        for (pixels, copy) in levels.zip(&copies) {
+        for (pixels, (copy, &count)) in levels.zip(copies.regions.iter().zip(&copies.payloads)) {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_bytes().as_ptr(), mapped.cast::<u8>().add(copy.offset as usize),
-                    pixels.as_bytes().len(),
+                    count,
                 );
             }
         }
@@ -449,7 +467,7 @@ impl Device {
         self.write_image(texture, Some(staging), Dependencies::Empty, |commands, texture, _| {
             unsafe {
                 (self.inner.functions.vkCmdCopyBufferToImage)(
-                    commands.command, buffer, texture.image, 7, copies.len() as u32, copies.as_ptr(),
+                    commands.command, buffer, texture.image, 7, copies.regions.len() as u32, copies.regions.as_ptr(),
                 );
             }
         })
@@ -686,8 +704,8 @@ impl Device {
                 texture.image,
                 6,
                 target.buffer,
-                copies.len() as u32,
-                copies.as_ptr(),
+                copies.regions.len() as u32,
+                copies.regions.as_ptr(),
             );
             let barrier = ImageBarrier {
                 source_access: 0x800,
@@ -715,13 +733,12 @@ impl Device {
         drop(commands);
         drop(point);
         result?;
-        let mut levels = Vec::with_capacity(copies.len());
+        let mut levels = Vec::with_capacity(copies.regions.len());
         target.read_with(|mapped| -> Result<()> {
-            for copy in &copies {
+            for (copy, &count) in copies.regions.iter().zip(&copies.payloads) {
                 let width = copy.extent.width;
                 let height = copy.extent.height;
                 let depth = copy.extent.depth;
-                let count = width as usize * height as usize * depth as usize * sampled.format.texel_bytes();
                 let bytes =
                     unsafe { std::slice::from_raw_parts(mapped.add(copy.offset as usize), count) };
                 let pixels = crate::TextureTexels::from_bytes(sampled.format, bytes)?;

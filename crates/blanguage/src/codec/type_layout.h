@@ -6,6 +6,11 @@ struct MipExtent { u32 width; u32 height; u32 depth; };
 extern "C" u32 mip_level_count(MipExtent base) on cpu;
 extern "C" MipExtent mip_extent(MipExtent base, u32 level) on cpu;
 
+struct StagedImageMip { MipExtent extent; u64 offset; u64 bytes; };
+extern "C" u64 staged_image_mips(MipExtent base, u32 levels, u64 texel_bytes, u32 alignment,
+    address context, cfn<void,address,u32,StagedImageMip> record) on cpu
+    requires nonzero(alignment) requires nonzero(record);
+
 struct VectorLayout {
     u64 size;
     u32 alignment;
