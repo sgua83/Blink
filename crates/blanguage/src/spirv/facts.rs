@@ -1,65 +1,159 @@
-//! Compiler-only queries borrow every module from its original image container.
-use super::{DecodeError, ProgramImage, ShaderCode, StageCode, TerminalScan, module_json};
-use crate::ir::{ExecutionPlan, ExecutionStage};
+//! Borrow the original GPU image and its selected shader entries for the B query.
+use super::{DecodeError, ProgramImage, ShaderCode, StageCode, TerminalScan,
+    decode::{Host, Output, ReadOutcome, Text, Words}};
+use crate::ir::ExecutionPlan;
+use std::{ffi::c_void, ptr};
 
-type Result<T> = std::result::Result<T, DecodeError>;
-fn text(value: &str) -> String { let mut out = String::new(); crate::json::string(&mut out, value); out }
-fn array(values: impl IntoIterator<Item = String>) -> String { format!("[{}]", values.into_iter().collect::<Vec<_>>().join(",")) }
-fn object(values: &[(&str, String)]) -> String {
-    format!("{{{}}}", values.iter().map(|(key, value)| format!("{}:{value}", text(key))).collect::<Vec<_>>().join(","))
+#[repr(C)]
+struct ImageOutput {
+    host: Host,
+    early: *mut c_void,
+    view: unsafe extern "C" fn(*const c_void) -> Text,
+    clear: unsafe extern "C" fn(*mut c_void),
 }
-fn at(mut error: DecodeError, location: &str) -> DecodeError {
-    error.reason = format!("{location}: {}", error.reason); error
+
+impl ImageOutput {
+    fn new(out: &mut Output, early: &mut String) -> Self {
+        Self { host: out.host(), early: ptr::from_mut(early).cast(), view, clear }
+    }
 }
-fn optional(words: &Option<Vec<u32>>, field: &str) -> Result<String> {
-    words.as_deref().map_or_else(|| Ok("null".into()), |words| module_json(words).map_err(|error| at(error, field)))
+
+unsafe extern "C" fn view(buffer: *const c_void) -> Text {
+    Text::new(unsafe { &*buffer.cast::<String>() })
 }
+
+unsafe extern "C" fn clear(buffer: *mut c_void) {
+    unsafe { &mut *buffer.cast::<String>() }.clear();
+}
+
+#[repr(C)]
+struct ShaderView {
+    words: Words,
+    ranks: u64,
+}
+
+impl From<&ShaderCode> for ShaderView {
+    fn from(shader: &ShaderCode) -> Self {
+        Self { words: Words::new(&shader.words), ranks: u64::from(shader.ranks) }
+    }
+}
+
+impl ShaderView {
+    const ABSENT: Self = Self { words: Words::ABSENT, ranks: 0 };
+}
+
+#[repr(C)]
+struct StageView {
+    main: Words,
+    tail: Words,
+    scan_add: Words,
+    finish_words: Words,
+    finish_name: Text,
+    dispatch: Words,
+    selector: Words,
+}
+
+#[repr(C)]
+struct TerminalView {
+    shader: ShaderView,
+    kind: u32,
+}
+
+impl From<Option<TerminalScan<'_>>> for TerminalView {
+    fn from(terminal: Option<TerminalScan<'_>>) -> Self {
+        match terminal {
+            None => Self { shader: ShaderView::ABSENT, kind: 0 },
+            Some(TerminalScan::Canonical) => Self { shader: ShaderView::ABSENT, kind: 1 },
+            Some(TerminalScan::Alternate(shader)) => Self { shader: shader.into(), kind: 2 },
+        }
+    }
+}
+
+#[repr(C)]
+struct AdditionalView {
+    sort: *const c_void,
+    sort_count: u64,
+    single_group: ShaderView,
+    root: TerminalView,
+    tail: TerminalView,
+}
+
+#[repr(C)]
+struct ImageSource {
+    context: *const c_void,
+    stage: unsafe extern "C" fn(*const c_void, u64) -> StageView,
+    additional: unsafe extern "C" fn(*const c_void, u64) -> AdditionalView,
+    sorted: unsafe extern "C" fn(*const c_void, u64) -> ShaderView,
+}
+
+struct Original<'a> {
+    plan: &'a ExecutionPlan,
+    stages: &'a [StageCode],
+}
+
+unsafe extern "C" fn stage(context: *const c_void, index: u64) -> StageView {
+    let original = unsafe { &*context.cast::<Original<'_>>() };
+    let stage = &original.stages[index as usize];
+    let optional = |words: &Option<Vec<u32>>| words.as_deref().map_or(Words::ABSENT, Words::new);
+    let (finish_words, finish_name) = stage.finish.as_ref().map_or(
+        (Words::ABSENT, Text::ABSENT), |(name, words)| (Words::new(words), Text::new(name)));
+    StageView {
+        main: Words::new(&stage.main),
+        tail: optional(&stage.tail),
+        scan_add: optional(&stage.scan_add),
+        finish_words,
+        finish_name,
+        dispatch: optional(&stage.dispatch),
+        selector: optional(&stage.selector),
+    }
+}
+
+unsafe extern "C" fn additional(context: *const c_void, index: u64) -> AdditionalView {
+    let original = unsafe { &*context.cast::<Original<'_>>() };
+    let index = index as usize;
+    let shaders = original.stages[index].additional_shaders(original.plan, &original.plan.stages()[index]);
+    let [root, tail] = shaders.terminal_scans;
+    AdditionalView {
+        sort: shaders.sort.as_ptr().cast(),
+        sort_count: shaders.sort.len() as u64,
+        single_group: shaders.segmented_single_group.map_or(ShaderView::ABSENT, ShaderView::from),
+        root: root.into(),
+        tail: tail.into(),
+    }
+}
+
+unsafe extern "C" fn sorted(shaders: *const c_void, index: u64) -> ShaderView {
+    unsafe { &*shaders.cast::<ShaderCode>().add(index as usize) }.into()
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.spirv_observation::write_shader"]
+    fn write_shader(shader: ShaderView, output: ImageOutput) -> ReadOutcome;
+    #[link_name = "bootstrap.spirv_observation::write_image"]
+    fn write_image(name: Text, count: u64, source: ImageSource, output: ImageOutput) -> ReadOutcome;
+}
+
 impl ShaderCode {
     /// Reads these original words and the optional subgroup rank requirement.
-    pub fn code_json(&self) -> Result<String> {
-        Ok(object(&[("kind", text("spirv_shader")), ("ranks", self.ranks.to_string()),
-            ("module", module_json(&self.words).map_err(|error| at(error, "words"))?)]))
+    pub fn code_json(&self) -> Result<String, DecodeError> {
+        let mut output = Output::default();
+        let mut early = String::new();
+        let outcome = unsafe { write_shader(self.into(), ImageOutput::new(&mut output, &mut early)) };
+        output.into_result(outcome)
     }
 }
-impl StageCode {
-    fn code_json(&self, plan: &ExecutionPlan, stage: &ExecutionStage) -> Result<String> {
-        let finish = match &self.finish {
-            None => "null".into(),
-            Some((name, words)) => object(&[("name", text(name)),
-                ("module", module_json(words).map_err(|error| at(error, "finish"))?)]),
-        };
-        let additional = self.additional_shaders(plan, stage);
-        let sort = if additional.sort.is_empty() {
-            "null".into()
-        } else {
-            array(additional.sort.iter().enumerate().map(|(index, shader)| {
-                shader.code_json().map_err(|error| at(error, &format!("sort[{index}]")))
-            }).collect::<Result<Vec<_>>>()?)
-        };
-        let single_group = additional.segmented_single_group.map_or_else(|| Ok("null".into()),
-            |shader| shader.code_json().map_err(|error| at(error, "single_group")))?;
-        let terminal = |name, choice: Option<TerminalScan<'_>>| match choice {
-            None => Ok("null".into()),
-            Some(TerminalScan::Canonical) => Ok(object(&[("canonical", "true".into())])),
-            Some(TerminalScan::Alternate(shader)) => shader.code_json().map_err(|error| at(error, name)),
-        };
-        let [root, tail] = additional.terminal_scans;
-        Ok(object(&[("kind", text("spirv_stage")),
-            ("main", module_json(&self.main).map_err(|error| at(error, "main"))?),
-            ("tail", optional(&self.tail, "tail")?), ("scan_add", optional(&self.scan_add, "scan_add")?),
-            ("finish", finish), ("dispatch", optional(&self.dispatch, "dispatch")?),
-            ("selector", optional(&self.selector, "selector")?), ("sort", sort),
-            ("single_group", single_group), ("terminal_root", terminal("terminal_root", root)?),
-            ("terminal_tail", terminal("terminal_tail", tail)?)]))
-    }
-}
+
 impl<P> ProgramImage<P> {
     /// Reads every original stage/module; offsets and IDs are local to each module.
-    pub fn code_json(&self) -> Result<String> {
-        let stages = self.stages().iter().zip(self.program().stages()).enumerate().map(|(index, (stage, layout))| {
-            stage.code_json(self.program(), layout).map_err(|error| at(error, &format!("stage[{index}]")))
-        }).collect::<Result<Vec<_>>>()?;
-        Ok(object(&[("kind", text("gpu_program_image")), ("program", text(self.program().name())),
-            ("offset_basis", text("each_module_relative")), ("stages", array(stages))]))
+    pub fn code_json(&self) -> Result<String, DecodeError> {
+        let original = Original { plan: self.program(), stages: self.stages() };
+        let source = ImageSource { context: ptr::from_ref(&original).cast(), stage, additional, sorted };
+        let count = original.stages.len().min(original.plan.stages().len()) as u64;
+        let mut output = Output::default();
+        let mut early = String::new();
+        let outcome = unsafe {
+            write_image(Text::new(original.plan.name()), count, source, ImageOutput::new(&mut output, &mut early))
+        };
+        output.into_result(outcome)
     }
 }

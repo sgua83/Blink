@@ -21,25 +21,35 @@ impl Error for DecodeError {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Text {
+pub(super) struct Text {
     bytes: *const u8,
     count: u64,
 }
 
 impl Text {
-    fn new(value: &str) -> Self {
+    pub(super) const ABSENT: Self = Self { bytes: std::ptr::null(), count: 0 };
+
+    pub(super) fn new(value: &str) -> Self {
         Self { bytes: value.as_ptr(), count: value.len() as u64 }
     }
 }
 
 #[repr(C)]
-struct Words {
+pub(super) struct Words {
     data: *const u32,
     count: u64,
 }
 
+impl Words {
+    pub(super) const ABSENT: Self = Self { data: std::ptr::null(), count: 0 };
+
+    pub(super) fn new(words: &[u32]) -> Self {
+        Self { data: words.as_ptr(), count: words.len() as u64 }
+    }
+}
+
 #[repr(C)]
-struct ReadOutcome {
+pub(super) struct ReadOutcome {
     word_offset: u64,
     valid: bool,
 }
@@ -55,7 +65,7 @@ struct FileOutcome {
 type Append = unsafe extern "C" fn(*mut c_void, *const u8, u64);
 
 #[repr(C)]
-struct Host {
+pub(super) struct Host {
     summary: *mut c_void,
     instructions: *mut c_void,
     diagnostic: *mut c_void,
@@ -78,14 +88,14 @@ unsafe extern "C" fn append(output: *mut c_void, bytes: *const u8, count: u64) {
 }
 
 #[derive(Default)]
-struct Output {
+pub(super) struct Output {
     summary: String,
     instructions: String,
     diagnostic: String,
 }
 
 impl Output {
-    fn host(&mut self) -> Host {
+    pub(super) fn host(&mut self) -> Host {
         Host {
             summary: (&raw mut self.summary).cast(),
             instructions: (&raw mut self.instructions).cast(),
@@ -95,20 +105,27 @@ impl Output {
     }
 
     fn into_module(mut self, outcome: ReadOutcome) -> Result<String, DecodeError> {
-        if !outcome.valid {
-            return Err(DecodeError {
+        if outcome.valid {
+            unsafe { finish((&raw mut self.summary).cast(), Text::new(&self.instructions), append) };
+        }
+        self.into_result(outcome)
+    }
+
+    pub(super) fn into_result(self, outcome: ReadOutcome) -> Result<String, DecodeError> {
+        if outcome.valid {
+            Ok(self.summary)
+        } else {
+            Err(DecodeError {
                 offset_words: (outcome.word_offset != u64::MAX).then_some(outcome.word_offset as usize),
                 reason: self.diagnostic,
-            });
+            })
         }
-        unsafe { finish((&raw mut self.summary).cast(), Text::new(&self.instructions), append) };
-        Ok(self.summary)
     }
 }
 
 /// Borrows the original words for the synchronous Blink reader.
 pub fn module_json(input: &[u32]) -> Result<String, DecodeError> {
-    let words = Words { data: input.as_ptr(), count: input.len() as u64 };
+    let words = Words::new(input);
     let mut output = Output::default();
     let outcome = unsafe { read_module(words, output.host()) };
     output.into_module(outcome)
