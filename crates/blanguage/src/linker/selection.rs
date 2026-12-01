@@ -22,16 +22,28 @@ struct ImportView {name:Bytes,contract:Bytes}
 struct ExportView {name:Bytes,keep:u64}
 #[derive(Clone,Copy)]#[repr(C)]
 struct FrameView {section:u64,present:u64,keep:u64,mapping:u64}
-#[derive(Clone,Copy)]#[repr(C)]
-pub(crate) struct RootView<'a> {
-    name: ModuleName<'a>,
-    contract: Bytes,
+#[repr(C)]
+pub(crate) struct RootBindings<'a> {
+    rows: *const c_void,
+    count: u64,
     owner: PhantomData<&'a [u8]>,
+}
+impl Drop for RootBindings<'_> {
+    fn drop(&mut self) {
+        unsafe { release_root_contracts(self.rows) };
+    }
+}
+#[repr(C)]
+struct RootBinding<'a> {
+    roots: RootBindings<'a>,
+    missing: Bytes,
 }
 unsafe extern "C" {
     #[link_name = "bootstrap.native_select::bind_root_contracts"]
-    fn bind_native_roots(roots: *mut RootView<'_>, count: usize, context: *const c_void,
-        lookup: unsafe extern "C" fn(*const c_void, Bytes) -> Bytes) -> usize;
+    fn bind_native_roots<'a>(names: *const ModuleName<'a>, count: u64, context: *const c_void,
+        lookup: unsafe extern "C" fn(*const c_void, Bytes) -> Bytes) -> RootBinding<'a>;
+    #[link_name = "bootstrap.native_select::release_root_contracts"]
+    fn release_root_contracts(rows: *const c_void);
 }
 
 unsafe extern "C" fn lookup_contract<'a, F>(context: *const c_void, name: Bytes) -> Bytes
@@ -43,21 +55,18 @@ where
 }
 
 pub(crate) fn bind_root_contracts<'a, F>(
-    names: Vec<ModuleName<'a>>, lookup: F,
-) -> std::result::Result<Vec<RootView<'a>>, String>
+    names: &[ModuleName<'a>], lookup: F,
+) -> std::result::Result<RootBindings<'a>, String>
 where
     F: Fn(&str) -> Option<&'a [u8]>,
 {
-    let mut roots: Vec<_> = names.into_iter().map(|name| RootView {
-        name, contract: borrowed(&[]), owner: PhantomData,
-    }).collect();
-    let missing = unsafe {
-        bind_native_roots(roots.as_mut_ptr(), roots.len(), std::ptr::from_ref(&lookup).cast(), lookup_contract::<F>)
+    let binding = unsafe {
+        bind_native_roots(names.as_ptr(), names.len() as u64, std::ptr::from_ref(&lookup).cast(), lookup_contract::<F>)
     };
-    if missing == 0 {
-        Ok(roots)
+    if binding.missing.bytes.is_null() {
+        Ok(binding.roots)
     } else {
-        Err(format!("缺少模块函数接口 {}", roots[missing - 1].name.as_str()))
+        Err(format!("缺少模块函数接口 {}", text(&binding.missing)))
     }
 }
 #[repr(C)]
@@ -68,7 +77,7 @@ struct View {
     runtime:*mut RuntimeView,runtime_count:u64,library_count:u64,
 }
 #[derive(Clone,Copy)]#[repr(C)]
-struct Params<'a> {native_mode:u64,roots:*const RootView<'a>,root_count:u64,types:u64,programs:u64,runtime_library:Bytes}
+struct Params {native_mode:u64,roots:*const c_void,root_count:u64,types:u64,programs:u64,runtime_library:Bytes}
 #[repr(u32)]
 enum AppendStatus { Unchanged, Appended, Failed }
 #[derive(Clone,Copy)]#[repr(C)]
@@ -97,7 +106,7 @@ type NativeArchive = unsafe extern "C" fn(*mut c_void, u64) -> u64;
 type ResourceBinding = unsafe extern "C" fn(*mut c_void, *mut View, ResourceRequest) -> AppendStatus;
 unsafe extern "C" {
     #[link_name="bootstrap.native_select::choose"]
-    fn choose(input:View,params:Params<'_>,context:*mut c_void,extract:Extract,native_archive:NativeArchive,resources:ResourceBinding)->SelectionResult;
+    fn choose(input:View,params:Params,context:*mut c_void,extract:Extract,native_archive:NativeArchive,resources:ResourceBinding)->SelectionResult;
     #[link_name="bootstrap.native_select::release_slots"]
     fn release_slots(slots:LocalSlots);
 }
@@ -348,12 +357,12 @@ pub(super) fn select<'a, Payload: ReadSection>(
     inputs: Inputs<'a, Payload>, roots: Roots<'_>,
     borrowed: impl Fn(&'a Vec<u8>) -> Payload,
 ) -> Result<Selection<Payload>> {
-    let(native_mode,types,programs,roots,stack_output)=match roots{
-        Roots::Entry { stack_output }=>(0,0,0,&[][..],stack_output),
-        Roots::Symbols(roots,types,programs)=>(1,u64::from(types),u64::from(programs),roots,false),
+    let (native_mode, types, programs, roots, root_count, stack_output) = match roots {
+        Roots::Entry { stack_output } => (0, 0, 0, std::ptr::null(), 0, stack_output),
+        Roots::Symbols(roots, types, programs) => (1, u64::from(types), u64::from(programs), roots.rows, roots.count, false),
     };
     let mut context=Context::new(inputs, stack_output, native_mode != 0);
-    let params=Params{native_mode,types,programs,roots:roots.as_ptr(),root_count:roots.len() as u64,runtime_library:Bytes::new(crate::application::RUNTIME_LIBRARY)};
+    let params=Params{native_mode,types,programs,roots,root_count,runtime_library:Bytes::new(crate::application::RUNTIME_LIBRARY)};
     let input=context.view();
     let result=unsafe{choose(input,params,std::ptr::from_mut(&mut context).cast(), extract::<Payload>, native_archive::<Payload>, binding::<Payload>)};
     match result.error{

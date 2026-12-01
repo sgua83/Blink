@@ -83,12 +83,12 @@ pub(crate) struct ModuleLink<'a> {
 pub(crate) fn link_inputs<'a, 'object>(
     image: ModuleLink<'a>, inputs: Vec<crate::object::Input>,
     borrowed: impl IntoIterator<Item = &'object crate::object::Object>,
-    bind_roots: impl FnOnce(Vec<ModuleName<'a>>) -> Result<Vec<crate::linker::RootView<'a>>, String>,
+    bind_roots: impl FnOnce(&[ModuleName<'a>]) -> Result<crate::linker::RootBindings<'a>, String>,
 ) -> Result<bool, String> {
     let linked = if image.external.is_empty() {
         None
     } else {
-        let roots = bind_roots(image.external)?;
+        let roots = bind_roots(&image.external)?;
         let types = u32::try_from(image.types).map_err(|error| error.to_string())?;
         let programs = u32::try_from(image.programs).map_err(|error| error.to_string())?;
         crate::linker::native::modules(inputs, borrowed, &roots, &image.local, types, programs)

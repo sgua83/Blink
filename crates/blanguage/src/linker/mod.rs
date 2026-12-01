@@ -2,7 +2,7 @@
 mod combine;
 mod selection;
 use selection::entry;
-pub(crate) use selection::{RootView, bind_root_contracts};
+pub(crate) use selection::{RootBindings, bind_root_contracts};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod msvc;
 mod imports;
@@ -103,7 +103,7 @@ struct Selection<Bytes> {
 
 enum Roots<'a> {
     Entry { stack_output: bool },
-    Symbols(&'a [RootView<'a>], u32, u32),
+    Symbols(&'a RootBindings<'a>, u32, u32),
 }
 pub(crate) fn link_object(object: Object, path: &Path) -> Result<()> {
     link_objects(Inputs { sources: vec![Source::Owned(LinkSectionBytes::from_generated(object))], libraries: Vec::new() }, path)

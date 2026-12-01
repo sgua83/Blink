@@ -5,6 +5,7 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct SelectBuffer {address data;u64 capacity;};
 struct SelectState {
@@ -104,19 +105,26 @@ address root_address(address roots, u64 index) on cpu {
 }
 SelectRoot root_at(SelectParams params,u64 i) on cpu {return unsafe_position<SelectRoot>(root_address(params.roots,i));}
 
-extern "C" u64 bind_root_contracts(address roots,u64 count,address context,
+extern "C" RootBinding bind_root_contracts(address names,u64 count,address context,
     cfn<BindingBytes,address,BindingBytes> lookup) on cpu requires nonzero(lookup) {
+    SelectBuffer roots=SelectBuffer(address(),0u64);
+    if(!reserve(roots,count,size_of<SelectRoot>())){abort();}
     u64 index=0u64;
     while(index<count) {
-        address slot=root_address(roots,index);
-        SelectRoot root=unsafe_position<SelectRoot>(slot);
-        let contract=lookup(context,root.name);
-        if(address_bits(contract.bytes)==0u64){return index+1u64;}
-        root.contract=contract;
-        unsafe_position<SelectRoot>(slot)=root;
+        let name=name_at(names,index);
+        let contract=lookup(context,name);
+        if(contract.bytes==address()){
+            release(roots.data);
+            return RootBinding(SelectRoots(address(),0u64),name);
+        }
+        unsafe_position<SelectRoot>(root_address(roots.data,index))=SelectRoot(name,contract);
         index+=1u64;
     }
-    return 0u64;
+    return RootBinding(SelectRoots(roots.data,count),empty());
+}
+
+extern "C" void release_root_contracts(address rows) on cpu {
+    release(rows);
 }
 u8 byte_at(BindingBytes name,u64 i) on cpu {return unsafe_position<u8>(unsafe_address(address_bits(name.bytes)+i));}
 bool equal(BindingBytes a,BindingBytes b) on cpu {return bytes_compare(a,b)==0;}

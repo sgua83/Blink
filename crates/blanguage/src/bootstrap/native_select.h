@@ -22,8 +22,12 @@ struct SelectFrame {u64 section;u64 present;u64 keep;u64 mapping;};
 struct SelectLocal {BindingBytes slot;BindingBytes name;};
 struct SelectRuntime {BindingBytes name;u64 used;};
 struct SelectRoot {BindingBytes name;BindingBytes contract;};
-extern "C" u64 bind_root_contracts(address roots,u64 count,address context,
+struct SelectRoots {address rows;u64 count;};
+struct RootBinding {SelectRoots roots;BindingBytes missing;};
+// Rows borrow the original names and contracts until native selection ends.
+extern "C" RootBinding bind_root_contracts(address names,u64 count,address context,
     cfn<BindingBytes,address,BindingBytes> lookup) on cpu requires nonzero(lookup);
+extern "C" void release_root_contracts(address rows) on cpu;
 struct SelectView {
     address objects;u64 object_count;address sections;u64 section_count;address relocations;
     address symbols;u64 symbol_count;address imports;address exports;address code;address frames;
