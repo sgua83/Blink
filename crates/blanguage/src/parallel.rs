@@ -2,7 +2,7 @@
 use crate::compiler::Worker;
 #[cfg(feature = "compiler")]
 use std::sync::mpsc;
-use std::{fmt, io, sync::Mutex, thread};
+use std::{ffi::c_void, fmt, io, mem::size_of, ptr, sync::Mutex, thread};
 
 #[cfg(feature = "compiler")]
 enum WorkEvent {
@@ -30,6 +30,90 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
         }
     }
 }
+
+#[repr(C)]
+struct BatchOrder {
+    claimed: usize,
+    limit: usize,
+    failure: usize,
+}
+
+#[repr(C)]
+struct BatchClaim { ordinal: usize, last: u32 }
+
+#[repr(C)]
+struct BatchFailure { stop: u32, retain: u32 }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BatchValues {
+    output: *mut c_void,
+    initialized: *mut u8,
+    stride: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.build_schedule::claim_batch"]
+    fn claim_batch(order: &mut BatchOrder) -> BatchClaim;
+    #[link_name = "bootstrap.build_schedule::stop_batch"]
+    fn stop_batch(order: &mut BatchOrder) -> u32;
+    #[link_name = "bootstrap.build_schedule::fail_batch"]
+    fn fail_batch(order: &mut BatchOrder, ordinal: usize) -> BatchFailure;
+    #[link_name = "bootstrap.build_schedule::batch_output_slot"]
+    fn batch_output_slot(values: BatchValues, ordinal: usize) -> *mut c_void;
+    #[link_name = "bootstrap.build_schedule::release_batch_outputs"]
+    fn release_batch_outputs(values: BatchValues, count: usize, destroy: unsafe extern "C" fn(*mut c_void));
+}
+
+struct Batch<I, E> {
+    jobs: Option<I>,
+    error: Option<E>,
+    order: BatchOrder,
+}
+
+struct BatchOutputs<R> {
+    values: Vec<R>,
+    initialized: Vec<u8>,
+    slots: BatchValues,
+}
+
+// The owning scope joins every worker before reading or destroying the slots.
+// Each ordinal is handed out once under the iterator's original lock.
+unsafe impl<R: Send> Sync for BatchOutputs<R> {}
+
+unsafe extern "C" fn drop_output<R>(value: *mut c_void) {
+    unsafe { ptr::drop_in_place(value.cast::<R>()) };
+}
+
+impl<R> BatchOutputs<R> {
+    fn new(count: usize) -> Self {
+        let mut values = Vec::<R>::with_capacity(count);
+        let mut initialized = vec![0; count];
+        let slots = BatchValues {
+            output: values.as_mut_ptr().cast(),
+            initialized: initialized.as_mut_ptr(),
+            stride: size_of::<R>(),
+        };
+        Self { values, initialized, slots }
+    }
+
+    fn write(&self, ordinal: usize, value: R) {
+        unsafe { batch_output_slot(self.slots, ordinal).cast::<R>().write(value) };
+    }
+
+    fn finish(mut self, claimed: usize) -> Vec<R> {
+        self.initialized.clear();
+        unsafe { self.values.set_len(claimed) };
+        std::mem::take(&mut self.values)
+    }
+}
+
+impl<R> Drop for BatchOutputs<R> {
+    fn drop(&mut self) {
+        unsafe { release_batch_outputs(self.slots, self.initialized.len(), drop_output::<R>) };
+    }
+}
+
 pub(crate) fn try_map<T, C, R, E>(
     current: &Worker,
     jobs: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator + Send>,
@@ -46,7 +130,11 @@ where
     if count == 0 {
         return Ok(Vec::new());
     }
-    let queue = Mutex::new(Some(jobs.enumerate()));
+    let queue = Mutex::new(Batch {
+        jobs: Some(jobs), error: None,
+        order: BatchOrder { claimed: 0, limit: count, failure: usize::MAX },
+    });
+    let outputs = BatchOutputs::new(count);
     #[cfg(feature = "compiler")]
     let shared = current
         .compiler()
@@ -62,41 +150,57 @@ where
         }
     };
     let stop = || {
-        let pending = queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let pending = {
+            let mut batch = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unsafe { stop_batch(&mut batch.order) } != 0 { batch.jobs.take() } else { None }
+        };
         if pending.is_some() {
             exhausted();
         }
     };
+    let take = || {
+        let mut batch = queue.lock().unwrap();
+        match batch.jobs.as_mut()?.next() {
+            Some(job) => {
+                let claim = unsafe { claim_batch(&mut batch.order) };
+                if claim.last != 0 {
+                    batch.jobs.take();
+                    exhausted();
+                }
+                Some((claim.ordinal, job))
+            }
+            None => {
+                unsafe { stop_batch(&mut batch.order) };
+                batch.jobs.take();
+                exhausted();
+                None
+            }
+        }
+    };
+    let fail = |ordinal, error| {
+        let (pending, discarded) = {
+            let mut batch = queue.lock().unwrap();
+            let decision = unsafe { fail_batch(&mut batch.order, ordinal) };
+            let pending = if decision.stop != 0 { batch.jobs.take() } else { None };
+            let discarded = if decision.retain != 0 { batch.error.replace(error) } else { Some(error) };
+            (pending, discarded)
+        };
+        if pending.is_some() {
+            exhausted();
+        }
+        drop(discarded);
+    };
     let worker = |current: &Worker| {
         let _unwind = StopOnUnwind(&stop);
         let mut context = context(current);
-        let mut output = Vec::new();
-        loop {
-            let next = {
-                let mut queue = queue.lock().unwrap();
-                let next = queue.as_mut().and_then(Iterator::next);
-                if queue.as_ref().is_some_and(|jobs| jobs.len() == 0) {
-                    queue.take();
-                    exhausted();
-                }
-                next
-            };
-            let Some((index, job)) = next else {
-                break;
-            };
-            let result = compile(&mut context, job);
-            // All unclaimed jobs follow this failure in the original ordering.
-            if result.is_err() {
-                stop();
+        while let Some((ordinal, job)) = take() {
+            match compile(&mut context, job) {
+                Ok(value) => outputs.write(ordinal, value),
+                Err(error) => fail(ordinal, error),
             }
-            output.push((index, result));
         }
-        output
     };
-    let mut output = thread::scope(|scope| {
+    thread::scope(|scope| {
         let mut handles = Vec::new();
         for _ in 1..count {
             let Some(helper) = current.compiler().try_worker() else {
@@ -110,7 +214,8 @@ where
                         stop();
                         return Err(error);
                     }
-                    Ok(worker(&helper))
+                    worker(&helper);
+                    Ok(())
                 })
                 .map_err(|error| {
                     stop();
@@ -132,7 +237,7 @@ where
                                 let _ = send.send(WorkEvent::Permit(permit));
                             })?;
                             let mut helpers = Vec::new();
-                            while queue.lock().unwrap().is_some() {
+                            while queue.lock().unwrap().jobs.is_some() {
                                 waiter.request_token();
                                 let WorkEvent::Permit(permit) =
                                     receive.recv().map_err(io::Error::other)?
@@ -140,7 +245,7 @@ where
                                     break;
                                 };
                                 let permit = permit?;
-                                if queue.lock().unwrap().is_none() {
+                                if queue.lock().unwrap().jobs.is_none() {
                                     break;
                                 }
                                 let executing = current.compiler().shared_worker(permit);
@@ -151,16 +256,10 @@ where
                             }
                             drop(waiter);
                             drop(receive);
-                            Ok::<_, io::Error>(
-                                helpers
-                                    .into_iter()
-                                    .flat_map(|handle| {
-                                        handle.join().unwrap_or_else(|error| {
-                                            std::panic::resume_unwind(error)
-                                        })
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
+                            for handle in helpers {
+                                handle.join().unwrap_or_else(|error| std::panic::resume_unwind(error));
+                            }
+                            Ok::<_, io::Error>(())
                         })();
                         if result.is_err() {
                             stop();
@@ -173,30 +272,19 @@ where
                     })
             })
             .transpose()?;
-        let mut output = worker(current);
+        worker(current);
         for handle in handles {
-            output.extend(
-                handle
-                    .join()
-                    .unwrap_or_else(|error| std::panic::resume_unwind(error))
-                    .map_err(Error::Resource)?,
-            );
+            handle.join().unwrap_or_else(|error| std::panic::resume_unwind(error)).map_err(Error::Resource)?;
         }
         #[cfg(feature = "compiler")]
         if let Some(dispatcher) = dispatcher {
-            output.extend(
-                dispatcher
-                    .join()
-                    .unwrap_or_else(|error| std::panic::resume_unwind(error))
-                    .map_err(Error::Resource)?,
-            );
+            dispatcher.join().unwrap_or_else(|error| std::panic::resume_unwind(error)).map_err(Error::Resource)?;
         }
-        Ok::<_, Error<E>>(output)
+        Ok::<_, Error<E>>(())
     })?;
-    output.sort_unstable_by_key(|(index, _)| *index);
-    output
-        .into_iter()
-        .map(|(_, result)| result)
-        .collect::<Result<_, _>>()
-        .map_err(Error::Work)
+    let batch = queue.into_inner().unwrap();
+    match batch.error {
+        Some(error) => Err(Error::Work(error)),
+        None => Ok(outputs.finish(batch.order.claimed)),
+    }
 }

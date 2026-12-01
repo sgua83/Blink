@@ -51,3 +51,16 @@ extern "C" void compile_resource_images(u64 count,address context,ResourceHost h
  requires nonzero(host.describe) requires nonzero(host.cpu_range) requires nonzero(host.compile_cpu)
  requires nonzero(host.prepare_gpu) requires nonzero(host.compile_gpu)
  requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu);
+
+struct BatchOrder { u64 claimed; u64 limit; u64 failure; };
+struct BatchClaim { u64 ordinal; u32 last; };
+struct BatchFailure { u32 stop; u32 retain; };
+
+// Each slot has one worker. The receipt bytes are consumed only after join.
+struct BatchValues { address output; address initialized; u64 stride; };
+extern "C" BatchClaim claim_batch(address order) on cpu;
+extern "C" u32 stop_batch(address order) on cpu;
+extern "C" BatchFailure fail_batch(address order,u64 ordinal) on cpu;
+extern "C" address batch_output_slot(BatchValues values,u64 ordinal) on cpu;
+extern "C" void release_batch_outputs(BatchValues values,u64 count,cfn<void,address> destroy) on cpu
+ requires nonzero(destroy);

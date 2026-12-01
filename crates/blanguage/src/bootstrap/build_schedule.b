@@ -190,3 +190,40 @@ extern "C" void compile_resource_images(u64 count,address context,ResourceHost h
         index+=1u64;
     }
 }
+
+extern "C" BatchClaim claim_batch(address order) on cpu {
+    let ordinal=unsafe_position<BatchOrder>(order).claimed;
+    let claimed=ordinal+1u64;
+    unsafe_position<BatchOrder>(order).claimed=claimed;
+    return BatchClaim(ordinal,u32(claimed==unsafe_position<BatchOrder>(order).limit));
+}
+
+extern "C" u32 stop_batch(address order) on cpu {
+    let claimed=unsafe_position<BatchOrder>(order).claimed;
+    let pending=claimed!=unsafe_position<BatchOrder>(order).limit;
+    unsafe_position<BatchOrder>(order).limit=claimed;
+    return u32(pending);
+}
+
+extern "C" BatchFailure fail_batch(address order,u64 ordinal) on cpu {
+    let stopped=stop_batch(order);
+    if (ordinal>=unsafe_position<BatchOrder>(order).failure) { return BatchFailure(stopped,0); }
+    unsafe_position<BatchOrder>(order).failure=ordinal;
+    return BatchFailure(stopped,1);
+}
+
+extern "C" address batch_output_slot(BatchValues values,u64 ordinal) on cpu {
+    unsafe_position<u8>(offset(values.initialized,ordinal))=u8(1);
+    return offset(values.output,ordinal*values.stride);
+}
+
+extern "C" void release_batch_outputs(BatchValues values,u64 count,cfn<void,address> destroy) on cpu
+ requires nonzero(destroy) {
+    u64 ordinal=0u64;
+    while (ordinal<count) {
+        if (unsafe_position<u8>(offset(values.initialized,ordinal))!=u8(0)) {
+            destroy(offset(values.output,ordinal*values.stride));
+        }
+        ordinal+=1u64;
+    }
+}
