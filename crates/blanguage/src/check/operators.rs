@@ -866,7 +866,7 @@ struct ValueBinaryInput {
     left:BinaryWords,right:BinaryWords,divisor_count:usize,divisors_present:u32,
 }
 #[repr(C)]
-struct ValueDivisor { constant:u32,bits:Bits,nonzero:*const std::num::NonZeroU64 }
+struct ValueDivisor { constant:u32,bits:Bits }
 #[repr(u32)]
 #[derive(Clone,Copy)]
 enum ValueBinaryAction {
@@ -881,7 +881,6 @@ struct ValueBinaryStep {action:ValueBinaryAction,component:usize,left:usize,righ
 struct ValueBinaryEmitter<'a,'w> {
     context:*mut BinaryValues<'a,'w>,
     divisor:unsafe extern "C" fn(*const BinaryValues<'a,'w>,usize)->ValueDivisor,
-    divide:unsafe extern "C" fn(*const BinaryValues<'a,'w>,Bits,*const std::num::NonZeroU64)->Bits,
     constant:unsafe extern "C" fn(*mut BinaryValues<'a,'w>,Bits),
     action:unsafe extern "C" fn(*mut BinaryValues<'a,'w>,ValueBinaryStep)->usize,
 }
@@ -899,13 +898,9 @@ struct BinaryValues<'a,'w> {
 unsafe extern "C" fn binary_divisor(context:*const BinaryValues<'_,'_>,index:usize)->ValueDivisor {
     let values=unsafe { &*context };
     match &values.divisors.as_ref().unwrap()[index] {
-        IntegerDivisor::Constant(divisor)=>ValueDivisor {constant:1,bits:divisor.get(),nonzero:std::ptr::from_ref(divisor)},
-        IntegerDivisor::Value(register)=>ValueDivisor {constant:0,bits:*register as Bits,nonzero:std::ptr::null()},
+        IntegerDivisor::Constant(divisor)=>ValueDivisor {constant:1,bits:divisor.get()},
+        IntegerDivisor::Value(register)=>ValueDivisor {constant:0,bits:*register as Bits},
     }
-}
-unsafe extern "C" fn binary_divide(context:*const BinaryValues<'_,'_>,left:Bits,divisor:*const std::num::NonZeroU64)->Bits {
-    let values=unsafe { &*context };
-    constant::divide(values.scalar,left,unsafe { *divisor },values.name=="%")
 }
 unsafe extern "C" fn binary_constant(context:*mut BinaryValues<'_,'_>,bits:Bits) {
     unsafe { &mut *context }.constant.as_mut().unwrap().push(bits);
@@ -1007,7 +1002,7 @@ impl Builder<'_> {
             divisor_count:divisors.as_ref().map_or(0,|divisors|divisors.len()),divisors_present:u32::from(divisors.is_some())};
         let mut values=BinaryValues {builder:self,name,left:a,right:b,scalar,comparison,operation,literal,ty:Some(ty),divisors,generated_origin,
             proof:None,known:None,constant:None,registers:Vec::new(),first:0,origin_operation:None,output:None};
-        unsafe {expand_binary_value(input,ValueBinaryEmitter {context:&mut values,divisor:binary_divisor,divide:binary_divide,
+        unsafe {expand_binary_value(input,ValueBinaryEmitter {context:&mut values,divisor:binary_divisor,
             constant:binary_constant,action:binary_action})};
         values.output.unwrap()
     }

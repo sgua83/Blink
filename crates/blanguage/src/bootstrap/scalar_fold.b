@@ -255,18 +255,19 @@ extern "C" u64 float_binary(BinaryOperation operation, u32 width, u64 left, u64 
     return u64(bitcast_u32(float_arithmetic(operation, a, b)));
 }
 
-extern "C" u64 divide_unsigned(u64 left, u64 right, u32 remainder) on cpu requires nonzero(right) {
-    if (remainder != 0) {
-        return left % right;
+extern "C" FoldedCast divide_integer(u32 width, bool signed, u64 left, u64 right, u32 remainder) on cpu {
+    if (signed) {
+        i64 divisor = signed_value(right, width);
+        if (divisor != i64(0)) {
+            i64 dividend = signed_value(left, width);
+            i64 value = remainder != 0 ? dividend % divisor : dividend / divisor;
+            return FoldedCast(truncate(u64(value), width), 1);
+        }
+    } else if (right != 0u64) {
+        u64 value = remainder != 0 ? left % right : left / right;
+        return FoldedCast(truncate(value, width), 1);
     }
-    return left / right;
-}
-
-extern "C" i64 divide_signed(i64 left, i64 right, u32 remainder) on cpu requires nonzero(right) {
-    if (remainder != 0) {
-        return left % right;
-    }
-    return left / right;
+    return FoldedCast(0u64, 0);
 }
 
 f64 floating_value(u64 bits, u32 width) on cpu {
@@ -1915,20 +1916,11 @@ RangeInput integer_call_ranges(BoundIntegerCallOperand input, ComputedIntegerTyp
     return RangeInput(scratch, input.count, host.ranges.get);
 }
 
-struct ComputedIntegerConstant { u32 present; u64 bits; };
-ComputedIntegerConstant computed_constant(u32 operation, ComputedIntegerType scalar, u64 left, u64 right) on cpu {
+FoldedCast computed_constant(u32 operation, ComputedIntegerType scalar, u64 left, u64 right) on cpu {
     if (operation == 3 || operation == 4) {
-        u32 remainder = operation == 4 ? 1 : 0;
-        if (right == 0u64) { return ComputedIntegerConstant(0, 0u64); }
-        if (scalar.signed == 0) {
-            return ComputedIntegerConstant(1, truncate(divide_unsigned(left, right, remainder), scalar.width));
-        }
-        i64 divisor = signed_value(right, scalar.width);
-        if (divisor == i64(0)) { return ComputedIntegerConstant(0, 0u64); }
-        i64 result = divide_signed(signed_value(left, scalar.width), divisor, remainder);
-        return ComputedIntegerConstant(1, truncate(u64(result), scalar.width));
+        return divide_integer(scalar.width, scalar.signed != 0, left, right, u32(operation == 4));
     }
-    if (scalar.floating != 0) { return ComputedIntegerConstant(0, 0u64); }
+    if (scalar.floating != 0) { return FoldedCast(0u64, 0); }
     BinaryOperation opcode = BinaryOperation::Add;
     if (operation == 1) { opcode = BinaryOperation::Subtract; }
     else if (operation == 2) { opcode = BinaryOperation::Multiply; }
@@ -1937,7 +1929,7 @@ ComputedIntegerConstant computed_constant(u32 operation, ComputedIntegerType sca
     else if (operation == 7) { opcode = BinaryOperation::Xor; }
     else if (operation == 8) { opcode = BinaryOperation::ShiftLeft; }
     else if (operation == 9) { opcode = scalar.signed == 0 ? BinaryOperation::ShiftRight : BinaryOperation::ShiftRightSigned; }
-    return ComputedIntegerConstant(1, binary(opcode, scalar.width, scalar.signed, left, right));
+    return FoldedCast(binary(opcode, scalar.width, scalar.signed, left, right), 1);
 }
 
 extern "C" IntegerCallResult project_integer_call(address context, u32 operation, ComputedIntegerType scalar,
@@ -1956,7 +1948,7 @@ extern "C" IntegerCallResult project_integer_call(address context, u32 operation
     result.right = b.key;
     if (with_ranges == 0) { return result; }
     if (a.key.kind == 2 && b.key.kind == 2) {
-        ComputedIntegerConstant exact = computed_constant(operation, scalar, a.key.bits, b.key.bits);
+        FoldedCast exact = computed_constant(operation, scalar, a.key.bits, b.key.bits);
         if (exact.present != 0) {
             u64 at = exact.bits ^ scalar.bias;
             host.ranges.push(storage.output, BitRange(at, at));

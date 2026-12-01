@@ -1,7 +1,6 @@
 //! 标量常量按实际类型与位宽求值；已知值直接成为既有 IR 常量。
 use super::*;
 use crate::builtin_types::{ScalarBinaryOp, ScalarEncoding};
-use std::num::NonZeroU64;
 mod model;
 
 impl Builder<'_> {
@@ -151,10 +150,6 @@ unsafe extern "C" {
     fn fold_integer_binary(operation: ScalarBinaryOp, width: u32, signed: u32, left: Bits, right: Bits) -> Bits;
     #[link_name = "bootstrap.scalar_fold::float_binary"]
     fn fold_float_binary(operation: ScalarBinaryOp, width: u32, left: Bits, right: Bits) -> Bits;
-    #[link_name = "bootstrap.scalar_fold::divide_unsigned"]
-    fn divide_unsigned(left: u64, right: u64, remainder: u32) -> u64;
-    #[link_name = "bootstrap.scalar_fold::divide_signed"]
-    fn divide_signed(left: i64, right: i64, remainder: u32) -> i64;
 }
 
 pub(super) fn cast(from: Scalar, into: Scalar, bits: Bits) -> Option<Bits> {
@@ -163,17 +158,6 @@ pub(super) fn cast(from: Scalar, into: Scalar, bits: Bits) -> Option<Bits> {
     }
     let result = unsafe { fold_cast(from.into(), into.into(), bits) };
     (result.present != 0).then_some(result.bits)
-}
-pub(super) fn divide(scalar: Scalar, a: Bits, divisor: NonZeroU64, remainder: bool) -> Bits {
-    let b = divisor.get();
-    let remainder = u32::from(remainder);
-    // The original nonzero divisor has the bit width of this scalar.
-    let bits = if scalar.is_signed() {
-        unsafe { divide_signed(scalar.signed(a), scalar.signed(b), remainder) as Bits }
-    } else {
-        unsafe { divide_unsigned(a, b, remainder) }
-    };
-    scalar.truncate(bits)
 }
 pub(super) fn binary(op: BinaryOp, scalar: Scalar, a: Bits, b: Bits) -> Option<Bits> {
     let floating = scalar.is_float();

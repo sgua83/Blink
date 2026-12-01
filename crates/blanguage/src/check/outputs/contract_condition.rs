@@ -60,7 +60,6 @@ struct Host {
     unary_type: unsafe extern "C" fn(Address, Bytes, Address) -> UnaryRule,
     binary_type: unsafe extern "C" fn(Address, Bytes, Address, u32, Address, u32) -> BinaryRule,
     same_type: unsafe extern "C" fn(Address, Address, Address) -> u32,
-    divide: unsafe extern "C" fn(u32, u64, u64, u32) -> u64,
     fail: unsafe extern "C" fn(Address, u32, Bytes),
     take_bound: unsafe extern "C" fn(Address, u32) -> Address,
     put_bound: unsafe extern "C" fn(Address, u32, Address),
@@ -312,11 +311,6 @@ unsafe extern "C" fn same_type(ctx: Address, a: Address, b: Address) -> u32 {
         Ok(()) => 1, Err(error) => { ctx.error = Some(error); 0 }
     }
 }
-unsafe extern "C" fn divide(scalar: u32, a: u64, b: u64, remainder: u32) -> u64 {
-    // B has applied the original B152/nonzero rule. Scalar owns signed bit
-    // interpretation and truncation at the existing scalar_fold ABI.
-    constant::divide(SCALARS[scalar as usize], a, unsafe { std::num::NonZeroU64::new_unchecked(b) }, remainder != 0)
-}
 unsafe extern "C" fn fail(ctx: Address, kind: u32, text: Bytes) {
     let ctx = unsafe { context(ctx) }; let text = unsafe { text.text() };
     let (code, message) = match kind {
@@ -339,7 +333,7 @@ unsafe extern "C" fn fail(ctx: Address, kind: u32, text: Bytes) {
 fn host() -> Host {
     Host { node, constant, broadcast_bit, type_info, copy_node, copy_type, drop_node, drop_type, scalar_type,
         bits, push_bit, drop_bits, make_constant, make_member, make_unary, make_binary,
-        parameter, lookup, variant, member, drop_indices, unary_type, binary_type, same_type, divide, fail,
+        parameter, lookup, variant, member, drop_indices, unary_type, binary_type, same_type, fail,
         take_bound, put_bound, term, take_term, put_term, term_type, typed, put_type, clear_type }
 }
 #[repr(C)]

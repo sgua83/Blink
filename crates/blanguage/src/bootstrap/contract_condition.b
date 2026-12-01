@@ -214,7 +214,6 @@ Term binary_identity(address context,address value,Node node,Term left_input,Ter
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
-    requires nonzero(host.divide)
     requires nonzero(host.drop_bits)
     requires nonzero(host.drop_node)
     requires nonzero(host.drop_type)
@@ -245,13 +244,15 @@ Term binary_identity(address context,address value,Node node,Term left_input,Ter
                 address bits=host.bits(info.components);
                 u64 i=0u64;while(i<info.components){
                     u64 x=host.broadcast_bit(a_value.left,i);u64 y=host.broadcast_bit(b_value.left,i);u64 folded=0u64;
+                    ScalarEncoding scalar=encoding(rule.scalar);
                     if(rule.operation!=0){
-                        ScalarEncoding scalar=encoding(rule.scalar);
                         folded=binary(binary_operation(rule.operation),scalar.width,scalar.kind==ScalarKind::Signed ? 1 : 0,x,y);
                     }
                     else {
-                        if(y==0u64){host.fail(context,4,node.text);host.drop_bits(bits);host.drop_type(ty);drop_term(left,host);drop_term(right,host);return failed();}
-                        folded=host.divide(rule.scalar,x,y,text_is(node.text,37,0,1u64) ? 1 : 0);
+                        FoldedCast division=divide_integer(scalar.width,scalar.kind==ScalarKind::Signed,x,y,
+                            text_is(node.text,37,0,1u64) ? 1 : 0);
+                        if(division.present==0){host.fail(context,4,node.text);host.drop_bits(bits);host.drop_type(ty);drop_term(left,host);drop_term(right,host);return failed();}
+                        folded=division.bits;
                     }
                     host.push_bit(bits,folded);i+=1u64;
                 }
@@ -374,7 +375,6 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
-    requires nonzero(host.divide)
     requires nonzero(host.drop_bits)
     requires nonzero(host.drop_node)
     requires nonzero(host.drop_type)

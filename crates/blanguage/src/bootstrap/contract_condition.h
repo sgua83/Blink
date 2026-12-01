@@ -42,7 +42,6 @@ struct Host {
     cfn<UnaryRule,address,Bytes,address> unary_type;
     cfn<BinaryRule,address,Bytes,address,u32,address,u32> binary_type;
     cfn<u32,address,address,address> same_type;
-    cfn<u64,u32,u64,u64,u32> divide;
     cfn<void,address,u32,Bytes> fail;
     cfn<address,address,u32> take_bound;
     cfn<void,address,u32,address> put_bound;
@@ -97,7 +96,6 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
-    requires nonzero(host.divide)
     requires nonzero(host.drop_bits)
     requires nonzero(host.drop_node)
     requires nonzero(host.drop_type)

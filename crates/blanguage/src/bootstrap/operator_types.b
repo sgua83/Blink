@@ -984,7 +984,7 @@ FoldedCast numeric_binary_fold(u32 code,ScalarEncoding scalar,u64 left,u64 right
     return FoldedCast(bits,1);
 }
 extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBinaryEmitter emitter) on cpu
-    requires nonzero(emitter.divisor) requires nonzero(emitter.divide)
+    requires nonzero(emitter.divisor)
     requires nonzero(emitter.constant) requires nonzero(emitter.action) {
     bool folded=input.left.constant_present!=0 && input.right.constant_present!=0;
     usize index=0u64;
@@ -998,7 +998,10 @@ extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBi
             FoldedCast result;
             if (input.divisors_present!=0) {
                 ValueDivisor divisor=emitter.divisor(emitter.context,input.divisor_count==1u64 ? 0u64 : index);
-                if (divisor.constant!=0) { result=FoldedCast(emitter.divide(emitter.context,left,divisor.nonzero),1); }
+                if (divisor.constant!=0) {
+                    result=divide_integer(input.scalar.width,input.scalar.kind==ScalarKind::Signed,
+                        left,divisor.bits,input.remainder);
+                }
                 else { result=FoldedCast(0u64,0); }
             } else { result=numeric_binary_fold(input.operation,input.scalar,left,right); }
             if (result.present==0) {

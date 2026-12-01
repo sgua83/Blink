@@ -280,7 +280,7 @@ struct ValueBinaryInput {
     usize count; ScalarEncoding scalar; u32 operation; u32 comparison; u32 remainder;
     BinaryWords left; BinaryWords right; usize divisor_count; u32 divisors_present;
 };
-struct ValueDivisor { u32 constant; u64 bits; address nonzero; };
+struct ValueDivisor { u32 constant; u64 bits; };
 enum ValueBinaryAction:u32 {
     BeginConstants=0; DiscardConstants=1; ArithmeticProof=2; ComparisonProof=3;
     KnownComparison=4; FoldConstantValue=5; KnownConstantValue=6;
@@ -292,12 +292,11 @@ struct ValueBinaryStep { ValueBinaryAction action; usize component; usize left; 
 struct ValueBinaryEmitter {
     address context;
     cfn<ValueDivisor,address,usize> ensures memory(read) divisor;
-    cfn<u64,address,u64,address> ensures memory(read) divide;
     cfn<void,address,u64> constant;
     cfn<usize,address,ValueBinaryStep> action;
 };
 extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBinaryEmitter emitter) on cpu
-    requires nonzero(emitter.divisor) requires nonzero(emitter.divide)
+    requires nonzero(emitter.divisor)
     requires nonzero(emitter.constant) requires nonzero(emitter.action);
 
 
