@@ -3,7 +3,7 @@ use crate::{Result, error};
 use std::{
     ffi::c_void,
     fs::File,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     path::Path,
     sync::Arc,
 };
@@ -189,44 +189,52 @@ pub(crate) fn mip_extent(base: [u32; 3], level: u32) -> [u32; 3] {
     unsafe { native_mip_extent(MipExtent(base), level).0 }
 }
 
-struct MipLayout<const D: usize> {
-    levels: usize,
-    next: Option<[u32; 3]>,
+#[allow(dead_code)] // Computed by the B mip validator.
+#[repr(u32)]
+enum TextureMipStatus { Valid, EmptyExtent, Overflow, Extent, TooMany }
+
+#[repr(C)]
+struct TextureMipResult { bytes: usize, status: TextureMipStatus }
+
+#[repr(C)]
+struct TextureMipLayout { levels: usize, next: MipExtent }
+
+struct MipLayout<const D: usize>(TextureMipLayout);
+
+fn mip_layout_error(dimensions: u32) -> &'static str {
+    if dimensions == 2 { "纹理尺寸、格式或负载不满足原生采样ABI" }
+    else { "三维纹理尺寸、格式或负载不满足原生图像布局" }
 }
+
+fn mip_error(status: TextureMipStatus, dimensions: u32) -> crate::DataFileError {
+    error(match status {
+        TextureMipStatus::EmptyExtent => mip_layout_error(dimensions),
+        TextureMipStatus::Overflow => "纹理层大小溢出",
+        TextureMipStatus::Extent if dimensions == 2 => "mip尺寸必须逐级减半并至少保留一个texel",
+        TextureMipStatus::Extent => "mip尺寸必须逐轴减半并至少保留一个texel",
+        TextureMipStatus::TooMany => "mip层数超过基础尺寸的完整链",
+        TextureMipStatus::Valid => unreachable!(),
+    })
+}
+
 impl<const D: usize> MipLayout<D> {
     fn new(levels: usize) -> Result<Self> {
         if levels == 0 {
             return Err(error("纹理至少需要一个mip层"));
         }
-        Ok(Self { levels, next: None })
-    }
-
-    fn layout_error() -> &'static str {
-        if D == 2 { "纹理尺寸、格式或负载不满足原生采样ABI" }
-        else { "三维纹理尺寸、格式或负载不满足原生图像布局" }
-    }
-
-    fn accept(&mut self, dimensions: [u32; 3], format: TextureFormat) -> Result<usize> {
-        if dimensions.contains(&0) {
-            return Err(error(Self::layout_error()));
-        }
-        let bytes = dimensions.into_iter().try_fold(format.texel_bytes(), |bytes, extent|
-            bytes.checked_mul(extent as usize).ok_or_else(|| error("纹理层大小溢出")))?;
-        if let Some(expected) = self.next {
-            if dimensions != expected {
-                return Err(error(if D == 2 { "mip尺寸必须逐级减半并至少保留一个texel" }
-                    else { "mip尺寸必须逐轴减半并至少保留一个texel" }));
-            }
-        } else if self.levels > mip_level_count(dimensions) {
-            return Err(error("mip层数超过基础尺寸的完整链"));
-        }
-        self.next = Some(mip_extent(dimensions, 1));
-        Ok(bytes)
+        Ok(Self(TextureMipLayout { levels, next: MipExtent([0; 3]) }))
     }
 
     fn check(&mut self, dimensions: [u32; 3], format: TextureFormat, pixels: &TextureTexels) -> Result<()> {
-        if pixels.format() != format || pixels.as_bytes().len() != self.accept(dimensions, format)? {
-            return Err(error(Self::layout_error()));
+        if pixels.format() != format {
+            return Err(error(mip_layout_error(D as u32)));
+        }
+        let mip = unsafe { texture_mip_accept(&mut self.0, MipExtent(dimensions), format.texel_bytes()) };
+        if !matches!(mip.status, TextureMipStatus::Valid) {
+            return Err(mip_error(mip.status, D as u32));
+        }
+        if pixels.as_bytes().len() != mip.bytes {
+            return Err(error(mip_layout_error(D as u32)));
         }
         Ok(())
     }
@@ -263,198 +271,206 @@ impl Texture2D {
         self.levels.get(level)
     }
     pub fn write(&self, path: &Path) -> Result<()> {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        write_bltex_header(&mut f, 2, self.format(), self.mip_count())?;
-        for mip in self.levels.iter() {
-            f.write_all(&mip.width.to_le_bytes())?;
-            f.write_all(&mip.height.to_le_bytes())?;
-            f.write_all(mip.pixels.as_bytes())?;
-        }
-        f.flush()?;
-        Ok(())
+        write_texture_file(path, 2, self.format(), self.mip_count(), WriteMipLevels::Two(&self.levels))
     }
+
     pub fn read(path: &Path) -> Result<Self> {
-        let mut input = TextureFile::open(path)?;
-        let (format, count) = input.header(2)?;
-        let mut layout = MipLayout::<2>::new(count as usize)?;
-        let mut levels = Vec::new();
-        for _ in 0..count {
-            let [width, height] = input.words()?;
-            let bytes = layout.accept([width, height, 1], format)?;
-            levels.push(TextureMip {
-                width,
-                height,
-                pixels: input.pixels(bytes, format)?,
-            });
-        }
-        input.finish()?;
+        let ReadMipLevels::Two(levels) = TextureFile::read(path, ReadMipLevels::Two(Vec::new()))? else { unreachable!() };
         Ok(Self { levels: levels.into(), address: [TextureAddress::Clamp; 2] })
     }
 }
 
-const BLTEX_MAX_HEADER: usize = 24;
-
-#[repr(C)]
-struct BltexPiece {
-    bytes: [u8; 8],
-    read: u32,
-}
-
-#[allow(dead_code)] // Produced by the B header decoder.
+#[allow(dead_code)] // Computed by the B file reader.
 #[repr(u32)]
-enum BltexStatus { Valid, Input, Magic, Version, Dimension }
+enum BltexStatus { Valid, Input, Magic, Version, Dimension, Empty, EmptyExtent, Overflow, Extent, TooMany, Short, Extra }
 
 #[repr(C)]
-struct BltexHeader {
-    status: BltexStatus,
-    count: u32,
+struct BltexInput {
+    context: *mut c_void,
+    read_exact: unsafe extern "C-unwind" fn(*mut c_void, *mut u8, usize) -> u32,
+    select_format: unsafe extern "C-unwind" fn(*mut c_void, u32) -> usize,
+    begin: unsafe extern "C-unwind" fn(*mut c_void),
+    reserve: unsafe extern "C-unwind" fn(*mut c_void, usize) -> *mut u8,
+    commit: unsafe extern "C-unwind" fn(*mut c_void, MipExtent),
+    tail: unsafe extern "C-unwind" fn(*mut c_void) -> crate::FileTail,
 }
 
-struct BltexInput<'a> {
-    reader: &'a mut TextureFile,
-    format: Option<TextureFormat>,
-    error: Option<Box<dyn std::error::Error + Send + Sync>>,
+#[repr(C)]
+struct BltexMipInput {
+    extent: MipExtent,
+    pixels: *const u8,
+    bytes: usize,
 }
 
-unsafe extern "C" {
-    #[link_name = "codec.value_format::decode_bltex_header"]
-    fn decode_bltex_header(
-        dimensions: u32, input: *mut c_void,
-        next: unsafe extern "C" fn(*mut c_void, u32) -> BltexPiece,
-        select_format: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    ) -> BltexHeader;
-
-    #[link_name = "codec.value_format::encode_bltex_header"]
-    fn encode_bltex_header(
-        bytes: *mut [u8; BLTEX_MAX_HEADER], dimensions: u32, format: u32, count: u32,
-    ) -> usize;
+#[repr(C)]
+struct BltexSource {
+    context: *const c_void,
+    mip: unsafe extern "C-unwind" fn(*const c_void, u32) -> BltexMipInput,
 }
 
-unsafe extern "C" fn read_bltex_piece(input: *mut c_void, length: u32) -> BltexPiece {
-    let input = unsafe { &mut *input.cast::<BltexInput<'_>>() };
-    let mut bytes = [0; 8];
-    match input.reader.read_exact(&mut bytes[..length as usize]) {
-        Ok(()) => BltexPiece { bytes, read: 1 },
-        Err(error) => {
-            input.error = Some(error);
-            BltexPiece { bytes, read: 0 }
-        }
-    }
+unsafe extern "C-unwind" {
+    #[link_name = "codec.value_format::texture_mip_accept"]
+    fn texture_mip_accept(layout: &mut TextureMipLayout, extent: MipExtent, stride: usize) -> TextureMipResult;
+
+    #[link_name = "codec.value_format::read_bltex"]
+    fn read_bltex(dimensions: u32, bytes: u64, disk: u32, input: BltexInput) -> BltexStatus;
+
+    #[link_name = "codec.value_format::write_bltex"]
+    fn write_bltex(dimensions: u32, format: u32, count: u32, source: BltexSource, output: crate::FileWriteHost) -> u32;
 }
 
-unsafe extern "C" fn select_bltex_format(input: *mut c_void, code: u32) -> u32 {
-    let input = unsafe { &mut *input.cast::<BltexInput<'_>>() };
-    input.format = TextureFormat::from_code(code);
-    if input.format.is_some() {
-        return 1;
-    }
-    input.error = Some(error("未知BLTEX texel格式"));
-    0
-}
-
-fn write_bltex_header(
-    writer: &mut impl Write, dimensions: u32, format: TextureFormat, count: u32,
-) -> std::io::Result<()> {
-    let mut bytes = std::mem::MaybeUninit::<[u8; BLTEX_MAX_HEADER]>::uninit();
-    let length = unsafe { encode_bltex_header(bytes.as_mut_ptr(), dimensions, format as u32, count) };
-    writer.write_all(&unsafe { bytes.assume_init() }[..length])
-}
+enum ReadMipLevels { Two(Vec<TextureMip>), Three(Vec<TextureMip3D>) }
+enum WriteMipLevels<'a> { Two(&'a [TextureMip]), Three(&'a [TextureMip3D]) }
 
 struct TextureFile {
     file: File,
-    remaining: Option<u64>,
+    levels: ReadMipLevels,
+    format: Option<TextureFormat>,
+    pending: Option<TextureTexels>,
+    failure: Option<crate::DataFileError>,
 }
 
 impl TextureFile {
-    fn open(path: &Path) -> Result<Self> {
+    fn read(path: &Path, levels: ReadMipLevels) -> Result<ReadMipLevels> {
+        let dimensions = match &levels { ReadMipLevels::Two(_) => 2, ReadMipLevels::Three(_) => 3 };
         let file = File::open(path)?;
-        let remaining = crate::disk_file_length(&file)?;
-        Ok(Self { file, remaining })
-    }
-
-    fn header(&mut self, dimensions: u32) -> Result<(TextureFormat, u32)> {
-        let mut input = BltexInput { reader: self, format: None, error: None };
-        let header = unsafe {
-            decode_bltex_header(dimensions, std::ptr::from_mut(&mut input).cast(),
-                read_bltex_piece, select_bltex_format)
+        let length = crate::disk_file_length(&file)?;
+        let mut source = Self { file, levels, format: None, pending: None, failure: None };
+        let input = BltexInput {
+            context: std::ptr::from_mut(&mut source).cast(),
+            read_exact: read_bltex_bytes,
+            select_format: select_bltex_format,
+            begin: begin_bltex_mip,
+            reserve: reserve_bltex_bytes,
+            commit: commit_bltex_mip,
+            tail: finish_bltex_input,
         };
-        match header.status {
-            BltexStatus::Valid => Ok((input.format.unwrap(), header.count)),
-            BltexStatus::Input => Err(input.error.unwrap()),
+        match unsafe { read_bltex(dimensions, length.unwrap_or(0), u32::from(length.is_some()), input) } {
+            BltexStatus::Valid => Ok(source.levels),
+            BltexStatus::Input => Err(source.failure.unwrap()),
             BltexStatus::Magic => Err(error("不是BLTEX资产")),
             BltexStatus::Version if dimensions == 3 => Err(error("不支持的三维BLTEX版本")),
             BltexStatus::Version => Err(error("不支持的BLTEX版本")),
             BltexStatus::Dimension => Err(error("BLTEX体资产需要三维图像")),
+            BltexStatus::Empty => Err(error("纹理至少需要一个mip层")),
+            BltexStatus::Short => Err(error("纹理文件不完整")),
+            BltexStatus::Extra => Err(error("纹理文件有未声明的尾部数据")),
+            BltexStatus::EmptyExtent => Err(mip_error(TextureMipStatus::EmptyExtent, dimensions)),
+            BltexStatus::Overflow => Err(mip_error(TextureMipStatus::Overflow, dimensions)),
+            BltexStatus::Extent => Err(mip_error(TextureMipStatus::Extent, dimensions)),
+            BltexStatus::TooMany => Err(mip_error(TextureMipStatus::TooMany, dimensions)),
         }
     }
+}
 
-    fn read_exact(&mut self, output: &mut [u8]) -> Result<()> {
-        match self.file.read_exact(output) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Err(error("纹理文件不完整")),
-            Err(e) => return Err(e.into()),
+unsafe extern "C-unwind" fn read_bltex_bytes(context: *mut c_void, bytes: *mut u8, length: usize) -> u32 {
+    let source = unsafe { &mut *context.cast::<TextureFile>() };
+    let output = unsafe { std::slice::from_raw_parts_mut(bytes, length) };
+    match source.file.read_exact(output) {
+        Ok(()) => 1,
+        Err(failure) => {
+            source.failure = Some(if failure.kind() == ErrorKind::UnexpectedEof {
+                error("纹理文件不完整")
+            } else { failure.into() });
+            0
         }
-        if let Some(remaining) = &mut self.remaining {
-            *remaining = remaining.saturating_sub(output.len() as u64);
-        }
-        Ok(())
     }
+}
 
-    fn words<const N: usize>(&mut self) -> Result<[u32; N]> {
-        let mut words = [0u32; N];
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(&words))
-        };
-        self.read_exact(bytes)?;
-        Ok(words.map(u32::from_le))
-    }
+unsafe extern "C-unwind" fn select_bltex_format(context: *mut c_void, code: u32) -> usize {
+    let source = unsafe { &mut *context.cast::<TextureFile>() };
+    let Some(format) = TextureFormat::from_code(code) else {
+        source.failure = Some(error("未知BLTEX texel格式"));
+        return 0;
+    };
+    source.format = Some(format);
+    format.texel_bytes()
+}
 
-    fn pixels(&mut self, bytes: usize, format: TextureFormat) -> Result<TextureTexels> {
-        if self.remaining.is_some_and(|remaining| remaining < bytes as u64) {
-            return Err(error("纹理文件不完整"));
-        }
-        // Each format uses padding-free texels for which every bit pattern is valid.
-        unsafe {
-            Ok(match format {
-                TextureFormat::Rgba32Float => TextureTexels::Rgba32Float(self.read_texels(bytes)?),
-                TextureFormat::Rgba8Unorm => TextureTexels::Rgba8Unorm(self.read_texels(bytes)?),
-                TextureFormat::Rgba8Srgb => TextureTexels::Rgba8Srgb(self.read_texels(bytes)?),
-                TextureFormat::R8Unorm => TextureTexels::R8Unorm(self.read_texels(bytes)?),
-                TextureFormat::Rg16Unorm => TextureTexels::Rg16Unorm(self.read_texels(bytes)?),
-                TextureFormat::Rgb10A2Unorm => TextureTexels::Rgb10A2Unorm(self.read_texels(bytes)?),
-                TextureFormat::R11G11B10Float => TextureTexels::R11G11B10Float(self.read_texels(bytes)?),
-                TextureFormat::R16Float => TextureTexels::R16Float(self.read_texels(bytes)?),
-            })
-        }
-    }
+unsafe extern "C-unwind" fn begin_bltex_mip(context: *mut c_void) {
+    let source = unsafe { &mut *context.cast::<TextureFile>() };
+    source.pending = Some(match source.format.unwrap() {
+        TextureFormat::Rgba32Float => TextureTexels::Rgba32Float(Vec::new()),
+        TextureFormat::Rgba8Unorm => TextureTexels::Rgba8Unorm(Vec::new()),
+        TextureFormat::Rgba8Srgb => TextureTexels::Rgba8Srgb(Vec::new()),
+        TextureFormat::R8Unorm => TextureTexels::R8Unorm(Vec::new()),
+        TextureFormat::Rg16Unorm => TextureTexels::Rg16Unorm(Vec::new()),
+        TextureFormat::Rgb10A2Unorm => TextureTexels::Rgb10A2Unorm(Vec::new()),
+        TextureFormat::R11G11B10Float => TextureTexels::R11G11B10Float(Vec::new()),
+        TextureFormat::R16Float => TextureTexels::R16Float(Vec::new()),
+    });
+}
 
-    // T must have no padding, accept every bit pattern, and divide bytes exactly.
-    unsafe fn read_texels<T: Copy + Default>(&mut self, bytes: usize) -> Result<Vec<T>> {
-        let stride = std::mem::size_of::<T>();
-        let count = bytes / stride;
-        // A stream has no measured extent. Grow the final storage as the input arrives.
-        let chunk = if self.remaining.is_some() { count } else { 64 * 1024 / stride };
-        let mut texels = Vec::new();
-        while texels.len() < count {
-            let start = texels.len();
-            let length = (count - start).min(chunk);
-            texels.try_reserve(length)?;
-            texels.resize(start + length, T::default());
-            let output = unsafe {
-                std::slice::from_raw_parts_mut(texels[start..].as_mut_ptr().cast(), length * stride)
-            };
-            self.read_exact(output)?;
-        }
-        Ok(texels)
+unsafe extern "C-unwind" fn reserve_bltex_bytes(context: *mut c_void, bytes: usize) -> *mut u8 {
+    fn extend<T: Copy + Default>(values: &mut Vec<T>, bytes: usize) -> Result<*mut u8> {
+        let count = bytes / std::mem::size_of::<T>();
+        let start = values.len();
+        values.try_reserve(count)?;
+        values.resize(start + count, T::default());
+        Ok(values[start..].as_mut_ptr().cast())
     }
+    let source = unsafe { &mut *context.cast::<TextureFile>() };
+    // Each format's texels have no padding and every raw bit pattern is valid.
+    let destination = match source.pending.as_mut().unwrap() {
+        TextureTexels::Rgba32Float(values) => extend(values, bytes),
+        TextureTexels::Rgba8Unorm(values) | TextureTexels::Rgba8Srgb(values) => extend(values, bytes),
+        TextureTexels::R8Unorm(values) => extend(values, bytes),
+        TextureTexels::Rg16Unorm(values) => extend(values, bytes),
+        TextureTexels::Rgb10A2Unorm(values) | TextureTexels::R11G11B10Float(values) => extend(values, bytes),
+        TextureTexels::R16Float(values) => extend(values, bytes),
+    };
+    match destination {
+        Ok(span) => span,
+        Err(failure) => {
+            source.failure = Some(failure);
+            std::ptr::null_mut()
+        }
+    }
+}
 
-    fn finish(mut self) -> Result<()> {
-        match self.file.read_exact(&mut [0]) {
-            Ok(()) => Err(error("纹理文件有未声明的尾部数据")),
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(()),
-            Err(e) => Err(e.into()),
+unsafe extern "C-unwind" fn commit_bltex_mip(context: *mut c_void, extent: MipExtent) {
+    let source = unsafe { &mut *context.cast::<TextureFile>() };
+    let MipExtent([width, height, depth]) = extent;
+    let pixels = source.pending.take().unwrap();
+    match &mut source.levels {
+        ReadMipLevels::Two(levels) => levels.push(TextureMip { width, height, pixels }),
+        ReadMipLevels::Three(levels) => levels.push(TextureMip3D { width, height, depth, pixels }),
+    }
+}
+
+unsafe extern "C-unwind" fn finish_bltex_input(context: *mut c_void) -> crate::FileTail {
+    let source = unsafe { &mut *context.cast::<TextureFile>() };
+    match source.file.read_exact(&mut [0]) {
+        Ok(()) => crate::FileTail::Extra,
+        Err(failure) if failure.kind() == ErrorKind::UnexpectedEof => crate::FileTail::End,
+        Err(failure) => {
+            source.failure = Some(failure.into());
+            crate::FileTail::Error
         }
     }
+}
+
+unsafe extern "C-unwind" fn bltex_mip(context: *const c_void, index: u32) -> BltexMipInput {
+    let levels = unsafe { &*context.cast::<WriteMipLevels<'_>>() };
+    let index = index as usize;
+    let (extent, pixels) = match levels {
+        WriteMipLevels::Two(mips) => {
+            let mip = &mips[index];
+            (MipExtent([mip.width, mip.height, 1]), mip.pixels.as_bytes())
+        }
+        WriteMipLevels::Three(mips) => {
+            let mip = &mips[index];
+            (MipExtent([mip.width, mip.height, mip.depth]), mip.pixels.as_bytes())
+        }
+    };
+    BltexMipInput { extent, pixels: pixels.as_ptr(), bytes: pixels.len() }
+}
+
+fn write_texture_file(path: &Path, dimensions: u32, format: TextureFormat, count: u32, mips: WriteMipLevels<'_>) -> Result<()> {
+    let mut output = crate::DataFileOutput::create(path)?;
+    let source = BltexSource { context: std::ptr::from_ref(&mips).cast(), mip: bltex_mip };
+    let ok = unsafe { write_bltex(dimensions, format as u32, count, source, output.host()) };
+    output.finish(ok)
 }
 
 /// x连续、其次y、最后z；pixels持有原格式的实际体数据。
@@ -492,31 +508,11 @@ impl Texture3D {
     pub fn mip(&self, level: usize) -> Option<&TextureMip3D> { self.levels.get(level) }
     /// BLTEX3交接三维mip与原通道位；寻址配置属于使用方，不写入资产。
     pub fn write(&self, path: &Path) -> Result<()> {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        write_bltex_header(&mut f, 3, self.format(), self.mip_count())?;
-        for level in self.levels.iter() {
-            for extent in [level.width, level.height, level.depth] {
-                f.write_all(&extent.to_le_bytes())?;
-            }
-            f.write_all(level.pixels.as_bytes())?;
-        }
-        f.flush()?;
-        Ok(())
+        write_texture_file(path, 3, self.format(), self.mip_count(), WriteMipLevels::Three(&self.levels))
     }
+
     pub fn read(path: &Path) -> Result<Self> {
-        let mut input = TextureFile::open(path)?;
-        let (format, count) = input.header(3)?;
-        let mut layout = MipLayout::<3>::new(count as usize)?;
-        let mut levels = Vec::new();
-        for _ in 0..count {
-            let [width, height, depth] = input.words()?;
-            let bytes = layout.accept([width, height, depth], format)?;
-            levels.push(TextureMip3D {
-                width, height, depth,
-                pixels: input.pixels(bytes, format)?,
-            });
-        }
-        input.finish()?;
+        let ReadMipLevels::Three(levels) = TextureFile::read(path, ReadMipLevels::Three(Vec::new()))? else { unreachable!() };
         Ok(Self { levels: levels.into(), address: [TextureAddress::Clamp; 3] })
     }
 }

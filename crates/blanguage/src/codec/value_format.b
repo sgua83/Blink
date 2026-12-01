@@ -58,13 +58,13 @@ extern "C" BldataStatus read_bldata(BldataInput host, u32 little_endian) on cpu
             at += 4u64;
         }
     }
-    BldataTail tail = host.tail(host.context);
-    if (tail == BldataTail::Error) { return BldataStatus::Platform; }
-    if (tail == BldataTail::Extra) { return BldataStatus::Extra; }
+    FileTail tail = host.tail(host.context);
+    if (tail == FileTail::Error) { return BldataStatus::Platform; }
+    if (tail == FileTail::Extra) { return BldataStatus::Extra; }
     return BldataStatus::Valid;
 }
 
-extern "C" u32 write_bldata(BldataOutput host, u32 count, u32 stride, u32 steps,
+extern "C" u32 write_bldata(FileWriteHost host, u32 count, u32 stride, u32 steps,
     address words, u32 little_endian) on cpu
     requires nonzero(host.write_all) requires nonzero(host.flush) {
     BldataWire bytes;
@@ -88,47 +88,174 @@ extern "C" u32 write_bldata(BldataOutput host, u32 count, u32 stride, u32 steps,
 const u32 BLTEX_MAGIC_LOW = 0x45544c42;
 const u32 BLTEX_MAGIC_HIGH = 0x00000058;
 
-extern "C" BltexHeader decode_bltex_header(u32 dimensions, address input,
-    cfn<BltexPiece,address,u32> next, cfn<u32,address,u32> select_format) on cpu
-    requires nonzero(next) requires nonzero(select_format) {
-    BltexPiece magic = next(input, 8);
-    if (magic.read == 0) { return BltexHeader(BltexStatus::Input, 0); }
+extern "C" TextureMipResult texture_mip_accept(inout TextureMipLayout layout, MipExtent extent, u64 stride) on cpu {
+    u64 width = u64(extent.width);
+    u64 height = u64(extent.height);
+    u64 depth = u64(extent.depth);
+    if (width == 0u64 || height == 0u64 || depth == 0u64) {
+        return TextureMipResult(0u64, TextureMipStatus::EmptyExtent);
+    }
+
+    u64 limit = 0xffffffffffffffffu64;
+    if (stride > limit / width) { return TextureMipResult(0u64, TextureMipStatus::Overflow); }
+    u64 bytes = stride * width;
+    if (bytes > limit / height) { return TextureMipResult(0u64, TextureMipStatus::Overflow); }
+    bytes *= height;
+    if (bytes > limit / depth) { return TextureMipResult(0u64, TextureMipStatus::Overflow); }
+    bytes *= depth;
+
+    if (layout.next.width != 0) {
+        if (extent.width != layout.next.width || extent.height != layout.next.height || extent.depth != layout.next.depth) {
+            return TextureMipResult(0u64, TextureMipStatus::Extent);
+        }
+    } else if (layout.levels > u64(mip_level_count(extent))) {
+        return TextureMipResult(0u64, TextureMipStatus::TooMany);
+    }
+    layout.next = mip_extent(extent, 1);
+    return TextureMipResult(bytes, TextureMipStatus::Valid);
+}
+
+struct BltexPiece { LittleEndianWord low; LittleEndianWord high; u32 read; };
+struct BltexHeader { BltexStatus status; u32 count; u64 stride; };
+struct BltexExtentWire { LittleEndianWord width; LittleEndianWord height; LittleEndianWord depth; };
+struct BltexWire {
+    LittleEndianWord magic_low; LittleEndianWord magic_high; LittleEndianWord version;
+    LittleEndianWord first; LittleEndianWord second; LittleEndianWord third;
+};
+struct BltexRemaining { u64 bytes; u32 disk; };
+
+bool bltex_read_exact(BltexInput input, inout BltexRemaining remaining, address out, u64 length) on cpu
+    requires nonzero(input.read_exact) {
+    if (input.read_exact(input.context, out, length) == 0) { return false; }
+    if (remaining.disk != 0) {
+        remaining.bytes = remaining.bytes >= length ? remaining.bytes - length : 0u64;
+    }
+    return true;
+}
+
+BltexPiece bltex_piece(BltexInput input, inout BltexRemaining remaining, u64 length) on cpu
+    requires nonzero(input.read_exact) {
+    LittleEndianWord zero = encode_le_word(0);
+    BltexPiece value = BltexPiece(zero, zero, 0);
+    if (bltex_read_exact(input, remaining, address_of(value), length)) {
+        value = unsafe_position<BltexPiece>(address_of(value));
+        value.read = 1;
+    }
+    return value;
+}
+
+BltexHeader decode_bltex_header(u32 dimensions, BltexInput input, inout BltexRemaining remaining) on cpu
+    requires nonzero(input.read_exact) requires nonzero(input.select_format) {
+    BltexPiece magic = bltex_piece(input, remaining, 8u64);
+    if (magic.read == 0) { return BltexHeader(BltexStatus::Input, 0, 0u64); }
     if (decode_le_word(magic.low) != BLTEX_MAGIC_LOW ||
         decode_le_word(magic.high) != BLTEX_MAGIC_HIGH) {
-        return BltexHeader(BltexStatus::Magic, 0);
+        return BltexHeader(BltexStatus::Magic, 0, 0u64);
     }
-    BltexPiece version_word = next(input, 4);
-    if (version_word.read == 0) { return BltexHeader(BltexStatus::Input, 0); }
+    BltexPiece version_word = bltex_piece(input, remaining, 4u64);
+    if (version_word.read == 0) { return BltexHeader(BltexStatus::Input, 0, 0u64); }
     u32 version = decode_le_word(version_word.low);
     if (dimensions == 3) {
-        if (version != 3) { return BltexHeader(BltexStatus::Version, 0); }
-        BltexPiece dimension_word = next(input, 4);
-        if (dimension_word.read == 0) { return BltexHeader(BltexStatus::Input, 0); }
+        if (version != 3) { return BltexHeader(BltexStatus::Version, 0, 0u64); }
+        BltexPiece dimension_word = bltex_piece(input, remaining, 4u64);
+        if (dimension_word.read == 0) { return BltexHeader(BltexStatus::Input, 0, 0u64); }
         if (decode_le_word(dimension_word.low) != 3) {
-            return BltexHeader(BltexStatus::Dimension, 0);
+            return BltexHeader(BltexStatus::Dimension, 0, 0u64);
         }
     } else if (version != 1 && version != 2) {
-        return BltexHeader(BltexStatus::Version, 0);
+        return BltexHeader(BltexStatus::Version, 0, 0u64);
     }
 
     u32 format = u32(TexelFormat::Rgba32Float);
     if (version != 1) {
-        BltexPiece format_word = next(input, 4);
-        if (format_word.read == 0) { return BltexHeader(BltexStatus::Input, 0); }
+        BltexPiece format_word = bltex_piece(input, remaining, 4u64);
+        if (format_word.read == 0) { return BltexHeader(BltexStatus::Input, 0, 0u64); }
         format = decode_le_word(format_word.low);
     }
-    if (select_format(input, format) == 0) { return BltexHeader(BltexStatus::Input, 0); }
-    BltexPiece mip_word = next(input, 4);
-    if (mip_word.read == 0) { return BltexHeader(BltexStatus::Input, 0); }
-    return BltexHeader(BltexStatus::Valid, decode_le_word(mip_word.low));
+    u64 stride = input.select_format(input.context, format);
+    if (stride == 0u64) { return BltexHeader(BltexStatus::Input, 0, 0u64); }
+    BltexPiece mip_word = bltex_piece(input, remaining, 4u64);
+    if (mip_word.read == 0) { return BltexHeader(BltexStatus::Input, 0, 0u64); }
+    return BltexHeader(BltexStatus::Valid, decode_le_word(mip_word.low), stride);
 }
 
-extern "C" u64 encode_bltex_header(write BltexWire bytes, u32 dimensions, u32 format, u32 count) on cpu {
+BltexStatus read_bltex_mip(u32 dimensions, u64 stride, BltexInput input,
+    inout BltexRemaining remaining, inout TextureMipLayout layout) on cpu
+    requires nonzero(input.read_exact) requires nonzero(input.begin)
+    requires nonzero(input.reserve) requires nonzero(input.commit) {
+    LittleEndianWord zero = encode_le_word(0);
+    BltexExtentWire fields = BltexExtentWire(zero, zero, encode_le_word(1));
+    if (!bltex_read_exact(input, remaining, address_of(fields), u64(dimensions) * 4u64)) {
+        return BltexStatus::Input;
+    }
+    fields = unsafe_position<BltexExtentWire>(address_of(fields));
+    MipExtent extent = MipExtent(decode_le_word(fields.width), decode_le_word(fields.height), decode_le_word(fields.depth));
+    TextureMipResult mip = texture_mip_accept(layout, extent, stride);
+    if (mip.status == TextureMipStatus::EmptyExtent) { return BltexStatus::EmptyExtent; }
+    if (mip.status == TextureMipStatus::Overflow) { return BltexStatus::Overflow; }
+    if (mip.status == TextureMipStatus::Extent) { return BltexStatus::Extent; }
+    if (mip.status == TextureMipStatus::TooMany) { return BltexStatus::TooMany; }
+    if (remaining.disk != 0 && remaining.bytes < mip.bytes) { return BltexStatus::Short; }
+
+    input.begin(input.context);
+    u64 unread = mip.bytes;
+    while (unread != 0u64) {
+        // The eight formats all divide this block size. Streams grow actual texel storage as input arrives.
+        u64 length = remaining.disk != 0 ? unread : min(unread, 65536u64);
+        address pixels = input.reserve(input.context, length);
+        if (pixels == address() || !bltex_read_exact(input, remaining, pixels, length)) {
+            return BltexStatus::Input;
+        }
+        unread -= length;
+    }
+    input.commit(input.context, extent);
+    return BltexStatus::Valid;
+}
+
+extern "C" BltexStatus read_bltex(u32 dimensions, u64 bytes, u32 disk, BltexInput input) on cpu
+    requires nonzero(input.read_exact) requires nonzero(input.select_format) requires nonzero(input.begin)
+    requires nonzero(input.reserve) requires nonzero(input.commit) requires nonzero(input.tail) {
+    BltexRemaining remaining = BltexRemaining(bytes, disk);
+    BltexHeader header = decode_bltex_header(dimensions, input, remaining);
+    if (header.status != BltexStatus::Valid) { return header.status; }
+    if (header.count == 0) { return BltexStatus::Empty; }
+    TextureMipLayout layout = TextureMipLayout(u64(header.count), MipExtent(0, 0, 0));
+    for (index in 0..header.count) {
+        BltexStatus status = read_bltex_mip(dimensions, header.stride, input, remaining, layout);
+        if (status != BltexStatus::Valid) { return status; }
+    }
+    FileTail tail = input.tail(input.context);
+    if (tail == FileTail::Error) { return BltexStatus::Input; }
+    if (tail == FileTail::Extra) { return BltexStatus::Extra; }
+    return BltexStatus::Valid;
+}
+
+u64 encode_bltex_header(write BltexWire bytes, u32 dimensions, u32 format, u32 count) on cpu {
     bool volume = dimensions == 3;
     bytes = BltexWire(encode_le_word(BLTEX_MAGIC_LOW), encode_le_word(BLTEX_MAGIC_HIGH),
         encode_le_word(volume ? 3 : 2), encode_le_word(volume ? 3 : format),
         encode_le_word(volume ? format : count), encode_le_word(volume ? count : 0));
     return volume ? 24u64 : 20u64;
+}
+
+extern "C" u32 write_bltex(u32 dimensions, u32 format, u32 count, BltexSource source, FileWriteHost output) on cpu
+    requires nonzero(source.mip) requires nonzero(output.write_all) requires nonzero(output.flush) {
+    BltexWire header;
+    u64 length = encode_bltex_header(header, dimensions, format, count);
+    if (output.write_all(output.context, address_of(header), length) == 0) { return 0; }
+    for (index in 0..count) {
+        BltexMipInput mip = source.mip(source.context, index);
+        LittleEndianWord width = encode_le_word(mip.extent.width);
+        LittleEndianWord height = encode_le_word(mip.extent.height);
+        if (output.write_all(output.context, address_of(width), 4u64) == 0 ||
+            output.write_all(output.context, address_of(height), 4u64) == 0) { return 0; }
+        if (dimensions == 3) {
+            LittleEndianWord depth = encode_le_word(mip.extent.depth);
+            if (output.write_all(output.context, address_of(depth), 4u64) == 0) { return 0; }
+        }
+        if (output.write_all(output.context, mip.pixels.data, mip.pixels.count) == 0) { return 0; }
+    }
+    return output.flush(output.context);
 }
 
 struct ReadBytes { Bytes value;ReadStatus status; };

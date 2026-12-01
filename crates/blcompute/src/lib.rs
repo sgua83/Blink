@@ -128,7 +128,7 @@ struct BldataLength { bytes: u64, kind: BldataLengthKind }
 struct BldataLayout { valid: u32, stride: u32 }
 
 #[repr(u32)]
-enum BldataTail { Error, End, Extra }
+enum FileTail { Error, End, Extra }
 
 type DataFileSlot = *mut std::ffi::c_void;
 type DataFileError = Box<dyn std::error::Error + Send + Sync>;
@@ -140,11 +140,11 @@ struct BldataInput {
     layout: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLayout,
     length: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLength,
     allocate: unsafe extern "C-unwind" fn(DataFileSlot, u32) -> *mut u8,
-    tail: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataTail,
+    tail: unsafe extern "C-unwind" fn(DataFileSlot) -> FileTail,
 }
 
 #[repr(C)]
-struct BldataOutput {
+struct FileWriteHost {
     context: DataFileSlot,
     write_all: unsafe extern "C-unwind" fn(DataFileSlot, *const u8, usize) -> u32,
     flush: unsafe extern "C-unwind" fn(DataFileSlot) -> u32,
@@ -155,7 +155,7 @@ unsafe extern "C-unwind" {
     fn read_bldata(input: BldataInput, little_endian: u32) -> BldataStatus;
 
     #[link_name = "codec.value_format::write_bldata"]
-    fn write_bldata(output: BldataOutput, count: u32, stride: u32, steps: u32,
+    fn write_bldata(output: FileWriteHost, count: u32, stride: u32, steps: u32,
         words: *const u32, little_endian: u32) -> u32;
 }
 
@@ -171,6 +171,28 @@ struct DataFileInput<'a> {
 struct DataFileOutput {
     file: std::io::BufWriter<std::fs::File>,
     failure: Option<std::io::Error>,
+}
+
+impl DataFileOutput {
+    fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self {
+            file: std::io::BufWriter::new(std::fs::File::create(path)?),
+            failure: None,
+        })
+    }
+
+    fn host(&mut self) -> FileWriteHost {
+        FileWriteHost {
+            context: std::ptr::from_mut(self).cast(),
+            write_all: file_write_all,
+            flush: file_flush,
+        }
+    }
+
+    fn finish(self, ok: u32) -> Result<()> {
+        if ok == 0 { return Err(self.failure.unwrap().into()); }
+        Ok(())
+    }
 }
 
 // Every span is borrowed synchronously from the B header or the original Dataset.
@@ -217,20 +239,20 @@ unsafe extern "C-unwind" fn bldata_allocate(context: DataFileSlot, count: u32) -
     }
 }
 
-unsafe extern "C-unwind" fn bldata_read_tail(context: DataFileSlot) -> BldataTail {
+unsafe extern "C-unwind" fn bldata_read_tail(context: DataFileSlot) -> FileTail {
     use std::io::Read;
     let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
     match input.file.read(&mut [0u8; 1]) {
-        Ok(0) => BldataTail::End,
-        Ok(_) => BldataTail::Extra,
+        Ok(0) => FileTail::End,
+        Ok(_) => FileTail::Extra,
         Err(failure) => {
             input.failure = Some(failure.into());
-            BldataTail::Error
+            FileTail::Error
         }
     }
 }
 
-unsafe extern "C-unwind" fn bldata_write_all(context: DataFileSlot, bytes: *const u8, length: usize) -> u32 {
+unsafe extern "C-unwind" fn file_write_all(context: DataFileSlot, bytes: *const u8, length: usize) -> u32 {
     use std::io::Write;
     let output = unsafe { &mut *context.cast::<DataFileOutput>() };
     let source = unsafe { std::slice::from_raw_parts(bytes, length) };
@@ -238,7 +260,7 @@ unsafe extern "C-unwind" fn bldata_write_all(context: DataFileSlot, bytes: *cons
     u32::from(output.failure.is_none())
 }
 
-unsafe extern "C-unwind" fn bldata_flush(context: DataFileSlot) -> u32 {
+unsafe extern "C-unwind" fn file_flush(context: DataFileSlot) -> u32 {
     use std::io::Write;
     let output = unsafe { &mut *context.cast::<DataFileOutput>() };
     output.failure = output.file.flush().err();
@@ -348,21 +370,12 @@ impl Dataset {
         }
     }
     pub fn write_data(&self, path: &std::path::Path, steps: u32) -> Result<()> {
-        let mut output = DataFileOutput {
-            file: std::io::BufWriter::new(std::fs::File::create(path)?),
-            failure: None,
-        };
-        let host = BldataOutput {
-            context: std::ptr::from_mut(&mut output).cast(),
-            write_all: bldata_write_all,
-            flush: bldata_flush,
-        };
+        let mut output = DataFileOutput::create(path)?;
         let ok = unsafe {
-            write_bldata(host, self.count, self.stride, steps, self.words.as_ptr(),
+            write_bldata(output.host(), self.count, self.stride, steps, self.words.as_ptr(),
                 u32::from(cfg!(target_endian = "little")))
         };
-        if ok == 0 { return Err(output.failure.unwrap().into()); }
-        Ok(())
+        output.finish(ok)
     }
     pub fn words(&self) -> &[u32] {
         &self.words
