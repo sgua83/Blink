@@ -56,6 +56,14 @@ extern "C" ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, a
 struct HostArchiveExport {ReadBytes name;u64 member;u64 section;u64 value;u64 function;};
 extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions,address context,
     cfn<void,address,HostArchiveExport> emit) on cpu requires nonzero(emit);
+enum HostBuildError:u32 { None=0; Truncated=1; Placement=2; };
+struct HostBuildSection {
+    u64 index;u64 sections;u64 start;u64 end;u64 symbols;u64 length;HostBuildError error;
+};
+extern "C" HostBuildSection host_build_section(ReadBytes input,ReadBytes headers,u64 index,
+    read ObjectSection build,u64 symbols) on cpu;
+extern "C" void write_host_member(ReadBytes input,read HostBuildSection build,address output) on cpu;
+extern "C" void host_member_identity(ReadBytes input,ReadBytes headers,address build,address output) on cpu;
 enum HostArchiveMode : u32 { Borrow = 0; Group = 1; Materialize = 2; };
 extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu;
 struct HostGroupSpan {address rows;u64 count;};

@@ -202,8 +202,6 @@ struct ReadRelocations { offset: usize, count: usize, error: ReadError }
 #[derive(Clone, Copy)]
 struct ReadRelocation { offset: usize, symbol: usize, kind: u64, error: ReadError }
 unsafe extern "C" {
-    #[link_name = "bootstrap.coff::host_headers"]
-    fn host_headers(output: *mut u8, sections: usize, symbols: usize, cache_end: usize, cache_length: usize);
     #[link_name = "blink.windows.coff::headers"]
     fn read_headers(input: ReadBytes) -> ReadRange;
     #[link_name = "blink.windows.coff::build_inputs"]
@@ -1083,32 +1081,33 @@ impl<'a> ReuseInputs<'a> {
     }
 }
 
+#[repr(u32)]
+enum HostBuildError { None, Truncated, Placement }
+
+#[repr(C)]
 pub(super) struct HostBuildSection {
     index: usize,
     sections: usize,
-    record: std::ops::Range<usize>,
+    start: usize,
+    end: usize,
     symbols: usize,
+    pub(super) length: usize,
+    error: HostBuildError,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.object_read::host_build_section"]
+    fn host_build_section(
+        input: ReadBytes, headers: ReadBytes, index: usize, build: &ObjectSection, symbols: usize,
+    ) -> HostBuildSection;
+    #[link_name = "bootstrap.object_read::write_host_member"]
+    fn write_host_member(input: ReadBytes, build: &HostBuildSection, output: *mut u8);
 }
 
 impl HostBuildSection {
-    pub(super) fn length(&self, bytes: &[u8]) -> usize {
-        bytes.len() - 40 - self.record.len()
-    }
-
-    // The final archive already owns this member's output range.
+    // The final archive owns the complete output range.
     pub(super) unsafe fn write(&self, bytes: &[u8], output: *mut u8) {
-        let section = 20 + self.index * 40;
-        let header = &bytes[..section];
-        let body = &bytes[section + 40..self.record.start];
-        let tail = &bytes[self.record.end..];
-        unsafe {
-            std::ptr::copy_nonoverlapping(header.as_ptr(), output, header.len());
-            std::ptr::copy_nonoverlapping(body.as_ptr(), output.add(header.len()), body.len());
-            std::ptr::copy_nonoverlapping(tail.as_ptr(), output.add(header.len() + body.len()), tail.len());
-            host_headers(
-                output, self.sections, self.symbols - 40 - self.record.len(), self.record.end, self.record.len(),
-            );
-        }
+        unsafe { write_host_member(ReadBytes::new(bytes), self, output); }
     }
 }
 /// 同一COFF包络的借用视图；构建调用先消费输入记录，命中后才消费代码ABI。
@@ -1130,26 +1129,14 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
     fn host_build_section(
         &self, index: usize, build: &ObjectSection, symbols: usize,
     ) -> Result<HostBuildSection> {
-        let bytes = self.bytes.as_ref();
-        // A build record is physical data. Section decoding treats an
-        // uninitialized row at offset zero as zero-fill, retaining its size here.
-        if build.zero_fill > bytes.len() {
-            ReadError::Truncated.check()?;
+        let plan = unsafe {
+            host_build_section(ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), index, build, symbols)
+        };
+        match plan.error {
+            HostBuildError::None => Ok(plan),
+            HostBuildError::Truncated => ReadError::Truncated.check().map(|()| plan),
+            HostBuildError::Placement => Err("宿主模块的构建记录不在原COFF元数据区".into()),
         }
-        let start = build.bytes.bytes.addr() - bytes.as_ptr().addr();
-        let end = start + build.bytes.length + build.zero_fill;
-        let following = &self.headers[(index + 1) * 40..];
-        if start < 20 + self.headers.len() || end > symbols
-            || following.chunks_exact(40).any(|section| &section[..8] != b".blrt\0\0\0")
-        {
-            return Err("宿主模块的构建记录不在原COFF元数据区".into());
-        }
-        Ok(HostBuildSection {
-            index,
-            sections: self.headers.len() / 40 - 1,
-            record: start..end,
-            symbols,
-        })
     }
 
     fn sections(&self) -> Result<(ObjectParts, Vec<ObjectSection>, ReadSymbols)> {
@@ -1275,7 +1262,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         let build = parts.build_section.checked_sub(1)
             .map(|index| self.host_build_section(index, &raw[index], offset)).transpose()?;
         match groups {
-            Some(groups) => groups.encode_into(self.bytes.as_ref(), &symbols, build.as_ref(), name, members)?,
+            Some(groups) => groups.encode_into(self.bytes.as_ref(), self.headers, &symbols, build.as_ref(), name, members)?,
             None => members.push(HostMember {
                 name: Cow::Borrowed(name),
                 bytes: Cow::Borrowed(self.bytes.as_ref()),

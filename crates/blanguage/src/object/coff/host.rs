@@ -46,6 +46,8 @@ impl Drop for HostAnchors {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.object_read::host_member_identity"]
+    fn host_member_identity(input: ReadBytes, headers: ReadBytes, build: *const HostBuildSection, output: *mut u8);
     #[link_name = "bootstrap.object_read::host_group_create"]
     fn host_group_create(rows: ObjectRows, definitions: *const SectionDefinition, needs_body: bool) -> HostGroupCreate;
     #[link_name = "bootstrap.object_read::host_group_destroy"]
@@ -105,7 +107,7 @@ impl<'rows> Groups<'rows> {
     }
 
     pub(super) fn encode_into<'a>(
-        self, bytes: &[u8], symbols: &[ObjectSymbol<'a>],
+        self, bytes: &[u8], headers: &[u8], symbols: &[ObjectSymbol<'a>],
         build: Option<&HostBuildSection>, name: &str, output: &mut Vec<HostMember<'a>>,
     ) -> Result<()> {
         let raw = self.raw;
@@ -116,7 +118,15 @@ impl<'rows> Groups<'rows> {
         joined.error.check()?;
         let view = unsafe { host_group_view(self.storage.as_ptr()) };
         let positions = unsafe { std::slice::from_raw_parts(view.positions, view.section_count) };
-        let identity = member_identity(bytes, raw, build);
+        let mut digest = std::mem::MaybeUninit::<[u8; 64]>::uninit();
+        let identity = unsafe {
+            host_member_identity(
+                ReadBytes::new(bytes), ReadBytes::new(headers), build.map_or(std::ptr::null(), std::ptr::from_ref),
+                digest.as_mut_ptr().cast(),
+            );
+            digest.assume_init()
+        };
+        let identity = unsafe { std::str::from_utf8_unchecked(&identity) };
         unsafe { host_group_rebind(self.storage.as_ptr(), BindingBytes::new(identity.as_bytes())) }.check()?;
 
         let mut definitions: Vec<Vec<BindingDefinition>> = (0..view.member_count).map(|_| Vec::new()).collect();
@@ -190,35 +200,4 @@ fn row_payload(row: &ObjectSection) -> CoffPayload<'_> {
     } else {
         CoffPayload::ZeroFill(row.zero_fill)
     }
-}
-
-fn member_identity(bytes: &[u8], raw: &[ObjectSection], build: Option<&HostBuildSection>) -> String {
-    let mut identity = crate::build::hash::Digest::new();
-    let data = 20 + raw.len() * 40;
-    // The physical header contributed to the existing identity when its name used the string table.
-    let short_build = build.map(|section| section.index).filter(|&index| {
-        let start = 20 + index * 40;
-        &bytes[start..start + 8] == BUILD.as_bytes()
-    });
-    for (index, header) in bytes[20..data].chunks_exact(40).enumerate() {
-        if Some(index) == short_build {
-            continue;
-        }
-        identity.field(&header[..20]);
-        for pointer in header[20..32].chunks_exact(4) {
-            let mut offset = u32::from_le_bytes(pointer.try_into().unwrap()) as usize;
-            if let Some(build) = build && offset >= build.record.end {
-                offset -= build.record.len();
-            }
-            identity.field(&offset.saturating_sub(data).to_le_bytes());
-        }
-        identity.field(&header[32..]);
-    }
-    if let Some(build) = build {
-        identity.update(&bytes[data..build.record.start]);
-        identity.update(&bytes[build.record.end..]);
-    } else {
-        identity.update(&bytes[data..]);
-    }
-    crate::build::hash::hex(&identity.finish())
 }

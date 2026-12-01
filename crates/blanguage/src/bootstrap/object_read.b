@@ -4,6 +4,8 @@ import bootstrap.metadata_read;
 import bootstrap.bindings;
 import bootstrap.coff;
 import bootstrap.names;
+import bootstrap.build_digest;
+import blink.text_core;
 
 const u8 SYMBOL_IMPORT = u8(2);
 const u8 SYMBOL_INVALID_IMPORT = u8(3);
@@ -333,6 +335,88 @@ extern "C" bool host_archive_exports(ObjectRows rows,ObjectSymbols symbols,addre
         index+=1u64;
     }
     return true;
+}
+
+HostBuildSection host_build_error(HostBuildError error) on cpu {
+    return HostBuildSection(0u64,0u64,0u64,0u64,0u64,0u64,error);
+}
+
+extern "C" HostBuildSection host_build_section(ReadBytes input,ReadBytes headers,u64 index,
+    read ObjectSection build,u64 symbols) on cpu {
+    if(build.zero_fill>input.length){return host_build_error(HostBuildError::Truncated);}
+    u64 start=address_bits(build.bytes.bytes)-address_bits(input.bytes);
+    u64 end=start+build.bytes.length+build.zero_fill;
+    if(start<20u64+headers.length||end>symbols){return host_build_error(HostBuildError::Placement);}
+    let runtime=".blrt\0\0\0";
+    u64 following=(index+1u64)*40u64;
+    while(following<headers.length){
+        if(!matches<8>(part(headers,following,8u64),runtime,true)){
+            return host_build_error(HostBuildError::Placement);
+        }
+        following+=40u64;
+    }
+    u64 removed=40u64+end-start;
+    return HostBuildSection(index,headers.length/40u64-1u64,start,end,symbols-removed,input.length-removed,HostBuildError::None);
+}
+
+extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
+
+extern "C" void write_host_member(ReadBytes input,read HostBuildSection build,address output) on cpu {
+    u64 prefix=20u64+build.index*40u64;
+    u64 body=prefix+40u64;
+    u64 middle=build.start-body;
+    RtlMoveMemory(output,input.bytes,prefix);
+    RtlMoveMemory(unsafe_address(address_bits(output)+prefix),part(input,body,middle).bytes,middle);
+    RtlMoveMemory(unsafe_address(address_bits(output)+prefix+middle),part(input,build.end,input.length-build.end).bytes,
+        input.length-build.end);
+    host_headers(output,build.sections,build.symbols,build.end,build.end-build.start);
+}
+
+u64 host_header_offset(ReadBytes headers,u64 index) on cpu {
+    return u64(byte_at(headers,index))|u64(byte_at(headers,index+1u64))<<8u64|
+        u64(byte_at(headers,index+2u64))<<16u64|u64(byte_at(headers,index+3u64))<<24u64;
+}
+void host_digest_field(inout DigestState digest,ReadBytes field) on cpu {
+    digest_field(digest,DigestField(field.bytes,field.length));
+}
+
+extern "C" void host_member_identity(ReadBytes input,ReadBytes headers,address build,address output) on cpu {
+    DigestState digest=sha256_start();
+    bool remove=build!=address();
+    HostBuildSection trim=host_build_error(HostBuildError::None);
+    if(remove){trim=unsafe_position<HostBuildSection>(build);}
+    u64 data=20u64+headers.length;
+    let short_name=".blbuild";
+    u64 skipped=headers.length;
+    if(remove&&matches<8>(part(headers,trim.index*40u64,8u64),short_name,true)){
+        skipped=trim.index*40u64;
+    }
+    u64 header=0u64;
+    while(header<headers.length){
+        if(header!=skipped){
+            host_digest_field(digest,part(headers,header,20u64));
+            u64 field=20u64;
+            while(field<32u64){
+                u64 offset=host_header_offset(headers,header+field);
+                if(remove&&offset>=trim.end){offset-=trim.end-trim.start;}
+                u64 normalized=offset>=data ? offset-data : 0u64;
+                digest_field(digest,DigestField(address_of(normalized),8u64));
+                field+=4u64;
+            }
+            host_digest_field(digest,part(headers,header+32u64,8u64));
+        }
+        header+=40u64;
+    }
+    if(remove){
+        sha256_update(digest,part(input,data,trim.start-data).bytes,trim.start-data);
+        sha256_update(digest,part(input,trim.end,input.length-trim.end).bytes,input.length-trim.end);
+    }else{
+        sha256_update(digest,part(input,data,input.length-data).bytes,input.length-data);
+    }
+    array<u8,32> bytes=array<u8,32>(u8(0));
+    let scratch=address_of(bytes[0]);
+    sha256_finish(digest,scratch);
+    write_hexadecimal(scratch,32u64,output);
 }
 
 extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu {

@@ -171,7 +171,7 @@ impl<'a> MemberView<'a> {
         match self.body {
             MemberBody::Original(member) => member.bytes.len(),
             MemberBody::Host(member) => member.build.as_ref().map_or(
-                member.bytes.len(), |build| build.length(&member.bytes),
+                member.bytes.len(), |build| build.length,
             ),
             MemberBody::Import { bytes, .. } => bytes.len(),
             MemberBody::Generated { plan, .. } => plan.len(),
