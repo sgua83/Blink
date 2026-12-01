@@ -984,9 +984,28 @@ struct ShaderBodySink {
 };
 extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
     requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.scan);
-extern "C" WorkgroupLayout workgroup_layout(
-    u32 operation, EntryPass pass, u32 selected, u32 summary_words, u32 scan_width
-) on cpu;
+struct ShaderModuleRequest {
+    u32 operation;
+    EntryPass pass;
+    u32 selected;
+    u32 summary_words;
+    u32 scan_width;
+    u32 numeric;
+    u32 float64;
+    u32 integer8;
+    u32 integer16;
+    u32 acceleration;
+    u32 position_fetch;
+    u32 descriptor_indexing;
+};
+
+struct ShaderModulePlan {
+    WorkgroupLayout workgroup;
+    Features features;
+    u32 subgroup_mask;
+};
+
+extern "C" ShaderModulePlan plan_shader_module(ShaderModuleRequest input,read ShaderCodeRequirements code) on cpu;
 
 struct WorkgroupDeclaration {
     WorkgroupLayout layout;

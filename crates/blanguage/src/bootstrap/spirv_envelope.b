@@ -98,12 +98,11 @@ u64 extensions(address output, u64 start, Features f) on cpu {
     return at;
 }
 
-u64 entry_point(address output, u64 start, u32 entry, address interfaces, u64 count, bool prepare) on cpu {
+u64 entry_point(address output, u64 start, u32 entry, address interfaces, u64 count) on cpu {
     put(output, start + 1u64, 5);
     put(output, start + 2u64, entry);
-    // "main" and "prepare", including the final NUL.
-    put(output, start + 3u64, prepare ? 0x70657270 : 0x6e69616d);
-    put(output, start + 4u64, prepare ? 0x00657261 : 0);
+    put(output, start + 3u64, 0x6e69616d);
+    put(output, start + 4u64, 0);
     u64 at = start + 5u64;
     u64 index = 0u64;
     while (index < count) {
@@ -157,9 +156,15 @@ u64 encode(Envelope input, address interfaces, u64 count, address words) on cpu 
     put(words, at + 1u64, 5348);
     put(words, at + 2u64, 1);
 
-    at = entry_point(words, at + 3u64, input.entry, interfaces, count, false);
+    let main = at + 3u64;
+    at = entry_point(words, main, input.entry, interfaces, count);
     if (input.prepare != 0) {
-        at = entry_point(words, at, input.entry, interfaces, count, true);
+        let entry_words = at - main;
+        RtlMoveMemory(word_at(words, at), word_at(words, main), entry_words * 4u64);
+        // "prepare" and its NUL occupy the same two words as "main".
+        put(words, at + 3u64, 0x70657270);
+        put(words, at + 4u64, 0x00657261);
+        at += entry_words;
     }
     put(words, at, instruction(16, 6));
     put(words, at + 1u64, input.entry);
@@ -6656,7 +6661,7 @@ extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink 
     return ShaderBodyEnd::Plain;
 }
 
-extern "C" WorkgroupLayout workgroup_layout(
+WorkgroupLayout workgroup_layout(
     u32 operation, EntryPass pass, u32 selected, u32 summary_words, u32 scan_width
 ) on cpu {
     bool main = pass == EntryPass::Main;
@@ -6671,6 +6676,24 @@ extern "C" WorkgroupLayout workgroup_layout(
     bool ranks = rank_pass(pass);
     u32 words = ranks ? 32 : (local_index ? scan_width * summary_words : 0);
     return WorkgroupLayout(u32(scan), u32(local_index), u32(ranks), words);
+}
+
+extern "C" ShaderModulePlan plan_shader_module(ShaderModuleRequest input,read ShaderCodeRequirements code) on cpu {
+    let layout=workgroup_layout(input.operation,input.pass,input.selected,input.summary_words,input.scan_width);
+    let main=input.pass==EntryPass::Main;
+    let ranks=layout.ranks!=0;
+    let subgroups=code.subgroups;
+    let caps=subgroups.capabilities;
+    let preserve=input.numeric!=0 ? code.float_preserve : 0;
+    let preserve32=(preserve & (1 << u32(BuiltinScalar::F32)))!=0;
+    let preserve64=(preserve & (1 << u32(BuiltinScalar::F64)))!=0;
+    let features=Features(
+        u32(code.atomic64!=0),input.float64,input.integer8,input.integer16,u32(preserve32),u32(preserve64),
+        u32((main && caps.basic!=0) || ranks),u32(main && caps.vote!=0),u32(main && caps.arithmetic!=0),
+        u32((main && caps.ballot!=0) || ranks),u32(main && caps.shuffle!=0),u32(main && caps.shuffle_relative!=0),
+        input.acceleration,input.position_fetch,input.descriptor_indexing,main ? subgroups.maximal_reconvergence : 0);
+    let builtins=(1 << u32(SubgroupOperation::Lane)) | (1 << u32(SubgroupOperation::Size)) | (1 << u32(SubgroupOperation::Id));
+    return ShaderModulePlan(layout,features,main ? subgroups.builtins & builtins : 0);
 }
 
 u32 define_scalar_input(inout ResourceCursor out, u32 type_id, u32 builtin) on cpu {

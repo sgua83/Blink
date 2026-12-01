@@ -117,11 +117,34 @@ unsafe extern "C" {
         output: *mut WorkgroupVariables,
     ) -> u32;
 
-    #[link_name = "bootstrap.spirv_envelope::workgroup_layout"]
-    fn workgroup_layout(
-        operation: EntryOperation, pass: EntryPass, selected: u32, summary_words: u32, scan_width: u32,
-    ) -> WorkgroupLayout;
+    #[link_name = "bootstrap.spirv_envelope::plan_shader_module"]
+    fn plan_shader_module(request: ShaderModuleRequest, code: &dataflow::ShaderCodeRequirements)
+        -> ShaderModulePlan;
 }
+
+#[repr(C)]
+struct ShaderModuleRequest {
+    operation: EntryOperation,
+    pass: EntryPass,
+    selected: u32,
+    summary_words: u32,
+    scan_width: u32,
+    numeric: u32,
+    float64: u32,
+    integer8: u32,
+    integer16: u32,
+    acceleration: u32,
+    position_fetch: u32,
+    descriptor_indexing: u32,
+}
+
+#[repr(C)]
+struct ShaderModulePlan {
+    workgroup: WorkgroupLayout,
+    features: ShaderFeatures,
+    subgroup_mask: u32,
+}
+
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1357,11 +1380,6 @@ fn emit_shader(
         tile_lane: 0,
     };
     let ProgramShaderFeatures { float64, integer8, integer16, acceleration, descriptor_indexing, .. } = program_features;
-    let (float32_preserve, float64_preserve) = if numeric_pass {
-        facts.code.float_modes()
-    } else {
-        (false, false)
-    };
     let summary_words = match &stage.operation {
         Operation::Reduce(r) => r.ty.size.div_ceil(4),
         Operation::CustomReduce(r) => r.ty.size.div_ceil(4),
@@ -1372,32 +1390,27 @@ fn emit_shader(
         _ => 1,
     };
     let (operation, operation_data) = entry_operation(&stage.operation);
-    let workgroup = unsafe {
-        workgroup_layout(operation, request.kind, u32::from(stage.selection.is_some()), summary_words, SCAN_WIDTH)
+    let plan = unsafe {
+        plan_shader_module(
+            ShaderModuleRequest {
+                operation,
+                pass: request.kind,
+                selected: u32::from(stage.selection.is_some()),
+                summary_words,
+                scan_width: SCAN_WIDTH,
+                numeric: request.numeric,
+                float64: u32::from(float64),
+                integer8: u32::from(integer8),
+                integer16: u32::from(integer16),
+                acceleration: u32::from(acceleration),
+                position_fetch: facts.ray_queries.position_fetch,
+                descriptor_indexing: u32::from(descriptor_indexing),
+            },
+            &facts.code,
+        )
     };
-    let scan_local = workgroup.scan;
-    let ranks = workgroup.ranks != 0;
-    let empty_subgroups = Default::default();
-    let subgroups = if pass == EntryPass::Main { &facts.code.subgroups } else { &empty_subgroups };
-    let subgroup_caps = subgroups.capabilities();
-    let features = ShaderFeatures {
-        atomic64: u32::from(facts.code.has_atomic64()),
-        float64: u32::from(float64),
-        integer8: u32::from(integer8),
-        integer16: u32::from(integer16),
-        preserve32: u32::from(float32_preserve),
-        preserve64: u32::from(float64_preserve),
-        subgroup_basic: u32::from(subgroup_caps.basic || ranks),
-        subgroup_vote: u32::from(subgroup_caps.vote),
-        subgroup_arithmetic: u32::from(subgroup_caps.arithmetic),
-        subgroup_ballot: u32::from(subgroup_caps.ballot || ranks),
-        subgroup_shuffle: u32::from(subgroup_caps.shuffle),
-        subgroup_shuffle_relative: u32::from(subgroup_caps.shuffle_relative),
-        acceleration: u32::from(acceleration),
-        position_fetch: facts.ray_queries.position_fetch,
-        descriptor_indexing: u32::from(descriptor_indexing),
-        maximal_reconvergence: subgroups.maximal_reconvergence,
-    };
+    let scan_local = plan.workgroup.scan;
+    let features = plan.features;
     e.ext = e.id();
     let void = e.declare_scalars(float64, integer8, integer16);
     let u = e.scalar_type(Scalar::U32);
@@ -1410,11 +1423,9 @@ fn emit_shader(
         (0, 0, 0)
     };
     let groups = e.declare_workgroup(WorkgroupDeclaration {
-        layout: workgroup,
-        subgroup_mask: u32::from(subgroups.uses_builtin(SubgroupOp::Lane))
-            | (u32::from(subgroups.uses_builtin(SubgroupOp::Size)) << 1)
-            | (u32::from(subgroups.uses_builtin(SubgroupOp::Id)) << 2),
-        ballot: u32::from(subgroup_caps.ballot || ranks),
+        layout: plan.workgroup,
+        subgroup_mask: plan.subgroup_mask,
+        ballot: features.subgroup_ballot,
         width: e.workgroup_width,
         narrow_cells, wide_cells, scratch_words,
     })?;

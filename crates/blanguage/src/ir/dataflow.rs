@@ -760,32 +760,17 @@ unsafe extern "C" fn emit_input_fragment(output: *mut c_void, fragment: TileInpu
     unsafe { &mut *output.cast::<InputFragments>() }.push(fragment);
 }
 
-#[derive(Default)]
 #[repr(C)]
-pub(crate) struct ShaderSubgroups {
+struct ShaderSubgroups {
     capabilities: SubgroupFlags,
     builtins: u32,
-    pub(crate) maximal_reconvergence: u32,
-}
-impl ShaderSubgroups {
-    pub(crate) fn capabilities(&self) -> SubgroupCapabilities {
-        self.capabilities.into()
-    }
-
-    pub(crate) fn uses_builtin(&self, operation: SubgroupOp) -> bool {
-        self.builtins & (1 << operation as u32) != 0
-    }
+    maximal_reconvergence: u32,
 }
 #[repr(C)]
 pub(crate) struct ShaderCodeRequirements {
-    pub(crate) subgroups: ShaderSubgroups,
+    subgroups: ShaderSubgroups,
     atomic64: u32,
     float_preserve: u32,
-}
-impl ShaderCodeRequirements {
-    pub(crate) fn has_atomic64(&self) -> bool { self.atomic64 != 0 }
-
-    pub(crate) fn float_modes(&self) -> (bool, bool) { float_modes(self.float_preserve) }
 }
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_dataflow::shader_code_requirements"]
