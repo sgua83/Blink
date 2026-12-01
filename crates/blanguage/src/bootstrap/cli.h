@@ -28,6 +28,44 @@ extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost h
     requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive)
     requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete);
 
+enum RunnerProgramStatus:u32 { Failed=0; Ready=1; Missing=2; Conditional=3; NativeBindings=4; };
+enum RunnerInput:u32 { DataFile=0; DataCount=1; Texture=2; Value=3; };
+enum RunnerDiagnostic:u32 { MissingProgram=0; ConditionalProgram=1; MissingValue=2; NonTextValue=3; };
+
+struct RunnerProgram {
+    u64 datasets;
+    u64 textures;
+    u64 texture_elements;
+    u64 uniforms;
+};
+
+struct RunnerCommandHost {
+    address context;
+    cfn<void,address,address,u64> diagnostic;
+    cfn<void,address,address,u64> help;
+    cfn<void,address> version;
+    cfn<RunnerProgramStatus,address,u64,u64,u64,address> compile;
+    cfn<void,address,RunnerDiagnostic,u64> named_error;
+    cfn<u64,address,u64> texture_elements;
+    cfn<u64,address,u64> uniform_elements;
+    cfn<u32,address,RunnerInput,u64,u64,u64> bind;
+    cfn<u32,address,u64> keep_output;
+    cfn<void,address> begin;
+    cfn<u32,address> run_cpu;
+    cfn<u32,address,u32> run_gpu;
+    cfn<u32,address,u64> make_output_dir;
+    cfn<u32,address,u64,u64> write_output;
+    cfn<void,address> finish;
+};
+
+extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHost host) on cpu
+    requires nonzero(host.diagnostic) requires nonzero(host.help) requires nonzero(host.version)
+    requires nonzero(host.compile) requires nonzero(host.named_error)
+    requires nonzero(host.texture_elements) requires nonzero(host.uniform_elements)
+    requires nonzero(host.bind) requires nonzero(host.keep_output) requires nonzero(host.begin)
+    requires nonzero(host.run_cpu) requires nonzero(host.run_gpu)
+    requires nonzero(host.make_output_dir) requires nonzero(host.write_output) requires nonzero(host.finish);
+
 enum CompileCommand:u32 {
     Unknown=0; Version=1; Help=2; Inputs=3; X64=4; Image=5; Code=6; Spirv=7;
     Layout=8; Ir=9; Object=10; Check=11; Build=12;

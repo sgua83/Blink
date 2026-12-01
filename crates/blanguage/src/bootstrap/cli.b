@@ -344,7 +344,7 @@ extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal
     }
 }
 
-bool is_token<const N:u32 in {2,3,4,5,6,7,8,9,10,14,21}>(CliArgument argument, read array<u8,N> token) on cpu {
+bool is_token<const N:u32 in {2,3,4,5,6,7,8,9,10,14,16,21}>(CliArgument argument, read array<u8,N> token) on cpu {
     if (argument.length != u64(N)) { return false; }
     u32 index = 0;
     while (index < N) {
@@ -497,6 +497,182 @@ extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost h
         }
     } else if (host.link(host.context, line.output_index) != 0) {
         link_complete(host, line.output_index, "linked");
+    }
+}
+
+bool bind_runner_files(address arguments, u64 first, RunnerProgram shape, RunnerCommandHost host) on cpu
+    requires nonzero(host.texture_elements) requires nonzero(host.bind) {
+    u64 cursor = first;
+    u64 dataset = 0u64;
+    while (dataset < shape.datasets) {
+        CliArgument argument = argument_at(arguments, cursor);
+        RunnerInput input = RunnerInput::DataFile;
+        if (argument.length != 0u64 && argument_byte(argument, 0u64) == 58) {
+            input = RunnerInput::DataCount;
+        }
+        if (host.bind(host.context, input, dataset, 0u64, cursor) == 0) { return false; }
+        cursor += 1u64;
+        dataset += 1u64;
+    }
+    u64 texture = 0u64;
+    while (texture < shape.textures) {
+        u64 elements = host.texture_elements(host.context, texture);
+        u64 element = 0u64;
+        while (element < elements) {
+            if (host.bind(host.context, RunnerInput::Texture, texture, element, cursor) == 0) { return false; }
+            cursor += 1u64;
+            element += 1u64;
+        }
+        texture += 1u64;
+    }
+    return true;
+}
+
+bool bind_runner_values(address arguments, u64 first, u64 count, u64 uniforms, RunnerCommandHost host) on cpu
+    requires nonzero(host.diagnostic) requires nonzero(host.named_error)
+    requires nonzero(host.uniform_elements) requires nonzero(host.bind) {
+    u64 cursor = first;
+    if (cursor < count) {
+        if (!is_token(argument_at(arguments, cursor), "--")) {
+            command_message(host.context, host.diagnostic, "值参数前需要 --");
+            return false;
+        }
+        cursor += 1u64;
+    }
+    u64 uniform = 0u64;
+    while (uniform < uniforms) {
+        u64 components = host.uniform_elements(host.context, uniform);
+        u64 component = 0u64;
+        while (component < components) {
+            if (cursor == count) {
+                host.named_error(host.context, RunnerDiagnostic::MissingValue, uniform);
+                return false;
+            }
+            if (argument_at(arguments, cursor).text == 0u64) {
+                host.named_error(host.context, RunnerDiagnostic::NonTextValue, uniform);
+                return false;
+            }
+            if (host.bind(host.context, RunnerInput::Value, uniform, component, cursor) == 0) { return false; }
+            cursor += 1u64;
+            component += 1u64;
+        }
+        uniform += 1u64;
+    }
+    if (cursor < count) {
+        command_message(host.context, host.diagnostic, "多余的值参数");
+        return false;
+    }
+    return true;
+}
+
+void execute_runner(u64 datasets, u64 path, bool gpu, u32 timestamps, RunnerCommandHost host) on cpu
+    requires nonzero(host.keep_output) requires nonzero(host.begin)
+    requires nonzero(host.run_cpu) requires nonzero(host.run_gpu)
+    requires nonzero(host.make_output_dir) requires nonzero(host.write_output) requires nonzero(host.finish) {
+    u64 result_count = 0u64;
+    u64 dataset = 0u64;
+    while (dataset < datasets) {
+        if (host.keep_output(host.context, dataset) != 0) { result_count += 1u64; }
+        dataset += 1u64;
+    }
+    host.begin(host.context);
+    if (gpu) {
+        if (host.run_gpu(host.context, timestamps) == 0) { return; }
+    } else if (host.run_cpu(host.context) == 0) { return; }
+    if (host.make_output_dir(host.context, path) == 0) { return; }
+    u64 output = 0u64;
+    while (output < result_count) {
+        if (host.write_output(host.context, path, output) == 0) { return; }
+        output += 1u64;
+    }
+    host.finish(host.context);
+}
+
+extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHost host) on cpu
+    requires nonzero(host.diagnostic) requires nonzero(host.help) requires nonzero(host.version)
+    requires nonzero(host.compile) requires nonzero(host.named_error)
+    requires nonzero(host.texture_elements) requires nonzero(host.uniform_elements)
+    requires nonzero(host.bind) requires nonzero(host.keep_output) requires nonzero(host.begin)
+    requires nonzero(host.run_cpu) requires nonzero(host.run_gpu)
+    requires nonzero(host.make_output_dir) requires nonzero(host.write_output) requires nonzero(host.finish) {
+    u64 first = 0u64;
+    u32 timestamps = 0;
+    if (count != 0u64) {
+        CliArgument initial = argument_at(arguments, 0u64);
+        if (count == 1u64 && is_token(initial, "--version")) {
+            host.version(host.context);
+            return;
+        }
+        if (is_token(initial, "--gpu-timestamps")) {
+            timestamps = 1;
+            first = 1u64;
+        }
+    }
+    if (first == count) {
+        command_message(host.context, host.help, "Blink runner
+brun --version
+brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]");
+        return;
+    }
+    CliArgument backend = argument_at(arguments, first);
+    bool gpu = is_token(backend, "gpu");
+    if (!gpu && !is_token(backend, "cpu")) {
+        command_message(host.context, host.diagnostic, "执行设备只能为 cpu 或 gpu");
+        return;
+    }
+    if (!gpu && timestamps != 0) {
+        command_message(host.context, host.diagnostic, "--gpu-timestamps只用于gpu执行");
+        return;
+    }
+    u64 module_index = first + 1u64;
+    u64 name = first + 2u64;
+    u64 root = first + 3u64;
+    u64 output = first + 4u64;
+    if (count <= module_index) {
+        command_message(host.context, host.diagnostic, "缺少 .b 模块");
+        return;
+    }
+    if (count <= name) {
+        command_message(host.context, host.diagnostic, "缺少 program 名称");
+        return;
+    }
+    if (argument_at(arguments, name).text == 0u64) {
+        command_message(host.context, host.diagnostic, "program 名称不是UTF-8文本");
+        return;
+    }
+    if (count <= root) {
+        command_message(host.context, host.diagnostic, "缺少模块根目录");
+        return;
+    }
+    if (count <= output) {
+        command_message(host.context, host.diagnostic, "缺少输出目录");
+        return;
+    }
+    RunnerProgram shape = RunnerProgram(0u64, 0u64, 0u64, 0u64);
+    RunnerProgramStatus status = host.compile(host.context, module_index, root, name, address_of(shape));
+    if (status == RunnerProgramStatus::Failed) { return; }
+    if (status == RunnerProgramStatus::Missing) {
+        host.named_error(host.context, RunnerDiagnostic::MissingProgram, name);
+        return;
+    }
+    if (status == RunnerProgramStatus::Conditional) {
+        host.named_error(host.context, RunnerDiagnostic::ConditionalProgram, name);
+        return;
+    }
+    if (status == RunnerProgramStatus::NativeBindings) {
+        command_message(host.context, host.diagnostic, "brun 文件入口接收普通值数据；加速结构和 GPU 引用通过原生 Bindings API 绑定");
+        return;
+    }
+    // The output record is initialized by compile and only exposed on Ready.
+    shape = unsafe_position<RunnerProgram>(address_of(shape));
+    u64 files = output + 1u64;
+    u64 values = files + shape.datasets + shape.texture_elements;
+    if (count < values) {
+        command_message(host.context, host.diagnostic, "每个 dataset 需要 .bldata／:元素数，每个 texture2d／texture3d 需要匹配维度的 .bltex 文件");
+        return;
+    }
+    if (bind_runner_files(arguments, files, shape, host) && bind_runner_values(arguments, values, count, shape.uniforms, host)) {
+        execute_runner(shape.datasets, output, gpu, timestamps, host);
     }
 }
 

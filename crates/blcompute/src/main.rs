@@ -1,182 +1,421 @@
-use blcompute::{Dataset, Result, Value, cpu::CpuProgram, vulkan::Device};
-use std::{path::Path, time::Instant};
+use blanguage::{
+    ExecutableProgram,
+    ast::{Access, TextureDimension},
+    ir::Scalar,
+};
+use blcompute::{
+    Dataset, Result, Value,
+    cpu::{CpuDataset, CpuProgram, TextureInput},
+    vulkan::{Completed, Device},
+};
+use std::{
+    ffi::{OsString, c_void},
+    path::Path,
+    time::Instant,
+};
+
+#[repr(C)]
+struct CliArgument {
+    bytes: *const u8,
+    length: usize,
+    text: u64,
+}
+
+#[repr(u32)]
+enum RunnerProgramStatus {
+    Failed,
+    Ready,
+    Missing,
+    Conditional,
+    NativeBindings,
+}
+
+#[repr(C)]
+struct RunnerProgram {
+    datasets: usize,
+    textures: usize,
+    texture_elements: usize,
+    uniforms: usize,
+}
+
+#[repr(u32)]
+#[allow(dead_code)] // Constructed by the B command.
+enum RunnerInput {
+    DataFile,
+    DataCount,
+    Texture,
+    Value,
+}
+
+#[repr(u32)]
+#[allow(dead_code)] // Constructed by the B command.
+enum RunnerDiagnostic {
+    MissingProgram,
+    ConditionalProgram,
+    MissingValue,
+    NonTextValue,
+}
+
+#[repr(C)]
+struct RunnerCommandHost {
+    context: *mut c_void,
+    diagnostic: unsafe extern "C-unwind" fn(*mut c_void, *const u8, usize),
+    help: unsafe extern "C-unwind" fn(*mut c_void, *const u8, usize),
+    version: unsafe extern "C-unwind" fn(*mut c_void),
+    compile: unsafe extern "C-unwind" fn(
+        *mut c_void,
+        usize,
+        usize,
+        usize,
+        *mut RunnerProgram,
+    ) -> RunnerProgramStatus,
+    named_error: unsafe extern "C-unwind" fn(*mut c_void, RunnerDiagnostic, usize),
+    texture_elements: unsafe extern "C-unwind" fn(*mut c_void, usize) -> usize,
+    uniform_elements: unsafe extern "C-unwind" fn(*mut c_void, usize) -> usize,
+    bind: unsafe extern "C-unwind" fn(*mut c_void, RunnerInput, usize, usize, usize) -> u32,
+    keep_output: unsafe extern "C-unwind" fn(*mut c_void, usize) -> u32,
+    begin: unsafe extern "C-unwind" fn(*mut c_void),
+    run_cpu: unsafe extern "C-unwind" fn(*mut c_void) -> u32,
+    run_gpu: unsafe extern "C-unwind" fn(*mut c_void, u32) -> u32,
+    make_output_dir: unsafe extern "C-unwind" fn(*mut c_void, usize) -> u32,
+    write_output: unsafe extern "C-unwind" fn(*mut c_void, usize, usize) -> u32,
+    finish: unsafe extern "C-unwind" fn(*mut c_void),
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "bootstrap.cli::run_runner_command"]
+    fn run_runner_command(args: *const CliArgument, count: usize, host: RunnerCommandHost);
+}
+
+enum RunnerResult {
+    Cpu(Vec<CpuDataset>),
+    Gpu(Device, Completed),
+}
+
+#[derive(Default)]
+struct RunnerInvocation {
+    arguments: Vec<OsString>,
+    program: Option<ExecutableProgram>,
+    datasets: Vec<Dataset>,
+    textures: Vec<TextureInput>,
+    values: Vec<Value>,
+    outputs: Vec<(usize, String)>,
+    start: Option<Instant>,
+    result: Option<RunnerResult>,
+    failure: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
 
 fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::other(message.into()).into()
 }
 
-fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 1 && args[0] == "--version" {
-        println!("Blink runner {}", include_str!("../../../VERSION").trim());
-        return Ok(());
+impl RunnerInvocation {
+    fn program(&self) -> &ExecutableProgram {
+        self.program.as_ref().unwrap()
     }
-    let (capture_timestamps, args) = match args.split_first() {
-        Some((flag, rest)) if flag == "--gpu-timestamps" => (true, rest),
-        _ => (false, args.as_slice()),
-    };
-    if args.is_empty() {
-        println!("Blink runner\nbrun --version\nbrun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]");
-        return Ok(());
-    }
-    compute(args, capture_timestamps)
-}
 
-fn compute(args: &[std::ffi::OsString], capture_timestamps: bool) -> Result<()> {
-    use blanguage::{ast::Access, ir::Scalar};
-    let backend = &args[0];
-    if backend != "cpu" && backend != "gpu" {
-        return Err(error("执行设备只能为 cpu 或 gpu"));
+    fn remember(&mut self, result: Result<()>) -> u32 {
+        self.failure = result.err();
+        u32::from(self.failure.is_none())
     }
-    if capture_timestamps && backend != "gpu" {
-        return Err(error("--gpu-timestamps只用于gpu执行"));
-    }
-    let module = Path::new(args.get(1).ok_or_else(|| error("缺少 .b 模块"))?);
-    let name = args.get(2).ok_or_else(|| error("缺少 program 名称"))?
-        .to_str().ok_or_else(|| error("program 名称不是UTF-8文本"))?;
-    let root = Path::new(args.get(3).ok_or_else(|| error("缺少模块根目录"))?);
-    let out = Path::new(args.get(4).ok_or_else(|| error("缺少输出目录"))?);
-    let compilation = blanguage::compile_entry(module, root, name)?;
-    let conditional = !compilation.templates.is_empty();
-    let program = compilation
-        .programs
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            error(if conditional {
-                format!("{name} 具有前缀域前置条件，需要具有域所有权的原生绑定，或通过满足条件的 program 组合成无前置条件入口")
-            } else {
-                format!("没有公开 program {name}")
-            })
-        })?;
-    if !program.accelerations().is_empty()
-        || program.buffers().iter().any(|b| b.ty.contains_views())
-    {
-        return Err(error(
-            "brun 文件入口接收普通值数据；加速结构和 GPU 引用通过原生 Bindings API 绑定",
-        ));
-    }
-    let data_end = 5 + program.buffers().len();
-    let end = data_end + program.texture_count();
-    if args.len() < end {
-        return Err(error(
-            "每个 dataset 需要 .bldata／:元素数，每个 texture2d／texture3d 需要匹配维度的 .bltex 文件",
-        ));
-    }
-    let mut datasets = Vec::new();
-    for (i, source) in args[5..data_end].iter().enumerate() {
-        datasets.push(if let Some(count) = source.as_encoded_bytes().strip_prefix(b":") {
-            Dataset::new(&program, i, std::str::from_utf8(count)?.parse()?)?
-        } else {
-            Dataset::read_data(&program, i, Path::new(source))?
-        });
-    }
-    let textures = args[data_end..end]
-        .iter()
-        .zip(program.textures().iter().flat_map(|binding|
-            std::iter::repeat_n(binding.dimension, binding.elements() as usize)))
-        .map(|(p, dimension)| match dimension {
-            blanguage::ast::TextureDimension::D2 => blcompute::Texture2D::read(Path::new(p)).map(Into::into),
-            blanguage::ast::TextureDimension::D3 => blcompute::Texture3D::read(Path::new(p)).map(Into::into),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let tail = &args[end..];
-    let mut arguments = if let Some(first) = tail.first() {
-        if first != "--" {
-            return Err(error("值参数前需要 --"));
+
+    fn bind(
+        &mut self,
+        kind: RunnerInput,
+        binding: usize,
+        component: usize,
+        arg: usize,
+    ) -> Result<()> {
+        let source = &self.arguments[arg];
+        match kind {
+            RunnerInput::DataFile => {
+                let data = Dataset::read_data(self.program(), binding, Path::new(source))?;
+                self.datasets.push(data);
+            }
+            RunnerInput::DataCount => {
+                let count = std::str::from_utf8(&source.as_encoded_bytes()[1..])?.parse()?;
+                let data = Dataset::new(self.program(), binding, count)?;
+                self.datasets.push(data);
+            }
+            RunnerInput::Texture => {
+                let path = Path::new(source);
+                let texture = match self.program().textures()[binding].dimension {
+                    TextureDimension::D2 => blcompute::Texture2D::read(path)?.into(),
+                    TextureDimension::D3 => blcompute::Texture3D::read(path)?.into(),
+                };
+                self.textures.push(texture);
+            }
+            RunnerInput::Value => {
+                let scalar = self.program().uniforms()[binding].ty.components[component].0;
+                let value = source.to_str().unwrap();
+                self.values.push(match scalar {
+                    Scalar::F32 => Value::F32(value.parse()?),
+                    Scalar::F64 => Value::F64(value.parse()?),
+                    Scalar::U32 => Value::U32(value.parse()?),
+                    Scalar::I32 => Value::I32(value.parse()?),
+                    Scalar::Bool => Value::Bool(value.parse()?),
+                    Scalar::U64 => Value::U64(value.parse()?),
+                    Scalar::I64 => Value::I64(value.parse()?),
+                    Scalar::U8 => Value::U8(value.parse()?),
+                    Scalar::I8 => Value::I8(value.parse()?),
+                    Scalar::U16 => Value::U16(value.parse()?),
+                    Scalar::I16 => Value::I16(value.parse()?),
+                });
+            }
         }
-        tail[1..].iter()
-    } else {
-        tail.iter()
-    };
-    let mut values = Vec::new();
-    for uniform in program.uniforms() {
-        for (scalar, _) in &uniform.ty.components {
-            let value = arguments
-                .next()
-                .ok_or_else(|| error(format!("缺少参数 {}", uniform.name)))?
-                .to_str().ok_or_else(|| error(format!("参数 {} 不是UTF-8文本", uniform.name)))?;
-            values.push(match scalar {
-                Scalar::F32 => Value::F32(value.parse()?), Scalar::F64 => Value::F64(value.parse()?),
-                Scalar::U32 => Value::U32(value.parse()?),
-                Scalar::I32 => Value::I32(value.parse()?),
-                Scalar::Bool => Value::Bool(value.parse()?),
-                Scalar::U64 => Value::U64(value.parse()?),
-                Scalar::I64 => Value::I64(value.parse()?),
-                Scalar::U8 => Value::U8(value.parse()?),
-                Scalar::I8 => Value::I8(value.parse()?),
-                Scalar::U16 => Value::U16(value.parse()?),
-                Scalar::I16 => Value::I16(value.parse()?),
-            });
-        }
+        Ok(())
     }
-    if arguments.next().is_some() {
-        return Err(error("多余的值参数"));
+
+    fn run_cpu(&mut self) -> Result<()> {
+        let program = CpuProgram::new(self.program.take().unwrap())?;
+        let bindings = blcompute::cpu::Bindings {
+            datasets: std::mem::take(&mut self.datasets),
+            textures: std::mem::take(&mut self.textures),
+        };
+        let done = program
+            .run_owned(bindings, &self.values)
+            .map_err(|(error, _)| error)?;
+        self.result = Some(RunnerResult::Cpu(done.into_datasets()));
+        Ok(())
     }
-    let outputs: Vec<_> = program
-        .buffers()
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.access != Access::Read)
-        .map(|(i, b)| (i, b.name.clone()))
-        .collect();
-    println!("{}", program.describe());
-    let start = Instant::now();
-    let result = if backend == "cpu" {
-        CpuProgram::new(program)?
-            .run_owned(blcompute::cpu::Bindings { datasets, textures }, &values)
-            .map_err(|(error, _)| error)?
-            .into_datasets()
-    } else {
-        let image = blanguage::spirv::compile_program(program).map_err(error)?;
+
+    fn run_gpu(&mut self, timestamps: bool) -> Result<()> {
+        let image =
+            blanguage::spirv::compile_program(self.program.take().unwrap()).map_err(error)?;
         let device = Device::for_program(image.program())?;
         println!("GPU {}", device.name());
-        let compiled = device.load(image)?.with_timestamps(capture_timestamps)?;
-        let data = datasets
+        let compiled = device.load(image)?.with_timestamps(timestamps)?;
+        let datasets = std::mem::take(&mut self.datasets)
             .into_iter()
-            .map(|d| device.upload(d))
+            .map(|data| device.upload(data))
             .collect::<Result<Vec<_>>>()?;
-        let textures = textures
+        let textures = std::mem::take(&mut self.textures)
             .iter()
-            .map(|t| match t {
-                blcompute::cpu::TextureInput::D2(t) => device.upload_texture(t).map(Into::into),
-                blcompute::cpu::TextureInput::D3(t) => device.upload_texture3d(t).map(Into::into),
+            .map(|texture| match texture {
+                TextureInput::D2(t) => device.upload_texture(t).map(Into::into),
+                TextureInput::D3(t) => device.upload_texture3d(t).map(Into::into),
             })
             .collect::<Result<Vec<_>>>()?;
+        let bindings = blcompute::vulkan::Bindings {
+            datasets,
+            accelerations: Vec::new(),
+            textures,
+        };
         let done = compiled
-            .submit(
-                blcompute::vulkan::Bindings {
-                    datasets: data,
-                    accelerations: Vec::new(),
-                    textures,
-                },
-                &values,
-            )?
-            .wait().map_err(|(error, _)| error)?;
+            .submit(bindings, &self.values)?
+            .wait()
+            .map_err(|(error, _)| error)?;
         match &done.timings {
             Some(timings) => println!("GPU_program_ms={:.3}", timings.elapsed_ms),
             None => println!("GPU_program_timestamps=not_collected"),
         }
-        // 只读数据的所有权仍随完成对象释放，文件消费者只读回实际输出。
-        std::fs::create_dir_all(out)?;
-        for (i, name) in &outputs {
-            device
-                .download(&done.datasets()[*i])?
-                .write_data(&out.join(format!("{name}.bldata")), 1)?;
-        }
-        println!(
-            "compute_elapsed_ms={:.3}",
-            start.elapsed().as_secs_f64() * 1000.0
-        );
-        return Ok(());
-    };
-    std::fs::create_dir_all(out)?;
-    for (i, name) in outputs {
-        result[i].write_data(&out.join(format!("{name}.bldata")), 1)?;
+        self.result = Some(RunnerResult::Gpu(device, done));
+        Ok(())
     }
+
+    fn write_output(&self, directory: usize, index: usize) -> Result<()> {
+        let (binding, name) = &self.outputs[index];
+        let path = Path::new(&self.arguments[directory]).join(format!("{name}.bldata"));
+        match self.result.as_ref().unwrap() {
+            RunnerResult::Cpu(data) => data[*binding].write_data(&path, 1),
+            RunnerResult::Gpu(device, done) => device
+                .download(&done.datasets()[*binding])?
+                .write_data(&path, 1),
+        }
+    }
+}
+
+// The command borrows the invocation synchronously. Callback arrays and indices
+// refer to the arguments or the live program in that same invocation.
+unsafe extern "C-unwind" fn diagnostic(ctx: *mut c_void, bytes: *const u8, length: usize) {
+    let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, length)) };
+    unsafe { &mut *ctx.cast::<RunnerInvocation>() }.failure = Some(error(text));
+}
+
+unsafe extern "C-unwind" fn help(_: *mut c_void, bytes: *const u8, length: usize) {
+    let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, length)) };
+    println!("{text}");
+}
+
+unsafe extern "C-unwind" fn version(_: *mut c_void) {
+    println!("Blink runner {}", include_str!("../../../VERSION").trim());
+}
+
+unsafe extern "C-unwind" fn compile(
+    ctx: *mut c_void,
+    module: usize,
+    root: usize,
+    name: usize,
+    out: *mut RunnerProgram,
+) -> RunnerProgramStatus {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let compiled = blanguage::compile_entry(
+        Path::new(&run.arguments[module]),
+        Path::new(&run.arguments[root]),
+        run.arguments[name].to_str().unwrap(),
+    );
+    let compiled = match compiled {
+        Ok(compiled) => compiled,
+        Err(failure) => {
+            run.failure = Some(failure.into());
+            return RunnerProgramStatus::Failed;
+        }
+    };
+    let Some(program) = compiled.programs.into_iter().next() else {
+        return if compiled.templates.is_empty() {
+            RunnerProgramStatus::Missing
+        } else {
+            RunnerProgramStatus::Conditional
+        };
+    };
+    if !program.accelerations().is_empty()
+        || program.buffers().iter().any(|b| b.ty.contains_views())
+    {
+        return RunnerProgramStatus::NativeBindings;
+    }
+    unsafe {
+        out.write(RunnerProgram {
+            datasets: program.buffers().len(),
+            textures: program.textures().len(),
+            texture_elements: program.texture_count(),
+            uniforms: program.uniforms().len(),
+        });
+    }
+    run.program = Some(program);
+    RunnerProgramStatus::Ready
+}
+
+unsafe extern "C-unwind" fn named_error(ctx: *mut c_void, kind: RunnerDiagnostic, index: usize) {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    run.failure = Some(error(match kind {
+        RunnerDiagnostic::MissingProgram => {
+            let name = run.arguments[index].to_str().unwrap();
+            format!("没有公开 program {name}")
+        }
+        RunnerDiagnostic::ConditionalProgram => {
+            let name = run.arguments[index].to_str().unwrap();
+            format!(
+                "{name} 具有前缀域前置条件，需要具有域所有权的原生绑定，或通过满足条件的 program 组合成无前置条件入口"
+            )
+        }
+        RunnerDiagnostic::MissingValue => {
+            format!("缺少参数 {}", run.program().uniforms()[index].name)
+        }
+        RunnerDiagnostic::NonTextValue => format!(
+            "参数 {} 不是UTF-8文本",
+            run.program().uniforms()[index].name
+        ),
+    }));
+}
+
+unsafe extern "C-unwind" fn texture_elements(ctx: *mut c_void, index: usize) -> usize {
+    unsafe { &*ctx.cast::<RunnerInvocation>() }
+        .program()
+        .textures()[index]
+        .elements() as usize
+}
+
+unsafe extern "C-unwind" fn uniform_elements(ctx: *mut c_void, index: usize) -> usize {
+    unsafe { &*ctx.cast::<RunnerInvocation>() }
+        .program()
+        .uniforms()[index]
+        .ty
+        .components
+        .len()
+}
+
+unsafe extern "C-unwind" fn bind(
+    ctx: *mut c_void,
+    kind: RunnerInput,
+    binding: usize,
+    component: usize,
+    arg: usize,
+) -> u32 {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let result = run.bind(kind, binding, component, arg);
+    run.remember(result)
+}
+
+unsafe extern "C-unwind" fn keep_output(ctx: *mut c_void, index: usize) -> u32 {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let buffer = &run.program().buffers()[index];
+    if buffer.access == Access::Read {
+        return 0;
+    }
+    run.outputs.push((index, buffer.name.clone()));
+    1
+}
+
+unsafe extern "C-unwind" fn begin(ctx: *mut c_void) {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    println!("{}", run.program().describe());
+    run.start = Some(Instant::now());
+}
+
+unsafe extern "C-unwind" fn run_cpu(ctx: *mut c_void) -> u32 {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let result = run.run_cpu();
+    run.remember(result)
+}
+
+unsafe extern "C-unwind" fn run_gpu(ctx: *mut c_void, timestamps: u32) -> u32 {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let result = run.run_gpu(timestamps != 0);
+    run.remember(result)
+}
+
+unsafe extern "C-unwind" fn make_output_dir(ctx: *mut c_void, index: usize) -> u32 {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let result = std::fs::create_dir_all(Path::new(&run.arguments[index])).map_err(Into::into);
+    run.remember(result)
+}
+
+unsafe extern "C-unwind" fn write_output(ctx: *mut c_void, path: usize, index: usize) -> u32 {
+    let run = unsafe { &mut *ctx.cast::<RunnerInvocation>() };
+    let result = run.write_output(path, index);
+    run.remember(result)
+}
+
+unsafe extern "C-unwind" fn finish(ctx: *mut c_void) {
+    let run = unsafe { &*ctx.cast::<RunnerInvocation>() };
     println!(
         "compute_elapsed_ms={:.3}",
-        start.elapsed().as_secs_f64() * 1000.0
+        run.start.unwrap().elapsed().as_secs_f64() * 1000.0
     );
-    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut invocation = RunnerInvocation {
+        arguments: std::env::args_os().skip(1).collect(),
+        ..RunnerInvocation::default()
+    };
+    let args: Vec<_> = invocation
+        .arguments
+        .iter()
+        .map(|arg| CliArgument {
+            bytes: arg.as_encoded_bytes().as_ptr(),
+            length: arg.as_encoded_bytes().len(),
+            text: u64::from(arg.to_str().is_some()),
+        })
+        .collect();
+    let host = RunnerCommandHost {
+        context: std::ptr::from_mut(&mut invocation).cast(),
+        diagnostic,
+        help,
+        version,
+        compile,
+        named_error,
+        texture_elements,
+        uniform_elements,
+        bind,
+        keep_output,
+        begin,
+        run_cpu,
+        run_gpu,
+        make_output_dir,
+        write_output,
+        finish,
+    };
+    unsafe { run_runner_command(args.as_ptr(), args.len(), host) };
+    invocation.failure.map_or(Ok(()), Err)
 }
