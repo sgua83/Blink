@@ -79,15 +79,12 @@ extern "C" void patch_branches(address image, u64 target, address fields, u64 co
 void patch_control_branches(address image, u64 target, u64 pending) on cpu;
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
-// The target identities are the original IR target-view tags.
-enum NativeReferenceKind:u32 { External=0; Defined=1; Indirect=2; Print=3; Math=4; };
-struct NativeReference {
+enum NativeRelocationKind:u32 { External=0; Defined=1; Print=2; };
+struct NativeRelocationTarget {
     Span first;
     Span second;
-    u64 offset;
-    usize source;
-    NativeReferenceKind kind;
-    bool invoke;
+    NativeRelocationKind kind;
+    u8 scalar;
 };
 struct ScalarCursor { u64 start; u64 ranges; };
 enum ScalarBodyStatus:u32 { Done=0; Unlowered=1; Subgroup=2; RayQuery=3; };
@@ -693,7 +690,8 @@ struct ScalarBodyHost {
     cfn<NativeCodeBuffer,address,u64> reserve;
     cfn<void,address,u64> commit;
     address literals;
-    cfn<void,address,NativeReference> reference;
+    cfn<void,address,u64,NativeRelocationTarget> relocation;
+    cfn<void,address,u64,bool> call_site;
     TileBodyHost tile;
     u32 abi_scalar_offset;
     u32 abi_field_offset;
@@ -733,7 +731,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.reference)
+    requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish);
 
@@ -759,7 +757,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.reference)
+    requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective);
 
 struct CustomRangeInput {
@@ -783,6 +781,6 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(frame.reserve) requires nonzero(frame.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.reference)
+    requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish);

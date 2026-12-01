@@ -11,8 +11,6 @@ mod unwind;
 pub(crate) use unwind::{encode as unwind_info, Operation as UnwindOperation};
 #[path="custom_reduce.rs"]
 mod custom_reduce;
-#[path="external.rs"]
-mod external;
 #[path="operands.rs"]
 mod operands;
 #[path="packet.rs"]

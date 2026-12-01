@@ -1,6 +1,5 @@
 //! Synchronous access to the original x64 emitter and its machine observations.
 use super::*;
-use super::external::NativeReference;
 use std::ffi::c_void;
 
 type Slot = *mut c_void;
@@ -27,6 +26,18 @@ impl ScalarBodyStatus {
 #[repr(C)]
 pub(super) struct ScalarCursor { start: usize, ranges: usize }
 
+#[repr(u32)]
+#[allow(dead_code)]
+enum NativeRelocationKind { External, Defined, Print }
+
+#[repr(C)]
+struct NativeRelocationTarget {
+    first: Span,
+    second: Span,
+    kind: NativeRelocationKind,
+    scalar: Scalar,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ScalarHost {
@@ -36,7 +47,8 @@ pub(super) struct ScalarHost {
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
     literals: *mut LiteralUses,
-    reference: unsafe extern "C" fn(Slot, NativeReference),
+    relocation: unsafe extern "C" fn(Slot, usize, NativeRelocationTarget),
+    call_site: unsafe extern "C" fn(Slot, usize, u32),
     tile: tile::BodyHost,
     abi_scalar_offset: u32,
     abi_field_offset: u32,
@@ -52,8 +64,24 @@ unsafe extern "C" fn commit_scalar(slot: Slot, end: usize) {
     unsafe { emitter(slot).commit_native_code(end) };
 }
 
-unsafe extern "C" fn scalar_reference(slot: Slot, reference: NativeReference) {
-    unsafe { emitter(slot) }.record_reference(reference);
+fn native_name(name: Span) -> String {
+    // The caller lends UTF-8 bytes until this publication finishes.
+    unsafe { std::str::from_utf8_unchecked(name.as_slice::<u8>()) }.to_owned()
+}
+
+unsafe extern "C" fn scalar_relocation(slot: Slot, offset: usize, target: NativeRelocationTarget) {
+    let target = match target.kind {
+        NativeRelocationKind::External => NativeSymbol::External(crate::ast::ExternalName {
+            library: native_name(target.first), symbol: native_name(target.second),
+        }),
+        NativeRelocationKind::Defined => NativeSymbol::Function(native_name(target.first)),
+        NativeRelocationKind::Print => NativeSymbol::Print(target.scalar),
+    };
+    unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
+}
+
+unsafe extern "C" fn scalar_call_site(slot: Slot, offset: usize, direct: u32) {
+    unsafe { emitter(slot) }.calls.push((direct != 0).then_some(offset));
 }
 
 unsafe extern "C" fn mark_scalar(slot: Slot) -> ScalarCursor {
@@ -77,7 +105,8 @@ impl ScalarHost {
             reserve: reserve_scalar,
             commit: commit_scalar,
             literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
-            reference: scalar_reference,
+            relocation: scalar_relocation,
+            call_site: scalar_call_site,
             tile: tile::BodyHost::new(e),
             abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
             abi_field_offset: std::mem::offset_of!((Scalar, u32), 1) as u32,
