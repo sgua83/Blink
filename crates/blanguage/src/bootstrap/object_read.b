@@ -105,7 +105,7 @@ ObjectScanStatus scan_sections(ReadBytes input, ReadBytes headers, address rows,
     return ObjectScanStatus(0, 1);
 }
 
-extern "C" ObjectScanStatus object_sections(ReadBytes input,ReadBytes headers,address rows,
+ObjectScanStatus object_sections(ReadBytes input,ReadBytes headers,address rows,
     inout ObjectParts parts,inout ReadSymbols table,address context,cfn<u32,address,ReadBytes> validate) on cpu
     requires nonzero(validate) {
     return scan_sections(input,headers,rows,address(),parts,table,context,validate);
@@ -116,7 +116,7 @@ extern "C" void free(address bytes) on cpu from "ucrtbase.dll";
 
 extern "C" void discard_archive_names(address context,MetaNameGroup group,ReadBytes name,u64 tag) on cpu {}
 
-extern "C" ArchiveExportScan archive_kind(ReadBytes metadata,u64 format) on cpu {
+ArchiveExportScan archive_kind(ReadBytes metadata,u64 format) on cpu {
     if(metadata.bytes==address()){return ArchiveExportScan(0,0,ArchiveExportState::MissingMetadata);}
     MetaCursor cursor=MetaCursor(metadata,0u64);
     MetaPrefix result=prefix(cursor,format,MetaNameSink(address(),c_function(discard_archive_names),0));
@@ -266,7 +266,7 @@ extern "C" ObjectScanStatus reuse_import_names(ReadBytes input, ReadSymbols tabl
     return ObjectScanStatus(0, 1);
 }
 
-extern "C" ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows,
+ObjectScanStatus object_symbols(ReadBytes input, ReadSymbols table, address rows,
     address definitions, u64 definition_count, address context,
     cfn<u32,address,ReadBytes,u64> consume) on cpu requires nonzero(consume) {
     u64 index = 0u64;
@@ -312,7 +312,7 @@ HostBuildSection host_build_error(HostBuildError error) on cpu {
     return HostBuildSection(0u64,0u64,0u64,0u64,0u64,0u64,error);
 }
 
-extern "C" HostBuildSection host_build_section(ReadBytes input,ReadBytes headers,u64 index,
+HostBuildSection host_build_section(ReadBytes input,ReadBytes headers,u64 index,
     read ObjectSection build,u64 symbols) on cpu {
     if(build.zero_fill>input.length){return host_build_error(HostBuildError::Truncated);}
     u64 start=address_bits(build.bytes.bytes)-address_bits(input.bytes);
@@ -351,11 +351,12 @@ void host_digest_field(inout DigestState digest,ReadBytes field) on cpu {
     digest_field(digest,DigestField(field.bytes,field.length));
 }
 
-void host_member_identity(ReadBytes input,ReadBytes headers,address build,address output) on cpu {
+struct HostBuildPlan {HostBuildSection section;bool present;};
+
+void host_member_identity(ReadBytes input,ReadBytes headers,HostBuildPlan build,address output) on cpu {
     DigestState digest=sha256_start();
-    bool remove=build!=address();
-    HostBuildSection trim=host_build_error(HostBuildError::None);
-    if(remove){trim=unsafe_position<HostBuildSection>(build);}
+    bool remove=build.present;
+    HostBuildSection trim=build.section;
     u64 data=20u64+headers.length;
     let short_name=".blbuild";
     u64 skipped=headers.length;
@@ -390,7 +391,11 @@ void host_member_identity(ReadBytes input,ReadBytes headers,address build,addres
     write_hexadecimal(scratch,32u64,output);
 }
 
-extern "C" HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu {
+enum HostArchiveMode:u32 {Borrow=0;Group=1;Materialize=2;};
+struct HostGroupCreate {address groups;u32 error;};
+struct HostPlainExports {address symbols;u32 error;};
+
+HostArchiveMode host_archive_mode(ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime) on cpu {
     u64 index=0u64;
     while(index<rows.count){
         ObjectSection row=row_at(rows,index);
@@ -569,7 +574,7 @@ void project_host_groups(HostGroupWork work) on cpu {
     }
 }
 
-extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions,bool needs_body) on cpu {
+HostGroupCreate host_group_create(ObjectRows rows,address definitions,bool needs_body) on cpu {
     u64 at=rows.count;
     u64 sections=0u64;
     while(at!=0u64&&sections==0u64){
@@ -612,7 +617,7 @@ extern "C" HostGroupCreate host_group_create(ObjectRows rows,address definitions
     return HostGroupCreate(storage,0);
 }
 
-extern "C" void host_group_destroy(address groups) on cpu {
+void host_group_destroy(address groups) on cpu {
     HostGroupWork work=unsafe_position<HostGroupWork>(groups);
     u64 section=0u64;
     while(section<work.sections){
@@ -649,7 +654,7 @@ bool reserve_host_record(inout HostBuffer span,u64 stride) on cpu requires nonze
     return true;
 }
 
-extern "C" void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu {
+void host_group_append(address groups,u64 section,u64 offset,u32 kind,ObjectTarget target) on cpu {
     HostGroupWork work=unsafe_position<HostGroupWork>(groups);
     if(work.allocation_failed){return;}
     address slot=host_relocation_span(work,section);
@@ -946,7 +951,7 @@ u32 host_archive_exports(ObjectRows rows,ObjectSymbols symbols,address positions
     return 0;
 }
 
-extern "C" HostPlainExports host_plain_exports(ObjectRows rows,ObjectSymbols symbols) on cpu {
+HostPlainExports host_plain_exports(ObjectRows rows,ObjectSymbols symbols) on cpu {
     address owner=address();
     u32 error=host_archive_exports(rows,symbols,address(),address(),owner);
     if(error!=0){host_release_symbols(owner);return HostPlainExports(address(),error);}
@@ -1014,7 +1019,7 @@ BindingBytes host_group_namespace(address text,u64 member,bool closed) on cpu {
     return BindingBytes(text,length+digits);
 }
 
-u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,address build,
+u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,HostBuildPlan build,
     u64 closed,address sections,address text,address context,cfn<bool,address,HostCoffMember> emit) on cpu
     requires nonzero(emit) {
     host_member_identity(input,headers,build,text);
@@ -1024,7 +1029,7 @@ u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSy
     error=host_archive_exports(work.source,symbols,work.positions,work.exports,plain);
     if(error!=0){return error;}
     u64 build_index=work.source.count;
-    if(build!=address()){build_index=unsafe_position<HostBuildSection>(build).index;}
+    if(build.present){build_index=build.section.index;}
     u64 member=0u64;
     u64 ordinal=1u64;
     while(member<work.groups){
@@ -1043,7 +1048,7 @@ u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSy
     return 0;
 }
 
-extern "C" u32 host_group_emit(address groups,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,address build,
+u32 host_group_emit(address groups,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,HostBuildPlan build,
     BindingBytes runtime,address context,cfn<bool,address,HostCoffMember> emit) on cpu requires nonzero(emit) {
     HostGroupJoin joined=host_group_join(groups,runtime);
     if(joined.error!=0){return joined.error;}
@@ -1111,11 +1116,18 @@ ObjectTarget relocation_target(ObjectRows rows, ObjectSymbols symbols, u64 index
     return ObjectTarget(2u64,0u64,0u64,empty_bytes(),symbol.name,0);
 }
 
+struct ObjectRelocationStatus {u32 format;u32 object;};
+struct ObjectRelocationSink {
+    address context;
+    cfn<void,address,u64,u64,u32,ObjectTarget> consume;
+    cfn<u32,address,ReadBytes,u32> binding;
+    u32 native;
+    address groups;
+    cfn<void,address,BindingKey> emit_import;
+};
 ObjectRelocationStatus read_object_relocations(
-    ReadBytes input, ObjectRows rows, ObjectSymbols symbols, read ObjectSection row,
-    address context, cfn<void,address,u64,u64,u32,ObjectTarget> consume,
-    cfn<u32,address,ReadBytes,u32> binding, u32 native
-) on cpu requires nonzero(consume) {
+    ReadBytes input, ObjectRows rows, ObjectSymbols symbols, read ObjectSection row, ObjectRelocationSink sink
+) on cpu {
     ReadRelocations table = relocations(input, row.relocations, row.relocation_count, row.flags);
     if (table.error != 0) { return ObjectRelocationStatus(table.error, 0); }
 
@@ -1132,21 +1144,23 @@ ObjectRelocationStatus read_object_relocations(
 
         ObjectTarget target = relocation_target(rows, symbols, record.symbol);
         if (target.error != 0) { return ObjectRelocationStatus(0, target.error); }
-        if (target.kind == 2u64 && binding != cfn<u32,address,ReadBytes,u32>()) {
-            if (binding(context, target.name, native) == 0) { return ObjectRelocationStatus(0, 21); }
+        if(target.kind==2u64&&sink.binding!=cfn<u32,address,ReadBytes,u32>()){
+            if(sink.binding(sink.context,target.name,sink.native)==0){return ObjectRelocationStatus(0,21);}
         }
-        consume(context, row.mapped - 1u64, record.offset, kind, target);
+        if(sink.consume!=cfn<void,address,u64,u64,u32,ObjectTarget>()){
+            sink.consume(sink.context,row.mapped-1u64,record.offset,kind,target);
+        }
+        if(target.kind==1u64&&sink.emit_import!=cfn<void,address,BindingKey>()){
+            BindingKey key=BindingKey(BindingBytes(target.dll.bytes,target.dll.length),
+                BindingBytes(target.name.bytes,target.name.length));
+            sink.emit_import(sink.context,key);
+        }
+        if(sink.groups!=address()){
+            host_group_append(sink.groups,row.mapped-1u64,record.offset,kind,target);
+        }
         index += 1u64;
     }
     return ObjectRelocationStatus(0, 0);
-}
-
-extern "C" ObjectRelocationStatus object_relocations(
-    ReadBytes input, ObjectRows rows, ObjectSymbols symbols, read ObjectSection row,
-    address context, cfn<void,address,u64,u64,u32,ObjectTarget> consume
-) on cpu requires nonzero(consume) {
-    return read_object_relocations(input, rows, symbols, row, context, consume,
-        cfn<u32,address,ReadBytes,u32>(), 0);
 }
 
 address stack_frame_address(address frames,u64 index) on cpu {
@@ -1354,8 +1368,9 @@ RestoreObjectStatus restore_rows(RestoreSource source, RestoreObjectSink sink,
         let slot = row_address(rows, index);
         ObjectSection row = unsafe_position<ObjectSection>(slot);
         if (row.mapped != 0u64) {
-            let status = read_object_relocations(source.input, rows, symbols, row, sink.context,
-                sink.relocation, sink.bind_import, native ? 1 : 0);
+            ObjectRelocationSink relocation=ObjectRelocationSink(sink.context,sink.relocation,sink.bind_import,
+                native ? 1 : 0,address(),cfn<void,address,BindingKey>());
+            let status=read_object_relocations(source.input,rows,symbols,row,relocation);
             if (status.format != 0 || status.object != 0) {
                 return RestoreObjectStatus(status.format, status.object, 0);
             }
@@ -1369,6 +1384,15 @@ RestoreObjectStatus restore_rows(RestoreSource source, RestoreObjectSink sink,
     error = emit_definitions(rows, symbols, native, sink);
     if (error != 0) { return RestoreObjectStatus(0, error, 0); }
     return RestoreObjectStatus(0, emit_stack(rows, source, sink, stack), 0);
+}
+
+void clear_section_definitions(address definitions,u64 section_count) on cpu {
+    u64 index=0u64;
+    while(index<section_count){
+        address slot=unsafe_address(address_bits(definitions)+index*size_of<SectionDefinition>());
+        unsafe_position<SectionDefinition>(slot)=SectionDefinition(u16(0),u8(0),u8(0));
+        index+=1u64;
+    }
 }
 
 extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjectSink sink,
@@ -1388,12 +1412,7 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
     if(memory==address()){return RestoreObjectStatus(0,24,0);}
     address sections=unsafe_address(address_bits(memory)+symbol_bytes);
     address definitions=unsafe_address(address_bits(sections)+section_bytes);
-    u64 index=0u64;
-    while(index<section_count){
-        address slot=unsafe_address(address_bits(definitions)+index*size_of<SectionDefinition>());
-        unsafe_position<SectionDefinition>(slot)=SectionDefinition(u16(0),u8(0),u8(0));
-        index+=1u64;
-    }
+    clear_section_definitions(definitions,section_count);
     MetaRows empty=MetaRows(address(),0u64,0u64);
     MetaStack stack=MetaStack(empty,empty);
     RestoreObjectStatus status=restore_rows(source,sink,names,metadata,ObjectRows(sections,section_count),
@@ -1402,4 +1421,107 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
     free(stack.frames.values);
     free(memory);
     return status;
+}
+
+HostArchiveStatus host_status(ArchiveExportScan scan,u32 error) on cpu {
+    return HostArchiveStatus(scan,error,HostBuildError::None);
+}
+HostArchiveStatus host_input_error(u32 format,u32 error) on cpu {
+    return host_status(ArchiveExportScan(format,0,ArchiveExportState::Other),error);
+}
+HostArchiveStatus host_module_error(u32 format,u32 error) on cpu {
+    return host_status(ArchiveExportScan(format,0,ArchiveExportState::Module),error);
+}
+HostArchiveStatus emit_host_reader(ReadBytes input,ReadBytes headers,ObjectParts parts,ReadSymbols table,
+    ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime,HostArchiveSink sink,address groups,
+    inout address exports) on cpu
+    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group) {
+    ObjectRelocationSink output=ObjectRelocationSink(sink.import_context,cfn<void,address,u64,u64,u32,ObjectTarget>(),
+        cfn<u32,address,ReadBytes,u32>(),0,groups,sink.emit_import);
+    u64 index=0u64;
+    while(index<rows.count){
+        ObjectSection row=row_at(rows,index);
+        if(row.mapped!=0u64){
+            ObjectRelocationStatus status=read_object_relocations(input,rows,symbols,row,output);
+            if(status.format!=0||status.object!=0){return host_module_error(status.format,status.object);}
+        }
+        index+=1u64;
+    }
+
+    HostBuildPlan build=HostBuildPlan(host_build_error(HostBuildError::None),parts.build_section!=0u64);
+    if(build.present){
+        u64 build_index=parts.build_section-1u64;
+        build.section=host_build_section(input,headers,build_index,
+            unsafe_position<ObjectSection>(row_address(rows,build_index)),table.offset);
+        if(build.section.error!=HostBuildError::None){
+            return HostArchiveStatus(ArchiveExportScan(0,0,ArchiveExportState::Module),0,build.section.error);
+        }
+    }
+    if(groups!=address()){
+        return host_module_error(0,host_group_emit(groups,input,headers,symbols,build,runtime,sink.context,sink.group));
+    }
+    sink.whole(sink.context,exports,build.section,build.present);
+    exports=address();
+    return host_module_error(0,0);
+}
+
+HostArchiveStatus read_host_symbols(ReadBytes input,ReadBytes headers,ObjectParts parts,ReadSymbols table,
+    ObjectRows rows,ObjectSymbols symbols,address definitions,BindingBytes runtime,HostArchiveSink sink) on cpu
+    requires nonzero(sink.symbol_name) requires nonzero(sink.emit_import)
+    requires nonzero(sink.whole) requires nonzero(sink.group) {
+    ObjectScanStatus scan=object_symbols(input,table,symbols.values,definitions,rows.count,sink.names,sink.symbol_name);
+    if(scan.complete==0){return host_module_error(scan.error,0);}
+    HostArchiveMode mode=host_archive_mode(rows,symbols,runtime);
+    address groups=address();
+    if(mode!=HostArchiveMode::Borrow){
+        HostGroupCreate plan=host_group_create(rows,definitions,mode==HostArchiveMode::Materialize);
+        if(plan.error!=0){return host_module_error(0,plan.error);}
+        groups=plan.groups;
+    }
+    address exports=address();
+    if(groups==address()){
+        HostPlainExports plain=host_plain_exports(rows,symbols);
+        if(plain.error!=0){return host_module_error(0,plain.error);}
+        exports=plain.symbols;
+    }
+
+    HostArchiveStatus result=emit_host_reader(input,headers,parts,table,rows,symbols,runtime,sink,groups,exports);
+    if(groups!=address()){host_group_destroy(groups);}
+    host_release_symbols(exports);
+    return result;
+}
+
+HostArchiveStatus read_host_rows(ReadBytes input,ReadBytes headers,u64 format,BindingBytes runtime,
+    HostArchiveSink sink,ObjectRows rows) on cpu
+    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
+    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group) {
+    ObjectParts parts=ObjectParts(empty_bytes(),empty_bytes(),0u64);
+    ReadSymbols table=ReadSymbols(empty_bytes(),0u64,0u64,0);
+    ObjectScanStatus scan=object_sections(input,headers,rows.values,parts,table,sink.names,sink.section_name);
+    if(scan.complete==0){return host_input_error(scan.error,0);}
+    ArchiveExportScan archive=archive_kind(parts.metadata,format);
+    if(archive.metadata_error!=0||archive.state!=ArchiveExportState::Module){return host_status(archive,0);}
+    if(table.strings.bytes==address()){table=symbols(input);}
+    if(table.error!=0){return host_module_error(table.error,0);}
+    u64 symbol_bytes=table.count*size_of<ObjectSymbol>();
+    address memory=malloc(symbol_bytes+rows.count*size_of<SectionDefinition>());
+    if(memory==address()){return host_module_error(0,24);}
+    address definitions=unsafe_address(address_bits(memory)+symbol_bytes);
+    clear_section_definitions(definitions,rows.count);
+    HostArchiveStatus result=read_host_symbols(input,headers,parts,table,rows,ObjectSymbols(memory,table.count),
+        definitions,runtime,sink);
+    free(memory);
+    return result;
+}
+
+extern "C" HostArchiveStatus read_host_archive(ReadBytes input,ReadBytes headers,u64 format,
+    BindingBytes runtime,HostArchiveSink sink) on cpu
+    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
+    requires nonzero(sink.emit_import) requires nonzero(sink.whole) requires nonzero(sink.group) {
+    u64 count=headers.length/40u64;
+    address sections=malloc(count*size_of<ObjectSection>());
+    if(sections==address()){return host_input_error(0,24);}
+    HostArchiveStatus result=read_host_rows(input,headers,format,runtime,sink,ObjectRows(sections,count));
+    free(sections);
+    return result;
 }

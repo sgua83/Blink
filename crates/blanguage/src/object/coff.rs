@@ -209,25 +209,12 @@ unsafe extern "C" {
     #[link_name = "blink.windows.coff::relocation"]
     fn read_relocation(input: ReadBytes, offset: usize, index: usize) -> ReadRelocation;
 }
-// B owns logical section identity and COFF target interpretation; rows borrow the original input.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ObjectSection {
-    name: ReadBytes, bytes: ReadBytes, flags: u64, relocations: usize, relocation_count: usize, mapped: usize, zero_fill: usize,
-    decoded_relocations: *const u8, decoded_count: usize,
-}
 #[repr(C)]
 #[derive(Default)]
 struct ObjectParts {
     metadata: ReadBytes,
     runtime: ReadBytes,
     build_section: usize,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ObjectRows { values: *const ObjectSection, count: usize }
-impl ObjectRows {
-    fn new(rows: &[ObjectSection]) -> Self { Self { values: rows.as_ptr(), count: rows.len() } }
 }
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
@@ -296,23 +283,6 @@ impl<'a> ObjectSymbol<'a> {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ObjectSymbols<'a> { values: *const ObjectSymbol<'a>, count: usize }
-
-#[repr(u32)]
-#[allow(dead_code)]
-enum HostArchiveMode { Borrow = 0, Group = 1, Materialize = 2 }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::host_archive_mode"]
-    fn host_archive_mode(rows: ObjectRows, symbols: ObjectSymbols<'_>, runtime: BindingBytes) -> HostArchiveMode;
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct SectionDefinition { owner: u16, selection: u8, present: u8 }
-
 #[repr(u64)]
 enum ObjectTargetKind { Section, Import, Symbol }
 #[repr(C)]
@@ -333,16 +303,11 @@ impl<'a> ObjectTarget<'a> {
     }
 }
 #[repr(C)]
-struct ObjectRelocationStatus { format: ReadError, object: ObjectReadError }
-#[repr(C)]
 struct ObjectScanStatus { error: ReadError, complete: u32 }
 #[repr(C)]
 struct ReuseName { name: ReadBytes, defined: u64 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::object_sections"]
-    fn object_sections(input: ReadBytes, headers: ReadBytes, rows: *mut ObjectSection,
-        parts: &mut ObjectParts, table: &mut ReadSymbols, context: *mut c_void, validate: ValidateObjectName) -> ObjectScanStatus;
     #[link_name = "bootstrap.object_read::object_metadata_sections"]
     fn object_metadata_sections(input: ReadBytes, headers: ReadBytes, include_runtime: u32,
         parts: &mut ObjectParts, table: &mut ReadSymbols, context: *mut c_void, validate: ValidateObjectName) -> ObjectScanStatus;
@@ -352,24 +317,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.object_read::reuse_import_names"]
     fn reuse_import_names(input: ReadBytes, table: ReadSymbols, rows: *mut ReuseName, count: &mut usize,
         context: *mut c_void, validate: ValidateObjectName) -> ObjectScanStatus;
-    #[link_name = "bootstrap.object_read::object_symbols"]
-    fn object_symbols<'a>(input: ReadBytes, table: ReadSymbols, rows: *mut ObjectSymbol<'a>,
-        definitions: *mut SectionDefinition, definition_count: usize, context: *mut c_void,
-        consume: ValidateSymbolName) -> ObjectScanStatus;
-    #[link_name = "bootstrap.object_read::object_relocations"]
-    fn object_relocations<'a>(input: ReadBytes, rows: ObjectRows, symbols: ObjectSymbols<'a>,
-        section: &ObjectSection, context: *mut c_void,
-        consume: unsafe extern "C" fn(*mut c_void, usize, usize, u32, ObjectTarget<'a>),
-    ) -> ObjectRelocationStatus;
-}
-unsafe extern "C" fn consume_relocation<'a, F>(
-    context: *mut c_void, section: usize, offset: usize, kind: u32, target: ObjectTarget<'a>,
-)
-where
-    F: FnMut(usize, usize, u16, ObjectTarget<'a>),
-{
-    let consume = unsafe { &mut *context.cast::<F>() };
-    consume(section, offset, kind as u16, target);
 }
 
 type ValidateObjectName = unsafe extern "C" fn(*mut c_void, ReadBytes) -> u32;
@@ -421,8 +368,6 @@ struct ArchiveExportSink {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::archive_kind"]
-    fn archive_kind(metadata: ReadBytes, format: u64) -> ArchiveExportScan;
     #[link_name = "bootstrap.object_read::archive_exports"]
     fn archive_exports(input: ReadBytes, headers: ReadBytes, format: u64, sink: ArchiveExportSink) -> ArchiveExportScan;
 }
@@ -1074,10 +1019,6 @@ pub(super) struct HostBuildSection {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::host_build_section"]
-    fn host_build_section(
-        input: ReadBytes, headers: ReadBytes, index: usize, build: &ObjectSection, symbols: usize,
-    ) -> HostBuildSection;
     #[link_name = "bootstrap.object_read::write_host_member"]
     fn write_host_member(input: ReadBytes, build: &HostBuildSection, output: *mut u8);
 }
@@ -1104,34 +1045,6 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         input.error.check()?;
         Ok(if input.present == 0 { None } else { Some(unsafe { input.bytes.borrowed() }) })
     }
-    fn host_build_section(
-        &self, index: usize, build: &ObjectSection, symbols: usize,
-    ) -> Result<HostBuildSection> {
-        let plan = unsafe {
-            host_build_section(ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), index, build, symbols)
-        };
-        match plan.error {
-            HostBuildError::None => Ok(plan),
-            HostBuildError::Truncated => ReadError::Truncated.check().map(|()| plan),
-            HostBuildError::Placement => Err("宿主模块的构建记录不在原COFF元数据区".into()),
-        }
-    }
-
-    fn sections(&self) -> Result<(ObjectParts, Vec<ObjectSection>, ReadSymbols)> {
-        let count = self.headers.len() / 40;
-        let mut rows = Vec::with_capacity(count);
-        let mut parts = ObjectParts::default();
-        let mut table = ReadSymbols::default();
-        read_object_names(|context| unsafe {
-            object_sections(
-                ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers), rows.as_mut_ptr(),
-                &mut parts, &mut table, context, validate_object_name,
-            )
-        })?;
-        unsafe { rows.set_len(count) };
-        Ok((parts, rows, table))
-    }
-
     fn metadata_sections(&self, include_runtime: bool) -> Result<(ObjectParts, ReadSymbols)> {
         let mut parts = ObjectParts::default();
         let mut table = ReadSymbols::default();
@@ -1157,35 +1070,6 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         table.error.check()?;
         Ok(table)
     }
-    fn symbol_rows(&self, definitions: &mut [SectionDefinition], table: ReadSymbols) -> Result<(Vec<ObjectSymbol<'a>>, usize)> {
-        let input = ReadBytes::new(self.bytes.as_ref());
-        let table = self.symbol_table(table)?;
-        let mut symbols = Vec::with_capacity(table.count);
-        read_object_names(|context| unsafe {
-            object_symbols(
-                input, table, symbols.as_mut_ptr(), definitions.as_mut_ptr(), definitions.len(),
-                context, validate_symbol_name,
-            )
-        })?;
-        unsafe { symbols.set_len(table.count) };
-        Ok((symbols, table.offset))
-    }
-    fn relocations<F>(&self, raw: &[ObjectSection], symbols: &[ObjectSymbol<'a>],
-        row: &ObjectSection, mut consume: F,
-    ) -> Result<()>
-    where
-        F: FnMut(usize, usize, u16, ObjectTarget<'a>),
-    {
-        let input = ReadBytes::new(self.bytes.as_ref());
-        let rows = ObjectRows::new(raw);
-        let symbols = ObjectSymbols { values: symbols.as_ptr(), count: symbols.len() };
-        let status = unsafe {
-            object_relocations(input, rows, symbols, row,
-                std::ptr::from_mut(&mut consume).cast(), consume_relocation::<F>)
-        };
-        status.format.check()?;
-        status.object.check()
-    }
     /// The native scanner passes names that belong to loadable sections.
     pub(crate) fn archive_symbols<F: FnMut(&'a str)>(&self, mut emit: F) -> Result<bool> {
         let mut invalid = None::<std::str::Utf8Error>;
@@ -1208,42 +1092,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
     pub(super) fn append_host_members(
         &self, name: &'a str, imports: &mut Vec<ImportKey<'a>>, members: &mut Vec<HostMember<'a>>,
     ) -> Result<bool> {
-        let (parts, raw, table) = self.sections()?;
-        if !unsafe { archive_kind(parts.metadata, u64::from(FORMAT)) }.module()? { return Ok(false); }
-        let mut definitions = vec![SectionDefinition::default(); self.headers.len() / 40];
-        let (symbols, offset) = self.symbol_rows(&mut definitions, table)?;
-        let mode = unsafe {
-            host_archive_mode(ObjectRows::new(&raw), ObjectSymbols { values: symbols.as_ptr(), count: symbols.len() },
-                BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()))
-        };
-        let mut groups = match mode {
-            HostArchiveMode::Borrow => None,
-            HostArchiveMode::Group | HostArchiveMode::Materialize =>
-                host::Groups::new(&raw, &definitions, matches!(mode, HostArchiveMode::Materialize))?,
-        };
-        let exports = if groups.is_none() { HostSymbols::read(&raw, &symbols)? } else { None };
-        for row in raw.iter().filter(|row| row.mapped != 0) {
-            self.relocations(&raw, &symbols, row, |section, offset, kind, target| {
-                if matches!(target.kind, ObjectTargetKind::Import) {
-                    imports.push(unsafe { target.import_key() });
-                }
-                if let Some(groups) = &mut groups {
-                    groups.relocation(section, offset, kind, target);
-                }
-            })?;
-        }
-        let build = parts.build_section.checked_sub(1)
-            .map(|index| self.host_build_section(index, &raw[index], offset)).transpose()?;
-        match groups {
-            Some(groups) => groups.encode_into(self.bytes.as_ref(), self.headers, &symbols, build.as_ref(), name, members)?,
-            None => members.push(HostMember {
-                name: Cow::Borrowed(name),
-                bytes: Cow::Borrowed(self.bytes.as_ref()),
-                build,
-                symbols: exports,
-            }),
-        }
-        Ok(true)
+        host::append(self.bytes.as_ref(), self.headers, name, imports, members)
     }
 
     /// 从库成员借用公开接口与合同。完整对象负责代码、重定位和诊断材料。

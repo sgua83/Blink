@@ -24,12 +24,6 @@ impl HostSymbolView {
 }
 
 #[repr(C)]
-struct HostPlainExports { symbols: *mut c_void, error: ObjectReadError }
-
-#[repr(C)]
-struct HostGroupCreate { groups: *mut c_void, error: ObjectReadError }
-
-#[repr(C)]
 struct HostCoffMember {
     sections: *mut CoffSectionView,
     section_count: usize,
@@ -42,16 +36,6 @@ struct HostCoffMember {
 pub(in crate::object) struct HostSymbols<'a>(NonNull<c_void>, PhantomData<&'a [u8]>);
 
 impl<'a> HostSymbols<'a> {
-    pub(super) fn read(rows: &[ObjectSection], symbols: &[ObjectSymbol<'a>]) -> Result<Option<Self>> {
-        let exports = unsafe {
-            host_plain_exports(
-                ObjectRows::new(rows), ObjectSymbols { values: symbols.as_ptr(), count: symbols.len() },
-            )
-        };
-        exports.error.check()?;
-        Ok(unsafe { Self::from_native(exports.symbols) })
-    }
-
     /// The owner is transferred from B and its external names borrow the input for 'a.
     unsafe fn from_native(symbols: *mut c_void) -> Option<Self> {
         NonNull::new(symbols).map(|owner| Self(owner, PhantomData))
@@ -72,30 +56,47 @@ impl Drop for HostSymbols<'_> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::host_plain_exports"]
-    fn host_plain_exports(rows: ObjectRows, symbols: ObjectSymbols<'_>) -> HostPlainExports;
     #[link_name = "bootstrap.object_read::host_symbol_view"]
     fn host_symbol_view(symbols: *const c_void) -> HostSymbolView;
     #[link_name = "bootstrap.object_read::host_release_symbols"]
     fn host_release_symbols(symbols: *mut c_void);
-    #[link_name = "bootstrap.object_read::host_group_create"]
-    fn host_group_create(rows: ObjectRows, definitions: *const SectionDefinition, needs_body: bool) -> HostGroupCreate;
-    #[link_name = "bootstrap.object_read::host_group_destroy"]
-    fn host_group_destroy(groups: *mut c_void);
-    #[link_name = "bootstrap.object_read::host_group_append"]
-    fn host_group_append(groups: *mut c_void, section: usize, offset: usize, kind: u32, target: ObjectTarget<'_>);
-    #[link_name = "bootstrap.object_read::host_group_emit"]
-    fn host_group_emit(
-        groups: *mut c_void, input: ReadBytes, headers: ReadBytes, symbols: ObjectSymbols<'_>,
-        build: *const HostBuildSection, runtime: BindingBytes, context: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, HostCoffMember) -> bool,
-    ) -> ObjectReadError;
+    #[link_name = "bootstrap.object_read::read_host_archive"]
+    fn read_host_archive(input: ReadBytes, headers: ReadBytes, format: u64, runtime: BindingBytes,
+        sink: HostArchiveSink<'_>) -> HostArchiveStatus;
 }
 
+#[repr(C)]
+struct HostArchiveSink<'a> {
+    names: *mut c_void,
+    section_name: ValidateObjectName,
+    symbol_name: ValidateSymbolName,
+    context: *mut c_void,
+    import_context: *mut c_void,
+    emit_import: EmitImport<'a>,
+    whole: unsafe extern "C" fn(*mut c_void, *mut c_void, HostBuildSection, bool),
+    group: unsafe extern "C" fn(*mut c_void, HostCoffMember) -> bool,
+}
+
+#[repr(C)]
+struct HostArchiveStatus { scan: ArchiveExportScan, object: ObjectReadError, build: HostBuildError }
+
 struct HostMemberSink<'a, 'output> {
-    name: &'output str,
+    input: &'a [u8],
+    name: &'a str,
     output: &'output mut Vec<HostMember<'a>>,
     error: Result<()>,
+}
+
+unsafe extern "C" fn emit_whole(
+    context: *mut c_void, symbols: *mut c_void, build: HostBuildSection, has_build: bool,
+) {
+    let sink = unsafe { &mut *context.cast::<HostMemberSink<'_, '_>>() };
+    sink.output.push(HostMember {
+        name: Cow::Borrowed(sink.name),
+        bytes: Cow::Borrowed(sink.input),
+        build: has_build.then_some(build),
+        symbols: unsafe { HostSymbols::from_native(symbols) },
+    });
 }
 
 unsafe extern "C" fn emit_member(context: *mut c_void, member: HostCoffMember) -> bool {
@@ -123,44 +124,34 @@ unsafe extern "C" fn emit_member(context: *mut c_void, member: HostCoffMember) -
     }
 }
 
-pub(super) struct Groups<'rows> {
-    storage: NonNull<c_void>,
-    _raw: &'rows [ObjectSection],
-}
-
-impl Drop for Groups<'_> {
-    fn drop(&mut self) {
-        unsafe { host_group_destroy(self.storage.as_ptr()); }
+pub(super) fn append<'a>(
+    bytes: &'a [u8], headers: &[u8], name: &'a str,
+    imports: &mut Vec<ImportKey<'a>>, members: &mut Vec<HostMember<'a>>,
+) -> Result<bool> {
+    let mut invalid = None::<std::str::Utf8Error>;
+    let mut sink = HostMemberSink { input: bytes, name, output: members, error: Ok(()) };
+    let status = unsafe {
+        read_host_archive(
+            ReadBytes::new(bytes), ReadBytes::new(headers), u64::from(FORMAT),
+            BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()),
+            HostArchiveSink {
+                names: std::ptr::from_mut(&mut invalid).cast(),
+                section_name: validate_object_name, symbol_name: validate_symbol_name,
+                context: std::ptr::from_mut(&mut sink).cast(),
+                import_context: std::ptr::from_mut(imports).cast(), emit_import: collect_import,
+                whole: emit_whole, group: emit_member,
+            },
+        )
+    };
+    status.scan.format_error.check()?;
+    if let Some(error) = invalid { return Err(error.into()); }
+    status.object.check()?;
+    let module = status.scan.module()?;
+    match status.build {
+        HostBuildError::None => (),
+        HostBuildError::Truncated => ReadError::Truncated.check()?,
+        HostBuildError::Placement => return Err("宿主模块的构建记录不在原COFF元数据区".into()),
     }
-}
-
-impl<'rows> Groups<'rows> {
-    pub(super) fn new(
-        raw: &'rows [ObjectSection], definitions: &[SectionDefinition], needs_body: bool,
-    ) -> Result<Option<Self>> {
-        let plan = unsafe { host_group_create(ObjectRows::new(raw), definitions.as_ptr(), needs_body) };
-        plan.error.check()?;
-        Ok(NonNull::new(plan.groups).map(|storage| Self { storage, _raw: raw }))
-    }
-
-    pub(super) fn relocation(&mut self, section: usize, offset: usize, kind: u16, target: ObjectTarget<'_>) {
-        unsafe { host_group_append(self.storage.as_ptr(), section, offset, u32::from(kind), target); }
-    }
-
-    pub(super) fn encode_into<'a>(
-        self, bytes: &[u8], headers: &[u8], symbols: &[ObjectSymbol<'a>],
-        build: Option<&HostBuildSection>, name: &str, output: &mut Vec<HostMember<'a>>,
-    ) -> Result<()> {
-        let mut sink = HostMemberSink { name, output, error: Ok(()) };
-        unsafe {
-            host_group_emit(
-                self.storage.as_ptr(), ReadBytes::new(bytes), ReadBytes::new(headers),
-                ObjectSymbols { values: symbols.as_ptr(), count: symbols.len() },
-                build.map_or(std::ptr::null(), std::ptr::from_ref),
-                BindingBytes::new(crate::resource::RUNTIME_LIBRARY.as_bytes()),
-                std::ptr::from_mut(&mut sink).cast(), emit_member,
-            )
-        }.check()?;
-        sink.error
-    }
+    sink.error?;
+    Ok(module)
 }
