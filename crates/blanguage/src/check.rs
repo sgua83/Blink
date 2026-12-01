@@ -41,6 +41,7 @@ mod dataset_drop;
 mod ownership;
 pub(crate) mod outputs;
 mod prefix;
+pub(crate) use prefix::ElementProofs;
 mod records;
 mod results;
 mod returns;
@@ -390,7 +391,7 @@ struct ExpandedDomain {
     scopes: BTreeMap<usize, RangeContext>,
     calls: Vec<DomainCall>,
     outputs: Vec<crate::module::domain::Output>,
-    elements: BTreeMap<usize, bounds::Proof>,
+    elements: prefix::ElementProofs,
 }
 pub(crate) async fn compile_program(
     world: &World,
@@ -1151,7 +1152,7 @@ fn initialize_parallel(b:&mut Builder<'_>,name:&str,domain:usize,access:Access,i
 async fn parallel_environment<'a>(
     world:&'a World,input:DomainInput<'_>,statement:&Stmt,name:&str,syntax:&ParallelDomain,
     env:&BTreeMap<String,Root>,program:&'a Program,facts:&prefix::Facts,
-    elements:&'a BTreeMap<usize,bounds::Proof>,scoped:&'a prefix::Scopes,path:&Arc<[DomainSite]>,functions:&mut native_function::Module,
+    elements:&'a prefix::ElementProofs,scoped:&'a prefix::Scopes,path:&Arc<[DomainSite]>,functions:&mut native_function::Module,
 )->Result<(Builder<'a>,usize,Option<PrefixCount>,Option<Selection>,Option<Arc<SourceSite>>,Reg)> {
     let d=&input.owner().definition;let source=syntax.source_view();let mut cursor=SourceValueCursor{phase:0};
     let mut control=ParallelPrepareFacts{present:0,access:0,initialized:0,cpu:u32::from(program.target==Target::Cpu),known_domain:0,domain_count:0,known_selection:0,selection_count:0};
@@ -1735,7 +1736,7 @@ struct Builder<'a> {
     world: &'a World,
     scope: LexicalScope,
     program: &'a Program,
-    element_facts: Option<&'a BTreeMap<usize, bounds::Proof>>,
+    element_facts: Option<&'a ElementProofs>,
     prefix_facts: Option<&'a prefix::Scopes>,
     domain: usize,
     element_domains: BTreeSet<usize>,

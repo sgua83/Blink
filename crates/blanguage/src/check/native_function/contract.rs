@@ -396,7 +396,9 @@ pub(super) fn encode(original:&Contract,writer:&mut crate::module::codec::Writer
             )
         };
     }
-    if let Some(domain)=&mut domain{for proof in domain.elements.values_mut(){normal.proof(proof);}}
+    if let Some(domain) = &mut domain {
+        domain.elements.for_each_mut(|proof| normal.proof(proof));
+    }
     drop(normal);
     unsafe{Contract::write_public(writer,&original.parameters,&original.result,&original.inputs,&original.element_inputs,&returned,&written,&original.requires,&original.target,&original.frame,&original.fallible,&domain,&residency,view_access.as_ref().unwrap(),initialized.as_ref().unwrap());}
 }

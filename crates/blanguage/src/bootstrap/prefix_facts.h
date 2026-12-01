@@ -218,3 +218,17 @@ struct ElementOrderHost {
 
 extern "C" u64 order_element_requirements(address facts,u64 count,ElementOrderHost host) on cpu
     requires nonzero(host.before) requires nonzero(host.swap);
+
+extern "C" PrefixFieldSpot element_proof_slot(PrefixFieldTree tree,u64 binding,u32 create) on cpu requires nonzero(tree.stride);
+extern "C" void drop_element_proofs(PrefixFieldTree fields,cfn<void,address> drop) on cpu requires nonzero(drop);
+extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<void,address,u64,address> visit) on cpu
+    requires nonzero(visit);
+
+struct ElementComponentSpan { u32 word; u32 bytes; };
+struct ElementWriteSpan { u32 first; u32 last; };
+extern "C" void select_element_write(ElementWriteSpan write,usize width,address layout,address output,
+    cfn<ElementComponentSpan,address,usize> component,cfn<void,address,usize> emit) on cpu
+    requires nonzero(component) requires nonzero(emit);
+
+extern "C" u32 element_has_write(ElementComponentSpan field,address writes,
+    cfn<PrefixWrite,address> next) on cpu requires nonzero(next);

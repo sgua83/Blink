@@ -19,7 +19,7 @@ pub(crate) struct Interface {
     pub element_requirements: Vec<ElementFact>,
     pub prefix_guarantees: Vec<PrefixRelation>,
     pub outputs: Vec<Output>,
-    pub elements: std::collections::BTreeMap<usize, crate::check::Proof>,
+    pub elements: crate::check::ElementProofs,
 }
 pub(crate) fn symbol(name: &str, target: Target) -> String {
     format!(
@@ -182,8 +182,7 @@ const _: () = {
                 element_requirements: <Vec<ElementFact> as Native>::empty(),
                 prefix_guarantees: <Vec<PrefixRelation> as Native>::empty(),
                 outputs: <Vec<Output> as Native>::empty(),
-                elements: <std::collections::BTreeMap<usize, crate::check::Proof> as Native>::empty(
-                ),
+                elements: <crate::check::ElementProofs as Native>::empty(),
             }
         }
         unsafe fn write(&self, output: Slot) {
@@ -221,9 +220,7 @@ const _: () = {
                         element_requirements: contracts::write_value::<Vec<ElementFact>>,
                         prefix_guarantees: contracts::write_value::<Vec<PrefixRelation>>,
                         outputs: contracts::write_value::<Vec<Output>>,
-                        elements: contracts::write_value::<
-                            std::collections::BTreeMap<usize, crate::check::Proof>,
-                        >,
+                        elements: contracts::write_value::<crate::check::ElementProofs>,
                     },
                 )
             }
@@ -261,9 +258,7 @@ const _: () = {
                         element_requirements: contracts::read_value::<Vec<ElementFact>>,
                         prefix_guarantees: contracts::read_value::<Vec<PrefixRelation>>,
                         outputs: contracts::read_value::<Vec<Output>>,
-                        elements: contracts::read_value::<
-                            std::collections::BTreeMap<usize, crate::check::Proof>,
-                        >,
+                        elements: contracts::read_value::<crate::check::ElementProofs>,
                     },
                 )
             };

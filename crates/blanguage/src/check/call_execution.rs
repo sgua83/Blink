@@ -448,7 +448,7 @@ unsafe extern "C"{
  #[link_name="bootstrap.call_execution::domain_write_step"]fn domain_write_step(state:DomainExecutionCursor,facts:DomainWriteFacts)->DomainWriteStep;
 }
 fn domain_write(
- program:&Program,facts:&mut prefix::Facts,bindings:&[usize],elements:&BTreeMap<usize,bounds::Proof>,logical:usize,written:&BTreeSet<(u32,u32)>,
+ program:&Program,facts:&mut prefix::Facts,bindings:&[usize],elements:&prefix::ElementProofs,logical:usize,written:&BTreeSet<(u32,u32)>,
 )->usize{
  let binding=bindings[logical];let proof=elements.get(&logical);let mut output=None;let mut regions=written.iter();
  let mut cursor=DomainExecutionCursor{index:0,phase:0};let control=DomainWriteFacts{regions:written.len()as u64,output:u32::from(proof.is_some())};

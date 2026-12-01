@@ -88,10 +88,181 @@ impl Drop for Scopes {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ElementProofs {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+// B owns the ordered slots. Each payload is a unique Proof and follows the
+// same borrow duration as the original element map.
+unsafe impl Send for ElementProofs where bounds::Proof: Send {}
+unsafe impl Sync for ElementProofs where bounds::Proof: Sync {}
+
+#[repr(C)]
+struct ElementProofTree { owner: *const c_void, stride: usize, value: usize }
+
+impl ElementProofTree {
+    fn new(owner: *const ElementProofs) -> Self {
+        Self { owner: owner.cast(), stride: std::mem::size_of::<ElementProofCell>(),
+            value: std::mem::offset_of!(ElementProofRow, proof) }
+    }
+}
+
+#[repr(C)]
+struct ElementProofRow { binding: u64, proof: bounds::Proof }
+
+#[repr(C)]
+struct ElementProofCell { links: [u64; 4], row: ElementProofRow }
+
+#[repr(C)]
+struct ElementProofSlot { row: *mut ElementProofRow, created: u32 }
+
+#[repr(C)]
+struct ElementComponentSpan { word: u32, bytes: u32 }
+
+#[repr(C)]
+struct ElementWriteSpan { first: u32, last: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::element_proof_slot"]
+    fn element_proof_slot(tree: ElementProofTree, binding: u64, create: u32) -> ElementProofSlot;
+    #[link_name = "bootstrap.prefix_facts::drop_element_proofs"]
+    fn drop_element_proofs(tree: ElementProofTree, drop: unsafe extern "C" fn(*mut bounds::Proof));
+    #[link_name = "bootstrap.prefix_facts::visit_element_proofs"]
+    fn visit_element_proofs(tree: ElementProofTree, context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof));
+    #[link_name = "bootstrap.prefix_facts::select_element_write"]
+    fn select_element_write(write: ElementWriteSpan, width: usize, layout: *const Ty, output: *mut c_void,
+        component: unsafe extern "C" fn(*const Ty, usize) -> ElementComponentSpan,
+        emit: unsafe extern "C" fn(*mut c_void, usize));
+    #[link_name = "bootstrap.prefix_facts::element_has_write"]
+    fn element_has_write(field: ElementComponentSpan, writes: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void) -> PrefixWrite) -> u32;
+}
+
+unsafe extern "C" fn release_element_proof(proof: *mut bounds::Proof) {
+    unsafe { std::ptr::drop_in_place(proof) };
+}
+
+unsafe extern "C" fn element_component(layout: *const Ty, index: usize) -> ElementComponentSpan {
+    let (scalar, word) = unsafe { &*layout }.components[index];
+    ElementComponentSpan { word, bytes: scalar.size() }
+}
+
+unsafe extern "C" fn collect_written_component(output: *mut c_void, index: usize) {
+    unsafe { &mut *output.cast::<Vec<usize>>() }.push(index);
+}
+
+impl ElementProofs {
+    pub(super) fn get(&self, binding: &usize) -> Option<&bounds::Proof> {
+        let tree = ElementProofTree::new(std::ptr::from_ref(self));
+        unsafe { element_proof_slot(tree, *binding as u64, 0).row.as_ref() }.map(|row| &row.proof)
+    }
+
+    fn get_mut(&mut self, binding: usize) -> Option<&mut bounds::Proof> {
+        let tree = ElementProofTree::new(std::ptr::from_mut(self));
+        unsafe { element_proof_slot(tree, binding as u64, 0).row.as_mut() }.map(|row| &mut row.proof)
+    }
+
+    fn entry(&mut self, binding: usize) -> ElementProofSlot {
+        let tree = ElementProofTree::new(std::ptr::from_mut(self));
+        unsafe { element_proof_slot(tree, binding as u64, 1) }
+    }
+
+    fn get_or_insert(&mut self, binding: usize) -> &mut bounds::Proof {
+        let slot = self.entry(binding);
+        unsafe {
+            if slot.created != 0 {
+                std::ptr::addr_of_mut!((*slot.row).proof).write(bounds::Proof::default());
+            }
+            &mut (*slot.row).proof
+        }
+    }
+
+    fn insert(&mut self, binding: usize, value: bounds::Proof) {
+        let slot = self.entry(binding);
+        unsafe {
+            let proof = std::ptr::addr_of_mut!((*slot.row).proof);
+            if slot.created != 0 {
+                proof.write(value);
+            } else {
+                *proof = value;
+            }
+        }
+    }
+
+    pub(crate) fn for_each_mut(&mut self, mut visit: impl FnMut(&mut bounds::Proof)) {
+        unsafe extern "C" fn with_proof<F: FnMut(&mut bounds::Proof)>(context: *mut c_void, _: usize, proof: *const bounds::Proof) {
+            let visit = unsafe { &mut *context.cast::<F>() };
+            visit(unsafe { &mut *proof.cast_mut() });
+        }
+
+        fn each<F: FnMut(&mut bounds::Proof)>(owner: &mut ElementProofs, visit: &mut F) {
+            let tree = ElementProofTree::new(std::ptr::from_mut(owner));
+            unsafe { visit_element_proofs(tree, std::ptr::from_mut(visit).cast(), with_proof::<F>) };
+        }
+        each(self, &mut visit);
+    }
+
+    unsafe fn visit(&self, context: *mut c_void, visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof)) {
+        let tree = ElementProofTree::new(std::ptr::from_ref(self));
+        unsafe { visit_element_proofs(tree, context, visit) };
+    }
+}
+
+impl Clone for ElementProofs {
+    fn clone(&self) -> Self {
+        unsafe extern "C" fn copy_to(output: *mut c_void, binding: usize, proof: *const bounds::Proof) {
+            unsafe { &mut *output.cast::<ElementProofs>() }.insert(binding, unsafe { &*proof }.clone());
+        }
+        let mut result = Self::default();
+        unsafe { self.visit(std::ptr::from_mut(&mut result).cast(), copy_to) };
+        result
+    }
+}
+
+impl crate::codec::contracts::Native for ElementProofs {
+    fn empty() -> Self { Self::default() }
+
+    unsafe fn write(&self, output: *mut c_void) {
+        use crate::codec::contracts as wire;
+        unsafe extern "C" fn write_entry(output: *mut c_void, binding: usize, proof: *const bounds::Proof) {
+            unsafe { wire::write_pair_with(wire::address(&binding), proof.cast(), output,
+                wire::write_value::<usize>, wire::write_value::<bounds::Proof>) };
+        }
+        // The original map count and each key/value pair keep their wire format.
+        unsafe { self.count.write(output); self.visit(output, write_entry); }
+    }
+
+    unsafe fn read(context: *mut c_void, output: &mut Self) -> crate::codec::ReadStatus {
+        use crate::codec::{ReadStatus, contracts as wire};
+        unsafe extern "C" fn read_entry(context: *mut c_void, output: *mut c_void) -> ReadStatus {
+            let mut pair = <(usize, bounds::Proof) as wire::Native>::empty();
+            let status = unsafe { wire::Native::read(context, &mut pair) };
+            if status == ReadStatus::Success {
+                unsafe { &mut *output.cast::<ElementProofs>() }.insert(pair.0, pair.1);
+            }
+            status
+        }
+        unsafe { wire::read_entries(context, wire::slot(output), read_entry) }
+    }
+}
+
+impl Drop for ElementProofs {
+    fn drop(&mut self) {
+        let tree = ElementProofTree::new(std::ptr::from_mut(self));
+        unsafe { drop_element_proofs(tree, release_element_proof) };
+    }
+}
+
 pub(super) struct Facts {
     pub(super) scopes: Scopes,
     pub outputs: Vec<crate::module::domain::Output>,
-    pub elements: BTreeMap<usize, bounds::Proof>,
+    pub elements: ElementProofs,
 }
 
 impl Facts {
@@ -99,7 +270,7 @@ impl Facts {
         let mut facts = Self {
             scopes: Scopes(std::ptr::null_mut()),
             outputs: Vec::new(),
-            elements: BTreeMap::new(),
+            elements: ElementProofs::default(),
         };
         facts.enter(relations);
         facts
@@ -107,15 +278,14 @@ impl Facts {
 
     pub fn written(&mut self, program: &Program, binding: usize, start: u32, end: u32, output: Option<&bounds::Proof>) {
         let proof = match output {
-            Some(_) => Some(self.elements.entry(binding).or_default()),
-            None => self.elements.get_mut(&binding),
+            Some(_) => Some(self.elements.get_or_insert(binding)),
+            None => self.elements.get_mut(binding),
         };
         if let Some(proof) = proof {
             let ty = &program.buffers[binding].ty;
-            let components = ty.components.iter().enumerate()
-                .filter_map(|(i, (scalar, offset))| (u64::from(*offset) < u64::from(end)
-                    && u64::from(start) < u64::from(*offset) + u64::from(scalar.size())).then_some(i))
-                .collect::<Vec<_>>();
+            let mut components = Vec::new();
+            unsafe { select_element_write(ElementWriteSpan { first: start, last: end }, ty.components.len(),
+                ty, std::ptr::from_mut(&mut components).cast(), element_component, collect_written_component) };
             proof.forget_value(&components, ty.components.len());
             if let Some(output) = output {
                 proof.assign_elements(&components, ty.components.len(), &output.project(&components, ty.components.len()));
@@ -551,6 +721,14 @@ unsafe extern "C" fn swap_elements(facts: *mut c_void, first: u64, second: u64) 
     unsafe { &mut *facts.cast::<Vec<ElementFact>>() }.swap(first as usize, second as usize);
 }
 
+fn canonical_elements(mut requirements: Vec<ElementFact>) -> Vec<ElementFact> {
+    let count = requirements.len() as u64;
+    let unique = unsafe { order_element_requirements(std::ptr::from_mut(&mut requirements).cast(), count,
+        ElementOrderHost { before: element_before, swap: swap_elements }) };
+    requirements.truncate(unique as usize);
+    requirements
+}
+
 pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env: &BTreeMap<String, Root>, instance: &crate::generics::Instance, contracts: &[FunctionContract]) -> Result<Vec<ElementFact>> {
     let d = &instance.definition;
     let mut context = ElementBinding { buffers, env, source: &d.source, contracts, projected: None, diagnostic: None };
@@ -606,12 +784,28 @@ pub(super) async fn element_requirements(world: &World, buffers: &[Buffer], env:
         }
         index = declaration.index + 1;
     }
-    let count = requirements.len() as u64;
-    let unique = unsafe { order_element_requirements(std::ptr::from_mut(&mut requirements).cast(), count,
-        ElementOrderHost { before: element_before, swap: swap_elements }) };
-    requirements.truncate(unique as usize);
-    Ok(requirements)
+    Ok(canonical_elements(requirements))
 }
+struct ElementPublication<'a> {
+    program: &'a Program,
+    writes: Option<&'a BTreeMap<usize, BTreeSet<(u32, u32)>>>,
+    output: Vec<ElementFact>,
+}
+
+unsafe extern "C" fn publish_element_proof(context: *mut c_void, binding: usize, proof: *const bounds::Proof) {
+    let selected = unsafe { &mut *context.cast::<ElementPublication<'_>>() };
+    let regions = selected.writes.and_then(|writes| writes.get(&binding));
+    if selected.writes.is_some() && regions.is_none() { return; }
+    let ty = &selected.program.buffers[binding].ty;
+    selected.output.extend(unsafe { &*proof }.element_guarantees(binding, ty, |word, size| {
+        regions.is_none_or(|regions| {
+            let mut writes = regions.iter();
+            unsafe { element_has_write(ElementComponentSpan { word, bytes: size },
+                std::ptr::from_mut(&mut writes).cast(), next_prefix_write::<std::collections::btree_set::Iter<'_, (u32, u32)>>) != 0 }
+        })
+    }));
+}
+
 impl Facts {
     pub fn assume_elements(&mut self, program: &Program) {
         for requirement in &program.element_requirements {
@@ -620,7 +814,7 @@ impl Facts {
                 ElementFact::Index { binding, offset, .. } => (*binding, *offset),
             };
             let component = program.buffers[binding].ty.components.iter().position(|(_, word)| *word == offset).unwrap();
-            let proof = self.elements.entry(binding).or_default();
+            let proof = self.elements.get_or_insert(binding);
             match requirement {
                 ElementFact::Range(range) => {
                     proof.constrain_range(component,&range.intervals);
@@ -633,19 +827,9 @@ impl Facts {
     pub fn element_facts(
         &self, program: &Program, writes: Option<&BTreeMap<usize, BTreeSet<(u32, u32)>>>,
     ) -> Vec<ElementFact> {
-        let mut facts = Vec::new();
-        for (&binding, proof) in &self.elements {
-            let regions = writes.and_then(|writes| writes.get(&binding));
-            if writes.is_some() && regions.is_none() { continue; }
-            facts.extend(proof.element_guarantees(binding, &program.buffers[binding].ty, |offset, size| {
-                regions.is_none_or(|regions| regions.iter().any(|&(start, end)| {
-                    u64::from(offset) < u64::from(end) && u64::from(start) < u64::from(offset) + u64::from(size)
-                }))
-            }));
-        }
-        facts.sort();
-        facts.dedup();
-        facts
+        let mut publication = ElementPublication { program, writes, output: Vec::new() };
+        unsafe { self.elements.visit(std::ptr::from_mut(&mut publication).cast(), publish_element_proof) };
+        canonical_elements(publication.output)
     }
     pub fn prove_elements(&self, program: &Program, required: &[ElementFact], source: &Source, span: Span) -> Result<()> {
         for requirement in required {

@@ -878,3 +878,61 @@ extern "C" u64 order_element_requirements(address facts,u64 count,ElementOrderHo
     }
     return unique;
 }
+
+extern "C" i32 compare_element_binding(address key,address row) on cpu {
+    let left = unsafe_position<u64>(key);
+    let right = unsafe_position<u64>(row);
+    return left < right ? i32(-1) : left > right ? i32(1) : i32(0);
+}
+
+extern "C" PrefixFieldSpot element_proof_slot(PrefixFieldTree tree,u64 binding,u32 create) on cpu
+    requires nonzero(tree.stride) {
+    let at = ordered_tree_seek(tree.owner,tree.stride,address_of(binding),c_function(compare_element_binding));
+    if (at.entry != address() || create == 0) { return PrefixFieldSpot(at.entry,0); }
+    let row = ordered_tree_insert_slot(tree.owner,tree.stride,at.parent,at.order);
+    unsafe_position<u64>(row) = binding;
+    return PrefixFieldSpot(row,1);
+}
+
+extern "C" void drop_element_proofs(PrefixFieldTree fields,cfn<void,address> drop) on cpu requires nonzero(drop) {
+    let tree = unsafe_position<OrderedTree>(fields.owner);
+    usize index = 1u64;
+    while (index <= tree.count) {
+        drop(prefix_field_value(fields,prefix_field_row(fields,tree,index)));
+        index += 1u64;
+    }
+    fact_tree_clear(fields.owner);
+}
+
+extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<void,address,u64,address> visit) on cpu
+    requires nonzero(visit) {
+    FactCursor cursor = ordered_tree_cursor(fields.owner,fields.stride);
+    address row = ordered_tree_step(fields.owner,fields.stride,address_of(cursor),0);
+    while (row != address()) {
+        visit(context,unsafe_position<u64>(row),prefix_field_value(fields,row));
+        row = ordered_tree_step(fields.owner,fields.stride,address_of(cursor),0);
+    }
+}
+
+bool element_write_overlaps(ElementWriteSpan write,ElementComponentSpan field) on cpu {
+    return field.word < write.last && u64(write.first) < u64(field.word) + u64(field.bytes);
+}
+
+extern "C" void select_element_write(ElementWriteSpan write,usize width,address layout,address output,
+    cfn<ElementComponentSpan,address,usize> component,cfn<void,address,usize> emit) on cpu
+    requires nonzero(component) requires nonzero(emit) {
+    usize at = 0u64;
+    while (at < width) {
+        if (element_write_overlaps(write,component(layout,at))) { emit(output,at); }
+        at += 1u64;
+    }
+}
+
+extern "C" u32 element_has_write(ElementComponentSpan field,address writes,
+    cfn<PrefixWrite,address> next) on cpu requires nonzero(next) {
+    while (true) {
+        let write = next(writes);
+        if (write.present == 0) { return 0; }
+        if (element_write_overlaps(ElementWriteSpan(write.start,write.end),field)) { return 1; }
+    }
+}

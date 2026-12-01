@@ -324,8 +324,8 @@ pub(super) fn compile_record(
                 let (_,word,_,_,ty)=key.take().unwrap();
                 unsafe{record_sort_components((&ty as *const Ty).cast(),(&mut keys as *mut Vec<(u32,Scalar,SortOrder)>).cast(),word,order,ty.components.len() as u64,record_component,record_key_push)};
             },
-            RecordNeed::SourceFacts=>control.source_proof=u32::from(facts.elements.contains_key(&source.unwrap())),
-            RecordNeed::Elements=>output=Some(facts.elements[&source.unwrap()].element_facts(|binding|bounds::Proof::default().with_domains(Domains::from([IndexDomain::Data(binding)])))),
+            RecordNeed::SourceFacts=>control.source_proof=u32::from(facts.elements.get(&source.unwrap()).is_some()),
+            RecordNeed::Elements=>output=Some(facts.elements.get(&source.unwrap()).unwrap().element_facts(|binding|bounds::Proof::default().with_domains(Domains::from([IndexDomain::Data(binding)])))),
             RecordNeed::SameLength=>control.same_length=u32::from(program.same_length(source.unwrap(),target.unwrap())),
             RecordNeed::JoinElements=>{
                 let unknown=bounds::Proof::default();
