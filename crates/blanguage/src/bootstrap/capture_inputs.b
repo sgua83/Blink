@@ -23,7 +23,7 @@ extern "C" void discard_capture_value(address value) on cpu {}
 struct CaptureStep { CaptureImports imports; u32 status; };
 
 CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.bind) {
+    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider) {
     CaptureOpened opened = host.open(host.context, name);
     CaptureImports empty=CaptureImports(address(),0u64);
     if (opened.status == CaptureStatus::Failed) { return CaptureStep(empty,0); }
@@ -31,7 +31,11 @@ CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on c
     // The catalog owner is a nonzero marker for every present module name.
     Insertion added=insert(visited,opened.name,visited);
     if (added.success==0) { return CaptureStep(empty,CAPTURE_OUT_OF_MEMORY); }
-    return CaptureStep(host.bind(host.context,name,u32(added.replaced==address())),1);
+    let expand = added.replaced == address();
+    if (opened.status == CaptureStatus::Provider) {
+        return CaptureStep(host.bind_provider(host.context, name, opened.value, u32(expand)), 1);
+    }
+    return CaptureStep(expand ? host.source_imports(opened.value) : empty, 1);
 }
 
 struct CaptureFrame { CaptureImports imports; usize next; };
@@ -68,7 +72,7 @@ void release_capture(inout CaptureStack stack,handle heap,cfn<void,CaptureImport
 }
 
 u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.bind)
+    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.name) requires nonzero(host.close) {
     CaptureStep step=open_capture(host,visited,name);
     CaptureImports imports=step.imports;
@@ -105,7 +109,7 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
 }
 
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
-    requires nonzero(host.open) requires nonzero(host.bind)
+    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.export) {
     Catalog visited=Catalog(address(),0u64,0u64,address());
     // The export ABI borrows the catalog only for synchronous re-entry.
@@ -122,7 +126,7 @@ extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
 }
 
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.bind)
+    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.provider) {
     if (host.provider(host.context,name)==0 || find(visited,name)!=address()) { return 1; }
     u32 result=capture_branch(host,visited,name);

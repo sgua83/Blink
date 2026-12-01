@@ -211,7 +211,6 @@ impl Capture {
         let mut state = CaptureState {
             capture: self, path, root, providers, requests,
             interfaces: Interfaces::default(), exports,
-            opened: None,
         };
         let context = std::ptr::from_mut(&mut state).cast();
         // Capture can stop at a failed read. The original loader consumes that
@@ -226,12 +225,12 @@ impl Capture {
 
     fn capture_interface(
         &mut self, name: &str, text: &Arc<str>,
-    ) -> ast::Result<Arc<syntax::Module>> {
+    ) -> ast::Result<&Arc<syntax::Module>> {
         let key = InterfaceKey::new(name, text);
         let mut input = ProviderInterfaceInput { name, text };
         let row = unsafe { self.interfaces.capture(ptr::from_ref(&key).cast(), ptr::from_mut(&mut input).cast(),
             compare_interface::<ParsedProvider>, parse_provider_interface) };
-        row.value.clone()
+        row.value.as_ref().map_err(Clone::clone)
     }
 }
 #[repr(C)]
@@ -247,24 +246,26 @@ impl CaptureName {
 }
 
 #[repr(u32)]
-enum CaptureStatus { Failed, Ignored, Opened }
+enum CaptureStatus { Failed, Ignored, Source, Provider }
 
 #[repr(C)]
-struct CaptureOpened { name: CaptureName, status: CaptureStatus }
+struct CaptureOpened {
+    name: CaptureName,
+    // The row can move on the next open. The traversal consumes this borrow before then.
+    value: *const c_void,
+    status: CaptureStatus,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CaptureImports { data: *const String, count: usize }
 
 impl CaptureImports {
-    fn own(imports: Option<Arc<[String]>>) -> Self {
-        match imports.filter(|imports| !imports.is_empty()) {
-            Some(imports) => {
-                let count = imports.len();
-                Self { data: Arc::into_raw(imports).cast(), count }
-            }
-            None => Self { data: std::ptr::null(), count: 0 },
-        }
+    const EMPTY: Self = Self { data: ptr::null(), count: 0 };
+
+    fn retain(imports: &Arc<[String]>) -> Self {
+        if imports.is_empty() { return Self::EMPTY; }
+        Self { data: Arc::into_raw(imports.clone()).cast(), count: imports.len() }
     }
 }
 
@@ -272,7 +273,8 @@ impl CaptureImports {
 struct CaptureHost {
     context: *mut std::ffi::c_void,
     open: unsafe extern "C" fn(*mut std::ffi::c_void, CaptureName) -> CaptureOpened,
-    bind: unsafe extern "C" fn(*mut std::ffi::c_void, CaptureName, u32) -> CaptureImports,
+    source_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
+    bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void, u32) -> CaptureImports,
     name: unsafe extern "C" fn(CaptureImports, usize) -> CaptureName,
     close: unsafe extern "C" fn(CaptureImports),
     provider: unsafe extern "C" fn(*const std::ffi::c_void, CaptureName) -> u32,
@@ -286,11 +288,6 @@ unsafe extern "C" {
     fn capture_export_owner(host: CaptureHost, visited: *mut std::ffi::c_void, name: CaptureName) -> u32;
 }
 
-enum OpenedModule {
-    Source(Arc<[String]>),
-    Provider(Arc<syntax::Module>),
-}
-
 struct CaptureState<'a, 'provider> {
     capture: &'a mut Capture,
     path: &'a Path,
@@ -299,11 +296,10 @@ struct CaptureState<'a, 'provider> {
     requests: &'a [String],
     interfaces: Interfaces<ast::Result<CapturedInterface>>,
     exports: Option<Vec<ast::Result<CapturedExport>>>,
-    opened: Option<OpenedModule>,
 }
 
 impl CaptureState<'_, '_> {
-    fn source(&mut self, path: &Path) -> Option<(CaptureName, OpenedModule)> {
+    fn source(&mut self, path: &Path) -> Option<CaptureOpened> {
         let SourceInput { interface, body } = self.capture.source_input(path).as_mut().ok()?;
         let current = body.get_or_insert_with(|| {
             let implementation_path = crate::source_path::with_extension(path, u16::from(b'b'));
@@ -311,68 +307,70 @@ impl CaptureState<'_, '_> {
             let imports = crate::names::module_imports(interface, implementation.as_deref());
             Ok(CapturedBody { implementation, imports })
         }).as_ref().ok()?;
-        Some((CaptureName::from_str(interface.name()), OpenedModule::Source(current.imports.clone())))
+        Some(CaptureOpened {
+            name: CaptureName::from_str(interface.name()),
+            value: ptr::from_ref(&current.imports).cast(),
+            status: CaptureStatus::Source,
+        })
     }
 
-    fn open(&mut self, requested: Option<&str>) -> Result<Option<(CaptureName, OpenedModule)>, ()> {
-        let Some(requested) = requested else {
+    fn open(&mut self, name: CaptureName) -> CaptureOpened {
+        let failure = CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Failed };
+        if name.bytes.is_null() {
             let path = self.path;
-            return self.source(path).map(Some).ok_or(());
-        };
+            return self.source(path).unwrap_or(failure);
+        }
+        let requested = unsafe { name.text() };
         let module = match self.providers.get(requested) {
-            Some(ProviderInterface::Unit(header)) => Arc::clone(header),
+            Some(ProviderInterface::Unit(header)) => header,
             Some(ProviderInterface::Object(object)) => {
                 let Kind::Module { interface, .. } = &object.kind else {
                     // The actual module input builder diagnoses invalid explicit providers.
-                    return Ok(None);
+                    return CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Ignored };
                 };
                 match self.capture.capture_interface(requested, interface) {
                     Ok(module) => module,
                     Err(error) => {
                         self.interfaces.put(requested, interface.clone(), Err(error));
-                        return Err(());
+                        return failure;
                     }
                 }
             }
             None => {
                 let path = crate::source_path::module(self.root, requested, u16::from(b'b'));
-                return self.source(&path).map(Some).ok_or(());
+                return self.source(&path).unwrap_or(failure);
             }
         };
-        Ok(Some((CaptureName::from_str(module.name()), OpenedModule::Provider(module))))
+        CaptureOpened {
+            name: CaptureName::from_str(module.name()),
+            value: ptr::from_ref(module).cast(),
+            status: CaptureStatus::Provider,
+        }
     }
 }
 
 fn capture_host(context: *mut std::ffi::c_void) -> CaptureHost {
-    CaptureHost { context, open: capture_open,
-        bind: capture_bind, name: capture_name, close: capture_close, provider: capture_provider,
+    CaptureHost { context, open: capture_open, source_imports: capture_source_imports,
+        bind_provider: capture_bind_provider, name: capture_name, close: capture_close, provider: capture_provider,
         export: capture_export }
 }
 
 unsafe extern "C" fn capture_open(context: *mut std::ffi::c_void, name: CaptureName) -> CaptureOpened {
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-    let requested = (!name.bytes.is_null()).then(|| unsafe { name.text() });
-    let status = match state.open(requested) {
-        Ok(Some((name, module))) => {
-            state.opened = Some(module);
-            return CaptureOpened { name, status: CaptureStatus::Opened };
-        }
-        Ok(None) => CaptureStatus::Ignored,
-        Err(()) => CaptureStatus::Failed,
-    };
-    CaptureOpened { name, status }
+    state.open(name)
 }
-unsafe extern "C" fn capture_bind(context: *mut std::ffi::c_void, name: CaptureName, expand: u32) -> CaptureImports {
+unsafe extern "C" fn capture_source_imports(value: *const c_void) -> CaptureImports {
+    CaptureImports::retain(unsafe { &*value.cast::<Arc<[String]>>() })
+}
+unsafe extern "C" fn capture_bind_provider(
+    context: *mut c_void, name: CaptureName, value: *const c_void, expand: u32,
+) -> CaptureImports {
+    let interface = unsafe { &*value.cast::<Arc<syntax::Module>>() }.clone();
+    let imports = (expand != 0).then(|| crate::names::module_imports(&interface, None));
+    let frame = imports.as_ref().map_or(CaptureImports::EMPTY, CaptureImports::retain);
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-    let imports = match state.opened.take().unwrap() {
-        OpenedModule::Source(imports) => (expand != 0).then_some(imports),
-        OpenedModule::Provider(interface) => {
-            let imports = (expand != 0).then(|| crate::names::module_imports(&interface, None));
-            state.interfaces.put(unsafe { name.text() }, interface.source.text.clone(), Ok((interface, imports.clone())));
-            imports
-        }
-    };
-    CaptureImports::own(imports)
+    state.interfaces.put(unsafe { name.text() }, interface.source.text.clone(), Ok((interface, imports)));
+    frame
 }
 unsafe extern "C" fn capture_name(imports: CaptureImports, index: usize) -> CaptureName {
     CaptureName::from_str(unsafe { &*imports.data.add(index) })

@@ -1,23 +1,24 @@
 module bootstrap.capture_inputs;
 import bootstrap.names;
 
-enum CaptureStatus:u32 { Failed=0; Ignored=1; Opened=2; };
-struct CaptureOpened { NameBytes name; CaptureStatus status; };
+enum CaptureStatus:u32 { Failed=0; Ignored=1; Source=2; Provider=3; };
+struct CaptureOpened { NameBytes name; address value; CaptureStatus status; };
 struct CaptureImports { address data; usize count; };
 struct CaptureHost {
     address context;
     cfn<CaptureOpened,address,NameBytes> open;
-    cfn<CaptureImports,address,NameBytes,u32> bind;
+    cfn<CaptureImports,address> source_imports;
+    cfn<CaptureImports,address,NameBytes,address,u32> bind_provider;
     cfn<NameBytes,CaptureImports,usize> ensures memory(read) name;
     cfn<void,CaptureImports> close;
     cfn<u32,address,NameBytes> provider;
     cfn<u32,address,address,usize> export;
 };
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
-    requires nonzero(host.open) requires nonzero(host.bind)
+    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.export);
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.bind)
+    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.provider);
 
 extern "C" address capture_row(address owner, address key, address data, u32 bytes,
