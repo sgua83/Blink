@@ -14,15 +14,16 @@ struct TileFrameSource {
     usize slots;
     address context;
     cfn<Span,address,usize> ensures memory(read) live;
-    cfn<u32,address,TilePrivateKey> ensures memory(read) bytes;
+    cfn<u8,address,TilePrivateKey> ensures memory(read) scalar;
 };
 struct TileFrameLayout { u64 end; Span private_slots; };
 // Shared positions become byte offsets in place. The returned private slots
 // are owned by the frame until its last emission consumer finishes.
 extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, TileFrameSource source) on cpu
-    requires nonzero(source.live) requires nonzero(source.bytes);
+    requires nonzero(source.live) requires nonzero(source.scalar);
 extern "C" void drop_tile_private(Span placed) on cpu;
-u32 tile_private_offset(Span placed, TilePrivateKey key) on cpu;
+struct TileFramePrivateSlot { TilePrivateKey key; u32 offset; u8 scalar; };
+TileFramePrivateSlot tile_private_slot(Span placed, TilePrivateKey key) on cpu;
 
 // Code and unwind rows both belong to the original emitter. Offsets use
 // the image start, including the ordinary function's register-home writes.

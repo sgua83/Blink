@@ -3,13 +3,6 @@ use super::*;
 use crate::ir::dataflow::{Span, TileLayout};
 use std::{collections::{BTreeMap, BTreeSet, btree_map}, ffi::c_void, ptr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Location {
-    Immediate(Bits),
-    Gpr(u8),
-    Xmm(u8),
-    Stack(u32),
-}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct ColorLayout {
@@ -56,7 +49,7 @@ struct TileFrameSource {
     slots: usize,
     context: *const c_void,
     live: unsafe extern "C" fn(*const c_void, usize) -> Span,
-    bytes: unsafe extern "C" fn(*const c_void, PrivateSlot) -> u32,
+    scalar: unsafe extern "C" fn(*const c_void, PrivateSlot) -> Scalar,
 }
 
 #[repr(C)]
@@ -73,9 +66,9 @@ unsafe extern "C" fn tile_frame_live(context: *const c_void, phase: usize) -> Sp
     Span::slice(&facts.phases[phase].live_in)
 }
 
-unsafe extern "C" fn tile_frame_bytes(context: *const c_void, key: PrivateSlot) -> u32 {
+unsafe extern "C" fn tile_frame_scalar(context: *const c_void, key: PrivateSlot) -> Scalar {
     let facts = unsafe { &*context.cast::<TileFacts<'_, '_>>() };
-    key.scalar(facts.registers, facts.locals).size()
+    *key.scalar(facts.registers, facts.locals)
 }
 
 unsafe extern "C" {
@@ -130,32 +123,6 @@ impl Drop for Graph {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct ColorPlace {
-    value: u64,
-    kind: u32,
-    width: u8,
-    floating: u8,
-}
-impl ColorPlace {
-    const IMMEDIATE: u32 = 1;
-    const GPR: u32 = 2;
-    const XMM: u32 = 3;
-    const STACK: u32 = 4;
-
-    fn scalar(self) -> Location {
-        match self.kind {
-            Self::IMMEDIATE => Location::Immediate(self.value),
-            Self::GPR => Location::Gpr(self.value as u8),
-            Self::XMM => Location::Xmm(self.value as u8),
-            Self::STACK => Location::Stack(self.value as u32),
-            _ => unreachable!("unplaced scalar"),
-        }
-    }
-}
-
-
-#[repr(C)]
 struct LocalLayout {
     offsets: Span,
     size: u32,
@@ -190,13 +157,6 @@ impl Allocation {
         unsafe { finish_scalar(graph.state, u32::from(tile_scope),
             ptr::from_ref(locals).cast(), local_layout) }
     }
-    pub fn location(&self, slot: PrivateSlot) -> Location {
-        let locations = unsafe { self.positions.rows.as_slice::<ColorPlace>() };
-        locations[match slot {
-            PrivateSlot::Register(r) => r,
-            PrivateSlot::Local(s) => self.positions.registers + s,
-        }].scalar()
-    }
 }
 impl Drop for Allocation {
     fn drop(&mut self) {
@@ -223,7 +183,7 @@ impl Frame {
         let source = TileFrameSource {
             phases: phases.len(), registers: allocation.positions.registers,
             slots: allocation.positions.rows.count, context: ptr::from_ref(&facts).cast(),
-            live: tile_frame_live, bytes: tile_frame_bytes,
+            live: tile_frame_live, scalar: tile_frame_scalar,
         };
         let layout = unsafe { tile_frame(self.end, u64::from(workgroup), Span::mutable(&mut shared), source) };
         self.tile_private = layout.private_slots;

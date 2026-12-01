@@ -658,10 +658,6 @@ struct MapRangeInput {
 };
 struct MapRangeObservation { u64 start; u64 end; usize index; u32 value; MapRangePart part; };
 struct TilePhaseView { Span code; Node step; Span live_in; Span saved; };
-struct TilePrivatePlace {
-    MoveLocation location;
-    address scalar_origin;
-};
 struct ScalarStorageEncoding { u64 length; u64 literal; u64 field; };
 struct ScalarStorageHost {
     ScalarValueHost values;
@@ -738,8 +734,7 @@ struct MapRangeHost {
     ScalarBodyHost scalar;
     cfn<void,address,u64,u64,usize,u32,u32,u32> observe_input;
     cfn<TilePhaseView,address,u64> phase;
-    cfn<TilePrivatePlace,address,address,TilePrivateKey> ensures memory(read) private_place;
-    cfn<void,address,u64,u64,u64,bool,TilePrivateKey,u32,address> observe_private;
+    cfn<void,address,u64,u64,u64,bool,TilePrivateKey,u32,u8> observe_private;
     cfn<void,address,MapRangeObservation> observe;
 };
 
@@ -747,7 +742,7 @@ struct MapRangeHost {
 extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.observe) requires nonzero(host.observe_input)
-    requires nonzero(host.phase) requires nonzero(host.private_place) requires nonzero(host.observe_private)
+    requires nonzero(host.phase) requires nonzero(host.observe_private)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)

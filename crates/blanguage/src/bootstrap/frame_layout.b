@@ -3,8 +3,9 @@ import bootstrap.x64_instruction;
 import bootstrap.unwind;
 import bootstrap.ir_dataflow;
 import bootstrap.stage_fusion;
+import bootstrap.scalar_fold;
 
-extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
@@ -65,10 +66,9 @@ extern "C" FrameSaveLayout frame_save_layout(ColorLayout scalar, ColorLayout pac
     return FrameSaveLayout(SavedLayout(gpr_base, xmm_base, gpr, xmm), gprs + xmms, xmm_base + 16u64 * xmms);
 }
 
-struct TileFramePrivateSlot { TilePrivateKey key; u32 offset; };
 
 extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, TileFrameSource source) on cpu
-    requires nonzero(source.live) requires nonzero(source.bytes) {
+    requires nonzero(source.live) requires nonzero(source.scalar) {
     u64 stride = width * 4u64;
     u64 base = data_end + 4u64;
     if (source.phases != 0u64) { base += 4u64; }
@@ -121,8 +121,9 @@ extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, Tile
                 TilePrivateKey key = slot < source.registers ? TilePrivateKey(TilePrivateSpace::Register, slot)
                     : TilePrivateKey(TilePrivateSpace::Local, slot - source.registers);
                 address row = unsafe_address(address_bits(rows) + placed * row_size);
-                unsafe_position<TileFramePrivateSlot>(row) = TileFramePrivateSlot(key, u32(end));
-                end += ((u64(source.bytes(source.context, key)) + 3u64) / 4u64) * stride;
+                u8 scalar = source.scalar(source.context, key);
+                unsafe_position<TileFramePrivateSlot>(row) = TileFramePrivateSlot(key, u32(end), scalar);
+                end += ((u64(scalar_encoding(u32(scalar)).width) + 31u64) / 32u64) * stride;
                 placed += 1u64;
             }
             bits >>= 1;
@@ -138,19 +139,18 @@ extern "C" void drop_tile_private(Span placed) on cpu {
     if (placed.data != address()) { HeapFree(GetProcessHeap(), 0, placed.data); }
 }
 
-u32 tile_private_offset(Span placed, TilePrivateKey key) on cpu {
+TileFramePrivateSlot tile_private_slot(Span placed, TilePrivateKey key) on cpu {
     usize first = 0u64;
     usize end = placed.count;
     while (first < end) {
         usize middle = first + (end - first) / 2u64;
         address entry = unsafe_address(address_bits(placed.data) + middle * placed.stride);
         TileFramePrivateSlot row = unsafe_position<TileFramePrivateSlot>(entry);
-        if (row.key.space == key.space && row.key.index == key.index) { return row.offset; }
+        if (row.key.space == key.space && row.key.index == key.index) { return row; }
         bool before = row.key.space == key.space ? row.key.index < key.index : u64(row.key.space) < u64(key.space);
         if (before) { first = middle + 1u64; } else { end = middle; }
     }
     abort();
-    return 0;
 }
 
 const u32 RANGE_SAVE_COUNT = 5;

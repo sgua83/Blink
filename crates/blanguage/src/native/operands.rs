@@ -1,33 +1,7 @@
 //! 指令直接消费分配位置；两地址写入保留右操作数，位复制不改变标量数值。
 use super::*;
-use allocation::{ColorPositions, Location};
+use allocation::ColorPositions;
 use crate::ir::dataflow::{HOST, Host, Span, View};
-
-const NO_INDEX: u8 = u8::MAX;
-
-#[repr(u8)]
-enum MoveKind { Gpr, Xmm, Memory, Immediate }
-
-#[repr(C)]
-pub(super) struct MoveLocation {
-    value: u64,
-    kind: MoveKind,
-    base: u8,
-    index: u8,
-    shift: u8,
-}
-
-impl From<Location> for MoveLocation {
-    fn from(location: Location) -> Self {
-        let (kind, base, value) = match location {
-            Location::Gpr(reg) => (MoveKind::Gpr, reg, 0),
-            Location::Xmm(reg) => (MoveKind::Xmm, reg, 0),
-            Location::Immediate(bits) => (MoveKind::Immediate, 0, bits),
-            Location::Stack(offset) => (MoveKind::Memory, 4, u64::from(offset)),
-        };
-        Self { value, kind, base, index: NO_INDEX, shift: 0 }
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -82,8 +56,3 @@ unsafe extern "C" {
     pub(super) fn scalar_math_outgoing(operation: u32) -> u64;
 }
 
-impl Emitter<'_> {
-    pub(super) fn location(&self, r: Reg) -> Location {
-        self.allocation.location(PrivateSlot::Register(r))
-    }
-}

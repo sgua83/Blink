@@ -15,7 +15,6 @@ mod custom_reduce;
 mod external;
 #[path="operands.rs"]
 mod operands;
-use operands::MoveLocation;
 #[path="packet.rs"]
 mod packet;
 #[path="program.rs"]
@@ -381,12 +380,6 @@ struct MapRangeObservation {
 #[repr(C)]
 struct TilePhaseView { code: Span, step: Node, live_in: Span, saved: Span }
 
-#[repr(C)]
-struct TilePrivatePlace {
-    location: operands::MoveLocation,
-    scalar_origin: *const Scalar,
-}
-
 type MapRangeSlot = *mut std::ffi::c_void;
 
 #[repr(C)]
@@ -403,14 +396,8 @@ struct MapRangeHost {
     scalar: ScalarHost,
     observe_input: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, u32, u32),
     phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhaseView,
-    private_place: unsafe extern "C" fn(MapRangeSlot, *const std::ffi::c_void, PrivateSlot) -> TilePrivatePlace,
-    observe_private: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, PrivateSlot, u32, *const Scalar),
+    observe_private: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, PrivateSlot, u32, Scalar),
     observe: unsafe extern "C" fn(MapRangeSlot, MapRangeObservation),
-}
-
-struct MapPlan<'a, 'b> {
-    stage: &'b Stage,
-    phases: &'a [TilePhase<'b>],
 }
 
 const RANGE_FRAME_HOST: RangeFrameHost = RangeFrameHost {
@@ -447,8 +434,8 @@ unsafe extern "C" fn map_range_observe_input(
 }
 
 unsafe extern "C" fn map_range_phase(plan: *const std::ffi::c_void, index: usize) -> TilePhaseView {
-    let plan = unsafe { &*plan.cast::<MapPlan<'_, '_>>() };
-    let phase = &plan.phases[index];
+    let phases = unsafe { &*plan.cast::<Vec<TilePhase<'_>>>() };
+    let phase = &phases[index];
     TilePhaseView {
         code: Span::slice(phase.code),
         step: phase.step.map_or(Node::EMPTY, Node::instruction),
@@ -457,21 +444,9 @@ unsafe extern "C" fn map_range_phase(plan: *const std::ffi::c_void, index: usize
     }
 }
 
-unsafe extern "C" fn map_range_private_place(
-    slot: MapRangeSlot, plan: *const std::ffi::c_void, value: PrivateSlot,
-) -> TilePrivatePlace {
-    let e = unsafe { &*slot.cast::<Emitter<'_>>() };
-    let plan = unsafe { &*plan.cast::<MapPlan<'_, '_>>() };
-    let scalar = value.scalar(e.registers, &plan.stage.locals);
-    TilePrivatePlace {
-        location: e.allocation.location(value).into(),
-        scalar_origin: scalar,
-    }
-}
-
 unsafe extern "C" fn map_range_observe_private(
     slot: MapRangeSlot, start: usize, end: usize, phase: usize, restore: u32, value: PrivateSlot,
-    storage_offset: u32, scalar: *const Scalar,
+    storage_offset: u32, scalar: Scalar,
 ) {
     let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
     let (local, index) = match value {
@@ -479,8 +454,7 @@ unsafe extern "C" fn map_range_observe_private(
         PrivateSlot::Local(index) => (true, index),
     };
     e.parallel_abi_range(start..end, super::ParallelRangePart::TilePrivate {
-        phase, restore: restore != 0, local, slot: index,
-        storage_offset, scalar: unsafe { *scalar },
+        phase, restore: restore != 0, local, slot: index, storage_offset, scalar,
     });
 }
 
@@ -573,17 +547,15 @@ fn emit_map(
         binding, word, selected, frame,
         tile_scope: u32::from(tile_scope), saved: e.frame.saved_count,
     };
-    let plan = MapPlan { stage, phases: &phases };
     let emitter = std::ptr::from_mut(&mut e).cast();
     let emitted = unsafe {
         emit_map_range(input, MapRangeHost {
             emitter,
-            plan: std::ptr::from_ref(&plan).cast(),
+            plan: std::ptr::from_ref(&phases).cast(),
             frame: RANGE_FRAME_HOST,
             scalar: ScalarHost::new(emitter),
             observe_input: map_range_observe_input,
             phase: map_range_phase,
-            private_place: map_range_private_place,
             observe_private: map_range_observe_private,
             observe: map_range_observe,
         })

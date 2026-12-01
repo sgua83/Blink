@@ -5136,7 +5136,7 @@ void emit_tile_collective(address context, View collective, ScalarBodyHost host)
         ScalarEncoding scalar = register_encoding(values.registers, result);
         u64 identity = collective_identity(CollectiveOperation(u32(operation)), scalar.width,
             u32(scalar.kind == ScalarKind::Signed), u32(scalar.kind == ScalarKind::Float));
-        u32 offset = tile_private_offset(host.tile.private_slots, TilePrivateKey(TilePrivateSpace::Register, result));
+        u32 offset = tile_private_slot(host.tile.private_slots, TilePrivateKey(TilePrivateSpace::Register, result)).offset;
         TileCollectiveField field = TileCollectiveField(identity, offset, word, result);
         TileKey key = tile_key(slots.tiles, collective.a, word, values.ir);
         u32 low = tile_slot(slots, key);
@@ -6499,7 +6499,7 @@ void emit_map_tile_input(MapRangeInput input, MapRangeHost host) on cpu
 
 void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool restore) on cpu
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.observe)
-    requires nonzero(host.private_place) requires nonzero(host.observe_private) {
+    requires nonzero(host.observe_private) {
     if (slots.count == 0u64) { return; }
     NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 16u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
@@ -6510,21 +6510,23 @@ void emit_tile_private_values(MapRangeHost host, Span slots, u64 phase, bool res
     usize index = 0u64;
     while (index < slots.count) {
         TilePrivateKey slot = tile_private_at(slots, index);
-        u32 offset = tile_private_offset(host.scalar.tile.private_slots, slot);
-        TilePrivatePlace place = host.private_place(host.emitter, host.plan, slot);
+        TileFramePrivateSlot placed = tile_private_slot(host.scalar.tile.private_slots, slot);
+        ColorPositions positions = host.scalar.addresses.values.positions;
+        MoveLocation location = slot.space == TilePrivateSpace::Register
+            ? scalar_position(positions, slot.index) : scalar_local_position(positions, slot.index);
         buffer = host.scalar.reserve(host.emitter, 64u64);
         output = unsafe_address(address_bits(buffer.image) + buffer.end);
-        ScalarEncoding scalar = scalar_encoding(u32(unsafe_position<u8>(place.scalar_origin)));
-        TilePrivateCopy copy = TilePrivateCopy(place.location, scalar, offset, stride, restore);
+        ScalarEncoding scalar = scalar_encoding(u32(placed.scalar));
+        TilePrivateCopy copy = TilePrivateCopy(location, scalar, placed.offset, stride, restore);
         end = buffer.end + tile_private_copy(copy, output);
         host.scalar.commit(host.emitter, end);
-        host.observe_private(host.emitter, buffer.end, end, phase, restore, slot, offset, place.scalar_origin);
+        host.observe_private(host.emitter, buffer.end, end, phase, restore, slot, placed.offset, placed.scalar);
         index += 1u64;
     }
 }
 
 void advance_tile_phase(MapRangeHost host, Span saved, u64 phase, u32 base, u64 begin) on cpu
-    requires nonzero(host.private_place) requires nonzero(host.observe_private) requires nonzero(host.scalar.reserve)
+    requires nonzero(host.observe_private) requires nonzero(host.scalar.reserve)
     requires nonzero(host.scalar.commit) requires nonzero(host.observe) {
     emit_tile_private_values(host, saved, phase, false);
     NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 32u64);
@@ -6546,7 +6548,7 @@ u64 finish_range_frame(u32 frame, RangePrologue entry, u64 exits, address contex
 extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
     requires nonzero(host.observe) requires nonzero(host.observe_input)
-    requires nonzero(host.phase) requires nonzero(host.private_place) requires nonzero(host.observe_private)
+    requires nonzero(host.phase) requires nonzero(host.observe_private)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
