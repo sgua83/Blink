@@ -36,7 +36,7 @@ pub(super) struct ScalarHost {
     local: unsafe extern "C" fn(*const c_void, usize) -> MoveLocation,
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
-    literal: unsafe extern "C" fn(Slot, usize, Bits, u32),
+    literals: *mut LiteralUses,
     reference: unsafe extern "C" fn(Slot, NativeReference),
     tile: tile::BodyHost,
     call_component: AbiComponent,
@@ -49,10 +49,6 @@ unsafe extern "C" fn reserve_scalar(slot: Slot, count: usize) -> NativeCodeBuffe
 
 unsafe extern "C" fn commit_scalar(slot: Slot, end: usize) {
     unsafe { emitter(slot).commit_native_code(end) };
-}
-
-unsafe extern "C" fn scalar_literal(slot: Slot, at: usize, bits: Bits, wide: u32) {
-    unsafe { emitter(slot) }.record_literal_at(at, (bits, wide != 0));
 }
 
 unsafe extern "C" fn scalar_reference(slot: Slot, reference: NativeReference) {
@@ -70,7 +66,8 @@ unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, cursor: Scala
 
 impl ScalarHost {
     pub(super) unsafe fn new(slot: Slot) -> Self {
-        let e = unsafe { &*slot.cast::<Emitter<'_>>() };
+        let emitter = slot.cast::<Emitter<'_>>();
+        let e = unsafe { &*emitter };
         let tiles = operands::TileSlots::new(e.tiles, &e.frame);
         Self {
             mark: mark_scalar,
@@ -79,7 +76,7 @@ impl ScalarHost {
             local: operands::scalar_body_local,
             reserve: reserve_scalar,
             commit: commit_scalar,
-            literal: scalar_literal,
+            literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
             reference: scalar_reference,
             tile: tile::BodyHost::new(e),
             call_component: abi_component,

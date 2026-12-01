@@ -352,7 +352,7 @@ pub(super) fn emit(
         calls: Vec::new(),
         operation_ranges: Vec::new(),
         function_abi: None,
-        literals: Vec::new(),
+        literals: LiteralUses::default(),
         registers: &lowered.registers,
         tiles: &[],
         range_origin: OperationOrigin::default(),

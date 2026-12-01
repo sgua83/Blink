@@ -185,7 +185,7 @@ fn emit_value(
         function_abi: Some(FunctionAbi {
             definition: definition.cloned(), instance: instance.map(str::to_owned), ranges: Vec::new(),
         }),
-        literals: Vec::new(),
+        literals: LiteralUses::default(),
         registers: &registers,
         tiles: &[],
         range_origin: OperationOrigin::default(),

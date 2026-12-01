@@ -30,6 +30,13 @@ struct LiteralUse {
     u64 ordinal;
     u64 wide;
 };
+struct LiteralUses {
+    address data;
+    u64 count;
+    u64 capacity;
+};
+extern "C" void release_literal_uses(read LiteralUses uses) on cpu;
+
 enum TailRegionKind:u32 { StackProbe=0; Alignment=1; Literal=2; };
 struct TailRegion { u64 end; TailRegionKind kind; };
 struct CodeTail { u64 end; u64 region_count; };
@@ -71,7 +78,7 @@ extern "C" u64 abi_value(u32 slot, u64 count, AbiMemoryMode mode, address contex
 extern "C" u64 abi_stack_pointer(u32 offset, u32 slot, address output) on cpu;
 
 // Order the original uses in place, reserve the exact tail, and publish its references.
-extern "C" CodeTail finish_tail(u64 end,u64 probe,address uses,u64 use_count,address context,TailHost host) on cpu
+extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,address context,TailHost host) on cpu
     requires nonzero(host.reserve) requires nonzero(host.probe) requires nonzero(host.literal);
 // The field address refers to the four-byte displacement at offset in the image.
 extern "C" void patch_relative(address field, u64 offset, u64 target) on cpu;
@@ -700,7 +707,7 @@ struct ScalarBodyHost {
     cfn<MoveLocation,address,usize> ensures memory(read) local;
     cfn<NativeCodeBuffer,address,u64> reserve;
     cfn<void,address,u64> commit;
-    cfn<void,address,u64,u64,bool> literal;
+    address literals;
     cfn<void,address,NativeReference> reference;
     TileBodyHost tile;
     cfn<AbiValueComponent,address,u64> call_component;
@@ -743,7 +750,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
     requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.literal) requires nonzero(scalar.reference)
+    requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
     requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset);
@@ -772,7 +779,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit) requires nonzero(host.scalar.local)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.call_component) requires nonzero(host.scalar.texture_offset)
-    requires nonzero(host.scalar.literal) requires nonzero(host.scalar.reference)
+    requires nonzero(host.scalar.reference)
     requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective);
 
 struct CustomRangeInput {
@@ -801,7 +808,7 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(scalar.addresses.values.ir.inspect) requires nonzero(scalar.addresses.values.location)
     requires nonzero(scalar.addresses.values.scalar)
     requires nonzero(scalar.local) requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.literal) requires nonzero(scalar.reference)
+    requires nonzero(scalar.reference)
     requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish)
     requires nonzero(scalar.call_component) requires nonzero(scalar.texture_offset);

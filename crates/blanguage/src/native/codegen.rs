@@ -16,7 +16,7 @@ mod custom_reduce;
 mod external;
 #[path="operands.rs"]
 mod operands;
-use operands::{AddressEncoding, Memory, MoveLocation};
+use operands::MoveLocation;
 #[path="packet.rs"]
 mod packet;
 #[path="program.rs"]
@@ -78,6 +78,20 @@ struct LiteralUse {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct LiteralUses {
+    data: *mut LiteralUse,
+    count: usize,
+    capacity: usize,
+}
+
+impl Drop for LiteralUses {
+    fn drop(&mut self) {
+        unsafe { release_literal_uses(self) }
+    }
+}
+
+#[repr(C)]
 struct TailStorage {
     image: *mut u8,
     regions: *mut super::Region,
@@ -129,8 +143,10 @@ struct CodeTail {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.x64_instruction::release_literal_uses"]
+    fn release_literal_uses(uses: &LiteralUses);
     #[link_name = "bootstrap.x64_instruction::finish_tail"]
-    fn finish_tail(end: usize, probe: usize, uses: *mut LiteralUse, use_count: usize,
+    fn finish_tail(end: usize, probe: usize, literals: &LiteralUses,
         context: *mut std::ffi::c_void, host: TailHost) -> CodeTail;
     #[link_name = "bootstrap.x64_instruction::emit_map_range"]
     fn emit_map_range(input: MapRangeInput, host: MapRangeHost) -> RangeBodyProduct;
@@ -242,7 +258,7 @@ struct Emitter<'a> {
     calls: Vec<Option<usize>>,
     operation_ranges: Vec<super::OperationRange>,
     function_abi: Option<super::FunctionAbi>,
-    literals: Vec<LiteralUse>,
+    literals: LiteralUses,
     registers: &'a [Scalar],
     tiles: &'a [Tile],
     range_origin: OperationOrigin,
@@ -261,7 +277,7 @@ impl Emitter<'_> {
         let mut output = TailOutput { image: &mut self.code, regions: Vec::new(), references: Vec::new() };
         unsafe {
             let tail = finish_tail(
-                function_end, self.probe, self.literals.as_mut_ptr(), self.literals.len(),
+                function_end, self.probe, &self.literals,
                 std::ptr::from_mut(&mut output).cast(),
                 TailHost { reserve: reserve_tail, probe: publish_probe_reference, literal: publish_literal_references },
             );
@@ -535,7 +551,7 @@ fn emit_map(
         calls: Vec::new(),
         operation_ranges: Vec::new(),
         function_abi: Some(super::FunctionAbi { definition: None, instance: None, ranges: Vec::new() }),
-        literals: Vec::new(),
+        literals: LiteralUses::default(),
         registers: &registers,
         tiles: &stage.tiles,
         range_origin: OperationOrigin {
