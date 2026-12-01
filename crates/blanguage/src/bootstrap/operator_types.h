@@ -224,12 +224,12 @@ enum ConversionAction:u32 {
 };
 enum ConversionOutcome:u32 { Registers=0; Constant=1; };
 struct ConversionInput {
-    ConversionMode mode; ScalarEncoding target; usize types; usize registers;
+    ConversionMode mode; u32 target; usize types; usize registers;
     address constants; usize constant_count; u32 constant_present;
 };
 struct ConversionEmitter {
     address context;
-    cfn<ScalarEncoding,address,usize,ConversionSource> ensures memory(read) source;
+    cfn<u32,address,usize,ConversionSource> ensures memory(read) source;
     cfn<void,address,u64> constant;
     cfn<usize,address,ConversionAction,usize> action;
 };
@@ -264,7 +264,7 @@ extern "C" MathOutcome expand_math(MathPath path,usize count,usize width,MathEmi
 // 4 logical not, 5 bit not. The identity plan returns the original value directly.
 enum ValueUnaryAction:u32 { BeginConstants=0; Proof=1; ConstantValue=2; Origin=3; Emit=4; };
 enum ValueUnaryOutcome:u32 { Registers=0; Constant=1; };
-struct ValueUnaryInput { u32 operation; u32 width; usize registers; address constants; usize constant_count; u32 constant_present; };
+struct ValueUnaryInput { u32 operation; u32 scalar; usize registers; address constants; usize constant_count; u32 constant_present; };
 struct ValueUnaryEmitter {
     address context;
     cfn<void,address,u64> constant;
@@ -277,7 +277,7 @@ extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,ValueUnary
 // Borrowed original operands and divisor fields remain alive during this call.
 struct BinaryWords { address constants; usize constant_count; usize registers; u32 constant_present; };
 struct ValueBinaryInput {
-    usize count; ScalarEncoding scalar; u32 operation; u32 comparison; u32 remainder;
+    usize count; u32 scalar; u32 operation; u32 comparison; u32 remainder;
     BinaryWords left; BinaryWords right; usize divisor_count; u32 divisors_present;
 };
 struct ValueDivisor { u32 constant; u64 bits; };
@@ -316,10 +316,9 @@ extern "C" u32 lower_source_binary(SourceBinaryInput input,SourceBinaryEmitter e
     requires nonzero(emitter.action) requires nonzero(emitter.reenter);
 
 
-struct WordScalar { u32 code; ScalarEncoding encoding; };
-struct WordComponent { WordScalar scalar; u32 offset; };
+struct WordComponent { u32 scalar; u32 offset; };
 struct WordConstants { u64 left; u64 right; u32 left_present; u32 right_present; };
-struct WordInput { usize components; u32 offset; WordScalar target; };
+struct WordInput { usize components; u32 offset; u32 target; };
 enum WordOperation:u32 { ShiftRight=0; And=1; ShiftLeft=2; Or=3; };
 enum WordAction:u32 {
     BeginComponent=0; Bitcast=1; Cast=2; CastKeepProof=3; Project=4; RightConstant=5;
@@ -333,7 +332,7 @@ struct WordEmitter {
     cfn<WordConstants,address> ensures memory(read) known;
     cfn<u32,address,WordStep> action;
 };
-extern "C" void lower_variant_component(WordScalar source,WordScalar target,usize index,WordEmitter emitter) on cpu
+extern "C" void lower_variant_component(u32 source,u32 target,usize index,WordEmitter emitter) on cpu
     requires nonzero(emitter.action);
 extern "C" void lower_variant_word(WordInput input,WordEmitter emitter) on cpu
     requires nonzero(emitter.component) requires nonzero(emitter.known) requires nonzero(emitter.action);

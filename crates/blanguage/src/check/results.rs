@@ -59,11 +59,11 @@ impl Builder<'_> {
     fn result_component(&mut self,value:&Value,index:usize,scalar:Scalar)->Value {
         let source=value.ty.components[index].0;
         let mut values=WordValues {builder:self,input:value,offset:0,current:None,right:None,joined:None};
-        unsafe {lower_variant_component(WordScalar::of(source),WordScalar::of(scalar),index,values.emitter())};
+        unsafe {lower_variant_component(source as u32,scalar as u32,index,values.emitter())};
         values.current.unwrap()
     }
     fn result_word(&mut self,value:&Value,offset:u32,scalar:Scalar)->Value {
-        let input=WordInput {components:value.ty.components.len(),offset,target:WordScalar::of(scalar)};
+        let input=WordInput {components:value.ty.components.len(),offset,target:scalar as u32};
         let mut values=WordValues {builder:self,input:value,offset,current:None,right:None,joined:None};
         unsafe {lower_variant_word(input,values.emitter())};
         values.current.unwrap()
@@ -120,14 +120,11 @@ impl Builder<'_> {
 
 
 #[repr(C)]
-struct WordScalar {code:u32,encoding:crate::builtin_types::ScalarEncoding}
-impl WordScalar {fn of(scalar:Scalar)->Self {Self {code:scalar as u32,encoding:scalar.into()}}}
-#[repr(C)]
-struct WordComponent {scalar:WordScalar,offset:u32}
+struct WordComponent {scalar:u32,offset:u32}
 #[repr(C)]
 struct WordConstants {left:Bits,right:Bits,left_present:u32,right_present:u32}
 #[repr(C)]
-struct WordInput {components:usize,offset:u32,target:WordScalar}
+struct WordInput {components:usize,offset:u32,target:u32}
 #[repr(u32)]
 #[derive(Clone,Copy)]
 enum WordOperation {ShiftRight,And,ShiftLeft,Or}
@@ -144,7 +141,7 @@ struct WordEmitter<'a,'w> {
 }
 unsafe extern "C" {
     #[link_name="bootstrap.operator_types::lower_variant_component"]
-    fn lower_variant_component(source:WordScalar,target:WordScalar,index:usize,emitter:WordEmitter<'_,'_>);
+    fn lower_variant_component(source:u32,target:u32,index:usize,emitter:WordEmitter<'_,'_>);
     #[link_name="bootstrap.operator_types::lower_variant_word"]
     fn lower_variant_word(input:WordInput,emitter:WordEmitter<'_,'_>);
 }
@@ -153,7 +150,7 @@ impl<'a,'w> WordValues<'a,'w> {
     fn emitter(&mut self)->WordEmitter<'a,'w> {WordEmitter {context:self,component:word_component,known:word_known,action:word_action}}
 }
 unsafe extern "C" fn word_component(context:*const WordValues<'_,'_>,index:usize)->WordComponent {
-    let input=unsafe {&*context}.input;let(scalar,offset)=input.ty.components[index];WordComponent {scalar:WordScalar::of(scalar),offset}
+    let input=unsafe {&*context}.input;let(scalar,offset)=input.ty.components[index];WordComponent {scalar:scalar as u32,offset}
 }
 unsafe extern "C" fn word_known(context:*const WordValues<'_,'_>)->WordConstants {
     let values=unsafe {&*context};

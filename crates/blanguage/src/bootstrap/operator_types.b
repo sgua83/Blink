@@ -2,6 +2,7 @@ module bootstrap.operator_types;
 import bootstrap.ir_dataflow;
 import bootstrap.c_function;
 import bootstrap.scalar_fold;
+import codec.builtin_type;
 import codec.type_layout;
 
 Plan decision(u32 status) on cpu {return Plan(status,0,0,0,0,0,0,0u64,0u64,0u64,0u64);}
@@ -802,9 +803,6 @@ extern "C" BitcastPlan bitcast_plan(BitcastSignature signature,usize count,addre
     }
     return result;
 }
-bool same_conversion_scalar(ScalarEncoding a,ScalarEncoding b) on cpu {
-    return a.kind==b.kind && a.width==b.width;
-}
 extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitter emitter) on cpu
     requires nonzero(emitter.source) requires nonzero(emitter.constant) requires nonzero(emitter.action) {
     bool constant=input.constant_present!=0;
@@ -815,11 +813,12 @@ extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitt
         return ConversionOutcome::Constant;
     }
     if (constant) {
+        ScalarEncoding target=scalar_encoding(input.target);
         emitter.action(emitter.context,ConversionAction::BeginConstants,0u64);
         while (index<input.constant_count) {
             u64 bits=unsafe_position<u64>(unsafe_address(address_bits(input.constants)+u64(index)*8u64));
-            ScalarEncoding source=emitter.source(emitter.context,index,ConversionSource::Type);
-            FoldedCast value=bootstrap.scalar_fold::cast(source,input.target,bits);
+            ScalarEncoding source=scalar_encoding(emitter.source(emitter.context,index,ConversionSource::Type));
+            FoldedCast value=bootstrap.scalar_fold::cast(source,target,bits);
             if (value.present==0) {
                 emitter.action(emitter.context,ConversionAction::DiscardConstants,0u64);constant=false;break;
             }
@@ -831,7 +830,7 @@ extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitt
         emitter.action(emitter.context,ConversionAction::CastProof,0u64);
         bool changed=false;index=0u64;
         while (index<input.types) {
-            if (!same_conversion_scalar(emitter.source(emitter.context,index,ConversionSource::Type),input.target)) {
+            if (emitter.source(emitter.context,index,ConversionSource::Type)!=input.target) {
                 changed=true;break;
             }
             index+=1u64;
@@ -840,7 +839,7 @@ extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitt
             usize emitted=emitter.action(emitter.context,ConversionAction::ConstantValue,0u64);
             index=0u64;
             while (index<emitted) {
-                if (!same_conversion_scalar(emitter.source(emitter.context,index,ConversionSource::Type),input.target)) {
+                if (emitter.source(emitter.context,index,ConversionSource::Type)!=input.target) {
                     emitter.action(emitter.context,ConversionAction::CastOrigin,index);
                 }
                 index+=1u64;
@@ -852,7 +851,7 @@ extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitt
     while (index<input.registers) {
         ConversionAction action=ConversionAction::Bitcast;
         if (input.mode==ConversionMode::Numeric) {
-            action=same_conversion_scalar(emitter.source(emitter.context,index,ConversionSource::Register),input.target)
+            action=emitter.source(emitter.context,index,ConversionSource::Register)==input.target
                 ? ConversionAction::Reuse : ConversionAction::Cast;
         }
         emitter.action(emitter.context,action,index);index+=1u64;
@@ -930,6 +929,7 @@ extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,ValueUnary
     requires nonzero(emitter.constant) requires nonzero(emitter.action) {
     if (input.constant_present!=0) {
         emitter.action(emitter.context,ValueUnaryAction::BeginConstants,0u64);
+        u32 width=scalar_storage_bits(input.scalar);
         UnaryOperation operation=UnaryOperation::Negate;
         if (input.operation==1) { operation=UnaryOperation::FloatNegate; }
         else if (input.operation==4) { operation=UnaryOperation::LogicalNot; }
@@ -937,7 +937,7 @@ extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,ValueUnary
         usize index=0u64;
         while (index<input.constant_count) {
             u64 bits=unsafe_position<u64>(unsafe_address(address_bits(input.constants)+u64(index)*8u64));
-            emitter.constant(emitter.context,bootstrap.scalar_fold::unary(operation,input.width,bits));
+            emitter.constant(emitter.context,bootstrap.scalar_fold::unary(operation,width,bits));
             index+=1u64;
         }
     }
@@ -983,6 +983,7 @@ FoldedCast numeric_binary_fold(u32 code,ScalarEncoding scalar,u64 left,u64 right
 extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBinaryEmitter emitter) on cpu
     requires nonzero(emitter.divisor)
     requires nonzero(emitter.constant) requires nonzero(emitter.action) {
+    ScalarEncoding scalar=scalar_encoding(input.scalar);
     bool folded=input.left.constant_present!=0 && input.right.constant_present!=0;
     usize index=0u64;
     if (folded) {
@@ -996,11 +997,11 @@ extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBi
             if (input.divisors_present!=0) {
                 ValueDivisor divisor=emitter.divisor(emitter.context,input.divisor_count==1u64 ? 0u64 : index);
                 if (divisor.constant!=0) {
-                    result=divide_integer(input.scalar.width,input.scalar.kind==ScalarKind::Signed,
+                    result=divide_integer(scalar.width,scalar.kind==ScalarKind::Signed,
                         left,divisor.bits,input.remainder);
                 }
                 else { result=FoldedCast(0u64,0); }
-            } else { result=numeric_binary_fold(input.operation,input.scalar,left,right); }
+            } else { result=numeric_binary_fold(input.operation,scalar,left,right); }
             if (result.present==0) {
                 emitter.action(emitter.context,ValueBinaryStep(ValueBinaryAction::DiscardConstants,0u64,0u64,0u64,0u64));
                 folded=false;break;
@@ -1033,14 +1034,14 @@ extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBi
         ValueBinaryAction action=ValueBinaryAction::Binary;
         if (input.divisors_present!=0) {
             ValueDivisor divisor=emitter.divisor(emitter.context,di);
-            if (input.scalar.kind==ScalarKind::Signed && divisor.constant!=0 &&
-                divisor.bits==(18446744073709551615u64 >> u64(64-input.scalar.width))) {
+            if (scalar.kind==ScalarKind::Signed && divisor.constant!=0 &&
+                divisor.bits==(18446744073709551615u64 >> u64(64-scalar.width))) {
                 action=input.remainder!=0 ? ValueBinaryAction::Zero : ValueBinaryAction::Negate;
             } else { action=input.remainder!=0 ? ValueBinaryAction::Remainder : ValueBinaryAction::Quotient; }
         }
         usize instruction=emitter.action(emitter.context,ValueBinaryStep(action,index,
             input.left.registers==1u64 ? 0u64 : index,input.right.registers==1u64 ? 0u64 : index,di));
-        if (input.scalar.kind==ScalarKind::Float) {
+        if (scalar.kind==ScalarKind::Float) {
             emitter.action(emitter.context,ValueBinaryStep(ValueBinaryAction::PreserveFloat,index,instruction,0u64,0u64));
         }
         index+=1u64;
@@ -1081,29 +1082,31 @@ extern "C" u32 lower_source_binary(SourceBinaryInput input,SourceBinaryEmitter e
 }
 
 
-WordScalar word_raw(WordScalar scalar) on cpu {
-    if (scalar.encoding.width==64) { return WordScalar(4,ScalarEncoding(ScalarKind::Unsigned,64)); }
-    return WordScalar(1,ScalarEncoding(ScalarKind::Unsigned,32));
+u32 word_raw(u32 width) on cpu {
+    return width==64 ? u32(BuiltinScalar::U64) : u32(BuiltinScalar::U32);
 }
-extern "C" void lower_variant_component(WordScalar source,WordScalar target,usize index,WordEmitter emitter) on cpu
+extern "C" void lower_variant_component(u32 source,u32 target,usize index,WordEmitter emitter) on cpu
     requires nonzero(emitter.action) {
-    emitter.action(emitter.context,WordStep(WordAction::BeginComponent,index,source.code,WordOperation::ShiftRight,0,0u64));
-    if (source.encoding.kind==ScalarKind::Float || target.encoding.kind==ScalarKind::Float) {
-        if (source.code==target.code) { return; }
-        if (source.encoding.kind==ScalarKind::Float) {
-            emitter.action(emitter.context,WordStep(WordAction::Bitcast,0u64,word_raw(source).code,WordOperation::ShiftRight,0,0u64));
+    emitter.action(emitter.context,WordStep(WordAction::BeginComponent,index,source,WordOperation::ShiftRight,0,0u64));
+    ScalarEncoding from=scalar_encoding(source);
+    ScalarEncoding into=scalar_encoding(target);
+    if (from.kind==ScalarKind::Float || into.kind==ScalarKind::Float) {
+        if (source==target) { return; }
+        if (from.kind==ScalarKind::Float) {
+            emitter.action(emitter.context,WordStep(WordAction::Bitcast,0u64,word_raw(from.width),WordOperation::ShiftRight,0,0u64));
         }
-        WordScalar raw=target.encoding.kind==ScalarKind::Float ? word_raw(target) : target;
-        emitter.action(emitter.context,WordStep(WordAction::Cast,0u64,raw.code,WordOperation::ShiftRight,0,0u64));
-        if (target.encoding.kind==ScalarKind::Float) {
-            emitter.action(emitter.context,WordStep(WordAction::Bitcast,0u64,target.code,WordOperation::ShiftRight,0,0u64));
+        u32 raw=into.kind==ScalarKind::Float ? word_raw(into.width) : target;
+        emitter.action(emitter.context,WordStep(WordAction::Cast,0u64,raw,WordOperation::ShiftRight,0,0u64));
+        if (into.kind==ScalarKind::Float) {
+            emitter.action(emitter.context,WordStep(WordAction::Bitcast,0u64,target,WordOperation::ShiftRight,0,0u64));
         }
         return;
     }
-    WordAction action=(source.code==3 && target.code==1)||(source.code==1 && target.code==3) ? WordAction::CastKeepProof : WordAction::Cast;
-    emitter.action(emitter.context,WordStep(action,0u64,target.code,WordOperation::ShiftRight,0,0u64));
+    WordAction action=(source==u32(BuiltinScalar::Bool) && target==u32(BuiltinScalar::U32))
+        || (source==u32(BuiltinScalar::U32) && target==u32(BuiltinScalar::Bool)) ? WordAction::CastKeepProof : WordAction::Cast;
+    emitter.action(emitter.context,WordStep(action,0u64,target,WordOperation::ShiftRight,0,0u64));
 }
-void emit_word_operation(WordOperation operation,WordScalar target,WordEmitter emitter) on cpu
+void emit_word_operation(WordOperation operation,u32 target,WordEmitter emitter) on cpu
     requires nonzero(emitter.known) requires nonzero(emitter.action) {
     WordConstants known=emitter.known(emitter.context);
     u32 present=known.left_present!=0 && known.right_present!=0 ? 1 : 0;
@@ -1113,53 +1116,56 @@ void emit_word_operation(WordOperation operation,WordScalar target,WordEmitter e
         if (operation==WordOperation::And) { code=14; }
         else if (operation==WordOperation::ShiftLeft) { code=17; }
         else if (operation==WordOperation::Or) { code=15; }
-        bits=numeric_binary_fold(code,target.encoding,known.left,known.right).bits;
+        bits=numeric_binary_fold(code,scalar_encoding(target),known.left,known.right).bits;
     }
-    emitter.action(emitter.context,WordStep(WordAction::Emit,0u64,target.code,operation,present,bits));
+    emitter.action(emitter.context,WordStep(WordAction::Emit,0u64,target,operation,present,bits));
 }
-void emit_word_slice(WordOperation operation,WordScalar target,u64 bits,bool needed,WordEmitter emitter) on cpu
+void emit_word_slice(WordOperation operation,u32 target,u64 bits,bool needed,WordEmitter emitter) on cpu
     requires nonzero(emitter.known) requires nonzero(emitter.action) {
-    emitter.action(emitter.context,WordStep(WordAction::Cast,0u64,target.code,WordOperation::ShiftRight,0,0u64));
+    emitter.action(emitter.context,WordStep(WordAction::Cast,0u64,target,WordOperation::ShiftRight,0,0u64));
     if (!needed) { return; }
-    emitter.action(emitter.context,WordStep(WordAction::RightConstant,0u64,target.code,WordOperation::ShiftRight,0,bits));
+    emitter.action(emitter.context,WordStep(WordAction::RightConstant,0u64,target,WordOperation::ShiftRight,0,bits));
     emit_word_operation(operation,target,emitter);
 }
 extern "C" void lower_variant_word(WordInput input,WordEmitter emitter) on cpu
     requires nonzero(emitter.component) requires nonzero(emitter.known) requires nonzero(emitter.action) {
-    WordScalar raw=word_raw(input.target);
-    u64 mask=18446744073709551615u64 >> u64(64-raw.encoding.width);
+    ScalarEncoding target=scalar_encoding(input.target);
+    u32 raw=word_raw(target.width);
+    u32 raw_width=scalar_storage_bits(raw);
+    u64 mask=18446744073709551615u64 >> u64(64-raw_width);
     usize index=0u64;
     while (index<input.components) {
         WordComponent source=emitter.component(emitter.context,index);
+        u32 source_width=scalar_storage_bits(source.scalar);
         u32 begin=max(input.offset,source.offset);
-        u32 end=min(input.offset+input.target.encoding.width/8,source.offset+source.scalar.encoding.width/8);
+        u32 end=min(input.offset+target.width/8,source.offset+source_width/8);
         if (begin<end) {
-            if (input.offset==source.offset && input.target.encoding.width==source.scalar.encoding.width) {
-                emitter.action(emitter.context,WordStep(WordAction::Project,index,input.target.code,WordOperation::ShiftRight,0,0u64));return;
+            if (input.offset==source.offset && target.width==source_width) {
+                emitter.action(emitter.context,WordStep(WordAction::Project,index,input.target,WordOperation::ShiftRight,0,0u64));return;
             }
-            WordScalar source_raw=word_raw(source.scalar);
-            emitter.action(emitter.context,WordStep(WordAction::Project,index,source_raw.code,WordOperation::ShiftRight,0,0u64));
+            u32 source_raw=word_raw(source_width);
+            emitter.action(emitter.context,WordStep(WordAction::Project,index,source_raw,WordOperation::ShiftRight,0,0u64));
             u64 right=u64((begin-source.offset)*8);
             emit_word_slice(WordOperation::ShiftRight,source_raw,right,right!=0u64,emitter);
-            u64 selected=mask >> u64(raw.encoding.width-(end-begin)*8);
+            u64 selected=mask >> u64(raw_width-(end-begin)*8);
             emit_word_slice(WordOperation::And,raw,selected,selected!=mask,emitter);
             u64 left=u64((begin-input.offset)*8);
             emit_word_slice(WordOperation::ShiftLeft,raw,left,left!=0u64,emitter);
-            emitter.action(emitter.context,WordStep(WordAction::Cast,0u64,raw.code,WordOperation::ShiftRight,0,0u64));
-            if (emitter.action(emitter.context,WordStep(WordAction::TakeJoined,0u64,raw.code,WordOperation::ShiftRight,0,0u64))!=0) {
+            emitter.action(emitter.context,WordStep(WordAction::Cast,0u64,raw,WordOperation::ShiftRight,0,0u64));
+            if (emitter.action(emitter.context,WordStep(WordAction::TakeJoined,0u64,raw,WordOperation::ShiftRight,0,0u64))!=0) {
                 emit_word_operation(WordOperation::Or,raw,emitter);
             }
-            emitter.action(emitter.context,WordStep(WordAction::Accumulate,0u64,raw.code,WordOperation::ShiftRight,0,0u64));
+            emitter.action(emitter.context,WordStep(WordAction::Accumulate,0u64,raw,WordOperation::ShiftRight,0,0u64));
         }
         index+=1u64;
     }
-    if (emitter.action(emitter.context,WordStep(WordAction::TakeAccumulated,0u64,raw.code,WordOperation::ShiftRight,0,0u64))==0) {
-        emitter.action(emitter.context,WordStep(WordAction::Zero,0u64,raw.code,WordOperation::ShiftRight,0,0u64));
+    if (emitter.action(emitter.context,WordStep(WordAction::TakeAccumulated,0u64,raw,WordOperation::ShiftRight,0,0u64))==0) {
+        emitter.action(emitter.context,WordStep(WordAction::Zero,0u64,raw,WordOperation::ShiftRight,0,0u64));
     }
-    emitter.action(emitter.context,WordStep(WordAction::FinalComponent,0u64,input.target.code,WordOperation::ShiftRight,0,0u64));
-    if (input.target.encoding.kind==ScalarKind::Unsigned || input.target.encoding.kind==ScalarKind::Signed) {
-        if (emitter.action(emitter.context,WordStep(WordAction::NonzeroBytes,0u64,input.target.code,WordOperation::ShiftRight,0,0u64))!=0) {
-            emitter.action(emitter.context,WordStep(WordAction::MarkNonzero,0u64,input.target.code,WordOperation::ShiftRight,0,0u64));
+    emitter.action(emitter.context,WordStep(WordAction::FinalComponent,0u64,input.target,WordOperation::ShiftRight,0,0u64));
+    if (target.kind==ScalarKind::Unsigned || target.kind==ScalarKind::Signed) {
+        if (emitter.action(emitter.context,WordStep(WordAction::NonzeroBytes,0u64,input.target,WordOperation::ShiftRight,0,0u64))!=0) {
+            emitter.action(emitter.context,WordStep(WordAction::MarkNonzero,0u64,input.target,WordOperation::ShiftRight,0,0u64));
         }
     }
 }

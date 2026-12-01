@@ -512,13 +512,13 @@ enum ConversionAction { DiscardConstants,CastProof,BitcastProof,ConstantValue,Ca
 enum ConversionOutcome { Registers,Constant }
 #[repr(C)]
 struct ConversionInput {
-    mode:ConversionMode,target:crate::builtin_types::ScalarEncoding,types:usize,registers:usize,
+    mode:ConversionMode,target:u32,types:usize,registers:usize,
     constants:*const Bits,constant_count:usize,constant_present:u32,
 }
 #[repr(C)]
 struct ConversionEmitter<'a,'w> {
     context:*mut ConversionValues<'a,'w>,
-    source:unsafe extern "C" fn(*const ConversionValues<'a,'w>,usize,ConversionSource)->crate::builtin_types::ScalarEncoding,
+    source:unsafe extern "C" fn(*const ConversionValues<'a,'w>,usize,ConversionSource)->u32,
     constant:unsafe extern "C" fn(*mut ConversionValues<'a,'w>,Bits),
     action:unsafe extern "C" fn(*mut ConversionValues<'a,'w>,ConversionAction,usize)->usize,
 }
@@ -537,12 +537,12 @@ impl ConversionValues<'_,'_> {
         self.builder.code.len()-self.first
     }
 }
-unsafe extern "C" fn conversion_source(context:*const ConversionValues<'_,'_>,index:usize,source:ConversionSource)->crate::builtin_types::ScalarEncoding {
+unsafe extern "C" fn conversion_source(context:*const ConversionValues<'_,'_>,index:usize,source:ConversionSource)->u32 {
     let values=unsafe { &*context };
-    match source {
+    (match source {
         ConversionSource::Type=>values.input.ty.components[index].0,
         ConversionSource::Register=>values.builder.registers[values.input.regs[index]],
-    }.into()
+    }) as u32
 }
 unsafe extern "C" fn conversion_constant(context:*mut ConversionValues<'_,'_>,bits:Bits) {
     unsafe { &mut *context }.constant.as_mut().unwrap().push(bits);
@@ -597,7 +597,7 @@ impl Builder<'_> {
     fn convert_value(&mut self,mode:ConversionMode,input:Value,target:Scalar)->Value {
         let constants=input.constant.as_deref();
         let fact=ConversionInput {
-            mode,target:target.into(),types:input.ty.components.len(),registers:input.regs.len(),
+            mode,target:target as u32,types:input.ty.components.len(),registers:input.regs.len(),
             constants:constants.map_or(std::ptr::null(),|bits|bits.as_ptr()),
             constant_count:constants.map_or(0,|bits|bits.len()),constant_present:u32::from(constants.is_some()),
         };
@@ -768,7 +768,7 @@ enum ValueUnaryAction { BeginConstants,Proof,ConstantValue,Origin,Emit }
 #[repr(u32)]
 enum ValueUnaryOutcome { Registers,Constant }
 #[repr(C)]
-struct ValueUnaryInput { operation:u32,width:u32,registers:usize,constants:*const Bits,constant_count:usize,constant_present:u32 }
+struct ValueUnaryInput { operation:u32,scalar:u32,registers:usize,constants:*const Bits,constant_count:usize,constant_present:u32 }
 #[repr(C)]
 struct ValueUnaryEmitter<'a,'w> {
     context:*mut UnaryValues<'a,'w>,
@@ -825,7 +825,7 @@ impl Builder<'_> {
         let Some(operation)=rule.instruction else {return Ok(input);};
         let scalar=input.ty.components[0].0;
         let bits=input.constant.as_deref();
-        let facts=ValueUnaryInput { operation:rule.code,width:scalar.bit_width(),registers:input.regs.len(),
+        let facts=ValueUnaryInput { operation:rule.code,scalar:scalar as u32,registers:input.regs.len(),
             constants:bits.map_or(std::ptr::null(),|bits|bits.as_ptr()),constant_count:bits.map_or(0,|bits|bits.len()),
             constant_present:u32::from(bits.is_some()) };
         let mut values=UnaryValues {builder:self,input:Some(input),operation,scalar,constant:None,source_bits:None,
@@ -862,7 +862,7 @@ impl BinaryWords {
 }
 #[repr(C)]
 struct ValueBinaryInput {
-    count:usize,scalar:crate::builtin_types::ScalarEncoding,operation:u32,comparison:u32,remainder:u32,
+    count:usize,scalar:u32,operation:u32,comparison:u32,remainder:u32,
     left:BinaryWords,right:BinaryWords,divisor_count:usize,divisors_present:u32,
 }
 #[repr(C)]
@@ -997,7 +997,7 @@ unsafe extern "C" fn binary_action(context:*mut BinaryValues<'_,'_>,step:ValueBi
 impl Builder<'_> {
     pub(super) fn numeric_binary_value(&mut self,name:&str,ty:Ty,a:&Value,b:&Value,scalar:Scalar,comparison:bool,
         operation:Option<BinaryOp>,literal:bool,divisors:Option<Vec<IntegerDivisor>>,generated_origin:Option<Arc<GeneratedOrigin>>)->Value {
-        let input=ValueBinaryInput {count:ty.components.len(),scalar:scalar.into(),operation:operation.map(binary_code).unwrap_or(0),
+        let input=ValueBinaryInput {count:ty.components.len(),scalar:scalar as u32,operation:operation.map(binary_code).unwrap_or(0),
             comparison:u32::from(comparison),remainder:u32::from(name=="%"),left:BinaryWords::of(a),right:BinaryWords::of(b),
             divisor_count:divisors.as_ref().map_or(0,|divisors|divisors.len()),divisors_present:u32::from(divisors.is_some())};
         let mut values=BinaryValues {builder:self,name,left:a,right:b,scalar,comparison,operation,literal,ty:Some(ty),divisors,generated_origin,
