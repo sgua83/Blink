@@ -10,10 +10,37 @@ struct BldataWire {
     LittleEndianWord magic_low; LittleEndianWord magic_high; LittleEndianWord version;
     LittleEndianWord count; LittleEndianWord stride; LittleEndianWord steps;
 };
-enum BldataStatus : u32 { Valid = 0; Magic = 1; Version = 2; };
+enum BldataStatus : u32 { Valid=0; Magic=1; Version=2; Binding=3; Stride=4; Short=5; Extra=6; Platform=7; };
 struct BldataHeader { BldataStatus status; u32 count; u32 stride; };
 extern "C" BldataHeader decode_bldata_header(read BldataWire bytes) on cpu;
 extern "C" void encode_bldata_header(write BldataWire bytes, u32 count, u32 stride, u32 steps) on cpu;
+
+enum BldataLengthKind : u32 { Error=0; Unknown=1; Disk=2; };
+struct BldataLength { u64 bytes; BldataLengthKind kind; };
+struct BldataLayout { u32 valid; u32 stride; };
+enum BldataTail : u32 { Error=0; End=1; Extra=2; };
+
+struct BldataInput {
+    address context;
+    cfn<u32,address,address,u64> read_exact;
+    cfn<BldataLayout,address> layout;
+    cfn<BldataLength,address> length;
+    cfn<address,address,u32> allocate;
+    cfn<BldataTail,address> tail;
+};
+struct BldataOutput {
+    address context;
+    cfn<u32,address,address,u64> write_all;
+    cfn<u32,address> flush;
+};
+
+// The input lends its initialized word storage through the end of this call.
+extern "C" BldataStatus read_bldata(BldataInput host, u32 little_endian) on cpu
+    requires nonzero(host.read_exact) requires nonzero(host.layout) requires nonzero(host.length)
+    requires nonzero(host.allocate) requires nonzero(host.tail);
+extern "C" u32 write_bldata(BldataOutput host, u32 count, u32 stride, u32 steps,
+    address words, u32 little_endian) on cpu
+    requires nonzero(host.write_all) requires nonzero(host.flush);
 
 struct BltexPiece { LittleEndianWord low; LittleEndianWord high; u32 read; };
 enum BltexStatus : u32 { Valid = 0; Input = 1; Magic = 2; Version = 3; Dimension = 4; };

@@ -114,25 +114,135 @@ pub struct DatasetMemory {
     pub capacity_bytes: u64,
 }
 
-const BLDATA_HEADER_BYTES: usize = 24;
-
-#[allow(dead_code)] // Produced by the B header decoder.
+#[allow(dead_code)] // Produced by the B file reader.
 #[repr(u32)]
-enum BldataStatus { Valid, Magic, Version }
+enum BldataStatus { Valid, Magic, Version, Binding, Stride, Short, Extra, Platform }
+
+#[repr(u32)]
+enum BldataLengthKind { Error, Unknown, Disk }
 
 #[repr(C)]
-struct BldataHeader {
-    status: BldataStatus,
-    count: u32,
-    stride: u32,
+struct BldataLength { bytes: u64, kind: BldataLengthKind }
+
+#[repr(C)]
+struct BldataLayout { valid: u32, stride: u32 }
+
+#[repr(u32)]
+enum BldataTail { Error, End, Extra }
+
+type DataFileSlot = *mut std::ffi::c_void;
+type DataFileError = Box<dyn std::error::Error + Send + Sync>;
+
+#[repr(C)]
+struct BldataInput {
+    context: DataFileSlot,
+    read_exact: unsafe extern "C-unwind" fn(DataFileSlot, *mut u8, usize) -> u32,
+    layout: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLayout,
+    length: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLength,
+    allocate: unsafe extern "C-unwind" fn(DataFileSlot, u32) -> *mut u8,
+    tail: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataTail,
 }
 
-unsafe extern "C" {
-    #[link_name = "codec.value_format::decode_bldata_header"]
-    fn decode_bldata_header(bytes: &[u8; BLDATA_HEADER_BYTES]) -> BldataHeader;
+#[repr(C)]
+struct BldataOutput {
+    context: DataFileSlot,
+    write_all: unsafe extern "C-unwind" fn(DataFileSlot, *const u8, usize) -> u32,
+    flush: unsafe extern "C-unwind" fn(DataFileSlot) -> u32,
+}
 
-    #[link_name = "codec.value_format::encode_bldata_header"]
-    fn encode_bldata_header(bytes: *mut [u8; BLDATA_HEADER_BYTES], count: u32, stride: u32, steps: u32);
+unsafe extern "C-unwind" {
+    #[link_name = "codec.value_format::read_bldata"]
+    fn read_bldata(input: BldataInput, little_endian: u32) -> BldataStatus;
+
+    #[link_name = "codec.value_format::write_bldata"]
+    fn write_bldata(output: BldataOutput, count: u32, stride: u32, steps: u32,
+        words: *const u32, little_endian: u32) -> u32;
+}
+
+struct DataFileInput<'a> {
+    file: std::fs::File,
+    program: &'a dyn ProgramInterface,
+    binding: usize,
+    ty: Option<&'a Ty>,
+    data: Option<Dataset>,
+    failure: Option<DataFileError>,
+}
+
+struct DataFileOutput {
+    file: std::io::BufWriter<std::fs::File>,
+    failure: Option<std::io::Error>,
+}
+
+// Every span is borrowed synchronously from the B header or the original Dataset.
+unsafe extern "C-unwind" fn bldata_read_exact(context: DataFileSlot, out: *mut u8, length: usize) -> u32 {
+    use std::io::Read;
+    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
+    let target = unsafe { std::slice::from_raw_parts_mut(out, length) };
+    input.failure = input.file.read_exact(target).err().map(Into::into);
+    u32::from(input.failure.is_none())
+}
+
+unsafe extern "C-unwind" fn bldata_read_layout(context: DataFileSlot) -> BldataLayout {
+    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
+    match input.program.buffers().get(input.binding) {
+        Some(binding) => {
+            let ty = &binding.ty;
+            input.ty = Some(ty);
+            BldataLayout { valid: 1, stride: blanguage::ir::align_up(ty.size, ty.align) }
+        }
+        None => BldataLayout { valid: 0, stride: 0 },
+    }
+}
+
+unsafe extern "C-unwind" fn bldata_read_length(context: DataFileSlot) -> BldataLength {
+    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
+    match disk_file_length(&input.file) {
+        Ok(Some(bytes)) => BldataLength { bytes, kind: BldataLengthKind::Disk },
+        Ok(None) => BldataLength { bytes: 0, kind: BldataLengthKind::Unknown },
+        Err(failure) => {
+            input.failure = Some(failure.into());
+            BldataLength { bytes: 0, kind: BldataLengthKind::Error }
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn bldata_allocate(context: DataFileSlot, count: u32) -> *mut u8 {
+    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
+    match Dataset::with_type(input.ty.unwrap().clone(), count) {
+        Ok(data) => input.data.insert(data).words.as_mut_ptr().cast(),
+        Err(failure) => {
+            input.failure = Some(failure);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn bldata_read_tail(context: DataFileSlot) -> BldataTail {
+    use std::io::Read;
+    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
+    match input.file.read(&mut [0u8; 1]) {
+        Ok(0) => BldataTail::End,
+        Ok(_) => BldataTail::Extra,
+        Err(failure) => {
+            input.failure = Some(failure.into());
+            BldataTail::Error
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn bldata_write_all(context: DataFileSlot, bytes: *const u8, length: usize) -> u32 {
+    use std::io::Write;
+    let output = unsafe { &mut *context.cast::<DataFileOutput>() };
+    let source = unsafe { std::slice::from_raw_parts(bytes, length) };
+    output.failure = output.file.write_all(source).err();
+    u32::from(output.failure.is_none())
+}
+
+unsafe extern "C-unwind" fn bldata_flush(context: DataFileSlot) -> u32 {
+    use std::io::Write;
+    let output = unsafe { &mut *context.cast::<DataFileOutput>() };
+    output.failure = output.file.flush().err();
+    u32::from(output.failure.is_none())
 }
 
 pub struct Dataset {
@@ -213,66 +323,45 @@ impl Dataset {
         binding: usize,
         path: &std::path::Path,
     ) -> Result<Self> {
-        use std::io::Read;
-        let mut input = std::fs::File::open(path)?;
-        let mut bytes = [0u8; BLDATA_HEADER_BYTES];
-        input.read_exact(&mut bytes)?;
-        let header = unsafe { decode_bldata_header(&bytes) };
-        match header.status {
-            BldataStatus::Valid => (),
-            BldataStatus::Magic => return Err(error("不是 BLDATA 数据")),
-            BldataStatus::Version => return Err(error("不支持的 BLDATA 版本")),
-        }
-        let ty = &program.buffers().get(binding)
-            .ok_or_else(|| error("数据绑定编号越界"))?.ty;
-        if header.stride != blanguage::ir::align_up(ty.size, ty.align) {
-            return Err(error("BLDATA 步长与编译布局不一致"));
-        }
-        let length = header.stride as usize * header.count as usize;
-        let file_bytes = disk_file_length(&input)?;
-        if file_bytes.is_some_and(|bytes| bytes < BLDATA_HEADER_BYTES as u64 + length as u64) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer",
-            ).into());
-        }
-        let mut data = Self::with_type(ty.clone(), header.count)?;
-        // 已初始化的原字存储覆盖完整逻辑载荷；末字未读填充保持零。
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(data.words.as_mut_ptr().cast::<u8>(), length)
+        let mut input = DataFileInput {
+            file: std::fs::File::open(path)?, program, binding, ty: None, data: None, failure: None,
         };
-        input.read_exact(bytes)?;
-        for word in &mut data.words {
-            *word = u32::from_le(*word);
+        let host = BldataInput {
+            context: std::ptr::from_mut(&mut input).cast(),
+            read_exact: bldata_read_exact,
+            layout: bldata_read_layout,
+            length: bldata_read_length,
+            allocate: bldata_allocate,
+            tail: bldata_read_tail,
+        };
+        match unsafe { read_bldata(host, u32::from(cfg!(target_endian = "little"))) } {
+            BldataStatus::Valid => Ok(input.data.unwrap()),
+            BldataStatus::Magic => Err(error("不是 BLDATA 数据")),
+            BldataStatus::Version => Err(error("不支持的 BLDATA 版本")),
+            BldataStatus::Binding => Err(error("数据绑定编号越界")),
+            BldataStatus::Stride => Err(error("BLDATA 步长与编译布局不一致")),
+            BldataStatus::Extra => Err(error("BLDATA 包含未声明的记录")),
+            BldataStatus::Short => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer",
+            ).into()),
+            BldataStatus::Platform => Err(input.failure.unwrap()),
         }
-        let mut trailing = [0u8; 1];
-        if input.read(&mut trailing)? != 0 {
-            return Err(error("BLDATA 包含未声明的记录"));
-        }
-        Ok(data)
     }
     pub fn write_data(&self, path: &std::path::Path, steps: u32) -> Result<()> {
-        use std::io::Write;
-        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut header = std::mem::MaybeUninit::<[u8; BLDATA_HEADER_BYTES]>::uninit();
-        // The B codec writes the entire fixed header before it returns.
-        let header = unsafe {
-            encode_bldata_header(header.as_mut_ptr(), self.count, self.stride, steps);
-            header.assume_init()
+        let mut output = DataFileOutput {
+            file: std::io::BufWriter::new(std::fs::File::create(path)?),
+            failure: None,
         };
-        file.write_all(&header)?;
-        let length = self.stride as usize * self.count as usize;
-        if cfg!(target_endian = "little") {
-            // 原字存储已是文件字节序；只交付逻辑载荷，不包含末字额外填充。
-            let bytes = unsafe {
-                std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), length)
-            };
-            file.write_all(bytes)?;
-        } else {
-            for (index, word) in self.words.iter().enumerate() {
-                file.write_all(&word.to_le_bytes()[..(length - index * 4).min(4)])?;
-            }
-        }
-        file.flush()?;
+        let host = BldataOutput {
+            context: std::ptr::from_mut(&mut output).cast(),
+            write_all: bldata_write_all,
+            flush: bldata_flush,
+        };
+        let ok = unsafe {
+            write_bldata(host, self.count, self.stride, steps, self.words.as_ptr(),
+                u32::from(cfg!(target_endian = "little")))
+        };
+        if ok == 0 { return Err(output.failure.unwrap().into()); }
         Ok(())
     }
     pub fn words(&self) -> &[u32] {

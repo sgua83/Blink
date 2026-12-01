@@ -29,6 +29,62 @@ extern "C" void encode_bldata_header(write BldataWire bytes, u32 count, u32 stri
         encode_le_word(count), encode_le_word(stride), encode_le_word(steps));
 }
 
+extern "C" BldataStatus read_bldata(BldataInput host, u32 little_endian) on cpu
+    requires nonzero(host.read_exact) requires nonzero(host.layout) requires nonzero(host.length)
+    requires nonzero(host.allocate) requires nonzero(host.tail) {
+    LittleEndianWord zero = encode_le_word(0);
+    BldataWire bytes = BldataWire(zero, zero, zero, zero, zero, zero);
+    u64 head = size_of<BldataWire>();
+    if (host.read_exact(host.context, address_of(bytes), head) == 0) { return BldataStatus::Platform; }
+    BldataHeader header = decode_bldata_header(unsafe_position<BldataWire>(address_of(bytes)));
+    if (header.status != BldataStatus::Valid) { return header.status; }
+
+    BldataLayout layout = host.layout(host.context);
+    if (layout.valid == 0) { return BldataStatus::Binding; }
+    if (layout.stride != header.stride) { return BldataStatus::Stride; }
+    u64 length = u64(header.stride) * u64(header.count);
+    BldataLength file = host.length(host.context);
+    if (file.kind == BldataLengthKind::Error) { return BldataStatus::Platform; }
+    if (file.kind == BldataLengthKind::Disk && file.bytes < head + length) { return BldataStatus::Short; }
+
+    address payload = host.allocate(host.context, header.count);
+    if (payload == address()) { return BldataStatus::Platform; }
+    if (host.read_exact(host.context, payload, length) == 0) { return BldataStatus::Platform; }
+    if (little_endian == 0) {
+        u64 at = 0u64;
+        while (at < length) {
+            address word = unsafe_address(address_bits(payload) + at);
+            unsafe_position<u32>(word) = decode_le_word(unsafe_position<LittleEndianWord>(word));
+            at += 4u64;
+        }
+    }
+    BldataTail tail = host.tail(host.context);
+    if (tail == BldataTail::Error) { return BldataStatus::Platform; }
+    if (tail == BldataTail::Extra) { return BldataStatus::Extra; }
+    return BldataStatus::Valid;
+}
+
+extern "C" u32 write_bldata(BldataOutput host, u32 count, u32 stride, u32 steps,
+    address words, u32 little_endian) on cpu
+    requires nonzero(host.write_all) requires nonzero(host.flush) {
+    BldataWire bytes;
+    encode_bldata_header(bytes, count, stride, steps);
+    if (host.write_all(host.context, address_of(bytes), size_of<BldataWire>()) == 0) { return 0; }
+    u64 length = u64(count) * u64(stride);
+    if (little_endian != 0) {
+        if (host.write_all(host.context, words, length) == 0) { return 0; }
+    } else {
+        u64 at = 0u64;
+        while (at < length) {
+            address word = unsafe_address(address_bits(words) + at);
+            LittleEndianWord encoded = encode_le_word(unsafe_position<u32>(word));
+            if (host.write_all(host.context, address_of(encoded), min(4u64, length - at)) == 0) { return 0; }
+            at += 4u64;
+        }
+    }
+    return host.flush(host.context);
+}
+
 const u32 BLTEX_MAGIC_LOW = 0x45544c42;
 const u32 BLTEX_MAGIC_HIGH = 0x00000058;
 
