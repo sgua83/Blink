@@ -182,7 +182,7 @@ impl<T> Visibility for (T, crate::ast::Source, String, Arc<[String]>) {
     fn is_public(&self) -> bool { self.1.path.extension().is_some_and(|extension| extension == "h") }
 }
 
-unsafe extern "C" fn import_name(imports: *const c_void, index: u64) -> Bytes {
+pub(crate) unsafe extern "C" fn import_name(imports: *const c_void, index: u64) -> Bytes {
     Bytes::new(unsafe { &*imports.cast::<String>().add(index as usize) })
 }
 
@@ -190,11 +190,22 @@ unsafe extern "C" fn visible<T: Visibility>(value: Address) -> u32 {
     u32::from(unsafe { &*value.cast::<T>() }.is_public())
 }
 
+#[repr(C)]
+pub(crate) struct ResolutionCatalog<'a> {
+    catalog: &'a Catalog,
+    visible: unsafe extern "C" fn(Address) -> u32,
+}
+
 impl<T: Visibility> Directory<T> {
+    pub(crate) fn resolution_catalog(&self) -> ResolutionCatalog<'_> {
+        ResolutionCatalog { catalog: &self.catalog, visible: visible::<T> }
+    }
+
     pub(crate) fn resolve(&self, name: &str, module: &str, imports: &[String]) -> NameResolution {
+        let directory = self.resolution_catalog();
         let result = unsafe {
-            resolve(&self.catalog, Bytes::new(name), Bytes::new(module), imports.as_ptr().cast(),
-                imports.len() as u64, import_name, visible::<T>)
+            resolve(directory.catalog, Bytes::new(name), Bytes::new(module), imports.as_ptr().cast(),
+                imports.len() as u64, import_name, directory.visible)
         };
         match result.count {
             0 => NameResolution::Missing,

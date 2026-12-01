@@ -1,5 +1,6 @@
 //! 构建输入只交接已消费的声明与实际实现；COFF和入口映像共用同一编码。
 use super::{ByteField, UsedDeclarations, UsedDeclarationIter, hash, Result};
+use crate::{frontend::declarations::{ResolutionCatalog, import_name}, names::Bytes};
 use std::{ffi::c_void, io::Error, ptr};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Declaration {
@@ -92,35 +93,28 @@ struct FunctionReference {
     execution: u32,
 }
 
-#[repr(u32)]
-#[allow(dead_code)] // The B identity producer chooses the actual namespace.
-enum ReferenceQuery { Value, Record, TypeSet }
-
-#[repr(u32)]
-enum NameQuery { Missing, Unique, Ambiguous }
-
 #[repr(C)]
-struct ReferenceHost {
+struct ReferenceHost<'a> {
     symbol_stream: *mut c_void,
     declaration_stream: *mut c_void,
     context: *const c_void,
     next_symbol: unsafe extern "C" fn(*mut c_void) -> ByteField,
     next_declaration: unsafe extern "C" fn(*mut c_void) -> ReferenceKey,
-    name: NameField,
+    name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
     symbol: unsafe extern "C" fn(*const c_void, ByteField) -> CompiledSymbol,
     requirement: unsafe extern "C" fn(*const c_void, ByteField, ByteField) -> u32,
     function: unsafe extern "C" fn(*const c_void, ByteField) -> FunctionReference,
     record: unsafe extern "C" fn(*const c_void, ByteField) -> ByteField,
     type_set: unsafe extern "C" fn(*const c_void, ByteField) -> ByteField,
     contract: unsafe extern "C" fn(*const c_void, ByteField, ByteField) -> ByteField,
-    query: unsafe extern "C" fn(*const c_void, *mut hash::Digest, ReferenceKey, ReferenceQuery),
+    value_names: ResolutionCatalog<'a>,
+    record_names: ResolutionCatalog<'a>,
+    type_set_names: ResolutionCatalog<'a>,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_digest::dependency_digest"]
-    fn dependency_digest(declaration_count: usize, imported: u32, host: ReferenceHost, output: &mut [u8; 32]);
-    #[link_name = "bootstrap.build_digest::digest_name_resolution"]
-    fn digest_name_resolution(state: *mut hash::Digest, resolution: NameQuery, name: ByteField);
+    fn dependency_digest(declaration_count: usize, imported: u32, host: ReferenceHost<'_>, output: &mut [u8; 32]);
 }
 
 type NameField = unsafe extern "C" fn(*const c_void, usize) -> ByteField;
@@ -228,28 +222,9 @@ unsafe extern "C" fn reference_contract(context: *const c_void, provider: ByteFi
         .map_or(ABSENT, |bytes| bytes.as_slice().into())
 }
 
-unsafe extern "C" fn reference_query(context: *const c_void, digest: *mut hash::Digest, key: ReferenceKey, query: ReferenceQuery) {
-    use crate::frontend::NameResolution;
-    let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
-    let (name, module) = unsafe { (reference_text(&key.name), reference_text(&key.module_name)) };
-    let imports = unsafe { std::slice::from_raw_parts(key.imports.cast::<String>(), key.import_count) };
-    let declarations = source.declarations;
-    let result = match query {
-        ReferenceQuery::Value => declarations.resolve(name, module, imports, true),
-        ReferenceQuery::Record => declarations.resolve(name, module, imports, false),
-        ReferenceQuery::TypeSet => declarations.resolve_type_set(name, module, imports)
-            .map_or(NameResolution::Missing, NameResolution::Unique),
-    };
-    let (resolution, name) = match &result {
-        NameResolution::Missing => (NameQuery::Missing, ABSENT),
-        NameResolution::Unique(name) => (NameQuery::Unique, name.as_bytes().into()),
-        NameResolution::Ambiguous => (NameQuery::Ambiguous, ABSENT),
-    };
-    unsafe { digest_name_resolution(digest, resolution, name) }
-}
-
-fn reference_host<'symbol, 'declaration, S, D>(sources: &ReferenceSources<'_>, symbols: &mut S, used: &mut D)
-    -> ReferenceHost
+fn reference_host<'a, 'symbol, 'declaration, S, D>(
+    sources: &'a ReferenceSources<'_>, symbols: &mut S, used: &mut D,
+) -> ReferenceHost<'a>
 where
     S: Iterator<Item = &'symbol str>,
     D: Iterator<Item = &'declaration Declaration>,
@@ -260,14 +235,16 @@ where
         context: ptr::from_ref(sources).cast(),
         next_symbol: next_symbol::<S>,
         next_declaration: next_declaration::<D>,
-        name: name_field,
+        name: import_name,
         symbol: reference_symbol,
         requirement: reference_requirement,
         function: reference_function,
         record: reference_record,
         type_set: reference_type_set,
         contract: reference_contract,
-        query: reference_query,
+        value_names: sources.declarations.functions.resolution_catalog(),
+        record_names: sources.declarations.records.resolution_catalog(),
+        type_set_names: sources.declarations.type_sets.resolution_catalog(),
     }
 }
 
@@ -296,9 +273,9 @@ struct ObjectReuse {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_digest::matches_dependency_reuse"]
-    fn matches_dependency_reuse(declarations: usize, imported: u32, host: ReferenceHost, expected: &[u8; 32]) -> bool;
+    fn matches_dependency_reuse(declarations: usize, imported: u32, host: ReferenceHost<'_>, expected: &[u8; 32]) -> bool;
     #[link_name = "bootstrap.build_digest::matches_object_reuse"]
-    fn matches_object_reuse(declarations: usize, imported: u32, host: ReferenceHost, reuse: ObjectReuse) -> u32;
+    fn matches_object_reuse(declarations: usize, imported: u32, host: ReferenceHost<'_>, reuse: ObjectReuse) -> u32;
 }
 
 struct RuntimeDigest<'a> {

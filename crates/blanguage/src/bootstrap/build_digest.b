@@ -225,7 +225,7 @@ void digest_reference_name(inout DigestState state, u64 key_length, u32 tag, Dig
     digest_field(state, name);
 }
 
-extern "C" void digest_name_resolution(inout DigestState state, u32 resolution, DigestField name) on cpu {
+void digest_name_resolution(inout DigestState state, u32 resolution, DigestField name) on cpu {
     u8 status = u8(resolution);
     if (status == u8(1)) {
         digest_length(state, 9u64 + name.length);
@@ -249,7 +249,9 @@ const u32 DECL_COMPILED_CONTRACT = 8;
 
 void digest_reference(inout DigestState state, ReferenceKey key, u32 imported, ReferenceHost host) on cpu
     requires nonzero(host.name) requires nonzero(host.function) requires nonzero(host.record)
-    requires nonzero(host.type_set) requires nonzero(host.contract) requires nonzero(host.query) {
+    requires nonzero(host.type_set) requires nonzero(host.contract)
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) {
     u64 key_length = 12u64 + key.name.length;
     if (key.tag >= DECL_VALUE_NAME && key.tag <= DECL_TYPE_SET_NAME) {
         key_length += 16u64 + key.module_name.length;
@@ -263,13 +265,17 @@ void digest_reference(inout DigestState state, ReferenceKey key, u32 imported, R
         digest_length(state, key.import_count);
         index = 0u64;
         while (index < key.import_count) {
-            digest_field(state, host.name(key.imports, index));
+            NameBytes name = host.name(key.imports, index);
+            digest_field(state, DigestField(name.bytes, name.length));
             index += 1u64;
         }
-        ReferenceQuery query = ReferenceQuery::Value;
-        if (key.tag == DECL_RECORD_NAME) { query = ReferenceQuery::Record; }
-        if (key.tag == DECL_TYPE_SET_NAME) { query = ReferenceQuery::TypeSet; }
-        host.query(host.context, address_of(state), key, query);
+        ReferenceNamespace directory = key.tag == DECL_VALUE_NAME ? host.value_names
+            : key.tag == DECL_RECORD_NAME ? host.record_names : host.type_set_names;
+        Resolution result = resolve(directory.catalog, NameBytes(key.name.bytes, key.name.length),
+            NameBytes(key.module_name.bytes, key.module_name.length), key.imports, key.import_count,
+            host.name, directory.visible);
+        u32 status = key.tag == DECL_TYPE_SET_NAME && result.count != 1u64 ? 0 : u32(result.count);
+        digest_name_resolution(state, status, DigestField(result.name.bytes, result.name.length));
         return;
     }
 
@@ -306,7 +312,8 @@ extern "C" void dependency_digest(u64 declaration_count, u32 imported, Reference
     requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.query) {
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) {
     DigestState state = sha256_start();
     DigestField symbol = host.next_symbol(host.symbol_stream);
     while (address_bits(symbol.bytes) != 0u64) {
@@ -337,7 +344,8 @@ extern "C" bool matches_dependency_reuse(u64 declarations, u32 imported, Referen
     requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.query) {
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) {
     array<u8,32> digest = array<u8,32>(u8(0));
     address bytes = address_of(digest[0]);
     dependency_digest(declarations, imported, host, bytes);
@@ -348,7 +356,8 @@ extern "C" u32 matches_object_reuse(u64 declarations, u32 imported, ReferenceHos
     requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.query) requires nonzero(reuse.load_runtime) {
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) requires nonzero(reuse.load_runtime) {
     if (!matches_dependency_reuse(declarations, imported, host, reuse.imports)) { return 0; }
     if (address_bits(reuse.runtime) == 0u64) { return 1; }
     array<u8,32> digest = array<u8,32>(u8(0));

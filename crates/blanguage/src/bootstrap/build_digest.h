@@ -1,5 +1,6 @@
 module bootstrap.build_digest;
 import bootstrap.declarations;
+import bootstrap.names;
 
 // The caller borrows the input and owns the 32 output bytes.
 extern "C" void sha256(address input,u64 length,address output) on cpu;
@@ -45,7 +46,7 @@ struct FunctionReference {
     u32 execution;
 };
 
-enum ReferenceQuery : u32 { Value = 0; Record = 1; TypeSet = 2; };
+struct ReferenceNamespace { address catalog; cfn<u32,address> visible; };
 
 struct ReferenceHost {
     address symbol_stream;
@@ -53,31 +54,31 @@ struct ReferenceHost {
     address context;
     cfn<DigestField,address> next_symbol;
     cfn<ReferenceKey,address> next_declaration;
-    cfn<DigestField,address,u64> ensures memory(read) name;
+    cfn<NameBytes,address,u64> name;
     cfn<CompiledSymbol,address,DigestField> ensures memory(read) symbol;
     cfn<u32,address,DigestField,DigestField> ensures memory(read) requirement;
     cfn<FunctionReference,address,DigestField> ensures memory(read) function;
     cfn<DigestField,address,DigestField> ensures memory(read) record;
     cfn<DigestField,address,DigestField> ensures memory(read) type_set;
     cfn<DigestField,address,DigestField,DigestField> ensures memory(read) contract;
-    cfn<void,address,address,ReferenceKey,ReferenceQuery> query;
+    ReferenceNamespace value_names;
+    ReferenceNamespace record_names;
+    ReferenceNamespace type_set_names;
 };
-
-// The source owner resolves the requested namespace. A returned name is borrowed
-// only until it has been added to the current digest.
-extern "C" void digest_name_resolution(inout DigestState state, u32 resolution, DigestField name) on cpu;
 
 extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host, address output) on cpu
     requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.query);
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible);
 
 extern "C" bool matches_dependency_reuse(u64 declarations, u32 imported, ReferenceHost host, address expected) on cpu
     requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.query);
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible);
 
 struct ObjectReuse {
     address imports;
@@ -89,7 +90,8 @@ extern "C" u32 matches_object_reuse(u64 declarations, u32 imported, ReferenceHos
     requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.query) requires nonzero(reuse.load_runtime);
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) requires nonzero(reuse.load_runtime);
 
 struct SourceContent { address source; DigestField text; };
 struct ModuleSources { SourceContent interface; SourceContent implementation; };
