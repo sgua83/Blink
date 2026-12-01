@@ -138,13 +138,6 @@ impl ReductionKernel {
 }
 
 #[cfg(feature = "compiler")]
-impl PreparedReductionKernel {
-    pub(crate) fn prefix_definitions(&self) -> Vec<u8> {
-        prefix_definitions(&self.stage.code[..self.invariant_end], self.stage.registers.len())
-    }
-}
-
-#[cfg(feature = "compiler")]
 impl CustomReduction {
     /// The original CPU and SPIR-V consumers share this B preparation.
     pub fn kernel(&self, stage: &Stage, project: bool, identity: bool) -> ReductionKernel {

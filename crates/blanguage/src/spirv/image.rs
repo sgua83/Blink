@@ -48,24 +48,19 @@ pub(crate) enum EntryOperation {
     CustomReduce,
 }
 
-pub(super) fn entry_operation<R>(operation: &Operation<R>) -> (EntryOperation, *const std::ffi::c_void) {
-    use EntryOperation::*;
-    match operation {
-        Operation::Map => (Map, std::ptr::null()),
-        Operation::Reduce(r) => (Reduce, std::ptr::from_ref(r).cast()),
-        Operation::ScanExclusive(r) => (Scan, std::ptr::from_ref(r).cast()),
-        Operation::SegmentedReduce(r) => (Segmented, std::ptr::from_ref(r).cast()),
-        Operation::Compact(r) => (Compact, std::ptr::from_ref(r).cast()),
-        Operation::StableSort(r) => (Sort, std::ptr::from_ref(r).cast()),
-        Operation::CustomScan(r) => (CustomScan, std::ptr::from_ref(r).cast()),
-        Operation::CustomSegmentedReduce(r) => (CustomSegmented, std::ptr::from_ref(r).cast()),
-        Operation::CustomReduce(r) => (CustomReduce, std::ptr::from_ref(r).cast()),
-    }
-}
-
 impl<R> From<&Operation<R>> for EntryOperation {
     fn from(operation: &Operation<R>) -> Self {
-        entry_operation(operation).0
+        match operation {
+            Operation::Map => Self::Map,
+            Operation::Reduce(_) => Self::Reduce,
+            Operation::ScanExclusive(_) => Self::Scan,
+            Operation::SegmentedReduce(_) => Self::Segmented,
+            Operation::Compact(_) => Self::Compact,
+            Operation::StableSort(_) => Self::Sort,
+            Operation::CustomScan(_) => Self::CustomScan,
+            Operation::CustomSegmentedReduce(_) => Self::CustomSegmented,
+            Operation::CustomReduce(_) => Self::CustomReduce,
+        }
     }
 }
 

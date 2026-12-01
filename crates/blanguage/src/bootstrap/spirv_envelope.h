@@ -467,6 +467,7 @@ struct CustomMerge {
 struct CustomCollectiveHost {
     address context;
     address registers;
+    address register_types;
     address definitions;
     usize combine_first;
     usize combine_end;
@@ -481,8 +482,7 @@ struct CustomCollectiveHost {
     Span right;
     Span result;
     cfn<BuiltinScalar,address,usize> scalar;
-    // The original block emitter reports the final label or its diagnostic.
-    cfn<u32,address,Span,u32> emit;
+    cfn<BlockFlow,address,Span> emit;
 };
 
 struct TreeLayer {
@@ -870,14 +870,34 @@ struct ShaderInvocation {
     u32 shared; u32 shared_pointer;
 };
 
+struct CustomKernel {
+    Span code;
+    Span register_types;
+    address registers;
+    Span source_fields;
+    Span value_fields;
+    usize invariant_end;
+    usize initialize_end;
+    usize project_end;
+    usize combine_registers;
+    Span initial;
+    Span source;
+    Span projected;
+    Span left;
+    Span right;
+    Span result;
+    u32 source_word;
+    u32 target_word;
+};
 struct ShaderBodyInput {
     u32 operation;
     EntryPass pass;
     u32 selection;
     u32 scan_local;
-    u32 invariants;
     u32 tile_scope;
     Node source_operation;
+    Span code;
+    address custom_kernel;
     Span buffers;
     usize scan_source;
     usize segment_counter;
@@ -898,17 +918,13 @@ struct ShaderBodyInput {
     u32 ballot_type;
     usize sort_parameter;
 };
-enum BodyStep:u32 {
-    Invariants=4;
-    CustomSegmented=17; CustomScan=18; CustomScanAdd=19; CustomReduce=20;
-    TileInput=25; TilePhases=26;
-    Map=28;
-};
+enum BodyStep:u32 { TileInput=25; TilePhases=26; };
+enum CustomCollectivePhase:u32 { Segmented=0; Scan=1; ScanAdd=2; Reduce=3; };
 struct CustomCollective {
     CollectiveLayout source_layout;
     u32 value_bytes;
     EntryPass pass;
-    BodyStep step;
+    CustomCollectivePhase phase;
     u32 tags;
     u32 single_group;
     u32 source_word;
@@ -920,20 +936,18 @@ struct CustomCollective {
     u32 push;
 };
 
-extern "C" u32 emit_custom_collective(CustomCollective input, CollectiveSource source_slots,
-    NumericDispatch dispatch, PageInputs page, ScalarHost memory, CustomCollectiveHost host) on cpu
-    requires nonzero(input.source_layout.component) requires nonzero(host.layout.component)
-    requires nonzero(host.scalar) requires nonzero(host.emit);
-
 enum BodyStepResult:u32 { Error=0; No=1; Yes=2; };
 enum ShaderBodyEnd:u32 { Plain=0; Prepared=1; BadSortPass=2; BadSegmentedPass=3; };
 struct ShaderBodySink {
     address context;
     cfn<BodyStepResult,address,BodyStep,ShaderInvocation> emit;
+    cfn<BlockFlow,address,Span> block;
     cfn<CollectiveComponent,address,usize> component;
+    cfn<BuiltinScalar,address,usize> scalar;
 };
 extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySink sink) on cpu
-    requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.component);
+    requires nonzero(input.ir.inspect) requires nonzero(sink.emit) requires nonzero(sink.block)
+    requires nonzero(sink.component) requires nonzero(sink.scalar);
 struct ShaderModuleRequest {
     u32 operation;
     EntryPass pass;
