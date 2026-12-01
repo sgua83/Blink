@@ -36,7 +36,7 @@ struct CoffInput {
 #[derive(Clone, Copy)]
 enum CoffError {
     None, SectionCount, SectionSize, Offset, RelocationCount, SymbolCount, Strings,
-    BindingSectionCount, BindingRelocationOffset,
+    BindingSectionCount, BindingRelocationOffset, Allocation,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -62,9 +62,6 @@ struct CoffSource {
 #[repr(C)]
 struct CoffWork<'a> {
     context: *mut c_void,
-    reserve: unsafe extern "C" fn(*mut c_void, usize, usize) -> BindingStorage,
-    data_name: *const u8,
-    name: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
     consume: unsafe extern "C" fn(*mut c_void, CoffOutput<'_>),
     import_context: *mut c_void,
     emit_import: Option<EmitImport<'a>>,
@@ -147,9 +144,6 @@ unsafe extern "C" fn borrow_relocation(records: *const c_void, index: usize) -> 
 }
 
 type EmitImport<'a> = unsafe extern "C" fn(*mut c_void, ImportKey<'a>);
-
-#[repr(C)]
-struct BindingStorage { symbols: *mut CoffSymbolView, nodes: *mut [u64; 9] }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -875,9 +869,8 @@ fn with_sections<'a>(
     finish: impl FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let section_count = bound_count + extra_count;
-    let mut physical = Vec::<CoffSectionView>::with_capacity(section_count);
     encode_coff(
-        name, physical.as_mut_ptr(), section_count, bound_count, Some(sections),
+        name, std::ptr::null_mut(), section_count, bound_count, Some(sections),
         definition_count, definitions, read_relocation, imports, finish,
     )
 }
@@ -886,9 +879,6 @@ struct CoffContext<S, D, F> {
     sections: Option<S>,
     definitions: D,
     finish: Option<F>,
-    symbols: Vec<CoffSymbolView>,
-    nodes: Vec<[u64; 9]>,
-    names: Vec<Vec<u8>>,
     result: Option<Result<Vec<u8>>>,
 }
 
@@ -904,21 +894,6 @@ where
 
     unsafe extern "C" fn definition(context: *mut c_void) -> BindingDefinition {
         unsafe { &mut *context.cast::<Self>() }.definitions.next().unwrap()
-    }
-
-    unsafe extern "C" fn reserve(context: *mut c_void, symbols: usize, nodes: usize) -> BindingStorage {
-        let context = unsafe { &mut *context.cast::<Self>() };
-        context.symbols.reserve_exact(symbols);
-        context.nodes.reserve_exact(nodes);
-        BindingStorage { symbols: context.symbols.as_mut_ptr(), nodes: context.nodes.as_mut_ptr() }
-    }
-
-    unsafe extern "C" fn name(context: *mut c_void, length: usize) -> *mut u8 {
-        // B initializes and borrows these bytes while this allocation remains live.
-        let mut name = Vec::with_capacity(length);
-        let bytes = name.as_mut_ptr();
-        unsafe { &mut *context.cast::<Self>() }.names.push(name);
-        bytes
     }
 
     unsafe extern "C" fn consume(context: *mut c_void, plan: CoffOutput<'_>) {
@@ -941,10 +916,7 @@ where
 {
     let next_section = sections.as_ref()
         .map(|_| CoffContext::<S, D, F>::section as unsafe extern "C" fn(*mut c_void) -> CoffSectionView);
-    let mut context = CoffContext {
-        sections, definitions, finish: Some(finish),
-        symbols: Vec::new(), nodes: Vec::new(), names: Vec::new(), result: None,
-    };
+    let mut context = CoffContext { sections, definitions, finish: Some(finish), result: None };
     let source = CoffSource {
         name: BindingBytes::new(name.as_bytes()), sections: physical, section_count, bound_count, definition_count,
         next_section, next_definition: CoffContext::<S, D, F>::definition, read_relocation,
@@ -955,7 +927,6 @@ where
     };
     let work = CoffWork {
         context: std::ptr::from_mut(&mut context).cast(),
-        reserve: CoffContext::<S, D, F>::reserve, data_name: b".data".as_ptr(), name: CoffContext::<S, D, F>::name,
         consume: CoffContext::<S, D, F>::consume, import_context, emit_import,
     };
     match unsafe { coff_with_output(source, work) } {
@@ -968,6 +939,7 @@ where
         CoffError::Strings => Err("COFF字符串表超过32位字段".into()),
         CoffError::BindingSectionCount => Err("COFF符号节号超过有符号16位字段".into()),
         CoffError::BindingRelocationOffset => Err("COFF重定位偏移超过32位字段".into()),
+        CoffError::Allocation => Err("COFF写出工作区内存分配失败".into()),
     }
 }
 

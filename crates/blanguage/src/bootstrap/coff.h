@@ -21,7 +21,6 @@ struct CoffBindingSource {
     cfn<BindingRelocation,address,u64> read_relocation;
 };
 struct BindingDefinition {BindingBytes name;u64 section;u64 value;u64 function;};
-struct BindingStorage {address symbols;address nodes;};
 struct CoffSource {
     BindingBytes name;address sections;u64 section_count;u64 bound_count;u64 definition_count;
     cfn<CoffSection,address> next_section;
@@ -31,14 +30,11 @@ struct CoffSource {
 struct CoffPlan {CoffInput input;CoffLayout layout;CoffBindingSource binding;};
 struct CoffWork {
     address context;
-    cfn<BindingStorage,address,u64,u64> reserve;
-    address data_name;cfn<address,address,u64> name;
     cfn<void,address,CoffPlan> consume;
     address import_context;cfn<void,address,BindingKey> emit_import;
 };
 extern "C" u32 with_output(CoffSource source,CoffWork work) on cpu
-    requires nonzero(source.next_definition) requires nonzero(work.reserve)
-    requires nonzero(work.name) requires nonzero(work.consume);
+    requires nonzero(source.next_definition) requires nonzero(work.consume);
 extern "C" u64 relocation_symbol(read CoffBindingSource binding,u64 index,u64 relocation) on cpu;
 extern "C" void write_generated_name(read CoffBindingSource binding,u64 kind,u64 source,address output) on cpu;
 extern "C" u32 needs_body(u64 flags,u64 relocation_count) on cpu;
