@@ -13,7 +13,6 @@ pub use object::{ObjectCompilation, ObjectKind, compile_object};
 use crate::{file_bytes::FileBytes, native::program::ModuleLink};
 use crate::{ExecutableProgram, TemplateProgram, ast::Target, resource};
 use std::{
-    collections::BTreeSet,
     ffi::c_void,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -119,7 +118,7 @@ fn compile_in<'object>(
     for object in borrowed.clone() { imports.object(object).map_err(|e| std::io::Error::other(e.to_string()))?; }
     let imported = if dependencies.is_empty() && borrowed.len() == 0 { None } else { Some(&imports) };
     let (world, module, _) = crate::read_world(&path, &root, imported, &[], worker, inputs,
-        Some(std::cell::RefCell::new(std::collections::BTreeSet::new())))?;
+        Some(std::cell::RefCell::default()))?;
     let (artifact, replace_existing) = match output {
         EntryOutput::Directory(output) => (entry_artifact(&path, &root, entry, target_name, output), true),
         EntryOutput::Artifact(output) => (output.path.to_owned(), output.replace_existing),
@@ -185,6 +184,96 @@ fn compile_in<'object>(
 }
 #[repr(C)]
 #[derive(Default)]
+pub(crate) struct InputDeclarations {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+// The Blink tree holds owned Declarations. Shared references only read its payloads.
+unsafe impl Send for InputDeclarations {}
+unsafe impl Sync for InputDeclarations {}
+
+type InputDeclarationOrder = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+type StoreInputDeclaration = unsafe extern "C" fn(*mut c_void, *mut c_void);
+const DECLARATION_BYTES: u32 = std::mem::size_of::<Declaration>() as u32;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.build_digest::insert_input_declaration"]
+    fn insert_input_declaration(owner: &mut InputDeclarations, bytes: u32, row: *mut c_void,
+        order: InputDeclarationOrder, store: StoreInputDeclaration);
+    #[link_name = "bootstrap.build_digest::merge_input_declarations"]
+    fn merge_input_declarations(owner: &mut InputDeclarations, source: *const InputDeclarations,
+        bytes: u32, consume: u32, order: InputDeclarationOrder, store: StoreInputDeclaration);
+    #[link_name = "bootstrap.build_digest::next_input_declaration"]
+    fn next_input_declaration(owner: &InputDeclarations, cursor: &mut usize, bytes: u32) -> *const c_void;
+    #[link_name = "bootstrap.build_digest::release_input_declarations"]
+    fn release_input_declarations(owner: &mut InputDeclarations, bytes: u32,
+        release: unsafe extern "C" fn(*mut c_void));
+}
+
+unsafe extern "C" fn input_declaration_order(left: *const c_void, right: *const c_void) -> i32 {
+    unsafe { (&*left.cast::<Declaration>()).cmp(&*right.cast::<Declaration>()) as i32 }
+}
+
+unsafe extern "C" fn move_input_declaration(slot: *mut c_void, row: *mut c_void) {
+    if slot.is_null() {
+        unsafe { drop_input_declaration(row) };
+    } else {
+        unsafe { slot.cast::<Declaration>().write(row.cast::<Declaration>().read()) };
+    }
+}
+
+unsafe extern "C" fn clone_input_declaration(slot: *mut c_void, row: *mut c_void) {
+    if !slot.is_null() {
+        unsafe { slot.cast::<Declaration>().write((&*row.cast::<Declaration>()).clone()) };
+    }
+}
+
+unsafe extern "C" fn drop_input_declaration(row: *mut c_void) {
+    unsafe { ptr::drop_in_place(row.cast::<Declaration>()) };
+}
+
+impl InputDeclarations {
+    pub(crate) fn insert(&mut self, declaration: Declaration) {
+        let mut declaration = std::mem::ManuallyDrop::new(declaration);
+        unsafe {
+            insert_input_declaration(self, DECLARATION_BYTES, ptr::from_mut(&mut *declaration).cast(),
+                input_declaration_order, move_input_declaration)
+        };
+    }
+
+    pub(crate) fn merge(&mut self, mut source: Self) {
+        unsafe {
+            merge_input_declarations(self, ptr::from_mut(&mut source), DECLARATION_BYTES, 1,
+                input_declaration_order, move_input_declaration)
+        };
+    }
+
+    pub(crate) fn merge_shared(&mut self, source: &Self) {
+        unsafe {
+            merge_input_declarations(self, ptr::from_ref(source), DECLARATION_BYTES, 0,
+                input_declaration_order, clone_input_declaration)
+        };
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &Declaration> {
+        let mut cursor = 0;
+        (0..self.count).map(move |_| unsafe {
+            &*next_input_declaration(self, &mut cursor, DECLARATION_BYTES).cast::<Declaration>()
+        })
+    }
+}
+
+impl Drop for InputDeclarations {
+    fn drop(&mut self) {
+        unsafe { release_input_declarations(self, DECLARATION_BYTES, drop_input_declaration) };
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct UsedDeclarations<'a> {
     records: *mut c_void,
     root: usize,
@@ -218,8 +307,8 @@ unsafe extern "C" fn declaration_order(left: *const UsedDeclaration<'_>, right: 
 }
 
 impl<'a> UsedDeclarations<'a> {
-    fn extend(&mut self, declarations: &'a BTreeSet<Declaration>) {
-        for declaration in declarations {
+    fn extend(&mut self, declarations: &'a InputDeclarations) {
+        for declaration in declarations.iter() {
             let constant = match declaration {
                 Declaration::Constant(name) => name.as_bytes().into(),
                 _ => identity::ABSENT,
@@ -268,7 +357,7 @@ unsafe extern "C" fn add_constant_inputs(world: *const c_void, owner: *mut c_voi
     }
 }
 
-fn used_declarations<'a>(world: &'a crate::frontend::World, direct: &'a BTreeSet<Declaration>) -> UsedDeclarations<'a> {
+fn used_declarations<'a>(world: &'a crate::frontend::World, direct: &'a InputDeclarations) -> UsedDeclarations<'a> {
     let mut used = UsedDeclarations::default();
     used.extend(direct);
     unsafe { complete_declarations(&mut used, ptr::from_ref(world).cast(), add_constant_inputs) };

@@ -154,7 +154,7 @@ async fn evaluate_value<'w>(world: &'w World, key: &str, calls: &[String], recor
         ModuleEntry::Evaluate => unsafe { world.call(world.evaluating_constants.evaluate(key, async || {
             let parent_inputs = world.build_declarations.as_ref().map(|inputs| inputs.take());
             let result = module_value(world, key, calls, definition).await;
-            let mut used = BTreeSet::new();
+            let mut used = Default::default();
             if let (Some(inputs), Some(parent)) = (&world.build_declarations, parent_inputs) {
                 used = inputs.replace(parent);
             }

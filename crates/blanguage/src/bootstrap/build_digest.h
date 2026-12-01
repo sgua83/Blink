@@ -124,6 +124,16 @@ extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
     requires nonzero(host.emit_source)
     requires nonzero(host.emit_requirement);
 
+extern "C" void insert_input_declaration(address owner, u32 bytes, address row,
+    cfn<i32,address,address> compare, cfn<void,address,address> store) on cpu
+    requires nonzero(compare) requires nonzero(store);
+extern "C" void merge_input_declarations(address owner, address source, u32 bytes, u32 consume,
+    cfn<i32,address,address> compare, cfn<void,address,address> store) on cpu
+    requires nonzero(compare) requires nonzero(store);
+extern "C" address next_input_declaration(address owner, address cursor, u32 bytes) on cpu;
+extern "C" void release_input_declarations(address owner, u32 bytes, cfn<void,address> release) on cpu
+    requires nonzero(release);
+
 // The original declaration and constant name are borrowed through the ordered output.
 struct UsedDeclaration { address declaration; DigestField constant; };
 extern "C" void insert_used_declaration(address owner, UsedDeclaration row, cfn<i32,address,address> compare) on cpu

@@ -1,5 +1,5 @@
-use crate::{Declarations, ast::*, build::Declaration, syntax::wire};
-use std::{cell::RefCell, collections::BTreeSet, ffi::c_void};
+use crate::{Declarations, ast::*, build::{Declaration, InputDeclarations}, syntax::wire};
+use std::{cell::RefCell, ffi::c_void};
 
 /// Participation inferred from definitions, not a source function kind or runtime permit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,7 +31,7 @@ struct CallEdge { caller: u64, callee: u64, statement: u64 }
 struct Lookup<'a> {
     world: &'a Declarations,
     functions: &'a [FunctionInput],
-    inputs: Option<&'a RefCell<BTreeSet<Declaration>>>,
+    inputs: Option<&'a RefCell<InputDeclarations>>,
     calls: Vec<CallEdge>,
 }
 
@@ -76,7 +76,7 @@ unsafe extern "C" fn lookup(context: *mut c_void, caller: u64, name: NameBytes, 
     }
 }
 
-pub(crate) fn infer(world: &mut Declarations, inputs: Option<&RefCell<BTreeSet<Declaration>>>) {
+pub(crate) fn infer(world: &mut Declarations, inputs: Option<&RefCell<InputDeclarations>>) {
     let functions = world.functions.iter().map(|(key, definition)| FunctionInput {
         key: NameBytes::new(key), source: definition.function.signature_node(),
         compiled: u32::from(definition.compiled.is_some()),

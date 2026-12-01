@@ -1,7 +1,7 @@
 use super::SourceRoute;
-use crate::{ast::Result, build::Declaration, compiler::{Worker, diagnostic}};
+use crate::{ast::Result, build::InputDeclarations, compiler::{Worker, diagnostic}};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     path::Path,
     sync::{Arc, Mutex, OnceLock, TryLockError},
@@ -12,7 +12,7 @@ pub(crate) struct EntryChecks {
     jobs: Mutex<BTreeMap<(String, u32, bool), Arc<Check>>>,
 }
 
-pub(super) type SharedInputs = Arc<BTreeSet<Declaration>>;
+pub(super) type SharedInputs = Arc<InputDeclarations>;
 
 #[derive(Default)]
 struct Check {
@@ -28,7 +28,7 @@ impl EntryChecks {
         cpu_signature: bool,
         worker: &Worker,
         source: &Path,
-        check: impl FnOnce() -> Result<BTreeSet<Declaration>>,
+        check: impl FnOnce() -> Result<InputDeclarations>,
     ) -> Result<SharedInputs> {
         let job = Arc::clone(self.jobs.lock().unwrap()
             .entry((name, route as u32, cpu_signature)).or_default());

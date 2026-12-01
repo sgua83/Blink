@@ -310,7 +310,7 @@ unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
     if active == 0 {
         checks.world.build_declarations = None;
     } else if checks.track_constants {
-        checks.world.build_declarations = Some(RefCell::new(BTreeSet::new()));
+        checks.world.build_declarations = Some(RefCell::default());
     }
 }
 

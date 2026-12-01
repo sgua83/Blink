@@ -494,6 +494,61 @@ extern "C" void capture_sources(SourceHost host, u32 exports) on cpu
     }
 }
 
+address declaration_slot(OrderedTree tree, u64 stride, u64 offset) on cpu {
+    return at(tree.records, offset * stride + size_of<OrderedNode>());
+}
+
+address next_declaration_slot(address owner, address cursor, u64 stride) on cpu {
+    let tree = unsafe_position<OrderedTree>(owner);
+    let previous = unsafe_position<u64>(cursor);
+    let index = previous == 0u64 ? ordered_tree_first(tree, stride) : ordered_tree_next(tree, stride, previous);
+    unsafe_position<u64>(cursor) = index;
+    return declaration_slot(tree, stride, index - 1u64);
+}
+
+extern "C" void insert_input_declaration(address owner, u32 bytes, address row,
+    cfn<i32,address,address> compare, cfn<void,address,address> store) on cpu
+    requires nonzero(compare) requires nonzero(store) {
+    let stride = size_of<OrderedNode>() + u64(bytes);
+    let place = ordered_tree_seek(owner, stride, row, compare);
+    let slot = place.entry == address() ? ordered_tree_insert_slot(owner, stride, place.parent, place.order) : address();
+    store(slot, row);
+}
+
+extern "C" void merge_input_declarations(address owner, address source, u32 bytes, u32 consume,
+    cfn<i32,address,address> compare, cfn<void,address,address> store) on cpu
+    requires nonzero(compare) requires nonzero(store) {
+    let tree = unsafe_position<OrderedTree>(source);
+    if (consume != 0 && unsafe_position<OrderedTree>(owner).count == 0u64) {
+        unsafe_position<OrderedTree>(owner) = tree;
+        unsafe_position<OrderedTree>(source) = OrderedTree(address(), 0u64, 0u64, 0u64);
+        return;
+    }
+    u64 offset = 0u64;
+    while (offset < tree.count) {
+        let row = declaration_slot(tree, size_of<OrderedNode>() + u64(bytes), offset);
+        insert_input_declaration(owner, bytes, row, compare, store);
+        offset += 1u64;
+    }
+    if (consume != 0) { fact_tree_clear(source); }
+}
+
+extern "C" address next_input_declaration(address owner, address cursor, u32 bytes) on cpu {
+    return next_declaration_slot(owner, cursor, size_of<OrderedNode>() + u64(bytes));
+}
+
+extern "C" void release_input_declarations(address owner, u32 bytes, cfn<void,address> release) on cpu
+    requires nonzero(release) {
+    let tree = unsafe_position<OrderedTree>(owner);
+    let stride = size_of<OrderedNode>() + u64(bytes);
+    u64 offset = 0u64;
+    while (offset < tree.count) {
+        release(declaration_slot(tree, stride, offset));
+        offset += 1u64;
+    }
+    fact_tree_clear(owner);
+}
+
 struct UsedDeclarationCell { OrderedNode node; UsedDeclaration row; };
 
 UsedDeclaration used_declaration(OrderedTree tree, u64 offset) on cpu {
@@ -522,10 +577,6 @@ extern "C" void complete_declarations(address owner, address world, cfn<void,add
 }
 
 extern "C" address next_used_declaration(address owner, address cursor) on cpu {
-    let tree = unsafe_position<OrderedTree>(owner);
-    let stride = size_of<UsedDeclarationCell>();
-    let previous = unsafe_position<u64>(cursor);
-    let index = previous == 0u64 ? ordered_tree_first(tree, stride) : ordered_tree_next(tree, stride, previous);
-    unsafe_position<u64>(cursor) = index;
-    return used_declaration(tree, index - 1u64).declaration;
+    let slot = next_declaration_slot(owner, cursor, size_of<UsedDeclarationCell>());
+    return unsafe_position<UsedDeclaration>(slot).declaration;
 }

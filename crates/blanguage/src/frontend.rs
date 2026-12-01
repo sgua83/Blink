@@ -30,7 +30,7 @@ pub(crate) enum DefinitionSyntax { Source, CompiledInterface }
 
 pub(crate) struct EvaluatedConstant {
     pub(crate) value: (ir::Ty, Vec<ir::Bits>, Option<Arc<ir::GeneratedOrigin>>),
-    pub(crate) inputs: BTreeSet<build::Declaration>,
+    pub(crate) inputs: build::InputDeclarations,
 }
 
 #[derive(Clone)]
@@ -118,7 +118,7 @@ pub(crate) struct World {
     pub(crate) declarations: Arc<Declarations>,
     pub(crate) worker: compiler::Worker,
     pub(crate) evaluating_constants: crate::names::ActiveDependencies,
-    pub(crate) build_declarations: Option<RefCell<BTreeSet<build::Declaration>>>,
+    pub(crate) build_declarations: Option<RefCell<build::InputDeclarations>>,
 }
 impl std::ops::Deref for World {
     type Target = Declarations;
@@ -674,12 +674,12 @@ pub(crate) fn compile_world(
     };
 
     enum JobInputs {
-        Owned(BTreeSet<build::Declaration>),
+        Owned(build::InputDeclarations),
         Shared(entry_checks::SharedInputs),
     }
     let output = parallel::try_map(&world.worker, jobs, |worker| {
         let mut world = World::new(Arc::clone(declarations), worker.clone());
-        if collect_declarations { world.build_declarations = Some(RefCell::new(BTreeSet::new())); }
+        if collect_declarations { world.build_declarations = Some(RefCell::default()); }
         world
     }, |world, job| {
         if let Some(checks) = entry_checks
@@ -707,8 +707,8 @@ pub(crate) fn compile_world(
         if let Some(inputs) = &world.build_declarations {
             let mut inputs = inputs.borrow_mut();
             match used {
-                JobInputs::Owned(used) => inputs.extend(used),
-                JobInputs::Shared(used) => inputs.extend(used.iter().cloned()),
+                JobInputs::Owned(used) => inputs.merge(used),
+                JobInputs::Shared(used) => inputs.merge_shared(&used),
             }
         }
         match output {
@@ -794,7 +794,7 @@ pub(crate) fn read_world<'a>(
     requests: &'a [String],
     worker: &compiler::Worker,
     inputs: Option<&'a build::Inputs>,
-    build_declarations: Option<RefCell<BTreeSet<build::Declaration>>>,
+    build_declarations: Option<RefCell<build::InputDeclarations>>,
 ) -> Result<(World, String, ExportRequests<'a>)> {
     let mut world = DeclarationInput::default();
     let entry = load(
