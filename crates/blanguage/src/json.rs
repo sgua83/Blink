@@ -1,20 +1,24 @@
 //! JSON text escaping shared by actual compiler query outputs.
-use std::fmt::Write;
+use std::ffi::c_void;
+
+unsafe extern "C" {
+    #[link_name = "blink.text_core::append_json_string"]
+    fn append_json_string(
+        input: *const u8,
+        count: usize,
+        output: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    );
+}
+
+unsafe extern "C" fn append(output: *mut c_void, bytes: *const u8, count: usize) {
+    // The encoder lends a UTF-8 input range or its own ASCII escape sequence.
+    let value = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, count)) };
+    unsafe { &mut *output.cast::<String>() }.push_str(value);
+}
 
 pub(crate) fn string(out: &mut String, value: &str) {
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    unsafe { append_json_string(value.as_ptr(), value.len(), std::ptr::from_mut(out).cast(), append) }
 }
 
 pub(crate) fn bytes(out: &mut String, value: &[u8]) {

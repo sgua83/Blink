@@ -13,3 +13,8 @@ struct SourceLine { SourcePoint point; u64 line_end; };
 // and use byte offsets at scalar boundaries. Line content excludes LF.
 extern "C" SourceSpan source_span(address input, u64 start, u64 end) on cpu;
 extern "C" SourceLine source_line(address input, u64 count, u64 offset) on cpu;
+
+// The input is UTF-8. emit appends each borrowed UTF-8 range synchronously.
+extern "C" void append_json_string(address input, u64 count, address output,
+    cfn<void,address,address,u64> emit) on cpu
+    requires nonzero(emit);
