@@ -134,7 +134,9 @@ extern "C" void origin_rows_bind_registers(address rows,address registers,usize 
         address slot=origin_row(rows,component);
         if(order==RegisterOriginOrder::Primary){
             origin_list_promote(slot,identity);
-        }else if(!origin_list_contains(slot,identity)){
+        }else if(order==RegisterOriginOrder::Missing
+                  ? unsafe_position<OrderedTree>(slot).count==0u64
+                  : !origin_list_contains(slot,identity)){
             origin_list_insert(slot,unsafe_position<OrderedTree>(slot).count,identity);
         }
         component+=1u64;

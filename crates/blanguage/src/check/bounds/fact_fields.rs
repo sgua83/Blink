@@ -1,6 +1,6 @@
 //! Physical projections borrow original Fact fields until the synchronous consumer returns.
-use super::{Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, Ty, ValueIdentity, Facts, ConditionSlots, numeric_domain};
-use std::{ffi::c_void, mem::MaybeUninit, ptr};
+use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, Ty, ValueIdentity, Facts, ConditionSlots, numeric_domain};
+use std::{collections::{BTreeMap, btree_map}, ffi::c_void, mem::MaybeUninit, ptr};
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
 
@@ -458,4 +458,183 @@ pub(super) fn apply_scope(proof: &mut Proof, ty: &Ty, facts: &Facts) {
         apply_scope_proof(ptr::from_mut(&mut scope).cast(), ty.components.len(),
             ptr::from_ref(origins).cast(), origins.len(), facts, prepare_scope, PROOF_REFINEMENT);
     }
+}
+
+#[repr(u32)]
+enum BranchBindingKind { End, Skip, Typed, Eligible }
+
+#[repr(C)]
+struct BranchBinding {
+    kind: BranchBindingKind,
+    ty: *const Ty,
+    count: usize,
+}
+
+impl BranchBinding {
+    fn role(kind: BranchBindingKind) -> Self {
+        Self { kind, ty: ptr::null(), count: 0 }
+    }
+
+    fn typed(ty: &Ty) -> Self {
+        Self { kind: BranchBindingKind::Typed, ty, count: ty.components.len() }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BranchSolution {
+    facts: *const Facts,
+    roots: *const EqualityRoots,
+}
+
+#[repr(C)]
+struct BranchInputs {
+    bindings: Slot,
+    path: *mut Clause,
+    environment: *const Facts,
+    solution: Slot,
+}
+
+#[repr(C)]
+struct BranchBindingHost {
+    next: unsafe extern "C" fn(Slot) -> BranchBinding,
+    scalar: unsafe extern "C" fn(*const Ty, usize) -> u32,
+    solve: unsafe extern "C" fn(Slot, &Clause, &Facts) -> BranchSolution,
+    publish: unsafe extern "C" fn(&mut Clause, &mut Facts),
+    apply: unsafe extern "C" fn(Slot, BranchSolution),
+}
+
+#[repr(u32)]
+enum BranchProofMode { Existing, Registers, Length }
+
+#[repr(C)]
+struct BranchProofInput {
+    context: Slot,
+    origins: *mut super::OriginRows,
+    registers: *const usize,
+    width: usize,
+    mode: BranchProofMode,
+}
+
+#[repr(C)]
+struct BranchProofComponent {
+    context: Slot,
+    scalar: u32,
+}
+
+#[repr(C)]
+struct BranchIndexRange { lower: u32, upper: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.branch_refinement::refine_branch_bindings"]
+    fn b_refine_branch_bindings(input: BranchInputs, host: BranchBindingHost);
+    #[link_name = "bootstrap.branch_refinement::refine_branch_proof"]
+    fn b_refine_branch_proof(input: BranchProofInput, solution: BranchSolution,
+        prepare: unsafe extern "C" fn(Slot, usize) -> BranchProofComponent,
+        host: ProofRefinementHost);
+    #[link_name = "bootstrap.branch_refinement::refine_branch_position"]
+    fn b_refine_branch_position(solution: BranchSolution, register: usize,
+        prior: BranchIndexRange) -> BranchIndexRange;
+}
+
+struct BranchBindings<'a> {
+    iter: btree_map::ValuesMut<'a, String, Binding>,
+    current: Option<&'a mut Binding>,
+}
+
+unsafe extern "C" fn next_branch_binding(context: Slot) -> BranchBinding {
+    let state = unsafe { &mut *context.cast::<BranchBindings<'_>>() };
+    state.current = state.iter.next();
+    match state.current.as_deref() {
+        Some(Binding::Value(value)) => BranchBinding::typed(&value.ty),
+        Some(Binding::Owned(owner) | Binding::ViewElement { element: owner, .. }) => {
+            if matches!(owner.place.storage(), Place::ApplicationElement { .. }) {
+                BranchBinding::role(BranchBindingKind::Eligible)
+            } else {
+                BranchBinding::typed(owner.place.ty())
+            }
+        }
+        Some(Binding::OwnedValue(_) | Binding::Data(_) | Binding::ApplicationData(_) | Binding::Tile(_)) =>
+            BranchBinding::role(BranchBindingKind::Eligible),
+        Some(_) => BranchBinding::role(BranchBindingKind::Skip),
+        None => BranchBinding::role(BranchBindingKind::End),
+    }
+}
+
+unsafe extern "C" fn branch_scalar(ty: *const Ty, component: usize) -> u32 {
+    unsafe { &*ty }.components[component].0 as u32
+}
+
+unsafe extern "C" fn solve_branch(context: Slot, path: &Clause, environment: &Facts) -> BranchSolution {
+    let slot = unsafe { &mut *context.cast::<Option<RequiredFacts>>() };
+    *slot = path.required_in(environment);
+    match slot.as_ref() {
+        Some(solution) => BranchSolution { facts: &solution.facts, roots: &solution.roots },
+        None => BranchSolution { facts: ptr::null(), roots: ptr::null() },
+    }
+}
+
+unsafe extern "C" fn publish_branch(path: &mut Clause, facts: &mut Facts) {
+    *path = Clause::both(path, &Clause::facts(std::mem::take(facts)));
+}
+
+unsafe extern "C" fn prepare_branch_component(context: Slot, component: usize) -> BranchProofComponent {
+    let scope = unsafe { &mut *context.cast::<Scope<'_>>() };
+    scope.fields.component = component;
+    BranchProofComponent { context: ptr::from_mut(&mut scope.fields).cast(),
+        scalar: scope.ty.components[component].0 as u32 }
+}
+
+fn refine_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], mode: BranchProofMode,
+    solution: BranchSolution) {
+    let origins = &mut proof.origins;
+    let width = match mode {
+        BranchProofMode::Registers => registers.len(),
+        BranchProofMode::Existing | BranchProofMode::Length => origins.len(),
+    };
+    let fields = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
+        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component: 0 };
+    let mut scope = Scope { fields, ty };
+    let input = BranchProofInput { context: ptr::from_mut(&mut scope).cast(), origins,
+        registers: registers.as_ptr(), width, mode };
+    unsafe { b_refine_branch_proof(input, solution, prepare_branch_component, PROOF_REFINEMENT); }
+}
+
+unsafe extern "C" fn apply_branch_binding(context: Slot, solution: BranchSolution) {
+    let state = unsafe { &mut *context.cast::<BranchBindings<'_>>() };
+    match state.current.as_deref_mut().unwrap() {
+        Binding::Value(value) =>
+            refine_branch_proof(&mut value.proof, &value.ty, &value.regs, BranchProofMode::Registers, solution),
+        Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => {
+            if let Some((register, (lower, upper))) = owner.place.branch_position() {
+                let prior = BranchIndexRange { lower: *lower, upper: *upper };
+                let range = unsafe { b_refine_branch_position(solution, register, prior) };
+                *lower = range.lower;
+                *upper = range.upper;
+            }
+            refine_branch_proof(&mut owner.proof, owner.place.ty(), &[], BranchProofMode::Existing, solution);
+        }
+        Binding::OwnedValue(owner) => {
+            refine_branch_proof(&mut owner.value.proof, &owner.value.ty, &[], BranchProofMode::Existing, solution);
+            owner.resources_mut(&mut |data| refine_branch_proof(&mut data.length.proof, &data.length.ty,
+                &[], BranchProofMode::Length, solution));
+        }
+        Binding::ApplicationData(data) =>
+            refine_branch_proof(&mut data.length.proof, &data.length.ty, &[], BranchProofMode::Length, solution),
+        Binding::Data(view) =>
+            refine_branch_proof(&mut view.length, &Ty::scalar(Scalar::U32), &[], BranchProofMode::Length, solution),
+        Binding::Tile(view) =>
+            refine_branch_proof(&mut view.length, &Ty::scalar(Scalar::U32), &[], BranchProofMode::Length, solution),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn refine_bindings(path: &mut Clause, bindings: &mut BTreeMap<String, Binding>, environment: &Facts) {
+    let mut bindings = BranchBindings { iter: bindings.values_mut(), current: None };
+    let mut solution: Option<RequiredFacts> = None;
+    let input = BranchInputs { bindings: ptr::from_mut(&mut bindings).cast(), path, environment,
+        solution: ptr::from_mut(&mut solution).cast() };
+    let host = BranchBindingHost { next: next_branch_binding, scalar: branch_scalar,
+        solve: solve_branch, publish: publish_branch, apply: apply_branch_binding };
+    unsafe { b_refine_branch_bindings(input, host); }
 }

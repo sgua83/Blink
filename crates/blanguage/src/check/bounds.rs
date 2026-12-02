@@ -417,30 +417,11 @@ fn numeric_domain(domain: &IndexDomain) -> bool {
     matches!(domain, IndexDomain::Upper(..) | IndexDomain::Lower(..) | IndexDomain::Room(..) | IndexDomain::Sum(..) | IndexDomain::Shifted(..) | IndexDomain::Offset(..) | IndexDomain::CommonRange(..) | IndexDomain::Computed(..) | IndexDomain::KnownBits(..) | IndexDomain::Floating(..))
 }
 impl Place {
-    fn refine_position(
-        &mut self,
-        identity: ValueIdentity,
-        fact: Fact,
-        roots: &EqualityRoots,
-    ) {
+    fn branch_position(&mut self) -> Option<(Reg, &mut (u32, u32))> {
         match self {
-            Self::ApplicationElement {
-                index, index_range, ..
-            } => {
-                let position = ValueIdentity::Register(*index);
-                if roots.get(&position).unwrap_or(&position)
-                    == roots.get(&identity).unwrap_or(&identity)
-                {
-                    match fact {
-                        Fact::Minimum(_, Scalar::U32, lower) => index_range.0 = index_range.0.max(lower as u32),
-                        Fact::Maximum(_, Scalar::U32, upper) => index_range.1 = index_range.1.min(upper as u32),
-                        Fact::NonZero(_) => index_range.0 = index_range.0.max(1),
-                        _ => {}
-                    }
-                }
-            }
-            Self::Indexed { base, .. } => base.refine_position(identity, fact, roots),
-            _ => {}
+            Self::ApplicationElement { index, index_range, .. } => Some((*index, index_range)),
+            Self::Indexed { base, .. } => base.branch_position(),
+            _ => None,
         }
     }
 }
@@ -3185,118 +3166,7 @@ impl Builder<'_> {
     pub(super) fn refine_bounds(&mut self, condition: &SharedCondition, truth: bool) {
         self.path = Clause::branch(&self.path, condition, truth);
         let environment = environment_facts(&self.env);
-        let mut consumers = self.env.values_mut().filter(|binding| match binding {
-            Binding::Value(value) => Proof::fact_components(&value.ty).next().is_some(),
-            Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => matches!(owner.place.storage(), Place::ApplicationElement { .. })
-                || Proof::fact_components(owner.place.ty()).next().is_some(),
-            Binding::OwnedValue(_) | Binding::Data(_)
-            | Binding::ApplicationData(_) | Binding::Tile(_) => true,
-            _ => false,
-        });
-        if let Some(first) = consumers.next() {
-            let Some(RequiredFacts { facts, roots }) = self.path.required_in(&environment) else {
-                return;
-            };
-            // Keep branch-derived integer bounds on the path that established them.
-            self.path = Clause::both(&self.path, &Clause::facts(facts.difference(&environment)
-                .filter(|fact| match fact {
-                    Fact::Minimum(_, scalar, _) | Fact::Maximum(_, scalar, _) => scalar.is_integer(),
-                    Fact::Zero(_) | Fact::NonZero(_) => true,
-                    _ => false,
-                }).copied().collect()));
-            for binding in std::iter::once(first).chain(consumers) {
-                match &mut *binding {
-                    Binding::Value(value) => {
-                        value.proof.origins = (0..value.regs.len())
-                            .map(|i| value.component_origins(i))
-                            .collect();
-                        value.proof.extend_equalities(&roots);
-                    }
-                    Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => owner.proof.extend_equalities(&roots),
-                    Binding::OwnedValue(owner) => {
-                        owner.value.proof.extend_equalities(&roots);
-                        owner.resources_mut(&mut |data| data.length.proof.extend_equalities(&roots));
-                    }
-                    Binding::Data(view) => view.length.extend_equalities(&roots),
-                    Binding::ApplicationData(data) => data.length.proof.extend_equalities(&roots),
-                    Binding::Tile(view) => view.length.extend_equalities(&roots),
-                    _ => {}
-                }
-                for fact in &facts {
-                    let Some(identity) = fact.identity() else {
-                        continue;
-                    };
-                    match &mut *binding {
-                        Binding::Value(value) => {
-                            for component in 0..value.regs.len() {
-                                if value.proof.origins[component].contains(&identity) {
-                                    value.proof.refine(&value.ty, component, *fact);
-                                }
-                            }
-                        }
-                        Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => {
-                            owner.place.refine_position(identity, *fact, &roots);
-                            for component in 0..owner.proof.origins.len() {
-                                if owner.proof.origins[component].contains(&identity) {
-                                    owner.proof.refine(owner.place.ty(), component, *fact);
-                                }
-                            }
-                        }
-                        Binding::OwnedValue(owner) => {
-                            for component in 0..owner.value.proof.origins.len() {
-                                if owner.value.proof.origins[component].contains(&identity) {
-                                    owner.value.proof.refine(&owner.value.ty, component, *fact);
-                                }
-                            }
-                            owner.resources_mut(&mut |data| {
-                                if data
-                                    .length
-                                    .proof
-                                    .origins
-                                    .iter()
-                                    .flatten()
-                                    .any(|id| *id == identity)
-                                {
-                                    data.length.proof.refine(&data.length.ty, 0, *fact);
-                                }
-                            });
-                        }
-                        Binding::ApplicationData(data)
-                            if data
-                                .length
-                                .proof
-                                .origins
-                                .iter()
-                                .flatten()
-                                .any(|id| *id == identity) =>
-                        {
-                            data.length.proof.refine(&data.length.ty, 0, *fact);
-                        }
-                        Binding::Data(view)
-                            if view
-                                .length
-                                .origins
-                                .iter()
-                                .flatten()
-                                .any(|id| *id == identity) =>
-                        {
-                            view.length.refine(&Ty::scalar(Scalar::U32), 0, *fact);
-                        }
-                        Binding::Tile(view)
-                            if view
-                                .length
-                                .origins
-                                .iter()
-                                .flatten()
-                                .any(|id| *id == identity) =>
-                        {
-                            view.length.refine(&Ty::scalar(Scalar::U32), 0, *fact);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        fact_fields::refine_bindings(&mut self.path, &mut self.env, &environment);
     }
     pub(super) fn join_environment_selected(
         &mut self,
