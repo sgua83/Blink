@@ -1,4 +1,5 @@
 module bootstrap.pe;
+import bootstrap.combine;
 
 // Original combined sections and relocations live through the synchronous write.
 struct PeLinkSource {
@@ -11,5 +12,8 @@ struct PeOutput {
 };
 struct PeWriteResult { u64 error; u32 status; u32 kind; usize length; };
 
-extern "C" PeWriteResult link(PeLinkSource source, PeOutput output) on cpu
-    requires nonzero(output.reserve);
+struct PeCombination { CombineIssue issue; PeWriteResult written; };
+extern "C" PeCombination link_objects(CombineSource source,u64 stack_reserve,PeOutput output) on cpu
+    requires nonzero(source.object) requires nonzero(source.relocation_count)
+    requires nonzero(source.section) requires nonzero(source.symbol)
+    requires nonzero(source.relocation) requires nonzero(source.frame) requires nonzero(output.reserve);

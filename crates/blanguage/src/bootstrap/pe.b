@@ -392,7 +392,7 @@ PeRelocationResult encode(PeInput input,PeLayout layout,address rows,address gro
     return relocate_sections(input,groups,layout.image_base,payload);
 }
 
-extern "C" PeWriteResult link(PeLinkSource source, PeOutput output) on cpu
+PeWriteResult link(PeLinkSource source, PeOutput output) on cpu
     requires nonzero(output.reserve) {
     u64 section_bytes=source.group_count*size_of<PeSection>();
     u64 import_bytes=source.import_count*size_of<PeImport>();
@@ -417,4 +417,19 @@ extern "C" PeWriteResult link(PeLinkSource source, PeOutput output) on cpu
     }
     HeapFree(heap,0,temporary);
     return result;
+}
+
+extern "C" PeCombination link_objects(CombineSource source,u64 stack_reserve,PeOutput output) on cpu
+    requires nonzero(source.object) requires nonzero(source.relocation_count)
+    requires nonzero(source.section) requires nonzero(source.symbol)
+    requires nonzero(source.relocation) requires nonzero(source.frame) requires nonzero(output.reserve) {
+    let workspace=prepare(source,address(),0u64,1);
+    let issue=combine_issue(workspace);
+    PeWriteResult written=PeWriteResult(0u64,0,0,0u64);
+    if(issue.error==0u64){
+        written=link(PeLinkSource(workspace.sections,workspace.section_count,workspace.groups,workspace.plan.groups,
+            workspace.relocations,workspace.relocation_count,workspace.plan.imports,workspace.plan.absolutes,stack_reserve),output);
+    }
+    release(workspace.storage);
+    return PeCombination(issue,written);
 }

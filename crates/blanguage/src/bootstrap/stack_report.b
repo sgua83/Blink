@@ -1,4 +1,5 @@
 module bootstrap.stack_report;
+import bootstrap.combine;
 import bootstrap.bindings;
 import bootstrap.names;
 
@@ -183,13 +184,49 @@ StackName missing_body(inout StackGraph graph, cfn<address,address,u64,u64> resi
     return StackName(text, copy.length);
 }
 
-void build_edges(inout StackGraph graph, address context, u64 frames, u64 symbols, StackHost host) on cpu
+CombineFrame mapped_frame(StackMap map,u64 index) on cpu {
+    let slot=unsafe_address(address_bits(map.frames)+index*size_of<CombineFrame>());
+    return unsafe_position<CombineFrame>(slot);
+}
+
+StackFrame report_frame(address context,u64 index,StackMap map,StackHost host) on cpu
+    requires nonzero(host.frame) {
+    if(map.frames==address()){return host.frame(context,index);}
+    let combined=mapped_frame(map,index);
+    StackFrame frame=host.frame(combined.original,index);
+    frame.position=StackPosition(combined.section,u32(combined.start),u32(combined.present));
+    return frame;
+}
+
+StackCall report_call(address context,u64 index,u64 ordinal,StackMap map,StackHost host) on cpu
+    requires nonzero(host.call) {
+    if(map.frames==address()){return host.call(context,index,ordinal);}
+    let frame=mapped_frame(map,index);
+    StackCall call=host.call(frame.original,index,ordinal);
+    if(call.kind==StackCallKind::Reference || call.kind==StackCallKind::Tail){
+        let slot=unsafe_address(address_bits(map.relocations)+
+            (frame.relocation_start+call.relocation)*size_of<CombineRelocation>());
+        let target=unsafe_position<CombineRelocation>(slot);
+        if(target.target_kind==0u64){
+            call.target=StackTarget::Section;
+            call.section=target.section;
+            call.start=u32(target.value);
+        } else {
+            call.target=StackTarget::Import;
+            call.name=StackName(target.name,target.name_length);
+            call.dll=StackName(target.library,target.library_length);
+        }
+    }
+    return call;
+}
+
+void build_edges(inout StackGraph graph,address context,u64 frames,u64 symbols,StackMap map,StackHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call)
     requires nonzero(host.symbol) requires nonzero(host.resize) {
     u64 positions = 0u64;
     u64 index = 0u64;
     while (index < frames) {
-        StackFrame frame = host.frame(context, index);
+        StackFrame frame=report_frame(context,index,map,host);
         address row = row_at(graph.rows, index);
         StackMetric metric = StackMetric(StackAmount(u64(frame.local) + 8u64, 0u64), 0, 0, StackBudget::NotSupplied);
         unsafe_position<StackRow>(row) = StackRow(frame, metric, 0u64, 0u64, 0u64, 0u64);
@@ -214,7 +251,7 @@ void build_edges(inout StackGraph graph, address context, u64 frames, u64 symbol
         StackFrame frame = unsafe_position<StackRow>(row).frame;
         u64 at = 0u64;
         while (at < frame.calls) {
-            StackCall call = host.call(context, index, at);
+            StackCall call=report_call(context,index,at,map,host);
             at += 1u64;
             if (call.kind == StackCallKind::Unreported || call.kind == StackCallKind::Indirect) {
                 if (call.kind == StackCallKind::Indirect && indirect.length == 0u64) {
@@ -387,7 +424,7 @@ extern "C" void report(address context,u64 frames,u64 symbols,StackReport input,
     StackGraph graph = StackGraph(allocate(host.resize, frames * size_of<StackRow>()),
         allocate(host.resize, frames * size_of<u64>()), BindingForest(address(), 0u64, 0u64, 0u64),
         0u64, StackBuffer(address(), 0u64), 0u64, address());
-    build_edges(graph, context, frames, symbols, host);
+    build_edges(graph,context,frames,symbols,input.map,host);
     propagate(graph, host.resize, frames, input);
     report_text(output, host.append, "Blink CPU stack report: ");
     host.append(output, input.name.data, input.name.length);
@@ -455,4 +492,22 @@ extern "C" void report(address context,u64 frames,u64 symbols,StackReport input,
         at += 1u64;
     }
     release_graph(graph, frames, host.resize);
+}
+
+
+extern "C" CombineIssue combined_report(CombineSource source,StackReport input,address output,StackHost host) on cpu
+    requires nonzero(source.object) requires nonzero(source.relocation_count)
+    requires nonzero(source.section) requires nonzero(source.symbol)
+    requires nonzero(source.relocation) requires nonzero(source.frame)
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.symbol)
+    requires nonzero(host.resize) requires nonzero(host.append) {
+    let workspace=bootstrap.combine::prepare(source,address(),0u64,0);
+    let issue=bootstrap.combine::combine_issue(workspace);
+    if(issue.error==0u64){
+        StackReport mapped=input;
+        mapped.map=StackMap(workspace.frames,workspace.relocations);
+        report(address(),workspace.frame_count,0u64,mapped,output,host);
+    }
+    bootstrap.combine::release(workspace.storage);
+    return issue;
 }

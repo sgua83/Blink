@@ -1,5 +1,4 @@
 //! 独立链接阶段只读取 COFF 目标文件及其已编译静态库，不调用 B／Rust 编译器。
-mod combine;
 mod selection;
 use selection::entry;
 pub(crate) use selection::{RootBindings, bind_root_contracts};
@@ -8,9 +7,11 @@ pub use imports::host_archive;
 mod resources;
 pub(crate) mod native;
 use crate::{
-    object::{Archive, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadSection, Section, SectionData, stack},
+    names::ModuleName,
+    native::{CoffRelocationStatus, ModuleCode, ModuleRelocation, ModuleSection, ModuleTarget},
+    object::{Archive, Relocation, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadSection, Section, SectionData, stack},
 };
-use std::path::Path;
+use std::{collections::BTreeMap, ffi::c_void, path::Path};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn link(input: &Path, output: &Path) -> Result<()> {
     link_inputs(&[input], output)
@@ -197,7 +198,7 @@ fn stack_report(inputs: Inputs<'_, usize>, budget: Option<u64>) -> Result<String
         };
         Ok(stack::report(&object.name, code, budget, reserve, runtime))
     } else {
-        combine::report(objects, budget, reserve, runtime)
+        combine_stack_report(&objects, budget, reserve, runtime)
     }
 }
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
@@ -513,7 +514,7 @@ mod windows_output {
 
     unsafe extern "C" fn link_pe(context: *mut c_void, reserve: u64) -> HostFilePart {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        match combine::link_pe(link.objects, reserve) {
+        match link_pe_image(link.objects, reserve) {
             Ok(bytes) => { link.bytes = bytes; link.bytes.as_slice().into() }
             Err(error) => { link.error = Err(error); HostFilePart::absent() }
         }
@@ -545,4 +546,297 @@ mod windows_output {
         link.error?;
         result.into_result(&output)
     }
+}
+
+
+#[repr(C)]
+struct CombineSymbol {name:*const u8,name_length:u64,section:u64,value:u64}
+#[repr(C)]
+struct CombineRelocation {
+    source:u64,slot:u64,offset:u64,target_kind:u64,section:u64,value:u64,
+    name:*const u8,name_length:u64,kind:u64,library:*const u8,library_length:u64,
+}
+#[repr(C)]
+struct CombineFrame {section:u64,start:u64,present:u64,relocation_start:usize,original:*const c_void}
+#[repr(C)]
+struct CombinePlan {
+    groups: usize,
+    imports: usize,
+    absolutes: usize,
+    error: u64,
+    at: usize,
+}
+
+#[repr(C)]
+struct CombineSourceObject {
+    sections: *const c_void,
+    section_count: usize,
+    symbols: *const c_void,
+    symbol_count: usize,
+    frames: *const c_void,
+    frame_count: usize,
+}
+
+#[repr(C)]
+struct CombineSourceSection {
+    name: *const u8,
+    name_length: usize,
+    bytes: *const u8,
+    byte_length: usize,
+    flags: u64,
+    relocations: *const c_void,
+    relocation_count: usize,
+}
+
+#[repr(C)]
+pub(crate) struct CombineSource {
+    context: *const c_void,
+    count: usize,
+    object: unsafe extern "C" fn(*const c_void, usize) -> CombineSourceObject,
+    relocation_count: unsafe extern "C" fn(*const c_void, usize) -> usize,
+    section: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> CombineSourceSection,
+    symbol: unsafe extern "C" fn(*const c_void, usize) -> CombineSymbol,
+    relocation: unsafe extern "C" fn(*const c_void, usize) -> CombineRelocation,
+    frame: unsafe extern "C" fn(*const c_void, usize) -> CombineFrame,
+}
+
+
+#[repr(C)]
+struct CombineName { data: *const u8, length: usize }
+
+impl CombineName {
+    fn text(&self) -> &str {
+        // The original selected COFF owns the borrowed UTF-8 name.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data, self.length)) }
+    }
+}
+
+#[repr(C)]
+pub(crate) struct CombineIssue { error: u64, name: CombineName }
+
+impl CombineIssue {
+    pub(crate) fn result(&self) -> Result<()> {
+        match self.error {
+            0 => Ok(()),
+            1 => Err("合并节偏移超出32位范围".into()),
+            2 => Err("模块符号地址溢出".into()),
+            3 => Err("栈函数节地址溢出".into()),
+            4 => Err("模块节地址溢出".into()),
+            5 => Err(format!("未定义模块符号 {}", self.name.text()).into()),
+            6 => Err(format!("重复定义模块符号 {}", self.name.text()).into()),
+            7 => Err("无法分配COFF节组合工作区".into()),
+            code => Err(format!("COFF节组合失败 {code}").into()),
+        }
+    }
+}
+
+#[repr(C)]
+struct ModuleOutput {
+    context: *mut c_void,
+    section: unsafe extern "C" fn(*mut c_void, CombineName, usize, usize, u32) -> *mut u8,
+    initialized: unsafe extern "C" fn(*mut c_void, usize, usize),
+    symbol: unsafe extern "C" fn(*mut c_void, usize, usize, usize, u32),
+    relocation: unsafe extern "C" fn(*mut c_void, usize, usize, usize, CombineRelocation),
+}
+
+struct ModuleRows<'code> {
+    objects: *mut Selected<LinkSectionBytes<'code>>,
+    image: ModuleCode,
+}
+
+unsafe extern "C" fn module_section(
+    context: *mut c_void, name: CombineName, bytes: usize, relocations: usize, flags: u32,
+) -> *mut u8 {
+    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
+    let mut section = ModuleSection {
+        name: name.text().to_owned(), bytes: Vec::with_capacity(bytes), flags,
+        relocations: Vec::with_capacity(relocations),
+    };
+    let storage = section.bytes.as_mut_ptr();
+    output.image.sections.push(section);
+    storage
+}
+
+unsafe extern "C" fn module_initialized(context: *mut c_void, group: usize, bytes: usize) {
+    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
+    // The module writer initializes the full group before committing its length.
+    unsafe { output.image.sections[group].bytes.set_len(bytes); }
+}
+
+unsafe extern "C" fn module_symbol(context: *mut c_void, object: usize, symbol: usize, section: usize, value: u32) {
+    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
+    let original = unsafe { &mut *output.objects.add(object) };
+    let name = std::mem::take(&mut original.definitions[symbol].name);
+    output.image.symbols.insert(name, (section, value));
+}
+
+unsafe extern "C" fn module_relocation(
+    context: *mut c_void, object: usize, section: usize, slot: usize, row: CombineRelocation,
+) {
+    let output = unsafe { &mut *context.cast::<ModuleRows<'_>>() };
+    let target = if row.target_kind == 0 {
+        ModuleTarget::Section { section: row.section as usize, value: row.value as u32 }
+    } else {
+        // Only original imports still have a named target after B resolves symbols.
+        let original = unsafe { &mut *output.objects.add(object) };
+        let target = &mut original.sections[section].relocations[slot].target;
+        let Target::Import(import) = std::mem::replace(target, Target::Section(0, 0)) else { unreachable!() };
+        ModuleTarget::Import(crate::ast::ExternalName { library: import.dll, symbol: import.name })
+    };
+    output.image.sections[row.source as usize].relocations.push(ModuleRelocation {
+        offset: row.offset as usize, kind: row.kind as u16, target,
+    });
+}
+
+#[repr(C)]
+struct PeOutput {
+    context: *mut c_void,
+    reserve: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+}
+#[repr(C)]
+struct PeWriteResult {
+    error: u64,
+    status: CoffRelocationStatus,
+    kind: u32,
+    length: usize,
+}
+#[repr(C)]
+struct PeCombination { issue: CombineIssue, written: PeWriteResult }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.combine::module_image"]
+    fn module_image(source: CombineSource, local: *const ModuleName<'_>, count: usize, output: ModuleOutput) -> CombineIssue;
+    #[link_name = "bootstrap.pe::link_objects"]
+    fn write_pe(source: CombineSource, stack_reserve: u64, output: PeOutput) -> PeCombination;
+}
+
+fn combine_module(mut objects: Vec<Selected<LinkSectionBytes<'_>>>, local: &[ModuleName<'_>]) -> Result<ModuleCode> {
+    let rows = objects.as_mut_ptr();
+    let source = CombineBorrow { objects: rows, count: objects.len(), extent };
+    let mut output = ModuleRows { objects: rows, image: ModuleCode { sections: Vec::new(), symbols: BTreeMap::new() } };
+    let host = ModuleOutput {
+        context: std::ptr::from_mut(&mut output).cast(), section: module_section,
+        initialized: module_initialized, symbol: module_symbol, relocation: module_relocation,
+    };
+    unsafe { module_image(source.source(), local.as_ptr(), local.len(), host) }.result()?;
+    Ok(output.image)
+}
+
+unsafe extern "C" fn reserve_pe(context: *mut c_void, bytes: usize) -> *mut u8 {
+    let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+    match output.try_reserve_exact(bytes) {
+        Ok(()) => output.as_mut_ptr(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn link_pe_image(objects: &[Selected<LinkSectionBytes<'_>>], stack_reserve: u64) -> Result<Vec<u8>> {
+    let input = CombineBorrow { objects: objects.as_ptr(), count: objects.len(), extent };
+    let mut output = Vec::new();
+    let destination = PeOutput { context: std::ptr::from_mut(&mut output).cast(), reserve: reserve_pe };
+    let PeCombination { issue, written } = unsafe { write_pe(input.source(), stack_reserve, destination) };
+    issue.result()?;
+    match written.error {
+        0 => {}
+        1 => return Err("PE映像或节目录超出格式范围".into()),
+        2 => return Err("重定位引用未知节".into()),
+        3 => return Err("无法分配PE链接工作区或输出缓冲".into()),
+        4 => return Err("应用目标文件缺少展开信息".into()),
+        code => return Err(format!("PE格式生成失败 {code}").into()),
+    }
+    written.status.result(written.kind)?;
+    unsafe { output.set_len(written.length); }
+    Ok(output)
+}
+
+fn combine_stack_report(
+    objects: &[Selected<usize>], budget: Option<u64>, reserve: Option<u64>, runtime: bool,
+) -> Result<String> {
+    let input = CombineBorrow {
+        objects: objects.as_ptr(), count: objects.len(), extent: |&length| (std::ptr::null(), length),
+    };
+    stack::report_combined(input.source(), &objects[0].name, budget, reserve, runtime)
+}
+
+fn extent(bytes: &LinkSectionBytes<'_>) -> (*const u8, usize) {
+    let bytes = bytes.as_ref();
+    (bytes.as_ptr(), bytes.len())
+}
+
+struct CombineBorrow<Payload> {
+    objects: *const Selected<Payload>,
+    count: usize,
+    extent: fn(&Payload) -> (*const u8, usize),
+}
+
+impl<Payload> CombineBorrow<Payload> {
+    fn source(&self) -> CombineSource {
+        CombineSource {
+            context: std::ptr::from_ref(self).cast(), count: self.count,
+            object: source_object::<Payload>, relocation_count: relocation_count::<Payload>,
+            section: source_section::<Payload>, symbol: source_symbol,
+            relocation: source_relocation, frame: source_frame,
+        }
+    }
+}
+
+// These views borrow original selected records. B owns indexing, projection order and storage.
+unsafe extern "C" fn source_object<Payload>(context: *const c_void, index: usize) -> CombineSourceObject {
+    let source = unsafe { &*context.cast::<CombineBorrow<Payload>>() };
+    let object = unsafe { &*source.objects.add(index) };
+    CombineSourceObject {
+        sections: object.sections.as_ptr().cast(), section_count: object.sections.len(),
+        symbols: object.definitions.as_ptr().cast(), symbol_count: object.definitions.len(),
+        frames: object.stack.as_ptr().cast(), frame_count: object.stack.len(),
+    }
+}
+
+unsafe extern "C" fn relocation_count<Payload>(sections: *const c_void, index: usize) -> usize {
+    let entry = unsafe { &*sections.cast::<Section<SectionData<Payload>>>().add(index) };
+    entry.relocations.len()
+}
+
+unsafe extern "C" fn source_section<Payload>(
+    context: *const c_void, sections: *const c_void, index: usize,
+) -> CombineSourceSection {
+    let source = unsafe { &*context.cast::<CombineBorrow<Payload>>() };
+    let entry = unsafe { &*sections.cast::<Section<SectionData<Payload>>>().add(index) };
+    let (bytes, byte_length) = match &entry.bytes {
+        SectionData::Initialized(bytes) => (source.extent)(bytes),
+        SectionData::ZeroFill(length) => (std::ptr::null(), *length),
+    };
+    CombineSourceSection {
+        name: entry.name.as_ptr(), name_length: entry.name.len(),
+        bytes, byte_length, flags: u64::from(entry.flags),
+        relocations: entry.relocations.as_ptr().cast(), relocation_count: entry.relocations.len(),
+    }
+}
+
+unsafe extern "C" fn source_symbol(symbols: *const c_void, index: usize) -> CombineSymbol {
+    let symbol = unsafe { &*symbols.cast::<Definition>().add(index) };
+    CombineSymbol {
+        name: symbol.name.as_ptr(), name_length: symbol.name.len() as u64,
+        section: symbol.section as u64, value: u64::from(symbol.value),
+    }
+}
+
+unsafe extern "C" fn source_relocation(rows: *const c_void, index: usize) -> CombineRelocation {
+    let row = unsafe { &*rows.cast::<Relocation>().add(index) };
+    let empty = "";
+    let (target_kind, section, value, name, library) = match &row.target {
+        Target::Section(section, value) => (0, *section as u64, u64::from(*value), empty, empty),
+        Target::Import(import) => (1, 0, 0, import.name.as_str(), import.dll.as_str()),
+        Target::Symbol(name) => (2, 0, 0, name.as_str(), empty),
+    };
+    CombineRelocation {
+        source: 0, slot: 0, offset: row.offset as u64,
+        target_kind, section, value, name: name.as_ptr(), name_length: name.len() as u64,
+        kind: u64::from(row.kind), library: library.as_ptr(), library_length: library.len() as u64,
+    }
+}
+
+unsafe extern "C" fn source_frame(frames: *const c_void, index: usize) -> CombineFrame {
+    let frame = unsafe { &*frames.cast::<stack::Frame>().add(index) };
+    let (section, start, present) = frame.coff.map_or((0, 0, 0), |(section, start)| (section as u64, u64::from(start), 1));
+    CombineFrame { section, start, present, relocation_start: 0, original: std::ptr::from_ref(frame).cast() }
 }

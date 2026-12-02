@@ -213,7 +213,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     &["build_schedule", "names", "path_core", "proof_facts"]
                 }
                 "build_digest" => &["text_core", "proof_facts", "declarations", "names"],
-                "stack_report" => &["names", "bindings"],
+                "stack_report" => &["names", "bindings", "combine"],
                 "spirv_observation" => &["bindings"],
                 "artifact_encoding" => &["spirv_observation", "bindings", "text_core", "unicode_scalar"],
                 "export_output" => {

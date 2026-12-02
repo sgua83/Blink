@@ -1,5 +1,6 @@
 //! Borrow native inputs and receive the synchronous Blink stack report.
-use super::{Call, CallTarget, Code};
+use super::{Call, CallTarget, Code, Frame};
+use crate::linker::{CombineIssue, CombineSource};
 use std::{
     alloc::{self, Layout},
     ffi::c_void,
@@ -53,7 +54,11 @@ struct CallInfo {
     start: u32,
     kind: CallKind,
     target: TargetKind,
+    relocation: usize,
 }
+
+#[repr(C)]
+struct StackMap { frames: *const c_void, relocations: *const c_void }
 
 #[repr(C)]
 struct Report {
@@ -63,6 +68,7 @@ struct Report {
     has_budget: u32,
     has_reserve: u32,
     runtime: u32,
+    map: StackMap,
 }
 
 #[repr(C)]
@@ -84,11 +90,16 @@ unsafe extern "C" {
         output: *mut c_void,
         host: Host,
     );
+    #[link_name = "bootstrap.stack_report::combined_report"]
+    fn write_combined_report(source: CombineSource, input: Report, output: *mut c_void, host: Host) -> CombineIssue;
 }
 
 unsafe extern "C" fn read_frame(slot: *const c_void, index: u64) -> FrameInfo {
     let code = unsafe { &*slot.cast::<Code<'_>>() };
-    let frame = &code.frames[index as usize];
+    frame_info(&code.frames[index as usize])
+}
+
+fn frame_info(frame: &Frame) -> FrameInfo {
     let position = frame.coff.map_or(
         Position { section: 0, start: 0, present: 0 },
         |(section, start)| Position { section: section as u64, start, present: 1 },
@@ -101,9 +112,7 @@ unsafe extern "C" fn read_frame(slot: *const c_void, index: u64) -> FrameInfo {
     }
 }
 
-unsafe extern "C" fn read_call(slot: *const c_void, index: u64, ordinal: u64) -> CallInfo {
-    let code = unsafe { &*slot.cast::<Code<'_>>() };
-    let frame = &code.frames[index as usize];
+fn raw_call(call: &Call) -> CallInfo {
     let mut value = CallInfo {
         name: Name::new(""),
         dll: Name::new(""),
@@ -111,8 +120,9 @@ unsafe extern "C" fn read_call(slot: *const c_void, index: u64, ordinal: u64) ->
         start: 0,
         kind: CallKind::Indirect,
         target: TargetKind::Section,
+        relocation: 0,
     };
-    match &frame.calls[ordinal as usize] {
+    match call {
         Call::Unreported(reason) => {
             value.kind = CallKind::Unreported;
             value.name = Name::new(reason);
@@ -120,24 +130,44 @@ unsafe extern "C" fn read_call(slot: *const c_void, index: u64, ordinal: u64) ->
         Call::Indirect => {}
         Call::Reference { relocation, tail } => {
             value.kind = if *tail { CallKind::Tail } else { CallKind::Reference };
-            match (code.target)(frame.coff.unwrap().0, *relocation) {
-                CallTarget::Section(section, start) => {
-                    value.section = section as u64;
-                    value.start = start;
-                }
-                CallTarget::Symbol(name) => {
-                    value.target = TargetKind::Symbol;
-                    value.name = Name::new(name);
-                }
-                CallTarget::Import { dll, name } => {
-                    value.target = TargetKind::Import;
-                    value.name = Name::new(name);
-                    value.dll = Name::new(dll);
-                }
+            value.relocation = *relocation;
+        }
+    }
+    value
+}
+
+unsafe extern "C" fn read_call(slot: *const c_void, index: u64, ordinal: u64) -> CallInfo {
+    let code = unsafe { &*slot.cast::<Code<'_>>() };
+    let frame = &code.frames[index as usize];
+    let call = &frame.calls[ordinal as usize];
+    let mut value = raw_call(call);
+    if let Call::Reference { relocation, .. } = call {
+        match (code.target)(frame.coff.unwrap().0, *relocation) {
+            CallTarget::Section(section, start) => {
+                value.section = section as u64;
+                value.start = start;
+            }
+            CallTarget::Symbol(name) => {
+                value.target = TargetKind::Symbol;
+                value.name = Name::new(name);
+            }
+            CallTarget::Import { dll, name } => {
+                value.target = TargetKind::Import;
+                value.name = Name::new(name);
+                value.dll = Name::new(dll);
             }
         }
     }
     value
+}
+
+unsafe extern "C" fn combined_frame(frame: *const c_void, _index: u64) -> FrameInfo {
+    frame_info(unsafe { &*frame.cast::<Frame>() })
+}
+
+unsafe extern "C" fn combined_call(frame: *const c_void, _index: u64, ordinal: u64) -> CallInfo {
+    let frame = unsafe { &*frame.cast::<Frame>() };
+    raw_call(&frame.calls[ordinal as usize])
 }
 
 unsafe extern "C" fn read_symbol(slot: *const c_void, index: u64) -> SymbolInfo {
@@ -176,15 +206,20 @@ unsafe extern "C" fn append_text(output: *mut c_void, data: *const u8, length: u
     output.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
 }
 
-pub(crate) fn report(name: &str, code: Code<'_>, budget: Option<u64>, reserve: Option<u64>, runtime: bool) -> String {
-    let input = Report {
+fn report_input(name: &str, budget: Option<u64>, reserve: Option<u64>, runtime: bool) -> Report {
+    Report {
         name: Name::new(name),
         budget: budget.unwrap_or(0),
         reserve: reserve.unwrap_or(0),
         has_budget: u32::from(budget.is_some()),
         has_reserve: u32::from(reserve.is_some()),
         runtime: u32::from(runtime),
-    };
+        map: StackMap { frames: std::ptr::null(), relocations: std::ptr::null() },
+    }
+}
+
+pub(crate) fn report(name: &str, code: Code<'_>, budget: Option<u64>, reserve: Option<u64>, runtime: bool) -> String {
+    let input = report_input(name, budget, reserve, runtime);
     let mut output = String::new();
     let host = Host { frame: read_frame, call: read_call, symbol: read_symbol, resize, append: append_text };
     unsafe {
@@ -198,4 +233,14 @@ pub(crate) fn report(name: &str, code: Code<'_>, budget: Option<u64>, reserve: O
         );
     }
     output
+}
+
+pub(crate) fn report_combined(
+    source: CombineSource, name: &str, budget: Option<u64>, reserve: Option<u64>, runtime: bool,
+) -> crate::linker::Result<String> {
+    let input = report_input(name, budget, reserve, runtime);
+    let mut output = String::new();
+    let host = Host { frame: combined_frame, call: combined_call, symbol: read_symbol, resize, append: append_text };
+    unsafe { write_combined_report(source, input, std::ptr::from_mut(&mut output).cast(), host) }.result()?;
+    Ok(output)
 }

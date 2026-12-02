@@ -1,7 +1,7 @@
 //! Stack information follows the same sections and relocations as native code.
 use super::{Archive, Definition, Section, Symbol, Target};
 mod analysis;
-pub(crate) use analysis::report;
+pub(crate) use analysis::{report, report_combined};
 
 pub(crate) struct Frame {
     pub name: String,
