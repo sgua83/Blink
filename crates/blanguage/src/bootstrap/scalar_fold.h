@@ -143,10 +143,11 @@ extern "C" IntegerWideChecked integer_wide_checked_multiply(IntegerWide a,Intege
 extern "C" IntegerWideDivision integer_wide_unsigned_divide(IntegerWide numerator,IntegerWide denominator) on cpu;
 
 // Scalar set values borrow original native storage through synchronous reads.
-struct RangeSetOutput {
-    cfn<BitRange,address,u64> get;
-    cfn<void,address,u64,BitRange> set;
-    cfn<void,address,BitRange> push;
+struct RangeRecords { address records; u64 count; };
+struct RangeCastChain { u32 source; u32 low; u32 extended; u32 target; u32 nonzero; };
+struct BinaryRangeInputs {
+    u32 scalar; u32 right_scalar; u32 same_value; u32 zero_quotient;
+    u32 minimum_difference; u32 track_origin;
 };
 
 // A count of zero or one uses an inline BitRange. A larger count owns the
@@ -155,19 +156,21 @@ struct ProofRangeStorage { u64 count; BitRange payload; };
 extern "C" address proof_range_records(address storage) on cpu;
 extern "C" BitRange proof_range_record(address records, u64 index) on cpu;
 extern "C" BitRange proof_range_side(address sides, u32 side, u64 index) on cpu;
+
 extern "C" BitRange proof_range_get(address storage, u64 index) on cpu;
 extern "C" void proof_range_set(address storage, u64 index, BitRange value) on cpu;
 extern "C" void proof_range_push(address storage, BitRange value) on cpu;
 extern "C" void proof_range_push_ends(address storage, u64 lower, u64 upper) on cpu;
-extern "C" void proof_range_truncate(address storage, u64 count) on cpu;
+
 extern "C" void proof_range_clone(address storage, address output) on cpu;
+extern "C" void proof_range_truncate(address storage, u64 count) on cpu;
+extern "C" void proof_range_finish(address storage, u64 count) on cpu;
 extern "C" void proof_range_drop(address storage) on cpu;
 extern "C" u64 proof_range_append(address storage, address source) on cpu;
 extern "C" void proof_range_collect(address input, cfn<RangeSetNext,address> pull, address storage) on cpu
     requires nonzero(pull);
-extern "C" void loop_shift_ranges(RangeInput input, address output, IntegerWide lower, IntegerWide upper,
-    u32 nonzero) on cpu requires nonzero(input.get);
-extern "C" void loop_reflect_ranges(RangeInput input, address output, u32 amount) on cpu requires nonzero(input.get);
+extern "C" void loop_shift_ranges(RangeRecords input,address output,IntegerWide lower,IntegerWide upper,u32 nonzero) on cpu;
+extern "C" void loop_reflect_ranges(RangeRecords input,address output,u32 amount) on cpu;
 struct IntegerBinaryProof {
     IntegerRangeOperation operation;
     u32 width;
@@ -182,23 +185,19 @@ struct IntegerBinaryProof {
     u32 track_origin;
 };
 struct IntegerBinaryResult { u64 count; u32 origin; };
-extern "C" IntegerBinaryResult range_set_integer_binary(RangeInput left, RangeInput right,
-    RangeInput right_counts, address output, RangeSetOutput host, IntegerBinaryProof proof) on cpu
-    requires nonzero(left.get) requires nonzero(right.get) requires nonzero(right_counts.get)
-    requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push);
+
 struct RangeSetCastInfo {
     u32 source_width; u32 source_signed; u32 target_width;
     u32 source_integer; u32 same; u32 nonzero;
     u64 source_mask; u64 source_bias; u64 target_bias;
 };
-extern "C" u64 range_set_normalize(address output,u64 count,RangeSetOutput host) on cpu
-    requires nonzero(host.get) requires nonzero(host.set);
-extern "C" void range_set_sorted(address input,cfn<RangeSetNext,address> pull,address output,cfn<void,address,BitRange> push) on cpu
-    requires nonzero(pull) requires nonzero(push);
-extern "C" void range_set_full(address output,cfn<void,address,BitRange> push) on cpu requires nonzero(push);
-extern "C" void range_set_interval(address output,cfn<void,address,BitRange> push,u64 lower,u64 upper) on cpu requires nonzero(push);
+
+extern "C" void range_set_sorted(address input,cfn<RangeSetNext,address> pull,address output) on cpu requires nonzero(pull);
+extern "C" void range_set_full(address output) on cpu;
+extern "C" void range_set_interval(address output,u64 lower,u64 upper) on cpu;
 extern "C" BitRange range_set_hull(address input,u64 count,cfn<BitRange,address,u32,u64> get) on cpu requires nonzero(get);
-extern "C" bool range_set_contains(address input,u64 count,cfn<BitRange,address,u32,u64> get,u64 value) on cpu requires nonzero(get);
+extern "C" BitRange proof_range_hull(RangeRecords input) on cpu;
+extern "C" bool range_set_contains(RangeRecords input,u64 value) on cpu;
 extern "C" void range_set_union(address input,u64 left,u64 right,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push) on cpu
     requires nonzero(get) requires nonzero(push);
 struct RangeSetProjection { u64 lower; u64 upper; u64 excluded; u32 exclude; };
@@ -209,6 +208,7 @@ extern "C" bool range_set_project_contains(address input,u64 count,cfn<BitRange,
     requires nonzero(get) requires nonzero(push);
 extern "C" BitRange range_set_projected_hull(address input,u64 count,cfn<BitRange,address,u32,u64> get,
     RangeSetProjection projection) on cpu requires nonzero(get);
+extern "C" BitRange proof_range_projected_hull(RangeRecords input,RangeSetProjection projection) on cpu;
 struct RangeSetRequirement {
     u64 order_bias;
     BitPattern known;
@@ -220,56 +220,42 @@ struct RangeSetRequirement {
 extern "C" bool range_set_covers_projected(address input,u64 count,cfn<BitRange,address,u32,u64> get,
     RangeSetProjection projection,RangeSetRequirement requirement) on cpu
     requires nonzero(get) requires nonzero(requirement.interval);
-extern "C" void range_set_restrict(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 lower,u64 upper) on cpu
-    requires nonzero(get) requires nonzero(push);
+extern "C" void range_set_restrict(RangeRecords input,address output,u64 lower,u64 upper) on cpu;
 enum KnownProofSource : u32 { Unknown = 0; BooleanCondition = 1; SingletonRange = 2; ZeroCondition = 3; };
 struct KnownProofValue { u64 bits; KnownProofSource source; };
 
 extern "C" KnownProofValue proof_known_value(u32 scalar_code, address ranges, u64 count,
     address condition, cfn<bool,address,u32> possible) on cpu requires nonzero(possible);
 
-extern "C" void range_set_without(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 value) on cpu
-    requires nonzero(get) requires nonzero(push);
-extern "C" u64 range_set_cast(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,RangeSetOutput host,RangeSetCastInfo query) on cpu
-    requires nonzero(get) requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push);
+extern "C" void range_set_without(RangeRecords input,address output,u64 value) on cpu;
+extern "C" void range_set_cast(RangeRecords input,address output,RangeCastChain chain) on cpu;
 struct RangeSetCastStep {
     u32 source_width; u32 source_signed; u32 target_width; u32 same;
     u64 target_bias;
 };
-extern "C" u64 range_set_cast_chain(address input,u64 count,cfn<BitRange,address,u32,u64> get,
-    address output,RangeSetOutput host,RangeSetCastInfo first,RangeSetCastStep second,RangeSetCastStep last) on cpu
-    requires nonzero(get) requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push);
+
 struct RangeSetCastSummary { BitRange hull; u32 contains; };
-extern "C" RangeSetCastSummary range_set_cast_summary(address input,u64 count,cfn<BitRange,address,u32,u64> get,
-    RangeSetCastInfo first,RangeSetCastStep second,RangeSetCastStep last) on cpu requires nonzero(get);
-extern "C" u64 range_set_counts(RangeInput input, address output, RangeSetOutput host, u32 width, u64 bias) on cpu
-    requires nonzero(input.get) requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push);
+extern "C" RangeSetCastSummary range_set_cast_summary(RangeRecords input,RangeCastChain chain) on cpu;
+extern "C" void range_set_counts(RangeRecords input,address output,u32 scalar) on cpu;
 
 struct ComputedIntegerType { u32 width; u32 signed; u32 floating; u64 mask; u64 bias; };
 struct IntegerCallOperand { u32 kind; address identity; u64 bits; };
 struct IntegerCallBinding { u32 present; address identity; address intervals; u64 count; };
-struct IntegerCallStorage { address left; address right; address counts; address output; };
-struct IntegerCallHost {
-    cfn<IntegerCallBinding,address,u32,address> input;
-    cfn<BitRange,address,u64> interval;
-    RangeSetOutput ranges;
-};
 struct IntegerCallResult {
     u32 present;
     u32 has_ranges;
-    u64 count;
     IntegerCallOperand left;
     IntegerCallOperand right;
 };
 
-extern "C" IntegerCallResult project_integer_call(address context, u32 operation, ComputedIntegerType scalar,
-    IntegerCallOperand left, IntegerCallOperand right, u32 with_ranges,
-    IntegerCallStorage storage, IntegerCallHost host) on cpu
-    requires nonzero(host.input) requires nonzero(host.interval)
-    requires nonzero(host.ranges.get) requires nonzero(host.ranges.set) requires nonzero(host.ranges.push);
+extern "C" IntegerCallResult project_integer_call(address context, u32 operation, u32 scalar_code,
+    IntegerCallOperand left, IntegerCallOperand right, u32 with_ranges, address output,
+    cfn<IntegerCallBinding,address,u32,address> input) on cpu requires nonzero(input);
 
 BitRange computed_range_hull(u32 operation, ComputedIntegerType scalar, BitRange left,
     BitRange right, BitRange limit) on cpu;
-extern "C" u64 range_set_map(RangeInput input, address operation,
-    cfn<u64,address,BitRange,address> invoke, address output, RangeSetOutput host) on cpu
-    requires nonzero(input.get) requires nonzero(invoke) requires nonzero(host.get) requires nonzero(host.set);
+extern "C" void range_set_map(RangeRecords input, address operation,
+    cfn<u64,address,BitRange,address> invoke, address output) on cpu requires nonzero(invoke);
+extern "C" u32 proof_range_binary(address spelling, u64 length, RangeRecords left,
+    RangeRecords right, BinaryRangeInputs flags, address output) on cpu;
+extern "C" void range_set_intersection(RangeRecords left, RangeRecords right, address output) on cpu;

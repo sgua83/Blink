@@ -70,9 +70,6 @@ unsafe extern "C" {
     #[link_name = "codec.scalar_ranges::element_ranges_within"]
     fn element_ranges_within(actual: RangeInput, allowed: RangeInput, order_bias: Bits,
         known: BitPattern, required: BitPattern) -> u32;
-    #[cfg(feature = "compiler")]
-    #[link_name = "codec.scalar_ranges::intersect_ranges"]
-    pub(crate) fn intersect_ranges(left: RangeInput, right: RangeInput, output: *mut c_void, push: Push) -> usize;
     #[link_name = "codec.scalar_ranges::intersect_element_ranges"]
     fn intersect_element_ranges(left: RangeInput, right: RangeInput, write_left: Write,
         write_right: Write, left_bits: BitPattern, right_bits: BitPattern, output: *mut c_void,

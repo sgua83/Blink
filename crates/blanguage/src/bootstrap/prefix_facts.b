@@ -941,14 +941,13 @@ void intersect_element_proof(address slot,RangeInput other) on cpu requires nonz
 
 extern "C" void restrict_element_proof(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get) {
     ProofRangeStorage required=ProofRangeStorage(0u64,BitRange(0u64,0u64));
-    let wanted=unsafe_address(address_bits(address_of(required)));
+    let wanted=address_of(required);
     usize at=0u64;
     while(at<requirement.count){
         proof_range_push(wanted,requirement.get(requirement.values,at));
         at+=1u64;
     }
-    let writer=RangeSetOutput(c_function(proof_range_get),c_function(proof_range_set),c_function(proof_range_push));
-    proof_range_truncate(wanted,range_set_normalize(wanted,requirement.count,writer));
+    proof_range_finish(wanted,requirement.count);
     intersect_element_proof(slot,RangeInput(proof_range_records(wanted),
         unsafe_position<ProofRangeStorage>(wanted).count,c_function(proof_range_record)));
     proof_range_drop(wanted);

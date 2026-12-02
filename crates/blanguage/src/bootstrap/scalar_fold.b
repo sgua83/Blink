@@ -10,20 +10,15 @@ extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNE
 extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
-struct ProofRangeHeap { u64 capacity; address records; };
-
 address proof_range_address(address base, u64 bytes) on cpu {
     return unsafe_address(address_bits(base) + bytes);
 }
 
-address proof_range_payload(address storage) on cpu {
-    return proof_range_address(storage, size_of<u64>());
-}
-
 extern "C" address proof_range_records(address storage) on cpu {
-    address payload = proof_range_payload(storage);
-    if (unsafe_position<u64>(storage) <= 1u64) { return payload; }
-    return unsafe_position<ProofRangeHeap>(payload).records;
+    if (unsafe_position<ProofRangeStorage>(storage).count <= 1u64) {
+        return address_of(unsafe_position<ProofRangeStorage>(storage).payload);
+    }
+    return unsafe_address(unsafe_position<ProofRangeStorage>(storage).payload.upper);
 }
 
 extern "C" BitRange proof_range_record(address records, u64 index) on cpu {
@@ -45,36 +40,29 @@ extern "C" void proof_range_set(address storage, u64 index, BitRange value) on c
 }
 
 extern "C" void proof_range_push(address storage, BitRange value) on cpu {
-    u64 count = unsafe_position<u64>(storage);
-    address payload = proof_range_payload(storage);
+    ProofRangeStorage current = unsafe_position<ProofRangeStorage>(storage);
+    u64 count = current.count;
     if (count == 0u64) {
-        unsafe_position<BitRange>(payload) = value;
-        unsafe_position<u64>(storage) = 1u64;
+        unsafe_position<ProofRangeStorage>(storage) = ProofRangeStorage(1u64, value);
         return;
     }
 
-    ProofRangeHeap heap;
+    u64 capacity = current.payload.lower;
+    address records = unsafe_address(current.payload.upper);
     if (count == 1u64) {
-        BitRange first = unsafe_position<BitRange>(payload);
-        address records = HeapAlloc(GetProcessHeap(), 0, 4u64 * size_of<BitRange>());
+        capacity = 4u64;
+        records = HeapAlloc(GetProcessHeap(), 0, capacity * size_of<BitRange>());
         if (records == address()) { abort(); return; }
-        unsafe_position<BitRange>(records) = first;
-        heap = ProofRangeHeap(4u64, records);
-        unsafe_position<ProofRangeHeap>(payload) = heap;
-    } else {
-        heap = unsafe_position<ProofRangeHeap>(payload);
-        if (count == heap.capacity) {
-            u64 limit = 9223372036854775807u64 / size_of<BitRange>();
-            if (count == limit) { abort(); return; }
-            u64 capacity = count + min(count, limit - count);
-            address records = HeapReAlloc(GetProcessHeap(), 0, heap.records, capacity * size_of<BitRange>());
-            if (records == address()) { abort(); return; }
-            heap = ProofRangeHeap(capacity, records);
-            unsafe_position<ProofRangeHeap>(payload) = heap;
-        }
+        unsafe_position<BitRange>(records) = current.payload;
+    } else if (count == capacity) {
+        u64 limit = 9223372036854775807u64 / size_of<BitRange>();
+        if (count == limit) { abort(); return; }
+        capacity = count + min(count, limit - count);
+        records = HeapReAlloc(GetProcessHeap(), 0, records, capacity * size_of<BitRange>());
+        if (records == address()) { abort(); return; }
     }
-    unsafe_position<BitRange>(proof_range_address(heap.records, count * size_of<BitRange>())) = value;
-    unsafe_position<u64>(storage) = count + 1u64;
+    unsafe_position<BitRange>(proof_range_address(records, count * size_of<BitRange>())) = value;
+    unsafe_position<ProofRangeStorage>(storage) = ProofRangeStorage(count + 1u64, BitRange(capacity, address_bits(records)));
 }
 
 extern "C" void proof_range_push_ends(address storage, u64 lower, u64 upper) on cpu {
@@ -82,30 +70,27 @@ extern "C" void proof_range_push_ends(address storage, u64 lower, u64 upper) on 
 }
 
 extern "C" void proof_range_truncate(address storage, u64 count) on cpu {
-    u64 length = unsafe_position<u64>(storage);
-    if (count >= length) { return; }
-    if (count <= 1u64 && length > 1u64) {
-        address payload = proof_range_payload(storage);
-        address records = unsafe_position<ProofRangeHeap>(payload).records;
-        if (count == 1u64) { unsafe_position<BitRange>(payload) = unsafe_position<BitRange>(records); }
+    ProofRangeStorage current = unsafe_position<ProofRangeStorage>(storage);
+    if (count >= current.count) { return; }
+    if (count <= 1u64 && current.count > 1u64) {
+        address records = unsafe_address(current.payload.upper);
+        current.payload = count == 1u64 ? unsafe_position<BitRange>(records) : BitRange(0u64, 0u64);
         HeapFree(GetProcessHeap(), 0, records);
     }
-    unsafe_position<u64>(storage) = count;
+    current.count = count;
+    unsafe_position<ProofRangeStorage>(storage) = current;
 }
 
 extern "C" void proof_range_clone(address storage, address output) on cpu {
-    u64 count = unsafe_position<u64>(storage);
-    address records = proof_range_records(storage);
-    if (count > 1u64) {
-        u64 bytes = count * size_of<BitRange>();
+    ProofRangeStorage current = unsafe_position<ProofRangeStorage>(storage);
+    if (current.count > 1u64) {
+        u64 bytes = current.count * size_of<BitRange>();
         address copy = HeapAlloc(GetProcessHeap(), 0, bytes);
         if (copy == address()) { abort(); return; }
-        RtlMoveMemory(copy, records, bytes);
-        unsafe_position<ProofRangeHeap>(proof_range_payload(output)) = ProofRangeHeap(count, copy);
-    } else if (count == 1u64) {
-        unsafe_position<BitRange>(proof_range_payload(output)) = unsafe_position<BitRange>(records);
+        RtlMoveMemory(copy, unsafe_address(current.payload.upper), bytes);
+        current.payload = BitRange(current.count, address_bits(copy));
     }
-    unsafe_position<u64>(output) = count;
+    unsafe_position<ProofRangeStorage>(output) = current;
 }
 
 extern "C" void proof_range_drop(address storage) on cpu {
@@ -113,14 +98,14 @@ extern "C" void proof_range_drop(address storage) on cpu {
 }
 
 extern "C" u64 proof_range_append(address storage, address source) on cpu {
-    u64 count = unsafe_position<u64>(source);
+    u64 count = unsafe_position<ProofRangeStorage>(source).count;
     address records = proof_range_records(source);
     u64 index = 0u64;
     while (index < count) {
         proof_range_push(storage, proof_range_record(records, index));
         index += 1u64;
     }
-    return unsafe_position<u64>(storage);
+    return unsafe_position<ProofRangeStorage>(storage).count;
 }
 
 extern "C" void proof_range_collect(address input, cfn<RangeSetNext,address> pull, address storage) on cpu
@@ -130,10 +115,11 @@ extern "C" void proof_range_collect(address input, cfn<RangeSetNext,address> pul
         if (next.present == 0) { break; }
         proof_range_push(storage, next.value);
     }
-    RangeSetOutput host = RangeSetOutput(c_function(proof_range_get), c_function(proof_range_set),
-        c_function(proof_range_push));
-    u64 count = range_set_normalize(storage, unsafe_position<u64>(storage), host);
-    proof_range_truncate(storage, count);
+    proof_range_finish(storage, unsafe_position<ProofRangeStorage>(storage).count);
+}
+
+extern "C" void proof_range_finish(address storage, u64 count) on cpu {
+    proof_range_truncate(storage, range_set_normalize(storage, count));
 }
 
 u64 truncate(u64 bits, u32 width) on cpu {
@@ -610,9 +596,7 @@ extern "C" void proof_bitcast_component(u32 target_code, address records, u64 co
         }
         index += 1u64;
     }
-    RangeSetOutput storage = RangeSetOutput(c_function(proof_range_get), c_function(proof_range_set),
-        c_function(proof_range_push));
-    proof_range_truncate(output, range_set_normalize(output, unsafe_position<u64>(output), storage));
+    proof_range_finish(output, unsafe_position<ProofRangeStorage>(output).count);
 }
 
 // Compare an integer's rounded floating value without introducing an i128 ABI.
@@ -738,7 +722,7 @@ RangeSetProjection component_projection(ScalarEncoding scalar, ProofComponentInp
 
 BitRange component_hull(ScalarEncoding scalar, ProofComponentInput input, bool nonzero) on cpu {
     address records = input.records;
-    return range_set_projected_hull(address_of(records), input.count, c_function(proof_range_side),
+    return proof_range_projected_hull(RangeRecords(records, input.count),
         component_projection(scalar, input, nonzero));
 }
 
@@ -1450,45 +1434,51 @@ extern "C" IntegerWideDivision integer_wide_unsigned_divide(IntegerWide numerato
  }return IntegerWideDivision(quotient,remainder);
 }
 
-extern "C" u64 range_set_normalize(address output,u64 count,RangeSetOutput host) on cpu
-    requires nonzero(host.get) requires nonzero(host.set) {
+u64 range_set_normalize(address output,u64 count) on cpu {
     u64 used=0u64;
     u64 range_index_0=0u64;while(range_index_0<count){
-        BitRange value=host.get(output,range_index_0);
-        if(value.lower<=value.upper){host.set(output,used,value);used+=1u64;}
+        BitRange value=proof_range_get(output,range_index_0);
+        if(value.lower<=value.upper){proof_range_set(output,used,value);used+=1u64;}
     range_index_0+=1u64;}
-    sort_ranges(output,used,host.get,host.set);
+    sort_ranges(output,used,c_function(proof_range_get),c_function(proof_range_set));
     if(used==0u64){return 0u64;}
-    BitRange pending=host.get(output,0u64);u64 result=0u64;
+    BitRange pending=proof_range_get(output,0u64);u64 result=0u64;
     u64 range_index_1=1u64;while(range_index_1<used){
-        BitRange value=host.get(output,range_index_1);
+        BitRange value=proof_range_get(output,range_index_1);
         if(range_set_joined(pending,value)){
             if(value.upper>pending.upper){pending.upper=value.upper;}
-        }else{host.set(output,result,pending);result+=1u64;pending=value;}
+        }else{proof_range_set(output,result,pending);result+=1u64;pending=value;}
     range_index_1+=1u64;}
-    host.set(output,result,pending);return result+1u64;
+    proof_range_set(output,result,pending);return result+1u64;
 }
-extern "C" void range_set_sorted(address input,cfn<RangeSetNext,address> pull,address output,cfn<void,address,BitRange> push) on cpu
-    requires nonzero(pull) requires nonzero(push) {
+extern "C" void range_set_sorted(address input,cfn<RangeSetNext,address> pull,address output) on cpu requires nonzero(pull) {
     RangeSetNext pending=RangeSetNext(BitRange(0u64,0u64),0);
     while(true){
         RangeSetNext value=pull(input);if(value.present==0){break;}
-        pending=range_set_accept(pending,value.value,output,push);
+        pending=range_set_accept(pending,value.value,output,c_function(proof_range_push));
     }
-    if(pending.present!=0){push(output,pending.value);}
+    if(pending.present!=0){proof_range_push(output,pending.value);}
 }
-extern "C" void range_set_full(address output,cfn<void,address,BitRange> push) on cpu requires nonzero(push) {
-    push(output,BitRange(0u64,18446744073709551615u64));
+extern "C" void range_set_full(address output) on cpu {
+    proof_range_push(output, BitRange(0u64, 18446744073709551615u64));
 }
-extern "C" void range_set_interval(address output,cfn<void,address,BitRange> push,u64 lower,u64 upper) on cpu requires nonzero(push) {
-    if(lower<=upper){push(output,BitRange(lower,upper));}
+extern "C" void range_set_interval(address output,u64 lower,u64 upper) on cpu {
+    if(lower<=upper){proof_range_push(output,BitRange(lower,upper));}
 }
 extern "C" BitRange range_set_hull(address input,u64 count,cfn<BitRange,address,u32,u64> get) on cpu requires nonzero(get) {
     if(count==0u64){return BitRange(1u64,0u64);}
     return BitRange(get(input,0,0u64).lower,get(input,0,count-1u64).upper);
 }
-extern "C" bool range_set_contains(address input,u64 count,cfn<BitRange,address,u32,u64> get,u64 value) on cpu requires nonzero(get) {
-    u64 range_index_2=0u64;while(range_index_2<count){BitRange range=get(input,0,range_index_2);if(range.lower<=value&&value<=range.upper){return true;}range_index_2+=1u64;}
+extern "C" BitRange proof_range_hull(RangeRecords input) on cpu {
+    return range_set_hull(input.records,input.count,c_function(proof_primary_range));
+}
+extern "C" bool range_set_contains(RangeRecords input,u64 value) on cpu {
+    u64 index=0u64;
+    while(index<input.count){
+        BitRange range=proof_range_record(input.records,index);
+        if(range.lower<=value&&value<=range.upper){return true;}
+        index+=1u64;
+    }
     return false;
 }
 extern "C" void range_set_union(address input,u64 left,u64 right,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push) on cpu
@@ -1595,6 +1585,10 @@ extern "C" BitRange range_set_projected_hull(address input,u64 count,cfn<BitRang
     }
 }
 
+extern "C" BitRange proof_range_projected_hull(RangeRecords input,RangeSetProjection projection) on cpu {
+    return range_set_projected_hull(input.records,input.count,c_function(proof_primary_range),projection);
+}
+
 extern "C" bool range_set_covers_projected(address input,u64 count,cfn<BitRange,address,u32,u64> get,
     RangeSetProjection projection,RangeSetRequirement requirement) on cpu
     requires nonzero(get) requires nonzero(requirement.interval) {
@@ -1613,9 +1607,9 @@ extern "C" bool range_set_covers_projected(address input,u64 count,cfn<BitRange,
     }
 }
 
-extern "C" void range_set_restrict(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 lower,u64 upper) on cpu
-    requires nonzero(get) requires nonzero(push) {
-    range_set_project(input,count,get,output,push,RangeSetProjection(lower,upper,0u64,0));
+extern "C" void range_set_restrict(RangeRecords input,address output,u64 lower,u64 upper) on cpu {
+    range_set_project(input.records,input.count,c_function(proof_primary_range),
+        output,c_function(proof_range_push),RangeSetProjection(lower,upper,0u64,0));
 }
 
 extern "C" KnownProofValue proof_known_value(u32 scalar_code, address ranges, u64 count,
@@ -1632,7 +1626,7 @@ extern "C" KnownProofValue proof_known_value(u32 scalar_code, address ranges, u6
     }
 
     u64 mask = truncate(18446744073709551615u64, scalar.width);
-    BitRange range = range_set_projected_hull(address_of(ranges), count, c_function(proof_range_side),
+    BitRange range = proof_range_projected_hull(RangeRecords(ranges, count),
         RangeSetProjection(0u64, mask, 0u64, 0));
     if (range.lower == range.upper) {
         u64 bias = scalar.kind == ScalarKind::Signed ? fp_sign(scalar.width) : 0u64;
@@ -1644,11 +1638,10 @@ extern "C" KnownProofValue proof_known_value(u32 scalar_code, address ranges, u6
     return unknown;
 }
 
-extern "C" void range_set_without(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,cfn<void,address,BitRange> push,u64 value) on cpu
-    requires nonzero(get) requires nonzero(push) {
+extern "C" void range_set_without(RangeRecords input,address output,u64 value) on cpu {
     u64 index=0u64;
-    while(index<count){
-        range_set_publish(get(input,0,index),output,push,value,1);
+    while(index<input.count){
+        range_set_publish(proof_range_record(input.records,index),output,c_function(proof_range_push),value,1);
         index+=1u64;
     }
 }
@@ -1659,38 +1652,35 @@ u64 range_set_parts(address output,cfn<void,address,BitRange> push,IntegerRangeP
 }
 void loop_ranges(RangeInput input, address output, IntegerRangePieces operand,
     u32 nonzero, bool reflected) on cpu requires nonzero(input.get) {
-    RangeSetOutput storage = RangeSetOutput(c_function(proof_range_get), c_function(proof_range_set),
-        c_function(proof_range_push));
     u64 count = 0u64;
     u64 index = 0u64;
     while (index < input.count) {
         BitRange value = input.get(input.values, index);
         if (reflected) {
-            count += range_set_parts(output, storage.push,
+            count += range_set_parts(output, c_function(proof_range_push),
                 integer_range(IntegerRangeOperation::Subtract, 32, 0, operand.first, value));
         } else {
             BitRange clipped = BitRange(max(value.lower, u64(nonzero)), min(value.upper, 4294967295u64));
             if (clipped.lower <= clipped.upper) {
-                count += range_set_parts(output, storage.push,
+                count += range_set_parts(output, c_function(proof_range_push),
                     integer_range(IntegerRangeOperation::Add, 32, 0, clipped, operand.first));
                 if (operand.count == 2) {
-                    count += range_set_parts(output, storage.push,
+                    count += range_set_parts(output, c_function(proof_range_push),
                         integer_range(IntegerRangeOperation::Add, 32, 0, clipped, operand.second));
                 }
             }
         }
         index += 1u64;
     }
-    proof_range_truncate(output, range_set_normalize(output, count, storage));
+    proof_range_finish(output, count);
 }
 
-extern "C" void loop_shift_ranges(RangeInput input, address output, IntegerWide lower, IntegerWide upper,
-    u32 nonzero) on cpu requires nonzero(input.get) {
-    loop_ranges(input, output, integer_range_project(32, 0u64, lower, upper), nonzero, false);
+extern "C" void loop_shift_ranges(RangeRecords input,address output,IntegerWide lower,IntegerWide upper,u32 nonzero) on cpu {
+    loop_ranges(range_source(input), output, integer_range_project(32, 0u64, lower, upper), nonzero, false);
 }
 
-extern "C" void loop_reflect_ranges(RangeInput input, address output, u32 amount) on cpu requires nonzero(input.get) {
-    loop_ranges(input, output, range_single(u64(amount), u64(amount)), 0, true);
+extern "C" void loop_reflect_ranges(RangeRecords input,address output,u32 amount) on cpu {
+    loop_ranges(range_source(input), output, range_single(u64(amount), u64(amount)), 0, true);
 }
 
 RangeSetCastStep range_set_cast_step(RangeSetCastInfo query) on cpu {
@@ -1734,13 +1724,6 @@ u64 range_set_cast_emit(address input,u64 count,cfn<BitRange,address,u32,u64> ge
     return result;
 }
 
-extern "C" u64 range_set_cast(address input,u64 count,cfn<BitRange,address,u32,u64> get,address output,RangeSetOutput host,RangeSetCastInfo query) on cpu
-    requires nonzero(get) requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push) {
-    u64 result=range_set_cast_emit(input,count,get,output,host.push,range_set_cast_step(query),range_set_cast_projection(query));
-    if(query.same!=0){return result;}
-    return range_set_normalize(output,result,host);
-}
-
 struct CastProofRanges { address output; u64 zero; u32 nonzero; };
 
 extern "C" void push_cast_proof_range(address context, BitRange range) on cpu {
@@ -1777,9 +1760,7 @@ extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
         CastProofRanges result = CastProofRanges(output, bias, 1);
         u64 emitted = range_set_cast_emit(address_of(records), count, c_function(proof_range_side),
             address_of(result), c_function(push_cast_proof_range), step, projection);
-        RangeSetOutput storage = RangeSetOutput(c_function(proof_range_get), c_function(proof_range_set),
-            c_function(proof_range_push));
-        proof_range_truncate(output, range_set_normalize(output, emitted, storage));
+            proof_range_finish(output, emitted);
         CastOrigin identity = widen_unsigned ? CastOrigin::Preserve : CastOrigin::Relate;
         return CastEffect(identity, u32(source.width == 64 && target.width == 64),
             u32(target.width >= source.width), result.nonzero);
@@ -1787,7 +1768,7 @@ extern "C" CastEffect proof_cast_component(u32 source_code, u32 target_code,
     if (source.kind == ScalarKind::Boolean && target_integer) {
         proof_range_push(output, BitRange(bias, bias + 1u64));
     } else {
-        BitRange hull = range_set_projected_hull(address_of(records), count, c_function(proof_range_side), projection);
+        BitRange hull = proof_range_projected_hull(RangeRecords(records,count), projection);
         FloatRange range = float_cast_range(source, target, u8(source_code), hull, domains, origin, context, output_domains);
         if (range.state == 1) {
             proof_range_push(output, BitRange(range.lower, range.upper));
@@ -1836,12 +1817,15 @@ u64 range_set_cast_chain_emit(address input,u64 count,cfn<BitRange,address,u32,u
     return result;
 }
 
-extern "C" u64 range_set_cast_chain(address input,u64 count,cfn<BitRange,address,u32,u64> get,
-    address output,RangeSetOutput host,RangeSetCastInfo first,RangeSetCastStep second,RangeSetCastStep last) on cpu
-    requires nonzero(get) requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push) {
-    u64 result=range_set_cast_chain_emit(input,count,get,output,host.push,first,second,last);
-    if(first.same!=0 && second.same!=0 && last.same!=0){return result;}
-    return range_set_normalize(output,result,host);
+extern "C" void range_set_cast(RangeRecords input,address output,RangeCastChain chain) on cpu {
+    RangeSetCastInfo first=cast_info(chain.source,chain.low,chain.nonzero);
+    RangeSetCastStep second=cast_step(chain.low,chain.extended);
+    RangeSetCastStep last=cast_step(chain.extended,chain.target);
+    u64 count=range_set_cast_chain_emit(input.records,input.count,c_function(proof_primary_range),
+        output,c_function(proof_range_push),first,second,last);
+    if(first.same==0 || second.same==0 || last.same==0){
+        proof_range_finish(output,count);
+    }
 }
 
 struct RangeSetCastObservation { u64 point; RangeSetCastSummary summary; };
@@ -1854,20 +1838,32 @@ extern "C" void observe_cast_range(address output,BitRange piece) on cpu {
     unsafe_position<RangeSetCastObservation>(output)=observation;
 }
 
-extern "C" RangeSetCastSummary range_set_cast_summary(address input,u64 count,cfn<BitRange,address,u32,u64> get,
-    RangeSetCastInfo first,RangeSetCastStep second,RangeSetCastStep last) on cpu requires nonzero(get) {
+extern "C" RangeSetCastSummary range_set_cast_summary(RangeRecords input,RangeCastChain chain) on cpu {
+    RangeSetCastInfo first=cast_info(chain.source,chain.low,chain.nonzero);
+    RangeSetCastStep second=cast_step(chain.low,chain.extended);
+    RangeSetCastStep last=cast_step(chain.extended,chain.target);
     RangeSetCastObservation observation=RangeSetCastObservation(last.target_bias,
         RangeSetCastSummary(BitRange(18446744073709551615u64,0u64),0));
-    u64 produced=range_set_cast_chain_emit(input,count,get,address_of(observation),c_function(observe_cast_range),first,second,last);
+    u64 produced=range_set_cast_chain_emit(input.records,input.count,c_function(proof_primary_range),
+        address_of(observation),c_function(observe_cast_range),first,second,last);
     if(produced==0u64){observation.summary.hull=BitRange(1u64,0u64);}
     return observation.summary;
 }
 
-extern "C" u64 range_set_counts(RangeInput input, address output, RangeSetOutput host, u32 width, u64 bias) on cpu
-    requires nonzero(input.get) requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push) {
-    u64 result=0u64;
-    u64 i=0u64;while(i<input.count){result+=range_set_parts(output,host.push,integer_range_counts(width,bias,input.get(input.values,i)));i+=1u64;}
-    return range_set_normalize(output,result,host);
+void collect_shift_counts(RangeInput input,address output,u32 width,u64 bias) on cpu
+    requires nonzero(input.get) {
+    u64 count=0u64;
+    u64 index=0u64;
+    while(index<input.count){
+        count+=range_set_parts(output,c_function(proof_range_push),integer_range_counts(width,bias,input.get(input.values,index)));
+        index+=1u64;
+    }
+    proof_range_finish(output,count);
+}
+
+extern "C" void range_set_counts(RangeRecords input,address output,u32 scalar) on cpu {
+    ScalarEncoding encoding=scalar_encoding(scalar);
+    collect_shift_counts(range_source(input),output,encoding.width,scalar_bias(encoding));
 }
 
 BitRange input_hull(RangeInput input) on cpu requires nonzero(input.get) {
@@ -1965,26 +1961,25 @@ u64 append_binary_range(address output, cfn<void,address,BitRange> push, BitRang
     return 1u64;
 }
 
-extern "C" IntegerBinaryResult range_set_integer_binary(RangeInput left, RangeInput right,
-    RangeInput right_counts, address output, RangeSetOutput host, IntegerBinaryProof proof) on cpu
-    requires nonzero(left.get) requires nonzero(right.get) requires nonzero(right_counts.get)
-    requires nonzero(host.get) requires nonzero(host.set) requires nonzero(host.push) {
+IntegerBinaryResult range_set_integer_binary(RangeInput left, RangeInput right,
+    RangeInput right_counts, address output, IntegerBinaryProof proof) on cpu
+    requires nonzero(left.get) requires nonzero(right.get) requires nonzero(right_counts.get) {
     u32 origin = proof.track_origin == 0 ? 0 : binary_origin(left, right, right_counts, proof);
     if (left.count == 0u64 || right.count == 0u64) { return IntegerBinaryResult(0u64, origin); }
     if (proof.zero_quotient != 0) {
-        host.push(output, BitRange(proof.bias, proof.bias));
+        proof_range_push(output, BitRange(proof.bias, proof.bias));
         return IntegerBinaryResult(1u64, origin);
     }
     if (proof.same_value != 0) {
         IntegerRangeOperation op = proof.operation;
         if (same_value_preserves_operand(op)) {
-            return IntegerBinaryResult(intersect_ranges(left, right, output, host.push), origin);
+            return IntegerBinaryResult(intersect_ranges(left, right, output, c_function(proof_range_push)), origin);
         }
         if (op == IntegerRangeOperation::Subtract || op == IntegerRangeOperation::BitXor
             || op == IntegerRangeOperation::Divide || op == IntegerRangeOperation::Remainder) {
             if (!ranges_overlap(left, right)) { return IntegerBinaryResult(0u64, origin); }
             u64 value = op == IntegerRangeOperation::Divide ? proof.bias ^ 1u64 : proof.bias;
-            host.push(output, BitRange(value, value));
+            proof_range_push(output, BitRange(value, value));
             return IntegerBinaryResult(1u64, origin);
         }
     }
@@ -1998,16 +1993,16 @@ extern "C" IntegerBinaryResult range_set_integer_binary(RangeInput left, RangeIn
             IntegerRangePieces pieces = binary_range_pair(proof, lhs,
                 right_counts.get(right_counts.values, j));
             if (pieces.count != 0) {
-                count += append_binary_range(output, host.push, pieces.first, proof.minimum_difference);
+                count += append_binary_range(output, c_function(proof_range_push), pieces.first, proof.minimum_difference);
             }
             if (pieces.count == 2) {
-                count += append_binary_range(output, host.push, pieces.second, proof.minimum_difference);
+                count += append_binary_range(output, c_function(proof_range_push), pieces.second, proof.minimum_difference);
             }
             j += 1u64;
         }
         i += 1u64;
     }
-    return IntegerBinaryResult(range_set_normalize(output, count, host), origin);
+    return IntegerBinaryResult(range_set_normalize(output, count), origin);
 }
 
 IntegerRangeOperation computed_operation(u32 operation) on cpu {
@@ -2065,29 +2060,28 @@ struct BoundIntegerCallOperand {
     u64 count;
 };
 
-u64 prefix_in_mask(IntegerCallBinding input, u64 mask,
-    cfn<BitRange,address,u64> interval) on cpu requires nonzero(interval) {
-    u64 first = 0u64;
-    u64 last = input.count;
-    while (first < last) {
-        u64 mid = first + (last - first) / 2u64;
-        if (interval(input.intervals, mid).lower <= mask) { first = mid + 1u64; }
-        else { last = mid; }
+u64 prefix_in_mask(IntegerCallBinding input, u64 mask) on cpu {
+    u64 first=0u64;
+    u64 last=input.count;
+    while(first<last){
+        u64 mid=first+(last-first)/2u64;
+        if(proof_range_record(input.intervals,mid).lower<=mask){first=mid+1u64;}
+        else{last=mid;}
     }
     return first;
 }
 
 BoundIntegerCallOperand bind_integer_argument(address context, u32 side, IntegerCallOperand operand,
-    ComputedIntegerType scalar, IntegerCallHost host) on cpu
-    requires nonzero(host.input) requires nonzero(host.interval) {
+    ComputedIntegerType scalar, cfn<IntegerCallBinding,address,u32,address> lookup) on cpu
+    requires nonzero(lookup) {
     if (operand.kind == 2) { return BoundIntegerCallOperand(1, operand, address(), 1u64); }
-    IntegerCallBinding input = host.input(context, side, operand.identity);
+    IntegerCallBinding input = lookup(context, side, operand.identity);
     if (input.present == 0) {
         return BoundIntegerCallOperand(0, IntegerCallOperand(0, address(), 0u64), address(), 0u64);
     }
-    u64 count = prefix_in_mask(input, scalar.mask, host.interval);
+    u64 count = prefix_in_mask(input, scalar.mask);
     if (count == 1u64) {
-        BitRange range = host.interval(input.intervals, 0u64);
+        BitRange range = proof_range_record(input.intervals, 0u64);
         if (range.lower == min(range.upper, scalar.mask)) {
             IntegerCallOperand key = IntegerCallOperand(2, address(), range.lower ^ scalar.bias);
             return BoundIntegerCallOperand(1, key, address(), count);
@@ -2097,29 +2091,23 @@ BoundIntegerCallOperand bind_integer_argument(address context, u32 side, Integer
     return BoundIntegerCallOperand(1, IntegerCallOperand(kind, input.identity, 0u64), input.intervals, count);
 }
 
-extern "C" BitRange integer_call_singleton(address value, u64 index) on cpu {
-    return unsafe_position<BitRange>(value);
-}
-
 RangeInput integer_call_ranges(BoundIntegerCallOperand input, ComputedIntegerType scalar,
-    address singleton, address scratch, IntegerCallHost host) on cpu
-    requires nonzero(host.interval) requires nonzero(host.ranges.get) requires nonzero(host.ranges.push) {
+    address singleton, address scratch) on cpu {
     if (input.key.kind == 2) {
         u64 at = input.key.bits ^ scalar.bias;
         unsafe_position<BitRange>(singleton) = BitRange(at, at);
-        return RangeInput(singleton, 1u64, c_function(integer_call_singleton));
+        return range_source(RangeRecords(singleton, 1u64));
     }
-    if (input.count == 0u64 || host.interval(input.intervals, input.count - 1u64).upper <= scalar.mask) {
-        return RangeInput(input.intervals, input.count, host.interval);
+    if (input.count == 0u64 || proof_range_record(input.intervals, input.count - 1u64).upper <= scalar.mask) {
+        return range_source(RangeRecords(input.intervals,input.count));
     }
-    // Only the last retained interval can cross the type boundary.
-    u64 i = 0u64;
-    while (i < input.count) {
-        BitRange part = host.interval(input.intervals, i);
-        host.ranges.push(scratch, BitRange(part.lower, min(part.upper, scalar.mask)));
-        i += 1u64;
+    u64 index = 0u64;
+    while (index < input.count) {
+        BitRange part = proof_range_record(input.intervals, index);
+        proof_range_push(scratch, BitRange(part.lower, min(part.upper, scalar.mask)));
+        index += 1u64;
     }
-    return RangeInput(scratch, input.count, host.ranges.get);
+    return range_source(RangeRecords(proof_range_records(scratch),input.count));
 }
 
 FoldedCast computed_constant(u32 operation, ComputedIntegerType scalar, u64 left, u64 right) on cpu {
@@ -2138,16 +2126,17 @@ FoldedCast computed_constant(u32 operation, ComputedIntegerType scalar, u64 left
     return FoldedCast(binary(opcode, scalar.width, scalar.signed, left, right), 1);
 }
 
-extern "C" IntegerCallResult project_integer_call(address context, u32 operation, ComputedIntegerType scalar,
-    IntegerCallOperand left, IntegerCallOperand right, u32 with_ranges,
-    IntegerCallStorage storage, IntegerCallHost host) on cpu
-    requires nonzero(host.input) requires nonzero(host.interval)
-    requires nonzero(host.ranges.get) requires nonzero(host.ranges.set) requires nonzero(host.ranges.push) {
+extern "C" IntegerCallResult project_integer_call(address context, u32 operation, u32 scalar_code,
+    IntegerCallOperand left, IntegerCallOperand right, u32 with_ranges, address output,
+    cfn<IntegerCallBinding,address,u32,address> input) on cpu requires nonzero(input) {
+    ScalarEncoding encoding = scalar_encoding(scalar_code);
+    ComputedIntegerType scalar = ComputedIntegerType(encoding.width, scalar_signed(encoding),
+        u32(encoding.kind == ScalarKind::Float), truncate(18446744073709551615u64, encoding.width), scalar_bias(encoding));
     IntegerCallOperand missing = IntegerCallOperand(0, address(), 0u64);
-    IntegerCallResult result = IntegerCallResult(0, 0, 0u64, missing, missing);
-    BoundIntegerCallOperand a = bind_integer_argument(context, 0, left, scalar, host);
+    IntegerCallResult result = IntegerCallResult(0, 0, missing, missing);
+    BoundIntegerCallOperand a = bind_integer_argument(context, 0, left, scalar, input);
     if (a.present == 0 || (with_ranges == 0 && a.key.kind == 0)) { return result; }
-    BoundIntegerCallOperand b = bind_integer_argument(context, 1, right, scalar, host);
+    BoundIntegerCallOperand b = bind_integer_argument(context, 1, right, scalar, input);
     if (b.present == 0) { return result; }
     result.present = 1;
     result.left = a.key;
@@ -2157,8 +2146,7 @@ extern "C" IntegerCallResult project_integer_call(address context, u32 operation
         FoldedCast exact = computed_constant(operation, scalar, a.key.bits, b.key.bits);
         if (exact.present != 0) {
             u64 at = exact.bits ^ scalar.bias;
-            host.ranges.push(storage.output, BitRange(at, at));
-            result.count = 1u64;
+            proof_range_push(output, BitRange(at, at));
             result.has_ranges = 1;
         }
         return result;
@@ -2166,27 +2154,124 @@ extern "C" IntegerCallResult project_integer_call(address context, u32 operation
 
     BitRange first = BitRange(0u64, 0u64);
     BitRange second = BitRange(0u64, 0u64);
-    RangeInput lhs = integer_call_ranges(a, scalar, address_of(first), storage.left, host);
-    RangeInput rhs = integer_call_ranges(b, scalar, address_of(second), storage.right, host);
+    ProofRangeStorage left_scratch = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+    ProofRangeStorage right_scratch = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+    ProofRangeStorage shifted = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+    RangeInput lhs = integer_call_ranges(a, scalar, address_of(first), address_of(left_scratch));
+    RangeInput rhs = integer_call_ranges(b, scalar, address_of(second), address_of(right_scratch));
     RangeInput counts = rhs;
     IntegerBinaryProof proof = computed_proof(operation, scalar);
     if (counted_shift(proof.operation)) {
-        u64 count = range_set_counts(rhs, storage.counts, host.ranges, scalar.width, scalar.bias);
-        counts = RangeInput(storage.counts, count, host.ranges.get);
+        address scratch = address_of(shifted);
+        collect_shift_counts(rhs, scratch, scalar.width, scalar.bias);
+        counts = range_source(RangeRecords(proof_range_records(scratch), shifted.count));
     }
-    result.count = range_set_integer_binary(lhs, rhs, counts, storage.output, host.ranges, proof).count;
+    IntegerBinaryResult computed = range_set_integer_binary(lhs, rhs, counts, output, proof);
+    proof_range_truncate(output, computed.count);
+    proof_range_drop(address_of(shifted));
+    proof_range_drop(address_of(right_scratch));
+    proof_range_drop(address_of(left_scratch));
     result.has_ranges = 1;
     return result;
 }
 
-extern "C" u64 range_set_map(RangeInput input, address operation,
-    cfn<u64,address,BitRange,address> invoke, address output, RangeSetOutput host) on cpu
-    requires nonzero(input.get) requires nonzero(invoke) requires nonzero(host.get) requires nonzero(host.set) {
+extern "C" void range_set_map(RangeRecords input, address operation,
+    cfn<u64,address,BitRange,address> invoke, address output) on cpu requires nonzero(invoke) {
     u64 count = 0u64;
     u64 index = 0u64;
     while (index < input.count) {
-        count = invoke(operation, input.get(input.values, index), output);
+        count = invoke(operation, proof_range_record(input.records, index), output);
         index += 1u64;
     }
-    return range_set_normalize(output, count, host);
+    proof_range_finish(output, count);
 }
+
+RangeInput range_source(RangeRecords input) on cpu {
+    return RangeInput(input.records, input.count, c_function(proof_range_record));
+}
+
+extern "C" BitRange proof_primary_range(address records, u32 side, u64 index) on cpu {
+    return proof_range_record(records, index);
+}
+
+u32 scalar_signed(ScalarEncoding encoding) on cpu {
+    return u32(encoding.kind == ScalarKind::Signed);
+}
+
+u64 scalar_bias(ScalarEncoding encoding) on cpu {
+    return encoding.kind == ScalarKind::Signed ? fp_sign(encoding.width) : 0u64;
+}
+
+RangeSetCastInfo cast_info(u32 source_code, u32 target_code, u32 nonzero) on cpu {
+    ScalarEncoding source = scalar_encoding(source_code);
+    ScalarEncoding target = scalar_encoding(target_code);
+    u32 integer = u32(source.kind == ScalarKind::Signed || source.kind == ScalarKind::Unsigned);
+    return RangeSetCastInfo(source.width, scalar_signed(source), target.width, integer,
+        u32(source_code == target_code), nonzero, truncate(18446744073709551615u64, source.width),
+        scalar_bias(source), scalar_bias(target));
+}
+
+RangeSetCastStep cast_step(u32 source_code, u32 target_code) on cpu {
+    ScalarEncoding source = scalar_encoding(source_code);
+    ScalarEncoding target = scalar_encoding(target_code);
+    return RangeSetCastStep(source.width, scalar_signed(source), target.width, u32(source_code == target_code), scalar_bias(target));
+}
+
+IntegerRangeOperation proof_operation(address spelling, u64 size) on cpu {
+    if (size == 1u64) {
+        array<u8,8> symbols = "+-*/%&|^";
+        u8 symbol = unsafe_position<u8>(spelling);
+        if (symbol == symbols[0]) { return IntegerRangeOperation::Add; }
+        if (symbol == symbols[1]) { return IntegerRangeOperation::Subtract; }
+        if (symbol == symbols[2]) { return IntegerRangeOperation::Multiply; }
+        if (symbol == symbols[3]) { return IntegerRangeOperation::Divide; }
+        if (symbol == symbols[4]) { return IntegerRangeOperation::Remainder; }
+        if (symbol == symbols[5]) { return IntegerRangeOperation::BitAnd; }
+        if (symbol == symbols[6]) { return IntegerRangeOperation::BitOr; }
+        if (symbol == symbols[7]) { return IntegerRangeOperation::BitXor; }
+    } else if (size == 2u64) {
+        array<u8,2> shifts = "<>";
+        u8 first = unsafe_position<u8>(spelling);
+        u8 second = unsafe_position<u8>(proof_range_address(spelling, 1u64));
+        if (first == second && first == shifts[0]) { return IntegerRangeOperation::ShiftLeft; }
+        if (first == second && first == shifts[1]) { return IntegerRangeOperation::ShiftRight; }
+    } else if (size == 3u64) {
+        array<u8,5> names = "minax";
+        u8 first = unsafe_position<u8>(spelling);
+        u8 second = unsafe_position<u8>(proof_range_address(spelling, 1u64));
+        u8 third = unsafe_position<u8>(proof_range_address(spelling, 2u64));
+        if (first == names[0]) {
+            if (second == names[1] && third == names[2]) { return IntegerRangeOperation::Minimum; }
+            if (second == names[3] && third == names[4]) { return IntegerRangeOperation::Maximum; }
+        }
+    }
+    return IntegerRangeOperation::Unknown;
+}
+
+extern "C" u32 proof_range_binary(address spelling, u64 length, RangeRecords left,
+    RangeRecords right, BinaryRangeInputs flags, address output) on cpu {
+    ScalarEncoding scalar = scalar_encoding(flags.scalar);
+    ScalarEncoding right_scalar = scalar_encoding(flags.right_scalar);
+    u64 bias = scalar_bias(scalar);
+    IntegerBinaryProof proof = IntegerBinaryProof(proof_operation(spelling, length), scalar.width,
+        scalar_signed(scalar), flags.same_value, bias, truncate(18446744073709551615u64, scalar.width),
+        u64(flags.minimum_difference), scalar_bias(right_scalar), right_scalar.width,
+        flags.zero_quotient, flags.track_origin);
+    ProofRangeStorage shifted = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+    RangeInput rhs = range_source(right);
+    RangeInput counts = rhs;
+    if (counted_shift(proof.operation)) {
+        address scratch = address_of(shifted);
+        collect_shift_counts(rhs, scratch, scalar.width, bias);
+        counts = range_source(RangeRecords(proof_range_records(scratch), shifted.count));
+    }
+    IntegerBinaryResult result = range_set_integer_binary(range_source(left), rhs, counts, output, proof);
+    proof_range_truncate(output, result.count);
+    proof_range_drop(address_of(shifted));
+    return result.origin;
+}
+
+extern "C" void range_set_intersection(RangeRecords left, RangeRecords right, address output) on cpu {
+    intersect_ranges(range_source(left), range_source(right), output, c_function(proof_range_push));
+}
+
