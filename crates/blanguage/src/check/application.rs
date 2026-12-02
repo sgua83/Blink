@@ -183,6 +183,79 @@ impl<I: Iterator<Item = (Scalar, u32)>> DatasetAccessEmission<'_, '_, I> {
 }
 
 #[repr(C)]
+struct DomainWriteField {
+    word: u32,
+    bytes: u32,
+}
+
+#[repr(C)]
+struct DomainWriteRegion {
+    start: u32,
+    end: u32,
+    present: u32,
+}
+
+#[repr(C)]
+struct DomainWriteHost {
+    context: *mut c_void,
+    field: unsafe extern "C" fn(*const c_void, usize) -> DomainWriteField,
+    region: unsafe extern "C" fn(*mut c_void, u32) -> DomainWriteRegion,
+    selected: unsafe extern "C" fn(*mut c_void, usize, u32),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types::project_domain_write"]
+    fn project_domain_write(fields: usize, root_offset: u32, host: DomainWriteHost);
+}
+
+#[derive(Default)]
+struct DomainWriteProjection {
+    components: Vec<usize>,
+    words: Vec<u32>,
+    parts: Vec<(Scalar, u32)>,
+}
+
+impl DomainWriteProjection {
+    fn new(fields: &[(Scalar, u32)], regions: &BTreeSet<(u32, u32)>, root_offset: u32) -> Self {
+        struct Projection<'a> {
+            fields: &'a [(Scalar, u32)],
+            regions: &'a BTreeSet<(u32, u32)>,
+            cursor: std::collections::btree_set::Iter<'a, (u32, u32)>,
+            result: DomainWriteProjection,
+        }
+
+        unsafe extern "C" fn field(context: *const c_void, component: usize) -> DomainWriteField {
+            let state = unsafe { &*context.cast::<Projection<'_>>() };
+            let (scalar, word) = state.fields[component];
+            DomainWriteField { word, bytes: scalar.size() }
+        }
+
+        unsafe extern "C" fn region(context: *mut c_void, restart: u32) -> DomainWriteRegion {
+            let state = unsafe { &mut *context.cast::<Projection<'_>>() };
+            if restart != 0 {
+                state.cursor = state.regions.iter();
+            }
+            match state.cursor.next() {
+                Some(&(start, end)) => DomainWriteRegion { start, end, present: 1 },
+                None => DomainWriteRegion { start: 0, end: 0, present: 0 },
+            }
+        }
+
+        unsafe extern "C" fn selected(context: *mut c_void, component: usize, root_word: u32) {
+            let state = unsafe { &mut *context.cast::<Projection<'_>>() };
+            state.result.components.push(component);
+            state.result.words.push(root_word);
+            state.result.parts.push(state.fields[component]);
+        }
+
+        let mut state = Projection { fields, regions, cursor: regions.iter(), result: Self::default() };
+        let host = DomainWriteHost { context: ptr::from_mut(&mut state).cast(), field, region, selected };
+        unsafe { project_domain_write(fields.len(), root_offset, host) };
+        state.result
+    }
+}
+
+#[repr(C)]
 struct DatasetIoExtent { fields: usize, words: usize, values: usize }
 
 #[repr(C)]
@@ -4365,21 +4438,18 @@ impl Builder<'_> {
         for (&binding, written) in &interface.write_regions {
             let reference = &data[binding];
             let ty = &interface.buffers[binding].ty;
-            let components = ty.components.iter().enumerate().filter_map(|(i, (scalar, word))|
-                written.iter().any(|&(start, end)| u64::from(*word) < u64::from(end)
-                    && u64::from(start) < u64::from(*word) + u64::from(scalar.size())).then_some(i)
-            ).collect::<Vec<_>>();
-            let offset = reference.element_layout().0;
-            let words = components.iter().map(|&i| offset + ty.components[i].1).collect::<Vec<_>>();
+            let DomainWriteProjection { components, words, parts } =
+                DomainWriteProjection::new(&ty.components, written, reference.element_layout().0);
+            let words: Arc<[u32]> = words.into();
             if !words.is_empty() {
                 let origin = address::Origin {
                     root: address::Root::Resource { borrow: view::resource_borrow(&reference.data), index: None },
                     base: address::Layout::of(&reference.data.ty),
                     layout: address::Layout {
                         size: ty.size, align: ty.align,
-                        parts: components.iter().map(|&component| ty.components[component]).collect(),
+                        parts: parts.into(),
                     },
-                    words: words.clone().into(),
+                    words: words.clone(),
                     positions: Default::default(),
                     writable: reference.access.writes(),
                     initialized: vec![false; words.len()].into(),

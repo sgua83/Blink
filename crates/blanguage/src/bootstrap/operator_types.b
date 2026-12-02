@@ -601,6 +601,24 @@ extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input
     return dataset_indirect_memory(input, host.ir, root);
 }
 
+extern "C" void project_domain_write(usize fields, u32 root_offset, DomainWriteHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.region) requires nonzero(host.selected) {
+    usize component = 0u64;
+    while (component < fields) {
+        let field = host.field(host.context, component);
+        let field_end = u64(field.word) + u64(field.bytes);
+        DomainWriteRegion written = host.region(host.context, 1);
+        while (written.present != 0 && u64(written.start) < field_end) {
+            if (field.word < written.end) {
+                host.selected(host.context, component, root_offset + field.word);
+                break;
+            }
+            written = host.region(host.context, 0);
+        }
+        component += 1u64;
+    }
+}
+
 u32 application_io_word(address words, usize ordinal) on cpu {
     return unsafe_position<u32>(unsafe_address(address_bits(words) + ordinal * size_of<u32>()));
 }

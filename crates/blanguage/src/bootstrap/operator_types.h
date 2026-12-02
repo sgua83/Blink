@@ -193,6 +193,18 @@ struct DatasetStoreHost {
     cfn<void,address,DatasetMemoryAddress,usize,usize,u32> store;
 };
 enum DatasetStoreResult:u32 { Complete=0; Duplicate=1; Access=2; };
+struct DomainWriteField { u32 word; u32 bytes; };
+struct DomainWriteRegion { u32 start; u32 end; u32 present; };
+struct DomainWriteHost {
+    address context;
+    cfn<DomainWriteField,address,usize> field;
+    cfn<DomainWriteRegion,address,u32> region;
+    cfn<void,address,usize,u32> selected;
+};
+
+extern "C" void project_domain_write(usize fields, u32 root_offset, DomainWriteHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.region) requires nonzero(host.selected);
+
 struct DatasetIoExtent { usize fields; usize words; usize values; };
 extern "C" void generate_application_loads(DatasetMemoryInput input, address words, DatasetIoExtent extent,
     DatasetLoadHost host) on cpu
