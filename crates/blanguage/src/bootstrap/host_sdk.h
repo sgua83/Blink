@@ -1,7 +1,6 @@
 module bootstrap.host_sdk;
 import bootstrap.ast_storage;
 import bootstrap.metadata;
-import bootstrap.native_select;
 import blink.windows.path_core;
 
 // The original process-heap allocation owns the selected UTF-16 span.
@@ -81,16 +80,6 @@ extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan out
     write HostWriteResult written) on cpu
     requires nonzero(accept) requires nonzero(render)
     ensures initialized(written, returned);
-
-struct LinkBindings { MetadataBytes header; MetadataBytes rust; MetadataBytes prefix; };
-enum LinkOutputFailure:u32 { None=0; Native=1; MissingArchive=2; LibraryName=3; NoProduct=4; };
-struct LinkOutputResult { HostWriteResult written; LinkOutputFailure failure; };
-
-// Paths are NUL-terminated borrows from the same resolved output.
-// The selected bindings and callback data remain live for this operation.
-extern "C" LinkOutputResult deliver_link_output(UnitSpan path, UnitSpan parent, EntryPlan plan, LinkBindings bindings, address context,
-    cfn<HostFilePart,address,u64> pe, cfn<u32,address,u64,u32> msvc) on cpu
-    requires nonzero(pe) requires nonzero(msvc);
 
 struct HostPublishResult { HostWriteResult written; u32 replacement; u32 cleanup; };
 // A present identity selects a BLBI envelope around the original image.

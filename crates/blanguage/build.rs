@@ -189,7 +189,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
                 "host_sdk" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["path_core", "ast_storage", "coff", "bindings", "names", "metadata", "native_select"]
+                    &["path_core", "ast_storage", "coff", "bindings", "names", "metadata"]
                 }
                 "metadata_read" => &["coff_read"],
                 "native_import" => &["coff"],

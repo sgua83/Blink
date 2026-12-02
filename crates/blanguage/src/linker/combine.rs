@@ -189,8 +189,8 @@ unsafe extern "C" fn reserve_pe(context: *mut std::ffi::c_void, bytes: usize) ->
     }
 }
 
-pub(super) fn link_pe(objects: Vec<Selected<LinkSectionBytes<'_>>>, stack_reserve: u64) -> Result<Vec<u8>> {
-    let workspace = prepare(&objects, &[], extent, true)?;
+pub(super) fn link_pe(objects: &[Selected<LinkSectionBytes<'_>>], stack_reserve: u64) -> Result<Vec<u8>> {
+    let workspace = prepare(objects, &[], extent, true)?;
     let source = PeLinkSource {
         rows: workspace.rows, row_count: workspace.row_count,
         groups: workspace.groups, group_count: workspace.plan.groups,
