@@ -1,8 +1,8 @@
 //! B owns this link's definition tree, section queue, resource closure and remapping.
 //! Rust keeps the original objects/libraries and only hands their current borrowed views across the synchronous call.
-use super::{EntryPlan, EntryProduct, Inputs, LibraryBinding, Result, Roots, Selected, Selection, Source, resources};
+use super::{EntryPlan, EntryProduct, Inputs, LibraryBinding, Result, Roots, Selected, Selection, Source, resource_object};
 use crate::{names::ModuleName, object::{self, Object, Kind, Target, Library, ReadSection}};
-use resources::{ImportBytes as Bytes, ResourceLocal as LocalView, ResourceRuntime as RuntimeView};
+use super::{ImportBytes as Bytes, ResourceLocal as LocalView, ResourceRuntime as RuntimeView};
 use std::{ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]#[repr(C)]
 struct ObjectView {
@@ -336,16 +336,11 @@ unsafe extern "C" fn binding<Payload: ReadSection>(
         unsafe { std::slice::from_raw_parts(request.locals, request.local_count as usize) }
     };
     // B activates archives from live sections. Borrow those sources in their original order.
-    let archives = context.objects.iter().zip(&context.sources)
-        .filter(|(object, _)| object.active_archive != 0)
-        .map(|(_, source)| source.archive().unwrap());
-    let result = resources::resources(
-        archives, request.types as u32, request.programs as u32,
-        runtime, locals,
-        Some(crate::resource::ABI),
-    );
-    // The B selector requests generated bindings only for a native image.
-    let result = result.map(|code| code.map(|code| Payload::from_generated(code.into_object())));
+    let result = resource_object(
+        context.sources.len(),
+        |index| (context.objects[index].active_archive != 0).then(|| context.sources[index].archive().unwrap()),
+        request.types, request.programs, runtime, locals,
+    ).map(|code| code.map(Payload::from_generated));
     context.append_result(unsafe { &mut *view }, result)
 }
 pub(super) fn entry<'a, Payload: ReadSection>(

@@ -5,6 +5,7 @@ import bootstrap.cli;
 import bootstrap.host_sdk;
 import bootstrap.metadata;
 import bootstrap.native_select;
+import bootstrap.native_resources;
 
 enum LinkInputKind:u32 { Archive=0; Code=1; Imports=2; Resources=3; };
 struct LinkInput { HostFilePart bytes; u32 failed; };
@@ -14,7 +15,7 @@ struct LinkHost {
     address context;
     cfn<LinkArchive,address,usize> ensures memory(read) archive;
     cfn<BindingBytes,address,usize,bool,usize> ensures memory(read) name;
-    cfn<bool,address> resources;
+    cfn<ResourceRow,address,u64> ensures memory(read) resource;
     cfn<LinkInput,address,LinkInputKind,usize> input;
     cfn<void,address> consumed;
     cfn<UnitSpan,address> sdk;
@@ -42,8 +43,10 @@ struct LinkResult {
     u32 status;
     MsvcDiscovery discovery;
     LinkOutputFailure output;
+    ResourceIssue resources;
+    u32 coff;
 };
 extern "C" LinkResult deliver_link_output(LinkRequest request,LinkHost host) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resources)
+    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
     requires nonzero(host.program_files) requires nonzero(host.launch) requires nonzero(host.pe);

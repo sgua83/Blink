@@ -5,7 +5,7 @@ pub use static_library::{Input, archive};
 pub(crate) use static_library::{member_sources as library_member_sources, encode as library_bytes};
 pub(crate) use static_library::{Library, ObjectBytes};
 mod coff;
-pub(crate) use coff::{HostMembers, NativeImports, encode_native, encode_native_with_imports};
+pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};
 pub(crate) mod stack;
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::facts::observations::Layout as CodeLayout;

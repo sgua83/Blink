@@ -4,12 +4,11 @@ use selection::entry;
 pub(crate) use selection::{RootBindings, bind_root_contracts};
 mod imports;
 pub use imports::host_archive;
-mod resources;
 pub(crate) mod native;
 use crate::{
     names::ModuleName,
     native::{CoffRelocationStatus, ModuleCode, ModuleRelocation, ModuleSection, ModuleTarget},
-    object::{Archive, Relocation, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadSection, Section, SectionData, stack},
+    object::{Archive, Kind, Relocation, Symbol, Target, Definition, Input, LinkSectionBytes, Object, ObjectBytes, ReadSection, Section, SectionData, stack},
 };
 use std::{collections::BTreeMap, ffi::c_void, path::Path};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -215,10 +214,9 @@ mod windows_output {
     use super::*;
     use crate::{
         file_bytes::{FileBytes, HostFilePart, HostWriteResult, host_path},
-        object::{InstalledSdk, NativeImports, encode_native, encode_native_with_imports},
+        object::{CoffError, InstalledSdk, NativeImports, encode_native_with_imports},
         source_path,
     };
-    use super::resources::Generated;
     use std::{ffi::c_void, io, os::windows::{ffi::OsStrExt, process::ExitStatusExt}, process::ExitStatus, ptr};
 
     #[repr(C)]
@@ -261,7 +259,7 @@ mod windows_output {
         context: *mut c_void,
         archive: unsafe extern "C" fn(*const c_void, usize) -> LinkArchive,
         name: unsafe extern "C" fn(*const c_void, usize, bool, usize) -> HostFilePart,
-        resources: unsafe extern "C" fn(*mut c_void) -> bool,
+        resource: unsafe extern "C" fn(*const c_void, usize) -> ResourceRow,
         input: unsafe extern "C" fn(*mut c_void, LinkInputKind, usize) -> LinkInput,
         consumed: unsafe extern "C" fn(*mut c_void),
         sdk: unsafe extern "C" fn(*mut c_void) -> PathUnits,
@@ -329,6 +327,8 @@ mod windows_output {
         status: u32,
         discovery: MsvcDiscovery,
         output: LinkFailure,
+        resources: ResourceIssue,
+        coff: CoffError,
     }
 
     fn invalid_tool_name() -> io::Error {
@@ -337,6 +337,8 @@ mod windows_output {
 
     impl LinkResult {
         fn into_result(self, path: &Path) -> Result<()> {
+            self.resources.result()?;
+            self.coff.check()?;
             self.written.into_result()?;
             match self.output {
                 LinkFailure::None => return Ok(()),
@@ -391,7 +393,6 @@ mod windows_output {
 
     struct Link<'a, 'code> {
         objects: &'a [Selected<LinkSectionBytes<'code>>],
-        binding: Option<Generated>,
         sdk: Option<(InstalledSdk, Vec<u16>)>,
         imports: NativeImports<'a>,
         bytes: Vec<u8>,
@@ -425,19 +426,15 @@ mod windows_output {
         names[slot].as_bytes().into()
     }
 
-    unsafe extern "C" fn link_resources(context: *mut c_void) -> bool {
-        let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        let archives = link.objects.iter().filter_map(|object| object.archive.as_ref());
-        match resources::resources(archives, 0, 0, &[], &[], None) {
-            Ok(binding) => { link.binding = binding; true }
-            Err(error) => { link.error = Err(error); false }
-        }
+    unsafe extern "C" fn link_resource(context: *const c_void, index: usize) -> ResourceRow {
+        let link = unsafe { &*context.cast::<Link<'_, '_>>() };
+        ResourceRow::borrow(link.objects[index].archive.as_ref())
     }
 
     impl Link<'_, '_> {
         fn encode(&mut self, kind: LinkInputKind, index: usize) -> Result<Option<Vec<u8>>> {
             Ok(match kind {
-                LinkInputKind::Archive => unreachable!("native archive bytes already borrowed"),
+                LinkInputKind::Archive | LinkInputKind::Resources => unreachable!("B owns these link inputs"),
                 LinkInputKind::Code => {
                     let object = &self.objects[index];
                     Some(encode_native_with_imports(
@@ -447,10 +444,6 @@ mod windows_output {
                 LinkInputKind::Imports => {
                     if self.imports.is_empty() { return Ok(None); }
                     Some(std::mem::take(&mut self.imports).append_archive(None)?)
-                }
-                LinkInputKind::Resources => {
-                    let Some(binding) = self.binding.take() else { return Ok(None) };
-                    Some(encode_native(Generated::NAME, &binding.sections, &binding.definitions)?)
                 }
             })
         }
@@ -535,12 +528,12 @@ mod windows_output {
             },
         };
         let mut link = Link {
-            objects: &objects, binding: None, sdk: None, imports: NativeImports::default(),
+            objects: &objects, sdk: None, imports: NativeImports::default(),
             bytes: Vec::new(), program_files: Vec::new(), directory: Vec::new(), identity: Vec::new(), error: Ok(()),
         };
         let result = unsafe { deliver_link_output(request, LinkCallbacks {
             context: ptr::from_mut(&mut link).cast(), archive: link_archive, name: link_name,
-            resources: link_resources, input: link_input, consumed: release_input,
+            resource: link_resource, input: link_input, consumed: release_input,
             sdk: open_sdk, program_files, launch, pe: link_pe,
         }) };
         link.error?;
@@ -839,4 +832,193 @@ unsafe extern "C" fn source_frame(frames: *const c_void, index: usize) -> Combin
     let frame = unsafe { &*frames.cast::<stack::Frame>().add(index) };
     let (section, start, present) = frame.coff.map_or((0, 0, 0), |(section, start)| (section as u64, u64::from(start), 1));
     CombineFrame { section, start, present, relocation_start: 0, original: std::ptr::from_ref(frame).cast() }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct ImportBytes {
+    pub(super) bytes: *const u8,
+    pub(super) length: u64,
+}
+
+impl ImportBytes {
+    pub(super) fn new(text: &str) -> Self { Self::borrow(text.as_bytes()) }
+
+    fn borrow(bytes: &[u8]) -> Self {
+        Self { bytes: bytes.as_ptr(), length: bytes.len() as u64 }
+    }
+
+    unsafe fn text(&self) -> &str {
+        if self.length == 0 { return ""; }
+        // The B producer borrows UTF-8 names through the synchronous handoff.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length as usize)) }
+    }
+}
+
+#[repr(C)]
+struct ResourceModule { prefix: ImportBytes, abi: ImportBytes, types: u64, programs: u64 }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct ResourceLocal { pub(super) slot: ImportBytes, pub(super) name: ImportBytes }
+
+#[repr(C)]
+pub(super) struct ResourceRuntime { pub(super) name: ImportBytes, pub(super) used: u64 }
+
+#[repr(C)]
+struct ResourceRow { module: ResourceModule, present: u64 }
+
+impl ResourceRow {
+    fn borrow(archive: Option<&Archive>) -> Self {
+        match archive.and_then(|archive| archive.resources.as_ref()) {
+            Some(row) => Self {
+                module: ResourceModule {
+                    prefix: ImportBytes::new(&row.prefix), abi: ImportBytes::borrow(&row.abi),
+                    types: row.types.into(), programs: row.programs.into(),
+                },
+                present: 1,
+            },
+            None => Self {
+                module: ResourceModule {
+                    prefix: ImportBytes::new(""), abi: ImportBytes::new(""), types: 0, programs: 0,
+                },
+                present: 0,
+            },
+        }
+    }
+}
+
+#[repr(C)]
+struct ResourceFeed {
+    context: *const c_void,
+    count: usize,
+    row: unsafe extern "C" fn(*const c_void, usize) -> ResourceRow,
+}
+
+#[repr(C)]
+struct ResourceRoot {
+    locals: *const ResourceLocal,
+    local_count: usize,
+    runtime: *const ResourceRuntime,
+    runtime_count: usize,
+    abi: ImportBytes,
+    runtime_library: ImportBytes,
+    types: u64,
+    programs: u64,
+}
+
+#[repr(C)]
+struct ResourceIssue { error: u64, prefix: ImportBytes }
+
+impl ResourceIssue {
+    fn result(&self) -> Result<()> {
+        match self.error {
+            0 => Ok(()),
+            1 => Err("模块资源 C ABI 不一致，须重编为同一实际资源 ABI".into()),
+            2 => Err(format!("重复的模块资源定义 {}", unsafe { self.prefix.text() }).into()),
+            3 => Err("模块类型索引超出原生 ABI".into()),
+            4 => Err("模块程序索引超出原生 ABI".into()),
+            5 => Err("模块资源字段位置超出COFF格式".into()),
+            code => Err(format!("模块资源绑定失败 {code}").into()),
+        }
+    }
+}
+
+#[repr(C)]
+struct ResourceName { prefix: ImportBytes, suffix: ImportBytes }
+
+impl ResourceName {
+    unsafe fn owned(&self) -> String {
+        let prefix = unsafe { self.prefix.text() };
+        let suffix = unsafe { self.suffix.text() };
+        let mut name = String::with_capacity(prefix.len() + suffix.len());
+        name.push_str(prefix);
+        name.push_str(suffix);
+        name
+    }
+}
+
+#[repr(C)]
+struct ResourceHost {
+    context: *mut c_void,
+    section: unsafe extern "C" fn(*mut c_void, ImportBytes, usize, u32) -> *mut u8,
+    definition: unsafe extern "C" fn(*mut c_void, ResourceName, usize, u32, bool),
+    relocation: unsafe extern "C" fn(*mut c_void, ResourceName, ImportBytes, usize, usize, u16),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.native_resources::generate_object"]
+    fn generate_resource_object(feed: ResourceFeed, root: ResourceRoot, host: ResourceHost) -> ResourceIssue;
+}
+
+unsafe extern "C" fn resource_row<'archive, F>(context: *const c_void, index: usize) -> ResourceRow
+where
+    F: Fn(usize) -> Option<&'archive Archive>,
+{
+    let archive = unsafe { &*context.cast::<F>() };
+    ResourceRow::borrow(archive(index))
+}
+
+unsafe extern "C" fn resource_section(context: *mut c_void, name: ImportBytes, size: usize, flags: u32) -> *mut u8 {
+    let output = unsafe { &mut *context.cast::<Object>() };
+    let mut bytes = vec![0; size];
+    let destination = bytes.as_mut_ptr();
+    output.sections.push(Section::initialized(Section {
+        name: unsafe { name.text() }.to_owned(), bytes, flags, associated: Vec::new(),
+        layout: None, relocations: Vec::new(),
+    }));
+    destination
+}
+
+unsafe extern "C" fn resource_definition(
+    context: *mut c_void, name: ResourceName, section: usize, value: u32, function: bool,
+) {
+    let output = unsafe { &mut *context.cast::<Object>() };
+    output.symbols.push(Symbol {
+        definition: Definition { name: unsafe { name.owned() }, section, value, function },
+        contract: Vec::new(),
+    });
+}
+
+unsafe extern "C" fn resource_relocation(
+    context: *mut c_void, name: ResourceName, library: ImportBytes, section: usize, offset: usize, kind: u16,
+) {
+    let output = unsafe { &mut *context.cast::<Object>() };
+    let name = unsafe { name.owned() };
+    let target = if library.length == 0 {
+        output.imports.entry(name.clone()).or_default();
+        Target::Symbol(name)
+    } else {
+        Target::Import(crate::object::Import { dll: unsafe { library.text() }.to_owned(), name })
+    };
+    output.sections[section].relocations.push(Relocation { offset, kind, target });
+}
+
+fn resource_object<'archive, F>(
+    count: usize, archive: F, types: u64, programs: u64,
+    runtime: &[ResourceRuntime], locals: &[ResourceLocal],
+) -> Result<Option<Object>>
+where
+    F: Fn(usize) -> Option<&'archive Archive>,
+{
+    let feed = ResourceFeed { context: std::ptr::from_ref(&archive).cast(), count, row: resource_row::<F> };
+    let root = ResourceRoot {
+        locals: locals.as_ptr(), local_count: locals.len(), runtime: runtime.as_ptr(), runtime_count: runtime.len(),
+        abi: ImportBytes::borrow(crate::resource::ABI), runtime_library: ImportBytes::new(crate::resource::RUNTIME_LIBRARY),
+        types, programs,
+    };
+    let mut output = Object {
+        name: String::new(),
+        kind: Kind::Module { interface: "".into(), requirements: Default::default(), stack_bytes: 0 },
+        sections: Vec::new(), symbols: Vec::new(), imports: BTreeMap::new(), archive: None, stack: Vec::new(),
+    };
+    let host = ResourceHost {
+        context: std::ptr::from_mut(&mut output).cast(), section: resource_section,
+        definition: resource_definition, relocation: resource_relocation,
+    };
+    let result = unsafe { generate_resource_object(feed, root, host) };
+    result.result()?;
+    if output.sections.is_empty() { return Ok(None); }
+    output.name = "@blink.resources@".into();
+    Ok(Some(output))
 }

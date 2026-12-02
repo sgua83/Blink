@@ -34,7 +34,7 @@ struct CoffInput {
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
-enum CoffError {
+pub(crate) enum CoffError {
     None, SectionCount, SectionSize, Offset, RelocationCount, SymbolCount, Strings,
     BindingSectionCount, BindingRelocationOffset, Allocation,
 }
@@ -904,7 +904,7 @@ where
 }
 
 impl CoffError {
-    fn check(self) -> Result<()> {
+    pub(crate) fn check(self) -> Result<()> {
         match self {
             CoffError::None => Ok(()),
             CoffError::SectionCount => Err("COFF节数量超过16位字段".into()),

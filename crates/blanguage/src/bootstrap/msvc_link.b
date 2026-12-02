@@ -6,6 +6,7 @@ import bootstrap.cli;
 import bootstrap.host_sdk;
 import bootstrap.metadata;
 import bootstrap.native_select;
+import bootstrap.native_resources;
 
 extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
@@ -277,7 +278,7 @@ LinkSources link_sources(usize objects,LinkHost host) on cpu
 LinkResult link_result(LinkOutputFailure output) on cpu {
     let empty=SourceBytes(address(),0u64,StorageError(0,0));
     return LinkResult(HostWriteResult(HostWriteKind::Written,0),HostProcessOutput(empty,empty,0,0),
-        HostWide(address(),0,0,i32(0)),0,MsvcFailure::None,0,MsvcDiscovery::Found,output);
+        HostWide(address(),0,0,i32(0)),0,MsvcFailure::None,0,MsvcDiscovery::Found,output,ResourceIssue(0u64,BindingBytes(address(),0u64)),0);
 }
 
 bool process_output_ready(HostProcessOutput output) on cpu {
@@ -319,7 +320,7 @@ HostWriteResult stage_input(inout StagedInputs staged,HostFilePart input,LinkInp
     return written;
 }
 
-StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,usize objects,LinkHost host) on cpu
+StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,usize objects,HostFilePart resources,LinkHost host) on cpu
     requires nonzero(host.input) {
     usize index=0u64;
     while(index<archives.count){
@@ -336,19 +337,20 @@ StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,usize obj
         if(written.kind!=HostWriteKind::Written){return StagedResult(written,false);}
         index+=1u64;
     }
-    for(slot in 0..2){
-        let kind=slot==0 ? LinkInputKind::Imports : LinkInputKind::Resources;
-        let input=host.input(host.context,kind,0u64);
-        if(input.failed!=0){return StagedResult(HostWriteResult(HostWriteKind::Written,0),false);}
-        if(input.bytes.data!=address()){
-            let written=stage_input(staged,input.bytes,kind,0u64);
-            if(written.kind!=HostWriteKind::Written){return StagedResult(written,false);}
-        }
+    let imports=host.input(host.context,LinkInputKind::Imports,0u64);
+    if(imports.failed!=0){return StagedResult(HostWriteResult(HostWriteKind::Written,0),false);}
+    if(imports.bytes.data!=address()){
+        let written=stage_input(staged,imports.bytes,LinkInputKind::Imports,0u64);
+        if(written.kind!=HostWriteKind::Written){return StagedResult(written,false);}
+    }
+    if(resources.data!=address()){
+        let written=stage_input(staged,resources,LinkInputKind::Resources,0u64);
+        return StagedResult(written,written.kind==HostWriteKind::Written);
     }
     return StagedResult(HostWriteResult(HostWriteKind::Written,0),true);
 }
 
-LinkResult link_selected(LinkSources sources,LinkPaths paths,BindingBytes sdk_prefix,usize objects,LinkHost host) on cpu
+LinkResult link_selected(LinkSources sources,LinkPaths paths,BindingBytes sdk_prefix,usize objects,HostFilePart resources,LinkHost host) on cpu
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
     LinkResult result=link_result(LinkOutputFailure::Native);
     let nodes=allocate(max(sources.libraries.count,sources.exports.count)*size_of<BindingNode>());
@@ -364,7 +366,7 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,BindingBytes sdk_pr
     let input_paths=allocate(count*size_of<UnitSpan>());
     let filename=allocate((paths.identity.length+42u64)*2u64);
     StagedInputs staged=StagedInputs(input_paths,0u64,filename,paths.directory,paths.identity);
-    let prepared=stage_inputs(staged,sources.archives,objects,host);
+    let prepared=stage_inputs(staged,sources.archives,objects,resources,host);
     result.written=prepared.written;
     free(filename);
     host.consumed(host.context);
@@ -404,12 +406,11 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,BindingBytes sdk_pr
     return result;
 }
 
-LinkResult link_msvc(LinkRequest request,LinkHost host,bool dll) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resources)
+LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFilePart resources) on cpu
+    requires nonzero(host.archive) requires nonzero(host.name)
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
     requires nonzero(host.program_files) requires nonzero(host.launch) {
     LinkResult result=link_result(LinkOutputFailure::Native);
-    if(!host.resources(host.context)){return result;}
     let program_files=host.program_files(host.context);
     if(program_files.data==address()){return result;}
     MsvcTools tools=discover_msvc_tools(program_files);
@@ -420,7 +421,7 @@ LinkResult link_msvc(LinkRequest request,LinkHost host,bool dll) on cpu
             let paths=LinkPaths(launch.directory,tools.paths[0],request.path,
                 MsvcGroup(address_of(tools.paths[1]),3u64),launch.identity,
                 dll ? 0u64 : request.plan.stack_reserve,u32(dll));
-            result=link_selected(sources,paths,request.sdk_prefix,request.objects,host);
+            result=link_selected(sources,paths,request.sdk_prefix,request.objects,resources,host);
             free(sources.archives.spans);
             free(sources.libraries.spans);
             free(sources.exports.spans);
@@ -433,6 +434,22 @@ LinkResult link_msvc(LinkRequest request,LinkHost host,bool dll) on cpu
     for(index in 0..4){
         if(tools.paths[index].data!=address()){release_host_wide(tools.paths[index].data);}
     }
+    return result;
+}
+
+LinkResult link_msvc(LinkRequest request,LinkHost host,bool dll) on cpu
+    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
+    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
+    requires nonzero(host.program_files) requires nonzero(host.launch) {
+    let object=encode_object(ResourceFeed(host.context,request.objects,host.resource));
+    if(object.issue.error!=0u64 || object.coff!=0){
+        LinkResult result=link_result(LinkOutputFailure::Native);
+        result.resources=object.issue;
+        result.coff=object.coff;
+        return result;
+    }
+    let result=link_with_resources(request,host,dll,HostFilePart(object.bytes.bytes,object.bytes.length));
+    release_object(object.bytes.bytes);
     return result;
 }
 
@@ -474,7 +491,7 @@ HostWriteResult write_link_bindings(UnitSpan path, LinkBindings bindings, Metada
 }
 
 LinkResult link_dll(LinkRequest request,LinkHost host) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resources)
+    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
     requires nonzero(host.program_files) requires nonzero(host.launch) {
     UnitSpan stem=file_stem(request.path);
@@ -503,7 +520,7 @@ LinkResult link_dll(LinkRequest request,LinkHost host) on cpu
 }
 
 extern "C" LinkResult deliver_link_output(LinkRequest request,LinkHost host) on cpu
-    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resources)
+    requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
     requires nonzero(host.program_files) requires nonzero(host.launch) requires nonzero(host.pe) {
     u32 directory=create_output_directories(request.parent.data,request.parent.length);

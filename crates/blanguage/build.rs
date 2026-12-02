@@ -198,7 +198,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &[
                         "artifact_encoding", "ast_storage", "bindings", "cli", "export_output", "host_sdk",
-                        "metadata", "names", "native_select", "number_text", "path_core", "spirv_observation",
+                        "metadata", "names", "native_select", "native_resources", "number_text", "path_core", "spirv_observation",
                     ]
                 }
                 "dll_output" => &["type_layout", "object_emit", "unwind", "x64_instruction"],
@@ -214,6 +214,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 }
                 "build_digest" => &["text_core", "proof_facts", "declarations", "names"],
                 "stack_report" => &["names", "bindings", "combine"],
+                "native_resources" => &["bindings", "coff", "metadata", "names"],
                 "spirv_observation" => &["bindings"],
                 "artifact_encoding" => &["spirv_observation", "bindings", "text_core", "unicode_scalar"],
                 "export_output" => {
