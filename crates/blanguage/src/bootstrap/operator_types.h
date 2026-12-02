@@ -103,6 +103,20 @@ extern "C" usize fixed_array_address(FixedArrayAddress layout, FixedArrayEmitter
     requires nonzero(layout.alignment) requires nonzero(emitter.scale_index) requires nonzero(emitter.add_offset)
     requires nonzero(emitter.component_offset) requires nonzero(emitter.append_word);
 
+extern "C" void local_vector_words(address slots, usize count, usize start, address words,
+    address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
+    requires nonzero(component_word);
+
+struct IndexedOffsetEmitter {
+    address context;
+    cfn<usize,address,u32> constant_word;
+    cfn<usize,address,usize,usize> add;
+};
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, IndexedOffsetEmitter emitter)
+    on cpu requires nonzero(emitter.add);
+extern "C" usize reference_component_key(usize offset, u32 word, IndexedOffsetEmitter emitter)
+    on cpu requires nonzero(emitter.constant_word) requires nonzero(emitter.add);
+
 // The caller keeps the actual component sources alive until this synchronous lowering returns.
 struct ComponentChoice { u32 key; array<usize,2> registers; };
 struct SelectedComponents { array<usize,2> registers; };

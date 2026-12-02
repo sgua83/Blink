@@ -230,9 +230,7 @@ unsafe extern "C" fn array_scale_index(context: *mut c_void, stride: u32) -> Reg
 
 unsafe extern "C" fn array_add_offset(context: *mut c_void, parent: Reg, relative: Reg) -> Reg {
     let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
-    let dst = state.builder.reg(Scalar::U32);
-    state.builder.emit(InstKind::Binary { dst, op: BinaryOp::IAdd, a: parent, b: relative });
-    dst
+    emit_index_add(state.builder, parent, relative)
 }
 
 unsafe extern "C" fn array_component_offset(context: *mut c_void, component: usize) -> u32 {
@@ -243,6 +241,49 @@ unsafe extern "C" fn array_component_offset(context: *mut c_void, component: usi
 unsafe extern "C" fn array_append_word(context: *mut c_void, word: u32) {
     let state = unsafe { &mut *context.cast::<FixedArrayEmission<'_, '_>>() };
     state.words.push(word);
+}
+
+#[repr(C)]
+struct IndexedOffsetEmitter {
+    context: *mut c_void,
+    constant_word: unsafe extern "C" fn(*mut c_void, u32) -> Reg,
+    add: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
+}
+
+impl IndexedOffsetEmitter {
+    fn new(builder: &mut Builder<'_>) -> Self {
+        Self { context: std::ptr::from_mut(builder).cast(), constant_word: indexed_constant, add: indexed_add }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types::local_vector_words"]
+    fn local_vector_words(slots: *mut usize, count: usize, start: usize, words: *mut u32,
+        context: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32);
+
+    #[link_name = "bootstrap.operator_types::join_vector_offset"]
+    fn join_vector_offset(nested: u32, parent: Reg, relative: Reg, emitter: IndexedOffsetEmitter) -> Reg;
+
+    #[link_name = "bootstrap.operator_types::reference_component_key"]
+    fn reference_component_key(offset: Reg, word: u32, emitter: IndexedOffsetEmitter) -> Reg;
+}
+
+unsafe extern "C" fn local_component_word(context: *const c_void, component: usize) -> u32 {
+    unsafe { (&*context.cast::<Ty>()).components[component].1 }
+}
+
+fn emit_index_add(builder: &mut Builder<'_>, base: Reg, relative: Reg) -> Reg {
+    let dst = builder.reg(Scalar::U32);
+    builder.emit(InstKind::Binary { dst, op: BinaryOp::IAdd, a: base, b: relative });
+    dst
+}
+
+unsafe extern "C" fn indexed_add(context: *mut c_void, base: Reg, relative: Reg) -> Reg {
+    emit_index_add(unsafe { &mut *context.cast::<Builder<'_>>() }, base, relative)
+}
+
+unsafe extern "C" fn indexed_constant(context: *mut c_void, word: u32) -> Reg {
+    unsafe { &mut *context.cast::<Builder<'_>>() }.constant(Scalar::U32, Bits::from(word)).regs[0]
 }
 
 #[repr(C)]
@@ -533,10 +574,14 @@ impl Builder<'_> {
             let offsets: Cow<'_, [u32]> = match &mut place {
                 Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _) => {
                     let layout = &self.locals[&storage.end];
-                    let mut offsets: Vec<_> = slots.iter().map(|slot| layout.components[*slot - storage.start].1).collect();
-                    let first = *offsets.iter().min().unwrap();
-                    slots.sort_unstable();
-                    for offset in &mut offsets { *offset -= first; }
+                    let count = slots.len();
+                    let mut offsets = Vec::with_capacity(count);
+                    // The B pass fills each logical word and reorders the original physical slots.
+                    unsafe {
+                        local_vector_words(slots.as_mut_ptr(), count, storage.start, offsets.as_mut_ptr(),
+                            std::ptr::from_ref(layout).cast(), local_component_word);
+                        offsets.set_len(count);
+                    }
                     Cow::Owned(offsets)
                 }
                 Place::Reference { words, .. } | Place::ApplicationElement { words, .. }
@@ -546,24 +591,18 @@ impl Builder<'_> {
             };
             ComponentChoices::Offsets(&offsets).select(self, index.regs[0])
         };
-        let (base, offset) = match place {
-            Place::Indexed { base, offset, .. } => {
-                let dst = self.reg(Scalar::U32);
-                self.emit(InstKind::Binary { dst, op: BinaryOp::IAdd, a: offset, b: relative });
-                (base, dst)
-            }
-            base => (Box::new(base), relative),
+        let (base, parent) = match place {
+            Place::Indexed { base, offset, .. } => (base, Some(offset)),
+            base => (Box::new(base), None),
+        };
+        let offset = unsafe {
+            join_vector_offset(u32::from(parent.is_some()), parent.unwrap_or(0), relative, IndexedOffsetEmitter::new(self))
         };
         Place::Indexed { ty, initialization, locations, base, offset, words: vec![0] }
     }
     pub(super) fn array_memory(&mut self, base: &Place, offset: Reg, word: u32, scalar: Scalar, write: bool, span: Span) -> Result<(IndexedSource, Reg, u32)> {
         if let Place::Reference { address: ReferenceAddress::Components(addresses), words, .. } = base {
-            let selected = if word == 0 { offset } else {
-                let number = self.constant(Scalar::U32, Bits::from(word)).regs[0];
-                let dst = self.reg(Scalar::U32);
-                self.emit(InstKind::Binary { dst, op: BinaryOp::IAdd, a: offset, b: number });
-                dst
-            };
+            let selected = unsafe { reference_component_key(offset, word, IndexedOffsetEmitter::new(self)) };
             let address = ComponentChoices::Addresses(words, addresses).select(self, selected);
             let zero = self.constant(Scalar::U32, 0).regs[0];
             return Ok((IndexedSource::View { address, index: zero, stride: ElementStride::Constant(0) }, zero, 0));

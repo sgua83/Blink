@@ -348,6 +348,56 @@ extern "C" usize fixed_array_address(FixedArrayAddress layout, FixedArrayEmitter
     return offset;
 }
 
+address local_vector_slot(address base, usize index) on cpu {
+    return unsafe_address(address_bits(base) + index * size_of<usize>());
+}
+
+address local_vector_word(address base, usize index) on cpu {
+    return unsafe_address(address_bits(base) + index * size_of<u32>());
+}
+
+extern "C" void local_vector_words(address slots, usize count, usize start, address words,
+    address context, cfn<u32,address,usize> ensures memory(read) component_word) on cpu
+    requires nonzero(component_word) {
+    u32 first = 0xffffffff;
+    usize i = 0u64;
+    while (i < count) {
+        usize slot = unsafe_position<usize>(local_vector_slot(slots, i));
+        u32 word = component_word(context, slot - start);
+        unsafe_position<u32>(local_vector_word(words, i)) = word;
+        first = min(first, word);
+        i += 1u64;
+    }
+
+    // Keep word choices in original lane order while canonicalizing physical slots.
+    i = 0u64;
+    while (i < count) {
+        address word = local_vector_word(words, i);
+        unsafe_position<u32>(word) = unsafe_position<u32>(word) - first;
+        usize slot = unsafe_position<usize>(local_vector_slot(slots, i));
+        usize position = i;
+        while (position != 0u64) {
+            usize previous = unsafe_position<usize>(local_vector_slot(slots, position - 1u64));
+            if (previous <= slot) { break; }
+            unsafe_position<usize>(local_vector_slot(slots, position)) = previous;
+            position -= 1u64;
+        }
+        unsafe_position<usize>(local_vector_slot(slots, position)) = slot;
+        i += 1u64;
+    }
+}
+
+extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, IndexedOffsetEmitter emitter)
+    on cpu requires nonzero(emitter.add) {
+    return nested == 0 ? relative : emitter.add(emitter.context, parent, relative);
+}
+
+extern "C" usize reference_component_key(usize offset, u32 word, IndexedOffsetEmitter emitter)
+    on cpu requires nonzero(emitter.constant_word) requires nonzero(emitter.add) {
+    if (word == 0) { return offset; }
+    return emitter.add(emitter.context, offset, emitter.constant_word(emitter.context, word));
+}
+
 extern "C" SelectedComponents select_indexed_components(
     usize index, usize count, u32 paired, ComponentEmitter emitter
 ) on cpu requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select) {
