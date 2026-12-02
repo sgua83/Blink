@@ -61,27 +61,51 @@ enum OwnedInputNeed:u32 {Application=0;Model=1;Borrowed=2;Prepare=3;Available=4;
 struct OwnedInputStep {Phase cursor;OwnedInputNeed need;u32 reading;};
 extern "C" OwnedInputStep owned_input_step(Phase cursor,OwnedInputFacts facts) on cpu;
 
-enum ReferenceKind:u32 {Other=0;Reference=1;Local=2;Element=3;Application=4;View=5;Indexed=6;};
-struct CallReferenceFacts {u32 atomic;CallAccess access;ReferenceKind kind;ReferenceKind base;u32 cross;};
-enum CallReferenceNeed:u32 {Kind=0;BadAtomic=1;Base=2;ElementFacts=3;Read=4;Write=5;Cross=6;Reference=7;Local=8;Element=9;Application=10;View=11;IndexedReference=12;IndexedLocal=13;IndexedElement=14;IndexedApplication=15;IndexedView=16;BadStorage=17;DataAccess=18;Complete=19;};
-struct CallReferenceStep {Phase cursor;CallReferenceNeed need;};
-extern "C" CallReferenceStep call_reference_step(Phase cursor,CallReferenceFacts facts) on cpu;
+enum ReferenceKind:u32 { Other=0; Reference=1; Local=2; Element=3; Application=4; View=5; Indexed=6; };
+enum CallReferenceForm:u32 {
+    BadAtomic=0; BadStorage=1; Reference=2; Local=3; Element=4; Application=5; View=6;
+    IndexedReference=7; IndexedLocal=8; IndexedElement=9; IndexedApplication=10; IndexedView=11;
+};
+struct CallReferencePlan { CallReferenceForm form; u32 reading; u32 writing; };
+extern "C" CallReferencePlan plan_call_reference(ReferenceKind kind,ReferenceKind base,u32 atomic,CallAccess access) on cpu;
 
-enum CCallArgument:u32 {Other=0;Value=1;Reference=2;Scoped=3;Atomic=4;};
-struct CCallCursor {u64 index;u32 phase;};
-struct CCallFacts {u32 cpu;u32 never;u32 contract;u32 capture_names;u32 reference;CallAccess access;CCallArgument kind;u32 captured;u32 declared;};
-enum CCallNeed:u32 {BadTarget=0;Inputs=1;Inspect=2;Scoped=3;Materialize=4;Value=5;CaptureName=6;CapturedValue=7;PlainValue=8;Reference=9;Address=10;WrittenReference=11;PlainReference=12;Invalid=13;Prove=14;Registers=15;Memory=16;Emit=17;Stop=18;Returned=19;WrittenInspect=20;Guards=21;Forget=22;AllGuards=23;Assign=24;Initialize=25;Finish=26;Complete=27;};
-struct CCallStep {CCallCursor cursor;CCallNeed need;u32 reading;};
-extern "C" CCallStep c_call_step(CCallCursor cursor,CCallFacts facts,u64 arguments,u64 written,u64 held) on cpu;
+enum CCallArgument:u32 { Other=0; Value=1; Reference=2; Scoped=3; Atomic=4; };
+struct CCallParameter { CCallArgument kind; CallAccess access; u32 reference; };
+struct CCallInput { u64 count; u32 cpu; u32 never_returns; u32 contract; };
+struct CCallCounts { u64 written; u64 held; };
+struct CCallCursor { u64 next; u64 written; u64 held; u32 phase; CallAccess access; };
+enum CCallNeed:u32 {
+    BadTarget=0; Invalid=1; Failed=2; Reference=3; Prove=4; Memory=5;
+    Guards=6; Assign=7; Finish=8; Stop=9; Complete=10;
+};
+struct CCallRequest { CCallNeed need; u64 index; CallAccess access; u32 reading; };
+struct CCallHost {
+    cfn<void,address> begin;
+    cfn<CCallParameter,address,u64> inspect;
+    cfn<CCallArgument,address> hold;
+    cfn<void,address> materialize;
+    cfn<u32,address,u64> append_value;
+    cfn<void,address,u64,u32> append_reference;
+    cfn<void,address> registers;
+    cfn<void,address> emit;
+    cfn<CCallCounts,address> returned;
+    cfn<void,address> take_output;
+    cfn<void,address> all_guards;
+    cfn<u32,address> forget;
+    cfn<void,address> initialize;
+};
+extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,address context,CCallHost host) on cpu
+    requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
+    requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
+    requires nonzero(host.registers) requires nonzero(host.emit) requires nonzero(host.returned)
+    requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
+    requires nonzero(host.initialize);
 
-struct NativeReferenceFacts {u32 c_abi;CallAccess access;u32 expose_writes;u32 form;u32 components;u32 present;};
-enum NativeReferenceNeed:u32 {CAbi=0;Layout=1;Empty=2;Whole=3;Components=4;Part=5;Words=6;Invalid=7;Base=8;Word=9;Complete=10;};
-struct NativeReferenceStep {CCallCursor cursor;NativeReferenceNeed need;u32 expose_writes;};
-extern "C" NativeReferenceStep native_reference_step(CCallCursor cursor,NativeReferenceFacts facts,u64 count) on cpu;
-enum ContiguousNeed:u32 {Words=0;Assumed=1;True=2;Invalid=3;Physical=4;};
-struct ContiguousStep {Phase cursor;ContiguousNeed need;};
-struct ReferenceOffset {u32 word;u32 offset;};
-extern "C" ContiguousStep contiguous_step(Phase cursor,u32 symbolic,u64 components,u32 present) on cpu;
+enum NativeReferenceForm:u32 { Empty=0; Whole=1; Parts=2; Words=3; };
+extern "C" NativeReferenceForm plan_native_reference(u32 layout,u32 components) on cpu;
+enum ContiguousForm:u32 { Physical=0; Assumed=1; True=2; };
+extern "C" ContiguousForm plan_contiguous(u32 symbolic,u64 components) on cpu;
+struct ReferenceOffset { u32 word; u32 offset; };
 extern "C" u32 physical_contiguous(u32 first,u32 alignment,u64 count,address context,cfn<ReferenceOffset,address> next) on cpu
  requires nonzero(alignment) requires nonzero(next);
 

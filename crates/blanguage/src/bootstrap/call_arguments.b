@@ -304,72 +304,117 @@ extern "C" OwnedInputStep owned_input_step(Phase cursor,OwnedInputFacts facts) o
  return OwnedInputStep(c,OwnedInputNeed::Reference,0);
 }
 
-extern "C" CallReferenceStep call_reference_step(Phase cursor,CallReferenceFacts facts) on cpu {
- Phase c=cursor;
- if(c.phase==0){if(facts.atomic!=0&&facts.access!=CallAccess::Atomic){return CallReferenceStep(c,CallReferenceNeed::BadAtomic);}c.phase=1;return CallReferenceStep(c,CallReferenceNeed::Kind);}
- if(c.phase==1){
-  if(facts.kind==ReferenceKind::Indexed){c.phase=2;return CallReferenceStep(c,CallReferenceNeed::Base);}
-  if(facts.kind==ReferenceKind::Element){c.phase=3;return CallReferenceStep(c,CallReferenceNeed::ElementFacts);}
-  c.phase=10;
-  if(facts.kind==ReferenceKind::Reference){return CallReferenceStep(c,CallReferenceNeed::Reference);}if(facts.kind==ReferenceKind::Local){return CallReferenceStep(c,CallReferenceNeed::Local);}if(facts.kind==ReferenceKind::Application){return CallReferenceStep(c,CallReferenceNeed::Application);}if(facts.kind==ReferenceKind::View){return CallReferenceStep(c,CallReferenceNeed::View);}return CallReferenceStep(c,CallReferenceNeed::BadStorage);
- }
- if(c.phase==2){
-  if(facts.base==ReferenceKind::Element){c.phase=3;return CallReferenceStep(c,CallReferenceNeed::ElementFacts);}c.phase=10;
-  if(facts.base==ReferenceKind::Reference){return CallReferenceStep(c,CallReferenceNeed::IndexedReference);}if(facts.base==ReferenceKind::Local){return CallReferenceStep(c,CallReferenceNeed::IndexedLocal);}if(facts.base==ReferenceKind::Application){return CallReferenceStep(c,CallReferenceNeed::IndexedApplication);}if(facts.base==ReferenceKind::View){return CallReferenceStep(c,CallReferenceNeed::IndexedView);}return CallReferenceStep(c,CallReferenceNeed::BadStorage);
- }
- if(c.phase==3){c.phase=4;if(reads(facts.access)){return CallReferenceStep(c,CallReferenceNeed::Read);}}
- if(c.phase==4){c.phase=5;if(writes(facts.access)){return CallReferenceStep(c,CallReferenceNeed::Write);}}
- if(c.phase==5){c.phase=6;if(facts.cross!=0){return CallReferenceStep(c,CallReferenceNeed::Cross);}}
- if(c.phase==6){c.phase=10;return CallReferenceStep(c,facts.kind==ReferenceKind::Indexed ? CallReferenceNeed::IndexedElement : CallReferenceNeed::Element);}
- if(c.phase==10){c.phase=11;return CallReferenceStep(c,CallReferenceNeed::DataAccess);}
- return CallReferenceStep(c,CallReferenceNeed::Complete);
+extern "C" CallReferencePlan plan_call_reference(ReferenceKind kind,ReferenceKind base,u32 atomic,CallAccess access) on cpu {
+    if(atomic!=0&&access!=CallAccess::Atomic) {
+        return CallReferencePlan(CallReferenceForm::BadAtomic,0,0);
+    }
+    CallReferenceForm form=CallReferenceForm::BadStorage;
+    bool indexed=kind==ReferenceKind::Indexed;
+    ReferenceKind source=indexed ? base : kind;
+    if(source==ReferenceKind::Reference) { form=indexed ? CallReferenceForm::IndexedReference : CallReferenceForm::Reference; }
+    if(source==ReferenceKind::Local) { form=indexed ? CallReferenceForm::IndexedLocal : CallReferenceForm::Local; }
+    if(source==ReferenceKind::Element) { form=indexed ? CallReferenceForm::IndexedElement : CallReferenceForm::Element; }
+    if(source==ReferenceKind::Application) { form=indexed ? CallReferenceForm::IndexedApplication : CallReferenceForm::Application; }
+    if(source==ReferenceKind::View) { form=indexed ? CallReferenceForm::IndexedView : CallReferenceForm::View; }
+    return CallReferencePlan(form,reads(access) ? 1 : 0,writes(access) ? 1 : 0);
 }
 
-extern "C" CCallStep c_call_step(CCallCursor cursor,CCallFacts facts,u64 arguments,u64 written,u64 held) on cpu {
- CCallCursor c=cursor;
- if(c.phase==0){if(facts.cpu==0){return CCallStep(c,CCallNeed::BadTarget,0);}c.phase=1;return CCallStep(c,CCallNeed::Inputs,0);}
- if(c.phase==1){if(c.index<arguments){c.phase=2;return CCallStep(c,CCallNeed::Inspect,0);}c.phase=20;if(facts.contract!=0){return CCallStep(c,CCallNeed::Prove,0);}}
- if(c.phase==2){c.phase=3;if(facts.kind==CCallArgument::Scoped){return CCallStep(c,CCallNeed::Scoped,0);}}
- if(c.phase==3){c.phase=4;if(facts.reference!=0&&facts.access==CallAccess::Read&&facts.kind==CCallArgument::Value){return CCallStep(c,CCallNeed::Materialize,0);}}
- if(c.phase==4){
-  if(facts.reference==0&&facts.kind==CCallArgument::Value){c.phase=5;return CCallStep(c,CCallNeed::Value,0);}
-  bool atomic=facts.access==CallAccess::Atomic;
-  if(facts.reference!=0&&((atomic&&facts.kind==CCallArgument::Atomic)||(!atomic&&facts.kind==CCallArgument::Reference))){
-   c.phase=10;return CCallStep(c,CCallNeed::Reference,reads(facts.access) ? 1 : 0);
-  }
-  return CCallStep(c,CCallNeed::Invalid,0);
- }
- if(c.phase==5){c.phase=6;if(facts.contract!=0&&facts.capture_names!=0){return CCallStep(c,CCallNeed::CaptureName,0);}}
- if(c.phase==6){c.index+=1u64;c.phase=1;return CCallStep(c,facts.captured!=0 ? CCallNeed::CapturedValue : CCallNeed::PlainValue,0);}
- if(c.phase==10){c.phase=11;return CCallStep(c,CCallNeed::Address,0);}
- if(c.phase==11){c.index+=1u64;c.phase=1;return CCallStep(c,writes(facts.access)&&facts.access!=CallAccess::Atomic ? CCallNeed::WrittenReference : CCallNeed::PlainReference,0);}
- if(c.phase==20){c.phase=21;return CCallStep(c,CCallNeed::Registers,0);}
- if(c.phase==21){c.phase=22;return CCallStep(c,CCallNeed::Memory,0);}
- if(c.phase==22){c.phase=23;return CCallStep(c,CCallNeed::Emit,0);}
- if(c.phase==23){if(facts.never!=0){return CCallStep(c,CCallNeed::Stop,0);}c.index=0u64;c.phase=24;return CCallStep(c,CCallNeed::Returned,0);}
- if(c.phase==24){if(c.index<written){c.phase=25;return CCallStep(c,CCallNeed::WrittenInspect,0);}c.index=0u64;c.phase=32;}
- if(c.phase==25){if(facts.contract!=0){c.phase=26;return CCallStep(c,CCallNeed::Guards,0);}c.phase=28;return CCallStep(c,CCallNeed::AllGuards,0);}
- if(c.phase==26){c.phase=28;if(facts.declared!=0){return CCallStep(c,CCallNeed::Forget,0);}}
- if(c.phase==28){c.phase=29;return CCallStep(c,CCallNeed::Assign,0);}
- if(c.phase==29){c.index+=1u64;c.phase=24;return CCallStep(c,CCallNeed::Initialize,0);}
- if(c.index<held){c.index+=1u64;return CCallStep(c,CCallNeed::Finish,0);}
- return CCallStep(c,CCallNeed::Complete,0);
+CCallRequest c_request(CCallNeed need) on cpu {
+    return CCallRequest(need,0u64,CallAccess::Value,0);
 }
 
-extern "C" NativeReferenceStep native_reference_step(CCallCursor cursor,NativeReferenceFacts facts,u64 count) on cpu {
- CCallCursor c=cursor;u32 expose=writes(facts.access)&&facts.expose_writes!=0 ? 1 : 0;
- if(c.phase==0){if(facts.c_abi!=0){return NativeReferenceStep(c,NativeReferenceNeed::CAbi,expose);}c.phase=1;return NativeReferenceStep(c,NativeReferenceNeed::Layout,expose);}
- if(c.phase==1){if(facts.form==0){return NativeReferenceStep(c,NativeReferenceNeed::Empty,expose);}if(facts.form==1){return NativeReferenceStep(c,NativeReferenceNeed::Whole,expose);}c.phase=2;return NativeReferenceStep(c,NativeReferenceNeed::Components,expose);}
- if(c.phase==2){if(facts.components!=0){c.phase=3;}else{c.phase=4;return NativeReferenceStep(c,NativeReferenceNeed::Words,expose);}}
- if(c.phase==3){if(c.index<count){c.index+=1u64;return NativeReferenceStep(c,NativeReferenceNeed::Part,expose);}return NativeReferenceStep(c,NativeReferenceNeed::Complete,expose);}
- if(c.phase==4){if(facts.present==0){return NativeReferenceStep(c,NativeReferenceNeed::Invalid,expose);}c.phase=5;return NativeReferenceStep(c,NativeReferenceNeed::Base,expose);}
- if(c.index<count){c.index+=1u64;return NativeReferenceStep(c,NativeReferenceNeed::Word,expose);}
- return NativeReferenceStep(c,NativeReferenceNeed::Complete,expose);
+extern "C" CCallRequest invoke_c_call(inout CCallCursor cursor,CCallInput input,u32 declared,address context,CCallHost host) on cpu
+    requires nonzero(host.begin) requires nonzero(host.inspect) requires nonzero(host.hold)
+    requires nonzero(host.materialize) requires nonzero(host.append_value) requires nonzero(host.append_reference)
+    requires nonzero(host.registers) requires nonzero(host.emit) requires nonzero(host.returned)
+    requires nonzero(host.take_output) requires nonzero(host.all_guards) requires nonzero(host.forget)
+    requires nonzero(host.initialize) {
+    if(cursor.phase==0) {
+        if(input.cpu==0) { return c_request(CCallNeed::BadTarget); }
+        host.begin(context);
+        cursor.phase=1;
+    }
+    if(cursor.phase==2) {
+        u32 retained=writes(cursor.access)&&cursor.access!=CallAccess::Atomic ? 1 : 0;
+        host.append_reference(context,cursor.next,retained);
+        cursor.next+=1u64;
+        cursor.phase=1;
+    }
+    if(cursor.phase==1) {
+        while(cursor.next<input.count) {
+            let parameter=host.inspect(context,cursor.next);
+            CCallArgument kind=parameter.kind;
+            if(kind==CCallArgument::Scoped) { kind=host.hold(context); }
+            if(parameter.reference!=0&&parameter.access==CallAccess::Read&&kind==CCallArgument::Value) {
+                host.materialize(context);
+                kind=CCallArgument::Reference;
+            }
+            if(parameter.reference==0&&kind==CCallArgument::Value) {
+                if(host.append_value(context,cursor.next)==0) { return c_request(CCallNeed::Failed); }
+                cursor.next+=1u64;
+                continue;
+            }
+            bool atomic=parameter.access==CallAccess::Atomic;
+            if(parameter.reference==0||!((atomic&&kind==CCallArgument::Atomic)||(!atomic&&kind==CCallArgument::Reference))) {
+                return c_request(CCallNeed::Invalid);
+            }
+            cursor.phase=2;
+            cursor.access=parameter.access;
+            return CCallRequest(CCallNeed::Reference,cursor.next,parameter.access,reads(parameter.access) ? 1 : 0);
+        }
+        cursor.phase=3;
+        if(input.contract!=0) { return c_request(CCallNeed::Prove); }
+    }
+    if(cursor.phase==3) {
+        host.registers(context);
+        cursor.phase=4;
+        return c_request(CCallNeed::Memory);
+    }
+    if(cursor.phase==4) {
+        host.emit(context);
+        if(input.never_returns!=0) { return c_request(CCallNeed::Stop); }
+        let counts=host.returned(context);
+        cursor.written=counts.written;
+        cursor.held=counts.held;
+        cursor.phase=5;
+    }
+    if(cursor.phase==6) {
+        if(declared!=0&&host.forget(context)==0) { return c_request(CCallNeed::Failed); }
+        cursor.phase=7;
+        return c_request(CCallNeed::Assign);
+    }
+    if(cursor.phase==7) {
+        host.initialize(context);
+        cursor.written-=1u64;
+        cursor.phase=5;
+    }
+    if(cursor.written!=0u64) {
+        host.take_output(context);
+        if(input.contract!=0) {
+            cursor.phase=6;
+            return c_request(CCallNeed::Guards);
+        }
+        host.all_guards(context);
+        cursor.phase=7;
+        return c_request(CCallNeed::Assign);
+    }
+    if(cursor.held!=0u64) {
+        cursor.held-=1u64;
+        return c_request(CCallNeed::Finish);
+    }
+    return c_request(CCallNeed::Complete);
 }
-extern "C" ContiguousStep contiguous_step(Phase cursor,u32 symbolic,u64 components,u32 present) on cpu {
- Phase c=cursor;if(c.phase==0){if(symbolic!=0){return ContiguousStep(c,components==1u64 ? ContiguousNeed::True : ContiguousNeed::Assumed);}c.phase=1;return ContiguousStep(c,ContiguousNeed::Words);}
- return ContiguousStep(c,present!=0 ? ContiguousNeed::Physical : ContiguousNeed::Invalid);
+
+extern "C" NativeReferenceForm plan_native_reference(u32 layout,u32 components) on cpu {
+    if(layout==0) { return NativeReferenceForm::Empty; }
+    if(layout==1) { return NativeReferenceForm::Whole; }
+    return components!=0 ? NativeReferenceForm::Parts : NativeReferenceForm::Words;
 }
+extern "C" ContiguousForm plan_contiguous(u32 symbolic,u64 components) on cpu {
+    if(symbolic==0) { return ContiguousForm::Physical; }
+    return components==1u64 ? ContiguousForm::True : ContiguousForm::Assumed;
+}
+
 extern "C" u32 physical_contiguous(u32 first,u32 alignment,u64 count,address context,cfn<ReferenceOffset,address> next) on cpu
  requires nonzero(alignment) requires nonzero(next) {
  if(first%alignment!=0){return 0;}

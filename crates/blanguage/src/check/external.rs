@@ -1,6 +1,7 @@
 //! 外部调用的 ABI 声明是信任边界；实参借用统一判定别名，ABI 只投影实际位置。
 use super::*;
 use cooperative::Argument;
+use std::{collections::VecDeque, ffi::c_void, ptr};
 
 pub(crate) async fn check_declaration(world: &World, instance: &crate::generics::Instance) -> Result<()> {
     let signature = unsafe { world.call(crate::function_types::named_signature(world, instance)).await }?;
@@ -33,39 +34,81 @@ impl Builder<'_> {
             ReadInputNeed::Empty=>return Ok(None),
         }}
     }
-    pub(super) fn call_reference(&mut self,place:&Place,access:Access,expose_writes:bool,span:Span)->Result<CallReference> {
-        fn kind(place:&Place)->ReferenceKind {match place {Place::Reference{..}=>ReferenceKind::Reference,Place::Local(..)|Place::ReadOnlyLocal(..)=>ReferenceKind::Local,Place::Element{..}=>ReferenceKind::Element,Place::ApplicationElement{..}=>ReferenceKind::Application,Place::ViewElement{..}=>ReferenceKind::View,Place::Indexed{..}=>ReferenceKind::Indexed,_=>ReferenceKind::Other}}
-        let mut cursor=ReadInputCursor {phase:0};let mut facts=CallReferenceFacts {atomic:u32::from(self.atomic_storage(place)),access,kind:ReferenceKind::Other,base:ReferenceKind::Other,cross:0};
-        let mut element=None;let mut result=None;
-        loop {let step=unsafe{call_reference_step(cursor,facts)};cursor=step.cursor;match step.need {
-            CallReferenceNeed::BadAtomic=>return self.fail(span,"B214","原子位置只能转借给atomic参数"),
-            CallReferenceNeed::Kind=>facts.kind=kind(place),
-            CallReferenceNeed::Base=>{let Place::Indexed{base,..}=place else{unsafe{std::hint::unreachable_unchecked()}};facts.base=kind(base);},
-            CallReferenceNeed::ElementFacts=>{let source=match place{Place::Indexed{base,..}=>&**base,place=>place};let Place::Element{binding,index,..}=source else{unsafe{std::hint::unreachable_unchecked()}};element=Some((*binding,*index));facts.cross=u32::from(*index!=self.global_index);},
-            CallReferenceNeed::Read=>{self.reads.insert(element.unwrap().0);},
-            CallReferenceNeed::Write=>{self.writes.insert(element.unwrap().0);},
-            CallReferenceNeed::Cross=>{self.cross_access.insert(element.unwrap().0);},
-            CallReferenceNeed::Reference=>{let Place::Reference{address,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let zero=self.constant(Scalar::U32,0).regs[0];let(source,word)=address.source_at(words[0],zero);result=Some(CallReference{storage:CallStorage::Indexed(source),offset:None,word});},
-            CallReferenceNeed::Local=>{let(Place::Local(_,_,storage)|Place::ReadOnlyLocal(_,_,storage,_))=place else{unsafe{std::hint::unreachable_unchecked()}};result=Some(CallReference{storage:CallStorage::Local{base:storage.start,len:storage.len()},offset:None,word:first_reference_word(place,&self.locals)});},
-            CallReferenceNeed::Element=>{let Place::Element{words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let(binding,index)=element.unwrap();result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::Data{binding,index}),offset:None,word:words[0]});},
-            CallReferenceNeed::Application=>{let Place::ApplicationElement{handle,identity,index,stride,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let components=place.ty().components.iter().zip(words).map(|(&(scalar,_),&word)|(scalar,word));let(address,index,stride)=self.application_memory(*handle,*identity,*index,*stride,expose_writes,None,components,span)?;result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address,index,stride:ElementStride::Constant(u64::from(stride))}),offset:None,word:words[0]});},
-            CallReferenceNeed::View=>{let Place::ViewElement{address,index,stride,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address:*address,index:*index,stride:*stride}),offset:None,word:words[0]});},
-            CallReferenceNeed::IndexedReference=>{let Place::Indexed{base,offset,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let scalar=place.ty().components[0].0;let(source,offset,word)=self.array_memory(base,*offset,words[0],scalar,expose_writes,span)?;result=Some(CallReference{storage:CallStorage::Indexed(source),offset:Some(offset),word});},
-            CallReferenceNeed::IndexedLocal=>{
+    pub(super) fn call_reference(&mut self, place: &Place, access: Access, expose_writes: bool, span: Span) -> Result<CallReference> {
+        let base = match place {
+            Place::Indexed { base, .. } => ReferenceKind::of(base),
+            _ => ReferenceKind::Other,
+        };
+        let plan = unsafe { plan_call_reference(ReferenceKind::of(place), base, u32::from(self.atomic_storage(place)), access) };
+        let result = match plan.form {
+            CallReferenceForm::BadAtomic => return self.fail(span, "B214", "原子位置只能转借给atomic参数"),
+            CallReferenceForm::BadStorage => return self.fail(span, "B264", "外部引用需要 CPU 普通值的实际存储"),
+            CallReferenceForm::Reference => {
+                let Place::Reference { address, words, .. } = place else { unsafe { std::hint::unreachable_unchecked() } };
+                let zero = self.constant(Scalar::U32, 0).regs[0];
+                let (source, word) = address.source_at(words[0], zero);
+                CallReference { storage: CallStorage::Indexed(source), offset: None, word }
+            }
+            CallReferenceForm::Local => {
+                let (Place::Local(_, _, storage) | Place::ReadOnlyLocal(_, _, storage, _)) = place
+                    else { unsafe { std::hint::unreachable_unchecked() } };
+                CallReference {
+                    storage: CallStorage::Local { base: storage.start, len: storage.len() },
+                    offset: None, word: first_reference_word(place, &self.locals),
+                }
+            }
+            CallReferenceForm::Element | CallReferenceForm::IndexedElement => {
+                let (source, offset) = match place {
+                    Place::Indexed { base, offset, .. } => (&**base, Some(*offset)),
+                    _ => (place, None),
+                };
+                let Place::Element { binding, index, words, .. } = source
+                    else { unsafe { std::hint::unreachable_unchecked() } };
+                if plan.reading != 0 { self.reads.insert(*binding); }
+                if plan.writing != 0 { self.writes.insert(*binding); }
+                if *index != self.global_index { self.cross_access.insert(*binding); }
+                let word = if offset.is_some() { first_reference_word(place, &self.locals) } else { words[0] };
+                CallReference { storage: CallStorage::Indexed(IndexedSource::Data { binding: *binding, index: *index }), offset, word }
+            }
+            CallReferenceForm::Application | CallReferenceForm::IndexedApplication => {
+                let (base, offset, words) = match place {
+                    Place::Indexed { base, offset, words, .. } => (&**base, Some(*offset), words),
+                    Place::ApplicationElement { words, .. } => (place, None, words),
+                    _ => unsafe { std::hint::unreachable_unchecked() },
+                };
+                let Place::ApplicationElement { handle, identity, index, stride, .. } = base
+                    else { unsafe { std::hint::unreachable_unchecked() } };
+                let components = place.ty().components.iter().zip(words).map(|(&(scalar, _), &word)| (scalar, word));
+                let (address, index, stride) =
+                    self.application_memory(*handle, *identity, *index, *stride, expose_writes, offset, components, span)?;
+                CallReference {
+                    storage: CallStorage::Indexed(IndexedSource::View { address, index, stride: ElementStride::Constant(u64::from(stride)) }),
+                    offset, word: first_reference_word(place, &self.locals),
+                }
+            }
+            CallReferenceForm::View | CallReferenceForm::IndexedView => {
+                let (base, offset) = match place {
+                    Place::Indexed { base, offset, .. } => (&**base, Some(*offset)),
+                    _ => (place, None),
+                };
+                let Place::ViewElement { address, index, stride, .. } = base else { unsafe { std::hint::unreachable_unchecked() } };
+                let storage = CallStorage::Indexed(IndexedSource::View { address: *address, index: *index, stride: *stride });
+                CallReference { storage, offset, word: first_reference_word(place, &self.locals) }
+            }
+            CallReferenceForm::IndexedReference => {
+                let (base, offset, words) = place.indexed_parts();
+                let scalar = place.ty().components[0].0;
+                let (source, offset, word) = self.array_memory(base, offset, words[0], scalar, expose_writes, span)?;
+                CallReference { storage: CallStorage::Indexed(source), offset: Some(offset), word }
+            }
+            CallReferenceForm::IndexedLocal => {
                 let (base, offset, words) = place.indexed_parts();
                 let (storage, word) = self.indexed_local_word(base, words[0]);
-                result = Some(CallReference {
-                    storage: CallStorage::Local { base: storage.start, len: storage.len() },
-                    offset: Some(offset), word,
-                });
-            },
-            CallReferenceNeed::IndexedElement=>{let Place::Indexed{offset,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let(binding,index)=element.unwrap();result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::Data{binding,index}),offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
-            CallReferenceNeed::IndexedApplication=>{let Place::Indexed{base,offset,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let Place::ApplicationElement{handle,identity,index,stride,..}=&**base else{unsafe{std::hint::unreachable_unchecked()}};let components=place.ty().components.iter().zip(words).map(|(&(scalar,_),&word)|(scalar,word));let(address,index,stride)=self.application_memory(*handle,*identity,*index,*stride,expose_writes,Some(*offset),components,span)?;result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address,index,stride:ElementStride::Constant(u64::from(stride))}),offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
-            CallReferenceNeed::IndexedView=>{let Place::Indexed{base,offset,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let Place::ViewElement{address,index,stride,..}=&**base else{unsafe{std::hint::unreachable_unchecked()}};result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address:*address,index:*index,stride:*stride}),offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
-            CallReferenceNeed::BadStorage=>return self.fail(span,"B264","外部引用需要 CPU 普通值的实际存储"),
-            CallReferenceNeed::DataAccess=>self.data_access(place,access,None),
-            CallReferenceNeed::Complete=>return Ok(result.take().unwrap()),
-        }}
+                CallReference { storage: CallStorage::Local { base: storage.start, len: storage.len() }, offset: Some(offset), word }
+            }
+        };
+        self.data_access(place, access, None);
+        Ok(result)
     }
     pub(super) async fn external_reference(
         &mut self,
@@ -124,74 +167,322 @@ impl Builder<'_> {
     #[inline(never)]
     async fn c_call(&mut self, target: CallTarget, parameters: &[CallParameter], args: Vec<Argument>, result: Option<Ty>,
         never: bool, definition: Option<outputs::Contract<'_>>, span: Span, generated_origin: Option<Arc<GeneratedOrigin>>) -> Result<Option<Value>> {
-        fn kind(argument:&Argument)->CArgumentKind {match argument {Argument::Scoped{..}=>CArgumentKind::Scoped,Argument::Value(_)=>CArgumentKind::Value,Argument::Reference(_)=>CArgumentKind::Reference,Argument::Atomic(_)=>CArgumentKind::Atomic,_=>CArgumentKind::Other}}
-        let mut cursor=CCallCursor {index:0,phase:0};
-        let mut facts=CCallFacts {cpu:u32::from(self.program.target==Target::Cpu),never:u32::from(never),contract:u32::from(definition.is_some()),capture_names:0,reference:0,access:Access::Value,kind:CArgumentKind::Other,captured:0,declared:0};
-        let count=parameters.len().min(args.len()) as u64;let mut source=args.into_iter();
-        let mut arguments=Vec::new();let mut written=Vec::new();let mut held=Vec::new();let mut output_inputs=BTreeMap::new();
-        let mut memory=Vec::new();let mut capture_names=BTreeSet::new();let mut argument=None;let mut captured=None;
-        let mut place=None;let mut address=None;let mut values=Vec::new();let mut memory_use=None;
-        let mut target=Some(target);let mut generated_origin=generated_origin;
-        loop {let index=cursor.index as usize;let step=unsafe{c_call_step(cursor,facts,count,0,0)};cursor=step.cursor;match step.need {
-            CCallNeed::BadTarget=>return self.fail(span,"B265","C ABI调用只能在CPU位置执行"),
-            CCallNeed::Inputs=>{let(opaque,names)=definition.map_or_else(||(Some(Access::InOut),BTreeSet::new()),|contract|contract.c_call_inputs(!never));capture_names=names;facts.capture_names=u32::from(!capture_names.is_empty());memory.push((view::Borrow::source(view::Source::External),opaque));},
-            CCallNeed::Inspect=>{argument=source.next();facts.kind=kind(argument.as_ref().unwrap());facts.reference=u32::from(matches!(parameters[index].kind,CallParameterKind::Reference{..}));facts.access=match &parameters[index].kind{CallParameterKind::Value(_)=>Access::Value,CallParameterKind::Reference{access,..}=>*access};facts.captured=0;captured=None;},
-            CCallNeed::Scoped=>{let Argument::Scoped{value,owner}=argument.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};held.push(owner);argument=Some(Argument::resource(value));facts.kind=kind(argument.as_ref().unwrap());},
-            CCallNeed::Materialize=>{let Argument::Value(value)=argument.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};argument=Some(Argument::Reference(self.materialize_array(value,None)));facts.kind=CArgumentKind::Reference;},
-            CCallNeed::Value=>{let(CallParameterKind::Value(ty),Argument::Value(value))=(&parameters[index].kind,argument.as_ref().unwrap())else{unsafe{std::hint::unreachable_unchecked()}};self.require_same(ty,&value.ty,span)?;memory[0].0.union(&self.address_contents(&value.ty,&value.proof));},
-            CCallNeed::CaptureName=>{let name=definition.unwrap().parameter_name(index);facts.captured=u32::from(capture_names.contains(&name));captured=Some(name);},
-            CCallNeed::CapturedValue|CCallNeed::PlainValue=>{let Argument::Value(value)=argument.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};let registers=if matches!(step.need,CCallNeed::CapturedValue){let registers=value.regs.clone();output_inputs.insert(captured.take().unwrap(),value);registers}else{value.regs};let CallParameterKind::Value(ty)=&parameters[index].kind else{unsafe{std::hint::unreachable_unchecked()}};arguments.push(CallArgument::Value{#[cfg(feature="compiler")]origin:None,dataset_borrow:None,ty:ty.clone(),values:registers});},
-            CCallNeed::Reference => {
-                let CallParameterKind::Reference { ty, .. } = &parameters[index].kind else {
-                    unreachable!()
-                };
-                let borrowed = match argument.take().unwrap() {
-                    Argument::Reference(owner) => {
-                        if step.reading != 0 {
-                            memory[0].0.union(&self.address_contents(ty, &owner.proof));
+        let input = CCallInput {
+            count: parameters.len().min(args.len()) as u64,
+            cpu: u32::from(self.program.target == Target::Cpu),
+            never_returns: u32::from(never),
+            contract: u32::from(definition.is_some()),
+        };
+        let mut call = CInvocation {
+            builder: self, parameters, definition, span, never, source: args.into_iter(),
+            result, target: Some(target), generated_origin,
+            argument: None, reference: None, arguments: Vec::new(),
+            written: VecDeque::new(), held: VecDeque::new(), capture_names: BTreeSet::new(),
+            output_inputs: BTreeMap::new(), memory: Vec::new(), memory_use: None,
+            values: Vec::new(), returned: None, output: None, guards: Vec::new(), error: None,
+        };
+        let mut cursor = CCallCursor { next: 0, written: 0, held: 0, phase: 0, access: Access::Value };
+        let mut declared = 0;
+        loop {
+            let request = unsafe {
+                invoke_c_call(&mut cursor, input, declared, ptr::from_mut(&mut call).cast(), CInvocation::HOST)
+            };
+            let world = call.builder.world;
+            match request.need {
+                CCallNeed::BadTarget => return call.builder.fail(span, "B265", "C ABI调用只能在CPU位置执行"),
+                CCallNeed::Invalid => return call.builder.fail(span, "B263", "C ABI实参只接收普通值及实际位置"),
+                CCallNeed::Failed => return Err(call.error.take().unwrap()),
+                CCallNeed::Reference => {
+                    let CallParameterKind::Reference { ty, .. } = &call.parameters[request.index as usize].kind else {
+                        unsafe { std::hint::unreachable_unchecked() }
+                    };
+                    let place = match call.argument.take().unwrap() {
+                        Argument::Reference(owner) => {
+                            if request.reading != 0 {
+                                call.memory[0].0.union(&call.builder.address_contents(ty, &owner.proof));
+                            }
+                            owner.place
                         }
-                        owner.place
-                    }
-                    Argument::Atomic(place) => place,
-                    _ => unreachable!(),
-                };
-                self.require_same(ty, borrowed.ty(), span)?;
-                let borrow = if facts.access == Access::Atomic {
-                    unsafe { self.world.call(self.atomic_position_borrows(&borrowed, span)).await }?
-                } else {
-                    let origin = unsafe { self.world.call(self.position_origin(&borrowed, span)).await }?;
-                    view::Borrow::source(view::Source::Position(Arc::new(origin)))
-                };
-                memory.push((borrow, Some(facts.access)));
-                place = Some(borrowed);
-            },
-            CCallNeed::Address=>address=Some(unsafe{self.world.call(self.external_reference(place.as_ref().unwrap(),facts.access,facts.access.writes(),span)).await}?),
-            CCallNeed::WrittenReference|CCallNeed::PlainReference=>{let CallParameterKind::Reference{ty,access}=&parameters[index].kind else{unsafe{std::hint::unreachable_unchecked()}};if matches!(step.need,CCallNeed::WrittenReference){written.push((index,place.take().unwrap()));}else{place=None;}arguments.push(CallArgument::Reference{#[cfg(feature="compiler")]origin:None,ty:ty.clone(),access:*access,address:address.take().unwrap()});},
-            CCallNeed::Invalid=>return self.fail(span,"B263","C ABI实参只接收普通值及实际位置"),
-            CCallNeed::Prove=>unsafe{self.world.call(contracts::prove_c_inputs(self,definition.unwrap(),&output_inputs,span)).await}?,
-            CCallNeed::Registers=>values=result.iter().flat_map(|ty|ty.components.iter().map(|(scalar,_)|*scalar)).map(|scalar|self.reg(scalar)).collect(),
-            CCallNeed::Memory=>memory_use=Some(unsafe{self.world.call(self.call_address_memory(std::mem::take(&mut memory),span)).await}?),
-            CCallNeed::Emit=>{let kind=InstKind::Call(Call{failure:None,error:None,target:target.take().unwrap(),arguments:std::mem::take(&mut arguments),memory:Vec::new(),memory_use:memory_use.take(),result:result.clone(),values:values.clone()});let first=self.code.len();if let Some(origin)=generated_origin.take(){self.code.push(Inst::generated(kind,origin));}else{self.emit(kind);}if let Some(declaration)=definition.and_then(outputs::Contract::declaration_origin){let declaration=Arc::new(declaration);for instruction in &mut self.code[first..]{instruction.reference_declaration(declaration.clone());}}},
-            CCallNeed::Stop=>{self.flow=Flow::STOP;return Ok(None);},
-            CCallNeed::Returned=>break,
-            _=>unsafe{std::hint::unreachable_unchecked()},
-        }}
-        let returned=result.map(|ty|Value{proof:bounds::Proof::default().with_external_borrows(&ty),ty,regs:values,literal:false,uniform:false,constant:None});
-        let written_count=written.len() as u64;let held_count=held.len() as u64;let mut written=written.into_iter();let mut held=held.into_iter();
-        let mut output=None;let mut guards=Vec::new();
-        loop {let step=unsafe{c_call_step(cursor,facts,count,written_count,held_count)};cursor=step.cursor;match step.need {
-            CCallNeed::WrittenInspect=>output=written.next(),
-            CCallNeed::Guards=>{let(index,place)=output.as_ref().unwrap();let d=definition.unwrap();guards=unsafe{self.world.call(outputs::guards(self,d,*index,place.ty(),&output_inputs,returned.as_ref())).await}?;facts.declared=u32::from(outputs::declared(d,*index));},
-            CCallNeed::Forget=>self.forget_output_initialization(&output.as_ref().unwrap().1,span)?,
-            CCallNeed::AllGuards=>guards=vec![owned_presence::Presence::All;output.as_ref().unwrap().1.ty().components.len()],
-            CCallNeed::Assign=>{let place=&output.as_ref().unwrap().1;unsafe{self.world.call(self.assign_owned_proof(place,bounds::Proof::default().with_external_borrows(place.ty()),false)).await}?;},
-            CCallNeed::Initialize=>{let(_,place)=output.take().unwrap();self.initialize_output(&place,&guards);},
-            CCallNeed::Finish=>{let name=held.next().unwrap();unsafe{self.world.call(self.finish_scoped_argument(&name,span)).await}?;},
-            CCallNeed::Complete=>return Ok(returned),
-            _=>unsafe{std::hint::unreachable_unchecked()},
-        }}
+                        Argument::Atomic(place) => place,
+                        _ => unsafe { std::hint::unreachable_unchecked() },
+                    };
+                    call.builder.require_same(ty, place.ty(), span)?;
+                    let access = request.access;
+                    let borrow = if access == Access::Atomic {
+                        unsafe { world.call(call.builder.atomic_position_borrows(&place, span)).await }?
+                    } else {
+                        let origin = unsafe { world.call(call.builder.position_origin(&place, span)).await }?;
+                        view::Borrow::source(view::Source::Position(Arc::new(origin)))
+                    };
+                    call.memory.push((borrow, Some(access)));
+                    let address = unsafe {
+                        world.call(call.builder.external_reference(&place, access, access.writes(), span)).await
+                    }?;
+                    call.reference = Some((place, address));
+                }
+                CCallNeed::Prove => unsafe {
+                    world.call(contracts::prove_c_inputs(call.builder, call.definition.unwrap(), &call.output_inputs, span)).await
+                }?,
+                CCallNeed::Memory => {
+                    let memory = std::mem::take(&mut call.memory);
+                    call.memory_use = Some(unsafe { world.call(call.builder.call_address_memory(memory, span)).await }?);
+                }
+                CCallNeed::Guards => {
+                    let (index, place) = call.output.as_ref().unwrap();
+                    let definition = call.definition.unwrap();
+                    call.guards = unsafe {
+                        world.call(outputs::guards(call.builder, definition, *index, place.ty(), &call.output_inputs, call.returned.as_ref())).await
+                    }?;
+                    declared = u32::from(outputs::declared(definition, *index));
+                }
+                CCallNeed::Assign => {
+                    let place = &call.output.as_ref().unwrap().1;
+                    let proof = bounds::Proof::default().with_external_borrows(place.ty());
+                    unsafe { world.call(call.builder.assign_owned_proof(place, proof, false)).await }?;
+                }
+                CCallNeed::Finish => {
+                    let name = call.held.pop_front().unwrap();
+                    unsafe { world.call(call.builder.finish_scoped_argument(&name, span)).await }?;
+                }
+                CCallNeed::Stop => { call.builder.flow = Flow::STOP; return Ok(None); }
+                CCallNeed::Complete => return Ok(call.returned),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum CArgumentKind { Other, Value, Reference, Scoped, Atomic }
+impl CArgumentKind {
+    fn of(argument: &Argument) -> Self {
+        match argument {
+            Argument::Value(_) => Self::Value,
+            Argument::Reference(_) => Self::Reference,
+            Argument::Scoped { .. } => Self::Scoped,
+            Argument::Atomic(_) => Self::Atomic,
+            _ => Self::Other,
+        }
+    }
+}
+#[repr(C)]
+struct CCallParameter { kind: CArgumentKind, access: Access, reference: u32 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CCallInput { count: u64, cpu: u32, never_returns: u32, contract: u32 }
+#[repr(C)]
+struct CCallCounts { written: u64, held: u64 }
+#[repr(C)]
+struct CCallCursor { next: u64, written: u64, held: u64, phase: u32, access: Access }
+
+#[repr(u32)]
+enum CCallNeed { BadTarget, Invalid, Failed, Reference, Prove, Memory, Guards, Assign, Finish, Stop, Complete }
+#[repr(C)]
+struct CCallRequest { need: CCallNeed, index: u64, access: Access, reading: u32 }
+#[repr(C)]
+struct CCallHost {
+    begin: unsafe extern "C" fn(*mut c_void),
+    inspect: unsafe extern "C" fn(*mut c_void, u64) -> CCallParameter,
+    hold: unsafe extern "C" fn(*mut c_void) -> CArgumentKind,
+    materialize: unsafe extern "C" fn(*mut c_void),
+    append_value: unsafe extern "C" fn(*mut c_void, u64) -> u32,
+    append_reference: unsafe extern "C" fn(*mut c_void, u64, u32),
+    registers: unsafe extern "C" fn(*mut c_void),
+    emit: unsafe extern "C" fn(*mut c_void),
+    returned: unsafe extern "C" fn(*mut c_void) -> CCallCounts,
+    take_output: unsafe extern "C" fn(*mut c_void),
+    all_guards: unsafe extern "C" fn(*mut c_void),
+    forget: unsafe extern "C" fn(*mut c_void) -> u32,
+    initialize: unsafe extern "C" fn(*mut c_void),
+}
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_arguments::invoke_c_call"]
+    fn invoke_c_call(cursor: &mut CCallCursor, input: CCallInput, declared: u32, context: *mut c_void, host: CCallHost) -> CCallRequest;
+}
+
+struct CInvocation<'builder, 'world, 'call> {
+    builder: &'builder mut Builder<'world>,
+    parameters: &'call [CallParameter],
+    definition: Option<outputs::Contract<'call>>,
+    span: Span,
+    never: bool,
+    source: std::vec::IntoIter<Argument>,
+    result: Option<Ty>,
+    target: Option<CallTarget>,
+    generated_origin: Option<Arc<GeneratedOrigin>>,
+    argument: Option<Argument>,
+    reference: Option<(Place, CallReference)>,
+    arguments: Vec<CallArgument>,
+    written: VecDeque<(usize, Place)>,
+    held: VecDeque<String>,
+    capture_names: BTreeSet<String>,
+    output_inputs: BTreeMap<String, Value>,
+    memory: Vec<(view::Borrow, Option<Access>)>,
+    memory_use: Option<usize>,
+    values: Vec<Reg>,
+    returned: Option<Value>,
+    output: Option<(usize, Place)>,
+    guards: Vec<owned_presence::Presence>,
+    error: Option<Diagnostic>,
+}
+
+impl CInvocation<'_, '_, '_> {
+    const HOST: CCallHost = CCallHost {
+        begin: Self::begin, inspect: Self::inspect, hold: Self::hold, materialize: Self::materialize,
+        append_value: Self::append_value, append_reference: Self::append_reference,
+        registers: Self::registers, emit: Self::emit, returned: Self::returned, take_output: Self::take_output,
+        all_guards: Self::all_guards, forget: Self::forget, initialize: Self::initialize,
+    };
+
+    unsafe fn state<'a>(context: *mut c_void) -> &'a mut Self { unsafe { &mut *context.cast::<Self>() } }
+
+    unsafe extern "C" fn begin(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        let (opaque, names) = call.definition.map_or_else(
+            || (Some(Access::InOut), BTreeSet::new()), |contract| contract.c_call_inputs(!call.never),
+        );
+        call.capture_names = names;
+        call.memory.push((view::Borrow::source(view::Source::External), opaque));
     }
 
+    unsafe extern "C" fn inspect(context: *mut c_void, index: u64) -> CCallParameter {
+        let call = unsafe { Self::state(context) };
+        let argument = call.source.next().unwrap();
+        let kind = CArgumentKind::of(&argument);
+        call.argument = Some(argument);
+        let (access, reference) = match call.parameters[index as usize].kind {
+            CallParameterKind::Value(_) => (Access::Value, 0),
+            CallParameterKind::Reference { access, .. } => (access, 1),
+        };
+        CCallParameter { kind, access, reference }
+    }
+
+    unsafe extern "C" fn hold(context: *mut c_void) -> CArgumentKind {
+        let call = unsafe { Self::state(context) };
+        let Argument::Scoped { value, owner } = call.argument.take().unwrap() else {
+            unsafe { std::hint::unreachable_unchecked() }
+        };
+        call.held.push_back(owner);
+        let argument = Argument::resource(value);
+        let kind = CArgumentKind::of(&argument);
+        call.argument = Some(argument);
+        kind
+    }
+
+    unsafe extern "C" fn materialize(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        let Argument::Value(value) = call.argument.take().unwrap() else { unsafe { std::hint::unreachable_unchecked() } };
+        call.argument = Some(Argument::Reference(call.builder.materialize_array(value, None)));
+    }
+
+    unsafe extern "C" fn append_value(context: *mut c_void, index: u64) -> u32 {
+        let call = unsafe { Self::state(context) };
+        let index = index as usize;
+        let (CallParameterKind::Value(ty), Argument::Value(value)) =
+            (&call.parameters[index].kind, call.argument.take().unwrap())
+        else { unsafe { std::hint::unreachable_unchecked() } };
+        if let Err(error) = call.builder.require_same(ty, &value.ty, call.span) {
+            call.error = Some(error);
+            return 0;
+        }
+        call.memory[0].0.union(&call.builder.address_contents(&value.ty, &value.proof));
+        let name = (!call.capture_names.is_empty()).then(|| call.definition.unwrap().parameter_name(index))
+            .filter(|name| call.capture_names.contains(name));
+        let values = if let Some(name) = name {
+            let registers = value.regs.clone();
+            call.output_inputs.insert(name, value);
+            registers
+        } else {
+            value.regs
+        };
+        call.arguments.push(CallArgument::Value {
+            #[cfg(feature = "compiler")]
+            origin: None,
+            dataset_borrow: None,
+            ty: ty.clone(),
+            values,
+        });
+        1
+    }
+
+    unsafe extern "C" fn append_reference(context: *mut c_void, index: u64, retained: u32) {
+        let call = unsafe { Self::state(context) };
+        let index = index as usize;
+        let CallParameterKind::Reference { ty, access } = &call.parameters[index].kind else {
+            unsafe { std::hint::unreachable_unchecked() }
+        };
+        let (place, address) = call.reference.take().unwrap();
+        if retained != 0 { call.written.push_back((index, place)); }
+        call.arguments.push(CallArgument::Reference {
+            #[cfg(feature = "compiler")]
+            origin: None,
+            ty: ty.clone(),
+            access: *access,
+            address,
+        });
+    }
+
+    unsafe extern "C" fn registers(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        call.values = call.result.iter().flat_map(|ty| ty.components.iter().map(|(scalar, _)| *scalar))
+            .map(|scalar| call.builder.reg(scalar)).collect();
+    }
+
+    unsafe extern "C" fn emit(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        let kind = InstKind::Call(Call {
+            failure: None, error: None, target: call.target.take().unwrap(),
+            arguments: std::mem::take(&mut call.arguments), memory: Vec::new(), memory_use: call.memory_use.take(),
+            result: call.result.clone(), values: call.values.clone(),
+        });
+        let first = call.builder.code.len();
+        if let Some(origin) = call.generated_origin.take() {
+            call.builder.code.push(Inst::generated(kind, origin));
+        } else {
+            call.builder.emit(kind);
+        }
+        if let Some(declaration) = call.definition.and_then(outputs::Contract::declaration_origin) {
+            let declaration = Arc::new(declaration);
+            for instruction in &mut call.builder.code[first..] {
+                instruction.reference_declaration(declaration.clone());
+            }
+        }
+    }
+
+    unsafe extern "C" fn returned(context: *mut c_void) -> CCallCounts {
+        let call = unsafe { Self::state(context) };
+        call.returned = call.result.take().map(|ty| Value {
+            proof: bounds::Proof::default().with_external_borrows(&ty),
+            ty, regs: std::mem::take(&mut call.values), literal: false, uniform: false, constant: None,
+        });
+        CCallCounts { written: call.written.len() as u64, held: call.held.len() as u64 }
+    }
+
+    unsafe extern "C" fn take_output(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        call.output = call.written.pop_front();
+    }
+
+    unsafe extern "C" fn all_guards(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        let ty = call.output.as_ref().unwrap().1.ty();
+        call.guards = vec![owned_presence::Presence::All; ty.components.len()];
+    }
+
+    unsafe extern "C" fn forget(context: *mut c_void) -> u32 {
+        let call = unsafe { Self::state(context) };
+        let place = &call.output.as_ref().unwrap().1;
+        match call.builder.forget_output_initialization(place, call.span) {
+            Ok(()) => 1,
+            Err(error) => { call.error = Some(error); 0 }
+        }
+    }
+
+    unsafe extern "C" fn initialize(context: *mut c_void) {
+        let call = unsafe { Self::state(context) };
+        let (_, place) = call.output.take().unwrap();
+        call.builder.initialize_output(&place, &call.guards);
+    }
 }
 
 // Read the real Place mapping. Only its owning consumers collect these words.
@@ -242,50 +533,67 @@ pub(super) fn reference_words(place: &Place, locals: &BTreeMap<usize, Ty>) -> Op
 }
 impl Builder<'_> {
     pub(super) async fn native_references(
-        &mut self,
-        place: &Place,
-        access: Access,
-        expose_writes: bool,
-        span: Span,
-        c_abi: bool,
+        &mut self, place: &Place, access: Access, expose_writes: bool, span: Span, c_abi: bool,
     ) -> Result<Vec<(Ty, CallReference)>> {
-        let ty=place.ty();let mut cursor=CCallCursor{index:0,phase:0};
-        let mut facts=NativeReferenceFacts{c_abi:u32::from(c_abi),access,expose_writes:u32::from(expose_writes),form:0,components:0,present:0};
-        let mut result=Vec::new();
-        let base=loop{let index=cursor.index as usize;let step=unsafe{native_reference_step(cursor,facts,ty.components.len() as u64)};cursor=step.cursor;let expose=step.expose_writes!=0;match step.need{
-            NativeReferenceNeed::CAbi=>return Ok(vec![(ty.clone(),unsafe{self.world.call(self.external_reference(place,access,expose,span)).await}?)]),
-            NativeReferenceNeed::Layout=>facts.form=function_inputs::reference_layout(ty,false).form as u32,
-            NativeReferenceNeed::Empty=>return Ok(Vec::new()),
-            NativeReferenceNeed::Whole=>return Ok(vec![(ty.clone(),self.call_reference(place,access,expose,span)?)]),
-            NativeReferenceNeed::Components=>facts.components=u32::from(matches!(place,Place::Reference{address:ReferenceAddress::Components(_),..})),
-            NativeReferenceNeed::Part=>{let ty=Ty::scalar(ty.components[index].0);let part=place.clone().project(ty.clone(),&[index]);result.push((ty,self.call_reference(&part,access,expose,span)?));},
-            NativeReferenceNeed::Words=>facts.present=u32::from(reference_word_source(place,&self.locals).is_some()),
-            NativeReferenceNeed::Invalid=>return self.fail(span,"B264","原生借用需要CPU普通值的实际位置"),
-            NativeReferenceNeed::Base=>break self.call_reference(place,access,expose,span)?,
-            NativeReferenceNeed::Complete=>return Ok(result),
-            NativeReferenceNeed::Word=>unsafe{std::hint::unreachable_unchecked()},
-        }};
-        let mut words=reference_word_source(place,&self.locals).unwrap().iter();let count=ty.components.len().min(words.len()) as u64;
-        loop{let index=cursor.index as usize;let step=unsafe{native_reference_step(cursor,facts,count)};cursor=step.cursor;match step.need{
-            NativeReferenceNeed::Word=>{let mut address=base.clone();address.word=words.next().unwrap();result.push((Ty::scalar(ty.components[index].0),address));},
-            NativeReferenceNeed::Complete=>return Ok(result),
-            _=>unsafe{std::hint::unreachable_unchecked()},
-        }}
-    }
-    pub(super) async fn reference_is_contiguous(&self, place: &Place, span: Span) -> Result<bool> {
-        fn physical<I:Iterator<Item=ReferenceOffset>>(first:u32,alignment:u32,count:usize,mut offsets:I)->bool{
-            unsafe extern "C" fn next<I:Iterator<Item=ReferenceOffset>>(context:*mut std::ffi::c_void)->ReferenceOffset{unsafe{&mut*context.cast::<I>()}.next().unwrap()}
-            unsafe{physical_contiguous(first,alignment,count as u64,(&mut offsets as *mut I).cast(),next::<I>)!=0}
+        let ty = place.ty();
+        let expose = expose_writes && access.writes();
+        if c_abi {
+            let address = unsafe { self.world.call(self.external_reference(place, access, expose, span)).await }?;
+            return Ok(vec![(ty.clone(), address)]);
         }
-        let ty=place.ty();let symbolic=u32::from(matches!(place,Place::Reference{address:ReferenceAddress::Components(_),scope:Some(_),..}));
-        let mut cursor=ReadInputCursor{phase:0};let mut present=0;let mut source=None;
-        loop{let step=unsafe{contiguous_step(cursor,symbolic,ty.components.len() as u64,present)};cursor=step.cursor;match step.need{
-            ContiguousNeed::True=>return Ok(true),
-            ContiguousNeed::Assumed=>{let Place::Reference{scope:Some(scope),words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};return unsafe{self.world.call(contracts::contiguous_assumed(self,*scope,words,ty,span)).await};},
-            ContiguousNeed::Words=>{source=reference_word_source(place,&self.locals);present=u32::from(source.is_some());},
-            ContiguousNeed::Invalid=>return self.fail(span,"B264","C ABI借用需要CPU普通值的实际位置"),
-            ContiguousNeed::Physical=>{let mut words=source.take().unwrap().iter();let first=words.next().unwrap();let count=(words.len()+1).min(ty.components.len());let offsets=std::iter::once(first).chain(words).zip(&ty.components).map(|(word,(_,offset))|ReferenceOffset{word,offset:*offset});return Ok(physical(first,ty.align,count,offsets));},
-        }}
+        let layout = function_inputs::reference_layout(ty, false).form as u32;
+        let components = matches!(place, Place::Reference { address: ReferenceAddress::Components(_), .. });
+        match unsafe { plan_native_reference(layout, u32::from(components)) } {
+            NativeReferenceForm::Empty => Ok(Vec::new()),
+            NativeReferenceForm::Whole => Ok(vec![(ty.clone(), self.call_reference(place, access, expose, span)?)]),
+            NativeReferenceForm::Parts => ty.components.iter().enumerate().map(|(index, &(scalar, _))| {
+                let ty = Ty::scalar(scalar);
+                let part = place.clone().project(ty.clone(), &[index]);
+                Ok((ty, self.call_reference(&part, access, expose, span)?))
+            }).collect(),
+            NativeReferenceForm::Words => {
+                if reference_word_source(place, &self.locals).is_none() {
+                    return self.fail(span, "B264", "原生借用需要CPU普通值的实际位置");
+                }
+                let base = self.call_reference(place, access, expose, span)?;
+                let words = reference_word_source(place, &self.locals).unwrap().iter();
+                Ok(ty.components.iter().zip(words).map(|(&(scalar, _), word)| {
+                    let mut address = base.clone();
+                    address.word = word;
+                    (Ty::scalar(scalar), address)
+                }).collect())
+            }
+        }
+    }
+
+    pub(super) async fn reference_is_contiguous(&self, place: &Place, span: Span) -> Result<bool> {
+        unsafe extern "C" fn next<I: Iterator<Item = ReferenceOffset>>(context: *mut c_void) -> ReferenceOffset {
+            unsafe { &mut *context.cast::<I>() }.next().unwrap()
+        }
+        let ty = place.ty();
+        let symbolic = matches!(place, Place::Reference { address: ReferenceAddress::Components(_), scope: Some(_), .. });
+        match unsafe { plan_contiguous(u32::from(symbolic), ty.components.len() as u64) } {
+            ContiguousForm::True => Ok(true),
+            ContiguousForm::Assumed => {
+                let Place::Reference { scope: Some(scope), words, .. } = place
+                    else { unsafe { std::hint::unreachable_unchecked() } };
+                unsafe { self.world.call(contracts::contiguous_assumed(self, *scope, words, ty, span)).await }
+            }
+            ContiguousForm::Physical => {
+                let Some(source) = reference_word_source(place, &self.locals) else {
+                    return self.fail(span, "B264", "C ABI借用需要CPU普通值的实际位置");
+                };
+                let mut words = source.iter();
+                let first = words.next().unwrap();
+                let count = (words.len() + 1).min(ty.components.len());
+                let mut offsets = std::iter::once(first).chain(words).zip(&ty.components)
+                    .map(|(word, (_, offset))| ReferenceOffset { word, offset: *offset });
+                fn check<I: Iterator<Item = ReferenceOffset>>(first: u32, alignment: u32, count: usize, offsets: &mut I) -> bool {
+                    unsafe { physical_contiguous(first, alignment, count as u64, ptr::from_mut(offsets).cast(), next::<I>) != 0 }
+                }
+                Ok(check(first, ty.align, count, &mut offsets))
+            }
+        }
     }
 }
 
@@ -298,29 +606,47 @@ unsafe extern "C" {
  #[link_name="bootstrap.call_arguments::read_input_step"]fn read_input_step(cursor:ReadInputCursor,facts:ReadInputFacts)->ReadInputStep;
 }
 
-#[repr(u32)]#[derive(Clone,Copy)]enum ReferenceKind {Other,Reference,Local,Element,Application,View,Indexed}
-#[repr(C)]#[derive(Clone,Copy)]struct CallReferenceFacts {atomic:u32,access:Access,kind:ReferenceKind,base:ReferenceKind,cross:u32}
-#[repr(u32)]enum CallReferenceNeed {Kind,BadAtomic,Base,ElementFacts,Read,Write,Cross,Reference,Local,Element,Application,View,IndexedReference,IndexedLocal,IndexedElement,IndexedApplication,IndexedView,BadStorage,DataAccess,Complete}
-#[repr(C)]struct CallReferenceStep {cursor:ReadInputCursor,need:CallReferenceNeed}
-unsafe extern "C" {#[link_name="bootstrap.call_arguments::call_reference_step"]fn call_reference_step(cursor:ReadInputCursor,facts:CallReferenceFacts)->CallReferenceStep;}
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum ReferenceKind { Other, Reference, Local, Element, Application, View, Indexed }
+impl ReferenceKind {
+    fn of(place: &Place) -> Self {
+        match place {
+            Place::Reference { .. } => Self::Reference,
+            Place::Local(..) | Place::ReadOnlyLocal(..) => Self::Local,
+            Place::Element { .. } => Self::Element,
+            Place::ApplicationElement { .. } => Self::Application,
+            Place::ViewElement { .. } => Self::View,
+            Place::Indexed { .. } => Self::Indexed,
+            _ => Self::Other,
+        }
+    }
+}
 
-#[repr(C)]#[derive(Clone,Copy)]struct CCallCursor {index:u64,phase:u32}
-#[repr(u32)]#[derive(Clone,Copy)]enum CArgumentKind {Other,Value,Reference,Scoped,Atomic}
-#[repr(C)]#[derive(Clone,Copy)]struct CCallFacts {cpu:u32,never:u32,contract:u32,capture_names:u32,reference:u32,access:Access,kind:CArgumentKind,captured:u32,declared:u32}
-#[repr(u32)]enum CCallNeed {BadTarget,Inputs,Inspect,Scoped,Materialize,Value,CaptureName,CapturedValue,PlainValue,Reference,Address,WrittenReference,PlainReference,Invalid,Prove,Registers,Memory,Emit,Stop,Returned,WrittenInspect,Guards,Forget,AllGuards,Assign,Initialize,Finish,Complete}
-#[repr(C)]struct CCallStep {cursor:CCallCursor,need:CCallNeed,reading:u32}
-unsafe extern "C" {#[link_name="bootstrap.call_arguments::c_call_step"]fn c_call_step(cursor:CCallCursor,facts:CCallFacts,arguments:u64,written:u64,held:u64)->CCallStep;}
+#[repr(u32)]
+enum CallReferenceForm {
+    BadAtomic, BadStorage, Reference, Local, Element, Application, View,
+    IndexedReference, IndexedLocal, IndexedElement, IndexedApplication, IndexedView,
+}
+#[repr(C)]
+struct CallReferencePlan { form: CallReferenceForm, reading: u32, writing: u32 }
 
-#[repr(C)]#[derive(Clone,Copy)]struct NativeReferenceFacts{c_abi:u32,access:Access,expose_writes:u32,form:u32,components:u32,present:u32}
-#[repr(u32)]enum NativeReferenceNeed{CAbi,Layout,Empty,Whole,Components,Part,Words,Invalid,Base,Word,Complete}
-#[repr(C)]struct NativeReferenceStep{cursor:CCallCursor,need:NativeReferenceNeed,expose_writes:u32}
-#[repr(u32)]enum ContiguousNeed{Words,Assumed,True,Invalid,Physical}
-#[repr(C)]struct ContiguousStep{cursor:ReadInputCursor,need:ContiguousNeed}
-#[repr(C)]struct ReferenceOffset{word:u32,offset:u32}
-unsafe extern "C"{
- #[link_name="bootstrap.call_arguments::native_reference_step"]fn native_reference_step(cursor:CCallCursor,facts:NativeReferenceFacts,count:u64)->NativeReferenceStep;
- #[link_name="bootstrap.call_arguments::contiguous_step"]fn contiguous_step(cursor:ReadInputCursor,symbolic:u32,components:u64,present:u32)->ContiguousStep;
- #[link_name="bootstrap.call_arguments::physical_contiguous"]fn physical_contiguous(first:u32,alignment:u32,count:u64,context:*mut std::ffi::c_void,next:unsafe extern "C" fn(*mut std::ffi::c_void)->ReferenceOffset)->u32;
+#[repr(u32)]
+enum NativeReferenceForm { Empty, Whole, Parts, Words }
+#[repr(u32)]
+enum ContiguousForm { Physical, Assumed, True }
+#[repr(C)]
+struct ReferenceOffset { word: u32, offset: u32 }
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_arguments::plan_call_reference"]
+    fn plan_call_reference(kind: ReferenceKind, base: ReferenceKind, atomic: u32, access: Access) -> CallReferencePlan;
+    #[link_name = "bootstrap.call_arguments::plan_native_reference"]
+    fn plan_native_reference(layout: u32, components: u32) -> NativeReferenceForm;
+    #[link_name = "bootstrap.call_arguments::plan_contiguous"]
+    fn plan_contiguous(symbolic: u32, components: u64) -> ContiguousForm;
+    #[link_name = "bootstrap.call_arguments::physical_contiguous"]
+    fn physical_contiguous(first: u32, alignment: u32, count: u64, context: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void) -> ReferenceOffset) -> u32;
 }
 
 #[repr(C)]#[derive(Clone,Copy)]struct FunctionValueFacts{cpu:u32,present:u32,signature:u32,nonzero:u32,contracts:u32}
