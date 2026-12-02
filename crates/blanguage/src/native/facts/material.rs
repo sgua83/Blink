@@ -41,17 +41,31 @@ impl SavedSources {
         Ok(())
     }
 }
-/// Checks the actual saved fields against their original, already patched bytes.
+#[repr(C)]
+struct ReferenceSlice { data: *const u8, length: usize }
+
+#[repr(C)]
+struct NativeReference { target: usize, fields: ReferenceSlice }
+
+#[repr(u32)]
+#[allow(dead_code)]
+enum ReferenceStatus { Ready, Target, Field, Displacement }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.artifact_encoding::cpu_observation_reference"]
+    fn reference(code: ReferenceSlice, reference: NativeReference) -> ReferenceStatus;
+}
+
+/// Checks the saved fields against their original, already patched bytes.
 pub(crate) fn references(code: &[u8], references: &[TailReference]) -> Result<()> {
-    for reference in references {
-        if reference.target > code.len() { return Err("CPU tail reference target is outside its code image".into()); }
-        for &field in &reference.rel32_fields {
-            let value = code.get(field..).and_then(|bytes| bytes.get(..4))
-                .ok_or("CPU tail reference field is outside its code image")?;
-            let displacement = i32::from_le_bytes(value.try_into()?);
-            if field as i128 + 4 + i128::from(displacement) != reference.target as i128 {
-                return Err("CPU tail reference does not match its original rel32 field".into());
-            }
+    for tail in references {
+        let code = ReferenceSlice { data: code.as_ptr(), length: code.len() };
+        let fields = ReferenceSlice { data: tail.rel32_fields.as_ptr().cast(), length: tail.rel32_fields.len() };
+        match unsafe { reference(code, NativeReference { target: tail.target, fields }) } {
+            ReferenceStatus::Ready => {}
+            ReferenceStatus::Target => return Err("CPU tail reference target is outside its code image".into()),
+            ReferenceStatus::Field => return Err("CPU tail reference field is outside its code image".into()),
+            ReferenceStatus::Displacement => return Err("CPU tail reference does not match its original rel32 field".into()),
         }
     }
     Ok(())

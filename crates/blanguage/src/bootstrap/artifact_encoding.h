@@ -169,3 +169,48 @@ struct X64Report {
 extern "C" X64Report encode_x64_report(address path,u64 units,u64 ip,u64 offset,u64 start_ip,
     EncodedBytes input,address context,cfn<u32,address,EncodedBytes,u64,ArtifactSink> decode) on cpu
     requires nonzero(decode);
+
+enum ObservationStatus:u32 { Ready=0; Unrecognized=1; NoImages=2; CountMismatch=3; Failed=4; };
+enum ObservationWrite:u32 { End=0; Row=1; Failed=2; };
+struct ObservationCapture {
+    ArtifactSink sink;
+    cfn<ObservationWrite,address> next;
+    cfn<void,address,u64,address,u64> patch;
+};
+extern "C" ObservationStatus capture_cpu_observation(ObservationCapture writer) on cpu
+    requires nonzero(writer.sink.append) requires nonzero(writer.next) requires nonzero(writer.patch);
+
+struct ObservationCount { u64 count; u32 valid; };
+struct ObservationRestore {
+    address context;
+    cfn<ObservationCount,address,EncodedBytes> decode;
+    cfn<u32,address,u64> verify;
+    cfn<void,address,u64> apply;
+};
+extern "C" ObservationStatus restore_cpu_observation(EncodedBytes bytes,u64 images,ObservationRestore reader) on cpu
+    requires nonzero(reader.decode) requires nonzero(reader.verify) requires nonzero(reader.apply);
+
+enum ObservationTails:u32 { Ready=0; Function=1; Region=2; Coverage=3; };
+extern "C" ObservationTails cpu_observation_tails(u64 length,u64 function_end,EncodedBytes tails) on cpu;
+enum ObservationReference:u32 { Ready=0; Target=1; Field=2; Displacement=3; };
+extern "C" ObservationReference cpu_observation_reference(EncodedBytes code,NativeTailReference reference) on cpu;
+
+struct ObservationQuery {
+    EncodedBytes digest;
+    u64 programs;
+    u64 templates;
+    u64 start;
+    u64 end;
+    u32 execution_image;
+    u32 selected;
+};
+enum ObservationImageKind:u32 { Cpu=0; Gpu=1; Failed=2; };
+struct ObservationImage { EncodedBytes code; ObservationImageKind kind; };
+enum ObservationQueryStatus:u32 { Ready=0; Reversed=1; Failed=2; };
+struct ObservationOutput {
+    address context;
+    cfn<ObservationImage,address,u64,u32> image;
+    ArtifactSink sink;
+};
+extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,ObservationOutput output) on cpu
+    requires nonzero(output.image) requires nonzero(output.sink.append);

@@ -743,3 +743,141 @@ extern "C" X64Report encode_x64_report(address path,u64 units,u64 ip,u64 offset,
     }
     return X64Report(EncodedBytes(output.data,output.length),X64Encoding::Ready);
 }
+
+const u64 CPU_OBSERVATION_FORMAT = 0x0000000752434c42u64;
+
+extern "C" ObservationStatus capture_cpu_observation(ObservationCapture writer) on cpu
+    requires nonzero(writer.sink.append) requires nonzero(writer.next) requires nonzero(writer.patch) {
+    let header = array<u64,2>(CPU_OBSERVATION_FORMAT,0u64);
+    writer.sink.append(writer.sink.context,address_of(header[0]),16u64);
+    u64 count = 0u64;
+    ObservationWrite state = writer.next(writer.sink.context);
+    while (state == ObservationWrite::Row) {
+        count += 1u64;
+        state = writer.next(writer.sink.context);
+    }
+    if (state == ObservationWrite::Failed) { return ObservationStatus::Failed; }
+    if (count == 0u64) { return ObservationStatus::NoImages; }
+    writer.patch(writer.sink.context,8u64,address_of(count),8u64);
+    return ObservationStatus::Ready;
+}
+
+u64 observation_byte(address bytes,u64 index) on cpu {
+    return u64(unsafe_position<u8>(unsafe_address(address_bits(bytes)+index)));
+}
+
+extern "C" ObservationStatus restore_cpu_observation(EncodedBytes bytes,u64 images,ObservationRestore reader) on cpu
+    requires nonzero(reader.decode) requires nonzero(reader.verify) requires nonzero(reader.apply) {
+    if (bytes.length < 8u64) { return ObservationStatus::Unrecognized; }
+    u64 index = 0u64;
+    while (index < 8u64) {
+        let expected = (CPU_OBSERVATION_FORMAT >> (index * 8u64)) & 255u64;
+        if (observation_byte(bytes.data,index) != expected) { return ObservationStatus::Unrecognized; }
+        index += 1u64;
+    }
+    let payload = EncodedBytes(unsafe_address(address_bits(bytes.data)+8u64),bytes.length-8u64);
+    let loaded = reader.decode(reader.context,payload);
+    if (loaded.valid == 0) { return ObservationStatus::Failed; }
+    if (images == 0u64) { return ObservationStatus::NoImages; }
+    if (images != loaded.count) { return ObservationStatus::CountMismatch; }
+    index = 0u64;
+    while (index < images) {
+        if (reader.verify(reader.context,index) == 0) { return ObservationStatus::Failed; }
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < images) {
+        reader.apply(reader.context,index);
+        index += 1u64;
+    }
+    return ObservationStatus::Ready;
+}
+
+extern "C" ObservationTails cpu_observation_tails(u64 length,u64 function_end,EncodedBytes tails) on cpu {
+    if (function_end > length) { return ObservationTails::Function; }
+    u64 end = function_end;
+    u64 index = 0u64;
+    while (index < tails.length) {
+        let region = unsafe_position<NativeTailRegion>(unsafe_address(address_bits(tails.data)+index*size_of<NativeTailRegion>()));
+        if (region.end < end || region.end > length) { return ObservationTails::Region; }
+        end = region.end;
+        index += 1u64;
+    }
+    return end == length ? ObservationTails::Ready : ObservationTails::Coverage;
+}
+
+extern "C" ObservationReference cpu_observation_reference(EncodedBytes code,NativeTailReference reference) on cpu {
+    if (reference.target > code.length) { return ObservationReference::Target; }
+    u64 index = 0u64;
+    while (index < reference.fields.length) {
+        let field = unsafe_position<u64>(unsafe_address(address_bits(reference.fields.data)+index*8u64));
+        if (field > code.length || code.length-field < 4u64) { return ObservationReference::Field; }
+        let raw = observation_byte(code.data,field) | (observation_byte(code.data,field+1u64)<<8u64)
+            | (observation_byte(code.data,field+2u64)<<16u64) | (observation_byte(code.data,field+3u64)<<24u64);
+        let next = field+4u64;
+        let target = reference.target;
+        if (raw < 0x80000000u64) {
+            if (target < next || target-next != raw) { return ObservationReference::Displacement; }
+        } else {
+            if (target > next || next-target != 0x100000000u64-raw) { return ObservationReference::Displacement; }
+        }
+        index += 1u64;
+    }
+    return ObservationReference::Ready;
+}
+
+bool write_query_images(ObservationOutput output,u64 count,u32 conditional,bool selected) on cpu
+    requires nonzero(output.image) requires nonzero(output.sink.append) {
+    let sink = output.sink;
+    ascii(sink,"[");
+    u64 index = 0u64;
+    while (index < count) {
+        let image = output.image(output.context,index,conditional);
+        if (image.kind == ObservationImageKind::Failed) { return false; }
+        if (index != 0u64) { ascii(sink,","); }
+        ascii(sink,"{\"index\":");
+        decimal(sink,index);
+        if (image.kind == ObservationImageKind::Cpu) { ascii(sink,",\"target\":\"cpu\",\"code\":"); }
+        else { ascii(sink,",\"target\":\"gpu\",\"code\":"); }
+        if (selected && image.kind == ObservationImageKind::Gpu) { ascii(sink,"{\"status\":\"not_supported\"}"); }
+        else { sink.append(sink.context,image.code.data,image.code.length); }
+        ascii(sink,"}");
+        index += 1u64;
+    }
+    ascii(sink,"]");
+    return true;
+}
+
+extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,ObservationOutput output) on cpu
+    requires nonzero(output.image) requires nonzero(output.sink.append) {
+    if (input.selected != 0 && input.start > input.end) { return ObservationQueryStatus::Reversed; }
+    let sink = output.sink;
+    if (input.execution_image != 0) {
+        if (input.selected != 0) { ascii(sink,"{\"kind\":\"execution_image_source_ranges\""); }
+        else { ascii(sink,"{\"kind\":\"execution_image_code\""); }
+    } else {
+        if (input.selected != 0) { ascii(sink,"{\"kind\":\"build_source_ranges\""); }
+        else { ascii(sink,"{\"kind\":\"build_code\""); }
+    }
+    ascii(sink,",\"artifact_sha256\":\"");
+    sink.append(sink.context,input.digest.data,input.digest.length);
+    ascii(sink,"\"");
+    if (input.selected != 0) {
+        ascii(sink,",\"range_unit\":\"byte\",\"range_kind\":\"half_open\",\"start_byte\":");
+        decimal(sink,input.start);
+        ascii(sink,",\"end_byte\":");
+        decimal(sink,input.end);
+    }
+    if (input.execution_image != 0) {
+        ascii(sink,",\"images\":");
+    } else {
+        ascii(sink,",\"programs\":");
+    }
+    if (!write_query_images(output,input.programs,0,input.selected != 0)) { return ObservationQueryStatus::Failed; }
+    if (input.execution_image == 0) {
+        ascii(sink,",\"templates\":");
+        if (!write_query_images(output,input.templates,1,input.selected != 0)) { return ObservationQueryStatus::Failed; }
+    }
+    ascii(sink,"}");
+    return ObservationQueryStatus::Ready;
+}
