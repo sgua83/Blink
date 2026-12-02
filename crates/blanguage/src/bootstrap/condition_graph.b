@@ -2401,144 +2401,298 @@ extern "C" void arithmetic_index_domains(address context,u32 operation,Arithmeti
  }
 }
 
-void comparison_constraint_ends(address context,u32 strict,InternalScalar info,u64 left_min,u64 right_max,ComparisonConstraintHost host) on cpu
- requires nonzero(host.emit) requires nonzero(host.next) requires nonzero(host.domain) {
- host.emit(context,ComparisonConstraintOutput::Below,u64(strict));
- if(right_max>=u64(strict)){u64 upper=right_max-u64(strict);if(upper!=info.mask){host.emit(context,ComparisonConstraintOutput::Maximum,upper);}}
- if(info.kind!=1){host.emit(context,ComparisonConstraintOutput::Upper,u64(strict));}
- if(info.kind==0&&info.width==32){index_domains_below(context,strict,IndexBelowHost(host.next,host.domain));}
- u64 lower=left_min+u64(strict);
- if(lower>=left_min&&lower!=0u64&&lower<=info.mask){host.emit(context,ComparisonConstraintOutput::Minimum,lower);}
+void insert_comparison_fact(address facts,FactView value) on cpu {
+    address key=fact_tree_prepare_key(facts);
+    materialize_fact(value,key);
+    fact_tree_insert(facts,key);
 }
 
-extern "C" void comparison_constraint(address context,u32 strict,InternalScalar info,IndexBounds left,IndexBounds right,ComparisonConstraintHost host) on cpu
- requires nonzero(host.emit) requires nonzero(host.next) requires nonzero(host.domain) {
- comparison_constraint_ends(context,strict,info,left.lower,right.upper,host);
+void insert_comparison_domain(address facts,address id,address domain) on cpu {
+    insert_comparison_fact(facts,FactView(1,FactKind::Index,id,address(),domain,address(),0u64,0u64,0,0));
 }
 
-bool call_comparison_overlaps(CallComparisonRanges ranges,BitRange first_left,BitRange first_right,u64 mask) on cpu
- requires nonzero(ranges.get) {
- BitRange left=first_left;
- BitRange right=first_right;
- u64 left_at=0u64;
- u64 right_at=0u64;
- while(true){
-  u64 lower=max(left.lower,right.lower);
-  if(lower>mask){return false;}
-  if(lower<=min(left.upper,right.upper)){return true;}
-  if(left.upper<right.upper){
-   left_at+=1u64;
-   if(left_at==ranges.left_count){return false;}
-   left=ranges.get(ranges.left,left_at);
-  }else{
-   right_at+=1u64;
-   if(right_at==ranges.right_count){return false;}
-   right=ranges.get(ranges.right,right_at);
-  }
- }
+void comparison_domains(address facts,ComparisonSource target,address domains,bool common_only) on cpu {
+    if(domains==address()){return;}
+    FactCursor cursor=domain_tree_cursor(domains);
+    while(true){
+        address domain=domain_tree_next(domains,address_of(cursor),0);
+        if(domain==address()){return;}
+        if(!common_only||unsafe_position<DomainKind>(domain)==DomainKind::CommonRange){
+            insert_comparison_domain(facts,target.identity,domain);
+        }
+    }
 }
 
-u64 call_comparison_right_max(CallComparisonRanges ranges,BitRange first,u64 mask) on cpu
- requires nonzero(ranges.get) {
- u64 accepted=0u64;
- u64 end=ranges.right_count;
- u64 upper=first.upper;
- while(end-accepted>1u64){
-  u64 middle=accepted+(end-accepted)/2u64;
-  BitRange range=ranges.get(ranges.right,middle);
-  if(range.lower<=mask){
-   accepted=middle;
-   upper=range.upper;
-  }else{
-   end=middle;
-  }
- }
- return min(upper,mask);
+IndexFields comparison_domain_fields(address domain) on cpu {
+    DomainKind kind=unsafe_position<DomainKind>(domain);
+    IndexFields fields=IndexFields(1,0,domain,address(),address(),address(),0u64);
+    if(kind==DomainKind::Data){fields.kind=1;}
+    else if(kind==DomainKind::Tile){fields.kind=2;}
+    else if(kind==DomainKind::View){fields.kind=3;}
+    else if(kind==DomainKind::ApplicationData){fields.kind=4;}
+    else if(kind==DomainKind::DataLength){fields.kind=5;}
+    else if(kind==DomainKind::TileLength){fields.kind=6;}
+    else if(kind==DomainKind::ViewLength){fields.kind=7;}
+    else if(kind==DomainKind::ApplicationLength){fields.kind=8;}
+    else if(kind==DomainKind::Upper){fields.kind=9;fields.distance=u64(unsafe_position<u32>(stack_slot(domain,5u64,8u64)));}
+    else if(kind==DomainKind::Room){fields.kind=10;}
+    else if(kind==DomainKind::Shifted){fields.kind=11;fields.distance=u64(unsafe_position<u32>(stack_slot(domain,9u64,8u64)));}
+    return fields;
 }
 
-extern "C" bool comparison_call_below(address context,u32 strict,u32 same,InternalScalar info,
- CallComparisonRanges ranges,ComparisonConstraintHost host) on cpu
- requires nonzero(ranges.get) requires nonzero(host.emit) requires nonzero(host.next) requires nonzero(host.domain) {
- if(same!=0&&strict!=0){return false;}
- if(ranges.left_count==0u64||ranges.right_count==0u64){return false;}
- BitRange left=ranges.get(ranges.left,0u64);
- BitRange right=ranges.get(ranges.right,0u64);
- if(left.lower>info.mask||right.lower>info.mask){return false;}
- if(same!=0&&!call_comparison_overlaps(ranges,left,right,info.mask)){return false;}
- u64 upper=call_comparison_right_max(ranges,right,info.mask);
- if(same==0&&(left.lower>upper||(strict!=0&&left.lower==upper))){return false;}
- comparison_constraint_ends(context,strict,info,left.lower,upper,host);
- return true;
+void comparison_project_domains(address facts,ComparisonSource target,address domains,u32 strict) on cpu {
+    if(domains==address()){return;}
+    FactCursor cursor=domain_tree_cursor(domains);
+    while(true){
+        address domain=domain_tree_next(domains,address_of(cursor),0);
+        if(domain==address()){return;}
+        IndexProjection projected=index_projection(comparison_domain_fields(domain),strict);
+        if(projected.present==0){continue;}
+        if(projected.output==IndexOutput::Original){
+            insert_comparison_domain(facts,target.identity,domain);
+            continue;
+        }
+        IndexDomainKey key=unsafe_position<IndexDomainKey>(domain);
+        address output=unsafe_address(address_bits(address_of(key)));
+        if(projected.output==IndexOutput::Data){unsafe_position<DomainKind>(output)=DomainKind::Data;}
+        else if(projected.output==IndexOutput::Tile){unsafe_position<DomainKind>(output)=DomainKind::Tile;}
+        else if(projected.output==IndexOutput::View){unsafe_position<DomainKind>(output)=DomainKind::View;}
+        else if(projected.output==IndexOutput::ApplicationData){unsafe_position<DomainKind>(output)=DomainKind::ApplicationData;}
+        else if(projected.output==IndexOutput::Upper){unsafe_position<u32>(stack_slot(output,5u64,8u64))=u32(projected.fields.distance);}
+        else if(projected.output==IndexOutput::Shifted){unsafe_position<u32>(stack_slot(output,9u64,8u64))=u32(projected.fields.distance);}
+        insert_comparison_domain(facts,target.identity,output);
+    }
 }
-void comparison_domains(address state,u32 truth,u32 source,u32 target,u32 common_only,ComparisonCaseHost host) on cpu
- requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.domain) {
- host.select(state,source);
- while(true){ComparisonDomain domain=host.next(state);if(domain.present==0){return;}
-  if(common_only==0||domain.common!=0){host.domain(state,truth,target,domain.original);}
- }
+
+void comparison_constraint_ends(address facts,ComparisonSource left,ComparisonSource right,
+    u32 strict,address scalar,FactScalarView info,u64 left_min,u64 right_max) on cpu {
+    insert_comparison_fact(facts,FactView(1,FactKind::Below,left.identity,right.identity,address(),scalar,0u64,0u64,strict,0));
+    if(right_max>=u64(strict)){
+        u64 upper=right_max-u64(strict);
+        if(upper!=info.mask){insert_comparison_fact(facts,fact_bound(left.identity,scalar,upper,0));}
+    }
+    if(info.kind!=1){
+        IndexDomainKey key;
+        address output=unsafe_address(address_bits(address_of(key)));
+        write_domain_bound(output,DomainKind::Upper,right.identity,strict);
+        insert_comparison_domain(facts,left.identity,output);
+    }
+    if(info.kind==0&&info.width==32){comparison_project_domains(facts,left,right.domains,strict);}
+    u64 lower=left_min+u64(strict);
+    if(lower>=left_min&&lower!=0u64&&lower<=info.mask){
+        insert_comparison_fact(facts,fact_bound(right.identity,scalar,lower,1));
+    }
 }
-u32 comparison_complement(u32 operation) on cpu {
- if(operation==10){return 11;}if(operation==11){return 10;}
- if(operation==12){return 15;}if(operation==13){return 14;}
- return operation==14 ? 13 : 12;
+
+extern "C" void comparison_constraint(address facts,ComparisonSource left,ComparisonSource right,
+    u32 strict,address scalar,BitRange left_bounds,BitRange right_bounds) on cpu {
+    comparison_constraint_ends(facts,left,right,strict,scalar,inspect_fact_scalar(scalar),left_bounds.lower,right_bounds.upper);
 }
-u32 comparison_possible(u32 operation,IndexBounds left,IndexBounds right,u32 same) on cpu {
- if(same!=0){return max(left.lower,right.lower)<=min(left.upper,right.upper)&&(operation==10||operation==14||operation==15) ? 1 : 0;}
- if(operation==12){return left.lower<right.upper ? 1 : 0;}
- if(operation==13){return left.upper>right.lower ? 1 : 0;}
- if(operation==14){return left.lower<=right.upper ? 1 : 0;}
- if(operation==15){return left.upper>=right.lower ? 1 : 0;}
- if(operation==10){return max(left.lower,right.lower)<=min(left.upper,right.upper) ? 1 : 0;}
- return left.lower!=right.upper||left.upper!=right.lower ? 1 : 0;
+
+BitRange comparison_range_at(Span spans,u64 index) on cpu {
+    return unsafe_position<BitRange>(stack_slot(spans.data,index,size_of<BitRange>()));
 }
-extern "C" void comparison_integer_case(address state,address input,u32 operation,u32 truth,ComparisonIntegerInfo info,ComparisonIntegerHost host) on cpu
- requires nonzero(host.cases.emit) requires nonzero(host.cases.select) requires nonzero(host.cases.next) requires nonzero(host.cases.domain) requires nonzero(host.cases.finish) requires nonzero(host.range) requires nonzero(host.constrain) {
- u32 op=truth!=0 ? operation : comparison_complement(operation);u32 possible=0;u64 a=0u64;
- while(a<info.left_count&&possible==0){IndexBounds left=host.range(input,0,a);u64 b=0u64;
-  while(b<info.right_count&&possible==0){possible=comparison_possible(op,left,host.range(input,1,b),info.same);b+=1u64;}a+=1u64;
- }
- if(possible!=0){
-  if(op>=12){host.constrain(state,input,truth,op==13||op==15 ? 1 : 0,op==12||op==13 ? 1 : 0);}
-  else if(op==10){
-   host.cases.emit(state,truth,ComparisonOutput::Equal,0,0u64);
-   comparison_domains(state,truth,1,0,0,host.cases);comparison_domains(state,truth,0,1,0,host.cases);
-   u32 side=0;while(side<2){IndexBounds other=side==0 ? info.right : info.left;u32 nonzero=side==0 ? info.right_nonzero : info.left_nonzero;
-    if(other.lower!=0u64){host.cases.emit(state,truth,ComparisonOutput::Minimum,side,other.lower);}
-    if(other.upper!=info.scalar.mask){host.cases.emit(state,truth,ComparisonOutput::Maximum,side,other.upper);}
-    if(nonzero!=0){host.cases.emit(state,truth,ComparisonOutput::NonZero,side,0u64);}side+=1;
-   }
-  }else{
-   host.cases.emit(state,truth,ComparisonOutput::NotEqual,0,0u64);u32 side=0;
-   while(side<2){IndexBounds other=side==0 ? info.right : info.left;
-    if(other.lower==info.scalar.bias&&other.upper==info.scalar.bias){host.cases.emit(state,truth,info.scalar.kind==1 ? ComparisonOutput::NonZero : ComparisonOutput::Minimum,side,1u64);}side+=1;
-   }
-  }
- }
- host.cases.finish(state,truth,possible);
+
+bool comparison_overlaps(Span left,Span right,u64 mask) on cpu {
+    u64 a=0u64;
+    u64 b=0u64;
+    while(a<left.count&&b<right.count){
+        BitRange low=comparison_range_at(left,a);
+        BitRange high=comparison_range_at(right,b);
+        u64 lower=max(low.lower,high.lower);
+        if(lower>mask){return false;}
+        if(lower<=min(low.upper,high.upper)){return true;}
+        if(low.upper<high.upper){a+=1u64;}else{b+=1u64;}
+    }
+    return false;
 }
-extern "C" u32 comparison_integer(address state,address input,u32 operation,ComparisonIntegerInfo info,ComparisonIntegerHost host) on cpu
- requires nonzero(host.cases.emit) requires nonzero(host.cases.select) requires nonzero(host.cases.next) requires nonzero(host.cases.domain) requires nonzero(host.cases.finish) requires nonzero(host.range) requires nonzero(host.constrain) requires nonzero(host.ordered) requires nonzero(host.refine) {
- u32 op=operation==11 ? 10 : operation;
- comparison_integer_case(state,input,op,0,info,host);comparison_integer_case(state,input,op,1,info,host);
- if(op==10&&!(info.left.lower==info.scalar.bias&&info.left.upper==info.scalar.bias)&&!(info.right.lower==info.scalar.bias&&info.right.upper==info.scalar.bias)){
-  host.ordered(state,input,0,12,info);host.ordered(state,input,1,13,info);host.refine(state);
- }
- return operation==11 ? 1 : 0;
+
+u64 comparison_right_max(Span ranges,BitRange first,u64 mask) on cpu {
+    u64 accepted=0u64;
+    u64 end=ranges.count;
+    u64 upper=first.upper;
+    while(end-accepted>1u64){
+        u64 middle=accepted+(end-accepted)/2u64;
+        BitRange range=comparison_range_at(ranges,middle);
+        if(range.lower<=mask){accepted=middle;upper=range.upper;}else{end=middle;}
+    }
+    return min(upper,mask);
 }
-extern "C" u32 comparison_float(address state,u32 operation,IndexBounds finite,ComparisonFloatHost host) on cpu
- requires nonzero(host.cases.emit) requires nonzero(host.cases.select) requires nonzero(host.cases.next) requires nonzero(host.cases.domain) requires nonzero(host.cases.finish) requires nonzero(host.predicate) {
- BinaryOperation op=BinaryOperation(operation==11 ? 10 : operation);u32 truth=0;
- while(truth<2){host.predicate(state,truth,op);u32 side=0;
-  while(side<2){comparison_domains(state,truth,side,side,1,host.cases);
-   if(truth!=0){host.cases.emit(state,truth,ComparisonOutput::Minimum,side,finite.lower);host.cases.emit(state,truth,ComparisonOutput::Maximum,side,finite.upper);}side+=1;
-  }host.cases.finish(state,truth,1);truth+=1;
- }return operation==11 ? 1 : 0;
+
+extern "C" address comparison_call_below(ComparisonOperands input,u32 strict) on cpu {
+    if((input.same!=0&&strict!=0)||input.left.ranges.count==0u64||input.right.ranges.count==0u64){
+        return clause_impossible();
+    }
+    FactScalarView info=inspect_fact_scalar(input.scalar);
+    BitRange left=comparison_range_at(input.left.ranges,0u64);
+    BitRange right=comparison_range_at(input.right.ranges,0u64);
+    if(left.lower>info.mask||right.lower>info.mask){return clause_impossible();}
+    if(input.same!=0&&!comparison_overlaps(input.left.ranges,input.right.ranges,info.mask)){return clause_impossible();}
+    u64 upper=comparison_right_max(input.right.ranges,right,info.mask);
+    if(input.same==0&&(left.lower>upper||(strict!=0&&left.lower==upper))){return clause_impossible();}
+    OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
+    address owner=unsafe_address(address_bits(address_of(facts)));
+    comparison_constraint_ends(owner,input.left.source,input.right.source,strict,input.scalar,info,left.lower,upper);
+    return checked_clause_facts(owner);
 }
-extern "C" u32 comparison_boolean(address state,u32 operation,ComparisonBooleanHost host) on cpu
- requires nonzero(host.pair) requires nonzero(host.finish) {
- host.pair(state,0,0,1);host.pair(state,1,1,0);host.finish(state,0);
- host.pair(state,0,0,0);host.pair(state,1,1,1);host.finish(state,1);
- return operation==11 ? 1 : 0;
+
+ComparisonKind comparison_complement(ComparisonKind operation) on cpu {
+    if(operation==ComparisonKind::Equal){return ComparisonKind::NotEqual;}
+    if(operation==ComparisonKind::NotEqual){return ComparisonKind::Equal;}
+    if(operation==ComparisonKind::Less){return ComparisonKind::GreaterEqual;}
+    if(operation==ComparisonKind::Greater){return ComparisonKind::LessEqual;}
+    return operation==ComparisonKind::LessEqual ? ComparisonKind::Greater : ComparisonKind::Less;
+}
+
+bool comparison_possible(ComparisonOperands input,ComparisonKind op,BitRange left,BitRange right,bool shared_value) on cpu {
+    if(input.same!=0){
+        return shared_value&&(op==ComparisonKind::Equal||op==ComparisonKind::LessEqual||op==ComparisonKind::GreaterEqual);
+    }
+    if(op==ComparisonKind::Less){return left.lower<right.upper;}
+    if(op==ComparisonKind::Greater){return left.upper>right.lower;}
+    if(op==ComparisonKind::LessEqual){return left.lower<=right.upper;}
+    if(op==ComparisonKind::GreaterEqual){return left.upper>=right.lower;}
+    if(op==ComparisonKind::Equal){return shared_value;}
+    return left.lower!=right.upper||left.upper!=right.lower;
+}
+
+void comparison_equal_side(address facts,ComparisonSource target,ComparisonSource source,address scalar,
+    BitRange bounds,FactScalarView info,u32 nonzero) on cpu {
+    comparison_domains(facts,target,source.domains,false);
+    if(bounds.lower!=0u64){insert_comparison_fact(facts,fact_bound(target.identity,scalar,bounds.lower,1));}
+    if(bounds.upper!=info.mask){insert_comparison_fact(facts,fact_bound(target.identity,scalar,bounds.upper,0));}
+    if(nonzero!=0){
+        insert_comparison_fact(facts,FactView(1,FactKind::NonZero,target.identity,address(),address(),address(),0u64,0u64,0,0));
+    }
+}
+
+void comparison_exclude_zero(address facts,address id,address scalar,BitRange other,FactScalarView info) on cpu {
+    if(other.lower==info.bias&&other.upper==info.bias){
+        FactView fact=info.kind==1
+            ? FactView(1,FactKind::NonZero,id,address(),address(),address(),0u64,0u64,0,0)
+            : fact_bound(id,scalar,1u64,1);
+        insert_comparison_fact(facts,fact);
+    }
+}
+
+address comparison_integer_case(ComparisonOperands input,ComparisonKind op,BitRange left,BitRange right,
+    FactScalarView info,bool shared_value,u32 left_nonzero,u32 right_nonzero) on cpu {
+    if(!comparison_possible(input,op,left,right,shared_value)){return clause_impossible();}
+    OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
+    address owner=unsafe_address(address_bits(address_of(facts)));
+    if(op==ComparisonKind::Equal||op==ComparisonKind::NotEqual){
+        address a=input.left.source.identity;
+        address b=input.right.source.identity;
+        bool ordered=order_identity(a,b)<=0;
+        FactKind kind=op==ComparisonKind::Equal ? FactKind::Equal : FactKind::NotEqual;
+        insert_comparison_fact(owner,FactView(1,kind,ordered ? a : b,ordered ? b : a,address(),address(),0u64,0u64,0,0));
+        if(op==ComparisonKind::Equal){
+            comparison_equal_side(owner,input.left.source,input.right.source,input.scalar,right,info,right_nonzero);
+            comparison_equal_side(owner,input.right.source,input.left.source,input.scalar,left,info,left_nonzero);
+        }else{
+            comparison_exclude_zero(owner,a,input.scalar,right,info);
+            comparison_exclude_zero(owner,b,input.scalar,left,info);
+        }
+    }else{
+        u32 strict=u32(op==ComparisonKind::Less||op==ComparisonKind::Greater);
+        if(op==ComparisonKind::Greater||op==ComparisonKind::GreaterEqual){
+            comparison_constraint_ends(owner,input.right.source,input.left.source,strict,input.scalar,info,right.lower,left.upper);
+        }else{
+            comparison_constraint_ends(owner,input.left.source,input.right.source,strict,input.scalar,info,left.lower,right.upper);
+        }
+    }
+    return checked_clause_facts(owner);
+}
+
+ComparisonCases comparison_case_order(address no,address yes,u32 operation) on cpu {
+    return operation==u32(ComparisonKind::NotEqual) ? ComparisonCases(yes,no) : ComparisonCases(no,yes);
+}
+
+BitRange comparison_hull(Span ranges) on cpu {
+    return BitRange(comparison_range_at(ranges,0u64).lower,comparison_range_at(ranges,ranges.count-1u64).upper);
+}
+
+extern "C" ComparisonCases comparison_integer(ComparisonOperands input,u32 operation,u32 left_nonzero,u32 right_nonzero) on cpu {
+    if(input.left.ranges.count==0u64||input.right.ranges.count==0u64){
+        return ComparisonCases(clause_impossible(),clause_impossible());
+    }
+    ComparisonKind op=ComparisonKind(operation==u32(ComparisonKind::NotEqual) ? u32(ComparisonKind::Equal) : operation);
+    FactScalarView info=inspect_fact_scalar(input.scalar);
+    BitRange left=comparison_hull(input.left.ranges);
+    BitRange right=comparison_hull(input.right.ranges);
+    bool relevant=input.same!=0||op==ComparisonKind::Equal;
+    bool shared_value=relevant&&comparison_overlaps(input.left.ranges,input.right.ranges,18446744073709551615u64);
+    address no=comparison_integer_case(input,comparison_complement(op),left,right,info,shared_value,left_nonzero,right_nonzero);
+    address yes=comparison_integer_case(input,op,left,right,info,shared_value,left_nonzero,right_nonzero);
+    if(op==ComparisonKind::Equal&&!(left.lower==info.bias&&left.upper==info.bias)&&!(right.lower==info.bias&&right.upper==info.bias)){
+        address below=comparison_integer_case(input,ComparisonKind::Less,left,right,info,shared_value,left_nonzero,right_nonzero);
+        address above=comparison_integer_case(input,ComparisonKind::Greater,left,right,info,shared_value,left_nonzero,right_nonzero);
+        address ordered=combine_clause_either(below,above);
+        clause_release(above);
+        clause_release(below);
+        address refined=combine_clause_both(no,ordered);
+        clause_release(ordered);
+        clause_release(no);
+        no=refined;
+    }
+    return comparison_case_order(no,yes,operation);
+}
+
+void comparison_float_side(address facts,ComparisonSource source,address scalar,BitRange finite,u32 truth) on cpu {
+    comparison_domains(facts,source,source.domains,true);
+    if(truth!=0){
+        insert_comparison_fact(facts,fact_bound(source.identity,scalar,finite.lower,1));
+        insert_comparison_fact(facts,fact_bound(source.identity,scalar,finite.upper,0));
+    }
+}
+
+address comparison_float_case(address scalar,ComparisonSource left,ComparisonSource right,
+    address predicate,BitRange finite,u32 truth) on cpu {
+    OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
+    address owner=unsafe_address(address_bits(address_of(facts)));
+    insert_comparison_fact(owner,FactView(1,FactKind::Predicate,address(),address(),predicate,address(),0u64,0u64,truth,0));
+    comparison_float_side(owner,left,scalar,finite,truth);
+    comparison_float_side(owner,right,scalar,finite,truth);
+    return checked_clause_facts(owner);
+}
+
+extern "C" ComparisonCases comparison_float(address scalar,ComparisonSource left,ComparisonSource right,
+    address left_operand,address right_operand,u32 operation) on cpu {
+    ComparisonKind op=ComparisonKind(operation==u32(ComparisonKind::NotEqual) ? u32(ComparisonKind::Equal) : operation);
+    address a=left_operand;
+    address b=right_operand;
+    if(op==ComparisonKind::Greater||op==ComparisonKind::GreaterEqual
+        ||(op==ComparisonKind::Equal&&order_operand(a,b)>0)){
+        a=right_operand;
+        b=left_operand;
+    }
+    if(op==ComparisonKind::Greater){op=ComparisonKind::Less;}
+    if(op==ComparisonKind::GreaterEqual){op=ComparisonKind::LessEqual;}
+    PredicateKey key=PredicateKey(u8(u32(op)),u8(u32(fact_scalar_tag(scalar))),
+        unsafe_position<OperandKey>(a),unsafe_position<OperandKey>(b));
+    address predicate=unsafe_address(address_bits(address_of(key)));
+    u32 width=inspect_fact_scalar(scalar).width;
+    u64 negative=width==32 ? 4286578688u64 : 18442240474082181120u64;
+    u64 positive=width==32 ? 2139095040u64 : 9218868437227405312u64;
+    BitRange finite=BitRange(float_order(width,negative),float_order(width,positive));
+    address no=comparison_float_case(scalar,left,right,predicate,finite,0);
+    address yes=comparison_float_case(scalar,left,right,predicate,finite,1);
+    return comparison_case_order(no,yes,operation);
+}
+
+address comparison_boolean_case(address a,address b,address c,address d) on cpu {
+    address first=combine_clause_both(a,b);
+    address second=combine_clause_both(c,d);
+    address result=combine_clause_either(first,second);
+    clause_release(second);
+    clause_release(first);
+    return result;
+}
+
+extern "C" ComparisonCases comparison_boolean(ComparisonCases left,ComparisonCases right,u32 operation) on cpu {
+    address no=comparison_boolean_case(left.no,right.yes,left.yes,right.no);
+    address yes=comparison_boolean_case(left.no,right.no,left.yes,right.yes);
+    return comparison_case_order(no,yes,operation);
 }
 
 extern "C" void value_condition(address context,ValueConditionInput input,ValueConditionHost host) on cpu
