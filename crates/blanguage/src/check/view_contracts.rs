@@ -2680,7 +2680,7 @@ fn solve_loop_value(
     // A memory snapshot can carry the same loop value back with an extra
     // condition. Close that logical union here instead of unfolding its syntax
     // again on every value round.
-    let condition = conditions.terms.into_iter().reduce(bounds::Condition::common)
+    let condition = bounds::Condition::common_terms(conditions.terms)
         .map(|condition| bounds::Normalizer::new().condition(&condition));
     proof.set_loop_condition(condition);
     proof

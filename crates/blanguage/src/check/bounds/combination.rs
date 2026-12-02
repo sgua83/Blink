@@ -104,102 +104,96 @@ fn bind_path_conditions(
     unsafe { b_bind_proof_path(conditions, ty.components.len(), path.raw(), source); }
 }
 
+
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct ConditionJoinHost {
-    present: unsafe extern "C" fn(Borrowed, usize) -> u32,
-    empty: unsafe extern "C" fn(Slot),
-    common: unsafe extern "C" fn(Slot, usize),
-    selected: unsafe extern "C" fn(Slot, usize),
+struct ConditionCases {
+    no: Borrowed,
+    yes: Borrowed,
 }
 
-struct ConditionOperand<'a> {
-    proof: &'a Proof,
-    bound: Option<ConditionSlots>,
-}
-
-impl<'a> ConditionOperand<'a> {
-    fn new(proof: &'a Proof, model: Option<&Ty>) -> Self {
-        let bound = model.and_then(|ty| {
-            let facts = proof.facts(ty);
-            if facts.is_empty() {
-                return None;
-            }
-            let mut conditions = proof.conditions.clone();
-            bind_path_conditions(&proof.origins, &mut conditions, ty, &Clause::facts(facts), None);
-            Some(conditions)
-        });
-        Self { proof, bound }
-    }
-
-    fn has_condition(&self, component: usize) -> bool {
-        self.bound.as_ref().unwrap_or(&self.proof.conditions)
-            .get(component).is_some_and(Option::is_some)
-    }
-
-    fn take_condition(&mut self, component: usize) -> Condition {
-        self.bound.as_mut()
-            .and_then(|conditions| conditions.take(component))
-            .map_or_else(|| self.proof.condition_for_join(component), |condition| (*condition).clone())
+impl ConditionCases {
+    fn borrowed(condition: &Condition) -> Self {
+        Self { no: condition.cases[0].raw(), yes: condition.cases[1].raw() }
     }
 }
 
-struct ConditionJoin<'a> {
-    operands: [ConditionOperand<'a>; 2],
-    branch: Option<&'a Condition>,
-    shared: Option<SharedCondition>,
-    result: ConditionSlots,
+#[repr(C)]
+struct OwnedConditionCases {
+    no: NonNull<c_void>,
+    yes: NonNull<c_void>,
 }
 
+impl OwnedConditionCases {
+    fn into_condition(self) -> Condition {
+        Condition { cases: unsafe { [Clause::from_raw(self.no), Clause::from_raw(self.yes)] } }
+    }
+}
+
+#[repr(C)]
+struct ConditionOperand {
+    slots: *const ConditionSlots,
+    nonzero: *const bool,
+    nonzero_count: usize,
+}
+
+impl ConditionOperand {
+    fn from_proof(proof: &Proof, bound: Option<&ConditionSlots>) -> Self {
+        Self {
+            slots: bound.unwrap_or(&proof.conditions),
+            nonzero: proof.nonzero.as_ptr(),
+            nonzero_count: proof.nonzero.len(),
+        }
+    }
+}
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::join_proof_conditions"]
-    fn b_join_proof_conditions(context: Slot, width: usize, selected: u32, host: ConditionJoinHost);
+    #[link_name = "bootstrap.condition_slots::join_condition_slots"]
+    fn join_condition_slots(output: &mut ConditionSlots, width: usize, left: ConditionOperand, right: ConditionOperand,
+        branch: ConditionCases);
+    #[link_name = "bootstrap.condition_slots::common_condition_terms"]
+    fn common_condition_terms(first: ConditionCases, terms: *const Condition, count: usize) -> OwnedConditionCases;
+    #[link_name = "bootstrap.condition_slots::read_condition_cases"]
+    fn read_condition_cases(operand: ConditionOperand, component: usize) -> OwnedConditionCases;
+    #[link_name = "bootstrap.condition_slots::select_condition_cases"]
+    fn select_condition_cases(branch: ConditionCases, yes: ConditionCases, no: ConditionCases) -> OwnedConditionCases;
 }
 
-unsafe extern "C" fn condition_at_join(context: Borrowed, component: usize) -> u32 {
-    let state = unsafe { &*context.cast::<ConditionJoin<'_>>() };
-    u32::from(state.operands.iter().any(|operand| operand.has_condition(component)))
-}
-
-unsafe extern "C" fn empty_joined_condition(context: Slot) {
-    let state = unsafe { &mut *context.cast::<ConditionJoin<'_>>() };
-    state.result.push(None);
-}
-
-unsafe extern "C" fn common_joined_condition(context: Slot, component: usize) {
-    let state = unsafe { &mut *context.cast::<ConditionJoin<'_>>() };
-    let [left, right] = &mut state.operands;
-    let left = left.take_condition(component);
-    let right = right.take_condition(component);
-    state.result.push(Some(Condition::common(left, right).shared()));
-}
-
-unsafe extern "C" fn selected_joined_condition(context: Slot, component: usize) {
-    let state = unsafe { &mut *context.cast::<ConditionJoin<'_>>() };
-    let [left, right] = &mut state.operands;
-    let left = left.take_condition(component);
-    let right = right.take_condition(component);
-    let branch = state.branch.unwrap();
-    let shared = state.shared.get_or_insert_with(|| branch.clone().shared());
-    state.result.push(Some(Condition::branch_on(shared, left, right).shared()));
+fn bound_conditions(proof: &Proof, ty: &Ty) -> Option<ConditionSlots> {
+    let facts = proof.facts(ty);
+    if facts.is_empty() {
+        return None;
+    }
+    let mut slots = proof.conditions.clone();
+    bind_path_conditions(&proof.origins, &mut slots, ty, &Clause::facts(facts), None);
+    Some(slots)
 }
 
 pub(super) fn join_conditions(
-    left: &Proof, right: &Proof, width: usize, branch: Option<&Condition>,
-    model: Option<&Ty>,
+    left: &Proof, right: &Proof, width: usize, branch: Option<&Condition>, model: Option<&Ty>,
 ) -> ConditionSlots {
-    let mut state = ConditionJoin {
-        operands: [ConditionOperand::new(left, model), ConditionOperand::new(right, model)],
-        branch, shared: None, result: ConditionSlots::new(),
-    };
-    unsafe {
-        b_join_proof_conditions(
-            ptr::from_mut(&mut state).cast(), width, u32::from(branch.is_some()),
-            ConditionJoinHost { present: condition_at_join, empty: empty_joined_condition,
-                common: common_joined_condition, selected: selected_joined_condition },
-        );
-    }
-    state.result
+    let (bound_left, bound_right) = model.map_or((None, None),
+        |ty| (bound_conditions(left, ty), bound_conditions(right, ty)));
+    let left = ConditionOperand::from_proof(left, bound_left.as_ref());
+    let right = ConditionOperand::from_proof(right, bound_right.as_ref());
+    let branch = branch.map_or(ConditionCases { no: ptr::null(), yes: ptr::null() }, ConditionCases::borrowed);
+    let mut result = ConditionSlots::new();
+    unsafe { join_condition_slots(&mut result, width, left, right, branch) };
+    result
+}
+
+pub(super) fn common_terms(terms: &[Condition]) -> Option<Condition> {
+    let (first, rest) = terms.split_first()?;
+    Some(unsafe { common_condition_terms(ConditionCases::borrowed(first), rest.as_ptr(), rest.len()) }.into_condition())
+}
+
+pub(super) fn read_condition(proof: &Proof, component: usize) -> Condition {
+    unsafe { read_condition_cases(ConditionOperand::from_proof(proof, None), component) }.into_condition()
+}
+
+pub(super) fn select_condition(branch: &Condition, yes: &Condition, no: &Condition) -> Condition {
+    unsafe { select_condition_cases(ConditionCases::borrowed(branch),
+        ConditionCases::borrowed(yes), ConditionCases::borrowed(no)) }.into_condition()
 }
 
 #[repr(C)]

@@ -610,15 +610,6 @@ extern "C" void refine_proof_fact(address context,u32 scalar_code,FactView fact,
  requires nonzero(host.deny) requires nonzero(host.range);
 
 
-struct ConditionJoinHost {
- cfn<u32,address,usize> present;
- cfn<void,address> empty;
- cfn<void,address,usize> common;
- cfn<void,address,usize> selected;
-};
-extern "C" void join_proof_conditions(address context,usize width,u32 selected,ConditionJoinHost host) on cpu
- requires nonzero(host.present) requires nonzero(host.empty) requires nonzero(host.common) requires nonzero(host.selected);
-
 struct ProofCallWidths { usize origins; usize domains; };
 struct ProofCallDomain { address original; u32 kind; };
 struct ProofCallHost {

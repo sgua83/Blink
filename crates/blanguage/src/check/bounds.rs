@@ -1088,11 +1088,7 @@ impl Proof {
     }
 
     pub(super) fn condition_for_join(&self, component: usize) -> Condition {
-        match self.component_condition(component) {
-            Some(condition) => condition.clone(),
-            None if self.nonzero.get(component) == Some(&true) => Condition::constant(true),
-            None => Condition::default(),
-        }
+        combination::read_condition(self, component)
     }
 
     pub(super) fn carried_loop_condition(&self) -> Option<view::LoopInput> {
@@ -2404,6 +2400,9 @@ impl Proof{
     }
 }
 impl Condition {
+    pub(super) fn common_terms(terms: Vec<Self>) -> Option<Self> {
+        combination::common_terms(&terms)
+    }
     pub(super) fn scope_element_indices(&self,depth:usize)->Self {
         let names=self.scalar_identities().into_iter().filter_map(|id|match id{
             ValueIdentity::ElementIndex(index)=>Some((id,ValueIdentity::ElementIndex(index+depth))),_=>None,
@@ -2573,13 +2572,6 @@ impl Condition {
             _ => None,
         }
     }
-    pub(super) fn common(a: Self, b: Self) -> Self {
-        let [af, at] = a.cases;
-        let [bf, bt] = b.cases;
-        Self {
-            cases: [Clause::either(&af, &bf), Clause::either(&at, &bt)],
-        }
-    }
     pub fn of(value: &Value) -> Self {
         Self::component(value, 0)
     }
@@ -2612,18 +2604,7 @@ impl Condition {
     }
 
     pub(super) fn branch(c: Self, a: Self, b: Self) -> Self {
-        Self::branch_on(&c.shared(), a, b)
-    }
-
-    fn branch_on(condition: &SharedCondition, a: Self, b: Self) -> Self {
-        Self {
-            cases: std::array::from_fn(|truth| {
-                Clause::either(
-                    &Clause::branch(&a.cases[truth], condition, true),
-                    &Clause::branch(&b.cases[truth], condition, false),
-                )
-            }),
-        }
+        combination::select_condition(&c, &a, &b)
     }
     pub fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
         let mut result = Self::compare(op, a, b);

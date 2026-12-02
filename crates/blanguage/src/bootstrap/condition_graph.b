@@ -3035,17 +3035,6 @@ extern "C" void refine_proof_fact(address context,u32 scalar_code,FactView fact,
 }
 
 
-extern "C" void join_proof_conditions(address context,usize width,u32 selected,ConditionJoinHost host) on cpu
- requires nonzero(host.present) requires nonzero(host.empty) requires nonzero(host.common) requires nonzero(host.selected) {
- usize index=0u64;
- while(index<width) {
-  if(host.present(context,index)==0){host.empty(context);}
-  else if(selected!=0){host.selected(context,index);}
-  else{host.common(context,index);}
-  index+=1u64;
- }
-}
-
 extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
  requires nonzero(host.range) requires nonzero(host.sum) {

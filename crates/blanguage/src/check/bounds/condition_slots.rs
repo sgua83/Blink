@@ -24,10 +24,10 @@ unsafe extern "C" {
     fn copy(original: &ConditionSlots, output: &mut ConditionSlots);
     #[link_name = "bootstrap.condition_slots::condition_slots_set"]
     fn set(owner: &mut ConditionSlots, index: usize, payload: *mut c_void);
-    #[link_name = "bootstrap.condition_slots::condition_slots_take"]
-    fn take(owner: &mut ConditionSlots, index: usize) -> *mut StoredClause;
     #[link_name = "bootstrap.condition_slots::condition_slots_conjoin"]
     fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void);
+    #[link_name = "bootstrap.condition_slots::condition_slots_take"]
+    fn take(owner: &mut ConditionSlots, index: usize) -> *mut StoredClause;
     #[link_name = "bootstrap.condition_slots::condition_slots_deny"]
     fn deny(owner: &mut ConditionSlots, index: usize, branch: u32);
 }
@@ -50,11 +50,6 @@ impl ConditionSlots {
         assert!(index < self.count);
         let payload = condition.map_or(std::ptr::null_mut(), SharedCondition::into_raw);
         unsafe { set(self, index, payload) }
-    }
-
-    pub(super) fn take(&mut self, index: usize) -> Option<SharedCondition> {
-        if index >= self.count { return None; }
-        NonNull::new(unsafe { take(self, index) }).map(SharedCondition)
     }
 
     pub(super) fn merge(&mut self, index: usize, condition: &Condition) {
@@ -137,7 +132,7 @@ impl Iterator for IntoIter {
     type Item = Option<SharedCondition>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.index == self.slots.len() { return None; }
-        let item = self.slots.take(self.index);
+        let item = NonNull::new(unsafe { take(&mut self.slots, self.index) }).map(SharedCondition);
         self.index += 1;
         Some(item)
     }
