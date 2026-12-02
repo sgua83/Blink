@@ -112,3 +112,15 @@ struct ReturnFacts {u32 application;u32 c_abi;u32 result;u32 nonempty;};
 enum ReturnNeed:u32 {Inspect=0;Publish=1;Finish=2;};
 struct ReturnStep {InputCursor cursor;ReturnNeed need;};
 extern "C" ReturnStep return_step(InputCursor cursor,ReturnFacts facts) on cpu;
+
+enum InputValueKind:u32 { End=0; Other=1; Value=2; Array=3; };
+enum InputStorage:u32 { Parameter=0; ArrayParameter=1; };
+extern "C" void select_input_storage(address context, cfn<InputValueKind,address> next,
+    cfn<bool,address> ensures memory(read) needs_place,
+    cfn<void,address,InputStorage> select) on cpu
+    requires nonzero(next) requires nonzero(needs_place) requires nonzero(select);
+
+extern "C" void materialize_local_value(usize first_slot, usize slots, address registers,
+    usize register_count, address context, cfn<void,address,usize,usize> store,
+    cfn<void,address> initialize) on cpu
+    requires nonzero(store) requires nonzero(initialize);

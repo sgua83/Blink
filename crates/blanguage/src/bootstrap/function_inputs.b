@@ -401,3 +401,32 @@ extern "C" ReturnStep return_step(InputCursor cursor,ReturnFacts facts) on cpu {
  }
  return ReturnStep(cursor,facts.nonempty!=0?ReturnNeed::Publish:ReturnNeed::Finish);
 }
+
+extern "C" void select_input_storage(address context, cfn<InputValueKind,address> next,
+    cfn<bool,address> ensures memory(read) needs_place,
+    cfn<void,address,InputStorage> select) on cpu
+    requires nonzero(next) requires nonzero(needs_place) requires nonzero(select) {
+    InputValueKind kind = next(context);
+    while (kind != InputValueKind::End) {
+        if (kind == InputValueKind::Array) {
+            select(context, InputStorage::ArrayParameter);
+        } else if (kind == InputValueKind::Value && needs_place(context)) {
+            select(context, InputStorage::Parameter);
+        }
+        kind = next(context);
+    }
+}
+
+extern "C" void materialize_local_value(usize first_slot, usize slots, address registers,
+    usize register_count, address context, cfn<void,address,usize,usize> store,
+    cfn<void,address> initialize) on cpu
+    requires nonzero(store) requires nonzero(initialize) {
+    usize count = min(slots, register_count);
+    usize index = 0u64;
+    while (index < count) {
+        address register_at = unsafe_address(address_bits(registers) + index * size_of<usize>());
+        store(context, first_slot + index, unsafe_position<usize>(register_at));
+        index += 1u64;
+    }
+    initialize(context);
+}

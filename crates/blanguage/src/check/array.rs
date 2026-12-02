@@ -366,6 +366,79 @@ unsafe extern "C" fn component_select(context: *mut c_void, condition: Reg, a: R
     dst
 }
 
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum InputValueKind { End, Other, Value, Array }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum InputStorage { Parameter, ArrayParameter }
+
+struct InputStorageSelection<'a> {
+    bindings: std::collections::btree_map::Iter<'a, String, Binding>,
+    uses: &'a BindingUses,
+    name: &'a str,
+    selected: Vec<(String, InputStorage)>,
+}
+
+struct LocalValueStorage<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    place: &'a Place,
+    source_site: Option<Arc<SourceSite>>,
+    generated_origin: Option<Arc<GeneratedOrigin>>,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_inputs::select_input_storage"]
+    fn select_input_storage(context: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void) -> InputValueKind,
+        needs_place: unsafe extern "C" fn(*const c_void) -> bool,
+        select: unsafe extern "C" fn(*mut c_void, InputStorage));
+
+    #[link_name = "bootstrap.function_inputs::materialize_local_value"]
+    fn emit_local_value(first_slot: usize, slots: usize, registers: *const Reg, register_count: usize,
+        context: *mut c_void, store: unsafe extern "C" fn(*mut c_void, usize, Reg),
+        initialize: unsafe extern "C" fn(*mut c_void));
+}
+
+unsafe extern "C" fn input_value_kind(context: *mut c_void) -> InputValueKind {
+    let selection = unsafe { &mut *context.cast::<InputStorageSelection<'_>>() };
+    let Some((name, binding)) = selection.bindings.next() else {
+        return InputValueKind::End;
+    };
+    selection.name = name;
+    match binding {
+        Binding::Value(value) if value.ty.contains_arrays() => InputValueKind::Array,
+        Binding::Value(_) => InputValueKind::Value,
+        _ => InputValueKind::Other,
+    }
+}
+
+unsafe extern "C" fn input_value_needs_place(context: *const c_void) -> bool {
+    let selection = unsafe { &*context.cast::<InputStorageSelection<'_>>() };
+    selection.uses.needs_place(selection.name)
+}
+
+unsafe extern "C" fn select_input_value(context: *mut c_void, kind: InputStorage) {
+    let selection = unsafe { &mut *context.cast::<InputStorageSelection<'_>>() };
+    selection.selected.push((selection.name.to_owned(), kind));
+}
+
+unsafe extern "C" fn store_local_value(context: *mut c_void, slot: usize, register: Reg) {
+    let state = unsafe { &mut *context.cast::<LocalValueStorage<'_, '_>>() };
+    state.builder.code.push(Inst {
+        source_site: state.source_site.clone(),
+        generated_origin: state.generated_origin.clone(),
+        ..Inst::new(InstKind::StoreLocal(slot, register))
+    });
+}
+
+unsafe extern "C" fn initialize_local_value(context: *mut c_void) {
+    let state = unsafe { &mut *context.cast::<LocalValueStorage<'_, '_>>() };
+    state.builder.initialize(state.place);
+}
+
 impl Builder<'_> {
     pub(super) fn local_slots(&mut self, ty: &Ty) -> (Vec<usize>, std::ops::Range<usize>) {
         let base = self.locals.last_key_value().map_or(0, |(end, _)| *end);
@@ -374,55 +447,57 @@ impl Builder<'_> {
         ((base..end).collect(), base..end)
     }
     pub(super) fn materialize_input_bindings(&mut self) {
-        let values: Vec<_> = self
-            .env
-            .iter()
-            .filter_map(|(name, binding)| {
-                if let Binding::Value(value) = binding
-                    && (value.ty.contains_arrays() || self.binding_uses.needs_place(name))
-                {
-                    Some((name.clone(), value.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (name, value) in values {
+        let mut selection = InputStorageSelection {
+            bindings: self.env.iter(),
+            uses: &self.binding_uses,
+            name: "",
+            selected: Vec::new(),
+        };
+        unsafe {
+            select_input_storage(std::ptr::from_mut(&mut selection).cast(),
+                input_value_kind, input_value_needs_place, select_input_value);
+        }
+        for (name, kind) in selection.selected {
+            let Some(Binding::Value(value)) = self.env.remove(&name) else { unreachable!() };
             let site = match &self.scope {
-                LexicalScope::Parallel{site,..} => site.clone(),
+                LexicalScope::Parallel { site, .. } => site.clone(),
                 _ => match self.scope.function().map(|instance| &instance.definition.syntax_origin) {
-                Some(crate::frontend::DefinitionSyntax::Source) => self.scope.parameters()
-                    .find(|parameter| parameter.name() == name)
-                    .and_then(|parameter| self.source_at(parameter.span(), SourceSyntax::Parameter)),
-                Some(crate::frontend::DefinitionSyntax::CompiledInterface) | None => None,
+                    Some(crate::frontend::DefinitionSyntax::Source) => self.scope.parameters()
+                        .find(|parameter| parameter.name() == name)
+                        .and_then(|parameter| self.source_at(parameter.span(), SourceSyntax::Parameter)),
+                    Some(crate::frontend::DefinitionSyntax::CompiledInterface) | None => None,
                 },
             };
-            let first = self.code.len();
-            let mut owner = if value.ty.contains_arrays() {
-                let origin = Arc::new(GeneratedOrigin { reason: GenerationReason::ArrayParameterStore, trigger: site.map(GenerationAnchor::Syntax) });
-                self.materialize_array(value, Some(origin))
-            } else {
-                let owner = self.materialize_array(value, None);
-                for instruction in &mut self.code[first..] {
-                    instruction.source_site = site.clone();
-                }
-                owner
+            let (site, origin) = match kind {
+                InputStorage::Parameter => (site, None),
+                InputStorage::ArrayParameter => (None, Some(Arc::new(GeneratedOrigin {
+                    reason: GenerationReason::ArrayParameterStore,
+                    trigger: site.map(GenerationAnchor::Syntax),
+                }))),
             };
+            let mut owner = self.materialize_local_value(value, site, origin);
             owner.place = owner.place.read_only(LocalRead::Value);
             self.env.insert(name, Binding::Owned(owner));
         }
     }
 
     pub(super) fn materialize_array(&mut self, value: Value, generated_origin: Option<Arc<GeneratedOrigin>>) -> OwnedBinding {
+        let source_site = if generated_origin.is_none() { self.source_site.clone() } else { None };
+        self.materialize_local_value(value, source_site, generated_origin)
+    }
+
+    fn materialize_local_value(&mut self, value: Value, source_site: Option<Arc<SourceSite>>,
+        generated_origin: Option<Arc<GeneratedOrigin>>) -> OwnedBinding {
         let proof = bounds::Proof::capture(&value);
         let uniform = value.uniform;
         let (slots, storage) = self.local_slots(&value.ty);
-        let source_site = if generated_origin.is_none() { self.source_site.clone() } else { None };
-        for (slot, r) in slots.iter().zip(&value.regs) {
-            self.code.push(Inst { source_site: source_site.clone(), generated_origin: generated_origin.clone(), ..Inst::new(InstKind::StoreLocal(*slot, *r)) });
-        }
+        let (first_slot, count) = (storage.start, slots.len());
         let place = Place::Local(value.ty, slots, storage);
-        self.initialize(&place);
+        let mut state = LocalValueStorage { builder: self, place: &place, source_site, generated_origin };
+        unsafe {
+            emit_local_value(first_slot, count, value.regs.as_ptr(), value.regs.len(),
+                std::ptr::from_mut(&mut state).cast(), store_local_value, initialize_local_value);
+        }
         OwnedBinding { place, proof, uniform, initialization: None }
     }
     pub(super) async fn array_place(&mut self, place: Place, expr: &Expr) -> Result<Option<Place>> {
