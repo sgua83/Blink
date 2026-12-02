@@ -1699,3 +1699,68 @@ extern "C" u32 scoped_index(ScopedIndexInput input, address environment, address
     clause_release(known);
     return u32(overlaps == 0);
 }
+
+extern "C" void RtlMoveMemory(address output, address input, usize bytes) on cpu from "KERNEL32.dll";
+
+bool resource_length_key(address key, address target) on cpu {
+    let requested = unsafe_position<DomainKind>(target);
+    DomainKind length;
+    usize bytes = 0u64;
+    if (requested == DomainKind::Data || requested == DomainKind::DataLength) {
+        length = DomainKind::DataLength;
+        bytes = size_of<usize>();
+    } else if (requested == DomainKind::Tile || requested == DomainKind::TileLength) {
+        length = DomainKind::TileLength;
+    } else if (requested == DomainKind::View || requested == DomainKind::ViewLength) {
+        length = DomainKind::ViewLength;
+        bytes = 3u64 * size_of<NumericIdentity>();
+    } else if (requested == DomainKind::ApplicationData || requested == DomainKind::ApplicationLength) {
+        length = DomainKind::ApplicationLength;
+        bytes = size_of<NumericIdentity>();
+    } else {
+        return false;
+    }
+    unsafe_position<DomainKind>(key) = length;
+    if (bytes != 0u64) {
+        RtlMoveMemory(unsafe_address(address_bits(key) + 8u64),
+            unsafe_address(address_bits(target) + 8u64), bytes);
+    }
+    return true;
+}
+
+u32 retain_resource_length(ResourceLengthMode mode, u32 bound, address proof, usize component, address context,
+    ResourceLengthHost host) on cpu requires nonzero(host.measure) requires nonzero(host.emit) {
+    let value = host.measure(context, proof, component);
+    if (mode == ResourceLengthMode::LowerAndProofs) { host.emit(context, proof, component); }
+    return mode == ResourceLengthMode::Upper ? min(bound, value) : max(bound, value);
+}
+
+extern "C" u32 resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
+    address context, ResourceLengthHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit) {
+    IndexDomainKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    u32 bound = initial;
+    if (mode != ResourceLengthMode::Upper && unsafe_position<DomainKind>(target) == DomainKind::Fixed) {
+        bound = unsafe_position<u32>(unsafe_address(address_bits(target) + 4u64));
+    }
+    if (resource_length_key(raw, target)) {
+        ResourceLengthSource source = host.next(context);
+        while (source.proof != address()) {
+            usize component = 0u64;
+            while (component < source.width) {
+                let value = host.field(source, component);
+                if (value.scalar == u32(BuiltinScalar::U32) && value.domains != address() &&
+                    domain_tree_contains(value.domains, raw) != 0) {
+                    bound = retain_resource_length(mode, bound, source.proof, component, context, host);
+                }
+                component += 1u64;
+            }
+            source = host.next(context);
+        }
+    }
+    if (selected != address()) {
+        bound = retain_resource_length(mode, bound, selected, 0u64, context, host);
+    }
+    return bound;
+}

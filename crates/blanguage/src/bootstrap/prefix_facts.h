@@ -406,3 +406,16 @@ struct ScopedIndexHost {
 };
 extern "C" u32 scoped_index(ScopedIndexInput input, address environment, address context, ScopedIndexHost host)
     on cpu requires nonzero(host.condition) requires nonzero(host.length) requires nonzero(host.overlaps);
+
+enum ResourceLengthMode:u32 { LowerAndProofs=0; Lower=1; Upper=2; };
+struct ResourceLengthSource { address proof; address layout; usize width; };
+struct ResourceLengthField { u32 scalar; address domains; };
+struct ResourceLengthHost {
+    cfn<ResourceLengthSource,address> next;
+    cfn<ResourceLengthField,ResourceLengthSource,usize> field;
+    cfn<u32,address,address,usize> measure;
+    cfn<void,address,address,usize> emit;
+};
+extern "C" u32 resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
+    address context, ResourceLengthHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit);

@@ -3091,11 +3091,13 @@ impl Builder<'_> {
 
     pub(super) fn path_proof(&self, ty: &Ty, proof: Proof) -> Proof { scoped_proof(ty, proof, &self.path, &self.env) }
     pub(super) fn data_index_proof(&self, binding: usize) -> Proof {
-        let count = self.program.buffers[binding].count.unwrap_or_else(||
-            self.resource_length_proofs(IndexDomain::Data(binding)).into_iter()
-                .map(|(proof, component)| self.path_proof(&Ty::scalar(Scalar::U32),
-                    proof.project(&[component], proof.width())).unsigned_maximum(0))
-                .min().unwrap_or(u32::MAX));
+        let count = self.program.buffers[binding].count.unwrap_or_else(|| {
+            index_domains::resource_lengths(&self.env, &IndexDomain::Data(binding),
+                index_domains::ResourceLengthMode::Upper, u32::MAX, None, |proof, component| {
+                    self.path_proof(&Ty::scalar(Scalar::U32), proof.project(&[component], proof.width()))
+                        .unsigned_maximum(0)
+                }).0
+        });
         Proof::unsigned(0, count.saturating_sub(1))
     }
     pub(super) fn index_known<'a>(
@@ -3107,10 +3109,8 @@ impl Builder<'_> {
             |target, other| self.program.same_length(target, other), upper, lengths)
     }
     pub(super) fn index_in(&self, value: &Value, domain: IndexDomain, minimum: u32, selected_length: Option<&Proof>) -> bool {
-        let mut lengths = self.resource_length_proofs(domain);
-        lengths.extend(selected_length.map(|proof| (proof, 0)));
-        let minimum = if let IndexDomain::Fixed(count) = domain { count } else { minimum };
-        let limit = lengths.iter().map(|(proof, component)| proof.unsigned_minimum(*component)).fold(minimum, u32::max);
+        let (limit, lengths) = index_domains::resource_lengths(&self.env, &domain,
+            index_domains::ResourceLengthMode::LowerAndProofs, minimum, selected_length, Proof::unsigned_minimum);
         if self.index_known(value, 0, domain, limit, || value.component_ranges(0).0.last().map(|range| range.upper),
             lengths.iter().map(|&(proof, component)| (
                 Cow::Borrowed(proof.origins.get(component).map(OriginList::as_slice).unwrap_or_default()),
@@ -3118,46 +3118,9 @@ impl Builder<'_> {
             ))) { return true; }
         index_domains::scoped_index(&self.path, &self.env, value, &domain, limit, &lengths)
     }
-    fn resource_length_proofs(&self, domain: IndexDomain) -> Vec<(&Proof, usize)> {
-        let length = match domain {
-            IndexDomain::Data(b) | IndexDomain::DataLength(b) => IndexDomain::DataLength(b),
-            IndexDomain::Tile | IndexDomain::TileLength => IndexDomain::TileLength,
-            IndexDomain::View(id) | IndexDomain::ViewLength(id) => IndexDomain::ViewLength(id),
-            IndexDomain::ApplicationData(handle) | IndexDomain::ApplicationLength(handle) => IndexDomain::ApplicationLength(handle),
-            _ => return Vec::new(),
-        };
-        let mut proofs = Vec::new();
-        for binding in self.env.values() {
-            let mut value = None;
-            match binding {
-                Binding::Value(v) => value = Some((&v.ty, &v.proof)),
-                Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => value = Some((owner.place.ty(), &owner.proof)),
-                Binding::OwnedValue(owner) => {
-                    value = Some((&owner.value.ty, &owner.value.proof));
-                    for data in owner.resources() {
-                        if data.length.proof.domains(0).contains(&length) { proofs.push((&data.length.proof, 0)); }
-                    }
-                }
-                Binding::ApplicationData(data) => {
-                    if data.length.proof.domains(0).contains(&length) { proofs.push((&data.length.proof, 0)); }
-                }
-                Binding::DataReference(data) => {
-                    if data.length.proof.domains(0).contains(&length) { proofs.push((&data.length.proof, 0)); }
-                }
-                Binding::Data(DatasetView {length: proof, ..}) | Binding::Tile(TileView {length: proof, ..}) => {
-                    if proof.domains(0).contains(&length) { proofs.push((proof, 0)); }
-                }
-                _ => {}
-            }
-            if let Some((ty, proof)) = value {
-                proofs.extend(ty.components.iter().enumerate().filter(|(i,(scalar,_))| *scalar == Scalar::U32 && proof.domains(*i).contains(&length)).map(|(i,_)| (proof,i)));
-            }
-        }
-        proofs
-    }
     pub(super) fn resource_minimum(&self, domain: IndexDomain, minimum: u32) -> u32 {
-        if let IndexDomain::Fixed(count) = domain { return count; }
-        self.resource_length_proofs(domain).into_iter().map(|(proof, component)| proof.unsigned_minimum(component)).fold(minimum, u32::max)
+        index_domains::resource_lengths(&self.env, &domain, index_domains::ResourceLengthMode::Lower,
+            minimum, None, Proof::unsigned_minimum).0
     }
     pub(super) fn restore_expression_environment(
         &mut self,

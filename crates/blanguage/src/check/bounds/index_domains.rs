@@ -297,6 +297,116 @@ pub(super) fn scoped_index(
     unsafe { b_scoped_index(input, ptr::from_mut(&mut *environment).cast(), borrow(&query), host) != 0 }
 }
 
+#[repr(u32)]
+pub(super) enum ResourceLengthMode { LowerAndProofs, Lower, Upper }
+
+#[repr(C)]
+#[derive(Default)]
+struct ResourceLengthSource {
+    proof: Borrowed,
+    layout: Borrowed,
+    width: usize,
+}
+
+impl ResourceLengthSource {
+    fn value(layout: &Ty, proof: &Proof) -> Self {
+        Self { proof: borrow(proof), layout: borrow(layout), width: layout.components.len() }
+    }
+
+    fn length(proof: &Proof) -> Self {
+        Self { proof: borrow(proof), layout: ptr::null(), width: 1 }
+    }
+}
+
+#[repr(C)]
+struct ResourceLengthField {
+    scalar: u32,
+    domains: Borrowed,
+}
+
+#[repr(C)]
+struct ResourceLengthHost {
+    next: unsafe extern "C" fn(Slot) -> ResourceLengthSource,
+    field: unsafe extern "C" fn(ResourceLengthSource, usize) -> ResourceLengthField,
+    measure: unsafe extern "C" fn(Borrowed, Borrowed, usize) -> u32,
+    emit: unsafe extern "C" fn(Slot, Borrowed, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::resource_length_query"]
+    fn b_resource_lengths(target: Borrowed, mode: ResourceLengthMode, initial: u32,
+        selected: Borrowed, context: Slot, host: ResourceLengthHost) -> u32;
+}
+
+fn length_sources(binding: &Binding) -> impl Iterator<Item = ResourceLengthSource> + '_ {
+    let mut resources = Vec::new();
+    let (value, direct) = match binding {
+        Binding::Value(value) => (Some((&value.ty, &value.proof)), None),
+        Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } =>
+            (Some((owner.place.ty(), &owner.proof)), None),
+        Binding::OwnedValue(owner) => {
+            resources = owner.resources();
+            (Some((&owner.value.ty, &owner.value.proof)), None)
+        }
+        Binding::ApplicationData(data) => (None, Some(&data.length.proof)),
+        Binding::DataReference(data) => (None, Some(&data.length.proof)),
+        Binding::Data(DatasetView { length, .. }) | Binding::Tile(TileView { length, .. }) =>
+            (None, Some(length)),
+        _ => (None, None),
+    };
+    resources.into_iter().map(|data| ResourceLengthSource::length(&data.length.proof))
+        .chain(direct.map(ResourceLengthSource::length))
+        .chain(value.map(|(layout, proof)| ResourceLengthSource::value(layout, proof)))
+}
+
+struct ResourceLengthQuery<'a, I, F> {
+    sources: I,
+    proofs: Vec<(&'a Proof, usize)>,
+    measure: F,
+}
+
+impl<I: Iterator<Item = ResourceLengthSource>, F: Fn(&Proof, usize) -> u32> ResourceLengthQuery<'_, I, F> {
+    unsafe extern "C" fn next(context: Slot) -> ResourceLengthSource {
+        unsafe { frame::<Self>(context) }.sources.next().unwrap_or_default()
+    }
+
+    unsafe extern "C" fn field(source: ResourceLengthSource, component: usize) -> ResourceLengthField {
+        let proof = unsafe { &*source.proof.cast::<Proof>() };
+        let scalar = unsafe { source.layout.cast::<Ty>().as_ref() }
+            .map_or(Scalar::U32, |layout| layout.components[component].0);
+        ResourceLengthField { scalar: u32::from(scalar as u8),
+            domains: proof.domains.get(component).map_or(ptr::null(), borrow) }
+    }
+
+    unsafe extern "C" fn measure(context: Borrowed, proof: Borrowed, component: usize) -> u32 {
+        let query = unsafe { &*context.cast::<Self>() };
+        (query.measure)(unsafe { &*proof.cast::<Proof>() }, component)
+    }
+
+    unsafe extern "C" fn emit(context: Slot, proof: Borrowed, component: usize) {
+        let query = unsafe { frame::<Self>(context) };
+        // Sources and the optional selected snapshot live for the returned proof borrows.
+        query.proofs.push((unsafe { &*proof.cast::<Proof>() }, component));
+    }
+
+    fn run(&mut self, target: &IndexDomain, mode: ResourceLengthMode, initial: u32, selected: Option<&Proof>) -> u32 {
+        let host = ResourceLengthHost {
+            next: Self::next, field: Self::field, measure: Self::measure, emit: Self::emit,
+        };
+        unsafe { b_resource_lengths(borrow(target), mode, initial, selected.map_or(ptr::null(), borrow),
+            ptr::from_mut(self).cast(), host) }
+    }
+}
+
+pub(super) fn resource_lengths<'a>(
+    env: &'a std::collections::BTreeMap<String, Binding>, target: &IndexDomain, mode: ResourceLengthMode,
+    initial: u32, selected: Option<&'a Proof>, measure: impl Fn(&Proof, usize) -> u32,
+) -> (u32, Vec<(&'a Proof, usize)>) {
+    let mut query = ResourceLengthQuery { sources: env.values().flat_map(length_sources), proofs: Vec::new(), measure };
+    let bound = query.run(target, mode, initial, selected);
+    (bound, query.proofs)
+}
+
 struct LengthRelation<'a> {
     origins: [&'a [ValueIdentity]; 2],
     inputs: [super::domain_store::Iter<'a>; 2],
