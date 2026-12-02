@@ -1,6 +1,8 @@
 module bootstrap.function_body;
 import bootstrap.ownership_payload;
 import bootstrap.return_scope;
+import bootstrap.names;
+import bootstrap.proof_facts;
 
 extern "C" u32 loop_terminal_paths(address context,usize edges,LoopTerminalHost host) on cpu
     requires nonzero(host.bounded) requires nonzero(host.project) {
@@ -777,45 +779,102 @@ bool rebound_body(address nodes,address source,address stored,Slice body,address
 extern "C" u32 binding_rebound(address nodes,address source,address stored,Slice body,address name,u64 length) on cpu {return rebound_body(nodes,source,stored,body,name,length) ? 1 : 0;}
 
 
-void capture_expressions(read SignatureNode source,Slice list,ApplicationCaptureHost host) on cpu
-    requires nonzero(host.add_reference) {
+struct CaptureName {
+    NameBytes spelling;
+    NameBytes previous_binding;
+    Text source;
+    bool bound;
+    bool captured;
+};
+struct CaptureNames {
+    OrderedTree tree;
+    NameBytes active;
+};
+
+u64 capture_name_stride() on cpu { return size_of<OrderedNode>() + size_of<CaptureName>(); }
+
+extern "C" i32 order_capture_name(address key, address entry) on cpu {
+    return compare_name(unsafe_position<NameBytes>(key), unsafe_position<CaptureName>(entry).spelling);
+}
+
+address capture_name(read SignatureNode source, inout CaptureNames names, Text text) on cpu {
+    let bytes = binding_at(text.kind == 0 ? source.storage.source : source.storage.text, text.range.start);
+    let spelling = NameBytes(bytes, text.range.end - text.range.start);
+    let stride = capture_name_stride();
+    let tree = address_of(names.tree);
+    let place = ordered_tree_seek(tree, stride, address_of(spelling), c_function(order_capture_name));
+    if (place.entry != address()) { return place.entry; }
+    let entry = ordered_tree_insert_slot(tree, stride, place.parent, place.order);
+    unsafe_position<CaptureName>(entry) = CaptureName(spelling, NameBytes(address(), 0u64), text, false, false);
+    return entry;
+}
+
+void bind_capture(read SignatureNode source, inout CaptureNames names, Text text) on cpu {
+    let entry = capture_name(source, names, text);
+    if (!unsafe_position<CaptureName>(entry).bound) {
+        unsafe_position<CaptureName>(entry).previous_binding = names.active;
+        unsafe_position<CaptureName>(entry).bound = true;
+        names.active = unsafe_position<CaptureName>(entry).spelling;
+    }
+}
+
+void capture_reference(read SignatureNode source, inout CaptureNames names, Text text) on cpu {
+    let entry = capture_name(source, names, text);
+    if (!unsafe_position<CaptureName>(entry).bound && !unsafe_position<CaptureName>(entry).captured) {
+        unsafe_position<CaptureName>(entry).source = text;
+        unsafe_position<CaptureName>(entry).captured = true;
+    }
+}
+
+void restore_capture(inout CaptureNames names, NameBytes mark) on cpu {
+    let stride = capture_name_stride();
+    let tree = address_of(names.tree);
+    // Borrow spellings from the source image so tree growth cannot invalidate the binding chain.
+    while (names.active.bytes != mark.bytes || names.active.length != mark.length) {
+        let active = names.active;
+        let place = ordered_tree_seek(tree, stride, address_of(active), c_function(order_capture_name));
+        names.active = unsafe_position<CaptureName>(place.entry).previous_binding;
+        unsafe_position<CaptureName>(place.entry).bound = false;
+    }
+}
+
+void capture_expressions(read SignatureNode source,Slice list,inout CaptureNames names) on cpu {
     u64 index=0u64;
     while(index<list.count){
-        capture_expression(source,binding_member(source.storage.nodes,list,index),host);
+        capture_expression(source,binding_member(source.storage.nodes,list,index),names);
         index+=1u64;
     }
 }
-void capture_expression(read SignatureNode source,u64 offset,ApplicationCaptureHost host) on cpu
-    requires nonzero(host.add_reference) {
+void capture_expression(read SignatureNode source,u64 offset,inout CaptureNames names) on cpu {
     let expression=binding_node<ExprNode>(source.storage.nodes,offset);
     match(expression.kind){
-        ExprKind::Name(name){host.add_reference(host.context,name);}
+        ExprKind::Name(name){capture_reference(source,names,name);}
         ExprKind::Call(value){
-            host.add_reference(host.context,value.name);
-            capture_expressions(source,value.arguments,host);
+            capture_reference(source,names,value.name);
+            capture_expressions(source,value.arguments,names);
         }
         ExprKind::Invoke(value){
-            capture_expression(source,value.callee.offset,host);
-            capture_expressions(source,value.arguments,host);
+            capture_expression(source,value.callee.offset,names);
+            capture_expressions(source,value.arguments,names);
         }
-        ExprKind::Construct(value){capture_expressions(source,value.arguments,host);}
-        ExprKind::Specialize(value){capture_expressions(source,value.arguments,host);}
-        ExprKind::Cooperate(value){capture_expressions(source,value.arguments,host);}
-        ExprKind::Member(value){capture_expression(source,value.base.offset,host);}
-        ExprKind::Target(value){capture_expression(source,value.value.offset,host);}
-        ExprKind::Unary(value){capture_expression(source,value.value.offset,host);}
+        ExprKind::Construct(value){capture_expressions(source,value.arguments,names);}
+        ExprKind::Specialize(value){capture_expressions(source,value.arguments,names);}
+        ExprKind::Cooperate(value){capture_expressions(source,value.arguments,names);}
+        ExprKind::Member(value){capture_expression(source,value.base.offset,names);}
+        ExprKind::Target(value){capture_expression(source,value.value.offset,names);}
+        ExprKind::Unary(value){capture_expression(source,value.value.offset,names);}
         ExprKind::Index(value){
-            capture_expression(source,value.base.offset,host);
-            capture_expression(source,value.index.offset,host);
+            capture_expression(source,value.base.offset,names);
+            capture_expression(source,value.index.offset,names);
         }
         ExprKind::Binary(value){
-            capture_expression(source,value.left.offset,host);
-            capture_expression(source,value.right.offset,host);
+            capture_expression(source,value.left.offset,names);
+            capture_expression(source,value.right.offset,names);
         }
         ExprKind::Select(value){
-            capture_expression(source,value.condition.offset,host);
-            capture_expression(source,value.yes.offset,host);
-            capture_expression(source,value.no.offset,host);
+            capture_expression(source,value.condition.offset,names);
+            capture_expression(source,value.yes.offset,names);
+            capture_expression(source,value.no.offset,names);
         }
         ExprKind::Number(unused){}
         ExprKind::StaticU32(unused){}
@@ -823,77 +882,84 @@ void capture_expression(read SignatureNode source,u64 offset,ApplicationCaptureH
         ExprKind::FunctionRef(unused){}
     }
 }
-void capture_body(read SignatureNode source,Slice body,u64 mark,u64 active,ApplicationCaptureHost host) on cpu
-    requires nonzero(host.add_binding) requires nonzero(host.add_reference) requires nonzero(host.restore) {
-    u64 index=0u64;
-    u64 current=active;
-    while(index<body.count){
-        capture_statement(source,binding_member(source.storage.nodes,body,index),current,host);
-        index+=1u64;
+void capture_body(read SignatureNode source, Slice body, NameBytes mark, inout CaptureNames names) on cpu {
+    u64 index = 0u64;
+    while (index < body.count) {
+        capture_statement(source, binding_member(source.storage.nodes, body, index), names);
+        index += 1u64;
     }
-    if(current!=mark){host.restore(host.context,mark);}
+    restore_capture(names, mark);
 }
-void capture_statement(read SignatureNode source,u64 offset,inout u64 active,ApplicationCaptureHost host) on cpu
-    requires nonzero(host.add_binding) requires nonzero(host.add_reference) requires nonzero(host.restore) {
-    let statement=binding_node<StmtNode>(source.storage.nodes,offset);
+void capture_statement(read SignatureNode source, u64 offset, inout CaptureNames names) on cpu {
+    let statement = binding_node<StmtNode>(source.storage.nodes, offset);
+    let mark = names.active;
     match(statement.kind){
         StmtKind::Parallel(value){
             let domain=binding_node<ParallelNode>(source.storage.nodes,value.domain.offset);
-            host.add_reference(host.context,domain.dataset);
-            if(domain.count.present!=0){capture_expression(source,domain.count.value.offset,host);}
-            if(domain.selection.present!=0){capture_expression(source,domain.selection.value.offset,host);}
-            let nested=host.add_binding(host.context,value.name);
-            capture_body(source,value.body,active,nested,host);
+            capture_reference(source,names,domain.dataset);
+            if(domain.count.present!=0){capture_expression(source,domain.count.value.offset,names);}
+            if(domain.selection.present!=0){capture_expression(source,domain.selection.value.offset,names);}
+            bind_capture(source, names, value.name);
+            capture_body(source,value.body,mark,names);
         }
         StmtKind::Let(value){
-            capture_expression(source,value.value.offset,host);
-            active=host.add_binding(host.context,value.name);
+            capture_expression(source,value.value.offset,names);
+            bind_capture(source, names, value.name);
         }
-        StmtKind::Declare(value){active=host.add_binding(host.context,value.name);}
-        StmtKind::Expr(value){capture_expression(source,value.offset,host);}
+        StmtKind::Declare(value){bind_capture(source, names, value.name);}
+        StmtKind::Expr(value){capture_expression(source,value.offset,names);}
         StmtKind::Return(value){
-            if(value.present!=0){capture_expression(source,value.value.offset,host);}
+            if(value.present!=0){capture_expression(source,value.value.offset,names);}
         }
-        StmtKind::Seek(value){capture_expression(source,value.value.offset,host);}
+        StmtKind::Seek(value){capture_expression(source,value.value.offset,names);}
         StmtKind::Assign(value){
-            capture_expression(source,value.target.offset,host);
-            capture_expression(source,value.value.offset,host);
+            capture_expression(source,value.target.offset,names);
+            capture_expression(source,value.value.offset,names);
         }
         StmtKind::If(value){
-            capture_expression(source,value.condition.offset,host);
-            capture_body(source,value.yes,active,active,host);
-            capture_body(source,value.no,active,active,host);
+            capture_expression(source,value.condition.offset,names);
+            capture_body(source,value.yes,mark,names);
+            capture_body(source,value.no,mark,names);
         }
         StmtKind::Match(value){
-            capture_expression(source,value.value.offset,host);
+            capture_expression(source,value.value.offset,names);
             u64 index=0u64;
             while(index<value.arms.count){
                 let arm=binding_node<ArmNode>(source.storage.nodes,binding_member(source.storage.nodes,value.arms,index));
-                u64 nested=active;
-                if(arm.binding.present!=0){nested=host.add_binding(host.context,arm.binding.value);}
-                capture_body(source,arm.body,active,nested,host);
+                if (arm.binding.present != 0) { bind_capture(source, names, arm.binding.value); }
+                capture_body(source, arm.body, mark, names);
                 index+=1u64;
             }
         }
         StmtKind::While(value){
-            capture_expression(source,value.condition.offset,host);
-            capture_body(source,value.body,active,active,host);
+            capture_expression(source,value.condition.offset,names);
+            capture_body(source,value.body,mark,names);
         }
         StmtKind::For(value){
-            capture_expression(source,value.start.offset,host);
-            if(value.end.present!=0){capture_expression(source,value.end.value.offset,host);}
-            let nested=host.add_binding(host.context,value.name);
-            capture_body(source,value.body,active,nested,host);
+            capture_expression(source,value.start.offset,names);
+            if(value.end.present!=0){capture_expression(source,value.end.value.offset,names);}
+            bind_capture(source, names, value.name);
+            capture_body(source,value.body,mark,names);
         }
         StmtKind::Break(){}
         StmtKind::Continue(){}
         StmtKind::Phase(){}
     }
 }
-extern "C" void application_captures(SignatureNode statement,ApplicationCaptureHost host) on cpu
-    requires nonzero(host.add_binding) requires nonzero(host.add_reference) requires nonzero(host.restore) {
-    u64 active=0u64;
-    capture_statement(statement,statement.offset,active,host);
+extern "C" void application_captures(SignatureNode statement, address context,
+    cfn<void,address,Text> emit) on cpu requires nonzero(emit) {
+    CaptureNames names = CaptureNames(OrderedTree(address(), 0u64, 0u64, 0u64), NameBytes(address(), 0u64));
+    capture_statement(statement, statement.offset, names);
+    let stride = capture_name_stride();
+    let tree = address_of(names.tree);
+    FactCursor cursor = ordered_tree_cursor(tree, stride);
+    address entry = ordered_tree_step(tree, stride, address_of(cursor), 0);
+    while (entry != address()) {
+        let name = unsafe_position<CaptureName>(entry);
+        if (name.captured) { emit(context, name.source); }
+        entry = ordered_tree_step(tree, stride, address_of(cursor), 0);
+    }
+    fact_tree_clear(tree);
 }
 
 extern "C" AssignmentStep assignment_step(AssignmentCursor cursor,AssignmentFacts facts) on cpu {

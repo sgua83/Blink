@@ -4983,65 +4983,31 @@ pub(super) fn rebound(body:&Block,name:&str)->bool {
     (unsafe {source_binding_rebound(storage.nodes.cast_const(),storage.source.cast_const(),storage.text.cast_const(),body.source_slice(),name.as_ptr(),name.len())})!=0
 }
 
-#[repr(C)]
-struct ApplicationCaptureHost {
-    context: *mut c_void,
-    add_binding: unsafe extern "C" fn(*mut c_void, crate::syntax::wire::Text) -> usize,
-    add_reference: unsafe extern "C" fn(*mut c_void, crate::syntax::wire::Text),
-    restore: unsafe extern "C" fn(*mut c_void, usize),
-}
-
-struct ApplicationCaptures<'a> {
-    source: crate::syntax::SourceView<'a>,
-    bound: BTreeSet<&'a str>,
-    added: Vec<&'a str>,
-    names: BTreeSet<&'a str>,
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.function_body::application_captures"]
-    fn application_captures(statement: crate::syntax::wire::SignatureNode, host: ApplicationCaptureHost);
+    fn application_captures(
+        statement: crate::syntax::wire::SignatureNode,
+        context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, crate::syntax::wire::Text),
+    );
 }
 
-unsafe extern "C" fn bind_capture(context: *mut c_void, name: crate::syntax::wire::Text) -> usize {
-    let captures = unsafe { &mut *context.cast::<ApplicationCaptures<'_>>() };
-    let name = captures.source.text(name);
-    if captures.bound.insert(name) {
-        captures.added.push(name);
+struct CaptureOutput<'a> {
+    source: crate::syntax::SourceView<'a>,
+    names: Vec<&'a str>,
+}
+
+unsafe extern "C" fn captured_name(context: *mut c_void, name: crate::syntax::wire::Text) {
+    let output = unsafe { &mut *context.cast::<CaptureOutput<'_>>() };
+    output.names.push(output.source.text(name));
+}
+
+fn captured_names(statement: &Stmt) -> Vec<&str> {
+    let mut output = CaptureOutput { source: statement.source_view(), names: Vec::new() };
+    unsafe {
+        application_captures(statement.signature_node(), ptr::from_mut(&mut output).cast(), captured_name);
     }
-    captures.added.len()
-}
-
-unsafe extern "C" fn reference_capture(context: *mut c_void, name: crate::syntax::wire::Text) {
-    let captures = unsafe { &mut *context.cast::<ApplicationCaptures<'_>>() };
-    let name = captures.source.text(name);
-    if !captures.bound.contains(name) {
-        captures.names.insert(name);
-    }
-}
-
-unsafe extern "C" fn restore_capture(context: *mut c_void, mark: usize) {
-    let captures = unsafe { &mut *context.cast::<ApplicationCaptures<'_>>() };
-    for name in captures.added.drain(mark..) {
-        captures.bound.remove(name);
-    }
-}
-
-fn captured_names(statement: &Stmt) -> BTreeSet<&str> {
-    let mut captures = ApplicationCaptures {
-        source: statement.source_view(),
-        bound: BTreeSet::new(),
-        added: Vec::new(),
-        names: BTreeSet::new(),
-    };
-    let host = ApplicationCaptureHost {
-        context: ptr::from_mut(&mut captures).cast(),
-        add_binding: bind_capture,
-        add_reference: reference_capture,
-        restore: restore_capture,
-    };
-    unsafe { application_captures(statement.signature_node(), host) };
-    captures.names
+    output.names
 }
 
 // 函数出口已要求完整拥有值；局部条件与Place一样不进入模块接口。

@@ -217,6 +217,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     &["artifact_encoding", "spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
                 }
                 "pe" => &["coff_read", "combine"],
+                "function_body" => &["names", "proof_facts"],
                 "parser" => &["unicode_scalar", "lexer", "ast_storage"],
                 _ => &[],
             };
