@@ -409,11 +409,6 @@ extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, In
     return nested == 0 ? relative : emitter.add(emitter.context, parent, relative);
 }
 
-extern "C" usize reference_component_key(usize offset, u32 word, IndexedOffsetEmitter emitter)
-    on cpu requires nonzero(emitter.constant_word) requires nonzero(emitter.add) {
-    if (word == 0) { return offset; }
-    return emitter.add(emitter.context, offset, emitter.constant_word(emitter.context, word));
-}
 
 extern "C" SelectedComponents select_indexed_components(
     usize index, usize count, u32 paired, ComponentEmitter emitter
@@ -431,6 +426,47 @@ extern "C" SelectedComponents select_indexed_components(
         ordinal += 1u64;
     }
     return selected;
+}
+
+extern "C" IndexedMemoryPlan plan_indexed_memory(IndexedMemoryBase base, usize offset, u32 byte, IndexedMemoryEmitter emitter) on cpu
+    requires nonzero(emitter.offset_emitter.add) requires nonzero(emitter.offset_emitter.constant_word)
+    requires nonzero(emitter.select) {
+    IndexedOffsetEmitter host = emitter.offset_emitter;
+    IndexedMemoryPlan plan = IndexedMemoryPlan(offset, 0u64, array<usize,2>(0u64, 0u64), byte, IndexedMemorySource::Dataset);
+    if (base == IndexedMemoryBase::Dataset) { return plan; }
+    if (base == IndexedMemoryBase::Tile) {
+        plan.source = IndexedMemorySource::Tile;
+    } else if (base == IndexedMemoryBase::View) {
+        plan.source = IndexedMemorySource::View;
+    } else if (base == IndexedMemoryBase::Application) {
+        plan.source = IndexedMemorySource::Application;
+    } else if (base == IndexedMemoryBase::Components) {
+        usize key = offset;
+        if (byte != 0) {
+            key = host.add(host.context, offset, host.constant_word(host.context, byte));
+        }
+        plan.registers = emitter.select(host.context, key).registers;
+        plan.reference_index = host.constant_word(host.context, 0);
+        plan.offset = plan.reference_index;
+        plan.byte = 0;
+        plan.source = IndexedMemorySource::SelectedView;
+    } else {
+        plan.reference_index = host.constant_word(host.context, 0);
+        if (base == IndexedMemoryBase::Contiguous) {
+            plan.source = IndexedMemorySource::ReferenceView;
+        } else if (base == IndexedMemoryBase::External) {
+            plan.source = IndexedMemorySource::Pointer;
+        } else {
+            plan.source = IndexedMemorySource::BorrowedPointer;
+        }
+    }
+    return plan;
+}
+
+extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
+    cfn<u32,address,usize> ensures memory(read) component_word) on cpu
+    requires nonzero(component_word) {
+    return component_word(layout, first_slot - storage_start) + byte;
 }
 
 MatrixOperand read_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,0); }

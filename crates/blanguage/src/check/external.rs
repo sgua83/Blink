@@ -51,7 +51,14 @@ impl Builder<'_> {
             CallReferenceNeed::Application=>{let Place::ApplicationElement{handle,identity,index,stride,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let components=place.ty().components.iter().zip(words).map(|(&(scalar,_),&word)|(scalar,word));let(address,index,stride)=self.application_memory(*handle,*identity,*index,*stride,expose_writes,None,components,span)?;result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address,index,stride:ElementStride::Constant(u64::from(stride))}),offset:None,word:words[0]});},
             CallReferenceNeed::View=>{let Place::ViewElement{address,index,stride,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address:*address,index:*index,stride:*stride}),offset:None,word:words[0]});},
             CallReferenceNeed::IndexedReference=>{let Place::Indexed{base,offset,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let scalar=place.ty().components[0].0;let(source,offset,word)=self.array_memory(base,*offset,words[0],scalar,expose_writes,span)?;result=Some(CallReference{storage:CallStorage::Indexed(source),offset:Some(offset),word});},
-            CallReferenceNeed::IndexedLocal=>{let Place::Indexed{base,offset,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let(Place::Local(_,_,storage)|Place::ReadOnlyLocal(_,_,storage,_))=&**base else{unsafe{std::hint::unreachable_unchecked()}};result=Some(CallReference{storage:CallStorage::Local{base:storage.start,len:storage.len()},offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
+            CallReferenceNeed::IndexedLocal=>{
+                let (base, offset, words) = place.indexed_parts();
+                let (storage, word) = self.indexed_local_word(base, words[0]);
+                result = Some(CallReference {
+                    storage: CallStorage::Local { base: storage.start, len: storage.len() },
+                    offset: Some(offset), word,
+                });
+            },
             CallReferenceNeed::IndexedElement=>{let Place::Indexed{offset,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let(binding,index)=element.unwrap();result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::Data{binding,index}),offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
             CallReferenceNeed::IndexedApplication=>{let Place::Indexed{base,offset,words,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let Place::ApplicationElement{handle,identity,index,stride,..}=&**base else{unsafe{std::hint::unreachable_unchecked()}};let components=place.ty().components.iter().zip(words).map(|(&(scalar,_),&word)|(scalar,word));let(address,index,stride)=self.application_memory(*handle,*identity,*index,*stride,expose_writes,Some(*offset),components,span)?;result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address,index,stride:ElementStride::Constant(u64::from(stride))}),offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
             CallReferenceNeed::IndexedView=>{let Place::Indexed{base,offset,..}=place else{unsafe{std::hint::unreachable_unchecked()}};let Place::ViewElement{address,index,stride,..}=&**base else{unsafe{std::hint::unreachable_unchecked()}};result=Some(CallReference{storage:CallStorage::Indexed(IndexedSource::View{address:*address,index:*index,stride:*stride}),offset:Some(*offset),word:first_reference_word(place,&self.locals)});},
@@ -217,9 +224,7 @@ fn reference_word_source<'a>(place: &'a Place, locals: &'a BTreeMap<usize, Ty>) 
         }
         Place::Indexed { base, words, .. } => {
             let first = match &**base {
-                Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _) => {
-                    locals[&storage.end].components[slots[0] - storage.start].1
-                }
+                Place::Local(..) | Place::ReadOnlyLocal(..) => array::indexed_local_byte(base, locals, 0),
                 _ => 0,
             };
             ReferenceWords::Physical(words, first)

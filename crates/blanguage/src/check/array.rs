@@ -325,8 +325,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.operator_types::join_vector_offset"]
     fn join_vector_offset(nested: u32, parent: Reg, relative: Reg, emitter: IndexedOffsetEmitter) -> Reg;
 
-    #[link_name = "bootstrap.operator_types::reference_component_key"]
-    fn reference_component_key(offset: Reg, word: u32, emitter: IndexedOffsetEmitter) -> Reg;
+
 }
 
 unsafe extern "C" fn local_component_word(context: *const c_void, component: usize) -> u32 {
@@ -498,6 +497,65 @@ unsafe extern "C" fn store_local_value(context: *mut c_void, slot: usize, regist
 unsafe extern "C" fn initialize_local_value(context: *mut c_void) {
     let state = unsafe { &mut *context.cast::<LocalValueStorage<'_, '_>>() };
     state.builder.initialize(state.place);
+}
+
+
+#[repr(u32)]
+enum IndexedMemoryBase { Dataset, Tile, View, Application, Contiguous, External, Borrowed, Components }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum IndexedMemorySource { Dataset, Tile, View, Application, ReferenceView, Pointer, BorrowedPointer, SelectedView }
+
+#[repr(C)]
+struct IndexedMemoryPlan {
+    offset: Reg,
+    reference_index: Reg,
+    registers: [Reg; 2],
+    byte: u32,
+    source: IndexedMemorySource,
+}
+
+#[repr(C)]
+struct IndexedMemoryEmitter {
+    offset_emitter: IndexedOffsetEmitter,
+    select: unsafe extern "C" fn(*mut c_void, Reg) -> SelectedComponents,
+}
+
+struct IndexedReferenceEmission<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    base: &'a Place,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types::plan_indexed_memory"]
+    fn plan_indexed_memory(base: IndexedMemoryBase, offset: Reg, byte: u32,
+        emitter: IndexedMemoryEmitter) -> IndexedMemoryPlan;
+
+    #[link_name = "bootstrap.operator_types::indexed_local_byte"]
+    fn local_byte(first_slot: usize, storage_start: usize, byte: u32,
+        layout: *const c_void, component_word: unsafe extern "C" fn(*const c_void, usize) -> u32) -> u32;
+}
+
+unsafe extern "C" fn indexed_memory_add(context: *mut c_void, base: Reg, relative: Reg) -> Reg {
+    let state = unsafe { &mut *context.cast::<IndexedReferenceEmission<'_, '_>>() };
+    emit_index_add(state.builder, base, relative)
+}
+
+unsafe extern "C" fn indexed_memory_constant(context: *mut c_void, word: u32) -> Reg {
+    let state = unsafe { &mut *context.cast::<IndexedReferenceEmission<'_, '_>>() };
+    state.builder.constant(Scalar::U32, Bits::from(word)).regs[0]
+}
+
+unsafe extern "C" fn indexed_memory_select(context: *mut c_void, key: Reg) -> SelectedComponents {
+    let state = unsafe { &mut *context.cast::<IndexedReferenceEmission<'_, '_>>() };
+    let Place::Reference { address: ReferenceAddress::Components(addresses), words, .. } = state.base else { unreachable!() };
+    SelectedComponents { registers: ComponentChoices::Addresses(words, addresses).select(state.builder, key) }
+}
+
+pub(super) fn indexed_local_byte(base: &Place, locals: &BTreeMap<usize, Ty>, byte: u32) -> u32 {
+    let (Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _)) = base else { unreachable!() };
+    unsafe { local_byte(slots[0], storage.start, byte, std::ptr::from_ref(&locals[&storage.end]).cast(), local_component_word) }
 }
 
 impl Builder<'_> {
@@ -753,53 +811,69 @@ impl Builder<'_> {
         Place::Indexed { ty, initialization, locations, base, offset, words: vec![0] }
     }
     pub(super) fn array_memory(&mut self, base: &Place, offset: Reg, word: u32, scalar: Scalar, write: bool, span: Span) -> Result<(IndexedSource, Reg, u32)> {
-        if let Place::Reference { address: ReferenceAddress::Components(addresses), words, .. } = base {
-            let selected = unsafe { reference_component_key(offset, word, IndexedOffsetEmitter::new(self)) };
-            let address = ComponentChoices::Addresses(words, addresses).select(self, selected);
-            let zero = self.constant(Scalar::U32, 0).regs[0];
-            return Ok((IndexedSource::View { address, index: zero, stride: ElementStride::Constant(0) }, zero, 0));
-        }
-        let source = match base {
-            Place::Reference { address, .. } => {
-                let zero=self.constant(Scalar::U32,0).regs[0];
-                address.source_at(0,zero).0
-            },
-            Place::ApplicationElement {
-                handle,
-                identity,
-                index,
-                stride,
-                ..
-            } => {
-                let(address,index,stride)=self.application_memory(*handle,*identity,*index,*stride,write,Some(offset),[(scalar,word)],span)?;
-                IndexedSource::View{address,index,stride:ElementStride::Constant(u64::from(stride))}
-            },
-            Place::Element { binding, index, .. } => IndexedSource::Data {
-                binding: *binding,
-                index: *index,
-            },
-            Place::ViewElement {
-                address,
-                index,
-                stride,
-                ..
-            } => IndexedSource::View {
-                address: *address,
-                index: *index,
-                stride: *stride,
-            },
-            Place::TileElement { tile, index, .. } => IndexedSource::Tile {
-                tile: *tile,
-                index: *index,
+        let kind = match base {
+            Place::Element { .. } => IndexedMemoryBase::Dataset,
+            Place::TileElement { .. } => IndexedMemoryBase::Tile,
+            Place::ViewElement { .. } => IndexedMemoryBase::View,
+            Place::ApplicationElement { .. } => IndexedMemoryBase::Application,
+            Place::Reference { address, .. } => match address {
+                ReferenceAddress::Contiguous(_) => IndexedMemoryBase::Contiguous,
+                ReferenceAddress::External { .. } => IndexedMemoryBase::External,
+                ReferenceAddress::Borrowed { .. } => IndexedMemoryBase::Borrowed,
+                ReferenceAddress::Components(_) => IndexedMemoryBase::Components,
             },
             _ => unreachable!(),
         };
-        Ok((source, offset, word))
+        let mut state = IndexedReferenceEmission { builder: self, base };
+        let emitter = IndexedMemoryEmitter {
+            offset_emitter: IndexedOffsetEmitter {
+                context: std::ptr::from_mut(&mut state).cast(),
+                add: indexed_memory_add, constant_word: indexed_memory_constant,
+            },
+            select: indexed_memory_select,
+        };
+        let plan = unsafe { plan_indexed_memory(kind, offset, word, emitter) };
+        let source = match plan.source {
+            IndexedMemorySource::Dataset => {
+                let Place::Element { binding, index, .. } = base else { unreachable!() };
+                IndexedSource::Data { binding: *binding, index: *index }
+            }
+            IndexedMemorySource::Tile => {
+                let Place::TileElement { tile, index, .. } = base else { unreachable!() };
+                IndexedSource::Tile { tile: *tile, index: *index }
+            }
+            IndexedMemorySource::View => {
+                let Place::ViewElement { address, index, stride, .. } = base else { unreachable!() };
+                IndexedSource::View { address: *address, index: *index, stride: *stride }
+            }
+            IndexedMemorySource::Application => {
+                let Place::ApplicationElement { handle, identity, index, stride, .. } = base else { unreachable!() };
+                let (address, index, stride) = self.application_memory(
+                    *handle, *identity, *index, *stride, write, Some(plan.offset), [(scalar, plan.byte)], span,
+                )?;
+                IndexedSource::View { address, index, stride: ElementStride::Constant(u64::from(stride)) }
+            }
+            IndexedMemorySource::ReferenceView => {
+                let Place::Reference { address: ReferenceAddress::Contiguous(address), .. } = base else { unreachable!() };
+                IndexedSource::View { address: *address, index: plan.reference_index, stride: ElementStride::Constant(0) }
+            }
+            IndexedMemorySource::Pointer => {
+                let Place::Reference { address: ReferenceAddress::External { address, .. }, .. } = base else { unreachable!() };
+                IndexedSource::Pointer { address: *address, index: plan.reference_index, stride: 0, aliases: Vec::new() }
+            }
+            IndexedMemorySource::BorrowedPointer => {
+                let Place::Reference { address: ReferenceAddress::Borrowed { address, borrow, .. }, .. } = base else { unreachable!() };
+                IndexedSource::Pointer { address: *address, index: plan.reference_index, stride: 0, aliases: borrow.aliases(&|_| true) }
+            }
+            IndexedMemorySource::SelectedView => IndexedSource::View {
+                address: plan.registers, index: plan.reference_index, stride: ElementStride::Constant(0),
+            },
+        };
+        Ok((source, plan.offset, plan.byte))
     }
+
     pub(super) fn indexed_local_word(&self, base: &Place, word: u32) -> (std::ops::Range<usize>, u32) {
-        let (Place::Local(_, slots, storage) | Place::ReadOnlyLocal(_, slots, storage, _)) = base
-        else { unreachable!() };
-        let first = self.locals[&storage.end].components[slots[0] - storage.start].1;
-        (storage.clone(), first + word)
+        let (Place::Local(_, _, storage) | Place::ReadOnlyLocal(_, _, storage, _)) = base else { unreachable!() };
+        (storage.clone(), indexed_local_byte(base, &self.locals, word))
     }
 }

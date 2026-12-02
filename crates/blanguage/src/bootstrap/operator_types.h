@@ -127,8 +127,6 @@ struct IndexedOffsetEmitter {
 };
 extern "C" usize join_vector_offset(u32 nested, usize parent, usize relative, IndexedOffsetEmitter emitter)
     on cpu requires nonzero(emitter.add);
-extern "C" usize reference_component_key(usize offset, u32 word, IndexedOffsetEmitter emitter)
-    on cpu requires nonzero(emitter.constant_word) requires nonzero(emitter.add);
 
 // The caller keeps the actual component sources alive until this synchronous lowering returns.
 struct ComponentChoice { u32 key; array<usize,2> registers; };
@@ -141,6 +139,20 @@ struct ComponentEmitter {
 };
 extern "C" SelectedComponents select_indexed_components(usize index, usize count, u32 paired, ComponentEmitter emitter) on cpu
     requires nonzero(emitter.choice) requires nonzero(emitter.equal) requires nonzero(emitter.select);
+
+enum IndexedMemoryBase:u32 { Dataset=0; Tile=1; View=2; Application=3; Contiguous=4; External=5; Borrowed=6; Components=7; };
+enum IndexedMemorySource:u32 { Dataset=0; Tile=1; View=2; Application=3; ReferenceView=4; Pointer=5; BorrowedPointer=6; SelectedView=7; };
+struct IndexedMemoryPlan { usize offset; usize reference_index; array<usize,2> registers; u32 byte; IndexedMemorySource source; };
+struct IndexedMemoryEmitter {
+    IndexedOffsetEmitter offset_emitter;
+    cfn<SelectedComponents,address,usize> select;
+};
+extern "C" IndexedMemoryPlan plan_indexed_memory(IndexedMemoryBase base, usize offset, u32 byte, IndexedMemoryEmitter emitter) on cpu
+    requires nonzero(emitter.offset_emitter.add) requires nonzero(emitter.offset_emitter.constant_word)
+    requires nonzero(emitter.select);
+extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byte, address layout,
+    cfn<u32,address,usize> ensures memory(read) component_word) on cpu
+    requires nonzero(component_word);
 
 // The f32 arithmetic IDs agree with binary_instruction.
 enum MatrixAction:u32 { Copy=0; Add=1; Subtract=2; Multiply=3; Divide=4; Negate=5; Constant=6; };
