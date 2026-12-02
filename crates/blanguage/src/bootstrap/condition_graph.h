@@ -341,14 +341,3 @@ extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofC
  requires nonzero(host.begin) requires nonzero(host.input) requires nonzero(host.merge_input) requires nonzero(host.keep_origin)
  requires nonzero(host.domain) requires nonzero(host.direct) requires nonzero(host.common) requires nonzero(host.derived);
 
-struct ProofOutputShape { usize addresses; usize views; usize origins; usize domains; };
-struct ProofOutputHost {
- cfn<void,address,usize> bind_address;
- cfn<void,address,usize> bind_view;
- cfn<void,address,usize> origins;
- cfn<void,address,usize> domains;
- cfn<void,address> conditions;
-};
-extern "C" void bind_output_proof(address context,ProofOutputShape shape,ProofOutputHost host) on cpu
- requires nonzero(host.bind_address) requires nonzero(host.bind_view)
- requires nonzero(host.origins) requires nonzero(host.domains) requires nonzero(host.conditions);

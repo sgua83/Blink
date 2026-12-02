@@ -3,7 +3,7 @@
 use super::facts;
 use super::{
     CallBindings, Clause, Condition, ConditionSlots, Fact, Facts, IndexDomain, OutputBindings, Proof, Value, ValueIdentity,
-    internal_conflicts, map_domain, output_identity,
+    internal_conflicts,
 };
 use std::{
     ffi::c_void,
@@ -230,64 +230,60 @@ impl Clause {
 }
 
 #[repr(C)]
-struct ProofOutputShape {
+struct ProofOutputFields<'a> {
+    origins: *const super::OriginRows,
+    mapped_origins: *mut super::OriginRows,
+    domains: *const super::Domains,
+    mapped_domains: *mut super::Domains,
+    domain_count: usize,
+    registers: *const super::Reg,
+    register_count: usize,
     addresses: usize,
     views: usize,
-    origins: usize,
-    domains: usize,
+    bindings: &'a OutputBindings,
 }
 
 #[repr(C)]
 struct ProofOutputHost {
     address: unsafe extern "C" fn(Slot, usize),
     view: unsafe extern "C" fn(Slot, usize),
-    origins: unsafe extern "C" fn(Slot, usize),
-    domains: unsafe extern "C" fn(Slot, usize),
+    capture_numeric: unsafe extern "C" fn(Slot, usize),
     conditions: unsafe extern "C" fn(Slot),
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::bind_output_proof"]
-    fn source_bind_output_proof(slot: Slot, shape: ProofOutputShape, host: ProofOutputHost);
+    #[link_name = "bootstrap.output_bindings::bind_output_proof"]
+    fn source_bind_output_proof(slot: Slot, fields: ProofOutputFields<'_>, host: ProofOutputHost);
 }
 
 struct ProofOutput<'a> {
     source: &'a Proof,
     capture: Option<&'a Value>,
     bindings: &'a OutputBindings,
-    result: Proof,
+    addresses: &'a mut Vec<Option<super::address::Identity>>,
+    views: &'a mut Vec<super::view::Borrow>,
+    ranges: &'a mut Vec<super::ScalarRanges>,
+    nonzero: &'a mut Vec<bool>,
+    conditions: &'a mut ConditionSlots,
 }
 
 unsafe extern "C" fn bind_output_address(slot: Slot, component: usize) {
     let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    ctx.result.addresses.push(ctx.source.addresses[component].as_ref().map(|value| value.output_bound(ctx.bindings)));
+    ctx.addresses.push(ctx.source.addresses[component].as_ref().map(|value| value.output_bound(ctx.bindings)));
 }
 
 unsafe extern "C" fn bind_output_view(slot: Slot, component: usize) {
     let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    ctx.result.views.push(ctx.source.views[component].output_bound(ctx.bindings));
+    ctx.views.push(ctx.source.views[component].output_bound(ctx.bindings));
 }
 
-unsafe extern "C" fn bind_output_origins(slot: Slot, component: usize) {
+unsafe extern "C" fn capture_output_numeric(slot: Slot, component: usize) {
     let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    let source = ctx.source.origins.get(component).map(|row| row.as_slice()).unwrap_or_default();
-    let mut origins: super::OriginList = source.iter().map(|&id| output_identity(id, ctx.bindings)).collect();
     if let Some(value) = ctx.capture {
-        if origins.is_empty() {
-            origins.push(output_identity(ValueIdentity::Register(value.regs[component]), ctx.bindings));
-        }
         let (range, nonzero) = value.component_numeric_facts(component);
-        ctx.result.ranges.push(range);
-        ctx.result.nonzero.push(nonzero);
+        ctx.ranges.push(range);
+        ctx.nonzero.push(nonzero);
     }
-    ctx.result.origins.push(origins);
-}
-
-unsafe extern "C" fn bind_output_domains(slot: Slot, component: usize) {
-    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    ctx.result.domains.push(ctx.source.domains[component].iter().map(|&domain| {
-        map_domain(domain, &|id| output_identity(id, ctx.bindings))
-    }).collect());
 }
 
 unsafe extern "C" fn capture_output_condition(context: Borrowed, component: usize) -> Slot {
@@ -297,48 +293,65 @@ unsafe extern "C" fn capture_output_condition(context: Borrowed, component: usiz
 
 unsafe extern "C" fn bind_output_conditions(slot: Slot) {
     let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    let output = &mut ctx.result.conditions;
     unsafe {
         if let Some(value) = ctx.capture {
-            rename_captured_conditions(output, value.regs.len(), ptr::from_ref(value).cast(),
+            rename_captured_conditions(ctx.conditions, value.regs.len(), ptr::from_ref(value).cast(),
                 capture_output_condition, ctx.bindings);
         } else {
-            rename_condition_slots(output, &ctx.source.conditions, ctx.bindings);
+            rename_condition_slots(ctx.conditions, &ctx.source.conditions, ctx.bindings);
         }
     }
 }
 
 pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, bindings: &OutputBindings) -> Proof {
-    let shape = ProofOutputShape {
-        addresses: source.addresses.len(),
-        views: source.views.len(),
-        origins: capture.map_or(source.origins.len(), |value| value.regs.len()),
-        domains: source.domains.len(),
-    };
+    let domain_count = source.domains.len();
+    let (registers, register_count) = capture.map_or((ptr::null(), 0), |value| {
+        (value.regs.as_ptr(), value.regs.len())
+    });
     let (ranges, nonzero) = match capture {
-        Some(value) => (Vec::with_capacity(value.regs.len()), Vec::with_capacity(value.regs.len())),
+        Some(_) => (Vec::with_capacity(register_count), Vec::with_capacity(register_count)),
         None => (source.ranges.clone(), source.nonzero.clone()),
     };
-    let result = Proof {
+    let mut result = Proof {
         ranges,
         nonzero,
-        addresses: Vec::with_capacity(shape.addresses),
-        views: Vec::with_capacity(shape.views),
+        addresses: Vec::with_capacity(source.addresses.len()),
+        views: Vec::with_capacity(source.views.len()),
         origins: super::OriginRows::new(),
-        domains: Vec::with_capacity(shape.domains),
+        domains: Vec::with_capacity(domain_count),
         conditions: ConditionSlots::new(),
     };
-    let mut ctx = ProofOutput { source, capture, bindings, result };
+    let fields = ProofOutputFields {
+        origins: &source.origins,
+        mapped_origins: &mut result.origins,
+        domains: source.domains.as_ptr(),
+        mapped_domains: result.domains.as_mut_ptr(),
+        domain_count,
+        registers,
+        register_count,
+        addresses: source.addresses.len(),
+        views: source.views.len(),
+        bindings,
+    };
+    let mut ctx = ProofOutput {
+        source, capture, bindings,
+        addresses: &mut result.addresses,
+        views: &mut result.views,
+        ranges: &mut result.ranges,
+        nonzero: &mut result.nonzero,
+        conditions: &mut result.conditions,
+    };
     unsafe {
-        source_bind_output_proof(ptr::from_mut(&mut ctx).cast(), shape, ProofOutputHost {
+        source_bind_output_proof(ptr::from_mut(&mut ctx).cast(), fields, ProofOutputHost {
             address: bind_output_address,
             view: bind_output_view,
-            origins: bind_output_origins,
-            domains: bind_output_domains,
+            capture_numeric: capture_output_numeric,
             conditions: bind_output_conditions,
-        })
-    };
-    ctx.result
+        });
+        // Blink initializes every domain tree before transferring the output to Rust.
+        result.domains.set_len(domain_count);
+    }
+    result
 }
 
 struct CallProjection<'a, P, N, R> {
