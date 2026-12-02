@@ -258,18 +258,6 @@ struct ArithmeticIndexHost {
  cfn<u32,address,IndexOutput,IndexFields> ensures memory(read) contains;
 };
 struct ComparisonDomain {u32 present;u32 common;address original;};
-struct ValueConditionInput {InternalScalar scalar;ProofComponentInput component;u32 base_cases;u32 nonzero;};
-enum ValueConditionOutput:u32 {BooleanFalse=0;BooleanTrue=1;Zero=2;NonZero=3;Minimum=4;Maximum=5;};
-enum ValueConditionFinish:u32 {Impossible=0;Base=1;Facts=2;};
-struct ValueConditionHost {
- cfn<ComparisonDomain,address> next;
- cfn<void,address,u32,address> domain;
- cfn<void,address,u32,ValueConditionOutput,u64> emit;
- cfn<void,address,u32,ValueConditionFinish> finish;
-};
-extern "C" void value_condition(address context,ValueConditionInput input,ValueConditionHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.domain) requires nonzero(host.emit) requires nonzero(host.finish);
-
 struct ProofFactsInput {
  InternalScalar scalar;address scalar_ref;address primary;usize origins;usize ranges;
  u32 mode;u32 nonzero;u32 constant;u64 bits;u32 numeric_only;
