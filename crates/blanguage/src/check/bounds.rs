@@ -2171,22 +2171,7 @@ impl Clause {
         condition_graph::rename_outputs(roots, bindings)
     }
     pub(super) fn selection(index: ownership::ApplicationIndex, element: usize) -> Self {
-        match index {
-            ownership::ApplicationIndex::Constant(index) => {
-                if index as usize == element {
-                    Self::default()
-                } else {
-                    Self::impossible()
-                }
-            }
-            ownership::ApplicationIndex::Value(identity,_) => Self::facts(
-                [
-                    Fact::Minimum(identity, Scalar::U32, element as Bits),
-                    Fact::Maximum(identity, Scalar::U32, element as Bits),
-                ]
-                .into(),
-            ),
-        }
+        selection_proof::selector_clause(&index, element)
     }
     pub(super) fn select_read_path(left: &Self, right: &Self, left_proven: bool) -> Option<Self> {
         use std::{ffi::c_void, ptr::NonNull};
@@ -2881,50 +2866,6 @@ impl Builder<'_> {
         place: &Place,
         registers: Option<&[Reg]>,
     ) -> Option<Proof> {
-        fn collect(
-            positions: &[&Position],
-            owner: &[Position],
-            selections: &[(ownership::ApplicationIndex, usize)],
-            path: Clause,
-            choices: &mut Vec<(Vec<usize>, Clause)>,
-        ) -> Option<()> {
-            let mut components = Vec::with_capacity(positions.len());
-            let mut unresolved = None;
-            for position in positions {
-                let mut position = *position;
-                loop {
-                    if let Some(component) = owner.iter().position(|candidate| candidate == position) {
-                        components.push(component);
-                        break;
-                    }
-                    let Position::Indexed(elements, index) = position else {
-                        return None;
-                    };
-                    if let Some((_, selected)) = selections.iter().find(|(selected, _)| selected == index) {
-                        // 同一实际下标必须同时存在于本次读取的各分量候选中。
-                        let Some(element) = elements.get(*selected) else { return Some(()); };
-                        position = element;
-                    } else {
-                        unresolved = Some((elements, *index));
-                        break;
-                    }
-                }
-                if unresolved.is_some() { break; }
-            }
-            if let Some((elements, index)) = unresolved {
-                for i in 0..elements.len() {
-                    let mut selections = selections.to_vec();
-                    selections.push((index, i));
-                    collect(
-                        positions, owner, &selections,
-                        Clause::both(&path, &Clause::selection(index, i)), choices,
-                    )?;
-                }
-            } else {
-                choices.push((components, path));
-            }
-            Some(())
-        }
         let positions = place.owned_positions()?;
         if positions.is_empty() {
             return None;
@@ -2935,23 +2876,13 @@ impl Builder<'_> {
                 return None;
             }
             let owner_positions = self.positions(&owner);
-            let mut choices = Vec::new();
-            collect(&positions.iter().collect::<Vec<_>>(), &owner_positions, &[], Clause::default(), &mut choices)?;
+            let choices = selection_proof::collect_owned(&positions, &owner_positions)?;
             Some((name.clone(), owner.ty().clone(), choices))
         })?;
         let environment = environment_facts(&self.env);
         let (proof, _, _) = self.env.get_mut(&name)?.proof_storage()?;
         if registers.is_some() {
-            proof.origins.resize(source.components.len());
-            for (components, _) in &choices {
-                for component in components {
-                    if proof.origins[*component].is_empty() {
-                        let register = self.registers.len();
-                        self.registers.push(source.components[*component].0);
-                        proof.origins[*component].push(ValueIdentity::Register(register));
-                    }
-                }
-            }
+            selection_proof::fill_owned_origins(proof, &source, &choices, &mut self.registers);
         }
         let (result, path) = selection_proof::run(
             &self.path, environment, proof, &source, place.ty(),

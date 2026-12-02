@@ -391,18 +391,6 @@ extern "C" void rename_output_graph(address context,address bindings,OutputRenam
     requires nonzero(host.root) requires nonzero(host.emit);
 
 
-struct AggregateProofHost {
- cfn<void,address,usize> project;
- cfn<void,address> relate;
- cfn<u32,address> required;
- cfn<void,address,usize> refine;
- cfn<void,address> join;
-};
-extern "C" void select_aggregate_proof(address context,usize choices,usize components,u32 publish,AggregateProofHost host) on cpu
- requires nonzero(host.project) requires nonzero(host.relate) requires nonzero(host.required)
- requires nonzero(host.refine) requires nonzero(host.join);
-
-
 enum ProofDomainKind:u32 { Other=0; FixedLength=1; ResourceLength=2; KnownBits=3; Numeric=4; };
 struct ProofDomainView { ProofDomainKind kind; u64 value; };
 struct ProofDomainHost {

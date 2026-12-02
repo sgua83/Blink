@@ -587,11 +587,22 @@ unsafe extern "C" fn prepare_branch_component(context: Slot, component: usize) -
 
 fn refine_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], mode: BranchProofMode,
     solution: BranchSolution) {
-    let origins = &mut proof.origins;
     let width = match mode {
         BranchProofMode::Registers => registers.len(),
-        BranchProofMode::Existing | BranchProofMode::Length => origins.len(),
+        BranchProofMode::Existing | BranchProofMode::Length => proof.origins.len(),
     };
+    apply_branch_proof(proof, ty, registers, width, mode, solution);
+}
+
+pub(super) fn refine_selected(proof: &mut Proof, ty: &Ty, required: &RequiredFacts) {
+    let width = proof.origins.len().min(ty.components.len());
+    let solution = BranchSolution { facts: &required.facts, roots: &required.roots };
+    apply_branch_proof(proof, ty, &[], width, BranchProofMode::Existing, solution);
+}
+
+fn apply_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], width: usize, mode: BranchProofMode,
+    solution: BranchSolution) {
+    let origins = &mut proof.origins;
     let fields = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
         nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component: 0 };
     let mut scope = Scope { fields, ty };
