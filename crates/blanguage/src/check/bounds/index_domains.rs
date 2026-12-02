@@ -214,6 +214,89 @@ pub(super) fn known_index<'a>(
     query.check(target, limit)
 }
 
+#[repr(C)]
+struct ScopedIndexInput {
+    path: Borrowed,
+    identity: Borrowed,
+    domain: Borrowed,
+    limit: u32,
+    lengths: usize,
+}
+
+#[repr(C)]
+struct ScopedIndexCases {
+    no: Borrowed,
+    yes: Borrowed,
+}
+
+#[repr(C)]
+struct ScopedIndexOrigins {
+    identities: Borrowed,
+    count: usize,
+}
+
+#[repr(C)]
+struct ScopedIndexHost {
+    condition: unsafe extern "C" fn(Borrowed, usize) -> ScopedIndexCases,
+    length: unsafe extern "C" fn(Borrowed, usize, Slot) -> ScopedIndexOrigins,
+    overlaps: unsafe extern "C" fn(std::ptr::NonNull<c_void>, std::ptr::NonNull<c_void>) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::scoped_index"]
+    fn b_scoped_index(input: ScopedIndexInput, environment: Slot, context: Borrowed, host: ScopedIndexHost) -> u32;
+}
+
+struct ScopedIndex<'a> {
+    value: &'a Proof,
+    lengths: &'a [(&'a Proof, usize)],
+}
+
+impl ScopedIndex<'_> {
+    unsafe extern "C" fn condition(context: Borrowed, part: usize) -> ScopedIndexCases {
+        let query = unsafe { &*context.cast::<Self>() };
+        let (proof, component) = if part == 0 { (query.value, 0) } else { query.lengths[part - 1] };
+        proof.component_condition(component).map_or(
+            ScopedIndexCases { no: ptr::null(), yes: ptr::null() },
+            |when| ScopedIndexCases { no: when.cases[0].raw(), yes: when.cases[1].raw() },
+        )
+    }
+
+    unsafe extern "C" fn length(context: Borrowed, part: usize, output: Slot) -> ScopedIndexOrigins {
+        let query = unsafe { &*context.cast::<Self>() };
+        let (proof, component) = query.lengths[part];
+        proof_facts::append_component(unsafe { &mut *output.cast::<Facts>() }, proof, component, Scalar::U32);
+        let identities = proof.origins.get(component).map(OriginList::as_slice).unwrap_or_default();
+        ScopedIndexOrigins { identities: identities.as_ptr().cast(), count: identities.len() }
+    }
+
+    unsafe extern "C" fn overlaps(left: std::ptr::NonNull<c_void>, right: std::ptr::NonNull<c_void>) -> u32 {
+        // The native query owns the roots through the overlap check.
+        let left = std::mem::ManuallyDrop::new(unsafe { Clause::from_raw(left) });
+        let right = std::mem::ManuallyDrop::new(unsafe { Clause::from_raw(right) });
+        u32::from(left.overlaps(&right))
+    }
+}
+
+pub(super) fn scoped_index(
+    path: &Clause, env: &std::collections::BTreeMap<String, Binding>, value: &Value,
+    domain: &IndexDomain, limit: u32, lengths: &[(&Proof, usize)],
+) -> bool {
+    let proof = Proof::capture(value);
+    let mut environment = environment_facts(env);
+    environment.extend(proof.facts(&value.ty));
+    let mut environment = std::mem::ManuallyDrop::new(environment);
+    let identity = value.identity();
+    let query = ScopedIndex { value: &proof, lengths };
+    let input = ScopedIndexInput {
+        path: path.raw(), identity: borrow(&identity), domain: borrow(domain), limit, lengths: lengths.len(),
+    };
+    let host = ScopedIndexHost {
+        condition: ScopedIndex::condition, length: ScopedIndex::length, overlaps: ScopedIndex::overlaps,
+    };
+    unsafe { b_scoped_index(input, ptr::from_mut(&mut *environment).cast(), borrow(&query), host) != 0 }
+}
+
 struct LengthRelation<'a> {
     origins: [&'a [ValueIdentity]; 2],
     inputs: [super::domain_store::Iter<'a>; 2],

@@ -389,3 +389,20 @@ struct KnownIndexHost {
 };
 extern "C" u32 known_index(address domains, address target, u32 minimum, address context, KnownIndexHost host)
     on cpu requires nonzero(host.same_length) requires nonzero(host.upper) requires nonzero(host.next_length);
+
+struct ScopedIndexInput {
+    address path;
+    address identity;
+    address domain;
+    u32 limit;
+    usize lengths;
+};
+struct ScopedIndexCases { address no; address yes; };
+struct ScopedIndexOrigins { address identities; usize count; };
+struct ScopedIndexHost {
+    cfn<ScopedIndexCases,address,usize> condition;
+    cfn<ScopedIndexOrigins,address,usize,address> length;
+    cfn<u32,address,address> overlaps;
+};
+extern "C" u32 scoped_index(ScopedIndexInput input, address environment, address context, ScopedIndexHost host)
+    on cpu requires nonzero(host.condition) requires nonzero(host.length) requires nonzero(host.overlaps);

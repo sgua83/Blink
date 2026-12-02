@@ -1643,3 +1643,59 @@ extern "C" u32 known_index(address domains, address target, u32 minimum, address
         if (length == KnownIndexLength::Exhausted) { return 0; }
     }
 }
+
+address conjoin_index_path(address left, address right) on cpu {
+    let combined = combine_clause_both(left, right);
+    clause_release(left);
+    clause_release(right);
+    return combined;
+}
+
+void add_index_path_fact(address facts, FactView view) on cpu {
+    FactKey key;
+    let raw = unsafe_address(address_bits(address_of(key)));
+    materialize_fact(view, raw);
+    fact_tree_insert(facts, raw);
+}
+
+extern "C" u32 scoped_index(ScopedIndexInput input, address environment, address context, ScopedIndexHost host)
+    on cpu requires nonzero(host.condition) requires nonzero(host.length) requires nonzero(host.overlaps) {
+    let available = checked_clause_facts(environment);
+    address known = combine_clause_both(input.path, available);
+    clause_release(available);
+    usize part = 0u64;
+    while (part <= input.lengths) {
+        let cases = host.condition(context, part);
+        if (cases.no != address()) {
+            known = conjoin_index_path(known, combine_clause_either(cases.no, cases.yes));
+        }
+        part += 1u64;
+    }
+
+    OrderedTree outside = OrderedTree(address(), 0u64, 0u64, 0u64);
+    let violations = address_of(outside);
+    let scalar = u8(u32(BuiltinScalar::U32));
+    let unsigned32 = address_of(scalar);
+    add_index_path_fact(violations, FactView(1, FactKind::Outside, input.identity, address(),
+        input.domain, address(), 0u64, 0u64, 0, 0));
+    add_index_path_fact(violations, fact_bound(input.identity, unsigned32, u64(input.limit), 1));
+    usize length = 0u64;
+    while (length < input.lengths) {
+        OrderedTree facts = OrderedTree(address(), 0u64, 0u64, 0u64);
+        let origins = host.length(context, length, address_of(facts));
+        known = conjoin_index_path(known, checked_clause_facts(address_of(facts)));
+        usize origin = 0u64;
+        while (origin < origins.count) {
+            let identity = unsafe_address(address_bits(origins.identities) + origin * size_of<NumericIdentity>());
+            add_index_path_fact(violations, FactView(1, FactKind::Below, identity, input.identity,
+                address(), unsigned32, 0u64, 0u64, 0, 0));
+            origin += 1u64;
+        }
+        length += 1u64;
+    }
+    let rejected = checked_clause_facts(violations);
+    let overlaps = host.overlaps(known, rejected);
+    clause_release(rejected);
+    clause_release(known);
+    return u32(overlaps == 0);
+}

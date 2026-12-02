@@ -3116,25 +3116,7 @@ impl Builder<'_> {
                 Cow::Borrowed(proof.origins.get(component).map(OriginList::as_slice).unwrap_or_default()),
                 proof.domains(component),
             ))) { return true; }
-        // 非固定范围消费同一条原路径；运算仍只求值一次，不新增运行时检查。
-        let mut value = value.clone();
-        value.proof = Proof::capture(&value);
-        let mut environment = environment_facts(&self.env);
-        environment.extend(value.proof.facts(&value.ty));
-        let mut known=Clause::both(&self.path,&Clause::facts(environment));
-        for(proof,component)in std::iter::once((&value.proof,0)).chain(lengths.iter().map(|(proof,component)|(*proof,*component))){
-            if let Some(condition)=proof.component_condition(component){known=Clause::both(&known,&Clause::either(&condition.cases[0],&condition.cases[1]));}
-        }
-        let id=value.identity();
-        let mut outside=Clause::facts([Fact::Outside(id,domain),Fact::Minimum(id,Scalar::U32,Bits::from(limit))].into());
-        for(proof,component)in lengths {
-            let mut facts=Facts::new();proof_facts::append_component(&mut facts,proof,component,Scalar::U32);
-            known=Clause::both(&known,&Clause::facts(facts));
-            for target in proof.origins.get(component).into_iter().flatten(){
-                outside=Clause::both(&outside,&Clause::facts([Fact::Below(*target,id,false,Scalar::U32)].into()));
-            }
-        }
-        !known.overlaps(&outside)
+        index_domains::scoped_index(&self.path, &self.env, value, &domain, limit, &lengths)
     }
     fn resource_length_proofs(&self, domain: IndexDomain) -> Vec<(&Proof, usize)> {
         let length = match domain {
