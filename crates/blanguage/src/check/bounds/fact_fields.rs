@@ -1,5 +1,5 @@
 //! Physical projections borrow original Fact fields until the synchronous consumer returns.
-use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, Ty, ValueIdentity, Facts, ConditionSlots, numeric_domain};
+use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, Ty, ValueIdentity, Facts, ConditionSlots};
 use std::{collections::{BTreeMap, btree_map}, ffi::c_void, mem::MaybeUninit, ptr};
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
@@ -290,19 +290,9 @@ impl From<&IndexDomain> for ConditionDomain {
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum ProofDomainKind {
-    Other,
-    FixedLength,
-    ResourceLength,
-    KnownBits,
-    Numeric,
-}
-
 #[repr(C)]
 struct ProofDomainView {
-    kind: ProofDomainKind,
+    kind: u32,
     value: u64,
 }
 
@@ -338,25 +328,20 @@ impl Refinement<'_> {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.branch_refinement::extend_numeric_proof_domains"]
+    pub(super) fn extend_numeric_domains(output: &mut Domains, source: &Domains);
+    #[link_name = "bootstrap.branch_refinement::describe_proof_domain"]
+    fn describe_domain(domain: Borrowed) -> ProofDomainView;
+    #[link_name = "bootstrap.branch_refinement::bound_proof_range"]
+    fn bound_range(range: &mut ScalarRanges, limit: u64);
+    #[link_name = "bootstrap.branch_refinement::restrict_proof_range"]
+    fn clip_range(range: &mut ScalarRanges, lower: u64, upper: u64);
     #[link_name = "bootstrap.condition_graph::bind_proof_domain"]
     fn b_bind_proof_domain(context: Slot, domain: Borrowed, host: ProofDomainHost);
     #[link_name = "bootstrap.condition_graph::refine_proof_fact"]
     fn b_refine_proof_fact(
         context: Slot, scalar: u32, fact: Fields, host: ProofRefinementHost,
     );
-}
-
-unsafe extern "C" fn describe_domain(value: Borrowed) -> ProofDomainView {
-    let value = unsafe { &*value.cast::<IndexDomain>() };
-    let (kind, value) = match value {
-        IndexDomain::Fixed(count) => (ProofDomainKind::FixedLength, u64::from(*count)),
-        IndexDomain::Data(_) | IndexDomain::Tile | IndexDomain::View(_)
-        | IndexDomain::ApplicationData(_) => (ProofDomainKind::ResourceLength, 0),
-        IndexDomain::KnownBits(_, _, bits) => (ProofDomainKind::KnownBits, *bits),
-        domain if numeric_domain(domain) => (ProofDomainKind::Numeric, 0),
-        _ => (ProofDomainKind::Other, 0),
-    };
-    ProofDomainView { kind, value }
 }
 
 unsafe extern "C" fn mark_nonzero(context: Slot) {
@@ -367,8 +352,7 @@ unsafe extern "C" fn mark_nonzero(context: Slot) {
 
 unsafe extern "C" fn bounded_domain(context: Slot, limit: u64) {
     let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    let range = state.range();
-    *range = range.restrict(0, limit).without(limit);
+    unsafe { bound_range(state.range(), limit) };
 }
 
 unsafe extern "C" fn retain_domain(context: Slot, domain: Borrowed) {
@@ -387,8 +371,7 @@ unsafe extern "C" fn deny_condition(context: Slot, branch: u32) {
 
 unsafe extern "C" fn restrict_range(context: Slot, lower: u64, upper: u64) {
     let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    let range = state.range();
-    *range = range.restrict(lower, upper);
+    unsafe { clip_range(state.range(), lower, upper) };
 }
 
 const PROOF_DOMAINS: ProofDomainHost = ProofDomainHost {

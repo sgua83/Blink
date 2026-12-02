@@ -40,10 +40,6 @@ extern "C" ValueCaptureLengths capture_value_proof(address context, ValueProofCa
     requires nonzero(host.prepare) requires nonzero(host.storage);
 
 struct ValueCastInput { ValueProofSource source; address origins; address conditions; address ranges; address nonzero; address domains; };
-struct ValueCastHost {
-    cfn<void,address,usize,address> bind_domain;
-    cfn<void,address,usize> clear_address;
-};
-extern "C" usize cast_value_proof(address context,ValueCastInput input,u32 target,ValueCastHost host) on cpu
-    requires nonzero(host.bind_domain) requires nonzero(host.clear_address);
+extern "C" usize cast_value_proof(address addresses,ValueCastInput input,u32 target,
+    cfn<void,address,usize> clear_address) on cpu requires nonzero(clear_address);
 extern "C" void bitcast_value_proof(ValueProofSource source,u32 target,address output) on cpu;

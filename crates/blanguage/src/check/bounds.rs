@@ -407,9 +407,6 @@ fn cast_domain<const N: usize>(mut domain: IndexDomain, path: [Scalar; N]) -> Op
     (retained != 0).then_some(domain)
 }
 
-fn numeric_domain(domain: &IndexDomain) -> bool {
-    matches!(domain, IndexDomain::Upper(..) | IndexDomain::Lower(..) | IndexDomain::Room(..) | IndexDomain::Sum(..) | IndexDomain::Shifted(..) | IndexDomain::Offset(..) | IndexDomain::CommonRange(..) | IndexDomain::Computed(..) | IndexDomain::KnownBits(..) | IndexDomain::Floating(..))
-}
 impl Place {
     fn branch_position(&mut self) -> Option<(Reg, &mut (u32, u32))> {
         match self {
@@ -1151,7 +1148,9 @@ impl Proof {
     }
     pub(super) fn with_domains(mut self, mut domains: Domains) -> Self {
         // 存储版本更换资源域，数值仍是实际同一份长度快照。
-        domains.extend(self.domains.first_mut().map(std::mem::take).unwrap_or_default().into_iter().filter(numeric_domain));
+        if let Some(previous) = self.domains.first() {
+            unsafe { fact_fields::extend_numeric_domains(&mut domains, previous) };
+        }
         self.domains = vec![domains];
         self
     }

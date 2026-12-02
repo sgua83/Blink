@@ -6,6 +6,7 @@ import bootstrap.scalar_fold;
 import bootstrap.condition_slots;
 import bootstrap.clause_storage;
 import bootstrap.value_conditions;
+import bootstrap.branch_refinement;
 import codec.scalar_ranges;
 
 address capture_slot(address data,usize component,usize stride) on cpu {
@@ -222,44 +223,42 @@ extern "C" address cast_output_domain(address context) on cpu {
     return output;
 }
 
-bool bind_cast_domain(IndexDomainKey key,address path,address context,usize component,ValueCastHost host) on cpu
-    requires nonzero(host.bind_domain) {
+bool bind_cast_domain(IndexDomainKey key,address path,ProofDomainColumns columns) on cpu {
     let domain=unsafe_address(address_bits(address_of(key)));
     if(!cast_index_domain(domain,path,2u64)){return false;}
-    host.bind_domain(context,component,domain);
+    bind_proof_domain_columns(columns,domain);
     return true;
 }
 
-void project_cast_domains(address domains,address path,address context,usize component,ValueCastHost host) on cpu
-    requires nonzero(host.bind_domain) {
+void project_cast_domains(address domains,address path,ProofDomainColumns columns) on cpu {
     if(domains==address()){return;}
     FactCursor cursor=domain_tree_cursor(domains);
     address current=domain_tree_next(domains,address_of(cursor),0);
     while(current!=address()){
-        bind_cast_domain(unsafe_position<IndexDomainKey>(current),path,context,component,host);
+        bind_cast_domain(unsafe_position<IndexDomainKey>(current),path,columns);
         current=domain_tree_next(domains,address_of(cursor),0);
     }
 }
 
 bool relate_cast_origins(ValueProofSource source,usize component,address fallback,u8 tag,address path,
-    address context,ValueCastHost host) on cpu requires nonzero(host.bind_domain) {
+    ProofDomainColumns columns) on cpu {
     let first=component_identity(source,component);
     if(first==address()){
-        return bind_cast_domain(common_range_key(fallback,tag),path,context,component,host);
+        return bind_cast_domain(common_range_key(fallback,tag),path,columns);
     }
     let row=unsafe_position<OrderedTree>(origin_row(source.origins,component));
     bool retained=false;
     usize origin=0u64;
     while(origin<row.count){
         let key=capture_slot(first,origin,size_of<IdentityKey>());
-        retained=bind_cast_domain(common_range_key(key,tag),path,context,component,host)||retained;
+        retained=bind_cast_domain(common_range_key(key,tag),path,columns)||retained;
         origin+=1u64;
     }
     return retained;
 }
 
-bool cast_proof_row(address context,ValueCastInput cast_input,u32 target,ValueCastHost host,usize component,address full) on cpu
-    requires nonzero(host.bind_domain) requires nonzero(host.clear_address) {
+bool cast_proof_row(address addresses,ValueCastInput cast_input,u32 target,cfn<void,address,usize> clear_address,
+    usize component,address full) on cpu requires nonzero(clear_address) {
     let source=cast_input.source;
     let scalar=capture_slot(source.scalar_fields,component,source.scalar_stride);
     let tag=u32(fact_scalar_tag(scalar));
@@ -284,26 +283,27 @@ bool cast_proof_row(address context,ValueCastInput cast_input,u32 target,ValueCa
     let effect=proof_cast_component(tag,target,input.records,input.count,range_output,input.bits,input.constant,
         u32(nonzero),domain,origin,address_of(destination),c_function(cast_output_domain));
     unsafe_position<u8>(nonzero_output)=u8(effect.nonzero!=0);
-    if(effect.address_preserved==0){host.clear_address(context,component);}
+    if(effect.address_preserved==0){clear_address(addresses,component);}
     let condition=effect.condition_preserved==0 ? address() : build_captured_condition(source,component,scalar,input,domain,nonzero);
     condition_slots_push(cast_input.conditions,condition);
     let path_values=array<u8,2>(u8(tag),u8(target));
     let path=unsafe_address(address_bits(address_of(path_values)));
-    project_cast_domains(domain,path,context,component,host);
+    let columns=ProofDomainColumns(range_output,nonzero_output,domain_output);
+    project_cast_domains(domain,path,columns);
     let related=effect.origin==CastOrigin::Relate
-        &&relate_cast_origins(source,component,fallback,u8(tag),path,context,host);
+        &&relate_cast_origins(source,component,fallback,u8(tag),path,columns);
     append_value_origin(source,cast_input.origins,component,effect.origin==CastOrigin::Preserve);
     return destination.used||related;
 }
 
-extern "C" usize cast_value_proof(address context,ValueCastInput input,u32 target,ValueCastHost host) on cpu
-    requires nonzero(host.bind_domain) requires nonzero(host.clear_address) {
+extern "C" usize cast_value_proof(address addresses,ValueCastInput input,u32 target,
+    cfn<void,address,usize> clear_address) on cpu requires nonzero(clear_address) {
     let full=BitRange(0u64,18446744073709551615u64);
     let fallback=unsafe_address(address_bits(address_of(full)));
     usize domains=input.source.domain_count;
     usize component=0u64;
     while(component<input.source.registers_count){
-        if(cast_proof_row(context,input,target,host,component,fallback)){
+        if(cast_proof_row(addresses,input,target,clear_address,component,fallback)){
             domains=max(domains,component+1u64);
         }
         component+=1u64;

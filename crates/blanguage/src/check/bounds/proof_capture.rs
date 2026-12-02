@@ -198,25 +198,18 @@ struct CastInput {
     domains: *mut Domains,
 }
 
-#[repr(C)]
-struct CastHost {
-    bind_domain: unsafe extern "C" fn(*mut Proof, usize, *const IndexDomain),
-    clear_address: unsafe extern "C" fn(*mut Proof, usize),
-}
+type Addresses = Vec<Option<address::Identity>>;
 
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::cast_value_proof"]
-    fn cast_proof(context: *mut Proof, input: CastInput, target: u32, host: CastHost) -> usize;
+    fn cast_proof(addresses: *mut Addresses, input: CastInput, target: u32,
+        clear_address: unsafe extern "C" fn(*mut Addresses, usize)) -> usize;
     #[link_name = "bootstrap.value_proof_capture::bitcast_value_proof"]
     fn bitcast_proof(source: Source, target: u32, output: *mut ScalarRanges);
 }
 
-unsafe extern "C" fn bind_cast_domain(context: *mut Proof, component: usize, domain: *const IndexDomain) {
-    unsafe { (*context).mark_domain(component, *domain) };
-}
-
-unsafe extern "C" fn clear_cast_address(context: *mut Proof, component: usize) {
-    let addresses = unsafe { &mut *ptr::addr_of_mut!((*context).addresses) };
+unsafe extern "C" fn clear_cast_address(addresses: *mut Addresses, component: usize) {
+    let addresses = unsafe { &mut *addresses };
     if let Some(address) = addresses.get_mut(component) {
         *address = None;
     }
@@ -232,22 +225,15 @@ pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
     };
     output.ranges.resize_with(width, ScalarRanges::empty);
     output.domains.resize_with(width.max(value.proof.domains.len()), Domains::new);
-    let context = &raw mut output;
-    // All output pointers share the callback context's provenance. B writes a
-    // row before the original refinement owner can update that same row.
-    let input = unsafe {
-        CastInput {
-            source: Source::borrow(value),
-            origins: &raw mut (*context).origins,
-            conditions: &raw mut (*context).conditions,
-            ranges: (*context).ranges.as_mut_ptr(),
-            nonzero: (*context).nonzero.as_mut_ptr(),
-            domains: (*context).domains.as_mut_ptr(),
-        }
+    let input = CastInput {
+        source: Source::borrow(value),
+        origins: &mut output.origins,
+        conditions: &mut output.conditions,
+        ranges: output.ranges.as_mut_ptr(),
+        nonzero: output.nonzero.as_mut_ptr(),
+        domains: output.domains.as_mut_ptr(),
     };
-    let domain_count = unsafe {
-        cast_proof(context, input, target as u32, CastHost { bind_domain: bind_cast_domain, clear_address: clear_cast_address })
-    };
+    let domain_count = unsafe { cast_proof(&mut output.addresses, input, target as u32, clear_cast_address) };
     output.domains.truncate(domain_count);
     output
 }

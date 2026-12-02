@@ -6,6 +6,7 @@ import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
+import codec.scalar_ranges;
 
 bool eligible_binding(BranchBinding binding, cfn<u32,address,usize> scalar) on cpu
     requires nonzero(scalar) {
@@ -113,4 +114,71 @@ extern "C" BranchIndexRange refine_branch_position(BranchSolution solution, usiz
             else { range.upper = min(range.upper, u32(fact.value)); }
         }
     }
+}
+
+bool numeric_proof_domain(DomainKind kind) on cpu {
+    return kind==DomainKind::KnownBits||kind==DomainKind::Upper||kind==DomainKind::Lower
+        ||kind==DomainKind::Room||kind==DomainKind::Sum||kind==DomainKind::Shifted
+        ||kind==DomainKind::Offset||kind==DomainKind::CommonRange||kind==DomainKind::Computed
+        ||kind==DomainKind::Floating;
+}
+
+extern "C" ProofDomainView describe_proof_domain(address domain) on cpu {
+    let kind=unsafe_position<DomainKind>(domain);
+    if(kind==DomainKind::Fixed){
+        let count=unsafe_position<u32>(unsafe_address(address_bits(domain)+4u64));
+        return ProofDomainView(ProofDomainKind::FixedLength,u64(count));
+    }
+    if(kind==DomainKind::Data||kind==DomainKind::Tile||kind==DomainKind::View||kind==DomainKind::ApplicationData){
+        return ProofDomainView(ProofDomainKind::ResourceLength,0u64);
+    }
+    if(kind==DomainKind::KnownBits){
+        return ProofDomainView(ProofDomainKind::KnownBits,inspect_domain_cast(domain).value);
+    }
+    if(numeric_proof_domain(kind)){return ProofDomainView(ProofDomainKind::Numeric,0u64);}
+    return ProofDomainView(ProofDomainKind::Other,0u64);
+}
+
+extern "C" void extend_numeric_proof_domains(address destination,address source) on cpu {
+    FactCursor cursor=domain_tree_cursor(source);
+    address current=domain_tree_next(source,address_of(cursor),0);
+    while(current!=address()){
+        if(numeric_proof_domain(unsafe_position<DomainKind>(current))){
+            domain_tree_insert(destination,current);
+        }
+        current=domain_tree_next(source,address_of(cursor),0);
+    }
+}
+
+extern "C" void restrict_proof_range(address range,u64 lower,u64 upper) on cpu {
+    let count=unsafe_position<ProofRangeStorage>(range).count;
+    ProofRangeStorage clipped=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+    let output=unsafe_address(address_bits(address_of(clipped)));
+    range_set_restrict(RangeRecords(proof_range_records(range),count),output,lower,upper);
+    proof_range_drop(range);
+    unsafe_position<ProofRangeStorage>(range)=clipped;
+}
+
+extern "C" void bound_proof_range(address range,u64 limit) on cpu {
+    if(limit==0u64){proof_range_drop(range);return;}
+    restrict_proof_range(range,0u64,limit-1u64);
+}
+
+extern "C" void nonzero_proof_column(address context) on cpu {
+    let column=unsafe_position<ProofDomainColumns>(context).nonzero;
+    unsafe_position<u8>(column)=u8(1);
+}
+
+extern "C" void bound_proof_column(address context,u64 limit) on cpu {
+    bound_proof_range(unsafe_position<ProofDomainColumns>(context).range,limit);
+}
+
+extern "C" void retain_proof_domain(address context,address domain) on cpu {
+    domain_tree_insert(unsafe_position<ProofDomainColumns>(context).domains,domain);
+}
+
+void bind_proof_domain_columns(ProofDomainColumns columns,address domain) on cpu {
+    let context=unsafe_address(address_bits(address_of(columns)));
+    bind_proof_domain(context,domain,ProofDomainHost(c_function(describe_proof_domain),
+        c_function(nonzero_proof_column),c_function(bound_proof_column),c_function(retain_proof_domain)));
 }
