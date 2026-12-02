@@ -428,14 +428,6 @@ extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofC
  requires nonzero(host.begin) requires nonzero(host.input) requires nonzero(host.merge_input) requires nonzero(host.keep_origin)
  requires nonzero(host.domain) requires nonzero(host.direct) requires nonzero(host.common) requires nonzero(host.derived);
 
-struct CaptureProofHost {
- cfn<void,address> all;
- cfn<void,address,usize,u32> component;
-};
-extern "C" void capture_selected_proof(address context,address indices,usize count,
- usize width,usize registers,CaptureProofHost host) on cpu
- requires nonzero(host.all) requires nonzero(host.component);
-
 struct ProofOutputShape { usize addresses; usize views; usize origins; usize domains; };
 struct ProofOutputHost {
  cfn<void,address,usize> bind_address;

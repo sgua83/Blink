@@ -19,6 +19,7 @@ pub(super) use value_conditions::CapturedConditionInput;
 mod index_conditions;
 mod numeric_bounds;
 mod proof_facts;
+mod proof_capture;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
 mod facts;
@@ -1185,12 +1186,7 @@ impl Proof {
         self.conditions.get(component)?.as_deref()
     }
     fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
-        let scalar = value.ty.components[component].0;
-        if scalar == Scalar::Bool || scalar.is_integer() {
-            Some(Condition::component(value, component).shared())
-        } else {
-            value.proof.conditions.get(component).cloned().flatten()
-        }
+        proof_capture::value_condition(value, component)
     }
     fn range_set(&self, component: usize) -> Cow<'_, ScalarRanges> {
         self.ranges.get(component).map_or_else(|| Cow::Owned(ScalarRanges::default()), Cow::Borrowed)
@@ -1260,20 +1256,11 @@ impl Proof {
         proof
     }
     pub(super) fn capture_selected(value: &Value, components: &[usize], width: usize) -> Self {
-        selection_proof::capture(value, components, width)
+        proof_capture::selected(value, components, width)
     }
 
     pub(super) fn capture(value: &Value) -> Self {
-        let (ranges, nonzero) = (0..value.regs.len()).map(|i| value.component_numeric_facts(i)).unzip();
-        Self {
-            domains: value.proof.domains.clone(),
-            views: value.proof.views.clone(),
-            addresses: value.proof.addresses.clone(),
-            ranges,
-            nonzero,
-            origins: (0..value.regs.len()).map(|i| value.component_origins(i)).collect(),
-            conditions: (0..value.regs.len()).map(|i| Self::value_condition(value, i)).collect(),
-        }
+        proof_capture::full(value)
     }
     pub(super) fn common(a: &Value, b: &Value, choice: Option<&Condition>, outputs: Option<&[Reg]>) -> Self {
         let mut proof=Self::capture(a);let mut other=Self::capture(b);
@@ -1334,15 +1321,7 @@ impl Proof {
         environment: &BTreeMap<String, Binding>,
         path: &Clause,
     ) -> Self {
-        let mut proof = Self {
-            origins: value.proof.origins.clone(),
-            ranges: value.proof.ranges.clone(),
-            nonzero: value.proof.nonzero.clone(),
-            domains: value.proof.domains.clone(),
-            views: value.proof.views.clone(),
-            addresses: value.proof.addresses.clone(),
-            conditions: (0..value.regs.len()).map(|i| Self::value_condition(value, i)).collect(),
-        };
+        let mut proof = proof_capture::returned(value);
         combination::bind_proof_path(&mut proof, &value.ty, path, Some(environment));
         proof
     }
@@ -1350,21 +1329,7 @@ impl Proof {
         combination::bind_proof_path(self, ty, path, None);
     }
     pub(super) fn append(&mut self, value: &Value) {
-        if !self.addresses.is_empty()||!value.proof.addresses.is_empty(){self.addresses.resize_with(self.origins.len(),||None);self.addresses.extend((0..value.regs.len()).map(|i|value.proof.addresses.get(i).cloned().flatten()));}
-        self.views.extend((0..value.regs.len()).map(|i| value.proof.view_borrow(i)));
-        self.conditions
-            .extend((0..value.regs.len()).map(|i| Self::value_condition(value, i)));
-        self.origins
-            .extend((0..value.regs.len()).map(|i| value.component_origins(i)));
-        self.ranges.reserve(value.regs.len());
-        self.nonzero.reserve(value.regs.len());
-        for i in 0..value.regs.len() {
-            let (range, nonzero) = value.component_numeric_facts(i);
-            self.ranges.push(range);
-            self.nonzero.push(nonzero);
-        }
-        self.domains
-            .extend((0..value.regs.len()).map(|i| value.proof.domains(i).into_owned()));
+        proof_capture::append(self, value);
     }
     pub fn splat(&mut self, width: usize) {
         if !self.addresses.is_empty(){self.addresses=vec![self.addresses[0].clone();width];}
