@@ -491,14 +491,48 @@ u64 bound<const VIEW:u32,const DOMAIN:u32 in {0,1,2}>(address records, u64 root,
     return result;
 }
 
-extern "C" FactCursor fact_tree_range(address owner, FactBound start, FactBound end) on cpu {
+FactCursor fact_range<const VIEW:u32>(address owner,FactBound start,FactBound end) on cpu {
     OrderedTree tree = unsafe_position<OrderedTree>(owner);
-    u64 first = bound<0,0>(tree.records,tree.root,start,false);
-    u64 last = bound<0,0>(tree.records,tree.root,end,true);
+    u64 first = bound<VIEW,0>(tree.records,tree.root,start,false);
+    u64 last = bound<VIEW,0>(tree.records,tree.root,end,true);
     if (first == 0u64 || last == 0u64 || order_fact<0>(payload<0>(tree.records,first),payload<0>(tree.records,last)) > 0) {
         return FactCursor(0u64,0u64);
     }
     return FactCursor(first,last);
+}
+
+extern "C" FactCursor fact_tree_range(address owner,FactBound start,FactBound end) on cpu {
+    return fact_range<0>(owner,start,end);
+}
+
+FactCursor fact_tree_range_view(address owner,FactBound start,FactBound end) on cpu {
+    return fact_range<1>(owner,start,end);
+}
+
+u64 fact_kind_edge(OrderedTree tree,u32 kind,bool reverse) on cpu {
+    u64 current = tree.root;
+    u64 edge = 0u64;
+    while (current != 0u64) {
+        let tag = unsafe_position<u32>(payload<0>(tree.records,current));
+        let links = unsafe_position<OrderedNode>(node<0>(tree.records,current));
+        if (reverse ? tag <= kind : tag >= kind) {
+            edge = current;
+            current = reverse ? links.right : links.left;
+        } else {
+            current = reverse ? links.left : links.right;
+        }
+    }
+    return edge;
+}
+
+FactCursor fact_tree_kind_range(address owner,u32 first_kind,u32 last_kind) on cpu {
+    // The key comparator orders the kind before any payload fields.
+    let tree = unsafe_position<OrderedTree>(owner);
+    let first = fact_kind_edge(tree,first_kind,false);
+    if (first == 0u64 || unsafe_position<u32>(payload<0>(tree.records,first)) > last_kind) {
+        return FactCursor(0u64,0u64);
+    }
+    return FactCursor(first,fact_kind_edge(tree,last_kind,true));
 }
 
 bool fact_tree_range_contains_view(address owner,FactBound start,FactBound end) on cpu {

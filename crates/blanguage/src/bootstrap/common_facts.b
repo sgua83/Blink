@@ -11,10 +11,7 @@ address physical_key(address key) on cpu {
 }
 
 bool contains_fact(address owner,FactView fact) on cpu {
-    FactKey key;
-    address raw=physical_key(address_of(key));
-    materialize_fact(fact,raw);
-    return fact_tree_contains(owner,raw)!=0;
+    return fact_tree_contains_view(owner,physical_key(address_of(fact)))!=0;
 }
 
 void insert_fact(address owner,FactView fact) on cpu {
@@ -25,13 +22,8 @@ void insert_fact(address owner,FactView fact) on cpu {
 }
 
 FactCursor bounded_facts(address owner,FactView lower,FactView upper) on cpu {
-    FactKey first;
-    FactKey last;
-    address low=physical_key(address_of(first));
-    address high=physical_key(address_of(last));
-    materialize_fact(lower,low);
-    materialize_fact(upper,high);
-    return fact_tree_range(owner,FactBound(low,0),FactBound(high,0));
+    return fact_tree_range_view(owner,FactBound(physical_key(address_of(lower)),0),
+        FactBound(physical_key(address_of(upper)),0));
 }
 
 FactView fact_at(address key) on cpu {
@@ -168,7 +160,9 @@ void common_equalities(CommonFactInputs input,address output) on cpu {
 void common_known_bits(CommonFactInputs input,address output) on cpu {
     address left=input.sides[0];
     address right=input.sides[1];
-    array<FactCursor,2> cursors=array<FactCursor,2>(fact_tree_cursor(left),fact_tree_cursor(right));
+    let kind = u32(FactKind::Index);
+    array<FactCursor,2> cursors=array<FactCursor,2>(
+        fact_tree_kind_range(left,kind,kind),fact_tree_kind_range(right,kind,kind));
     address previous=address();
     address previous_scalar=address();
     array<address,2> left_sets=array<address,2>(input.environment,left);
@@ -177,7 +171,6 @@ void common_known_bits(CommonFactInputs input,address output) on cpu {
         address key=fact_tree_merge(left,right,physical_key(address_of(cursors)),0);
         if(key==address()){break;}
         FactView fact=read_fact_fields(key);
-        if(fact.kind!=FactKind::Index){continue;}
         DomainCastView domain=inspect_domain_cast(fact.payload);
         if(domain.kind!=DomainKind::KnownBits){continue;}
         address scalar=domain.low;
@@ -204,22 +197,15 @@ i32 limit_order(FactView left,FactView right) on cpu {
     return order!=0 ? order : i32(u32(fact_scalar_tag(left.scalar)))-i32(u32(fact_scalar_tag(right.scalar)));
 }
 
-FactView next_bound(address owner,address cursor) on cpu {
-    while(true){
-        FactView value=fact_at(fact_tree_next(owner,cursor,0));
-        if(value.present==0||value.kind==FactKind::Minimum||value.kind==FactKind::Maximum){return value;}
-    }
-}
-
 struct Limit { FactView value; FactView next; };
 
 Limit collect_limit(address owner,address cursor,FactView carry) on cpu {
     if(carry.present==0){return Limit(carry,carry);}
     FactView value=carry;
-    FactView next=next_bound(owner,cursor);
+    FactView next=fact_at(fact_tree_next(owner,cursor,0));
     while(next.present!=0&&limit_order(value,next)==0){
         value.value=value.kind==FactKind::Minimum ? max(value.value,next.value) : min(value.value,next.value);
-        next=next_bound(owner,cursor);
+        next=fact_at(fact_tree_next(owner,cursor,0));
     }
     return Limit(value,next);
 }
@@ -227,13 +213,15 @@ Limit collect_limit(address owner,address cursor,FactView carry) on cpu {
 void common_limits(CommonFactInputs input,address output) on cpu {
     address left=input.sides[0];
     address right=input.sides[1];
-    FactCursor i=fact_tree_cursor(left);
-    FactCursor j=fact_tree_cursor(right);
+    let first = u32(FactKind::Minimum);
+    let last = u32(FactKind::Maximum);
+    FactCursor i=fact_tree_kind_range(left,first,last);
+    FactCursor j=fact_tree_kind_range(right,first,last);
     address left_cursor=address_of(i);
     address right_cursor=address_of(j);
-    Limit a=collect_limit(left,left_cursor,next_bound(left,left_cursor));
+    Limit a=collect_limit(left,left_cursor,fact_at(fact_tree_next(left,left_cursor,0)));
     if(a.value.present==0){return;}
-    Limit b=collect_limit(right,right_cursor,next_bound(right,right_cursor));
+    Limit b=collect_limit(right,right_cursor,fact_at(fact_tree_next(right,right_cursor,0)));
     while(a.value.present!=0&&b.value.present!=0){
         i32 order=limit_order(a.value,b.value);
         if(order<0){a=collect_limit(left,left_cursor,a.next);}
@@ -251,8 +239,9 @@ void common_limits(CommonFactInputs input,address output) on cpu {
                 lower.value=fact.value;
                 upper.value=fact.mask;
             }
-            FactCursor previous=bounded_facts(input.environment,lower,upper);
-            if(previous.front==0u64){insert_fact(output,fact);}
+            let start=FactBound(physical_key(address_of(lower)),0);
+            let end=FactBound(physical_key(address_of(upper)),0);
+            if(!fact_tree_range_contains_view(input.environment,start,end)){insert_fact(output,fact);}
             if(a.next.present==0||b.next.present==0){return;}
             a=collect_limit(left,left_cursor,a.next);
             b=collect_limit(right,right_cursor,b.next);

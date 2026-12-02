@@ -40,6 +40,8 @@ extern "C" void fact_tree_retain(address owner, address context, cfn<u32,address
 
 extern "C" FactCursor fact_tree_cursor(address owner) on cpu;
 extern "C" FactCursor fact_tree_range(address owner, FactBound start, FactBound end) on cpu;
+FactCursor fact_tree_range_view(address owner,FactBound start,FactBound end) on cpu;
+FactCursor fact_tree_kind_range(address owner,u32 first_kind,u32 last_kind) on cpu;
 extern "C" address fact_tree_next(address owner, address cursor, u32 reverse) on cpu;
 
 extern "C" void alias_facts_build(address owner,address facts,address roots,cfn<address,address,address> lookup) on cpu
