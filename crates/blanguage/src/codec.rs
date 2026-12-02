@@ -326,31 +326,38 @@ const _: () = {
         name: Slot,
         ty: Slot,
         offset: Slot,
+        ranges: Slot,
     }
     #[repr(C)]
     struct Writer {
         name: WriteCallback,
         ty: WriteCallback,
         offset: WriteCallback,
+        ranges: WriteCallback,
     }
     #[repr(C)]
     struct Reader {
         name: ReadCallback,
         ty: ReadCallback,
         offset: ReadCallback,
+        ranges: ReadCallback,
     }
     unsafe extern "C" {
         #[link_name = "codec.value_format::contract_write_uniform"]
-        fn write(output: Slot, fields: Fields, host: Writer);
+        fn write(output: Slot, fields: Fields, host: Writer, constrained: u32,
+            append: unsafe extern "C" fn(Slot, *const u8, usize));
         #[link_name = "codec.value_format::contract_read_uniform"]
-        fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
+        fn read(input: contracts::Bytes, position: *mut usize, context: Slot, fields: Fields, host: Reader) -> ReadStatus;
     }
+    type Ranges = Vec<(usize, Vec<(ir::Bits, ir::Bits)>)>;
+
     impl Native for ir::Uniform {
         fn empty() -> Self {
             Self {
                 name: <String as Native>::empty(),
                 ty: <ir::Ty as Native>::empty(),
                 offset: <u32 as Native>::empty(),
+                ranges: Vec::new(),
             }
         }
         unsafe fn write(&self, output: Slot) {
@@ -361,35 +368,41 @@ const _: () = {
                         name: contracts::address(&self.name).cast_mut(),
                         ty: contracts::address(&self.ty).cast_mut(),
                         offset: contracts::address(&self.offset).cast_mut(),
+                        ranges: contracts::address(&self.ranges).cast_mut(),
                     },
                     Writer {
                         name: contracts::write_value::<String>,
                         ty: contracts::write_value::<ir::Ty>,
                         offset: contracts::write_value::<u32>,
+                        ranges: contracts::write_value::<Ranges>,
                     },
+                    u32::from(!self.ranges.is_empty()),
+                    contracts::append,
                 )
             }
         }
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
-            let status = unsafe {
+            output.ranges.clear();
+            let (input, position) = unsafe { contracts::input(context) };
+            unsafe {
                 read(
+                    input,
+                    position,
                     context,
                     Fields {
                         name: contracts::slot(&mut output.name),
                         ty: contracts::slot(&mut output.ty),
                         offset: contracts::slot(&mut output.offset),
+                        ranges: contracts::slot(&mut output.ranges),
                     },
                     Reader {
                         name: contracts::read_value::<String>,
                         ty: contracts::read_value::<ir::Ty>,
                         offset: contracts::read_value::<u32>,
+                        ranges: contracts::read_value::<Ranges>,
                     },
                 )
-            };
-            if status != ReadStatus::Success {
-                return status;
             }
-            ReadStatus::Success
         }
     }
 };

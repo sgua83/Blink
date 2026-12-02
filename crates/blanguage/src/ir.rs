@@ -596,6 +596,8 @@ pub struct Uniform {
     pub name: String,
     pub ty: Ty,
     pub offset: u32,
+    /// Integer component index and its allowed intervals in the scalar's ordered encoding.
+    pub ranges: Vec<(usize, Vec<(Bits, Bits)>)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]

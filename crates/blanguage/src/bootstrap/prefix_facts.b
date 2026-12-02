@@ -1569,3 +1569,22 @@ extern "C" void collect_captured_elements(address context, usize words, usize ta
         i += 1u64;
     }
 }
+
+extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
+    cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append) {
+    if (input.nonzero == 0 && observed.count == 1u64) {
+        let full = observed.get(observed.values, 0u64);
+        if (full.lower == 0u64 && full.upper == input.mask) { return; }
+    }
+    u64 i = 0u64;
+    while (i < observed.count) {
+        let item = observed.get(observed.values, i);
+        if (input.nonzero != 0 && item.lower <= input.zero && input.zero <= item.upper) {
+            if (item.lower < input.zero) { append(output, BitRange(item.lower, input.zero - 1u64)); }
+            if (input.zero < item.upper) { append(output, BitRange(input.zero + 1u64, item.upper)); }
+        } else {
+            append(output, item);
+        }
+        i += 1u64;
+    }
+}

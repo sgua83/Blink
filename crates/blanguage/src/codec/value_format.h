@@ -265,11 +265,11 @@ struct ContractBufferWriter {cfn<void,address,address> name;cfn<void,address,add
 
 struct ContractBufferReader {cfn<ReadStatus,address,address> name;cfn<ReadStatus,address,address> access;cfn<ReadStatus,address,address> ty;cfn<ReadStatus,address,address> stride;cfn<ReadStatus,address,address> count;};
 
-struct ContractUniformFields {address name;address ty;address offset;};
+struct ContractUniformFields {address name;address ty;address offset;address ranges;};
 
-struct ContractUniformWriter {cfn<void,address,address> name;cfn<void,address,address> ty;cfn<void,address,address> offset;};
+struct ContractUniformWriter {cfn<void,address,address> name;cfn<void,address,address> ty;cfn<void,address,address> offset;cfn<void,address,address> ranges;};
 
-struct ContractUniformReader {cfn<ReadStatus,address,address> name;cfn<ReadStatus,address,address> ty;cfn<ReadStatus,address,address> offset;};
+struct ContractUniformReader {cfn<ReadStatus,address,address> name;cfn<ReadStatus,address,address> ty;cfn<ReadStatus,address,address> offset;cfn<ReadStatus,address,address> ranges;};
 
 struct ContractTextureBindingFields {address name;address count;address dimension;address format;};
 
@@ -840,9 +840,14 @@ extern "C" void contract_write_buffer(address output,ContractBufferFields fields
 
 extern "C" ReadStatus contract_read_buffer(address context,ContractBufferFields fields,ContractBufferReader host) on cpu requires nonzero(host.name) requires nonzero(host.access) requires nonzero(host.ty) requires nonzero(host.stride) requires nonzero(host.count);
 
-extern "C" void contract_write_uniform(address output,ContractUniformFields fields,ContractUniformWriter host) on cpu requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset);
+extern "C" void contract_write_uniform(address output, ContractUniformFields fields, ContractUniformWriter host,
+    u32 constrained, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset)
+    requires nonzero(host.ranges) requires nonzero(append);
 
-extern "C" ReadStatus contract_read_uniform(address context,ContractUniformFields fields,ContractUniformReader host) on cpu requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset);
+extern "C" ReadStatus contract_read_uniform(Bytes input, inout u64 position, address context,
+    ContractUniformFields fields, ContractUniformReader host) on cpu
+    requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset) requires nonzero(host.ranges);
 
 extern "C" void contract_write_texture_dimension_d2(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 

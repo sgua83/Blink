@@ -423,6 +423,7 @@ enum DomainInput<'a> {
         length_requirements: &'a [(usize, usize)],
         prefix_requirements: &'a [PrefixRelation],
         element_requirements: &'a [ElementFact],
+        uniform_ranges: &'a [(usize, Vec<(usize, Vec<(Bits, Bits)>)>)],
         statement: &'a Stmt,
         element: &'a str,
         domain: &'a ParallelDomain,
@@ -530,12 +531,17 @@ unsafe extern "C" fn declare_domain_contracts(context: *mut std::ffi::c_void) {
 
 unsafe extern "C" fn inherit_domain_contracts(context: *mut std::ffi::c_void) {
     let c = unsafe { &mut *context.cast::<DomainContracts<'_, '_>>() };
-    let DomainInput::Parallel { length_requirements, prefix_requirements, element_requirements, .. } = c.input else {
+    let DomainInput::Parallel { parameters, length_requirements, prefix_requirements, element_requirements, uniform_ranges, .. } = c.input else {
         unsafe { std::hint::unreachable_unchecked() };
     };
     c.program.length_requirements.extend_from_slice(length_requirements);
     c.program.prefix_requirements.extend_from_slice(prefix_requirements);
     c.program.element_requirements.extend_from_slice(element_requirements);
+    for (parameter, ranges) in uniform_ranges {
+        if let Some(Root::Uniform(index)) = c.roots.get(&parameters[*parameter].name) {
+            c.program.uniforms[*index].ranges.clone_from(ranges);
+        }
+    }
 }
 
 struct DomainCompletion<'a> {
@@ -2036,7 +2042,16 @@ impl<'a> Builder<'a> {
                 let(_,Root::Uniform(i))=current.unwrap()else{unsafe{std::hint::unreachable_unchecked()}};let uniform=&self.program.uniforms[*i];let(scalar,offset)=uniform.ty.components[cursor.part as usize];let offset=uniform.offset+offset;let reg=self.reg(scalar);self.emit(InstKind::Uniform(reg,offset));regs.push(reg);
             },
             RootEnvironmentNeed::BindUniform=>{
-                let(name,Root::Uniform(i))=current.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};self.env.insert(name.clone(),Binding::Value(Value{proof:bounds::Proof::default(),literal:false,ty:self.program.uniforms[*i].ty.clone(),regs:std::mem::take(&mut regs),uniform:true,constant:None}));
+                let (name, Root::Uniform(index)) = current.take().unwrap() else { unsafe { std::hint::unreachable_unchecked() } };
+                let uniform = &self.program.uniforms[*index];
+                let mut proof = bounds::Proof::default();
+                for (component, intervals) in &uniform.ranges {
+                    prefix::constrain_element_range(proof.element_range_slot(*component), intervals);
+                }
+                self.env.insert(name.clone(), Binding::Value(Value {
+                    proof, literal: false, ty: uniform.ty.clone(),
+                    regs: std::mem::take(&mut regs), uniform: true, constant: None,
+                }));
             },
             RootEnvironmentNeed::Complete=>return,
         }}

@@ -5,6 +5,48 @@ use crate::ir::dataflow;
 use std::{ffi::c_void, ptr};
 mod drops;
 #[repr(C)]
+struct CapturedUniformRangeInput {
+    mask: u64,
+    zero: u64,
+    nonzero: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::capture_uniform_range"]
+    fn capture_uniform_range(
+        input: CapturedUniformRangeInput,
+        observed: crate::ir::scalar_ranges::RangeInput,
+        output: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, crate::ir::scalar_ranges::BitRange),
+    );
+}
+
+unsafe extern "C" fn append_uniform_interval(output: *mut c_void, range: crate::ir::scalar_ranges::BitRange) {
+    unsafe { &mut *output.cast::<Vec<(Bits, Bits)>>() }.push(range.into());
+}
+
+fn captured_uniform_ranges(value: &Value, path: &bounds::Clause) -> Vec<(usize, Vec<(Bits, Bits)>)> {
+    let mut ranges = Vec::new();
+    for (component, &(scalar, offset)) in value.ty.components.iter().enumerate() {
+        if !scalar.is_integer() { continue; }
+        let observed = value.component_ranges(component).to_pairs();
+        let nonzero = u32::from(path.possible() && value.nonzero_bytes(offset, scalar.size(), path));
+        let mut intervals = Vec::new();
+        let input = CapturedUniformRangeInput { mask: scalar.bit_mask(), zero: scalar.order_bias(), nonzero };
+        unsafe {
+            capture_uniform_range(
+                input, crate::ir::scalar_ranges::RangeInput::borrowed(&observed.as_slice()),
+                ptr::from_mut(&mut intervals).cast(), append_uniform_interval,
+            );
+        }
+        if !intervals.is_empty() {
+            ranges.push((component, intervals));
+        }
+    }
+    ranges
+}
+
+#[repr(C)]
 struct CapturedLengthPair { first: usize, second: usize }
 
 #[repr(C)]
@@ -4717,6 +4759,7 @@ impl Builder<'_> {
         }
         let mut params = Vec::new();
         let mut args = Vec::new();
+        let mut uniform_ranges = Vec::new();
         for name in captured_names(statement) {
             let Some(binding) = self.env.get(name) else {
                 continue;
@@ -4738,6 +4781,10 @@ impl Builder<'_> {
                 (ty, access, Argument::BorrowedData(data))
             } else {
                 let value = unsafe { self.world.call(self.name_expr(name, statement.span())).await }?;
+                if value.ty.is_numeric() {
+                    let ranges = captured_uniform_ranges(&value, &self.path);
+                    if !ranges.is_empty() { uniform_ranges.push((params.len(), ranges)); }
+                }
                 (value.ty.syntax(), Access::Value, Argument::Value(value))
             };
             params.push(Param {
@@ -4807,7 +4854,7 @@ impl Builder<'_> {
         unsafe { self.world.call(self.application_execute(
             DomainInput::Parallel{owner:&owner,name:&name,parameters:&parameters,
                 length_requirements:&length_requirements,prefix_requirements:&prefix_requirements,
-                element_requirements:&element_inputs,
+                element_requirements:&element_inputs,uniform_ranges:&uniform_ranges,
                 statement,element,domain,body,site:&site},
             args,Target::Cpu,statement.span(),
         )).await }?;

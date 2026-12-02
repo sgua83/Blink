@@ -371,3 +371,7 @@ struct CapturedElementHost {
 extern "C" void collect_captured_elements(address context, usize words, usize targets, CapturedElementHost host) on cpu
     requires nonzero(host.field) requires nonzero(host.observe) requires nonzero(host.index_known)
     requires nonzero(host.emit_index) requires nonzero(host.emit_range);
+
+struct CapturedUniformRangeInput { u64 mask; u64 zero; u32 nonzero; };
+extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
+    cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append);

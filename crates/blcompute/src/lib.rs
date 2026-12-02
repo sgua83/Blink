@@ -457,10 +457,16 @@ struct ExecutionArgumentStage {
 }
 
 #[repr(C)]
-struct ExecutionArgumentUniform { components: usize, offset: u32 }
+struct ExecutionArgumentUniform { components: usize, ranges: usize, offset: u32 }
 
 #[repr(C)]
-struct ExecutionArgumentField { scalar: u32, offset: u32 }
+struct ExecutionArgumentField { scalar: u32, offset: u32, bias: u64 }
+
+#[repr(C)]
+struct ExecutionArgumentRange { component: usize, intervals: *const c_void, count: usize }
+
+#[repr(C)]
+struct ExecutionArgumentInterval { lower: u64, upper: u64 }
 
 #[repr(C)]
 struct ExecutionArgumentScalar { bits: u64, scalar: u32, size: u32 }
@@ -475,13 +481,15 @@ struct ExecutionArgumentHost {
     uniform: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentUniform,
     field: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentField,
     value: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentScalar,
+    range: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentRange,
+    interval: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentInterval,
 }
 
 #[allow(dead_code)]
 #[repr(u32)]
 enum ExecutionArgumentStatus {
     Valid, DatasetCount, Layout, FixedCount, SameLength, Selection, Tile, Compact, Sort, Scan,
-    CustomScan, CustomSegmentedReduce, SegmentedReduce, UniformCount, UniformType,
+    CustomScan, CustomSegmentedReduce, SegmentedReduce, UniformCount, UniformType, UniformRange,
 }
 
 #[repr(C)]
@@ -509,6 +517,7 @@ impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArgum
     const HOST: ExecutionArgumentHost = ExecutionArgumentHost {
         allocate: Self::allocate, shape: Self::shape, relation: Self::relation, stage: Self::stage,
         input: Self::input, uniform: Self::uniform, field: Self::field, value: Self::value,
+        range: Self::range, interval: Self::interval,
     };
 
     unsafe extern "C" fn allocate(context: *mut c_void, count: usize) -> *mut u32 {
@@ -572,13 +581,24 @@ impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArgum
     unsafe extern "C" fn uniform(context: *const c_void, index: usize) -> ExecutionArgumentUniform {
         let state = unsafe { &*context.cast::<Self>() };
         let uniform = &state.program.uniforms()[index];
-        ExecutionArgumentUniform { components: uniform.ty.components.len(), offset: uniform.offset }
+        ExecutionArgumentUniform { components: uniform.ty.components.len(), ranges: uniform.ranges.len(), offset: uniform.offset }
     }
 
     unsafe extern "C" fn field(context: *const c_void, index: usize, component: usize) -> ExecutionArgumentField {
         let state = unsafe { &*context.cast::<Self>() };
         let (scalar, offset) = state.program.uniforms()[index].ty.components[component];
-        ExecutionArgumentField { scalar: scalar as u32, offset }
+        ExecutionArgumentField { scalar: scalar as u32, offset, bias: scalar.order_bias() }
+    }
+
+    unsafe extern "C" fn range(context: *const c_void, index: usize, range: usize) -> ExecutionArgumentRange {
+        let state = unsafe { &*context.cast::<Self>() };
+        let (component, intervals) = &state.program.uniforms()[index].ranges[range];
+        ExecutionArgumentRange { component: *component, intervals: intervals.as_ptr().cast(), count: intervals.len() }
+    }
+
+    unsafe extern "C" fn interval(intervals: *const c_void, index: usize) -> ExecutionArgumentInterval {
+        let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
+        ExecutionArgumentInterval { lower, upper }
     }
 
     unsafe extern "C" fn value(context: *const c_void, index: usize) -> ExecutionArgumentScalar {
@@ -629,6 +649,7 @@ where
         Status::SegmentedReduce => "分段归约的实际输出容量不足以容纳输入段".into(),
         Status::UniformCount => format!("需要 {index} 个标量参数，实际 {}", values.len()),
         Status::UniformType => format!("参数 {} 的分量类型不匹配", program.uniforms()[index].name),
+        Status::UniformRange => format!("参数 {} 的数值不满足统一值入口条件", program.uniforms()[index].name),
     };
     Err(error(message))
 }

@@ -257,14 +257,16 @@ struct ExecutionArgumentInput { usize binding; u32 present; };
 enum ExecutionArgumentStatus:u32 {
     Valid=0;DatasetCount=1;Layout=2;FixedCount=3;SameLength=4;Selection=5;Tile=6;
     Compact=7;Sort=8;Scan=9;CustomScan=10;CustomSegmentedReduce=11;SegmentedReduce=12;
-    UniformCount=13;UniformType=14;
+    UniformCount=13;UniformType=14;UniformRange=15;
 };
 struct ExecutionArgumentStage {
     usize domain; usize selection; u32 has_selection;
     ExecutionArgumentStatus operation; usize source; usize flags; usize target; u32 has_prefix;
 };
-struct ExecutionArgumentUniform { usize components; u32 offset; };
-struct ExecutionArgumentField { u32 scalar; u32 offset; };
+struct ExecutionArgumentUniform { usize components; usize ranges; u32 offset; };
+struct ExecutionArgumentField { u32 scalar; u32 offset; u64 bias; };
+struct ExecutionArgumentRange { usize component; address intervals; usize count; };
+struct ExecutionArgumentInterval { u64 lower; u64 upper; };
 struct ExecutionArgumentScalar { u64 bits; u32 scalar; u32 size; };
 struct ExecutionArgumentHost {
     cfn<address,address,usize> allocate;
@@ -275,11 +277,13 @@ struct ExecutionArgumentHost {
     cfn<ExecutionArgumentUniform,address,usize> uniform;
     cfn<ExecutionArgumentField,address,usize,usize> field;
     cfn<ExecutionArgumentScalar,address,usize> value;
+    cfn<ExecutionArgumentRange,address,usize,usize> range;
+    cfn<ExecutionArgumentInterval,address,usize> interval;
 };
 struct ExecutionArgumentResult { ExecutionArgumentStatus status; usize index; };
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, usize values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
     requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
-    requires nonzero(host.field) requires nonzero(host.value);
+    requires nonzero(host.field) requires nonzero(host.value) requires nonzero(host.range) requires nonzero(host.interval);
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu;

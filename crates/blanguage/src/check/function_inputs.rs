@@ -254,7 +254,7 @@ unsafe extern "C" fn place_domain_parameter(context: *mut std::ffi::c_void, inde
         DomainPlace::Uniform => {
             let ty = inputs.layout.take().unwrap();
             if let Some(entry) = inputs.entry.as_deref_mut() { entry.uniform(&ty); }
-            inputs.program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0 });
+            inputs.program.uniforms.push(Uniform { name: parameter.name.clone(), ty, offset: 0, ranges: Vec::new() });
         }
     }
 }

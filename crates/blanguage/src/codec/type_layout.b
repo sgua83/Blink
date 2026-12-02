@@ -677,11 +677,22 @@ ExecutionArgumentStatus execution_argument_capacity(address words, ExecutionArgu
     return target < source ? stage.operation : ExecutionArgumentStatus::Valid;
 }
 
+bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits,
+    cfn<ExecutionArgumentInterval,address,usize> interval) on cpu requires nonzero(interval) {
+    usize i = 0u64;
+    while (i < requirement.count) {
+        let range = interval(requirement.intervals, i);
+        if (range.lower <= bits && bits <= range.upper) { return true; }
+        i += 1u64;
+    }
+    return false;
+}
+
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, usize values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
     requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
-    requires nonzero(host.field) requires nonzero(host.value) {
+    requires nonzero(host.field) requires nonzero(host.value) requires nonzero(host.range) requires nonzero(host.interval) {
     if (shapes != layout.datasets) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
     let words = host.allocate(context, u64(layout.bytes) / 4u64);
     usize index = 0u64;
@@ -730,15 +741,26 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
     index = 0u64;
     while (index < layout.uniforms) {
         let uniform = host.uniform(context, index);
+        usize requested = 0u64;
+        ExecutionArgumentRange requirement = ExecutionArgumentRange(0u64, address(), 0u64);
+        if (uniform.ranges != 0u64) { requirement = host.range(context, index, requested); }
         usize component = 0u64;
         while (component < uniform.components) {
             let field = host.field(context, index, component);
             let actual = host.value(context, value);
             if (actual.scalar != field.scalar) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
+            while (requested < uniform.ranges && requirement.component == component) {
+                if (!runtime_uniform_contains(requirement, actual.bits ^ field.bias, host.interval)) {
+                    return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index);
+                }
+                requested += 1u64;
+                if (requested < uniform.ranges) { requirement = host.range(context, index, requested); }
+            }
             write_execution_scalar(words, u64(uniform.offset + field.offset), actual);
             value += 1u64;
             component += 1u64;
         }
+        if (requested != uniform.ranges) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index); }
         index += 1u64;
     }
     return ExecutionArgumentResult(ExecutionArgumentStatus::Valid, 0u64);

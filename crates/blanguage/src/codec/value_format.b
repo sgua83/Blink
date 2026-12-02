@@ -1294,9 +1294,35 @@ extern "C" void contract_write_buffer(address output,ContractBufferFields fields
 
 extern "C" ReadStatus contract_read_buffer(address context,ContractBufferFields fields,ContractBufferReader host) on cpu requires nonzero(host.name) requires nonzero(host.access) requires nonzero(host.ty) requires nonzero(host.stride) requires nonzero(host.count){ReadStatus s0=host.name(context,fields.name);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.access(context,fields.access);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.ty(context,fields.ty);if(s2!=ReadStatus::Success){return s2;}ReadStatus s3=host.stride(context,fields.stride);if(s3!=ReadStatus::Success){return s3;}ReadStatus s4=host.count(context,fields.count);if(s4!=ReadStatus::Success){return s4;}return ReadStatus::Success;}
 
-extern "C" void contract_write_uniform(address output,ContractUniformFields fields,ContractUniformWriter host) on cpu requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset){host.name(fields.name,output);host.ty(fields.ty,output);host.offset(fields.offset,output);}
+extern "C" void contract_write_uniform(address output, ContractUniformFields fields, ContractUniformWriter host,
+    u32 constrained, cfn<void,address,address,u64> append) on cpu
+    requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset)
+    requires nonzero(host.ranges) requires nonzero(append) {
+    // The former record starts with a byte count. This count cannot describe any name.
+    if (constrained != 0) { wide(0xffffffffffffffffu64, output, append); }
+    host.name(fields.name, output);
+    host.ty(fields.ty, output);
+    host.offset(fields.offset, output);
+    if (constrained != 0) { host.ranges(fields.ranges, output); }
+}
 
-extern "C" ReadStatus contract_read_uniform(address context,ContractUniformFields fields,ContractUniformReader host) on cpu requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset){ReadStatus s0=host.name(context,fields.name);if(s0!=ReadStatus::Success){return s0;}ReadStatus s1=host.ty(context,fields.ty);if(s1!=ReadStatus::Success){return s1;}ReadStatus s2=host.offset(context,fields.offset);if(s2!=ReadStatus::Success){return s2;}return ReadStatus::Success;}
+extern "C" ReadStatus contract_read_uniform(Bytes input, inout u64 position, address context,
+    ContractUniformFields fields, ContractUniformReader host) on cpu
+    requires nonzero(host.name) requires nonzero(host.ty) requires nonzero(host.offset) requires nonzero(host.ranges) {
+    u64 end = position;
+    let marker = fixed_value(input, end, 8);
+    if (marker.status != ReadStatus::Success) { return marker.status; }
+    let constrained = marker.value == 0xffffffffffffffffu64;
+    if (constrained) { position = end; }
+    let name = host.name(context, fields.name);
+    if (name != ReadStatus::Success) { return name; }
+    let ty = host.ty(context, fields.ty);
+    if (ty != ReadStatus::Success) { return ty; }
+    let offset = host.offset(context, fields.offset);
+    if (offset != ReadStatus::Success) { return offset; }
+    if (constrained) { return host.ranges(context, fields.ranges); }
+    return ReadStatus::Success;
+}
 
 extern "C" void contract_write_texture_dimension_d2(address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append){word(2,output,append);}
 
