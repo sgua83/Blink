@@ -4819,11 +4819,12 @@ struct ElementOriginHost {
     row: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
     next: unsafe extern "C" fn(*mut std::ffi::c_void) -> ElementOriginSource,
     keep: unsafe extern "C" fn(*mut std::ffi::c_void, *const ValueIdentity, usize, u32),
+    discard: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.source_writes::bind_element_origins"]
-    fn b_bind_element_origins(width: usize, writes: *const usize, count: usize, incoming: u32,
+    fn b_bind_element_origins(registers: *const Reg, width: usize, writes: *const usize, count: usize,
         host: ElementOriginHost);
 }
 
@@ -4869,12 +4870,17 @@ fn bind_element_origins(bindings: &mut ElementBindings, proof: &bounds::Proof,
         input.bindings.entry(source).or_insert_with(|| bounds::Proof::default().with_identity(identity));
     }
 
+    unsafe extern "C" fn discard(context: *mut std::ffi::c_void, component: usize) {
+        let input = unsafe { &mut *context.cast::<Input<'_>>() };
+        input.bindings.remove(&ValueIdentity::ElementComponent(component));
+    }
+
     let mut input = Input {
         bindings, proof, registers, row: [].iter(), register: None, current: None,
     };
-    let host = ElementOriginHost { context: std::ptr::from_mut(&mut input).cast(), row, next, keep };
-    unsafe { b_bind_element_origins(registers.map_or(0, |slots| slots.len()), components.as_ptr(), components.len(),
-        registers.is_none().into(), host) };
+    let host = ElementOriginHost { context: std::ptr::from_mut(&mut input).cast(), row, next, keep, discard };
+    let (slots, width) = registers.map_or((ptr::null(), 0), |slots| (slots.as_ptr(), slots.len()));
+    unsafe { b_bind_element_origins(slots, width, components.as_ptr(), components.len(), host) };
 }
 
 #[derive(Clone, Copy)]

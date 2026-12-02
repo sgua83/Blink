@@ -395,35 +395,52 @@ bool written_element_component(address writes, usize count, usize component) on 
     return false;
 }
 
-void bind_element_origin_row(ElementOriginHost host, usize component, usize target, u32 incoming,
+bool written_element_origin(address registers, address writes, usize count, usize component) on cpu {
+    usize index = 0u64;
+    while (index < count) {
+        usize written = proof_component(writes, index);
+        if (proof_component(registers, written) == component) { return true; }
+        index += 1u64;
+    }
+    return false;
+}
+
+void bind_element_origin_row(ElementOriginHost host, usize component, usize target, address registers,
     address writes, usize count) on cpu
     requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) {
     host.row(host.context, component);
     ElementOriginSource origin = host.next(host.context);
     while (origin.identity != address()) {
-        if (incoming != 0 || origin.element == 0 || !written_element_component(writes, count, origin.component)) {
-            host.keep(host.context, origin.identity, target, incoming);
+        if (registers == address() || origin.element == 0 || !written_element_origin(registers, writes, count, origin.component)) {
+            host.keep(host.context, origin.identity, target, u32(registers == address()));
         }
         origin = host.next(host.context);
     }
 }
 
-extern "C" void bind_element_origins(usize width, address writes, usize count, u32 incoming,
+extern "C" void bind_element_origins(address registers, usize width, address writes, usize count,
     ElementOriginHost host) on cpu
-    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) {
-    if (incoming != 0) {
+    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.discard) {
+    if (registers == address()) {
         usize index = 0u64;
         while (index < count) {
-            bind_element_origin_row(host, index, proof_component(writes, index), incoming, writes, count);
+            bind_element_origin_row(host, index, proof_component(writes, index), registers, writes, count);
             index += 1u64;
         }
         return;
     }
 
+    usize index = 0u64;
+    while (index < count) {
+        let component = proof_component(writes, index);
+        host.discard(host.context, proof_component(registers, component));
+        index += 1u64;
+    }
+
     usize component = 0u64;
     while (component < width) {
         if (!written_element_component(writes, count, component)) {
-            bind_element_origin_row(host, component, component, incoming, writes, count);
+            bind_element_origin_row(host, component, component, registers, writes, count);
         }
         component += 1u64;
     }

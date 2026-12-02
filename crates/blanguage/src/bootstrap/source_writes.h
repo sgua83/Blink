@@ -237,10 +237,11 @@ struct ElementOriginHost {
     cfn<void,address,usize> row;
     cfn<ElementOriginSource,address> next;
     cfn<void,address,address,usize,u32> keep;
+    cfn<void,address,usize> discard;
 };
-extern "C" void bind_element_origins(usize width, address writes, usize count, u32 incoming,
+extern "C" void bind_element_origins(address registers, usize width, address writes, usize count,
     ElementOriginHost host) on cpu
-    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep);
+    requires nonzero(host.row) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.discard);
 
 struct LoopProofHost {
     address context;
