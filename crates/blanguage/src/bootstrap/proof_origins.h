@@ -17,6 +17,8 @@ extern "C" void origin_rows_bind_registers(address rows,address registers,usize 
                                             RegisterOriginOrder order) on cpu;
 extern "C" void origin_rows_copy(address original,address output) on cpu;
 extern "C" void origin_rows_replace_field(address output,usize index,address original,usize source) on cpu;
+extern "C" void origin_rows_move_field(address output,usize index,address original,usize source) on cpu;
+extern "C" void origin_rows_merge_first(address output,address original) on cpu;
 extern "C" void origin_rows_clear(address rows) on cpu;
 
 enum ProofAddressPriority:u32 { Bound=0; Original=1; };

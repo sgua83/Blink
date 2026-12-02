@@ -1,4 +1,5 @@
 //! 从已声明的 write／inout 参数追踪调用方位置写入，覆盖表达式与各控制流入口。
+use std::borrow::Cow;
 use super::*;
 use super::owned_records::{PlaceRoot, ProjectionBytes, ProjectionSource, place_root, projection_source, root_name};
 use crate::syntax::wire::{ExprRef, Optional, SignatureNode, Slice, StmtRef, StorageView, Text, TypeRef};
@@ -852,9 +853,9 @@ impl<'b, 'w> Scope<'b, 'w> {
             return Ok(Some((ty,proof,borrow)));
         }
         let (ty,source,owner)=match binding {
-            Binding::Value(value)=>(value.ty.clone(),bounds::Proof::capture(value),None),
-            Binding::Owned(owner)=>(owner.place.ty().clone(),owner.proof.clone(),Some(owner.place.clone())),
-            Binding::OwnedValue(owner)=>(owner.value.ty.clone(),bounds::Proof::capture(&owner.value),owner.place()),
+            Binding::Value(value)=>(value.ty.clone(),Cow::Owned(bounds::Proof::capture(value)),None),
+            Binding::Owned(owner)=>(owner.place.ty().clone(),Cow::Borrowed(&owner.proof),Some(owner.place.clone())),
+            Binding::OwnedValue(owner)=>(owner.value.ty.clone(),Cow::Owned(bounds::Proof::capture(&owner.value)),owner.place()),
             _=>return Ok(None),
         };
         let kept=match (binding,self.writes,owner.as_ref().map(Place::storage)) {
@@ -864,7 +865,7 @@ impl<'b, 'w> Scope<'b, 'w> {
             _=>Vec::new(),
         };
         let mut proof=bounds::Proof::default().with_external_borrows(&ty);
-        proof.assign(&kept,ty.components.len(),source.project(&kept,ty.components.len()));
+        proof.assign_selected(&kept,ty.components.len(),source);
         let Some((selected,parts))=unsafe { builder.world.call(builder.component_projection(expr,name,&ty,owner.as_ref(),None,&|index|Ok(match known_index(index)?{Some(bounds::Operand::Constant(Scalar::U32,value))=>Some(value as u32),_=>None}))).await }?else{return Ok(None);};
         let mut value=None::<bounds::Proof>;let mut borrow=view::Borrow::default();
         for choice in 0..parts.first().map_or(0,Vec::len) {

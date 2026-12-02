@@ -290,7 +290,7 @@ extern "C" void project_element_domains(address proof,usize component,address or
     ElementProjectionHost host) on cpu
     requires nonzero(host.target) requires nonzero(host.slots) requires nonzero(host.nonzero);
 
-enum ProofFieldMode:u32 { Assign=0; Forget=1; Reset=2; Select=3; Copy=4; };
+enum ProofFieldMode:u32 { Assign=0; Forget=1; Reset=2; Select=3; Copy=4; Move=5; Take=6; NumericCopy=7; Conjoin=8; Length=9; };
 struct ProofFieldInput {
     address origins; address conditions; address ranges; usize range_count;
     address domains; usize domain_count; address nonzero; usize nonzero_count;
@@ -299,6 +299,7 @@ struct ProofFieldOutput { address origins; address conditions; address ranges; a
 struct ProofFieldHost {
     cfn<ProofFieldOutput,address,usize,ProofFieldMode,address> prepare;
     cfn<ProofFieldInput,address> input;
+    cfn<ProofFieldInput,address> owned;
     cfn<void,address,usize,address,usize,ProofFieldMode> storage;
 };
 
@@ -315,3 +316,15 @@ extern "C" void write_element_proof(PrefixFieldTree proofs,usize binding,Element
     cfn<void,address> initialize,ProofFieldHost host) on cpu requires nonzero(proofs.stride)
     requires nonzero(field) requires nonzero(initialize) requires nonzero(host.prepare)
     requires nonzero(host.input) requires nonzero(host.storage);
+
+extern "C" void copy_selected_proof_fields(address proof,address source,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) requires nonzero(host.storage);
+extern "C" void move_proof_fields(address proof,address fresh,address components,usize count,usize width,
+    u32 same_indices,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.owned) requires nonzero(host.storage);
+extern "C" void copy_numeric_proof_fields(address result,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input);
+extern "C" void conjoin_proof_fields(address proof,address source,usize width,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input);
+extern "C" void share_proof_length(address proof,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input);

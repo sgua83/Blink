@@ -6,6 +6,8 @@ extern "C" void condition_slots_clear(address owner) on cpu;
 extern "C" void condition_slots_copy(address original,address result) on cpu;
 extern "C" void condition_slots_set(address owner,usize index,address payload) on cpu;
 extern "C" void condition_slots_replace_field(address output,usize index,address original,usize source) on cpu;
+extern "C" void condition_slots_move_field(address output,usize index,address original,usize source) on cpu;
+extern "C" void condition_slots_conjoin_field(address output,usize index,address original) on cpu;
 extern "C" address condition_slots_take(address owner,usize index) on cpu;
 extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu;
 extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cpu;

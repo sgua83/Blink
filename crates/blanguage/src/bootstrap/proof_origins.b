@@ -161,6 +161,31 @@ extern "C" void origin_rows_replace_field(address output,usize index,address ori
     }
 }
 
+extern "C" void origin_rows_move_field(address output,usize index,address original,usize source) on cpu {
+    let target=origin_row(output,index);
+    fact_tree_clear(target);
+    if(source<unsafe_position<OrderedTree>(original).count){
+        let slot=origin_row(original,source);
+        unsafe_position<OrderedTree>(target)=unsafe_position<OrderedTree>(slot);
+        unsafe_position<OrderedTree>(slot)=OrderedTree(address(),0u64,0u64,0u64);
+    }
+}
+
+extern "C" void origin_rows_merge_first(address output,address original) on cpu {
+    if(unsafe_position<OrderedTree>(output).count==0u64){origin_rows_resize(output,1u64);}
+    if(unsafe_position<OrderedTree>(original).count==0u64){return;}
+    let target=origin_row(output,0u64);
+    let row=unsafe_position<OrderedTree>(origin_row(original,0u64));
+    usize at=0u64;
+    while(at<row.count){
+        let identity=origin_at(row.records,at);
+        if(!origin_list_contains(target,identity)){
+            origin_list_insert(target,unsafe_position<OrderedTree>(target).count,identity);
+        }
+        at+=1u64;
+    }
+}
+
 extern "C" void origin_rows_clear(address rows) on cpu {
     origin_rows_resize(rows,0u64);
     fact_tree_clear(rows);

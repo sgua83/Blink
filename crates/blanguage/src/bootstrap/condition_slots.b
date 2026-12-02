@@ -64,6 +64,21 @@ extern "C" void condition_slots_replace_field(address output,usize index,address
     condition_slots_set(output,index,payload);
 }
 
+extern "C" void condition_slots_move_field(address output,usize index,address original,usize source) on cpu {
+    address payload=address();
+    if(source<unsafe_position<OrderedTree>(original).count){payload=take_condition_slot(original,source);}
+    condition_slots_set(output,index,payload);
+}
+
+extern "C" void condition_slots_conjoin_field(address output,usize index,address original) on cpu {
+    if(index>=unsafe_position<OrderedTree>(original).count){return;}
+    let payload=unsafe_position<address>(slot_at(original,index));
+    if(payload!=address()){
+        let cases=clause_source(address_of(payload));
+        condition_slots_conjoin(output,index,unsafe_position<address>(cases.left),unsafe_position<address>(cases.right));
+    }
+}
+
 extern "C" address condition_slots_take(address owner,usize index) on cpu {
     return take_condition_slot(owner,index);
 }

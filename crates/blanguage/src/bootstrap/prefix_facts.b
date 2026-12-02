@@ -972,9 +972,7 @@ extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required
             let raw=unsafe_address(address_bits(address_of(key)));
             unsafe_position<DomainKind>(raw)=DomainKind::Data;
             unsafe_position<u64>(unsafe_address(address_bits(raw)+8u64))=fact.target;
-            let capacity=BitRange(0u64,4294967294u64);
-            intersect_element_proof(write.range_slot(proof,component),
-                RangeInput(address_of(capacity),1u64,c_function(proof_range_record)));
+            constrain_proof_range(write.range_slot(proof,component),4294967295u64);
             domain_tree_insert(write.domain_slot(proof,component),raw);
         }else{
             restrict_element_proof(write.range_slot(proof,component),RangeInput(fact.ranges,fact.count,input.range));
@@ -1233,9 +1231,9 @@ extern "C" void forget_proof_fields(address proof,address components,usize count
     }
 }
 
-extern "C" void copy_proof_fields(address result,address source,ProofFieldHost host) on cpu
+void copy_proof_parts(address result,address source,ProofFieldMode mode,ProofFieldHost host) on cpu
     requires nonzero(host.prepare) requires nonzero(host.input) {
-    let output=host.prepare(result,0u64,ProofFieldMode::Copy,source);
+    let output=host.prepare(result,0u64,mode,source);
     let original=host.input(source);
     origin_rows_copy(original.origins,output.origins);
     condition_slots_copy(original.conditions,output.conditions);
@@ -1258,6 +1256,16 @@ extern "C" void copy_proof_fields(address result,address source,ProofFieldHost h
             unsafe_position<u8>(proof_field_address(original.nonzero,component,1u64));
         component+=1u64;
     }
+}
+
+extern "C" void copy_proof_fields(address result,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input) {
+    copy_proof_parts(result,source,ProofFieldMode::Copy,host);
+}
+
+extern "C" void copy_numeric_proof_fields(address result,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input) {
+    copy_proof_parts(result,source,ProofFieldMode::NumericCopy,host);
 }
 
 extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,
@@ -1305,4 +1313,141 @@ extern "C" void write_element_proof(PrefixFieldTree proofs,usize binding,Element
         }
         component+=1u64;
     }
+}
+
+extern "C" void copy_selected_proof_fields(address proof,address source,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) requires nonzero(host.storage) {
+    if(complete_proof_selection(components,count,width)){
+        copy_proof_fields(proof,source,host);
+        return;
+    }
+    let output=prepare_proof_write(proof,width,ProofFieldMode::Move,source,host);
+    let original=host.input(source);
+    usize at=0u64;
+    while(at<count){
+        let component=proof_field_index(components,at);
+        replace_proof_field(output,component,original,component);
+        host.storage(proof,component,source,component,ProofFieldMode::Select);
+        at+=1u64;
+    }
+}
+
+extern "C" void move_proof_fields(address proof,address fresh,address components,usize count,usize width,
+    u32 same_indices,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.owned) requires nonzero(host.storage) {
+    if(complete_proof_selection(components,count,width)){
+        host.prepare(proof,width,ProofFieldMode::Take,fresh);
+        return;
+    }
+    let output=prepare_proof_write(proof,width,ProofFieldMode::Move,fresh,host);
+    let original=host.owned(fresh);
+    usize at=0u64;
+    while(at<count){
+        let component=proof_field_index(components,at);
+        let source=same_indices!=0 ? component : at;
+        origin_rows_move_field(output.origins,component,original.origins,source);
+        condition_slots_move_field(output.conditions,component,original.conditions,source);
+
+        let ranges=proof_field_address(output.ranges,component,size_of<ProofRangeStorage>());
+        proof_range_drop(ranges);
+        if(source<original.range_count){
+            let row=proof_field_address(original.ranges,source,size_of<ProofRangeStorage>());
+            unsafe_position<ProofRangeStorage>(ranges)=unsafe_position<ProofRangeStorage>(row);
+            unsafe_position<ProofRangeStorage>(row)=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+        }else{
+            proof_range_push(ranges,BitRange(0u64,18446744073709551615u64));
+        }
+
+        let domains=proof_field_address(output.domains,component,size_of<OrderedTree>());
+        fact_tree_clear(domains);
+        if(source<original.domain_count){
+            let row=proof_field_address(original.domains,source,size_of<OrderedTree>());
+            unsafe_position<OrderedTree>(domains)=unsafe_position<OrderedTree>(row);
+            unsafe_position<OrderedTree>(row)=OrderedTree(address(),0u64,0u64,0u64);
+        }
+        unsafe_position<u8>(proof_field_address(output.nonzero,component,1u64))=source<original.nonzero_count
+            ? unsafe_position<u8>(proof_field_address(original.nonzero,source,1u64)) : u8(0);
+        host.storage(proof,component,fresh,source,ProofFieldMode::Move);
+        at+=1u64;
+    }
+}
+
+void constrain_proof_range(address storage,u64 limit) on cpu {
+    usize count=unsafe_position<ProofRangeStorage>(storage).count;
+    while(count!=0u64){
+        let last=proof_range_get(storage,count-1u64);
+        if(last.lower<limit){
+            if(last.upper>=limit){proof_range_set(storage,count-1u64,BitRange(last.lower,limit-1u64));}
+            break;
+        }
+        count-=1u64;
+    }
+    proof_range_truncate(storage,count);
+}
+
+void conjoin_proof_range(address storage,ProofFieldInput original,usize component,u64 limit) on cpu {
+    if(component<original.range_count){
+        let row=proof_field_address(original.ranges,component,size_of<ProofRangeStorage>());
+        intersect_element_proof(storage,RangeInput(proof_range_records(row),
+            unsafe_position<ProofRangeStorage>(row).count,c_function(proof_range_record)));
+    }
+    if(limit!=18446744073709551615u64){constrain_proof_range(storage,limit);}
+}
+
+u64 conjoin_proof_domains(address output,address original,address nonzero,u32 apply_bounds) on cpu {
+    FactCursor cursor=domain_tree_cursor(original);
+    u64 limit=18446744073709551615u64;
+    while(true){
+        let key=domain_tree_next(original,address_of(cursor),0);
+        if(key==address()){return limit;}
+        if(apply_bounds!=0){
+            let kind=unsafe_position<DomainKind>(key);
+            if(kind==DomainKind::Fixed){
+                let payload=unsafe_address(address_bits(key)+4u64);
+                limit=min(limit,u64(unsafe_position<u32>(payload)));
+            }else if(kind==DomainKind::Data || kind==DomainKind::Tile ||
+                     kind==DomainKind::View || kind==DomainKind::ApplicationData){
+                limit=min(limit,4294967295u64);
+            }else if(kind==DomainKind::KnownBits && inspect_domain_cast(key).value!=0u64){
+                unsafe_position<u8>(nonzero)=u8(1);
+            }
+        }
+        domain_tree_insert(output,key);
+    }
+}
+
+void conjoin_proof_numeric(ProofFieldOutput output,ProofFieldInput original,usize component,u32 apply_bounds) on cpu {
+    let nonzero=proof_field_address(output.nonzero,component,1u64);
+    if(component<original.nonzero_count &&
+        unsafe_position<u8>(proof_field_address(original.nonzero,component,1u64))!=u8(0)){
+        unsafe_position<u8>(nonzero)=u8(1);
+    }
+    u64 limit=18446744073709551615u64;
+    if(component<original.domain_count){
+        let target=proof_field_address(output.domains,component,size_of<OrderedTree>());
+        let domains=proof_field_address(original.domains,component,size_of<OrderedTree>());
+        limit=conjoin_proof_domains(target,domains,nonzero,apply_bounds);
+    }
+    conjoin_proof_range(proof_field_address(output.ranges,component,size_of<ProofRangeStorage>()),original,component,limit);
+}
+
+extern "C" void conjoin_proof_fields(address proof,address source,usize width,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input) {
+    let output=host.prepare(proof,width,ProofFieldMode::Conjoin,source);
+    let original=host.input(source);
+    condition_slots_resize(output.conditions,width);
+    usize component=0u64;
+    while(component<width){
+        conjoin_proof_numeric(output,original,component,1);
+        condition_slots_conjoin_field(output.conditions,component,original.conditions);
+        component+=1u64;
+    }
+}
+
+extern "C" void share_proof_length(address proof,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input) {
+    let output=host.prepare(proof,1u64,ProofFieldMode::Length,source);
+    let original=host.input(source);
+    origin_rows_merge_first(output.origins,original.origins);
+    conjoin_proof_numeric(output,original,0u64,0);
 }

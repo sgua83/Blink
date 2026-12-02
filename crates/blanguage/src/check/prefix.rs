@@ -149,7 +149,7 @@ unsafe extern "C" fn element_component(layout: *const Ty, index: usize) -> Eleme
 
 
 #[repr(u32)]
-pub(super) enum ProofFieldMode { Assign, Forget, Reset, Select, Copy }
+pub(super) enum ProofFieldMode { Assign, Forget, Reset, Select, Copy, Move, Take, NumericCopy, Conjoin, Length }
 
 #[repr(C)]
 pub(super) struct ProofFieldInput {
@@ -177,6 +177,7 @@ pub(super) struct ProofFieldOutput {
 pub(super) struct ProofFieldHost {
     pub(super) prepare: unsafe extern "C" fn(*mut bounds::Proof, usize, ProofFieldMode, *const bounds::Proof) -> ProofFieldOutput,
     pub(super) input: unsafe extern "C" fn(*const bounds::Proof) -> ProofFieldInput,
+    pub(super) owned: unsafe extern "C" fn(*mut bounds::Proof) -> ProofFieldInput,
     pub(super) storage: unsafe extern "C" fn(*mut bounds::Proof, usize, *const bounds::Proof, usize, ProofFieldMode),
 }
 
@@ -192,6 +193,18 @@ unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::select_proof_fields"]
     pub(super) fn select_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, components: *const usize,
         count: usize, width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::move_proof_fields"]
+    pub(super) fn move_proof_fields(proof: &mut bounds::Proof, fresh: &mut bounds::Proof, components: *const usize,
+        count: usize, width: usize, same_indices: u32, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::copy_selected_proof_fields"]
+    pub(super) fn copy_selected_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof,
+        components: *const usize, count: usize, width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::copy_numeric_proof_fields"]
+    pub(super) fn copy_numeric_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::conjoin_proof_fields"]
+    pub(super) fn conjoin_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::share_proof_length"]
+    pub(super) fn share_proof_length(output: &mut bounds::Proof, source: &bounds::Proof, host: ProofFieldHost);
     #[link_name = "bootstrap.prefix_facts::write_element_proof"]
     fn write_element_proof(proofs: ElementProofTree, binding: usize, write: ElementWriteSpan, layout: *const Ty, width: usize,
         fresh: *const bounds::Proof, field: unsafe extern "C" fn(*const Ty, usize) -> ElementComponentSpan,
