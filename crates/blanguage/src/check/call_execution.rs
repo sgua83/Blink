@@ -3,16 +3,18 @@ use super::*;
 use cooperative::{Argument,parameter_type};
 use returns::Returned;
 use std::ffi::c_void;
+#[derive(Default)]
 #[repr(C)] struct Phase{phase:u32}
 #[derive(Clone,Copy)]
 #[repr(C)] struct InvokeFacts{external:u32,compiled:u32,domain:u32,application:u32,entry:u32,target:u32,callee_target:u32,kind:u32,kernel:u32}
 #[repr(u32)] enum InvokeNeed{External,InvalidCompiledTarget,Native,Kernel,Domain,InvalidDomain,InvalidCooperative,InvalidConstant,Inline}
 #[derive(Clone,Copy)]
-#[repr(C)] struct CooperateFacts{root:u32,name:u32,kind:u32,arguments:u64,parameters:u64,present:u32,explicit:u32}
-#[repr(u32)] enum CooperateNeed{InvalidRoot,Resolve,Unknown,InvalidKind,CountMismatch,Arguments,Empty,Explicit,Specialize,Inline,Return}
+#[repr(C)] struct CooperateFacts{root:u32,present:u32,arguments:u64,explicit:u32}
+#[repr(C)] struct CooperateDeclaration{present:u32,kind:u32,parameters:u64}
+#[repr(u32)] enum CooperateNeed{InvalidRoot,Unknown,InvalidKind,CountMismatch,Arguments,Empty,Explicit,Specialize,Inline,Return}
 #[repr(C)] pub(super) struct ParameterFacts{access:Access,tile:u32,kind:u32,target:u32,owns:u32,views:u32}
 #[repr(u32)] pub(super) enum ParameterError{None,Owned,Tile,Atomic}
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Default)]
 #[repr(C)] struct InlineCursor{index:u64,part:u64,phase:u32,initialization:u32,bounds:u32}
 #[derive(Clone,Copy,Default)]
 #[repr(C)] struct Count{present:u32,value:u32}
@@ -24,28 +26,55 @@ impl From<Option<u32>> for Count{fn from(value:Option<u32>)->Self{match value{No
  expected_count:Count,actual_count:Count,unit:u32,never:u32,result_ready:u32,result_borrows:u32,result_owns:u32,result_facts:u32,
  input_plain:u32,continuing:u32,items:u64,held:u64,positions:u64,parameter_position:u32,declared:u32,
 }
+#[allow(dead_code)]
 #[repr(u32)] enum InlineNeed{
- InvalidTarget,Recursion,Native,InvalidRecursion,ResultName,Parameter,UnwrapScoped,MaterializeRead,Acceleration,InvalidAcceleration,Texture,InvalidTexture,ParameterType,
- DatasetType,InvalidDatasetAccess,DatasetWrite,DatasetAccess,DatasetShape,InvalidShape,Dataset,Atomic,ReferenceType,ReferenceRead,ReferenceWrite,ReferenceInOut,TileType,InvalidTileAccess,Tile,Value,InvalidArgument,
- Resolve,Prove,Assume,EnterEnvironment,AssignedNames,EnterContext,InitializationInputs,ResultProperties,IsolateInitialization,Materialize,OutputInputs,BoundsInputs,EnterPath,Body,RestoreInitialization,MarkResult,PopCall,RestorePath,JoinPath,ReturnedStorage,Update,RestoreEnvironment,InspectUpdate,InspectPosition,InsertScope,FilterInitialization,OutputDeclared,ForgetOutput,InitializeOutput,BeginProofs,AssignProof,RestoreContext,FinishScoped,Complete,ResultFacts,EnterCooperativeContext,Next,
+ Recursion, UnwrapScoped, MaterializeRead, Acceleration, DatasetType, DatasetWrite, DatasetAccess,
+ Dataset, Atomic, ReferenceType, ReferenceRead, ReferenceWrite, ReferenceInOut, TileType,
+ Tile, Value, EnterEnvironment, EnterContext, EnterCooperativeContext, InitializationInputs, ResultFacts,
+ IsolateInitialization, Materialize, BoundsInputs, EnterPath, RestoreInitialization, MarkResult, PopCall,
+ RestorePath, JoinPath, ReturnedStorage, RestoreEnvironment, InspectUpdate, InspectPosition, InsertScope,
+ FilterInitialization, OutputDeclared, ForgetOutput, InitializeOutput, BeginProofs, RestoreContext, InvalidTarget,
+ Native, InvalidRecursion, ResultName, Parameter, InvalidAcceleration, Texture, InvalidTexture,
+ ParameterType, InvalidDatasetAccess, DatasetShape, InvalidShape, InvalidTileAccess, InvalidArgument, Resolve,
+ Prove, Assume, AssignedNames, ResultProperties, OutputInputs, Body, Update,
+ AssignProof, FinishScoped, Complete, Next, Failed,
 }
-#[repr(C)] struct InlineStep{cursor:InlineCursor,need:InlineNeed}
 #[repr(C)] struct BindingItem{present:u32,value:*const Value}
 #[repr(C)] struct EnvironmentHost{next:unsafe extern "C" fn(*mut c_void)->BindingItem,borrows:unsafe extern "C" fn(*const Value)->u32,owns:unsafe extern "C" fn(*const Value)->u32,facts:unsafe extern "C" fn(*const Value)->u32}
 #[repr(C)] struct PositionHost{next:unsafe extern "C" fn(*mut c_void,*const Position)->u32}
 unsafe extern "C"{
- #[link_name="bootstrap.call_execution::invoke_start"]fn b_invoke_start()->Phase;
- #[link_name="bootstrap.call_execution::invoke_step"]fn b_invoke_step(cursor:*mut Phase,facts:InvokeFacts)->InvokeNeed;
- #[link_name="bootstrap.call_execution::cooperate_start"]fn b_cooperate_start()->Phase;
- #[link_name="bootstrap.call_execution::cooperate_step"]fn b_cooperate_step(cursor:*mut Phase,facts:CooperateFacts)->CooperateNeed;
+ #[link_name="bootstrap.call_execution::advance_invoke"]fn b_advance_invoke(cursor:*mut Phase,facts:InvokeFacts)->InvokeNeed;
+ #[link_name="bootstrap.call_execution::advance_cooperate"]
+ fn b_advance_cooperate(cursor:&mut Phase,facts:CooperateFacts,context:*mut c_void,
+  resolve:unsafe extern "C" fn(*mut c_void)->CooperateDeclaration)->CooperateNeed;
  #[link_name="bootstrap.call_execution::parameter_error"]fn b_parameter_error(facts:ParameterFacts)->ParameterError;
- #[link_name="bootstrap.call_execution::inline_start"]fn b_inline_start()->InlineCursor;
- #[link_name="bootstrap.call_execution::inline_step"]fn b_inline_step(state:InlineCursor,facts:InlineFacts)->InlineStep;
+ #[link_name="bootstrap.call_execution::advance_inline"]
+ fn b_advance_inline(cursor:&mut InlineCursor,facts:&mut InlineFacts,context:*mut c_void,
+  apply:unsafe extern "C" fn(*mut c_void,InlineNeed,u64,u64,&mut InlineFacts)->u32)->InlineNeed;
  #[link_name="bootstrap.call_execution::environment_plain"]fn b_environment_plain(iterator:*mut c_void,facts:u32,host:EnvironmentHost)->u32;
  #[link_name="bootstrap.call_execution::keep_position"]fn b_keep_position(iterator:*mut c_void,position:*const Position,host:PositionHost)->u32;
 }
-fn step_inline(cursor:&mut InlineCursor,facts:InlineFacts)->InlineNeed{
- let step=unsafe{b_inline_step(*cursor,facts)};*cursor=step.cursor;step.need
+unsafe extern "C" fn resolve_cooperation<F: FnMut()->CooperateDeclaration>(context:*mut c_void)->CooperateDeclaration {
+ let resolve=unsafe{&mut *context.cast::<F>()};
+ resolve()
+}
+fn advance_cooperate<F: FnMut()->CooperateDeclaration>(cursor:&mut Phase,facts:CooperateFacts,mut resolve:F)->CooperateNeed {
+ unsafe{b_advance_cooperate(cursor,facts,std::ptr::from_mut(&mut resolve).cast(),resolve_cooperation::<F>)}
+}
+
+unsafe extern "C" fn apply_inline<F>(context:*mut c_void,need:InlineNeed,index:u64,part:u64,facts:&mut InlineFacts)->u32
+where F:FnMut(InlineNeed,usize,usize,&mut InlineFacts)->Result<()> {
+ let (apply,error)=unsafe{&mut *context.cast::<(F,Option<Diagnostic>)>()};
+ match apply(need,index as usize,part as usize,facts) {
+  Ok(())=>1,
+  Err(diagnostic)=>{*error=Some(diagnostic);0}
+ }
+}
+fn advance_inline<F>(cursor:&mut InlineCursor,facts:&mut InlineFacts,apply:F)->Result<InlineNeed>
+where F:FnMut(InlineNeed,usize,usize,&mut InlineFacts)->Result<()> {
+ let mut context=(apply,None);
+ let need=unsafe{b_advance_inline(cursor,facts,std::ptr::from_mut(&mut context).cast(),apply_inline::<F>)};
+ if matches!(need,InlineNeed::Failed){Err(context.1.unwrap())}else{Ok(need)}
 }
 fn target(target:Target)->u32{match target{Target::Cpu=>0,Target::Gpu=>1,Target::Compute=>2}}
 fn kind(kind:FunctionKind)->u32{match kind{FunctionKind::Value=>0,FunctionKind::Cooperative=>1,FunctionKind::Constant=>2}}
@@ -74,11 +103,11 @@ fn keep_position(position:&Position,scopes:&BTreeSet<usize>)->bool{
 }
 impl<'a> Builder<'a>{
  pub(super) async fn invoke_returned(&mut self,instance:crate::generics::Instance,args:Vec<Argument>,span:Span,generated_origin:Option<Arc<GeneratedOrigin>>,syntax:Option<&Expressions>)->Result<Option<Returned>>{
-  let mut cursor=unsafe{b_invoke_start()};
+  let mut cursor=Phase::default();
   let mut signature = None;
   let mut facts=InvokeFacts{external:u32::from(instance.definition.function.external().is_some()),compiled:u32::from(instance.definition.compiled.is_some()),domain:u32::from(instance.definition.execution==crate::execution::Requirement::Domain),
    application:u32::from(self.application.is_some()),entry:u32::from(self.application_entry()),target:target(self.program.target),callee_target:target(instance.definition.function.target()),kind:kind(instance.definition.function.kind()),kernel:0};
-  loop{match unsafe{b_invoke_step(&mut cursor,facts)}{
+  loop{match unsafe{b_advance_invoke(&mut cursor,facts)}{
    InvokeNeed::External=>return unsafe{self.world.call(self.external_call(&instance,args,span,generated_origin)).await}.map(|v|v.map(Returned::value)),
    InvokeNeed::InvalidCompiledTarget=>return self.fail(span,"B161","已编译普通CPU模块调用需要CPU执行目标"),
    InvokeNeed::Native=>return unsafe{self.world.call(self.native_function(instance,args,span,generated_origin,syntax,None)).await},
@@ -97,14 +126,21 @@ impl<'a> Builder<'a>{
   }}
  }
  pub(super) async fn cooperate(&mut self,name:&str,explicit:Option<&crate::syntax::List<crate::syntax::wire::ArgumentNode>>,args:&Expressions,span:Span)->Result<Option<Value>>{
-  let mut cursor=unsafe{b_cooperate_start()};let mut key=None;let mut arguments=None;let mut bound=None;let mut instance=None;let mut result=None;
-  let mut facts=CooperateFacts{root:u32::from(self.is_cooperative_root()),name:0,kind:0,arguments:args.len()as u64,parameters:0,present:0,explicit:u32::from(explicit.is_some())};
-  loop{match unsafe{b_cooperate_step(&mut cursor,facts)}{
+  let mut cursor=Phase::default();let mut key=None;let mut arguments=None;let mut bound=None;let mut instance=None;let mut result=None;
+  let mut facts=CooperateFacts{root:u32::from(self.is_cooperative_root()),arguments:args.len()as u64,present:0,explicit:u32::from(explicit.is_some())};
+  loop{
+   let need=advance_cooperate(&mut cursor,facts,||{
+    key=self.world.resolve(name,self.scope.module(),self.scope.imports(),true).unique();
+    match &key{
+     Some(key)=>{
+      let callee=&self.world.functions[key];
+      CooperateDeclaration{present:1,kind:kind(callee.function.kind()),parameters:callee.function.params().len()as u64}
+     }
+     None=>CooperateDeclaration{present:0,kind:0,parameters:0},
+    }
+   });
+   match need{
    CooperateNeed::InvalidRoot=>return self.fail(span,"B208","cooperate 需要 parallel 或 cooperative 函数的根块声明，不能位于分支／循环或普通值函数中"),
-   CooperateNeed::Resolve=>{
-    key=self.world.resolve(name,self.scope.module(),self.scope.imports(),true).unique();facts.name=u32::from(key.is_some());
-    if let Some(key)=&key{let callee=&self.world.functions[key];facts.kind=kind(callee.function.kind());facts.parameters=callee.function.params().len()as u64;}
-   }
    CooperateNeed::Unknown=>return Err(Diagnostic{source:self.scope.source().clone(),span,code:"B158",message:format!("未知协作函数 {name}")}),
    CooperateNeed::InvalidKind=>return self.fail(span,"B208","cooperate 只能调用声明为 cooperative 的函数"),
    CooperateNeed::CountMismatch=>return self.fail(span,"B162","cooperate 参数数量不匹配"),
@@ -118,32 +154,29 @@ impl<'a> Builder<'a>{
  }
 
  pub(super) async fn inline_instance(&mut self,instance:crate::generics::Instance,args:Vec<Argument>,span:Span,syntax:Option<&Expressions>)->Result<Option<Returned>>{
-  let world=self.world;let mut cursor=unsafe{b_inline_start()};
+  let world=self.world;let mut cursor=InlineCursor::default();
   let mut facts=InlineFacts{target:target(self.program.target),callee_target:target(instance.definition.function.target()),kind:kind(instance.definition.function.kind()),parameters:instance.definition.function.params().len()as u64,arguments:args.len()as u64,..InlineFacts::default()};
-  loop{match step_inline(&mut cursor,facts){
+  match advance_inline(&mut cursor,&mut facts,|_,_,_,facts|{
+   facts.recursive=u32::from(self.calls.contains(&instance.name));
+   Ok(())
+  })?{
    InlineNeed::InvalidTarget=>return self.fail(span,"B161","函数设备能力与当前程序不相容"),
-   InlineNeed::Recursion=>{facts.recursive=u32::from(self.calls.contains(&instance.name));}
    InlineNeed::Native=>return unsafe{world.call(self.native_function(instance,args,span,None,syntax,None)).await},
    InlineNeed::InvalidRecursion=>return self.fail(span,"B160","当前设备函数不允许递归调用"),
-   InlineNeed::ResultName=>break,
+   InlineNeed::ResultName=>{},
    _=>unsafe{std::hint::unreachable_unchecked()},
-  }}
+  }
   let mut key=instance.name.clone();let callee=&instance.definition;
   let result_name=unsafe{world.call(instance.bindings.type_name(world,&callee.function.result(),(&callee.source,&callee.module,&callee.imports),callee.function.span())).await}?;
   facts.unit=u32::from(result_name.name=="void");facts.never=u32::from(result_name.is_never());
   let mut parameters=Some(instance.parameters(world).zip(args));let mut param:Option<Param>=None;let mut argument=None;let mut ty=None;
   let mut env=BTreeMap::new();let mut borrowed=Vec::new();let mut held=Vec::new();let mut requirements=None;
   let mut old_env=None;let mut old_binding_uses=None;let mut callee_scope=None;let mut old_context=None;
-  let mut caller_initialization=None;let mut result_layout=None;let mut output_inputs=None;let mut caller_path=None;
-  let mut result:Option<Returned>=None;let mut returned=None;let mut updates=Vec::new();let mut proofs=None;let mut fresh_scopes=BTreeSet::new();
+  let mut caller_initialization=None;let mut result_layout:Option<owned_values::StorageLayout>=None;let mut output_inputs=None;let mut caller_path=None;
+  let mut result:Option<Returned>=None;let mut returned=None;let mut updates:Vec<(OwnedBinding,Vec<owned_presence::Presence>)>=Vec::new();let mut proofs=None;let mut fresh_scopes=BTreeSet::new();
   loop{
-   let need=step_inline(&mut cursor,facts);let index=cursor.index as usize;
-   match need{
-    InlineNeed::Parameter=>{
-     let(next,value)=unsafe{parameters.as_mut().unwrap_unchecked().next().unwrap_unchecked()};let bound=unsafe{world.call(next).await}?;
-     facts.access=bound.access as u32;facts.dataset=u32::from(bound.ty.dataset);facts.tile=u32::from(bound.ty.tile);facts.acceleration=u32::from(bound.ty.is_acceleration());facts.texture=u32::from(bound.ty.is_texture_resource());facts.counted=u32::from(bound.ty.count.is_some());
-     facts.argument=argument_kind(&value);param=Some(bound);argument=Some(value);
-    }
+   let need=advance_inline(&mut cursor,&mut facts,|need,index,part,facts|{
+    match need{
     InlineNeed::UnwrapScoped=>{
      let Argument::Scoped{value,owner}=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      held.push(owner);let value=Argument::resource(value);facts.argument=argument_kind(&value);argument=Some(value);
@@ -156,21 +189,10 @@ impl<'a> Builder<'a>{
      let Argument::Acceleration(value)=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      env.insert(unsafe{param.as_ref().unwrap_unchecked()}.name.clone(),Binding::Acceleration(value));
     }
-    InlineNeed::InvalidAcceleration=>return self.fail(span,"B183","read acceleration 参数需要加速结构资源"),
-    InlineNeed::Texture=>{
-     let Argument::Texture(value)=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
-     let param=unsafe{param.as_ref().unwrap_unchecked()};unsafe{world.call(self.texture_parameter(param,&value,(&callee.source,&callee.module,&callee.imports),span)).await}?;
-     env.insert(param.name.clone(),Binding::Texture(value));
-    }
-    InlineNeed::InvalidTexture=>return self.fail(span,"B239","只读纹理参数需要相同维度的纹理资源"),
-    InlineNeed::ParameterType=>{
-     ty=Some(unsafe{world.call(parameter_type(world,param.as_ref().unwrap_unchecked(),(&callee.source,&callee.module,&callee.imports,callee.function.kind()),self.program.target)).await}?);
-    }
     InlineNeed::DatasetType=>{
      let Argument::Dataset(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      self.require_same(unsafe{ty.as_ref().unwrap_unchecked()},self.dataset_layout(view).1,span)?;facts.actual_access=view.access as u32;
     }
-    InlineNeed::InvalidDatasetAccess=>return self.fail(span,"B224","并行实例的dataset借用需要对应的实际来源权限"),
     InlineNeed::DatasetWrite=>{
      let Argument::Dataset(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      let place=self.dataset_element(view,self.global_index,false);self.forget_output_initialization(&place,span)?;
@@ -180,12 +202,6 @@ impl<'a> Builder<'a>{
      let Argument::Dataset(view)=(unsafe{argument.as_mut().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      view.access=unsafe{param.as_ref().unwrap_unchecked()}.access;
     }
-    InlineNeed::DatasetShape=>{
-     let param=unsafe{param.as_ref().unwrap_unchecked()};let Argument::Dataset(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
-     facts.expected_count=unsafe{world.call(world.shape(&param.ty.count,&callee.source,param.span,&callee.module,&callee.imports)).await}?.into();
-     facts.actual_count=self.program.buffers[view.binding].count.into();
-    }
-    InlineNeed::InvalidShape=>return self.fail(span,"B167","调用方没有声明函数需要的数据形状"),
     InlineNeed::Dataset=>{
      let Argument::Dataset(view)=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      env.insert(unsafe{param.as_ref().unwrap_unchecked()}.name.clone(),Binding::Data(view));
@@ -216,7 +232,6 @@ impl<'a> Builder<'a>{
      let Argument::Tile(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      self.require_same(unsafe{ty.as_ref().unwrap_unchecked()},&view.ty,span)?;facts.actual_access=self.tiles[view.tile].access as u32;
     }
-    InlineNeed::InvalidTileAccess=>return self.fail(span,"B214","tile 实参与参数必须具有相同的只读／atomic 访问权限"),
     InlineNeed::Tile=>{
      let Argument::Tile(view)=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
      env.insert(unsafe{param.as_ref().unwrap_unchecked()}.name.clone(),Binding::Tile(view));
@@ -226,20 +241,9 @@ impl<'a> Builder<'a>{
      self.require_same(unsafe{ty.as_ref().unwrap_unchecked()},&value.ty,span)?;value.literal=false;
      env.insert(unsafe{param.as_ref().unwrap_unchecked()}.name.clone(),Binding::Value(value));
     }
-    InlineNeed::InvalidArgument=>return self.fail(span,"B207","函数参数需要匹配的值、数据集、独占／原子位置或 tile 借用"),
-
-    InlineNeed::Resolve=>{
-     parameters.take();param.take();argument.take();ty.take();
-     requirements=Some(unsafe{world.call(contracts::resolve(self,(&instance).into(),&LexicalScope::Function(instance.clone()),&env,&BTreeMap::new())).await}?);
-    }
-    InlineNeed::Prove=>{unsafe{world.call(contracts::prove(self,requirements.as_ref().unwrap_unchecked(),span)).await}?;}
-    InlineNeed::Assume=>{unsafe{world.call(contracts::assume(self,(&instance).into(),&mut env,requirements.as_ref().unwrap_unchecked())).await}?;requirements.take();}
     InlineNeed::EnterEnvironment=>{
      old_env=Some(std::mem::replace(&mut self.env,std::mem::take(&mut env)));old_binding_uses=Some(std::mem::take(&mut self.binding_uses));
      callee_scope=Some(LexicalScope::Function(instance.clone()));
-    }
-    InlineNeed::AssignedNames=>{
-     self.binding_uses=unsafe{world.call(collect_binding_uses(world,callee_scope.as_ref().unwrap_unchecked(),callee.function.body().as_ref().unwrap_unchecked())).await}?;
     }
     need@(InlineNeed::EnterContext|InlineNeed::EnterCooperativeContext)=>{
      let old_scope=self.scope.clone();let old_in_function=self.in_function;let old_cooperative=self.cooperative_root;let old_block=self.block_depth;let old_loop=self.loop_depth;let old_iterators=std::mem::take(&mut self.iterators);
@@ -252,6 +256,81 @@ impl<'a> Builder<'a>{
      self.cooperative_root=matches!(need,InlineNeed::EnterCooperativeContext).then_some(0);self.calls.push(std::mem::take(&mut key));
     }
     InlineNeed::InitializationInputs=>{facts.input_plain=plain_environment(&self.env,false);}
+    InlineNeed::ResultFacts=>{
+     let storage=unsafe{result_layout.as_ref().unwrap_unchecked()}.storage();
+     facts.result_facts=u32::from(bounds::Proof::fact_components(&storage).next().is_some());
+    }
+    InlineNeed::IsolateInitialization=>{caller_initialization=Some(std::mem::take(&mut self.initialized));}
+    InlineNeed::Materialize=>{self.materialize_input_bindings();}
+    InlineNeed::BoundsInputs=>{facts.input_plain=plain_environment(&self.env,true);}
+    InlineNeed::EnterPath=>{caller_path=Some(std::mem::take(&mut self.path));}
+    InlineNeed::RestoreInitialization=>{self.initialized=unsafe{caller_initialization.take().unwrap_unchecked()};}
+    InlineNeed::MarkResult=>{if let Some(Returned::Value(value))=&mut result{value.literal=false;}}
+    InlineNeed::PopCall=>{self.calls.pop();}
+    InlineNeed::RestorePath=>{self.path=unsafe{caller_path.take().unwrap_unchecked()};}
+    InlineNeed::JoinPath=>{self.path=bounds::Clause::both(unsafe{caller_path.as_ref().unwrap_unchecked()},&self.path);caller_path.take();}
+    InlineNeed::ReturnedStorage=>{returned=result.as_ref().map(|value|self.returned_storage(value));}
+    InlineNeed::RestoreEnvironment=>{self.env=unsafe{old_env.take().unwrap_unchecked()};}
+    InlineNeed::InspectUpdate=>{
+     facts.access=borrowed[index].1 as u32;facts.positions=updates[index].0.initialization.as_ref().map_or(0,|positions|positions.len())as u64;
+    }
+    InlineNeed::InspectPosition=>{
+     let position=&unsafe{updates[index].0.initialization.as_ref().unwrap_unchecked()}[part];facts.parameter_position=u32::from(matches!(position,Position::Parameter(..)));
+    }
+    InlineNeed::InsertScope=>{
+     let Position::Parameter(scope,_)=&unsafe{updates[index].0.initialization.as_ref().unwrap_unchecked()}[part]else{unsafe{std::hint::unreachable_unchecked()}};
+     fresh_scopes.insert(*scope);
+    }
+    InlineNeed::FilterInitialization=>{self.initialized.retain(|position|keep_position(position,&fresh_scopes));}
+    InlineNeed::OutputDeclared=>{facts.declared=u32::from(outputs::declared(&instance,borrowed[index].0));}
+    InlineNeed::ForgetOutput=>{self.forget_output_initialization(&borrowed[index].2,span)?;}
+    InlineNeed::InitializeOutput=>{self.initialize_output(&borrowed[index].2,&updates[index].1);}
+    InlineNeed::BeginProofs=>{proofs=Some(std::mem::take(&mut updates).into_iter());}
+    InlineNeed::RestoreContext=>{
+     self.binding_uses=unsafe{old_binding_uses.take().unwrap_unchecked()};
+     let(scope,in_function,cooperative,block,loop_depth,iterators,source_context,source_definition,source_site)=unsafe{old_context.take().unwrap_unchecked()};
+     self.scope=scope;self.source_definition=source_definition;self.source_context=source_context;self.source_site=source_site;self.in_function=in_function;self.cooperative_root=cooperative;self.block_depth=block;self.loop_depth=loop_depth;self.iterators=iterators;
+    }
+    _=>unsafe{std::hint::unreachable_unchecked()},
+    }
+    Ok(())
+   })?;
+   let index=cursor.index as usize;
+   match need{
+    InlineNeed::Parameter=>{
+     let(next,value)=unsafe{parameters.as_mut().unwrap_unchecked().next().unwrap_unchecked()};let bound=unsafe{world.call(next).await}?;
+     facts.access=bound.access as u32;facts.dataset=u32::from(bound.ty.dataset);facts.tile=u32::from(bound.ty.tile);facts.acceleration=u32::from(bound.ty.is_acceleration());facts.texture=u32::from(bound.ty.is_texture_resource());facts.counted=u32::from(bound.ty.count.is_some());
+     facts.argument=argument_kind(&value);param=Some(bound);argument=Some(value);
+    }
+    InlineNeed::InvalidAcceleration=>return self.fail(span,"B183","read acceleration 参数需要加速结构资源"),
+    InlineNeed::Texture=>{
+     let Argument::Texture(value)=(unsafe{argument.take().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
+     let param=unsafe{param.as_ref().unwrap_unchecked()};unsafe{world.call(self.texture_parameter(param,&value,(&callee.source,&callee.module,&callee.imports),span)).await}?;
+     env.insert(param.name.clone(),Binding::Texture(value));
+    }
+    InlineNeed::InvalidTexture=>return self.fail(span,"B239","只读纹理参数需要相同维度的纹理资源"),
+    InlineNeed::ParameterType=>{
+     ty=Some(unsafe{world.call(parameter_type(world,param.as_ref().unwrap_unchecked(),(&callee.source,&callee.module,&callee.imports,callee.function.kind()),self.program.target)).await}?);
+    }
+    InlineNeed::InvalidDatasetAccess=>return self.fail(span,"B224","并行实例的dataset借用需要对应的实际来源权限"),
+    InlineNeed::DatasetShape=>{
+     let param=unsafe{param.as_ref().unwrap_unchecked()};let Argument::Dataset(view)=(unsafe{argument.as_ref().unwrap_unchecked()})else{unsafe{std::hint::unreachable_unchecked()}};
+     facts.expected_count=unsafe{world.call(world.shape(&param.ty.count,&callee.source,param.span,&callee.module,&callee.imports)).await}?.into();
+     facts.actual_count=self.program.buffers[view.binding].count.into();
+    }
+    InlineNeed::InvalidShape=>return self.fail(span,"B167","调用方没有声明函数需要的数据形状"),
+    InlineNeed::InvalidTileAccess=>return self.fail(span,"B214","tile 实参与参数必须具有相同的只读／atomic 访问权限"),
+    InlineNeed::InvalidArgument=>return self.fail(span,"B207","函数参数需要匹配的值、数据集、独占／原子位置或 tile 借用"),
+
+    InlineNeed::Resolve=>{
+     parameters.take();param.take();argument.take();ty.take();
+     requirements=Some(unsafe{world.call(contracts::resolve(self,(&instance).into(),&LexicalScope::Function(instance.clone()),&env,&BTreeMap::new())).await}?);
+    }
+    InlineNeed::Prove=>{unsafe{world.call(contracts::prove(self,requirements.as_ref().unwrap_unchecked(),span)).await}?;}
+    InlineNeed::Assume=>{unsafe{world.call(contracts::assume(self,(&instance).into(),&mut env,requirements.as_ref().unwrap_unchecked())).await}?;requirements.take();}
+    InlineNeed::AssignedNames=>{
+     self.binding_uses=unsafe{world.call(collect_binding_uses(world,callee_scope.as_ref().unwrap_unchecked(),callee.function.body().as_ref().unwrap_unchecked())).await}?;
+    }
     InlineNeed::ResultProperties=>{
      let layout=unsafe{world.call(self.storage_layout(&result_name,callee.function.span())).await}?;
      let storage=layout.storage();
@@ -260,59 +339,23 @@ impl<'a> Builder<'a>{
      facts.result_ready=1;
      result_layout=Some(layout);
     }
-    InlineNeed::ResultFacts=>{
-     let storage=unsafe{result_layout.as_ref().unwrap_unchecked()}.storage();
-     facts.result_facts=u32::from(bounds::Proof::fact_components(&storage).next().is_some());
-    }
-    InlineNeed::IsolateInitialization=>{caller_initialization=Some(std::mem::take(&mut self.initialized));}
-    InlineNeed::Materialize=>{self.materialize_input_bindings();}
     InlineNeed::OutputInputs=>{output_inputs=Some(unsafe{world.call(outputs::current_inputs(self,&instance)).await}?);}
-    InlineNeed::BoundsInputs=>{facts.input_plain=plain_environment(&self.env,true);}
-    InlineNeed::EnterPath=>{caller_path=Some(std::mem::take(&mut self.path));}
     InlineNeed::Body=>{
      (result,_)=unsafe{world.call(self.function_body(&instance,&result_name,result_layout.take(),callee.function.body().as_ref().unwrap_unchecked())).await}?;
      facts.continuing=u32::from(self.flow.continues());facts.items=borrowed.len()as u64;facts.held=held.len()as u64;
     }
-    InlineNeed::RestoreInitialization=>{self.initialized=unsafe{caller_initialization.take().unwrap_unchecked()};}
-    InlineNeed::MarkResult=>{if let Some(Returned::Value(value))=&mut result{value.literal=false;}}
-    InlineNeed::PopCall=>{self.calls.pop();}
-    InlineNeed::RestorePath=>{self.path=unsafe{caller_path.take().unwrap_unchecked()};}
-    InlineNeed::JoinPath=>{self.path=bounds::Clause::both(unsafe{caller_path.as_ref().unwrap_unchecked()},&self.path);caller_path.take();}
-    InlineNeed::ReturnedStorage=>{returned=result.as_ref().map(|value|self.returned_storage(value));}
     InlineNeed::Update=>{
      let(parameter,_,place)=&borrowed[index];let owner=self.borrow_owned(place.clone());
      let guards=unsafe{world.call(outputs::guards(self,&instance,*parameter,place.ty(),output_inputs.as_ref().unwrap_unchecked(),returned.as_ref())).await}?;
      updates.push((owner,guards));
     }
-    InlineNeed::RestoreEnvironment=>{self.env=unsafe{old_env.take().unwrap_unchecked()};}
-    InlineNeed::InspectUpdate=>{
-     facts.access=borrowed[index].1 as u32;facts.positions=updates[index].0.initialization.as_ref().map_or(0,|positions|positions.len())as u64;
-    }
-    InlineNeed::InspectPosition=>{
-     let position=&unsafe{updates[index].0.initialization.as_ref().unwrap_unchecked()}[cursor.part as usize];facts.parameter_position=u32::from(matches!(position,Position::Parameter(..)));
-    }
-    InlineNeed::InsertScope=>{
-     let Position::Parameter(scope,_)=&unsafe{updates[index].0.initialization.as_ref().unwrap_unchecked()}[cursor.part as usize]else{unsafe{std::hint::unreachable_unchecked()}};
-     fresh_scopes.insert(*scope);
-    }
-    InlineNeed::FilterInitialization=>{self.initialized.retain(|position|keep_position(position,&fresh_scopes));}
-    InlineNeed::OutputDeclared=>{facts.declared=u32::from(outputs::declared(&instance,borrowed[index].0));}
-    InlineNeed::ForgetOutput=>{self.forget_output_initialization(&borrowed[index].2,span)?;}
-    InlineNeed::InitializeOutput=>{self.initialize_output(&borrowed[index].2,&updates[index].1);}
-    InlineNeed::BeginProofs=>{proofs=Some(std::mem::take(&mut updates).into_iter());}
     InlineNeed::AssignProof=>{
      let(owner,_)=unsafe{proofs.as_mut().unwrap_unchecked().next().unwrap_unchecked()};
      unsafe{world.call(self.assign_owned_proof(&owner.place,owner.proof,owner.uniform)).await}?;
     }
-    InlineNeed::RestoreContext=>{
-     self.binding_uses=unsafe{old_binding_uses.take().unwrap_unchecked()};
-     let(scope,in_function,cooperative,block,loop_depth,iterators,source_context,source_definition,source_site)=unsafe{old_context.take().unwrap_unchecked()};
-     self.scope=scope;self.source_definition=source_definition;self.source_context=source_context;self.source_site=source_site;self.in_function=in_function;self.cooperative_root=cooperative;self.block_depth=block;self.loop_depth=loop_depth;self.iterators=iterators;
-    }
     InlineNeed::FinishScoped=>{unsafe{world.call(self.finish_scoped_argument(&held[index],span)).await}?;}
     InlineNeed::Complete=>return Ok(result),
-    InlineNeed::Next=>{},
-    InlineNeed::InvalidTarget|InlineNeed::Recursion|InlineNeed::Native|InlineNeed::InvalidRecursion|InlineNeed::ResultName=>unsafe{std::hint::unreachable_unchecked()},
+    _=>unsafe{std::hint::unreachable_unchecked()},
    }
   }
  }

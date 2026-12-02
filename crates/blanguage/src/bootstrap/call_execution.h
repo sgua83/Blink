@@ -6,8 +6,9 @@ enum ArgumentKind:u32 {Other=0;Acceleration=1;Texture=2;Value=3;Dataset=4;Scoped
 struct Phase {u32 phase;};
 struct InvokeFacts {u32 external;u32 compiled;u32 domain;u32 application;u32 entry;CallTarget target;CallTarget callee_target;CallKind kind;u32 kernel;};
 enum InvokeNeed:u32 {External=0;InvalidCompiledTarget=1;Native=2;Kernel=3;Domain=4;InvalidDomain=5;InvalidCooperative=6;InvalidConstant=7;Inline=8;};
-struct CooperateFacts {u32 root;u32 name;CallKind kind;u64 arguments;u64 parameters;u32 present;u32 explicit;};
-enum CooperateNeed:u32 {InvalidRoot=0;Resolve=1;Unknown=2;InvalidKind=3;CountMismatch=4;Arguments=5;Empty=6;Explicit=7;Specialize=8;Inline=9;Return=10;};
+struct CooperateFacts {u32 root;u32 present;u64 arguments;u32 explicit;};
+struct CooperateDeclaration {u32 present;CallKind kind;u64 parameters;};
+enum CooperateNeed:u32 {InvalidRoot=0;Unknown=1;InvalidKind=2;CountMismatch=3;Arguments=4;Empty=5;Explicit=6;Specialize=7;Inline=8;Return=9;};
 struct ParameterFacts {CallAccess access;u32 tile;CallKind kind;CallTarget target;u32 owns;u32 views;};
 enum ParameterError:u32 {None=0;Owned=1;Tile=2;Atomic=3;};
 struct InlineCursor {u64 index;u64 part;u32 phase;u32 initialization;u32 bounds;};
@@ -19,21 +20,26 @@ struct InlineFacts {
  u32 input_plain;u32 continuing;u64 items;u64 held;u64 positions;u32 parameter_position;u32 declared;
 };
 enum InlineNeed:u32 {
- InvalidTarget=0;Recursion=1;Native=2;InvalidRecursion=3;ResultName=4;Parameter=5;UnwrapScoped=6;MaterializeRead=7;Acceleration=8;InvalidAcceleration=9;Texture=10;InvalidTexture=11;ParameterType=12;
- DatasetType=13;InvalidDatasetAccess=14;DatasetWrite=15;DatasetAccess=16;DatasetShape=17;InvalidShape=18;Dataset=19;Atomic=20;ReferenceType=21;ReferenceRead=22;ReferenceWrite=23;ReferenceInOut=24;TileType=25;InvalidTileAccess=26;Tile=27;Value=28;InvalidArgument=29;
- Resolve=30;Prove=31;Assume=32;EnterEnvironment=33;AssignedNames=34;EnterContext=35;InitializationInputs=36;ResultProperties=37;IsolateInitialization=38;Materialize=39;OutputInputs=40;BoundsInputs=41;EnterPath=42;Body=43;RestoreInitialization=44;MarkResult=45;PopCall=46;RestorePath=47;JoinPath=48;ReturnedStorage=49;Update=50;RestoreEnvironment=51;InspectUpdate=52;InspectPosition=53;InsertScope=54;FilterInitialization=55;OutputDeclared=56;ForgetOutput=57;InitializeOutput=58;BeginProofs=59;AssignProof=60;RestoreContext=61;FinishScoped=62;Complete=63;ResultFacts=64;EnterCooperativeContext=65;Next=66;
+    Recursion=0; UnwrapScoped=1; MaterializeRead=2; Acceleration=3; DatasetType=4; DatasetWrite=5; DatasetAccess=6;
+    Dataset=7; Atomic=8; ReferenceType=9; ReferenceRead=10; ReferenceWrite=11; ReferenceInOut=12; TileType=13;
+    Tile=14; Value=15; EnterEnvironment=16; EnterContext=17; EnterCooperativeContext=18; InitializationInputs=19; ResultFacts=20;
+    IsolateInitialization=21; Materialize=22; BoundsInputs=23; EnterPath=24; RestoreInitialization=25; MarkResult=26; PopCall=27;
+    RestorePath=28; JoinPath=29; ReturnedStorage=30; RestoreEnvironment=31; InspectUpdate=32; InspectPosition=33; InsertScope=34;
+    FilterInitialization=35; OutputDeclared=36; ForgetOutput=37; InitializeOutput=38; BeginProofs=39; RestoreContext=40; InvalidTarget=41;
+    Native=42; InvalidRecursion=43; ResultName=44; Parameter=45; InvalidAcceleration=46; Texture=47; InvalidTexture=48;
+    ParameterType=49; InvalidDatasetAccess=50; DatasetShape=51; InvalidShape=52; InvalidTileAccess=53; InvalidArgument=54; Resolve=55;
+    Prove=56; Assume=57; AssignedNames=58; ResultProperties=59; OutputInputs=60; Body=61; Update=62;
+    AssignProof=63; FinishScoped=64; Complete=65; Next=66; Failed=67;
 };
-struct InlineStep {InlineCursor cursor;InlineNeed need;};
 struct BindingItem {u32 present;address value;};
 struct EnvironmentHost {cfn<BindingItem,address> next;cfn<u32,address> borrows;cfn<u32,address> owns;cfn<u32,address> facts;};
 struct PositionHost {cfn<u32,address,address> next;};
-extern "C" Phase invoke_start() on cpu;
-extern "C" InvokeNeed invoke_step(inout Phase cursor,InvokeFacts facts) on cpu;
-extern "C" Phase cooperate_start() on cpu;
-extern "C" CooperateNeed cooperate_step(inout Phase cursor,CooperateFacts facts) on cpu;
+extern "C" InvokeNeed advance_invoke(inout Phase cursor,InvokeFacts facts) on cpu;
+extern "C" CooperateNeed advance_cooperate(inout Phase cursor, CooperateFacts facts,
+    address context,cfn<CooperateDeclaration,address> resolve) on cpu requires nonzero(resolve);
 extern "C" ParameterError parameter_error(ParameterFacts facts) on cpu;
-extern "C" InlineCursor inline_start() on cpu;
-extern "C" InlineStep inline_step(InlineCursor state,InlineFacts facts) on cpu;
+extern "C" InlineNeed advance_inline(inout InlineCursor cursor, inout InlineFacts facts,
+    address context, cfn<u32,address,InlineNeed,u64,u64,inout<InlineFacts>> apply) on cpu requires nonzero(apply);
 extern "C" u32 environment_plain(address iterator,u32 facts,EnvironmentHost host) on cpu requires nonzero(host.next) requires nonzero(host.borrows) requires nonzero(host.owns) requires nonzero(host.facts);
 extern "C" u32 keep_position(address iterator,address position,PositionHost host) on cpu requires nonzero(host.next);
 
