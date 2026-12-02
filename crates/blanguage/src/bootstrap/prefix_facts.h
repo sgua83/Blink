@@ -273,9 +273,6 @@ extern "C" u32 proof_element_covers(ElementProofView proof,address scalar,BitPat
     requires nonzero(required.get);
 extern "C" void restrict_element_proof(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get);
 
-struct ElementObservedBits { BitPattern known; u32 visible; };
-extern "C" ElementObservedBits observed_element_range(address scalar,RangeInput ranges,address domains) on cpu
-    requires nonzero(ranges.get);
 struct ApplicationElementSource { address layout; u32 root_offset; u32 empty; };
 struct ApplicationElementStep { usize next; usize binding; usize component; u32 present; };
 struct ApplicationElementInput {
@@ -360,17 +357,24 @@ struct CapturedLengthHost {
 extern "C" void collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
     requires nonzero(host.same) requires nonzero(host.emit);
 extern "C" u32 capture_elements_from(CallAccess access) on cpu;
-struct CapturedElementField { BuiltinScalar scalar; u32 word; };
-struct CapturedElementHost {
-    cfn<CapturedElementField,address,usize> field;
-    cfn<void,address,CapturedElementField> observe;
-    cfn<u32,address,usize> index_known;
-    cfn<void,address,u32,usize> emit_index;
-    cfn<void,address,u32> emit_range;
+struct CapturedElementLayout {
+    address root;
+    address projected;
+    usize width;
+    usize binding;
+    usize targets;
+    u32 base;
 };
-extern "C" void collect_captured_elements(address context, usize words, usize targets, CapturedElementHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.observe) requires nonzero(host.index_known)
-    requires nonzero(host.emit_index) requires nonzero(host.emit_range);
+struct CapturedElementHost {
+    cfn<ElementContractField,address,usize> field;
+    cfn<address,address,usize,address> observe;
+    cfn<u32,address,usize,usize,u64,u32> index_known;
+    cfn<void,address,ElementContractFact> emit;
+};
+extern "C" void collect_captured_elements(CapturedElementLayout layout, address model, address context,
+    address output, CapturedElementHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.observe)
+    requires nonzero(host.index_known) requires nonzero(host.emit);
 
 struct CapturedUniformRangeInput { u64 mask; u64 zero; u32 nonzero; };
 extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,

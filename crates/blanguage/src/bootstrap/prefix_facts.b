@@ -1137,7 +1137,8 @@ bool visible_element_range(FactScalarView scalar,RangeInput range,BitPattern kno
     return interval.lower!=0u64 || interval.upper!=scalar.mask;
 }
 
-extern "C" ElementObservedBits observed_element_range(address scalar,RangeInput ranges,address domains) on cpu
+struct ElementObservedBits { BitPattern known; u32 visible; };
+ElementObservedBits observed_element_range(address scalar,RangeInput ranges,address domains) on cpu
     requires nonzero(ranges.get) {
     let encoding=inspect_fact_scalar(scalar);
     BitPattern known=BitPattern(0u64,0u64);
@@ -1549,24 +1550,54 @@ extern "C" u32 capture_elements_from(CallAccess access) on cpu {
     return (access == CallAccess::Read || access == CallAccess::InOut) ? 1 : 0;
 }
 
-extern "C" void collect_captured_elements(address context, usize words, usize targets, CapturedElementHost host) on cpu
-    requires nonzero(host.field) requires nonzero(host.observe) requires nonzero(host.index_known)
-    requires nonzero(host.emit_index) requires nonzero(host.emit_range) {
-    usize i = 0u64;
-    while (i < words) {
-        let field = host.field(context, i);
-        if (field.scalar != BuiltinScalar::Bool) {
-            host.observe(context, field);
-            if (field.scalar == BuiltinScalar::U32) {
+usize captured_element_component(read CapturedElementLayout layout, ElementContractField projected,
+    u32 scalar, cfn<ElementContractField,address,usize> field) on cpu requires nonzero(field) {
+    let word = layout.base + projected.span.word;
+    usize component = 0u64;
+    while (true) {
+        let root = field(layout.root, component);
+        if (root.span.word == word && u32(unsafe_position<u8>(root.scalar)) == scalar) {
+            return component;
+        }
+        component += 1u64;
+    }
+}
+
+extern "C" void collect_captured_elements(CapturedElementLayout layout, address model, address context,
+    address output, CapturedElementHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.observe)
+    requires nonzero(host.index_known) requires nonzero(host.emit) {
+    usize field = 0u64;
+    while (field < layout.width) {
+        let projected = host.field(layout.projected, field);
+        let scalar = u32(unsafe_position<u8>(projected.scalar));
+        if (scalar != u32(BuiltinScalar::Bool)) {
+            let component = captured_element_component(layout, projected, scalar, host.field);
+            ProofRangeStorage observed = ProofRangeStorage(0u64, BitRange(0u64, 0u64));
+            let storage = unsafe_address(address_bits(address_of(observed)));
+            let domains = host.observe(model, component, storage);
+            let records = proof_range_records(storage);
+            let count = unsafe_position<ProofRangeStorage>(storage).count;
+            if (scalar == u32(BuiltinScalar::U32)) {
+                let upper = count == 0u64 ? 0u64 : proof_range_record(records, count - 1u64).upper;
                 usize target = 0u64;
-                while (target < targets) {
-                    if (host.index_known(context, target) != 0) { host.emit_index(context, field.word, target); }
+                while (target < layout.targets) {
+                    if (host.index_known(context, component, target, upper, u32(count != 0u64)) != 0) {
+                        host.emit(output, ElementContractFact(layout.binding, projected.span.word, 1,
+                            target, address(), BitPattern(0u64, 0u64), address(), 0u64));
+                    }
                     target += 1u64;
                 }
             }
-            host.emit_range(context, field.word);
+            let range = observed_element_range(projected.scalar,
+                RangeInput(records, count, c_function(proof_range_record)), domains);
+            if (range.visible != 0) {
+                host.emit(output, ElementContractFact(layout.binding, projected.span.word, 0,
+                    0u64, projected.scalar, range.known, records, count));
+            }
+            proof_range_drop(storage);
         }
-        i += 1u64;
+        field += 1u64;
     }
 }
 

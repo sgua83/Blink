@@ -957,9 +957,6 @@ struct ElementContractOutput {
     emit: unsafe extern "C" fn(*mut c_void, ElementContractFact),
 }
 
-#[repr(C)]
-struct ElementObservedBits { known: [Bits; 2], visible: u32 }
-
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::assume_element_contracts"]
     fn assume_element_contracts(proofs: ElementProofTree, required: *const ElementFact, count: usize,
@@ -980,8 +977,6 @@ unsafe extern "C" {
     pub(super) fn proof_element_ranges(proof: ElementProofView, scalar: &Scalar, output: *mut c_void);
     #[link_name = "bootstrap.prefix_facts::proof_element_hull"]
     fn proof_element_hull(proof: ElementProofView, scalar: &Scalar) -> crate::ir::scalar_ranges::BitRange;
-    #[link_name = "bootstrap.prefix_facts::observed_element_range"]
-    fn observed_element_range(scalar: &Scalar, ranges: crate::ir::scalar_ranges::RangeInput, domains: *const c_void) -> ElementObservedBits;
     #[link_name = "bootstrap.prefix_facts::project_element_domains"]
     pub(super) fn project_element_domains(proof: *mut bounds::Proof, component: usize,
         original: *const bounds::domain_store::Domains, output: ElementProjectionSlots,
@@ -1178,15 +1173,56 @@ pub(super) fn element_hull(proof: ElementProofView, scalar: Scalar) -> (Bits, Bi
     unsafe { proof_element_hull(proof, &scalar) }.into()
 }
 
-pub(super) fn collect_observed_range(
-    binding: usize, offset: u32, scalar: Scalar, intervals: Vec<(Bits, Bits)>, domains: *const c_void,
-) -> Option<ElementRange> {
-    let result = {
-        let values = intervals.as_slice();
-        unsafe { observed_element_range(&scalar, crate::ir::scalar_ranges::RangeInput::borrowed(&values), domains) }
-    };
-    let [mask, value] = result.known;
-    (result.visible != 0).then_some(ElementRange { binding, offset, scalar, intervals, known_bits: (mask, value) })
+#[repr(C)]
+struct CapturedElementLayout {
+    root: *const Ty,
+    projected: *const Ty,
+    width: usize,
+    binding: usize,
+    targets: usize,
+    base: u32,
+}
+
+#[repr(C)]
+struct CapturedElementHost {
+    field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+    observe: unsafe extern "C" fn(*const Value, usize, *mut bounds::ScalarRanges) -> *const c_void,
+    index_known: unsafe extern "C" fn(*const c_void, usize, usize, Bits, u32) -> u32,
+    emit: unsafe extern "C" fn(*mut c_void, ElementContractFact),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::collect_captured_elements"]
+    fn collect_captured_elements(
+        layout: CapturedElementLayout, model: *const Value, context: *const c_void,
+        output: *mut c_void, host: CapturedElementHost,
+    );
+}
+
+pub(super) fn captured_elements<F: Fn(usize, usize, Option<Bits>) -> bool>(
+    root: &Ty, (base, projected): (u32, &Ty), binding: usize, targets: usize, model: &Value,
+    index: F, output: &mut Vec<ElementFact>,
+) {
+    unsafe extern "C" fn observe(
+        model: *const Value, component: usize, range: *mut bounds::ScalarRanges,
+    ) -> *const c_void {
+        let model = unsafe { &*model };
+        // Transfer the canonical range to B's slot; B releases it after publication.
+        unsafe { range.write(model.component_ranges(component)); }
+        model.proof.element_view(component).domains
+    }
+
+    unsafe extern "C" fn index_known<F: Fn(usize, usize, Option<Bits>) -> bool>(
+        context: *const c_void, component: usize, target: usize, upper: Bits, present: u32,
+    ) -> u32 {
+        let test = unsafe { &*context.cast::<F>() };
+        u32::from(test(component, target, (present != 0).then_some(upper)))
+    }
+
+    let layout = CapturedElementLayout { root, projected, width: projected.components.len(), binding, targets, base };
+    let host = CapturedElementHost { field: element_contract_field, observe, index_known: index_known::<F>, emit: collect_element_output };
+    unsafe { collect_captured_elements(layout, model, std::ptr::from_ref(&index).cast(),
+        std::ptr::from_mut(output).cast(), host); }
 }
 
 struct ElementPublication<'a> {

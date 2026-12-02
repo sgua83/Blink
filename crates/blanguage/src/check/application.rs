@@ -73,80 +73,11 @@ impl CapturedLengths<'_, '_> {
     }
 }
 
-#[repr(C)]
-struct CapturedElementField { scalar: u32, word: u32 }
-
-#[repr(C)]
-struct CapturedElementHost {
-    field: unsafe extern "C" fn(*const c_void, usize) -> CapturedElementField,
-    observe: unsafe extern "C" fn(*mut c_void, CapturedElementField),
-    index_known: unsafe extern "C" fn(*const c_void, usize) -> u32,
-    emit_index: unsafe extern "C" fn(*mut c_void, u32, usize),
-    emit_range: unsafe extern "C" fn(*mut c_void, u32),
-}
-
-struct CapturedElements<'a, 'world> {
-    builder: &'a Builder<'world>,
-    datasets: &'a [(Access, &'a DataReference)],
-    model: &'a Value,
-    binding: usize,
-    base: u32,
-    layout: &'a Ty,
-    component: usize,
-    intervals: Vec<(Bits, Bits)>,
-    output: &'a mut Vec<ElementFact>,
-}
-
-impl CapturedElements<'_, '_> {
-    unsafe extern "C" fn field(context: *const c_void, index: usize) -> CapturedElementField {
-        let state = unsafe { &*context.cast::<Self>() };
-        let (scalar, word) = state.layout.components[index];
-        CapturedElementField { scalar: u32::from(scalar as u8), word }
-    }
-
-    unsafe extern "C" fn observe(context: *mut c_void, field: CapturedElementField) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let source = state.datasets[state.binding].1;
-        state.component = source.data.ty.components.iter().position(|&(scalar, word)| {
-            u32::from(scalar as u8) == field.scalar && word == state.base + field.word
-        }).unwrap();
-        state.intervals = state.model.component_ranges(state.component).to_pairs();
-    }
-
-    unsafe extern "C" fn index_known(context: *const c_void, target: usize) -> u32 {
-        let state = unsafe { &*context.cast::<Self>() };
-        let data = state.datasets[target].1;
-        let length = std::iter::once_with(|| (
-            Cow::Owned(data.length.component_origins(0).to_vec()),
-            data.length.proof.domains(0),
-        ));
-        u32::from(state.builder.index_known(
-            state.model, state.component, IndexDomain::ApplicationData(data.root.identity()),
-            data.length.minimum(), || state.intervals.last().map(|range| range.1), length,
-        ))
-    }
-
-    unsafe extern "C" fn emit_index(context: *mut c_void, word: u32, target: usize) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.output.push(ElementFact::Index { binding: state.binding, offset: word, target });
-    }
-
-    unsafe extern "C" fn emit_range(context: *mut c_void, word: u32) {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let intervals = std::mem::take(&mut state.intervals);
-        if let Some(range) = state.model.element_range_fact(state.binding, state.component, word, intervals) {
-            state.output.push(ElementFact::Range(range));
-        }
-    }
-}
-
 unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::collect_captured_lengths"]
     fn collect_captured_lengths(context: *mut c_void, count: usize, host: CapturedLengthHost);
     #[link_name = "bootstrap.prefix_facts::capture_elements_from"]
     fn capture_elements_from(access: Access) -> u32;
-    #[link_name = "bootstrap.prefix_facts::collect_captured_elements"]
-    fn collect_captured_elements(context: *mut c_void, words: usize, targets: usize, host: CapturedElementHost);
 }
 
 mod sdk_resources;
@@ -4827,19 +4758,19 @@ impl Builder<'_> {
                     &storage
                 }
             };
-            let (base, layout) = source.element_layout();
-            let mut capture = CapturedElements {
-                builder: self, datasets: &captured, model, binding, base, layout,
-                component: 0, intervals: Vec::new(), output: &mut element_inputs,
-            };
-            let host = CapturedElementHost {
-                field: CapturedElements::field, observe: CapturedElements::observe,
-                index_known: CapturedElements::index_known, emit_index: CapturedElements::emit_index,
-                emit_range: CapturedElements::emit_range,
-            };
-            unsafe {
-                collect_captured_elements(ptr::from_mut(&mut capture).cast(), layout.components.len(), captured.len(), host);
-            }
+            prefix::captured_elements(
+                &source.data.ty, source.element_layout(), binding, captured.len(), model,
+                |component, target, upper| {
+                    let data = captured[target].1;
+                    let length = std::iter::once_with(|| (
+                        Cow::Owned(data.length.component_origins(0).to_vec()),
+                        data.length.proof.domains(0),
+                    ));
+                    self.index_known(model, component, IndexDomain::ApplicationData(data.root.identity()),
+                        data.length.minimum(), || upper, length)
+                },
+                &mut element_inputs,
+            );
         }
         let element_inputs = prefix::canonical_elements(element_inputs);
         let name = format!(

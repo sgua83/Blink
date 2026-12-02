@@ -1530,13 +1530,6 @@ impl Value {
     fn component_range(&self, component: usize) -> (Bits, Bits) {
         self.component_ranges(component).hull()
     }
-    pub(super) fn element_range_fact(
-        &self, binding: usize, component: usize, offset: u32, intervals: Vec<(Bits, Bits)>,
-    ) -> Option<ElementRange> {
-        let scalar = self.ty.components[component].0;
-        let domains = self.proof.domains.get(component).map_or(std::ptr::null(), |domains| std::ptr::from_ref(domains).cast());
-        prefix::collect_observed_range(binding, offset, scalar, intervals, domains)
-    }
     pub(super) fn component_range_intervals(&self, component: usize) -> Vec<(Bits, Bits)> {
         range_sets::component_observation(self, component)
     }
