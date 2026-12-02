@@ -76,6 +76,10 @@ impl<T> Drop for Directory<T> {
 }
 
 impl<T> Directory<T> {
+    pub(super) unsafe fn catalog_address(directory: *mut Self) -> *mut Catalog {
+        unsafe { &raw mut (*directory).catalog }
+    }
+
     pub(crate) fn insert(&mut self, name: &str, value: T) {
         let value = Box::into_raw(Box::new(value)).cast();
         let inserted = unsafe { insert(&mut self.catalog, Bytes::new(name), value) };

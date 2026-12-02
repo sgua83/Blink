@@ -11,34 +11,33 @@ struct LoadInput {
     u32 has_implementation;
     u32 compiled;
 };
-struct Imported {u32 success;NameBytes requested;NameBytes name;};
 enum LoadFailure:u32 {
     ModuleName=22; ImportName=24; DuplicateRecord=25; InterfaceBody=26;
     MissingBody=27; Signature=28; ImplementationBody=29; DuplicateValue=30;
     ReservedRecord=184; DuplicateSet=233; MissingRequirement=270;
 };
+enum ModuleRequest:u32 { Entry=0; Import=1; Export=2; };
 
-// Callbacks access the caller's existing source, input and declaration owners.
-// All views and callback results remain borrowed through this synchronous load.
-// These opaque pointers borrow actual available I/O actions; B never reads
-// their Rust representation. The selected action is consumed by its owner.
-extern "C" address provider(address loaded,address compiled,address source) on cpu;
-// prepare queries one existing namespace (record=0, set=1, value=2), keeping
-// the one qualified key only until insertion or the original diagnostic.
-extern "C" void load(LoadInput input,address context,
-    cfn<bool,address> contains,
-    cfn<void,address> enter,
-    cfn<u64,address> imports,
-    cfn<Imported,address,u64> import_module,
-    cfn<bool,address,NameBytes,u32> prepare,
-    cfn<void,address,address,u64,u32> insert_type,
-    cfn<u32,address> requirement,
-    cfn<void,address,address,u64,Optional<FunctionRef>,u32,u32,u32> insert_function,
-    cfn<void,address,LoadFailure,address,Span,NameBytes,NameBytes> report) on cpu
-    requires nonzero(contains) requires nonzero(enter) requires nonzero(imports)
-    requires nonzero(import_module) requires nonzero(prepare) requires nonzero(insert_type)
-    requires nonzero(requirement)
-    requires nonzero(insert_function) requires nonzero(report);
+struct ModuleFrame { address owner; LoadInput input; u64 imports; };
+struct ModuleResult { u32 success; NameBytes name; };
+struct LoadCatalogs { address modules; address records; address functions; address type_sets; };
+struct ModuleLoadHost {
+    address context;
+    LoadCatalogs catalogs;
+    cfn<address,address,NameBytes> compiled;
+    cfn<ModuleFrame,address,NameBytes,ModuleRequest,address> open;
+    cfn<void,address> close;
+    cfn<void,address,address> enter;
+    cfn<NameBytes,address,u64> import_name;
+    cfn<void,address,address,address,u64,NameBytes,u32> insert_type;
+    cfn<u32,address,address,address,u64,NameBytes,Optional<FunctionRef>,u32,u32> insert_function;
+    cfn<void,address,address,LoadFailure,address,Span,NameBytes,NameBytes> report;
+};
+
+extern "C" ModuleResult load(ModuleLoadHost host,ModuleRequest request,NameBytes name) on cpu
+    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report);
 
 enum ModuleEntry:u32 { Native=0; DomainProgram=1; Check=2; Reject=3; };
 struct ModulePlan { ModuleEntry entry; u32 query_domain; u32 publish; u32 schedule; };
@@ -101,12 +100,14 @@ extern "C" u64 prepare_world(WorldPreparation host) on cpu
     requires nonzero(host.signature)
     requires nonzero(host.track) requires nonzero(host.finish_interface) requires nonzero(host.run);
 
-struct ExportRange { Slice arguments; u64 remaining; };
-struct ExportTypeHost {
-    address context;
-    cfn<void,address,ExportRange> save;
-    cfn<ExportRange,address> resume;
-    cfn<bool,address,NameBytes> load;
-};
-extern "C" u32 load_export_types(StorageView storage,Slice arguments,ExportTypeHost host) on cpu
-    requires nonzero(host.save) requires nonzero(host.resume) requires nonzero(host.load);
+extern "C" u32 load_export_types(StorageView storage,Slice arguments,address context,
+    cfn<bool,address,NameBytes> visit) on cpu requires nonzero(visit);
+extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu
+    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report);
+extern "C" u32 load_captured_modules(address owners,u64 count,cfn<NameBytes,address,u64> name,ModuleLoadHost host) on cpu
+    requires nonzero(name)
+    requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
+    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report);

@@ -4,13 +4,13 @@ mod type_reference;
 mod type_value;
 mod active_types;
 pub(crate) use active_types::ActiveTypes;
-mod loading;
 pub(crate) mod declarations;
 mod entry_checks;
 pub(crate) use entry_checks::EntryChecks;
-use loading::load;
 use declarations::{Directory, OrderedDirectory};
 use crate::names::Bytes;
+use crate::syntax::wire;
+use std::ffi::c_void;
 use crate::{file_bytes::FileBytes, *};
 use std::{
     cell::RefCell,
@@ -107,6 +107,461 @@ impl DeclarationInput {
         }
     }
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ModuleView { owner: *const c_void, source: wire::SignatureNode }
+impl ModuleView {
+    fn new(module: &syntax::Module) -> Self {
+        Self { owner: (module as *const syntax::Module).cast(), source: module.root.signature_node() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LoadInput {
+    interface: ModuleView, implementation: ModuleView,
+    has_implementation: u32, compiled: u32,
+}
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum LoadFailure {
+    ModuleName = 22, ImportName = 24, DuplicateRecord = 25, InterfaceBody = 26,
+    MissingBody = 27, Signature = 28, ImplementationBody = 29, DuplicateValue = 30,
+    ReservedRecord = 184, DuplicateSet = 233, MissingRequirement = 270,
+}
+
+
+#[repr(u32)]
+enum ModuleRequestKind { Entry = 0, Import = 1, Export = 2 }
+
+#[repr(C)]
+struct ModuleFrame {
+    owner: *mut c_void,
+    input: std::mem::MaybeUninit<LoadInput>,
+    imports: u64,
+}
+
+#[repr(C)]
+struct ModuleResult {
+    success: u32,
+    name: Bytes,
+}
+
+#[repr(C)]
+struct ModuleCatalogs {
+    modules: *mut declarations::Catalog,
+    records: *mut declarations::Catalog,
+    functions: *mut declarations::Catalog,
+    type_sets: *mut declarations::Catalog,
+}
+
+#[repr(C)]
+struct ModuleLoadHost {
+    context: *mut c_void,
+    catalogs: ModuleCatalogs,
+    compiled: unsafe extern "C" fn(*mut c_void, Bytes) -> *const module::Imported,
+    open: unsafe extern "C" fn(*mut c_void, Bytes, ModuleRequestKind, *const module::Imported) -> ModuleFrame,
+    close: unsafe extern "C" fn(*mut c_void),
+    enter: unsafe extern "C" fn(*mut c_void, *const c_void),
+    import_name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
+    insert_type: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, u64, Bytes, u32),
+    insert_function: unsafe extern "C" fn(
+        *mut c_void, *const c_void, *const c_void, u64, Bytes,
+        wire::Optional<wire::FunctionRef>, u32, u32,
+    ) -> u32,
+    report: unsafe extern "C" fn(*mut c_void, *const c_void, LoadFailure, *const c_void, wire::Span, Bytes, Bytes),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.module_load::load"]
+    fn load_module(host: ModuleLoadHost, request: ModuleRequestKind, name: Bytes) -> ModuleResult;
+    #[link_name = "bootstrap.module_load::load_export_types"]
+    fn load_export_types(storage: wire::StorageView, arguments: wire::Slice, context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, Bytes) -> bool) -> u32;
+    #[link_name = "bootstrap.module_load::load_export_modules"]
+    fn load_export_modules(storage: wire::StorageView, arguments: wire::Slice, host: ModuleLoadHost) -> u32;
+    #[link_name = "bootstrap.module_load::load_captured_modules"]
+    fn load_captured_modules(owners: *const c_void, count: u64,
+        name: unsafe extern "C" fn(*const c_void, u64) -> Bytes, host: ModuleLoadHost) -> u32;
+}
+
+struct OpenModule<'a> {
+    interface: Arc<syntax::Module>,
+    implementation: Option<Arc<syntax::Module>>,
+    imports: Arc<[String]>,
+    compiled: Option<&'a module::Imported>,
+}
+
+struct ModuleLoad<'a> {
+    entry: &'a Path,
+    root: &'a Path,
+    world: *mut DeclarationInput,
+    lifetime: std::marker::PhantomData<&'a mut DeclarationInput>,
+    imported: Option<&'a module::Imports>,
+    inputs: Option<&'a build::Inputs>,
+    error: Option<Diagnostic>,
+}
+
+impl<'a> ModuleLoad<'a> {
+    fn new(entry: &'a Path, root: &'a Path, world: &'a mut DeclarationInput,
+        imported: Option<&'a module::Imports>, inputs: Option<&'a build::Inputs>) -> Self {
+        Self { entry, root, world, lifetime: std::marker::PhantomData, imported, inputs, error: None }
+    }
+
+    fn host(&mut self) -> ModuleLoadHost {
+        let world = self.world;
+        let catalogs = unsafe {
+            ModuleCatalogs {
+                modules: Directory::catalog_address(&raw mut (*world).modules),
+                records: Directory::catalog_address(&raw mut (*world).records),
+                functions: Directory::catalog_address(&raw mut (*world).functions),
+                type_sets: Directory::catalog_address(&raw mut (*world).type_sets),
+            }
+        };
+        ModuleLoadHost {
+            context: std::ptr::from_mut(self).cast(),
+            catalogs,
+            compiled: compiled_module,
+            open: open_module,
+            close: close_module,
+            enter: enter_module,
+            import_name: module_import_name,
+            insert_type: insert_loaded_type,
+            insert_function: insert_loaded_function,
+            report: report_module_load,
+        }
+    }
+
+    fn source(&self, name: &str, request: ModuleRequestKind, compiled: Option<&'a module::Imported>)
+        -> Result<OpenModule<'a>> {
+        let (interface, implementation, captured_imports) = if let Some(provider) = compiled {
+            let (interface, imports) = match self.inputs {
+                Some(inputs) => inputs.interface(name, &provider.header)?,
+                None => (Arc::new(parser::parse(Source {
+                    path: PathBuf::from(format!("<{name}>.h")), text: provider.header.clone(),
+                })?), None),
+            };
+            (interface, None, imports)
+        } else {
+            let import_path;
+            let path = match request {
+                ModuleRequestKind::Entry => self.entry,
+                ModuleRequestKind::Import | ModuleRequestKind::Export => {
+                    import_path = crate::source_path::module(self.root, name, u16::from(b'b'));
+                    import_path.as_path()
+                }
+            };
+            if let Some(inputs) = self.inputs {
+                let (interface, implementation, imports) = inputs.source(path)?;
+                (interface, implementation, Some(imports))
+            } else {
+                let header = crate::source_path::with_extension(path, u16::from(b'h'));
+                let body = crate::source_path::with_extension(path, u16::from(b'b'));
+                (Arc::new(parser::parse(read(&header)?)?), read_implementation(&body)?, None)
+            }
+        };
+        let imports = captured_imports.unwrap_or_else(|| crate::names::module_imports(&interface, implementation.as_deref()));
+        Ok(OpenModule { interface, implementation, imports, compiled })
+    }
+
+    fn checked(&mut self, success: u32) -> Result<()> {
+        if success == 0 { return Err(self.error.take().unwrap()); }
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn compiled_module(raw: *mut c_void, name: Bytes) -> *const module::Imported {
+    let state = unsafe { &*raw.cast::<ModuleLoad<'_>>() };
+    state.imported.and_then(|imports| imports.modules.get(unsafe { name.text() }))
+        .map_or(std::ptr::null(), std::ptr::from_ref)
+}
+
+unsafe extern "C" fn open_module(raw: *mut c_void, name: Bytes, mode: ModuleRequestKind,
+    compiled: *const module::Imported) -> ModuleFrame {
+    let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
+    let name = match mode { ModuleRequestKind::Entry => "", _ => unsafe { name.text() } };
+    match state.source(name, mode, unsafe { compiled.as_ref() }) {
+        Ok(module) => {
+            let module = Box::new(module);
+            let interface = ModuleView::new(&module.interface);
+            let input = LoadInput {
+                interface,
+                implementation: module.implementation.as_deref().map_or(interface, ModuleView::new),
+                has_implementation: u32::from(module.implementation.is_some()),
+                compiled: u32::from(module.compiled.is_some()),
+            };
+            let imports = module.imports.len() as u64;
+            ModuleFrame { owner: Box::into_raw(module).cast(), input: std::mem::MaybeUninit::new(input), imports }
+        }
+        Err(error) => {
+            state.error = Some(error);
+            ModuleFrame { owner: std::ptr::null_mut(), input: std::mem::MaybeUninit::zeroed(), imports: 0 }
+        }
+    }
+}
+
+unsafe extern "C" fn close_module(raw: *mut c_void) {
+    drop(unsafe { Box::from_raw(raw.cast::<OpenModule<'_>>()) });
+}
+
+unsafe extern "C" fn enter_module(raw: *mut c_void, owner: *const c_void) {
+    let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
+    let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
+    unsafe { &mut (*state.world).modules }.insert(data.interface.name(), ModuleDeclaration {
+        interface: data.interface.clone(),
+        implementation: data.implementation.as_ref().map(|module| module.source.clone()),
+    });
+}
+
+unsafe extern "C" fn module_import_name(owner: *const c_void, index: u64) -> Bytes {
+    let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
+    Bytes::new(&data.imports[index as usize])
+}
+
+unsafe extern "C" fn insert_loaded_type(raw: *mut c_void, owner: *const c_void,
+    source: *const c_void, offset: u64, name: Bytes, namespace: u32) {
+    let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
+    let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
+    let module = unsafe { &*source.cast::<syntax::Module>() };
+    let prefix = data.interface.name();
+    let key = format!("{prefix}::{}", unsafe { name.text() });
+    if namespace == 0 {
+        unsafe { &mut (*state.world).records }.insert(&key, (module.root.child::<wire::RecordNode>(offset),
+            module.source.clone(), prefix.to_owned(), data.imports.clone()));
+    } else {
+        unsafe { &mut (*state.world).type_sets }.insert(&key, (module.root.child::<wire::TypeSetNode>(offset),
+            module.source.clone(), prefix.to_owned(), data.imports.clone()));
+    }
+}
+
+unsafe extern "C" fn insert_loaded_function(raw: *mut c_void, owner: *const c_void,
+    source: *const c_void, offset: u64, name: Bytes,
+    interface: wire::Optional<wire::FunctionRef>, public: u32, link_body: u32) -> u32 {
+    let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
+    let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
+    let module = unsafe { &*source.cast::<syntax::Module>() };
+    let prefix = data.interface.name();
+    let key = format!("{prefix}::{}", unsafe { name.text() });
+    let execution = match data.compiled {
+        Some(compiled) => {
+            let Some(requirement) = compiled.requirements.get(&key) else { return 0; };
+            *requirement
+        }
+        None => execution::Requirement::Invocation,
+    };
+    unsafe { &mut (*state.world).functions }.insert(&key, Arc::new(Definition {
+        constant: OnceLock::new(),
+        function: module.root.child::<wire::FunctionNode>(offset),
+        interface_declaration: (interface.present != 0).then(|| data.interface.root.child::<wire::FunctionNode>(interface.value.offset)),
+        syntax_origin: if data.compiled.is_some() { DefinitionSyntax::CompiledInterface } else { DefinitionSyntax::Source },
+        execution,
+        source: module.source.clone(), module: prefix.to_owned(), imports: data.imports.clone(),
+        public: public != 0,
+        compiled: if link_body != 0 { data.compiled.map(|module| module.definitions.clone()) } else { None },
+    }));
+    1
+}
+
+unsafe extern "C" fn report_module_load(raw: *mut c_void, frame: *const c_void, failure: LoadFailure,
+    source: *const c_void, span: wire::Span, subject: Bytes, actual: Bytes) {
+    let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
+    let data = unsafe { &*frame.cast::<OpenModule<'_>>() };
+    let module = unsafe { &*source.cast::<syntax::Module>() };
+    let subject = || unsafe { subject.text() };
+    let qualified = || format!("{}::{}", data.interface.name(), subject());
+    let (code, message) = match failure {
+        LoadFailure::ModuleName => ("B022", ".h 与 .b 的模块名不一致".to_owned()),
+        LoadFailure::ImportName => ("B024", format!("导入 {}，文件却声明 {}", subject(), unsafe { actual.text() })),
+        LoadFailure::DuplicateRecord => ("B025", format!("重复类型 {}", qualified())),
+        LoadFailure::InterfaceBody => ("B026", ".h 只声明接口，函数体放在 .b".to_owned()),
+        LoadFailure::MissingBody => ("B027", format!("接口 {} 缺少 .b 实现", subject())),
+        LoadFailure::Signature => ("B028", format!("{} 的函数效果、类型参数、访问权限、类型、参数名、执行目标或前缀域约束与 .h 不一致", subject())),
+        LoadFailure::ImplementationBody => ("B029", ".b 中的函数必须有实现".to_owned()),
+        LoadFailure::DuplicateValue => ("B030", format!("值名称重复 {}", qualified())),
+        LoadFailure::ReservedRecord => ("B184", "记录名称不能覆盖内置类型".to_owned()),
+        LoadFailure::DuplicateSet => ("B233", format!("类型集合名称重复或覆盖已有类型 {}", qualified())),
+        LoadFailure::MissingRequirement => ("B270", format!("已编译模块没有接口 {} 的参与要求", subject())),
+    };
+    state.error = Some(Diagnostic { source: module.source.clone(),
+        span: Span { start: span.start as usize, end: span.end as usize }, code, message });
+}
+
+fn load_source_module(path: &Path, root: &Path, world: &mut DeclarationInput,
+    imported: Option<&module::Imports>, inputs: Option<&build::Inputs>) -> Result<String> {
+    let mut state = ModuleLoad::new(path, root, world, imported, inputs);
+    let result = unsafe { load_module(state.host(), ModuleRequestKind::Entry, Bytes::absent()) };
+    state.checked(result.success)?;
+    Ok(unsafe { result.name.text() }.to_owned())
+}
+
+unsafe extern "C" fn visit_export_owner<F: FnMut(&str) -> bool>(context: *mut c_void, name: Bytes) -> bool {
+    let visit = unsafe { &mut *context.cast::<F>() };
+    visit(unsafe { name.text() })
+}
+
+fn visit_export_types<F: FnMut(&str) -> bool>(arguments: &syntax::List<wire::ArgumentNode>, mut visit: F) -> bool {
+    unsafe {
+        load_export_types(arguments.source_view().storage(), arguments.source_slice(),
+            std::ptr::from_mut(&mut visit).cast(), visit_export_owner::<F>) != 0
+    }
+}
+
+fn prepare_exports(
+    requests: &[String], root: &Path, world: &mut DeclarationInput,
+    imported: &module::Imports, inputs: Option<&build::Inputs>,
+) -> Result<Vec<ExportRequest>> {
+    let mut state = ModuleLoad::new(root, root, world, Some(imported), inputs);
+    requests.iter().map(|text| {
+        let request = ExportRequest::parse(text)?;
+        if let Some(arguments) = request.arguments.as_ref() {
+            let result = unsafe { load_export_modules(arguments.source_view().storage(), arguments.source_slice(), state.host()) };
+            state.checked(result)?;
+        }
+        Ok(request)
+    }).collect()
+}
+
+fn load_captured_exports(
+    requests: &[Result<CapturedExport>], root: &Path, world: &mut DeclarationInput,
+    imported: &module::Imports, inputs: Option<&build::Inputs>,
+) -> Result<()> {
+    let mut state = ModuleLoad::new(root, root, world, Some(imported), inputs);
+    for request in requests {
+        let request = request.as_ref().map_err(Clone::clone)?;
+        let result = unsafe { load_captured_modules(request.owners.as_ptr().cast(), request.owners.len() as u64,
+            declarations::import_name, state.host()) };
+        state.checked(result)?;
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct WorldSignature {
+    source: wire::SignatureNode,
+    paired: u32,
+    valid: u32,
+}
+
+#[allow(dead_code)] // The check kind is selected by B.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum WorldCheck { Constant, Interface, External, TypeSet, Record }
+
+#[repr(C)]
+struct WorldPreparation {
+    context: *mut c_void,
+    functions: *const declarations::Catalog,
+    type_sets: *const declarations::Catalog,
+    records: *const declarations::Catalog,
+    signature: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> WorldSignature,
+    track: unsafe extern "C" fn(*mut c_void, u32),
+    finish_interface: unsafe extern "C" fn(*mut c_void),
+    run: unsafe extern "C" fn(*mut c_void, WorldCheck, declarations::Entry) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.module_load::prepare_world"]
+    fn prepare_world_b(host: WorldPreparation) -> u64;
+}
+
+struct WorldChecks<'w> {
+    world: &'w mut World,
+    bindings: Option<Arc<generics::Bindings>>,
+    track_constants: bool,
+    error: Option<Diagnostic>,
+}
+
+unsafe extern "C" fn check_signature(raw: *mut c_void, item: declarations::Entry) -> WorldSignature {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
+    checks.error = generics::validate_declaration(definition).err();
+    WorldSignature {
+        source: definition.function.signature_node(),
+        paired: u32::from(definition.interface_declaration.is_some()),
+        valid: u32::from(checks.error.is_none()),
+    }
+}
+
+unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    if active == 0 {
+        checks.world.build_declarations = None;
+    } else if checks.track_constants {
+        checks.world.build_declarations = Some(RefCell::default());
+    }
+}
+
+unsafe extern "C" fn finish_interface(raw: *mut c_void) {
+    unsafe { &mut *raw.cast::<WorldChecks<'_>>() }.bindings = None;
+}
+
+impl WorldChecks<'_> {
+    fn run(&mut self, check: WorldCheck, item: declarations::Entry) -> Result<()> {
+        let world = &*self.world;
+        match check {
+            WorldCheck::Constant => {
+                let name = unsafe { item.name.text() };
+                unsafe { world.run(world.prepare_constant(name)) }.map(|_| ())
+            }
+            WorldCheck::Interface => {
+                let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
+                let bindings = self.bindings.get_or_insert_with(|| Arc::new(generics::Bindings::default()));
+                unsafe { world.run(world.check_interface_types(definition, bindings)) }
+            }
+            WorldCheck::TypeSet => {
+                let name = unsafe { item.name.text() };
+                unsafe { world.run(world.validate_type_set(name)) }
+            }
+            WorldCheck::Record => {
+                let name = unsafe { item.name.text() };
+                let record = unsafe { &*item.value.cast::<RecordDeclaration>() };
+                unsafe { world.run(validate_record(world, name, record)) }
+            }
+            WorldCheck::External => {
+                let name = unsafe { item.name.text() };
+                let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
+                let instance = unsafe { world.run(generics::instantiate(world, name, definition, Vec::new(), &[])) }?;
+                unsafe { world.run(check::external::check_declaration(world, &instance)) }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn run_world_check(raw: *mut c_void, check: WorldCheck, item: declarations::Entry) -> u32 {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    checks.error = checks.run(check, item).err();
+    u32::from(checks.error.is_none())
+}
+
+// The declaration owner keeps all borrowed keys and definitions live through
+// planning and checking. Each requested check enters the same World stack.
+fn prepare_world(world: &mut World, track_dependencies: bool) -> Result<()> {
+    let declarations = Arc::clone(&world.declarations);
+    let mut checks = WorldChecks {
+        world,
+        bindings: None,
+        track_constants: track_dependencies,
+        error: None,
+    };
+    let failed_allocation = unsafe {
+        prepare_world_b(WorldPreparation {
+            context: std::ptr::from_mut(&mut checks).cast(),
+            functions: declarations.functions.catalog(),
+            type_sets: declarations.type_sets.catalog(),
+            records: declarations.records.catalog(),
+            signature: check_signature,
+            track: track_constants,
+            finish_interface,
+            run: run_world_check,
+        })
+    };
+    if failed_allocation != 0 {
+        std::alloc::handle_alloc_error(
+            std::alloc::Layout::from_size_align(failed_allocation as usize, std::mem::align_of::<declarations::Entry>()).unwrap(),
+        );
+    }
+    checks.error.map_or(Ok(()), Err)
+}
+
 pub(crate) struct Declarations {
     pub(crate) modules: OrderedDirectory<ModuleDeclaration>,
     pub(crate) records: OrderedDirectory<RecordDeclaration>,
@@ -755,7 +1210,7 @@ impl ExportRequest {
     }
 
     pub(crate) fn visit_type_owners(&self, visit: impl FnMut(&str) -> bool) -> bool {
-        self.arguments.as_ref().is_none_or(|arguments| loading::visit_export_types(arguments, visit))
+        self.arguments.as_ref().is_none_or(|arguments| visit_export_types(arguments, visit))
     }
 }
 
@@ -795,7 +1250,7 @@ pub(crate) fn read_world<'a>(
     build_declarations: Option<RefCell<build::InputDeclarations>>,
 ) -> Result<(World, String, ExportRequests<'a>)> {
     let mut world = DeclarationInput::default();
-    let entry = load(
+    let entry = load_source_module(
         path,
         module_root,
         &mut world,
@@ -804,10 +1259,10 @@ pub(crate) fn read_world<'a>(
     )?;
     let requests = if let Some(imported) = imported {
         if let Some(captured) = inputs.and_then(build::Inputs::exports) {
-            loading::load_captured_exports(captured, module_root, &mut world, imported, inputs)?;
+            load_captured_exports(captured, module_root, &mut world, imported, inputs)?;
             ExportRequests::Captured(captured.iter())
         } else {
-            ExportRequests::Parsed(loading::prepare_exports(requests, module_root, &mut world, imported, inputs)?.into_iter())
+            ExportRequests::Parsed(prepare_exports(requests, module_root, &mut world, imported, inputs)?.into_iter())
         }
     } else {
         ExportRequests::Text(requests.iter())
@@ -815,7 +1270,7 @@ pub(crate) fn read_world<'a>(
     let mut world = world.publish();
     execution::infer(&mut world, build_declarations.as_ref());
     let mut world = World::new(Arc::new(world), worker.clone());
-    loading::prepare_world(&mut world, build_declarations.is_some())?;
+    prepare_world(&mut world, build_declarations.is_some())?;
     world.build_declarations = build_declarations;
     Ok((world, entry, requests))
 }
