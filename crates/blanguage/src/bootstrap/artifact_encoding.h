@@ -40,6 +40,12 @@ struct ArtifactSink {
     cfn<void,address,address,u64> append;
 };
 
+extern "C" void json_string(ArtifactSink sink,EncodedBytes value) on cpu requires nonzero(sink.append);
+
+extern "C" void json_hex(ArtifactSink sink,EncodedBytes bytes) on cpu requires nonzero(sink.append);
+
+extern "C" void decimal(ArtifactSink sink,u64 value) on cpu requires nonzero(sink.append);
+
 enum NativeTailKind:u32 { StackProbe=0; Alignment=1; Literal=2; };
 struct NativeTailRegion { u64 end; NativeTailKind kind; };
 struct NativeOffset { u64 value; u32 present; };

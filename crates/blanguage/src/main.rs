@@ -1,11 +1,7 @@
 mod input_facts;
 mod image_export;
-mod code_facts;
-mod ir_facts;
 mod json;
 mod text;
-mod layout_facts;
-mod x64_facts;
 
 use std::{ffi::{OsStr, OsString, c_void}, io::Write, num::NonZeroUsize, os::windows::ffi::OsStrExt, path::Path, process::ExitCode};
 
@@ -117,13 +113,11 @@ struct CompileDispatchHost {
     version: unsafe extern "C-unwind" fn(*mut c_void),
     help: unsafe extern "C-unwind" fn(*mut c_void),
     inputs: unsafe extern "C-unwind" fn(*mut c_void, usize),
-    x64: unsafe extern "C-unwind" fn(*mut c_void),
+    raw_query: unsafe extern "C-unwind" fn(*mut c_void, CompileCommand),
     image: unsafe extern "C-unwind" fn(*mut c_void, usize, usize),
-    code: unsafe extern "C-unwind" fn(*mut c_void),
     spirv: unsafe extern "C-unwind" fn(*mut c_void, usize),
     with_compiler: unsafe extern "C-unwind" fn(*mut c_void, &CompileCommandLine, CompilerAction),
-    layout: CompilerAction,
-    ir: CompilerAction,
+    typed_query: CompilerAction,
     object: CompilerAction,
     program_command: CompilerAction,
 }
@@ -179,7 +173,6 @@ unsafe extern "C" fn print_compile_help(_: *mut c_void, data: *const u8, length:
 impl CompileError {
     const IR_USAGE: Self = Self(26);
     const LAYOUT_USAGE: Self = Self(35);
-    const X64_USAGE: Self = Self(37);
 
     fn message(self, args: &[OsString], index: usize) -> Box<dyn std::error::Error> {
         let mut output = CompileDiagnostic { args, message: String::new() };
@@ -250,13 +243,11 @@ fn run() -> CommandResult {
         version: command_version,
         help: command_help,
         inputs: command_inputs,
-        x64: command_x64,
+        raw_query: command_raw_query,
         image: command_image,
-        code: command_code,
         spirv: command_spirv,
         with_compiler: with_compiler,
-        layout: command_layout,
-        ir: command_ir,
+        typed_query: command_typed_query,
         object: command_object,
         program_command: command_program,
     };
@@ -284,19 +275,9 @@ unsafe extern "C-unwind" fn command_inputs(context: *mut c_void, source: usize) 
     invocation.result = input_facts::print(Path::new(&invocation.args[source]));
 }
 
-unsafe extern "C-unwind" fn command_x64(context: *mut c_void) {
-    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = x64_facts::print(invocation.args, invocation.arguments);
-}
-
 unsafe extern "C-unwind" fn command_image(context: *mut c_void, source: usize, output: usize) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
     invocation.result = image_export::export(Path::new(&invocation.args[source]), Path::new(&invocation.args[output]));
-}
-
-unsafe extern "C-unwind" fn command_code(context: *mut c_void) {
-    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = code_facts::print(invocation.args, invocation.arguments);
 }
 
 unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, source: usize) {
@@ -319,18 +300,317 @@ unsafe extern "C-unwind" fn with_compiler(context: *mut c_void, line: &CompileCo
     unsafe { action(context, std::ptr::from_ref(&compiler).cast(), line); }
 }
 
-unsafe extern "C-unwind" fn command_layout(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
-    let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
-    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    let start = line.command_index;
-    invocation.result = layout_facts::print(compiler, &invocation.args[start..], &invocation.arguments[start..]);
+#[repr(C)]
+struct QueryBytes {
+    data: *const u8,
+    length: usize,
+}
+impl From<&[u8]> for QueryBytes {
+    fn from(bytes: &[u8]) -> Self { Self { data: bytes.as_ptr(), length: bytes.len() } }
 }
 
-unsafe extern "C-unwind" fn command_ir(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
+#[repr(C)]
+struct QueryPathView { data: QueryBytes, text: u32 }
+
+#[repr(C)]
+struct QueryRead { length: usize, ready: u32 }
+
+#[repr(C)]
+struct QueryValue { json: QueryBytes, name: QueryBytes, offset: u64, ready: u32 }
+
+#[repr(u32)]
+#[expect(dead_code, reason = "the B command chooses the path kind")]
+enum QueryPathKind { Source, Root, Import }
+
+#[repr(u32)]
+#[expect(dead_code, reason = "the B command chooses the file kind")]
+enum QueryFile { Input, Resolved, Observations }
+
+#[repr(u32)]
+#[expect(dead_code, reason = "the B command selects the original fact producer")]
+enum CodeOperation { EntryCode, EntrySource, ImageCode, ImageSource, ObjectCode, ObjectObservedCode, ObjectSource }
+
+#[repr(u32)]
+#[expect(dead_code, reason = "the B command selects the native object query")]
+enum CodeSelector { Sections, Section, Function }
+
+#[repr(C)]
+struct CodeRequest {
+    operation: CodeOperation,
+    selector: CodeSelector,
+    source: usize,
+    selected: usize,
+    start: usize,
+    end: usize,
+}
+
+#[repr(C)]
+struct IrSelection {
+    mode: EntryMode,
+    arguments: usize,
+    entry: usize,
+    function: usize,
+    stage: usize,
+    has_stage: u64,
+}
+
+#[repr(C)]
+struct QueryOutput {
+    context: *mut c_void,
+    append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+}
+
+#[repr(C)]
+struct QueryHost {
+    context: *mut c_void,
+    sink: QueryOutput,
+    diagnostic: unsafe extern "C" fn(*mut c_void, CompileError, usize),
+    resolve: unsafe extern "C" fn(*mut c_void, QueryPathKind, usize) -> u32,
+    read: unsafe extern "C" fn(*mut c_void, QueryFile, usize) -> QueryRead,
+    path: unsafe extern "C" fn(*const c_void, QueryPathKind, usize) -> QueryPathView,
+    instance: unsafe extern "C" fn(*const c_void, usize) -> QueryBytes,
+    import_interface: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    code: unsafe extern "C" fn(*mut c_void, CodeRequest) -> QueryValue,
+    ir: unsafe extern "C" fn(*mut c_void, IrSelection) -> QueryValue,
+    layout: unsafe extern "C" fn(*mut c_void, usize, usize, usize) -> QueryValue,
+    x64: unsafe extern "C" fn(*mut c_void, usize, usize, u64) -> QueryValue,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.cli::run_observation_query"]
+    fn run_observation_query(
+        command: CompileCommand, arguments: *const Argument, count: usize, operands: OperandSink, host: QueryHost,
+    );
+}
+
+struct Query<'a> {
+    command: CompileCommand,
+    args: &'a [OsString],
+    compiler: Option<&'a blanguage::Compiler>,
+    operands: Operands,
+    source: std::path::PathBuf,
+    root: Option<std::path::PathBuf>,
+    imports: Vec<std::path::PathBuf>,
+    interfaces: Vec<blanguage::module::CompiledInterface>,
+    bytes: Vec<u8>,
+    observations: Option<Vec<u8>>,
+    json: String,
+    name: String,
+    error: Option<Box<dyn std::error::Error>>,
+}
+
+impl Query<'_> {
+    fn path(&self, kind: QueryPathKind, index: usize) -> &Path {
+        match kind {
+            QueryPathKind::Source => &self.source,
+            QueryPathKind::Root => self.root.as_deref().unwrap_or_else(|| self.source.parent().unwrap()),
+            QueryPathKind::Import => &self.imports[index],
+        }
+    }
+
+    fn resolve(&mut self, kind: QueryPathKind, index: usize) -> CommandResult {
+        let canonicalize = |arg| blanguage::canonicalize_source_path(Path::new(&self.args[arg]));
+        match kind {
+            QueryPathKind::Source => self.source = canonicalize(index)?,
+            QueryPathKind::Root if index != self.args.len() => self.root = Some(canonicalize(index)?),
+            QueryPathKind::Root => {
+                if self.source.parent().is_none() {
+                    let usage = if self.command.0 == 8 { CompileError::LAYOUT_USAGE } else { CompileError::IR_USAGE };
+                    return Err(usage.message(self.args, 0));
+                }
+            }
+            QueryPathKind::Import => self.imports.push(canonicalize(self.operands.imports[index])?),
+        }
+        Ok(())
+    }
+
+    fn output(&mut self, result: Result<String, Box<dyn std::error::Error>>, offset: u64) -> QueryValue {
+        match result {
+            Ok(json) => {
+                self.json = json;
+                QueryValue { json: self.json.as_bytes().into(), name: self.name.as_bytes().into(), offset, ready: 1 }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                QueryValue { json: (&[][..]).into(), name: (&[][..]).into(), offset: 0, ready: 0 }
+            }
+        }
+    }
+
+    fn code(&self, request: CodeRequest) -> Result<String, Box<dyn std::error::Error>> {
+        use blanguage::{build, object::{self, CodeSelection}};
+        let path = Path::new(&self.args[request.source]);
+        let range = request.start..request.end;
+        let observations = self.observations.as_deref();
+        let selection = || match request.selector {
+            CodeSelector::Sections => CodeSelection::CodeSections,
+            CodeSelector::Section => CodeSelection::Section(request.selected),
+            // B emits Function after checking that the operand is UTF-8.
+            CodeSelector::Function => CodeSelection::Function(unsafe { parsed_text(&self.args[request.selected]) }),
+        };
+        let built = match request.operation {
+            CodeOperation::EntryCode => build::code_facts(path, observations),
+            CodeOperation::EntrySource => build::source_facts(path, range, observations),
+            CodeOperation::ImageCode => build::image_code_facts(&self.bytes, observations),
+            CodeOperation::ImageSource => build::image_source_facts(&self.bytes, range, observations),
+            CodeOperation::ObjectCode => return Ok(object::code_facts(&self.bytes, selection())?),
+            CodeOperation::ObjectObservedCode => {
+                return Ok(object::code_facts_with_observations(&self.bytes, selection(), observations.unwrap())?);
+            }
+            CodeOperation::ObjectSource => return Ok(object::source_facts(&self.bytes, selection(), range, observations)?),
+        };
+        built.map_err(|error| error.to_string().into())
+    }
+
+    fn ir(&mut self, selected: IrSelection) -> Result<String, Box<dyn std::error::Error>> {
+        let interfaces = std::mem::take(&mut self.interfaces);
+        let root = self.path(QueryPathKind::Root, 0);
+        let compiler = self.compiler.unwrap();
+        let text = |index: usize| (index != selected.arguments).then(|| unsafe { parsed_text(self.args[index].as_os_str()) });
+        let entry = text(selected.entry).unwrap_or("");
+        let function = text(selected.function);
+        Ok(match selected.mode {
+            EntryMode::Application => {
+                let application = compiler.compile_application_with_interfaces(&self.source, root, entry, interfaces)?;
+                if let Some(name) = function {
+                    application.function_ir_json(name).ok_or_else(|| format!("本次应用没有保留普通函数 {name}"))?
+                } else { application.ir_json() }
+            }
+            EntryMode::Program => {
+                let compilation = compiler.compile_entry_with_interfaces(&self.source, root, entry, interfaces)?;
+                let program = compilation.programs.iter().map(|p| &**p)
+                    .chain(compilation.templates.iter().map(|p| &**p)).next().ok_or("本次入口没有并行IR")?;
+                if selected.has_stage != 0 {
+                    let stage = selected.stage;
+                    program.stages().get(stage).ok_or_else(|| format!("本次入口只有{}个优化后阶段，没有阶段{stage}", program.stages().len()))?.ir_json()
+                } else { program.ir_json() }
+            }
+            EntryMode::Module => {
+                let instances = self.operands.instances(self.args);
+                let module = compiler.compile_native_module_with_interfaces(&self.source, root, interfaces, &instances)?;
+                if let Some(name) = function {
+                    module.function_ir_json(name).ok_or_else(|| format!("本次模块没有保留普通函数 {name}"))?
+                } else { module.ir_json() }
+            }
+        })
+    }
+}
+
+unsafe extern "C" fn query_diagnostic(context: *mut c_void, error: CompileError, index: usize) {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    query.error = Some(error.message(query.args, index));
+}
+unsafe extern "C" fn query_resolve(context: *mut c_void, kind: QueryPathKind, index: usize) -> u32 {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    if let Err(error) = query.resolve(kind, index) {
+        query.error = Some(error);
+        return 0;
+    }
+    1
+}
+unsafe extern "C" fn query_read(context: *mut c_void, file: QueryFile, index: usize) -> QueryRead {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    let path = match file {
+        QueryFile::Resolved => query.source.as_path(),
+        _ => Path::new(&query.args[index]),
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let length = bytes.len();
+            match file {
+                QueryFile::Observations => query.observations = Some(bytes),
+                QueryFile::Input | QueryFile::Resolved => query.bytes = bytes,
+            }
+            QueryRead { length, ready: 1 }
+        }
+        Err(error) => {
+            query.error = Some(error.into());
+            QueryRead { length: 0, ready: 0 }
+        }
+    }
+}
+unsafe extern "C" fn query_path(context: *const c_void, kind: QueryPathKind, index: usize) -> QueryPathView {
+    let query = unsafe { &*context.cast::<Query<'_>>() };
+    let path = query.path(kind, index);
+    QueryPathView { data: path.as_os_str().as_encoded_bytes().into(), text: u32::from(path.to_str().is_some()) }
+}
+unsafe extern "C" fn query_instance(context: *const c_void, index: usize) -> QueryBytes {
+    let query = unsafe { &*context.cast::<Query<'_>>() };
+    query.args[query.operands.instances[index]].as_encoded_bytes().into()
+}
+unsafe extern "C" fn query_import(context: *mut c_void, index: usize) -> u32 {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    match blanguage::module::CompiledInterface::read(&query.imports[index]) {
+        Ok(interfaces) => { query.interfaces.extend(interfaces); 1 }
+        Err(error) => { query.error = Some(error.into()); 0 }
+    }
+}
+unsafe extern "C" fn query_code(context: *mut c_void, request: CodeRequest) -> QueryValue {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    let result = query.code(request);
+    query.output(result, 0)
+}
+unsafe extern "C" fn query_ir(context: *mut c_void, selected: IrSelection) -> QueryValue {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    let result = query.ir(selected);
+    query.output(result, 0)
+}
+unsafe extern "C" fn query_layout(context: *mut c_void, request: usize, field: usize, count: usize) -> QueryValue {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    let text = |index: usize| unsafe { parsed_text(query.args[index].as_os_str()) };
+    let field = (field != count).then(|| text(field));
+    match query.compiler.unwrap().type_layout_json(&query.source, query.path(QueryPathKind::Root, 0), text(request), field) {
+        Ok((name, offset, layout)) => {
+            query.name = name;
+            query.output(Ok(layout), u64::from(offset))
+        }
+        Err(error) => query.output(Err(error.into()), 0),
+    }
+}
+unsafe extern "C" fn query_x64(context: *mut c_void, offset: usize, end: usize, ip: u64) -> QueryValue {
+    let query = unsafe { &mut *context.cast::<Query<'_>>() };
+    // B resolved this range against the length of this exact buffer.
+    let bytes = unsafe { query.bytes.get_unchecked(offset..end) };
+    let decoded = blanguage::native::instructions_json(bytes, ip).map_err(Into::into);
+    query.output(decoded, 0)
+}
+unsafe extern "C" fn append_query(context: *mut c_void, bytes: *const u8, length: usize) {
+    let output = unsafe { &mut *context.cast::<String>() };
+    let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, length)) };
+    output.push_str(text);
+}
+
+fn observe(command: CompileCommand, compiler: Option<&blanguage::Compiler>, args: &[OsString], arguments: &[Argument]) -> CommandResult {
+    let mut query = Query {
+        command, args, compiler, operands: Operands::default(), source: std::path::PathBuf::new(), root: None,
+        imports: Vec::new(), interfaces: Vec::new(), bytes: Vec::new(), observations: None,
+        json: String::new(), name: String::new(), error: None,
+    };
+    let mut output = String::new();
+    let context = std::ptr::from_mut(&mut query);
+    let sink = unsafe { (*context).operands.sink() };
+    let host = QueryHost {
+        context: context.cast(),
+        sink: QueryOutput { context: std::ptr::from_mut(&mut output).cast(), append: append_query },
+        diagnostic: query_diagnostic, resolve: query_resolve, read: query_read, path: query_path,
+        instance: query_instance, import_interface: query_import, code: query_code, ir: query_ir,
+        layout: query_layout, x64: query_x64,
+    };
+    unsafe { run_observation_query(command, arguments.as_ptr(), arguments.len(), sink, host); }
+    if let Some(error) = query.error { return Err(error); }
+    print!("{output}");
+    Ok(())
+}
+
+unsafe extern "C-unwind" fn command_raw_query(context: *mut c_void, command: CompileCommand) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = observe(command, None, invocation.args, invocation.arguments);
+}
+unsafe extern "C-unwind" fn command_typed_query(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
     let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
     let start = line.command_index;
-    invocation.result = ir_facts::print(compiler, &invocation.args[start..], &invocation.arguments[start..]);
+    invocation.result = observe(line.command, Some(compiler), &invocation.args[start..], &invocation.arguments[start..]);
 }
 
 unsafe extern "C-unwind" fn command_object(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {

@@ -200,13 +200,11 @@ struct CompileDispatchHost {
     cfn<void,address> version;
     cfn<void,address> help;
     cfn<void,address,u64> inputs;
-    cfn<void,address> x64;
+    cfn<void,address,CompileCommand> raw_query;
     cfn<void,address,u64,u64> image;
-    cfn<void,address> code;
     cfn<void,address,u64> spirv;
     cfn<void,address,address,cfn<void,address,address,address>> with_compiler;
-    cfn<void,address,address,address> layout;
-    cfn<void,address,address,address> ir;
+    cfn<void,address,address,address> typed_query;
     cfn<void,address,address,address> object;
     cfn<void,address,address,address> program_command;
 };
@@ -216,9 +214,9 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
-    requires nonzero(host.inputs) requires nonzero(host.x64) requires nonzero(host.image)
-    requires nonzero(host.code) requires nonzero(host.spirv) requires nonzero(host.with_compiler)
-    requires nonzero(host.layout) requires nonzero(host.ir) requires nonzero(host.object) requires nonzero(host.program_command);
+    requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
+    requires nonzero(host.spirv) requires nonzero(host.with_compiler)
+    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command);
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };
@@ -267,9 +265,6 @@ struct CodeCommandLine {
     u64 range_end;
 };
 
-// A Function selection borrows an original argument index. Section holds a section number.
-extern "C" CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu;
-
 struct IrCommandLine {
     EntryMode mode;
     CompileError error;
@@ -279,11 +274,56 @@ struct IrCommandLine {
     u64 function_index;
     u64 stage;
     u64 has_stage;
+    u64 imports;
+    u64 instances;
 };
 
-// Report operands as encountered, including those before a later syntax error.
-extern "C" IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink operands) on cpu
-    requires nonzero(operands.import_path) requires nonzero(operands.instance_name);
+enum QueryPathKind:u32 { Source=0; Root=1; Import=2; };
+enum QueryFile:u32 { Input=0; Resolved=1; Observations=2; };
+enum CodeOperation:u32 {
+    EntryCode=0; EntrySource=1; ImageCode=2; ImageSource=3;
+    ObjectCode=4; ObjectObservedCode=5; ObjectSource=6;
+};
+struct CodeRequest {
+    CodeOperation operation;
+    CodeSelector selector;
+    u64 source;
+    u64 selected;
+    u64 start;
+    u64 end;
+};
+struct IrSelection {
+    EntryMode mode;
+    u64 arguments;
+    u64 entry;
+    u64 function;
+    u64 stage;
+    u64 has_stage;
+};
+struct QueryRead { u64 length; u32 ready; };
+struct QueryPathView { EncodedBytes data; u32 text; };
+struct QueryValue { EncodedBytes json; EncodedBytes name; u64 offset; u32 ready; };
+struct QueryHost {
+    address context;
+    ArtifactSink sink;
+    cfn<void,address,CompileError,u64> diagnostic;
+    cfn<u32,address,QueryPathKind,u64> resolve;
+    cfn<QueryRead,address,QueryFile,u64> read;
+    cfn<QueryPathView,address,QueryPathKind,u64> path;
+    cfn<EncodedBytes,address,u64> instance;
+    cfn<u32,address,u64> import_interface;
+    cfn<QueryValue,address,CodeRequest> code;
+    cfn<QueryValue,address,IrSelection> ir;
+    cfn<QueryValue,address,u64,u64,u64> layout;
+    cfn<QueryValue,address,u64,u64,u64> x64;
+};
+
+extern "C" void run_observation_query(CompileCommand command,address arguments,u64 count,OperandSink operands,QueryHost host) on cpu
+    requires nonzero(operands.import_path) requires nonzero(operands.instance_name)
+    requires nonzero(host.sink.append) requires nonzero(host.diagnostic)
+    requires nonzero(host.resolve) requires nonzero(host.read) requires nonzero(host.path)
+    requires nonzero(host.instance) requires nonzero(host.import_interface)
+    requires nonzero(host.code) requires nonzero(host.ir) requires nonzero(host.layout) requires nonzero(host.x64);
 
 struct LayoutCommandLine {
     CompileError error;
@@ -306,11 +346,6 @@ struct X64Range {
     u64 start_ip;
     CompileError error;
 };
-
-// The original source operand is canonicalized before these options are consumed.
-extern "C" LayoutCommandLine parse_layout_arguments(address arguments, u64 count) on cpu;
-extern "C" X64CommandLine parse_x64_arguments(address arguments, u64 count) on cpu;
-extern "C" X64Range resolve_x64_range(X64CommandLine line, u64 file_size) on cpu;
 
 struct MsvcText { u64 start; u64 units; };
 struct MsvcWide { address data; u64 units; };

@@ -124,7 +124,7 @@ void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu require
     sink.append(sink.context,address_of(bytes[0]),u64(N));
 }
 
-void decimal(ArtifactSink sink,u64 value) on cpu requires nonzero(sink.append) {
+extern "C" void decimal(ArtifactSink sink,u64 value) on cpu requires nonzero(sink.append) {
     array<u8,20> digits;
     u64 base = address_bits(address_of(digits[0]));
     u64 first = 20u64;
@@ -222,7 +222,7 @@ extern "C" RelocationText encode_relocations(address source,u64 count,cfn<Reloca
     return RelocationText(EncodedBytes(output.data,output.length),0);
 }
 
-void json_string(ArtifactSink sink,EncodedBytes value) on cpu requires nonzero(sink.append) {
+extern "C" void json_string(ArtifactSink sink,EncodedBytes value) on cpu requires nonzero(sink.append) {
     ascii(sink,"\"");
     u64 base = address_bits(value.data);
     u64 first = 0u64;
@@ -251,7 +251,7 @@ void json_string(ArtifactSink sink,EncodedBytes value) on cpu requires nonzero(s
     ascii(sink,"\"");
 }
 
-void json_hex(ArtifactSink sink,EncodedBytes bytes) on cpu requires nonzero(sink.append) {
+extern "C" void json_hex(ArtifactSink sink,EncodedBytes bytes) on cpu requires nonzero(sink.append) {
     ascii(sink,"\"");
     array<u8,128> scratch;
     address output = address_of(scratch[0]);

@@ -1022,9 +1022,9 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
-    requires nonzero(host.inputs) requires nonzero(host.x64) requires nonzero(host.image)
-    requires nonzero(host.code) requires nonzero(host.spirv) requires nonzero(host.with_compiler)
-    requires nonzero(host.layout) requires nonzero(host.ir) requires nonzero(host.object) requires nonzero(host.program_command) {
+    requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
+    requires nonzero(host.spirv) requires nonzero(host.with_compiler)
+    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command) {
     CompileCommandLine line = parse_compile_arguments(arguments, count, operands, inherited);
     if (line.prefix_error != CompileError::None) {
         host.diagnostic(host.context, line.prefix_error, line.error_index);
@@ -1036,10 +1036,8 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
         host.version(host.context);
     } else if (command == CompileCommand::Help) {
         host.help(host.context);
-    } else if (command == CompileCommand::X64) {
-        host.x64(host.context);
-    } else if (command == CompileCommand::Code) {
-        host.code(host.context);
+    } else if (command == CompileCommand::X64 || command == CompileCommand::Code) {
+        host.raw_query(host.context,command);
     } else if (command == CompileCommand::Inputs || command == CompileCommand::Image || command == CompileCommand::Spirv) {
         if (line.error != CompileError::None) {
             host.diagnostic(host.context, line.error, line.error_index);
@@ -1052,8 +1050,7 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
         }
     } else {
         cfn<void,address,address,address> action = host.program_command;
-        if (command == CompileCommand::Layout) { action = host.layout; }
-        else if (command == CompileCommand::Ir) { action = host.ir; }
+        if (command == CompileCommand::Layout || command == CompileCommand::Ir) { action = host.typed_query; }
         else if (command == CompileCommand::Object) { action = host.object; }
         host.with_compiler(host.context, address_of(line), action);
     }
@@ -1090,7 +1087,7 @@ extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 e
     }
 }
 
-extern "C" CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu {
+CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu {
     CodeCommandLine line = CodeCommandLine(
         CodeInput::Entry, CodeQuery::Code, CompileError::CodeUsage, CodeSelector::Sections,
         1u64, count, 0u64, 0u64, 0u64);
@@ -1160,10 +1157,10 @@ extern "C" CodeCommandLine parse_code_arguments(address arguments, u64 count) on
     return line;
 }
 
-extern "C" IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink operands) on cpu
+IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink operands) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) {
     IrCommandLine line = IrCommandLine(
-        EntryMode::Module, CompileError::None, count, count, count, count, 0u64, 0u64);
+        EntryMode::Module, CompileError::None, count, count, count, count, 0u64, 0u64, 0u64, 0u64);
     bool explicit_mode = false;
     bool has_instances = false;
     u64 index = 2u64;
@@ -1203,9 +1200,11 @@ extern "C" IrCommandLine parse_ir_arguments(address arguments, u64 count, Operan
             line.has_stage = 1u64;
         } else if (is_token(option, "--import")) {
             operands.import_path(operands.context,operand);
+            line.imports += 1u64;
         } else if (is_token(option, "--instance")) {
             if (value.text == 0u64) { line.error = CompileError::IrUsage; return line; }
             operands.instance_name(operands.context,operand);
+            line.instances += 1u64;
             has_instances = true;
         } else {
             line.error = CompileError::IrOption;
@@ -1224,7 +1223,7 @@ extern "C" IrCommandLine parse_ir_arguments(address arguments, u64 count, Operan
     return line;
 }
 
-extern "C" LayoutCommandLine parse_layout_arguments(address arguments, u64 count) on cpu {
+LayoutCommandLine parse_layout_arguments(address arguments, u64 count) on cpu {
     LayoutCommandLine line = LayoutCommandLine(CompileError::LayoutUsage, count, count, count);
     if (count == 2u64 || argument_at(arguments, 2u64).text == 0u64) { return line; }
     u64 index = 3u64;
@@ -1249,7 +1248,7 @@ extern "C" LayoutCommandLine parse_layout_arguments(address arguments, u64 count
     return line;
 }
 
-extern "C" X64CommandLine parse_x64_arguments(address arguments, u64 count) on cpu {
+X64CommandLine parse_x64_arguments(address arguments, u64 count) on cpu {
     X64CommandLine line = X64CommandLine(CompileError::X64Usage, count, 0u64, 0u64, 0u64, 0u64);
     bool has_ip = false;
     bool has_offset = false;
@@ -1296,7 +1295,7 @@ extern "C" X64CommandLine parse_x64_arguments(address arguments, u64 count) on c
     return line;
 }
 
-extern "C" X64Range resolve_x64_range(X64CommandLine line, u64 file_size) on cpu {
+X64Range resolve_x64_range(X64CommandLine line, u64 file_size) on cpu {
     u64 end = file_size;
     if (line.has_length == 0u64) {
         if (line.offset > file_size) {
@@ -1312,6 +1311,198 @@ extern "C" X64Range resolve_x64_range(X64CommandLine line, u64 file_size) on cpu
         }
     }
     return X64Range(end, line.ip + line.offset, CompileError::None);
+}
+
+void query_literal<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context,address_of(text[0]),u64(N));
+}
+void query_raw(ArtifactSink sink,EncodedBytes text) on cpu requires nonzero(sink.append) {
+    sink.append(sink.context,text.data,text.length);
+}
+void query_text(ArtifactSink sink,CliArgument text) on cpu requires nonzero(sink.append) {
+    json_string(sink,EncodedBytes(text.bytes,text.length));
+}
+void query_optional(ArtifactSink sink,address args,u64 count,u64 index) on cpu requires nonzero(sink.append) {
+    if(index==count){query_literal(sink,"null");}
+    else{query_text(sink,argument_at(args,index));}
+}
+void query_path_text(ArtifactSink sink,QueryPathView value) on cpu requires nonzero(sink.append) {
+    if(value.text==0){query_literal(sink,"null");}
+    else{json_string(sink,value.data);}
+}
+void query_paths(ArtifactSink sink,QueryPathView source,QueryPathView root) on cpu requires nonzero(sink.append) {
+    query_literal(sink,"\"source_path\":");
+    query_path_text(sink,source);
+    query_literal(sink,",\"source_path_encoded_bytes\":");
+    json_hex(sink,source.data);
+    query_literal(sink,",\"module_root\":");
+    query_path_text(sink,root);
+    query_literal(sink,",\"module_root_encoded_bytes\":");
+    json_hex(sink,root.data);
+}
+void query_ip(ArtifactSink sink,u64 ip) on cpu requires nonzero(sink.append) {
+    array<u8,16> digits;
+    for(i in 0..16){
+        u8 digit=u8((ip>>u64(60-i*4))&15u64);
+        digits[i]=digit<10 ? digit+u8(48) : digit+u8(87);
+    }
+    query_literal(sink,"\"0x");
+    sink.append(sink.context,address_of(digits[0]),16u64);
+    query_literal(sink,"\"");
+}
+void code_query(address args,u64 count,QueryHost host) on cpu
+    requires nonzero(host.sink.append) requires nonzero(host.diagnostic)
+    requires nonzero(host.read) requires nonzero(host.code) {
+    CodeCommandLine line=parse_code_arguments(args,count);
+    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.source_index);return;}
+    if(line.input==CodeInput::Object && host.read(host.context,QueryFile::Input,line.source_index).ready==0){return;}
+    bool observed=line.observations_index!=count;
+    if(observed && host.read(host.context,QueryFile::Observations,line.observations_index).ready==0){return;}
+    bool source=line.query==CodeQuery::Source;
+    CodeOperation operation;
+    if(line.input==CodeInput::Image){
+        if(host.read(host.context,QueryFile::Input,line.source_index).ready==0){return;}
+        operation=source ? CodeOperation::ImageSource : CodeOperation::ImageCode;
+    }else if(line.input==CodeInput::Object){
+        operation=source ? CodeOperation::ObjectSource : (observed ? CodeOperation::ObjectObservedCode : CodeOperation::ObjectCode);
+    }else{
+        operation=source ? CodeOperation::EntrySource : CodeOperation::EntryCode;
+    }
+    QueryValue value=host.code(host.context,CodeRequest(operation,line.selector,line.source_index,line.selected,line.range_start,line.range_end));
+    if(value.ready==0){return;}
+    query_raw(host.sink,value.json);
+    query_literal(host.sink,"\n");
+}
+void x64_query(address args,u64 count,QueryHost host) on cpu
+    requires nonzero(host.sink.append) requires nonzero(host.diagnostic) requires nonzero(host.resolve)
+    requires nonzero(host.read) requires nonzero(host.path) requires nonzero(host.x64) {
+    if(count<2u64){host.diagnostic(host.context,CompileError::X64Usage,0u64);return;}
+    if(host.resolve(host.context,QueryPathKind::Source,1u64)==0){return;}
+    X64CommandLine line=parse_x64_arguments(args,count);
+    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.error_index);return;}
+    QueryRead bytes=host.read(host.context,QueryFile::Resolved,0u64);
+    if(bytes.ready==0){return;}
+    X64Range range=resolve_x64_range(line,bytes.length);
+    if(range.error!=CompileError::None){host.diagnostic(host.context,range.error,line.error_index);return;}
+    QueryValue value=host.x64(host.context,line.offset,range.end,range.start_ip);
+    if(value.ready==0){return;}
+    ArtifactSink sink=host.sink;
+    QueryPathView path=host.path(host.context,QueryPathKind::Source,0u64);
+    query_literal(sink,"{\"kind\":\"x64_query\",\"source_path\":");
+    query_path_text(sink,path);
+    query_literal(sink,",\"source_path_encoded_bytes\":");
+    json_hex(sink,path.data);
+    query_literal(sink,",\"file_base_ip\":");
+    query_ip(sink,line.ip);
+    query_literal(sink,",\"offset_bytes\":");
+    decimal(sink,line.offset);
+    query_literal(sink,",\"length_bytes\":");
+    decimal(sink,range.end-line.offset);
+    query_literal(sink,",\"decode\":");
+    query_raw(sink,value.json);
+    query_literal(sink,"}\n");
+}
+void layout_query(address args,u64 count,QueryHost host) on cpu
+    requires nonzero(host.sink.append) requires nonzero(host.diagnostic) requires nonzero(host.resolve)
+    requires nonzero(host.path) requires nonzero(host.layout) {
+    if(count<2u64){host.diagnostic(host.context,CompileError::LayoutUsage,0u64);return;}
+    if(host.resolve(host.context,QueryPathKind::Source,1u64)==0){return;}
+    LayoutCommandLine line=parse_layout_arguments(args,count);
+    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.error_index);return;}
+    if(host.resolve(host.context,QueryPathKind::Root,line.root_index)==0){return;}
+    QueryValue value=host.layout(host.context,2u64,line.field_index,count);
+    if(value.ready==0){return;}
+    ArtifactSink sink=host.sink;
+    query_literal(sink,"{\"kind\":\"type_layout\",\"phase\":\"checked_type\",");
+    query_paths(sink,host.path(host.context,QueryPathKind::Source,0u64),host.path(host.context,QueryPathKind::Root,0u64));
+    query_literal(sink,",\"request\":");
+    query_text(sink,argument_at(args,2u64));
+    query_literal(sink,",\"root_type\":");
+    json_string(sink,value.name);
+    query_literal(sink,",\"field\":");
+    query_optional(sink,args,count,line.field_index);
+    query_literal(sink,",\"offset_bytes\":");
+    decimal(sink,value.offset);
+    query_literal(sink,",\"layout\":");
+    query_raw(sink,value.json);
+    query_literal(sink," }\n");
+}
+void ir_query(address args,u64 count,OperandSink operands,QueryHost host) on cpu
+    requires nonzero(operands.import_path) requires nonzero(operands.instance_name)
+    requires nonzero(host.sink.append) requires nonzero(host.diagnostic) requires nonzero(host.resolve)
+    requires nonzero(host.path) requires nonzero(host.instance) requires nonzero(host.import_interface) requires nonzero(host.ir) {
+    if(count<2u64){host.diagnostic(host.context,CompileError::IrUsage,0u64);return;}
+    if(host.resolve(host.context,QueryPathKind::Source,1u64)==0){return;}
+    IrCommandLine line=parse_ir_arguments(args,count,operands);
+    u64 index=0u64;
+    // Canonicalize imports observed before a later syntax error.
+    while(index<line.imports){
+        if(host.resolve(host.context,QueryPathKind::Import,index)==0){return;}
+        index+=1u64;
+    }
+    if(line.error!=CompileError::None){host.diagnostic(host.context,line.error,line.error_index);return;}
+    if(host.resolve(host.context,QueryPathKind::Root,line.root_index)==0){return;}
+    index=0u64;
+    while(index<line.imports){
+        if(host.import_interface(host.context,index)==0){return;}
+        index+=1u64;
+    }
+    QueryValue value=host.ir(host.context,IrSelection(line.mode,count,line.entry_index,line.function_index,line.stage,line.has_stage));
+    if(value.ready==0){return;}
+    ArtifactSink sink=host.sink;
+    query_literal(sink,"{\"kind\":\"ir_query\",\"phase\":");
+    if(line.mode==EntryMode::Application){query_literal(sink,"\"finalized_application_ir\",");}
+    else if(line.mode==EntryMode::Program){query_literal(sink,"\"optimized_program_ir\",");}
+    else{query_literal(sink,"\"finalized_module_ir\",");}
+    query_paths(sink,host.path(host.context,QueryPathKind::Source,0u64),host.path(host.context,QueryPathKind::Root,0u64));
+    query_literal(sink,",\"mode\":");
+    if(line.mode==EntryMode::Application){query_literal(sink,"\"application\"");}
+    else if(line.mode==EntryMode::Program){query_literal(sink,"\"program\"");}
+    else{query_literal(sink,"\"module\"");}
+    query_literal(sink,",\"entry\":");
+    if(line.entry_index==count || argument_at(args,line.entry_index).length==0u64){query_literal(sink,"null");}
+    else{query_text(sink,argument_at(args,line.entry_index));}
+    query_literal(sink,",\"function\":");
+    query_optional(sink,args,count,line.function_index);
+    query_literal(sink,",\"stage\":");
+    if(line.has_stage==0u64){query_literal(sink,"null");}
+    else{decimal(sink,line.stage);}
+    query_literal(sink,",\"imports\":[");
+    index=0u64;
+    while(index<line.imports){
+        if(index!=0u64){query_literal(sink,",");}
+        query_path_text(sink,host.path(host.context,QueryPathKind::Import,index));
+        index+=1u64;
+    }
+    query_literal(sink,"],\"imports_encoded_bytes\":[");
+    index=0u64;
+    while(index<line.imports){
+        if(index!=0u64){query_literal(sink,",");}
+        json_hex(sink,host.path(host.context,QueryPathKind::Import,index).data);
+        index+=1u64;
+    }
+    query_literal(sink,"],\"instances\":[");
+    index=0u64;
+    while(index<line.instances){
+        if(index!=0u64){query_literal(sink,",");}
+        json_string(sink,host.instance(host.context,index));
+        index+=1u64;
+    }
+    query_literal(sink,"],\"ir\":");
+    query_raw(sink,value.json);
+    query_literal(sink,"}\n");
+}
+
+extern "C" void run_observation_query(CompileCommand command,address arguments,u64 count,OperandSink operands,QueryHost host) on cpu
+    requires nonzero(operands.import_path) requires nonzero(operands.instance_name)
+    requires nonzero(host.sink.append) requires nonzero(host.diagnostic)
+    requires nonzero(host.resolve) requires nonzero(host.read) requires nonzero(host.path)
+    requires nonzero(host.instance) requires nonzero(host.import_interface)
+    requires nonzero(host.code) requires nonzero(host.ir) requires nonzero(host.layout) requires nonzero(host.x64) {
+    if(command==CompileCommand::Code){code_query(arguments,count,host);}
+    else if(command==CompileCommand::X64){x64_query(arguments,count,host);}
+    else if(command==CompileCommand::Layout){layout_query(arguments,count,host);}
+    else{ir_query(arguments,count,operands,host);}
 }
 
 struct MsvcWriter { address data; u64 units; };
