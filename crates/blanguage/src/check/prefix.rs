@@ -135,10 +135,6 @@ unsafe extern "C" {
     #[link_name = "bootstrap.prefix_facts::visit_element_proofs"]
     fn visit_element_proofs(tree: ElementProofTree, context: *mut c_void,
         visit: unsafe extern "C" fn(*mut c_void, usize, *const bounds::Proof));
-    #[link_name = "bootstrap.prefix_facts::select_element_write"]
-    fn select_element_write(write: ElementWriteSpan, width: usize, layout: *const Ty, output: *mut c_void,
-        component: unsafe extern "C" fn(*const Ty, usize) -> ElementComponentSpan,
-        emit: unsafe extern "C" fn(*mut c_void, usize));
 
 }
 
@@ -151,8 +147,55 @@ unsafe extern "C" fn element_component(layout: *const Ty, index: usize) -> Eleme
     ElementComponentSpan { word, bytes: scalar.size() }
 }
 
-unsafe extern "C" fn collect_written_component(output: *mut c_void, index: usize) {
-    unsafe { &mut *output.cast::<Vec<usize>>() }.push(index);
+
+#[repr(u32)]
+pub(super) enum ProofFieldMode { Assign, Forget, Reset, Select, Copy }
+
+#[repr(C)]
+pub(super) struct ProofFieldInput {
+    pub(super) origins: *const c_void,
+    pub(super) conditions: *const c_void,
+    pub(super) ranges: *const c_void,
+    pub(super) range_count: usize,
+    pub(super) domains: *const c_void,
+    pub(super) domain_count: usize,
+    pub(super) nonzero: *const c_void,
+    pub(super) nonzero_count: usize,
+}
+
+#[repr(C)]
+pub(super) struct ProofFieldOutput {
+    pub(super) origins: *mut c_void,
+    pub(super) conditions: *mut c_void,
+    pub(super) ranges: *mut c_void,
+    pub(super) domains: *mut c_void,
+    pub(super) nonzero: *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct ProofFieldHost {
+    pub(super) prepare: unsafe extern "C" fn(*mut bounds::Proof, usize, ProofFieldMode, *const bounds::Proof) -> ProofFieldOutput,
+    pub(super) input: unsafe extern "C" fn(*const bounds::Proof) -> ProofFieldInput,
+    pub(super) storage: unsafe extern "C" fn(*mut bounds::Proof, usize, *const bounds::Proof, usize, ProofFieldMode),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::assign_proof_fields"]
+    pub(super) fn assign_proof_fields(proof: &mut bounds::Proof, fresh: &bounds::Proof, components: *const usize,
+        count: usize, width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::forget_proof_fields"]
+    pub(super) fn forget_proof_fields(proof: &mut bounds::Proof, components: *const usize, count: usize,
+        width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::copy_proof_fields"]
+    pub(super) fn copy_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::select_proof_fields"]
+    pub(super) fn select_proof_fields(output: &mut bounds::Proof, source: &bounds::Proof, components: *const usize,
+        count: usize, width: usize, host: ProofFieldHost);
+    #[link_name = "bootstrap.prefix_facts::write_element_proof"]
+    fn write_element_proof(proofs: ElementProofTree, binding: usize, write: ElementWriteSpan, layout: *const Ty, width: usize,
+        fresh: *const bounds::Proof, field: unsafe extern "C" fn(*const Ty, usize) -> ElementComponentSpan,
+        initialize: unsafe extern "C" fn(*mut bounds::Proof), host: ProofFieldHost);
 }
 
 impl ElementProofs {
@@ -161,24 +204,9 @@ impl ElementProofs {
         unsafe { element_proof_slot(tree, *binding as u64, 0).row.as_ref() }.map(|row| &row.proof)
     }
 
-    fn get_mut(&mut self, binding: usize) -> Option<&mut bounds::Proof> {
-        let tree = ElementProofTree::new(std::ptr::from_mut(self));
-        unsafe { element_proof_slot(tree, binding as u64, 0).row.as_mut() }.map(|row| &mut row.proof)
-    }
-
     fn entry(&mut self, binding: usize) -> ElementProofSlot {
         let tree = ElementProofTree::new(std::ptr::from_mut(self));
         unsafe { element_proof_slot(tree, binding as u64, 1) }
-    }
-
-    fn get_or_insert(&mut self, binding: usize) -> &mut bounds::Proof {
-        let slot = self.entry(binding);
-        unsafe {
-            if slot.created != 0 {
-                std::ptr::addr_of_mut!((*slot.row).proof).write(bounds::Proof::default());
-            }
-            &mut (*slot.row).proof
-        }
     }
 
     fn insert(&mut self, binding: usize, value: bounds::Proof) {
@@ -275,21 +303,14 @@ impl Facts {
     }
 
     pub fn written(&mut self, program: &Program, binding: usize, start: u32, end: u32, output: Option<&bounds::Proof>) {
-        let proof = match output {
-            Some(_) => Some(self.elements.get_or_insert(binding)),
-            None => self.elements.get_mut(binding),
-        };
-        if let Some(proof) = proof {
-            let ty = &program.buffers[binding].ty;
-            let mut components = Vec::new();
-            unsafe { select_element_write(ElementWriteSpan { first: start, last: end }, ty.components.len(),
-                ty, std::ptr::from_mut(&mut components).cast(), element_component, collect_written_component) };
-            proof.forget_value(&components, ty.components.len());
-            if let Some(output) = output {
-                proof.assign_elements(&components, ty.components.len(), &output.project(&components, ty.components.len()));
-            }
+        let tree = ElementProofTree::new(std::ptr::from_mut(&mut self.elements));
+        let ty = &program.buffers[binding].ty;
+        let fresh = output.map_or(std::ptr::null(), std::ptr::from_ref);
+        unsafe {
+            write_element_proof(tree, binding, ElementWriteSpan { first: start, last: end }, ty,
+                ty.components.len(), fresh, element_component, initialize_element_proof, bounds::PROOF_FIELD_HOST);
+            invalidate_relations(self.scopes.0, binding as u64, start, end);
         }
-        unsafe { invalidate_relations(self.scopes.0, binding as u64, start, end) };
     }
 
     pub fn grant(&mut self, relation: PrefixRelation) {

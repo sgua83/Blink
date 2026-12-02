@@ -227,10 +227,6 @@ extern "C" void visit_element_proofs(PrefixFieldTree fields,address context,cfn<
 
 struct ElementComponentSpan { u32 word; u32 bytes; };
 struct ElementWriteSpan { u32 first; u32 last; };
-extern "C" void select_element_write(ElementWriteSpan write,usize width,address layout,address output,
-    cfn<ElementComponentSpan,address,usize> component,cfn<void,address,usize> emit) on cpu
-    requires nonzero(component) requires nonzero(emit);
-
 struct ElementContractField { ElementComponentSpan span; address scalar; };
 struct ElementContractBuffer { address layout; usize width; u32 empty; u32 count; };
 struct ElementContractFact { usize binding; u32 word; u32 index; usize target; address scalar; BitPattern known; address ranges; usize count; };
@@ -293,3 +289,29 @@ struct ElementProjectionHost {
 extern "C" void project_element_domains(address proof,usize component,address original,
     ElementProjectionHost host) on cpu
     requires nonzero(host.target) requires nonzero(host.slots) requires nonzero(host.nonzero);
+
+enum ProofFieldMode:u32 { Assign=0; Forget=1; Reset=2; Select=3; Copy=4; };
+struct ProofFieldInput {
+    address origins; address conditions; address ranges; usize range_count;
+    address domains; usize domain_count; address nonzero; usize nonzero_count;
+};
+struct ProofFieldOutput { address origins; address conditions; address ranges; address domains; address nonzero; };
+struct ProofFieldHost {
+    cfn<ProofFieldOutput,address,usize,ProofFieldMode,address> prepare;
+    cfn<ProofFieldInput,address> input;
+    cfn<void,address,usize,address,usize,ProofFieldMode> storage;
+};
+
+extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input);
+extern "C" void forget_proof_fields(address proof,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.storage);
+extern "C" void copy_proof_fields(address result,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input);
+extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) requires nonzero(host.storage);
+extern "C" void write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteSpan write,
+    address layout,usize width,address fresh,cfn<ElementComponentSpan,address,usize> field,
+    cfn<void,address> initialize,ProofFieldHost host) on cpu requires nonzero(proofs.stride)
+    requires nonzero(field) requires nonzero(initialize) requires nonzero(host.prepare)
+    requires nonzero(host.input) requires nonzero(host.storage);

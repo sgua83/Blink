@@ -501,7 +501,7 @@ impl KnownBits {
     }
     fn shifted(self,left:bool,counts:ScalarRanges)->Option<Self> {known_bits::shifted(self,left,&counts.0)}
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Proof {
     // 首项是实际来源，其余是当前路径已经证明相等的快照。
     pub(super) origins: OriginRows,
@@ -515,6 +515,14 @@ pub(crate) struct Proof {
     // Address bits describe storage numerically; they grant no borrow or lifetime.
     pub(super) addresses: Vec<Option<address::Identity>>,
 }
+impl Clone for Proof {
+    fn clone(&self) -> Self {
+        let mut copy = Self::default();
+        unsafe { prefix::copy_proof_fields(&mut copy, self, PROOF_FIELD_HOST) };
+        copy
+    }
+}
+
 impl PartialEq for Proof {
     fn eq(&self,other:&Self)->bool {
         // The existing Condition equality owns canonical node identity.
@@ -525,6 +533,95 @@ impl PartialEq for Proof {
     }
 }
 impl Eq for Proof {}
+
+unsafe extern "C" fn proof_field_input(proof: *const Proof) -> prefix::ProofFieldInput {
+    let proof = unsafe { &*proof };
+    prefix::ProofFieldInput {
+        origins: std::ptr::from_ref(&proof.origins).cast(),
+        conditions: std::ptr::from_ref(&proof.conditions).cast(),
+        ranges: proof.ranges.as_ptr().cast(),
+        range_count: proof.ranges.len(),
+        domains: proof.domains.as_ptr().cast(),
+        domain_count: proof.domains.len(),
+        nonzero: proof.nonzero.as_ptr().cast(),
+        nonzero_count: proof.nonzero.len(),
+    }
+}
+
+fn proof_field_output(proof: &mut Proof) -> prefix::ProofFieldOutput {
+    prefix::ProofFieldOutput {
+        origins: std::ptr::from_mut(&mut proof.origins).cast(),
+        conditions: std::ptr::from_mut(&mut proof.conditions).cast(),
+        ranges: proof.ranges.as_mut_ptr().cast(),
+        domains: proof.domains.as_mut_ptr().cast(),
+        nonzero: proof.nonzero.as_mut_ptr().cast(),
+    }
+}
+
+unsafe extern "C" fn prepare_proof_fields(
+    output: *mut Proof, width: usize, mode: prefix::ProofFieldMode, source: *const Proof,
+) -> prefix::ProofFieldOutput {
+    use prefix::ProofFieldMode;
+    let proof = unsafe { &mut *output };
+    match mode {
+        ProofFieldMode::Reset => {
+            let mut views = std::mem::take(&mut proof.views);
+            views.resize_with(width, view::Borrow::default);
+            *proof = Proof { views, ..Proof::default() };
+            return proof_field_output(proof);
+        }
+        ProofFieldMode::Copy => {
+            let source = unsafe { &*source };
+            proof.ranges.resize_with(source.ranges.len(), ScalarRanges::empty);
+            proof.domains.resize_with(source.domains.len(), Domains::new);
+            proof.nonzero.resize(source.nonzero.len(), false);
+            proof.views.clone_from(&source.views);
+            proof.addresses.clone_from(&source.addresses);
+            return proof_field_output(proof);
+        }
+        ProofFieldMode::Select => {
+            proof.views.resize_with(width, view::Borrow::default);
+            if !unsafe { &*source }.addresses.is_empty() {
+                proof.addresses.resize_with(width, || None);
+            }
+        }
+        ProofFieldMode::Forget => {
+            proof.views.resize_with(width, view::Borrow::default);
+            if !proof.addresses.is_empty() {
+                proof.addresses.resize_with(width, || None);
+            }
+        }
+        ProofFieldMode::Assign => {}
+    }
+    proof.ranges.resize_with(width, ScalarRanges::default);
+    proof.domains.resize_with(width, Domains::new);
+    proof.nonzero.resize(width, false);
+    proof_field_output(proof)
+}
+
+unsafe extern "C" fn transfer_proof_storage(
+    output: *mut Proof, index: usize, source: *const Proof, component: usize, mode: prefix::ProofFieldMode,
+) {
+    // B borrows the numerical columns while this callback only changes the typed storage columns.
+    let addresses = unsafe { &mut *std::ptr::addr_of_mut!((*output).addresses) };
+    if matches!(mode, prefix::ProofFieldMode::Select) {
+        let source = unsafe { &*source };
+        let views = unsafe { &mut *std::ptr::addr_of_mut!((*output).views) };
+        views[index] = source.view_borrow(component);
+        if !addresses.is_empty() {
+            addresses[index] = source.addresses.get(component).cloned().flatten();
+        }
+    } else if !addresses.is_empty() {
+        addresses[index] = None;
+    }
+}
+
+pub(super) const PROOF_FIELD_HOST: prefix::ProofFieldHost = prefix::ProofFieldHost {
+    prepare: prepare_proof_fields,
+    input: proof_field_input,
+    storage: transfer_proof_storage,
+};
+
 struct ElementTargetInput<F> {
     resolve: F,
     current: Proof,
@@ -630,18 +727,7 @@ impl Proof {
     }
 
     pub(super) fn assign_elements(&mut self, components: &[usize], width: usize, fresh: &Self) {
-        self.origins.resize(width);
-        self.ranges.resize_with(width, ScalarRanges::default);
-        self.domains.resize_with(width, Domains::new);
-        self.conditions.resize(width);
-        self.nonzero.resize(width,false);
-        for (source, &component) in components.iter().enumerate() {
-            self.nonzero[component]=fresh.nonzero.get(source)==Some(&true);
-            self.origins[component] = fresh.origins.get(source).cloned().unwrap_or_default();
-            self.ranges[component] = fresh.range_set(source).into_owned();
-            self.domains[component] = fresh.domains(source).into_owned();
-            self.conditions.set(component, fresh.conditions.get(source).cloned().flatten());
-        }
+        unsafe { prefix::assign_proof_fields(self, fresh, components.as_ptr(), components.len(), width, PROOF_FIELD_HOST) };
     }
     pub(super) fn constrain_common_ranges(&mut self, other: &Self, width: usize) {
         self.nonzero.resize(width, false);
@@ -937,27 +1023,7 @@ impl Proof {
         proof
     }
     pub(super) fn forget_value(&mut self, components: &[usize], width: usize) {
-        if components.iter().copied().eq(0..width) {
-            let mut views = std::mem::take(&mut self.views);
-            views.resize_with(width, view::Borrow::default);
-            *self = Self { views, ..Self::default() };
-        } else {
-            self.views.resize_with(width, view::Borrow::default);
-            self.origins.resize(width);
-            self.conditions.resize(width);
-            self.nonzero.resize(width, false);
-            self.ranges.resize_with(width, ScalarRanges::default);
-            self.domains.resize_with(width, Domains::new);
-            if !self.addresses.is_empty() { self.addresses.resize_with(width, || None); }
-            for &component in components {
-                self.origins[component].clear();
-                self.conditions.set(component, None);
-                self.nonzero[component] = false;
-                self.ranges[component] = ScalarRanges::default();
-                self.domains[component].clear();
-                if !self.addresses.is_empty() { self.addresses[component] = None; }
-            }
-        }
+        unsafe { prefix::forget_proof_fields(self, components.as_ptr(), components.len(), width, PROOF_FIELD_HOST) };
     }
     pub(super) fn assign_view_borrows(&mut self,positions:&[Position],owner:&[Position],fresh:&Self){
         self.views.resize_with(owner.len(),view::Borrow::default);
@@ -1041,27 +1107,11 @@ impl Proof {
         combination::join_numeric(self, other, width);
     }
     pub(super) fn project(&self, components: &[usize], width: usize) -> Self {
-        if components.iter().copied().eq(0..width) {
-            return self.clone();
+        let mut output = Self::default();
+        unsafe {
+            prefix::select_proof_fields(&mut output, self, components.as_ptr(), components.len(), width, PROOF_FIELD_HOST);
         }
-        Self {
-            views: components.iter().map(|&i| self.view_borrow(i)).collect(),
-            addresses: if self.addresses.is_empty(){Vec::new()}else{components.iter().map(|&i|self.addresses.get(i).cloned().flatten()).collect()},
-            origins: components
-                .iter()
-                .map(|&i| self.origins.get(i).cloned().unwrap_or_default())
-                .collect(),
-            conditions: components
-                .iter()
-                .map(|&i| self.conditions.get(i).cloned().flatten())
-                .collect(),
-            nonzero: components
-                .iter()
-                .map(|&i| self.nonzero.get(i) == Some(&true))
-                .collect(),
-            ranges: components.iter().map(|&i| self.range_set(i).into_owned()).collect(),
-            domains: components.iter().map(|&i| self.domains(i).into_owned()).collect(),
-        }
+        output
     }
     pub(super) fn condition(condition: Condition) -> Self {
         Self {

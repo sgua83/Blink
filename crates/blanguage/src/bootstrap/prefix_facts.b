@@ -1,4 +1,6 @@
 module bootstrap.prefix_facts;
+import bootstrap.proof_origins;
+import bootstrap.condition_slots;
 import bootstrap.fact_key;
 import bootstrap.scalar_fold;
 import codec.scalar_ranges;
@@ -922,16 +924,6 @@ bool element_write_overlaps(ElementWriteSpan write,ElementComponentSpan field) o
     return field.word < write.last && u64(write.first) < u64(field.word) + u64(field.bytes);
 }
 
-extern "C" void select_element_write(ElementWriteSpan write,usize width,address layout,address output,
-    cfn<ElementComponentSpan,address,usize> component,cfn<void,address,usize> emit) on cpu
-    requires nonzero(component) requires nonzero(emit) {
-    usize at = 0u64;
-    while (at < width) {
-        if (element_write_overlaps(write,component(layout,at))) { emit(output,at); }
-        at += 1u64;
-    }
-}
-
 usize element_contract_component(ElementContractInput input,address layout,u32 word) on cpu
     requires nonzero(input.field) {
     usize component=0u64;
@@ -1157,5 +1149,160 @@ extern "C" void project_element_domains(address proof,usize component,address or
             if(bound.domains!=address()){domain_tree_append(output.domains,bound.domains);}
             intersect_element_proof(output.ranges,RangeInput(bound.ranges,bound.count,c_function(proof_range_record)));
         }
+    }
+}
+
+address proof_field_address(address records,usize component,usize stride) on cpu {
+    return unsafe_address(address_bits(records)+component*stride);
+}
+
+usize proof_field_index(address components,usize ordinal) on cpu {
+    return unsafe_position<usize>(proof_field_address(components,ordinal,size_of<usize>()));
+}
+
+bool complete_proof_selection(address components,usize count,usize width) on cpu {
+    if(count!=width){return false;}
+    usize component=0u64;
+    while(component<count){
+        if(proof_field_index(components,component)!=component){return false;}
+        component+=1u64;
+    }
+    return true;
+}
+
+ProofFieldInput empty_proof_fields() on cpu {
+    return ProofFieldInput(address(),address(),address(),0u64,address(),0u64,address(),0u64);
+}
+
+void replace_proof_field(ProofFieldOutput output,usize component,ProofFieldInput original,usize source) on cpu {
+    origin_rows_replace_field(output.origins,component,original.origins,source);
+    condition_slots_replace_field(output.conditions,component,original.conditions,source);
+
+    let ranges=proof_field_address(output.ranges,component,size_of<ProofRangeStorage>());
+    proof_range_drop(ranges);
+    if(source<original.range_count){
+        proof_range_clone(proof_field_address(original.ranges,source,size_of<ProofRangeStorage>()),ranges);
+    }else{
+        proof_range_push(ranges,BitRange(0u64,18446744073709551615u64));
+    }
+
+    let domains=proof_field_address(output.domains,component,size_of<OrderedTree>());
+    fact_tree_clear(domains);
+    if(source<original.domain_count){
+        domain_tree_copy(proof_field_address(original.domains,source,size_of<OrderedTree>()),domains);
+    }
+
+    let nonzero=proof_field_address(output.nonzero,component,1u64);
+    unsafe_position<u8>(nonzero)=source<original.nonzero_count
+        ? unsafe_position<u8>(proof_field_address(original.nonzero,source,1u64)) : u8(0);
+}
+
+ProofFieldOutput prepare_proof_write(address proof,usize width,ProofFieldMode mode,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) {
+    let output=host.prepare(proof,width,mode,source);
+    origin_rows_resize(output.origins,width);
+    condition_slots_resize(output.conditions,width);
+    return output;
+}
+
+extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) {
+    let output=prepare_proof_write(proof,width,ProofFieldMode::Assign,fresh,host);
+    let original=host.input(fresh);
+    usize source=0u64;
+    while(source<count){
+        replace_proof_field(output,proof_field_index(components,source),original,source);
+        source+=1u64;
+    }
+}
+
+extern "C" void forget_proof_fields(address proof,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.storage) {
+    if(complete_proof_selection(components,count,width)){
+        host.prepare(proof,width,ProofFieldMode::Reset,address());
+        return;
+    }
+    let output=prepare_proof_write(proof,width,ProofFieldMode::Forget,address(),host);
+    let original=empty_proof_fields();
+    usize at=0u64;
+    while(at<count){
+        let component=proof_field_index(components,at);
+        replace_proof_field(output,component,original,0u64);
+        host.storage(proof,component,address(),0u64,ProofFieldMode::Forget);
+        at+=1u64;
+    }
+}
+
+extern "C" void copy_proof_fields(address result,address source,ProofFieldHost host) on cpu
+    requires nonzero(host.prepare) requires nonzero(host.input) {
+    let output=host.prepare(result,0u64,ProofFieldMode::Copy,source);
+    let original=host.input(source);
+    origin_rows_copy(original.origins,output.origins);
+    condition_slots_copy(original.conditions,output.conditions);
+
+    usize component=0u64;
+    while(component<original.range_count){
+        proof_range_clone(proof_field_address(original.ranges,component,size_of<ProofRangeStorage>()),
+            proof_field_address(output.ranges,component,size_of<ProofRangeStorage>()));
+        component+=1u64;
+    }
+    component=0u64;
+    while(component<original.domain_count){
+        domain_tree_copy(proof_field_address(original.domains,component,size_of<OrderedTree>()),
+            proof_field_address(output.domains,component,size_of<OrderedTree>()));
+        component+=1u64;
+    }
+    component=0u64;
+    while(component<original.nonzero_count){
+        unsafe_position<u8>(proof_field_address(output.nonzero,component,1u64))=
+            unsafe_position<u8>(proof_field_address(original.nonzero,component,1u64));
+        component+=1u64;
+    }
+}
+
+extern "C" void select_proof_fields(address output,address source,address components,usize count,usize width,
+    ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input) requires nonzero(host.storage) {
+    if(complete_proof_selection(components,count,width)){
+        copy_proof_fields(output,source,host);
+        return;
+    }
+    let selected=prepare_proof_write(output,count,ProofFieldMode::Select,source,host);
+    let original=host.input(source);
+    usize at=0u64;
+    while(at<count){
+        let component=proof_field_index(components,at);
+        replace_proof_field(selected,at,original,component);
+        host.storage(output,at,source,component,ProofFieldMode::Select);
+        at+=1u64;
+    }
+}
+
+extern "C" void write_element_proof(PrefixFieldTree proofs,usize binding,ElementWriteSpan write,
+    address layout,usize width,address fresh,cfn<ElementComponentSpan,address,usize> field,
+    cfn<void,address> initialize,ProofFieldHost host) on cpu requires nonzero(proofs.stride)
+    requires nonzero(field) requires nonzero(initialize) requires nonzero(host.prepare)
+    requires nonzero(host.input) requires nonzero(host.storage) {
+    let present=fresh!=address();
+    let place=element_proof_slot(proofs,binding,u32(present));
+    if(place.row==address()){return;}
+    let proof=prefix_field_value(proofs,place.row);
+    if(place.inserted!=0){initialize(proof);}
+    // Whole dataset fields are in physical byte order.
+    let complete=width==0u64 || (element_write_overlaps(write,field(layout,0u64)) &&
+        element_write_overlaps(write,field(layout,width-1u64)));
+    if(complete){
+        host.prepare(proof,width,ProofFieldMode::Reset,address());
+        if(!present){return;}
+    }
+    let mode=complete ? ProofFieldMode::Assign : ProofFieldMode::Forget;
+    let output=prepare_proof_write(proof,width,mode,fresh,host);
+    let original=present ? host.input(fresh) : empty_proof_fields();
+    usize component=0u64;
+    while(component<width){
+        if(complete || element_write_overlaps(write,field(layout,component))){
+            replace_proof_field(output,component,original,component);
+            if(!complete){host.storage(proof,component,address(),0u64,ProofFieldMode::Forget);}
+        }
+        component+=1u64;
     }
 }

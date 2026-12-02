@@ -153,6 +153,14 @@ extern "C" void origin_rows_copy(address original,address output) on cpu {
     }
 }
 
+extern "C" void origin_rows_replace_field(address output,usize index,address original,usize source) on cpu {
+    let row=origin_row(output,index);
+    fact_tree_clear(row);
+    if(original!=address() && source<unsafe_position<OrderedTree>(original).count){
+        origin_list_copy(origin_row(original,source),row);
+    }
+}
+
 extern "C" void origin_rows_clear(address rows) on cpu {
     origin_rows_resize(rows,0u64);
     fact_tree_clear(rows);

@@ -55,6 +55,15 @@ extern "C" void condition_slots_set(address owner,usize index,address payload) o
     unsafe_position<address>(slot_at(owner,index))=payload;
 }
 
+extern "C" void condition_slots_replace_field(address output,usize index,address original,usize source) on cpu {
+    address payload=address();
+    if(original!=address() && source<unsafe_position<OrderedTree>(original).count){
+        payload=unsafe_position<address>(slot_at(original,source));
+        if(payload!=address()){clause_retain(payload);}
+    }
+    condition_slots_set(output,index,payload);
+}
+
 extern "C" address condition_slots_take(address owner,usize index) on cpu {
     return take_condition_slot(owner,index);
 }
