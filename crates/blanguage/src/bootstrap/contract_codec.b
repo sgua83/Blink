@@ -723,32 +723,6 @@ extern "C" ReadStatus numeric_read_ranges(Bytes input,inout u64 position,address
     return ReadStatus::Success;
 }
 
-extern "C" void write_proof_conditions(address context,u64 length,address graph,address output,ConditionWriter host) on cpu
- requires nonzero(host.append) requires nonzero(host.condition) {
- u64 count=unsafe_position<CanonicalGraph>(graph).nodes.count;
- u64 width=length;
- while(width!=0u64){RootFields last=host.condition(context,width-1u64);if(last.present!=0){break;}width-=1u64;}
- byte(width!=0u64?u8(1):u8(0),output,host.append);
- if(width==0u64){return;}
- byte(u8(3),output,host.append);wide(count,output,host.append);
- u64 index=0u64;
- while(index<count){
-  NodeFields value=condition_node_at(graph,index);
-  word(u32(value.kind),output,host.append);
-  if(value.kind==NodeKind::Facts){write_fact_sequence(value.facts,output,host.append);}
-  else if(value.kind==NodeKind::Both||value.kind==NodeKind::Either){
-   wide(value.first,output,host.append);wide(value.second,output,host.append);
-  }
-  index+=1u64;
- }
- wide(width,output,host.append);index=0u64;
- while(index<width){
-  RootFields value=host.condition(context,index);byte(value.present!=0?u8(1):u8(0),output,host.append);
-  if(value.present!=0){wide(condition_node_index(graph,value.first),output,host.append);wide(condition_node_index(graph,value.second),output,host.append);}
-  index+=1u64;
- }
-}
-
 i32 compare_condition_index(u64 left,u64 right) on cpu {
  u64 a=left;u64 b=right;
  while(a!=b){
@@ -975,81 +949,6 @@ extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOr
     if (left.when_false == address()) { return compare_guard_exclusion(left, right.when_false, true, negate); }
     if (right.when_false == address()) { return -compare_guard_exclusion(right, left.when_false, true, negate); }
     return compare_clause_order(left.when_false, right.when_false);
-}
-
-void write_fact_sequence(address facts,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {
-    u64 count = unsafe_position<OrderedTree>(facts).count;
-    wide(count,output,append);
-    FactCursor cursor = fact_tree_cursor(facts);
-    u64 index = 0u64;
-    while (index < count) {
-        address key = fact_tree_next(facts,address_of(cursor),0);
-        numeric_write_fact(key,output,append);
-        index += 1u64;
-    }
-}
-
-ReadStatus read_fact_sequence(Bytes input,inout u64 position,address output) on cpu {
-    ReadValue count = fixed_value(input,position,8);
-    if (count.status != ReadStatus::Success) { return count.status; }
-    u64 index = 0u64;
-    while (index < count.value) {
-        address key = fact_tree_prepare_key(output);
-        ReadStatus status = numeric_read_fact(input,position,key);
-        if (status != ReadStatus::Success) { return status; }
-        fact_tree_insert(output,key);
-        index += 1u64;
-    }
-    return ReadStatus::Success;
-}
-
-ReadStatus read_condition_facts(Bytes input,inout u64 position,address output,
-    cfn<void,address,address> take) on cpu requires nonzero(take) {
-    OrderedTree facts = OrderedTree(address(),0u64,0u64,0u64);
-    ReadStatus status = read_fact_sequence(input,position,address_of(facts));
-    if (status != ReadStatus::Success) {
-        fact_tree_clear(address_of(facts));
-        return status;
-    }
-    // The receiving encoded node takes the populated tree.
-    take(output,address_of(facts));
-    return ReadStatus::Success;
-}
-
-extern "C" ReadStatus read_condition_nodes(Bytes input,inout u64 position,inout u32 present,address output,ConditionReader host) on cpu requires nonzero(host.impossible) requires nonzero(host.facts) requires nonzero(host.both) requires nonzero(host.either) {
- ReadValue active=read_boolean(input,position);if(active.status!=ReadStatus::Success){return active.status;}
- present=u32(active.value);if(present==0){return ReadStatus::Success;}
- ReadValue version=fixed_value(input,position,1);if(version.status!=ReadStatus::Success){return version.status;}
- if(version.value!=3u64){return ReadStatus::ConditionVersion;}
- ReadValue count=fixed_value(input,position,8);if(count.status!=ReadStatus::Success){return count.status;}
- u64 index=0u64;
- while(index<count.value){
-  ReadValue tag=fixed_value(input,position,4);if(tag.status!=ReadStatus::Success){return tag.status;}
-  if(tag.value==0u64){host.impossible(output);}
-  else if(tag.value==1u64){ReadStatus status=read_condition_facts(input,position,output,host.facts);if(status!=ReadStatus::Success){return status;}}
-  else if(tag.value==2u64||tag.value==3u64){
-   ReadValue a=fixed_value(input,position,8);if(a.status!=ReadStatus::Success){return a.status;}
-   ReadValue b=fixed_value(input,position,8);if(b.status!=ReadStatus::Success){return b.status;}
-   if(tag.value==2u64){host.both(output,a.value,b.value);}else{host.either(output,a.value,b.value);}
-  }else{return ReadStatus::ConditionNode;}
-  index+=1u64;
- }
- return ReadStatus::Success;
-}
-
-extern "C" ReadStatus read_condition_roots(Bytes input,inout u64 position,address output,cfn<void,address,u32,u64,u64> push) on cpu requires nonzero(push) {
- ReadValue count=fixed_value(input,position,8);if(count.status!=ReadStatus::Success){return count.status;}
- u64 index=0u64;
- while(index<count.value){
-  ReadValue active=read_boolean(input,position);if(active.status!=ReadStatus::Success){return active.status;}
-  u64 a=0u64;u64 b=0u64;
-  if(active.value!=0u64){
-   ReadValue first=fixed_value(input,position,8);if(first.status!=ReadStatus::Success){return first.status;}a=first.value;
-   ReadValue second=fixed_value(input,position,8);if(second.status!=ReadStatus::Success){return second.status;}b=second.value;
-  }
-  push(output,u32(active.value),a,b);index+=1u64;
- }
- return ReadStatus::Success;
 }
 
 extern "C" void contract_write_requirement(address key,address condition,address output,cfn<void,address,address> key_write,cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append){key_write(key,output);wide(1u64,output,append);condition_write(condition,output);}

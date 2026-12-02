@@ -1849,7 +1849,7 @@ impl RelationPath {
 
 impl PartialEq for RelationPath {
     fn eq(&self, other: &Self) -> bool {
-        codec::conditions::equal_relation(self, other)
+        codec::equal_relation(self, other)
     }
 }
 impl Eq for RelationPath {}
@@ -1860,7 +1860,7 @@ impl PartialOrd for RelationPath {
 }
 impl Ord for RelationPath {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        codec::conditions::order_relation(self, other)
+        codec::order_relation(self, other)
     }
 }
 
@@ -2410,7 +2410,7 @@ fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
 
 
 impl PartialEq for Clause {
-    fn eq(&self, other: &Self) -> bool { codec::conditions::equal_clause(self, other) }
+    fn eq(&self, other: &Self) -> bool { codec::equal_clause(self, other) }
 }
 impl Eq for Clause {}
 impl PartialOrd for Clause {
@@ -2418,13 +2418,13 @@ impl PartialOrd for Clause {
 }
 impl Ord for Clause {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        codec::conditions::order_clause(self, other)
+        codec::order_clause(self, other)
     }
 }
 
 impl PartialEq for Condition {
     fn eq(&self, other: &Self) -> bool {
-        codec::conditions::equal_condition(self, other)
+        codec::equal_condition(self, other)
     }
 }
 impl Eq for Condition {}
@@ -2433,7 +2433,7 @@ impl PartialOrd for Condition {
 }
 impl Ord for Condition {
     fn cmp(&self,other:&Self)->std::cmp::Ordering {
-        codec::conditions::order(self, other)
+        codec::order(self, other)
     }
 }
 
@@ -3534,14 +3534,6 @@ impl Builder<'_> {
 }
 
 // 所有逻辑分量及其两个结果共享节点表；编码不受 Arc 的物理共享方式影响。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EncodedClause<F> {
-    Impossible,
-    Facts(F),
-    Both(usize, usize),
-    Either(usize, usize),
-}
-
 
 
 
@@ -3607,17 +3599,10 @@ const _: () = {
         fn read(context: Slot, fields: Fields, host: Reader) -> ReadStatus;
     }
     unsafe extern "C" fn write_conditions(source: Address, output: Slot) {
-        unsafe {
-            codec::conditions::write_borrowed(
-                codec::conditions::Conditions::Components(
-                    &*source.cast::<ConditionSlots>(),
-                ),
-                &mut *output.cast::<crate::codec::Writer>(),
-            )
-        }
+        unsafe { codec::write_conditions(&*source.cast::<ConditionSlots>(), output) }
     }
     unsafe extern "C" fn read_conditions(context: Slot, output: Slot) -> ReadStatus {
-        let result = unsafe { codec::conditions::read_borrowed(context) };
+        let result = unsafe { codec::read_conditions(context) };
         unsafe {
             contracts::finish(
                 context,
@@ -3651,12 +3636,7 @@ const _: () = {
         }
     }
     unsafe extern "C" fn write_one(source: Address, output: Slot) {
-        unsafe {
-            codec::conditions::write_borrowed(
-                codec::conditions::Conditions::One(&*source.cast::<Condition>()),
-                &mut *output.cast::<crate::codec::Writer>(),
-            )
-        }
+        unsafe { codec::write_condition(&*source.cast::<Condition>(), output) }
     }
     impl Native for Condition {
         fn empty() -> Self {

@@ -626,7 +626,7 @@ struct Host {
 }
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::overlap"]
-    fn query(first: usize, second: usize, truth: u32, context: Slot, nodes: super::codec::conditions::ConditionNodes, host: Host) -> u32;
+    fn query(first: usize, second: usize, truth: u32, context: Slot, nodes: super::codec::ConditionNodes, host: Host) -> u32;
     #[link_name = "bootstrap.condition_graph::equivalent"]
     fn query_equivalent(
         first: usize,
@@ -641,8 +641,8 @@ unsafe extern "C" {
 fn query_sources<'a>(
     left: &'a Clause,
     right: &'a Clause,
-) -> (usize, usize, super::codec::conditions::CanonicalGraph<'a>) {
-    let graph = super::codec::conditions::node_ids([left, right], false);
+) -> (usize, usize, super::codec::CanonicalGraph<'a>) {
+    let graph = super::codec::node_ids([left, right], false);
     (graph.index(left.key()), graph.index(right.key()), graph)
 }
 
@@ -706,7 +706,7 @@ fn host(unsigned32: &super::Scalar) -> Host {
 }
 
 pub(super) struct RequiredQuery<'a> {
-    _index: super::codec::conditions::CanonicalGraph<'a>,
+    _index: super::codec::CanonicalGraph<'a>,
     query: Slot,
 }
 unsafe extern "C" {
@@ -731,7 +731,7 @@ unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment:
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_graph::required_create"]
-    fn create_required(nodes: super::codec::conditions::ConditionNodes) -> Slot;
+    fn create_required(nodes: super::codec::ConditionNodes) -> Slot;
     #[link_name = "bootstrap.condition_graph::required_drop"]
     fn drop_required(query: Slot);
     #[link_name = "bootstrap.condition_graph::required_prepare"]
@@ -755,9 +755,9 @@ impl<'a> RequiredQuery<'a> {
 
     fn indexed<R>(
         roots: impl IntoIterator<Item = &'a Clause>,
-        root_indices: impl FnOnce(&super::codec::conditions::CanonicalGraph<'a>) -> R,
+        root_indices: impl FnOnce(&super::codec::CanonicalGraph<'a>) -> R,
     ) -> (Self, R) {
-        let mut index = super::codec::conditions::node_ids(roots, true);
+        let mut index = super::codec::node_ids(roots, true);
         let roots = root_indices(&index);
         let query = unsafe { create_required(index.seal()) };
         (Self { _index: index, query }, roots)

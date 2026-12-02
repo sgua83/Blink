@@ -7,20 +7,6 @@ import bootstrap.condition_index;
 import codec.scalar_ranges;
 import bootstrap.scalar_fold;
 
-struct RootFields {u32 present;u64 first;u64 second;};
-
-struct ConditionWriter {
- cfn<void,address,address,u64> append;
- cfn<RootFields,address,u64> ensures memory(read) condition;
-};
-
-struct ConditionReader {
- cfn<void,address> impossible;
- cfn<void,address,address> facts;
- cfn<void,address,u64,u64> both;
- cfn<void,address,u64,u64> either;
-};
-
 struct ContractValueFields {address proof;address literal;address ty;address regs;address uniform;address constant;};
 
 struct ContractValueWriter {cfn<void,address,address> proof;cfn<void,address,address> literal;cfn<void,address,address> ty;cfn<void,address,address> regs;cfn<void,address,address> uniform;cfn<void,address,address> constant;};
@@ -533,9 +519,6 @@ extern "C" ReadStatus numeric_read_fact(Bytes input,inout u64 position,address o
 extern "C" void numeric_write_ranges(address intervals,u64 count,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" ReadStatus numeric_read_ranges(Bytes input,inout u64 position,address output) on cpu;
 
-extern "C" void write_proof_conditions(address context,u64 length,address graph,address output,ConditionWriter host) on cpu
- requires nonzero(host.append) requires nonzero(host.condition);
-
 struct ConditionOrderRoots { address when_false; address when_true; };
 extern "C" bool equal_condition_structure(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
 extern "C" i32 compare_proof_condition(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
@@ -545,9 +528,7 @@ extern "C" bool equal_relation_paths(ConditionOrderRoots left, ConditionOrderRoo
 extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOrderRoots right, cfn<address,address> negate) on cpu
  requires nonzero(negate);
 
-extern "C" ReadStatus read_condition_nodes(Bytes input,inout u64 position,inout u32 present,address output,ConditionReader host) on cpu requires nonzero(host.impossible) requires nonzero(host.facts) requires nonzero(host.both) requires nonzero(host.either);
 
-extern "C" ReadStatus read_condition_roots(Bytes input,inout u64 position,address output,cfn<void,address,u32,u64,u64> push) on cpu requires nonzero(push);
 
 extern "C" void contract_write_requirement(address key,address condition,address output,cfn<void,address,address> key_write,cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append);
 
