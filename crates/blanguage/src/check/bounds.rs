@@ -9,7 +9,6 @@ mod condition_slots;
 use condition_slots::ConditionSlots;
 mod internal_conflicts;
 mod combination;
-mod canonical;
 mod equality;
 use equality::Roots as EqualityRoots;
 mod integer_relations;
@@ -1577,6 +1576,9 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.canonical_terms::canonical_clause"]
+    fn canonical_clause(root: &Clause) -> std::ptr::NonNull<StoredClause>;
+
     #[link_name = "bootstrap.condition_evaluation::negate_graph"]
     fn negate_graph(root: &Clause) -> std::ptr::NonNull<StoredClause>;
     #[link_name = "bootstrap.condition_evaluation::execution_condition"]
@@ -2222,15 +2224,6 @@ impl Clause {
     }
     pub(super) fn either(a: &Self, b: &Self) -> Self { combination::either(a, b) }
 
-    fn query_inputs(&self) -> Option<(&Self, &Self, bool)> {
-        match self.view() {
-            ClauseNode::Both(a, b) => Some((a, b, false)),
-            ClauseNode::Branch(parent, condition, truth) =>
-                Some((parent, &condition.cases[usize::from(truth)], false)),
-            ClauseNode::Either(a, b) => Some((a, b, true)),
-            _ => None,
-        }
-    }
     fn key(&self) -> usize {
         self.raw() as usize
     }
@@ -2249,18 +2242,8 @@ impl Clause {
     }
 
     // 按子节点在先的顺序只访问每个共享节点一次，不展开路径的笛卡尔积。
-    fn ordered<'a>(roots: impl IntoIterator<Item = &'a Self>) -> Vec<&'a Self> {
-        let mut traversal = ClausePostorder::new(roots);
-        let mut visited = HashSet::new();
-        let mut ordered = Vec::new();
-        while let Some(clause) = traversal.next(|key| visited.contains(&key)) {
-            visited.insert(clause.key());
-            ordered.push(clause);
-        }
-        ordered
-    }
     // 同一资源来源的路径按事实合取去重，保留每个来源实际成立的完整条件。
-    pub(super) fn canonical(&self) -> Self { canonical::canonical(self) }
+    pub(super) fn canonical(&self) -> Self { Self(unsafe { canonical_clause(self) }) }
     pub(super) fn task_return_source(component:usize,source:u32) -> Self {
         let id=ValueIdentity::TaskReturnSource(component);
         let source=Bits::from(source);
@@ -2341,9 +2324,6 @@ pub(super) unsafe extern "C" fn condition_query(value: &Clause) -> u32 {
     u32::from(value.possible_in(&Facts::new()))
 }
 
-fn contradictory(facts: &Facts) -> bool {
-    internal_conflicts::contradictory(facts)
-}
 fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
     internal_conflicts::conflict(facts, roots)
 }

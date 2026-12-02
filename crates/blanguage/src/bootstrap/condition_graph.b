@@ -1405,43 +1405,6 @@ extern "C" void project_call_graph(Span roots,address context,u32 shared,CallPro
 }
 
 
-extern "C" u32 canonical_term_overlap(address context,CanonicalTermHost host) on cpu
- requires nonzero(host.same) requires nonzero(host.conflict) requires nonzero(host.next)
- requires nonzero(host.insert) requires nonzero(host.remove) requires nonzero(host.remaining)
- requires nonzero(host.facts.compare) {
- if(host.same(context)!=0||host.conflict(context,0)!=0){return 0;}
- if(host.conflict(context,1)!=0){return 1;}
- while(true){
-  FactView fact=host.next(context);if(fact.present==0){return 0;}
-  FactView opposite=negated_fact(fact,host.facts);if(opposite.present==0){continue;}
-  if(host.insert(context,opposite)==0||host.conflict(context,0)==0){return 1;}
-  host.remove(context,opposite);
-  // The search resumes with the rejected alternative's positive prefix.
-  if(host.remaining(context)==0){return 0;}
-  if(host.insert(context,fact)!=0&&host.conflict(context,0)!=0){return 0;}
- }
-}
-
-extern "C" CanonicalInsertion canonical_insert(address context,address candidate,u32 empty,CanonicalInsertHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.subset) requires nonzero(host.reset)
- requires nonzero(host.overlap) {
- while(true){
-  CanonicalTerm old=host.next(context);if(old.present==0){break;}
-  if(host.subset(old.value,candidate)!=0){return CanonicalInsertion::Reject;}
- }
- if(empty!=0){return CanonicalInsertion::Insert;}
- host.reset(context);
- while(true){
-  CanonicalTerm old=host.next(context);if(old.present==0){break;}
-  if(host.overlap(candidate,old.value)==0){return CanonicalInsertion::Reject;}
- }
- return CanonicalInsertion::RetainInsert;
-}
-extern "C" u32 canonical_keep(address old,address candidate,CanonicalKeepHost host) on cpu
- requires nonzero(host.subset) requires nonzero(host.overlap) {
- if(host.subset(candidate,old)!=0){return 0;}
- return host.overlap(old,candidate);
-}
 extern "C" void canonical_normalize(address source,address output) on cpu {
  OrderedTree folded=OrderedTree(address(),0u64,0u64,0u64);
  address bounds=address_of(folded);
@@ -1493,68 +1456,6 @@ extern "C" void canonical_normalize(address source,address output) on cpu {
   fact_tree_insert(output,raw);
  }
  fact_tree_clear(bounds);
-}
-
-extern "C" void canonical_accept(address source,address target,CanonicalAcceptHost host) on cpu
- requires nonzero(host.conflict) requires nonzero(host.normalize) {
- if(host.conflict(source)==0){host.normalize(source,target);}
-}
-extern "C" void canonical_either_terms(address context,CanonicalEitherHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.insert) {
- while(true){CanonicalTerm term=host.next(context);if(term.present==0){return;}host.insert(context,term.value);}
-}
-extern "C" void canonical_product(address context,CanonicalProductHost host) on cpu
- requires nonzero(host.left) requires nonzero(host.reset) requires nonzero(host.right) requires nonzero(host.union) {
- while(true){
-  CanonicalTerm left=host.left(context);if(left.present==0){return;}
-  host.reset(context);
-  while(true){CanonicalTerm right=host.right(context);if(right.present==0){break;}host.union(context,left.value,right.value);}
- }
-}
-extern "C" void canonical_graph(address context,CanonicalGraphHost host) on cpu
- requires nonzero(host.count) requires nonzero(host.node) requires nonzero(host.lookup)
- requires nonzero(host.empty) requires nonzero(host.leaf) requires nonzero(host.either) requires nonzero(host.both) {
- usize count=host.count(context);
- usize at=0u64;
- while(at<count){
-  usize index=at;at+=1u64;
-  SourceNode node=clause_source(host.node(context,index));
-  if(node.kind==0){host.empty(context,index);continue;}
-  if(node.kind==1){host.leaf(context,index,node.left);continue;}
-  address right=node.right;if(node.kind==4&&node.truth==0){right=node.no;}
-  address left=host.lookup(context,node.left);address other=host.lookup(context,right);
-  if(node.kind==3){host.either(context,index,left,other);}else{host.both(context,index,left,other);}
- }
-}
-extern "C" void canonical_consensus(address context,CanonicalConsensusHost host) on cpu
- requires nonzero(host.left) requires nonzero(host.right_begin) requires nonzero(host.right)
- requires nonzero(host.facts_begin) requires nonzero(host.fact) requires nonzero(host.contains)
- requires nonzero(host.resolve) requires nonzero(host.facts.compare) {
- while(true){
-  CanonicalTerm left=host.left(context);if(left.present==0){return;}
-  host.right_begin(context,left.value);
-  while(true){
-   CanonicalTerm right=host.right(context);if(right.present==0){break;}
-   host.facts_begin(context,left.value);
-   while(true){
-    FactView fact=host.fact(context);if(fact.present==0){break;}
-    FactView other=negated_fact(fact,host.facts);
-    if(other.present!=0&&host.contains(right.value,other)!=0){host.resolve(context,left.value,right.value,fact,other);}
-   }
-  }
- }
-}
-extern "C" u32 canonical_merge_additions(address context,CanonicalMergeHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.insert) {
- u32 changed=0;while(host.next(context)!=0){changed|=host.insert(context);}return changed;
-}
-extern "C" void canonical_closure(address context,CanonicalClosureHost host) on cpu
- requires nonzero(host.round) {
- while(host.round(context)!=0){}
-}
-extern "C" void canonical_fold(address context,CanonicalFoldHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.append) {
- while(host.next(context)!=0){host.append(context);}
 }
 
 bool contract_end_equal(ContractEnd a,ContractEnd b) on cpu {return a.high==b.high&&a.low==b.low;}

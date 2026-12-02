@@ -27,8 +27,6 @@ unsafe extern "C" {
     fn remove(owner: &mut Prepared, fact: &Fact);
     #[link_name = "bootstrap.numeric_bounds::release_prepared_conflicts"]
     fn release(owner: &mut Prepared);
-    #[link_name = "bootstrap.numeric_bounds::contradictory_facts"]
-    fn check(facts: &Facts) -> u32;
     #[link_name = "bootstrap.numeric_bounds::contradictory_with_roots"]
     fn check_roots(facts: &Facts, roots: &EqualityRoots) -> u32;
 }
@@ -59,10 +57,6 @@ impl Drop for Prepared {
     fn drop(&mut self) {
         unsafe { release(self) }
     }
-}
-
-pub(super) fn contradictory(facts: &Facts) -> bool {
-    unsafe { check(facts) != 0 }
 }
 
 pub(super) fn conflict(facts: &Facts, roots: &EqualityRoots) -> bool {
