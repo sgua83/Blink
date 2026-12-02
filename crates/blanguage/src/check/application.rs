@@ -49,7 +49,6 @@ struct DatasetAddressHost {
     ir: DatasetAddressIr,
     cpu_source: unsafe extern "C" fn(*mut c_void) -> u32,
     acquire: unsafe extern "C" fn(*mut c_void, Reg, u32, Reg, Reg) -> DatasetAddressPair,
-    component: unsafe extern "C" fn(*mut c_void) -> DatasetWriteComponent,
 }
 
 #[repr(C)]
@@ -78,7 +77,8 @@ unsafe extern "C" {
         field: Reg, ir: DatasetAddressIr) -> DatasetAddressRegisters;
 
     #[link_name = "bootstrap.operator_types::generate_dataset_memory"]
-    fn generate_dataset_memory(input: DatasetMemoryInput, host: DatasetAddressHost) -> DatasetMemoryAddress;
+    fn generate_dataset_memory(input: DatasetMemoryInput, host: DatasetAddressHost,
+        component: unsafe extern "C" fn(*mut c_void) -> DatasetWriteComponent) -> DatasetMemoryAddress;
 }
 
 struct DatasetAddressEmission<'a, 'w> {
@@ -138,7 +138,6 @@ impl<I: Iterator<Item = (Scalar, u32)>> DatasetAccessEmission<'_, '_, I> {
             ir: DatasetAddressIr { context: ptr::from_mut(self).cast(), emit: Self::instruction },
             cpu_source: Self::cpu_source,
             acquire: Self::acquire,
-            component: Self::component,
         }
     }
 
@@ -169,12 +168,149 @@ impl<I: Iterator<Item = (Scalar, u32)>> DatasetAccessEmission<'_, '_, I> {
         }
     }
 
+    fn memory(&mut self, input: DatasetMemoryInput) -> DatasetMemoryAddress {
+        let host = self.host();
+        unsafe { generate_dataset_memory(input, host, Self::component) }
+    }
+
     unsafe extern "C" fn component(context: *mut c_void) -> DatasetWriteComponent {
         let state = unsafe { &mut *context.cast::<Self>() };
         match state.components.as_mut().and_then(Iterator::next) {
             Some((scalar, word)) => DatasetWriteComponent { word, bytes: scalar.size() },
             None => DatasetWriteComponent { word: 0, bytes: 0 },
         }
+    }
+}
+
+#[repr(C)]
+struct DatasetIoExtent { fields: usize, words: usize, values: usize }
+
+#[repr(C)]
+struct DatasetLoadHost {
+    address_host: DatasetAddressHost,
+    load: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, u32),
+}
+
+#[repr(C)]
+struct DatasetStoreHost {
+    address_host: DatasetAddressHost,
+    field_width: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    mark_word: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+    zero: unsafe extern "C" fn(*mut c_void) -> Reg,
+    store: unsafe extern "C" fn(*mut c_void, DatasetMemoryAddress, usize, Reg, u32),
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum DatasetStoreResult { Complete, Duplicate, Access }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types::generate_application_loads"]
+    fn generate_application_loads(input: DatasetMemoryInput, words: *const u32,
+        extent: DatasetIoExtent, host: DatasetLoadHost);
+
+    #[link_name = "bootstrap.operator_types::generate_application_stores"]
+    fn generate_application_stores(input: DatasetMemoryInput, words: *const u32,
+        extent: DatasetIoExtent, host: DatasetStoreHost) -> DatasetStoreResult;
+}
+
+type DatasetElementAddress<'a, 'w> = DatasetAccessEmission<'a, 'w, std::iter::Empty<(Scalar, u32)>>;
+
+enum DatasetElementValues<'a> {
+    Load(&'a Ty, Vec<Reg>),
+    Store(&'a Value, BTreeSet<u32>),
+}
+
+struct DatasetElementEmission<'a, 'w> {
+    access: DatasetElementAddress<'a, 'w>,
+    values: DatasetElementValues<'a>,
+    generation: Option<Arc<GeneratedOrigin>>,
+}
+
+impl<'a, 'w> DatasetElementEmission<'a, 'w> {
+    fn new(builder: &'a mut Builder<'w>, handle: Reg, identity: ValueIdentity, span: Span,
+        values: DatasetElementValues<'a>, generation: Option<Arc<GeneratedOrigin>>) -> Self {
+        Self {
+            access: DatasetElementAddress {
+                ir: DatasetAddressEmission::new(builder), handle, identity, span,
+                components: None, status: Ok(()),
+            },
+            values,
+            generation,
+        }
+    }
+
+    fn host(&mut self) -> DatasetAddressHost {
+        DatasetAddressHost {
+            ir: DatasetAddressIr { context: ptr::from_mut(self).cast(), emit: Self::address_instruction },
+            cpu_source: Self::cpu_source,
+            acquire: Self::acquire,
+        }
+    }
+
+    unsafe extern "C" fn address_instruction(context: *mut c_void, origin: DatasetAddressOrigin,
+        operation: DatasetAddressOp, left: Reg, right: Reg) -> Reg {
+        unsafe { &mut *context.cast::<Self>() }.access.ir.emit(origin, operation, left, right)
+    }
+
+    unsafe extern "C" fn cpu_source(context: *mut c_void) -> u32 {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        unsafe { DatasetElementAddress::cpu_source(ptr::from_mut(&mut state.access).cast()) }
+    }
+
+    unsafe extern "C" fn acquire(context: *mut c_void, at: Reg, bytes: u32, stride: Reg, count: Reg) -> DatasetAddressPair {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        unsafe { DatasetElementAddress::acquire(ptr::from_mut(&mut state.access).cast(), at, bytes, stride, count) }
+    }
+
+    fn emit(&mut self, kind: InstKind) {
+        let builder = &mut self.access.ir.builder;
+        if let Some(origin) = &self.generation {
+            builder.code.push(Inst::generated(kind, origin.clone()));
+        } else {
+            builder.emit(kind);
+        }
+    }
+
+    unsafe extern "C" fn load(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, word: u32) {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let DatasetElementValues::Load(ty, outputs) = &mut state.values else { unreachable!() };
+        let dst = state.access.ir.builder.reg(ty.components[ordinal].0);
+        outputs.push(dst);
+        state.emit(InstKind::ViewLoad {
+            dst, address: address.registers, index: address.index,
+            stride: ElementStride::Constant(u64::from(address.stride)), word,
+        });
+    }
+
+    unsafe extern "C" fn field_width(context: *const c_void, ordinal: usize) -> u32 {
+        let state = unsafe { &*context.cast::<Self>() };
+        let DatasetElementValues::Store(value, _) = &state.values else { unreachable!() };
+        value.ty.components[ordinal].0.size()
+    }
+
+    unsafe extern "C" fn mark_word(context: *mut c_void, word: u32) -> u32 {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let DatasetElementValues::Store(_, seen) = &mut state.values else { unreachable!() };
+        u32::from(seen.insert(word))
+    }
+
+    unsafe extern "C" fn zero(context: *mut c_void) -> Reg {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.access.ir.builder.constant_with_origin(Scalar::U32, 0, state.generation.clone()).regs[0]
+    }
+
+    unsafe extern "C" fn store(context: *mut c_void, address: DatasetMemoryAddress, ordinal: usize, zero: Reg, word: u32) {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let DatasetElementValues::Store(value, _) = &state.values else { unreachable!() };
+        state.emit(InstKind::StoreIndexed {
+            source: IndexedSource::View {
+                address: address.registers, index: address.index,
+                stride: ElementStride::Constant(u64::from(address.stride)),
+            },
+            offset: zero, word, value: value.regs[ordinal],
+        });
+        state.access.ir.origins = Default::default();
     }
 }
 
@@ -3544,7 +3680,8 @@ impl Builder<'_> {
             returns::Returned::Dataset(data)=>Some(self.hold_binding(Binding::ApplicationData(data.clone()))),
             _=>None,
         };
-        let stride=DataStride::Declared(ir::align_up(data.ty.size,data.ty.align));let words=data.ty.components.iter().map(|(_,word)|*word).collect::<Vec<_>>();
+        let stride = application_data_stride(data);
+        let words = projected_application_words(&data.ty, 0);
         self.write_application_place(data.root.regs[0],data.root.identity(),index_reg,stride,&words,value,span,Some(origin(GenerationReason::DatasetInitializeWrite)))?;
         if let Some(pending)=pending{self.env.remove(&pending);}
         let advance=origin(GenerationReason::DatasetInitializeAdvance);
@@ -3969,23 +4106,28 @@ impl Builder<'_> {
         unsafe { generate_dataset_offset(DatasetAddressRegisters { registers: address }, index, stride, offset, ir) }.registers
     }
 
-    pub(super) fn application_memory(&mut self, handle: Reg, identity: ValueIdentity, index: Reg,
-        stride: DataStride, write: bool, relative: Option<Reg>, components: impl IntoIterator<Item = (Scalar, u32)>,
-        span: Span) -> Result<([Reg; 2], Reg, u32)> {
+    fn application_memory_input(&self, handle: Reg, index: Reg, stride: DataStride,
+        write: bool, relative: Option<Reg>) -> DatasetMemoryInput {
         let (projected, declared_stride, stride, field) = match stride {
             DataStride::Declared(step) => (0, step, 0, 0),
             DataStride::Parameter { stride, offset } => (1, 0, stride, offset),
         };
-        let input = DatasetMemoryInput {
+        DatasetMemoryInput {
             handle, row: index, relative: relative.unwrap_or(0), stride, field, declared_stride,
             direct: u32::from(self.registers[handle] == Scalar::U64), write: u32::from(write),
             projected, indexed: u32::from(relative.is_some()),
-        };
+        }
+    }
+
+    pub(super) fn application_memory(&mut self, handle: Reg, identity: ValueIdentity, index: Reg,
+        stride: DataStride, write: bool, relative: Option<Reg>, components: impl IntoIterator<Item = (Scalar, u32)>,
+        span: Span) -> Result<([Reg; 2], Reg, u32)> {
+        let input = self.application_memory_input(handle, index, stride, write, relative);
         let mut state = DatasetAccessEmission {
             ir: DatasetAddressEmission::new(self), handle, identity, span,
             components: Some(components.into_iter()), status: Ok(()),
         };
-        let target = unsafe { generate_dataset_memory(input, state.host()) };
+        let target = state.memory(input);
         state.status?;
         assert!(target.valid != 0, "dataset write address requires a component");
         Ok((target.registers, target.index, target.stride))
@@ -4001,66 +4143,39 @@ impl Builder<'_> {
         let zero=self.constant_with_origin(Scalar::U32,0,Some(origin)).regs[0];
         Ok(self.offset_application_address(address,zero,zero,offset.regs[0]))
     }
-    pub(super) fn read_application_place(
-        &mut self,
-        ty: &Ty,
-        handle: Reg,
-        identity: ValueIdentity,
-        index: Reg,
-        stride: DataStride,
-        words: &[u32],
-        span: Span,
-        element_read_origin: Option<Arc<GeneratedOrigin>>,
-    ) -> Result<Value> {
-        let (address,index,stride) = self.application_memory(handle,identity,index,stride,false,None,[],span)?;
-        let mut regs = Vec::new();
-        for (&(scalar, _), &word) in ty.components.iter().zip(words) {
-            let dst = self.reg(scalar);
-            let kind=InstKind::ViewLoad{dst,address,index,stride:ElementStride::Constant(u64::from(stride)),word};
-            if let Some(origin)=&element_read_origin {self.code.push(Inst::generated(kind,origin.clone()));}
-            else {self.emit(kind);}
-            regs.push(dst);
-        }
-        Ok(Value {
-            proof: bounds::Proof::default(),
-            literal: false,
-            ty: ty.clone(),
-            regs,
-            uniform: false,
-            constant: None,
-        })
+    pub(super) fn read_application_place(&mut self, ty: &Ty, handle: Reg, identity: ValueIdentity,
+        index: Reg, stride: DataStride, words: &[u32], span: Span,
+        element_read_origin: Option<Arc<GeneratedOrigin>>) -> Result<Value> {
+        let input = self.application_memory_input(handle, index, stride, false, None);
+        let extent = DatasetIoExtent { fields: ty.components.len(), words: words.len(), values: 0 };
+        let values = DatasetElementValues::Load(ty, Vec::with_capacity(extent.fields.min(extent.words)));
+        let mut state = DatasetElementEmission::new(self, handle, identity, span, values, element_read_origin);
+        let host = DatasetLoadHost { address_host: state.host(), load: DatasetElementEmission::load };
+        unsafe { generate_application_loads(input, words.as_ptr(), extent, host); }
+        state.access.status?;
+        let DatasetElementValues::Load(_, regs) = state.values else { unreachable!() };
+        Ok(Value { proof: bounds::Proof::default(), literal: false, ty: ty.clone(), regs, uniform: false, constant: None })
     }
-    pub(super) fn write_application_place(
-        &mut self,
-        handle: Reg,
-        identity: ValueIdentity,
-        index: Reg,
-        stride: DataStride,
-        words: &[u32],
-        value: Value,
-        span: Span,
-        generation: Option<Arc<GeneratedOrigin>>,
-    ) -> Result<()> {
-        if words.iter().copied().collect::<BTreeSet<_>>().len() != words.len() {
-            return self.fail(span, "B143", "赋值位置包含重复分量");
+
+    pub(super) fn write_application_place(&mut self, handle: Reg, identity: ValueIdentity,
+        index: Reg, stride: DataStride, words: &[u32], value: Value, span: Span,
+        generation: Option<Arc<GeneratedOrigin>>) -> Result<()> {
+        let input = self.application_memory_input(handle, index, stride, true, None);
+        let extent = DatasetIoExtent { fields: value.ty.components.len(), words: words.len(), values: value.regs.len() };
+        let values = DatasetElementValues::Store(&value, BTreeSet::new());
+        let mut state = DatasetElementEmission::new(self, handle, identity, span, values, generation);
+        let host = DatasetStoreHost {
+            address_host: state.host(), field_width: DatasetElementEmission::field_width,
+            mark_word: DatasetElementEmission::mark_word, zero: DatasetElementEmission::zero,
+            store: DatasetElementEmission::store,
+        };
+        let result = unsafe { generate_application_stores(input, words.as_ptr(), extent, host) };
+        state.access.status?;
+        match result {
+            DatasetStoreResult::Complete => Ok(()),
+            DatasetStoreResult::Duplicate => self.fail(span, "B143", "赋值位置包含重复分量"),
+            DatasetStoreResult::Access => unreachable!(),
         }
-        let zero = self.constant_with_origin(Scalar::U32, 0, generation.clone()).regs[0];
-        for ((&(scalar, _), &word), value) in value.ty.components.iter().zip(words).zip(value.regs) {
-            let (address,index,stride) = self.application_memory(handle,identity,index,stride,true,None,[(scalar,word)],span)?;
-            let kind = InstKind::StoreIndexed {
-                source: IndexedSource::View {
-                    address,
-                    index,
-                    stride:ElementStride::Constant(u64::from(stride)),
-                },
-                offset: zero,
-                word,
-                value,
-            };
-            if let Some(origin) = &generation { self.code.push(Inst::generated(kind, origin.clone())); }
-            else { self.emit(kind); }
-        }
-        Ok(())
     }
     #[inline(never)]
     pub(super) async fn target_call(

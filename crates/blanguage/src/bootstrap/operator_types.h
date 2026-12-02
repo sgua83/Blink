@@ -166,7 +166,6 @@ struct DatasetAddressHost {
     DatasetAddressIr ir;
     cfn<u32,address> cpu_source;
     cfn<DatasetAddressPair,address,usize,u32,usize,usize> acquire;
-    cfn<DatasetWriteComponent,address> component;
 };
 struct DatasetMemoryInput {
     usize handle; usize row; usize relative; usize stride; usize field;
@@ -177,9 +176,33 @@ extern "C" DatasetAddressPair generate_dataset_root(usize root, u32 direct, Data
     requires nonzero(host.ir.emit) requires nonzero(host.cpu_source) requires nonzero(host.acquire);
 extern "C" SelectedComponents generate_dataset_offset(SelectedComponents base, usize index, usize stride,
     usize field, DatasetAddressIr ir) on cpu requires nonzero(ir.emit);
-extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host) on cpu
+extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host,
+    cfn<DatasetWriteComponent,address> component) on cpu
     requires nonzero(host.ir.emit) requires nonzero(host.cpu_source)
-    requires nonzero(host.acquire) requires nonzero(host.component);
+    requires nonzero(host.acquire) requires nonzero(component);
+
+struct DatasetLoadHost {
+    DatasetAddressHost address_host;
+    cfn<void,address,DatasetMemoryAddress,usize,u32> load;
+};
+struct DatasetStoreHost {
+    DatasetAddressHost address_host;
+    cfn<u32,address,usize> field_width;
+    cfn<u32,address,u32> mark_word;
+    cfn<usize,address> zero;
+    cfn<void,address,DatasetMemoryAddress,usize,usize,u32> store;
+};
+enum DatasetStoreResult:u32 { Complete=0; Duplicate=1; Access=2; };
+struct DatasetIoExtent { usize fields; usize words; usize values; };
+extern "C" void generate_application_loads(DatasetMemoryInput input, address words, DatasetIoExtent extent,
+    DatasetLoadHost host) on cpu
+    requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
+    requires nonzero(host.address_host.acquire) requires nonzero(host.load);
+extern "C" DatasetStoreResult generate_application_stores(DatasetMemoryInput input, address words,
+    DatasetIoExtent extent, DatasetStoreHost host) on cpu
+    requires nonzero(host.address_host.ir.emit) requires nonzero(host.address_host.cpu_source)
+    requires nonzero(host.address_host.acquire) requires nonzero(host.field_width)
+    requires nonzero(host.mark_word) requires nonzero(host.zero) requires nonzero(host.store);
 
 enum DatasetDescriptorKind:u32 { Domain=0; Handle=1; Address=2; };
 struct DatasetDescriptorAbi {
