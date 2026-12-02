@@ -25,24 +25,63 @@ impl TextureReference {
         }
     }
 }
+#[derive(Default)]
+#[repr(C)]
+struct TextureParameterType { dimensions: u32, format: u32, array: u32 }
+
+#[repr(C)]
+struct TextureResourceType { dimensions: u32, format: u32, count: u32 }
+
+#[allow(dead_code)] // Produced by B.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum TextureBorrow { WriteAccess, Mismatch, Match, Length }
+
+#[allow(dead_code)] // Produced by B.
+#[repr(u32)]
+enum TextureLength { Empty, Match, Mismatch }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_inputs::texture_borrow"]
+    fn texture_borrow(access: Access, parameter: TextureParameterType, resource: TextureResourceType) -> TextureBorrow;
+
+    #[link_name = "bootstrap.function_inputs::texture_length"]
+    fn texture_length(declared: u32, actual: u32, compare: u32) -> TextureLength;
+}
+
+// Zero means an unspecified format. Actual encoded formats start at zero.
+fn wire_format(format: Option<TextureFormat>) -> u32 {
+    format.map_or(0, |format| format as u32 + 1)
+}
+
+async fn array_length(
+    world: &World,
+    length: crate::ast::BorrowedShape<'_>,
+    context: (&Source, &str, &[String]),
+    span: Span,
+    actual: Option<u32>,
+) -> Result<Option<u32>> {
+    let (source, module, imports) = context;
+    let count = unsafe {
+        world.call(constant::borrowed_shape(world, Some(length), source, span, module, imports)).await
+    }?.unwrap();
+    match unsafe { texture_length(count, actual.unwrap_or(0), u32::from(actual.is_some())) } {
+        TextureLength::Empty => source.fail(span, "B239", "纹理资源数组长度必须为正"),
+        TextureLength::Match => Ok(Some(count)),
+        TextureLength::Mismatch => Ok(None),
+    }
+}
+
 pub(super) async fn shape(
     world: &World,
     texture: TextureType<'_>,
     context: (&Source,&str,&[String]),
     span: Span,
 ) -> Result<Option<u32>> {
-    let (source, module, imports) = context;
-    let Some(length) = texture.length else {
-        return Ok(None);
-    };
-    let count = unsafe {
-        world.call(constant::borrowed_shape(world, Some(length), source, span, module, imports)).await
-    }?.unwrap();
-    if count == 0 {
-        return source.fail(span, "B239", "纹理资源数组长度必须为正");
-    }
-    Ok(Some(count))
+    let Some(length) = texture.length else { return Ok(None); };
+    unsafe { world.call(array_length(world, length, context, span, None)).await }
 }
+
 pub(super) async fn binding(
     world: &World,
     param: &Param,
@@ -57,6 +96,34 @@ pub(super) async fn binding(
     })
 }
 
+async fn borrow_match(
+    world: &World,
+    param: &Param,
+    binding: &TextureBinding,
+    count: Option<u32>,
+    context: (&Source, &str, &[String]),
+) -> Result<TextureBorrow> {
+    let texture = param.ty.texture_type();
+    let parameter = texture.map_or_else(TextureParameterType::default, |texture| TextureParameterType {
+        dimensions: texture.dimension.components() as u32,
+        format: wire_format(texture.format),
+        array: u32::from(texture.length.is_some()),
+    });
+    let resource = TextureResourceType {
+        dimensions: binding.dimension.components() as u32,
+        format: wire_format(binding.format),
+        count: count.unwrap_or(0),
+    };
+    match unsafe { texture_borrow(param.access, parameter, resource) } {
+        TextureBorrow::Length => {
+            let length = texture.unwrap().length.unwrap();
+            let matched = unsafe { world.call(array_length(world, length, context, param.span, Some(count.unwrap_or(0)))).await }?;
+            Ok(if matched.is_some() { TextureBorrow::Match } else { TextureBorrow::Mismatch })
+        }
+        result => Ok(result),
+    }
+}
+
 pub(super) async fn compatible(
     world: &World,
     param: &Param,
@@ -64,27 +131,18 @@ pub(super) async fn compatible(
     count: Option<u32>,
     context: (&Source, &str, &[String]),
 ) -> Result<bool> {
-    let Some(texture) = param.ty.texture_type() else {
-        return Ok(false);
-    };
-    if texture.dimension != binding.dimension || texture.format.is_some_and(|format| Some(format) != binding.format) {
-        return Ok(false);
-    }
-    Ok(unsafe { world.call(shape(world, texture, context, param.span)).await }? == count)
+    Ok(unsafe { world.call(borrow_match(world, param, binding, count, context)).await }? == TextureBorrow::Match)
 }
 
 impl Builder<'_> {
     pub(super) async fn texture_parameter(&self, param: &Param, resource: &TextureReference, context:(&Source,&str,&[String]), span: Span) -> Result<()> {
-        if param.access != Access::Read {
-            return self.fail(span, "B239", "纹理只能只读借用");
-        }
         let binding = &self.program.textures[resource.source.binding];
-        if !unsafe {
-            self.world.call(compatible(self.world, param, binding, resource.shape(self.program), context)).await
-        }? {
-            return self.fail(span, "B239", "纹理维度、格式或资源数组形状与借用参数不一致");
+        match unsafe { self.world.call(borrow_match(self.world, param, binding, resource.shape(self.program), context)).await }? {
+            TextureBorrow::Match => Ok(()),
+            TextureBorrow::WriteAccess => self.fail(span, "B239", "纹理只能只读借用"),
+            TextureBorrow::Mismatch => self.fail(span, "B239", "纹理维度、格式或资源数组形状与借用参数不一致"),
+            TextureBorrow::Length => unreachable!(),
         }
-        Ok(())
     }
     pub(super) async fn texture_argument(&mut self, expr: &Expr) -> Result<Option<TextureReference>> {
         let source=expr.source_view();let signature=expr.signature_node();

@@ -18,6 +18,15 @@ struct ResourceStep {Resource need;u32 next;};
 extern "C" ResourceStep resource_step(u32 stage,Facts facts) on cpu;
 extern "C" u32 uniform_bytes(u32 buffers) on cpu;
 
+struct TextureParameterType { u32 dimensions; u32 format; u32 array; };
+struct TextureResourceType { u32 dimensions; u32 format; u32 count; };
+enum TextureBorrow:u32 { WriteAccess=0; Mismatch=1; Match=2; Length=3; };
+extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
+    TextureResourceType resource) on cpu;
+
+enum TextureLength:u32 { Empty=0; Match=1; Mismatch=2; };
+extern "C" TextureLength texture_length(u32 declared, u32 actual, u32 compare) on cpu;
+
 struct UniformField { u32 size; u32 alignment; };
 struct DomainBytes { u32 bytes; bool exceeded; };
 extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 limit, address context,

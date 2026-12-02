@@ -19,6 +19,23 @@ extern "C" ResourceStep resource_step(u32 stage,Facts facts) on cpu {
     return ResourceStep(Resource::Done, 4);
 }
 
+extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
+    TextureResourceType resource) on cpu {
+    if (access != CallAccess::Read) { return TextureBorrow::WriteAccess; }
+    if (parameter.dimensions != resource.dimensions ||
+        (parameter.format != 0 && parameter.format != resource.format)) {
+        return TextureBorrow::Mismatch;
+    }
+    if (parameter.array != 0) { return TextureBorrow::Length; }
+    return resource.count == 0 ? TextureBorrow::Match : TextureBorrow::Mismatch;
+}
+
+extern "C" TextureLength texture_length(u32 declared, u32 actual, u32 compare) on cpu {
+    if (declared == 0) { return TextureLength::Empty; }
+    if (compare != 0 && declared != actual) { return TextureLength::Mismatch; }
+    return TextureLength::Match;
+}
+
 // Stage length and partition start precede the logical dataset lengths.
 extern "C" u32 uniform_bytes(u32 buffers) on cpu {
     return 8 + 4 * buffers;
