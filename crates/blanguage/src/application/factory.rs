@@ -31,8 +31,20 @@ unsafe extern "C" {
     fn plan_module_factory(section: usize, bytes: u64, entries: u64, code: *mut u8) -> ModuleFactoryPlan;
     #[link_name = "bootstrap.resource_factory::write_factory_suffix"]
     fn write_factory_suffix(output: *mut u8) -> usize;
+    #[link_name = "bootstrap.resource_factory::write_range_name"]
+    fn write_range_name(prefix: NameBytes, index: usize, output: *mut u8) -> usize;
     #[link_name = "bootstrap.resource_factory::generate_wrappers"]
     fn generate_wrappers(input: WrapperInput, output: *mut c_void, host: WrapperHost) -> WrapperStatus;
+}
+
+pub(crate) fn range_name(prefix: &str, index: usize) -> String {
+    let input = NameBytes { bytes: prefix.as_ptr(), len: prefix.len() };
+    let mut output = Vec::with_capacity(prefix.len() + 35);
+    unsafe {
+        let length = write_range_name(input, index, output.as_mut_ptr());
+        output.set_len(length);
+        String::from_utf8_unchecked(output)
+    }
 }
 
 impl ResourceFactory {
@@ -204,6 +216,8 @@ struct WrapperHost {
     reserve: unsafe extern "C" fn(*mut c_void, u64) -> *mut u8,
     patch: unsafe extern "C" fn(*mut c_void, u64, u16, FactoryName),
     publish: unsafe extern "C" fn(*mut c_void, WrapperOutput),
+    export_name: unsafe extern "C" fn(*mut c_void, NameBytes),
+    export_definition: unsafe extern "C" fn(*mut c_void, usize),
 }
 
 #[derive(Default)]
@@ -218,6 +232,7 @@ struct WrapperStorage<'a> {
     prefix: &'a str,
     sections: Vec<Section>,
     symbols: Vec<Definition>,
+    exports: Vec<String>,
     code: Vec<u8>,
     data: Vec<u8>,
     relocations: Vec<Relocation>,
@@ -318,15 +333,25 @@ unsafe extern "C" fn publish_wrapper(context: *mut c_void, wrapper: WrapperOutpu
     output.symbols.push(Definition { name, section, value: 0, function: true });
 }
 
+unsafe extern "C" fn export_name(context: *mut c_void, name: NameBytes) {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    output.exports.push(unsafe { name.text() }.to_owned());
+}
+
+unsafe extern "C" fn export_definition(context: *mut c_void, index: usize) {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    output.exports.push(output.symbols[index].name.clone());
+}
+
 pub(super) fn wrappers(
     prefix: &str, resources: &Resources, types: u32, root: bool, tasks: bool,
-) -> object::Result<object::ObjectBytes> {
+) -> object::Result<(object::ObjectBytes, Vec<String>)> {
     let input = WrapperInput {
         types, root: u32::from(root), tasks: u32::from(tasks),
         programs: resources.programs.len(), completions: resources.completions.len(),
     };
     let mut output = WrapperStorage {
-        prefix, resources, sections: Vec::new(), symbols: Vec::new(), code: Vec::new(),
+        prefix, resources, sections: Vec::new(), symbols: Vec::new(), exports: Vec::new(), code: Vec::new(),
         data: Vec::new(), relocations: Vec::new(), completion: CompletionBinding::default(),
     };
     let context = ptr::from_mut(&mut output).cast();
@@ -337,10 +362,13 @@ pub(super) fn wrappers(
             interval: completion_interval, reserve: completion_storage, relocate: completion_relocate,
         },
         program: program_input, fields: completion_input, reserve: reserve_program_code,
-        patch: symbol_patch, publish: publish_wrapper,
+        patch: symbol_patch, publish: publish_wrapper, export_name, export_definition,
     }) };
     match status {
-        WrapperStatus::Complete => object::encode_entry_archive(prefix, &output.sections, &output.symbols),
+        WrapperStatus::Complete => {
+            let entry = object::encode_entry_archive(prefix, &output.sections, &output.symbols)?;
+            Ok((entry, output.exports))
+        },
         WrapperStatus::NumberRange => Err("out of range integral type conversion attempted".into()),
         WrapperStatus::ProgramStack => Err("应用程序包装超出 Windows x64 栈位移或代码范围".into()),
         WrapperStatus::CompletionStack => Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),

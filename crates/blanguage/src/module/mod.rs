@@ -2,9 +2,9 @@
 pub(crate) use crate::codec;
 pub(crate) mod domain;
 use crate::{
-    application::Resources,
+    application::{Resources, Unit, UnitKind},
     ir::FunctionBody,
-    object::{self, Definition, Kind, Object, Symbol},
+    object::{self, Kind, Object},
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub(crate) struct Imported {
@@ -84,50 +84,15 @@ impl Module {
             .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
     pub(crate) fn compile_in(&self, worker: &crate::compiler::Worker) -> codec::Result<Object> {
-        let (functions, task_types) = crate::application::prepare_functions(
-            &self.name, None, &self.functions, &self.imports, self.resources.as_ref(),
-        ).map_err(std::io::Error::other)?;
-        let mut code = crate::parallel::try_map(
-            worker, functions, |_| (), |_, function| function.emit(),
-        ).map_err(|error| std::io::Error::other(error.to_string()))?;
-        let (compiled_resources, resource_code) =
-            crate::application::compile_resources(&self.name, self.resources.as_ref(), &task_types, false, worker, None)?;
-        let factory_entry_count = resource_code.len();
-        code.extend(resource_code);
-        let imports = self.imports.clone();
-        let emitted = object::module_code(
-            code, factory_entry_count, &imports, &crate::application::resource_prefix(&self.name),
-        )?;
-        let symbols = self
-            .exports
-            .iter()
-            .map(|(name, contract)| {
-                let (section, value) = emitted.positions[name];
-                Symbol {
-                    definition: Definition { name: name.clone(), section, value, function: true },
-                    contract: contract.clone(),
-                }
-            })
-            .chain(emitted.factory_symbols())
-            .collect();
-        let (archive, factory) = compiled_resources.unzip();
-        let mut object = Object {
-            name: self.name.clone(),
-            kind: Kind::Module {
-                interface: self.header.clone(),
-                requirements: self.requirements.clone(),
-                stack_bytes: emitted.stack_bytes,
+        Unit {
+            name: &self.name,
+            kind: UnitKind::Module {
+                interface: &self.header, requirements: &self.requirements, exports: &self.exports,
             },
-            sections: emitted.sections,
-            stack: emitted.stack,
-            symbols,
-            imports,
-            archive,
-        };
-        if let Some(factory) = factory {
-            factory.emit(&mut object, emitted.factory_entries);
-        }
-        Ok(object)
+            functions: &self.functions,
+            imports: &self.imports,
+            resources: self.resources.as_ref(),
+        }.compile(worker, None)
     }
 }
 /// 编译一个普通原生模块；dependencies 是实际已编译模块，instances 选择开放泛型的具体导出。

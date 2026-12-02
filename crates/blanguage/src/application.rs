@@ -6,9 +6,9 @@ use crate::{
     native,
     object::{self, Kind, Object},
 };
-use std::path::Path;
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 mod tasks;
-pub(crate) use tasks::prepare_functions;
+use tasks::prepare_functions;
 pub(crate) mod factory;
 pub struct Application {
     pub(crate) compiler: crate::Compiler,
@@ -41,44 +41,86 @@ impl Application {
             .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
     pub(crate) fn compile_in(&self, worker: &crate::compiler::Worker, libraries: Option<Vec<String>>) -> Result<Object, Box<dyn std::error::Error>> {
-        use std::borrow::Cow;
-        let mut body = Cow::Borrowed(&self.body);
+        Unit {
+            name: &self.name,
+            kind: UnitKind::Application(&self.body),
+            functions: &self.functions,
+            imports: &self.imports,
+            resources: self.resources.as_ref(),
+        }.compile(worker, libraries)
+    }
+    pub fn write_object(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        self.compile()?.write(path)
+    }
+}
+
+pub(crate) enum UnitKind<'a> {
+    Application(&'a ValueCode),
+    Module {
+        interface: &'a Arc<str>,
+        requirements: &'a Arc<BTreeMap<String, crate::execution::Requirement>>,
+        exports: &'a BTreeMap<String, Vec<u8>>,
+    },
+}
+
+pub(crate) struct Unit<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) kind: UnitKind<'a>,
+    pub(crate) functions: &'a [crate::ir::FunctionBody],
+    pub(crate) imports: &'a BTreeMap<String, Vec<u8>>,
+    pub(crate) resources: Option<&'a Resources>,
+}
+
+impl Unit<'_> {
+    pub(crate) fn compile(
+        self, worker: &crate::compiler::Worker, libraries: Option<Vec<String>>,
+    ) -> object::Result<Object> {
+        let mut body = match &self.kind {
+            UnitKind::Application(body) => Some(Cow::Borrowed(*body)),
+            UnitKind::Module { .. } => None,
+        };
         let (ordinary, task_types) = prepare_functions(
-            &self.name, Some(&mut body), &self.functions, &self.imports, self.resources.as_ref(),
+            self.name, body.as_mut(), self.functions, self.imports, self.resources,
         ).map_err(std::io::Error::other)?;
-        let code = native::emit_application(&body).map_err(std::io::Error::other)?;
+        let main = body.as_deref().map(native::emit_application).transpose().map_err(std::io::Error::other)?;
         let mut functions = crate::parallel::try_map(worker, ordinary, |_| (), |_, function| function.emit())
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let (compiled_resources, resource_code) = compile_resources(&self.name, self.resources.as_ref(), &task_types, true, worker, libraries)?;
+        let prefix = resource_prefix(self.name);
+        let (compiled_resources, resource_code) =
+            compile_resources(&prefix, self.resources, &task_types, main.is_some(), worker, libraries)?;
         let factory_entry_count = resource_code.len();
         functions.extend(resource_code);
-        let imports = self.imports.clone();
-        let emitted = object::application_code(
-            code, functions, factory_entry_count, &imports, &resource_prefix(&self.name), &self.name,
-        )?;
-        let (section, value) = emitted.positions["main"];
-        let main = object::Symbol {
-            definition: object::Definition { section, value, name: "main".into(), function: true },
-            contract: Vec::new(),
+        let emitted = match main {
+            Some(main) => object::application_code(
+                main, functions, factory_entry_count, self.imports, &prefix, self.name,
+            ),
+            None => object::module_code(functions, factory_entry_count, self.imports, &prefix),
+        }?;
+        let symbol = |name: &str, contract| {
+            let (section, value) = emitted.positions[name];
+            object::Symbol {
+                definition: object::Definition { name: name.into(), section, value, function: true },
+                contract,
+            }
         };
-        let symbols = std::iter::once(main).chain(emitted.factory_symbols()).collect();
+        let stack_bytes = emitted.stack_bytes;
+        let (kind, mut symbols) = match self.kind {
+            UnitKind::Application(_) => (Kind::Application { stack_bytes }, vec![symbol("main", Vec::new())]),
+            UnitKind::Module { interface, requirements, exports } => (
+                Kind::Module { interface: interface.clone(), requirements: requirements.clone(), stack_bytes },
+                exports.iter().map(|(name, contract)| symbol(name, contract.clone())).collect(),
+            ),
+        };
+        symbols.extend(emitted.factory_symbols());
         let (archive, factory) = compiled_resources.unzip();
         let mut object = Object {
-            name: self.name.clone(),
-            kind: Kind::Application { stack_bytes: emitted.stack_bytes },
-            sections: emitted.sections,
-            stack: emitted.stack,
-            symbols,
-            imports,
-            archive,
+            name: self.name.into(), kind, sections: emitted.sections, stack: emitted.stack,
+            symbols, imports: self.imports.clone(), archive,
         };
         if let Some(factory) = factory {
             factory.emit(&mut object, emitted.factory_entries);
         }
         Ok(object)
-    }
-    pub fn write_object(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        self.compile()?.write(path)
     }
 }
 
@@ -95,8 +137,8 @@ pub(crate) fn resource_prefix(name: &str) -> String {
         String::from_utf8_unchecked(output)
     }
 }
-pub(crate) fn compile_resources(
-    name: &str,
+fn compile_resources(
+    prefix: &str,
     resources: Option<&Resources>,
     task_types: &[Ty],
     root: bool,
@@ -104,52 +146,16 @@ pub(crate) fn compile_resources(
     libraries: Option<Vec<String>>,
 ) -> Result<(Option<(object::Archive, factory::ResourceFactory)>, Vec<(String, native::NativeCode)>), Box<dyn std::error::Error>> {
     Ok(if let Some(resources) = resources {
-        let prefix = resource_prefix(name);
         let mut code = Vec::new();
         let image = crate::resource::compile_linked(resources, task_types, worker, |entry| {
             let index = code.len();
-            code.push((format!("__blink_range_{prefix}_{index}"), entry));
+            code.push((factory::range_name(prefix, index), entry));
             index
         })?;
         let types = u32::try_from(resources.types.len() + task_types.len())?;
-        let entry = factory::wrappers(&prefix, resources, types, root, resources.task_starts)?;
-        let mut exports = if root {
-            [
-                "blink_destroy",
-                "blink_release",
-                "blink_upload",
-                "blink_download",
-                "blink_address",
-                "blink_storage_address",
-                "blink_allocate",
-                "blink_resize",
-                "blink_run",
-                "blink_complete_field",
-                "blink_error_message",
-                "blink_error_destroy",
-                "blink_error_join",
-                "blink_error_consume",
-                "blink_error_consumed",
-                "blink_task_start",
-                "blink_task_submit",
-                "blink_task_wait",
-                "blink_application_failed",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        exports.extend((0..types).map(|i| format!("{prefix}_allocate_{i}")));
-        exports.extend((0..resources.programs.len()).map(|i| format!("{prefix}_run_{i}")));
-        exports.extend((0..resources.completions.len()).map(|i| format!("{prefix}_complete_{i}")));
-        if root {
-            exports.extend(["blink_create".into(), "blink_application_error".into()]);
-        }
-        if resources.task_starts { exports.push(format!("{prefix}_task_start")); }
+        let (entry, mut exports) = factory::wrappers(prefix, resources, types, root, resources.task_starts)?;
         let factory = factory::ResourceFactory::new(
-            prefix, types, u32::try_from(resources.programs.len())?, image, None,
+            prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, None,
         );
         exports.push(factory.symbol().to_owned());
         let archive = object::compile_archive(entry, exports, root, worker, libraries)?;

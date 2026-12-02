@@ -17,6 +17,8 @@ struct ModuleFactoryPlan {
 };
 extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 entries, address code) on cpu;
 extern "C" usize write_factory_suffix(address output) on cpu;
+// output holds prefix.length + 35 bytes, enough for a 64-bit range index.
+extern "C" usize write_range_name(BindingBytes prefix,usize index,address output) on cpu;
 
 struct FactoryName {
     BindingBytes bytes;
@@ -46,6 +48,8 @@ struct WrapperHost {
     cfn<address,address,u64> reserve;
     cfn<void,address,u64,u16,FactoryName> patch;
     cfn<void,address,WrapperOutput> publish;
+    cfn<void,address,BindingBytes> export_name;
+    cfn<void,address,usize> export_definition;
 };
 extern "C" WrapperStatus generate_wrappers(WrapperInput input, address output, WrapperHost host) on cpu
     requires nonzero(host.ir.inspect)
@@ -53,4 +57,5 @@ extern "C" WrapperStatus generate_wrappers(WrapperInput input, address output, W
     requires nonzero(host.completion.interval) requires nonzero(host.completion.reserve)
     requires nonzero(host.completion.relocate)
     requires nonzero(host.program_at) requires nonzero(host.fields)
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish);
+    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish)
+    requires nonzero(host.export_name) requires nonzero(host.export_definition);

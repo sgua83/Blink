@@ -1,7 +1,7 @@
 //! 算法 DLL 的原生输入与 B 输出的对象存储。
 use crate::{
     ExecutableProgram, ast::Target,
-    application::factory::{ResourceFactory, read_only},
+    application::factory::{ResourceFactory, range_name, read_only},
     ir::layout::Text,
     object::{self, Definition, NativeFunctionPlan, Relocation, Section, Target as Address},
     resource::ModuleImage,
@@ -162,7 +162,7 @@ pub(super) fn compile(
     } else {
         let mut entry = |name: Option<&str>, code| {
             let index = functions.len();
-            let name = name.map(str::to_owned).unwrap_or_else(|| format!("__blink_range_{prefix}_{index}"));
+            let name = name.map(str::to_owned).unwrap_or_else(|| range_name(prefix, index));
             functions.push((name, code));
             index
         };

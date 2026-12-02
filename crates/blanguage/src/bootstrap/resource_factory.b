@@ -13,6 +13,36 @@ extern "C" usize write_factory_suffix(address output) on cpu {
     return 10u64;
 }
 
+extern "C" usize write_range_name(BindingBytes prefix,usize index,address output) on cpu {
+    array<u8,14> stem="__blink_range_";
+    for(i in 0..14){
+        unsafe_position<u8>(unsafe_address(address_bits(output)+usize(i)))=stem[i];
+    }
+    usize at=0u64;
+    while(at<prefix.length){
+        unsafe_position<u8>(unsafe_address(address_bits(output)+14u64+at))=
+            unsafe_position<u8>(unsafe_address(address_bits(prefix.bytes)+at));
+        at+=1u64;
+    }
+    at+=14u64;
+    unsafe_position<u8>(unsafe_address(address_bits(output)+at))=u8(95);
+    at+=1u64;
+    array<u8,20> digits=array<u8,20>(u8(0));
+    u32 first=19;
+    usize remaining=index;
+    for(i in 0..20){
+        first=19-i;
+        digits[first]=u8(48u64+remaining%10u64);
+        remaining/=10u64;
+        if(remaining==0u64){break;}
+    }
+    for(i in first..20){
+        unsafe_position<u8>(unsafe_address(address_bits(output)+at))=digits[i];
+        at+=1u64;
+    }
+    return at;
+}
+
 extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 entries, address code) on cpu {
     let ranges=section+(entries==0u64 ? 0u64 : 1u64);
     let text=ranges+1u64;
@@ -86,13 +116,63 @@ usize task_wrapper(usize section,address output,WrapperHost host) on cpu
     return publish_leaf(section,FactoryName(BindingBytes(address_of(name[0]),11u64),1,0,0u64),code.length,output,host);
 }
 
+void export_literal<const N:u32>(address output,WrapperHost host,array<u8,N> name) on cpu
+    requires nonzero(host.export_name) {
+    host.export_name(output,BindingBytes(address_of(name[0]),usize(N)));
+}
+
+void export_wrappers(WrapperInput input,address output,WrapperHost host) on cpu
+    requires nonzero(host.export_name) requires nonzero(host.export_definition) {
+    if(input.root!=0){
+        export_literal(output,host,"blink_destroy");
+        export_literal(output,host,"blink_release");
+        export_literal(output,host,"blink_upload");
+        export_literal(output,host,"blink_download");
+        export_literal(output,host,"blink_address");
+        export_literal(output,host,"blink_storage_address");
+        export_literal(output,host,"blink_allocate");
+        export_literal(output,host,"blink_resize");
+        export_literal(output,host,"blink_run");
+        export_literal(output,host,"blink_complete_field");
+        export_literal(output,host,"blink_error_message");
+        export_literal(output,host,"blink_error_destroy");
+        export_literal(output,host,"blink_error_join");
+        export_literal(output,host,"blink_error_consume");
+        export_literal(output,host,"blink_error_consumed");
+        export_literal(output,host,"blink_task_start");
+        export_literal(output,host,"blink_task_submit");
+        export_literal(output,host,"blink_task_wait");
+        export_literal(output,host,"blink_application_failed");
+    }
+    let allocate=input.root==0 ? 0u64 : 1u64;
+    let task=allocate+usize(input.types);
+    let run=task+(input.tasks==0 ? 0u64 : 1u64);
+    usize index=allocate;
+    while(index<task){
+        host.export_definition(output,index);
+        index+=1u64;
+    }
+    index=run;
+    let end=run+input.programs+input.completions;
+    while(index<end){
+        host.export_definition(output,index);
+        index+=1u64;
+    }
+    if(input.root!=0){
+        host.export_definition(output,0u64);
+        export_literal(output,host,"blink_application_error");
+    }
+    if(input.tasks!=0){host.export_definition(output,task);}
+}
+
 extern "C" WrapperStatus generate_wrappers(WrapperInput input,address output,WrapperHost host) on cpu
     requires nonzero(host.ir.inspect)
     requires nonzero(host.completion.field) requires nonzero(host.completion.limit)
     requires nonzero(host.completion.interval) requires nonzero(host.completion.reserve)
     requires nonzero(host.completion.relocate)
     requires nonzero(host.program_at) requires nonzero(host.fields)
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) {
+    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) 
+    requires nonzero(host.export_name) requires nonzero(host.export_definition) {
     usize section=0u64;
     if(input.root!=0){section=create_frame(section,output,host);}
     section=allocation_wrappers(input.types,section,output,host);
@@ -130,5 +210,6 @@ extern "C" WrapperStatus generate_wrappers(WrapperInput input,address output,Wra
             image.code,image.frame,1,image.interval_bytes,output,host);
         completion+=1u64;
     }
+    export_wrappers(input,output,host);
     return WrapperStatus::Complete;
 }
