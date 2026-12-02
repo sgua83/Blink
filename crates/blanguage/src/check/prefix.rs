@@ -876,7 +876,7 @@ pub(super) struct ElementTarget {
 pub(super) struct ElementProjectionHost {
     pub(super) context: *mut c_void,
     pub(super) target: unsafe extern "C" fn(*mut c_void, usize) -> ElementTarget,
-    pub(super) slots: unsafe extern "C" fn(*mut bounds::Proof, usize) -> ElementProjectionSlots,
+    pub(super) prepare: unsafe extern "C" fn(*mut bounds::Proof, usize, usize) -> ElementProjectionSlots,
     pub(super) nonzero: unsafe extern "C" fn(*mut bounds::Proof, usize),
 }
 
@@ -950,7 +950,11 @@ unsafe extern "C" {
     fn observed_element_range(scalar: &Scalar, ranges: crate::ir::scalar_ranges::RangeInput, domains: *const c_void) -> ElementObservedBits;
     #[link_name = "bootstrap.prefix_facts::project_element_domains"]
     pub(super) fn project_element_domains(proof: *mut bounds::Proof, component: usize,
-        original: *const bounds::domain_store::Domains, host: ElementProjectionHost);
+        original: *const bounds::domain_store::Domains, output: ElementProjectionSlots,
+        host: ElementProjectionHost);
+    #[link_name = "bootstrap.prefix_facts::project_element_facts"]
+    pub(super) fn project_element_facts(proof: *mut bounds::Proof, original: ProofFieldInput,
+        components: *const usize, count: usize, width: usize, host: ElementProjectionHost);
 }
 
 unsafe extern "C" fn element_contract_field(ty: *const Ty, component: usize) -> ElementContractField {

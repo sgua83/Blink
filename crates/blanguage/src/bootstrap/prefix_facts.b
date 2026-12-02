@@ -1130,8 +1130,8 @@ extern "C" BitRange proof_element_hull(ElementProofView proof,address scalar) on
 }
 
 extern "C" void project_element_domains(address proof,usize component,address original,
-    ElementProjectionHost host) on cpu
-    requires nonzero(host.target) requires nonzero(host.slots) requires nonzero(host.nonzero) {
+    ElementProjectionSlots output,ElementProjectionHost host) on cpu
+    requires nonzero(host.target) requires nonzero(host.nonzero) {
     FactCursor cursor=domain_tree_cursor(original);
     while(true){
         let key=domain_tree_next(original,address_of(cursor),0);
@@ -1139,11 +1139,10 @@ extern "C" void project_element_domains(address proof,usize component,address or
         let kind=unsafe_position<DomainKind>(key);
         if(kind==DomainKind::KnownBits){
             if(inspect_domain_cast(key).value!=0u64){host.nonzero(proof,component);}
-            domain_tree_insert(host.slots(proof,component).domains,key);
+            domain_tree_insert(output.domains,key);
         }else if(kind==DomainKind::Data){
             let binding=unsafe_position<u64>(unsafe_address(address_bits(key)+8u64));
             let bound=host.target(host.context,binding);
-            let output=host.slots(proof,component);
             if(bound.domains!=address()){domain_tree_append(output.domains,bound.domains);}
             intersect_element_proof(output.ranges,RangeInput(bound.ranges,bound.count,c_function(proof_range_record)));
         }
@@ -1166,6 +1165,31 @@ bool complete_proof_selection(address components,usize count,usize width) on cpu
         component+=1u64;
     }
     return true;
+}
+
+extern "C" void project_element_facts(address output,ProofFieldInput original,address components,
+    usize count,usize width,ElementProjectionHost host) on cpu
+    requires nonzero(host.target) requires nonzero(host.prepare) requires nonzero(host.nonzero) {
+    let full=components==address() || complete_proof_selection(components,count,width);
+    let domains=full ? original.domain_count : count;
+    let ranges=full ? max(original.range_count,domains) : count;
+    let output_columns=host.prepare(output,ranges,domains);
+    usize component=0u64;
+    while(component<ranges){
+        let source=full ? component : proof_field_index(components,component);
+        let range=proof_field_address(output_columns.ranges,component,size_of<ProofRangeStorage>());
+        if(source<original.range_count){
+            proof_range_clone(proof_field_address(original.ranges,source,size_of<ProofRangeStorage>()),range);
+        }else{
+            proof_range_push(range,BitRange(0u64,18446744073709551615u64));
+        }
+        if(component<domains && source<original.domain_count){
+            let domain=proof_field_address(output_columns.domains,component,size_of<OrderedTree>());
+            let original_domain=proof_field_address(original.domains,source,size_of<OrderedTree>());
+            project_element_domains(output,component,original_domain,ElementProjectionSlots(range,domain),host);
+        }
+        component+=1u64;
+    }
 }
 
 ProofFieldInput empty_proof_fields() on cpu {

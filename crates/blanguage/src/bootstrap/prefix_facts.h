@@ -283,12 +283,12 @@ struct ElementTarget { address ranges; usize count; address domains; };
 struct ElementProjectionHost {
     address context;
     cfn<ElementTarget,address,usize> target;
-    cfn<ElementProjectionSlots,address,usize> slots;
+    cfn<ElementProjectionSlots,address,usize,usize> prepare;
     cfn<void,address,usize> nonzero;
 };
 extern "C" void project_element_domains(address proof,usize component,address original,
-    ElementProjectionHost host) on cpu
-    requires nonzero(host.target) requires nonzero(host.slots) requires nonzero(host.nonzero);
+    ElementProjectionSlots output,ElementProjectionHost host) on cpu
+    requires nonzero(host.target) requires nonzero(host.nonzero);
 
 enum ProofFieldMode:u32 { Assign=0; Forget=1; Reset=2; Select=3; Copy=4; Move=5; Take=6; NumericCopy=7; Conjoin=8; Length=9; };
 struct ProofFieldInput {
@@ -302,6 +302,10 @@ struct ProofFieldHost {
     cfn<ProofFieldInput,address> owned;
     cfn<void,address,usize,address,usize,ProofFieldMode> storage;
 };
+
+extern "C" void project_element_facts(address output,ProofFieldInput original,address components,
+    usize count,usize width,ElementProjectionHost host) on cpu
+    requires nonzero(host.target) requires nonzero(host.prepare) requires nonzero(host.nonzero);
 
 extern "C" void assign_proof_fields(address proof,address fresh,address components,usize count,usize width,
     ProofFieldHost host) on cpu requires nonzero(host.prepare) requires nonzero(host.input);

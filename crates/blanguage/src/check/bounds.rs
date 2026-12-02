@@ -680,37 +680,71 @@ unsafe extern "C" fn resolve_element_target<F: Fn(usize) -> Proof>(context: *mut
     prefix::ElementTarget { ranges, count, domains }
 }
 
-unsafe extern "C" fn element_projection_slots(proof: *mut Proof, component: usize) -> prefix::ElementProjectionSlots {
+unsafe extern "C" fn prepare_element_projection(
+    proof: *mut Proof, ranges: usize, domains: usize,
+) -> prefix::ElementProjectionSlots {
     let proof = unsafe { &mut *proof };
+    proof.ranges.resize_with(ranges, ScalarRanges::empty);
+    proof.domains.resize_with(domains, Domains::new);
     prefix::ElementProjectionSlots {
-        ranges: std::ptr::from_mut(&mut proof.ranges[component]).cast(),
-        domains: std::ptr::from_mut(&mut proof.domains[component]).cast(),
+        ranges: proof.ranges.as_mut_ptr().cast(),
+        domains: proof.domains.as_mut_ptr().cast(),
     }
 }
 
+unsafe extern "C" fn element_projection_nonzero(proof: *mut Proof, component: usize) {
+    // The other two columns are still borrowed by the native projection.
+    let nonzero = unsafe { &mut *std::ptr::addr_of_mut!((*proof).nonzero) };
+    nonzero.resize(nonzero.len().max(component + 1), false);
+    nonzero[component] = true;
+}
+
 impl Proof {
-    // 阶段完成只交接共同数值和逻辑数据目标；值身份、路径及借用不跨阶段。
+    // Stage facts carry shared ranges and domain guarantees into the next consumer.
     pub(super) fn element_facts<F: Fn(usize) -> Self>(&self, target: F) -> Self {
-        let mut facts = Self {
-            ranges: self.ranges.clone(),
-            domains: vec![Domains::new(); self.domains.len()],
-            ..Self::default()
-        };
-        facts.ranges.resize_with(self.ranges.len().max(self.domains.len()), ScalarRanges::default);
-        for (component, domains) in self.domains.iter().enumerate() {
-            facts.apply_element_domains(component, domains, &target);
+        self.project_element_facts(None, target)
+    }
+
+    pub(super) fn selected_element_facts<F: Fn(usize) -> Self>(
+        &self, components: &[usize], width: usize, target: F,
+    ) -> Self {
+        self.project_element_facts(Some((components, width)), target)
+    }
+
+    fn project_element_facts<F: Fn(usize) -> Self>(
+        &self, selection: Option<(&[usize], usize)>, target: F,
+    ) -> Self {
+        let mut facts = Self::default();
+        let mut input = ElementTargetInput { resolve: target, current: Self::default() };
+        let (components, count, width) =
+            selection.map_or((std::ptr::null(), 0, 0), |(fields, width)| (fields.as_ptr(), fields.len(), width));
+        unsafe {
+            prefix::project_element_facts(&mut facts, proof_field_input(self), components, count, width,
+                prefix::ElementProjectionHost {
+                    context: std::ptr::from_mut(&mut input).cast(),
+                    target: resolve_element_target::<F>,
+                    prepare: prepare_element_projection,
+                    nonzero: element_projection_nonzero,
+                });
         }
         facts
     }
 
-    fn apply_element_domains<F: Fn(usize) -> Self>(&mut self, component: usize, domains: &Domains, target: &F) {
-        let mut input = ElementTargetInput { resolve: target, current: Proof::default() };
+    fn apply_element_domains<F: Fn(usize) -> Self>(&mut self, component: usize, domains: &Domains, target: F) {
+        let mut input = ElementTargetInput { resolve: target, current: Self::default() };
+        let proof = std::ptr::from_mut(self);
+        let output = unsafe {
+            prefix::ElementProjectionSlots {
+                ranges: (*proof).ranges.as_mut_ptr().add(component).cast(),
+                domains: (*proof).domains.as_mut_ptr().add(component).cast(),
+            }
+        };
         unsafe {
-            prefix::project_element_domains(self, component, domains, prefix::ElementProjectionHost {
+            prefix::project_element_domains(proof, component, domains, output, prefix::ElementProjectionHost {
                 context: std::ptr::from_mut(&mut input).cast(),
-                target: resolve_element_target::<&F>,
-                slots: element_projection_slots,
-                nonzero: prefix::mark_element_nonzero,
+                target: resolve_element_target::<F>,
+                prepare: prepare_element_projection,
+                nonzero: element_projection_nonzero,
             });
         }
     }

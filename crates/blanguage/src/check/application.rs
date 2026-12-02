@@ -4456,8 +4456,8 @@ impl Builder<'_> {
                 };
                 write_effects.push(origin.normalize());
             }
-            let output = interface.elements.get(&binding).map(|proof| proof.project(&components, ty.components.len())
-                .element_facts(|target| {
+            let output = interface.elements.get(&binding).map(|proof| {
+                proof.selected_element_facts(&components, ty.components.len(), |target| {
                     let target = &data[target];
                     let mut bound = bounds::Proof::default();
                     bound.mark_domain(0, IndexDomain::ApplicationData(target.root.identity()));
@@ -4466,7 +4466,8 @@ impl Builder<'_> {
                         bound.mark_domain(0, IndexDomain::Upper(identity, 1));
                     }
                     bound
-                }));
+                })
+            });
             let update = match &output {
                 Some(proof) => ElementUpdate::WholeFacts(proof),
                 None => ElementUpdate::Unknown,
