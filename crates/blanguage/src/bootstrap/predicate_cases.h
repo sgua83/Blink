@@ -3,22 +3,13 @@ module bootstrap.predicate_cases;
 import bootstrap.scalar_fold;
 import bootstrap.condition_graph;
 import bootstrap.fact_key;
+import bootstrap.value_conditions;
 
 struct ComparisonSource { address identity; address domains; };
 struct ComparisonRanges { ComparisonSource source; Span ranges; };
 struct ComparisonOperands { ComparisonRanges left; ComparisonRanges right; address scalar; u32 same; };
 struct ComparisonCases { address no; address yes; };
 struct IdentityRecords { address records; usize count; };
-struct ComparisonInput {
-    address identity;
-    IdentityRecords origins;
-    address domains;
-    address operand;
-    ProofComponentInput ranges;
-    u32 nonzero;
-    u32 numeric;
-    address condition;
-};
 struct CallComparisonInput {
     address identity;
     IdentityRecords origins;
@@ -26,8 +17,17 @@ struct CallComparisonInput {
     RangeRecords ranges;
 };
 
-extern "C" ComparisonCases compare_value_cases(u32 operation,address scalar,ComparisonInput left,ComparisonInput right) on cpu;
-extern "C" ComparisonCases compare_boolean_cases(u32 operation,address first,address second) on cpu;
+struct ComparisonLane { bootstrap.value_conditions::ValueConditionInput value; IdentityRecords origins; address operand; };
+struct ComparisonLaneSource {
+    address context; usize width; u32 numeric;
+    cfn<ComparisonLane,address,usize> input;
+};
+extern "C" ComparisonCases compare_scalar_proof(u32 operation,bool compatible,
+    ComparisonLaneSource left,ComparisonLaneSource right) on cpu
+    requires nonzero(left.input) requires nonzero(right.input);
+extern "C" void compare_lane_proof(address output,u32 operation,bool scalar_compatible,
+    ComparisonLaneSource left,ComparisonLaneSource right) on cpu
+    requires nonzero(left.input) requires nonzero(right.input);
 extern "C" ComparisonCases compare_index_equal(address left,address right) on cpu;
 struct IndexConditionInput { address operand; address domains; RangeRecords ranges; u32 nonzero; };
 extern "C" ComparisonCases compare_index_below(IndexConditionInput left,IndexConditionInput right,u32 original_strict) on cpu;

@@ -1266,33 +1266,14 @@ impl Proof {
         proof
     }
     pub(super) fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
-        let width = a.regs.len().max(b.regs.len());
-        if width == 1 {
-            return Self::condition(Condition::comparison(op, a, b));
+        let mut conditions = ConditionSlots::new();
+        let mut left = ComparisonLaneContext::new(a);
+        let mut right = ComparisonLaneContext::new(b);
+        unsafe {
+            compare_lane_proof(&mut conditions, op as u32, scalar_comparison_compatible(a, b),
+                left.source(), right.source());
         }
-        fn component(value: &Value, i: usize) -> Value {
-            let i = i % value.regs.len();
-            Value {
-                ty: Ty::scalar(value.ty.components[i].0),
-                regs: vec![value.regs[i]],
-                proof: value.projected_proof(&[i]),
-                constant: value.constant.as_ref().map(|bits| vec![bits[i]]),
-                uniform: value.uniform,
-                literal: value.literal,
-            }
-        }
-        Self {
-            conditions: (0..width)
-                .map(|i| {
-                    Some(Condition::comparison(
-                        op,
-                        &component(a, i),
-                        &component(b, i),
-                    ).shared())
-                })
-                .collect(),
-            ..Self::default()
-        }
+        Self { conditions, ..Self::default() }
     }
     pub(super) fn fact_components(ty: &Ty) -> impl Iterator<Item = usize> + '_ {
         ty.components.iter().enumerate().filter_map(|(component, (scalar, _))| {
@@ -1593,32 +1574,69 @@ impl IdentityRecords {
 }
 
 #[repr(C)]
-struct ComparisonInput {
-    identity: *const ValueIdentity,
+struct ComparisonLane {
+    value: ValueConditionInput,
     origins: IdentityRecords,
-    domains: *const Domains,
     operand: *const Operand,
-    ranges: range_sets::ProofComponentInput,
-    nonzero: u32,
-    numeric: u32,
-    condition: *const Condition,
 }
-impl ComparisonInput {
-    fn borrow(value: &Value, identity: &ValueIdentity, operand: &Operand, condition: Option<&Condition>) -> Self {
-        use std::ptr::{from_ref, null};
-        let origins = value.proof.origins.first().map(OriginList::as_slice).filter(|origins| !origins.is_empty())
-            .unwrap_or(std::slice::from_ref(identity));
-        Self {
-            identity,
-            origins: IdentityRecords::borrow(origins),
-            domains: value.proof.domains.first().map_or(null(), from_ref),
-            operand,
-            ranges: range_sets::ProofComponentInput::value(value, 0),
-            nonzero: u32::from(value.proof.nonzero.first() == Some(&true)),
-            numeric: u32::from(value.ty.is_numeric() || value.ty.is_c_function()),
-            condition: condition.map_or(null(), from_ref),
+
+#[repr(C)]
+struct ComparisonLaneSource {
+    context: *mut std::ffi::c_void,
+    width: usize,
+    numeric: u32,
+    input: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> ComparisonLane,
+}
+
+struct ComparisonLaneContext<'a> {
+    value: &'a Value,
+    identity: std::mem::MaybeUninit<ValueIdentity>,
+    operand: std::mem::MaybeUninit<Operand>,
+}
+
+impl<'a> ComparisonLaneContext<'a> {
+    fn new(value: &'a Value) -> Self {
+        Self { value, identity: std::mem::MaybeUninit::uninit(), operand: std::mem::MaybeUninit::uninit() }
+    }
+
+    fn source(&mut self) -> ComparisonLaneSource {
+        ComparisonLaneSource {
+            context: std::ptr::from_mut(self).cast(),
+            width: self.value.regs.len(),
+            numeric: u32::from(self.value.ty.is_numeric() || self.value.ty.is_c_function()),
+            input: Self::input,
         }
     }
+
+    // The fields borrowed for each side are consumed before B selects its next lane.
+    unsafe extern "C" fn input(context: *mut std::ffi::c_void, component: usize) -> ComparisonLane {
+        use std::ptr::{from_ref, null};
+        let lane = unsafe { &mut *context.cast::<Self>() };
+        let value = lane.value;
+        let proof = &value.proof;
+        let identity = lane.identity.write(value.component_identity(component));
+        let operand = lane.operand.write(Operand::of(value, component));
+        let origins = proof.origins.get(component).map(OriginList::as_slice)
+            .filter(|origins| !origins.is_empty()).unwrap_or(std::slice::from_ref(identity));
+        ComparisonLane {
+            value: ValueConditionInput {
+                identity,
+                scalar: &value.ty.components[component].0,
+                component: range_sets::ProofComponentInput::value(value, component),
+                domains: proof.domains.get(component).map_or(null(), from_ref),
+                base: proof.component_condition(component).map_or_else(ValueConditionBases::default,
+                    |condition| ValueConditionBases::borrow(&condition.cases)),
+                nonzero: u32::from(proof.nonzero.get(component) == Some(&true)),
+            },
+            origins: IdentityRecords::borrow(origins),
+            operand,
+        }
+    }
+}
+
+fn scalar_comparison_compatible(a: &Value, b: &Value) -> bool {
+    a.ty == b.ty && a.ty.components.len() == 1
+        && (a.ty.components[0].0 != Scalar::Bool || a.ty == Ty::scalar(Scalar::Bool))
 }
 
 #[repr(C)]
@@ -1641,10 +1659,11 @@ impl IndexConditionInput {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.predicate_cases::compare_value_cases"]
-    fn compare_value_cases(op: u32, scalar: &Scalar, left: ComparisonInput, right: ComparisonInput) -> Condition;
-    #[link_name = "bootstrap.predicate_cases::compare_boolean_cases"]
-    fn compare_boolean_cases(op: u32, left: &Condition, right: &Condition) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::compare_scalar_proof"]
+    fn compare_scalar_proof(op: u32, compatible: bool, left: ComparisonLaneSource, right: ComparisonLaneSource) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::compare_lane_proof"]
+    fn compare_lane_proof(output: &mut ConditionSlots, op: u32, scalar_compatible: bool,
+        left: ComparisonLaneSource, right: ComparisonLaneSource);
     #[link_name = "bootstrap.predicate_cases::compare_index_equal"]
     fn compare_index_equal(left: &Operand, right: &Operand) -> Condition;
     #[link_name = "bootstrap.predicate_cases::compare_index_below"]
@@ -2681,24 +2700,10 @@ impl Condition {
         combination::select_condition(&c, &a, &b)
     }
     pub fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
-        if a.ty != b.ty || a.ty.components.len() != 1 {
-            return Self::default();
-        }
-        if a.ty == Ty::scalar(Scalar::Bool) {
-            return unsafe { compare_boolean_cases(op as u32, &Self::of(a), &Self::of(b)) };
-        }
-
-        let scalar = a.ty.components[0].0;
-        if !scalar.is_integer() && !scalar.is_float() {
-            return Self::default();
-        }
-        let ids = [a.identity(), b.identity()];
-        let operands = [Operand::of(a, 0), Operand::of(b, 0)];
-        let conditions = scalar.is_integer().then(|| [Self::of(a), Self::of(b)]);
-        let cases = conditions.as_ref().map(|values| values.each_ref());
-        let left = ComparisonInput::borrow(a, &ids[0], &operands[0], cases.map(|v| v[0]));
-        let right = ComparisonInput::borrow(b, &ids[1], &operands[1], cases.map(|v| v[1]));
-        unsafe { compare_value_cases(op as u32, &scalar, left, right) }
+        let mut left = ComparisonLaneContext::new(a);
+        let mut right = ComparisonLaneContext::new(b);
+        unsafe { compare_scalar_proof(op as u32, scalar_comparison_compatible(a, b),
+            left.source(), right.source()) }
     }
 }
 // These coefficients belong to one numeric query. The original snapshot
