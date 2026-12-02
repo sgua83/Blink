@@ -180,6 +180,10 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "metadata_read" => &["coff_read"],
                 "native_import" => &["coff"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
+                "msvc_link" => {
+                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
+                    &["ast_storage", "bindings", "cli", "host_sdk", "metadata", "names", "native_select", "number_text", "path_core"]
+                }
                 "dll_output" => &["type_layout", "object_emit", "unwind", "x64_instruction"],
                 "resource_factory" => &["bindings", "ir_dataflow", "object_emit", "unwind", "x64_instruction"],
                 "object_read" => &["coff_read", "metadata_read", "names", "build_digest", "text_core", "archive", "coff"],
@@ -314,6 +318,7 @@ const MODULES: &[&str] = &[
     "static_uses",
     "native_select",
     "host_sdk",
+    "msvc_link",
     "module_load",
     "ir_dataflow",
     "application_snapshot",

@@ -92,25 +92,6 @@ extern "C" LinkOutputResult deliver_link_output(UnitSpan path, UnitSpan parent, 
     cfn<HostFilePart,address,u64> pe, cfn<u32,address,u64,u32> msvc) on cpu
     requires nonzero(pe) requires nonzero(msvc);
 
-enum MsvcInputKind:u32 { Archive=0; Code=1; Imports=2; Resources=3; };
-struct MsvcLinkInput { UnitSpan filename; HostFilePart bytes; u32 failed; };
-struct MsvcLinkRequest {
-    UnitSpan directory;
-    UnitSpan executable;
-    usize archives;
-    usize objects;
-    address paths;
-    address context;
-};
-struct MsvcLinkResult { HostWriteResult written; HostProcessOutput process; u32 cleanup; };
-
-// One path array holds the created prefix and feeds argument encoding.
-// Input bytes are borrowed through their write. Argument bytes live through the process.
-extern "C" MsvcLinkResult link_msvc_inputs(MsvcLinkRequest request,
-    cfn<MsvcLinkInput,address,MsvcInputKind,usize> input,
-    cfn<UnitSpan,address,address,usize> arguments) on cpu
-    requires nonzero(input) requires nonzero(arguments);
-
 struct HostPublishResult { HostWriteResult written; u32 replacement; u32 cleanup; };
 // A present identity selects a BLBI envelope around the original image.
 struct HostArtifact { HostFilePart data; HostFilePart identity; };

@@ -1,11 +1,11 @@
 //! Rust 执行框架的静态目标库使用既有 Windows 本机链接工具；不执行源码编译。
-use super::{Result, Selected, resources::Generated};
+use super::{Result, Selected, resources::{Generated, ImportBytes}};
 use crate::{
     file_bytes::{FileBytes, HostWriteResult, host_path},
-    object::{Archive, LinkSectionBytes, NativeImports, encode_native, encode_native_with_imports},
+    object::{InstalledSdk, LinkSectionBytes, NativeImports, encode_native, encode_native_with_imports},
 };
 use std::{
-    ffi::{OsStr, c_void},
+    ffi::c_void,
     io,
     os::windows::{
         ffi::OsStrExt,
@@ -13,6 +13,7 @@ use std::{
     },
     path::Path,
     process::ExitStatus,
+    ptr,
 };
 #[repr(C)]
 struct HostWide {
@@ -51,12 +52,6 @@ struct HostProcessOutput {
 }
 
 #[repr(C)]
-struct MsvcText {
-    start: u64,
-    units: u64,
-}
-
-#[repr(C)]
 struct MsvcGroup<T> {
     spans: *const T,
     count: u64,
@@ -81,50 +76,11 @@ impl<'a> MsvcName<'a> {
         Self { bytes: text.as_ptr(), length: text.len(), sdk_relative: 0, borrowed: std::marker::PhantomData }
     }
 
-    fn text(&self) -> &'a str {
-        // B only orders and compacts the original borrowed UTF-8 spans.
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length)) }
-    }
-}
-
-#[repr(C)]
-struct MsvcNamePlan {
-    libraries: usize,
-    exports: usize,
-    needs_sdk: u64,
-}
-
-struct MsvcNames<'a> {
-    libraries: Vec<MsvcName<'a>>,
-    exports: Vec<MsvcName<'a>>,
-    needs_sdk: bool,
-}
-
-#[repr(C)]
-struct MsvcArguments {
-    text: *const u16,
-    output: ToolPath,
-    inputs: MsvcGroup<ToolPath>,
-    import_library: ToolPath,
-    search_paths: MsvcGroup<ToolPath>,
-    libraries: MsvcGroup<MsvcText>,
-    exports: MsvcGroup<MsvcText>,
-    stack_reserve: u64,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.bindings::select_msvc_names"]
-    fn select_msvc_names(libraries: *mut MsvcName<'_>, library_count: usize,
-        exports: *mut MsvcName<'_>, export_count: usize,
-        prefix: *const u8, prefix_length: usize, nodes: *mut [u64; 9]) -> MsvcNamePlan;
-    #[link_name = "bootstrap.cli::write_msvc_arguments"]
-    fn write_msvc_arguments(input: MsvcArguments, output: *mut u16) -> u64;
-    #[link_name = "bootstrap.host_sdk::link_msvc_inputs"]
-    fn link_msvc_inputs(
-        request: MsvcLinkRequest,
-        input: unsafe extern "C" fn(*mut c_void, MsvcInputKind, usize) -> MsvcLinkInput,
-        arguments: unsafe extern "C" fn(*mut c_void, *const ToolPath, usize) -> ToolPath,
-    ) -> MsvcLinkResult;
+    #[link_name = "bootstrap.msvc_link::link_selected"]
+    fn link_selected(sources: LinkSources<'_>, paths: LinkPaths, host: LinkCallbacks) -> LinkResult;
     #[link_name = "bootstrap.host_sdk::discover_msvc_tools"]
     fn discover_msvc_tools(program_files: ToolPath) -> MsvcTools;
     #[link_name = "bootstrap.host_sdk::decode_host_text"]
@@ -142,15 +98,6 @@ fn host_text<T>(bytes: &[u8], kind: HostText, copy: impl FnOnce(&[u16]) -> T) ->
         return Err(io::Error::from_raw_os_error(decoded.status).into());
     }
     Ok(decoded.consume(copy)?)
-}
-
-fn append_wide(units: &mut Vec<u16>, argument: &OsStr) -> io::Result<MsvcText> {
-    if argument.as_encoded_bytes().contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "nul byte found in provided data"));
-    }
-    let start = units.len();
-    units.extend(argument.encode_wide());
-    Ok(MsvcText { start: start as u64, units: (units.len() - start) as u64 })
 }
 
 impl HostProcessOutput {
@@ -173,10 +120,6 @@ impl ToolPath {
         Self { data: units.as_ptr(), length: units.len() }
     }
 
-    fn units(&self) -> &[u16] {
-        // The B owner keeps each initialized UTF-16 path through this borrow.
-        unsafe { std::slice::from_raw_parts(self.data, self.length) }
-    }
 }
 
 #[allow(dead_code)]
@@ -242,196 +185,120 @@ fn tools() -> Result<MsvcTools> {
     }
 }
 
-impl<'a> MsvcNames<'a> {
-    fn from_archives(archives: impl Iterator<Item = &'a Archive>) -> (Self, usize) {
-        let mut libraries = Vec::new();
-        let mut exports = Vec::new();
-        let mut archive_count = 0;
-        for archive in archives {
-            archive_count += 1;
-            libraries.extend(archive.libraries.iter().map(|name| MsvcName::new(name)));
-            exports.extend(archive.exports.iter().map(|name| MsvcName::new(name)));
-        }
-        let mut nodes = Vec::with_capacity(libraries.len().max(exports.len()));
-        let prefix = crate::object::SDK_RUNTIME.as_bytes();
-        let plan = unsafe {
-            select_msvc_names(
-                libraries.as_mut_ptr(), libraries.len(), exports.as_mut_ptr(), exports.len(),
-                prefix.as_ptr(), prefix.len(), nodes.as_mut_ptr(),
-            )
-        };
-        libraries.truncate(plan.libraries);
-        exports.truncate(plan.exports);
-        (Self { libraries, exports, needs_sdk: plan.needs_sdk != 0 }, archive_count)
-    }
-}
-
-fn link_arguments(
-    tools: &MsvcTools, output: &[u16], inputs: &[ToolPath],
-    names: &MsvcNames<'_>, sdk: Option<&Path>, stack_reserve: u64, import_library: bool,
-) -> Result<Vec<u16>> {
-    if tools.paths[0].units().contains(&0) {
-        return Err(invalid_tool_name().into());
-    }
-    let import_path = if import_library {
-        crate::source_path::with_extension_wide(output, &[b'l' as u16, b'i' as u16, b'b' as u16])
-    } else {
-        Vec::new()
-    };
-    let search_paths = &tools.paths[1..];
-    if search_paths.iter().any(|path| path.units().contains(&0)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "nul byte found in provided data").into());
-    }
-    let mut text = Vec::new();
-    let libraries: Vec<_> = names.libraries.iter().map(|name| {
-        if let Some(sdk) = sdk.filter(|_| name.sdk_relative != 0) {
-            append_wide(&mut text, sdk.join(name.text()).as_os_str())
-        } else {
-            append_wide(&mut text, OsStr::new(name.text()))
-        }
-    }).collect::<io::Result<_>>()?;
-    let exports: Vec<_> = names.exports.iter()
-        .map(|name| append_wide(&mut text, OsStr::new(name.text())))
-        .collect::<io::Result<_>>()?;
-    let request = MsvcArguments {
-        text: text.as_ptr(), output: ToolPath::of(output), inputs: inputs.into(),
-        import_library: ToolPath::of(&import_path), search_paths: search_paths.into(),
-        libraries: libraries.as_slice().into(), exports: exports.as_slice().into(), stack_reserve,
-    };
-    // B writes the fixed options, one terminator per argument and the path/export prefixes.
-    let native_units = output.len() + import_path.len()
-        + inputs.iter().chain(search_paths).map(|path| path.length).sum::<usize>();
-    let capacity = 128 + text.len() + native_units + inputs.len() + search_paths.len() * 10
-        + libraries.len() + exports.len() * 9;
-    let mut arguments = Vec::with_capacity(capacity);
-    unsafe {
-        let used = write_msvc_arguments(request, arguments.as_mut_ptr());
-        arguments.set_len(used as usize);
-    }
-    Ok(arguments)
-}
-
 #[repr(u32)]
 #[allow(dead_code)]
-enum MsvcInputKind { Archive, Code, Imports, Resources }
+enum LinkInputKind { Archive, Code, Imports, Resources }
 
 #[repr(C)]
-struct MsvcLinkInput {
-    filename: ToolPath,
+struct LinkInput {
     data: *const u8,
     bytes: usize,
     failed: u32,
 }
 
 #[repr(C)]
-struct MsvcLinkRequest {
-    directory: ToolPath,
-    executable: ToolPath,
+struct LinkSources<'a> {
+    libraries: MsvcGroup<MsvcName<'a>>,
+    exports: MsvcGroup<MsvcName<'a>>,
+    sdk_prefix: ImportBytes,
     archives: usize,
     objects: usize,
-    paths: *mut ToolPath,
-    context: *mut c_void,
 }
 
 #[repr(C)]
-struct MsvcLinkResult {
+struct LinkPaths {
+    directory: ToolPath,
+    executable: ToolPath,
+    output: ToolPath,
+    search_paths: MsvcGroup<ToolPath>,
+    identity: ToolPath,
+    stack_reserve: u64,
+    import_library: u32,
+}
+
+#[repr(C)]
+struct LinkCallbacks {
+    context: *mut c_void,
+    input: unsafe extern "C" fn(*mut c_void, LinkInputKind, usize) -> LinkInput,
+    consumed: unsafe extern "C" fn(*mut c_void),
+    sdk: unsafe extern "C" fn(*mut c_void) -> ToolPath,
+}
+
+#[repr(u32)]
+#[allow(dead_code)]
+enum MsvcFailure { None, InvalidTool, InvalidText, TextLength, TextSystem }
+
+#[repr(C)]
+struct LinkResult {
     written: HostWriteResult,
     process: HostProcessOutput,
     cleanup: u32,
+    failure: MsvcFailure,
+    status: u32,
 }
 
 struct LinkHost<'a, 'code> {
     archive_objects: std::slice::Iter<'a, Selected<LinkSectionBytes<'code>>>,
     objects: &'a [Selected<LinkSectionBytes<'code>>],
     binding: Option<Generated>,
-    tools: &'a MsvcTools,
-    output: &'a [u16],
-    names: &'a MsvcNames<'a>,
-    sdk: Option<&'a Path>,
-    stack_reserve: u64,
-    import_library: bool,
-    id: String,
-    filename: Vec<u16>,
+    sdk: Option<(InstalledSdk, Vec<u16>)>,
     imports: NativeImports<'a>,
     bytes: Vec<u8>,
-    arguments: Vec<u16>,
     error: Result<()>,
 }
 
 impl LinkHost<'_, '_> {
-    fn input(&mut self, kind: MsvcInputKind, index: usize) -> Result<Option<MsvcLinkInput>> {
+    fn input(&mut self, kind: LinkInputKind, index: usize) -> Result<Option<&[u8]>> {
         self.bytes = Vec::new();
-        let suffix = match kind {
-            MsvcInputKind::Archive => format!("{index}.lib"),
-            MsvcInputKind::Code => {
+        self.bytes = match kind {
+            LinkInputKind::Archive => return Ok(self.archive_objects
+                .find_map(|object| object.archive.as_ref()).map(|archive| archive.bytes.as_ref())),
+            LinkInputKind::Code => {
                 let object = &self.objects[index];
-                self.bytes = encode_native_with_imports(
+                encode_native_with_imports(
                     &object.name, &object.sections, &object.definitions, &mut self.imports,
-                )?;
-                format!("code-{index}.obj")
+                )?
             }
-            MsvcInputKind::Imports => {
-                if self.imports.is_empty() {
-                    return Ok(None);
-                }
-                // The host archive and the MSVC inputs share one import-slot producer.
-                self.bytes = std::mem::take(&mut self.imports).append_archive(None)?;
-                "imports.lib".into()
+            LinkInputKind::Imports => {
+                if self.imports.is_empty() { return Ok(None); }
+                std::mem::take(&mut self.imports).append_archive(None)?
             }
-            MsvcInputKind::Resources => {
+            LinkInputKind::Resources => {
                 let Some(binding) = self.binding.take() else { return Ok(None) };
-                self.bytes = encode_native(Generated::NAME, &binding.sections, &binding.definitions)?;
-                "resources.obj".into()
+                encode_native(Generated::NAME, &binding.sections, &binding.definitions)?
             }
         };
-        self.filename.clear();
-        self.filename.extend(format!(".blink-link-{}-{suffix}", self.id).encode_utf16());
-        let bytes = match kind {
-            // B requests each archive once in selection order before the code inputs.
-            MsvcInputKind::Archive => self.archive_objects
-                .find_map(|object| object.archive.as_ref()).unwrap().bytes.as_ref(),
-            _ => self.bytes.as_slice(),
-        };
-        Ok(Some(MsvcLinkInput {
-            filename: ToolPath::of(&self.filename),
-            data: bytes.as_ptr(),
-            bytes: bytes.len(),
-            failed: 0,
-        }))
+        Ok(Some(&self.bytes))
     }
 }
 
-unsafe extern "C" fn prepare_link_input(
-    context: *mut c_void, kind: MsvcInputKind, index: usize,
-) -> MsvcLinkInput {
-    // The synchronous writer consumes these bytes before advancing to another input.
+unsafe extern "C" fn prepare_link_input(context: *mut c_void, kind: LinkInputKind, index: usize) -> LinkInput {
     let host = unsafe { &mut *context.cast::<LinkHost<'_, '_>>() };
     let failed = match host.input(kind, index) {
-        Ok(Some(input)) => return input,
+        Ok(Some(bytes)) => return LinkInput { data: bytes.as_ptr(), bytes: bytes.len(), failed: 0 },
         Ok(None) => 0,
         Err(error) => {
             host.error = Err(error);
             1
         }
     };
-    MsvcLinkInput { filename: ToolPath::of(&[]), data: std::ptr::null(), bytes: 0, failed }
+    LinkInput { data: ptr::null(), bytes: 0, failed }
 }
 
-unsafe extern "C" fn prepare_link_arguments(
-    context: *mut c_void, paths: *const ToolPath, count: usize,
-) -> ToolPath {
-    // B has finished all writes and owns this initialized prefix until the process ends.
+unsafe extern "C" fn consumed_link_inputs(context: *mut c_void) {
+    unsafe { &mut *context.cast::<LinkHost<'_, '_>>() }.bytes = Vec::new();
+}
+
+unsafe extern "C" fn open_link_sdk(context: *mut c_void) -> ToolPath {
     let host = unsafe { &mut *context.cast::<LinkHost<'_, '_>>() };
-    host.bytes = Vec::new();
-    let paths = unsafe { std::slice::from_raw_parts(paths, count) };
-    match link_arguments(host.tools, host.output, paths, host.names, host.sdk, host.stack_reserve, host.import_library) {
-        Ok(arguments) => {
-            host.arguments = arguments;
-            ToolPath::of(&host.arguments)
+    match InstalledSdk::open().and_then(|sdk| host_path(&sdk.root).map(|path| (sdk, path))) {
+        Ok(sdk) => {
+            let (_, path) = host.sdk.insert(sdk);
+            ToolPath::of(&path[..path.len() - 1])
         }
         Err(error) => {
-            host.error = Err(error);
-            ToolPath { data: std::ptr::null(), length: 0 }
+            host.error = Err(error.into());
+            ToolPath { data: ptr::null(), length: 0 }
         }
     }
 }
@@ -442,37 +309,43 @@ pub(super) fn link(
     let archives = objects.iter().filter_map(|object| object.archive.as_ref());
     let binding = super::resources::resources(archives.clone(), 0, 0, &[], &[], None)?;
     let tools = tools()?;
-    let (names, archive_count) = MsvcNames::from_archives(archives);
-    let sdk = if names.needs_sdk {
-        Some(crate::object::InstalledSdk::open()?)
-    } else {
-        None
+    let mut libraries = Vec::new();
+    let mut exports = Vec::new();
+    let archive_count = archives.map(|archive| {
+        libraries.extend(archive.libraries.iter().map(|name| MsvcName::new(name)));
+        exports.extend(archive.exports.iter().map(|name| MsvcName::new(name)));
+    }).count();
+    let sources = LinkSources {
+        libraries: MsvcGroup { spans: libraries.as_mut_ptr(), count: libraries.len() as u64 },
+        exports: MsvcGroup { spans: exports.as_mut_ptr(), count: exports.len() as u64 },
+        sdk_prefix: ImportBytes::new(crate::object::SDK_RUNTIME), archives: archive_count, objects: objects.len(),
     };
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    );
+    let id: Vec<_> = format!("{}-{}", std::process::id(), std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?.as_nanos()).encode_utf16().collect();
     let directory: Vec<_> = std::env::temp_dir().as_os_str().encode_wide().collect();
-    let mut paths = Vec::<ToolPath>::with_capacity(archive_count + objects.len() + 2);
-    let mut host = LinkHost {
-        archive_objects: objects.iter(), objects, binding, tools: &tools, output, names: &names,
-        sdk: sdk.as_ref().map(|sdk| sdk.root.as_path()), stack_reserve, import_library,
-        id, filename: Vec::new(), imports: NativeImports::default(), bytes: Vec::new(),
-        arguments: Vec::new(), error: Ok(()),
-    };
-    let request = MsvcLinkRequest {
+    let paths = LinkPaths {
         directory: ToolPath::of(&directory), executable: tools.paths[0],
-        archives: archive_count, objects: objects.len(), paths: paths.as_mut_ptr(),
-        context: (&mut host as *mut LinkHost<'_, '_>).cast(),
+        output: ToolPath::of(output), search_paths: (&tools.paths[1..]).into(),
+        identity: ToolPath::of(&id), stack_reserve, import_library: u32::from(import_library),
     };
-    // B initializes and uses the path prefix in the reserved storage. It releases every
-    // owned path before returning. Rust retains the original bytes and process output owners.
-    let result = unsafe { link_msvc_inputs(request, prepare_link_input, prepare_link_arguments) };
+    let mut host = LinkHost {
+        archive_objects: objects.iter(), objects, binding, sdk: None,
+        imports: NativeImports::default(), bytes: Vec::new(), error: Ok(()),
+    };
+    let result = unsafe { link_selected(sources, paths, LinkCallbacks {
+        context: ptr::from_mut(&mut host).cast(), input: prepare_link_input,
+        consumed: consumed_link_inputs, sdk: open_link_sdk,
+    }) };
     host.error?;
     result.written.into_result()?;
+    match result.failure {
+        MsvcFailure::None => {}
+        MsvcFailure::InvalidTool => return Err(invalid_tool_name().into()),
+        MsvcFailure::InvalidText => return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "nul byte found in provided data").into()),
+        MsvcFailure::TextLength => return Err("out of range integral type conversion attempted".into()),
+        MsvcFailure::TextSystem => return Err(io::Error::from_raw_os_error(result.status as i32).into()),
+    }
     let status = result.process.checked_status()?;
     if status.success() {
         if result.cleanup != 0 {
