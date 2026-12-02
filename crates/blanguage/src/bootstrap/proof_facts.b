@@ -533,6 +533,19 @@ extern "C" address fact_tree_next(address owner,address cursor,u32 reverse) on c
     return next_key<0>(owner,cursor,reverse);
 }
 
+struct LinkedTree { u64 root; u64 height; };
+
+LinkedTree link_ordered(address records,u64 stride,u64 first,u64 count,u64 parent) on cpu {
+    if (count == 0u64) { return LinkedTree(0u64,0u64); }
+    let left_count = count / 2u64;
+    let index = first + left_count;
+    let left = link_ordered(records,stride,first,left_count,index);
+    let right = link_ordered(records,stride,index + 1u64,count - left_count - 1u64,index);
+    let height = 1u64 + max(left.height,right.height);
+    unsafe_position<OrderedNode>(row(records,stride,index)) = OrderedNode(left.root,right.root,parent,height);
+    return LinkedTree(index,height);
+}
+
 u32 store_alias_fact(address owner,address key,bool seed) on cpu {
     OrderedTree tree=unsafe_position<OrderedTree>(owner);
     Search place=locate<0,2>(tree.records,tree.root,key);
@@ -547,18 +560,83 @@ u32 store_alias_fact(address owner,address key,bool seed) on cpu {
     return 1;
 }
 
+void merge_alias_run(inout OrderedTree ordered,inout OrderedTree changed) on cpu {
+    let stride = size_of<AliasFactCell>();
+    let total = ordered.count + changed.count;
+    if (total > ordered.capacity) {
+        let records = HeapReAlloc(GetProcessHeap(),0,ordered.records,total * stride);
+        if (records == address()) { abort(); return; }
+        ordered.records = records;
+        ordered.capacity = total;
+    }
+
+    // Read the input run from its end so it can grow in the same allocation.
+    let source = address_of(changed);
+    FactCursor cursor = row_cursor<2>(source);
+    address moved = next_key<2>(source,address_of(cursor),1);
+    u64 remaining = ordered.count;
+    u64 write = total + 1u64;
+    while (remaining != 0u64 && moved != address()) {
+        let original = payload<2>(ordered.records,remaining);
+        let order = order_fact<0>(original,moved);
+        write -= 1u64;
+        let destination = payload<2>(ordered.records,write);
+        if (order > 0) {
+            RtlMoveMemory(destination,original,tree_key_bytes<2>());
+        } else {
+            RtlMoveMemory(destination,moved,tree_key_bytes<2>());
+            moved = next_key<2>(source,address_of(cursor),1);
+            if (order == 0) {
+                unsafe_position<AliasFactCell>(node<2>(ordered.records,write)).supports += 1u64;
+            }
+        }
+        if (order >= 0) { remaining -= 1u64; }
+    }
+    while (moved != address()) {
+        write -= 1u64;
+        RtlMoveMemory(payload<2>(ordered.records,write),moved,tree_key_bytes<2>());
+        moved = next_key<2>(source,address_of(cursor),1);
+    }
+    // Equal keys collapse into the written tail. The remaining prefix is already ordered.
+    let written = total + 1u64 - write;
+    let first = remaining + 1u64;
+    if (write != first) {
+        RtlMoveMemory(node<2>(ordered.records,first),node<2>(ordered.records,write),written * stride);
+    }
+    ordered.count = remaining + written;
+    fact_tree_clear(source);
+}
+
 extern "C" void alias_facts_build(address owner,address facts,address roots,cfn<address,address,address> lookup) on cpu
     requires nonzero(lookup) {
-    FactCursor cursor=fact_tree_cursor(facts);
+    FactCursor cursor = fact_tree_cursor(facts);
+    OrderedTree changed = OrderedTree(address(),0u64,0u64,0u64);
     FactKey key;
-    address output=unsafe_address(address_bits(address_of(key)));
-    while(true){
-        address fact=fact_tree_next(facts,address_of(cursor),0);
-        if(fact==address()){break;}
-        if(unsafe_position<FactKind>(fact)==FactKind::Equal){continue;}
+    let output = unsafe_address(address_bits(address_of(key)));
+    while (true) {
+        let fact = fact_tree_next(facts,address_of(cursor),0);
+        if (fact == address()) { break; }
+        if (unsafe_position<FactKind>(fact) == FactKind::Equal) { continue; }
         rename_fact_key(fact,output,roots,lookup);
-        store_alias_fact(owner,output,true);
+        if (order_fact<0>(fact,output) != 0) {
+            store_alias_fact(address_of(changed),output,true);
+            continue;
+        }
+        let cell = ordered_tree_prepare(owner,size_of<AliasFactCell>());
+        RtlMoveMemory(offset(cell,size_of<OrderedNode>()),output,size_of<FactKey>());
+        unsafe_position<AliasFactCell>(cell).supports = 1u64;
+        unsafe_position<OrderedTree>(owner).count += 1u64;
     }
+    if (unsafe_position<OrderedTree>(owner).count == 0u64) {
+        unsafe_position<OrderedTree>(owner) = changed;
+        return;
+    }
+    if (changed.count != 0u64) {
+        merge_alias_run(unsafe_position<OrderedTree>(owner),changed);
+    }
+    let tree = unsafe_position<OrderedTree>(owner);
+    let linked = link_ordered(tree.records,size_of<AliasFactCell>(),1u64,tree.count,0u64);
+    unsafe_position<OrderedTree>(owner).root = linked.root;
 }
 
 extern "C" u32 alias_facts_insert(address owner,address fact,address roots,cfn<address,address,address> lookup) on cpu
@@ -644,19 +722,6 @@ extern "C" address fact_tree_merge(address left,address right,address cursors,u3
     return merge_keys<0>(left,right,cursors,offset(cursors,size_of<FactCursor>()),operation);
 }
 
-struct LinkedTree { u64 root; u64 height; };
-
-LinkedTree link_ordered(address records,u64 first,u64 count,u64 parent) on cpu {
-    if(count==0u64){return LinkedTree(0u64,0u64);}
-    u64 left_count=count/2u64;
-    u64 index=first+left_count;
-    LinkedTree left=link_ordered(records,first,left_count,index);
-    LinkedTree right=link_ordered(records,index+1u64,count-left_count-1u64,index);
-    u64 height=1u64+max(left.height,right.height);
-    unsafe_position<OrderedNode>(node<0>(records,index))=OrderedNode(left.root,right.root,parent,height);
-    return LinkedTree(index,height);
-}
-
 extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu {
     address key=fact_tree_merge(left,right,cursors,operation);
     while(key!=address()){
@@ -666,7 +731,7 @@ extern "C" void fact_tree_collect_merge(address left,address right,address curso
         key=fact_tree_merge(left,right,cursors,operation);
     }
     OrderedTree tree=unsafe_position<OrderedTree>(output);
-    LinkedTree linked=link_ordered(tree.records,1u64,tree.count,0u64);
+    LinkedTree linked=link_ordered(tree.records,size_of<FactCell>(),1u64,tree.count,0u64);
     unsafe_position<OrderedTree>(output).root=linked.root;
 }
 
