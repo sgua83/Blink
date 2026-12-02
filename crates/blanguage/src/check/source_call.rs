@@ -354,3 +354,111 @@ async fn named_value_scoped(builder:&mut Builder<'_>,expression:&Expr,call:Call)
  if let Some(value)=&mut value{builder.bound_value(value);}
  Ok(value)
 }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum TargetStartNeed { InvalidEntry, InvalidSyntax, Cpu, Resolve }
+
+#[repr(C)]
+struct TargetStart { need: TargetStartNeed, syntax: CallSyntax }
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum TargetDeclaration { Missing, Ordinary, Domain }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TargetFacts { declaration: TargetDeclaration, present: u32 }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum TargetNeed { Unknown, InvalidDomain, Arguments, Empty, Explicit, Specialize, Execute }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.source_call::target_start"]
+    fn b_target_start(source: wire::SignatureNode, entry: u32, target: Target) -> TargetStart;
+    #[link_name = "bootstrap.source_call::target_step"]
+    fn b_target_step(cursor: *mut SourceCallCursor, syntax: CallSyntax, facts: TargetFacts) -> TargetNeed;
+}
+
+impl Builder<'_> {
+    #[inline(never)]
+    pub(super) async fn target_call(
+        &mut self,
+        target: Target,
+        call: &Expr,
+        span: Span,
+    ) -> Result<Option<returns::Returned>> {
+        let start = unsafe { b_target_start(call.signature_node(), u32::from(self.application_entry()), target) };
+        let syntax = start.syntax;
+        let world = self.world;
+        match start.need {
+            TargetStartNeed::InvalidEntry => return self.fail(
+                span, "B266",
+                "target 调用由 CPU 主流程发起，元素实例与协作成员不能选择发起位置",
+            ),
+            TargetStartNeed::InvalidSyntax => return self.fail(
+                span, "B266", "target 包围一次实际函数调用，例如 target(gpu, step(data))",
+            ),
+            TargetStartNeed::Cpu => return unsafe { world.call(self.evaluate_returned(call, None)).await },
+            TargetStartNeed::Resolve => {}
+        }
+
+        let name = call.source_view().text(syntax.name);
+        let mut key = world.resolve(name, self.scope.module(), self.scope.imports(), true).unique();
+        let declaration = match key.as_ref().map(|key| world.functions[key].execution) {
+            None => TargetDeclaration::Missing,
+            Some(crate::execution::Requirement::Domain) => TargetDeclaration::Domain,
+            Some(_) => TargetDeclaration::Ordinary,
+        };
+
+        let mut cursor = SourceCallCursor { phase: 0 };
+        let mut facts = TargetFacts { declaration, present: 0 };
+        let mut arguments = None;
+        let mut explicit = None;
+        let mut instance = None;
+        loop {
+            match unsafe { b_target_step(&mut cursor, syntax, facts) } {
+                TargetNeed::Unknown => return Err(Diagnostic {
+                    source: self.scope.source().clone(),
+                    span,
+                    code: "B158",
+                    message: format!("未知或未导出的函数 {name}"),
+                }),
+                TargetNeed::InvalidDomain => return self.fail(
+                    span, "B266",
+                    "当前 GPU target 消费整域函数；普通值调用的跨目标返回通道尚未实现",
+                ),
+                TargetNeed::Arguments => {
+                    let syntax_arguments = call.list::<wire::ExprNode>(syntax.arguments);
+                    arguments = unsafe {
+                        world.call(self.function_arguments(key.as_ref().unwrap(), &syntax_arguments, span)).await
+                    }?;
+                    facts.present = u32::from(arguments.is_some());
+                }
+                TargetNeed::Empty => return Ok(None),
+                TargetNeed::Explicit => {
+                    let syntax_types = call.list::<wire::ArgumentNode>(syntax.types.value);
+                    explicit = Some(unsafe {
+                        world.call(self.scope.bindings().arguments(
+                            world, &syntax_types,
+                            (self.scope.source(), self.scope.module(), self.scope.imports()),
+                            call.span(),
+                        )).await
+                    }?);
+                }
+                TargetNeed::Specialize => {
+                    instance = Some(unsafe {
+                        world.call(self.specialized_arguments(
+                            key.take().unwrap(), arguments.as_ref().unwrap(), explicit.as_deref(), span,
+                        )).await
+                    }?);
+                }
+                TargetNeed::Execute => {
+                    let input = DomainInput::Declaration { instance: instance.as_ref().unwrap(), signature: None };
+                    return unsafe { world.call(self.application_execute(input, arguments.take().unwrap(), target, span)).await };
+                }
+            }
+        }
+    }
+}

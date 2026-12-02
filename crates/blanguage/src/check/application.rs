@@ -4340,67 +4340,6 @@ impl Builder<'_> {
             DatasetStoreResult::Access => unreachable!(),
         }
     }
-    #[inline(never)]
-    pub(super) async fn target_call(
-        &mut self,
-        target: Target,
-        call: &Expr,
-        span: Span,
-    ) -> Result<Option<returns::Returned>> {
-        if !self.application_entry() {
-            return self.fail(
-                span,
-                "B266",
-                "target 调用由 CPU 主流程发起，元素实例与协作成员不能选择发起位置",
-            );
-        }
-        let (name, explicit, args) = match call.kind() {
-            ExprKind::Call(name, args) => (name, None, args),
-            ExprKind::Specialize(name, explicit, args) => (name, Some(explicit), args),
-            _ => {
-                return self.fail(
-                    span,
-                    "B266",
-                    "target 包围一次实际函数调用，例如 target(gpu, step(data))",
-                );
-            }
-        };
-        if target == Target::Cpu {
-            return unsafe { self.world.call(self.evaluate_returned(call, None)).await };
-        }
-        let key = self
-            .world
-            .resolve(
-                name,
-                self.scope.module(),
-                self.scope.imports(),
-                true,
-            ).unique()
-            .ok_or_else(|| Diagnostic {
-                source: self.scope.source().clone(),
-                span,
-                code: "B158",
-                message: format!("未知或未导出的函数 {name}"),
-            })?;
-        if self.world.functions[&key].execution != crate::execution::Requirement::Domain {
-            return self.fail(
-                span,
-                "B266",
-                "当前 GPU target 消费整域函数；普通值调用的跨目标返回通道尚未实现",
-            );
-        }
-        let Some(arguments) = unsafe { self.world.call(self.function_arguments(&key, &args, span)).await }? else {
-            return Ok(None);
-        };
-        let explicit=match explicit.as_ref() {
-            Some(arguments)=>Some(unsafe { self.world.call(self.scope.bindings().arguments(self.world,arguments,
-                (self.scope.source(),self.scope.module(),self.scope.imports()),call.span())).await }?),
-            None=>None,
-        };
-        let instance = unsafe { self.world.call(self.specialized_arguments(key, &arguments, explicit.as_deref(), span)).await }?;
-        let input = DomainInput::Declaration { instance: &instance, signature: None };
-        unsafe { self.world.call(self.application_execute(input, arguments, target, span)).await }
-    }
     fn require_domain_dataset(&mut self, data: &DataReference, access: Access, target: Target, span: Span) -> Result<()> {
         struct Check<'a, 'world> {
             builder: &'a mut Builder<'world>,

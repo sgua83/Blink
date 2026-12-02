@@ -3,9 +3,12 @@ import bootstrap.ast_storage;
 import bootstrap.signatures;
 
 address at(address base,u64 offset) on cpu {return unsafe_address(address_bits(base)+offset);}
+CallSyntax empty_call_syntax() on cpu {
+ return CallSyntax(CallForm::Other,Text(0,Span(0u64,0u64)),Optional<Slice>(0,Slice(0u64,0u64)),Slice(0u64,0u64),ExprRef(0u64));
+}
 extern "C" CallSyntax inspect(SignatureNode source) on cpu {
  ExprNode expression=unsafe_position<ExprNode>(at(source.storage.nodes,source.offset));
- CallSyntax result=CallSyntax(CallForm::Other,Text(0,Span(0u64,0u64)),Optional<Slice>(0,Slice(0u64,0u64)),Slice(0u64,0u64),ExprRef(0u64));
+ CallSyntax result=empty_call_syntax();
  match(expression.kind){
   ExprKind::Call(value){result.form=CallForm::Named;result.name=value.name;result.arguments=value.arguments;}
   ExprKind::Specialize(value){result.form=CallForm::Explicit;result.name=value.name;result.types=Optional<Slice>(1,value.types);result.arguments=value.arguments;}
@@ -214,4 +217,33 @@ extern "C" ReturnedNeed returned_step(inout SourceCallCursor cursor,SignatureNod
  if(called_own(source,syntax)){return ReturnedNeed::Own;}
  if(called_into_inner(source,syntax)){return ReturnedNeed::IntoInner;}
  return ReturnedNeed::Builtin;
+}
+
+extern "C" TargetStart target_start(SignatureNode source,u32 entry,u32 target) on cpu {
+    if(entry==0){return TargetStart(TargetStartNeed::InvalidEntry,empty_call_syntax());}
+    CallSyntax syntax=inspect(source);
+    if(syntax.form!=CallForm::Named&&syntax.form!=CallForm::Explicit){
+        return TargetStart(TargetStartNeed::InvalidSyntax,syntax);
+    }
+    // The target discriminant comes from the sealed source ABI (Compute=0, Cpu=1, Gpu=2).
+    return TargetStart(target==1 ? TargetStartNeed::Cpu : TargetStartNeed::Resolve,syntax);
+}
+
+extern "C" TargetNeed target_step(inout SourceCallCursor cursor,CallSyntax syntax,TargetFacts facts) on cpu {
+    if(cursor.phase==0){
+        if(facts.declaration==TargetDeclaration::Missing){return TargetNeed::Unknown;}
+        if(facts.declaration!=TargetDeclaration::Domain){return TargetNeed::InvalidDomain;}
+        cursor.phase=1;
+        return TargetNeed::Arguments;
+    }
+    if(cursor.phase==1){
+        if(facts.present==0){return TargetNeed::Empty;}
+        cursor.phase=2;
+        if(syntax.types.present!=0){return TargetNeed::Explicit;}
+    }
+    if(cursor.phase==2){
+        cursor.phase=3;
+        return TargetNeed::Specialize;
+    }
+    return TargetNeed::Execute;
 }
