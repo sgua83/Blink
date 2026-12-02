@@ -3018,11 +3018,13 @@ impl Builder<'_> {
         }
     }
     pub(super) fn data_length(&mut self, view: &DatasetView) -> Value {
-        let r = self.reg(Scalar::U32);
-        self.code
-            .push(Inst::new(InstKind::Uniform(r, 4 * (2 + view.binding as u32))));
+        self.data_length_value(view.binding,view.length.clone())
+    }
+    pub(super) fn data_length_value(&mut self,binding:usize,proof:Proof)->Value {
+        let r=self.reg(Scalar::U32);
+        self.code.push(Inst::new(InstKind::Uniform(r,4*(2+binding as u32))));
         Value {
-            proof: view.length.clone(),
+            proof,
             literal: false,
             ty: Ty::scalar(Scalar::U32),
             regs: vec![r],

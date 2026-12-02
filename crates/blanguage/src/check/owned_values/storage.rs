@@ -8,7 +8,6 @@ fn kind(value:&Returned)->Kind{match value{Returned::Unit=>Kind::Unit,Returned::
 #[repr(C)]struct Cursor{phase:u32,index:u64}
 #[repr(C)]struct Step<T>{cursor:Cursor,need:T}
 #[repr(C)]struct Layout{length_offset:u32,alignment:u32,size:u32}
-#[repr(u32)]enum StorageNeed{Value,Owned,Unit,RootProof,LengthProof,Data,Complete}
 #[repr(u32)]enum RebindNeed{Value,Owned,OwnedPlace,Root,Length,Complete}
 #[repr(u32)]enum UnpackNeed{Value,Clone,Inspect,ValueRegs,Owned,Root,Length,Count,Place,Complete,Next}
 #[derive(Clone,Copy,Default)]
@@ -32,7 +31,6 @@ fn kind(value:&Returned)->Kind{match value{Returned::Unit=>Kind::Unit,Returned::
 unsafe extern "C"{
  #[link_name="bootstrap.ownership_storage::start"]fn start()->Cursor;
  #[link_name="bootstrap.ownership_storage::dataset_layout"]fn dataset_layout(root_size:u32,root_align:u32,length_size:u32,length_align:u32)->Layout;
- #[link_name="bootstrap.ownership_storage::storage_step"]fn storage_step(cursor:Cursor,kind:Kind)->Step<StorageNeed>;
  #[link_name="bootstrap.ownership_storage::rebind_step"]fn rebind_step(cursor:Cursor,kind:Kind)->Step<RebindNeed>;
  #[link_name="bootstrap.ownership_storage::unpack_step"]fn unpack_step(cursor:Cursor,facts:UnpackFacts)->Step<UnpackNeed>;
  #[link_name="bootstrap.ownership_storage::template_step"]fn template_step(cursor:Cursor,facts:TemplateFacts)->Step<TemplateNeed>;
@@ -56,21 +54,18 @@ pub(in crate::check) fn dataset_storage_type(data:&Data)->Ty{
  let mut ty=Ty::owned_dataset(data.ty.syntax(),data.count);ty.components=vec![(data.root.ty.components[0].0,0),(Scalar::U32,layout.length_offset)];ty.align=layout.alignment;ty.size=layout.size;ty
 }
 impl Builder<'_>{
- pub(in crate::check) fn returned_storage(&self,value:&Returned)->Value{
-  let mut cursor=unsafe{start()};let k=kind(value);let mut output=None;let mut proof:Option<bounds::Proof>=None;
-  loop{let step=unsafe{storage_step(cursor,k)};cursor=step.cursor;match step.need{
-   StorageNeed::Value=>{let Returned::Value(value)=value else{unsafe{std::hint::unreachable_unchecked()}};output=Some((**value).clone());}
-   StorageNeed::Owned=>{let Returned::OwnedValue(value)=value else{unsafe{std::hint::unreachable_unchecked()}};output=Some(value.value.clone());}
-   StorageNeed::Unit=>{output=Some(Value{ty:Ty::unit(),regs:Vec::new(),proof:bounds::Proof::default(),uniform:true,literal:false,constant:Some(Vec::new())});}
-   StorageNeed::RootProof=>{let Returned::Dataset(data)=value else{unsafe{std::hint::unreachable_unchecked()}};let mut p=bounds::Proof::default();p.append(&data.root);proof=Some(p);}
-   StorageNeed::LengthProof=>{let Returned::Dataset(data)=value else{unsafe{std::hint::unreachable_unchecked()}};unsafe{proof.as_mut().unwrap_unchecked()}.append(&data.length);}
-   StorageNeed::Data=>{
-    let Returned::Dataset(data)=value else{unsafe{std::hint::unreachable_unchecked()}};
-    let ty=dataset_storage_type(data);
-    output=Some(Value{ty,regs:vec![data.root.regs[0],data.length.regs[0]],proof:unsafe{proof.take().unwrap_unchecked()},uniform:data.root.uniform&&data.length.uniform,literal:false,constant:None});
-   }
-   StorageNeed::Complete=>return unsafe{output.take().unwrap_unchecked()},
-  }}
+ pub(in crate::check) fn dataset_storage_value(data:&Data)->Value {
+  let mut proof=bounds::Proof::default();
+  proof.append(&data.root);proof.append(&data.length);
+  Value{ty:dataset_storage_type(data),regs:vec![data.root.regs[0],data.length.regs[0]],proof,uniform:data.root.uniform&&data.length.uniform,literal:false,constant:None}
+ }
+ pub(in crate::check) fn returned_storage(&self,value:&Returned)->Value {
+  match value {
+   Returned::Value(value)=>(**value).clone(),
+   Returned::OwnedValue(value)=>value.value.clone(),
+   Returned::Unit=>Value{ty:Ty::unit(),regs:Vec::new(),proof:bounds::Proof::default(),uniform:true,literal:false,constant:Some(Vec::new())},
+   Returned::Dataset(data)=>Self::dataset_storage_value(data),
+  }
  }
  pub(in crate::check) fn rebind_returned(&mut self,value:&mut Returned,regs:Vec<Reg>){
   let mut cursor=unsafe{start()};let k=kind(value);let mut regs=Some(regs);

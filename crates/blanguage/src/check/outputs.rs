@@ -7,8 +7,6 @@ use owned_presence::Presence;
 use returns::Returned;
 #[path="outputs/contract_condition.rs"]
 mod contract_condition;
-#[path="outputs/written.rs"]
-mod written;
 use contract_condition::{ConditionPath,PathField,PathMode,add_input_names,bind_constants,condition_type,output_root,positional_index};
 use std::borrow::Cow;
 
@@ -251,40 +249,55 @@ fn output_input_names(definition:Contract<'_>) -> BTreeSet<String> {
     }
     names
 }
-async fn collect_inputs(
-    builder: &mut Builder<'_>,
-    definition: Contract<'_>,
-    env: &BTreeMap<String, Binding>,
-    names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Value>> {
-    let mut inputs = BTreeMap::new();
-    for parameter in definition.parameters() {
-        if !names.contains(parameter.name()) {
-            continue;
-        }
-        let Some(binding) = env.get(parameter.name()) else {
-            continue;
-        };
-        let value = match binding {
-            Binding::Value(value) if parameter.access() == Access::Value => value.clone(),
-            Binding::OwnedValue(value) if parameter.access() == Access::Value => value.value.clone(),
-            Binding::Owned(owner) if parameter.access() == Access::Value => {
-                unsafe { builder.world.call(builder.read_place(&owner.place, parameter.span(), None)).await }?
-            }
-            Binding::Data(data)=>{
-                inputs.insert(format!("{}.length",parameter.name()),builder.data_length(data));
-                continue;
-            }
-            Binding::ApplicationData(data) => {
-                builder.returned_storage(&Returned::Dataset(data.clone()))
-            }
-            Binding::DataReference(data)=>builder.returned_storage(&Returned::Dataset(data.data.clone())),
-            _ => continue,
-        };
-        inputs.insert(parameter.name().to_owned(), value);
-    }
-    Ok(inputs)
+
+enum SnapshotInput {
+    Value(Value),
+    DatasetLength(usize,bounds::Proof),
+    Place(Place,Span),
 }
+
+async fn collect_inputs(
+    builder:&mut Builder<'_>, definition:Contract<'_>, env:&BTreeMap<String,Binding>,
+    names:&BTreeSet<String>,
+)->Result<BTreeMap<String,Value>> {
+    let snapshot=freeze_inputs(definition,env,names);
+    unsafe{builder.world.call(materialize_inputs(builder,snapshot)).await}
+}
+
+fn freeze_inputs(definition:Contract<'_>,env:&BTreeMap<String,Binding>,names:&BTreeSet<String>)
+    ->Vec<(String,SnapshotInput)>
+{
+    definition.parameters().filter_map(|parameter|{
+        let name=parameter.name();
+        if !names.contains(name){return None;}
+        let value=match env.get(name)? {
+            Binding::Value(value) if parameter.access()==Access::Value=>SnapshotInput::Value(value.clone()),
+            Binding::OwnedValue(value) if parameter.access()==Access::Value=>SnapshotInput::Value(value.value.clone()),
+            Binding::Owned(owner) if parameter.access()==Access::Value=>SnapshotInput::Place(owner.place.clone(),parameter.span()),
+            Binding::Data(data)=>return Some((format!("{name}.length"),SnapshotInput::DatasetLength(data.binding,data.length.clone()))),
+            Binding::ApplicationData(data)=>SnapshotInput::Value(Builder::dataset_storage_value(data)),
+            Binding::DataReference(data)=>SnapshotInput::Value(Builder::dataset_storage_value(&data.data)),
+            _=>return None,
+        };
+        Some((name.to_owned(),value))
+    }).collect()
+}
+
+async fn materialize_inputs(builder:&mut Builder<'_>,snapshot:Vec<(String,SnapshotInput)>)
+    ->Result<BTreeMap<String,Value>>
+{
+    let mut result=BTreeMap::new();
+    for (name,input) in snapshot {
+        let value=match input {
+            SnapshotInput::Value(value)=>value,
+            SnapshotInput::DatasetLength(binding,proof)=>builder.data_length_value(binding,proof),
+            SnapshotInput::Place(place,span)=>unsafe{builder.world.call(builder.read_place(&place,span,None)).await}?,
+        };
+        result.insert(name,value);
+    }
+    Ok(result)
+}
+
 pub(super) async fn inputs<'a>(
     builder: &mut Builder<'_>,
     definition: impl Into<Contract<'a>>,
@@ -304,17 +317,14 @@ pub(super) async fn condition_inputs(
     unsafe { builder.world.call(collect_inputs(builder, definition, env, &names)).await }
 }
 
+
 async fn capture_current_inputs(
-    builder: &mut Builder<'_>,
-    definition: Contract<'_>,
-    names: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Value>> {
-    let env = builder.env.iter()
-        .filter(|(name, _)| names.contains(*name))
-        .map(|(name, binding)| (name.clone(), binding.clone()))
-        .collect();
-    unsafe { builder.world.call(collect_inputs(builder, definition, &env, names)).await }
+    builder:&mut Builder<'_>, definition:Contract<'_>, names:&BTreeSet<String>,
+)->Result<BTreeMap<String,Value>> {
+    let snapshot=freeze_inputs(definition,&builder.env,names);
+    unsafe{builder.world.call(materialize_inputs(builder,snapshot)).await}
 }
+
 pub(super) async fn current_inputs<'a>(
     builder: &mut Builder<'_>,
     definition: impl Into<Contract<'a>>,
@@ -547,8 +557,9 @@ impl TaskGuard {
             }
             let actual=builder.returned_storage(&output);
             let model_proof=bounds::Proof::capture(&builder.returned_storage(model));
-            for (component,(source,target)) in model.registers().into_iter().zip(&actual.regs).enumerate() {
-                let proof=bounds::Proof::default().with_identity(ValueIdentity::Register(*target));
+            for (component,&target) in actual.regs.iter().take(model.register_count()).enumerate() {
+                let source=model.register(component);
+                let proof=bounds::Proof::default().with_identity(ValueIdentity::Register(target));
                 bindings.insert(ValueIdentity::Register(source),proof.clone());
                 if let Some(id)=model_proof.known_identity(component) {
                     bindings.entry(id).or_insert(proof);
@@ -1083,3 +1094,226 @@ const _: () = {
         }
     }
 };
+
+#[repr(C)]
+#[derive(Default)]
+struct OutputCursor { phase:u32, index:u64 }
+
+type OutputApply<K,F> = unsafe extern "C" fn(*mut std::ffi::c_void,K,u64,*mut F)->u32;
+
+fn advance_output<K,N,F,A>(
+    advance: unsafe extern "C" fn(*mut OutputCursor,*mut F,*mut std::ffi::c_void,OutputApply<K,F>)->N,
+    cursor:&mut OutputCursor,
+    facts:&mut F,
+    action:A,
+)->Result<N>
+where A:FnMut(K,usize,&mut F)->Result<()> {
+    unsafe extern "C" fn apply<K,F,A:FnMut(K,usize,&mut F)->Result<()>>(
+        context:*mut std::ffi::c_void,op:K,index:u64,facts:*mut F,
+    )->u32 {
+        let (action,result)=unsafe{&mut *context.cast::<(A,Result<()>)>()};
+        *result=action(op,index as usize,unsafe{&mut *facts});
+        u32::from(result.is_ok())
+    }
+    let mut context=(action,Ok(()));
+    let need=unsafe{advance(cursor,facts,std::ptr::from_mut(&mut context).cast(),apply::<K,F,A>)};
+    context.1.map(|()|need)
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WrittenFacts {kind:u32,initialized:u32,deferred:u32,available:u32,variants:u32,fields:u64}
+#[repr(u32)]
+enum WrittenOp {Binding,Resolve,Prepare,Available,Place,Initialized,Defer,Register,Plain}
+#[repr(u32)]
+enum WrittenNeed {BadInit,BadAvailable,Load,ReturnedInitialized,Complete}
+
+#[repr(C)]
+#[derive(Default)]
+struct ConditionalFacts {kind:u32,possible:u32,initialized:u32,deferred:u32,guards:u64,fields:u64}
+#[repr(u32)]
+enum ConditionalOp {Binding,Place,Path,Guard,Snapshot,Prepare,Selected,Initialized,Defer,RestoreInitialization,RestorePath,Model,Register,Plain,Rebind}
+#[repr(u32)]
+enum ConditionalNeed {BadInit,Resources,Complete}
+
+#[repr(C)]
+#[derive(Default)]
+struct DataFacts {resources:u32,nonzero:u32,possible:u32,initialized:u32,deferred:u32,fields:u64,guards:u64}
+#[repr(u32)]
+enum DataOp {Path,FieldPath,Initialized,Defer,Restore}
+#[repr(u32)]
+enum DataNeed {BadInit,Elements,Resources,Complete}
+
+#[repr(C)]
+#[derive(Default)]
+struct ResourceFacts {kind:u32,cleanup:u32,possible:u32,available:u32,may_own:u32,present:u32,moved:u32,children:u64}
+#[repr(u32)]
+enum ResourceOp {Inspect,Guard,TruePath,ResolveData,AvailableData,FalsePath,MayOwnData,AvailableValue,MayOwnValue,Child,MarkAbsent}
+#[repr(u32)]
+enum ResourceNeed {RequireData,BadData,BadDataAbsent,BadValue,BadValueAbsent,Recurse,Complete}
+
+unsafe extern "C" {
+    #[link_name="bootstrap.written_output::written_advance"]
+    fn written_advance(cursor:*mut OutputCursor,facts:*mut WrittenFacts,context:*mut std::ffi::c_void,apply:OutputApply<WrittenOp,WrittenFacts>)->WrittenNeed;
+    #[link_name="bootstrap.written_output::conditional_advance"]
+    fn conditional_advance(cursor:*mut OutputCursor,facts:*mut ConditionalFacts,context:*mut std::ffi::c_void,apply:OutputApply<ConditionalOp,ConditionalFacts>)->ConditionalNeed;
+    #[link_name="bootstrap.written_output::data_advance"]
+    fn data_advance(cursor:*mut OutputCursor,facts:*mut DataFacts,context:*mut std::ffi::c_void,apply:OutputApply<DataOp,DataFacts>)->DataNeed;
+    #[link_name="bootstrap.written_output::resource_advance"]
+    fn resource_advance(cursor:*mut OutputCursor,facts:*mut ResourceFacts,context:*mut std::ffi::c_void,apply:OutputApply<ResourceOp,ResourceFacts>)->ResourceNeed;
+}
+
+fn written_place<'a>(binding:&'a Option<Binding>,place:&'a Option<Place>)->&'a Place{
+ match binding{Some(Binding::Owned(owner))=>&owner.place,_=>place.as_ref().unwrap()}
+}
+fn binding_kind(binding:&Binding)->u32{match binding{Binding::Owned(_)=>1,Binding::OwnedValue(_)=>2,_=>unsafe{std::hint::unreachable_unchecked()}}}
+
+impl Builder<'_> {
+ pub(in crate::check) async fn written_model(&mut self,name:&str,span:Span)->Result<Returned>{
+  let world=self.world;let mut cursor=OutputCursor::default();let mut facts=WrittenFacts::default();
+  let mut binding=None;let mut model=None;let mut place=None;let mut registers=Vec::new();
+  loop {
+   let request=advance_output(written_advance,&mut cursor,&mut facts,|operation,index,facts| {
+     match operation {
+      WrittenOp::Binding=>{let value=self.env.get(name).cloned().unwrap();facts.kind=binding_kind(&value);binding=Some(value);}
+      WrittenOp::Resolve=>{
+     let Binding::OwnedValue(value)=binding.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
+     model=Some(Returned::OwnedValue(value));self.resolve_owned_model(model.as_mut().unwrap(),None);
+    }
+      WrittenOp::Prepare=>self.prepare_owned_read(model.as_ref().unwrap()),
+      WrittenOp::Available=>{let Returned::OwnedValue(value)=model.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};facts.available=u32::from(value.all_available());}
+      WrittenOp::Place=>{
+     if let Some(Returned::OwnedValue(value))=&model{place=Some(value.place().unwrap());facts.variants=u32::from(value.value.ty.has_variants());}
+     facts.fields=written_place(&binding,&place).ty().components.len()as u64;
+    }
+      WrittenOp::Initialized=>facts.initialized=u32::from(self.is_initialized(written_place(&binding,&place))),
+      WrittenOp::Defer=>facts.deferred=u32::from(self.defer_initialization(written_place(&binding,&place),"B229",span)?),
+      WrittenOp::Register=>registers.push(self.reg(written_place(&binding,&place).ty().components[index].0)),
+      WrittenOp::Plain=>{
+     let Binding::Owned(owner)=binding.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
+     model=Some(Returned::value(Value{ty:owner.place.ty().clone(),regs:std::mem::take(&mut registers),proof:owner.proof,uniform:owner.uniform,literal:false,constant:None}));
+    }
+     }
+     Ok(())
+   })?;
+   match request {
+    WrittenNeed::BadInit=>return self.fail(span,"B229",format!("返回前没有完整初始化独占参数 {name}")),
+    WrittenNeed::BadAvailable=>return self.fail(span,"B229",format!("返回前没有归还独占参数 {name} 的全部活动拥有资源")),
+    WrittenNeed::Load=>{let Returned::OwnedValue(value)=model.as_mut().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};unsafe{world.call(self.load_owned_value(value,span)).await}?;}
+    WrittenNeed::ReturnedInitialized=>unsafe{world.call(self.require_returned_initialized(model.as_mut().unwrap(),span)).await}?,
+    WrittenNeed::Complete=>return Ok(model.take().unwrap()),
+   }
+  }
+ }
+ pub(in crate::check) async fn conditional_written_model(&mut self,name:&str,guards:&[Presence],span:Span)->Result<Returned>{
+  let world=self.world;let mut cursor=OutputCursor::default();let mut facts=ConditionalFacts{guards:guards.len()as u64,..ConditionalFacts::default()};
+  let mut binding=None;let mut place:Option<Place>=None;let mut path=None;let mut initialized=None;let mut selected=None;let mut model=None;let mut registers=Vec::new();
+  loop {
+   let request=advance_output(conditional_advance,&mut cursor,&mut facts,|operation,index,facts| {
+     match operation {
+      ConditionalOp::Binding=>{let value=self.env[name].clone();facts.kind=binding_kind(&value);binding=Some(value);}
+      ConditionalOp::Place=>{place=binding.as_ref().unwrap().stored_place();facts.fields=place.as_ref().unwrap().ty().components.len()as u64;}
+      ConditionalOp::Path=>{path=Some(self.path.clone());}
+      ConditionalOp::Guard=>{self.path=guards[index].condition().assume(path.as_ref().unwrap(),true);facts.possible=u32::from(self.path.possible());}
+      ConditionalOp::Snapshot=>{initialized=Some(self.initialized.clone());}
+      ConditionalOp::Prepare=>{
+     let Binding::OwnedValue(value)=binding.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
+     self.prepare_selected_owned_read(value);
+    }
+      ConditionalOp::Selected=>{let place=place.as_ref().unwrap();selected=Some(place.clone().project(Ty::scalar(place.ty().components[index].0),&[index]));}
+      ConditionalOp::Initialized=>facts.initialized=u32::from(self.is_initialized(selected.as_ref().unwrap())),
+      ConditionalOp::Defer=>facts.deferred=u32::from(self.defer_initialization(selected.as_ref().unwrap(),"B229",span)?),
+      ConditionalOp::RestoreInitialization=>{self.initialized=initialized.take().unwrap();}
+      ConditionalOp::RestorePath=>{self.path=path.as_ref().unwrap().clone();}
+      ConditionalOp::Model=>{
+     let Binding::OwnedValue(value)=binding.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
+     model=Some(Returned::OwnedValue(value));
+    }
+      ConditionalOp::Register=>registers.push(self.reg(place.as_ref().unwrap().ty().components[index].0)),
+      ConditionalOp::Plain=>{
+     let Binding::Owned(owner)=binding.take().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
+     model=Some(Returned::value(Value{ty:place.as_ref().unwrap().ty().clone(),regs:std::mem::take(&mut registers),proof:owner.proof,uniform:owner.uniform,literal:false,constant:None}));
+    }
+      ConditionalOp::Rebind=>native_function::rebind_model(model.as_mut().unwrap(),std::mem::take(&mut registers)),
+     }
+     Ok(())
+   })?;
+   match request {
+    ConditionalNeed::BadInit=>return self.fail(span,"B229",format!("返回分支没有满足 {name} 的条件输出初始化合同")),
+    ConditionalNeed::Resources=>unsafe{world.call(Self::check_output_resources(self,model.as_mut().unwrap(),place.as_ref().unwrap().ty(),0,guards,path.as_ref().unwrap(),span)).await}?,
+    ConditionalNeed::Complete=>return Ok(model.take().unwrap()),
+   }
+  }
+ }
+ pub(in crate::check) async fn check_data_output(&mut self,data:&application::Data,guards:&[Presence],span:Span)->Result<()>{
+  let world=self.world;let mut cursor=OutputCursor::default();
+  let mut facts=DataFacts{resources:u32::from(data.ty.owns_resources()),nonzero:u32::from(data.length.maximum()!=0),fields:data.ty.components.len()as u64,guards:guards.len()as u64,..DataFacts::default()};
+  let mut path=None;let mut model=None;
+  loop {
+   let request=advance_output(data_advance,&mut cursor,&mut facts,|operation,index,facts| {
+     match operation {
+      DataOp::Path=>{path=Some(self.path.clone());}
+      DataOp::FieldPath=>{self.path=guards[index].condition().assume(path.as_ref().unwrap(),true);facts.possible=u32::from(self.path.possible());}
+      DataOp::Initialized=>facts.initialized=u32::from(self.application_field_initialized(data,data.ty.components[index].1)),
+      DataOp::Defer=>facts.deferred=u32::from(self.defer_dataset_output(data,vec![data.initialization.as_ref().unwrap().application_word(None,data.ty.components[index].1)],span)?),
+      DataOp::Restore=>{self.path=path.take().unwrap();}
+     }
+     Ok(())
+   })?;
+   match request {
+    DataNeed::BadInit=>return self.fail(span,"B229","返回分支没有满足dataset字段的条件初始化合同"),
+    DataNeed::Elements=>{
+     self.path=path.as_ref().unwrap().clone();model=Some(unsafe{world.call(self.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await}?);
+    }
+    DataNeed::Resources=>unsafe{world.call(Self::check_output_resources(self,model.as_deref_mut().unwrap(),&data.ty,0,guards,path.as_ref().unwrap(),span)).await}?,
+    DataNeed::Complete=>return Ok(()),
+   }
+  }
+ }
+ async fn check_output_resources(builder:&mut Builder<'_>,model:&mut Returned,root:&Ty,offset:u32,guards:&[Presence],path:&bounds::Clause,span:Span)->Result<()>{
+  let world=builder.world;let mut cursor=OutputCursor::default();let mut facts=ResourceFacts::default();
+  let mut when:Option<Presence>=None;let mut selected=None;
+  loop {
+   let request=advance_output(resource_advance,&mut cursor,&mut facts,|operation,index,facts| {
+     match operation {
+      ResourceOp::Inspect=>{
+     facts.kind=model.kind();
+     if let Returned::Dataset(data)=model{facts.moved=u32::from(data.ownership==Ownership::Moved);}
+     if let Returned::OwnedValue(value)=model{facts.cleanup=u32::from(value.value.ty.cleanup.is_some());facts.children=value.payloads.len()as u64;}
+    }
+      ResourceOp::Guard=>{when=Some(resource_guard(root,offset,guards));}
+      ResourceOp::TruePath=>{builder.path=when.as_ref().unwrap().condition().assume(path,true);facts.possible=u32::from(builder.path.possible());}
+      ResourceOp::ResolveData=>{selected=Some(model.clone());builder.resolve_owned_model(selected.as_mut().unwrap(),None);}
+      ResourceOp::AvailableData=>{let Returned::Dataset(data)=selected.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};facts.available=u32::from(data.ownership.available());}
+      ResourceOp::FalsePath=>{builder.path=when.as_ref().unwrap().condition().assume(path,false);facts.possible=u32::from(builder.path.possible());}
+      ResourceOp::MayOwnData=>{let Returned::Dataset(data)=model else{unsafe{std::hint::unreachable_unchecked()}};facts.may_own=u32::from(builder.resolve_ownership(&data.ownership,None).may_own());}
+      ResourceOp::AvailableValue=>{let Returned::OwnedValue(value)=model else{unsafe{std::hint::unreachable_unchecked()}};facts.available=u32::from(builder.resolve_ownership(&value.ownership,None).available());}
+      ResourceOp::MayOwnValue=>{let Returned::OwnedValue(value)=model else{unsafe{std::hint::unreachable_unchecked()}};facts.may_own=u32::from(builder.resolve_ownership(&value.ownership,None).may_own());}
+      ResourceOp::Child=>{
+     let Returned::OwnedValue(value)=model else{unsafe{std::hint::unreachable_unchecked()}};
+     facts.present=u32::from(value.payloads[index].is_some());
+    }
+      ResourceOp::MarkAbsent=>{let Returned::Dataset(data)=model else{unsafe{std::hint::unreachable_unchecked()}};data.residency=residency::Residency::Absent;}
+     }
+     Ok(())
+   })?;
+   match request {
+    ResourceNeed::RequireData=>{
+     let Returned::Dataset(data)=selected.as_ref().unwrap()else{unsafe{std::hint::unreachable_unchecked()}};
+     unsafe{world.call(builder.require_application_initialized(data,span)).await}?;selected=None;
+    }
+    ResourceNeed::BadData=>return builder.fail(span,"B229","条件输出分支没有实际拥有所声明的资源"),
+    ResourceNeed::BadDataAbsent=>return builder.fail(span,"B229","未交付分支仍拥有输出资源；按实际返回关系交付，或由原所有者释放"),
+    ResourceNeed::BadValue=>return builder.fail(span,"B229","条件输出分支没有实际构造用户拥有值"),
+    ResourceNeed::BadValueAbsent=>return builder.fail(span,"B229","未交付分支仍拥有用户资源；按实际返回关系交付或由原所有者释放"),
+    ResourceNeed::Recurse=>{
+     let Returned::OwnedValue(value)=model else{unsafe{std::hint::unreachable_unchecked()}};
+     let at=if value.value.ty.has_variants(){value.value.ty.variant_payload_offset()}else{value.value.ty.aggregate_part(cursor.index as usize).0};
+     unsafe{world.call(Self::check_output_resources(builder,value.payloads[cursor.index as usize].as_deref_mut().unwrap(),root,offset+at,guards,path,span)).await}?;
+    }
+    ResourceNeed::Complete=>return Ok(()),
+   }
+  }
+ }
+}
+

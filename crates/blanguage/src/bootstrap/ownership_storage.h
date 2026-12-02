@@ -3,7 +3,6 @@ enum Kind:u32 {Unit=0;Value=1;Owned=2;Data=3;};
 struct Cursor {u32 phase;u64 index;};
 struct Step<T> {Cursor cursor;T need;};
 struct Layout {u32 length_offset;u32 alignment;u32 size;};
-enum StorageNeed:u32 {Value=0;Owned=1;Unit=2;RootProof=3;LengthProof=4;Data=5;Complete=6;};
 enum RebindNeed:u32 {Value=0;Owned=1;OwnedPlace=2;Root=3;Length=4;Complete=5;};
 enum UnpackNeed:u32 {Value=0;Clone=1;Inspect=2;ValueRegs=3;Owned=4;Root=5;Length=6;Count=7;Place=8;Complete=9;Next=10;};
 struct UnpackFacts {u32 owns;Kind kind;u32 count;u32 place;};
@@ -22,7 +21,6 @@ struct VariantHost {
 };
 extern "C" Cursor start() on cpu;
 extern "C" Layout dataset_layout(u32 root_size,u32 root_align,u32 length_size,u32 length_align) on cpu;
-extern "C" Step<StorageNeed> storage_step(Cursor state,Kind kind) on cpu;
 extern "C" Step<RebindNeed> rebind_step(Cursor state,Kind kind) on cpu;
 extern "C" Step<UnpackNeed> unpack_step(Cursor state,UnpackFacts facts) on cpu;
 extern "C" Step<TemplateNeed> template_step(Cursor state,TemplateFacts facts) on cpu;
