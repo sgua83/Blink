@@ -321,32 +321,31 @@ extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, 
     requires nonzero(include) requires nonzero(complete);
 
 enum DatasetModelAction:u32 { Replace=0; Project=1; Merge=2; };
-struct DatasetModelWrite { DatasetModelAction action; u32 precise; };
-enum ApplicationPrefixNeed:u32 {
-    Start=0; Binding=1; Resource=2; Scope=3; Descend=4; Publish=5; Commit=6; Complete=7;
+enum DatasetWriteNeed:u32 {
+    Start=0; Binding=1; Resource=2; Scope=3; Descend=4; Publish=5; Commit=6; Complete=7; Discard=8;
 };
 
-struct ApplicationPrefixCursor {
+struct DatasetWriteCursor {
     usize binding;
     usize resource;
     usize scope;
     usize parent;
-    ApplicationPrefixNeed need;
+    DatasetWriteNeed need;
     DatasetModelAction action;
+    u32 precise;
 };
 
-struct ApplicationPrefixFacts {
+struct DatasetWriteFacts {
     usize bindings;
     usize resources;
     usize scopes;
     usize parents;
+    usize projected;
     u32 exact;
     u32 minimum;
     u32 maximum;
+    u32 present;
 };
 
-extern "C" ApplicationPrefixCursor application_prefix_step(ApplicationPrefixCursor previous,
-    ApplicationPrefixFacts facts) on cpu;
-
-extern "C" DatasetModelWrite dataset_model_write(usize scopes, u32 exact, usize projected) on cpu;
-extern "C" DatasetModelAction limit_dataset_model_write(DatasetModelAction action, u32 minimum, u32 maximum) on cpu;
+extern "C" DatasetWriteCursor application_dataset_write_step(DatasetWriteCursor previous,
+    DatasetWriteFacts facts) on cpu;

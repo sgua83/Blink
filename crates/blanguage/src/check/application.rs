@@ -5175,21 +5175,40 @@ unsafe extern "C" fn element_coverage_complete(context: *const c_void) -> u32 {
     u32::from(query.condition.truth_in(query.path) == Some(true))
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 enum DatasetModelAction { Replace, Project, Merge }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum DatasetWriteNeed {
+    Start, Binding, Resource, Scope, Descend, Publish, Commit, Complete, Discard,
+}
+
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct DatasetModelWrite {
-    action: DatasetModelAction,
-    precise: u32,
+struct DatasetWriteCursor {
+    binding: usize, resource: usize, scope: usize, parent: usize,
+    need: DatasetWriteNeed, action: DatasetModelAction, precise: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct DatasetWriteFacts {
+    bindings: usize, resources: usize, scopes: usize, parents: usize, projected: usize,
+    exact: u32, minimum: u32, maximum: u32, present: u32,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.source_writes::dataset_model_write"]
-    fn dataset_model_write(scopes: usize, exact: u32, projected: usize) -> DatasetModelWrite;
-    #[link_name = "bootstrap.source_writes::limit_dataset_model_write"]
-    fn limit_dataset_model_write(action: DatasetModelAction, minimum: u32, maximum: u32) -> DatasetModelAction;
+    #[link_name = "bootstrap.source_writes::application_dataset_write_step"]
+    fn application_dataset_write_step(previous: DatasetWriteCursor, facts: DatasetWriteFacts) -> DatasetWriteCursor;
+}
+
+enum ApplicationWriteResult<'a, I> {
+    Prefixes(I),
+    Elements(&'a ElementFacts),
 }
 
 fn install_element_scope_inputs(bindings: &mut ElementBindings, width: usize) {
@@ -6137,142 +6156,122 @@ impl Builder<'_> {
     pub(super) async fn apply_application_prefixes<'a>(
         &mut self, reference: &DataReference, facts: impl Iterator<Item = (u32, &'a view::Borrow)> + Clone,
     ) -> Result<()> {
-        #[allow(dead_code)]
-        #[derive(Clone, Copy, Default, PartialEq, Eq)]
-        #[repr(u32)]
-        enum Need {
-            #[default]
-            Start, Binding, Resource, Scope, Descend, Publish, Commit, Complete,
-        }
+        unsafe { self.world.call(self.apply_application_write(reference, ApplicationWriteResult::Prefixes(facts))).await }
+    }
 
-        #[derive(Clone, Copy)]
-        #[repr(C)]
-        struct Cursor {
-            binding: usize, resource: usize, scope: usize, parent: usize,
-            need: Need, action: DatasetModelAction,
-        }
+    pub(super) async fn apply_application_dataset_model(&mut self, reference: &DataReference, model: ElementFacts) -> Result<()> {
+        let input = ApplicationWriteResult::<std::iter::Empty<(u32, &view::Borrow)>>::Elements(&model);
+        unsafe { self.world.call(self.apply_application_write(reference, input)).await }
+    }
 
-        #[derive(Clone, Copy, Default)]
-        #[repr(C)]
-        struct Facts {
-            bindings: usize, resources: usize, scopes: usize, parents: usize,
-            exact: u32, minimum: u32, maximum: u32,
-        }
-
-        unsafe extern "C" {
-            #[link_name = "bootstrap.source_writes::application_prefix_step"]
-            fn application_prefix_step(previous: Cursor, facts: Facts) -> Cursor;
-        }
-
+    async fn apply_application_write<'a, I>(
+        &mut self, reference: &DataReference, incoming: ApplicationWriteResult<'a, I>,
+    ) -> Result<()>
+    where I: Iterator<Item = (u32, &'a view::Borrow)> + Clone {
+        let strict = matches!(incoming, ApplicationWriteResult::Prefixes(_));
         let resource = view::resource_borrow_ref(&reference.data);
         let names = self.env.keys().cloned().collect::<Vec<_>>();
-        let mut input = Facts { bindings: names.len(), ..Facts::default() };
-        let mut cursor = Cursor { binding: 0, resource: 0, scope: 0, parent: 0,
-            need: Need::Start, action: DatasetModelAction::Merge };
+        let mut input = DatasetWriteFacts {
+            bindings: names.len(), projected: if strict { 0 } else { reference.projection.len() },
+            ..DatasetWriteFacts::default()
+        };
+        let mut cursor = DatasetWriteCursor { binding: 0, resource: 0, scope: 0, parent: 0,
+            need: DatasetWriteNeed::Start, action: DatasetModelAction::Merge, precise: 0 };
         let mut written = None;
         let mut scopes = Vec::new();
         loop {
-            cursor = unsafe { application_prefix_step(cursor, input) };
+            cursor = unsafe { application_dataset_write_step(cursor, input) };
             match cursor.need {
-                Need::Binding => input.resources = binding_element_count(&self.env[&names[cursor.binding]]),
-                Need::Resource => {
+                DatasetWriteNeed::Binding => input.resources = binding_element_count(&self.env[&names[cursor.binding]]),
+                DatasetWriteNeed::Resource => {
                     let binding = written.as_ref().unwrap_or_else(|| &self.env[&names[cursor.binding]]);
                     scopes = binding_element_data(binding, cursor.resource).map_or_else(Vec::new, |data| {
                         self.application_element_scopes(&reference.sources, &resource, data, (&self.path, &self.env))
                     });
                     input.scopes = scopes.len();
                 }
-                Need::Scope => {
+                DatasetWriteNeed::Scope => {
                     let (path, exact, _) = &scopes[cursor.scope];
                     input.parents = path.len();
                     input.exact = u32::from(*exact);
                     let binding = written.get_or_insert_with(|| self.env[&names[cursor.binding]].clone());
-                    let mut data = binding_element_data_mut(binding, cursor.resource).unwrap();
-                    cursor = unsafe { application_prefix_step(cursor, input) };
-                    while cursor.need == Need::Descend {
-                        unsafe { self.world.call(self.expand_current_element_facts(data)).await }?;
+                    let mut data = binding_element_data_mut(binding, cursor.resource);
+                    cursor = unsafe { application_dataset_write_step(cursor, input) };
+                    while cursor.need == DatasetWriteNeed::Descend {
+                        let parent = data.take().unwrap();
+                        unsafe { self.world.call(self.expand_current_element_facts(parent)).await }?;
                         if cursor.action != DatasetModelAction::Merge {
-                            input.minimum = data.length.minimum();
-                            input.maximum = data.length.maximum();
+                            input.minimum = parent.length.minimum();
+                            input.maximum = parent.length.maximum();
                         }
-                        data = model_data_mut(data.elements.known_mut(), &path[cursor.parent]).unwrap();
-                        cursor = unsafe { application_prefix_step(cursor, input) };
+                        data = model_data_mut(parent.elements.known_mut(), &path[cursor.parent]);
+                        if strict { data = Some(data.unwrap()); }
+                        input.present = u32::from(data.is_some());
+                        cursor = unsafe { application_dataset_write_step(cursor, input) };
                     }
-                    let when = if cursor.action == DatasetModelAction::Replace { bounds::Clause::default() }
-                        else { bounds::Clause::impossible() };
-                    for (word, fact) in facts.clone() {
-                        data.prefixes.field(word).union_restricted(fact, &when);
+                    let Some(data) = data else { continue; };
+                    match &incoming {
+                        ApplicationWriteResult::Prefixes(facts) => {
+                            let when = if cursor.action == DatasetModelAction::Replace { bounds::Clause::default() }
+                                else { bounds::Clause::impossible() };
+                            for (word, fact) in facts.clone() {
+                                data.prefixes.field(word).union_restricted(fact, &when);
+                            }
+                        }
+                        ApplicationWriteResult::Elements(model) => {
+                            unsafe { self.world.call(self.publish_application_dataset_model(
+                                reference, data, model, cursor, path.len(),
+                            )).await }?;
+                        }
                     }
                 }
-                Need::Commit => {
+                DatasetWriteNeed::Commit => {
                     if let Some(binding) = written.take() {
                         self.env.insert(names[cursor.binding].clone(), binding);
                     }
                 }
-                Need::Complete => return Ok(()),
-                Need::Start | Need::Descend | Need::Publish => unreachable!(),
+                DatasetWriteNeed::Complete => return Ok(()),
+                DatasetWriteNeed::Start | DatasetWriteNeed::Descend |
+                DatasetWriteNeed::Publish | DatasetWriteNeed::Discard => unreachable!(),
             }
         }
     }
-    pub(super) async fn apply_application_dataset_model(&mut self, reference: &DataReference, model: ElementFacts) -> Result<()> {
-        let resource = view::resource_borrow(&reference.data);
-        let names = self.env.keys().cloned().collect::<Vec<_>>();
-        for name in names {
-            let mut binding = self.env[&name].clone();
-            for index in 0..binding_element_count(&binding) {
-                let Some(root) = binding_element_data_mut(&mut binding, index) else { continue; };
-                let scopes = self.application_element_scopes(&reference.sources, &resource, root, (&self.path, &self.env));
-                let scope_count = scopes.len();
-                for (scope, exact, _) in scopes {
-                    let parents = scope.len();
-                    let write = unsafe { dataset_model_write(scope_count, u32::from(exact), reference.projection.len()) };
-                    let mut action = write.action;
-                    let mut selected_data = Some(&mut *root);
-                    for fields in scope {
-                        let Some(parent) = selected_data else { break; };
-                        unsafe { self.world.call(self.expand_current_element_facts(parent)).await }?;
-                        if action != DatasetModelAction::Merge {
-                            action = unsafe { limit_dataset_model_write(action, parent.length.minimum(), parent.length.maximum()) };
-                        }
-                        selected_data = model_data_mut(parent.elements.known_mut(), &fields);
-                    }
-                    let Some(data) = selected_data else { continue; };
-                    if action == DatasetModelAction::Replace {
-                        data.elements = model.clone().map(
-                            &mut |value| self.capture_element_model(data, &reference.projection, *value, None),
-                            &mut |when| when,
-                        );
-                        continue;
-                    }
 
-                    let incoming = unsafe { self.world.call(self.element_model(reference.element_layout().1, &model,
-                        (&reference.residency, &reference.projection), self.scope.span())).await }?;
-                    let mut fresh = self.capture_element_model(data, &reference.projection, *incoming, None);
-                    if data.elements.known().is_none() {
-                        data.elements = ElementFacts::Known(unsafe { self.world.call(self.element_model(
-                            &data.ty, &data.elements, (&data.residency, &[]), self.scope.span())).await }?);
-                    }
-                    let stored = data.elements.known_mut().unwrap();
-                    if action == DatasetModelAction::Merge {
-                        let qualifier = if write.precise != 0 {
-                            bounds::Condition::constant(true)
-                        } else {
-                            bounds::Condition::default()
-                        };
-                        let selection = self.element_selection(reference.data.place.as_ref(), 1, parents, |_, _, _| {});
-                        let selected = qualifier.logical(
-                            selection.map(|selection| selection.condition()).unwrap_or_default(), false,
-                        );
-                        let incoming = fresh.clone();
-                        let previous = self.projected_element_model(stored, &reference.projection);
-                        fresh.join(previous.as_ref().clone(), true, None);
-                        residency::select_elements(&mut fresh, &incoming, previous.as_ref(), &selected, parents + 1);
-                    }
-                    self.replace_element_model(stored, &reference.projection, *fresh);
-                }
-            }
-            self.env.insert(name, binding);
+    async fn publish_application_dataset_model(&mut self, reference: &DataReference, data: &mut Data,
+        model: &ElementFacts, write: DatasetWriteCursor, parents: usize) -> Result<()> {
+        if write.action == DatasetModelAction::Replace {
+            data.elements = model.clone().map(
+                &mut |value| self.capture_element_model(data, &reference.projection, *value, None),
+                &mut |when| when,
+            );
+            return Ok(());
         }
+
+        let incoming = unsafe { self.world.call(self.element_model(reference.element_layout().1, model,
+            (&reference.residency, &reference.projection), self.scope.span())).await }?;
+        let mut fresh = self.capture_element_model(data, &reference.projection, *incoming, None);
+        if data.elements.known().is_none() {
+            data.elements = ElementFacts::Known(unsafe { self.world.call(self.element_model(
+                &data.ty, &data.elements, (&data.residency, &[]), self.scope.span())).await }?);
+        }
+        let stored = data.elements.known_mut().unwrap();
+        if write.action == DatasetModelAction::Merge {
+            let qualifier = if write.precise != 0 {
+                bounds::Condition::constant(true)
+            } else {
+                bounds::Condition::default()
+            };
+            let selection = self.element_selection(reference.data.place.as_ref(), 1, parents, |_, _, _| {});
+            let selected = qualifier.logical(
+                selection.map(|selection| selection.condition()).unwrap_or_default(), false,
+            );
+            let incoming = fresh.clone();
+            let original = self.projected_element_model(stored, &reference.projection);
+            let previous = original.as_ref();
+            fresh.join(previous.clone(), true, None);
+            residency::select_elements(&mut fresh, &incoming, previous, &selected, parents + 1);
+        }
+        self.replace_element_model(stored, &reference.projection, *fresh);
         Ok(())
     }
 }

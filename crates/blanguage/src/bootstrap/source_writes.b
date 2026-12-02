@@ -1676,55 +1676,50 @@ extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, 
     return complete(context) == 0 ? 1 : 0;
 }
 
-ApplicationPrefixCursor next_application_prefix_resource(ApplicationPrefixCursor previous, usize resources) on cpu {
-    ApplicationPrefixCursor cursor = previous;
+DatasetWriteCursor next_dataset_write_resource(DatasetWriteCursor previous, usize resources) on cpu {
+    DatasetWriteCursor cursor = previous;
     cursor.resource += 1u64;
-    cursor.need = cursor.resource < resources ? ApplicationPrefixNeed::Resource : ApplicationPrefixNeed::Commit;
+    cursor.need = cursor.resource < resources ? DatasetWriteNeed::Resource : DatasetWriteNeed::Commit;
     return cursor;
 }
 
-extern "C" ApplicationPrefixCursor application_prefix_step(ApplicationPrefixCursor previous,
-        ApplicationPrefixFacts facts) on cpu {
-    ApplicationPrefixCursor cursor = previous;
-    if (cursor.need == ApplicationPrefixNeed::Start || cursor.need == ApplicationPrefixNeed::Commit) {
-        if (cursor.need == ApplicationPrefixNeed::Commit) { cursor.binding += 1u64; }
-        cursor.need = cursor.binding < facts.bindings ? ApplicationPrefixNeed::Binding : ApplicationPrefixNeed::Complete;
+extern "C" DatasetWriteCursor application_dataset_write_step(DatasetWriteCursor previous,
+        DatasetWriteFacts facts) on cpu {
+    DatasetWriteCursor cursor = previous;
+    if (cursor.need == DatasetWriteNeed::Start || cursor.need == DatasetWriteNeed::Commit) {
+        if (cursor.need == DatasetWriteNeed::Commit) { cursor.binding += 1u64; }
+        cursor.need = cursor.binding < facts.bindings ? DatasetWriteNeed::Binding : DatasetWriteNeed::Complete;
         return cursor;
     }
-    if (cursor.need == ApplicationPrefixNeed::Binding) {
+    if (cursor.need == DatasetWriteNeed::Binding) {
         cursor.resource = 0u64;
-        cursor.need = facts.resources != 0u64 ? ApplicationPrefixNeed::Resource : ApplicationPrefixNeed::Commit;
+        cursor.need = facts.resources != 0u64 ? DatasetWriteNeed::Resource : DatasetWriteNeed::Commit;
         return cursor;
     }
-    if (cursor.need == ApplicationPrefixNeed::Resource) {
-        if (facts.scopes == 0u64) { return next_application_prefix_resource(cursor, facts.resources); }
+    if (cursor.need == DatasetWriteNeed::Resource) {
+        if (facts.scopes == 0u64) { return next_dataset_write_resource(cursor, facts.resources); }
         cursor.scope = 0u64;
-        cursor.need = ApplicationPrefixNeed::Scope;
+        cursor.need = DatasetWriteNeed::Scope;
         return cursor;
     }
-    if (cursor.need == ApplicationPrefixNeed::Scope) {
-        cursor.action = dataset_model_write(facts.scopes, facts.exact, 0u64).action;
+    if (cursor.need == DatasetWriteNeed::Scope) {
+        cursor.precise = u32(facts.scopes == 1u64 && facts.exact != 0);
+        cursor.action = cursor.precise == 0 ? DatasetModelAction::Merge :
+            facts.projected == 0u64 ? DatasetModelAction::Replace : DatasetModelAction::Project;
         cursor.parent = 0u64;
-    } else if (cursor.need == ApplicationPrefixNeed::Descend) {
-        if (cursor.action != DatasetModelAction::Merge) {
-            cursor.action = limit_dataset_model_write(cursor.action, facts.minimum, facts.maximum);
+    } else if (cursor.need == DatasetWriteNeed::Descend) {
+        if (facts.present == 0) {
+            cursor.need = DatasetWriteNeed::Discard;
+            return cursor;
         }
+        if (facts.minimum != 1 || facts.maximum != 1) { cursor.action = DatasetModelAction::Merge; }
         cursor.parent += 1u64;
-    } else if (cursor.need == ApplicationPrefixNeed::Publish) {
+    } else if (cursor.need == DatasetWriteNeed::Publish || cursor.need == DatasetWriteNeed::Discard) {
         cursor.scope += 1u64;
-        if (cursor.scope >= facts.scopes) { return next_application_prefix_resource(cursor, facts.resources); }
-        cursor.need = ApplicationPrefixNeed::Scope;
+        if (cursor.scope >= facts.scopes) { return next_dataset_write_resource(cursor, facts.resources); }
+        cursor.need = DatasetWriteNeed::Scope;
         return cursor;
     }
-    cursor.need = cursor.parent < facts.parents ? ApplicationPrefixNeed::Descend : ApplicationPrefixNeed::Publish;
+    cursor.need = cursor.parent < facts.parents ? DatasetWriteNeed::Descend : DatasetWriteNeed::Publish;
     return cursor;
-}
-
-extern "C" DatasetModelWrite dataset_model_write(usize scopes, u32 exact, usize projected) on cpu {
-    if (scopes != 1u64 || exact == 0) { return DatasetModelWrite(DatasetModelAction::Merge, 0); }
-    return DatasetModelWrite(projected == 0u64 ? DatasetModelAction::Replace : DatasetModelAction::Project, 1);
-}
-
-extern "C" DatasetModelAction limit_dataset_model_write(DatasetModelAction action, u32 minimum, u32 maximum) on cpu {
-    return minimum == 1 && maximum == 1 ? action : DatasetModelAction::Merge;
 }
