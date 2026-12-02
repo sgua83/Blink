@@ -1,6 +1,6 @@
 //! The original Value supplies fields, and the original Proof owns each result.
 use super::*;
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr::{self, NonNull}};
 
 type Slot = *mut c_void;
 
@@ -8,31 +8,60 @@ type Slot = *mut c_void;
 enum CaptureKind { Full, Selected, Append, Returned }
 
 #[repr(u32)]
-enum ConditionSource { Missing, Stored, Derived }
+enum Storage { Project = 1, ProjectAddress = 2 }
 
 #[repr(u32)]
-enum Storage { None, Project, ProjectAddress, ConditionsOnly }
-
-#[repr(u32)]
-enum Preparation { PreserveStorage, PreserveReturn, AlignAddresses }
+enum Preparation { PreserveStorage, PreserveReturn, AlignAddresses, Project }
 
 #[repr(C)]
 struct Capture<'a> {
     value: &'a Value,
     ranges: &'a mut Vec<ScalarRanges>,
     nonzero: &'a mut Vec<bool>,
-    conditions: &'a mut ConditionSlots,
     domains: &'a mut Vec<Domains>,
     views: &'a mut Vec<view::Borrow>,
     addresses: &'a mut Vec<Option<address::Identity>>,
 }
 
 #[repr(C)]
-struct Input {
+struct Source {
     origins: *const OriginRows,
-    output_origins: *mut OriginRows,
     registers: *const Reg,
     registers_count: usize,
+    ranges: *const ScalarRanges,
+    range_count: usize,
+    nonzero: *const bool,
+    nonzero_count: usize,
+    domains: *const Domains,
+    domain_count: usize,
+    conditions: *const ConditionSlots,
+    constants: *const Bits,
+}
+
+impl Source {
+    fn borrow(value: &Value) -> Self {
+        let proof = &value.proof;
+        Self {
+            origins: &proof.origins,
+            registers: value.regs.as_ptr(),
+            registers_count: value.regs.len(),
+            ranges: proof.ranges.as_ptr(),
+            range_count: proof.ranges.len(),
+            nonzero: proof.nonzero.as_ptr(),
+            nonzero_count: proof.nonzero.len(),
+            domains: proof.domains.as_ptr(),
+            domain_count: proof.domains.len(),
+            conditions: &proof.conditions,
+            constants: value.constant.as_ref().map_or(ptr::null(), |bits| bits.as_ptr()),
+        }
+    }
+}
+
+#[repr(C)]
+struct Input {
+    source: Source,
+    output_origins: *mut OriginRows,
+    output_conditions: *mut ConditionSlots,
     indices: *const usize,
     selected_count: usize,
     selected_width: usize,
@@ -41,81 +70,80 @@ struct Input {
 }
 
 #[repr(C)]
+struct Lengths {
+    ranges: usize,
+    nonzero: usize,
+    domains: usize,
+}
+
+#[repr(C)]
+struct Output {
+    ranges: *mut ScalarRanges,
+    nonzero: *mut bool,
+    domains: *mut Domains,
+}
+
+#[repr(C)]
 struct Host {
-    scalar: unsafe extern "C" fn(Slot, usize) -> u32,
-    prepare: unsafe extern "C" fn(Slot, Preparation, usize),
-    row: unsafe extern "C" fn(Slot, usize, ConditionSource, Storage),
+    scalar: unsafe extern "C" fn(Slot, usize) -> *const Scalar,
+    prepare: unsafe extern "C" fn(Slot, Preparation, usize, Lengths) -> Output,
+    storage: unsafe extern "C" fn(Slot, usize, Storage),
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.value_proof_capture::value_condition_source"]
-    fn condition_source(scalar: u32) -> ConditionSource;
+    #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
+    fn capture_condition(source: Source, component: usize, scalar: &Scalar) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
-    fn capture(context: Slot, input: Input, kind: CaptureKind, host: Host);
-}
-
-fn read_condition(value: &Value, component: usize, source: ConditionSource) -> Option<SharedCondition> {
-    match source {
-        ConditionSource::Missing => None,
-        ConditionSource::Stored => value.proof.conditions.get(component).cloned().flatten(),
-        ConditionSource::Derived => Some(Condition::component(value, component).shared()),
-    }
+    fn capture(context: Slot, input: Input, kind: CaptureKind, host: Host) -> Lengths;
 }
 
 pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
-    let scalar = value.ty.components[component].0;
-    read_condition(value, component, unsafe { condition_source(scalar as u32) })
+    let scalar = &value.ty.components[component].0;
+    unsafe { capture_condition(Source::borrow(value), component, scalar) }.map(SharedCondition)
 }
 
-unsafe extern "C" fn scalar(context: Slot, component: usize) -> u32 {
-    unsafe { &*context.cast::<Capture<'_>>() }.value.ty.components[component].0 as u32
+unsafe extern "C" fn scalar(context: Slot, component: usize) -> *const Scalar {
+    let state = unsafe { &*context.cast::<Capture<'_>>() };
+    &state.value.ty.components[component].0
 }
 
-unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize) {
+unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize, lengths: Lengths) -> Output {
     let state = unsafe { &mut *context.cast::<Capture<'_>>() };
     let original = &state.value.proof;
     match mode {
         Preparation::AlignAddresses => state.addresses.resize_with(count, || None),
         Preparation::PreserveStorage | Preparation::PreserveReturn => {
-            state.domains.clone_from(&original.domains);
             state.views.clone_from(&original.views);
             state.addresses.clone_from(&original.addresses);
-            if matches!(mode, Preparation::PreserveReturn) {
-                state.ranges.clone_from(&original.ranges);
-                state.nonzero.clone_from(&original.nonzero);
-            }
+        }
+        Preparation::Project => {}
+    }
+    state.ranges.reserve(lengths.ranges);
+    state.nonzero.reserve(lengths.nonzero);
+    state.domains.reserve(lengths.domains);
+    unsafe {
+        Output {
+            ranges: state.ranges.as_mut_ptr().add(state.ranges.len()),
+            nonzero: state.nonzero.as_mut_ptr().add(state.nonzero.len()),
+            domains: state.domains.as_mut_ptr().add(state.domains.len()),
         }
     }
 }
 
-unsafe extern "C" fn row(context: Slot, component: usize, condition: ConditionSource, storage: Storage) {
+unsafe extern "C" fn storage(context: Slot, component: usize, mode: Storage) {
     let state = unsafe { &mut *context.cast::<Capture<'_>>() };
     let value = state.value;
-    if !matches!(storage, Storage::ConditionsOnly) {
-        let (range, nonzero) = if matches!(condition, ConditionSource::Missing) {
-            (ScalarRanges::default(), false)
-        } else {
-            value.component_numeric_facts(component)
-        };
-        state.ranges.push(range);
-        state.nonzero.push(nonzero);
-    }
-    state.conditions.push(read_condition(value, component, condition));
-    if matches!(storage, Storage::Project | Storage::ProjectAddress) {
-        state.domains.push(value.proof.domains(component).into_owned());
-        state.views.push(value.proof.view_borrow(component));
-    }
-    if matches!(storage, Storage::ProjectAddress) {
+    state.views.push(value.proof.view_borrow(component));
+    if matches!(mode, Storage::ProjectAddress) {
         state.addresses.push(value.proof.addresses.get(component).cloned().flatten());
     }
 }
 
 fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize], width: usize) {
     let input = Input {
-        origins: &value.proof.origins,
+        source: Source::borrow(value),
         output_origins: &mut output.origins,
-        registers: value.regs.as_ptr(),
-        registers_count: value.regs.len(),
+        output_conditions: &mut output.conditions,
         indices: indices.as_ptr(),
         selected_count: indices.len(),
         selected_width: width,
@@ -123,9 +151,14 @@ fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize]
         output_addresses: u32::from(!output.addresses.is_empty()),
     };
     let mut state = Capture { value, ranges: &mut output.ranges, nonzero: &mut output.nonzero,
-        conditions: &mut output.conditions, domains: &mut output.domains, views: &mut output.views,
-        addresses: &mut output.addresses };
-    unsafe { capture(ptr::from_mut(&mut state).cast(), input, kind, Host { scalar, prepare, row }); }
+        domains: &mut output.domains, views: &mut output.views, addresses: &mut output.addresses };
+    unsafe {
+        let lengths = capture(ptr::from_mut(&mut state).cast(), input, kind, Host { scalar, prepare, storage });
+        // Blink initializes the appended portion of each native buffer before returning.
+        state.ranges.set_len(state.ranges.len() + lengths.ranges);
+        state.nonzero.set_len(state.nonzero.len() + lengths.nonzero);
+        state.domains.set_len(state.domains.len() + lengths.domains);
+    }
 }
 
 pub(super) fn full(value: &Value) -> Proof {
@@ -141,9 +174,6 @@ pub(super) fn selected(value: &Value, indices: &[usize], width: usize) -> Proof 
 }
 
 pub(super) fn append(output: &mut Proof, value: &Value) {
-    let count = value.regs.len();
-    output.ranges.reserve(count);
-    output.nonzero.reserve(count);
     write(value, output, CaptureKind::Append, &[], 0);
 }
 

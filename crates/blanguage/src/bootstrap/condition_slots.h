@@ -43,6 +43,7 @@ extern "C" void bind_common_value_conditions(ProofConditionType shape,CommonCond
     CommonConditionOperand right,address outputs) on cpu requires nonzero(shape.scalar);
 extern "C" ProofConditionCases select_condition_cases(ProofConditionCases branch,ProofConditionCases yes,ProofConditionCases no) on cpu;
 extern "C" ProofConditionCases common_condition_terms(ProofConditionCases first,address terms,usize count) on cpu;
+address condition_field(address slots,usize component) on cpu;
 extern "C" ProofConditionCases read_condition_cases(ProofConditionOperand operand,usize component) on cpu;
 extern "C" void join_condition_slots(address output,usize width,ModeledConditionOperand left,
     ModeledConditionOperand right,ProofConditionCases branch) on cpu
