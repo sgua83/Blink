@@ -2257,20 +2257,20 @@ address rename_output_node(address memo,address original,SourceNode node,address
 
 struct OutputRenameFrame { address payload; u32 expanded; };
 
-address rename_graph_root(inout ContractClauseMemo results,address root,address bindings,inout TraversalStack stack) on cpu {
-    let memo = address_of(results);
-    stack_push(stack,OutputRenameFrame(root,0));
-    while (stack.length != 0u64) {
-        let frame = stack_pop<OutputRenameFrame>(stack);
+address rename_graph_root(inout OutputRenaming renaming,address root,address bindings) on cpu {
+    let memo = address_of(renaming.memo);
+    stack_push(renaming.stack,OutputRenameFrame(root,0));
+    while (renaming.stack.length != 0u64) {
+        let frame = stack_pop<OutputRenameFrame>(renaming.stack);
         let original = frame.payload;
         let key = address_bits(original);
         if (contract_memo_emitted(memo,key,0) != address()) { continue; }
         let node = clause_source(address_of(original));
         if (frame.expanded == 0 && node.kind >= 2) {
-            stack_push(stack,OutputRenameFrame(original,1));
-            stack_push(stack,OutputRenameFrame(unsafe_position<address>(node.right),0));
-            if (node.kind == 4) { stack_push(stack,OutputRenameFrame(unsafe_position<address>(node.no),0)); }
-            stack_push(stack,OutputRenameFrame(unsafe_position<address>(node.left),0));
+            stack_push(renaming.stack,OutputRenameFrame(original,1));
+            stack_push(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.right),0));
+            if (node.kind == 4) { stack_push(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.no),0)); }
+            stack_push(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.left),0));
             continue;
         }
         let result = rename_output_node(memo,original,node,bindings);
@@ -2279,30 +2279,44 @@ address rename_graph_root(inout ContractClauseMemo results,address root,address 
     return contract_memo_emitted(memo,address_bits(root),1);
 }
 
-extern "C" void rename_output_graph(address context,address bindings,OutputRenameHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.emit) {
+OutputRenaming begin_output_renaming() on cpu {
     let empty = IdentityTable(address(),0u64,0u64);
-    ContractClauseMemo results = ContractClauseMemo(empty,empty,empty);
-    let memo = address_of(results);
-    TraversalStack stack = TraversalStack(address(),0u64,0u64);
-    while (true) {
-        let root = host.root(context);
-        if (root == address()) { break; }
-        host.emit(context,rename_graph_root(results,unsafe_position<address>(root),bindings,stack));
+    return OutputRenaming(ContractClauseMemo(empty,empty,empty),TraversalStack(address(),0u64,0u64));
+}
+
+void finish_output_renaming(inout OutputRenaming renaming) on cpu {
+    traversal_stack_drop(renaming.stack);
+    drop_contract_clause_memo(address_of(renaming.memo));
+}
+
+address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu {
+    let renamed_no = rename_graph_root(renaming,no,bindings);
+    let renamed_yes = rename_graph_root(renaming,yes,bindings);
+    return clause_pair(StoredClauseKind::Condition,0,renamed_no,renamed_yes);
+}
+
+extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu {
+    OutputRenaming renaming = begin_output_renaming();
+    let has_bindings = unsafe_position<OrderedTree>(bindings).count != 0u64;
+    usize index = 0u64;
+    while (index < roots.count) {
+        let entry = stack_slot(roots.data,index,size_of<address>());
+        let slot = roots.layout == OutputClauseLayout::References ? unsafe_position<address>(entry) : entry;
+        let root = unsafe_position<address>(slot);
+        address result = root;
+        if (has_bindings) { result = rename_graph_root(renaming,root,bindings); }
+        else { clause_retain(result); }
+        unsafe_position<address>(stack_slot(output,index,size_of<address>())) = result;
+        index += 1u64;
     }
-    traversal_stack_drop(stack);
-    drop_contract_clause_memo(memo);
+    finish_output_renaming(renaming);
 }
 
 address rename_output_condition(address no,address yes,address bindings) on cpu {
-    let empty = IdentityTable(address(),0u64,0u64);
-    ContractClauseMemo results = ContractClauseMemo(empty,empty,empty);
-    TraversalStack stack = TraversalStack(address(),0u64,0u64);
-    let renamed_no = rename_graph_root(results,no,bindings,stack);
-    let renamed_yes = rename_graph_root(results,yes,bindings,stack);
-    traversal_stack_drop(stack);
-    drop_contract_clause_memo(address_of(results));
-    return clause_pair(StoredClauseKind::Condition,0,renamed_no,renamed_yes);
+    OutputRenaming renaming = begin_output_renaming();
+    let result = rename_output_pair(renaming,no,yes,bindings);
+    finish_output_renaming(renaming);
+    return result;
 }
 
 

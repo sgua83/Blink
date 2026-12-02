@@ -4,6 +4,9 @@ extern "C" void condition_slots_push(address owner,address payload) on cpu;
 extern "C" void condition_slots_resize(address owner,usize width) on cpu;
 extern "C" void condition_slots_clear(address owner) on cpu;
 extern "C" void condition_slots_copy(address original,address result) on cpu;
+extern "C" void rename_condition_slots(address output,address original,address bindings) on cpu;
+extern "C" void rename_captured_conditions(address output,usize width,address context,
+    cfn<address,address,usize> capture,address bindings) on cpu requires nonzero(capture);
 extern "C" void condition_slots_set(address owner,usize index,address payload) on cpu;
 extern "C" void condition_slots_replace_field(address output,usize index,address original,usize source) on cpu;
 extern "C" void condition_slots_move_field(address output,usize index,address original,usize source) on cpu;

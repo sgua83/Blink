@@ -219,6 +219,37 @@ ProofConditionCases borrowed_condition_cases(address payload) on cpu {
     return ProofConditionCases(unsafe_position<address>(view.left),unsafe_position<address>(view.right));
 }
 
+extern "C" void rename_condition_slots(address output,address original,address bindings) on cpu {
+    OutputRenaming renaming=begin_output_renaming();
+    usize index=0u64;
+    let width=unsafe_position<OrderedTree>(original).count;
+    while(index<width){
+        let payload=unsafe_position<address>(slot_at(original,index));
+        address result=address();
+        if(payload!=address()){
+            let cases=borrowed_condition_cases(payload);
+            result=rename_output_pair(renaming,cases.no,cases.yes,bindings);
+        }
+        condition_slots_push(output,result);
+        index+=1u64;
+    }
+    finish_output_renaming(renaming);
+}
+
+extern "C" void rename_captured_conditions(address output,usize width,address context,
+    cfn<address,address,usize> capture,address bindings) on cpu requires nonzero(capture) {
+    OrderedTree captured=OrderedTree(address(),0u64,0u64,0u64);
+    let slots=address_of(captured);
+    usize index=0u64;
+    while(index<width){
+        condition_slots_push(slots,capture(context,index));
+        index+=1u64;
+    }
+    // The memo keys refer to the captured roots until every slot has been renamed.
+    rename_condition_slots(output,slots,bindings);
+    condition_slots_clear(slots);
+}
+
 address share_condition_cases(ProofConditionCases cases) on cpu {
     clause_retain(cases.no);
     clause_retain(cases.yes);

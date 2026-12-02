@@ -182,70 +182,50 @@ unsafe fn context<'a, 'b>(slot: Slot) -> &'a mut Context<'b> {
     unsafe { &mut *slot.cast::<Context<'b>>() }
 }
 
-// Source roots stay borrowed during the synchronous native walk.
-struct OutputRename<'a, 'out> {
-    roots: &'out mut dyn Iterator<Item = (usize, &'a Clause)>,
-    emit: &'out mut dyn FnMut(usize, Clause),
-    output_index: usize,
-}
-
-unsafe extern "C" fn output_root(slot: Slot) -> Borrowed {
-    let ctx = unsafe { &mut *slot.cast::<OutputRename<'_, '_>>() };
-    let Some((index, root)) = ctx.roots.next() else { return ptr::null(); };
-    ctx.output_index = index;
-    ptr::from_ref(root).cast()
-}
-
-unsafe extern "C" fn output_emit(slot: Slot, result: std::ptr::NonNull<super::StoredClause>) {
-    let ctx = unsafe { &mut *slot.cast::<OutputRename<'_, '_>>() };
-    (ctx.emit)(ctx.output_index, Clause(result));
+#[repr(u32)]
+enum OutputClauseLayout {
+    Contiguous,
+    References,
 }
 
 #[repr(C)]
-struct OutputRenameHost {
-    root: unsafe extern "C" fn(Slot) -> Borrowed,
-    emit: unsafe extern "C" fn(Slot, std::ptr::NonNull<super::StoredClause>),
+struct OutputClauseSpan {
+    data: Borrowed,
+    count: usize,
+    layout: OutputClauseLayout,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::rename_output_graph"]
-    fn rename_output_graph(slot: Slot, bindings: &OutputBindings, host: OutputRenameHost);
+    #[link_name = "bootstrap.condition_graph::rename_output_clauses"]
+    fn rename_output_clauses(output: *mut Clause, roots: OutputClauseSpan, bindings: &OutputBindings);
+    #[link_name = "bootstrap.condition_slots::rename_condition_slots"]
+    fn rename_condition_slots(output: &mut ConditionSlots, original: &ConditionSlots, bindings: &OutputBindings);
+    #[link_name = "bootstrap.condition_slots::rename_captured_conditions"]
+    fn rename_captured_conditions(output: &mut ConditionSlots, width: usize, context: Borrowed,
+        capture: unsafe extern "C" fn(Borrowed, usize) -> Slot, bindings: &OutputBindings);
 }
-
 
 pub(super) fn rename_outputs(roots: &[Clause], bindings: &OutputBindings) -> Vec<Clause> {
-    collect_output_roots(roots.iter(), bindings)
+    collect_output_roots(OutputClauseSpan {
+        data: roots.as_ptr().cast(), count: roots.len(), layout: OutputClauseLayout::Contiguous,
+    }, bindings)
 }
 
-fn collect_output_roots<'a>(
-    roots: impl ExactSizeIterator<Item = &'a Clause>,
-    bindings: &'a OutputBindings,
-) -> Vec<Clause> {
-    let mut outputs = Vec::with_capacity(roots.len());
-    rename_output_roots(roots.enumerate(), bindings, |_, result| outputs.push(result));
+fn collect_output_roots(roots: OutputClauseSpan, bindings: &OutputBindings) -> Vec<Clause> {
+    let count = roots.count;
+    let mut outputs = Vec::with_capacity(count);
+    unsafe {
+        rename_output_clauses(outputs.as_mut_ptr(), roots, bindings);
+        outputs.set_len(count);
+    }
     outputs
 }
 
 impl Clause {
     pub(in crate::check) fn output_edge_conditions(roots: &[&Self], bindings: &OutputBindings) -> Vec<Self> {
-        if bindings.is_empty() {
-            return roots.iter().copied().cloned().collect();
-        }
-        collect_output_roots(roots.iter().copied(), bindings)
-    }
-}
-
-fn rename_output_roots<'a>(
-    mut roots: impl Iterator<Item = (usize, &'a Clause)>,
-    bindings: &'a OutputBindings,
-    mut emit: impl FnMut(usize, Clause),
-) {
-    let mut ctx = OutputRename { roots: &mut roots, emit: &mut emit, output_index: 0 };
-    unsafe {
-        rename_output_graph(
-            ptr::from_mut(&mut ctx).cast(), bindings,
-            OutputRenameHost { root: output_root, emit: output_emit },
-        );
+        collect_output_roots(OutputClauseSpan {
+            data: roots.as_ptr().cast(), count: roots.len(), layout: OutputClauseLayout::References,
+        }, bindings)
     }
 }
 
@@ -310,37 +290,22 @@ unsafe extern "C" fn bind_output_domains(slot: Slot, component: usize) {
     }).collect());
 }
 
-unsafe extern "C" fn bind_output_conditions(slot: Slot) {
-    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
-    if let Some(value) = ctx.capture {
-        let source: Vec<_> = (0..value.regs.len())
-            .map(|component| Proof::value_condition(value, component)).collect();
-        bind_output_condition_slots(source.iter().map(Option::as_deref), ctx.bindings, &mut ctx.result.conditions);
-    } else {
-        bind_output_condition_slots(ctx.source.conditions.iter().map(Option::as_deref),
-            ctx.bindings, &mut ctx.result.conditions);
-    }
+unsafe extern "C" fn capture_output_condition(context: Borrowed, component: usize) -> Slot {
+    let value = unsafe { &*context.cast::<Value>() };
+    Proof::value_condition(value, component).map_or(ptr::null_mut(), super::SharedCondition::into_raw)
 }
 
-fn bind_output_condition_slots<'a>(
-    source: impl ExactSizeIterator<Item = Option<&'a Condition>>,
-    bindings: &'a OutputBindings,
-    output: &mut ConditionSlots,
-) {
-    let width = source.len();
-    let roots = source.enumerate()
-        .filter_map(|(index, condition)| condition.map(|condition| (index, &condition.cases)))
-        .flat_map(|(index, cases)| cases.iter().map(move |case| (index, case)));
-    let mut first = None;
-    rename_output_roots(roots, bindings, |index, case| {
-        if let Some(first) = first.take() {
-            output.resize(index);
-            output.push(Some(Condition { cases: [first, case] }.shared()));
+unsafe extern "C" fn bind_output_conditions(slot: Slot) {
+    let ctx = unsafe { &mut *slot.cast::<ProofOutput<'_>>() };
+    let output = &mut ctx.result.conditions;
+    unsafe {
+        if let Some(value) = ctx.capture {
+            rename_captured_conditions(output, value.regs.len(), ptr::from_ref(value).cast(),
+                capture_output_condition, ctx.bindings);
         } else {
-            first = Some(case);
+            rename_condition_slots(output, &ctx.source.conditions, ctx.bindings);
         }
-    });
-    output.resize(width);
+    }
 }
 
 pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, bindings: &OutputBindings) -> Proof {

@@ -294,12 +294,13 @@ struct CallFactCase {address original;u32 empty;};
 struct CallFactCommon {address source;address from;address low;address extended;address to;};
 struct CallFactConverted {u64 lower;u64 upper;u32 contains_zero;u32 known;u64 value;};
 struct CallFactOrigin {address original;u32 element;};
-struct OutputRenameHost {
-    cfn<address,address> root;
-    cfn<void,address,address> emit;
-};
-extern "C" void rename_output_graph(address context,address bindings,OutputRenameHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.emit);
+enum OutputClauseLayout:u32 { Contiguous=0; References=1; };
+struct OutputClauseSpan { address data; usize count; OutputClauseLayout layout; };
+struct OutputRenaming { ContractClauseMemo memo; TraversalStack stack; };
+OutputRenaming begin_output_renaming() on cpu;
+void finish_output_renaming(inout OutputRenaming renaming) on cpu;
+address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu;
+extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu;
 address rename_output_condition(address no,address yes,address bindings) on cpu;
 
 
