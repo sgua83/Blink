@@ -8,7 +8,7 @@ mod coff;
 pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};
 pub(crate) mod stack;
 pub(crate) use coff::Reader as ObjectReader;
-pub(crate) use coff::facts::observations::Layout as CodeLayout;
+pub(crate) use coff::facts::Layout as CodeLayout;
 pub(crate) use archive::{compile as compile_archive, encode_entry as encode_entry_archive, runtime_fingerprint, runtime_libraries};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use archive::{InstalledSdk, SDK_RUNTIME};
@@ -28,7 +28,7 @@ pub(crate) struct Section<Bytes = Vec<u8>> {
     pub flags: u32,
     pub relocations: Vec<Relocation>,
     pub associated: Vec<usize>,
-    pub layout: Option<coff::facts::observations::Layout>,
+    pub layout: Option<coff::facts::Layout>,
 }
 pub(crate) enum SectionData<Bytes> {
     Initialized(Bytes),
@@ -222,7 +222,7 @@ impl Object {
     /// Executable object metadata and the attached runtime archive are outside this capture.
     /// Capture returns an error if a code section lacks its original producer layout.
     pub fn code_observations(&self) -> Result<Vec<u8>> {
-        coff::facts::observations::capture(self)
+        coff::facts::capture(self)
     }
 }
 
