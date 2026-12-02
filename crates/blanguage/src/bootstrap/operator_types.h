@@ -154,8 +154,8 @@ extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byt
     cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
 
-enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; };
-enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; };
+enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; Field=4; BorrowStride=5; };
+enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; Add32=9; };
 struct DatasetAddressIr {
     address context;
     cfn<usize,address,DatasetAddressOrigin,DatasetAddressOp,usize,usize> emit;
@@ -180,6 +180,33 @@ extern "C" SelectedComponents generate_dataset_offset(SelectedComponents base, u
 extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host) on cpu
     requires nonzero(host.ir.emit) requires nonzero(host.cpu_source)
     requires nonzero(host.acquire) requires nonzero(host.component);
+
+enum DatasetDescriptorKind:u32 { Domain=0; Handle=1; Address=2; };
+struct DatasetDescriptorAbi {
+    array<u32,4> widths; array<u32,4> offsets; u32 size; u32 alignment; u32 count; DatasetDescriptorKind kind;
+};
+extern "C" DatasetDescriptorAbi dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu;
+
+enum DatasetLayoutValueKind:u32 { Existing=0; Constant=1; Field=2; };
+struct DatasetLayoutValue { usize reg; u32 bits; DatasetLayoutValueKind kind; };
+struct DatasetFieldInput {
+    usize stride; usize offset; u32 size; u32 alignment; u32 field; u32 projected; u32 with_stride;
+};
+struct DatasetFields { DatasetLayoutValue stride; DatasetLayoutValue offset; };
+extern "C" DatasetFields generate_dataset_fields(DatasetFieldInput input, DatasetAddressIr ir) on cpu
+    requires nonzero(input.alignment) requires nonzero(ir.emit);
+
+struct DatasetDescriptorInput {
+    usize root; usize length; usize stride; usize offset;
+    u32 root_wide; u32 stride_wide; u32 needs_root_wide; u32 needs_stride_wide;
+};
+struct DatasetStorageRoot { usize reg; u32 valid; };
+struct DatasetDescriptor { array<usize,4> registers; u32 valid; };
+extern "C" DatasetDescriptor generate_dataset_descriptor(DatasetDescriptorInput input, DatasetAddressIr ir,
+    cfn<DatasetStorageRoot,address> storage_root) on cpu requires nonzero(ir.emit) requires nonzero(storage_root);
+extern "C" SelectedComponents generate_dataset_domain(usize root, usize field) on cpu;
+extern "C" SelectedComponents generate_dataset_stride_words(usize stride, DatasetAddressIr ir) on cpu
+    requires nonzero(ir.emit);
 
 // The f32 arithmetic IDs agree with binary_instruction.
 enum MatrixAction:u32 { Copy=0; Add=1; Subtract=2; Multiply=3; Divide=4; Negate=5; Constant=6; };

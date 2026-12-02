@@ -580,6 +580,69 @@ extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input
     return DatasetMemoryAddress(target.registers, zero, 0, 1);
 }
 
+extern "C" DatasetDescriptorAbi dataset_descriptor_abi(u32 access, u32 invocation, u32 domain_argument) on cpu {
+    if (domain_argument != 0) {
+        VectorLayout layout = vector(4, 4, 2u64);
+        return DatasetDescriptorAbi(array<u32,4>(4,4,0,0), array<u32,4>(0,4,0,0),
+            u32(layout.size), layout.alignment, 2, DatasetDescriptorKind::Domain);
+    }
+    if (invocation != 0 && access >= 1 && access <= 4) {
+        return DatasetDescriptorAbi(array<u32,4>(8,4,8,4), array<u32,4>(0,8,16,24), 32, 8, 4, DatasetDescriptorKind::Address);
+    }
+    VectorLayout layout = vector(4, 4, 4u64);
+    return DatasetDescriptorAbi(array<u32,4>(4,4,4,4), array<u32,4>(0,4,8,12),
+        u32(layout.size), layout.alignment, 4, DatasetDescriptorKind::Handle);
+}
+
+extern "C" DatasetFields generate_dataset_fields(DatasetFieldInput input, DatasetAddressIr ir) on cpu
+    requires nonzero(input.alignment) requires nonzero(ir.emit) {
+    DatasetAddressOrigin origin = DatasetAddressOrigin::Field;
+    DatasetLayoutValue step = DatasetLayoutValue(input.stride, 0, DatasetLayoutValueKind::Existing);
+    if (input.with_stride != 0 && input.projected == 0) {
+        u32 size = u32(natural_size(input.size, input.alignment));
+        usize index = dataset_ir(ir, origin, DatasetAddressOp::Constant32, u64(size), 0u64);
+        step = DatasetLayoutValue(index, size, DatasetLayoutValueKind::Constant);
+    }
+    DatasetLayoutValue column = DatasetLayoutValue(input.offset, 0, DatasetLayoutValueKind::Existing);
+    if (input.projected == 0) {
+        usize index = dataset_ir(ir, origin, DatasetAddressOp::Constant32, 0u64, 0u64);
+        column = DatasetLayoutValue(index, 0, DatasetLayoutValueKind::Constant);
+    }
+    if (input.field != 0) {
+        usize field = dataset_ir(ir, origin, DatasetAddressOp::Constant32, u64(input.field), 0u64);
+        usize index = dataset_ir(ir, origin, DatasetAddressOp::Add32, column.reg, field);
+        column = DatasetLayoutValue(index, 0, DatasetLayoutValueKind::Field);
+    }
+    return DatasetFields(step, column);
+}
+
+extern "C" DatasetDescriptor generate_dataset_descriptor(DatasetDescriptorInput input, DatasetAddressIr ir,
+    cfn<DatasetStorageRoot,address> storage_root) on cpu requires nonzero(ir.emit) requires nonzero(storage_root) {
+    usize root = input.root;
+    if (input.needs_root_wide != 0 && input.root_wide == 0) {
+        DatasetStorageRoot fetched = storage_root(ir.context);
+        if (fetched.valid == 0) { return DatasetDescriptor(array<usize,4>(0u64,0u64,0u64,0u64), 0); }
+        root = fetched.reg;
+    }
+    usize step = input.stride;
+    if (input.needs_stride_wide != 0 && input.stride_wide == 0) {
+        step = dataset_ir(ir, DatasetAddressOrigin::BorrowStride, DatasetAddressOp::Cast64, step, 0u64);
+    }
+    return DatasetDescriptor(array<usize,4>(root,input.length,step,input.offset), 1);
+}
+
+extern "C" SelectedComponents generate_dataset_domain(usize root, usize field) on cpu {
+    return SelectedComponents(array<usize,2>(root,field));
+}
+
+extern "C" SelectedComponents generate_dataset_stride_words(usize stride, DatasetAddressIr ir) on cpu
+    requires nonzero(ir.emit) {
+    DatasetAddressOrigin origin = DatasetAddressOrigin::BorrowStride;
+    usize wide = dataset_ir(ir, origin, DatasetAddressOp::Cast64, stride, 0u64);
+    usize width = dataset_ir(ir, origin, DatasetAddressOp::Constant64, 32u64, 0u64);
+    return split_dataset_pointer(ir, origin, wide, width);
+}
+
 MatrixOperand read_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,0); }
 MatrixOperand take_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,1); }
 
