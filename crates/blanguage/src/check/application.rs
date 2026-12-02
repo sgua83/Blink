@@ -6137,40 +6137,82 @@ impl Builder<'_> {
     pub(super) async fn apply_application_prefixes<'a>(
         &mut self, reference: &DataReference, facts: impl Iterator<Item = (u32, &'a view::Borrow)> + Clone,
     ) -> Result<()> {
+        #[allow(dead_code)]
+        #[derive(Clone, Copy, Default, PartialEq, Eq)]
+        #[repr(u32)]
+        enum Need {
+            #[default]
+            Start, Binding, Resource, Scope, Descend, Publish, Commit, Complete,
+        }
+
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct Cursor {
+            binding: usize, resource: usize, scope: usize, parent: usize,
+            need: Need, action: DatasetModelAction,
+        }
+
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
+        struct Facts {
+            bindings: usize, resources: usize, scopes: usize, parents: usize,
+            exact: u32, minimum: u32, maximum: u32,
+        }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.source_writes::application_prefix_step"]
+            fn application_prefix_step(previous: Cursor, facts: Facts) -> Cursor;
+        }
+
         let resource = view::resource_borrow_ref(&reference.data);
         let names = self.env.keys().cloned().collect::<Vec<_>>();
-        for name in names {
-            let mut written = None;
-            for index in 0..binding_element_count(&self.env[&name]) {
-                let binding = written.as_ref().unwrap_or_else(|| &self.env[&name]);
-                let Some(data) = binding_element_data(binding, index) else { continue; };
-                let scopes = self.application_element_scopes(&reference.sources, &resource, data, (&self.path, &self.env));
-                if scopes.is_empty() { continue; }
-                let binding = written.get_or_insert_with(|| self.env[&name].clone());
-                let root = binding_element_data_mut(binding, index).unwrap();
-                let count = scopes.len();
-                for (scope, complete, _) in scopes {
-                    let mut action = unsafe { dataset_model_write(count, u32::from(complete), 0) }.action;
-                    let mut data = &mut *root;
-                    for fields in scope {
+        let mut input = Facts { bindings: names.len(), ..Facts::default() };
+        let mut cursor = Cursor { binding: 0, resource: 0, scope: 0, parent: 0,
+            need: Need::Start, action: DatasetModelAction::Merge };
+        let mut written = None;
+        let mut scopes = Vec::new();
+        loop {
+            cursor = unsafe { application_prefix_step(cursor, input) };
+            match cursor.need {
+                Need::Binding => input.resources = binding_element_count(&self.env[&names[cursor.binding]]),
+                Need::Resource => {
+                    let binding = written.as_ref().unwrap_or_else(|| &self.env[&names[cursor.binding]]);
+                    scopes = binding_element_data(binding, cursor.resource).map_or_else(Vec::new, |data| {
+                        self.application_element_scopes(&reference.sources, &resource, data, (&self.path, &self.env))
+                    });
+                    input.scopes = scopes.len();
+                }
+                Need::Scope => {
+                    let (path, exact, _) = &scopes[cursor.scope];
+                    input.parents = path.len();
+                    input.exact = u32::from(*exact);
+                    let binding = written.get_or_insert_with(|| self.env[&names[cursor.binding]].clone());
+                    let mut data = binding_element_data_mut(binding, cursor.resource).unwrap();
+                    cursor = unsafe { application_prefix_step(cursor, input) };
+                    while cursor.need == Need::Descend {
                         unsafe { self.world.call(self.expand_current_element_facts(data)).await }?;
-                        if action != DatasetModelAction::Merge {
-                            action = unsafe { limit_dataset_model_write(action, data.length.minimum(), data.length.maximum()) };
+                        if cursor.action != DatasetModelAction::Merge {
+                            input.minimum = data.length.minimum();
+                            input.maximum = data.length.maximum();
                         }
-                        data = model_data_mut(data.elements.known_mut(), &fields).unwrap();
+                        data = model_data_mut(data.elements.known_mut(), &path[cursor.parent]).unwrap();
+                        cursor = unsafe { application_prefix_step(cursor, input) };
                     }
-                    let when = if action == DatasetModelAction::Replace { bounds::Clause::default() }
+                    let when = if cursor.action == DatasetModelAction::Replace { bounds::Clause::default() }
                         else { bounds::Clause::impossible() };
                     for (word, fact) in facts.clone() {
                         data.prefixes.field(word).union_restricted(fact, &when);
                     }
                 }
-            }
-            if let Some(binding) = written {
-                self.env.insert(name, binding);
+                Need::Commit => {
+                    if let Some(binding) = written.take() {
+                        self.env.insert(names[cursor.binding].clone(), binding);
+                    }
+                }
+                Need::Complete => return Ok(()),
+                Need::Start | Need::Descend | Need::Publish => unreachable!(),
             }
         }
-        Ok(())
     }
     pub(super) async fn apply_application_dataset_model(&mut self, reference: &DataReference, model: ElementFacts) -> Result<()> {
         let resource = view::resource_borrow(&reference.data);

@@ -1676,6 +1676,50 @@ extern "C" u32 finish_element_write(ElementWriteCoverage coverage, address one, 
     return complete(context) == 0 ? 1 : 0;
 }
 
+ApplicationPrefixCursor next_application_prefix_resource(ApplicationPrefixCursor previous, usize resources) on cpu {
+    ApplicationPrefixCursor cursor = previous;
+    cursor.resource += 1u64;
+    cursor.need = cursor.resource < resources ? ApplicationPrefixNeed::Resource : ApplicationPrefixNeed::Commit;
+    return cursor;
+}
+
+extern "C" ApplicationPrefixCursor application_prefix_step(ApplicationPrefixCursor previous,
+        ApplicationPrefixFacts facts) on cpu {
+    ApplicationPrefixCursor cursor = previous;
+    if (cursor.need == ApplicationPrefixNeed::Start || cursor.need == ApplicationPrefixNeed::Commit) {
+        if (cursor.need == ApplicationPrefixNeed::Commit) { cursor.binding += 1u64; }
+        cursor.need = cursor.binding < facts.bindings ? ApplicationPrefixNeed::Binding : ApplicationPrefixNeed::Complete;
+        return cursor;
+    }
+    if (cursor.need == ApplicationPrefixNeed::Binding) {
+        cursor.resource = 0u64;
+        cursor.need = facts.resources != 0u64 ? ApplicationPrefixNeed::Resource : ApplicationPrefixNeed::Commit;
+        return cursor;
+    }
+    if (cursor.need == ApplicationPrefixNeed::Resource) {
+        if (facts.scopes == 0u64) { return next_application_prefix_resource(cursor, facts.resources); }
+        cursor.scope = 0u64;
+        cursor.need = ApplicationPrefixNeed::Scope;
+        return cursor;
+    }
+    if (cursor.need == ApplicationPrefixNeed::Scope) {
+        cursor.action = dataset_model_write(facts.scopes, facts.exact, 0u64).action;
+        cursor.parent = 0u64;
+    } else if (cursor.need == ApplicationPrefixNeed::Descend) {
+        if (cursor.action != DatasetModelAction::Merge) {
+            cursor.action = limit_dataset_model_write(cursor.action, facts.minimum, facts.maximum);
+        }
+        cursor.parent += 1u64;
+    } else if (cursor.need == ApplicationPrefixNeed::Publish) {
+        cursor.scope += 1u64;
+        if (cursor.scope >= facts.scopes) { return next_application_prefix_resource(cursor, facts.resources); }
+        cursor.need = ApplicationPrefixNeed::Scope;
+        return cursor;
+    }
+    cursor.need = cursor.parent < facts.parents ? ApplicationPrefixNeed::Descend : ApplicationPrefixNeed::Publish;
+    return cursor;
+}
+
 extern "C" DatasetModelWrite dataset_model_write(usize scopes, u32 exact, usize projected) on cpu {
     if (scopes != 1u64 || exact == 0) { return DatasetModelWrite(DatasetModelAction::Merge, 0); }
     return DatasetModelWrite(projected == 0u64 ? DatasetModelAction::Replace : DatasetModelAction::Project, 1);
