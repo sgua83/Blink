@@ -5,6 +5,10 @@ import blink.windows.environment;
 
 extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
 
+extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address storage) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
 address offset(address data,u64 bytes) on cpu {
     return unsafe_address(address_bits(data)+bytes);
 }
@@ -138,58 +142,64 @@ extern "C" u32 finish_work(address owner,u64 units,cfn<void,address> drop_output
     return 1;
 }
 
-extern "C" ResourceJob resource_job(address rows,u64 count,u64 stride,u64 ordinal) on cpu {
-    u64 low=0u64;
-    u64 high=count;
-    // Empty programs can repeat an end. A claimed ordinal belongs to the first greater end.
-    while(low<high) {
-        u64 middle=low+(high-low)/2u64;
-        u64 end=unsafe_position<u64>(offset(rows,middle*stride));
-        if(end<=ordinal) { low=middle+1u64; } else { high=middle; }
-    }
-    u64 start=low==0u64 ? 0u64 : unsafe_position<u64>(offset(rows,(low-1u64)*stride));
-    return ResourceJob(low,ordinal-start);
-}
-
 extern "C" void compile_resource_images(u64 count,address context,ResourceHost host) on cpu
- requires nonzero(host.describe) requires nonzero(host.cpu_range) requires nonzero(host.compile_cpu)
- requires nonzero(host.prepare_gpu) requires nonzero(host.compile_gpu)
- requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu) {
-    u64 end=0u64;
+ requires nonzero(host.describe) requires nonzero(host.compile_cpu) requires nonzero(host.prepare_gpu)
+ requires nonzero(host.compile_gpu) requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu) {
+    if(count==0u64){return;}
+    u64 program_size=size_of<ResourceProgram>();
+    u64 range_size=size_of<ResourceRange>();
+    address programs=malloc(count*(program_size+range_size));
+    if(programs==address()){abort();}
+    address ranges=offset(programs,count*program_size);
+
+    u64 used=0u64;
+    u64 stages=0u64;
     u64 index=0u64;
-    while (index<count) {
+    while(index<count) {
         ResourceProgram current=host.describe(context,index);
-        if (current.cpu!=0 && current.stages!=0u64) {
-            end+=current.stages;
-            host.cpu_range(context,index,end);
+        unsafe_position<ResourceProgram>(offset(programs,index*program_size))=current;
+        if(current.cpu!=0 && current.stages!=0u64){
+            unsafe_position<ResourceRange>(offset(ranges,used*range_size))=ResourceRange(index,current.stages,1);
+            stages+=current.stages;
+            used+=1u64;
         }
         index+=1u64;
     }
-    if (host.compile_cpu(context,end)==0) { return; }
-    end=0u64;
-    index=0u64;
-    while (index<count) {
-        ResourceProgram current=host.describe(context,index);
-        if (current.cpu==0) {
-            PreparedGpu prepared=host.prepare_gpu(context,index);
-            // A page error occupies the original program's first work position.
-            end+=prepared.ready!=0 ? current.stages : 1u64;
-            unsafe_position<u64>(prepared.end)=end;
+
+    if(host.compile_cpu(context,ResourceBatch(ranges,used,stages))!=0) {
+        used=0u64;
+        stages=0u64;
+        index=0u64;
+        while(index<count) {
+            ResourceProgram current=unsafe_position<ResourceProgram>(offset(programs,index*program_size));
+            if(current.cpu==0){
+                PreparedGpu prepared=host.prepare_gpu(context,index);
+                // A page error occupies the first work position of its current.
+                u64 work=prepared.ready!=0 ? current.stages : 1u64;
+                if(work!=0u64){
+                    unsafe_position<ResourceRange>(offset(ranges,used*range_size))=ResourceRange(prepared.slot,work,prepared.ready);
+                    stages+=work;
+                    used+=1u64;
+                }
+            }
+            index+=1u64;
         }
-        index+=1u64;
-    }
-    if (host.compile_gpu(context,end)==0) { return; }
-    u64 gpu=0u64;
-    index=0u64;
-    while (index<count) {
-        ResourceProgram current=host.describe(context,index);
-        if (current.cpu!=0) { host.emit_cpu(context,index,current.stages); }
-        else {
-            host.emit_gpu(context,gpu,current.stages);
-            gpu+=1u64;
+
+        if(host.compile_gpu(context,ResourceBatch(ranges,used,stages))!=0){
+            u64 gpu=0u64;
+            index=0u64;
+            while(index<count){
+                ResourceProgram current=unsafe_position<ResourceProgram>(offset(programs,index*program_size));
+                if(current.cpu!=0){host.emit_cpu(context,index,current.stages);}
+                else{
+                    host.emit_gpu(context,gpu,current.stages);
+                    gpu+=1u64;
+                }
+                index+=1u64;
+            }
         }
-        index+=1u64;
     }
+    free(programs);
 }
 
 extern "C" BatchClaim claim_batch(address order) on cpu {
