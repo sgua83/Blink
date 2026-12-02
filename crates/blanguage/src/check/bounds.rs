@@ -3585,25 +3585,69 @@ impl Builder<'_> {
         }
         Ok((proof, uniform, known))
     }
-    pub(super) async fn update_application_contents(&mut self, data: &application::DataReference, changed: &[u32], update: application::ElementUpdate<'_>)->Result<()> {
-        unsafe { self.world.call(self.update_application_elements(&data.sources,&view::resource_borrow(&data.data),changed,update)).await }?;
-        for binding in self.env.values_mut() {
-            let Some((proof, uniform, owner)) = binding.proof_storage() else {
-                continue;
-            };
-            let Place::ApplicationElement { sources, words, .. } = owner.storage() else {
-                continue;
-            };
-            if sources.iter().any(|source| data.sources.contains(source)) {
-                let components = words.iter().enumerate()
-                    .filter_map(|(i, word)| changed.contains(word).then_some(i))
-                    .collect::<Vec<_>>();
-                if !components.is_empty() {
-                    proof.forget_value(&components, owner.ty().components.len());
-                    *uniform = false;
-                }
+    pub(super) async fn update_application_contents(
+        &mut self, data: &application::DataReference, changed: &[u32], update: application::ElementUpdate<'_>,
+    ) -> Result<()> {
+        use std::ffi::c_void;
+
+        #[derive(Default)]
+        #[repr(C)]
+        struct WriteSpan { items: *const c_void, count: usize }
+
+        impl WriteSpan {
+            fn from_slice<T>(items: &[T]) -> Self {
+                Self { items: items.as_ptr().cast(), count: items.len() }
             }
         }
+
+        #[derive(Default)]
+        #[repr(C)]
+        struct WriteSlot { sources: WriteSpan, words: WriteSpan, width: usize, present: u32 }
+
+        #[repr(C)]
+        struct Host {
+            context: *mut c_void,
+            next: unsafe extern "C" fn(*mut c_void) -> WriteSlot,
+            forget: unsafe extern "C" fn(*mut c_void, *const usize, usize, usize),
+        }
+
+        struct Scan<'a> {
+            slots: std::collections::btree_map::ValuesMut<'a, String, Binding>,
+            current: Option<(&'a mut Proof, &'a mut bool)>,
+        }
+
+        unsafe extern "C" fn next(context: *mut c_void) -> WriteSlot {
+            let scan = unsafe { &mut *context.cast::<Scan<'_>>() };
+            for binding in scan.slots.by_ref() {
+                let Some((proof, uniform, owner)) = binding.proof_storage_ref() else { continue; };
+                let Place::ApplicationElement { sources, words, .. } = owner.storage() else { continue; };
+                scan.current = Some((proof, uniform));
+                return WriteSlot {
+                    sources: WriteSpan::from_slice(sources), words: WriteSpan::from_slice(words),
+                    width: owner.ty().components.len(), present: 1,
+                };
+            }
+            WriteSlot::default()
+        }
+
+        unsafe extern "C" fn forget(context: *mut c_void, components: *const usize, count: usize, width: usize) {
+            let scan = unsafe { &mut *context.cast::<Scan<'_>>() };
+            let (proof, uniform) = scan.current.take().unwrap();
+            proof.forget_value(unsafe { std::slice::from_raw_parts(components, count) }, width);
+            *uniform = false;
+        }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.source_writes::forget_application_writes"]
+            fn forget_application_writes(sources: WriteSpan, changed: WriteSpan, host: Host);
+        }
+
+        unsafe { self.world.call(self.update_application_elements(
+            &data.sources, &view::resource_borrow(&data.data), changed, update,
+        )).await }?;
+        let mut scan = Scan { slots: self.env.values_mut(), current: None };
+        let host = Host { context: std::ptr::from_mut(&mut scan).cast(), next, forget };
+        unsafe { forget_application_writes(WriteSpan::from_slice(&data.sources), WriteSpan::from_slice(changed), host) };
         Ok(())
     }
     pub(super) async fn assign_owned_proof(&mut self, place: &Place, fresh: Proof, uniform: bool)->Result<()> {

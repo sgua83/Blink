@@ -1,4 +1,5 @@
 module bootstrap.source_writes;
+import bootstrap.fact_key;
 
 struct LoopSlotCell { OrderedNode node; usize slot; };
 struct LoopSlotSearch { usize parent; i32 order; };
@@ -267,6 +268,69 @@ extern "C" LoopElementRequest advance_loop_elements(inout LoopElementCursor curs
         return LoopElementRequest(index, LoopElementWrite::Position, address());
     }
     return LoopElementRequest(0u64, LoopElementWrite::Done, address());
+}
+
+address application_write_source(ApplicationWriteSpan sources, usize index) on cpu {
+    return unsafe_address(address_bits(sources.items) + index * size_of<IdentityKey>());
+}
+
+bool application_write_aliases(ApplicationWriteSpan actual, ApplicationWriteSpan sources) on cpu {
+    usize index = 0u64;
+    while (index < actual.count) {
+        let identity = application_write_source(actual, index);
+        usize source = 0u64;
+        while (source < sources.count) {
+            if (order_identity(identity, application_write_source(sources, source)) == 0) { return true; }
+            source += 1u64;
+        }
+        index += 1u64;
+    }
+    return false;
+}
+
+u32 application_write_word(ApplicationWriteSpan words, usize index) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(words.items) + index * size_of<u32>()));
+}
+
+bool application_word_written(ApplicationWriteSpan changed, u32 word) on cpu {
+    usize index = 0u64;
+    while (index < changed.count) {
+        if (application_write_word(changed, index) == word) { return true; }
+        index += 1u64;
+    }
+    return false;
+}
+
+extern "C" void forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
+    ApplicationWriteHost host) on cpu requires nonzero(host.next) requires nonzero(host.forget) {
+    if (sources.count == 0u64 || changed.count == 0u64) { return; }
+    address components = address();
+    usize capacity = 0u64;
+    ApplicationWriteSlot slot = host.next(host.context);
+    while (slot.present != 0) {
+        if (application_write_aliases(slot.sources, sources)) {
+            usize count = 0u64;
+            usize component = 0u64;
+            while (component < slot.words.count) {
+                if (application_word_written(changed, application_write_word(slot.words, component))) {
+                    if (count == capacity) {
+                        // The consumer borrows this initialized prefix as a native slice.
+                        let limit = 9223372036854775807u64 / size_of<usize>();
+                        if (count == limit) { abort(); }
+                        capacity = min(limit, max(8u64, capacity * 2u64));
+                        components = realloc(components, capacity * size_of<usize>());
+                        if (components == address()) { abort(); }
+                    }
+                    unsafe_position<usize>(unsafe_address(address_bits(components) + count * size_of<usize>())) = component;
+                    count += 1u64;
+                }
+                component += 1u64;
+            }
+            if (count != 0u64) { host.forget(host.context, components, count, slot.width); }
+        }
+        slot = host.next(host.context);
+    }
+    free(components);
 }
 
 extern "C" WriteIndexRange write_index_range(u32 constant, u32 index) on cpu {

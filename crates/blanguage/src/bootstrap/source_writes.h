@@ -124,6 +124,24 @@ struct LoopBytes { u64 begin; u64 end; };
 struct StorageWrite { usize root; LoopBytes range; StorageWriteKind kind; };
 struct LoopStorage { address data; usize count; usize capacity; };
 extern "C" void drop_loop_storage(inout LoopStorage storage) on cpu;
+struct ApplicationWriteSpan { address items; usize count; };
+
+struct ApplicationWriteSlot {
+    ApplicationWriteSpan sources;
+    ApplicationWriteSpan words;
+    usize width;
+    u32 present;
+};
+
+struct ApplicationWriteHost {
+    address context;
+    cfn<ApplicationWriteSlot,address> next;
+    cfn<void,address,address,usize,usize> forget;
+};
+
+extern "C" void forget_application_writes(ApplicationWriteSpan sources, ApplicationWriteSpan changed,
+    ApplicationWriteHost host) on cpu requires nonzero(host.next) requires nonzero(host.forget);
+
 struct LoopStorageSite { usize root; u32 descendants; u32 declared; };
 struct LoopStoragePart { u32 present; u32 word; u32 width; };
 struct LoopStorageHost {

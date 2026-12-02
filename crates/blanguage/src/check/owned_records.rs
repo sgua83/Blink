@@ -237,13 +237,16 @@ impl Builder<'_> {
 
 impl Binding {
     pub(super) fn proof_storage(&mut self) -> Option<(&mut bounds::Proof, &mut bool, Place)> {
+        self.proof_storage_ref().map(|(proof, uniform, place)| (proof, uniform, place.clone()))
+    }
+
+    pub(super) fn proof_storage_ref(&mut self) -> Option<(&mut bounds::Proof, &mut bool, &Place)> {
         match self {
             Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => {
-                Some((&mut owner.proof, &mut owner.uniform, owner.place.clone()))
+                Some((&mut owner.proof, &mut owner.uniform, &owner.place))
             }
             Binding::OwnedValue(owner) => {
-                let place = owner.place()?;
-                Some((&mut owner.value.proof, &mut owner.value.uniform, place))
+                Some((&mut owner.value.proof, &mut owner.value.uniform, owner.place.as_ref()?))
             }
             _ => None,
         }
