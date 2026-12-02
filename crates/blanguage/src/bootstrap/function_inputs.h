@@ -15,6 +15,48 @@ struct Facts {u32 dataset;u32 acceleration;u32 texture;u32 tile;};
 struct Mode {u32 application;u32 c_abi;u32 cooperative;};
 struct Reference {u32 initialize;RefBody body;};
 struct ResourceStep {Resource need;u32 next;};
+enum ApplicationDatasetCheck:u32 { Complete=0; Access=1; Residency=2; Initialization=3; };
+struct ApplicationDatasetHost {
+    address context;
+    cfn<u32,address> resident;
+    cfn<u32,address> initialized;
+};
+
+extern "C" bool application_dataset_permits(CallAccess actual, CallAccess required) on cpu;
+
+extern "C" ApplicationDatasetCheck check_application_dataset(CallAccess actual, CallAccess required,
+    ApplicationDatasetHost host) on cpu requires nonzero(host.resident) requires nonzero(host.initialized);
+
+struct ApplicationInputCount { u32 value; u32 known; };
+struct ApplicationBufferInput {
+    address required_type;
+    address actual_type;
+    ApplicationInputCount required_count;
+    ApplicationInputCount actual_count;
+};
+
+struct ApplicationInputCounts {
+    usize lengths;
+    usize buffers;
+    usize arguments;
+    usize uniforms;
+};
+
+struct ApplicationInputsHost {
+    address context;
+    cfn<u32,address,usize> same_length;
+    cfn<ApplicationBufferInput,address,usize> buffer;
+    cfn<address,address,usize> actual_uniform;
+    cfn<address,address,usize> required_uniform;
+    cfn<u32,address,address,address> same_type;
+};
+
+enum ApplicationInputCheck:u32 { Complete=0; Length=1; Type=2; Shape=3; };
+
+extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts counts,
+    ApplicationInputsHost host) on cpu requires nonzero(host.same_length) requires nonzero(host.buffer)
+    requires nonzero(host.actual_uniform) requires nonzero(host.required_uniform) requires nonzero(host.same_type);
+
 extern "C" ResourceStep resource_step(u32 stage,Facts facts) on cpu;
 extern "C" u32 uniform_bytes(u32 buffers) on cpu;
 

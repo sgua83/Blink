@@ -674,12 +674,8 @@ impl DataPayload {
     }
 
     pub(super) fn permits(&self, access: Access) -> bool {
-        match self.access {
-            Access::Atomic => access == Access::Atomic,
-            Access::Read => access == Access::Read,
-            Access::Write | Access::InOut => access != Access::Value,
-            Access::Value => unreachable!(),
-        }
+        if self.access == Access::Value { unreachable!(); }
+        unsafe { application_dataset_permits(self.access, access) }
     }
 }
 impl Binding {
@@ -719,6 +715,60 @@ enum DomainCallArgument {
     Dataset(usize),
     Uniform(Value),
     Texture(CallArgument),
+}
+
+#[repr(C)]
+struct ApplicationDatasetHost {
+    context: *mut c_void,
+    resident: unsafe extern "C" fn(*mut c_void) -> u32,
+    initialized: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum ApplicationDatasetCheck { Complete, Access, Residency, Initialization }
+
+#[repr(C)]
+struct ApplicationInputCount { value: u32, known: u32 }
+
+impl From<Option<u32>> for ApplicationInputCount {
+    fn from(count: Option<u32>) -> Self {
+        Self { value: count.unwrap_or_default(), known: u32::from(count.is_some()) }
+    }
+}
+
+#[repr(C)]
+struct ApplicationBufferInput {
+    required_type: *const Ty,
+    actual_type: *const Ty,
+    required_count: ApplicationInputCount,
+    actual_count: ApplicationInputCount,
+}
+
+#[repr(C)]
+struct ApplicationInputCounts { lengths: usize, buffers: usize, arguments: usize, uniforms: usize }
+
+#[repr(C)]
+struct ApplicationInputsHost {
+    context: *mut c_void,
+    same_length: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    buffer: unsafe extern "C" fn(*const c_void, usize) -> ApplicationBufferInput,
+    actual_uniform: unsafe extern "C" fn(*const c_void, usize) -> *const Ty,
+    required_uniform: unsafe extern "C" fn(*const c_void, usize) -> *const Ty,
+    same_type: unsafe extern "C" fn(*mut c_void, *const Ty, *const Ty) -> u32,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum ApplicationInputCheck { Complete, Length, Type, Shape }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_inputs::application_dataset_permits"]
+    fn application_dataset_permits(actual: Access, required: Access) -> bool;
+    #[link_name = "bootstrap.function_inputs::check_application_dataset"]
+    fn check_application_dataset(actual: Access, required: Access, host: ApplicationDatasetHost) -> ApplicationDatasetCheck;
+    #[link_name = "bootstrap.function_inputs::check_application_inputs"]
+    fn check_application_inputs(counts: ApplicationInputCounts, host: ApplicationInputsHost) -> ApplicationInputCheck;
 }
 
 #[derive(Clone)]
@@ -4351,6 +4401,103 @@ impl Builder<'_> {
         let input = DomainInput::Declaration { instance: &instance, signature: None };
         unsafe { self.world.call(self.application_execute(input, arguments, target, span)).await }
     }
+    fn require_domain_dataset(&mut self, data: &DataReference, access: Access, target: Target, span: Span) -> Result<()> {
+        struct Check<'a, 'world> {
+            builder: &'a mut Builder<'world>,
+            data: &'a DataReference,
+            target: Target,
+            span: Span,
+            initialization: Result<()>,
+        }
+
+        unsafe extern "C" fn resident(context: *mut c_void) -> u32 {
+            let state = unsafe { &mut *context.cast::<Check<'_, '_>>() };
+            let path = state.builder.residency_path();
+            u32::from(state.builder.residency.require(&state.data.residency, state.target,
+                state.builder.scope.source(), state.span, &path))
+        }
+
+        unsafe extern "C" fn initialized(context: *mut c_void) -> u32 {
+            let state = unsafe { &mut *context.cast::<Check<'_, '_>>() };
+            state.initialization = state.builder.require_application_reference_initialized(state.data, state.span);
+            u32::from(state.initialization.is_ok())
+        }
+
+        let mut state = Check { builder: self, data, target, span, initialization: Ok(()) };
+        let host = ApplicationDatasetHost { context: ptr::from_mut(&mut state).cast(), resident, initialized };
+        match unsafe { check_application_dataset(data.access, access, host) } {
+            ApplicationDatasetCheck::Complete => Ok(()),
+            ApplicationDatasetCheck::Access => self.fail(span, "B227", "dataset借用的访问模式不能转换为被调参数权限"),
+            ApplicationDatasetCheck::Residency => self.fail(span, "B266", "实际存储与调用位置不一致；先显式 upload／download"),
+            ApplicationDatasetCheck::Initialization => state.initialization,
+        }
+    }
+
+    fn require_domain_input_contract(
+        &self, declaration: bool, interface: &crate::module::domain::Interface,
+        data: &[DataReference], arguments: &[DomainCallArgument], span: Span,
+    ) -> Result<()> {
+        struct Check<'a, 'world> {
+            builder: &'a Builder<'world>,
+            interface: &'a crate::module::domain::Interface,
+            data: &'a [DataReference],
+            arguments: &'a [DomainCallArgument],
+            span: Span,
+            types: Result<()>,
+        }
+
+        unsafe extern "C" fn same_length(context: *const c_void, index: usize) -> u32 {
+            let state = unsafe { &*context.cast::<Check<'_, '_>>() };
+            let (left, right) = state.interface.length_requirements[index];
+            u32::from(state.builder.lengths_equal(&state.data[left].length, &state.data[right].length))
+        }
+
+        unsafe extern "C" fn buffer(context: *const c_void, binding: usize) -> ApplicationBufferInput {
+            let state = unsafe { &*context.cast::<Check<'_, '_>>() };
+            let required = &state.interface.buffers[binding];
+            let actual = &state.data[binding];
+            ApplicationBufferInput {
+                required_type: ptr::from_ref(&required.ty), actual_type: ptr::from_ref(actual.element_layout().1),
+                required_count: required.count.into(), actual_count: actual.count.into(),
+            }
+        }
+
+        unsafe extern "C" fn actual_uniform(context: *const c_void, index: usize) -> *const Ty {
+            let state = unsafe { &*context.cast::<Check<'_, '_>>() };
+            match &state.arguments[index] {
+                DomainCallArgument::Uniform(value) => ptr::from_ref(&value.ty),
+                _ => ptr::null(),
+            }
+        }
+
+        unsafe extern "C" fn required_uniform(context: *const c_void, index: usize) -> *const Ty {
+            let state = unsafe { &*context.cast::<Check<'_, '_>>() };
+            ptr::from_ref(&state.interface.uniforms[index].ty)
+        }
+
+        unsafe extern "C" fn same_type(context: *mut c_void, required: *const Ty, actual: *const Ty) -> u32 {
+            let state = unsafe { &mut *context.cast::<Check<'_, '_>>() };
+            state.types = state.builder.require_same(unsafe { &*required }, unsafe { &*actual }, state.span);
+            u32::from(state.types.is_ok())
+        }
+
+        let counts = ApplicationInputCounts {
+            lengths: if declaration { interface.length_requirements.len() } else { 0 },
+            buffers: data.len().min(interface.buffers.len()),
+            arguments: arguments.len(),
+            uniforms: interface.uniforms.len(),
+        };
+        let mut state = Check { builder: self, interface, data, arguments, span, types: Ok(()) };
+        let host = ApplicationInputsHost { context: ptr::from_mut(&mut state).cast(),
+            same_length, buffer, actual_uniform, required_uniform, same_type };
+        match unsafe { check_application_inputs(counts, host) } {
+            ApplicationInputCheck::Complete => Ok(()),
+            ApplicationInputCheck::Length => self.fail(span, "B226", "整域调用前未证明same_length数据集长度关系"),
+            ApplicationInputCheck::Type => state.types,
+            ApplicationInputCheck::Shape => self.fail(span, "B167", "调用方没有交付函数需要的数据形状"),
+        }
+    }
+
     pub(super) async fn application_execute(
         &mut self,
         input: DomainInput<'_>,
@@ -4386,23 +4533,7 @@ impl Builder<'_> {
                         }
                         _ => return self.fail(span, "B224", "整域调用需要当前应用持有的实际 dataset"),
                     };
-                    if !value.permits(parameter.access) {
-                        return self.fail(span, "B227", "dataset借用的访问模式不能转换为被调参数权限");
-                    }
-                    let path=self.residency_path();
-                    if !self
-                        .residency
-                        .require(&value.residency, target, self.scope.source(), span,&path)
-                    {
-                        return self.fail(
-                            span,
-                            "B266",
-                            "实际存储与调用位置不一致；先显式 upload／download",
-                        );
-                    }
-                    if parameter.access.reads() {
-                        self.require_application_reference_initialized(&value, span)?;
-                    }
+                    self.require_domain_dataset(&value, parameter.access, target, span)?;
                     let slot = data.len();
                     data.push(value);
                     DomainCallArgument::Dataset(slot)
@@ -4430,26 +4561,8 @@ impl Builder<'_> {
             self.application_handle_available(value.root.identity(), span, &[],&self.path)?;
         }
         let interface = unsafe { self.world.call(self.prepare_domain(input, target, &bound_parameters)).await }?;
-        if let DomainInput::Declaration { .. } = input {
-            for &(left, right) in &interface.length_requirements {
-                if !self.lengths_equal(&data[left].length, &data[right].length) {
-                    return self.fail(span, "B226", "整域调用前未证明same_length数据集长度关系");
-                }
-            }
-        }
-        for (value, buffer) in data.iter().zip(&interface.buffers) {
-            self.require_same(&buffer.ty, value.element_layout().1, span)?;
-            if buffer.count.is_some() && buffer.count != value.count {
-                return self.fail(span, "B167", "调用方没有交付函数需要的数据形状");
-            }
-        }
-        let uniform_values = arguments.iter().filter_map(|argument| match argument {
-            DomainCallArgument::Uniform(value) => Some(value),
-            _ => None,
-        });
-        for (value, uniform) in uniform_values.zip(&interface.uniforms) {
-            self.require_same(&uniform.ty, &value.ty, span)?;
-        }
+        self.require_domain_input_contract(matches!(input, DomainInput::Declaration { .. }),
+            &interface, &data, &arguments, span)?;
         if let DomainInput::Declaration { .. } = input {
             let required = &interface.element_requirements;
             let mut cursor = 0;

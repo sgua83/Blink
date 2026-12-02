@@ -1,6 +1,57 @@
 module bootstrap.function_inputs;
 import bootstrap.call_execution;
 
+extern "C" bool application_dataset_permits(CallAccess actual, CallAccess required) on cpu {
+    if (actual == CallAccess::Atomic) { return required == CallAccess::Atomic; }
+    if (actual == CallAccess::Read) { return required == CallAccess::Read; }
+    return actual != CallAccess::Value && required != CallAccess::Value;
+}
+
+extern "C" ApplicationDatasetCheck check_application_dataset(CallAccess actual, CallAccess required,
+    ApplicationDatasetHost host) on cpu requires nonzero(host.resident) requires nonzero(host.initialized) {
+    if (!application_dataset_permits(actual, required)) { return ApplicationDatasetCheck::Access; }
+    if (host.resident(host.context) == 0) { return ApplicationDatasetCheck::Residency; }
+    if (required == CallAccess::Read || required == CallAccess::InOut || required == CallAccess::Atomic) {
+        if (host.initialized(host.context) == 0) { return ApplicationDatasetCheck::Initialization; }
+    }
+    return ApplicationDatasetCheck::Complete;
+}
+
+extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts counts,
+    ApplicationInputsHost host) on cpu requires nonzero(host.same_length) requires nonzero(host.buffer)
+    requires nonzero(host.actual_uniform) requires nonzero(host.required_uniform) requires nonzero(host.same_type) {
+    usize index = 0u64;
+    while (index < counts.lengths) {
+        if (host.same_length(host.context, index) == 0) { return ApplicationInputCheck::Length; }
+        index += 1u64;
+    }
+
+    index = 0u64;
+    while (index < counts.buffers) {
+        let buffer = host.buffer(host.context, index);
+        if (host.same_type(host.context, buffer.required_type, buffer.actual_type) == 0) {
+            return ApplicationInputCheck::Type;
+        }
+        if (buffer.required_count.known != 0 &&
+            (buffer.actual_count.known == 0 || buffer.required_count.value != buffer.actual_count.value)) {
+            return ApplicationInputCheck::Shape;
+        }
+        index += 1u64;
+    }
+
+    index = 0u64;
+    usize uniform = 0u64;
+    while (index < counts.arguments && uniform < counts.uniforms) {
+        let actual = host.actual_uniform(host.context, index);
+        index += 1u64;
+        if (actual == address()) { continue; }
+        let required = host.required_uniform(host.context, uniform);
+        if (host.same_type(host.context, required, actual) == 0) { return ApplicationInputCheck::Type; }
+        uniform += 1u64;
+    }
+    return ApplicationInputCheck::Complete;
+}
+
 extern "C" ResourceStep resource_step(u32 stage,Facts facts) on cpu {
     u32 next = stage;
     if (next == 0) {
