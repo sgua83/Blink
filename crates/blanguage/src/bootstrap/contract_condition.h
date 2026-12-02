@@ -129,3 +129,28 @@ extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
 
 extern "C" void input_names(address condition,address context,cfn<Node,address> inspect,
     cfn<void,address,Bytes> emit) on cpu requires nonzero(inspect) requires nonzero(emit);
+
+struct PathStart {Bytes name;address base;address length;u32 kind;};
+enum PathMode:u32 {Declaration=0;Type=1;Value=2;};
+enum PathField:u32 {Member=0;Length=1;Variant=2;};
+extern "C" PathStart path_start(address value,cfn<Node,address> inspect) on cpu requires nonzero(inspect);
+extern "C" u32 path_fields(address value,address stop,PathMode mode,address context,cfn<Node,address> inspect,
+    cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field) on cpu
+    requires nonzero(inspect) requires nonzero(layout) requires nonzero(field);
+extern "C" u32 output_root(Bytes value,Bytes name) on cpu;
+
+struct LowerFrame {address value;u32 phase;};
+enum LowerOperation:u32 { Number=0; Boolean=1; U32=2; Constant=3; Negative=4; SaveLeft=5; Unary=6; Binary=7; Bound=8; };
+enum LowerNeed:u32 { End=0; Path=1; Logical=2; };
+struct LowerRequest {LowerNeed need;address value;Bytes operation;};
+struct LowerHost {
+    cfn<Node,address> inspect;
+    cfn<LowerFrame,address> frame;
+    cfn<void,address,address> enter;
+    cfn<void,address,u32> phase;
+    cfn<u32,address> leave;
+    cfn<u32,address,LowerOperation,Node> emit;
+};
+extern "C" LowerRequest lower_advance(address state,u32 value,LowerHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.frame) requires nonzero(host.enter)
+    requires nonzero(host.phase) requires nonzero(host.leave) requires nonzero(host.emit);

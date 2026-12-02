@@ -9,7 +9,7 @@ use returns::Returned;
 mod contract_condition;
 #[path="outputs/written.rs"]
 mod written;
-use contract_condition::{add_input_names,bind_constants,condition_type,positional_index};
+use contract_condition::{ConditionPath,PathField,PathMode,add_input_names,bind_constants,condition_type,output_root,positional_index};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -239,7 +239,7 @@ pub(super) fn declared<'a>(definition: impl Into<Contract<'a>>, parameter: usize
     let definition = definition.into();
     let name = definition.parameter_name(parameter);
     definition.contracts().any(|contract| matches!(contract.predicate,
-        ContractPredicate::Initialized { value, .. } if value.split('.').next() == Some(name.as_str())))
+        ContractPredicate::Initialized { value, .. } if output_root(&value, &name)))
 }
 
 fn output_input_names(definition:Contract<'_>) -> BTreeSet<String> {
@@ -349,121 +349,6 @@ pub(super) async fn expression(
     span: Span,
     expected: Option<&Ty>,
 ) -> Result<Value> {
-    async fn path(
-        builder: &mut Builder<'_>,
-        definition: Contract<'_>,
-        value: &OutputCondition,
-        inputs: &BTreeMap<String, Value>,
-        returned: Option<&Value>,
-        span: Span,
-        terminal: bool,
-    ) -> Result<Value> {
-        match value {
-            OutputCondition::Name(name) => {
-                let value = if name == "returned" {
-                    returned
-                } else {
-                    inputs.get(name)
-                };
-                if let Some(value) = value {
-                    return Ok(value.clone());
-                }
-                if name == "returned" || definition.condition_scope().has_parameter(name)
-                {
-                    return definition.source.fail(
-                        span,
-                        "B225",
-                        "输出条件只引用按值输入快照、资源长度和实际 returned",
-                    );
-                }
-                let key = builder
-                    .world
-                    .resolve(name, &definition.module, &definition.imports, true).unique()
-                    .filter(|key| {
-                        builder.world.functions[key].function.kind() == FunctionKind::Constant
-                    })
-                    .ok_or_else(|| Diagnostic {
-                        source: definition.source.clone(),
-                        span,
-                        code: "B225",
-                        message: format!("输出条件没有输入或编译期常量 {name}"),
-                    })?;
-                if definition.public && !builder.world.functions[&key].public {
-                    return definition.source.fail(
-                        span,
-                        "B225",
-                        "公开输出条件的模块常量必须在接口中可见",
-                    );
-                }
-                let constant = unsafe { builder.world.call(constant::evaluate(builder.world, &key, &[])).await }?;
-                let (ty, bits, origin) = constant.value.clone();
-                Ok(builder.evaluated_constant(ty, bits, origin))
-            }
-            OutputCondition::Member(base, field) => {
-                if field=="length"&&let OutputCondition::Name(name)=base.as_ref()
-                    &&let Some(value)=inputs.get(&format!("{name}.length")) {return Ok(value.clone());}
-                let value = unsafe {
-                    builder.world.call(path(builder, definition, base, inputs, returned, span, false)).await
-                }?;
-                if terminal && value.ty.has_variants() {
-                    let Some(discriminant) = value.ty.declared_variant(field) else {
-                        return builder.fail(span, "B225", "输出条件使用声明的返回变体名称");
-                    };
-                    let tag = builder.value_component(&value, 0);
-                    let scalar = tag.ty.components[0].0;
-                    let expected = builder.constant(scalar, Bits::from(discriminant));
-                    return builder.binary("==", tag, expected, span, None);
-                }
-                if value.ty.dataset.is_some() && field == "length" {
-                    return Ok(builder.value_component(&value, 1));
-                }
-                builder.member_value(value, field, span)
-            }
-            _ => builder.fail(
-                span,
-                "B225",
-                "输出条件的字段选择来自输入或 returned 的声明布局",
-            ),
-        }
-    }
-    async fn lower(
-        builder: &mut Builder<'_>, definition: Contract<'_>, condition: &OutputCondition,
-        inputs: &BTreeMap<String, Value>, returned: Option<&Value>, span: Span,
-    ) -> Result<Option<Value>> {
-        let mut value = match condition {
-            OutputCondition::Name(_) | OutputCondition::Member(..) => Some(unsafe {
-                builder.world.call(path(builder, definition, condition, inputs, returned, span, true)).await
-            }?),
-            OutputCondition::Number(number) => builder.number_expression(number, span)?,
-            OutputCondition::StaticU32(value) => Some(builder.constant(Scalar::U32, Bits::from(*value))),
-            OutputCondition::Constant(value) => Some(builder.evaluated_constant(
-                value.ty.clone(), value.bits.clone(), value.generated_origin.clone())),
-            OutputCondition::Bool(value) => Some(builder.constant(Scalar::Bool, Bits::from(*value))),
-            OutputCondition::Unary(op, value) => {
-                if op == "-" && let OutputCondition::Number(number) = value.as_ref() {
-                    Some(builder.negative_number(number, span)?)
-                } else {
-                    let Some(value) = unsafe { builder.world.call(lower(builder, definition, value, inputs, returned, span)).await }? else { return Ok(None); };
-                    Some(builder.unary_value(op, value, span)?)
-                }
-            }
-            OutputCondition::Binary(op, left, right) => {
-                let Some(left) = unsafe { builder.world.call(lower(builder, definition, left, inputs, returned, span)).await }? else { return Ok(None); };
-                if op == "&&" || op == "||" {
-                    builder.require_bool(&left, span)?;
-                    unsafe { builder.world.call(builder.short_circuit_value(op, left, span, async |builder| {
-                        Ok(unsafe { builder.world.call(lower(builder, definition, right, inputs, returned, span)).await }?
-                            .map(|value| returns::Returned::Value(Box::new(value))))
-                    }, async |_, _| Ok(()), span)).await }?
-                } else {
-                    let Some(right) = unsafe { builder.world.call(lower(builder, definition, right, inputs, returned, span)).await }? else { return Ok(None); };
-                    Some(builder.binary(op, left, right, span, None)?)
-                }
-            }
-        };
-        if let Some(value) = &mut value { builder.bound_value(value); }
-        Ok(value)
-    }
     let declaration = definition.declaration_origin().map(Arc::new);
     let first = builder.code.len();
     let previous_definition = builder.source_definition.take();
@@ -479,7 +364,7 @@ pub(super) async fn expression(
     }
     builder.source_site = builder.source_at(span, SourceSyntax::Expression);
     let result = async {
-        let result = unsafe { builder.world.call(lower(builder, definition, condition, inputs, returned, span)).await };
+        let result = unsafe { builder.world.call(contract_condition::lower(builder, definition, condition, inputs, returned, span)).await };
         let value = result?.ok_or_else(|| Diagnostic {
             source: builder.scope.source().clone(),
             span,
@@ -529,10 +414,10 @@ fn output_clauses(
         let ContractPredicate::Initialized { value, condition } = predicate else {
             continue;
         };
-        let mut fields = value.split('.');
-        if fields.next() != Some(name.as_str()) {
+        if !output_root(&value, &name) {
             continue;
         }
+        let fields = value.split('.').skip(1);
         let mut selected = ty.clone();
         let mut components = (0..ty.components.len()).collect::<Vec<_>>();
         for field in fields {
@@ -780,24 +665,22 @@ async fn normalize(world: &World, definition: ConditionScope<'_>, returned: &Typ
 ) -> Result<OutputCondition> {
     let value = unsafe { world.call(bind_constants(world, definition, value, span)).await }?;
     let path = async |value: &OutputCondition| {
-        fn components<'a>(value: &'a OutputCondition, fields: &mut Vec<&'a str>) -> Option<&'a str> {
-            match value {
-                OutputCondition::Name(name) => Some(name),
-                OutputCondition::Member(base, field) => { let name = components(base, fields)?; fields.push(field); Some(name) }
-                _ => None,
-            }
-        }
-        let mut fields = Vec::new();
-        let name = components(value, &mut fields).ok_or_else(|| Diagnostic {
+        let path = ConditionPath::new(value).ok_or_else(|| Diagnostic {
             source: definition.source.clone(), span, code: "B225", message: "输出条件的字段来自输入或returned".into(),
         })?;
-        if name == "returned" && (returned.name == "void" || returned.is_never()) {
+        let name = path.name();
+        if path.returned() && (returned.name == "void" || returned.is_never()) {
             return definition.source.fail(span, "B225", "无返回值的函数没有returned输入");
         }
-        let syntax = if name == "returned" { Some(Cow::Borrowed(returned)) }
+        let syntax = if path.returned() { Some(Cow::Borrowed(returned)) }
             else { unsafe { world.call(definition.parameter_type(world,name,span)).await }? };
         let syntax = syntax.ok_or_else(|| Diagnostic { source: definition.source.clone(), span, code: "B225",
             message: format!("输出条件没有输入{name}") })?;
+        let mut fields = Vec::new();
+        path.fields(PathMode::Declaration, false, &mut fields, |_| None, |fields, _, field| {
+            fields.push(field);
+            Ok(())
+        })?;
         unsafe { world.call(world.output_path_type(&syntax, &fields, definition.source, span, definition.module, definition.imports)).await }
             .map(Cow::Owned)
     };
@@ -827,32 +710,40 @@ pub(crate) async fn bind_function_contracts(
 }
 fn typed_path<'a>(value: &OutputCondition, input: &impl Fn(&str) -> Option<(Access, &'a Ty)>,
     returned: Option<&'a Ty>, source: &Source, span: Span) -> Result<Cow<'a, Ty>> {
-    match value {
-        OutputCondition::Name(name) if name == "returned" => returned.map(Cow::Borrowed).ok_or_else(|| Diagnostic {
-            source: source.clone(), span, code: "B225", message: "无返回值的函数没有returned输入".into(),
-        }),
-        OutputCondition::Name(name) => {
-            let Some((access, ty)) = input(name) else {
-                return source.fail(span, "B225", format!("输出条件没有输入{name}"));
-            };
-            if access == Access::Value || ty.dataset.is_some() { Ok(Cow::Borrowed(ty)) }
-            else { source.fail(span, "B225", "输出条件只引用按值输入快照、资源长度和实际returned") }
+    let Some(path) = ConditionPath::new(value) else {
+        return source.fail(span, "B225", "输出条件的字段来自输入或returned");
+    };
+    let name = path.name();
+    let ty = if path.returned() {
+        returned.ok_or_else(|| Diagnostic { source: source.clone(), span, code: "B225",
+            message: "无返回值的函数没有returned输入".into() })?
+    } else {
+        let Some((access, ty)) = input(name) else {
+            return source.fail(span, "B225", format!("输出条件没有输入{name}"));
+        };
+        if access != Access::Value && ty.dataset.is_none() {
+            return source.fail(span, "B225", "输出条件只引用按值输入快照、资源长度和实际returned");
         }
-        OutputCondition::Member(base, field) => {
-            let ty = typed_path(base, input, returned, source, span)?;
-            if (ty.array.is_some() || ty.dataset.is_some()) && field == "length" {
-                return Ok(Cow::Owned(Ty::scalar(Scalar::U32)));
+        ty
+    };
+    let mut selected = Some(Cow::Borrowed(ty));
+    path.fields(PathMode::Type, false, &mut selected, |ty| ty.as_deref(), |selected, action, field| {
+        let ty = selected.take().unwrap();
+        *selected = Some(match action {
+            PathField::Length => Cow::Owned(Ty::scalar(Scalar::U32)),
+            PathField::Variant => {
+                if ty.declared_variant(field).is_none() {
+                    return source.fail(span, "B225", "输出条件使用声明的返回变体名称");
+                }
+                Cow::Owned(Ty::scalar(Scalar::Bool))
             }
-            if ty.has_variants() {
-                return if ty.declared_variant(field).is_some() {
-                    Ok(Cow::Owned(Ty::scalar(Scalar::Bool)))
-                } else { source.fail(span, "B225", "输出条件使用声明的返回变体名称") };
-            }
-            member_type_only(ty, field, source, span)
-        }
-        _ => source.fail(span, "B225", "输出条件的字段来自输入或returned"),
-    }
+            PathField::Member => member_type_only(ty, field, source, span)?,
+        });
+        Ok(())
+    })?;
+    Ok(selected.unwrap())
 }
+
 async fn validate_output<'a>(world:&World,value: &str, condition: &OutputCondition,
     input: &impl Fn(&str) -> Option<(Access, &'a Ty)>, returned: Option<&'a Ty>,
     source: &Source, span: Span,
@@ -905,28 +796,58 @@ pub(super) fn resource_guard(ty: &Ty, offset: u32, guards: &[Presence]) -> Prese
     .clone()
 }
 
+#[repr(C)]
+struct OwnershipNode { kind: u32, resource: u32, variant: u32, children: u64 }
+
+#[repr(C)]
+struct OwnershipChild { model: *mut std::ffi::c_void, offset: u32 }
+
+#[repr(C)]
+struct OwnershipHost {
+    inspect: unsafe extern "C" fn(*const std::ffi::c_void) -> OwnershipNode,
+    restrict_resource: unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void, u32),
+    child: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u32) -> OwnershipChild,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.written_output::restrict_ownership"]
+    fn restrict_ownership(model: *mut std::ffi::c_void, offset: u32, context: *const std::ffi::c_void,
+        host: OwnershipHost);
+}
+
 pub(super) fn apply_ownership(model: &mut Returned, ty: &Ty, offset: u32, guards: &[Presence]) {
-    match model {
-        Returned::Dataset(data) => {
-            data.ownership = Ownership::Owned.restricted(&resource_guard(ty, offset, guards))
-        }
-        Returned::OwnedValue(value) => {
-            if value.value.ty.has_owned_presence() {
-                value.ownership = Ownership::Owned.restricted(&resource_guard(ty, offset, guards));
-            }
-            for (index, payload) in value.payloads.iter_mut().enumerate() {
-                if let Some(payload) = payload {
-                    let at = if value.value.ty.has_variants() {
-                        value.value.ty.variant_payload_offset()
-                    } else {
-                        value.value.ty.aggregate_part(index).0
-                    };
-                    apply_ownership(payload, ty, offset + at, guards);
-                }
-            }
-        }
-        _ => {}
+    struct Context<'a> { ty: &'a Ty, guards: &'a [Presence] }
+    unsafe extern "C" fn inspect(model: *const std::ffi::c_void) -> OwnershipNode {
+        let model = unsafe { &*model.cast::<Returned>() };
+        let (resource, variant, children) = match model {
+            Returned::OwnedValue(value) => (value.value.ty.has_owned_presence(), value.value.ty.has_variants(), value.payloads.len()),
+            _ => (false, false, 0),
+        };
+        OwnershipNode { kind: model.kind(), resource: u32::from(resource), variant: u32::from(variant), children: children as u64 }
     }
+    unsafe extern "C" fn restrict_resource(context: *const std::ffi::c_void, model: *mut std::ffi::c_void, offset: u32) {
+        let context = unsafe { &*context.cast::<Context<'_>>() };
+        let ownership = Ownership::Owned.restricted(&resource_guard(context.ty, offset, context.guards));
+        match unsafe { &mut *model.cast::<Returned>() } {
+            Returned::Dataset(data) => data.ownership = ownership,
+            Returned::OwnedValue(value) => value.ownership = ownership,
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
+    unsafe extern "C" fn child(model: *mut std::ffi::c_void, index: u64, variant: u32) -> OwnershipChild {
+        let Returned::OwnedValue(value) = (unsafe { &mut *model.cast::<Returned>() }) else { unsafe { std::hint::unreachable_unchecked() } };
+        let index = index as usize;
+        if let Some(child) = value.payloads[index].as_deref_mut() {
+            let offset = if variant != 0 { value.value.ty.variant_payload_offset() }
+                else { value.value.ty.aggregate_part(index).0 };
+            OwnershipChild { model: std::ptr::from_mut(child).cast(), offset }
+        } else {
+            OwnershipChild { model: std::ptr::null_mut(), offset: 0 }
+        }
+    }
+    let context = Context { ty, guards };
+    unsafe { restrict_ownership(std::ptr::from_mut(model).cast(), offset, std::ptr::from_ref(&context).cast(),
+        OwnershipHost { inspect, restrict_resource, child }) };
 }
 
 impl Builder<'_> {

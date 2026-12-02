@@ -521,3 +521,112 @@ extern "C" void input_names(address condition,address context,cfn<Node,address> 
         }
     }
 }
+
+extern "C" PathStart path_start(address value,cfn<Node,address> inspect) on cpu requires nonzero(inspect) {
+    address current=value;
+    Node child=inspect(current);
+    address length=nil();
+    while(child.kind==5) {
+        Node base=inspect(child.left);
+        if(base.kind==0 && length_name(child.text)){length=current;}
+        current=child.left;
+        child=base;
+    }
+    if(child.kind!=0){return PathStart(Bytes(nil(),0u64),nil(),nil(),0);}
+    return PathStart(child.text,current,length,returned_name(child.text)?2:1);
+}
+
+u32 visit_path(address value,address stop,PathMode mode,address context,cfn<Node,address> inspect,
+    cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field,bool terminal) on cpu
+    requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
+{
+    if(address_bits(value)==address_bits(stop)){return 1;}
+    Node member=inspect(value);
+    if(visit_path(member.left,stop,mode,context,inspect,layout,field,false)==0){return 0;}
+    PathField action=PathField::Member;
+    if(mode!=PathMode::Declaration) {
+        u32 facts=layout(context);
+        bool array=(facts&1)!=0;
+        bool dataset=(facts&2)!=0;
+        bool variant=(facts&4)!=0;
+        if(mode==PathMode::Type) {
+            if((array||dataset)&&length_name(member.text)){action=PathField::Length;}
+            else if(variant){action=PathField::Variant;}
+        } else {
+            if(terminal&&variant){action=PathField::Variant;}
+            else if(dataset&&length_name(member.text)){action=PathField::Length;}
+        }
+    }
+    return field(context,action,member.text);
+}
+
+extern "C" u32 path_fields(address value,address stop,PathMode mode,address context,cfn<Node,address> inspect,
+    cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field) on cpu
+    requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
+{
+    return visit_path(value,stop,mode,context,inspect,layout,field,true);
+}
+
+extern "C" u32 output_root(Bytes value,Bytes name) on cpu {
+    if(value.count<name.count){return 0;}
+    u64 i=0u64;
+    while(i<name.count){
+        u64 a=address_bits(value.data)+i;
+        u64 b=address_bits(name.data)+i;
+        if(unsafe_position<u8>(unsafe_address(a))!=unsafe_position<u8>(unsafe_address(b))){return 0;}
+        i+=1u64;
+    }
+    return u32(i==value.count || u32(unsafe_position<u8>(unsafe_address(address_bits(value.data)+i)))==46);
+}
+
+extern "C" LowerRequest lower_advance(address state,u32 value,LowerHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.frame) requires nonzero(host.enter)
+    requires nonzero(host.phase) requires nonzero(host.leave) requires nonzero(host.emit)
+{
+    LowerRequest end=LowerRequest(LowerNeed::End,nil(),Bytes(nil(),0u64));
+    u32 result=value;
+    while(true) {
+        LowerFrame frame=host.frame(state);
+        Node node=host.inspect(frame.value);
+        if(frame.phase==0) {
+            if(node.kind==0 || node.kind==5) {
+                host.phase(state,1);
+                return LowerRequest(LowerNeed::Path,frame.value,Bytes(nil(),0u64));
+            }
+            if(node.kind==6) {
+                Node child=host.inspect(node.left);
+                if(text_is(node.text,45,0,1u64) && child.kind==1) {
+                    result=host.emit(state,LowerOperation::Negative,child);
+                } else {
+                    host.phase(state,2);
+                    host.enter(state,node.left);
+                    continue;
+                }
+            } else if(node.kind==7){
+                host.phase(state,3);
+                host.enter(state,node.left);
+                continue;
+            } else if(node.kind==1){result=host.emit(state,LowerOperation::Number,node);}
+            else if(node.kind==2){result=host.emit(state,LowerOperation::Boolean,node);}
+            else if(node.kind==3){result=host.emit(state,LowerOperation::U32,node);}
+            else {result=host.emit(state,LowerOperation::Constant,node);}
+        } else if(frame.phase==2 && result==2) {
+            result=host.emit(state,LowerOperation::Unary,node);
+        } else if(frame.phase==3 && result==2) {
+            if(logical(node.text)) {
+                host.phase(state,1);
+                return LowerRequest(LowerNeed::Logical,node.right,node.text);
+            }
+            host.emit(state,LowerOperation::SaveLeft,node);
+            host.phase(state,4);
+            host.enter(state,node.right);
+            continue;
+        } else if(frame.phase==4 && result==2) {
+            result=host.emit(state,LowerOperation::Binary,node);
+        }
+
+        if(result==0){return end;}
+        if(result==2){host.emit(state,LowerOperation::Bound,node);}
+        if(host.leave(state)==0){return end;}
+    }
+}

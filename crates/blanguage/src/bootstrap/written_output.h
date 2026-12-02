@@ -17,3 +17,13 @@ extern "C" WrittenStep written_step(Cursor state,WrittenFacts f) on cpu;
 extern "C" ConditionalStep conditional_step(Cursor state,ConditionalFacts f) on cpu;
 extern "C" DataStep data_step(Cursor state,DataFacts f) on cpu;
 extern "C" ResourceStep resource_step(Cursor state,ResourceFacts f) on cpu;
+
+struct OwnershipNode {u32 kind;u32 resource;u32 variant;u64 children;};
+struct OwnershipChild {address model;u32 offset;};
+struct OwnershipHost {
+    cfn<OwnershipNode,address> inspect;
+    cfn<void,address,address,u32> restrict_resource;
+    cfn<OwnershipChild,address,u64,u32> child;
+};
+extern "C" void restrict_ownership(address model,u32 offset,address context,OwnershipHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.restrict_resource) requires nonzero(host.child);

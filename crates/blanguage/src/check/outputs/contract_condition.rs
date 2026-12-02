@@ -374,6 +374,262 @@ pub(super) fn add_input_names(condition: &OutputCondition, names: &mut BTreeSet<
     unsafe { b_input_names(address(condition),ptr::from_mut(names).cast(),node,emit) };
 }
 
+#[repr(C)]
+struct PathStart { name: Bytes, base: Address, length: Address, kind: u32 }
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(super) enum PathField { Member, Length, Variant }
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(super) enum PathMode { Declaration, Type, Value }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.contract_condition::path_start"]
+    fn path_start(value: Address, inspect: unsafe extern "C" fn(Address) -> Node) -> PathStart;
+    #[link_name = "bootstrap.contract_condition::path_fields"]
+    fn path_fields(value: Address, stop: Address, mode: PathMode, context: Address,
+        inspect: unsafe extern "C" fn(Address) -> Node, layout: unsafe extern "C" fn(Address) -> u32,
+        field: unsafe extern "C" fn(Address, PathField, Bytes) -> u32) -> u32;
+    #[link_name = "bootstrap.contract_condition::output_root"]
+    fn b_output_root(value: Bytes, name: Bytes) -> u32;
+}
+
+pub(super) struct ConditionPath<'a> {
+    expression: &'a OutputCondition,
+    start: PathStart,
+}
+
+impl<'a> ConditionPath<'a> {
+    pub(super) fn new(expression: &'a OutputCondition) -> Option<Self> {
+        let start = unsafe { path_start(address(expression), node) };
+        (start.kind != 0).then_some(Self { expression, start })
+    }
+
+    pub(super) fn name(&self) -> &'a str { unsafe { self.start.name.text() } }
+    pub(super) fn returned(&self) -> bool { self.start.kind == 2 }
+    pub(super) fn has_direct_length(&self) -> bool { !self.start.length.is_null() }
+
+    pub(super) fn fields<S, L, F>(&self, mode: PathMode, from_length: bool, state: &mut S, layout: L, field: F) -> Result<()>
+    where
+        L: Fn(&S) -> Option<&Ty>,
+        F: FnMut(&mut S, PathField, &'a str) -> Result<()>,
+    {
+        struct Visit<'s, S, L, F> { state: &'s mut S, layout: L, field: F, result: Result<()> }
+        unsafe extern "C" fn inspect_layout<S, L: Fn(&S) -> Option<&Ty>, F>(context: Address) -> u32 {
+            let visit = unsafe { &*context.cast::<Visit<'_, S, L, F>>() };
+            (visit.layout)(visit.state).map_or(0, |ty| {
+                u32::from(ty.array.is_some()) | (u32::from(ty.dataset.is_some()) << 1)
+                    | (u32::from(ty.has_variants()) << 2)
+            })
+        }
+        unsafe extern "C" fn apply<'a, S, L, F: FnMut(&mut S, PathField, &'a str) -> Result<()>>(
+            context: Address, action: PathField, name: Bytes,
+        ) -> u32 {
+            let visit = unsafe { &mut *context.cast::<Visit<'_, S, L, F>>() };
+            visit.result = (visit.field)(visit.state, action, unsafe { name.text() });
+            u32::from(visit.result.is_ok())
+        }
+        let stop = if from_length { self.start.length } else { self.start.base };
+        let mut visit = Visit { state, layout, field, result: Ok(()) };
+        unsafe { path_fields(address(self.expression), stop, mode, ptr::from_mut(&mut visit).cast(),
+            node, inspect_layout::<S, L, F>, apply::<S, L, F>) };
+        visit.result
+    }
+}
+
+pub(super) fn output_root(value: &str, name: &str) -> bool {
+    unsafe { b_output_root(Bytes::of(value), Bytes::of(name)) != 0 }
+}
+
+async fn path(
+    builder: &mut Builder<'_>,
+    definition: Contract<'_>,
+    value: &OutputCondition,
+    inputs: &BTreeMap<String, Value>,
+    returned: Option<&Value>,
+    span: Span,
+) -> Result<Value> {
+    let Some(path) = ConditionPath::new(value) else {
+        return builder.fail(span, "B225", "输出条件的字段选择来自输入或 returned 的声明布局");
+    };
+    let name = path.name();
+    let length = path.has_direct_length().then(|| inputs.get(&format!("{name}.length"))).flatten();
+    let value = if let Some(value) = length.or_else(|| if path.returned() { returned } else { inputs.get(name) }) {
+        value.clone()
+    } else {
+        if path.returned() || definition.condition_scope().has_parameter(name) {
+            return definition.source.fail(span, "B225", "输出条件只引用按值输入快照、资源长度和实际 returned");
+        }
+        let key = builder.world.resolve(name, &definition.module, &definition.imports, true).unique()
+            .filter(|key| builder.world.functions[key].function.kind() == FunctionKind::Constant)
+            .ok_or_else(|| Diagnostic { source: definition.source.clone(), span, code: "B225",
+                message: format!("输出条件没有输入或编译期常量 {name}") })?;
+        if definition.public && !builder.world.functions[&key].public {
+            return definition.source.fail(span, "B225", "公开输出条件的模块常量必须在接口中可见");
+        }
+        let constant = unsafe { builder.world.call(constant::evaluate(builder.world, &key, &[])).await }?;
+        let (ty, bits, origin) = constant.value.clone();
+        builder.evaluated_constant(ty, bits, origin)
+    };
+    let mut current = Some(value);
+    path.fields(PathMode::Value, length.is_some(), &mut current,
+        |current| current.as_ref().map(|value| &value.ty), |current, action, field| {
+            let value = current.take().unwrap();
+            *current = Some(match action {
+                PathField::Length => builder.value_component(&value, 1),
+                PathField::Variant => {
+                    let Some(discriminant) = value.ty.declared_variant(field) else {
+                        return builder.fail(span, "B225", "输出条件使用声明的返回变体名称");
+                    };
+                    let tag = builder.value_component(&value, 0);
+                    let expected = builder.constant(tag.ty.components[0].0, Bits::from(discriminant));
+                    builder.binary("==", tag, expected, span, None)?
+                }
+                PathField::Member => builder.member_value(value, field, span)?,
+            });
+            Ok(())
+        })?;
+    Ok(current.unwrap())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LowerFrame { value: Address, phase: u32 }
+
+#[repr(u32)]
+enum LowerOperation { Number, Boolean, U32, Constant, Negative, SaveLeft, Unary, Binary, Bound }
+
+#[repr(u32)]
+enum LowerNeed { End, Path, Logical }
+
+#[repr(C)]
+struct LowerRequest { need: LowerNeed, value: Address, operation: Bytes }
+
+#[repr(C)]
+struct LowerHost {
+    inspect: unsafe extern "C" fn(Address) -> Node,
+    frame: unsafe extern "C" fn(Address) -> LowerFrame,
+    enter: unsafe extern "C" fn(Address, Address),
+    phase: unsafe extern "C" fn(Address, u32),
+    leave: unsafe extern "C" fn(Address) -> u32,
+    emit: unsafe extern "C" fn(Address, LowerOperation, Node) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.contract_condition::lower_advance"]
+    fn lower_advance(state: Address, value: u32, host: LowerHost) -> LowerRequest;
+}
+
+struct OperandFrame {
+    frame: LowerFrame,
+    left: Option<Value>,
+}
+
+struct Lowering<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    span: Span,
+    frames: Vec<OperandFrame>,
+    current: Option<Value>,
+    error: Option<Diagnostic>,
+}
+
+impl Lowering<'_, '_> {
+    fn advance(&mut self) -> LowerRequest {
+        unsafe extern "C" fn frame(ctx: Address) -> LowerFrame {
+            unsafe { &*ctx.cast::<Lowering<'_, '_>>() }.frames.last().unwrap().frame
+        }
+        unsafe extern "C" fn enter(ctx: Address, value: Address) {
+            unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() }.frames.push(OperandFrame {
+                frame: LowerFrame { value, phase: 0 }, left: None,
+            });
+        }
+        unsafe extern "C" fn phase(ctx: Address, phase: u32) {
+            unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() }.frames.last_mut().unwrap().frame.phase = phase;
+        }
+        unsafe extern "C" fn leave(ctx: Address) -> u32 {
+            let state = unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() };
+            state.frames.pop();
+            u32::from(!state.frames.is_empty())
+        }
+        unsafe extern "C" fn emit(ctx: Address, operation: LowerOperation, node: Node) -> u32 {
+            let state = unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() };
+            match state.emit(operation, node) {
+                Ok(()) => if state.current.is_some() { 2 } else { 1 },
+                Err(err) => { state.error = Some(err); 0 }
+            }
+        }
+        let value = if self.current.is_some() { 2 } else { 1 };
+        unsafe { lower_advance(ptr::from_mut(self).cast(), value,
+            LowerHost { inspect: node, frame, enter, phase, leave, emit }) }
+    }
+
+    fn emit(&mut self, operation: LowerOperation, node: Node) -> Result<()> {
+        let builder = &mut self.builder;
+        let span = self.span;
+        let current = &mut self.current;
+        *current = match operation {
+            LowerOperation::Number => builder.number_expression(unsafe { node.text.text() }, span)?,
+            LowerOperation::Boolean => Some(builder.constant(Scalar::Bool, Bits::from(node.flag != 0))),
+            LowerOperation::U32 => Some(builder.constant(Scalar::U32, Bits::from(node.flag))),
+            LowerOperation::Constant => {
+                let value = unsafe { borrowed::<OutputConstant>(node.left) };
+                Some(builder.evaluated_constant(value.ty.clone(), value.bits.clone(), value.generated_origin.clone()))
+            }
+            LowerOperation::Negative => Some(builder.negative_number(unsafe { node.text.text() }, span)?),
+            LowerOperation::SaveLeft => {
+                self.frames.last_mut().unwrap().left = current.take();
+                None
+            }
+            LowerOperation::Unary => Some(builder.unary_value(unsafe { node.text.text() }, current.take().unwrap(), span)?),
+            LowerOperation::Binary => {
+                let left = self.frames.last_mut().unwrap().left.take().unwrap();
+                Some(builder.binary(unsafe { node.text.text() }, left, current.take().unwrap(), span, None)?)
+            }
+            LowerOperation::Bound => {
+                builder.bound_value(current.as_mut().unwrap());
+                return Ok(());
+            }
+        };
+        Ok(())
+    }
+}
+
+pub(super) async fn lower(
+    builder: &mut Builder<'_>, definition: Contract<'_>, condition: &OutputCondition,
+    inputs: &BTreeMap<String, Value>, returned: Option<&Value>, span: Span,
+) -> Result<Option<Value>> {
+    let world = builder.world;
+    let mut state = Lowering {
+        builder, span, frames: vec![OperandFrame {
+            frame: LowerFrame { value: address(condition), phase: 0 }, left: None,
+        }],
+        current: None, error: None,
+    };
+    loop {
+        let request = state.advance();
+        if let Some(error) = state.error.take() { return Err(error); }
+        match request.need {
+            LowerNeed::End => return Ok(state.current),
+            LowerNeed::Path => {
+                let condition = unsafe { borrowed::<OutputCondition>(request.value) };
+                state.current = Some(path(state.builder, definition, condition, inputs, returned, span).await?);
+            }
+            LowerNeed::Logical => {
+                let left = state.current.take().unwrap();
+                state.builder.require_bool(&left, span)?;
+                let right = unsafe { borrowed::<OutputCondition>(request.value) };
+                let op = unsafe { request.operation.text() };
+                state.current = unsafe { world.call(state.builder.short_circuit_value(op, left, span, async |builder| {
+                    Ok(unsafe { world.call(lower(builder, definition, right, inputs, returned, span)).await }?
+                        .map(|value| returns::Returned::Value(Box::new(value))))
+                }, async |_, _| Ok(()), span)).await }?;
+            }
+        }
+    }
+}
+
 pub(super) fn positional_index(name: &str) -> usize {
     let index = unsafe { b_positional_index(name.as_ptr(), name.len() as u64) };
     usize::try_from(index).unwrap_or(usize::MAX)
