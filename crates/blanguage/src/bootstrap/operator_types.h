@@ -80,9 +80,22 @@ extern "C" GeometryOutcome geometry_value(GeometryBuiltin builtin,usize count,Ge
     requires nonzero(host.emitter.project_component) requires nonzero(host.emitter.release_value)
     requires nonzero(host.uniform) requires nonzero(host.inputs) requires nonzero(host.cross);
 
+enum FixedIndexScope:u32 { Start=0; Hold=1; Evaluate=2; Release=3; Complete=4; };
+extern "C" FixedIndexScope fixed_index_scope(FixedIndexScope previous, u32 value_borrows, u32 application_element) on cpu;
+
 enum FixedProjectionKind:u32 { Components=0; Vector=1; Array=2; };
-struct FixedProjection { FixedProjectionKind kind; usize first; };
-extern "C" FixedProjection fixed_projection(u32 array, usize width, u32 known, usize index) on cpu;
+struct FixedIndexShape { usize width; u32 place; u32 array; u32 value_uniform; u32 index_uniform; };
+struct FixedProjection { usize first; usize end; FixedProjectionKind kind; u32 valid; u32 uniform; };
+struct FixedIndexHost {
+    address context;
+    cfn<u32,address> check_type;
+    cfn<u32,address> ensures memory(read) in_bounds;
+    cfn<void,address> observe;
+    cfn<usize,address> ensures memory(read) constant;
+};
+extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
+    requires nonzero(host.check_type) requires nonzero(host.in_bounds)
+    requires nonzero(host.observe) requires nonzero(host.constant);
 
 struct FixedArrayAddress {
     u32 element_size;

@@ -324,11 +324,28 @@ extern "C" Plan unary(address bytes,u64 length,Operand value,Queries queries) on
 }
 
 
-extern "C" FixedProjection fixed_projection(u32 array, usize width, u32 known, usize index) on cpu {
-    if (known != 0) {
-        return FixedProjection(FixedProjectionKind::Components, index * width);
+extern "C" FixedIndexScope fixed_index_scope(FixedIndexScope previous, u32 value_borrows, u32 application_element) on cpu {
+    bool held = value_borrows != 0 || application_element != 0;
+    if (previous == FixedIndexScope::Start && held) { return FixedIndexScope::Hold; }
+    if (previous == FixedIndexScope::Start || previous == FixedIndexScope::Hold) { return FixedIndexScope::Evaluate; }
+    if (previous == FixedIndexScope::Evaluate && held) { return FixedIndexScope::Release; }
+    return FixedIndexScope::Complete;
+}
+
+extern "C" FixedProjection plan_fixed_index(FixedIndexShape shape, FixedIndexHost host) on cpu
+    requires nonzero(host.check_type) requires nonzero(host.in_bounds)
+    requires nonzero(host.observe) requires nonzero(host.constant) {
+    if (host.check_type(host.context) == 0 || host.in_bounds(host.context) == 0) {
+        return FixedProjection(0u64, 0u64, FixedProjectionKind::Components, 0, 0);
     }
-    return FixedProjection(array != 0 ? FixedProjectionKind::Array : FixedProjectionKind::Vector, 0u64);
+    if (shape.place != 0) { host.observe(host.context); }
+    usize constant = host.constant(host.context);
+    if (constant != 0xffffffffffffffffu64) {
+        usize first = constant * shape.width;
+        return FixedProjection(first, first + shape.width, FixedProjectionKind::Components, 1, shape.value_uniform);
+    }
+    FixedProjectionKind kind = shape.array != 0 ? FixedProjectionKind::Array : FixedProjectionKind::Vector;
+    return FixedProjection(0u64, 0u64, kind, 1, shape.value_uniform & shape.index_uniform);
 }
 
 extern "C" usize fixed_array_address(FixedArrayAddress layout, FixedArrayEmitter emitter) on cpu

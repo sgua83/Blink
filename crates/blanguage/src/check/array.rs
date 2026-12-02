@@ -156,36 +156,97 @@ impl Place {
         (base, *offset, words)
     }
 }
+#[allow(dead_code)]
 #[repr(u32)]
-enum FixedProjectionKind {
-    Components,
-    Vector,
-    Array,
+enum FixedIndexScope { Start, Hold, Evaluate, Release, Complete }
+
+enum FixedIndexBase<'a> {
+    Value(&'a Value),
+    Place(&'a Place),
+}
+
+impl FixedIndexBase<'_> {
+    fn facts(&self) -> (bool, bool) {
+        match self {
+            Self::Value(value) => (value.ty.contains_borrows(), false),
+            Self::Place(place) => (false, matches!(place.storage(), Place::ApplicationElement { .. })),
+        }
+    }
+
+    fn binding(&self) -> Binding {
+        match self {
+            Self::Value(value) => Binding::Value((*value).clone()),
+            Self::Place(place) => Binding::AtomicBorrow((*place).clone()),
+        }
+    }
+}
+
+#[repr(u32)]
+enum FixedProjectionKind { Components, Vector, Array }
+
+#[repr(C)]
+struct FixedIndexShape {
+    width: usize,
+    place: u32,
+    array: u32,
+    value_uniform: u32,
+    index_uniform: u32,
 }
 
 #[repr(C)]
 struct FixedProjection {
-    kind: FixedProjectionKind,
     first: usize,
+    end: usize,
+    kind: FixedProjectionKind,
+    valid: u32,
+    uniform: u32,
+}
+
+#[repr(C)]
+struct FixedIndexHost {
+    context: *mut c_void,
+    check_type: unsafe extern "C" fn(*mut c_void) -> u32,
+    in_bounds: unsafe extern "C" fn(*const c_void) -> u32,
+    observe: unsafe extern "C" fn(*mut c_void),
+    constant: unsafe extern "C" fn(*const c_void) -> usize,
+}
+
+struct FixedIndexCheck<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    index: &'a Value,
+    count: u32,
+    span: Span,
+    type_result: Result<()>,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.operator_types::fixed_projection"]
-    fn fixed_projection(array: u32, width: usize, known: u32, index: usize) -> FixedProjection;
+    #[link_name = "bootstrap.operator_types::fixed_index_scope"]
+    fn fixed_index_scope(previous: FixedIndexScope, value_borrows: u32, application_element: u32) -> FixedIndexScope;
+
+    #[link_name = "bootstrap.operator_types::plan_fixed_index"]
+    fn plan_fixed_index(shape: FixedIndexShape, host: FixedIndexHost) -> FixedProjection;
 }
 
-impl FixedProjection {
-    fn of(source: &Ty, element: &Ty, index: &Value) -> Self {
-        let constant = index.constant.as_ref().map(|bits| bits[0] as usize);
-        unsafe {
-            fixed_projection(
-                u32::from(source.array.is_some()),
-                element.components.len(),
-                u32::from(constant.is_some()),
-                constant.unwrap_or(0),
-            )
-        }
-    }
+unsafe extern "C" fn fixed_index_type(context: *mut c_void) -> u32 {
+    let state = unsafe { &mut *context.cast::<FixedIndexCheck<'_, '_>>() };
+    state.type_result = state.builder.require_same(&Ty::scalar(Scalar::U32), &state.index.ty, state.span);
+    u32::from(state.type_result.is_ok())
+}
+
+unsafe extern "C" fn fixed_index_bounds(context: *const c_void) -> u32 {
+    let state = unsafe { &*context.cast::<FixedIndexCheck<'_, '_>>() };
+    u32::from(state.builder.index_in(state.index, IndexDomain::Fixed(state.count), state.count, None))
+}
+
+unsafe extern "C" fn fixed_index_observe(context: *mut c_void) {
+    let state = unsafe { &mut *context.cast::<FixedIndexCheck<'_, '_>>() };
+    state.builder.observe_bounds(state.index);
+}
+
+unsafe extern "C" fn fixed_index_constant(context: *const c_void) -> usize {
+    let state = unsafe { &*context.cast::<FixedIndexCheck<'_, '_>>() };
+    // A validated fixed index is u32, so it cannot use the absence marker.
+    state.index.constant.as_ref().map_or(usize::MAX, |bits| bits[0] as usize)
 }
 
 #[repr(C)]
@@ -500,41 +561,52 @@ impl Builder<'_> {
         }
         OwnedBinding { place, proof, uniform, initialization: None }
     }
-    pub(super) async fn array_place(&mut self, place: Place, expr: &Expr) -> Result<Option<Place>> {
-        let held = matches!(place.storage(), Place::ApplicationElement { .. })
-            .then(|| self.hold_binding(Binding::AtomicBorrow(place.clone())));
-        let index = unsafe { self.world.call(self.expr(expr)).await }?;
-        if let Some(name) = held {
-            self.env.remove(&name);
+    async fn evaluate_fixed_index(&mut self, base: FixedIndexBase<'_>,
+        evaluate: impl std::ops::AsyncFnOnce(&mut Self) -> Result<Option<Value>>) -> Result<Option<Value>> {
+        let (value_borrows, application_element) = base.facts();
+        let mut step = FixedIndexScope::Start;
+        let mut held = None;
+        let mut evaluate = Some(evaluate);
+        let mut result = None;
+        loop {
+            step = unsafe { fixed_index_scope(step, u32::from(value_borrows), u32::from(application_element)) };
+            match step {
+                FixedIndexScope::Hold => held = Some(self.hold_binding(base.binding())),
+                FixedIndexScope::Evaluate => result = Some(evaluate.take().unwrap()(self).await),
+                FixedIndexScope::Release => { self.env.remove(&held.take().unwrap()); }
+                FixedIndexScope::Complete => return result.unwrap(),
+                FixedIndexScope::Start => unreachable!(),
+            }
         }
-        let Some(index) = index else {
-            return Ok(None);
-        };
-        self.array_index(place, index, expr.span()).map(Some)
     }
+
+    pub(super) async fn array_place(&mut self, place: Place, expr: &Expr) -> Result<Option<Place>> {
+        let index = unsafe { self.world.call(self.evaluate_fixed_index(FixedIndexBase::Place(&place),
+            async |builder| unsafe { builder.world.call(builder.expr(expr)).await })).await }?;
+        index.map(|index| self.array_index(place, index, expr.span())).transpose()
+    }
+
     pub(super) async fn array_value_index(&mut self,value:Value,expr:&Expr)->Result<Option<Value>> {
         unsafe { self.world.call(self.array_value_at(value,expr.span(),async |builder|unsafe { builder.world.call(builder.expr(expr)).await })).await }
     }
     pub(super) async fn array_value_at(&mut self,value:Value,span:Span,index:impl std::ops::AsyncFnOnce(&mut Self)->Result<Option<Value>>)->Result<Option<Value>> {
-        let held = value.ty.contains_borrows().then(|| self.hold_binding(Binding::Value(value.clone())));
-        let evaluated = index(self).await;
-        if let Some(name) = held { self.env.remove(&name); }
-        let Some(index) = evaluated? else {
-            return Ok(None);
-        };
+        let selected = unsafe { self.world.call(self.evaluate_fixed_index(FixedIndexBase::Value(&value), index)).await }?;
+        let Some(index) = selected else { return Ok(None); };
         let (ty, count) = value.ty.indexed_element().unwrap();
-        self.check_fixed_index(&index, count, span, "固定值下标有效性无法静态证明")?;
-        let projection = FixedProjection::of(&value.ty, &ty, &index);
+        let shape = FixedIndexShape {
+            width: ty.components.len(), place: 0, array: u32::from(value.ty.array.is_some()),
+            value_uniform: u32::from(value.uniform), index_uniform: u32::from(index.uniform),
+        };
+        let projection = self.prepare_fixed_index(shape, count, &index, span)?;
         match projection.kind {
             FixedProjectionKind::Components => {
-                let first = projection.first;
-                let components: Vec<_> = (first..first + ty.components.len()).collect();
+                let components: Vec<_> = (projection.first..projection.end).collect();
                 Ok(Some(Value {
                     proof: value.projected_proof(&components),
                     literal: false,
                     ty,
                     regs: components.iter().map(|i| value.regs[*i]).collect(),
-                    uniform: value.uniform,
+                    uniform: projection.uniform != 0,
                     constant: value.constant.map(|b| components.iter().map(|i| b[*i]).collect()),
                 }))
             }
@@ -545,45 +617,50 @@ impl Builder<'_> {
                 let selected = ownership::ApplicationIndex::of(&index);
                 let proof = self.array_value_proof(&proof, &value.ty, &ty, count, selected, &[reg]);
                 let constant = proof.known_value(&ty);
-                let uniform = value.uniform && index.uniform;
+                let uniform = projection.uniform != 0;
                 Ok(Some(Value { ty, regs: vec![reg], proof, uniform, constant, literal: false }))
             }
             FixedProjectionKind::Array => {
                 let array = value.ty.clone();
                 let selected = ownership::ApplicationIndex::of(&index);
-                let uniform = value.uniform && index.uniform;
                 let OwnedBinding { place, proof, .. } = self.materialize_array(value, None);
                 self.observe_bounds(&index);
                 let place = self.lower_array_storage(place, &index, ty);
                 let mut result = unsafe { self.world.call(self.read_place(&place, span, None)).await }?;
                 result.proof = self.array_value_proof(&proof, &array, &result.ty, count, selected, &result.regs);
-                result.uniform = uniform;
+                result.uniform = projection.uniform != 0;
                 result.constant = result.proof.known_value(&result.ty);
                 Ok(Some(result))
             }
         }
     }
 
-    fn check_fixed_index(&self, index: &Value, count: u32, span: Span, message: &str) -> Result<()> {
-        self.require_same(&Ty::scalar(Scalar::U32), &index.ty, span)?;
-        if !self.index_in(index, IndexDomain::Fixed(count), count, None) {
-            return self.fail(span, "B137", message);
-        }
-        Ok(())
+    fn prepare_fixed_index(&mut self, shape: FixedIndexShape, count: u32, index: &Value, span: Span) -> Result<FixedProjection> {
+        let mut state = FixedIndexCheck { builder: self, index, count, span, type_result: Ok(()) };
+        let host = FixedIndexHost {
+            context: std::ptr::from_mut(&mut state).cast(), check_type: fixed_index_type,
+            in_bounds: fixed_index_bounds, observe: fixed_index_observe, constant: fixed_index_constant,
+        };
+        let diagnostic = if shape.place != 0 {
+            "固定值下标有效性无法静态证明；使用常量下标、有界循环或实际长度条件"
+        } else {
+            "固定值下标有效性无法静态证明"
+        };
+        let projection = unsafe { plan_fixed_index(shape, host) };
+        state.type_result?;
+        if projection.valid != 0 { Ok(projection) } else { self.fail(span, "B137", diagnostic) }
     }
 
     pub(super) fn array_index(&mut self, place: Place, index: Value, span: Span) -> Result<Place> {
         let (element, count) = place.ty().indexed_element().unwrap();
-        self.check_fixed_index(
-            &index, count, span,
-            "固定值下标有效性无法静态证明；使用常量下标、有界循环或实际长度条件",
-        )?;
-        self.observe_bounds(&index);
-        let projection = FixedProjection::of(place.ty(), &element, &index);
+        let shape = FixedIndexShape {
+            width: element.components.len(), place: 1, array: u32::from(place.ty().array.is_some()),
+            value_uniform: 0, index_uniform: 0,
+        };
+        let projection = self.prepare_fixed_index(shape, count, &index, span)?;
         match projection.kind {
             FixedProjectionKind::Components => {
-                let first = projection.first;
-                let components: Vec<_> = (first..first + element.components.len()).collect();
+                let components: Vec<_> = (projection.first..projection.end).collect();
                 Ok(place.project(element, &components))
             }
             FixedProjectionKind::Vector => Ok(self.vector_index(place, index, element)),
