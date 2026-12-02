@@ -183,3 +183,7 @@ extern "C" void materialize_local_value(usize first_slot, usize slots, address r
     usize register_count, address context, cfn<void,address,usize,usize> store,
     cfn<void,address> initialize) on cpu
     requires nonzero(store) requires nonzero(initialize);
+
+enum ContractPathKind:u32 {Root=0;Field=1;Elements=2;Invalid=3;};
+struct ContractPathPart {usize begin;usize end;ContractPathKind kind;};
+extern "C" usize read_contract_path(address text,usize length,address parts) on cpu;

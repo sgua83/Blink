@@ -509,3 +509,42 @@ extern "C" void materialize_local_value(usize first_slot, usize slots, address r
     }
     initialize(context);
 }
+
+u32 contract_path_byte(address text,usize at) on cpu {
+    return u32(unsafe_position<u8>(unsafe_address(address_bits(text)+at)));
+}
+
+usize contract_path_name_end(address text,usize length,usize start) on cpu {
+    usize at=start;
+    while(at<length) {
+        let byte=contract_path_byte(text,at);
+        if(byte==46 || byte==91){break;}
+        at+=1u64;
+    }
+    return at;
+}
+
+void write_contract_path_part(address parts,usize index,ContractPathPart part) on cpu {
+    unsafe_position<ContractPathPart>(unsafe_address(address_bits(parts)+index*24u64))=part;
+}
+
+extern "C" usize read_contract_path(address text,usize length,address parts) on cpu {
+    usize at=contract_path_name_end(text,length,0u64);
+    write_contract_path_part(parts,0u64,ContractPathPart(0u64,at,ContractPathKind::Root));
+    usize count=1u64;
+    while(at<length) {
+        if(contract_path_byte(text,at)==46) {
+            let begin=at+1u64;
+            at=contract_path_name_end(text,length,begin);
+            write_contract_path_part(parts,count,ContractPathPart(begin,at,ContractPathKind::Field));
+        } else if(length-at>=3u64 && contract_path_byte(text,at+1u64)==42 && contract_path_byte(text,at+2u64)==93) {
+            write_contract_path_part(parts,count,ContractPathPart(at,at+3u64,ContractPathKind::Elements));
+            at+=3u64;
+        } else {
+            write_contract_path_part(parts,count,ContractPathPart(at,length,ContractPathKind::Invalid));
+            at=length;
+        }
+        count+=1u64;
+    }
+    return count;
+}

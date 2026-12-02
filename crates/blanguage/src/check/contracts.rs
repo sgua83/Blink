@@ -1,6 +1,121 @@
 //! 函数约束精化原参数与真实资源模型；调用点证明真实前提，不生成运行期检查。
 use super::*;
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum PathKind { Root, Field, Elements, Invalid }
+
+#[repr(C)]
+struct PathPart {
+    begin: usize,
+    end: usize,
+    kind: PathKind,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_inputs::read_contract_path"]
+    fn read_contract_path(text: *const u8, length: usize, parts: *mut PathPart) -> usize;
+}
+
+struct ContractPath<S> {
+    text: S,
+    parts: Vec<PathPart>,
+}
+
+#[derive(Clone, Copy)]
+struct PathTail<'a> {
+    text: &'a str,
+    parts: &'a [PathPart],
+}
+
+impl<S: AsRef<str>> ContractPath<S> {
+    fn new(text: S) -> Self {
+        let input = text.as_ref();
+        let mut parts = Vec::with_capacity(input.len() + 1);
+        // The root takes one entry, and each following entry consumes a delimiter.
+        unsafe {
+            let count = read_contract_path(input.as_ptr(), input.len(), parts.as_mut_ptr());
+            parts.set_len(count);
+        }
+        Self { text, parts }
+    }
+
+    fn root(&self) -> &str { &self.text.as_ref()[..self.parts[0].end] }
+
+    fn member_root(&self) -> &str {
+        let text = self.text.as_ref();
+        let end = self.members_start().next().map_or(text.len(), |start| start - 1);
+        &text[..end]
+    }
+
+    fn member_suffix(&self) -> Option<&str> {
+        self.members_start().next().map(|start| &self.text.as_ref()[start..])
+    }
+
+    fn members_start(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parts.iter().filter(|part| part.kind == PathKind::Field).map(|part| part.begin)
+    }
+
+    // An ordinary field extends to the next dot, including any element marker.
+    // Common-element selection consumes the same parts as explicit levels.
+    fn members(&self) -> impl Iterator<Item = &str> + '_ {
+        let text = self.text.as_ref();
+        let mut starts = self.members_start().peekable();
+        std::iter::from_fn(move || {
+            let start = starts.next()?;
+            let end = starts.peek().map_or(text.len(), |next| next - 1);
+            Some(&text[start..end])
+        })
+    }
+
+    fn tail(&self) -> PathTail<'_> {
+        PathTail { text: self.text.as_ref(), parts: &self.parts[1..] }
+    }
+}
+
+impl<'a> PathTail<'a> {
+    fn text(self, part: &PathPart) -> &'a str { &self.text[part.begin..part.end] }
+
+    fn fields(self) -> impl Iterator<Item = &'a str> + 'a {
+        self.parts.iter().map(move |part| self.text(part))
+    }
+
+    fn next(self) -> Option<(&'a PathPart, Self)> {
+        let (part, rest) = self.parts.split_first()?;
+        Some((part, Self { parts: rest, ..self }))
+    }
+
+    fn levels(self) -> impl Iterator<Item = Self> + 'a {
+        self.parts.split(|part| part.kind == PathKind::Elements)
+            .map(move |parts| Self { parts, ..self })
+    }
+
+    fn has_elements(self) -> bool {
+        self.parts.iter().any(|part| part.kind == PathKind::Elements)
+    }
+
+    fn is_length(self) -> bool {
+        matches!(self.parts, [part] if part.kind == PathKind::Field && self.text(part) == "length")
+    }
+
+    fn without_elements(self) -> Self {
+        match self.next() {
+            Some((part, rest)) if part.kind == PathKind::Elements => rest,
+            _ => self,
+        }
+    }
+}
+
+fn projection_fields<'a>(mut ty: &'a Ty, path: &'a [usize]) -> impl Iterator<Item = &'a str> {
+    path.iter().map(move |index| {
+        let (name, _, next) = &ty.fields[*index];
+        ty = next;
+        name.as_str()
+    })
+}
+
+
 pub(super) fn root_lengths(
     env: &BTreeMap<String, Root>,
     definition: &Definition,
@@ -127,7 +242,7 @@ enum Predicate {
     Range(Selection, Scalar, Vec<(Bits, Bits)>),
     Nonempty(Resource),
     Index(Selection, Resource, Option<(bounds::Condition, bounds::Condition)>),
-    Cleanup { value:String, when: bounds::Condition, required: bounds::Condition },
+    Cleanup { value: ContractPath<String>, when: bounds::Condition, required: bounds::Condition },
 }
 pub(super) struct Requirement {
     predicate: Predicate,
@@ -135,10 +250,13 @@ pub(super) struct Requirement {
 }
 
 async fn select(
-    builder: &mut Builder<'_>, definition: outputs::Contract<'_>, env: &BTreeMap<String, Binding>, path: &str, span: Span,
+    builder: &mut Builder<'_>, definition: outputs::Contract<'_>, env: &BTreeMap<String, Binding>,
+    path: &ContractPath<&str>, span: Span,
 ) -> Result<Selection> {
-    if path.contains("[*]"){return unsafe { builder.world.call(select_elements(builder,definition,env,path,span)).await };}
-    let root = path.split('.').next().unwrap();
+    if path.tail().has_elements() {
+        return unsafe { builder.world.call(select_elements(builder, definition, env, path, span)).await };
+    }
+    let root = path.member_root();
     let value = match env.get(root) {
         Some(Binding::Value(value)) => value,
         Some(Binding::OwnedValue(value))
@@ -146,11 +264,12 @@ async fn select(
                 parameter.name() == root && parameter.access() == Access::Value) => &value.value,
         _ => return definition.source.fail(span, "B225", "值约束需要按值参数或其字段；不能读取原子位置或数据集元素"),
     };
-    select_value(value, path, &definition.source, span)
+    select_value(value, path, path.members(), &definition.source, span)
 }
-fn select_value(value: &Value, path: &str, source: &Source, span: Span) -> Result<Selection> {
-    let mut fields = path.split('.');
-    let root = fields.next().unwrap();
+fn select_value<'a>(
+    value: &Value, path: &ContractPath<&str>, fields: impl Iterator<Item = &'a str>,
+    source: &Source, span: Span,
+) -> Result<Selection> {
     let mut value = value.clone();
     let mut components: Vec<_> = (0..value.regs.len()).collect();
     for field in fields {
@@ -159,7 +278,7 @@ fn select_value(value: &Value, path: &str, source: &Source, span: Span) -> Resul
                 source: source.clone(),
                 span,
                 code: "B225",
-                message: format!("约束字段 {path}：{}", error.message),
+                message: format!("约束字段 {}：{}", path.text, error.message),
             })?;
         components = indices.iter().map(|i| components[*i]).collect();
         value = Value {
@@ -175,7 +294,7 @@ fn select_value(value: &Value, path: &str, source: &Source, span: Span) -> Resul
         };
     }
     Ok(Selection {
-        root: root.into(),components,value,element_paths:Vec::new(),scope:None,
+        root: path.root().into(),components,value,element_paths:Vec::new(),scope:None,
     })
 }
 
@@ -272,11 +391,14 @@ impl Selection {
         }
     }
 }
-fn field_path(mut ty:&Ty,path:&str,source:&Source,span:Span)->Result<Vec<usize>> {
-    let mut result=Vec::new();
-    for field in path.trim_start_matches('.').split('.').filter(|field|!field.is_empty()) {
-        let Some(index)=ty.fields.iter().position(|(name,..)|name==field)else{return source.fail(span,"B225",format!("共同元素资源路径需要实际dataset字段：{path}"));};
-        result.push(index);ty=&ty.fields[index].2;
+fn field_path(mut ty: &Ty, path: PathTail<'_>, source: &Source, span: Span) -> Result<Vec<usize>> {
+    let mut result = Vec::new();
+    for field in path.fields().filter(|field| !field.is_empty()) {
+        let Some(index) = ty.fields.iter().position(|(name, ..)| name == field) else {
+            return source.fail(span, "B225", format!("共同元素资源路径需要实际dataset字段：{}", path.text));
+        };
+        result.push(index);
+        ty = &ty.fields[index].2;
     }
     Ok(result)
 }
@@ -309,25 +431,28 @@ pub(super) async fn element_input_paths(builder:&mut Builder<'_>,definition:outp
             ContractPredicate::Memory(_)=>Vec::new(),
         };
         for path in paths{
-            if !path.contains("[*]"){continue;}
-            let parts=path.split("[*]").collect::<Vec<_>>();
-            let(root,fields)=parts[0].split_once('.').unwrap_or((parts[0],""));
+            let path = ContractPath::new(path);
+            if !path.tail().has_elements() { continue; }
+            let root = path.root();
+            let mut levels = path.tail().levels();
+            let fields = levels.next().unwrap();
+            let mut descendants = levels.enumerate().peekable();
             let parameter=definition.parameters().position(|p|p.name()==root).ok_or_else(||Diagnostic{source:definition.source.clone(),span:contract.span,code:"B225",message:"共同元素合同需要实际输入参数".into()})?;
             let binding=env.get_mut(root).unwrap();
             let first=match &*binding{
                 Binding::OwnedValue(value)=>field_path(&value.value.ty,fields,&definition.source,contract.span)?,
-                Binding::ApplicationData(_)|Binding::DataReference(_)if fields.is_empty()=>Vec::new(),
+                Binding::ApplicationData(_)|Binding::DataReference(_)if fields.parts.is_empty()=>Vec::new(),
                 _=>return definition.source.fail(contract.span,"B225","[*]需要实际CPU dataset输入及其共同元素模型"),
             };
             let (projection,projected_ty)=match &*binding{Binding::DataReference(reference)=>(reference.projection.clone(),Some(reference.element_layout().1.clone())),_=>(Vec::new(),None)};
             let Some(mut data)=selected_data_mut(binding,std::slice::from_ref(&first))else{return definition.source.fail(contract.span,"B225","[*]需要实际dataset字段");};
             let mut input=residency::Input{parameter,fields:first.into_iter().map(residency::Part::Field).chain([residency::Part::Elements]).collect()};
-            for level in 0..parts.len()-1{
+            while let Some((level, fields)) = descendants.next() {
                 if data.elements.known().is_none(){data.elements=application::ElementFacts::Known(unsafe { builder.world.call(builder.element_model(&data.ty,&data.elements,(&data.residency,&[]),definition.span())).await }?);}
                 inputs.insert(input.clone());
-                if level+1==parts.len()-1{break;}
+                if descendants.peek().is_none() { break; }
                 let logical=if level==0{projected_ty.as_ref().unwrap_or(&data.ty)}else{&data.ty};
-                let fields=field_path(logical,parts[level+1],&definition.source,contract.span)?;
+                let fields=field_path(logical,fields,&definition.source,contract.span)?;
                 let actual=if level==0{projection.iter().chain(&fields).copied().collect::<Vec<_>>()}else{fields.clone()};
                 input.fields.extend(fields.into_iter().map(residency::Part::Field));input.fields.push(residency::Part::Elements);
                 let Some(next)=application::model_data_mut(data.elements.known_mut(),&actual)else{return definition.source.fail(contract.span,"B225","[*]需要所选共同元素中的实际dataset字段");};data=next;
@@ -347,15 +472,17 @@ pub(super) async fn element_input_paths(builder:&mut Builder<'_>,definition:outp
     }
     Ok(inputs)
 }
-async fn select_elements(builder:&mut Builder<'_>,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>,path:&str,span:Span)->Result<Selection> {
-    let parts=path.split("[*]").collect::<Vec<_>>();let first=parts[0];
-    let(root,fields)=first.split_once('.').unwrap_or((first,""));let source=&definition.source;
+async fn select_elements(builder:&mut Builder<'_>,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>,path:&ContractPath<&str>,span:Span)->Result<Selection> {
+    let root = path.root();
+    let source = &definition.source;
+    let mut levels = path.tail().levels().peekable();
+    let fields = levels.next().unwrap();
     if !definition.parameters().any(|p|p.name()==root&&matches!(p.access(),Access::Value|Access::Read|Access::InOut)) {
         return source.fail(span,"B225","共同元素约束需要读取实际普通CPU dataset输入");
     }
     let Some(binding)=env.get(root)else{return source.fail(span,"B225","共同元素约束需要实际dataset参数");};
     let(mut model,mut ty,mut paths,mut scope,projection)=match binding {
-        Binding::Data(view)if fields.is_empty()=>{
+        Binding::Data(view)if fields.parts.is_empty()=>{
             let ty=&builder.program.buffers[view.binding].ty;
             let mut model=unsafe { builder.world.call(builder.unknown_element_model(ty,(&residency::Residency::default(),&[]))).await }?;
             let words=ty.components.iter().map(|(_,at)|*at).collect::<Vec<_>>();
@@ -366,7 +493,7 @@ async fn select_elements(builder:&mut Builder<'_>,definition:outputs::Contract<'
         _=>{
             let first_path=match binding {
                 Binding::OwnedValue(value)=>field_path(&value.value.ty,fields,source,span)?,
-                Binding::ApplicationData(_)|Binding::DataReference(_)if fields.is_empty()=>Vec::new(),
+                Binding::ApplicationData(_)|Binding::DataReference(_)if fields.parts.is_empty()=>Vec::new(),
                 _=>return source.fail(span,"B225","[*]需要实际CPU dataset存储及其共同元素模型"),
             };
             let paths=vec![first_path];let Some(data)=selected_data(binding,&paths)else{return source.fail(span,"B225","[*]需要实际dataset字段");};
@@ -374,17 +501,25 @@ async fn select_elements(builder:&mut Builder<'_>,definition:outputs::Contract<'
             (unsafe { builder.world.call(builder.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await }?,data.ty.clone(),paths,bounds::Condition::nonzero_value(&data.length),projection)
         },
     };
-    let mut projection_name=String::new();let mut field_ty=&ty;
-    for field in &projection{let(name,_,child)=&field_ty.fields[*field];projection_name.push('.');projection_name.push_str(name);field_ty=child;}
-    for part in &parts[1..parts.len()-1]{
-        let selected=field_path(&ty,&(projection_name.clone()+part),source,span)?;
+    let mut projection = projection.as_slice();
+    let final_fields = loop {
+        let fields = levels.next().unwrap();
+        if levels.peek().is_none() { break fields; }
+
+        let projected = projection.iter().fold(&ty, |ty, i| &ty.fields[*i].2);
+        let mut selected = projection.to_vec();
+        selected.extend(field_path(projected, fields, source, span)?);
         let Some(next)=application::model_data(Some(&model),&selected)else{return source.fail(span,"B225","[*]需要所选共同元素中的实际dataset字段");};
-        paths.push(selected);scope=scope.logical(bounds::Condition::nonzero_value(&next.length),false);
-        let next_ty=next.ty.clone();let next_model=unsafe { builder.world.call(builder.element_model(&next.ty,&next.elements,(&next.residency,&[]),span)).await }?;
-        model=next_model;ty=next_ty;projection_name.clear();
-    }
+        paths.push(selected);
+        scope=scope.logical(bounds::Condition::nonzero_value(&next.length),false);
+        let next_ty=next.ty.clone();
+        model=unsafe { builder.world.call(builder.element_model(&next.ty,&next.elements,(&next.residency,&[]),span)).await }?;
+        ty=next_ty;
+        projection=&[];
+    };
     let Some(value)=model.view_value()else{return source.fail(span,"B225","约束需要所选共同元素的实际值或字段");};
-    let mut selection=select_value(value,&(root.to_owned()+&projection_name+parts.last().unwrap()),source,span)?;
+    let fields = projection_fields(&ty, projection).chain(final_fields.fields());
+    let mut selection = select_value(value, path, fields, source, span)?;
     selection.element_paths=paths;selection.scope=Some(scope);Ok(selection)
 }
 
@@ -398,24 +533,23 @@ pub(super) fn validate_nonzero_type(ty: &Ty, source: &Source, span: Span) -> Res
 pub(super) fn validate_nonzero_input<'a>(path: &str,
     input: &impl Fn(&str) -> Option<(Access, &'a Ty)>, source: &Source, span: Span,
 ) -> Result<()> {
-    let mut fields = path.split('.');
-    let root = fields.next().unwrap();
-    let Some((Access::Value, ty)) = input(root) else {
+    let path = ContractPath::new(path);
+    let Some((Access::Value, ty)) = input(path.member_root()) else {
         return source.fail(span, "B225", "nonzero需要实际按值输入或其字段");
     };
-    let ty = fields.try_fold(Cow::Borrowed(ty), |ty, field| member_type_only(ty, field, source, span))?;
+    let ty = path.members().try_fold(Cow::Borrowed(ty), |ty, field| member_type_only(ty, field, source, span))?;
     validate_nonzero_type(&ty, source, span)
 }
 pub(super) async fn prove_c_inputs(builder: &Builder<'_>, contract: outputs::Contract<'_>,
     inputs: &BTreeMap<String, Value>, span: Span,
 ) -> Result<()> {
     let requirements = contract.nonzero_inputs().map(|(path, at)| {
-        let root = path.split('.').next().unwrap();
-        let value = inputs.get(root).ok_or_else(|| Diagnostic {
+        let selected = ContractPath::new(path.as_str());
+        let value = inputs.get(selected.member_root()).ok_or_else(|| Diagnostic {
             source: contract.source.clone(), span: at, code: "B225",
             message: "nonzero需要实际按值输入或其字段".into(),
         })?;
-        let selection = select_value(value, &path, contract.source, at)?;
+        let selection = select_value(value, &selected, selected.members(), contract.source, at)?;
         validate_nonzero_type(&selection.value.ty, contract.source, at)?;
         Ok(Requirement { predicate: Predicate::Nonzero(selection),
             description: format!("requires nonzero({path})") })
@@ -462,10 +596,9 @@ async fn resource(
         _ => {}
     }
     // 固定长度只来自类型；原子／独占借用的数组约束不读取其内容。
-    let (root, field) = path
-        .split_once('.')
-        .map_or((path, None), |(r, f)| (r, Some(f)));
-    let ty = match env.get(root) {
+    let path = ContractPath::new(path);
+    let field = path.member_suffix();
+    let ty = match env.get(path.member_root()) {
         Some(Binding::AtomicBorrow(place)) => Some(place.ty()),
         Some(Binding::Owned(owner)) => Some(owner.place.ty()),
         Some(Binding::OwnedValue(owner)) => Some(&owner.value.ty),
@@ -483,7 +616,7 @@ async fn resource(
             return Ok(Resource::Array(ty.values[0]));
         }
     }
-    let selection = unsafe { builder.world.call(select(builder, definition, env, path, span)).await }?;
+    let selection = unsafe { builder.world.call(select(builder, definition, env, &path, span)).await }?;
     if selection.value.ty.array.is_some() && selection.element_paths.is_empty() {
         return Ok(Resource::Array(selection.value.ty.values[0]));
     }
@@ -646,17 +779,20 @@ pub(super) async fn resolve(
             ContractPredicate::Cleanup { value, condition } => {
                 let inputs=unsafe { builder.world.call(outputs::condition_inputs(builder,definition,env,condition)).await }?;
                 let when=unsafe { builder.world.call(outputs::expression(builder,definition,condition,&inputs,None,contract.span,Some(&Ty::scalar(Scalar::Bool)))).await }?;
-                let(model,active)=unsafe { builder.world.call(cleanup_selection(builder,definition,env,value,contract.span)).await }?;
+                let path = ContractPath::new(value.clone());
+                let(model,active)=unsafe { builder.world.call(cleanup_selection(builder,definition,env,&path,contract.span)).await }?;
                 let required=unsafe { builder.world.call(cleanup_condition(builder,model,active,contract.span)).await }?;
-                (Predicate::Cleanup{value:value.clone(),when:bounds::Condition::of(&when),required},format!("cleanup({value})"))
+                (Predicate::Cleanup{value:path,when:bounds::Condition::of(&when),required},format!("cleanup({value})"))
             },
             ContractPredicate::Nonzero(path) => {
-                let selection = unsafe { builder.world.call(select(builder, definition, env, path, contract.span)).await }?;
+                let selected = ContractPath::new(path.as_str());
+                let selection = unsafe { builder.world.call(select(builder, definition, env, &selected, contract.span)).await }?;
                 validate_nonzero_type(&selection.value.ty, &definition.source, contract.span)?;
                 (Predicate::Nonzero(selection), format!("nonzero({path})"))
             }
             ContractPredicate::Range { value, intervals } => {
-                let selection = unsafe { builder.world.call(select(builder, definition, env, value, contract.span)).await }?;
+                let selected = ContractPath::new(value.as_str());
+                let selection = unsafe { builder.world.call(select(builder, definition, env, &selected, contract.span)).await }?;
                 let scalar = bounds::range_scalar(&selection.value.ty, &definition.source, contract.span)?;
                 let constants = unsafe { builder.world.call(outputs::range_constants(builder.world,definition,lexical,Some(scalar),intervals,contract.span)).await }?;
                 let intervals = bounds::numeric_intervals(scalar, constants.iter().map(|(a,b)| (a.bits[0],b.bits[0])), &definition.source, contract.span)?;
@@ -670,7 +806,8 @@ pub(super) async fn resolve(
                 value,
                 resource: path,
             } => {
-                let selection = unsafe { builder.world.call(select(builder, definition, env, value, contract.span)).await }?;
+                let selected = ContractPath::new(value.as_str());
+                let selection = unsafe { builder.world.call(select(builder, definition, env, &selected, contract.span)).await }?;
                 if !selection.value.ty.is_numeric()
                     || !matches!(
                         selection.value.ty.components.first(),
@@ -827,8 +964,8 @@ async fn reference(
     path: &str,
     span: Span,
 ) -> Result<Place> {
-    let mut fields = path.split('.');
-    let root = fields.next().unwrap();
+    let path = ContractPath::new(path);
+    let root = path.member_root();
     if !definition.parameters().any(|param| {
         param.name() == root
             && matches!(param.access(), Access::Write | Access::InOut)
@@ -845,7 +982,7 @@ async fn reference(
             .fail(span, "B225", "contiguous需要实际的位置借用");
     };
     let mut place = owner.place.clone();
-    for field in fields {
+    for field in path.members() {
         let (ty, components) = member_type(place.ty(), field, builder.scope.source(), span)?;
         place = place.project(ty, &components);
     }
@@ -871,8 +1008,8 @@ pub(super) async fn contiguous_assumed(
         if contract.kind != ContractKind::Requires {
             continue;
         }
-        let mut fields = path.split('.');
-        if fields.next().unwrap() != param.name {
+        let path = ContractPath::new(path);
+        if path.member_root() != param.name {
             continue;
         }
         let mut selected = unsafe { builder.world.call(cooperative::parameter_type(builder.world,&param,(&definition.source,&definition.module,&definition.imports,definition.function.kind()),builder.program.target)).await }?;
@@ -881,7 +1018,7 @@ pub(super) async fn contiguous_assumed(
             .iter()
             .map(|(_, offset)| *offset)
             .collect::<Vec<_>>();
-        for field in fields {
+        for field in path.members() {
             let (next, components) = member_type(&selected, field, builder.scope.source(), span)?;
             guaranteed = components.iter().map(|i| guaranteed[*i]).collect();
             selected = next;
@@ -911,9 +1048,9 @@ pub(super) async fn contiguous_assumed(
 
 // The selected values are the original input snapshots and owned metadata.
 // Expanding a contract neither calls F nor moves or releases its argument.
-async fn cleanup_selection(builder:&mut Builder<'_>,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>,path:&str,span:Span)->Result<(returns::Returned,bounds::Condition)> {
+async fn cleanup_selection(builder:&mut Builder<'_>,definition:outputs::Contract<'_>,env:&BTreeMap<String,Binding>,path:&ContractPath<String>,span:Span)->Result<(returns::Returned,bounds::Condition)> {
     use returns::Returned;
-    let end=path.find(['.','[']).unwrap_or(path.len());let root=&path[..end];
+    let root = path.root();
     if !definition.parameters().any(|p|p.name()==root&&matches!(p.access(),Access::Value|Access::Read|Access::InOut)){return definition.source.fail(span,"B225","cleanup需要读取实际普通CPU输入");}
     let mut value=match env.get(root) {
         Some(Binding::OwnedValue(value))=>Returned::OwnedValue(value.clone()),
@@ -926,21 +1063,27 @@ async fn cleanup_selection(builder:&mut Builder<'_>,definition:outputs::Contract
         Some(Binding::Value(value))=>Returned::value(value.clone()),
         _=>return definition.source.fail(span,"B225","cleanup需要实际按值输入或dataset共同元素"),
     };
-    let mut active=bounds::Condition::constant(true);let mut rest=&path[end..];
-    while !rest.is_empty(){
-        if let Some(next)=rest.strip_prefix("[*]") {
-            let Returned::Dataset(data)=value else{return definition.source.fail(span,"B225","cleanup的[*]选择实际dataset共同元素")};
-            active=active.logical(if data.length.is_nonzero(){bounds::Condition::constant(true)}else{bounds::Condition::nonzero_value(&data.length)},false);value=*unsafe { builder.world.call(builder.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await }?;rest=next;
-        }else{
-            let Some(next)=rest.strip_prefix('.')else{return definition.source.fail(span,"B225","cleanup需要实际字段或[*]路径")};
-            let end=next.find(['.','[']).unwrap_or(next.len());let field=&next[..end];
-            value=match value {
-                Returned::OwnedValue(owner)=>{let Some(index)=owner.value.ty.fields.iter().position(|(name,..)|name==field)else{return definition.source.fail(span,"B225","cleanup需要实际拥有字段")};builder.unpack_record(&owner,index)},
-                Returned::Value(value)=>Returned::value(builder.member_value(*value,&field.to_owned(),span)?),
-                Returned::Dataset(data)if field=="length"=>Returned::value(data.length),
-                _=>return definition.source.fail(span,"B225","cleanup字段需要实际输入布局"),
-            };rest=&next[end..];
-        }
+    let mut active = bounds::Condition::constant(true);
+    let mut tail = path.tail();
+    while let Some((part, rest)) = tail.next() {
+        value = match part.kind {
+            PathKind::Elements => {
+                let Returned::Dataset(data)=value else{return definition.source.fail(span,"B225","cleanup的[*]选择实际dataset共同元素")};
+                active=active.logical(if data.length.is_nonzero(){bounds::Condition::constant(true)}else{bounds::Condition::nonzero_value(&data.length)},false);
+                *unsafe { builder.world.call(builder.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await }?
+            }
+            PathKind::Field => {
+                let field = tail.text(part);
+                match value {
+                    Returned::OwnedValue(owner)=>{let Some(index)=owner.value.ty.fields.iter().position(|(name,..)|name==field)else{return definition.source.fail(span,"B225","cleanup需要实际拥有字段")};builder.unpack_record(&owner,index)},
+                    Returned::Value(value)=>Returned::value(builder.member_value(*value,&field.to_owned(),span)?),
+                    Returned::Dataset(data)if field=="length"=>Returned::value(data.length),
+                    _=>return definition.source.fail(span,"B225","cleanup字段需要实际输入布局"),
+                }
+            }
+            _ => return definition.source.fail(span,"B225","cleanup需要实际字段或[*]路径"),
+        };
+        tail = rest;
     }
     Ok((value,active))
 }
@@ -1121,47 +1264,74 @@ pub(super) async fn mark_cleanup_model(builder:&mut Builder<'_>,value:&mut retur
     }
     Ok(())
 }
-async fn mark_cleanup_owner_path(builder:&mut Builder<'_>,owner:&mut owned_values::OwnedValue,path:&str,when:bounds::Condition,span:Span)->Result<()> {
-    if path.is_empty(){return unsafe { builder.world.call(mark_cleanup_owner(builder,owner,when,span)).await };}
-    let rest=path.strip_prefix('.').unwrap();let end=rest.find(['.','[']).unwrap_or(rest.len());let field=&rest[..end];
-    let index=owner.value.ty.fields.iter().position(|(name,..)|name==field).unwrap();let mut child=builder.unpack_record(owner,index);
-    unsafe { builder.world.call(mark_cleanup_path(builder,&mut child,&rest[end..],when,span)).await }?;cleanup_store_field(builder,owner,index,child);Ok(())
+async fn mark_cleanup_owner_path(
+    builder: &mut Builder<'_>, owner: &mut owned_values::OwnedValue, projection: &[usize],
+    path: PathTail<'_>, when: bounds::Condition, span: Span,
+) -> Result<()> {
+    let (index, projection, rest) = if let Some((&index, after)) = projection.split_first() {
+        (index, after, path)
+    } else if let Some((part, rest)) = path.next() {
+        let field = path.text(part);
+        let index = owner.value.ty.fields.iter().position(|(name, ..)| name == field).unwrap();
+        (index, projection, rest)
+    } else {
+        return unsafe { builder.world.call(mark_cleanup_owner(builder, owner, when, span)).await };
+    };
+    let mut child = builder.unpack_record(owner, index);
+    unsafe { builder.world.call(mark_cleanup_path(builder, &mut child, projection, rest, when, span)).await }?;
+    cleanup_store_field(builder, owner, index, child);
+    Ok(())
 }
-async fn mark_cleanup_data_path(builder:&mut Builder<'_>,data:&mut application::Data,path:&str,when:bounds::Condition,span:Span)->Result<()> {
-    if path.is_empty(){return unsafe { builder.world.call(mark_cleanup_facts(builder,&mut data.elements,when,span)).await };}
-    if path==".length"{return Ok(());}
-    let rest=path.strip_prefix("[*]").unwrap();let mut model=unsafe { builder.world.call(builder.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await }?;
+
+async fn mark_cleanup_data_path(
+    builder: &mut Builder<'_>, data: &mut application::Data, path: PathTail<'_>,
+    when: bounds::Condition, span: Span,
+) -> Result<()> {
+    if path.parts.is_empty() {
+        return unsafe { builder.world.call(mark_cleanup_facts(builder, &mut data.elements, when, span)).await };
+    }
+    if path.is_length() { return Ok(()); }
+    let mut model=unsafe { builder.world.call(builder.element_model(&data.ty,&data.elements,(&data.residency,&[]),span)).await }?;
     let active=when.logical(bounds::Condition::nonzero_value(&data.length),false);
-    unsafe { builder.world.call(mark_cleanup_path(builder,&mut model,rest,active.scope_element_indices(1),span)).await }?;
-    data.elements=application::ElementFacts::Known(model);Ok(())
+    unsafe { builder.world.call(mark_cleanup_path(builder,&mut model,&[],path.without_elements(),active.scope_element_indices(1),span)).await }?;
+    data.elements=application::ElementFacts::Known(model);
+    Ok(())
 }
-async fn mark_cleanup_path(builder:&mut Builder<'_>,value:&mut returns::Returned,path:&str,when:bounds::Condition,span:Span)->Result<()> {
+
+async fn mark_cleanup_path(
+    builder: &mut Builder<'_>, value: &mut returns::Returned, projection: &[usize],
+    path: PathTail<'_>, when: bounds::Condition, span: Span,
+) -> Result<()> {
     use returns::Returned;
-    match value{
-        Returned::OwnedValue(owner)=>unsafe { builder.world.call(mark_cleanup_owner_path(builder,owner,path,when,span)).await },
+    match value {
+        Returned::OwnedValue(owner)=>unsafe { builder.world.call(mark_cleanup_owner_path(builder,owner,projection,path,when,span)).await },
         Returned::Dataset(data)=>unsafe { builder.world.call(mark_cleanup_data_path(builder,data,path,when,span)).await },
         Returned::Value(_)|Returned::Unit=>Ok(()),
     }
 }
-async fn mark_cleanup_selection(builder:&mut Builder<'_>,env:&mut BTreeMap<String,Binding>,path:&str,when:bounds::Condition,span:Span)->Result<()> {
-    let end=path.find(['.','[']).unwrap_or(path.len());let root=&path[..end];let rest=&path[end..];
-    let binding=env.remove(root).unwrap();
-    let binding=match binding{
-        Binding::OwnedValue(mut owner)=>{unsafe { builder.world.call(mark_cleanup_owner_path(builder,&mut owner,rest,when,span)).await }?;Binding::OwnedValue(owner)},
-        Binding::ApplicationData(mut data)=>{unsafe { builder.world.call(mark_cleanup_data_path(builder,&mut data,rest,when,span)).await }?;Binding::ApplicationData(data)},
-        Binding::DataReference(mut reference)=>{
-            if rest!=".length"{
-                let mut value=unsafe { builder.world.call(builder.element_model(&reference.ty,&reference.elements,(&reference.residency,&[]),span)).await }?;
-                let mut selected=String::new();let mut ty=&reference.ty;
-                for index in &reference.projection{let(name,_,child)=&ty.fields[*index];selected.push('.');selected.push_str(name);ty=child;}
-                selected.push_str(rest.strip_prefix("[*]").unwrap_or(rest));
-                let active=when.logical(bounds::Condition::nonzero_value(&reference.length),false);
-                unsafe { builder.world.call(mark_cleanup_path(builder,&mut value,&selected,active.scope_element_indices(1),span)).await }?;
-                reference.data.elements=application::ElementFacts::Known(value);
-            }
-            Binding::DataReference(reference)
-        },
-        binding=>binding,
-    };
-    env.insert(root.to_owned(),binding);Ok(())
+
+async fn mark_cleanup_selection(
+    builder: &mut Builder<'_>, env: &mut BTreeMap<String, Binding>, path: &ContractPath<String>,
+    when: bounds::Condition, span: Span,
+) -> Result<()> {
+    let root = path.root();
+    let tail = path.tail();
+    let mut binding = env.remove(root).unwrap();
+    match &mut binding {
+        Binding::OwnedValue(owner) => {
+            unsafe { builder.world.call(mark_cleanup_owner_path(builder,owner,&[],tail,when,span)).await }?;
+        }
+        Binding::ApplicationData(data) => {
+            unsafe { builder.world.call(mark_cleanup_data_path(builder,data,tail,when,span)).await }?;
+        }
+        Binding::DataReference(reference) if !tail.is_length() => {
+            let mut value=unsafe { builder.world.call(builder.element_model(&reference.ty,&reference.elements,(&reference.residency,&[]),span)).await }?;
+            let active=when.logical(bounds::Condition::nonzero_value(&reference.length),false);
+            unsafe { builder.world.call(mark_cleanup_path(builder,&mut value,&reference.projection,tail.without_elements(),active.scope_element_indices(1),span)).await }?;
+            reference.data.elements=application::ElementFacts::Known(value);
+        }
+        _ => {}
+    }
+    env.insert(root.to_owned(),binding);
+    Ok(())
 }
