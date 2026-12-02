@@ -28,6 +28,21 @@ extern "C" void image_page_regions(ImagePageSource source, address context,
     cfn<void,address,ImagePageRegion> record) on cpu
     requires nonzero(source.page_records) requires nonzero(source.row_stride) requires nonzero(record);
 
+struct CpuTextureShape {
+    u32 levels;
+    u32 repeat_u; u32 repeat_v; u32 repeat_w;
+    u32 format;
+};
+struct CpuTextureLevel { MipExtent extent; address pixels; };
+struct CpuTextureDescription { u32 levels; u32 address_bits; address mips; u32 format; };
+struct CpuTextureSource {
+    address context;
+    cfn<CpuTextureShape,address,usize> shape;
+    cfn<CpuTextureLevel,address,usize,u32> mip;
+};
+extern "C" void describe_cpu_textures(usize count, CpuTextureSource source, address descriptions, address levels)
+    on cpu requires nonzero(source.shape) requires nonzero(source.mip);
+
 struct VectorLayout {
     u64 size;
     u32 alignment;

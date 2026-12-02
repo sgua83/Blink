@@ -108,16 +108,16 @@ impl TextureInput {
     pub(crate) fn format(&self) -> TextureFormat {
         match self { Self::D2(t) => t.format(), Self::D3(t) => t.format() }
     }
-    fn address_bits(&self) -> u32 {
-        let address = match self { Self::D2(t) => &t.address[..], Self::D3(t) => &t.address[..] };
-        address.iter().enumerate().fold(0, |bits, (axis, mode)| bits | (u32::from(*mode == TextureAddress::Repeat) << axis))
+    fn mips(&self) -> MipLevels<'_> {
+        match self {
+            Self::D2(texture) => MipLevels::Two(&texture.levels),
+            Self::D3(texture) => MipLevels::Three(&texture.levels),
+        }
     }
 }
 #[repr(C)]
-pub(crate) struct LevelDescriptor {
-    width: u32,
-    height: u32,
-    depth: u32,
+struct LevelDescriptor {
+    extent: MipExtent,
     pixels: *const u8,
 }
 #[repr(C)]
@@ -144,25 +144,69 @@ impl CpuTextureBinding<'_> {
     pub(crate) fn format_code(&self) -> u32 { self.descriptor.format }
     pub(crate) fn pointer(&self) -> *mut u32 { (self.descriptor as *const TextureDescriptor).cast_mut().cast() }
 }
+#[repr(C)]
+struct CpuTextureShape {
+    levels: u32,
+    addressing: [u32; 3],
+    format: u32,
+}
+
+#[repr(C)]
+struct CpuTextureSource {
+    context: *const c_void,
+    shape: unsafe extern "C-unwind" fn(*const c_void, usize) -> CpuTextureShape,
+    mip: unsafe extern "C-unwind" fn(*const c_void, usize, u32) -> LevelDescriptor,
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "codec.type_layout::describe_cpu_textures"]
+    fn describe_cpu_textures(count: usize, source: CpuTextureSource, descriptions: *mut TextureDescriptor,
+        levels: *mut LevelDescriptor);
+}
+
+unsafe extern "C-unwind" fn cpu_texture_shape(context: *const c_void, texture: usize) -> CpuTextureShape {
+    let inputs = unsafe { *context.cast::<&[TextureInput]>() };
+    let input = &inputs[texture];
+    let mode = match input {
+        TextureInput::D2(texture) => [texture.address[0], texture.address[1], TextureAddress::Clamp],
+        TextureInput::D3(texture) => texture.address,
+    };
+    CpuTextureShape {
+        levels: input.mips().len() as u32,
+        addressing: mode.map(|mode| u32::from(mode == TextureAddress::Repeat)),
+        format: input.format() as u32,
+    }
+}
+
+unsafe extern "C-unwind" fn cpu_texture_mip(context: *const c_void, texture: usize, mip: u32) -> LevelDescriptor {
+    let inputs = unsafe { *context.cast::<&[TextureInput]>() };
+    let (extent, pixels) = inputs[texture].mips().get(mip as usize);
+    LevelDescriptor { extent, pixels: pixels.as_bytes().as_ptr() }
+}
+
 /// 原CPU纹理的同步描述拥有者；显式借用像素输入，不能早于其结束该借用。
 pub struct CpuTextures<'a> {
     inputs: &'a [TextureInput],
-    _levels: Vec<Box<[LevelDescriptor]>>,
+    _levels: Vec<LevelDescriptor>,
     descriptors: Vec<TextureDescriptor>,
 }
 impl<'a> CpuTextures<'a> {
     pub fn new(textures: &'a [TextureInput]) -> Self {
-        let levels: Vec<Box<[LevelDescriptor]>> = textures.iter().map(|t| match t {
-            TextureInput::D2(t) => t.levels.iter().map(|m| LevelDescriptor {
-                width: m.width, height: m.height, depth: 1, pixels: m.pixels.as_bytes().as_ptr(),
-            }).collect(),
-            TextureInput::D3(t) => t.levels.iter().map(|m| LevelDescriptor {
-                width: m.width, height: m.height, depth: m.depth, pixels: m.pixels.as_bytes().as_ptr(),
-            }).collect(),
-        }).collect();
-        let descriptors = levels.iter().zip(textures).map(|(m, t)| TextureDescriptor {
-            levels: m.len() as u32, address: t.address_bits(), mips: m.as_ptr(), format: t.format() as u32,
-        }).collect();
+        let level_count = textures.iter().map(|texture| texture.mips().len()).sum();
+        let mut levels = Vec::with_capacity(level_count);
+        let mut descriptors = Vec::with_capacity(textures.len());
+        let source = CpuTextureSource {
+            context: std::ptr::from_ref(&textures).cast(),
+            shape: cpu_texture_shape,
+            mip: cpu_texture_mip,
+        };
+        // B initializes each final description and level. The level buffer is
+        // never resized after its addresses are published in the descriptions.
+        unsafe {
+            describe_cpu_textures(textures.len(), source, descriptors.as_mut_ptr(), levels.as_mut_ptr());
+            levels.set_len(level_count);
+            descriptors.set_len(textures.len());
+        }
         Self { inputs: textures, _levels: levels, descriptors }
     }
     pub fn bindings(&self) -> Vec<CpuTextureBinding<'_>> {
@@ -271,7 +315,7 @@ impl Texture2D {
         self.levels.get(level)
     }
     pub fn write(&self, path: &Path) -> Result<()> {
-        write_texture_file(path, 2, self.format(), self.mip_count(), WriteMipLevels::Two(&self.levels))
+        write_texture_file(path, 2, self.format(), self.mip_count(), MipLevels::Two(&self.levels))
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -320,7 +364,26 @@ unsafe extern "C-unwind" {
 }
 
 enum ReadMipLevels { Two(Vec<TextureMip>), Three(Vec<TextureMip3D>) }
-enum WriteMipLevels<'a> { Two(&'a [TextureMip]), Three(&'a [TextureMip3D]) }
+enum MipLevels<'a> { Two(&'a [TextureMip]), Three(&'a [TextureMip3D]) }
+impl<'a> MipLevels<'a> {
+    fn len(&self) -> usize {
+        match self { Self::Two(mips) => mips.len(), Self::Three(mips) => mips.len() }
+    }
+
+    fn get(&self, index: usize) -> (MipExtent, &'a TextureTexels) {
+        match self {
+            Self::Two(mips) => {
+                let mip = &mips[index];
+                (MipExtent([mip.width, mip.height, 1]), &mip.pixels)
+            }
+            Self::Three(mips) => {
+                let mip = &mips[index];
+                (MipExtent([mip.width, mip.height, mip.depth]), &mip.pixels)
+            }
+        }
+    }
+}
+
 
 struct TextureFile {
     file: File,
@@ -451,22 +514,13 @@ unsafe extern "C-unwind" fn finish_bltex_input(context: *mut c_void) -> crate::F
 }
 
 unsafe extern "C-unwind" fn bltex_mip(context: *const c_void, index: u32) -> BltexMipInput {
-    let levels = unsafe { &*context.cast::<WriteMipLevels<'_>>() };
-    let index = index as usize;
-    let (extent, pixels) = match levels {
-        WriteMipLevels::Two(mips) => {
-            let mip = &mips[index];
-            (MipExtent([mip.width, mip.height, 1]), mip.pixels.as_bytes())
-        }
-        WriteMipLevels::Three(mips) => {
-            let mip = &mips[index];
-            (MipExtent([mip.width, mip.height, mip.depth]), mip.pixels.as_bytes())
-        }
-    };
+    let levels = unsafe { &*context.cast::<MipLevels<'_>>() };
+    let (extent, pixels) = levels.get(index as usize);
+    let pixels = pixels.as_bytes();
     BltexMipInput { extent, pixels: pixels.as_ptr(), bytes: pixels.len() }
 }
 
-fn write_texture_file(path: &Path, dimensions: u32, format: TextureFormat, count: u32, mips: WriteMipLevels<'_>) -> Result<()> {
+fn write_texture_file(path: &Path, dimensions: u32, format: TextureFormat, count: u32, mips: MipLevels<'_>) -> Result<()> {
     let mut output = crate::DataFileOutput::create(path)?;
     let source = BltexSource { context: std::ptr::from_ref(&mips).cast(), mip: bltex_mip };
     let ok = unsafe { write_bltex(dimensions, format as u32, count, source, output.host()) };
@@ -508,7 +562,7 @@ impl Texture3D {
     pub fn mip(&self, level: usize) -> Option<&TextureMip3D> { self.levels.get(level) }
     /// BLTEX3交接三维mip与原通道位；寻址配置属于使用方，不写入资产。
     pub fn write(&self, path: &Path) -> Result<()> {
-        write_texture_file(path, 3, self.format(), self.mip_count(), WriteMipLevels::Three(&self.levels))
+        write_texture_file(path, 3, self.format(), self.mip_count(), MipLevels::Three(&self.levels))
     }
 
     pub fn read(path: &Path) -> Result<Self> {

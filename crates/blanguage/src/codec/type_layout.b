@@ -68,6 +68,25 @@ extern "C" void image_page_regions(ImagePageSource source, address context,
     }
 }
 
+extern "C" void describe_cpu_textures(usize count, CpuTextureSource source, address descriptions, address levels)
+    on cpu requires nonzero(source.shape) requires nonzero(source.mip) {
+    usize level_index = 0u64;
+    usize texture = 0u64;
+    while (texture < count) {
+        CpuTextureShape shape = source.shape(source.context, texture);
+        address first_mip = unsafe_address(address_bits(levels) + level_index * size_of<CpuTextureLevel>());
+        for (mip in 0..shape.levels) {
+            address slot = unsafe_address(address_bits(levels) + level_index * size_of<CpuTextureLevel>());
+            unsafe_position<CpuTextureLevel>(slot) = source.mip(source.context, texture, mip);
+            level_index += 1u64;
+        }
+        u32 bits = shape.repeat_u | (shape.repeat_v << 1) | (shape.repeat_w << 2);
+        address output = unsafe_address(address_bits(descriptions) + texture * size_of<CpuTextureDescription>());
+        unsafe_position<CpuTextureDescription>(output) = CpuTextureDescription(shape.levels, bits, first_mip, shape.format);
+        texture += 1u64;
+    }
+}
+
 extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
     cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu
