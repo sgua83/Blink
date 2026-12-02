@@ -1,8 +1,9 @@
-//! 资源工厂在原编译COFF持有已编码映像和代码地址表。
-use super::ElementCompletion;
+//! 资源工厂把原执行映像和 B 生成的包装写入编译对象。
+use super::{ElementCompletion, Resources};
 use crate::ir::dataflow::{self, Span};
-use std::ffi::c_void;
-use crate::object::{CodeLayout, Definition, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
+use crate::object::{self, CodeLayout, Definition, NativeFunctionPlan, Object, Relocation, ResourceBinding, Section, Symbol, Target, stack::Frame};
+use std::{ffi::c_void, mem, ptr, slice, str};
+
 pub(crate) struct ResourceFactory {
     prefix: String,
     factory: String,
@@ -13,22 +14,35 @@ pub(crate) struct ResourceFactory {
 }
 
 #[repr(C)]
-struct ModuleFactoryCode {
-    length: u64,
+struct ModuleFactoryPlan {
+    image: usize,
+    ranges: usize,
+    text: usize,
+    range_bytes: u64,
+    code_bytes: u64,
     image_field: u64,
     ranges_field: u64,
+    text_flags: u32,
+    relocation: u16,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.x64_instruction::module_factory_code"]
-    fn module_factory_code(bytes: u64, codes: u64, output: *mut u8) -> ModuleFactoryCode;
+    #[link_name = "bootstrap.resource_factory::plan_module_factory"]
+    fn plan_module_factory(section: usize, bytes: u64, entries: u64, code: *mut u8) -> ModuleFactoryPlan;
+    #[link_name = "bootstrap.resource_factory::write_factory_suffix"]
+    fn write_factory_suffix(output: *mut u8) -> usize;
+    #[link_name = "bootstrap.resource_factory::generate_wrappers"]
+    fn generate_wrappers(input: WrapperInput, output: *mut c_void, host: WrapperHost) -> WrapperStatus;
 }
 
 impl ResourceFactory {
     pub(crate) fn new(
         prefix: String, types: u32, programs: u32, image: Vec<u8>, ranges_symbol: Option<String>,
     ) -> Self {
-        let factory = format!("{prefix}_resources");
+        let mut factory = prefix.clone();
+        let mut suffix = [0; 10];
+        let len = unsafe { write_factory_suffix(suffix.as_mut_ptr()) };
+        factory.push_str(unsafe { str::from_utf8_unchecked(&suffix[..len]) });
         Self { prefix, factory, types, programs, image, ranges_symbol }
     }
 
@@ -38,41 +52,36 @@ impl ResourceFactory {
 
     pub(crate) fn emit(self, object: &mut Object, entries: Vec<Relocation>) {
         let Self { prefix, factory, types, programs, image, ranges_symbol } = self;
-        let bytes = image.len() as u64;
-        let codes = entries.len() as u64;
-        let image_section = object.sections.len();
-        object.sections.push(read_only(image, Vec::new()).initialized());
-        let ranges_section = if entries.is_empty() {
-            // An empty slice still carries a valid aligned address.
-            image_section
-        } else {
-            let section = object.sections.len();
-            object.sections.push(read_only(vec![0; entries.len() * 8], entries).initialized());
-            section
+        let mut code = Vec::with_capacity(64);
+        let layout = unsafe {
+            let layout = plan_module_factory(object.sections.len(), image.len() as u64, entries.len() as u64,
+                code.as_mut_ptr());
+            code.set_len(layout.code_bytes as usize);
+            layout
         };
-        let mut entry = vec![0; 64];
-        let layout = unsafe { module_factory_code(bytes, codes, entry.as_mut_ptr()) };
-        entry.truncate(layout.length as usize);
-        let section = object.sections.len();
+        object.sections.push(read_only(image, Vec::new()).initialized());
+        if layout.range_bytes != 0 {
+            object.sections.push(read_only(vec![0; layout.range_bytes as usize], entries).initialized());
+        }
+        let relocations = [(layout.image_field, layout.image), (layout.ranges_field, layout.ranges)]
+            .into_iter().map(|(offset, section)| Relocation {
+                offset: offset as usize, kind: layout.relocation, target: Target::Section(section, 0),
+            }).collect();
         object.sections.push(Section {
-            name: ".text".into(), bytes: entry, flags: 0x60501020,
-            relocations: vec![
-                Relocation { offset: layout.image_field as usize, kind: 1, target: Target::Section(image_section, 0) },
-                Relocation { offset: layout.ranges_field as usize, kind: 1, target: Target::Section(ranges_section, 0) },
-            ],
+            name: ".text".into(), bytes: code, flags: layout.text_flags, relocations,
             associated: Vec::new(), layout: Some(CodeLayout::ResourceFactory),
         }.initialized());
         object.symbols.push(Symbol {
-            definition: Definition { name: factory.clone(), section, value: 0, function: true },
+            definition: Definition { name: factory.clone(), section: layout.text, value: 0, function: true },
             contract: Vec::new(),
         });
         if let Some(name) = ranges_symbol {
             object.symbols.push(Symbol {
-                definition: Definition { name, section: ranges_section, value: 0, function: false },
+                definition: Definition { name, section: layout.ranges, value: 0, function: false },
                 contract: Vec::new(),
             });
         }
-        object.stack.push(Frame { name: factory.clone(), coff: Some((section, 0)), local: 0, calls: Vec::new() });
+        object.stack.push(Frame { name: factory.clone(), coff: Some((layout.text, 0)), local: 0, calls: Vec::new() });
         object.archive.as_mut().unwrap().resources = Some(ResourceBinding {
             prefix, types, programs, abi: crate::resource::ABI.to_vec(), code: vec![factory],
         });
@@ -86,20 +95,82 @@ pub(crate) fn read_only(bytes: Vec<u8>, relocations: Vec<Relocation>) -> Section
     }
 }
 
+pub(crate) fn external(offset: u64, name: &str) -> Relocation {
+    Relocation { offset: offset as usize, kind: 4, target: Target::Symbol(name.into()) }
+}
+
+pub(crate) fn wrapper(
+    sections: &mut Vec<Section>,
+    symbols: &mut Vec<Definition>,
+    name: String,
+    code: Vec<u8>,
+    relocations: Vec<Relocation>,
+    unwind: Option<(u32, Vec<u8>)>,
+) {
+    let section = object::function_sections(sections, code, unwind, None);
+    symbols.push(Definition { name, section, value: 0, function: true });
+    sections[section].relocations = relocations;
+}
+
+pub(crate) fn call_unwind(prolog: u32, frame: u32) -> Vec<u8> {
+    let prolog = prolog as u8;
+    crate::native::unwind_info(prolog, &[crate::native::UnwindOperation::allocate(prolog, frame)])
+}
+
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct FrameCreateCode {
-    length: u64,
-    factory_field: u64,
-    count_field: u64,
-    target_field: u64,
+struct NameBytes {
+    bytes: *const u8,
+    len: usize,
+}
+
+impl NameBytes {
+    unsafe fn slice<'a>(self) -> &'a [u8] {
+        unsafe { slice::from_raw_parts(self.bytes, self.len) }
+    }
+
+    unsafe fn text<'a>(self) -> &'a str {
+        unsafe { str::from_utf8_unchecked(self.slice()) }
+    }
 }
 
 #[repr(C)]
-struct ResourceTailCode {
-    length: u64,
-    base_field: u64,
-    target_field: u64,
+struct FactoryName {
+    bytes: NameBytes,
+    prefixed: u32,
+    indexed: u32,
+    index: usize,
 }
+
+impl FactoryName {
+    unsafe fn render(&self, prefix: &str) -> String {
+        let suffix = unsafe { self.bytes.text() };
+        let prefix = if self.prefixed == 0 { "" } else { prefix };
+        if self.indexed == 0 {
+            format!("{prefix}{suffix}")
+        } else {
+            format!("{prefix}{suffix}{}", self.index)
+        }
+    }
+}
+
+#[repr(C)]
+struct WrapperOutput {
+    name: FactoryName,
+    code_bytes: u64,
+    data_bytes: u64,
+    has_data: u32,
+    unwind: NameBytes,
+    record: *const [u8; 12],
+    sections: NativeFunctionPlan,
+}
+
+#[repr(C)]
+struct WrapperInput { types: u32, root: u32, tasks: u32, programs: usize, completions: usize }
+
+#[repr(u32)]
+#[allow(dead_code)]
+enum WrapperStatus { Complete, NumberRange, ProgramStack, CompletionStack }
 
 #[repr(C)]
 struct ProgramCallInput {
@@ -107,28 +178,6 @@ struct ProgramCallInput {
     datasets: usize,
     textures: usize,
     uniforms: Span,
-}
-
-#[repr(C)]
-struct ProgramCallHost {
-    ir: dataflow::Host,
-    code: *mut c_void,
-    reserve: unsafe extern "C" fn(*mut c_void, u64) -> *mut u8,
-}
-
-#[repr(C)]
-struct ProgramCallImage {
-    code: ResourceCallCode,
-    base_field: u64,
-    call_field: u64,
-    frame: u32,
-    status: ResourceCallStatus,
-}
-
-unsafe extern "C" fn reserve_program_code(output: *mut c_void, capacity: u64) -> *mut u8 {
-    let code = unsafe { &mut *output.cast::<Vec<u8>>() };
-    code.reserve_exact(capacity as usize);
-    code.as_mut_ptr()
 }
 
 #[repr(C)]
@@ -153,42 +202,9 @@ struct CompletionField {
 }
 
 #[repr(C)]
-struct ResourceCallCode {
-    length: u64,
-    function_end: u32,
-    prolog: u32,
-}
-
-#[repr(C)]
 struct CompletionStorage {
     code: *mut u8,
     intervals: *mut u8,
-}
-
-#[repr(u32)]
-#[allow(dead_code)]
-enum ResourceCallStatus {
-    Complete,
-    NumberRange,
-    StackRange,
-}
-
-impl ResourceCallStatus {
-    fn check(self, stack_error: &'static str) -> crate::object::Result<()> {
-        match self {
-            Self::Complete => Ok(()),
-            Self::NumberRange => Err("out of range integral type conversion attempted".into()),
-            Self::StackRange => Err(stack_error.into()),
-        }
-    }
-}
-
-#[repr(C)]
-struct CompletionImage {
-    code: ResourceCallCode,
-    interval_bytes: u64,
-    frame: u32,
-    status: ResourceCallStatus,
 }
 
 #[repr(C)]
@@ -201,11 +217,52 @@ struct CompletionHost {
     relocate: unsafe extern "C" fn(*mut c_void, u64, u64, u32),
 }
 
-struct CompletionOutput {
+#[repr(C)]
+struct WrapperHost {
+    ir: dataflow::Host,
+    completion: CompletionHost,
+    program: unsafe extern "C" fn(*const c_void, usize) -> ProgramCallInput,
+    fields: unsafe extern "C" fn(*mut c_void, usize, usize, u16, NameBytes) -> Span,
+    reserve: unsafe extern "C" fn(*mut c_void, u64) -> *mut u8,
+    patch: unsafe extern "C" fn(*mut c_void, u64, u16, FactoryName),
+    publish: unsafe extern "C" fn(*mut c_void, WrapperOutput),
+}
+
+#[derive(Default)]
+struct CompletionBinding {
     data_section: usize,
-    data: Vec<u8>,
+    kind: u16,
+    target: NameBytes,
+}
+
+struct WrapperStorage<'a> {
+    resources: &'a Resources,
+    prefix: &'a str,
+    sections: Vec<Section>,
+    symbols: Vec<Definition>,
     code: Vec<u8>,
+    data: Vec<u8>,
     relocations: Vec<Relocation>,
+    completion: CompletionBinding,
+}
+
+unsafe extern "C" fn program_input(context: *const c_void, index: usize) -> ProgramCallInput {
+    let output = unsafe { &*context.cast::<WrapperStorage<'_>>() };
+    let program = &output.resources.programs[index].1;
+    ProgramCallInput {
+        index,
+        datasets: program.buffers.len(),
+        textures: program.textures.len(),
+        uniforms: Span::slice(&program.uniforms),
+    }
+}
+
+unsafe extern "C" fn completion_input(
+    context: *mut c_void, index: usize, data_section: usize, kind: u16, target: NameBytes,
+) -> Span {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    output.completion = CompletionBinding { data_section, kind, target };
+    Span::slice(&output.resources.completions[index])
 }
 
 unsafe extern "C" fn completion_field(fields: *const c_void, index: u32) -> CompletionField {
@@ -229,143 +286,85 @@ unsafe extern "C" fn completion_interval(intervals: *const c_void, index: usize)
     CompletionInterval { lower, upper }
 }
 
-unsafe extern "C" fn completion_storage(
-    output: *mut c_void, capacity: u64, intervals: u64, fields: u32,
-) -> CompletionStorage {
-    let output = unsafe { &mut *output.cast::<CompletionOutput>() };
+unsafe extern "C" fn reserve_program_code(context: *mut c_void, capacity: u64) -> *mut u8 {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    output.code.reserve_exact(capacity as usize);
+    output.code.as_mut_ptr()
+}
+
+unsafe extern "C" fn completion_storage(context: *mut c_void, capacity: u64, intervals: u64, fields: u32) -> CompletionStorage {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
     output.code.reserve_exact(capacity as usize);
     output.data.reserve_exact(intervals as usize);
     output.relocations.reserve_exact(fields as usize * 2);
     CompletionStorage { code: output.code.as_mut_ptr(), intervals: output.data.as_mut_ptr() }
 }
 
-unsafe extern "C" fn completion_relocate(
-    output: *mut c_void, interval_field: u64, call_field: u64, data_offset: u32,
-) {
-    let output = unsafe { &mut *output.cast::<CompletionOutput>() };
-    output.relocations.push(Relocation {
-        offset: interval_field as usize,
-        kind: 4,
-        target: Target::Section(output.data_section, data_offset),
-    });
-    output.relocations.push(external(call_field, "blink_complete_field"));
+unsafe extern "C" fn completion_relocate(context: *mut c_void, interval_field: u64, call_field: u64, data_offset: u32) {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    let binding = &output.completion;
+    output.relocations.extend([
+        Relocation {
+            offset: interval_field as usize, kind: binding.kind,
+            target: Target::Section(binding.data_section, data_offset),
+        },
+        Relocation {
+            offset: call_field as usize, kind: binding.kind,
+            target: Target::Symbol(unsafe { binding.target.text() }.to_owned()),
+        },
+    ]);
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.x64_instruction::frame_create_code"]
-    fn frame_create_code(output: *mut u8) -> FrameCreateCode;
-    #[link_name = "bootstrap.x64_instruction::resource_allocate_code"]
-    fn resource_allocate_code(index: u32, output: *mut u8) -> ResourceTailCode;
-    #[link_name = "bootstrap.x64_instruction::task_start_code"]
-    fn task_start_code(output: *mut u8) -> ResourceTailCode;
-    #[link_name = "bootstrap.x64_instruction::emit_program_call"]
-    fn emit_program_call(input: ProgramCallInput, host: ProgramCallHost) -> ProgramCallImage;
-    #[link_name = "bootstrap.x64_instruction::emit_completion"]
-    fn emit_completion(fields: *const c_void, count: u32, host: CompletionHost) -> CompletionImage;
+unsafe extern "C" fn symbol_patch(context: *mut c_void, offset: u64, kind: u16, name: FactoryName) {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    let name = unsafe { name.render(output.prefix) };
+    output.relocations.push(Relocation { offset: offset as usize, kind, target: Target::Symbol(name) });
 }
 
-pub(crate) fn external(offset: u64, name: &str) -> Relocation {
-    Relocation { offset: offset as usize, kind: 4, target: Target::Symbol(name.into()) }
-}
-
-pub(crate) fn wrapper(
-    sections: &mut Vec<Section>,
-    symbols: &mut Vec<Definition>,
-    name: String,
-    code: Vec<u8>,
-    relocations: Vec<Relocation>,
-    unwind: Option<(u32, Vec<u8>)>,
-) {
-    let section = crate::object::function_sections(sections, code, unwind, None);
-    symbols.push(Definition { name, section, value: 0, function: true });
-    sections[section].relocations = relocations;
-}
-
-pub(crate) fn call_unwind(prolog: u32, frame: u32) -> Vec<u8> {
-    let prolog = prolog as u8;
-    crate::native::unwind_info(prolog, &[crate::native::UnwindOperation::allocate(prolog, frame)])
+unsafe extern "C" fn publish_wrapper(context: *mut c_void, wrapper: WrapperOutput) {
+    let output = unsafe { &mut *context.cast::<WrapperStorage<'_>>() };
+    unsafe { output.code.set_len(wrapper.code_bytes as usize) };
+    if wrapper.has_data != 0 {
+        unsafe { output.data.set_len(wrapper.data_bytes as usize) };
+        output.sections.push(read_only(mem::take(&mut output.data), Vec::new()));
+    }
+    let (record, unwind) = if wrapper.unwind.len == 0 {
+        ([0; 12], None)
+    } else {
+        unsafe { (*wrapper.record, Some(wrapper.unwind.slice().to_vec())) }
+    };
+    let section = object::append_sections(&mut output.sections, mem::take(&mut output.code),
+        unwind, record, wrapper.sections, None);
+    output.sections[section].relocations = mem::take(&mut output.relocations);
+    let name = unsafe { wrapper.name.render(output.prefix) };
+    output.symbols.push(Definition { name, section, value: 0, function: true });
 }
 
 pub(super) fn wrappers(
-    prefix: &str,
-    resources: &super::Resources,
-    types: u32,
-    root: bool,
-    tasks: bool,
-) -> crate::object::Result<crate::object::ObjectBytes> {
-    let mut sections = Vec::new();
-    let mut symbols = Vec::new();
-    let mut code = [0u8; 32];
-    if root {
-        let row = unsafe { frame_create_code(code.as_mut_ptr()) };
-        wrapper(&mut sections, &mut symbols, "blink_create".into(), code[..row.length as usize].to_vec(), vec![
-            external(row.factory_field, "__blink_module_factories"),
-            external(row.count_field, "__blink_module_count"),
-            external(row.target_field, "blink_create_frame"),
-        ], None);
+    prefix: &str, resources: &Resources, types: u32, root: bool, tasks: bool,
+) -> object::Result<object::ObjectBytes> {
+    let input = WrapperInput {
+        types, root: u32::from(root), tasks: u32::from(tasks),
+        programs: resources.programs.len(), completions: resources.completions.len(),
+    };
+    let mut output = WrapperStorage {
+        prefix, resources, sections: Vec::new(), symbols: Vec::new(), code: Vec::new(),
+        data: Vec::new(), relocations: Vec::new(), completion: CompletionBinding::default(),
+    };
+    let context = ptr::from_mut(&mut output).cast();
+    let status = unsafe { generate_wrappers(input, context, WrapperHost {
+        ir: dataflow::HOST,
+        completion: CompletionHost {
+            output: context, field: completion_field, limit: completion_limit,
+            interval: completion_interval, reserve: completion_storage, relocate: completion_relocate,
+        },
+        program: program_input, fields: completion_input, reserve: reserve_program_code,
+        patch: symbol_patch, publish: publish_wrapper,
+    }) };
+    match status {
+        WrapperStatus::Complete => object::encode_entry_archive(prefix, &output.sections, &output.symbols),
+        WrapperStatus::NumberRange => Err("out of range integral type conversion attempted".into()),
+        WrapperStatus::ProgramStack => Err("应用程序包装超出 Windows x64 栈位移或代码范围".into()),
+        WrapperStatus::CompletionStack => Err("应用完成包装超出 Windows x64 栈位移或代码范围".into()),
     }
-    let base = format!("{prefix}_type_base");
-    for index in 0..types {
-        let row = unsafe { resource_allocate_code(index, code.as_mut_ptr()) };
-        wrapper(&mut sections, &mut symbols, format!("{prefix}_allocate_{index}"), code[..row.length as usize].to_vec(), vec![
-            external(row.base_field, &base), external(row.target_field, "blink_allocate"),
-        ], None);
-    }
-    if tasks {
-        let row = unsafe { task_start_code(code.as_mut_ptr()) };
-        wrapper(&mut sections, &mut symbols, format!("{prefix}_task_start"), code[..row.length as usize].to_vec(), vec![
-            external(row.base_field, &base), external(row.target_field, "blink_task_start"),
-        ], None);
-    }
-    let base = format!("{prefix}_program_base");
-    for (index, (_, program)) in resources.programs.iter().enumerate() {
-        let input = ProgramCallInput {
-            index,
-            datasets: program.buffers.len(),
-            textures: program.textures.len(),
-            uniforms: Span::slice(&program.uniforms),
-        };
-        let mut code = Vec::new();
-        let host = ProgramCallHost {
-            ir: dataflow::HOST,
-            code: std::ptr::from_mut(&mut code).cast(),
-            reserve: reserve_program_code,
-        };
-        let image = unsafe { emit_program_call(input, host) };
-        image.status.check("应用程序包装超出 Windows x64 栈位移或代码范围")?;
-        // B writes the entire wrapper into the original COFF code buffer.
-        unsafe { code.set_len(image.code.length as usize) };
-        wrapper(&mut sections, &mut symbols, format!("{prefix}_run_{index}"), code, vec![
-            external(image.base_field, &base), external(image.call_field, "blink_run"),
-        ], Some((image.code.function_end, call_unwind(image.code.prolog, image.frame))));
-    }
-    for (index, fields) in resources.completions.iter().enumerate() {
-        let mut output = CompletionOutput {
-            data_section: sections.len(),
-            data: Vec::new(),
-            code: Vec::new(),
-            relocations: Vec::new(),
-        };
-        let count = u32::try_from(fields.len())?;
-        let image = unsafe {
-            emit_completion(fields.as_ptr().cast(), count, CompletionHost {
-                output: std::ptr::from_mut(&mut output).cast(),
-                field: completion_field,
-                limit: completion_limit,
-                interval: completion_interval,
-                reserve: completion_storage,
-                relocate: completion_relocate,
-            })
-        };
-        image.status.check("应用完成包装超出 Windows x64 栈位移或代码范围")?;
-        // B initialized both original section buffers before returning the layout.
-        unsafe {
-            output.code.set_len(image.code.length as usize);
-            output.data.set_len(image.interval_bytes as usize);
-        }
-        sections.push(read_only(output.data, Vec::new()));
-        wrapper(&mut sections, &mut symbols, format!("{prefix}_complete_{index}"), output.code,
-            output.relocations, Some((image.code.function_end, call_unwind(image.code.prolog, image.frame))));
-    }
-    crate::object::encode_entry_archive(prefix, &sections, &symbols)
 }

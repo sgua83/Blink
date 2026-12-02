@@ -13,7 +13,7 @@ struct RuntimeFunctionFields {
 }
 
 #[repr(C)]
-struct NativeFunctionPlan {
+pub(crate) struct NativeFunctionPlan {
     text_flags: u32,
     unwind_flags: u32,
     pdata: usize,
@@ -44,7 +44,7 @@ pub(crate) fn function_sections(
     append_sections(sections, bytes, unwind, record, plan, layout)
 }
 
-fn append_sections(
+pub(crate) fn append_sections(
     sections: &mut Vec<Section>,
     bytes: Vec<u8>,
     unwind: Option<Vec<u8>>,

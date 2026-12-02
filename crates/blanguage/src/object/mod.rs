@@ -13,7 +13,7 @@ mod emit;
 pub(crate) use archive::{compile as compile_archive, encode_entry as encode_entry_archive, runtime_fingerprint, runtime_libraries};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use archive::{InstalledSdk, SDK_RUNTIME};
-pub(crate) use emit::{application as application_code, function_sections, module as module_code};
+pub(crate) use emit::{NativeFunctionPlan, append_sections, application as application_code, function_sections, module as module_code};
 use std::{path::Path, sync::Arc};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
