@@ -52,24 +52,6 @@ extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts
     return ApplicationInputCheck::Complete;
 }
 
-extern "C" ResourceStep resource_step(u32 stage,Facts facts) on cpu {
-    u32 next = stage;
-    if (next == 0) {
-        if (facts.dataset != 0) { return ResourceStep(Resource::Buffer, 1); }
-        next = 1;
-    }
-    if (next == 1) {
-        if (facts.acceleration != 0) { return ResourceStep(Resource::Acceleration, 2); }
-        next = 2;
-    }
-    if (next == 2) {
-        if (facts.texture != 0) { return ResourceStep(Resource::Texture, 3); }
-        next = 3;
-    }
-    if (next == 3) { return ResourceStep(Resource::Keep, 4); }
-    return ResourceStep(Resource::Done, 4);
-}
-
 extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
     TextureResourceType resource) on cpu {
     if (access != CallAccess::Read) { return TextureBorrow::WriteAccess; }
@@ -239,20 +221,20 @@ extern "C" DomainFinish domain_finish(usize stages, usize calls, u32 standalone,
     return DomainFinish::Complete;
 }
 
-extern "C" Dataset dataset_form(u32 ordinary_cpu,u32 by_value) on cpu {
+Dataset dataset_form(u32 ordinary_cpu,u32 by_value) on cpu {
     if (ordinary_cpu == 0) { return Dataset::Device; }
     if (by_value != 0) { return Dataset::Owned; }
     return Dataset::Borrowed;
 }
 
-extern "C" ValueForm value_form(Mode mode,u32 read,u32 atomic,u32 by_value,u32 owned) on cpu {
+ValueForm value_form(Mode mode,u32 read,u32 atomic,u32 by_value,u32 owned) on cpu {
     if (read != 0 && owned != 0) { return ValueForm::OwnedRead; }
     if (atomic != 0 && mode.application == 0) { return ValueForm::AtomicParameter; }
     if (by_value == 0) { return ValueForm::Reference; }
     return ValueForm::Value;
 }
 
-extern "C" PlaceForm place_form(Mode mode,u32 read) on cpu {
+PlaceForm place_form(Mode mode,u32 read) on cpu {
     if (mode.application != 0) {
         if (mode.c_abi != 0) { return PlaceForm::CAbi; }
         return PlaceForm::Native;
@@ -261,7 +243,7 @@ extern "C" PlaceForm place_form(Mode mode,u32 read) on cpu {
     return PlaceForm::LocalWrite;
 }
 
-extern "C" Reference reference_body(Mode mode,u32 reads,u32 atomic,u32 inout,u32 owns) on cpu {
+Reference reference_body(Mode mode,u32 reads,u32 atomic,u32 inout,u32 owns) on cpu {
     if (atomic != 0) { return Reference(reads, RefBody::Atomic); }
     if (owns != 0) {
         if (inout != 0) { return Reference(reads, RefBody::OwnedInOut); }
@@ -269,26 +251,6 @@ extern "C" Reference reference_body(Mode mode,u32 reads,u32 atomic,u32 inout,u32
     }
     if (reads != 0 && mode.application != 0) { return Reference(reads, RefBody::ReadContent); }
     return Reference(reads, RefBody::Empty);
-}
-
-extern "C" u32 start_actions(Mode mode) on cpu {
-    return mode.application | (mode.cooperative << 1);
-}
-
-extern "C" Prepare prepare(u32 stage,Mode mode) on cpu {
-    if (stage == 0) { return Prepare::Elements; }
-    if (stage == 1) { return Prepare::BindElements; }
-    if (stage == 2) { return Prepare::Resources; }
-    if (stage == 3) { return Prepare::Resolve; }
-    if (stage == 4) { return Prepare::Assume; }
-    if (stage == 5) { return Prepare::Arrays; }
-    if (stage == 6) { return Prepare::Outputs; }
-    if (stage == 7 && mode.application != 0 && mode.c_abi == 0) { return Prepare::Completions; }
-    return Prepare::Done;
-}
-
-extern "C" u32 return_task_layout(u32 application_entry,u32 c_abi,u32 has_result) on cpu {
-    return application_entry & (1 ^ c_abi) & has_result;
 }
 
 extern "C" ReferenceLayout reference_layout(ReferenceFacts facts,usize components,u32 c_abi) on cpu {
@@ -301,75 +263,230 @@ extern "C" ReferenceLayout reference_layout(ReferenceFacts facts,usize component
     return ReferenceLayout(ReferenceForm::Whole,1u64);
 }
 
-extern "C" ProgramStep program_step(ProgramCursor cursor,ProgramFacts facts) on cpu {
- ProgramCursor c=cursor;
- if(c.phase==0){return ProgramStep(ProgramCursor(1,0),ProgramNeed::Next,0);}
- if(facts.present==0){return ProgramStep(c,ProgramNeed::Finish,uniform_bytes(facts.buffers));}
- ResourceStep step=resource_step(c.resource,facts.shape);c.resource=step.next;
- if(step.need==Resource::Buffer){return ProgramStep(c,ProgramNeed::Buffer,0);}
- if(step.need==Resource::Acceleration){return ProgramStep(c,ProgramNeed::Acceleration,0);}
- if(step.need==Resource::Texture){return ProgramStep(c,ProgramNeed::Texture,0);}
- if(step.need==Resource::Keep){return ProgramStep(ProgramCursor(0,0),ProgramNeed::Keep,0);}
- return ProgramStep(ProgramCursor(1,0),ProgramNeed::Next,0);
+extern "C" ProgramNeed prepare_program_input(inout u32 phase,Facts shape,address context,cfn<void,address> acceleration) on cpu
+    requires nonzero(acceleration) {
+    if(phase==0) {
+        phase=1;
+        if(shape.dataset!=0) { return ProgramNeed::Buffer; }
+    }
+    if(phase==1) {
+        phase=2;
+        if(shape.acceleration!=0) { acceleration(context); }
+        if(shape.texture!=0) { return ProgramNeed::Texture; }
+    }
+    return ProgramNeed::Done;
 }
 
-extern "C" BindingStep binding_step(BindingCursor cursor,Mode mode,BindingFacts facts) on cpu {
- BindingCursor c=cursor;
- if(c.phase==0){c.phase=1;if((start_actions(mode)&1)!=0){return BindingStep(c,BindingNeed::Frame);}}
- if(c.phase==1){c.phase=2;return BindingStep(c,BindingNeed::Calls);}
- if(c.phase==2){c.phase=3;if((start_actions(mode)&2)!=0){return BindingStep(c,BindingNeed::Cooperative);}}
- if(c.phase==3){c.phase=4;return BindingStep(c,BindingNeed::Next);}
- if(c.phase==4){
-  if(facts.present==0){c.phase=10;c.prepare=0;}
-  else{
-   Parameter form=parameter_form(facts.shape);c.phase=5;
-   if(form==Parameter::Acceleration){return BindingStep(c,BindingNeed::Acceleration);}
-   if(form==Parameter::Texture){return BindingStep(c,BindingNeed::Texture);}
-   if(form==Parameter::Dataset){return BindingStep(c,BindingNeed::Dataset);}
-   c.phase=6;return BindingStep(c,BindingNeed::Type);
-  }
- }
- if(c.phase==5){c.phase=7;return BindingStep(c,BindingNeed::Bind);}
- if(c.phase==6){c.phase=7;return BindingStep(c,parameter_form(facts.shape)==Parameter::Tile?BindingNeed::Tile:BindingNeed::Ordinary);}
- if(c.phase==7){
-  Parameter form=parameter_form(facts.shape);
-  if(form==Parameter::Acceleration){c.acceleration+=1u64;}
-  if(form==Parameter::Texture){c.texture+=1u64;}
-  if(form==Parameter::Dataset){c.data+=1u64;}
-  c.index+=1u64;c.phase=4;return BindingStep(c,BindingNeed::Next);
- }
- Prepare action=prepare(c.prepare,mode);c.prepare+=1;
- if(action==Prepare::Elements){return BindingStep(c,BindingNeed::Elements);}
- if(action==Prepare::BindElements){return BindingStep(c,BindingNeed::BindElements);}
- if(action==Prepare::Resources){return BindingStep(c,BindingNeed::Resources);}
- if(action==Prepare::Resolve){return BindingStep(c,BindingNeed::Resolve);}
- if(action==Prepare::Assume){return BindingStep(c,BindingNeed::Assume);}
- if(action==Prepare::Arrays){return BindingStep(c,BindingNeed::Arrays);}
- if(action==Prepare::Outputs){return BindingStep(c,BindingNeed::Outputs);}
- if(action==Prepare::Completions){return BindingStep(c,BindingNeed::Completions);}
- return BindingStep(c,BindingNeed::Finish);
-}
-extern "C" void resource_parameters(u64 count,address context,cfn<u32,address,u64> inspect,cfn<void,address,u64> publish) on cpu requires nonzero(inspect) requires nonzero(publish) {
- u64 index=0u64;while(index<count){if(inspect(context,index)!=0){publish(context,index);}index+=1u64;}
+extern "C" BindingNeed prepare_bindings(inout BindingCursor cursor,Mode mode,address context,BindingHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.apply) {
+    if(cursor.phase==0) {
+        if(mode.application!=0&&host.apply(context,BindingAction::Frame,cursor)==0) { return BindingNeed::Failed; }
+        host.apply(context,BindingAction::Calls,cursor);
+        if(mode.cooperative!=0) { host.apply(context,BindingAction::Cooperative,cursor); }
+        cursor.phase=1;
+    }
+    if(cursor.phase==2) {
+        host.apply(context,BindingAction::Bind,cursor);
+        cursor.data+=1u64;
+        cursor.index+=1u64;
+        cursor.phase=1;
+    }
+    if(cursor.phase==3) {
+        if(cursor.form==Parameter::Tile) {
+            host.apply(context,BindingAction::Tile,cursor);
+            cursor.index+=1u64;
+            cursor.phase=1;
+        } else {
+            cursor.phase=4;
+            return BindingNeed::Ordinary;
+        }
+    }
+    if(cursor.phase==4) {
+        cursor.index+=1u64;
+        cursor.phase=1;
+    }
+    if(cursor.phase==1) {
+        while(true) {
+            let actual=host.next(context);
+            if(actual.present==0) {
+                cursor.phase=5;
+                return BindingNeed::Elements;
+            }
+            cursor.form=parameter_form(actual.shape);
+            if(cursor.form==Parameter::Acceleration) {
+                host.apply(context,BindingAction::Acceleration,cursor);
+                host.apply(context,BindingAction::Bind,cursor);
+                cursor.acceleration+=1u64;
+            } else if(cursor.form==Parameter::Texture) {
+                host.apply(context,BindingAction::Texture,cursor);
+                host.apply(context,BindingAction::Bind,cursor);
+                cursor.texture+=1u64;
+            } else if(cursor.form==Parameter::Dataset) {
+                cursor.phase=2;
+                return BindingNeed::Dataset;
+            } else {
+                cursor.phase=3;
+                return BindingNeed::Type;
+            }
+            cursor.index+=1u64;
+        }
+    }
+    if(cursor.phase==5) {
+        host.apply(context,BindingAction::BindElements,cursor);
+        host.apply(context,BindingAction::Resources,cursor);
+        cursor.phase=6;
+        return BindingNeed::Resolve;
+    }
+    if(cursor.phase==6) {
+        cursor.phase=7;
+        return BindingNeed::Assume;
+    }
+    if(cursor.phase==7) {
+        host.apply(context,BindingAction::Arrays,cursor);
+        cursor.phase=8;
+        return BindingNeed::Outputs;
+    }
+    if(mode.application!=0&&mode.c_abi==0&&host.apply(context,BindingAction::Completions,cursor)==0) {
+        return BindingNeed::Failed;
+    }
+    return BindingNeed::Done;
 }
 
-extern "C" DatasetStep dataset_step(InputCursor cursor,DatasetFacts facts) on cpu {
- InputCursor c=cursor;
- if(c.phase==0){
-  Dataset role=dataset_form(facts.ordinary_cpu,facts.by_value);
-  if(role==Dataset::Device){c.phase=1;return DatasetStep(c,DatasetNeed::Access);}
-  if(role==Dataset::Owned){c.phase=10;return DatasetStep(c,DatasetNeed::Application);}
-  c.phase=20;return DatasetStep(c,DatasetNeed::Layout);
- }
- if(c.phase==1){if(facts.inout!=0){c.phase=2;c.index=0u64;return DatasetStep(c,DatasetNeed::Components);}return DatasetStep(c,DatasetNeed::Device);}
- if(c.phase==3){c.index+=1u64;c.phase=2;}
- if(c.phase==2){if(c.index<facts.components){c.phase=3;return DatasetStep(c,DatasetNeed::Initialize);}return DatasetStep(c,DatasetNeed::Device);}
- if(c.phase==10){c.phase=11;return DatasetStep(c,DatasetNeed::OwnedAbi);}
- if(c.phase==11){c.phase=12;return DatasetStep(c,DatasetNeed::Rebound);}
- if(c.phase==12){return DatasetStep(c,DatasetNeed::Owned);}
- if(c.phase==20){c.phase=21;return DatasetStep(c,DatasetNeed::Application);}
- if(c.phase==21){c.phase=22;return DatasetStep(c,DatasetNeed::BorrowedAbi);}
- return DatasetStep(c,DatasetNeed::Borrowed);
+extern "C" void resource_parameters(u64 count,address context,cfn<u32,address,u64> inspect,cfn<void,address,u64> publish) on cpu
+    requires nonzero(inspect) requires nonzero(publish) {
+    u64 index=0u64;
+    while(index<count) {
+        if(inspect(context,index)!=0) { publish(context,index); }
+        index+=1u64;
+    }
+}
+
+extern "C" u32 prepare_dataset(DatasetFacts facts,u32 resumed,address context,cfn<u64,address,DatasetAction,u64> apply) on cpu
+    requires nonzero(apply) {
+    let role=dataset_form(facts.ordinary_cpu,facts.by_value);
+    if(role==Dataset::Device) {
+        apply(context,DatasetAction::Access,0u64);
+        if(facts.inout!=0) {
+            let count=apply(context,DatasetAction::Components,0u64);
+            u64 index=0u64;
+            while(index<count) {
+                apply(context,DatasetAction::Initialize,index);
+                index+=1u64;
+            }
+        }
+        apply(context,DatasetAction::Device,0u64);
+        return 1;
+    }
+    if(resumed==0) {
+        if(role==Dataset::Borrowed) { apply(context,DatasetAction::Layout,0u64); }
+        return 0;
+    }
+    if(role==Dataset::Owned) {
+        apply(context,DatasetAction::OwnedAbi,0u64);
+        apply(context,DatasetAction::Rebound,0u64);
+        apply(context,DatasetAction::Owned,0u64);
+    } else {
+        apply(context,DatasetAction::BorrowedAbi,0u64);
+        apply(context,DatasetAction::Borrowed,0u64);
+    }
+    return 1;
+}
+
+extern "C" OrdinaryNeed prepare_ordinary(u32 previous,Mode mode,CallAccess access,OrdinaryFacts facts,address context,
+    cfn<void,address,OrdinaryAction,u64,ReferenceForm> apply) on cpu requires nonzero(apply) {
+    let empty=ReferenceForm::Empty;
+    let form=value_form(mode,access==CallAccess::Read ? 1 : 0,access==CallAccess::Atomic ? 1 : 0,access==CallAccess::Value ? 1 : 0,facts.owned);
+    if(previous==1) {
+        if(form==ValueForm::OwnedRead) { apply(context,OrdinaryAction::Borrow,0u64,empty); }
+        apply(context,OrdinaryAction::Residency,0u64,empty);
+        apply(context,OrdinaryAction::OwnedValue,0u64,empty);
+        return OrdinaryNeed::Done;
+    }
+    if(previous==2) {
+        if(access==CallAccess::InOut) { apply(context,OrdinaryAction::Residency,0u64,empty); }
+        apply(context,OrdinaryAction::OwnedReference,0u64,empty);
+        return OrdinaryNeed::Done;
+    }
+    if(form==ValueForm::AtomicParameter) {
+        apply(context,OrdinaryAction::AtomicParameter,0u64,empty);
+        return OrdinaryNeed::Done;
+    }
+    if(form!=ValueForm::Reference) {
+        u64 index=0u64;
+        while(index<facts.components) {
+            apply(context,OrdinaryAction::Register,index,empty);
+            index+=1u64;
+        }
+        if(form==ValueForm::OwnedRead||mode.application!=0) { apply(context,OrdinaryAction::ValueAbi,0u64,empty); }
+        apply(context,OrdinaryAction::Value,0u64,empty);
+        if(facts.owned!=0) { return OrdinaryNeed::Incoming; }
+        apply(context,OrdinaryAction::PlainValue,0u64,empty);
+        return OrdinaryNeed::Done;
+    }
+
+    let placement=place_form(mode,access==CallAccess::Read ? 1 : 0);
+    if(placement==PlaceForm::LocalRead) {
+        apply(context,OrdinaryAction::LocalRead,0u64,empty);
+    } else if(placement==PlaceForm::LocalWrite) {
+        apply(context,OrdinaryAction::LocalWrite,0u64,empty);
+    } else {
+        apply(context,OrdinaryAction::Origin,0u64,empty);
+        let layout=reference_layout(facts.reference,facts.components,mode.c_abi);
+        if(layout.form==ReferenceForm::Whole) {
+            apply(context,OrdinaryAction::ReferenceWhole,0u64,layout.form);
+        }
+        if(layout.form!=ReferenceForm::Empty) {
+            let each=layout.form==ReferenceForm::Whole ? OrdinaryAction::ReferenceWord : OrdinaryAction::ReferenceSplit;
+            u64 index=0u64;
+            while(index<facts.components) {
+                apply(context,each,index,layout.form);
+                index+=1u64;
+            }
+        }
+        apply(context,OrdinaryAction::ReferencePlace,0u64,layout.form);
+    }
+    let decision=reference_body(mode,(access==CallAccess::Read||access==CallAccess::InOut||access==CallAccess::Atomic) ? 1 : 0,
+        access==CallAccess::Atomic ? 1 : 0,access==CallAccess::InOut ? 1 : 0,facts.owned);
+    if(decision.initialize!=0) { apply(context,OrdinaryAction::Initialize,0u64,empty); }
+    if(decision.body==RefBody::Atomic) {
+        apply(context,OrdinaryAction::AtomicReference,0u64,empty);
+        return OrdinaryNeed::Done;
+    }
+    if(decision.body==RefBody::OwnedInOut||decision.body==RefBody::OwnedOutput) {
+        apply(context,OrdinaryAction::ReferenceType,0u64,empty);
+        u64 index=0u64;
+        while(index<facts.components) {
+            apply(context,OrdinaryAction::Register,index,empty);
+            index+=1u64;
+        }
+        let proof=decision.body==RefBody::OwnedInOut ? OrdinaryAction::ContentProof : OrdinaryAction::EmptyProof;
+        apply(context,proof,0u64,empty);
+        apply(context,OrdinaryAction::TemplateValue,0u64,empty);
+        return OrdinaryNeed::Template;
+    }
+    let proof=decision.body==RefBody::ReadContent ? OrdinaryAction::ContentProof : OrdinaryAction::EmptyProof;
+    apply(context,proof,0u64,empty);
+    apply(context,OrdinaryAction::Reference,0u64,empty);
+    return OrdinaryNeed::Done;
+}
+
+extern "C" u32 prepare_completions(u64 first,address context,CompletionHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.publish) {
+    while(true) {
+        let row=host.next(context);
+        if(row.present==0) { return 1; }
+        if(row.nested!=0) {
+            if(host.publish(context,CompletionSource::Returned,first+2u64*row.parent,row.component)==0) { return 0; }
+        } else if(host.publish(context,CompletionSource::Input,row.input,0u64)==0) {
+            return 0;
+        }
+    }
+}
+extern "C" void prepare_return(u32 application,u32 c_abi,u32 has_result,address context,cfn<u32,address,ReturnAction> apply) on cpu
+    requires nonzero(apply) {
+    if(application!=0&&c_abi==0&&has_result!=0&&apply(context,ReturnAction::Inspect)!=0) {
+        apply(context,ReturnAction::Publish);
+    }
 }
 
 extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, ApplicationParameterHost host) on cpu
@@ -399,86 +516,6 @@ extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usi
     usize stride = register(context, stride_word);
     usize offset = register(context, offset_word);
     return DatasetParameterRegisters(array<usize,4>(root,length,stride,offset), 4, stride_word, offset_word);
-}
-
-extern "C" OrdinaryStep ordinary_step(InputCursor cursor,Mode mode,CallAccess access,OrdinaryFacts facts) on cpu {
- InputCursor c=cursor;OrdinaryStep result=OrdinaryStep(c,OrdinaryNeed::PlainValue,ReferenceForm::Empty,access==CallAccess::InOut?1:0);
- ValueForm form=value_form(mode,access==CallAccess::Read?1:0,access==CallAccess::Atomic?1:0,access==CallAccess::Value?1:0,facts.owned);
- if(c.phase==0){
-  if(form==ValueForm::AtomicParameter){result.need=OrdinaryNeed::AtomicParameter;return result;}
-  if(form==ValueForm::Reference){c.phase=20;if(mode.application!=0){result.cursor=c;result.need=OrdinaryNeed::Origin;return result;}}
-  else{c.phase=1;c.index=0u64;result.cursor=c;result.need=OrdinaryNeed::Components;return result;}
- }
- if(c.phase==2){c.index+=1u64;c.phase=1;}
- if(c.phase==1){
-  if(c.index<facts.components){c.phase=2;result.cursor=c;result.need=OrdinaryNeed::Register;return result;}
-  c.phase=3;if(form==ValueForm::OwnedRead||mode.application!=0){result.cursor=c;result.need=OrdinaryNeed::ValueAbi;return result;}
- }
- if(c.phase==3){c.phase=4;result.cursor=c;result.need=OrdinaryNeed::Value;return result;}
- if(c.phase==4){if(facts.owned==0){result.cursor=c;return result;}c.phase=5;result.cursor=c;result.need=OrdinaryNeed::Incoming;return result;}
- if(c.phase==5){c.phase=6;if(form==ValueForm::OwnedRead){result.cursor=c;result.need=OrdinaryNeed::Borrow;return result;}}
- if(c.phase==6){c.phase=7;result.cursor=c;result.need=OrdinaryNeed::Residency;return result;}
- if(c.phase==7){result.cursor=c;result.need=OrdinaryNeed::OwnedValue;return result;}
- if(c.phase==20){
-  PlaceForm placement=place_form(mode,access==CallAccess::Read?1:0);c.phase=30;
-  if(placement==PlaceForm::LocalRead){result.cursor=c;result.need=OrdinaryNeed::LocalRead;return result;}
-  if(placement==PlaceForm::LocalWrite){result.cursor=c;result.need=OrdinaryNeed::LocalWrite;return result;}
-  c.phase=21;result.cursor=c;result.need=OrdinaryNeed::ReferenceFacts;return result;
- }
- if(c.phase==21){
-  ReferenceLayout layout=reference_layout(facts.reference,facts.components,mode.c_abi);
-  if(layout.form==ReferenceForm::Whole){c.phase=22;result.cursor=c;result.need=OrdinaryNeed::ReferenceWhole;return result;}
-  if(layout.form==ReferenceForm::Split){c.phase=24;c.index=0u64;}
-  else{c.phase=30;result.cursor=c;result.need=OrdinaryNeed::ReferencePlace;return result;}
- }
- if(c.phase==22){c.phase=26;c.index=0u64;}
- if(c.phase==25){c.index+=1u64;c.phase=24;}
- if(c.phase==24){
-  result.form=ReferenceForm::Split;
-  if(c.index<facts.components){c.phase=25;result.cursor=c;result.need=OrdinaryNeed::ReferenceSplit;return result;}
-  c.phase=30;result.cursor=c;result.need=OrdinaryNeed::ReferencePlace;return result;
- }
- if(c.phase==27){c.index+=1u64;c.phase=26;}
- if(c.phase==26){
-  result.form=ReferenceForm::Whole;
-  if(c.index<facts.components){c.phase=27;result.cursor=c;result.need=OrdinaryNeed::ReferenceWord;return result;}
-  c.phase=30;result.cursor=c;result.need=OrdinaryNeed::ReferencePlace;return result;
- }
- Reference decision=reference_body(mode,(access==CallAccess::Read||access==CallAccess::InOut||access==CallAccess::Atomic)?1:0,access==CallAccess::Atomic?1:0,access==CallAccess::InOut?1:0,facts.owned);
- if(c.phase==30){c.phase=31;if(decision.initialize!=0){result.cursor=c;result.need=OrdinaryNeed::Initialize;return result;}}
- if(c.phase==31){
-  if(decision.body==RefBody::Atomic){result.cursor=c;result.need=OrdinaryNeed::AtomicReference;return result;}
-  if(decision.body==RefBody::OwnedInOut||decision.body==RefBody::OwnedOutput){c.phase=40;result.cursor=c;result.need=OrdinaryNeed::ReferenceType;return result;}
-  c.phase=50;result.cursor=c;result.need=decision.body==RefBody::ReadContent?OrdinaryNeed::ContentProof:OrdinaryNeed::EmptyProof;return result;
- }
- if(c.phase==40){c.phase=41;c.index=0u64;result.cursor=c;result.need=OrdinaryNeed::Components;return result;}
- if(c.phase==42){c.index+=1u64;c.phase=41;}
- if(c.phase==41){
-  if(c.index<facts.components){c.phase=42;result.cursor=c;result.need=OrdinaryNeed::Register;return result;}
-  c.phase=43;result.cursor=c;result.need=decision.body==RefBody::OwnedInOut?OrdinaryNeed::ContentProof:OrdinaryNeed::EmptyProof;return result;
- }
- if(c.phase==43){c.phase=44;result.cursor=c;result.need=OrdinaryNeed::TemplateValue;return result;}
- if(c.phase==44){c.phase=45;result.cursor=c;result.need=OrdinaryNeed::TemplateReturned;return result;}
- if(c.phase==45){c.phase=46;if(decision.body==RefBody::OwnedInOut){result.cursor=c;result.need=OrdinaryNeed::Residency;return result;}}
- if(c.phase==46){result.cursor=c;result.need=OrdinaryNeed::OwnedReference;return result;}
- result.cursor=c;result.need=OrdinaryNeed::Reference;return result;
-}
-
-extern "C" CompletionStep completion_step(InputCursor cursor,u64 first,CompletionFacts facts) on cpu {
- CompletionStep result=CompletionStep(cursor,CompletionNeed::Finish,CompletionSource::Input,0u64,0u64);
- if(cursor.phase==0||cursor.phase==2){result.cursor.phase=1;result.need=CompletionNeed::Next;return result;}
- if(facts.present==0){return result;}
- result.cursor.phase=2;result.need=CompletionNeed::Publish;
- if(facts.nested!=0){result.source=CompletionSource::Returned;result.input=first+2u64*facts.parent;result.component=facts.component;}
- else{result.input=facts.input;}
- return result;
-}
-extern "C" ReturnStep return_step(InputCursor cursor,ReturnFacts facts) on cpu {
- if(cursor.phase==0){
-  if(return_task_layout(facts.application,facts.c_abi,facts.result)==0){return ReturnStep(cursor,ReturnNeed::Finish);}
-  return ReturnStep(InputCursor(1,0u64),ReturnNeed::Inspect);
- }
- return ReturnStep(cursor,facts.nonempty!=0?ReturnNeed::Publish:ReturnNeed::Finish);
 }
 
 extern "C" void select_input_storage(address context, cfn<InputValueKind,address> next,

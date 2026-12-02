@@ -1,4 +1,5 @@
 use super::*;
+use std::{ffi::c_void, ptr};
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,28 +44,82 @@ struct Facts { dataset: u32, acceleration: u32, texture: u32, tile: u32 }
 #[repr(C)]
 struct Mode { application: u32, c_abi: u32, cooperative: u32 }
 
-#[derive(Clone,Copy,Default)]#[repr(C)]struct ProgramCursor {phase:u32,resource:u32}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct ProgramFacts {present:u32,shape:Facts,buffers:u32}
-#[allow(dead_code)]#[repr(u32)]enum ProgramNeed {Next,Buffer,Acceleration,Texture,Keep,Finish}
-#[repr(C)]struct ProgramStep {cursor:ProgramCursor,need:ProgramNeed,uniform_bytes:u32}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct BindingCursor {index:u64,data:u64,texture:u64,acceleration:u64,phase:u32,prepare:u32}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct BindingFacts {present:u32,shape:Facts}
-#[allow(dead_code)]#[repr(u32)]enum BindingNeed {Frame,Calls,Cooperative,Next,Acceleration,Texture,Dataset,Type,Tile,Ordinary,Bind,Elements,BindElements,Resources,Resolve,Assume,Arrays,Outputs,Completions,Finish}
-#[repr(C)]struct BindingStep {cursor:BindingCursor,need:BindingNeed}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct InputCursor {phase:u32,index:u64}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct DatasetFacts {ordinary_cpu:u32,by_value:u32,inout:u32,components:u64}
-#[allow(dead_code)]#[repr(u32)]enum DatasetNeed {Access,Components,Initialize,Device,Application,OwnedAbi,Rebound,Owned,Layout,BorrowedAbi,Borrowed}
-#[repr(C)]struct DatasetStep {cursor:InputCursor,need:DatasetNeed}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct OrdinaryFacts {owned:u32,components:u64,reference:ReferenceFacts}
-#[allow(dead_code)]#[repr(u32)]enum OrdinaryNeed {Components,Register,ValueAbi,Value,Incoming,Borrow,Residency,OwnedValue,PlainValue,AtomicParameter,Origin,LocalRead,LocalWrite,ReferenceFacts,ReferenceWhole,ReferenceSplit,ReferenceWord,ReferencePlace,Initialize,AtomicReference,ReferenceType,ContentProof,EmptyProof,TemplateValue,TemplateReturned,OwnedReference,Reference}
-#[repr(C)]struct OrdinaryStep {cursor:InputCursor,need:OrdinaryNeed,form:ReferenceForm,inout:u32}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct CompletionFacts {present:u32,nested:u32,parent:u64,component:u64,input:u64}
-#[allow(dead_code)]#[repr(u32)]enum CompletionNeed {Next,Publish,Finish}
-#[allow(dead_code)]#[repr(u32)]enum CompletionSource {Input,Returned}
-#[repr(C)]struct CompletionStep {cursor:InputCursor,need:CompletionNeed,source:CompletionSource,input:u64,component:u64}
-#[derive(Clone,Copy,Default)]#[repr(C)]struct ReturnFacts {application:u32,c_abi:u32,result:u32,nonempty:u32}
-#[allow(dead_code)]#[repr(u32)]enum ReturnNeed {Inspect,Publish,Finish}
-#[repr(C)]struct ReturnStep {cursor:InputCursor,need:ReturnNeed}
+#[allow(dead_code)]
+#[repr(u32)]
+enum ProgramNeed { Done, Buffer, Texture }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BindingCursor { index: u64, data: u64, texture: u64, acceleration: u64, phase: u32, form: Parameter }
+#[repr(C)]
+struct BindingFacts { present: u32, shape: Facts }
+#[allow(dead_code)]
+#[repr(u32)]
+enum BindingAction { Frame, Calls, Cooperative, Acceleration, Texture, Bind, Tile, BindElements, Resources, Arrays, Completions }
+#[allow(dead_code)]
+#[repr(u32)]
+enum BindingNeed { Failed, Dataset, Type, Ordinary, Elements, Resolve, Assume, Outputs, Done }
+#[repr(C)]
+struct BindingHost {
+    next: unsafe extern "C" fn(*mut c_void) -> BindingFacts,
+    apply: unsafe extern "C" fn(*mut c_void, BindingAction, BindingCursor) -> u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DatasetFacts { ordinary_cpu: u32, by_value: u32, inout: u32 }
+#[allow(dead_code)]
+#[repr(u32)]
+enum DatasetAction { Access, Components, Initialize, Device, OwnedAbi, Rebound, Owned, Layout, BorrowedAbi, Borrowed }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OrdinaryFacts { owned: u32, components: u64, reference: ReferenceFacts }
+#[allow(dead_code)]
+#[repr(u32)]
+enum OrdinaryAction {
+    Register, ValueAbi, Value, Borrow, Residency, OwnedValue, PlainValue, AtomicParameter,
+    Origin, LocalRead, LocalWrite, ReferenceWhole, ReferenceSplit, ReferenceWord, ReferencePlace,
+    Initialize, AtomicReference, ReferenceType, ContentProof, EmptyProof, TemplateValue, OwnedReference, Reference,
+}
+#[allow(dead_code)]
+#[repr(u32)]
+enum OrdinaryNeed { Incoming = 1, Template, Done }
+
+#[repr(C)]
+#[derive(Default)]
+struct CompletionFacts { present: u32, nested: u32, parent: u64, component: u64, input: u64 }
+#[allow(dead_code)]
+#[repr(u32)]
+enum CompletionSource { Input, Returned }
+#[repr(C)]
+struct CompletionHost {
+    next: unsafe extern "C" fn(*mut c_void) -> CompletionFacts,
+    publish: unsafe extern "C" fn(*mut c_void, CompletionSource, u64, u64) -> u32,
+}
+#[allow(dead_code)]
+#[repr(u32)]
+enum ReturnAction { Inspect, Publish }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_inputs::prepare_program_input"]
+    fn prepare_program_input(phase: &mut u32, shape: Facts, context: *mut c_void,
+        acceleration: unsafe extern "C" fn(*mut c_void)) -> ProgramNeed;
+    #[link_name = "bootstrap.function_inputs::uniform_bytes"]
+    fn program_uniform_bytes(buffers: u32) -> u32;
+    #[link_name = "bootstrap.function_inputs::prepare_bindings"]
+    fn prepare_bindings(cursor: &mut BindingCursor, mode: Mode, context: *mut c_void, host: BindingHost) -> BindingNeed;
+    #[link_name = "bootstrap.function_inputs::prepare_dataset"]
+    fn prepare_dataset(facts: DatasetFacts, resumed: u32, context: *mut c_void,
+        apply: unsafe extern "C" fn(*mut c_void, DatasetAction, u64) -> u64) -> u32;
+    #[link_name = "bootstrap.function_inputs::prepare_ordinary"]
+    fn prepare_ordinary(previous: u32, mode: Mode, access: Access, facts: OrdinaryFacts, context: *mut c_void,
+        apply: unsafe extern "C" fn(*mut c_void, OrdinaryAction, u64, ReferenceForm)) -> OrdinaryNeed;
+    #[link_name = "bootstrap.function_inputs::prepare_completions"]
+    fn prepare_completions(first: u64, context: *mut c_void, host: CompletionHost) -> u32;
+    #[link_name = "bootstrap.function_inputs::prepare_return"]
+    fn prepare_return(application: u32, c_abi: u32, result: u32, context: *mut c_void,
+        apply: unsafe extern "C" fn(*mut c_void, ReturnAction) -> u32);
+}
 
 #[repr(C)]
 struct UniformField {
@@ -135,8 +190,6 @@ struct UniformLayout<'a> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.function_inputs::program_step"]
-    fn program_step(cursor:ProgramCursor,facts:ProgramFacts)->ProgramStep;
     #[link_name = "bootstrap.function_inputs::layout_uniforms"]
     fn native_layout_uniforms(
         buffers: u32,
@@ -154,18 +207,8 @@ unsafe extern "C" {
     fn native_domain_result(unit: u32, arguments: usize, dataset: u32, tile: u32, view: u32) -> bool;
     #[link_name = "bootstrap.function_inputs::domain_parameter"]
     fn native_domain_parameter(facts: Facts, access: Access) -> DomainParameter;
-    #[link_name = "bootstrap.function_inputs::dataset_step"]
-    fn dataset_step(cursor:InputCursor,facts:DatasetFacts)->DatasetStep;
-    #[link_name = "bootstrap.function_inputs::ordinary_step"]
-    fn ordinary_step(cursor:InputCursor,mode:Mode,access:Access,facts:OrdinaryFacts)->OrdinaryStep;
-    #[link_name = "bootstrap.function_inputs::binding_step"]
-    fn binding_step(cursor:BindingCursor,mode:Mode,facts:BindingFacts)->BindingStep;
     #[link_name = "bootstrap.function_inputs::resource_parameters"]
     fn resource_parameters(count:u64,context:*mut std::ffi::c_void,inspect:unsafe extern "C" fn(*mut std::ffi::c_void,u64)->u32,publish:unsafe extern "C" fn(*mut std::ffi::c_void,u64));
-    #[link_name = "bootstrap.function_inputs::completion_step"]
-    fn completion_step(cursor:InputCursor,first:u64,facts:CompletionFacts)->CompletionStep;
-    #[link_name = "bootstrap.function_inputs::return_step"]
-    fn return_step(cursor:InputCursor,facts:ReturnFacts)->ReturnStep;
 }
 
 unsafe extern "C" fn uniform_field(context: *const std::ffi::c_void, index: usize) -> UniformField {
@@ -355,35 +398,36 @@ pub(super) async fn function_program<P: std::borrow::Borrow<Param>>(
     let mut buffers = Vec::new();
     let mut accelerations = Vec::new();
     let mut textures = Vec::new();
-    let mut producer=parameters;let mut parameter:Option<P>=None;
-    let mut cursor=ProgramCursor::default();let mut control=ProgramFacts::default();
-    let uniform_bytes=loop {
-        control.buffers=buffers.len() as u32;
-        let step=unsafe {program_step(cursor,control)};cursor=step.cursor;
-        match step.need {
-            ProgramNeed::Next=>{
-                let next=producer.next();control.present=u32::from(next.is_some());
-                if let Some(next)=next {
-                    let value=unsafe {world.call(next).await}?;
-                    let texture=value.borrow().ty.texture_type().is_some();control.shape=facts_with_texture(value.borrow(),texture);
-                    parameter=Some(value);
+    struct AccelerationInput<'a> { name: &'a str, output: &'a mut Vec<String> }
+    unsafe extern "C" fn add_acceleration(context: *mut c_void) {
+        let input = unsafe { &mut *context.cast::<AccelerationInput<'_>>() };
+        input.output.push(input.name.to_owned());
+    }
+
+    for next in parameters {
+        let value = unsafe { world.call(next).await }?;
+        let p = value.borrow();
+        let mut texture = p.ty.texture_type();
+        let shape = facts_with_texture(p, texture.is_some());
+        let mut acceleration = AccelerationInput { name: &p.name, output: &mut accelerations };
+        let mut phase = 0;
+        loop {
+            let need = unsafe { prepare_program_input(&mut phase, shape, ptr::from_mut(&mut acceleration).cast(), add_acceleration) };
+            match need {
+                ProgramNeed::Buffer => {
+                    let ty = unsafe { world.call(cooperative::parameter_type(world, p, context, target)).await }?;
+                    let count = unsafe { world.call(world.shape(&p.ty.count, source, p.span, module, imports)).await }?;
+                    buffers.push(Buffer { name: p.name.clone(), access: p.access, stride: ir::align_up(ty.size, ty.align), ty, count });
                 }
-            },
-            ProgramNeed::Buffer=>{
-                let p:&Param=parameter.as_ref().unwrap().borrow();
-                let ty=unsafe {world.call(cooperative::parameter_type(world,p,context,target)).await}?;
-                let count=unsafe {world.call(world.shape(&p.ty.count,source,p.span,module,imports)).await}?;
-                buffers.push(Buffer{name:p.name.clone(),access:p.access,stride:ir::align_up(ty.size,ty.align),ty,count});
-            },
-            ProgramNeed::Acceleration=>{let p:&Param=parameter.as_ref().unwrap().borrow();accelerations.push(p.name.clone());},
-            ProgramNeed::Texture=>{
-                let p:&Param=parameter.as_ref().unwrap().borrow();let texture=p.ty.texture_type().unwrap();
-                textures.push(unsafe {world.call(texture::binding(world,p,texture,(source,module,imports))).await}?);
-            },
-            ProgramNeed::Keep=>retain(parameter.take().unwrap()),
-            ProgramNeed::Finish=>break step.uniform_bytes,
+                ProgramNeed::Texture => {
+                    textures.push(unsafe { world.call(texture::binding(world, p, texture.take().unwrap(), (source, module, imports))).await }?);
+                }
+                ProgramNeed::Done => break,
+            }
         }
-    };
+        retain(value);
+    }
+    let uniform_bytes = unsafe { program_uniform_bytes(buffers.len() as u32) };
     Ok(Program {
         name: name.to_owned(),
         source_origin,
@@ -464,72 +508,139 @@ unsafe extern "C" {
     fn b_reference_layout(facts: ReferenceFacts, components: usize, c_abi: u32) -> ReferenceLayout;
 }
 
-pub(super) fn reference_layout(ty: &Ty, c_abi: bool) -> ReferenceLayout {
-    let facts = ReferenceFacts {
+fn reference_facts(ty: &Ty) -> ReferenceFacts {
+    ReferenceFacts {
         array: u32::from(ty.array.is_some()),
         record: u32::from(!ty.fields.is_empty()),
         view: u32::from(ty.view.is_some()),
         dataset: u32::from(ty.dataset.is_some()),
         variant: u32::from(ty.has_variants()),
         enumeration: u32::from(ty.enumeration),
-    };
-    unsafe { b_reference_layout(facts, ty.components.len(), u32::from(c_abi)) }
+    }
+}
+
+pub(super) fn reference_layout(ty: &Ty, c_abi: bool) -> ReferenceLayout {
+    unsafe { b_reference_layout(reference_facts(ty), ty.components.len(), u32::from(c_abi)) }
+}
+
+fn ordinary_actions<F: FnMut(OrdinaryAction, usize, ReferenceForm)>(
+    previous: u32, mode: Mode, access: Access, facts: OrdinaryFacts, mut apply: F,
+) -> OrdinaryNeed {
+    unsafe extern "C" fn apply_action<F: FnMut(OrdinaryAction, usize, ReferenceForm)>(
+        context: *mut c_void, action: OrdinaryAction, component: u64, form: ReferenceForm,
+    ) {
+        unsafe { (&mut *context.cast::<F>())(action, component as usize, form) };
+    }
+    unsafe { prepare_ordinary(previous, mode, access, facts, ptr::from_mut(&mut apply).cast(), apply_action::<F>) }
 }
 
 async fn ordinary_parameter(
-    b:&mut Builder<'_>,definition:&Definition,name:&str,mode:Mode,index:usize,p:Param,ty:Ty,
-    parameters:&mut Vec<CallParameter>,inputs:&mut Vec<Reg>,
-)->Result<()> {
-    let mut cursor=InputCursor::default();let mut facts=OrdinaryFacts{owned:u32::from(ty.owns_resources()),..Default::default()};
-    let mut ty=Some(ty);let mut regs=Vec::new();let mut value=None;let mut owned:Option<owned_values::OwnedValue>=None;
-    let mut place:Option<Place>=None;let mut proof=None;let mut parameter_origin=None;
-    let mut address=None;let mut component_addresses=BTreeMap::new();let mut words=Vec::new();
+    b: &mut Builder<'_>, definition: &Definition, name: &str, mode: Mode, index: usize, p: Param, ty: Ty,
+    parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+) -> Result<()> {
+    let facts = OrdinaryFacts { owned: u32::from(ty.owns_resources()), components: ty.components.len() as u64, reference: reference_facts(&ty) };
+    let access = p.access;
+    let mut p = Some(p);
+    let mut ty = Some(ty);
+    let mut regs = Vec::new();
+    let mut value = None;
+    let mut owned: Option<owned_values::OwnedValue> = None;
+    let mut place: Option<Place> = None;
+    let mut proof = None;
+    let mut parameter_origin = None;
+    let mut address = None;
+    let mut component_addresses = BTreeMap::new();
+    let mut words = Vec::new();
+    let mut error = None;
+    let mut previous = 0;
     loop {
-        let step=unsafe{ordinary_step(cursor,mode,p.access,facts)};cursor=step.cursor;
-        match step.need {
-            OrdinaryNeed::Components=>{facts.components=ty.as_ref().unwrap().components.len() as u64;},
-            OrdinaryNeed::Register=>{regs.push(b.reg(ty.as_ref().unwrap().components[cursor.index as usize].0));},
-            OrdinaryNeed::ValueAbi=>{inputs.extend(&regs);parameters.push(CallParameter::value(ty.as_ref().unwrap().clone()).with_origin(origin(b,definition,name,index,&p)));},
-            OrdinaryNeed::Value=>{value=Some(parameter_value(ty.take().unwrap(),std::mem::take(&mut regs)));},
-            OrdinaryNeed::Incoming=>{owned=Some(unsafe{b.world.call(b.incoming_owned_value(value.take().unwrap())).await}?);},
-            OrdinaryNeed::Borrow=>owned.as_mut().unwrap().borrow(),
-            OrdinaryNeed::Residency=>residency::parameter(owned.as_mut().unwrap(),index),
-            OrdinaryNeed::OwnedValue=>{b.bind_owned_value(&p.name,owned.take().unwrap(),p.span)?;return Ok(());},
-            OrdinaryNeed::PlainValue=>{b.env.insert(p.name,Binding::Value(value.take().unwrap()));return Ok(());},
-            OrdinaryNeed::AtomicParameter=>{b.env.insert(p.name,Binding::AtomicBorrow(Place::AtomicParameter(ty.take().unwrap())));return Ok(());},
-            OrdinaryNeed::Origin=>{parameter_origin=origin(b,definition,name,index,&p);},
-            OrdinaryNeed::LocalRead=>{let ty=ty.take().unwrap();let (slots,storage)=b.local_slots(&ty);place=Some(Place::ReadOnlyLocal(ty,slots,storage,LocalRead::Borrow));},
-            OrdinaryNeed::LocalWrite=>{let ty=ty.take().unwrap();let (slots,storage)=b.local_slots(&ty);place=Some(Place::Local(ty,slots,storage));},
-            OrdinaryNeed::ReferenceFacts=>{
-                let ty=ty.as_ref().unwrap();facts.components=ty.components.len() as u64;
-                facts.reference=ReferenceFacts{array:u32::from(ty.array.is_some()),record:u32::from(!ty.fields.is_empty()),view:u32::from(ty.view.is_some()),dataset:u32::from(ty.dataset.is_some()),variant:u32::from(ty.has_variants()),enumeration:u32::from(ty.enumeration)};
-            },
-            OrdinaryNeed::ReferenceWhole=>{
-                let at=[b.reg(Scalar::U32),b.reg(Scalar::U32)];inputs.extend(at);
-                parameters.push(CallParameter::reference(ty.as_ref().unwrap().clone(),p.access).with_origin(parameter_origin.take()));address=Some(at);
-            },
-            OrdinaryNeed::ReferenceSplit=>{
-                let (scalar,word)=ty.as_ref().unwrap().components[cursor.index as usize];let at=[b.reg(Scalar::U32),b.reg(Scalar::U32)];
-                inputs.extend(at);parameters.push(CallParameter::reference(Ty::scalar(scalar),p.access).with_origin(parameter_origin.clone()));
-                component_addresses.insert(word,at);words.push(word);
-            },
-            OrdinaryNeed::ReferenceWord=>words.push(ty.as_ref().unwrap().components[cursor.index as usize].1),
-            OrdinaryNeed::ReferencePlace=>{
-                let address=match step.form{ReferenceForm::Whole=>ReferenceAddress::Contiguous(address.take().unwrap()),ReferenceForm::Empty|ReferenceForm::Split=>ReferenceAddress::Components(std::mem::take(&mut component_addresses))};
-                place=Some(Place::Reference{words:std::mem::take(&mut words),ty:ty.take().unwrap(),address,scope:Some(index),access:p.access});
-            },
-            OrdinaryNeed::Initialize=>b.initialize(place.as_ref().unwrap()),
-            OrdinaryNeed::AtomicReference=>{b.env.insert(p.name,Binding::AtomicBorrow(place.take().unwrap()));return Ok(());},
-            OrdinaryNeed::ReferenceType=>{ty=Some(place.as_ref().unwrap().ty().clone());},
-            OrdinaryNeed::ContentProof=>{proof=Some(content_proof(place.as_ref().unwrap().ty(),index));},
-            OrdinaryNeed::EmptyProof=>{proof=Some(bounds::Proof::default());},
-            OrdinaryNeed::TemplateValue=>{value=Some(Value{ty:ty.take().unwrap(),regs:std::mem::take(&mut regs),proof:proof.take().unwrap(),uniform:false,literal:false,constant:None});},
-            OrdinaryNeed::TemplateReturned=>{
-                let returns::Returned::OwnedValue(result)=unsafe{b.world.call(b.template_returned(value.take().unwrap(),step.inout!=0)).await}? else{unreachable!()};owned=Some(result);
-            },
-            OrdinaryNeed::OwnedReference=>{let mut value=owned.take().unwrap();value.place=Some(place.take().unwrap());b.env.insert(p.name,Binding::OwnedValue(value));return Ok(());},
-            OrdinaryNeed::Reference=>{b.env.insert(p.name,Binding::Owned(OwnedBinding{proof:proof.take().unwrap(),place:place.take().unwrap(),uniform:false,initialization:None}));return Ok(());},
-        }
+        let need = ordinary_actions(previous, mode, access, facts, |action, component, form| match action {
+            OrdinaryAction::Register => regs.push(b.reg(ty.as_ref().unwrap().components[component].0)),
+            OrdinaryAction::ValueAbi => {
+                inputs.extend(&regs);
+                parameters.push(CallParameter::value(ty.as_ref().unwrap().clone()).with_origin(origin(b, definition, name, index, p.as_ref().unwrap())));
+            }
+            OrdinaryAction::Value => value = Some(parameter_value(ty.take().unwrap(), std::mem::take(&mut regs))),
+            OrdinaryAction::Borrow => owned.as_mut().unwrap().borrow(),
+            OrdinaryAction::Residency => residency::parameter(owned.as_mut().unwrap(), index),
+            OrdinaryAction::OwnedValue => {
+                let p = p.take().unwrap();
+                error = b.bind_owned_value(&p.name, owned.take().unwrap(), p.span).err();
+            }
+            OrdinaryAction::PlainValue => { b.env.insert(p.take().unwrap().name, Binding::Value(value.take().unwrap())); }
+            OrdinaryAction::AtomicParameter => {
+                b.env.insert(p.take().unwrap().name, Binding::AtomicBorrow(Place::AtomicParameter(ty.take().unwrap())));
+            }
+            OrdinaryAction::Origin => parameter_origin = origin(b, definition, name, index, p.as_ref().unwrap()),
+            OrdinaryAction::LocalRead => {
+                let ty = ty.take().unwrap();
+                let (slots, storage) = b.local_slots(&ty);
+                place = Some(Place::ReadOnlyLocal(ty, slots, storage, LocalRead::Borrow));
+            }
+            OrdinaryAction::LocalWrite => {
+                let ty = ty.take().unwrap();
+                let (slots, storage) = b.local_slots(&ty);
+                place = Some(Place::Local(ty, slots, storage));
+            }
+            OrdinaryAction::ReferenceWhole => {
+                let at = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                inputs.extend(at);
+                parameters.push(CallParameter::reference(ty.as_ref().unwrap().clone(), access).with_origin(parameter_origin.take()));
+                address = Some(at);
+            }
+            OrdinaryAction::ReferenceSplit => {
+                let (scalar, word) = ty.as_ref().unwrap().components[component];
+                let at = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                inputs.extend(at);
+                parameters.push(CallParameter::reference(Ty::scalar(scalar), access).with_origin(parameter_origin.clone()));
+                component_addresses.insert(word, at);
+                words.push(word);
+            }
+            OrdinaryAction::ReferenceWord => words.push(ty.as_ref().unwrap().components[component].1),
+            OrdinaryAction::ReferencePlace => {
+                let address = match form {
+                    ReferenceForm::Whole => ReferenceAddress::Contiguous(address.take().unwrap()),
+                    ReferenceForm::Empty | ReferenceForm::Split => ReferenceAddress::Components(std::mem::take(&mut component_addresses)),
+                };
+                place = Some(Place::Reference {
+                    words: std::mem::take(&mut words), ty: ty.take().unwrap(), address, scope: Some(index), access,
+                });
+            }
+            OrdinaryAction::Initialize => b.initialize(place.as_ref().unwrap()),
+            OrdinaryAction::AtomicReference => { b.env.insert(p.take().unwrap().name, Binding::AtomicBorrow(place.take().unwrap())); }
+            OrdinaryAction::ReferenceType => ty = Some(place.as_ref().unwrap().ty().clone()),
+            OrdinaryAction::ContentProof => proof = Some(content_proof(place.as_ref().unwrap().ty(), index)),
+            OrdinaryAction::EmptyProof => proof = Some(bounds::Proof::default()),
+            OrdinaryAction::TemplateValue => {
+                value = Some(Value {
+                    ty: ty.take().unwrap(), regs: std::mem::take(&mut regs), proof: proof.take().unwrap(),
+                    uniform: false, literal: false, constant: None,
+                });
+            }
+            OrdinaryAction::OwnedReference => {
+                let mut value = owned.take().unwrap();
+                value.place = Some(place.take().unwrap());
+                b.env.insert(p.take().unwrap().name, Binding::OwnedValue(value));
+            }
+            OrdinaryAction::Reference => {
+                b.env.insert(p.take().unwrap().name, Binding::Owned(OwnedBinding {
+                    proof: proof.take().unwrap(), place: place.take().unwrap(), uniform: false, initialization: None,
+                }));
+            }
+        });
+        previous = match need {
+            OrdinaryNeed::Incoming => {
+                owned = Some(unsafe { b.world.call(b.incoming_owned_value(value.take().unwrap())).await }?);
+                1
+            }
+            OrdinaryNeed::Template => {
+                let returned = unsafe { b.world.call(b.template_returned(value.take().unwrap(), access == Access::InOut)).await }?;
+                let returns::Returned::OwnedValue(result) = returned else { unsafe { std::hint::unreachable_unchecked() } };
+                owned = Some(result);
+                2
+            }
+            OrdinaryNeed::Done => return error.map_or(Ok(()), Err),
+        };
     }
 }
 
@@ -644,89 +755,163 @@ impl DatasetParameterRegisters {
     }
 }
 
+fn dataset_actions<F: FnMut(DatasetAction, usize) -> u64>(facts: DatasetFacts, resumed: u32, mut apply: F) -> bool {
+    unsafe extern "C" fn apply_action<F: FnMut(DatasetAction, usize) -> u64>(
+        context: *mut c_void, action: DatasetAction, component: u64,
+    ) -> u64 {
+        unsafe { (&mut *context.cast::<F>())(action, component as usize) }
+    }
+    unsafe { prepare_dataset(facts, resumed, ptr::from_mut(&mut apply).cast(), apply_action::<F>) != 0 }
+}
+
 async fn dataset_parameter(
-    b:&mut Builder<'_>,definition:&Definition,name:&str,index:usize,data_index:usize,p:&Param,
-    parameters:&mut Vec<CallParameter>,inputs:&mut Vec<Reg>,
-)->Result<Binding> {
-    let mut cursor=InputCursor::default();let mut facts=DatasetFacts{
-        ordinary_cpu:u32::from(definition.function.kind()==FunctionKind::Value&&b.program.target==Target::Cpu),
-        by_value:u32::from(p.access==Access::Value),inout:u32::from(p.access==Access::InOut),components:0,
+    b: &mut Builder<'_>, definition: &Definition, name: &str, index: usize, data_index: usize, p: &Param,
+    parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+) -> Result<Binding> {
+    let facts = DatasetFacts {
+        ordinary_cpu: u32::from(definition.function.kind() == FunctionKind::Value && b.program.target == Target::Cpu),
+        by_value: u32::from(p.access == Access::Value),
+        inout: u32::from(p.access == Access::InOut),
     };
     let mut data: Option<application::Data> = None;
     let mut ty = None;
     let mut root_scalar = Scalar::U32;
     let mut rebound = false;
+    let mut binding = None;
+    let mut resumed = 0;
     loop {
-        let step=unsafe{dataset_step(cursor,facts)};cursor=step.cursor;
-        match step.need {
-            DatasetNeed::Access=>{b.view_access.insert(data_index,p.access);},
-            DatasetNeed::Components=>{facts.components=b.program.buffers[data_index].ty.components.len() as u64;},
-            DatasetNeed::Initialize=>{let word=b.program.buffers[data_index].ty.components[cursor.index as usize].1;b.initialized.insert(Position::Element(data_index,word));},
-            DatasetNeed::Device=>return Ok(Binding::Data(b.dataset_view(data_index,p.access,true))),
-            DatasetNeed::Application=>{data=Some(unsafe{b.world.call(b.application_parameter(data_index,index,p.access,root_scalar)).await}?);},
-            DatasetNeed::OwnedAbi => {
-                let data = data.as_ref().unwrap();
-                let source = origin(b,definition,name,index,p);
-                publish_owned_dataset_parameter(b, data, source, parameters, inputs);
-            },
-            DatasetNeed::Rebound=>{rebound=application::rebound(definition.function.body().as_ref().unwrap(),&p.name);},
-            DatasetNeed::Owned=>return Ok(Binding::ApplicationData(b.application_bind(data.take().unwrap(),rebound))),
-            DatasetNeed::Layout => {
-                let layout = Builder::borrowed_dataset_parameter_type(p.access,definition.execution);
-                root_scalar = layout.components[0].0;
-                ty = Some(layout);
-            },
-            DatasetNeed::BorrowedAbi => {
-                let data = data.as_mut().unwrap();
-                let ty = ty.take().unwrap();
-                let words = dataset_registers(b, data, &ty, true);
-                data.layout = application::DataLayout::Parameter {
-                    parameter: index, stride: words.input_value(&ty, words.stride), offset: words.input_value(&ty, words.offset),
-                };
-                parameters.push(CallParameter::value(ty).with_origin(origin(b,definition,name,index,p)));
-                inputs.extend(&words.registers[..words.count as usize]);
-            },
-            DatasetNeed::Borrowed=>return Ok(Binding::ApplicationData(data.take().unwrap())),
+        let ready = dataset_actions(facts, resumed, |action, component| {
+            match action {
+                DatasetAction::Access => { b.view_access.insert(data_index, p.access); }
+                DatasetAction::Components => return b.program.buffers[data_index].ty.components.len() as u64,
+                DatasetAction::Initialize => {
+                    let word = b.program.buffers[data_index].ty.components[component].1;
+                    b.initialized.insert(Position::Element(data_index, word));
+                }
+                DatasetAction::Device => binding = Some(Binding::Data(b.dataset_view(data_index, p.access, true))),
+                DatasetAction::OwnedAbi => {
+                    let source = origin(b, definition, name, index, p);
+                    publish_owned_dataset_parameter(b, data.as_ref().unwrap(), source, parameters, inputs);
+                }
+                DatasetAction::Rebound => rebound = application::rebound(definition.function.body().as_ref().unwrap(), &p.name),
+                DatasetAction::Owned => binding = Some(Binding::ApplicationData(b.application_bind(data.take().unwrap(), rebound))),
+                DatasetAction::Layout => {
+                    let layout = Builder::borrowed_dataset_parameter_type(p.access, definition.execution);
+                    root_scalar = layout.components[0].0;
+                    ty = Some(layout);
+                }
+                DatasetAction::BorrowedAbi => {
+                    let data = data.as_mut().unwrap();
+                    let ty = ty.take().unwrap();
+                    let words = dataset_registers(b, data, &ty, true);
+                    data.layout = application::DataLayout::Parameter {
+                        parameter: index, stride: words.input_value(&ty, words.stride), offset: words.input_value(&ty, words.offset),
+                    };
+                    parameters.push(CallParameter::value(ty).with_origin(origin(b, definition, name, index, p)));
+                    inputs.extend(&words.registers[..words.count as usize]);
+                }
+                DatasetAction::Borrowed => binding = Some(Binding::ApplicationData(data.take().unwrap())),
+            }
+            0
+        });
+        if ready { return Ok(binding.take().unwrap()); }
+        data = Some(unsafe { b.world.call(b.application_parameter(data_index, index, p.access, root_scalar)).await }?);
+        resumed = 1;
+    }
+}
+
+struct CompletionRows<'a, 'w, I> {
+    builder: &'a mut Builder<'w>,
+    parameters: &'a mut Vec<CallParameter>,
+    inputs: &'a mut Vec<Reg>,
+    span: Span,
+    producer: I,
+    result: Option<Ty>,
+    error: Option<Diagnostic>,
+}
+impl<I: Iterator<Item = (CompletionFacts, Ty)>> CompletionRows<'_, '_, I> {
+    unsafe extern "C" fn next(context: *mut c_void) -> CompletionFacts {
+        let rows = unsafe { &mut *context.cast::<Self>() };
+        let Some((facts, result)) = rows.producer.next() else { return CompletionFacts::default(); };
+        rows.result = Some(result);
+        facts
+    }
+
+    unsafe extern "C" fn publish(context: *mut c_void, source: CompletionSource, input: u64, component: u64) -> u32 {
+        let rows = unsafe { &mut *context.cast::<Self>() };
+        let b = &mut *rows.builder;
+        let result = rows.result.take().unwrap();
+        let source = match source {
+            CompletionSource::Input => TaskCompletionSource::Input(rows.inputs[input as usize]),
+            CompletionSource::Returned => TaskCompletionSource::Returned(rows.inputs[input as usize], component as usize),
+        };
+        let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+        match b.task_completion_layout(&result, rows.span) {
+            Ok(layout) => {
+                b.task_completions.entry(source).or_default().push((result, address));
+                rows.parameters.push(CallParameter::reference(layout, Access::InOut));
+                rows.inputs.extend(address);
+                1
+            }
+            Err(error) => { rows.error = Some(error); 0 }
         }
+    }
+
+    fn prepare(mut self, first: u64) -> Result<()> {
+        let host = CompletionHost { next: Self::next, publish: Self::publish };
+        unsafe { prepare_completions(first, ptr::from_mut(&mut self).cast(), host); }
+        self.error.map_or(Ok(()), Err)
     }
 }
 
 fn completion_inputs(
-    b:&mut Builder<'_>,span:Span,parameters:&mut Vec<CallParameter>,inputs:&mut Vec<Reg>,
-)->Result<()> {
-    let first_completion=inputs.len();
-    let (_,completions)=native_function::task_completion_parameters(parameters.iter().map(|parameter|match &parameter.kind{
-        CallParameterKind::Value(ty)=>(ty.components.len(),Some(ty)),CallParameterKind::Reference{..}=>(2,None),
-    }),0);
-    let mut producer=completions.into_iter();let mut completion=None;let mut cursor=InputCursor::default();let mut facts=CompletionFacts::default();
-    loop {
-        let step=unsafe{completion_step(cursor,first_completion as u64,facts)};cursor=step.cursor;
-        match step.need {
-            CompletionNeed::Next=>{
-                completion=producer.next();facts.present=u32::from(completion.is_some());
-                if let Some(value)=&completion {
-                    match value.parent(){Some((parent,component))=>{facts.nested=1;facts.parent=parent as u64;facts.component=component as u64;},None=>{facts.nested=0;facts.input=value.input() as u64;}}
-                }
+    b: &mut Builder<'_>, span: Span, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+) -> Result<()> {
+    let first = inputs.len() as u64;
+    let (_, completions) = native_function::task_completion_parameters(parameters.iter().map(|parameter| match &parameter.kind {
+        CallParameterKind::Value(ty) => (ty.components.len(), Some(ty)),
+        CallParameterKind::Reference { .. } => (2, None),
+    }), 0);
+    let producer = completions.into_iter().map(|value| {
+        let facts = match value.parent() {
+            Some((parent, component)) => CompletionFacts {
+                present: 1, nested: 1, parent: parent as u64, component: component as u64, input: 0,
             },
-            CompletionNeed::Publish=>{
-                let completion=completion.take().unwrap();let source=match step.source{CompletionSource::Input=>TaskCompletionSource::Input(inputs[step.input as usize]),CompletionSource::Returned=>TaskCompletionSource::Returned(inputs[step.input as usize],step.component as usize)};
-                let address=[b.reg(Scalar::U32),b.reg(Scalar::U32)];let layout=b.task_completion_layout(&completion.result,span)?;
-                b.task_completions.entry(source).or_default().push((completion.result,address));parameters.push(CallParameter::reference(layout,Access::InOut));inputs.extend(address);
-            },
-            CompletionNeed::Finish=>return Ok(()),
-        }
-    }
+            None => CompletionFacts { present: 1, input: value.input() as u64, ..CompletionFacts::default() },
+        };
+        (facts, value.result)
+    });
+    CompletionRows { builder: b, parameters, inputs, span, producer, result: None, error: None }.prepare(first)
 }
-pub(super) fn return_inputs(b:&mut Builder<'_>,c_abi:bool,result:Option<&Ty>,parameters:&mut Vec<CallParameter>,inputs:&mut Vec<Reg>) {
-    let mut cursor=InputCursor::default();let mut facts=ReturnFacts{application:u32::from(b.application_entry()),c_abi:u32::from(c_abi),result:u32::from(result.is_some()),nonempty:0};let mut task_results=None;
-    loop {
-        let step=unsafe{return_step(cursor,facts)};cursor=step.cursor;
-        match step.need {
-            ReturnNeed::Inspect=>{let values=result.unwrap().task_components();facts.nonempty=u32::from(!values.is_empty());task_results=Some(values);},
-            ReturnNeed::Publish=>{let address=[b.reg(Scalar::U32),b.reg(Scalar::U32)];b.task_return_source=Some(address);parameters.push(CallParameter::reference(Ty::task_return_layout(&task_results.take().unwrap()),Access::Write));inputs.extend(address);return;},
-            ReturnNeed::Finish=>return,
+
+pub(super) fn return_inputs(
+    b: &mut Builder<'_>, c_abi: bool, result: Option<&Ty>, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
+) {
+    fn prepare<F: FnMut(ReturnAction) -> u32>(application: u32, c_abi: u32, result: u32, mut apply: F) {
+        unsafe extern "C" fn apply_action<F: FnMut(ReturnAction) -> u32>(context: *mut c_void, action: ReturnAction) -> u32 {
+            unsafe { (&mut *context.cast::<F>())(action) }
         }
+        unsafe { prepare_return(application, c_abi, result, ptr::from_mut(&mut apply).cast(), apply_action::<F>); }
     }
+
+    let mut task_results = None;
+    prepare(u32::from(b.application_entry()), u32::from(c_abi), u32::from(result.is_some()), |action| {
+        match action {
+            ReturnAction::Inspect => {
+                let values = result.unwrap().task_components();
+                let present = !values.is_empty();
+                task_results = Some(values);
+                u32::from(present)
+            }
+            ReturnAction::Publish => {
+                let address = [b.reg(Scalar::U32), b.reg(Scalar::U32)];
+                b.task_return_source = Some(address);
+                parameters.push(CallParameter::reference(Ty::task_return_layout(&task_results.take().unwrap()), Access::Write));
+                inputs.extend(address);
+                0
+            }
+        }
+    });
 }
 
 struct ResourceInputs<'a> {
@@ -744,50 +929,138 @@ unsafe extern "C" fn publish_resource(context:*mut std::ffi::c_void,index:u64) {
     proof.set_view_borrow(0,view::resource_borrow(context.pending.take().unwrap()));
     context.resources.insert(ValueIdentity::ResourceParameter(index as usize,0),proof);
 }
+struct BindingSetup<'a, 'w, 's> {
+    b: &'a mut Builder<'w>,
+    instance: &'s crate::generics::Instance,
+    name: &'s str,
+    producer: std::vec::IntoIter<Param>,
+    parameter: Option<Param>,
+    binding: Option<Binding>,
+    ty: Option<Ty>,
+    paths: BTreeSet<residency::Input>,
+    resources: BTreeMap<ValueIdentity, bounds::Proof>,
+    requirements: Vec<contracts::Requirement>,
+    parameters: Vec<CallParameter>,
+    inputs: Vec<Reg>,
+    error: Option<Diagnostic>,
+}
+
+impl BindingSetup<'_, '_, '_> {
+    const HOST: BindingHost = BindingHost { next: Self::next, apply: Self::apply };
+
+    unsafe extern "C" fn next(context: *mut c_void) -> BindingFacts {
+        let setup = unsafe { &mut *context.cast::<Self>() };
+        setup.parameter = setup.producer.next();
+        BindingFacts {
+            present: u32::from(setup.parameter.is_some()),
+            shape: setup.parameter.as_ref().map_or_else(Facts::default, facts),
+        }
+    }
+
+    unsafe extern "C" fn apply(context: *mut c_void, action: BindingAction, cursor: BindingCursor) -> u32 {
+        let setup = unsafe { &mut *context.cast::<Self>() };
+        let b = &mut *setup.b;
+        let d = &setup.instance.definition;
+        match action {
+            BindingAction::Frame => match b.application_frame(d.function.span()) {
+                Ok(frame) => {
+                    setup.parameters.push(CallParameter::value(frame.ty).with_origin(Some(Arc::new(ParameterOrigin::Frame))));
+                    setup.inputs.extend(frame.regs);
+                }
+                Err(error) => { setup.error = Some(error); return 0; }
+            }
+            BindingAction::Calls => b.calls.push(setup.name.into()),
+            BindingAction::Cooperative => b.cooperative_root = Some(0),
+            BindingAction::Acceleration => setup.binding = Some(Binding::Acceleration(cursor.acceleration as usize)),
+            BindingAction::Texture => {
+                let p = setup.parameter.as_ref().unwrap();
+                let address = b.reg(Scalar::U64);
+                let source = origin(b, d, setup.name, cursor.index as usize, p);
+                setup.parameters.push(CallParameter::value(Ty::scalar(Scalar::U64)).with_origin(source));
+                setup.inputs.push(address);
+                let mut resource = texture::TextureReference::binding(cursor.texture as usize);
+                resource.source.parameter = Some(address);
+                setup.binding = Some(Binding::Texture(resource));
+            }
+            BindingAction::Bind => {
+                b.env.insert(setup.parameter.take().unwrap().name, setup.binding.take().unwrap());
+            }
+            BindingAction::Tile => {
+                let p = setup.parameter.take().unwrap();
+                let tile = b.tiles.len();
+                b.tiles.push(CheckedTile { source: TileOrigin::Parameter(setup.ty.take().unwrap()), width: TileWidth::Parameter, access: p.access });
+                b.bind_tile(&p.name, tile);
+            }
+            BindingAction::BindElements => application::bind_parameter_elements(b, setup.instance.into(), &std::mem::take(&mut setup.paths)),
+            BindingAction::Resources => {
+                let mut context = ResourceInputs { definition: d, env: &b.env, pending: None, resources: BTreeMap::new() };
+                unsafe { resource_parameters(d.function.params().len() as u64, ptr::from_mut(&mut context).cast(), inspect_resource, publish_resource) };
+                setup.resources = context.resources;
+            }
+            BindingAction::Arrays => b.materialize_input_bindings(),
+            BindingAction::Completions => {
+                if let Err(error) = completion_inputs(b, d.function.span(), &mut setup.parameters, &mut setup.inputs) {
+                    setup.error = Some(error);
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+}
+
 #[inline(never)]
 pub(super) async fn function_parameters(
-    b:&mut Builder<'_>,instance:&crate::generics::Instance,name:&str,bound_parameters:Vec<Param>,
-)->Result<(Vec<CallParameter>,Vec<Reg>,BTreeSet<(ContractKind,ContractPredicate)>)> {
-    let world=b.world;let d=&instance.definition;let mut inputs=Vec::new();let mut parameters=Vec::new();
-    let mode=Mode{application:u32::from(b.application.is_some()),c_abi:u32::from(d.function.c_abi()),cooperative:u32::from(d.function.kind()==FunctionKind::Cooperative)};
-    let context:(&Source,&str,&[String],FunctionKind)=(&d.source,&d.module,&d.imports,d.function.kind());
-    let mut cursor=BindingCursor::default();let mut control=BindingFacts::default();let mut producer=bound_parameters.into_iter();
-    let mut parameter=None;let mut binding=None;let mut ty=None;let mut paths=None;let mut resources=BTreeMap::new();let mut requirements=None;let mut output_contracts=BTreeSet::new();
+    b: &mut Builder<'_>, instance: &crate::generics::Instance, name: &str, bound_parameters: Vec<Param>,
+) -> Result<(Vec<CallParameter>, Vec<Reg>, BTreeSet<(ContractKind, ContractPredicate)>)> {
+    let world = b.world;
+    let d = &instance.definition;
+    let mode = Mode {
+        application: u32::from(b.application.is_some()),
+        c_abi: u32::from(d.function.c_abi()),
+        cooperative: u32::from(d.function.kind() == FunctionKind::Cooperative),
+    };
+    let context: (&Source, &str, &[String], FunctionKind) = (&d.source, &d.module, &d.imports, d.function.kind());
+    let mut cursor = BindingCursor { index: 0, data: 0, texture: 0, acceleration: 0, phase: 0, form: Parameter::Ordinary };
+    let mut setup = BindingSetup {
+        b, instance, name, producer: bound_parameters.into_iter(), parameter: None, binding: None, ty: None,
+        paths: BTreeSet::new(), resources: BTreeMap::new(), requirements: Vec::new(), parameters: Vec::new(),
+        inputs: Vec::new(), error: None,
+    };
+    let mut output_contracts = BTreeSet::new();
     loop {
-        let step=unsafe{binding_step(cursor,mode,control)};cursor=step.cursor;
-        match step.need {
-            BindingNeed::Frame=>{let frame=b.application_frame(d.function.span())?;parameters.push(CallParameter::value(frame.ty).with_origin(Some(Arc::new(ParameterOrigin::Frame))));inputs.extend(frame.regs);},
-            BindingNeed::Calls=>b.calls.push(name.into()),
-            BindingNeed::Cooperative=>{b.cooperative_root=Some(0);},
-            BindingNeed::Next=>{parameter=producer.next();control.present=u32::from(parameter.is_some());if let Some(p)=&parameter{control.shape=facts(p);}},
-            BindingNeed::Acceleration=>{binding=Some(Binding::Acceleration(cursor.acceleration as usize));},
-            BindingNeed::Texture=>{
-                let p=parameter.as_ref().unwrap();let address=b.reg(Scalar::U64);let origin=origin(b,d,name,cursor.index as usize,p);
-                parameters.push(CallParameter::value(Ty::scalar(Scalar::U64)).with_origin(origin));inputs.push(address);
-                let mut resource=texture::TextureReference::binding(cursor.texture as usize);resource.source.parameter=Some(address);binding=Some(Binding::Texture(resource));
-            },
-            BindingNeed::Dataset=>{binding=Some(unsafe{world.call(dataset_parameter(b,d,name,cursor.index as usize,cursor.data as usize,parameter.as_ref().unwrap(),&mut parameters,&mut inputs)).await}?);},
-            BindingNeed::Type=>{ty=Some(unsafe{world.call(cooperative::parameter_type(world,parameter.as_ref().unwrap(),context,b.program.target)).await}?);},
-            BindingNeed::Tile=>{
-                let p=parameter.take().unwrap();let tile=b.tiles.len();b.tiles.push(CheckedTile{source:TileOrigin::Parameter(ty.take().unwrap()),width:TileWidth::Parameter,access:p.access});b.bind_tile(&p.name,tile);
-            },
-            BindingNeed::Ordinary=>{unsafe{world.call(ordinary_parameter(b,d,name,mode,cursor.index as usize,parameter.take().unwrap(),ty.take().unwrap(),&mut parameters,&mut inputs)).await}?;},
-            BindingNeed::Bind=>{b.env.insert(parameter.take().unwrap().name,binding.take().unwrap());},
-            BindingNeed::Elements=>{let mut env=std::mem::take(&mut b.env);paths=Some(unsafe{world.call(contracts::element_input_paths(b,instance.into(),&mut env,None)).await}?);b.env=env;},
-            BindingNeed::BindElements=>application::bind_parameter_elements(b,instance.into(),&paths.take().unwrap()),
-            BindingNeed::Resources=>{
-                let mut context=ResourceInputs{definition:d,env:&b.env,pending:None,resources:BTreeMap::new()};
-                unsafe{resource_parameters(d.function.params().len() as u64,(&mut context as *mut ResourceInputs<'_>).cast(),inspect_resource,publish_resource)};
-                resources=context.resources;
-            },
-            BindingNeed::Resolve=>{
-                let env=std::mem::take(&mut b.env);let resolved=unsafe{world.call(contracts::resolve(b,instance.into(),&LexicalScope::Function(instance.clone()),&env,&resources)).await};b.env=env;requirements=Some(resolved?);
-            },
-            BindingNeed::Assume=>{let mut env=std::mem::take(&mut b.env);unsafe{world.call(contracts::assume(b,instance.into(),&mut env,&requirements.take().unwrap())).await}?;b.env=env;},
-            BindingNeed::Arrays=>b.materialize_input_bindings(),
-            BindingNeed::Outputs=>{output_contracts=unsafe{world.call(outputs::contract_predicates(b,instance)).await}?;},
-            BindingNeed::Completions=>completion_inputs(b,d.function.span(),&mut parameters,&mut inputs)?,
-            BindingNeed::Finish=>return Ok((parameters,inputs,output_contracts)),
+        let need = unsafe { prepare_bindings(&mut cursor, mode, ptr::from_mut(&mut setup).cast(), BindingSetup::HOST) };
+        let b = &mut *setup.b;
+        match need {
+            BindingNeed::Failed => return Err(setup.error.take().unwrap()),
+            BindingNeed::Dataset => {
+                setup.binding = Some(unsafe { world.call(dataset_parameter(b, d, name, cursor.index as usize,
+                    cursor.data as usize, setup.parameter.as_ref().unwrap(), &mut setup.parameters, &mut setup.inputs)).await }?);
+            }
+            BindingNeed::Type => setup.ty = Some(unsafe {
+                world.call(cooperative::parameter_type(world, setup.parameter.as_ref().unwrap(), context, b.program.target)).await
+            }?),
+            BindingNeed::Ordinary => unsafe { world.call(ordinary_parameter(b, d, name, mode, cursor.index as usize,
+                setup.parameter.take().unwrap(), setup.ty.take().unwrap(), &mut setup.parameters, &mut setup.inputs)).await }?,
+            BindingNeed::Elements => {
+                let mut env = std::mem::take(&mut b.env);
+                setup.paths = unsafe { world.call(contracts::element_input_paths(b, instance.into(), &mut env, None)).await }?;
+                b.env = env;
+            }
+            BindingNeed::Resolve => {
+                let env = std::mem::take(&mut b.env);
+                let resolved = unsafe { world.call(contracts::resolve(b, instance.into(),
+                    &LexicalScope::Function(instance.clone()), &env, &setup.resources)).await };
+                b.env = env;
+                setup.requirements = resolved?;
+            }
+            BindingNeed::Assume => {
+                let mut env = std::mem::take(&mut b.env);
+                unsafe { world.call(contracts::assume(b, instance.into(), &mut env, &std::mem::take(&mut setup.requirements))).await }?;
+                b.env = env;
+            }
+            BindingNeed::Outputs => output_contracts = unsafe { world.call(outputs::contract_predicates(b, instance)).await }?,
+            BindingNeed::Done => return Ok((setup.parameters, setup.inputs, output_contracts)),
         }
     }
 }
