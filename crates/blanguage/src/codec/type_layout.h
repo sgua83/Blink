@@ -11,6 +11,23 @@ extern "C" u64 staged_image_mips(MipExtent base, u32 levels, u64 texel_bytes, u3
     address context, cfn<void,address,u32,StagedImageMip> record) on cpu
     requires nonzero(alignment) requires nonzero(record);
 
+enum ImageRowsStatus:u32 { Valid = 0; RowStride = 1; Range = 2; };
+extern "C" ImageRowsStatus image_rows_status(u64 first, u32 width, u32 height, u32 row_stride, u32 count) on cpu;
+
+struct ImagePageSource {
+    u64 first;
+    u32 width; u32 height; u32 row_stride;
+    u32 count; u32 page_records; u32 texel_bytes;
+};
+struct ImagePageRegion {
+    u64 byte_offset;
+    u32 page; u32 first_in_page; u32 row_length;
+    u32 column; u32 row; u32 width; u32 height;
+};
+extern "C" void image_page_regions(ImagePageSource source, address context,
+    cfn<void,address,ImagePageRegion> record) on cpu
+    requires nonzero(source.page_records) requires nonzero(source.row_stride) requires nonzero(record);
+
 struct VectorLayout {
     u64 size;
     u32 alignment;

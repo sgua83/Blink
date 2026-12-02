@@ -29,6 +29,45 @@ extern "C" u64 staged_image_mips(MipExtent base, u32 levels, u64 texel_bytes, u3
     return end;
 }
 
+extern "C" ImageRowsStatus image_rows_status(u64 first, u32 width, u32 height, u32 row_stride, u32 count) on cpu {
+    if (row_stride < width) { return ImageRowsStatus::RowStride; }
+    u64 length = u64(height - 1) * u64(row_stride) + u64(width);
+    if (first > u64(count) || length > u64(count) - first) { return ImageRowsStatus::Range; }
+    return ImageRowsStatus::Valid;
+}
+
+extern "C" void image_page_regions(ImagePageSource source, address context,
+    cfn<void,address,ImagePageRegion> record) on cpu
+    requires nonzero(source.page_records) requires nonzero(source.row_stride) requires nonzero(record) {
+    u64 count = u64(source.count);
+    u64 page_records = u64(source.page_records);
+    // A valid copy only reaches page indices below the total nonempty record count.
+    u64 previous_page = count;
+    u32 row = 0;
+    u32 column = 0;
+    while (row < source.height) {
+        u64 pixel = source.first + u64(row) * u64(source.row_stride) + u64(column);
+        u64 page = pixel / page_records;
+        u64 page_start = page * page_records;
+        u64 offset = pixel - page_start;
+        u64 available = min(page_records, count - page_start) - offset;
+        u32 width = u32(min(u64(source.width - column), available));
+        u32 rows = 1;
+        if (column == 0 && width == source.width) {
+            u64 whole_rows = (available - u64(width)) / u64(source.row_stride) + 1u64;
+            rows = u32(min(u64(source.height - row), whole_rows));
+        }
+        record(context, ImagePageRegion(offset * u64(source.texel_bytes), u32(page),
+            page != previous_page ? 1 : 0, rows > 1 ? source.row_stride : 0, column, row, width, rows));
+        previous_page = page;
+        column += width;
+        if (column == source.width) {
+            column = 0;
+            row += rows;
+        }
+    }
+}
+
 extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
     cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
     cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu

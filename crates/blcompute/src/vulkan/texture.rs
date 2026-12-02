@@ -331,49 +331,82 @@ impl TextureInput {
         match self { Self::D2(t) => t.descriptor(), Self::D3(t) => t.descriptor() }
     }
 }
+#[allow(dead_code)] // Produced by the B range check.
+#[repr(u32)]
+enum ImageRowsStatus { Valid, RowStride, Range }
+
+#[repr(C)]
+struct ImagePageSource {
+    first: u64,
+    width: u32,
+    height: u32,
+    row_stride: u32,
+    count: u32,
+    page_records: u32,
+    texel_bytes: u32,
+}
+
+#[repr(C)]
+struct ImagePageRegion {
+    byte_offset: u64,
+    page: u32,
+    first_in_page: u32,
+    row_length: u32,
+    column: u32,
+    row: u32,
+    width: u32,
+    height: u32,
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "codec.type_layout::image_rows_status"]
+    fn image_rows_status(first: u64, width: u32, height: u32, row_stride: u32, count: u32) -> ImageRowsStatus;
+
+    #[link_name = "codec.type_layout::image_page_regions"]
+    fn image_page_regions(source: ImagePageSource, context: *mut c_void,
+        record: unsafe extern "C-unwind" fn(*mut c_void, ImagePageRegion));
+}
+
 impl Commands {
     pub(super) fn copy_dataset_to_image(
         &self, source: &GpuDataset, image: u64, mip: u32, size: [u32; 2],
         first_pixel: u64, row_stride: u32, source_pages: &mut Vec<Rc<Allocation>>,
     ) {
-        let page_records = u64::from(source.page_records());
-        let mut row = 0;
-        let mut column = 0;
-        let mut previous_page = None;
-        while row < size[1] {
-            let pixel = first_pixel + u64::from(row) * u64::from(row_stride) + u64::from(column);
-            let page = (pixel / page_records) as usize;
-            let buffer = &source.pages[page];
-            if previous_page != Some(page) {
-                if !source_pages.iter().any(|retained| Rc::ptr_eq(retained, buffer)) {
-                    source_pages.push(buffer.clone());
-                }
-                previous_page = Some(page);
+        struct Recording<'a> {
+            commands: &'a Commands,
+            pages: &'a [Rc<Allocation>],
+            retained_pages: &'a mut Vec<Rc<Allocation>>,
+            image: u64,
+            mip: u32,
+        }
+        unsafe extern "C-unwind" fn record(context: *mut c_void, region: ImagePageRegion) {
+            let recording = unsafe { &mut *context.cast::<Recording<'_>>() };
+            let buffer = &recording.pages[region.page as usize];
+            if region.first_in_page != 0 && !recording.retained_pages.iter().any(|page| Rc::ptr_eq(page, buffer)) {
+                recording.retained_pages.push(buffer.clone());
             }
-            let offset = pixel % page_records;
-            let available = page_records.min(u64::from(source.count) - page as u64 * page_records) - offset;
-            let (width, rows) = if column == 0 && available >= u64::from(size[0]) {
-                (size[0], u64::from(size[1] - row).min(
-                    (available - u64::from(size[0])) / u64::from(row_stride) + 1) as u32)
-            } else {
-                (u64::from(size[0] - column).min(available) as u32, 1)
-            };
             let copy = BufferImageCopy {
-                offset: offset * u64::from(source.stride),
-                row_length: if rows > 1 { row_stride } else { 0 },
+                offset: region.byte_offset,
+                row_length: region.row_length,
                 image_height: 0,
-                subresource: Subresource { aspect: 1, mip, base_layer: 0, layers: 1 },
-                image_offset: [column as i32, row as i32, 0],
-                extent: VkExtent3D { width, height: rows, depth: 1 },
+                subresource: Subresource { aspect: 1, mip: recording.mip, base_layer: 0, layers: 1 },
+                image_offset: [region.column as i32, region.row as i32, 0],
+                extent: VkExtent3D { width: region.width, height: region.height, depth: 1 },
             };
+            let commands = recording.commands;
             unsafe {
-                (self.inner.functions.vkCmdCopyBufferToImage)(
-                    self.command, buffer.buffer, image, 7, 1, &copy,
+                (commands.inner.functions.vkCmdCopyBufferToImage)(
+                    commands.command, buffer.buffer, recording.image, 7, 1, &copy,
                 );
             }
-            column += width;
-            if column == size[0] { column = 0; row += rows; }
         }
+        let mut recording = Recording { commands: self, pages: &source.pages,
+            retained_pages: source_pages, image, mip };
+        let regions = ImagePageSource {
+            first: first_pixel, width: size[0], height: size[1], row_stride,
+            count: source.count, page_records: source.page_records(), texel_bytes: source.stride,
+        };
+        unsafe { image_page_regions(regions, std::ptr::from_mut(&mut recording).cast(), record) };
     }
 }
 impl Device {
@@ -410,12 +443,10 @@ impl Device {
                 }
                 used_sources.push(level.source);
             }
-            if level.row_stride < width {
-                return Err(error("纹理GPU源行步长小于本级宽度"));
-            }
-            let length = u64::from(height - 1) * u64::from(level.row_stride) + u64::from(width);
-            if level.offset.checked_add(length).is_none_or(|end| end > u64::from(source.count)) {
-                return Err(error("纹理mip超过原GPU源记录范围"));
+            match unsafe { image_rows_status(level.offset, width, height, level.row_stride, source.count) } {
+                ImageRowsStatus::Valid => {}
+                ImageRowsStatus::RowStride => return Err(error("纹理GPU源行步长小于本级宽度")),
+                ImageRowsStatus::Range => return Err(error("纹理mip超过原GPU源记录范围")),
             }
         }
         let mut source_stage = 0;
