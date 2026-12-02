@@ -218,101 +218,176 @@ extern "C" InlineNeed advance_inline(inout InlineCursor cursor, inout InlineFact
 
 bool domain_reads(CallAccess access) on cpu {return access==CallAccess::Read||access==CallAccess::InOut||access==CallAccess::Atomic;}
 bool write_access(CallAccess access) on cpu {return access==CallAccess::Write||access==CallAccess::InOut||access==CallAccess::Atomic;}
-extern "C" DomainParameterStep domain_parameter_step(DomainParameterCursor state,DomainParameterFacts facts) on cpu {
- DomainParameterCursor cursor=state;
- while(true){
-  if(cursor.phase==0){
-   if(cursor.index<facts.parameters){cursor.phase=1;return DomainParameterStep(cursor,DomainParameterNeed::Parameter);}
-   return DomainParameterStep(cursor,cursor.alias_conflict!=0 ? DomainParameterNeed::InvalidAlias : DomainParameterNeed::Complete);
-  }
-  if(cursor.phase==1){
-   if(facts.argument==ArgumentKind::Texture){if(facts.access!=CallAccess::Read){return DomainParameterStep(cursor,DomainParameterNeed::InvalidTexture);}cursor.phase=2;return DomainParameterStep(cursor,DomainParameterNeed::Texture);}
-   if(facts.argument==ArgumentKind::Acceleration){if(facts.acceleration==0||facts.dataset!=0||facts.access!=CallAccess::Read){return DomainParameterStep(cursor,DomainParameterNeed::InvalidAcceleration);}cursor.phase=98;return DomainParameterStep(cursor,DomainParameterNeed::BindRoot);}
-   if(facts.argument==ArgumentKind::Dataset){cursor.phase=3;return DomainParameterStep(cursor,DomainParameterNeed::DatasetType);}
-   cursor.phase=6;return DomainParameterStep(cursor,DomainParameterNeed::ValueType);
-  }
-  if(cursor.phase==2){if(facts.present==0){return DomainParameterStep(cursor,DomainParameterNeed::InvalidTexture);}cursor.phase=98;return DomainParameterStep(cursor,DomainParameterNeed::BindRoot);}
-  if(cursor.phase==3){if(facts.dataset==0||facts.same==0){return DomainParameterStep(cursor,DomainParameterNeed::InvalidDataset);}if(facts.counted!=0){cursor.phase=4;return DomainParameterStep(cursor,DomainParameterNeed::Shape);}cursor.phase=5;}
-  if(cursor.phase==4){if(facts.expected_count.present!=facts.actual_count.present||(facts.expected_count.present!=0&&facts.expected_count.value!=facts.actual_count.value)){return DomainParameterStep(cursor,DomainParameterNeed::InvalidShape);}cursor.phase=5;}
-  if(cursor.phase==5){if((domain_reads(facts.access)&&!domain_reads(facts.actual_access))||(write_access(facts.access)&&!write_access(facts.actual_access))){return DomainParameterStep(cursor,DomainParameterNeed::InvalidAccess);}cursor.phase=7;return DomainParameterStep(cursor,DomainParameterNeed::BindData);}
-  if(cursor.phase==6){if(facts.dataset!=0||facts.same==0){return DomainParameterStep(cursor,DomainParameterNeed::InvalidValue);}cursor.phase=98;return DomainParameterStep(cursor,DomainParameterNeed::BindRoot);}
-  if(cursor.phase==7){
-   if(facts.present!=0&&(write_access(facts.previous)||write_access(facts.access))
-      &&!(facts.previous==CallAccess::Atomic&&facts.access==CallAccess::Atomic)){
-    cursor.alias_conflict=1;
-   }
-   cursor.phase=98;
-  }
-  if(cursor.phase==98){cursor.index+=1u64;cursor.phase=0;}
- }
+extern "C" DomainParameterNeed bind_domain_parameters(inout DomainParameterCursor cursor, u64 count,
+    inout DomainParameterFacts facts, address context, cfn<void,address,DomainBinding,inout<DomainParameterFacts>> bind)
+    on cpu requires nonzero(bind) {
+    if (cursor.phase == DomainParameterPhase::Inspect) {
+        if (facts.argument == ArgumentKind::Texture) {
+            if (facts.access != CallAccess::Read) { return DomainParameterNeed::InvalidTexture; }
+            cursor.phase = DomainParameterPhase::Texture;
+            return DomainParameterNeed::Texture;
+        }
+        if (facts.argument == ArgumentKind::Dataset) {
+            cursor.phase = DomainParameterPhase::Dataset;
+            return DomainParameterNeed::DatasetType;
+        }
+        if (facts.argument != ArgumentKind::Acceleration) {
+            cursor.phase = DomainParameterPhase::Value;
+            return DomainParameterNeed::ValueType;
+        }
+        if (facts.acceleration == 0 || facts.dataset != 0 || facts.access != CallAccess::Read) {
+            return DomainParameterNeed::InvalidAcceleration;
+        }
+    }
+    if (cursor.phase == DomainParameterPhase::Texture && facts.present == 0) { return DomainParameterNeed::InvalidTexture; }
+    if (cursor.phase == DomainParameterPhase::Value && (facts.dataset != 0 || facts.same == 0)) {
+        return DomainParameterNeed::InvalidValue;
+    }
+    if (cursor.phase == DomainParameterPhase::Dataset) {
+        if (facts.dataset == 0 || facts.same == 0) { return DomainParameterNeed::InvalidDataset; }
+        if (facts.counted != 0) {
+            cursor.phase = DomainParameterPhase::Shape;
+            return DomainParameterNeed::Shape;
+        }
+    }
+    if (cursor.phase == DomainParameterPhase::Shape &&
+        (facts.expected_count.present != facts.actual_count.present ||
+         (facts.expected_count.present != 0 && facts.expected_count.value != facts.actual_count.value))) {
+        return DomainParameterNeed::InvalidShape;
+    }
+    if (cursor.phase == DomainParameterPhase::Dataset || cursor.phase == DomainParameterPhase::Shape) {
+        if ((domain_reads(facts.access) && !domain_reads(facts.actual_access)) ||
+            (write_access(facts.access) && !write_access(facts.actual_access))) {
+            return DomainParameterNeed::InvalidAccess;
+        }
+        bind(context, DomainBinding::Dataset, facts);
+        if (facts.present != 0 && (write_access(facts.previous) || write_access(facts.access)) &&
+            !(facts.previous == CallAccess::Atomic && facts.access == CallAccess::Atomic)) {
+            cursor.alias_conflict = 1;
+        }
+        cursor.index += 1u64;
+    } else if (cursor.phase != DomainParameterPhase::Start) {
+        bind(context, DomainBinding::Root, facts);
+        cursor.index += 1u64;
+    }
+    if (cursor.index < count) {
+        cursor.phase = DomainParameterPhase::Inspect;
+        return DomainParameterNeed::Parameter;
+    }
+    return cursor.alias_conflict != 0 ? DomainParameterNeed::InvalidAlias : DomainParameterNeed::Complete;
 }
 
-extern "C" DomainCallStep domain_call_step(DomainCallCursor state,DomainCallFacts facts) on cpu {
- DomainCallCursor cursor=state;
- if(cursor.phase==0){
-  if(facts.domain==0){return DomainCallStep(cursor,DomainCallNeed::InvalidDomain);}
-  if(facts.arguments!=facts.parameters){return DomainCallStep(cursor,DomainCallNeed::InvalidCount);}
-  if(facts.target!=facts.callee_target&&facts.callee_target!=CallTarget::Compute){return DomainCallStep(cursor,DomainCallNeed::InvalidTarget);}
-  cursor.phase=1;
- }
- if(cursor.phase==2){cursor.index+=1u64;cursor.phase=1;}
- if(cursor.phase==1){if(cursor.index<facts.arguments){cursor.phase=2;return DomainCallStep(cursor,DomainCallNeed::Argument);}cursor.phase=3;}
- if(cursor.phase==3){cursor.phase=4;return DomainCallStep(cursor,DomainCallNeed::Specialize);}
- return DomainCallStep(cursor,DomainCallNeed::Bind);
-}
-extern "C" DomainInstanceNeed domain_instance_step(inout Phase cursor,u32 explicit) on cpu {
- if(cursor.phase==0){cursor.phase=1;return DomainInstanceNeed::Actuals;}
- if(cursor.phase==1){cursor.phase=2;if(explicit!=0){return DomainInstanceNeed::Explicit;}}
- if(cursor.phase==2){cursor.phase=3;return DomainInstanceNeed::Specialize;}
- return DomainInstanceNeed::Complete;
-}
-extern "C" void domain_actuals(u64 count,address context,cfn<void,address,u64> append) on cpu requires nonzero(append) {
- u64 index=0u64;while(index<count){append(context,index);index+=1u64;}
+extern "C" DomainCallNeed prepare_domain_call(inout DomainCallCursor cursor, DomainCallFacts facts) on cpu {
+    if (cursor.phase == DomainCallPhase::Start) {
+        if (facts.domain == 0) { return DomainCallNeed::InvalidDomain; }
+        if (facts.arguments != facts.parameters) { return DomainCallNeed::InvalidCount; }
+        if (facts.target != facts.callee_target && facts.callee_target != CallTarget::Compute) { return DomainCallNeed::InvalidTarget; }
+    }
+    if (cursor.phase == DomainCallPhase::Root) { cursor.index += 1u64; }
+    if (cursor.phase == DomainCallPhase::Start || cursor.phase == DomainCallPhase::Root) {
+        if (cursor.index < facts.arguments) {
+            cursor.phase = DomainCallPhase::Root;
+            return DomainCallNeed::Argument;
+        }
+        cursor.phase = DomainCallPhase::Specialize;
+        if (facts.explicit != 0) { return DomainCallNeed::Explicit; }
+    }
+    if (cursor.phase == DomainCallPhase::Specialize) {
+        cursor.phase = DomainCallPhase::Bind;
+        return DomainCallNeed::Specialize;
+    }
+    return DomainCallNeed::Bind;
 }
 
-extern "C" DomainExecutionStep domain_execution_step(DomainExecutionCursor state,DomainExecutionFacts facts) on cpu {
- DomainExecutionCursor cursor=state;
- while(true){
-  if(cursor.phase==0){cursor.phase=1;return DomainExecutionStep(cursor,DomainExecutionNeed::Contracts);}
-  if(cursor.phase==1){cursor.phase=2;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Lengths);}
-  if(cursor.phase==2){if(cursor.index<facts.items){cursor.phase=3;return DomainExecutionStep(cursor,DomainExecutionNeed::LengthPair);}cursor.phase=4;}
-  if(cursor.phase==3){if(facts.valid==0){return DomainExecutionStep(cursor,DomainExecutionNeed::InvalidLength);}cursor.index+=1u64;cursor.phase=2;}
-  if(cursor.phase==4){cursor.phase=5;return DomainExecutionStep(cursor,DomainExecutionNeed::Requirements);}
-  if(cursor.phase==5){cursor.phase=6;return DomainExecutionStep(cursor,DomainExecutionNeed::Elements);}
-  if(cursor.phase==6){cursor.phase=7;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::ProveElements);}
-  if(cursor.phase==7){if(cursor.index<facts.items){cursor.phase=8;return DomainExecutionStep(cursor,DomainExecutionNeed::Prefix);}cursor.phase=9;}
-  if(cursor.phase==8){cursor.index+=1u64;cursor.phase=7;}
-  if(cursor.phase==9){cursor.phase=10;return DomainExecutionStep(cursor,DomainExecutionNeed::Source);}
-  if(cursor.phase==10){if(facts.compiled!=0){cursor.phase=11;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Compiled);}cursor.phase=40;return DomainExecutionStep(cursor,DomainExecutionNeed::Enter);}
-  if(cursor.phase==11){
-   if(cursor.index<facts.items){cursor.index+=1u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Argument);}
-   cursor.phase=15;return DomainExecutionStep(cursor,DomainExecutionNeed::Segment);
-  }
-  if(cursor.phase==15){cursor.phase=16;if(facts.segment_start!=facts.stage){return DomainExecutionStep(cursor,DomainExecutionNeed::SegmentFacts);}}
-  if(cursor.phase==16){cursor.phase=17;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Writes);}
-  if(cursor.phase==17){if(cursor.index<facts.items){cursor.phase=18;return DomainExecutionStep(cursor,DomainExecutionNeed::Write);}cursor.phase=19;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Outputs);}
-  if(cursor.phase==18){cursor.index+=1u64;cursor.phase=17;}
-  if(cursor.phase==19){if(cursor.index<facts.items){cursor.phase=20;return DomainExecutionStep(cursor,DomainExecutionNeed::Output);}cursor.phase=25;return DomainExecutionStep(cursor,DomainExecutionNeed::Publish);}
-  if(cursor.phase==20){cursor.phase=21;if(facts.present!=0){return DomainExecutionStep(cursor,DomainExecutionNeed::OutputDomain);}}
-  if(cursor.phase==21){cursor.phase=22;return DomainExecutionStep(cursor,DomainExecutionNeed::AppendOutput);}
-  if(cursor.phase==22){cursor.index+=1u64;cursor.phase=19;}
-  if(cursor.phase==25){cursor.phase=26;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Guarantees);}
-  if(cursor.phase==26){if(cursor.index<facts.items){cursor.phase=27;return DomainExecutionStep(cursor,DomainExecutionNeed::Guarantee);}cursor.phase=44;}
-  if(cursor.phase==27){if(facts.domain==facts.count){return DomainExecutionStep(cursor,DomainExecutionNeed::InvalidPrefix);}cursor.index+=1u64;cursor.phase=26;}
-  if(cursor.phase==40){cursor.phase=41;return DomainExecutionStep(cursor,DomainExecutionNeed::Expand);}
-  if(cursor.phase==41){cursor.phase=42;return DomainExecutionStep(cursor,DomainExecutionNeed::Proved);}
-  if(cursor.phase==42){cursor.phase=44;return DomainExecutionStep(cursor,DomainExecutionNeed::Leave);}
-  if(cursor.phase==44){cursor.phase=45;cursor.index=0u64;return DomainExecutionStep(cursor,DomainExecutionNeed::Grants);}
-  if(cursor.phase==45){if(cursor.index<facts.items){cursor.phase=46;return DomainExecutionStep(cursor,DomainExecutionNeed::Grant);}return DomainExecutionStep(cursor,DomainExecutionNeed::Complete);}
-  if(cursor.phase==46){cursor.index+=1u64;cursor.phase=45;}
- }
+extern "C" void domain_actuals(u64 count, address context, cfn<void,address,u64> append) on cpu requires nonzero(append) {
+    u64 index = 0u64;
+    while (index < count) {
+        append(context, index);
+        index += 1u64;
+    }
 }
-extern "C" DomainWriteStep domain_write_step(DomainExecutionCursor state,DomainWriteFacts facts) on cpu {
- DomainExecutionCursor cursor=state;
- if(cursor.phase==0){cursor.phase=1;if(facts.output!=0){return DomainWriteStep(cursor,DomainWriteNeed::Proof);}}
- if(cursor.phase==2){cursor.index+=1u64;cursor.phase=1;}
- if(cursor.index<facts.regions){cursor.phase=2;return DomainWriteStep(cursor,DomainWriteNeed::Region);}
- return DomainWriteStep(cursor,DomainWriteNeed::Complete);
+
+DomainExecutionNeed execute_compiled_domain(inout DomainExecutionFacts facts, address context,
+    cfn<u32,address,DomainAction,u64,inout<DomainExecutionFacts>> apply) on cpu requires nonzero(apply) {
+    if (apply(context, DomainAction::Compiled, 0u64, facts) == 0) { return DomainExecutionNeed::Failed; }
+    u64 index = 0u64;
+    while (index < facts.items) {
+        apply(context, DomainAction::Argument, index, facts);
+        index += 1u64;
+    }
+    apply(context, DomainAction::Segment, 0u64, facts);
+    if (facts.segment_start != facts.stage) { apply(context, DomainAction::SegmentFacts, 0u64, facts); }
+
+    apply(context, DomainAction::Writes, 0u64, facts);
+    index = 0u64;
+    while (index < facts.items) {
+        apply(context, DomainAction::BeginWrite, index, facts);
+        u64 region = 0u64;
+        while (region < facts.regions) {
+            apply(context, DomainAction::WriteRegion, region, facts);
+            region += 1u64;
+        }
+        index += 1u64;
+    }
+    apply(context, DomainAction::Outputs, 0u64, facts);
+    index = 0u64;
+    while (index < facts.items) {
+        apply(context, DomainAction::Output, index, facts);
+        index += 1u64;
+    }
+    apply(context, DomainAction::Publish, 0u64, facts);
+
+    apply(context, DomainAction::Guarantees, 0u64, facts);
+    index = 0u64;
+    while (index < facts.items) {
+        apply(context, DomainAction::Guarantee, index, facts);
+        if (facts.domain == facts.count) { return DomainExecutionNeed::InvalidPrefix; }
+        index += 1u64;
+    }
+    return DomainExecutionNeed::Complete;
+}
+
+extern "C" DomainExecutionNeed advance_domain_execution(inout DomainExecutionPhase phase, u32 compiled,
+    inout DomainExecutionFacts facts, address context, cfn<u32,address,DomainAction,u64,inout<DomainExecutionFacts>> apply)
+    on cpu requires nonzero(apply) {
+    if (phase == DomainExecutionPhase::Start) {
+        apply(context, DomainAction::Contracts, 0u64, facts);
+        if (apply(context, DomainAction::Lengths, 0u64, facts) == 0) { return DomainExecutionNeed::Failed; }
+        u64 index = 0u64;
+        while (index < facts.items) {
+            if (apply(context, DomainAction::LengthPair, index, facts) == 0) { return DomainExecutionNeed::InvalidLength; }
+            index += 1u64;
+        }
+        if (apply(context, DomainAction::Requirements, 0u64, facts) == 0) { return DomainExecutionNeed::Failed; }
+        phase = DomainExecutionPhase::Elements;
+        return DomainExecutionNeed::Elements;
+    }
+    if (phase == DomainExecutionPhase::Elements) {
+        if (apply(context, DomainAction::ProveElements, 0u64, facts) == 0) { return DomainExecutionNeed::Failed; }
+        u64 index = 0u64;
+        while (index < facts.items) {
+            if (apply(context, DomainAction::Prefix, index, facts) == 0) { return DomainExecutionNeed::Failed; }
+            index += 1u64;
+        }
+        apply(context, DomainAction::Source, 0u64, facts);
+        if (compiled == 0) {
+            apply(context, DomainAction::Enter, 0u64, facts);
+            phase = DomainExecutionPhase::Expanded;
+            return DomainExecutionNeed::Expand;
+        }
+        DomainExecutionNeed completion = execute_compiled_domain(facts, context, apply);
+        if (completion != DomainExecutionNeed::Complete) { return completion; }
+    } else {
+        if (apply(context, DomainAction::Proved, 0u64, facts) == 0) { return DomainExecutionNeed::Failed; }
+        apply(context, DomainAction::Leave, 0u64, facts);
+    }
+    apply(context, DomainAction::Grants, 0u64, facts);
+    u64 index = 0u64;
+    while (index < facts.items) {
+        apply(context, DomainAction::Grant, index, facts);
+        index += 1u64;
+    }
+    return DomainExecutionNeed::Complete;
 }
 
 bool reference_sources(address borrow, ContractReferenceHost host) on cpu

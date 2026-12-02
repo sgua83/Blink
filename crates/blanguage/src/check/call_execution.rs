@@ -361,223 +361,501 @@ impl<'a> Builder<'a>{
  }
 }
 
-#[derive(Clone,Copy)]
-#[repr(C)]struct DomainParameterCursor{index:u64,phase:u32,alias_conflict:u32}
-#[repr(C)]struct DomainParameterFacts{
- parameters:u64,argument:u32,access:Access,actual_access:Access,dataset:u32,acceleration:u32,counted:u32,same:u32,present:u32,
- expected_count:Count,actual_count:Count,previous:Access,
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum DomainParameterPhase { Start, Inspect, Texture, Dataset, Shape, Value }
+
+#[repr(C)]
+struct DomainParameterCursor {
+    index: u64,
+    phase: DomainParameterPhase,
+    alias_conflict: u32,
 }
-#[repr(u32)]enum DomainParameterNeed{Parameter,Texture,InvalidTexture,InvalidAcceleration,DatasetType,InvalidDataset,Shape,InvalidShape,InvalidAccess,ValueType,InvalidValue,BindData,BindRoot,InvalidAlias,Complete}
-#[repr(C)]struct DomainParameterStep{cursor:DomainParameterCursor,need:DomainParameterNeed}
-unsafe extern "C"{#[link_name="bootstrap.call_execution::domain_parameter_step"]fn domain_parameter_step(cursor:DomainParameterCursor,facts:DomainParameterFacts)->DomainParameterStep;}
+
+#[repr(C)]
+struct DomainParameterFacts {
+    argument: u32,
+    access: Access,
+    actual_access: Access,
+    dataset: u32,
+    acceleration: u32,
+    counted: u32,
+    same: u32,
+    present: u32,
+    expected_count: Count,
+    actual_count: Count,
+    previous: Access,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainParameterNeed {
+    Parameter, Texture, DatasetType, ValueType, Shape, InvalidTexture, InvalidAcceleration,
+    InvalidDataset, InvalidShape, InvalidAccess, InvalidValue, InvalidAlias, Complete,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainBinding { Root, Dataset }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_execution::bind_domain_parameters"]
+    fn bind_domain_parameters(
+        cursor: &mut DomainParameterCursor, count: u64, facts: &mut DomainParameterFacts, context: *mut c_void,
+        bind: unsafe extern "C" fn(*mut c_void, DomainBinding, &mut DomainParameterFacts),
+    ) -> DomainParameterNeed;
+}
+
+unsafe extern "C" fn bind_domain_parameter<F>(context: *mut c_void, kind: DomainBinding, facts: &mut DomainParameterFacts)
+where F: FnMut(DomainBinding, &mut DomainParameterFacts) {
+    let bind = unsafe { &mut *context.cast::<F>() };
+    bind(kind, facts);
+}
+
+fn advance_domain_binding<F>(
+    cursor: &mut DomainParameterCursor, count: u64, facts: &mut DomainParameterFacts, mut bind: F,
+) -> DomainParameterNeed
+where F: FnMut(DomainBinding, &mut DomainParameterFacts) {
+    unsafe { bind_domain_parameters(cursor, count, facts, std::ptr::from_mut(&mut bind).cast(), bind_domain_parameter::<F>) }
+}
 
 pub(super) async fn domain_parameters(
- world:&World,program:&Program,instance:&crate::generics::Instance,args:Expressions,roots:Vec<Root>,caller:&Source,span:Span,
-)->Result<BTreeMap<String,Root>>{
- let callee=&instance.definition;
- let mut parameters=instance.parameters(world).zip(args).zip(roots);
- let mut cursor=DomainParameterCursor{index:0,phase:0,alias_conflict:0};
- let mut facts=DomainParameterFacts{parameters:callee.function.params().len()as u64,argument:0,access:Access::Value,actual_access:Access::Value,dataset:0,acceleration:0,counted:0,same:0,present:0,expected_count:Count::default(),actual_count:Count::default(),previous:Access::Value};
- let mut parameter:Option<Param>=None;let mut argument:Option<Expr>=None;let mut root:Option<Root>=None;let mut binding=None;
- let mut child=BTreeMap::new();let mut used=BTreeMap::new();
- loop{let step=unsafe{domain_parameter_step(cursor,DomainParameterFacts{..facts})};cursor=step.cursor;match step.need{
-  DomainParameterNeed::Parameter=>{
-   let((pending,source),value)=parameters.next().unwrap();let p=unsafe{world.call(pending).await}?;
-   facts.access=p.access;facts.dataset=u32::from(p.ty.dataset);facts.acceleration=u32::from(p.ty.name=="acceleration");facts.counted=u32::from(p.ty.count.is_some());
-   facts.argument=match &value{
-    Root::Data(index,access)=>{binding=Some(*index);facts.actual_access=*access;facts.actual_count=program.buffers[*index].count.into();4},
-    Root::Acceleration(_)=>1,Root::Texture(index)=>{binding=Some(*index);2},Root::Uniform(_)|Root::Literal(..)=>3,
-   };
-   parameter=Some(p);argument=Some(source);root=Some(value);
-  },
-  DomainParameterNeed::Texture=>{
-   let p=parameter.as_ref().unwrap();let resource=&program.textures[binding.unwrap()];
-   facts.present=u32::from(unsafe{world.call(texture::compatible(world,p,resource,resource.count,(&callee.source,&callee.module,&callee.imports))).await}?);
-  },
-  DomainParameterNeed::InvalidTexture=>return caller.fail(argument.as_ref().unwrap().span(),"B239","纹理资源与只读纹理参数的维度／形状／格式不匹配"),
-  DomainParameterNeed::InvalidAcceleration=>return caller.fail(argument.as_ref().unwrap().span(),"B182","加速资源的类型或访问权限不匹配"),
-  need@(DomainParameterNeed::DatasetType|DomainParameterNeed::ValueType)=>{
-   let p=parameter.as_ref().unwrap();let ty=unsafe{world.call(world.ty(&p.ty,&callee.source,p.span,&callee.module,&callee.imports)).await}?;
-   facts.same=u32::from(match need{
-    DomainParameterNeed::DatasetType=>ty==program.buffers[binding.unwrap()].ty,
-    _=>match root.as_ref().unwrap(){Root::Uniform(index)=>ty==program.uniforms[*index].ty,Root::Literal(actual,..)=>ty==*actual,_=>false},
-   });
-  },
-  DomainParameterNeed::InvalidDataset=>return caller.fail(argument.as_ref().unwrap().span(),"B115","数据集类型不匹配"),
-  DomainParameterNeed::Shape=>{
-   let p=parameter.as_ref().unwrap();facts.expected_count=unsafe{world.call(world.shape(&p.ty.count,&callee.source,p.span,&callee.module,&callee.imports)).await}?.into();
-  },
-  DomainParameterNeed::InvalidShape=>return caller.fail(argument.as_ref().unwrap().span(),"B167","调用方没有声明子程序需要的数据形状"),
-  DomainParameterNeed::InvalidAccess=>return caller.fail(argument.as_ref().unwrap().span(),"B116","子程序请求了调用方没有的数据访问权限"),
-  DomainParameterNeed::InvalidValue=>return caller.fail(argument.as_ref().unwrap().span(),"B117","标量参数类型不匹配"),
-  DomainParameterNeed::BindData=>{
-   let p=parameter.take().unwrap();
-   let index=binding.unwrap();
-   let previous=used.insert(index,p.access);
-   facts.present=u32::from(previous.is_some());
-   facts.previous=previous.unwrap_or(Access::Value);
-   child.insert(p.name,Root::Data(index,p.access));
-  },
-  DomainParameterNeed::BindRoot=>{let p=parameter.take().unwrap();child.insert(p.name,root.take().unwrap());},
-  DomainParameterNeed::InvalidAlias=>return caller.fail(span,"B118","同一数据集通过多个参数别名进入可写子程序"),
-  DomainParameterNeed::Complete=>return Ok(child),
- }}
+    world: &World, program: &Program, instance: &crate::generics::Instance, args: Expressions,
+    roots: Vec<Root>, caller: &Source, span: Span,
+) -> Result<BTreeMap<String, Root>> {
+    let callee = &instance.definition;
+    let count = callee.function.params().len() as u64;
+    let mut parameters = instance.parameters(world).zip(args).zip(roots);
+    let mut cursor = DomainParameterCursor { index: 0, phase: DomainParameterPhase::Start, alias_conflict: 0 };
+    let mut facts = DomainParameterFacts {
+        argument: 0, access: Access::Value, actual_access: Access::Value, dataset: 0, acceleration: 0,
+        counted: 0, same: 0, present: 0, expected_count: Count::default(), actual_count: Count::default(), previous: Access::Value,
+    };
+    let mut parameter: Option<Param> = None;
+    let mut argument_span = span;
+    let mut root: Option<Root> = None;
+    let mut child = BTreeMap::new();
+    let mut used = BTreeMap::new();
+
+    loop {
+        let need = advance_domain_binding(&mut cursor, count, &mut facts, |kind, facts| {
+            let p = parameter.take().unwrap();
+            let root = root.take().unwrap();
+            let result = match kind {
+                DomainBinding::Root => root,
+                DomainBinding::Dataset => {
+                    let Root::Data(index, _) = root else { unsafe { std::hint::unreachable_unchecked() } };
+                    let previous = used.insert(index, p.access);
+                    facts.present = u32::from(previous.is_some());
+                    facts.previous = previous.unwrap_or(Access::Value);
+                    Root::Data(index, p.access)
+                }
+            };
+            child.insert(p.name, result);
+        });
+        match need {
+            DomainParameterNeed::Parameter => {
+                let ((pending, source), value) = parameters.next().unwrap();
+                let p = unsafe { world.call(pending).await }?;
+                facts.access = p.access;
+                facts.dataset = u32::from(p.ty.dataset);
+                facts.acceleration = u32::from(p.ty.name == "acceleration");
+                facts.counted = u32::from(p.ty.count.is_some());
+                facts.argument = match &value {
+                    Root::Data(index, access) => {
+                        facts.actual_access = *access;
+                        facts.actual_count = program.buffers[*index].count.into();
+                        4
+                    }
+                    Root::Acceleration(_) => 1,
+                    Root::Texture(_) => 2,
+                    Root::Uniform(_) | Root::Literal(..) => 3,
+                };
+                parameter = Some(p);
+                argument_span = source.span();
+                root = Some(value);
+            }
+            DomainParameterNeed::Texture => {
+                let p = parameter.as_ref().unwrap();
+                let Some(Root::Texture(index)) = root.as_ref() else { unsafe { std::hint::unreachable_unchecked() } };
+                let resource = &program.textures[*index];
+                facts.present = u32::from(unsafe {
+                    world.call(texture::compatible(world, p, resource, resource.count,
+                        (&callee.source, &callee.module, &callee.imports))).await
+                }?);
+            }
+            DomainParameterNeed::DatasetType | DomainParameterNeed::ValueType => {
+                let p = parameter.as_ref().unwrap();
+                let ty = unsafe { world.call(world.ty(&p.ty, &callee.source, p.span, &callee.module, &callee.imports)).await }?;
+                facts.same = u32::from(match root.as_ref().unwrap() {
+                    Root::Data(index, _) => ty == program.buffers[*index].ty,
+                    Root::Uniform(index) => ty == program.uniforms[*index].ty,
+                    Root::Literal(actual, ..) => ty == *actual,
+                    _ => unsafe { std::hint::unreachable_unchecked() },
+                });
+            }
+            DomainParameterNeed::Shape => {
+                let p = parameter.as_ref().unwrap();
+                facts.expected_count =
+                    unsafe { world.call(world.shape(&p.ty.count, &callee.source, p.span, &callee.module, &callee.imports)).await }?.into();
+            }
+            DomainParameterNeed::InvalidTexture => return caller.fail(argument_span, "B239", "纹理资源与只读纹理参数的维度／形状／格式不匹配"),
+            DomainParameterNeed::InvalidAcceleration => return caller.fail(argument_span, "B182", "加速资源的类型或访问权限不匹配"),
+            DomainParameterNeed::InvalidDataset => return caller.fail(argument_span, "B115", "数据集类型不匹配"),
+            DomainParameterNeed::InvalidShape => return caller.fail(argument_span, "B167", "调用方没有声明子程序需要的数据形状"),
+            DomainParameterNeed::InvalidAccess => return caller.fail(argument_span, "B116", "子程序请求了调用方没有的数据访问权限"),
+            DomainParameterNeed::InvalidValue => return caller.fail(argument_span, "B117", "标量参数类型不匹配"),
+            DomainParameterNeed::InvalidAlias => return caller.fail(span, "B118", "同一数据集通过多个参数别名进入可写子程序"),
+            DomainParameterNeed::Complete => return Ok(child),
+        }
+    }
 }
 
-#[derive(Clone,Copy)]
-#[repr(C)]struct DomainCallCursor{index:u64,phase:u32}
-#[repr(C)]struct DomainCallFacts{arguments:u64,parameters:u64,domain:u32,target:u32,callee_target:u32}
-#[repr(u32)]enum DomainCallNeed{InvalidDomain,InvalidCount,InvalidTarget,Argument,Specialize,Bind}
-#[repr(C)]struct DomainCallStep{cursor:DomainCallCursor,need:DomainCallNeed}
-#[repr(u32)]enum DomainInstanceNeed{Actuals,Explicit,Specialize,Complete}
-unsafe extern "C"{
- #[link_name="bootstrap.call_execution::domain_call_step"]fn domain_call_step(state:DomainCallCursor,facts:DomainCallFacts)->DomainCallStep;
- #[link_name="bootstrap.call_execution::domain_instance_step"]fn domain_instance_step(cursor:*mut Phase,explicit:u32)->DomainInstanceNeed;
- #[link_name="bootstrap.call_execution::domain_actuals"]fn domain_actuals(count:u64,context:*mut c_void,append:unsafe extern "C" fn(*mut c_void,u64));
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainCallPhase { Start, Root, Specialize, Bind }
+
+#[repr(C)]
+struct DomainCallCursor { index: u64, phase: DomainCallPhase }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct DomainCallFacts { arguments: u64, parameters: u64, domain: u32, target: u32, callee_target: u32, explicit: u32 }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainCallNeed { InvalidDomain, InvalidCount, InvalidTarget, Argument, Explicit, Specialize, Bind }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_execution::prepare_domain_call"]
+    fn prepare_domain_call(cursor: &mut DomainCallCursor, facts: DomainCallFacts) -> DomainCallNeed;
+    #[link_name = "bootstrap.call_execution::domain_actuals"]
+    fn domain_actuals(count: u64, context: *mut c_void, append: unsafe extern "C" fn(*mut c_void, u64));
 }
-struct DomainActuals<'a>{program:&'a Program,roots:&'a[Root],values:Vec<generics::Actual<'a>>}
-unsafe extern "C" fn append_domain_actual(context:*mut c_void,index:u64){
- let context=unsafe{&mut *context.cast::<DomainActuals<'_>>()};let program=context.program;let roots=context.roots;
- let actual=match &roots[index as usize]{
-  Root::Data(index,_)=>generics::Actual{ty:Some(std::borrow::Cow::Borrowed(&program.buffers[*index].ty)),count:program.buffers[*index].count},
-  Root::Uniform(index)=>generics::Actual::value(&program.uniforms[*index].ty),
-  Root::Literal(ty,..)=>generics::Actual::value(ty),
-  Root::Acceleration(_)=>generics::Actual{ty:None,count:None},
-  Root::Texture(index)=>generics::Actual{ty:None,count:program.textures[*index].count},
- };
- context.values.push(actual);
+
+struct DomainActuals<'a> {
+    program: &'a Program,
+    roots: &'a [Root],
+    values: Vec<generics::Actual<'a>>,
 }
-async fn domain_instance(
- world:&World,caller:&crate::generics::Instance,program:&Program,key:&str,roots:&[Root],
- explicit:Option<&crate::syntax::List<crate::syntax::wire::ArgumentNode>>,span:Span,
-)->Result<crate::generics::Instance>{
- let d=&caller.definition;let mut cursor=Phase{phase:0};let mut actuals=DomainActuals{program,roots,values:Vec::with_capacity(roots.len())};let mut arguments=None;let mut instance=None;
- loop{match unsafe{domain_instance_step(&mut cursor,u32::from(explicit.is_some()))}{
-  DomainInstanceNeed::Actuals=>unsafe{domain_actuals(roots.len()as u64,std::ptr::from_mut(&mut actuals).cast(),append_domain_actual)},
-  DomainInstanceNeed::Explicit=>arguments=Some(unsafe{world.call(caller.bindings.arguments(world,explicit.unwrap(),(&d.source,&d.module,&d.imports),span)).await}?),
-  DomainInstanceNeed::Specialize=>instance=Some(unsafe{world.call(generics::specialize(world,key,&actuals.values,arguments.as_deref(),(&d.source,&d.module,&d.imports),span)).await}?),
-  DomainInstanceNeed::Complete=>return Ok(instance.take().unwrap()),
- }}
+
+unsafe extern "C" fn append_domain_actual(context: *mut c_void, index: u64) {
+    let context = unsafe { &mut *context.cast::<DomainActuals<'_>>() };
+    let program = context.program;
+    let actual = match &context.roots[index as usize] {
+        Root::Data(index, _) => generics::Actual {
+            ty: Some(std::borrow::Cow::Borrowed(&program.buffers[*index].ty)),
+            count: program.buffers[*index].count,
+        },
+        Root::Uniform(index) => generics::Actual::value(&program.uniforms[*index].ty),
+        Root::Literal(ty, ..) => generics::Actual::value(ty),
+        Root::Acceleration(_) => generics::Actual { ty: None, count: None },
+        Root::Texture(index) => generics::Actual { ty: None, count: program.textures[*index].count },
+    };
+    context.values.push(actual);
 }
+
 pub(super) async fn domain_call(
- world:&World,caller:&crate::generics::Instance,env:&BTreeMap<String,Root>,program:&Program,key:&str,args:Expressions,
- explicit:Option<&crate::syntax::List<crate::syntax::wire::ArgumentNode>>,span:Span,path:&Arc<[DomainSite]>,
-)->Result<(crate::generics::Instance,BTreeMap<String,Root>)>{
- let d=&caller.definition;let callee=&world.functions[key];let mut cursor=DomainCallCursor{index:0,phase:0};
- let facts=DomainCallFacts{arguments:args.len()as u64,parameters:callee.function.params().len()as u64,domain:u32::from(callee.execution==crate::execution::Requirement::Domain),target:target(program.target),callee_target:target(callee.function.target())};
- let mut args=Some(args);let mut roots=Vec::new();let mut instance=None;
- loop{let step=unsafe{domain_call_step(cursor,DomainCallFacts{..facts})};cursor=step.cursor;match step.need{
-  DomainCallNeed::InvalidDomain=>return d.source.fail(span,"B110","program 顶层只能调用计算程序或声明 parallel 阶段"),
-  DomainCallNeed::InvalidCount=>return d.source.fail(span,"B111","计算程序参数数量不匹配"),
-  DomainCallNeed::InvalidTarget=>return d.source.fail(span,"B112","程序与子程序的设备目标不兼容"),
-  DomainCallNeed::Argument=>{let arg=args.as_ref().unwrap().at(cursor.index as usize);roots.push(unsafe{world.call(stage_root(world,caller,env,program,&arg,path)).await}?);},
-  DomainCallNeed::Specialize=>instance=Some(unsafe{world.call(domain_instance(world,caller,program,key,&roots,explicit,span)).await}?),
-  DomainCallNeed::Bind=>{
-   let instance=instance.take().unwrap();let child=unsafe{world.call(domain_parameters(world,program,&instance,args.take().unwrap(),roots,&d.source,span)).await}?;return Ok((instance,child));
-  },
- }}
+    world: &World, caller: &crate::generics::Instance, env: &BTreeMap<String, Root>, program: &Program,
+    key: &str, args: Expressions, explicit: Option<&crate::syntax::List<crate::syntax::wire::ArgumentNode>>,
+    span: Span, path: &Arc<[DomainSite]>,
+) -> Result<(crate::generics::Instance, BTreeMap<String, Root>)> {
+    let d = &caller.definition;
+    let callee = &world.functions[key];
+    let mut cursor = DomainCallCursor { index: 0, phase: DomainCallPhase::Start };
+    let facts = DomainCallFacts {
+        arguments: args.len() as u64,
+        parameters: callee.function.params().len() as u64,
+        domain: u32::from(callee.execution == crate::execution::Requirement::Domain),
+        target: target(program.target), callee_target: target(callee.function.target()),
+        explicit: u32::from(explicit.is_some()),
+    };
+    let mut roots = Vec::new();
+    let mut arguments = None;
+    let mut instance = None;
+    loop {
+        match unsafe { prepare_domain_call(&mut cursor, facts) } {
+            DomainCallNeed::InvalidDomain => return d.source.fail(span, "B110", "program 顶层只能调用计算程序或声明 parallel 阶段"),
+            DomainCallNeed::InvalidCount => return d.source.fail(span, "B111", "计算程序参数数量不匹配"),
+            DomainCallNeed::InvalidTarget => return d.source.fail(span, "B112", "程序与子程序的设备目标不兼容"),
+            DomainCallNeed::Argument => {
+                let arg = args.at(cursor.index as usize);
+                roots.push(unsafe { world.call(stage_root(world, caller, env, program, &arg, path)).await }?);
+            }
+            DomainCallNeed::Explicit => {
+                arguments = Some(unsafe {
+                    world.call(caller.bindings.arguments(world, explicit.unwrap(), (&d.source, &d.module, &d.imports), span)).await
+                }?);
+            }
+            DomainCallNeed::Specialize => {
+                let mut actuals = DomainActuals { program, roots: &roots, values: Vec::with_capacity(roots.len()) };
+                unsafe { domain_actuals(roots.len() as u64, std::ptr::from_mut(&mut actuals).cast(), append_domain_actual) };
+                instance = Some(unsafe {
+                    world.call(generics::specialize(world, key, &actuals.values, arguments.as_deref(),
+                        (&d.source, &d.module, &d.imports), span)).await
+                }?);
+                arguments.take();
+            }
+            DomainCallNeed::Bind => {
+                let instance = instance.take().unwrap();
+                let child = unsafe { world.call(domain_parameters(world, program, &instance, args, roots, &d.source, span)).await }?;
+                return Ok((instance, child));
+            }
+        }
+    }
 }
 
-#[derive(Clone,Copy)]
-#[repr(C)]struct DomainExecutionCursor{index:u64,phase:u32}
-#[repr(C)]struct DomainExecutionFacts{items:u64,compiled:u32,present:u32,valid:u32,stage:u64,segment_start:u64,domain:u64,count:u64}
-#[repr(u32)]enum DomainExecutionNeed{Contracts,Lengths,LengthPair,InvalidLength,Requirements,Elements,ProveElements,Prefix,Source,Compiled,Argument,Segment,SegmentFacts,Writes,Write,Outputs,Output,OutputDomain,AppendOutput,Publish,Guarantees,Guarantee,InvalidPrefix,Enter,Expand,Proved,Leave,Grants,Grant,Complete}
-#[repr(C)]struct DomainExecutionStep{cursor:DomainExecutionCursor,need:DomainExecutionNeed}
-#[repr(C)]struct DomainWriteFacts{regions:u64,output:u32}
-#[repr(u32)]enum DomainWriteNeed{Proof,Region,Complete}
-#[repr(C)]struct DomainWriteStep{cursor:DomainExecutionCursor,need:DomainWriteNeed}
-unsafe extern "C"{
- #[link_name="bootstrap.call_execution::domain_execution_step"]fn domain_execution_step(state:DomainExecutionCursor,facts:DomainExecutionFacts)->DomainExecutionStep;
- #[link_name="bootstrap.call_execution::domain_write_step"]fn domain_write_step(state:DomainExecutionCursor,facts:DomainWriteFacts)->DomainWriteStep;
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainExecutionPhase { Start, Elements, Expanded }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainExecutionNeed { Elements, Expand, InvalidLength, InvalidPrefix, Failed, Complete }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum DomainAction {
+    Contracts, Lengths, LengthPair, Requirements, ProveElements, Prefix, Source,
+    Compiled, Argument, Segment, SegmentFacts, Writes, BeginWrite, WriteRegion,
+    Outputs, Output, Publish, Guarantees, Guarantee, Enter, Proved, Leave, Grants, Grant,
 }
-fn domain_write(
- program:&Program,facts:&mut prefix::Facts,bindings:&[usize],elements:&prefix::ElementProofs,logical:usize,written:&BTreeSet<(u32,u32)>,
-)->usize{
- let binding=bindings[logical];let proof=elements.get(&logical);let mut output=None;let mut regions=written.iter();
- let mut cursor=DomainExecutionCursor{index:0,phase:0};let control=DomainWriteFacts{regions:written.len()as u64,output:u32::from(proof.is_some())};
- loop{let step=unsafe{domain_write_step(cursor,DomainWriteFacts{..control})};cursor=step.cursor;match step.need{
-  DomainWriteNeed::Proof=>output=Some(proof.unwrap().element_facts(|target|bounds::Proof::default().with_domains(Domains::from([IndexDomain::Data(bindings[target])])))),
-  DomainWriteNeed::Region=>{let &(start,end)=regions.next().unwrap();facts.written(program,binding,start,end,output.as_ref());},
-  DomainWriteNeed::Complete=>return binding,
- }}
+
+#[derive(Default)]
+#[repr(C)]
+struct DomainExecutionFacts { items: u64, regions: u64, stage: u64, segment_start: u64, domain: u64, count: u64 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.call_execution::advance_domain_execution"]
+    fn advance_domain_execution(
+        phase: &mut DomainExecutionPhase, compiled: u32, facts: &mut DomainExecutionFacts, context: *mut c_void,
+        apply: unsafe extern "C" fn(*mut c_void, DomainAction, u64, &mut DomainExecutionFacts) -> u32,
+    ) -> DomainExecutionNeed;
 }
+
+unsafe extern "C" fn apply_domain_execution<F>(
+    context: *mut c_void, action: DomainAction, index: u64, facts: &mut DomainExecutionFacts,
+) -> u32
+where F: FnMut(DomainAction, usize, &mut DomainExecutionFacts) -> Result<u32> {
+    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
+    match apply(action, index as usize, facts) {
+        Ok(value) => value,
+        Err(diagnostic) => { *error = Some(diagnostic); 0 }
+    }
+}
+
+fn run_domain_execution<F>(
+    phase: &mut DomainExecutionPhase, compiled: u32, facts: &mut DomainExecutionFacts, apply: F,
+) -> Result<DomainExecutionNeed>
+where F: FnMut(DomainAction, usize, &mut DomainExecutionFacts) -> Result<u32> {
+    let mut context = (apply, None);
+    let need = unsafe { advance_domain_execution(phase, compiled, facts,
+        std::ptr::from_mut(&mut context).cast(), apply_domain_execution::<F>) };
+    if matches!(need, DomainExecutionNeed::Failed) { Err(context.1.unwrap()) } else { Ok(need) }
+}
+
 pub(super) async fn execute_domain_call(
- world:&World,caller:&crate::generics::Instance,instance:&crate::generics::Instance,mut child:BTreeMap<String,Root>,
- program:&mut Program,stack:&mut Vec<String>,boundary:&mut bool,facts:&mut prefix::Facts,calls:&mut Vec<DomainCall>,
- path:&Arc<[DomainSite]>,functions:&mut native_function::Module,scopes:&mut BTreeMap<usize,RangeContext>,span:Span,call_span:Span,
-)->Result<()>{
- let d=&caller.definition;let callee=&instance.definition;
- let mut cursor=DomainExecutionCursor{index:0,phase:0};
- let mut control=DomainExecutionFacts{items:0,compiled:u32::from(callee.compiled.is_some()),present:0,valid:0,stage:0,segment_start:0,domain:0,count:0};
- let mut contracts=None;let mut lengths=None;let mut required=None;let mut elements=None;
- let mut context=None;let mut child_path=None;let mut contract:Option<crate::module::domain::Interface>=None;
- let mut parameters=None;let mut bindings=Vec::new();
- let mut stage=0;let mut segment_start=0;let mut prefix_guarantees=Vec::new();let mut element_guarantees=Vec::new();
- let mut writes=None;let mut write_regions=BTreeMap::new();let mut outputs=None;let mut output:Option<crate::module::domain::Output>=None;
- let mut arguments=Vec::new();let mut guarantees:Option<Vec<PrefixRelation>>=None;let mut grants=None;
- loop{let step=unsafe{domain_execution_step(cursor,DomainExecutionFacts{..control})};cursor=step.cursor;match step.need{
-  DomainExecutionNeed::Contracts=>contracts=Some(instance.contracts().collect::<Vec<_>>()),
-  DomainExecutionNeed::Lengths=>{let values=contracts::root_lengths(&child,callee,contracts.as_ref().unwrap())?;control.items=values.len()as u64;lengths=Some(values.into_iter());},
-  DomainExecutionNeed::LengthPair=>{let(left,right)=lengths.as_mut().unwrap().next().unwrap();control.valid=u32::from(program.same_length(left,right));},
-  DomainExecutionNeed::InvalidLength=>return d.source.fail(span,"B226","整域调用前未证明same_length数据集长度关系"),
-  DomainExecutionNeed::Requirements=>{lengths.take();let values=prefix::requirements(program,&child,callee,contracts.as_ref().unwrap())?;control.items=values.len()as u64;required=Some(values);},
-  DomainExecutionNeed::Elements=>elements=Some(unsafe{world.call(prefix::element_requirements(world,&program.buffers,&child,instance,contracts.as_ref().unwrap())).await}?),
-  DomainExecutionNeed::ProveElements=>{facts.prove_elements(program,elements.as_ref().unwrap(),&d.source,span)?;elements.take();},
-  DomainExecutionNeed::Prefix=>{let relation=&required.as_ref().unwrap()[cursor.index as usize];prefix::prove(facts,program,relation.domain,relation.count,&d.source,span)?;},
-  DomainExecutionNeed::Source=>{
-   let(origin,source_context)=d.syntax_context(Some(&caller.name));let mut next=path.to_vec();
-   next.push(DomainSite{origin:origin.clone(),instance:source_context.instance.clone(),span:call_span,target:Arc::from(instance.name.as_str()),transition:if control.compiled!=0{DomainTransition::Compiled}else{DomainTransition::Expanded}});
-   child_path=Some(Arc::<[DomainSite]>::from(next));context=Some((origin,source_context));
-  },
-  DomainExecutionNeed::Compiled=>{
-   contracts.take();required.take();
-   use crate::module::codec::Decode;
-   let target=if callee.function.target()==Target::Gpu{Target::Gpu}else{Target::Cpu};let symbol=crate::module::domain::symbol(&instance.name,target);
-   let bytes=callee.compiled.as_ref().unwrap().get(&symbol).ok_or_else(||Diagnostic{source:d.source.clone(),span,code:"B270",message:format!("缺少已编译整域入口合同 {symbol}")})?;
-   contract=Some(native_function::Contract::from_bytes(bytes).map_err(|error|Diagnostic{source:d.source.clone(),span,code:"B270",message:error.to_string()})?.domain.ok_or_else(||Diagnostic{source:d.source.clone(),span,code:"B270",message:format!("入口 {symbol} 不是整域合同")})?);
-   let declared=callee.function.params();
-   control.items=declared.len()as u64;
-   arguments=Vec::with_capacity(declared.len());
-   parameters=Some(declared.into_iter());
-  },
-  DomainExecutionNeed::Argument=>{
-   let parameter=parameters.as_mut().unwrap().next().unwrap();
-   let argument=child.remove(parameter.name()).unwrap();
-   if let Root::Data(index,_) = &argument {
-    bindings.push(*index);
-   }
-   arguments.push(argument);
-  },
-  DomainExecutionNeed::Segment=>{parameters.take();stage=program.stages.len();segment_start=calls.last().map_or(0,|call|call.stage);control.stage=stage as u64;control.segment_start=segment_start as u64;},
-  DomainExecutionNeed::SegmentFacts=>{
-   write_regions=Program::stage_write_regions(&program.stages[segment_start..stage]);
-   prefix_guarantees=facts.relations();
-   element_guarantees=facts.element_facts(program,Some(&write_regions));
-  },
-  DomainExecutionNeed::Writes=>{let values=std::mem::take(&mut contract.as_mut().unwrap().write_regions);control.items=values.len()as u64;writes=Some(values.into_iter());},
-  DomainExecutionNeed::Write=>{
-   let(logical,written)=writes.as_mut().unwrap().next().unwrap();let binding=domain_write(program,facts,&bindings,&contract.as_ref().unwrap().elements,logical,&written);
-   write_regions.entry(binding).or_insert_with(BTreeSet::new).extend(written);
-  },
-  DomainExecutionNeed::Outputs=>{writes.take();let values=std::mem::take(&mut contract.as_mut().unwrap().outputs);control.items=values.len()as u64;outputs=Some(values.into_iter());},
-  DomainExecutionNeed::Output=>{let mut value=outputs.as_mut().unwrap().next().unwrap();value.binding=bindings[value.binding];control.present=u32::from(value.domain.is_some());output=Some(value);},
-  DomainExecutionNeed::OutputDomain=>{let value=output.as_mut().unwrap();value.domain=Some(bindings[value.domain.unwrap()]);},
-  DomainExecutionNeed::AppendOutput=>facts.outputs.push(output.take().unwrap()),
-  DomainExecutionNeed::Publish=>{
-   outputs.take();
-   let(origin,source_context)=context.take().unwrap();let child_path=child_path.take().unwrap();
-   calls.push(DomainCall{stage,instance:instance.clone(),arguments:std::mem::take(&mut arguments),write_regions:std::mem::take(&mut write_regions),element_guarantees:std::mem::take(&mut element_guarantees),element_requirements:Vec::new(),prefix_guarantees:std::mem::take(&mut prefix_guarantees),prefix_requirements:Vec::new(),source:origin.map(|origin|Arc::new(SourceSite{origin,context:Arc::new(SourceContext{domain_path:child_path,..(*source_context).clone()}),span:call_span,syntax:SourceSyntax::Expression}))});
-   *boundary=true;
-  },
-  DomainExecutionNeed::Guarantees=>{let values=contract.take().unwrap().prefix_guarantees;control.items=values.len()as u64;guarantees=Some(values);},
-  DomainExecutionNeed::Guarantee=>{let relation=&mut guarantees.as_mut().unwrap()[cursor.index as usize];relation.domain=bindings[relation.domain];relation.count.binding=bindings[relation.count.binding];control.domain=relation.domain as u64;control.count=relation.count.binding as u64;},
-  DomainExecutionNeed::InvalidPrefix=>return d.source.fail(call_span,"B192","前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
-  DomainExecutionNeed::Enter=>{let requirements=required.take().unwrap();facts.enter(&requirements);context.take();},
-  DomainExecutionNeed::Expand=>{unsafe{world.call(expand_program(world,instance,&mut child,program,stack,boundary,facts,calls,child_path.take().unwrap(),functions,scopes)).await}?;},
-  DomainExecutionNeed::Proved=>{guarantees=Some(prefix::proved_inline_guarantees(program,&child,callee,contracts.as_ref().unwrap(),facts)?);contracts.take();},
-  DomainExecutionNeed::Leave=>facts.leave(),
-  DomainExecutionNeed::Grants=>{let values=guarantees.take().unwrap();control.items=values.len()as u64;grants=Some(values.into_iter());},
-  DomainExecutionNeed::Grant=>facts.grant(grants.as_mut().unwrap().next().unwrap()),
-  DomainExecutionNeed::Complete=>return Ok(()),
- }}
+    world: &World, caller: &crate::generics::Instance, instance: &crate::generics::Instance, mut child: BTreeMap<String, Root>,
+    program: &mut Program, stack: &mut Vec<String>, boundary: &mut bool, facts: &mut prefix::Facts, calls: &mut Vec<DomainCall>,
+    path: &Arc<[DomainSite]>, functions: &mut native_function::Module, scopes: &mut BTreeMap<usize, RangeContext>, span: Span, call_span: Span,
+) -> Result<()> {
+    let d = &caller.definition;
+    let callee = &instance.definition;
+    let compiled = u32::from(callee.compiled.is_some());
+    let mut phase = DomainExecutionPhase::Start;
+    let mut control = DomainExecutionFacts::default();
+    let mut contracts: Option<Vec<FunctionContract>> = None;
+    let mut lengths = None;
+    let mut required: Option<Vec<PrefixRelation>> = None;
+    let mut elements: Option<Vec<crate::ir::ElementFact>> = None;
+    let mut context = None;
+    let mut child_path = None;
+    let mut contract: Option<crate::module::domain::Interface> = None;
+    let mut parameters = None;
+    let mut bindings: Vec<usize> = Vec::new();
+    let mut prefix_guarantees = Vec::new();
+    let mut element_guarantees = Vec::new();
+    let mut writes = None;
+    let mut write_regions = BTreeMap::new();
+    let mut regions = None;
+    let mut write_binding = 0;
+    let mut write_output: Option<bounds::Proof> = None;
+    let mut outputs = None;
+    let mut arguments = Vec::new();
+    let mut guarantees: Option<Vec<PrefixRelation>> = None;
+    let mut grants = None;
+
+    loop {
+        let need = run_domain_execution(&mut phase, compiled, &mut control, |action, index, control| {
+            match action {
+                DomainAction::Contracts => contracts = Some(instance.contracts().collect()),
+                DomainAction::Lengths => {
+                    let values = contracts::root_lengths(&child, callee, contracts.as_ref().unwrap())?;
+                    control.items = values.len() as u64;
+                    lengths = Some(values.into_iter());
+                }
+                DomainAction::LengthPair => {
+                    let (left, right) = lengths.as_mut().unwrap().next().unwrap();
+                    return Ok(u32::from(program.same_length(left, right)));
+                }
+                DomainAction::Requirements => {
+                    lengths.take();
+                    let values = prefix::requirements(program, &child, callee, contracts.as_ref().unwrap())?;
+                    control.items = values.len() as u64;
+                    required = Some(values);
+                }
+                DomainAction::ProveElements => {
+                    facts.prove_elements(program, elements.as_ref().unwrap(), &d.source, span)?;
+                    elements.take();
+                }
+                DomainAction::Prefix => {
+                    let relation = &required.as_ref().unwrap()[index];
+                    prefix::prove(facts, program, relation.domain, relation.count, &d.source, span)?;
+                }
+                DomainAction::Source => {
+                    let (origin, source_context) = d.syntax_context(Some(&caller.name));
+                    let mut next = path.to_vec();
+                    next.push(DomainSite {
+                        origin: origin.clone(), instance: source_context.instance.clone(), span: call_span,
+                        target: Arc::from(instance.name.as_str()),
+                        transition: if compiled != 0 { DomainTransition::Compiled } else { DomainTransition::Expanded },
+                    });
+                    child_path = Some(Arc::<[DomainSite]>::from(next));
+                    context = Some((origin, source_context));
+                }
+                DomainAction::Compiled => {
+                    contracts.take();
+                    required.take();
+                    use crate::module::codec::Decode;
+                    let target = if callee.function.target() == Target::Gpu { Target::Gpu } else { Target::Cpu };
+                    let symbol = crate::module::domain::symbol(&instance.name, target);
+                    let bytes = callee.compiled.as_ref().unwrap().get(&symbol)
+                        .ok_or_else(|| Diagnostic { source: d.source.clone(), span, code: "B270", message: format!("缺少已编译整域入口合同 {symbol}") })?;
+                    let decoded = native_function::Contract::from_bytes(bytes)
+                        .map_err(|error| Diagnostic { source: d.source.clone(), span, code: "B270", message: error.to_string() })?;
+                    contract = Some(decoded.domain.ok_or_else(|| Diagnostic {
+                        source: d.source.clone(), span, code: "B270", message: format!("入口 {symbol} 不是整域合同"),
+                    })?);
+                    let declared = callee.function.params();
+                    control.items = declared.len() as u64;
+                    arguments = Vec::with_capacity(declared.len());
+                    parameters = Some(declared.into_iter());
+                }
+                DomainAction::Argument => {
+                    let parameter = parameters.as_mut().unwrap().next().unwrap();
+                    let argument = child.remove(parameter.name()).unwrap();
+                    if let Root::Data(index, _) = &argument { bindings.push(*index); }
+                    arguments.push(argument);
+                }
+                DomainAction::Segment => {
+                    parameters.take();
+                    control.stage = program.stages.len() as u64;
+                    control.segment_start = calls.last().map_or(0, |call| call.stage) as u64;
+                }
+                DomainAction::SegmentFacts => {
+                    write_regions = Program::stage_write_regions(&program.stages[control.segment_start as usize..control.stage as usize]);
+                    prefix_guarantees = facts.relations();
+                    element_guarantees = facts.element_facts(program, Some(&write_regions));
+                }
+                DomainAction::Writes => {
+                    let values = std::mem::take(&mut contract.as_mut().unwrap().write_regions);
+                    control.items = values.len() as u64;
+                    writes = Some(values.into_iter());
+                }
+                DomainAction::BeginWrite => {
+                    let (logical, written) = writes.as_mut().unwrap().next().unwrap();
+                    let contract = contract.as_ref().unwrap();
+                    write_binding = bindings[logical];
+                    write_regions.entry(write_binding).or_default();
+                    write_output = contract.elements.get(&logical).map(|proof| {
+                        proof.element_facts(|target| bounds::Proof::default().with_domains(Domains::from([IndexDomain::Data(bindings[target])])))
+                    });
+                    control.regions = written.len() as u64;
+                    regions = Some(written.into_iter());
+                }
+                DomainAction::WriteRegion => {
+                    let (start, end) = regions.as_mut().unwrap().next().unwrap();
+                    facts.written(program, write_binding, start, end, write_output.as_ref());
+                    write_regions.entry(write_binding).or_default().insert((start, end));
+                }
+                DomainAction::Outputs => {
+                    writes.take();
+                    regions.take();
+                    write_output.take();
+                    let values = std::mem::take(&mut contract.as_mut().unwrap().outputs);
+                    control.items = values.len() as u64;
+                    outputs = Some(values.into_iter());
+                }
+                DomainAction::Output => {
+                    let mut value = outputs.as_mut().unwrap().next().unwrap();
+                    value.binding = bindings[value.binding];
+                    value.domain = value.domain.map(|domain| bindings[domain]);
+                    facts.outputs.push(value);
+                }
+                DomainAction::Publish => {
+                    outputs.take();
+                    let (origin, source_context) = context.take().unwrap();
+                    let child_path = child_path.take().unwrap();
+                    calls.push(DomainCall {
+                        stage: control.stage as usize, instance: instance.clone(), arguments: std::mem::take(&mut arguments),
+                        write_regions: std::mem::take(&mut write_regions), element_guarantees: std::mem::take(&mut element_guarantees),
+                        element_requirements: Vec::new(), prefix_guarantees: std::mem::take(&mut prefix_guarantees),
+                        prefix_requirements: Vec::new(),
+                        source: origin.map(|origin| Arc::new(SourceSite {
+                            origin, context: Arc::new(SourceContext { domain_path: child_path, ..(*source_context).clone() }),
+                            span: call_span, syntax: SourceSyntax::Expression,
+                        })),
+                    });
+                    *boundary = true;
+                }
+                DomainAction::Guarantees => {
+                    let values = contract.take().unwrap().prefix_guarantees;
+                    control.items = values.len() as u64;
+                    guarantees = Some(values);
+                }
+                DomainAction::Guarantee => {
+                    let relation = &mut guarantees.as_mut().unwrap()[index];
+                    relation.domain = bindings[relation.domain];
+                    relation.count.binding = bindings[relation.count.binding];
+                    control.domain = relation.domain as u64;
+                    control.count = relation.count.binding as u64;
+                }
+                DomainAction::Enter => {
+                    let requirements = required.take().unwrap();
+                    facts.enter(&requirements);
+                    context.take();
+                }
+                DomainAction::Proved => {
+                    guarantees = Some(prefix::proved_inline_guarantees(program, &child, callee, contracts.as_ref().unwrap(), facts)?);
+                    contracts.take();
+                }
+                DomainAction::Leave => facts.leave(),
+                DomainAction::Grants => {
+                    let values = guarantees.take().unwrap();
+                    control.items = values.len() as u64;
+                    grants = Some(values.into_iter());
+                }
+                DomainAction::Grant => facts.grant(grants.as_mut().unwrap().next().unwrap()),
+            }
+            Ok(1)
+        })?;
+        match need {
+            DomainExecutionNeed::Elements => {
+                elements = Some(unsafe {
+                    world.call(prefix::element_requirements(world, &program.buffers, &child, instance, contracts.as_ref().unwrap())).await
+                }?);
+            }
+            DomainExecutionNeed::Expand => {
+                unsafe {
+                    world.call(expand_program(world, instance, &mut child, program, stack, boundary, facts, calls,
+                        child_path.take().unwrap(), functions, scopes)).await
+                }?;
+            }
+            DomainExecutionNeed::InvalidLength => return d.source.fail(span, "B226", "整域调用前未证明same_length数据集长度关系"),
+            DomainExecutionNeed::InvalidPrefix => return d.source.fail(call_span, "B192", "前缀域约束需要独立形状 1 资源中的 u32 计数字段"),
+            DomainExecutionNeed::Complete => return Ok(()),
+            DomainExecutionNeed::Failed => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
 }

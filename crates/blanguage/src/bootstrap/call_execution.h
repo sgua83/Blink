@@ -43,30 +43,40 @@ extern "C" InlineNeed advance_inline(inout InlineCursor cursor, inout InlineFact
 extern "C" u32 environment_plain(address iterator,u32 facts,EnvironmentHost host) on cpu requires nonzero(host.next) requires nonzero(host.borrows) requires nonzero(host.owns) requires nonzero(host.facts);
 extern "C" u32 keep_position(address iterator,address position,PositionHost host) on cpu requires nonzero(host.next);
 
-struct DomainParameterCursor {u64 index;u32 phase;u32 alias_conflict;};
-struct DomainParameterFacts {u64 parameters;ArgumentKind argument;CallAccess access;CallAccess actual_access;u32 dataset;u32 acceleration;u32 counted;u32 same;u32 present;Count expected_count;Count actual_count;CallAccess previous;};
-enum DomainParameterNeed:u32 {Parameter=0;Texture=1;InvalidTexture=2;InvalidAcceleration=3;DatasetType=4;InvalidDataset=5;Shape=6;InvalidShape=7;InvalidAccess=8;ValueType=9;InvalidValue=10;BindData=11;BindRoot=12;InvalidAlias=13;Complete=14;};
-struct DomainParameterStep {DomainParameterCursor cursor;DomainParameterNeed need;};
-extern "C" DomainParameterStep domain_parameter_step(DomainParameterCursor state,DomainParameterFacts facts) on cpu;
+enum DomainParameterPhase:u32 { Start=0; Inspect=1; Texture=2; Dataset=3; Shape=4; Value=5; };
+struct DomainParameterCursor { u64 index; DomainParameterPhase phase; u32 alias_conflict; };
+struct DomainParameterFacts {
+    ArgumentKind argument; CallAccess access; CallAccess actual_access;
+    u32 dataset; u32 acceleration; u32 counted; u32 same; u32 present;
+    Count expected_count; Count actual_count; CallAccess previous;
+};
+enum DomainParameterNeed:u32 {
+    Parameter=0; Texture=1; DatasetType=2; ValueType=3; Shape=4; InvalidTexture=5; InvalidAcceleration=6;
+    InvalidDataset=7; InvalidShape=8; InvalidAccess=9; InvalidValue=10; InvalidAlias=11; Complete=12;
+};
+enum DomainBinding:u32 { Root=0; Dataset=1; };
+extern "C" DomainParameterNeed bind_domain_parameters(inout DomainParameterCursor cursor, u64 count,
+    inout DomainParameterFacts facts, address context, cfn<void,address,DomainBinding,inout<DomainParameterFacts>> bind)
+    on cpu requires nonzero(bind);
 
-struct DomainCallCursor {u64 index;u32 phase;};
-struct DomainCallFacts {u64 arguments;u64 parameters;u32 domain;CallTarget target;CallTarget callee_target;};
-enum DomainCallNeed:u32 {InvalidDomain=0;InvalidCount=1;InvalidTarget=2;Argument=3;Specialize=4;Bind=5;};
-struct DomainCallStep {DomainCallCursor cursor;DomainCallNeed need;};
-enum DomainInstanceNeed:u32 {Actuals=0;Explicit=1;Specialize=2;Complete=3;};
-extern "C" DomainCallStep domain_call_step(DomainCallCursor state,DomainCallFacts facts) on cpu;
-extern "C" DomainInstanceNeed domain_instance_step(inout Phase cursor,u32 explicit) on cpu;
-extern "C" void domain_actuals(u64 count,address context,cfn<void,address,u64> append) on cpu requires nonzero(append);
+enum DomainCallPhase:u32 { Start=0; Root=1; Specialize=2; Bind=3; };
+struct DomainCallCursor { u64 index; DomainCallPhase phase; };
+struct DomainCallFacts { u64 arguments; u64 parameters; u32 domain; CallTarget target; CallTarget callee_target; u32 explicit; };
+enum DomainCallNeed:u32 { InvalidDomain=0; InvalidCount=1; InvalidTarget=2; Argument=3; Explicit=4; Specialize=5; Bind=6; };
+extern "C" DomainCallNeed prepare_domain_call(inout DomainCallCursor cursor, DomainCallFacts facts) on cpu;
+extern "C" void domain_actuals(u64 count, address context, cfn<void,address,u64> append) on cpu requires nonzero(append);
 
-struct DomainExecutionCursor {u64 index;u32 phase;};
-struct DomainExecutionFacts {u64 items;u32 compiled;u32 present;u32 valid;u64 stage;u64 segment_start;u64 domain;u64 count;};
-enum DomainExecutionNeed:u32 {Contracts=0;Lengths=1;LengthPair=2;InvalidLength=3;Requirements=4;Elements=5;ProveElements=6;Prefix=7;Source=8;Compiled=9;Argument=10;Segment=11;SegmentFacts=12;Writes=13;Write=14;Outputs=15;Output=16;OutputDomain=17;AppendOutput=18;Publish=19;Guarantees=20;Guarantee=21;InvalidPrefix=22;Enter=23;Expand=24;Proved=25;Leave=26;Grants=27;Grant=28;Complete=29;};
-struct DomainExecutionStep {DomainExecutionCursor cursor;DomainExecutionNeed need;};
-extern "C" DomainExecutionStep domain_execution_step(DomainExecutionCursor state,DomainExecutionFacts facts) on cpu;
-struct DomainWriteFacts {u64 regions;u32 output;};
-enum DomainWriteNeed:u32 {Proof=0;Region=1;Complete=2;};
-struct DomainWriteStep {DomainExecutionCursor cursor;DomainWriteNeed need;};
-extern "C" DomainWriteStep domain_write_step(DomainExecutionCursor state,DomainWriteFacts facts) on cpu;
+enum DomainExecutionPhase:u32 { Start=0; Elements=1; Expanded=2; };
+enum DomainExecutionNeed:u32 { Elements=0; Expand=1; InvalidLength=2; InvalidPrefix=3; Failed=4; Complete=5; };
+enum DomainAction:u32 {
+    Contracts=0; Lengths=1; LengthPair=2; Requirements=3; ProveElements=4; Prefix=5; Source=6;
+    Compiled=7; Argument=8; Segment=9; SegmentFacts=10; Writes=11; BeginWrite=12; WriteRegion=13;
+    Outputs=14; Output=15; Publish=16; Guarantees=17; Guarantee=18; Enter=19; Proved=20; Leave=21; Grants=22; Grant=23;
+};
+struct DomainExecutionFacts { u64 items; u64 regions; u64 stage; u64 segment_start; u64 domain; u64 count; };
+extern "C" DomainExecutionNeed advance_domain_execution(inout DomainExecutionPhase phase, u32 compiled,
+    inout DomainExecutionFacts facts, address context, cfn<u32,address,DomainAction,u64,inout<DomainExecutionFacts>> apply)
+    on cpu requires nonzero(apply);
 
 enum ContractQuery:u32 { ReadOnly=0; ReferenceWrites=1; };
 enum ContractEffectKind:u32 { End=0; Neutral=1; Ownership=2; Resource=3; Memory=4; Dataset=5; WrittenPosition=6; };
