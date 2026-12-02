@@ -182,7 +182,10 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
                 "msvc_link" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["ast_storage", "bindings", "cli", "host_sdk", "metadata", "names", "native_select", "number_text", "path_core"]
+                    &[
+                        "artifact_encoding", "ast_storage", "bindings", "cli", "export_output", "host_sdk",
+                        "metadata", "names", "native_select", "number_text", "path_core", "spirv_observation",
+                    ]
                 }
                 "dll_output" => &["type_layout", "object_emit", "unwind", "x64_instruction"],
                 "resource_factory" => &["bindings", "ir_dataflow", "object_emit", "unwind", "x64_instruction"],
