@@ -218,6 +218,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "native_resources" => &["bindings", "coff", "metadata", "names"],
                 "spirv_observation" => &["bindings"],
                 "artifact_encoding" => &["spirv_observation", "bindings", "text_core", "unicode_scalar"],
+                "cpu_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
                 "export_output" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
@@ -336,6 +337,7 @@ const MODULES: &[&str] = &[
     "spirv_envelope",
     "spirv_observation",
     "artifact_encoding",
+    "cpu_observation",
     "spirv_file",
     "static_uses",
     "native_select",

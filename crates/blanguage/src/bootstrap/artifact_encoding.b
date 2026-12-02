@@ -744,53 +744,8 @@ extern "C" X64Report encode_x64_report(address path,u64 units,u64 ip,u64 offset,
     return X64Report(EncodedBytes(output.data,output.length),X64Encoding::Ready);
 }
 
-const u64 CPU_OBSERVATION_FORMAT = 0x0000000752434c42u64;
-
-extern "C" ObservationStatus capture_cpu_observation(ObservationCapture writer) on cpu
-    requires nonzero(writer.sink.append) requires nonzero(writer.next) requires nonzero(writer.patch) {
-    let header = array<u64,2>(CPU_OBSERVATION_FORMAT,0u64);
-    writer.sink.append(writer.sink.context,address_of(header[0]),16u64);
-    u64 count = 0u64;
-    ObservationWrite state = writer.next(writer.sink.context);
-    while (state == ObservationWrite::Row) {
-        count += 1u64;
-        state = writer.next(writer.sink.context);
-    }
-    if (state == ObservationWrite::Failed) { return ObservationStatus::Failed; }
-    if (count == 0u64) { return ObservationStatus::NoImages; }
-    writer.patch(writer.sink.context,8u64,address_of(count),8u64);
-    return ObservationStatus::Ready;
-}
-
 u64 observation_byte(address bytes,u64 index) on cpu {
     return u64(unsafe_position<u8>(unsafe_address(address_bits(bytes)+index)));
-}
-
-extern "C" ObservationStatus restore_cpu_observation(EncodedBytes bytes,u64 images,ObservationRestore reader) on cpu
-    requires nonzero(reader.decode) requires nonzero(reader.verify) requires nonzero(reader.apply) {
-    if (bytes.length < 8u64) { return ObservationStatus::Unrecognized; }
-    u64 index = 0u64;
-    while (index < 8u64) {
-        let expected = (CPU_OBSERVATION_FORMAT >> (index * 8u64)) & 255u64;
-        if (observation_byte(bytes.data,index) != expected) { return ObservationStatus::Unrecognized; }
-        index += 1u64;
-    }
-    let payload = EncodedBytes(unsafe_address(address_bits(bytes.data)+8u64),bytes.length-8u64);
-    let loaded = reader.decode(reader.context,payload);
-    if (loaded.valid == 0) { return ObservationStatus::Failed; }
-    if (images == 0u64) { return ObservationStatus::NoImages; }
-    if (images != loaded.count) { return ObservationStatus::CountMismatch; }
-    index = 0u64;
-    while (index < images) {
-        if (reader.verify(reader.context,index) == 0) { return ObservationStatus::Failed; }
-        index += 1u64;
-    }
-    index = 0u64;
-    while (index < images) {
-        reader.apply(reader.context,index);
-        index += 1u64;
-    }
-    return ObservationStatus::Ready;
 }
 
 extern "C" ObservationTails cpu_observation_tails(u64 length,u64 function_end,EncodedBytes tails) on cpu {
