@@ -1,5 +1,5 @@
 //! 正式COFF对象的构建输入与最终产物复用；链接端不参与。
-use super::{identity, publish, Result};
+use super::{ArtifactProduct, Publication, Result, identity, produce};
 use crate::{file_bytes::{host_path, HostFilePart, HostWriteResult}, module::{CompiledInterface, Imports},
     object::Object, source_path::{self, UnitSpan}};
 use std::{io::Error, path::{Path, PathBuf}};
@@ -135,45 +135,50 @@ fn compile_importing(
     let source = identity::sources(&path, &root, selection,
         worker.compiler().max_parameter_bytes(), &world, &module, matches!(kind, ObjectKind::Module(_)))?;
     let runtime = !matches!(kind, ObjectKind::Module(_));
-    let mut libraries = None;
-    if output.replace_existing && let Some(bytes) = crate::object::ObjectBytes::read_optional(&artifact)? {
-        let reader = crate::object::ObjectReader::new(&bytes).map_err(error)?;
-        if let Some(bytes) = reader.build_inputs().map_err(error)? {
-            if let Some(stored) = identity::match_source(bytes, &source)? {
-                let inputs = reader.reuse_inputs().map_err(error)?;
-                if stored.matches_object(definitions, imported, inputs.imports(), || {
-                    let actual = crate::object::runtime_libraries(worker).map_err(error)?;
-                    let digest = crate::object::runtime_fingerprint(&actual);
-                    libraries = Some(actual);
-                    Ok(digest)
-                })? && let Some(object) = inputs.restore().map_err(error)? {
-                    return Ok(ObjectCompilation { object, artifact, reused: true });
-                }
+    let (object, reused) = produce(
+        &artifact, output.replace_existing, None,
+        |libraries| {
+            let Some(bytes) = crate::object::ObjectBytes::read_optional(&artifact)? else { return Ok(None); };
+            let reader = crate::object::ObjectReader::new(&bytes).map_err(error)?;
+            let Some(bytes) = reader.build_inputs().map_err(error)? else { return Ok(None); };
+            let Some(stored) = identity::match_source(bytes, &source)? else { return Ok(None); };
+            let inputs = reader.reuse_inputs().map_err(error)?;
+            if !stored.matches_object(definitions, imported, inputs.imports(), || {
+                let actual = crate::object::runtime_libraries(worker).map_err(error)?;
+                let digest = crate::object::runtime_fingerprint(&actual);
+                *libraries = Some(actual);
+                Ok(digest)
+            })? {
+                return Ok(None);
             }
-        }
-    }
-    let object = match kind {
-        ObjectKind::Module(_) => {
-            unsafe { world.run(crate::check::compile_native_module(&world, &module, requests, imported)) }?.compile_in(worker).map_err(error)?
-        }
-        ObjectKind::Application(entry) => {
-            crate::compile_world(&world, module, false, Some((crate::EntryKind::Application, entry)), None)?
-                .applications.remove(0).compile_in(worker, libraries).map_err(error)?
-        }
-        ObjectKind::Library { entry, prefix } => {
-            let compilation = crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), None)?;
-            let program = compilation.programs.first().ok_or_else(|| Error::other("DLL 编译需要无前置条件的具体 program"))?;
-            crate::dll::compile_in(worker, program, prefix, libraries).map_err(error)?
-        }
-    };
-    let native = object.archive.as_ref().filter(|_| runtime)
-        .map(|archive| crate::object::runtime_fingerprint(&archive.libraries));
-    let direct = world.build_declarations.as_ref().unwrap().borrow();
-    let declarations = super::used_declarations(&world, &direct);
-    let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
-    let stored = identity::encode(&source, &imports, native.as_ref(), &declarations);
-    let bytes = object.build_bytes(&stored).map_err(error)?;
-    crate::file_bytes::create_dir_all(artifact.parent().unwrap())?;
-    publish(&artifact, output.replace_existing, &bytes, None)?;
-    Ok(ObjectCompilation { object, artifact, reused: false })
+            Ok(inputs.restore().map_err(error)?.map(|object| ArtifactProduct { value: object, publication: None }))
+        },
+        |libraries| {
+            let object = match kind {
+                ObjectKind::Module(_) => {
+                    unsafe { world.run(crate::check::compile_native_module(&world, &module, requests, imported)) }?
+                        .compile_in(worker).map_err(error)?
+                }
+                ObjectKind::Application(entry) => {
+                    crate::compile_world(&world, module, false, Some((crate::EntryKind::Application, entry)), None)?
+                        .applications.remove(0).compile_in(worker, libraries.take()).map_err(error)?
+                }
+                ObjectKind::Library { entry, prefix } => {
+                    let compilation = crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), None)?;
+                    let program = compilation.programs.first()
+                        .ok_or_else(|| Error::other("DLL 编译需要无前置条件的具体 program"))?;
+                    crate::dll::compile_in(worker, program, prefix, libraries.take()).map_err(error)?
+                }
+            };
+            let native = object.archive.as_ref().filter(|_| runtime)
+                .map(|archive| crate::object::runtime_fingerprint(&archive.libraries));
+            let direct = world.build_declarations.as_ref().unwrap().borrow();
+            let declarations = super::used_declarations(&world, &direct);
+            let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
+            let stored = identity::encode(&source, &imports, native.as_ref(), &declarations);
+            let bytes = object.build_bytes(&stored).map_err(error)?;
+            Ok(ArtifactProduct { value: object, publication: Some(Publication { bytes, identity: None }) })
+        },
+    )?;
+    Ok(ObjectCompilation { object, artifact, reused })
 }

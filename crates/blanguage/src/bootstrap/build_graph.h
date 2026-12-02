@@ -56,14 +56,14 @@ extern "C" i32 capture_sources(address owner,CaptureSource source) on cpu
 // The returned ID names the first original provider, or the maximum u64 if absent.
 extern "C" u64 lookup_capture_provider(ProviderNames providers,NameBytes name) on cpu;
 
-enum CachedEntry : u32 { Missing = 0; Matched = 1; Relinked = 2; Failed = 3; };
-enum BuiltEntry : u32 { Fresh = 0; Reused = 1; Failed = 2; };
+enum ArtifactReuse : u32 { Missing = 0; Retain = 1; Refresh = 2; Failed = 3; };
+enum BuiltArtifact : u32 { Fresh = 0; Reused = 1; Failed = 2; };
 
-struct EntryBuildHost {
-    cfn<CachedEntry,address> cached;
+struct ArtifactProduction {
+    cfn<ArtifactReuse,address> cached;
     cfn<bool,address> generate;
     cfn<bool,address,bool> publish;
 };
 
-extern "C" BuiltEntry build_entry_image(address context,bool replace,EntryBuildHost host) on cpu
+extern "C" BuiltArtifact build_artifact(address context,bool replace,ArtifactProduction host) on cpu
     requires nonzero(host.cached) requires nonzero(host.generate) requires nonzero(host.publish);
