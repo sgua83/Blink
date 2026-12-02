@@ -1,45 +1,97 @@
 //! B controls task binding, structured start-call rewrite and actual worker entries.
-use super::{Resources,resource_prefix};
+use super::Resources;
 use crate::ast::Access;
 use crate::ir::{self,BinaryOp,Call,CallArgument,CallParameter,CallParameterKind,CallReference,CallStorage,CallTarget,Comparison,FunctionBody,IndexedSource,Inst,InstKind,Scalar,Ty,ValueCode};
-use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, ffi::c_void, ptr, vec::IntoIter};
+use std::{borrow::Cow, collections::BTreeMap, ffi::c_void, ptr, vec::IntoIter};
 mod wire{
  use std::ffi::c_void;
- #[derive(Clone,Copy)]#[repr(u32)]pub(super)enum Kind{Other=0,Start=1,Scope=2,Pair=3}
+ #[derive(Clone,Copy)]#[repr(u32)]pub(super)enum Kind{Other=0,Call=1,Scope=2,Pair=3}
  #[derive(Clone,Copy)]#[repr(u32)]pub(super)enum Role{Ordinary=0,Frame=1,ReturnSource=2,Completion=3}
- #[repr(C)]pub(super)struct BindHost {
-  pub(super) root: unsafe extern "C" fn(*mut c_void) -> u32,
-  pub(super) function: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+ #[derive(Clone, Copy)]
+ #[repr(C)]
+ pub(super) struct Text {
+  pub(super) data: *const u8,
+  pub(super) count: usize,
  }
- #[repr(C)]pub(super)struct Instruction {
+ impl Text {
+  pub(super) fn borrowed(value: &str) -> Self {
+   Self { data: value.as_ptr(), count: value.len() }
+  }
+  pub(super) const ABSENT: Self = Self { data: std::ptr::null(), count: 0 };
+  pub(super) unsafe fn as_str<'a>(self) -> &'a str {
+   unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data, self.count)) }
+  }
+ }
+ #[derive(Clone, Copy)]
+ #[repr(C)]
+ pub(super) struct AddressBook {
+  pub(super) rows: *mut c_void,
+  pub(super) names: *mut c_void,
+  pub(super) found: u32,
+ }
+ #[repr(C)]
+ pub(super) struct AddressDefinition {
+  pub(super) index: usize,
+  pub(super) name: Text,
+ }
+ #[repr(C)]
+ pub(super) struct CallSite {
+  pub(super) target: Text,
+  pub(super) input: *const super::Ty,
+  pub(super) result: *const super::Ty,
+  pub(super) worker: usize,
+  pub(super) selector: usize,
+ }
+ #[repr(C)]
+ pub(super) struct BindHost {
+  pub(super) root: unsafe extern "C" fn(*mut c_void, Text) -> u32,
+  pub(super) function: unsafe extern "C" fn(*mut c_void, usize, Text) -> u32,
+ }
+ #[repr(C)]
+ pub(super) struct Instruction {
   pub(super) kind: Kind,
   pub(super) first: *mut c_void,
   pub(super) second: *mut c_void,
  }
- #[repr(C)]pub(super)struct RewriteHost {
-  pub(super) inspect: unsafe extern "C" fn(*mut c_void, usize) -> Instruction,
-  pub(super) child: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-  pub(super) start: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> u32,
- }
- #[repr(C)]pub(super)struct ScanHost {
+ #[repr(C)]
+ pub(super) struct ScanHost {
   pub(super) ir: super::ir::dataflow::Host,
-  pub(super) address: unsafe extern "C" fn(*mut c_void, *const super::Inst),
-  pub(super) start: unsafe extern "C" fn(*mut c_void, *const super::Inst) -> u32,
+  pub(super) definition: unsafe extern "C" fn(*const super::Inst) -> AddressDefinition,
+  pub(super) call: unsafe extern "C" fn(*const super::Inst) -> CallSite,
  }
- #[repr(C)]pub(super)struct BoundStart {
+ #[derive(Clone, Copy)]
+ #[repr(C)]
+ pub(super) struct TaskKey {
+  pub(super) worker: Text,
+  pub(super) input: *const super::Ty,
+  pub(super) result: *const super::Ty,
+  pub(super) selector: Text,
+ }
+ #[allow(dead_code)] // Produced by bootstrap.task_lower.
+ #[repr(u32)]
+ pub(super) enum StartError { Input, Worker, Address, Result }
+ #[repr(C)]
+ pub(super) struct BoundStart {
   pub(super) binding: usize,
   pub(super) worker_argument: usize,
   pub(super) retained_arguments: usize,
  }
- #[repr(C)]pub(super)struct StartHost {
-  pub(super) matches: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-  pub(super) create: unsafe extern "C" fn(*mut c_void),
+ #[repr(C)]
+ pub(super) struct RewriteHost {
+  pub(super) inspect: unsafe extern "C" fn(*mut c_void, usize) -> Instruction,
+  pub(super) child: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
+  pub(super) call: unsafe extern "C" fn(*const super::Inst) -> CallSite,
+  pub(super) count: unsafe extern "C" fn(*mut c_void) -> usize,
+  pub(super) matches: unsafe extern "C" fn(*mut c_void, usize, TaskKey, usize) -> u32,
+  pub(super) create: unsafe extern "C" fn(*mut c_void, TaskKey, Text) -> u32,
+  pub(super) error: unsafe extern "C" fn(*mut c_void, StartError),
+  pub(super) start: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, BoundStart) -> u32,
  }
  #[repr(u32)]pub(super)enum BindingParameter { Frame, Value, Reference, InOut }
  #[repr(C)]pub(super)struct PositionHost {
   pub(super) parameter: unsafe extern "C" fn(*mut c_void, usize) -> BindingParameter,
-  pub(super) owned: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-  pub(super) publish: unsafe extern "C" fn(*mut c_void, usize, usize, usize, BindingParameter),
+  pub(super) field: unsafe extern "C" fn(*mut c_void, usize) -> Text,
+  pub(super) publish: unsafe extern "C" fn(*mut c_void, usize, usize, Text),
  }
  #[repr(C)]pub(super)struct EntrySpec {
   pub(super) parameters: usize,
@@ -83,24 +135,21 @@ mod wire{
  }
  unsafe extern "C"{
   #[link_name="bootstrap.task_lower::bind"]
-  pub(super) fn bind(context: *mut c_void, root: u32, functions: usize, host: BindHost) -> u32;
+  pub(super) fn bind(context: *mut c_void, root: u32, functions: usize, prefix: Text, host: BindHost) -> u32;
   #[link_name="bootstrap.task_lower::rewrite_block"]
-  pub(super) fn rewrite_block(block: *mut c_void, count: usize, context: *mut c_void, host: RewriteHost) -> u32;
-  #[link_name="bootstrap.task_lower::scan_starts"]
-  pub(super) fn scan_starts(code: super::ir::dataflow::Span, context: *mut c_void, rewrite: u32, host: ScanHost) -> u32;
-  #[link_name="bootstrap.task_lower::bind_start"]
-  pub(super) fn bind_start(context: *mut c_void, count: usize, host: StartHost) -> BoundStart;
+  pub(super) fn rewrite_block(block: *mut c_void, count: usize, context: *mut c_void, book: AddressBook, host: RewriteHost) -> u32;
+  #[link_name="bootstrap.task_lower::collect_addresses"]
+  pub(super) fn collect_addresses(code: super::ir::dataflow::Span, registers: usize, host: ScanHost) -> AddressBook;
+  #[link_name="bootstrap.task_lower::release_addresses"]
+  pub(super) fn release_addresses(book: AddressBook);
   #[link_name="bootstrap.task_lower::bind_positions"]
-  pub(super) fn bind_positions(context: *mut c_void, fields: usize, parameters: usize, first: usize, host: PositionHost);
+  pub(super) fn bind_positions(context: *mut c_void, fields: usize, parameters: usize, first: usize, prefix: Text, host: PositionHost);
   #[link_name="bootstrap.task_lower::emit_entry"]
   pub(super) fn emit_entry(context: *mut c_void, spec: EntrySpec, host: EntryHost) -> EntryStatus;
  }
 }
 use wire as w;
 struct TaskBinding{worker:String,input:Ty,index:usize,entry:FunctionBody,selector:Option<String>}
-fn is_start(call: &Call) -> bool {
- matches!(&call.target, CallTarget::External(name) if name.symbol == "blink_task_start")
-}
 fn parameter(ty:&CallParameter)->(&Ty,Option<Access>){match &ty.kind{CallParameterKind::Value(ty)=>(ty,None),CallParameterKind::Reference{ty,access}=>(ty,Some(*access))}}
 pub(crate) enum NativeFunction<'a> {
  Borrowed(&'a FunctionBody),
@@ -127,12 +176,11 @@ struct TaskBindingInput<'a, 'src> {
  imports: &'a BTreeMap<String, Vec<u8>>,
  types: TaskTypes,
  tasks: Vec<TaskBinding>,
- symbol: String,
  error: Option<&'static str>,
 }
 
 pub(crate) fn prepare_functions<'src>(
- module: &str,
+ prefix: &str,
  root: Option<&mut Cow<'src, ValueCode>>,
  definitions: &'src [FunctionBody],
  imports: &BTreeMap<String, Vec<u8>>,
@@ -148,103 +196,107 @@ pub(crate) fn prepare_functions<'src>(
  let mut input = TaskBindingInput {
   root, definitions, jobs: &mut jobs, imports,
   types: TaskTypes { original_count: resources.types.len(), added: Vec::new() },
-  tasks: Vec::new(), symbol: format!("{}_task_start", resource_prefix(module)), error: None,
+  tasks: Vec::new(), error: None,
  };
  let host = w::BindHost { root: bind_root, function: bind_function };
- unsafe { w::bind(ptr::from_mut(&mut input).cast(), has_root, count, host) };
+ unsafe { w::bind(ptr::from_mut(&mut input).cast(), has_root, count, w::Text::borrowed(prefix), host) };
  if let Some(error) = input.error { return Err(error); }
  let TaskBindingInput { types, tasks, .. } = input;
  jobs.extend(tasks.into_iter().map(|task| NativeFunction::Owned(Box::new(task.entry))));
  Ok((jobs, types.added))
 }
 
-#[derive(Default)]
-struct TaskScan<'a> {
- definitions: Vec<(usize, &'a str)>,
- requested: BTreeSet<usize>,
-}
-
-unsafe extern "C" fn scan_address(context: *mut c_void, instruction: *const Inst) {
- let scan = unsafe { &mut *context.cast::<TaskScan<'_>>() };
- let InstKind::FunctionAddress(reg, CallTarget::Defined(name)) = &unsafe { &*instruction }.kind else {
+unsafe extern "C" fn address_definition(instruction: *const Inst) -> w::AddressDefinition {
+ let InstKind::FunctionAddress(index, CallTarget::Defined(name)) = &unsafe { &*instruction }.kind else {
   unsafe { std::hint::unreachable_unchecked() }
  };
- scan.definitions.push((*reg, name));
+ w::AddressDefinition { index: *index, name: w::Text::borrowed(name) }
 }
 
-unsafe extern "C" fn scan_start(context: *mut c_void, instruction: *const Inst) -> u32 {
- let InstKind::Call(call) = &unsafe { &*instruction }.kind else {
-  unsafe { std::hint::unreachable_unchecked() }
- };
- if !is_start(call) { return 0; }
- let scan = unsafe { &mut *context.cast::<TaskScan<'_>>() };
- scan.requested.extend([task_register(call, 2), task_register(call, 4)].into_iter().flatten());
- 1
-}
-
-fn task_register(call: &Call, index: usize) -> Option<usize> {
- match call.arguments.get(index)? {
-  CallArgument::Value { values, .. } => values.first().copied(),
-  _ => None,
+fn task_register(call: &Call, index: usize) -> usize {
+ match call.arguments.get(index) {
+  Some(CallArgument::Value { values, .. }) => values.first().copied().unwrap_or(usize::MAX),
+  _ => usize::MAX,
  }
 }
 
-fn task_addresses(code: &[Inst]) -> Option<BTreeMap<usize, String>> {
- let mut scan = TaskScan::default();
- let host = w::ScanHost { ir: ir::dataflow::HOST, address: scan_address, start: scan_start };
- // The scan only borrows from this original code. Selected names become owned
- // before the mutable rewrite starts, including when the original code is moved.
- let found = unsafe { w::scan_starts(ir::dataflow::Span::slice(code), ptr::from_mut(&mut scan).cast(), 1, host) };
- if found == 0 { return None; }
- Some(scan.definitions.into_iter().rev()
-  .filter(|(reg, _)| scan.requested.remove(reg))
-  .map(|(reg, name)| (reg, name.to_owned())).collect())
+unsafe extern "C" fn call_site(instruction: *const Inst) -> w::CallSite {
+ let InstKind::Call(call) = &unsafe { &*instruction }.kind else {
+  unsafe { std::hint::unreachable_unchecked() }
+ };
+ let target = match &call.target {
+  CallTarget::External(name) => w::Text::borrowed(&name.symbol),
+  _ => w::Text::ABSENT,
+ };
+ let input = match call.arguments.get(1) {
+  Some(CallArgument::Reference { ty, .. }) => ptr::from_ref(ty),
+  _ => ptr::null(),
+ };
+ w::CallSite {
+  target, input, result: call.result.as_ref().map_or(ptr::null(), ptr::from_ref),
+  worker: task_register(call, 2), selector: task_register(call, 4),
+ }
 }
 
-unsafe extern "C" fn bind_root(context: *mut c_void) -> u32 {
+struct TaskAddresses(w::AddressBook);
+
+impl Drop for TaskAddresses {
+ fn drop(&mut self) {
+  unsafe { w::release_addresses(self.0) };
+ }
+}
+
+fn task_addresses(body: &ValueCode) -> Option<TaskAddresses> {
+ let host = w::ScanHost { ir: ir::dataflow::HOST, definition: address_definition, call: call_site };
+ let addresses = unsafe { w::collect_addresses(ir::dataflow::Span::slice(&body.code), body.registers.len(), host) };
+ (addresses.found != 0).then_some(TaskAddresses(addresses))
+}
+
+unsafe extern "C" fn bind_root(context: *mut c_void, symbol: w::Text) -> u32 {
  let input = unsafe { &mut *context.cast::<TaskBindingInput<'_, '_>>() };
  let body = input.root.as_deref_mut().unwrap();
- let Some(addresses) = task_addresses(&body.code) else { return 0; };
+ let Some(addresses) = task_addresses(body) else { return 0; };
  let result = bind_task_entries(body.to_mut(), &addresses, input.definitions, input.imports,
-                                &mut input.types, &mut input.tasks, &input.symbol);
+                                &mut input.types, &mut input.tasks, unsafe { symbol.as_str() });
  input.error = result.err();
  u32::from(input.error.is_some())
 }
 
-unsafe extern "C" fn bind_function(context: *mut c_void, index: usize) -> u32 {
+unsafe extern "C" fn bind_function(context: *mut c_void, index: usize, symbol: w::Text) -> u32 {
  let input = unsafe { &mut *context.cast::<TaskBindingInput<'_, '_>>() };
  let definition = &input.definitions[index];
- let Some(addresses) = task_addresses(&definition.body.code) else { return 0; };
+ let Some(addresses) = task_addresses(&definition.body) else { return 0; };
  let mut function = Box::new(definition.clone());
  let result = bind_task_entries(&mut function.body, &addresses, input.definitions, input.imports,
-                                &mut input.types, &mut input.tasks, &input.symbol);
+                                &mut input.types, &mut input.tasks, unsafe { symbol.as_str() });
  input.error = result.err();
  if input.error.is_none() { input.jobs[index] = NativeFunction::Owned(function); }
  u32::from(input.error.is_some())
 }
 
 fn bind_task_entries(
- body: &mut ValueCode, addresses: &BTreeMap<usize, String>, functions: &[FunctionBody],
+ body: &mut ValueCode, addresses: &TaskAddresses, functions: &[FunctionBody],
  imports: &BTreeMap<String, Vec<u8>>, types: &mut TaskTypes, tasks: &mut Vec<TaskBinding>, symbol: &str,
 ) -> Result<(), &'static str> {
  let mut rewrite = TaskRewrite {
   registers: &mut body.registers, addresses, functions, imports, types, tasks, symbol,
-  result: Ok(false),
+  error: None,
  };
  rewrite.block(&mut body.code);
- if rewrite.result? { crate::optimize::value_code(body); }
+ if let Some(error) = rewrite.error { return Err(error); }
+ crate::optimize::value_code(body);
  Ok(())
 }
 
 struct TaskRewrite<'a> {
  registers: &'a mut Vec<Scalar>,
- addresses: &'a BTreeMap<usize, String>,
+ addresses: &'a TaskAddresses,
  functions: &'a [FunctionBody],
  imports: &'a BTreeMap<String, Vec<u8>>,
  types: &'a mut TaskTypes,
  tasks: &'a mut Vec<TaskBinding>,
  symbol: &'a str,
- result: Result<bool, &'static str>,
+ error: Option<&'static str>,
 }
 
 struct RewriteBlock<'a> {
@@ -278,8 +330,12 @@ impl TaskRewrite<'_> {
  fn block(&mut self, code: &mut Vec<Inst>) -> u32 {
   let count = code.len();
   let mut block = RewriteBlock { code, original: None, count };
-  let host = w::RewriteHost { inspect: inspect_instruction, child: rewrite_child, start: rewrite_task_start };
-  let status = unsafe { w::rewrite_block(ptr::from_mut(&mut block).cast(), count, ptr::from_mut(self).cast(), host) };
+  let host = w::RewriteHost {
+   inspect: inspect_instruction, child: rewrite_child, call: call_site,
+   count: binding_count, matches: binding_matches, create: create_binding,
+   error: binding_error, start: rewrite_task_start,
+  };
+  let status = unsafe { w::rewrite_block(ptr::from_mut(&mut block).cast(), count, ptr::from_mut(self).cast(), self.addresses.0, host) };
   if let Some(original) = block.original {
    block.code.extend(original);
   }
@@ -295,7 +351,7 @@ unsafe extern "C" fn inspect_instruction(block: *mut c_void, index: usize) -> w:
   InstKind::Scope(body) => (w::Kind::Scope, ptr::from_mut(body).cast(), empty),
   InstKind::If { yes, no, .. } => (w::Kind::Pair, ptr::from_mut(yes).cast(), ptr::from_mut(no).cast()),
   InstKind::Loop { condition, body, .. } => (w::Kind::Pair, ptr::from_mut(condition).cast(), ptr::from_mut(body).cast()),
-  InstKind::Call(call) if is_start(call) => (w::Kind::Start, empty, empty),
+  InstKind::Call(_) => (w::Kind::Call, ptr::from_mut(inst).cast(), empty),
   _ => (w::Kind::Other, empty, empty),
  };
  w::Instruction { kind, first, second }
@@ -306,41 +362,16 @@ unsafe extern "C" fn rewrite_child(context: *mut c_void, code: *mut c_void) -> u
  rewrite.block(unsafe { &mut *code.cast::<Vec<Inst>>() })
 }
 
-unsafe extern "C" fn rewrite_task_start(context: *mut c_void, block: *mut c_void, index: usize) -> u32 {
- let rewrite = unsafe { &mut *context.cast::<TaskRewrite<'_>>() };
+unsafe extern "C" fn rewrite_task_start(
+ context: *mut c_void, block: *mut c_void, index: usize, bound: w::BoundStart,
+) -> u32 {
+ let state = unsafe { &mut *context.cast::<TaskRewrite<'_>>() };
  let block = unsafe { &mut *block.cast::<RewriteBlock<'_>>() };
- // The B traversal keeps original absolute indices while the final block grows.
  let mut instruction = block.take_start(index);
  let InstKind::Call(call) = &mut instruction.kind else { unsafe { std::hint::unreachable_unchecked() } };
- let result = lower_start(call, rewrite.registers, rewrite.addresses, rewrite.functions, rewrite.imports,
-                          rewrite.types, rewrite.tasks, rewrite.symbol, block.code);
+ rewrite_start(call, state.registers, &state.tasks[bound.binding], &bound, state.symbol, block.code);
  block.code.push(instruction);
- match result {
-  Ok(()) => { rewrite.result = Ok(true); 0 }
-  Err(error) => { rewrite.result = Err(error); 1 }
- }
-}
-
-fn lower_start(
- call: &mut Call, registers: &mut Vec<Scalar>, addresses: &BTreeMap<usize, String>,
- functions: &[FunctionBody], imports: &BTreeMap<String, Vec<u8>>, types: &mut TaskTypes,
- tasks: &mut Vec<TaskBinding>, symbol: &str, output: &mut Vec<Inst>,
-) -> Result<(), &'static str> {
- let CallArgument::Reference { ty: input, .. } = &call.arguments[1] else {
-  return Err("task start needs an actual input packet");
- };
- let reg = task_register(call, 2).ok_or("task start needs a bound worker")?;
- let worker = addresses.get(&reg).ok_or("missing actual task function address")?;
- let selector = task_register(call, 4).and_then(|reg| addresses.get(&reg)).map(String::as_str);
- let start = call.result.as_ref().ok_or("missing task start result type")?;
- let request = TaskKey { worker, input, start, selector };
- let count = tasks.len();
- let mut binding = BindingRequest { request, functions, imports, types, tasks, error: None };
- let host = w::StartHost { matches: binding_matches, create: create_binding };
- let bound = unsafe { w::bind_start(ptr::from_mut(&mut binding).cast(), count, host) };
- if let Some(error) = binding.error { return Err(error); }
- rewrite_start(call, registers, &tasks[bound.binding], &bound, symbol, output);
- Ok(())
+ 0
 }
 
 #[derive(Clone, Copy)]
@@ -351,27 +382,46 @@ struct TaskKey<'a> {
  selector: Option<&'a str>,
 }
 
-struct BindingRequest<'a> {
- request: TaskKey<'a>,
- functions: &'a [FunctionBody],
- imports: &'a BTreeMap<String, Vec<u8>>,
- types: &'a mut TaskTypes,
- tasks: &'a mut Vec<TaskBinding>,
- error: Option<&'static str>,
+impl TaskKey<'_> {
+ unsafe fn borrowed<'a>(key: w::TaskKey) -> TaskKey<'a> {
+  TaskKey {
+   worker: unsafe { key.worker.as_str() },
+   input: unsafe { &*key.input },
+   start: unsafe { &*key.result },
+   selector: (!key.selector.data.is_null()).then(|| unsafe { key.selector.as_str() }),
+  }
+ }
 }
 
-unsafe extern "C" fn binding_matches(context: *mut c_void, index: usize) -> u32 {
- let state = unsafe { &*context.cast::<BindingRequest<'_>>() };
+unsafe extern "C" fn binding_count(context: *mut c_void) -> usize {
+ unsafe { &*context.cast::<TaskRewrite<'_>>() }.tasks.len()
+}
+
+unsafe extern "C" fn binding_matches(context: *mut c_void, index: usize, key: w::TaskKey, start_offset: usize) -> u32 {
+ let state = unsafe { &*context.cast::<TaskRewrite<'_>>() };
  let task = &state.tasks[index];
- let key = state.request;
- let start = task.index - state.types.original_count + 2;
+ let key = unsafe { TaskKey::borrowed(key) };
+ let start = task.index - state.types.original_count + start_offset;
  u32::from(task.worker == key.worker && task.input == *key.input
   && state.types.added[start] == *key.start && task.selector.as_deref() == key.selector)
 }
 
-unsafe extern "C" fn create_binding(context: *mut c_void) {
- let state = unsafe { &mut *context.cast::<BindingRequest<'_>>() };
- state.error = new_binding(state.request, state.functions, state.imports, state.types, state.tasks).err();
+unsafe extern "C" fn create_binding(context: *mut c_void, key: w::TaskKey, name: w::Text) -> u32 {
+ let state = unsafe { &mut *context.cast::<TaskRewrite<'_>>() };
+ let key = unsafe { TaskKey::borrowed(key) };
+ let name = unsafe { name.as_str() }.to_owned();
+ state.error = new_binding(key, name, state.functions, state.imports, state.types, state.tasks).err();
+ u32::from(state.error.is_some())
+}
+
+unsafe extern "C" fn binding_error(context: *mut c_void, error: w::StartError) {
+ let state = unsafe { &mut *context.cast::<TaskRewrite<'_>>() };
+ state.error = Some(match error {
+  w::StartError::Input => "task start needs an actual input packet",
+  w::StartError::Worker => "task start needs a bound worker",
+  w::StartError::Address => "missing actual task function address",
+  w::StartError::Result => "missing task start result type",
+ });
 }
 
 type Signature<'a>=(Cow<'a,[CallParameter]>,Option<Cow<'a,Ty>>,bool);
@@ -399,29 +449,19 @@ unsafe extern "C" fn position_parameter(context: *mut c_void, index: usize) -> w
  }
 }
 
-unsafe extern "C" fn position_owned(context: *mut c_void, field: usize) -> u32 {
+unsafe extern "C" fn position_field(context: *mut c_void, field: usize) -> w::Text {
  let state = unsafe { &*context.cast::<PositionBinding<'_>>() };
- u32::from(state.types[state.layout].fields[field].0.starts_with(Ty::TASK_OWNED_REFERENCE_PREFIX))
+ w::Text::borrowed(&state.types[state.layout].fields[field].0)
 }
 
-unsafe extern "C" fn publish_position(
- context: *mut c_void, field: usize, parameter_index: usize, type_index: usize, kind: w::BindingParameter,
-) {
+unsafe extern "C" fn publish_position(context: *mut c_void, field: usize, parameter_index: usize, name: w::Text) {
  let state = unsafe { &mut *context.cast::<PositionBinding<'_>>() };
- let field = &mut state.types[state.layout].fields[field].0;
- let ready = field[Ty::TASK_OWNED_REFERENCE_PREFIX.len()..].split_once(':').map(|(_, offset)| offset);
- let mode = if matches!(kind, w::BindingParameter::InOut) { "inout" } else { "write" };
- let mut name = format!("{}{mode}:{type_index}", Ty::TASK_OWNED_REFERENCE_PREFIX);
- if let Some(ready) = ready {
-  name.push(':');
-  name.push_str(ready);
- }
- *field = name;
+ state.types[state.layout].fields[field].0 = unsafe { name.as_str() }.to_owned();
  state.types.push(parameter(&state.parameters[parameter_index]).0.clone());
 }
 
 fn new_binding(
- key: TaskKey<'_>, functions: &[FunctionBody], imports: &BTreeMap<String, Vec<u8>>,
+ key: TaskKey<'_>, name: String, functions: &[FunctionBody], imports: &BTreeMap<String, Vec<u8>>,
  types: &mut TaskTypes, tasks: &mut Vec<TaskBinding>,
 ) -> Result<(), &'static str> {
  let (parameters, result, fallible) = signature(key.worker, functions, imports)?;
@@ -430,7 +470,6 @@ fn new_binding(
   None => Ty::unit().task_wait_layout(),
  }.ok_or("task result layout is too large")?;
  let output = key.input.arguments.last().unwrap();
- let name = format!("{}@task{}", key.worker, tasks.len());
  let entry = task_entry(name, key.worker, &parameters, result.as_deref(), fallible, key.input, output, key.selector)?;
 
  let layout = types.added.len();
@@ -438,9 +477,9 @@ fn new_binding(
  types.added.extend([key.input.clone(), completion, key.start.clone()]);
  let first = types.original_count + types.added.len();
  let mut positions = PositionBinding { types: &mut types.added, layout, parameters: &parameters };
- let host = w::PositionHost { parameter: position_parameter, owned: position_owned, publish: publish_position };
+ let host = w::PositionHost { parameter: position_parameter, field: position_field, publish: publish_position };
  unsafe {
-  w::bind_positions(ptr::from_mut(&mut positions).cast(), key.input.fields.len(), parameters.len(), first, host);
+  w::bind_positions(ptr::from_mut(&mut positions).cast(), key.input.fields.len(), parameters.len(), first, w::Text::borrowed(Ty::TASK_OWNED_REFERENCE_PREFIX), host);
  }
  tasks.push(TaskBinding {
   worker: key.worker.into(), input: key.input.clone(), index, entry, selector: key.selector.map(str::to_owned),

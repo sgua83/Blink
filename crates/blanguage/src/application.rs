@@ -79,13 +79,13 @@ impl Unit<'_> {
             UnitKind::Application(body) => Some(Cow::Borrowed(*body)),
             UnitKind::Module { .. } => None,
         };
+        let prefix = resource_prefix(self.name);
         let (ordinary, task_types) = prepare_functions(
-            self.name, body.as_mut(), self.functions, self.imports, self.resources,
+            &prefix, body.as_mut(), self.functions, self.imports, self.resources,
         ).map_err(std::io::Error::other)?;
         let main = body.as_deref().map(native::emit_application).transpose().map_err(std::io::Error::other)?;
         let mut functions = crate::parallel::try_map(worker, ordinary, |_| (), |_, function| function.emit())
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let prefix = resource_prefix(self.name);
         let (compiled_resources, resource_code) =
             compile_resources(&prefix, self.resources, &task_types, main.is_some(), worker, libraries)?;
         let factory_entry_count = resource_code.len();
