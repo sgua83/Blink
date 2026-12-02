@@ -65,7 +65,7 @@ impl NativeImports<'_> {
         std::ptr::from_mut(&mut self.rows).cast()
     }
 
-    pub(crate) fn append_archive(self, members: &[HostMember<'_>]) -> Result<Vec<u8>> {
+    pub(crate) fn append_archive(self, members: Option<&HostMembers<'_>>) -> Result<Vec<u8>> {
         let runtime = BindingBytes::new(crate::application::RUNTIME_LIBRARY.as_bytes());
         let imports = unsafe { build_members(self.rows, runtime) };
         imports.coff_error.check()?;
@@ -75,7 +75,8 @@ impl NativeImports<'_> {
             2 => return Err("无法为原生导入成员分配内存".into()),
             code => return Err(format!("原生导入布局失败 {code}").into()),
         }
-        crate::object::library_bytes(members.iter().map(HostMember::view).chain(imports.views()))
+        let host = members.into_iter().flat_map(HostMembers::views);
+        crate::object::library_bytes(host.chain(imports.views()))
     }
 }
 

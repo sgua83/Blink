@@ -3,6 +3,7 @@ import blink.windows.coff;
 import bootstrap.metadata_read;
 import bootstrap.bindings;
 import bootstrap.coff;
+import bootstrap.archive;
 import bootstrap.native_import;
 import bootstrap.names;
 import bootstrap.build_digest;
@@ -371,7 +372,7 @@ HostBuildSection host_build_section(ReadBytes input,ReadBytes headers,u64 index,
 
 extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
 
-extern "C" void write_host_member(ReadBytes input,read HostBuildSection build,address output) on cpu {
+void write_host_member(ReadBytes input,read HostBuildSection build,address output) on cpu {
     u64 prefix=20u64+build.index*40u64;
     u64 body=prefix+40u64;
     u64 middle=build.start-body;
@@ -466,6 +467,8 @@ struct HostGroupResult {u64 count;u32 error;};
 struct HostGroupRange {u64 start;u64 count;};
 struct HostGroupState {u64 start;u64 end;u64 seen;u64 required;};
 struct HostBuffer {address rows;u64 count;u64 capacity;};
+struct HostGroupSpan {address rows;u64 count;};
+struct HostSymbolView {HostGroupSpan external;HostGroupSpan anchors;};
 struct HostSymbolStore {HostBuffer external;address anchors;};
 
 address ensure_host_symbols(inout address owner) on cpu {
@@ -478,7 +481,7 @@ address ensure_host_symbols(inout address owner) on cpu {
     return owner;
 }
 
-extern "C" void host_release_symbols(address symbols) on cpu {
+void host_release_symbols(address symbols) on cpu {
     if(symbols!=address()){
         HostSymbolStore store=unsafe_position<HostSymbolStore>(symbols);
         free(store.external.rows);
@@ -656,8 +659,7 @@ HostGroupCreate host_group_create(ObjectRows rows,address definitions,bool needs
     return HostGroupCreate(storage,0);
 }
 
-void host_group_destroy(address groups) on cpu {
-    HostGroupWork work=unsafe_position<HostGroupWork>(groups);
+void host_group_destroy(address groups,HostGroupWork work) on cpu {
     u64 section=0u64;
     while(section<work.sections){
         free(unsafe_position<HostBuffer>(host_relocation_span(work,section)).rows);
@@ -941,7 +943,7 @@ u32 host_group_rebind(HostGroupWork work,BindingBytes identity) on cpu {
     return error;
 }
 
-extern "C" HostSymbolView host_symbol_view(address symbols) on cpu {
+HostSymbolView host_symbol_view(address symbols) on cpu {
     HostGroupSpan empty=HostGroupSpan(address(),0u64);
     if(symbols==address()){return HostSymbolView(empty,empty);}
     HostSymbolStore store=unsafe_position<HostSymbolStore>(symbols);
@@ -1037,6 +1039,23 @@ u64 assemble_host_coff(HostGroupWork work,HostGroupSpan physical,u64 member,u64 
     return index;
 }
 
+u64 host_decimal_digits(u64 value) on cpu {
+    u64 digits=1u64;
+    u64 remaining=value;
+    while(remaining>=10u64){remaining/=10u64;digits+=1u64;}
+    return digits;
+}
+
+void write_host_decimal(address output,u64 digits,u64 value) on cpu {
+    u64 cursor=digits;
+    u64 remaining=value;
+    while(cursor!=0u64){
+        cursor-=1u64;
+        unsafe_position<u8>(unsafe_address(address_bits(output)+cursor))=u8(48u64+remaining%10u64);
+        remaining/=10u64;
+    }
+}
+
 BindingBytes host_group_namespace(address text,u64 member,bool closed) on cpu {
     address suffix=unsafe_address(address_bits(text)+64u64);
     u64 length=65u64;
@@ -1045,28 +1064,123 @@ BindingBytes host_group_namespace(address text,u64 member,bool closed) on cpu {
         unsafe_position<array<u8,8>>(suffix)="$closed$";
         length=72u64;
     }
-    u64 value=member;
-    u64 digits=1u64;
-    while(value>=10u64){value/=10u64;digits+=1u64;}
-    value=member;
-    u64 cursor=digits;
-    while(cursor>0u64){
-        cursor-=1u64;
-        unsafe_position<u8>(unsafe_address(address_bits(text)+length+cursor))=u8(48u64+value%10u64);
-        value/=10u64;
-    }
+    let digits=host_decimal_digits(member);
+    write_host_decimal(unsafe_address(address_bits(text)+length),digits,member);
     return BindingBytes(text,length+digits);
 }
 
-u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,HostBuildPlan build,
-    u64 closed,address sections,address text,address context,cfn<bool,address,HostCoffMember> emit) on cpu
-    requires nonzero(emit) {
+address archive_member_at(address rows,u64 index) on cpu {
+    return unsafe_address(address_bits(rows)+index*size_of<HostArchiveMember>());
+}
+
+bool append_host_member(address members,HostArchiveMember member) on cpu {
+    HostBuffer rows=unsafe_position<HostBuffer>(members);
+    if(!reserve_host_record(rows,size_of<HostArchiveMember>())){return false;}
+    unsafe_position<HostArchiveMember>(archive_member_at(rows.rows,rows.count))=member;
+    rows.count+=1u64;
+    unsafe_position<HostBuffer>(members)=rows;
+    return true;
+}
+
+extern "C" void release_host_members(address rows,u64 count) on cpu {
+    u64 index=0u64;
+    while(index<count){
+        let member=unsafe_position<HostArchiveMember>(archive_member_at(rows,index));
+        if(member.kind==HostMemberKind::Generated){free(member.bytes.bytes);}
+        host_release_symbols(member.symbols);
+        index+=1u64;
+    }
+    free(rows);
+}
+
+BindingDefinition host_definition(HostGroupSpan rows,u64 index) on cpu {
+    return unsafe_position<BindingDefinition>(
+        unsafe_address(address_bits(rows.rows)+index*size_of<BindingDefinition>()));
+}
+
+void declare_host_definitions(HostGroupSpan rows,address writer) on cpu {
+    u64 index=0u64;
+    while(index<rows.count){
+        let name=host_definition(rows,index).name;
+        declare_symbol(writer,name.bytes,name.length);
+        index+=1u64;
+    }
+}
+
+extern "C" void declare_host_member(read HostArchiveMember member,address writer) on cpu {
+    let symbols=host_symbol_view(member.symbols);
+    declare_host_definitions(symbols.external,writer);
+    declare_host_definitions(symbols.anchors,writer);
+}
+
+extern "C" void write_host_archive_member(read HostArchiveMember member,address output) on cpu {
+    if(member.kind==HostMemberKind::Trimmed){write_host_member(member.bytes,member.build,output);}
+    else{RtlMoveMemory(output,member.bytes.bytes,member.bytes.length);}
+}
+
+struct HostCoffWrite {
+    HostSymbolView symbols;
+    u64 definition;
+    ReadBytes source;
+    u64 ordinal;
+    ReadBytes name;
+    ReadBytes bytes;
+};
+
+extern "C" BindingDefinition next_host_coff_definition(address context) on cpu {
+    let writer=unsafe_position<HostCoffWrite>(context);
+    unsafe_position<HostCoffWrite>(context).definition=writer.definition+1u64;
+    if(writer.definition<writer.symbols.external.count){
+        return host_definition(writer.symbols.external,writer.definition);
+    }
+    return host_definition(writer.symbols.anchors,writer.definition-writer.symbols.external.count);
+}
+
+extern "C" void write_host_coff_group(address context,CoffPlan plan) on cpu {
+    let writer=unsafe_position<HostCoffWrite>(context);
+    let digits=host_decimal_digits(writer.ordinal);
+    let name_length=writer.source.length+digits+5u64;
+    let bytes=malloc(plan.layout.length+name_length);
+    if(bytes==address()){return;}
+    let name=unsafe_address(address_bits(bytes)+plan.layout.length);
+    RtlMoveMemory(name,writer.source.bytes,writer.source.length);
+    let ordinal=unsafe_address(address_bits(name)+writer.source.length+1u64);
+    unsafe_position<u8>(unsafe_address(address_bits(ordinal)-1u64))=u8(46);
+    write_host_decimal(ordinal,digits,writer.ordinal);
+    unsafe_position<array<u8,4>>(unsafe_address(address_bits(ordinal)+digits))=".obj";
+
+    write_layout(plan,bytes);
+    u64 index=0u64;
+    while(index<plan.input.section_count){
+        let row=unsafe_address(address_bits(plan.input.sections)+index*size_of<CoffSection>());
+        let section=unsafe_position<CoffSection>(row);
+        if(section.offset!=0u64){
+            let output=unsafe_address(address_bits(bytes)+section.offset);
+            if(section.body!=address()){RtlMoveMemory(output,section.body,section.byte_length);}
+            else{
+                u64 at=0u64;
+                while(at<section.byte_length){
+                    unsafe_position<u8>(unsafe_address(address_bits(output)+at))=u8(0);
+                    at+=1u64;
+                }
+            }
+        }
+        index+=1u64;
+    }
+    unsafe_position<HostCoffWrite>(context).bytes=ReadBytes(bytes,plan.layout.length);
+    unsafe_position<HostCoffWrite>(context).name=ReadBytes(name,name_length);
+}
+
+struct HostEncodeStatus { u32 object; u32 coff; };
+
+HostEncodeStatus emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,HostBuildPlan build,
+    u64 closed,address sections,address text,address writer,ReadBytes source,address members) on cpu {
     host_member_identity(input,headers,build,text);
     u32 error=host_group_rebind(work,BindingBytes(text,64u64));
-    if(error!=0){return error;}
+    if(error!=0){return HostEncodeStatus(error,0);}
     address plain=address();
     error=host_archive_exports(work.source,symbols,work.positions,work.exports,plain);
-    if(error!=0){return error;}
+    if(error!=0){return HostEncodeStatus(error,0);}
     u64 build_index=work.source.count;
     if(build.present){build_index=build.section.index;}
     u64 member=0u64;
@@ -1074,32 +1188,45 @@ u32 emit_host_coff(HostGroupWork work,ReadBytes input,ReadBytes headers,ObjectSy
     while(member<work.groups){
         HostGroupSpan physical=group_members(work,member);
         if(physical.count!=0u64){
-            u64 count=assemble_host_coff(work,physical,member,build_index,sections);
-            BindingBytes scope=host_group_namespace(text,member,member==closed);
-            address slot=host_group_word(work.exports,member);
-            address owner=unsafe_position<address>(slot);
-            if(!emit(context,HostCoffMember(sections,count,physical.count,owner,scope,ordinal))){break;}
+            let count=assemble_host_coff(work,physical,member,build_index,sections);
+            let scope=host_group_namespace(text,member,member==closed);
+            let slot=host_group_word(work.exports,member);
+            let owner=unsafe_position<address>(slot);
+            let definitions=host_symbol_view(owner);
+            unsafe_position<HostCoffWrite>(writer)=HostCoffWrite(definitions,0u64,source,ordinal,empty_bytes(),empty_bytes());
+            let layout_input=CoffSource(scope,sections,count,physical.count,definitions.external.count+definitions.anchors.count,
+                cfn<CoffSection,address>(),c_function(next_host_coff_definition),cfn<BindingRelocation,address,u64>());
+            let coff=with_output(layout_input,CoffWork(writer,c_function(write_host_coff_group),address()));
+            if(coff!=0){return HostEncodeStatus(0,coff);}
+            let output=unsafe_position<HostCoffWrite>(writer);
+            if(output.bytes.bytes==address()){return HostEncodeStatus(23,0);}
+            let row=HostArchiveMember(output.name,output.bytes,owner,host_build_error(HostBuildError::None),HostMemberKind::Generated);
+            if(!append_host_member(members,row)){
+                free(output.bytes.bytes);
+                return HostEncodeStatus(23,0);
+            }
             unsafe_position<address>(slot)=address();
             ordinal+=1u64;
         }
         member+=1u64;
     }
-    return 0;
+    return HostEncodeStatus(0,0);
 }
 
-u32 host_group_emit(address groups,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,HostBuildPlan build,
-    BindingBytes runtime,address context,cfn<bool,address,HostCoffMember> emit) on cpu requires nonzero(emit) {
+HostEncodeStatus host_group_emit(address groups,ReadBytes input,ReadBytes headers,ObjectSymbols symbols,HostBuildPlan build,
+    BindingBytes runtime,ReadBytes source,address members) on cpu {
     HostGroupJoin joined=host_group_join(groups,runtime);
-    if(joined.error!=0){return joined.error;}
+    if(joined.error!=0){return HostEncodeStatus(joined.error,0);}
     HostGroupWork work=unsafe_position<HostGroupWork>(groups);
-    u64 section_bytes=work.source.count*size_of<CoffSection>();
-    // The namespace is a hex identity, a suffix of at most eight bytes, and a u64 in decimal.
-    address sections=malloc(section_bytes+64u64+8u64+20u64);
-    if(sections==address()){return 23;}
-    address text=unsafe_address(address_bits(sections)+section_bytes);
-    u32 error=emit_host_coff(work,input,headers,symbols,build,joined.first,sections,text,context,emit);
+    let section_bytes=work.source.count*size_of<CoffSection>();
+    // One scratch allocation holds the physical table, writer cursor, and namespace.
+    let sections=malloc(section_bytes+size_of<HostCoffWrite>()+64u64+8u64+20u64);
+    if(sections==address()){return HostEncodeStatus(23,0);}
+    let writer=unsafe_address(address_bits(sections)+section_bytes);
+    let text=unsafe_address(address_bits(writer)+size_of<HostCoffWrite>());
+    let status=emit_host_coff(work,input,headers,symbols,build,joined.first,sections,text,writer,source,members);
     free(sections);
-    return error;
+    return status;
 }
 
 ObjectTarget failure(u32 error) on cpu {
@@ -1463,7 +1590,7 @@ extern "C" RestoreObjectStatus restore_object(RestoreSource source, RestoreObjec
 }
 
 HostArchiveStatus host_status(ArchiveExportScan scan,u32 error) on cpu {
-    return HostArchiveStatus(scan,error,HostBuildError::None);
+    return HostArchiveStatus(scan,error,HostBuildError::None,0);
 }
 HostArchiveStatus host_input_error(u32 format,u32 error) on cpu {
     return host_status(ArchiveExportScan(format,0,ArchiveExportState::Other),error);
@@ -1473,8 +1600,7 @@ HostArchiveStatus host_module_error(u32 format,u32 error) on cpu {
 }
 HostArchiveStatus emit_host_reader(ReadBytes input,ReadBytes headers,ObjectParts parts,ReadSymbols table,
     ObjectRows rows,ObjectSymbols symbols,BindingBytes runtime,HostArchiveSink sink,address groups,
-    inout address exports) on cpu
-    requires nonzero(sink.whole) requires nonzero(sink.group) {
+    inout address exports) on cpu {
     ObjectRelocationSink output=ObjectRelocationSink(address(),cfn<void,address,u64,u64,u32,ObjectTarget>(),
         cfn<u32,address,ReadBytes,u32>(),0,groups,sink.imports);
     u64 index=0u64;
@@ -1493,47 +1619,50 @@ HostArchiveStatus emit_host_reader(ReadBytes input,ReadBytes headers,ObjectParts
         build.section=host_build_section(input,headers,build_index,
             unsafe_position<ObjectSection>(row_address(rows,build_index)),table.offset);
         if(build.section.error!=HostBuildError::None){
-            return HostArchiveStatus(ArchiveExportScan(0,0,ArchiveExportState::Module),0,build.section.error);
+            return HostArchiveStatus(ArchiveExportScan(0,0,ArchiveExportState::Module),0,build.section.error,0);
         }
     }
     if(groups!=address()){
-        return host_module_error(0,host_group_emit(groups,input,headers,symbols,build,runtime,sink.context,sink.group));
+        let status=host_group_emit(groups,input,headers,symbols,build,runtime,sink.source,sink.members);
+        return HostArchiveStatus(ArchiveExportScan(0,0,ArchiveExportState::Module),status.object,HostBuildError::None,status.coff);
     }
-    sink.whole(sink.context,exports,build.section,build.present);
+    let kind=build.present ? HostMemberKind::Trimmed : HostMemberKind::Borrowed;
+    if(!append_host_member(sink.members,HostArchiveMember(sink.source,input,exports,build.section,kind))){
+        return host_module_error(0,23);
+    }
     exports=address();
     return host_module_error(0,0);
 }
 
 HostArchiveStatus read_host_symbols(ReadBytes input,ReadBytes headers,ObjectParts parts,ReadSymbols table,
     ObjectRows rows,ObjectSymbols symbols,address definitions,BindingBytes runtime,HostArchiveSink sink) on cpu
-    requires nonzero(sink.symbol_name)
-    requires nonzero(sink.whole) requires nonzero(sink.group) {
+    requires nonzero(sink.symbol_name) {
     ObjectScanStatus scan=object_symbols(input,table,symbols.values,definitions,rows.count,sink.names,sink.symbol_name);
     if(scan.complete==0){return host_module_error(scan.error,0);}
     HostArchiveMode mode=host_archive_mode(rows,symbols,runtime);
-    address groups=address();
     if(mode!=HostArchiveMode::Borrow){
-        HostGroupCreate plan=host_group_create(rows,definitions,mode==HostArchiveMode::Materialize);
+        let plan=host_group_create(rows,definitions,mode==HostArchiveMode::Materialize);
         if(plan.error!=0){return host_module_error(0,plan.error);}
-        groups=plan.groups;
-    }
-    address exports=address();
-    if(groups==address()){
-        HostPlainExports plain=host_plain_exports(rows,symbols);
-        if(plain.error!=0){return host_module_error(0,plain.error);}
-        exports=plain.symbols;
+        if(plan.groups!=address()){
+            let work=unsafe_position<HostGroupWork>(plan.groups);
+            address exports=address();
+            let result=emit_host_reader(input,headers,parts,table,rows,symbols,runtime,sink,plan.groups,exports);
+            host_group_destroy(plan.groups,work);
+            return result;
+        }
     }
 
-    HostArchiveStatus result=emit_host_reader(input,headers,parts,table,rows,symbols,runtime,sink,groups,exports);
-    if(groups!=address()){host_group_destroy(groups);}
+    let plain=host_plain_exports(rows,symbols);
+    if(plain.error!=0){return host_module_error(0,plain.error);}
+    address exports=plain.symbols;
+    let result=emit_host_reader(input,headers,parts,table,rows,symbols,runtime,sink,address(),exports);
     host_release_symbols(exports);
     return result;
 }
 
 HostArchiveStatus read_host_rows(ReadBytes input,ReadBytes headers,u64 format,BindingBytes runtime,
     HostArchiveSink sink,ObjectRows rows) on cpu
-    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
-    requires nonzero(sink.whole) requires nonzero(sink.group) {
+    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name) {
     ObjectParts parts=ObjectParts(empty_bytes(),empty_bytes(),0u64);
     ReadSymbols table=ReadSymbols(empty_bytes(),0u64,0u64,0);
     ObjectScanStatus scan=object_sections(input,headers,rows.values,parts,table,sink.names,sink.section_name);
@@ -1555,8 +1684,7 @@ HostArchiveStatus read_host_rows(ReadBytes input,ReadBytes headers,u64 format,Bi
 
 extern "C" HostArchiveStatus read_host_archive(ReadBytes input,ReadBytes headers,u64 format,
     BindingBytes runtime,HostArchiveSink sink) on cpu
-    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
-    requires nonzero(sink.whole) requires nonzero(sink.group) {
+    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name) {
     u64 count=headers.length/40u64;
     address sections=malloc(count*size_of<ObjectSection>());
     if(sections==address()){return host_input_error(0,24);}

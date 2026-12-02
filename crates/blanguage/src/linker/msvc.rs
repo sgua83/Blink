@@ -375,7 +375,7 @@ impl LinkHost<'_, '_> {
                     return Ok(None);
                 }
                 // The host archive and the MSVC inputs share one import-slot producer.
-                self.bytes = std::mem::take(&mut self.imports).append_archive(&[])?;
+                self.bytes = std::mem::take(&mut self.imports).append_archive(None)?;
                 "imports.lib".into()
             }
             MsvcInputKind::Resources => {

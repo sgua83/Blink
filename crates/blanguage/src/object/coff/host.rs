@@ -1,68 +1,65 @@
-//! Host-member object buffers and the native symbol storage they retain.
+//! Native host archive members borrow the original COFF inputs.
 use super::*;
+use crate::object::static_library::MemberView;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
+
+#[repr(u32)]
+enum HostMemberKind { Borrowed, Trimmed, Generated }
 
 #[repr(C)]
-struct HostGroupSpan { rows: *const c_void, count: usize }
-impl HostGroupSpan {
-    unsafe fn borrowed<'a, T>(self) -> &'a [T] {
-        if self.count == 0 { &[] }
-        else { unsafe { std::slice::from_raw_parts(self.rows.cast(), self.count) } }
-    }
-}
-
-#[repr(C)]
-struct HostSymbolView {
-    external: HostGroupSpan,
-    anchors: HostGroupSpan,
-}
-impl HostSymbolView {
-    unsafe fn definitions<'a>(self) -> (&'a [BindingDefinition], &'a [BindingDefinition]) {
-        unsafe { (self.external.borrowed(), self.anchors.borrowed()) }
-    }
-}
-
-#[repr(C)]
-struct HostCoffMember {
-    sections: *mut CoffSectionView,
-    section_count: usize,
-    bound_count: usize,
+pub(in crate::object) struct HostArchiveMember {
+    name: ReadBytes,
+    bytes: ReadBytes,
     symbols: *mut c_void,
-    namespace: BindingBytes,
-    ordinal: usize,
+    build: HostBuildSection,
+    kind: HostMemberKind,
 }
 
-pub(in crate::object) struct HostSymbols<'a>(NonNull<c_void>, PhantomData<&'a [u8]>);
-
-impl<'a> HostSymbols<'a> {
-    /// The owner is transferred from B and its external names borrow the input for 'a.
-    unsafe fn from_native(symbols: *mut c_void) -> Option<Self> {
-        NonNull::new(symbols).map(|owner| Self(owner, PhantomData))
+impl HostArchiveMember {
+    pub(in crate::object) fn name(&self) -> &str {
+        // The original name was valid UTF-8. Generated names append ASCII.
+        unsafe { validated_text(self.name) }
     }
 
-    pub(in crate::object) fn names(&self) -> impl Iterator<Item = &str> {
-        let (external, anchors) = unsafe { host_symbol_view(self.0.as_ptr()).definitions() };
-        external.iter().chain(anchors).map(|definition| unsafe {
-            validated_text(ReadBytes { bytes: definition.name.bytes, length: definition.name.length })
-        })
+    pub(in crate::object) fn output_length(&self) -> usize {
+        match self.kind {
+            HostMemberKind::Trimmed => self.build.length,
+            HostMemberKind::Borrowed | HostMemberKind::Generated => self.bytes.length,
+        }
+    }
+
+    pub(in crate::object) fn declare(&self, writer: *mut c_void) {
+        unsafe { declare_host_member(self, writer); }
+    }
+
+    pub(in crate::object) unsafe fn write(&self, output: *mut u8) {
+        unsafe { write_host_archive_member(self, output); }
     }
 }
 
-impl Drop for HostSymbols<'_> {
+/// The member table holds borrowed names and bytes until the final archive finishes.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct HostMembers<'a> {
+    rows: *const HostArchiveMember,
+    count: usize,
+    capacity: usize,
+    source: PhantomData<&'a [u8]>,
+}
+
+impl HostMembers<'_> {
+    pub(crate) fn views(&self) -> impl Iterator<Item = MemberView<'_>> + Clone {
+        let rows = if self.count == 0 { &[] } else {
+            unsafe { std::slice::from_raw_parts(self.rows, self.count) }
+        };
+        rows.iter().map(MemberView::host)
+    }
+}
+
+impl Drop for HostMembers<'_> {
     fn drop(&mut self) {
-        unsafe { host_release_symbols(self.0.as_ptr()); }
+        unsafe { release_host_members(self.rows, self.count); }
     }
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::host_symbol_view"]
-    fn host_symbol_view(symbols: *const c_void) -> HostSymbolView;
-    #[link_name = "bootstrap.object_read::host_release_symbols"]
-    fn host_release_symbols(symbols: *mut c_void);
-    #[link_name = "bootstrap.object_read::read_host_archive"]
-    fn read_host_archive(input: ReadBytes, headers: ReadBytes, format: u64, runtime: BindingBytes,
-        sink: HostArchiveSink) -> HostArchiveStatus;
 }
 
 #[repr(C)]
@@ -70,65 +67,36 @@ struct HostArchiveSink {
     names: *mut c_void,
     section_name: ValidateObjectName,
     symbol_name: ValidateSymbolName,
-    context: *mut c_void,
+    source: ReadBytes,
     imports: *mut c_void,
-    whole: unsafe extern "C" fn(*mut c_void, *mut c_void, HostBuildSection, bool),
-    group: unsafe extern "C" fn(*mut c_void, HostCoffMember) -> bool,
+    members: *mut c_void,
 }
 
 #[repr(C)]
-struct HostArchiveStatus { scan: ArchiveExportScan, object: ObjectReadError, build: HostBuildError }
-
-struct HostMemberSink<'a, 'output> {
-    input: &'a [u8],
-    name: &'a str,
-    output: &'output mut Vec<HostMember<'a>>,
-    error: Result<()>,
+struct HostArchiveStatus {
+    scan: ArchiveExportScan,
+    object: ObjectReadError,
+    build: HostBuildError,
+    coff: CoffError,
 }
 
-unsafe extern "C" fn emit_whole(
-    context: *mut c_void, symbols: *mut c_void, build: HostBuildSection, has_build: bool,
-) {
-    let sink = unsafe { &mut *context.cast::<HostMemberSink<'_, '_>>() };
-    sink.output.push(HostMember {
-        name: Cow::Borrowed(sink.name),
-        bytes: Cow::Borrowed(sink.input),
-        build: has_build.then_some(build),
-        symbols: unsafe { HostSymbols::from_native(symbols) },
-    });
-}
-
-unsafe extern "C" fn emit_member(context: *mut c_void, member: HostCoffMember) -> bool {
-    let sink = unsafe { &mut *context.cast::<HostMemberSink<'_, '_>>() };
-    let name = unsafe { validated_text(ReadBytes { bytes: member.namespace.bytes, length: member.namespace.length }) };
-    let (external, anchors) = unsafe { host_symbol_view(member.symbols).definitions() };
-    let code = encode_coff(
-        name, member.sections, member.section_count, member.bound_count, None::<std::iter::Empty<CoffSectionView>>,
-        external.len() + anchors.len(), external.iter().chain(anchors).copied(), None, None, owned_output,
-    );
-    match code {
-        Ok(code) => {
-            sink.output.push(HostMember {
-                name: Cow::Owned(format!("{}.{}.obj", sink.name, member.ordinal)),
-                bytes: Cow::Owned(code),
-                build: None,
-                symbols: unsafe { HostSymbols::from_native(member.symbols) },
-            });
-            true
-        }
-        Err(error) => {
-            sink.error = Err(error);
-            false
-        }
-    }
+unsafe extern "C" {
+    #[link_name = "bootstrap.object_read::declare_host_member"]
+    fn declare_host_member(member: &HostArchiveMember, writer: *mut c_void);
+    #[link_name = "bootstrap.object_read::write_host_archive_member"]
+    fn write_host_archive_member(member: &HostArchiveMember, output: *mut u8);
+    #[link_name = "bootstrap.object_read::release_host_members"]
+    fn release_host_members(rows: *const HostArchiveMember, count: usize);
+    #[link_name = "bootstrap.object_read::read_host_archive"]
+    fn read_host_archive(input: ReadBytes, headers: ReadBytes, format: u64, runtime: BindingBytes,
+        sink: HostArchiveSink) -> HostArchiveStatus;
 }
 
 pub(super) fn append<'a>(
     bytes: &'a [u8], headers: &[u8], name: &'a str,
-    imports: &mut NativeImports<'a>, members: &mut Vec<HostMember<'a>>,
+    imports: &mut NativeImports<'a>, members: &mut HostMembers<'a>,
 ) -> Result<bool> {
     let mut invalid = None::<std::str::Utf8Error>;
-    let mut sink = HostMemberSink { input: bytes, name, output: members, error: Ok(()) };
     let status = unsafe {
         read_host_archive(
             ReadBytes::new(bytes), ReadBytes::new(headers), u64::from(FORMAT),
@@ -136,9 +104,8 @@ pub(super) fn append<'a>(
             HostArchiveSink {
                 names: std::ptr::from_mut(&mut invalid).cast(),
                 section_name: validate_object_name, symbol_name: validate_symbol_name,
-                context: std::ptr::from_mut(&mut sink).cast(),
-                imports: imports.slot(),
-                whole: emit_whole, group: emit_member,
+                source: ReadBytes::new(name.as_bytes()), imports: imports.slot(),
+                members: std::ptr::from_mut(members).cast(),
             },
         )
     };
@@ -151,6 +118,6 @@ pub(super) fn append<'a>(
         HostBuildError::Truncated => ReadError::Truncated.check()?,
         HostBuildError::Placement => return Err("宿主模块的构建记录不在原COFF元数据区".into()),
     }
-    sink.error?;
+    status.coff.check()?;
     Ok(module)
 }

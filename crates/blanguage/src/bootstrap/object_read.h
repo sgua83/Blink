@@ -47,29 +47,30 @@ enum HostBuildError:u32 { None=0; Truncated=1; Placement=2; };
 struct HostBuildSection {
     u64 index;u64 sections;u64 start;u64 end;u64 symbols;u64 length;HostBuildError error;
 };
-extern "C" void write_host_member(ReadBytes input,read HostBuildSection build,address output) on cpu;
-struct HostGroupSpan {address rows;u64 count;};
-struct HostSymbolView {HostGroupSpan external;HostGroupSpan anchors;};
-struct HostCoffMember {
-    address sections;u64 section_count;u64 bound_count;address symbols;BindingBytes namespace;u64 ordinal;
+enum HostMemberKind:u32 { Borrowed=0; Trimmed=1; Generated=2; };
+struct HostArchiveMember {
+    ReadBytes name;
+    ReadBytes bytes;
+    address symbols;
+    HostBuildSection build;
+    HostMemberKind kind;
 };
-extern "C" HostSymbolView host_symbol_view(address symbols) on cpu;
-extern "C" void host_release_symbols(address symbols) on cpu;
 struct HostArchiveSink {
     address names;
     cfn<u32,address,ReadBytes> section_name;
     cfn<u32,address,ReadBytes,u64> symbol_name;
-    address context;
+    ReadBytes source;
     address imports;
-    cfn<void,address,address,HostBuildSection,bool> whole;
-    cfn<bool,address,HostCoffMember> group;
+    address members;
 };
-struct HostArchiveStatus {ArchiveExportScan scan;u32 object;HostBuildError build;};
-// Member outputs retain symbol storage and borrow original bytes. Physical group rows are synchronous.
+struct HostArchiveStatus {ArchiveExportScan scan;u32 object;HostBuildError build;u32 coff;};
+// The member table owns generated groups and symbols; whole members borrow the original input.
 extern "C" HostArchiveStatus read_host_archive(ReadBytes input,ReadBytes headers,u64 format,
     BindingBytes runtime,HostArchiveSink sink) on cpu
-    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name)
-    requires nonzero(sink.whole) requires nonzero(sink.group);
+    requires nonzero(sink.section_name) requires nonzero(sink.symbol_name);
+extern "C" void declare_host_member(read HostArchiveMember member,address writer) on cpu;
+extern "C" void write_host_archive_member(read HostArchiveMember member,address output) on cpu;
+extern "C" void release_host_members(address rows,u64 count) on cpu;
 struct RestoreRelocations { address values; u64 count; };
 struct RestoreSource {
     ReadBytes input;

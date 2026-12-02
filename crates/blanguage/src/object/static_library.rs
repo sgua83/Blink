@@ -1,7 +1,7 @@
 //! 标准 COFF 静态库保存原对象；目录归库所有，实际符号绑定仍归链接器。
 use super::{Kind, Object, ReadSection, Result, coff};
 use crate::{file_bytes::FileBytes, module::CompiledInterface};
-use std::{borrow::Cow, ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
+use std::{ffi::c_void, ops::{Deref, Range}, path::Path, ptr::NonNull, sync::Arc};
 fn has_signature(bytes: &[u8]) -> bool {
     unsafe { archive_has_signature(bytes.as_ptr(), bytes.len()) }
 }
@@ -154,12 +154,16 @@ pub(crate) struct MemberView<'a> {
 #[derive(Clone, Copy)]
 enum MemberBody<'a> {
     Original(Member<'a>),
-    Host(&'a HostMember<'a>),
+    Host(&'a coff::HostArchiveMember),
     Import { bytes: &'a [u8], symbol: &'a str },
     Generated { plan: &'a coff::CoffOutput<'a>, definitions: &'a [super::Definition] },
 }
 
 impl<'a> MemberView<'a> {
+    pub(in crate::object) fn host(member: &'a coff::HostArchiveMember) -> Self {
+        Self { name: member.name(), body: MemberBody::Host(member) }
+    }
+
     pub(crate) fn import(name: &'a str, bytes: &'a [u8], symbol: &'a str) -> Self {
         Self { name, body: MemberBody::Import { bytes, symbol } }
     }
@@ -173,28 +177,21 @@ impl<'a> MemberView<'a> {
     fn output_length(&self) -> usize {
         match self.body {
             MemberBody::Original(member) => member.bytes.len(),
-            MemberBody::Host(member) => member.build.as_ref().map_or(
-                member.bytes.len(), |build| build.length,
-            ),
+            MemberBody::Host(member) => member.output_length(),
             MemberBody::Import { bytes, .. } => bytes.len(),
             MemberBody::Generated { plan, .. } => plan.len(),
         }
     }
 
-    fn symbols(&self, mut expose: impl FnMut(&'a str)) -> Result<()> {
+    fn declare_symbols(&self, writer: *mut c_void) -> Result<()> {
+        let mut expose = |name: &str| unsafe { declare_symbol(writer, name.as_ptr(), name.len()) };
         match self.body {
             MemberBody::Original(member) => {
                 if !member.archive_symbols(expose)? {
                     return Err(format!("{} 不是独立模块产物", self.name).into());
                 }
             }
-            MemberBody::Host(member) => {
-                if let Some(symbols) = &member.symbols {
-                    for name in symbols.names() {
-                        expose(name);
-                    }
-                }
-            }
+            MemberBody::Host(member) => member.declare(writer),
             MemberBody::Import { symbol, .. } => expose(symbol),
             MemberBody::Generated { definitions, .. } => {
                 for definition in definitions {
@@ -211,13 +208,7 @@ impl<'a> MemberView<'a> {
                 MemberBody::Original(member) => {
                     std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), output, member.bytes.len());
                 }
-                MemberBody::Host(member) => {
-                    if let Some(build) = &member.build {
-                        build.write(&member.bytes, output);
-                    } else {
-                        std::ptr::copy_nonoverlapping(member.bytes.as_ptr(), output, member.bytes.len());
-                    }
-                }
+                MemberBody::Host(member) => member.write(output),
                 MemberBody::Import { bytes, .. } => {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
                 }
@@ -227,26 +218,13 @@ impl<'a> MemberView<'a> {
     }
 }
 
-pub(crate) struct HostMember<'a> {
-    pub(super) name: Cow<'a, str>,
-    pub(super) bytes: Cow<'a, [u8]>,
-    pub(super) build: Option<coff::HostBuildSection>,
-    pub(super) symbols: Option<coff::HostSymbols<'a>>,
-}
-
-impl HostMember<'_> {
-    pub(crate) fn view(&self) -> MemberView<'_> {
-        MemberView { name: &self.name, body: MemberBody::Host(self) }
-    }
-}
-
 impl<'a> Member<'a> {
     fn view(self) -> MemberView<'a> {
         MemberView { name: self.name, body: MemberBody::Original(self) }
     }
 
     pub(crate) fn append_host_members(
-        self, imports: &mut coff::NativeImports<'a>, members: &mut Vec<HostMember<'a>>,
+        self, imports: &mut coff::NativeImports<'a>, members: &mut coff::HostMembers<'a>,
     ) -> Result<()> {
         let module = coff::Reader::new(self.bytes)
             .and_then(|reader| reader.append_host_members(self.name, imports, members))
@@ -445,7 +423,7 @@ unsafe extern "C" fn next_entry<'a, I: Iterator<Item = MemberView<'a>>>(
 ) -> ArchiveEntry {
     let source = unsafe { &mut *context.cast::<ArchiveSource<I>>() };
     if let Some(member) = source.listing.next() {
-        match member.symbols(|name| unsafe { declare_symbol(writer, name.as_ptr(), name.len()) }) {
+        match member.declare_symbols(writer) {
             Ok(()) => return ArchiveEntry {
                 name: member.name.as_ptr(), name_length: member.name.len(),
                 byte_length: member.output_length(), status: 1,

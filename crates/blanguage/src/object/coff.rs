@@ -1016,17 +1016,6 @@ pub(super) struct HostBuildSection {
     error: HostBuildError,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.object_read::write_host_member"]
-    fn write_host_member(input: ReadBytes, build: &HostBuildSection, output: *mut u8);
-}
-
-impl HostBuildSection {
-    // The final archive owns the complete output range.
-    pub(super) unsafe fn write(&self, bytes: &[u8], output: *mut u8) {
-        unsafe { write_host_member(ReadBytes::new(bytes), self, output); }
-    }
-}
 /// 同一COFF包络的借用视图；构建调用先消费输入记录，命中后才消费代码ABI。
 pub(crate) struct Reader<'a, Input: ?Sized = [u8]> {
     bytes: &'a Input,
@@ -1088,7 +1077,7 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
     }
     /// Native archives additionally consume the actual DLL import relocations.
     pub(super) fn append_host_members(
-        &self, name: &'a str, imports: &mut NativeImports<'a>, members: &mut Vec<HostMember<'a>>,
+        &self, name: &'a str, imports: &mut NativeImports<'a>, members: &mut HostMembers<'a>,
     ) -> Result<bool> {
         host::append(self.bytes.as_ref(), self.headers, name, imports, members)
     }
@@ -1495,6 +1484,7 @@ impl Reader<'_, super::ObjectBytes> {
 
 pub(super) mod facts;
 mod host;
-pub(super) use host::HostSymbols;
+pub(crate) use host::HostMembers;
+pub(super) use host::HostArchiveMember;
 mod native_import;
 pub(crate) use native_import::NativeImports;
