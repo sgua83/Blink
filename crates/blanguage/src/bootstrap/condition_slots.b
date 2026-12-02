@@ -2,6 +2,9 @@ module bootstrap.condition_slots;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 import bootstrap.clause_storage;
+import bootstrap.output_bindings;
+import bootstrap.proof_origins;
+import bootstrap.scalar_fold;
 
 address slot_at(address owner,usize index) on cpu {
     return unsafe_address(address_bits(unsafe_position<OrderedTree>(owner).records)+index*size_of<address>());
@@ -92,24 +95,23 @@ address combine_path_case(address original,address path,address environment) on 
     return result;
 }
 
-void conjoin_slot(address slot,address original,address no,address yes,address environment) on cpu {
-    address first=address();
-    address second=address();
+ProofConditionCases constrain_condition_cases(address original,address no,address yes,address environment) on cpu {
     if(original==address()){
-        first=retained_condition_case(no);
-        second=retained_condition_case(yes);
-    }else{
-        SourceNode current=clause_source(address_of(original));
-        first=combine_path_case(unsafe_position<address>(current.left),no,environment);
-        second=combine_path_case(unsafe_position<address>(current.right),yes,environment);
-        clause_release(original);
+        return ProofConditionCases(retained_condition_case(no),retained_condition_case(yes));
     }
-    unsafe_position<address>(slot)=clause_pair(StoredClauseKind::Condition,0,first,second);
+    let cases=borrowed_condition_cases(original);
+    return ProofConditionCases(combine_path_case(cases.no,no,environment),
+        combine_path_case(cases.yes,yes,environment));
+}
+
+address condition_payload(ProofConditionCases cases) on cpu {
+    return clause_pair(StoredClauseKind::Condition,0,cases.no,cases.yes);
 }
 
 extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu {
-    address slot=slot_at(owner,index);
-    conjoin_slot(slot,unsafe_position<address>(slot),no,yes,address());
+    let original=unsafe_position<address>(slot_at(owner,index));
+    let cases=constrain_condition_cases(original,no,yes,address());
+    condition_slots_set(owner,index,condition_payload(cases));
 }
 
 address bind_fact_to_path(address path,address identity,FactKind kind,u32 truth) on cpu {
@@ -124,37 +126,40 @@ address bind_fact_to_path(address path,address identity,FactKind kind,u32 truth)
     return result;
 }
 
-extern "C" void condition_slots_bind_path(address owner,usize width,address path,PathConditionSource source) on cpu
-    requires nonzero(source.component) requires nonzero(source.capture) {
+address first_condition_origin(address origins,usize index) on cpu {
+    if(index>=unsafe_position<OrderedTree>(origins).count){return address();}
+    let row=unsafe_position<OrderedTree>(origin_row(origins,index));
+    return row.count==0u64 ? address() : row.records;
+}
+
+address path_condition_payload(address original,address path,address environment,PathConditionSource source,
+    usize index) on cpu requires nonzero(source.shape.scalar) {
+    if(original!=address()){return condition_payload(constrain_condition_cases(original,path,path,environment));}
+    let scalar=scalar_encoding(source.shape.scalar(source.shape.model,index)).kind;
+    if(scalar==ScalarKind::Float){return address();}
+    let identity=first_condition_origin(source.origins,index);
+    if(identity==address()){return condition_payload(constrain_condition_cases(address(),path,path,address()));}
+    if(scalar==ScalarKind::Boolean){
+        return condition_payload(ProofConditionCases(bind_fact_to_path(path,identity,FactKind::Boolean,0),
+            bind_fact_to_path(path,identity,FactKind::Boolean,1)));
+    }
+    return condition_payload(ProofConditionCases(bind_fact_to_path(path,identity,FactKind::Zero,0),
+        bind_fact_to_path(path,identity,FactKind::NonZero,0)));
+}
+
+extern "C" void condition_slots_bind_path(address owner,address path,PathConditionSource source,
+    address backing,cfn<address,address> capture) on cpu
+    requires nonzero(source.shape.scalar) requires nonzero(capture) {
+    let width=source.shape.width;
     if(unsafe_position<OrderedTree>(owner).count<width){condition_slots_resize(owner,width);}
     address environment=address();
     usize index=0u64;
     while(index<width){
-        address slot=slot_at(owner,index);
-        address original=unsafe_position<address>(slot);
-        if(original!=address()){
-            if(environment==address()&&source.environment!=address()){
-                environment=source.capture(source.environment);
-            }
-            conjoin_slot(slot,original,path,path,environment);
-        }else{
-            PathConditionComponent component=source.component(source.context,index);
-            if(component.kind!=PathConditionKind::Other){
-                address no=address();
-                address yes=address();
-                if(component.identity==address()){
-                    no=retained_condition_case(path);
-                    yes=retained_condition_case(path);
-                }else if(component.kind==PathConditionKind::Boolean){
-                    no=bind_fact_to_path(path,component.identity,FactKind::Boolean,0);
-                    yes=bind_fact_to_path(path,component.identity,FactKind::Boolean,1);
-                }else{
-                    no=bind_fact_to_path(path,component.identity,FactKind::Zero,0);
-                    yes=bind_fact_to_path(path,component.identity,FactKind::NonZero,0);
-                }
-                unsafe_position<address>(slot)=clause_pair(StoredClauseKind::Condition,0,no,yes);
-            }
+        let original=unsafe_position<address>(slot_at(owner,index));
+        if(original!=address()&&environment==address()&&backing!=address()){
+            environment=capture(backing);
         }
+        condition_slots_set(owner,index,path_condition_payload(original,path,environment,source,index));
         index+=1u64;
     }
     if(environment!=address()){clause_release(environment);}
@@ -245,6 +250,45 @@ address condition_field(address slots,usize component) on cpu {
     return unsafe_position<address>(slot_at(slots,component));
 }
 
+ProofConditionCases rename_condition_pair(ProofConditionCases cases,address source,usize output,
+    cfn<ProofConditionCases,address,address> rename) on cpu requires nonzero(rename) {
+    OrderedTree bindings=OrderedTree(address(),0u64,0u64,0u64);
+    let table=unsafe_address(address_bits(address_of(bindings)));
+    let target=make_key_identity(NumericIdentity(IdentityKind::Register,output,0u64,0u64));
+    write_output_binding(table,source,unsafe_address(address_bits(address_of(target))));
+    let result=rename(unsafe_address(address_bits(address_of(cases))),table);
+    fact_tree_clear(table);
+    clause_release(cases.no);
+    clause_release(cases.yes);
+    return result;
+}
+
+void bind_common_value_condition(CommonConditionOperand operand,usize component,address outputs,
+    cfn<ProofConditionCases,address,address> rename) on cpu requires nonzero(rename) {
+    let original=condition_field(operand.slots,component);
+    if(original==address()){return;}
+    ProofConditionCases cases=constrain_condition_cases(original,operand.aliases,operand.aliases,address());
+    if(outputs!=address()){
+        let target=unsafe_address(address_bits(outputs)+component*size_of<usize>());
+        cases=rename_condition_pair(cases,first_condition_origin(operand.origins,component),unsafe_position<usize>(target),rename);
+    }
+    condition_slots_set(operand.slots,component,condition_payload(cases));
+}
+
+extern "C" void bind_common_value_conditions(ProofConditionType shape,CommonConditionOperand left,
+    CommonConditionOperand right,address outputs,cfn<ProofConditionCases,address,address> rename) on cpu
+    requires nonzero(shape.scalar) requires nonzero(rename) {
+    usize component=0u64;
+    while(component<shape.width){
+        let kind=scalar_encoding(shape.scalar(shape.model,component)).kind;
+        if(kind==ScalarKind::Signed || kind==ScalarKind::Unsigned){
+            bind_common_value_condition(left,component,outputs,rename);
+            bind_common_value_condition(right,component,outputs,rename);
+        }
+        component+=1u64;
+    }
+}
+
 address unconstrained_case() on cpu {
     OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
     return clause_facts(address_of(facts));
@@ -290,17 +334,26 @@ extern "C" ProofConditionCases read_condition_cases(ProofConditionOperand operan
     return cases;
 }
 
-extern "C" void join_condition_slots(address output,usize width,ProofConditionOperand left,
-    ProofConditionOperand right,ProofConditionCases branch) on cpu {
+address modeled_condition_field(ModeledConditionOperand operand,usize component,address original) on cpu
+    requires nonzero(operand.source.shape.scalar) {
+    if(operand.path==address() || component>=operand.source.shape.width){return original;}
+    return path_condition_payload(original,operand.path,address(),operand.source,component);
+}
+
+extern "C" void join_condition_slots(address output,usize width,ModeledConditionOperand left,
+    ModeledConditionOperand right,ProofConditionCases branch) on cpu
+    requires nonzero(left.source.shape.scalar) requires nonzero(right.source.shape.scalar) {
     address selected=address();
     usize at=0u64;
     while(at<width){
-        let left_payload=condition_field(left.slots,at);
-        let right_payload=condition_field(right.slots,at);
+        let left_original=condition_field(left.proof.slots,at);
+        let right_original=condition_field(right.proof.slots,at);
+        let left_payload=modeled_condition_field(left,at,left_original);
+        let right_payload=modeled_condition_field(right,at,right_original);
         address merged=address();
         if(left_payload!=address() || right_payload!=address()){
-            let left_cases=proof_join_cases(left,at,left_payload);
-            let right_cases=proof_join_cases(right,at,right_payload);
+            let left_cases=proof_join_cases(left.proof,at,left_payload);
+            let right_cases=proof_join_cases(right.proof,at,right_payload);
             ProofConditionCases result;
             if(branch.no!=address()){
                 if(selected==address()){selected=share_condition_cases(branch);}
@@ -308,10 +361,12 @@ extern "C" void join_condition_slots(address output,usize width,ProofConditionOp
             }else{
                 result=common_condition_pair(left_cases,right_cases);
             }
-            merged=clause_pair(StoredClauseKind::Condition,0,result.no,result.yes);
+            merged=condition_payload(result);
             if(left_payload==address()){clause_release(left_cases.no);clause_release(left_cases.yes);}
             if(right_payload==address()){clause_release(right_cases.no);clause_release(right_cases.yes);}
         }
+        if(left_payload!=address() && left_payload!=left_original){clause_release(left_payload);}
+        if(right_payload!=address() && right_payload!=right_original){clause_release(right_payload);}
         condition_slots_push(output,merged);
         at+=1u64;
     }

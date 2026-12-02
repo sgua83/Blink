@@ -1261,22 +1261,10 @@ impl Proof {
         proof_capture::full(value)
     }
     pub(super) fn common(a: &Value, b: &Value, choice: Option<&Condition>, outputs: Option<&[Reg]>) -> Self {
-        let mut proof=Self::capture(a);let mut other=Self::capture(b);
-        let aliases=[Clause::facts(proof.facts(&a.ty)),Clause::facts(other.facts(&b.ty))];
-        for(component,(scalar,_))in a.ty.components.iter().enumerate(){
-            if scalar.is_integer(){
-                for((target,aliases),source)in [&mut proof,&mut other].into_iter().zip(&aliases).zip([a,b]){
-                    if let Some(original)=target.component_condition(component){
-                        let mut condition=Condition { cases: original.cases.each_ref().map(|case| Clause::both(case, aliases)) };
-                        if let Some(regs)=outputs{
-                            condition=condition.output_bound(&OutputBindings::from([(source.component_identity(component),ValueIdentity::Register(regs[component]))]));
-                        }
-                        target.conditions.set(component, Some(condition.shared()));
-                    }
-                }
-            }
-        }
-        proof.join_condition(&other,a.regs.len(),choice);
+        let mut proof = Self::capture(a);
+        let mut other = Self::capture(b);
+        combination::bind_common_value(&mut proof, &mut other, &a.ty, &b.ty, outputs);
+        proof.join_condition(&other, a.regs.len(), choice);
         proof
     }
     pub(super) fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {

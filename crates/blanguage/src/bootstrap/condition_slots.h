@@ -12,16 +12,15 @@ extern "C" void condition_slots_conjoin(address owner,usize index,address no,add
 extern "C" address condition_slots_take(address owner,usize index) on cpu;
 extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cpu;
 
-enum PathConditionKind:u32 { Other=0; Boolean=1; Integer=2; };
-struct PathConditionComponent { PathConditionKind kind; address identity; };
-struct PathConditionSource {
-    address context;
-    address environment;
-    cfn<PathConditionComponent,address,usize> component;
-    cfn<address,address> capture;
+struct ProofConditionType {
+    address model;
+    usize width;
+    cfn<u32,address,usize> scalar;
 };
-extern "C" void condition_slots_bind_path(address owner,usize width,address path,PathConditionSource source) on cpu
-    requires nonzero(source.component) requires nonzero(source.capture);
+struct PathConditionSource { ProofConditionType shape; address origins; };
+extern "C" void condition_slots_bind_path(address owner,address path,PathConditionSource source,
+    address backing,cfn<address,address> capture) on cpu
+    requires nonzero(source.shape.scalar) requires nonzero(capture);
 
 struct ProofBorrowSpan { address data; usize count; usize stride; };
 struct ProofContractHost {
@@ -35,8 +34,14 @@ extern "C" void normalize_public_proof(address owner,ProofBorrowSpan views,Proof
 
 struct ProofConditionCases { address no; address yes; };
 struct ProofConditionOperand { address slots; address nonzero; usize nonzero_count; };
+struct ModeledConditionOperand { ProofConditionOperand proof; PathConditionSource source; address path; };
+struct CommonConditionOperand { address slots; address origins; address aliases; };
+extern "C" void bind_common_value_conditions(ProofConditionType shape,CommonConditionOperand left,
+    CommonConditionOperand right,address outputs,cfn<ProofConditionCases,address,address> rename) on cpu
+    requires nonzero(shape.scalar) requires nonzero(rename);
 extern "C" ProofConditionCases select_condition_cases(ProofConditionCases branch,ProofConditionCases yes,ProofConditionCases no) on cpu;
 extern "C" ProofConditionCases common_condition_terms(ProofConditionCases first,address terms,usize count) on cpu;
 extern "C" ProofConditionCases read_condition_cases(ProofConditionOperand operand,usize component) on cpu;
-extern "C" void join_condition_slots(address output,usize width,ProofConditionOperand left,
-    ProofConditionOperand right,ProofConditionCases branch) on cpu;
+extern "C" void join_condition_slots(address output,usize width,ModeledConditionOperand left,
+    ModeledConditionOperand right,ProofConditionCases branch) on cpu
+    requires nonzero(left.source.shape.scalar) requires nonzero(right.source.shape.scalar);

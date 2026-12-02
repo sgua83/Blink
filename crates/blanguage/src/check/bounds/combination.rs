@@ -1,5 +1,6 @@
 //! The B Clause owner composes the original immutable nodes.
-use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts, Proof, Scalar, ScalarRanges, Ty, ValueIdentity, range_sets};
+use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts,
+    OriginRows, OutputBindings, Proof, Reg, ScalarRanges, Ty, ValueIdentity, range_sets};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr::{self, NonNull}};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
@@ -40,45 +41,43 @@ pub(super) fn branch(parent: &Clause, condition: &SharedCondition, truth: bool) 
 type PathEnvironment = std::collections::BTreeMap<String, super::Binding>;
 
 #[repr(C)]
-enum PathConditionKind {
-    Other,
-    Boolean,
-    Integer,
+struct ConditionType {
+    model: Borrowed,
+    width: usize,
+    scalar: unsafe extern "C" fn(Borrowed, usize) -> u32,
 }
 
-#[repr(C)]
-struct PathComponent {
-    kind: PathConditionKind,
-    identity: Borrowed,
+impl ConditionType {
+    fn new(ty: Option<&Ty>) -> Self {
+        Self {
+            model: ty.map_or(ptr::null(), borrowed),
+            width: ty.map_or(0, |ty| ty.components.len()),
+            scalar: condition_scalar,
+        }
+    }
 }
 
 #[repr(C)]
 struct PathSource {
-    context: Borrowed,
-    environment: Borrowed,
-    component: unsafe extern "C" fn(Borrowed, usize) -> PathComponent,
-    capture: unsafe extern "C" fn(Borrowed) -> Slot,
+    shape: ConditionType,
+    origins: *const OriginRows,
 }
 
-struct PathBinding<'a> {
-    scalars: &'a [(Scalar, u32)],
-    origins: &'a [super::OriginList],
+impl PathSource {
+    fn new(ty: Option<&Ty>, origins: &OriginRows) -> Self {
+        Self { shape: ConditionType::new(ty), origins }
+    }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_slots::condition_slots_bind_path"]
-    fn b_bind_proof_path(conditions: &mut ConditionSlots, width: usize, path: Borrowed, source: PathSource);
+    fn b_bind_proof_path(conditions: &mut ConditionSlots, path: Borrowed, source: PathSource,
+        environment: Borrowed, capture: unsafe extern "C" fn(Borrowed) -> Slot);
 }
 
-unsafe extern "C" fn path_component(context: Borrowed, index: usize) -> PathComponent {
-    let binding = unsafe { &*context.cast::<PathBinding<'_>>() };
-    let kind = match binding.scalars[index].0 {
-        Scalar::Bool => PathConditionKind::Boolean,
-        scalar if scalar.is_integer() => PathConditionKind::Integer,
-        _ => return PathComponent { kind: PathConditionKind::Other, identity: ptr::null() },
-    };
-    let identity = binding.origins.get(index).and_then(|row| row.first()).map_or(ptr::null(), borrowed);
-    PathComponent { kind, identity }
+unsafe extern "C" fn condition_scalar(model: Borrowed, index: usize) -> u32 {
+    let ty = unsafe { &*model.cast::<Ty>() };
+    ty.components[index].0 as u32
 }
 
 unsafe extern "C" fn capture_path_environment(environment: Borrowed) -> Slot {
@@ -87,23 +86,28 @@ unsafe extern "C" fn capture_path_environment(environment: Borrowed) -> Slot {
 }
 
 pub(super) fn bind_proof_path(proof: &mut Proof, ty: &Ty, path: &Clause, environment: Option<&PathEnvironment>) {
-    bind_path_conditions(&proof.origins, &mut proof.conditions, ty, path, environment);
+    let source = PathSource::new(Some(ty), &proof.origins);
+    let environment = environment.map_or(ptr::null(), borrowed);
+    unsafe { b_bind_proof_path(&mut proof.conditions, path.raw(), source, environment, capture_path_environment) };
 }
 
-fn bind_path_conditions(
-    origins: &[super::OriginList], conditions: &mut ConditionSlots,
-    ty: &Ty, path: &Clause, environment: Option<&PathEnvironment>,
+#[repr(C)]
+struct CommonOperand {
+    slots: *mut ConditionSlots,
+    origins: *const OriginRows,
+    aliases: Borrowed,
+}
+
+pub(super) fn bind_common_value(
+    left: &mut Proof, right: &mut Proof, left_ty: &Ty, right_ty: &Ty, outputs: Option<&[Reg]>,
 ) {
-    let binding = PathBinding { scalars: &ty.components, origins };
-    let source = PathSource {
-        context: borrowed(&binding),
-        environment: environment.map_or(ptr::null(), borrowed),
-        component: path_component,
-        capture: capture_path_environment,
-    };
-    unsafe { b_bind_proof_path(conditions, ty.components.len(), path.raw(), source); }
+    let left_aliases = Clause::facts(left.facts(left_ty));
+    let right_aliases = Clause::facts(right.facts(right_ty));
+    let left = CommonOperand { slots: &mut left.conditions, origins: &left.origins, aliases: left_aliases.raw() };
+    let right = CommonOperand { slots: &mut right.conditions, origins: &right.origins, aliases: right_aliases.raw() };
+    let outputs = outputs.map_or(ptr::null(), <[Reg]>::as_ptr);
+    unsafe { bind_common_value_conditions(ConditionType::new(Some(left_ty)), left, right, outputs, rename_common_pair) }
 }
-
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -130,6 +134,11 @@ impl OwnedConditionCases {
     }
 }
 
+unsafe extern "C" fn rename_common_pair(cases: *const Condition, bindings: &OutputBindings) -> Condition {
+    // Both roots stay borrowed through the original shared graph traversal.
+    unsafe { &*cases }.output_bound(bindings)
+}
+
 #[repr(C)]
 struct ConditionOperand {
     slots: *const ConditionSlots,
@@ -138,18 +147,38 @@ struct ConditionOperand {
 }
 
 impl ConditionOperand {
-    fn from_proof(proof: &Proof, bound: Option<&ConditionSlots>) -> Self {
+    fn from_proof(proof: &Proof) -> Self {
         Self {
-            slots: bound.unwrap_or(&proof.conditions),
+            slots: &proof.conditions,
             nonzero: proof.nonzero.as_ptr(),
             nonzero_count: proof.nonzero.len(),
         }
     }
 }
 
+#[repr(C)]
+struct ModeledOperand {
+    proof: ConditionOperand,
+    source: PathSource,
+    path: Borrowed,
+}
+
+impl ModeledOperand {
+    fn new(proof: &Proof, ty: Option<&Ty>, path: Option<&Clause>) -> Self {
+        Self {
+            proof: ConditionOperand::from_proof(proof),
+            source: PathSource::new(ty, &proof.origins),
+            path: path.map_or(ptr::null(), |path| path.raw()),
+        }
+    }
+}
+
 unsafe extern "C" {
+    #[link_name = "bootstrap.condition_slots::bind_common_value_conditions"]
+    fn bind_common_value_conditions(shape: ConditionType, left: CommonOperand, right: CommonOperand,
+        outputs: *const Reg, rename: unsafe extern "C" fn(*const Condition, &OutputBindings) -> Condition);
     #[link_name = "bootstrap.condition_slots::join_condition_slots"]
-    fn join_condition_slots(output: &mut ConditionSlots, width: usize, left: ConditionOperand, right: ConditionOperand,
+    fn join_condition_slots(output: &mut ConditionSlots, width: usize, left: ModeledOperand, right: ModeledOperand,
         branch: ConditionCases);
     #[link_name = "bootstrap.condition_slots::common_condition_terms"]
     fn common_condition_terms(first: ConditionCases, terms: *const Condition, count: usize) -> OwnedConditionCases;
@@ -159,23 +188,18 @@ unsafe extern "C" {
     fn select_condition_cases(branch: ConditionCases, yes: ConditionCases, no: ConditionCases) -> OwnedConditionCases;
 }
 
-fn bound_conditions(proof: &Proof, ty: &Ty) -> Option<ConditionSlots> {
-    let facts = proof.facts(ty);
-    if facts.is_empty() {
-        return None;
-    }
-    let mut slots = proof.conditions.clone();
-    bind_path_conditions(&proof.origins, &mut slots, ty, &Clause::facts(facts), None);
-    Some(slots)
+fn model_path(proof: &Proof, ty: Option<&Ty>) -> Option<Clause> {
+    let facts = proof.facts(ty?);
+    (!facts.is_empty()).then(|| Clause::facts(facts))
 }
 
 pub(super) fn join_conditions(
     left: &Proof, right: &Proof, width: usize, branch: Option<&Condition>, model: Option<&Ty>,
 ) -> ConditionSlots {
-    let (bound_left, bound_right) = model.map_or((None, None),
-        |ty| (bound_conditions(left, ty), bound_conditions(right, ty)));
-    let left = ConditionOperand::from_proof(left, bound_left.as_ref());
-    let right = ConditionOperand::from_proof(right, bound_right.as_ref());
+    let left_path = model_path(left, model);
+    let right_path = model_path(right, model);
+    let left = ModeledOperand::new(left, model, left_path.as_ref());
+    let right = ModeledOperand::new(right, model, right_path.as_ref());
     let branch = branch.map_or(ConditionCases { no: ptr::null(), yes: ptr::null() }, ConditionCases::borrowed);
     let mut result = ConditionSlots::new();
     unsafe { join_condition_slots(&mut result, width, left, right, branch) };
@@ -188,8 +212,9 @@ pub(super) fn common_terms(terms: &[Condition]) -> Option<Condition> {
 }
 
 pub(super) fn read_condition(proof: &Proof, component: usize) -> Condition {
-    unsafe { read_condition_cases(ConditionOperand::from_proof(proof, None), component) }.into_condition()
+    unsafe { read_condition_cases(ConditionOperand::from_proof(proof), component) }.into_condition()
 }
+
 
 pub(super) fn select_condition(branch: &Condition, yes: &Condition, no: &Condition) -> Condition {
     unsafe { select_condition_cases(ConditionCases::borrowed(branch),
