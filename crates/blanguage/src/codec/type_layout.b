@@ -639,3 +639,107 @@ extern "C" StorageFacts storage_facts(StageSpan code, StorageHost host, i64 phas
     u32 preserve = storage_visit(code, host, phase, true, groups, output);
     return StorageFacts(preserve, groups.count);
 }
+
+address execution_argument_word(address words, usize index) on cpu {
+    return unsafe_address(address_bits(words) + index * 4u64);
+}
+
+extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu {
+    usize index = offset / 4u64;
+    let word = execution_argument_word(words, index);
+    if (value.size < 4) {
+        let shift = u32(offset % 4u64) * 8;
+        let mask = (value.size == 1 ? 255 : 65535) << shift;
+        unsafe_position<u32>(word) = (unsafe_position<u32>(word) & ~mask) | (u32(value.bits) << shift);
+    } else {
+        unsafe_position<u32>(word) = u32(value.bits);
+        if (value.size == 8) {
+            unsafe_position<u32>(execution_argument_word(words, index + 1u64)) = u32(value.bits >> 32);
+        }
+    }
+}
+
+u32 execution_argument_length(address words, usize binding) on cpu {
+    return unsafe_position<u32>(execution_argument_word(words, 2u64 + binding));
+}
+
+ExecutionArgumentStatus execution_argument_capacity(address words, ExecutionArgumentStage stage) on cpu {
+    if (stage.operation == ExecutionArgumentStatus::Valid) { return ExecutionArgumentStatus::Valid; }
+    let source = execution_argument_length(words, stage.source);
+    if (stage.operation == ExecutionArgumentStatus::Compact &&
+        source != execution_argument_length(words, stage.flags)) {
+        return ExecutionArgumentStatus::Compact;
+    }
+    let target = execution_argument_length(words, stage.target);
+    if (stage.operation == ExecutionArgumentStatus::Scan && stage.has_prefix == 0) {
+        return target != source ? stage.operation : ExecutionArgumentStatus::Valid;
+    }
+    return target < source ? stage.operation : ExecutionArgumentStatus::Valid;
+}
+
+extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, usize values,
+    address context, ExecutionArgumentHost host) on cpu
+    requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
+    requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
+    requires nonzero(host.field) requires nonzero(host.value) {
+    if (shapes != layout.datasets) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
+    let words = host.allocate(context, u64(layout.bytes) / 4u64);
+    usize index = 0u64;
+    while (index < layout.datasets) {
+        let shape = host.shape(context, index);
+        if (shape.layout == 0) { return ExecutionArgumentResult(ExecutionArgumentStatus::Layout, index); }
+        if (shape.fixed != 0 && shape.count != shape.expected) {
+            return ExecutionArgumentResult(ExecutionArgumentStatus::FixedCount, index);
+        }
+        unsafe_position<u32>(execution_argument_word(words, 2u64 + index)) = shape.count;
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < layout.relations) {
+        let pair = host.relation(context, index);
+        if (execution_argument_length(words, pair.left) != execution_argument_length(words, pair.right)) {
+            return ExecutionArgumentResult(ExecutionArgumentStatus::SameLength, index);
+        }
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < layout.stages) {
+        let stage = host.stage(context, index);
+        if (stage.has_selection != 0 && execution_argument_length(words, stage.selection) < execution_argument_length(words, stage.domain)) {
+            return ExecutionArgumentResult(ExecutionArgumentStatus::Selection, index);
+        }
+        ExecutionArgumentInput input = host.input(context);
+        while (input.present != 0) {
+            if (input.binding != stage.domain && execution_argument_length(words, input.binding) < execution_argument_length(words, stage.domain)) {
+                return ExecutionArgumentResult(ExecutionArgumentStatus::Tile, index);
+            }
+            input = host.input(context);
+        }
+        let status = execution_argument_capacity(words, stage);
+        if (status != ExecutionArgumentStatus::Valid) { return ExecutionArgumentResult(status, index); }
+        index += 1u64;
+    }
+    usize expected = 0u64;
+    index = 0u64;
+    while (index < layout.uniforms) {
+        expected += host.uniform(context, index).components;
+        index += 1u64;
+    }
+    if (values != expected) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformCount, expected); }
+    usize value = 0u64;
+    index = 0u64;
+    while (index < layout.uniforms) {
+        let uniform = host.uniform(context, index);
+        usize component = 0u64;
+        while (component < uniform.components) {
+            let field = host.field(context, index, component);
+            let actual = host.value(context, value);
+            if (actual.scalar != field.scalar) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
+            write_execution_scalar(words, u64(uniform.offset + field.offset), actual);
+            value += 1u64;
+            component += 1u64;
+        }
+        index += 1u64;
+    }
+    return ExecutionArgumentResult(ExecutionArgumentStatus::Valid, 0u64);
+}

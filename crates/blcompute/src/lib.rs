@@ -10,6 +10,7 @@ pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMi
 pub mod vulkan;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
 use blanguage::ir::{ExecutionPlan, ProgramInterface, Scalar, Ty};
+use std::ffi::c_void;
 pub use views::{DatasetView, ReadDataset, ViewBinding};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
@@ -60,21 +61,19 @@ impl Value {
             Self::I16(v) => u64::from(v as u16),
         }
     }
-    fn write_words(self, words: &mut [u32], offset: usize) {
-        let bits = self.bits();
-        let word = offset / 4;
+    fn execution_scalar(self) -> ExecutionArgumentScalar {
         let scalar = self.scalar();
-        if scalar.size() < 4 {
-            let shift = (offset % 4) * 8;
-            let mask = (scalar.bit_mask() as u32) << shift;
-            words[word] = words[word] & !mask | (bits as u32) << shift;
-        } else {
-            words[word] = bits as u32;
-            if scalar.size() == 8 {
-                words[word + 1] = (bits >> 32) as u32;
-            }
-        }
+        ExecutionArgumentScalar { bits: self.bits(), scalar: scalar as u32, size: scalar.size() }
     }
+
+    fn write_words(self, words: &mut [u32], offset: usize) {
+        let value = self.execution_scalar();
+        let first = offset / 4;
+        let count = if value.size == 8 { 2 } else { 1 };
+        let words = &mut words[first..first + count];
+        unsafe { write_execution_scalar(words.as_mut_ptr(), offset % 4, value) };
+    }
+
 }
 fn disk_file_length(input: &std::fs::File) -> std::io::Result<Option<u64>> {
     #[cfg(windows)]
@@ -427,113 +426,209 @@ impl Dataset {
         Ok(())
     }
 }
-pub(crate) fn arguments<'a>(
-    program: &ExecutionPlan,
-    shapes: impl ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>,
-    values: &[Value],
-) -> Result<Vec<u32>> {
-    if shapes.len() != program.buffers().len() {
-        return Err(error("设备调用的数据集数量不匹配"));
+#[repr(C)]
+struct ExecutionArgumentLayout {
+    datasets: usize,
+    relations: usize,
+    stages: usize,
+    uniforms: usize,
+    bytes: u32,
+}
+
+#[repr(C)]
+struct ExecutionArgumentShape { layout: u32, count: u32, fixed: u32, expected: u32 }
+
+#[repr(C)]
+struct ExecutionArgumentPair { left: usize, right: usize }
+
+#[repr(C)]
+struct ExecutionArgumentInput { binding: usize, present: u32 }
+
+#[repr(C)]
+struct ExecutionArgumentStage {
+    domain: usize,
+    selection: usize,
+    has_selection: u32,
+    operation: ExecutionArgumentStatus,
+    source: usize,
+    flags: usize,
+    target: usize,
+    has_prefix: u32,
+}
+
+#[repr(C)]
+struct ExecutionArgumentUniform { components: usize, offset: u32 }
+
+#[repr(C)]
+struct ExecutionArgumentField { scalar: u32, offset: u32 }
+
+#[repr(C)]
+struct ExecutionArgumentScalar { bits: u64, scalar: u32, size: u32 }
+
+#[repr(C)]
+struct ExecutionArgumentHost {
+    allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u32,
+    shape: unsafe extern "C" fn(*mut c_void, usize) -> ExecutionArgumentShape,
+    relation: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentPair,
+    stage: unsafe extern "C" fn(*mut c_void, usize) -> ExecutionArgumentStage,
+    input: unsafe extern "C" fn(*mut c_void) -> ExecutionArgumentInput,
+    uniform: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentUniform,
+    field: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentField,
+    value: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentScalar,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum ExecutionArgumentStatus {
+    Valid, DatasetCount, Layout, FixedCount, SameLength, Selection, Tile, Compact, Sort, Scan,
+    CustomScan, CustomSegmentedReduce, SegmentedReduce, UniformCount, UniformType,
+}
+
+#[repr(C)]
+struct ExecutionArgumentResult { status: ExecutionArgumentStatus, index: usize }
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::prepare_execution_arguments"]
+    fn prepare_execution_arguments(
+        layout: ExecutionArgumentLayout, shapes: usize, values: usize,
+        context: *mut c_void, host: ExecutionArgumentHost,
+    ) -> ExecutionArgumentResult;
+    #[link_name = "codec.type_layout::write_execution_scalar"]
+    fn write_execution_scalar(words: *mut u32, offset: usize, value: ExecutionArgumentScalar);
+}
+
+struct ExecutionArguments<'p, I> {
+    program: &'p ExecutionPlan,
+    shapes: I,
+    values: &'p [Value],
+    words: Vec<u32>,
+    inputs: Option<std::collections::btree_set::Iter<'p, (usize, u32)>>,
+}
+
+impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArguments<'_, I> {
+    const HOST: ExecutionArgumentHost = ExecutionArgumentHost {
+        allocate: Self::allocate, shape: Self::shape, relation: Self::relation, stage: Self::stage,
+        input: Self::input, uniform: Self::uniform, field: Self::field, value: Self::value,
+    };
+
+    unsafe extern "C" fn allocate(context: *mut c_void, count: usize) -> *mut u32 {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.words.resize(count, 0);
+        state.words.as_mut_ptr()
     }
-    let mut words = vec![0; program.uniform_bytes() as usize / 4];
-    for (i, ((ty, count, offset), expected)) in shapes.zip(program.buffers()).enumerate() {
+
+    unsafe extern "C" fn shape(context: *mut c_void, index: usize) -> ExecutionArgumentShape {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let (ty, count, offset) = state.shapes.next().unwrap();
+        let expected = &state.program.buffers()[index];
         let matches = match offset {
             Some(offset) => ty.field_layout_at(offset, &expected.ty).is_some(),
             None => *ty == expected.ty,
         };
-        if !matches {
-            return Err(error(format!(
-                "绑定 {} 的数据布局与程序不一致",
-                expected.name
-            )));
+        ExecutionArgumentShape {
+            layout: u32::from(matches), count,
+            fixed: u32::from(expected.count.is_some()), expected: expected.count.unwrap_or(0),
         }
-        if expected.count.is_some_and(|n| n != count) {
-            return Err(error(format!(
-                "绑定 {} 的元素数不满足程序形状 {:?}",
-                expected.name, expected.count
-            )));
-        }
-        words[2 + i] = count;
     }
-    let length = |binding: usize| words[2 + binding];
-    for &(left, right) in program.length_requirements() {
-        if length(left) != length(right) {
-            return Err(error(format!(
-                "程序 {} 的 same_length({}, {}) 不满足：实际元素数 {} 与 {}",
+
+    unsafe extern "C" fn relation(context: *const c_void, index: usize) -> ExecutionArgumentPair {
+        let state = unsafe { &*context.cast::<Self>() };
+        let (left, right) = state.program.length_requirements()[index];
+        ExecutionArgumentPair { left, right }
+    }
+
+    unsafe extern "C" fn stage(context: *mut c_void, index: usize) -> ExecutionArgumentStage {
+        use blanguage::ir::Operation;
+        use ExecutionArgumentStatus as Kind;
+
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let stage = &state.program.stages()[index];
+        state.inputs = Some(stage.input_words().iter());
+        let (operation, source, flags, target) = match &stage.operation {
+            Operation::Compact(value) => (Kind::Compact, value.source, value.flags, value.target),
+            Operation::StableSort(value) => (Kind::Sort, value.source, 0, value.target),
+            Operation::ScanExclusive(value) => (Kind::Scan, value.values.source, 0, value.values.target),
+            Operation::CustomScan(value) => (Kind::CustomScan, value.values.fields.source, 0, value.values.fields.target),
+            Operation::CustomSegmentedReduce(value) =>
+                (Kind::CustomSegmentedReduce, value.values.fields.source, 0, value.values.fields.target),
+            Operation::SegmentedReduce(value) => (Kind::SegmentedReduce, value.values.fields.source, 0, value.values.fields.target),
+            _ => (Kind::Valid, 0, 0, 0),
+        };
+        ExecutionArgumentStage {
+            domain: stage.domain, selection: stage.selection.map_or(0, |value| value.binding),
+            has_selection: u32::from(stage.selection.is_some()), operation, source, flags, target,
+            has_prefix: u32::from(stage.prefix.is_some()),
+        }
+    }
+
+    unsafe extern "C" fn input(context: *mut c_void) -> ExecutionArgumentInput {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        match state.inputs.as_mut().unwrap().next() {
+            Some(&(binding, _)) => ExecutionArgumentInput { binding, present: 1 },
+            None => ExecutionArgumentInput { binding: 0, present: 0 },
+        }
+    }
+
+    unsafe extern "C" fn uniform(context: *const c_void, index: usize) -> ExecutionArgumentUniform {
+        let state = unsafe { &*context.cast::<Self>() };
+        let uniform = &state.program.uniforms()[index];
+        ExecutionArgumentUniform { components: uniform.ty.components.len(), offset: uniform.offset }
+    }
+
+    unsafe extern "C" fn field(context: *const c_void, index: usize, component: usize) -> ExecutionArgumentField {
+        let state = unsafe { &*context.cast::<Self>() };
+        let (scalar, offset) = state.program.uniforms()[index].ty.components[component];
+        ExecutionArgumentField { scalar: scalar as u32, offset }
+    }
+
+    unsafe extern "C" fn value(context: *const c_void, index: usize) -> ExecutionArgumentScalar {
+        let state = unsafe { &*context.cast::<Self>() };
+        state.values[index].execution_scalar()
+    }
+}
+
+pub(crate) fn arguments<'a, I>(program: &ExecutionPlan, shapes: I, values: &[Value]) -> Result<Vec<u32>>
+where
+    I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>,
+{
+    use ExecutionArgumentStatus as Status;
+
+    let layout = ExecutionArgumentLayout {
+        datasets: program.buffers().len(), relations: program.length_requirements().len(),
+        stages: program.stages().len(), uniforms: program.uniforms().len(), bytes: program.uniform_bytes(),
+    };
+    let count = shapes.len();
+    let mut input = ExecutionArguments { program, shapes, values, words: Vec::new(), inputs: None };
+    // The original compiler plan supplies the word layout. The call owns the zeroed buffer until it returns.
+    let result = unsafe {
+        prepare_execution_arguments(layout, count, values.len(), std::ptr::from_mut(&mut input).cast(),
+            ExecutionArguments::<I>::HOST)
+    };
+    let index = result.index;
+    let message = match result.status {
+        Status::Valid => return Ok(input.words),
+        Status::DatasetCount => "设备调用的数据集数量不匹配".into(),
+        Status::Layout => format!("绑定 {} 的数据布局与程序不一致", program.buffers()[index].name),
+        Status::FixedCount => {
+            let expected = &program.buffers()[index];
+            format!("绑定 {} 的元素数不满足程序形状 {:?}", expected.name, expected.count)
+        }
+        Status::SameLength => {
+            let (left, right) = program.length_requirements()[index];
+            format!("程序 {} 的 same_length({}, {}) 不满足：实际元素数 {} 与 {}",
                 program.name(), program.buffers()[left].name, program.buffers()[right].name,
-                length(left), length(right)
-            )));
+                input.words[2 + left], input.words[2 + right])
         }
-    }
-    for stage in program.stages() {
-        if let Some(selection) = stage.selection
-            && length(selection.binding) < length(stage.domain)
-        {
-            return Err(error("where 实际谓词容量不能小于原始域容量"));
-        }
-        for &(source, _) in stage.input_words() {
-            if source != stage.domain && length(source) < length(stage.domain) {
-                return Err(error("tile 实际源容量不能小于阶段域容量"));
-            }
-        }
-        if let blanguage::ir::Operation::Compact(c) = &stage.operation {
-            if length(c.source) != length(c.flags) || length(c.target) < length(c.source) {
-                return Err(error(
-                    "compact 实际输入／谓词长度或输出容量不满足并行写入要求",
-                ));
-            }
-        }
-        if let blanguage::ir::Operation::StableSort(s) = &stage.operation {
-            if length(s.target) < length(s.source) {
-                return Err(error("排序的实际输出容量不足以容纳输入域"));
-            }
-        }
-        if let blanguage::ir::Operation::ScanExclusive(r) = &stage.operation {
-            let r = &r.values;
-            if (stage.prefix.is_none() && length(r.source) != length(r.target))
-                || (stage.prefix.is_some() && length(r.target) < length(r.source))
-            {
-                return Err(error("扫描的实际输出容量不满足输入域"));
-            }
-        }
-        if let blanguage::ir::Operation::CustomScan(r) = &stage.operation
-            && length(r.values.fields.target) < length(r.values.fields.source)
-        {
-            return Err(error("自定义扫描的实际输出容量不足以容纳输入域"));
-        }
-        if let blanguage::ir::Operation::CustomSegmentedReduce(r) = &stage.operation
-            && length(r.values.fields.target) < length(r.values.fields.source)
-        {
-            return Err(error("自定义分段归约的实际输出容量不足以容纳输入段"));
-        }
-        if let blanguage::ir::Operation::SegmentedReduce(r) = &stage.operation {
-            let fields = &r.values.fields;
-            if length(fields.target) < length(fields.source) {
-                return Err(error("分段归约的实际目标容量不足以容纳输入段"));
-            }
-        }
-    }
-    let expected: usize = program
-        .uniforms()
-        .iter()
-        .map(|u| u.ty.components.len())
-        .sum();
-    if values.len() != expected {
-        return Err(error(format!(
-            "需要 {expected} 个标量参数，实际 {}",
-            values.len()
-        )));
-    }
-    let mut at = 0;
-    for uniform in program.uniforms() {
-        for (scalar, offset) in &uniform.ty.components {
-            let value = values[at];
-            if value.scalar() != *scalar {
-                return Err(error(format!("参数 {} 的分量类型不匹配", uniform.name)));
-            }
-            value.write_words(&mut words, (uniform.offset + offset) as usize);
-            at += 1;
-        }
-    }
-    Ok(words)
+        Status::Selection => "where 实际谓词容量不能小于原始域容量".into(),
+        Status::Tile => "tile 实际源容量不能小于阶段域容量".into(),
+        Status::Compact => "compact 实际输入／谓词长度或输出容量不满足并行写入要求".into(),
+        Status::Sort => "排序的实际输出容量不足以容纳输入域".into(),
+        Status::Scan => "扫描的实际输出容量不满足输入域".into(),
+        Status::CustomScan => "自定义扫描的实际输出容量不足以容纳输入域".into(),
+        Status::CustomSegmentedReduce => "自定义分段归约的实际输出容量不足以容纳输入段".into(),
+        Status::SegmentedReduce => "分段归约的实际输出容量不足以容纳输入段".into(),
+        Status::UniformCount => format!("需要 {index} 个标量参数，实际 {}", values.len()),
+        Status::UniformType => format!("参数 {} 的分量类型不匹配", program.uniforms()[index].name),
+    };
+    Err(error(message))
 }
