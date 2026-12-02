@@ -71,8 +71,11 @@ impl Builder {
     pub fn new(source:Option<Source>)->Result<Self> {
         let (data,length)=source.as_ref().map_or((std::ptr::null_mut(),0),|s|(s.text.as_ptr().cast_mut().cast(),s.text.len()as u64));
         let created=unsafe{wire::create(data,length)};checked(created.error)?;
+        Ok(unsafe { Self::adopt(created.storage, source) })
+    }
+    unsafe fn adopt(raw: *mut c_void, source: Option<Source>) -> Self {
         if let Some(source) = source { let _ = Arc::into_raw(source.text); }
-        Ok(Self{owner:Owner{raw:unsafe{NonNull::new_unchecked(created.storage)}}})
+        Self { owner: Owner { raw: unsafe { NonNull::new_unchecked(raw) } } }
     }
     pub fn read_text(&self,text:wire::Text)->&str {self.owner.text(text)}
     pub fn finish<T>(self,offset:u64)->Node<T> {Node{owner:self.owner,offset,marker:PhantomData}}
@@ -544,6 +547,79 @@ impl Structural for wire::ExternalNode {
     fn compare(a:&External,b:&External)->std::cmp::Ordering{a.library().cmp(b.library()).then_with(||a.symbol().cmp(b.symbol()))}
 }
 
-impl Builder {pub(crate) fn raw_for_parser(&self)->*mut std::ffi::c_void {self.owner.raw.as_ptr()}}
+pub(crate) mod parser {
+    use super::{Builder, Module, Type, List, StorageFailure, wire};
+    use crate::ast::{Diagnostic, Result, Source, Span};
+    use std::ffi::c_void;
 
+    #[repr(u32)]
+    enum ParseMode { Module, Entry, Type }
 
+    #[repr(C)]
+    struct ParseProduct {
+        storage: *mut c_void,
+        offset: u64,
+        name: wire::Text,
+        arguments: wire::Optional<wire::Slice>,
+        span: wire::Span,
+        code: u32,
+        release_error: wire::StorageError,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.source_parse::parse_source"]
+        fn parse_source(
+            source: *const u8, length: usize, mode: ParseMode, context: *mut c_void,
+            append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        ) -> ParseProduct;
+    }
+
+    unsafe extern "C" fn append_message(context: *mut c_void, data: *const u8, length: usize) {
+        let message = unsafe { &mut *context.cast::<String>() };
+        let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, length)) };
+        message.push_str(text);
+    }
+
+    fn produce(source: &Source, mode: ParseMode) -> Result<(Builder, ParseProduct)> {
+        let mut message = String::new();
+        let product = unsafe {
+            parse_source(source.text.as_ptr(), source.text.len(), mode, std::ptr::from_mut(&mut message).cast(), append_message)
+        };
+        if product.release_error.kind != 0 {
+            let error = StorageFailure { kind: product.release_error.kind, native_code: product.release_error.native_code };
+            panic!("{error}");
+        }
+        if product.code == 0 {
+            // The store borrows the exact source already passed to B. The SDK
+            // gives it one retained reference until the last syntax view drops.
+            let storage = unsafe { Builder::adopt(product.storage, Some(source.clone())) };
+            return Ok((storage, product));
+        }
+        let code = match product.code {
+            1 => "B001", 2 => "B002", 3 => "B003", 4 => "B004",
+            10 => "B010", 11 => "B011", 12 => "B012", 13 => "B013", 14 => "B014",
+            100 => "B100", 225 => "B225", 231 => "B231", 232 => "B232", 235 => "B235",
+            263 => "B263", 266 => "B266", 385 => "B385", 386 => "B386",
+            code => panic!("unknown source diagnostic {code}"),
+        };
+        let span = Span { start: product.span.start as usize, end: product.span.end as usize };
+        Err(Diagnostic { source: source.clone(), span, code, message })
+    }
+
+    pub(crate) fn parse(source: Source) -> Result<Module> {
+        let (storage, module) = produce(&source, ParseMode::Module)?;
+        Ok(Module { source, root: storage.finish(module.offset) })
+    }
+
+    pub(crate) fn entry(source: Source) -> Result<(String, Option<List<wire::ArgumentNode>>)> {
+        let (storage, entry) = produce(&source, ParseMode::Entry)?;
+        let name = storage.read_text(entry.name).to_owned();
+        let arguments = (entry.arguments.present != 0).then(|| storage.finish_list(entry.arguments.value));
+        Ok((name, arguments))
+    }
+
+    pub(crate) fn type_query(source: Source) -> Result<Type> {
+        let (storage, ty) = produce(&source, ParseMode::Type)?;
+        Ok(storage.finish(ty.offset))
+    }
+}

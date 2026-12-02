@@ -24,8 +24,6 @@ pub mod ir;
 mod json;
 mod text;
 #[cfg(feature = "compiler")]
-mod lexer;
-#[cfg(feature = "compiler")]
 mod names;
 #[cfg(feature = "compiler")]
 pub mod linker;
@@ -37,7 +35,7 @@ pub mod object;
 #[cfg(feature = "compiler")]
 mod optimize;
 #[cfg(feature = "compiler")]
-mod parser;
+pub(crate) use syntax::parser;
 #[cfg(feature = "compiler")]
 pub(crate) use compiler::parallel;
 pub mod resource;

@@ -235,6 +235,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "pe" => &["coff_read", "combine"],
                 "function_body" => &["names", "proof_facts"],
                 "parser" => &["unicode_scalar", "lexer", "ast_storage"],
+                "source_parse" => &["parser", "lexer", "ast_storage"],
                 _ => &[],
             };
             for &input in inputs {
@@ -299,6 +300,7 @@ const MODULES: &[&str] = &[
     "lexer",
     "ast_storage",
     "parser",
+    "source_parse",
     "names",
     "signatures",
     "type_families",
