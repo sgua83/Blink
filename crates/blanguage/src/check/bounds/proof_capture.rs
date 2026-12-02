@@ -1,17 +1,17 @@
 //! The original Value supplies fields, and the original Proof owns each result.
 use super::*;
-use std::{ffi::c_void, ptr::{self, NonNull}};
+use std::{ffi::c_void, mem::{offset_of, size_of}, ptr::{self, NonNull}};
 
 type Slot = *mut c_void;
 
 #[repr(u32)]
-enum CaptureKind { Full, Selected, Append, Returned }
+enum CaptureKind { Full, Selected, Append, Returned, Projected }
 
 #[repr(u32)]
 enum Storage { Project = 1, ProjectAddress = 2 }
 
 #[repr(u32)]
-enum Preparation { PreserveStorage, PreserveReturn, AlignAddresses, Project }
+enum Preparation { Preserve, AlignAddresses, Project }
 
 #[repr(C)]
 struct Capture<'a> {
@@ -36,11 +36,15 @@ struct Source {
     domain_count: usize,
     conditions: *const ConditionSlots,
     constants: *const Bits,
+    scalar_fields: *const Scalar,
+    scalar_stride: usize,
 }
 
 impl Source {
     fn borrow(value: &Value) -> Self {
         let proof = &value.proof;
+        let components = value.ty.components.as_ptr().cast::<u8>();
+        let scalar_fields = components.wrapping_add(offset_of!((Scalar, u32), 0)).cast();
         Self {
             origins: &proof.origins,
             registers: value.regs.as_ptr(),
@@ -53,6 +57,8 @@ impl Source {
             domain_count: proof.domains.len(),
             conditions: &proof.conditions,
             constants: value.constant.as_ref().map_or(ptr::null(), |bits| bits.as_ptr()),
+            scalar_fields,
+            scalar_stride: size_of::<(Scalar, u32)>(),
         }
     }
 }
@@ -85,26 +91,19 @@ struct Output {
 
 #[repr(C)]
 struct Host {
-    scalar: unsafe extern "C" fn(Slot, usize) -> *const Scalar,
     prepare: unsafe extern "C" fn(Slot, Preparation, usize, Lengths) -> Output,
     storage: unsafe extern "C" fn(Slot, usize, Storage),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
-    fn capture_condition(source: Source, component: usize, scalar: &Scalar) -> Option<NonNull<StoredClause>>;
+    fn capture_condition(source: Source, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
     fn capture(context: Slot, input: Input, kind: CaptureKind, host: Host) -> Lengths;
 }
 
 pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
-    let scalar = &value.ty.components[component].0;
-    unsafe { capture_condition(Source::borrow(value), component, scalar) }.map(SharedCondition)
-}
-
-unsafe extern "C" fn scalar(context: Slot, component: usize) -> *const Scalar {
-    let state = unsafe { &*context.cast::<Capture<'_>>() };
-    &state.value.ty.components[component].0
+    unsafe { capture_condition(Source::borrow(value), component) }.map(SharedCondition)
 }
 
 unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize, lengths: Lengths) -> Output {
@@ -112,7 +111,7 @@ unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize, len
     let original = &state.value.proof;
     match mode {
         Preparation::AlignAddresses => state.addresses.resize_with(count, || None),
-        Preparation::PreserveStorage | Preparation::PreserveReturn => {
+        Preparation::Preserve => {
             state.views.clone_from(&original.views);
             state.addresses.clone_from(&original.addresses);
         }
@@ -153,7 +152,7 @@ fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize]
     let mut state = Capture { value, ranges: &mut output.ranges, nonzero: &mut output.nonzero,
         domains: &mut output.domains, views: &mut output.views, addresses: &mut output.addresses };
     unsafe {
-        let lengths = capture(ptr::from_mut(&mut state).cast(), input, kind, Host { scalar, prepare, storage });
+        let lengths = capture(ptr::from_mut(&mut state).cast(), input, kind, Host { prepare, storage });
         // Blink initializes the appended portion of each native buffer before returning.
         state.ranges.set_len(state.ranges.len() + lengths.ranges);
         state.nonzero.set_len(state.nonzero.len() + lengths.nonzero);
@@ -180,5 +179,11 @@ pub(super) fn append(output: &mut Proof, value: &Value) {
 pub(super) fn returned(value: &Value) -> Proof {
     let mut output = Proof::default();
     write(value, &mut output, CaptureKind::Returned, &[], 0);
+    output
+}
+
+pub(super) fn projected(value: &Value, indices: &[usize]) -> Proof {
+    let mut output = Proof::default();
+    write(value, &mut output, CaptureKind::Projected, indices, 0);
     output
 }

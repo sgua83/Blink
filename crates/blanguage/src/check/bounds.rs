@@ -1547,19 +1547,7 @@ impl Value {
         std::array::from_fn(|i| self.component_identity(i))
     }
     pub(super) fn projected_proof(&self, indices: &[usize]) -> Proof {
-        let (ranges, nonzero) = indices.iter().map(|&i| self.component_numeric_facts(i)).unzip();
-        Proof {
-            views: indices.iter().map(|i| self.proof.view_borrow(*i)).collect(),
-            addresses: if self.proof.addresses.is_empty(){Vec::new()}else{indices.iter().map(|i|self.proof.addresses.get(*i).cloned().flatten()).collect()},
-            origins: indices.iter().map(|i| self.component_origins(*i)).collect(),
-            conditions: indices
-                .iter()
-                .map(|i| self.proof.conditions.get(*i).cloned().flatten())
-                .collect(),
-            ranges,
-            nonzero,
-            domains: indices.iter().map(|i| self.proof.domains(*i).into_owned()).collect(),
-        }
+        proof_capture::projected(self, indices)
     }
 }
 #[repr(C)]

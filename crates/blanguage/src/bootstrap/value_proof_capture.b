@@ -41,12 +41,16 @@ IdentityKey captured_register(ValueProofSource source,usize component) on cpu {
     return make_key_identity(NumericIdentity(IdentityKind::Register,unsafe_position<usize>(at),0u64,0u64));
 }
 
+address retain_capture_condition(address condition) on cpu {
+    if(condition!=address()){clause_retain(condition);}
+    return condition;
+}
+
 address build_captured_condition(ValueProofSource source,usize component,address scalar,ProofComponentInput input,
     address domain,bool nonzero) on cpu {
     let base=condition_field(source.conditions,component);
     if(inspect_fact_scalar(scalar).kind==2){
-        if(base!=address()){clause_retain(base);}
-        return base;
+        return retain_capture_condition(base);
     }
     ProjectionCases original=ProjectionCases(address(),address());
     if(base!=address()){
@@ -60,7 +64,8 @@ address build_captured_condition(ValueProofSource source,usize component,address
     return clause_pair(StoredClauseKind::Condition,0,cases.no,cases.yes);
 }
 
-extern "C" address capture_value_condition(ValueProofSource source,usize component,address scalar) on cpu {
+extern "C" address capture_value_condition(ValueProofSource source,usize component) on cpu {
+    let scalar=capture_slot(source.scalar_fields,component,source.scalar_stride);
     let full=BitRange(0u64,18446744073709551615u64);
     let fallback=unsafe_address(address_bits(address_of(full)));
     let input=capture_component(source,component,fallback);
@@ -129,8 +134,8 @@ bool complete_selection(ValueProofCapture input) on cpu {
     return true;
 }
 
-void capture_row(ValueCaptureState state,usize row,usize component,CaptureStorage storage) on cpu
-    requires nonzero(state.host.scalar) requires nonzero(state.host.storage) {
+void capture_row(ValueCaptureState state,usize row,usize component,CaptureStorage storage,
+    bool preserve_condition) on cpu requires nonzero(state.host.storage) {
     let source=state.input.source;
     let registered=component<source.registers_count;
     let domain=capture_domain(source,component);
@@ -142,10 +147,11 @@ void capture_row(ValueCaptureState state,usize row,usize component,CaptureStorag
     let range=capture_slot(state.output.ranges,row,size_of<ProofRangeStorage>());
     if(project_numeric){unsafe_position<ProofRangeStorage>(range)=ProofRangeStorage(0u64,BitRange(0u64,0u64));}
     if(registered){
-        let scalar=state.host.scalar(state.context,component);
+        let scalar=capture_slot(source.scalar_fields,component,source.scalar_stride);
         let input=capture_component(source,component,fallback);
         let existing=capture_nonzero(source,component);
-        condition=build_captured_condition(source,component,scalar,input,domain,existing);
+        condition=preserve_condition ? retain_capture_condition(condition_field(source.conditions,component))
+            : build_captured_condition(source,component,scalar,input,domain,existing);
         if(project_numeric){
             nonzero=proof_component_ranges(u32(fact_scalar_tag(scalar)),input,existing,true,range);
         }
@@ -163,22 +169,23 @@ void capture_row(ValueCaptureState state,usize row,usize component,CaptureStorag
     }
 }
 
-void capture_rows(ValueCaptureState state,usize count,bool selected,CaptureStorage storage) on cpu
-    requires nonzero(state.host.scalar) requires nonzero(state.host.storage) {
+void capture_rows(ValueCaptureState state,usize count,bool selected,CaptureStorage storage,
+    bool preserve_conditions) on cpu requires nonzero(state.host.storage) {
     usize row=0u64;
     while(row<count){
         let component=selected ? selected_component(state.input,row) : row;
-        capture_row(state,row,component,storage);
+        capture_row(state,row,component,storage,preserve_conditions);
         row+=1u64;
     }
 }
 
 extern "C" ValueCaptureLengths capture_value_proof(address context,ValueProofCapture input,
     ValueCaptureKind kind,ValueProofCaptureHost host) on cpu
-    requires nonzero(host.scalar) requires nonzero(host.prepare) requires nonzero(host.storage) {
+    requires nonzero(host.prepare) requires nonzero(host.storage) {
     let source=input.source;
     let count=source.registers_count;
-    let selected=kind==ValueCaptureKind::Selected&&!complete_selection(input);
+    let projected=kind==ValueCaptureKind::Projected;
+    let selected=projected||(kind==ValueCaptureKind::Selected&&!complete_selection(input));
     if(selected||kind==ValueCaptureKind::Append){
         let width=selected ? input.selected_count : count;
         let addresses=input.source_addresses!=0||(!selected&&input.output_addresses!=0);
@@ -187,18 +194,19 @@ extern "C" ValueCaptureLengths capture_value_proof(address context,ValueProofCap
         let storage=addresses ? CaptureStorage::ProjectAddress : CaptureStorage::Project;
         let lengths=ValueCaptureLengths(width,width,width);
         let output=host.prepare(context,preparation,unsafe_position<OrderedTree>(input.output_origins).count,lengths);
-        capture_rows(ValueCaptureState(context,input,output,host),width,selected,storage);
+        capture_rows(ValueCaptureState(context,input,output,host),width,selected,storage,projected);
         return lengths;
     }
     let returned=kind==ValueCaptureKind::Returned;
     let lengths=returned ? ValueCaptureLengths(source.range_count,source.nonzero_count,source.domain_count)
         : ValueCaptureLengths(count,count,source.domain_count);
-    let output=host.prepare(context,returned ? CapturePreparation::PreserveReturn : CapturePreparation::PreserveStorage,0u64,lengths);
+    let output=host.prepare(context,CapturePreparation::Preserve,0u64,lengths);
     copy_capture_domains(source,output.domains);
     if(returned){
         origin_rows_copy(source.origins,input.output_origins);
         copy_returned_numeric(source,output);
     }
-    capture_rows(ValueCaptureState(context,input,output,host),count,false,returned ? CaptureStorage::ConditionsOnly : CaptureStorage::None);
+    capture_rows(ValueCaptureState(context,input,output,host),count,false,
+        returned ? CaptureStorage::ConditionsOnly : CaptureStorage::None,false);
     return lengths;
 }
