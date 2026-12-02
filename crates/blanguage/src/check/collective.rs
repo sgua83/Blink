@@ -78,8 +78,10 @@ struct CollectiveComponent { offset:u32,size:u32 }
 #[repr(C)]
 struct CollectiveReads { first:u64,second:u64,third:u64,count:u64 }
 unsafe extern "C" {
-    #[link_name="bootstrap.function_body::numeric_step"]
-    fn numeric_step(kind:ValueKind,operation:CollectiveOperator,cursor:SourceValueCursor,facts:NumericFacts)->NumericStep;
+
+    #[link_name = "bootstrap.function_body::advance_numeric"]
+    fn advance_numeric(kind: ValueKind, operation: CollectiveOperator, cursor: &mut SourceValueCursor, facts: &mut NumericFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, NumericStep, &mut NumericFacts) -> u32) -> NumericStep;
     #[link_name="bootstrap.function_body::collective_write_fields"]
     fn collective_write_fields(ty:*const std::ffi::c_void,context:*mut std::ffi::c_void,base:u32,count:u64,
         component:unsafe extern "C" fn(*const std::ffi::c_void,u64)->CollectiveComponent,
@@ -88,6 +90,47 @@ unsafe extern "C" {
     fn collective_write_count(context:*mut std::ffi::c_void,word:u32,write:unsafe extern "C" fn(*mut std::ffi::c_void,u32,u32));
     #[link_name="bootstrap.function_body::collective_reads"]
     fn collective_reads(source:u64,second_present:u32,second:u64,third_present:u32,third:u64)->CollectiveReads;
+}
+
+unsafe extern "C" fn apply_collective<S, T, F>(context: *mut std::ffi::c_void, step: S, facts: &mut T) -> u32
+where F: FnMut(S, &mut T) -> Result<()> {
+    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
+    match apply(step, facts) {
+        Ok(()) => 1,
+        Err(diagnostic) => { *error = Some(diagnostic); 0 }
+    }
+}
+
+fn run_numeric<F>(kind: ValueKind, operation: CollectiveOperator, cursor: &mut SourceValueCursor, facts: &mut NumericFacts, apply: F) -> Result<NumericStep>
+where F: FnMut(NumericStep, &mut NumericFacts) -> Result<()> {
+    let mut context = (apply, None);
+    let step = unsafe { advance_numeric(kind, operation, cursor, facts, std::ptr::from_mut(&mut context).cast(), apply_collective::<NumericStep, NumericFacts, F>) };
+    if let Some(error) = context.1 { return Err(error); }
+    Ok(step)
+}
+
+fn run_record<F>(kind: RecordKind, source: crate::syntax::wire::StorageView, arguments: crate::syntax::wire::Slice, cursor: &mut RecordCursor, facts: &mut RecordFacts, apply: F) -> Result<RecordStep>
+where F: FnMut(RecordStep, &mut RecordFacts) -> Result<()> {
+    let mut context = (apply, None);
+    let step = unsafe { advance_record(kind, source, arguments, cursor, facts, std::ptr::from_mut(&mut context).cast(), apply_collective::<RecordStep, RecordFacts, F>) };
+    if let Some(error) = context.1 { return Err(error); }
+    Ok(step)
+}
+
+fn run_custom_collection<F>(kind: ValueKind, map: u32, cursor: &mut SourceValueCursor, facts: &mut CustomFacts, apply: F) -> Result<CustomStep>
+where F: FnMut(CustomStep, &mut CustomFacts) -> Result<()> {
+    let mut context = (apply, None);
+    let step = unsafe { advance_custom_collection(kind, map, cursor, facts, std::ptr::from_mut(&mut context).cast(), apply_collective::<CustomStep, CustomFacts, F>) };
+    if let Some(error) = context.1 { return Err(error); }
+    Ok(step)
+}
+
+fn run_value_kernel<F>(cursor: &mut ValueKernelCursor, facts: &mut ValueKernelFacts, apply: F) -> Result<ValueKernelStep>
+where F: FnMut(ValueKernelStep, &mut ValueKernelFacts) -> Result<()> {
+    let mut context = (apply, None);
+    let step = unsafe { advance_value_kernel(cursor, facts, std::ptr::from_mut(&mut context).cast(), apply_collective::<ValueKernelStep, ValueKernelFacts, F>) };
+    if let Some(error) = context.1 { return Err(error); }
+    Ok(step)
 }
 
 struct CollectiveWrite<'a> {
@@ -113,9 +156,8 @@ pub(super) fn compile(
     let mut control=NumericFacts{arguments:args.len() as u64,..Default::default()};
     let mut source=None;let mut target=None;let mut head=None;let mut count=None;
     let mut write_regions=BTreeMap::new();let mut prefix_guarantees=Vec::new();let mut reads=Vec::new();
-    loop {
-        let step=unsafe{numeric_step(kind,operator,cursor,control)};cursor=step.cursor;
-        match step.need {
+        let step = run_numeric(kind, operator, &mut cursor, &mut control, |step, control| {
+            match step.need {
             NumericNeed::Source=>{
                 let value=prefix::typed_field(program,env,&args.at(step.argument as usize),d,facts)?;
                 control.source=value.0 as u64;control.source_access=value.2 as u32;
@@ -182,6 +224,11 @@ pub(super) fn compile(
                 let value=unsafe{collective_reads(control.source,control.has_prefix,control.prefix_count,0,0)};
                 reads.extend_from_slice(&[value.first as usize,value.second as usize,value.third as usize][..value.count as usize]);
             },
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            }
+            Ok(())
+        })?;
+        match step.need {
             NumericNeed::Publish=>{
                 let (source,source_word,_,prefix,ty)=source.unwrap();let (target,target_word,_,_)=target.unwrap();
                 let fields=Reduction{source,source_word,target,target_word};let mut writes=vec![target];
@@ -218,8 +265,8 @@ pub(super) fn compile(
                 let span=match step.error{NumericError::CountShape=>args.at(3).span(),_=>span};
                 return d.source.fail(span,code,message);
             },
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -248,8 +295,10 @@ struct RecordStep {cursor:RecordCursor,need:RecordNeed,error:RecordError,argumen
 #[repr(C)]
 struct RecordComponent {scalar:u32,offset:u32,size:u32}
 unsafe extern "C" {
-    #[link_name="bootstrap.function_body::record_step"]
-    fn record_step(kind:RecordKind,cursor:RecordCursor,source:crate::syntax::wire::StorageView,arguments:crate::syntax::wire::Slice,facts:RecordFacts)->RecordStep;
+
+    #[link_name = "bootstrap.function_body::advance_record"]
+    fn advance_record(kind: RecordKind, source: crate::syntax::wire::StorageView, arguments: crate::syntax::wire::Slice, cursor: &mut RecordCursor, facts: &mut RecordFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, RecordStep, &mut RecordFacts) -> u32) -> RecordStep;
     #[link_name="bootstrap.function_body::record_sort_components"]
     fn record_sort_components(ty:*const std::ffi::c_void,keys:*mut std::ffi::c_void,word:u32,order:u32,count:u64,
         component:unsafe extern "C" fn(*const std::ffi::c_void,u64)->RecordComponent,
@@ -278,9 +327,8 @@ pub(super) fn compile_record(
     let mut control=RecordFacts::default();let mut source=None;let mut prefix=None;let mut predicate=None;let mut target=None;let mut count=None;
     let mut key=None;let mut order=0;let mut keys=Vec::new();let mut output:Option<bounds::Proof>=None;
     let mut element_guarantees=Vec::new();let mut prefix_guarantees=Vec::new();let mut write_regions=BTreeMap::new();let mut reads=Vec::new();
-    loop {
-        let step=unsafe{record_step(kind,cursor,storage.storage(),arguments,control)};cursor=step.cursor;
-        match step.need {
+        let step = run_record(kind, storage.storage(), arguments, &mut cursor, &mut control, |step, control| {
+            match step.need {
             RecordNeed::Source=>{
                 let (input,domain)=prefix::input(program,env,&args.at(step.argument as usize),d,facts)?;
                 let (binding,access)=record_data(env,&input,d)?;source=Some(binding);prefix=domain;
@@ -351,6 +399,11 @@ pub(super) fn compile_record(
                 let value=unsafe{collective_reads(control.source,step.argument as u32,control.predicate,control.has_prefix,control.prefix_count)};
                 reads.extend_from_slice(&[value.first as usize,value.second as usize,value.third as usize][..value.count as usize]);
             },
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            }
+            Ok(())
+        })?;
+        match step.need {
             RecordNeed::Publish=>{
                 let source=source.unwrap();let target=target.unwrap();let mut writes=vec![target];
                 let operation=match kind {
@@ -387,8 +440,8 @@ pub(super) fn compile_record(
                 };
                 return d.source.fail(span,code,message);
             },
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
-    }
 }
 
 #[repr(u32)]enum ValueKernelError {Valid,Missing,Reference}
@@ -400,7 +453,10 @@ pub(super) fn compile_record(
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::value_kernel_source"]fn value_kernel_source(source:crate::syntax::wire::SignatureNode)->ValueKernelSource;
  #[link_name="bootstrap.function_body::value_kernel_signature"]fn value_kernel_signature(declaration:crate::syntax::wire::SignatureNode,invocation:u32,parameters:u64,captures:u64)->u32;
- #[link_name="bootstrap.function_body::value_kernel_step"]fn value_kernel_step(cursor:ValueKernelCursor,facts:ValueKernelFacts)->ValueKernelStep;
+
+    #[link_name = "bootstrap.function_body::advance_value_kernel"]
+    fn advance_value_kernel(cursor: &mut ValueKernelCursor, facts: &mut ValueKernelFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ValueKernelStep, &mut ValueKernelFacts) -> u32) -> ValueKernelStep;
 }
 async fn value_kernel(
     world: &World,
@@ -424,26 +480,19 @@ async fn value_kernel(
     let captures=expr.list::<crate::syntax::wire::ExprNode>(source.captures);
     let mut cursor=ValueKernelCursor {phase:0,index:0};
     let mut facts=ValueKernelFacts {unique:0,valid:0,parameters:parameters.len() as u64,captures:source.captures.count,explicit:source.explicit,uniform:0,views:0,reads:0,writes:0};
-    let mut key=None;let mut builder=None;let mut inputs=Vec::new();let mut args=Vec::new();
-    let mut explicit=None;let mut instance=None;let mut entry_origin=None;
+    let mut key=None;let mut builder:Option<Builder<'_>>=None;let mut inputs=Vec::new();let mut args=Vec::new();
+    let mut explicit=None;let mut instance:Option<crate::generics::Instance>=None;let mut entry_origin=None;
     let mut returned=None;let mut ordinary=None;let mut value=None;
     loop {
-        let step=unsafe {value_kernel_step(cursor,facts)};cursor=step.cursor;
-        match step.need {
+        let step = run_value_kernel(&mut cursor, &mut facts, |step, facts| {
+            match step.need {
             ValueKernelNeed::Resolve=>{
                 key=world.resolve(expr.source_view().text(source.name),&d.module,&d.imports,true).unique();
                 facts.unique=u32::from(key.is_some());
             }
-            ValueKernelNeed::Unknown=>return d.source.fail(expr.span(),"B158","未知或未导出的集合值函数"),
             ValueKernelNeed::Signature=>{
                 let callee=&world.functions[key.as_ref().unwrap()];
                 facts.valid=unsafe {value_kernel_signature(callee.function.signature_node(),u32::from(callee.execution==crate::execution::Requirement::Invocation),parameters.len() as u64,captures.len() as u64)};
-            }
-            ValueKernelNeed::InvalidSignature=>return d.source.fail(expr.span(),"B212","集合需要 compute 值函数：投影接收一个源值，单位元无元素参数，合并器接收两个结果值；bind 参数追加在元素参数之后"),
-            ValueKernelNeed::Begin=>{
-                let mut b=unsafe {world.call(Builder::new(world,owner,program,0,Some(&owner.name))).await}?;
-                b.source_context=Arc::new(SourceContext {domain_path:domain_path.clone(),..(*b.source_context).clone()});
-                b.functions=std::mem::take(functions);b.roots(env);builder=Some(b);
             }
             ValueKernelNeed::Parameter=>{
                 let b=builder.as_mut().unwrap();let ty=parameters[step.index as usize];
@@ -451,6 +500,28 @@ async fn value_kernel(
                 args.push(cooperative::Argument::Value(Value {proof:bounds::Proof::default(),literal:false,ty:ty.clone(),regs,uniform:false,constant:None}));
             }
             ValueKernelNeed::BeginCaptures=>builder.as_mut().unwrap().in_function=true,
+            ValueKernelNeed::PushCapture=>args.push(cooperative::Argument::Value(value.take().unwrap())),
+            ValueKernelNeed::EndCaptures=>builder.as_mut().unwrap().in_function=false,
+            ValueKernelNeed::Origin=>{
+                let b=builder.as_ref().unwrap();let instance=instance.as_ref().unwrap();
+                let source_site=|span|b.source_definition.as_ref().map(|origin|Arc::new(SourceSite {origin:origin.clone(),context:b.source_context.clone(),span,syntax:SourceSyntax::Expression}));
+                entry_origin=Some(Arc::new(ValueCodeEntry {definition:instance.definition.source_origin().map(Arc::new),instance:Arc::from(instance.name.as_str()),reference:source_site(reference.span()),capture_parameter_start:parameters.len(),captures:captures.iter().map(|capture|source_site(capture.span())).collect()}));
+            }
+            ValueKernelNeed::Ordinary=>ordinary=builder.as_ref().unwrap().ordinary_return(returned.take(),expr.span())?,
+            ValueKernelNeed::Value=>value=Some(builder.as_ref().unwrap().value_result(ordinary.take(),expr.span())?),
+            ValueKernelNeed::Same=>builder.as_ref().unwrap().require_same(ty,&value.as_ref().unwrap().ty,expr.span())?,
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            }
+            Ok(())
+        })?;
+        match step.need {
+            ValueKernelNeed::Unknown=>return d.source.fail(expr.span(),"B158","未知或未导出的集合值函数"),
+            ValueKernelNeed::InvalidSignature=>return d.source.fail(expr.span(),"B212","集合需要 compute 值函数：投影接收一个源值，单位元无元素参数，合并器接收两个结果值；bind 参数追加在元素参数之后"),
+            ValueKernelNeed::Begin=>{
+                let mut b=unsafe {world.call(Builder::new(world,owner,program,0,Some(&owner.name))).await}?;
+                b.source_context=Arc::new(SourceContext {domain_path:domain_path.clone(),..(*b.source_context).clone()});
+                b.functions=std::mem::take(functions);b.roots(env);builder=Some(b);
+            }
             ValueKernelNeed::Capture=>{
                 let capture=captures.at(step.index as usize);let b=builder.as_mut().unwrap();
                 let result=unsafe {world.call(b.expr(&capture)).await}?;let captured=b.value_result(result,capture.span())?;
@@ -458,8 +529,6 @@ async fn value_kernel(
                 facts.reads=u32::from(!b.reads.is_empty());facts.writes=u32::from(!b.writes.is_empty());value=Some(captured);
             }
             ValueKernelNeed::InvalidCapture=>return d.source.fail(captures.at(step.index as usize).span(),"B213","bind 只能捕获执行统一的普通值，不能捕获资源或读取数据集元素"),
-            ValueKernelNeed::PushCapture=>args.push(cooperative::Argument::Value(value.take().unwrap())),
-            ValueKernelNeed::EndCaptures=>builder.as_mut().unwrap().in_function=false,
             ValueKernelNeed::Explicit=>{
                 let arguments=expr.list(source.types);
                 explicit=Some(unsafe {world.call(owner.bindings.arguments(world,&arguments,(&d.source,&d.module,&d.imports),reference.span())).await}?);
@@ -467,19 +536,12 @@ async fn value_kernel(
             ValueKernelNeed::Specialize=>{
                 instance=Some(unsafe {world.call(builder.as_ref().unwrap().specialized_arguments(key.take().unwrap(),&args,explicit.as_deref(),reference.span())).await}?);explicit=None;
             }
-            ValueKernelNeed::Origin=>{
-                let b=builder.as_ref().unwrap();let instance=instance.as_ref().unwrap();
-                let source_site=|span|b.source_definition.as_ref().map(|origin|Arc::new(SourceSite {origin:origin.clone(),context:b.source_context.clone(),span,syntax:SourceSyntax::Expression}));
-                entry_origin=Some(Arc::new(ValueCodeEntry {definition:instance.definition.source_origin().map(Arc::new),instance:Arc::from(instance.name.as_str()),reference:source_site(reference.span()),capture_parameter_start:parameters.len(),captures:captures.iter().map(|capture|source_site(capture.span())).collect()}));
-            }
             ValueKernelNeed::Invoke=>returned=unsafe {world.call(builder.as_mut().unwrap().invoke_returned(instance.take().unwrap(),std::mem::take(&mut args),reference.span(),None,None)).await}?,
-            ValueKernelNeed::Ordinary=>ordinary=builder.as_ref().unwrap().ordinary_return(returned.take(),expr.span())?,
-            ValueKernelNeed::Value=>value=Some(builder.as_ref().unwrap().value_result(ordinary.take(),expr.span())?),
-            ValueKernelNeed::Same=>builder.as_ref().unwrap().require_same(ty,&value.as_ref().unwrap().ty,expr.span())?,
             ValueKernelNeed::Publish=>{
                 let mut b=builder.take().unwrap();*functions=std::mem::take(&mut b.functions);
                 return Ok(ValueCode {entry_origin,generated_origin:None,registers:b.registers,locals:b.locals,code:b.code,inputs,outputs:value.take().unwrap().regs});
             }
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
     }
 }
@@ -513,8 +575,10 @@ struct CustomFacts {
 #[repr(C)]
 struct CustomStep {cursor:SourceValueCursor,need:CustomNeed,error:CustomError,operation:ValueOperation,argument:u64}
 unsafe extern "C" {
-    #[link_name="bootstrap.function_body::custom_collection_step"]
-    fn custom_collection_step(kind:ValueKind,map:u32,cursor:SourceValueCursor,facts:CustomFacts)->CustomStep;
+
+    #[link_name = "bootstrap.function_body::advance_custom_collection"]
+    fn advance_custom_collection(kind: ValueKind, map: u32, cursor: &mut SourceValueCursor, facts: &mut CustomFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, CustomStep, &mut CustomFacts) -> u32) -> CustomStep;
 }
 pub(super) async fn compile_custom(
     world:&World,program:&mut Program,env:&BTreeMap<String,Root>,args:&Expressions,
@@ -527,8 +591,8 @@ pub(super) async fn compile_custom(
     let mut project=None;let mut identity=None;let mut combine=None;
     let mut write_regions=BTreeMap::new();let mut prefix_guarantees=Vec::new();let mut reads=Vec::new();
     loop {
-        let step=unsafe{custom_collection_step(kind,u32::from(map),cursor,control)};cursor=step.cursor;
-        match step.need {
+        let step = run_custom_collection(kind, u32::from(map), &mut cursor, &mut control, |step, control| {
+            match step.need {
             CustomNeed::Source=>{
                 let value=prefix::typed_field(program,env,&args.at(step.argument as usize),d,facts)?;
                 control.source=value.0 as u64;control.source_access=value.2 as u32;
@@ -565,9 +629,6 @@ pub(super) async fn compile_custom(
                 control.source_known=u32::from(source_size.is_some());control.source_size=source_size.unwrap_or(0);
                 control.target_known=u32::from(target_size.is_some());control.target_size=target_size.unwrap_or(0);
             },
-            CustomNeed::Project=>project=Some(unsafe{world.call(value_kernel(world,program,env,owner,&domain_path,&args.at(step.argument as usize),&target.as_ref().unwrap().3,&[&source.as_ref().unwrap().4],native_functions)).await}?),
-            CustomNeed::Identity=>identity=Some(unsafe{world.call(value_kernel(world,program,env,owner,&domain_path,&args.at(step.argument as usize),&target.as_ref().unwrap().3,&[],native_functions)).await}?),
-            CustomNeed::Combine=>combine=Some(unsafe{world.call(value_kernel(world,program,env,owner,&domain_path,&args.at(step.argument as usize),&target.as_ref().unwrap().3,&[&target.as_ref().unwrap().3,&target.as_ref().unwrap().3],native_functions)).await}?),
             CustomNeed::Fields=>{
                 let (binding,base,_,ty)=target.as_ref().unwrap();let mut context=CollectiveWrite{program,facts,binding:*binding,regions:&mut write_regions,proof:None};
                 unsafe{collective_write_fields((ty as *const Ty).cast(),(&mut context as *mut CollectiveWrite<'_>).cast(),*base,ty.components.len() as u64,collective_component,collective_written)};
@@ -586,6 +647,14 @@ pub(super) async fn compile_custom(
                 let value=unsafe{collective_reads(control.source,control.has_prefix,control.prefix_count,0,0)};
                 reads.extend_from_slice(&[value.first as usize,value.second as usize,value.third as usize][..value.count as usize]);
             },
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            }
+            Ok(())
+        })?;
+        match step.need {
+            CustomNeed::Project=>project=Some(unsafe{world.call(value_kernel(world,program,env,owner,&domain_path,&args.at(step.argument as usize),&target.as_ref().unwrap().3,&[&source.as_ref().unwrap().4],native_functions)).await}?),
+            CustomNeed::Identity=>identity=Some(unsafe{world.call(value_kernel(world,program,env,owner,&domain_path,&args.at(step.argument as usize),&target.as_ref().unwrap().3,&[],native_functions)).await}?),
+            CustomNeed::Combine=>combine=Some(unsafe{world.call(value_kernel(world,program,env,owner,&domain_path,&args.at(step.argument as usize),&target.as_ref().unwrap().3,&[&target.as_ref().unwrap().3,&target.as_ref().unwrap().3],native_functions)).await}?),
             CustomNeed::Publish=>{
                 let (source,source_word,_,prefix,source_ty)=source.unwrap();let (target,target_word,_,ty)=target.unwrap();let mut writes=vec![target];
                 let values=CustomReduction{fields:Reduction{source,source_word,target,target_word},source_ty,ty,project,identity:identity.unwrap(),combine:combine.unwrap()};
@@ -610,6 +679,7 @@ pub(super) async fn compile_custom(
                     CustomError::TargetShape=>("B171","归约输出形状必须为 1"),
                 };return d.source.fail(span,code,message);
             },
+            _ => unsafe { std::hint::unreachable_unchecked() },
         }
     }
 }

@@ -2059,22 +2059,25 @@ extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cu
     return StageControlRequest(facts.returned == 0 ? StageControlNeed::Complete : StageControlNeed::Return, expression,empty);
 }
 
-extern "C" RootEnvironmentStep root_environment_step(EnvironmentCursor state,RootEnvironmentFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){if(cursor.index>=facts.roots){return RootEnvironmentStep(cursor,RootEnvironmentNeed::Complete);}cursor.phase=1;return RootEnvironmentStep(cursor,RootEnvironmentNeed::Entry);}
-  if(cursor.phase==1){
-   cursor.phase=9;
-   if(facts.kind==0){return RootEnvironmentStep(cursor,RootEnvironmentNeed::Texture);}
-   if(facts.kind==1){return RootEnvironmentStep(cursor,RootEnvironmentNeed::Acceleration);}
-   if(facts.kind==2){return RootEnvironmentStep(cursor,RootEnvironmentNeed::Data);}
-   if(facts.kind==4){return RootEnvironmentStep(cursor,RootEnvironmentNeed::Literal);}
-   cursor.part=0u64;cursor.phase=2;return RootEnvironmentStep(cursor,RootEnvironmentNeed::BeginUniform);
-  }
-  if(cursor.phase==3){cursor.part+=1u64;cursor.phase=2;}
-  if(cursor.phase==2){if(cursor.part<facts.components){cursor.phase=3;return RootEnvironmentStep(cursor,RootEnvironmentNeed::UniformComponent);}cursor.phase=9;return RootEnvironmentStep(cursor,RootEnvironmentNeed::BindUniform);}
-  if(cursor.phase==9){cursor.index+=1u64;cursor.phase=0;}
- }
+extern "C" void materialize_stage_roots(inout RootEnvironmentFacts facts, address context, cfn<void,address,RootEnvironmentNeed,u64,inout<RootEnvironmentFacts>> apply) on cpu requires nonzero(apply) {
+    u64 root = 0u64;
+    while (root < facts.roots) {
+        apply(context,RootEnvironmentNeed::Entry,root,facts);
+        if (facts.kind == 0) { apply(context,RootEnvironmentNeed::Texture,root,facts); }
+        else if (facts.kind == 1) { apply(context,RootEnvironmentNeed::Acceleration,root,facts); }
+        else if (facts.kind == 2) { apply(context,RootEnvironmentNeed::Data,root,facts); }
+        else if (facts.kind == 4) { apply(context,RootEnvironmentNeed::Literal,root,facts); }
+        else {
+            apply(context,RootEnvironmentNeed::BeginUniform,root,facts);
+            u64 part = 0u64;
+            while (part < facts.components) {
+                apply(context,RootEnvironmentNeed::UniformComponent,part,facts);
+                part += 1u64;
+            }
+            apply(context,RootEnvironmentNeed::BindUniform,root,facts);
+        }
+        root += 1u64;
+    }
 }
 extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNode source, inout ParallelPrepareFacts facts, address context, cfn<u32,address,ParallelPrepareStep,inout<ParallelPrepareFacts>> apply) on cpu requires nonzero(apply) {
     let empty = Text(0,Span(0u64,0u64));
@@ -2263,15 +2266,21 @@ extern "C" void initialize_application_outputs(DomainOutputs outputs, Applicatio
     }
 }
 
-extern "C" PromoteStageStep promote_stage_step(EnvironmentCursor state,PromoteStageFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){if(cursor.index<facts.roots){cursor.phase=1;return PromoteStageStep(cursor,PromoteStageNeed::Root);}return PromoteStageStep(cursor,PromoteStageNeed::Complete);}
-  if(cursor.phase==1){if(facts.access==2){cursor.part=0u64;cursor.phase=2;}else{cursor.index+=1u64;cursor.phase=0;}}
-  if(cursor.phase==2){if(cursor.part<facts.components){cursor.phase=3;return PromoteStageStep(cursor,PromoteStageNeed::Component);}cursor.phase=4;return PromoteStageStep(cursor,PromoteStageNeed::Promote);}
-  if(cursor.phase==3){if(facts.initialized!=0){cursor.part+=1u64;cursor.phase=2;}else{cursor.index+=1u64;cursor.phase=0;}}
-  if(cursor.phase==4){cursor.index+=1u64;cursor.phase=0;}
- }
+extern "C" void promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply) {
+    u64 root = 0u64;
+    while (root < facts.roots) {
+        apply(context,PromoteStageNeed::Root,root,facts);
+        if (facts.access == 2) {
+            u64 part = 0u64;
+            while (part < facts.components) {
+                apply(context,PromoteStageNeed::Component,part,facts);
+                if (facts.initialized == 0) { break; }
+                part += 1u64;
+            }
+            if (part == facts.components) { apply(context,PromoteStageNeed::Promote,root,facts); }
+        }
+        root += 1u64;
+    }
 }
 extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply) {
     if (facts.prefix != 0 || facts.selection != 0) { return; }
@@ -2305,26 +2314,30 @@ extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts,
         binding += 1u64;
     }
 }
-extern "C" CollectiveInitStep collective_init_step(EnvironmentCursor state,CollectiveInitFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){if(cursor.index<facts.stages){cursor.phase=1;return CollectiveInitStep(cursor,CollectiveInitNeed::Stage,0,0u64,0u64,0);}return CollectiveInitStep(cursor,CollectiveInitNeed::Complete,0,0u64,0u64,0);}
-  if(cursor.phase==1){
-   if(facts.kind==1||facts.kind==2||facts.kind==6||facts.kind==7||facts.kind==8||((facts.kind==3||facts.kind==4||facts.kind==5)&&facts.prefix==0)){cursor.phase=2;return CollectiveInitStep(cursor,CollectiveInitNeed::Descriptor,0,0u64,0u64,0);}
-   cursor.index+=1u64;cursor.phase=0;
-  }
-  if(cursor.phase==2){if(facts.kind==6||facts.kind==7||facts.kind==8){cursor.phase=4;return CollectiveInitStep(cursor,CollectiveInitNeed::Word,0,0u64,0u64,facts.count_word);}cursor.part=0u64;cursor.phase=5;}
-  if(cursor.phase==5){if(cursor.part<facts.components){cursor.phase=6;return CollectiveInitStep(cursor,CollectiveInitNeed::Component,0,0u64,0u64,0);}cursor.phase=4;}
-  if(cursor.phase==6){cursor.phase=7;return CollectiveInitStep(cursor,CollectiveInitNeed::Word,0,0u64,0u64,facts.target_word+facts.offset);}
-  if(cursor.phase==7){cursor.part+=1u64;cursor.phase=5;}
-  if(cursor.phase==4){
-   cursor.phase=8;
-   if(facts.kind==6||facts.kind==7||facts.kind==8){return CollectiveInitStep(cursor,CollectiveInitNeed::Emit,0,facts.count,0u64,0);}
-   if(facts.kind==3||facts.kind==4||facts.kind==5){return CollectiveInitStep(cursor,CollectiveInitNeed::Emit,1,facts.target,facts.source,0);}
-   return CollectiveInitStep(cursor,CollectiveInitNeed::Emit,0,facts.target,0u64,0);
-  }
-  if(cursor.phase==8){cursor.index+=1u64;cursor.phase=0;}
- }
+extern "C" void publish_collective_initialization(inout CollectiveInitFacts facts, address context, cfn<void,address,CollectiveInitStep,u64,inout<CollectiveInitFacts>> apply) on cpu requires nonzero(apply) {
+    u64 stage = 0u64;
+    while (stage < facts.stages) {
+        apply(context,CollectiveInitStep(CollectiveInitNeed::Stage,0,0u64,0u64,0),stage,facts);
+        bool count_output = facts.kind == 6 || facts.kind == 7 || facts.kind == 8;
+        bool domain_output = facts.kind == 3 || facts.kind == 4 || facts.kind == 5;
+        if (facts.kind == 1 || facts.kind == 2 || count_output || (domain_output && facts.prefix == 0)) {
+            apply(context,CollectiveInitStep(CollectiveInitNeed::Descriptor,0,0u64,0u64,0),stage,facts);
+            if (count_output) {
+                apply(context,CollectiveInitStep(CollectiveInitNeed::Word,0,0u64,0u64,facts.count_word),stage,facts);
+                apply(context,CollectiveInitStep(CollectiveInitNeed::Emit,0,facts.count,0u64,0),stage,facts);
+            } else {
+                u64 part = 0u64;
+                while (part < facts.components) {
+                    apply(context,CollectiveInitStep(CollectiveInitNeed::Component,0,0u64,0u64,0),part,facts);
+                    apply(context,CollectiveInitStep(CollectiveInitNeed::Word,0,0u64,0u64,facts.target_word+facts.offset),part,facts);
+                    part += 1u64;
+                }
+                apply(context,CollectiveInitStep(CollectiveInitNeed::Emit,domain_output ? 1 : 0,facts.target,
+                    domain_output ? facts.source : 0u64,0),stage,facts);
+            }
+        }
+        stage += 1u64;
+    }
 }
 ParallelAccessResult earliest_append_read(address context,cfn<u32,address,usize> has_reads,
  ParallelAccessResult earliest,usize binding) on cpu requires nonzero(has_reads) {
@@ -2551,7 +2564,7 @@ extern "C" u32 value_kernel_signature(SignatureNode declaration,u32 invocation,u
  }
  return 1;
 }
-extern "C" ValueKernelStep value_kernel_step(ValueCursor state,ValueKernelFacts facts) on cpu {
+ValueKernelStep value_kernel_operation(ValueCursor state,ValueKernelFacts facts) on cpu {
  ValueKernelStep result=ValueKernelStep(state,ValueKernelNeed::Publish,state.index);
  if(state.phase==0){result.cursor.phase=1;result.need=ValueKernelNeed::Resolve;return result;}
  if(state.phase==1){if(facts.unique==0){result.need=ValueKernelNeed::Unknown;return result;}result.cursor.phase=2;result.need=ValueKernelNeed::Signature;return result;}
@@ -2567,6 +2580,16 @@ extern "C" ValueKernelStep value_kernel_step(ValueCursor state,ValueKernelFacts 
  if(state.phase==11){result.cursor.phase=12;result.need=ValueKernelNeed::Value;return result;}
  if(state.phase==12){result.cursor.phase=13;result.need=ValueKernelNeed::Same;return result;}
  return result;
+}
+
+extern "C" ValueKernelStep advance_value_kernel(inout ValueCursor cursor, inout ValueKernelFacts facts,
+    address context, cfn<u32,address,ValueKernelStep,inout<ValueKernelFacts>> apply) on cpu requires nonzero(apply) {
+    while (true) {
+        ValueKernelStep step = value_kernel_operation(cursor,facts);
+        cursor = step.cursor;
+        if (step.need == ValueKernelNeed::Unknown || step.need == ValueKernelNeed::InvalidSignature || step.need == ValueKernelNeed::Begin || step.need == ValueKernelNeed::Capture || step.need == ValueKernelNeed::InvalidCapture || step.need == ValueKernelNeed::Explicit || step.need == ValueKernelNeed::Specialize || step.need == ValueKernelNeed::Invoke || step.need == ValueKernelNeed::Publish) { return step; }
+        if (apply(context,step,facts) == 0) { return step; }
+    }
 }
 
 extern "C" CollectiveFieldSyntax collective_field_syntax(SignatureNode source) on cpu {
@@ -2659,7 +2682,7 @@ bool numeric_readable(u32 access) on cpu {return access==1||access==3;}
 bool numeric_writable(u32 access) on cpu {return access==2||access==3||access==4;}
 bool numeric_scan(ValueKind kind) on cpu {return kind==ValueKind::Scan||kind==ValueKind::SegmentedScan;}
 bool numeric_head_mismatch(NumericFacts facts) on cpu {return facts.heads!=facts.source||!numeric_readable(facts.head_access)||(facts.has_head_prefix!=0&&(facts.has_prefix==0||facts.head_count!=facts.prefix_count||facts.head_count_word!=facts.prefix_word));}
-extern "C" NumericStep numeric_step(ValueKind kind,CollectiveOperator operation,LocalCursor cursor,NumericFacts facts) on cpu {
+NumericStep numeric_operation(ValueKind kind,CollectiveOperator operation,LocalCursor cursor,NumericFacts facts) on cpu {
  NumericStep result=NumericStep(cursor,NumericNeed::Error,NumericError::ReduceArity,ValueOperation::Reduce,0u64);
  if(cursor.phase==0){
   u64 expected=kind==ValueKind::SegmentedReduce?4u64:(kind==ValueKind::SegmentedScan?3u64:2u64);
@@ -2707,6 +2730,16 @@ extern "C" NumericStep numeric_step(ValueKind kind,CollectiveOperator operation,
  if(numeric_scan(kind)){result.operation=ValueOperation::Scan;}
  if(kind==ValueKind::SegmentedReduce){result.operation=ValueOperation::SegmentedReduce;}
  return result;
+}
+
+extern "C" NumericStep advance_numeric(ValueKind kind, CollectiveOperator operation, inout LocalCursor cursor, inout NumericFacts facts,
+    address context, cfn<u32,address,NumericStep,inout<NumericFacts>> apply) on cpu requires nonzero(apply) {
+    while (true) {
+        NumericStep step = numeric_operation(kind,operation,cursor,facts);
+        cursor = step.cursor;
+        if (step.need == NumericNeed::Publish || step.need == NumericNeed::Error) { return step; }
+        if (apply(context,step,facts) == 0) { return step; }
+    }
 }
 extern "C" void collective_write_fields(address type,address context,u32 base,u64 count,cfn<CollectiveComponent,address,u64> component,cfn<void,address,u32,u32> write) on cpu requires nonzero(component) requires nonzero(write) {
  u64 i=0u64;while(i<count){CollectiveComponent field=component(type,i);u32 start=base+field.offset;write(context,start,start+field.size);i+=1u64;}
@@ -2806,9 +2839,19 @@ RecordStep record_sort_step(RecordCursor cursor,StorageView source,Slice argumen
  if(c.phase==14){result.cursor.phase=15;result.need=RecordNeed::Reads;result.argument=0u64;return result;}
  result.cursor.phase=16;result.need=RecordNeed::Publish;return result;
 }
-extern "C" RecordStep record_step(RecordKind kind,RecordCursor cursor,StorageView source,Slice arguments,RecordFacts facts) on cpu {
+RecordStep record_operation(RecordKind kind,RecordCursor cursor,StorageView source,Slice arguments,RecordFacts facts) on cpu {
  if(kind==RecordKind::Compact){return record_compact_step(cursor,arguments,facts);}
  return record_sort_step(cursor,source,arguments,facts);
+}
+
+extern "C" RecordStep advance_record(RecordKind kind, StorageView source, Slice arguments, inout RecordCursor cursor, inout RecordFacts facts,
+    address context, cfn<u32,address,RecordStep,inout<RecordFacts>> apply) on cpu requires nonzero(apply) {
+    while (true) {
+        RecordStep step = record_operation(kind,cursor,source,arguments,facts);
+        cursor = step.cursor;
+        if (step.need == RecordNeed::Publish || step.need == RecordNeed::Error) { return step; }
+        if (apply(context,step,facts) == 0) { return step; }
+    }
 }
 extern "C" void record_sort_components(address type,address keys,u32 word,u32 order,u64 count,cfn<RecordComponent,address,u64> component,cfn<void,address,u32,u32,u32> push) on cpu requires nonzero(component) requires nonzero(push) {
  u64 i=0u64;while(i<count){RecordComponent value=component(type,i);u32 offset=word+value.offset;
@@ -2817,7 +2860,7 @@ extern "C" void record_sort_components(address type,address keys,u32 word,u32 or
  }
 }
 
-extern "C" CustomStep custom_collection_step(ValueKind kind,u32 map,LocalCursor cursor,CustomFacts facts) on cpu {
+CustomStep custom_collection_operation(ValueKind kind,u32 map,LocalCursor cursor,CustomFacts facts) on cpu {
  bool scan=numeric_scan(kind);bool counted=kind==ValueKind::SegmentedReduce;bool segmented=kind==ValueKind::SegmentedScan||counted;
  u64 offset=segmented?1u64:0u64;u64 functions=2u64+offset+(counted?1u64:0u64);u64 mapping=map!=0?1u64:0u64;
  CustomStep result=CustomStep(cursor,CustomNeed::Error,CustomError::Arity,ValueOperation::Reduce,0u64);
@@ -2855,6 +2898,16 @@ extern "C" CustomStep custom_collection_step(ValueKind kind,u32 map,LocalCursor 
  result.cursor.phase=17;result.need=CustomNeed::Publish;
  if(scan){result.operation=ValueOperation::Scan;}if(counted){result.operation=ValueOperation::SegmentedReduce;}
  return result;
+}
+
+extern "C" CustomStep advance_custom_collection(ValueKind kind, u32 map, inout LocalCursor cursor, inout CustomFacts facts,
+    address context, cfn<u32,address,CustomStep,inout<CustomFacts>> apply) on cpu requires nonzero(apply) {
+    while (true) {
+        CustomStep step = custom_collection_operation(kind,map,cursor,facts);
+        cursor = step.cursor;
+        if (step.need == CustomNeed::Project || step.need == CustomNeed::Identity || step.need == CustomNeed::Combine || step.need == CustomNeed::Publish || step.need == CustomNeed::Error) { return step; }
+        if (apply(context,step,facts) == 0) { return step; }
+    }
 }
 
 extern "C" TileInputStep tile_input_step(TileCursor cursor,StorageView source,Slice body,TileInputFacts facts) on cpu {

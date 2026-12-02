@@ -431,8 +431,7 @@ extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cu
 struct EnvironmentCursor {u64 index;u64 part;u32 phase;};
 struct RootEnvironmentFacts {u64 roots;u64 components;u32 kind;};
 enum RootEnvironmentNeed:u32 {Entry=0;Texture=1;Acceleration=2;Data=3;Literal=4;BeginUniform=5;UniformComponent=6;BindUniform=7;Complete=8;};
-struct RootEnvironmentStep {EnvironmentCursor cursor;RootEnvironmentNeed need;};
-extern "C" RootEnvironmentStep root_environment_step(EnvironmentCursor state,RootEnvironmentFacts facts) on cpu;
+extern "C" void materialize_stage_roots(inout RootEnvironmentFacts facts, address context, cfn<void,address,RootEnvironmentNeed,u64,inout<RootEnvironmentFacts>> apply) on cpu requires nonzero(apply);
 struct ParallelPrepareFacts {u32 present;u32 access;u32 initialized;u32 cpu;u32 known_domain;u32 domain_count;u32 known_selection;u32 selection_count;};
 enum ParallelPrepareNeed:u32 {Root=0;BadRoot=1;Prefix=2;Selection=3;Initialized=4;BadSelection=5;Counts=6;BadCapacity=7;Builder=8;Frame=9;Context=10;Roots=11;Index=12;Refine=13;Name=14;BadName=15;Initialize=16;Complete=17;Failed=18;};
 struct ParallelPrepareStep {ParallelPrepareNeed need;Text spelling;u64 expression;};
@@ -480,15 +479,14 @@ extern "C" void initialize_application_outputs(DomainOutputs outputs, Applicatio
 
 struct PromoteStageFacts {u64 roots;u64 components;u32 access;u32 initialized;};
 enum PromoteStageNeed:u32 {Root=0;Component=1;Promote=2;Complete=3;};
-struct PromoteStageStep {EnvironmentCursor cursor;PromoteStageNeed need;};
-extern "C" PromoteStageStep promote_stage_step(EnvironmentCursor state,PromoteStageFacts facts) on cpu;
+extern "C" void promote_stage_roots(inout PromoteStageFacts facts, address context, cfn<void,address,PromoteStageNeed,u64,inout<PromoteStageFacts>> apply) on cpu requires nonzero(apply);
 struct StageWriteInitFacts {u64 writes;u64 appends;u64 components;u64 binding;u64 append_output;u64 append_count;u64 selected;u32 access;u32 prefix;u32 selection;u32 local;u32 known;};
 enum StageWriteInitNeed:u32 {Binding=0;Append=1;Component=2;Known=3;Word=4;Emit=5;Complete=6;};
 extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply);
 struct CollectiveInitFacts {u64 stages;u64 components;u64 target;u64 source;u64 count;u32 kind;u32 prefix;u32 target_word;u32 count_word;u32 offset;};
 enum CollectiveInitNeed:u32 {Stage=0;Descriptor=1;Component=2;Word=3;Emit=4;Complete=5;};
-struct CollectiveInitStep {EnvironmentCursor cursor;CollectiveInitNeed need;u32 flags;u64 binding;u64 domain;u32 word;};
-extern "C" CollectiveInitStep collective_init_step(EnvironmentCursor state,CollectiveInitFacts facts) on cpu;
+struct CollectiveInitStep {CollectiveInitNeed need;u32 flags;u64 binding;u64 domain;u32 word;};
+extern "C" void publish_collective_initialization(inout CollectiveInitFacts facts, address context, cfn<void,address,CollectiveInitStep,u64,inout<CollectiveInitFacts>> apply) on cpu requires nonzero(apply);
 
 struct ParallelBuildFacts {u32 prefix;u32 selection;u32 tiles;u32 frame;u32 used;u32 scope;u32 has_native;u32 native_frame;u32 uniform_bytes;};
 enum ParallelBuildNeed:u32 {Prefix=0;SetPrefix=1;TileInputs=2;Body=3;Access=4;Appends=5;Initialize=6;Tiles=7;BadSparseTile=8;Selection=9;Frame=10;FrameUse=11;BindFrame=12;Scope=13;Seal=14;BindScope=15;CommitFrame=16;Facts=17;Publish=18;Failed=19;};
@@ -535,7 +533,8 @@ enum ValueKernelNeed:u32 {Resolve=0;Unknown=1;Signature=2;InvalidSignature=3;Beg
 struct ValueKernelStep {ValueCursor cursor;ValueKernelNeed need;u64 index;};
 extern "C" ValueKernelSource value_kernel_source(SignatureNode source) on cpu;
 extern "C" u32 value_kernel_signature(SignatureNode declaration,u32 invocation,u64 parameters,u64 captures) on cpu;
-extern "C" ValueKernelStep value_kernel_step(ValueCursor state,ValueKernelFacts facts) on cpu;
+extern "C" ValueKernelStep advance_value_kernel(inout ValueCursor cursor, inout ValueKernelFacts facts,
+    address context, cfn<u32,address,ValueKernelStep,inout<ValueKernelFacts>> apply) on cpu requires nonzero(apply);
 
 struct CollectiveFieldSyntax {u32 member;u32 named;Text name;};
 struct CollectiveProjectionHost {cfn<u32,address,u64> root;cfn<u32,address,Text> field;};
@@ -561,7 +560,8 @@ struct NumericFacts {
 struct NumericStep {LocalCursor cursor;NumericNeed need;NumericError error;ValueOperation operation;u64 argument;};
 struct CollectiveComponent {u32 offset;u32 size;};
 struct CollectiveReads {u64 first;u64 second;u64 third;u64 count;};
-extern "C" NumericStep numeric_step(ValueKind kind,CollectiveOperator operation,LocalCursor cursor,NumericFacts facts) on cpu;
+extern "C" NumericStep advance_numeric(ValueKind kind, CollectiveOperator operation, inout LocalCursor cursor, inout NumericFacts facts,
+    address context, cfn<u32,address,NumericStep,inout<NumericFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void collective_write_fields(address type,address context,u32 base,u64 count,cfn<CollectiveComponent,address,u64> component,cfn<void,address,u32,u32> write) on cpu requires nonzero(component) requires nonzero(write);
 extern "C" void collective_write_count(address context,u32 word,cfn<void,address,u32,u32> write) on cpu requires nonzero(write);
 extern "C" CollectiveReads collective_reads(u64 source,u32 second_present,u64 second,u32 third_present,u64 third) on cpu;
@@ -579,7 +579,8 @@ struct RecordFacts {
 };
 struct RecordStep {RecordCursor cursor;RecordNeed need;RecordError error;u64 argument;u64 expression;u32 order;u32 set_source;};
 struct RecordComponent {u32 scalar;u32 offset;u32 size;};
-extern "C" RecordStep record_step(RecordKind kind,RecordCursor cursor,StorageView source,Slice arguments,RecordFacts facts) on cpu;
+extern "C" RecordStep advance_record(RecordKind kind, StorageView source, Slice arguments, inout RecordCursor cursor, inout RecordFacts facts,
+    address context, cfn<u32,address,RecordStep,inout<RecordFacts>> apply) on cpu requires nonzero(apply);
 extern "C" void record_sort_components(address type,address keys,u32 word,u32 order,u64 count,cfn<RecordComponent,address,u64> component,cfn<void,address,u32,u32,u32> push) on cpu requires nonzero(component) requires nonzero(push);
 
 enum CustomNeed:u32 {Source=0;Head=1;Target=2;Types=3;Access=4;Count=5;CountShape=6;TargetShape=7;Capacity=8;Project=9;Identity=10;Combine=11;Fields=12;CountWrite=13;GrantInput=14;GrantOutput=15;Reads=16;Publish=17;Error=18;};
@@ -592,7 +593,8 @@ struct CustomFacts {
  u32 source_known;u32 source_size;u32 target_known;u32 target_size;u32 count_known;u32 count_size;
 };
 struct CustomStep {LocalCursor cursor;CustomNeed need;CustomError error;ValueOperation operation;u64 argument;};
-extern "C" CustomStep custom_collection_step(ValueKind kind,u32 map,LocalCursor cursor,CustomFacts facts) on cpu;
+extern "C" CustomStep advance_custom_collection(ValueKind kind, u32 map, inout LocalCursor cursor, inout CustomFacts facts,
+    address context, cfn<u32,address,CustomStep,inout<CustomFacts>> apply) on cpu requires nonzero(apply);
 
 struct TileCursor {u64 index;u32 phase;};
 struct TileInputFacts {u32 name_exists;u32 access;u32 views;u32 nonempty;u32 source_known;u32 source_size;u32 domain_known;u32 domain_size;u32 found;};
