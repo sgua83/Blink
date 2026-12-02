@@ -1619,3 +1619,27 @@ extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInpu
         i += 1u64;
     }
 }
+
+extern "C" u32 known_index(address domains, address target, u32 minimum, address context, KnownIndexHost host)
+    on cpu requires nonzero(host.same_length) requires nonzero(host.upper) requires nonzero(host.next_length) {
+    if (domain_tree_contains(domains, target) != 0) { return 1; }
+    if (unsafe_position<DomainKind>(target) == DomainKind::Data) {
+        let binding = unsafe_position<usize>(unsafe_address(address_bits(target) + 8u64));
+        FactCursor cursor = domain_tree_cursor(domains);
+        while (true) {
+            let key = domain_tree_next(domains, address_of(cursor), 0);
+            if (key == address()) { break; }
+            if (unsafe_position<DomainKind>(key) == DomainKind::Data) {
+                let other = unsafe_position<usize>(unsafe_address(address_bits(key) + 8u64));
+                if (host.same_length(context, binding, other) != 0) { return 1; }
+            }
+        }
+    }
+    let upper = host.upper(context);
+    if (upper.present == 0 || upper.value < u64(minimum)) { return 1; }
+    while (true) {
+        let length = host.next_length(context);
+        if (length == KnownIndexLength::Match) { return 1; }
+        if (length == KnownIndexLength::Exhausted) { return 0; }
+    }
+}

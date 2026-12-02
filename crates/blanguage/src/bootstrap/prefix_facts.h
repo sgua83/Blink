@@ -379,3 +379,13 @@ extern "C" void collect_captured_elements(CapturedElementLayout layout, address 
 struct CapturedUniformRangeInput { u64 mask; u64 zero; u32 nonzero; };
 extern "C" void capture_uniform_range(CapturedUniformRangeInput input, RangeInput observed, address output,
     cfn<void,address,BitRange> append) on cpu requires nonzero(observed.get) requires nonzero(append);
+
+struct KnownIndexUpper { u64 value; u32 present; };
+enum KnownIndexLength:u32 { Exhausted=0; Miss=1; Match=2; };
+struct KnownIndexHost {
+    cfn<u32,address,usize,usize> same_length;
+    cfn<KnownIndexUpper,address> upper;
+    cfn<KnownIndexLength,address> next_length;
+};
+extern "C" u32 known_index(address domains, address target, u32 minimum, address context, KnownIndexHost host)
+    on cpu requires nonzero(host.same_length) requires nonzero(host.upper) requires nonzero(host.next_length);

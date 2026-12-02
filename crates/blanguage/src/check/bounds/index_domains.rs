@@ -131,6 +131,89 @@ pub(super) unsafe fn materialize(kind: Output, v: Fields) -> IndexDomain {
         }
     }
 }
+#[repr(C)]
+struct KnownIndexUpper {
+    value: Bits,
+    present: u32,
+}
+
+#[repr(u32)]
+enum KnownIndexLength { Exhausted, Miss, Match }
+
+#[repr(C)]
+struct KnownIndexHost {
+    same_length: unsafe extern "C" fn(Borrowed, usize, usize) -> u32,
+    upper: unsafe extern "C" fn(Borrowed) -> KnownIndexUpper,
+    next_length: unsafe extern "C" fn(Slot) -> KnownIndexLength,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::known_index"]
+    fn b_known_index(domains: Borrowed, target: Borrowed, limit: u32, context: Slot, host: KnownIndexHost) -> u32;
+}
+
+struct KnownIndexQuery<'proof, S, U, I> {
+    domains: &'proof Domains,
+    value: &'proof Value,
+    component: usize,
+    origins: Option<OriginList>,
+    same_length: S,
+    upper: U,
+    lengths: I,
+}
+
+impl<'a, S, U, I> KnownIndexQuery<'_, S, U, I>
+where
+    S: Fn(usize, usize) -> bool,
+    U: Fn() -> Option<Bits>,
+    I: Iterator<Item = (Cow<'a, [ValueIdentity]>, Cow<'a, Domains>)>,
+{
+    unsafe extern "C" fn same_length(context: Borrowed, target: usize, other: usize) -> u32 {
+        let query = unsafe { &*context.cast::<Self>() };
+        u32::from((query.same_length)(target, other))
+    }
+
+    unsafe extern "C" fn upper(context: Borrowed) -> KnownIndexUpper {
+        let query = unsafe { &*context.cast::<Self>() };
+        let upper = (query.upper)();
+        KnownIndexUpper { value: upper.unwrap_or_default(), present: u32::from(upper.is_some()) }
+    }
+
+    unsafe extern "C" fn next_length(context: Slot) -> KnownIndexLength {
+        let query = unsafe { frame::<Self>(context) };
+        let Some((origins, domains)) = query.lengths.next() else { return KnownIndexLength::Exhausted; };
+        let index = query.origins.get_or_insert_with(|| query.value.component_origins(query.component));
+        if length_relation((index.as_slice(), query.domains), (&origins, &domains), true) {
+            KnownIndexLength::Match
+        } else {
+            KnownIndexLength::Miss
+        }
+    }
+
+    fn check(&mut self, target: &IndexDomain, limit: u32) -> bool {
+        unsafe {
+            b_known_index(borrow(self.domains), borrow(target), limit, ptr::from_mut(self).cast(), KnownIndexHost {
+                same_length: Self::same_length,
+                upper: Self::upper,
+                next_length: Self::next_length,
+            }) != 0
+        }
+    }
+}
+
+pub(super) fn known_index<'a>(
+    value: &Value, component: usize, target: &IndexDomain, limit: u32,
+    same_length: impl Fn(usize, usize) -> bool,
+    upper: impl Fn() -> Option<Bits>,
+    lengths: impl Iterator<Item = (Cow<'a, [ValueIdentity]>, Cow<'a, Domains>)>,
+) -> bool {
+    let domains = value.proof.domains(component);
+    let mut query = KnownIndexQuery {
+        domains: &domains, value, component, origins: None, same_length, upper, lengths,
+    };
+    query.check(target, limit)
+}
+
 struct LengthRelation<'a> {
     origins: [&'a [ValueIdentity]; 2],
     inputs: [super::domain_store::Iter<'a>; 2],

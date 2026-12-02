@@ -3100,21 +3100,11 @@ impl Builder<'_> {
     }
     pub(super) fn index_known<'a>(
         &self, value: &Value, component: usize, domain: IndexDomain, limit: u32,
-        upper: impl FnOnce() -> Option<Bits>,
+        upper: impl Fn() -> Option<Bits>,
         lengths: impl Iterator<Item = (Cow<'a, [ValueIdentity]>, Cow<'a, Domains>)>,
     ) -> bool {
-        let domains = value.proof.domains(component);
-        domains.iter().any(|source| {
-            *source == domain || matches!((domain, source),
-                (IndexDomain::Data(target), IndexDomain::Data(other)) if self.program.same_length(target, *other))
-        })
-            || upper().is_none_or(|upper| upper < Bits::from(limit))
-            || {
-                let origins = value.component_origins(component);
-                lengths.into_iter().any(|(length_origins, length_domains)| {
-                    Proof::below_length((&origins, &domains), (&length_origins, &length_domains), true)
-                })
-            }
+        index_domains::known_index(value, component, &domain, limit,
+            |target, other| self.program.same_length(target, other), upper, lengths)
     }
     pub(super) fn index_in(&self, value: &Value, domain: IndexDomain, minimum: u32, selected_length: Option<&Proof>) -> bool {
         let mut lengths = self.resource_length_proofs(domain);
