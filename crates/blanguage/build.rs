@@ -178,6 +178,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     &["path_core", "ast_storage", "coff", "bindings", "names", "metadata", "native_select"]
                 }
                 "metadata_read" => &["coff_read"],
+                "native_import" => &["coff"],
                 "object_read" => &["coff_read", "metadata_read", "names", "build_digest", "text_core"],
                 "build_schedule" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);

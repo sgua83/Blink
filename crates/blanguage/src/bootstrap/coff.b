@@ -329,8 +329,7 @@ extern "C" u32 with_output(CoffSource source,CoffWork work) on cpu
     return error;
 }
 
-extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu
-    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name) {
+void write_layout(read CoffPlan plan,address output) on cpu {
     CoffInput input=plan.input;
     CoffLayout layout=plan.layout;
     CoffBindingSource binding=plan.binding;
@@ -407,17 +406,19 @@ extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host)
         }
         i+=1u64;
     }
-    // The original owners write generated payloads into their final ranges.
-    i=0u64;
+}
+
+extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name) {
+    write_layout(plan,output);
+    let input=plan.input;
+    u64 i=0u64;
     while(i<input.section_count){
         CoffSection section=section_at(input.sections,i);
         if(section.offset!=0u64){
             address destination=unsafe_address(address_bits(output)+section.offset);
             if(section.body_kind==1u64){
                 bootstrap.metadata::encode(unsafe_position<MetadataInput>(section.body),destination,host);
-            }else if(section.body_kind==2u64){
-                NativeImportBody body=unsafe_position<NativeImportBody>(section.body);
-                encode_section(body.input,body.plan,i,section.byte_length,destination);
             }else if(address_bits(section.body)==0u64){
                 zero(output,section.offset,section.byte_length);
             }else{

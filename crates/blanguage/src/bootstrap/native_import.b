@@ -41,13 +41,15 @@ extern "C" void release_imports(address storage) on cpu {
     if(storage!=address()){HeapFree(GetProcessHeap(),0,storage);}
 }
 
+struct NativeImportInput { BindingBytes dll; BindingBytes name; BindingBytes runtime; };
+struct NativeImportPlan { u64 slot_start; u64 slot_end; u64 member; u64 hint; u64 sections; u64 error; };
+
 struct NativeImportOutput {
     address sections;
     address relocations;
     address associated;
     address names;
     u64 name_length;
-    address body;
 };
 
 u8 byte_at(address bytes,u64 i) on cpu {return unsafe_position<u8>(unsafe_address(address_bits(bytes)+i));}
@@ -64,7 +66,7 @@ void section_put(NativeImportOutput output,u64 index,u64 name_index,u64 length,u
     address row = unsafe_address(address_bits(output.sections)+index*size_of<CoffSection>());
     unsafe_position<CoffSection>(row) = CoffSection(name,output.name_length,length,flags,
         count,0u64,0u64,0u64,relocations,output.associated,associated_count,0u64,0u64,
-        output.body,2u64);
+        address(),0u64);
 }
 
 void relocation_put(NativeImportOutput output,u64 index,BindingRelocation relocation) on cpu {
@@ -129,24 +131,57 @@ void encode_member_name(NativeImportInput input,NativeImportPlan plan,address ou
     literal(output,plan.slot_end,1784835886u64,4u64); // ".obj"
 }
 
-u64 emit_member(NativeImportInput input,NativeImportPlan plan,address member,address context,
-    cfn<bool,address,NativeImportView> emit) on cpu requires nonzero(emit) {
-    handle heap=GetProcessHeap();
-    u64 section_bytes=plan.sections*size_of<CoffSection>();
-    u64 relocation_count=plan.sections==1u64 ? 1u64 : 5u64;
-    u64 relocation_bytes=relocation_count*size_of<BindingRelocation>();
-    u64 association_bytes=(plan.sections-1u64)*size_of<u64>();
-    u64 name_length=plan.sections==1u64 ? 6u64 : 8u64;
-    u64 names_bytes=plan.sections*name_length;
-    address sections=HeapAlloc(heap,0,section_bytes+relocation_bytes+association_bytes+
-        size_of<NativeImportBody>()+names_bytes);
-    if(address_bits(sections)==0u64){return 2u64;}
+struct ImportMemberWrite {
+    NativeImportInput input;
+    NativeImportPlan plan;
+    BindingDefinition definition;
+    address record;
+};
 
-    address relocations=unsafe_address(address_bits(sections)+section_bytes);
-    address associated=unsafe_address(address_bits(relocations)+relocation_bytes);
-    address body=unsafe_address(address_bits(associated)+association_bytes);
-    address names=unsafe_address(address_bits(body)+size_of<NativeImportBody>());
-    unsafe_position<NativeImportBody>(body)=NativeImportBody(input,plan);
+struct ImportMemberWorkspace {
+    array<CoffSection,5> sections;
+    array<BindingRelocation,5> relocations;
+    array<u64,4> associated;
+    array<u8,40> names;
+    ImportMemberWrite writer;
+};
+
+extern "C" BindingDefinition import_definition(address context) on cpu {
+    return unsafe_position<ImportMemberWrite>(context).definition;
+}
+
+extern "C" void write_import_member(address context,CoffPlan plan) on cpu {
+    let member=unsafe_position<ImportMemberWrite>(context);
+    let bytes=HeapAlloc(GetProcessHeap(),0,plan.layout.length);
+    if(bytes==address()){return;}
+    write_layout(plan,bytes);
+    u64 index=0u64;
+    while(index<plan.input.section_count){
+        let row=unsafe_address(address_bits(plan.input.sections)+index*size_of<CoffSection>());
+        let section=unsafe_position<CoffSection>(row);
+        let destination=unsafe_address(address_bits(bytes)+section.offset);
+        encode_import_section(member.input,member.plan,index,section.byte_length,destination);
+        index+=1u64;
+    }
+    unsafe_position<NativeImportMember>(member.record).bytes=BindingBytes(bytes,plan.layout.length);
+}
+
+struct ImportMemberStatus { u32 error; u32 coff_error; };
+
+ImportMemberStatus build_member(NativeImportInput input,address record) on cpu {
+    let plan=plan_import(input);
+    if(plan.error!=0u64){return ImportMemberStatus(u32(plan.error),0);}
+    handle heap=GetProcessHeap();
+    let member=HeapAlloc(heap,0,plan.member);
+    if(member==address()){return ImportMemberStatus(2,0);}
+
+    let scratch=HeapAlloc(heap,0,size_of<ImportMemberWorkspace>());
+    if(scratch==address()){
+        HeapFree(heap,0,member);
+        return ImportMemberStatus(2,0);
+    }
+    let names=address_of(unsafe_position<ImportMemberWorkspace>(scratch).names[0]);
+    u64 name_length=plan.sections==1u64 ? 6u64 : 8u64;
     if(plan.sections==1u64){
         literal(names,0u64,107152478073390u64,6u64); // ".rdata"
     }else{
@@ -157,50 +192,66 @@ u64 emit_member(NativeImportInput input,NativeImportPlan plan,address member,add
             index+=1u64;
         }
     }
-    write_sections(input,plan,NativeImportOutput(sections,relocations,associated,names,name_length,body));
+    let physical=address_of(unsafe_position<ImportMemberWorkspace>(scratch).sections[0]);
+    let relocations=address_of(unsafe_position<ImportMemberWorkspace>(scratch).relocations[0]);
+    let associated=address_of(unsafe_position<ImportMemberWorkspace>(scratch).associated[0]);
+    write_sections(input,plan,NativeImportOutput(physical,relocations,associated,names,name_length));
     encode_member_name(input,plan,member);
-    BindingBytes symbol=BindingBytes(unsafe_address(address_bits(member)+plan.slot_start),plan.slot_end-plan.slot_start);
-    NativeImportMemberName name=NativeImportMemberName(member,plan.member,plan.slot_start,plan.slot_end);
-    NativeImportView view=NativeImportView(name,sections,plan.sections,
-        BindingBytes(member,plan.slot_end),BindingDefinition(symbol,0u64,0u64,0u64));
-    bool accepted=emit(context,view);
-    HeapFree(heap,0,sections);
-    return accepted ? 0u64 : 3u64;
+    let symbol=BindingBytes(unsafe_address(address_bits(member)+plan.slot_start),plan.slot_end-plan.slot_start);
+    unsafe_position<NativeImportMember>(record)=NativeImportMember(BindingBytes(member,plan.member),
+        BindingBytes(address(),0u64),plan.slot_start,plan.slot_end);
+    unsafe_position<ImportMemberWorkspace>(scratch).writer=
+        ImportMemberWrite(input,plan,BindingDefinition(symbol,0u64,0u64,0u64),record);
+    let writer=address_of(unsafe_position<ImportMemberWorkspace>(scratch).writer);
+    let source=CoffSource(BindingBytes(member,plan.slot_end),physical,plan.sections,plan.sections,1u64,
+        cfn<CoffSection,address>(),c_function(import_definition),cfn<BindingRelocation,address,u64>());
+    let coff_error=with_output(source,CoffWork(writer,c_function(write_import_member),address()));
+    HeapFree(heap,0,scratch);
+    if(coff_error!=0 || unsafe_position<NativeImportMember>(record).bytes.bytes==address()){
+        HeapFree(heap,0,member);
+        return ImportMemberStatus(coff_error==0 ? 2 : 0,coff_error);
+    }
+    return ImportMemberStatus(0,0);
 }
 
-u64 build_member(NativeImportInput input,address context,cfn<bool,address,NativeImportView> emit) on cpu
-    requires nonzero(emit) {
-    NativeImportPlan plan=plan_import(input);
-    if(plan.error!=0u64){return plan.error;}
+address member_at(address members,u64 index) on cpu {
+    return unsafe_address(address_bits(members)+index*size_of<NativeImportMember>());
+}
+
+extern "C" void release_members(address members,u64 count) on cpu {
+    if(members==address()){return;}
     handle heap=GetProcessHeap();
-    address member=HeapAlloc(heap,0,plan.member);
-    if(member==address()){return 2u64;}
-    u64 error=emit_member(input,plan,member,context,emit);
-    if(error!=0u64){HeapFree(heap,0,member);}
-    return error;
+    u64 at=0u64;
+    while(at<count){
+        let member=unsafe_position<NativeImportMember>(member_at(members,at));
+        HeapFree(heap,0,member.bytes.bytes);
+        HeapFree(heap,0,member.name.bytes);
+        at+=1u64;
+    }
+    HeapFree(heap,0,members);
 }
 
-extern "C" u64 build_members(address storage,BindingBytes runtime,address context,
-    cfn<bool,address,NativeImportView> emit) on cpu requires nonzero(emit) {
-    if(storage==address()){return 0u64;}
+extern "C" NativeImportArchive build_members(address storage,BindingBytes runtime) on cpu {
+    if(storage==address()){return NativeImportArchive(address(),0u64,0,0);}
     address rows=key_rows(storage);
-    u64 count=order_name_pairs(rows,unsafe_position<ImportRows>(storage).count);
+    let count=order_name_pairs(rows,unsafe_position<ImportRows>(storage).count);
+    let members=HeapAlloc(GetProcessHeap(),0,count*size_of<NativeImportMember>());
+    if(members==address()){return NativeImportArchive(address(),0u64,2,0);}
     u64 index=0u64;
     while(index<count){
         address at=unsafe_address(address_bits(rows)+index*size_of<BindingKey>());
-        BindingKey key=unsafe_position<BindingKey>(at);
-        u64 error=build_member(NativeImportInput(key.first,key.second,runtime),context,emit);
-        if(error!=0u64){return error;}
+        let key=unsafe_position<BindingKey>(at);
+        let result=build_member(NativeImportInput(key.first,key.second,runtime),member_at(members,index));
+        if(result.error!=0 || result.coff_error!=0){
+            release_members(members,index);
+            return NativeImportArchive(address(),0u64,result.error,result.coff_error);
+        }
         index+=1u64;
     }
-    return 0u64;
+    return NativeImportArchive(members,count,0,0);
 }
 
-extern "C" void release_member(address bytes) on cpu {
-    HeapFree(GetProcessHeap(),0,bytes);
-}
-
-extern "C" void encode_section(NativeImportInput input,NativeImportPlan plan,u64 section,u64 length,address output) on cpu {
+void encode_import_section(NativeImportInput input,NativeImportPlan plan,u64 section,u64 length,address output) on cpu {
     u64 begin=0u64;
     u64 end=length;
     if(plan.sections==DLL_SECTIONS){

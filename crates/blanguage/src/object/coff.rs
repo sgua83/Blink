@@ -8,7 +8,7 @@ const FORMAT: u32 = 94;
 
 #[repr(u64)]
 #[derive(Clone, Copy)]
-enum CoffBody { Bytes, Metadata, NativeImport }
+enum CoffBody { Bytes, Metadata }
 
 #[repr(C)]
 // B holds this physical row through binding, layout and final write.
@@ -899,17 +899,24 @@ where
         consume: CoffContext::<S, D, F>::consume,
         imports: imports.map_or(std::ptr::null_mut(), NativeImports::slot),
     };
-    match unsafe { coff_with_output(source, work) } {
-        CoffError::None => context.result.unwrap(),
-        CoffError::SectionCount => Err("COFF节数量超过16位字段".into()),
-        CoffError::SectionSize => Err("COFF节长度超过32位字段".into()),
-        CoffError::Offset => Err("COFF文件偏移超过32位字段".into()),
-        CoffError::RelocationCount => Err("COFF重定位数量超过32位字段".into()),
-        CoffError::SymbolCount => Err("COFF符号数量超过32位字段".into()),
-        CoffError::Strings => Err("COFF字符串表超过32位字段".into()),
-        CoffError::BindingSectionCount => Err("COFF符号节号超过有符号16位字段".into()),
-        CoffError::BindingRelocationOffset => Err("COFF重定位偏移超过32位字段".into()),
-        CoffError::Allocation => Err("COFF写出工作区内存分配失败".into()),
+    unsafe { coff_with_output(source, work) }.check()?;
+    context.result.unwrap()
+}
+
+impl CoffError {
+    fn check(self) -> Result<()> {
+        match self {
+            CoffError::None => Ok(()),
+            CoffError::SectionCount => Err("COFF节数量超过16位字段".into()),
+            CoffError::SectionSize => Err("COFF节长度超过32位字段".into()),
+            CoffError::Offset => Err("COFF文件偏移超过32位字段".into()),
+            CoffError::RelocationCount => Err("COFF重定位数量超过32位字段".into()),
+            CoffError::SymbolCount => Err("COFF符号数量超过32位字段".into()),
+            CoffError::Strings => Err("COFF字符串表超过32位字段".into()),
+            CoffError::BindingSectionCount => Err("COFF符号节号超过有符号16位字段".into()),
+            CoffError::BindingRelocationOffset => Err("COFF重定位偏移超过32位字段".into()),
+            CoffError::Allocation => Err("COFF写出工作区内存分配失败".into()),
+        }
     }
 }
 
