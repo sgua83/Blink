@@ -924,10 +924,10 @@ bool element_write_overlaps(ElementWriteSpan write,ElementComponentSpan field) o
     return field.word < write.last && u64(write.first) < u64(field.word) + u64(field.bytes);
 }
 
-usize element_contract_component(ElementContractInput input,address layout,u32 word) on cpu
-    requires nonzero(input.field) {
+usize element_contract_component(cfn<ElementContractField,address,usize> field,address layout,u32 word) on cpu
+    requires nonzero(field) {
     usize component=0u64;
-    while(input.field(layout,component).span.word!=word){component+=1u64;}
+    while(field(layout,component).span.word!=word){component+=1u64;}
     return component;
 }
 
@@ -963,7 +963,7 @@ extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required
     while(at<count){
         let fact=input.requirement(required,at);
         let buffer=input.buffer(input.environment,fact.binding);
-        let component=element_contract_component(input,buffer.layout,fact.word);
+        let component=element_contract_component(input.field,buffer.layout,fact.word);
         let place=element_proof_slot(proofs,fact.binding,1);
         let proof=prefix_field_value(proofs,place.row);
         if(place.inserted!=0){write.initialize(proof);}
@@ -1038,7 +1038,7 @@ extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,u
         if(buffer.empty==0){
             let place=element_proof_slot(proofs,fact.binding,0);
             if(place.row==address()){return 0;}
-            let component=element_contract_component(input,buffer.layout,fact.word);
+            let component=element_contract_component(input.field,buffer.layout,fact.word);
             let proof=read.component(prefix_field_value(proofs,place.row),component);
             if(fact.index!=0){
                 if(!element_index_accepted(proof,fact.target,input,read)){return 0;}
@@ -1047,6 +1047,31 @@ extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,u
         at+=1u64;
     }
     return 1;
+}
+
+extern "C" ApplicationElementStep next_application_element_requirement(address requirements,usize count,usize start,
+    ApplicationElementInput input) on cpu
+    requires nonzero(input.source) requires nonzero(input.field) requires nonzero(input.requirement) {
+    usize at=start;
+    while(at<count){
+        let fact=input.requirement(requirements,at);
+        let source=input.source(input.data,fact.binding);
+        at+=1u64;
+        if(source.empty==0){
+            let component=element_contract_component(input.field,source.layout,source.root_offset+fact.word);
+            return ApplicationElementStep(at,fact.binding,component,1);
+        }
+    }
+    return ApplicationElementStep(at,0u64,0u64,0);
+}
+
+extern "C" u32 prove_application_element(address requirements,usize at,ElementProofView proof,
+    cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
+    address context,cfn<u32,address,usize> index) on cpu
+    requires nonzero(requirement) requires nonzero(range) requires nonzero(index) {
+    let fact=requirement(requirements,at);
+    if(fact.index!=0){return index(context,fact.target);}
+    return proof_element_covers(proof,fact.scalar,fact.known,RangeInput(fact.ranges,fact.count,range));
 }
 
 extern "C" void proof_element_ranges(ElementProofView proof,address scalar,address output) on cpu {

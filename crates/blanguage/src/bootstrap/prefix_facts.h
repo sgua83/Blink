@@ -275,6 +275,24 @@ extern "C" void restrict_element_proof(address slot,RangeInput requirement) on c
 struct ElementObservedBits { BitPattern known; u32 visible; };
 extern "C" ElementObservedBits observed_element_range(address scalar,RangeInput ranges,address domains) on cpu
     requires nonzero(ranges.get);
+struct ApplicationElementSource { address layout; u32 root_offset; u32 empty; };
+struct ApplicationElementStep { usize next; usize binding; usize component; u32 present; };
+struct ApplicationElementInput {
+    address data;
+    cfn<ApplicationElementSource,address,usize> source;
+    cfn<ElementContractField,address,usize> field;
+    cfn<ElementContractFact,address,usize> requirement;
+};
+
+extern "C" ApplicationElementStep next_application_element_requirement(address requirements,usize count,usize start,
+    ApplicationElementInput input) on cpu
+    requires nonzero(input.source) requires nonzero(input.field) requires nonzero(input.requirement);
+
+extern "C" u32 prove_application_element(address requirements,usize at,ElementProofView proof,
+    cfn<ElementContractFact,address,usize> requirement,cfn<BitRange,address,usize> range,
+    address context,cfn<u32,address,usize> index) on cpu
+    requires nonzero(requirement) requires nonzero(range) requires nonzero(index);
+
 extern "C" void proof_element_ranges(ElementProofView proof,address scalar,address output) on cpu;
 extern "C" BitRange proof_element_hull(ElementProofView proof,address scalar) on cpu;
 

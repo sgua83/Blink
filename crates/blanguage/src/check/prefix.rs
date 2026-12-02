@@ -957,6 +957,72 @@ unsafe extern "C" {
         components: *const usize, count: usize, width: usize, host: ElementProjectionHost);
 }
 
+#[repr(C)]
+pub(super) struct ApplicationElementSource {
+    pub(super) layout: *const Ty,
+    pub(super) root_offset: u32,
+    pub(super) empty: u32,
+}
+
+#[repr(C)]
+pub(super) struct ApplicationElementStep {
+    pub(super) next: usize,
+    pub(super) binding: usize,
+    pub(super) component: usize,
+    pub(super) present: u32,
+}
+
+#[repr(C)]
+struct ApplicationElementInput {
+    data: *const c_void,
+    source: unsafe extern "C" fn(*const c_void, usize) -> ApplicationElementSource,
+    field: unsafe extern "C" fn(*const Ty, usize) -> ElementContractField,
+    requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::next_application_element_requirement"]
+    fn next_application_element_requirement(
+        requirements: *const ElementFact, count: usize, start: usize, input: ApplicationElementInput,
+    ) -> ApplicationElementStep;
+    #[link_name = "bootstrap.prefix_facts::prove_application_element"]
+    fn prove_application_element(
+        requirements: *const ElementFact, at: usize, proof: ElementProofView,
+        requirement: unsafe extern "C" fn(*const ElementFact, usize) -> ElementContractFact,
+        range: unsafe extern "C" fn(*const c_void, usize) -> crate::ir::scalar_ranges::BitRange,
+        context: *mut c_void, index: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    ) -> u32;
+}
+
+pub(super) fn application_element_step(
+    requirements: &[ElementFact], start: usize, data: &[application::DataReference],
+    source: unsafe extern "C" fn(*const c_void, usize) -> ApplicationElementSource,
+) -> ApplicationElementStep {
+    let input = ApplicationElementInput {
+        data: std::ptr::from_ref(&data).cast(),
+        source,
+        field: element_contract_field,
+        requirement: element_contract_fact,
+    };
+    unsafe { next_application_element_requirement(requirements.as_ptr(), requirements.len(), start, input) }
+}
+
+pub(super) fn application_element_proven<F: Fn(usize) -> bool>(
+    requirements: &[ElementFact], at: usize, proof: &bounds::Proof, mut test_index: F,
+) -> bool {
+    unsafe extern "C" fn index<F: Fn(usize) -> bool>(context: *mut c_void, target: usize) -> u32 {
+        let apply = unsafe { &*context.cast::<F>() };
+        u32::from(apply(target))
+    }
+
+    let proven = unsafe {
+        prove_application_element(requirements.as_ptr(), at, proof.element_view(0),
+            element_contract_fact, read_element_requirement_range,
+            std::ptr::from_mut(&mut test_index).cast(), index::<F>)
+    };
+    proven != 0
+}
+
 unsafe extern "C" fn element_contract_field(ty: *const Ty, component: usize) -> ElementContractField {
     let (scalar, word) = &unsafe { &*ty }.components[component];
     ElementContractField { span: ElementComponentSpan { word: *word, bytes: scalar.size() }, scalar }

@@ -182,6 +182,19 @@ impl<I: Iterator<Item = (Scalar, u32)>> DatasetAccessEmission<'_, '_, I> {
     }
 }
 
+unsafe extern "C" fn application_element_source(
+    context: *const c_void, binding: usize,
+) -> prefix::ApplicationElementSource {
+    let data = unsafe { &*context.cast::<&[DataReference]>() };
+    let reference = &data[binding];
+    let empty = reference.length.maximum() == 0;
+    prefix::ApplicationElementSource {
+        layout: std::ptr::from_ref(&reference.data.ty),
+        root_offset: if empty { 0 } else { reference.element_layout().0 },
+        empty: u32::from(empty),
+    }
+}
+
 #[repr(C)]
 struct DomainWriteField {
     word: u32,
@@ -4411,27 +4424,34 @@ impl Builder<'_> {
             self.require_same(&uniform.ty, &value.ty, span)?;
         }
         if let DomainInput::Declaration { .. } = input {
-            for requirement in &interface.element_requirements {
-                let (binding, offset) = match requirement {
-                    ElementFact::Range(range) => (range.binding, range.offset),
-                    ElementFact::Index { binding, offset, .. } => (*binding, *offset),
-                };
-                let source = &data[binding];
-                if source.length.maximum() == 0 { continue; }
+            let required = &interface.element_requirements;
+            let mut cursor = 0;
+            loop {
+                let step = prefix::application_element_step(required, cursor, &data, application_element_source);
+                if step.present == 0 {
+                    break;
+                }
+                cursor = step.next;
+                let source = &data[step.binding];
                 let shallow;
-                let elements=match source.elements.known(){Some(elements)=>elements,None=>{shallow=unsafe { self.world.call(self.unknown_element_model(&source.ty,(&source.residency,&[]))).await }?;&shallow}};
-                let model = self.returned_storage(elements);
-                let word = source.element_layout().0 + offset;
-                let component = source.data.ty.components.iter().position(|(_, at)| *at == word).unwrap();
-                let value = self.value_component(&model, component);
-                let proven = match requirement {
-                    ElementFact::Range(range) => value.proof.holds_range(0, range.scalar, &range.intervals,range.known_bits),
-                    ElementFact::Index { target, .. } => {
-                        let target = &data[*target];
-                        self.index_in(&value, IndexDomain::ApplicationData(target.root.identity()), target.length.minimum(), None)
-                    },
+                let elements = match source.elements.known() {
+                    Some(elements) => elements,
+                    None => {
+                        shallow = unsafe { self.world.call(self.unknown_element_model(
+                            &source.ty, (&source.residency, &[]),
+                        )).await }?;
+                        &shallow
+                    }
                 };
-                if !proven { return self.fail(span, "B226", "整域调用前尚未证明共同字段输入前提"); }
+                let model = self.returned_storage(elements);
+                let value = self.value_component(&model, step.component);
+                let proven = prefix::application_element_proven(required, cursor - 1, &value.proof, |target| {
+                    let target = &data[target];
+                    self.index_in(&value, IndexDomain::ApplicationData(target.root.identity()), target.length.minimum(), None)
+                });
+                if !proven {
+                    return self.fail(span, "B226", "整域调用前尚未证明共同字段输入前提");
+                }
             }
         }
         let mut write_effects = Vec::new();
