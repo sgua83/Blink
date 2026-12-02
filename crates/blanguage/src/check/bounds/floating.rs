@@ -123,13 +123,13 @@ pub(super) fn arithmetic(
     let Some(operation) = scalar::arithmetic_operation(op) else {
         let mut proof = Proof::default();
         proof.ranges.resize_full(count);
-        if tracks_domains { proof.domains.resize_with(count, Domains::new); }
+        if tracks_domains { proof.domains.resize_empty(count); }
         return proof;
     };
     let operation = operation as u32;
     let mut proof = Proof {
         ranges: ProofRanges::with_capacity(count),
-        domains: Vec::with_capacity(if tracks_domains { count } else { 0 }),
+        domains: super::ProofDomains::with_capacity(if tracks_domains { count } else { 0 }),
         ..Proof::default()
     };
     for component in 0..count {

@@ -11,13 +11,11 @@ enum CaptureKind { Full, Selected, Append, Returned, Projected }
 enum Storage { Project = 1, ProjectAddress = 2 }
 
 #[repr(u32)]
-enum Preparation { Preserve, AlignAddresses, Project }
+enum Preparation { Preserve, AlignAddresses }
 
 #[repr(C)]
 struct Capture<'a> {
     value: &'a Value,
-    nonzero: &'a mut Vec<bool>,
-    domains: &'a mut Vec<Domains>,
     views: &'a mut Vec<view::Borrow>,
     addresses: &'a mut Vec<Option<address::Identity>>,
 }
@@ -68,6 +66,8 @@ struct Input {
     output_origins: *mut OriginRows,
     output_conditions: *mut ConditionSlots,
     output_ranges: *mut ProofRanges,
+    output_nonzero: *mut ProofNonzero,
+    output_domains: *mut ProofDomains,
     indices: *const usize,
     selected_count: usize,
     selected_width: usize,
@@ -76,20 +76,8 @@ struct Input {
 }
 
 #[repr(C)]
-struct Lengths {
-    nonzero: usize,
-    domains: usize,
-}
-
-#[repr(C)]
-struct Output {
-    nonzero: *mut bool,
-    domains: *mut Domains,
-}
-
-#[repr(C)]
 struct Host {
-    prepare: unsafe extern "C" fn(Slot, Preparation, usize, Lengths) -> Output,
+    prepare: unsafe extern "C" fn(Slot, Preparation, usize),
     storage: unsafe extern "C" fn(Slot, usize, Storage),
 }
 
@@ -97,14 +85,14 @@ unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
     fn capture_condition(source: Source, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
-    fn capture(context: Slot, input: Input, kind: CaptureKind, host: Host) -> Lengths;
+    fn capture(context: Slot, input: Input, kind: CaptureKind, host: Host);
 }
 
 pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
     unsafe { capture_condition(Source::borrow(value), component) }.map(SharedCondition)
 }
 
-unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize, lengths: Lengths) -> Output {
+unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize) {
     let state = unsafe { &mut *context.cast::<Capture<'_>>() };
     let original = &state.value.proof;
     match mode {
@@ -112,15 +100,6 @@ unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize, len
         Preparation::Preserve => {
             state.views.clone_from(&original.views);
             state.addresses.clone_from(&original.addresses);
-        }
-        Preparation::Project => {}
-    }
-    state.nonzero.reserve(lengths.nonzero);
-    state.domains.reserve(lengths.domains);
-    unsafe {
-        Output {
-            nonzero: state.nonzero.as_mut_ptr().add(state.nonzero.len()),
-            domains: state.domains.as_mut_ptr().add(state.domains.len()),
         }
     }
 }
@@ -140,20 +119,16 @@ fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize]
         output_origins: &mut output.origins,
         output_conditions: &mut output.conditions,
         output_ranges: &mut output.ranges,
+        output_nonzero: &mut output.nonzero,
+        output_domains: &mut output.domains,
         indices: indices.as_ptr(),
         selected_count: indices.len(),
         selected_width: width,
         source_addresses: u32::from(!value.proof.addresses.is_empty()),
         output_addresses: u32::from(!output.addresses.is_empty()),
     };
-    let mut state = Capture { value, nonzero: &mut output.nonzero,
-        domains: &mut output.domains, views: &mut output.views, addresses: &mut output.addresses };
-    unsafe {
-        let lengths = capture(ptr::from_mut(&mut state).cast(), input, kind, Host { prepare, storage });
-        // Blink initializes the appended portion of each native buffer before returning.
-        state.nonzero.set_len(state.nonzero.len() + lengths.nonzero);
-        state.domains.set_len(state.domains.len() + lengths.domains);
-    }
+    let mut state = Capture { value, views: &mut output.views, addresses: &mut output.addresses };
+    unsafe { capture(ptr::from_mut(&mut state).cast(), input, kind, Host { prepare, storage }) };
 }
 
 pub(super) fn full(value: &Value) -> Proof {
@@ -190,8 +165,8 @@ struct CastInput {
     origins: *mut OriginRows,
     conditions: *mut ConditionSlots,
     range_column: *mut ProofRanges,
-    nonzero: *mut bool,
-    domains: *mut Domains,
+    nonzero: *mut ProofNonzero,
+    domains: *mut ProofDomains,
 }
 
 type Addresses = Vec<Option<address::Identity>>;
@@ -199,7 +174,7 @@ type Addresses = Vec<Option<address::Identity>>;
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::cast_value_proof"]
     fn cast_proof(addresses: *mut Addresses, input: CastInput, target: u32,
-        clear_address: unsafe extern "C" fn(*mut Addresses, usize)) -> usize;
+        clear_address: unsafe extern "C" fn(*mut Addresses, usize));
     #[link_name = "bootstrap.value_proof_capture::bitcast_value_proof"]
     fn bitcast_proof(source: Source, target: u32, output: &mut ProofRanges);
 }
@@ -212,24 +187,20 @@ unsafe extern "C" fn clear_cast_address(addresses: *mut Addresses, component: us
 }
 
 pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
-    let width = value.regs.len();
     let mut output = Proof {
-        nonzero: vec![false; width],
         views: value.proof.views.clone(),
         addresses: value.proof.addresses.clone(),
         ..Proof::default()
     };
-    output.domains.resize_with(width.max(value.proof.domains.len()), Domains::new);
     let input = CastInput {
         source: Source::borrow(value),
         origins: &mut output.origins,
         conditions: &mut output.conditions,
         range_column: &mut output.ranges,
-        nonzero: output.nonzero.as_mut_ptr(),
-        domains: output.domains.as_mut_ptr(),
+        nonzero: &mut output.nonzero,
+        domains: &mut output.domains,
     };
-    let domain_count = unsafe { cast_proof(&mut output.addresses, input, target as u32, clear_cast_address) };
-    output.domains.truncate(domain_count);
+    unsafe { cast_proof(&mut output.addresses, input, target as u32, clear_cast_address) };
     output
 }
 

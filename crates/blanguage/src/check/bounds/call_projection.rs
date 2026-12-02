@@ -256,7 +256,7 @@ unsafe extern "C" fn proof_begin<P>(slot: Slot, component: usize, origins: u32, 
     if origins != 0 {
         state.output.origins.push(super::OriginList::new());
         state.output.ranges.resize_full(state.output.ranges.len().max(component + 1));
-        state.output.nonzero.resize(state.output.nonzero.len().max(component + 1), false);
+        state.output.nonzero.resize_empty(state.output.nonzero.len().max(component + 1));
     }
     if domains != 0 {
         state.output.domains.push(Domains::new());
@@ -323,7 +323,7 @@ unsafe extern "C" fn proof_common<P: CallBindings>(slot: Slot, domain: Borrowed)
     }
     state.intersect(&range);
     let output = &mut state.output;
-    output.nonzero.resize(output.nonzero.len().max(component + 1), false);
+    output.nonzero.resize_empty(output.nonzero.len().max(component + 1));
     output.nonzero[component] |= if to.is_integer() { !range.contains(to.order_bias()) } else { nonzero };
     let domains = &mut output.domains[component];
     domains.extend(incoming.domains().copied().filter_map(|domain| super::cast_domain(domain, scalars)));
@@ -385,7 +385,7 @@ pub(super) fn project_proof<P: CallBindings>(
     })).collect();
     let output = Proof {
         origins: super::OriginRows::new(),
-        domains: Vec::with_capacity(widths.origins.max(widths.domains)),
+        domains: super::ProofDomains::with_capacity(widths.origins.max(widths.domains)),
         conditions,
         ranges: components.map_or_else(|| proof.ranges.clone(), |selected| {
             selected.iter().map(|&i| proof.range_set(i).into_owned()).collect()

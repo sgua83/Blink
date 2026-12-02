@@ -263,7 +263,7 @@ struct ProofOutput<'a> {
     addresses: &'a mut Vec<Option<super::address::Identity>>,
     views: &'a mut Vec<super::view::Borrow>,
     ranges: &'a mut super::ProofRanges,
-    nonzero: &'a mut Vec<bool>,
+    nonzero: &'a mut super::ProofNonzero,
     conditions: &'a mut ConditionSlots,
 }
 
@@ -309,7 +309,7 @@ pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, binding
         (value.regs.as_ptr(), value.regs.len())
     });
     let (ranges, nonzero) = match capture {
-        Some(_) => (super::ProofRanges::with_capacity(register_count), Vec::with_capacity(register_count)),
+        Some(_) => (super::ProofRanges::with_capacity(register_count), super::ProofNonzero::with_capacity(register_count)),
         None => (source.ranges.clone(), source.nonzero.clone()),
     };
     let mut result = Proof {
@@ -318,20 +318,8 @@ pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, binding
         addresses: Vec::with_capacity(source.addresses.len()),
         views: Vec::with_capacity(source.views.len()),
         origins: super::OriginRows::new(),
-        domains: Vec::with_capacity(domain_count),
+        domains: super::ProofDomains::default(),
         conditions: ConditionSlots::new(),
-    };
-    let fields = ProofOutputFields {
-        origins: &source.origins,
-        mapped_origins: &mut result.origins,
-        domains: source.domains.as_ptr(),
-        mapped_domains: result.domains.as_mut_ptr(),
-        domain_count,
-        registers,
-        register_count,
-        addresses: source.addresses.len(),
-        views: source.views.len(),
-        bindings,
     };
     let mut ctx = ProofOutput {
         source, capture, bindings,
@@ -342,14 +330,26 @@ pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, binding
         conditions: &mut result.conditions,
     };
     unsafe {
-        source_bind_output_proof(ptr::from_mut(&mut ctx).cast(), fields, ProofOutputHost {
-            address: bind_output_address,
-            view: bind_output_view,
-            capture_numeric: capture_output_numeric,
-            conditions: bind_output_conditions,
+        result.domains.append_output(domain_count, |mapped_domains| {
+            let fields = ProofOutputFields {
+                origins: &source.origins,
+                mapped_origins: &mut result.origins,
+                domains: source.domains.as_ptr(),
+                mapped_domains,
+                domain_count,
+                registers,
+                register_count,
+                addresses: source.addresses.len(),
+                views: source.views.len(),
+                bindings,
+            };
+            source_bind_output_proof(ptr::from_mut(&mut ctx).cast(), fields, ProofOutputHost {
+                address: bind_output_address,
+                view: bind_output_view,
+                capture_numeric: capture_output_numeric,
+                conditions: bind_output_conditions,
+            });
         });
-        // Blink initializes every domain tree before transferring the output to Rust.
-        result.domains.set_len(domain_count);
     }
     result
 }

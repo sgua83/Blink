@@ -249,7 +249,7 @@ pub(super) fn retain_loop_bounds(proof: &mut Proof, entry: &Proof, component: us
             entry.domains.first(), entry.ranges.first().map(|ranges| &ranges.0), retention)
     };
     if !new_domains.is_empty() {
-        proof.domains.resize_with(component + 1, Domains::new);
+        proof.domains.resize_empty(component + 1);
         proof.domains[component] = new_domains;
     }
     if nonzero != 0 {
@@ -283,9 +283,9 @@ unsafe extern "C" {
 
 pub(super) fn join_numeric(left: &mut Proof, right: &Proof, width: usize) {
     left.origins.resize(width);
-    left.domains.resize_with(width, Domains::new);
+    left.domains.resize_empty(width);
     left.ranges.resize_full(width);
-    left.nonzero.resize(width, false);
+    left.nonzero.resize_empty(width);
 
     let output = NumericProofOutput {
         origins: &mut left.origins,

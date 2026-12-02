@@ -25,6 +25,8 @@ mod call_projection;
 mod range_sets;
 mod proof_ranges;
 use proof_ranges::ProofRanges;
+mod proof_columns;
+use proof_columns::{ProofDomains, ProofNonzero};
 #[path = "bounds/required_roots.rs"]
 mod required_roots;
 use super::*;
@@ -481,8 +483,8 @@ pub(crate) struct Proof {
     conditions: ConditionSlots,
     // 标量按数值次序编码；整数符号偏置和可逆浮点有序位复用同一区间集合。
     ranges: ProofRanges,
-    nonzero: Vec<bool>,
-    domains: Vec<Domains>,
+    nonzero: ProofNonzero,
+    domains: ProofDomains,
     // view分量的实际借用来源，与数值事实分别合流；只存在于编译期。
     views: Vec<view::Borrow>,
     // Address bits describe storage numerically; they grant no borrow or lifetime.
@@ -565,8 +567,8 @@ unsafe extern "C" fn prepare_proof_fields(
             let source = unsafe { &*source };
             *proof = Proof::default();
             proof.ranges.resize_empty(source.ranges.len());
-            proof.domains.resize_with(source.domains.len(), Domains::new);
-            proof.nonzero.resize(source.nonzero.len(), false);
+            proof.domains.resize_empty(source.domains.len());
+            proof.nonzero.resize_empty(source.nonzero.len());
             if matches!(mode, ProofFieldMode::Copy) {
                 proof.views.clone_from(&source.views);
                 proof.addresses.clone_from(&source.addresses);
@@ -575,8 +577,8 @@ unsafe extern "C" fn prepare_proof_fields(
         }
         ProofFieldMode::Length => {
             proof.ranges.resize_full(proof.ranges.len().max(1));
-            proof.domains.resize_with(proof.domains.len().max(1), Domains::new);
-            proof.nonzero.resize(proof.nonzero.len().max(1), false);
+            proof.domains.resize_empty(proof.domains.len().max(1));
+            proof.nonzero.resize_empty(proof.nonzero.len().max(1));
             return proof_field_output(proof);
         }
         ProofFieldMode::Move => {
@@ -600,8 +602,8 @@ unsafe extern "C" fn prepare_proof_fields(
         ProofFieldMode::Assign | ProofFieldMode::Conjoin => {}
     }
     proof.ranges.resize_full(width);
-    proof.domains.resize_with(width, Domains::new);
-    proof.nonzero.resize(width, false);
+    proof.domains.resize_empty(width);
+    proof.nonzero.resize_empty(width);
     proof_field_output(proof)
 }
 
@@ -658,7 +660,7 @@ unsafe extern "C" fn prepare_element_projection(
 ) -> prefix::ElementProjectionSlots {
     let proof = unsafe { &mut *proof };
     proof.ranges.resize_empty(ranges);
-    proof.domains.resize_with(domains, Domains::new);
+    proof.domains.resize_empty(domains);
     prefix::ElementProjectionSlots {
         ranges: proof.ranges.as_mut_ptr().cast(),
         domains: proof.domains.as_mut_ptr().cast(),
@@ -668,7 +670,7 @@ unsafe extern "C" fn prepare_element_projection(
 unsafe extern "C" fn element_projection_nonzero(proof: *mut Proof, component: usize) {
     // The other two columns are still borrowed by the native projection.
     let nonzero = unsafe { &mut *std::ptr::addr_of_mut!((*proof).nonzero) };
-    nonzero.resize(nonzero.len().max(component + 1), false);
+    nonzero.resize_empty(nonzero.len().max(component + 1));
     nonzero[component] = true;
 }
 
@@ -742,7 +744,7 @@ impl Proof {
     }
 
     pub(super) fn element_domain_slot(&mut self, component: usize) -> *mut std::ffi::c_void {
-        self.domains.resize_with(self.domains.len().max(component + 1), Domains::new);
+        self.domains.resize_empty(self.domains.len().max(component + 1));
         std::ptr::from_mut(&mut self.domains[component]).cast()
     }
 
@@ -1153,7 +1155,7 @@ impl Proof {
         if let Some(previous) = self.domains.first() {
             unsafe { fact_fields::extend_numeric_domains(&mut domains, previous) };
         }
-        self.domains = vec![domains];
+        self.domains = [domains].into();
         self
     }
     pub(super) fn below_length(index: (&[ValueIdentity], &Domains), length: (&[ValueIdentity], &Domains), strict: bool) -> bool {
@@ -1245,13 +1247,13 @@ impl Proof {
         self.conditions = std::iter::repeat(self.conditions.first().cloned().flatten()).take(width).collect();
         let origins = self.origins[0].clone();
         self.origins = std::iter::repeat(origins).take(width).collect();
-        self.nonzero = vec![self.nonzero[0]; width];
+        self.nonzero = ProofNonzero::repeated(&self.nonzero[0], width);
         self.ranges = ProofRanges::repeated(&self.ranges[0], width);
-        self.domains = vec![self.domains[0].clone(); width];
+        self.domains = ProofDomains::repeated(&self.domains[0], width);
     }
     pub(super) fn mark_nonzero(&mut self, component: usize) {
         self.nonzero
-            .resize(self.nonzero.len().max(component + 1), false);
+            .resize_empty(self.nonzero.len().max(component + 1));
         self.nonzero[component] = true;
     }
     pub(super) fn mark_domain(&mut self, component: usize, domain: IndexDomain) {
@@ -2713,14 +2715,14 @@ pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) 
                 })
                 .collect()
         } else {
-            Vec::new()
+            ProofNonzero::default()
         },
         domains: if scalar == Scalar::U32 {
             (0..count)
                 .map(|i| arithmetic_domains(op, a, b, i))
                 .collect()
         } else {
-            Vec::new()
+            ProofDomains::default()
         },
         ..Proof::default()
     };
@@ -3256,7 +3258,7 @@ impl Builder<'_> {
                     .with_domains(Domains::from([IndexDomain::Data(binding)]));
                 let mut facts = Proof {
                     ranges: ProofRanges::with_capacity(words.len()),
-                    domains: vec![Domains::new(); words.len()],
+                    domains: ProofDomains::repeated(&Domains::new(), words.len()),
                     ..Proof::default()
                 };
                 for (component, word) in words.iter().enumerate() {
@@ -3596,8 +3598,8 @@ const _: () = {
                         origins: contracts::write_value::<OriginRows>,
                         conditions: write_one,
                         ranges: contracts::write_value::<ProofRanges>,
-                        nonzero: contracts::write_value::<Vec<bool>>,
-                        domains: contracts::write_value::<Vec<Domains>>,
+                        nonzero: contracts::write_value::<ProofNonzero>,
+                        domains: contracts::write_value::<ProofDomains>,
                         views: write_views,
                         addresses: write_addresses,
                     },
@@ -3640,8 +3642,8 @@ const _: () = {
                         origins: contracts::write_value::<OriginRows>,
                         conditions: write_conditions,
                         ranges: contracts::write_value::<ProofRanges>,
-                        nonzero: contracts::write_value::<Vec<bool>>,
-                        domains: contracts::write_value::<Vec<Domains>>,
+                        nonzero: contracts::write_value::<ProofNonzero>,
+                        domains: contracts::write_value::<ProofDomains>,
                         views: write_views,
                         addresses: write_addresses,
                     },
@@ -3652,8 +3654,8 @@ const _: () = {
             let mut origins = <OriginRows as Native>::empty();
             let mut conditions = ConditionSlots::new();
             let mut ranges = <ProofRanges as Native>::empty();
-            let mut nonzero = <Vec<bool> as Native>::empty();
-            let mut domains = <Vec<Domains> as Native>::empty();
+            let mut nonzero = <ProofNonzero as Native>::empty();
+            let mut domains = <ProofDomains as Native>::empty();
             let mut views = <Vec<view::Borrow> as Native>::empty();
             let mut addresses = <Vec<Option<address::Identity>> as Native>::empty();
             let status = unsafe {
@@ -3672,8 +3674,8 @@ const _: () = {
                         origins: contracts::read_value::<OriginRows>,
                         conditions: read_conditions,
                         ranges: contracts::read_value::<ProofRanges>,
-                        nonzero: contracts::read_value::<Vec<bool>>,
-                        domains: contracts::read_value::<Vec<Domains>>,
+                        nonzero: contracts::read_value::<ProofNonzero>,
+                        domains: contracts::read_value::<ProofDomains>,
                         views: contracts::read_value::<Vec<view::Borrow>>,
                         addresses: contracts::read_value::<Vec<Option<address::Identity>>>,
                     },

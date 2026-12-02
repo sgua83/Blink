@@ -297,7 +297,7 @@ struct ProofColumnSpan {
 }
 
 impl ProofColumnSpan {
-    fn borrow<T>(column: &mut Vec<T>) -> Self {
+    fn borrow<T>(column: &mut [T]) -> Self {
         Self { records: column.as_mut_ptr().cast(), width: column.len() }
     }
 }
@@ -333,8 +333,8 @@ type GrowProofColumn = unsafe extern "C" fn(Slot, SparseProofColumn, usize) -> P
 
 struct ProofColumns<'a> {
     ranges: &'a mut ProofRanges,
-    nonzero: &'a mut Vec<bool>,
-    domains: &'a mut Vec<Domains>,
+    nonzero: &'a mut super::ProofNonzero,
+    domains: &'a mut super::ProofDomains,
     conditions: &'a mut ConditionSlots,
 }
 
@@ -363,11 +363,11 @@ unsafe extern "C" fn grow_proof_column(context: Slot, column: SparseProofColumn,
     let owner = unsafe { &mut *context.cast::<ProofColumns<'_>>() };
     match column {
         SparseProofColumn::Nonzero => {
-            owner.nonzero.resize(width, false);
+            owner.nonzero.resize_empty(width);
             ProofColumnSpan::borrow(owner.nonzero)
         }
         SparseProofColumn::Domains => {
-            owner.domains.resize_with(width, Domains::new);
+            owner.domains.resize_empty(width);
             ProofColumnSpan::borrow(owner.domains)
         }
     }
