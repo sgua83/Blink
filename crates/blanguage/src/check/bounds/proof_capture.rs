@@ -187,3 +187,77 @@ pub(super) fn projected(value: &Value, indices: &[usize]) -> Proof {
     write(value, &mut output, CaptureKind::Projected, indices, 0);
     output
 }
+
+#[repr(C)]
+struct CastInput {
+    source: Source,
+    origins: *mut OriginRows,
+    conditions: *mut ConditionSlots,
+    ranges: *mut ScalarRanges,
+    nonzero: *mut bool,
+    domains: *mut Domains,
+}
+
+#[repr(C)]
+struct CastHost {
+    bind_domain: unsafe extern "C" fn(*mut Proof, usize, *const IndexDomain),
+    clear_address: unsafe extern "C" fn(*mut Proof, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.value_proof_capture::cast_value_proof"]
+    fn cast_proof(context: *mut Proof, input: CastInput, target: u32, host: CastHost) -> usize;
+    #[link_name = "bootstrap.value_proof_capture::bitcast_value_proof"]
+    fn bitcast_proof(source: Source, target: u32, output: *mut ScalarRanges);
+}
+
+unsafe extern "C" fn bind_cast_domain(context: *mut Proof, component: usize, domain: *const IndexDomain) {
+    unsafe { (*context).mark_domain(component, *domain) };
+}
+
+unsafe extern "C" fn clear_cast_address(context: *mut Proof, component: usize) {
+    let addresses = unsafe { &mut *ptr::addr_of_mut!((*context).addresses) };
+    if let Some(address) = addresses.get_mut(component) {
+        *address = None;
+    }
+}
+
+pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
+    let width = value.regs.len();
+    let mut output = Proof {
+        nonzero: vec![false; width],
+        views: value.proof.views.clone(),
+        addresses: value.proof.addresses.clone(),
+        ..Proof::default()
+    };
+    output.ranges.resize_with(width, ScalarRanges::empty);
+    output.domains.resize_with(width.max(value.proof.domains.len()), Domains::new);
+    let context = &raw mut output;
+    // All output pointers share the callback context's provenance. B writes a
+    // row before the original refinement owner can update that same row.
+    let input = unsafe {
+        CastInput {
+            source: Source::borrow(value),
+            origins: &raw mut (*context).origins,
+            conditions: &raw mut (*context).conditions,
+            ranges: (*context).ranges.as_mut_ptr(),
+            nonzero: (*context).nonzero.as_mut_ptr(),
+            domains: (*context).domains.as_mut_ptr(),
+        }
+    };
+    let domain_count = unsafe {
+        cast_proof(context, input, target as u32, CastHost { bind_domain: bind_cast_domain, clear_address: clear_cast_address })
+    };
+    output.domains.truncate(domain_count);
+    output
+}
+
+pub(super) fn bitcast(value: &Value, target: Scalar) -> Proof {
+    let width = value.regs.len();
+    let mut ranges = Vec::with_capacity(width);
+    unsafe {
+        bitcast_proof(Source::borrow(value), target as u32, ranges.as_mut_ptr());
+        ranges.set_len(width);
+    }
+    Proof { ranges, ..Proof::default() }
+}

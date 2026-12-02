@@ -1,6 +1,5 @@
 //! Synchronous POD numerical calls; Proof, Value and ScalarRanges stay native.
 use super::*;
-use std::{ffi::c_void, ptr};
 use crate::ast::TextureFormat;
 use crate::builtin_types::ScalarBinaryOp;
 #[repr(C)]
@@ -23,26 +22,6 @@ pub(super) fn decoded(value: NumericalRange) -> ScalarRanges {
 unsafe extern "C" {
     #[link_name="bootstrap.scalar_fold::float_order"] fn source_order(width:u32,value:Bits)->Bits;
     #[link_name="bootstrap.scalar_fold::float_interval"] fn source_interval(width:u32,lower:f64,upper:f64)->NumericalRange;
-    #[link_name = "bootstrap.scalar_fold::proof_bitcast_component"]
-    fn source_bitcast(
-        target_code: u32, records: *const BitRange, count: usize, nonzero: u32,
-        output: *mut range_sets::RangeStorage,
-    );
-    #[link_name = "bootstrap.scalar_fold::proof_cast_component"]
-    fn source_cast(
-        source_code: u32,
-        target_code: u32,
-        records: *const BitRange,
-        count: usize,
-        output: *mut range_sets::RangeStorage,
-        constant: Bits,
-        has_constant: u32,
-        nonzero: u32,
-        domains: *const Domains,
-        origin: *const ValueIdentity,
-        context: *mut c_void,
-        output_domains: unsafe extern "C" fn(*mut c_void) -> *mut Domains,
-    ) -> CastEffect;
     #[link_name = "bootstrap.scalar_fold::float_math"]
     fn source_math(operation: u32, scalar: u32, left: ProofComponentInput, right: ProofComponentInput) -> NumericalRange;
     #[link_name = "bootstrap.scalar_fold::float_sum_range"]
@@ -54,52 +33,6 @@ unsafe extern "C" {
 }
 pub(in crate::check::bounds) fn order(scalar:Scalar,value:Bits)->Bits {unsafe{source_order(scalar.bit_width(),value)}}
 pub(in crate::check::bounds) fn interval(scalar:Scalar,lower:f64,upper:f64)->ScalarRanges {decoded(unsafe{source_interval(scalar.bit_width(),lower,upper)})}
-pub(in crate::check::bounds) fn bitcast(value: &Value, component: usize, target: Scalar) -> ScalarRanges {
-    let records = value.proof.interval_source(component);
-    let nonzero = u32::from(value.proof.nonzero.get(component) == Some(&true));
-    let mut ranges = range_sets::RangeStorage::empty();
-    unsafe { source_bitcast(target as u32, records.as_ptr(), records.len(), nonzero, &mut ranges); }
-    ScalarRanges(ranges)
-}
-#[repr(u32)]
-pub(in crate::check::bounds) enum CastOrigin { Discard, Preserve, Relate }
-
-#[repr(C)]
-pub(in crate::check::bounds) struct CastEffect {
-    pub(in crate::check::bounds) origin: CastOrigin,
-    pub(in crate::check::bounds) address: u32,
-    pub(in crate::check::bounds) condition: u32,
-    pub(in crate::check::bounds) nonzero: u32,
-}
-
-struct FloatCast<'a> {
-    component: usize,
-    domains: &'a mut Vec<Domains>,
-}
-
-unsafe extern "C" fn cast_output_domains(context: *mut c_void) -> *mut Domains {
-    let input = unsafe { &mut *context.cast::<FloatCast<'_>>() };
-    input.domains.resize_with(input.domains.len().max(input.component + 1), Domains::new);
-    &mut input.domains[input.component]
-}
-
-pub(in crate::check::bounds) fn cast(
-    value: &Value, component: usize, target: Scalar, origin: &ValueIdentity, domains: &mut Vec<Domains>,
-) -> (ScalarRanges, CastEffect) {
-    let source = value.ty.components[component].0;
-    let records = value.proof.interval_source(component);
-    let constant = value.constant.as_ref().map(|bits| bits[component]);
-    let mut ranges = range_sets::RangeStorage::empty();
-    let source_domains = value.proof.domains.get(component).map_or(ptr::null(), ptr::from_ref);
-    let mut input = FloatCast { component, domains };
-    let effect = unsafe {
-        source_cast(source as u32, target as u32, records.as_ptr(), records.len(), &mut ranges,
-            constant.unwrap_or_default(), u32::from(constant.is_some()),
-            u32::from(value.proof.nonzero.get(component) == Some(&true)), source_domains, origin,
-            ptr::from_mut(&mut input).cast(), cast_output_domains)
-    };
-    (ScalarRanges(ranges), effect)
-}
 pub(super) fn arithmetic_operation(op: &str) -> Option<ScalarBinaryOp> {
     match op {
         "+" => Some(ScalarBinaryOp::Add),

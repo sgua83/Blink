@@ -65,6 +65,7 @@ InternalUpper inspect_fact_upper(address source) on cpu;
 void write_domain_bound(address output,DomainKind kind,address identity,u32 distance) on cpu;
 void project_domain_lower(address output,address source) on cpu;
 InternalUpper inspect_cast_upper(address key, u8 scalar) on cpu;
+IndexDomainKey common_range_key(address origin,u8 scalar) on cpu;
 IndexDomainKey floating_bound_key(address origin, u8 scalar, u64 lower, u64 upper,
     u64 scale, u64 offset, u64 reciprocal, bool upper_form) on cpu;
 struct FloatingBoundView {

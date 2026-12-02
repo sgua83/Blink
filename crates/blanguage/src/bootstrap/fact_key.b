@@ -423,6 +423,14 @@ InternalUpper inspect_cast_upper(address key, u8 scalar) on cpu {
     return InternalUpper(address(),0,0);
 }
 
+IndexDomainKey common_range_key(address origin,u8 scalar) on cpu {
+    let tags=u64(scalar)*16843009u64;
+    IndexDomainKey key=IndexDomainKey(array<u64,13>(u64(u32(DomainKind::CommonRange)),
+        0u64,0u64,0u64,0u64,tags,0u64,0u64,0u64,0u64,0u64,0u64,0u64));
+    RtlMoveMemory(address_of(key.words[1]),origin,size_of<IdentityKey>());
+    return key;
+}
+
 IndexDomainKey floating_bound_key(address origin, u8 scalar, u64 lower, u64 upper,
     u64 scale, u64 offset, u64 reciprocal, bool upper_form) on cpu {
     u64 flags = u64(scalar) | (u64(upper_form) << 8u64);

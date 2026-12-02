@@ -4,7 +4,7 @@ use crate::ir::scalar_ranges::RangeInput;
 #[path="floating/scalar.rs"]
 mod scalar;
 use range_sets::ProofComponentInput;
-pub(super) use scalar::{CastOrigin,order,interval,bitcast,cast,math,sum,negate};
+pub(super) use scalar::{order,interval,math,sum,negate};
 
 unsafe extern "C" {
     #[link_name = "bootstrap.scalar_fold::float_bound_at_call"]
