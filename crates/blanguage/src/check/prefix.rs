@@ -352,24 +352,58 @@ impl Facts {
     }
 }
 
-struct Initialization<'a>{program:&'a Program,outputs:&'a [crate::module::domain::Output]}
-#[repr(C)]struct StageKnownOutput{binding:u64,domain:u64,words:u64,has_domain:u32}
-unsafe extern "C" fn initialized_output(context:*const Initialization<'_>,index:u64)->StageKnownOutput {
-    let output=&unsafe{&*context}.outputs[index as usize];StageKnownOutput{binding:output.binding as u64,domain:output.domain.unwrap_or(0)as u64,words:output.words.len()as u64,has_domain:u32::from(output.domain.is_some())}
+#[repr(C)]
+struct DomainOutput {
+    binding: usize,
+    domain: usize,
+    fields: *const u32,
+    count: usize,
+    has_domain: u32,
 }
-unsafe extern "C" fn initialized_word(context:*const Initialization<'_>,index:u64,part:u64)->u32 {
-    unsafe{&*context}.outputs[index as usize].words[part as usize]
+
+#[repr(C)]
+pub(super) struct DomainOutputs<'a> {
+    context: *const c_void,
+    count: usize,
+    read: unsafe extern "C" fn(*const c_void, usize) -> DomainOutput,
+    borrow: std::marker::PhantomData<&'a [crate::module::domain::Output]>,
 }
-unsafe extern "C" fn initialized_length(context:*const Initialization<'_>,domain:u64,binding:u64)->u32 {
-    u32::from(unsafe{&*context}.program.same_length(domain as usize,binding as usize))
+
+impl<'a> DomainOutputs<'a> {
+    pub(super) fn new(outputs: &'a [crate::module::domain::Output]) -> Self {
+        Self { context: outputs.as_ptr().cast(), count: outputs.len(), read: read_domain_output,
+            borrow: std::marker::PhantomData }
+    }
 }
-pub(super) fn initialized(program:&Program,outputs:&[crate::module::domain::Output],binding:usize,word:u32)->bool {
-    let count=program.buffers[binding].count;let input=Initialization{program,outputs};
-    unsafe{stage_initialized(u32::from(count.is_some()),count.unwrap_or(0),binding as u64,word,outputs.len()as u64,&input,initialized_output,initialized_word,initialized_length)!=0}
+
+unsafe extern "C" fn read_domain_output(outputs: *const c_void, index: usize) -> DomainOutput {
+    let output = unsafe { &*outputs.cast::<crate::module::domain::Output>().add(index) };
+    DomainOutput {
+        binding: output.binding, domain: output.domain.unwrap_or_default(),
+        fields: output.words.as_ptr(), count: output.words.len(),
+        has_domain: u32::from(output.domain.is_some()),
+    }
 }
-unsafe extern "C"{
-    #[link_name="bootstrap.function_body::stage_initialized"]fn stage_initialized(known:u32,count:u32,binding:u64,word:u32,outputs:u64,context:*const Initialization<'_>,output:unsafe extern "C" fn(*const Initialization<'_>,u64)->StageKnownOutput,field:unsafe extern "C" fn(*const Initialization<'_>,u64,u64)->u32,length:unsafe extern "C" fn(*const Initialization<'_>,u64,u64)->u32)->u32;
+
+unsafe extern "C" fn initialized_length(context: *const c_void, domain: usize, binding: usize) -> u32 {
+    let program = unsafe { &*context.cast::<Program>() };
+    u32::from(program.same_length(domain, binding))
 }
+
+pub(super) fn initialized(program: &Program, outputs: &[crate::module::domain::Output], binding: usize, word: u32) -> bool {
+    let count = program.buffers[binding].count;
+    unsafe {
+        stage_initialized(u32::from(count.is_some()), count.unwrap_or_default(), binding, word,
+            DomainOutputs::new(outputs), std::ptr::from_ref(program).cast(), initialized_length) != 0
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_body::stage_initialized"]
+    fn stage_initialized(known: u32, count: u32, binding: usize, word: u32, outputs: DomainOutputs<'_>,
+        context: *const c_void, length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32) -> u32;
+}
+
 pub(super) fn resolve(
     program: &Program,
     env: &BTreeMap<String, Root>,

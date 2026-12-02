@@ -433,8 +433,37 @@ struct ParallelEffectsFacts {u64 writes;u64 regions;u64 guarantees;u32 output;};
 enum ParallelEffectsNeed:u32 {Binding=0;Output=1;Written=2;Elements=3;Grant=4;Complete=5;};
 struct ParallelEffectsStep {EnvironmentCursor cursor;ParallelEffectsNeed need;};
 extern "C" ParallelEffectsStep parallel_effects_step(EnvironmentCursor state,ParallelEffectsFacts facts) on cpu;
-struct StageKnownOutput {u64 binding;u64 domain;u64 words;u32 has_domain;};
-extern "C" u32 stage_initialized(u32 known,u32 count,u64 binding,u32 word,u64 outputs,address context,cfn<StageKnownOutput,address,u64> output,cfn<u32,address,u64,u64> field,cfn<u32,address,u64,u64> length) on cpu requires nonzero(output) requires nonzero(field) requires nonzero(length);
+struct DomainOutput {
+    usize binding;
+    usize domain;
+    address fields;
+    usize count;
+    u32 has_domain;
+};
+
+struct DomainOutputs {
+    address context;
+    usize count;
+    cfn<DomainOutput,address,usize> read;
+};
+
+extern "C" u32 stage_initialized(u32 known, u32 count, usize binding, u32 word,
+    DomainOutputs outputs, address context, cfn<u32,address,usize,usize> length) on cpu
+    requires nonzero(outputs.read) requires nonzero(length);
+
+struct ApplicationInitializationTarget { address scope; u32 offset; };
+
+struct ApplicationInitializationHost {
+    address context;
+    cfn<ApplicationInitializationTarget,address,usize> target;
+    cfn<u32,address,usize,usize> length;
+    cfn<void,address,address,u32,u32> insert;
+};
+
+extern "C" void initialize_application_outputs(DomainOutputs outputs, ApplicationInitializationHost host) on cpu
+    requires nonzero(outputs.read) requires nonzero(host.target)
+    requires nonzero(host.length) requires nonzero(host.insert);
+
 struct PromoteStageFacts {u64 roots;u64 components;u32 access;u32 initialized;};
 enum PromoteStageNeed:u32 {Root=0;Component=1;Promote=2;Complete=3;};
 struct PromoteStageStep {EnvironmentCursor cursor;PromoteStageNeed need;};

@@ -2399,26 +2399,53 @@ impl Builder<'_> {
         interface: &crate::module::domain::Interface,
         data: &[DataReference],
     ) {
-        for output in &interface.outputs {
-            let offset = data[output.binding].element_layout().0;
-            let Some(scope) = &data[output.binding].initialization else {
-                continue;
-            };
-            match output.domain {
-                Some(domain) if self.lengths_equal(&data[output.binding].length, &data[domain].length) => {
-                    self.initialized.extend(
-                        output
-                            .words
-                            .iter()
-                            .map(|word| scope.application_word(None,offset + word)),
-                    );
-                }
-                None => self.initialized.extend(output.words.iter().map(|word| {
-                    scope.application_word(Some(ownership::ApplicationIndex::Constant(0)),offset + word)
-                })),
-                _ => {}
-            }
+        #[repr(C)]
+        struct TargetPosition {
+            scope: *const Position,
+            offset: u32,
         }
+
+        #[repr(C)]
+        struct Host {
+            context: *mut c_void,
+            target: unsafe extern "C" fn(*const c_void, usize) -> TargetPosition,
+            length: unsafe extern "C" fn(*const c_void, usize, usize) -> u32,
+            insert: unsafe extern "C" fn(*mut c_void, *const Position, u32, u32),
+        }
+
+        struct Initialization<'a, 'world> {
+            builder: &'a mut Builder<'world>,
+            data: &'a [DataReference],
+        }
+
+        unsafe extern "C" fn target(context: *const c_void, binding: usize) -> TargetPosition {
+            let state = unsafe { &*context.cast::<Initialization<'_, '_>>() };
+            let reference = &state.data[binding];
+            let Some(scope) = reference.initialization.as_ref() else {
+                return TargetPosition { scope: ptr::null(), offset: 0 };
+            };
+            TargetPosition { scope: ptr::from_ref(scope), offset: reference.element_layout().0 }
+        }
+
+        unsafe extern "C" fn length(context: *const c_void, domain: usize, binding: usize) -> u32 {
+            let state = unsafe { &*context.cast::<Initialization<'_, '_>>() };
+            u32::from(state.builder.lengths_equal(&state.data[binding].length, &state.data[domain].length))
+        }
+
+        unsafe extern "C" fn insert(context: *mut c_void, scope: *const Position, word: u32, single: u32) {
+            let state = unsafe { &mut *context.cast::<Initialization<'_, '_>>() };
+            let index = (single != 0).then_some(ownership::ApplicationIndex::Constant(0));
+            state.builder.initialized.insert(unsafe { &*scope }.application_word(index, word));
+        }
+
+        unsafe extern "C" {
+            #[link_name = "bootstrap.function_body::initialize_application_outputs"]
+            fn initialize_application_outputs(outputs: prefix::DomainOutputs<'_>, host: Host);
+        }
+
+        let mut state = Initialization { builder: self, data };
+        let host = Host { context: ptr::from_mut(&mut state).cast(), target, length, insert };
+        unsafe { initialize_application_outputs(prefix::DomainOutputs::new(&interface.outputs), host) };
     }
     pub(super) fn application_output_scope(&mut self) -> usize {
         self.output_scopes += 1;

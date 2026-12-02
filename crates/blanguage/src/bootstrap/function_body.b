@@ -2015,26 +2015,55 @@ extern "C" ParallelEffectsStep parallel_effects_step(EnvironmentCursor state,Par
   if(cursor.phase==11){cursor.index+=1u64;cursor.phase=10;}
  }
 }
-extern "C" u32 stage_initialized(u32 known,u32 count,u64 binding,u32 word,u64 outputs,address context,cfn<StageKnownOutput,address,u64> output,cfn<u32,address,u64,u64> field,cfn<u32,address,u64,u64> length) on cpu requires nonzero(output) requires nonzero(field) requires nonzero(length) {
- if(known!=0&&count==0){return 1;}
- u64 index=0u64;
- while(index<outputs){
-  StageKnownOutput item=output(context,index);
-  if(item.binding==binding){
-   u64 part=0u64;
-   while(part<item.words){
-    if(field(context,index,part)==word){
-     if(item.has_domain!=0){if(length(context,item.domain,binding)!=0){return 1;}}
-     else{if(known!=0&&count==1){return 1;}}
-     break;
-    }
-    part+=1u64;
-   }
-  }
-  index+=1u64;
- }
- return 0;
+u32 domain_output_word(DomainOutput output, usize part) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(output.fields) + part * size_of<u32>()));
 }
+
+extern "C" u32 stage_initialized(u32 known, u32 count, usize binding, u32 word,
+        DomainOutputs outputs, address context, cfn<u32,address,usize,usize> length) on cpu
+        requires nonzero(outputs.read) requires nonzero(length) {
+    if (known != 0 && count == 0) { return 1; }
+    usize index = 0u64;
+    while (index < outputs.count) {
+        let item = outputs.read(outputs.context, index);
+        if (item.binding == binding) {
+            usize part = 0u64;
+            while (part < item.count) {
+                if (domain_output_word(item, part) == word) {
+                    if (item.has_domain != 0) {
+                        if (length(context, item.domain, binding) != 0) { return 1; }
+                    } else {
+                        if (known != 0 && count == 1) { return 1; }
+                    }
+                    break;
+                }
+                part += 1u64;
+            }
+        }
+        index += 1u64;
+    }
+    return 0;
+}
+
+extern "C" void initialize_application_outputs(DomainOutputs outputs, ApplicationInitializationHost host) on cpu
+        requires nonzero(outputs.read) requires nonzero(host.target)
+        requires nonzero(host.length) requires nonzero(host.insert) {
+    usize index = 0u64;
+    while (index < outputs.count) {
+        let item = outputs.read(outputs.context, index);
+        index += 1u64;
+        let target = host.target(host.context, item.binding);
+        if (target.scope == address()) { continue; }
+        if (item.has_domain != 0 && host.length(host.context, item.domain, item.binding) == 0) { continue; }
+        let single = item.has_domain == 0 ? 1u : 0u;
+        usize part = 0u64;
+        while (part < item.count) {
+            host.insert(host.context, target.scope, target.offset + domain_output_word(item, part), single);
+            part += 1u64;
+        }
+    }
+}
+
 extern "C" PromoteStageStep promote_stage_step(EnvironmentCursor state,PromoteStageFacts facts) on cpu {
  EnvironmentCursor cursor=state;
  while(true){
