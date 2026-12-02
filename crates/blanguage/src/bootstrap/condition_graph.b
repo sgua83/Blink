@@ -2393,7 +2393,7 @@ extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofC
   host.begin(context,component,has_origins?1:0,(has_origins||has_domains)?1:0);
   if(has_origins) {
    CallFactInput input=host.input(context);
-   while(has_call_input(input)) {
+   while(input.original!=address()||input.identity!=address()) {
     if(input.original!=address()){host.merge_input(context,input.original);}
     else{host.keep_origin(context,input.identity);}
     input=host.input(context);
