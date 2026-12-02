@@ -595,21 +595,21 @@ address conflict_fact_next(address owner,address cursor,u32 aliases) on cpu {
     return aliases==0 ? next_key<0>(owner,cursor,0) : next_key<2>(owner,cursor,0);
 }
 
-address conflict_fact_select(address owner,address key,u32 preceding,u32 aliases) on cpu {
+address conflict_fact_select(address owner,address view,u32 preceding,u32 aliases) on cpu {
     OrderedTree tree=unsafe_position<OrderedTree>(owner);
-    FactBound limit=FactBound(key,0);
+    FactBound limit=FactBound(view,0);
     if(aliases==0){
-        u64 index=bound<0,0>(tree.records,tree.root,limit,preceding!=0);
+        u64 index=bound<1,0>(tree.records,tree.root,limit,preceding!=0);
         return index==0u64 ? address() : payload<0>(tree.records,index);
     }
-    u64 index=bound<0,2>(tree.records,tree.root,limit,preceding!=0);
+    u64 index=bound<1,2>(tree.records,tree.root,limit,preceding!=0);
     return index==0u64 ? address() : payload<2>(tree.records,index);
 }
 
-bool conflict_fact_contains(address owner,address key,u32 aliases) on cpu {
-    if(aliases==0){return fact_tree_contains(owner,key)!=0;}
+bool conflict_fact_contains(address owner,address view,u32 aliases) on cpu {
+    if(aliases==0){return fact_tree_contains_view(owner,view)!=0;}
     OrderedTree tree=unsafe_position<OrderedTree>(owner);
-    return locate<0,2>(tree.records,tree.root,key).exact!=0u64;
+    return locate<1,2>(tree.records,tree.root,view).exact!=0u64;
 }
 
 // Modes are union (0), intersection (1) and left difference (2).

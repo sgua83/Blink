@@ -50,8 +50,8 @@ extern "C" void alias_facts_remove(address owner,address fact,address roots,cfn<
     requires nonzero(lookup);
 FactCursor conflict_fact_cursor(address owner,u32 aliases) on cpu;
 address conflict_fact_next(address owner,address cursor,u32 aliases) on cpu;
-address conflict_fact_select(address owner,address key,u32 preceding,u32 aliases) on cpu;
-bool conflict_fact_contains(address owner,address key,u32 aliases) on cpu;
+address conflict_fact_select(address owner,address view,u32 preceding,u32 aliases) on cpu;
+bool conflict_fact_contains(address owner,address view,u32 aliases) on cpu;
 
 extern "C" address fact_tree_merge(address left, address right, address cursors, u32 operation) on cpu;
 extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu;
