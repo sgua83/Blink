@@ -9,7 +9,6 @@ mod condition_slots;
 use condition_slots::ConditionSlots;
 mod negation;
 mod internal_conflicts;
-mod task_sources;
 mod combination;
 mod canonical;
 mod equality;
@@ -1593,6 +1592,11 @@ impl Default for Condition {
         }
     }
 }
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_sources::task_return_sources"]
+    fn task_source_ranges(root: &Clause, identity: &ValueIdentity, output: &mut ScalarRanges) -> u32;
+}
+
 #[repr(transparent)]
 pub(super) struct Clause(std::ptr::NonNull<StoredClause>);
 
@@ -2277,7 +2281,13 @@ impl Clause {
         Self::facts([Fact::Minimum(id,Scalar::U32,source),Fact::Maximum(id,Scalar::U32,source)].into())
     }
     pub(super) fn task_return_sources(&self,component:usize) -> Option<BTreeSet<u32>> {
-        task_sources::query(self, component)
+        let identity = ValueIdentity::TaskReturnSource(component);
+        let mut ranges = ScalarRanges::empty();
+        (unsafe { task_source_ranges(self, &identity, &mut ranges) } != 0).then(|| {
+            ranges.0.as_slice().iter()
+                .flat_map(|range| (range.lower as u32)..=(range.upper as u32))
+                .collect()
+        })
     }
     pub(super) fn cleanup_success(code: &[Inst], slot: usize) -> Self {
         let mut facts = Facts::new();
