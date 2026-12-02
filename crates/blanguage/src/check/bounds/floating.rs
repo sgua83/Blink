@@ -47,7 +47,7 @@ impl Proof {
         let Some(range) = scalar::texture_sample(format, coordinate, lod) else {
             return Self::default();
         };
-        Self { ranges: vec![range; 4], ..Self::default() }
+        Self { ranges: ProofRanges::repeated(&range, 4), ..Self::default() }
     }
 }
 
@@ -122,13 +122,13 @@ pub(super) fn arithmetic(
     let tracks_domains = scalar == Scalar::F32;
     let Some(operation) = scalar::arithmetic_operation(op) else {
         let mut proof = Proof::default();
-        proof.ranges.resize_with(count, ScalarRanges::default);
+        proof.ranges.resize_full(count);
         if tracks_domains { proof.domains.resize_with(count, Domains::new); }
         return proof;
     };
     let operation = operation as u32;
     let mut proof = Proof {
-        ranges: Vec::with_capacity(count),
+        ranges: ProofRanges::with_capacity(count),
         domains: Vec::with_capacity(if tracks_domains { count } else { 0 }),
         ..Proof::default()
     };

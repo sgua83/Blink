@@ -236,7 +236,7 @@ unsafe extern "C" {
 }
 
 pub(super) fn retain_loop_bounds(proof: &mut Proof, entry: &Proof, component: usize, lower: bool, upper: bool) {
-    proof.ranges.resize_with(proof.ranges.len().max(component + 1), ScalarRanges::default);
+    proof.ranges.resize_full(proof.ranges.len().max(component + 1));
     let mut new_domains = Domains::new();
     let domains = proof.domains.get_mut(component).unwrap_or(&mut new_domains);
     let retention = LoopProofRetention {
@@ -284,7 +284,7 @@ unsafe extern "C" {
 pub(super) fn join_numeric(left: &mut Proof, right: &Proof, width: usize) {
     left.origins.resize(width);
     left.domains.resize_with(width, Domains::new);
-    left.ranges.resize_with(width, ScalarRanges::default);
+    left.ranges.resize_full(width);
     left.nonzero.resize(width, false);
 
     let output = NumericProofOutput {

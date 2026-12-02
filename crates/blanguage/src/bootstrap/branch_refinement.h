@@ -19,10 +19,10 @@ extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost hos
 
 struct ProofColumnSpan { address records; usize width; };
 struct ProofScalarRows { address records; usize stride; };
-enum SparseProofColumn:u32 { Ranges=0; Nonzero=1; Domains=2; };
+enum SparseProofColumn:u32 { Nonzero=0; Domains=1; };
 struct SparseProofColumns {
     address owner;
-    ProofColumnSpan ranges;
+    address ranges;
     ProofColumnSpan nonzero;
     ProofColumnSpan domains;
     address conditions;

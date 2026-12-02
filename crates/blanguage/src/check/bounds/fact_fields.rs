@@ -1,5 +1,5 @@
 //! Physical projections borrow original Fact fields until the synchronous consumer returns.
-use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, Ty, ValueIdentity, Facts, ConditionSlots};
+use super::{Binding, EqualityRoots, Place, RequiredFacts, Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ProofRanges, Ty, ValueIdentity, Facts, ConditionSlots};
 use std::{collections::{BTreeMap, btree_map}, ffi::c_void, mem::MaybeUninit, ptr};
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
@@ -318,12 +318,12 @@ impl ProofScalarRows {
 
 #[allow(dead_code)] // Column codes originate in Blink.
 #[repr(u32)]
-enum SparseProofColumn { Ranges, Nonzero, Domains }
+enum SparseProofColumn { Nonzero, Domains }
 
 #[repr(C)]
 struct SparseProofColumns {
     owner: Slot,
-    ranges: ProofColumnSpan,
+    ranges: *mut ProofRanges,
     nonzero: ProofColumnSpan,
     domains: ProofColumnSpan,
     conditions: *mut ConditionSlots,
@@ -332,7 +332,7 @@ struct SparseProofColumns {
 type GrowProofColumn = unsafe extern "C" fn(Slot, SparseProofColumn, usize) -> ProofColumnSpan;
 
 struct ProofColumns<'a> {
-    ranges: &'a mut Vec<ScalarRanges>,
+    ranges: &'a mut ProofRanges,
     nonzero: &'a mut Vec<bool>,
     domains: &'a mut Vec<Domains>,
     conditions: &'a mut ConditionSlots,
@@ -351,7 +351,7 @@ impl ProofColumns<'_> {
     fn columns(&mut self) -> SparseProofColumns {
         SparseProofColumns {
             owner: ptr::from_mut(self).cast(),
-            ranges: ProofColumnSpan::borrow(self.ranges),
+            ranges: self.ranges,
             nonzero: ProofColumnSpan::borrow(self.nonzero),
             domains: ProofColumnSpan::borrow(self.domains),
             conditions: self.conditions,
@@ -362,10 +362,6 @@ impl ProofColumns<'_> {
 unsafe extern "C" fn grow_proof_column(context: Slot, column: SparseProofColumn, width: usize) -> ProofColumnSpan {
     let owner = unsafe { &mut *context.cast::<ProofColumns<'_>>() };
     match column {
-        SparseProofColumn::Ranges => {
-            owner.ranges.resize_with(width, ScalarRanges::default);
-            ProofColumnSpan::borrow(owner.ranges)
-        }
         SparseProofColumn::Nonzero => {
             owner.nonzero.resize(width, false);
             ProofColumnSpan::borrow(owner.nonzero)

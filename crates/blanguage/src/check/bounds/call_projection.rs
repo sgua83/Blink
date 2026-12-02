@@ -242,7 +242,7 @@ unsafe fn proof_frame<'a, 'b, P>(slot: Slot) -> &'a mut ProofFrame<'b, P> {
 impl<P> ProofFrame<'_, P> {
     fn intersect(&mut self, range: &ScalarRanges) {
         let ranges = &mut self.output.ranges;
-        ranges.resize_with(ranges.len().max(self.component + 1), ScalarRanges::default);
+        ranges.resize_full(ranges.len().max(self.component + 1));
         ranges[self.component] = ranges[self.component].intersection(range);
     }
 }
@@ -255,7 +255,7 @@ unsafe extern "C" fn proof_begin<P>(slot: Slot, component: usize, origins: u32, 
     state.domains = state.source.domains.get(source).map(|domains| domains.iter()).unwrap_or_default();
     if origins != 0 {
         state.output.origins.push(super::OriginList::new());
-        state.output.ranges.resize_with(state.output.ranges.len().max(component + 1), ScalarRanges::default);
+        state.output.ranges.resize_full(state.output.ranges.len().max(component + 1));
         state.output.nonzero.resize(state.output.nonzero.len().max(component + 1), false);
     }
     if domains != 0 {

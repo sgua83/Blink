@@ -16,7 +16,6 @@ enum Preparation { Preserve, AlignAddresses, Project }
 #[repr(C)]
 struct Capture<'a> {
     value: &'a Value,
-    ranges: &'a mut Vec<ScalarRanges>,
     nonzero: &'a mut Vec<bool>,
     domains: &'a mut Vec<Domains>,
     views: &'a mut Vec<view::Borrow>,
@@ -68,6 +67,7 @@ struct Input {
     source: Source,
     output_origins: *mut OriginRows,
     output_conditions: *mut ConditionSlots,
+    output_ranges: *mut ProofRanges,
     indices: *const usize,
     selected_count: usize,
     selected_width: usize,
@@ -77,14 +77,12 @@ struct Input {
 
 #[repr(C)]
 struct Lengths {
-    ranges: usize,
     nonzero: usize,
     domains: usize,
 }
 
 #[repr(C)]
 struct Output {
-    ranges: *mut ScalarRanges,
     nonzero: *mut bool,
     domains: *mut Domains,
 }
@@ -117,12 +115,10 @@ unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize, len
         }
         Preparation::Project => {}
     }
-    state.ranges.reserve(lengths.ranges);
     state.nonzero.reserve(lengths.nonzero);
     state.domains.reserve(lengths.domains);
     unsafe {
         Output {
-            ranges: state.ranges.as_mut_ptr().add(state.ranges.len()),
             nonzero: state.nonzero.as_mut_ptr().add(state.nonzero.len()),
             domains: state.domains.as_mut_ptr().add(state.domains.len()),
         }
@@ -143,18 +139,18 @@ fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize]
         source: Source::borrow(value),
         output_origins: &mut output.origins,
         output_conditions: &mut output.conditions,
+        output_ranges: &mut output.ranges,
         indices: indices.as_ptr(),
         selected_count: indices.len(),
         selected_width: width,
         source_addresses: u32::from(!value.proof.addresses.is_empty()),
         output_addresses: u32::from(!output.addresses.is_empty()),
     };
-    let mut state = Capture { value, ranges: &mut output.ranges, nonzero: &mut output.nonzero,
+    let mut state = Capture { value, nonzero: &mut output.nonzero,
         domains: &mut output.domains, views: &mut output.views, addresses: &mut output.addresses };
     unsafe {
         let lengths = capture(ptr::from_mut(&mut state).cast(), input, kind, Host { prepare, storage });
         // Blink initializes the appended portion of each native buffer before returning.
-        state.ranges.set_len(state.ranges.len() + lengths.ranges);
         state.nonzero.set_len(state.nonzero.len() + lengths.nonzero);
         state.domains.set_len(state.domains.len() + lengths.domains);
     }
@@ -193,7 +189,7 @@ struct CastInput {
     source: Source,
     origins: *mut OriginRows,
     conditions: *mut ConditionSlots,
-    ranges: *mut ScalarRanges,
+    range_column: *mut ProofRanges,
     nonzero: *mut bool,
     domains: *mut Domains,
 }
@@ -205,7 +201,7 @@ unsafe extern "C" {
     fn cast_proof(addresses: *mut Addresses, input: CastInput, target: u32,
         clear_address: unsafe extern "C" fn(*mut Addresses, usize)) -> usize;
     #[link_name = "bootstrap.value_proof_capture::bitcast_value_proof"]
-    fn bitcast_proof(source: Source, target: u32, output: *mut ScalarRanges);
+    fn bitcast_proof(source: Source, target: u32, output: &mut ProofRanges);
 }
 
 unsafe extern "C" fn clear_cast_address(addresses: *mut Addresses, component: usize) {
@@ -223,13 +219,12 @@ pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
         addresses: value.proof.addresses.clone(),
         ..Proof::default()
     };
-    output.ranges.resize_with(width, ScalarRanges::empty);
     output.domains.resize_with(width.max(value.proof.domains.len()), Domains::new);
     let input = CastInput {
         source: Source::borrow(value),
         origins: &mut output.origins,
         conditions: &mut output.conditions,
-        ranges: output.ranges.as_mut_ptr(),
+        range_column: &mut output.ranges,
         nonzero: output.nonzero.as_mut_ptr(),
         domains: output.domains.as_mut_ptr(),
     };
@@ -239,11 +234,7 @@ pub(super) fn cast(value: &Value, target: Scalar) -> Proof {
 }
 
 pub(super) fn bitcast(value: &Value, target: Scalar) -> Proof {
-    let width = value.regs.len();
-    let mut ranges = Vec::with_capacity(width);
-    unsafe {
-        bitcast_proof(Source::borrow(value), target as u32, ranges.as_mut_ptr());
-        ranges.set_len(width);
-    }
-    Proof { ranges, ..Proof::default() }
+    let mut output = Proof::default();
+    unsafe { bitcast_proof(Source::borrow(value), target as u32, &mut output.ranges) };
+    output
 }

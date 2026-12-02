@@ -22,6 +22,7 @@ struct ValueProofCapture {
     ValueProofSource source;
     address output_origins;
     address output_conditions;
+    address output_ranges;
     address indices;
     usize selected_count;
     usize selected_width;
@@ -32,14 +33,14 @@ struct ValueProofCaptureHost {
     cfn<ValueCaptureOutput,address,CapturePreparation,usize,ValueCaptureLengths> prepare;
     cfn<void,address,usize,CaptureStorage> storage;
 };
-struct ValueCaptureOutput { address ranges; address nonzero; address domains; };
-struct ValueCaptureLengths { usize ranges; usize nonzero; usize domains; };
+struct ValueCaptureOutput { address nonzero; address domains; };
+struct ValueCaptureLengths { usize nonzero; usize domains; };
 extern "C" address capture_value_condition(ValueProofSource source,usize component) on cpu;
 extern "C" ValueCaptureLengths capture_value_proof(address context, ValueProofCapture input,
     ValueCaptureKind kind, ValueProofCaptureHost host) on cpu
     requires nonzero(host.prepare) requires nonzero(host.storage);
 
-struct ValueCastInput { ValueProofSource source; address origins; address conditions; address ranges; address nonzero; address domains; };
+struct ValueCastInput { ValueProofSource source; address origins; address conditions; address range_column; address nonzero; address domains; };
 extern "C" usize cast_value_proof(address addresses,ValueCastInput input,u32 target,
     cfn<void,address,usize> clear_address) on cpu requires nonzero(clear_address);
 extern "C" void bitcast_value_proof(ValueProofSource source,u32 target,address output) on cpu;

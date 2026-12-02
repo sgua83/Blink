@@ -5,6 +5,7 @@ import bootstrap.fact_key;
 import bootstrap.output_bindings;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
+import bootstrap.proof_ranges;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
 import codec.scalar_ranges;
@@ -237,8 +238,10 @@ void apply_sparse_proof_update(address storage,usize component,SparseProofUpdate
     SparseProofColumns columns=unsafe_position<SparseProofColumns>(storage);
     let width=component+1u64;
     if(update.range!=ProofRangeUpdate::None){
-        if(columns.ranges.width<width){columns.ranges=grow(columns.owner,SparseProofColumn::Ranges,width);}
-        let range=proof_column_position(columns.ranges.records,component,size_of<ProofRangeStorage>());
+        if(unsafe_position<ProofRangeColumn>(columns.ranges).count<width){
+            proof_range_column_resize(columns.ranges,width,true);
+        }
+        let range=proof_range_column_row(columns.ranges,component);
         if(update.range==ProofRangeUpdate::Bound){bound_proof_range(range,update.upper);}
         else{restrict_proof_range(range,update.lower,update.upper);}
     }

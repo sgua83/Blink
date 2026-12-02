@@ -23,6 +23,8 @@ pub(super) mod domain_store;
 mod fact_key;
 mod call_projection;
 mod range_sets;
+mod proof_ranges;
+use proof_ranges::ProofRanges;
 #[path = "bounds/required_roots.rs"]
 mod required_roots;
 use super::*;
@@ -478,7 +480,7 @@ pub(crate) struct Proof {
     pub(super) origins: OriginRows,
     conditions: ConditionSlots,
     // 标量按数值次序编码；整数符号偏置和可逆浮点有序位复用同一区间集合。
-    ranges: Vec<ScalarRanges>,
+    ranges: ProofRanges,
     nonzero: Vec<bool>,
     domains: Vec<Domains>,
     // view分量的实际借用来源，与数值事实分别合流；只存在于编译期。
@@ -562,7 +564,7 @@ unsafe extern "C" fn prepare_proof_fields(
         ProofFieldMode::Copy | ProofFieldMode::NumericCopy => {
             let source = unsafe { &*source };
             *proof = Proof::default();
-            proof.ranges.resize_with(source.ranges.len(), ScalarRanges::empty);
+            proof.ranges.resize_empty(source.ranges.len());
             proof.domains.resize_with(source.domains.len(), Domains::new);
             proof.nonzero.resize(source.nonzero.len(), false);
             if matches!(mode, ProofFieldMode::Copy) {
@@ -572,7 +574,7 @@ unsafe extern "C" fn prepare_proof_fields(
             return proof_field_output(proof);
         }
         ProofFieldMode::Length => {
-            proof.ranges.resize_with(proof.ranges.len().max(1), ScalarRanges::default);
+            proof.ranges.resize_full(proof.ranges.len().max(1));
             proof.domains.resize_with(proof.domains.len().max(1), Domains::new);
             proof.nonzero.resize(proof.nonzero.len().max(1), false);
             return proof_field_output(proof);
@@ -597,7 +599,7 @@ unsafe extern "C" fn prepare_proof_fields(
         }
         ProofFieldMode::Assign | ProofFieldMode::Conjoin => {}
     }
-    proof.ranges.resize_with(width, ScalarRanges::default);
+    proof.ranges.resize_full(width);
     proof.domains.resize_with(width, Domains::new);
     proof.nonzero.resize(width, false);
     proof_field_output(proof)
@@ -655,7 +657,7 @@ unsafe extern "C" fn prepare_element_projection(
     proof: *mut Proof, ranges: usize, domains: usize,
 ) -> prefix::ElementProjectionSlots {
     let proof = unsafe { &mut *proof };
-    proof.ranges.resize_with(ranges, ScalarRanges::empty);
+    proof.ranges.resize_empty(ranges);
     proof.domains.resize_with(domains, Domains::new);
     prefix::ElementProjectionSlots {
         ranges: proof.ranges.as_mut_ptr().cast(),
@@ -735,7 +737,7 @@ impl Proof {
     }
 
     pub(super) fn element_range_slot(&mut self, component: usize) -> *mut std::ffi::c_void {
-        self.ranges.resize_with(self.ranges.len().max(component + 1), ScalarRanges::default);
+        self.ranges.resize_full(self.ranges.len().max(component + 1));
         std::ptr::from_mut(&mut self.ranges[component]).cast()
     }
 
@@ -1046,7 +1048,7 @@ impl Proof {
     pub(super) fn written_integer_bits(&self,component:usize,scalar:Scalar,mask:u64,kept:u64,ordered:u64)->Self {
         let range=arithmetic_ranges("&",scalar,&self.range_set(component).restrict(0,scalar.bit_mask()),&ScalarRanges::interval(ordered,ordered));
         let changed=ScalarRanges::interval(0,mask).cast(Scalar::U64,scalar,false);
-        let mut proof=Self{ranges:vec![arithmetic_ranges("|",scalar,&range,&changed)],..Self::default()};
+        let mut proof=Self{ranges:[arithmetic_ranges("|",scalar,&range,&changed)].into(),..Self::default()};
         if let Some(mut bits)=self.known_bits(component,scalar){bits.mask&=kept;bits.value&=bits.mask;if bits.mask!=0{proof.mark_domain(0,bits.domain());}}
         proof
     }
@@ -1130,19 +1132,19 @@ impl Proof {
     }
     pub fn unsigned(minimum: u32, maximum: u32) -> Self {
         Self {
-            ranges: vec![ScalarRanges::interval(Bits::from(minimum), Bits::from(maximum))],
+            ranges: [ScalarRanges::interval(Bits::from(minimum), Bits::from(maximum))].into(),
             ..Self::default()
         }
     }
     pub(super) fn unsigned_shifted(&self, range: (IntegerWide, IntegerWide)) -> Self {
         Self {
-            ranges: vec![range_sets::loop_shift(self.interval_source(0), range, self.nonzero.first() == Some(&true))],
+            ranges: [range_sets::loop_shift(self.interval_source(0), range, self.nonzero.first() == Some(&true))].into(),
             ..Self::default()
         }
     }
     pub(super) fn unsigned_reflected(&self, amount: u32) -> Self {
         Self {
-            ranges: vec![range_sets::loop_reflect(self.interval_source(0), amount)],
+            ranges: [range_sets::loop_reflect(self.interval_source(0), amount)].into(),
             ..Self::default()
         }
     }
@@ -1244,7 +1246,7 @@ impl Proof {
         let origins = self.origins[0].clone();
         self.origins = std::iter::repeat(origins).take(width).collect();
         self.nonzero = vec![self.nonzero[0]; width];
-        self.ranges = vec![self.ranges[0].clone(); width];
+        self.ranges = ProofRanges::repeated(&self.ranges[0], width);
         self.domains = vec![self.domains[0].clone(); width];
     }
     pub(super) fn mark_nonzero(&mut self, component: usize) {
@@ -2684,7 +2686,7 @@ pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) 
     let count = a.regs.len().max(b.regs.len());
     let scalar = a.ty.components[0].0;
     if scalar.is_float() { return floating::arithmetic(builder, op, a, b, count, scalar); }
-    let (ranges, origins): (Vec<_>, Vec<_>) = if scalar.is_integer() {
+    let (ranges, origins): (ProofRanges, Vec<_>) = if scalar.is_integer() {
         (0..count).map(|i| {
             let ai = i % a.regs.len();
             let bi = i % b.regs.len();
@@ -2700,7 +2702,7 @@ pub(super) fn arithmetic(builder: &Builder<'_>, op: &str, a: &Value, b: &Value) 
             (range, inherited)
         }).unzip()
     } else {
-        (Vec::new(), Vec::new())
+        (ProofRanges::default(), Vec::new())
     };
     let mut proof = Proof {
         ranges,
@@ -3253,7 +3255,7 @@ impl Builder<'_> {
                 let target = |binding| self.data_index_proof(binding)
                     .with_domains(Domains::from([IndexDomain::Data(binding)]));
                 let mut facts = Proof {
-                    ranges: Vec::with_capacity(words.len()),
+                    ranges: ProofRanges::with_capacity(words.len()),
                     domains: vec![Domains::new(); words.len()],
                     ..Proof::default()
                 };
@@ -3593,7 +3595,7 @@ const _: () = {
                     Writer {
                         origins: contracts::write_value::<OriginRows>,
                         conditions: write_one,
-                        ranges: contracts::write_value::<Vec<ScalarRanges>>,
+                        ranges: contracts::write_value::<ProofRanges>,
                         nonzero: contracts::write_value::<Vec<bool>>,
                         domains: contracts::write_value::<Vec<Domains>>,
                         views: write_views,
@@ -3637,7 +3639,7 @@ const _: () = {
                     Writer {
                         origins: contracts::write_value::<OriginRows>,
                         conditions: write_conditions,
-                        ranges: contracts::write_value::<Vec<ScalarRanges>>,
+                        ranges: contracts::write_value::<ProofRanges>,
                         nonzero: contracts::write_value::<Vec<bool>>,
                         domains: contracts::write_value::<Vec<Domains>>,
                         views: write_views,
@@ -3649,7 +3651,7 @@ const _: () = {
         unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
             let mut origins = <OriginRows as Native>::empty();
             let mut conditions = ConditionSlots::new();
-            let mut ranges = <Vec<ScalarRanges> as Native>::empty();
+            let mut ranges = <ProofRanges as Native>::empty();
             let mut nonzero = <Vec<bool> as Native>::empty();
             let mut domains = <Vec<Domains> as Native>::empty();
             let mut views = <Vec<view::Borrow> as Native>::empty();
@@ -3669,7 +3671,7 @@ const _: () = {
                     Reader {
                         origins: contracts::read_value::<OriginRows>,
                         conditions: read_conditions,
-                        ranges: contracts::read_value::<Vec<ScalarRanges>>,
+                        ranges: contracts::read_value::<ProofRanges>,
                         nonzero: contracts::read_value::<Vec<bool>>,
                         domains: contracts::read_value::<Vec<Domains>>,
                         views: contracts::read_value::<Vec<view::Borrow>>,

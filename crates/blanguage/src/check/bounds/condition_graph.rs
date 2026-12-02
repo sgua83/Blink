@@ -262,7 +262,7 @@ struct ProofOutput<'a> {
     bindings: &'a OutputBindings,
     addresses: &'a mut Vec<Option<super::address::Identity>>,
     views: &'a mut Vec<super::view::Borrow>,
-    ranges: &'a mut Vec<super::ScalarRanges>,
+    ranges: &'a mut super::ProofRanges,
     nonzero: &'a mut Vec<bool>,
     conditions: &'a mut ConditionSlots,
 }
@@ -309,7 +309,7 @@ pub(super) fn bind_output_proof(source: &Proof, capture: Option<&Value>, binding
         (value.regs.as_ptr(), value.regs.len())
     });
     let (ranges, nonzero) = match capture {
-        Some(_) => (Vec::with_capacity(register_count), Vec::with_capacity(register_count)),
+        Some(_) => (super::ProofRanges::with_capacity(register_count), Vec::with_capacity(register_count)),
         None => (source.ranges.clone(), source.nonzero.clone()),
     };
     let mut result = Proof {

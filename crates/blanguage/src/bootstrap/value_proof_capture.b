@@ -2,6 +2,7 @@ module bootstrap.value_proof_capture;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
+import bootstrap.proof_ranges;
 import bootstrap.scalar_fold;
 import bootstrap.condition_slots;
 import bootstrap.clause_storage;
@@ -76,6 +77,7 @@ extern "C" address capture_value_condition(ValueProofSource source,usize compone
 struct ValueCaptureState {
     address context;
     ValueProofCapture input;
+    address ranges;
     ValueCaptureOutput output;
     ValueProofCaptureHost host;
 };
@@ -107,11 +109,11 @@ void copy_capture_domains(ValueProofSource source,address output) on cpu {
     }
 }
 
-void copy_returned_numeric(ValueProofSource source,ValueCaptureOutput output) on cpu {
+void copy_returned_numeric(ValueProofSource source,address ranges,ValueCaptureOutput output) on cpu {
     usize component=0u64;
     while(component<source.range_count){
         proof_range_clone(capture_slot(source.ranges,component,size_of<ProofRangeStorage>()),
-            capture_slot(output.ranges,component,size_of<ProofRangeStorage>()));
+            capture_slot(ranges,component,size_of<ProofRangeStorage>()));
         component+=1u64;
     }
     component=0u64;
@@ -145,7 +147,7 @@ void capture_row(ValueCaptureState state,usize row,usize component,CaptureStorag
     address condition=address();
     bool nonzero=false;
     let project_numeric=storage!=CaptureStorage::ConditionsOnly;
-    let range=capture_slot(state.output.ranges,row,size_of<ProofRangeStorage>());
+    let range=capture_slot(state.ranges,row,size_of<ProofRangeStorage>());
     if(project_numeric){unsafe_position<ProofRangeStorage>(range)=ProofRangeStorage(0u64,BitRange(0u64,0u64));}
     if(registered){
         let scalar=capture_slot(source.scalar_fields,component,source.scalar_stride);
@@ -193,22 +195,26 @@ extern "C" ValueCaptureLengths capture_value_proof(address context,ValueProofCap
         let align=addresses&&!selected;
         let preparation=align ? CapturePreparation::AlignAddresses : CapturePreparation::Project;
         let storage=addresses ? CaptureStorage::ProjectAddress : CaptureStorage::Project;
-        let lengths=ValueCaptureLengths(width,width,width);
+        let lengths=ValueCaptureLengths(width,width);
         let output=host.prepare(context,preparation,unsafe_position<OrderedTree>(input.output_origins).count,lengths);
-        capture_rows(ValueCaptureState(context,input,output,host),width,selected,storage,projected);
+        let ranges=proof_range_column_tail(input.output_ranges,width);
+        capture_rows(ValueCaptureState(context,input,ranges,output,host),width,selected,storage,projected);
+        proof_range_column_commit(input.output_ranges,width);
         return lengths;
     }
     let returned=kind==ValueCaptureKind::Returned;
-    let lengths=returned ? ValueCaptureLengths(source.range_count,source.nonzero_count,source.domain_count)
-        : ValueCaptureLengths(count,count,source.domain_count);
+    let range_count=returned ? source.range_count : count;
+    let lengths=ValueCaptureLengths(returned ? source.nonzero_count : count,source.domain_count);
     let output=host.prepare(context,CapturePreparation::Preserve,0u64,lengths);
+    let ranges=proof_range_column_tail(input.output_ranges,range_count);
     copy_capture_domains(source,output.domains);
     if(returned){
         origin_rows_copy(source.origins,input.output_origins);
-        copy_returned_numeric(source,output);
+        copy_returned_numeric(source,ranges,output);
     }
-    capture_rows(ValueCaptureState(context,input,output,host),count,false,
+    capture_rows(ValueCaptureState(context,input,ranges,output,host),count,false,
         returned ? CaptureStorage::ConditionsOnly : CaptureStorage::None,false);
+    proof_range_column_commit(input.output_ranges,range_count);
     return lengths;
 }
 
@@ -265,7 +271,7 @@ bool cast_proof_row(address addresses,ValueCastInput cast_input,u32 target,cfn<v
     let input=capture_component(source,component,full);
     let nonzero=capture_nonzero(source,component);
     let domain=capture_domain(source,component);
-    let range_output=capture_slot(cast_input.ranges,component,size_of<ProofRangeStorage>());
+    let range_output=proof_range_column_row(cast_input.range_column,component);
     let nonzero_output=capture_slot(cast_input.nonzero,component,1u64);
     let domain_output=capture_slot(cast_input.domains,component,size_of<OrderedTree>());
     if(tag==target){
@@ -300,6 +306,7 @@ extern "C" usize cast_value_proof(address addresses,ValueCastInput input,u32 tar
     cfn<void,address,usize> clear_address) on cpu requires nonzero(clear_address) {
     let full=BitRange(0u64,18446744073709551615u64);
     let fallback=unsafe_address(address_bits(address_of(full)));
+    proof_range_column_resize(input.range_column,input.source.registers_count,false);
     usize domains=input.source.domain_count;
     usize component=0u64;
     while(component<input.source.registers_count){
@@ -314,12 +321,14 @@ extern "C" usize cast_value_proof(address addresses,ValueCastInput input,u32 tar
 extern "C" void bitcast_value_proof(ValueProofSource source,u32 target,address output) on cpu {
     let full=BitRange(0u64,18446744073709551615u64);
     let fallback=unsafe_address(address_bits(address_of(full)));
+    let ranges=proof_range_column_tail(output,source.registers_count);
     usize component=0u64;
     while(component<source.registers_count){
         let input=capture_component(source,component,fallback);
-        let range=capture_slot(output,component,size_of<ProofRangeStorage>());
+        let range=capture_slot(ranges,component,size_of<ProofRangeStorage>());
         unsafe_position<ProofRangeStorage>(range)=ProofRangeStorage(0u64,BitRange(0u64,0u64));
         proof_bitcast_component(target,input.records,input.count,u32(capture_nonzero(source,component)),range);
         component+=1u64;
     }
+    proof_range_column_commit(output,source.registers_count);
 }
