@@ -1781,3 +1781,70 @@ extern "C" void project_fact_sources(address context, FactProjectionSource sourc
         width = source.next(context);
     }
 }
+
+bool integer_scope_scalar(address scalar) on cpu {
+    let kind = inspect_fact_scalar(scalar).kind;
+    return kind == 0 || kind == 1;
+}
+
+void narrow_scope_casts(ScopeProofComponent component, address facts, ProofDomainHost host) on cpu
+    requires nonzero(host.describe) requires nonzero(host.nonzero)
+    requires nonzero(host.bounded) requires nonzero(host.retain) {
+    if (component.domains == address()) { return; }
+    OrderedTree selected = OrderedTree(address(), 0u64, 0u64, 0u64);
+    address result = address_of(selected);
+    FactCursor cursor = domain_tree_cursor(component.domains);
+    let sets = array<address,1>(facts);
+    while (true) {
+        let domain = domain_tree_next(component.domains, address_of(cursor), 0);
+        if (domain == address()) { break; }
+        let cast = inspect_common_range(domain);
+        if (cast.identity == address()) { continue; }
+        address extended = unsafe_address(address_bits(cast.targets) + 1u64);
+        address target = unsafe_address(address_bits(cast.targets) + 2u64);
+        if (!integer_scope_scalar(cast.source) || !integer_scope_scalar(cast.targets)
+            || !integer_scope_scalar(extended) || !integer_scope_scalar(target)) { continue; }
+        let bits = known_fact_values(address_of(sets), 1u64, cast.identity, cast.source);
+        if (bits.present == 0) { continue; }
+        let narrowed = known_cast_path(cast.source, cast.targets, 3u64, 3u64, bits.pattern);
+        if (narrowed.mask == 0u64) { continue; }
+        IndexDomainKey output;
+        let raw = unsafe_address(address_bits(address_of(output)));
+        write_scope_known_bits(raw, unsafe_position<u8>(target), narrowed.mask, narrowed.value);
+        domain_tree_insert(result, raw);
+    }
+    cursor = domain_tree_cursor(result);
+    while (true) {
+        let domain = domain_tree_next(result, address_of(cursor), 0);
+        if (domain == address()) { break; }
+        bind_proof_domain(component.context, domain, host);
+    }
+    fact_tree_clear(result);
+}
+
+extern "C" void apply_scope_proof(address context, usize width, address origins, usize origin_count,
+    address facts, cfn<ScopeProofComponent,address,usize> prepare, ProofRefinementHost host) on cpu
+    requires nonzero(prepare) requires nonzero(host.domains.describe) requires nonzero(host.domains.nonzero)
+    requires nonzero(host.domains.bounded) requires nonzero(host.domains.retain)
+    requires nonzero(host.deny) requires nonzero(host.range) {
+    usize index = 0u64;
+    while (index < width) {
+        let i = index;
+        index += 1u64;
+        let component = prepare(context, i);
+        narrow_scope_casts(component, facts, host.domains);
+        if (i >= origin_count) { continue; }
+        let row = origin_row(origins, i);
+        FactCursor cursor = fact_tree_cursor(facts);
+        while (true) {
+            let entry = fact_tree_next(facts, address_of(cursor), 0);
+            if (entry == address()) { break; }
+            let fact = inspect_fact(entry);
+            if (fact.kind == FactKind::Equal || fact.kind == FactKind::NotEqual
+                || fact.kind == FactKind::Below || fact.kind == FactKind::Predicate) { continue; }
+            if (origin_list_contains(row, fact.first)) {
+                refine_proof_fact(component.context, component.scalar, fact, host);
+            }
+        }
+    }
+}

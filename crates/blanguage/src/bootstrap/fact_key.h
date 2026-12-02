@@ -40,6 +40,10 @@ IdentityKey make_key_identity(NumericIdentity source) on cpu;
 OperandKey make_key_operand(NumericOperand source) on cpu;
 PredicateKey make_key_predicate(NumericPredicate source) on cpu;
 
+struct CommonRangeFields { address identity; address source; address targets; };
+CommonRangeFields inspect_common_range(address domain) on cpu;
+void write_scope_known_bits(address domain, u8 scalar, u64 mask, u64 value) on cpu;
+
 struct DomainCastView { DomainKind kind; address low; address extended; u64 mask; u64 value; };
 extern "C" DomainCastView inspect_domain_cast(address domain) on cpu;
 extern "C" void write_common_range_cast(address domain, u8 low, u8 extended, u8 target) on cpu;

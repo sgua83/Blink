@@ -134,6 +134,18 @@ extern "C" i32 order_floating(address left, address right) on cpu {
     return bounds != 0 ? bounds : bytes(field(left,72u64),field(right,72u64),2u64);
 }
 
+CommonRangeFields inspect_common_range(address domain) on cpu {
+    if (unsafe_position<DomainKind>(domain) == DomainKind::CommonRange) {
+        return CommonRangeFields(field(domain,8u64), field(domain,40u64), field(domain,41u64));
+    }
+    return CommonRangeFields(address(), address(), address());
+}
+
+void write_scope_known_bits(address domain, u8 scalar, u64 mask, u64 value) on cpu {
+    unsafe_position<DomainKind>(domain) = DomainKind::KnownBits;
+    write_known_bits_cast(domain, scalar, mask, value);
+}
+
 // The original native key owns the scalar bytes and both fixed-bit words.
 extern "C" DomainCastView inspect_domain_cast(address domain) on cpu {
     DomainKind kind = unsafe_position<DomainKind>(domain);

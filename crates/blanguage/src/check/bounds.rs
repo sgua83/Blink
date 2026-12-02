@@ -3647,26 +3647,7 @@ pub(super) fn proof_scope(path: &Clause, env: &BTreeMap<String, Binding>) -> imp
     move |ty, mut proof| {
         if let Some(RequiredFacts { facts, roots }) = &scope {
             proof.extend_equalities(roots);
-            for component in 0..ty.components.len() {
-                for domain in proof.domains(component).into_owned() {
-                    if let IndexDomain::CommonRange(id, from, low, extended, to) = domain
-                        && [from, low, extended, to].into_iter().all(Scalar::is_integer)
-                        && let Some(bits) = known_bits::from_facts(from, id, &[facts])
-                    {
-                        let targets = [low, extended, to];
-                        if let Some(bits) = known_bits::cast_path(bits, targets, targets.len()) {
-                            proof.mark_domain(component, bits.domain());
-                        }
-                    }
-                }
-                for fact in facts {
-                    if fact.identity().is_some_and(|identity| {
-                        proof.origins.get(component).is_some_and(|origins| origins.contains(&identity))
-                    }) {
-                        proof.refine(ty, component, *fact);
-                    }
-                }
-            }
+            fact_fields::apply_scope(&mut proof, ty, facts);
         }
         proof
     }

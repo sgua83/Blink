@@ -1,5 +1,5 @@
 //! Physical projections borrow original Fact fields until the synchronous consumer returns.
-use super::{Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, ValueIdentity, numeric_domain};
+use super::{Clause, Comparison, Condition, Domains, Fact, IndexDomain, Operand, Proof, Scalar, ScalarPredicate, ScalarRanges, Ty, ValueIdentity, Facts, ConditionSlots, numeric_domain};
 use std::{ffi::c_void, mem::MaybeUninit, ptr};
 type Borrowed = *const c_void;
 type Slot = *mut c_void;
@@ -323,15 +323,17 @@ struct ProofRefinementHost {
 }
 
 struct Refinement<'a> {
-    proof: &'a mut Proof,
+    ranges: &'a mut Vec<ScalarRanges>,
+    domains: &'a mut Vec<Domains>,
+    nonzero: &'a mut Vec<bool>,
+    conditions: &'a mut ConditionSlots,
     component: usize,
 }
 
 impl Refinement<'_> {
     fn range(&mut self) -> &mut ScalarRanges {
-        let ranges = &mut self.proof.ranges;
-        ranges.resize_with(ranges.len().max(self.component + 1), ScalarRanges::default);
-        &mut ranges[self.component]
+        self.ranges.resize_with(self.ranges.len().max(self.component + 1), ScalarRanges::default);
+        &mut self.ranges[self.component]
     }
 }
 
@@ -359,7 +361,8 @@ unsafe extern "C" fn describe_domain(value: Borrowed) -> ProofDomainView {
 
 unsafe extern "C" fn mark_nonzero(context: Slot) {
     let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    state.proof.mark_nonzero(state.component);
+    state.nonzero.resize(state.nonzero.len().max(state.component + 1), false);
+    state.nonzero[state.component] = true;
 }
 
 unsafe extern "C" fn bounded_domain(context: Slot, limit: u64) {
@@ -370,14 +373,14 @@ unsafe extern "C" fn bounded_domain(context: Slot, limit: u64) {
 
 unsafe extern "C" fn retain_domain(context: Slot, domain: Borrowed) {
     let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    let domains = &mut state.proof.domains;
+    let domains = &mut state.domains;
     domains.resize_with(domains.len().max(state.component + 1), Domains::new);
     domains[state.component].insert(unsafe { *domain.cast::<IndexDomain>() });
 }
 
 unsafe extern "C" fn deny_condition(context: Slot, branch: u32) {
     let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    let conditions = &mut state.proof.conditions;
+    let conditions = &mut state.conditions;
     conditions.resize(conditions.len().max(state.component + 1));
     conditions.deny(state.component, branch);
 }
@@ -396,18 +399,63 @@ const PROOF_DOMAINS: ProofDomainHost = ProofDomainHost {
 };
 
 pub(super) fn bind_domain(proof: &mut Proof, component: usize, domain: &IndexDomain) {
-    let mut state = Refinement { proof, component };
+    let mut state = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
+        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component };
     unsafe { b_bind_proof_domain(ptr::from_mut(&mut state).cast(), ptr::from_ref(domain).cast(), PROOF_DOMAINS) };
 }
 
 pub(super) fn refine(proof: &mut Proof, component: usize, scalar: Scalar, fact: &Fact) {
-    let mut state = Refinement { proof, component };
+    let mut state = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
+        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component };
     unsafe {
         b_refine_proof_fact(
             ptr::from_mut(&mut state).cast(), scalar as u32, Fields::from(fact),
-            ProofRefinementHost { domains: PROOF_DOMAINS,
-                deny: deny_condition, range: restrict_range },
+            PROOF_REFINEMENT,
         );
     }
 }
 
+
+const PROOF_REFINEMENT: ProofRefinementHost = ProofRefinementHost {
+    domains: PROOF_DOMAINS,
+    deny: deny_condition,
+    range: restrict_range,
+};
+
+#[repr(C)]
+struct ScopeComponent {
+    context: Slot,
+    domains: Borrowed,
+    scalar: u32,
+}
+
+struct Scope<'a> {
+    fields: Refinement<'a>,
+    ty: &'a Ty,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
+    fn apply_scope_proof(context: Slot, width: usize, origins: Borrowed, origin_count: usize,
+        facts: &Facts, prepare: unsafe extern "C" fn(Slot, usize) -> ScopeComponent,
+        host: ProofRefinementHost);
+}
+
+unsafe extern "C" fn prepare_scope(context: Slot, component: usize) -> ScopeComponent {
+    let scope = unsafe { &mut *context.cast::<Scope<'_>>() };
+    scope.fields.component = component;
+    let domains = scope.fields.domains.get(component).map_or(ptr::null(), |value| ptr::from_ref(value).cast());
+    ScopeComponent { context: ptr::from_mut(&mut scope.fields).cast(), domains,
+        scalar: scope.ty.components[component].0 as u32 }
+}
+
+pub(super) fn apply_scope(proof: &mut Proof, ty: &Ty, facts: &Facts) {
+    let origins = &proof.origins;
+    let fields = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
+        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component: 0 };
+    let mut scope = Scope { fields, ty };
+    unsafe {
+        apply_scope_proof(ptr::from_mut(&mut scope).cast(), ty.components.len(),
+            ptr::from_ref(origins).cast(), origins.len(), facts, prepare_scope, PROOF_REFINEMENT);
+    }
+}
