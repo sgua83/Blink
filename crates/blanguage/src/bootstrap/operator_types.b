@@ -469,6 +469,117 @@ extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byt
     return component_word(layout, first_slot - storage_start) + byte;
 }
 
+usize dataset_ir(DatasetAddressIr ir, DatasetAddressOrigin origin, DatasetAddressOp operation,
+    usize a, usize b) on cpu requires nonzero(ir.emit) {
+    return ir.emit(ir.context, origin, operation, a, b);
+}
+
+SelectedComponents split_dataset_pointer(DatasetAddressIr ir, DatasetAddressOrigin origin,
+    usize pointer, usize width) on cpu requires nonzero(ir.emit) {
+    usize high = dataset_ir(ir, origin, DatasetAddressOp::ShiftRight, pointer, width);
+    usize low_word = dataset_ir(ir, origin, DatasetAddressOp::Cast32, pointer, 0u64);
+    usize high_word = dataset_ir(ir, origin, DatasetAddressOp::Cast32, high, 0u64);
+    return SelectedComponents(array<usize,2>(low_word, high_word));
+}
+
+DatasetAddressPair dataset_read_address(DatasetAddressHost host, DatasetAddressOrigin origin) on cpu
+    requires nonzero(host.ir.emit) requires nonzero(host.acquire) {
+    usize start = dataset_ir(host.ir, origin, DatasetAddressOp::Constant64, 0u64, 0u64);
+    usize stride = dataset_ir(host.ir, origin, DatasetAddressOp::Constant64, 0u64, 0u64);
+    usize count = dataset_ir(host.ir, origin, DatasetAddressOp::Constant32, 1u64, 0u64);
+    return host.acquire(host.ir.context, start, 0, stride, count);
+}
+
+extern "C" DatasetAddressPair generate_dataset_root(usize root, u32 direct, DatasetAddressHost host) on cpu
+    requires nonzero(host.ir.emit) requires nonzero(host.cpu_source) requires nonzero(host.acquire) {
+    DatasetAddressOrigin origin = DatasetAddressOrigin::Root;
+    if (direct == 0) { return dataset_read_address(host, origin); }
+    if (host.cpu_source(host.ir.context) == 0) {
+        return DatasetAddressPair(array<usize,2>(0u64, 0u64), 0);
+    }
+    usize width = dataset_ir(host.ir, origin, DatasetAddressOp::Constant64, 32u64, 0u64);
+    return DatasetAddressPair(split_dataset_pointer(host.ir, origin, root, width).registers, 1);
+}
+
+extern "C" SelectedComponents generate_dataset_offset(SelectedComponents base, usize index, usize stride,
+    usize field, DatasetAddressIr ir) on cpu requires nonzero(ir.emit) {
+    DatasetAddressOrigin origin = DatasetAddressOrigin::Offset;
+    usize low = dataset_ir(ir, origin, DatasetAddressOp::Cast64, base.registers[0], 0u64);
+    usize high = dataset_ir(ir, origin, DatasetAddressOp::Cast64, base.registers[1], 0u64);
+    usize width = dataset_ir(ir, origin, DatasetAddressOp::Constant64, 32u64, 0u64);
+    usize shifted = dataset_ir(ir, origin, DatasetAddressOp::ShiftLeft, high, width);
+    usize pointer = dataset_ir(ir, origin, DatasetAddressOp::Or, low, shifted);
+    usize row = dataset_ir(ir, origin, DatasetAddressOp::Cast64, index, 0u64);
+    usize step = dataset_ir(ir, origin, DatasetAddressOp::Cast64, stride, 0u64);
+    usize column = dataset_ir(ir, origin, DatasetAddressOp::Cast64, field, 0u64);
+    usize scaled = dataset_ir(ir, origin, DatasetAddressOp::Multiply, row, step);
+    usize at = dataset_ir(ir, origin, DatasetAddressOp::Add, scaled, column);
+    pointer = dataset_ir(ir, origin, DatasetAddressOp::Add, pointer, at);
+    return split_dataset_pointer(ir, origin, pointer, width);
+}
+
+SelectedComponents dataset_memory_layout(DatasetMemoryInput input, DatasetAddressIr ir,
+    DatasetAddressOrigin origin, DatasetAddressOp stride_kind) on cpu requires nonzero(ir.emit) {
+    if (input.projected != 0) {
+        return SelectedComponents(array<usize,2>(input.stride, input.field));
+    }
+    usize stride = dataset_ir(ir, origin, stride_kind, u64(input.declared_stride), 0u64);
+    usize field = dataset_ir(ir, origin, DatasetAddressOp::Constant32, 0u64, 0u64);
+    return SelectedComponents(array<usize,2>(stride, field));
+}
+
+DatasetAddressPair dataset_write_address(DatasetMemoryInput input, DatasetAddressHost host) on cpu
+    requires nonzero(host.ir.emit) requires nonzero(host.acquire) requires nonzero(host.component) {
+    DatasetAddressIr ir = host.ir;
+    DatasetAddressOrigin origin = DatasetAddressOrigin::Write;
+    SelectedComponents layout = dataset_memory_layout(input, ir, origin, DatasetAddressOp::Constant32);
+    usize row = dataset_ir(ir, origin, DatasetAddressOp::Cast64, input.row, 0u64);
+    usize step = dataset_ir(ir, origin, DatasetAddressOp::Cast64, layout.registers[0], 0u64);
+    usize field = dataset_ir(ir, origin, DatasetAddressOp::Cast64, layout.registers[1], 0u64);
+    usize scaled = dataset_ir(ir, origin, DatasetAddressOp::Multiply, row, step);
+    usize start = dataset_ir(ir, origin, DatasetAddressOp::Add, scaled, field);
+    if (input.indexed != 0) {
+        usize relative = dataset_ir(ir, origin, DatasetAddressOp::Cast64, input.relative, 0u64);
+        start = dataset_ir(ir, origin, DatasetAddressOp::Add, start, relative);
+    }
+
+    DatasetAddressPair address_value = DatasetAddressPair(array<usize,2>(0u64, 0u64), 0);
+    DatasetWriteComponent component = host.component(ir.context);
+    while (component.bytes != 0) {
+        usize word = dataset_ir(ir, origin, DatasetAddressOp::Constant64, u64(component.word), 0u64);
+        usize at = dataset_ir(ir, origin, DatasetAddressOp::Add, start, word);
+        usize stride = dataset_ir(ir, origin, DatasetAddressOp::Constant64, 0u64, 0u64);
+        usize count = dataset_ir(ir, origin, DatasetAddressOp::Constant32, 1u64, 0u64);
+        address_value = host.acquire(ir.context, at, component.bytes, stride, count);
+        if (address_value.valid == 0) { return address_value; }
+        component = host.component(ir.context);
+    }
+    return address_value;
+}
+
+extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host) on cpu
+    requires nonzero(host.ir.emit) requires nonzero(host.cpu_source)
+    requires nonzero(host.acquire) requires nonzero(host.component) {
+    DatasetAddressOrigin origin = DatasetAddressOrigin::Layout;
+    if (input.direct != 0) {
+        DatasetAddressPair root = generate_dataset_root(input.handle, input.direct, host);
+        if (root.valid == 0) { return DatasetMemoryAddress(root.registers, 0u64, 0, 0); }
+        SelectedComponents layout = dataset_memory_layout(input, host.ir, origin, DatasetAddressOp::Constant64);
+        SelectedComponents target = generate_dataset_offset(SelectedComponents(root.registers), input.row,
+            layout.registers[0], layout.registers[1], host.ir);
+        usize zero = dataset_ir(host.ir, origin, DatasetAddressOp::Constant32, 0u64, 0u64);
+        return DatasetMemoryAddress(target.registers, zero, 0, 1);
+    }
+    DatasetAddressPair root = input.write != 0 ? dataset_write_address(input, host) : dataset_read_address(host, origin);
+    if (root.valid == 0) { return DatasetMemoryAddress(root.registers, 0u64, 0, 0); }
+    if (input.projected == 0) {
+        return DatasetMemoryAddress(root.registers, input.row, input.declared_stride, 1);
+    }
+    SelectedComponents target = generate_dataset_offset(SelectedComponents(root.registers), input.row, input.stride, input.field, host.ir);
+    usize zero = dataset_ir(host.ir, origin, DatasetAddressOp::Constant32, 0u64, 0u64);
+    return DatasetMemoryAddress(target.registers, zero, 0, 1);
+}
+
 MatrixOperand read_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,0); }
 MatrixOperand take_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,1); }
 

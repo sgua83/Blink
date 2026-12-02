@@ -154,6 +154,33 @@ extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byt
     cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
 
+enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; };
+enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; };
+struct DatasetAddressIr {
+    address context;
+    cfn<usize,address,DatasetAddressOrigin,DatasetAddressOp,usize,usize> emit;
+};
+struct DatasetAddressPair { array<usize,2> registers; u32 valid; };
+struct DatasetWriteComponent { u32 word; u32 bytes; };
+struct DatasetAddressHost {
+    DatasetAddressIr ir;
+    cfn<u32,address> cpu_source;
+    cfn<DatasetAddressPair,address,usize,u32,usize,usize> acquire;
+    cfn<DatasetWriteComponent,address> component;
+};
+struct DatasetMemoryInput {
+    usize handle; usize row; usize relative; usize stride; usize field;
+    u32 declared_stride; u32 direct; u32 write; u32 projected; u32 indexed;
+};
+struct DatasetMemoryAddress { array<usize,2> registers; usize index; u32 stride; u32 valid; };
+extern "C" DatasetAddressPair generate_dataset_root(usize root, u32 direct, DatasetAddressHost host) on cpu
+    requires nonzero(host.ir.emit) requires nonzero(host.cpu_source) requires nonzero(host.acquire);
+extern "C" SelectedComponents generate_dataset_offset(SelectedComponents base, usize index, usize stride,
+    usize field, DatasetAddressIr ir) on cpu requires nonzero(ir.emit);
+extern "C" DatasetMemoryAddress generate_dataset_memory(DatasetMemoryInput input, DatasetAddressHost host) on cpu
+    requires nonzero(host.ir.emit) requires nonzero(host.cpu_source)
+    requires nonzero(host.acquire) requires nonzero(host.component);
+
 // The f32 arithmetic IDs agree with binary_instruction.
 enum MatrixAction:u32 { Copy=0; Add=1; Subtract=2; Multiply=3; Divide=4; Negate=5; Constant=6; };
 struct MatrixConstant {u32 present;u32 bits;};
