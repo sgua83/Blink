@@ -94,9 +94,26 @@ extern "C" void resource_parameters(u64 count,address context,cfn<u32,address,u6
 
 struct InputCursor {u32 phase;u64 index;};
 struct DatasetFacts {u32 ordinary_cpu;u32 by_value;u32 inout;u64 components;};
-enum DatasetNeed:u32 {Access=0;Components=1;Initialize=2;Device=3;Application=4;OwnedAbi=5;Rebound=6;Owned=7;Layout=8;Registers=9;BorrowedAbi=10;Borrowed=11;};
+enum DatasetNeed:u32 {Access=0;Components=1;Initialize=2;Device=3;Application=4;OwnedAbi=5;Rebound=6;Owned=7;Layout=8;BorrowedAbi=9;Borrowed=10;};
 struct DatasetStep {InputCursor cursor;DatasetNeed need;};
 extern "C" DatasetStep dataset_step(InputCursor cursor,DatasetFacts facts) on cpu;
+
+enum DatasetParameterWord:u32 { Root=0; Length=1; Stride=2; Offset=3; };
+struct ApplicationParameterInput { usize root; usize length; usize scope; CallAccess access; u32 owned; u32 output; };
+struct ApplicationParameterHost {
+    address context;
+    cfn<u32,address> frame;
+    cfn<usize,address,DatasetParameterWord> register;
+    cfn<usize,address> scope;
+};
+extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, ApplicationParameterHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.register) requires nonzero(host.scope);
+
+struct DatasetParameterRegisters {
+    array<usize,4> registers; u32 count; DatasetParameterWord stride; DatasetParameterWord offset;
+};
+extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usize length, u32 borrowed,
+    address context, cfn<usize,address,DatasetParameterWord> register) on cpu requires nonzero(register);
 
 struct OrdinaryFacts {u32 owned;u64 components;ReferenceFacts reference;};
 enum OrdinaryNeed:u32 {Components=0;Register=1;ValueAbi=2;Value=3;Incoming=4;Borrow=5;Residency=6;OwnedValue=7;PlainValue=8;AtomicParameter=9;Origin=10;LocalRead=11;LocalWrite=12;ReferenceFacts=13;ReferenceWhole=14;ReferenceSplit=15;ReferenceWord=16;ReferencePlace=17;Initialize=18;AtomicReference=19;ReferenceType=20;ContentProof=21;EmptyProof=22;TemplateValue=23;TemplateReturned=24;OwnedReference=25;Reference=26;};

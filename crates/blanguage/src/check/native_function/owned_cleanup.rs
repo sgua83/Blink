@@ -67,7 +67,9 @@ async fn element_drop_declaration(world:&World,name:&str,ty:&Ty,lexical:&Lexical
   d::BodyNeed::Origin=>{origin=Some(Arc::new(ParameterOrigin::Parameter{index:0,name:"value".into(),instance:Arc::from(name),generated:true,site:None}));}
   d::BodyNeed::DataParameter=>{let builder=unsafe{b.as_mut().unwrap_unchecked()};data=Some(unsafe{builder.world.call(builder.application_parameter(0,0,Access::Value,Scalar::U32)).await}?);}
   d::BodyNeed::DataAbi=>{
-   let data=unsafe{data.as_ref().unwrap_unchecked()};abi.push(CallParameter::value(Ty::owned_dataset(data.ty.syntax(),data.count)).with_origin(origin.take()));inputs.extend(&data.root.regs);inputs.extend(&data.length.regs);
+   let builder=unsafe{b.as_mut().unwrap_unchecked()};
+   let data=unsafe{data.as_ref().unwrap_unchecked()};
+   function_inputs::publish_owned_dataset_parameter(builder,data,origin.take(),&mut abi,&mut inputs);
   }
   d::BodyNeed::DataBind=>{let builder=unsafe{b.as_mut().unwrap_unchecked()};let data=builder.application_bind(unsafe{data.take().unwrap_unchecked()},false);builder.env.insert("value".into(),Binding::ApplicationData(data));}
   d::BodyNeed::Registers=>{let builder=unsafe{b.as_mut().unwrap_unchecked()};regs=ty.components.iter().map(|(scalar,_)|builder.reg(*scalar)).collect();}

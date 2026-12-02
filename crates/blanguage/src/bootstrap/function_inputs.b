@@ -317,9 +317,37 @@ extern "C" DatasetStep dataset_step(InputCursor cursor,DatasetFacts facts) on cp
  if(c.phase==11){c.phase=12;return DatasetStep(c,DatasetNeed::Rebound);}
  if(c.phase==12){return DatasetStep(c,DatasetNeed::Owned);}
  if(c.phase==20){c.phase=21;return DatasetStep(c,DatasetNeed::Application);}
- if(c.phase==21){c.phase=22;return DatasetStep(c,DatasetNeed::Registers);}
- if(c.phase==22){c.phase=23;return DatasetStep(c,DatasetNeed::BorrowedAbi);}
+ if(c.phase==21){c.phase=22;return DatasetStep(c,DatasetNeed::BorrowedAbi);}
  return DatasetStep(c,DatasetNeed::Borrowed);
+}
+
+extern "C" ApplicationParameterInput prepare_application_dataset(CallAccess access, ApplicationParameterHost host) on cpu
+    requires nonzero(host.frame) requires nonzero(host.register) requires nonzero(host.scope) {
+    u32 owned = access == CallAccess::Value ? 1 : 0;
+    if (owned != 0 && host.frame(host.context) == 0) {
+        return ApplicationParameterInput(0u64, 0u64, 0u64, access, 0, 0);
+    }
+    usize root = host.register(host.context, DatasetParameterWord::Root);
+    usize length = host.register(host.context, DatasetParameterWord::Length);
+    usize scope = 0u64;
+    u32 output = 0;
+    if (access == CallAccess::Write) {
+        scope = host.scope(host.context);
+        output = 1;
+    }
+    return ApplicationParameterInput(root, length, scope, owned != 0 ? CallAccess::InOut : access, owned, output);
+}
+
+extern "C" DatasetParameterRegisters dataset_parameter_registers(usize root, usize length, u32 borrowed,
+    address context, cfn<usize,address,DatasetParameterWord> register) on cpu requires nonzero(register) {
+    DatasetParameterWord stride_word = DatasetParameterWord::Stride;
+    DatasetParameterWord offset_word = DatasetParameterWord::Offset;
+    if (borrowed == 0) {
+        return DatasetParameterRegisters(array<usize,4>(root,length,0u64,0u64), 2, stride_word, offset_word);
+    }
+    usize stride = register(context, stride_word);
+    usize offset = register(context, offset_word);
+    return DatasetParameterRegisters(array<usize,4>(root,length,stride,offset), 4, stride_word, offset_word);
 }
 
 extern "C" OrdinaryStep ordinary_step(InputCursor cursor,Mode mode,CallAccess access,OrdinaryFacts facts) on cpu {

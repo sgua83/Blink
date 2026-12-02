@@ -53,7 +53,7 @@ struct Mode { application: u32, c_abi: u32, cooperative: u32 }
 #[repr(C)]struct BindingStep {cursor:BindingCursor,need:BindingNeed}
 #[derive(Clone,Copy,Default)]#[repr(C)]struct InputCursor {phase:u32,index:u64}
 #[derive(Clone,Copy,Default)]#[repr(C)]struct DatasetFacts {ordinary_cpu:u32,by_value:u32,inout:u32,components:u64}
-#[allow(dead_code)]#[repr(u32)]enum DatasetNeed {Access,Components,Initialize,Device,Application,OwnedAbi,Rebound,Owned,Layout,Registers,BorrowedAbi,Borrowed}
+#[allow(dead_code)]#[repr(u32)]enum DatasetNeed {Access,Components,Initialize,Device,Application,OwnedAbi,Rebound,Owned,Layout,BorrowedAbi,Borrowed}
 #[repr(C)]struct DatasetStep {cursor:InputCursor,need:DatasetNeed}
 #[derive(Clone,Copy,Default)]#[repr(C)]struct OrdinaryFacts {owned:u32,components:u64,reference:ReferenceFacts}
 #[allow(dead_code)]#[repr(u32)]enum OrdinaryNeed {Components,Register,ValueAbi,Value,Incoming,Borrow,Residency,OwnedValue,PlainValue,AtomicParameter,Origin,LocalRead,LocalWrite,ReferenceFacts,ReferenceWhole,ReferenceSplit,ReferenceWord,ReferencePlace,Initialize,AtomicReference,ReferenceType,ContentProof,EmptyProof,TemplateValue,TemplateReturned,OwnedReference,Reference}
@@ -533,6 +533,117 @@ async fn ordinary_parameter(
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum DatasetParameterWord { Root, Length, Stride, Offset }
+
+#[repr(C)]
+pub(super) struct ApplicationParameterInput {
+    pub(super) root: Reg,
+    pub(super) length: Reg,
+    pub(super) scope: usize,
+    pub(super) access: Access,
+    pub(super) owned: u32,
+    pub(super) output: u32,
+}
+
+#[repr(C)]
+struct ApplicationParameterHost {
+    context: *mut std::ffi::c_void,
+    frame: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32,
+    register: unsafe extern "C" fn(*mut std::ffi::c_void, DatasetParameterWord) -> Reg,
+    scope: unsafe extern "C" fn(*mut std::ffi::c_void) -> usize,
+}
+
+#[repr(C)]
+struct DatasetParameterRegisters {
+    registers: [Reg; 4],
+    count: u32,
+    stride: DatasetParameterWord,
+    offset: DatasetParameterWord,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_inputs::prepare_application_dataset"]
+    fn prepare_application_dataset(access: Access, host: ApplicationParameterHost) -> ApplicationParameterInput;
+
+    #[link_name = "bootstrap.function_inputs::dataset_parameter_registers"]
+    fn dataset_parameter_registers(root: Reg, length: Reg, borrowed: u32, context: *mut std::ffi::c_void,
+        register: unsafe extern "C" fn(*mut std::ffi::c_void, DatasetParameterWord) -> Reg) -> DatasetParameterRegisters;
+}
+
+struct ApplicationParameterEmission<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    root: Scalar,
+    status: Result<()>,
+}
+
+impl ApplicationParameterEmission<'_, '_> {
+    unsafe extern "C" fn frame(context: *mut std::ffi::c_void) -> u32 {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.status = state.builder.application_frame(state.builder.scope.span()).map(drop);
+        u32::from(state.status.is_ok())
+    }
+
+    unsafe extern "C" fn register(context: *mut std::ffi::c_void, word: DatasetParameterWord) -> Reg {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let scalar = if matches!(word, DatasetParameterWord::Root) { state.root } else { Scalar::U32 };
+        state.builder.reg(scalar)
+    }
+
+    unsafe extern "C" fn scope(context: *mut std::ffi::c_void) -> usize {
+        unsafe { &mut *context.cast::<Self>() }.builder.application_output_scope()
+    }
+}
+
+pub(super) fn application_parameter_input(builder: &mut Builder<'_>, scalar: Scalar, access: Access) -> Result<ApplicationParameterInput> {
+    let mut state = ApplicationParameterEmission { builder, root: scalar, status: Ok(()) };
+    let host = ApplicationParameterHost {
+        context: std::ptr::from_mut(&mut state).cast(),
+        frame: ApplicationParameterEmission::frame,
+        register: ApplicationParameterEmission::register,
+        scope: ApplicationParameterEmission::scope,
+    };
+    let input = unsafe { prepare_application_dataset(access, host) };
+    state.status?;
+    Ok(input)
+}
+
+struct DatasetRegisterEmission<'a, 'w> {
+    builder: &'a mut Builder<'w>,
+    descriptor: &'a Ty,
+}
+
+impl DatasetRegisterEmission<'_, '_> {
+    unsafe extern "C" fn register(context: *mut std::ffi::c_void, word: DatasetParameterWord) -> Reg {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.builder.reg(state.descriptor.components[word as usize].0)
+    }
+}
+
+fn dataset_registers(builder: &mut Builder<'_>, data: &application::Data, ty: &Ty, borrowed: bool) -> DatasetParameterRegisters {
+    let mut state = DatasetRegisterEmission { builder, descriptor: ty };
+    unsafe { dataset_parameter_registers(data.root.regs[0], data.length.regs[0], u32::from(borrowed),
+        std::ptr::from_mut(&mut state).cast(), DatasetRegisterEmission::register) }
+}
+
+pub(in crate::check) fn publish_owned_dataset_parameter(builder: &mut Builder<'_>, data: &application::Data,
+    origin: Option<Arc<ParameterOrigin>>, parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>) {
+    let ty = Ty::owned_dataset(data.ty.syntax(), data.count);
+    let words = dataset_registers(builder, data, &ty, false);
+    parameters.push(CallParameter::value(ty).with_origin(origin));
+    inputs.extend(&words.registers[..words.count as usize]);
+}
+
+impl DatasetParameterRegisters {
+    fn input_value(&self, ty: &Ty, word: DatasetParameterWord) -> Value {
+        let word = word as usize;
+        Value { ty: Ty::scalar(ty.components[word].0), regs: vec![self.registers[word]],
+            proof: bounds::Proof::default(), literal: false, uniform: false, constant: None }
+    }
+}
+
 async fn dataset_parameter(
     b:&mut Builder<'_>,definition:&Definition,name:&str,index:usize,data_index:usize,p:&Param,
     parameters:&mut Vec<CallParameter>,inputs:&mut Vec<Reg>,
@@ -541,8 +652,10 @@ async fn dataset_parameter(
         ordinary_cpu:u32::from(definition.function.kind()==FunctionKind::Value&&b.program.target==Target::Cpu),
         by_value:u32::from(p.access==Access::Value),inout:u32::from(p.access==Access::InOut),components:0,
     };
-    let mut data:Option<application::Data>=None;let mut ty=None;let mut root_scalar=Scalar::U32;let mut stride_scalar=None;
-    let mut stride=None;let mut offset=None;let mut rebound=false;
+    let mut data: Option<application::Data> = None;
+    let mut ty = None;
+    let mut root_scalar = Scalar::U32;
+    let mut rebound = false;
     loop {
         let step=unsafe{dataset_step(cursor,facts)};cursor=step.cursor;
         match step.need {
@@ -551,20 +664,27 @@ async fn dataset_parameter(
             DatasetNeed::Initialize=>{let word=b.program.buffers[data_index].ty.components[cursor.index as usize].1;b.initialized.insert(Position::Element(data_index,word));},
             DatasetNeed::Device=>return Ok(Binding::Data(b.dataset_view(data_index,p.access,true))),
             DatasetNeed::Application=>{data=Some(unsafe{b.world.call(b.application_parameter(data_index,index,p.access,root_scalar)).await}?);},
-            DatasetNeed::OwnedAbi=>{
-                let data=data.as_ref().unwrap();parameters.push(CallParameter::value(Ty::owned_dataset(data.ty.syntax(),data.count)).with_origin(origin(b,definition,name,index,p)));
-                inputs.extend([data.root.regs[0],data.length.regs[0]]);
+            DatasetNeed::OwnedAbi => {
+                let data = data.as_ref().unwrap();
+                let source = origin(b,definition,name,index,p);
+                publish_owned_dataset_parameter(b, data, source, parameters, inputs);
             },
             DatasetNeed::Rebound=>{rebound=application::rebound(definition.function.body().as_ref().unwrap(),&p.name);},
             DatasetNeed::Owned=>return Ok(Binding::ApplicationData(b.application_bind(data.take().unwrap(),rebound))),
-            DatasetNeed::Layout=>{let layout=Builder::borrowed_dataset_parameter_type(p.access,definition.execution);root_scalar=layout.components[0].0;stride_scalar=Some(layout.components[2].0);ty=Some(layout);},
-            DatasetNeed::Registers=>{stride=Some(b.reg(stride_scalar.unwrap()));offset=Some(b.reg(Scalar::U32));},
-            DatasetNeed::BorrowedAbi=>{
-                parameters.push(CallParameter::value(ty.take().unwrap()).with_origin(origin(b,definition,name,index,p)));
-                let data=data.as_mut().unwrap();let stride=stride.take().unwrap();let offset=offset.take().unwrap();
-                inputs.extend([data.root.regs[0],data.length.regs[0],stride,offset]);
-                let layout_value=|reg,scalar|Value{ty:Ty::scalar(scalar),regs:vec![reg],proof:bounds::Proof::default(),literal:false,uniform:false,constant:None};
-                data.layout=application::DataLayout::Parameter{parameter:index,stride:layout_value(stride,stride_scalar.unwrap()),offset:layout_value(offset,Scalar::U32)};
+            DatasetNeed::Layout => {
+                let layout = Builder::borrowed_dataset_parameter_type(p.access,definition.execution);
+                root_scalar = layout.components[0].0;
+                ty = Some(layout);
+            },
+            DatasetNeed::BorrowedAbi => {
+                let data = data.as_mut().unwrap();
+                let ty = ty.take().unwrap();
+                let words = dataset_registers(b, data, &ty, true);
+                data.layout = application::DataLayout::Parameter {
+                    parameter: index, stride: words.input_value(&ty, words.stride), offset: words.input_value(&ty, words.offset),
+                };
+                parameters.push(CallParameter::value(ty).with_origin(origin(b,definition,name,index,p)));
+                inputs.extend(&words.registers[..words.count as usize]);
             },
             DatasetNeed::Borrowed=>return Ok(Binding::ApplicationData(data.take().unwrap())),
         }

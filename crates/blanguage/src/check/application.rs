@@ -2014,17 +2014,13 @@ impl Builder<'_> {
         access: Access,
         scalar: Scalar,
     ) -> Result<Data> {
-        if access == Access::Value {
-            self.application_frame(self.scope.span())?;
-        }
-        let reg = self.reg(scalar);
-        let mut handle = self.application_root(reg);
+        let input = function_inputs::application_parameter_input(self, scalar, access)?;
+        let mut handle = self.application_root(input.root);
         handle.proof.set_view_borrow(0,view::Borrow::source(view::Source::Data(ValueIdentity::ResourceParameter(parameter,0))));
-        let length_reg = self.reg(Scalar::U32);
         let count = self.program.buffers[binding].count;
         let mut length = Value {
             ty: Ty::scalar(Scalar::U32),
-            regs: vec![length_reg],
+            regs: vec![input.length],
             proof: count
                 .map(|n| bounds::Proof::unsigned(n, n))
                 .unwrap_or_default(),
@@ -2035,14 +2031,10 @@ impl Builder<'_> {
         length.proof = bounds::Proof::capture(&length).with_domains(Domains::from([
             IndexDomain::ApplicationLength(handle.identity()),
         ]));
-        let initialization = if access == Access::Write {
-            Some(Position::Parameter(self.application_output_scope(),0))
-        } else {
-            None
-        };
+        let initialization = (input.output != 0).then_some(Position::Parameter(input.scope, 0));
         let element_ty=self.program.buffers[binding].ty.clone();
         let mut model = unsafe { self.world.call(self.unknown_element_model(&element_ty, (&residency::Residency::parameter(parameter), &[]))).await }?;
-        if access == Access::Write {
+        if input.output != 0 {
             model.restrict_owned(&owned_presence::Presence::None);
         }
         let elements = ElementFacts::Known(model);
@@ -2054,13 +2046,9 @@ impl Builder<'_> {
             initialization,
             ty: element_ty,
             length,
-            count: self.program.buffers[binding].count,
-            ownership: if access == Access::Value {
-                Ownership::Owned
-            } else {
-                Ownership::Borrowed
-            },
-            access: if access == Access::Value { Access::InOut } else { access },
+            count,
+            ownership: if input.owned != 0 { Ownership::Owned } else { Ownership::Borrowed },
+            access: input.access,
             residency: residency::Residency::parameter(parameter),
             layout: DataLayout::Declared,
         }))
