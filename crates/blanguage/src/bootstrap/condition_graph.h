@@ -88,30 +88,6 @@ struct FactHost {
  address unsigned32;
  cfn<i32,address,address> ensures memory(read) compare;
 };
-extern "C" FactView negated_fact(FactView value,FactHost host) on cpu
- requires nonzero(host.compare);
-
-
-struct NegatePending { u32 present; u32 ready; address source; };
-struct NegateHost {
- cfn<void,address,address,u32> push;
- cfn<NegatePending,address> pop;
- cfn<u32,address,address> ensures memory(read) has_result;
- cfn<void,address,address> unconstrained;
- cfn<void,address,address> impossible;
- cfn<void,address,address> begin_facts;
- cfn<FactView,address> next_fact;
- cfn<void,address,address,FactView> either_fact;
- cfn<void,address,address,address,address> either;
- cfn<void,address,address,address,address> both;
- FactHost facts;
-};
-extern "C" void negate_graph(address root,address context,NegateHost host) on cpu
- requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.has_result) requires nonzero(host.unconstrained) requires nonzero(host.impossible)
- requires nonzero(host.begin_facts) requires nonzero(host.next_fact) requires nonzero(host.either_fact)
- requires nonzero(host.either) requires nonzero(host.both) requires nonzero(host.facts.compare);
-
 struct InternalScalar { u32 kind; u32 width; u64 mask; u64 bias; };
 struct InternalOperand { address identity; u64 bits; address scalar; u32 is_constant; };
 struct InternalPredicate { address scalar; BinaryOperation operation; InternalOperand left; InternalOperand right; };
@@ -423,20 +399,6 @@ extern "C" void index_condition_equal(address state,IndexRelationOperand left,In
  requires nonzero(host.cases.emit) requires nonzero(host.cases.finish) requires nonzero(host.predicate) requires nonzero(host.guard);
 extern "C" void index_condition_below(address state,address input,IndexRelationInput values,u32 original_strict,IndexRelationBelowHost host) on cpu
  requires nonzero(host.cases.emit) requires nonzero(host.cases.finish) requires nonzero(host.bounds) requires nonzero(host.constrain) requires nonzero(host.compare);
-
-struct ExecutionCase {address source;u32 truth;u32 original;};
-struct ExecutionJoin {ExecutionCase left;ExecutionCase right;u32 any;};
-struct ExecutionHost {
- cfn<void,address,address,u32> push;
- cfn<NegatePending,address> pop;
- cfn<u32,address,address> ensures memory(read) has_result;
- cfn<void,address,address> impossible;
- cfn<void,address,address> guard;
- cfn<void,address,address,ExecutionJoin,ExecutionJoin> compose;
-};
-extern "C" void execution_condition(address root,address context,ExecutionHost host) on cpu
- requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.has_result) requires nonzero(host.impossible) requires nonzero(host.guard) requires nonzero(host.compose);
 
 struct ProofFactsInput {
  InternalScalar scalar;address scalar_ref;address primary;usize origins;usize ranges;

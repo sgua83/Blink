@@ -7,7 +7,6 @@ pub(super) mod origin_store;
 use origin_store::{OriginList, OriginRows};
 mod condition_slots;
 use condition_slots::ConditionSlots;
-mod negation;
 mod internal_conflicts;
 mod combination;
 mod canonical;
@@ -20,7 +19,6 @@ mod value_conditions;
 pub(super) use value_conditions::CapturedConditionInput;
 mod index_conditions;
 mod numeric_bounds;
-mod execution_conditions;
 mod proof_facts;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
@@ -1578,6 +1576,13 @@ unsafe extern "C" {
     fn task_source_ranges(root: &Clause, identity: &ValueIdentity, output: &mut ScalarRanges) -> u32;
 }
 
+unsafe extern "C" {
+    #[link_name = "bootstrap.condition_evaluation::negate_graph"]
+    fn negate_graph(root: &Clause) -> std::ptr::NonNull<StoredClause>;
+    #[link_name = "bootstrap.condition_evaluation::execution_condition"]
+    fn execution_condition(root: &Clause) -> Condition;
+}
+
 #[repr(transparent)]
 pub(super) struct Clause(std::ptr::NonNull<StoredClause>);
 
@@ -2152,7 +2157,7 @@ impl Clause {
         ClauseIdentity(payload)
     }
 
-    fn negate(&self)->Self { negation::negate(self) }
+    fn negate(&self)->Self { Self(unsafe { negate_graph(self) }) }
     pub(super) fn output_bound(&self, bindings: &OutputBindings) -> Self {
         Self::output_bounds(std::slice::from_ref(self), bindings).pop().unwrap()
     }
@@ -2487,7 +2492,7 @@ impl Condition {
         index_conditions::below(a.into(),a_proof,b.into(),b_proof,strict)
     }
     pub(super) fn guard(path:Clause)->Self{Self{cases:[path.negate(),path]}}
-    pub(super) fn execution(path:&Clause)->Self {execution_conditions::execution(path)}
+    pub(super) fn execution(path:&Clause)->Self {unsafe { execution_condition(path) }}
     pub(super) fn projected_case(&self, truth: bool, bindings: &BTreeMap<ValueIdentity, Proof>) -> Clause {
         let index = usize::from(truth);
         Clause::at_calls(

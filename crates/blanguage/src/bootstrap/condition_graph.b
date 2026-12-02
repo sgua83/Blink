@@ -4,6 +4,7 @@ import codec.builtin_type;
 import bootstrap.proof_facts;
 import bootstrap.numeric_bounds;
 import bootstrap.common_facts;
+import bootstrap.condition_evaluation;
 import bootstrap.names;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -1207,11 +1208,6 @@ extern "C" u32 required_fact_closure(address query,address input,address output,
     }
 }
 
-FactView fact_equal(FactView value,i32 order) on cpu {
- FactView key=value;key.kind=FactKind::Equal;
- if(order>i32(0)){address first=key.first;key.first=key.second;key.second=first;}
- return key;
-}
 u32 cross_contains(address tree,FactView view) on cpu {
  return fact_tree_contains_view(tree,address_of(view));
 }
@@ -1269,7 +1265,7 @@ extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu {
    if(cross_contains(other,key)!=0){return 1;}
    if(fact.flag!=0){
     key.flag=0;if(cross_contains(other,key)!=0){return 1;}
-    if(cross_contains(other,fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
+    if(cross_contains(other,ordered_fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
    }
   }else if(fact.kind==FactKind::Equal){
    key.kind=FactKind::NotEqual;if(cross_contains(other,key)!=0){return 1;}
@@ -1282,7 +1278,7 @@ extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu {
     }
    }
   }else if(fact.kind==FactKind::NotEqual){
-   if(cross_contains(other,fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
+   if(cross_contains(other,ordered_fact_equal(fact,order_identity(fact.first,fact.second)))!=0){return 1;}
   }else if(fact.kind==FactKind::Minimum){
    key.kind=FactKind::Zero;
    if(integer_limit_excludes_zero(fact)&&cross_contains(other,key)!=0){return 1;}
@@ -1297,24 +1293,10 @@ extern "C" u32 cross_conflict(address left,address right,u32 may_share) on cpu {
  }
 }
 
-extern "C" FactView negated_fact(FactView value,FactHost host) on cpu
+FactView negated_fact(FactView value,FactHost host) on cpu
  requires nonzero(host.compare) {
- FactView fact=value;
- if(fact.kind==FactKind::Minimum){
-  if(fact.value==0u64){fact.present=0;}else{fact.kind=FactKind::Maximum;fact.value-=1u64;}
- }else if(fact.kind==FactKind::Maximum){
-  if(fact.value==fact.mask){fact.present=0;}else{fact.kind=FactKind::Minimum;fact.value+=1u64;}
- }else if(fact.kind==FactKind::NonZero){fact.kind=FactKind::Zero;
- }else if(fact.kind==FactKind::Zero){fact.kind=FactKind::NonZero;
- }else if(fact.kind==FactKind::Boolean||fact.kind==FactKind::Predicate){fact.flag=1-fact.flag;
- }else if(fact.kind==FactKind::Equal){fact.kind=FactKind::NotEqual;
- }else if(fact.kind==FactKind::NotEqual){fact=fact_equal(fact,host.compare(fact.first,fact.second));
- }else if(fact.kind==FactKind::Below){
-  address first=fact.first;fact.first=fact.second;fact.second=first;fact.flag=1-fact.flag;
- }else if(fact.kind==FactKind::Index){
-  if(fact.fixed!=0){fact.kind=FactKind::Minimum;fact.scalar=host.unsigned32;}else{fact.kind=FactKind::Outside;}
- }else if(fact.kind==FactKind::Outside){fact.kind=FactKind::Index;}
- return fact;
+    let order = value.kind==FactKind::NotEqual ? host.compare(value.first,value.second) : i32(0);
+    return complement_fact(value,host.unsigned32,order);
 }
 
 
@@ -1422,33 +1404,6 @@ extern "C" void project_call_graph(Span roots,address context,u32 shared,CallPro
     fact_tree_clear(table);
 }
 
-
-extern "C" void negate_graph(address root,address context,NegateHost host) on cpu
- requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.has_result) requires nonzero(host.unconstrained) requires nonzero(host.impossible)
- requires nonzero(host.begin_facts) requires nonzero(host.next_fact) requires nonzero(host.either_fact)
- requires nonzero(host.either) requires nonzero(host.both) requires nonzero(host.facts.compare) {
- host.push(context,root,0);
- while(true){
-  NegatePending pending=host.pop(context);if(pending.present==0){return;}
-  if(host.has_result(context,pending.source)!=0){continue;}
-  SourceNode source=clause_source(pending.source);address right=source.right;
-  if(source.kind==4&&source.truth==0){right=source.no;}
-  if(pending.ready==0&&source.kind>=2){
-   host.push(context,pending.source,1);host.push(context,right,0);host.push(context,source.left,0);continue;
-  }
-  if(source.kind==0){host.unconstrained(context,pending.source);
-  }else if(source.kind==1){
-   host.impossible(context,pending.source);host.begin_facts(context,pending.source);
-   while(true){
-    FactView fact=host.next_fact(context);if(fact.present==0){break;}
-    FactView opposite=negated_fact(fact,host.facts);
-    if(opposite.present!=0){host.either_fact(context,pending.source,opposite);}
-   }
-  }else if(source.kind==3){host.both(context,pending.source,source.left,right);
-  }else{host.either(context,pending.source,source.left,right);}
- }
-}
 
 extern "C" u32 canonical_term_overlap(address context,CanonicalTermHost host) on cpu
  requires nonzero(host.same) requires nonzero(host.conflict) requires nonzero(host.next)
@@ -2721,31 +2676,6 @@ extern "C" void index_condition_below(address state,address input,IndexRelationI
  host.cases.finish(state,1-invert,possible_true!=0 ? IndexConditionFinish::Facts : IndexConditionFinish::Impossible);
 }
 
-extern "C" void execution_condition(address root,address context,ExecutionHost host) on cpu
- requires nonzero(host.push) requires nonzero(host.pop)
- requires nonzero(host.has_result) requires nonzero(host.impossible) requires nonzero(host.guard) requires nonzero(host.compose) {
- host.push(context,root,0);
- while(true){
-  NegatePending pending=host.pop(context);if(pending.present==0){return;}
-  if(host.has_result(context,pending.source)!=0){continue;}
-  SourceNode node=clause_source(pending.source);
-  if(pending.ready==0&&node.kind>=2){
-   host.push(context,pending.source,1);
-   if(node.kind!=4){host.push(context,node.right,0);}
-   host.push(context,node.left,0);continue;
-  }
-  if(node.kind==0){host.impossible(context,pending.source);
-  }else if(node.kind==1){host.guard(context,pending.source);
-  }else{
-   ExecutionCase left_no=ExecutionCase(node.left,0,0);ExecutionCase left_yes=ExecutionCase(node.left,1,0);
-   ExecutionCase right_no=ExecutionCase(node.right,0,0);ExecutionCase right_yes=ExecutionCase(node.right,1,0);
-   u32 no_any=node.kind==3 ? 0 : 1;u32 yes_any=node.kind==3 ? 1 : 0;
-   if(node.kind==4){right_no=ExecutionCase(node.condition,1-node.truth,1);right_yes=ExecutionCase(node.condition,node.truth,1);}
-   host.compose(context,pending.source,ExecutionJoin(left_no,right_no,no_any),ExecutionJoin(left_yes,right_yes,yes_any));
-  }
- }
-}
-
 extern "C" void proof_facts(address context,ProofFactsInput input,ProofFactsHost host) on cpu
  requires nonzero(host.origin) requires nonzero(host.range) requires nonzero(host.rewind) requires nonzero(host.next)
  requires nonzero(host.boolean_cases) requires nonzero(host.emit) requires nonzero(host.compare) {
@@ -2783,7 +2713,7 @@ extern "C" void proof_facts(address context,ProofFactsInput input,ProofFactsHost
     else{
      FactView fact=internal_key(FactKind::Equal,identity,address(),0u64);
      fact.second=input.primary;
-     host.emit(context,fact_equal(fact,order));
+     host.emit(context,ordered_fact_equal(fact,order));
     }
    }
   }else{
@@ -2792,7 +2722,7 @@ extern "C" void proof_facts(address context,ProofFactsInput input,ProofFactsHost
    if(input.numeric_only==0&&address_bits(previous)!=0u64){
     FactView fact=internal_key(FactKind::Equal,previous,address(),0u64);
     fact.second=identity;
-    host.emit(context,fact_equal(fact,host.compare(previous,identity)));
+    host.emit(context,ordered_fact_equal(fact,host.compare(previous,identity)));
    }
    previous=identity;
   }
