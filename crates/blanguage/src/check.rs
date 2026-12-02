@@ -734,6 +734,52 @@ fn begin_segment(program: &Program, facts: &prefix::Facts, calls: &mut [DomainCa
     }
 }
 
+struct StageSequence<'a, I> {
+    body: &'a mut I,
+    statement: &'a mut Option<Stmt>,
+    env: &'a mut BTreeMap<String, Root>,
+    program: &'a Program,
+    facts: &'a mut prefix::Facts,
+    first_stage: &'a mut usize,
+}
+
+impl<I: Iterator<Item = Stmt>> StageSequence<'_, I> {
+    fn advance(&mut self, started: &mut u32, returned: u32) -> StageDispatch {
+        let host = StageSequenceHost { next: Self::next, begin: Self::begin, outputs: Self::outputs };
+        unsafe { advance_stage_sequence(started, returned, std::ptr::from_mut(self).cast(), host) }
+    }
+
+    unsafe extern "C" fn next(context: *mut std::ffi::c_void) -> StageSequenceSource {
+        let sequence = unsafe { &mut *context.cast::<Self>() };
+        *sequence.statement = sequence.body.next();
+        match sequence.statement.as_ref() {
+            Some(statement) => StageSequenceSource { present: 1, source: statement.signature_node() },
+            None => StageSequenceSource {
+                present: 0,
+                source: crate::syntax::wire::SignatureNode {
+                    storage: crate::syntax::wire::StorageView {
+                        nodes: std::ptr::null_mut(), node_bytes: 0, text: std::ptr::null_mut(), text_bytes: 0,
+                        source: std::ptr::null_mut(), source_bytes: 0,
+                    },
+                    offset: 0,
+                },
+            },
+        }
+    }
+
+    unsafe extern "C" fn begin(context: *mut std::ffi::c_void) {
+        let sequence = unsafe { &mut *context.cast::<Self>() };
+        promote_stage_access(sequence.env, sequence.program, sequence.facts);
+        *sequence.first_stage = sequence.program.stages.len();
+    }
+
+    unsafe extern "C" fn outputs(context: *mut std::ffi::c_void) {
+        let sequence = unsafe { &mut *context.cast::<Self>() };
+        let stages = &sequence.program.stages[*sequence.first_stage..];
+        collective_initialized_outputs(sequence.program, stages, &mut sequence.facts.outputs);
+    }
+}
+
 async fn expand_stages(
     world: &World,
     input: DomainInput<'_>,
@@ -750,14 +796,19 @@ async fn expand_stages(
 ) -> Result<bool> {
     let instance=input.owner();
     let d = &instance.definition;
-    let mut body=body;let mut statement=None;let mut cursor=SourceValueCursor{phase:0};let mut sequence=StageSequenceFacts{present:0,returned:0};let mut first_stage=0;
-    loop{let step=unsafe{stage_sequence_step(cursor,StageSequenceFacts{..sequence})};cursor=step.cursor;match step.need{
-        StageSequenceNeed::Next=>{statement.take();statement=body.next();sequence.present=u32::from(statement.is_some());},
-        StageSequenceNeed::Begin=>{promote_stage_access(env,program,facts);first_stage=program.stages.len();},
-        StageSequenceNeed::Dispatch=>{
-            let statement=statement.as_ref().unwrap();let start=unsafe{stage_control_step(StageControlCursor{phase:0,index:0,last:0},statement.signature_node(),StageControlFacts{present:0,literal:0,same_type:0,bits:0,returned:0})};
-            match start.need{
-                StageControlNeed::Parallel=>{
+    let mut body = body;
+    let mut statement = None;
+    let mut started = 0;
+    let mut stage_returned = 0;
+    let mut first_stage = 0;
+    loop {
+        let step = StageSequence { body: &mut body, statement: &mut statement, env, program, facts, first_stage: &mut first_stage }
+            .advance(&mut started, stage_returned);
+        if step.present == 0 { return Ok(stage_returned != 0); }
+        let statement = statement.as_ref().unwrap();
+        let start = step.syntax;
+        match start.form {
+            StageForm::Parallel => {
                     let source=statement.source_view();let name=source.text(start.name);let syntax:ParallelDomain=statement.child(start.expression);let body:Block=statement.list(start.body);
                 begin_segment(program, facts, calls);
                 let (mut b, domain, prefix, selection, operation_source, index) = unsafe { world.call(parallel_environment(
@@ -800,130 +851,285 @@ async fn expand_stages(
                     _=>unsafe{std::hint::unreachable_unchecked()},
                 }}
                 },
-                StageControlNeed::Expression=>{let expression:Expr=statement.child(start.expression);unsafe{world.call(expand_stage_expression(world,input,statement,&expression,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,&mut first_stage)).await}?;},
-                _=>{let(returned,after)=unsafe{world.call(expand_stage_control(world,input,statement,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,start,first_stage)).await}?;sequence.returned=u32::from(returned);first_stage=after;},
+                StageForm::Expression=>{let expression:Expr=statement.child(start.expression);unsafe{world.call(expand_stage_expression(world,input,statement,&expression,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,&mut first_stage)).await}?;},
+                _=>{let(returned,after)=unsafe{world.call(expand_stage_control(world,input,statement,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,start,first_stage)).await}?;first_stage=after;
+                    stage_returned=u32::from(returned);},
             }
-        },
-        StageSequenceNeed::Outputs=>collective_initialized_outputs(program,&program.stages[first_stage..],&mut facts.outputs),
-        StageSequenceNeed::Complete=>return Ok(sequence.returned!=0),
-    }}
+    }
+}
+
+unsafe extern "C" fn apply_stage_expression<F>(
+    context: *mut std::ffi::c_void, action: StageExpressionAction, syntax: StageExpressionSyntax, operation: crate::ir::CollectiveOperator,
+) -> u32
+where F: FnMut(StageExpressionAction, StageExpressionSyntax, crate::ir::CollectiveOperator) -> Result<u32> {
+    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
+    match apply(action, syntax, operation) {
+        Ok(value) => value,
+        Err(diagnostic) => { *error = Some(diagnostic); 0 }
+    }
+}
+
+fn run_stage_expression<F>(
+    state: &mut StageExpressionState, expression: &Expr, apply: F,
+) -> Result<StageExpressionNeed>
+where F: FnMut(StageExpressionAction, StageExpressionSyntax, crate::ir::CollectiveOperator) -> Result<u32> {
+    let mut context = (apply, None);
+    let need = unsafe {
+        advance_stage_expression(state, expression.signature_node(), std::ptr::from_mut(&mut context).cast(), apply_stage_expression::<F>)
+    };
+    if matches!(need, StageExpressionNeed::Failed) { Err(context.1.unwrap()) } else { Ok(need) }
 }
 
 async fn expand_stage_expression(
-    world:&World,input:DomainInput<'_>,statement:&Stmt,expression:&Expr,env:&mut BTreeMap<String,Root>,program:&mut Program,
-    stack:&mut Vec<String>,boundary:&mut bool,facts:&mut prefix::Facts,calls:&mut Vec<DomainCall>,
-    path:&Arc<[DomainSite]>,functions:&mut native_function::Module,scopes:&mut BTreeMap<usize,RangeContext>,first_stage:&mut usize,
-)->Result<()> {
-    let instance=input.owner();let d=&instance.definition;let source=expression.source_view();let mut cursor=StageExpressionCursor{phase:0,custom:0,flags:0};let mut control=StageExpressionFacts{missing:0,unique:0};
-    let mut name="";let mut args=None;let mut types=None;let mut key=None;let mut callee=None;let mut child=None;
-    loop{let step=unsafe{stage_expression_step(cursor,expression.signature_node(),StageExpressionFacts{..control})};cursor=step.cursor;match step.need{
-        StageExpressionNeed::Resolve=>{name=source.text(step.name);args=Some(expression.list::<crate::syntax::wire::ExprNode>(step.arguments));types=match cursor.flags&1{0=>None,_=>Some(expression.list::<crate::syntax::wire::ArgumentNode>(step.types))};let resolved=world.resolve(name,&d.module,&d.imports,true);control.missing=u32::from(resolved.is_missing());key=resolved.unique();control.unique=u32::from(key.is_some());},
-        StageExpressionNeed::BeginSegment=>begin_segment(program,facts,calls),
-        StageExpressionNeed::Clear=>{let output=append::clear(program,env,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?;facts.outputs.push(output);},
-        StageExpressionNeed::Sort=>collective::compile_record(program,env,collective::RecordKind::Sort,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?,
-        StageExpressionNeed::Compact=>collective::compile_record(program,env,collective::RecordKind::Compact,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?,
-        StageExpressionNeed::Reduce=>collective::compile(program,env,step.operation,collective::ValueKind::Reduce,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?,
-        StageExpressionNeed::SegmentedReduce=>collective::compile(program,env,step.operation,collective::ValueKind::SegmentedReduce,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?,
-        StageExpressionNeed::Scan=>collective::compile(program,env,step.operation,collective::ValueKind::Scan,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?,
-        StageExpressionNeed::SegmentedScan=>collective::compile(program,env,step.operation,collective::ValueKind::SegmentedScan,args.as_ref().unwrap(),d,statement.span(),facts,input.operation_source(expression.span(),SourceSyntax::Expression,path))?,
-        need@(StageExpressionNeed::CustomReduce|StageExpressionNeed::CustomScan|StageExpressionNeed::CustomSegmentedScan|StageExpressionNeed::CustomSegmentedReduce)=>{
-            let kind=match need{StageExpressionNeed::CustomReduce=>collective::ValueKind::Reduce,StageExpressionNeed::CustomScan=>collective::ValueKind::Scan,StageExpressionNeed::CustomSegmentedScan=>collective::ValueKind::SegmentedScan,StageExpressionNeed::CustomSegmentedReduce=>collective::ValueKind::SegmentedReduce,_=>unsafe{std::hint::unreachable_unchecked()}};
-            unsafe{world.call(collective::compile_custom(world,program,env,args.as_ref().unwrap(),instance,statement.span(),facts,cursor.flags&2!=0,kind,path.clone(),functions,input.operation_source(expression.span(),SourceSyntax::Expression,path))).await}?;
-        },
-        StageExpressionNeed::CallPrepare=>{let(bound,environment)=unsafe{world.call(call_execution::domain_call(world,instance,env,program,key.as_ref().unwrap(),args.take().unwrap(),types.as_ref(),statement.span(),path)).await}?;callee=Some(bound);child=Some(environment);key.take();types.take();},
-        StageExpressionNeed::CallExecute=>{unsafe{world.call(call_execution::execute_domain_call(world,instance,callee.as_ref().unwrap(),child.take().unwrap(),program,stack,boundary,facts,calls,path,functions,scopes,statement.span(),expression.span())).await}?;callee.take();},
-        StageExpressionNeed::ResetBoundary=>*boundary=false,
-        StageExpressionNeed::ResetFirst=>*first_stage=program.stages.len(),
-        StageExpressionNeed::Invalid=>return d.source.fail(statement.span(),"B119","program 顶层表达阶段；局部控制流放在 parallel 内"),
-        StageExpressionNeed::Unknown=>return d.source.fail(statement.span(),"B109",format!("未知计算程序 {name}")),
-        StageExpressionNeed::Complete=>return Ok(()),
-    }}
+    world: &World, input: DomainInput<'_>, statement: &Stmt, expression: &Expr, env: &mut BTreeMap<String, Root>, program: &mut Program,
+    stack: &mut Vec<String>, boundary: &mut bool, facts: &mut prefix::Facts, calls: &mut Vec<DomainCall>,
+    path: &Arc<[DomainSite]>, functions: &mut native_function::Module, scopes: &mut BTreeMap<usize, RangeContext>, first_stage: &mut usize,
+) -> Result<()> {
+    let instance = input.owner();
+    let d = &instance.definition;
+    let source = expression.source_view();
+    let mut state = StageExpressionState { phase: StageExpressionPhase::Start, custom_map: 0 };
+    let mut name = "";
+    let mut args = None;
+    let mut types = None;
+    let mut key = None;
+    let mut callee = None;
+    let mut child = None;
+
+    loop {
+        let need = run_stage_expression(&mut state, expression, |action, syntax, operation| {
+            match action {
+                StageExpressionAction::Resolve => {
+                    name = source.text(syntax.name);
+                    args = Some(expression.list::<crate::syntax::wire::ExprNode>(syntax.arguments));
+                    types = (syntax.types.present != 0).then(|| expression.list::<crate::syntax::wire::ArgumentNode>(syntax.types.value));
+                    let resolved = world.resolve(name, &d.module, &d.imports, true);
+                    let missing = u32::from(resolved.is_missing());
+                    key = resolved.unique();
+                    return Ok(missing | (u32::from(key.is_some()) << 1));
+                }
+                StageExpressionAction::BeginSegment => begin_segment(program, facts, calls),
+                StageExpressionAction::Clear => {
+                    let site = input.operation_source(expression.span(), SourceSyntax::Expression, path);
+                    let output = append::clear(program, env, args.as_ref().unwrap(), d, statement.span(), facts, site)?;
+                    facts.outputs.push(output);
+                }
+                StageExpressionAction::Sort | StageExpressionAction::Compact => {
+                    let kind = if matches!(action, StageExpressionAction::Sort) { collective::RecordKind::Sort } else { collective::RecordKind::Compact };
+                    let site = input.operation_source(expression.span(), SourceSyntax::Expression, path);
+                    collective::compile_record(program, env, kind, args.as_ref().unwrap(), d, statement.span(), facts, site)?;
+                }
+                StageExpressionAction::Reduce | StageExpressionAction::SegmentedReduce | StageExpressionAction::Scan | StageExpressionAction::SegmentedScan => {
+                    let kind = match action {
+                        StageExpressionAction::Reduce => collective::ValueKind::Reduce,
+                        StageExpressionAction::SegmentedReduce => collective::ValueKind::SegmentedReduce,
+                        StageExpressionAction::Scan => collective::ValueKind::Scan,
+                        StageExpressionAction::SegmentedScan => collective::ValueKind::SegmentedScan,
+                        _ => unsafe { std::hint::unreachable_unchecked() },
+                    };
+                    let site = input.operation_source(expression.span(), SourceSyntax::Expression, path);
+                    collective::compile(program, env, operation, kind, args.as_ref().unwrap(), d, statement.span(), facts, site)?;
+                }
+                StageExpressionAction::ResetBoundary => *boundary = false,
+                StageExpressionAction::ResetFirst => *first_stage = program.stages.len(),
+            }
+            Ok(1)
+        })?;
+        match need {
+            StageExpressionNeed::CustomReduce | StageExpressionNeed::CustomScan | StageExpressionNeed::CustomSegmentedScan | StageExpressionNeed::CustomSegmentedReduce => {
+                let kind = match need {
+                    StageExpressionNeed::CustomReduce => collective::ValueKind::Reduce,
+                    StageExpressionNeed::CustomScan => collective::ValueKind::Scan,
+                    StageExpressionNeed::CustomSegmentedScan => collective::ValueKind::SegmentedScan,
+                    StageExpressionNeed::CustomSegmentedReduce => collective::ValueKind::SegmentedReduce,
+                    _ => unsafe { std::hint::unreachable_unchecked() },
+                };
+                let site = input.operation_source(expression.span(), SourceSyntax::Expression, path);
+                unsafe { world.call(collective::compile_custom(world, program, env, args.as_ref().unwrap(), instance,
+                    statement.span(), facts, state.custom_map != 0, kind, path.clone(), functions, site)).await }?;
+            }
+            StageExpressionNeed::CallPrepare => {
+                let (bound, environment) = unsafe { world.call(call_execution::domain_call(world, instance, env, program,
+                    key.as_ref().unwrap(), args.take().unwrap(), types.as_ref(), statement.span(), path)).await }?;
+                callee = Some(bound);
+                child = Some(environment);
+                key.take();
+                types.take();
+            }
+            StageExpressionNeed::CallExecute => {
+                unsafe { world.call(call_execution::execute_domain_call(world, instance, callee.as_ref().unwrap(), child.take().unwrap(),
+                    program, stack, boundary, facts, calls, path, functions, scopes, statement.span(), expression.span())).await }?;
+                callee.take();
+            }
+            StageExpressionNeed::Invalid => return d.source.fail(statement.span(), "B119", "program 顶层表达阶段；局部控制流放在 parallel 内"),
+            StageExpressionNeed::Unknown => return d.source.fail(statement.span(), "B109", format!("未知计算程序 {name}")),
+            StageExpressionNeed::Complete => return Ok(()),
+            StageExpressionNeed::Failed => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
+}
+
+unsafe extern "C" fn apply_stage_control<F>(
+    context: *mut std::ffi::c_void, action: StageControlAction, index: u32, expression: u64, facts: &mut StageControlFacts,
+) -> u32
+where F: FnMut(StageControlAction, u32, u64, &mut StageControlFacts) -> u32 {
+    let apply = unsafe { &mut *context.cast::<F>() };
+    apply(action, index, expression, facts)
+}
+
+fn run_stage_control<F>(
+    cursor: &mut StageControlCursor, syntax: StageSyntax, facts: &mut StageControlFacts, mut apply: F,
+) -> StageControlRequest
+where F: FnMut(StageControlAction, u32, u64, &mut StageControlFacts) -> u32 {
+    unsafe { advance_stage_control(cursor, syntax, facts, std::ptr::from_mut(&mut apply).cast(), apply_stage_control::<F>) }
 }
 
 async fn expand_stage_control(
-    world:&World,input:DomainInput<'_>,statement:&Stmt,env:&mut BTreeMap<String,Root>,program:&mut Program,
-    stack:&mut Vec<String>,boundary:&mut bool,facts:&mut prefix::Facts,calls:&mut Vec<DomainCall>,
-    path:&Arc<[DomainSite]>,functions:&mut native_function::Module,scopes:&mut BTreeMap<usize,RangeContext>,start:StageControlStep,mut first_stage:usize,
-)->Result<(bool,usize)> {
-    let instance=input.owner();let d=&instance.definition;let source=statement.source_view();
-    let mut step=start;
-    let mut control=StageControlFacts{present:0,literal:0,same_type:0,bits:0,returned:0};
-    let mut annotation=None;let mut value=None;let mut literal=None;let mut evaluation=None;
-    let mut first=None;let mut last=None;let mut retained=None;let mut iterations=Vec::new();
-    let mut first_call=0;
-    loop {let cursor=step.cursor;match step.need {
-        StageControlNeed::Parallel|StageControlNeed::Expression=>unsafe{std::hint::unreachable_unchecked()},
-        StageControlNeed::Invalid=>return d.source.fail(statement.span(),"B119","program 顶层表达阶段；局部控制流放在 parallel 内"),
-        StageControlNeed::Name=>control.present=u32::from(env.contains_key(source.text(step.name))),
-        StageControlNeed::BadLetName=>return d.source.fail(statement.span(),"B125",format!("重复局部变量或覆盖参数 {}",source.text(step.name))),
-        StageControlNeed::BadCounterName=>return d.source.fail(statement.span(),"B125",format!("重复阶段 for 计数器或覆盖参数 {}",source.text(step.name))),
-        StageControlNeed::Annotation=>{
-            let ty=statement.child::<crate::syntax::wire::TypeNode>(step.expression);
-            annotation=Some(unsafe{world.call(instance.bindings.type_name(world,&ty,(&d.source,&d.module,&d.imports),statement.span())).await}?);
-        },
-        StageControlNeed::LetValue=>{
-            let expression=statement.child(step.expression);
-            value=Some(unsafe{world.call(constant::stage_expression(world,instance,env,program,&expression,annotation.as_ref(),path)).await}?);
-            annotation.take();
-        },
-        StageControlNeed::Bind=>{env.insert(source.text(step.name).to_string(),value.take().unwrap());},
-        need@(StageControlNeed::Condition|StageControlNeed::First|StageControlNeed::Last)=>{
-            let expression=statement.child(step.expression);
-            let root=unsafe{world.call(stage_root(world,instance,env,program,&expression,path)).await}?;
-            let expected=match need{StageControlNeed::Condition=>Scalar::Bool,_=>Scalar::U32};
-            match root {
-                Root::Literal(ty,words,origin)=>{control.literal=1;control.same_type=u32::from(ty==Ty::scalar(expected));literal=Some((words,origin));},
-                _=>{control.literal=0;control.same_type=0;},
+    world: &World, input: DomainInput<'_>, statement: &Stmt, env: &mut BTreeMap<String, Root>, program: &mut Program,
+    stack: &mut Vec<String>, boundary: &mut bool, facts: &mut prefix::Facts, calls: &mut Vec<DomainCall>,
+    path: &Arc<[DomainSite]>, functions: &mut native_function::Module, scopes: &mut BTreeMap<usize, RangeContext>,
+    syntax: StageSyntax, mut first_stage: usize,
+) -> Result<(bool, usize)> {
+    let instance = input.owner();
+    let d = &instance.definition;
+    let source = statement.source_view();
+    let mut cursor = StageControlCursor { phase: StageControlPhase::Start, index: 0, last: 0 };
+    let mut control = StageControlFacts::default();
+    let mut annotation = None;
+    let mut value = None;
+    let mut literal: Option<(Vec<Bits>, Option<Arc<GeneratedOrigin>>)> = None;
+    let mut evaluation = None;
+    let mut first = None;
+    let mut last = None;
+    let mut retained = None;
+    let mut iterations = Vec::new();
+    let mut first_call = 0;
+
+    loop {
+        let request = run_stage_control(&mut cursor, syntax, &mut control, |action, index, expression, control| {
+            match action {
+                StageControlAction::HasName => return u32::from(env.contains_key(source.text(syntax.name))),
+                StageControlAction::Bind => { env.insert(source.text(syntax.name).to_string(), value.take().unwrap()); }
+                StageControlAction::ConditionValue => {
+                    let (words, origin) = literal.take().unwrap();
+                    control.bits = words[0] as u32;
+                    evaluation = origin;
+                }
+                StageControlAction::IfOrigin => {
+                    let expression: Expr = statement.child(expression);
+                    program.generated_origin = Some(Arc::new(GeneratedOrigin {
+                        reason: GenerationReason::StageIfSelection,
+                        trigger: Some(GenerationAnchor::StageIfSelection {
+                            condition: input.operation_source(expression.span(), SourceSyntax::Expression, path),
+                            value: control.bits != 0, evaluation: evaluation.take(), returned: control.returned != 0,
+                            stages: program.stages[first_stage..].iter().map(|stage| OperationOrigin { source_site: stage.operation_source.clone(), generated_origin: stage.generated_origin.clone() }).collect(),
+                            calls: calls[first_call..].iter().map(|call| OperationOrigin { source_site: call.source.clone(), generated_origin: None }).collect(),
+                            retained: program.generated_origin.clone(),
+                        }),
+                    }));
+                    first_stage = program.stages.len();
+                }
+                StageControlAction::FirstValue | StageControlAction::LastValue => {
+                    let expression: Expr = statement.child(expression);
+                    let (words, evaluation) = literal.take().unwrap();
+                    control.bits = words[0] as u32;
+                    let bound = StageForBound {
+                        expression: input.operation_source(expression.span(), SourceSyntax::Expression, path),
+                        value: control.bits, evaluation,
+                    };
+                    if matches!(action, StageControlAction::FirstValue) { first = Some(bound); }
+                    else { last = Some(bound); }
+                }
+                StageControlAction::BeginFor => retained = program.generated_origin.take(),
+                StageControlAction::IterationOrigin => iterations.push(StageForIteration {
+                    index, returned: control.returned != 0,
+                    stages: program.stages[first_stage..].iter().map(|stage| OperationOrigin { source_site: stage.operation_source.clone(), generated_origin: stage.generated_origin.clone() }).collect(),
+                    calls: calls[first_call..].iter().map(|call| OperationOrigin { source_site: call.source.clone(), generated_origin: None }).collect(),
+                    expansion: program.generated_origin.take(),
+                }),
+                StageControlAction::ForOrigin => {
+                    program.generated_origin = Some(Arc::new(GeneratedOrigin {
+                        reason: GenerationReason::StageForExpansion,
+                        trigger: Some(GenerationAnchor::StageForExpansion {
+                            statement: input.operation_source(statement.span(), SourceSyntax::Statement, path),
+                            counter: source.text(syntax.name).into(),
+                            first: first.take().unwrap(), last: last.take().unwrap(),
+                            iterations: std::mem::take(&mut iterations), retained: retained.take(),
+                        }),
+                    }));
+                    first_stage = program.stages.len();
+                }
+                StageControlAction::Boundary => *boundary = true,
             }
-        },
-        StageControlNeed::BadCondition=>{
-            let expression:Expr=statement.child(step.expression);
-            return d.source.fail(expression.span(),"B251","阶段 if 条件必须是编译期 bool；动态条件放在 parallel 或CPU主流程中");
-        },
-        StageControlNeed::BadBoolean=>{
-            let expression:Expr=statement.child(step.expression);return d.source.fail(expression.span(),"B251","阶段 if 条件必须是编译期 bool");
-        },
-        StageControlNeed::ConditionValue=>{let(words,origin)=literal.take().unwrap();control.bits=words[0]as u32;evaluation=origin;},
-        StageControlNeed::IfBody=>{
-            let body=statement.list::<crate::syntax::wire::StmtNode>(step.body);let mut child=env.clone();first_call=calls.len();
-            control.returned=u32::from(unsafe{world.call(expand_stages(world,input,body.iter(),&mut child,program,stack,boundary,facts,calls,path,functions,scopes)).await}?);
-        },
-        StageControlNeed::IfOrigin=>{
-            let expression:Expr=statement.child(step.expression);
-            program.generated_origin=Some(Arc::new(GeneratedOrigin{reason:GenerationReason::StageIfSelection,trigger:Some(GenerationAnchor::StageIfSelection{
-                condition:input.operation_source(expression.span(),SourceSyntax::Expression,path),value:control.bits!=0,evaluation:evaluation.take(),returned:control.returned!=0,
-                stages:program.stages[first_stage..].iter().map(|stage|OperationOrigin{source_site:stage.operation_source.clone(),generated_origin:stage.generated_origin.clone()}).collect(),
-                calls:calls[first_call..].iter().map(|call|OperationOrigin{source_site:call.source.clone(),generated_origin:None}).collect(),retained:program.generated_origin.clone(),
-            })}));first_stage=program.stages.len();
-        },
-        need@(StageControlNeed::FirstValue|StageControlNeed::LastValue)=>{
-            let expression:Expr=statement.child(step.expression);let(words,evaluation)=literal.take().unwrap();control.bits=words[0]as u32;
-            let bound=StageForBound{expression:input.operation_source(expression.span(),SourceSyntax::Expression,path),value:control.bits,evaluation};
-            match need{StageControlNeed::FirstValue=>first=Some(bound),_=>last=Some(bound)}
-        },
-        StageControlNeed::BadBound=>{
-            let expression:Expr=statement.child(step.expression);return d.source.fail(expression.span(),"B251","program 阶段 for 的范围必须是编译期 u32；动态循环放在 parallel 中");
-        },
-        StageControlNeed::BeginFor=>{retained=program.generated_origin.take();},
-        StageControlNeed::Iteration=>{
-            let body=statement.list::<crate::syntax::wire::StmtNode>(step.body);let mut child=env.clone();first_stage=program.stages.len();first_call=calls.len();
-            child.insert(source.text(step.name).to_string(),Root::Literal(Ty::scalar(Scalar::U32),vec![Bits::from(cursor.index)],None));
-            control.returned=u32::from(unsafe{world.call(expand_stages(world,input,body.iter(),&mut child,program,stack,boundary,facts,calls,path,functions,scopes)).await}?);
-        },
-        StageControlNeed::IterationOrigin=>iterations.push(StageForIteration{index:cursor.index,returned:control.returned!=0,
-            stages:program.stages[first_stage..].iter().map(|stage|OperationOrigin{source_site:stage.operation_source.clone(),generated_origin:stage.generated_origin.clone()}).collect(),
-            calls:calls[first_call..].iter().map(|call|OperationOrigin{source_site:call.source.clone(),generated_origin:None}).collect(),expansion:program.generated_origin.take(),
-        }),
-        StageControlNeed::ForOrigin=>{
-            program.generated_origin=Some(Arc::new(GeneratedOrigin{reason:GenerationReason::StageForExpansion,trigger:Some(GenerationAnchor::StageForExpansion{
-                statement:input.operation_source(statement.span(),SourceSyntax::Statement,path),counter:source.text(step.name).into(),first:first.take().unwrap(),last:last.take().unwrap(),iterations:std::mem::take(&mut iterations),retained:retained.take(),
-            })}));first_stage=program.stages.len();
-        },
-        StageControlNeed::Boundary=>{*boundary=true;},
-        StageControlNeed::Return=>return Ok((true,first_stage)),
-        StageControlNeed::Complete=>return Ok((false,first_stage)),
-    }step=unsafe{stage_control_step(cursor,statement.signature_node(),StageControlFacts{..control})};}
+            0
+        });
+
+        match request.need {
+            StageControlNeed::Invalid => return d.source.fail(statement.span(), "B119", "program 顶层表达阶段；局部控制流放在 parallel 内"),
+            StageControlNeed::BadLetName => return d.source.fail(statement.span(), "B125", format!("重复局部变量或覆盖参数 {}", source.text(syntax.name))),
+            StageControlNeed::BadCounterName => return d.source.fail(statement.span(), "B125", format!("重复阶段 for 计数器或覆盖参数 {}", source.text(syntax.name))),
+            StageControlNeed::Annotation => {
+                let ty = statement.child::<crate::syntax::wire::TypeNode>(request.expression);
+                annotation = Some(unsafe {
+                    world.call(instance.bindings.type_name(world, &ty, (&d.source, &d.module, &d.imports), statement.span())).await
+                }?);
+            }
+            StageControlNeed::LetValue => {
+                let expression = statement.child(request.expression);
+                value = Some(unsafe {
+                    world.call(constant::stage_expression(world, instance, env, program, &expression, annotation.as_ref(), path)).await
+                }?);
+                annotation.take();
+            }
+            StageControlNeed::Condition | StageControlNeed::First | StageControlNeed::Last => {
+                let expression = statement.child(request.expression);
+                let root = unsafe { world.call(stage_root(world, instance, env, program, &expression, path)).await }?;
+                let expected = if matches!(request.need, StageControlNeed::Condition) { Scalar::Bool } else { Scalar::U32 };
+                match root {
+                    Root::Literal(ty, words, origin) => {
+                        control.literal = 1;
+                        control.same_type = u32::from(ty == Ty::scalar(expected));
+                        literal = Some((words, origin));
+                    }
+                    _ => { control.literal = 0; control.same_type = 0; }
+                }
+            }
+            StageControlNeed::BadCondition => {
+                let expression: Expr = statement.child(request.expression);
+                return d.source.fail(expression.span(), "B251", "阶段 if 条件必须是编译期 bool；动态条件放在 parallel 或CPU主流程中");
+            }
+            StageControlNeed::BadBoolean => {
+                let expression: Expr = statement.child(request.expression);
+                return d.source.fail(expression.span(), "B251", "阶段 if 条件必须是编译期 bool");
+            }
+            StageControlNeed::BadBound => {
+                let expression: Expr = statement.child(request.expression);
+                return d.source.fail(expression.span(), "B251", "program 阶段 for 的范围必须是编译期 u32；动态循环放在 parallel 中");
+            }
+            StageControlNeed::IfBody => {
+                let body = statement.list::<crate::syntax::wire::StmtNode>(request.body);
+                let mut child = env.clone();
+                first_call = calls.len();
+                control.returned = u32::from(unsafe {
+                    world.call(expand_stages(world, input, body.iter(), &mut child, program, stack, boundary, facts, calls, path, functions, scopes)).await
+                }?);
+            }
+            StageControlNeed::Iteration => {
+                let body = statement.list::<crate::syntax::wire::StmtNode>(request.body);
+                let mut child = env.clone();
+                first_stage = program.stages.len();
+                first_call = calls.len();
+                child.insert(source.text(syntax.name).to_string(), Root::Literal(Ty::scalar(Scalar::U32), vec![Bits::from(cursor.index)], None));
+                control.returned = u32::from(unsafe {
+                    world.call(expand_stages(world, input, body.iter(), &mut child, program, stack, boundary, facts, calls, path, functions, scopes)).await
+                }?);
+            }
+            StageControlNeed::Return => return Ok((true, first_stage)),
+            StageControlNeed::Complete => return Ok((false, first_stage)),
+        }
+    }
 }
+
 
 fn promote_stage_access(env:&mut BTreeMap<String,Root>,program:&Program,facts:&prefix::Facts) {
     let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};let mut control=PromoteStageFacts{roots:env.len()as u64,components:0,access:0,initialized:0};
@@ -1194,6 +1400,19 @@ async fn parallel_environment<'a>(
     }}
 }
 
+unsafe extern "C" fn apply_stage_root<F>(
+    context: *mut std::ffi::c_void, query: StageRootQuery, spelling: crate::syntax::wire::Text,
+) -> u32
+where F: FnMut(StageRootQuery, crate::syntax::wire::Text) -> u32 {
+    let query_root = unsafe { &mut *context.cast::<F>() };
+    query_root(query, spelling)
+}
+
+fn inspect_stage_root<F>(arg: &Expr, mut query: F) -> StageRootRequest
+where F: FnMut(StageRootQuery, crate::syntax::wire::Text) -> u32 {
+    unsafe { route_stage_root(arg.signature_node(), std::ptr::from_mut(&mut query).cast(), apply_stage_root::<F>) }
+}
+
 async fn stage_root(
     world: &World,
     instance: &crate::generics::Instance,
@@ -1204,54 +1423,50 @@ async fn stage_root(
 ) -> Result<Root> {
     let d = &instance.definition;
     let source = arg.source_view();
-    let mut cursor = SourceValueCursor { phase: 0 };
-    let mut facts = StageRootFacts { present: 0, constant: 0 };
     let mut name = "";
     let mut bound = None;
     let mut value = None;
     let mut key = None;
-    loop {
-        let step = unsafe { stage_root_step(cursor, arg.signature_node(), StageRootFacts { ..facts }) };
-        cursor = step.cursor;
-        match step.need {
-            StageRootNeed::Binding => {
-                name = source.text(step.spelling);
+    let root = inspect_stage_root(arg, |query, spelling| {
+        match query {
+            StageRootQuery::Binding => {
+                name = source.text(spelling);
                 bound = env.get(name);
-                facts.present = u32::from(bound.is_some());
+                u32::from(bound.is_some())
             }
-            StageRootNeed::Bound => return Ok(bound.unwrap().clone()
-                .reference_literal(|| operation_source(instance, arg.span(), SourceSyntax::Expression, domain_path))),
-            StageRootNeed::Scope => {
+            StageRootQuery::Scope => {
                 value = instance.bindings.value(name);
-                facts.present = u32::from(value.is_some());
+                u32::from(value.is_some())
             }
-            StageRootNeed::ScopeValue => return Ok(Root::Literal(Ty::scalar(Scalar::U32), vec![Bits::from(value.unwrap())], None)
-                .reference_literal(|| operation_source(instance, arg.span(), SourceSyntax::Expression, domain_path))),
-            StageRootNeed::Resolve => {
+            StageRootQuery::Constant => {
                 key = world.resolve(name, &d.module, &d.imports, true).unique();
-                facts.present = u32::from(key.is_some());
+                u32::from(key.as_ref().is_some_and(|key| world.functions[key].function.kind() == FunctionKind::Constant))
             }
-            StageRootNeed::FunctionKind => facts.constant = u32::from(
-                world.functions[key.as_ref().unwrap()].function.kind() == FunctionKind::Constant),
-            StageRootNeed::Constant => {
-                let key = key.unwrap();
-                let constant = unsafe { world.call(constant::evaluate(world, &key, &[])).await }?;
-                let (ty, words, origin) = constant.value.clone();
-                return Ok(Root::Literal(ty, words, origin)
-                    .reference_literal(|| operation_source(instance, arg.span(), SourceSyntax::Expression, domain_path)));
-            }
-            StageRootNeed::Unknown => return d.source.fail(arg.span(), "B113", format!("未知参数或 const {name}")),
-            StageRootNeed::StaticU32 => return Ok(Root::Literal(Ty::scalar(Scalar::U32), vec![Bits::from(step.bits)], None)),
-            StageRootNeed::Number => {
-                let (ty, bits) = number(&d.source, arg.span(), source.text(step.spelling))?;
-                return Ok(Root::Literal(ty, vec![bits], None));
-            }
-            StageRootNeed::Expression => return unsafe {
-                world.call(constant::stage_expression(world, instance, env, program, arg, None, domain_path)).await
-            },
         }
+    });
+    let reference = || operation_source(instance, arg.span(), SourceSyntax::Expression, domain_path);
+    match root.need {
+        StageRootNeed::Bound => Ok(bound.unwrap().clone().reference_literal(reference)),
+        StageRootNeed::ScopeValue => Ok(Root::Literal(Ty::scalar(Scalar::U32), vec![Bits::from(value.unwrap())], None).reference_literal(reference)),
+        StageRootNeed::Constant => {
+            let key = key.unwrap();
+            let constant = unsafe { world.call(constant::evaluate(world, &key, &[])).await }?;
+            let (ty, words, origin) = constant.value.clone();
+            Ok(Root::Literal(ty, words, origin).reference_literal(reference))
+        }
+        StageRootNeed::Unknown => d.source.fail(arg.span(), "B113", format!("未知参数或 const {name}")),
+        StageRootNeed::StaticU32 => Ok(Root::Literal(Ty::scalar(Scalar::U32), vec![Bits::from(root.bits)], None)),
+        StageRootNeed::Number => {
+            let (ty, bits) = number(&d.source, arg.span(), source.text(root.spelling))?;
+            Ok(Root::Literal(ty, vec![bits], None))
+        }
+        StageRootNeed::Expression => unsafe {
+            world.call(constant::stage_expression(world, instance, env, program, arg, None, domain_path)).await
+        },
     }
 }
+
+
 fn collective_field(
     program: &Program,
     env: &BTreeMap<String, Root>,
@@ -3016,26 +3231,116 @@ unsafe extern "C" {
     #[link_name="bootstrap.function_body::parallel_prepare_step"]fn parallel_prepare_step(state:SourceValueCursor,source:crate::syntax::wire::SignatureNode,facts:ParallelPrepareFacts)->ParallelPrepareStep;
     #[link_name="bootstrap.function_body::parallel_initialize_step"]fn parallel_initialize_step(state:EnvironmentCursor,facts:ParallelInitializeFacts)->ParallelInitializeStep;
 }
-#[repr(C)]#[derive(Clone,Copy)]struct StageControlCursor {phase:u32,index:u32,last:u32}
-#[repr(C)]struct StageControlFacts {present:u32,literal:u32,same_type:u32,bits:u32,returned:u32}
-#[repr(u32)]enum StageControlNeed {Parallel,Expression,Invalid,Name,BadLetName,Annotation,LetValue,Bind,Condition,BadCondition,BadBoolean,ConditionValue,IfBody,IfOrigin,First,FirstValue,Last,LastValue,BadCounterName,BadBound,BeginFor,Iteration,IterationOrigin,ForOrigin,Boundary,Return,Complete}
-#[repr(C)]struct StageSequenceFacts{present:u32,returned:u32}
-#[repr(u32)]enum StageSequenceNeed{Next,Begin,Dispatch,Outputs,Complete}
-#[repr(C)]struct StageSequenceStep{cursor:SourceValueCursor,need:StageSequenceNeed}
-#[repr(C)]struct StageExpressionCursor{phase:u32,custom:u32,flags:u32}
-#[repr(C)]struct StageExpressionFacts{missing:u32,unique:u32}
-#[repr(u32)]enum StageExpressionNeed{Resolve,BeginSegment,Clear,Sort,Compact,Reduce,SegmentedReduce,Scan,SegmentedScan,CustomReduce,CustomScan,CustomSegmentedScan,CustomSegmentedReduce,CallPrepare,CallExecute,ResetBoundary,ResetFirst,Invalid,Unknown,Complete}
-#[repr(C)]struct StageExpressionStep{cursor:StageExpressionCursor,need:StageExpressionNeed,name:crate::syntax::wire::Text,arguments:crate::syntax::wire::Slice,types:crate::syntax::wire::Slice,operation:CollectiveOperator}
-unsafe extern "C"{
-    #[link_name="bootstrap.function_body::stage_sequence_step"]fn stage_sequence_step(cursor:SourceValueCursor,facts:StageSequenceFacts)->StageSequenceStep;
-    #[link_name="bootstrap.function_body::stage_expression_step"]fn stage_expression_step(cursor:StageExpressionCursor,source:crate::syntax::wire::SignatureNode,facts:StageExpressionFacts)->StageExpressionStep;
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum StageForm { Invalid, Parallel, Expression, Let, If, For, Return, Boundary }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct StageSyntax {
+    form: StageForm,
+    name: crate::syntax::wire::Text,
+    expression: u64,
+    extra: crate::syntax::wire::Optional<u64>,
+    body: crate::syntax::wire::Slice,
+    alternate: crate::syntax::wire::Slice,
 }
-#[repr(C)]struct StageControlStep {cursor:StageControlCursor,need:StageControlNeed,name:crate::syntax::wire::Text,expression:u64,body:crate::syntax::wire::Slice}
-unsafe extern "C" {#[link_name="bootstrap.function_body::stage_control_step"]fn stage_control_step(state:StageControlCursor,source:crate::syntax::wire::SignatureNode,facts:StageControlFacts)->StageControlStep;}
-#[repr(C)]struct StageRootFacts {present:u32,constant:u32}
-#[repr(u32)]enum StageRootNeed {Binding,Bound,Scope,ScopeValue,Resolve,FunctionKind,Constant,Unknown,StaticU32,Number,Expression}
-#[repr(C)]struct StageRootStep {cursor:SourceValueCursor,need:StageRootNeed,spelling:crate::syntax::wire::Text,bits:u32}
-unsafe extern "C" {#[link_name="bootstrap.function_body::stage_root_step"]fn stage_root_step(cursor:SourceValueCursor,source:crate::syntax::wire::SignatureNode,facts:StageRootFacts)->StageRootStep;}
+
+#[repr(C)]
+struct StageSequenceSource { present: u32, source: crate::syntax::wire::SignatureNode }
+
+#[repr(C)]
+struct StageDispatch { present: u32, syntax: StageSyntax }
+
+#[repr(C)]
+struct StageSequenceHost {
+    next: unsafe extern "C" fn(*mut std::ffi::c_void) -> StageSequenceSource,
+    begin: unsafe extern "C" fn(*mut std::ffi::c_void),
+    outputs: unsafe extern "C" fn(*mut std::ffi::c_void),
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageControlPhase { Start, Annotation, LetValue, Condition, IfBody, First, Last, Iteration }
+
+#[repr(C)]
+struct StageControlCursor { phase: StageControlPhase, index: u32, last: u32 }
+
+#[derive(Default)]
+#[repr(C)]
+struct StageControlFacts { literal: u32, same_type: u32, bits: u32, returned: u32 }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageControlNeed {
+    Invalid, BadLetName, BadCounterName, Annotation, LetValue, Condition, BadCondition, BadBoolean,
+    IfBody, First, Last, BadBound, Iteration, Return, Complete,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageControlAction { HasName, Bind, ConditionValue, IfOrigin, FirstValue, LastValue, BeginFor, IterationOrigin, ForOrigin, Boundary }
+
+#[repr(C)]
+struct StageControlRequest { need: StageControlNeed, expression: u64, body: crate::syntax::wire::Slice }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageExpressionPhase { Start, Custom, Prepared, Executed }
+
+#[repr(C)]
+struct StageExpressionState { phase: StageExpressionPhase, custom_map: u32 }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageExpressionAction { Resolve, BeginSegment, Clear, Sort, Compact, Reduce, SegmentedReduce, Scan, SegmentedScan, ResetBoundary, ResetFirst }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageExpressionNeed {
+    CustomReduce, CustomScan, CustomSegmentedScan, CustomSegmentedReduce,
+    CallPrepare, CallExecute, Invalid, Unknown, Failed, Complete,
+}
+
+#[repr(C)]
+struct StageExpressionSyntax {
+    name: crate::syntax::wire::Text,
+    arguments: crate::syntax::wire::Slice,
+    types: crate::syntax::wire::Optional<crate::syntax::wire::Slice>,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageRootQuery { Binding, Scope, Constant }
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum StageRootNeed { Bound, ScopeValue, Constant, Unknown, StaticU32, Number, Expression }
+
+#[repr(C)]
+struct StageRootRequest { need: StageRootNeed, spelling: crate::syntax::wire::Text, bits: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.function_body::advance_stage_sequence"]
+    fn advance_stage_sequence(started: &mut u32, returned: u32, context: *mut std::ffi::c_void, host: StageSequenceHost) -> StageDispatch;
+    #[link_name = "bootstrap.function_body::advance_stage_control"]
+    fn advance_stage_control(
+        cursor: &mut StageControlCursor, syntax: StageSyntax, facts: &mut StageControlFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, StageControlAction, u32, u64, &mut StageControlFacts) -> u32,
+    ) -> StageControlRequest;
+    #[link_name = "bootstrap.function_body::advance_stage_expression"]
+    fn advance_stage_expression(
+        state: &mut StageExpressionState, source: crate::syntax::wire::SignatureNode, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, StageExpressionAction, StageExpressionSyntax, crate::ir::CollectiveOperator) -> u32,
+    ) -> StageExpressionNeed;
+    #[link_name = "bootstrap.function_body::route_stage_root"]
+    fn route_stage_root(
+        source: crate::syntax::wire::SignatureNode, context: *mut std::ffi::c_void,
+        query: unsafe extern "C" fn(*mut std::ffi::c_void, StageRootQuery, crate::syntax::wire::Text) -> u32,
+    ) -> StageRootRequest;
+}
+
 #[repr(u32)]enum SourceValueNeed {BadFunction,BadCooperate,StaticU32,Bool,Number,Name,Specialized,Member,Index,Select,Target,ConstructType,Construct,Returned,FinishReturned,Negative,Operand,Unary,Left,Right,Binary,Condition,RequireCondition,ShortCircuit,Empty}
 #[repr(C)]struct SourceValueStep {cursor:SourceValueCursor,need:SourceValueNeed,spelling:crate::syntax::wire::Text,first:u64,second:u64,third:u64,arguments:crate::syntax::wire::Slice,bits:u32,target:Target}
 #[repr(u32)]enum ReturnedValueNeed {Empty,Ordinary,Value,Bool,Complete}

@@ -1912,74 +1912,151 @@ extern "C" u32 dataset_element_words(u32 base,u64 count,u32 access,u32 requested
  u64 index=0u64;while(index<count){u32 word=component(context,index);append(context,base+word);index+=1u64;}return requested!=0&&(access==2||access==3||access==4)?1:0;
 }
 
-extern "C" StageRootStep stage_root_step(LocalCursor cursor,SignatureNode source,StageRootFacts facts) on cpu {
- StageRootStep result=StageRootStep(cursor,StageRootNeed::Unknown,Text(0,Span(0u64,0u64)),0);
- if(cursor.phase==0){
-  ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
-  result.need=StageRootNeed::Expression;
-  match(expression.kind){
-   ExprKind::Name(name){result.cursor.phase=1;result.need=StageRootNeed::Binding;result.spelling=name;}
-   ExprKind::Number(number){result.need=StageRootNeed::Number;result.spelling=number;}
-   ExprKind::StaticU32(bits){result.need=StageRootNeed::StaticU32;result.bits=bits;}
-   ExprKind::Bool(unused){}ExprKind::Member(unused){}ExprKind::Index(unused){}ExprKind::Call(unused){}ExprKind::Invoke(unused){}
-   ExprKind::Construct(unused){}ExprKind::Specialize(unused){}ExprKind::FunctionRef(unused){}ExprKind::Cooperate(unused){}
-   ExprKind::Target(unused){}ExprKind::Unary(unused){}ExprKind::Binary(unused){}ExprKind::Select(unused){}
-  }
-  return result;
- }
- if(cursor.phase==1){result.cursor.phase=2;result.need=facts.present!=0?StageRootNeed::Bound:StageRootNeed::Scope;return result;}
- if(cursor.phase==2){result.cursor.phase=3;result.need=facts.present!=0?StageRootNeed::ScopeValue:StageRootNeed::Resolve;return result;}
- if(cursor.phase==3){if(facts.present!=0){result.cursor.phase=4;result.need=StageRootNeed::FunctionKind;}return result;}
- if(facts.constant!=0){result.need=StageRootNeed::Constant;}return result;
+extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
+    on cpu requires nonzero(query) {
+    let empty = Text(0, Span(0u64,0u64));
+    ExprNode expression = binding_node<ExprNode>(source.storage.nodes,source.offset);
+    match (expression.kind) {
+        ExprKind::Name(name) {
+            if (query(context,StageRootQuery::Binding,name) != 0) { return StageRootRequest(StageRootNeed::Bound,name,0); }
+            if (query(context,StageRootQuery::Scope,name) != 0) { return StageRootRequest(StageRootNeed::ScopeValue,name,0); }
+            let need = query(context,StageRootQuery::Constant,name) != 0 ? StageRootNeed::Constant : StageRootNeed::Unknown;
+            return StageRootRequest(need,name,0);
+        }
+        ExprKind::Number(number) { return StageRootRequest(StageRootNeed::Number,number,0); }
+        ExprKind::StaticU32(bits) { return StageRootRequest(StageRootNeed::StaticU32,empty,bits); }
+        ExprKind::Bool(unused) {} ExprKind::Member(unused) {} ExprKind::Index(unused) {}
+        ExprKind::Call(unused) {} ExprKind::Invoke(unused) {} ExprKind::Construct(unused) {}
+        ExprKind::Specialize(unused) {} ExprKind::FunctionRef(unused) {} ExprKind::Cooperate(unused) {}
+        ExprKind::Target(unused) {} ExprKind::Unary(unused) {} ExprKind::Binary(unused) {} ExprKind::Select(unused) {}
+    }
+    return StageRootRequest(StageRootNeed::Expression,empty,0);
 }
 
-extern "C" StageControlStep stage_control_step(StageControlCursor state,SignatureNode source,StageControlFacts facts) on cpu {
- StageControlStep result=StageControlStep(state,StageControlNeed::Complete,Text(0,Span(0u64,0u64)),0u64,Slice(0u64,0u64));
- StmtNode statement=binding_node<StmtNode>(source.storage.nodes,source.offset);
- match(statement.kind){
-  StmtKind::Let(value){
-   result.name=value.name;
-   if(state.phase==0){result.cursor.phase=1;result.need=StageControlNeed::Name;return result;}
-   if(state.phase==1){if(facts.present!=0){result.need=StageControlNeed::BadLetName;return result;}if(value.annotation.present!=0){result.cursor.phase=2;result.expression=value.annotation.value.offset;result.need=StageControlNeed::Annotation;return result;}}
-   if(state.phase==1||state.phase==2){result.cursor.phase=3;result.expression=value.value.offset;result.need=StageControlNeed::LetValue;return result;}
-   if(state.phase==3){result.cursor.phase=4;result.need=StageControlNeed::Bind;return result;}
-  }
-  StmtKind::If(value){
-   result.expression=value.condition.offset;
-   if(state.phase==0){result.cursor.phase=10;result.need=StageControlNeed::Condition;return result;}
-   if(state.phase==10){if(facts.literal==0){result.need=StageControlNeed::BadCondition;return result;}if(facts.same_type==0){result.need=StageControlNeed::BadBoolean;return result;}result.cursor.phase=11;result.need=StageControlNeed::ConditionValue;return result;}
-   if(state.phase==11){result.cursor.phase=12;result.need=StageControlNeed::IfBody;result.body=facts.bits==0?value.no:value.yes;return result;}
-   if(state.phase==12){result.cursor.phase=13;result.need=StageControlNeed::IfOrigin;return result;}
-   if(facts.returned!=0){result.need=StageControlNeed::Return;}
-  }
-  StmtKind::For(value){
-   result.name=value.name;result.body=value.body;result.expression=value.start.offset;
-   if(value.end.present==0){result.need=StageControlNeed::Invalid;return result;}
-   if(state.phase==0){result.cursor.phase=20;result.need=StageControlNeed::Name;return result;}
-   if(state.phase==20){if(facts.present!=0){result.need=StageControlNeed::BadCounterName;return result;}result.cursor.phase=21;result.need=StageControlNeed::First;return result;}
-   if(state.phase==21){if(facts.literal==0||facts.same_type==0){result.need=StageControlNeed::BadBound;return result;}result.cursor.phase=22;result.need=StageControlNeed::FirstValue;return result;}
-   if(state.phase==22){result.cursor.index=facts.bits;result.cursor.phase=23;result.expression=value.end.value.offset;result.need=StageControlNeed::Last;return result;}
-   if(state.phase==23||state.phase==24){result.expression=value.end.value.offset;}
-   if(state.phase==23){if(facts.literal==0||facts.same_type==0){result.need=StageControlNeed::BadBound;return result;}result.cursor.phase=24;result.need=StageControlNeed::LastValue;return result;}
-   if(state.phase==24){result.cursor.last=facts.bits;result.cursor.phase=25;result.need=StageControlNeed::BeginFor;return result;}
-   if(state.phase==26){result.cursor.phase=27;result.need=StageControlNeed::IterationOrigin;return result;}
-   if(state.phase==27){if(facts.returned!=0){result.cursor.phase=29;result.need=StageControlNeed::ForOrigin;return result;}result.cursor.index+=1;result.cursor.phase=25;}
-   if(result.cursor.phase==25){if(result.cursor.index<result.cursor.last){result.cursor.phase=26;result.need=StageControlNeed::Iteration;return result;}result.cursor.phase=29;result.need=StageControlNeed::ForOrigin;return result;}
-   if(facts.returned!=0){result.need=StageControlNeed::Return;}
-  }
-  StmtKind::Return(value){result.need=value.present==0?StageControlNeed::Return:StageControlNeed::Invalid;}
-  StmtKind::Phase(){if(state.phase==0){result.cursor.phase=40;result.need=StageControlNeed::Boundary;}}
-  StmtKind::Parallel(value){result.need=StageControlNeed::Parallel;result.name=value.name;result.expression=value.domain.offset;result.body=value.body;}
-  StmtKind::Expr(value){result.need=StageControlNeed::Expression;result.expression=value.offset;}
-  StmtKind::Declare(value){result.need=StageControlNeed::Invalid;}
-  StmtKind::Assign(value){result.need=StageControlNeed::Invalid;}
-  StmtKind::While(value){result.need=StageControlNeed::Invalid;}
-  StmtKind::Break(){result.need=StageControlNeed::Invalid;}
-  StmtKind::Continue(){result.need=StageControlNeed::Invalid;}
-  StmtKind::Match(value){result.need=StageControlNeed::Invalid;}
-  StmtKind::Seek(value){result.need=StageControlNeed::Invalid;}
- }
- return result;
+StageSyntax empty_stage_syntax() on cpu {
+    return StageSyntax(StageForm::Invalid,Text(0,Span(0u64,0u64)),0u64,
+        Optional<u64>(0,0u64),Slice(0u64,0u64),Slice(0u64,0u64));
+}
+StageSyntax inspect_stage(SignatureNode source) on cpu {
+    StageSyntax syntax = empty_stage_syntax();
+    StmtNode statement = binding_node<StmtNode>(source.storage.nodes,source.offset);
+    match (statement.kind) {
+        StmtKind::Let(value) {
+            syntax.form = StageForm::Let;
+            syntax.name = value.name;
+            syntax.expression = value.value.offset;
+            syntax.extra = Optional<u64>(value.annotation.present,value.annotation.value.offset);
+        }
+        StmtKind::If(value) {
+            syntax.form = StageForm::If;
+            syntax.expression = value.condition.offset;
+            syntax.body = value.yes;
+            syntax.alternate = value.no;
+        }
+        StmtKind::For(value) {
+            syntax.form = StageForm::For;
+            syntax.name = value.name;
+            syntax.expression = value.start.offset;
+            syntax.extra = Optional<u64>(value.end.present,value.end.value.offset);
+            syntax.body = value.body;
+        }
+        StmtKind::Return(value) { if (value.present == 0) { syntax.form = StageForm::Return; } }
+        StmtKind::Phase() { syntax.form = StageForm::Boundary; }
+        StmtKind::Parallel(value) {
+            syntax.form = StageForm::Parallel;
+            syntax.name = value.name;
+            syntax.expression = value.domain.offset;
+            syntax.body = value.body;
+        }
+        StmtKind::Expr(value) { syntax.form = StageForm::Expression; syntax.expression = value.offset; }
+        StmtKind::Declare(unused) {} StmtKind::Assign(unused) {} StmtKind::While(unused) {}
+        StmtKind::Break() {} StmtKind::Continue() {} StmtKind::Match(unused) {} StmtKind::Seek(unused) {}
+    }
+    return syntax;
+}
+
+extern "C" StageDispatch advance_stage_sequence(inout u32 started, u32 returned, address context, StageSequenceHost host)
+    on cpu requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.outputs) {
+    if (returned != 0) { return StageDispatch(0,empty_stage_syntax()); }
+    if (started != 0) { host.outputs(context); }
+    let next = host.next(context);
+    if (next.present == 0) { return StageDispatch(0,empty_stage_syntax()); }
+    host.begin(context);
+    started = 1;
+    return StageDispatch(1,inspect_stage(next.source));
+}
+
+extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cursor, StageSyntax syntax,
+    inout StageControlFacts facts, address context, cfn<u32,address,StageControlAction,u32,u64,inout<StageControlFacts>> apply)
+    on cpu requires nonzero(apply) {
+    let empty = Slice(0u64,0u64);
+    let expression = syntax.expression;
+    if (syntax.form == StageForm::Let) {
+        if (cursor.phase == StageControlPhase::Start) {
+            if (apply(context,StageControlAction::HasName,0,expression,facts) != 0) {
+                return StageControlRequest(StageControlNeed::BadLetName,expression,empty);
+            }
+            if (syntax.extra.present != 0) {
+                cursor.phase = StageControlPhase::Annotation;
+                return StageControlRequest(StageControlNeed::Annotation,syntax.extra.value,empty);
+            }
+        }
+        if (cursor.phase != StageControlPhase::LetValue) {
+            cursor.phase = StageControlPhase::LetValue;
+            return StageControlRequest(StageControlNeed::LetValue,expression,empty);
+        }
+        apply(context,StageControlAction::Bind,0,expression,facts);
+    } else if (syntax.form == StageForm::If) {
+        if (cursor.phase == StageControlPhase::Start) {
+            cursor.phase = StageControlPhase::Condition;
+            return StageControlRequest(StageControlNeed::Condition,expression,empty);
+        }
+        if (cursor.phase == StageControlPhase::Condition) {
+            if (facts.literal == 0) { return StageControlRequest(StageControlNeed::BadCondition,expression,empty); }
+            if (facts.same_type == 0) { return StageControlRequest(StageControlNeed::BadBoolean,expression,empty); }
+            apply(context,StageControlAction::ConditionValue,0,expression,facts);
+            cursor.phase = StageControlPhase::IfBody;
+            return StageControlRequest(StageControlNeed::IfBody,expression,facts.bits == 0 ? syntax.alternate : syntax.body);
+        }
+        apply(context,StageControlAction::IfOrigin,0,expression,facts);
+    } else if (syntax.form == StageForm::For) {
+        if (syntax.extra.present == 0) { return StageControlRequest(StageControlNeed::Invalid,expression,empty); }
+        if (cursor.phase == StageControlPhase::Start) {
+            if (apply(context,StageControlAction::HasName,0,expression,facts) != 0) {
+                return StageControlRequest(StageControlNeed::BadCounterName,expression,empty);
+            }
+            cursor.phase = StageControlPhase::First;
+            return StageControlRequest(StageControlNeed::First,expression,empty);
+        }
+        if (cursor.phase == StageControlPhase::First) {
+            if (facts.literal == 0 || facts.same_type == 0) { return StageControlRequest(StageControlNeed::BadBound,expression,empty); }
+            apply(context,StageControlAction::FirstValue,0,expression,facts);
+            cursor.index = facts.bits;
+            cursor.phase = StageControlPhase::Last;
+            return StageControlRequest(StageControlNeed::Last,syntax.extra.value,empty);
+        }
+        if (cursor.phase == StageControlPhase::Last) {
+            if (facts.literal == 0 || facts.same_type == 0) { return StageControlRequest(StageControlNeed::BadBound,syntax.extra.value,empty); }
+            apply(context,StageControlAction::LastValue,0,syntax.extra.value,facts);
+            cursor.last = facts.bits;
+            apply(context,StageControlAction::BeginFor,0,expression,facts);
+        } else {
+            apply(context,StageControlAction::IterationOrigin,cursor.index,expression,facts);
+            if (facts.returned == 0) { cursor.index += 1; }
+        }
+        if (facts.returned == 0 && cursor.index < cursor.last) {
+            cursor.phase = StageControlPhase::Iteration;
+            return StageControlRequest(StageControlNeed::Iteration,expression,syntax.body);
+        }
+        apply(context,StageControlAction::ForOrigin,0,expression,facts);
+    } else if (syntax.form == StageForm::Return) {
+        return StageControlRequest(StageControlNeed::Return,expression,empty);
+    } else if (syntax.form == StageForm::Boundary) {
+        apply(context,StageControlAction::Boundary,0,expression,facts);
+    } else {
+        return StageControlRequest(StageControlNeed::Invalid,expression,empty);
+    }
+    return StageControlRequest(facts.returned == 0 ? StageControlNeed::Complete : StageControlNeed::Return, expression,empty);
 }
 
 extern "C" RootEnvironmentStep root_environment_step(EnvironmentCursor state,RootEnvironmentFacts facts) on cpu {
@@ -2251,70 +2328,85 @@ extern "C" ParallelRelationsStep parallel_relations_step(EnvironmentCursor state
   if(cursor.phase==3){cursor.index+=1u64;cursor.phase=2;}
  }
 }
-extern "C" StageSequenceStep stage_sequence_step(LocalCursor state,StageSequenceFacts facts) on cpu {
- LocalCursor cursor=state;
- while(true){
-  if(cursor.phase==0){cursor.phase=1;return StageSequenceStep(cursor,StageSequenceNeed::Next);}
-  if(cursor.phase==1){if(facts.present==0){return StageSequenceStep(cursor,StageSequenceNeed::Complete);}cursor.phase=2;return StageSequenceStep(cursor,StageSequenceNeed::Begin);}
-  if(cursor.phase==2){cursor.phase=3;return StageSequenceStep(cursor,StageSequenceNeed::Dispatch);}
-  if(cursor.phase==3){if(facts.returned!=0){return StageSequenceStep(cursor,StageSequenceNeed::Complete);}cursor.phase=4;return StageSequenceStep(cursor,StageSequenceNeed::Outputs);}
-  if(cursor.phase==4){cursor.phase=0;}
- }
-}
-extern "C" StageExpressionStep stage_expression_step(StageExpressionCursor state,SignatureNode source,StageExpressionFacts facts) on cpu {
- StageExpressionStep result=StageExpressionStep(state,StageExpressionNeed::Complete,Text(0,Span(0u64,0u64)),Slice(0u64,0u64),Slice(0u64,0u64),CollectiveOperator::Sum);
- ExprNode expression=binding_node<ExprNode>(source.storage.nodes,source.offset);
- match(expression.kind){
-  ExprKind::Call(value){result.name=value.name;result.arguments=value.arguments;}
-  ExprKind::Specialize(value){result.name=value.name;result.arguments=value.arguments;result.types=value.types;result.cursor.flags=result.cursor.flags|1;}
-  ExprKind::Number(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::StaticU32(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Bool(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Name(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Member(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Index(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Invoke(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Construct(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::FunctionRef(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Cooperate(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Target(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Unary(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Binary(unused){result.need=StageExpressionNeed::Invalid;return result;}
-  ExprKind::Select(unused){result.need=StageExpressionNeed::Invalid;return result;}
- }
- if(state.phase==0){result.cursor.phase=1;result.need=StageExpressionNeed::Resolve;return result;}
- if(state.phase==1){
-  if(facts.missing!=0&&(result.cursor.flags&1)==0){
-   address bytes=binding_at(result.name.kind==0?source.storage.source:source.storage.text,result.name.range.start);u64 length=result.name.range.end-result.name.range.start;
-   if(local_spelling(bytes,length,"clear_prefix")){result.cursor.phase=2;result.need=StageExpressionNeed::BeginSegment;return result;}
-   if(local_spelling(bytes,length,"stable_sort_by_key")){result.cursor.phase=3;result.need=StageExpressionNeed::BeginSegment;return result;}
-   if(local_spelling(bytes,length,"compact")){result.cursor.phase=4;result.need=StageExpressionNeed::BeginSegment;return result;}
-   CollectiveBuiltin builtin=source_collective(bytes,usize(length));result.operation=builtin.operation;result.cursor.phase=20;
-   if(builtin.form==CollectiveForm::Reduce){result.need=StageExpressionNeed::Reduce;return result;}
-   if(builtin.form==CollectiveForm::SegmentedReduce){result.need=StageExpressionNeed::SegmentedReduce;return result;}
-   if(builtin.form==CollectiveForm::Scan){result.need=StageExpressionNeed::Scan;return result;}
-   if(builtin.form==CollectiveForm::SegmentedScan){result.need=StageExpressionNeed::SegmentedScan;return result;}
-   u32 custom=source_custom_reduce(bytes,usize(length));
-   if(custom!=0){result.cursor.custom=custom;result.cursor.phase=10;if(length>=4u64&&local_spelling(binding_at(bytes,length-4u64),4u64,"_map")){result.cursor.flags=result.cursor.flags|2;}result.need=StageExpressionNeed::BeginSegment;return result;}
-  }
-  if(facts.unique==0){result.need=StageExpressionNeed::Unknown;return result;}
-  result.cursor.phase=30;result.need=StageExpressionNeed::CallPrepare;return result;
- }
- if(state.phase==2){result.cursor.phase=20;result.need=StageExpressionNeed::Clear;return result;}
- if(state.phase==3){result.cursor.phase=20;result.need=StageExpressionNeed::Sort;return result;}
- if(state.phase==4){result.cursor.phase=20;result.need=StageExpressionNeed::Compact;return result;}
- if(state.phase==10){
-  result.cursor.phase=20;
-  if(state.custom==1){result.need=StageExpressionNeed::CustomReduce;}
-  if(state.custom==2){result.need=StageExpressionNeed::CustomScan;}
-  if(state.custom==3){result.need=StageExpressionNeed::CustomSegmentedScan;}
-  if(state.custom==4){result.need=StageExpressionNeed::CustomSegmentedReduce;}
-  return result;
- }
- if(state.phase==20){result.cursor.phase=21;result.need=StageExpressionNeed::ResetBoundary;return result;}
- if(state.phase==30){result.cursor.phase=31;result.need=StageExpressionNeed::CallExecute;return result;}
- if(state.phase==31){result.cursor.phase=32;result.need=StageExpressionNeed::ResetFirst;return result;}
- return result;
+extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionState state, SignatureNode source,
+    address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
+    on cpu requires nonzero(apply) {
+    let empty = Slice(0u64,0u64);
+    StageExpressionSyntax syntax = StageExpressionSyntax(Text(0,Span(0u64,0u64)),empty,Optional<Slice>(0,empty));
+    if (state.phase == StageExpressionPhase::Custom) {
+        apply(context,StageExpressionAction::ResetBoundary,syntax,CollectiveOperator::Sum);
+        return StageExpressionNeed::Complete;
+    }
+    if (state.phase == StageExpressionPhase::Prepared) {
+        state.phase = StageExpressionPhase::Executed;
+        return StageExpressionNeed::CallExecute;
+    }
+    if (state.phase == StageExpressionPhase::Executed) {
+        apply(context,StageExpressionAction::ResetFirst,syntax,CollectiveOperator::Sum);
+        return StageExpressionNeed::Complete;
+    }
+
+    ExprNode expression = binding_node<ExprNode>(source.storage.nodes,source.offset);
+    match (expression.kind) {
+        ExprKind::Call(value) { syntax.name = value.name; syntax.arguments = value.arguments; }
+        ExprKind::Specialize(value) {
+            syntax.name = value.name; syntax.arguments = value.arguments; syntax.types = Optional<Slice>(1,value.types);
+        }
+        ExprKind::Number(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::StaticU32(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Bool(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Name(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Member(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Index(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Invoke(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Construct(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::FunctionRef(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Cooperate(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Target(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Unary(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Binary(unused) { return StageExpressionNeed::Invalid; }
+        ExprKind::Select(unused) { return StageExpressionNeed::Invalid; }
+    }
+
+    u32 resolution = apply(context,StageExpressionAction::Resolve,syntax,CollectiveOperator::Sum);
+    if ((resolution & 1) != 0 && syntax.types.present == 0) {
+        address bytes = binding_at(syntax.name.kind == 0 ? source.storage.source : source.storage.text,syntax.name.range.start);
+        u64 length = syntax.name.range.end - syntax.name.range.start;
+        StageExpressionAction action = StageExpressionAction::Resolve;
+        CollectiveOperator operation = CollectiveOperator::Sum;
+        if (local_spelling(bytes,length,"clear_prefix")) { action = StageExpressionAction::Clear; }
+        else if (local_spelling(bytes,length,"stable_sort_by_key")) { action = StageExpressionAction::Sort; }
+        else if (local_spelling(bytes,length,"compact")) { action = StageExpressionAction::Compact; }
+        if (action != StageExpressionAction::Resolve) {
+            apply(context,StageExpressionAction::BeginSegment,syntax,operation);
+        } else {
+            CollectiveBuiltin builtin = source_collective(bytes,usize(length));
+            operation = builtin.operation;
+            if (builtin.form == CollectiveForm::Reduce) { action = StageExpressionAction::Reduce; }
+            else if (builtin.form == CollectiveForm::SegmentedReduce) { action = StageExpressionAction::SegmentedReduce; }
+            else if (builtin.form == CollectiveForm::Scan) { action = StageExpressionAction::Scan; }
+            else if (builtin.form == CollectiveForm::SegmentedScan) { action = StageExpressionAction::SegmentedScan; }
+        }
+        if (action != StageExpressionAction::Resolve) {
+            if (apply(context,action,syntax,operation) == 0) { return StageExpressionNeed::Failed; }
+            apply(context,StageExpressionAction::ResetBoundary,syntax,operation);
+            return StageExpressionNeed::Complete;
+        }
+
+        u32 custom = source_custom_reduce(bytes,usize(length));
+        if (custom != 0) {
+            state.phase = StageExpressionPhase::Custom;
+            state.custom_map = length >= 4u64 && local_spelling(binding_at(bytes,length-4u64),4u64,"_map") ? 1 : 0;
+            apply(context,StageExpressionAction::BeginSegment,syntax,operation);
+            if (custom == 1) { return StageExpressionNeed::CustomReduce; }
+            if (custom == 2) { return StageExpressionNeed::CustomScan; }
+            if (custom == 3) { return StageExpressionNeed::CustomSegmentedScan; }
+            return StageExpressionNeed::CustomSegmentedReduce;
+        }
+    }
+    if ((resolution & 2) == 0) { return StageExpressionNeed::Unknown; }
+    state.phase = StageExpressionPhase::Prepared;
+    return StageExpressionNeed::CallPrepare;
 }
 
 extern "C" ValueKernelSource value_kernel_source(SignatureNode source) on cpu {

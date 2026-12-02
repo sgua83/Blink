@@ -394,16 +394,39 @@ extern "C" u32 dataset_layout(u64 count,address context,cfn<u32,address,u64> par
 extern "C" DatasetProjection dataset_projection(SignatureNode source,DatasetProjectionUse usage,DatasetProjectionHost host) on cpu requires nonzero(host.root) requires nonzero(host.declared) requires nonzero(host.field) requires nonzero(host.select);
 extern "C" u32 dataset_element_words(u32 base,u64 count,u32 access,u32 requested,address context,cfn<u32,address,u64> ensures memory(read) component,cfn<void,address,u32> append) on cpu requires nonzero(component) requires nonzero(append);
 
-struct StageRootFacts {u32 present;u32 constant;};
-enum StageRootNeed:u32 {Binding=0;Bound=1;Scope=2;ScopeValue=3;Resolve=4;FunctionKind=5;Constant=6;Unknown=7;StaticU32=8;Number=9;Expression=10;};
-struct StageRootStep {LocalCursor cursor;StageRootNeed need;Text spelling;u32 bits;};
-extern "C" StageRootStep stage_root_step(LocalCursor cursor,SignatureNode source,StageRootFacts facts) on cpu;
+enum StageRootQuery:u32 { Binding=0; Scope=1; Constant=2; };
+enum StageRootNeed:u32 { Bound=0; ScopeValue=1; Constant=2; Unknown=3; StaticU32=4; Number=5; Expression=6; };
+struct StageRootRequest { StageRootNeed need; Text spelling; u32 bits; };
+extern "C" StageRootRequest route_stage_root(SignatureNode source, address context, cfn<u32,address,StageRootQuery,Text> query)
+    on cpu requires nonzero(query);
 
-struct StageControlCursor {u32 phase;u32 index;u32 last;};
-struct StageControlFacts {u32 present;u32 literal;u32 same_type;u32 bits;u32 returned;};
-enum StageControlNeed:u32 {Parallel=0;Expression=1;Invalid=2;Name=3;BadLetName=4;Annotation=5;LetValue=6;Bind=7;Condition=8;BadCondition=9;BadBoolean=10;ConditionValue=11;IfBody=12;IfOrigin=13;First=14;FirstValue=15;Last=16;LastValue=17;BadCounterName=18;BadBound=19;BeginFor=20;Iteration=21;IterationOrigin=22;ForOrigin=23;Boundary=24;Return=25;Complete=26;};
-struct StageControlStep {StageControlCursor cursor;StageControlNeed need;Text name;u64 expression;Slice body;};
-extern "C" StageControlStep stage_control_step(StageControlCursor state,SignatureNode source,StageControlFacts facts) on cpu;
+enum StageForm:u32 { Invalid=0; Parallel=1; Expression=2; Let=3; If=4; For=5; Return=6; Boundary=7; };
+struct StageSyntax { StageForm form; Text name; u64 expression; Optional<u64> extra; Slice body; Slice alternate; };
+struct StageSequenceSource { u32 present; SignatureNode source; };
+struct StageDispatch { u32 present; StageSyntax syntax; };
+struct StageSequenceHost {
+    cfn<StageSequenceSource,address> next;
+    cfn<void,address> begin;
+    cfn<void,address> outputs;
+};
+extern "C" StageDispatch advance_stage_sequence(inout u32 started, u32 returned, address context, StageSequenceHost host)
+    on cpu requires nonzero(host.next) requires nonzero(host.begin) requires nonzero(host.outputs);
+
+enum StageControlPhase:u32 { Start=0; Annotation=1; LetValue=2; Condition=3; IfBody=4; First=5; Last=6; Iteration=7; };
+struct StageControlCursor { StageControlPhase phase; u32 index; u32 last; };
+struct StageControlFacts { u32 literal; u32 same_type; u32 bits; u32 returned; };
+enum StageControlNeed:u32 {
+    Invalid=0; BadLetName=1; BadCounterName=2; Annotation=3; LetValue=4; Condition=5; BadCondition=6; BadBoolean=7;
+    IfBody=8; First=9; Last=10; BadBound=11; Iteration=12; Return=13; Complete=14;
+};
+enum StageControlAction:u32 {
+    HasName=0; Bind=1; ConditionValue=2; IfOrigin=3; FirstValue=4; LastValue=5; BeginFor=6;
+    IterationOrigin=7; ForOrigin=8; Boundary=9;
+};
+struct StageControlRequest { StageControlNeed need; u64 expression; Slice body; };
+extern "C" StageControlRequest advance_stage_control(inout StageControlCursor cursor, StageSyntax syntax,
+    inout StageControlFacts facts, address context, cfn<u32,address,StageControlAction,u32,u64,inout<StageControlFacts>> apply)
+    on cpu requires nonzero(apply);
 
 struct EnvironmentCursor {u64 index;u64 part;u32 phase;};
 struct RootEnvironmentFacts {u64 roots;u64 components;u32 kind;};
@@ -495,15 +518,20 @@ enum ParallelRelationsNeed:u32 {Relation=0;Prove=1;Complete=2;};
 struct ParallelRelationsStep {EnvironmentCursor cursor;ParallelRelationsNeed need;};
 extern "C" ParallelRelationsStep parallel_relations_step(EnvironmentCursor state,u64 relations) on cpu;
 
-struct StageSequenceFacts {u32 present;u32 returned;};
-enum StageSequenceNeed:u32 {Next=0;Begin=1;Dispatch=2;Outputs=3;Complete=4;};
-struct StageSequenceStep {LocalCursor cursor;StageSequenceNeed need;};
-extern "C" StageSequenceStep stage_sequence_step(LocalCursor state,StageSequenceFacts facts) on cpu;
-struct StageExpressionCursor {u32 phase;u32 custom;u32 flags;};
-struct StageExpressionFacts {u32 missing;u32 unique;};
-enum StageExpressionNeed:u32 {Resolve=0;BeginSegment=1;Clear=2;Sort=3;Compact=4;Reduce=5;SegmentedReduce=6;Scan=7;SegmentedScan=8;CustomReduce=9;CustomScan=10;CustomSegmentedScan=11;CustomSegmentedReduce=12;CallPrepare=13;CallExecute=14;ResetBoundary=15;ResetFirst=16;Invalid=17;Unknown=18;Complete=19;};
-struct StageExpressionStep {StageExpressionCursor cursor;StageExpressionNeed need;Text name;Slice arguments;Slice types;CollectiveOperator operation;};
-extern "C" StageExpressionStep stage_expression_step(StageExpressionCursor state,SignatureNode source,StageExpressionFacts facts) on cpu;
+enum StageExpressionPhase:u32 { Start=0; Custom=1; Prepared=2; Executed=3; };
+struct StageExpressionState { StageExpressionPhase phase; u32 custom_map; };
+enum StageExpressionAction:u32 {
+    Resolve=0; BeginSegment=1; Clear=2; Sort=3; Compact=4; Reduce=5; SegmentedReduce=6;
+    Scan=7; SegmentedScan=8; ResetBoundary=9; ResetFirst=10;
+};
+enum StageExpressionNeed:u32 {
+    CustomReduce=0; CustomScan=1; CustomSegmentedScan=2; CustomSegmentedReduce=3;
+    CallPrepare=4; CallExecute=5; Invalid=6; Unknown=7; Failed=8; Complete=9;
+};
+struct StageExpressionSyntax { Text name; Slice arguments; Optional<Slice> types; };
+extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionState state, SignatureNode source,
+    address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)
+    on cpu requires nonzero(apply);
 
 enum ValueKernelError:u32 {Valid=0;Missing=1;Reference=2;};
 struct ValueKernelSource {ValueKernelError error;u32 explicit;u64 reference;Text name;Slice captures;Slice types;};
