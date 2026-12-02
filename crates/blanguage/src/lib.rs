@@ -39,7 +39,7 @@ mod optimize;
 #[cfg(feature = "compiler")]
 mod parser;
 #[cfg(feature = "compiler")]
-mod parallel;
+pub(crate) use compiler::parallel;
 pub mod resource;
 pub mod spirv;
 mod builtin_types;

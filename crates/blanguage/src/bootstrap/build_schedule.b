@@ -202,17 +202,25 @@ extern "C" void compile_resource_images(u64 count,address context,ResourceHost h
     free(programs);
 }
 
+void finish_batch_order(address order) on cpu {
+    let done=unsafe_handle(unsafe_position<BatchOrder>(order).done);
+    if(done!=unsafe_handle(0u64)){finish_jobserver_batch(done);}
+}
+
 extern "C" BatchClaim claim_batch(address order) on cpu {
     let ordinal=unsafe_position<BatchOrder>(order).claimed;
     let claimed=ordinal+1u64;
     unsafe_position<BatchOrder>(order).claimed=claimed;
-    return BatchClaim(ordinal,u32(claimed==unsafe_position<BatchOrder>(order).limit));
+    bool last=claimed==unsafe_position<BatchOrder>(order).limit;
+    if(last){finish_batch_order(order);}
+    return BatchClaim(ordinal,u32(last));
 }
 
 extern "C" u32 stop_batch(address order) on cpu {
     let claimed=unsafe_position<BatchOrder>(order).claimed;
     let pending=claimed!=unsafe_position<BatchOrder>(order).limit;
     unsafe_position<BatchOrder>(order).limit=claimed;
+    if(pending){finish_batch_order(order);}
     return u32(pending);
 }
 
@@ -337,4 +345,33 @@ extern "C" u32 acquire_jobserver_permit(handle semaphore) on cpu {
 
 extern "C" void release_jobserver_permit(handle semaphore) on cpu {
     ReleaseSemaphore(semaphore,i32(1),address());
+}
+
+
+bool batch_has_work(address context,cfn<BatchBounds,address> bounds) on cpu requires nonzero(bounds) {
+    let remaining=bounds(context);
+    return remaining.claimed<remaining.limit;
+}
+
+extern "C" u32 launch_batch(BatchScope scope,address context,BatchLaunchHost host) on cpu
+ requires nonzero(host.bounds) requires nonzero(host.spawn) {
+    bool inherited=scope.done!=unsafe_handle(0u64);
+    u64 started=0u64;
+    while(inherited||started<scope.local){
+        if(!batch_has_work(context,host.bounds)){break;}
+        if(inherited){
+            let permit=wait_jobserver_batch(scope.done,scope.semaphore);
+            if(permit.status!=0){return permit.status;}
+            if(permit.acquired==0){break;}
+            if(!batch_has_work(context,host.bounds)){
+                release_jobserver_permit(scope.semaphore);
+                break;
+            }
+        }
+        // A successful wait gives the original Worker ownership of this permit.
+        // The spawn receiver consumes the permit even when thread creation fails.
+        if(host.spawn(context,scope.semaphore)==0){break;}
+        started+=1u64;
+    }
+    return 0;
 }

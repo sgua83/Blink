@@ -50,7 +50,7 @@ extern "C" void compile_resource_images(u64 count,address context,ResourceHost h
  requires nonzero(host.describe) requires nonzero(host.compile_cpu) requires nonzero(host.prepare_gpu)
  requires nonzero(host.compile_gpu) requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu);
 
-struct BatchOrder { u64 claimed; u64 limit; u64 failure; };
+struct BatchOrder { u64 claimed; u64 limit; u64 failure; u64 done; };
 struct BatchClaim { u64 ordinal; u32 last; };
 struct BatchFailure { u32 stop; u32 retain; };
 
@@ -73,3 +73,13 @@ extern "C" void finish_jobserver_batch(handle event) on cpu;
 extern "C" JobserverWait wait_jobserver_batch(handle event,handle semaphore) on cpu;
 extern "C" u32 acquire_jobserver_permit(handle semaphore) on cpu;
 extern "C" void release_jobserver_permit(handle semaphore) on cpu;
+
+
+struct BatchScope { u64 local; handle done; handle semaphore; };
+struct BatchBounds { u64 claimed; u64 limit; };
+struct BatchLaunchHost {
+ cfn<BatchBounds,address> bounds;
+ cfn<u32,address,handle> spawn;
+};
+extern "C" u32 launch_batch(BatchScope scope,address context,BatchLaunchHost host) on cpu
+ requires nonzero(host.bounds) requires nonzero(host.spawn);
