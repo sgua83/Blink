@@ -3,6 +3,7 @@ import bootstrap.ast_storage;
 import bootstrap.signatures;
 import codec.number_text;
 import bootstrap.generic_bindings;
+import codec.value_format;
 
 // The B traversal retains one cursor per active native frame.
 // A shape request leaves the whole walk at the original World query.
@@ -39,14 +40,18 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
 
 // parameters is present only for a cfn signature. returned remains a runtime
 // output name only in initialized/cleanup conditions, as in the source contract.
-extern "C" void condition(SignatureNode source, BindingView bindings, Optional<u64> parameters, u32 output,
-    address context, cfn<void,address,ConditionNode> construct) on cpu requires nonzero(construct);
 
-extern "C" void predicate(SignatureNode source, Optional<u64> parameters, address context,
-    cfn<void,address,u64> reserve,
-    cfn<void,address,ConditionRef,ConditionRef> append_interval,
-    cfn<void,address,PredicateNode,u32> construct) on cpu
-    requires nonzero(reserve) requires nonzero(append_interval) requires nonzero(construct);
+struct SourceContractHost {
+    cfn<ConditionFields,address,ConditionTag> condition;
+    cfn<PredicateFields,address,PredicateTag> predicate;
+    cfn<void,address,address,u64> text;
+    cfn<Interval,address> interval;
+    cfn<void,address,u64> reserve;
+    cfn<void,address,u32,u32> access;
+};
+extern "C" void predicate(SignatureNode source,BindingView bindings,Optional<u64> parameters,address target,SourceContractHost host) on cpu
+    requires nonzero(host.condition) requires nonzero(host.predicate) requires nonzero(host.text)
+    requires nonzero(host.interval) requires nonzero(host.reserve) requires nonzero(host.access);
 
 extern "C" bool runtime_contract(SignatureNode source, BindingView bindings) on cpu;
 

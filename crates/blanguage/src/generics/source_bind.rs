@@ -53,14 +53,9 @@ unsafe extern "C" {
     fn bind_source(
         context: *mut c_void, storage: wire::StorageView, bindings: BindingView<'_>, resolved: u32, host: BindingHost,
     ) -> BindingRequest;
-    #[link_name="bootstrap.source_bind::condition"]
-    fn condition_b(source:wire::SignatureNode,bindings:BindingView<'_>,parameters:wire::Optional<u64>,output:u32,context:*mut c_void,
-        construct:unsafe extern "C" fn(*mut c_void,wire::ConditionNode));
     #[link_name="bootstrap.source_bind::predicate"]
-    fn predicate_b(source:wire::SignatureNode,parameters:wire::Optional<u64>,context:*mut c_void,
-        reserve:unsafe extern "C" fn(*mut c_void,u64),
-        append_interval:unsafe extern "C" fn(*mut c_void,wire::ConditionRef,wire::ConditionRef),
-        construct:unsafe extern "C" fn(*mut c_void,wire::PredicateNode,u32));
+    fn predicate_b(source:wire::SignatureNode,bindings:BindingView<'_>,parameters:wire::Optional<u64>,
+        target:*mut c_void,host:SourceContractHost);
     #[link_name="bootstrap.source_bind::runtime_contract"]
     fn runtime_contract_b(source:wire::SignatureNode,bindings:BindingView<'_>)->bool;
 }
@@ -226,70 +221,37 @@ pub(super) async fn arguments(
     Ok(unsafe { world.call(work.bind(world)).await }?.arguments)
 }
 
-struct ConditionFrame<'a> {
-    source:syntax::SourceView<'a>,bindings:BindingView<'a>,
-    parameters:wire::Optional<u64>,output:u32,result:MaybeUninit<OutputCondition>,
+
+#[repr(C)]
+struct SourceContractHost {
+    condition: unsafe extern "C" fn(*mut c_void, crate::codec::ConditionTag) -> crate::codec::ConditionFields,
+    predicate: unsafe extern "C" fn(*mut c_void, crate::codec::PredicateTag) -> crate::codec::PredicateFields,
+    text: unsafe extern "C" fn(*mut c_void, *const u8, u64),
+    interval: unsafe extern "C" fn(*mut c_void) -> crate::codec::IntervalSlots,
+    reserve: unsafe extern "C" fn(*mut c_void, u64),
+    access: unsafe extern "C" fn(*mut c_void, u32, Access),
 }
-unsafe extern "C" fn construct_condition(raw:*mut c_void,node:wire::ConditionNode) {
-    let f=unsafe{&mut *raw.cast::<ConditionFrame<'_>>()};
-    // The descriptor is selected by B. Native construction lends each actual
-    // child destination back to the same B binder; no Rust source walk remains.
-    let child=|reference:wire::ConditionRef|condition(f.source,f.bindings,reference,f.parameters,f.output);
-    let text=|value|f.source.text(value).to_owned();
-    let value=match node {
-        wire::ConditionNode::Name(v)=>OutputCondition::Name(text(v)),
-        wire::ConditionNode::Number(v)=>OutputCondition::Number(text(v)),
-        wire::ConditionNode::Bool(v)=>OutputCondition::Bool(v!=0),
-        wire::ConditionNode::StaticU32(v)=>OutputCondition::StaticU32(v),
-        wire::ConditionNode::Member(v)=>OutputCondition::Member(Box::new(child(v.base)),text(v.field)),
-        wire::ConditionNode::Unary(v)=>OutputCondition::Unary(text(v.operation),Box::new(child(v.value))),
-        wire::ConditionNode::Binary(v)=>OutputCondition::Binary(text(v.operation),Box::new(child(v.left)),Box::new(child(v.right))),
-    };
-    f.result.write(value);
-}
-fn condition(source:syntax::SourceView<'_>,bindings:BindingView<'_>,reference:wire::ConditionRef,
-    parameters:wire::Optional<u64>,output:u32)->OutputCondition {
-    let mut frame=ConditionFrame{source,bindings,parameters,output,result:MaybeUninit::uninit()};
-    unsafe{condition_b(wire::SignatureNode{storage:source.storage(),offset:reference.offset},bindings,parameters,output,
-        (&mut frame as *mut ConditionFrame<'_>).cast(),construct_condition);
-        frame.result.assume_init()}
-}
-struct PredicateFrame<'a> {
-    source:syntax::SourceView<'a>,bindings:BindingView<'a>,parameters:wire::Optional<u64>,
-    intervals:Vec<(OutputCondition,OutputCondition)>,result:MaybeUninit<ContractPredicate>,
-}
-unsafe extern "C" fn reserve_intervals(raw:*mut c_void,count:u64) {
-    unsafe{&mut *raw.cast::<PredicateFrame<'_>>()}.intervals.reserve(count as usize);
-}
-unsafe extern "C" fn append_interval(raw:*mut c_void,lower:wire::ConditionRef,upper:wire::ConditionRef) {
-    let f=unsafe{&mut *raw.cast::<PredicateFrame<'_>>()};
-    f.intervals.push((condition(f.source,f.bindings,lower,f.parameters,0),condition(f.source,f.bindings,upper,f.parameters,0)));
-}
-unsafe extern "C" fn construct_predicate(raw:*mut c_void,node:wire::PredicateNode,output:u32) {
-    let f=unsafe{&mut *raw.cast::<PredicateFrame<'_>>()};
-    let text=|value|f.source.text(value).to_owned();
-    let child=|reference|condition(f.source,f.bindings,reference,f.parameters,output);
-    let value=match node {
-        wire::PredicateNode::Prefix(v)=>ContractPredicate::Prefix{data:text(v.data),count:text(v.count),field:text(v.field)},
-        wire::PredicateNode::Nonzero(v)=>ContractPredicate::Nonzero(text(v)),
-        wire::PredicateNode::Nonempty(v)=>ContractPredicate::Nonempty(text(v)),
-        wire::PredicateNode::Contiguous(v)=>ContractPredicate::Contiguous(text(v)),
-        wire::PredicateNode::Memory(v)=>ContractPredicate::Memory((v.present!=0).then_some(v.value)),
-        wire::PredicateNode::Index(v)=>ContractPredicate::Index{value:text(v.value),resource:text(v.resource)},
-        wire::PredicateNode::Range(v)=>ContractPredicate::Range{value:text(v.value),intervals:mem::take(&mut f.intervals)},
-        wire::PredicateNode::SameLength(v)=>ContractPredicate::SameLength{left:text(v.left),right:text(v.right)},
-        wire::PredicateNode::Initialized(v)=>ContractPredicate::Initialized{value:text(v.value),condition:child(v.condition)},
-        wire::PredicateNode::Cleanup(v)=>ContractPredicate::Cleanup{value:text(v.value),condition:child(v.condition)},
-    };
-    f.result.write(value);
-}
+
 fn predicate(source:syntax::SourceView<'_>,bindings:BindingView<'_>,reference:wire::PredicateRef,
     parameters:wire::Optional<u64>)->ContractPredicate {
-    let mut frame=PredicateFrame{source,bindings,parameters,intervals:Vec::new(),result:MaybeUninit::uninit()};
-    unsafe{predicate_b(wire::SignatureNode{storage:source.storage(),offset:reference.offset},parameters,
-        (&mut frame as *mut PredicateFrame<'_>).cast(),reserve_intervals,append_interval,construct_predicate);
-        frame.result.assume_init()}
+    unsafe extern "C" fn text(slot:*mut c_void,bytes:*const u8,count:u64){
+        let bytes=unsafe{std::slice::from_raw_parts(bytes,count as usize)};
+        unsafe{*slot.cast::<String>()=std::str::from_utf8_unchecked(bytes).to_owned()};
+    }
+    unsafe extern "C" fn reserve(slot:*mut c_void,count:u64){
+        unsafe{&mut *slot.cast::<Vec<(OutputCondition,OutputCondition)>>()}.reserve(count as usize);
+    }
+    unsafe extern "C" fn access(slot:*mut c_void,present:u32,value:Access){
+        unsafe{*slot.cast::<Option<Access>>()=(present!=0).then_some(value)};
+    }
+    let host=SourceContractHost{condition:crate::codec::condition_fields,predicate:crate::codec::predicate_fields,
+        text,interval:crate::codec::append_interval,reserve,access};
+    let mut value=ContractPredicate::Memory(None);
+    unsafe{predicate_b(wire::SignatureNode{storage:source.storage(),offset:reference.offset},bindings,parameters,
+        std::ptr::from_mut(&mut value).cast(),host)};
+    value
 }
+
 pub(super) fn contract(contract:syntax::Contract,bindings:BindingView<'_>)->Option<FunctionContract> {
     let source=contract.source_view();
     if !unsafe{runtime_contract_b(contract.signature_node(),bindings)} {return None;}

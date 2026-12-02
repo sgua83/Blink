@@ -134,57 +134,124 @@ extern "C" BindingRequest bind_source(address context,StorageView storage,Bindin
     }
 }
 
-extern "C" void condition(SignatureNode source, BindingView bindings, Optional<u64> parameters, u32 output,
-    address context, cfn<void,address,ConditionNode> construct) on cpu requires nonzero(construct) {
-    ConditionNode node = unsafe_position<ConditionNode>(at(source.storage.nodes, source.offset));
-    match (node) {
-        ConditionNode::Name(name) {
-            NameBytes text = binding_text(source.storage, name);
-            bool local = (output!=0 && text.length==8u64 && word(text.bytes,"returned"))
-                || (parameters.present!=0 && positional_index(text.bytes,text.length)<parameters.value);
-            if (!local) {
-                Optional<u32> bound = bound_value(bindings, text);
-                if (bound.present != 0) { construct(context, ConditionNode::StaticU32(bound.value)); return; }
-            }
-        }
-        ConditionNode::Number(number) {}
-        ConditionNode::Bool(boolean) {}
-        ConditionNode::Member(member) {}
-        ConditionNode::Unary(unary) {}
-        ConditionNode::Binary(binary) {}
-        ConditionNode::StaticU32(number) {}
-    }
-    construct(context, node);
+
+void contract_text(StorageView source,Text text,address target,cfn<void,address,address,u64> copy) on cpu requires nonzero(copy) {
+    NameBytes value=binding_text(source,text);
+    copy(target,value.bytes,value.length);
 }
 
-extern "C" void predicate(SignatureNode source, Optional<u64> parameters, address context,
-    cfn<void,address,u64> reserve,
-    cfn<void,address,ConditionRef,ConditionRef> append_interval,
-    cfn<void,address,PredicateNode,u32> construct) on cpu
-    requires nonzero(reserve) requires nonzero(append_interval) requires nonzero(construct) {
-    PredicateNode node = unsafe_position<PredicateNode>(at(source.storage.nodes, source.offset));
-    u32 output = 0;
-    match (node) {
-        PredicateNode::Range(range) {
-            reserve(context, range.intervals.count);
-            u64 index = 0u64;
-            while (index < range.intervals.count) {
-                IntervalNode interval = unsafe_position<IntervalNode>(at(source.storage.nodes, element(source.storage, range.intervals, index)));
-                append_interval(context, interval.lower, interval.upper);
-                index += 1u64;
+void materialize_condition(StorageView source,u64 offset,BindingView bindings,Optional<u64> parameters,u32 output,
+    address target,SourceContractHost host) on cpu requires nonzero(host.condition) requires nonzero(host.text) {
+    ConditionNode node=unsafe_position<ConditionNode>(at(source.nodes,offset));
+    match(node){
+        ConditionNode::Name(name){
+            NameBytes text=binding_text(source,name);
+            bool local=(output!=0 && text.length==8u64 && word(text.bytes,"returned"))
+                || (parameters.present!=0 && positional_index(text.bytes,text.length)<parameters.value);
+            if(!local){
+                Optional<u32> bound=bound_value(bindings,text);
+                if(bound.present!=0){
+                    ConditionFields fields=host.condition(target,ConditionTag::StaticU32);
+                    unsafe_position<u32>(fields.literal)=bound.value;
+                    return;
+                }
+            }
+            ConditionFields fields=host.condition(target,ConditionTag::Name);
+            host.text(fields.text,text.bytes,text.length);
+        }
+        ConditionNode::Number(number){
+            ConditionFields fields=host.condition(target,ConditionTag::Number);
+            contract_text(source,number,fields.text,host.text);
+        }
+        ConditionNode::Bool(value){
+            ConditionFields fields=host.condition(target,ConditionTag::Bool);
+            unsafe_position<u8>(fields.literal)=u8(value!=0);
+        }
+        ConditionNode::StaticU32(value){
+            ConditionFields fields=host.condition(target,ConditionTag::StaticU32);
+            unsafe_position<u32>(fields.literal)=value;
+        }
+        ConditionNode::Member(member){
+            ConditionFields fields=host.condition(target,ConditionTag::Member);
+            materialize_condition(source,member.base.offset,bindings,parameters,output,fields.a,host);
+            contract_text(source,member.field,fields.text,host.text);
+        }
+        ConditionNode::Unary(unary){
+            ConditionFields fields=host.condition(target,ConditionTag::Unary);
+            contract_text(source,unary.operation,fields.text,host.text);
+            materialize_condition(source,unary.value.offset,bindings,parameters,output,fields.a,host);
+        }
+        ConditionNode::Binary(binary){
+            ConditionFields fields=host.condition(target,ConditionTag::Binary);
+            contract_text(source,binary.operation,fields.text,host.text);
+            materialize_condition(source,binary.left.offset,bindings,parameters,output,fields.a,host);
+            materialize_condition(source,binary.right.offset,bindings,parameters,output,fields.b,host);
+        }
+    }
+}
+
+extern "C" void predicate(SignatureNode source,BindingView bindings,Optional<u64> parameters,address target,SourceContractHost host) on cpu
+    requires nonzero(host.condition) requires nonzero(host.predicate) requires nonzero(host.text)
+    requires nonzero(host.interval) requires nonzero(host.reserve) requires nonzero(host.access)
+{
+    PredicateNode node=unsafe_position<PredicateNode>(at(source.storage.nodes,source.offset));
+    match(node){
+        PredicateNode::Prefix(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Prefix);
+            contract_text(source.storage,value.data,fields.first,host.text);
+            contract_text(source.storage,value.count,fields.second,host.text);
+            contract_text(source.storage,value.field,fields.third,host.text);
+        }
+        PredicateNode::Nonzero(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Nonzero);
+            contract_text(source.storage,value,fields.first,host.text);
+        }
+        PredicateNode::Nonempty(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Nonempty);
+            contract_text(source.storage,value,fields.first,host.text);
+        }
+        PredicateNode::Contiguous(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Contiguous);
+            contract_text(source.storage,value,fields.first,host.text);
+        }
+        PredicateNode::Memory(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Memory);
+            host.access(fields.access,value.present,value.value);
+        }
+        PredicateNode::Index(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Index);
+            contract_text(source.storage,value.value,fields.first,host.text);
+            contract_text(source.storage,value.resource,fields.second,host.text);
+        }
+        PredicateNode::Range(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Range);
+            contract_text(source.storage,value.value,fields.first,host.text);
+            host.reserve(fields.intervals,value.intervals.count);
+            u64 index=0u64;
+            while(index<value.intervals.count){
+                IntervalNode interval=unsafe_position<IntervalNode>(at(source.storage.nodes,element(source.storage,value.intervals,index)));
+                Interval row=host.interval(fields.intervals);
+                materialize_condition(source.storage,interval.lower.offset,bindings,parameters,0,row.lower,host);
+                materialize_condition(source.storage,interval.upper.offset,bindings,parameters,0,row.upper,host);
+                index+=1u64;
             }
         }
-        PredicateNode::Initialized(conditional) { output = 1; }
-        PredicateNode::Cleanup(conditional) { output = 1; }
-        PredicateNode::Prefix(prefix) {}
-        PredicateNode::Nonzero(name) {}
-        PredicateNode::Nonempty(name) {}
-        PredicateNode::Index(index) {}
-        PredicateNode::Contiguous(name) {}
-        PredicateNode::SameLength(pair) {}
-        PredicateNode::Memory(access) {}
+        PredicateNode::SameLength(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::SameLength);
+            contract_text(source.storage,value.left,fields.first,host.text);
+            contract_text(source.storage,value.right,fields.second,host.text);
+        }
+        PredicateNode::Initialized(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Initialized);
+            contract_text(source.storage,value.value,fields.first,host.text);
+            materialize_condition(source.storage,value.condition.offset,bindings,parameters,1,fields.condition,host);
+        }
+        PredicateNode::Cleanup(value){
+            PredicateFields fields=host.predicate(target,PredicateTag::Cleanup);
+            contract_text(source.storage,value.value,fields.first,host.text);
+            materialize_condition(source.storage,value.condition.offset,bindings,parameters,1,fields.condition,host);
+        }
     }
-    construct(context, node, output);
 }
 
 extern "C" bool runtime_contract(SignatureNode source, BindingView bindings) on cpu {
