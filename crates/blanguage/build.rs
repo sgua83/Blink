@@ -158,7 +158,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "aggregate_proof" => &["aggregate_positions", "clause_storage", "fact_key", "proof_facts", "proof_origins", "ownership_position"],
                 "value_proof_capture" => &["fact_key", "proof_facts", "proof_origins", "scalar_fold"],
                 "branch_refinement" => &["proof_facts", "proof_origins", "condition_graph", "fact_key", "output_bindings", "scalar_fold", "builtin_type"],
-                "prefix_facts" => &["proof_facts", "condition_graph", "common_facts", "proof_origins", "shared_type_layout", "type_layout", "names", "clause_storage", "fact_key", "scalar_fold", "scalar_ranges", "proof_origins", "condition_slots"],
+                "prefix_facts" => &["proof_facts", "condition_graph", "common_facts", "proof_origins", "shared_type_layout", "type_layout", "names", "clause_storage", "fact_key", "scalar_fold", "scalar_ranges", "condition_slots"],
                 "ownership_position" => &["fact_key"],
                 "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts"],
