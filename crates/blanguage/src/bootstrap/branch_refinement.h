@@ -1,5 +1,6 @@
 module bootstrap.branch_refinement;
 import bootstrap.condition_graph;
+import bootstrap.fact_key;
 
 enum BranchBindingKind:u32 { End=0; Skip=1; Typed=2; Eligible=3; };
 struct BranchBinding { BranchBindingKind kind; address ty; usize count; };
@@ -16,20 +17,33 @@ extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost hos
     requires nonzero(host.next) requires nonzero(host.scalar) requires nonzero(host.solve)
     requires nonzero(host.publish) requires nonzero(host.apply);
 
+struct ProofColumnSpan { address records; usize width; };
+struct ProofScalarRows { address records; usize stride; };
+enum SparseProofColumn:u32 { Ranges=0; Nonzero=1; Domains=2; };
+struct SparseProofColumns {
+    address owner;
+    ProofColumnSpan ranges;
+    ProofColumnSpan nonzero;
+    ProofColumnSpan domains;
+    address conditions;
+};
+address sparse_proof_domain(address columns,usize component) on cpu;
+u32 sparse_proof_scalar(ProofScalarRows rows,usize component) on cpu;
+extern "C" void bind_sparse_proof_domain(address columns,usize component,address domain,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow);
+extern "C" void refine_sparse_proof_fact(address columns,usize component,u32 scalar,FactView fact,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow);
+
 enum BranchProofMode:u32 { Existing=0; Registers=1; Length=2; };
 struct BranchProofInput {
-    address context;
     address origins;
     address registers;
     usize width;
     BranchProofMode mode;
+    ProofScalarRows scalars;
 };
-struct BranchProofComponent { address context; u32 scalar; };
-extern "C" void refine_branch_proof(BranchProofInput input, BranchSolution solution,
-    cfn<BranchProofComponent,address,usize> prepare, ProofRefinementHost host) on cpu
-    requires nonzero(prepare) requires nonzero(host.domains.describe) requires nonzero(host.domains.nonzero)
-    requires nonzero(host.domains.bounded) requires nonzero(host.domains.retain)
-    requires nonzero(host.deny) requires nonzero(host.range);
+extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution solution,address columns,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow);
 
 struct BranchIndexRange { u32 lower; u32 upper; };
 extern "C" BranchIndexRange refine_branch_position(BranchSolution solution, usize register,

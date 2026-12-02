@@ -1,5 +1,6 @@
 module bootstrap.prefix_facts;
 import bootstrap.proof_origins;
+import bootstrap.branch_refinement;
 import bootstrap.condition_slots;
 import bootstrap.fact_key;
 import bootstrap.scalar_fold;
@@ -1787,16 +1788,16 @@ bool integer_scope_scalar(address scalar) on cpu {
     return kind == 0 || kind == 1;
 }
 
-void narrow_scope_casts(ScopeProofComponent component, address facts, ProofDomainHost host) on cpu
-    requires nonzero(host.describe) requires nonzero(host.nonzero)
-    requires nonzero(host.bounded) requires nonzero(host.retain) {
-    if (component.domains == address()) { return; }
+void narrow_scope_casts(address columns,usize component,address facts,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
+    let domains=sparse_proof_domain(columns,component);
+    if(domains==address()){return;}
     OrderedTree selected = OrderedTree(address(), 0u64, 0u64, 0u64);
     address result = address_of(selected);
-    FactCursor cursor = domain_tree_cursor(component.domains);
+    FactCursor cursor = domain_tree_cursor(domains);
     let sets = array<address,1>(facts);
     while (true) {
-        let domain = domain_tree_next(component.domains, address_of(cursor), 0);
+        let domain = domain_tree_next(domains, address_of(cursor), 0);
         if (domain == address()) { break; }
         let cast = inspect_common_range(domain);
         if (cast.identity == address()) { continue; }
@@ -1817,22 +1818,19 @@ void narrow_scope_casts(ScopeProofComponent component, address facts, ProofDomai
     while (true) {
         let domain = domain_tree_next(result, address_of(cursor), 0);
         if (domain == address()) { break; }
-        bind_proof_domain(component.context, domain, host);
+        bind_sparse_proof_domain(columns,component,domain,grow);
     }
     fact_tree_clear(result);
 }
 
-extern "C" void apply_scope_proof(address context, usize width, address origins, usize origin_count,
-    address facts, cfn<ScopeProofComponent,address,usize> prepare, ProofRefinementHost host) on cpu
-    requires nonzero(prepare) requires nonzero(host.domains.describe) requires nonzero(host.domains.nonzero)
-    requires nonzero(host.domains.bounded) requires nonzero(host.domains.retain)
-    requires nonzero(host.deny) requires nonzero(host.range) {
+extern "C" void apply_scope_proof(ProofScalarRows scalars,usize width,address origins,usize origin_count,
+    address facts,address columns,cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu
+    requires nonzero(grow) {
     usize index = 0u64;
     while (index < width) {
         let i = index;
         index += 1u64;
-        let component = prepare(context, i);
-        narrow_scope_casts(component, facts, host.domains);
+        narrow_scope_casts(columns,i,facts,grow);
         if (i >= origin_count) { continue; }
         let row = origin_row(origins, i);
         FactCursor cursor = fact_tree_cursor(facts);
@@ -1843,7 +1841,7 @@ extern "C" void apply_scope_proof(address context, usize width, address origins,
             if (fact.kind == FactKind::Equal || fact.kind == FactKind::NotEqual
                 || fact.kind == FactKind::Below || fact.kind == FactKind::Predicate) { continue; }
             if (origin_list_contains(row, fact.first)) {
-                refine_proof_fact(component.context, component.scalar, fact, host);
+                refine_sparse_proof_fact(columns,i,sparse_proof_scalar(scalars,i),fact,grow);
             }
         }
     }

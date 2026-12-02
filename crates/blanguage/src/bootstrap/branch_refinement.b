@@ -1,5 +1,6 @@
 module bootstrap.branch_refinement;
 import bootstrap.condition_graph;
+import bootstrap.condition_slots;
 import bootstrap.fact_key;
 import bootstrap.output_bindings;
 import bootstrap.proof_facts;
@@ -63,11 +64,8 @@ bool has_branch_identity(FactView fact) on cpu {
         && fact.kind != FactKind::Below && fact.kind != FactKind::Predicate;
 }
 
-extern "C" void refine_branch_proof(BranchProofInput input, BranchSolution solution,
-    cfn<BranchProofComponent,address,usize> prepare, ProofRefinementHost host) on cpu
-    requires nonzero(prepare) requires nonzero(host.domains.describe) requires nonzero(host.domains.nonzero)
-    requires nonzero(host.domains.bounded) requires nonzero(host.domains.retain)
-    requires nonzero(host.deny) requires nonzero(host.range) {
+extern "C" void refine_branch_proof(BranchProofInput input,BranchSolution solution,address columns,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
     if (input.mode == BranchProofMode::Registers) {
         origin_rows_bind_registers(input.origins, input.registers, input.width, input.width, RegisterOriginOrder::Missing);
     }
@@ -81,8 +79,8 @@ extern "C" void refine_branch_proof(BranchProofInput input, BranchSolution solut
         usize component = 0u64;
         while (component < input.width) {
             if (origin_list_contains(origin_row(input.origins, component), fact.first)) {
-                let target = prepare(input.context, input.mode == BranchProofMode::Length ? 0u64 : component);
-                refine_proof_fact(target.context, target.scalar, fact, host);
+                let target = input.mode == BranchProofMode::Length ? 0u64 : component;
+                refine_sparse_proof_fact(columns,target,sparse_proof_scalar(input.scalars,target),fact,grow);
                 if (input.mode == BranchProofMode::Length) { break; }
             }
             component += 1u64;
@@ -181,4 +179,97 @@ void bind_proof_domain_columns(ProofDomainColumns columns,address domain) on cpu
     let context=unsafe_address(address_bits(address_of(columns)));
     bind_proof_domain(context,domain,ProofDomainHost(c_function(describe_proof_domain),
         c_function(nonzero_proof_column),c_function(bound_proof_column),c_function(retain_proof_domain)));
+}
+
+address proof_column_position(address records,usize component,usize stride) on cpu {
+    return unsafe_address(address_bits(records)+component*stride);
+}
+
+address sparse_proof_domain(address columns,usize component) on cpu {
+    let domains=unsafe_position<SparseProofColumns>(columns).domains;
+    return component<domains.width ? proof_column_position(domains.records,component,size_of<OrderedTree>()) : address();
+}
+
+u32 sparse_proof_scalar(ProofScalarRows rows,usize component) on cpu {
+    return u32(unsafe_position<u8>(proof_column_position(rows.records,component,rows.stride)));
+}
+
+enum ProofRangeUpdate:u32 { None=0; Clip=1; Bound=2; };
+struct SparseProofUpdate {
+    address domain;
+    ProofRangeUpdate range;
+    u64 lower;
+    u64 upper;
+    bool nonzero;
+    u32 deny_branch;
+};
+
+extern "C" void request_proof_nonzero(address update) on cpu {
+    unsafe_position<SparseProofUpdate>(update).nonzero=true;
+}
+
+extern "C" void request_proof_bound(address update,u64 limit) on cpu {
+    unsafe_position<SparseProofUpdate>(update).range=ProofRangeUpdate::Bound;
+    unsafe_position<SparseProofUpdate>(update).upper=limit;
+}
+
+extern "C" void request_proof_domain(address update,address domain) on cpu {
+    unsafe_position<SparseProofUpdate>(update).domain=domain;
+}
+
+extern "C" void request_proof_condition_denial(address update,u32 branch) on cpu {
+    unsafe_position<SparseProofUpdate>(update).deny_branch=branch+1;
+}
+
+extern "C" void request_proof_clip(address update,u64 lower,u64 upper) on cpu {
+    unsafe_position<SparseProofUpdate>(update).range=ProofRangeUpdate::Clip;
+    unsafe_position<SparseProofUpdate>(update).lower=lower;
+    unsafe_position<SparseProofUpdate>(update).upper=upper;
+}
+
+ProofDomainHost sparse_domain_actions() on cpu {
+    return ProofDomainHost(c_function(describe_proof_domain),c_function(request_proof_nonzero),
+        c_function(request_proof_bound),c_function(request_proof_domain));
+}
+
+void apply_sparse_proof_update(address storage,usize component,SparseProofUpdate update,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
+    SparseProofColumns columns=unsafe_position<SparseProofColumns>(storage);
+    let width=component+1u64;
+    if(update.range!=ProofRangeUpdate::None){
+        if(columns.ranges.width<width){columns.ranges=grow(columns.owner,SparseProofColumn::Ranges,width);}
+        let range=proof_column_position(columns.ranges.records,component,size_of<ProofRangeStorage>());
+        if(update.range==ProofRangeUpdate::Bound){bound_proof_range(range,update.upper);}
+        else{restrict_proof_range(range,update.lower,update.upper);}
+    }
+    if(update.nonzero){
+        if(columns.nonzero.width<width){columns.nonzero=grow(columns.owner,SparseProofColumn::Nonzero,width);}
+        unsafe_position<u8>(proof_column_position(columns.nonzero.records,component,1u64))=u8(1);
+    }
+    if(update.domain!=address()){
+        if(columns.domains.width<width){columns.domains=grow(columns.owner,SparseProofColumn::Domains,width);}
+        domain_tree_insert(proof_column_position(columns.domains.records,component,size_of<OrderedTree>()),update.domain);
+    }
+    if(update.deny_branch!=0){
+        if(unsafe_position<OrderedTree>(columns.conditions).count<width){condition_slots_resize(columns.conditions,width);}
+        condition_slots_deny(columns.conditions,component,update.deny_branch-1);
+    }
+    unsafe_position<SparseProofColumns>(storage)=columns;
+}
+
+extern "C" void bind_sparse_proof_domain(address columns,usize component,address domain,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
+    SparseProofUpdate update=SparseProofUpdate(address(),ProofRangeUpdate::None,0u64,0u64,false,0);
+    let target=unsafe_address(address_bits(address_of(update)));
+    bind_proof_domain(target,domain,sparse_domain_actions());
+    apply_sparse_proof_update(columns,component,update,grow);
+}
+
+extern "C" void refine_sparse_proof_fact(address columns,usize component,u32 scalar,FactView fact,
+    cfn<ProofColumnSpan,address,SparseProofColumn,usize> grow) on cpu requires nonzero(grow) {
+    SparseProofUpdate update=SparseProofUpdate(address(),ProofRangeUpdate::None,0u64,0u64,false,0);
+    let target=unsafe_address(address_bits(address_of(update)));
+    refine_proof_fact(target,scalar,fact,ProofRefinementHost(sparse_domain_actions(),
+        c_function(request_proof_condition_denial),c_function(request_proof_clip)));
+    apply_sparse_proof_update(columns,component,update,grow);
 }

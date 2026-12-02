@@ -291,155 +291,119 @@ impl From<&IndexDomain> for ConditionDomain {
 }
 
 #[repr(C)]
-struct ProofDomainView {
-    kind: u32,
-    value: u64,
+struct ProofColumnSpan {
+    records: Slot,
+    width: usize,
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct ProofDomainHost {
-    describe: unsafe extern "C" fn(Borrowed) -> ProofDomainView,
-    nonzero: unsafe extern "C" fn(Slot),
-    bounded: unsafe extern "C" fn(Slot, u64),
-    retain: unsafe extern "C" fn(Slot, Borrowed),
+impl ProofColumnSpan {
+    fn borrow<T>(column: &mut Vec<T>) -> Self {
+        Self { records: column.as_mut_ptr().cast(), width: column.len() }
+    }
 }
 
 #[repr(C)]
-struct ProofRefinementHost {
-    domains: ProofDomainHost,
-    deny: unsafe extern "C" fn(Slot, u32),
-    range: unsafe extern "C" fn(Slot, u64, u64),
+struct ProofScalarRows {
+    records: *const Scalar,
+    stride: usize,
 }
 
-struct Refinement<'a> {
+impl ProofScalarRows {
+    fn borrow(ty: &Ty) -> Self {
+        use std::mem::{offset_of, size_of};
+        let records = ty.components.as_ptr().cast::<u8>().wrapping_add(offset_of!((Scalar, u32), 0));
+        Self { records: records.cast(), stride: size_of::<(Scalar, u32)>() }
+    }
+}
+
+#[allow(dead_code)] // Column codes originate in Blink.
+#[repr(u32)]
+enum SparseProofColumn { Ranges, Nonzero, Domains }
+
+#[repr(C)]
+struct SparseProofColumns {
+    owner: Slot,
+    ranges: ProofColumnSpan,
+    nonzero: ProofColumnSpan,
+    domains: ProofColumnSpan,
+    conditions: *mut ConditionSlots,
+}
+
+type GrowProofColumn = unsafe extern "C" fn(Slot, SparseProofColumn, usize) -> ProofColumnSpan;
+
+struct ProofColumns<'a> {
     ranges: &'a mut Vec<ScalarRanges>,
-    domains: &'a mut Vec<Domains>,
     nonzero: &'a mut Vec<bool>,
+    domains: &'a mut Vec<Domains>,
     conditions: &'a mut ConditionSlots,
-    component: usize,
 }
 
-impl Refinement<'_> {
-    fn range(&mut self) -> &mut ScalarRanges {
-        self.ranges.resize_with(self.ranges.len().max(self.component + 1), ScalarRanges::default);
-        &mut self.ranges[self.component]
+impl ProofColumns<'_> {
+    fn borrow(proof: &mut Proof) -> (&mut super::OriginRows, ProofColumns<'_>) {
+        (&mut proof.origins, ProofColumns {
+            ranges: &mut proof.ranges,
+            nonzero: &mut proof.nonzero,
+            domains: &mut proof.domains,
+            conditions: &mut proof.conditions,
+        })
+    }
+
+    fn columns(&mut self) -> SparseProofColumns {
+        SparseProofColumns {
+            owner: ptr::from_mut(self).cast(),
+            ranges: ProofColumnSpan::borrow(self.ranges),
+            nonzero: ProofColumnSpan::borrow(self.nonzero),
+            domains: ProofColumnSpan::borrow(self.domains),
+            conditions: self.conditions,
+        }
+    }
+}
+
+unsafe extern "C" fn grow_proof_column(context: Slot, column: SparseProofColumn, width: usize) -> ProofColumnSpan {
+    let owner = unsafe { &mut *context.cast::<ProofColumns<'_>>() };
+    match column {
+        SparseProofColumn::Ranges => {
+            owner.ranges.resize_with(width, ScalarRanges::default);
+            ProofColumnSpan::borrow(owner.ranges)
+        }
+        SparseProofColumn::Nonzero => {
+            owner.nonzero.resize(width, false);
+            ProofColumnSpan::borrow(owner.nonzero)
+        }
+        SparseProofColumn::Domains => {
+            owner.domains.resize_with(width, Domains::new);
+            ProofColumnSpan::borrow(owner.domains)
+        }
     }
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.branch_refinement::extend_numeric_proof_domains"]
     pub(super) fn extend_numeric_domains(output: &mut Domains, source: &Domains);
-    #[link_name = "bootstrap.branch_refinement::describe_proof_domain"]
-    fn describe_domain(domain: Borrowed) -> ProofDomainView;
-    #[link_name = "bootstrap.branch_refinement::bound_proof_range"]
-    fn bound_range(range: &mut ScalarRanges, limit: u64);
-    #[link_name = "bootstrap.branch_refinement::restrict_proof_range"]
-    fn clip_range(range: &mut ScalarRanges, lower: u64, upper: u64);
-    #[link_name = "bootstrap.condition_graph::bind_proof_domain"]
-    fn b_bind_proof_domain(context: Slot, domain: Borrowed, host: ProofDomainHost);
-    #[link_name = "bootstrap.condition_graph::refine_proof_fact"]
-    fn b_refine_proof_fact(
-        context: Slot, scalar: u32, fact: Fields, host: ProofRefinementHost,
-    );
+    #[link_name = "bootstrap.branch_refinement::bind_sparse_proof_domain"]
+    fn bind_sparse_domain(columns: &mut SparseProofColumns, component: usize, domain: &IndexDomain, grow: GrowProofColumn);
+    #[link_name = "bootstrap.branch_refinement::refine_sparse_proof_fact"]
+    fn refine_sparse_fact(columns: &mut SparseProofColumns, component: usize, scalar: u32, fact: Fields, grow: GrowProofColumn);
+    #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
+    fn apply_scope_proof(scalars: ProofScalarRows, width: usize, origins: Borrowed, origin_count: usize,
+        facts: &Facts, columns: &mut SparseProofColumns, grow: GrowProofColumn);
 }
-
-unsafe extern "C" fn mark_nonzero(context: Slot) {
-    let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    state.nonzero.resize(state.nonzero.len().max(state.component + 1), false);
-    state.nonzero[state.component] = true;
-}
-
-unsafe extern "C" fn bounded_domain(context: Slot, limit: u64) {
-    let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    unsafe { bound_range(state.range(), limit) };
-}
-
-unsafe extern "C" fn retain_domain(context: Slot, domain: Borrowed) {
-    let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    let domains = &mut state.domains;
-    domains.resize_with(domains.len().max(state.component + 1), Domains::new);
-    domains[state.component].insert(unsafe { *domain.cast::<IndexDomain>() });
-}
-
-unsafe extern "C" fn deny_condition(context: Slot, branch: u32) {
-    let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    let conditions = &mut state.conditions;
-    conditions.resize(conditions.len().max(state.component + 1));
-    conditions.deny(state.component, branch);
-}
-
-unsafe extern "C" fn restrict_range(context: Slot, lower: u64, upper: u64) {
-    let state = unsafe { &mut *context.cast::<Refinement<'_>>() };
-    unsafe { clip_range(state.range(), lower, upper) };
-}
-
-const PROOF_DOMAINS: ProofDomainHost = ProofDomainHost {
-    describe: describe_domain,
-    nonzero: mark_nonzero,
-    bounded: bounded_domain,
-    retain: retain_domain,
-};
 
 pub(super) fn bind_domain(proof: &mut Proof, component: usize, domain: &IndexDomain) {
-    let mut state = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
-        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component };
-    unsafe { b_bind_proof_domain(ptr::from_mut(&mut state).cast(), ptr::from_ref(domain).cast(), PROOF_DOMAINS) };
+    let (_, mut owner) = ProofColumns::borrow(proof);
+    unsafe { bind_sparse_domain(&mut owner.columns(), component, domain, grow_proof_column) };
 }
 
 pub(super) fn refine(proof: &mut Proof, component: usize, scalar: Scalar, fact: &Fact) {
-    let mut state = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
-        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component };
-    unsafe {
-        b_refine_proof_fact(
-            ptr::from_mut(&mut state).cast(), scalar as u32, Fields::from(fact),
-            PROOF_REFINEMENT,
-        );
-    }
-}
-
-
-const PROOF_REFINEMENT: ProofRefinementHost = ProofRefinementHost {
-    domains: PROOF_DOMAINS,
-    deny: deny_condition,
-    range: restrict_range,
-};
-
-#[repr(C)]
-struct ScopeComponent {
-    context: Slot,
-    domains: Borrowed,
-    scalar: u32,
-}
-
-struct Scope<'a> {
-    fields: Refinement<'a>,
-    ty: &'a Ty,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.prefix_facts::apply_scope_proof"]
-    fn apply_scope_proof(context: Slot, width: usize, origins: Borrowed, origin_count: usize,
-        facts: &Facts, prepare: unsafe extern "C" fn(Slot, usize) -> ScopeComponent,
-        host: ProofRefinementHost);
-}
-
-unsafe extern "C" fn prepare_scope(context: Slot, component: usize) -> ScopeComponent {
-    let scope = unsafe { &mut *context.cast::<Scope<'_>>() };
-    scope.fields.component = component;
-    let domains = scope.fields.domains.get(component).map_or(ptr::null(), |value| ptr::from_ref(value).cast());
-    ScopeComponent { context: ptr::from_mut(&mut scope.fields).cast(), domains,
-        scalar: scope.ty.components[component].0 as u32 }
+    let (_, mut owner) = ProofColumns::borrow(proof);
+    unsafe { refine_sparse_fact(&mut owner.columns(), component, scalar as u32, Fields::from(fact), grow_proof_column) };
 }
 
 pub(super) fn apply_scope(proof: &mut Proof, ty: &Ty, facts: &Facts) {
-    let origins = &proof.origins;
-    let fields = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
-        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component: 0 };
-    let mut scope = Scope { fields, ty };
+    let (origins, mut owner) = ProofColumns::borrow(proof);
     unsafe {
-        apply_scope_proof(ptr::from_mut(&mut scope).cast(), ty.components.len(),
-            ptr::from_ref(origins).cast(), origins.len(), facts, prepare_scope, PROOF_REFINEMENT);
+        apply_scope_proof(ProofScalarRows::borrow(ty), ty.components.len(), ptr::from_ref(origins).cast(),
+            origins.len(), facts, &mut owner.columns(), grow_proof_column);
     }
 }
 
@@ -492,17 +456,11 @@ enum BranchProofMode { Existing, Registers, Length }
 
 #[repr(C)]
 struct BranchProofInput {
-    context: Slot,
     origins: *mut super::OriginRows,
     registers: *const usize,
     width: usize,
     mode: BranchProofMode,
-}
-
-#[repr(C)]
-struct BranchProofComponent {
-    context: Slot,
-    scalar: u32,
+    scalars: ProofScalarRows,
 }
 
 #[repr(C)]
@@ -513,8 +471,7 @@ unsafe extern "C" {
     fn b_refine_branch_bindings(input: BranchInputs, host: BranchBindingHost);
     #[link_name = "bootstrap.branch_refinement::refine_branch_proof"]
     fn b_refine_branch_proof(input: BranchProofInput, solution: BranchSolution,
-        prepare: unsafe extern "C" fn(Slot, usize) -> BranchProofComponent,
-        host: ProofRefinementHost);
+        columns: &mut SparseProofColumns, grow: GrowProofColumn);
     #[link_name = "bootstrap.branch_refinement::refine_branch_position"]
     fn b_refine_branch_position(solution: BranchSolution, register: usize,
         prior: BranchIndexRange) -> BranchIndexRange;
@@ -561,13 +518,6 @@ unsafe extern "C" fn publish_branch(path: &mut Clause, facts: &mut Facts) {
     *path = Clause::both(path, &Clause::facts(std::mem::take(facts)));
 }
 
-unsafe extern "C" fn prepare_branch_component(context: Slot, component: usize) -> BranchProofComponent {
-    let scope = unsafe { &mut *context.cast::<Scope<'_>>() };
-    scope.fields.component = component;
-    BranchProofComponent { context: ptr::from_mut(&mut scope.fields).cast(),
-        scalar: scope.ty.components[component].0 as u32 }
-}
-
 fn refine_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], mode: BranchProofMode,
     solution: BranchSolution) {
     let width = match mode {
@@ -585,13 +535,9 @@ pub(super) fn refine_selected(proof: &mut Proof, ty: &Ty, required: &RequiredFac
 
 fn apply_branch_proof(proof: &mut Proof, ty: &Ty, registers: &[usize], width: usize, mode: BranchProofMode,
     solution: BranchSolution) {
-    let origins = &mut proof.origins;
-    let fields = Refinement { ranges: &mut proof.ranges, domains: &mut proof.domains,
-        nonzero: &mut proof.nonzero, conditions: &mut proof.conditions, component: 0 };
-    let mut scope = Scope { fields, ty };
-    let input = BranchProofInput { context: ptr::from_mut(&mut scope).cast(), origins,
-        registers: registers.as_ptr(), width, mode };
-    unsafe { b_refine_branch_proof(input, solution, prepare_branch_component, PROOF_REFINEMENT); }
+    let (origins, mut owner) = ProofColumns::borrow(proof);
+    let input = BranchProofInput { origins, registers: registers.as_ptr(), width, mode, scalars: ProofScalarRows::borrow(ty) };
+    unsafe { b_refine_branch_proof(input, solution, &mut owner.columns(), grow_proof_column); }
 }
 
 unsafe extern "C" fn apply_branch_binding(context: Slot, solution: BranchSolution) {
