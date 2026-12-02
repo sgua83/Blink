@@ -115,20 +115,24 @@ struct ConditionOrderRoots<'a> {
 }
 
 impl<'a> ConditionOrderRoots<'a> {
+    fn guard(path: &'a Clause) -> Self {
+        Self { when_false: None, when_true: path }
+    }
+
     fn cases(value: &'a Condition) -> Self {
         Self { when_false: Some(&value.cases[0]), when_true: &value.cases[1] }
     }
 
     fn relation(value: &'a RelationPath) -> Self {
         match value {
-            RelationPath::Guard(path) => Self { when_false: None, when_true: path },
+            RelationPath::Guard(path) => Self::guard(path),
             RelationPath::Cases(value) => Self::cases(value),
         }
     }
 }
 
-extern "C" fn compare_exclusion(path: &Clause, other: &Clause) -> i32 {
-    unsafe { compare_clause(&path.negate(), other) }
+extern "C" fn negate_guard(path: &Clause) -> Slot {
+    path.negate().into_raw().cast()
 }
 
 unsafe extern "C" {
@@ -140,15 +144,34 @@ unsafe extern "C" {
         output: Slot,
         host: WriteHost,
     );
+    #[link_name = "bootstrap.contract_codec::equal_condition_structure"]
+    fn equal(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> bool;
     #[link_name = "bootstrap.contract_codec::compare_proof_condition"]
     fn compare(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> i32;
     #[link_name = "bootstrap.contract_codec::compare_clause_order"]
     fn compare_clause(left: &Clause, right: &Clause) -> i32;
+    #[link_name = "bootstrap.contract_codec::equal_relation_paths"]
+    fn same_relation(
+        left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>,
+        negate: extern "C" fn(&Clause) -> Slot,
+    ) -> bool;
     #[link_name = "bootstrap.contract_codec::compare_relation_path_order"]
     fn compare_relation(
         left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>,
-        exclusion: extern "C" fn(&Clause, &Clause) -> i32,
+        negate: extern "C" fn(&Clause) -> Slot,
     ) -> i32;
+}
+
+pub(in crate::check::bounds) fn equal_clause(left: &Clause, right: &Clause) -> bool {
+    unsafe { equal(ConditionOrderRoots::guard(left), ConditionOrderRoots::guard(right)) }
+}
+
+pub(in crate::check::bounds) fn equal_condition(left: &Condition, right: &Condition) -> bool {
+    unsafe { equal(ConditionOrderRoots::cases(left), ConditionOrderRoots::cases(right)) }
+}
+
+pub(in crate::check::bounds) fn equal_relation(left: &RelationPath, right: &RelationPath) -> bool {
+    unsafe { same_relation(ConditionOrderRoots::relation(left), ConditionOrderRoots::relation(right), negate_guard) }
 }
 
 pub(in crate::check::bounds) fn order(left: &Condition, right: &Condition) -> std::cmp::Ordering {
@@ -160,7 +183,7 @@ pub(in crate::check::bounds) fn order_clause(left: &Clause, right: &Clause) -> s
 }
 
 pub(in crate::check::bounds) fn order_relation(left: &RelationPath, right: &RelationPath) -> std::cmp::Ordering {
-    unsafe { compare_relation(ConditionOrderRoots::relation(left), ConditionOrderRoots::relation(right), compare_exclusion) }.cmp(&0)
+    unsafe { compare_relation(ConditionOrderRoots::relation(left), ConditionOrderRoots::relation(right), negate_guard) }.cmp(&0)
 }
 
 pub(in crate::check::bounds) fn write_borrowed(conditions:Conditions<'_>,writer:&mut Writer){

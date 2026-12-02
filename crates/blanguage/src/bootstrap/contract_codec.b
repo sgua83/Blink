@@ -791,19 +791,20 @@ i32 compare_fact_sequence(address left,address right) on cpu {
     u64 right_count = unsafe_position<OrderedTree>(right).count;
     i32 count_order = compare_condition_index(left_count,right_count);
     if (count_order != 0) { return count_order; }
-    if (fact_tree_compare(left,right) == 0) { return i32(0); }
     FactCursor left_cursor = fact_tree_cursor(left);
     FactCursor right_cursor = fact_tree_cursor(right);
-    FactWire a = FactWire(array<u8,FACT_WIRE_BYTES>(u8(0)),0u64);
-    FactWire b = a;
     u64 index = 0u64;
     while (index < left_count) {
-        a.length = 0u64;
-        b.length = 0u64;
-        numeric_write_fact(fact_tree_next(left,address_of(left_cursor),0), address_of(a), c_function(append_fact_wire));
-        numeric_write_fact(fact_tree_next(right,address_of(right_cursor),0), address_of(b), c_function(append_fact_wire));
-        i32 order = compare_fact_wire(address_of(a),address_of(b));
-        if (order != 0) { return order; }
+        let first = fact_tree_next(left, address_of(left_cursor), 0);
+        let second = fact_tree_next(right, address_of(right_cursor), 0);
+        if (order_fact<0>(first, second) != 0) {
+            FactWire a = FactWire(array<u8,FACT_WIRE_BYTES>(u8(0)), 0u64);
+            FactWire b = a;
+            numeric_write_fact(first, address_of(a), c_function(append_fact_wire));
+            numeric_write_fact(second, address_of(b), c_function(append_fact_wire));
+            i32 order = compare_fact_wire(address_of(a), address_of(b));
+            if (order != 0) { return order; }
+        }
         index += 1u64;
     }
     return i32(0);
@@ -840,51 +841,140 @@ i32 compare_canonical_conditions(ConditionOrderRoots left,ConditionOrderRoots ri
      condition_node_index(right_graph,address_bits(unsafe_position<address>(right.when_true))));
 }
 
+struct ConditionNumberRoots {
+    address first;
+    address second;
+    address third;
+    address fourth;
+};
+
 extern "C" address next_condition_order_root(address context) on cpu {
-    let roots = unsafe_position<ConditionOrderRoots>(context);
-    unsafe_position<ConditionOrderRoots>(context) = ConditionOrderRoots(roots.when_true,address());
-    return roots.when_false;
+    let roots = unsafe_position<ConditionNumberRoots>(context);
+    unsafe_position<ConditionNumberRoots>(context) =
+        ConditionNumberRoots(roots.second, roots.third, roots.fourth, address());
+    return roots.first;
 }
 
-void number_condition_order(address graph,ConditionOrderRoots roots) on cpu {
-    ConditionOrderRoots remaining = roots;
-    TraversalStack pending = TraversalStack(address(),0u64,0u64);
-    clause_postorder_start(pending,address_of(remaining),c_function(next_condition_order_root));
-    condition_node_ids(address_of(pending),graph,0);
+void number_condition_roots(address graph, ConditionNumberRoots roots) on cpu {
+    TraversalStack pending = TraversalStack(address(), 0u64, 0u64);
+    clause_postorder_start(pending, address_of(roots), c_function(next_condition_order_root));
+    condition_node_ids(address_of(pending), graph, 0);
     traversal_stack_drop(pending);
 }
 
-extern "C" i32 compare_proof_condition(ConditionOrderRoots left,ConditionOrderRoots right) on cpu {
+enum ConditionMatch : u32 { Unnumbered = 0; Equal = 1; Different = 2; };
+
+ConditionMatch match_condition_roots(address left, address right) on cpu {
+    let a = unsafe_position<address>(left);
+    let b = unsafe_position<address>(right);
+    if (a == b) { return ConditionMatch::Equal; }
+    let a_kind = unsafe_position<StoredClause>(a).kind;
+    let b_kind = unsafe_position<StoredClause>(b).kind;
+    if (u32(a_kind) > 1 || u32(b_kind) > 1) { return ConditionMatch::Unnumbered; }
+    if (a_kind != b_kind || (a_kind == StoredClauseKind::Facts
+        && fact_tree_compare(query_facts_read(a), query_facts_read(b)) != 0)) {
+        return ConditionMatch::Different;
+    }
+    return ConditionMatch::Equal;
+}
+u64 condition_root_index(address graph, address root) on cpu {
+    return condition_node_index(graph, address_bits(unsafe_position<address>(root)));
+}
+
+extern "C" bool equal_condition_structure(ConditionOrderRoots left, ConditionOrderRoots right) on cpu {
+    let yes = match_condition_roots(left.when_true, right.when_true);
+    if (yes == ConditionMatch::Different) { return false; }
+    let no = left.when_false == address()
+        ? ConditionMatch::Equal : match_condition_roots(left.when_false, right.when_false);
+    if (no == ConditionMatch::Different) { return false; }
+    if (yes == ConditionMatch::Equal && no == ConditionMatch::Equal) { return true; }
+
+    ConditionNumberRoots roots = ConditionNumberRoots(address(), address(), address(), address());
+    if (yes == ConditionMatch::Unnumbered) {
+        roots.first = left.when_true;
+        roots.second = right.when_true;
+        if (no == ConditionMatch::Unnumbered) {
+            roots.third = left.when_false;
+            roots.fourth = right.when_false;
+        }
+    } else {
+        roots.first = left.when_false;
+        roots.second = right.when_false;
+    }
+    CanonicalGraph graph = CanonicalGraph(OrderedTree(address(), 0u64, 0u64, 0u64),
+        IdentityTable(address(), 0u64, 0u64));
+    let index = address_of(graph);
+    number_condition_roots(index, roots);
+    bool equal = (yes == ConditionMatch::Equal
+            || condition_root_index(index, left.when_true) == condition_root_index(index, right.when_true))
+        && (no == ConditionMatch::Equal
+            || condition_root_index(index, left.when_false) == condition_root_index(index, right.when_false));
+    condition_graph_drop(index);
+    return equal;
+}
+
+extern "C" i32 compare_proof_condition(ConditionOrderRoots left, ConditionOrderRoots right) on cpu {
     if (unsafe_position<address>(left.when_false) == unsafe_position<address>(right.when_false) &&
         unsafe_position<address>(left.when_true) == unsafe_position<address>(right.when_true)) { return i32(0); }
 
-    let empty = CanonicalGraph(OrderedTree(address(),0u64,0u64,0u64),IdentityTable(address(),0u64,0u64));
+    let empty = CanonicalGraph(OrderedTree(address(), 0u64, 0u64, 0u64), IdentityTable(address(), 0u64, 0u64));
     CanonicalGraph first = empty;
     CanonicalGraph second = empty;
-    number_condition_order(address_of(first),left);
-    number_condition_order(address_of(second),right);
-    let order = compare_canonical_conditions(left,right,address_of(first),address_of(second));
+    number_condition_roots(address_of(first), ConditionNumberRoots(left.when_false, left.when_true, address(), address()));
+    number_condition_roots(address_of(second), ConditionNumberRoots(right.when_false, right.when_true, address(), address()));
+    let order = compare_canonical_conditions(left, right, address_of(first), address_of(second));
     condition_graph_drop(address_of(first));
     condition_graph_drop(address_of(second));
     return order;
 }
 
-extern "C" i32 compare_clause_order(address left,address right) on cpu {
-    // The original single-Clause wire order starts with an impossible result.
-    StoredClause impossible = StoredClause(StoredClauseKind::Impossible,0);
+extern "C" i32 compare_clause_order(address left, address right) on cpu {
+    let a = unsafe_position<address>(left);
+    let b = unsafe_position<address>(right);
+    if (a == b) { return i32(0); }
+    let a_kind = unsafe_position<StoredClause>(a).kind;
+    let b_kind = unsafe_position<StoredClause>(b).kind;
+    if (u32(a_kind) <= 1 && u32(b_kind) <= 1) {
+        if (a_kind != b_kind) { return u32(a_kind) < u32(b_kind) ? -i32(1) : i32(1); }
+        return a_kind == StoredClauseKind::Facts ? compare_fact_sequence(query_facts_read(a), query_facts_read(b)) : i32(0);
+    }
+    // A single clause has the original impossible condition on its false side.
+    StoredClause impossible = StoredClause(StoredClauseKind::Impossible, 0);
     address empty = address_of(impossible);
     return compare_proof_condition(
-        ConditionOrderRoots(address_of(empty),left),ConditionOrderRoots(address_of(empty),right));
+        ConditionOrderRoots(address_of(empty), left), ConditionOrderRoots(address_of(empty), right));
 }
 
-extern "C" i32 compare_relation_path_order(ConditionOrderRoots left,ConditionOrderRoots right,
-    cfn<i32,address,address> compare_exclusion) on cpu requires nonzero(compare_exclusion) {
-    let order = compare_clause_order(left.when_true,right.when_true);
+i32 compare_guard_exclusion(ConditionOrderRoots guard, address exclusion, bool ordered,
+    cfn<address,address> negate) on cpu requires nonzero(negate) {
+    address inverse = negate(guard.when_true);
+    let root = unsafe_address(address_bits(address_of(inverse)));
+    i32 result = ordered ? compare_clause_order(root, exclusion)
+        : i32(!equal_condition_structure(ConditionOrderRoots(address(), root), ConditionOrderRoots(address(), exclusion)));
+    clause_release(unsafe_address(address_bits(inverse)));
+    return result;
+}
+
+extern "C" bool equal_relation_paths(ConditionOrderRoots left, ConditionOrderRoots right,
+    cfn<address,address> negate) on cpu requires nonzero(negate) {
+    bool left_guard = left.when_false == address();
+    bool right_guard = right.when_false == address();
+    if (left_guard == right_guard) { return equal_condition_structure(left, right); }
+    if (!equal_condition_structure(ConditionOrderRoots(address(), left.when_true),
+        ConditionOrderRoots(address(), right.when_true))) { return false; }
+
+    return (left_guard ? compare_guard_exclusion(left, right.when_false, false, negate)
+        : compare_guard_exclusion(right, left.when_false, false, negate)) == 0;
+}
+
+extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOrderRoots right,
+    cfn<address,address> negate) on cpu requires nonzero(negate) {
+    let order = compare_clause_order(left.when_true, right.when_true);
     if (order != 0 || (left.when_false == address() && right.when_false == address())) { return order; }
 
-    if (left.when_false == address()) { return compare_exclusion(left.when_true,right.when_false); }
-    if (right.when_false == address()) { return -compare_exclusion(right.when_true,left.when_false); }
-    return compare_clause_order(left.when_false,right.when_false);
+    if (left.when_false == address()) { return compare_guard_exclusion(left, right.when_false, true, negate); }
+    if (right.when_false == address()) { return -compare_guard_exclusion(right, left.when_false, true, negate); }
+    return compare_clause_order(left.when_false, right.when_false);
 }
 
 void write_fact_sequence(address facts,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {

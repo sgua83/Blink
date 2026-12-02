@@ -537,10 +537,13 @@ extern "C" void write_proof_conditions(address context,u64 length,address graph,
  requires nonzero(host.append) requires nonzero(host.condition);
 
 struct ConditionOrderRoots { address when_false; address when_true; };
-extern "C" i32 compare_proof_condition(ConditionOrderRoots left,ConditionOrderRoots right) on cpu;
-extern "C" i32 compare_clause_order(address left,address right) on cpu;
-extern "C" i32 compare_relation_path_order(ConditionOrderRoots left,ConditionOrderRoots right,cfn<i32,address,address> compare_exclusion) on cpu
- requires nonzero(compare_exclusion);
+extern "C" bool equal_condition_structure(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
+extern "C" i32 compare_proof_condition(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
+extern "C" i32 compare_clause_order(address left, address right) on cpu;
+extern "C" bool equal_relation_paths(ConditionOrderRoots left, ConditionOrderRoots right, cfn<address,address> negate) on cpu
+ requires nonzero(negate);
+extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOrderRoots right, cfn<address,address> negate) on cpu
+ requires nonzero(negate);
 
 extern "C" ReadStatus read_condition_nodes(Bytes input,inout u64 position,inout u32 present,address output,ConditionReader host) on cpu requires nonzero(host.impossible) requires nonzero(host.facts) requires nonzero(host.both) requires nonzero(host.either);
 

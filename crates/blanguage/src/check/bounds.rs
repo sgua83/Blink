@@ -1778,19 +1778,11 @@ impl RelationPath {
         *self = Self::Cases(normalized);
     }
 
-    fn exclusion(&self) -> Cow<'_, Clause> {
-        match self {
-            Self::Guard(path) => Cow::Owned(path.negate()),
-            Self::Cases(value) => Cow::Borrowed(&value.cases[0]),
-        }
-    }
 }
 
 impl PartialEq for RelationPath {
     fn eq(&self, other: &Self) -> bool {
-        self.path() == other.path()
-            && (matches!((self, other), (Self::Guard(_), Self::Guard(_)))
-                || self.exclusion() == other.exclusion())
+        codec::conditions::equal_relation(self, other)
     }
 }
 impl Eq for RelationPath {}
@@ -2382,7 +2374,7 @@ fn contradictory_with_roots(facts: &Facts, roots: &EqualityRoots) -> bool {
 
 
 impl PartialEq for Clause {
-    fn eq(&self, other: &Self) -> bool { same_condition_roots([self], [other]) }
+    fn eq(&self, other: &Self) -> bool { codec::conditions::equal_clause(self, other) }
 }
 impl Eq for Clause {}
 impl PartialOrd for Clause {
@@ -2396,7 +2388,7 @@ impl Ord for Clause {
 
 impl PartialEq for Condition {
     fn eq(&self, other: &Self) -> bool {
-        same_condition_roots(self.cases.each_ref(), other.cases.each_ref())
+        codec::conditions::equal_condition(self, other)
     }
 }
 impl Eq for Condition {}
@@ -3679,14 +3671,6 @@ enum EncodedClause<F> {
     Facts(F),
     Both(usize, usize),
     Either(usize, usize),
-}
-
-fn same_condition_roots<const N: usize>(left: [&Clause; N], right: [&Clause; N]) -> bool {
-    if left.iter().zip(&right).all(|(a, b)| a.same_node(b)) {
-        return true;
-    }
-    let graph = codec::conditions::node_ids(left.into_iter().chain(right), false);
-    left.map(|root| graph.index(root.key())) == right.map(|root| graph.index(root.key()))
 }
 
 
