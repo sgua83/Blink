@@ -7,7 +7,7 @@ mod origin;
 pub use origin::{SourceOrigin, SourceDeclaration, DeclarationRepresentation, SourceSite, SourceSyntax, InlineSite, DomainSite, DomainTransition, ValueCodeEntry, GeneratedOrigin, GenerationReason, GenerationAnchor, IntegerKnownValueBasis, OperationOrigin, StageForBound, StageForIteration, ExpressionReuse, ReuseResult, LocalReadForward, IndexedStoreReadForward, InputReadForward, ReductionInputRole, ReductionInputReadForward, ReductionPartition, ReductionUniformOperation, EliminatedOperation};
 #[cfg(feature = "compiler")]
 pub(crate) use origin::SourceContext;
-mod layout;
+pub(crate) mod layout;
 #[cfg(feature = "compiler")]
 mod program_description;
 mod properties;

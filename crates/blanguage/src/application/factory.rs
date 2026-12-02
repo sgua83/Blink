@@ -95,28 +95,6 @@ pub(crate) fn read_only(bytes: Vec<u8>, relocations: Vec<Relocation>) -> Section
     }
 }
 
-pub(crate) fn external(offset: u64, name: &str) -> Relocation {
-    Relocation { offset: offset as usize, kind: 4, target: Target::Symbol(name.into()) }
-}
-
-pub(crate) fn wrapper(
-    sections: &mut Vec<Section>,
-    symbols: &mut Vec<Definition>,
-    name: String,
-    code: Vec<u8>,
-    relocations: Vec<Relocation>,
-    unwind: Option<(u32, Vec<u8>)>,
-) {
-    let section = object::function_sections(sections, code, unwind, None);
-    symbols.push(Definition { name, section, value: 0, function: true });
-    sections[section].relocations = relocations;
-}
-
-pub(crate) fn call_unwind(prolog: u32, frame: u32) -> Vec<u8> {
-    let prolog = prolog as u8;
-    crate::native::unwind_info(prolog, &[crate::native::UnwindOperation::allocate(prolog, frame)])
-}
-
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct NameBytes {

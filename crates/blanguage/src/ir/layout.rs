@@ -9,14 +9,18 @@ use std::{ffi::c_void, fmt::Write, ptr, slice, str};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Text {
-    bytes: *const u8,
+pub(crate) struct Text {
+    pub(crate) bytes: *const u8,
     length: usize,
 }
 
 impl Text {
-    unsafe fn as_str(&self) -> &str {
-        unsafe { str::from_utf8_unchecked(slice::from_raw_parts(self.bytes, self.length)) }
+    pub(crate) unsafe fn as_bytes(&self) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.bytes, self.length) }
+    }
+
+    pub(crate) unsafe fn as_str(&self) -> &str {
+        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
     }
 }
 
@@ -514,7 +518,7 @@ struct DllText {
 
 #[cfg(feature = "compiler")]
 #[repr(C)]
-struct DllLayoutHost {
+pub(crate) struct DllLayoutHost {
     c: DllText,
     rust: DllText,
     shape: unsafe extern "C" fn(*const c_void) -> LayoutMatchNode,
@@ -528,8 +532,6 @@ struct DllLayoutHost {
 unsafe extern "C" {
     #[link_name = "bootstrap.type_layout::dll_identifier"]
     fn b_dll_identifier(name: Text) -> bool;
-    #[link_name = "bootstrap.type_layout::dll_write_layout"]
-    fn b_dll_write_layout(ty: *const c_void, name: Text, host: DllLayoutHost) -> Text;
 }
 
 #[cfg(feature = "compiler")]
@@ -544,7 +546,7 @@ unsafe extern "C" fn dll_component(ty: *const c_void, index: usize) -> DllCompon
 }
 
 #[cfg(feature = "compiler")]
-fn invalid_dll_identifier(value: &str) -> Box<dyn std::error::Error> {
+pub(crate) fn invalid_dll_identifier(value: &str) -> Box<dyn std::error::Error> {
     format!("DLL 接口标识符需要 ASCII 字母、数字和下划线：{value}").into()
 }
 
@@ -558,11 +560,9 @@ pub(crate) fn dll_identifier(value: &str) -> Result<&str, Box<dyn std::error::Er
 }
 
 #[cfg(feature = "compiler")]
-impl Ty {
-    pub(crate) fn append_dll_layout(
-        &self, name: &str, c: &mut String, rust: &mut String,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let host = DllLayoutHost {
+impl DllLayoutHost {
+    pub(crate) fn new(c: &mut String, rust: &mut String) -> Self {
+        Self {
             c: DllText { output: ptr::from_mut(c).cast(), append: dll_append },
             rust: DllText { output: ptr::from_mut(rust).cast(), append: dll_append },
             shape: match_node,
@@ -570,12 +570,6 @@ impl Ty {
             array_element: array,
             value,
             component: dll_component,
-        };
-        let invalid = unsafe { b_dll_write_layout(ptr::from_ref(self).cast(), name.into(), host) };
-        if invalid.bytes.is_null() {
-            Ok(())
-        } else {
-            Err(invalid_dll_identifier(unsafe { invalid.as_str() }))
         }
     }
 }
