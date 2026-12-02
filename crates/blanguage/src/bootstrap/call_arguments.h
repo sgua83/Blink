@@ -6,42 +6,65 @@ import bootstrap.proof_facts;
 enum CallAccess:u32 {Value=0;Read=1;Write=2;InOut=3;Atomic=4;};
 enum ParameterForm:u32 {Ordinary=0;Dataset=1;Tile=2;Acceleration=3;Texture=4;};
 enum ArgumentKind:u32 {BorrowedData=0;Acceleration=1;Texture=2;Value=3;Dataset=4;Data=5;Scoped=6;OwnedValue=7;OwnedReference=8;Tile=9;Atomic=10;Reference=11;};
-enum BindingKind:u32 {Other=0;Owned=1;Data=2;OwnedValue=3;Value=4;DataReference=5;Atomic=6;};
 struct Parameter {CallAccess access;ParameterForm form;};
 struct Phase {u32 phase;};
-struct Cursor {u64 index;u32 phase;};
-struct BuildCursor {u64 index;u32 phase;u32 retained;};
-struct CheckCursor {u64 index;u64 part;u32 phase;};
-struct SourceFacts {u32 present;u32 continuing;u32 dataset;};
-struct ArgumentFacts {ArgumentKind kind;u32 owner;u32 scoped_dataset;u32 application_element;u64 sources;};
-struct BuildFacts {Parameter parameter;ArgumentKind kind;u32 scoped_dataset;u32 present;u32 continuing;u32 declared;u32 held;};
-struct HoldFacts {ArgumentKind kind;u32 owner;u32 application_element;u32 borrows;};
-struct FinishFacts {ArgumentKind kind;u32 owner;BindingKind binding;};
-struct CollectFacts {ArgumentKind kind;u32 owner;CallAccess access;};
-struct RetainFacts {u32 present;u32 scoped;ArgumentKind kind;};
-struct CheckFacts {ArgumentFacts argument;CallAccess access;u64 resources;u64 paths;u32 tasks;};
-enum SourceNeed:u32 {Acceleration=0;Texture=1;EvaluateDataset=2;ApplicationReference=3;DatasetReference=4;Scoped=5;Tile=6;Atomic=7;Mutable=8;Expected=9;Read=10;Value=11;ReturnAcceleration=12;InvalidAcceleration=13;ReturnDataset=14;MissingDataset=15;ReturnApplicationReference=16;ReturnDatasetReference=17;ReturnRead=18;ReturnValue=19;MissingValue=20;Empty=21;};
-enum BuildNeed:u32 {CountMismatch=0;Inspect=1;Before=2;Lower=3;Abandon=4;Append=5;OutputDeclared=6;PrepareOutput=7;Hold=8;Remember=9;Finish=10;Ready=11;Empty=12;ReadyRetained=13;};
-enum HoldNeed:u32 {ReadReference=0;ClearReference=1;DataReference=2;Reference=3;Atomic=4;Value=5;OwnedValue=6;ReadOwnedReference=7;BorrowOwnedReference=8;Data=9;Existing=10;None=11;};
-enum FinishNeed:u32 {Inspect=0;Remove=1;Discard=2;Reference=3;Data=4;OwnedValue=5;Value=6;Invalid=7;Complete=8;};
-enum CollectNeed:u32 {Inspect=0;Scoped=1;TransferOwned=2;TransferData=3;Complete=4;};
-enum RetainNeed:u32 {NextEnvironment=0;Environment=1;InspectArgument=2;Reference=3;Complete=4;};
-enum CheckNeed:u32 {Inspect=0;OwnedData=1;OwnedResources=2;OwnedResource=3;Invocation=4;MutableResources=5;MutableResource=6;Tasks=7;TaskPosition=8;DataSources=9;ResourcePaths=10;FieldResource=11;ReferenceSource=12;PlaceAccess=13;PlaceIdentity=14;PlaceSource=15;HandleExclusion=16;HandleAvailable=17;Aliases=18;Complete=19;};
+enum SourcePhase:u32 { Start=0; Dataset=1; Reference=2; Read=3; Value=4; };
+enum SourceNeed:u32 { Texture=0; Dataset=1; ApplicationReference=2; Scoped=3; Atomic=4; Mutable=5; Read=6; Value=7; Done=8; };
+enum SourceAction:u32 { Acceleration=0; Tile=1; DatasetReference=2; ReturnDataset=3; ReturnValue=4; ReturnRead=5; MissingDataset=6; MissingValue=7; };
+struct SourceFacts { u32 present; u32 continuing; };
+extern "C" SourceNeed lower_source(inout SourcePhase phase, Parameter parameter, SourceFacts facts, address context,
+    cfn<u32,address,SourceAction> apply) on cpu
+    requires nonzero(apply);
 
-extern "C" Phase source_start() on cpu;
-extern "C" SourceNeed source_step(inout Phase cursor,Parameter parameter,SourceFacts facts) on cpu;
-extern "C" BuildCursor build_start(u64 count,u64 parameters) on cpu;
-extern "C" BuildNeed build_step(inout BuildCursor cursor,u64 count,BuildFacts facts) on cpu;
-extern "C" Phase hold_start() on cpu;
-extern "C" HoldNeed hold_step(inout Phase cursor,CallAccess access,HoldFacts facts) on cpu;
-extern "C" Cursor finish_start() on cpu;
-extern "C" FinishNeed finish_step(inout Cursor cursor,u64 count,FinishFacts facts) on cpu;
-extern "C" Cursor collect_start() on cpu;
-extern "C" CollectNeed collect_step(inout Cursor cursor,u64 count,CollectFacts facts) on cpu;
-extern "C" Cursor retain_start() on cpu;
-extern "C" RetainNeed retain_step(inout Cursor cursor,u64 count,RetainFacts facts) on cpu;
-extern "C" CheckCursor checks_start() on cpu;
-extern "C" CheckNeed checks_step(inout CheckCursor cursor,u64 count,CheckFacts facts) on cpu;
+struct ArgumentFacts { ArgumentKind kind; u32 owner; u32 scoped_dataset; u32 application_element; u64 sources; };
+struct HeldArgument { ArgumentFacts argument; u32 value_borrows; };
+enum BuildPhase:u32 { Start=0; Lowered=1; Output=2; Reference=3; };
+struct BuildCursor { u64 index; BuildPhase phase; u32 retains; Parameter parameter; HeldArgument argument; };
+enum BuildNeed:u32 { CountMismatch=0; Lower=1; PrepareOutput=2; ReadReference=3; Empty=4; Ready=5; Retained=6; };
+enum BuildAction:u32 {
+    Abandon=0; HoldDataReference=1; HoldReference=2; HoldAtomic=3; HoldValue=4; HoldOwnedValue=5; HoldOwnedReference=6;
+    HoldOwnedBorrow=7; HoldData=8; Existing=9; ClearReference=10; Discard=11; Restore=12; After=13;
+};
+struct BuildHost {
+    cfn<Parameter,address,u64> before;
+    cfn<HeldArgument,address> append;
+    cfn<u32,address,u64> declares_output;
+    cfn<void,address,BuildAction,u64> apply;
+    cfn<u64,address> held_count;
+    cfn<ArgumentFacts,address,u64> held;
+};
+extern "C" BuildNeed build_arguments(inout BuildCursor cursor, u64 count, u64 parameters, u32 lowered,
+    address context, BuildHost host) on cpu
+    requires nonzero(host.before) requires nonzero(host.append) requires nonzero(host.declares_output)
+    requires nonzero(host.apply) requires nonzero(host.held_count) requires nonzero(host.held);
+
+enum RetainAction:u32 { Scoped=0; TransferOwned=1; TransferData=2; Reference=3; };
+enum RetainEnvironment:u32 { End=0; Scoped=1; Read=2; };
+struct RetainHost {
+    cfn<ArgumentFacts,address,u64> inspect;
+    cfn<CallAccess,address,u64> access;
+    cfn<void,address,RetainAction,u64> apply;
+    cfn<RetainEnvironment,address> next;
+};
+extern "C" u32 retain_arguments(inout u32 collected, u64 count, address context, RetainHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.access) requires nonzero(host.apply) requires nonzero(host.next);
+
+enum CheckPhase:u32 { Start=0; Arguments=1; Place=2; };
+enum CheckNeed:u32 { Done=0; Failed=1; Place=2; };
+enum CheckAction:u32 {
+    OwnedData=0; OwnedResources=1; OwnedResource=2; Invocation=3; MutableResources=4; MutableResource=5;
+    Tasks=6; TaskPosition=7; DataSources=8; ResourcePaths=9; FieldResource=10; ReferenceSource=11; PlaceIdentity=12;
+    PlaceSource=13; HandleExclusion=14; HandleAvailable=15; Aliases=16;
+};
+struct CheckInput { ArgumentFacts argument; CallAccess access; };
+struct CheckCursor { u64 index; CheckPhase phase; CheckInput input; };
+struct CheckResult { u64 count; u32 ok; };
+struct CheckHost {
+    cfn<CheckInput,address,u64> inspect;
+    cfn<CheckResult,address,CheckAction,u64,u64,CallAccess> apply;
+};
+extern "C" CheckNeed check_arguments(inout CheckCursor cursor, u64 count, address context, CheckHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.apply);
 
 struct ReadInputFacts {u32 present;u32 bound;u32 place;u32 temporary;u32 owns;u32 storage;u32 writable;u32 kind;u32 owner;u32 application;};
 enum ReadInputNeed:u32 {Reference=0;BorrowedData=1;Root=2;IsPlace=3;Temporary=4;Type=5;Place=6;Storage=7;Writable=8;Initialize=9;Borrow=10;Aggregate=11;Application=12;OwnedReference=13;Scoped=14;Resource=15;Empty=16;};
