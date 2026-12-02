@@ -153,7 +153,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "condition_index" => &["proof_facts", "clause_storage", "fact_key"],
                 "active_types" => &["names", "proof_facts"],
                 "type_value" | "type_families" => &["active_types"],
-                "prefix_facts" => &["proof_facts", "shared_type_layout", "type_layout", "names", "clause_storage", "fact_key", "scalar_fold", "scalar_ranges", "proof_origins", "condition_slots"],
+                "prefix_facts" => &["proof_facts", "condition_graph", "shared_type_layout", "type_layout", "names", "clause_storage", "fact_key", "scalar_fold", "scalar_ranges", "proof_origins", "condition_slots"],
                 "ownership_position" => &["fact_key"],
                 "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts"],

@@ -95,33 +95,129 @@ fn fields(proof:&Proof,value:Option<&Value>,component:usize,scalar:&Scalar,prima
         origins:proof.origins.get(component).map_or(0,|row|row.len()),ranges:proof.ranges.get(component).map_or(1,|r|r.0.len()),
         mode,nonzero:u32::from(proof.nonzero.get(component)==Some(&true)),constant:u32::from(constant.is_some()),bits:constant.unwrap_or(0),numeric_only:u32::from(numeric_only)}
 }
-fn append(facts:&mut Facts,proof:&Proof,value:Option<&Value>,component:usize,scalar:&Scalar,primary:Option<&ValueIdentity>,mode:u32,numeric_only:bool) {
-    let input = fields(proof, value, component, scalar, primary, mode, numeric_only);
-    let mut context=Context{proof,value,component,domains:Default::default(),facts,output:None,mapped_domain:IndexDomain::Tile};
-    unsafe{project((&mut context as *mut Context<'_,'_>).cast(),input,HOST)};
+enum Source<'a> {
+    Proof(&'a Proof, &'a Ty),
+    Value(&'a Value, bool),
+    Identity(&'a Proof, Scalar, ValueIdentity),
+    Component(&'a Proof, usize, Scalar),
 }
-pub(super) fn collect(proof:&Proof,ty:&Ty)->Facts {
-    let mut facts=Facts::new();
-    append_proof(&mut facts,proof,ty);
-    facts
-}
-pub(super) fn append_proof(facts:&mut Facts,proof:&Proof,ty:&Ty) {
-    for (component,(scalar,_)) in ty.components.iter().enumerate(){append(facts,proof,None,component,scalar,None,0,false);}
-}
-pub(super) fn append_value(facts:&mut Facts,value:&Value,numeric_only:bool) {
-    for component in 0..value.regs.len(){
-        let fallback=ValueIdentity::Register(value.regs[component]);
-        append(facts,&value.proof,Some(value),component,&value.ty.components[component].0,Some(&fallback),1,numeric_only);
+
+impl Source<'_> {
+    fn width(&self) -> usize {
+        match self {
+            Self::Proof(_, ty) => ty.components.len(),
+            Self::Value(value, _) => value.regs.len(),
+            Self::Identity(..) | Self::Component(..) => 1,
+        }
     }
 }
-pub(super) fn value(value:&Value)->Facts {
-    let mut facts=Facts::new();append_value(&mut facts,value,false);facts
+
+#[repr(C)]
+struct PreparedProjection {
+    context: Slot,
+    input: Input,
 }
-pub(super) fn append_identity(facts:&mut Facts,proof:&Proof,scalar:Scalar,identity:ValueIdentity) {
-    append(facts,proof,None,0,&scalar,Some(&identity),2,false);
+
+#[repr(C)]
+struct FactProjectionSource {
+    next: unsafe extern "C" fn(Slot) -> usize,
+    component: unsafe extern "C" fn(Slot, usize) -> PreparedProjection,
 }
-pub(super) fn append_component(facts:&mut Facts,proof:&Proof,component:usize,scalar:Scalar) {
-    append(facts,proof,None,component,&scalar,None,0,false);
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.prefix_facts::project_fact_sources"]
+    fn project_sources(context: Slot, source: FactProjectionSource, facts: Host);
+}
+
+struct Batch<'a, 'f, I> {
+    sources: I,
+    current: Option<Source<'a>>,
+    prepared: Option<Context<'a, 'f>>,
+    facts: *mut Facts,
+    primary: Option<ValueIdentity>,
+    scalar: Scalar,
+}
+
+impl<'a, 'f, I: Iterator<Item = Source<'a>>> Batch<'a, 'f, I> {
+    unsafe extern "C" fn next(context: Slot) -> usize {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.prepared = None;
+        state.current = state.sources.find(|source| source.width() != 0);
+        state.current.as_ref().map_or(0, Source::width)
+    }
+
+    unsafe extern "C" fn component(context: Slot, index: usize) -> PreparedProjection {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.prepared = None;
+        let (proof, value, component, scalar, primary, mode, numeric_only) = match *state.current.as_ref().unwrap() {
+            Source::Proof(proof, ty) => (proof, None, index, ty.components[index].0, None, 0, false),
+            Source::Value(value, numeric_only) => (
+                &value.proof, Some(value), index, value.ty.components[index].0,
+                Some(ValueIdentity::Register(value.regs[index])), 1, numeric_only,
+            ),
+            Source::Identity(proof, scalar, primary) => (proof, None, 0, scalar, Some(primary), 2, false),
+            Source::Component(proof, component, scalar) => (proof, None, component, scalar, None, 0, false),
+        };
+        state.primary = primary;
+        state.scalar = scalar;
+        let input = fields(proof, value, component, &state.scalar, state.primary.as_ref(), mode, numeric_only);
+        let prepared = state.prepared.insert(Context {
+            proof, value, component, domains: Default::default(), facts: unsafe { &mut *state.facts },
+            output: None, mapped_domain: IndexDomain::Tile,
+        });
+        PreparedProjection { context: ptr::from_mut(prepared).cast(), input }
+    }
+
+    fn run(&mut self) {
+        let source = FactProjectionSource { next: Self::next, component: Self::component };
+        unsafe { project_sources(ptr::from_mut(self).cast(), source, HOST); }
+    }
+}
+
+fn append_sources<'a, 'f, I: Iterator<Item = Source<'a>>>(facts: &'f mut Facts, sources: I) {
+    let mut batch: Batch<'a, 'f, I> = Batch {
+        sources, current: None, prepared: None, facts: ptr::from_mut(facts), primary: None, scalar: Scalar::U32,
+    };
+    batch.run();
+}
+
+pub(super) fn environment(environment: &std::collections::BTreeMap<String, Binding>) -> Facts {
+    let sources = environment.values().filter_map(|binding| Some(match binding {
+        Binding::ApplicationData(data) => Source::Proof(&data.length.proof, &data.length.ty),
+        Binding::Value(value) => Source::Value(value, false),
+        Binding::Owned(owner) | Binding::ViewElement { element: owner, .. } => Source::Proof(&owner.proof, owner.place.ty()),
+        Binding::OwnedValue(owner) => Source::Proof(&owner.value.proof, &owner.value.ty),
+        Binding::Data(view) => Source::Identity(&view.length, Scalar::U32, ValueIdentity::DataLength(view.binding)),
+        Binding::Tile(view) => Source::Identity(&view.length, Scalar::U32, ValueIdentity::TileLength),
+        _ => return None,
+    }));
+    let mut facts = Facts::new();
+    append_sources(&mut facts, sources);
+    facts
+}
+
+pub(super) fn collect(proof: &Proof, ty: &Ty) -> Facts {
+    let mut facts = Facts::new();
+    append_sources(&mut facts, std::iter::once(Source::Proof(proof, ty)));
+    facts
+}
+
+pub(super) fn append_value(facts: &mut Facts, value: &Value, numeric_only: bool) {
+    append_sources(facts, std::iter::once(Source::Value(value, numeric_only)));
+}
+
+pub(super) fn value(value: &Value) -> Facts {
+    let mut facts = Facts::new();
+    append_value(&mut facts, value, false);
+    facts
+}
+
+pub(super) fn append_identity(facts: &mut Facts, proof: &Proof, scalar: Scalar, identity: ValueIdentity) {
+    append_sources(facts, std::iter::once(Source::Identity(proof, scalar, identity)));
+}
+
+pub(super) fn append_component(facts: &mut Facts, proof: &Proof, component: usize, scalar: Scalar) {
+    append_sources(facts, std::iter::once(Source::Component(proof, component, scalar)));
 }
 
 struct Output<'a> {

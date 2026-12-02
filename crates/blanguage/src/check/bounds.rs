@@ -1423,20 +1423,8 @@ impl Proof {
         fact_fields::refine(self, component, ty.components[component].0, &fact);
     }
 }
-fn environment_facts(environment:&BTreeMap<String,Binding>)->Facts {
-    let mut facts=Facts::new();
-    for binding in environment.values(){
-        match binding {
-            Binding::ApplicationData(data)=>proof_facts::append_proof(&mut facts,&data.length.proof,&data.length.ty),
-            Binding::Value(value)=>proof_facts::append_value(&mut facts,value,false),
-            Binding::Owned(owner)|Binding::ViewElement{element:owner,..}=>proof_facts::append_proof(&mut facts,&owner.proof,owner.place.ty()),
-            Binding::OwnedValue(owner)=>proof_facts::append_proof(&mut facts,&owner.value.proof,&owner.value.ty),
-            Binding::Data(view)=>proof_facts::append_identity(&mut facts,&view.length,Scalar::U32,ValueIdentity::DataLength(view.binding)),
-            Binding::Tile(view)=>proof_facts::append_identity(&mut facts,&view.length,Scalar::U32,ValueIdentity::TileLength),
-            _=>{},
-        }
-    }
-    facts
+fn environment_facts(environment: &BTreeMap<String, Binding>) -> Facts {
+    proof_facts::environment(environment)
 }
 impl Fact {
     fn equal(a: ValueIdentity, b: ValueIdentity) -> Self {

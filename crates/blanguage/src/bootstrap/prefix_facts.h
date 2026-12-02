@@ -4,6 +4,7 @@ import codec.builtin_type;
 import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.call_arguments;
+import bootstrap.condition_graph;
 
 struct PrefixRow {
     u64 domain;
@@ -419,3 +420,14 @@ struct ResourceLengthHost {
 extern "C" u32 resource_length_query(address target, ResourceLengthMode mode, u32 initial, address selected,
     address context, ResourceLengthHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.measure) requires nonzero(host.emit);
+
+struct PreparedFactProjection { address context; ProofFactsInput input; };
+struct FactProjectionSource {
+    cfn<usize,address> next;
+    cfn<PreparedFactProjection,address,usize> component;
+};
+extern "C" void project_fact_sources(address context, FactProjectionSource source, ProofFactsHost facts) on cpu
+    requires nonzero(source.next) requires nonzero(source.component)
+    requires nonzero(facts.origin) requires nonzero(facts.range) requires nonzero(facts.rewind)
+    requires nonzero(facts.next) requires nonzero(facts.boolean_cases)
+    requires nonzero(facts.emit) requires nonzero(facts.compare);

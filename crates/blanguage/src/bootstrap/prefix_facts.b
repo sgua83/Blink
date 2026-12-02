@@ -1764,3 +1764,20 @@ extern "C" u32 resource_length_query(address target, ResourceLengthMode mode, u3
     }
     return bound;
 }
+
+extern "C" void project_fact_sources(address context, FactProjectionSource source, ProofFactsHost facts) on cpu
+    requires nonzero(source.next) requires nonzero(source.component)
+    requires nonzero(facts.origin) requires nonzero(facts.range) requires nonzero(facts.rewind)
+    requires nonzero(facts.next) requires nonzero(facts.boolean_cases)
+    requires nonzero(facts.emit) requires nonzero(facts.compare) {
+    usize width = source.next(context);
+    while (width != 0u64) {
+        usize component = 0u64;
+        while (component < width) {
+            let row = source.component(context, component);
+            proof_facts(row.context, row.input, facts);
+            component += 1u64;
+        }
+        width = source.next(context);
+    }
+}
