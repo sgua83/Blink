@@ -171,8 +171,8 @@ struct ExportPayload { ExportSpan bytes; u32 ready; };
 struct ExportHost {
     address context;
     OutputDirectory directory;
-    cfn<bool,address,ExportSpan> gpu;
-    cfn<bool,address,ExportSpan> cpu;
+    cfn<ExportSpan,address,ExportTarget> open_image;
+    cfn<void,address> close_image;
     cfn<ExportGpuStage,address,u64> gpu_stage;
     cfn<void,address,address,u64> append_layout;
     cfn<ExportGpuAdditional,address,u64> gpu_additional;
@@ -186,16 +186,12 @@ struct ExportHost {
     cfn<void,address,u32,u32> io_error;
 };
 
-extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, address output, ExportHost host) on cpu
-    requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.render) requires nonzero(host.io_error);
-
-extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
+extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
+    requires nonzero(host.open_image) requires nonzero(host.close_image)
     requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
     requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
-    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error);
-
-extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
-    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error)
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error)
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer)
     requires nonzero(host.relocations) requires nonzero(host.relocation);
 
 struct CompileDispatchHost {

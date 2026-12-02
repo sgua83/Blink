@@ -3,6 +3,9 @@ import bootstrap.artifact_encoding;
 import bootstrap.export_output;
 import bootstrap.program_description;
 
+extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
+extern "C" void free(address data) on cpu from "ucrtbase.dll";
+
 enum LinkCommand:u32 {
     Link=0;
     Archive=1;
@@ -215,7 +218,7 @@ bool export_gpu_sort(ExportHost host, ExportSpan name, ExportSpan sort) on cpu
     return true;
 }
 
-extern "C" bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
+bool export_gpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
     requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
     requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error) {
@@ -313,7 +316,7 @@ bool export_cpu_element(ExportHost host, ExportSpan name, ExportCpuStage stage) 
     return true;
 }
 
-extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
+bool export_cpu_image(ExportHost host, ExportSpan stem, address image, u64 count) on cpu
     requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer) requires nonzero(host.render) requires nonzero(host.io_error) requires nonzero(host.relocations) requires nonzero(host.relocation) {
     u64 index = 0u64;
     while (index < count) {
@@ -329,19 +332,54 @@ extern "C" bool export_cpu_image(ExportHost host, ExportSpan stem, address image
     return true;
 }
 
-extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, address output, ExportHost host) on cpu
-    requires nonzero(host.gpu) requires nonzero(host.cpu) requires nonzero(host.render) requires nonzero(host.io_error) {
-    ExportSpan stem = ExportSpan(output, 0u64);
-    export_stem(stem, name, ordinal);
-    if (target != ExportTarget::Cpu && !host.gpu(host.context, stem)) { return; }
-    if (target != ExportTarget::Gpu && !host.cpu(host.context, stem)) { return; }
-    ExportSpan file = stem;
-    ExportSpan empty = ExportSpan(unsafe_address(0u64), 0u64);
-    export_ascii(file, ".layout");
-    if (write_export_file(host, file, ExportContent::Layout, empty)) {
-        export_ascii(file, ".json");
-        write_export_file(host, file, ExportContent::LayoutJson, empty);
+bool export_target(ExportHost host,ExportSpan stem,ExportTarget target) on cpu
+    requires nonzero(host.open_image) requires nonzero(host.close_image)
+    requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
+    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error)
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer)
+    requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    let image=host.open_image(host.context,target);
+    if(image.data==address()){return false;}
+    bool written=target==ExportTarget::Gpu
+        ? export_gpu_image(host,stem,image.data,image.length)
+        : export_cpu_image(host,stem,image.data,image.length);
+    host.close_image(host.context);
+    return written;
+}
+
+void export_selected(ExportTarget target,ExportSpan stem,ExportHost host) on cpu
+    requires nonzero(host.open_image) requires nonzero(host.close_image)
+    requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
+    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error)
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer)
+    requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    if(target!=ExportTarget::Cpu&&!export_target(host,stem,ExportTarget::Gpu)){return;}
+    if(target!=ExportTarget::Gpu&&!export_target(host,stem,ExportTarget::Cpu)){return;}
+    ExportSpan file=stem;
+    ExportSpan empty=ExportSpan(address(),0u64);
+    export_ascii(file,".layout");
+    if(write_export_file(host,file,ExportContent::Layout,empty)){
+        export_ascii(file,".json");
+        write_export_file(host,file,ExportContent::LayoutJson,empty);
     }
+}
+
+extern "C" void export_program(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
+    requires nonzero(host.open_image) requires nonzero(host.close_image)
+    requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
+    requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
+    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error)
+    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer)
+    requires nonzero(host.relocations) requires nonzero(host.relocation) {
+    // The largest suffix contains three decimal u64s and fixed punctuation.
+    address names=malloc(name.length+85u64);
+    if(names==address()){host.io_error(host.context,1,8);return;}
+    ExportSpan stem=ExportSpan(names,0u64);
+    export_stem(stem,name,ordinal);
+    export_selected(target,stem,host);
+    free(names);
 }
 
 bool is_token<const N:u32 in {2,3,4,5,6,7,8,9,10,14,16,21}>(CliArgument argument, read array<u8,N> token) on cpu {

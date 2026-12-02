@@ -1,4 +1,3 @@
-mod export;
 mod input_facts;
 mod image_export;
 mod code_facts;
@@ -386,9 +385,9 @@ struct ProgramCommandHost {
     compile: unsafe extern "C" fn(*mut c_void, ProgramRequest, usize) -> ProgramResults,
     report_generics: unsafe extern "C" fn(*mut c_void) -> u32,
     describe: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
-    output_directory: unsafe extern "C" fn(*mut c_void, usize) -> export::OutputDirectory,
+    output_directory: unsafe extern "C" fn(*mut c_void, usize) -> image_export::OutputDirectory,
     output_error: unsafe extern "C" fn(*mut c_void, u32, u32),
-    export_program: unsafe extern "C" fn(*mut c_void, export::OutputDirectory, usize) -> u32,
+    export_program: unsafe extern "C" fn(*mut c_void, image_export::OutputDirectory, usize) -> u32,
     report_library: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -477,25 +476,25 @@ unsafe extern "C" fn describe_program(context: *mut c_void, index: usize, retain
     result
 }
 
-unsafe extern "C" fn output_directory(context: *mut c_void, output: usize) -> export::OutputDirectory {
+unsafe extern "C" fn output_directory(context: *mut c_void, output: usize) -> image_export::OutputDirectory {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
     let Some(path) = command.args.get(output) else {
         command.error = Some("缺少输出目录".into());
-        return export::OutputDirectory::MISSING;
+        return image_export::OutputDirectory::MISSING;
     };
     command.output_units = path.encode_wide().chain([0]).collect();
-    export::OutputDirectory::new(&command.output_units)
+    image_export::OutputDirectory::new(&command.output_units)
 }
 
 unsafe extern "C" fn program_output_error(context: *mut c_void, kind: u32, status: u32) {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
-    command.error = Some(export::output_error(kind, status).into());
+    command.error = Some(image_export::output_error(kind, status).into());
 }
 
-unsafe extern "C" fn export_requested_program(context: *mut c_void, directory: export::OutputDirectory, index: usize) -> u32 {
+unsafe extern "C" fn export_requested_program(context: *mut c_void, directory: image_export::OutputDirectory, index: usize) -> u32 {
     let command = unsafe { &mut *context.cast::<ProgramCommand<'_>>() };
     let description = std::mem::take(&mut command.descriptions[index]);
-    let result = export::program(command.compiler, command.program(index), directory, index, description);
+    let result = image_export::program(command.compiler, command.program(index), directory, index, description);
     command.record(result)
 }
 
