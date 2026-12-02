@@ -18,7 +18,7 @@ impl NameBytes {
 struct InstanceName {
     base: NameBytes,
     type_context: *mut c_void,
-    next_type: unsafe extern "C" fn(*mut c_void) -> NameBytes,
+    type_name: unsafe extern "C" fn(*mut c_void, u64) -> NameBytes,
     type_count: u64,
     values: *const u32,
     value_count: u64,
@@ -27,11 +27,10 @@ unsafe extern "C" {
     #[link_name = "bootstrap.instance_domain::emit_key"]
     fn emit_instance_key(name: InstanceName, output: *mut c_void,
         append: unsafe extern "C" fn(*mut c_void, NameBytes) -> bool) -> bool;
-    #[link_name = "bootstrap.instance_domain::matches_key"]
-    fn matches_instance_key(name: InstanceName, actual: NameBytes) -> bool;
+
 }
 
-unsafe extern "C" fn next_instance_type<'a, I: ExactSizeIterator<Item = &'a str>>(context: *mut c_void) -> NameBytes {
+unsafe extern "C" fn next_instance_type<'a, I: ExactSizeIterator<Item = &'a str>>(context: *mut c_void, _: u64) -> NameBytes {
     let types = unsafe { &mut *context.cast::<I>() };
     // The encoder never reads past the exact number of original arguments.
     NameBytes::new(unsafe { types.next().unwrap_unchecked() })
@@ -54,7 +53,7 @@ fn with_instance_name<'a, I: ExactSizeIterator<Item = &'a str>, T>(
     consume(InstanceName {
         base: NameBytes::new(base),
         type_context: std::ptr::from_mut(&mut types).cast(),
-        next_type: next_instance_type::<I>,
+        type_name: next_instance_type::<I>,
         type_count: types.len() as u64,
         values: values.as_ptr(),
         value_count: values.len() as u64,
@@ -72,12 +71,6 @@ where
     })
 }
 
-pub(crate) fn record_key_matches(base: &str, actual: &Ty) -> bool {
-    with_instance_name(base, actual.arguments.iter().map(|ty| ty.name.as_str()), &actual.values, |name| {
-        // B compares against the existing name without producing another string.
-        unsafe { matches_instance_key(name, NameBytes::new(&actual.name)) }
-    })
-}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BindingView<'a> {

@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     Definition, Diagnostic,
     check::generics::Actual,
+    frontend::declarations::{ResolutionCatalog, import_name},
     syntax::{self, wire},
 };
 use std::{ffi::c_void, mem, ptr, sync::Arc};
@@ -98,26 +99,16 @@ struct CfnSlot {
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
-enum SpecializeNeed {
-    Failed = 0,
-    TypeChild = 1,
-    ValueChild = 2,
+enum SpecializationNeed {
     ExplicitType = 3,
     ExplicitDataset = 4,
     FamilyCurrent = 5,
-    ExplicitValue = 7,
-    Instantiate = 11,
-}
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum MatchNeed {
-    Done = 0,
-    TypeChild = 1,
-    ValueChild = 2,
     FamilyActual = 6,
+    ExplicitValue = 7,
     ActualType = 8,
     ChildType = 9,
-    RecordName = 10,
+    Instantiate = 11,
+    Failed = 12,
 }
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -148,7 +139,7 @@ struct SpecializeCursor {
     scalar: u32,
     unit: u32,
     semantic: SemanticInfo,
-    next: wire::SignatureNode,
+    next: u64,
     next_actual: TypeInfo,
 }
 #[derive(Clone, Copy)]
@@ -156,18 +147,16 @@ struct SpecializeCursor {
 struct MatchCursor {
     mode: MatchMode,
     phase: u32,
-    source: wire::SignatureNode,
-    function_offset: u64,
+    offset: u64,
     actual: TypeInfo,
     name: NameBytes,
-    base: NameBytes,
     index: u64,
     position: u64,
     inferred: wire::Optional<u32>,
     scalar: u32,
     unit: u32,
     known: u32,
-    next: wire::SignatureNode,
+    next: u64,
     next_actual: TypeInfo,
     semantic: SemanticInfo,
     next_known: u32,
@@ -187,7 +176,23 @@ struct Host {
     view: unsafe extern "C" fn(*const c_void) -> TypeInfo,
     dataset_syntax: unsafe extern "C" fn(*const c_void) -> SemanticInfo,
     cfn_slot: unsafe extern "C" fn(*const c_void, u64) -> CfnSlot,
-    record_matches: unsafe extern "C" fn(*const c_void, NameBytes) -> u32,
+    type_name: unsafe extern "C" fn(*const c_void, u64) -> NameBytes,
+    track_record_name: unsafe extern "C" fn(*mut c_void, NameBytes),
+}
+#[repr(C)]
+struct MatchStack {
+    current: unsafe extern "C" fn(*mut c_void) -> *mut MatchCursor,
+    push: unsafe extern "C" fn(*mut c_void, MatchCursor),
+    pop: unsafe extern "C" fn(*mut c_void),
+}
+#[repr(C)]
+struct RecordNames<'a> {
+    directory: ResolutionCatalog<'a>,
+    module_name: NameBytes,
+    imports: *const c_void,
+    count: u64,
+    import_name: unsafe extern "C" fn(*const c_void, u64) -> crate::names::Bytes,
+    tracking: u32,
 }
 fn host() -> Host {
     Host {
@@ -204,7 +209,8 @@ fn host() -> Host {
         view,
         dataset_syntax,
         cfn_slot,
-        record_matches,
+        type_name,
+        track_record_name,
     }
 }
 #[repr(C)]
@@ -237,25 +243,11 @@ unsafe extern "C" {
         actual_count: u64,
         explicit_count: wire::Optional<u64>,
     ) -> SpecializeCursor;
-    #[link_name = "bootstrap.generic_instance::specialize_step"]
-    fn specialize_step(
-        state: *mut SpecializeCursor,
-        host: Host,
-        context: *mut c_void,
-    ) -> SpecializeNeed;
-    #[link_name = "bootstrap.generic_instance::match_start"]
-    fn match_start(
-        mode: MatchMode,
-        source: wire::SignatureNode,
-        function_offset: u64,
-        actual: TypeInfo,
-        index: u64,
-        name: NameBytes,
-        inferred: wire::Optional<u32>,
-        known: u32,
-    ) -> MatchCursor;
-    #[link_name = "bootstrap.generic_instance::match_step"]
-    fn match_step(state: *mut MatchCursor, host: Host, context: *mut c_void) -> MatchNeed;
+    #[link_name = "bootstrap.generic_instance::walk_specialization"]
+    fn walk_specialization(
+        state: *mut SpecializeCursor, host: Host, context: *mut c_void,
+        stack: MatchStack, names: RecordNames<'_>,
+    ) -> SpecializationNeed;
     #[link_name = "bootstrap.generic_instance::bind_instance"]
     fn bind_instance(
         function: wire::SignatureNode,
@@ -310,12 +302,13 @@ enum Problem {
     ArrayCount,
     RecordValue,
     RecordConstConflict,
+    UnknownRecordType,
+    UnknownRecordValue,
 }
 
 #[derive(Clone, Copy)]
 struct Context<'a> {
     world: &'a World,
-    key: &'a str,
     callee: &'a Arc<Definition>,
     source: &'a Source,
     module: &'a str,
@@ -327,6 +320,7 @@ struct Frame<'a, 'b> {
     actuals: &'a [Actual<'b>],
     explicit: Option<&'a [GenericArgument]>,
     current: Option<Ty>,
+    matches: Vec<Matching>,
     types: Vec<TypeArgument>,
     values: Vec<u32>,
     error: Option<Diagnostic>,
@@ -365,6 +359,8 @@ unsafe extern "C" fn fail(
     let f = unsafe { frame(raw) };
     let name = unsafe { text(name) };
     let (code, message): (&'static str, String) = match problem {
+        Problem::UnknownRecordType => ("B031", format!("未知或不明确的记录类型 {name}")),
+        Problem::UnknownRecordValue => ("B031", format!("未知记录 {name}")),
         Problem::GenericArguments => (
             "B235",
             "泛型实参必须完整给出，或只给全部 const 实参并推导类型".into(),
@@ -443,7 +439,11 @@ unsafe extern "C" fn fail(
         ),
     };
     f.error = Some(Diagnostic {
-        source: f.context.source.clone(),
+        source: if matches!(problem, Problem::UnknownRecordType | Problem::UnknownRecordValue) {
+            f.context.callee.source.clone()
+        } else {
+            f.context.source.clone()
+        },
         span: f.context.span,
         code,
         message,
@@ -533,26 +533,17 @@ async fn family(c: Context<'_>, index: u64, value: &Ty, span: Span) -> Result<bo
         &mut crate::frontend::ActiveTypes::default(),
     )).await }
 }
-fn record_base(c: Context<'_>, formal: wire::SignatureNode, value: bool) -> Result<String> {
-    let source = c.callee.function.child::<wire::TypeNode>(formal.offset);
-    c.world
-        .resolve(source.name(), &c.callee.module, &c.callee.imports, false)
-        .unique()
-        .ok_or_else(|| Diagnostic {
-            source: c.callee.source.clone(),
-            span: c.span,
-            code: "B031",
-            message: if value {
-                format!("未知记录 {}", source.name())
-            } else {
-                format!("未知或不明确的记录类型 {}", source.name())
-            },
-        })
+unsafe extern "C" fn type_name(value: *const c_void, index: u64) -> NameBytes {
+    NameBytes::new(&unsafe { ty(value) }.arguments[index as usize].name)
 }
-unsafe extern "C" fn record_matches(value: *const c_void, base: NameBytes) -> u32 {
-    u32::from(record_key_matches(unsafe { text(base) }, unsafe {
-        ty(value)
-    }))
+unsafe extern "C" fn track_record_name(raw: *mut c_void, name: NameBytes) {
+    let context = unsafe { frame(raw) }.context;
+    let input = crate::build::Declaration::RecordName {
+        name: unsafe { text(name) }.into(),
+        module: context.callee.module.clone(),
+        imports: context.callee.imports.to_vec(),
+    };
+    context.world.build_declarations.as_ref().unwrap().borrow_mut().insert(input);
 }
 
 struct InstanceFrame<'a> {
@@ -635,27 +626,23 @@ struct Matching {
     // replace an actual Ty still borrowed by the parent's remaining slots.
     actual: Option<Box<Ty>>,
     child: Option<Box<Ty>>,
-    base: Option<String>,
 }
-pub(super) struct Specialization<'a, 'b> {
+struct Specialization<'a, 'b> {
     data: Box<Frame<'a, 'b>>,
     cursor: SpecializeCursor,
-    matches: Vec<Matching>,
 }
-pub(super) enum SpecializationNeed {
-    ExplicitType,
-    ExplicitDataset,
-    FamilyCurrent,
-    FamilyActual,
-    ExplicitValue,
-    ActualType,
-    ChildType,
-    RecordName,
+unsafe extern "C" fn current_match(raw: *mut c_void) -> *mut MatchCursor {
+    let frame = unsafe { frame(raw) };
+    frame.matches.last_mut().map_or(ptr::null_mut(), |active| &mut active.cursor)
 }
-pub(super) enum SpecializationProgress<'a, 'b> {
-    Need(Specialization<'a, 'b>, SpecializationNeed),
-    Instance(Instantiation<'a>),
+unsafe extern "C" fn push_match(raw: *mut c_void, cursor: MatchCursor) {
+    unsafe { frame(raw) }.matches.push(Matching { cursor, actual: None, child: None });
 }
+unsafe extern "C" fn pop_match(raw: *mut c_void) {
+    drop(unsafe { frame(raw) }.matches.pop());
+}
+const MATCH_STACK: MatchStack = MatchStack { current: current_match, push: push_match, pop: pop_match };
+
 impl<'a, 'b> Specialization<'a, 'b> {
     fn new(
         world: &'a World,
@@ -680,7 +667,6 @@ impl<'a, 'b> Specialization<'a, 'b> {
             data: Box::new(Frame {
                 context: Context {
                     world,
-                    key,
                     callee,
                     source,
                     module,
@@ -690,212 +676,81 @@ impl<'a, 'b> Specialization<'a, 'b> {
                 actuals,
                 explicit,
                 current: None,
+                matches: Vec::new(),
                 types: Vec::new(),
                 values: Vec::new(),
                 error: None,
             }),
             cursor,
-            matches: Vec::new(),
         }
     }
-    fn push_match(
-        &mut self,
-        mode: MatchMode,
-        source: wire::SignatureNode,
-        function_offset: u64,
-        actual: TypeInfo,
-        index: u64,
-        name: NameBytes,
-        inferred: wire::Optional<u32>,
-        known: u32,
-    ) {
-        let cursor = unsafe {
-            match_start(
-                mode,
-                source,
-                function_offset,
-                actual,
-                index,
-                name,
-                inferred,
-                known,
-            )
-        };
-        self.matches.push(Matching {
-            cursor,
-            actual: None,
-            child: None,
-            base: None,
-        });
-    }
-    pub(super) fn advance(mut self) -> Result<SpecializationProgress<'a, 'b>> {
-        loop {
-            if let Some(active) = self.matches.last_mut() {
-                let need = unsafe {
-                    match_step(
-                        &mut active.cursor,
-                        host(),
-                        (&mut *self.data as *mut Frame<'_, '_>).cast(),
-                    )
-                };
-                if let Some(error) = self.data.error.take() {
-                    return Err(error);
-                }
-                match need {
-                    MatchNeed::Done => {
-                        let finished = self.matches.pop().unwrap();
-                        if finished.cursor.mode == MatchMode::Value {
-                            if let Some(parent) = self.matches.last_mut() {
-                                parent.cursor.inferred = finished.cursor.inferred;
-                            } else {
-                                self.cursor.inferred = finished.cursor.inferred;
-                            }
-                        }
-                    }
-                    MatchNeed::TypeChild | MatchNeed::ValueChild => {
-                        let c = self.matches.last().unwrap().cursor;
-                        let mode = match need {
-                            MatchNeed::TypeChild => MatchMode::Type,
-                            _ => MatchMode::Value,
-                        };
-                        self.push_match(
-                            mode,
-                            c.next,
-                            c.function_offset,
-                            c.next_actual,
-                            c.index,
-                            c.name,
-                            c.inferred,
-                            c.next_known,
-                        );
-                    }
-                    MatchNeed::FamilyActual => {
-                        return Ok(SpecializationProgress::Need(
-                            self,
-                            SpecializationNeed::FamilyActual,
-                        ));
-                    }
-                    MatchNeed::ActualType => {
-                        return Ok(SpecializationProgress::Need(
-                            self,
-                            SpecializationNeed::ActualType,
-                        ));
-                    }
-                    MatchNeed::ChildType => {
-                        return Ok(SpecializationProgress::Need(
-                            self,
-                            SpecializationNeed::ChildType,
-                        ));
-                    }
-                    MatchNeed::RecordName => {
-                        return Ok(SpecializationProgress::Need(
-                            self,
-                            SpecializationNeed::RecordName,
-                        ));
-                    }
-                }
-                continue;
-            }
-            let need = unsafe {
-                specialize_step(
-                    &mut self.cursor,
-                    host(),
-                    (&mut *self.data as *mut Frame<'_, '_>).cast(),
-                )
-            };
-            match need {
-                SpecializeNeed::Failed => return Err(self.data.error.take().unwrap()),
-                SpecializeNeed::TypeChild | SpecializeNeed::ValueChild => {
-                    let c = self.cursor;
-                    let mode = match need {
-                        SpecializeNeed::TypeChild => MatchMode::Type,
-                        _ => MatchMode::Value,
-                    };
-                    self.push_match(
-                        mode,
-                        c.next,
-                        c.function.offset,
-                        c.next_actual,
-                        c.index,
-                        c.name,
-                        c.inferred,
-                        u32::from(mode == MatchMode::Type),
-                    );
-                }
-                SpecializeNeed::ExplicitType => {
-                    return Ok(SpecializationProgress::Need(
-                        self,
-                        SpecializationNeed::ExplicitType,
-                    ));
-                }
-                SpecializeNeed::ExplicitDataset => {
-                    return Ok(SpecializationProgress::Need(
-                        self,
-                        SpecializationNeed::ExplicitDataset,
-                    ));
-                }
-                SpecializeNeed::FamilyCurrent => {
-                    return Ok(SpecializationProgress::Need(
-                        self,
-                        SpecializationNeed::FamilyCurrent,
-                    ));
-                }
-                SpecializeNeed::ExplicitValue => {
-                    return Ok(SpecializationProgress::Need(
-                        self,
-                        SpecializationNeed::ExplicitValue,
-                    ));
-                }
-                SpecializeNeed::Instantiate => {
-                    let c = self.data.context;
-                    let next = Instantiation::new(
-                        c.world,
-                        c.key,
-                        c.callee,
-                        mem::take(&mut self.data.types),
-                        Values::Owned(mem::take(&mut self.data.values)),
-                    );
-                    return Ok(SpecializationProgress::Instance(next));
-                }
-            }
-        }
-    }
-    pub(super) async fn fulfill(mut self, need: SpecializationNeed) -> Result<Self> {
+    fn advance(&mut self) -> SpecializationNeed {
         let c = self.data.context;
+        let names = RecordNames {
+            directory: c.world.declarations.records.resolution_catalog(),
+            module_name: NameBytes::new(&c.callee.module),
+            imports: c.callee.imports.as_ptr().cast(),
+            count: c.callee.imports.len() as u64,
+            import_name,
+            tracking: u32::from(c.world.build_declarations.is_some()),
+        };
+        unsafe { walk_specialization(&mut self.cursor, host(), ptr::from_mut(&mut *self.data).cast(), MATCH_STACK, names) }
+    }
+}
+pub(crate) async fn specialize(
+    world: &World,
+    key: &str,
+    actuals: &[Actual<'_>],
+    explicit: Option<&[GenericArgument]>,
+    context: (&Source, &str, &[String]),
+    span: Span,
+) -> Result<Instance> {
+    let mut query = Specialization::new(world, key, actuals, explicit, context, span);
+    loop {
+        let c = query.data.context;
+        let need = query.advance();
         match need {
+            SpecializationNeed::Failed => return Err(query.data.error.take().unwrap()),
+            SpecializationNeed::Instantiate => {
+                let data = query.data;
+                return unsafe {
+                    world.call(Instantiation::new(world, key, data.context.callee, data.types,
+                        Values::Owned(data.values)).drive()).await
+                };
+            }
             SpecializationNeed::ExplicitType => {
-                let input = unsafe { semantic(self.cursor.semantic) };
-                self.data.current = Some(if self.cursor.unit != 0 {
+                let input = unsafe { semantic(query.cursor.semantic) };
+                query.data.current = Some(if query.cursor.unit != 0 {
                     Ty::unit()
                 } else {
                     unsafe { c.world.call(c.world.ty(input, c.source, c.span, c.module, c.imports)).await }?
                 });
             }
             SpecializationNeed::ExplicitDataset => {
-                let input = unsafe { semantic(self.cursor.semantic) };
+                let input = unsafe { semantic(query.cursor.semantic) };
                 let count = unsafe { c.world.call(c.world.shape(&input.count, c.source, c.span, c.module, c.imports)).await }?;
-                self.data.current = Some(Ty::owned_dataset(
-                    self.data.current.take().unwrap().syntax(),
+                query.data.current = Some(Ty::owned_dataset(
+                    query.data.current.take().unwrap().syntax(),
                     count,
                 ));
             }
             SpecializationNeed::FamilyCurrent => {
-                self.cursor.scalar = u32::from(unsafe { c.world.call(family(
+                query.cursor.scalar = u32::from(unsafe { c.world.call(family(
                     c,
-                    self.cursor.index,
-                    self.data.current.as_ref().unwrap(),
+                    query.cursor.index,
+                    query.data.current.as_ref().unwrap(),
                     c.callee.function.span(),
                 )).await }?);
             }
             SpecializationNeed::ExplicitValue => {
-                let input = self.data.explicit.unwrap()
-                    [(self.cursor.first_value + self.cursor.index) as usize]
+                let input = query.data.explicit.unwrap()
+                    [(query.cursor.first_value + query.cursor.index) as usize]
                     .shape()
                     .unwrap();
-                self.cursor.scalar = unsafe { c.world.call(c.world.shape(&Some(input), c.source, c.span, c.module, c.imports)).await }?.unwrap();
+                query.cursor.scalar = unsafe { c.world.call(c.world.shape(&Some(input), c.source, c.span, c.module, c.imports)).await }?.unwrap();
             }
             SpecializationNeed::FamilyActual => {
-                let m = self.matches.last_mut().unwrap();
+                let m = query.data.matches.last_mut().unwrap();
                 m.cursor.scalar = u32::from(unsafe { c.world.call(family(
                     c,
                     m.cursor.index,
@@ -904,7 +759,7 @@ impl<'a, 'b> Specialization<'a, 'b> {
                 )).await }?);
             }
             SpecializationNeed::ActualType | SpecializationNeed::ChildType => {
-                let m = self.matches.last_mut().unwrap();
+                let m = query.data.matches.last_mut().unwrap();
                 let input = unsafe { semantic(m.cursor.semantic) };
                 let actual = Box::new(if m.cursor.unit != 0 {
                     Ty::unit()
@@ -923,32 +778,6 @@ impl<'a, 'b> Specialization<'a, 'b> {
                     }
                 }
             }
-            SpecializationNeed::RecordName => {
-                let m = self.matches.last_mut().unwrap();
-                m.base = Some(record_base(
-                    c,
-                    m.cursor.source,
-                    m.cursor.mode == MatchMode::Value,
-                )?);
-                m.cursor.base = NameBytes::new(m.base.as_ref().unwrap());
-            }
-        }
-        Ok(self)
-    }
-}
-pub(crate) async fn specialize(
-    world: &World,
-    key: &str,
-    actuals: &[Actual<'_>],
-    explicit: Option<&[GenericArgument]>,
-    context: (&Source, &str, &[String]),
-    span: Span,
-) -> Result<Instance> {
-    let mut query = Specialization::new(world, key, actuals, explicit, context, span);
-    loop {
-        match query.advance()? {
-            SpecializationProgress::Need(pending, need) => query = unsafe { world.call(pending.fulfill(need)).await }?,
-            SpecializationProgress::Instance(instance) => return unsafe { world.call(instance.drive()).await },
         }
     }
 }

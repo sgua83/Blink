@@ -2,6 +2,8 @@ module bootstrap.generic_instance;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.instance_domain;
+import bootstrap.declarations;
+import bootstrap.names;
 
 // These descriptors borrow the original Ty/TypeName and sealed source storage.
 struct TypeInfo {
@@ -21,13 +23,13 @@ enum Problem:u32 {
     CfnPosition=18; ResultType=19; ResultTypeArgument=20; ArrayType=21;
     ArrayElement=22; ArrayArity=23; RecordType=24; RecordTypeArgument=25;
     DatasetCount=26; CfnValue=27; CfnValueArity=28; ResultValue=29;
-    ArrayValue=30; ArrayCount=31; RecordValue=32; RecordConstConflict=33;
+    ArrayValue=30; ArrayCount=31; RecordValue=32; RecordConstConflict=33; UnknownRecordType=34; UnknownRecordValue=35;
 };
 enum MatchMode:u32 { Type=0; Value=1; };
 enum Need:u32 {
     Done=0; TypeChild=1; ValueChild=2; ExplicitType=3; ExplicitDataset=4;
     FamilyCurrent=5; FamilyActual=6; ExplicitValue=7; ActualType=8;
-    ChildType=9; RecordName=10; Instantiate=11;
+    ChildType=9; Instantiate=11; Failed=12;
 };
 // Native operations only borrow original metadata or mutate the original result
 // containers. World queries return through Need after this B call has ended.
@@ -45,7 +47,8 @@ struct Host {
     cfn<TypeInfo,address> view;
     cfn<SemanticInfo,address> dataset_syntax;
     cfn<CfnSlot,address,u64> cfn_slot;
-    cfn<bool,address,NameBytes> record_matches;
+    cfn<NameBytes,address,u64> type_name;
+    cfn<void,address,NameBytes> track_record_name;
 };
 enum InstanceChecks:u32 { None=0; Interface=1; CAbiAndInterface=2; };
 struct InstanceHost {
@@ -63,25 +66,37 @@ struct SpecializeCursor {
     Optional<u64> explicit_count; u32 explicit_types; u64 first_value;
     u64 index; u64 position; NameBytes name; Optional<u32> inferred;
     u32 scalar; u32 unit; SemanticInfo semantic;
-    SignatureNode next; TypeInfo next_actual;
+    u64 next; TypeInfo next_actual;
 };
 struct MatchCursor {
-    MatchMode mode; u32 phase; SignatureNode source; u64 function_offset;
-    TypeInfo actual; NameBytes name; NameBytes base; u64 index; u64 position;
+    MatchMode mode; u32 phase; u64 offset;
+    TypeInfo actual; NameBytes name; u64 index; u64 position;
     Optional<u32> inferred; u32 scalar; u32 unit; u32 known;
-    SignatureNode next; TypeInfo next_actual; SemanticInfo semantic; u32 next_known;
+    u64 next; TypeInfo next_actual; SemanticInfo semantic; u32 next_known;
 };
 extern "C" SpecializeCursor specialize_start(SignatureNode function,u64 actual_count,Optional<u64> explicit_count) on cpu;
-extern "C" Need specialize_step(address state,Host host,address context) on cpu
+struct MatchStack {
+    cfn<address,address> current;
+    cfn<void,address,MatchCursor> push;
+    cfn<void,address> pop;
+};
+struct RecordDirectory { address catalog; cfn<u32,address> visible; };
+struct RecordNames {
+    RecordDirectory directory;
+    NameBytes module_name;
+    address imports;
+    u64 count;
+    cfn<NameBytes,address,u64> import_name;
+    u32 tracking;
+};
+extern "C" Need walk_specialization(inout SpecializeCursor root,Host host,address context,MatchStack stack,RecordNames names) on cpu
     requires nonzero(host.fail) requires nonzero(host.actual) requires nonzero(host.explicit_argument)
-    requires nonzero(host.has_type) requires nonzero(host.push_type) requires nonzero(host.push_value);
-extern "C" MatchCursor match_start(MatchMode mode,SignatureNode source,u64 function_offset,TypeInfo actual,
-    u64 index,NameBytes name,Optional<u32> inferred,u32 known) on cpu;
-extern "C" Need match_step(address state,Host host,address context) on cpu
-    requires nonzero(host.fail) requires nonzero(host.has_type) requires nonzero(host.same_type)
-    requires nonzero(host.keep_type) requires nonzero(host.child) requires nonzero(host.element)
-    requires nonzero(host.view) requires nonzero(host.dataset_syntax) requires nonzero(host.cfn_slot)
-    requires nonzero(host.record_matches);
+    requires nonzero(host.has_type) requires nonzero(host.same_type) requires nonzero(host.keep_type)
+    requires nonzero(host.push_type) requires nonzero(host.push_value) requires nonzero(host.child)
+    requires nonzero(host.element) requires nonzero(host.view) requires nonzero(host.dataset_syntax)
+    requires nonzero(host.cfn_slot) requires nonzero(host.type_name) requires nonzero(host.track_record_name)
+    requires nonzero(stack.current) requires nonzero(stack.push) requires nonzero(stack.pop)
+    requires nonzero(names.directory.visible) requires nonzero(names.import_name);
 extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,u64 type_count,u64 value_count,
     InstanceHost host,address context) on cpu
     requires nonzero(host.implementation) requires nonzero(host.external)

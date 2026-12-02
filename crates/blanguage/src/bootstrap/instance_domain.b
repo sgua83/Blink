@@ -115,12 +115,12 @@ bool key_decimal(u32 value, address output, cfn<bool,address,NameBytes> append) 
 }
 
 extern "C" bool emit_key(InstanceName name, address output, cfn<bool,address,NameBytes> append) on cpu
-    requires nonzero(name.next_type) requires nonzero(append) {
+    requires nonzero(name.type_name) requires nonzero(append) {
     if (!append(output, name.base) || !key_mark(u8(60), output, append)) { return false; }
     u64 index = 0u64;
     while (index < name.type_count) {
         if (index != 0u64 && !key_mark(u8(44), output, append)) { return false; }
-        if (!append(output, name.next_type(name.type_context))) { return false; }
+        if (!append(output, name.type_name(name.type_context,index))) { return false; }
         index += 1u64;
     }
     index = 0u64;
@@ -150,7 +150,7 @@ extern "C" bool match_key_part(address output, NameBytes part) on cpu {
     return true;
 }
 
-extern "C" bool matches_key(InstanceName name, NameBytes actual) on cpu requires nonzero(name.next_type) {
+extern "C" bool matches_key(InstanceName name, NameBytes actual) on cpu requires nonzero(name.type_name) {
     KeyComparison compared = KeyComparison(actual, 0u64);
     return emit_key(name, address_of(compared), c_function(match_key_part)) && compared.cursor == actual.length;
 }
