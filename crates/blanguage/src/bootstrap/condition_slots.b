@@ -2,6 +2,7 @@ module bootstrap.condition_slots;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 import bootstrap.clause_storage;
+import bootstrap.condition_graph;
 import bootstrap.output_bindings;
 import bootstrap.proof_origins;
 import bootstrap.scalar_fold;
@@ -250,40 +251,39 @@ address condition_field(address slots,usize component) on cpu {
     return unsafe_position<address>(slot_at(slots,component));
 }
 
-ProofConditionCases rename_condition_pair(ProofConditionCases cases,address source,usize output,
-    cfn<ProofConditionCases,address,address> rename) on cpu requires nonzero(rename) {
+address rename_condition_pair(ProofConditionCases cases,address source,usize output) on cpu {
     OrderedTree bindings=OrderedTree(address(),0u64,0u64,0u64);
     let table=unsafe_address(address_bits(address_of(bindings)));
     let target=make_key_identity(NumericIdentity(IdentityKind::Register,output,0u64,0u64));
     write_output_binding(table,source,unsafe_address(address_bits(address_of(target))));
-    let result=rename(unsafe_address(address_bits(address_of(cases))),table);
+    let result=rename_output_condition(cases.no,cases.yes,table);
     fact_tree_clear(table);
     clause_release(cases.no);
     clause_release(cases.yes);
     return result;
 }
 
-void bind_common_value_condition(CommonConditionOperand operand,usize component,address outputs,
-    cfn<ProofConditionCases,address,address> rename) on cpu requires nonzero(rename) {
+void bind_common_value_condition(CommonConditionOperand operand,usize component,address outputs) on cpu {
     let original=condition_field(operand.slots,component);
     if(original==address()){return;}
-    ProofConditionCases cases=constrain_condition_cases(original,operand.aliases,operand.aliases,address());
+    let cases=constrain_condition_cases(original,operand.aliases,operand.aliases,address());
     if(outputs!=address()){
         let target=unsafe_address(address_bits(outputs)+component*size_of<usize>());
-        cases=rename_condition_pair(cases,first_condition_origin(operand.origins,component),unsafe_position<usize>(target),rename);
+        let binding=rename_condition_pair(cases,first_condition_origin(operand.origins,component),unsafe_position<usize>(target));
+        condition_slots_set(operand.slots,component,binding);
+    }else{
+        condition_slots_set(operand.slots,component,condition_payload(cases));
     }
-    condition_slots_set(operand.slots,component,condition_payload(cases));
 }
 
 extern "C" void bind_common_value_conditions(ProofConditionType shape,CommonConditionOperand left,
-    CommonConditionOperand right,address outputs,cfn<ProofConditionCases,address,address> rename) on cpu
-    requires nonzero(shape.scalar) requires nonzero(rename) {
+    CommonConditionOperand right,address outputs) on cpu requires nonzero(shape.scalar) {
     usize component=0u64;
     while(component<shape.width){
         let kind=scalar_encoding(shape.scalar(shape.model,component)).kind;
         if(kind==ScalarKind::Signed || kind==ScalarKind::Unsigned){
-            bind_common_value_condition(left,component,outputs,rename);
-            bind_common_value_condition(right,component,outputs,rename);
+            bind_common_value_condition(left,component,outputs);
+            bind_common_value_condition(right,component,outputs);
         }
         component+=1u64;
     }

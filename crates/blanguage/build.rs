@@ -183,7 +183,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "common_facts" => &["fact_key", "proof_facts", "scalar_fold", "output_bindings"],
                 "condition_codec" => &["value_format", "contract_codec", "condition_index", "condition_graph", "condition_evaluation", "condition_slots", "clause_storage", "proof_facts"],
                 "contract_codec" => &["value_format", "condition_index", "fact_key", "proof_facts", "scalar_fold"],
-                "condition_slots" => &["clause_storage", "fact_key",
+                "condition_slots" => &["clause_storage", "condition_graph", "fact_key",
                     "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
                 "host_sdk" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);

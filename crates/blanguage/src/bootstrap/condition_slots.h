@@ -37,8 +37,7 @@ struct ProofConditionOperand { address slots; address nonzero; usize nonzero_cou
 struct ModeledConditionOperand { ProofConditionOperand proof; PathConditionSource source; address path; };
 struct CommonConditionOperand { address slots; address origins; address aliases; };
 extern "C" void bind_common_value_conditions(ProofConditionType shape,CommonConditionOperand left,
-    CommonConditionOperand right,address outputs,cfn<ProofConditionCases,address,address> rename) on cpu
-    requires nonzero(shape.scalar) requires nonzero(rename);
+    CommonConditionOperand right,address outputs) on cpu requires nonzero(shape.scalar);
 extern "C" ProofConditionCases select_condition_cases(ProofConditionCases branch,ProofConditionCases yes,ProofConditionCases no) on cpu;
 extern "C" ProofConditionCases common_condition_terms(ProofConditionCases first,address terms,usize count) on cpu;
 extern "C" ProofConditionCases read_condition_cases(ProofConditionOperand operand,usize component) on cpu;

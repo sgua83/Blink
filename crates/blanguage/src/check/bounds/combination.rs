@@ -1,6 +1,6 @@
 //! The B Clause owner composes the original immutable nodes.
 use super::{Clause, Condition, ConditionSlots, SharedCondition, StoredClause, Domains, Fact, Facts,
-    OriginRows, OutputBindings, Proof, Reg, ScalarRanges, Ty, ValueIdentity, range_sets};
+    OriginRows, Proof, Reg, ScalarRanges, Ty, ValueIdentity, range_sets};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr::{self, NonNull}};
 type Slot = *mut c_void;
 type Borrowed = *const c_void;
@@ -106,7 +106,7 @@ pub(super) fn bind_common_value(
     let left = CommonOperand { slots: &mut left.conditions, origins: &left.origins, aliases: left_aliases.raw() };
     let right = CommonOperand { slots: &mut right.conditions, origins: &right.origins, aliases: right_aliases.raw() };
     let outputs = outputs.map_or(ptr::null(), <[Reg]>::as_ptr);
-    unsafe { bind_common_value_conditions(ConditionType::new(Some(left_ty)), left, right, outputs, rename_common_pair) }
+    unsafe { bind_common_value_conditions(ConditionType::new(Some(left_ty)), left, right, outputs) }
 }
 
 #[derive(Clone, Copy)]
@@ -132,11 +132,6 @@ impl OwnedConditionCases {
     fn into_condition(self) -> Condition {
         Condition { cases: unsafe { [Clause::from_raw(self.no), Clause::from_raw(self.yes)] } }
     }
-}
-
-unsafe extern "C" fn rename_common_pair(cases: *const Condition, bindings: &OutputBindings) -> Condition {
-    // Both roots stay borrowed through the original shared graph traversal.
-    unsafe { &*cases }.output_bound(bindings)
 }
 
 #[repr(C)]
@@ -176,7 +171,7 @@ impl ModeledOperand {
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_slots::bind_common_value_conditions"]
     fn bind_common_value_conditions(shape: ConditionType, left: CommonOperand, right: CommonOperand,
-        outputs: *const Reg, rename: unsafe extern "C" fn(*const Condition, &OutputBindings) -> Condition);
+        outputs: *const Reg);
     #[link_name = "bootstrap.condition_slots::join_condition_slots"]
     fn join_condition_slots(output: &mut ConditionSlots, width: usize, left: ModeledOperand, right: ModeledOperand,
         branch: ConditionCases);

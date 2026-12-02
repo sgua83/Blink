@@ -300,6 +300,7 @@ struct OutputRenameHost {
 };
 extern "C" void rename_output_graph(address context,address bindings,OutputRenameHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.emit);
+address rename_output_condition(address no,address yes,address bindings) on cpu;
 
 
 enum ProofDomainKind:u32 { Other=0; FixedLength=1; ResourceLength=2; KnownBits=3; Numeric=4; };

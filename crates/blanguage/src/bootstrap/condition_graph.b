@@ -2229,10 +2229,9 @@ address rename_output_facts(address original,address facts,address bindings) on 
     return checked_clause_facts(output);
 }
 
-address rename_output_node(address memo,address source,SourceNode node,address bindings) on cpu {
-    let original = unsafe_position<address>(source);
+address rename_output_node(address memo,address original,SourceNode node,address bindings) on cpu {
     if (node.kind == 1 && node.empty == 0) {
-        return rename_output_facts(original,node.left,bindings);
+        return rename_output_facts(original,query_facts_read(original),bindings);
     }
     if (node.kind >= 2) {
         let left = output_result(memo,node.left);
@@ -2256,6 +2255,30 @@ address rename_output_node(address memo,address source,SourceNode node,address b
     return original;
 }
 
+struct OutputRenameFrame { address payload; u32 expanded; };
+
+address rename_graph_root(inout ContractClauseMemo results,address root,address bindings,inout TraversalStack stack) on cpu {
+    let memo = address_of(results);
+    stack_push(stack,OutputRenameFrame(root,0));
+    while (stack.length != 0u64) {
+        let frame = stack_pop<OutputRenameFrame>(stack);
+        let original = frame.payload;
+        let key = address_bits(original);
+        if (contract_memo_emitted(memo,key,0) != address()) { continue; }
+        let node = clause_source(address_of(original));
+        if (frame.expanded == 0 && node.kind >= 2) {
+            stack_push(stack,OutputRenameFrame(original,1));
+            stack_push(stack,OutputRenameFrame(unsafe_position<address>(node.right),0));
+            if (node.kind == 4) { stack_push(stack,OutputRenameFrame(unsafe_position<address>(node.no),0)); }
+            stack_push(stack,OutputRenameFrame(unsafe_position<address>(node.left),0));
+            continue;
+        }
+        let result = rename_output_node(memo,original,node,bindings);
+        remember_contract_emission(memo,key,result);
+    }
+    return contract_memo_emitted(memo,address_bits(root),1);
+}
+
 extern "C" void rename_output_graph(address context,address bindings,OutputRenameHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.emit) {
     let empty = IdentityTable(address(),0u64,0u64);
@@ -2265,26 +2288,21 @@ extern "C" void rename_output_graph(address context,address bindings,OutputRenam
     while (true) {
         let root = host.root(context);
         if (root == address()) { break; }
-        stack_push(stack,PostorderFrame(root,0));
-        while (stack.length != 0u64) {
-            let frame = stack_pop<PostorderFrame>(stack);
-            let key = numbered_clause_key(frame.source);
-            if (contract_memo_emitted(memo,key,0) != address()) { continue; }
-            let node = clause_source(frame.source);
-            if (frame.expanded == 0 && node.kind >= 2) {
-                stack_push(stack,PostorderFrame(frame.source,1));
-                stack_push(stack,PostorderFrame(node.right,0));
-                if (node.kind == 4) { stack_push(stack,PostorderFrame(node.no,0)); }
-                stack_push(stack,PostorderFrame(node.left,0));
-                continue;
-            }
-            let result = rename_output_node(memo,frame.source,node,bindings);
-            remember_contract_emission(memo,key,result);
-        }
-        host.emit(context,contract_memo_emitted(memo,numbered_clause_key(root),1));
+        host.emit(context,rename_graph_root(results,unsafe_position<address>(root),bindings,stack));
     }
     traversal_stack_drop(stack);
     drop_contract_clause_memo(memo);
+}
+
+address rename_output_condition(address no,address yes,address bindings) on cpu {
+    let empty = IdentityTable(address(),0u64,0u64);
+    ContractClauseMemo results = ContractClauseMemo(empty,empty,empty);
+    TraversalStack stack = TraversalStack(address(),0u64,0u64);
+    let renamed_no = rename_graph_root(results,no,bindings,stack);
+    let renamed_yes = rename_graph_root(results,yes,bindings,stack);
+    traversal_stack_drop(stack);
+    drop_contract_clause_memo(address_of(results));
+    return clause_pair(StoredClauseKind::Condition,0,renamed_no,renamed_yes);
 }
 
 
