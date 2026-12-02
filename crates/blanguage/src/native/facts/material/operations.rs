@@ -372,7 +372,7 @@ impl Encode for ir::GenerationAnchor {
             Self::StageConstantReference{ reference, retained } => { (25u32).encode(writer); reference.encode(writer); retained.encode(writer); },
             Self::DomainCallLiteral{ call, evaluation } => { (26u32).encode(writer); call.encode(writer); evaluation.encode(writer); },
             Self::DeclarationReference{ declaration, retained } => { (27u32).encode(writer); declaration.encode(writer); retained.encode(writer); },
-            Self::ContractCondition{ declaration, span, retained } => { (28u32).encode(writer); declaration.encode(writer); Range::capture(Some(&declaration.source().text), *span).encode(writer); retained.encode(writer); },
+            Self::ContractCondition{ declaration, span, retained } => { (28u32).encode(writer); declaration.encode(writer); Range::write(&declaration.source().text, *span, writer); retained.encode(writer); },
         }
     }
 }
@@ -441,9 +441,8 @@ impl GenerationAnchor {
             Self::DeclarationReference { declaration, retained } => format!("{{\"kind\":\"declaration_reference\",\"declaration\":{},\"retained\":{}}}",
                 declaration.json(), retained.ir_json()),
             Self::ContractCondition { declaration, span, retained } => {
-                let mut fields = vec![("kind", text("contract_condition")),
-                    ("declaration", declaration.json()), ("retained", retained.ir_json())];
-                fields.extend(span.fields()); object(&fields)
+                format!("{{\"kind\":\"contract_condition\",\"declaration\":{},\"retained\":{},{}}}",
+                    declaration.json(), retained.ir_json(), span.json())
             },
             Self::UnaryConstantFold { expression, operation, scalar, input_bits, result_bits, component_index, component_count } => format!("{{\"kind\":\"unary_constant_fold\",\"expression\":{},\"operation\":{},\"scalar\":{},\"input_bits\":\"0x{:016x}\",\"result_bits\":\"0x{:016x}\",\"component_index_base\":0,\"component_index\":{},\"component_count\":{}}}",
                 expression.as_deref().map_or_else(|| "null".into(), SourceSite::json), text(&format!("{operation:?}")), text(&format!("{scalar:?}")), input_bits, result_bits, component_index, component_count),

@@ -1,5 +1,4 @@
 //! Source-free encoding belongs to the original CPU facts, shared by BLCR and COFF.
-mod source;
 mod abi;
 mod operations;
 use crate::{codec::{Encode, Writer, record, variants}, native::{CodeSources, Region, RegionKind, TailReference}};
@@ -304,5 +303,292 @@ pub(crate) mod cpu_ranges {
             saved: Restore::saved, validate_source: Restore::validate_source, apply: Restore::apply,
         }) };
         finish(status, state.error)
+    }
+}
+
+// The SDK lends original source fields to the B codec. Saved facts hold their
+// already checked canonical record, independent of the original source text.
+pub(super) mod source {
+    use crate::{ast::{Source, Span}, codec::{Decode, Encode, Reader, Writer}, ir};
+    use std::{ffi::c_void, ptr, slice};
+
+    const RANGE: u32 = 0;
+    const DEFINITION: u32 = 1;
+    const DECLARATION: u32 = 2;
+    const SITE: u32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Bytes {
+        data: *const u8,
+        length: usize,
+    }
+
+    impl Bytes {
+        fn from_slice<T>(values: &[T]) -> Self {
+            Self { data: values.as_ptr().cast(), length: values.len() }
+        }
+        fn text(value: &str) -> Self { Self::from_slice(value.as_bytes()) }
+    }
+
+    impl Default for Bytes {
+        fn default() -> Self { Self::text("") }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DefinitionView {
+        module_name: Bytes,
+        name: Bytes,
+        path: Bytes,
+        path_units: Bytes,
+        source: Bytes,
+        start: usize,
+        end: usize,
+        has_path: u32,
+        path_kind: u32,
+    }
+
+    #[repr(C)]
+    struct Node {
+        definition: DefinitionView,
+        instance: Bytes,
+        target: Bytes,
+        start: usize,
+        end: usize,
+        has_source: u32,
+        has_instance: u32,
+        tag: u32,
+    }
+
+    #[repr(C)]
+    struct CaptureInput {
+        context: *mut c_void,
+        node: unsafe extern "C" fn(*mut c_void, u32, usize) -> Node,
+        inlines: usize,
+        domains: usize,
+    }
+
+    #[repr(C)]
+    struct Sink {
+        context: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    }
+
+    impl Sink {
+        fn from_bytes(bytes: &mut Vec<u8>) -> Self {
+            Self { context: ptr::from_mut(bytes).cast(), append: Self::append }
+        }
+
+        unsafe extern "C" fn append(context: *mut c_void, data: *const u8, length: usize) {
+            let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+            output.extend_from_slice(unsafe { slice::from_raw_parts(data, length) });
+        }
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)]
+    enum Status { Ready, Truncated, Overflow, Boolean, Utf8, Path, Syntax, Transition, Representation }
+
+    #[repr(C)]
+    struct ReadResult {
+        end: usize,
+        bad_text: Bytes,
+        status: Status,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.source_observation::capture_source_fact"]
+        fn capture_source_fact(kind: u32, input: CaptureInput, sink: Sink);
+        #[link_name = "bootstrap.source_observation_read::read_source_fact"]
+        fn read_source_fact(kind: u32, input: Bytes, start: usize, sink: Sink, output: u32) -> ReadResult;
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Fact<const KIND: u32>(Vec<u8>);
+
+    pub(crate) type Range = Fact<RANGE>;
+    pub(crate) type Definition = Fact<DEFINITION>;
+    pub(crate) type Declaration = Fact<DECLARATION>;
+    pub(crate) type Site = Fact<SITE>;
+
+    impl<const KIND: u32> Fact<KIND> {
+        pub(crate) fn json(&self) -> String {
+            let mut json = Vec::new();
+            unsafe {
+                read_source_fact(KIND, Bytes::from_slice(&self.0), 0, Sink::from_bytes(&mut json), 1);
+                String::from_utf8_unchecked(json)
+            }
+        }
+    }
+
+    impl Range {
+        pub(crate) fn write(source: &str, span: Span, writer: &mut Writer) {
+            Capture::write(RANGE, Subject::Range(source, span), writer);
+        }
+    }
+
+    impl<const KIND: u32> Encode for Fact<KIND> {
+        fn encode(&self, writer: &mut Writer) { writer.0.extend_from_slice(&self.0); }
+    }
+
+    impl<const KIND: u32> Decode for Fact<KIND> {
+        fn decode(reader: &mut Reader<'_>) -> crate::codec::Result<Self> {
+            reader.with_native_input(|input, position| {
+                let no_output = Sink { context: ptr::null_mut(), append: Sink::append };
+                let result = unsafe { read_source_fact(KIND, Bytes::from_slice(input), *position, no_output, 0) };
+                match result.status {
+                    Status::Ready => {
+                        let fact = Self(input[*position..result.end].to_vec());
+                        *position = result.end;
+                        Ok(fact)
+                    }
+                    Status::Truncated => Err("模块接口被截断".into()),
+                    Status::Overflow => Err("模块接口长度溢出".into()),
+                    Status::Boolean => Err("模块布尔值编码错误".into()),
+                    Status::Utf8 => {
+                        let bytes = unsafe { slice::from_raw_parts(result.bad_text.data, result.bad_text.length) };
+                        Err(std::str::from_utf8(bytes).unwrap_err().into())
+                    }
+                    Status::Path => Err("模块枚举编码错误：PathEncoding".into()),
+                    Status::Syntax => Err("模块枚举编码错误：ir::SourceSyntax".into()),
+                    Status::Transition => Err("模块枚举编码错误：ir::DomainTransition".into()),
+                    Status::Representation => Err("模块枚举编码错误：ir::DeclarationRepresentation".into()),
+                }
+            })
+        }
+    }
+
+    struct Original<'a> {
+        source: &'a Source,
+        module_name: &'a str,
+        name: &'a str,
+        span: Span,
+    }
+    impl<'a> From<&'a ir::SourceOrigin> for Original<'a> {
+        fn from(origin: &'a ir::SourceOrigin) -> Self {
+            Self { source: origin.source(), module_name: origin.module(),
+                name: origin.definition(), span: origin.span() }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Subject<'a> {
+        Range(&'a str, Span),
+        Definition(&'a ir::SourceOrigin),
+        Declaration(&'a ir::SourceDeclaration),
+        Site(&'a ir::SourceSite),
+    }
+
+    struct Capture<'a> {
+        subject: Subject<'a>,
+        #[cfg(windows)]
+        path: Vec<u16>,
+    }
+
+    impl Capture<'_> {
+        fn write(kind: u32, subject: Subject<'_>, writer: &mut Writer) {
+            let (inlines, domains) = match subject {
+                Subject::Site(site) => (site.inlined_at().len(), site.domain_path().len()),
+                _ => (0, 0),
+            };
+            let mut capture = Capture {
+                subject,
+                #[cfg(windows)]
+                path: Vec::new(),
+            };
+            unsafe {
+                capture_source_fact(kind, CaptureInput {
+                    context: ptr::from_mut(&mut capture).cast(), node: Self::node, inlines, domains,
+                }, Sink::from_bytes(&mut writer.0));
+            }
+        }
+
+        fn project(&mut self, origin: Original<'_>) -> DefinitionView {
+            let path = origin.source.path.as_os_str();
+            #[cfg(windows)]
+            let (path_units, path_kind) = {
+                use std::os::windows::ffi::OsStrExt;
+                self.path.clear();
+                self.path.extend(path.encode_wide());
+                (Bytes::from_slice(&self.path), 0)
+            };
+            #[cfg(unix)]
+            let (path_units, path_kind) = {
+                use std::os::unix::ffi::OsStrExt;
+                (Bytes::from_slice(path.as_bytes()), 1)
+            };
+            let display = path.to_str();
+            DefinitionView {
+                module_name: Bytes::text(origin.module_name), name: Bytes::text(origin.name),
+                path: Bytes::text(display.unwrap_or("")), path_units, source: Bytes::text(&origin.source.text),
+                start: origin.span.start, end: origin.span.end, has_path: u32::from(display.is_some()), path_kind,
+            }
+        }
+
+        fn range(&mut self, origin: Option<Original<'_>>, span: Span, instance: Option<&str>, target: &str, tag: u32) -> Node {
+            let has_source = u32::from(origin.is_some());
+            let definition = origin.map_or_else(DefinitionView::default, |origin| self.project(origin));
+            Node { definition, instance: Bytes::text(instance.unwrap_or("")), target: Bytes::text(target),
+                start: span.start, end: span.end, has_source, has_instance: u32::from(instance.is_some()), tag }
+        }
+
+        unsafe extern "C" fn node(context: *mut c_void, group: u32, index: usize) -> Node {
+            let capture = unsafe { &mut *context.cast::<Self>() };
+            match capture.subject {
+                Subject::Range(source, span) => Node {
+                    definition: DefinitionView { source: Bytes::text(source), ..DefinitionView::default() },
+                    instance: Bytes::default(), target: Bytes::default(), start: span.start, end: span.end,
+                    has_source: 1, has_instance: 0, tag: 0,
+                },
+                Subject::Definition(origin) =>
+                    capture.range(Some(origin.into()), origin.span(), None, "", 0),
+                Subject::Declaration(origin) => {
+                    let tag = match origin.representation() {
+                        ir::DeclarationRepresentation::Source => 0,
+                        ir::DeclarationRepresentation::CompiledInterface => 1,
+                    };
+                    capture.range(Some(Original { source: origin.source(), module_name: origin.module(),
+                        name: origin.declaration(), span: origin.span() }), origin.span(), None, "", tag)
+                }
+                Subject::Site(site) => match group {
+                    1 => {
+                        let link = &site.inlined_at()[index];
+                        capture.range(link.origin().map(Original::from), link.span(), link.instance(), "", 0)
+                    }
+                    2 => {
+                        let link = &site.domain_path()[index];
+                        let tag = match link.transition() {
+                            ir::DomainTransition::Expanded => 0,
+                            ir::DomainTransition::Compiled => 1,
+                        };
+                        capture.range(link.origin().map(Original::from), link.span(), link.instance(), link.target(), tag)
+                    }
+                    _ => {
+                        let tag = match site.syntax() {
+                            ir::SourceSyntax::Statement => 0,
+                            ir::SourceSyntax::Expression => 1,
+                            ir::SourceSyntax::Place => 2,
+                            ir::SourceSyntax::Parameter => 3,
+                        };
+                        capture.range(Some(site.origin().into()), site.span(), site.instance(), "", tag)
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn optional<T: ?Sized>(value: Option<&T>, json: impl FnOnce(&T) -> String) -> String {
+        value.map_or_else(|| "null".into(), json)
+    }
+
+    impl Encode for ir::SourceOrigin {
+        fn encode(&self, writer: &mut Writer) { Capture::write(DEFINITION, Subject::Definition(self), writer); }
+    }
+    impl Encode for ir::SourceSite {
+        fn encode(&self, writer: &mut Writer) { Capture::write(SITE, Subject::Site(self), writer); }
+    }
+    impl Encode for ir::SourceDeclaration {
+        fn encode(&self, writer: &mut Writer) { Capture::write(DECLARATION, Subject::Declaration(self), writer); }
     }
 }

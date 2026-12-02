@@ -9,16 +9,23 @@ enum Parameter {
     Parameter { index: usize, name: String, instance: String, generated: bool, site: Option<Site> },
 }
 variants!(Parameter { 0=>Frame, 1=>Parameter{index,name,instance,generated,site} });
-impl Parameter {
-    fn capture(origin: &ir::ParameterOrigin) -> Self {
-        match origin {
-            ir::ParameterOrigin::Frame => Self::Frame,
-            ir::ParameterOrigin::Parameter { index, name, instance, generated, site } => Self::Parameter {
-                index: *index, name: name.clone(), instance: instance.to_string(), generated: *generated,
-                site: site.as_deref().map(Site::capture),
-            },
+impl Encode for ir::ParameterOrigin {
+    fn encode(&self, writer: &mut Writer) {
+        match self {
+            Self::Frame => 0u32.encode(writer),
+            Self::Parameter { index, name, instance, generated, site } => {
+                1u32.encode(writer);
+                index.encode(writer);
+                name.encode(writer);
+                writer.0.extend_from_slice(&(instance.len() as u64).to_le_bytes());
+                writer.0.extend_from_slice(instance.as_bytes());
+                generated.encode(writer);
+                site.as_deref().encode(writer);
+            }
         }
     }
+}
+impl Parameter {
     fn json(&self) -> String {
         match self {
             Self::Frame => object(&[("kind", text("implicit_frame"))]),
@@ -36,10 +43,10 @@ struct AbiRange { start: usize, end: usize, kind: AbiRangeKind }
 record!(FunctionAbi { definition, instance, ranges });
 record!(AbiRange { start, end, kind });
 #[derive(Clone, Debug)]
-enum AbiRangeKind<O = super::operations::OperationOrigin> {
+enum AbiRangeKind<O = super::operations::OperationOrigin, P = Parameter> {
     HiddenResultHome { slot: usize },
-    ParameterHome { slot: usize, parameter_index: usize, origin: Option<Parameter> },
-    ParameterInput { slot: usize, parameter_index: usize, origin: Option<Parameter> },
+    ParameterHome { slot: usize, parameter_index: usize, origin: Option<P> },
+    ParameterInput { slot: usize, parameter_index: usize, origin: Option<P> },
     ScratchSave,
     ScratchRestore,
     FrameAllocate { bytes: u32 },
@@ -54,7 +61,7 @@ enum AbiRangeKind<O = super::operations::OperationOrigin> {
     FunctionReturn,
     ParallelRange { part: crate::native::ParallelRangePart, origin: O },
 }
-variants!(@<O> AbiRangeKind<O> {
+variants!(@<O,P> AbiRangeKind<O,P> {
     0=>HiddenResultHome{slot}, 1=>ParameterHome{slot,parameter_index,origin},
     2=>ParameterInput{slot,parameter_index,origin}, 3=>ScratchSave, 4=>ScratchRestore,
     5=>FrameAllocate{bytes}, 6=>FrameRelease{bytes}, 7=>NonvolatileSave, 8=>NonvolatileRestore,
@@ -82,7 +89,7 @@ variants!(ir::TileOp {
 });
 impl Encode for crate::native::FunctionAbi {
     fn encode(&self, writer: &mut Writer) {
-        self.definition.as_ref().map(Definition::capture).encode(writer);
+        self.definition.as_ref().encode(writer);
         self.instance.encode(writer); self.ranges.encode(writer);
     }
 }
@@ -93,10 +100,10 @@ impl Encode for crate::native::AbiRange {
 }
 impl Encode for crate::native::AbiRangeKind {
     fn encode(&self, writer: &mut Writer) {
-        let value: AbiRangeKind<&ir::OperationOrigin> = match self {
+        let value: AbiRangeKind<&ir::OperationOrigin, &ir::ParameterOrigin> = match self {
                     crate::native::AbiRangeKind::HiddenResultHome { slot } => AbiRangeKind::HiddenResultHome { slot: *slot },
-                    crate::native::AbiRangeKind::ParameterHome { slot, parameter_index, origin } => AbiRangeKind::ParameterHome { slot: *slot, parameter_index: *parameter_index, origin: origin.as_deref().map(Parameter::capture) },
-                    crate::native::AbiRangeKind::ParameterInput { slot, parameter_index, origin } => AbiRangeKind::ParameterInput { slot: *slot, parameter_index: *parameter_index, origin: origin.as_deref().map(Parameter::capture) },
+                    crate::native::AbiRangeKind::ParameterHome { slot, parameter_index, origin } => AbiRangeKind::ParameterHome { slot: *slot, parameter_index: *parameter_index, origin: origin.as_deref() },
+                    crate::native::AbiRangeKind::ParameterInput { slot, parameter_index, origin } => AbiRangeKind::ParameterInput { slot: *slot, parameter_index: *parameter_index, origin: origin.as_deref() },
                     crate::native::AbiRangeKind::ScratchSave => AbiRangeKind::ScratchSave,
                     crate::native::AbiRangeKind::ScratchRestore => AbiRangeKind::ScratchRestore,
                     crate::native::AbiRangeKind::FrameAllocate { bytes } => AbiRangeKind::FrameAllocate { bytes: *bytes },
