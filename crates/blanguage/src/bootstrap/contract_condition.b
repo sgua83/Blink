@@ -95,8 +95,8 @@ Term cast_term(Term term,u32 scalar,Host host) on cpu
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
 {
-    Node source_node=host.node(term.value);if(source_node.kind!=4){return term;}
-    Constant value=host.constant(source_node.left);TypeInfo source=host.type_info(value.ty);
+    Condition source_node=host.node(term.value);if(source_node.kind!=7){return term;}
+    Constant value=host.constant(source_node.constant);TypeInfo source=host.type_info(value.ty);
     address bits=host.bits(value.count);bool present=true;
     u64 i=0u64;while(i<value.count){
         u64 current=bit_at(value.bits,i);
@@ -110,7 +110,7 @@ Term cast_term(Term term,u32 scalar,Host host) on cpu
         i+=1u64;
     }
     address ty=host.scalar_type(scalar,value.count);address result=nil();
-    if(present){result=host.make_constant(host.copy_type(ty),bits,source_node.left);}
+    if(present){result=host.make_constant(host.copy_type(ty),bits,source_node.constant);}
     else {host.drop_bits(bits);result=host.copy_node(term.original);}
     host.drop_node(term.value);if(!empty(term.ty)){host.drop_type(term.ty);}
     return Term(result,term.original,ty,term.literal,1);
@@ -150,8 +150,8 @@ Result bind_member(address context,address base,Bytes field,Host host) on cpu
     requires nonzero(host.type_info)
     requires nonzero(host.variant)
 {
-        Node bound=host.node(base);if(bound.kind!=4){return Result(host.make_member(base,field),1);}
-        Constant constant=host.constant(bound.left);TypeInfo info=host.type_info(constant.ty);
+        Condition bound=host.node(base);if(bound.kind!=7){return Result(host.make_member(base,field),1);}
+        Constant constant=host.constant(bound.constant);TypeInfo info=host.type_info(constant.ty);
         address ty=nil();address bits=nil();
         if(info.is_variant!=0){
             Variant variant=host.variant(constant.ty,field);
@@ -169,9 +169,9 @@ Result bind_member(address context,address base,Bytes field,Host host) on cpu
             u64 i=0u64;while(i<member.count){host.push_bit(bits,bit_at(constant.bits,bit_at(member.indices,i)));i+=1u64;}
             host.drop_indices(member.owner);
         }
-        address selected=host.make_constant(ty,bits,bound.left);host.drop_node(base);return Result(selected,1);
+        address selected=host.make_constant(ty,bits,bound.constant);host.drop_node(base);return Result(selected,1);
 }
-Term unary_identity(address context,address value,Node node,Term operand_input,Host host) on cpu
+Term unary_identity(address context,address value,Condition node,Term operand_input,Host host) on cpu
     requires nonzero(host.bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_type)
@@ -187,20 +187,20 @@ Term unary_identity(address context,address value,Node node,Term operand_input,H
 {
     Term operand=operand_input;
         if(operand.literal!=0){
-          Node folded=host.node(operand.value);if(folded.kind==4){
+          Condition folded=host.node(operand.value);if(folded.kind==7){
             address typed=operand.ty;
-            UnaryRule rule=host.unary_type(context,node.text,typed);
+            UnaryRule rule=host.unary_type(context,node.name,typed);
             if(rule.ok==0){drop_term(operand,host);return failed();}
-            Constant constant=host.constant(folded.left);TypeInfo info=host.type_info(typed);address bits=host.bits(constant.count);
+            Constant constant=host.constant(folded.constant);TypeInfo info=host.type_info(typed);address bits=host.bits(constant.count);
             u64 i=0u64;while(i<constant.count){host.push_bit(bits,unary_bits(rule.operation,info.width,bit_at(constant.bits,i)));i+=1u64;}
             operand.ty=nil();drop_term(operand,host);return constant_term(value,typed,bits,1,host);
           }
         }
         if(!empty(operand.ty)){host.drop_type(operand.ty);}
-        address ty=nil();if(text_is(node.text,33,0,1u64)){ty=host.scalar_type(3,1u64);}
-        return Term(host.make_unary(node.text,operand.value),value,ty,0,1);
+        address ty=nil();if(text_is(node.name,33,0,1u64)){ty=host.scalar_type(3,1u64);}
+        return Term(host.make_unary(node.name,operand.value),value,ty,0,1);
 }
-Term binary_identity(address context,address value,Node node,Term left_input,Term right_input,address a,address b,Host host) on cpu
+Term binary_identity(address context,address value,Condition node,Term left_input,Term right_input,address a,address b,Host host) on cpu
     requires nonzero(host.binary_type)
     requires nonzero(host.bits)
     requires nonzero(host.broadcast_bit)
@@ -220,10 +220,10 @@ Term binary_identity(address context,address value,Node node,Term left_input,Ter
 {
     Term left=left_input;Term right=right_input;
     address ty=nil();u32 literal=0;
-    bool typed=!logical(node.text)&&(left.literal!=0||right.literal!=0);
-    if(!typed&&(comparison(node.text)||logical(node.text))){ty=host.scalar_type(3,1u64);}
+    bool typed=!logical(node.name)&&(left.literal!=0||right.literal!=0);
+    if(!typed&&(comparison(node.name)||logical(node.name))){ty=host.scalar_type(3,1u64);}
     if(typed){
-        BinaryRule rule=host.binary_type(context,node.text,a,left.literal,b,right.literal);
+        BinaryRule rule=host.binary_type(context,node.name,a,left.literal,b,right.literal);
         if(rule.ok==0){drop_term(left,host);drop_term(right,host);return failed();}
         ty=rule.ty;
         if(rule.kind==0){
@@ -231,20 +231,20 @@ Term binary_identity(address context,address value,Node node,Term left_input,Ter
             if(rule.cast_left!=0){left=cast_term(left,rule.scalar,host);}
             if(rule.cast_right!=0){right=cast_term(right,rule.scalar,host);}
             if(literal!=0){
-              Node a_value=host.node(left.value);Node b_value=host.node(right.value);
-              if(a_value.kind==4&&b_value.kind==4){
+              Condition a_value=host.node(left.value);Condition b_value=host.node(right.value);
+              if(a_value.kind==7&&b_value.kind==7){
                 TypeInfo info=host.type_info(ty);
                 address bits=host.bits(info.components);
                 u64 i=0u64;while(i<info.components){
-                    u64 x=host.broadcast_bit(a_value.left,i);u64 y=host.broadcast_bit(b_value.left,i);u64 folded=0u64;
+                    u64 x=host.broadcast_bit(a_value.constant,i);u64 y=host.broadcast_bit(b_value.constant,i);u64 folded=0u64;
                     ScalarEncoding scalar=scalar_encoding(rule.scalar);
                     if(rule.operation!=0){
                         folded=binary(binary_operation(rule.operation),scalar.width,scalar.kind==ScalarKind::Signed ? 1 : 0,x,y);
                     }
                     else {
                         FoldedCast division=divide_integer(scalar.width,scalar.kind==ScalarKind::Signed,x,y,
-                            text_is(node.text,37,0,1u64) ? 1 : 0);
-                        if(division.present==0){host.fail(context,4,node.text);host.drop_bits(bits);host.drop_type(ty);drop_term(left,host);drop_term(right,host);return failed();}
+                            text_is(node.name,37,0,1u64) ? 1 : 0);
+                        if(division.present==0){host.fail(context,4,node.name);host.drop_bits(bits);host.drop_type(ty);drop_term(left,host);drop_term(right,host);return failed();}
                         folded=division.bits;
                     }
                     host.push_bit(bits,folded);i+=1u64;
@@ -257,20 +257,20 @@ Term binary_identity(address context,address value,Node node,Term left_input,Ter
         else if(rule.kind==6&&rule.cast_left!=0){left=cast_term(left,0,host);}
     }
     if(!empty(left.ty)){host.drop_type(left.ty);}if(!empty(right.ty)){host.drop_type(right.ty);}
-    return Term(host.make_binary(node.text,left.value,right.value),value,ty,literal,1);
+    return Term(host.make_binary(node.name,left.value,right.value),value,ty,literal,1);
 }
-TypeResult binary_condition(address context,Node node,TypeResult a,TypeResult b,Host host) on cpu
+TypeResult binary_condition(address context,Condition node,TypeResult a,TypeResult b,Host host) on cpu
     requires nonzero(host.binary_type)
     requires nonzero(host.drop_type)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
 {
-    if(logical(node.text)){
+    if(logical(node.name)){
         address boolean=host.scalar_type(3,1u64);u32 ok=host.same_type(context,boolean,a.ty);
         if(ok!=0){ok=host.same_type(context,boolean,b.ty);}
         if(ok==0){host.drop_type(boolean);return failed_type();}return TypeResult(boolean,0,1);
     }
-    BinaryRule rule=host.binary_type(context,node.text,a.ty,a.literal,b.ty,b.literal);
+    BinaryRule rule=host.binary_type(context,node.name,a.ty,a.literal,b.ty,b.literal);
     if(rule.ok==0){return failed_type();}
     u32 literal=rule.kind==0&&rule.comparison==0&&a.literal!=0&&b.literal!=0&&rule.scalar!=0&&rule.scalar!=6 ? 1 : 0;
     return TypeResult(rule.ty,literal,1);
@@ -316,43 +316,43 @@ extern "C" BindingNeed bind_step(address state,address context,Host host) on cpu
     requires nonzero(host.variant)
 {
     BindingCursor cursor=unsafe_position<BindingCursor>(state);
-    Node node=host.node(cursor.source);
+    Condition node=host.node(cursor.source);
     if(cursor.stage==0){
-        if(node.kind==0&&!returned_name(node.text)&&host.parameter(context,node.text)==0){
-            Lookup found=host.lookup(context,node.text);
-            if(found.found==0||found.constant==0){host.fail(context,1,node.text);return give_binding(state,cursor,BindingNeed::Done);}
-            if(cursor.is_public!=0&&found.is_public==0){host.fail(context,2,node.text);return give_binding(state,cursor,BindingNeed::Done);}
+        if(node.kind==0&&!returned_name(node.name)&&host.parameter(context,node.name)==0){
+            Lookup found=host.lookup(context,node.name);
+            if(found.found==0||found.constant==0){host.fail(context,1,node.name);return give_binding(state,cursor,BindingNeed::Done);}
+            if(cursor.is_public!=0&&found.is_public==0){host.fail(context,2,node.name);return give_binding(state,cursor,BindingNeed::Done);}
             cursor.constant_name=found.key;cursor.stage=3;
             return give_binding(state,cursor,BindingNeed::Constant);
         }
-        if(node.kind==3){
-            Term term=scalar_term(cursor.source,1,u64(node.flag),0,host);
+        if(node.kind==6){
+            Term term=scalar_term(cursor.source,1,u64(node.literal),0,host);
             host.drop_type(term.ty);host.put_bound(context,0,term.value);
             return give_binding(state,cursor,BindingNeed::Done);
         }
-        if(node.kind==5||node.kind==6||node.kind==7){
-            cursor.request=node.left;cursor.stage=1;
+        if(node.kind==3||node.kind==4||node.kind==5){
+            cursor.request=node.a;cursor.stage=1;
             return give_binding(state,cursor,BindingNeed::Child);
         }
         host.put_bound(context,0,host.copy_node(cursor.source));
         return give_binding(state,cursor,BindingNeed::Done);
     }
     if(cursor.stage==1){
-        if(node.kind==5){
-            Result result=bind_member(context,host.take_bound(context,0),node.text,host);
+        if(node.kind==3){
+            Result result=bind_member(context,host.take_bound(context,0),node.name,host);
             if(result.ok!=0){host.put_bound(context,0,result.value);}
             return give_binding(state,cursor,BindingNeed::Done);
         }
-        if(node.kind==6){
-            host.put_bound(context,0,host.make_unary(node.text,host.take_bound(context,0)));
+        if(node.kind==4){
+            host.put_bound(context,0,host.make_unary(node.name,host.take_bound(context,0)));
             return give_binding(state,cursor,BindingNeed::Done);
         }
         host.put_bound(context,1,host.take_bound(context,0));
-        cursor.request=node.right;cursor.stage=2;
+        cursor.request=node.b;cursor.stage=2;
         return give_binding(state,cursor,BindingNeed::Child);
     }
     if(cursor.stage==2){
-        host.put_bound(context,0,host.make_binary(node.text,host.take_bound(context,1),host.take_bound(context,0)));
+        host.put_bound(context,0,host.make_binary(node.name,host.take_bound(context,1),host.take_bound(context,0)));
     }
     return give_binding(state,cursor,BindingNeed::Done);
 }
@@ -386,29 +386,29 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
     requires nonzero(host.unary_type)
 {
     QueryCursor cursor=unsafe_position<QueryCursor>(state);
-    Node node=host.node(cursor.source);
+    Condition node=host.node(cursor.source);
     if(cursor.stage==0){
-        if(node.kind==1){put_identity(context,number_term(context,cursor.source,node.text,false,host),host);return give_identity(state,cursor,IdentityNeed::Done);}
-        if(node.kind==2||node.kind==3){
-            put_identity(context,scalar_term(cursor.source,node.kind==2 ? 3 : 1,u64(node.flag),0,host),host);
+        if(node.kind==1){put_identity(context,number_term(context,cursor.source,node.name,false,host),host);return give_identity(state,cursor,IdentityNeed::Done);}
+        if(node.kind==2||node.kind==6){
+            put_identity(context,scalar_term(cursor.source,node.kind==2 ? 3 : 1,u64(node.literal),0,host),host);
             return give_identity(state,cursor,IdentityNeed::Done);
         }
-        if(node.kind==4){
-            host.put_term(context,0,Term(host.copy_node(cursor.source),cursor.source,host.copy_type(host.constant(node.left).ty),0,1));
+        if(node.kind==7){
+            host.put_term(context,0,Term(host.copy_node(cursor.source),cursor.source,host.copy_type(host.constant(node.constant).ty),0,1));
             return give_identity(state,cursor,IdentityNeed::Done);
         }
-        if(node.kind==0||node.kind==5){
+        if(node.kind==0||node.kind==3){
             host.put_term(context,0,Term(host.copy_node(cursor.source),cursor.source,nil(),0,1));
             return give_identity(state,cursor,IdentityNeed::Done);
         }
-        if(node.kind==6){
-            Node operand=host.node(node.left);
-            if(text_is(node.text,45,0,1u64)&&operand.kind==1){
-                put_identity(context,number_term(context,cursor.source,operand.text,true,host),host);
+        if(node.kind==4){
+            Condition operand=host.node(node.a);
+            if(text_is(node.name,45,0,1u64)&&operand.kind==1){
+                put_identity(context,number_term(context,cursor.source,operand.name,true,host),host);
                 return give_identity(state,cursor,IdentityNeed::Done);
             }
         }
-        cursor.request=node.left;cursor.slot=0;cursor.stage=node.kind==6 ? 1 : 2;
+        cursor.request=node.a;cursor.slot=0;cursor.stage=node.kind==4 ? 1 : 2;
         return give_identity(state,cursor,IdentityNeed::Child);
     }
     if(cursor.stage==1){
@@ -416,12 +416,12 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
         return give_identity(state,cursor,IdentityNeed::Done);
     }
     if(cursor.stage==2){
-        cursor.request=node.right;cursor.slot=1;cursor.stage=3;
+        cursor.request=node.b;cursor.slot=1;cursor.stage=3;
         return give_identity(state,cursor,IdentityNeed::Child);
     }
     if(cursor.stage==3){
         Term left=host.term(context,0);Term right=host.term(context,1);
-        if(logical(node.text)||(left.literal==0&&right.literal==0)){
+        if(logical(node.name)||(left.literal==0&&right.literal==0)){
             put_identity(context,binary_identity(context,cursor.source,node,host.take_term(context,0),host.take_term(context,1),nil(),nil(),host),host);
             return give_identity(state,cursor,IdentityNeed::Done);
         }
@@ -462,37 +462,37 @@ extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
     requires nonzero(host.unary_type)
 {
     QueryCursor cursor=unsafe_position<QueryCursor>(state);
-    Node node=host.node(cursor.source);
+    Condition node=host.node(cursor.source);
     if(cursor.stage==0){
-        if(node.kind==0||node.kind==5){
+        if(node.kind==0||node.kind==3){
             cursor.request=cursor.source;cursor.slot=0;cursor.stage=1;
             return give_type(state,cursor,TypeNeed::Path);
         }
-        if(node.kind==1){put_condition(context,number_type(context,node.text,false,host),host);return give_type(state,cursor,TypeNeed::Done);}
-        if(node.kind==2||node.kind==3){
+        if(node.kind==1){put_condition(context,number_type(context,node.name,false,host),host);return give_type(state,cursor,TypeNeed::Done);}
+        if(node.kind==2||node.kind==6){
             host.put_type(context,0,TypeResult(host.scalar_type(node.kind==2 ? 3 : 1,1u64),0,1));
             return give_type(state,cursor,TypeNeed::Done);
         }
-        if(node.kind==4){
-            host.put_type(context,0,TypeResult(host.copy_type(host.constant(node.left).ty),0,1));
+        if(node.kind==7){
+            host.put_type(context,0,TypeResult(host.copy_type(host.constant(node.constant).ty),0,1));
             return give_type(state,cursor,TypeNeed::Done);
         }
-        if(node.kind==6){
-            Node operand=host.node(node.left);
-            if(text_is(node.text,45,0,1u64)&&operand.kind==1){
-                put_condition(context,number_type(context,operand.text,true,host),host);
+        if(node.kind==4){
+            Condition operand=host.node(node.a);
+            if(text_is(node.name,45,0,1u64)&&operand.kind==1){
+                put_condition(context,number_type(context,operand.name,true,host),host);
                 return give_type(state,cursor,TypeNeed::Done);
             }
         }
-        cursor.request=node.left;cursor.slot=0;cursor.stage=node.kind==6 ? 2 : 3;
+        cursor.request=node.a;cursor.slot=0;cursor.stage=node.kind==4 ? 2 : 3;
         return give_type(state,cursor,TypeNeed::Child);
     }
     if(cursor.stage==2){
-        UnaryRule rule=host.unary_type(context,node.text,host.typed(context,0).ty);
+        UnaryRule rule=host.unary_type(context,node.name,host.typed(context,0).ty);
         return give_type(state,cursor,TypeNeed::Done);
     }
     if(cursor.stage==3){
-        cursor.request=node.right;cursor.slot=1;cursor.stage=4;
+        cursor.request=node.b;cursor.slot=1;cursor.stage=4;
         return give_type(state,cursor,TypeNeed::Child);
     }
     if(cursor.stage==4){
@@ -502,47 +502,47 @@ extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
     return give_type(state,cursor,TypeNeed::Done);
 }
 
-extern "C" void input_names(address condition,address context,cfn<Node,address> inspect,
+extern "C" void input_names(address condition,address context,cfn<Condition,address> inspect,
     cfn<void,address,Bytes> emit) on cpu requires nonzero(inspect) requires nonzero(emit) {
     address current=condition;
     while (true) {
-        Node value=inspect(current);
+        Condition value=inspect(current);
         if (value.kind==0) {
-            if (!returned_name(value.text)) { emit(context,value.text); }
+            if (!returned_name(value.name)) { emit(context,value.name); }
             return;
         }
-        if (value.kind==5 || value.kind==6) {
-            current=value.left;
-        } else if (value.kind==7) {
-            input_names(value.left,context,inspect,emit);
-            current=value.right;
+        if (value.kind==3 || value.kind==4) {
+            current=value.a;
+        } else if (value.kind==5) {
+            input_names(value.a,context,inspect,emit);
+            current=value.b;
         } else {
             return;
         }
     }
 }
 
-extern "C" PathStart path_start(address value,cfn<Node,address> inspect) on cpu requires nonzero(inspect) {
+extern "C" PathStart path_start(address value,cfn<Condition,address> inspect) on cpu requires nonzero(inspect) {
     address current=value;
-    Node child=inspect(current);
+    Condition child=inspect(current);
     address length=nil();
-    while(child.kind==5) {
-        Node base=inspect(child.left);
-        if(base.kind==0 && length_name(child.text)){length=current;}
-        current=child.left;
+    while(child.kind==3) {
+        Condition base=inspect(child.a);
+        if(base.kind==0 && length_name(child.name)){length=current;}
+        current=child.a;
         child=base;
     }
     if(child.kind!=0){return PathStart(Bytes(nil(),0u64),nil(),nil(),0);}
-    return PathStart(child.text,current,length,returned_name(child.text)?2:1);
+    return PathStart(child.name,current,length,returned_name(child.name)?2:1);
 }
 
-u32 visit_path(address value,address stop,PathMode mode,address context,cfn<Node,address> inspect,
+u32 visit_path(address value,address stop,PathMode mode,address context,cfn<Condition,address> inspect,
     cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field,bool terminal) on cpu
     requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
 {
     if(address_bits(value)==address_bits(stop)){return 1;}
-    Node member=inspect(value);
-    if(visit_path(member.left,stop,mode,context,inspect,layout,field,false)==0){return 0;}
+    Condition member=inspect(value);
+    if(visit_path(member.a,stop,mode,context,inspect,layout,field,false)==0){return 0;}
     PathField action=PathField::Member;
     if(mode!=PathMode::Declaration) {
         u32 facts=layout(context);
@@ -550,17 +550,17 @@ u32 visit_path(address value,address stop,PathMode mode,address context,cfn<Node
         bool dataset=(facts&2)!=0;
         bool variant=(facts&4)!=0;
         if(mode==PathMode::Type) {
-            if((array||dataset)&&length_name(member.text)){action=PathField::Length;}
+            if((array||dataset)&&length_name(member.name)){action=PathField::Length;}
             else if(variant){action=PathField::Variant;}
         } else {
             if(terminal&&variant){action=PathField::Variant;}
-            else if(dataset&&length_name(member.text)){action=PathField::Length;}
+            else if(dataset&&length_name(member.name)){action=PathField::Length;}
         }
     }
-    return field(context,action,member.text);
+    return field(context,action,member.name);
 }
 
-extern "C" u32 path_fields(address value,address stop,PathMode mode,address context,cfn<Node,address> inspect,
+extern "C" u32 path_fields(address value,address stop,PathMode mode,address context,cfn<Condition,address> inspect,
     cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field) on cpu
     requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)
 {
@@ -587,39 +587,39 @@ extern "C" LowerRequest lower_advance(address state,u32 value,LowerHost host) on
     u32 result=value;
     while(true) {
         LowerFrame frame=host.frame(state);
-        Node node=host.inspect(frame.value);
+        Condition node=host.inspect(frame.value);
         if(frame.phase==0) {
-            if(node.kind==0 || node.kind==5) {
+            if(node.kind==0 || node.kind==3) {
                 host.phase(state,1);
                 return LowerRequest(LowerNeed::Path,frame.value,Bytes(nil(),0u64));
             }
-            if(node.kind==6) {
-                Node child=host.inspect(node.left);
-                if(text_is(node.text,45,0,1u64) && child.kind==1) {
+            if(node.kind==4) {
+                Condition child=host.inspect(node.a);
+                if(text_is(node.name,45,0,1u64) && child.kind==1) {
                     result=host.emit(state,LowerOperation::Negative,child);
                 } else {
                     host.phase(state,2);
-                    host.enter(state,node.left);
+                    host.enter(state,node.a);
                     continue;
                 }
-            } else if(node.kind==7){
+            } else if(node.kind==5){
                 host.phase(state,3);
-                host.enter(state,node.left);
+                host.enter(state,node.a);
                 continue;
             } else if(node.kind==1){result=host.emit(state,LowerOperation::Number,node);}
             else if(node.kind==2){result=host.emit(state,LowerOperation::Boolean,node);}
-            else if(node.kind==3){result=host.emit(state,LowerOperation::U32,node);}
+            else if(node.kind==6){result=host.emit(state,LowerOperation::U32,node);}
             else {result=host.emit(state,LowerOperation::Constant,node);}
         } else if(frame.phase==2 && result==2) {
             result=host.emit(state,LowerOperation::Unary,node);
         } else if(frame.phase==3 && result==2) {
-            if(logical(node.text)) {
+            if(logical(node.name)) {
                 host.phase(state,1);
-                return LowerRequest(LowerNeed::Logical,node.right,node.text);
+                return LowerRequest(LowerNeed::Logical,node.b,node.name);
             }
             host.emit(state,LowerOperation::SaveLeft,node);
             host.phase(state,4);
-            host.enter(state,node.right);
+            host.enter(state,node.b);
             continue;
         } else if(frame.phase==4 && result==2) {
             result=host.emit(state,LowerOperation::Binary,node);

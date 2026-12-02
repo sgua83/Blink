@@ -1,6 +1,7 @@
 //! B traverses the original conditions; World children finish outside native stepping.
 //! Result nodes, types, bits and member indices keep their original native owners.
 use super::*;
+use crate::codec::types::{Condition, condition as node};
 use std::{ffi::c_void, ptr};
 type Address = *mut c_void;
 
@@ -15,8 +16,6 @@ impl Bytes {
 }
 #[repr(C)]
 struct TypeResult { ty: Address, literal: u32, ok: u32 }
-#[repr(C)]
-struct Node { kind: u32, flag: u32, text: Bytes, left: Address, right: Address }
 #[repr(C)]
 struct Constant { ty: Address, bits: Address, count: u64 }
 #[repr(C)]
@@ -36,7 +35,7 @@ struct UnaryRule { operation: u32, ok: u32 }
 struct Term { value: Address, original: Address, ty: Address, literal: u32, ok: u32 }
 #[repr(C)]
 struct Host {
-    node: unsafe extern "C" fn(Address) -> Node,
+    node: unsafe extern "C" fn(*const c_void) -> Condition,
     constant: unsafe extern "C" fn(Address) -> Constant,
     broadcast_bit: unsafe extern "C" fn(Address, u64) -> u64,
     type_info: unsafe extern "C" fn(Address) -> TypeInfo,
@@ -173,20 +172,6 @@ fn address<T>(value: &T) -> Address { ptr::from_ref(value).cast_mut().cast() }
 const SCALARS: [Scalar; 11] = [Scalar::F32, Scalar::U32, Scalar::I32, Scalar::Bool,
     Scalar::U64, Scalar::I64, Scalar::F64, Scalar::U8, Scalar::I8, Scalar::U16, Scalar::I16];
 
-unsafe extern "C" fn node(value: Address) -> Node {
-    let mut result = Node { kind: 0, flag: 0, text: Bytes::of(""), left: ptr::null_mut(), right: ptr::null_mut() };
-    match unsafe { borrowed::<OutputCondition>(value) } {
-        OutputCondition::Name(text) => { result.kind = 0; result.text = Bytes::of(text); }
-        OutputCondition::Number(text) => { result.kind = 1; result.text = Bytes::of(text); }
-        OutputCondition::Bool(value) => { result.kind = 2; result.flag = u32::from(*value); }
-        OutputCondition::StaticU32(value) => { result.kind = 3; result.flag = *value; }
-        OutputCondition::Constant(value) => { result.kind = 4; result.left = address(value); }
-        OutputCondition::Member(base, field) => { result.kind = 5; result.left = address(base.as_ref()); result.text = Bytes::of(field); }
-        OutputCondition::Unary(op, value) => { result.kind = 6; result.left = address(value.as_ref()); result.text = Bytes::of(op); }
-        OutputCondition::Binary(op, left, right) => { result.kind = 7; result.left = address(left.as_ref()); result.right = address(right.as_ref()); result.text = Bytes::of(op); }
-    }
-    result
-}
 unsafe extern "C" fn constant(value: Address) -> Constant {
     let value = unsafe { borrowed::<OutputConstant>(value) };
     Constant { ty: address(&value.ty), bits: value.bits.as_ptr().cast_mut().cast(), count: value.bits.len() as u64 }
@@ -349,7 +334,7 @@ enum TypeNeed { Done, Child, Path }
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::input_names"]
     fn b_input_names(condition: Address, context: Address,
-        inspect: unsafe extern "C" fn(Address) -> Node,
+        inspect: unsafe extern "C" fn(*const c_void) -> Condition,
         emit: unsafe extern "C" fn(Address, Bytes));
     #[link_name = "bootstrap.source_bind::positional_index"]
     fn b_positional_index(bytes: *const u8, length: u64) -> u64;
@@ -387,10 +372,10 @@ pub(super) enum PathMode { Declaration, Type, Value }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::path_start"]
-    fn path_start(value: Address, inspect: unsafe extern "C" fn(Address) -> Node) -> PathStart;
+    fn path_start(value: Address, inspect: unsafe extern "C" fn(*const c_void) -> Condition) -> PathStart;
     #[link_name = "bootstrap.contract_condition::path_fields"]
     fn path_fields(value: Address, stop: Address, mode: PathMode, context: Address,
-        inspect: unsafe extern "C" fn(Address) -> Node, layout: unsafe extern "C" fn(Address) -> u32,
+        inspect: unsafe extern "C" fn(*const c_void) -> Condition, layout: unsafe extern "C" fn(Address) -> u32,
         field: unsafe extern "C" fn(Address, PathField, Bytes) -> u32) -> u32;
     #[link_name = "bootstrap.contract_condition::output_root"]
     fn b_output_root(value: Bytes, name: Bytes) -> u32;
@@ -509,12 +494,12 @@ struct LowerRequest { need: LowerNeed, value: Address, operation: Bytes }
 
 #[repr(C)]
 struct LowerHost {
-    inspect: unsafe extern "C" fn(Address) -> Node,
+    inspect: unsafe extern "C" fn(*const c_void) -> Condition,
     frame: unsafe extern "C" fn(Address) -> LowerFrame,
     enter: unsafe extern "C" fn(Address, Address),
     phase: unsafe extern "C" fn(Address, u32),
     leave: unsafe extern "C" fn(Address) -> u32,
-    emit: unsafe extern "C" fn(Address, LowerOperation, Node) -> u32,
+    emit: unsafe extern "C" fn(Address, LowerOperation, Condition) -> u32,
 }
 
 unsafe extern "C" {
@@ -553,7 +538,7 @@ impl Lowering<'_, '_> {
             state.frames.pop();
             u32::from(!state.frames.is_empty())
         }
-        unsafe extern "C" fn emit(ctx: Address, operation: LowerOperation, node: Node) -> u32 {
+        unsafe extern "C" fn emit(ctx: Address, operation: LowerOperation, node: Condition) -> u32 {
             let state = unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() };
             match state.emit(operation, node) {
                 Ok(()) => if state.current.is_some() { 2 } else { 1 },
@@ -565,27 +550,27 @@ impl Lowering<'_, '_> {
             LowerHost { inspect: node, frame, enter, phase, leave, emit }) }
     }
 
-    fn emit(&mut self, operation: LowerOperation, node: Node) -> Result<()> {
+    fn emit(&mut self, operation: LowerOperation, node: Condition) -> Result<()> {
         let builder = &mut self.builder;
         let span = self.span;
         let current = &mut self.current;
         *current = match operation {
-            LowerOperation::Number => builder.number_expression(unsafe { node.text.text() }, span)?,
-            LowerOperation::Boolean => Some(builder.constant(Scalar::Bool, Bits::from(node.flag != 0))),
-            LowerOperation::U32 => Some(builder.constant(Scalar::U32, Bits::from(node.flag))),
+            LowerOperation::Number => builder.number_expression(unsafe { node.name.as_str() }, span)?,
+            LowerOperation::Boolean => Some(builder.constant(Scalar::Bool, Bits::from(node.literal != 0))),
+            LowerOperation::U32 => Some(builder.constant(Scalar::U32, Bits::from(node.literal))),
             LowerOperation::Constant => {
-                let value = unsafe { borrowed::<OutputConstant>(node.left) };
+                let value = unsafe { borrowed::<OutputConstant>(node.constant.cast_mut()) };
                 Some(builder.evaluated_constant(value.ty.clone(), value.bits.clone(), value.generated_origin.clone()))
             }
-            LowerOperation::Negative => Some(builder.negative_number(unsafe { node.text.text() }, span)?),
+            LowerOperation::Negative => Some(builder.negative_number(unsafe { node.name.as_str() }, span)?),
             LowerOperation::SaveLeft => {
                 self.frames.last_mut().unwrap().left = current.take();
                 None
             }
-            LowerOperation::Unary => Some(builder.unary_value(unsafe { node.text.text() }, current.take().unwrap(), span)?),
+            LowerOperation::Unary => Some(builder.unary_value(unsafe { node.name.as_str() }, current.take().unwrap(), span)?),
             LowerOperation::Binary => {
                 let left = self.frames.last_mut().unwrap().left.take().unwrap();
-                Some(builder.binary(unsafe { node.text.text() }, left, current.take().unwrap(), span, None)?)
+                Some(builder.binary(unsafe { node.name.as_str() }, left, current.take().unwrap(), span, None)?)
             }
             LowerOperation::Bound => {
                 builder.bound_value(current.as_mut().unwrap());

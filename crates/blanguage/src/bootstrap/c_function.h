@@ -39,7 +39,7 @@ enum NamedNeed:u32 {Resolve=0;Unknown=1;CAbi=2;InvalidAbi=3;Arguments=4;Instance
 struct NamedStep {NamedCursor cursor;NamedNeed need;};
 extern "C" NamedStep named_reference_step(NamedCursor cursor,NamedFacts facts) on cpu;
 struct ReferenceContract {u32 present;u32 kind;u32 predicate;address name;address condition;};
-struct ReferenceCondition {u32 kind;address left;address right;};
+struct ReferenceCondition {u32 kind;address name;address left;address right;};
 struct ReferenceHost {
  cfn<ReferenceContract,address> next;
  cfn<void,address> append;

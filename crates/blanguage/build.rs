@@ -94,6 +94,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("builtin_type", "codec/builtin_type"),
         ("number_text", "codec/number_text"),
         ("shared_type_layout", "codec/type_layout"),
+        ("condition_tree", "codec/condition_tree"),
         ("scalar_ranges", "codec/scalar_ranges"),
         ("scan_roles", "spirv/scan_roles"),
     ] {

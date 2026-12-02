@@ -17,7 +17,12 @@ macro_rules! pod {
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 pub(crate) struct Bytes { pub(crate) data:*const u8,pub(crate) count:usize }
-impl Bytes { fn of(value:&str)->Self { Self { data:value.as_ptr(),count:value.len() } } }
+impl Bytes {
+    fn of(value:&str)->Self { Self { data:value.as_ptr(),count:value.len() } }
+    pub(crate) unsafe fn as_str<'a>(self)->&'a str {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count)) }
+    }
+}
 pod!(Span { data:Address,count:usize,stride:usize });
 impl Span { fn of<T>(values:&[T])->Self { Self { data:values.as_ptr().cast(),count:values.len(),stride:std::mem::size_of::<T>() } } }
 pod!(Component { scalar:u32,word:u32 });
@@ -47,7 +52,9 @@ pod!(Predicate {
     intervals:Span,access:u32,access_present:u32,
 });
 pod!(Interval { lower:Address,upper:Address });
-pod!(Condition { kind:u32,literal:u32,name:Bytes,a:Address,b:Address,constant:Address });
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Condition { pub(crate) kind:u32,pub(crate) literal:u32,pub(crate) name:Bytes,pub(crate) a:Address,pub(crate) b:Address,pub(crate) constant:Address }
 pod!(Constant { ty:Address,bits:Span });
 #[repr(C)]
 struct Host {
@@ -200,7 +207,7 @@ unsafe extern "C" fn interval(source:Address)->Interval {
     let (lower,upper)=unsafe { &*source.cast::<(ast::OutputCondition,ast::OutputCondition)>() };
     Interval { lower:address(lower),upper:address(upper) }
 }
-unsafe extern "C" fn condition(source:Address)->Condition {
+pub(crate) unsafe extern "C" fn condition(source:Address)->Condition {
     use ast::OutputCondition as K;
     match unsafe { &*source.cast::<K>() } {
         K::Name(name)=>Condition { kind:0,name:Bytes::of(name),..Condition::default() },
@@ -510,6 +517,57 @@ unsafe extern "C" fn visit_view_field<'a,F:FnMut(u32,&'a ir::Ty)>(context: *mut 
 }
 
 // The reader owns only synchronous construction frames and the original Result.
+
+#[repr(C)]
+struct ConditionConstruction {
+    fields: unsafe extern "C" fn(*mut c_void, reading::ConditionTag) -> reading::ConditionFields,
+    text: unsafe extern "C" fn(*mut c_void, Bytes),
+    constant: unsafe extern "C" fn(*mut c_void, Address),
+}
+
+unsafe extern "C" fn condition_text(output: *mut c_void, value: Bytes) {
+    let value = unsafe { std::slice::from_raw_parts(value.data, value.count) };
+    unsafe { *output.cast::<String>() = std::str::from_utf8_unchecked(value).to_owned() };
+}
+unsafe extern "C" fn condition_constant(output: *mut c_void, value: Address) {
+    unsafe { *output.cast::<ast::OutputConstant>() = (*value.cast::<ast::OutputConstant>()).clone() };
+}
+unsafe extern "C" fn condition_constant_order(left: Address, right: Address) -> i32 {
+    unsafe { (*left.cast::<ast::OutputConstant>()).cmp(&*right.cast::<ast::OutputConstant>()) as i32 }
+}
+const CONDITION_CONSTRUCTION: ConditionConstruction = ConditionConstruction {
+    fields: reading::condition_fields,
+    text: condition_text,
+    constant: condition_constant,
+};
+
+unsafe extern "C" {
+    #[link_name = "codec.condition_tree::copy_ast_condition"]
+    fn copy_ast_condition(source: Address, output: *mut c_void,
+        inspect: unsafe extern "C" fn(Address) -> Condition, host: ConditionConstruction);
+    #[link_name = "codec.condition_tree::condition_from_expression"]
+    fn condition_from_expression(source: Address, output: *mut c_void,
+        inspect: unsafe extern "C" fn(Address) -> Expression, host: ConditionConstruction) -> bool;
+    #[link_name = "codec.condition_tree::compare_ast_conditions"]
+    fn compare_ast_conditions(left: Address, right: Address, inspect: unsafe extern "C" fn(Address) -> Condition,
+        constant: unsafe extern "C" fn(Address, Address) -> i32) -> i32;
+}
+
+pub(crate) fn clone_condition(source: &ast::OutputCondition) -> ast::OutputCondition {
+    let mut output = ast::OutputCondition::Bool(false);
+    unsafe { copy_ast_condition(address(source), std::ptr::from_mut(&mut output).cast(), condition, CONDITION_CONSTRUCTION) };
+    output
+}
+
+pub(crate) fn expression_condition(source: &ast::Expr) -> Option<ast::OutputCondition> {
+    let mut output = ast::OutputCondition::Bool(false);
+    unsafe { condition_from_expression(address(source), std::ptr::from_mut(&mut output).cast(), expression, CONDITION_CONSTRUCTION) }.then_some(output)
+}
+
+pub(crate) fn compare_conditions(left: &ast::OutputCondition, right: &ast::OutputCondition) -> std::cmp::Ordering {
+    unsafe { compare_ast_conditions(address(left), address(right), condition, condition_constant_order) }.cmp(&0)
+}
+
 pub(crate) mod reading {
     //! Actual typed construction frames for the B contract reader.
     use super::super::{Reader, Result};

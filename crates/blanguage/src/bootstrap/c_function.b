@@ -138,9 +138,9 @@ void reference_name(address value,address context,u64 parameters,ReferenceHost h
 void reference_condition(address value,address context,u64 parameters,ReferenceHost host) on cpu
  requires nonzero(host.parameter) requires nonzero(host.name) requires nonzero(host.rename) requires nonzero(host.condition) {
  ReferenceCondition node=host.condition(value);
- if(node.kind==1){reference_name(node.left,context,parameters,host);}
- else if(node.kind==2){reference_condition(node.left,context,parameters,host);}
- else if(node.kind==3){reference_condition(node.left,context,parameters,host);reference_condition(node.right,context,parameters,host);}
+ if(node.kind==0){reference_name(node.name,context,parameters,host);}
+ else if(node.kind==3 || node.kind==4){reference_condition(node.left,context,parameters,host);}
+ else if(node.kind==5){reference_condition(node.left,context,parameters,host);reference_condition(node.right,context,parameters,host);}
 }
 extern "C" void reference_contracts(address context,u64 parameters,ReferenceHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.append) requires nonzero(host.parameter)

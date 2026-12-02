@@ -9,7 +9,7 @@ use std::{ffi::c_void,ptr};
 #[repr(C)]#[derive(Clone,Copy)]struct Text{bytes:*const u8,length:u64}
 impl Text{fn of(value:&str)->Self{Self{bytes:value.as_ptr(),length:value.len()as u64}}}
 #[repr(C)]struct ReferenceContract{present:u32,kind:u32,predicate:u32,name:*mut c_void,condition:*mut c_void}
-#[repr(C)]struct ReferenceCondition{kind:u32,left:*mut c_void,right:*mut c_void}
+#[repr(C)]struct ReferenceCondition{kind:u32,name:*mut c_void,left:*mut c_void,right:*mut c_void}
 #[repr(C)]struct ReferenceHost{
  next:unsafe extern "C" fn(*mut c_void)->ReferenceContract,
  append:unsafe extern "C" fn(*mut c_void),
@@ -43,10 +43,11 @@ unsafe extern "C" fn parameter<I>(context:*mut c_void,index:u64)->Text{let state
 unsafe extern "C" fn name(value:*mut c_void)->Text{Text::of(unsafe{&*value.cast::<String>()})}
 unsafe extern "C" fn rename(value:*mut c_void,index:u64,end:u64){unsafe{&mut *value.cast::<String>()}.replace_range(..end as usize,&format!("argument{index}"));}
 unsafe extern "C" fn condition(value:*mut c_void)->ReferenceCondition{
- let mut view=ReferenceCondition{kind:0,left:ptr::null_mut(),right:ptr::null_mut()};match unsafe{&mut *value.cast::<OutputCondition>()}{
-  OutputCondition::Name(name)=>{view.kind=1;view.left=ptr::from_mut(name).cast();},
-  OutputCondition::Member(base,_)|OutputCondition::Unary(_,base)=>{view.kind=2;view.left=ptr::from_mut(&mut **base).cast();},
-  OutputCondition::Binary(_,left,right)=>{view.kind=3;view.left=ptr::from_mut(&mut **left).cast();view.right=ptr::from_mut(&mut **right).cast();},
+ let mut view=ReferenceCondition{kind:2,name:ptr::null_mut(),left:ptr::null_mut(),right:ptr::null_mut()};match unsafe{&mut *value.cast::<OutputCondition>()}{
+  OutputCondition::Name(name)=>{view.kind=0;view.name=ptr::from_mut(name).cast();},
+  OutputCondition::Member(base,_)=>{view.kind=3;view.left=ptr::from_mut(base.as_mut()).cast();},
+  OutputCondition::Unary(_,base)=>{view.kind=4;view.left=ptr::from_mut(base.as_mut()).cast();},
+  OutputCondition::Binary(_,left,right)=>{view.kind=5;view.left=ptr::from_mut(&mut **left).cast();view.right=ptr::from_mut(&mut **right).cast();},
   _=>{},
  }view
 }

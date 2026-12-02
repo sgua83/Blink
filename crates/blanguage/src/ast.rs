@@ -314,7 +314,7 @@ pub enum ContractPredicate {
 }
 // A source interface expression has no calls, storage access or effects. Names
 // denote immutable input values; `returned` denotes this call's actual result.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug)]
 pub enum OutputCondition {
     Name(String),
     Number(String),
@@ -349,20 +349,24 @@ impl Ord for OutputConstant {
         self.ty.cmp(&other.ty).then_with(||self.bits.cmp(&other.bits))
     }
 }
-impl OutputCondition {
-    pub fn from_expr(value: &Expr) -> Option<Self> {
-        Some(match &value.kind {
-            ExprKind::Name(name) => Self::Name(name.clone()),
-            ExprKind::Number(number) => Self::Number(number.clone()),
-            ExprKind::StaticU32(value) => Self::StaticU32(*value),
-            ExprKind::Bool(value) => Self::Bool(*value),
-            ExprKind::Member(base, field) => Self::Member(Box::new(Self::from_expr(base)?), field.clone()),
-            ExprKind::Unary(op, value) => Self::Unary(op.clone(), Box::new(Self::from_expr(value)?)),
-            ExprKind::Binary(op, a, b) => Self::Binary(op.clone(), Box::new(Self::from_expr(a)?), Box::new(Self::from_expr(b)?)),
-            _ => return None,
-        })
-    }
+
+impl Clone for OutputCondition {
+    fn clone(&self) -> Self { crate::codec::types::clone_condition(self) }
 }
+impl PartialEq for OutputCondition {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
+}
+impl Eq for OutputCondition {}
+impl Ord for OutputCondition {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { crate::codec::types::compare_conditions(self, other) }
+}
+impl PartialOrd for OutputCondition {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl OutputCondition {
+    pub fn from_expr(value: &Expr) -> Option<Self> { crate::codec::types::expression_condition(value) }
+}
+
 #[derive(Clone, Debug)]
 pub struct FunctionContract {
     pub kind: ContractKind,
