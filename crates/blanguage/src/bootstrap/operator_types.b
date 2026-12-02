@@ -643,6 +643,42 @@ extern "C" SelectedComponents generate_dataset_stride_words(usize stride, Datase
     return split_dataset_pointer(ir, origin, wide, width);
 }
 
+extern "C" ApplicationIndexStep application_index_step(ApplicationIndexStep previous, ApplicationIndexFacts facts) on cpu {
+    if (previous == ApplicationIndexStep::Start) { return ApplicationIndexStep::Cpu; }
+    if (previous == ApplicationIndexStep::Cpu) { return ApplicationIndexStep::Hold; }
+    if (previous == ApplicationIndexStep::Hold) { return ApplicationIndexStep::Evaluate; }
+    if (previous == ApplicationIndexStep::Evaluate) { return ApplicationIndexStep::Release; }
+    if (previous == ApplicationIndexStep::Release) {
+        return facts.present != 0 ? ApplicationIndexStep::Validate : ApplicationIndexStep::End;
+    }
+    if (previous == ApplicationIndexStep::Validate) { return ApplicationIndexStep::Bounds; }
+    if (previous == ApplicationIndexStep::Bounds) { return ApplicationIndexStep::ElementKind; }
+    if (previous == ApplicationIndexStep::ElementKind) {
+        return facts.owns != 0 ? ApplicationIndexStep::Observe : ApplicationIndexStep::Place;
+    }
+    if (previous == ApplicationIndexStep::Observe) { return ApplicationIndexStep::Expression; }
+    if (previous == ApplicationIndexStep::Expression && facts.expression != 0) {
+        return ApplicationIndexStep::Normalize;
+    }
+    return ApplicationIndexStep::Place;
+}
+
+extern "C" ApplicationElementStride application_element_stride(u32 root_size, u32 alignment, u32 parameter,
+    usize stride, usize offset) on cpu requires nonzero(alignment) {
+    if (parameter != 0) { return ApplicationElementStride(stride, offset, 0, 1); }
+    return ApplicationElementStride(0u64, 0u64, u32(natural_size(root_size, alignment)), 0);
+}
+
+extern "C" void application_field_words(u32 field, usize count, address layout, address output,
+    cfn<u32,address,usize> ensures memory(read) word) on cpu requires nonzero(word) {
+    usize index = 0u64;
+    while (index < count) {
+        address destination = unsafe_address(address_bits(output) + index * size_of<u32>());
+        unsafe_position<u32>(destination) = field + word(layout, index);
+        index += 1u64;
+    }
+}
+
 MatrixOperand read_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,0); }
 MatrixOperand take_matrix_slot(u32 slot) on cpu { return MatrixOperand(slot,1); }
 

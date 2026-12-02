@@ -208,6 +208,20 @@ extern "C" SelectedComponents generate_dataset_domain(usize root, usize field) o
 extern "C" SelectedComponents generate_dataset_stride_words(usize stride, DatasetAddressIr ir) on cpu
     requires nonzero(ir.emit);
 
+enum ApplicationIndexStep:u32 {
+    Start=0; Cpu=1; Hold=2; Evaluate=3; Release=4; Validate=5; Bounds=6; ElementKind=7;
+    Observe=8; Expression=9; Normalize=10; Place=11; End=12;
+};
+struct ApplicationIndexFacts { u32 present; u32 owns; u32 expression; };
+extern "C" ApplicationIndexStep application_index_step(ApplicationIndexStep previous, ApplicationIndexFacts facts) on cpu;
+
+struct ApplicationElementStride { usize stride; usize offset; u32 declared; u32 parameter; };
+extern "C" ApplicationElementStride application_element_stride(u32 root_size, u32 alignment, u32 parameter,
+    usize stride, usize offset) on cpu requires nonzero(alignment);
+
+extern "C" void application_field_words(u32 field, usize count, address layout, address output,
+    cfn<u32,address,usize> ensures memory(read) word) on cpu requires nonzero(word);
+
 // The f32 arithmetic IDs agree with binary_instruction.
 enum MatrixAction:u32 { Copy=0; Add=1; Subtract=2; Multiply=3; Divide=4; Negate=5; Constant=6; };
 struct MatrixConstant {u32 present;u32 bits;};

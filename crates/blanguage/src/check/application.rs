@@ -524,14 +524,8 @@ impl DataReference {
         Self { data, sources, projection:Vec::new() }
     }
     pub(super) fn element(&self, index: &Value, range: (u32, u32)) -> Place {
-        let mut place = Builder::application_element(&self.data, index, range);
-        let Place::ApplicationElement { sources, .. } = &mut place else {
-            unreachable!()
-        };
-        *sources = self.sources.clone();
-        let (offset,ty)=self.element_layout();
-        let components=ty.components.iter().map(|(scalar,at)|self.data.ty.components.iter().position(|item|item==&(*scalar,offset+at)).unwrap()).collect::<Vec<_>>();
-        place.project(ty.clone(),&components)
+        let (field, ty) = self.element_layout();
+        Builder::projected_application_element(&self.data, index, range, ty, field, self.sources.clone())
     }
     pub(super) fn element_layout(&self)->(u32,&Ty){
         owned_records::field_layout(&self.data.ty,&self.projection)
@@ -539,16 +533,72 @@ impl DataReference {
     pub(super) fn components(&self) -> Vec<usize> {
         owned_records::path_components(&self.data.ty, &self.projection)
     }
-    pub(super) fn words(&self)->Vec<u32>{
-        let(offset,ty)=self.element_layout();ty.components.iter().map(|(_,word)|offset+word).collect()
+    pub(super) fn words(&self) -> Vec<u32> {
+        let (field, ty) = self.element_layout();
+        projected_application_words(ty, field)
     }
 }
 
 pub(super) fn dataset_origin(data:&Data,field:u32,ty:&Ty,initialized:bool)->address::Origin {
     address::Origin {
         root:address::Root::Resource{borrow:view::resource_borrow(data),index:None},base:address::Layout::of(&data.ty),layout:address::Layout::of(ty),
-        words:ty.components.iter().map(|(_,word)|field+word).collect(),positions:Default::default(),
+        words:projected_application_words(ty, field).into(),positions:Default::default(),
         writable:data.access.writes(),initialized:vec![initialized;ty.components.len()].into(),
+    }
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum ApplicationIndexStep {
+    Start, Cpu, Hold, Evaluate, Release, Validate, Bounds, ElementKind,
+    Observe, Expression, Normalize, Place, End,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct ApplicationIndexFacts { present: u32, owns: u32, expression: u32 }
+
+#[repr(C)]
+struct ApplicationElementStride { stride: Reg, offset: Reg, declared: u32, parameter: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types::application_index_step"]
+    fn application_index_step(previous: ApplicationIndexStep, facts: ApplicationIndexFacts) -> ApplicationIndexStep;
+
+    #[link_name = "bootstrap.operator_types::application_element_stride"]
+    fn application_element_stride(root_size: u32, alignment: u32, parameter: u32,
+        stride: Reg, offset: Reg) -> ApplicationElementStride;
+
+    #[link_name = "bootstrap.operator_types::application_field_words"]
+    fn application_field_words(field: u32, count: usize, layout: *const c_void, output: *mut u32,
+        word: unsafe extern "C" fn(*const c_void, usize) -> u32);
+}
+
+unsafe extern "C" fn application_component_word(layout: *const c_void, index: usize) -> u32 {
+    unsafe { (&*layout.cast::<Ty>()).components[index].1 }
+}
+
+fn projected_application_words(ty: &Ty, field: u32) -> Vec<u32> {
+    let count = ty.components.len();
+    let mut words = Vec::with_capacity(count);
+    // B writes one byte offset per component in the original type order.
+    unsafe {
+        application_field_words(field, count, ptr::from_ref(ty).cast(), words.as_mut_ptr(), application_component_word);
+        words.set_len(count);
+    }
+    words
+}
+
+fn application_data_stride(data: &Data) -> DataStride {
+    let (parameter, stride, offset) = match &data.layout {
+        DataLayout::Declared => (0, 0, 0),
+        DataLayout::Parameter { stride, offset, .. } => (1, stride.regs[0], offset.regs[0]),
+    };
+    let layout = unsafe { application_element_stride(data.ty.size, data.ty.align, parameter, stride, offset) };
+    if layout.parameter != 0 {
+        DataStride::Parameter { stride: layout.stride, offset: layout.offset }
+    } else {
+        DataStride::Declared(layout.declared)
     }
 }
 
@@ -3673,83 +3723,93 @@ impl Builder<'_> {
     }
 
     pub(super) async fn application_resource_storage(&self,input:&Data,resource:&view::Borrow)->Result<Option<Vec<(effects::StorageWrite,Ty,DataLayout)>>> {unsafe { self.world.call(ApplicationLoads(self).resource_storage(input,resource)).await }}
-    pub(super) fn application_element(
-        data: &Data,
-        index: &Value,
-        index_range: (u32, u32),
-    ) -> Place {
+    pub(super) fn application_element(data: &Data, index: &Value, range: (u32, u32)) -> Place {
+        Self::projected_application_element(data, index, range, &data.ty, 0, vec![data.root.identity()])
+    }
+
+    fn projected_application_element(data: &Data, index: &Value, index_range: (u32, u32),
+        ty: &Ty, field: u32, sources: Vec<ValueIdentity>) -> Place {
         let position = ownership::ApplicationIndex::of(index);
         let index_value = match position {
             ownership::ApplicationIndex::Constant(at) => bounds::Operand::Constant(Scalar::U32, Bits::from(at)),
             ownership::ApplicationIndex::Value(id, _) => bounds::Operand::Value(id),
         };
         Place::ApplicationElement {
-            ty: data.ty.clone(),
+            ty: ty.clone(),
             handle: data.root.regs[0],
             identity: data.root.identity(),
-            sources: vec![data.root.identity()],
+            sources,
             resource: view::resource_borrow(data),
-            initialization: data
-                .initialization.clone()
-                .map(|scope| (scope, position)),
+            initialization: data.initialization.clone().map(|scope| (scope, position)),
             index: index.regs[0],
             index_value,
             index_expression: index.proof.index_expression(),
             parent: data.place.clone().map(Box::new),
             element_layout: address::Layout::of(&data.ty),
             index_range,
-            stride: match &data.layout {DataLayout::Declared=>DataStride::Declared(ir::align_up(data.ty.size,data.ty.align)),DataLayout::Parameter{stride,offset,..}=>DataStride::Parameter{stride:stride.regs[0],offset:offset.regs[0]}},
-            words: data
-                .ty
-                .components
-                .iter()
-                .map(|(_, offset)| *offset)
-                .collect(),
+            stride: application_data_stride(data),
+            words: projected_application_words(ty, field),
             access: data.access,
         }
     }
-    pub(super) async fn application_index(
-        &mut self,
-        data: DataReference,
-        index: &Expr,
-    ) -> Result<Option<Place>> {
-        self.application_cpu(&data, index.span())?;
-        let held = self.hold_binding(Binding::DataReference(data.clone()));
-        let value = unsafe { self.world.call(self.expr(index)).await }?;
-        self.env.remove(&held);
-        let Some(mut value) = value else {
-            return Ok(None);
-        };
-        self.require_same(&Ty::scalar(Scalar::U32), &value.ty, index.span())?;
-        if !self.index_in(
-            &value,
-            IndexDomain::ApplicationData(data.root.identity()),
-            data.length.minimum(),
-            None,
-        ) {
-            return self.fail(
-                index.span(),
-                "B137",
-                "dataset 索引需要由本资源的长度条件或有界游标证明",
-            );
-        }
+
+    pub(super) async fn application_index(&mut self, data: DataReference, index: &Expr) -> Result<Option<Place>> {
+        let mut step = ApplicationIndexStep::Start;
+        let mut facts = ApplicationIndexFacts::default();
+        let mut held = None;
+        let mut evaluated = None;
+        let mut value = None;
         let mut calculation = None;
-        if data.element_layout().1.owns_resources() {
-            self.observe_bounds(&data.length);
-            self.observe_bounds(&value);
-            if value.proof.index_expression().is_some() {
-                let scope = self.path_proof(&value.ty, bounds::Proof::capture(&value));
-                let identity = scope.origins.first().into_iter().flatten().copied()
-                    .fold(value.identity(), std::cmp::min);
-                value.proof = std::mem::take(&mut value.proof).with_identity(identity);
-                calculation = self.normalized_element_index(&value);
+        let span = index.span();
+        loop {
+            step = unsafe { application_index_step(step, facts) };
+            match step {
+                ApplicationIndexStep::Cpu => self.application_cpu(&data, span)?,
+                ApplicationIndexStep::Hold => held = Some(self.hold_binding(Binding::DataReference(data.clone()))),
+                ApplicationIndexStep::Evaluate => {
+                    evaluated = Some(unsafe { self.world.call(self.expr(index)).await });
+                }
+                ApplicationIndexStep::Release => {
+                    self.env.remove(&held.take().unwrap());
+                    value = evaluated.take().unwrap()?;
+                    facts.present = u32::from(value.is_some());
+                }
+                ApplicationIndexStep::Validate => self.require_same(
+                    &Ty::scalar(Scalar::U32), &value.as_ref().unwrap().ty, span,
+                )?,
+                ApplicationIndexStep::Bounds => {
+                    if !self.index_in(value.as_ref().unwrap(), IndexDomain::ApplicationData(data.root.identity()),
+                        data.length.minimum(), None) {
+                        return self.fail(span, "B137", "dataset 索引需要由本资源的长度条件或有界游标证明");
+                    }
+                }
+                ApplicationIndexStep::ElementKind => facts.owns = u32::from(data.element_layout().1.owns_resources()),
+                ApplicationIndexStep::Observe => {
+                    self.observe_bounds(&data.length);
+                    self.observe_bounds(value.as_ref().unwrap());
+                }
+                ApplicationIndexStep::Expression => {
+                    facts.expression = u32::from(value.as_ref().unwrap().proof.index_expression().is_some());
+                }
+                ApplicationIndexStep::Normalize => {
+                    let value = value.as_mut().unwrap();
+                    let scope = self.path_proof(&value.ty, bounds::Proof::capture(value));
+                    let identity = scope.origins.first().into_iter().flatten().copied()
+                        .fold(value.identity(), std::cmp::min);
+                    value.proof = std::mem::take(&mut value.proof).with_identity(identity);
+                    calculation = self.normalized_element_index(value);
+                }
+                ApplicationIndexStep::Place => {
+                    let value = value.as_ref().unwrap();
+                    let mut place = data.element(value, (value.minimum(), value.maximum()));
+                    let Place::ApplicationElement { index_expression, .. } = &mut place else { unreachable!() };
+                    *index_expression = calculation;
+                    return Ok(Some(place));
+                }
+                ApplicationIndexStep::End => return Ok(None),
+                ApplicationIndexStep::Start => unreachable!(),
             }
         }
-        let mut place = data.element(&value, (value.minimum(), value.maximum()));
-        if let Place::ApplicationElement { index_expression, .. } = &mut place {
-            *index_expression = calculation;
-        }
-        Ok(Some(place))
     }
     fn application_cpu_source(&mut self,identity:ValueIdentity,span:Span)->Result<()> {
         if let Some(data) = self
