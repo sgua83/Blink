@@ -517,7 +517,7 @@ struct BelowHost {
     emit: unsafe extern "C" fn(Slot, Output, Fields),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::index_domains_below"]
+    #[link_name = "bootstrap.predicate_cases::index_domains_below"]
     fn b_below(context: Slot, strict: u32, host: BelowHost);
 }
 pub(super) fn below(domains: &Domains, strict: bool) -> Domains {
@@ -651,7 +651,7 @@ struct ArithmeticHost {
     contains: unsafe extern "C" fn(Slot, Output, Fields) -> u32,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::arithmetic_index_domains"]
+    #[link_name = "bootstrap.predicate_cases::arithmetic_index_domains"]
     fn b_arithmetic(context: Slot, operation: u32, host: ArithmeticHost);
 }
 pub(super) fn arithmetic(op: &str, a: &Value, b: &Value, component: usize) -> Domains {

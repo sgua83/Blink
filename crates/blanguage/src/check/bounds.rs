@@ -13,10 +13,8 @@ mod equality;
 use equality::Roots as EqualityRoots;
 mod integer_relations;
 mod index_domains;
-mod comparison_conditions;
 mod value_conditions;
 pub(super) use value_conditions::CapturedConditionInput;
-mod index_conditions;
 mod numeric_bounds;
 mod proof_facts;
 mod proof_capture;
@@ -1522,6 +1520,76 @@ impl Value {
         }
     }
 }
+#[repr(C)]
+struct IdentityRecords {
+    records: *const ValueIdentity,
+    count: usize,
+}
+impl IdentityRecords {
+    fn borrow(values: &[ValueIdentity]) -> Self {
+        Self { records: values.as_ptr(), count: values.len() }
+    }
+}
+
+#[repr(C)]
+struct ComparisonInput {
+    identity: *const ValueIdentity,
+    origins: IdentityRecords,
+    domains: *const Domains,
+    operand: *const Operand,
+    ranges: range_sets::ProofComponentInput,
+    nonzero: u32,
+    numeric: u32,
+    condition: *const Condition,
+}
+impl ComparisonInput {
+    fn borrow(value: &Value, identity: &ValueIdentity, operand: &Operand, condition: Option<&Condition>) -> Self {
+        use std::ptr::{from_ref, null};
+        let origins = value.proof.origins.first().map(OriginList::as_slice).filter(|origins| !origins.is_empty())
+            .unwrap_or(std::slice::from_ref(identity));
+        Self {
+            identity,
+            origins: IdentityRecords::borrow(origins),
+            domains: value.proof.domains.first().map_or(null(), from_ref),
+            operand,
+            ranges: range_sets::ProofComponentInput::value(value, 0),
+            nonzero: u32::from(value.proof.nonzero.first() == Some(&true)),
+            numeric: u32::from(value.ty.is_numeric() || value.ty.is_c_function()),
+            condition: condition.map_or(null(), from_ref),
+        }
+    }
+}
+
+#[repr(C)]
+struct IndexConditionInput {
+    operand: *const Operand,
+    domains: *const Domains,
+    ranges: range_sets::RangeRecords,
+    nonzero: u32,
+}
+impl IndexConditionInput {
+    fn borrow(operand: Option<&Operand>, proof: &Proof) -> Self {
+        use std::ptr::{from_ref, null};
+        Self {
+            operand: operand.map_or(null(), from_ref),
+            domains: proof.domains.first().map_or(null(), from_ref),
+            ranges: range_sets::RangeRecords::borrow(proof.interval_source(0)),
+            nonzero: u32::from(proof.nonzero.first() == Some(&true)),
+        }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.predicate_cases::compare_value_cases"]
+    fn compare_value_cases(op: u32, scalar: &Scalar, left: ComparisonInput, right: ComparisonInput) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::compare_boolean_cases"]
+    fn compare_boolean_cases(op: u32, left: &Condition, right: &Condition) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::compare_index_equal"]
+    fn compare_index_equal(left: &Operand, right: &Operand) -> Condition;
+    #[link_name = "bootstrap.predicate_cases::compare_index_below"]
+    fn compare_index_below(left: IndexConditionInput, right: IndexConditionInput, strict: u32) -> Condition;
+}
+
 #[derive(Clone)]
 #[repr(C)]
 pub(super) struct Condition {
@@ -2417,9 +2485,14 @@ impl Condition {
     pub(super) fn element_index(depth:usize,index:Operand)->Self {
         Self::index_equal(Operand::Value(ValueIdentity::ElementIndex(depth)),index)
     }
-    pub(super) fn index_equal(a:Operand,b:Operand)->Self {index_conditions::equal(a,b)}
+    pub(super) fn index_equal(a: Operand, b: Operand) -> Self {
+        unsafe { compare_index_equal(&a, &b) }
+    }
     pub(super) fn index_below((a,a_proof):(impl Into<Option<Operand>>,&Proof),(b,b_proof):(impl Into<Option<Operand>>,&Proof),strict:bool)->Self {
-        index_conditions::below(a.into(),a_proof,b.into(),b_proof,strict)
+        let operands = [a.into(), b.into()];
+        let first = IndexConditionInput::borrow(operands[0].as_ref(), a_proof);
+        let second = IndexConditionInput::borrow(operands[1].as_ref(), b_proof);
+        unsafe { compare_index_below(first, second, u32::from(strict)) }
     }
     pub(super) fn guard(path:Clause)->Self{Self{cases:[path.negate(),path]}}
     pub(super) fn execution(path:&Clause)->Self {unsafe { execution_condition(path) }}
@@ -2540,19 +2613,24 @@ impl Condition {
         combination::select_condition(&c, &a, &b)
     }
     pub fn comparison(op: Comparison, a: &Value, b: &Value) -> Self {
-        let mut result = Self::compare(op, a, b);
-        if a.ty.components.len() == 1 && a.ty == b.ty
-            && a.ty.components[0].0.is_integer() && a.ty.components[0].0 != Scalar::Bool {
-            for value in [a, b] {
-                let condition = Self::component(value, 0);
-                let facts = Clause::either(&condition.cases[0], &condition.cases[1]);
-                for case in &mut result.cases { *case = Clause::both(case, &facts); }
-            }
+        if a.ty != b.ty || a.ty.components.len() != 1 {
+            return Self::default();
         }
-        result
-    }
-    fn compare(op: Comparison, a: &Value, b: &Value) -> Self {
-        comparison_conditions::compare(op,a,b)
+        if a.ty == Ty::scalar(Scalar::Bool) {
+            return unsafe { compare_boolean_cases(op as u32, &Self::of(a), &Self::of(b)) };
+        }
+
+        let scalar = a.ty.components[0].0;
+        if !scalar.is_integer() && !scalar.is_float() {
+            return Self::default();
+        }
+        let ids = [a.identity(), b.identity()];
+        let operands = [Operand::of(a, 0), Operand::of(b, 0)];
+        let conditions = scalar.is_integer().then(|| [Self::of(a), Self::of(b)]);
+        let cases = conditions.as_ref().map(|values| values.each_ref());
+        let left = ComparisonInput::borrow(a, &ids[0], &operands[0], cases.map(|v| v[0]));
+        let right = ComparisonInput::borrow(b, &ids[1], &operands[1], cases.map(|v| v[1]));
+        unsafe { compare_value_cases(op as u32, &scalar, left, right) }
     }
 }
 // These coefficients belong to one numeric query. The original snapshot

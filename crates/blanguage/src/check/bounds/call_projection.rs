@@ -46,13 +46,6 @@ unsafe fn optional_proof<'a>(value: Borrowed) -> Option<&'a Proof> {
     unsafe { value.cast::<Proof>().as_ref() }
 }
 
-unsafe fn comparison_input<'a>(input: Input) -> CallInput<'a> {
-    match unsafe { optional_proof(input.original) } {
-        Some(proof) => CallInput::Proof(proof),
-        None => CallInput::Original(unsafe { *input.identity.cast::<ValueIdentity>() }),
-    }
-}
-
 unsafe extern "C" fn input<P: CallBindings>(slot: Slot, id: Borrowed) -> Input {
     let c = unsafe { frame::<P>(slot) };
     let id = unsafe { &*id.cast::<ValueIdentity>() };
@@ -96,13 +89,32 @@ unsafe extern "C" fn commit<P>(slot: Slot) {
     unsafe { include::<P>(slot, ptr::from_ref(&value).cast()) };
 }
 unsafe extern "C" fn count<P>(slot: Slot) -> usize { unsafe { frame::<P>(slot) }.facts.len() }
-unsafe extern "C" fn below<P>(slot: Slot, a: Input, b: Input, strict: u32, scalar: Borrowed) {
-    let value = comparison_conditions::call_below(
-        [unsafe { *a.identity.cast() }, unsafe { *b.identity.cast() }],
-        [unsafe { comparison_input(a) }, unsafe { comparison_input(b) }], strict != 0, unsafe { *scalar.cast() },
-    );
-    unsafe { frame::<P>(slot) }.clause = Some(value);
+#[repr(C)]
+struct ComparisonInput {
+    identity: Borrowed,
+    origins: IdentityRecords,
+    domains: *const Domains,
+    ranges: range_sets::RangeRecords,
 }
+
+unsafe extern "C" fn comparison(value: Input) -> ComparisonInput {
+    let proof = unsafe { optional_proof(value.original) };
+    let origins = match proof {
+        Some(proof) => proof.origins.first().map(OriginList::as_slice).unwrap_or_default(),
+        None => std::slice::from_ref(unsafe { &*value.identity.cast::<ValueIdentity>() }),
+    };
+    ComparisonInput {
+        identity: value.identity,
+        origins: IdentityRecords::borrow(origins),
+        domains: proof.and_then(|proof| proof.domains.first()).map_or(ptr::null(), ptr::from_ref),
+        ranges: range_sets::RangeRecords::borrow(proof.map_or(FULL_INTERVALS, |proof| proof.interval_source(0))),
+    }
+}
+
+unsafe extern "C" fn take_clause<P>(slot: Slot, value: std::ptr::NonNull<StoredClause>) {
+    unsafe { frame::<P>(slot) }.clause = Some(Clause(value));
+}
+
 unsafe extern "C" fn mapped_domain<P: CallBindings>(slot: Slot, value: Borrowed) -> Borrowed {
     let c = unsafe { frame::<P>(slot) };
     c.domain = Proof::call_domain(unsafe { *value.cast() }, c.bindings);
@@ -170,7 +182,8 @@ struct Host {
     impossible: unsafe extern "C" fn(Slot),
     emit: unsafe extern "C" fn(Slot, fact_fields::Fields),
     commit: unsafe extern "C" fn(Slot), count: unsafe extern "C" fn(Slot) -> usize,
-    below: unsafe extern "C" fn(Slot, Input, Input, u32, Borrowed),
+    comparison: unsafe extern "C" fn(Input) -> ComparisonInput,
+    take_clause: unsafe extern "C" fn(Slot, std::ptr::NonNull<StoredClause>),
     mapped_domain: unsafe extern "C" fn(Slot, Borrowed) -> Borrowed,
     common: unsafe extern "C" fn(Borrowed) -> Common,
     converted: unsafe extern "C" fn(Borrowed, Common) -> Converted,
@@ -186,7 +199,7 @@ struct Host {
     compare: unsafe extern "C" fn(Borrowed, Borrowed) -> i32,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::call_fact"]
+    #[link_name = "bootstrap.predicate_cases::call_fact"]
     fn project(context: Slot, fact: fact_fields::Fields, host: Host);
 }
 impl Proof {
@@ -194,7 +207,7 @@ impl Proof {
         let mut c = Frame { bindings, domains: Default::default(), domain: None, facts: Facts::new(), clause: None };
         unsafe { project(ptr::from_mut(&mut c).cast(), fact_fields::Fields::from(&value), Host {
             input: input::<P>, range, boolean, select_case: case, include: include::<P>, include_cases: include_cases::<P>,
-            impossible: impossible::<P>, emit: emit::<P>, commit: commit::<P>, count: count::<P>, below: below::<P>,
+            impossible: impossible::<P>, emit: emit::<P>, commit: commit::<P>, count: count::<P>, comparison, take_clause: take_clause::<P>,
             mapped_domain: mapped_domain::<P>, common, converted, begin: begin::<P>, next: next::<P>,
             cast_domain: cast_domain::<P>, origin, emit_common: emit_common::<P>, singleton, emit_predicate: emit_predicate::<P>,
             inspect_predicate: fact_fields::predicate, scalar: fact_fields::scalar, compare: fact_fields::compare,

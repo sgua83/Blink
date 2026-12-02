@@ -19,10 +19,10 @@ struct Next { value: Range, present: u32 }
 struct CastSummary { hull: Range, contains: u32 }
 
 #[repr(C)]
-struct RangeRecords { records: *const Range, count: usize }
+pub(super) struct RangeRecords { records: *const Range, count: usize }
 
 impl RangeRecords {
-    fn borrow(values: &[Range]) -> Self {
+    pub(super) fn borrow(values: &[Range]) -> Self {
         Self { records: values.as_ptr(), count: values.len() }
     }
 }

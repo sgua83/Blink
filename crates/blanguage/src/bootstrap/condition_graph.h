@@ -257,24 +257,7 @@ struct ArithmeticIndexHost {
  cfn<void,address,u32> scratch;
  cfn<u32,address,IndexOutput,IndexFields> ensures memory(read) contains;
 };
-extern "C" void index_domains_below(address context,u32 strict,IndexBelowHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.emit);
-extern "C" void arithmetic_index_domains(address context,u32 operation,ArithmeticIndexHost host) on cpu
- requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.emit) requires nonzero(host.same) requires nonzero(host.bounds) requires nonzero(host.constant) requires nonzero(host.nonzero) requires nonzero(host.shift_zero) requires nonzero(host.identity) requires nonzero(host.room) requires nonzero(host.scratch) requires nonzero(host.contains);
-
 struct ComparisonDomain {u32 present;u32 common;address original;};
-struct ComparisonSource { address identity; address domains; };
-struct ComparisonRanges { ComparisonSource source; Span ranges; };
-struct ComparisonOperands { ComparisonRanges left; ComparisonRanges right; address scalar; u32 same; };
-struct ComparisonCases { address no; address yes; };
-extern "C" void comparison_constraint(address facts,ComparisonSource left,ComparisonSource right,
-    u32 strict,address scalar,BitRange left_bounds,BitRange right_bounds) on cpu;
-extern "C" address comparison_call_below(ComparisonOperands input,u32 strict) on cpu;
-extern "C" ComparisonCases comparison_integer(ComparisonOperands input,u32 operation,u32 left_nonzero,u32 right_nonzero) on cpu;
-extern "C" ComparisonCases comparison_float(address scalar,ComparisonSource left,ComparisonSource right,
-    address left_operand,address right_operand,u32 operation) on cpu;
-extern "C" ComparisonCases comparison_boolean(ComparisonCases left,ComparisonCases right,u32 operation) on cpu;
-
 struct ValueConditionInput {InternalScalar scalar;ProofComponentInput component;u32 base_cases;u32 nonzero;};
 enum ValueConditionOutput:u32 {BooleanFalse=0;BooleanTrue=1;Zero=2;NonZero=3;Minimum=4;Maximum=5;};
 enum ValueConditionFinish:u32 {Impossible=0;Base=1;Facts=2;};
@@ -286,30 +269,6 @@ struct ValueConditionHost {
 };
 extern "C" void value_condition(address context,ValueConditionInput input,ValueConditionHost host) on cpu
  requires nonzero(host.next) requires nonzero(host.domain) requires nonzero(host.emit) requires nonzero(host.finish);
-
-struct IndexRelationOperand {u32 kind;address identity;u64 bits;};
-struct IndexRelationInput {IndexRelationOperand left;IndexRelationOperand right;u32 left_nonzero;u32 right_nonzero;};
-enum IndexConditionOutput:u32 {Minimum=0;Maximum=1;Equal=2;NotEqual=3;};
-enum IndexConditionFinish:u32 {Impossible=0;Empty=1;Facts=2;};
-struct IndexConditionCaseHost {
- cfn<void,address,u32,IndexConditionOutput,address,address,u64> emit;
- cfn<void,address,u32,IndexConditionFinish> finish;
-};
-struct IndexRelationEqualHost {
- IndexConditionCaseHost cases;
- cfn<void,address,address,address> predicate;
- cfn<void,address> guard;
-};
-struct IndexRelationBelowHost {
- IndexConditionCaseHost cases;
- cfn<IndexBounds,address,u32> ensures memory(read) bounds;
- cfn<void,address,address,u32,u32,address,address,IndexBounds,IndexBounds,u32> constrain;
- cfn<i32,address,address> ensures memory(read) compare;
-};
-extern "C" void index_condition_equal(address state,IndexRelationOperand left,IndexRelationOperand right,IndexRelationEqualHost host) on cpu
- requires nonzero(host.cases.emit) requires nonzero(host.cases.finish) requires nonzero(host.predicate) requires nonzero(host.guard);
-extern "C" void index_condition_below(address state,address input,IndexRelationInput values,u32 original_strict,IndexRelationBelowHost host) on cpu
- requires nonzero(host.cases.emit) requires nonzero(host.cases.finish) requires nonzero(host.bounds) requires nonzero(host.constrain) requires nonzero(host.compare);
 
 struct ProofFactsInput {
  InternalScalar scalar;address scalar_ref;address primary;usize origins;usize ranges;
@@ -347,42 +306,6 @@ struct CallFactCase {address original;u32 empty;};
 struct CallFactCommon {address source;address from;address low;address extended;address to;};
 struct CallFactConverted {u64 lower;u64 upper;u32 contains_zero;u32 known;u64 value;};
 struct CallFactOrigin {address original;u32 element;};
-struct CallFactHost {
- cfn<CallFactInput,address,address> input;
- cfn<CallFactRange,address,u64,u32> range;
- cfn<u32,address> boolean;
- cfn<CallFactCase,address,u32> select_case;
- cfn<void,address,address> include;
- cfn<void,address,address> include_cases;
- cfn<void,address> impossible;
- cfn<void,address,FactView> emit;
- cfn<void,address> commit;cfn<usize,address> count;
- cfn<void,address,CallFactInput,CallFactInput,u32,address> below;
- cfn<address,address,address> mapped_domain;
- cfn<CallFactCommon,address> ensures memory(read) common;
- cfn<CallFactConverted,address,CallFactCommon> converted;
- cfn<void,address,address> begin;
- cfn<ComparisonDomain,address> next;
- cfn<address,address,address,CallFactCommon> cast_domain;
- cfn<CallFactOrigin,CallFactInput,usize> ensures memory(read) origin;
- cfn<void,address,address,address,CallFactCommon> emit_common;
- cfn<CallFactRange,address> ensures memory(read) singleton;
- cfn<void,address,InternalPredicate,u32> emit_predicate;
- cfn<InternalPredicate,address> ensures memory(read) inspect_predicate;
- cfn<InternalScalar,address> ensures memory(read) scalar;
- cfn<i32,address,address> ensures memory(read) compare;
-};
-extern "C" void call_fact(address context,FactView fact,CallFactHost host) on cpu
- requires nonzero(host.input) requires nonzero(host.range) requires nonzero(host.boolean)
- requires nonzero(host.select_case) requires nonzero(host.include) requires nonzero(host.include_cases)
- requires nonzero(host.impossible) requires nonzero(host.emit) requires nonzero(host.commit) requires nonzero(host.count)
- requires nonzero(host.below) requires nonzero(host.mapped_domain) requires nonzero(host.common) requires nonzero(host.converted)
- requires nonzero(host.begin) requires nonzero(host.next) requires nonzero(host.cast_domain) requires nonzero(host.origin)
- requires nonzero(host.emit_common) requires nonzero(host.singleton) requires nonzero(host.emit_predicate)
- requires nonzero(host.inspect_predicate) requires nonzero(host.scalar) requires nonzero(host.compare);
-void call_fact_domains(address context,CallFactHost host,CallFactInput input,address target,FactView key,u32 mode,CallFactCommon common) on cpu
- requires nonzero(host.begin) requires nonzero(host.next) requires nonzero(host.cast_domain) requires nonzero(host.emit);
-
 struct OutputRenameHost {
     cfn<address,address> root;
     cfn<void,address,address> emit;
