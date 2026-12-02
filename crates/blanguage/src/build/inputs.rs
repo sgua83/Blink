@@ -1,5 +1,5 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
-use super::graph::ProviderBindings;
+use super::ProviderBindings;
 use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, object::{Kind, Object}, parser, syntax};
 use std::{
     ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop}, path::{Path, PathBuf}, ptr, sync::Arc,
