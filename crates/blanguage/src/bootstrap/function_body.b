@@ -2015,11 +2015,6 @@ extern "C" ParallelEffectsStep parallel_effects_step(EnvironmentCursor state,Par
   if(cursor.phase==11){cursor.index+=1u64;cursor.phase=10;}
  }
 }
-extern "C" u32 parallel_written_overlap(u32 offset,u32 bytes,u64 count,address context,cfn<WrittenRegion,address> next) on cpu requires nonzero(next) {
- u64 index=0u64;
- while(index<count){WrittenRegion region=next(context);if(u64(offset)<u64(region.end)&&u64(region.start)<u64(offset)+u64(bytes)){return 1;}index+=1u64;}
- return 0;
-}
 extern "C" u32 stage_initialized(u32 known,u32 count,u64 binding,u32 word,u64 outputs,address context,cfn<StageKnownOutput,address,u64> output,cfn<u32,address,u64,u64> field,cfn<u32,address,u64,u64> length) on cpu requires nonzero(output) requires nonzero(field) requires nonzero(length) {
  if(known!=0&&count==0){return 1;}
  u64 index=0u64;

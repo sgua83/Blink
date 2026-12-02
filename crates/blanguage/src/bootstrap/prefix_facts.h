@@ -1,4 +1,5 @@
 module bootstrap.prefix_facts;
+import codec.scalar_ranges;
 import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.call_arguments;
@@ -230,5 +231,65 @@ extern "C" void select_element_write(ElementWriteSpan write,usize width,address 
     cfn<ElementComponentSpan,address,usize> component,cfn<void,address,usize> emit) on cpu
     requires nonzero(component) requires nonzero(emit);
 
-extern "C" u32 element_has_write(ElementComponentSpan field,address writes,
-    cfn<PrefixWrite,address> next) on cpu requires nonzero(next);
+struct ElementContractField { ElementComponentSpan span; address scalar; };
+struct ElementContractBuffer { address layout; usize width; u32 empty; u32 count; };
+struct ElementContractFact { usize binding; u32 word; u32 index; usize target; address scalar; BitPattern known; address ranges; usize count; };
+struct ElementProofView { address ranges; usize count; address domains; u32 nonzero; };
+struct ElementContractInput {
+    address environment;
+    cfn<ElementContractFact,address,usize> requirement;
+    cfn<ElementContractBuffer,address,usize> buffer;
+    cfn<ElementContractField,address,usize> field;
+    cfn<BitRange,address,usize> range;
+};
+struct ElementProofWrite {
+    cfn<void,address> initialize;
+    cfn<address,address,usize> range_slot;
+    cfn<address,address,usize> domain_slot;
+    cfn<void,address,usize> nonzero;
+};
+struct ElementProofRead {
+    cfn<ElementProofView,address,usize> component;
+    cfn<u32,address,usize,usize> same_length;
+};
+struct ElementContractOutput {
+    address context;
+    address writes;
+    cfn<PrefixWrite,address> next;
+    cfn<void,address,ElementContractFact> emit;
+};
+extern "C" void assume_element_contracts(PrefixFieldTree proofs,address required,usize count,
+    ElementContractInput input,ElementProofWrite write) on cpu
+    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
+    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(write.initialize) requires nonzero(write.range_slot)
+    requires nonzero(write.domain_slot) requires nonzero(write.nonzero);
+extern "C" u32 prove_element_contracts(PrefixFieldTree proofs,address required,usize count,
+    ElementContractInput input,ElementProofRead read) on cpu
+    requires nonzero(proofs.stride) requires nonzero(input.requirement) requires nonzero(input.buffer)
+    requires nonzero(input.field) requires nonzero(input.range) requires nonzero(read.component) requires nonzero(read.same_length);
+extern "C" void emit_element_contracts(address proof,usize binding,ElementContractBuffer layout,u32 indices,
+    cfn<ElementContractField,address,usize> field,cfn<ElementProofView,address,usize> component,
+    ElementContractOutput output) on cpu
+    requires nonzero(field) requires nonzero(component) requires nonzero(output.next)
+    requires nonzero(output.emit);
+extern "C" u32 proof_element_covers(ElementProofView proof,address scalar,BitPattern known,RangeInput required) on cpu
+    requires nonzero(required.get);
+extern "C" void restrict_element_proof(address slot,RangeInput requirement) on cpu requires nonzero(requirement.get);
+
+struct ElementObservedBits { BitPattern known; u32 visible; };
+extern "C" ElementObservedBits observed_element_range(address scalar,RangeInput ranges,address domains) on cpu
+    requires nonzero(ranges.get);
+extern "C" void proof_element_ranges(ElementProofView proof,address scalar,address output) on cpu;
+extern "C" BitRange proof_element_hull(ElementProofView proof,address scalar) on cpu;
+
+struct ElementProjectionSlots { address ranges; address domains; };
+struct ElementTarget { address ranges; usize count; address domains; };
+struct ElementProjectionHost {
+    address context;
+    cfn<ElementTarget,address,usize> target;
+    cfn<ElementProjectionSlots,address,usize> slots;
+    cfn<void,address,usize> nonzero;
+};
+extern "C" void project_element_domains(address proof,usize component,address original,
+    ElementProjectionHost host) on cpu
+    requires nonzero(host.target) requires nonzero(host.slots) requires nonzero(host.nonzero);

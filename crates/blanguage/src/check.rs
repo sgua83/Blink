@@ -1100,9 +1100,6 @@ fn parallel_output(
     }}
 }
 
-unsafe extern "C" fn next_written_region(context:*mut std::ffi::c_void)->WrittenRegion {
-    let entries=unsafe{&mut *context.cast::<std::collections::btree_set::Iter<'_,(u32,u32)>>()};let &(start,end)=entries.next().unwrap();WrittenRegion{start,end}
-}
 fn parallel_stage_facts(
     program:&Program,facts:&mut prefix::Facts,stage:&mut Stage,access:&BTreeMap<usize,Access>,appends:&BTreeMap<usize,PrefixCount>,
     elements:&BTreeMap<String,Binding>,memory_regions:&StageMemoryRegions,index:Reg,
@@ -1114,9 +1111,8 @@ fn parallel_stage_facts(
         ParallelEffectsNeed::Output=>{output=parallel_output(program,facts,binding,access[&binding],index,stage.prefix.is_some(),stage.selection.is_some(),appends,elements,memory_regions);control.output=u32::from(output.is_some());},
         ParallelEffectsNeed::Written=>{let &(start,end)=regions.as_mut().unwrap().next().unwrap();facts.written(program,binding,start,end,output.as_ref());},
         ParallelEffectsNeed::Elements=>{
-            let written=written.unwrap();stage.element_guarantees.extend(output.as_ref().unwrap().element_guarantees(binding,&program.buffers[binding].ty,|offset,bytes|{
-                let mut entries=written.iter();unsafe{parallel_written_overlap(offset,bytes,written.len()as u64,std::ptr::from_mut(&mut entries).cast(),next_written_region)!=0}
-            }));
+            prefix::append_element_contracts(output.as_ref().unwrap(), binding, &program.buffers[binding].ty,
+                true, Some(written.unwrap()), &mut stage.element_guarantees);
         },
         ParallelEffectsNeed::Grant=>facts.grant(stage.prefix_guarantees[cursor.index as usize]),
         ParallelEffectsNeed::Complete=>return,
@@ -2987,11 +2983,9 @@ unsafe extern "C"{
 #[repr(C)]struct ParallelEffectsFacts {writes:u64,regions:u64,guarantees:u64,output:u32}
 #[repr(u32)]enum ParallelEffectsNeed {Binding,Output,Written,Elements,Grant,Complete}
 #[repr(C)]struct ParallelEffectsStep {cursor:EnvironmentCursor,need:ParallelEffectsNeed}
-#[repr(C)]struct WrittenRegion {start:u32,end:u32}
 unsafe extern "C" {
     #[link_name="bootstrap.function_body::parallel_output_step"]fn parallel_output_step(state:EnvironmentCursor,facts:ParallelOutputFacts)->ParallelOutputStep;
     #[link_name="bootstrap.function_body::parallel_effects_step"]fn parallel_effects_step(state:EnvironmentCursor,facts:ParallelEffectsFacts)->ParallelEffectsStep;
-    #[link_name="bootstrap.function_body::parallel_written_overlap"]fn parallel_written_overlap(offset:u32,bytes:u32,count:u64,context:*mut std::ffi::c_void,next:unsafe extern "C" fn(*mut std::ffi::c_void)->WrittenRegion)->u32;
 }
 #[repr(C)]struct RootEnvironmentFacts {roots:u64,components:u64,kind:u32}
 #[repr(u32)]enum RootEnvironmentNeed {Entry,Texture,Acceleration,Data,Literal,BeginUniform,UniformComponent,BindUniform,Complete}

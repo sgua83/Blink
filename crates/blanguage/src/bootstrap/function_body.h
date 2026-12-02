@@ -433,9 +433,6 @@ struct ParallelEffectsFacts {u64 writes;u64 regions;u64 guarantees;u32 output;};
 enum ParallelEffectsNeed:u32 {Binding=0;Output=1;Written=2;Elements=3;Grant=4;Complete=5;};
 struct ParallelEffectsStep {EnvironmentCursor cursor;ParallelEffectsNeed need;};
 extern "C" ParallelEffectsStep parallel_effects_step(EnvironmentCursor state,ParallelEffectsFacts facts) on cpu;
-struct WrittenRegion {u32 start;u32 end;};
-extern "C" u32 parallel_written_overlap(u32 offset,u32 bytes,u64 count,address context,cfn<WrittenRegion,address> next) on cpu requires nonzero(next);
-
 struct StageKnownOutput {u64 binding;u64 domain;u64 words;u32 has_domain;};
 extern "C" u32 stage_initialized(u32 known,u32 count,u64 binding,u32 word,u64 outputs,address context,cfn<StageKnownOutput,address,u64> output,cfn<u32,address,u64,u64> field,cfn<u32,address,u64,u64> length) on cpu requires nonzero(output) requires nonzero(field) requires nonzero(length);
 struct PromoteStageFacts {u64 roots;u64 components;u32 access;u32 initialized;};

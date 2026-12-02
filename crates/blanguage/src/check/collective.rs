@@ -331,7 +331,7 @@ pub(super) fn compile_record(
                 let unknown=bounds::Proof::default();
                 output.as_mut().unwrap().join(facts.elements.get(&target.unwrap()).unwrap_or(&unknown),program.buffers[target.unwrap()].ty.components.len(),None);
             },
-            RecordNeed::Guarantees=>element_guarantees=output.as_ref().unwrap().element_guarantees(target.unwrap(),&program.buffers[target.unwrap()].ty,|_,_|true),
+            RecordNeed::Guarantees=>element_guarantees=output.as_ref().unwrap().element_guarantees(target.unwrap(),&program.buffers[target.unwrap()].ty),
             RecordNeed::Fields=>{
                 let binding=target.unwrap();let ty=&program.buffers[binding].ty;
                 let mut context=CollectiveWrite{program,facts,binding,regions:&mut write_regions,proof:output.as_ref()};

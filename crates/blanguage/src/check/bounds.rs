@@ -525,22 +525,32 @@ impl PartialEq for Proof {
     }
 }
 impl Eq for Proof {}
-fn element_known_bits(scalar: Scalar, ranges: &[BitRange], domains: Option<&Domains>) -> (Bits, Bits) {
-    scalar.is_integer().then(|| {
-        known_bits::from_proof(scalar, ranges, domains)
-    }).flatten().map_or((0, 0), |bits| (bits.mask, bits.value))
+struct ElementTargetInput<F> {
+    resolve: F,
+    current: Proof,
 }
 
-fn element_range_fact(
-    binding: usize, offset: u32, scalar: Scalar, intervals: Vec<(Bits, Bits)>, known_bits: (Bits, Bits),
-) -> Option<ElementRange> {
-    (intervals != [(0, scalar.bit_mask())] || known_bits.0 != 0)
-        .then_some(ElementRange { binding, offset, scalar, intervals, known_bits })
+unsafe extern "C" fn resolve_element_target<F: Fn(usize) -> Proof>(context: *mut std::ffi::c_void, binding: usize) -> prefix::ElementTarget {
+    let input = unsafe { &mut *context.cast::<ElementTargetInput<F>>() };
+    input.current = (input.resolve)(binding);
+    let intervals = input.current.interval_source(0);
+    let (ranges, count) = (intervals.as_ptr(), intervals.len());
+    let domains = input.current.domains.first_mut()
+        .map_or(std::ptr::null_mut(), |domains| std::ptr::from_mut(domains).cast());
+    prefix::ElementTarget { ranges, count, domains }
+}
+
+unsafe extern "C" fn element_projection_slots(proof: *mut Proof, component: usize) -> prefix::ElementProjectionSlots {
+    let proof = unsafe { &mut *proof };
+    prefix::ElementProjectionSlots {
+        ranges: std::ptr::from_mut(&mut proof.ranges[component]).cast(),
+        domains: std::ptr::from_mut(&mut proof.domains[component]).cast(),
+    }
 }
 
 impl Proof {
     // 阶段完成只交接共同数值和逻辑数据目标；值身份、路径及借用不跨阶段。
-    pub(super) fn element_facts(&self, target: impl Fn(usize) -> Self) -> Self {
+    pub(super) fn element_facts<F: Fn(usize) -> Self>(&self, target: F) -> Self {
         let mut facts = Self {
             ranges: self.ranges.clone(),
             domains: vec![Domains::new(); self.domains.len()],
@@ -553,85 +563,72 @@ impl Proof {
         facts
     }
 
-    fn apply_element_domains(&mut self, component: usize, domains: &Domains, target: impl Fn(usize) -> Self) {
-        for &domain in domains {
-            match domain {
-                IndexDomain::KnownBits(..) => self.mark_domain(component, domain),
-                IndexDomain::Data(binding) => {
-                    let mut bound = target(binding);
-                    if let Some(domains) = bound.domains.first_mut() {
-                        self.domains[component].append(domains);
-                    }
-                    self.ranges[component] = range_sets::intersection(
-                        self.interval_source(component), bound.interval_source(0),
-                    );
-                }
-                _ => {}
-            }
+    fn apply_element_domains<F: Fn(usize) -> Self>(&mut self, component: usize, domains: &Domains, target: &F) {
+        let mut input = ElementTargetInput { resolve: target, current: Proof::default() };
+        unsafe {
+            prefix::project_element_domains(self, component, domains, prefix::ElementProjectionHost {
+                context: std::ptr::from_mut(&mut input).cast(),
+                target: resolve_element_target::<&F>,
+                slots: element_projection_slots,
+                nonzero: prefix::mark_element_nonzero,
+            });
         }
     }
+
     fn interval_source(&self, component: usize) -> &[BitRange] {
         self.ranges.get(component)
             .map_or(FULL_INTERVALS, |ranges| ranges.0.as_slice())
     }
 
-    fn element_intervals(&self, component: usize, scalar: Scalar) -> (&[BitRange], Option<Bits>) {
-        let excluded = (scalar.is_integer() && self.nonzero.get(component) == Some(&true))
-            .then(|| scalar.order_bias());
-        (self.interval_source(component), excluded)
+    pub(super) fn element_view(&self, component: usize) -> prefix::ElementProofView {
+        let intervals = self.interval_source(component);
+        prefix::ElementProofView {
+            ranges: intervals.as_ptr(), count: intervals.len(),
+            domains: self.domains.get(component).map_or(std::ptr::null(), |domains| std::ptr::from_ref(domains).cast()),
+            nonzero: u32::from(self.nonzero.get(component) == Some(&true)),
+        }
     }
 
-    fn element_range(&self, component: usize, scalar: Scalar) -> ScalarRanges {
-        let (source, excluded) = self.element_intervals(component, scalar);
-        range_sets::project(source, range_sets::Projection::new(0, scalar.bit_mask(), excluded))
+    pub(super) fn element_range_slot(&mut self, component: usize) -> *mut std::ffi::c_void {
+        self.ranges.resize_with(self.ranges.len().max(component + 1), ScalarRanges::default);
+        std::ptr::from_mut(&mut self.ranges[component]).cast()
+    }
+
+    pub(super) fn element_domain_slot(&mut self, component: usize) -> *mut std::ffi::c_void {
+        self.domains.resize_with(self.domains.len().max(component + 1), Domains::new);
+        std::ptr::from_mut(&mut self.domains[component]).cast()
     }
 
     pub(super) fn element_hull(&self, component: usize, scalar: Scalar) -> (Bits, Bits) {
-        let (source, excluded) = self.element_intervals(component, scalar);
-        range_sets::restricted_hull(source, (0, scalar.bit_mask()), excluded)
+        prefix::element_hull(self.element_view(component), scalar)
     }
 
-    fn element_known_bits(&self, component: usize, scalar: Scalar) -> (Bits, Bits) {
-        element_known_bits(scalar, self.interval_source(component), self.domains.get(component))
-    }
-
-    fn element_range_fact(&self, binding: usize, component: usize, scalar: Scalar, offset: u32) -> Option<ElementRange> {
-        let intervals = self.element_range(component, scalar).0.to_pairs();
-        let known_bits = self.element_known_bits(component, scalar);
-        element_range_fact(binding, offset, scalar, intervals, known_bits)
+    fn element_range(&self, component: usize, scalar: Scalar) -> ScalarRanges {
+        let mut ranges = ScalarRanges::empty();
+        unsafe {
+            prefix::proof_element_ranges(self.element_view(component), &scalar, std::ptr::from_mut(&mut ranges).cast());
+        }
+        ranges
     }
 
     pub(super) fn element_ranges(&self, binding: usize, ty: &Ty) -> Vec<ElementRange> {
-        ty.components.iter().enumerate().filter_map(|(component, &(scalar, offset))| {
-            self.element_range_fact(binding, component, scalar, offset)
-        }).collect()
+        prefix::element_ranges(self, binding, ty)
     }
-    pub(super) fn element_guarantees(&self, binding: usize, ty: &Ty, selected: impl Fn(u32, u32) -> bool) -> Vec<ElementFact> {
+
+    pub(super) fn element_guarantees(&self, binding: usize, ty: &Ty) -> Vec<ElementFact> {
         let mut facts = Vec::new();
-        for (component, &(scalar, offset)) in ty.components.iter().enumerate() {
-            if !selected(offset, scalar.size()) { continue; }
-            if let Some(range) = self.element_range_fact(binding, component, scalar, offset) {
-                facts.push(ElementFact::Range(range));
-            }
-            if scalar == Scalar::U32 {
-                facts.extend(self.domains(component).iter().copied().filter_map(|domain| match domain {
-                    IndexDomain::Data(target) => Some(ElementFact::Index { binding, offset, target }),
-                    _ => None,
-                }));
-            }
-        }
+        prefix::append_element_contracts(self, binding, ty, true, None, &mut facts);
         facts
     }
+
     pub(super) fn constrain_range(&mut self, component: usize, intervals: &[(Bits, Bits)]) {
-        self.ranges.resize_with(self.ranges.len().max(component + 1), ScalarRanges::default);
-        let required = ScalarRanges::from_intervals(intervals.iter().copied());
-        self.ranges[component] = self.ranges[component].intersection(&required);
+        prefix::constrain_element_range(self.element_range_slot(component), intervals);
     }
-    pub(super) fn holds_range(&self, component: usize, scalar: Scalar, intervals: &[(Bits, Bits)], required_bits:(Bits,Bits)) -> bool {
-        let (source, excluded) = self.element_intervals(component, scalar);
-        let known_bits = self.element_known_bits(component, scalar);
-        range_sets::covers_element(source, scalar, excluded, known_bits, intervals, required_bits)
+
+    pub(super) fn holds_range(&self, component: usize, scalar: Scalar, intervals: &[(Bits, Bits)], required_bits: (Bits, Bits)) -> bool {
+        prefix::element_range_covers(self.element_view(component), scalar, intervals, required_bits)
     }
+
     pub(super) fn assign_elements(&mut self, components: &[usize], width: usize, fresh: &Self) {
         self.origins.resize(width);
         self.ranges.resize_with(width, ScalarRanges::default);
@@ -1449,10 +1446,8 @@ impl Value {
         &self, binding: usize, component: usize, offset: u32, intervals: Vec<(Bits, Bits)>,
     ) -> Option<ElementRange> {
         let scalar = self.ty.components[component].0;
-        let known_bits = scalar.is_integer().then(|| known_bits::from_pairs(
-            scalar, &intervals, self.proof.domains.get(component),
-        )).flatten().map_or((0, 0), |bits| (bits.mask, bits.value));
-        element_range_fact(binding, offset, scalar, intervals, known_bits)
+        let domains = self.proof.domains.get(component).map_or(std::ptr::null(), |domains| std::ptr::from_ref(domains).cast());
+        prefix::collect_observed_range(binding, offset, scalar, intervals, domains)
     }
     pub(super) fn component_range_intervals(&self, component: usize) -> Vec<(Bits, Bits)> {
         range_sets::component_observation(self, component)

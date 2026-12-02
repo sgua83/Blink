@@ -1,6 +1,6 @@
 //! Numerical values cross synchronously; the original Proof owns every fact.
 use super::{Bits, Facts, KnownBits, Scalar, ValueIdentity, domain_store::Domains};
-use crate::ir::scalar_ranges::{self, BitRange as Range};
+use crate::ir::scalar_ranges::BitRange as Range;
 use std::ffi::c_void;
 
 #[derive(Clone, Copy)]
@@ -112,36 +112,17 @@ pub(super) fn from_proof(
     ranges: &[Range],
     domains: Option<&Domains>,
 ) -> Option<KnownBits> {
-    read_ranges(scalar, ranges.as_ptr().cast(), ranges.len(), super::range_sets::read_record, domains)
-}
-
-pub(super) fn from_pairs(
-    scalar: Scalar,
-    ranges: &[(Bits, Bits)],
-    domains: Option<&Domains>,
-) -> Option<KnownBits> {
-    read_ranges(scalar, std::ptr::from_ref(&ranges).cast(), ranges.len(), scalar_ranges::interval, domains)
-}
-
-fn read_ranges(
-    scalar: Scalar,
-    ranges: *const c_void,
-    count: usize,
-    read: Reader,
-    domains: Option<&Domains>,
-) -> Option<KnownBits> {
     present(scalar, unsafe {
         read_proof(
             scalar.bit_mask(),
             scalar.order_bias(),
-            ranges,
-            count,
-            read,
+            ranges.as_ptr().cast(),
+            ranges.len(),
+            super::range_sets::read_record,
             domains.map_or(std::ptr::null(), std::ptr::from_ref),
         )
     })
 }
-
 
 pub(super) fn from_facts(scalar: Scalar, identity: ValueIdentity, sets: &[&Facts]) -> Option<KnownBits> {
     let result = unsafe { read_facts(sets.as_ptr(), sets.len(), &identity, &scalar) };

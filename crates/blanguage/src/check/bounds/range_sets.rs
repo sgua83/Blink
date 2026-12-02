@@ -2,7 +2,7 @@
 use super::{Bits, CallBindings, IntegerExpression, IntegerOperation, Operand, Scalar, ScalarRanges, Value, ValueIdentity};
 use super::integer::Wide;
 use std::{ffi::c_void, ops::Deref, ptr, slice};
-use crate::ir::scalar_ranges::{self, BitPattern as Pattern, BitRange as Range, Pair, RangeInput};
+use crate::ir::scalar_ranges::{self, BitRange as Range, Pair, RangeInput};
 type Slot=*mut c_void;
 type Borrowed=*const c_void;
 #[repr(C)]
@@ -301,16 +301,6 @@ impl Projection {
 }
 
 #[repr(C)]
-struct Requirement {
-    order_bias: Bits,
-    known: Pattern,
-    required: Pattern,
-    intervals: Borrowed,
-    count: usize,
-    interval: unsafe extern "C" fn(Borrowed, usize) -> Range,
-}
-
-#[repr(C)]
 struct Cast {
     source_width:u32,source_signed:u32,target_width:u32,
     source_integer:u32,same:u32,nonzero:u32,
@@ -406,8 +396,6 @@ unsafe extern "C" {
     fn member(input:Borrowed,count:usize,read:Read,value:u64)->bool;
     #[link_name="bootstrap.scalar_fold::range_set_restrict"]
     fn clipped(input:Borrowed,count:usize,read:Read,output:Slot,push:Push,lower:u64,upper:u64);
-    #[link_name="bootstrap.scalar_fold::range_set_project"]
-    fn projected(input:Borrowed,count:usize,read:Read,output:Slot,push:Push,projection:Projection);
     #[link_name = "bootstrap.scalar_fold::proof_component_ranges"]
     fn proof_component_ranges(scalar: u32, input: ProofComponentInput, nonzero: bool,
         check_zero: bool, output: Slot) -> bool;
@@ -416,8 +404,6 @@ unsafe extern "C" {
         output: Slot, append: Push);
     #[link_name="bootstrap.scalar_fold::range_set_projected_hull"]
     fn projected_hull(input: Borrowed, count: usize, read: Read, projection: Projection) -> Range;
-    #[link_name="bootstrap.scalar_fold::range_set_covers_projected"]
-    fn covers_projected(input: Borrowed, count: usize, read: Read, projection: Projection, requirement: Requirement) -> bool;
     #[link_name="bootstrap.scalar_fold::range_set_without"]
     fn excluded(input:Borrowed,count:usize,read:Read,output:Slot,push:Push,value:u64);
     #[link_name="bootstrap.scalar_fold::range_set_cast"]
@@ -461,11 +447,6 @@ pub(super) fn intersection(left: &[Range], right: &[Range]) -> ScalarRanges {
     })
 }
 pub(super) fn restrict(values:&[Range],lower:u64,upper:u64)->ScalarRanges {inputs(values,&[],|s,n,_|output(|o|unsafe{clipped(s,n,read,o,push,lower,upper)}))}
-pub(super) fn project(values: &[Range], projection: Projection) -> ScalarRanges {
-    inputs(values, &[], |source, count, _| {
-        output(|dest| unsafe { projected(source, count, read, dest, push, projection) })
-    })
-}
 pub(super) fn component(value: &Value, component: usize, check_zero: bool) -> (ScalarRanges, bool) {
     let mut output = RangeStorage::empty();
     let input = ProofComponentInput::value(value, component);
@@ -530,22 +511,6 @@ pub(super) fn known_value(scalar: Scalar, ranges: &[Range], condition: Option<&s
     unsafe { proof_known_value(scalar as u32, ranges.as_ptr(), ranges.len(), condition, condition_possible) }
 }
 
-pub(super) fn covers_element(
-    values: &[Range], scalar: Scalar, excluded: Option<Bits>, known: Pair, intervals: &[Pair], required: Pair,
-) -> bool {
-    let projection = Projection::new(0, scalar.bit_mask(), excluded);
-    inputs(values, &[], |source, count, _| {
-        let requirement = Requirement {
-            order_bias: scalar.order_bias(),
-            known: known.into(),
-            required: required.into(),
-            intervals: ptr::from_ref(&intervals).cast(),
-            count: intervals.len(),
-            interval: scalar_ranges::interval,
-        };
-        unsafe { covers_projected(source, count, read, projection, requirement) }
-    })
-}
 pub(super) fn without(values:&[Range],value:u64)->ScalarRanges {inputs(values,&[],|s,n,_|output(|o|unsafe{excluded(s,n,read,o,push,value)}))}
 pub(super) fn loop_shift(values: &[Range], (lower, upper): (Wide, Wide), nonzero: bool) -> ScalarRanges {
     output(|out| unsafe {
