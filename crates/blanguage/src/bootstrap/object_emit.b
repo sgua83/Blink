@@ -6,6 +6,7 @@ import bootstrap.bindings;
 extern "C" address realloc(address storage,u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address storage) on cpu from "ucrtbase.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" void RtlMoveMemory(address output,address input,usize bytes) on cpu from "KERNEL32.dll";
 
 extern "C" NativeFunctionPlan function_sections(usize text,u32 end,u32 unwind,address record) on cpu {
     if(unwind==0){
@@ -18,7 +19,7 @@ BindingBytes empty_helper_name() on cpu {return BindingBytes(address(),0u64);}
 
 void helper_import(address context,HelperHost host,usize field,u32 tail,BindingBytes dll,BindingBytes name) on cpu
     requires nonzero(host.patch) {
-    host.patch(context,HelperPatch(field,4,HelperTarget::Import,tail,0,dll,empty_helper_name(),name));
+    host.patch(context,HelperPatch(field,4,HelperTarget::Import,tail,0u64,dll,name));
 }
 
 u8 helper_name_byte(BindingBytes bytes,u64 index) on cpu {
@@ -52,12 +53,13 @@ HelperShape startup_helper(usize section,address context,HelperHost host) on cpu
     let operation=Operation(u8(image.prolog),u8(0),u16(1),image.frame);
     let unwind=u32(unwind_write(address_of(operation),1u64,u8(image.prolog),output.unwind));
     let empty=empty_helper_name();
-    host.patch(context,HelperPatch(usize(image.main_field),4,HelperTarget::Main,0,0,empty,empty,empty));
+    let plan=function_sections(section,image.length,1,output.record);
+    host.patch(context,HelperPatch(usize(image.main_field),4,HelperTarget::Section,0,plan.xdata+1u64,empty,empty));
     array<u8,12> kernel="KERNEL32.dll";
     array<u8,11> exit_name="ExitProcess";
     helper_import(context,host,usize(image.exit_field),0,BindingBytes(address_of(kernel[0]),12u64),
         BindingBytes(address_of(exit_name[0]),11u64));
-    return HelperShape(image.length,unwind,image.frame,function_sections(section,image.length,1,output.record));
+    return HelperShape(image.length,unwind,image.frame,plan);
 }
 
 HelperShape printer_helper(u32 scalar,usize section,address context,HelperHost host) on cpu
@@ -90,19 +92,26 @@ HelperShape transfer_helper(HelperInput input,address context,HelperHost host) o
     let image=import_transfer(true,output.code);
     let original=input.symbol.second;
     BindingBytes name=original;
-    BindingBytes prefix=empty_helper_name();
-    u32 renamed=0;
+    address renamed=address();
     if(bytes_compare(input.symbol.first,input.runtime)==i32(0)){
         array<u8,15> allocate="blink_allocate_";
         array<u8,10> run="blink_run_";
         array<u8,15> complete="blink_complete_";
         if(indexed_helper(original,allocate)||indexed_helper(original,run)||indexed_helper(original,complete)){
-            name=BindingBytes(unsafe_address(address_bits(original.bytes)+6u64),original.length-6u64);
-            prefix=input.prefix;
-            renamed=1;
+            let prefix=input.prefix;
+            let suffix=unsafe_address(address_bits(original.bytes)+6u64);
+            let suffix_length=original.length-6u64;
+            let length=prefix.length+1u64+suffix_length;
+            renamed=realloc(address(),length);
+            if(renamed==address()){abort();}
+            RtlMoveMemory(renamed,prefix.bytes,prefix.length);
+            unsafe_position<u8>(unsafe_address(address_bits(renamed)+prefix.length))=u8(95);
+            RtlMoveMemory(unsafe_address(address_bits(renamed)+prefix.length+1u64),suffix,suffix_length);
+            name=BindingBytes(renamed,length);
         }
     }
-    host.patch(context,HelperPatch(usize(image.field),4,HelperTarget::Import,1,renamed,input.symbol.first,prefix,name));
+    helper_import(context,host,usize(image.field),1,input.symbol.first,name);
+    if(renamed!=address()){free(renamed);}
     return HelperShape(u32(image.length),0,0,function_sections(input.section,0,0,output.record));
 }
 
@@ -118,21 +127,35 @@ void clear_bound_address(address code,usize offset) on cpu {
     }
 }
 
+NativeObjectBody emit_object_body(address context,u32 entry,NativeObjectBodyHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.emit) {
+    let body=host.inspect(context,entry);
+    if(body.ready!=0){
+        array<u8,12> record;
+        let bytes=unsafe_address(address_bits(address_of(record[0])));
+        let plan=function_sections(body.section,body.end,1,bytes);
+        host.emit(context,entry,bytes,plan);
+    }
+    return body;
+}
+
 extern "C" NativeObjectAssembly assemble_native_object(address context, usize functions, usize factories,
     u32 application, address helper_output, HelperHost helper, NativeObjectBodyHost host) on cpu
     requires nonzero(helper.reserve) requires nonzero(helper.patch)
-    requires nonzero(host.entry) requires nonzero(host.body) requires nonzero(host.factory) {
+    requires nonzero(host.startup) requires nonzero(host.inspect) requires nonzero(host.emit)
+    requires nonzero(host.factory) {
     NativeObjectAssembly assembly=NativeObjectAssembly(0u64,0,1);
     if(application!=0) {
         let entry_code=startup_helper(0u64,helper_output,helper);
-        NativeObjectBody entry=host.entry(context,helper_output,entry_code);
+        host.startup(context,helper_output,entry_code);
+        let entry=emit_object_body(context,1,host);
         if(entry.ready==0) { return NativeObjectAssembly(0u64,0,0); }
         assembly.stack_bytes=entry.stack_bytes;
     }
     usize first_factory=functions-factories;
     usize index=0u64;
     while(index<functions) {
-        NativeObjectBody body=host.body(context);
+        let body=emit_object_body(context,0,host);
         if(body.ready==0) { return NativeObjectAssembly(0u64,0,0); }
         assembly.stack_bytes=max(assembly.stack_bytes,body.stack_bytes);
         if(index>=first_factory) {

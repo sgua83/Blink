@@ -12,14 +12,14 @@ struct NativeFunctionPlan {
 extern "C" NativeFunctionPlan function_sections(usize text,u32 end,u32 unwind,address record) on cpu;
 
 enum HelperKind:u32 { Print=0; Thunk=1; };
-enum HelperTarget:u32 { Main=0; Import=1; };
+enum HelperTarget:u32 { Section=0; Import=1; };
 struct HelperInput {
     HelperKind kind; u32 scalar; usize section; BindingKey symbol;BindingBytes prefix;BindingBytes runtime;
 };
 struct HelperStorage { address code;address unwind;address record; };
 struct HelperPatch {
-    usize offset;u32 relocation;HelperTarget target;u32 tail;u32 renamed;
-    BindingBytes dll;BindingBytes prefix;BindingBytes name;
+    usize offset;u32 relocation;HelperTarget target;u32 tail;usize section;
+    BindingBytes dll;BindingBytes name;
 };
 struct HelperHost {
     cfn<HelperStorage,address,u32,u32> reserve;
@@ -27,17 +27,19 @@ struct HelperHost {
 };
 struct HelperShape {u32 code;u32 unwind;u32 local;NativeFunctionPlan sections;};
 
-struct NativeObjectBody { usize section; usize frame; u32 stack_bytes; u32 ready; };
+struct NativeObjectBody { usize section; usize frame; u32 stack_bytes; u32 end; u32 ready; };
 struct NativeObjectAssembly { usize first_factory_frame; u32 stack_bytes; u32 ready; };
 struct NativeObjectBodyHost {
-    cfn<NativeObjectBody,address,address,HelperShape> entry;
-    cfn<NativeObjectBody,address> body;
+    cfn<void,address,address,HelperShape> startup;
+    cfn<NativeObjectBody,address,u32> inspect;
+    cfn<void,address,u32,address,NativeFunctionPlan> emit;
     cfn<void,address,usize,u16,usize> factory;
 };
 extern "C" NativeObjectAssembly assemble_native_object(address context, usize functions, usize factories,
     u32 application, address helper_output, HelperHost helper, NativeObjectBodyHost host) on cpu
     requires nonzero(helper.reserve) requires nonzero(helper.patch)
-    requires nonzero(host.entry) requires nonzero(host.body) requires nonzero(host.factory);
+    requires nonzero(host.startup) requires nonzero(host.inspect) requires nonzero(host.emit)
+    requires nonzero(host.factory);
 
 enum NativeTargetKind:u32 { Print=0; External=1; Function=2; };
 enum NativeTargetBinding:u32 { Missing=0; Local=1; Import=2; };
