@@ -4,10 +4,58 @@ import bootstrap.scalar_fold;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
 
-struct CommonFactInputs { address environment; array<address,2> sides; array<address,2> roots; };
+struct FactSources { address original; address projected; };
+struct CommonFactInputs { address environment; array<FactSources,2> sides; array<address,2> roots; };
 
 address physical_key(address key) on cpu {
     return unsafe_address(address_bits(key));
+}
+
+struct FactScan { FactSources sources; array<FactCursor,2> cursors; };
+
+FactScan scan_facts(FactSources side) on cpu {
+    return FactScan(side,array<FactCursor,2>(fact_tree_cursor(side.original),fact_tree_cursor(side.projected)));
+}
+
+FactScan scan_fact_kinds(FactSources side,u32 first,u32 last) on cpu {
+    return FactScan(side,array<FactCursor,2>(
+        fact_tree_kind_range(side.original,first,last),fact_tree_kind_range(side.projected,first,last)));
+}
+
+address next_side_fact(inout FactScan scan) on cpu {
+    return fact_tree_merge(scan.sources.original,scan.sources.projected,
+        physical_key(address_of(scan.cursors[0])),0);
+}
+
+struct CommonFactScan { FactScan left; FactScan right; address first; address second; };
+
+CommonFactScan scan_sides(FactScan left,FactScan right) on cpu {
+    FactScan a = left;
+    FactScan b = right;
+    let first = next_side_fact(a);
+    let second = next_side_fact(b);
+    return CommonFactScan(a,b,first,second);
+}
+
+address next_common_fact(inout CommonFactScan scan,bool intersection) on cpu {
+    while (true) {
+        let a = scan.first;
+        let b = scan.second;
+        if (a == address()) {
+            if (intersection || b == address()) { return address(); }
+            scan.second = next_side_fact(scan.right);
+            return b;
+        }
+        if (b == address()) {
+            if (intersection) { return address(); }
+            scan.first = next_side_fact(scan.left);
+            return a;
+        }
+        let order = order_fact<0>(a,b);
+        if (order <= 0) { scan.first = next_side_fact(scan.left); }
+        if (order >= 0) { scan.second = next_side_fact(scan.right); }
+        if (!intersection || order == 0) { return order <= 0 ? a : b; }
+    }
 }
 
 bool contains_fact(address owner,FactView fact) on cpu {
@@ -158,17 +206,16 @@ void common_equalities(CommonFactInputs input,address output) on cpu {
 }
 
 void common_known_bits(CommonFactInputs input,address output) on cpu {
-    address left=input.sides[0];
-    address right=input.sides[1];
+    let left = input.sides[0];
+    let right = input.sides[1];
     let kind = u32(FactKind::Index);
-    array<FactCursor,2> cursors=array<FactCursor,2>(
-        fact_tree_kind_range(left,kind,kind),fact_tree_kind_range(right,kind,kind));
+    CommonFactScan scan = scan_sides(scan_fact_kinds(left,kind,kind),scan_fact_kinds(right,kind,kind));
     address previous=address();
     address previous_scalar=address();
-    array<address,2> left_sets=array<address,2>(input.environment,left);
-    array<address,2> right_sets=array<address,2>(input.environment,right);
+    array<address,3> left_sets=array<address,3>(input.environment,left.original,left.projected);
+    array<address,3> right_sets=array<address,3>(input.environment,right.original,right.projected);
     while(true){
-        address key=fact_tree_merge(left,right,physical_key(address_of(cursors)),0);
+        address key=next_common_fact(scan,false);
         if(key==address()){break;}
         FactView fact=read_fact_fields(key);
         DomainCastView domain=inspect_domain_cast(fact.payload);
@@ -177,9 +224,9 @@ void common_known_bits(CommonFactInputs input,address output) on cpu {
         if(previous!=address()&&order_identity(previous,fact.first)==0&&fact_scalar_tag(previous_scalar)==fact_scalar_tag(scalar)){continue;}
         previous=fact.first;
         previous_scalar=scalar;
-        KnownProjection a=known_fact_values(physical_key(address_of(left_sets)),2u64,fact.first,scalar);
+        KnownProjection a=known_fact_values(physical_key(address_of(left_sets)),3u64,fact.first,scalar);
         if(a.present==0){continue;}
-        KnownProjection b=known_fact_values(physical_key(address_of(right_sets)),2u64,fact.first,scalar);
+        KnownProjection b=known_fact_values(physical_key(address_of(right_sets)),3u64,fact.first,scalar);
         if(b.present==0){continue;}
         FactScalarView layout=inspect_fact_scalar(scalar);
         BitPattern bits=known_common(layout.mask,a.pattern,layout.mask,layout.bias,b.pattern);
@@ -199,33 +246,31 @@ i32 limit_order(FactView left,FactView right) on cpu {
 
 struct Limit { FactView value; FactView next; };
 
-Limit collect_limit(address owner,address cursor,FactView carry) on cpu {
+Limit collect_limit(inout FactScan scan,FactView carry) on cpu {
     if(carry.present==0){return Limit(carry,carry);}
     FactView value=carry;
-    FactView next=fact_at(fact_tree_next(owner,cursor,0));
+    FactView next=fact_at(next_side_fact(scan));
     while(next.present!=0&&limit_order(value,next)==0){
         value.value=value.kind==FactKind::Minimum ? max(value.value,next.value) : min(value.value,next.value);
-        next=fact_at(fact_tree_next(owner,cursor,0));
+        next=fact_at(next_side_fact(scan));
     }
     return Limit(value,next);
 }
 
 void common_limits(CommonFactInputs input,address output) on cpu {
-    address left=input.sides[0];
-    address right=input.sides[1];
     let first = u32(FactKind::Minimum);
     let last = u32(FactKind::Maximum);
-    FactCursor i=fact_tree_kind_range(left,first,last);
-    FactCursor j=fact_tree_kind_range(right,first,last);
-    address left_cursor=address_of(i);
-    address right_cursor=address_of(j);
-    Limit a=collect_limit(left,left_cursor,fact_at(fact_tree_next(left,left_cursor,0)));
+    FactScan left = scan_fact_kinds(input.sides[0],first,last);
+    FactScan right = scan_fact_kinds(input.sides[1],first,last);
+    let left_first = fact_at(next_side_fact(left));
+    Limit a=collect_limit(left,left_first);
     if(a.value.present==0){return;}
-    Limit b=collect_limit(right,right_cursor,fact_at(fact_tree_next(right,right_cursor,0)));
+    let right_first = fact_at(next_side_fact(right));
+    Limit b=collect_limit(right,right_first);
     while(a.value.present!=0&&b.value.present!=0){
         i32 order=limit_order(a.value,b.value);
-        if(order<0){a=collect_limit(left,left_cursor,a.next);}
-        else if(order>0){b=collect_limit(right,right_cursor,b.next);}
+        if(order<0){a=collect_limit(left,a.next);}
+        else if(order>0){b=collect_limit(right,b.next);}
         else{
             FactView fact=a.value;
             FactView lower=fact;
@@ -243,17 +288,20 @@ void common_limits(CommonFactInputs input,address output) on cpu {
             let end=FactBound(physical_key(address_of(upper)),0);
             if(!fact_tree_range_contains_view(input.environment,start,end)){insert_fact(output,fact);}
             if(a.next.present==0||b.next.present==0){return;}
-            a=collect_limit(left,left_cursor,a.next);
-            b=collect_limit(right,right_cursor,b.next);
+            a=collect_limit(left,a.next);
+            b=collect_limit(right,b.next);
         }
     }
 }
 
 void common_facts(CommonFactInputs input,address output) on cpu {
-    address left=input.sides[0];
-    address right=input.sides[1];
-    array<FactCursor,2> cursors=array<FactCursor,2>(fact_tree_cursor(left),fact_tree_cursor(right));
-    fact_tree_collect_merge(left,right,physical_key(address_of(cursors)),1,output);
+    CommonFactScan scan = scan_sides(scan_facts(input.sides[0]),scan_facts(input.sides[1]));
+    while (true) {
+        let key = next_common_fact(scan,true);
+        if (key == address()) { break; }
+        fact_tree_append_sorted(output,key);
+    }
+    fact_tree_finish_sorted(output);
     common_equalities(input,output);
     common_known_bits(input,output);
     common_limits(input,output);
@@ -268,35 +316,20 @@ void append_common_facts(address output,address incoming) on cpu {
     }
 }
 
-address extend_common_side(CommonSide side,address projection) on cpu {
-    if (unsafe_position<OrderedTree>(projection).count == 0u64) { return side.facts; }
-    if (side.writable != 0) {
-        append_common_facts(side.facts, projection);
-        return side.facts;
-    }
-    OrderedTree added = unsafe_position<OrderedTree>(projection);
-    unsafe_position<OrderedTree>(projection) = OrderedTree(address(), 0u64, 0u64, 0u64);
-    let incoming = address_of(added);
-    array<FactCursor,2> cursors = array<FactCursor,2>(fact_tree_cursor(side.facts), fact_tree_cursor(incoming));
-    fact_tree_collect_merge(side.facts, incoming, physical_key(address_of(cursors)), 0, projection);
-    fact_tree_clear(address_of(added));
-    return projection;
-}
+struct PreparedCommonSide { FactSources facts; address roots; };
 
-struct PreparedCommonSide { address facts; address roots; };
-
-PreparedCommonSide prepare_common_side(DisjunctionInput input,CommonSide side,address new_roots,address projection) on cpu {
-    let changed = additional_equality_roots(input.environment, input.roots, side.facts, new_roots) != 0;
+PreparedCommonSide prepare_common_side(DisjunctionInput input,address facts,address new_roots,address projection) on cpu {
+    let changed = additional_equality_roots(input.environment, input.roots, facts, new_roots) != 0;
     let roots = changed ? new_roots : input.roots;
     let members = changed ? build_equality_members(roots) : input.members;
     let previous = changed ? input.roots : address();
-    project_alias_facts(input.environment, side.facts, roots, members, previous, projection);
+    project_alias_facts(input.environment, facts, roots, members, previous, projection);
     if (changed) { release_equality_members(members.records); }
-    return PreparedCommonSide(extend_common_side(side, projection), roots);
+    return PreparedCommonSide(FactSources(facts,projection),roots);
 }
 
 CommonResult fold_prepared_sides(DisjunctionInput input,PreparedCommonSide left,PreparedCommonSide right,address output) on cpu {
-    let sides = array<address,2>(left.facts, right.facts);
+    let sides = array<FactSources,2>(left.facts,right.facts);
     if (left.roots != input.roots || right.roots != input.roots || (input.cached == address() && input.new_cache == address())) {
         common_facts(CommonFactInputs(input.environment, sides, array<address,2>(left.roots, right.roots)), output);
         return CommonResult(CommonResultKind::Owned, 0);
@@ -307,7 +340,8 @@ CommonResult fold_prepared_sides(DisjunctionInput input,PreparedCommonSide left,
     let created = input.cached == address();
     let shared = created ? input.new_cache : input.cached;
     if (created) {
-        common_facts(CommonFactInputs(input.environment, array<address,2>(empty_tree, empty_tree),
+        let empty_side = FactSources(empty_tree,empty_tree);
+        common_facts(CommonFactInputs(input.environment, array<FactSources,2>(empty_side,empty_side),
             array<address,2>(input.roots, input.roots)), shared);
     }
     common_facts(CommonFactInputs(input.environment, sides, array<address,2>(empty_tree, empty_tree)), output);
@@ -318,8 +352,8 @@ CommonResult fold_prepared_sides(DisjunctionInput input,PreparedCommonSide left,
 
 extern "C" CommonResult fold_disjunction(DisjunctionInput input,address output) on cpu {
     if (unsafe_position<OrderedTree>(input.environment).count == 0u64) {
-        if (unsafe_position<OrderedTree>(input.left.facts).count == 0u64) { return CommonResult(CommonResultKind::Left, 0); }
-        if (unsafe_position<OrderedTree>(input.right.facts).count == 0u64) { return CommonResult(CommonResultKind::Right, 0); }
+        if (unsafe_position<OrderedTree>(input.left).count == 0u64) { return CommonResult(CommonResultKind::Left, 0); }
+        if (unsafe_position<OrderedTree>(input.right).count == 0u64) { return CommonResult(CommonResultKind::Right, 0); }
     }
     OrderedTree left_roots = OrderedTree(address(), 0u64, 0u64, 0u64);
     OrderedTree right_roots = OrderedTree(address(), 0u64, 0u64, 0u64);

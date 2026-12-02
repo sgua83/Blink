@@ -997,11 +997,6 @@ RequiredValue required_union_values(RequiredValue left,RequiredValue right) on c
     return RequiredValue(clause_facts(address_of(result)), 1);
 }
 
-CommonSide required_common_side(RequiredValue value) on cpu {
-    let writable = value.owned != 0 ? query_facts_unique(value.payload) : address();
-    return CommonSide(writable == address() ? required_facts(value) : writable, u32(writable != address()));
-}
-
 struct RequiredCommon { RequiredValue value; address shared; };
 
 RequiredCommon required_common_values(RequiredInput input,address cache,RequiredValue left,RequiredValue right) on cpu {
@@ -1013,7 +1008,7 @@ RequiredCommon required_common_values(RequiredInput input,address cache,Required
     let new_cache = shared == address() && unsafe_position<OrderedTree>(input.roots).count != 0u64 ? address_of(created) : address();
     OrderedTree result = OrderedTree(address(), 0u64, 0u64, 0u64);
     let fold = fold_disjunction(DisjunctionInput(input.environment, input.roots, input.members,
-        required_common_side(left), required_common_side(right), cached, new_cache), address_of(result));
+        required_facts(left), required_facts(right), cached, new_cache), address_of(result));
     if (fold.cache_created != 0) { shared = clause_facts(address_of(created)); }
     if (fold.kind == CommonResultKind::Left) { release_required(right); return RequiredCommon(left, shared); }
     if (fold.kind == CommonResultKind::Right) { release_required(left); return RequiredCommon(right, shared); }

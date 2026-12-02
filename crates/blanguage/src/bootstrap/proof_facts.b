@@ -756,17 +756,25 @@ extern "C" address fact_tree_merge(address left,address right,address cursors,u3
     return merge_keys<0>(left,right,cursors,offset(cursors,size_of<FactCursor>()),operation);
 }
 
+void fact_tree_append_sorted(address output,address key) on cpu {
+    let cell = ordered_tree_prepare(output,size_of<FactCell>());
+    RtlMoveMemory(offset(cell,size_of<OrderedNode>()),key,size_of<FactKey>());
+    unsafe_position<OrderedTree>(output).count += 1u64;
+}
+
+void fact_tree_finish_sorted(address output) on cpu {
+    let tree = unsafe_position<OrderedTree>(output);
+    let linked = link_ordered(tree.records,size_of<FactCell>(),1u64,tree.count,0u64);
+    unsafe_position<OrderedTree>(output).root = linked.root;
+}
+
 extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu {
-    address key=fact_tree_merge(left,right,cursors,operation);
-    while(key!=address()){
-        address cell=ordered_tree_prepare(output,size_of<FactCell>());
-        RtlMoveMemory(offset(cell,size_of<OrderedNode>()),key,size_of<FactKey>());
-        unsafe_position<OrderedTree>(output).count+=1u64;
-        key=fact_tree_merge(left,right,cursors,operation);
+    address key = fact_tree_merge(left,right,cursors,operation);
+    while (key != address()) {
+        fact_tree_append_sorted(output,key);
+        key = fact_tree_merge(left,right,cursors,operation);
     }
-    OrderedTree tree=unsafe_position<OrderedTree>(output);
-    LinkedTree linked=link_ordered(tree.records,size_of<FactCell>(),1u64,tree.count,0u64);
-    unsafe_position<OrderedTree>(output).root=linked.root;
+    fact_tree_finish_sorted(output);
 }
 
 extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,

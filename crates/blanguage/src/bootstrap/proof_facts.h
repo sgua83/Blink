@@ -56,6 +56,8 @@ address conflict_fact_select(address owner,address view,u32 preceding,u32 aliase
 bool conflict_fact_contains(address owner,address view,u32 aliases) on cpu;
 
 extern "C" address fact_tree_merge(address left, address right, address cursors, u32 operation) on cpu;
+void fact_tree_append_sorted(address output,address key) on cpu;
+void fact_tree_finish_sorted(address output) on cpu;
 extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu;
 extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
     cfn<i32,address,address> compare) on cpu requires nonzero(compare);

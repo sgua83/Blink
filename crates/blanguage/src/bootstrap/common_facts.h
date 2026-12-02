@@ -3,13 +3,12 @@ import bootstrap.scalar_fold;
 
 import bootstrap.output_bindings;
 
-struct CommonSide { address facts; u32 writable; };
 struct DisjunctionInput {
     address environment;
     address roots;
     EqualityMembers members;
-    CommonSide left;
-    CommonSide right;
+    address left;
+    address right;
     address cached;
     address new_cache;
 };
