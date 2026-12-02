@@ -1,5 +1,6 @@
 module bootstrap.prefix_facts;
 import codec.scalar_ranges;
+import codec.builtin_type;
 import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.call_arguments;
@@ -350,3 +351,23 @@ extern "C" void conjoin_proof_fields(address proof,address source,usize width,Pr
     requires nonzero(host.prepare) requires nonzero(host.input);
 extern "C" void share_proof_length(address proof,address source,ProofFieldHost host) on cpu
     requires nonzero(host.prepare) requires nonzero(host.input);
+
+struct CapturedLengthPair { usize first; usize second; };
+struct CapturedLengthHost {
+    cfn<u32,address,usize,usize> same;
+    cfn<void,address,CapturedLengthPair> emit;
+};
+extern "C" void collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
+    requires nonzero(host.same) requires nonzero(host.emit);
+extern "C" u32 capture_elements_from(CallAccess access) on cpu;
+struct CapturedElementField { BuiltinScalar scalar; u32 word; };
+struct CapturedElementHost {
+    cfn<CapturedElementField,address,usize> field;
+    cfn<void,address,CapturedElementField> observe;
+    cfn<u32,address,usize> index_known;
+    cfn<void,address,u32,usize> emit_index;
+    cfn<void,address,u32> emit_range;
+};
+extern "C" void collect_captured_elements(address context, usize words, usize targets, CapturedElementHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.observe) requires nonzero(host.index_known)
+    requires nonzero(host.emit_index) requires nonzero(host.emit_range);

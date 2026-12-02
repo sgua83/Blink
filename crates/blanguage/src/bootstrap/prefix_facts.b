@@ -1499,3 +1499,73 @@ extern "C" void share_proof_length(address proof,address source,ProofFieldHost h
     origin_rows_merge_first(output.origins,original.origins);
     conjoin_proof_numeric(output,original,0u64,0);
 }
+
+struct CapturedLengthRow { usize member; usize tail; usize next_group; };
+
+address captured_length_row(address rows, usize index) on cpu {
+    return unsafe_address(address_bits(rows) + index * size_of<CapturedLengthRow>());
+}
+
+extern "C" void collect_captured_lengths(address context, usize count, CapturedLengthHost host) on cpu
+    requires nonzero(host.same) requires nonzero(host.emit) {
+    if (count < 2u64) { return; }
+    let heap = GetProcessHeap();
+    let rows = HeapAlloc(heap, 0, count * size_of<CapturedLengthRow>());
+    if (rows == address()) { abort(); }
+    usize first = count;
+    usize last = count;
+    usize binding = 0u64;
+    while (binding < count) {
+        unsafe_position<CapturedLengthRow>(captured_length_row(rows, binding)) = CapturedLengthRow(count, binding, count);
+        usize group = first;
+        while (group != count && host.same(context, binding, group) == 0) {
+            group = unsafe_position<CapturedLengthRow>(captured_length_row(rows, group)).next_group;
+        }
+        if (group == count) {
+            if (first == count) { first = binding; }
+            else { unsafe_position<CapturedLengthRow>(captured_length_row(rows, last)).next_group = binding; }
+            last = binding;
+        } else {
+            let tail = unsafe_position<CapturedLengthRow>(captured_length_row(rows, group)).tail;
+            unsafe_position<CapturedLengthRow>(captured_length_row(rows, tail)).member = binding;
+            unsafe_position<CapturedLengthRow>(captured_length_row(rows, group)).tail = binding;
+        }
+        binding += 1u64;
+    }
+    usize group = first;
+    while (group != count) {
+        let row = unsafe_position<CapturedLengthRow>(captured_length_row(rows, group));
+        usize binding_index = row.member;
+        while (binding_index != count) {
+            host.emit(context, CapturedLengthPair(group, binding_index));
+            binding_index = unsafe_position<CapturedLengthRow>(captured_length_row(rows, binding_index)).member;
+        }
+        group = row.next_group;
+    }
+    HeapFree(heap, 0, rows);
+}
+
+extern "C" u32 capture_elements_from(CallAccess access) on cpu {
+    return (access == CallAccess::Read || access == CallAccess::InOut) ? 1 : 0;
+}
+
+extern "C" void collect_captured_elements(address context, usize words, usize targets, CapturedElementHost host) on cpu
+    requires nonzero(host.field) requires nonzero(host.observe) requires nonzero(host.index_known)
+    requires nonzero(host.emit_index) requires nonzero(host.emit_range) {
+    usize i = 0u64;
+    while (i < words) {
+        let field = host.field(context, i);
+        if (field.scalar != BuiltinScalar::Bool) {
+            host.observe(context, field);
+            if (field.scalar == BuiltinScalar::U32) {
+                usize target = 0u64;
+                while (target < targets) {
+                    if (host.index_known(context, target) != 0) { host.emit_index(context, field.word, target); }
+                    target += 1u64;
+                }
+            }
+            host.emit_range(context, field.word);
+        }
+        i += 1u64;
+    }
+}

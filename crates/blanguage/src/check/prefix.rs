@@ -769,7 +769,7 @@ unsafe extern "C" fn element_component_u32(context: *const c_void, index: u64) -
 
 #[repr(C)]
 struct ElementOrderHost {
-    before: unsafe extern "C" fn(*const u64, *const u64, *const c_void) -> bool,
+    before: unsafe extern "C" fn(*const u64, *const u64, *const c_void) -> u32,
     swap: unsafe extern "C" fn(*mut c_void, u64, u64),
 }
 
@@ -778,16 +778,16 @@ unsafe extern "C" {
     fn order_element_requirements(facts: *mut c_void, count: u64, host: ElementOrderHost) -> u64;
 }
 
-unsafe extern "C" fn element_before(first: *const u64, second: *const u64, facts: *const c_void) -> bool {
+unsafe extern "C" fn element_before(first: *const u64, second: *const u64, facts: *const c_void) -> u32 {
     let facts = unsafe { &*facts.cast::<Vec<ElementFact>>() };
-    facts[unsafe { *first } as usize] < facts[unsafe { *second } as usize]
+    u32::from(facts[unsafe { *first } as usize] < facts[unsafe { *second } as usize])
 }
 
 unsafe extern "C" fn swap_elements(facts: *mut c_void, first: u64, second: u64) {
     unsafe { &mut *facts.cast::<Vec<ElementFact>>() }.swap(first as usize, second as usize);
 }
 
-fn canonical_elements(mut requirements: Vec<ElementFact>) -> Vec<ElementFact> {
+pub(super) fn canonical_elements(mut requirements: Vec<ElementFact>) -> Vec<ElementFact> {
     let count = requirements.len() as u64;
     let unique = unsafe { order_element_requirements(std::ptr::from_mut(&mut requirements).cast(), count,
         ElementOrderHost { before: element_before, swap: swap_elements }) };
