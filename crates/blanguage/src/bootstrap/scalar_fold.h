@@ -91,8 +91,7 @@ extern "C" BitPattern known_common(u64 target_mask,BitPattern a,u64 bm,u64 sign_
 extern "C" BitPattern known_bitwise(IntegerBitwise operation,BitPattern a,BitPattern b) on cpu;
 struct KnownDomain {u64 source_mask;u64 source_sign;BitPattern pattern;u32 present;};
 extern "C" BitPattern known_proof(u64 mask,u64 bias,address ranges,u64 count,
-    cfn<BitRange,address,u64> read,address domains,cfn<KnownDomain,address> next_domain) on cpu
-    requires nonzero(read) requires nonzero(next_domain);
+    cfn<BitRange,address,u64> read,address domains) on cpu requires nonzero(read);
 struct KnownBounds {BitRange range;u32 zero;};
 struct KnownProjection {BitPattern pattern;u32 present;};
 extern "C" KnownProjection known_facts(u64 mask,u64 bias,address context,u64 count,

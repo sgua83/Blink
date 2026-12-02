@@ -527,7 +527,7 @@ impl PartialEq for Proof {
 impl Eq for Proof {}
 fn element_known_bits(scalar: Scalar, ranges: &[BitRange], domains: Option<&Domains>) -> (Bits, Bits) {
     scalar.is_integer().then(|| {
-        known_bits::from_proof(scalar, ranges, domains.map(Domains::iter).unwrap_or_default())
+        known_bits::from_proof(scalar, ranges, domains)
     }).flatten().map_or((0, 0), |bits| (bits.mask, bits.value))
 }
 
@@ -847,7 +847,7 @@ impl Proof {
         if ![from, low, extended, to].into_iter().all(Scalar::is_integer) { return None; }
         let bits = match input {
             Some(proof) => proof.known_bits(0, from),
-            None => known_bits::from_proof(from, FULL_INTERVALS, Default::default()),
+            None => known_bits::from_proof(from, FULL_INTERVALS, None),
         }?;
         let targets = [low, extended, to];
         known_bits::cast_path(bits, targets, targets.len())
@@ -930,8 +930,7 @@ impl Proof {
 
     fn known_bits(&self, component: usize, scalar: Scalar) -> Option<KnownBits> {
         let ranges = self.interval_source(component);
-        let domains = self.domains.get(component).map(Domains::iter).unwrap_or_default();
-        known_bits::from_proof(scalar, ranges, domains)
+        known_bits::from_proof(scalar, ranges, self.domains.get(component))
     }
     pub(super) fn written_integer_bits(&self,component:usize,scalar:Scalar,mask:u64,kept:u64,ordered:u64)->Self {
         let range=arithmetic_ranges("&",scalar,&self.range_set(component).restrict(0,scalar.bit_mask()),&ScalarRanges::interval(ordered,ordered));
@@ -1451,7 +1450,7 @@ impl Value {
     ) -> Option<ElementRange> {
         let scalar = self.ty.components[component].0;
         let known_bits = scalar.is_integer().then(|| known_bits::from_pairs(
-            scalar, &intervals, self.proof.domains.get(component).map(Domains::iter).unwrap_or_default(),
+            scalar, &intervals, self.proof.domains.get(component),
         )).flatten().map_or((0, 0), |bits| (bits.mask, bits.value));
         element_range_fact(binding, offset, scalar, intervals, known_bits)
     }

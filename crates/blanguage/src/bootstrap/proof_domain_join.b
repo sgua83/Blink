@@ -82,26 +82,6 @@ address first_join_scalar(address left,address right) on cpu {
     }
 }
 
-extern "C" KnownDomain next_join_known_domain(address opaque) on cpu {
-    address domains=unsafe_position<DomainCursor>(opaque).domains;
-    address cursor=address_of(unsafe_position<DomainCursor>(opaque).position);
-    while(true){
-        address row=domain_tree_next(domains,cursor,0);
-        if(row==address()){return KnownDomain(0u64,0u64,BitPattern(0u64,0u64),0);}
-        DomainCastView bits=inspect_domain_cast(row);
-        if(bits.kind==DomainKind::KnownBits){
-            FactScalarView source=inspect_fact_scalar(bits.low);
-            return KnownDomain(source.mask,source.bias,BitPattern(bits.mask,bits.value),1);
-        }
-    }
-}
-
-BitPattern proof_join_bits(ProofDomainOperand operand,FactScalarView scalar) on cpu {
-    DomainCursor domains=DomainCursor(operand.domains,domain_tree_cursor(operand.domains));
-    return known_proof(scalar.mask,scalar.bias,operand.ranges,operand.range_count,
-        c_function(proof_range_record),address_of(domains),c_function(next_join_known_domain));
-}
-
 u32 join_proof_domain_sets(address output,ProofDomainOperand left,ProofDomainOperand right) on cpu {
     FactCursor a=domain_tree_cursor(left.domains);
     FactCursor b=domain_tree_cursor(right.domains);
@@ -115,9 +95,10 @@ u32 join_proof_domain_sets(address output,ProofDomainOperand left,ProofDomainOpe
     address scalar=first_join_scalar(left.domains,right.domains);
     if(scalar==address()){return 0;}
     FactScalarView encoding=inspect_fact_scalar(scalar);
-    BitPattern first=proof_join_bits(left,encoding);
+    let read=c_function(proof_range_record);
+    BitPattern first=known_proof(encoding.mask,encoding.bias,left.ranges,left.range_count,read,left.domains);
     if(first.mask==0u64){return 0;}
-    BitPattern second=proof_join_bits(right,encoding);
+    BitPattern second=known_proof(encoding.mask,encoding.bias,right.ranges,right.range_count,read,right.domains);
     if(second.mask==0u64){return 0;}
     BitPattern common=known_common(encoding.mask,first,encoding.mask,encoding.bias,second);
     if(common.mask==0u64){return 0;}

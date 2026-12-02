@@ -1,5 +1,5 @@
 //! Numerical values cross synchronously; the original Proof owns every fact.
-use super::{Bits, Facts, IndexDomain, KnownBits, Scalar, ValueIdentity};
+use super::{Bits, Facts, KnownBits, Scalar, ValueIdentity, domain_store::Domains};
 use crate::ir::scalar_ranges::{self, BitRange as Range};
 use std::ffi::c_void;
 
@@ -26,32 +26,6 @@ impl From<KnownBits> for Pattern {
     }
 }
 #[repr(C)]
-struct KnownDomain {
-    source_mask: Bits,
-    source_sign: Bits,
-    pattern: Pattern,
-    present: u32,
-}
-
-impl KnownDomain {
-    const END: Self = Self {
-        source_mask: 0,
-        source_sign: 0,
-        pattern: Pattern { mask: 0, value: 0 },
-        present: 0,
-    };
-
-    fn new(scalar: Scalar, mask: Bits, value: Bits) -> Self {
-        Self {
-            source_mask: scalar.bit_mask(),
-            source_sign: scalar.order_bias(),
-            pattern: Pattern { mask, value },
-            present: 1,
-        }
-    }
-}
-
-#[repr(C)]
 struct KnownProjection {
     pattern: Pattern,
     present: u32,
@@ -76,8 +50,7 @@ unsafe extern "C" {
         ranges: *const c_void,
         count: usize,
         read: Reader,
-        domains: *mut c_void,
-        next_domain: unsafe extern "C" fn(*mut c_void) -> KnownDomain,
+        domains: *const Domains,
     ) -> Pattern;
     #[link_name = "bootstrap.common_facts::known_fact_values"]
     fn read_facts(sets: *const &Facts, count: usize, identity: &ValueIdentity, scalar: &Scalar) -> KnownProjection;
@@ -134,20 +107,10 @@ pub(super) fn bitwise(
         )
     })
 }
-unsafe extern "C" fn next_domain(context: *mut c_void) -> KnownDomain {
-    let domains = unsafe { &mut *context.cast::<super::domain_store::Iter<'_>>() };
-    for domain in domains {
-        if let IndexDomain::KnownBits(scalar, mask, value) = *domain {
-            return KnownDomain::new(scalar, mask, value);
-        }
-    }
-    KnownDomain::END
-}
-
 pub(super) fn from_proof(
     scalar: Scalar,
     ranges: &[Range],
-    domains: super::domain_store::Iter<'_>,
+    domains: Option<&Domains>,
 ) -> Option<KnownBits> {
     read_ranges(scalar, ranges.as_ptr().cast(), ranges.len(), super::range_sets::read_record, domains)
 }
@@ -155,7 +118,7 @@ pub(super) fn from_proof(
 pub(super) fn from_pairs(
     scalar: Scalar,
     ranges: &[(Bits, Bits)],
-    domains: super::domain_store::Iter<'_>,
+    domains: Option<&Domains>,
 ) -> Option<KnownBits> {
     read_ranges(scalar, std::ptr::from_ref(&ranges).cast(), ranges.len(), scalar_ranges::interval, domains)
 }
@@ -165,7 +128,7 @@ fn read_ranges(
     ranges: *const c_void,
     count: usize,
     read: Reader,
-    mut domains: super::domain_store::Iter<'_>,
+    domains: Option<&Domains>,
 ) -> Option<KnownBits> {
     present(scalar, unsafe {
         read_proof(
@@ -174,8 +137,7 @@ fn read_ranges(
             ranges,
             count,
             read,
-            std::ptr::from_mut(&mut domains).cast(),
-            next_domain,
+            domains.map_or(std::ptr::null(), std::ptr::from_ref),
         )
     })
 }

@@ -1179,10 +1179,22 @@ KnownProjection merge_known_domains(u64 mask,BitPattern initial,address domains,
 }
 
 extern "C" BitPattern known_proof(u64 mask,u64 bias,address ranges,u64 count,
-    cfn<BitRange,address,u64> read,address domains,cfn<KnownDomain,address> next_domain) on cpu
-    requires nonzero(read) requires nonzero(next_domain) {
+    cfn<BitRange,address,u64> read,address domains) on cpu requires nonzero(read) {
     BitPattern bits=known_ranges(mask,bias,ranges,count,read);
-    return merge_known_domains(mask,bits,domains,next_domain).pattern;
+    if(domains==address()){return bits;}
+
+    FactCursor cursor=domain_tree_cursor(domains);
+    address key=domain_tree_next(domains,address_of(cursor),0);
+    while(key!=address()){
+        DomainCastView known=inspect_domain_cast(key);
+        if(known.kind==DomainKind::KnownBits){
+            FactScalarView scalar=inspect_fact_scalar(known.low);
+            BitPattern incoming=known_cast(scalar.mask,scalar.bias,mask,BitPattern(known.mask,known.value));
+            bits=BitPattern(bits.mask|incoming.mask,bits.value|incoming.value);
+        }
+        key=domain_tree_next(domains,address_of(cursor),0);
+    }
+    return bits;
 }
 
 extern "C" KnownProjection known_facts(u64 mask,u64 bias,address context,u64 count,
