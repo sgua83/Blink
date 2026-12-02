@@ -2076,87 +2076,143 @@ extern "C" RootEnvironmentStep root_environment_step(EnvironmentCursor state,Roo
   if(cursor.phase==9){cursor.index+=1u64;cursor.phase=0;}
  }
 }
-extern "C" ParallelPrepareStep parallel_prepare_step(LocalCursor state,SignatureNode source,ParallelPrepareFacts facts) on cpu {
- ParallelPrepareStep result=ParallelPrepareStep(state,ParallelPrepareNeed::Complete,Text(0,Span(0u64,0u64)),0u64);
- ParallelNode syntax=binding_node<ParallelNode>(source.storage.nodes,source.offset);result.spelling=syntax.dataset;
- if(state.phase==0){result.cursor.phase=1;result.need=ParallelPrepareNeed::Root;return result;}
- if(state.phase==1){if(facts.present==0){result.need=ParallelPrepareNeed::BadRoot;return result;}result.cursor.phase=2;if(syntax.count.present!=0){result.need=ParallelPrepareNeed::Prefix;result.expression=syntax.count.value.offset;return result;}}
- if(result.cursor.phase==2){if(syntax.selection.present!=0){result.cursor.phase=3;result.need=ParallelPrepareNeed::Selection;result.expression=syntax.selection.value.offset;return result;}result.cursor.phase=5;result.need=ParallelPrepareNeed::Builder;return result;}
- if(state.phase==3||state.phase==4||state.phase==41){result.expression=syntax.selection.value.offset;}
- if(state.phase==3){
-  if(facts.access!=1&&facts.access!=3){if(facts.access==2){result.cursor.phase=4;result.need=ParallelPrepareNeed::Initialized;return result;}result.need=ParallelPrepareNeed::BadSelection;return result;}
-  result.cursor.phase=41;result.need=ParallelPrepareNeed::Counts;return result;
- }
- if(state.phase==4){if(facts.initialized==0){result.need=ParallelPrepareNeed::BadSelection;return result;}result.cursor.phase=41;result.need=ParallelPrepareNeed::Counts;return result;}
- if(state.phase==41){if(facts.known_domain!=0&&facts.known_selection!=0&&facts.selection_count<facts.domain_count){result.need=ParallelPrepareNeed::BadCapacity;return result;}result.cursor.phase=5;result.need=ParallelPrepareNeed::Builder;return result;}
- if(state.phase==5){result.cursor.phase=6;if(facts.cpu!=0){result.need=ParallelPrepareNeed::Frame;return result;}}
- if(result.cursor.phase==6){result.cursor.phase=7;result.need=ParallelPrepareNeed::Context;return result;}
- if(state.phase==7){result.cursor.phase=8;result.need=ParallelPrepareNeed::Roots;return result;}
- if(state.phase==8){result.cursor.phase=9;result.need=ParallelPrepareNeed::Index;return result;}
- if(state.phase==9){result.cursor.phase=10;result.need=ParallelPrepareNeed::Refine;return result;}
- if(state.phase==10){result.cursor.phase=11;result.need=ParallelPrepareNeed::Name;return result;}
- if(state.phase==11){if(facts.present!=0){result.need=ParallelPrepareNeed::BadName;return result;}result.cursor.phase=12;result.need=ParallelPrepareNeed::Initialize;return result;}
- return result;
+extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNode source, inout ParallelPrepareFacts facts, address context, cfn<u32,address,ParallelPrepareStep,inout<ParallelPrepareFacts>> apply) on cpu requires nonzero(apply) {
+    let empty = Text(0,Span(0u64,0u64));
+    if (resumed == 0) {
+        ParallelNode syntax = binding_node<ParallelNode>(source.storage.nodes,source.offset);
+        let spelling = syntax.dataset;
+        if (apply(context,ParallelPrepareStep(ParallelPrepareNeed::Root,spelling,0u64),facts) == 0) {
+            return ParallelPrepareStep(ParallelPrepareNeed::Failed,spelling,0u64);
+        }
+        if (facts.present == 0) { return ParallelPrepareStep(ParallelPrepareNeed::BadRoot,spelling,0u64); }
+        if (syntax.count.present != 0) {
+            if (apply(context,ParallelPrepareStep(ParallelPrepareNeed::Prefix,spelling,syntax.count.value.offset),facts) == 0) {
+                return ParallelPrepareStep(ParallelPrepareNeed::Failed,spelling,0u64);
+            }
+        }
+        if (syntax.selection.present != 0) {
+            let expression = syntax.selection.value.offset;
+            if (apply(context,ParallelPrepareStep(ParallelPrepareNeed::Selection,spelling,expression),facts) == 0) {
+                return ParallelPrepareStep(ParallelPrepareNeed::Failed,spelling,expression);
+            }
+            if (facts.access != 1 && facts.access != 3) {
+                if (facts.access != 2) { return ParallelPrepareStep(ParallelPrepareNeed::BadSelection,spelling,expression); }
+                apply(context,ParallelPrepareStep(ParallelPrepareNeed::Initialized,spelling,expression),facts);
+                if (facts.initialized == 0) { return ParallelPrepareStep(ParallelPrepareNeed::BadSelection,spelling,expression); }
+            }
+            apply(context,ParallelPrepareStep(ParallelPrepareNeed::Counts,spelling,expression),facts);
+            if (facts.known_domain != 0 && facts.known_selection != 0 && facts.selection_count < facts.domain_count) {
+                return ParallelPrepareStep(ParallelPrepareNeed::BadCapacity,spelling,expression);
+            }
+        }
+        return ParallelPrepareStep(ParallelPrepareNeed::Builder,spelling,0u64);
+    }
+    if (facts.cpu != 0) { apply(context,ParallelPrepareStep(ParallelPrepareNeed::Frame,empty,0u64),facts); }
+    apply(context,ParallelPrepareStep(ParallelPrepareNeed::Context,empty,0u64),facts);
+    apply(context,ParallelPrepareStep(ParallelPrepareNeed::Roots,empty,0u64),facts);
+    apply(context,ParallelPrepareStep(ParallelPrepareNeed::Index,empty,0u64),facts);
+    apply(context,ParallelPrepareStep(ParallelPrepareNeed::Refine,empty,0u64),facts);
+    apply(context,ParallelPrepareStep(ParallelPrepareNeed::Name,empty,0u64),facts);
+    if (facts.present != 0) { return ParallelPrepareStep(ParallelPrepareNeed::BadName,empty,0u64); }
+    apply(context,ParallelPrepareStep(ParallelPrepareNeed::Initialize,empty,0u64),facts);
+    return ParallelPrepareStep(ParallelPrepareNeed::Complete,empty,0u64);
 }
-extern "C" ParallelInitializeStep parallel_initialize_step(EnvironmentCursor state,ParallelInitializeFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){cursor.phase=1;u32 flags=(facts.domain_access==2||facts.domain_access==3?1:0)+(facts.domain_access!=4?2:0);return ParallelInitializeStep(cursor,ParallelInitializeNeed::Element,flags);}
-  if(cursor.phase==1){if(cursor.index<facts.views){cursor.phase=2;return ParallelInitializeStep(cursor,ParallelInitializeNeed::View,0);}cursor.phase=10;return ParallelInitializeStep(cursor,ParallelInitializeNeed::BindElement,0);}
-  if(cursor.phase==2){cursor.part=0u64;cursor.phase=3;}
-  if(cursor.phase==3){if(cursor.part<facts.components){cursor.phase=4;return ParallelInitializeStep(cursor,ParallelInitializeNeed::Component,0);}cursor.index+=1u64;cursor.phase=1;}
-  if(cursor.phase==4){if(facts.access==1||facts.access==3||facts.access==4){cursor.phase=6;return ParallelInitializeStep(cursor,ParallelInitializeNeed::Mark,0);}cursor.phase=5;return ParallelInitializeStep(cursor,ParallelInitializeNeed::Initialized,0);}
-  if(cursor.phase==5){if(facts.present!=0){cursor.phase=6;return ParallelInitializeStep(cursor,ParallelInitializeNeed::Mark,0);}cursor.part+=1u64;cursor.phase=3;}
-  if(cursor.phase==6){cursor.part+=1u64;cursor.phase=3;}
-  if(cursor.phase==10){cursor.phase=12;cursor.index=0u64;return ParallelInitializeStep(cursor,ParallelInitializeNeed::Reset,0);}
-  if(cursor.phase==12){if(cursor.index<facts.views){cursor.phase=13;return ParallelInitializeStep(cursor,ParallelInitializeNeed::AliasView,0);}return ParallelInitializeStep(cursor,ParallelInitializeNeed::Complete,0);}
-  if(cursor.phase==13){if(facts.binding!=facts.domain&&(facts.access==2||facts.access==3)){cursor.phase=14;return ParallelInitializeStep(cursor,ParallelInitializeNeed::SameLength,0);}cursor.index+=1u64;cursor.phase=12;}
-  if(cursor.phase==14){if(facts.present!=0){cursor.phase=15;return ParallelInitializeStep(cursor,ParallelInitializeNeed::Alias,3);}cursor.index+=1u64;cursor.phase=12;}
-  if(cursor.phase==15){cursor.index+=1u64;cursor.phase=12;}
- }
+extern "C" void initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply) {
+    let flags = (facts.domain_access == 2 || facts.domain_access == 3 ? 1 : 0) + (facts.domain_access != 4 ? 2 : 0);
+    apply(context,ParallelInitializeNeed::Element,0u64,flags,facts);
+    u64 view = 0u64;
+    while (view < facts.views) {
+        apply(context,ParallelInitializeNeed::View,0u64,0,facts);
+        u64 part = 0u64;
+        while (part < facts.components) {
+            apply(context,ParallelInitializeNeed::Component,part,0,facts);
+            if (facts.access == 1 || facts.access == 3 || facts.access == 4) {
+                apply(context,ParallelInitializeNeed::Mark,part,0,facts);
+            } else {
+                apply(context,ParallelInitializeNeed::Initialized,part,0,facts);
+                if (facts.present != 0) { apply(context,ParallelInitializeNeed::Mark,part,0,facts); }
+            }
+            part += 1u64;
+        }
+        view += 1u64;
+    }
+    apply(context,ParallelInitializeNeed::BindElement,0u64,0,facts);
+    apply(context,ParallelInitializeNeed::Reset,0u64,0,facts);
+    view = 0u64;
+    while (view < facts.views) {
+        apply(context,ParallelInitializeNeed::AliasView,0u64,0,facts);
+        if (facts.binding != facts.domain && (facts.access == 2 || facts.access == 3)) {
+            apply(context,ParallelInitializeNeed::SameLength,0u64,0,facts);
+            if (facts.present != 0) { apply(context,ParallelInitializeNeed::Alias,0u64,3,facts); }
+        }
+        view += 1u64;
+    }
 }
 
-extern "C" ParallelOutputStep parallel_output_step(EnvironmentCursor state,ParallelOutputFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){
-   if(facts.access==4){cursor.phase=1;return ParallelOutputStep(cursor,ParallelOutputNeed::Old);}
-   if(facts.prefix!=0||facts.selection!=0){return ParallelOutputStep(cursor,ParallelOutputNeed::Complete);}
-   cursor.phase=10;return ParallelOutputStep(cursor,ParallelOutputNeed::Appends);
-  }
-  if(cursor.phase==1){if(facts.present==0){return ParallelOutputStep(cursor,ParallelOutputNeed::Complete);}cursor.phase=2;return ParallelOutputStep(cursor,ParallelOutputNeed::Atomic);}
-  if(cursor.phase==2){if(cursor.index<facts.components){cursor.phase=3;return ParallelOutputStep(cursor,ParallelOutputNeed::Component);}return ParallelOutputStep(cursor,ParallelOutputNeed::Complete);}
-  if(cursor.phase==3){cursor.part=0u64;cursor.phase=4;}
-  if(cursor.phase==4){if(cursor.part<facts.regions){cursor.phase=5;return ParallelOutputStep(cursor,ParallelOutputNeed::Region);}cursor.phase=7;return ParallelOutputStep(cursor,ParallelOutputNeed::Assign);}
-  if(cursor.phase==5){
-   if(u64(facts.offset)<u64(facts.end)&&u64(facts.start)<u64(facts.offset)+u64(facts.bytes)){
-    cursor.phase=6;
-    return ParallelOutputStep(cursor,facts.start==facts.offset&&u64(facts.end)==u64(facts.offset)+u64(facts.bytes)&&facts.stored!=0?ParallelOutputNeed::Join:ParallelOutputNeed::Forget);
-   }
-   cursor.part+=1u64;cursor.phase=4;
-  }
-  if(cursor.phase==6){cursor.part+=1u64;cursor.phase=4;}
-  if(cursor.phase==7){cursor.index+=1u64;cursor.phase=2;}
-  if(cursor.phase==10){if(cursor.index<facts.items){cursor.phase=11;return ParallelOutputStep(cursor,ParallelOutputNeed::Append);}cursor.index=0u64;cursor.phase=20;return ParallelOutputStep(cursor,ParallelOutputNeed::Elements);}
-  if(cursor.phase==11){if(facts.append_output==facts.binding||facts.append_count==facts.binding){return ParallelOutputStep(cursor,ParallelOutputNeed::Complete);}cursor.index+=1u64;cursor.phase=10;}
-  if(cursor.phase==20){if(cursor.index<facts.items){cursor.phase=21;return ParallelOutputStep(cursor,ParallelOutputNeed::Element);}return ParallelOutputStep(cursor,ParallelOutputNeed::Complete);}
-  if(cursor.phase==21){if(facts.present!=0&&facts.source_binding==facts.binding&&facts.source_index==facts.expected_index){cursor.phase=22;return ParallelOutputStep(cursor,ParallelOutputNeed::Type);}cursor.index+=1u64;cursor.phase=20;}
-  if(cursor.phase==22){if(facts.same_type!=0){cursor.phase=23;return ParallelOutputStep(cursor,ParallelOutputNeed::Proof);}cursor.index+=1u64;cursor.phase=20;}
-  if(cursor.phase==23){return ParallelOutputStep(cursor,ParallelOutputNeed::Complete);}
- }
+extern "C" void produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply) {
+    if (facts.access == 4) {
+        apply(context,ParallelOutputNeed::Old,0u64,facts);
+        if (facts.present == 0) { return; }
+        apply(context,ParallelOutputNeed::Atomic,0u64,facts);
+        u64 component = 0u64;
+        while (component < facts.components) {
+            apply(context,ParallelOutputNeed::Component,component,facts);
+            u64 region = 0u64;
+            while (region < facts.regions) {
+                apply(context,ParallelOutputNeed::Region,component,facts);
+                let end = u64(facts.offset) + u64(facts.bytes);
+                if (u64(facts.offset) < u64(facts.end) && u64(facts.start) < end) {
+                    let action = facts.start == facts.offset && u64(facts.end) == end && facts.stored != 0 ?
+                        ParallelOutputNeed::Join : ParallelOutputNeed::Forget;
+                    apply(context,action,component,facts);
+                }
+                region += 1u64;
+            }
+            apply(context,ParallelOutputNeed::Assign,component,facts);
+            component += 1u64;
+        }
+        return;
+    }
+    if (facts.prefix != 0 || facts.selection != 0) { return; }
+    apply(context,ParallelOutputNeed::Appends,0u64,facts);
+    u64 item = 0u64;
+    while (item < facts.items) {
+        apply(context,ParallelOutputNeed::Append,item,facts);
+        if (facts.append_output == facts.binding || facts.append_count == facts.binding) { return; }
+        item += 1u64;
+    }
+    apply(context,ParallelOutputNeed::Elements,0u64,facts);
+    item = 0u64;
+    while (item < facts.items) {
+        apply(context,ParallelOutputNeed::Element,item,facts);
+        if (facts.present != 0 && facts.source_binding == facts.binding && facts.source_index == facts.expected_index) {
+            apply(context,ParallelOutputNeed::Type,item,facts);
+            if (facts.same_type != 0) {
+                apply(context,ParallelOutputNeed::Proof,item,facts);
+                return;
+            }
+        }
+        item += 1u64;
+    }
 }
-extern "C" ParallelEffectsStep parallel_effects_step(EnvironmentCursor state,ParallelEffectsFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){if(cursor.index<facts.writes){cursor.phase=1;return ParallelEffectsStep(cursor,ParallelEffectsNeed::Binding);}cursor.index=0u64;cursor.phase=10;}
-  if(cursor.phase==1){cursor.phase=2;return ParallelEffectsStep(cursor,ParallelEffectsNeed::Output);}
-  if(cursor.phase==2){cursor.part=0u64;cursor.phase=3;}
-  if(cursor.phase==3){if(cursor.part<facts.regions){cursor.phase=4;return ParallelEffectsStep(cursor,ParallelEffectsNeed::Written);}cursor.phase=6;if(facts.output!=0){return ParallelEffectsStep(cursor,ParallelEffectsNeed::Elements);}}
-  if(cursor.phase==4){cursor.part+=1u64;cursor.phase=3;}
-  if(cursor.phase==6){cursor.index+=1u64;cursor.phase=0;}
-  if(cursor.phase==10){if(cursor.index<facts.guarantees){cursor.phase=11;return ParallelEffectsStep(cursor,ParallelEffectsNeed::Grant);}return ParallelEffectsStep(cursor,ParallelEffectsNeed::Complete);}
-  if(cursor.phase==11){cursor.index+=1u64;cursor.phase=10;}
- }
+extern "C" void publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply) {
+    u64 binding = 0u64;
+    while (binding < facts.writes) {
+        apply(context,ParallelEffectsNeed::Binding,binding,facts);
+        apply(context,ParallelEffectsNeed::Output,binding,facts);
+        u64 region = 0u64;
+        while (region < facts.regions) {
+            apply(context,ParallelEffectsNeed::Written,region,facts);
+            region += 1u64;
+        }
+        if (facts.output != 0) { apply(context,ParallelEffectsNeed::Elements,binding,facts); }
+        binding += 1u64;
+    }
+    u64 guarantee = 0u64;
+    while (guarantee < facts.guarantees) {
+        apply(context,ParallelEffectsNeed::Grant,guarantee,facts);
+        guarantee += 1u64;
+    }
 }
 u32 domain_output_word(DomainOutput output, usize part) on cpu {
     return unsafe_position<u32>(unsafe_address(address_bits(output.fields) + part * size_of<u32>()));
@@ -2217,19 +2273,37 @@ extern "C" PromoteStageStep promote_stage_step(EnvironmentCursor state,PromoteSt
   if(cursor.phase==4){cursor.index+=1u64;cursor.phase=0;}
  }
 }
-extern "C" StageWriteInitStep stage_write_init_step(EnvironmentCursor state,StageWriteInitFacts facts) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){if(facts.prefix!=0||facts.selection!=0){return StageWriteInitStep(cursor,StageWriteInitNeed::Complete);}if(cursor.index<facts.writes){cursor.phase=1;return StageWriteInitStep(cursor,StageWriteInitNeed::Binding);}return StageWriteInitStep(cursor,StageWriteInitNeed::Complete);}
-  if(cursor.phase==1){if(facts.access==2){cursor.part=0u64;cursor.phase=2;}else{cursor.index+=1u64;cursor.phase=0;}}
-  if(cursor.phase==2){if(cursor.part<facts.appends){cursor.phase=3;return StageWriteInitStep(cursor,StageWriteInitNeed::Append);}cursor.part=0u64;cursor.phase=5;}
-  if(cursor.phase==3){if(facts.append_output==facts.binding||facts.append_count==facts.binding){cursor.index+=1u64;cursor.phase=0;}else{cursor.part+=1u64;cursor.phase=2;}}
-  if(cursor.phase==5){if(cursor.part<facts.components){cursor.phase=6;return StageWriteInitStep(cursor,StageWriteInitNeed::Component);}cursor.phase=9;if(facts.selected!=0){return StageWriteInitStep(cursor,StageWriteInitNeed::Emit);}}
-  if(cursor.phase==6){if(facts.local!=0){cursor.phase=7;return StageWriteInitStep(cursor,StageWriteInitNeed::Known);}cursor.part+=1u64;cursor.phase=5;}
-  if(cursor.phase==7){cursor.phase=8;if(facts.known==0){return StageWriteInitStep(cursor,StageWriteInitNeed::Word);}}
-  if(cursor.phase==8){cursor.part+=1u64;cursor.phase=5;}
-  if(cursor.phase==9){cursor.index+=1u64;cursor.phase=0;}
- }
+extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply) {
+    if (facts.prefix != 0 || facts.selection != 0) { return; }
+    u64 binding = 0u64;
+    while (binding < facts.writes) {
+        apply(context,StageWriteInitNeed::Binding,binding,facts);
+        if (facts.access == 2) {
+            bool append_bound = false;
+            u64 append = 0u64;
+            while (append < facts.appends) {
+                apply(context,StageWriteInitNeed::Append,append,facts);
+                if (facts.append_output == facts.binding || facts.append_count == facts.binding) {
+                    append_bound = true;
+                    break;
+                }
+                append += 1u64;
+            }
+            if (!append_bound) {
+                u64 part = 0u64;
+                while (part < facts.components) {
+                    apply(context,StageWriteInitNeed::Component,part,facts);
+                    if (facts.local != 0) {
+                        apply(context,StageWriteInitNeed::Known,part,facts);
+                        if (facts.known == 0) { apply(context,StageWriteInitNeed::Word,part,facts); }
+                    }
+                    part += 1u64;
+                }
+                if (facts.selected != 0) { apply(context,StageWriteInitNeed::Emit,binding,facts); }
+            }
+        }
+        binding += 1u64;
+    }
 }
 extern "C" CollectiveInitStep collective_init_step(EnvironmentCursor state,CollectiveInitFacts facts) on cpu {
  EnvironmentCursor cursor=state;
@@ -2292,41 +2366,47 @@ extern "C" ParallelAccessResult parallel_access(address context,ParallelAccessHo
  return ParallelAccessResult(ParallelAccessIssue::Clear,0u64);
 }
 
-extern "C" ParallelBuildStep parallel_build_step(LocalCursor state,ParallelBuildFacts facts) on cpu {
- LocalCursor cursor=state;
- while(true){
-  if(cursor.phase==0){cursor.phase=1;if(facts.prefix!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::Prefix,0);}}
-  if(cursor.phase==1){cursor.phase=2;return ParallelBuildStep(cursor,ParallelBuildNeed::SetPrefix,0);}
-  if(cursor.phase==2){cursor.phase=3;return ParallelBuildStep(cursor,ParallelBuildNeed::TileInputs,0);}
-  if(cursor.phase==3){cursor.phase=4;return ParallelBuildStep(cursor,ParallelBuildNeed::Body,0);}
-  if(cursor.phase==4){cursor.phase=5;return ParallelBuildStep(cursor,ParallelBuildNeed::Access,0);}
-  if(cursor.phase==5){cursor.phase=6;return ParallelBuildStep(cursor,ParallelBuildNeed::Appends,0);}
-  if(cursor.phase==6){cursor.phase=7;return ParallelBuildStep(cursor,ParallelBuildNeed::Initialize,0);}
-  if(cursor.phase==7){cursor.phase=8;return ParallelBuildStep(cursor,ParallelBuildNeed::Tiles,0);}
-  if(cursor.phase==8){
-   if(facts.selection!=0&&facts.tiles!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::BadSparseTile,0);}
-   cursor.phase=9;if(facts.selection!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::Selection,0);}
-  }
-  if(cursor.phase==9){cursor.phase=10;return ParallelBuildStep(cursor,ParallelBuildNeed::Frame,0);}
-  if(cursor.phase==10){cursor.phase=11;if(facts.frame!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::FrameUse,0);}}
-  if(cursor.phase==11){cursor.phase=12;if(facts.used!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::BindFrame,facts.has_native!=0?facts.native_frame:(facts.uniform_bytes+7)&4294967288);}}
-  if(cursor.phase==12){cursor.phase=13;if(facts.used==0&&facts.scope==0){return ParallelBuildStep(cursor,ParallelBuildNeed::Scope,0);}}
-  if(cursor.phase==13){cursor.phase=20;return ParallelBuildStep(cursor,ParallelBuildNeed::Seal,0);}
-  if(cursor.phase==20){cursor.phase=21;if(facts.used!=0||facts.scope!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::BindScope,0);}}
-  if(cursor.phase==21){cursor.phase=22;if(facts.used!=0){return ParallelBuildStep(cursor,ParallelBuildNeed::CommitFrame,0);}}
-  if(cursor.phase==22){cursor.phase=23;return ParallelBuildStep(cursor,ParallelBuildNeed::Facts,0);}
-  if(cursor.phase==23){cursor.phase=24;return ParallelBuildStep(cursor,ParallelBuildNeed::Publish,0);}
-  return ParallelBuildStep(cursor,ParallelBuildNeed::Complete,0);
- }
+extern "C" ParallelBuildNeed advance_parallel_build(inout u32 phase, inout ParallelBuildFacts facts, address context, cfn<u32,address,ParallelBuildNeed,u32,inout<ParallelBuildFacts>> apply) on cpu requires nonzero(apply) {
+    if (phase == 0) {
+        if (facts.prefix != 0) { apply(context,ParallelBuildNeed::Prefix,0,facts); }
+        apply(context,ParallelBuildNeed::SetPrefix,0,facts);
+        phase = 1;
+        return ParallelBuildNeed::TileInputs;
+    }
+    if (phase == 1) {
+        phase = 2;
+        return ParallelBuildNeed::Body;
+    }
+    if (apply(context,ParallelBuildNeed::Access,0,facts) == 0) { return ParallelBuildNeed::Failed; }
+    if (apply(context,ParallelBuildNeed::Appends,0,facts) == 0) { return ParallelBuildNeed::Failed; }
+    apply(context,ParallelBuildNeed::Initialize,0,facts);
+    if (apply(context,ParallelBuildNeed::Tiles,0,facts) == 0) { return ParallelBuildNeed::Failed; }
+    if (facts.selection != 0) {
+        if (facts.tiles != 0) { return ParallelBuildNeed::BadSparseTile; }
+        apply(context,ParallelBuildNeed::Selection,0,facts);
+    }
+    apply(context,ParallelBuildNeed::Frame,0,facts);
+    if (facts.frame != 0) { apply(context,ParallelBuildNeed::FrameUse,0,facts); }
+    if (facts.used != 0) {
+        let offset = facts.has_native != 0 ? facts.native_frame : (facts.uniform_bytes + 7) & 4294967288;
+        apply(context,ParallelBuildNeed::BindFrame,offset,facts);
+    } else if (facts.scope == 0) { apply(context,ParallelBuildNeed::Scope,0,facts); }
+    return ParallelBuildNeed::Seal;
 }
-extern "C" ParallelRelationsStep parallel_relations_step(EnvironmentCursor state,u64 relations) on cpu {
- EnvironmentCursor cursor=state;
- while(true){
-  if(cursor.phase==0){if(cursor.index<relations){cursor.phase=1;return ParallelRelationsStep(cursor,ParallelRelationsNeed::Relation);}cursor.index=0u64;cursor.phase=2;}
-  if(cursor.phase==1){cursor.index+=1u64;cursor.phase=0;}
-  if(cursor.phase==2){if(cursor.index<relations){cursor.phase=3;return ParallelRelationsStep(cursor,ParallelRelationsNeed::Prove);}return ParallelRelationsStep(cursor,ParallelRelationsNeed::Complete);}
-  if(cursor.phase==3){cursor.index+=1u64;cursor.phase=2;}
- }
+
+extern "C" void publish_parallel_stage(read ParallelBuildFacts facts, address context, cfn<void,address,ParallelBuildNeed> apply) on cpu requires nonzero(apply) {
+    if (facts.used != 0 || facts.scope != 0) { apply(context,ParallelBuildNeed::BindScope); }
+    if (facts.used != 0) { apply(context,ParallelBuildNeed::CommitFrame); }
+    apply(context,ParallelBuildNeed::Facts);
+    apply(context,ParallelBuildNeed::Publish);
+}
+extern "C" u32 produce_parallel_relations(u64 count, address context, cfn<u32,address> apply) on cpu requires nonzero(apply) {
+    u64 index = 0u64;
+    while (index < count) {
+        if (apply(context) == 0) { return 0; }
+        index += 1u64;
+    }
+    return 1;
 }
 extern "C" StageExpressionNeed advance_stage_expression(inout StageExpressionState state, SignatureNode source,
     address context, cfn<u32,address,StageExpressionAction,StageExpressionSyntax,CollectiveOperator> apply)

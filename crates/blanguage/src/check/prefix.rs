@@ -414,7 +414,7 @@ pub(super) fn resolve(
 ) -> Result<PrefixCount> {
     let (binding, word, _) = collective_field(program, env, expr, d, Scalar::U32)?;
     prove(
-        facts,
+        &facts.scopes,
         program,
         domain,
         PrefixCount { binding, word },
@@ -423,14 +423,14 @@ pub(super) fn resolve(
     )
 }
 pub(super) fn prove(
-    facts: &Facts,
+    scopes: &Scopes,
     program: &Program,
     domain: usize,
     count: PrefixCount,
     source: &Source,
     span: Span,
 ) -> Result<PrefixCount> {
-    if facts.scopes.holds(PrefixRelation { domain_region: None, domain, count },program) {
+    if scopes.holds(PrefixRelation { domain_region: None, domain, count },program) {
         return Ok(count);
     }
     source.fail(

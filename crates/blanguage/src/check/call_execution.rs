@@ -711,7 +711,7 @@ pub(super) async fn execute_domain_call(
                 }
                 DomainAction::Prefix => {
                     let relation = &required.as_ref().unwrap()[index];
-                    prefix::prove(facts, program, relation.domain, relation.count, &d.source, span)?;
+                    prefix::prove(&facts.scopes, program, relation.domain, relation.count, &d.source, span)?;
                 }
                 DomainAction::Source => {
                     let (origin, source_context) = d.syntax_context(Some(&caller.name));

@@ -434,22 +434,19 @@ enum RootEnvironmentNeed:u32 {Entry=0;Texture=1;Acceleration=2;Data=3;Literal=4;
 struct RootEnvironmentStep {EnvironmentCursor cursor;RootEnvironmentNeed need;};
 extern "C" RootEnvironmentStep root_environment_step(EnvironmentCursor state,RootEnvironmentFacts facts) on cpu;
 struct ParallelPrepareFacts {u32 present;u32 access;u32 initialized;u32 cpu;u32 known_domain;u32 domain_count;u32 known_selection;u32 selection_count;};
-enum ParallelPrepareNeed:u32 {Root=0;BadRoot=1;Prefix=2;Selection=3;Initialized=4;BadSelection=5;Counts=6;BadCapacity=7;Builder=8;Frame=9;Context=10;Roots=11;Index=12;Refine=13;Name=14;BadName=15;Initialize=16;Complete=17;};
-struct ParallelPrepareStep {LocalCursor cursor;ParallelPrepareNeed need;Text spelling;u64 expression;};
-extern "C" ParallelPrepareStep parallel_prepare_step(LocalCursor state,SignatureNode source,ParallelPrepareFacts facts) on cpu;
+enum ParallelPrepareNeed:u32 {Root=0;BadRoot=1;Prefix=2;Selection=3;Initialized=4;BadSelection=5;Counts=6;BadCapacity=7;Builder=8;Frame=9;Context=10;Roots=11;Index=12;Refine=13;Name=14;BadName=15;Initialize=16;Complete=17;Failed=18;};
+struct ParallelPrepareStep {ParallelPrepareNeed need;Text spelling;u64 expression;};
+extern "C" ParallelPrepareStep advance_parallel_prepare(u32 resumed, SignatureNode source, inout ParallelPrepareFacts facts, address context, cfn<u32,address,ParallelPrepareStep,inout<ParallelPrepareFacts>> apply) on cpu requires nonzero(apply);
 struct ParallelInitializeFacts {u64 views;u64 components;u64 binding;u64 domain;u32 access;u32 present;u32 domain_access;};
 enum ParallelInitializeNeed:u32 {Element=0;View=1;Component=2;Initialized=3;Mark=4;BindElement=5;Reset=6;AliasView=7;SameLength=8;Alias=9;Complete=10;};
-struct ParallelInitializeStep {EnvironmentCursor cursor;ParallelInitializeNeed need;u32 flags;};
-extern "C" ParallelInitializeStep parallel_initialize_step(EnvironmentCursor state,ParallelInitializeFacts facts) on cpu;
+extern "C" void initialize_parallel_environment(inout ParallelInitializeFacts facts, address context, cfn<void,address,ParallelInitializeNeed,u64,u32,inout<ParallelInitializeFacts>> apply) on cpu requires nonzero(apply);
 
 struct ParallelOutputFacts {u64 items;u64 components;u64 regions;u64 binding;u64 expected_index;u64 source_binding;u64 source_index;u64 append_output;u64 append_count;u32 access;u32 prefix;u32 selection;u32 present;u32 same_type;u32 offset;u32 bytes;u32 start;u32 end;u32 stored;};
 enum ParallelOutputNeed:u32 {Old=0;Atomic=1;Component=2;Region=3;Join=4;Forget=5;Assign=6;Appends=7;Append=8;Elements=9;Element=10;Type=11;Proof=12;Complete=13;};
-struct ParallelOutputStep {EnvironmentCursor cursor;ParallelOutputNeed need;};
-extern "C" ParallelOutputStep parallel_output_step(EnvironmentCursor state,ParallelOutputFacts facts) on cpu;
+extern "C" void produce_parallel_output(inout ParallelOutputFacts facts, address context, cfn<void,address,ParallelOutputNeed,u64,inout<ParallelOutputFacts>> apply) on cpu requires nonzero(apply);
 struct ParallelEffectsFacts {u64 writes;u64 regions;u64 guarantees;u32 output;};
 enum ParallelEffectsNeed:u32 {Binding=0;Output=1;Written=2;Elements=3;Grant=4;Complete=5;};
-struct ParallelEffectsStep {EnvironmentCursor cursor;ParallelEffectsNeed need;};
-extern "C" ParallelEffectsStep parallel_effects_step(EnvironmentCursor state,ParallelEffectsFacts facts) on cpu;
+extern "C" void publish_parallel_effects(inout ParallelEffectsFacts facts, address context, cfn<void,address,ParallelEffectsNeed,u64,inout<ParallelEffectsFacts>> apply) on cpu requires nonzero(apply);
 struct DomainOutput {
     usize binding;
     usize domain;
@@ -487,17 +484,17 @@ struct PromoteStageStep {EnvironmentCursor cursor;PromoteStageNeed need;};
 extern "C" PromoteStageStep promote_stage_step(EnvironmentCursor state,PromoteStageFacts facts) on cpu;
 struct StageWriteInitFacts {u64 writes;u64 appends;u64 components;u64 binding;u64 append_output;u64 append_count;u64 selected;u32 access;u32 prefix;u32 selection;u32 local;u32 known;};
 enum StageWriteInitNeed:u32 {Binding=0;Append=1;Component=2;Known=3;Word=4;Emit=5;Complete=6;};
-struct StageWriteInitStep {EnvironmentCursor cursor;StageWriteInitNeed need;};
-extern "C" StageWriteInitStep stage_write_init_step(EnvironmentCursor state,StageWriteInitFacts facts) on cpu;
+extern "C" void publish_parallel_initialization(inout StageWriteInitFacts facts, address context, cfn<void,address,StageWriteInitNeed,u64,inout<StageWriteInitFacts>> apply) on cpu requires nonzero(apply);
 struct CollectiveInitFacts {u64 stages;u64 components;u64 target;u64 source;u64 count;u32 kind;u32 prefix;u32 target_word;u32 count_word;u32 offset;};
 enum CollectiveInitNeed:u32 {Stage=0;Descriptor=1;Component=2;Word=3;Emit=4;Complete=5;};
 struct CollectiveInitStep {EnvironmentCursor cursor;CollectiveInitNeed need;u32 flags;u64 binding;u64 domain;u32 word;};
 extern "C" CollectiveInitStep collective_init_step(EnvironmentCursor state,CollectiveInitFacts facts) on cpu;
 
 struct ParallelBuildFacts {u32 prefix;u32 selection;u32 tiles;u32 frame;u32 used;u32 scope;u32 has_native;u32 native_frame;u32 uniform_bytes;};
-enum ParallelBuildNeed:u32 {Prefix=0;SetPrefix=1;TileInputs=2;Body=3;Access=4;Appends=5;Initialize=6;Tiles=7;BadSparseTile=8;Selection=9;Frame=10;FrameUse=11;BindFrame=12;Scope=13;Seal=14;BindScope=15;CommitFrame=16;Facts=17;Publish=18;Complete=19;};
-struct ParallelBuildStep {LocalCursor cursor;ParallelBuildNeed need;u32 offset;};
-extern "C" ParallelBuildStep parallel_build_step(LocalCursor state,ParallelBuildFacts facts) on cpu;
+enum ParallelBuildNeed:u32 {Prefix=0;SetPrefix=1;TileInputs=2;Body=3;Access=4;Appends=5;Initialize=6;Tiles=7;BadSparseTile=8;Selection=9;Frame=10;FrameUse=11;BindFrame=12;Scope=13;Seal=14;BindScope=15;CommitFrame=16;Facts=17;Publish=18;Failed=19;};
+extern "C" ParallelBuildNeed advance_parallel_build(inout u32 phase, inout ParallelBuildFacts facts, address context, cfn<u32,address,ParallelBuildNeed,u32,inout<ParallelBuildFacts>> apply) on cpu requires nonzero(apply);
+
+extern "C" void publish_parallel_stage(read ParallelBuildFacts facts, address context, cfn<void,address,ParallelBuildNeed> apply) on cpu requires nonzero(apply);
 
 enum ParallelAccessIssue:u32 {Clear=0;AppendRead=1;CrossWrite=2;};
 struct ParallelAccessResult {ParallelAccessIssue issue;usize binding;};
@@ -514,9 +511,7 @@ struct ParallelAccessHost {
 extern "C" ParallelAccessResult parallel_access(address context,ParallelAccessHost host) on cpu
  requires nonzero(host.next_append) requires nonzero(host.has_reads) requires nonzero(host.next_binding)
  requires nonzero(host.next_region_read) requires nonzero(host.next_region_write);
-enum ParallelRelationsNeed:u32 {Relation=0;Prove=1;Complete=2;};
-struct ParallelRelationsStep {EnvironmentCursor cursor;ParallelRelationsNeed need;};
-extern "C" ParallelRelationsStep parallel_relations_step(EnvironmentCursor state,u64 relations) on cpu;
+extern "C" u32 produce_parallel_relations(u64 count, address context, cfn<u32,address> apply) on cpu requires nonzero(apply);
 
 enum StageExpressionPhase:u32 { Start=0; Custom=1; Prepared=2; Executed=3; };
 struct StageExpressionState { StageExpressionPhase phase; u32 custom_map; };

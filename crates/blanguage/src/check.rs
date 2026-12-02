@@ -734,6 +734,97 @@ fn begin_segment(program: &Program, facts: &prefix::Facts, calls: &mut [DomainCa
     }
 }
 
+unsafe extern "C" fn apply_publish_parallel_initialization<F>(context: *mut std::ffi::c_void, need: StageWriteInitNeed, part: u64, facts: &mut StageWriteInitFacts)
+where F: FnMut(StageWriteInitNeed, usize, &mut StageWriteInitFacts) {
+    let apply = unsafe { &mut *context.cast::<F>() };
+    apply(need, part as usize, facts);
+}
+fn run_publish_parallel_initialization<F>(facts: &mut StageWriteInitFacts, mut apply: F)
+where F: FnMut(StageWriteInitNeed, usize, &mut StageWriteInitFacts) {
+    unsafe { publish_parallel_initialization(facts, std::ptr::from_mut(&mut apply).cast(), apply_publish_parallel_initialization::<F>) }
+}
+
+unsafe extern "C" fn apply_produce_parallel_output<F>(context: *mut std::ffi::c_void, need: ParallelOutputNeed, part: u64, facts: &mut ParallelOutputFacts)
+where F: FnMut(ParallelOutputNeed, usize, &mut ParallelOutputFacts) {
+    let apply = unsafe { &mut *context.cast::<F>() };
+    apply(need, part as usize, facts);
+}
+fn run_produce_parallel_output<F>(facts: &mut ParallelOutputFacts, mut apply: F)
+where F: FnMut(ParallelOutputNeed, usize, &mut ParallelOutputFacts) {
+    unsafe { produce_parallel_output(facts, std::ptr::from_mut(&mut apply).cast(), apply_produce_parallel_output::<F>) }
+}
+
+unsafe extern "C" fn apply_publish_parallel_effects<F>(context: *mut std::ffi::c_void, need: ParallelEffectsNeed, part: u64, facts: &mut ParallelEffectsFacts)
+where F: FnMut(ParallelEffectsNeed, usize, &mut ParallelEffectsFacts) {
+    let apply = unsafe { &mut *context.cast::<F>() };
+    apply(need, part as usize, facts);
+}
+fn run_publish_parallel_effects<F>(facts: &mut ParallelEffectsFacts, mut apply: F)
+where F: FnMut(ParallelEffectsNeed, usize, &mut ParallelEffectsFacts) {
+    unsafe { publish_parallel_effects(facts, std::ptr::from_mut(&mut apply).cast(), apply_publish_parallel_effects::<F>) }
+}
+
+unsafe extern "C" fn apply_initialize_parallel_environment<F>(context: *mut std::ffi::c_void, need: ParallelInitializeNeed, part: u64, flags: u32, facts: &mut ParallelInitializeFacts)
+where F: FnMut(ParallelInitializeNeed, usize, u32, &mut ParallelInitializeFacts) {
+    let apply = unsafe { &mut *context.cast::<F>() };
+    apply(need, part as usize, flags, facts);
+}
+fn run_initialize_parallel_environment<F>(facts: &mut ParallelInitializeFacts, mut apply: F)
+where F: FnMut(ParallelInitializeNeed, usize, u32, &mut ParallelInitializeFacts) {
+    unsafe { initialize_parallel_environment(facts, std::ptr::from_mut(&mut apply).cast(), apply_initialize_parallel_environment::<F>) }
+}
+
+unsafe extern "C" fn apply_parallel_relation<F: FnMut() -> Result<()>>(context: *mut std::ffi::c_void) -> u32 {
+    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
+    match apply() {
+        Ok(()) => 1,
+        Err(diagnostic) => { *error = Some(diagnostic); 0 }
+    }
+}
+fn run_parallel_relations<F: FnMut() -> Result<()>>(count: u64, apply: F) -> Result<()> {
+    let mut context = (apply, None);
+    let complete = unsafe { produce_parallel_relations(count, std::ptr::from_mut(&mut context).cast(), apply_parallel_relation::<F>) };
+    if complete == 0 { Err(context.1.unwrap()) } else { Ok(()) }
+}
+
+unsafe extern "C" fn apply_parallel_prepare<F>(context: *mut std::ffi::c_void, step: ParallelPrepareStep, facts: &mut ParallelPrepareFacts) -> u32
+where F: FnMut(ParallelPrepareStep, &mut ParallelPrepareFacts) -> Result<()> {
+    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
+    match apply(step, facts) {
+        Ok(()) => 1,
+        Err(diagnostic) => { *error = Some(diagnostic); 0 }
+    }
+}
+fn run_parallel_prepare<F>(resumed: u32, syntax: &ParallelDomain, facts: &mut ParallelPrepareFacts, apply: F) -> Result<ParallelPrepareStep>
+where F: FnMut(ParallelPrepareStep, &mut ParallelPrepareFacts) -> Result<()> {
+    let mut context = (apply, None);
+    let step = unsafe { advance_parallel_prepare(resumed, syntax.signature_node(), facts,
+        std::ptr::from_mut(&mut context).cast(), apply_parallel_prepare::<F>) };
+    if matches!(step.need, ParallelPrepareNeed::Failed) { Err(context.1.unwrap()) } else { Ok(step) }
+}
+
+unsafe extern "C" fn apply_parallel_build<F>(context: *mut std::ffi::c_void, need: ParallelBuildNeed, offset: u32, facts: &mut ParallelBuildFacts) -> u32
+where F: FnMut(ParallelBuildNeed, u32, &mut ParallelBuildFacts) -> Result<()> {
+    let (apply, error) = unsafe { &mut *context.cast::<(F, Option<Diagnostic>)>() };
+    match apply(need, offset, facts) {
+        Ok(()) => 1,
+        Err(diagnostic) => { *error = Some(diagnostic); 0 }
+    }
+}
+fn run_parallel_build<F>(phase: &mut u32, facts: &mut ParallelBuildFacts, apply: F) -> Result<ParallelBuildNeed>
+where F: FnMut(ParallelBuildNeed, u32, &mut ParallelBuildFacts) -> Result<()> {
+    let mut context = (apply, None);
+    let need = unsafe { advance_parallel_build(phase, facts, std::ptr::from_mut(&mut context).cast(), apply_parallel_build::<F>) };
+    if matches!(need, ParallelBuildNeed::Failed) { Err(context.1.unwrap()) } else { Ok(need) }
+}
+unsafe extern "C" fn commit_parallel_stage<F: FnMut(ParallelBuildNeed)>(context: *mut std::ffi::c_void, action: ParallelBuildNeed) {
+    let apply = unsafe { &mut *context.cast::<F>() };
+    apply(action);
+}
+fn finish_parallel_stage<F: FnMut(ParallelBuildNeed)>(facts: &ParallelBuildFacts, mut apply: F) {
+    unsafe { publish_parallel_stage(facts, std::ptr::from_mut(&mut apply).cast(), commit_parallel_stage::<F>) }
+}
+
 struct StageSequence<'a, I> {
     body: &'a mut I,
     statement: &'a mut Option<Stmt>,
@@ -815,41 +906,48 @@ async fn expand_stages(
                     world, input, &statement, name, &syntax, env, program, facts,
                     &facts.elements, &facts.scopes, domain_path, functions,
                 )).await }?;
-                let mut cursor=SourceValueCursor{phase:0};let mut control=ParallelBuildFacts{prefix:u32::from(prefix.is_some()),selection:u32::from(selection.is_some()),tiles:0,frame:0,used:0,scope:0,has_native:u32::from(program.native_frame.is_some()),native_frame:program.native_frame.unwrap_or(0),uniform_bytes:program.uniform_bytes};
+                let mut phase=0;let mut control=ParallelBuildFacts{prefix:u32::from(prefix.is_some()),selection:u32::from(selection.is_some()),tiles:0,frame:0,used:0,scope:0,has_native:u32::from(program.native_frame.is_some()),native_frame:program.native_frame.unwrap_or(0),uniform_bytes:program.uniform_bytes};
                 let mut inputs=0;let mut appended=Vec::new();let mut tiles=Vec::new();let mut range_frame=None;
-                loop{let step=unsafe{parallel_build_step(cursor,ParallelBuildFacts{..control})};cursor=step.cursor;match step.need{
+                loop {
+                    let need = run_parallel_build(&mut phase, &mut control, |need, offset, control| {
+                        match need {
                     ParallelBuildNeed::Prefix=>{let limit=prefix.unwrap();b.reads.insert(limit.binding);b.cross_access.insert(limit.binding);},
                     ParallelBuildNeed::SetPrefix=>b.prefix=prefix,
-                    ParallelBuildNeed::TileInputs=>inputs=unsafe{world.call(b.tile_inputs(&body)).await}?,
-                    ParallelBuildNeed::Body=>unsafe{world.call(b.block(&body.slice(inputs..))).await}?,
                     ParallelBuildNeed::Access=>b.parallel_access(statement.span())?,
-                    ParallelBuildNeed::Appends=>appended=parallel_relations(&b.appends,facts,program,d,statement.span())?,
+                    ParallelBuildNeed::Appends=>appended=parallel_relations(&b.appends,&facts.scopes,program,d,statement.span())?,
                     ParallelBuildNeed::Initialize=>parallel_initialized_outputs(&b,&mut facts.outputs,facts.scopes.outputs_start(),domain,prefix.is_some(),selection.is_some()),
                     ParallelBuildNeed::Tiles=>{tiles=b.lower_tiles(statement.span())?;control.tiles=u32::from(!tiles.is_empty());},
-                    ParallelBuildNeed::BadSparseTile=>return d.source.fail(statement.span(),"B250","where 稀疏域尚未定义 tile 邻接与发布语义"),
                     ParallelBuildNeed::Selection=>{let selection=selection.unwrap();b.reads.insert(selection.binding);b.cross_access.insert(selection.binding);},
                     ParallelBuildNeed::Frame => {
                         control.frame = u32::from(b.application.as_ref().and_then(|context| context.frame.as_ref()).is_some());
                         control.scope = u32::from(!b.view_model.uses.is_empty() || !b.view_model.calls.is_empty());
                     },
                     ParallelBuildNeed::FrameUse=>control.used=u32::from(ir::dataflow::parallel_frame_used(&b.code,b.application.as_ref().unwrap().frame.as_ref().unwrap())),
-                    ParallelBuildNeed::BindFrame=>{let frame=b.application.as_ref().unwrap().frame.as_ref().unwrap();b.code.splice(0..0,[Inst::new(InstKind::Uniform(frame[0],step.offset)),Inst::new(InstKind::Uniform(frame[1],step.offset+4))]);range_frame=Some(step.offset);},
+                    ParallelBuildNeed::BindFrame=>{let frame=b.application.as_ref().unwrap().frame.as_ref().unwrap();b.code.splice(0..0,[Inst::new(InstKind::Uniform(frame[0],offset)),Inst::new(InstKind::Uniform(frame[1],offset+4))]);range_frame=Some(offset);},
                     ParallelBuildNeed::Scope=>control.scope=u32::from(ir::dataflow::parallel_scope_required(&b.code)),
+                            _ => unsafe { std::hint::unreachable_unchecked() },
+                        }
+                        Ok(())
+                    })?;
+                    match need {
+                    ParallelBuildNeed::TileInputs=>inputs=unsafe{world.call(b.tile_inputs(&body)).await}?,
+                    ParallelBuildNeed::Body=>unsafe{world.call(b.block(&body.slice(inputs..))).await}?,
+                    ParallelBuildNeed::BadSparseTile=>return d.source.fail(statement.span(),"B250","where 稀疏域尚未定义 tile 邻接与发布语义"),
                     ParallelBuildNeed::Seal=>break,
-                    _=>unsafe{std::hint::unreachable_unchecked()},
-                }}
+                        _ => unsafe { std::hint::unreachable_unchecked() },
+                    }
+                }
                 let memory_regions=std::mem::take(&mut b.memory_regions);let write_regions=parallel_write_regions(&memory_regions);
                 *functions=std::mem::take(&mut b.functions);let(elements,access,appends)=(b.env,b.view_access,b.appends);
                 let output_scopes=b.output_scopes;let mut view_model=Some(b.view_model);let mut residency=Some(b.residency);
                 let mut stage=Some(Stage{domain,prefix,selection,operation:Operation::Map,operation_source,generated_origin:None,tiles,boundary_before:std::mem::take(boundary),registers:b.registers,locals:b.locals,code:b.code,reads:b.reads.into_iter().collect(),writes:b.writes.into_iter().collect(),write_regions,prefix_guarantees:appended,element_guarantees:Vec::new(),cross_access:b.cross_access.into_iter().collect()});
-                loop{let step=unsafe{parallel_build_step(cursor,ParallelBuildFacts{..control})};cursor=step.cursor;match step.need{
+                finish_parallel_stage(&control, |need| match need {
                     ParallelBuildNeed::BindScope=>{scopes.insert(program.stages.len(),RangeContext{output_scopes,view_model:view_model.take().unwrap(),residency:residency.take().unwrap()});},
                     ParallelBuildNeed::CommitFrame=>{let offset=range_frame.unwrap();program.native_frame=Some(offset);program.uniform_bytes=offset+8;},
                     ParallelBuildNeed::Facts=>parallel_stage_facts(program,facts,stage.as_mut().unwrap(),&access,&appends,&elements,&memory_regions,index),
                     ParallelBuildNeed::Publish=>program.stages.push(stage.take().unwrap()),
-                    ParallelBuildNeed::Complete=>break,
                     _=>unsafe{std::hint::unreachable_unchecked()},
-                }}
+                });
                 },
                 StageForm::Expression=>{let expression:Expr=statement.child(start.expression);unsafe{world.call(expand_stage_expression(world,input,statement,&expression,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,&mut first_stage)).await}?;},
                 _=>{let(returned,after)=unsafe{world.call(expand_stage_control(world,input,statement,env,program,stack,boundary,facts,calls,domain_path,functions,scopes,start,first_stage)).await}?;first_stage=after;
@@ -1142,17 +1240,16 @@ fn promote_stage_access(env:&mut BTreeMap<String,Root>,program:&Program,facts:&p
     }}
 }
 fn parallel_initialized_outputs(b:&Builder<'_>,outputs:&mut Vec<crate::module::domain::Output>,first:usize,domain:usize,prefix:bool,selection:bool) {
-    let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};let mut control=StageWriteInitFacts{writes:b.writes.len()as u64,appends:b.appends.len()as u64,components:0,binding:0,append_output:0,append_count:0,selected:0,access:0,prefix:u32::from(prefix),selection:u32::from(selection),local:0,known:0};
+    let mut control=StageWriteInitFacts{writes:b.writes.len()as u64,appends:b.appends.len()as u64,components:0,binding:0,append_output:0,append_count:0,selected:0,access:0,prefix:u32::from(prefix),selection:u32::from(selection),local:0,known:0};
     let mut writes=b.writes.iter();let mut appends=None;let mut words=Vec::new();let mut binding=0;let mut offset=0;
-    loop{let step=unsafe{stage_write_init_step(cursor,StageWriteInitFacts{..control})};cursor=step.cursor;match step.need{
+    run_publish_parallel_initialization(&mut control, |need, part, control| match need {
         StageWriteInitNeed::Binding=>{binding=*writes.next().unwrap();control.binding=binding as u64;control.access=b.view_access[&binding]as u32;control.components=b.program.buffers[binding].ty.components.len()as u64;control.selected=words.len()as u64;appends=Some(b.appends.iter());},
         StageWriteInitNeed::Append=>{let(&output,count)=appends.as_mut().unwrap().next().unwrap();control.append_output=output as u64;control.append_count=count.binding as u64;},
-        StageWriteInitNeed::Component=>{offset=b.program.buffers[binding].ty.components[cursor.part as usize].1;control.local=u32::from(b.initialized.contains(&Position::Element(binding,offset)));},
+        StageWriteInitNeed::Component=>{offset=b.program.buffers[binding].ty.components[part].1;control.local=u32::from(b.initialized.contains(&Position::Element(binding,offset)));},
         StageWriteInitNeed::Known=>control.known=u32::from(prefix::initialized(b.program,&outputs[first..],binding,offset)),
         StageWriteInitNeed::Word=>{words.push(offset);control.selected=words.len()as u64;},
         StageWriteInitNeed::Emit=>outputs.push(crate::module::domain::Output{binding,domain:Some(domain),words:std::mem::take(&mut words)}),
-        StageWriteInitNeed::Complete=>return,
-    }}
+    });
 }
 fn collective_initialized_outputs(program:&Program,stages:&[Stage],outputs:&mut Vec<crate::module::domain::Output>) {
     let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};let mut control=CollectiveInitFacts{stages:stages.len()as u64,components:0,target:0,source:0,count:0,kind:0,prefix:0,target_word:0,count_word:0,offset:0};
@@ -1263,13 +1360,17 @@ unsafe extern "C" fn next_access_write(context: *mut std::ffi::c_void) -> Parall
     }
 }
 
-fn parallel_relations(appends:&BTreeMap<usize,PrefixCount>,facts:&prefix::Facts,program:&Program,d:&Definition,span:Span)->Result<Vec<PrefixRelation>> {
-    let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};let mut entries=appends.iter();let mut relations=Vec::new();
-    loop{let step=unsafe{parallel_relations_step(cursor,appends.len()as u64)};cursor=step.cursor;match step.need{
-        ParallelRelationsNeed::Relation=>{let(&domain,&count)=entries.next().unwrap();relations.push(PrefixRelation{domain_region:None,domain,count});},
-        ParallelRelationsNeed::Prove=>{let relation=relations[cursor.index as usize];prefix::prove(facts,program,relation.domain,relation.count,&d.source,span)?;},
-        ParallelRelationsNeed::Complete=>return Ok(relations),
-    }}
+fn parallel_relations(appends: &BTreeMap<usize, PrefixCount>, scopes: &prefix::Scopes, program: &Program,
+    d: &Definition, span: Span) -> Result<Vec<PrefixRelation>> {
+    let mut entries = appends.iter();
+    let mut relations = Vec::new();
+    run_parallel_relations(appends.len() as u64, || {
+        let (&domain, &count) = entries.next().unwrap();
+        prefix::prove(scopes, program, domain, count, &d.source, span)?;
+        relations.push(PrefixRelation { domain_region: None, domain, count });
+        Ok(())
+    })?;
+    Ok(relations)
 }
 fn parallel_write_regions(memory: &StageMemoryRegions) -> BTreeMap<usize, BTreeSet<(u32, u32)>> {
     memory
@@ -1283,20 +1384,20 @@ fn parallel_output(
     program:&Program,facts:&prefix::Facts,binding:usize,access:Access,index:Reg,prefix:bool,selection:bool,
     appends:&BTreeMap<usize,PrefixCount>,elements:&BTreeMap<String,Binding>,memory_regions:&StageMemoryRegions,
 )->Option<bounds::Proof> {
-    let ty=&program.buffers[binding].ty;let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};
+    let ty=&program.buffers[binding].ty;
     let mut control=ParallelOutputFacts{items:0,components:0,regions:0,binding:binding as u64,expected_index:index as u64,source_binding:0,source_index:0,append_output:0,append_count:0,access:access as u32,prefix:u32::from(prefix),selection:u32::from(selection),present:0,same_type:0,offset:0,bytes:0,start:0,end:0,stored:0};
     let mut old=None;let mut output=None;let mut value=None;let mut regions=None;let mut stored=None;let mut appending=None;let mut entries=None;let mut element:Option<&OwnedBinding>=None;
-    loop {let step=unsafe{parallel_output_step(cursor,ParallelOutputFacts{..control})};cursor=step.cursor;match step.need {
+    run_produce_parallel_output(&mut control, |need, part, control| match need  {
         ParallelOutputNeed::Old=>{old=facts.elements.get(&binding);control.present=u32::from(old.is_some());},
         ParallelOutputNeed::Atomic=>{output=Some(old.unwrap().clone());control.components=ty.components.len()as u64;control.regions=memory_regions[&binding].1.len()as u64;},
         ParallelOutputNeed::Component=>{
-            let(scalar,offset)=ty.components[cursor.index as usize];control.offset=offset;control.bytes=scalar.size();
-            value=Some(old.unwrap().project(&[cursor.index as usize],ty.components.len()));regions=Some(memory_regions[&binding].1.iter());
+            let(scalar,offset)=ty.components[part];control.offset=offset;control.bytes=scalar.size();
+            value=Some(old.unwrap().project(&[part],ty.components.len()));regions=Some(memory_regions[&binding].1.iter());
         },
         ParallelOutputNeed::Region=>{let(&(start,end),proof)=regions.as_mut().unwrap().next().unwrap();control.start=start;control.end=end;control.stored=u32::from(proof.is_some());stored=proof.as_deref();},
         ParallelOutputNeed::Join=>{value.as_mut().unwrap().join(stored.unwrap(),1,None);},
         ParallelOutputNeed::Forget=>{value.as_mut().unwrap().forget_value(&[0],1);},
-        ParallelOutputNeed::Assign=>{output.as_mut().unwrap().assign_elements(&[cursor.index as usize],ty.components.len(),value.as_ref().unwrap());value.take();regions.take();stored.take();},
+        ParallelOutputNeed::Assign=>{output.as_mut().unwrap().assign_elements(&[part],ty.components.len(),value.as_ref().unwrap());value.take();regions.take();stored.take();},
         ParallelOutputNeed::Appends=>{control.items=appends.len()as u64;appending=Some(appends.iter());},
         ParallelOutputNeed::Append=>{let(&target,count)=appending.as_mut().unwrap().next().unwrap();control.append_output=target as u64;control.append_count=count.binding as u64;},
         ParallelOutputNeed::Elements=>{appending.take();control.items=elements.len()as u64;entries=Some(elements.values());},
@@ -1308,17 +1409,17 @@ fn parallel_output(
         },
         ParallelOutputNeed::Type=>control.same_type=u32::from(element.unwrap().place.ty()==ty),
         ParallelOutputNeed::Proof=>output=Some(element.unwrap().proof.element_facts(|target|bounds::Proof::default().with_domains(Domains::from([IndexDomain::Data(target)])))),
-        ParallelOutputNeed::Complete=>return output,
-    }}
+    });
+    output
 }
 
 fn parallel_stage_facts(
     program:&Program,facts:&mut prefix::Facts,stage:&mut Stage,access:&BTreeMap<usize,Access>,appends:&BTreeMap<usize,PrefixCount>,
     elements:&BTreeMap<String,Binding>,memory_regions:&StageMemoryRegions,index:Reg,
 ) {
-    let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};let mut control=ParallelEffectsFacts{writes:stage.write_regions.len()as u64,regions:0,guarantees:stage.prefix_guarantees.len()as u64,output:0};
+    let mut control=ParallelEffectsFacts{writes:stage.write_regions.len()as u64,regions:0,guarantees:stage.prefix_guarantees.len()as u64,output:0};
     let mut bindings=stage.write_regions.iter();let mut binding=0;let mut written=None;let mut regions=None;let mut output=None;
-    loop {let step=unsafe{parallel_effects_step(cursor,ParallelEffectsFacts{..control})};cursor=step.cursor;match step.need {
+    run_publish_parallel_effects(&mut control, |need, part, control| match need  {
         ParallelEffectsNeed::Binding=>{let(&current,words)=bindings.next().unwrap();binding=current;control.regions=words.len()as u64;written=Some(words);regions=Some(words.iter());},
         ParallelEffectsNeed::Output=>{output=parallel_output(program,facts,binding,access[&binding],index,stage.prefix.is_some(),stage.selection.is_some(),appends,elements,memory_regions);control.output=u32::from(output.is_some());},
         ParallelEffectsNeed::Written=>{let &(start,end)=regions.as_mut().unwrap().next().unwrap();facts.written(program,binding,start,end,output.as_ref());},
@@ -1326,24 +1427,23 @@ fn parallel_stage_facts(
             prefix::append_element_contracts(output.as_ref().unwrap(), binding, &program.buffers[binding].ty,
                 true, Some(written.unwrap()), &mut stage.element_guarantees);
         },
-        ParallelEffectsNeed::Grant=>facts.grant(stage.prefix_guarantees[cursor.index as usize]),
-        ParallelEffectsNeed::Complete=>return,
-    }}
+        ParallelEffectsNeed::Grant=>facts.grant(stage.prefix_guarantees[part]),
+    });
 }
 
 fn initialize_parallel(b:&mut Builder<'_>,name:&str,domain:usize,access:Access,index:Reg,facts:&prefix::Facts) {
-    let mut cursor=EnvironmentCursor{index:0,part:0,phase:0};
+    
     let mut control=ParallelInitializeFacts{views:b.view_access.len()as u64,components:0,binding:0,domain:domain as u64,access:0,present:0,domain_access:access as u32};
     let mut entries=b.view_access.iter();let mut element=None;let mut binding=0;let mut word=0;
-    loop {let step=unsafe{parallel_initialize_step(cursor,ParallelInitializeFacts{..control})};cursor=step.cursor;match step.need {
+    run_initialize_parallel_environment(&mut control, |need, part, flags, control| match need  {
         ParallelInitializeNeed::Element=>{
             let ty=&b.program.buffers[domain].ty;
-            element=Some(Binding::Owned(OwnedBinding{place:records::element_at(ty,domain,index,0,access,step.flags&1!=0),proof:if step.flags&2!=0{facts.elements.get(&domain).cloned().unwrap_or_default()}else{bounds::Proof::default()},uniform:false,initialization:None}));
+            element=Some(Binding::Owned(OwnedBinding{place:records::element_at(ty,domain,index,0,access,flags&1!=0),proof:if flags&2!=0{facts.elements.get(&domain).cloned().unwrap_or_default()}else{bounds::Proof::default()},uniform:false,initialization:None}));
         },
         ParallelInitializeNeed::View|ParallelInitializeNeed::AliasView=>{
             let(&current,&access)=entries.next().unwrap();binding=current;control.binding=current as u64;control.access=access as u32;control.components=b.program.buffers[current].ty.components.len()as u64;
         },
-        ParallelInitializeNeed::Component=>{word=b.program.buffers[binding].ty.components[cursor.part as usize].1;},
+        ParallelInitializeNeed::Component=>{word=b.program.buffers[binding].ty.components[part].1;},
         ParallelInitializeNeed::Initialized=>control.present=u32::from(facts.initialized(b.program,binding,word)),
         ParallelInitializeNeed::Mark=>{b.initialized.insert(Position::Element(binding,word));},
         ParallelInitializeNeed::BindElement=>{b.env.insert(name.to_string(),element.take().unwrap());},
@@ -1351,10 +1451,9 @@ fn initialize_parallel(b:&mut Builder<'_>,name:&str,domain:usize,access:Access,i
         ParallelInitializeNeed::SameLength=>control.present=u32::from(b.program.same_length(binding,domain)),
         ParallelInitializeNeed::Alias=>{
             let ty=&b.program.buffers[binding].ty;
-            b.env.insert(format!("\0{binding}"),Binding::Owned(OwnedBinding{place:records::element_at(ty,binding,index,0,b.view_access[&binding],step.flags&1!=0),proof:facts.elements.get(&binding).cloned().unwrap_or_default(),uniform:false,initialization:None}));
+            b.env.insert(format!("\0{binding}"),Binding::Owned(OwnedBinding{place:records::element_at(ty,binding,index,0,b.view_access[&binding],flags&1!=0),proof:facts.elements.get(&binding).cloned().unwrap_or_default(),uniform:false,initialization:None}));
         },
-        ParallelInitializeNeed::Complete=>return,
-    }}
+    });
 }
 
 async fn parallel_environment<'a>(
@@ -1362,28 +1461,24 @@ async fn parallel_environment<'a>(
     env:&BTreeMap<String,Root>,program:&'a Program,facts:&prefix::Facts,
     elements:&'a prefix::ElementProofs,scoped:&'a prefix::Scopes,path:&Arc<[DomainSite]>,functions:&mut native_function::Module,
 )->Result<(Builder<'a>,usize,Option<PrefixCount>,Option<Selection>,Option<Arc<SourceSite>>,Reg)> {
-    let d=&input.owner().definition;let source=syntax.source_view();let mut cursor=SourceValueCursor{phase:0};
+    let d=&input.owner().definition;let source=syntax.source_view();let mut resumed=0;
     let mut control=ParallelPrepareFacts{present:0,access:0,initialized:0,cpu:u32::from(program.target==Target::Cpu),known_domain:0,domain_count:0,known_selection:0,selection_count:0};
     let mut domain=0;let mut access=Access::Value;let mut prefix=None;let mut selection:Option<Selection>=None;let mut builder:Option<Builder<'a>>=None;let mut operation_source=None;let mut index=0;
-    loop {let step=unsafe{parallel_prepare_step(cursor,syntax.signature_node(),ParallelPrepareFacts{..control})};cursor=step.cursor;match step.need {
+    loop {
+        let step = run_parallel_prepare(resumed, syntax, &mut control, |step, control| {
+            match step.need {
         ParallelPrepareNeed::Root=>match env.get(source.text(step.spelling)) {
             Some(Root::Data(binding,permission))=>{domain=*binding;access=*permission;control.present=1;},
             _=>{control.present=0;},
         },
-        ParallelPrepareNeed::BadRoot=>return d.source.fail(statement.span(),"B106",format!("{} 不是数据集参数",source.text(step.spelling))),
         ParallelPrepareNeed::Prefix=>{let expression=syntax.child(step.expression);prefix=Some(prefix::resolve(program,env,domain,&expression,d,facts)?);},
         ParallelPrepareNeed::Selection=>{
             let expression=syntax.child(step.expression);let(binding,word,access)=collective_field(program,env,&expression,d,Scalar::Bool)?;selection=Some(Selection{binding,word});control.access=access as u32;
         },
         ParallelPrepareNeed::Initialized=>{let selected=selection.unwrap();control.initialized=u32::from(facts.initialized(program,selected.binding,selected.word));},
-        ParallelPrepareNeed::BadSelection=>{
-            let expression:Expr=syntax.child(step.expression);return d.source.fail(expression.span(),"B170","where 谓词必须是只读 bool 字段，或当前 inout 独占域的 bool 字段");
-        },
         ParallelPrepareNeed::Counts=>{
             let selected=selection.unwrap();let domain=program.buffers[domain].count;let count=program.buffers[selected.binding].count;control.known_domain=u32::from(domain.is_some());control.known_selection=u32::from(count.is_some());if let Some(domain)=domain{control.domain_count=domain;}if let Some(count)=count{control.selection_count=count;}
         },
-        ParallelPrepareNeed::BadCapacity=>{let expression:Expr=syntax.child(step.expression);return d.source.fail(expression.span(),"B187","where 谓词容量不能小于原始域");},
-        ParallelPrepareNeed::Builder=>builder=Some(unsafe{world.call(Builder::domain(world,input,program,domain)).await}?),
         ParallelPrepareNeed::Frame=>{let b=builder.as_mut().unwrap();let frame=vec![b.reg(Scalar::U32),b.reg(Scalar::U32)];b.application=Some(application::Context{frame:Some(frame),range:true});},
         ParallelPrepareNeed::Context=>{
             let b=builder.as_mut().unwrap();b.element_facts=Some(elements);b.prefix_facts=Some(scoped);b.source_context=Arc::new(SourceContext{domain_path:path.clone(),..(*b.source_context).clone()});b.functions=std::mem::take(functions);
@@ -1394,10 +1489,23 @@ async fn parallel_environment<'a>(
         },
         ParallelPrepareNeed::Refine=>{builder.as_mut().unwrap().refine_parallel_domain();},
         ParallelPrepareNeed::Name=>control.present=u32::from(builder.as_ref().unwrap().env.contains_key(name)),
-        ParallelPrepareNeed::BadName=>return d.source.fail(statement.span(),"B107","迭代变量不能覆盖参数"),
         ParallelPrepareNeed::Initialize=>initialize_parallel(builder.as_mut().unwrap(),name,domain,access,index,facts),
+                _ => unsafe { std::hint::unreachable_unchecked() },
+            }
+            Ok(())
+        })?;
+        match step.need {
+        ParallelPrepareNeed::BadRoot=>return d.source.fail(statement.span(),"B106",format!("{} 不是数据集参数",source.text(step.spelling))),
+        ParallelPrepareNeed::BadSelection=>{
+            let expression:Expr=syntax.child(step.expression);return d.source.fail(expression.span(),"B170","where 谓词必须是只读 bool 字段，或当前 inout 独占域的 bool 字段");
+        },
+        ParallelPrepareNeed::BadCapacity=>{let expression:Expr=syntax.child(step.expression);return d.source.fail(expression.span(),"B187","where 谓词容量不能小于原始域");},
+        ParallelPrepareNeed::Builder=>{builder=Some(unsafe{world.call(Builder::domain(world,input,program,domain)).await}?);resumed=1;},
+        ParallelPrepareNeed::BadName=>return d.source.fail(statement.span(),"B107","迭代变量不能覆盖参数"),
         ParallelPrepareNeed::Complete=>return Ok((builder.take().unwrap(),domain,prefix,selection,operation_source,index)),
-    }}
+            _ => unsafe { std::hint::unreachable_unchecked() },
+        }
+    }
 }
 
 unsafe extern "C" fn apply_stage_root<F>(
@@ -3186,50 +3294,72 @@ unsafe extern "C"{
 #[repr(C)]#[derive(Clone,Copy)]struct EnvironmentCursor {index:u64,part:u64,phase:u32}
 #[repr(C)]struct PromoteStageFacts{roots:u64,components:u64,access:u32,initialized:u32}
 #[repr(C)]struct ParallelBuildFacts{prefix:u32,selection:u32,tiles:u32,frame:u32,used:u32,scope:u32,has_native:u32,native_frame:u32,uniform_bytes:u32}
-#[repr(u32)]enum ParallelBuildNeed{Prefix,SetPrefix,TileInputs,Body,Access,Appends,Initialize,Tiles,BadSparseTile,Selection,Frame,FrameUse,BindFrame,Scope,Seal,BindScope,CommitFrame,Facts,Publish,Complete}
-#[repr(C)]struct ParallelBuildStep{cursor:SourceValueCursor,need:ParallelBuildNeed,offset:u32}
-#[repr(u32)]enum ParallelRelationsNeed{Relation,Prove,Complete}
-#[repr(C)]struct ParallelRelationsStep{cursor:EnvironmentCursor,need:ParallelRelationsNeed}
+#[allow(dead_code)]
+#[repr(u32)]enum ParallelBuildNeed{Prefix,SetPrefix,TileInputs,Body,Access,Appends,Initialize,Tiles,BadSparseTile,Selection,Frame,FrameUse,BindFrame,Scope,Seal,BindScope,CommitFrame,Facts,Publish,Failed}
 unsafe extern "C"{
-    #[link_name="bootstrap.function_body::parallel_build_step"]fn parallel_build_step(cursor:SourceValueCursor,facts:ParallelBuildFacts)->ParallelBuildStep;
-    #[link_name="bootstrap.function_body::parallel_relations_step"]fn parallel_relations_step(cursor:EnvironmentCursor,relations:u64)->ParallelRelationsStep;
+
+    #[link_name = "bootstrap.function_body::advance_parallel_build"]
+    fn advance_parallel_build(phase: &mut u32, facts: &mut ParallelBuildFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelBuildNeed, u32, &mut ParallelBuildFacts) -> u32) -> ParallelBuildNeed;
+    #[link_name = "bootstrap.function_body::publish_parallel_stage"]
+    fn publish_parallel_stage(facts: &ParallelBuildFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelBuildNeed));
+
+    #[link_name = "bootstrap.function_body::produce_parallel_relations"]
+    fn produce_parallel_relations(count: u64, context: *mut std::ffi::c_void, apply: unsafe extern "C" fn(*mut std::ffi::c_void) -> u32) -> u32;
 }
 #[repr(u32)]enum PromoteStageNeed{Root,Component,Promote,Complete}
 #[repr(C)]struct PromoteStageStep{cursor:EnvironmentCursor,need:PromoteStageNeed}
 #[repr(C)]struct StageWriteInitFacts{writes:u64,appends:u64,components:u64,binding:u64,append_output:u64,append_count:u64,selected:u64,access:u32,prefix:u32,selection:u32,local:u32,known:u32}
-#[repr(u32)]enum StageWriteInitNeed{Binding,Append,Component,Known,Word,Emit,Complete}
-#[repr(C)]struct StageWriteInitStep{cursor:EnvironmentCursor,need:StageWriteInitNeed}
+#[allow(dead_code)]
+#[repr(u32)]enum StageWriteInitNeed{Binding,Append,Component,Known,Word,Emit}
 #[repr(C)]struct CollectiveInitFacts{stages:u64,components:u64,target:u64,source:u64,count:u64,kind:u32,prefix:u32,target_word:u32,count_word:u32,offset:u32}
 #[repr(u32)]enum CollectiveInitNeed{Stage,Descriptor,Component,Word,Emit,Complete}
 #[repr(C)]struct CollectiveInitStep{cursor:EnvironmentCursor,need:CollectiveInitNeed,flags:u32,binding:u64,domain:u64,word:u32}
 unsafe extern "C"{
     #[link_name="bootstrap.function_body::promote_stage_step"]fn promote_stage_step(cursor:EnvironmentCursor,facts:PromoteStageFacts)->PromoteStageStep;
-    #[link_name="bootstrap.function_body::stage_write_init_step"]fn stage_write_init_step(cursor:EnvironmentCursor,facts:StageWriteInitFacts)->StageWriteInitStep;
+
+    #[link_name = "bootstrap.function_body::publish_parallel_initialization"]
+    fn publish_parallel_initialization(facts: &mut StageWriteInitFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, StageWriteInitNeed, u64, &mut StageWriteInitFacts));
     #[link_name="bootstrap.function_body::collective_init_step"]fn collective_init_step(cursor:EnvironmentCursor,facts:CollectiveInitFacts)->CollectiveInitStep;
 }
 #[repr(C)]struct ParallelOutputFacts {items:u64,components:u64,regions:u64,binding:u64,expected_index:u64,source_binding:u64,source_index:u64,append_output:u64,append_count:u64,access:u32,prefix:u32,selection:u32,present:u32,same_type:u32,offset:u32,bytes:u32,start:u32,end:u32,stored:u32}
-#[repr(u32)]enum ParallelOutputNeed {Old,Atomic,Component,Region,Join,Forget,Assign,Appends,Append,Elements,Element,Type,Proof,Complete}
-#[repr(C)]struct ParallelOutputStep {cursor:EnvironmentCursor,need:ParallelOutputNeed}
+#[allow(dead_code)]
+#[repr(u32)]enum ParallelOutputNeed {Old,Atomic,Component,Region,Join,Forget,Assign,Appends,Append,Elements,Element,Type,Proof}
 #[repr(C)]struct ParallelEffectsFacts {writes:u64,regions:u64,guarantees:u64,output:u32}
-#[repr(u32)]enum ParallelEffectsNeed {Binding,Output,Written,Elements,Grant,Complete}
-#[repr(C)]struct ParallelEffectsStep {cursor:EnvironmentCursor,need:ParallelEffectsNeed}
+#[allow(dead_code)]
+#[repr(u32)]enum ParallelEffectsNeed {Binding,Output,Written,Elements,Grant}
 unsafe extern "C" {
-    #[link_name="bootstrap.function_body::parallel_output_step"]fn parallel_output_step(state:EnvironmentCursor,facts:ParallelOutputFacts)->ParallelOutputStep;
-    #[link_name="bootstrap.function_body::parallel_effects_step"]fn parallel_effects_step(state:EnvironmentCursor,facts:ParallelEffectsFacts)->ParallelEffectsStep;
+
+    #[link_name = "bootstrap.function_body::produce_parallel_output"]
+    fn produce_parallel_output(facts: &mut ParallelOutputFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelOutputNeed, u64, &mut ParallelOutputFacts));
+
+    #[link_name = "bootstrap.function_body::publish_parallel_effects"]
+    fn publish_parallel_effects(facts: &mut ParallelEffectsFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelEffectsNeed, u64, &mut ParallelEffectsFacts));
 }
 #[repr(C)]struct RootEnvironmentFacts {roots:u64,components:u64,kind:u32}
 #[repr(u32)]enum RootEnvironmentNeed {Entry,Texture,Acceleration,Data,Literal,BeginUniform,UniformComponent,BindUniform,Complete}
 #[repr(C)]struct RootEnvironmentStep {cursor:EnvironmentCursor,need:RootEnvironmentNeed}
 #[repr(C)]struct ParallelPrepareFacts {present:u32,access:u32,initialized:u32,cpu:u32,known_domain:u32,domain_count:u32,known_selection:u32,selection_count:u32}
-#[repr(u32)]enum ParallelPrepareNeed {Root,BadRoot,Prefix,Selection,Initialized,BadSelection,Counts,BadCapacity,Builder,Frame,Context,Roots,Index,Refine,Name,BadName,Initialize,Complete}
-#[repr(C)]struct ParallelPrepareStep {cursor:SourceValueCursor,need:ParallelPrepareNeed,spelling:crate::syntax::wire::Text,expression:u64}
+#[allow(dead_code)]
+#[repr(u32)]enum ParallelPrepareNeed {Root,BadRoot,Prefix,Selection,Initialized,BadSelection,Counts,BadCapacity,Builder,Frame,Context,Roots,Index,Refine,Name,BadName,Initialize,Complete,Failed}
+#[repr(C)]struct ParallelPrepareStep {need:ParallelPrepareNeed,spelling:crate::syntax::wire::Text,expression:u64}
 #[repr(C)]struct ParallelInitializeFacts {views:u64,components:u64,binding:u64,domain:u64,access:u32,present:u32,domain_access:u32}
-#[repr(u32)]enum ParallelInitializeNeed {Element,View,Component,Initialized,Mark,BindElement,Reset,AliasView,SameLength,Alias,Complete}
-#[repr(C)]struct ParallelInitializeStep {cursor:EnvironmentCursor,need:ParallelInitializeNeed,flags:u32}
+#[allow(dead_code)]
+#[repr(u32)]enum ParallelInitializeNeed {Element,View,Component,Initialized,Mark,BindElement,Reset,AliasView,SameLength,Alias}
 unsafe extern "C" {
     #[link_name="bootstrap.function_body::root_environment_step"]fn root_environment_step(state:EnvironmentCursor,facts:RootEnvironmentFacts)->RootEnvironmentStep;
-    #[link_name="bootstrap.function_body::parallel_prepare_step"]fn parallel_prepare_step(state:SourceValueCursor,source:crate::syntax::wire::SignatureNode,facts:ParallelPrepareFacts)->ParallelPrepareStep;
-    #[link_name="bootstrap.function_body::parallel_initialize_step"]fn parallel_initialize_step(state:EnvironmentCursor,facts:ParallelInitializeFacts)->ParallelInitializeStep;
+
+    #[link_name = "bootstrap.function_body::advance_parallel_prepare"]
+    fn advance_parallel_prepare(resumed: u32, source: crate::syntax::wire::SignatureNode, facts: &mut ParallelPrepareFacts,
+        context: *mut std::ffi::c_void, apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelPrepareStep, &mut ParallelPrepareFacts) -> u32) -> ParallelPrepareStep;
+
+    #[link_name = "bootstrap.function_body::initialize_parallel_environment"]
+    fn initialize_parallel_environment(facts: &mut ParallelInitializeFacts, context: *mut std::ffi::c_void,
+        apply: unsafe extern "C" fn(*mut std::ffi::c_void, ParallelInitializeNeed, u64, u32, &mut ParallelInitializeFacts));
 }
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
