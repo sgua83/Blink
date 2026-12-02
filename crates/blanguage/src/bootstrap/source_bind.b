@@ -33,89 +33,104 @@ Optional<u32> literal_shape(read StorageView storage, ShapeRef reference) on cpu
     return Optional<u32>(0,0);
 }
 
-extern "C" BindingCursor type_start(SignatureNode source) on cpu {
-    TypeNode ty=unsafe_position<TypeNode>(at(source.storage.nodes,source.offset));
-    return BindingCursor(source.storage,source.offset,ty.arguments,0u64,0,0,0,Optional<u32>(0,0));
+extern "C" BindingCursor type_start(StorageView storage,u64 offset) on cpu {
+    TypeNode ty=unsafe_position<TypeNode>(at(storage.nodes,offset));
+    return BindingCursor(offset,ty.arguments,0u64,0,0);
 }
-extern "C" BindingCursor arguments_start(StorageView storage,Slice arguments,u32 checked) on cpu {
-    return BindingCursor(storage,0u64,arguments,0u64,1,checked,0,Optional<u32>(0,0));
+extern "C" BindingCursor arguments_start(Slice arguments) on cpu {
+    return BindingCursor(0u64,arguments,0u64,1,1);
 }
-BindingRequest binding_request(address state,BindingCursor cursor,u32 kind,u64 reference) on cpu {
-    unsafe_position<BindingCursor>(state)=cursor;
-    return BindingRequest(kind,reference);
-}
-extern "C" BindingRequest binding_step(address state, BindingView bindings, address context, BindingHost host) on cpu
-    requires nonzero(host.reserve)
-    requires nonzero(host.check) requires nonzero(host.append_value) requires nonzero(host.begin_contracts)
-    requires nonzero(host.append_predicate) requires nonzero(host.construct)
-    requires nonzero(host.clone_actual) requires nonzero(host.wrap) {
-    BindingCursor cursor=unsafe_position<BindingCursor>(state);
-    while(true){
-        if(cursor.stage==8){return binding_request(state,cursor,0,0u64);}
-        if(cursor.stage==0){host.reserve(context,cursor.arguments.count);cursor.stage=1;}
-        if(cursor.stage==2){
-            host.append_value(context,cursor.shape.value);
-            cursor.index+=1u64;cursor.stage=1;
+
+extern "C" BindingRequest bind_source(address context,StorageView storage,BindingView bindings,u32 resolved,BindingHost host) on cpu
+    requires nonzero(host.reserve) requires nonzero(host.check) requires nonzero(host.append_value)
+    requires nonzero(host.begin_contracts) requires nonzero(host.append_predicate) requires nonzero(host.construct)
+    requires nonzero(host.clone_actual) requires nonzero(host.wrap)
+    requires nonzero(host.current) requires nonzero(host.save) requires nonzero(host.descend) requires nonzero(host.append_child) {
+    while(true) {
+        BindingSlot frame=host.current(context);
+        BindingCursor cursor=frame.cursor;
+        if(cursor.stage==0) {
+            host.reserve(context,cursor.arguments.count);
+            cursor.stage=1;
         }
-        if(cursor.stage==3){cursor.index+=1u64;cursor.stage=1;}
-        if(cursor.stage==1){
-            if(cursor.index<cursor.arguments.count){
-                ArgumentNode node=unsafe_position<ArgumentNode>(at(cursor.storage.nodes,element(cursor.storage,cursor.arguments,cursor.index)));
-                match(node){
-                    ArgumentNode::Type(reference){
-                        TypeNode ty=unsafe_position<TypeNode>(at(cursor.storage.nodes,reference.offset));
-                        if(ty.arguments.count==0u64&&ty.dataset==0&&ty.view==0&&ty.tile==0){
-                            Optional<u32> bound=bound_value(bindings,binding_text(cursor.storage,ty.name));
-                            if(bound.present!=0){host.append_value(context,bound.value);cursor.index+=1u64;continue;}
+        if(cursor.stage==2) {
+            host.append_value(context,resolved);
+            cursor.index+=1u64;
+            cursor.stage=1;
+        }
+
+        bool descended=false;
+        while(cursor.index<cursor.arguments.count) {
+            ArgumentNode node=unsafe_position<ArgumentNode>(at(storage.nodes,element(storage,cursor.arguments,cursor.index)));
+            match(node) {
+                ArgumentNode::Type(reference) {
+                    TypeNode ty=unsafe_position<TypeNode>(at(storage.nodes,reference.offset));
+                    if(ty.arguments.count==0u64&&ty.dataset==0&&ty.view==0&&ty.tile==0) {
+                        Optional<u32> bound=bound_value(bindings,binding_text(storage,ty.name));
+                        if(bound.present!=0) {
+                            host.append_value(context,bound.value);
+                            cursor.index+=1u64;
+                            continue;
                         }
-                        if(cursor.checked!=0&&!host.check(context,reference)){
-                            cursor.stage=8;return binding_request(state,cursor,0,0u64);
-                        }
-                        cursor.stage=3;return binding_request(state,cursor,1,reference.offset);
                     }
-                    ArgumentNode::Value(reference){
-                        Optional<u32> literal=literal_shape(cursor.storage,reference);
-                        if(literal.present!=0){
-                            host.append_value(context,literal.value);cursor.index+=1u64;continue;
-                        }
-                        cursor.stage=2;return binding_request(state,cursor,2,reference.offset);
+                    if(cursor.mode!=0&&host.check(context,reference)==0) {
+                        return BindingRequest(2,0u64);
                     }
+                    cursor.index+=1u64;
+                    host.save(context,cursor);
+                    host.descend(context,type_start(storage,reference.offset));
+                    descended=true;
+                }
+                ArgumentNode::Value(reference) {
+                    Optional<u32> literal=literal_shape(storage,reference);
+                    if(literal.present==0) {
+                        cursor.stage=2;
+                        host.save(context,cursor);
+                        return BindingRequest(1,reference.offset);
+                    }
+                    host.append_value(context,literal.value);
+                    cursor.index+=1u64;
                 }
             }
-            if(cursor.mode==1){cursor.stage=8;return binding_request(state,cursor,0,0u64);}
-            cursor.stage=5;
+            if(descended) { break; }
         }
-        if(cursor.stage==5){
-            TypeNode ty=unsafe_position<TypeNode>(at(cursor.storage.nodes,cursor.offset));
-            cursor.shape=Optional<u32>(0,0);
-            if(ty.count.present!=0){
-                cursor.shape=literal_shape(cursor.storage,ty.count.value);
-                if(cursor.shape.present==0){
-                    cursor.stage=6;return binding_request(state,cursor,2,ty.count.value.offset);
+        if(descended) { continue; }
+        if(cursor.mode!=0) { return BindingRequest(0,0u64); }
+
+        TypeNode ty=unsafe_position<TypeNode>(at(storage.nodes,cursor.offset));
+        Optional<u32> shape=Optional<u32>(0,0);
+        if(cursor.stage==3) {
+            shape=Optional<u32>(1,resolved);
+        } else if(ty.count.present!=0) {
+            shape=literal_shape(storage,ty.count.value);
+            if(shape.present==0) {
+                cursor.stage=3;
+                host.save(context,cursor);
+                return BindingRequest(1,ty.count.value.offset);
+            }
+        }
+
+        address bound=bound_type(bindings,binding_text(storage,ty.name));
+        if(address_bits(bound)!=0u64) {
+            host.clone_actual(context,bound);
+        } else {
+            if(ty.contracts.present!=0) {
+                host.begin_contracts(context,ty.contracts.value.count);
+                u64 parameters=ty.arguments.count==0u64 ? 0u64 : ty.arguments.count-1u64;
+                u64 index=0u64;
+                while(index<ty.contracts.value.count) {
+                    PredicateRef reference=PredicateRef(element(storage,ty.contracts.value,index));
+                    host.append_predicate(context,reference,parameters);
+                    index+=1u64;
                 }
             }
-            cursor.stage=7;
+            host.construct(context,ty.name,ty.canonical,shape,ty.contracts.present);
         }
-        if(cursor.stage==6){cursor.stage=7;}
-        if(cursor.stage==7){
-            TypeNode ty=unsafe_position<TypeNode>(at(cursor.storage.nodes,cursor.offset));
-            address bound=bound_type(bindings,binding_text(cursor.storage,ty.name));
-            if(address_bits(bound)!=0u64){host.clone_actual(context,bound);}
-            else{
-                if(ty.contracts.present!=0){
-                    host.begin_contracts(context,ty.contracts.value.count);
-                    u64 parameters=ty.arguments.count==0u64 ? 0u64 : ty.arguments.count-1u64;
-                    u64 index=0u64;
-                    while(index<ty.contracts.value.count){
-                        PredicateRef reference=PredicateRef(element(cursor.storage,ty.contracts.value,index));
-                        host.append_predicate(context,reference,parameters);index+=1u64;
-                    }
-                }
-                host.construct(context,ty.name,ty.canonical,cursor.shape,ty.contracts.present);
-            }
-            if(ty.dataset!=0||ty.view!=0||ty.tile!=0){host.wrap(context,ty.dataset,ty.view,ty.tile,cursor.shape);}
-            cursor.stage=8;return binding_request(state,cursor,0,0u64);
+        if(ty.dataset!=0||ty.view!=0||ty.tile!=0) {
+            host.wrap(context,ty.dataset,ty.view,ty.tile,shape);
         }
+        if(frame.depth==1u64) { return BindingRequest(0,0u64); }
+        host.append_child(context);
     }
 }
 

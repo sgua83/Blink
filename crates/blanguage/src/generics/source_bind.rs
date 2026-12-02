@@ -2,42 +2,57 @@
 //! These adapters construct the existing semantic values in their native owner.
 use super::*;
 use crate::syntax::{self, wire};
-use std::{ffi::c_void, mem::{self, MaybeUninit}, sync::Arc};
+use std::{ffi::c_void, mem::{self, MaybeUninit}, ptr, sync::Arc};
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct BindingCursor {
-    storage: wire::StorageView,
     offset: u64,
     arguments: wire::Slice,
     index: u64,
     mode: u32,
-    checked: u32,
     stage: u32,
-    shape: wire::Optional<u32>,
 }
+
 #[repr(u32)]
-enum RequestKind { Complete, Type, Shape }
+#[allow(dead_code)]
+enum BindingStatus {
+    Complete = 0,
+    Shape = 1,
+    Failed = 2,
+}
+
 #[repr(C)]
-struct BindingRequest { kind: RequestKind, reference: u64 }
+struct BindingRequest { kind: BindingStatus, reference: u64 }
+
+#[repr(C)]
+struct BindingSlot { cursor: BindingCursor, depth: usize }
+
 #[repr(C)]
 struct BindingHost {
-    reserve: unsafe extern "C" fn(*mut c_void,u64),
-    check: unsafe extern "C" fn(*mut c_void,wire::TypeRef)->u32,
-    append_value: unsafe extern "C" fn(*mut c_void,u32),
-    begin_contracts: unsafe extern "C" fn(*mut c_void,u64),
-    append_predicate: unsafe extern "C" fn(*mut c_void,wire::PredicateRef,u64),
-    construct: unsafe extern "C" fn(*mut c_void,wire::Text,u32,wire::Optional<u32>,u32),
-    clone_actual: unsafe extern "C" fn(*mut c_void,*const c_void),
-    wrap: unsafe extern "C" fn(*mut c_void,u32,u32,u32,wire::Optional<u32>),
+    reserve: unsafe extern "C" fn(*mut c_void, u64),
+    check: unsafe extern "C" fn(*mut c_void, wire::TypeRef) -> u32,
+    append_value: unsafe extern "C" fn(*mut c_void, u32),
+    begin_contracts: unsafe extern "C" fn(*mut c_void, u64),
+    append_predicate: unsafe extern "C" fn(*mut c_void, wire::PredicateRef, u64),
+    construct: unsafe extern "C" fn(*mut c_void, wire::Text, u32, wire::Optional<u32>, u32),
+    clone_actual: unsafe extern "C" fn(*mut c_void, *const c_void),
+    wrap: unsafe extern "C" fn(*mut c_void, u32, u32, u32, wire::Optional<u32>),
+    current: unsafe extern "C" fn(*mut c_void) -> BindingSlot,
+    save: unsafe extern "C" fn(*mut c_void, BindingCursor),
+    descend: unsafe extern "C" fn(*mut c_void, BindingCursor),
+    append_child: unsafe extern "C" fn(*mut c_void),
 }
 
 unsafe extern "C" {
-    #[link_name="bootstrap.source_bind::type_start"]
-    fn type_start(source:wire::SignatureNode)->BindingCursor;
-    #[link_name="bootstrap.source_bind::arguments_start"]
-    fn arguments_start(storage:wire::StorageView,arguments:wire::Slice,checked:u32)->BindingCursor;
-    #[link_name="bootstrap.source_bind::binding_step"]
-    fn binding_step(state:*mut BindingCursor,bindings:BindingView<'_>,context:*mut c_void,host:BindingHost)->BindingRequest;
+    #[link_name = "bootstrap.source_bind::type_start"]
+    fn type_start(storage: wire::StorageView, offset: u64) -> BindingCursor;
+    #[link_name = "bootstrap.source_bind::arguments_start"]
+    fn arguments_start(arguments: wire::Slice) -> BindingCursor;
+    #[link_name = "bootstrap.source_bind::bind_source"]
+    fn bind_source(
+        context: *mut c_void, storage: wire::StorageView, bindings: BindingView<'_>, resolved: u32, host: BindingHost,
+    ) -> BindingRequest;
     #[link_name="bootstrap.source_bind::condition"]
     fn condition_b(source:wire::SignatureNode,bindings:BindingView<'_>,parameters:wire::Optional<u64>,output:u32,context:*mut c_void,
         construct:unsafe extern "C" fn(*mut c_void,wire::ConditionNode));
@@ -50,154 +65,165 @@ unsafe extern "C" {
     fn runtime_contract_b(source:wire::SignatureNode,bindings:BindingView<'_>)->bool;
 }
 
-fn count(value:wire::Optional<u32>)->Option<Shape> {
-    (value.present!=0).then_some(Shape::Literal(value.value))
+fn count(value: wire::Optional<u32>) -> Option<Shape> {
+    (value.present != 0).then_some(Shape::Literal(value.value))
 }
 
-enum TypeSource {
-    Type(syntax::Type),
-    Arguments(syntax::List<wire::ArgumentNode>),
-}
-impl TypeSource {
-    fn view(&self)->syntax::SourceView<'_> {
-        match self {Self::Type(source)=>source.source_view(),Self::Arguments(source)=>source.source_view()}
-    }
-}
-struct TypeFrame<'a> {
-    source:TypeSource,bindings:&'a Arc<Bindings>,world:&'a World,
-    context:(&'a Source,&'a str,&'a [String]),span:Span,
-    arguments:Vec<GenericArgument>,contracts:Vec<ContractPredicate>,
-    result:MaybeUninit<TypeName>,error:Option<Diagnostic>,
-}
-struct BindingFrame<'a> {cursor:BindingCursor,data:TypeFrame<'a>}
-impl<'a> BindingFrame<'a> {
-    fn type_name(source:syntax::Type,bindings:&'a Arc<Bindings>,world:&'a World,
-        context:(&'a Source,&'a str,&'a [String]),span:Span)->Self {
-        let cursor=unsafe{type_start(source.signature_node())};
-        Self{cursor,data:TypeFrame{source:TypeSource::Type(source),bindings,world,context,span,
-            arguments:Vec::new(),contracts:Vec::new(),result:MaybeUninit::uninit(),error:None}}
-    }
-    fn arguments(source:syntax::List<wire::ArgumentNode>,bindings:&'a Arc<Bindings>,world:&'a World,
-        context:(&'a Source,&'a str,&'a [String]),span:Span)->Self {
-        let cursor=unsafe{arguments_start(source.source_view().storage(),source.source_slice(),1)};
-        Self{cursor,data:TypeFrame{source:TypeSource::Arguments(source),bindings,world,context,span,
-            arguments:Vec::new(),contracts:Vec::new(),result:MaybeUninit::uninit(),error:None}}
-    }
-}
-unsafe fn type_frame<'a,'b>(raw:*mut c_void)->&'a mut TypeFrame<'b> {unsafe{&mut *raw.cast()}}
-unsafe extern "C" fn reserve_arguments(raw:*mut c_void,count:u64) {
-    unsafe{type_frame(raw)}.arguments.reserve(count as usize);
-}
-unsafe extern "C" fn check_type(raw:*mut c_void,reference:wire::TypeRef)->u32 {
-    let f=unsafe{type_frame(raw)};
-    match f.bindings.check_type(&f.source.view().node(reference.offset),f.context.0,f.span) {
-        Ok(())=>1,Err(error)=>{f.error=Some(error);0},
-    }
-}
-unsafe extern "C" fn append_value(raw:*mut c_void,value:u32) {
-    unsafe{type_frame(raw)}.arguments.push(GenericArgument::Value(Shape::Literal(value)));
-}
-unsafe extern "C" fn begin_contracts(raw:*mut c_void,count:u64) {
-    unsafe{type_frame(raw)}.contracts.reserve(count as usize);
-}
-unsafe extern "C" fn append_predicate(raw:*mut c_void,reference:wire::PredicateRef,parameters:u64) {
-    let f=unsafe{type_frame(raw)};
-    f.contracts.push(predicate(f.source.view(),f.bindings.view(),reference,wire::Optional{present:1,value:parameters}));
-}
-unsafe extern "C" fn construct_type(raw:*mut c_void,name:wire::Text,canonical:u32,size:wire::Optional<u32>,contracts:u32) {
-    let f=unsafe{type_frame(raw)};
-    f.result.write(TypeName{name:f.source.view().text(name).into(),canonical:canonical!=0,
-        arguments:mem::take(&mut f.arguments),dataset:false,view:false,tile:false,count:count(size),
-        contracts:(contracts!=0).then(||Box::new(mem::take(&mut f.contracts)))});
-}
-unsafe extern "C" fn clone_actual(raw:*mut c_void,actual:*const c_void) {
-    unsafe{type_frame(raw)}.result.write(unsafe{&*actual.cast::<TypeName>()}.clone());
-}
-unsafe extern "C" fn wrap_type(raw:*mut c_void,dataset:u32,view:u32,tile:u32,size:wire::Optional<u32>) {
-    let result=unsafe{type_frame(raw).result.assume_init_mut()};
-    result.dataset=dataset!=0;result.view=view!=0;result.tile=tile!=0;result.count=count(size);
+struct BindingFrame {
+    cursor: BindingCursor,
+    arguments: Vec<GenericArgument>,
+    contracts: Vec<ContractPredicate>,
+    result: MaybeUninit<TypeName>,
 }
 
-// This is the original binding query's active state. Native stepping does not
-// call World for a shape or recursively enter another native type binder.
-pub(super) struct SourceBinding<'a> {frames:Vec<BindingFrame<'a>>}
-pub(super) struct ShapeNeed<'a> {
-    shape:syntax::Shape,bindings:&'a Arc<Bindings>,world:&'a World,
-    context:(&'a Source,&'a str,&'a [String]),span:Span,
-}
-pub(super) enum BindingProgress<'a> {
-    Complete(SourceBinding<'a>),
-    Shape(SourceBinding<'a>,ShapeNeed<'a>),
-}
-impl ShapeNeed<'_> {
-    async fn evaluate(self)->Result<u32> {
-        unsafe { self.world.call(self.world.source_shape(&self.shape,self.bindings,self.context.0,self.span,self.context.1,self.context.2)) .await }
+impl BindingFrame {
+    fn new(cursor: BindingCursor) -> Self {
+        Self { cursor, arguments: Vec::new(), contracts: Vec::new(), result: MaybeUninit::uninit() }
     }
 }
+
+struct SourceBinding<'a> {
+    source: syntax::SourceView<'a>,
+    bindings: &'a Arc<Bindings>,
+    context: (&'a Source, &'a str, &'a [String]),
+    span: Span,
+    frames: Vec<BindingFrame>,
+    error: Option<Diagnostic>,
+}
+
 impl<'a> SourceBinding<'a> {
-    fn type_name(bindings:&'a Arc<Bindings>,world:&'a World,source:&syntax::Type,
-        context:(&'a Source,&'a str,&'a [String]),span:Span)->Self {
-        Self{frames:vec![BindingFrame::type_name(source.clone(),bindings,world,context,span)]}
+    fn new(
+        source: syntax::SourceView<'a>, bindings: &'a Arc<Bindings>, cursor: BindingCursor,
+        context: (&'a Source, &'a str, &'a [String]), span: Span,
+    ) -> Self {
+        Self { source, bindings, context, span, frames: vec![BindingFrame::new(cursor)], error: None }
     }
-    fn arguments(bindings:&'a Arc<Bindings>,world:&'a World,source:&syntax::List<wire::ArgumentNode>,
-        context:(&'a Source,&'a str,&'a [String]),span:Span)->Self {
-        Self{frames:vec![BindingFrame::arguments(source.clone(),bindings,world,context,span)]}
+
+    fn frame(&mut self) -> &mut BindingFrame { self.frames.last_mut().unwrap() }
+
+    unsafe fn state<'b>(raw: *mut c_void) -> &'b mut Self { unsafe { &mut *raw.cast() } }
+
+    unsafe extern "C" fn reserve_arguments(raw: *mut c_void, count: u64) {
+        unsafe { Self::state(raw) }.frame().arguments.reserve(count as usize);
     }
-    pub(super) fn advance(mut self)->Result<BindingProgress<'a>> {
+
+    unsafe extern "C" fn check_type(raw: *mut c_void, reference: wire::TypeRef) -> u32 {
+        let state = unsafe { Self::state(raw) };
+        match state.bindings.check_type(&state.source.node(reference.offset), state.context.0, state.span) {
+            Ok(()) => 1,
+            Err(error) => {
+                state.error = Some(error);
+                0
+            }
+        }
+    }
+
+    unsafe extern "C" fn append_value(raw: *mut c_void, value: u32) {
+        unsafe { Self::state(raw) }.frame().arguments.push(GenericArgument::Value(Shape::Literal(value)));
+    }
+
+    unsafe extern "C" fn begin_contracts(raw: *mut c_void, count: u64) {
+        unsafe { Self::state(raw) }.frame().contracts.reserve(count as usize);
+    }
+
+    unsafe extern "C" fn append_predicate(raw: *mut c_void, reference: wire::PredicateRef, parameters: u64) {
+        let state = unsafe { Self::state(raw) };
+        let value = predicate(state.source, state.bindings.view(), reference, wire::Optional { present: 1, value: parameters });
+        state.frame().contracts.push(value);
+    }
+
+    unsafe extern "C" fn construct_type(
+        raw: *mut c_void, name: wire::Text, canonical: u32, size: wire::Optional<u32>, contracts: u32,
+    ) {
+        let state = unsafe { Self::state(raw) };
+        let name = state.source.text(name).into();
+        let frame = state.frame();
+        frame.result.write(TypeName {
+            name, canonical: canonical != 0, arguments: mem::take(&mut frame.arguments),
+            dataset: false, view: false, tile: false, count: count(size),
+            contracts: (contracts != 0).then(|| Box::new(mem::take(&mut frame.contracts))),
+        });
+    }
+
+    unsafe extern "C" fn clone_actual(raw: *mut c_void, actual: *const c_void) {
+        unsafe { Self::state(raw) }.frame().result.write(unsafe { &*actual.cast::<TypeName>() }.clone());
+    }
+
+    unsafe extern "C" fn wrap_type(raw: *mut c_void, dataset: u32, view: u32, tile: u32, size: wire::Optional<u32>) {
+        let state = unsafe { Self::state(raw) };
+        let result = unsafe { state.frame().result.assume_init_mut() };
+        result.dataset = dataset != 0;
+        result.view = view != 0;
+        result.tile = tile != 0;
+        result.count = count(size);
+    }
+
+    unsafe extern "C" fn current(raw: *mut c_void) -> BindingSlot {
+        let state = unsafe { Self::state(raw) };
+        let depth = state.frames.len();
+        BindingSlot { cursor: state.frame().cursor, depth }
+    }
+
+    unsafe extern "C" fn save(raw: *mut c_void, cursor: BindingCursor) {
+        unsafe { Self::state(raw) }.frame().cursor = cursor;
+    }
+
+    unsafe extern "C" fn descend(raw: *mut c_void, cursor: BindingCursor) {
+        unsafe { Self::state(raw) }.frames.push(BindingFrame::new(cursor));
+    }
+
+    unsafe extern "C" fn append_child(raw: *mut c_void) {
+        let state = unsafe { Self::state(raw) };
+        let child = state.frames.pop().unwrap();
+        let value = unsafe { child.result.assume_init() };
+        state.frame().arguments.push(GenericArgument::Type(value));
+    }
+
+    const HOST: BindingHost = BindingHost {
+        reserve: Self::reserve_arguments, check: Self::check_type, append_value: Self::append_value,
+        begin_contracts: Self::begin_contracts, append_predicate: Self::append_predicate,
+        construct: Self::construct_type, clone_actual: Self::clone_actual, wrap: Self::wrap_type,
+        current: Self::current, save: Self::save, descend: Self::descend, append_child: Self::append_child,
+    };
+
+    async fn bind(mut self, world: &World) -> Result<BindingFrame> {
+        let mut resolved = 0;
         loop {
-            let frame=self.frames.last_mut().unwrap();
-            let request=unsafe{binding_step(&mut frame.cursor,frame.data.bindings.view(),(&mut frame.data as *mut TypeFrame<'_>).cast(),BindingHost{
-                reserve:reserve_arguments,check:check_type,append_value,
-                begin_contracts,append_predicate,construct:construct_type,clone_actual,wrap:wrap_type,
-            })};
-            if let Some(error)=frame.data.error.take(){return Err(error);}
+            let request = unsafe { bind_source(ptr::from_mut(&mut self).cast(), self.source.storage(), self.bindings.view(), resolved, Self::HOST) };
             match request.kind {
-                RequestKind::Complete=>{
-                    if self.frames.len()==1{return Ok(BindingProgress::Complete(self));}
-                    let child=self.frames.pop().unwrap();
-                    let value=unsafe{child.data.result.assume_init()};
-                    self.frames.last_mut().unwrap().data.arguments.push(GenericArgument::Type(value));
-                }
-                RequestKind::Type=>{
-                    let frame=&self.frames.last().unwrap().data;
-                    let child=BindingFrame::type_name(frame.source.view().node(request.reference),
-                        frame.bindings,frame.world,frame.context,frame.span);
-                    self.frames.push(child);
-                }
-                RequestKind::Shape=>{
-                    let frame=&self.frames.last().unwrap().data;
-                    let need=ShapeNeed{shape:frame.source.view().node(request.reference),bindings:frame.bindings,
-                        world:frame.world,context:frame.context,span:frame.span};
-                    return Ok(BindingProgress::Shape(self,need));
+                BindingStatus::Complete => return Ok(self.frames.pop().unwrap()),
+                BindingStatus::Failed => return Err(self.error.take().unwrap()),
+                BindingStatus::Shape => {
+                    let node = self.source.node(request.reference);
+                    let (source, module, imports) = self.context;
+                    resolved = unsafe {
+                        world.call(world.source_shape(&node, self.bindings, source, self.span, module, imports)).await
+                    }?;
                 }
             }
         }
     }
-    pub(super) fn complete_shape(mut self,value:u32)->Self {
-        self.frames.last_mut().unwrap().cursor.shape=wire::Optional{present:1,value};self
-    }
-    fn finish_type(mut self)->TypeName {unsafe{self.frames.pop().unwrap().data.result.assume_init()}}
-    fn finish_arguments(mut self)->Vec<GenericArgument> {self.frames.pop().unwrap().data.arguments}
 }
-async fn drive<'a>(mut binding:SourceBinding<'a>)->Result<SourceBinding<'a>> {
-    loop {
-        match binding.advance()? {
-            BindingProgress::Complete(done)=>return Ok(done),
-            BindingProgress::Shape(pending,need)=>{
-                let world=need.world;
-                let value=unsafe { world.call(need.evaluate()) .await }?;
-                binding=pending.complete_shape(value);
-            },
-        }
-    }
+
+pub(super) async fn type_name(
+    bindings: &Arc<Bindings>, world: &World, source: &syntax::Type,
+    context: (&Source, &str, &[String]), span: Span,
+) -> Result<TypeName> {
+    let node = source.signature_node();
+    let cursor = unsafe { type_start(node.storage, node.offset) };
+    let work = SourceBinding::new(source.source_view(), bindings, cursor, context, span);
+    let frame = unsafe { world.call(work.bind(world)).await }?;
+    Ok(unsafe { frame.result.assume_init() })
 }
-pub(super) async fn type_name(bindings:&Arc<Bindings>,world:&World,source:&syntax::Type,
-    context:(&Source,&str,&[String]),span:Span)->Result<TypeName> {
-    unsafe { world.call(drive(SourceBinding::type_name(bindings,world,source,context,span))) .await }.map(SourceBinding::finish_type)
-}
-pub(super) async fn arguments(bindings:&Arc<Bindings>,world:&World,arguments:&syntax::List<wire::ArgumentNode>,
-    context:(&Source,&str,&[String]),span:Span)->Result<Vec<GenericArgument>> {
-    unsafe { world.call(drive(SourceBinding::arguments(bindings,world,arguments,context,span))) .await }.map(SourceBinding::finish_arguments)
+
+pub(super) async fn arguments(
+    bindings: &Arc<Bindings>, world: &World, arguments: &syntax::List<wire::ArgumentNode>,
+    context: (&Source, &str, &[String]), span: Span,
+) -> Result<Vec<GenericArgument>> {
+    let source = arguments.source_view();
+    let cursor = unsafe { arguments_start(arguments.source_slice()) };
+    let work = SourceBinding::new(source, bindings, cursor, context, span);
+    Ok(unsafe { world.call(work.bind(world)).await }?.arguments)
 }
 
 struct ConditionFrame<'a> {
