@@ -1,67 +1,122 @@
 module bootstrap.native_canonical;
-extern "C" Cursor start() on cpu {return Cursor(0,0u64,0u64);}
-extern "C" Step<CanonicalNeed> canonical_step(Cursor state) on cpu {
- Cursor c=state;c.phase+=1;
- if(state.phase==0){return Step<CanonicalNeed>(c,CanonicalNeed::Seed);}
- if(state.phase==1){return Step<CanonicalNeed>(c,CanonicalNeed::Parameters);}
- if(state.phase==2){return Step<CanonicalNeed>(c,CanonicalNeed::Elements);}
- if(state.phase==3){return Step<CanonicalNeed>(c,CanonicalNeed::Sources);}
- if(state.phase==4){return Step<CanonicalNeed>(c,CanonicalNeed::BindSources);}
- if(state.phase==5){return Step<CanonicalNeed>(c,CanonicalNeed::Capture);}
- if(state.phase==6){return Step<CanonicalNeed>(c,CanonicalNeed::Memory);}
- if(state.phase==7){return Step<CanonicalNeed>(c,CanonicalNeed::Models);}
- if(state.phase==8){return Step<CanonicalNeed>(c,CanonicalNeed::Names);}
- if(state.phase==9){return Step<CanonicalNeed>(c,CanonicalNeed::Initialization);}
- if(state.phase==10){return Step<CanonicalNeed>(c,CanonicalNeed::PublishNames);}
- if(state.phase==11){return Step<CanonicalNeed>(c,CanonicalNeed::PrefixBindings);}
- if(state.phase==12){return Step<CanonicalNeed>(c,CanonicalNeed::Translate);}
- return Step<CanonicalNeed>(c,CanonicalNeed::Complete);
+
+extern "C" void canonical_body(address context,CanonicalBodyHost host) on cpu
+    requires nonzero(host.elements) requires nonzero(host.sources) requires nonzero(host.bind_sources)
+    requires nonzero(host.capture) requires nonzero(host.memory) requires nonzero(host.models)
+    requires nonzero(host.names) requires nonzero(host.initialization) requires nonzero(host.publish_names) {
+    host.elements(context);
+    host.sources(context);
+    host.bind_sources(context);
+    host.capture(context);
+    host.memory(context);
+    host.models(context);
+    host.names(context);
+    host.initialization(context);
+    host.publish_names(context);
 }
-extern "C" Step<OutputNeed> output_step(Cursor state,OutputMode mode,OutputFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){if(c.index<facts.count){c.phase=1;return Step<OutputNeed>(c,OutputNeed::Inspect);}return Step<OutputNeed>(c,OutputNeed::Complete);}
- if(c.phase==1){
-  c.phase=3;
-  if(mode==OutputMode::Models){if(facts.present!=0){return Step<OutputNeed>(c,OutputNeed::Model);}return Step<OutputNeed>(c,OutputNeed::Empty);}
-  if(facts.present!=0){
-   if(mode==OutputMode::Sources){return Step<OutputNeed>(c,OutputNeed::Sources);}
-   if(mode==OutputMode::Capture){return Step<OutputNeed>(c,OutputNeed::Capture);}
-   if(mode==OutputMode::Translate){c.phase=2;return Step<OutputNeed>(c,OutputNeed::Translate);}
-  }
-  return Step<OutputNeed>(c,OutputNeed::Continue);
- }
- if(c.phase==2){c.phase=3;return Step<OutputNeed>(c,OutputNeed::Prefix);}
- c.index+=1u64;c.phase=0;return Step<OutputNeed>(c,OutputNeed::Continue);
+
+extern "C" void visit_canonical_outputs(address context,usize count,OutputMode mode,CanonicalOutputsHost host) on cpu
+    requires nonzero(host.present) requires nonzero(host.sources) requires nonzero(host.capture)
+    requires nonzero(host.model) requires nonzero(host.empty) requires nonzero(host.translate) requires nonzero(host.prefix) {
+    usize index=0u64;
+    while(index<count){
+        let present=host.present(context,index,mode)!=0;
+        if(mode==OutputMode::Models){
+            if(present){host.model(context,index);}
+            else{host.empty(context);}
+        }else if(present){
+            if(mode==OutputMode::Sources){host.sources(context,index);}
+            if(mode==OutputMode::Capture){host.capture(context,index);}
+            if(mode==OutputMode::Translate){
+                host.translate(context,index);
+                host.prefix(context,index);
+            }
+        }
+        index+=1u64;
+    }
 }
-extern "C" Step<SourceNeed> source_step(Cursor state,SourceFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return Step<SourceNeed>(c,SourceNeed::Next);}
- if(c.phase==1){if(facts.present==0){return Step<SourceNeed>(c,SourceNeed::Complete);}c.phase=2;return Step<SourceNeed>(c,SourceNeed::Bound);}
- if(c.phase==2){c.phase=3;if(facts.access!=SourceAccess::Value&&facts.dataset==0&&facts.tile==0){return Step<SourceNeed>(c,SourceNeed::Storage);}return Step<SourceNeed>(c,SourceNeed::Continue);}
- if(c.phase==3){c.part=0u64;c.phase=4;if(facts.access==SourceAccess::Read||facts.access==SourceAccess::InOut){return Step<SourceNeed>(c,SourceNeed::InspectContent);}c.phase=6;return Step<SourceNeed>(c,SourceNeed::Continue);}
- if(c.phase==4){if(c.part<facts.content){c.phase=5;return Step<SourceNeed>(c,SourceNeed::Content);}c.phase=6;return Step<SourceNeed>(c,SourceNeed::Continue);}
- if(c.phase==5){c.part+=1u64;c.phase=4;return Step<SourceNeed>(c,SourceNeed::Continue);}
- if(c.phase==6){c.phase=7;c.part=0u64;return Step<SourceNeed>(c,SourceNeed::InspectResources);}
- if(c.phase==7){
-  u64 count=0u64;
-  if(facts.resource==ResourceKind::Owned){count=facts.resources;}
-  if(facts.resource==ResourceKind::Application){count=1u64;}
-  if(c.part<count){c.phase=8;return Step<SourceNeed>(c,SourceNeed::Resource);}
-  c.index+=1u64;c.phase=0;return Step<SourceNeed>(c,SourceNeed::Continue);
- }
- c.part+=1u64;c.phase=7;return Step<SourceNeed>(c,SourceNeed::Continue);
+
+extern "C" void bind_canonical_source(address context,usize index,BoundSourceFacts facts,BoundSourceHost host) on cpu
+    requires nonzero(host.storage) requires nonzero(host.content_width) requires nonzero(host.content)
+    requires nonzero(host.resources) requires nonzero(host.resource) {
+    if(facts.access!=SourceAccess::Value && facts.dataset==0 && facts.tile==0){host.storage(context,index);}
+    if(facts.access==SourceAccess::Read || facts.access==SourceAccess::InOut){
+        let width=host.content_width(context);
+        usize part=0u64;
+        while(part<width){host.content(context,index,part);part+=1u64;}
+    }
+    let resources=host.resources(context);
+    let width=resources.kind==ResourceKind::Application ? 1u64 : resources.kind==ResourceKind::Owned ? resources.count : 0u64;
+    usize part=0u64;
+    while(part<width){host.resource(context,index,part);part+=1u64;}
 }
-extern "C" Step<MemoryNeed> memory_step(Cursor state,MemoryFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return Step<MemoryNeed>(c,MemoryNeed::Next);}
- if(c.phase==1){if(facts.present==0){return Step<MemoryNeed>(c,MemoryNeed::Complete);}c.phase=2;c.part=0u64;return Step<MemoryNeed>(c,MemoryNeed::Continue);}
- if(c.phase==2){
-  u64 count=0u64;if(facts.kind==MemoryKind::Snapshot){count=facts.width;}if(facts.kind==MemoryKind::Dataset){count=1u64;}
-  if(c.part<count){c.phase=3;return Step<MemoryNeed>(c,MemoryNeed::Bind);}
-  c.index+=1u64;c.phase=0;return Step<MemoryNeed>(c,MemoryNeed::Continue);
- }
- c.part+=1u64;c.phase=2;return Step<MemoryNeed>(c,MemoryNeed::Continue);
+
+extern "C" void bind_canonical_memory(address context,usize count,cfn<MemoryInfo,address,usize> inspect,
+    cfn<void,address,usize,usize> bind) on cpu requires nonzero(inspect) requires nonzero(bind) {
+    usize index=0u64;
+    while(index<count){
+        let facts=inspect(context,index);
+        let width=facts.kind==MemoryKind::Snapshot ? facts.width : facts.kind==MemoryKind::Dataset ? 1u64 : 0u64;
+        usize part=0u64;
+        while(part<width){bind(context,index,part);part+=1u64;}
+        index+=1u64;
+    }
 }
+
+extern "C" u32 collect_canonical_initializations(address context,usize count,
+    cfn<InitialPositionFacts,address,usize> inspect,cfn<void,address,usize> keep) on cpu
+    requires nonzero(inspect) requires nonzero(keep) {
+    usize index=0u64;
+    while(index<count){
+        let facts=inspect(context,index);
+        if(facts.position==0 || facts.pending!=0){return 0;}
+        keep(context,index);
+        index+=1u64;
+    }
+    return 1;
+}
+
+extern "C" void bind_canonical_initializations(address context,usize count,
+    cfn<u32,address,usize> local,cfn<void,address,usize> bind) on cpu requires nonzero(local) requires nonzero(bind) {
+    usize index=0u64;
+    while(index<count){
+        if(local(context,index)==0){bind(context,index);}
+        index+=1u64;
+    }
+}
+
+extern "C" usize bind_canonical_prefix(address context,usize slot,PrefixParameterLayout layout,
+    cfn<void,address,usize,usize> bind) on cpu requires nonzero(bind) {
+    if(layout.dataset!=0){bind(context,slot,layout.source);}
+    return slot+(layout.reference!=0 ? 2u64 : layout.width);
+}
+
+extern "C" void visit_canonical_model(address model,address context,ModelWalkMode mode,CanonicalModelHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.payload) requires nonzero(host.element)
+    requires nonzero(host.sources) requires nonzero(host.prefixes) requires nonzero(host.elements) {
+    let facts=host.inspect(model);
+    if(mode==ModelWalkMode::Collect && (facts.kind==CanonicalModelKind::Value || facts.kind==CanonicalModelKind::Owned)){
+        host.sources(context,model);
+    }
+    if(facts.kind==CanonicalModelKind::Data){
+        if(mode==ModelWalkMode::Prefix){
+            host.prefixes(context,model);
+            host.elements(context,model);
+        }else{
+            let element=host.element(model);
+            if(element!=address()){visit_canonical_model(element,context,mode,host);}
+        }
+    }
+    if(facts.kind==CanonicalModelKind::Owned){
+        usize index=0u64;
+        while(index<facts.payloads){
+            let child=host.payload(model,index,mode);
+            if(child!=address()){visit_canonical_model(child,context,mode,host);}
+            index+=1u64;
+        }
+    }
+}
+
 extern "C" usize bind_return_model(address context, usize base, ReturnModelHost host) on cpu
     requires nonzero(host.capture) requires nonzero(host.rebind)
     requires nonzero(host.register_binding) requires nonzero(host.identity) requires nonzero(host.resources) {
@@ -95,36 +150,6 @@ extern "C" void bind_return_resource(address context, usize depth, usize model, 
     else { host.written(context, model - 1u64); }
 }
 
-extern "C" Step<InitialNeed> initial_step(Cursor state,InitialFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return Step<InitialNeed>(c,InitialNeed::Next);}
- if(c.phase==1){if(facts.present==0){return Step<InitialNeed>(c,InitialNeed::Complete);}if(facts.position==0||facts.pending!=0){return Step<InitialNeed>(c,InitialNeed::Incomplete);}c.phase=2;return Step<InitialNeed>(c,InitialNeed::Keep);}
- c.phase=1;return Step<InitialNeed>(c,InitialNeed::Next);
-}
-extern "C" Step<BoundNeed> bound_step(Cursor state,BoundFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return Step<BoundNeed>(c,BoundNeed::Next);}
- if(c.phase==1){if(facts.present==0){return Step<BoundNeed>(c,BoundNeed::Complete);}if(facts.local!=0){c.phase=0;return Step<BoundNeed>(c,BoundNeed::Continue);}c.phase=2;return Step<BoundNeed>(c,BoundNeed::When);}
- if(c.phase==2){c.phase=3;return Step<BoundNeed>(c,BoundNeed::Bind);}
- if(c.phase==3){c.phase=0;return Step<BoundNeed>(c,BoundNeed::Yield);}
- return Step<BoundNeed>(c,BoundNeed::Complete);
-}
-extern "C" Step<PrefixParameterNeed> prefix_parameter_step(Cursor state,PrefixParameterFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Next);}
- if(c.phase==1){if(facts.present==0){return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Complete);}c.phase=3;if(facts.origin!=0){c.phase=2;return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Bound);}return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Continue);}
- if(c.phase==2){c.phase=3;if(facts.dataset!=0){return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Bind);}return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Continue);}
- if(facts.reference!=0){c.part+=2u64;}else{c.part+=facts.width;}c.index+=1u64;c.phase=0;return Step<PrefixParameterNeed>(c,PrefixParameterNeed::Continue);
-}
-extern "C" Step<PrefixNeed> prefix_step(Cursor state,PrefixFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){if(facts.kind==Kind::Data){c.phase=1;return Step<PrefixNeed>(c,PrefixNeed::Facts);}if(facts.kind==Kind::Owned){c.phase=2;return Step<PrefixNeed>(c,PrefixNeed::Continue);}return Step<PrefixNeed>(c,PrefixNeed::Complete);}
- if(c.phase==1){c.phase=9;return Step<PrefixNeed>(c,PrefixNeed::Elements);}
- if(c.phase==2){if(c.index<facts.payloads){c.phase=3;return Step<PrefixNeed>(c,PrefixNeed::Inspect);}return Step<PrefixNeed>(c,PrefixNeed::Complete);}
- if(c.phase==3){c.phase=4;if(facts.present!=0){return Step<PrefixNeed>(c,PrefixNeed::Payload);}return Step<PrefixNeed>(c,PrefixNeed::Continue);}
- if(c.phase==4){c.index+=1u64;c.phase=2;return Step<PrefixNeed>(c,PrefixNeed::Continue);}
- return Step<PrefixNeed>(c,PrefixNeed::Complete);
-}
 extern "C" void seed(address context,u32 task_source,u32 returned_view,SeedHost host) on cpu
  requires nonzero(host.count) requires nonzero(host.input) requires nonzero(host.prepare_returns)
  requires nonzero(host.next_return) requires nonzero(host.next_completion)
@@ -148,17 +173,3 @@ extern "C" void apply_known(address context,BindingHost host) on cpu
  Known item=host.next(context);while(item.present!=0){if(item.known!=0){host.apply(context);}item=host.next(context);}
 }
 
-extern "C" Step<SourceModelNeed> element_sources_step(Cursor state,SourceModelFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;if(facts.view!=0){return Step<SourceModelNeed>(c,SourceModelNeed::View);}return Step<SourceModelNeed>(c,SourceModelNeed::Continue);}
- if(c.phase==1){
-  if(facts.kind==Kind::Data){c.phase=2;return Step<SourceModelNeed>(c,SourceModelNeed::InspectElement);}
-  if(facts.kind==Kind::Owned){c.phase=3;return Step<SourceModelNeed>(c,SourceModelNeed::Continue);}
-  return Step<SourceModelNeed>(c,SourceModelNeed::Complete);
- }
- if(c.phase==2){c.phase=9;if(facts.present!=0){return Step<SourceModelNeed>(c,SourceModelNeed::Element);}return Step<SourceModelNeed>(c,SourceModelNeed::Complete);}
- if(c.phase==3){if(c.index<facts.payloads){c.phase=4;return Step<SourceModelNeed>(c,SourceModelNeed::InspectPayload);}return Step<SourceModelNeed>(c,SourceModelNeed::Complete);}
- if(c.phase==4){c.phase=5;if(facts.present!=0){return Step<SourceModelNeed>(c,SourceModelNeed::Payload);}return Step<SourceModelNeed>(c,SourceModelNeed::Continue);}
- if(c.phase==5){c.index+=1u64;c.phase=3;return Step<SourceModelNeed>(c,SourceModelNeed::Continue);}
- return Step<SourceModelNeed>(c,SourceModelNeed::Complete);
-}

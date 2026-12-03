@@ -3346,8 +3346,8 @@ impl Builder<'_> {
                     // Capturing changes only the visited slot's metadata.
                     unsafe { view_contracts::visit_resource_outputs_mut(model, |root, path, selected| {
                         let mut borrow = view::Borrow::element(source.clone(), fields[root].clone(), None);
-                        for fields in path.to_vec() {
-                            borrow = view::Borrow::element(borrow, fields, None);
+                        for fields in path.owned(root).segments() {
+                            borrow = view::Borrow::element(borrow, fields.to_vec(), None);
                         }
                         capture_selected(selected, borrow);
                     }) };

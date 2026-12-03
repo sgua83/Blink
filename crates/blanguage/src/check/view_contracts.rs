@@ -1,22 +1,122 @@
 //! view借用与拥有资源沿原输入、循环和调用图交接；访问条件属于函数静态合同。
 use super::*;
 use view::{Borrow, LoopInput, Requirement, Source as Origin};
-// Resource identity is the original root plus its typed element-field path.
-// Model discovery order and the amount of known descendant facts do not name an output.
-pub(super) type ResourcePath=(usize,Vec<Vec<usize>>);
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+// An output key names a root and its original sequence of element-field segments.
+#[repr(C)]
+pub(super) struct ResourcePath {
+    root: usize,
+    path: *mut std::ffi::c_void,
+}
+
+// The owned segments are immutable and shared under the native reference count.
+unsafe impl Send for ResourcePath {}
+unsafe impl Sync for ResourcePath {}
+
+#[repr(C)]
+struct ResourceFields {
+    fields: *const usize,
+    count: usize,
+}
+
+#[derive(Clone)]
+#[repr(C, u32)]
 pub(super) enum ModelOutput {
     Value(usize),
     Resource(ResourcePath),
     Element(ResourcePath, usize),
 }
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+
+#[derive(Clone)]
+#[repr(C, u32)]
 pub(super) enum Output {
     Returned(ModelOutput),
     Written(usize, ModelOutput),
 }
-#[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
+
+#[derive(Clone)]
+#[repr(C)]
 pub(super) struct CallResult { pub call:usize, pub output:Output }
+
+type Key = *const std::ffi::c_void;
+type KeySlot = *mut std::ffi::c_void;
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_path::own_resource_output_path"]
+    fn own_resource_path(tail: *const OutputSegment, depth: usize) -> KeySlot;
+    #[link_name = "bootstrap.ownership_path::retain_resource_output_path"]
+    fn retain_resource_path(path: KeySlot);
+    #[link_name = "bootstrap.ownership_path::release_resource_output_path"]
+    fn release_resource_path(path: KeySlot);
+    #[link_name = "bootstrap.ownership_path::resource_output_depth"]
+    fn resource_path_depth(path: Key) -> usize;
+    #[link_name = "bootstrap.ownership_path::resource_output_fields"]
+    fn resource_path_fields(path: Key, index: usize) -> ResourceFields;
+    #[link_name = "bootstrap.ownership_path::compare_resource_output_key"]
+    fn compare_resource_key(left: Key, right: Key) -> i32;
+    #[link_name = "bootstrap.ownership_path::compare_borrow_model_output"]
+    fn compare_model_output_key(left: Key, right: Key) -> i32;
+    #[link_name = "bootstrap.ownership_path::compare_borrow_output"]
+    fn compare_output_key(left: Key, right: Key) -> i32;
+    #[link_name = "bootstrap.ownership_path::compare_borrow_call_result"]
+    pub(super) fn compare_call_key(left: Key, right: Key) -> i32;
+    #[link_name = "bootstrap.ownership_path::clone_borrow_call_result"]
+    pub(super) fn clone_call_key(source: Key, output: KeySlot);
+    #[link_name = "bootstrap.ownership_path::move_borrow_call_result"]
+    pub(super) fn move_call_key(source: Key, output: KeySlot);
+    #[link_name = "bootstrap.ownership_path::release_borrow_call_result"]
+    pub(super) fn release_call_key(owner: KeySlot);
+}
+
+impl Default for ResourcePath {
+    fn default() -> Self { Self { root: 0, path: std::ptr::null_mut() } }
+}
+
+impl Clone for ResourcePath {
+    fn clone(&self) -> Self {
+        unsafe { retain_resource_path(self.path) };
+        Self { root: self.root, path: self.path }
+    }
+}
+
+impl Drop for ResourcePath {
+    fn drop(&mut self) { unsafe { release_resource_path(self.path) }; }
+}
+
+impl ResourcePath {
+    pub(super) fn depth(&self) -> usize { unsafe { resource_path_depth(self.path) } }
+
+    pub(super) fn fields(&self, index: usize) -> &[usize] {
+        let fields = unsafe { resource_path_fields(self.path, index) };
+        assert!(!fields.fields.is_null(), "resource output segment is out of bounds");
+        unsafe { std::slice::from_raw_parts(fields.fields, fields.count) }
+    }
+
+    pub(super) fn segments(&self) -> impl ExactSizeIterator<Item = &[usize]> {
+        (0..self.depth()).map(|index| self.fields(index))
+    }
+}
+
+macro_rules! native_key_order {
+    ($name:ty,$compare:ident) => {
+        impl Ord for $name {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                unsafe { $compare(std::ptr::from_ref(self).cast(), std::ptr::from_ref(other).cast()) }.cmp(&0)
+            }
+        }
+        impl PartialOrd for $name {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+        }
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
+        }
+        impl Eq for $name {}
+    };
+}
+
+native_key_order!(ResourcePath, compare_resource_key);
+native_key_order!(ModelOutput, compare_model_output_key);
+native_key_order!(Output, compare_output_key);
+native_key_order!(CallResult, compare_call_key);
 pub(super) type Outputs=BTreeMap<Output,Borrow>;
 #[derive(Clone)]
 pub(super) enum ContentRead {
@@ -363,15 +463,9 @@ pub(super) struct OutputPath<'a> {
 }
 
 impl OutputPath<'_> {
-    pub(super) fn to_vec(&self) -> Vec<Vec<usize>> {
-        let mut path = Vec::with_capacity(self.depth);
-        let mut segment = self.tail;
-        while let Some(part) = segment {
-            path.push(unsafe { crate::ir::dataset_indices(part.fields, part.count) }.to_vec());
-            segment = unsafe { part.parent.as_ref() };
-        }
-        path.reverse();
-        path
+    pub(super) fn owned(&self, root: usize) -> ResourcePath {
+        let tail = self.tail.map_or(std::ptr::null(), std::ptr::from_ref);
+        ResourcePath { root, path: unsafe { own_resource_path(tail, self.depth) } }
     }
 }
 
@@ -477,7 +571,7 @@ pub(super) fn model_outputs(
         }
     }
     visit_resource_outputs::<true>(model, |root, path, model| {
-        let resource = (root, path.to_vec());
+        let resource = path.owned(root);
         let borrow = match model {
             Some((root_data, data)) => {
                 if let Some(element) = data.elements.known().and_then(returns::Returned::view_value) {
@@ -485,7 +579,7 @@ pub(super) fn model_outputs(
                         output(ModelOutput::Element(resource.clone(), component), element.proof.view_borrow(component));
                     }
                 }
-                let name = std::cell::LazyCell::new(|| resource_output_name(root_data, &resource.1));
+                let name = std::cell::LazyCell::new(|| resource_output_name(root_data, &resource));
                 view::resource_borrow(data).map_sources(|source| match source {
                     Origin::Data(ValueIdentity::ElementComponent(_) | ValueIdentity::ElementParent(..)) =>
                         (*name).clone(),
@@ -499,14 +593,16 @@ pub(super) fn model_outputs(
 }
 
 pub(super) fn resource_output_mut<'a>(value:&'a mut returns::Returned,resource:&ResourcePath)->Option<&'a mut application::Data>{
-    let(root,path)=resource;let mut data=resource_value_mut(value,*root)?;
-    for fields in path{data=application::model_data_mut(data.elements.known_mut(),fields)?;}Some(data)
+    let mut data=resource_value_mut(value,resource.root)?;
+    for fields in resource.segments(){data=application::model_data_mut(data.elements.known_mut(),fields)?;}Some(data)
 }
-fn resource_output_name(root: &application::Data, path: &[Vec<usize>]) -> Borrow {
+fn resource_output_name(root: &application::Data, path: &ResourcePath) -> Borrow {
     let mut name = view::resource_borrow(root);
-    for (at, fields) in path.iter().enumerate() {
-        let index = ValueIdentity::ElementIndex(path.len() - 1 - at);
-        name = Borrow::element(name, fields.clone(), Some(bounds::Operand::Value(index)));
+    let segments = path.segments();
+    let depth = segments.len();
+    for (at, fields) in segments.enumerate() {
+        let index = ValueIdentity::ElementIndex(depth - 1 - at);
+        name = Borrow::element(name, fields.to_vec(), Some(bounds::Operand::Value(index)));
     }
     name
 }
@@ -592,14 +688,14 @@ pub(super) fn defer_resource_outputs(
 ) {
     // Only proof fields change while B visits the original slots.
     unsafe { visit_resource_outputs_mut(model, |ordinal, path, data| {
-        let resource = || (ordinal, path.to_vec());
+        let resource = std::cell::LazyCell::new(|| path.owned(ordinal));
         if roots {
-            let borrow = output(ModelOutput::Resource(resource()));
+            let borrow = output(ModelOutput::Resource((*resource).clone()));
             data.root.proof.set_view_borrow(0, borrow);
         }
         if let Some(element) = data.elements.known_mut().and_then(returns::Returned::view_value_mut) {
             for component in components(&element.ty) {
-                let borrow = output(ModelOutput::Element(resource(), component));
+                let borrow = output(ModelOutput::Element((*resource).clone(), component));
                 element.proof.set_view_borrow(component, borrow);
             }
         }

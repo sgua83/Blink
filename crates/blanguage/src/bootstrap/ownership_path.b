@@ -6,6 +6,7 @@ extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "K
 extern "C" address HeapReAlloc(handle heap, u32 flags, address rows, usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address rows) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
 
 address input_path_part(ResidencyInputPath path, usize index) on cpu {
     return unsafe_address(address_bits(path.parts) + index * path.stride);
@@ -578,6 +579,162 @@ struct ReturnPaths { address words; usize count; usize capacity; };
 
 address return_path_word(address words, usize index) on cpu {
     return unsafe_address(address_bits(words) + index * size_of<usize>());
+}
+
+struct OwnedResourceOutputPath { u64 strong; usize depth; };
+
+address resource_path_offsets(address path) on cpu {
+    return unsafe_address(address_bits(path)+size_of<OwnedResourceOutputPath>());
+}
+
+extern "C" address own_resource_output_path(address tail,usize depth) on cpu {
+    if(depth==0u64){return address();}
+    let limit=9223372036854775807u64/size_of<usize>();
+    let header=size_of<OwnedResourceOutputPath>()/size_of<usize>();
+    if(depth>=limit-header){abort();return address();}
+    let prefix=header+depth+1u64;
+    address cursor=tail;
+    usize words=0u64;
+    while(cursor!=address()){
+        let part=unsafe_position<ResourceOutputSegment>(cursor);
+        if(part.count>limit-prefix-words){abort();return address();}
+        words+=part.count;
+        cursor=part.parent;
+    }
+    let path=HeapAlloc(GetProcessHeap(),0,(prefix+words)*size_of<usize>());
+    if(path==address()){abort();return address();}
+    unsafe_position<OwnedResourceOutputPath>(path)=OwnedResourceOutputPath(1u64,depth);
+    let offsets=resource_path_offsets(path);
+    let records=return_path_word(path,prefix);
+    unsafe_position<usize>(return_path_word(offsets,depth))=words;
+    cursor=tail;
+    usize index=depth;
+    while(cursor!=address()){
+        let part=unsafe_position<ResourceOutputSegment>(cursor);
+        words-=part.count;
+        index-=1u64;
+        unsafe_position<usize>(return_path_word(offsets,index))=words;
+        if(part.count!=0u64){RtlMoveMemory(return_path_word(records,words),part.fields,part.count*size_of<usize>());}
+        cursor=part.parent;
+    }
+    return path;
+}
+
+extern "C" void retain_resource_output_path(address path) on cpu {
+    if(path==address()){return;}
+    let previous=atomic_add(unsafe_position<atomic<u64>>(path),1u64,relaxed);
+    if(previous>9223372036854775807u64){abort();}
+}
+
+extern "C" void release_resource_output_path(address path) on cpu {
+    if(path!=address()&&atomic_sub(unsafe_position<atomic<u64>>(path),1u64,acq_rel)==1u64){
+        HeapFree(GetProcessHeap(),0,path);
+    }
+}
+
+extern "C" usize resource_output_depth(address path) on cpu {
+    return path==address() ? 0u64 : unsafe_position<OwnedResourceOutputPath>(path).depth;
+}
+
+extern "C" BorrowResourceFields resource_output_fields(address path,usize index) on cpu {
+    let depth=resource_output_depth(path);
+    if(index>=depth){return BorrowResourceFields(address(),0u64);}
+    let offsets=resource_path_offsets(path);
+    let start=unsafe_position<usize>(return_path_word(offsets,index));
+    let end=unsafe_position<usize>(return_path_word(offsets,index+1u64));
+    return BorrowResourceFields(return_path_word(offsets,depth+1u64+start),end-start);
+}
+
+i32 order_resource_number(usize a,usize b) on cpu {
+    return a==b ? i32(0) : a<b ? i32(-1) : i32(1);
+}
+
+i32 order_resource_fields(BorrowResourceFields a,BorrowResourceFields b) on cpu {
+    let shared=min(a.count,b.count);
+    usize index=0u64;
+    while(index<shared){
+        let order=order_resource_number(unsafe_position<usize>(return_path_word(a.fields,index)),
+            unsafe_position<usize>(return_path_word(b.fields,index)));
+        if(order!=0){return order;}
+        index+=1u64;
+    }
+    return order_resource_number(a.count,b.count);
+}
+
+extern "C" i32 compare_resource_output_key(address left,address right) on cpu {
+    let a=unsafe_position<BorrowResourceKey>(left);
+    let b=unsafe_position<BorrowResourceKey>(right);
+    let root=order_resource_number(a.root,b.root);
+    if(root!=0 || a.path==b.path){return root;}
+    let count_a=resource_output_depth(a.path);
+    let count_b=resource_output_depth(b.path);
+    let shared=min(count_a,count_b);
+    usize index=0u64;
+    while(index<shared){
+        let order=order_resource_fields(resource_output_fields(a.path,index),resource_output_fields(b.path,index));
+        if(order!=0){return order;}
+        index+=1u64;
+    }
+    return order_resource_number(count_a,count_b);
+}
+
+address borrow_model_resource(address model) on cpu {
+    return return_path_word(model,1u64);
+}
+
+extern "C" i32 compare_borrow_model_output(address left,address right) on cpu {
+    let a=unsafe_position<BorrowModelOutputKind>(left);
+    let b=unsafe_position<BorrowModelOutputKind>(right);
+    if(a!=b){return order_resource_number(u64(u32(a)),u64(u32(b)));}
+    if(a==BorrowModelOutputKind::Value){
+        return order_resource_number(unsafe_position<BorrowModelValueKey>(left).component,
+            unsafe_position<BorrowModelValueKey>(right).component);
+    }
+    let order=compare_resource_output_key(borrow_model_resource(left),borrow_model_resource(right));
+    if(order!=0 || a!=BorrowModelOutputKind::Element){return order;}
+    return order_resource_number(unsafe_position<BorrowModelElementKey>(left).component,
+        unsafe_position<BorrowModelElementKey>(right).component);
+}
+
+address borrow_output_model(address output,BorrowOutputKind kind) on cpu {
+    return return_path_word(output,kind==BorrowOutputKind::Returned ? 1u64 : 2u64);
+}
+
+extern "C" i32 compare_borrow_output(address left,address right) on cpu {
+    let a=unsafe_position<BorrowOutputKind>(left);
+    let b=unsafe_position<BorrowOutputKind>(right);
+    if(a!=b){return order_resource_number(u64(u32(a)),u64(u32(b)));}
+    if(a==BorrowOutputKind::Written){
+        let order=order_resource_number(unsafe_position<usize>(return_path_word(left,1u64)),
+            unsafe_position<usize>(return_path_word(right,1u64)));
+        if(order!=0){return order;}
+    }
+    return compare_borrow_model_output(borrow_output_model(left,a),borrow_output_model(right,b));
+}
+
+extern "C" i32 compare_borrow_call_result(address left,address right) on cpu {
+    let order=order_resource_number(unsafe_position<usize>(left),unsafe_position<usize>(right));
+    return order==0 ? compare_borrow_output(return_path_word(left,1u64),return_path_word(right,1u64)) : order;
+}
+
+address borrow_call_resource_path(address owner) on cpu {
+    let output=return_path_word(owner,1u64);
+    let model=borrow_output_model(output,unsafe_position<BorrowOutputKind>(output));
+    return unsafe_position<BorrowModelOutputKind>(model)==BorrowModelOutputKind::Value
+        ? address() : unsafe_position<BorrowResourceKey>(borrow_model_resource(model)).path;
+}
+
+extern "C" void clone_borrow_call_result(address source,address output) on cpu {
+    retain_resource_output_path(borrow_call_resource_path(source));
+    move_borrow_call_result(source,output);
+}
+
+extern "C" void move_borrow_call_result(address source,address output) on cpu {
+    RtlMoveMemory(output,source,size_of<BorrowCallOutputStorage>());
+}
+
+extern "C" void release_borrow_call_result(address owner) on cpu {
+    release_resource_output_path(borrow_call_resource_path(owner));
 }
 
 extern "C" void collect_return_path(address context, address fields, usize count) on cpu {

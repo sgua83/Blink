@@ -310,6 +310,30 @@ struct LoopRefineHost {
 struct LoopRefineOrigin { u32 present; address requirements; };
 struct ResourceOutputSource { address model; address ty; };
 struct ResourceOutputElement { address model; address ty; };
+struct BorrowResourceKey { usize root; address path; };
+struct BorrowResourceFields { address fields; usize count; };
+enum BorrowModelOutputKind:u32 { Value=0; Resource=1; Element=2; };
+enum BorrowOutputKind:u32 { Returned=0; Written=1; };
+struct BorrowModelValueKey { BorrowModelOutputKind kind; usize component; };
+struct BorrowModelResourceKey { BorrowModelOutputKind kind; BorrowResourceKey resource; };
+struct BorrowModelElementKey { BorrowModelOutputKind kind; BorrowResourceKey resource; usize component; };
+struct BorrowReturnedOutputStorage { BorrowOutputKind kind; BorrowModelElementKey model; };
+struct BorrowWrittenOutputStorage { BorrowOutputKind kind; usize parameter; BorrowModelElementKey model; };
+struct BorrowCallOutputStorage { usize call; BorrowWrittenOutputStorage output; };
+
+extern "C" address own_resource_output_path(address tail,usize depth) on cpu;
+extern "C" void retain_resource_output_path(address path) on cpu;
+extern "C" void release_resource_output_path(address path) on cpu;
+extern "C" usize resource_output_depth(address path) on cpu;
+extern "C" BorrowResourceFields resource_output_fields(address path,usize index) on cpu;
+extern "C" i32 compare_resource_output_key(address left,address right) on cpu;
+extern "C" i32 compare_borrow_model_output(address left,address right) on cpu;
+extern "C" i32 compare_borrow_output(address left,address right) on cpu;
+extern "C" i32 compare_borrow_call_result(address left,address right) on cpu;
+extern "C" void clone_borrow_call_result(address source,address output) on cpu;
+extern "C" void move_borrow_call_result(address source,address output) on cpu;
+extern "C" void release_borrow_call_result(address owner) on cpu;
+
 struct ResourceOutputHost {
     TypeHost types;
     cfn<address,address,address,usize> select;

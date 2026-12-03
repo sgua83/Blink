@@ -550,7 +550,12 @@ pub(super) unsafe trait BorrowEdgeKey: Ord + Clone {
 }
 
 unsafe impl BorrowEdgeKey for Source {}
-unsafe impl BorrowEdgeKey for view_contracts::CallResult {}
+unsafe impl BorrowEdgeKey for view_contracts::CallResult {
+    const COMPARE: CompareEdgeKey = view_contracts::compare_call_key;
+    const CLONE: EdgeKey = view_contracts::clone_call_key;
+    const MOVE: EdgeKey = view_contracts::move_call_key;
+    const DROP: Option<DropEdgeKey> = Some(view_contracts::release_call_key);
+}
 unsafe impl BorrowEdgeKey for view_contracts::ContentRead {}
 
 unsafe impl BorrowEdgeKey for LoopInput {
@@ -685,14 +690,14 @@ impl BorrowOutputMerge {
         clauses: BorrowEdgeClauses::OPERATIONS,
         sources: BorrowOutputKey::for_key::<Source>(clone_edge_key::<Source>),
         inputs: BorrowOutputKey::for_key::<LoopInput>(LoopInput::CLONE),
-        calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(clone_edge_key::<view_contracts::CallResult>),
+        calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(view_contracts::CallResult::CLONE),
         reads: BorrowOutputKey::for_key::<view_contracts::ContentRead>(clone_edge_key::<view_contracts::ContentRead>),
     };
     const MOVE: Self = Self {
         clauses: BorrowEdgeClauses::OPERATIONS,
         sources: BorrowOutputKey::for_key::<Source>(move_edge_key::<Source>),
         inputs: BorrowOutputKey::for_key::<LoopInput>(LoopInput::MOVE),
-        calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(move_edge_key::<view_contracts::CallResult>),
+        calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(view_contracts::CallResult::MOVE),
         reads: BorrowOutputKey::for_key::<view_contracts::ContentRead>(move_edge_key::<view_contracts::ContentRead>),
     };
 }
@@ -884,7 +889,7 @@ impl BorrowOutputDrop {
     const OPERATIONS: Self = Self {
         sources: drop_edge_key::<Source>,
         inputs: drop_edge_key::<LoopInput>,
-        calls: drop_edge_key::<view_contracts::CallResult>,
+        calls: view_contracts::release_call_key,
         reads: drop_edge_key::<view_contracts::ContentRead>,
     };
 }
