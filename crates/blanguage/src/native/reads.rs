@@ -1,26 +1,7 @@
-//! B owns read placement. The output borrows the original block until placement changes it.
+//! Typed instruction storage for the B native read scheduler.
 use super::*;
 use crate::ir::dataflow::{self, Node, Span};
 use std::{borrow::Cow, ffi::c_void, ptr, slice, vec::IntoIter};
-
-struct Output<'code> {
-    original: &'code [Inst],
-    out: Cow<'code, [Inst]>,
-}
-
-impl<'code> Output<'code> {
-    fn push(&mut self, instruction: Cow<'code, Inst>) {
-        if let (Cow::Borrowed(prefix), Cow::Borrowed(next)) = (&self.out, &instruction) {
-            let index = prefix.len();
-            // This prefix has consumed exactly the original instructions before index.
-            if ptr::eq(*next, &self.original[index]) {
-                self.out = Cow::Borrowed(&self.original[..index + 1]);
-                return;
-            }
-        }
-        self.out.to_mut().push(instruction.into_owned());
-    }
-}
 
 enum Remaining<'code> {
     Borrowed(slice::Iter<'code, Inst>),
@@ -67,20 +48,21 @@ struct Host {
     math_outgoing: unsafe extern "C" fn(u32) -> u64,
     next: unsafe extern "C" fn(*mut Input<'_, '_>, usize) -> Node,
     sample: unsafe extern "C" fn(*mut Input<'_, '_>) -> usize,
-    children: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void),
+    children: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void) -> Node,
     save: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void),
     queued: unsafe extern "C" fn(*const c_void) -> Node,
-    emit: unsafe extern "C" fn(*mut Output<'_>, *mut c_void),
-    append: for<'code, 'schedule> unsafe extern "C" fn(*mut Input<'code, 'schedule>, *mut Output<'code>),
-    written: unsafe extern "C" fn(*const Output<'_>) -> usize,
+    emit: unsafe extern "C" fn(*mut Vec<Inst>, *mut c_void, bool),
+    append: unsafe extern "C" fn(*mut Input<'_, '_>, *mut Vec<Inst>, bool),
+    materialize_prefix: unsafe extern "C" fn(*mut Vec<Inst>, Span, usize),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_dataflow::place_reads"]
-    fn place_reads(input: *mut c_void, pending: *mut c_void, writes: Span, phases: ReadPhases, host: Host);
+    fn place_reads(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
+        writes: Span, phases: ReadPhases, host: Host) -> bool;
     #[link_name = "bootstrap.ir_dataflow::place_read_block"]
-    fn place_read_block(input: *mut c_void, pending: *mut c_void,
-        scratch: *mut c_void, writes: Span, tail: usize, host: Host);
+    fn place_read_block(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
+        scratch: *mut c_void, writes: Span, host: Host) -> bool;
 }
 
 unsafe extern "C" fn next(input: *mut Input<'_, '_>, tail: usize) -> Node {
@@ -159,15 +141,15 @@ fn place_children<'code>(
     }
 }
 
-unsafe extern "C" fn children(input: *mut Input<'_, '_>, scratch: *mut c_void) {
+unsafe extern "C" fn children(input: *mut Input<'_, '_>, scratch: *mut c_void) -> Node {
     let input = unsafe { &mut *input };
     let original = unsafe { input.current.take().unwrap_unchecked() };
     let placed = place_children(original, |code| {
-        place_block(code, input.registers, input.writes, |input, pending, writes| unsafe {
-            place_read_block(input.cast(), pending.cast(), scratch, writes, 0, HOST)
+        place_block(code, input.registers, input.writes, |input, pending, original, writes| unsafe {
+            place_read_block(input.cast(), pending, original, scratch, writes, HOST)
         })
     });
-    input.current = Some(placed);
+    Node::instruction(input.current.insert(placed))
 }
 
 // The B scheduler owns the storage and initializes a row before making it live.
@@ -182,18 +164,19 @@ unsafe extern "C" fn queued(row: *const c_void) -> Node {
     Node::instruction(instruction)
 }
 
-unsafe extern "C" fn emit<'code>(output: *mut Output<'code>, row: *mut c_void) {
-    let instruction = unsafe { row.cast::<Cow<'code, Inst>>().read() };
-    unsafe { &mut *output }.push(instruction);
+unsafe extern "C" fn emit(output: *mut Vec<Inst>, row: *mut c_void, owned: bool) {
+    let instruction = unsafe { row.cast::<Cow<'_, Inst>>().read() };
+    if owned { unsafe { &mut *output }.push(instruction.into_owned()); }
 }
 
-unsafe extern "C" fn append<'code>(input: *mut Input<'code, '_>, output: *mut Output<'code>) {
+unsafe extern "C" fn append(input: *mut Input<'_, '_>, output: *mut Vec<Inst>, owned: bool) {
     let instruction = unsafe { (&mut *input).current.take().unwrap_unchecked() };
-    unsafe { &mut *output }.push(instruction);
+    if owned { unsafe { &mut *output }.push(instruction.into_owned()); }
 }
 
-unsafe extern "C" fn written(pending: *const Output<'_>) -> usize {
-    unsafe { &*pending }.out.len()
+unsafe extern "C" fn materialize_prefix(output: *mut Vec<Inst>, original: Span, count: usize) {
+    let prefix = &unsafe { original.as_slice::<Inst>() }[..count];
+    unsafe { &mut *output }.extend_from_slice(prefix);
 }
 
 type ReadSlot = Cow<'static, Inst>;
@@ -206,7 +189,7 @@ const HOST: Host = Host {
     slot_offset: SLOT_OFFSET,
     slot_stride: SLOT_OFFSET + size_of::<ReadSlot>(),
     math_outgoing: operands::scalar_math_outgoing,
-    next, sample, children, save, queued, emit, append, written,
+    next, sample, children, save, queued, emit, append, materialize_prefix,
 };
 
 pub(super) fn place<'code>(
@@ -231,23 +214,28 @@ fn place_outer<'code>(
     let phases = ReadPhases {
         ends: Span::mutable(phase_ends), instructions: code.len(), registers: registers.len(),
     };
-    place_block(code, registers, writes, |input, pending, writes| unsafe {
-        place_reads(input.cast(), pending.cast(), writes, phases, HOST)
+    place_block(code, registers, writes, |input, pending, original, writes| unsafe {
+        place_reads(input.cast(), pending, original, writes, phases, HOST)
     })
 }
 
 fn place_block<'code>(
     code: Cow<'code, [Inst]>, registers: &mut Cow<'code, [Scalar]>, writes: &[usize],
-    schedule: impl FnOnce(*mut Input<'code, '_>, *mut Output<'code>, Span),
+    schedule: impl FnOnce(*mut Input<'code, '_>, *mut Vec<Inst>, Span, Span) -> bool,
 ) -> Cow<'code, [Inst]> {
-    let (remaining, original, out) = match code {
-        Cow::Borrowed(code) => (Remaining::Borrowed(code.iter()), code, Cow::Borrowed(&code[..0])),
-        Cow::Owned(code) => (Remaining::Owned(code.into_iter()), &[][..], Cow::Owned(Vec::new())),
+    let (remaining, original) = match code {
+        Cow::Borrowed(code) => (Remaining::Borrowed(code.iter()), Some(code)),
+        Cow::Owned(code) => (Remaining::Owned(code.into_iter()), None),
     };
     let mut input = Input {
         remaining, current: None, expanded: Vec::new().into_iter(), registers, writes,
     };
-    let mut pending = Output { original, out };
-    schedule(ptr::from_mut(&mut input), ptr::from_mut(&mut pending), Span::slice(writes));
-    pending.out
+    let mut output = Vec::new();
+    let source = original.map_or(Span::EMPTY, Span::slice);
+    if schedule(ptr::from_mut(&mut input), &mut output, source, Span::slice(writes)) {
+        Cow::Owned(output)
+    } else {
+        // An unchanged block has the same complete borrowed instruction sequence.
+        Cow::Borrowed(unsafe { original.unwrap_unchecked() })
+    }
 }

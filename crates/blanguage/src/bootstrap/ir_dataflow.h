@@ -541,7 +541,7 @@ extern "C" ProgramRequirements program_requirements(
 extern "C" u32 shader_pages_fit(Span buffers,u32 bytes,Host host) on cpu requires nonzero(host.inspect);
 
 // The host lends or moves whole instructions. The scheduler owns their order.
-// Each explicit cut changes from an input end to the corresponding output end.
+// B reports whether the original block was materialized and writes each output phase end.
 struct ReadPhases { Span ends; usize instructions; usize registers; };
 struct ReadHost {
  Host ir;
@@ -551,23 +551,23 @@ struct ReadHost {
  cfn<u64,u32> math_outgoing;
  cfn<Node,address,usize> next;
  cfn<usize,address> sample;
- cfn<void,address,address> children;
+ cfn<Node,address,address> children;
  cfn<void,address,address> save;
  cfn<Node,address> ensures memory(read) queued;
- cfn<void,address,address> emit;
- cfn<void,address,address> append;
- cfn<usize,address> ensures memory(read) written;
+ cfn<void,address,address,bool> emit;
+ cfn<void,address,address,bool> append;
+ cfn<void,address,Span,usize> materialize_prefix;
 };
-extern "C" void place_reads(address input,address pending,Span writes,ReadPhases phases,ReadHost host) on cpu
+extern "C" bool place_reads(address input,address pending,Span original,Span writes,ReadPhases phases,ReadHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
  requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit)
- requires nonzero(host.append) requires nonzero(host.written);
+ requires nonzero(host.append) requires nonzero(host.materialize_prefix);
 // Only a synchronous child of the current placement may borrow its scratch.
-extern "C" void place_read_block(address input,address pending,address scratch,Span writes,usize tail,ReadHost host) on cpu
+extern "C" bool place_read_block(address input,address pending,Span original,address scratch,Span writes,ReadHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
- requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.append);
+ requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.append) requires nonzero(host.materialize_prefix);
 
 enum CpuRangePass:u32 { Reduce=0; ReduceTail=1; Scan=2; ScanPrefix=3; ScanAdd=4;
  SegmentReduce=5; SegmentPrefix=6; SegmentFinish=7; };

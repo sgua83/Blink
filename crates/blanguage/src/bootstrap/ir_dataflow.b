@@ -2447,24 +2447,43 @@ void write_read_producers(inout Results outputs,ReadStorage producers,usize prod
  }
 }
 
-void read_emit(address pending,address scratch,usize id,ReadHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) {
+// The original block remains the output while each emitted instruction is its next row.
+struct ReadOutput { address target; Span original; usize count; bool owned; };
+
+bool record_read_output(address output,Node node,cfn<void,address,Span,usize> materialize_prefix) on cpu
+ requires nonzero(materialize_prefix) {
+ usize count=unsafe_position<ReadOutput>(output).count;
+ unsafe_position<ReadOutput>(output).count=count+1u64;
+ if(unsafe_position<ReadOutput>(output).owned){return true;}
+ Span original=unsafe_position<ReadOutput>(output).original;
+ if(count<original.count&&address_bits(original.data)+count*original.stride==address_bits(node.data)){
+  return false;
+ }
+ unsafe_position<ReadOutput>(output).owned=true;
+ materialize_prefix(unsafe_position<ReadOutput>(output).target,original,count);
+ return true;
+}
+
+void read_emit(address output,address scratch,usize id,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) {
  address row=pending_read_row(scratch,id,host.slot_stride);
  if(unsafe_position<bool>(row)==false){return;}
  address value=pending_read_value(row,host.slot_offset);
- Results outputs=results(host.queued(value),host.ir);
+ Node node=host.queued(value);
+ Results outputs=results(node,host.ir);
  write_read_producers(outputs,unsafe_position<ReadScratch>(scratch).producers,0u64);
  unsafe_position<bool>(row)=false;
- host.emit(pending,value);
+ bool owned=record_read_output(output,node,host.materialize_prefix);
+ host.emit(unsafe_position<ReadOutput>(output).target,value,owned);
 }
 
-void drain_reads(address pending,address scratch,ReadHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) {
+void drain_reads(address output,address scratch,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) {
  while(unsafe_position<ReadScratch>(scratch).work.count!=0u64){
   unsafe_position<ReadScratch>(scratch).work.count-=1u64;
   ReadList work=unsafe_position<ReadScratch>(scratch).work;
   ReadWork task=unsafe_position<ReadWork>(read_row<ReadWork>(work.storage,work.count));
-  if(task.kind==ReadWorkKind::Emit){read_emit(pending,scratch,task.id,host);}
+  if(task.kind==ReadWorkKind::Emit){read_emit(output,scratch,task.id,host);}
   else if(task.kind==ReadWorkKind::Demand){
    // The preceding operand can retire this definition before it is needed.
    usize producer=read_producer(unsafe_position<ReadScratch>(scratch).producers,task.id);
@@ -2473,10 +2492,10 @@ void drain_reads(address pending,address scratch,ReadHost host) on cpu
  }
 }
 
-void read_demand(address pending,address scratch,usize id,ReadHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) {
+void read_demand(address output,address scratch,usize id,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) {
  read_expand(scratch,id,host);
- drain_reads(pending,scratch,host);
+ drain_reads(output,scratch,host);
 }
 
 void queue_read(address input,address scratch,View inst,ReadHost host) on cpu
@@ -2492,26 +2511,26 @@ void queue_read(address input,address scratch,View inst,ReadHost host) on cpu
  unsafe_position<ReadScratch>(scratch).pending.count=id+1u64;
 }
 
-void finish_shared_reads(address pending,address scratch,ReadHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) {
+void finish_shared_reads(address output,address scratch,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) {
  ReadList shared=unsafe_position<ReadScratch>(scratch).shared;
  usize index=0u64;
  while(index<shared.count){
-  read_demand(pending,scratch,unsafe_position<usize>(read_row<usize>(shared.storage,index)),host);
+  read_demand(output,scratch,unsafe_position<usize>(read_row<usize>(shared.storage,index)),host);
   index+=1u64;
  }
  unsafe_position<ReadScratch>(scratch).shared.count=0u64;
 }
 
-void finish_overlapping_reads(address pending,address scratch,usize first,usize end,ReadHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) {
+void finish_overlapping_reads(address output,address scratch,usize first,usize end,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) {
  ReadList locals=unsafe_position<ReadScratch>(scratch).locals;
  usize kept=0u64;
  usize index=0u64;
  while(index<locals.count){
   ReadPrivate row=unsafe_position<ReadPrivate>(read_row<ReadPrivate>(locals.storage,index));
   if(unsafe_position<bool>(pending_read_row(scratch,row.id,host.slot_stride))){
-   if(row.first<end&&first<row.end){read_demand(pending,scratch,row.id,host);}
+   if(row.first<end&&first<row.end){read_demand(output,scratch,row.id,host);}
    else{
     unsafe_position<ReadPrivate>(read_row<ReadPrivate>(locals.storage,kept))=row;
     kept+=1u64;
@@ -2522,12 +2541,12 @@ void finish_overlapping_reads(address pending,address scratch,usize first,usize 
  unsafe_position<ReadScratch>(scratch).locals.count=kept;
 }
 
-void read_finish(address pending,address scratch,ReadHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) {
+void read_finish(address output,address scratch,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) {
  usize count=unsafe_position<ReadScratch>(scratch).pending.count;
  usize index=0u64;
  while(index<count){
-  read_demand(pending,scratch,index,host);
+  read_demand(output,scratch,index,host);
   index+=1u64;
  }
  // Every occupied slot was consumed, so the child or next phase can reuse the allocation.
@@ -2545,10 +2564,10 @@ bool binding_written(Span writes,usize binding) on cpu {
  return false;
 }
 
-extern "C" void place_read_block(address input,address pending,address scratch,Span writes,usize tail,ReadHost host) on cpu
+void schedule_read_block(address input,address output,address scratch,Span writes,usize tail,ReadHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
- requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.append) {
+ requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix) requires nonzero(host.append) {
  while(true){
   Node node=host.next(input,tail);
   if(address_bits(node.data)==0u64){break;}
@@ -2574,37 +2593,49 @@ extern "C" void place_read_block(address input,address pending,address scratch,S
    queue_read(input,scratch,inst,host);
   }else{
    if(tag==OP_STORE_LOCAL||tag==OP_STORE_LOCAL_INDEXED){
-    finish_shared_reads(pending,scratch,host);
+    finish_shared_reads(output,scratch,host);
     usize end=inst.a+1u64;
     if(tag==OP_STORE_LOCAL_INDEXED){end=inst.a+inst.b;}
-    finish_overlapping_reads(pending,scratch,inst.a,end,host);
+    finish_overlapping_reads(output,scratch,inst.a,end,host);
     append_read_operands(inst,scratch,true,host.ir);
-    drain_reads(pending,scratch,host);
+    drain_reads(output,scratch,host);
    }else if(tag==OP_STORE||tag==OP_STORE_INDEXED||tag==OP_LOAD_INDEXED||tag==OP_LOAD){
-    finish_shared_reads(pending,scratch,host);
+    finish_shared_reads(output,scratch,host);
     append_read_operands(inst,scratch,true,host.ir);
-    drain_reads(pending,scratch,host);
+    drain_reads(output,scratch,host);
    }else if(tag!=OP_UNIFORM){
     // A child borrows the emptied scheduler after the parent finishes every producer.
-    read_finish(pending,scratch,host);
+    read_finish(output,scratch,host);
     if(tag==OP_BRANCH||tag==OP_LOOP_VALUE||tag==OP_SCOPE){
-     host.children(input,scratch);
+     node=host.children(input,scratch);
     }
    }
-   host.append(input,pending);
+   bool owned=record_read_output(output,node,host.materialize_prefix);
+   host.append(input,unsafe_position<ReadOutput>(output).target,owned);
   }
  }
- read_finish(pending,scratch,host);
+ read_finish(output,scratch,host);
 }
 
-extern "C" void place_reads(address input,address pending,Span writes,ReadPhases phases,ReadHost host) on cpu
+extern "C" bool place_read_block(address input,address pending,Span original,address scratch,Span writes,ReadHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
  requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit)
- requires nonzero(host.append) requires nonzero(host.written) {
+ requires nonzero(host.materialize_prefix) requires nonzero(host.append) {
+ ReadOutput output=ReadOutput(pending,original,0u64,address_bits(original.data)==0u64);
+ schedule_read_block(input,address_of(output),scratch,writes,0u64,host);
+ return output.owned;
+}
+
+extern "C" bool place_reads(address input,address pending,Span original,Span writes,ReadPhases phases,ReadHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
+ requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
+ requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.materialize_prefix)
+ requires nonzero(host.append) {
  ReadStorage empty=ReadStorage(address(),0u64);
  ReadList list=ReadList(empty,0u64);
  ReadScratch scratch=ReadScratch(empty,list,list,list,list);
+ ReadOutput output=ReadOutput(pending,original,0u64,address_bits(original.data)==0u64);
  // Every operand is an index in the original register table. Texture lowering
  // is its only producer during placement and publishes each new length.
  reserve_reads(scratch.producers,phases.registers,size_of<usize>(),READ_HEAP_ZERO);
@@ -2613,16 +2644,17 @@ extern "C" void place_reads(address input,address pending,Span writes,ReadPhases
   address end=unsafe_address(address_bits(phases.ends.data)+phase*phases.ends.stride);
   usize tail=phases.instructions-unsafe_position<usize>(end);
   // All pending definitions are emitted before the next phase starts.
-  place_read_block(input,pending,address_of(scratch),writes,tail,host);
-  unsafe_position<usize>(end)=host.written(pending);
+  schedule_read_block(input,address_of(output),address_of(scratch),writes,tail,host);
+  unsafe_position<usize>(end)=output.count;
   phase+=1u64;
  }
- place_read_block(input,pending,address_of(scratch),writes,0u64,host);
+ schedule_read_block(input,address_of(output),address_of(scratch),writes,0u64,host);
  release_reads(scratch.producers);
  release_reads(scratch.work.storage);
  release_reads(scratch.shared.storage);
  release_reads(scratch.locals.storage);
  release_reads(scratch.pending.storage);
+ return output.owned;
 }
 
 extern "C" CpuRangePlan cpu_range_plan(CpuRangePass pass,usize words,u32 has_head,u32 counted) on cpu {
