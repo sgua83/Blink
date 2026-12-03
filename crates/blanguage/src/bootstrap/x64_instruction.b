@@ -7121,6 +7121,10 @@ u64 emit_append(View value, ScalarValueHost host, u32 buffer_bytes,
     return cursor + stored.length - start;
 }
 
+Span range_code_slice(Span code,usize start,usize end) on cpu {
+    return Span(unsafe_address(address_bits(code.data)+start*code.stride),end-start,code.stride);
+}
+
 extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput input,
     ScalarBodyHost scalar, RangeFrameHost frame) on cpu
     requires nonzero(frame.reserve) requires nonzero(frame.publish)
@@ -7133,7 +7137,7 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     u32 stack_bytes = entry.stack_bytes;
     u64 exits = 0u64;
     ControlTargets targets = ControlTargets(address_of(exits), address_of(exits), address(), 0u64);
-    u32 status = emit_scalar_body(emitter, input.initialize, targets, scalar);
+    u32 status = emit_scalar_body(emitter, range_code_slice(input.code,0u64,input.body.ends[0]), targets, scalar);
     if (status != 0) { return RangeBodyProduct(stack_bytes, status); }
 
     NativeCodeBuffer buffer = scalar.reserve(emitter, 16u64);
@@ -7144,24 +7148,25 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
 
     u64 breaks = 0u64;
     ControlTargets body_targets = targets;
-    if (input.break_on_head != 0) {
+    if (input.body.break_on_head != 0) {
         body_targets = ControlTargets(targets.function, targets.block, address_of(breaks), begin);
     }
-    status = emit_scalar_body(emitter, input.body, body_targets, scalar);
+    status = emit_scalar_body(emitter, range_code_slice(input.code,input.body.ends[0],input.body.ends[1]), body_targets, scalar);
     if (status != 0) { return RangeBodyProduct(stack_bytes, status); }
     buffer = scalar.reserve(emitter, 8u64);
     RangeEnd range = finish_range(buffer.image, buffer.end, begin, bounds_end - 4u64, 0u64, u8(1));
     scalar.commit(emitter, range.end);
     patch_control_branches(buffer.image, range.end, breaks);
 
-    status = emit_scalar_body(emitter, input.finish, targets, scalar);
+    status = emit_scalar_body(emitter, range_code_slice(input.code,input.body.ends[1],input.code.count), targets, scalar);
     if (status != 0) { return RangeBodyProduct(stack_bytes, status); }
-    if (input.publish != 0) {
-        buffer = scalar.reserve(emitter, 16u64 + 24u64 * input.summary_count);
+    if (input.plan.publish != 0) {
+        usize summary_count=input.summary.count+input.plan.summary_extra;
+        buffer = scalar.reserve(emitter, 16u64 + 24u64 * summary_count);
         output = unsafe_address(address_bits(buffer.image) + buffer.end);
         Span empty = Span(address(), 0u64, 0u64);
-        AbiValue summary = AbiValue(input.summary, empty, input.summary_first, input.summary_words);
-        u64 bytes = abi_value(stack_bytes, input.summary_count, AbiMemoryMode::RangeSummary,
+        AbiValue summary = AbiValue(input.summary, empty, input.body.carry, input.plan.summary_words);
+        u64 bytes = abi_value(stack_bytes, summary_count, AbiMemoryMode::RangeSummary,
             summary, abi_operands(scalar), output);
         scalar.commit(emitter, buffer.end + bytes);
     }

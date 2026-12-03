@@ -754,16 +754,11 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.tile.observe);
 
 struct CustomRangeInput {
-    Span initialize;
-    Span body;
-    Span finish;
-    u32 frame;
-    u32 break_on_head;
-    u32 publish;
-    u64 summary_count;
+    Span code;
     Span summary;
-    u64 summary_first;
-    u64 summary_words;
+    CpuRangeBody body;
+    CpuRangePlan plan;
+    u32 frame;
     u64 saved;
 };
 
