@@ -3111,22 +3111,40 @@ FunctionFrame function_frame(u64 data_end, AbiType result, u32 flags) on cpu {
     return FunctionFrame(bytes, home, result_at, bytes + (scratch ? 8u64 : 0u64), location);
 }
 
-struct HomeParameter { u64 index; Span components; AbiMemoryMode mode; };
+// The register prefix survives frame setup as part of this one prologue.
+struct HomeParameter { u64 index; AbiType abi; };
 
-AbiMemoryMode parameter_mode(AbiType abi) on cpu {
-    return abi.value && abi_indirect(abi.size, abi.alignment)
-        ? AbiMemoryMode::IndirectParameter : AbiMemoryMode::StackLoad;
+u64 move_reference_parameter(u64 start, u32 home, Span registers, AbiOperands operands) on cpu {
+    u64 cursor = start;
+    // The ABI passes one address. The function IR holds its low and high words.
+    for (word in 0..2) {
+        usize reg = indexed_pair_word(registers, u64(word));
+        ScalarEncoding scalar = scalar_encoding(u32(register_scalar(operands.registers, reg)));
+        MoveLocation field = abi_call_home(u64(home + word * 4));
+        cursor += read_scalar_move(scalar_position(operands.positions, reg), field,
+            scalar.width / 8, scalar.kind == ScalarKind::Signed, scalar.kind == ScalarKind::Boolean,
+            unsafe_address(cursor));
+    }
+    return cursor;
 }
 
 u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inout u64 first,
-    Span components, Span inputs, AbiMemoryMode mode, AbiOperands operands, FunctionHost host,
+    AbiType abi, Span inputs, AbiOperands operands, FunctionHost host,
     u64 image, u64 start) on cpu requires nonzero(host.publish) {
-    Span registers = Span(unsafe_address(address_bits(inputs.data) + first * u64(inputs.stride)),
-        components.count, inputs.stride);
-    AbiValue value = AbiValue(components, registers, 0u64, 0u64);
-    u64 cursor = abi_call_value_at(image + start, u32(home + abi_slot_home(0u64, slot)), value, mode, operands) - image;
+    usize count = abi.value ? abi.components.count : usize(2);
+    Span registers = Span(unsafe_address(address_bits(inputs.data) + first * u64(inputs.stride)), count, inputs.stride);
+    u32 argument_home = u32(home + abi_slot_home(0u64, slot));
+    u64 cursor;
+    if (abi.value) {
+        AbiValue value = AbiValue(abi.components, registers, 0u64, 0u64);
+        AbiMemoryMode mode = abi_indirect(abi.size, abi.alignment)
+            ? AbiMemoryMode::IndirectParameter : AbiMemoryMode::StackLoad;
+        cursor = abi_call_value_at(image + start, argument_home, value, mode, operands) - image;
+    } else {
+        cursor = move_reference_parameter(image + start, argument_home, registers, operands) - image;
+    }
     host.publish(context, FunctionRange(start, cursor, index, slot, FunctionRangeKind::Input));
-    first += u64(components.count);
+    first += u64(count);
     return cursor;
 }
 
@@ -3141,15 +3159,14 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
         host.publish(context, FunctionRange(0u64, cursor, 0u64, 0u64, FunctionRangeKind::HiddenHome));
     }
     u64 first_slot = hidden ? 1u64 : 0u64;
-    HomeParameter empty = HomeParameter(0u64, Span(address(), 0u64, 0u64), AbiMemoryMode::StackLoad);
+    HomeParameter empty = HomeParameter(0u64, abi_type(Node(address(), 0), host.ir));
     array<HomeParameter,4> homes = array<HomeParameter,4>(empty,empty,empty,empty);
     u64 slot = first_slot;
     u64 index = 0u64;
     while (index < count && slot < 4u64) {
-        FunctionParameter parameter = host.parameter(context,index);
-        AbiType abi = abi_type(parameter.ty, host.ir);
+        AbiType abi = abi_type(host.parameter(context,index), host.ir);
         if (abi_has_slot(abi)) {
-            homes[u32(slot)] = HomeParameter(index, parameter.components, parameter_mode(abi));
+            homes[u32(slot)] = HomeParameter(index, abi);
             u64 end = cursor + argument_register(u8(slot), abi_float_width(abi.name), true, unsafe_address(image + cursor));
             host.publish(context, FunctionRange(cursor, end, index, slot, FunctionRangeKind::Home));
             cursor = end;
@@ -3175,13 +3192,12 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
     for (home_slot in u32(first_slot)..4) {
         if (u64(home_slot) == slot) { break; }
         HomeParameter row = homes[home_slot];
-        cursor = move_function_parameter(context,row.index,u64(home_slot),frame.home, value, row.components, inputs, row.mode, operands, host, image, cursor);
+        cursor = move_function_parameter(context,row.index,u64(home_slot),frame.home, value, row.abi, inputs, operands, host, image, cursor);
     }
     while (index < count) {
-        FunctionParameter parameter = host.parameter(context,index);
-        AbiType abi = abi_type(parameter.ty, host.ir);
+        AbiType abi = abi_type(host.parameter(context,index), host.ir);
         if (abi_has_slot(abi)) {
-            cursor = move_function_parameter(context,index,slot,frame.home, value, parameter.components, inputs, parameter_mode(abi), operands, host, image, cursor);
+            cursor = move_function_parameter(context,index,slot,frame.home, value, abi, inputs, operands, host, image, cursor);
             slot += 1u64;
         }
         index += 1u64;

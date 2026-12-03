@@ -18,12 +18,6 @@ use crate::ir::dataflow::{self, Node};
 use structure::{ScalarBodyStatus, ScalarHost};
 use std::ffi::c_void;
 
-#[repr(C)]
-struct FunctionParameter {
-    ty: Node,
-    components: dataflow::Span,
-}
-
 #[repr(u32)]
 #[allow(dead_code)]
 enum FunctionRangeKind {
@@ -44,7 +38,7 @@ struct FunctionRange {
 #[repr(C)]
 struct FunctionHost {
     ir: dataflow::Host,
-    parameter: unsafe extern "C" fn(*const c_void, usize) -> FunctionParameter,
+    parameter: unsafe extern "C" fn(*const c_void, usize) -> Node,
     publish: unsafe extern "C" fn(*mut c_void, FunctionRange),
 }
 
@@ -82,18 +76,11 @@ struct FunctionEmission<'a, 'ir> {
     parameters: &'a [CallParameter],
 }
 
-// A native reference parameter carries the two original pointer words.
-const REFERENCE_FIELDS: [(Scalar, u32); 2] = [(Scalar::U32, 0), (Scalar::U32, 4)];
-
-unsafe extern "C" fn function_parameter(context: *const c_void, index: usize) -> FunctionParameter {
+unsafe extern "C" fn function_parameter(context: *const c_void, index: usize) -> Node {
     let state = unsafe { &*context.cast::<FunctionEmission<'_, '_>>() };
     match &state.parameters[index].kind {
-        CallParameterKind::Value(ty) => FunctionParameter {
-            ty: Node::ty(ty), components: dataflow::Span::slice(&ty.components),
-        },
-        CallParameterKind::Reference { .. } => FunctionParameter {
-            ty: Node::EMPTY, components: dataflow::Span::slice(&REFERENCE_FIELDS),
-        },
+        CallParameterKind::Value(ty) => Node::ty(ty),
+        CallParameterKind::Reference { .. } => Node::EMPTY,
     }
 }
 

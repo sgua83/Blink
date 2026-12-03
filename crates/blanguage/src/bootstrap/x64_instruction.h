@@ -696,8 +696,6 @@ struct ScalarBodyHost {
     Span textures;
     usize buffer_count;
 };
-// The register prefix survives frame setup as part of this one prologue.
-struct FunctionParameter { Node ty; Span components; };
 enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ResultAddress=3;
     ScratchSave=4; FrameAllocate=5; NonvolatileSave=6; IntegerResult=7; FloatResult=8;
     IndirectResult=9; SuccessStatus=10; NonvolatileRestore=11; FrameRelease=12;
@@ -705,7 +703,7 @@ enum FunctionRangeKind:u32 { HiddenHome=0; Home=1; Input=2; ResultAddress=3;
 struct FunctionRange { u64 start; u64 end; u64 index; u64 position; FunctionRangeKind kind; };
 struct FunctionHost {
     Host ir;
-    cfn<FunctionParameter,address,u64> ensures memory(read) parameter;
+    cfn<Node,address,u64> ensures memory(read) parameter;
     cfn<void,address,FunctionRange> publish;
 };
 
