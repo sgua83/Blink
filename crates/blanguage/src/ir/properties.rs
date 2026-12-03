@@ -1,5 +1,5 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
-use super::{Scalar, TaskInputAccess, TaskPacket, TaskPayloadElements, Ty, VectorLayout};
+use super::{Scalar, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty, VectorLayout};
 use super::{TaskResultAccess, TaskResultAction, TaskResultPosition};
 use crate::builtin_types::Builtin;
 use std::{ffi::c_void, ptr};
@@ -447,7 +447,7 @@ struct TaskPayloadStorage {
     data: *const u8,
     stride: u32,
     count: u32,
-    accepted: u32,
+    owned: u32,
 }
 
 #[repr(C)]
@@ -456,19 +456,20 @@ struct TaskPayloadHost {
     shape: unsafe extern "C" fn(*const c_void) -> TaskPayloadShape,
     context: *mut c_void,
     consumed: unsafe extern "C" fn(*const c_void, *const u8, u32) -> u32,
-    dataset: unsafe extern "C" fn(*mut c_void, usize, *const u8, usize, usize) -> TaskPayloadStorage,
+    dataset: unsafe extern "C" fn(*mut c_void, usize) -> TaskPayloadStorage,
     borrowed_field: Text,
+    selection: *mut c_void,
+    shared: u32,
 }
 
 unsafe extern "C" {
-    #[link_name = "codec.type_layout::walk_task_payload"]
-    fn b_walk_task_payload(value: *const c_void, data: *const u8, host: TaskPayloadHost) -> u32;
+    #[link_name = "codec.type_layout::select_task_payload"]
+    fn b_select_task_payload(value: *const c_void, data: *const u8, host: TaskPayloadHost) -> u32;
 }
 
-struct TaskPayloadInput<Consumed, Dataset, Error> {
+struct TaskPayloadInput<Consumed, Dataset> {
     consumed: Consumed,
     dataset: Dataset,
-    error: Option<Error>,
 }
 
 unsafe extern "C" fn task_payload_shape(value: *const c_void) -> TaskPayloadShape {
@@ -477,54 +478,52 @@ unsafe extern "C" fn task_payload_shape(value: *const c_void) -> TaskPayloadShap
     TaskPayloadShape { size: ty.size, tag_bytes }
 }
 
-unsafe extern "C" fn task_payload_consumed<Consumed, Dataset, Error>(
+unsafe extern "C" fn task_payload_consumed<Consumed, Dataset>(
     ctx: *const c_void, value: *const u8, size: u32,
 ) -> u32
 where
     Consumed: Fn(*const u8, u32) -> bool,
 {
-    let host = unsafe { &*ctx.cast::<TaskPayloadInput<Consumed, Dataset, Error>>() };
+    let host = unsafe { &*ctx.cast::<TaskPayloadInput<Consumed, Dataset>>() };
     u32::from((host.consumed)(value, size))
 }
 
-unsafe extern "C" fn task_payload_dataset<'a, Consumed, Dataset, Error>(
-    ctx: *mut c_void, slot: usize, word: *const u8, parent: usize, byte: usize,
+unsafe extern "C" fn task_payload_dataset<'a, Consumed, Dataset>(
+    ctx: *mut c_void, slot: usize,
 ) -> TaskPayloadStorage
 where
-    Dataset: FnMut(usize, *const u8, Option<(usize, usize)>) -> Result<Option<TaskPayloadElements<'a>>, Error>,
+    Dataset: FnMut(usize) -> Option<TaskPayloadElements<'a>>,
 {
-    let host = unsafe { &mut *ctx.cast::<TaskPayloadInput<Consumed, Dataset, Error>>() };
-    let location = (parent != usize::MAX).then_some((parent,byte));
-    let mut output = TaskPayloadStorage { element: ptr::null(), data: ptr::null(),
-        stride: 0, count: 0, accepted: 1 };
-    match (host.dataset)(slot, word, location) {
-        Ok(Some(storage)) => {
-            output.element = address(storage.layout);
-            output.data = storage.data;
-            output.stride = storage.stride;
-            output.count = storage.count;
-        }
-        Ok(None) => {}
-        Err(error) => { host.error = Some(error); output.accepted = 0; }
+    let host = unsafe { &mut *ctx.cast::<TaskPayloadInput<Consumed, Dataset>>() };
+    if let Some(storage) = (host.dataset)(slot) {
+        return TaskPayloadStorage {
+            element: address(storage.layout), data: storage.data, stride: storage.stride,
+            count: storage.count, owned: u32::from(storage.owned),
+        };
     }
-    output
+    TaskPayloadStorage { element: ptr::null(), data: ptr::null(), stride: 0, count: 0, owned: 0 }
 }
 
-pub(super) unsafe fn walk_task_payload<'a, Consumed, Dataset, Error>(
-    value: &Ty, data: *const u8, consumed: Consumed, dataset: Dataset,
-) -> Result<(), Error>
+pub(super) unsafe fn select_task_payload<'a, Consumed, Dataset>(
+    value: &Ty, data: *const u8, selection: *mut c_void, shared: bool,
+    consumed: Consumed, dataset: Dataset,
+) -> Result<(), TaskPayloadError>
 where
     Consumed: Fn(*const u8, u32) -> bool,
-    Dataset: FnMut(usize, *const u8, Option<(usize, usize)>) -> Result<Option<TaskPayloadElements<'a>>, Error>,
+    Dataset: FnMut(usize) -> Option<TaskPayloadElements<'a>>,
 {
-    let mut input = TaskPayloadInput { consumed, dataset, error: None };
-    let marker = Ty::TASK_READ_FIELD_PREFIX;
+    let mut input = TaskPayloadInput { consumed, dataset };
     let host = TaskPayloadHost { paths: path_host(), shape: task_payload_shape,
-        context: ptr::from_mut(&mut input).cast(), consumed: task_payload_consumed::<Consumed, Dataset, Error>,
-        dataset: task_payload_dataset::<Consumed, Dataset, Error>,
-        borrowed_field: Text { bytes: marker.as_ptr(), length: marker.len() } };
-    if unsafe { b_walk_task_payload(address(value), data, host) } != 0 { return Ok(()); }
-    Err(input.error.expect("active task payload must use a declared variant tag"))
+        context: ptr::from_mut(&mut input).cast(), consumed: task_payload_consumed::<Consumed, Dataset>,
+        dataset: task_payload_dataset::<Consumed, Dataset>,
+        borrowed_field: task_bytes(Ty::TASK_READ_FIELD_PREFIX.as_bytes()), selection, shared: u32::from(shared) };
+    match unsafe { b_select_task_payload(address(value),data,host) } {
+        0 => Ok(()),
+        2 => Err(TaskPayloadError::OwnedStorage),
+        3 => Err(TaskPayloadError::CpuStorage),
+        4 => Err(TaskPayloadError::CrossBorrow),
+        _ => panic!("active task payload must use a declared variant tag"),
+    }
 }
 
 #[repr(C)]

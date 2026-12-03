@@ -6,7 +6,8 @@ use crate::{
     error,
 };
 use blanguage::ir::{
-    TaskInputAccess, TaskPacket, TaskPayloadElements, TaskResultAccess, TaskResultAction, TaskResultPosition, Ty,
+    TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, TaskResultAccess,
+    TaskResultAction, TaskResultPosition, Ty,
 };
 use std::{
     ffi::c_void,
@@ -63,8 +64,6 @@ unsafe extern "C" {
     fn selected_task_slot(selection: &Selection, slot: usize) -> u32;
     #[link_name = "codec.type_layout::next_selected_task_slot"]
     fn next_selected_task_slot(selection: &Selection, first: usize) -> SelectedTaskSlot;
-    #[link_name = "codec.type_layout::remember_task_word"]
-    fn remember_task_word(selection: &mut Selection, root: *const u8, parent: usize, byte: usize, slot: usize);
     #[link_name = "codec.type_layout::release_task_selection"]
     fn release_task_selection(selection: &mut Selection);
     #[link_name = "codec.type_layout::plan_task_slots"]
@@ -95,11 +94,6 @@ impl Selection {
             first = slot.slot + 1;
             Some((slot.slot, slot.flags & 2 != 0))
         })
-    }
-
-    fn remember(&mut self, word: *const u8, element: Option<(usize, usize)>, slot: usize) {
-        let (parent, byte) = element.unwrap_or((usize::MAX, 0));
-        unsafe { remember_task_word(self, word, parent, byte, slot); }
     }
 
     fn destinations(&self, frame: &Frame) -> Result<TaskSlotPlan> {
@@ -190,25 +184,18 @@ unsafe fn gather_value(
     let visited = |address: *const u8, bytes: u32| {
         unsafe { abi::blink_error_consumed(status, address as usize, bytes as usize) != 0 }
     };
-    let dataset = |slot, word: *const u8, element: Option<(usize, usize)>| {
-        if !shared {
-            selected.remember(word, element, slot);
-        }
-        if !selected.select(slot, false) {
-            return Ok(None);
-        }
-        let storage = datasets[slot].as_ref();
-        if !shared && !matches!(storage, Some(ResidentData::Cpu(CpuDataset::Owned(_)))) {
-            return Err(error("CPU task transfer requires owned CPU storage"));
-        }
-        let (element, stride, count, pointer) = storage.and_then(cpu_storage)
-            .ok_or_else(|| error("CPU task read requires CPU storage"))?;
-        if element.contains_borrows() {
-            return Err(error("CPU task datasets cannot carry cross-task borrows"));
-        }
-        Ok(Some(TaskPayloadElements { layout: element, data: pointer.cast(), stride, count }))
+    let dataset = |slot: usize| {
+        let storage = datasets[slot].as_ref()?;
+        let owned = matches!(storage, ResidentData::Cpu(CpuDataset::Owned(_)));
+        let (element, stride, count, pointer) = cpu_storage(storage)?;
+        Some(TaskPayloadElements { layout: element, data: pointer.cast(), stride, count, owned })
     };
-    unsafe { ty.walk_task_payload(value, visited, dataset) }
+    unsafe { ty.select_task_payload(value,ptr::from_mut(selected).cast(),shared,visited,dataset) }
+        .map_err(|reason| error(match reason {
+            TaskPayloadError::OwnedStorage => "CPU task transfer requires owned CPU storage",
+            TaskPayloadError::CpuStorage => "CPU task read requires CPU storage",
+            TaskPayloadError::CrossBorrow => "CPU task datasets cannot carry cross-task borrows",
+        }))
 }
 
 fn require_task_cpu(datasets: &[Option<ResidentData>], slot: usize) -> Result<()> {

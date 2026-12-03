@@ -484,16 +484,19 @@ extern "C" usize route_task_relations(usize count, u32 transfer, TaskRelationHos
     requires nonzero(host.relation) requires nonzero(host.lookup) requires nonzero(host.emit);
 
 struct TaskPayloadShape { u32 size; u32 tag_bytes; };
-struct TaskPayloadStorage { address element; address data; u32 stride; u32 count; u32 accepted; };
+struct TaskPayloadStorage { address element; address data; u32 stride; u32 count; u32 owned; };
+enum TaskPayloadStatus:u32 { Complete=0; InvalidTag=1; OwnedStorage=2; CpuStorage=3; CrossBorrow=4; };
 struct TaskPayloadHost {
     PathHost paths;
     cfn<TaskPayloadShape,address> ensures memory(read) shape;
     address context;
     cfn<u32,address,address,u32> consumed;
-    cfn<TaskPayloadStorage,address,usize,address,usize,usize> dataset;
+    cfn<TaskPayloadStorage,address,usize> dataset;
     Text borrowed_field;
+    address selection;
+    u32 shared;
 };
-extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost host) on cpu
+extern "C" TaskPayloadStatus select_task_payload(address value, address data, TaskPayloadHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
     requires nonzero(host.paths.entry) requires nonzero(host.shape)
     requires nonzero(host.consumed) requires nonzero(host.dataset);
@@ -566,7 +569,6 @@ struct TaskSelectedSlot { usize slot; u32 flags; };
 extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu;
 extern "C" u32 selected_task_slot(address selection, usize slot) on cpu;
 extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize first) on cpu;
-extern "C" void remember_task_word(address selection, address root, usize parent, usize byte, usize slot) on cpu;
 extern "C" void release_task_selection(address selection) on cpu;
 struct TaskSlotPlan { address rows; usize count; usize additional; usize rejected; };
 extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, address context,

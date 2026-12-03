@@ -2244,24 +2244,34 @@ bool task_borrowed_field(Text name, Text marker) on cpu {
     return name.length >= marker.length && same_name(Text(name.bytes, marker.length), marker);
 }
 
-bool visit_task_payload(address value, TaskPayloadPosition position, usize base, TaskPayloadHost host) on cpu
+TaskPayloadStatus visit_task_payload(address value, TaskPayloadPosition position, usize base, inout TaskSelection state, TaskPayloadHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
     requires nonzero(host.paths.entry) requires nonzero(host.shape)
     requires nonzero(host.consumed) requires nonzero(host.dataset) {
     let here = task_payload_at(position.data, base);
     let shape = host.shape(value);
-    if (host.consumed(host.context, here, shape.size) != 0) { return true; }
+    if (host.consumed(host.context, here, shape.size) != 0) { return TaskPayloadStatus::Complete; }
     let node = host.paths.fields.types.inspect(value);
     if (node.dataset != 0) {
         let slot = read_packed_value(here, 4);
-        let storage = host.dataset(host.context, slot, here, position.owner, position.byte + base);
-        if (storage.accepted == 0) { return false; }
-        if (storage.element == address() || storage.count == 0
-            || contains(storage.element, Property::Dataset, host.paths.fields.types) == 0) { return true; }
+        if (host.shared == 0) {
+            remember_task_word(state,here,position.owner,position.byte+base,slot);
+        }
+        if (select_task_member(state,slot,0) == 0) { return TaskPayloadStatus::Complete; }
+        let storage = host.dataset(host.context,slot);
+        if (host.shared == 0 && storage.owned == 0) { return TaskPayloadStatus::OwnedStorage; }
+        if (storage.element == address()) { return TaskPayloadStatus::CpuStorage; }
+        if (contains(storage.element,Property::Borrows,host.paths.fields.types) != 0) {
+            return TaskPayloadStatus::CrossBorrow;
+        }
+        if (storage.count == 0 || contains(storage.element,Property::Dataset,host.paths.fields.types) == 0) {
+            return TaskPayloadStatus::Complete;
+        }
         for (index in 0..storage.count) {
             let byte = u64(index) * u64(storage.stride);
             let child = TaskPayloadPosition(task_payload_at(storage.data, byte), slot, byte);
-            if (!visit_task_payload(storage.element, child, 0u64, host)) { return false; }
+            let status = visit_task_payload(storage.element,child,0u64,state,host);
+            if (status != TaskPayloadStatus::Complete) { return status; }
         }
     } else if (node.array != 0) {
         let element = host.paths.fields.types.child(value, Child::Array, 0u64);
@@ -2269,7 +2279,8 @@ bool visit_task_payload(address value, TaskPayloadPosition position, usize base,
         let stride = task_payload_alignment(host.shape(element).size, inner.alignment);
         for (index in 0..node.count) {
             let byte = base + u64(index) * u64(stride);
-            if (!visit_task_payload(element, position, byte, host)) { return false; }
+            let status = visit_task_payload(element,position,byte,state,host);
+            if (status != TaskPayloadStatus::Complete) { return status; }
         }
     } else if (node.variants != 0u64) {
         let tag = read_packed_value(here, shape.tag_bytes);
@@ -2278,32 +2289,36 @@ bool visit_task_payload(address value, TaskPayloadPosition position, usize base,
             let variant = host.paths.entry(value, Child::Variant, index);
             if (u64(variant.discriminant) == tag) {
                 let byte = base + u64(task_payload_alignment(4, node.alignment));
-                return visit_task_payload(variant.part.value, position, byte, host);
+                return visit_task_payload(variant.part.value, position,byte,state,host);
             }
             index += 1u64;
         }
-        return false;
+        return TaskPayloadStatus::InvalidTag;
     } else {
         usize index = 0u64;
         while (index < node.fields) {
             let field = host.paths.entry(value, Child::Field, index);
             if (!task_borrowed_field(field.name, host.borrowed_field)
                 && contains(field.part.value, Property::Dataset, host.paths.fields.types) != 0) {
-                if (!visit_task_payload(field.part.value, position, base + u64(field.part.offset), host)) { return false; }
+                let status = visit_task_payload(field.part.value,position,base+u64(field.part.offset),state,host);
+                if (status != TaskPayloadStatus::Complete) { return status; }
             }
             index += 1u64;
         }
     }
-    return true;
+    return TaskPayloadStatus::Complete;
 }
 
-extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost host) on cpu
+extern "C" TaskPayloadStatus select_task_payload(address value, address data, TaskPayloadHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
     requires nonzero(host.paths.entry) requires nonzero(host.shape)
     requires nonzero(host.consumed) requires nonzero(host.dataset) {
-    if (contains(value, Property::Dataset, host.paths.fields.types) == 0) { return 1; }
+    if (contains(value, Property::Dataset, host.paths.fields.types) == 0) { return TaskPayloadStatus::Complete; }
     let root = TaskPayloadPosition(data, ~0u64, 0u64);
-    return u32(visit_task_payload(value, root, 0u64, host));
+    TaskSelection state = unsafe_position<TaskSelection>(host.selection);
+    let status = visit_task_payload(value,root,0u64,state,host);
+    unsafe_position<TaskSelection>(host.selection) = state;
+    return status;
 }
 
 enum TaskPacketKind:u32 { Position=0; Dataset=1; };
@@ -2675,8 +2690,7 @@ extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host
     return visit_task_input_references(packet,host,values,true);
 }
 
-extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu {
-    TaskSelection state = unsafe_position<TaskSelection>(selection);
+u32 select_task_member(inout TaskSelection state, usize slot, u32 writable) on cpu {
     if (slot >= state.capacity) {
         let capacity = max(slot+1u64,max(64u64,state.capacity*2u64));
         state.members = resize_task_selection(state.members,capacity);
@@ -2692,8 +2706,14 @@ extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on 
     unsafe_position<u8>(key) = previous | (writable != 0 ? u8(3) : u8(1));
     state.span = max(state.span,slot+1u64);
     state.selected += u64(previous == 0);
-    unsafe_position<TaskSelection>(selection) = state;
     return u32(previous == 0);
+}
+
+extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu {
+    TaskSelection state = unsafe_position<TaskSelection>(selection);
+    let selected = select_task_member(state,slot,writable);
+    unsafe_position<TaskSelection>(selection) = state;
+    return selected;
 }
 
 extern "C" u32 selected_task_slot(address selection, usize slot) on cpu {
@@ -2713,8 +2733,7 @@ extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize fir
     return TaskSelectedSlot(state.span,0);
 }
 
-extern "C" void remember_task_word(address selection, address root, usize parent, usize byte, usize slot) on cpu {
-    TaskSelection state = unsafe_position<TaskSelection>(selection);
+void remember_task_word(inout TaskSelection state, address root, usize parent, usize byte, usize slot) on cpu {
     if (state.words_count == state.words_capacity) {
         state.words_capacity = max(8u64,state.words_capacity*2u64);
         state.words = resize_task_selection(state.words,state.words_capacity*size_of<TaskWord>());
@@ -2723,7 +2742,6 @@ extern "C" void remember_task_word(address selection, address root, usize parent
     let location = parent == ~0u64 ? address_bits(root) : byte;
     unsafe_position<TaskWord>(position) = TaskWord(parent,location,slot);
     state.words_count += 1u64;
-    unsafe_position<TaskSelection>(selection) = state;
 }
 
 extern "C" void release_task_selection(address selection) on cpu {

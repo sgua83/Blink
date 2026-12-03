@@ -1588,7 +1588,12 @@ pub struct TaskPayloadElements<'a> {
     pub data: *const u8,
     pub stride: u32,
     pub count: u32,
+    pub owned: bool,
 }
+
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskPayloadError { OwnedStorage, CpuStorage, CrossBorrow }
 
 #[doc(hidden)]
 #[repr(C)]
@@ -1706,20 +1711,22 @@ impl Ty {
         unsafe { properties::publish_task_completion(output, result, error) }
     }
 
-    /// Walk the active dataset handles of a task value and its CPU elements.
+    /// Select the active dataset handles of a task value and its CPU elements.
     ///
     /// # Safety
     /// The original layout, initialized bytes and all returned elements must
-    /// stay readable during the call. Consumed fields are never read.
+    /// stay readable during the call. The native selection is exclusive to
+    /// this call and stays alive through the subsequent transfer.
     #[doc(hidden)]
-    pub unsafe fn walk_task_payload<'a, Error>(
+    pub unsafe fn select_task_payload<'a>(
         &self,
         data: *const u8,
+        selection: *mut c_void,
+        shared: bool,
         consumed: impl Fn(*const u8, u32) -> bool,
-        dataset: impl FnMut(usize, *const u8, Option<(usize, usize)>)
-            -> Result<Option<TaskPayloadElements<'a>>, Error>,
-    ) -> Result<(), Error> {
-        unsafe { properties::walk_task_payload(self, data, consumed, dataset) }
+        dataset: impl FnMut(usize) -> Option<TaskPayloadElements<'a>>,
+    ) -> Result<(), TaskPayloadError> {
+        unsafe { properties::select_task_payload(self, data, selection, shared, consumed, dataset) }
     }
 
     pub(crate) fn indexed_count(&self) -> Option<u32> {
