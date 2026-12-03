@@ -3,13 +3,12 @@ use super::*;
 use crate::ir::dataflow::{self, Node, Span};
 use std::{borrow::Cow, ffi::c_void, ptr, slice, vec::IntoIter};
 
-struct Pending<'code> {
-    code: Vec<Option<Cow<'code, Inst>>>,
+struct Output<'code> {
     original: &'code [Inst],
     out: Cow<'code, [Inst]>,
 }
 
-impl<'code> Pending<'code> {
+impl<'code> Output<'code> {
     fn push(&mut self, instruction: Cow<'code, Inst>) {
         if let (Cow::Borrowed(prefix), Cow::Borrowed(next)) = (&self.out, &instruction) {
             let index = prefix.len();
@@ -63,15 +62,17 @@ struct ReadPhases {
 #[derive(Clone, Copy)]
 struct Host {
     ir: dataflow::Host,
+    slot_offset: usize,
+    slot_stride: usize,
     math_outgoing: unsafe extern "C" fn(u32) -> u64,
     next: unsafe extern "C" fn(*mut Input<'_, '_>, usize) -> Node,
     sample: unsafe extern "C" fn(*mut Input<'_, '_>) -> usize,
     children: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void),
-    store: for<'code, 'schedule> unsafe extern "C" fn(*mut Input<'code, 'schedule>, *mut Pending<'code>, bool),
-    queued: unsafe extern "C" fn(*const Pending<'_>, usize) -> Node,
-    emit: unsafe extern "C" fn(*mut Pending<'_>, usize),
-    clear: unsafe extern "C" fn(*mut Pending<'_>),
-    written: unsafe extern "C" fn(*const Pending<'_>) -> usize,
+    save: unsafe extern "C" fn(*mut Input<'_, '_>, *mut c_void),
+    queued: unsafe extern "C" fn(*const c_void) -> Node,
+    emit: unsafe extern "C" fn(*mut Output<'_>, *mut c_void),
+    append: for<'code, 'schedule> unsafe extern "C" fn(*mut Input<'code, 'schedule>, *mut Output<'code>),
+    written: unsafe extern "C" fn(*const Output<'_>) -> usize,
 }
 
 unsafe extern "C" {
@@ -169,39 +170,43 @@ unsafe extern "C" fn children(input: *mut Input<'_, '_>, scratch: *mut c_void) {
     input.current = Some(placed);
 }
 
-unsafe extern "C" fn store<'code>(input: *mut Input<'code, '_>, pending: *mut Pending<'code>, defer: bool) {
-    let inst = unsafe { (&mut *input).current.take().unwrap_unchecked() };
-    let pending = unsafe { &mut *pending };
-    if defer {
-        pending.code.push(Some(inst));
-    } else {
-        pending.push(inst);
-    }
+// The B scheduler owns the storage and initializes a row before making it live.
+// It may relocate a row between calls. Views borrow the payload only until emission.
+unsafe extern "C" fn save<'code>(input: *mut Input<'code, '_>, row: *mut c_void) {
+    let instruction = unsafe { (&mut *input).current.take().unwrap_unchecked() };
+    unsafe { row.cast::<Cow<'code, Inst>>().write(instruction) };
 }
 
-unsafe extern "C" fn queued(pending: *const Pending<'_>, id: usize) -> Node {
-    let code = unsafe { &(*pending).code };
-    code[id].as_deref().map_or(Node::EMPTY, Node::instruction)
+unsafe extern "C" fn queued(row: *const c_void) -> Node {
+    let instruction = unsafe { &*row.cast::<Cow<'_, Inst>>() };
+    Node::instruction(instruction)
 }
 
-unsafe extern "C" fn emit(pending: *mut Pending<'_>, id: usize) {
-    let pending = unsafe { &mut *pending };
-    let inst = unsafe { pending.code[id].take().unwrap_unchecked() };
-    pending.push(inst);
+unsafe extern "C" fn emit<'code>(output: *mut Output<'code>, row: *mut c_void) {
+    let instruction = unsafe { row.cast::<Cow<'code, Inst>>().read() };
+    unsafe { &mut *output }.push(instruction);
 }
 
-unsafe extern "C" fn clear(pending: *mut Pending<'_>) {
-    unsafe { &mut (*pending).code }.clear();
+unsafe extern "C" fn append<'code>(input: *mut Input<'code, '_>, output: *mut Output<'code>) {
+    let instruction = unsafe { (&mut *input).current.take().unwrap_unchecked() };
+    unsafe { &mut *output }.push(instruction);
 }
 
-unsafe extern "C" fn written(pending: *const Pending<'_>) -> usize {
+unsafe extern "C" fn written(pending: *const Output<'_>) -> usize {
     unsafe { &*pending }.out.len()
 }
 
+type ReadSlot = Cow<'static, Inst>;
+// Win64 HeapAlloc and HeapReAlloc return 16-byte aligned storage.
+const _: () = assert!(align_of::<ReadSlot>() <= 16);
+const SLOT_OFFSET: usize = align_of::<ReadSlot>();
+
 const HOST: Host = Host {
     ir: dataflow::HOST,
+    slot_offset: SLOT_OFFSET,
+    slot_stride: SLOT_OFFSET + size_of::<ReadSlot>(),
     math_outgoing: operands::scalar_math_outgoing,
-    next, sample, children, store, queued, emit, clear, written,
+    next, sample, children, save, queued, emit, append, written,
 };
 
 pub(super) fn place<'code>(
@@ -233,7 +238,7 @@ fn place_outer<'code>(
 
 fn place_block<'code>(
     code: Cow<'code, [Inst]>, registers: &mut Cow<'code, [Scalar]>, writes: &[usize],
-    schedule: impl FnOnce(*mut Input<'code, '_>, *mut Pending<'code>, Span),
+    schedule: impl FnOnce(*mut Input<'code, '_>, *mut Output<'code>, Span),
 ) -> Cow<'code, [Inst]> {
     let (remaining, original, out) = match code {
         Cow::Borrowed(code) => (Remaining::Borrowed(code.iter()), code, Cow::Borrowed(&code[..0])),
@@ -242,7 +247,7 @@ fn place_block<'code>(
     let mut input = Input {
         remaining, current: None, expanded: Vec::new().into_iter(), registers, writes,
     };
-    let mut pending = Pending { original, out, code: Vec::new() };
+    let mut pending = Output { original, out };
     schedule(ptr::from_mut(&mut input), ptr::from_mut(&mut pending), Span::slice(writes));
     pending.out
 }

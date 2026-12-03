@@ -545,26 +545,29 @@ extern "C" u32 shader_pages_fit(Span buffers,u32 bytes,Host host) on cpu require
 struct ReadPhases { Span ends; usize instructions; usize registers; };
 struct ReadHost {
  Host ir;
+ // The occupied flag precedes an aligned, movable host Inst payload.
+ usize slot_offset;
+ usize slot_stride;
  cfn<u64,u32> math_outgoing;
  cfn<Node,address,usize> next;
  cfn<usize,address> sample;
  cfn<void,address,address> children;
- cfn<void,address,address,bool> store;
- cfn<Node,address,usize> queued;
- cfn<void,address,usize> emit;
- cfn<void,address> clear;
+ cfn<void,address,address> save;
+ cfn<Node,address> ensures memory(read) queued;
+ cfn<void,address,address> emit;
+ cfn<void,address,address> append;
  cfn<usize,address> ensures memory(read) written;
 };
 extern "C" void place_reads(address input,address pending,Span writes,ReadPhases phases,ReadHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
- requires nonzero(host.store) requires nonzero(host.queued) requires nonzero(host.emit)
- requires nonzero(host.clear) requires nonzero(host.written);
+ requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit)
+ requires nonzero(host.append) requires nonzero(host.written);
 // Only a synchronous child of the current placement may borrow its scratch.
 extern "C" void place_read_block(address input,address pending,address scratch,Span writes,usize tail,ReadHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
- requires nonzero(host.store) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.clear);
+ requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.append);
 
 enum CpuRangePass:u32 { Reduce=0; ReduceTail=1; Scan=2; ScanPrefix=3; ScanAdd=4;
  SegmentReduce=5; SegmentPrefix=6; SegmentFinish=7; };
