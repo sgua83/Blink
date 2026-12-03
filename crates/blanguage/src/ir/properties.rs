@@ -1,6 +1,6 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
-use super::{Access, Scalar, TaskPacketKind, TaskPacketLoan, TaskPayloadElements, Ty, VectorLayout};
-use super::{TaskResultAccess, TaskResultAction, TaskResultPacket, TaskResultPosition};
+use super::{Scalar, TaskInputAccess, TaskPacket, TaskPayloadElements, Ty, VectorLayout};
+use super::{TaskResultAccess, TaskResultAction, TaskResultPosition};
 use crate::builtin_types::Builtin;
 use std::{ffi::c_void, ptr};
 
@@ -528,63 +528,16 @@ where
 }
 
 #[repr(C)]
-struct TaskPacketInput {
-    layout: *const c_void,
-    bytes: Text,
-    prefix: Text,
-    index: usize,
-    kind: TaskPacketKind,
-}
-#[repr(C)]
 struct TaskPacketCell { offset: u32, size: u32, pointer: u32 }
 #[repr(C)]
 struct TaskPacketHost {
     paths: PathHost,
     cell: unsafe extern "C" fn(*const c_void, usize) -> TaskPacketCell,
 }
-#[repr(C)]
-struct TaskPacketRawLoan {
-    next: usize, layout: usize, ready: usize, root: usize, count: usize, stride: usize, offset: usize,
-    access: u32, has_ready: u32, pointer: u32, status: u32,
-}
-
-unsafe extern "C" {
-    #[link_name = "codec.type_layout::next_task_packet_loan"]
-    fn b_next_task_packet_loan(input: TaskPacketInput, host: TaskPacketHost) -> TaskPacketRawLoan;
-}
-
 unsafe extern "C" fn task_packet_cell(ty: *const c_void, index: usize) -> TaskPacketCell {
     let value = unsafe { &*ty.cast::<Ty>() };
     let (scalar, offset) = value.components[index];
     TaskPacketCell { offset, size: scalar.size(), pointer: u32::from(scalar == Scalar::U64) }
-}
-
-pub(super) fn task_packet_loans<'a>(value: &'a Ty, data: &'a [u8], kind: TaskPacketKind)
-    -> impl Iterator<Item = TaskPacketLoan> + 'a
-{
-    let prefix = match kind {
-        TaskPacketKind::Position => Ty::TASK_OWNED_REFERENCE_PREFIX,
-        TaskPacketKind::Dataset => Ty::TASK_BORROWED_DATASET_PREFIX,
-    };
-    let mut index = 0;
-    std::iter::from_fn(move || {
-        let input = TaskPacketInput { layout: address(value), bytes: Text { bytes: data.as_ptr(), length: data.len() },
-            prefix: Text { bytes: prefix.as_ptr(), length: prefix.len() }, index, kind };
-        let raw = unsafe { b_next_task_packet_loan(input,
-            TaskPacketHost { paths: path_host(), cell: task_packet_cell }) };
-        index = raw.next;
-        if raw.status == 0 { return None; }
-        assert_eq!(raw.status, 1, "task packet must match the generated loan descriptor");
-        let access = match raw.access {
-            0 => Access::Read,
-            1 => Access::Write,
-            2 => Access::InOut,
-            _ => unreachable!("task loan access representation"),
-        };
-        Some(TaskPacketLoan { layout: raw.layout, ready: (raw.has_ready != 0).then_some(raw.ready),
-            base: raw.root, address: raw.pointer != 0, access, count: raw.count,
-            stride: raw.stride, offset: raw.offset })
-    })
 }
 
 #[repr(C)]
@@ -617,7 +570,29 @@ struct TaskResultStorage {
     writable_base: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
 }
 
+#[repr(u32)]
+#[allow(dead_code)] // B supplies the action.
+enum TaskInputAction { Owned, Shared, Consumed }
+
+#[repr(C)]
+struct TaskInputValues {
+    context: *mut c_void,
+    visit: unsafe extern "C" fn(*mut c_void, TaskResultPosition, TaskInputAction) -> u32,
+}
+
+#[repr(C)]
+struct TaskInputStorage {
+    lend: unsafe extern "C" fn(*mut c_void, usize, u32) -> u32,
+    row_base: unsafe extern "C" fn(*mut c_void, usize, u32) -> *const u8,
+    install: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+
 unsafe extern "C" {
+    #[link_name = "codec.type_layout::bind_task_inputs"]
+    fn b_bind_task_inputs(input: TaskResultInput, read_prefix: Text, host: TaskResultLayout,
+        values: TaskInputValues, storage: TaskInputStorage) -> u32;
+    #[link_name = "codec.type_layout::retire_task_inputs"]
+    fn b_retire_task_inputs(input: TaskResultInput, host: TaskResultLayout, values: TaskInputValues) -> u32;
     #[link_name = "codec.type_layout::capture_task_results"]
     fn b_capture_task_results(input: TaskResultInput, result: *const c_void, success: u32,
         nested: *const TaskResultPosition, nested_count: usize,
@@ -644,15 +619,81 @@ fn task_result_layout() -> TaskResultLayout {
         type_at: task_result_type, argument: task_result_argument }
 }
 
-fn task_result_input(packet: &TaskResultPacket<'_>, flags: Text) -> TaskResultInput {
-    let from_bytes = |bytes: &[u8]| Text { bytes: bytes.as_ptr(), length: bytes.len() };
+fn task_bytes(bytes: &[u8]) -> Text { Text { bytes: bytes.as_ptr(), length: bytes.len() } }
+
+fn task_packet_input(types: &&[Ty], input_type: usize, input: Text, flags: Text) -> TaskResultInput {
     TaskResultInput {
-        layout: address(&packet.types[packet.input_type]), types: ptr::from_ref(&packet.types).cast(),
-        input: from_bytes(packet.input), flags,
-        position_prefix: from_bytes(Ty::TASK_OWNED_REFERENCE_PREFIX.as_bytes()),
-        dataset_prefix: from_bytes(Ty::TASK_BORROWED_DATASET_PREFIX.as_bytes()),
+        layout: address(&types[input_type]), types: ptr::from_ref(types).cast(), input, flags,
+        position_prefix: task_bytes(Ty::TASK_OWNED_REFERENCE_PREFIX.as_bytes()),
+        dataset_prefix: task_bytes(Ty::TASK_BORROWED_DATASET_PREFIX.as_bytes()),
         flag_stride: Scalar::Bool.size() as usize,
     }
+}
+
+struct TaskBinding<'a,A: TaskInputAccess> {
+    access: &'a mut A,
+    error: Option<A::Error>,
+}
+
+impl<A: TaskInputAccess> TaskBinding<'_,A> {
+    unsafe extern "C" fn visit(
+        context: *mut c_void, position: TaskResultPosition, action: TaskInputAction,
+    ) -> u32 {
+        let binding = unsafe { &mut *context.cast::<Self>() };
+        binding.error = binding.access.gather(position, matches!(action, TaskInputAction::Shared)).err();
+        u32::from(binding.error.is_none())
+    }
+
+    unsafe extern "C" fn lend(context: *mut c_void, slot: usize, writable: u32) -> u32 {
+        let binding = unsafe { &mut *context.cast::<Self>() };
+        binding.error = binding.access.lend(slot,writable != 0).err();
+        u32::from(binding.error.is_none())
+    }
+
+    unsafe extern "C" fn row_base(context: *mut c_void, slot: usize, writable: u32) -> *const u8 {
+        let binding = unsafe { &mut *context.cast::<Self>() };
+        binding.access.row_base(slot,writable != 0)
+    }
+
+    unsafe extern "C" fn install(context: *mut c_void) -> u32 {
+        let binding = unsafe { &mut *context.cast::<Self>() };
+        binding.error = binding.access.install().err();
+        u32::from(binding.error.is_none())
+    }
+}
+
+pub(super) unsafe fn bind_task_inputs<A: TaskInputAccess>(
+    types: &[Ty], input_type: usize, input: &mut [u8], access: &mut A,
+) -> Result<(), A::Error> {
+    let input = task_packet_input(&types,input_type,
+        Text { bytes: input.as_mut_ptr(), length: input.len() },task_bytes(&[]));
+    let mut binding = TaskBinding { access, error: None };
+    let values = TaskInputValues { context: ptr::from_mut(&mut binding).cast(), visit: TaskBinding::<A>::visit };
+    let storage = TaskInputStorage { lend: TaskBinding::<A>::lend, row_base: TaskBinding::<A>::row_base,
+        install: TaskBinding::<A>::install };
+    let status = unsafe {
+        b_bind_task_inputs(input,task_bytes(Ty::TASK_READ_FIELD_PREFIX.as_bytes()),task_result_layout(),values,storage)
+    };
+    match status {
+        1 => Ok(()),
+        0 => Err(binding.error.expect("task binding stopped at the original storage error")),
+        _ => panic!("task input descriptors must match the generated packet"),
+    }
+}
+
+pub(super) unsafe fn retire_task_inputs<F: FnMut(&Ty,*mut u8)>(packet: TaskPacket<'_>, mut consumed: F) {
+    unsafe extern "C" fn consume<F: FnMut(&Ty,*mut u8)>(
+        context: *mut c_void, position: TaskResultPosition, _: TaskInputAction,
+    ) -> u32 {
+        let consumed = unsafe { &mut *context.cast::<F>() };
+        let (ty,address) = unsafe { position.parts() };
+        consumed(ty,address);
+        1
+    }
+    let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),task_bytes(&[]));
+    let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume::<F> };
+    assert_eq!(unsafe { b_retire_task_inputs(input,task_result_layout(),values) },1,
+        "retired task descriptors must match the generated packet");
 }
 
 struct TaskCapture<'a, A: TaskResultAccess> {
@@ -682,11 +723,12 @@ impl<A: TaskResultAccess> TaskCapture<'_, A> {
 }
 
 pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
-    packet: TaskResultPacket<'_>, output: &mut [u8], success: bool,
+    packet: TaskPacket<'_>, output: &mut [u8], success: bool,
     nested: &[TaskResultPosition], access: &mut A,
 ) -> Result<(), A::Error> {
     let mut capture = TaskCapture { access, error: None };
-    let input = task_result_input(&packet, Text { bytes: output.as_mut_ptr(), length: output.len() });
+    let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),
+        Text { bytes: output.as_mut_ptr(), length: output.len() });
     let sink = TaskResultSink { context: ptr::from_mut(&mut capture).cast(), visit: TaskCapture::<A>::visit };
     let storage = TaskResultStorage { check: TaskCapture::<A>::check, writable_base: TaskCapture::<A>::writable_base };
     let result = address(&packet.types[packet.input_type + 1]);
@@ -702,7 +744,7 @@ pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
 }
 
 pub(super) unsafe fn record_task_results(
-    packet: TaskResultPacket<'_>, output: &[u8], positions: &mut Vec<TaskResultPosition>,
+    packet: TaskPacket<'_>, output: &[u8], positions: &mut Vec<TaskResultPosition>,
 ) {
     unsafe extern "C" fn push(
         context: *mut c_void, position: TaskResultPosition, _: TaskResultAction,
@@ -710,7 +752,7 @@ pub(super) unsafe fn record_task_results(
         unsafe { &mut *context.cast::<Vec<TaskResultPosition>>() }.push(position);
         1
     }
-    let input = task_result_input(&packet, Text { bytes: output.as_ptr(), length: output.len() });
+    let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),task_bytes(output));
     let sink = TaskResultSink { context: ptr::from_mut(positions).cast(), visit: push };
     let status = unsafe { b_record_task_results(input, task_result_layout(), sink) };
     assert_eq!(status, 1, "task result descriptors must match the generated output");

@@ -2306,6 +2306,14 @@ extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost ho
     return u32(visit_task_payload(value, root, 0u64, host));
 }
 
+enum TaskPacketKind:u32 { Position=0; Dataset=1; };
+enum TaskPacketAccess:u32 { Read=0; Write=1; InOut=2; };
+enum TaskPacketStatus:u32 { End=0; Ready=1; Invalid=2; };
+struct TaskPacketInput { address layout; Text bytes; Text prefix; usize index; TaskPacketKind kind; };
+struct TaskPacketLoan {
+    usize next; usize layout; usize ready; usize root; usize count; usize stride; usize offset;
+    TaskPacketAccess access; u32 has_ready; u32 pointer; TaskPacketStatus status;
+};
 struct TaskPacketNumber { usize value; usize next; u32 valid; };
 
 TaskPacketNumber task_packet_number(Text name, usize first) on cpu {
@@ -2383,7 +2391,7 @@ TaskPacketLoan task_packet_loan(TaskPacketInput input, PathEntry entry, usize ne
     return loan;
 }
 
-extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
+TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
     requires nonzero(host.cell) {
     let count = host.paths.fields.types.inspect(input.layout).fields;
@@ -2576,6 +2584,95 @@ extern "C" u32 matches_task_completion(address layout, address output, address c
         index += 1u64;
     }
     return 0;
+}
+
+u32 bind_task_dataset_input(TaskResultPacket packet, TaskPacketLoan loan, TaskResultLayout host,
+    TaskInputValues values, TaskInputStorage storage) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.argument) requires nonzero(values.visit)
+    requires nonzero(storage.lend) requires nonzero(storage.row_base) {
+    let layout = host.argument(packet.layout,loan.layout);
+    let shared = loan.access == TaskPacketAccess::Read;
+    if (loan.pointer == 0 && storage.lend(values.context,loan.root,u32(!shared)) == 0) { return 0; }
+    if (loan.access == TaskPacketAccess::Write || loan.count == 0u64
+        || contains(layout,Property::Dataset,host.packet.paths.fields.types) == 0) { return 1; }
+    let base = loan.pointer == 0 ? storage.row_base(values.context,loan.root,u32(!shared)) : unsafe_address(loan.root);
+    let action = shared ? TaskInputAction::Shared : TaskInputAction::Owned;
+    usize index = 0u64;
+    while (index < loan.count) {
+        let data = task_payload_at(base,loan.offset+index*loan.stride);
+        if (values.visit(values.context,TaskResultPosition(layout,data),action) == 0) { return 0; }
+        index += 1u64;
+    }
+    return 1;
+}
+
+u32 bind_task_dataset_inputs(TaskResultPacket packet, TaskResultLayout host,
+    TaskInputValues values, TaskInputStorage storage) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.argument) requires nonzero(values.visit)
+    requires nonzero(storage.lend) requires nonzero(storage.row_base) {
+    TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.dataset_prefix,0u64,TaskPacketKind::Dataset);
+    while (true) {
+        let loan = next_task_packet_loan(input,host.packet);
+        if (loan.status == TaskPacketStatus::End) { return 1; }
+        if (loan.status == TaskPacketStatus::Invalid) { return 2; }
+        if (bind_task_dataset_input(packet,loan,host,values,storage) == 0) { return 0; }
+        input.index = loan.next;
+    }
+}
+
+u32 visit_task_input_references(TaskResultPacket packet, TaskResultLayout host,
+    TaskInputValues values, bool retiring) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.type_at) requires nonzero(values.visit) {
+    TaskPacketInput input = TaskPacketInput(packet.layout,packet.input,packet.position_prefix,0u64,TaskPacketKind::Position);
+    while (true) {
+        let loan = next_task_packet_loan(input,host.packet);
+        if (loan.status == TaskPacketStatus::End) { return 1; }
+        if (loan.status == TaskPacketStatus::Invalid) { return 2; }
+        let layout = host.type_at(packet.types,loan.layout);
+        let collect = retiring ? contains(layout,Property::Dataset,host.packet.paths.fields.types) != 0
+            : loan.access == TaskPacketAccess::InOut;
+        if (collect) {
+            let action = retiring ? TaskInputAction::Consumed : TaskInputAction::Owned;
+            if (values.visit(values.context,TaskResultPosition(layout,unsafe_address(loan.root)),action) == 0) { return 0; }
+        }
+        input.index = loan.next;
+    }
+}
+
+extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskResultLayout host,
+    TaskInputValues values, TaskInputStorage storage) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.type_at) requires nonzero(host.argument)
+    requires nonzero(values.visit) requires nonzero(storage.lend)
+    requires nonzero(storage.row_base) requires nonzero(storage.install) {
+    let status = bind_task_dataset_inputs(packet,host,values,storage);
+    if (status != 1) { return status; }
+    let count = host.packet.paths.fields.types.inspect(packet.layout).fields;
+    usize index = 0u64;
+    while (index < count) {
+        let field = host.packet.paths.entry(packet.layout,Child::Field,index);
+        if (task_borrowed_field(field.name,read_prefix)) {
+            let position = TaskResultPosition(field.part.value,task_payload_at(packet.input.bytes,u64(field.part.offset)));
+            if (values.visit(values.context,position,TaskInputAction::Shared) == 0) { return 0; }
+        }
+        index += 1u64;
+    }
+    if (storage.install(values.context) == 0) { return 0; }
+    if (values.visit(values.context,TaskResultPosition(packet.layout,packet.input.bytes),TaskInputAction::Owned) == 0) { return 0; }
+    return visit_task_input_references(packet,host,values,false);
+}
+
+extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host, TaskInputValues values) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.type_at) requires nonzero(values.visit) {
+    return visit_task_input_references(packet,host,values,true);
 }
 
 extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu {

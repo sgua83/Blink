@@ -498,22 +498,11 @@ extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost ho
     requires nonzero(host.paths.entry) requires nonzero(host.shape)
     requires nonzero(host.consumed) requires nonzero(host.dataset);
 
-enum TaskPacketKind:u32 { Position=0; Dataset=1; };
-enum TaskPacketAccess:u32 { Read=0; Write=1; InOut=2; };
-enum TaskPacketStatus:u32 { End=0; Ready=1; Invalid=2; };
-struct TaskPacketInput { address layout; Text bytes; Text prefix; usize index; TaskPacketKind kind; };
 struct TaskPacketCell { u32 offset; u32 size; u32 pointer; };
 struct TaskPacketHost {
     PathHost paths;
     cfn<TaskPacketCell,address,usize> ensures memory(read) cell;
 };
-struct TaskPacketLoan {
-    usize next; usize layout; usize ready; usize root; usize count; usize stride; usize offset;
-    TaskPacketAccess access; u32 has_ready; u32 pointer; TaskPacketStatus status;
-};
-extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
-    requires nonzero(host.cell);
 
 struct TaskResultPosition { address layout; address data; };
 enum TaskResultAction:u32 { Gather=0; Borrowed=1; Consume=2; };
@@ -546,6 +535,28 @@ extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout hos
     requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(sink.visit);
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry);
+
+enum TaskInputAction:u32 { Owned=0; Shared=1; Consumed=2; };
+struct TaskInputValues {
+    address context;
+    cfn<u32,address,TaskResultPosition,TaskInputAction> visit;
+};
+struct TaskInputStorage {
+    cfn<u32,address,usize,u32> lend;
+    cfn<address,address,usize,u32> row_base;
+    cfn<u32,address> install;
+};
+extern "C" u32 bind_task_inputs(TaskResultPacket packet, Text read_prefix, TaskResultLayout host,
+    TaskInputValues values, TaskInputStorage storage) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.type_at) requires nonzero(host.argument)
+    requires nonzero(values.visit) requires nonzero(storage.lend)
+    requires nonzero(storage.row_base) requires nonzero(storage.install);
+extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host, TaskInputValues values) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
+    requires nonzero(host.type_at) requires nonzero(values.visit);
 
 struct TaskSelection {
     address members; usize capacity; usize span; usize selected;

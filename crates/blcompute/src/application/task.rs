@@ -5,9 +5,9 @@ use crate::{
     cpu::{CpuDataset, WorkHandle},
     error,
 };
-use blanguage::{ast::Access, ir::{
-    TaskPacketKind, TaskPayloadElements, TaskResultAccess, TaskResultAction, TaskResultPacket, TaskResultPosition, Ty,
-}};
+use blanguage::ir::{
+    TaskInputAccess, TaskPacket, TaskPayloadElements, TaskResultAccess, TaskResultAction, TaskResultPosition, Ty,
+};
 use std::{
     ffi::c_void,
     ptr,
@@ -150,16 +150,6 @@ unsafe extern "C" fn task_slot_move(context: *mut c_void, old: usize, new: usize
     }
 }
 
-fn positions<'a>(
-    types: &'a [Ty],
-    packet: &'a Ty,
-    bytes: &'a [u8],
-) -> impl Iterator<Item = (&'a Ty, *mut u8, bool)> + 'a {
-    packet.task_packet_loans(bytes, TaskPacketKind::Position).map(move |loan| {
-        (&types[loan.layout], loan.base as *mut u8, loan.access == Access::InOut)
-    })
-}
-
 pub(super) struct InputCompletionWrites {
     input_type:usize,
     output_base:usize,
@@ -187,10 +177,6 @@ fn cpu_storage(data: &ResidentData) -> Option<(&Ty, u32, u32, *const u32)> {
         ResidentData::CpuBorrow(data) => Some((data.layout(), data.stride, data.count, data.pointer.cast_const())),
         ResidentData::Gpu(_) => None,
     }
-}
-
-unsafe fn gather(frame: &Frame, ty: &Ty, value: *const u8, selected: &mut Selection, shared: bool) -> Result<()> {
-    unsafe { gather_value(&frame.data.datasets,ty,value,selected,shared,ptr::null()) }
 }
 
 unsafe fn gather_value(
@@ -225,20 +211,6 @@ unsafe fn gather_value(
     unsafe { ty.walk_task_payload(value, visited, dataset) }
 }
 
-enum DatasetBase {
-    Address(*const u8),
-    Frame(usize),
-}
-
-struct DatasetLoan<'a> {
-    base: DatasetBase,
-    element: &'a Ty,
-    access: Access,
-    count: usize,
-    stride: usize,
-    offset: usize,
-}
-
 fn require_task_cpu(datasets: &[Option<ResidentData>], slot: usize) -> Result<()> {
     if !matches!(datasets[slot], Some(ResidentData::Cpu(_) | ResidentData::CpuBorrow(_))) {
         return Err(error("CPU task read requires CPU storage"));
@@ -246,71 +218,42 @@ fn require_task_cpu(datasets: &[Option<ResidentData>], slot: usize) -> Result<()
     Ok(())
 }
 
-impl DatasetLoan<'_> {
-    fn require_cpu(&self, frame: &Frame) -> Result<()> {
-        if let DatasetBase::Frame(slot) = self.base {
-            require_task_cpu(&frame.data.datasets, slot)?;
-        }
+struct TaskInputs<'a> {
+    source: &'a mut Frame,
+    destination: &'a mut DomainBindings<Option<ResidentData>>,
+    borrowed: Selection,
+    owned: &'a mut Selection,
+}
+
+impl TaskInputAccess for TaskInputs<'_> {
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn gather(&mut self, position: TaskResultPosition, shared: bool) -> Result<()> {
+        let (ty, address) = unsafe { position.parts() };
+        let selected = if shared { &mut self.borrowed } else { &mut *self.owned };
+        unsafe { gather_value(&self.source.data.datasets,ty,address,selected,shared,ptr::null()) }
+    }
+
+    fn lend(&mut self, slot: usize, writable: bool) -> Result<()> {
+        require_task_cpu(&self.source.data.datasets,slot)?;
+        self.borrowed.select(slot,writable);
         Ok(())
     }
 
-    fn elements(&self, datasets: &mut [Option<ResidentData>]) -> impl Iterator<Item = *const u8> + use<> {
-        let base = match self.base {
-            DatasetBase::Address(address) => address,
-            DatasetBase::Frame(slot) if self.access.writes() => {
-                datasets[slot].as_mut().unwrap().storage_address() as usize as *const u8
-            }
-            DatasetBase::Frame(slot) => {
-                let (_, _, _, pointer) = datasets[slot].as_ref().and_then(cpu_storage).unwrap();
-                pointer.cast()
-            }
-        };
-        let offset = self.offset;
-        let stride = self.stride;
-        (0..self.count).map(move |index| base.wrapping_add(offset + index * stride))
-    }
-}
-
-fn dataset_loans<'a>(packet: &'a Ty, bytes: &'a [u8]) -> impl Iterator<Item = DatasetLoan<'a>> + 'a {
-    packet.task_packet_loans(bytes, TaskPacketKind::Dataset).map(move |loan| {
-        let base = if loan.address {
-            DatasetBase::Address(loan.base as *const u8)
+    fn row_base(&mut self, slot: usize, writable: bool) -> *const u8 {
+        let storage = &mut self.source.data.datasets[slot];
+        if writable {
+            storage.as_mut().unwrap().storage_address() as usize as *const u8
         } else {
-            DatasetBase::Frame(loan.base)
-        };
-        DatasetLoan {
-            base, element: &packet.arguments[loan.layout], access: loan.access,
-            count: loan.count, stride: loan.stride, offset: loan.offset,
+            let (_,_,_,pointer) = storage.as_ref().and_then(cpu_storage).unwrap();
+            pointer.cast()
         }
-    })
-}
+    }
 
-fn bind_borrowed_inputs(
-    source: &mut Frame, destination: &mut DomainBindings<Option<ResidentData>>,
-    layout: &Ty, bytes: &[u8], owned: &mut Selection,
-) -> Result<()> {
-    let mut borrowed = Selection::default();
-    for loan in dataset_loans(layout, bytes) {
-        loan.require_cpu(source)?;
-        if let DatasetBase::Frame(root) = loan.base {
-            borrowed.select(root, loan.access.writes());
-        }
-        if loan.access.reads() && loan.count != 0 && loan.element.contains_dataset() {
-            let shared = loan.access == Access::Read;
-            let selection = if shared { &mut borrowed } else { &mut *owned };
-            for address in loan.elements(&mut source.data.datasets) {
-                // The outer rows stay with the caller. Their child handle words
-                // are stable addresses for the original Frame transfer.
-                unsafe { gather(source, loan.element, address, selection, shared)? };
-            }
-        }
-    }
-    for (name, offset, field) in &layout.fields {
-        if name.starts_with(Ty::TASK_READ_FIELD_PREFIX) {
-            unsafe { gather(source, field, bytes.as_ptr().add(*offset as usize), &mut borrowed, true)? };
-        }
-    }
-    if borrowed.span != 0 {
+    fn install(&mut self) -> Result<()> {
+        let borrowed = std::mem::take(&mut self.borrowed);
+        let Self { source,destination,.. } = self;
+        if borrowed.span == 0 { return Ok(()); }
         // Borrowed element storage keeps the caller's nested handle numbers.
         destination.datasets.try_reserve(borrowed.span)?;
         destination.datasets.resize_with(borrowed.span,||None);
@@ -328,8 +271,8 @@ fn bind_borrowed_inputs(
             }));
         }
         source.data.domains.borrow_task_into(&mut destination.domains, |slot| borrowed.contains(slot));
+        Ok(())
     }
-    Ok(())
 }
 
 /// Every recorded word stays live through this Frame handoff. Reserve before rewriting any word.
@@ -374,13 +317,10 @@ impl Work {
         let error = self.cleanup.map_or(error, |cleanup| unsafe {
             cleanup(frame, self.output.as_ptr(), self.input.as_ptr(), error, u32::from(status.is_null()))
         });
-        let types = &frame.definitions.types;
-        let input_type = &types[self.result_type - 1];
-        for (ty, address, _) in positions(types, input_type, &self.input) {
-            if ty.contains_dataset() {
-                unsafe { abi::consumed(error, address as usize, ty.size as usize) };
-            }
-        }
+        let packet = TaskPacket {
+            types: &frame.definitions.types, input_type: self.result_type - 1, input: &self.input,
+        };
+        unsafe { packet.retire(|ty,address| abi::consumed(error,address as usize,ty.size as usize)); }
         if let Some(completions)=&frame.task_completion_writes {
             completions.consumed(error);
         }
@@ -434,7 +374,7 @@ unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut 
     let frame = work.frame.as_mut().unwrap();
     let status = unsafe { (work.entry)(frame, work.input.as_ptr(), work.output.as_mut_ptr()) };
     let mut selected = Selection::default();
-    let packet = TaskResultPacket {
+    let packet = TaskPacket {
         types: &frame.definitions.types, input_type: work.result_type - 1, input: &work.input,
     };
     let nested = frame.task_completion_writes.as_ref().map_or(&[][..], |writes| writes.positions.as_slice());
@@ -516,17 +456,14 @@ pub(super) unsafe fn submit(frame:&mut Frame,owner:*mut c_void,preparation:*mut 
     }
     let work=&mut task.work;
     let worker=work.frame.as_mut().unwrap();
-    let types = &worker.definitions.types;
-    let input_type = &types[work.result_type - 1];
     let mut selected=Selection::default();
-    bind_borrowed_inputs(frame, &mut worker.data, input_type, &work.input, &mut selected)?;
-    unsafe {
-        gather(frame,input_type,work.input.as_mut_ptr(),&mut selected,false)?;
-        for (ty,address,inout) in positions(types,input_type,&work.input) {
-            if inout { gather(frame,ty,address,&mut selected,false)?; }
-        }
-        transfer(frame,worker,selected)?;
+    {
+        let mut inputs = TaskInputs {
+            source: frame, destination: &mut worker.data, borrowed: Selection::default(), owned: &mut selected,
+        };
+        unsafe { TaskPacket::bind(&worker.definitions.types,work.result_type-1,&mut work.input,&mut inputs)?; }
     }
+    unsafe { transfer(frame,worker,selected)?; }
     let task=Box::into_raw(task);
     unsafe { (*ptr::addr_of!((*task).handle)).as_ref().unwrap().submit() };
     Ok(())
@@ -547,7 +484,7 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
                         let layout=frame.definitions.types[completions.input_type].arguments.last().unwrap();
                         if layout.matches_task_completion(completions.output_base as *const u8, completion) {
                             if status.is_null() {
-                                let packet = TaskResultPacket {
+                                let packet = TaskPacket {
                                     types: &worker.definitions.types, input_type: work.result_type - 1, input: &work.input,
                                 };
                                 unsafe { packet.record(&work.output, &mut completions.positions); }

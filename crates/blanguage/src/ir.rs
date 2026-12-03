@@ -1591,23 +1591,6 @@ pub struct TaskPayloadElements<'a> {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-#[repr(u32)]
-pub enum TaskPacketKind { Position, Dataset }
-
-#[doc(hidden)]
-pub struct TaskPacketLoan {
-    pub layout: usize,
-    pub ready: Option<usize>,
-    pub base: usize,
-    pub address: bool,
-    pub access: Access,
-    pub count: usize,
-    pub stride: usize,
-    pub offset: usize,
-}
-
-#[doc(hidden)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TaskResultPosition {
@@ -1636,13 +1619,38 @@ pub trait TaskResultAccess {
 }
 
 #[doc(hidden)]
-pub struct TaskResultPacket<'a> {
+pub struct TaskPacket<'a> {
     pub types: &'a [Ty],
     pub input_type: usize,
     pub input: &'a [u8],
 }
 
-impl TaskResultPacket<'_> {
+#[doc(hidden)]
+pub trait TaskInputAccess {
+    type Error;
+    fn gather(&mut self, position: TaskResultPosition, shared: bool) -> Result<(), Self::Error>;
+    fn lend(&mut self, slot: usize, writable: bool) -> Result<(), Self::Error>;
+    fn row_base(&mut self, slot: usize, writable: bool) -> *const u8;
+    fn install(&mut self) -> Result<(), Self::Error>;
+}
+
+impl TaskPacket<'_> {
+    /// # Safety
+    /// The input matches the generated task layout. The caller owns this
+    /// storage and each resource lent by the binding through its handoff.
+    pub unsafe fn bind<A: TaskInputAccess>(
+        types: &[Ty], input_type: usize, input: &mut [u8], access: &mut A,
+    ) -> Result<(), A::Error> {
+        unsafe { properties::bind_task_inputs(types, input_type, input, access) }
+    }
+
+    /// # Safety
+    /// This packet belongs to the work whose input references are being
+    /// retired. Its original Definitions must stay alive during retirement.
+    pub unsafe fn retire(self, consumed: impl FnMut(&Ty, *mut u8)) {
+        unsafe { properties::retire_task_inputs(self, consumed) }
+    }
+
     /// # Safety
     /// Input, output and nested positions must belong to the completed work
     /// Frame. The selected data and its layout must outlive the handoff.
@@ -1696,13 +1704,6 @@ impl Ty {
     #[doc(hidden)]
     pub unsafe fn publish_task_completion(output: *mut u8, result: &[u8], error: *const c_void) {
         unsafe { properties::publish_task_completion(output, result, error) }
-    }
-
-    #[doc(hidden)]
-    pub fn task_packet_loans<'a>(&'a self, bytes: &'a [u8], kind: TaskPacketKind)
-        -> impl Iterator<Item = TaskPacketLoan> + 'a
-    {
-        properties::task_packet_loans(self, bytes, kind)
     }
 
     /// Walk the active dataset handles of a task value and its CPU elements.
