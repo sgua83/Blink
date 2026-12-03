@@ -1049,6 +1049,66 @@ address execution_argument_word(address words, usize index) on cpu {
     return unsafe_address(address_bits(words) + index * 4u64);
 }
 
+// Resource-call Value is the C ABI tag followed by its aligned scalar union.
+struct ResourceValue { u32 scalar; u64 payload; };
+
+address resource_value_payload(address value) on cpu {
+    // The payload is a C union, so its address has no single scalar type.
+    return unsafe_address(address_bits(value) + size_of<u64>());
+}
+
+extern "C" ExecutionArgumentScalar read_execution_value(address value) on cpu {
+    let scalar = unsafe_position<ResourceValue>(value).scalar;
+    let payload = resource_value_payload(value);
+    let width = scalar_storage_bits(scalar) / 8;
+    u64 bits = 0u64;
+    if (scalar == u32(BuiltinScalar::Bool) || width == 1) {
+        bits = u64(unsafe_position<u8>(payload));
+    } else if (width == 2) {
+        bits = u64(unsafe_position<u16>(payload));
+    } else if (width == 4) {
+        bits = u64(unsafe_position<u32>(payload));
+    } else {
+        bits = unsafe_position<u64>(payload);
+    }
+    return ExecutionArgumentScalar(bits, scalar, width);
+}
+
+u64 read_packed_value(address data, u32 width) on cpu {
+    u64 bits = 0u64;
+    for (byte in 0..width) {
+        let source = unsafe_address(address_bits(data) + u64(byte));
+        bits = bits | (u64(unsafe_position<u8>(source)) << (u64(byte) * 8u64));
+    }
+    return bits;
+}
+
+extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu
+    requires nonzero(layout.field) {
+    usize index = 0u64;
+    while (index < layout.count) {
+        let field = layout.field(layout.fields, index);
+        let target = unsafe_address(address_bits(output) + index * size_of<ResourceValue>());
+        let source = unsafe_address(address_bits(data) + u64(field.offset));
+        let width = scalar_storage_bits(field.scalar) / 8;
+        let payload = resource_value_payload(target);
+        let bits = read_packed_value(source, width);
+        unsafe_position<ResourceValue>(target).scalar = field.scalar;
+        if (field.scalar == u32(BuiltinScalar::Bool)) {
+            unsafe_position<u8>(payload) = bits != 0u64 ? u8(1) : u8(0);
+        } else if (width == 1) {
+            unsafe_position<u8>(payload) = u8(bits);
+        } else if (width == 2) {
+            unsafe_position<u16>(payload) = u16(bits);
+        } else if (width == 4) {
+            unsafe_position<u32>(payload) = u32(bits);
+        } else {
+            unsafe_position<u64>(payload) = bits;
+        }
+        index += 1u64;
+    }
+}
+
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu {
     usize index = offset / 4u64;
     let word = execution_argument_word(words, index);
@@ -1093,11 +1153,11 @@ bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits,
     return false;
 }
 
-extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, usize values,
+extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
     requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
-    requires nonzero(host.field) requires nonzero(host.value) requires nonzero(host.range) requires nonzero(host.interval) {
+    requires nonzero(host.field) requires nonzero(host.range) requires nonzero(host.interval) {
     if (shapes != layout.datasets) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
     let words = host.allocate(context, u64(layout.bytes) / 4u64);
     usize index = 0u64;
@@ -1141,7 +1201,7 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
         expected += host.uniform(context, index).components;
         index += 1u64;
     }
-    if (values != expected) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformCount, expected); }
+    if (values.count != expected) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformCount, expected); }
     usize value = 0u64;
     index = 0u64;
     while (index < layout.uniforms) {
@@ -1152,7 +1212,7 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
         usize component = 0u64;
         while (component < uniform.components) {
             let field = host.field(context, index, component);
-            let actual = host.value(context, value);
+            let actual = read_execution_value(span_item(values, value));
             if (actual.scalar != field.scalar) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
             while (requested < uniform.ranges && requirement.component == component) {
                 if (!runtime_uniform_contains(requirement, actual.bits ^ field.bias, host.interval)) {

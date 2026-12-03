@@ -127,35 +127,38 @@ unsafe fn copy_fields(layout: &BufferLayout, records: usize, source: *const u8, 
     }
 }
 
+#[repr(C)]
+struct PackedValueField { scalar: u32, offset: u32 }
+
+#[repr(C)]
+struct PackedValueLayout {
+    fields: *const c_void,
+    count: usize,
+    field: unsafe extern "C" fn(*const c_void, usize) -> PackedValueField,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::encode_packed_uniform"]
+    fn encode_packed_uniform(data: *const c_void, layout: PackedValueLayout, output: *mut Value);
+}
+
 /// 将一个已打包 uniform 的真实字段转换为原生 Rust 调用参数，跳过布局填充。
 ///
 /// # Safety
 /// data 指向生成接口所声明的、字段已初始化的 uniform 类型。
 pub unsafe fn uniform_values(data: *const c_void, ty: &blanguage::ir::Ty) -> Vec<Value> {
-    ty.components
-        .iter()
-        .map(|&(scalar, offset)| {
-            let address = unsafe { data.cast::<u8>().add(offset as usize) };
-            let bits = match scalar.size() {
-                1 => u64::from(unsafe { address.read() }),
-                2 => u64::from(unsafe { address.cast::<u16>().read_unaligned() }),
-                4 => u64::from(unsafe { address.cast::<u32>().read_unaligned() }),
-                _ => unsafe { address.cast::<u64>().read_unaligned() },
-            };
-            match scalar {
-                Scalar::F32 => Value::F32(f32::from_bits(bits as u32)), Scalar::F64 => Value::F64(f64::from_bits(bits)),
-                Scalar::U32 => Value::U32(bits as u32),
-                Scalar::I32 => Value::I32(bits as i32),
-                Scalar::Bool => Value::Bool(bits != 0),
-                Scalar::U64 => Value::U64(bits),
-                Scalar::I64 => Value::I64(bits as i64),
-                Scalar::U8 => Value::U8(bits as u8),
-                Scalar::I8 => Value::I8(bits as i8),
-                Scalar::U16 => Value::U16(bits as u16),
-                Scalar::I16 => Value::I16(bits as i16),
-            }
-        })
-        .collect()
+    unsafe extern "C" fn field(fields: *const c_void, index: usize) -> PackedValueField {
+        let (scalar, offset) = unsafe { *fields.cast::<(Scalar, u32)>().add(index) };
+        PackedValueField { scalar: scalar as u32, offset }
+    }
+    let fields = &ty.components;
+    let mut values = Vec::with_capacity(fields.len());
+    let layout = PackedValueLayout { fields: fields.as_ptr().cast(), count: fields.len(), field };
+    unsafe {
+        encode_packed_uniform(data, layout, values.as_mut_ptr());
+        values.set_len(fields.len());
+    }
+    values
 }
 
 /// 交回0成功或-1失败；可选UTF-8缓冲容量包含结尾NUL。

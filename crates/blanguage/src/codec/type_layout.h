@@ -258,6 +258,13 @@ struct ExecutionArgumentField { u32 scalar; u32 offset; u64 bias; };
 struct ExecutionArgumentRange { usize component; address intervals; usize count; };
 struct ExecutionArgumentInterval { u64 lower; u64 upper; };
 struct ExecutionArgumentScalar { u64 bits; u32 scalar; u32 size; };
+struct PackedValueField { u32 scalar; u32 offset; };
+struct PackedValueLayout {
+    address fields; usize count; cfn<PackedValueField,address,usize> ensures memory(read) field;
+};
+extern "C" ExecutionArgumentScalar read_execution_value(address value) on cpu;
+extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu
+    requires nonzero(layout.field);
 struct LengthPair { u64 left; u64 right; };
 struct ExecutionArgumentHost {
     cfn<address,address,usize> allocate;
@@ -267,14 +274,13 @@ struct ExecutionArgumentHost {
     cfn<ExecutionArgumentInput,address> input;
     cfn<ExecutionArgumentUniform,address,usize> uniform;
     cfn<ExecutionArgumentField,address,usize,usize> field;
-    cfn<ExecutionArgumentScalar,address,usize> value;
     cfn<ExecutionArgumentRange,address,usize,usize> range;
     cfn<ExecutionArgumentInterval,address,usize> interval;
 };
 struct ExecutionArgumentResult { ExecutionArgumentStatus status; usize index; };
-extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, usize values,
+extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
     requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
     requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
-    requires nonzero(host.field) requires nonzero(host.value) requires nonzero(host.range) requires nonzero(host.interval);
+    requires nonzero(host.field) requires nonzero(host.range) requires nonzero(host.interval);
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu;

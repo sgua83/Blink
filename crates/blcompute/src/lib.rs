@@ -9,7 +9,7 @@ mod views;
 pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMip, TextureMip3D, TextureTexels};
 pub mod vulkan;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
-use blanguage::ir::{ExecutionPlan, ProgramInterface, Scalar, Ty};
+use blanguage::ir::{ExecutionPlan, ProgramInterface, Ty};
 use std::ffi::c_void;
 pub use views::{DatasetView, ReadDataset, ViewBinding};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -31,49 +31,6 @@ pub enum Value {
     I8(i8) = blanguage::resource::I8,
     U16(u16) = blanguage::resource::U16,
     I16(i16) = blanguage::resource::I16,
-}
-impl Value {
-    fn scalar(self) -> Scalar {
-        match self {
-            Self::F32(_) => Scalar::F32,
-            Self::U32(_) => Scalar::U32,
-            Self::I32(_) => Scalar::I32,
-            Self::Bool(_) => Scalar::Bool,
-            Self::U64(_) => Scalar::U64,
-            Self::I64(_) => Scalar::I64, Self::F64(_) => Scalar::F64,
-            Self::U8(_) => Scalar::U8,
-            Self::I8(_) => Scalar::I8,
-            Self::U16(_) => Scalar::U16,
-            Self::I16(_) => Scalar::I16,
-        }
-    }
-    fn bits(self) -> u64 {
-        match self {
-            Self::F32(v) => u64::from(v.to_bits()),
-            Self::U32(v) => u64::from(v),
-            Self::I32(v) => u64::from(v as u32),
-            Self::Bool(v) => u64::from(v),
-            Self::U64(v) => v,
-            Self::I64(v) => v as u64, Self::F64(v) => v.to_bits(),
-            Self::U8(v) => u64::from(v),
-            Self::I8(v) => u64::from(v as u8),
-            Self::U16(v) => u64::from(v),
-            Self::I16(v) => u64::from(v as u16),
-        }
-    }
-    fn execution_scalar(self) -> ExecutionArgumentScalar {
-        let scalar = self.scalar();
-        ExecutionArgumentScalar { bits: self.bits(), scalar: scalar as u32, size: scalar.size() }
-    }
-
-    fn write_words(self, words: &mut [u32], offset: usize) {
-        let value = self.execution_scalar();
-        let first = offset / 4;
-        let count = if value.size == 8 { 2 } else { 1 };
-        let words = &mut words[first..first + count];
-        unsafe { write_execution_scalar(words.as_mut_ptr(), offset % 4, value) };
-    }
-
 }
 fn disk_file_length(input: &std::fs::File) -> std::io::Result<Option<u64>> {
     #[cfg(windows)]
@@ -418,11 +375,17 @@ impl Dataset {
         let (offset, ty) = self.ty
             .field_at(name, &self.words[start / 4..(start + stride).div_ceil(4)])
             .ok_or_else(|| error(format!("未知或未激活的字段 {name}")))?;
-        let scalar = value.scalar();
-        if ty.components.as_slice() != [(scalar, 0)] || ty.size != scalar.size() {
+        let value = unsafe { read_execution_value(&value) };
+        if !matches!(ty.components.as_slice(), [(scalar, 0)] if *scalar as u32 == value.scalar)
+            || ty.size != value.size
+        {
             return Err(error(format!("字段 {name} 的标量类型与值不匹配")));
         }
-        value.write_words(&mut self.words, start + offset as usize);
+        let byte = start + offset as usize;
+        let first = byte / 4;
+        let count = if value.size == 8 { 2 } else { 1 };
+        let words = &mut self.words[first..first + count];
+        unsafe { write_execution_scalar(words.as_mut_ptr(), byte % 4, value) };
         Ok(())
     }
 }
@@ -472,6 +435,9 @@ struct ExecutionArgumentInterval { lower: u64, upper: u64 }
 struct ExecutionArgumentScalar { bits: u64, scalar: u32, size: u32 }
 
 #[repr(C)]
+struct ExecutionValueSpan { data: *const Value, count: usize, stride: usize }
+
+#[repr(C)]
 struct ExecutionArgumentHost {
     allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u32,
     shape: unsafe extern "C" fn(*mut c_void, usize) -> ExecutionArgumentShape,
@@ -480,7 +446,6 @@ struct ExecutionArgumentHost {
     input: unsafe extern "C" fn(*mut c_void) -> ExecutionArgumentInput,
     uniform: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentUniform,
     field: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentField,
-    value: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentScalar,
     range: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentRange,
     interval: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentInterval,
 }
@@ -498,9 +463,11 @@ struct ExecutionArgumentResult { status: ExecutionArgumentStatus, index: usize }
 unsafe extern "C" {
     #[link_name = "codec.type_layout::prepare_execution_arguments"]
     fn prepare_execution_arguments(
-        layout: ExecutionArgumentLayout, shapes: usize, values: usize,
+        layout: ExecutionArgumentLayout, shapes: usize, values: ExecutionValueSpan,
         context: *mut c_void, host: ExecutionArgumentHost,
     ) -> ExecutionArgumentResult;
+    #[link_name = "codec.type_layout::read_execution_value"]
+    fn read_execution_value(value: *const Value) -> ExecutionArgumentScalar;
     #[link_name = "codec.type_layout::write_execution_scalar"]
     fn write_execution_scalar(words: *mut u32, offset: usize, value: ExecutionArgumentScalar);
 }
@@ -508,7 +475,6 @@ unsafe extern "C" {
 struct ExecutionArguments<'p, I> {
     program: &'p ExecutionPlan,
     shapes: I,
-    values: &'p [Value],
     words: Vec<u32>,
     inputs: Option<std::collections::btree_set::Iter<'p, (usize, u32)>>,
 }
@@ -516,7 +482,7 @@ struct ExecutionArguments<'p, I> {
 impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArguments<'_, I> {
     const HOST: ExecutionArgumentHost = ExecutionArgumentHost {
         allocate: Self::allocate, shape: Self::shape, relation: Self::relation, stage: Self::stage,
-        input: Self::input, uniform: Self::uniform, field: Self::field, value: Self::value,
+        input: Self::input, uniform: Self::uniform, field: Self::field,
         range: Self::range, interval: Self::interval,
     };
 
@@ -600,11 +566,6 @@ impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArgum
         let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
         ExecutionArgumentInterval { lower, upper }
     }
-
-    unsafe extern "C" fn value(context: *const c_void, index: usize) -> ExecutionArgumentScalar {
-        let state = unsafe { &*context.cast::<Self>() };
-        state.values[index].execution_scalar()
-    }
 }
 
 pub(crate) fn arguments<'a, I>(program: &ExecutionPlan, shapes: I, values: &[Value]) -> Result<Vec<u32>>
@@ -617,11 +578,12 @@ where
         datasets: program.buffers().len(), relations: program.length_requirements().len(),
         stages: program.stages().len(), uniforms: program.uniforms().len(), bytes: program.uniform_bytes(),
     };
+    let uniforms = ExecutionValueSpan { data: values.as_ptr(), count: values.len(), stride: std::mem::size_of::<Value>() };
     let count = shapes.len();
-    let mut input = ExecutionArguments { program, shapes, values, words: Vec::new(), inputs: None };
+    let mut input = ExecutionArguments { program, shapes, words: Vec::new(), inputs: None };
     // The original compiler plan supplies the word layout. The call owns the zeroed buffer until it returns.
     let result = unsafe {
-        prepare_execution_arguments(layout, count, values.len(), std::ptr::from_mut(&mut input).cast(),
+        prepare_execution_arguments(layout, count, uniforms, std::ptr::from_mut(&mut input).cast(),
             ExecutionArguments::<I>::HOST)
     };
     let index = result.index;
