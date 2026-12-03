@@ -1,24 +1,9 @@
 //! The original Value supplies fields, and the original Proof owns each result.
 use super::*;
-use std::{ffi::c_void, mem::{offset_of, size_of}, ptr::{self, NonNull}};
-
-type Slot = *mut c_void;
+use std::{mem::{offset_of, size_of}, ptr::{self, NonNull}};
 
 #[repr(u32)]
 enum CaptureKind { Full, Selected, Append, Returned, Projected }
-
-#[repr(u32)]
-enum Storage { Project = 1, ProjectAddress = 2 }
-
-#[repr(u32)]
-enum Preparation { Preserve, AlignAddresses }
-
-#[repr(C)]
-struct Capture<'a> {
-    value: &'a Value,
-    views: &'a mut Vec<view::Borrow>,
-    addresses: &'a mut Vec<Option<address::Identity>>,
-}
 
 #[repr(C)]
 struct Source {
@@ -68,48 +53,39 @@ struct Input {
     output_ranges: *mut ProofRanges,
     output_nonzero: *mut ProofNonzero,
     output_domains: *mut ProofDomains,
+    source_views: *const ProofViews,
+    source_addresses: *const ProofAddresses,
+    output_views: *mut ProofViews,
+    output_addresses: *mut ProofAddresses,
     indices: *const usize,
     selected_count: usize,
     selected_width: usize,
-    source_addresses: u32,
-    output_addresses: u32,
 }
 
 #[repr(C)]
 struct Host {
-    prepare: unsafe extern "C" fn(Slot, Preparation, usize),
-    storage: unsafe extern "C" fn(Slot, usize, Storage),
+    views: OwnedRows,
+    addresses: OwnedRows,
+    storage: unsafe extern "C" fn(*const Proof, usize, *mut view::Borrow, *mut Option<address::Identity>),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::capture_value_condition"]
     fn capture_condition(source: Source, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
-    fn capture(context: Slot, input: Input, kind: CaptureKind, host: Host);
+    fn capture(source: *const Proof, input: Input, kind: CaptureKind, host: Host);
 }
 
 pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {
     unsafe { capture_condition(Source::borrow(value), component) }.map(SharedCondition)
 }
 
-unsafe extern "C" fn prepare(context: Slot, mode: Preparation, count: usize) {
-    let state = unsafe { &mut *context.cast::<Capture<'_>>() };
-    let original = &state.value.proof;
-    match mode {
-        Preparation::AlignAddresses => state.addresses.resize_with(count, || None),
-        Preparation::Preserve => {
-            state.views.clone_from(&original.views);
-            state.addresses.clone_from(&original.addresses);
-        }
-    }
-}
-
-unsafe extern "C" fn storage(context: Slot, component: usize, mode: Storage) {
-    let state = unsafe { &mut *context.cast::<Capture<'_>>() };
-    let value = state.value;
-    state.views.push(value.proof.view_borrow(component));
-    if matches!(mode, Storage::ProjectAddress) {
-        state.addresses.push(value.proof.addresses.get(component).cloned().flatten());
+unsafe extern "C" fn storage(source: *const Proof, component: usize, view: *mut view::Borrow,
+    address: *mut Option<address::Identity>) {
+    let source = unsafe { &*source };
+    unsafe { view.write(source.view_borrow(component)) };
+    if !address.is_null() {
+        unsafe { address.write(source.addresses.get(component).cloned().flatten()) };
     }
 }
 
@@ -121,14 +97,17 @@ fn write(value: &Value, output: &mut Proof, kind: CaptureKind, indices: &[usize]
         output_ranges: &mut output.ranges,
         output_nonzero: &mut output.nonzero,
         output_domains: &mut output.domains,
+        source_views: &value.proof.views,
+        source_addresses: &value.proof.addresses,
+        output_views: &mut output.views,
+        output_addresses: &mut output.addresses,
         indices: indices.as_ptr(),
         selected_count: indices.len(),
         selected_width: width,
-        source_addresses: u32::from(!value.proof.addresses.is_empty()),
-        output_addresses: u32::from(!output.addresses.is_empty()),
     };
-    let mut state = Capture { value, views: &mut output.views, addresses: &mut output.addresses };
-    unsafe { capture(ptr::from_mut(&mut state).cast(), input, kind, Host { prepare, storage }) };
+    let host = Host { views: OwnedRows::of::<view::Borrow>(),
+        addresses: OwnedRows::of::<Option<address::Identity>>(), storage };
+    unsafe { capture(&value.proof, input, kind, host) };
 }
 
 pub(super) fn full(value: &Value) -> Proof {
@@ -169,17 +148,15 @@ struct CastInput {
     domains: *mut ProofDomains,
 }
 
-type Addresses = Vec<Option<address::Identity>>;
-
 unsafe extern "C" {
     #[link_name = "bootstrap.value_proof_capture::cast_value_proof"]
-    fn cast_proof(addresses: *mut Addresses, input: CastInput, target: u32,
-        clear_address: unsafe extern "C" fn(*mut Addresses, usize));
+    fn cast_proof(addresses: *mut ProofAddresses, input: CastInput, target: u32,
+        clear_address: unsafe extern "C" fn(*mut ProofAddresses, usize));
     #[link_name = "bootstrap.value_proof_capture::bitcast_value_proof"]
     fn bitcast_proof(source: Source, target: u32, output: &mut ProofRanges);
 }
 
-unsafe extern "C" fn clear_cast_address(addresses: *mut Addresses, component: usize) {
+unsafe extern "C" fn clear_cast_address(addresses: *mut ProofAddresses, component: usize) {
     let addresses = unsafe { &mut *addresses };
     if let Some(address) = addresses.get_mut(component) {
         *address = None;

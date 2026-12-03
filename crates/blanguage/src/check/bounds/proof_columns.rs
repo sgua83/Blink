@@ -1,25 +1,53 @@
 //! Typed borrows of the original proof facts held by Blink.
-use super::Domains;
+use super::{Domains, address, view};
 use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
 use std::{ffi::c_void, mem::{ManuallyDrop, size_of}, ops::{Deref, DerefMut}, ptr, slice};
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
-pub(super) enum Kind { Nonzero, Domains }
+pub(in crate::check) enum Kind { Nonzero, Domains }
 
 // Each implementation matches the native layout and ownership of its kind.
-pub(super) unsafe trait ProofColumnElement: Native + Send + Sync {
-    const KIND: Kind;
+pub(in crate::check) unsafe trait ProofColumnElement: Native + Default + Clone + Send + Sync {
+    const NATIVE_KIND: Option<Kind> = None;
 }
 
-unsafe impl ProofColumnElement for bool { const KIND: Kind = Kind::Nonzero; }
-unsafe impl ProofColumnElement for Domains { const KIND: Kind = Kind::Domains; }
+unsafe impl ProofColumnElement for bool { const NATIVE_KIND: Option<Kind> = Some(Kind::Nonzero); }
+unsafe impl ProofColumnElement for Domains { const NATIVE_KIND: Option<Kind> = Some(Kind::Domains); }
+unsafe impl ProofColumnElement for view::Borrow {}
+unsafe impl ProofColumnElement for Option<address::Identity> {}
 
 pub(super) type ProofNonzero = ProofColumn<bool>;
 pub(super) type ProofDomains = ProofColumn<Domains>;
+pub(super) type ProofViews = ProofColumn<view::Borrow>;
+pub(in crate::check) type ProofAddresses = ProofColumn<Option<address::Identity>>;
 
 #[repr(C)]
-pub(super) struct ProofColumn<T: ProofColumnElement> {
+#[derive(Clone, Copy)]
+pub(super) struct OwnedRows {
+    stride: usize,
+    empty: unsafe extern "C" fn(Slot),
+    copy: unsafe extern "C" fn(*const c_void, Slot),
+    drop: unsafe extern "C" fn(Slot),
+}
+
+impl OwnedRows {
+    pub(super) const fn of<T: ProofColumnElement>() -> Self {
+        unsafe extern "C" fn empty<T: Default>(slot: Slot) {
+            unsafe { slot.cast::<T>().write(T::default()) };
+        }
+        unsafe extern "C" fn copy<T: Clone>(source: *const c_void, slot: Slot) {
+            unsafe { slot.cast::<T>().write((&*source.cast::<T>()).clone()) };
+        }
+        unsafe extern "C" fn drop<T>(slot: Slot) {
+            unsafe { slot.cast::<T>().drop_in_place() };
+        }
+        Self { stride: size_of::<T>(), empty: empty::<T>, copy: copy::<T>, drop: drop::<T> }
+    }
+}
+
+#[repr(C)]
+pub(in crate::check) struct ProofColumn<T: ProofColumnElement> {
     rows: *mut T,
     count: usize,
     capacity: usize,
@@ -39,35 +67,60 @@ unsafe extern "C" {
     #[link_name = "bootstrap.proof_columns::proof_column_resize"]
     fn resize(owner: Slot, kind: Kind, width: usize) -> Slot;
     #[link_name = "bootstrap.proof_columns::proof_column_push"]
-    fn push(owner: Slot, kind: Kind, source: Slot);
+    fn push(owner: Slot, source: *const c_void, stride: usize);
     #[link_name = "bootstrap.proof_columns::proof_column_copy"]
     fn copy(source: *const c_void, output: Slot, kind: Kind);
     #[link_name = "bootstrap.proof_columns::proof_column_repeat"]
     fn repeat(output: Slot, kind: Kind, source: *const c_void, width: usize);
     #[link_name = "bootstrap.proof_columns::proof_column_clear"]
     fn clear(owner: Slot, kind: Kind);
+    #[link_name = "bootstrap.proof_columns::proof_owned_column_resize"]
+    fn resize_owned(owner: Slot, width: usize, rows: OwnedRows);
+    #[link_name = "bootstrap.proof_columns::proof_owned_column_copy"]
+    fn copy_owned(source: *const c_void, output: Slot, rows: OwnedRows);
+    #[link_name = "bootstrap.proof_columns::proof_owned_column_repeat"]
+    fn repeat_owned(output: Slot, source: *const c_void, width: usize, rows: OwnedRows);
+    #[link_name = "bootstrap.proof_columns::proof_owned_column_clear"]
+    fn clear_owned(owner: Slot, rows: OwnedRows);
 }
 
 impl<T: ProofColumnElement> ProofColumn<T> {
-    pub(super) fn with_capacity(width: usize) -> Self {
+    pub(in crate::check) fn with_capacity(width: usize) -> Self {
         let mut output = Self::default();
-        unsafe { reserve(contracts::slot(&mut output), width, size_of::<T>()) };
+        output.reserve(width);
         output
+    }
+
+    pub(in crate::check) fn reserve(&mut self, width: usize) {
+        unsafe { reserve(contracts::slot(self), width, size_of::<T>()) };
     }
 
     pub(super) fn repeated(value: &T, width: usize) -> Self {
         let mut output = Self::default();
-        unsafe { repeat(contracts::slot(&mut output), T::KIND, contracts::address(value), width) };
+        let target = contracts::slot(&mut output);
+        let source = contracts::address(value);
+        unsafe {
+            match T::NATIVE_KIND {
+                Some(kind) => repeat(target, kind, source, width),
+                None => repeat_owned(target, source, width, OwnedRows::of::<T>()),
+            }
+        };
         output
     }
 
     pub(super) fn resize_empty(&mut self, width: usize) {
-        unsafe { resize(contracts::slot(self), T::KIND, width) };
+        let owner = contracts::slot(self);
+        unsafe {
+            match T::NATIVE_KIND {
+                Some(kind) => { resize(owner, kind, width); }
+                None => resize_owned(owner, width, OwnedRows::of::<T>()),
+            }
+        };
     }
 
-    pub(super) fn push(&mut self, value: T) {
-        let mut moving = ManuallyDrop::new(value);
-        unsafe { push(contracts::slot(self), T::KIND, contracts::slot(&mut *moving)) };
+    pub(in crate::check) fn push(&mut self, value: T) {
+        let moving = ManuallyDrop::new(value);
+        unsafe { push(contracts::slot(self), contracts::address(&*moving), size_of::<T>()) };
     }
 }
 
@@ -90,14 +143,27 @@ impl<T: ProofColumnElement> Default for ProofColumn<T> {
 impl<T: ProofColumnElement> Clone for ProofColumn<T> {
     fn clone(&self) -> Self {
         let mut output = Self::default();
-        unsafe { copy(contracts::address(self), contracts::slot(&mut output), T::KIND) };
+        let source = contracts::address(self);
+        let target = contracts::slot(&mut output);
+        unsafe {
+            match T::NATIVE_KIND {
+                Some(kind) => copy(source, target, kind),
+                None => copy_owned(source, target, OwnedRows::of::<T>()),
+            }
+        };
         output
     }
 }
 
 impl<T: ProofColumnElement> Drop for ProofColumn<T> {
     fn drop(&mut self) {
-        unsafe { clear(contracts::slot(self), T::KIND) };
+        let owner = contracts::slot(self);
+        unsafe {
+            match T::NATIVE_KIND {
+                Some(kind) => clear(owner, kind),
+                None => clear_owned(owner, OwnedRows::of::<T>()),
+            }
+        };
     }
 }
 

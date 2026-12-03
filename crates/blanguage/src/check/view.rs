@@ -482,9 +482,8 @@ impl BorrowJoin<'_> {
     }
 }
 
-pub(super) fn join_borrow_components(left: &mut Vec<Borrow>, right: &[Borrow], width: usize,
+pub(super) fn join_borrow_components(left: &mut [Borrow], right: &[Borrow],
     condition: Option<&bounds::Condition>) {
-    left.resize_with(width, Borrow::default);
     BorrowJoin { left, right, empty: Borrow::default(), condition, paths: None }.join();
 }
 

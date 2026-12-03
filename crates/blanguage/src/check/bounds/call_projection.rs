@@ -457,7 +457,7 @@ unsafe extern "C" {
 }
 
 pub(super) fn addresses<P, F>(proof: &Proof, bindings: &P, priority: AddressPriority, transform: F)
-    -> Vec<Option<address::Identity>>
+    -> super::ProofAddresses
 where
     P: CallBindings,
     F: FnMut(&address::Identity) -> address::Identity,
@@ -466,7 +466,7 @@ where
         proof: &'a Proof,
         bindings: &'a P,
         transform: F,
-        output: Vec<Option<address::Identity>>,
+        output: super::ProofAddresses,
     }
     unsafe extern "C" fn original<P, F>(context: Slot, component: usize) -> *const address::Identity {
         let source = unsafe { &*context.cast::<Addresses<'_, P, F>>() };
@@ -487,12 +487,14 @@ where
             AddressSource::Bound => address.clone(),
             AddressSource::Original => (target.transform)(address),
         };
-        target.output.resize_with(target.output.len().max(component + 1), || None);
+        target.output.resize_empty(target.output.len().max(component + 1));
         target.output[component] = Some(identity);
     }
 
     let width = proof.addresses.len();
-    let mut context = Addresses { proof, bindings, transform, output: vec![None; width] };
+    let mut output = super::ProofAddresses::default();
+    output.resize_empty(width);
+    let mut context = Addresses { proof, bindings, transform, output };
     unsafe {
         select_proof_addresses(&proof.origins, width, priority, ptr::from_mut(&mut context).cast(),
             AddressHost { original: original::<P, F>, bound: bound::<P, F>, write: write::<P, F> });

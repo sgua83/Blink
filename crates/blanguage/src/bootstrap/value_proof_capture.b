@@ -75,7 +75,7 @@ extern "C" address capture_value_condition(ValueProofSource source,usize compone
     return build_captured_condition(source,component,scalar,input,capture_domain(source,component),capture_nonzero(source,component));
 }
 
-struct ValueCaptureOutput { address nonzero; address domains; };
+struct ValueCaptureOutput { address nonzero; address domains; address views; address addresses; };
 
 struct ValueCaptureState {
     address context;
@@ -169,9 +169,12 @@ void capture_row(ValueCaptureState state,usize row,usize component,CaptureStorag
         unsafe_position<u8>(capture_slot(state.output.nonzero,row,1u64))=u8(nonzero);
     }
     condition_slots_push(state.input.output_conditions,condition);
-    if(storage==CaptureStorage::Project||storage==CaptureStorage::ProjectAddress){
+    if(storage==CaptureStorage::Project){
         copy_capture_domain(capture_slot(state.output.domains,row,size_of<OrderedTree>()),domain);
-        state.host.storage(state.context,component,storage);
+        let view=capture_slot(state.output.views,row,state.host.views.stride);
+        let address_slot=state.output.addresses==address() ? address()
+            : capture_slot(state.output.addresses,row,state.host.addresses.stride);
+        state.host.storage(state.context,component,view,address_slot);
     }
 }
 
@@ -187,35 +190,42 @@ void capture_rows(ValueCaptureState state,usize count,bool selected,CaptureStora
 
 ValueCaptureOutput capture_output(ValueProofCapture input,usize nonzero,usize domains) on cpu {
     return ValueCaptureOutput(proof_column_tail(input.output_nonzero,nonzero,1u64),
-        proof_column_tail(input.output_domains,domains,size_of<OrderedTree>()));
+        proof_column_tail(input.output_domains,domains,size_of<OrderedTree>()),address(),address());
 }
 
 extern "C" void capture_value_proof(address context,ValueProofCapture input,
     ValueCaptureKind kind,ValueProofCaptureHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.storage) {
+    requires nonzero(host.storage) requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
+    requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop) {
     let source=input.source;
     let count=source.registers_count;
     let projected=kind==ValueCaptureKind::Projected;
     let selected=projected||(kind==ValueCaptureKind::Selected&&!complete_selection(input));
     if(selected||kind==ValueCaptureKind::Append){
         let width=selected ? input.selected_count : count;
-        let addresses=input.source_addresses!=0||(!selected&&input.output_addresses!=0);
+        let addresses=unsafe_position<ProofColumn>(input.source_addresses).count!=0u64
+            ||(!selected&&unsafe_position<ProofColumn>(input.output_addresses).count!=0u64);
         if(addresses&&!selected){
-            host.prepare(context,CapturePreparation::AlignAddresses,unsafe_position<OrderedTree>(input.output_origins).count);
+            proof_owned_column_resize(input.output_addresses,unsafe_position<OrderedTree>(input.output_origins).count,host.addresses);
         }
-        let storage=addresses ? CaptureStorage::ProjectAddress : CaptureStorage::Project;
-        let output=capture_output(input,width,width);
+        ValueCaptureOutput output=capture_output(input,width,width);
+        output.views=proof_column_tail(input.output_views,width,host.views.stride);
+        if(addresses){output.addresses=proof_column_tail(input.output_addresses,width,host.addresses.stride);}
         let ranges=proof_range_column_tail(input.output_ranges,width);
-        capture_rows(ValueCaptureState(context,input,ranges,output,host),width,selected,storage,projected);
+        capture_rows(ValueCaptureState(context,input,ranges,output,host),width,selected,CaptureStorage::Project,projected);
         proof_range_column_commit(input.output_ranges,width);
         proof_column_commit(input.output_nonzero,width);
         proof_column_commit(input.output_domains,width);
+        proof_column_commit(input.output_views,width);
+        if(addresses){proof_column_commit(input.output_addresses,width);}
         return;
     }
     let returned=kind==ValueCaptureKind::Returned;
     let range_count=returned ? source.range_count : count;
     let nonzero_count=returned ? source.nonzero_count : count;
-    host.prepare(context,CapturePreparation::Preserve,0u64);
+    proof_owned_column_copy(input.source_views,input.output_views,host.views);
+    proof_owned_column_copy(input.source_addresses,input.output_addresses,host.addresses);
     let output=capture_output(input,nonzero_count,source.domain_count);
     let ranges=proof_range_column_tail(input.output_ranges,range_count);
     copy_capture_domains(source,output.domains);

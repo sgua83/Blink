@@ -7,6 +7,7 @@ extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KER
 extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
 
 address proof_column_position(address rows, usize component, usize stride) on cpu {
     return unsafe_address(address_bits(rows) + component * stride);
@@ -75,15 +76,9 @@ extern "C" address proof_column_resize(address owner, ProofColumnKind kind, usiz
     return column.rows;
 }
 
-extern "C" void proof_column_push(address owner, ProofColumnKind kind, address source) on cpu {
-    let stride = kind == ProofColumnKind::Domains ? size_of<OrderedTree>() : size_of<u8>();
+extern "C" void proof_column_push(address owner, address source, usize stride) on cpu requires nonzero(stride) {
     let cell = proof_column_tail(owner, 1u64, stride);
-    if (kind == ProofColumnKind::Domains) {
-        unsafe_position<OrderedTree>(cell) = unsafe_position<OrderedTree>(source);
-        unsafe_position<OrderedTree>(source) = OrderedTree(address(), 0u64, 0u64, 0u64);
-    } else {
-        unsafe_position<u8>(cell) = unsafe_position<u8>(source);
-    }
+    RtlMoveMemory(cell, source, stride);
     proof_column_commit(owner, 1u64);
 }
 
@@ -121,5 +116,51 @@ extern "C" void proof_column_repeat(address output, ProofColumnKind kind, addres
 
 extern "C" void proof_column_clear(address owner, ProofColumnKind kind) on cpu {
     proof_column_resize(owner, kind, 0u64);
+    proof_column_release_storage(owner);
+}
+
+extern "C" void proof_owned_column_resize(address owner, usize width, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop) {
+    proof_column_reserve(owner, width, rows.stride);
+    let column = unsafe_position<ProofColumn>(owner);
+    usize at = width;
+    while (at < column.count) {
+        rows.drop(proof_column_position(column.rows, at, rows.stride));
+        at += 1u64;
+    }
+    at = column.count;
+    while (at < width) {
+        rows.empty(proof_column_position(column.rows, at, rows.stride));
+        at += 1u64;
+    }
+    unsafe_position<ProofColumn>(owner).count = width;
+}
+
+extern "C" void proof_owned_column_copy(address source, address output, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.copy) {
+    let column = unsafe_position<ProofColumn>(source);
+    let target = proof_column_tail(output, column.count, rows.stride);
+    usize at = 0u64;
+    while (at < column.count) {
+        rows.copy(proof_column_position(column.rows, at, rows.stride), proof_column_position(target, at, rows.stride));
+        at += 1u64;
+    }
+    proof_column_commit(output, column.count);
+}
+
+extern "C" void proof_owned_column_repeat(address output, address source, usize width, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.copy) {
+    let target = proof_column_tail(output, width, rows.stride);
+    usize at = 0u64;
+    while (at < width) {
+        rows.copy(source, proof_column_position(target, at, rows.stride));
+        at += 1u64;
+    }
+    proof_column_commit(output, width);
+}
+
+extern "C" void proof_owned_column_clear(address owner, ProofOwnedRows rows) on cpu
+    requires nonzero(rows.stride) requires nonzero(rows.empty) requires nonzero(rows.drop) {
+    proof_owned_column_resize(owner, 0u64, rows);
     proof_column_release_storage(owner);
 }

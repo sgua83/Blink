@@ -1,6 +1,6 @@
 //! CPU位置取址和解释共用原存储、权限、初始化及借用来源。
 use super::*;
-use bounds::origin_store::OriginList;
+use bounds::{ProofAddresses, origin_store::OriginList};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Layout {
@@ -1276,7 +1276,7 @@ struct AddressIdentityJoin<'a> {
     left: &'a [Option<Identity>],
     right: &'a [Option<Identity>],
     branch: Option<&'a bounds::Condition>,
-    output: Vec<Option<Identity>>,
+    output: ProofAddresses,
 }
 
 impl AddressIdentityJoin<'_> {
@@ -1321,7 +1321,7 @@ impl AddressIdentityJoin<'_> {
         input.output.push(value);
     }
 
-    fn join(mut self, width: usize) -> Vec<Option<Identity>> {
+    fn join(mut self, width: usize) -> ProofAddresses {
         let (left, right, conditional) = (self.left.len(), self.right.len(), self.branch.is_some());
         let host = AddressJoinHost { context: std::ptr::from_mut(&mut self).cast(), reserve: Self::reserve,
             inspect: Self::inspect, emit: Self::emit };
@@ -1331,8 +1331,8 @@ impl AddressIdentityJoin<'_> {
 }
 
 pub(super) fn join_address_identities(left: &[Option<Identity>], right: &[Option<Identity>], width: usize,
-    branch: Option<&bounds::Condition>) -> Vec<Option<Identity>> {
-    AddressIdentityJoin { left, right, branch, output: Vec::new() }.join(width)
+    branch: Option<&bounds::Condition>) -> ProofAddresses {
+    AddressIdentityJoin { left, right, branch, output: ProofAddresses::default() }.join(width)
 }
 
 

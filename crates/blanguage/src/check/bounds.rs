@@ -26,7 +26,8 @@ mod range_sets;
 mod proof_ranges;
 use proof_ranges::ProofRanges;
 mod proof_columns;
-use proof_columns::{ProofDomains, ProofNonzero};
+use proof_columns::{OwnedRows, ProofDomains, ProofNonzero, ProofViews};
+pub(super) use proof_columns::ProofAddresses;
 #[path = "bounds/required_roots.rs"]
 mod required_roots;
 use super::*;
@@ -486,9 +487,9 @@ pub(crate) struct Proof {
     nonzero: ProofNonzero,
     domains: ProofDomains,
     // view分量的实际借用来源，与数值事实分别合流；只存在于编译期。
-    views: Vec<view::Borrow>,
+    views: ProofViews,
     // Address bits describe storage numerically; they grant no borrow or lifetime.
-    pub(super) addresses: Vec<Option<address::Identity>>,
+    pub(super) addresses: ProofAddresses,
 }
 impl Clone for Proof {
     fn clone(&self) -> Self {
@@ -555,7 +556,7 @@ unsafe extern "C" fn prepare_proof_fields(
     match mode {
         ProofFieldMode::Reset => {
             let mut views = std::mem::take(&mut proof.views);
-            views.resize_with(width, view::Borrow::default);
+            views.resize_empty(width);
             *proof = Proof { views, ..Proof::default() };
             return proof_field_output(proof);
         }
@@ -570,8 +571,8 @@ unsafe extern "C" fn prepare_proof_fields(
             proof.domains.resize_empty(source.domains.len());
             proof.nonzero.resize_empty(source.nonzero.len());
             if matches!(mode, ProofFieldMode::Copy) {
-                proof.views.clone_from(&source.views);
-                proof.addresses.clone_from(&source.addresses);
+                proof.views = source.views.clone();
+                proof.addresses = source.addresses.clone();
             }
             return proof_field_output(proof);
         }
@@ -582,21 +583,21 @@ unsafe extern "C" fn prepare_proof_fields(
             return proof_field_output(proof);
         }
         ProofFieldMode::Move => {
-            proof.views.resize_with(width, view::Borrow::default);
+            proof.views.resize_empty(width);
             if !proof.addresses.is_empty() || !unsafe { &*source }.addresses.is_empty() {
-                proof.addresses.resize_with(width, || None);
+                proof.addresses.resize_empty(width);
             }
         }
         ProofFieldMode::Select => {
-            proof.views.resize_with(width, view::Borrow::default);
+            proof.views.resize_empty(width);
             if !unsafe { &*source }.addresses.is_empty() {
-                proof.addresses.resize_with(width, || None);
+                proof.addresses.resize_empty(width);
             }
         }
         ProofFieldMode::Forget => {
-            proof.views.resize_with(width, view::Borrow::default);
+            proof.views.resize_empty(width);
             if !proof.addresses.is_empty() {
-                proof.addresses.resize_with(width, || None);
+                proof.addresses.resize_empty(width);
             }
         }
         ProofFieldMode::Assign | ProofFieldMode::Conjoin => {}
@@ -837,11 +838,11 @@ impl Proof {
         self.mark_address_borrow(component, view::Source::External);
     }
     fn mark_address_borrow(&mut self, component: usize, source: view::Source) {
-        self.views.resize_with(self.views.len().max(component + 1), view::Borrow::default);
+        self.views.resize_empty(self.views.len().max(component + 1));
         self.views[component].sources.union_when(source, &Clause::default());
     }
     pub(super) fn set_view_borrow(&mut self,component:usize,borrow:view::Borrow) {
-        self.views.resize_with(self.views.len().max(component+1),view::Borrow::default);self.views[component]=borrow;
+        self.views.resize_empty(self.views.len().max(component+1));self.views[component]=borrow;
     }
     pub(super) fn view_parameters(mut self, ty: &Ty, indices:&[Option<Operand>], identity: impl Fn(usize) -> ValueIdentity) -> Self {
         for at in view_contracts::components(ty) {
@@ -1058,7 +1059,7 @@ impl Proof {
         unsafe { prefix::forget_proof_fields(self, components.as_ptr(), components.len(), width, PROOF_FIELD_HOST) };
     }
     pub(super) fn assign_view_borrows(&mut self,positions:&[Position],owner:&[Position],fresh:&Self){
-        self.views.resize_with(owner.len(),view::Borrow::default);
+        self.views.resize_empty(owner.len());
         for(component,position)in positions.iter().enumerate(){
             let empty=view::Borrow::default();let sources=fresh.views.get(component).unwrap_or(&empty);
             for(index,leaf)in owner.iter().enumerate(){
@@ -1116,7 +1117,8 @@ impl Proof {
 
     pub(super) fn join_fields(&mut self, other: &Self, width: usize, branch: Option<&Condition>) {
         self.addresses = address::join_address_identities(&self.addresses, &other.addresses, width, branch);
-        view::join_borrow_components(&mut self.views, &other.views, width, branch);
+        self.views.resize_empty(width);
+        view::join_borrow_components(&mut self.views, &other.views, branch);
         combination::join_numeric(self, other, width);
     }
     pub(super) fn project(&self, components: &[usize], width: usize) -> Self {
@@ -1242,8 +1244,8 @@ impl Proof {
         proof_capture::append(self, value);
     }
     pub fn splat(&mut self, width: usize) {
-        if !self.addresses.is_empty(){self.addresses=vec![self.addresses[0].clone();width];}
-        self.views = vec![self.view_borrow(0); width];
+        if !self.addresses.is_empty(){self.addresses=ProofAddresses::repeated(&self.addresses[0],width);}
+        self.views = ProofViews::repeated(&self.view_borrow(0), width);
         self.conditions = std::iter::repeat(self.conditions.first().cloned().flatten()).take(width).collect();
         let origins = self.origins[0].clone();
         self.origins = std::iter::repeat(origins).take(width).collect();
@@ -3561,13 +3563,13 @@ const _: () = {
     }
     unsafe extern "C" fn write_views(source: Address, output: Slot) {
         unsafe {
-            contracts::write_trimmed(&*source.cast::<Vec<view::Borrow>>(), output, empty_view)
+            contracts::write_trimmed(&*source.cast::<ProofViews>(), output, empty_view)
         }
     }
     unsafe extern "C" fn write_addresses(source: Address, output: Slot) {
         unsafe {
             contracts::write_trimmed(
-                &*source.cast::<Vec<Option<address::Identity>>>(),
+                &*source.cast::<ProofAddresses>(),
                 output,
                 empty_address,
             )
@@ -3656,8 +3658,8 @@ const _: () = {
             let mut ranges = <ProofRanges as Native>::empty();
             let mut nonzero = <ProofNonzero as Native>::empty();
             let mut domains = <ProofDomains as Native>::empty();
-            let mut views = <Vec<view::Borrow> as Native>::empty();
-            let mut addresses = <Vec<Option<address::Identity>> as Native>::empty();
+            let mut views = <ProofViews as Native>::empty();
+            let mut addresses = <ProofAddresses as Native>::empty();
             let status = unsafe {
                 read(
                     context,
@@ -3676,8 +3678,8 @@ const _: () = {
                         ranges: contracts::read_value::<ProofRanges>,
                         nonzero: contracts::read_value::<ProofNonzero>,
                         domains: contracts::read_value::<ProofDomains>,
-                        views: contracts::read_value::<Vec<view::Borrow>>,
-                        addresses: contracts::read_value::<Vec<Option<address::Identity>>>,
+                        views: contracts::read_value::<ProofViews>,
+                        addresses: contracts::read_value::<ProofAddresses>,
                     },
                 )
             };

@@ -1,8 +1,8 @@
 module bootstrap.value_proof_capture;
+import bootstrap.proof_columns;
 
 enum ValueCaptureKind:u32 { Full=0; Selected=1; Append=2; Returned=3; Projected=4; };
-enum CaptureStorage:u32 { None=0; Project=1; ProjectAddress=2; ConditionsOnly=3; };
-enum CapturePreparation:u32 { Preserve=0; AlignAddresses=1; };
+enum CaptureStorage:u32 { None=0; Project=1; ConditionsOnly=2; };
 struct ValueProofSource {
     address origins;
     address registers;
@@ -25,20 +25,25 @@ struct ValueProofCapture {
     address output_ranges;
     address output_nonzero;
     address output_domains;
+    address source_views;
+    address source_addresses;
+    address output_views;
+    address output_addresses;
     address indices;
     usize selected_count;
     usize selected_width;
-    u32 source_addresses;
-    u32 output_addresses;
 };
 struct ValueProofCaptureHost {
-    cfn<void,address,CapturePreparation,usize> prepare;
-    cfn<void,address,usize,CaptureStorage> storage;
+    ProofOwnedRows views;
+    ProofOwnedRows addresses;
+    cfn<void,address,usize,address,address> storage;
 };
 extern "C" address capture_value_condition(ValueProofSource source,usize component) on cpu;
 extern "C" void capture_value_proof(address context, ValueProofCapture input,
     ValueCaptureKind kind, ValueProofCaptureHost host) on cpu
-    requires nonzero(host.prepare) requires nonzero(host.storage);
+    requires nonzero(host.storage) requires nonzero(host.views.stride) requires nonzero(host.views.copy)
+    requires nonzero(host.addresses.stride) requires nonzero(host.addresses.copy)
+    requires nonzero(host.addresses.empty) requires nonzero(host.addresses.drop);
 
 struct ValueCastInput { ValueProofSource source; address origins; address conditions; address range_column; address nonzero; address domains; };
 extern "C" void cast_value_proof(address addresses,ValueCastInput input,u32 target,
