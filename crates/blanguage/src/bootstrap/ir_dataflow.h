@@ -205,27 +205,24 @@ extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu
 
 // Complete Select control borrows one original Stage. Scratch is overwritten
 // before every plan; output rows live only until that branch is emitted.
-// Block owners and cursors stay in Rust for their actual synchronous scope.
+// B holds the selection traversal. Rust moves the original typed instructions.
 struct SelectionSlot { usize yes; usize no; };
 struct SelectionValue { usize slot; usize destination; usize yes; usize no; };
 struct SelectionInput { Span registers; usize local_count; usize domain; };
 struct SelectionChildren { address first; address second; };
-struct SelectionNext { address instruction; Span following; };
+struct SelectionStage { address code; SelectionInput input; };
+struct SelectionTail { Span code; usize capacity; };
 struct SelectionPlan { address values; usize count; };
+struct SelectionEdit { SelectionChildren arms; usize condition; SelectionPlan plan; address keep; };
 struct SelectionHost {
  Host ir;
  cfn<Span,address> ensures memory(read) block;
  cfn<SelectionChildren,address> children;
- cfn<void,address,usize,SelectionPlan,address> rebuild;
- cfn<SelectionNext,address> next;
- cfn<void,address> keep;
- cfn<void,address,address> arm;
- cfn<void,address,usize,SelectionValue> emit;
+ cfn<SelectionTail,address,usize> start;
+ cfn<void,address,address> keep;
+ cfn<void,address,address,SelectionEdit> apply;
+ cfn<void,SelectionTail> release;
 };
-
-extern "C" void selection_continue(address cursor,SelectionNext first,SelectionPlan plan,address work,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.children) requires nonzero(host.rebuild) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.arm) requires nonzero(host.emit);
-extern "C" void selection_move_arm(address cursor,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.children) requires nonzero(host.rebuild) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.arm) requires nonzero(host.emit);
-extern "C" u32 selection_run(address code,SelectionInput input,SelectionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.block) requires nonzero(host.children) requires nonzero(host.rebuild) requires nonzero(host.next) requires nonzero(host.keep) requires nonzero(host.arm) requires nonzero(host.emit);
 
 // Complete optimization control borrows the original Program and Stage owners.
 // Views expire before callbacks mutate those owners. Work stays in the original
@@ -272,7 +269,8 @@ struct PipelineStageHost {
  cfn<void,address> eliminate;
  cfn<u32,address> words;
  cfn<u32,address,u32> prune;
- cfn<u32,address> select;
+ cfn<SelectionStage,address> ensures memory(read) select_source;
+ SelectionHost selection;
  cfn<void,address> bindings;
  cfn<void,address> release_words;
  cfn<void,address> compact;
@@ -301,7 +299,9 @@ extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.stage) requires nonzero(host.custom)
  requires nonzero(host.values.flow) requires nonzero(host.values.eliminate) requires nonzero(host.values.compact)
  requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.words)
- requires nonzero(host.prune) requires nonzero(host.select) requires nonzero(host.bindings)
+ requires nonzero(host.prune) requires nonzero(host.bindings) requires nonzero(host.select_source)
+ requires nonzero(host.selection.ir.inspect) requires nonzero(host.selection.block) requires nonzero(host.selection.children)
+ requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.apply) requires nonzero(host.selection.release)
  requires nonzero(host.release_words) requires nonzero(host.compact);
 extern "C" void optimize_value(address value,PipelineValue host) on cpu
  requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.compact);

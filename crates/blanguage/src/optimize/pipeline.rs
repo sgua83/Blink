@@ -73,6 +73,45 @@ struct ValueHost {
 }
 const VALUE_HOST: ValueHost = ValueHost { flow: value_flow, eliminate: value_eliminate, compact: value_compact };
 #[repr(C)]
+struct SelectionInput { registers: Span, local_count: usize, domain: usize }
+#[repr(C)]
+struct SelectionStage { code: *mut c_void, input: SelectionInput }
+#[repr(C)]
+struct SelectionChildren { first: *mut Vec<Inst>, second: *mut Vec<Inst> }
+#[repr(C)]
+struct SelectionTail { code: Span, capacity: usize }
+#[repr(C)]
+struct SelectionValue { slot: usize, destination: Reg, yes: Reg, no: Reg }
+#[repr(C)]
+struct SelectionPlan { values: *const SelectionValue, count: usize }
+#[repr(C)]
+struct SelectionEdit {
+    arms: SelectionChildren,
+    condition: Reg,
+    plan: SelectionPlan,
+    keep: *const u8,
+}
+#[repr(C)]
+struct SelectionHost {
+    ir: crate::ir::dataflow::Host,
+    block: unsafe extern "C" fn(*mut c_void) -> Span,
+    children: unsafe extern "C" fn(*mut c_void) -> SelectionChildren,
+    start: unsafe extern "C" fn(*mut c_void, usize) -> SelectionTail,
+    keep: unsafe extern "C" fn(*mut c_void, *mut Inst),
+    apply: unsafe extern "C" fn(*mut c_void, *mut Inst, SelectionEdit),
+    release: unsafe extern "C" fn(SelectionTail),
+}
+const SELECTION_HOST: SelectionHost = SelectionHost {
+    ir: crate::ir::dataflow::HOST,
+    block: selection_block,
+    children: selection_children,
+    start: selection_start,
+    keep: selection_keep,
+    apply: selection_apply,
+    release: selection_release,
+};
+
+#[repr(C)]
 struct StageHost {
     ir: crate::ir::dataflow::Host, context: *mut c_void, values: ValueHost,
     stage: unsafe extern "C" fn(*const c_void) -> *const c_void,
@@ -81,7 +120,8 @@ struct StageHost {
     eliminate: unsafe extern "C" fn(*mut c_void),
     words: unsafe extern "C" fn(*mut c_void) -> u32,
     prune: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    select: unsafe extern "C" fn(*mut c_void) -> u32,
+    select_source: unsafe extern "C" fn(*mut c_void) -> SelectionStage,
+    selection: SelectionHost,
     bindings: unsafe extern "C" fn(*mut c_void),
     release_words: unsafe extern "C" fn(*mut c_void),
     compact: unsafe extern "C" fn(*mut c_void),
@@ -260,7 +300,7 @@ fn run_stage(stage: &mut Stage, bindings: usize) {
     unsafe { b_stage(StageHost {
         ir: crate::ir::dataflow::HOST, context: ptr::from_mut(&mut state).cast(), values: VALUE_HOST,
         stage: stage_owner, custom, flow: stage_flow, eliminate: stage_eliminate, words: stage_words,
-        prune, select, bindings: bindings_map, release_words, compact: stage_compact,
+        prune, select_source: selection_source, selection: SELECTION_HOST, bindings: bindings_map, release_words, compact: stage_compact,
     }, has_tiles); }
 }
 unsafe extern "C" fn stage_owner(context: *const c_void) -> *const c_void {
@@ -321,11 +361,80 @@ unsafe extern "C" fn prune(context: *mut c_void, preserve: u32) -> u32 {
     });
     u32::from(changed)
 }
-unsafe extern "C" fn select(context: *mut c_void) -> u32 {
+unsafe extern "C" fn selection_source(context: *mut c_void) -> SelectionStage {
     let stage = &mut unsafe { &mut *context.cast::<StageState<'_>>() }.stage;
-    let local_count = stage.locals.last_key_value().map_or(0, |(&end, _)| end);
-    u32::from(selection::run(&mut stage.code, &stage.registers, stage.domain, local_count))
+    SelectionStage {
+        code: ptr::from_mut(&mut stage.code).cast(),
+        input: SelectionInput {
+            registers: Span::of(&stage.registers),
+            local_count: stage.locals.last_key_value().map_or(0, |(&end, _)| end),
+            domain: stage.domain,
+        },
+    }
 }
+
+unsafe extern "C" fn selection_block(owner: *mut c_void) -> Span {
+    let code = unsafe { &mut *owner.cast::<Vec<Inst>>() };
+    Span { data: code.as_mut_ptr().cast(), count: code.len(), stride: size_of::<Inst>() }
+}
+
+unsafe extern "C" fn selection_children(instruction: *mut c_void) -> SelectionChildren {
+    match unsafe { &mut (*instruction.cast::<Inst>()).kind } {
+        InstKind::Scope(body) => SelectionChildren { first: body, second: ptr::null_mut() },
+        InstKind::If { yes, no, .. } => SelectionChildren { first: yes, second: no },
+        InstKind::Loop { condition, body, .. } => {
+            SelectionChildren { first: condition, second: body }
+        }
+        _ => SelectionChildren { first: ptr::null_mut(), second: ptr::null_mut() },
+    }
+}
+
+unsafe extern "C" fn selection_start(owner: *mut c_void, prefix: usize) -> SelectionTail {
+    let output = unsafe { &mut *owner.cast::<Vec<Inst>>() };
+    let mut original = std::mem::ManuallyDrop::new(std::mem::take(output));
+    let code = Span { data: original.as_mut_ptr().cast(), count: original.len(), stride: size_of::<Inst>() };
+    output.reserve(prefix);
+    unsafe {
+        ptr::copy_nonoverlapping(code.data.cast::<Inst>(), output.as_mut_ptr(), prefix);
+        output.set_len(prefix);
+    }
+    // B moves or discards the remaining slots before releasing this allocation.
+    SelectionTail { code, capacity: original.capacity() }
+}
+
+unsafe extern "C" fn selection_keep(owner: *mut c_void, instruction: *mut Inst) {
+    unsafe { (&mut *owner.cast::<Vec<Inst>>()).push(instruction.read()); }
+}
+
+unsafe extern "C" fn selection_apply(owner: *mut c_void, replaced: *mut Inst, edit: SelectionEdit) {
+    let output = unsafe { &mut *owner.cast::<Vec<Inst>>() };
+    let mut mask = edit.keep;
+    for arm in [edit.arms.first, edit.arms.second] {
+        let arm = unsafe { &mut *arm };
+        arm.retain(|_| {
+            let keep = unsafe { *mask != 0 };
+            mask = unsafe { mask.add(1) };
+            keep
+        });
+        output.append(arm);
+    }
+    let values = unsafe { std::slice::from_raw_parts(edit.plan.values, edit.plan.count) };
+    for value in values {
+        output.push(Inst::new(InstKind::Select {
+            dst: value.destination,
+            condition: edit.condition,
+            a: value.yes,
+            b: value.no,
+        }));
+        output.push(Inst::new(InstKind::StoreLocal(value.slot, value.destination)));
+    }
+    unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(replaced, edit.plan.count + 1)); }
+}
+
+unsafe extern "C" fn selection_release(tail: SelectionTail) {
+    unsafe { drop(Vec::from_raw_parts(tail.code.data.cast_mut().cast::<Inst>(), 0, tail.capacity)); }
+}
+
 struct BindingOutput<'a> {
     reads: &'a mut Vec<usize>,
     writes: &'a mut Vec<usize>,

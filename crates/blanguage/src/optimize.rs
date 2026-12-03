@@ -2,7 +2,6 @@
 use crate::ir::*;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, ptr};
 mod invariant;
-mod selection;
 mod value_flow;
 mod eliminate;
 mod compaction;
