@@ -185,40 +185,72 @@ impl Drop for Completion {
         self.release_fence();
     }
 }
+pub(super) type CreateQueryPool =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut u64) -> i32;
+pub(super) type DestroyQueryPool = unsafe extern "system" fn(VkDevice, u64, *const c_void);
+pub(super) type ResetQueryPool = unsafe extern "system" fn(VkCommandBuffer, u64, u32, u32);
+pub(super) type WriteTimestamp = unsafe extern "system" fn(VkCommandBuffer, u32, u64, u32);
+pub(super) type GetQueryPoolResults =
+    unsafe extern "system" fn(VkDevice, u64, u32, u32, usize, *mut c_void, u64, u32) -> i32;
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct TimestampQueries {
+    pool: u64,
+    count: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_query::begin_timestamp_queries"]
+    fn begin_queries(queries: &mut TimestampQueries, device: VkDevice, commands: VkCommandBuffer,
+        count: u32, create: CreateQueryPool, reset: ResetQueryPool) -> i32;
+    #[link_name = "blink.windows.vulkan_query::write_timestamp"]
+    fn record_query(queries: &TimestampQueries, commands: VkCommandBuffer, index: u32, write: WriteTimestamp);
+    #[link_name = "blink.windows.vulkan_query::read_timestamps"]
+    fn read_queries(queries: &TimestampQueries, device: VkDevice, stamps: *mut u64,
+        results: GetQueryPoolResults) -> i32;
+    #[link_name = "blink.windows.vulkan_query::release_timestamp_queries"]
+    fn release_queries(queries: &mut TimestampQueries, device: VkDevice, destroy: DestroyQueryPool);
+    #[link_name = "blink.windows.vulkan_query::timestamp_milliseconds"]
+    fn timestamp_milliseconds(stamps: *const u64, count: u32, bits: u32, period_ns: f32, stages: *mut f64) -> f64;
+}
+
+impl TimestampQueries {
+    pub(super) fn begin(&mut self, inner: &Inner, commands: VkCommandBuffer, count: u32) -> Result<()> {
+        let f = &inner.functions;
+        let status = unsafe { begin_queries(self, inner.owner.device, commands, count, f.vkCreateQueryPool, f.vkCmdResetQueryPool) };
+        check(status, "vkCreateQueryPool")
+    }
+
+    pub(super) fn record(&self, commands: VkCommandBuffer, index: u32, write: WriteTimestamp) {
+        unsafe { record_query(self, commands, index, write); }
+    }
+
+    pub(super) fn release(&mut self, inner: &Inner) {
+        unsafe { release_queries(self, inner.owner.device, inner.functions.vkDestroyQueryPool); }
+    }
+
+    fn read(&self, inner: &Inner) -> Result<Vec<u64>> {
+        inner.active_sequence()?;
+        let mut stamps = vec![0; self.count as usize];
+        let result = unsafe { read_queries(self, inner.owner.device, stamps.as_mut_ptr(), inner.functions.vkGetQueryPoolResults) };
+        check(inner.observe_device_loss(result), "vkGetQueryPoolResults")?;
+        Ok(stamps)
+    }
+}
+
 pub(super) struct QueryPool {
     inner: Rc<Inner>,
-    handle: u64,
-    count: u32,
+    queries: TimestampQueries,
     program: Arc<Program>,
 }
 impl QueryPool {
-    pub fn take(commands: &mut Commands, count: u32, program: Arc<Program>) -> Rc<Self> {
+    pub fn take(commands: &mut Commands, program: Arc<Program>) -> Rc<Self> {
         Rc::new(Self {
             inner: commands.inner.clone(),
-            handle: std::mem::replace(&mut commands.queries, 0),
-            count,
+            queries: std::mem::take(&mut commands.queries),
             program,
         })
-    }
-
-    fn read(&self) -> Result<Vec<u64>> {
-        self.inner.active_sequence()?;
-        let count = self.count as usize;
-        let mut stamps = vec![0u64; count];
-        let result = unsafe {
-            (self.inner.functions.vkGetQueryPoolResults)(
-                self.inner.owner.device,
-                self.handle,
-                0,
-                self.count,
-                count * 8,
-                stamps.as_mut_ptr().cast(),
-                8,
-                1,
-            )
-        };
-        check(self.inner.observe_device_loss(result), "vkGetQueryPoolResults")?;
-        Ok(stamps)
     }
 
     fn timestamps(&self, point: &Completion) -> Result<GpuTimestamps> {
@@ -228,34 +260,23 @@ impl QueryPool {
             period_ns: self.inner.properties.limits.timestampPeriod,
             valid_bits: self.inner.timestamp_bits,
             program: self.program.clone(),
-            stamps: self.read()?,
+            stamps: self.queries.read(&self.inner)?,
         })
     }
 
     pub(super) fn timings(&self) -> Result<GpuTimings> {
-        let stamps = self.read()?;
-        let bits = self.inner.timestamp_bits;
-        let mask = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
+        let stamps = self.queries.read(&self.inner)?;
+        let mut stage_ms = vec![0.0; stamps.len() / 2];
+        let elapsed_ms = unsafe {
+            timestamp_milliseconds(stamps.as_ptr(), self.queries.count, self.inner.timestamp_bits,
+                self.inner.properties.limits.timestampPeriod, stage_ms.as_mut_ptr())
         };
-        let period = self.inner.properties.limits.timestampPeriod as f64;
-        Ok(GpuTimings {
-            elapsed_ms: (stamps[stamps.len() - 1].wrapping_sub(stamps[0]) & mask) as f64 * period
-                / 1_000_000.0,
-            stage_ms: stamps
-                .chunks_exact(2)
-                .map(|t| (t[1].wrapping_sub(t[0]) & mask) as f64 * period / 1_000_000.0)
-                .collect(),
-        })
+        Ok(GpuTimings { elapsed_ms, stage_ms })
     }
 }
 impl Drop for QueryPool {
     fn drop(&mut self) {
-        unsafe {
-            (self.inner.functions.vkDestroyQueryPool)(self.inner.owner.device, self.handle, null());
-        }
+        self.queries.release(&self.inner);
     }
 }
 pub(super) enum ExecutionResources {

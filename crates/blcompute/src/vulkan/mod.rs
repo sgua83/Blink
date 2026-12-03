@@ -23,7 +23,9 @@ use blanguage::{
     ir::{DeviceRequirements, ExecutionPlan as Program, ProgramInterface, SubgroupCapabilities, Ty},
 };
 pub use execution::{GpuCompletion, GpuStageTimestamps, GpuTimestamps};
-use execution::{Completion, Dependencies, DependencySources, Execution, ExecutionResources, QueryPool};
+use execution::{Completion, CreateQueryPool, Dependencies, DependencySources, DestroyQueryPool,
+    Execution, ExecutionResources, GetQueryPoolResults, QueryPool, ResetQueryPool, TimestampQueries,
+    WriteTimestamp};
 pub use memory::{MemoryBudget, MemoryHeapBudget};
 pub use present::{PresentStatus, Swapchain};
 use raw::*;
@@ -299,11 +301,11 @@ functions! { Functions {
     vkGetFenceStatus:unsafe extern "system" fn(VkDevice,VkFence)->i32,
     vkQueueSubmit:unsafe extern "system" fn(VkQueue,u32,*const VkSubmitInfo,VkFence)->i32,
     vkDeviceWaitIdle:unsafe extern "system" fn(VkDevice)->i32,
-    vkCreateQueryPool:unsafe extern "system" fn(VkDevice,*const QueryPoolCreateInfo,*const c_void,*mut u64)->i32,
-    vkDestroyQueryPool:unsafe extern "system" fn(VkDevice,u64,*const c_void),
-    vkCmdResetQueryPool:unsafe extern "system" fn(VkCommandBuffer,u64,u32,u32),
-    vkCmdWriteTimestamp:unsafe extern "system" fn(VkCommandBuffer,u32,u64,u32),
-    vkGetQueryPoolResults:unsafe extern "system" fn(VkDevice,u64,u32,u32,usize,*mut c_void,u64,u32)->i32,
+    vkCreateQueryPool:CreateQueryPool,
+    vkDestroyQueryPool:DestroyQueryPool,
+    vkCmdResetQueryPool:ResetQueryPool,
+    vkCmdWriteTimestamp:WriteTimestamp,
+    vkGetQueryPoolResults:GetQueryPoolResults,
 }}
 functions! { PresentFunctions {
     vkCreateSwapchainKHR:unsafe extern "system" fn(VkDevice,*const present::SwapchainCreateInfo,*const c_void,*mut u64)->i32,
@@ -314,15 +316,6 @@ functions! { PresentFunctions {
     vkCreateSemaphore:unsafe extern "system" fn(VkDevice,*const present::SemaphoreCreateInfo,*const c_void,*mut u64)->i32,
     vkDestroySemaphore:unsafe extern "system" fn(VkDevice,u64,*const c_void),
 }}
-#[repr(C)]
-struct QueryPoolCreateInfo {
-    s_type: u32,
-    next: *const c_void,
-    flags: u32,
-    query_type: u32,
-    count: u32,
-    statistics: u32,
-}
 struct Inner {
     owner: Rc<DeviceOwner>,
     functions: Functions,
@@ -1680,7 +1673,7 @@ struct Commands {
     pool: VkCommandPool,
     command: VkCommandBuffer,
     descriptors: VkDescriptorPool,
-    queries: u64,
+    queries: TimestampQueries,
 }
 impl Commands {
     fn new(inner: Rc<Inner>) -> Result<Self> {
@@ -1694,7 +1687,7 @@ impl Commands {
                 pool: 0,
                 command: null_mut(),
                 descriptors: 0,
-                queries: 0,
+                queries: TimestampQueries::default(),
             };
             let f = &out.inner.functions;
             let device = out.inner.owner.device;
@@ -1783,9 +1776,7 @@ impl Drop for Commands {
         unsafe {
             let f = &self.inner.functions;
             let d = self.inner.owner.device;
-            if self.queries != 0 {
-                (f.vkDestroyQueryPool)(d, self.queries, null());
-            }
+            self.queries.release(&self.inner);
             if self.descriptors != 0 {
                 (f.vkDestroyDescriptorPool)(d, self.descriptors, null());
             }
@@ -2880,19 +2871,7 @@ impl GpuProgram {
                 }
             }
             if self.capture_timestamps {
-                let queries = QueryPoolCreateInfo {
-                    s_type: 11,
-                    next: null(),
-                    flags: 0,
-                    query_type: 2,
-                    count: query_count,
-                    statistics: 0,
-                };
-                check(
-                    (f.vkCreateQueryPool)(device, &queries, null(), &mut commands.queries),
-                    "vkCreateQueryPool",
-                )?;
-                (f.vkCmdResetQueryPool)(commands.command, commands.queries, 0, queries.count);
+                commands.queries.begin(&commands.inner, commands.command, query_count)?;
             }
             let commands = ComputeCommands::new(&commands, c.layout);
             for step in 0..steps.get() {
@@ -2913,8 +2892,8 @@ impl GpuProgram {
                         .then(|| (step as usize * stage_count + i) as u32 * 2);
                     if !stage_has_work(stage, count) {
                         if let Some(query) = query {
-                            (f.vkCmdWriteTimestamp)(commands.command, 0x800, commands.queries, query);
-                            (f.vkCmdWriteTimestamp)(commands.command, 0x800, commands.queries, query + 1);
+                            commands.queries.record(commands.command, query, f.vkCmdWriteTimestamp);
+                            commands.queries.record(commands.command, query + 1, f.vkCmdWriteTimestamp);
                         }
                         continue;
                     }
@@ -2944,7 +2923,7 @@ impl GpuProgram {
                     }
                     uniforms[0] = count;
                     if let Some(query) = query {
-                        (f.vkCmdWriteTimestamp)(commands.command, 0x800, commands.queries, query);
+                        commands.queries.record(commands.command, query, f.vkCmdWriteTimestamp);
                     }
                     let usage = uses.next_if(|usage| usage.stage == i);
                     let temporary = usage.map(|usage| &scratch[usage.slot]);
@@ -3200,12 +3179,7 @@ impl GpuProgram {
                         }
                     }
                     if let Some(query) = query {
-                        (f.vkCmdWriteTimestamp)(
-                            commands.command,
-                            0x800,
-                            commands.queries,
-                            query + 1,
-                        );
+                        commands.queries.record(commands.command, query + 1, f.vkCmdWriteTimestamp);
                     }
                     for &b in &stage.reads {
                         accesses[physical(b)].pending_read = true;
@@ -3221,7 +3195,7 @@ impl GpuProgram {
         };
         drop(scratch_uses);
         let queries = (query_count != 0)
-            .then(|| QueryPool::take(&mut commands, query_count, c.program.clone()));
+            .then(|| QueryPool::take(&mut commands, c.program.clone()));
         let resources = used_bindings.then(|| ComputeResources {
             _compiled: c.clone(),
             _accelerations: accelerations.to_vec(),
