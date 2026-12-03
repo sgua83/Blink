@@ -170,18 +170,33 @@ extern "C" u32 finish_work(address owner,u64 units,u64 jobs,cfn<void,address> dr
     return u32(failed);
 }
 
-extern "C" void compile_resource_images(u64 count,address context,ResourceHost host) on cpu
+extern "C" void compile_native_emission(EmissionInputs inputs,address context,ResourceHost host) on cpu
  requires nonzero(host.describe) requires nonzero(host.prepare_gpu) requires nonzero(host.compile)
  requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu) {
-    if(count==0u64){return;}
+    u64 count=inputs.programs;
+    u64 capacity=count+u64(inputs.root)+u64(inputs.functions!=0u64);
+    if(capacity==0u64){return;}
     u64 program_size=size_of<ResourceProgram>();
     u64 range_size=size_of<ResourceRange>();
-    address programs=malloc(count*(program_size+range_size));
+    address programs=malloc(count*program_size+capacity*range_size);
     if(programs==address()){abort();}
     address ranges=offset(programs,count*program_size);
 
     u64 used=0u64;
-    u64 stages=0u64;
+    u64 jobs=0u64;
+    // The ordinal chooses the original first error, independently of completion order.
+    if(inputs.root!=0){
+        unsafe_position<ResourceRange>(ranges)=ResourceRange(0u64,1u64,ResourceWork::Root);
+        used+=1u64;
+        jobs+=1u64;
+    }
+    if(inputs.functions!=0u64){
+        unsafe_position<ResourceRange>(offset(ranges,used*range_size))=
+            ResourceRange(0u64,inputs.functions,ResourceWork::Function);
+        used+=1u64;
+        jobs+=inputs.functions;
+    }
+    u64 ordinary=jobs;
     u64 index=0u64;
     while(index<count) {
         ResourceProgram current=host.describe(context,index);
@@ -189,14 +204,13 @@ extern "C" void compile_resource_images(u64 count,address context,ResourceHost h
         if(current.work==ResourceWork::Cpu && current.stages!=0u64){
             unsafe_position<ResourceRange>(offset(ranges,used*range_size))=
                 ResourceRange(index,current.stages,ResourceWork::Cpu);
-            stages+=current.stages;
+            jobs+=current.stages;
             used+=1u64;
         }
         index+=1u64;
     }
 
-    // The ordinal preserves first-error order. Either target can execute while the other is in flight.
-    u64 cpu_stages=stages;
+    u64 cpu_jobs=jobs;
     index=0u64;
     while(index<count) {
         ResourceProgram current=unsafe_position<ResourceProgram>(offset(programs,index*program_size));
@@ -207,14 +221,14 @@ extern "C" void compile_resource_images(u64 count,address context,ResourceHost h
             if(work!=0u64){
                 unsafe_position<ResourceRange>(offset(ranges,used*range_size))=
                     ResourceRange(prepared.slot,work,prepared.work);
-                stages+=work;
+                jobs+=work;
                 used+=1u64;
             }
         }
         index+=1u64;
     }
 
-    if(host.compile(context,ResourceBatch(ranges,used,stages,cpu_stages))!=0){
+    if(host.compile(context,ResourceBatch(ranges,used,jobs,cpu_jobs-ordinary,jobs-cpu_jobs))!=0){
         u64 gpu=0u64;
         index=0u64;
         while(index<count){

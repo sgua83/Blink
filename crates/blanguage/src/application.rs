@@ -3,12 +3,12 @@ pub(crate) use crate::resource::RUNTIME_LIBRARY;
 use crate::{
     ast::Target,
     ir::{Program, Ty, ValueCode},
-    native,
     object::{self, Kind, Object},
 };
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 mod tasks;
 use tasks::prepare_functions;
+pub(crate) use tasks::NativeFunction;
 pub(crate) mod factory;
 pub struct Application {
     pub(crate) compiler: crate::Compiler,
@@ -85,11 +85,17 @@ impl Unit<'_> {
         let (ordinary, task_types) = prepare_functions(
             &prefix, body.as_mut(), self.functions, self.imports, self.resources,
         ).map_err(std::io::Error::other)?;
-        let main = body.as_deref().map(native::emit_application).transpose().map_err(std::io::Error::other)?;
-        let mut functions = crate::parallel::try_map(worker, ordinary, |_| (), |_, function| function.emit())
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let (compiled_resources, resource_code) =
-            compile_resources(&prefix, self.resources, &task_types, main.is_some(), worker, libraries)?;
+        let mut resource_code = Vec::new();
+        let crate::resource::UnitCode { root: main, mut functions, resources } = crate::resource::compile_unit(
+            self.resources, &task_types, body.as_deref(), ordinary, worker, |entry| {
+                let index = resource_code.len();
+                resource_code.push((factory::range_name(&prefix, index), entry));
+                index
+            },
+        )?;
+        let compiled_resources = resources.map(|(resources, image)| {
+            compile_resource_factory(&prefix, resources, image, &task_types, main.is_some(), worker, libraries)
+        }).transpose()?;
         let factory_entry_count = resource_code.len();
         functions.extend(resource_code);
         let emitted = match main {
@@ -142,30 +148,21 @@ pub(crate) fn resource_prefix(name: &str) -> String {
         String::from_utf8_unchecked(output)
     }
 }
-fn compile_resources(
+fn compile_resource_factory(
     prefix: &str,
-    resources: Option<&Resources>,
+    resources: &Resources,
+    image: Vec<u8>,
     task_types: &[Ty],
     root: bool,
     worker: &crate::compiler::Worker,
     libraries: Option<object::RuntimeLibraries>,
-) -> object::Result<(Option<(object::Archive, factory::ResourceFactory, Option<[u8; 32]>)>, Vec<(String, native::NativeCode)>)> {
-    Ok(if let Some(resources) = resources {
-        let mut code = Vec::new();
-        let image = crate::resource::compile_linked(resources, task_types, worker, |entry| {
-            let index = code.len();
-            code.push((factory::range_name(prefix, index), entry));
-            index
-        })?;
-        let types = u32::try_from(resources.types.len() + task_types.len())?;
-        let (entry, mut exports) = factory::wrappers(prefix, resources, types, root, resources.task_starts)?;
-        let factory = factory::ResourceFactory::new(
-            prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, None,
-        );
-        exports.push(factory.symbol().to_owned());
-        let (archive, native) = object::compile_archive(entry, exports, root, worker, libraries)?;
-        (Some((archive, factory, native)), code)
-    } else {
-        (None, Vec::new())
-    })
+) -> object::Result<(object::Archive, factory::ResourceFactory, Option<[u8; 32]>)> {
+    let types = u32::try_from(resources.types.len() + task_types.len())?;
+    let (entry, mut exports) = factory::wrappers(prefix, resources, types, root, resources.task_starts)?;
+    let factory = factory::ResourceFactory::new(
+        prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, None,
+    );
+    exports.push(factory.symbol().to_owned());
+    let (archive, native) = object::compile_archive(entry, exports, root, worker, libraries)?;
+    Ok((archive, factory, native))
 }

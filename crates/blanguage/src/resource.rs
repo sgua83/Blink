@@ -77,6 +77,7 @@ pub struct Module<C = native::NativeCode> {
 #[cfg(feature = "compiler")]
 mod compilation {
     use super::*;
+    use crate::application::NativeFunction;
     use std::{ffi::c_void, ptr, slice};
 
     type CpuStage = (ExecutionStage, native::StageCode);
@@ -88,12 +89,19 @@ mod compilation {
         Cpu,
         Gpu,
         GpuPageError,
+        Root,
+        Function,
     }
 
-    enum CompiledStage {
+    enum Emitted {
         Cpu(CpuStage),
         Gpu(GpuStage),
+        Root(native::NativeCode),
+        Function(FunctionCode),
     }
+
+    #[repr(C)]
+    struct EmissionInputs { programs: usize, functions: usize, root: u32 }
 
     #[repr(C)]
     struct ResourceRange {
@@ -106,8 +114,9 @@ mod compilation {
     struct ResourceBatch {
         ranges: *const ResourceRange,
         count: usize,
-        stages: usize,
+        jobs: usize,
         cpu_stages: usize,
+        gpu_stages: usize,
     }
 
     struct ResourceJobs<I> {
@@ -138,7 +147,7 @@ mod compilation {
             let jobs = ranges.iter().flat_map(|range| {
                 (0..range.stages).map(move |stage| (range.slot, stage, range.work))
             });
-            ResourceJobs { jobs, remaining: self.stages }
+            ResourceJobs { jobs, remaining: self.jobs }
         }
     }
 
@@ -164,19 +173,27 @@ mod compilation {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.build_schedule::compile_resource_images"]
-        fn run_images(count: usize, context: *mut c_void, host: ResourceHost);
+        #[link_name = "bootstrap.build_schedule::compile_native_emission"]
+        fn run_emission(inputs: EmissionInputs, context: *mut c_void, host: ResourceHost);
+    }
+
+    pub(super) struct Emission<C> {
+        pub root: Option<native::NativeCode>,
+        pub functions: Vec<FunctionCode>,
+        pub images: Vec<Image<TemplateProgram, C>>,
     }
 
     struct ResourceCompiler<'a, F, C> {
-        resources: &'a crate::application::Resources,
+        programs: &'a [(Target, Program)],
         worker: &'a crate::compiler::Worker,
+        body: Option<&'a ValueCode>,
+        functions: Vec<NativeFunction<'a>>,
         cpu_stage: F,
         gpu_programs: Vec<GpuProgram>,
         gpu_errors: Vec<&'static str>,
         cpu: std::vec::IntoIter<CpuStage>,
         gpu: std::vec::IntoIter<GpuStage>,
-        images: Vec<Image<TemplateProgram, C>>,
+        result: Emission<C>,
         error: Option<std::io::Error>,
     }
 
@@ -184,14 +201,14 @@ mod compilation {
     where F: FnMut(native::StageCode) -> native::StageCode<C> {
         unsafe extern "C" fn program(context: *const c_void, index: usize) -> ResourceProgram {
             let state = unsafe { &*context.cast::<Self>() };
-            let (target, program) = &state.resources.programs[index];
+            let (target, program) = &state.programs[index];
             let work = if *target == Target::Cpu { ResourceWork::Cpu } else { ResourceWork::Gpu };
             ResourceProgram { stages: program.stages().len(), work }
         }
 
         unsafe extern "C" fn prepare_gpu(context: *mut c_void, index: usize) -> PreparedGpu {
             let state = unsafe { &mut *context.cast::<Self>() };
-            let program = &state.resources.programs[index].1;
+            let program = &state.programs[index].1;
             match spirv::program::check_shader_pages(program) {
                 Ok(()) => {
                     let slot = state.gpu_programs.len();
@@ -210,19 +227,28 @@ mod compilation {
 
         unsafe extern "C" fn compile(context: *mut c_void, batch: ResourceBatch) -> u32 {
             let state = unsafe { &mut *context.cast::<Self>() };
-            let resources = &state.resources.programs;
-            let programs = &state.gpu_programs;
+            let programs = state.programs;
+            let gpu_programs = &state.gpu_programs;
             let errors = &state.gpu_errors;
-            let jobs = unsafe { batch.jobs() };
-            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (slot, stage, work)| {
+            let body = state.body;
+            let function_count = state.functions.len();
+            let mut functions = std::mem::take(&mut state.functions).into_iter();
+            let jobs = unsafe { batch.jobs() }.map(|(slot, stage, work)| {
+                let function = match work {
+                    ResourceWork::Function => functions.next(),
+                    _ => None,
+                };
+                (slot, stage, work, function)
+            });
+            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (slot, stage, work, function)| {
                 match work {
-                    ResourceWork::Cpu => {
-                        native::program::compile_stage(&resources[slot].1, stage).map(CompiledStage::Cpu)
-                    }
+                    ResourceWork::Root => native::emit_application(body.unwrap()).map(Emitted::Root),
+                    ResourceWork::Function => function.unwrap().emit().map(Emitted::Function),
+                    ResourceWork::Cpu => native::program::compile_stage(&programs[slot].1, stage).map(Emitted::Cpu),
                     ResourceWork::Gpu => {
-                        let actual = &programs[slot];
-                        spirv::program::compile_stage(&resources[actual.index].1, stage, actual.requirements, actual.buffers)
-                            .map(CompiledStage::Gpu)
+                        let actual = &gpu_programs[slot];
+                        spirv::program::compile_stage(&programs[actual.index].1, stage, actual.requirements, actual.buffers)
+                            .map(Emitted::Gpu)
                     }
                     ResourceWork::GpuPageError => Err(errors[slot]),
                 }
@@ -230,11 +256,14 @@ mod compilation {
             match compiled {
                 Ok(stages) => {
                     let mut cpu = Vec::with_capacity(batch.cpu_stages);
-                    let mut gpu = Vec::with_capacity(batch.stages - batch.cpu_stages);
+                    let mut gpu = Vec::with_capacity(batch.gpu_stages);
+                    state.result.functions.reserve(function_count);
                     for stage in stages {
                         match stage {
-                            CompiledStage::Cpu(stage) => cpu.push(stage),
-                            CompiledStage::Gpu(stage) => gpu.push(stage),
+                            Emitted::Root(code) => state.result.root = Some(code),
+                            Emitted::Function(code) => state.result.functions.push(code),
+                            Emitted::Cpu(stage) => cpu.push(stage),
+                            Emitted::Gpu(stage) => gpu.push(stage),
                         }
                     }
                     state.cpu = cpu.into_iter();
@@ -247,22 +276,22 @@ mod compilation {
 
         unsafe extern "C" fn emit_cpu(context: *mut c_void, index: usize, count: usize) {
             let state = unsafe { &mut *context.cast::<Self>() };
-            let program = &state.resources.programs[index].1;
+            let program = &state.programs[index].1;
             let (layout, stages) = state.cpu.by_ref().take(count)
                 .map(|(layout, stage)| (layout, (state.cpu_stage)(stage))).unzip();
             let plan = ExecutionPlan::from_program(program, layout, program.requirements(), program.execution_buffers());
             let image = unsafe { native::ProgramImage::from_compiler_output(plan, stages, Vec::new(), None) };
-            state.images.push(Image::Cpu(image));
+            state.result.images.push(Image::Cpu(image));
         }
 
         unsafe extern "C" fn emit_gpu(context: *mut c_void, slot: usize, count: usize) {
             let state = unsafe { &mut *context.cast::<Self>() };
             let actual = &state.gpu_programs[slot];
-            let program = &state.resources.programs[actual.index].1;
+            let program = &state.programs[actual.index].1;
             let (layout, stages) = state.gpu.by_ref().take(count).unzip();
             let plan = ExecutionPlan::from_program(program, layout, actual.requirements, actual.buffers);
             let image = unsafe { spirv::ProgramImage::from_compiler_output(plan, stages) };
-            state.images.push(Image::Gpu(image));
+            state.result.images.push(Image::Gpu(image));
         }
 
         const HOST: ResourceHost = ResourceHost {
@@ -271,21 +300,24 @@ mod compilation {
         };
     }
 
-    pub(super) fn compile_images<C, F>(
-        resources: &crate::application::Resources,
-        worker: &crate::compiler::Worker,
+    pub(super) fn compile_images<'a, C, F>(
+        programs: &'a [(Target, Program)],
+        body: Option<&'a ValueCode>,
+        functions: Vec<NativeFunction<'a>>,
+        worker: &'a crate::compiler::Worker,
         cpu_stage: F,
-    ) -> codec::Result<Vec<Image<TemplateProgram, C>>>
+    ) -> codec::Result<Emission<C>>
     where F: FnMut(native::StageCode) -> native::StageCode<C> {
-        let count = resources.programs.len();
+        let inputs = EmissionInputs { programs: programs.len(), functions: functions.len(), root: u32::from(body.is_some()) };
         let mut state = ResourceCompiler {
-            resources, worker, cpu_stage,
+            programs, worker, body, functions, cpu_stage,
             gpu_programs: Vec::new(), gpu_errors: Vec::new(), cpu: Vec::new().into_iter(), gpu: Vec::new().into_iter(),
-            images: Vec::with_capacity(count), error: None,
+            result: Emission { root: None, functions: Vec::new(), images: Vec::with_capacity(programs.len()) },
+            error: None,
         };
-        unsafe { run_images(count, ptr::from_mut(&mut state).cast(), ResourceCompiler::<F, C>::HOST); }
+        unsafe { run_emission(inputs, ptr::from_mut(&mut state).cast(), ResourceCompiler::<F, C>::HOST); }
         if let Some(error) = state.error { return Err(error.into()); }
-        Ok(state.images)
+        Ok(state.result)
     }
 }
 
@@ -293,12 +325,15 @@ mod compilation {
 use compilation::compile_images;
 
 #[cfg(feature = "compiler")]
+pub(crate) type FunctionCode = (String, native::NativeCode);
+
+#[cfg(feature = "compiler")]
 pub(crate) fn compile_image(
     resources: &crate::application::Resources,
     worker: &crate::compiler::Worker,
 ) -> codec::Result<Module> {
-    let images = compile_images(resources, worker, std::convert::identity)?;
-    Ok(Module { types: resources.types.clone(), images })
+    let emission = compile_images(&resources.programs, None, Vec::new(), worker, std::convert::identity)?;
+    Ok(Module { types: resources.types.clone(), images: emission.images })
 }
 
 #[cfg(feature = "compiler")]
@@ -308,8 +343,32 @@ pub(crate) fn compile_linked(
     worker: &crate::compiler::Worker,
     mut entry: impl FnMut(native::NativeCode) -> usize,
 ) -> codec::Result<Vec<u8>> {
-    let images = compile_images(resources, worker, |stage| stage.map_code(&mut entry))?;
-    Ok(image_codec::linked_module_bytes([&resources.types, task_types], &images))
+    let emission = compile_images(&resources.programs, None, Vec::new(), worker, |stage| stage.map_code(&mut entry))?;
+    Ok(image_codec::linked_module_bytes([&resources.types, task_types], &emission.images))
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) struct UnitCode<'r> {
+    pub root: Option<native::NativeCode>,
+    pub functions: Vec<FunctionCode>,
+    pub resources: Option<(&'r crate::application::Resources, Vec<u8>)>,
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) fn compile_unit<'a, 'r: 'a>(
+    resources: Option<&'r crate::application::Resources>,
+    task_types: &[Ty],
+    body: Option<&'a ValueCode>,
+    functions: Vec<crate::application::NativeFunction<'a>>,
+    worker: &'a crate::compiler::Worker,
+    mut entry: impl FnMut(native::NativeCode) -> usize,
+) -> codec::Result<UnitCode<'r>> {
+    let programs = resources.map_or(&[][..], |resources| resources.programs.as_slice());
+    let emission = compile_images(programs, body, functions, worker, |stage| stage.map_code(&mut entry))?;
+    let resources = resources.map(|resources| {
+        (resources, image_codec::linked_module_bytes([&resources.types, task_types], &emission.images))
+    });
+    Ok(UnitCode { root: emission.root, functions: emission.functions, resources })
 }
 
 pub(crate) fn compiler_output<T: Encode>(value: &T) -> Vec<u8> {
