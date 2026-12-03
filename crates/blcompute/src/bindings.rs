@@ -244,30 +244,63 @@ impl StorageSlots<'_> {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DomainAlias {
+    key: u64,
+    entry: usize,
+}
+
+#[repr(C)]
+struct DomainAliasTable {
+    data: *const DomainAlias,
+    count: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::domain_alias_capacity"]
+    fn domain_alias_capacity(count: usize) -> usize;
+    #[link_name = "codec.type_layout::record_domain_alias"]
+    fn record_domain_alias(table: DomainAliasTable, identity: usize, source: usize) -> usize;
+    #[link_name = "codec.type_layout::resolve_domain_alias"]
+    fn resolve_domain_alias(table: DomainAliasTable, identity: usize, missing: usize) -> usize;
+}
+
+fn alias_table(aliases: &[DomainAlias]) -> DomainAliasTable {
+    DomainAliasTable { data: aliases.as_ptr(), count: aliases.len() }
+}
+
 struct RelationTargets<'a, D, T> {
     datasets: &'a [D],
     positions: Vec<Vec<T>>,
-    shared: BTreeMap<usize, usize>,
+    aliases: Vec<DomainAlias>,
 }
 
 impl<'a, D: DomainStorage, T> RelationTargets<'a, D, T> {
-    fn new(datasets: &'a [D], targets: impl Iterator<Item = (usize, T)>) -> Self {
+    fn new(datasets: &'a [D], count: usize, targets: impl Iterator<Item = (usize, T)>) -> Self {
         let mut positions: Vec<_> = datasets.iter().map(|_| Vec::new()).collect();
-        let mut shared = BTreeMap::new();
+        let mut aliases = Vec::new();
         for (old, target) in targets {
-            let source = datasets[old].read_identity()
-                .map_or(old, |identity| *shared.entry(identity).or_insert(old));
+            let mut source = old;
+            if let Some(identity) = datasets[old].read_identity() {
+                if aliases.is_empty() {
+                    let slots = unsafe { domain_alias_capacity(count.min(datasets.len())) };
+                    aliases.resize(slots, DomainAlias::default());
+                }
+                let table = DomainAliasTable { data: aliases.as_mut_ptr(), count: aliases.len() };
+                source = unsafe { record_domain_alias(table, identity, old) };
+            }
             positions[source].push(target);
         }
-        Self { datasets, positions, shared }
+        Self { datasets, positions, aliases }
     }
 
     fn source(&self, old: usize) -> Option<usize> {
         let source = match self.datasets[old].read_identity() {
-            Some(identity) => *self.shared.get(&identity)?,
+            Some(identity) => unsafe { resolve_domain_alias(alias_table(&self.aliases), identity, self.datasets.len()) },
             None => old,
         };
-        (!self.positions[source].is_empty()).then_some(source)
+        (!self.positions.get(source)?.is_empty()).then_some(source)
     }
 }
 
@@ -362,10 +395,7 @@ impl<D> DomainBindings<D> {
         let mut parts: Vec<_> = groups.iter()
             .map(|group| Self::from(Vec::with_capacity(group.len())))
             .collect();
-        let targets = groups.iter().enumerate().flat_map(|(part, group)| {
-            group.iter().copied().enumerate().map(move |(slot, old)| (old, (part, slot)))
-        });
-        self.remap_into(targets, Vec::new(), &mut parts)?;
+        self.remap_into(groups, Vec::new(), &mut parts)?;
         Ok(parts)
     }
     pub(crate) fn remap(&mut self, order: &[usize], additional: Vec<D>) -> Result<()>
@@ -373,87 +403,53 @@ impl<D> DomainBindings<D> {
         D: DomainStorage,
     {
         let mut result = Self::from(Vec::with_capacity(order.len()));
-        let targets = order.iter().copied().enumerate().map(|(slot, old)| (old, (0, slot)));
-        self.remap_into(targets, additional, std::slice::from_mut(&mut result))?;
+        self.remap_into(&[order], additional, std::slice::from_mut(&mut result))?;
         *self = result;
         Ok(())
     }
-    fn remap_into(
-        &mut self,
-        targets: impl Iterator<Item = (usize, (usize, usize))> + Clone,
-        additional: Vec<D>,
-        parts: &mut [Self],
-    ) -> Result<()>
+    fn remap_into(&mut self, groups: &[&[usize]], additional: Vec<D>, parts: &mut [Self]) -> Result<()>
     where
         D: DomainStorage,
     {
         let total = self.datasets.len() + additional.len();
-        let mut remaining = vec![0; total];
-        for (old, _) in targets.clone() {
-            let count = remaining
-                .get_mut(old)
-                .ok_or_else(|| error("域绑定重排索引越界"))?;
-            *count += 1;
+        let mut remaining = vec![0usize; total];
+        let group_input = DomainRemapGroups { data: groups.as_ptr().cast(), count: groups.len(), group: remap_group };
+        let counts = DomainRemapSpan { data: remaining.as_mut_ptr().cast(), count: total };
+        if !unsafe { count_domain_destinations(group_input, counts) } {
+            return Err(error("域绑定重排索引越界"));
         }
         self.datasets.extend(additional);
         let relations = std::mem::take(&mut self.domains).into_vec();
-        if !relations.is_empty() && targets.clone().next().is_some() {
-            let targets = RelationTargets::new(&self.datasets, targets.clone());
-            // Resolve aliases before expanding relations into the receiving groups.
+        let count = groups.iter().map(|group| group.len()).sum();
+        if !relations.is_empty() && count != 0 {
+            let destinations = groups.iter().enumerate().flat_map(|(part, group)| {
+                group.iter().copied().enumerate().map(move |(slot, old)| (old, DomainDestination { part, slot }))
+            });
+            let targets = RelationTargets::new(&self.datasets, count, destinations);
             let mut relations: Vec<_> = relations.into_iter()
                 .filter_map(|relation| relation.into_mapped(|old| targets.source(old))).collect();
             relations.sort_unstable();
             relations.dedup();
-            for relation in relations {
-                match relation {
-                    DomainRelation::Prefix { domain, offset, bytes, count } => {
-                        let mut counts = targets.positions[count.binding].as_slice();
-                        for targets in targets.positions[domain].chunk_by(|a,b| a.0 == b.0) {
-                            let part = targets[0].0;
-                            let start = counts.partition_point(|&(group, _)| group < part);
-                            let end = counts.partition_point(|&(group, _)| group <= part);
-                            for &(_, domain) in targets {
-                                for &(_, binding) in &counts[start..end] {
-                                    parts[part].domains.push(DomainRelation::Prefix {
-                                        domain, offset, bytes, count: PrefixCount { binding, word: count.word },
-                                    });
-                                }
-                            }
-                            counts = &counts[end..];
-                        }
-                    },
-                    DomainRelation::Element(range) => {
-                        let (&(part, binding), earlier) = targets.positions[range.binding].split_last().unwrap();
-                        for &(part, binding) in earlier {
-                            parts[part].domains.push(DomainRelation::Element(ElementRange { binding, ..range.clone() }));
-                        }
-                        parts[part].domains.push(DomainRelation::Element(ElementRange { binding, ..range }));
-                    },
-                }
-            }
-        }
-        let mut slots: Vec<_> = std::mem::take(&mut self.datasets)
-            .into_iter()
-            .map(Some)
-            .collect();
-        for (old, (part, _)) in targets {
-            let data = if remaining[old] == 1 {
-                slots[old].take().unwrap()
-            } else {
-                slots[old]
-                    .as_ref()
-                    .unwrap()
-                    .read_binding()
-                    .ok_or_else(|| error("域绑定重排不能重复可写存储"))?
+            let host_count = relations.len();
+            let mut routing = DomainRoutingInput { relations: &mut relations, positions: &targets.positions, parts };
+            let host = DomainRoutingHost {
+                context: std::ptr::from_mut(&mut routing).cast(), relation: remap_relation::<D>,
+                destinations: remap_destinations::<D>, prefix: remap_prefix::<D>, element: remap_element::<D>,
             };
-            parts[part].datasets.push(data);
-            remaining[old] -= 1;
+            unsafe { route_domain_relations(host_count, host); }
+        }
+        let slots = std::mem::take(&mut self.datasets).into_iter().map(Some).collect();
+        let mut transfer = DomainTransfer { slots, parts };
+        if !unsafe { transfer_domain_destinations(group_input, remaining.as_mut_ptr(),
+            std::ptr::from_mut(&mut transfer).cast(), deliver_domain_storage::<D>) } {
+            return Err(error("域绑定重排不能重复可写存储"));
         }
         for part in parts {
             part.domains.sort_unstable();
         }
         Ok(())
     }
+
     pub(crate) fn completed(&mut self, program: &ExecutionPlan) where D: DomainStorage {
         invalidate(&mut self.domains, &program.write_regions, StorageSlots::Direct);
         produce(&mut self.domains, program, |index| (index, 0),
@@ -473,6 +469,120 @@ impl<D> DomainBindings<D> {
     }
 }
 
+#[repr(C)]
+struct DomainRemapSpan {
+    data: DomainAddress,
+    count: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DomainRemapGroups {
+    data: DomainAddress,
+    count: usize,
+    group: unsafe extern "C" fn(DomainAddress, usize) -> DomainRemapSpan,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DomainDestination {
+    part: usize,
+    slot: usize,
+}
+
+#[repr(C)]
+struct DomainRoutingRelation {
+    domain: usize,
+    count_binding: usize,
+    prefix: u32,
+}
+
+struct DomainRoutingInput<'a, D> {
+    relations: &'a mut [DomainRelation],
+    positions: &'a [Vec<DomainDestination>],
+    parts: &'a mut [DomainBindings<D>],
+}
+
+struct DomainTransfer<'a, D> {
+    slots: Vec<Option<D>>,
+    parts: &'a mut [DomainBindings<D>],
+}
+
+type DomainTransferCallback = unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize, u32) -> u32;
+
+#[repr(C)]
+struct DomainRoutingHost {
+    context: *mut std::ffi::c_void,
+    relation: unsafe extern "C" fn(DomainAddress, usize) -> DomainRoutingRelation,
+    destinations: unsafe extern "C" fn(DomainAddress, usize) -> DomainRemapSpan,
+    prefix: unsafe extern "C" fn(*mut std::ffi::c_void, usize, DomainDestination, DomainDestination),
+    element: unsafe extern "C" fn(*mut std::ffi::c_void, usize, DomainDestination, u32),
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::count_domain_destinations"]
+    fn count_domain_destinations(groups: DomainRemapGroups, counts: DomainRemapSpan) -> bool;
+    #[link_name = "codec.type_layout::transfer_domain_destinations"]
+    fn transfer_domain_destinations(groups: DomainRemapGroups, counts: *mut usize,
+        output: *mut std::ffi::c_void, deliver: DomainTransferCallback) -> bool;
+    #[link_name = "codec.type_layout::route_domain_relations"]
+    fn route_domain_relations(count: usize, host: DomainRoutingHost);
+}
+
+unsafe extern "C" fn remap_group(address: DomainAddress, part: usize) -> DomainRemapSpan {
+    let group = unsafe { *address.cast::<&[usize]>().add(part) };
+    DomainRemapSpan { data: group.as_ptr().cast(), count: group.len() }
+}
+
+unsafe extern "C" fn remap_relation<D>(address: DomainAddress, index: usize) -> DomainRoutingRelation {
+    let routing = unsafe { &*address.cast::<DomainRoutingInput<'_, D>>() };
+    match &routing.relations[index] {
+        DomainRelation::Prefix { domain, count, .. } => DomainRoutingRelation {
+            domain: *domain, count_binding: count.binding, prefix: 1,
+        },
+        DomainRelation::Element(range) => DomainRoutingRelation { domain: range.binding, count_binding: 0, prefix: 0 },
+    }
+}
+
+unsafe extern "C" fn remap_destinations<D>(address: DomainAddress, source: usize) -> DomainRemapSpan {
+    let routing = unsafe { &*address.cast::<DomainRoutingInput<'_, D>>() };
+    let values = &routing.positions[source];
+    DomainRemapSpan { data: values.as_ptr().cast(), count: values.len() }
+}
+
+unsafe extern "C" fn remap_prefix<D>(
+    address: *mut std::ffi::c_void, index: usize, domain: DomainDestination, count: DomainDestination,
+) {
+    let routing = unsafe { &mut *address.cast::<DomainRoutingInput<'_, D>>() };
+    let DomainRelation::Prefix { offset, bytes, count: original, .. } = &routing.relations[index] else { unreachable!() };
+    routing.parts[domain.part].domains.push(DomainRelation::Prefix {
+        domain: domain.slot, offset: *offset, bytes: *bytes,
+        count: PrefixCount { binding: count.slot, word: original.word },
+    });
+}
+
+unsafe extern "C" fn remap_element<D>(
+    address: *mut std::ffi::c_void, index: usize, destination: DomainDestination, last: u32,
+) {
+    let routing = unsafe { &mut *address.cast::<DomainRoutingInput<'_, D>>() };
+    let DomainRelation::Element(range) = &mut routing.relations[index] else { unreachable!() };
+    let intervals = if last == 0 { range.intervals.clone() } else { std::mem::take(&mut range.intervals) };
+    routing.parts[destination.part].domains.push(DomainRelation::Element(ElementRange {
+        binding: destination.slot, offset: range.offset, scalar: range.scalar, intervals, known_bits: range.known_bits,
+    }));
+}
+
+unsafe extern "C" fn deliver_domain_storage<D: DomainStorage>(
+    address: *mut std::ffi::c_void, source: usize, part: usize, last: u32,
+) -> u32 {
+    let transfer = unsafe { &mut *address.cast::<DomainTransfer<'_, D>>() };
+    let value = if last != 0 { transfer.slots[source].take() }
+        else { transfer.slots[source].as_ref().unwrap().read_binding() };
+    let Some(value) = value else { return 0 };
+    transfer.parts[part].datasets.push(value);
+    1
+}
+
 /// Project initial private-frame facts that survive the first stage's writes.
 pub(crate) fn initial_frame_relations<D: DomainStorage>(
     datasets: &[D],
@@ -490,7 +600,7 @@ pub(crate) fn initial_frame_relations<D: DomainStorage>(
         let (source, start) = slots.location(binding);
         (source, ArgumentField { binding, start, end: u64::from(start) + u64::from(buffer.ty.size) })
     });
-    let targets = RelationTargets::new(datasets, fields);
+    let targets = RelationTargets::new(datasets, program.buffers().len(), fields);
     let source = |original| slots.selected(original).and_then(|slot| targets.source(slot));
     let mut prefixes = BTreeSet::new();
     let mut elements = BTreeSet::new();

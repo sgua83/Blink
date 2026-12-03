@@ -393,20 +393,26 @@ void initialize_first_bindings(FirstBindings map) on cpu {
     }
 }
 
-usize first_binding(FirstBindings map, u64 key, usize new_binding) on cpu {
+address first_binding_entry(FirstBindings map, u64 key) on cpu {
     let mask = map.slots - 1u64;
     let hash = (key ^ (key >> 16u64)) * 0x9e3779b1u64;
     usize slot = (hash ^ (hash >> 32u64)) & mask;
     while (true) {
-        let entry = first_binding_address(map, slot);
-        let prior = unsafe_position<FirstBinding>(entry).entry;
-        if (prior == 0u64) {
-            unsafe_position<FirstBinding>(entry) = FirstBinding(key, new_binding + 1u64);
-            return new_binding;
-        }
-        if (unsafe_position<FirstBinding>(entry).key == key) { return prior - 1u64; }
+        let bucket = first_binding_address(map, slot);
+        let entry = unsafe_position<FirstBinding>(bucket);
+        if (entry.entry == 0u64 || entry.key == key) { return bucket; }
         slot = (slot + 1u64) & mask;
     }
+}
+
+usize first_binding(FirstBindings map, u64 key, usize new_binding) on cpu {
+    let bucket = first_binding_entry(map, key);
+    let entry = unsafe_position<FirstBinding>(bucket).entry;
+    if (entry == 0u64) {
+        unsafe_position<FirstBinding>(bucket) = FirstBinding(key, new_binding + 1u64);
+        return new_binding;
+    }
+    return entry - 1u64;
 }
 
 usize count_member(FirstBindings fixed, usize binding, u64 key) on cpu {
@@ -1757,6 +1763,121 @@ extern "C" void bound_domain_completion(DomainCompletionRanges input, address ou
         let upper = min(interval.upper, last);
         if (input.limit_count == 0u64 || interval.lower <= upper) {
             push(output, BitRange(interval.lower, upper));
+        }
+        index += 1u64;
+    }
+}
+
+extern "C" usize domain_alias_capacity(usize count) on cpu {
+    return first_binding_slots(count);
+}
+
+extern "C" usize record_domain_alias(DomainAliasTable table, usize identity, usize source) on cpu {
+    return first_binding(FirstBindings(table.data, table.count), identity, source);
+}
+
+extern "C" usize resolve_domain_alias(DomainAliasTable table, usize identity, usize missing) on cpu {
+    if (table.count == 0u64) { return missing; }
+    let entry = first_binding_entry(FirstBindings(table.data, table.count), identity);
+    let encoded = unsafe_position<FirstBinding>(entry).entry;
+    return encoded == 0u64 ? missing : encoded - 1u64;
+}
+
+usize domain_remap_index(DomainRemapSpan group, usize slot) on cpu {
+    return unsafe_position<usize>(frame_slot_at(group.data, slot));
+}
+
+extern "C" bool count_domain_destinations(DomainRemapGroups groups, DomainRemapSpan counts) on cpu
+    requires nonzero(groups.group) {
+    usize part = 0u64;
+    while (part < groups.count) {
+        let group = groups.group(groups.data, part);
+        usize slot = 0u64;
+        while (slot < group.count) {
+            let old = domain_remap_index(group, slot);
+            if (old >= counts.count) { return false; }
+            let remaining = frame_slot_at(counts.data, old);
+            unsafe_position<usize>(remaining) += 1u64;
+            slot += 1u64;
+        }
+        part += 1u64;
+    }
+    return true;
+}
+
+extern "C" bool transfer_domain_destinations(DomainRemapGroups groups, address counts, address output,
+    cfn<u32,address,usize,usize,u32> deliver) on cpu requires nonzero(groups.group) requires nonzero(deliver) {
+    usize part = 0u64;
+    while (part < groups.count) {
+        let group = groups.group(groups.data, part);
+        usize slot = 0u64;
+        while (slot < group.count) {
+            let source = domain_remap_index(group, slot);
+            let remaining = frame_slot_at(counts, source);
+            let uses = unsafe_position<usize>(remaining);
+            if (deliver(output, source, part, u32(uses == 1u64)) == 0) { return false; }
+            unsafe_position<usize>(remaining) = uses - 1u64;
+            slot += 1u64;
+        }
+        part += 1u64;
+    }
+    return true;
+}
+
+DomainDestination domain_destination(DomainRemapSpan values, usize index) on cpu {
+    let entry = unsafe_address(address_bits(values.data) + index * size_of<DomainDestination>());
+    return unsafe_position<DomainDestination>(entry);
+}
+
+usize domain_part_end(DomainRemapSpan values, usize first, usize part) on cpu {
+    usize end = first + 1u64;
+    while (end < values.count && domain_destination(values, end).part == part) { end += 1u64; }
+    return end;
+}
+
+void route_domain_prefix(usize source, DomainRemapSpan domains, DomainRemapSpan counts, DomainRoutingHost host)
+    on cpu requires nonzero(host.prefix) {
+    usize domain = 0u64;
+    usize count = 0u64;
+    while (domain < domains.count && count < counts.count) {
+        let domain_part = domain_destination(domains, domain).part;
+        let count_part = domain_destination(counts, count).part;
+        if (domain_part < count_part) { domain = domain_part_end(domains, domain, domain_part); }
+        else if (domain_part > count_part) { count = domain_part_end(counts, count, count_part); }
+        else {
+            let domain_end = domain_part_end(domains, domain, domain_part);
+            let count_end = domain_part_end(counts, count, count_part);
+            usize from = domain;
+            while (from < domain_end) {
+                let destination = domain_destination(domains, from);
+                usize to = count;
+                while (to < count_end) {
+                    host.prefix(host.context, source, destination, domain_destination(counts, to));
+                    to += 1u64;
+                }
+                from += 1u64;
+            }
+            domain = domain_end;
+            count = count_end;
+        }
+    }
+}
+
+extern "C" void route_domain_relations(usize count, DomainRoutingHost host) on cpu
+    requires nonzero(host.relation) requires nonzero(host.destinations)
+    requires nonzero(host.prefix) requires nonzero(host.element) {
+    usize index = 0u64;
+    while (index < count) {
+        let relation = host.relation(host.context, index);
+        let destinations = host.destinations(host.context, relation.domain);
+        if (relation.prefix != 0) {
+            route_domain_prefix(index, destinations, host.destinations(host.context, relation.count_binding), host);
+        } else {
+            usize slot = 0u64;
+            while (slot < destinations.count) {
+                host.element(host.context, index, domain_destination(destinations, slot), u32(slot + 1u64 == destinations.count));
+                slot += 1u64;
+            }
         }
         index += 1u64;
     }

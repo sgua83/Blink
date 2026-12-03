@@ -413,3 +413,30 @@ extern "C" void publish_domain_facts(usize prefixes, usize elements, DomainPubli
 struct DomainCompletionRanges { address intervals; usize count; address limits; usize limit_count; };
 extern "C" void bound_domain_completion(DomainCompletionRanges input, address output,
     cfn<void,address,BitRange> push) on cpu requires nonzero(push);
+
+struct DomainAliasTable { address data; usize count; };
+extern "C" usize domain_alias_capacity(usize count) on cpu;
+extern "C" usize record_domain_alias(DomainAliasTable table, usize identity, usize source) on cpu;
+extern "C" usize resolve_domain_alias(DomainAliasTable table, usize identity, usize missing) on cpu;
+
+struct DomainRemapSpan { address data; usize count; };
+struct DomainRemapGroups {
+    address data; usize count;
+    cfn<DomainRemapSpan,address,usize> group;
+};
+extern "C" bool count_domain_destinations(DomainRemapGroups groups, DomainRemapSpan counts) on cpu requires nonzero(groups.group);
+extern "C" bool transfer_domain_destinations(DomainRemapGroups groups, address counts, address output,
+    cfn<u32,address,usize,usize,u32> deliver) on cpu requires nonzero(groups.group) requires nonzero(deliver);
+
+struct DomainDestination { usize part; usize slot; };
+struct DomainRoutingRelation { usize domain; usize count_binding; u32 prefix; };
+struct DomainRoutingHost {
+    address context;
+    cfn<DomainRoutingRelation,address,usize> relation;
+    cfn<DomainRemapSpan,address,usize> destinations;
+    cfn<void,address,usize,DomainDestination,DomainDestination> prefix;
+    cfn<void,address,usize,DomainDestination,u32> element;
+};
+extern "C" void route_domain_relations(usize count, DomainRoutingHost host) on cpu
+    requires nonzero(host.relation) requires nonzero(host.destinations)
+    requires nonzero(host.prefix) requires nonzero(host.element);
