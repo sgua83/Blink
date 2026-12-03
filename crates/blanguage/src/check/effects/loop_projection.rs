@@ -714,7 +714,7 @@ impl Builder<'_> {
         memory: Option<&address::MemoryEffect>) -> Result<()> {
         let changed = match (action, write, memory) {
             (LoopElementWrite::Bytes, Write::Memory { borrow, .. }, Some(memory)) => {
-                return unsafe { self.world.call(self.update_address_elements(borrow, memory)).await };
+                return unsafe { self.world.call(self.update_address_elements(borrow, memory, &BTreeMap::new())).await };
             }
             (LoopElementWrite::Unknown, _, _) => {
                 // The update walks the original mutable env. Only its resource

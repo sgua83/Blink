@@ -112,5 +112,5 @@ extern "C" bool classify_contract_access(address context, ContractQuery query,
     cfn<ContractEffect,address> next, ContractReferenceHost reference) on cpu
     requires nonzero(next) requires nonzero(reference.borrow) requires nonzero(reference.source) requires nonzero(reference.word);
 extern "C" bool project_contract_memory(address effects, cfn<ContractEffect,address> next,
-    address output, cfn<bool,address,ContractEffect> project) on cpu
+    bool written_values, address output, cfn<bool,address,ContractEffect> project) on cpu
     requires nonzero(next) requires nonzero(project);

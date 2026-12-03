@@ -776,7 +776,11 @@ impl Binding {
 // 更新描述只属于原共同元素模型，不成为运行期状态。
 pub(super) enum ElementUpdate<'a> {
     Unknown,
-    Bytes {effect:&'a address::MemoryEffect,index:Option<(bounds::Operand,(u32,u32))>},
+    Bytes {
+        effect: &'a address::MemoryEffect,
+        index: Option<(bounds::Operand, (u32, u32))>,
+        written_bindings: &'a BTreeMap<ValueIdentity, bounds::Proof>,
+    },
     Element { proof: &'a bounds::Proof, index: Option<(bounds::Operand,(u32,u32))>, when: Option<&'a bounds::Condition> },
     WholeFacts(&'a bounds::Proof),
 }
@@ -5993,7 +5997,7 @@ impl Builder<'_> {
                 }));
                 let mut byte_values = Vec::new();
                 let components = match &update {
-                    ElementUpdate::Bytes { effect, .. } => {
+                    ElementUpdate::Bytes { effect, written_bindings, .. } => {
                         let borrow = Arc::new(resource.clone());
                         let layout = address::Layout::of(&data.ty);
                         address::select_write_components(&data.ty.components, None, |component| {
@@ -6002,7 +6006,7 @@ impl Builder<'_> {
                             let Some(current) = &current else {
                                 return effect.written_bytes(&position, scalar, None) != 0;
                             };
-                            let proof = effect.written_numeric_value(&position, scalar, None, || {
+                            let proof = effect.written_numeric_value(&position, scalar, None, written_bindings, || {
                                 current.1.project(&[component], current.0.regs.len()).numeric_at_call(&BTreeMap::new())
                             });
                             if let Some(proof) = proof {

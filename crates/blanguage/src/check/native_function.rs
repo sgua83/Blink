@@ -173,6 +173,7 @@ unsafe extern "C" {
     fn project_contract_memory(
         effects: *mut c_void,
         next: unsafe extern "C" fn(*mut c_void) -> ContractEffect,
+        written_values: bool,
         output: *mut c_void,
         project: unsafe extern "C" fn(*mut c_void, ContractEffect) -> bool,
     ) -> bool;
@@ -180,6 +181,7 @@ unsafe extern "C" {
 
 fn project_contract_writes<F: FnMut(ContractEffect) -> bool>(
     access: &BTreeSet<view_contracts::Access>,
+    written_values: bool,
     mut project: F,
 ) -> bool {
     unsafe extern "C" fn write<F: FnMut(ContractEffect) -> bool>(output: *mut c_void, effect: ContractEffect) -> bool {
@@ -189,7 +191,7 @@ fn project_contract_writes<F: FnMut(ContractEffect) -> bool>(
     let mut effects = access.iter();
     unsafe {
         project_contract_memory(
-            std::ptr::from_mut(&mut effects).cast(), next_contract_effect,
+            std::ptr::from_mut(&mut effects).cast(), next_contract_effect, written_values,
             std::ptr::from_mut(&mut project).cast(), write::<F>,
         )
     }
@@ -637,21 +639,24 @@ impl Builder<'_> {
         Ok(())
     }
     #[inline(never)]
-    pub(super) fn native_call_memory(&self,name:&str,arguments:&BTreeMap<ValueIdentity,bounds::Proof>,project:impl Fn(usize)->bool)->Option<Vec<(view::Borrow,Option<Access>,Option<bounds::Proof>)>> {
+    pub(super) fn native_call_memory(
+        &self, name: &str, arguments: &BTreeMap<ValueIdentity, bounds::Proof>,
+        written_values: bool, local_parameter: impl Fn(usize) -> bool,
+    ) -> Option<Vec<(view::Borrow, Access, Option<bounds::Proof>)>> {
         let access = self.functions.access(name)?;
         let mut memory = Vec::new();
-        let complete = project_contract_writes(access, |effect| {
+        let complete = project_contract_writes(access, written_values, |effect| {
             let (borrows, when, written) = unsafe { (&*effect.borrow, &*effect.when, effect.written.as_ref()) };
             let path = when.projected_case(true, arguments);
             if !path.possible() { return true; }
             if borrows.content_inputs() { return false; }
             let borrow = borrows.map_sources_at_call(arguments, |source, _| match &source {
-                view::Source::Position(origin) if matches!(&origin.root, address::Root::Parameter(parameter) if project(*parameter)) =>
+                view::Source::Position(origin) if matches!(&origin.root, address::Root::Parameter(parameter) if local_parameter(*parameter)) =>
                     view::Borrow::default(),
                 _ => source.at_call(arguments),
             });
             let borrow = self.current_address_borrow(&borrow);
-            memory.push((borrow.restricted(&path), Some(effect.access), written.map(|proof| proof.at_call(arguments))));
+            memory.push((borrow.restricted(&path), effect.access, written.cloned()));
             true
         });
         complete.then_some(memory)
@@ -1221,14 +1226,14 @@ impl Builder<'_> {
         let(borrow,snapshots)=if content_context {
             let kind=if self.functions.read_only(name){address::Capture::Read}else{address::Capture::Write};
             (memory_borrow,Some(self.capture_address_values(memory_use,kind).into()))
-        }else{match self.native_call_memory(name,&view_arguments,|_|false) {
+        }else{match self.native_call_memory(name, &view_arguments, true, |_| false) {
             Some(mut memory)=>{
                 let borrow=memory.iter().fold(view::Borrow::default(),|mut result,(borrow,_,_)|{result.union(borrow);result}).restricted(&self.path);
                 let snapshots=if borrow.pending()&&!self.resolved_address_write(&borrow){
                     Some(self.capture_address_values(memory_use,address::Capture::Write).into())
                 }else{
                     for(source,_,_)in &mut memory{*source=source.restricted(&self.path);}
-                    unsafe { self.world.call(self.write_address_values(&borrow,&memory)).await }?;None
+                    unsafe { self.world.call(self.write_address_values(&borrow, &memory, &view_arguments)).await }?;None
                 };
                 (borrow,snapshots)
             },

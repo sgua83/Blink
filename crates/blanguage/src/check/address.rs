@@ -1565,6 +1565,7 @@ unsafe extern "C" {
 struct WrittenValue<'a, P> {
     coverage: EffectCoverage<'a>,
     previous_numeric: P,
+    written_bindings: &'a BTreeMap<ValueIdentity, bounds::Proof>,
     source: usize,
     regions: Option<Option<Vec<MemoryRegion>>>,
     incoming: Option<bounds::Proof>,
@@ -1608,7 +1609,9 @@ impl<P: Fn() -> bounds::Proof> WrittenValue<'_, P> {
         let Some(component) = origin.layout.parts.iter().position(|part| *part == (query.coverage.scalar, region.word)) else {
             return 0;
         };
-        let proof = written.as_ref().unwrap().project_numeric_at_call(&[component], origin.layout.parts.len(), &BTreeMap::new());
+        let proof = written.as_ref().unwrap().project_numeric_at_call(
+            &[component], origin.layout.parts.len(), query.written_bindings,
+        );
         if let Some(incoming) = &mut query.incoming {
             incoming.join(&proof, 1, None);
         } else {
@@ -1990,18 +1993,22 @@ impl MemoryEffect {
     pub(super) fn written_value(
         &self, position: &Position, scalar: Scalar, index: Option<bounds::Operand>, previous: &bounds::Proof,
     ) -> bounds::Proof {
-        self.written_numeric_value(position, scalar, index, || previous.numeric_at_call(&BTreeMap::new()))
+        self.written_numeric_value(position, scalar, index, &BTreeMap::new(), || {
+            previous.numeric_at_call(&BTreeMap::new())
+        })
             .unwrap_or_else(|| previous.clone())
     }
 
     // Coverage and the written numeric result come from the same traversal.
     pub(super) fn written_numeric_value(
         &self, position: &Position, scalar: Scalar, index: Option<bounds::Operand>,
+        written_bindings: &BTreeMap<ValueIdentity, bounds::Proof>,
         previous_numeric: impl Fn() -> bounds::Proof,
     ) -> Option<bounds::Proof> {
         WrittenValue {
             coverage: EffectCoverage { effect: self, position, scalar, index },
             previous_numeric,
+            written_bindings,
             source: 0,
             regions: None,
             incoming: None,
@@ -3069,21 +3076,24 @@ impl Builder<'_> {
         self.positions(place).iter().enumerate().filter_map(|(i,position)|positions.iter().any(|written|
             owned_presence::Presence::selected(written,position)!=owned_presence::Presence::None).then_some(i)).collect()
     }
-    pub(super) async fn update_address_elements(&mut self, borrow: &view::Borrow, effect: &MemoryEffect) -> Result<()> {
+    pub(super) async fn update_address_elements(
+        &mut self, borrow: &view::Borrow, effect: &MemoryEffect,
+        written_bindings: &BTreeMap<ValueIdentity, bounds::Proof>,
+    ) -> Result<()> {
         let mut sources = borrow.sources.borrowed_entries();
         while let Some((resource, index)) = address_element_update(&mut sources) {
             unsafe { self.world.call(self.update_application_elements(
-                &[], &resource, &[], application::ElementUpdate::Bytes { effect, index },
+                &[], &resource, &[], application::ElementUpdate::Bytes { effect, index, written_bindings },
             )).await }?;
         }
         Ok(())
     }
 
-    pub(super) async fn write_address_values(&mut self,borrow:&view::Borrow,memory:&[(view::Borrow,Option<Access>,Option<bounds::Proof>)])->Result<()> {
-        let borrow=self.current_address_borrow(borrow);let mut effect=MemoryEffect::default();
-        for(source,access,written)in memory{if let Some(access)=access.filter(|access|access.writes()){
-            let source=self.current_address_borrow(source);effect.union(MemoryEffect::of(&source,access,written.as_ref()));
-        }}
+    pub(super) async fn write_address_values(
+        &mut self, borrow: &view::Borrow, memory: &[(view::Borrow, Access, Option<bounds::Proof>)],
+        written_bindings: &BTreeMap<ValueIdentity, bounds::Proof>,
+    ) -> Result<()> {
+        let borrow = self.current_address_borrow(borrow);
         if !self.resolved_address_write(&borrow) {
         let data=self.env.values().flat_map(Binding::application_resources)
             .map(|data|application::DataReference::direct(data.clone())).collect::<Vec<_>>();
@@ -3099,7 +3109,12 @@ impl Builder<'_> {
             }
         }
         }else{
-        unsafe { self.world.call(self.update_address_elements(&borrow,&effect)).await }?;
+        let mut effect = MemoryEffect::default();
+        for (source, access, written) in memory {
+            let source = self.current_address_borrow(source);
+            effect.union(MemoryEffect::of(&source, *access, written.as_ref()));
+        }
+        unsafe { self.world.call(self.update_address_elements(&borrow, &effect, written_bindings)).await }?;
         let selected = self.env.iter().filter_map(|(name, binding)| {
             let previous = match binding {
                 Binding::Owned(owner) => &owner.proof,
@@ -3113,7 +3128,7 @@ impl Builder<'_> {
             let width = layout.len();
             let mut ranges = bounds::Proof::default();
             let components = select_write_components(&layout[..width.min(positions.len())], None, |component| {
-                let proof = effect.written_numeric_value(&positions[component], layout[component].0, index, || {
+                let proof = effect.written_numeric_value(&positions[component], layout[component].0, index, written_bindings, || {
                     previous.project(&[component], width).numeric_at_call(&BTreeMap::new())
                 });
                 if let Some(proof) = proof {
@@ -3365,7 +3380,8 @@ impl Builder<'_> {
         if written.pending()&&!self.resolved_address_write(&written){
             let snapshots=self.capture_address_values(usage,address::Capture::Write);
             if let view::Requirement::Memory{snapshots:target,..}=&mut self.view_model.uses[usage].requirement{*target=Some(snapshots.into());}
-        }else{let memory=[(written,Some(Access::Write),None)];unsafe { self.world.call(self.write_address_values(&memory[0].0,&memory)).await }?;}
+        }else{let memory = [(written, Access::Write, None)];
+            unsafe { self.world.call(self.write_address_values(&memory[0].0, &memory, &BTreeMap::new())).await }?;}
         Ok(usage)
     }
     pub(super) async fn position_address(&mut self,args:&Expressions,span:Span)->Result<Option<Value>>{

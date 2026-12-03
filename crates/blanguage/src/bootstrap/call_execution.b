@@ -435,11 +435,14 @@ extern "C" bool classify_contract_access(address context, ContractQuery query,
 }
 
 extern "C" bool project_contract_memory(address effects, cfn<ContractEffect,address> next,
-    address output, cfn<bool,address,ContractEffect> project) on cpu
+    bool written_values, address output, cfn<bool,address,ContractEffect> project) on cpu
     requires nonzero(next) requires nonzero(project) {
     while (true) {
-        let effect = next(effects);
+        ContractEffect effect = next(effects);
         if (effect.kind == ContractEffectKind::End) { return true; }
-        if (contract_memory_write(effect) && !project(output, effect)) { return false; }
+        if (contract_memory_write(effect)) {
+            if (!written_values) { effect.written = address(); }
+            if (!project(output, effect)) { return false; }
+        }
     }
 }

@@ -663,7 +663,9 @@ impl Builder<'_> {
                     }
                     normalized.retain(|write|!matches!(write,Write::Position{call:Some(origin),place,..}
                         if origin.same_node(&call)&&!owned.iter().chain(local.iter()).any(|arg|arg.same_node(place))));
-                    match self.native_call_memory(&instance.name,&arguments,|parameter|syntax.get(parameter).is_some_and(|arg|local.iter().any(|place|place.same_node(&arg)))) {
+                    match self.native_call_memory(&instance.name, &arguments, false, |parameter| {
+                        syntax.get(parameter).is_some_and(|arg| local.iter().any(|place| place.same_node(&arg)))
+                    }) {
                         Some(memory)=>{
                             normalized.extend(memory.into_iter().filter_map(|(borrow,_,_)|{
                                 let borrow=borrow.restricted(&self.path);

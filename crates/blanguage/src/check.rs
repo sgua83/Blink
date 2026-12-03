@@ -2616,7 +2616,11 @@ impl<'a> Builder<'a> {
             WritePlaceNeed::Pending=>facts.pending=u32::from(memory.as_ref().unwrap().1.pending()),
             WritePlaceNeed::Resolved=>facts.resolved=u32::from(self.resolved_address_write(&memory.as_ref().unwrap().1)),
             WritePlaceNeed::Snapshot=>snapshots=Some(self.capture_address_values(self.view_model.uses.len(),address::Capture::Write).into()),
-            WritePlaceNeed::AddressWrite=>{let(_,borrow)=memory.as_ref().unwrap();unsafe {self.world.call(self.write_address_values(borrow,&[(borrow.clone(),Some(Access::Write),written.clone())])).await}?;},
+            WritePlaceNeed::AddressWrite => {
+                let (_, borrow) = memory.as_ref().unwrap();
+                let writes = [(borrow.clone(), Access::Write, written.clone())];
+                unsafe { self.world.call(self.write_address_values(borrow, &writes, &BTreeMap::new())).await }?;
+            },
             WritePlaceNeed::BorrowFields=>{fields=p.ty().borrow_fields();facts.fields=fields.len()as u64;},
             WritePlaceNeed::BorrowField=>facts.field_address=u32::from(fields[cursor.part as usize].1.is_address()),
             WritePlaceNeed::AddField=>{let word=fields[cursor.part as usize].0;address_fields.push((word,p.ty().components.iter().position(|(_,at)|*at==word).unwrap()));},
