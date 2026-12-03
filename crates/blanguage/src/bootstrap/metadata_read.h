@@ -72,9 +72,26 @@ struct ManifestExpected {
     ManifestIdentity identity; ManifestChoice selection;
     address context; u64 source_count; u64 requirement_count;
 };
-struct ManifestReadResult {
-    ManifestIdentity identity; address imports_digest; address native_digest; u32 same_source; u32 status;
+struct ManifestReferences { ReadBytes bytes; u64 count; };
+struct CachedManifestKey {
+    ReadBytes encoding;
+    ReadBytes name;
+    ReadBytes module_name;
+    ReadBytes imports;
+    u64 import_count;
+    u32 tag;
 };
+struct ManifestReadResult {
+    ManifestIdentity identity;
+    address imports_digest;
+    address native_digest;
+    ManifestReferences declarations;
+    u32 same_source;
+    u32 status;
+};
+
+// Consume one row from a declaration range returned by a successful manifest read.
+extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) on cpu;
 
 struct ManifestWriter { address output; cfn<void,address,ReadBytes> append; };
 

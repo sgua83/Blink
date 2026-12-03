@@ -3,6 +3,8 @@ import blink.text_core;
 import bootstrap.proof_facts;
 import bootstrap.declarations;
 import bootstrap.names;
+import bootstrap.metadata_read;
+import blink.windows.coff;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -247,17 +249,14 @@ const u32 DECL_TYPE_SET_NAME = 6;
 const u32 DECL_IMPLEMENTATION = 7;
 const u32 DECL_COMPILED_CONTRACT = 8;
 
-void digest_reference(inout DigestState state, ReferenceKey key, u32 imported, ReferenceHost host) on cpu
-    requires nonzero(host.name) requires nonzero(host.function) requires nonzero(host.record)
-    requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
-    requires nonzero(host.type_set_names.visible) {
+void digest_reference_encoding(inout DigestState state, ReferenceKey key,
+    cfn<NameBytes,address,u64> name_at) on cpu requires nonzero(name_at) {
     u64 key_length = 12u64 + key.name.length;
     if (key.tag >= DECL_VALUE_NAME && key.tag <= DECL_TYPE_SET_NAME) {
         key_length += 16u64 + key.module_name.length;
         u64 index = 0u64;
         while (index < key.import_count) {
-            key_length += 8u64 + host.name(key.imports, index).length;
+            key_length += 8u64 + name_at(key.imports, index).length;
             index += 1u64;
         }
         digest_reference_name(state, key_length, key.tag, key.name);
@@ -265,15 +264,32 @@ void digest_reference(inout DigestState state, ReferenceKey key, u32 imported, R
         digest_length(state, key.import_count);
         index = 0u64;
         while (index < key.import_count) {
-            NameBytes name = host.name(key.imports, index);
+            NameBytes name = name_at(key.imports, index);
             digest_field(state, DigestField(name.bytes, name.length));
             index += 1u64;
         }
+        return;
+    }
+    if (key.tag == DECL_COMPILED_CONTRACT) {
+        digest_reference_name(state, key_length + 8u64 + key.module_name.length, key.tag, key.name);
+        digest_field(state, key.module_name);
+    } else {
+        digest_reference_name(state, key_length, key.tag, key.name);
+    }
+}
+
+void digest_reference_result(inout DigestState state, ReferenceKey key, u32 imported,
+    ReferenceHost host, cfn<NameBytes,address,u64> name_at) on cpu
+    requires nonzero(name_at) requires nonzero(host.function) requires nonzero(host.record)
+    requires nonzero(host.type_set) requires nonzero(host.contract)
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) {
+    if (key.tag >= DECL_VALUE_NAME && key.tag <= DECL_TYPE_SET_NAME) {
         ReferenceNamespace directory = key.tag == DECL_VALUE_NAME ? host.value_names
             : key.tag == DECL_RECORD_NAME ? host.record_names : host.type_set_names;
         Resolution result = resolve(directory.catalog, NameBytes(key.name.bytes, key.name.length),
             NameBytes(key.module_name.bytes, key.module_name.length), key.imports, key.import_count,
-            host.name, directory.visible);
+            name_at, directory.visible);
         u32 status = key.tag == DECL_TYPE_SET_NAME && result.count != 1u64 ? 0 : u32(result.count);
         digest_name_resolution(state, status, DigestField(result.name.bytes, result.name.length));
         return;
@@ -281,11 +297,8 @@ void digest_reference(inout DigestState state, ReferenceKey key, u32 imported, R
 
     DigestField value = missing_reference();
     if (key.tag == DECL_COMPILED_CONTRACT) {
-        digest_reference_name(state, key_length + 8u64 + key.module_name.length, key.tag, key.name);
-        digest_field(state, key.module_name);
         if (imported != 0) { value = host.contract(host.context, key.module_name, key.name); }
     } else {
-        digest_reference_name(state, key_length, key.tag, key.name);
         if (key.tag == DECL_RECORD) {
             value = host.record(host.context, key.name);
         } else if (key.tag == DECL_TYPE_SET) {
@@ -308,23 +321,31 @@ void digest_reference(inout DigestState state, ReferenceKey key, u32 imported, R
     if (present != u8(0)) { digest_field(state, value); }
 }
 
-extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host, address output) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
-    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
-    requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
-    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
-    requires nonzero(host.type_set_names.visible) {
-    DigestState state = sha256_start();
+void digest_dependency_prefix(inout DigestState state, u64 declaration_count, u32 imported, ReferenceHost host) on cpu
+    requires nonzero(host.next_symbol) requires nonzero(host.symbol)
+    requires nonzero(host.requirement) {
     DigestField symbol = host.next_symbol(host.symbol_stream);
     while (address_bits(symbol.bytes) != 0u64) {
         digest_symbol(state, symbol, imported, host);
         symbol = host.next_symbol(host.symbol_stream);
     }
     digest_field(state, DigestField(address_of(declaration_count), 8u64));
-    ReferenceKey key = host.next_declaration(host.declaration_stream);
+}
+
+extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host,
+    ReferenceEntries entries, address output) on cpu
+    requires nonzero(host.next_symbol) requires nonzero(entries.next) requires nonzero(entries.name)
+    requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
+    requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
+    requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
+    requires nonzero(host.type_set_names.visible) {
+    DigestState state = sha256_start();
+    digest_dependency_prefix(state, declaration_count, imported, host);
+    ReferenceKey key = entries.next(entries.stream);
     while (address_bits(key.name.bytes) != 0u64) {
-        digest_reference(state, key, imported, host);
-        key = host.next_declaration(host.declaration_stream);
+        digest_reference_encoding(state, key, entries.name);
+        digest_reference_result(state, key, imported, host, entries.name);
+        key = entries.next(entries.stream);
     }
     sha256_finish(state, output);
 }
@@ -340,25 +361,49 @@ bool digest_matches(address left, address right) on cpu {
     return true;
 }
 
-extern "C" bool matches_dependency_reuse(u64 declarations, u32 imported, ReferenceHost host, address expected) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
+// A qualified-owner query and an unqualified search each begin at the first import.
+extern "C" NameBytes cached_import_name(address context, u64 index) on cpu {
+    MetaCursor cursor = unsafe_position<MetaCursor>(context);
+    if (index == 0u64) { cursor.position = 0u64; }
+    let field = resource_text(cursor).value;
+    unsafe_position<MetaCursor>(context) = cursor;
+    return NameBytes(field.bytes, field.length);
+}
+
+extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u32 imported,
+    ReferenceHost host, address expected) on cpu
+    requires nonzero(host.next_symbol)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible) {
+    DigestState state = sha256_start();
+    digest_dependency_prefix(state, count, imported, host);
+    MetaCursor rows = MetaCursor(ReadBytes(declarations.bytes, declarations.length), 0u64);
+    u64 index = 0u64;
+    while (index < count) {
+        let row = next_cached_manifest_key(rows);
+        digest_field(state, DigestField(row.encoding.bytes, row.encoding.length));
+        MetaCursor imports = MetaCursor(row.imports, 0u64);
+        let key = ReferenceKey(DigestField(row.name.bytes, row.name.length),
+            DigestField(row.module_name.bytes, row.module_name.length), address_of(imports),
+            row.import_count, row.tag);
+        digest_reference_result(state, key, imported, host, c_function(cached_import_name));
+        index += 1u64;
+    }
     array<u8,32> digest = array<u8,32>(u8(0));
     address bytes = address_of(digest[0]);
-    dependency_digest(declarations, imported, host, bytes);
+    sha256_finish(state, bytes);
     return digest_matches(bytes, expected);
 }
 
-extern "C" u32 matches_object_reuse(u64 declarations, u32 imported, ReferenceHost host, ObjectReuse reuse) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
+extern "C" u32 matches_object_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, ObjectReuse reuse) on cpu
+    requires nonzero(host.next_symbol)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible) requires nonzero(reuse.load_runtime) {
-    if (!matches_dependency_reuse(declarations, imported, host, reuse.imports)) { return 0; }
+    if (!matches_dependency_reuse(declarations, count, imported, host, reuse.imports)) { return 0; }
     if (address_bits(reuse.runtime) == 0u64) { return 1; }
     array<u8,32> digest = array<u8,32>(u8(0));
     address bytes = address_of(digest[0]);

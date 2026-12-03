@@ -525,7 +525,7 @@ void manifest_names(inout ManifestScan scan, ManifestReceiver receiver, bool ins
             } else if (receiver.json.output != address()) {
                 if(index!=0u64){manifest_json(receiver.json,",");}
                 manifest_json_text(receiver.json,name);
-            } else {
+            } else if (scan.expected == address()) {
                 receiver.name(receiver.context,name);
             }
         }
@@ -586,7 +586,7 @@ void manifest_declaration(inout ManifestScan scan, ManifestReceiver receiver,u64
         if(receiver.json.output!=address()){
             if(has_imports){manifest_json(receiver.json,"]");}
             manifest_json(receiver.json,"}");
-        }else{
+        } else if (scan.expected == address()) {
             receiver.declaration(receiver.context,ManifestVariant(name,module_name,tag));
         }
     }
@@ -701,6 +701,7 @@ ManifestReadResult manifest_records(inout ManifestScan scan, ManifestReceiver re
         manifest_json(receiver.json,",\"declarations\":[");
     }
     u64 declarations = manifest_number(scan,8u64);
+    let first_declaration = scan.cursor.position;
     index=0u64;
     while (index<declarations && scan.status == 0) {
         manifest_declaration(scan,receiver,index);
@@ -710,7 +711,32 @@ ManifestReadResult manifest_records(inout ManifestScan scan, ManifestReceiver re
         scan.status = MANIFEST_TRAILING;
     }
     if(scan.status==0 && receiver.json.output!=address()){manifest_json(receiver.json,"]}");}
-    return ManifestReadResult(identity,imports_digest,native_digest,u32(scan.same_source),scan.status);
+    let bytes = ReadBytes(at(scan.cursor.input.bytes, first_declaration), scan.cursor.position - first_declaration);
+    return ManifestReadResult(identity, imports_digest, native_digest, ManifestReferences(bytes, declarations),
+        u32(scan.same_source), scan.status);
+}
+
+extern "C" CachedManifestKey next_cached_manifest_key(inout MetaCursor cursor) on cpu {
+    let start = cursor.position;
+    let tag = u32(number(cursor, 4u64, 8).value);
+    let name = resource_range(cursor, true).value;
+    ReadBytes module_name = empty();
+    ReadBytes imports = empty();
+    u64 count = 0u64;
+    bool scoped = tag >= 4 && tag <= 6;
+    if (scoped || tag == 8) { module_name = resource_range(cursor, true).value; }
+    if (scoped) {
+        count = number(cursor, 8u64, 8).value;
+        let first = cursor.position;
+        u64 index = 0u64;
+        while (index < count) {
+            resource_range(cursor, true);
+            index += 1u64;
+        }
+        imports = ReadBytes(at(cursor.input.bytes, first), cursor.position - first);
+    }
+    let encoding = ReadBytes(at(cursor.input.bytes, start), cursor.position - start);
+    return CachedManifestKey(encoding, name, module_name, imports, count, tag);
 }
 
 extern "C" ManifestReadResult read_manifest(ReadBytes input, u64 magic, ManifestReceiver receiver, address expected) on cpu
@@ -724,7 +750,7 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, u64 magic, Manifest
     if (signature.error != 0 || signature.value != magic) {
         ManifestIdentity identity = ManifestIdentity(empty(),empty(),empty(),empty(),empty(),0);
         address absent = unsafe_address(0u64);
-        return ManifestReadResult(identity,absent,absent,0,MANIFEST_ABSENT);
+        return ManifestReadResult(identity,absent,absent,ManifestReferences(empty(),0u64),0,MANIFEST_ABSENT);
     }
     ReadBytes payload = ReadBytes(at(input.bytes,cursor.position),input.length-cursor.position);
     ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true,u32(magic>>32u64));

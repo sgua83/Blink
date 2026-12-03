@@ -96,11 +96,8 @@ struct FunctionReference {
 #[repr(C)]
 struct ReferenceHost<'a> {
     symbol_stream: *mut c_void,
-    declaration_stream: *mut c_void,
     context: *const c_void,
     next_symbol: unsafe extern "C" fn(*mut c_void) -> ByteField,
-    next_declaration: unsafe extern "C" fn(*mut c_void) -> ReferenceKey,
-    name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
     symbol: unsafe extern "C" fn(*const c_void, ByteField) -> CompiledSymbol,
     requirement: unsafe extern "C" fn(*const c_void, ByteField, ByteField) -> u32,
     function: unsafe extern "C" fn(*const c_void, ByteField) -> FunctionReference,
@@ -112,9 +109,17 @@ struct ReferenceHost<'a> {
     type_set_names: ResolutionCatalog<'a>,
 }
 
+#[repr(C)]
+struct ReferenceEntries {
+    stream: *mut c_void,
+    next: unsafe extern "C" fn(*mut c_void) -> ReferenceKey,
+    name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.build_digest::dependency_digest"]
-    fn dependency_digest(declaration_count: usize, imported: u32, host: ReferenceHost<'_>, output: &mut [u8; 32]);
+    fn dependency_digest(declaration_count: usize, imported: u32, host: ReferenceHost<'_>,
+        entries: ReferenceEntries, output: &mut [u8; 32]);
 }
 
 type NameField = unsafe extern "C" fn(*const c_void, usize) -> ByteField;
@@ -222,20 +227,16 @@ unsafe extern "C" fn reference_contract(context: *const c_void, provider: ByteFi
         .map_or(ABSENT, |bytes| bytes.as_slice().into())
 }
 
-fn reference_host<'a, 'symbol, 'declaration, S, D>(
-    sources: &'a ReferenceSources<'_>, symbols: &mut S, used: &mut D,
+fn reference_host<'a, 'symbol, S>(
+    sources: &'a ReferenceSources<'_>, symbols: &mut S,
 ) -> ReferenceHost<'a>
 where
     S: Iterator<Item = &'symbol str>,
-    D: Iterator<Item = &'declaration Declaration>,
 {
     ReferenceHost {
         symbol_stream: ptr::from_mut(symbols).cast(),
-        declaration_stream: ptr::from_mut(used).cast(),
         context: ptr::from_ref(sources).cast(),
         next_symbol: next_symbol::<S>,
-        next_declaration: next_declaration::<D>,
-        name: import_name,
         symbol: reference_symbol,
         requirement: reference_requirement,
         function: reference_function,
@@ -257,9 +258,12 @@ where
 {
     let sources = ReferenceSources { declarations, imported };
     let mut symbols = symbols.into_iter();
-    let host = reference_host(&sources, &mut symbols, &mut used);
+    let host = reference_host(&sources, &mut symbols);
+    let entries = ReferenceEntries {
+        stream: ptr::from_mut(&mut used).cast(), next: next_declaration::<D>, name: import_name,
+    };
     let mut digest = [0; 32];
-    unsafe { dependency_digest(used.len(), u32::from(imported.is_some()), host, &mut digest) };
+    unsafe { dependency_digest(used.len(), u32::from(imported.is_some()), host, entries, &mut digest) };
     digest
 }
 
@@ -273,9 +277,9 @@ struct ObjectReuse {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_digest::matches_dependency_reuse"]
-    fn matches_dependency_reuse(declarations: usize, imported: u32, host: ReferenceHost<'_>, expected: &[u8; 32]) -> bool;
+    fn matches_dependency_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, expected: &[u8; 32]) -> bool;
     #[link_name = "bootstrap.build_digest::matches_object_reuse"]
-    fn matches_object_reuse(declarations: usize, imported: u32, host: ReferenceHost<'_>, reuse: ObjectReuse) -> u32;
+    fn matches_object_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, reuse: ObjectReuse) -> u32;
 }
 
 struct RuntimeDigest<'a> {
@@ -304,9 +308,8 @@ impl ReuseInputs<'_> {
     ) -> bool {
         let sources = ReferenceSources { declarations, imported };
         let mut symbols = symbols;
-        let mut used = self.declarations.iter();
-        let host = reference_host(&sources, &mut symbols, &mut used);
-        unsafe { matches_dependency_reuse(used.len(), u32::from(imported.is_some()), host, self.imports) }
+        let host = reference_host(&sources, &mut symbols);
+        unsafe { matches_dependency_reuse(self.declarations.into(), self.declaration_count, u32::from(imported.is_some()), host, self.imports) }
     }
 
     pub(super) fn matches_object<'symbol>(
@@ -315,8 +318,7 @@ impl ReuseInputs<'_> {
     ) -> Result<bool> {
         let sources = ReferenceSources { declarations, imported };
         let mut symbols = symbols.into_iter();
-        let mut used = self.declarations.iter();
-        let host = reference_host(&sources, &mut symbols, &mut used);
+        let host = reference_host(&sources, &mut symbols);
         let mut runtime = RuntimeDigest { load: &mut load_runtime, error: None };
         let reuse = ObjectReuse {
             imports: self.imports,
@@ -324,7 +326,7 @@ impl ReuseInputs<'_> {
             context: ptr::from_mut(&mut runtime).cast(),
             load_runtime: load_runtime_digest,
         };
-        let matches = unsafe { matches_object_reuse(used.len(), u32::from(imported.is_some()), host, reuse) };
+        let matches = unsafe { matches_object_reuse(self.declarations.into(), self.declaration_count, u32::from(imported.is_some()), host, reuse) };
         runtime.error.map_or(Ok(matches != 0), Err)
     }
 }
@@ -529,10 +531,17 @@ struct ManifestVariant {
 }
 
 #[repr(C)]
+struct ManifestReferences {
+    bytes: ByteField,
+    count: usize,
+}
+
+#[repr(C)]
 struct ManifestReadResult {
     identity: ManifestIdentity,
     imports_digest: *const u8,
     native_digest: *const u8,
+    declarations: ManifestReferences,
     same_source: u32,
     status: u32,
 }
@@ -744,7 +753,8 @@ pub(super) fn decode_json(bytes: &[u8], digest: &[u8; 32]) -> Result<Option<Stri
 pub(super) struct ReuseInputs<'a> {
     imports: &'a [u8; 32],
     native: Option<&'a [u8; 32]>,
-    declarations: Vec<Declaration>,
+    declarations: &'a [u8],
+    declaration_count: usize,
 }
 
 pub(super) fn match_source<'a>(bytes: &'a [u8], source: &SourceInputs) -> Result<Option<ReuseInputs<'a>>> {
@@ -762,7 +772,11 @@ pub(super) fn match_source<'a>(bytes: &'a [u8], source: &SourceInputs) -> Result
     Ok(Some(ReuseInputs {
         imports: unsafe { &*manifest.imports_digest.cast::<[u8; 32]>() },
         native: unsafe { manifest.native_digest.cast::<[u8; 32]>().as_ref() },
-        declarations: projection.declarations,
+        // The B reader validated the declaration range inside this same artifact.
+        declarations: unsafe { std::slice::from_raw_parts(
+            manifest.declarations.bytes.bytes, manifest.declarations.bytes.length,
+        ) },
+        declaration_count: manifest.declarations.count,
     }))
 }
 

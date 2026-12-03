@@ -50,11 +50,8 @@ struct ReferenceNamespace { address catalog; cfn<u32,address> visible; };
 
 struct ReferenceHost {
     address symbol_stream;
-    address declaration_stream;
     address context;
     cfn<DigestField,address> next_symbol;
-    cfn<ReferenceKey,address> next_declaration;
-    cfn<NameBytes,address,u64> name;
     cfn<CompiledSymbol,address,DigestField> ensures memory(read) symbol;
     cfn<u32,address,DigestField,DigestField> ensures memory(read) requirement;
     cfn<FunctionReference,address,DigestField> ensures memory(read) function;
@@ -66,15 +63,21 @@ struct ReferenceHost {
     ReferenceNamespace type_set_names;
 };
 
-extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host, address output) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
+struct ReferenceEntries {
+    address stream;
+    cfn<ReferenceKey,address> next;
+    cfn<NameBytes,address,u64> name;
+};
+
+extern "C" void dependency_digest(u64 declaration_count, u32 imported, ReferenceHost host, ReferenceEntries entries, address output) on cpu
+    requires nonzero(host.next_symbol) requires nonzero(entries.next) requires nonzero(entries.name)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
     requires nonzero(host.type_set_names.visible);
 
-extern "C" bool matches_dependency_reuse(u64 declarations, u32 imported, ReferenceHost host, address expected) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
+extern "C" bool matches_dependency_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, address expected) on cpu
+    requires nonzero(host.next_symbol)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
@@ -86,8 +89,8 @@ struct ObjectReuse {
     address context;
     cfn<u32,address,address> load_runtime;
 };
-extern "C" u32 matches_object_reuse(u64 declarations, u32 imported, ReferenceHost host, ObjectReuse reuse) on cpu
-    requires nonzero(host.next_symbol) requires nonzero(host.next_declaration) requires nonzero(host.name)
+extern "C" u32 matches_object_reuse(DigestField declarations, u64 count, u32 imported, ReferenceHost host, ObjectReuse reuse) on cpu
+    requires nonzero(host.next_symbol)
     requires nonzero(host.symbol) requires nonzero(host.requirement) requires nonzero(host.function)
     requires nonzero(host.record) requires nonzero(host.type_set) requires nonzero(host.contract)
     requires nonzero(host.value_names.visible) requires nonzero(host.record_names.visible)
