@@ -1,6 +1,6 @@
 use super::ValueIdentity;
 use crate::codec::{ReadStatus, contracts::{self, Native, Slot}};
-use std::{ffi::c_void, mem::{self, ManuallyDrop}, ops::{Deref, DerefMut}, ptr, slice};
+use std::{cmp::Ordering, ffi::c_void, mem::{self, ManuallyDrop}, ops::{Deref, DerefMut}, ptr, slice};
 
 /// The native list preserves source order, including the primary origin and repetitions.
 #[repr(C)]
@@ -178,6 +178,14 @@ macro_rules! owned_sequence {
 owned_sequence!(OriginList, ValueIdentity, copy_list, |list: &mut OriginList| unsafe {
     super::facts::clear_tree(contracts::slot(list));
 });
+
+impl Ord for OriginList {
+    fn cmp(&self, other: &Self) -> Ordering { self.as_slice().cmp(other.as_slice()) }
+}
+
+impl PartialOrd for OriginList {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
 owned_sequence!(OriginRows, OriginList, copy_rows, |rows: &mut OriginRows| unsafe {
     clear_rows(rows);
 });

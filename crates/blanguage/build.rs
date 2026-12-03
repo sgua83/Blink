@@ -172,7 +172,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "proof_domain_join" => &["proof_facts", "fact_key", "scalar_fold", "proof_origins"],
                 "application_snapshot" => &["ir_dataflow", "source_writes"],
                 "call_aliases" => &["fact_key"],
-                "call_arguments" => &["proof_facts", "output_bindings", "clause_storage"],
+                "call_arguments" => &["proof_facts", "output_bindings", "clause_storage", "proof_origins"],
                 "call_execution" => &["proof_facts"],
                 "source_writes" => &["proof_facts"],
                 "numeric_bounds" => &["fact_key", "proof_facts", "output_bindings"],

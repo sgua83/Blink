@@ -1,5 +1,6 @@
 module bootstrap.call_arguments;
 import bootstrap.proof_facts;
+import bootstrap.proof_origins;
 import bootstrap.clause_storage;
 import bootstrap.output_bindings;
 import bootstrap.ir_dataflow;
@@ -659,39 +660,32 @@ extern "C" void bind_address_origin(AddressOriginRoot root, AddressOriginBinding
     }
 }
 
-extern "C" AddressIdentityResult bind_address_identity(AddressIdentityKind kind, usize count,
+extern "C" address bind_address_identity_values(address original,address output,
     AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
-    requires nonzero(host.address_at) requires nonzero(host.sources)
-    requires nonzero(host.append_source) requires nonzero(host.append_original) requires nonzero(host.bind_storage) {
-    if (kind == AddressIdentityKind::Constant) { return AddressIdentityResult::Original; }
-    if (kind == AddressIdentityKind::Storage) {
-        host.bind_storage(host.context);
-        return AddressIdentityResult::Bound;
-    }
+    requires nonzero(host.bound_address) requires nonzero(host.sources) {
+    let count = unsafe_position<OrderedTree>(original).count;
     if (mode != AddressOriginBindingMode::Outputs) {
         usize slot = 0u64;
         while (slot < count) {
-            if (host.address_at(host.context, slot) != 0) { return AddressIdentityResult::Bound; }
+            let bound = host.bound_address(host.context, origin_list_entry(original, slot));
+            if (bound != address()) { return bound; }
             slot += 1u64;
         }
     }
     usize slot = 0u64;
     while (slot < count) {
-        let sources = host.sources(host.context, slot);
+        let original_id = origin_list_entry(original, slot);
+        let sources = host.sources(host.context, original_id);
         if (sources.count != 0u64) {
             let width = mode == AddressOriginBindingMode::Substitute ? sources.count : 1u64;
-            usize child = 0u64;
-            while (child < width) {
-                host.append_source(host.context, child);
-                child += 1u64;
-            }
+            origin_list_append(output, sources.records, width);
         } else if (mode == AddressOriginBindingMode::Outputs ||
                    (mode == AddressOriginBindingMode::Substitute && sources.present == 0)) {
-            host.append_original(host.context, slot);
+            origin_list_append(output, original_id, 1u64);
         }
         slot += 1u64;
     }
-    return AddressIdentityResult::Values;
+    return address();
 }
 
 extern "C" void bind_external_address_storage(AddressStorageHost host) on cpu

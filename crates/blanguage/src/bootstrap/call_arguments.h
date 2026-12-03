@@ -262,21 +262,15 @@ extern "C" void bind_address_origin(AddressOriginRoot root, AddressOriginBinding
     requires nonzero(host.bind_borrow) requires nonzero(host.external)
     requires nonzero(host.clear_positions) requires nonzero(host.index) requires nonzero(host.unresolved_index);
 
-enum AddressIdentityKind:u32 { Constant=0; Values=1; Storage=2; };
-enum AddressIdentityResult:u32 { Original=0; Bound=1; Values=2; };
-struct AddressIdentitySources { u32 present; usize count; };
+struct AddressIdentitySources { address records; usize count; u32 present; };
 struct AddressIdentityHost {
     address context;
-    cfn<u32,address,usize> address_at;
-    cfn<AddressIdentitySources,address,usize> sources;
-    cfn<void,address,usize> append_source;
-    cfn<void,address,usize> append_original;
-    cfn<void,address> bind_storage;
+    cfn<address,address,address> bound_address;
+    cfn<AddressIdentitySources,address,address> sources;
 };
-extern "C" AddressIdentityResult bind_address_identity(AddressIdentityKind kind, usize count,
+extern "C" address bind_address_identity_values(address original,address output,
     AddressOriginBindingMode mode, AddressIdentityHost host) on cpu
-    requires nonzero(host.address_at) requires nonzero(host.sources)
-    requires nonzero(host.append_source) requires nonzero(host.append_original) requires nonzero(host.bind_storage);
+    requires nonzero(host.bound_address) requires nonzero(host.sources);
 
 struct AddressStorageHost {
     address context;

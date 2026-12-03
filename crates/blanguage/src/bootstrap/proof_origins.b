@@ -8,6 +8,10 @@ address origin_at(address records,usize index) on cpu {
     return unsafe_address(address_bits(records)+index*size_of<IdentityKey>());
 }
 
+address origin_list_entry(address list,usize index) on cpu {
+    return origin_at(unsafe_position<OrderedTree>(list).records,index);
+}
+
 usize origin_list_index(OrderedTree row,address identity) on cpu {
     usize index=0u64;
     while(index<row.count){
@@ -31,6 +35,14 @@ extern "C" void origin_list_insert(address list,usize index,address identity) on
     }
     RtlMoveMemory(origin_at(current.records,index),identity,size_of<IdentityKey>());
     unsafe_position<OrderedTree>(list).count+=1u64;
+}
+
+extern "C" void origin_list_append(address list,address records,usize count) on cpu {
+    usize index=0u64;
+    while(index<count){
+        origin_list_insert(list,unsafe_position<OrderedTree>(list).count,origin_at(records,index));
+        index+=1u64;
+    }
 }
 
 extern "C" void origin_list_copy(address original,address output) on cpu {

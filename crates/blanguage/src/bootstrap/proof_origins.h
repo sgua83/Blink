@@ -1,7 +1,9 @@
 module bootstrap.proof_origins;
 
 bool origin_list_contains(address list,address identity) on cpu;
+address origin_list_entry(address list,usize index) on cpu;
 extern "C" void origin_list_insert(address list,usize index,address identity) on cpu;
+extern "C" void origin_list_append(address list,address records,usize count) on cpu;
 extern "C" void origin_list_copy(address original,address output) on cpu;
 extern "C" void origin_list_promote(address list,address identity) on cpu;
 extern "C" void origin_list_keep_common(address list,address other) on cpu;

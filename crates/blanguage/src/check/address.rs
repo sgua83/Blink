@@ -1,5 +1,6 @@
 //! CPU位置取址和解释共用原存储、权限、初始化及借用来源。
 use super::*;
+use bounds::origin_store::OriginList;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Layout {
@@ -567,7 +568,7 @@ impl<'a, I: Iterator<Item = (&'a view::Source, bounds::Clause)>> OriginNormaliza
             OriginSourceAction::Inactive => view::Source::Inactive,
             OriginSourceAction::External => {
                 let mut value = origin.clone();
-                value.root = Root::External(Identity::Value(Vec::new()));
+                value.root = Root::External(Identity::Value(OriginList::new()));
                 value.base = value.layout.clone();
                 value.words = value.layout.parts.iter().map(|(_, at)| *at).collect();
                 value.initialized = vec![true; value.layout.parts.len()].into();
@@ -1114,27 +1115,22 @@ impl Origin {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Identity {
     Constant(Bits),
-    Value(Vec<ValueIdentity>),
+    Value(OriginList),
     Storage(view::Borrow),
 }
 
-#[repr(u32)]
-enum AddressIdentityKind { Constant, Values, Storage }
-
-#[repr(u32)]
-enum AddressIdentityResult { Original, Bound, Values }
-
 #[repr(C)]
-struct AddressIdentitySources { present: u32, count: usize }
+struct AddressIdentitySources {
+    records: *const ValueIdentity,
+    count: usize,
+    present: u32,
+}
 
 #[repr(C)]
 struct AddressIdentityHost {
-    context: *mut std::ffi::c_void,
-    address_at: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> u32,
-    sources: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> AddressIdentitySources,
-    append_source: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    append_original: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
-    bind_storage: unsafe extern "C" fn(*mut std::ffi::c_void),
+    context: *const std::ffi::c_void,
+    bound_address: unsafe extern "C" fn(*const std::ffi::c_void, &ValueIdentity) -> *const Identity,
+    sources: unsafe extern "C" fn(*const std::ffi::c_void, &ValueIdentity) -> AddressIdentitySources,
 }
 
 #[repr(C)]
@@ -1146,9 +1142,9 @@ struct AddressStorageHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::bind_address_identity"]
-    fn b_bind_address_identity(kind: AddressIdentityKind, count: usize, mode: AddressOriginBindingMode,
-        host: AddressIdentityHost) -> AddressIdentityResult;
+    #[link_name = "bootstrap.call_arguments::bind_address_identity_values"]
+    fn b_bind_address_identity_values(original: &OriginList, output: &mut OriginList,
+        mode: AddressOriginBindingMode, host: AddressIdentityHost) -> *const Identity;
     #[link_name = "bootstrap.call_arguments::bind_external_address_storage"]
     fn b_bind_external_address_storage(host: AddressStorageHost);
 }
@@ -1192,90 +1188,57 @@ impl<'a, I: Iterator<Item = (&'a view::Source, &'a bounds::Clause)>> AddressStor
     }
 }
 
-struct AddressIdentityBinding<'a> {
-    identity: &'a Identity,
-    bindings: AddressOriginBindings<'a>,
-    ids: &'a [ValueIdentity],
-    current: &'a [ValueIdentity],
-    output: Option<Identity>,
-    result_ids: Vec<ValueIdentity>,
+unsafe extern "C" fn bound_address_identity(
+    context: *const std::ffi::c_void, id: &ValueIdentity,
+) -> *const Identity {
+    let bindings = unsafe { *context.cast::<AddressOriginBindings<'_>>() };
+    let (AddressOriginBindings::Call(values) | AddressOriginBindings::Substitute(values)) = bindings
+        else { unreachable!() };
+    values.get(id).and_then(|proof| proof.addresses.first()).and_then(Option::as_ref)
+        .map_or(std::ptr::null(), std::ptr::from_ref)
 }
 
-impl AddressIdentityBinding<'_> {
-    unsafe extern "C" fn address_at(context: *mut std::ffi::c_void, index: usize) -> u32 {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let (AddressOriginBindings::Call(values) | AddressOriginBindings::Substitute(values)) = input.bindings
-            else { unreachable!() };
-        let Some(identity) = values.get(&input.ids[index]).and_then(|proof| proof.addresses.first()).and_then(Option::as_ref)
-            else { return 0 };
-        input.output = Some(identity.clone());
-        1
-    }
-
-    unsafe extern "C" fn sources(context: *mut std::ffi::c_void, index: usize) -> AddressIdentitySources {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let id = &input.ids[index];
-        let (present, current) = match input.bindings {
-            AddressOriginBindings::Call(values) | AddressOriginBindings::Substitute(values) => {
-                let proof = values.get(id);
-                (proof.is_some(), proof.and_then(|proof| proof.origins.first()).map_or(&[][..], |row| row.as_slice()))
-            }
-            AddressOriginBindings::Outputs(values) => {
-                let value = values.get(id);
-                (value.is_some(), value.map_or(&[][..], std::slice::from_ref))
-            }
-        };
-        input.current = current;
-        AddressIdentitySources { present: present.into(), count: current.len() }
-    }
-
-    unsafe extern "C" fn append_source(context: *mut std::ffi::c_void, index: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.result_ids.push(input.current[index]);
-    }
-
-    unsafe extern "C" fn append_original(context: *mut std::ffi::c_void, index: usize) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        input.result_ids.push(input.ids[index]);
-    }
-
-    unsafe extern "C" fn bind_storage(context: *mut std::ffi::c_void) {
-        let input = unsafe { &mut *context.cast::<Self>() };
-        let Identity::Storage(borrow) = input.identity else { unreachable!() };
-        let result = match input.bindings {
-            AddressOriginBindings::Substitute(values) => borrow.substitute_values(values),
-            AddressOriginBindings::Outputs(values) => borrow.output_bound(values),
-            AddressOriginBindings::Call(values) => {
-                let output = view::Borrow { inputs: borrow.inputs.clone(), calls: borrow.calls.clone(),
-                    reads: borrow.reads.clone(), ..view::Borrow::default() };
-                AddressStorage { sources: borrow.sources.borrowed_entries(), current: None, output }.project().at_call(values)
-            }
-        };
-        input.output = Some(Identity::Storage(result));
-    }
-
-    fn bind(mut self, kind: AddressIdentityKind) -> Identity {
-        let count = self.ids.len();
-        let mode = self.bindings.mode();
-        let host = AddressIdentityHost { context: std::ptr::from_mut(&mut self).cast(), address_at: Self::address_at,
-            sources: Self::sources, append_source: Self::append_source, append_original: Self::append_original,
-            bind_storage: Self::bind_storage };
-        match unsafe { b_bind_address_identity(kind, count, mode, host) } {
-            AddressIdentityResult::Original => self.identity.clone(),
-            AddressIdentityResult::Bound => self.output.unwrap(),
-            AddressIdentityResult::Values => Identity::Value(self.result_ids),
+unsafe extern "C" fn address_identity_sources(
+    context: *const std::ffi::c_void, id: &ValueIdentity,
+) -> AddressIdentitySources {
+    let bindings = unsafe { *context.cast::<AddressOriginBindings<'_>>() };
+    let (present, sources) = match bindings {
+        AddressOriginBindings::Call(values) | AddressOriginBindings::Substitute(values) => {
+            let proof = values.get(id);
+            (proof.is_some(), proof.and_then(|proof| proof.origins.first()).map_or(&[][..], OriginList::as_slice))
         }
-    }
+        AddressOriginBindings::Outputs(values) => {
+            let value = values.get(id);
+            (value.is_some(), value.map_or(&[][..], std::slice::from_ref))
+        }
+    };
+    AddressIdentitySources { records: sources.as_ptr(), count: sources.len(), present: present.into() }
 }
 
 impl Identity {
     fn bind_address_identity(&self, bindings: AddressOriginBindings<'_>) -> Self {
-        let (kind, ids) = match self {
-            Self::Constant(_) => (AddressIdentityKind::Constant, &[][..]),
-            Self::Value(ids) => (AddressIdentityKind::Values, ids.as_slice()),
-            Self::Storage(_) => (AddressIdentityKind::Storage, &[][..]),
-        };
-        AddressIdentityBinding { identity: self, bindings, ids, current: &[], output: None, result_ids: Vec::new() }.bind(kind)
+        match self {
+            Self::Constant(bits) => Self::Constant(*bits),
+            Self::Value(ids) => {
+                let host = AddressIdentityHost {
+                    context: std::ptr::from_ref(&bindings).cast(),
+                    bound_address: bound_address_identity,
+                    sources: address_identity_sources,
+                };
+                let mut values = OriginList::new();
+                let bound = unsafe { b_bind_address_identity_values(ids, &mut values, bindings.mode(), host) };
+                unsafe { bound.as_ref() }.map_or_else(|| Self::Value(values), Clone::clone)
+            }
+            Self::Storage(borrow) => Self::Storage(match bindings {
+                AddressOriginBindings::Substitute(values) => borrow.substitute_values(values),
+                AddressOriginBindings::Outputs(values) => borrow.output_bound(values),
+                AddressOriginBindings::Call(values) => {
+                    let output = view::Borrow { inputs: borrow.inputs.clone(), calls: borrow.calls.clone(),
+                        reads: borrow.reads.clone(), ..view::Borrow::default() };
+                    AddressStorage { sources: borrow.sources.borrowed_entries(), current: None, output }.project().at_call(values)
+                }
+            }),
+        }
     }
 
     pub(super) fn substitute_values(&self,values:&BTreeMap<ValueIdentity,bounds::Proof>)->Self {
@@ -3467,7 +3430,7 @@ impl Builder<'_> {
             ExternalPositionNeed::Identity=>{identity=value.as_ref().unwrap().proof.addresses.first().cloned().flatten();facts.identity=u32::from(identity.is_some());},
             ExternalPositionNeed::KnownBits=>{let value=value.as_ref().unwrap();bits=bounds::Proof::capture(value).known_value(&value.ty);facts.constant=u32::from(bits.is_some());},
             ExternalPositionNeed::ConstantIdentity=>identity=Some(Identity::Constant(bits.take().unwrap()[0])),
-            ExternalPositionNeed::DynamicIdentity=>identity=Some(Identity::Value(value.as_ref().unwrap().component_origins(0).to_vec())),
+            ExternalPositionNeed::DynamicIdentity=>identity=Some(Identity::Value(value.as_ref().unwrap().component_origins(0))),
             ExternalPositionNeed::Reword=>value.as_mut().unwrap().ty=Ty::scalar(Scalar::U64),
             ExternalPositionNeed::Low=>low=Some(self.cast(value.as_ref().unwrap().clone(),Scalar::U32).regs[0]),
             ExternalPositionNeed::High=>{let shift=self.constant(Scalar::U64,32);let shifted=self.binary(">>",value.take().unwrap(),shift,span,None)?;high=Some(self.cast(shifted,Scalar::U32).regs[0]);},
@@ -4415,7 +4378,7 @@ const _: () = {
         ReadStatus::Success
     }
     unsafe extern "C" fn build_value(context: Slot, destination: Slot) -> ReadStatus {
-        let mut ids = <Vec<ValueIdentity> as Native>::empty();
+        let mut ids = OriginList::new();
         #[repr(C)]
         struct Fields {
             ids: Slot,
@@ -4435,7 +4398,7 @@ const _: () = {
                     ids: contracts::slot(&mut ids),
                 },
                 Host {
-                    ids: contracts::read_value::<Vec<ValueIdentity>>,
+                    ids: contracts::read_value::<OriginList>,
                 },
             )
         };
@@ -4552,7 +4515,7 @@ const _: () = {
                                 ids: contracts::address(ids).cast_mut(),
                             },
                             Host {
-                                ids: contracts::write_value::<Vec<ValueIdentity>>,
+                                ids: contracts::write_value::<OriginList>,
                             },
                             contracts::append,
                         )
