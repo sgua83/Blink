@@ -482,3 +482,18 @@ struct TaskRelationHost {
 };
 extern "C" usize route_task_relations(usize count, u32 transfer, TaskRelationHost host) on cpu
     requires nonzero(host.relation) requires nonzero(host.lookup) requires nonzero(host.emit);
+
+struct TaskPayloadShape { u32 size; u32 tag_bytes; };
+struct TaskPayloadStorage { address element; address data; u32 stride; u32 count; u32 accepted; };
+struct TaskPayloadHost {
+    PathHost paths;
+    cfn<TaskPayloadShape,address> ensures memory(read) shape;
+    address context;
+    cfn<u32,address,address,u32> consumed;
+    cfn<TaskPayloadStorage,address,usize,address,usize,usize> dataset;
+    Text borrowed_field;
+};
+extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost host) on cpu
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
+    requires nonzero(host.paths.entry) requires nonzero(host.shape)
+    requires nonzero(host.consumed) requires nonzero(host.dataset);

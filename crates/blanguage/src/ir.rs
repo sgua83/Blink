@@ -1583,7 +1583,31 @@ pub fn align_up(n: u32, a: u32) -> u32 {
     (n + a - 1) & !(a - 1)
 }
 
+#[doc(hidden)]
+pub struct TaskPayloadElements<'a> {
+    pub layout: &'a Ty,
+    pub data: *const u8,
+    pub stride: u32,
+    pub count: u32,
+}
+
 impl Ty {
+    /// Walk the active dataset handles of a task value and its CPU elements.
+    ///
+    /// # Safety
+    /// The original layout, initialized bytes and all returned elements must
+    /// stay readable during the call. Consumed fields are never read.
+    #[doc(hidden)]
+    pub unsafe fn walk_task_payload<'a, Error>(
+        &self,
+        data: *const u8,
+        consumed: impl Fn(*const u8, u32) -> bool,
+        dataset: impl FnMut(usize, *const u8, Option<(usize, usize)>)
+            -> Result<Option<TaskPayloadElements<'a>>, Error>,
+    ) -> Result<(), Error> {
+        unsafe { properties::walk_task_payload(self, data, consumed, dataset) }
+    }
+
     pub(crate) fn indexed_count(&self) -> Option<u32> {
         if self.array.is_some() {
             Some(self.values[0])

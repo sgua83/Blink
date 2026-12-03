@@ -5,7 +5,7 @@ use crate::{
     cpu::{CpuDataset, WorkHandle},
     error,
 };
-use blanguage::{ast::Access, ir::{Scalar, Ty, align_up}};
+use blanguage::{ast::Access, ir::{Scalar, TaskPayloadElements, Ty, align_up}};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
@@ -14,42 +14,6 @@ use std::{
 
 pub(super) type Entry = unsafe extern "C" fn(*mut Frame, *const u8, *mut u8) -> *mut c_void;
 pub(super) type Cleanup = unsafe extern "C" fn(*mut Frame, *const u8, *const u8, *mut c_void, u32) -> *mut c_void;
-
-// A reference may have padding. Visit only initialized handle words.
-unsafe fn visit_dataset_words(
-    ty: &Ty,
-    value: *const u8,
-    base: usize,
-    status: *const c_void,
-    visit: &mut impl FnMut(usize) -> Result<()>,
-) -> Result<()> {
-    if unsafe { abi::blink_error_consumed(status, value.wrapping_add(base) as usize, ty.size as usize) } != 0 {
-        return Ok(());
-    }
-    if ty.dataset.is_some() {
-        return visit(base);
-    }
-    if let Some(element) = &ty.array {
-        let stride = align_up(element.size, element.align) as usize;
-        for index in 0..ty.values[0] as usize {
-            unsafe { visit_dataset_words(element, value, base + index * stride, status, visit)? };
-        }
-    } else if !ty.variants.is_empty() {
-        let bytes = ty.components[0].0.size() as usize;
-        let mut tag = [0u8; 8];
-        unsafe { ptr::copy_nonoverlapping(value.add(base), tag.as_mut_ptr(), bytes) };
-        let tag = u64::from_le_bytes(tag);
-        let variant = ty.variants.iter().find(|variant| u64::from(variant.discriminant) == tag).unwrap();
-        unsafe { visit_dataset_words(&variant.ty, value, base + align_up(4, ty.align) as usize, status, visit)? };
-    } else {
-        for (name, offset, field) in &ty.fields {
-            if !name.starts_with(Ty::TASK_READ_FIELD_PREFIX) && field.contains_dataset() {
-                unsafe { visit_dataset_words(field, value, base + *offset as usize, status, visit)? };
-            }
-        }
-    }
-    Ok(())
-}
 
 // A root word belongs to the caller position or the task packet. Element
 // words are addressed through their owned source slot at the actual handoff.
@@ -132,7 +96,7 @@ fn cpu_storage(data: &ResidentData) -> Option<(&Ty, u32, u32, *const u32)> {
 }
 
 unsafe fn gather(frame: &Frame, ty: &Ty, value: *const u8, selected: &mut Selection, shared: bool) -> Result<()> {
-    unsafe { gather_value(frame,ty,value,selected,shared,None,ptr::null()) }
+    unsafe { gather_value(frame,ty,value,selected,shared,ptr::null()) }
 }
 
 unsafe fn gather_value(
@@ -141,24 +105,21 @@ unsafe fn gather_value(
     value: *const u8,
     selected: &mut Selection,
     shared: bool,
-    element: Option<(usize, usize)>,
     status: *const c_void,
 ) -> Result<()> {
-    if !ty.contains_dataset() {
-        return Ok(());
-    }
-    let mut visit = |field| {
-        let word = unsafe { value.add(field).cast::<u32>() };
-        let slot = u32::from_le(unsafe { word.read_unaligned() }) as usize;
+    let visited = |address: *const u8, bytes: u32| {
+        unsafe { abi::blink_error_consumed(status, address as usize, bytes as usize) != 0 }
+    };
+    let dataset = |slot, word: *const u8, element: Option<(usize, usize)>| {
         if !shared {
-            let location=match element {
-                Some((owner,base))=>Word::Element{slot:owner,byte:base+field},
-                None=>Word::Root(word.cast_mut()),
+            let location = match element {
+                Some((owner, byte)) => Word::Element { slot: owner, byte },
+                None => Word::Root(word.cast::<u32>().cast_mut()),
             };
-            selected.words.push((location,slot));
+            selected.words.push((location, slot));
         }
         if !selected.slots.insert(slot) {
-            return Ok(());
+            return Ok(None);
         }
         let storage = frame.data.datasets[slot].as_ref();
         if !shared && !matches!(storage, Some(ResidentData::Cpu(CpuDataset::Owned(_)))) {
@@ -169,16 +130,9 @@ unsafe fn gather_value(
         if element.contains_borrows() {
             return Err(error("CPU task datasets cannot carry cross-task borrows"));
         }
-        if element.contains_dataset() {
-            for index in 0..count as usize {
-                let byte=stride as usize*index;
-                let element_ptr=unsafe { pointer.cast::<u8>().add(byte) };
-                unsafe { gather_value(frame,element,element_ptr,selected,shared,Some((slot,byte)),status)? };
-            }
-        }
-        Ok(())
+        Ok(Some(TaskPayloadElements { layout: element, data: pointer.cast(), stride, count }))
     };
-    unsafe { visit_dataset_words(ty, value, 0, status, &mut visit) }
+    unsafe { ty.walk_task_payload(value, visited, dataset) }
 }
 
 enum DatasetBase {
@@ -436,7 +390,7 @@ unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut 
                 for address in loan.elements(&mut frame.data.datasets) {
                     for &(offset, ty) in owners {
                         let position = address.wrapping_add(offset as usize);
-                        unsafe { gather_value(frame, ty, position, &mut selected, false, None, status)? };
+                        unsafe { gather_value(frame, ty, position, &mut selected, false, status)? };
                     }
                 }
             }

@@ -2207,3 +2207,79 @@ extern "C" usize route_task_relations(usize count, u32 transfer, TaskRelationHos
     }
     return moved;
 }
+
+struct TaskPayloadPosition { address data; usize owner; usize byte; };
+
+address task_payload_at(address data, usize byte) on cpu {
+    return unsafe_address(address_bits(data) + byte);
+}
+
+u32 task_payload_alignment(u32 size, u32 alignment) on cpu {
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+
+bool task_borrowed_field(Text name, Text marker) on cpu {
+    return name.length >= marker.length && same_name(Text(name.bytes, marker.length), marker);
+}
+
+bool visit_task_payload(address value, TaskPayloadPosition position, usize base, TaskPayloadHost host) on cpu
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
+    requires nonzero(host.paths.entry) requires nonzero(host.shape)
+    requires nonzero(host.consumed) requires nonzero(host.dataset) {
+    let here = task_payload_at(position.data, base);
+    let shape = host.shape(value);
+    if (host.consumed(host.context, here, shape.size) != 0) { return true; }
+    let node = host.paths.fields.types.inspect(value);
+    if (node.dataset != 0) {
+        let slot = read_packed_value(here, 4);
+        let storage = host.dataset(host.context, slot, here, position.owner, position.byte + base);
+        if (storage.accepted == 0) { return false; }
+        if (storage.element == address() || storage.count == 0
+            || contains(storage.element, Property::Dataset, host.paths.fields.types) == 0) { return true; }
+        for (index in 0..storage.count) {
+            let byte = u64(index) * u64(storage.stride);
+            let child = TaskPayloadPosition(task_payload_at(storage.data, byte), slot, byte);
+            if (!visit_task_payload(storage.element, child, 0u64, host)) { return false; }
+        }
+    } else if (node.array != 0) {
+        let element = host.paths.fields.types.child(value, Child::Array, 0u64);
+        let inner = host.paths.fields.types.inspect(element);
+        let stride = task_payload_alignment(host.shape(element).size, inner.alignment);
+        for (index in 0..node.count) {
+            let byte = base + u64(index) * u64(stride);
+            if (!visit_task_payload(element, position, byte, host)) { return false; }
+        }
+    } else if (node.variants != 0u64) {
+        let tag = read_packed_value(here, shape.tag_bytes);
+        usize index = 0u64;
+        while (index < node.variants) {
+            let variant = host.paths.entry(value, Child::Variant, index);
+            if (u64(variant.discriminant) == tag) {
+                let byte = base + u64(task_payload_alignment(4, node.alignment));
+                return visit_task_payload(variant.part.value, position, byte, host);
+            }
+            index += 1u64;
+        }
+        return false;
+    } else {
+        usize index = 0u64;
+        while (index < node.fields) {
+            let field = host.paths.entry(value, Child::Field, index);
+            if (!task_borrowed_field(field.name, host.borrowed_field)
+                && contains(field.part.value, Property::Dataset, host.paths.fields.types) != 0) {
+                if (!visit_task_payload(field.part.value, position, base + u64(field.part.offset), host)) { return false; }
+            }
+            index += 1u64;
+        }
+    }
+    return true;
+}
+
+extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost host) on cpu
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
+    requires nonzero(host.paths.entry) requires nonzero(host.shape)
+    requires nonzero(host.consumed) requires nonzero(host.dataset) {
+    if (contains(value, Property::Dataset, host.paths.fields.types) == 0) { return 1; }
+    let root = TaskPayloadPosition(data, ~0u64, 0u64);
+    return u32(visit_task_payload(value, root, 0u64, host));
+}
