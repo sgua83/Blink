@@ -4,8 +4,6 @@
 use super::*;
 use crate::builtin_types::ScalarCode;
 use std::{ffi::c_void, mem::size_of, ptr, slice};
-#[cfg(feature = "compiler")]
-use std::marker::PhantomData;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -107,51 +105,9 @@ impl ResultRole {
 pub(crate) type ResultOriginVisitor =
     unsafe extern "C" fn(*mut c_void, Reg, usize, usize, ResultRole) -> u32;
 #[cfg(feature = "compiler")]
-#[repr(C)]
-struct Word { present: u32, value: usize }
-#[cfg(feature = "compiler")]
-#[repr(C)]
-struct Results { first: Span, second: Span, a: usize, b: usize, inline_count: usize, index: usize }
-#[cfg(feature = "compiler")]
-#[repr(C)]
-struct Locals {
-    source: Node, mode: u32, writing: u32, phase: usize, entry: usize, alias: usize,
-    position: usize, end: usize, active: u32,
-}
-#[cfg(feature = "compiler")]
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::results"]
-    fn b_results(source: Node, host: Host) -> Results;
-    #[link_name = "bootstrap.ir_dataflow::next_result"]
-    fn b_next_result(state: *mut Results) -> Word;
     #[link_name = "bootstrap.ir_dataflow::result_origins"]
     fn b_result_origins(source: Node, host: Host, context: *mut c_void, visit: ResultOriginVisitor);
-
-    #[link_name = "bootstrap.ir_dataflow::locals"]
-    fn b_locals(source: Node, writing: u32, host: Host) -> Locals;
-    #[link_name = "bootstrap.ir_dataflow::next_local"]
-    fn b_next_local(state: *mut Locals, host: Host) -> Word;
-}
-
-#[cfg(feature = "compiler")]
-struct ResultIter<'a> { state: Results, owner: PhantomData<&'a Inst> }
-#[cfg(feature = "compiler")]
-impl Iterator for ResultIter<'_> {
-    type Item = Reg;
-    fn next(&mut self) -> Option<Reg> {
-        let value = unsafe { b_next_result(&mut self.state) };
-        (value.present != 0).then_some(value.value)
-    }
-}
-#[cfg(feature = "compiler")]
-struct LocalIter<'a> { state: Locals, owner: PhantomData<&'a ()> }
-#[cfg(feature = "compiler")]
-impl Iterator for LocalIter<'_> {
-    type Item = usize;
-    fn next(&mut self) -> Option<usize> {
-        let value = unsafe { b_next_local(&mut self.state, HOST) };
-        (value.present != 0).then_some(value.value)
-    }
 }
 
 #[cfg(feature = "compiler")]
@@ -166,14 +122,6 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
         ptr::from_mut(&mut visit).cast(), emit::<F>); }
 }
 
-#[cfg(feature = "compiler")]
-pub(super) fn results(value: &Inst) -> impl Iterator<Item = Reg> + '_ {
-    ResultIter { state: unsafe { b_results(Node::of(value, Kind::Instruction), HOST) }, owner: PhantomData }
-}
-#[cfg(feature = "compiler")]
-pub(super) fn instruction_locals(value: &Inst, writing: bool) -> impl Iterator<Item = usize> + '_ {
-    LocalIter { state: unsafe { b_locals(Node::of(value, Kind::Instruction), u32::from(writing), HOST) }, owner: PhantomData }
-}
 // Each Node points at the original concrete Rust field with the matching
 // Kind. The caller borrows that owner throughout the synchronous query or
 // lazy iterator. B receives only these views; it does not retain the owner.

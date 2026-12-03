@@ -811,17 +811,6 @@ impl IndexedSource {
             }
         }
     }
-    pub(crate) fn aliases(&self) -> impl Iterator<Item = MemoryAlias> + '_ {
-        let direct = match self {
-            Self::Data { binding, .. } => Some(MemoryAlias::Data(*binding)),
-            _ => None,
-        };
-        let aliases = match self {
-            Self::Pointer { aliases, .. } => aliases.as_slice(),
-            _ => &[],
-        };
-        direct.into_iter().chain(aliases.iter().copied())
-    }
     #[cfg(not(feature = "compiler"))]
     pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
         if let Self::Pointer { aliases, .. } = self {

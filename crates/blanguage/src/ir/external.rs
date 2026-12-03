@@ -11,12 +11,6 @@ impl MemoryAlias {
     pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
         if let Self::Local { base, len } = self && *len != 0 { *base = s(*base); }
     }
-    pub(crate) fn local_range(self) -> Option<std::ops::Range<usize>> {
-        match self {
-            Self::Local { base, len } => (len != 0).then_some(base..base + len),
-            Self::Data(_) => None,
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryAccess {
@@ -158,20 +152,6 @@ pub struct Call {
     pub values: Vec<Reg>,
 }
 impl CallReference {
-    pub(crate) fn aliases(&self) -> impl Iterator<Item = MemoryAlias> + '_ {
-        let local = match self.storage {
-            CallStorage::Local { base, len } => Some(MemoryAlias::Local { base, len }),
-            _ => None,
-        };
-        let indexed = match &self.storage {
-            CallStorage::Indexed(source) => Some(source),
-            _ => None,
-        };
-        local.into_iter().chain(indexed.into_iter().flat_map(IndexedSource::aliases))
-    }
-    pub(crate) fn local_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        self.aliases().filter_map(MemoryAlias::local_range)
-    }
     #[cfg(not(feature = "compiler"))]
     pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
         match &mut self.storage {
@@ -207,29 +187,5 @@ impl Call {
                 CallArgument::Reference { address, .. } => address.map_operands(r),
             }
         }
-    }
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn locals(&self, writing: bool) -> impl Iterator<Item = usize> + '_ {
-        self.arguments
-            .iter()
-            .filter_map(move |arg| {
-                if let CallArgument::Reference {
-                    address, access, ..
-                } = arg
-                    && (if writing {
-                        access.writes()
-                    } else {
-                        access.reads()
-                    })
-                {
-                    Some(address)
-                } else {
-                    None
-                }
-            })
-            .flat_map(|address| address.local_ranges().flatten())
-            .chain(self.memory.iter().filter(move |effect|
-                if writing { effect.access.writes() } else { effect.access.reads() }
-            ).flat_map(|effect| effect.alias.local_range().into_iter().flatten()))
     }
 }
