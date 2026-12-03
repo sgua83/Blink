@@ -20,13 +20,8 @@ struct PlanState {
     pending: usize,
     users_start: usize,
     users_count: usize,
+    feedback_pending: usize,
     changes: u64,
-}
-
-#[repr(C)]
-struct OrderCount {
-    completed: usize,
-    stable: usize,
 }
 
 #[repr(C)]
@@ -43,25 +38,33 @@ struct PlanWorkspace {
     ready: *mut usize,
 }
 
-#[repr(C)]
-struct PlanOutput {
-    ordered: *mut usize,
-    ordered_count: usize,
-    schedule_flags: *mut u8,
-    inputs: *mut usize,
+struct EvaluationGraph {
+    rows: Vec<PlanNode>,
+    dependencies: Vec<usize>,
+    states: Vec<PlanState>,
+    users: Vec<usize>,
+    ready: Vec<usize>,
+    ordinary: usize,
+    inputs: usize,
 }
 
-struct EvaluationPlan {
-    ordered: Vec<usize>,
-    stable: usize,
-    schedule_flags: Vec<u8>,
-    completed: usize,
-    inputs: Vec<usize>,
+impl EvaluationGraph {
+    fn storage(&mut self) -> (PlanInput, PlanWorkspace) {
+        (
+            PlanInput { rows: self.rows.as_ptr(), dependencies: self.dependencies.as_ptr(), count: self.rows.len() },
+            PlanWorkspace { states: self.states.as_mut_ptr(), users: self.users.as_mut_ptr(), ready: self.ready.as_mut_ptr() },
+        )
+    }
+
+    fn acyclic(&mut self) -> bool {
+        let (input, work) = self.storage();
+        unsafe { count_acyclic(input, work) == self.ordinary }
+    }
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.relation_order::plan"]
-    fn plan_relation(input: PlanInput, work: PlanWorkspace, output: PlanOutput) -> OrderCount;
+    #[link_name = "bootstrap.relation_order::count_acyclic"]
+    fn count_acyclic(input: PlanInput, work: PlanWorkspace) -> usize;
 }
 
 #[derive(Clone)]
@@ -1976,9 +1979,9 @@ impl Graph {
         RelationView { base: self, tail: &[], residual: None }.matches(root, false, accepts)
     }
 
-    fn evaluation_plan<I: ExactSizeIterator<Item = usize>>(
-        &self, mut reachable: I, materialize: bool,
-    ) -> EvaluationPlan {
+    fn evaluation_graph<I: ExactSizeIterator<Item = usize>>(
+        &self, mut reachable: I, evaluate: bool,
+    ) -> EvaluationGraph {
         let mut rows = vec![PlanNode::default(); self.nodes.len()];
         let reachable_nodes = reachable.len();
         let (ordinary_nodes, dependencies) = {
@@ -1990,47 +1993,19 @@ impl Graph {
             let ordinary_nodes = unsafe {
                 prepare_plan_inputs(
                     ptr::from_ref(&graph).cast(), ptr::from_mut(&mut work).cast(),
-                    ptr::from_mut(&mut reachable).cast(), rows.as_mut_ptr(), u32::from(materialize),
+                    ptr::from_mut(&mut reachable).cast(), rows.as_mut_ptr(), u32::from(evaluate),
                     PlanDependencies::host::<I>(),
                 )
             };
             (ordinary_nodes, work.dependencies)
         };
 
-        let mut states = vec![PlanState::default(); rows.len()];
-        let mut users = Vec::<usize>::with_capacity(dependencies.len());
-        let mut ready = Vec::<usize>::with_capacity(ordinary_nodes);
-        let mut ordered = Vec::new();
-        let mut schedule_flags = Vec::new();
-        let mut inputs = Vec::new();
-        let input_count = reachable_nodes - ordinary_nodes;
-        let output = if materialize {
-            ordered.reserve(ordinary_nodes);
-            schedule_flags.resize(rows.len(), 0);
-            inputs.reserve(input_count);
-            PlanOutput {
-                ordered: ordered.as_mut_ptr(), ordered_count: ordinary_nodes,
-                schedule_flags: schedule_flags.as_mut_ptr(), inputs: inputs.as_mut_ptr(),
-            }
-        } else {
-            PlanOutput { ordered: ptr::null_mut(), ordered_count: 0, schedule_flags: ptr::null_mut(), inputs: ptr::null_mut() }
-        };
-        // Each dependency can have one reverse entry, and each ordinary node is
-        // queued at most once. The plan emits all reachable inputs and only ordered ordinary nodes.
-        let OrderCount { completed, stable } = unsafe {
-            plan_relation(
-                PlanInput { rows: rows.as_ptr(), dependencies: dependencies.as_ptr(), count: rows.len() },
-                PlanWorkspace { states: states.as_mut_ptr(), users: users.as_mut_ptr(), ready: ready.as_mut_ptr() },
-                output,
-            )
-        };
-        if materialize {
-            unsafe {
-                ordered.set_len(completed);
-                inputs.set_len(input_count);
-            }
+        EvaluationGraph {
+            states: vec![PlanState::default(); rows.len()],
+            users: Vec::with_capacity(dependencies.len()),
+            ready: Vec::with_capacity(ordinary_nodes),
+            rows, dependencies, ordinary: ordinary_nodes, inputs: reachable_nodes - ordinary_nodes,
         }
-        EvaluationPlan { ordered, stable, schedule_flags, completed, inputs }
     }
     pub(in crate::check) fn selected(&self, root: usize) -> Self {
         RelationView { base: self, tail: &[], residual: None }.selected(root)
@@ -2165,13 +2140,13 @@ impl Graph {
     fn private(&self, source: &Origin) -> bool {
         Borrow::source_visibility(source, self) == BorrowVisibility::Local
     }
-    fn residual(&self, query: &Query<'_>, plan: &EvaluationPlan) -> ResidualRelation {
+    fn residual(&self, query: &Query<'_>, schedule_flags: &[u8]) -> ResidualRelation {
         let graph = RelationView { base: self, tail: &[], residual: None };
         let mut projection = ResidualProjection { query, result: ResidualRelation::default() };
         unsafe {
             project_relation_return(
                 ptr::from_ref(&graph).cast(), ptr::from_mut(&mut projection).cast(),
-                graph.limits(), plan.schedule_flags.as_ptr(),
+                graph.limits(), schedule_flags.as_ptr(),
                 RelationSource::GRAPH, ResidualProjection::OUTPUT,
             );
         }
@@ -2195,28 +2170,27 @@ impl Graph {
         let loop_scopes = self.inputs.iter().filter_map(|(input, &node)| {
             evaluation.function.history.get(&input.level).map(|history| (node, (input.level, history)))
         }).collect::<BTreeMap<_, _>>();
-        let plan = self.evaluation_plan(self.reachable(root).nodes().iter().copied(), true);
+        let mut graph = self.evaluation_graph(self.reachable(root).nodes().iter().copied(), true);
+        let mut flags = vec![0; self.nodes.len()];
         let mut solve = RelationSolve {
-            root, graph: self, evaluation, loop_scopes,
-            variables: plan.inputs.iter().map(|&id| (id, Borrow::default())).collect(),
+            root, graph: self, evaluation, loop_scopes, variables: BTreeMap::new(),
             values: BTreeMap::new(), next: Vec::new(), memo: BTreeMap::new(), stored: None,
         };
-        solve.run(&plan);
+        solve.run(&mut graph, &mut flags);
         let query = Query {
             graph: self, variables: &solve.variables, values: &solve.values,
         };
         let value = query.node(root);
         let residual = std::cell::OnceCell::new();
-        self.rebind(value, &|| residual.get_or_init(|| self.residual(&query, &plan)))
+        self.rebind(value, &|| residual.get_or_init(|| self.residual(&query, &flags)))
     }
 }
 #[repr(C)]
 struct RoundSchedule {
-    ordered: *const usize,
-    count: usize,
-    stable: usize,
-    schedule_flags: *const u8,
-    inputs: WalkSlice,
+    graph: PlanInput,
+    work: PlanWorkspace,
+    schedule_flags: *mut u8,
+    inputs: *mut usize,
 }
 
 #[repr(C)]
@@ -2310,6 +2284,7 @@ pub(super) fn equivalent_output_paths(
 
 #[repr(C)]
 struct RoundHost {
+    bind_inputs: unsafe extern "C" fn(Slot, WalkSlice),
     evaluate: unsafe extern "C" fn(Slot, usize, u32),
     observe: unsafe extern "C" fn(Slot),
     edges: unsafe extern "C" fn(Slot, usize) -> RoundEdges,
@@ -2339,17 +2314,25 @@ struct RelationSolve<'graph, 'scope> {
 }
 
 impl RelationSolve<'_, '_> {
-    fn run(&mut self, plan: &EvaluationPlan) {
+    fn run(&mut self, graph: &mut EvaluationGraph, flags: &mut [u8]) {
+        let mut inputs = Vec::<usize>::with_capacity(graph.inputs);
+        let (graph, work) = graph.storage();
         let schedule = RoundSchedule {
-            ordered: plan.ordered.as_ptr(), count: plan.ordered.len(),
-            stable: plan.stable, schedule_flags: plan.schedule_flags.as_ptr(), inputs: WalkSlice::of(&plan.inputs),
+            graph, work, schedule_flags: flags.as_mut_ptr(), inputs: inputs.as_mut_ptr(),
         };
         let host = RoundHost {
-            evaluate: Self::evaluate, observe: Self::observe,
+            bind_inputs: Self::bind_inputs, evaluate: Self::evaluate, observe: Self::observe,
             edges: Self::edges, same_source: RoundEdges::same_source, equivalent_path: Self::equivalent_path,
             forget: Self::forget, advance: Self::advance,
         };
         unsafe { solve_relation(ptr::from_mut(self).cast(), schedule, host) };
+    }
+
+    unsafe extern "C" fn bind_inputs(context: Slot, inputs: WalkSlice) {
+        let solve = unsafe { &mut *context.cast::<Self>() };
+        // B has filled the input slots and borrows them through this invocation.
+        let ids = unsafe { std::slice::from_raw_parts(inputs.data.cast::<usize>(), inputs.count) };
+        solve.variables.extend(ids.iter().map(|&id| (id, Borrow::default())));
     }
 
     unsafe extern "C" fn evaluate(context: Slot, id: usize, input: u32) {
@@ -4076,9 +4059,7 @@ const _: () = {
                 return status;
             }
             if output.nodes.is_empty()||output.variables.iter().any(|id|*id>=output.nodes.len())||output.nodes.iter().any(|n|n.edges.iter().any(|e|e.from>=output.nodes.len()||matches!(&e.op,Op::Read{frame:Some(f),..}|Op::Initial{frame:Some(f),..}if *f>=output.frames.len())))||output.frames.iter().enumerate().any(|(i,f)|f.parent.is_some_and(|p|p>=i)||f.writes.iter().any(|w|w.target>=output.nodes.len()||w.fields.iter().flatten().any(|(_,v)|*v>=output.nodes.len()))){return unsafe{contracts::fail(context,"invalid bound read relation")};}
-            if output.evaluation_plan(0..output.nodes.len(), false).completed
-                != output.nodes.len() - output.variables.len()
-            {
+            if !output.evaluation_graph(0..output.nodes.len(), false).acyclic() {
                 return unsafe {
                     contracts::fail(context, "cyclic read expression without an input binding")
                 };

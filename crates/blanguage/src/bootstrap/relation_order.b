@@ -21,6 +21,7 @@ struct State {
     usize pending;
     usize users_start;
     usize users_count;
+    usize feedback_pending;
     u64 changes;
 };
 
@@ -243,11 +244,11 @@ usize dependency(Input input, usize index) on cpu {
 }
 
 State state(Workspace work, usize index) on cpu {
-    return unsafe_position<State>(cell(work.states, index, 32u64));
+    return unsafe_position<State>(cell(work.states, index, size_of<State>()));
 }
 
 void store_state(Workspace work, usize index, State row) on cpu {
-    unsafe_position<State>(cell(work.states, index, 32u64)) = row;
+    unsafe_position<State>(cell(work.states, index, size_of<State>())) = row;
 }
 
 void initialize(Input input, Workspace work) on cpu {
@@ -322,100 +323,80 @@ const u8 DIRECT_READ = u8(2);
 const u8 RESOLVED_NODE = u8(4);
 const u8 BOUND_NODE = u8(8);
 
-void prepare_schedule(Input input, Workspace work, Output output) on cpu {
-    usize input_index = 0u64;
-    usize index = 0u64;
-    while (index < input.count) {
-        usize id = index;
-        index += 1u64;
-        Dependencies source = input_row(input, id);
-        u64 kind = source.flags & (REACHABLE | VARIABLE | READS);
+usize collect_inputs(Input input, address flags, address inputs) on cpu {
+    usize count = 0u64;
+    usize id = 0u64;
+    while (id < input.count) {
+        u64 kind = input_row(input,id).flags & (REACHABLE | VARIABLE | READS);
         if (kind == (REACHABLE | READS)) {
-            unsafe_position<u8>(cell(output.schedule_flags, id, 1u64)) |= DIRECT_READ;
+            unsafe_position<u8>(cell(flags,id,1u64)) = DIRECT_READ;
         }
-        if ((kind & (REACHABLE | VARIABLE)) != (REACHABLE | VARIABLE)) { continue; }
-        unsafe_position<u8>(cell(output.schedule_flags, id, 1u64)) = BOUND_NODE;
-        unsafe_position<usize>(cell(output.inputs, input_index, 8u64)) = id;
-        input_index += 1u64;
-        if ((kind & READS) != 0u64) { continue; }
+        if ((kind & (REACHABLE | VARIABLE)) == (REACHABLE | VARIABLE)) {
+            unsafe_position<u8>(cell(flags,id,1u64)) = BOUND_NODE;
+            unsafe_position<usize>(cell(inputs,count,8u64)) = id;
+            count += 1u64;
+        }
+        id += 1u64;
+    }
+    return count;
+}
+
+void fixed_inputs(Input input, Workspace work, address flags, WalkSlice inputs) on cpu {
+    usize index = 0u64;
+    while (index < inputs.count) {
+        usize id = unsafe_position<usize>(cell(inputs.data,index,8u64));
+        index += 1u64;
+        Dependencies source = input_row(input,id);
+        if ((source.flags & READS) != 0u64) { continue; }
         usize edge = source.first;
         while (edge < source.end) {
-            usize producer = dependency(input, edge);
-            State prerequisite = state(work, producer);
-            if (!ordinary(input_row(input, producer)) || prerequisite.pending != 0u64 || prerequisite.changes != 0u64) {
+            usize producer = dependency(input,edge);
+            State prerequisite = state(work,producer);
+            if (!ordinary(input_row(input,producer)) || prerequisite.pending != 0u64 || prerequisite.changes != 0u64) {
                 break;
             }
             edge += 1u64;
         }
-        if (edge == source.end) {
-            unsafe_position<u8>(cell(output.schedule_flags, id, 1u64)) |= FIXED_INPUT;
+        if (edge == source.end) { unsafe_position<u8>(cell(flags,id,1u64)) |= FIXED_INPUT; }
+    }
+}
+
+// The same edge storage serves graph validation and execution. During feedback
+// only ordinary producers that read the previous epoch can re-open an edge.
+void publish(Workspace work, usize id, inout usize ready, address flags, bool first) on cpu {
+    State row = state(work,id);
+    usize edge = row.users_start;
+    usize end = edge + row.users_count;
+    while (edge < end) {
+        usize user = unsafe_position<usize>(cell(work.users,edge,8u64));
+        edge += 1u64;
+        if (!first && flags != address() && (unsafe_position<u8>(cell(flags,user,1u64)) & RESOLVED_NODE) == u8(0)) {
+            continue;
+        }
+        State next = state(work,user);
+        if (first && row.changes != 0u64) {
+            next.changes = 1u64;
+            next.feedback_pending += 1u64;
+        }
+        next.pending -= 1u64;
+        store_state(work,user,next);
+        if (next.pending == 0u64) {
+            unsafe_position<usize>(cell(work.ready,ready,8u64)) = user;
+            ready += 1u64;
         }
     }
 }
 
-void finish_order(Output output, usize stable, usize feedback) on cpu {
-    usize count = output.ordered_count - feedback;
-    usize offset = 0u64;
-    while (offset < count / 2u64) {
-        address left = cell(output.ordered, feedback + offset, 8u64);
-        address right = cell(output.ordered, output.ordered_count - 1u64 - offset, 8u64);
-        usize first = unsafe_position<usize>(left);
-        unsafe_position<usize>(left) = unsafe_position<usize>(right);
-        unsafe_position<usize>(right) = first;
-        offset += 1u64;
-    }
-    // A partially ordered graph leaves a gap between the two written ranges.
-    if (stable != feedback) {
-        offset = 0u64;
-        while (offset < count) {
-            unsafe_position<usize>(cell(output.ordered, stable + offset, 8u64)) =
-                unsafe_position<usize>(cell(output.ordered, feedback + offset, 8u64));
-            offset += 1u64;
-        }
-    }
-}
-
-extern "C" OrderCount plan(Input input, Workspace work, Output output) on cpu {
-    initialize(input, work);
-    usize ready = connect(input, work);
+extern "C" usize count_acyclic(Input input, Workspace work) on cpu {
+    initialize(input,work);
+    usize ready = connect(input,work);
     usize completed = 0u64;
-    usize stable = 0u64;
-    usize feedback = output.ordered_count;
-    bool materialize = address_bits(output.ordered) != 0u64;
     while (ready != 0u64) {
         ready -= 1u64;
-        usize id = unsafe_position<usize>(cell(work.ready, ready, 8u64));
-        State row = state(work, id);
-        if (materialize) {
-            unsafe_position<u8>(cell(output.schedule_flags, id, 1u64)) = RESOLVED_NODE;
-            if (row.changes == 0u64) {
-                unsafe_position<usize>(cell(output.ordered, stable, 8u64)) = id;
-                stable += 1u64;
-            } else {
-                feedback -= 1u64;
-                unsafe_position<usize>(cell(output.ordered, feedback, 8u64)) = id;
-            }
-        }
+        publish(work,unsafe_position<usize>(cell(work.ready,ready,8u64)),ready,address(),false);
         completed += 1u64;
-        usize item = 0u64;
-        while (item < row.users_count) {
-            usize user = unsafe_position<usize>(cell(work.users, row.users_start + item, 8u64));
-            item += 1u64;
-            State next = state(work, user);
-            next.changes = next.changes | row.changes;
-            next.pending -= 1u64;
-            store_state(work, user, next);
-            if (next.pending == 0u64) {
-                unsafe_position<usize>(cell(work.ready, ready, 8u64)) = user;
-                ready += 1u64;
-            }
-        }
     }
-    if (materialize) {
-        finish_order(output, stable, feedback);
-        prepare_schedule(input, work, output);
-    }
-    return OrderCount(completed, stable);
+    return completed;
 }
 
 struct CallNode {
@@ -657,26 +638,35 @@ bool round_unchanged(address context, usize count, inout RoundPaths paths, Round
 }
 
 extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHost host) on cpu
-    requires nonzero(host.evaluate) requires nonzero(host.observe)
+    requires nonzero(host.bind_inputs) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
     requires nonzero(host.forget) requires nonzero(host.advance)
 {
+    Input input = schedule.graph;
+    Workspace work = schedule.work;
+    address flags = schedule.schedule_flags;
+    initialize(input,work);
+    usize ready = connect(input,work);
+    let inputs = WalkSlice(schedule.inputs,collect_inputs(input,flags,schedule.inputs));
+    host.bind_inputs(context,inputs);
     RoundPaths paths = RoundPaths(address(),0u64,0u64);
     bool initial = true;
     while (true) {
-        usize index = initial ? 0u64 : schedule.stable;
-        while (index < schedule.count) {
-            usize id = unsafe_position<usize>(cell(schedule.ordered,index,8u64));
+        while (ready != 0u64) {
+            ready -= 1u64;
+            usize id = unsafe_position<usize>(cell(work.ready,ready,8u64));
             host.evaluate(context,id,0);
-            index += 1u64;
+            unsafe_position<u8>(cell(flags,id,1u64)) |= RESOLVED_NODE;
+            publish(work,id,ready,flags,initial);
         }
+        if (initial) { fixed_inputs(input,work,flags,inputs); }
 
         usize active = 0u64;
-        index = 0u64;
-        while (index < schedule.inputs.count) {
-            usize variable = unsafe_position<usize>(cell(schedule.inputs.data,index,8u64));
+        usize index = 0u64;
+        while (index < inputs.count) {
+            usize variable = unsafe_position<usize>(cell(inputs.data,index,8u64));
             index += 1u64;
-            if (initial || (unsafe_position<u8>(cell(schedule.schedule_flags,variable,1u64)) & FIXED_INPUT) == u8(0)) {
+            if (initial || (unsafe_position<u8>(cell(flags,variable,1u64)) & FIXED_INPUT) == u8(0)) {
                 host.evaluate(context,variable,1);
                 active += 1u64;
             }
@@ -687,11 +677,21 @@ extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHos
             free(paths.pairs);
             return;
         }
-
-        index = schedule.stable;
-        while (index < schedule.count) {
-            host.forget(context,unsafe_position<usize>(cell(schedule.ordered,index,8u64)));
+        index = 0u64;
+        while (index < input.count) {
+            usize id = index;
             index += 1u64;
+            State row = state(work,id);
+            if (row.changes == 0u64 || (unsafe_position<u8>(cell(flags,id,1u64)) & RESOLVED_NODE) == u8(0)) {
+                continue;
+            }
+            host.forget(context,id);
+            row.pending = row.feedback_pending;
+            store_state(work,id,row);
+            if (row.pending == 0u64) {
+                unsafe_position<usize>(cell(work.ready,ready,8u64)) = id;
+                ready += 1u64;
+            }
         }
         host.advance(context);
         initial = false;

@@ -12,14 +12,6 @@ struct Workspace {
     address ready;
 };
 
-struct Output {
-    address ordered;
-    usize ordered_count;
-    address schedule_flags;
-    address inputs;
-};
-
-
 struct WalkSlice { address data; usize count; };
 struct WalkVisit { usize node; u32 read; };
 struct WalkEdge { usize source; usize frame; u32 read; };
@@ -62,12 +54,7 @@ extern "C" usize prepare_plan_inputs(address graph, address work, address roots,
     requires nonzero(host.edges.publish) requires nonzero(host.next) requires nonzero(host.variable)
     requires nonzero(host.begin) requires nonzero(host.finish);
 
-struct OrderCount {
-    usize completed;
-    usize stable;
-};
-
-extern "C" OrderCount plan(Input input, Workspace work, Output output) on cpu;
+extern "C" usize count_acyclic(Input input, Workspace work) on cpu;
 
 struct CallRange { usize first; usize end; };
 struct CallGraph { address rows; address callees; usize count; };
@@ -89,11 +76,10 @@ extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize
     requires nonzero(next);
 
 struct RoundSchedule {
-    address ordered;
-    usize count;
-    usize stable;
+    Input graph;
+    Workspace work;
     address schedule_flags;
-    WalkSlice inputs;
+    address inputs;
 };
 
 struct RoundEdges { address before; address after; usize stride; usize condition; };
@@ -107,6 +93,7 @@ extern "C" PathEquivalence compare_relation_paths(address context,PathComparison
     requires nonzero(comparison.next) requires nonzero(comparison.same_source) requires nonzero(comparison.prove);
 
 struct RoundHost {
+    cfn<void,address,WalkSlice> bind_inputs;
     cfn<void,address,usize,u32> evaluate;
     cfn<void,address> observe;
     cfn<RoundEdges,address,usize> edges;
@@ -117,7 +104,7 @@ struct RoundHost {
 };
 
 extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHost host) on cpu
-    requires nonzero(host.evaluate) requires nonzero(host.observe)
+    requires nonzero(host.bind_inputs) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
     requires nonzero(host.forget) requires nonzero(host.advance);
 
