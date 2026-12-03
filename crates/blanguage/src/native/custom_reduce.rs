@@ -16,47 +16,20 @@ pub(super) enum Pass {
     SegmentPrefix,
     SegmentFinish,
 }
-pub fn emit_custom_reduce_tail(
-    program: &Program,
-    index: usize,
-) -> Result<NativeCode, &'static str> {
-    let Operation::CustomReduce(r) = &program.stages[index].operation else {
-        return Err("摘要合并需要自定义归约阶段");
-    };
-    emit(program, index, r, Pass::ReduceTail, None, None)
+pub fn emit_custom_reduce_tail(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::ReduceTail, "摘要合并需要自定义归约阶段")
 }
-pub fn emit_custom_scan_prefix(
-    program: &Program,
-    index: usize,
-) -> Result<NativeCode, &'static str> {
-    scan(program, index, Pass::ScanPrefix)
+pub fn emit_custom_scan_prefix(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::ScanPrefix, "自定义扫描代码生成需要扫描阶段")
 }
 pub fn emit_custom_scan_add(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
-    scan(program, index, Pass::ScanAdd)
+    program::emit_custom_entry(program, index, Pass::ScanAdd, "自定义扫描代码生成需要扫描阶段")
 }
-fn scan(program: &Program, index: usize, pass: Pass) -> Result<NativeCode, &'static str> {
-    let Operation::CustomScan(r) = &program.stages[index].operation else {
-        return Err("自定义扫描代码生成需要扫描阶段");
-    };
-    emit(program, index, &r.values, pass, r.head_word, None)
+pub fn emit_custom_segmented_prefix(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::SegmentPrefix, "分段摘要与段尾代码需要自定义分段归约阶段")
 }
-pub fn emit_custom_segmented_prefix(
-    program: &Program,
-    index: usize,
-) -> Result<NativeCode, &'static str> {
-    segmented(program, index, Pass::SegmentPrefix)
-}
-pub fn emit_custom_segmented_finish(
-    program: &Program,
-    index: usize,
-) -> Result<NativeCode, &'static str> {
-    segmented(program, index, Pass::SegmentFinish)
-}
-fn segmented(program: &Program, index: usize, pass: Pass) -> Result<NativeCode, &'static str> {
-    let Operation::CustomSegmentedReduce(r) = &program.stages[index].operation else {
-        return Err("分段摘要与段尾代码需要自定义分段归约阶段");
-    };
-    emit(program, index, &r.values, pass, Some(r.head_word), Some(r.count))
+pub fn emit_custom_segmented_finish(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
+    program::emit_custom_entry(program, index, Pass::SegmentFinish, "分段摘要与段尾代码需要自定义分段归约阶段")
 }
 #[derive(Clone, Copy)]
 #[repr(C)]

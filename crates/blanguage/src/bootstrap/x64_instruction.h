@@ -591,9 +591,8 @@ enum RangeEntry:u32 {
     SegmentPrefix=12; SegmentApply=13; SegmentedFinish=14; ScanAdd=15; CompactScatter=16;
     SortKey=17; SortHistogram=18; SortScatter=19; SortGather=20;
 };
-enum RangeDestination:u32 {
-    Main=0; Tail=1; Apply=2; Histogram=3; Scatter=4; Gather=5; Initializers=6;
-};
+// The host lends three distinct NativeCode slots. B chooses their product roles.
+struct RangeSlots { address first; address second; address third; };
 enum RangeShape:u32 {
     Element=0; ReduceTail=1; CustomScan=2; SegmentedFinish=3; ScanAdd=4; CompactScatter=5; Sort=6;
 };
@@ -619,15 +618,20 @@ struct CustomSource {
 struct RangeSink {
     address context;
     RangeLeafStorage leaf;
-    cfn<void,address,RangeDestination,CollectiveLeaf> publish;
-    cfn<u32,address> map;
-    cfn<u32,address,CustomSource,CpuRangePass,RangeDestination> custom;
+    RangeSlots slots;
+    cfn<void,address,address,CollectiveLeaf> publish;
+    cfn<void,address,CollectiveLeaf> initialize;
+    cfn<u32,address,address> map;
+    cfn<u32,address,CustomSource,CpuRangePass,address> custom;
 };
 extern "C" CollectiveLeaf emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve);
 extern "C" RangeProduct emit_ranges(RangeSource source, u32 complete, RangeSink sink)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
-    requires nonzero(sink.publish) requires nonzero(sink.map) requires nonzero(sink.custom);
+    requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
+    requires nonzero(sink.custom);
+extern "C" CustomSource resolve_custom_range(RangeSource source,CpuRangePass pass) on cpu
+    requires nonzero(source.ir.inspect);
 
 
 struct ScalarLiteral {

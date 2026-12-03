@@ -114,10 +114,12 @@ enum LeafEntry {
     SortGather = 20,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum RangeDestination { Main, Tail, Apply, Histogram, Scatter, Gather, Initializers }
+#[repr(C)]
+struct RangeSlots {
+    first: *mut Option<NativeCode>,
+    second: *mut Option<NativeCode>,
+    third: *mut Option<NativeCode>,
+}
 
 #[allow(dead_code)]
 #[repr(u32)]
@@ -166,14 +168,18 @@ struct CustomSource {
 struct RangeSink {
     context: *mut c_void,
     leaf: LeafStorage,
-    publish: unsafe extern "C" fn(*mut c_void, RangeDestination, CollectiveLeaf),
-    map: unsafe extern "C" fn(*mut c_void) -> u32,
-    custom: unsafe extern "C" fn(*mut c_void, CustomSource, custom_reduce::Pass, RangeDestination) -> u32,
+    slots: RangeSlots,
+    publish: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>, CollectiveLeaf),
+    initialize: unsafe extern "C" fn(*mut c_void, CollectiveLeaf),
+    map: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>) -> u32,
+    custom: unsafe extern "C" fn(*mut c_void, CustomSource, custom_reduce::Pass, *mut Option<NativeCode>) -> u32,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::emit_ranges"]
     fn emit_ranges(source: RangeSource, complete: u32, sink: RangeSink) -> RangeProduct;
+    #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
+    fn resolve_custom_range(source: RangeSource, pass: custom_reduce::Pass) -> CustomSource;
     #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
     fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage) -> CollectiveLeaf;
 }
@@ -185,7 +191,6 @@ struct RangeEmission<'a> {
     reads: Vec<crate::ir::dataflow::TileUse>,
     tile_layout: crate::ir::dataflow::TileLayout,
     leaf: NativeLeaf,
-    code: [Option<NativeCode>; 6],
     initializers: Vec<NativeCode>,
     error: Option<&'static str>,
 }
@@ -195,32 +200,28 @@ impl<'a> RangeEmission<'a> {
         let (layout, inputs, reads) = program.stages()[index].tile_layout(false);
         Self {
             program, index, inputs, reads, tile_layout: layout.words, leaf: NativeLeaf::new(),
-            code: Default::default(), initializers: Vec::new(), error: None,
+            initializers: Vec::new(), error: None,
         }
     }
 
-    fn record(&mut self, destination: RangeDestination, code: NativeCode) {
-        if matches!(destination, RangeDestination::Initializers) {
-            self.initializers.push(code);
-        } else {
-            self.code[destination as usize] = Some(code);
-        }
-    }
-
-    fn generated(&mut self, destination: RangeDestination, result: Result<NativeCode, &'static str>) -> u32 {
+    fn generated(&mut self, destination: &mut Option<NativeCode>, result: Result<NativeCode, &'static str>) -> u32 {
         match result {
-            Ok(code) => { self.record(destination, code); 1 }
+            Ok(code) => { *destination = Some(code); 1 }
             Err(error) => { self.error = Some(error); 0 }
         }
     }
 
-    fn generate(&mut self, complete: u32) -> Result<RangeProduct, &'static str> {
+    fn generate(&mut self, complete: u32, code: &mut [Option<NativeCode>; 3]) -> Result<RangeProduct, &'static str> {
         let source = RangeSource::new(self.program, Node::operation(&self.program.stages()[self.index].operation));
+        let [first, second, third] = code;
         let context = std::ptr::from_mut(self);
+        // Code slots stay outside the mutable host context for the whole synchronous B call.
         let sink = RangeSink {
             context: context.cast(),
             leaf: LeafStorage { context: unsafe { &raw mut (*context).leaf }, reserve: reserve_leaf },
+            slots: RangeSlots { first, second, third },
             publish: publish_range_leaf,
+            initialize: initialize_range_leaf,
             map: emit_range_map,
             custom: emit_range_custom,
         };
@@ -228,54 +229,78 @@ impl<'a> RangeEmission<'a> {
         self.error.map_or(Ok(product), Err)
     }
 
-    fn finish(self, product: RangeProduct) -> (ExecutionStage, StageCode) {
-        let [main, tail, apply, histogram, scatter, gather] = self.code;
+    fn finish(self, product: RangeProduct, [first, second, third]: [Option<NativeCode>; 3]) -> (ExecutionStage, StageCode) {
         let stage = &self.program.stages()[self.index];
         let layout = ExecutionStage::from_stage(stage, dataflow::input_snapshot_words(&self.inputs));
         let continuation = match product.shape {
             RangeShape::Element => None,
-            RangeShape::ReduceTail => Some(ContinuationCode::ReductionTail(tail.unwrap())),
+            RangeShape::ReduceTail => Some(ContinuationCode::ReductionTail(second.unwrap())),
             RangeShape::CustomScan => Some(ContinuationCode::Scan {
-                prefix: tail.unwrap(), apply: apply.unwrap(),
+                prefix: second.unwrap(), apply: third.unwrap(),
                 source: product.source, target: product.target,
             }),
-            RangeShape::SegmentedFinish => Some(ContinuationCode::SegmentedFinish(tail.unwrap())),
-            RangeShape::ScanAdd => Some(ContinuationCode::ScanAdd(tail.unwrap())),
-            RangeShape::CompactScatter => Some(ContinuationCode::CompactScatter(tail.unwrap())),
+            RangeShape::SegmentedFinish => Some(ContinuationCode::SegmentedFinish(second.unwrap())),
+            RangeShape::ScanAdd => Some(ContinuationCode::ScanAdd(second.unwrap())),
+            RangeShape::CompactScatter => Some(ContinuationCode::CompactScatter(second.unwrap())),
             RangeShape::Sort => {
                 return (layout, StageCode::Sort(SortCode {
                     source: product.source, target: product.target, initialize: self.initializers,
-                    histogram: histogram.unwrap(), scatter: scatter.unwrap(), gather: gather.unwrap(),
+                    histogram: first.unwrap(), scatter: second.unwrap(), gather: third.unwrap(),
                 }));
             }
         };
         let result = if product.has_values == 0 { RangeResult::None } else { RangeResult::Values(product.words) };
-        (layout, StageCode::Element { main: main.unwrap(), continuation, result })
+        (layout, StageCode::Element { main: first.unwrap(), continuation, result })
     }
 }
 
-unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: RangeDestination, facts: CollectiveLeaf) {
+unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: *mut Option<NativeCode>, facts: CollectiveLeaf) {
     let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
     let code = unsafe { emission.leaf.finish(facts) };
-    emission.record(destination, code);
+    unsafe { *destination = Some(code) };
 }
 
-unsafe extern "C" fn emit_range_map(context: *mut c_void) -> u32 {
+unsafe extern "C" fn initialize_range_leaf(context: *mut c_void, facts: CollectiveLeaf) {
+    let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+    let code = unsafe { emission.leaf.finish(facts) };
+    emission.initializers.push(code);
+}
+
+unsafe extern "C" fn emit_range_map(context: *mut c_void, destination: *mut Option<NativeCode>) -> u32 {
     let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
     let code = emit_map(emission.program, emission.index, &emission.inputs, &emission.reads,
         std::mem::take(&mut emission.tile_layout));
-    emission.generated(RangeDestination::Main, code)
+    emission.generated(unsafe { &mut *destination }, code)
+}
+
+impl CustomSource {
+    // B selects the actual stage-owned values and optional head field for this synchronous emission.
+    unsafe fn emit(self, program: &Program, index: usize, pass: custom_reduce::Pass) -> Result<NativeCode, &'static str> {
+        let values = unsafe { &*self.values };
+        let head = unsafe { self.head.as_ref().copied() };
+        let count = (self.counted != 0).then_some(PrefixCount { binding: self.count_binding, word: self.count_word });
+        custom_reduce::emit(program, index, values, pass, head, count)
+    }
 }
 
 unsafe extern "C" fn emit_range_custom(
-    context: *mut c_void, source: CustomSource, pass: custom_reduce::Pass, destination: RangeDestination,
+    context: *mut c_void, source: CustomSource, pass: custom_reduce::Pass, destination: *mut Option<NativeCode>,
 ) -> u32 {
     let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
-    let values = unsafe { &*source.values };
-    let head = unsafe { source.head.as_ref().copied() };
-    let count = (source.counted != 0).then_some(PrefixCount { binding: source.count_binding, word: source.count_word });
-    let code = custom_reduce::emit(emission.program, emission.index, values, pass, head, count);
-    emission.generated(destination, code)
+    let code = unsafe { source.emit(emission.program, emission.index, pass) };
+    emission.generated(unsafe { &mut *destination }, code)
+}
+
+pub(super) fn emit_custom_entry(
+    program: &Program, index: usize, pass: custom_reduce::Pass, wrong_operation: &'static str,
+) -> Result<NativeCode, &'static str> {
+    let stage = &program.stages()[index];
+    let source = RangeSource::new(program, Node::operation(&stage.operation));
+    let custom = unsafe { resolve_custom_range(source, pass) };
+    if custom.values.is_null() {
+        return Err(wrong_operation);
+    }
+    unsafe { custom.emit(program, index, pass) }
 }
 
 fn standalone_leaf(program: &Program, operation: Node, entry: LeafEntry, key: usize) -> NativeCode {
@@ -314,12 +339,15 @@ pub fn emit_sort_gather(program: &Program, value: &Sorting) -> NativeCode {
 
 pub fn emit(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
     let mut emission = RangeEmission::new(program, index);
-    emission.generate(0)?;
-    Ok(emission.code[RangeDestination::Main as usize].take().unwrap())
+    let mut code = Default::default();
+    emission.generate(0, &mut code)?;
+    let [main, _, _] = code;
+    Ok(main.unwrap())
 }
 
 pub(crate) fn compile_stage(program: &Program, index: usize) -> Result<(ExecutionStage, StageCode), &'static str> {
     let mut emission = RangeEmission::new(program, index);
-    let product = emission.generate(1)?;
-    Ok(emission.finish(product))
+    let mut code = Default::default();
+    let product = emission.generate(1, &mut code)?;
+    Ok(emission.finish(product, code))
 }
