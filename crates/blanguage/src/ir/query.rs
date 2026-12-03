@@ -5,7 +5,7 @@ use std::{ffi::c_void, ptr, slice, str};
 #[repr(u32)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-enum Record {
+pub(super) enum Record {
     Prefix = 0,
     Selection = 1,
     Region = 2,
@@ -62,6 +62,44 @@ enum Record {
     Application = 43,
     #[cfg(feature = "compiler")]
     Module = 44,
+    #[cfg(feature = "compiler")]
+    SourceOrigin = 45,
+    #[cfg(feature = "compiler")]
+    SourceDeclaration = 46,
+    #[cfg(feature = "compiler")]
+    InlineSite = 47,
+    #[cfg(feature = "compiler")]
+    DomainSite = 48,
+    #[cfg(feature = "compiler")]
+    SourceSite = 49,
+    #[cfg(feature = "compiler")]
+    ValueCodeEntry = 50,
+    #[cfg(feature = "compiler")]
+    OriginCapture = 51,
+    #[cfg(feature = "compiler")]
+    OperationOrigin = 52,
+    #[cfg(feature = "compiler")]
+    StageForBound = 53,
+    #[cfg(feature = "compiler")]
+    StageForIteration = 54,
+    #[cfg(feature = "compiler")]
+    ExpressionReuse = 55,
+    #[cfg(feature = "compiler")]
+    LocalReadForward = 56,
+    #[cfg(feature = "compiler")]
+    IndexedStoreReadForward = 57,
+    #[cfg(feature = "compiler")]
+    InputReadForward = 58,
+    #[cfg(feature = "compiler")]
+    ReductionInputReadForward = 59,
+    #[cfg(feature = "compiler")]
+    EliminatedOperation = 60,
+    #[cfg(feature = "compiler")]
+    OriginInterval = 61,
+    #[cfg(feature = "compiler")]
+    GeneratedOrigin = 62,
+    #[cfg(feature = "compiler")]
+    GenerationAnchor = 63,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -99,6 +137,38 @@ enum List {
     ModuleImports = 23,
     #[cfg(feature = "compiler")]
     ModuleExports = 24,
+    #[cfg(feature = "compiler")]
+    OriginInlineSites = 25,
+    #[cfg(feature = "compiler")]
+    OriginDomainSites = 26,
+    #[cfg(feature = "compiler")]
+    OriginOperations = 27,
+    #[cfg(feature = "compiler")]
+    OriginForIterations = 28,
+    #[cfg(feature = "compiler")]
+    OriginReuseResults = 29,
+    #[cfg(feature = "compiler")]
+    OriginExpressionReuse = 30,
+    #[cfg(feature = "compiler")]
+    OriginLocalReads = 31,
+    #[cfg(feature = "compiler")]
+    OriginIndexedReads = 32,
+    #[cfg(feature = "compiler")]
+    OriginInputs = 33,
+    #[cfg(feature = "compiler")]
+    OriginReductionInputs = 34,
+    #[cfg(feature = "compiler")]
+    OriginEliminated = 35,
+    #[cfg(feature = "compiler")]
+    OriginDivisionResults = 36,
+    #[cfg(all(feature = "compiler", windows))]
+    SourcePathUtf16 = 37,
+    #[cfg(all(feature = "compiler", unix))]
+    SourcePathBytes = 38,
+    #[cfg(feature = "compiler")]
+    OriginCaptures = 39,
+    #[cfg(feature = "compiler")]
+    OriginIntervals = 40,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -106,15 +176,9 @@ enum List {
 enum Raw {
     Type = 0,
     #[cfg(feature = "compiler")]
-    ValueEntry = 1,
+    SourceDigest = 1,
     #[cfg(feature = "compiler")]
-    SourceOrigin = 2,
-    #[cfg(feature = "compiler")]
-    SourceSite = 3,
-    #[cfg(feature = "compiler")]
-    GeneratedOrigin = 4,
-    #[cfg(feature = "compiler")]
-    Interface = 5,
+    Interface = 2,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -131,6 +195,13 @@ enum Label {
     CollectiveOperator = 8,
     SortOrder = 9,
     Target = 10,
+    OriginProtocol = 11,
+    SourceSyntax = 12,
+    SourceRepresentation = 13,
+    DomainTransition = 14,
+    ReuseResult = 15,
+    ReductionInputRole = 16,
+    IntegerDivisionOp = 17,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -146,6 +217,8 @@ enum ValueKind {
     Record = 7,
     List = 8,
     Raw = 9,
+    Position = 10,
+    IntervalOrder = 11,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -291,8 +364,58 @@ enum Shape {
     ResourceProgram = 137,
     Application = 138,
     Module = 139,
+    SourceOrigin = 140,
+    SourceDeclaration = 141,
+    InlineSite = 142,
+    DomainSite = 143,
+    SourceSite = 144,
+    ValueCodeEntry = 145,
+    OriginCapture = 146,
+    OperationOrigin = 147,
+    StageForBound = 148,
+    StageForIteration = 149,
+    ExpressionReuse = 150,
+    LocalReadForward = 151,
+    IndexedStoreReadForward = 152,
+    InputReadForward = 153,
+    ReductionInputReadForward = 154,
+    EliminatedValue = 155,
+    EliminatedDirectWrite = 156,
+    EliminatedIndexedWrite = 157,
+    OriginInterval = 158,
+    GeneratedOrigin = 159,
+    AnchorCpuTextureSample = 160,
+    AnchorDefinition = 161,
+    AnchorIntegerDivisionPair = 162,
+    AnchorExpressionReuse = 163,
+    AnchorLocalReadForward = 164,
+    AnchorIndexedStoreReadForward = 165,
+    AnchorIndexedReadReuse = 166,
+    AnchorLocalInputForward = 167,
+    AnchorReductionInputForward = 168,
+    AnchorEliminatedOperations = 169,
+    AnchorEmptyMapRemoval = 170,
+    AnchorStageFusion = 171,
+    AnchorIntegerDivisionResultPrune = 172,
+    AnchorReductionUniformExtract = 173,
+    AnchorUnaryConstantFold = 174,
+    AnchorBinaryConstantFold = 175,
+    AnchorCastConstantFold = 176,
+    AnchorBitcastConstantFold = 177,
+    AnchorMinmaxKnownValue = 178,
+    AnchorComparisonKnownValue = 179,
+    AnchorModuleConstantEvaluation = 180,
+    AnchorStageConstantEvaluation = 181,
+    AnchorStageIfSelection = 182,
+    AnchorStageForExpansion = 183,
+    AnchorDomainEntry = 184,
+    AnchorStageConstantReference = 185,
+    AnchorDomainCallLiteral = 186,
+    AnchorDeclarationReference = 187,
+    AnchorContractCondition = 188,
 }
-trait ReportRecord {
+
+pub(super) trait ReportRecord {
     const KIND: Record;
 }
 
@@ -504,28 +627,138 @@ impl ReportItem for FunctionBody {
     const KIND: List = List::Functions;
 }
 
+#[cfg(feature = "compiler")]
+impl ReportRecord for SourceOrigin {
+    const KIND: Record = Record::SourceOrigin;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for SourceDeclaration {
+    const KIND: Record = Record::SourceDeclaration;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for InlineSite {
+    const KIND: Record = Record::InlineSite;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for DomainSite {
+    const KIND: Record = Record::DomainSite;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for SourceSite {
+    const KIND: Record = Record::SourceSite;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for ValueCodeEntry {
+    const KIND: Record = Record::ValueCodeEntry;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for OriginCapture<'_> {
+    const KIND: Record = Record::OriginCapture;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for OperationOrigin {
+    const KIND: Record = Record::OperationOrigin;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for StageForBound {
+    const KIND: Record = Record::StageForBound;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for StageForIteration {
+    const KIND: Record = Record::StageForIteration;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for ExpressionReuse {
+    const KIND: Record = Record::ExpressionReuse;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for LocalReadForward {
+    const KIND: Record = Record::LocalReadForward;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for IndexedStoreReadForward {
+    const KIND: Record = Record::IndexedStoreReadForward;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for InputReadForward {
+    const KIND: Record = Record::InputReadForward;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for ReductionInputReadForward {
+    const KIND: Record = Record::ReductionInputReadForward;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for EliminatedOperation {
+    const KIND: Record = Record::EliminatedOperation;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for OriginInterval<'_> {
+    const KIND: Record = Record::OriginInterval;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for GeneratedOrigin {
+    const KIND: Record = Record::GeneratedOrigin;
+}
+#[cfg(feature = "compiler")]
+impl ReportRecord for GenerationAnchor {
+    const KIND: Record = Record::GenerationAnchor;
+}
+
+#[cfg(feature = "compiler")]
+impl ReportItem for InlineSite {
+    const KIND: List = List::OriginInlineSites;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for DomainSite {
+    const KIND: List = List::OriginDomainSites;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for OperationOrigin {
+    const KIND: List = List::OriginOperations;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for StageForIteration {
+    const KIND: List = List::OriginForIterations;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for ReuseResult {
+    const KIND: List = List::OriginReuseResults;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for ExpressionReuse {
+    const KIND: List = List::OriginExpressionReuse;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for LocalReadForward {
+    const KIND: List = List::OriginLocalReads;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for IndexedStoreReadForward {
+    const KIND: List = List::OriginIndexedReads;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for InputReadForward {
+    const KIND: List = List::OriginInputs;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for ReductionInputReadForward {
+    const KIND: List = List::OriginReductionInputs;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for EliminatedOperation {
+    const KIND: List = List::OriginEliminated;
+}
+#[cfg(feature = "compiler")]
+impl ReportItem for IntegerDivisionOp {
+    const KIND: List = List::OriginDivisionResults;
+}
+
 trait OriginalReport {
     const KIND: Raw;
 }
 
 impl OriginalReport for Ty {
     const KIND: Raw = Raw::Type;
-}
-#[cfg(feature = "compiler")]
-impl OriginalReport for ValueCodeEntry {
-    const KIND: Raw = Raw::ValueEntry;
-}
-#[cfg(feature = "compiler")]
-impl OriginalReport for SourceOrigin {
-    const KIND: Raw = Raw::SourceOrigin;
-}
-#[cfg(feature = "compiler")]
-impl OriginalReport for SourceSite {
-    const KIND: Raw = Raw::SourceSite;
-}
-#[cfg(feature = "compiler")]
-impl OriginalReport for GeneratedOrigin {
-    const KIND: Raw = Raw::GeneratedOrigin;
 }
 #[cfg(feature = "compiler")]
 impl OriginalReport for Program {
@@ -537,6 +770,7 @@ impl OriginalReport for Program {
 struct Value {
     data: *const c_void,
     word: u64,
+    detail: u64,
     kind: ValueKind,
     role: u32,
 }
@@ -549,6 +783,7 @@ impl Value {
         Self {
             data: ptr::null(),
             word,
+            detail: 0,
             kind,
             role: 0,
         }
@@ -558,8 +793,27 @@ impl Value {
         Self {
             data: ptr::from_ref(data).cast(),
             word: count,
+            detail: 0,
             kind,
             role,
+        }
+    }
+    #[cfg(feature = "compiler")]
+    fn position(point: &crate::ast::SourcePoint) -> Self {
+        Self {
+            detail: point.column as u64,
+            ..Self::word(ValueKind::Position, point.line as u64)
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    fn origin_intervals(values: &[(Bits, Bits)]) -> Self {
+        Self {
+            data: values.as_ptr().cast(),
+            word: values.len() as u64,
+            detail: 0,
+            kind: ValueKind::List,
+            role: List::OriginIntervals as u32,
         }
     }
 
@@ -575,6 +829,7 @@ impl Value {
         Self {
             data: value.as_ptr().cast(),
             word: value.len() as u64,
+            detail: 0,
             kind: ValueKind::Text,
             role: 0,
         }
@@ -599,6 +854,7 @@ impl Value {
         Self {
             data: values.as_ptr().cast(),
             word: values.len() as u64,
+            detail: 0,
             kind: ValueKind::List,
             role: T::KIND as u32,
         }
@@ -644,7 +900,7 @@ macro_rules! compiler_value {
 
 #[repr(C)]
 struct Row {
-    values: [Value; 16],
+    values: [Value; 21],
     shape: Shape,
     used: u32,
 }
@@ -653,7 +909,7 @@ impl Row {
     fn new(shape: Shape, values: impl AsRef<[Value]>) -> Self {
         let values = values.as_ref();
         let mut row = Self {
-            values: [Value::MISSING; 16],
+            values: [Value::MISSING; 21],
             shape,
             used: values.len() as u32,
         };
@@ -784,9 +1040,123 @@ where
     1
 }
 
+#[cfg(feature = "compiler")]
+impl OriginalReport for crate::ast::Source {
+    const KIND: Raw = Raw::SourceDigest;
+}
+
+#[cfg(feature = "compiler")]
+#[repr(u32)]
+enum OriginProtocol {
+    Utf8Byte = 0,
+    HalfOpen = 1,
+    UnicodeScalar = 2,
+    OutermostFirst = 3,
+    Direct = 4,
+    Indexed = 5,
+    Inclusive = 6,
+    ScalarNumeric = 7,
+    FloatBitOrder = 8,
+}
+
+#[cfg(feature = "compiler")]
+struct OriginCapture<'a> {
+    parameter: usize,
+    site: Option<&'a SourceSite>,
+}
+
+#[cfg(feature = "compiler")]
+struct OriginInterval<'a>(&'a (Bits, Bits));
+
+#[cfg(all(feature = "compiler", windows))]
+fn path_utf16(path: &std::path::PathBuf) -> Value {
+    Value::iterator(List::SourcePathUtf16, path)
+}
+
+#[cfg(all(feature = "compiler", not(windows)))]
+fn path_utf16(_: &std::path::PathBuf) -> Value {
+    Value::MISSING
+}
+
+#[cfg(all(feature = "compiler", unix))]
+fn path_bytes(path: &std::path::PathBuf) -> Value {
+    Value::iterator(List::SourcePathBytes, path)
+}
+
+#[cfg(all(feature = "compiler", not(unix)))]
+fn path_bytes(_: &std::path::PathBuf) -> Value {
+    Value::MISSING
+}
+
 unsafe extern "C" fn project(value: Value) -> Row {
     let record = unsafe { std::mem::transmute::<u32, Record>(value.role) };
     match record {
+        #[cfg(feature = "compiler")]
+        Record::SourceOrigin => describe_source_origin(unsafe { value.get::<SourceOrigin>() }),
+        #[cfg(feature = "compiler")]
+        Record::SourceDeclaration => {
+            describe_source_declaration(unsafe { value.get::<SourceDeclaration>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::InlineSite => describe_inline_site(unsafe { value.get::<InlineSite>() }),
+        #[cfg(feature = "compiler")]
+        Record::DomainSite => describe_domain_site(unsafe { value.get::<DomainSite>() }),
+        #[cfg(feature = "compiler")]
+        Record::SourceSite => describe_source_site(unsafe { value.get::<SourceSite>() }),
+        #[cfg(feature = "compiler")]
+        Record::ValueCodeEntry => {
+            describe_value_code_entry(unsafe { value.get::<ValueCodeEntry>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::OriginCapture => {
+            describe_origin_capture(unsafe { value.get::<OriginCapture<'_>>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::OperationOrigin => {
+            describe_operation_origin(unsafe { value.get::<OperationOrigin>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::StageForBound => describe_stage_for_bound(unsafe { value.get::<StageForBound>() }),
+        #[cfg(feature = "compiler")]
+        Record::StageForIteration => {
+            describe_stage_for_iteration(unsafe { value.get::<StageForIteration>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::ExpressionReuse => {
+            describe_expression_reuse(unsafe { value.get::<ExpressionReuse>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::LocalReadForward => {
+            describe_local_read_forward(unsafe { value.get::<LocalReadForward>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::IndexedStoreReadForward => {
+            describe_indexed_store_read_forward(unsafe { value.get::<IndexedStoreReadForward>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::InputReadForward => {
+            describe_input_read_forward(unsafe { value.get::<InputReadForward>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::ReductionInputReadForward => describe_reduction_input_read_forward(unsafe {
+            value.get::<ReductionInputReadForward>()
+        }),
+        #[cfg(feature = "compiler")]
+        Record::EliminatedOperation => {
+            describe_eliminated_operation(unsafe { value.get::<EliminatedOperation>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::OriginInterval => {
+            describe_origin_interval(unsafe { value.get::<OriginInterval<'_>>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::GeneratedOrigin => {
+            describe_generated_origin(unsafe { value.get::<GeneratedOrigin>() })
+        }
+        #[cfg(feature = "compiler")]
+        Record::GenerationAnchor => {
+            describe_generation_anchor(unsafe { value.get::<GenerationAnchor>() })
+        }
         Record::Prefix => describe_prefix(unsafe { value.get::<PrefixCount>() }),
         Record::Selection => describe_selection(unsafe { value.get::<super::Selection>() }),
         Record::Region => describe_region(unsafe { value.get::<(u32, u32)>() }),
@@ -870,6 +1240,117 @@ unsafe extern "C" fn visit(value: Value, out: *mut String, name: Text, named: u3
     let consumer = ListConsumer { out, name, named };
     let list = unsafe { std::mem::transmute::<u32, List>(value.role) };
     match list {
+        #[cfg(feature = "compiler")]
+        List::OriginInlineSites => {
+            visit_items(consumer, unsafe { value.slice::<InlineSite>() }, |item| {
+                Value::node(item)
+            })
+        }
+        #[cfg(feature = "compiler")]
+        List::OriginDomainSites => {
+            visit_items(consumer, unsafe { value.slice::<DomainSite>() }, |item| {
+                Value::node(item)
+            })
+        }
+        #[cfg(feature = "compiler")]
+        List::OriginOperations => visit_items(
+            consumer,
+            unsafe { value.slice::<OperationOrigin>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginForIterations => visit_items(
+            consumer,
+            unsafe { value.slice::<StageForIteration>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginReuseResults => {
+            visit_items(consumer, unsafe { value.slice::<ReuseResult>() }, |item| {
+                label!(Label::ReuseResult, *item)
+            })
+        }
+        #[cfg(feature = "compiler")]
+        List::OriginExpressionReuse => visit_items(
+            consumer,
+            unsafe { value.slice::<ExpressionReuse>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginLocalReads => visit_items(
+            consumer,
+            unsafe { value.slice::<LocalReadForward>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginIndexedReads => visit_items(
+            consumer,
+            unsafe { value.slice::<IndexedStoreReadForward>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginInputs => visit_items(
+            consumer,
+            unsafe { value.slice::<InputReadForward>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginReductionInputs => visit_items(
+            consumer,
+            unsafe { value.slice::<ReductionInputReadForward>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginEliminated => visit_items(
+            consumer,
+            unsafe { value.slice::<EliminatedOperation>() },
+            |item| Value::node(item),
+        ),
+        #[cfg(feature = "compiler")]
+        List::OriginDivisionResults => visit_items(
+            consumer,
+            unsafe { value.slice::<IntegerDivisionOp>() },
+            |item| label!(Label::IntegerDivisionOp, *item),
+        ),
+
+        #[cfg(feature = "compiler")]
+        List::OriginCaptures => {
+            let owner = unsafe { value.get::<ValueCodeEntry>() };
+            let first = owner.capture_parameter_start();
+            for (index, site) in owner.captures().enumerate() {
+                let item = OriginCapture {
+                    parameter: first + index,
+                    site,
+                };
+                if consumer.item(Value::node(&item), index) == 0 {
+                    return 0;
+                }
+            }
+            1
+        }
+        #[cfg(feature = "compiler")]
+        List::OriginIntervals => {
+            for (index, interval) in unsafe { value.slice::<(Bits, Bits)>() }.iter().enumerate() {
+                if consumer.item(Value::node(&OriginInterval(interval)), index) == 0 {
+                    return 0;
+                }
+            }
+            1
+        }
+        #[cfg(all(feature = "compiler", windows))]
+        List::SourcePathUtf16 => {
+            use std::os::windows::ffi::OsStrExt;
+            let path = unsafe { value.get::<std::path::PathBuf>() };
+            visit_items(consumer, path.as_os_str().encode_wide(), |unit| {
+                number!(unit)
+            })
+        }
+        #[cfg(all(feature = "compiler", unix))]
+        List::SourcePathBytes => {
+            use std::os::unix::ffi::OsStrExt;
+            let path = unsafe { value.get::<std::path::PathBuf>() };
+            visit_items(consumer, path.as_os_str().as_bytes(), |byte| number!(*byte))
+        }
         List::Intervals => visit_items(consumer, unsafe { value.slice::<(u64, u64)>() }, |item| {
             Value::node(item)
         }),
@@ -1014,29 +1495,18 @@ unsafe extern "C" fn visit(value: Value, out: *mut String, name: Text, named: u3
 unsafe extern "C" fn emit_raw(value: Value, out: *mut String) {
     let kind = unsafe { std::mem::transmute::<u32, Raw>(value.role) };
     let json = match kind {
+        #[cfg(feature = "compiler")]
+        Raw::SourceDigest => {
+            let source = unsafe { value.get::<crate::ast::Source>() };
+            let digest = crate::build::hash::digest(source.text.as_bytes());
+            unsafe {
+                crate::json::bytes(&mut *out, &digest);
+            }
+            return;
+        }
         Raw::Type => {
             let value = unsafe { value.get::<Ty>() };
             value.layout_json()
-        }
-        #[cfg(feature = "compiler")]
-        Raw::ValueEntry => {
-            let value = unsafe { value.get::<ValueCodeEntry>() };
-            value.ir_json()
-        }
-        #[cfg(feature = "compiler")]
-        Raw::SourceOrigin => {
-            let value = unsafe { value.get::<SourceOrigin>() };
-            value.ir_json()
-        }
-        #[cfg(feature = "compiler")]
-        Raw::SourceSite => {
-            let value = unsafe { value.get::<SourceSite>() };
-            value.ir_json()
-        }
-        #[cfg(feature = "compiler")]
-        Raw::GeneratedOrigin => {
-            let value = unsafe { value.get::<GeneratedOrigin>() };
-            value.ir_json()
         }
         #[cfg(feature = "compiler")]
         Raw::Interface => {
@@ -1236,7 +1706,7 @@ fn describe_parameter_origin(value: &ParameterOrigin) -> Row {
                 number!(*index),
                 Value::text(name),
                 Value::text(instance),
-                site.as_deref().map_or(Value::NULL, |item| Value::raw(item)),
+                site.as_deref().map_or(Value::NULL, Value::node),
             ];
             Row::new(
                 if *generated {
@@ -1259,7 +1729,7 @@ fn describe_argument_origin(value: &ArgumentOrigin) -> Row {
             [
                 number!(*index),
                 Value::text(name),
-                site.as_deref().map_or(Value::NULL, |item| Value::raw(item)),
+                site.as_deref().map_or(Value::NULL, Value::node),
             ],
         ),
     }
@@ -1794,12 +2264,8 @@ fn describe_instruction(value: &Inst) -> Row {
     #[cfg(feature = "compiler")]
     {
         result.with_tail([
-            value
-                .source_site()
-                .map_or(Value::NULL, |site| Value::raw(site)),
-            value
-                .generated_origin()
-                .map_or(Value::NULL, |origin| Value::raw(origin)),
+            value.source_site().map_or(Value::NULL, Value::node),
+            value.generated_origin().map_or(Value::NULL, Value::node),
         ])
     }
     #[cfg(not(feature = "compiler"))]
@@ -1823,14 +2289,8 @@ fn describe_value_code(value: &ValueCode) -> Row {
     Row::new(
         Shape::ValueCode,
         [
-            compiler_value!(
-                v.entry_origin()
-                    .map_or(Value::NULL, |item| Value::raw(item))
-            ),
-            compiler_value!(
-                v.generated_origin()
-                    .map_or(Value::NULL, |item| Value::raw(item))
-            ),
+            compiler_value!(v.entry_origin().map_or(Value::NULL, Value::node)),
+            compiler_value!(v.generated_origin().map_or(Value::NULL, Value::node)),
             Value::list(&v.registers),
             Value::iterator(List::Locals, &v.locals),
             Value::list(&v.inputs),
@@ -1847,11 +2307,7 @@ fn describe_function(value: &FunctionBody) -> Row {
         [
             Value::text(&v.name),
             Value::boolean(v.fallible),
-            compiler_value!(
-                v.source_origin
-                    .as_ref()
-                    .map_or(Value::NULL, |item| Value::raw(item))
-            ),
+            compiler_value!(v.source_origin.as_ref().map_or(Value::NULL, Value::node)),
             Value::iterator(List::FunctionParameters, v),
             v.result
                 .as_ref()
@@ -1902,6 +2358,7 @@ fn describe_custom_reduction(value: &CustomReduction) -> Row {
         ],
     )
 }
+
 fn describe_operation(value: &Operation) -> Row {
     match value {
         Operation::Map => Row::new(Shape::Map, []),
@@ -2004,14 +2461,8 @@ fn describe_stage(value: &Stage) -> Row {
                 .map_or(Value::NULL, |item| Value::node(item)),
             Value::node(&v.operation),
             Value::boolean(v.boundary_before),
-            compiler_value!(
-                v.operation_source()
-                    .map_or(Value::NULL, |item| Value::raw(item))
-            ),
-            compiler_value!(
-                v.generated_origin()
-                    .map_or(Value::NULL, |item| Value::raw(item))
-            ),
+            compiler_value!(v.operation_source().map_or(Value::NULL, Value::node)),
+            compiler_value!(v.generated_origin().map_or(Value::NULL, Value::node)),
             Value::list(&v.registers),
             Value::iterator(List::Locals, &v.locals),
             Value::list(&v.code),
@@ -2077,11 +2528,8 @@ fn describe_program(value: &Program) -> Row {
         [
             Value::raw(v),
             number!(v.source_stages),
-            v.source_origin
-                .as_ref()
-                .map_or(Value::NULL, |item| Value::raw(item)),
-            v.generated_origin()
-                .map_or(Value::NULL, |item| Value::raw(item)),
+            v.source_origin.as_ref().map_or(Value::NULL, Value::node),
+            v.generated_origin().map_or(Value::NULL, Value::node),
             Value::list(&v.accelerations),
             Value::list(&v.textures),
             Value::list(&v.prefix_requirements),
@@ -2147,6 +2595,768 @@ fn describe_module(value: &crate::module::Module) -> Row {
                 .map_or(Value::NULL, |item| Value::node(item)),
         ],
     )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_source_origin(value: &SourceOrigin) -> Row {
+    let v = value;
+    let source = v.source();
+    let span = v.span();
+    let coordinates = Some(crate::ast::source_span(&source.text, span));
+    Row::new(
+        Shape::SourceOrigin,
+        [
+            Value::text(v.module()),
+            Value::text(v.definition()),
+            source.path.to_str().map_or(Value::NULL, Value::text),
+            Value::raw(source),
+            number!(source.text.len()),
+            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
+            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            number!(span.start),
+            number!(span.end),
+            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
+            number!(1),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.first)),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.last)),
+            path_utf16(&source.path),
+            path_bytes(&source.path),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_source_declaration(value: &SourceDeclaration) -> Row {
+    let v = value;
+    let source = v.source();
+    let span = v.span();
+    let coordinates = Some(crate::ast::source_span(&source.text, span));
+    Row::new(
+        Shape::SourceDeclaration,
+        [
+            Value::text(v.module()),
+            Value::text(v.declaration()),
+            label!(Label::SourceRepresentation, v.representation()),
+            source.path.to_str().map_or(Value::NULL, Value::text),
+            Value::raw(source),
+            number!(source.text.len()),
+            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
+            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            number!(span.start),
+            number!(span.end),
+            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
+            number!(1),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.first)),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.last)),
+            path_utf16(&source.path),
+            path_bytes(&source.path),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_inline_site(value: &InlineSite) -> Row {
+    let v = value;
+    let span = v.span();
+    let coordinates = v
+        .origin()
+        .map(|origin| crate::ast::source_span(&origin.source().text, span));
+    Row::new(
+        Shape::InlineSite,
+        [
+            v.origin().map_or(Value::NULL, Value::node),
+            v.instance().map_or(Value::NULL, Value::text),
+            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
+            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            number!(span.start),
+            number!(span.end),
+            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
+            number!(1),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.first)),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.last)),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_domain_site(value: &DomainSite) -> Row {
+    let v = value;
+    let span = v.span();
+    let coordinates = v
+        .origin()
+        .map(|origin| crate::ast::source_span(&origin.source().text, span));
+    Row::new(
+        Shape::DomainSite,
+        [
+            label!(Label::DomainTransition, v.transition()),
+            v.origin().map_or(Value::NULL, Value::node),
+            v.instance().map_or(Value::NULL, Value::text),
+            Value::text(v.target()),
+            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
+            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            number!(span.start),
+            number!(span.end),
+            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
+            number!(1),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.first)),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.last)),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_source_site(value: &SourceSite) -> Row {
+    let v = value;
+    let span = v.span();
+    let coordinates = Some(crate::ast::source_span(&v.origin().source().text, span));
+    Row::new(
+        Shape::SourceSite,
+        [
+            label!(Label::SourceSyntax, v.syntax()),
+            Value::node(v.origin()),
+            v.instance().map_or(Value::NULL, Value::text),
+            label!(Label::OriginProtocol, OriginProtocol::OutermostFirst),
+            Value::list(v.inlined_at()),
+            label!(Label::OriginProtocol, OriginProtocol::OutermostFirst),
+            Value::list(v.domain_path()),
+            label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
+            label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+            number!(span.start),
+            number!(span.end),
+            label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
+            number!(1),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.first)),
+            coordinates
+                .as_ref()
+                .map_or(Value::NULL, |p| Value::position(&p.last)),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_value_code_entry(value: &ValueCodeEntry) -> Row {
+    let v = value;
+    Row::new(
+        Shape::ValueCodeEntry,
+        [
+            v.definition().map_or(Value::NULL, Value::node),
+            Value::text(v.instance()),
+            v.reference().map_or(Value::NULL, Value::node),
+            number!(0),
+            number!(v.capture_parameter_start()),
+            Value::iterator(List::OriginCaptures, v),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_origin_capture(value: &OriginCapture<'_>) -> Row {
+    let v = value;
+    Row::new(
+        Shape::OriginCapture,
+        [
+            number!(v.parameter),
+            v.site.map_or(Value::NULL, Value::node),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_operation_origin(value: &OperationOrigin) -> Row {
+    let v = value;
+    Row::new(
+        Shape::OperationOrigin,
+        [
+            v.source_site().map_or(Value::NULL, Value::node),
+            v.generated_origin().map_or(Value::NULL, Value::node),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_stage_for_bound(value: &StageForBound) -> Row {
+    let v = value;
+    Row::new(
+        Shape::StageForBound,
+        [
+            v.expression().map_or(Value::NULL, Value::node),
+            number!(v.value()),
+            v.evaluation().map_or(Value::NULL, Value::node),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_stage_for_iteration(value: &StageForIteration) -> Row {
+    let v = value;
+    Row::new(
+        Shape::StageForIteration,
+        [
+            number!(v.index()),
+            Value::boolean(v.returned()),
+            Value::list(v.stages()),
+            Value::list(v.calls()),
+            v.expansion().map_or(Value::NULL, Value::node),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_expression_reuse(value: &ExpressionReuse) -> Row {
+    let v = value;
+    Row::new(
+        Shape::ExpressionReuse,
+        [
+            label!(Label::ReuseResult, v.result()),
+            Value::list(v.input_results()),
+            Value::node(v.origin()),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_local_read_forward(value: &LocalReadForward) -> Row {
+    let v = value;
+    Row::new(
+        Shape::LocalReadForward,
+        [
+            number!(v.result_index()),
+            number!(v.result_count()),
+            label!(Label::ReuseResult, v.result()),
+            Value::node(v.origin()),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_indexed_store_read_forward(value: &IndexedStoreReadForward) -> Row {
+    let v = value;
+    Row::new(
+        Shape::IndexedStoreReadForward,
+        [
+            number!(v.result_index()),
+            number!(v.result_count()),
+            label!(Label::ReuseResult, v.result()),
+            Value::node(v.store()),
+            Value::node(v.read()),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_input_read_forward(value: &InputReadForward) -> Row {
+    let v = value;
+    Row::new(
+        Shape::InputReadForward,
+        [number!(v.input_index()), Value::list(v.reads())],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_reduction_input_read_forward(value: &ReductionInputReadForward) -> Row {
+    let v = value;
+    Row::new(
+        Shape::ReductionInputReadForward,
+        [
+            label!(Label::ReductionInputRole, v.role()),
+            number!(v.component_index()),
+            Value::list(v.reads()),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_eliminated_operation(value: &EliminatedOperation) -> Row {
+    match value {
+        EliminatedOperation::ValueResults {
+            result_types,
+            integer_division_results,
+            origin,
+        } => Row::new(
+            Shape::EliminatedValue,
+            [
+                Value::list(result_types),
+                integer_division_results
+                    .as_deref()
+                    .map_or(Value::NULL, Value::list),
+                Value::node(origin),
+            ],
+        ),
+        EliminatedOperation::DirectPrivateWrite { scalar, origin } => Row::new(
+            Shape::EliminatedDirectWrite,
+            [
+                label!(Label::OriginProtocol, OriginProtocol::Direct),
+                label!(Label::Scalar, *scalar),
+                Value::node(origin),
+            ],
+        ),
+        EliminatedOperation::IndexedPrivateWrite {
+            component_count,
+            index_type,
+            byte_offset,
+            scalar,
+            origin,
+        } => Row::new(
+            Shape::EliminatedIndexedWrite,
+            [
+                label!(Label::OriginProtocol, OriginProtocol::Indexed),
+                number!(*component_count),
+                label!(Label::Scalar, *index_type),
+                number!(*byte_offset),
+                label!(Label::Scalar, *scalar),
+                Value::node(origin),
+            ],
+        ),
+    }
+}
+
+#[cfg(feature = "compiler")]
+fn describe_origin_interval(value: &OriginInterval<'_>) -> Row {
+    let v = value;
+    Row::new(
+        Shape::OriginInterval,
+        [Value::hex(v.0.0), Value::hex(v.0.1)],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_generated_origin(value: &GeneratedOrigin) -> Row {
+    let v = value;
+    Row::new(
+        Shape::GeneratedOrigin,
+        [
+            Value::text(v.reason().ir_name()),
+            v.anchor().map_or(Value::NULL, Value::node),
+        ],
+    )
+}
+
+#[cfg(feature = "compiler")]
+fn describe_generation_anchor(value: &GenerationAnchor) -> Row {
+    match value {
+        GenerationAnchor::Syntax(site) => describe_source_site(site),
+        GenerationAnchor::CpuTextureSample { sample } => {
+            Row::new(Shape::AnchorCpuTextureSample, [Value::node(sample)])
+        }
+        GenerationAnchor::Definition { origin, instance } => Row::new(
+            Shape::AnchorDefinition,
+            [
+                origin.as_deref().map_or(Value::NULL, Value::node),
+                Value::text(instance),
+            ],
+        ),
+        GenerationAnchor::IntegerDivisionPair {
+            quotient,
+            remainder,
+        } => Row::new(
+            Shape::AnchorIntegerDivisionPair,
+            [Value::node(quotient), Value::node(remainder)],
+        ),
+        GenerationAnchor::ExpressionReuse { retained, reused } => Row::new(
+            Shape::AnchorExpressionReuse,
+            [Value::node(retained), Value::list(reused)],
+        ),
+        GenerationAnchor::LocalReadForward { retained, reads } => Row::new(
+            Shape::AnchorLocalReadForward,
+            [number!(0), Value::node(retained), Value::list(reads)],
+        ),
+        GenerationAnchor::IndexedStoreReadForward { retained, reads } => Row::new(
+            Shape::AnchorIndexedStoreReadForward,
+            [number!(0), Value::node(retained), Value::list(reads)],
+        ),
+        GenerationAnchor::IndexedReadReuse { retained, reused } => Row::new(
+            Shape::AnchorIndexedReadReuse,
+            [Value::node(retained), Value::list(reused)],
+        ),
+        GenerationAnchor::LocalInputForward { retained, inputs } => Row::new(
+            Shape::AnchorLocalInputForward,
+            [
+                number!(0),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+                Value::list(inputs),
+            ],
+        ),
+        GenerationAnchor::ReductionInputForward { retained, inputs } => Row::new(
+            Shape::AnchorReductionInputForward,
+            [
+                number!(0),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+                Value::list(inputs),
+            ],
+        ),
+        GenerationAnchor::EliminatedOperations {
+            retained,
+            operations,
+        } => Row::new(
+            Shape::AnchorEliminatedOperations,
+            [
+                retained.as_deref().map_or(Value::NULL, Value::node),
+                Value::list(operations),
+            ],
+        ),
+        GenerationAnchor::EmptyMapRemoval { retained, stages } => Row::new(
+            Shape::AnchorEmptyMapRemoval,
+            [
+                retained.as_deref().map_or(Value::NULL, Value::node),
+                Value::list(stages),
+            ],
+        ),
+        GenerationAnchor::StageFusion { stages } => {
+            Row::new(Shape::AnchorStageFusion, [Value::list(stages)])
+        }
+        GenerationAnchor::IntegerDivisionResultPrune {
+            retained,
+            input_results,
+            output_results,
+        } => Row::new(
+            Shape::AnchorIntegerDivisionResultPrune,
+            [
+                Value::node(retained),
+                Value::list(input_results),
+                Value::list(output_results),
+            ],
+        ),
+        GenerationAnchor::ReductionUniformExtract {
+            retained,
+            partition,
+            operation,
+            uniform_operand_count,
+        } => Row::new(
+            Shape::AnchorReductionUniformExtract,
+            [
+                Value::node(retained),
+                Value::text(partition.ir_name()),
+                Value::text(operation.ir_name()),
+                number!(*uniform_operand_count),
+            ],
+        ),
+        GenerationAnchor::UnaryConstantFold {
+            expression,
+            operation,
+            scalar,
+            input_bits,
+            result_bits,
+            component_index,
+            component_count,
+        } => Row::new(
+            Shape::AnchorUnaryConstantFold,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                label!(Label::UnaryOp, *operation),
+                label!(Label::Scalar, *scalar),
+                Value::hex(*input_bits),
+                Value::hex(*result_bits),
+                number!(0),
+                number!(*component_index),
+                number!(*component_count),
+            ],
+        ),
+        GenerationAnchor::BinaryConstantFold {
+            expression,
+            operation,
+            scalar,
+            result_scalar,
+            left_bits,
+            right_bits,
+            result_bits,
+            left_component_index,
+            left_component_count,
+            right_component_index,
+            right_component_count,
+            component_index,
+            component_count,
+            retained,
+        } => Row::new(
+            Shape::AnchorBinaryConstantFold,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                Value::text(operation),
+                label!(Label::Scalar, *scalar),
+                label!(Label::Scalar, *result_scalar),
+                Value::hex(*left_bits),
+                Value::hex(*right_bits),
+                Value::hex(*result_bits),
+                number!(0),
+                number!(*left_component_index),
+                number!(*left_component_count),
+                number!(*right_component_index),
+                number!(*right_component_count),
+                number!(*component_index),
+                number!(*component_count),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::CastConstantFold {
+            expression,
+            source_scalar,
+            target_scalar,
+            input_bits,
+            result_bits,
+            component_index,
+            component_count,
+        } => Row::new(
+            Shape::AnchorCastConstantFold,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                label!(Label::Scalar, *source_scalar),
+                label!(Label::Scalar, *target_scalar),
+                Value::hex(*input_bits),
+                Value::hex(*result_bits),
+                number!(0),
+                number!(*component_index),
+                number!(*component_count),
+            ],
+        ),
+        GenerationAnchor::BitcastConstantFold {
+            expression,
+            source_scalar,
+            target_scalar,
+            bits,
+            component_index,
+            component_count,
+        } => Row::new(
+            Shape::AnchorBitcastConstantFold,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                label!(Label::Scalar, *source_scalar),
+                label!(Label::Scalar, *target_scalar),
+                Value::hex(*bits),
+                number!(0),
+                number!(*component_index),
+                number!(*component_count),
+            ],
+        ),
+        GenerationAnchor::MinmaxKnownValue {
+            expression,
+            operation,
+            scalar,
+            left_ranges,
+            right_ranges,
+            left_constant_present,
+            right_constant_present,
+            same_value,
+            result_bits,
+            basis,
+            left_component_index,
+            left_component_count,
+            right_component_index,
+            right_component_count,
+            component_index,
+            component_count,
+        } => Row::new(
+            Shape::AnchorMinmaxKnownValue,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                Value::text(operation),
+                label!(Label::Scalar, *scalar),
+                label!(Label::OriginProtocol, OriginProtocol::ScalarNumeric),
+                label!(Label::OriginProtocol, OriginProtocol::Inclusive),
+                Value::origin_intervals(left_ranges),
+                Value::origin_intervals(right_ranges),
+                Value::boolean(*left_constant_present),
+                Value::boolean(*right_constant_present),
+                Value::boolean(*same_value),
+                Value::hex(*result_bits),
+                Value::text(basis.ir_name()),
+                number!(0),
+                number!(*left_component_index),
+                number!(*left_component_count),
+                number!(*right_component_index),
+                number!(*right_component_count),
+                number!(*component_index),
+                number!(*component_count),
+            ],
+        ),
+        GenerationAnchor::ComparisonKnownValue {
+            expression,
+            operation,
+            scalar,
+            left_ranges,
+            right_ranges,
+            left_constant_present,
+            right_constant_present,
+            same_value,
+            result_bits,
+            false_possible,
+            true_possible,
+            left_component_index,
+            left_component_count,
+            right_component_index,
+            right_component_count,
+            component_index,
+            component_count,
+            retained,
+        } => Row::new(
+            Shape::AnchorComparisonKnownValue,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                Value::text(operation),
+                label!(Label::Scalar, *scalar),
+                Value::word(ValueKind::IntervalOrder, *scalar as u64),
+                label!(Label::OriginProtocol, OriginProtocol::Inclusive),
+                left_ranges
+                    .as_deref()
+                    .map_or(Value::NULL, Value::origin_intervals),
+                right_ranges
+                    .as_deref()
+                    .map_or(Value::NULL, Value::origin_intervals),
+                Value::boolean(*left_constant_present),
+                Value::boolean(*right_constant_present),
+                Value::boolean(*same_value),
+                Value::hex(*result_bits),
+                Value::boolean(*false_possible),
+                Value::boolean(*true_possible),
+                number!(0),
+                number!(*left_component_index),
+                number!(*left_component_count),
+                number!(*right_component_index),
+                number!(*right_component_count),
+                number!(*component_index),
+                number!(*component_count),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::ModuleConstantEvaluation {
+            definition,
+            constant,
+            operations,
+        } => Row::new(
+            Shape::AnchorModuleConstantEvaluation,
+            [
+                definition.as_deref().map_or(Value::NULL, Value::node),
+                Value::text(constant),
+                Value::list(operations),
+            ],
+        ),
+        GenerationAnchor::StageConstantEvaluation {
+            expression,
+            operations,
+        } => Row::new(
+            Shape::AnchorStageConstantEvaluation,
+            [
+                expression.as_deref().map_or(Value::NULL, Value::node),
+                Value::list(operations),
+            ],
+        ),
+        GenerationAnchor::StageIfSelection {
+            condition,
+            value,
+            evaluation,
+            returned,
+            stages,
+            calls,
+            retained,
+        } => Row::new(
+            Shape::AnchorStageIfSelection,
+            [
+                condition.as_deref().map_or(Value::NULL, Value::node),
+                Value::boolean(*value),
+                evaluation.as_deref().map_or(Value::NULL, Value::node),
+                Value::boolean(*returned),
+                Value::list(stages),
+                Value::list(calls),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::StageForExpansion {
+            statement,
+            counter,
+            first,
+            last,
+            iterations,
+            retained,
+        } => Row::new(
+            Shape::AnchorStageForExpansion,
+            [
+                statement.as_deref().map_or(Value::NULL, Value::node),
+                Value::text(counter),
+                Value::node(first),
+                Value::node(last),
+                Value::list(iterations),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::DomainEntry { context, expansion } => Row::new(
+            Shape::AnchorDomainEntry,
+            [
+                context.as_deref().map_or(Value::NULL, Value::node),
+                expansion.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::StageConstantReference {
+            reference,
+            retained,
+        } => Row::new(
+            Shape::AnchorStageConstantReference,
+            [
+                reference.as_deref().map_or(Value::NULL, Value::node),
+                retained.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::DomainCallLiteral { call, evaluation } => Row::new(
+            Shape::AnchorDomainCallLiteral,
+            [
+                call.as_deref().map_or(Value::NULL, Value::node),
+                evaluation.as_deref().map_or(Value::NULL, Value::node),
+            ],
+        ),
+        GenerationAnchor::DeclarationReference {
+            declaration,
+            retained,
+        } => Row::new(
+            Shape::AnchorDeclarationReference,
+            [Value::node(declaration.as_ref()), Value::node(retained)],
+        ),
+        GenerationAnchor::ContractCondition {
+            declaration,
+            span,
+            retained,
+        } => {
+            let coordinates = Some(crate::ast::source_span(&declaration.source().text, *span));
+            Row::new(
+                Shape::AnchorContractCondition,
+                [
+                    Value::node(declaration.as_ref()),
+                    Value::node(retained),
+                    label!(Label::OriginProtocol, OriginProtocol::Utf8Byte),
+                    label!(Label::OriginProtocol, OriginProtocol::HalfOpen),
+                    number!(span.start),
+                    number!(span.end),
+                    label!(Label::OriginProtocol, OriginProtocol::UnicodeScalar),
+                    number!(1),
+                    coordinates
+                        .as_ref()
+                        .map_or(Value::NULL, |p| Value::position(&p.first)),
+                    coordinates
+                        .as_ref()
+                        .map_or(Value::NULL, |p| Value::position(&p.last)),
+                ],
+            )
+        }
+    }
+}
+
+#[cfg(feature = "compiler")]
+pub(super) fn report_record(value: &impl ReportRecord) -> String {
+    report(Value::node(value))
 }
 
 fn host() -> Host {

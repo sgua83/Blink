@@ -1,8 +1,8 @@
 module codec.ir_inspection;
 
-enum ValueKind:u32 { Missing=0; Null=1; Boolean=2; Number=3; Hex=4; Text=5; Label=6; Record=7; List=8; Raw=9; };
-struct IrValue { address data; u64 word; ValueKind kind; u32 role; };
-struct IrFields { array<IrValue,16> values; u32 shape; u32 used; };
+enum ValueKind:u32 { Missing=0; Null=1; Boolean=2; Number=3; Hex=4; Text=5; Label=6; Record=7; List=8; Raw=9; Position=10; IntervalOrder=11; };
+struct IrValue { address data; u64 word; u64 detail; ValueKind kind; u32 role; };
+struct IrFields { array<IrValue,21> values; u32 shape; u32 used; };
 struct IrText { address data; u64 bytes; };
 
 struct IrHost {

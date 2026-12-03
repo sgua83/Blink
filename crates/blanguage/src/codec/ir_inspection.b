@@ -1,9 +1,9 @@
 module codec.ir_inspection;
 
 // Labels follow the report shapes and field order consumed by the SDK.
-const array<u8,2791> LABEL_TEXT = "prefix_countbindingwordselectionregionoffsetbytesprefix_relationdomaindomain_regioncountelement_rangescalarintervalsknown_bitselement_indextargetlocalbaselendataconstantvaluewordsindexviewaddressstridepointeraliasestilereferencestorageexternallibrarysymboldefinednameindirectregistertypeorigininput_registersaccesssource_parameterinstancesitegenerated_parameterimplicit_frameimplicit_frame_argumentparameter_argumentvaluesmemory_accessaliastextureelementparameterStoreAddSubExchangeMinMaxAndOrXorLoadCompareExchangeexpecteddesiredfailureAnyClosestregistersFAddFSubFMulFDivIAddISubIMulShiftLeftShiftRightLogicalShiftRightArithmeticComparepredicateQuotientdstRemainderBothquotientremainderbitsTextureSampleresultcoordinatelodsource_sitegenerated_originTextureSizelevelTextureBindingAddressTextureLevelsTextureAddressTextureFormatTextureReadTextureFetchLoadIndexedsourceStoreIndexedAtomicoperationorderAppendacceptedTileBarrierTilePublishTileCollectiveoperatorresultsTileLengthTileLaneTileLoadSubgroupargumentPrintCallargumentsmemorymemory_useerrorViewLoadRayQueryscenedirectionminimummaximumcull_back_facesConstantFunctionAddressPositionAddressBufferStrideIndexUniformLoadLocalslotStoreLocalLoadLocalIndexedStoreLocalIndexedUnaryaBinarybIntegerDividesrcdivisorCastMathargsSelectconditionIfyesnoLooptestbodyBreakContinueScopeExitRaiseCleanupcomponentend_componentvalue_irentry_originlocalsinputsoutputscodefunction_irfalliblesource_originparametersreductionsource_wordtarget_wordreduction_specfieldscustom_reductionsource_typeprojectidentitycombineMapReduceCustomReduceCustomScanhead_wordCustomSegmentedReduceSegmentedReduceScanExclusiveCompactflagsflag_wordcount_wordStableSortkeyskeywidthinputpublishedstage_irprefixboundary_beforeoperation_sourcereadswritescross_accessprefix_guaranteeselement_guaranteestilesreduction_kernel_irstageinvariant_endinitialize_endproject_endinvariantsprojectedinitialleftrighttexture_bindingdimensionformatsame_lengthprogram_irinterfacesource_stagesaccelerationstexturesprefix_requirementselement_requirementslength_requirementsstagesresourcestypesprogramsresource_programprogramapplication_irfunctionsimportsmodule_irexportsF32U32I32BoolU64I64F64U8I8U16I16ValueReadWriteInOutAtomicRelaxedAcquireReleaseAcquireReleaseEqualNotEqualLessGreaterLessEqualGreaterEqualReduceSumScanExclusiveSumReduceMinReduceMaxScanExclusiveMinScanExclusiveMaxReduceBitAndReduceBitOrReduceBitXorScanExclusiveBitAndScanExclusiveBitOrScanExclusiveBitXorLaneSizeIdElectAnyAllCountPrefixCountBroadcastFirstShuffleShuffleXorShuffleUpShuffleDownSumExclusiveSumMinMaxBitAndBitOrBitXorExclusiveBitAndExclusiveBitOrExclusiveBitXorFloatNegateSignedNegateUnsignedNegateLogicalNotBitNotBitcastAbsFloorSinCosPowExpLogExp2Log2SqrtMinMaxCeilSumMinMaxBitAndBitOrBitXorAscendingDescendingComputeCpuGpu";
+const array<u8,4889> LABEL_TEXT="prefix_countbindingwordselectionregionoffsetbytesprefix_relationdomaindomain_regioncountelement_rangescalarintervalsknown_bitselement_indextargetlocalbaselendataconstantvaluewordsindexviewaddressstridepointeraliasestilereferencestorageexternallibrarysymboldefinednameindirectregistertypeorigininput_registersaccesssource_parameterinstancesitegenerated_parameterimplicit_frameimplicit_frame_argumentparameter_argumentvaluesmemory_accessaliastextureelementparameterStoreAddSubExchangeMinMaxAndOrXorLoadCompareExchangeexpecteddesiredfailureAnyClosestregistersFAddFSubFMulFDivIAddISubIMulShiftLeftShiftRightLogicalShiftRightArithmeticComparepredicateQuotientdstRemainderBothquotientremainderbitsTextureSampleresultcoordinatelodsource_sitegenerated_originTextureSizelevelTextureBindingAddressTextureLevelsTextureAddressTextureFormatTextureReadTextureFetchLoadIndexedsourceStoreIndexedAtomicoperationorderAppendacceptedTileBarrierTilePublishTileCollectiveoperatorresultsTileLengthTileLaneTileLoadSubgroupargumentPrintCallargumentsmemorymemory_useerrorViewLoadRayQueryscenedirectionminimummaximumcull_back_facesConstantFunctionAddressPositionAddressBufferStrideIndexUniformLoadLocalslotStoreLocalLoadLocalIndexedStoreLocalIndexedUnaryaBinarybIntegerDividesrcdivisorCastMathargsSelectconditionIfyesnoLooptestbodyBreakContinueScopeExitRaiseCleanupcomponentend_componentvalue_irentry_originlocalsinputsoutputscodefunction_irfalliblesource_originparametersreductionsource_wordtarget_wordreduction_specfieldscustom_reductionsource_typeprojectidentitycombineMapReduceCustomReduceCustomScanhead_wordCustomSegmentedReduceSegmentedReduceScanExclusiveCompactflagsflag_wordcount_wordStableSortkeyskeywidthinputpublishedstage_irprefixboundary_beforeoperation_sourcereadswritescross_accessprefix_guaranteeselement_guaranteestilesreduction_kernel_irstageinvariant_endinitialize_endproject_endinvariantsprojectedinitialleftrighttexture_bindingdimensionformatsame_lengthprogram_irinterfacesource_stagesaccelerationstexturesprefix_requirementselement_requirementslength_requirementsstagesresourcestypesprogramsresource_programprogramapplication_irfunctionsimportsmodule_irexportssource_definitionmoduledefinitionsource_pathsource_sha256source_bytesspan_unitspan_rangestart_byteend_bytecolumn_unitposition_basestartendpath_utf16path_bytessource_declarationdeclarationrepresentationinline_sitedomain_sitetransitionsource_syntaxsyntaxinlined_at_orderinlined_atdomain_path_orderdomain_pathvalue_entryparameter_index_basecapture_parameter_startcapturesvalue_captureoperation_originstage_for_boundexpressionevaluationstage_for_iterationreturnedcallsexpansionexpression_reuse_inputinput_resultslocal_read_forward_inputresult_indexresult_countindexed_store_read_forward_inputstorereadinput_read_forwardinput_indexreduction_input_read_forwardrolecomponent_indexeliminated_valueresult_typesinteger_division_resultseliminated_private_writecomponent_countindex_typebyte_offsetlower_bitsupper_bitsreasontriggercpu_texture_samplesampledefinition_instanceinteger_division_inputsexpression_reuseretainedreusedlocal_read_forwardresult_index_baseindexed_store_read_forwardindexed_read_reuselocal_input_forwardinput_index_basereduction_input_forwardcomponent_index_baseeliminated_operationsoperationsempty_map_removalstage_fusioninteger_division_result_pruneoutput_resultsreduction_uniform_extractpartitionuniform_operand_countunary_constant_foldinput_bitsresult_bitsbinary_constant_foldresult_scalarleft_bitsright_bitsleft_component_indexleft_component_countright_component_indexright_component_countcast_constant_foldsource_scalartarget_scalarbitcast_constant_foldminmax_known_valueinterval_orderinterval_boundsleft_rangesright_rangesleft_constant_presentright_constant_presentsame_valuebasiscomparison_known_valuefalse_possibletrue_possiblemodule_constant_evaluationstage_constant_evaluationstage_if_selectionstage_for_expansionstatementcounterfirstlastiterationsdomain_entrycontextstage_constant_referencedomain_call_literalcalldeclaration_referencecontract_conditionF32U32I32BoolU64I64F64U8I8U16I16ValueReadWriteInOutAtomicRelaxedAcquireReleaseAcquireReleaseEqualNotEqualLessGreaterLessEqualGreaterEqualReduceSumScanExclusiveSumReduceMinReduceMaxScanExclusiveMinScanExclusiveMaxReduceBitAndReduceBitOrReduceBitXorScanExclusiveBitAndScanExclusiveBitOrScanExclusiveBitXorLaneSizeIdElectAnyAllCountPrefixCountBroadcastFirstShuffleShuffleXorShuffleUpShuffleDownSumExclusiveSumMinMaxBitAndBitOrBitXorExclusiveBitAndExclusiveBitOrExclusiveBitXorFloatNegateSignedNegateUnsignedNegateLogicalNotBitNotBitcastAbsFloorSinCosPowExpLogExp2Log2SqrtMinMaxCeilSumMinMaxBitAndBitOrBitXorAscendingDescendingComputeCpuGpuutf8_bytehalf_openunicode_scalaroutermost_firstdirectindexedinclusivescalar_numericfloat_bit_orderstatementexpressionplaceparametersourcecompiled_interfaceexpandedcompiledvaluequotientremaindersourceleftrightquotientremainder";
 
-const array<u32,349> LABEL_OFFSETS = array<u32,349>(
+const array<u32,506> LABEL_OFFSETS=array<u32,506>(
     0, 0, 12, 19, 23, 32, 38, 44, 49, 64, 70, 83, 88, 101, 107, 116,
     126, 139, 145, 150, 154, 157, 161, 169, 174, 179, 184, 188, 195, 201, 208, 215,
     219, 228, 235, 243, 250, 256, 263, 267, 275, 283, 287, 293, 308, 314, 330, 338,
@@ -20,15 +20,25 @@ const array<u32,349> LABEL_OFFSETS = array<u32,349>(
     1665, 1675, 1679, 1682, 1687, 1692, 1701, 1709, 1715, 1730, 1746, 1751, 1757, 1769, 1786, 1804,
     1809, 1828, 1833, 1846, 1860, 1871, 1881, 1890, 1897, 1901, 1906, 1921, 1930, 1936, 1947, 1957,
     1966, 1979, 1992, 2000, 2019, 2039, 2058, 2064, 2073, 2078, 2086, 2102, 2109, 2123, 2132, 2139,
-    2148, 2155, 2158, 2161, 2164, 2168, 2171, 2174, 2177, 2179, 2181, 2184, 2187, 2192, 2196, 2201,
-    2206, 2212, 2219, 2226, 2233, 2247, 2252, 2260, 2264, 2271, 2280, 2292, 2301, 2317, 2326, 2335,
-    2351, 2367, 2379, 2390, 2402, 2421, 2439, 2458, 2462, 2466, 2468, 2473, 2476, 2479, 2484, 2495,
-    2509, 2516, 2526, 2535, 2546, 2549, 2561, 2564, 2567, 2573, 2578, 2584, 2599, 2613, 2628, 2639,
-    2651, 2665, 2675, 2681, 2688, 2691, 2696, 2699, 2702, 2705, 2708, 2711, 2715, 2719, 2723, 2726,
-    2729, 2733, 2736, 2739, 2742, 2748, 2753, 2759, 2768, 2778, 2785, 2788, 2791
+    2148, 2155, 2172, 2178, 2188, 2199, 2212, 2224, 2233, 2243, 2253, 2261, 2272, 2285, 2290, 2293,
+    2303, 2313, 2331, 2342, 2356, 2367, 2378, 2388, 2401, 2407, 2423, 2433, 2450, 2461, 2472, 2492,
+    2515, 2523, 2536, 2552, 2567, 2577, 2587, 2606, 2614, 2619, 2628, 2650, 2663, 2687, 2699, 2711,
+    2743, 2748, 2752, 2770, 2781, 2809, 2813, 2828, 2844, 2856, 2880, 2904, 2919, 2929, 2940, 2950,
+    2960, 2966, 2973, 2991, 2997, 3016, 3039, 3055, 3063, 3069, 3087, 3104, 3130, 3148, 3167, 3183,
+    3206, 3226, 3247, 3257, 3274, 3286, 3315, 3329, 3354, 3363, 3384, 3403, 3413, 3424, 3444, 3457,
+    3466, 3476, 3496, 3516, 3537, 3558, 3576, 3589, 3602, 3623, 3641, 3655, 3670, 3681, 3693, 3714,
+    3736, 3746, 3751, 3773, 3787, 3800, 3826, 3851, 3869, 3888, 3897, 3904, 3909, 3913, 3923, 3935,
+    3942, 3966, 3985, 3989, 4010, 4028, 4031, 4034, 4037, 4041, 4044, 4047, 4050, 4052, 4054, 4057,
+    4060, 4065, 4069, 4074, 4079, 4085, 4092, 4099, 4106, 4120, 4125, 4133, 4137, 4144, 4153, 4165,
+    4174, 4190, 4199, 4208, 4224, 4240, 4252, 4263, 4275, 4294, 4312, 4331, 4335, 4339, 4341, 4346,
+    4349, 4352, 4357, 4368, 4382, 4389, 4399, 4408, 4419, 4422, 4434, 4437, 4440, 4446, 4451, 4457,
+    4472, 4486, 4501, 4512, 4524, 4538, 4548, 4554, 4561, 4564, 4569, 4572, 4575, 4578, 4581, 4584,
+    4588, 4592, 4596, 4599, 4602, 4606, 4609, 4612, 4615, 4621, 4626, 4632, 4641, 4651, 4658, 4661,
+    4664, 4673, 4682, 4696, 4711, 4717, 4724, 4733, 4747, 4762, 4771, 4781, 4786, 4795, 4801, 4819,
+    4827, 4835, 4840, 4848, 4857, 4863, 4867, 4872, 4880, 4889
 );
 
-const array<u32,141> SHAPE_OFFSETS = array<u32,141>(
+const array<u32,190> SHAPE_OFFSETS=array<u32,190>(
     0, 3, 6, 9, 13, 19, 23, 26, 29, 31, 33, 35, 38, 42, 47, 50,
     54, 57, 59, 61, 65, 70, 75, 80, 81, 82, 86, 90, 95, 98, 102, 104,
     106, 108, 110, 112, 114, 116, 118, 120, 121, 125, 127, 129, 130, 131, 132, 133,
@@ -37,10 +47,13 @@ const array<u32,141> SHAPE_OFFSETS = array<u32,141>(
     263, 270, 275, 285, 293, 303, 309, 314, 319, 324, 328, 333, 338, 343, 351, 359,
     366, 373, 379, 386, 392, 397, 403, 410, 416, 422, 425, 428, 432, 435, 439, 444,
     447, 450, 458, 465, 470, 474, 481, 482, 484, 486, 489, 493, 497, 502, 509, 513,
-    517, 521, 524, 525, 542, 554, 559, 562, 575, 578, 581, 587, 593
+    517, 521, 524, 525, 542, 554, 559, 562, 575, 578, 581, 587, 593, 609, 626, 637,
+    650, 666, 673, 676, 679, 683, 689, 693, 698, 704, 707, 711, 715, 719, 726, 729,
+    732, 734, 737, 740, 743, 747, 751, 754, 758, 762, 765, 768, 770, 774, 779, 788,
+    804, 813, 821, 841, 863, 867, 870, 878, 885, 888, 891, 894, 897, 908
 );
 
-const array<u32,593> SHAPE_LABELS = array<u32,593>(
+const array<u32,908> SHAPE_LABELS=array<u32,908>(
     1, 2, 3, 4, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 2, 6,
     13, 14, 15, 16, 2, 6, 17, 0, 0, 0, 18, 19, 20, 21, 2, 22,
     7, 23, 24, 21, 2, 25, 26, 27, 25, 28, 29, 27, 25, 28, 30, 31,
@@ -78,11 +91,31 @@ const array<u32,593> SHAPE_LABELS = array<u32,593>(
     226, 227, 228, 229, 109, 230, 231, 232, 233, 95, 234, 38, 235, 11, 236, 237,
     232, 233, 238, 239, 240, 184, 99, 241, 242, 243, 221, 244, 222, 245, 246, 247,
     248, 249, 250, 17, 251, 252, 38, 167, 253, 254, 247, 255, 38, 253, 254, 256,
-    247
+    247, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
+    272, 273, 258, 274, 275, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270,
+    271, 272, 276, 259, 46, 263, 264, 265, 266, 267, 268, 269, 270, 277, 278, 259,
+    46, 17, 263, 264, 265, 266, 267, 268, 269, 270, 279, 280, 259, 46, 281, 282,
+    283, 284, 263, 264, 265, 266, 267, 268, 269, 270, 285, 259, 46, 32, 286, 287,
+    288, 289, 57, 98, 290, 98, 99, 291, 292, 23, 293, 294, 25, 295, 246, 296,
+    297, 298, 95, 299, 42, 300, 301, 302, 95, 42, 303, 301, 302, 95, 304, 305,
+    306, 307, 218, 308, 309, 310, 218, 311, 312, 313, 42, 314, 17, 13, 42, 314,
+    17, 315, 316, 317, 13, 42, 4294967295, 318, 319, 99, 320, 321, 322, 323, 324, 259,
+    46, 325, 91, 92, 326, 327, 328, 329, 330, 327, 218, 331, 330, 327, 218, 332,
+    327, 328, 333, 334, 327, 179, 335, 336, 327, 179, 337, 327, 338, 339, 327, 246,
+    340, 246, 341, 327, 299, 342, 343, 327, 344, 112, 345, 346, 292, 112, 13, 347,
+    348, 336, 310, 315, 349, 292, 112, 13, 350, 351, 352, 348, 336, 353, 354, 355,
+    356, 310, 315, 327, 357, 292, 358, 359, 347, 348, 336, 310, 315, 360, 292, 358,
+    359, 93, 336, 310, 315, 361, 292, 112, 13, 362, 363, 364, 365, 366, 367, 368,
+    348, 369, 336, 353, 354, 355, 356, 310, 315, 370, 292, 112, 13, 362, 363, 364,
+    365, 366, 367, 368, 348, 371, 372, 336, 353, 354, 355, 356, 310, 315, 327, 373,
+    259, 22, 338, 374, 292, 338, 375, 161, 23, 293, 295, 246, 296, 327, 376, 377,
+    378, 379, 380, 381, 327, 382, 383, 297, 384, 32, 327, 385, 386, 293, 387, 274,
+    327, 388, 274, 327, 263, 264, 265, 266, 267, 268, 269, 270
 );
 
-const array<u32,11> ENUM_LABELS = array<u32,11>(
-    257, 268, 273, 277, 283, 295, 318, 324, 337, 343, 345
+const array<u32,18> ENUM_LABELS=array<u32,18>(
+    389, 400, 405, 409, 415, 427, 450, 456, 469, 475, 477, 480, 489, 493, 495, 497,
+    500, 503
 );
 
 address at(address bytes,u64 offset) on cpu {
@@ -126,26 +159,31 @@ void write_fields(IrFields fields,address out,IrHost host) on cpu requires nonze
     let kind=word_at(keys,start);
     let values=address_of(fields.values[0]);
     let count=u64(word_at(shapes,u64(fields.shape)+1u64))-start-1u64;
-    if(kind==0){
-        literal(host,out,"[");
-    }else{
-        literal(host,out,"{\"kind\":");
-        write_label(host,out,kind);
+    let tuple=kind==0;
+    bool separated=!tuple&&kind!=0xffffffff;
+    if(tuple){literal(host,out,"[");}
+    else{
+        literal(host,out,"{");
+        if(separated){
+            literal(host,out,"\"kind\":");
+            write_label(host,out,kind);
+        }
     }
     u64 index=0u64;
     while(index<count){
         let value=unsafe_position<IrValue>(at(values,index*size_of<IrValue>()));
         if(value.kind!=ValueKind::Missing){
-            if(kind!=0||index!=0u64){literal(host,out,",");}
-            if(kind!=0){
+            if(separated){literal(host,out,",");}
+            if(!tuple){
                 write_label(host,out,word_at(keys,start+index+1u64));
                 literal(host,out,":");
             }
             write_value(value,out,host);
+            separated=true;
         }
         index+=1u64;
     }
-    if(kind==0){literal(host,out,"]");}else{literal(host,out,"}");}
+    if(tuple){literal(host,out,"]");}else{literal(host,out,"}");}
 }
 
 extern "C" void write_report_item(IrValue value,u64 ordinal,address out,IrHost host) on cpu
@@ -176,6 +214,20 @@ void write_value(IrValue value,address out,IrHost host) on cpu requires nonzero(
         literal(host,out,"]");
         return;
     }
+    if(value.kind==ValueKind::Position){
+        literal(host,out,"{\"line\":");
+        host.number(out,value.word);
+        literal(host,out,",\"column\":");
+        host.number(out,value.detail);
+        literal(host,out,"}");
+        return;
+    }
+    if(value.kind==ValueKind::IntervalOrder){
+        // The Scalar wire values are shared with the existing label table.
+        if(value.word==3u64){literal(host,out,"null");}
+        else{write_label(host,out,value.word==0u64||value.word==6u64 ? 488 : 487);}
+        return;
+    }
     if(value.kind==ValueKind::Raw){host.raw(value,out);return;}
     write_fields(host.project(value),out,host);
 }
@@ -204,6 +256,7 @@ extern "C" void write_report(IrValue value,address out,IrHost host) on cpu requi
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     write_value(value,out,host);
 }
+
 extern "C" u32 write_named_report(IrValue functions,IrText name,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     return host.visit(functions,out,name,1)==0 ? 1 : 0;
