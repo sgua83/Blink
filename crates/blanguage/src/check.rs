@@ -1805,7 +1805,7 @@ async fn checked_function(
     instance: &crate::generics::Instance,
     target: Target,
     mut application: Option<application::Context>,
-    functions: native_function::Module,
+    mut functions: native_function::Module,
 ) -> Result<Box<CheckedFunction>> {
     let _required_scope = bounds::required_scope();
     let name = &instance.name;
@@ -1836,11 +1836,15 @@ async fn checked_function(
         }
     };
 
+    let signature = std::rc::Rc::new(native_function::InstanceSignature::new(bound_parameters));
+    if application.is_some() {
+        functions.publish_signature(name, &signature);
+    }
     let mut b = Box::new(unsafe { world.call(Builder::new(world, instance, &program, 0, Some(name))).await }?);
     let has_application = u32::from(application.is_some());
     let mut functions = Some(functions);
     let mut abi = None;
-    let mut result_name: Option<TypeName> = None;
+    let mut result_name: Option<&TypeName> = None;
     let mut never = 0;
     let mut layout = None;
     let mut result = None;
@@ -1862,16 +1866,16 @@ async fn checked_function(
             CheckedBodyNeed::Views => b.view_uses = view_liveness::State::new(world, instance),
             CheckedBodyNeed::Parameters => {
                 abi = Some(unsafe { world.call(function_parameters(
-                    &mut b, instance, name, std::mem::take(&mut bound_parameters),
+                    &mut b, instance, name, &signature.parameters,
                 )).await }?);
             }
             CheckedBodyNeed::Result => {
-                let ty = unsafe { world.call(instance.bindings.type_name(world, &d.function.result(), source, span)).await }?;
+                let ty = unsafe { world.call(signature.result(world, instance)).await }?;
                 never = u32::from(ty.is_never());
                 result_name = Some(ty);
             }
             CheckedBodyNeed::Layout => {
-                layout = Some(unsafe { world.call(b.storage_layout(result_name.as_ref().unwrap(), span)).await }?);
+                layout = Some(unsafe { world.call(b.storage_layout(result_name.unwrap(), span)).await }?);
             }
             CheckedBodyNeed::ReturnInputs => {
                 result = layout.as_ref().map(|layout| layout.storage().into_owned());
@@ -1880,7 +1884,7 @@ async fn checked_function(
             }
             CheckedBodyNeed::Body => {
                 body_models = Some(unsafe { world.call(b.function_body(
-                    instance, result_name.as_ref().unwrap(), layout.take(), d.function.body().as_ref().unwrap(),
+                    instance, result_name.unwrap(), layout.take(), d.function.body().as_ref().unwrap(),
                 )).await }?);
             }
             CheckedBodyNeed::Finish => {

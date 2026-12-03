@@ -535,12 +535,11 @@ fn ordinary_actions<F: FnMut(OrdinaryAction, usize, ReferenceForm)>(
 }
 
 async fn ordinary_parameter(
-    b: &mut Builder<'_>, definition: &Definition, name: &str, mode: Mode, index: usize, p: Param, ty: Ty,
+    b: &mut Builder<'_>, definition: &Definition, name: &str, mode: Mode, index: usize, p: &Param, ty: Ty,
     parameters: &mut Vec<CallParameter>, inputs: &mut Vec<Reg>,
 ) -> Result<()> {
     let facts = OrdinaryFacts { owned: u32::from(ty.owns_resources()), components: ty.components.len() as u64, reference: reference_facts(&ty) };
     let access = p.access;
-    let mut p = Some(p);
     let mut ty = Some(ty);
     let mut regs = Vec::new();
     let mut value = None;
@@ -558,20 +557,19 @@ async fn ordinary_parameter(
             OrdinaryAction::Register => regs.push(b.reg(ty.as_ref().unwrap().components[component].0)),
             OrdinaryAction::ValueAbi => {
                 inputs.extend(&regs);
-                parameters.push(CallParameter::value(ty.as_ref().unwrap().clone()).with_origin(origin(b, definition, name, index, p.as_ref().unwrap())));
+                parameters.push(CallParameter::value(ty.as_ref().unwrap().clone()).with_origin(origin(b, definition, name, index, p)));
             }
             OrdinaryAction::Value => value = Some(parameter_value(ty.take().unwrap(), std::mem::take(&mut regs))),
             OrdinaryAction::Borrow => owned.as_mut().unwrap().borrow(),
             OrdinaryAction::Residency => residency::parameter(owned.as_mut().unwrap(), index),
             OrdinaryAction::OwnedValue => {
-                let p = p.take().unwrap();
                 error = b.bind_owned_value(&p.name, owned.take().unwrap(), p.span).err();
             }
-            OrdinaryAction::PlainValue => { b.env.insert(p.take().unwrap().name, Binding::Value(value.take().unwrap())); }
+            OrdinaryAction::PlainValue => { b.env.insert(p.name.clone(), Binding::Value(value.take().unwrap())); }
             OrdinaryAction::AtomicParameter => {
-                b.env.insert(p.take().unwrap().name, Binding::AtomicBorrow(Place::AtomicParameter(ty.take().unwrap())));
+                b.env.insert(p.name.clone(), Binding::AtomicBorrow(Place::AtomicParameter(ty.take().unwrap())));
             }
-            OrdinaryAction::Origin => parameter_origin = origin(b, definition, name, index, p.as_ref().unwrap()),
+            OrdinaryAction::Origin => parameter_origin = origin(b, definition, name, index, p),
             OrdinaryAction::LocalRead => {
                 let ty = ty.take().unwrap();
                 let (slots, storage) = b.local_slots(&ty);
@@ -607,7 +605,7 @@ async fn ordinary_parameter(
                 });
             }
             OrdinaryAction::Initialize => b.initialize(place.as_ref().unwrap()),
-            OrdinaryAction::AtomicReference => { b.env.insert(p.take().unwrap().name, Binding::AtomicBorrow(place.take().unwrap())); }
+            OrdinaryAction::AtomicReference => { b.env.insert(p.name.clone(), Binding::AtomicBorrow(place.take().unwrap())); }
             OrdinaryAction::ReferenceType => ty = Some(place.as_ref().unwrap().ty().clone()),
             OrdinaryAction::ContentProof => proof = Some(content_proof(place.as_ref().unwrap().ty(), index)),
             OrdinaryAction::EmptyProof => proof = Some(bounds::Proof::default()),
@@ -620,10 +618,10 @@ async fn ordinary_parameter(
             OrdinaryAction::OwnedReference => {
                 let mut value = owned.take().unwrap();
                 value.place = Some(place.take().unwrap());
-                b.env.insert(p.take().unwrap().name, Binding::OwnedValue(value));
+                b.env.insert(p.name.clone(), Binding::OwnedValue(value));
             }
             OrdinaryAction::Reference => {
-                b.env.insert(p.take().unwrap().name, Binding::Owned(OwnedBinding {
+                b.env.insert(p.name.clone(), Binding::Owned(OwnedBinding {
                     proof: proof.take().unwrap(), place: place.take().unwrap(), uniform: false, initialization: None,
                 }));
             }
@@ -933,8 +931,8 @@ struct BindingSetup<'a, 'w, 's> {
     b: &'a mut Builder<'w>,
     instance: &'s crate::generics::Instance,
     name: &'s str,
-    producer: std::vec::IntoIter<Param>,
-    parameter: Option<Param>,
+    producer: std::slice::Iter<'s, Param>,
+    parameter: Option<&'s Param>,
     binding: Option<Binding>,
     ty: Option<Ty>,
     paths: BTreeSet<residency::Input>,
@@ -953,7 +951,7 @@ impl BindingSetup<'_, '_, '_> {
         setup.parameter = setup.producer.next();
         BindingFacts {
             present: u32::from(setup.parameter.is_some()),
-            shape: setup.parameter.as_ref().map_or_else(Facts::default, facts),
+            shape: setup.parameter.map_or_else(Facts::default, facts),
         }
     }
 
@@ -983,7 +981,7 @@ impl BindingSetup<'_, '_, '_> {
                 setup.binding = Some(Binding::Texture(resource));
             }
             BindingAction::Bind => {
-                b.env.insert(setup.parameter.take().unwrap().name, setup.binding.take().unwrap());
+                b.env.insert(setup.parameter.take().unwrap().name.clone(), setup.binding.take().unwrap());
             }
             BindingAction::Tile => {
                 let p = setup.parameter.take().unwrap();
@@ -1011,7 +1009,7 @@ impl BindingSetup<'_, '_, '_> {
 
 #[inline(never)]
 pub(super) async fn function_parameters(
-    b: &mut Builder<'_>, instance: &crate::generics::Instance, name: &str, bound_parameters: Vec<Param>,
+    b: &mut Builder<'_>, instance: &crate::generics::Instance, name: &str, bound_parameters: &[Param],
 ) -> Result<(Vec<CallParameter>, Vec<Reg>, BTreeSet<(ContractKind, ContractPredicate)>)> {
     let world = b.world;
     let d = &instance.definition;
@@ -1023,7 +1021,7 @@ pub(super) async fn function_parameters(
     let context: (&Source, &str, &crate::names::Imports, FunctionKind) = (&d.source, &d.module, &d.imports, d.function.kind());
     let mut cursor = BindingCursor { index: 0, data: 0, texture: 0, acceleration: 0, phase: 0, form: Parameter::Ordinary };
     let mut setup = BindingSetup {
-        b, instance, name, producer: bound_parameters.into_iter(), parameter: None, binding: None, ty: None,
+        b, instance, name, producer: bound_parameters.iter(), parameter: None, binding: None, ty: None,
         paths: BTreeSet::new(), resources: BTreeMap::new(), requirements: Vec::new(), parameters: Vec::new(),
         inputs: Vec::new(), error: None,
     };

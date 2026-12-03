@@ -19,6 +19,7 @@ type InterruptedUnits = std::rc::Rc<std::cell::RefCell<Option<Units>>>;
 #[derive(Default)]
 pub(super) struct Module {
     pub(super) units: Units,
+    signatures: crate::frontend::declarations::Directory<std::rc::Rc<InstanceSignature>>,
     pub(super) resources: crate::application::Resources,
     programs: Vec<Option<PendingProgram>>,
     interrupted_units: Option<InterruptedUnits>,
@@ -531,6 +532,33 @@ pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -
     unsafe { world.call(lower_module_failures(world,&mut functions,&mut [])).await }?;
     resolve_residencies(world, &mut functions, None)
 }
+pub(super) struct InstanceSignature {
+    pub(super) parameters: Vec<Param>,
+    result: std::cell::OnceCell<TypeName>,
+}
+
+impl InstanceSignature {
+    pub(super) fn new(parameters: Vec<Param>) -> Self {
+        Self { parameters, result: std::cell::OnceCell::new() }
+    }
+
+    pub(super) async fn result(&self, world: &World, instance: &crate::generics::Instance) -> Result<&TypeName> {
+        if let Some(result) = self.result.get() { return Ok(result); }
+        let declaration = &instance.definition;
+        let result = unsafe { world.call(instance.bindings.type_name(
+            world, &declaration.function.result(), (&declaration.source, &declaration.module, &declaration.imports),
+            declaration.function.span(),
+        )).await }?;
+        Ok(self.result.get_or_init(|| result))
+    }
+}
+
+impl Module {
+    pub(super) fn publish_signature(&mut self, name: &str, signature: &std::rc::Rc<InstanceSignature>) {
+        self.signatures.insert(name, std::rc::Rc::clone(signature));
+    }
+}
+
 struct CallSignature<'a> {
     parameters:&'a [Param],
     result:&'a TypeName,
@@ -565,14 +593,22 @@ impl Builder<'_> {
             return self.fail(span, "B161", "普通 CPU 调用不能改变函数声明的实际目标");
         }
         unsafe { self.world.call(self.native_declaration(&instance)).await }?;
-        let d=&instance.definition;
-        let mut parameters=Vec::new();
-        for parameter in instance.parameters(self.world) {
-            parameters.push(unsafe { self.world.call(parameter).await }?);
-        }
-        let result=unsafe { self.world.call(instance.bindings.type_name(self.world,&d.function.result(),(&d.source,&d.module,&d.imports),d.function.span())).await }?;
-        let lexical=LexicalScope::Function(instance.clone());
-        unsafe { self.world.call(self.native_call(&instance.name,CallSignature{parameters:&parameters,result:&result,contract:(&instance).into(),
+        let signature = match self.functions.signatures.get(&instance.name).cloned() {
+            Some(signature) => signature,
+            None => {
+                let mut parameters = Vec::new();
+                for parameter in instance.parameters(self.world) {
+                    parameters.push(unsafe { self.world.call(parameter).await }?);
+                }
+                let signature = std::rc::Rc::new(InstanceSignature::new(parameters));
+                self.functions.publish_signature(&instance.name, &signature);
+                signature
+            }
+        };
+        let result = unsafe { self.world.call(signature.result(self.world, &instance)).await }?;
+        let d = &instance.definition;
+        let lexical = LexicalScope::Function(instance.clone());
+        unsafe { self.world.call(self.native_call(&instance.name, CallSignature { parameters: &signature.parameters, result, contract: (&instance).into(),
             lexical:&lexical,kind:d.function.kind(),execution:d.execution,c_abi:d.function.c_abi()},args,span,generated_origin,syntax,launch)).await }
     }
     async fn drop_task_completion_value(&mut self, ty: &Ty, address: [Reg; 2], offset: u32, span: Span) -> Result<()> {
