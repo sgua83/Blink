@@ -69,7 +69,7 @@ struct ShaderScalarTypes {
 struct ShaderConstantPool { address rows; usize slots; usize used; };
 struct EmitStorage { address data; usize capacity; };
 struct ShaderTileState { EmitStorage components; u32 lane; u32 length; };
-enum BlockRejection:u32 { None=0; Print=1; CpuCall=2; CpuTexture=3; CpuAddress=4; CpuFunction=5; FloatMath=6; AtomicAddress=7; };
+enum ShaderFailure:u32 { None=0; Print=1; CpuCall=2; CpuTexture=3; CpuAddress=4; CpuFunction=5; FloatMath=6; AtomicAddress=7; SortPass=8; SegmentedPass=9; SharedLength=10; };
 struct ShaderStreams {
     ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
     ShaderLocals locals;
@@ -81,7 +81,7 @@ struct ShaderStreams {
     ShaderScalarTypes scalar_types;
     ShaderConstantPool constants;
     ShaderTileState tile;
-    BlockRejection rejection;
+    ShaderFailure rejection;
     u32 index;
 };
 extern "C" void release_shader_streams(inout ShaderStreams streams) on cpu;
@@ -812,13 +812,13 @@ struct StageEntryInput {
     u32 workgroup_width;
 };
 struct StageEntryRequest { ShaderPass pass; EntryKernel kernel; u32 flags; };
-struct StageWords { address data; usize count; usize capacity; };
-struct StageShaderResult { StageWords words; u64 shared_bytes; u32 emitted; };
+struct StageWordBuffer { address data; usize count; usize capacity; };
+struct StageShaderResult { StageWordBuffer words; u64 shared_bytes; u32 emitted; };
 enum StageFinish:u32 { Absent=0; Scatter=1; Segmented=2; RootAdd=3; };
-struct AdditionalStageShader { StageWords words; u32 ranks; };
+struct AdditionalStageShader { StageWordBuffer words; u32 ranks; };
 struct ShaderStageProduct {
-    StageWords main; StageWords tail; StageWords scan_add; StageWords finish;
-    StageWords dispatch; StageWords selector;
+    StageWordBuffer main; StageWordBuffer tail; StageWordBuffer scan_add; StageWordBuffer finish;
+    StageWordBuffer dispatch; StageWordBuffer selector;
     address additional; usize additional_count;
     u64 shared_bytes; StageFinish finish_role;
 };
@@ -919,7 +919,6 @@ struct CustomCollective {
     u32 push;
 };
 
-enum ShaderBodyEnd:u32 { Plain=0; Prepared=1; BadSortPass=2; BadSegmentedPass=3; };
 struct TilePhaseSource {
     address context;
     cfn<Span,address> load;
@@ -930,10 +929,6 @@ struct ShaderBodySource {
     TilePhaseSource phases;
     cfn<CollectiveComponent,address,usize> component;
 };
-extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySource sources) on cpu
-    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
-    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
-    requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component);
 struct ShaderModuleRequest {
     u32 operation;
     EntryPass pass;
@@ -956,6 +951,83 @@ struct ShaderModulePlan {
 };
 
 extern "C" ShaderModulePlan plan_shader_module(ShaderModuleRequest input,read ShaderCodeRequirements code) on cpu;
+
+struct ShaderCount { usize binding; u32 word; u32 present; };
+struct ShaderDomainSource {
+    usize domain;
+    ShaderCount prefix;
+    ShaderCount selection;
+    u32 capacity;
+    u32 fixed_capacity;
+    usize indirect;
+    usize auxiliary;
+    usize selection_target;
+    usize scan_source;
+    usize segment_counter;
+    u32 segment_count_word;
+};
+struct ShaderTileLayout {
+    u32 width;
+    u32 present;
+    u64 narrow_cells;
+    u64 wide_cells;
+    u64 scratch_words;
+};
+struct ShaderPageShape {
+    u32 page_bytes;
+    u32 scan_width_shift;
+    u32 record_bytes;
+    u32 continuation_id;
+    u32 continuation_bytes;
+};
+struct ShaderStorageSource {
+    Span code;
+    Span register_types;
+    Span placed;
+    Span tiles;
+    Span fragments;
+    Span rays;
+    usize local_slots;
+};
+struct ShaderAssemblyInput {
+    ShaderModuleRequest module_request;
+    ShaderPass pass;
+    ShaderDomainSource domain;
+    ShaderTileLayout tile;
+    ShaderPageShape paging;
+    ShaderStorageSource storage;
+    Node operation;
+    address custom_kernel;
+    Span buffers;
+    usize textures;
+    usize accelerations;
+    u32 uniform_bytes;
+    u32 publishes_summary;
+};
+struct ShaderAssemblySource {
+    FunctionStorageHost locals;
+    TilePhaseSource phases;
+    TextureSampling textures;
+    cfn<BuiltinScalar,address,usize> scalar;
+    cfn<BinaryOperation,address> binary;
+    cfn<CollectiveComponent,address,usize> component;
+};
+struct ShaderOutput {
+    address context;
+    cfn<address,address,usize> reserve;
+};
+struct ShaderAssemblyResult {
+    ShaderFailure failure;
+    u64 words;
+    u64 shared_bytes;
+};
+extern "C" ShaderAssemblyResult assemble_shader_stage(ShaderAssemblyInput input, read ShaderCodeRequirements code,
+    ShaderAssemblySource source, ShaderOutput output) on cpu
+    requires nonzero(input.module_request.scan_width)
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
+    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
+    requires nonzero(source.component) requires nonzero(output.reserve);
 
 struct WorkgroupDeclaration {
     WorkgroupLayout layout;

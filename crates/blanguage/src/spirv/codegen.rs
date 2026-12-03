@@ -52,59 +52,6 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
-struct WorkgroupLayout {
-    scan: u32,
-    local_index: u32,
-    ranks: u32,
-    words: u32,
-}
-
-#[repr(C)]
-struct WorkgroupDeclaration {
-    layout: WorkgroupLayout,
-    subgroup_mask: u32,
-    ballot: u32,
-    width: u32,
-    narrow_cells: u64,
-    wide_cells: u64,
-    scratch_words: u64,
-}
-
-#[repr(C)]
-struct SharedArray {
-    variable: u32,
-    pointer: u32,
-}
-
-#[repr(C)]
-struct WorkgroupVariables {
-    shared_bytes: u64,
-    local: u32,
-    rank_id: u32,
-    rank_lane: u32,
-    ballot: u32,
-    lane: u32,
-    size: u32,
-    id: u32,
-    tile_words: u32,
-    reduction: SharedArray,
-    tile: SharedArray,
-    tile_wide: SharedArray,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::workgroup_declarations"]
-    fn workgroup_declarations(
-        input: WorkgroupDeclaration, streams: *mut ShaderStreams,
-        output: *mut WorkgroupVariables,
-    ) -> u32;
-
-    #[link_name = "bootstrap.spirv_envelope::plan_shader_module"]
-    fn plan_shader_module(request: ShaderModuleRequest, code: &dataflow::ShaderCodeRequirements)
-        -> ShaderModulePlan;
-}
-
-#[repr(C)]
 struct ShaderModuleRequest {
     operation: EntryOperation,
     pass: EntryPass,
@@ -121,193 +68,10 @@ struct ShaderModuleRequest {
 }
 
 #[repr(C)]
-struct ShaderModulePlan {
-    workgroup: WorkgroupLayout,
-    features: ShaderFeatures,
-    subgroup_mask: u32,
-}
-
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ShaderFeatures {
-    atomic64: u32,
-    float64: u32,
-    integer8: u32,
-    integer16: u32,
-    preserve32: u32,
-    preserve64: u32,
-    subgroup_basic: u32,
-    subgroup_vote: u32,
-    subgroup_arithmetic: u32,
-    subgroup_ballot: u32,
-    subgroup_shuffle: u32,
-    subgroup_shuffle_relative: u32,
-    acceleration: u32,
-    position_fetch: u32,
-    descriptor_indexing: u32,
-    maximal_reconvergence: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ShaderEnvelope {
-    bound: u32,
-    ext: u32,
-    entry: u32,
-    workgroup_width: u32,
-    prepare: u32,
-    features: ShaderFeatures,
-}
-
-#[repr(C)]
-struct ShaderEntryIds {
-    workgroup_inputs: [u32; 2],
-    subgroup_inputs: [u32; 2],
-    subgroup_builtins: [u32; 3],
-    tile_inputs: [u32; 2],
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderWordStream {
-    data: *mut u32,
-    capacity: usize,
-    used: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderLocals {
-    slots: *mut u32,
-    arrays: *mut std::ffi::c_void,
-    array_count: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderResourceTable {
-    data: *mut u32,
-    pages: usize,
-    accelerations: usize,
-    textures: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderScalarTypes {
-    types: [u32; ScalarCode::I16 as usize + 1],
-    pointers: [u32; ScalarCode::I16 as usize + 1],
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderConstantPool {
-    rows: *mut std::ffi::c_void,
-    slots: usize,
-    used: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct EmitStorage {
-    data: *mut std::ffi::c_void,
-    capacity: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderTileState {
-    components: EmitStorage,
-    lane: u32,
-    length: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderStreams {
-    definitions: ShaderWordStream,
-    decorations: ShaderWordStream,
-    body: ShaderWordStream,
-    locals: ShaderLocals,
-    next_id: u32,
-    current_label: u32,
-    resources: ShaderResourceTable,
-    resource_ids: ShaderResourceIds,
-    ray_types: [u32; 2],
-    ray_base: u32,
-    scalar_types: ShaderScalarTypes,
-    constants: ShaderConstantPool,
-    tile: ShaderTileState,
-    rejection: BlockRejection,
-    index: u32,
-}
-
-impl Drop for ShaderStreams {
-    fn drop(&mut self) {
-        unsafe { release_shader_streams(self) };
-    }
-}
-
-#[repr(u32)]
-enum TypeShape {
-    Function = 5,
-}
-
-#[repr(C)]
-struct ShaderResourceInput {
-    buffers: usize,
-    slots: usize,
-    indirect: usize,
-    textures: usize,
-    accelerations: usize,
-    uniform_bytes: u32,
-    publishes_summary: u32,
-    single_group: u32,
-    argument_pass: u32,
-    grid: u32,
-}
-
-#[repr(C)]
 struct TextureDeclaration {
     dimensions: u32,
     arrayed: u32,
     length: u32,
-}
-
-#[repr(C)]
-struct ShaderResourceHost {
-    textures: *const std::ffi::c_void,
-    texture: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TextureDeclaration,
-}
-
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct SampledType {
-    sampled: u32,
-    pointer: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct ShaderResourceIds {
-    vec3: u32,
-    vec2: u32,
-    vec4: u32,
-    acceleration: u32,
-    ray_pointer: u32,
-    index_type: u32,
-    global: u32,
-    num_groups: u32,
-    words32: u32,
-    words64: u32,
-    bytes: u32,
-    shorts: u32,
-    table_pointer: u32,
-    push: u32,
-    push_pointer: u32,
-    sampled2: SampledType,
-    sampled3: SampledType,
 }
 
 unsafe extern "C" fn texture_declaration(
@@ -321,69 +85,9 @@ unsafe extern "C" fn texture_declaration(
     }
 }
 
-#[repr(C)]
-struct ScalarHost {
-    context: *const std::ffi::c_void,
-    streams: *mut ShaderStreams,
-}
-
-#[repr(C)]
-struct PageInputs {
-    descriptor_pointer: u32,
-    page_pointer: u32,
-    descriptor: u32,
-    low: u32,
-    high: u32,
-    stride: u32,
-    index: u32,
-    word: u32,
-    has_word: u32,
-    extra: u32,
-    page_bytes: u32,
-}
-
-#[repr(C)]
-struct PhysicalAccess {
-    page: PageInputs,
-    scalar: ScalarCode,
-    value: u32,
-    value_type: u32,
-}
-
-#[repr(C)]
-struct PageAddress {
-    u32_type: u32,
-    u64_type: u32,
-    descriptor_pointer: u32,
-    page_pointer: u32,
-    result_pointer: u32,
-    descriptor: u32,
-    low: u32,
-    high: u32,
-    stride: u32,
-    index: u32,
-    word: u32,
-    extra: u32,
-    zero: u32,
-    one: u32,
-    high_shift: u32,
-    page_shift: u32,
-    page_bytes: u32,
-    next: u32,
-}
-
-#[repr(C)]
-struct ControlWords {
-    words: u64,
-    label: u32,
-    reaches_next: u32,
-}
-
-#[derive(Default)]
 #[repr(u32)]
-#[allow(dead_code)] // The B block emitter stores the diagnostic in the shader state.
-enum BlockRejection {
-    #[default]
+#[allow(dead_code)] // Returned by the B shader assembler.
+enum ShaderFailure {
     None,
     Print,
     CpuCall,
@@ -392,9 +96,12 @@ enum BlockRejection {
     CpuFunction,
     FloatMath,
     AtomicAddress,
+    SortPass,
+    SegmentedPass,
+    SharedLength,
 }
 
-impl BlockRejection {
+impl ShaderFailure {
     fn message(&self) -> Option<&'static str> {
         Some(match self {
             Self::None => return None,
@@ -404,19 +111,12 @@ impl BlockRejection {
             Self::CpuAddress => "CPU原生位置地址不能在GPU内核中使用",
             Self::AtomicAddress => "GPU原子不能使用CPU原生地址",
             Self::CpuFunction => "CPU函数符号地址不能在GPU内核中生成",
+            Self::SortPass => "排序操作不支持该代码生成阶段",
+            Self::SegmentedPass => "分段扫描不支持该代码生成阶段",
+            Self::SharedLength => "tile 共享数组超过 SPIR-V 长度范围",
             Self::FloatMath => "GPU f64 超越函数尚未实现；GLSL.std.450 对应指令不接受64位浮点，不能隐式降低精度",
         })
     }
-}
-
-#[repr(C)]
-struct BlockValues {
-    registers: *mut u32,
-    count: usize,
-    scalars: ScalarHost,
-    scalar: unsafe extern "C" fn(*const std::ffi::c_void, Reg) -> ScalarCode,
-    binary: unsafe extern "C" fn(*const BinaryOp) -> ScalarBinaryOp,
-    extended_set: u32,
 }
 
 unsafe extern "C" fn value_scalar(context: *const std::ffi::c_void, register: Reg) -> ScalarCode {
@@ -428,139 +128,15 @@ unsafe extern "C" fn value_binary(op: *const BinaryOp) -> ScalarBinaryOp {
 }
 
 #[repr(C)]
-struct BlockSubgroup {
-    lane: u32,
-    size: u32,
-    id: u32,
-    ballot_type: u32,
-}
-
-#[repr(C)]
 struct TextureSampling {
     bindings: *const std::ffi::c_void,
     declaration: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TextureDeclaration,
 }
 
 #[repr(C)]
-struct TilePlanes {
-    narrow: u32,
-    narrow_pointer: u32,
-    wide: u32,
-    wide_pointer: u32,
-}
-
-#[repr(C)]
-struct TileStorage {
-    placed: Span,
-    tiles: Span,
-    planes: TilePlanes,
-    width: u32,
-    data_words: u32,
-}
-
-#[repr(C)]
-struct BlockHost {
-    ir: dataflow::Host,
-    values: BlockValues,
-    paging: PageInputs,
-    tile: TileStorage,
-    subgroup: BlockSubgroup,
-    textures: TextureSampling,
-    rays: Span,
-}
-
-fn block_host(emitter: &mut Emitter<'_>) -> BlockHost {
-    let [lane, size, id] = emitter.subgroup_inputs;
-    BlockHost {
-        ir: dataflow::HOST,
-        values: BlockValues {
-            registers: emitter.regs.as_mut_ptr(),
-            count: emitter.regs.len(),
-            scalars: ScalarHost { context: emitter.registers.as_ptr().cast(), streams: emitter.streams },
-            scalar: value_scalar,
-            binary: value_binary,
-            extended_set: emitter.ext,
-        },
-        paging: emitter.page_inputs(0, 0, None, 0),
-        tile: TileStorage {
-            placed: Span::slice(emitter.tile_layout),
-            tiles: Span::slice(&emitter.stage.tiles),
-            planes: TilePlanes {
-                narrow: emitter.tile_shared, narrow_pointer: emitter.tile_pointer,
-                wide: emitter.tile_shared64, wide_pointer: emitter.tile_pointer64,
-            },
-            width: emitter.workgroup_width,
-            data_words: emitter.tile_data_words,
-        },
-        subgroup: BlockSubgroup { lane, size, id, ballot_type: emitter.ballot_type },
-        textures: TextureSampling {
-            bindings: emitter.program.textures.as_ptr().cast(),
-            declaration: texture_declaration,
-        },
-        rays: Span::slice(emitter.ray_queries),
-    }
-}
-
-#[repr(u32)]
-enum FlagDecoration {
-    NoContraction = 42,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::shader_decoration"]
-    fn shader_decoration(streams: *mut ShaderStreams, decoration: FlagDecoration, id: u32);
-    #[link_name = "bootstrap.spirv_envelope::release_shader_streams"]
-    fn release_shader_streams(streams: *mut ShaderStreams);
-    #[link_name = "bootstrap.spirv_envelope::shader_body_tail"]
-    fn shader_body_tail(streams: *mut ShaderStreams, capacity: usize) -> *mut u32;
-    #[link_name = "bootstrap.spirv_envelope::finish_shader_body"]
-    fn finish_shader_body(streams: *mut ShaderStreams, words: u64);
-    #[link_name = "bootstrap.spirv_envelope::shader_ids"]
-    fn shader_ids(streams: *mut ShaderStreams, count: u32) -> u32;
-    #[link_name = "bootstrap.spirv_envelope::finish_control_words"]
-    fn finish_control_words(streams: *mut ShaderStreams, words: ControlWords);
-    #[link_name = "bootstrap.spirv_envelope::shader_module_capacity"]
-    fn shader_module_capacity(input: ShaderEnvelope, streams: *const ShaderStreams) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::assemble_shader"]
-    fn assemble_shader(input: ShaderEnvelope, interfaces: &ShaderEntryIds, streams: *const ShaderStreams, output: *mut u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::declare_shader_type"]
-    fn declare_shader_type(streams: *mut ShaderStreams, shape: TypeShape, first: u32, second: u32) -> u32;
-    #[link_name = "bootstrap.spirv_envelope::shader_physical_pointer"]
-    fn shader_physical_pointer(streams: *const ShaderStreams, scalar: ScalarCode) -> u32;
-    #[link_name = "bootstrap.spirv_envelope::shader_resources"]
-    fn shader_resources(input: ShaderResourceInput, host: ShaderResourceHost, streams: *mut ShaderStreams);
-    #[link_name = "bootstrap.spirv_envelope::function_storage"]
-    fn function_storage(input: FunctionStorageInput, host: FunctionStorageHost, streams: *mut ShaderStreams);
-    #[link_name = "bootstrap.spirv_envelope::prepare_page"]
-    fn prepare_page(input: PageInputs, result_pointer: u32, host: ScalarHost) -> PageAddress;
-    #[link_name = "bootstrap.spirv_envelope::physical_scalar_read"]
-    fn physical_scalar_read(input: PhysicalAccess, host: ScalarHost) -> u32;
-    #[link_name = "bootstrap.spirv_envelope::physical_scalar_write"]
-    fn physical_scalar_write(input: PhysicalAccess, host: ScalarHost);
-    #[link_name = "bootstrap.spirv_envelope::begin_shader_body"]
-    fn begin_shader_body(
-        result_type: u32, function: u32, signature: u32, entry: u32, body: *mut u32,
-    ) -> ControlWords;
-    #[link_name = "bootstrap.spirv_envelope::end_shader_body"]
-    fn end_shader_body(body: *mut u32) -> ControlWords;
-    #[link_name = "bootstrap.spirv_envelope::plain_store"]
-    fn plain_store(body: *mut u32, at: u64, pointer: u32, value: u32) -> u64;
-    #[link_name = "bootstrap.spirv_envelope::shader_scalars"]
-    fn shader_scalars(float64: u32, integer8: u32, integer16: u32, streams: *mut ShaderStreams) -> u32;
-}
-
-#[repr(C)]
 struct FunctionLocal {
     end: usize,
     ty: Node,
-}
-
-#[repr(C)]
-struct FunctionStorageInput {
-    code: Span,
-    slots: usize,
-    rays: usize,
-    ray_pointer: u32,
 }
 
 type FunctionStorageContext = *mut std::ffi::c_void;
@@ -589,151 +165,6 @@ unsafe extern "C" fn next_function_local(context: FunctionStorageContext) -> Fun
         |(&end, ty)| FunctionLocal { end, ty: Node::ty(ty) })
 }
 
-struct Emitter<'a> {
-    streams: *mut ShaderStreams,
-    ray_queries: &'a [dataflow::RayQuery],
-    regs: Vec<u32>,
-    stage: &'a Stage,
-    registers: &'a [Scalar],
-    program: &'a Program,
-    execution_buffers: ExecutionBuffers,
-    ext: u32,
-    subgroup_inputs: [u32; 3],
-    ballot_type: u32,
-    workgroup_width: u32,
-    tile_layout: &'a crate::ir::dataflow::TileLayout,
-    tile_shared64: u32,
-    tile_pointer64: u32,
-    tile_shared: u32,
-    tile_pointer: u32,
-    tile_data_words: u32,
-}
-impl<'ir> Emitter<'ir> {
-    fn id(&mut self) -> u32 {
-        unsafe { shader_ids(self.streams, 1) }
-    }
-    fn next_id(&self) -> u32 {
-        unsafe { (*self.streams).next_id }
-    }
-    fn scalar_type(&self, scalar: Scalar) -> u32 {
-        let types = unsafe { &(*self.streams).scalar_types.types };
-        types[ScalarCode::from(scalar) as usize]
-    }
-    fn declare_scalars(&mut self, float64: bool, integer8: bool, integer16: bool) -> u32 {
-        unsafe { shader_scalars(u32::from(float64), u32::from(integer8), u32::from(integer16), self.streams) }
-    }
-    fn declare_type(&mut self, shape: TypeShape, first: u32, second: u32) -> u32 {
-        unsafe { declare_shader_type(self.streams, shape, first, second) }
-    }
-    fn resource_ids(&self) -> &ShaderResourceIds {
-        unsafe { &(*self.streams).resource_ids }
-    }
-    fn physical_pointer(&self, scalar: Scalar) -> u32 {
-        unsafe { shader_physical_pointer(self.streams, scalar.into()) }
-    }
-    fn declare_function_storage(
-        &mut self, ray_pointer: u32, code: &[Inst],
-        declarations: &'ir BTreeMap<usize, Ty>,
-    ) {
-        let slots = declarations.last_key_value().map_or(0, |(end, _)| *end);
-        let mut storage = FunctionStorage {
-            declarations, locals: declarations.iter(),
-        };
-        let host = FunctionStorageHost {
-            context: std::ptr::from_mut(&mut storage).cast(),
-            ir: dataflow::HOST,
-            local_type: function_local_type,
-            next_local: next_function_local,
-        };
-        let input = FunctionStorageInput {
-            code: Span::slice(code),
-            slots,
-            rays: self.ray_queries.len(), ray_pointer,
-        };
-        unsafe {
-            function_storage(input, host, self.streams);
-        }
-    }
-    fn declare_workgroup(&mut self, input: WorkgroupDeclaration) -> Result<WorkgroupVariables, &'static str> {
-        let mut output = std::mem::MaybeUninit::<WorkgroupVariables>::uninit();
-        let success = unsafe {
-            workgroup_declarations(input, self.streams, output.as_mut_ptr())
-        };
-        if success == 0 {
-            return Err("tile 共享数组超过 SPIR-V 长度范围");
-        }
-        let ids = unsafe { output.assume_init() };
-        self.subgroup_inputs = [ids.lane, ids.size, ids.id];
-        self.ballot_type = ids.ballot;
-        self.tile_shared = ids.tile.variable;
-        self.tile_pointer = ids.tile.pointer;
-        self.tile_shared64 = ids.tile_wide.variable;
-        self.tile_pointer64 = ids.tile_wide.pointer;
-        self.tile_data_words = ids.tile_words;
-        Ok(ids)
-    }
-    fn decorate_flag(&mut self, decoration: FlagDecoration, id: u32) {
-        unsafe { shader_decoration(self.streams, decoration, id) };
-    }
-    fn declare_shader_resources(
-        &mut self, publishes_summary: bool, single_group: bool, argument_pass: bool,
-    ) {
-        let program = self.program;
-        let buffers = program.buffers.len();
-        let slots = buffers + self.execution_buffers.auxiliary;
-        let textures = program.textures.len();
-        let accelerations = program.accelerations.len();
-        let input = ShaderResourceInput {
-            buffers, slots, indirect: self.execution_buffers.indirect, textures, accelerations,
-            uniform_bytes: program.uniform_bytes,
-            publishes_summary: u32::from(publishes_summary),
-            single_group: u32::from(single_group),
-            argument_pass: u32::from(argument_pass),
-            grid: u32::from(self.stage.prefix.is_some() || self.stage.selection.is_some()),
-        };
-        let host = ShaderResourceHost {
-            textures: program.textures.as_ptr().cast(),
-            texture: texture_declaration,
-        };
-        unsafe { shader_resources(input, host, self.streams); }
-    }
-    fn append_body<T>(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> (u64, T)) -> T {
-        let body = unsafe { shader_body_tail(self.streams, capacity) };
-        let (words, result) = encode(body);
-        unsafe { finish_shader_body(self.streams, words) };
-        result
-    }
-    fn emit_body(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> u64) {
-        self.append_body(capacity, |body| (encode(body), ()));
-    }
-    fn store_pointer(&mut self, pointer: u32, value: u32) {
-        self.emit_body(3, |body| unsafe { plain_store(body, 0, pointer, value) });
-    }
-    fn value(&self, r: Reg) -> u32 {
-        self.regs[r]
-    }
-    fn ty(&self, r: Reg) -> u32 {
-        self.scalar_type(self.registers[r])
-    }
-    fn page_inputs(&self, descriptor: u32, index: u32, word: Option<u32>, extra: u32) -> PageInputs {
-        PageInputs {
-            descriptor_pointer: self.resource_ids().table_pointer,
-            page_pointer: self.physical_pointer(Scalar::U64),
-            descriptor, low: 0, high: 0, stride: 0, index,
-            word: word.unwrap_or(0), has_word: u32::from(word.is_some()), extra, page_bytes: PAGE_BYTES,
-        }
-    }
-
-    fn emit_control(&mut self, capacity: usize, encode: impl FnOnce(*mut u32) -> ControlWords) -> bool {
-        let body = unsafe { shader_body_tail(self.streams, capacity) };
-        let emitted = encode(body);
-        let reaches_next = emitted.reaches_next != 0;
-        unsafe { finish_control_words(self.streams, emitted); }
-        reaches_next
-    }
-
-
-}
 pub fn emit(program: &Program, stage_index: usize) -> Result<Vec<u32>, &'static str> {
     emit_pass(program, stage_index, Pass::Main)
 }
@@ -859,26 +290,6 @@ fn prepare_reduction(stage: &Stage, pass: ShaderPass) -> Option<PreparedReductio
 }
 
 #[repr(C)]
-struct ShaderBodyDomain {
-    indirect: usize,
-    selection_binding: usize,
-    prefix_binding: usize,
-    prefix_word: u32,
-    has_prefix: u32,
-    fixed: u32,
-    has_fixed: u32,
-    scan_count: u32,
-    count_word: u32,
-    width: u32,
-    scan_width: u32,
-    width_shift: u32,
-    record_bytes: u32,
-    page_bytes: u32,
-    continuation_id: u32,
-    continuation_bytes: u32,
-}
-
-#[repr(C)]
 struct CollectiveComponent {
     scalar: ScalarCode,
     offset: u32,
@@ -933,41 +344,6 @@ impl PreparedReduction<'_> {
 }
 
 #[repr(C)]
-struct ShaderBodyInput {
-    operation: EntryOperation,
-    pass: EntryPass,
-    selection: u32,
-    scan_local: u32,
-    tile_scope: u32,
-    tile_fragments: Span,
-    source_operation: Node,
-    code: Span,
-    custom_kernel: *const CustomKernel,
-    buffers: Span,
-    scan_source: usize,
-    segment_counter: usize,
-    segment_count_word: u32,
-    single_group: u32,
-    selection_source: usize,
-    selection_target: usize,
-    selection_word: u32,
-    streams: *mut ShaderStreams,
-    domain: ShaderBodyDomain,
-    local_input: u32,
-    run: u32,
-    end: u32,
-    shared: u32,
-    shared_pointer: u32,
-    rank_inputs: [u32; 2],
-    ballot_type: u32,
-    sort_parameter: usize,
-}
-
-#[allow(dead_code)]
-#[repr(u32)]
-enum ShaderBodyEnd { Plain, Prepared, BadSortPass, BadSegmentedPass }
-
-#[repr(C)]
 struct TilePhaseView {
     code: Span,
     step: Node,
@@ -999,15 +375,106 @@ unsafe extern "C" fn tile_phase(phases: *const std::ffi::c_void, index: usize) -
 }
 
 #[repr(C)]
-struct ShaderBodySource {
-    block: BlockHost,
+struct ShaderCount {
+    binding: usize,
+    word: u32,
+    present: u32,
+}
+
+#[repr(C)]
+struct ShaderDomainSource {
+    domain: usize,
+    prefix: ShaderCount,
+    selection: ShaderCount,
+    capacity: u32,
+    fixed_capacity: u32,
+    indirect: usize,
+    auxiliary: usize,
+    selection_target: usize,
+    scan_source: usize,
+    segment_counter: usize,
+    segment_count_word: u32,
+}
+
+#[repr(C)]
+struct ShaderTileLayout {
+    width: u32,
+    present: u32,
+    narrow_cells: u64,
+    wide_cells: u64,
+    scratch_words: u64,
+}
+
+#[repr(C)]
+struct ShaderPageShape {
+    page_bytes: u32,
+    scan_width_shift: u32,
+    record_bytes: u32,
+    continuation_id: u32,
+    continuation_bytes: u32,
+}
+
+#[repr(C)]
+struct ShaderStorageSource {
+    code: Span,
+    register_types: Span,
+    placed: Span,
+    tiles: Span,
+    fragments: Span,
+    rays: Span,
+    local_slots: usize,
+}
+
+#[repr(C)]
+struct ShaderAssemblyInput {
+    module_request: ShaderModuleRequest,
+    pass: ShaderPass,
+    domain: ShaderDomainSource,
+    tile: ShaderTileLayout,
+    paging: ShaderPageShape,
+    storage: ShaderStorageSource,
+    operation: Node,
+    custom_kernel: *const CustomKernel,
+    buffers: Span,
+    textures: usize,
+    accelerations: usize,
+    uniform_bytes: u32,
+    publishes_summary: u32,
+}
+
+#[repr(C)]
+struct ShaderAssemblySource {
+    locals: FunctionStorageHost,
     phases: TilePhaseSource,
+    textures: TextureSampling,
+    scalar: unsafe extern "C" fn(*const std::ffi::c_void, Reg) -> ScalarCode,
+    binary: unsafe extern "C" fn(*const BinaryOp) -> ScalarBinaryOp,
     component: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> CollectiveComponent,
 }
 
+#[repr(C)]
+struct ShaderOutput {
+    context: *mut std::ffi::c_void,
+    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut u32,
+}
+
+#[repr(C)]
+struct ShaderAssemblyResult {
+    failure: ShaderFailure,
+    words: u64,
+    shared_bytes: u64,
+}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::emit_shader_body"]
-    fn emit_shader_body(input: ShaderBodyInput, sources: ShaderBodySource) -> ShaderBodyEnd;
+    #[link_name = "bootstrap.spirv_envelope::assemble_shader_stage"]
+    fn assemble_shader_stage(input: ShaderAssemblyInput, code: &dataflow::ShaderCodeRequirements,
+        source: ShaderAssemblySource, output: ShaderOutput) -> ShaderAssemblyResult;
+}
+
+unsafe extern "C" fn reserve_shader_output(context: *mut std::ffi::c_void, capacity: usize) -> *mut u32 {
+    let words = unsafe { &mut *context.cast::<Vec<u32>>() };
+    words.reserve_exact(capacity);
+    words.as_mut_ptr()
 }
 
 fn emit_shader(
@@ -1016,9 +483,6 @@ fn emit_shader(
     program_features: ProgramShaderFeatures, reduction: Option<&PreparedReduction<'_>>,
     shared_original_facts: Option<&ShaderStageFacts>, publishes_summary: bool,
 ) -> Result<(Vec<u32>, u64), &'static str> {
-    let single_group = request.kind == EntryPass::SegmentedSingleGroup;
-    let pass = if single_group { EntryPass::ScanRootAdd } else { request.kind };
-    let argument_pass = request.arguments != 0;
     let numeric_pass = request.numeric != 0;
     let local_facts;
     let empty_tiles;
@@ -1037,7 +501,7 @@ fn emit_shader(
                 Some(shared) => shared,
                 None => {
                     local_facts = ShaderStageFacts::new(
-                        &stage.operation, &stage.code, &stage.registers, numeric_pass, pass == EntryPass::Main,
+                        &stage.operation, &stage.code, &stage.registers, numeric_pass, request.kind == EntryPass::Main,
                     );
                     &local_facts
                 }
@@ -1045,29 +509,7 @@ fn emit_shader(
             (&stage.code, &stage.registers, &stage.locals, layout, stage.tile_workgroup_width(), facts)
         }
     };
-    // Native writes remain independent of the Rust emitter borrowed by callbacks.
-    let mut shader_streams = ShaderStreams::default();
-    shader_streams.next_id = 1;
-    let mut e = Emitter {
-        streams: std::ptr::from_mut(&mut shader_streams),
-        ray_queries: &facts.ray_queries.rows,
-        regs: Vec::new(),
-        stage,
-        registers,
-        program,
-        execution_buffers: program_features.buffers,
-        ext: 0,
-        subgroup_inputs: [0; 3],
-        ballot_type: 0,
-        workgroup_width: tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH),
-        tile_layout: &tile_layout.words,
-        tile_shared64: 0,
-        tile_pointer64: 0,
-        tile_shared: 0,
-        tile_pointer: 0,
-        tile_data_words: 0,
-    };
-    let ProgramShaderFeatures { float64, integer8, integer16, acceleration, descriptor_indexing, .. } = program_features;
+    let ProgramShaderFeatures { float64, integer8, integer16, acceleration, descriptor_indexing, buffers } = program_features;
     let summary_words = match &stage.operation {
         Operation::Reduce(r) => r.ty.size.div_ceil(4),
         Operation::CustomReduce(r) => r.ty.size.div_ceil(4),
@@ -1077,142 +519,112 @@ fn emit_shader(
         Operation::SegmentedReduce(r) => r.summary_words() as u32,
         _ => 1,
     };
-    let operation = EntryOperation::from(&stage.operation);
-    let plan = unsafe {
-        plan_shader_module(
-            ShaderModuleRequest {
-                operation,
-                pass: request.kind,
-                selected: u32::from(stage.selection.is_some()),
-                summary_words,
-                scan_width: SCAN_WIDTH,
-                numeric: request.numeric,
-                float64: u32::from(float64),
-                integer8: u32::from(integer8),
-                integer16: u32::from(integer16),
-                acceleration: u32::from(acceleration),
-                position_fetch: facts.ray_queries.position_fetch,
-                descriptor_indexing: u32::from(descriptor_indexing),
-            },
-            &facts.code,
-        )
+    let module_request = ShaderModuleRequest {
+        operation: EntryOperation::from(&stage.operation),
+        pass: request.kind,
+        selected: u32::from(stage.selection.is_some()),
+        summary_words,
+        scan_width: SCAN_WIDTH,
+        numeric: request.numeric,
+        float64: u32::from(float64),
+        integer8: u32::from(integer8),
+        integer16: u32::from(integer16),
+        acceleration: u32::from(acceleration),
+        position_fetch: facts.ray_queries.position_fetch,
+        descriptor_indexing: u32::from(descriptor_indexing),
     };
-    let scan_local = plan.workgroup.scan;
-    let features = plan.features;
-    e.ext = e.id();
-    let void = e.declare_scalars(float64, integer8, integer16);
-    e.declare_shader_resources(publishes_summary, single_group, argument_pass);
-    let ray_pointer = e.resource_ids().ray_pointer;
-    let (narrow_cells, wide_cells, scratch_words) = if pass == EntryPass::Main {
-        let scratch_words = tile_width.map_or(0, |_| stage.tile_scratch_bytes() / 4);
-        (tile_layout.extents.narrow as u64, tile_layout.extents.wide as u64, scratch_words)
-    } else {
-        (0, 0, 0)
+    let prefix = ShaderCount {
+        binding: stage.prefix.map_or(0, |prefix| prefix.binding),
+        word: stage.prefix.map_or(0, |prefix| prefix.word),
+        present: u32::from(stage.prefix.is_some()),
     };
-    let groups = e.declare_workgroup(WorkgroupDeclaration {
-        layout: plan.workgroup,
-        subgroup_mask: plan.subgroup_mask,
-        ballot: features.subgroup_ballot,
-        width: e.workgroup_width,
-        narrow_cells, wide_cells, scratch_words,
-    })?;
-    let local_input = groups.local;
-    let subgroup_inputs = [groups.rank_id, groups.rank_lane];
-    let ballot_type = groups.ballot;
-    let shared = groups.reduction.variable;
-    let shared_pointer = groups.reduction.pointer;
-    let shared_bytes = groups.shared_bytes;
-    let fn_ty = e.declare_type(TypeShape::Function, void, 0);
-    let main = e.id();
-    let entry = e.id();
-    let execute = e.id();
-    let end = e.id();
-    let finish = |mut e: Emitter<'_>, prepare: bool| {
-        e.emit_control(2, |body| unsafe { end_shader_body(body) });
-        let interfaces = ShaderEntryIds {
-            workgroup_inputs: [shared, local_input],
-            subgroup_inputs,
-            subgroup_builtins: e.subgroup_inputs,
-            tile_inputs: [e.tile_shared, e.tile_shared64],
-        };
-        let input = ShaderEnvelope {
-            bound: e.next_id(), ext: e.ext, entry: main, workgroup_width: e.workgroup_width,
-            prepare: u32::from(prepare), features,
-        };
-        let mut out = Vec::with_capacity(unsafe { shader_module_capacity(input, e.streams) } as usize);
-        unsafe {
-            let used = assemble_shader(input, &interfaces, e.streams, out.as_mut_ptr());
-            out.set_len(used as usize);
-        }
-        Ok((out, shared_bytes))
+    let selection = ShaderCount {
+        binding: stage.selection.map_or(0, |selection| selection.binding),
+        word: stage.selection.map_or(0, |selection| selection.word),
+        present: u32::from(stage.selection.is_some()),
     };
-    e.emit_control(7, |body| unsafe { begin_shader_body(void, main, fn_ty, entry, body) });
-    if !argument_pass {
-        e.regs = (0..registers.len()).map(|_| e.id()).collect();
-        e.declare_function_storage(ray_pointer, code, locals);
-    }
-    let selection_source = stage.selection.map_or(0, |source| source.binding);
-    let selection_word = stage.selection.map_or(0, |source| source.word);
-    let prefix = match pass {
-        EntryPass::DispatchArguments => Some(PrefixCount { binding: request.parameter, word: request.word }),
-        EntryPass::SelectionArguments => stage.prefix,
-        _ => None,
-    };
-    let capacity = if argument_pass { program.buffers[stage.domain].count } else { None };
-    let scan_count = match operation {
-        EntryOperation::Sort => capacity.map_or(0, super::sort_histogram_count),
-        _ => capacity.unwrap_or(0),
-    };
-    let domain = ShaderBodyDomain {
-        indirect: e.execution_buffers.indirect,
-        selection_binding: program.buffers.len(),
-        prefix_binding: prefix.as_ref().map_or(0, |count| count.binding),
-        prefix_word: prefix.as_ref().map_or(0, |count| count.word),
-        has_prefix: u32::from(prefix.is_some()), fixed: capacity.unwrap_or(0),
-        has_fixed: u32::from(capacity.is_some()), scan_count, count_word: 2 + stage.domain as u32,
-        width: e.workgroup_width, scan_width: SCAN_WIDTH, width_shift: SCAN_WIDTH.trailing_zeros(),
-        record_bytes: super::DISPATCH_RECORD_BYTES as u32, page_bytes: PAGE_BYTES,
-        continuation_id: super::DISPATCH_CONTINUATION_SPEC_ID,
-        continuation_bytes: (PREFIX_LEVELS * super::DISPATCH_RECORD_BYTES) as u32,
-    };
+    let capacity = if request.arguments != 0 { program.buffers[stage.domain].count } else { None };
     let segment_count = match &stage.operation {
         Operation::SegmentedReduce(reduction) => Some(&reduction.count),
         _ => None,
     };
-    let kernel = reduction.map(PreparedReduction::borrow);
-    let input = ShaderBodyInput {
-        operation, pass,
-        selection: u32::from(stage.selection.is_some()), scan_local,
-        tile_scope: u32::from(tile_width.is_some()),
-        tile_fragments: Span::slice(inputs),
-        source_operation: Node::operation(&stage.operation),
-        code: Span::slice(code),
-        custom_kernel: kernel.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-        buffers: Span::slice(&program.buffers),
-        scan_source: e.execution_buffers.scan_source(),
+    let domain = ShaderDomainSource {
+        domain: stage.domain,
+        prefix, selection,
+        capacity: capacity.unwrap_or(0),
+        fixed_capacity: u32::from(capacity.is_some()),
+        indirect: buffers.indirect,
+        auxiliary: buffers.auxiliary,
+        selection_target: buffers.selection(),
+        scan_source: buffers.scan_source(),
         segment_counter: segment_count.map_or(0, |count| count.binding),
         segment_count_word: segment_count.map_or(0, |count| count.word),
-        single_group: u32::from(single_group),
-        selection_source, selection_target: e.execution_buffers.selection(), selection_word,
-        streams: e.streams, domain, local_input, run: execute, end, shared, shared_pointer,
-        rank_inputs: subgroup_inputs, ballot_type, sort_parameter: request.parameter,
     };
+    let tile = ShaderTileLayout {
+        width: tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH),
+        present: u32::from(tile_width.is_some()),
+        narrow_cells: tile_layout.extents.narrow as u64,
+        wide_cells: tile_layout.extents.wide as u64,
+        scratch_words: if tile_width.is_some() && request.kind == EntryPass::Main { stage.tile_scratch_bytes() / 4 } else { 0 },
+    };
+    let paging = ShaderPageShape {
+        page_bytes: PAGE_BYTES,
+        scan_width_shift: SCAN_WIDTH.trailing_zeros(),
+        record_bytes: super::DISPATCH_RECORD_BYTES as u32,
+        continuation_id: super::DISPATCH_CONTINUATION_SPEC_ID,
+        continuation_bytes: (PREFIX_LEVELS * super::DISPATCH_RECORD_BYTES) as u32,
+    };
+    let storage = ShaderStorageSource {
+        code: Span::slice(code),
+        register_types: Span::slice(registers),
+        placed: Span::slice(&tile_layout.words),
+        tiles: Span::slice(&stage.tiles),
+        fragments: Span::slice(inputs),
+        rays: Span::slice(&facts.ray_queries.rows),
+        local_slots: locals.last_key_value().map_or(0, |(end, _)| *end),
+    };
+    let kernel = reduction.map(PreparedReduction::borrow);
+    let input = ShaderAssemblyInput {
+        module_request,
+        pass: request,
+        domain, tile, paging, storage,
+        operation: Node::operation(&stage.operation),
+        custom_kernel: kernel.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+        buffers: Span::slice(&program.buffers),
+        textures: program.textures.len(),
+        accelerations: program.accelerations.len(),
+        uniform_bytes: program.uniform_bytes,
+        publishes_summary: u32::from(publishes_summary),
+    };
+    let mut declarations = FunctionStorage { declarations: locals, locals: locals.iter() };
     let mut phases = ShaderTilePhases { stage, phases: Vec::new() };
-    let sources = ShaderBodySource {
-        block: block_host(&mut e),
+    let source = ShaderAssemblySource {
+        locals: FunctionStorageHost {
+            context: std::ptr::from_mut(&mut declarations).cast(),
+            ir: dataflow::HOST,
+            local_type: function_local_type,
+            next_local: next_function_local,
+        },
         phases: TilePhaseSource {
             context: std::ptr::from_mut(&mut phases).cast(),
             load: load_tile_phases,
             phase: tile_phase,
         },
+        textures: TextureSampling {
+            bindings: program.textures.as_ptr().cast(),
+            declaration: texture_declaration,
+        },
+        scalar: value_scalar,
+        binary: value_binary,
         component: layout_component,
     };
-    let result = unsafe { emit_shader_body(input, sources) };
-    if let Some(error) = shader_streams.rejection.message() { return Err(error); }
-    match result {
-        ShaderBodyEnd::Plain => finish(e, false),
-        ShaderBodyEnd::Prepared => finish(e, true),
-        ShaderBodyEnd::BadSortPass => Err("排序操作不支持该代码生成阶段"),
-        ShaderBodyEnd::BadSegmentedPass => Err("分段扫描不支持该代码生成阶段"),
-    }
+    let mut words = Vec::<u32>::new();
+    let output = ShaderOutput {
+        context: std::ptr::from_mut(&mut words).cast(),
+        reserve: reserve_shader_output,
+    };
+    let result = unsafe { assemble_shader_stage(input, &facts.code, source, output) };
+    if let Some(error) = result.failure.message() { return Err(error); }
+    unsafe { words.set_len(result.words as usize); }
+    Ok((words, result.shared_bytes))
 }

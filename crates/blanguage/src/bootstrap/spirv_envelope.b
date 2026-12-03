@@ -2089,8 +2089,12 @@ void finish_return_loop(ControlTargets targets, usize first, u32 predecessor, in
     }
 }
 
-BlockFlow reject_shader_block(address streams, BlockRejection rejection) on cpu {
+void reject_shader(address streams, ShaderFailure rejection) on cpu {
     unsafe_position<ShaderStreams>(streams).rejection = rejection;
+}
+
+BlockFlow reject_shader_block(address streams, ShaderFailure rejection) on cpu {
+    reject_shader(streams, rejection);
     return BlockFlow::Error;
 }
 
@@ -2101,19 +2105,19 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
     ScalarHost memory = emit.values.scalars;
     u32 kind = value.tag;
     if (kind == OP_PRINT) {
-        return reject_shader_block(host.streams, BlockRejection::Print);
+        return reject_shader_block(host.streams, ShaderFailure::Print);
     } else if (kind == OP_INVOKE || kind == OP_RAISE || kind == OP_CLEANUP) {
-        return reject_shader_block(host.streams, BlockRejection::CpuCall);
+        return reject_shader_block(host.streams, ShaderFailure::CpuCall);
     } else if (kind == OP_TEXTURE_SAMPLE) {
         block_texture_sample(value, emit.ir.inspect(value.left), emit.values, emit.textures);
     } else if (kind <= OP_TEXTURE_FETCH) {
-        return reject_shader_block(host.streams, BlockRejection::CpuTexture);
+        return reject_shader_block(host.streams, ShaderFailure::CpuTexture);
     } else if (kind == OP_APPEND) {
         block_append(value, emit.values, emit.paging, emit.subgroup.ballot_type, memory, host);
     } else if (kind == OP_ATOMIC) {
         View target = emit.ir.inspect(value.left);
         if (target.tag != INDEXED_DATA && target.tag != INDEXED_TILE) {
-            return reject_shader_block(host.streams, BlockRejection::AtomicAddress);
+            return reject_shader_block(host.streams, ShaderFailure::AtomicAddress);
         }
         block_atomic(value, target, emit.ir.inspect(value.right), emit, memory);
     } else if (kind == OP_TILE_BARRIER) {
@@ -2146,11 +2150,11 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
     } else if (kind == OP_RAY_QUERY) {
         block_ray_query(value, emit.ir.inspect(value.left).first, emit.values, emit.rays, host);
     } else if (kind == OP_POSITION_ADDRESS || kind == OP_BUFFER_STRIDE) {
-        return reject_shader_block(host.streams, BlockRejection::CpuAddress);
+        return reject_shader_block(host.streams, ShaderFailure::CpuAddress);
     } else if (kind == OP_LOAD_INDEXED || kind == OP_STORE_INDEXED) {
         View source = emit.ir.inspect(value.left);
         if (source.tag == INDEXED_POINTER) {
-            return reject_shader_block(host.streams, BlockRejection::CpuAddress);
+            return reject_shader_block(host.streams, ShaderFailure::CpuAddress);
         }
         bool write = kind == OP_STORE_INDEXED;
         if (source.tag == INDEXED_TILE) {
@@ -2178,7 +2182,7 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
             block_physical_access(page, write ? value.b : value.a, write, emit.values, memory);
         }
     } else if (kind == OP_FUNCTION_ADDRESS) {
-        return reject_shader_block(host.streams, BlockRejection::CpuFunction);
+        return reject_shader_block(host.streams, ShaderFailure::CpuFunction);
     } else if (kind == OP_CONSTANT) {
         BuiltinScalar scalar = BuiltinScalar(u32(value.c));
         if (scalar == BuiltinScalar::F32 || scalar == BuiltinScalar::F64) {
@@ -2208,7 +2212,7 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
     } else if (kind >= OP_UNARY && kind <= OP_SELECT_VALUE) {
         ScalarWords written = block_calculation(value, emit.values, emit.ir);
         if (kind == OP_MATH && written.body == 0u64) {
-            return reject_shader_block(host.streams, BlockRejection::FloatMath);
+            return reject_shader_block(host.streams, ShaderFailure::FloatMath);
         }
         finish_scalar_words(emit.values.scalars.streams, written);
     }
@@ -5441,6 +5445,47 @@ StageWords custom_collective_join(CustomCollectiveJoin input, address values,
     return StageWords(out.words, out.next, input.end);
 }
 
+CollectiveBranch read_custom_page(CustomInput input, PageInputs raw, u64 count, u32 head_offset,
+    u32 step, u32 words, address fields, address values, ScalarHost memory) on cpu {
+    PageAddress source = prepare_page(raw, shader_physical_pointer(memory.streams, BuiltinScalar::U32), memory);
+    u32 bool_type = shader_scalar_id(memory.streams, BuiltinScalar::Bool);
+    CustomCollectiveSource read = CustomCollectiveSource(source, input.active, input.lane, bool_type,
+        input.value_words, input.tag_words, head_offset, step, input.tail);
+    address body = reserve_scalar_words(memory.streams, 155u64 + 74u64 * count + 14u64 * u64(words), 0u64).body;
+    CollectiveBranch opened = custom_collective_read(read, fields, u32(count), values, body);
+    finish_shader_body(memory.streams, opened.words);
+    shader_ids(memory.streams, opened.next - source.next);
+    return opened;
+}
+
+CollectiveBranch read_custom_summary(CustomInput input, u32 words, address fields, address values,
+    ScalarHost memory) on cpu {
+    u32 step = words > 1 ? shader_constant(memory.streams, BuiltinScalar::U64, 4u64) : 0;
+    PageInputs raw = input.source;
+    raw.descriptor = input.summary_descriptor;
+    return read_custom_page(input, raw, 0u64, 0, step, words, fields, values, memory);
+}
+
+CollectiveBranch read_custom_source(CustomInput input, u32 words, address fields, address values,
+    ScalarHost memory, CustomCollectiveHost host) on cpu
+    requires nonzero(input.layout.component) requires nonzero(host.layout.component)
+    requires nonzero(host.block.values.scalar)
+    requires nonzero(host.block.ir.inspect) requires nonzero(host.block.textures.declaration)
+    requires nonzero(host.block.values.binary) {
+    u64 count = input.layout.count;
+    physical_fields(input.layout, input.source_word, memory, fields);
+    u32 head_offset = input.head_word != 0
+        ? shader_constant(memory.streams, BuiltinScalar::U64, u64(input.head_word)) : 0;
+    CollectiveBranch opened = read_custom_page(input, input.source, count, head_offset, 0, words, fields, values, memory);
+    opened.run = emit_checked_projection(host, values, u32(count), input.value_words, opened.run, memory);
+    if (opened.run != 0 && count > u64(input.value_words)) {
+        for (part in 0..input.tag_words) {
+            put(values, u64(input.value_words + part), read_word(values, u32(count) + part));
+        }
+    }
+    return opened;
+}
+
 u32 emit_custom_input(CustomInput input, address own, address identity,
     address values, address fields, ScalarHost memory, CustomCollectiveHost host) on cpu
     requires nonzero(input.layout.component) requires nonzero(host.layout.component)
@@ -5462,38 +5507,16 @@ u32 emit_custom_input(CustomInput input, address own, address identity,
     finish_shader_body(memory.streams, located.words);
     shader_ids(memory.streams, located.next - next);
 
-    bool tail = input.tail != 0;
-    u64 count = tail ? 0u64 : input.layout.count;
-    if (!tail) { physical_fields(input.layout, input.source_word, memory, fields); }
-    u32 head_offset = !tail && input.head_word != 0
-        ? shader_constant(memory.streams, BuiltinScalar::U64, u64(input.head_word)) : 0;
-    u32 step = tail && words > 1 ? shader_constant(memory.streams, BuiltinScalar::U64, 4u64) : 0;
-    PageInputs raw = input.source;
-    if (tail) { raw.descriptor = input.summary_descriptor; }
-    PageAddress source = prepare_page(raw, shader_physical_pointer(memory.streams, BuiltinScalar::U32), memory);
-    u32 bool_type = shader_scalar_id(memory.streams, BuiltinScalar::Bool);
-    CustomCollectiveSource read = CustomCollectiveSource(source, input.active, input.lane, bool_type,
-        input.value_words, input.tag_words, head_offset, step, input.tail);
-    body = reserve_scalar_words(memory.streams, 155u64 + 74u64 * count + 14u64 * u64(words), 0u64).body;
-    CollectiveBranch opened = custom_collective_read(read, fields, u32(count), values, body);
-    finish_shader_body(memory.streams, opened.words);
-    shader_ids(memory.streams, opened.next - source.next);
-    u32 from = opened.run;
-    if (!tail) {
-        from = emit_checked_projection(host, values, u32(count), input.value_words, from, memory);
-        if (from == 0) { return 0; }
-        if (count > u64(input.value_words)) {
-            for (part in 0..input.tag_words) {
-                put(values, u64(input.value_words + part), read_word(values, u32(count) + part));
-            }
-        }
-    }
+    CollectiveBranch opened = input.tail != 0
+        ? read_custom_summary(input, words, fields, values, memory)
+        : read_custom_source(input, words, fields, values, memory, host);
+    if (input.tail == 0 && opened.run == 0) { return 0; }
 
     u32 scope = shader_constant(memory.streams, BuiltinScalar::U32, 2u64);
     u32 semantics = shader_constant(memory.streams, BuiltinScalar::U32, 0x108u64);
     next = shader_next_id(memory.streams);
     body = reserve_scalar_words(memory.streams, 8u64 + 12u64 * u64(words), 0u64).body;
-    CustomCollectiveJoin join = CustomCollectiveJoin(uint_type, from, inactive, opened.end, next, scope, semantics);
+    CustomCollectiveJoin join = CustomCollectiveJoin(uint_type, opened.run, inactive, opened.end, next, scope, semantics);
     StageWords emitted = custom_collective_join(join, values, identity, own, words, body);
     finish_shader_body(memory.streams, emitted.words);
     shader_ids(memory.streams, emitted.next - next);
@@ -6619,7 +6642,7 @@ extern "C" void emit_stage_product(StageEntryInput input, StageEntrySink sink) o
     usize additional_count = entries.sort_passes + usize(single_group) +
         usize(roles.root == ScanShader::Both) + usize(roles.tail == ScanShader::Both);
     let additional = allocate_collective_words(additional_count * (size_of<AdditionalStageShader>() / 4u64));
-    StageWords absent = StageWords(address(), 0u64, 0u64);
+    StageWordBuffer absent = StageWordBuffer(address(), 0u64, 0u64);
     ShaderStageProduct product = ShaderStageProduct(absent, absent, absent, absent, absent, absent,
         additional.value, 0u64, 0u64, StageFinish::Absent);
     bool complete = emit_planned_stage(product, input, entries, roles, single_group, sink);
@@ -7037,10 +7060,8 @@ void body_scan(read ShaderBodyInput input, ShaderInvocation invocation, ScanPara
     }
 }
 
-ShaderBodyEnd shader_argument_entry(read ShaderBodyInput input, u32 gid) on cpu {
-    bool collective = input.operation != ENTRY_MAP || input.selection != 0;
+void shader_argument_entry(read ShaderBodyInput input, u32 gid, bool collective) on cpu {
     shader_entry_arguments(input.streams, input.domain, input.operation == ENTRY_SORT, collective, gid + 1);
-    return collective ? ShaderBodyEnd::Prepared : ShaderBodyEnd::Plain;
 }
 
 void shader_selected_entry(read ShaderBodyInput input, ShaderInvocation invocation) on cpu {
@@ -7052,7 +7073,7 @@ void shader_selected_entry(read ShaderBodyInput input, ShaderInvocation invocati
     }
 }
 
-ShaderBodyEnd shader_sort_entry(read ShaderBodyInput input, Host ir, ShaderInvocation invocation) on cpu
+void shader_sort_entry(read ShaderBodyInput input, Host ir, ShaderInvocation invocation) on cpu
     requires nonzero(ir.inspect) {
     EntryPass pass = input.pass;
     if (pass == EntryPass::Main || pass == EntryPass::SortKey) {
@@ -7066,9 +7087,8 @@ ShaderBodyEnd shader_sort_entry(read ShaderBodyInput input, Host ir, ShaderInvoc
         u32 local = u32(pass != EntryPass::ScanAdd);
         body_scan(input, invocation, count_scan(source.a, source.b, 0), c_function(count_component), local, local, 0);
     } else {
-        return ShaderBodyEnd::BadSortPass;
+        reject_shader(input.streams, ShaderFailure::SortPass);
     }
-    return ShaderBodyEnd::Plain;
 }
 
 Span collective_code_span(Span code, usize first, usize end) on cpu {
@@ -7147,7 +7167,7 @@ void shader_compact_entry(read ShaderBodyInput input, Host ir, ShaderInvocation 
     }
 }
 
-ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodySource sources, ShaderInvocation invocation) on cpu
+void shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodySource sources, ShaderInvocation invocation) on cpu
     requires nonzero(ir.inspect) requires nonzero(sources.component)
     requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
     requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary) {
@@ -7162,7 +7182,7 @@ ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodyS
         } else {
             shader_custom_body(input, ir, sources, invocation, CustomCollectivePhase::ScanAdd);
         }
-        return ShaderBodyEnd::Plain;
+        return;
     }
     View source = ir.inspect(input.source_operation);
     if (source.second.count == 0u64) {
@@ -7178,9 +7198,8 @@ ShaderBodyEnd shader_scan_entry(read ShaderBodyInput input, Host ir, ShaderBodyS
         shader_numeric_prefix(input, scan_parameters(source, ir), sources.component, 1, 1, u32(ir.inspect(source.left).a));
         close_shader_invocation(input.streams, invocation, 1);
     } else {
-        return ShaderBodyEnd::BadSegmentedPass;
+        reject_shader(input.streams, ShaderFailure::SegmentedPass);
     }
-    return ShaderBodyEnd::Plain;
 }
 
 void shader_map_entry(read ShaderBodyInput input, ShaderBodySource sources, ShaderInvocation invocation) on cpu
@@ -7211,39 +7230,83 @@ void shader_map_entry(read ShaderBodyInput input, ShaderBodySource sources, Shad
     }
 }
 
-extern "C" ShaderBodyEnd emit_shader_body(ShaderBodyInput input, ShaderBodySource sources) on cpu
+enum ShaderBodyKind:u32 {
+    Arguments=0; Selection=1; Sort=2; Scan=3; Reduction=4; Compact=5; Map=6;
+};
+
+ShaderBodyKind shader_body_kind(EntryPass pass, u32 selection, u32 operation) on cpu {
+    if (pass == EntryPass::DispatchArguments || pass == EntryPass::SelectionArguments) {
+        return ShaderBodyKind::Arguments;
+    }
+    if (selection != 0 && pass != EntryPass::Main) { return ShaderBodyKind::Selection; }
+    if (operation == ENTRY_SORT) { return ShaderBodyKind::Sort; }
+    if (operation == ENTRY_SCAN || operation == ENTRY_CUSTOM_SCAN) { return ShaderBodyKind::Scan; }
+    if (operation == ENTRY_REDUCE || operation == ENTRY_CUSTOM_REDUCE ||
+        operation == ENTRY_SEGMENTED || operation == ENTRY_CUSTOM_SEGMENTED) {
+        return ShaderBodyKind::Reduction;
+    }
+    if (operation == ENTRY_COMPACT) { return ShaderBodyKind::Compact; }
+    return ShaderBodyKind::Map;
+}
+
+void emit_shader_invariants(address kernel, address streams, BlockHost block) on cpu
+    requires nonzero(block.ir.inspect) requires nonzero(block.textures.declaration)
+    requires nonzero(block.values.scalar) requires nonzero(block.values.binary) {
+    if (address_bits(kernel) == 0u64) { return; }
+    CustomKernel code = unsafe_position<CustomKernel>(kernel);
+    Span invariants = collective_code_span(code.code, 0u64, code.invariant_end);
+    emit_instruction_block(invariants, StructuredHost(streams), block);
+}
+
+struct ShaderBodyPlan { ShaderBodyKind kind; bool argument_records; };
+
+ShaderBodyPlan plan_shader_body(EntryPass pass, u32 selection, u32 operation) on cpu {
+    ShaderBodyKind kind = shader_body_kind(pass, selection, operation);
+    bool argument_records = kind == ShaderBodyKind::Arguments && (operation != ENTRY_MAP || selection != 0);
+    return ShaderBodyPlan(kind, argument_records);
+}
+
+void emit_shader_operation(ShaderBodyKind kind, ShaderBodyInput input,
+    ShaderBodySource sources, ShaderInvocation invocation) on cpu
     requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
     requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
     requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component) {
-    EntryPass pass = input.pass;
-    u32 gid = shader_invocation_ids(input.streams);
-    if (pass == EntryPass::DispatchArguments || pass == EntryPass::SelectionArguments) {
-        return shader_argument_entry(input, gid);
-    }
-    ShaderInvocation invocation = shader_entry_invocation(input, gid);
-    if (address_bits(input.custom_kernel) != 0u64) {
-        CustomKernel kernel = unsafe_position<CustomKernel>(input.custom_kernel);
-        Span invariants = collective_code_span(kernel.code, 0u64, kernel.invariant_end);
-        if (emit_instruction_block(invariants, StructuredHost(input.streams), sources.block) == BlockFlow::Error) {
-            return ShaderBodyEnd::Plain;
-        }
-    }
-    if (input.selection != 0 && pass != EntryPass::Main) {
+    if (kind == ShaderBodyKind::Sort) {
+        shader_sort_entry(input, sources.block.ir, invocation);
+    } else if (kind == ShaderBodyKind::Scan) {
+        shader_scan_entry(input, sources.block.ir, sources, invocation);
+    } else if (kind == ShaderBodyKind::Selection) {
         shader_selected_entry(input, invocation);
-        return ShaderBodyEnd::Plain;
-    }
-    u32 operation = input.operation;
-    if (operation == ENTRY_SORT) { return shader_sort_entry(input, sources.block.ir, invocation); }
-    if (operation == ENTRY_SCAN || operation == ENTRY_CUSTOM_SCAN) { return shader_scan_entry(input, sources.block.ir, sources, invocation); }
-    if (operation == ENTRY_REDUCE || operation == ENTRY_CUSTOM_REDUCE ||
-        operation == ENTRY_SEGMENTED || operation == ENTRY_CUSTOM_SEGMENTED) {
+    } else if (kind == ShaderBodyKind::Reduction) {
         shader_reduction_entry(input, sources.block.ir, sources, invocation);
-    } else if (operation == ENTRY_COMPACT) {
+    } else if (kind == ShaderBodyKind::Compact) {
         shader_compact_entry(input, sources.block.ir, invocation);
     } else {
         shader_map_entry(input, sources, invocation);
     }
-    return ShaderBodyEnd::Plain;
+}
+
+void emit_shader_invoked_body(ShaderBodyKind kind, ShaderBodyInput input,
+    ShaderBodySource sources, u32 gid) on cpu
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
+    requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component) {
+    ShaderInvocation invocation = shader_entry_invocation(input, gid);
+    emit_shader_invariants(input.custom_kernel, input.streams, sources.block);
+    if (unsafe_position<ShaderStreams>(input.streams).rejection != ShaderFailure::None) { return; }
+    emit_shader_operation(kind, input, sources, invocation);
+}
+
+void emit_shader_body(ShaderBodyPlan plan, ShaderBodyInput input, ShaderBodySource sources) on cpu
+    requires nonzero(sources.block.ir.inspect) requires nonzero(sources.block.textures.declaration)
+    requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
+    requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component) {
+    u32 gid = shader_invocation_ids(input.streams);
+    if (plan.kind == ShaderBodyKind::Arguments) {
+        shader_argument_entry(input, gid, plan.argument_records);
+    } else {
+        emit_shader_invoked_body(plan.kind, input, sources, gid);
+    }
 }
 
 WorkgroupLayout workgroup_layout(
@@ -7298,6 +7361,45 @@ SharedArray define_shared(inout ResourceCursor out, inout ShaderConstantPool con
     return SharedArray(variable, pointer);
 }
 
+u32 define_workgroup_input(inout ResourceCursor out, u32 word_type, u32 builtin, bool present) on cpu {
+    if (!present) { return 0; }
+    return define_scalar_input(out, word_type, builtin);
+}
+
+array<u32,2> define_rank_inputs(inout ResourceCursor out, u32 word_type, bool present) on cpu {
+    if (!present) { return array<u32,2>(0, 0); }
+    u32 pointer = define_pointer(out, StorageClass::Input, word_type);
+    u32 id = define_annotated(out, VariableAnnotation::BuiltIn, pointer, 40);
+    u32 lane = define_annotated(out, VariableAnnotation::BuiltIn, pointer, 41);
+    return array<u32,2>(id, lane);
+}
+
+struct WorkgroupBuiltins {
+    u32 local;
+    u32 rank_id;
+    u32 rank_lane;
+    u32 ballot;
+    u32 lane;
+    u32 size;
+    u32 id;
+};
+
+WorkgroupBuiltins workgroup_builtins(inout ResourceCursor out, u32 word_type, WorkgroupDeclaration input) on cpu {
+    u32 local = define_workgroup_input(out, word_type, 29, input.layout.local_index != 0);
+    array<u32,2> ranks = define_rank_inputs(out, word_type, input.layout.ranks != 0);
+    u32 ballot = input.ballot != 0 ? define_type(out, TypeShape::Vector, word_type, 4) : 0;
+    u32 lane = define_workgroup_input(out, word_type, 41, (input.subgroup_mask & 1) != 0);
+    u32 size = define_workgroup_input(out, word_type, 36, (input.subgroup_mask & 2) != 0);
+    u32 id = define_workgroup_input(out, word_type, 40, (input.subgroup_mask & 4) != 0);
+    return WorkgroupBuiltins(local, ranks[0], ranks[1], ballot, lane, size, id);
+}
+
+SharedArray define_workgroup_array(inout ResourceCursor out, inout ShaderConstantPool constants,
+    u32 word_type, u32 element, u32 words, bool present) on cpu {
+    if (!present) { return SharedArray(0, 0); }
+    return define_shared(out, constants, word_type, element, words);
+}
+
 extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, inout ShaderStreams streams,
     address output) on cpu {
     address types = address_of(streams.scalar_types.types[0]);
@@ -7311,38 +7413,21 @@ extern "C" u32 workgroup_declarations(WorkgroupDeclaration input, inout ShaderSt
     address tail = shader_stream_tail(streams.definitions, 108u64);
     address decorations = shader_stream_tail(streams.decorations, 24u64);
     ResourceCursor out = ResourceCursor(tail, decorations, 0u64, 0u64, streams.next_id);
-    u32 local = input.layout.local_index != 0 ? define_scalar_input(out, word_type, 29) : 0;
-    u32 rank_id = 0;
-    u32 rank_lane = 0;
-    if (input.layout.ranks != 0) {
-        u32 pointer = define_pointer(out, StorageClass::Input, word_type);
-        rank_id = define_annotated(out, VariableAnnotation::BuiltIn, pointer, 40);
-        rank_lane = define_annotated(out, VariableAnnotation::BuiltIn, pointer, 41);
-    }
-    u32 ballot = input.ballot != 0 ? define_type(out, TypeShape::Vector, word_type, 4) : 0;
-    u32 lane = (input.subgroup_mask & 1) != 0 ? define_scalar_input(out, word_type, 41) : 0;
-    u32 size = (input.subgroup_mask & 2) != 0 ? define_scalar_input(out, word_type, 36) : 0;
-    u32 id = (input.subgroup_mask & 4) != 0 ? define_scalar_input(out, word_type, 40) : 0;
-
-    SharedArray reduction = SharedArray(0, 0);
-    u64 bytes = narrow_words * 4u64 + wide_words * 8u64;
-    if (input.layout.local_index != 0 || input.layout.ranks != 0) {
-        reduction = define_shared(out, streams.constants, word_type, word_type, input.layout.words);
-        bytes += u64(input.layout.words) * 4u64;
-    }
-    SharedArray tile = SharedArray(0, 0);
-    if (narrow_words != 0u64) {
-        tile = define_shared(out, streams.constants, word_type, word_type, u32(narrow_words));
-    }
-    SharedArray tile_wide = SharedArray(0, 0);
-    if (wide_words != 0u64) {
-        tile_wide = define_shared(out, streams.constants, word_type, wide_type, u32(wide_words));
-    }
+    WorkgroupBuiltins builtins = workgroup_builtins(out, word_type, input);
+    bool has_reduction = input.layout.local_index != 0 || input.layout.ranks != 0;
+    SharedArray reduction = define_workgroup_array(out, streams.constants, word_type, word_type,
+        input.layout.words, has_reduction);
+    SharedArray tile = define_workgroup_array(out, streams.constants, word_type, word_type,
+        u32(narrow_words), narrow_words != 0u64);
+    SharedArray tile_wide = define_workgroup_array(out, streams.constants, word_type, wide_type,
+        u32(wide_words), wide_words != 0u64);
+    u64 bytes = narrow_words * 4u64 + wide_words * 8u64 + (has_reduction ? u64(input.layout.words) * 4u64 : 0u64);
     streams.definitions.used += out.words;
     streams.decorations.used += out.annotations;
     streams.next_id = out.next;
-    unsafe_position<WorkgroupVariables>(output) = WorkgroupVariables(bytes,
-        local, rank_id, rank_lane, ballot, lane, size, id, u32(tile_words), reduction, tile, tile_wide);
+    unsafe_position<WorkgroupVariables>(output) = WorkgroupVariables(bytes, builtins.local,
+        builtins.rank_id, builtins.rank_lane, builtins.ballot, builtins.lane, builtins.size, builtins.id,
+        u32(tile_words), reduction, tile, tile_wide);
     return 1;
 }
 
@@ -7352,4 +7437,171 @@ extern "C" KernelPreparation custom_kernel_preparation(EntryPass pass, u32 segme
     if (pass == EntryPass::Main || (root && segmented != 0)) { return KernelPreparation::ProjectIdentity; }
     if (pass == EntryPass::ScanAdd || root) { return KernelPreparation::Combine; }
     return KernelPreparation::Identity;
+}
+
+ShaderStreams begin_shader_emission() on cpu {
+    ShaderWordStream empty = ShaderWordStream(address(), 0u64, 0u64);
+    SampledType sampled = SampledType(0, 0);
+    ShaderResourceIds ids = ShaderResourceIds(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sampled, sampled);
+    array<u32,SHADER_SCALAR_COUNT> types = array<u32,SHADER_SCALAR_COUNT>(0);
+    return ShaderStreams(empty, empty, empty, ShaderLocals(address(), address(), 0u64), 1, 0,
+        ShaderResourceTable(address(), 0u64, 0u64, 0u64), ids, array<u32,2>(0), 0,
+        ShaderScalarTypes(types, types), ShaderConstantPool(address(), 0u64, 0u64),
+        ShaderTileState(EmitStorage(address(), 0u64), 0, 0), ShaderFailure::None, 0);
+}
+
+ShaderBodyDomain shader_assembly_domain(read ShaderAssemblyInput input, EntryPass pass, bool arguments, u32 scan_width) on cpu
+    requires nonzero(scan_width) {
+    ShaderDomainSource domain = input.domain;
+    ShaderCount prefix = ShaderCount(0u64, 0, 0);
+    if (pass == EntryPass::DispatchArguments) {
+        prefix = ShaderCount(input.pass.parameter, input.pass.word, 1);
+    } else if (pass == EntryPass::SelectionArguments) {
+        prefix = domain.prefix;
+    }
+    u32 fixed = arguments ? domain.fixed_capacity : 0;
+    u32 count = fixed != 0 ? domain.capacity : 0;
+    u32 scan_count = fixed != 0 && input.module_request.operation == ENTRY_SORT ? histogram_count(count, scan_width) : count;
+    ShaderPageShape paging = input.paging;
+    return ShaderBodyDomain(domain.indirect, input.buffers.count, prefix.binding, prefix.word, prefix.present,
+        count, fixed, scan_count, 2 + u32(domain.domain), input.tile.width, scan_width, paging.scan_width_shift,
+        paging.record_bytes, paging.page_bytes, paging.continuation_id, paging.continuation_bytes);
+}
+
+struct ShaderStageDeclarations {
+    ShaderModulePlan plan;
+    WorkgroupVariables groups;
+    u32 ext;
+    u32 main;
+};
+
+ShaderStageDeclarations declare_shader_stage(read ShaderAssemblyInput input, read ShaderCodeRequirements code,
+    TextureSampling textures, address streams) on cpu requires nonzero(textures.declaration) {
+    ShaderModuleRequest request = input.module_request;
+    ShaderModulePlan plan = plan_shader_module(request, code);
+    ShaderPass entry = input.pass;
+    bool single_group = entry.kind == EntryPass::SegmentedSingleGroup;
+    bool arguments = entry.arguments != 0;
+    u32 ext = shader_ids(streams, 1);
+    u32 empty_type = shader_scalars(request.float64, request.integer8, request.integer16, unsafe_position<ShaderStreams>(streams));
+    ShaderDomainSource domain = input.domain;
+    usize buffers = input.buffers.count;
+    ShaderResourceInput resources = ShaderResourceInput(buffers, buffers + domain.auxiliary, domain.indirect,
+        input.textures, input.accelerations, input.uniform_bytes, input.publishes_summary, u32(single_group),
+        u32(arguments), u32(domain.prefix.present != 0 || domain.selection.present != 0));
+    shader_resources(resources, ShaderResourceHost(textures.bindings, textures.declaration),
+        unsafe_position<ShaderStreams>(streams));
+    ShaderTileLayout tile = input.tile;
+    bool main_pass = entry.kind == EntryPass::Main;
+    WorkgroupDeclaration layout = WorkgroupDeclaration(plan.workgroup, plan.subgroup_mask, plan.features.subgroup_ballot,
+        tile.width, main_pass ? tile.narrow_cells : 0u64, main_pass ? tile.wide_cells : 0u64,
+        main_pass ? tile.scratch_words : 0u64);
+    SharedArray absent = SharedArray(0, 0);
+    WorkgroupVariables groups = WorkgroupVariables(0u64, 0, 0, 0, 0, 0, 0, 0, 0, absent, absent, absent);
+    if (workgroup_declarations(layout, unsafe_position<ShaderStreams>(streams), address_of(groups)) == 0) {
+        reject_shader(streams, ShaderFailure::SharedLength);
+        return ShaderStageDeclarations(plan, groups, ext, 0);
+    }
+    u32 signature = declare_shader_type(streams, TypeShape::Function, empty_type, 0);
+    u32 main = shader_ids(streams, 4);
+    finish_control_words(streams, begin_shader_body(empty_type, main, signature, main + 1, shader_body_tail(streams, 7u64)));
+    return ShaderStageDeclarations(plan, groups, ext, main);
+}
+
+void declare_shader_registers(ShaderStorageSource storage, FunctionStorageHost locals,
+    address streams, address ids, usize count, bool arguments) on cpu
+    requires nonzero(locals.ir.inspect) requires nonzero(locals.local_type) requires nonzero(locals.next_local) {
+    if (arguments) { return; }
+    u32 first = shader_ids(streams, u32(count));
+    usize reg = 0u64;
+    while (reg < count) {
+        put(ids, reg, first + u32(reg));
+        reg += 1u64;
+    }
+    u32 ray_pointer = unsafe_position<ShaderStreams>(streams).resource_ids.ray_pointer;
+    function_storage(FunctionStorageInput(storage.code, storage.local_slots, storage.rays.count, ray_pointer),
+        locals, unsafe_position<ShaderStreams>(streams));
+}
+
+void emit_declared_shader_stage(read ShaderAssemblyInput input, ShaderAssemblySource source,
+    read ShaderStageDeclarations declared, ShaderBodyPlan body_plan, EntryPass pass, address streams, u32 scan_width) on cpu
+    requires nonzero(scan_width)
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
+    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
+    requires nonzero(source.component) {
+    ShaderPass entry = input.pass;
+    bool arguments = entry.arguments != 0;
+    bool single_group = entry.kind == EntryPass::SegmentedSingleGroup;
+    ShaderDomainSource domain = input.domain;
+    ShaderTileLayout tile = input.tile;
+    TextureSampling textures = source.textures;
+    WorkgroupVariables groups = declared.groups;
+    u32 ext = declared.ext;
+    u32 main = declared.main;
+    ShaderStorageSource storage = input.storage;
+    usize count = arguments ? 0u64 : storage.register_types.count;
+    let registers = allocate_collective_words(count);
+    address ids = registers.value;
+    declare_shader_registers(storage, source.locals, streams, ids, count, arguments);
+    PageInputs paging = shader_entry_page(streams, input.paging.page_bytes, 0, 0, 0, 0);
+    BlockValues values = BlockValues(ids, count, ScalarHost(storage.register_types.data, streams),
+        source.scalar, source.binary, ext);
+    TilePlanes planes = TilePlanes(groups.tile.variable, groups.tile.pointer, groups.tile_wide.variable, groups.tile_wide.pointer);
+    TileStorage placed = TileStorage(storage.placed, storage.tiles, planes, tile.width, groups.tile_words);
+    BlockHost block = BlockHost(source.locals.ir, values, paging, placed,
+        BlockSubgroup(groups.lane, groups.size, groups.id, groups.ballot), textures, storage.rays);
+    array<u32,2> ranks = array<u32,2>(groups.rank_id, groups.rank_lane);
+    ShaderBodyInput body = ShaderBodyInput(input.module_request.operation, pass, domain.selection.present, declared.plan.workgroup.scan, tile.present,
+        storage.fragments, input.operation, storage.code, input.custom_kernel, input.buffers, domain.scan_source,
+        domain.segment_counter, domain.segment_count_word, u32(single_group), domain.selection.binding, domain.selection_target,
+        domain.selection.word, streams, shader_assembly_domain(input, pass, arguments, scan_width), groups.local,
+        main + 2, main + 3, groups.reduction.variable, groups.reduction.pointer, ranks, groups.ballot, entry.parameter);
+    emit_shader_body(body_plan, body, ShaderBodySource(block, source.phases, source.component));
+}
+
+ShaderAssemblyResult finish_shader_stage(read ShaderStageDeclarations declared, u32 width,
+    bool argument_records, address streams, ShaderOutput output) on cpu requires nonzero(output.reserve) {
+    ShaderFailure failure = unsafe_position<ShaderStreams>(streams).rejection;
+    if (failure != ShaderFailure::None) { return ShaderAssemblyResult(failure, 0u64, 0u64); }
+    WorkgroupVariables groups = declared.groups;
+    array<u32,2> ranks = array<u32,2>(groups.rank_id, groups.rank_lane);
+    finish_control_words(streams, end_shader_body(shader_body_tail(streams, 2u64)));
+    ShaderEntryIds interfaces = ShaderEntryIds(array<u32,2>(groups.reduction.variable, groups.local), ranks,
+        array<u32,3>(groups.lane, groups.size, groups.id), array<u32,2>(groups.tile.variable, groups.tile_wide.variable));
+    Envelope envelope = Envelope(shader_next_id(streams), declared.ext, declared.main, width, u32(argument_records), declared.plan.features);
+    u64 capacity = shader_module_capacity(envelope, unsafe_position<ShaderStreams>(streams));
+    address words = output.reserve(output.context, capacity);
+    u64 written = assemble_shader(envelope, interfaces, unsafe_position<ShaderStreams>(streams), words);
+    return ShaderAssemblyResult(ShaderFailure::None, written, groups.shared_bytes);
+}
+
+ShaderAssemblyResult generate_shader_stage(read ShaderAssemblyInput input, read ShaderCodeRequirements code,
+    ShaderAssemblySource source, ShaderOutput output, address streams, u32 scan_width) on cpu
+    requires nonzero(scan_width)
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
+    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
+    requires nonzero(source.component) requires nonzero(output.reserve) {
+    ShaderStageDeclarations declared = declare_shader_stage(input, code, source.textures, streams);
+    EntryPass pass = input.pass.kind == EntryPass::SegmentedSingleGroup ? EntryPass::ScanRootAdd : input.pass.kind;
+    ShaderBodyPlan plan = plan_shader_body(pass, input.domain.selection.present, input.module_request.operation);
+    if (unsafe_position<ShaderStreams>(streams).rejection == ShaderFailure::None) {
+        emit_declared_shader_stage(input, source, declared, plan, pass, streams, scan_width);
+    }
+    return finish_shader_stage(declared, input.tile.width, plan.argument_records, streams, output);
+}
+
+extern "C" ShaderAssemblyResult assemble_shader_stage(ShaderAssemblyInput input, read ShaderCodeRequirements code,
+    ShaderAssemblySource source, ShaderOutput output) on cpu
+    requires nonzero(input.module_request.scan_width)
+    requires nonzero(source.locals.ir.inspect) requires nonzero(source.locals.local_type)
+    requires nonzero(source.locals.next_local) requires nonzero(source.phases.load) requires nonzero(source.phases.phase)
+    requires nonzero(source.textures.declaration) requires nonzero(source.scalar) requires nonzero(source.binary)
+    requires nonzero(source.component) requires nonzero(output.reserve) {
+    ShaderStreams streams = begin_shader_emission();
+    ShaderAssemblyResult result = generate_shader_stage(input, code, source, output, address_of(streams),
+        input.module_request.scan_width);
+    release_shader_streams(streams);
+    return result;
 }
