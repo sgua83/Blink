@@ -212,9 +212,8 @@ mod compilation {
             match spirv::program::check_shader_pages(program) {
                 Ok(()) => {
                     let slot = state.gpu_programs.len();
-                    state.gpu_programs.push(GpuProgram {
-                        index, requirements: program.requirements(), buffers: program.execution_buffers(),
-                    });
+                    let (requirements, buffers) = crate::ir::dataflow::image_requirements(program);
+                    state.gpu_programs.push(GpuProgram { index, requirements, buffers });
                     PreparedGpu { slot, work: ResourceWork::Gpu }
                 }
                 Err(error) => {
@@ -279,7 +278,8 @@ mod compilation {
             let program = &state.programs[index].1;
             let (layout, stages) = state.cpu.by_ref().take(count)
                 .map(|(layout, stage)| (layout, (state.cpu_stage)(stage))).unzip();
-            let plan = ExecutionPlan::from_program(program, layout, program.requirements(), program.execution_buffers());
+            let (requirements, buffers) = crate::ir::dataflow::image_requirements(program);
+            let plan = ExecutionPlan::from_program(program, layout, requirements, buffers);
             let image = unsafe { native::ProgramImage::from_compiler_output(plan, stages, Vec::new(), None) };
             state.result.images.push(Image::Cpu(image));
         }

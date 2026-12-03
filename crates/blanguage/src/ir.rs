@@ -1539,13 +1539,11 @@ impl Program {
     pub fn scan_source_buffer(&self) -> usize { self.indirect_buffer() + 2 }
     pub fn auxiliary_buffers(&self) -> usize { self.execution_buffers().auxiliary }
     pub(crate) fn execution_buffers(&self) -> ExecutionBuffers {
-        execution::device_slots(&self.stages, self.buffers.len())
+        dataflow::device_slots(&self.stages, self.buffers.len())
     }
 
     pub fn requires_sort(&self) -> bool {
-        self.stages
-            .iter()
-            .any(|s| matches!(s.operation, Operation::StableSort(_)))
+        dataflow::program_sorting(&self.stages)
     }
     pub fn prefix_requirements(&self) -> &[PrefixRelation] {
         &self.prefix_requirements

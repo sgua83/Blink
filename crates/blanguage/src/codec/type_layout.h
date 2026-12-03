@@ -156,21 +156,15 @@ extern "C" u32 same_length(LengthPair query, u64 relations, address context, Len
     requires nonzero(host.fixed_count) requires nonzero(host.relation)
     requires nonzero(host.fixed_binding) requires nonzero(host.allocate);
 
-enum SlotOperation : u32 {
-    Map = 0; Reduce = 1; CustomReduce = 2; CustomScan = 3; CustomSegmentedReduce = 4;
-    SegmentedReduce = 5; ScanExclusive = 6; Compact = 7; StableSort = 8;
-};
-struct StageSlots {
-    SlotOperation operation;
-    u32 prefix;
-    u32 selection;
-    usize source;
-    usize target;
-};
+struct DeviceSlotNeeds { bool intermediate; bool prefix; bool selection; bool in_place_scan; };
 struct ExecutionBuffers { usize indirect; usize auxiliary; };
+bool sorting_operation(View operation) on cpu;
+void record_device_slots(inout DeviceSlotNeeds needs, View stage, View operation) on cpu;
+ExecutionBuffers finish_device_slots(DeviceSlotNeeds needs, usize buffers) on cpu;
 
-extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buffers,
-    cfn<StageSlots,address,usize> ensures memory(read) stage) on cpu requires nonzero(stage);
+extern "C" ExecutionBuffers device_slots(Span stages, usize buffers, Host host) on cpu
+    requires nonzero(host.inspect);
+extern "C" u32 program_sorting(Span stages, Host host) on cpu requires nonzero(host.inspect);
 
 extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, Host host) on cpu
     requires nonzero(host.inspect);

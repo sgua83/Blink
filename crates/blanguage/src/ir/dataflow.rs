@@ -630,6 +630,22 @@ unsafe extern "C" {
     fn b_float_preserve(stage: Node, requested: u32, host: Host) -> u32;
 }
 
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::device_slots"]
+    fn b_device_slots(stages: Span, buffers: usize, host: Host) -> ExecutionBuffers;
+
+    #[link_name = "codec.type_layout::program_sorting"]
+    fn b_program_sorting(stages: Span, host: Host) -> u32;
+}
+
+pub(super) fn device_slots(stages: &[Stage], buffers: usize) -> ExecutionBuffers {
+    unsafe { b_device_slots(Span::slice(stages), buffers, HOST) }
+}
+
+pub(super) fn program_sorting(stages: &[Stage]) -> bool {
+    unsafe { b_program_sorting(Span::slice(stages), HOST) != 0 }
+}
+
 pub(super) fn stage_subgroup_uses(stage: &Stage, append_only: bool) -> u32 {
     unsafe { b_stage_subgroup_uses(Node::of(stage, Kind::Stage), u32::from(append_only), HOST) }
 }
@@ -830,6 +846,8 @@ mod compiler {
             }
         }
     }
+    #[repr(u32)]
+    enum ProgramQuery { Requirements, Image, Shader }
     #[repr(C)]
     struct ProgramRequirements {
         subgroup: SubgroupFlags,
@@ -838,29 +856,40 @@ mod compiler {
         maximal_reconvergence: u32,
         numeric: NumericRequirements,
         sorting: u32,
+        buffers: ExecutionBuffers,
     }
 
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_dataflow::program_requirements"]
         fn b_program_requirements(stages: Span, buffers: Span, uniforms: Span,
-            requested: u32, full: bool, host: RequirementHost) -> ProgramRequirements;
+            requested: u32, query: ProgramQuery, host: RequirementHost) -> ProgramRequirements;
     }
 
-    fn requirement_facts(program: &Program, requested: u32, full: bool) -> ProgramRequirements {
+    fn requirement_facts(program: &Program, requested: u32, query: ProgramQuery) -> ProgramRequirements {
         unsafe {
             b_program_requirements(Span::slice(program.stages()), Span::slice(&program.buffers),
-                Span::slice(&program.uniforms), requested, full,
+                Span::slice(&program.uniforms), requested, query,
                 RequirementHost { registers: HOST, locals: numeric_locals })
         }
     }
 
-    pub(crate) fn numeric_requirements(program: &Program) -> (bool, bool, bool) {
-        let flags = requirement_facts(program, 0, false).numeric;
-        (flags.float64 != 0, flags.integer8 != 0, flags.integer16 != 0)
+    pub(crate) fn shader_requirements(program: &Program) -> (bool, bool, bool, ExecutionBuffers) {
+        let facts = requirement_facts(program, 0, ProgramQuery::Shader);
+        let flags = facts.numeric;
+        (flags.float64 != 0, flags.integer8 != 0, flags.integer16 != 0, facts.buffers)
     }
 
     pub(in crate::ir) fn program_requirements(program: &Program) -> DeviceRequirements {
-        let facts = requirement_facts(program, PRESERVE_FLOATS, true);
+        let facts = requirement_facts(program, PRESERVE_FLOATS, ProgramQuery::Requirements);
+        device_requirements(program, &facts)
+    }
+
+    pub(crate) fn image_requirements(program: &Program) -> (DeviceRequirements, ExecutionBuffers) {
+        let facts = requirement_facts(program, PRESERVE_FLOATS, ProgramQuery::Image);
+        (device_requirements(program, &facts), facts.buffers)
+    }
+
+    fn device_requirements(program: &Program, facts: &ProgramRequirements) -> DeviceRequirements {
         let (atomic64, shared_atomic64) = atomic64_flags(facts.atomic64);
         let (float32_preserve, float64_preserve) = float_modes(facts.float_preserve);
         DeviceRequirements {

@@ -2006,10 +2006,13 @@ void numeric_code(inout NumericRequirements flags,View value,RequirementHost hos
  host.locals(unsafe_address(u64(value.c)),address_of(flags),c_function(numeric_local_scalar));
 }
 extern "C" ProgramRequirements program_requirements(
- Span stages,Span buffers,Span uniforms,u32 requested,bool full,RequirementHost host) on cpu
+ Span stages,Span buffers,Span uniforms,u32 requested,ProgramQuery query,RequirementHost host) on cpu
  requires nonzero(host.registers.inspect) requires nonzero(host.locals) {
  NumericRequirements flags=NumericRequirements(0,0,0);
  CodeRequirements code=CodeRequirements(0,0,requested);
+ DeviceSlotNeeds slots=DeviceSlotNeeds(false,false,false,false);
+ bool collect_slots=query!=ProgramQuery::Requirements;
+ bool full=query!=ProgramQuery::Shader;
  u32 sorting=0;
  usize index=0u64;
  while(index<buffers.count) {
@@ -2040,15 +2043,17 @@ extern "C" ProgramRequirements program_requirements(
     project+=1u64;
    }
   }
+  if(collect_slots) { record_device_slots(slots,stage,operation); }
   if(full) {
    code.remaining_floats=float_operation_remaining(operation,code.remaining_floats,host.registers);
    code=code_requirements(stage.first,stage.second,host.registers,code,CodeQuery::Program);
-   sorting|=u32(operation.tag==8);
+   sorting|=u32(sorting_operation(operation));
   }
   index+=1u64;
  }
+ ExecutionBuffers layout=collect_slots ? finish_device_slots(slots,buffers.count) : ExecutionBuffers(0u64,0u64);
  return ProgramRequirements(subgroup_flags(code.subgroup),code.atomic64,requested^code.remaining_floats,
-  u32((code.subgroup&SUBGROUP_APPEND)!=0),flags,sorting);
+  u32((code.subgroup&SUBGROUP_APPEND)!=0),flags,sorting,layout);
 }
 
 const u32 N_PAGE_BUFFER=28;

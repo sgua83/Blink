@@ -18,8 +18,7 @@ fn compile_stages(worker: &crate::compiler::Worker, program: &Program) -> Result
         return Err("CPU 专属程序不能提交给 GPU".into());
     }
     check_shader_pages(program)?;
-    let requirements = program.requirements();
-    let buffers = program.execution_buffers();
+    let (requirements, buffers) = crate::ir::dataflow::image_requirements(program);
     let compiled = crate::parallel::try_map(worker, 0..program.stages().len(), |_| (),
         |_, index| compile_stage(program, index, requirements, buffers)).map_err(|error| error.to_string())?;
     let (layout, stages) = compiled.into_iter().unzip();

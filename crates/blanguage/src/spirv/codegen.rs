@@ -199,12 +199,12 @@ pub fn emit_pass(
     let stage = &program.stages[stage_index];
     program::check_shader_pages(program)?;
     let (layout, inputs) = shader_stage_inputs(stage);
-    let (float64, integer8, integer16) = crate::ir::dataflow::numeric_requirements(program);
+    let (float64, integer8, integer16, buffers) = crate::ir::dataflow::shader_requirements(program);
     let features = ProgramShaderFeatures {
         float64, integer8, integer16,
         acceleration: !program.accelerations.is_empty(),
         descriptor_indexing: program.requires_texture_indexing(),
-        buffers: program.execution_buffers(),
+        buffers,
     };
     let (kind, parameter, word) = match pass {
         Pass::Main => (EntryPass::Main, 0, 0),

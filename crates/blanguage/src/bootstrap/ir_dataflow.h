@@ -459,16 +459,17 @@ extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
 extern "C" void release_ray_queries(address rows) on cpu;
 
 struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };
+enum ProgramQuery : u32 { Requirements=0; Image=1; Shader=2; };
 struct ProgramRequirements {
  SubgroupFlags subgroup; u32 atomic64; u32 float_preserve; u32 maximal_reconvergence;
- NumericRequirements numeric; u32 sorting;
+ NumericRequirements numeric; u32 sorting; ExecutionBuffers buffers;
 };
 struct RequirementHost {
  Host registers;
  cfn<void,address,address,cfn<void,address,u32>> locals;
 };
 extern "C" ProgramRequirements program_requirements(
- Span stages,Span buffers,Span uniforms,u32 requested,bool full,RequirementHost host) on cpu
+ Span stages,Span buffers,Span uniforms,u32 requested,ProgramQuery query,RequirementHost host) on cpu
  requires nonzero(host.registers.inspect) requires nonzero(host.locals);
 
 

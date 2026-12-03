@@ -428,29 +428,55 @@ extern "C" u32 same_length(LengthPair query, u64 relations, address context, Len
     return u32(length_root(parents, first) == length_root(parents, second));
 }
 
-extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buffers,
-    cfn<StageSlots,address,usize> ensures memory(read) stage) on cpu requires nonzero(stage) {
-    bool intermediate = false;
-    bool prefix = false;
-    bool selection = false;
-    bool scan_alias = false;
+enum SlotOperation : u32 {
+    CustomScan = 3; CustomSegmentedReduce = 4; SegmentedReduce = 5;
+    ScanExclusive = 6; Compact = 7; StableSort = 8;
+};
+
+bool sorting_operation(View operation) on cpu {
+    return operation.tag == u32(SlotOperation::StableSort);
+}
+
+void record_device_slots(inout DeviceSlotNeeds needs, View stage, View operation) on cpu {
+    bool scan = operation.tag == u32(SlotOperation::CustomScan)
+        || operation.tag == u32(SlotOperation::CustomSegmentedReduce)
+        || operation.tag == u32(SlotOperation::SegmentedReduce)
+        || operation.tag == u32(SlotOperation::ScanExclusive);
+    needs.selection = needs.selection || stage.b != 0u64;
+    needs.prefix = needs.prefix || stage.a != 0u64 || stage.b != 0u64;
+    needs.intermediate = needs.intermediate || scan || stage.b != 0u64
+        || operation.tag == u32(SlotOperation::Compact) || sorting_operation(operation);
+    needs.in_place_scan = needs.in_place_scan || (scan && operation.a == operation.b);
+}
+
+ExecutionBuffers finish_device_slots(DeviceSlotNeeds needs, usize buffers) on cpu {
+    usize summary = needs.intermediate ? 1u64 : 0u64;
+    // An in-place scan takes the slot after the selection slot.
+    usize auxiliary = needs.in_place_scan ? summary + 3u64
+        : summary + (needs.prefix ? 1u64 : 0u64) + (needs.selection ? 1u64 : 0u64);
+    return ExecutionBuffers(buffers + summary, auxiliary);
+}
+
+extern "C" ExecutionBuffers device_slots(Span stages, usize buffers, Host host) on cpu
+    requires nonzero(host.inspect) {
+    DeviceSlotNeeds needs = DeviceSlotNeeds(false, false, false, false);
     usize index = 0u64;
-    while (index < count) {
-        StageSlots input = stage(stages, index);
-        SlotOperation operation = input.operation;
-        bool scan = operation == SlotOperation::CustomScan || operation == SlotOperation::CustomSegmentedReduce
-            || operation == SlotOperation::SegmentedReduce || operation == SlotOperation::ScanExclusive;
-        selection = selection || input.selection != 0;
-        prefix = prefix || input.prefix != 0 || input.selection != 0;
-        intermediate = intermediate || scan || input.selection != 0
-            || operation == SlotOperation::Compact || operation == SlotOperation::StableSort;
-        scan_alias = scan_alias || (scan && input.source == input.target);
+    while (index < stages.count) {
+        View stage = host.inspect(Node(span_item(stages, index), N_STAGE));
+        record_device_slots(needs, stage, host.inspect(stage.left));
         index += 1u64;
     }
-    usize summary = intermediate ? 1u64 : 0u64;
-    // A scan with the same source and target uses the slot after the selection slot.
-    usize auxiliary = scan_alias ? summary + 3u64 : summary + (prefix ? 1u64 : 0u64) + (selection ? 1u64 : 0u64);
-    return ExecutionBuffers(buffers + summary, auxiliary);
+    return finish_device_slots(needs, buffers);
+}
+
+extern "C" u32 program_sorting(Span stages, Host host) on cpu requires nonzero(host.inspect) {
+    usize index = 0u64;
+    while (index < stages.count) {
+        View stage = host.inspect(Node(span_item(stages, index), N_STAGE));
+        if (sorting_operation(host.inspect(stage.left))) { return 1; }
+        index += 1u64;
+    }
+    return 0;
 }
 
 extern "C" u32 tile_uses(Span code, u32 has_tiles, Host host,
