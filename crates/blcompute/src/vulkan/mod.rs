@@ -14,7 +14,7 @@ mod texture;
 mod transfer;
 use crate::application::FrameArguments;
 use crate::bindings::{self, StorageSlots};
-use crate::views::Views;
+use crate::views::{ViewEdge, Views};
 use transfer::Readback;
 pub use transfer::GpuReadback;
 use crate::{Dataset, DomainBindings, Result, Value, arguments, error};
@@ -1230,7 +1230,7 @@ enum DatasetStorage {
 }
 struct HostDatasetLayout {
     ty: Ty,
-    bindings: Vec<(usize, usize)>,
+    bindings: Vec<ViewEdge>,
 }
 /// 不透明物理存储；可读借用不允许交换存储与它的执行寿命。
 #[doc(hidden)]
@@ -1367,13 +1367,9 @@ impl GpuDataset {
     }
     /// 枚举原Views的真实边；不下载记录、不解析设备地址或克隆Rc。
     pub fn view_bindings(&self) -> impl ExactSizeIterator<Item = GpuDatasetView<'_>> {
-        self.views.bindings.iter().map(|&(word, source)| {
-            let byte = word as u64 * 4;
-            GpuDatasetView {
-                record: (byte / u64::from(self.stride)) as u32,
-                offset: (byte % u64::from(self.stride)) as u32,
-                source: &self.views.sources[source].0,
-            }
+        self.views.bindings.iter().map(|edge| {
+            let (record, offset) = edge.coordinate(self.stride);
+            GpuDatasetView { record, offset, source: &self.views.sources[edge.source].0 }
         })
     }
     /// 观察本绑定保留的原点；无本地使用时沿原冻结来源。

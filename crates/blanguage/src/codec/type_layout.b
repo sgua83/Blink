@@ -364,11 +364,11 @@ extern "C" address field_layout_at(address value, u32 offset, address expected, 
     return address();
 }
 
-struct FixedLengthBucket { u64 key; usize binding; };
-struct FixedLengths { address buckets; usize slots; };
+struct FirstBinding { u64 key; usize entry; };
+struct FirstBindings { address buckets; usize slots; };
 
-address length_bucket(FixedLengths fixed, usize slot) on cpu {
-    return unsafe_address(address_bits(fixed.buckets) + slot * size_of<FixedLengthBucket>());
+address first_binding_address(FirstBindings fixed, usize slot) on cpu {
+    return unsafe_address(address_bits(fixed.buckets) + slot * size_of<FirstBinding>());
 }
 
 u64 fixed_length_key(Span buffers, usize index, Host source) on cpu requires nonzero(source.inspect) {
@@ -378,21 +378,38 @@ u64 fixed_length_key(Span buffers, usize index, Host source) on cpu requires non
     return count.tag == 0 ? 0u64 : count.a + 1u64;
 }
 
-usize count_member(FixedLengths fixed, usize binding, u64 key) on cpu {
-    if (key == 0u64) { return binding; }
-    let mask = fixed.slots - 1u64;
+usize first_binding_slots(usize count) on cpu {
+    usize slots = 2u64;
+    while (slots / 2u64 < count) { slots *= 2u64; }
+    return slots;
+}
+
+void initialize_first_bindings(FirstBindings map) on cpu {
+    usize index = 0u64;
+    while (index < map.slots) {
+        unsafe_position<FirstBinding>(first_binding_address(map, index)).entry = 0u64;
+        index += 1u64;
+    }
+}
+
+usize first_binding(FirstBindings map, u64 key, usize new_binding) on cpu {
+    let mask = map.slots - 1u64;
     let hash = (key ^ (key >> 16u64)) * 0x9e3779b1u64;
     usize slot = (hash ^ (hash >> 32u64)) & mask;
     while (true) {
-        let entry = length_bucket(fixed, slot);
-        let prior = unsafe_position<u64>(entry);
+        let entry = first_binding_address(map, slot);
+        let prior = unsafe_position<FirstBinding>(entry).entry;
         if (prior == 0u64) {
-            unsafe_position<FixedLengthBucket>(entry) = FixedLengthBucket(key, binding);
-            return binding;
+            unsafe_position<FirstBinding>(entry) = FirstBinding(key, new_binding + 1u64);
+            return new_binding;
         }
-        if (prior == key) { return unsafe_position<FixedLengthBucket>(entry).binding; }
+        if (unsafe_position<FirstBinding>(entry).key == key) { return prior - 1u64; }
         slot = (slot + 1u64) & mask;
     }
+}
+
+usize count_member(FirstBindings fixed, usize binding, u64 key) on cpu {
+    return key == 0u64 ? binding : first_binding(fixed, key, binding);
 }
 
 address parent_slot(address parents, u64 item) on cpu {
@@ -441,21 +458,16 @@ extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch
 
     // Only the queried bindings and the endpoints of explicit edges can introduce keys.
     let endpoints = min(query.buffers.count, 2u64 * (query.relations.count + 1u64));
-    usize slots = 2u64;
-    while (slots / 2u64 < endpoints) { slots *= 2u64; }
-    let bucket_words = size_of<FixedLengthBucket>() / size_of<u64>();
+    let slots = first_binding_slots(endpoints);
+    let bucket_words = size_of<FirstBinding>() / size_of<u64>();
     let parents = scratch.allocate(scratch.context, query.buffers.count + slots * bucket_words);
-    let fixed = FixedLengths(parent_slot(parents, query.buffers.count), slots);
+    let fixed = FirstBindings(parent_slot(parents, query.buffers.count), slots);
     usize index = 0u64;
     while (index < query.buffers.count) {
         unsafe_position<i64>(parent_slot(parents, index)) = i64(0) - i64(1);
         index += 1u64;
     }
-    index = 0u64;
-    while (index < slots) {
-        unsafe_position<u64>(length_bucket(fixed, index)) = 0u64;
-        index += 1u64;
-    }
+    initialize_first_bindings(fixed);
 
     let first = count_member(fixed, query.left, left);
     let second = count_member(fixed, query.right, right);
@@ -1280,4 +1292,120 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
         index += 1u64;
     }
     return ExecutionArgumentResult(ExecutionArgumentStatus::Valid, 0u64);
+}
+
+struct DiscoveredViewEdges { ViewEdges output; usize used; usize base; };
+
+address view_edge(ViewEdges edges, usize index) on cpu {
+    return unsafe_address(address_bits(edges.data) + index * size_of<ViewEdge>());
+}
+
+usize lower_view_edge(ViewEdges edges, usize word) on cpu {
+    usize first = 0u64;
+    usize end = edges.count;
+    while (first < end) {
+        let middle = first + (end - first) / 2u64;
+        if (unsafe_position<ViewEdge>(view_edge(edges, middle)).word < word) { first = middle + 1u64; }
+        else { end = middle; }
+    }
+    return first;
+}
+
+usize exact_view_edge(ViewEdges edges, usize word) on cpu {
+    let index = lower_view_edge(edges, word);
+    if (index == edges.count || unsafe_position<ViewEdge>(view_edge(edges, index)).word != word) {
+        return edges.count;
+    }
+    return index;
+}
+
+extern "C" void discover_view_edge(address context, u32 offset) on cpu {
+    DiscoveredViewEdges scan = unsafe_position<DiscoveredViewEdges>(context);
+    if (scan.used < scan.output.count) {
+        unsafe_position<ViewEdge>(view_edge(scan.output, scan.used)) = ViewEdge(scan.base + u64(offset) / 4u64, ~0u64);
+    }
+    scan.used += 1u64;
+    unsafe_position<DiscoveredViewEdges>(context) = scan;
+}
+
+ViewBindingResult scan_dataset_views(ViewRecords records, ViewEdges output, bool require_empty) on cpu
+    requires nonzero(records.walk) {
+    if (records.contains == 0) { return ViewBindingResult(ViewBindingStatus::Valid, 0u64); }
+    if (records.stride == 0u64) { return ViewBindingResult(ViewBindingStatus::Stride, 0u64); }
+    DiscoveredViewEdges scan = DiscoveredViewEdges(output, 0u64, 0u64);
+    while (scan.base < records.words) {
+        let words = min(records.stride, records.words - scan.base);
+        let status = records.walk(records.context, scan.base, words, address_of(scan), c_function(discover_view_edge));
+        if (status == 0) { return ViewBindingResult(ViewBindingStatus::Walk, 0u64); }
+        if (require_empty && scan.used != 0u64) { return ViewBindingResult(ViewBindingStatus::Count, 0u64); }
+        scan.base += words;
+    }
+    return ViewBindingResult(ViewBindingStatus::Valid, scan.used);
+}
+
+extern "C" ViewBindingStatus require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk) {
+    return scan_dataset_views(records, ViewEdges(address(), 0u64), true).status;
+}
+
+extern "C" ViewBindingResult bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
+    requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.field)
+    requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.allocate) requires nonzero(host.retain) {
+    let discovered = scan_dataset_views(records, edges, false);
+    if (discovered.status != ViewBindingStatus::Valid) { return discovered; }
+    if (discovered.index != edges.count) { return ViewBindingResult(ViewBindingStatus::Count, 0u64); }
+    if (edges.count == 0u64) { return discovered; }
+
+    let slots = first_binding_slots(edges.count);
+    let words = slots * (size_of<FirstBinding>() / size_of<u64>());
+    let identities = FirstBindings(host.allocate(host.context, words), slots);
+    initialize_first_bindings(identities);
+    usize source_count = 0u64;
+    usize index = 0u64;
+    while (index < edges.count) {
+        let record = host.record(host.context, index);
+        if (record >= declared) { return ViewBindingResult(ViewBindingStatus::Record, index); }
+        let base = record * records.stride;
+        let field = host.field(host.context, index, base);
+        if (field.found == 0) { return ViewBindingResult(ViewBindingStatus::Field, index); }
+        let source = host.source(host.context, index);
+        if (source.found == 0) { return ViewBindingResult(ViewBindingStatus::Source, index); }
+        if (address_bits(field.element) == 0u64 || host.compatible(field.element, source.element) == 0) {
+            return ViewBindingResult(ViewBindingStatus::Type, index);
+        }
+        let selected = exact_view_edge(edges, base + u64(field.offset) / 4u64);
+        if (selected == edges.count) { return ViewBindingResult(ViewBindingStatus::MissingEdge, index); }
+        let entry = view_edge(edges, selected);
+        if (unsafe_position<ViewEdge>(entry).source != ~0u64) {
+            return ViewBindingResult(ViewBindingStatus::Duplicate, index);
+        }
+        let binding = first_binding(identities, source.identity, source_count);
+        if (binding == source_count) {
+            host.retain(host.context, index);
+            source_count += 1u64;
+        }
+        unsafe_position<ViewEdge>(entry).source = binding;
+        index += 1u64;
+    }
+    return ViewBindingResult(ViewBindingStatus::Valid, source_count);
+}
+
+extern "C" usize dataset_view_source(ViewEdges edges, usize word) on cpu {
+    let index = exact_view_edge(edges, word);
+    if (index == edges.count) { return ~0u64; }
+    return unsafe_position<ViewEdge>(view_edge(edges, index)).source;
+}
+
+extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words, address context,
+    cfn<ViewHeader,address,usize> header) on cpu requires nonzero(header) {
+    usize index = lower_view_edge(edges, base);
+    while (index < edges.count) {
+        let edge = unsafe_position<ViewEdge>(view_edge(edges, index));
+        let offset = edge.word - base;
+        if (offset >= words.count) { break; }
+        if (words.count - offset < 6u64) { return 0; }
+        let destination = unsafe_address(address_bits(words.data) + offset * size_of<u32>());
+        unsafe_position<ViewHeader>(destination) = header(context, edge.source);
+        index += 1u64;
+    }
+    return 1;
 }

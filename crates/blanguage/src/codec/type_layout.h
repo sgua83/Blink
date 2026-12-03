@@ -281,3 +281,35 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
     requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
     requires nonzero(host.range) requires nonzero(host.interval);
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu;
+
+// The existing typed layout and actual storage are borrowed through this synchronous operation.
+struct ViewEdge { usize word; usize source; };
+struct ViewEdges { address data; usize count; };
+struct ViewWords { address data; usize count; };
+struct ViewHeader { u32 low; u32 high; u32 count; u32 stride; u32 region; u32 offset; };
+struct ViewRecords {
+    address context; usize words; usize stride; u32 contains;
+    cfn<u32,address,usize,usize,address,cfn<void,address,u32>> walk;
+};
+enum ViewBindingStatus:u32 {
+    Valid=0; Walk=1; Count=2; Record=3; Field=4; Source=5; Type=6; Duplicate=7; MissingEdge=8; Stride=9;
+};
+struct ViewBindingResult { ViewBindingStatus status; usize index; };
+struct ViewField { address element; u32 offset; u32 found; };
+struct ViewSource { address element; usize identity; u32 found; };
+struct ViewBindingHost {
+    address context;
+    cfn<usize,address,usize> ensures memory(read) record;
+    cfn<ViewField,address,usize,usize> ensures memory(read) field;
+    cfn<ViewSource,address,usize> source;
+    cfn<u32,address,address> ensures memory(read) compatible;
+    cfn<address,address,usize> allocate;
+    cfn<void,address,usize> retain;
+};
+extern "C" ViewBindingResult bind_dataset_views(ViewRecords records, usize declared, ViewEdges edges, ViewBindingHost host) on cpu
+    requires nonzero(records.walk) requires nonzero(host.record) requires nonzero(host.field)
+    requires nonzero(host.source) requires nonzero(host.compatible) requires nonzero(host.allocate) requires nonzero(host.retain);
+extern "C" ViewBindingStatus require_unbound_dataset_views(ViewRecords records) on cpu requires nonzero(records.walk);
+extern "C" usize dataset_view_source(ViewEdges edges, usize word) on cpu;
+extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words, address context,
+    cfn<ViewHeader,address,usize> header) on cpu requires nonzero(header);

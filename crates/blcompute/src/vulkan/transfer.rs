@@ -224,7 +224,7 @@ impl<'a> Upload<'a> {
         count: u32,
         words: &[u32],
         view_sources: &[crate::ReadDataset],
-        metadata: impl FnOnce() -> (Ty, Vec<(usize, usize)>),
+        metadata: impl FnOnce() -> (Ty, Vec<ViewEdge>),
     ) -> Result<StagedDataset> {
         let sources = view_sources.iter()
             .map(|source| self.record_read(source))
