@@ -1,5 +1,6 @@
 module bootstrap.spirv_envelope;
 import bootstrap.ir_dataflow;
+import codec.type_layout;
 import bootstrap.stage_fusion;
 import spirv.scan_roles;
 

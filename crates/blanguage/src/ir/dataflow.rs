@@ -11,7 +11,7 @@ use std::{ffi::c_void, marker::PhantomData, mem::{MaybeUninit, size_of}, ptr, sl
 enum Kind {
     Instruction, Call, Target, Argument, DatasetBorrow, Reference, Storage,
     Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor, Words3,
-    Component, Stage, RayRange, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
+    Component, Stage, Operation = 19, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
     TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding,
 }
@@ -443,10 +443,6 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             };
             view.first = Span::slice(&tile.ty.components); view.c = tile.ty.size as usize; view
         }
-        Kind::RayRange => {
-            let range = unsafe { &*node.data.cast::<std::ops::Range<usize>>() };
-            let mut view = View::tag(0); view.a = range.start; view.b = range.end; view
-        }
     }
 }
 
@@ -822,12 +818,9 @@ pub(crate) struct ShaderRayQueries {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_dataflow::shader_ray_queries"]
-    fn b_shader_ray_queries(code: ShaderInstructions, host: Host) -> ShaderRayQueries;
+    fn b_shader_ray_queries(code: super::ray::Code, source: super::ray::Inspection) -> ShaderRayQueries;
     #[link_name = "bootstrap.ir_dataflow::release_ray_queries"]
     fn b_release_ray_queries(rows: *const c_void);
-    #[link_name = "bootstrap.ir_dataflow::ray_result_queries"]
-    fn b_ray_result_queries(code: Span, ranges: Span, host: Host, context: *mut c_void,
-        visit: unsafe extern "C" fn(*mut c_void, usize, Reg) -> u32) -> u32;
 }
 
 impl Drop for ShaderRayQueries {
@@ -837,23 +830,10 @@ impl Drop for ShaderRayQueries {
 }
 
 pub(crate) fn shader_ray_queries(code: ShaderInstructions) -> ShaderRayQueries {
-    unsafe { b_shader_ray_queries(code, HOST) }
-}
-
-pub(super) fn ray_result_queries<F: FnMut(usize, Reg) -> bool>(stage: &Stage,
-    ranges: &[std::ops::Range<usize>], output: &mut F) -> bool {
-    let status = unsafe { b_ray_result_queries(Span::slice(&stage.code), Span::slice(ranges), HOST,
-        ptr::from_mut(output).cast(), visit_ray_query::<F>) };
-    match status {
-        0 => false,
-        1 => true,
-        _ => panic!("ray query result range out of bounds"),
-    }
-}
-
-unsafe extern "C" fn visit_ray_query<F: FnMut(usize, Reg) -> bool>(context: *mut c_void,
-    group: usize, result: Reg) -> u32 {
-    u32::from(unsafe { &mut *context.cast::<F>() }(group, result))
+    let parts = code.parts.map(|part| super::ray::Span {
+        data: part.data, count: part.count, stride: part.stride,
+    });
+    unsafe { b_shader_ray_queries(super::ray::Code { parts }, super::ray::INSPECTION) }
 }
 
 #[repr(C)]

@@ -505,18 +505,10 @@ extern "C" ShaderCodeRequirements shader_code_requirements(
  Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
 
-const u32 RAY_POSITIONS = 1;
-const u32 RAY_OBJECT_TO_WORLD = 2;
-const u32 RAY_WORLD_TO_OBJECT = 4;
-struct RayQuery { Span fields; usize result; u32 ordinal; u32 used; };
 struct ShaderRayQueries { Span rows; u32 position_fetch; };
-extern "C" ShaderRayQueries shader_ray_queries(ShaderInstructions code,Host host) on cpu
- requires nonzero(host.inspect);
+extern "C" ShaderRayQueries shader_ray_queries(RayCode code,RayInspection source) on cpu
+ requires nonzero(source.inspect) requires nonzero(source.operands);
 extern "C" void release_ray_queries(address rows) on cpu;
-
-// Result 0 stops at the visitor, 1 completes, and 2 identifies a range outside a closest result.
-extern "C" u32 ray_result_queries(Span code,Span ranges,Host host,address context,
- cfn<u32,address,usize,usize> visit) on cpu requires nonzero(host.inspect) requires nonzero(visit);
 
 struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };
 struct ProgramRequirements {

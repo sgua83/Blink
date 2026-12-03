@@ -498,6 +498,211 @@ extern "C" SubgroupFlags subgroup_flags(u32 used) on cpu {
   u32((used&SUBGROUP_EXTENDED)!=0));
 }
 
+const usize CLOSEST_RAY_FIELDS = 39u64;
+struct RayRows { RayIrSpan span; usize capacity; usize closest; };
+struct RayRegisterSet { address data; usize slots; };
+
+address ray_item(RayIrSpan span, usize index) on cpu {
+    return unsafe_address(address_bits(span.data)+index*span.stride);
+}
+
+usize ray_word(RayIrSpan words, usize index) on cpu {
+    return unsafe_position<usize>(ray_item(words,index));
+}
+
+void add_ray_row(inout RayRows rows, RayIrSpan fields, bool closest, RayMemory memory) on cpu
+    requires nonzero(memory.resize) {
+    usize index=rows.span.count;
+    let stride=size_of<RayQuery>();
+    if (index==rows.capacity) {
+        let capacity=max(8u64,rows.capacity*2u64);
+        rows.span.data=memory.resize(rows.span.data,rows.capacity*stride,capacity*stride);
+        rows.capacity=capacity;
+    }
+    unsafe_position<RayQuery>(ray_item(rows.span,index))=RayQuery(fields,ray_word(fields,0u64),u32(index),0);
+    rows.span.count=index+1u64;
+    rows.closest+=u64(closest);
+}
+
+void scan_ray_rows(RayIrSpan code, RayInspection source, RayMemory memory, bool closest_only,
+    inout RayRows rows) on cpu requires nonzero(source.inspect) requires nonzero(memory.resize) {
+    usize index=0u64;
+    while (index<code.count) {
+        let node=source.inspect(code,index);
+        if (node.kind==RayNodeKind::Query) {
+            let closest=node.first.count==CLOSEST_RAY_FIELDS;
+            if (closest || !closest_only) { add_ray_row(rows,node.first,closest,memory); }
+        } else if (node.kind==RayNodeKind::Block) {
+            scan_ray_rows(node.first,source,memory,closest_only,rows);
+            scan_ray_rows(node.second,source,memory,closest_only,rows);
+        }
+        index+=1u64;
+    }
+}
+
+RayRows collect_ray_rows(RayCode code, RayInspection source, RayMemory memory, bool closest_only) on cpu
+    requires nonzero(source.inspect) requires nonzero(memory.resize) {
+    RayRows rows=RayRows(RayIrSpan(address(),0u64,size_of<RayQuery>()),0u64,0u64);
+    for (part in 0..4) {
+        scan_ray_rows(code.parts[part],source,memory,closest_only,rows);
+    }
+    return rows;
+}
+
+address ray_register_key(RayRegisterSet list, usize slot) on cpu {
+    return unsafe_address(address_bits(list.data)+slot*size_of<usize>());
+}
+
+address ray_register_state(RayRegisterSet list, usize slot) on cpu {
+    return unsafe_address(address_bits(ray_register_key(list,list.slots))+slot);
+}
+
+usize ray_register_slot(RayRegisterSet list, usize reg) on cpu {
+    let mask=list.slots-1u64;
+    let hash=(reg^(reg>>32u64))*0x9e3779b97f4a7c15u64;
+    usize slot=(hash^(hash>>32u64))&mask;
+    while (unsafe_position<u8>(ray_register_state(list,slot))!=0) {
+        if (unsafe_position<usize>(ray_register_key(list,slot))==reg) { return slot; }
+        slot=(slot+1u64)&mask;
+    }
+    return slot;
+}
+
+usize ray_registry_bytes(usize slots) on cpu {
+    return slots*(size_of<usize>()+size_of<u8>());
+}
+
+RayRegisterSet build_ray_registers(RayRows rows, RayMemory memory) on cpu requires nonzero(memory.resize) {
+    let fields=rows.closest*CLOSEST_RAY_FIELDS;
+    usize slots=2u64;
+    while (slots/2u64<fields) {
+        slots*=2u64;
+    }
+    let list=RayRegisterSet(memory.resize(address(),0u64,ray_registry_bytes(slots)),slots);
+    usize slot=0u64;
+    while (slot<slots) {
+        unsafe_position<u8>(ray_register_state(list,slot))=u8(0);
+        slot+=1u64;
+    }
+    usize index=0u64;
+    while (index<rows.span.count) {
+        let result=unsafe_position<RayQuery>(ray_item(rows.span,index)).fields;
+        if (result.count==CLOSEST_RAY_FIELDS) {
+            usize field=0u64;
+            while (field<result.count) {
+                let reg=ray_word(result,field);
+                let key=ray_register_slot(list,reg);
+                unsafe_position<usize>(ray_register_key(list,key))=reg;
+                unsafe_position<u8>(ray_register_state(list,key))=u8(1);
+                field+=1u64;
+            }
+        }
+        index+=1u64;
+    }
+    return list;
+}
+
+extern "C" u32 mark_ray_register(address context, usize reg) on cpu {
+    let list=unsafe_position<RayRegisterSet>(context);
+    let mark=ray_register_state(list,ray_register_slot(list,reg));
+    if (unsafe_position<u8>(mark)!=0) { unsafe_position<u8>(mark)=u8(2); }
+    return 1;
+}
+
+void mark_ray_operands(RayIrSpan code, RayInspection source, address registers) on cpu
+    requires nonzero(source.inspect) requires nonzero(source.operands) {
+    usize index=0u64;
+    while (index<code.count) {
+        let node=source.inspect(code,index);
+        source.operands(code,index,registers,c_function(mark_ray_register));
+        if (node.kind==RayNodeKind::Block) {
+            mark_ray_operands(node.first,source,registers);
+            mark_ray_operands(node.second,source,registers);
+        }
+        index+=1u64;
+    }
+}
+
+RayRegisterSet ray_register_usage(RayCode code, RayRows rows, RayInspection source, RayMemory memory) on cpu
+    requires nonzero(source.inspect) requires nonzero(source.operands) requires nonzero(memory.resize) {
+    let list=build_ray_registers(rows,memory);
+    for (part in 0..4) {
+        mark_ray_operands(code.parts[part],source,address_of(list));
+    }
+    return list;
+}
+
+bool ray_fields_used(RayIrSpan fields, usize start, usize end, RayRegisterSet registers) on cpu {
+    usize field=start;
+    while (field<end) {
+        let slot=ray_register_slot(registers,ray_word(fields,field));
+        if (unsafe_position<u8>(ray_register_state(registers,slot))==2) { return true; }
+        field+=1u64;
+    }
+    return false;
+}
+
+u32 shader_ray_fields(RayIrSpan rows, RayRegisterSet registers) on cpu {
+    u32 position_fetch=0;
+    usize index=0u64;
+    while (index<rows.count) {
+        let address_row=ray_item(rows,index);
+        RayQuery row=unsafe_position<RayQuery>(address_row);
+        if (row.fields.count==CLOSEST_RAY_FIELDS) {
+            if (ray_fields_used(row.fields,6u64,15u64,registers)) { row.used|=RAY_POSITIONS; }
+            if (ray_fields_used(row.fields,15u64,27u64,registers)) { row.used|=RAY_OBJECT_TO_WORLD; }
+            if (ray_fields_used(row.fields,27u64,39u64,registers)) { row.used|=RAY_WORLD_TO_OBJECT; }
+            position_fetch|=row.used&RAY_POSITIONS;
+            unsafe_position<RayQuery>(address_row)=row;
+        }
+        index+=1u64;
+    }
+    return position_fetch;
+}
+
+extern "C" RayUsage shader_ray_usage(RayCode code, RayInspection source, RayMemory memory) on cpu
+    requires nonzero(source.inspect) requires nonzero(source.operands)
+    requires nonzero(memory.resize) requires nonzero(memory.release) {
+    let rows=collect_ray_rows(code,source,memory,false);
+    if (rows.closest==0u64) { return RayUsage(rows.span,0); }
+    let registers=ray_register_usage(code,rows,source,memory);
+    let position_fetch=shader_ray_fields(rows.span,registers);
+    memory.release(registers.data,ray_registry_bytes(registers.slots));
+    return RayUsage(rows.span,position_fetch);
+}
+
+u32 select_ray_results(RayIrSpan rows, RayIrSpan ranges, RayRegisterSet registers, RayInspection source,
+    address context, cfn<u32,address,usize,usize> visit) on cpu requires nonzero(source.range) requires nonzero(visit) {
+    usize index=0u64;
+    while (index<rows.count) {
+        let row=unsafe_position<RayQuery>(ray_item(rows,index));
+        usize group=0u64;
+        while (group<ranges.count) {
+            let range=source.range(ranges,group);
+            let start=range.start;
+            let end=range.end;
+            if (start>end || end>row.fields.count) { return 2; }
+            if (ray_fields_used(row.fields,start,end,registers) && visit(context,group,row.result)==0) { return 0; }
+            group+=1u64;
+        }
+        index+=1u64;
+    }
+    return 1;
+}
+
+extern "C" u32 visit_ray_results(RayCode code, RayIrSpan ranges, RayInspection source, RayMemory memory,
+    address context, cfn<u32,address,usize,usize> visit) on cpu
+    requires nonzero(source.inspect) requires nonzero(source.operands)
+    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(source.range) requires nonzero(visit) {
+    let rows=collect_ray_rows(code,source,memory,true);
+    if (rows.span.count==0u64) { return 1; }
+    let registers=ray_register_usage(code,rows,source,memory);
+    let result=select_ray_results(rows.span,ranges,registers,source,context,visit);
+    memory.release(registers.data,ray_registry_bytes(registers.slots));
+    memory.release(rows.span.data,rows.capacity*size_of<RayQuery>());
+    return result;
+}
+
 extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append_only,
     StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_type) {
     u32 used = initial;

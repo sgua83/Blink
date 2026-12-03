@@ -1384,7 +1384,7 @@ impl StageSpan {
 
 #[repr(u32)]
 enum StageInstruction {
-    Ordinary, Tile, Append, Storage, Collective, Block, Subgroup,
+    Ordinary, Tile, Append, Storage, Collective, Block, Subgroup, Ray,
 }
 
 // The kind selects the original fields. A collective lends its results in first;
@@ -1425,6 +1425,13 @@ unsafe extern "C" fn stage_instruction(code: StageSpan, index: usize) -> StageIn
             fields.operand = collective.op.operator() as u32;
             fields.first = StageSpan::borrow(&collective.results);
         }
+        InstKind::RayQuery { result, .. } => {
+            fields.kind = StageInstruction::Ray;
+            fields.first = StageSpan::borrow(match result {
+                RayResult::Any(reg) => std::slice::from_ref(reg),
+                RayResult::Closest(regs) => regs,
+            });
+        }
         InstKind::Scope(body) => {
             fields.kind = StageInstruction::Block;
             fields.first = StageSpan::borrow(body);
@@ -1462,6 +1469,111 @@ pub struct SubgroupCapabilities {
     pub shuffle_relative: bool,
     pub extended_types: bool,
 }
+mod ray {
+    use super::*;
+    use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Span { pub(super) data: *const c_void, pub(super) count: usize, pub(super) stride: usize }
+    impl Span {
+        const EMPTY: Self = Self { data: std::ptr::null(), count: 0, stride: 0 };
+        fn from_stage(span: StageSpan, stride: usize) -> Self {
+            Self { data: span.data, count: span.count, stride }
+        }
+        fn borrow<T>(items: &[T]) -> Self {
+            Self::from_stage(StageSpan::borrow(items), size_of::<T>())
+        }
+    }
+
+    #[repr(C)]
+    pub(super) struct Code { pub(super) parts: [Span; 4] }
+
+    #[repr(C)]
+    struct Range { start: usize, end: usize }
+
+    #[repr(C)]
+    struct Node { kind: u32, first: Span, second: Span }
+
+    type Visitor = unsafe extern "C" fn(*mut c_void, Reg) -> u32;
+    #[repr(C)]
+    pub(super) struct Inspection {
+        inspect: unsafe extern "C" fn(Span, usize) -> Node,
+        operands: unsafe extern "C" fn(Span, usize, *mut c_void, Visitor),
+        range: unsafe extern "C" fn(Span, usize) -> Range,
+    }
+
+    pub(super) const INSPECTION: Inspection = Inspection { inspect, operands, range };
+
+    #[repr(C)]
+    struct Memory {
+        resize: unsafe extern "C" fn(*mut u8, usize, usize) -> *mut u8,
+        release: unsafe extern "C" fn(*mut u8, usize),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "codec.type_layout::visit_ray_results"]
+        fn visit_ray_results(code: Code, ranges: Span, source: Inspection, memory: Memory,
+            context: *mut c_void, visit: unsafe extern "C" fn(*mut c_void, usize, Reg) -> u32) -> u32;
+    }
+
+    unsafe extern "C" fn inspect(code: Span, index: usize) -> Node {
+        let fields = unsafe { stage_instruction(StageSpan { data: code.data, count: code.count }, index) };
+        match fields.kind {
+            StageInstruction::Block => Node { kind: 1,
+                first: Span::from_stage(fields.first, code.stride), second: Span::from_stage(fields.second, code.stride) },
+            StageInstruction::Ray => Node { kind: 2,
+                first: Span::from_stage(fields.first, size_of::<Reg>()), second: Span::EMPTY },
+            _ => Node { kind: 0, first: Span::EMPTY, second: Span::EMPTY },
+        }
+    }
+
+    unsafe extern "C" fn operands(code: Span, index: usize, context: *mut c_void, visit: Visitor) {
+        let inst = unsafe { &*code.data.cast::<Inst>().add(index) };
+        inst.all_operands(&mut |reg| unsafe { visit(context, reg) != 0 });
+    }
+
+    unsafe extern "C" fn range(ranges: Span, index: usize) -> Range {
+        let range = unsafe { &*ranges.data.cast::<std::ops::Range<usize>>().add(index) };
+        Range { start: range.start, end: range.end }
+    }
+
+    unsafe extern "C" fn resize(data: *mut u8, old: usize, bytes: usize) -> *mut u8 {
+        let layout = Layout::from_size_align(bytes, align_of::<usize>()).unwrap_or_else(|_| std::process::abort());
+        let next = if data.is_null() {
+            unsafe { alloc(layout) }
+        } else {
+            let former = unsafe { Layout::from_size_align_unchecked(old, align_of::<usize>()) };
+            unsafe { realloc(data, former, bytes) }
+        };
+        if next.is_null() { handle_alloc_error(layout); }
+        next
+    }
+
+    unsafe extern "C" fn release(data: *mut u8, bytes: usize) {
+        let layout = unsafe { Layout::from_size_align_unchecked(bytes, align_of::<usize>()) };
+        unsafe { dealloc(data, layout); }
+    }
+
+    unsafe extern "C" fn forward<F: FnMut(usize, Reg) -> bool>(context: *mut c_void, group: usize, reg: Reg) -> u32 {
+        u32::from(unsafe { &mut *context.cast::<F>() }(group, reg))
+    }
+
+    pub(super) fn result<F: FnMut(usize, Reg) -> bool>(
+        stage: &Stage, ranges: &[std::ops::Range<usize>], visit: &mut F,
+    ) -> bool {
+        let spans = Code { parts: [Span::borrow(&stage.code), Span::EMPTY, Span::EMPTY, Span::EMPTY] };
+        let memory = Memory { resize, release };
+        let status = unsafe { visit_ray_results(spans, Span::borrow(ranges), INSPECTION, memory,
+            std::ptr::from_mut(visit).cast(), forward::<F>) };
+        match status {
+            0 => false,
+            1 => true,
+            _ => panic!("ray query result range out of bounds"),
+        }
+    }
+}
+
 impl Stage {
     /// 对实际消费的命中字段发射设备读取；未消费的顶点和矩阵不生成读取。
     pub fn ray_result_queries(&self, range: std::ops::Range<usize>) -> BTreeSet<Reg> {
@@ -1471,56 +1583,7 @@ impl Stage {
     }
     fn visit_ray_result_queries(&self, ranges: &[std::ops::Range<usize>],
         visit: &mut impl FnMut(usize, Reg) -> bool) -> bool {
-        #[cfg(feature = "compiler")]
-        { dataflow::ray_result_queries(self, ranges, visit) }
-        #[cfg(not(feature = "compiler"))]
-        {
-            fn collect(code: &[Inst], used: &mut BTreeSet<Reg>) {
-                for inst in code {
-                    inst.all_operands(&mut |reg| { used.insert(reg); true });
-                    match &inst.kind {
-                        InstKind::Scope(body) => collect(body, used),
-                        InstKind::If { yes, no, .. } => { collect(yes, used); collect(no, used); }
-                        InstKind::Loop { condition, body, .. } => { collect(condition, used); collect(body, used); }
-                        _ => {}
-                    }
-                }
-            }
-            fn has_closest(code: &[Inst]) -> bool {
-                code.iter().any(|inst| match &inst.kind {
-                    InstKind::RayQuery { result: RayResult::Closest(_), .. } => true,
-                    InstKind::Scope(body) => has_closest(body),
-                    InstKind::If { yes, no, .. } => has_closest(yes) || has_closest(no),
-                    InstKind::Loop { condition, body, .. } => has_closest(condition) || has_closest(body),
-                    _ => false,
-                })
-            }
-            fn select(code: &[Inst], ranges: &[std::ops::Range<usize>], used: &BTreeSet<Reg>,
-                visit: &mut impl FnMut(usize, Reg) -> bool) -> bool {
-                for inst in code {
-                    match &inst.kind {
-                        InstKind::RayQuery { result: RayResult::Closest(regs), .. } => {
-                            for (group, range) in ranges.iter().enumerate() {
-                                if regs[range.clone()].iter().any(|reg| used.contains(reg)) && !visit(group, regs[0]) { return false; }
-                            }
-                        }
-                        InstKind::Scope(body) => { if !select(body, ranges, used, visit) { return false; } }
-                        InstKind::If { yes, no, .. } => {
-                            if !select(yes, ranges, used, visit) || !select(no, ranges, used, visit) { return false; }
-                        }
-                        InstKind::Loop { condition, body, .. } => {
-                            if !select(condition, ranges, used, visit) || !select(body, ranges, used, visit) { return false; }
-                        }
-                        _ => {}
-                    }
-                }
-                true
-            }
-            if !has_closest(&self.code) { return true; }
-            let mut used = BTreeSet::new();
-            collect(&self.code, &mut used);
-            select(&self.code, ranges, &used, visit)
-        }
+        ray::result(self, ranges, visit)
     }
     pub fn requires_maximal_reconvergence(&self) -> bool {
         stage_subgroup_uses(&self.code, true) != 0
