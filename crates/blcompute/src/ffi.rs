@@ -6,7 +6,7 @@ use crate::{
     vulkan::{Device, GpuProgram},
 };
 use blanguage::{
-    ir::{Buffer as BufferLayout, ExecutionPlan as Program, Scalar},
+    ir::{ExecutionPlan as Program, Scalar, Ty},
 };
 use blanguage::{
     ExecutableProgram,
@@ -65,7 +65,8 @@ impl LibraryProgram {
                     let mut data = Dataset::new(p.program(), i, buffer.count)?;
                     if layout.access.reads() {
                         unsafe {
-                            copy_fields(layout, buffer.count as usize, buffer.data.cast(), data.words_mut().as_mut_ptr().cast());
+                            copy_layout_fields(&layout.ty, buffer.count as usize, layout.stride as usize,
+                                buffer.data.cast(), data.words_mut().as_mut_ptr().cast());
                         }
                     }
                     datasets.push(data);
@@ -88,7 +89,7 @@ impl LibraryProgram {
                             let records = page.len() / layout.stride as usize;
                             unsafe {
                                 let source = buffers[index].data.cast::<u8>().add(start);
-                                copy_fields(layout, records, source, page.as_mut_ptr());
+                                copy_layout_fields(&layout.ty, records, layout.stride as usize, source, page.as_mut_ptr());
                             }
                         }
                     },
@@ -108,7 +109,8 @@ impl LibraryProgram {
             let buffer = &buffers[i];
             let layout = &self.program().buffers()[i];
             unsafe {
-                copy_fields(layout, buffer.count as usize, data.words().as_ptr().cast(), buffer.data.cast());
+                copy_layout_fields(&layout.ty, buffer.count as usize, layout.stride as usize,
+                    data.words().as_ptr().cast(), buffer.data.cast());
             }
         }
         Ok(())
@@ -116,9 +118,11 @@ impl LibraryProgram {
 }
 
 // Each pointer covers the corresponding declared fields of these records.
-unsafe fn copy_fields(layout: &BufferLayout, records: usize, source: *const u8, target: *mut u8) {
-    let fields = PackedValueLayout::new(&layout.ty.components);
-    unsafe { copy_record_fields(source, target, records, layout.stride as usize, fields) };
+pub(crate) unsafe fn copy_layout_fields(
+    layout: &Ty, records: usize, stride: usize, source: *const u8, target: *mut u8,
+) {
+    let fields = PackedValueLayout::new(&layout.components);
+    unsafe { copy_record_fields(source, target, records, stride, fields) };
 }
 
 #[repr(C)]

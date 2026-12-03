@@ -1613,6 +1613,38 @@ pub struct TaskPacketLoan {
 }
 
 impl Ty {
+    /// Initialize the completion records in this task's output buffer.
+    ///
+    /// # Safety
+    /// The output holds this generated task layout for the duration of the call.
+    #[doc(hidden)]
+    pub unsafe fn initialize_task_completions(&self, output: *mut u8) -> bool {
+        unsafe { properties::initialize_task_completions(self, output) }
+    }
+
+    /// # Safety
+    /// The output covers this generated task start result layout.
+    #[doc(hidden)]
+    pub unsafe fn clear_task_start(&self, output: *mut u8) {
+        unsafe { properties::clear_task_start(self, output) }
+    }
+
+    /// # Safety
+    /// The output is the cleared start result for this task. The payload is its
+    /// owned task handle on success, or the original system error code.
+    #[doc(hidden)]
+    pub unsafe fn publish_task_start(&self, output: *mut u8, success: bool, payload: u64) {
+        unsafe { properties::publish_task_start(self, output, success, payload) }
+    }
+
+    /// # Safety
+    /// The output is the original caller-owned completion with valid extent and
+    /// payload offsets. The result bytes do not overlap that completion.
+    #[doc(hidden)]
+    pub unsafe fn publish_task_completion(output: *mut u8, result: &[u8], error: *const c_void) {
+        unsafe { properties::publish_task_completion(output, result, error) }
+    }
+
     #[doc(hidden)]
     pub fn task_packet_loans<'a>(&'a self, bytes: &'a [u8], kind: TaskPacketKind)
         -> impl Iterator<Item = TaskPacketLoan> + 'a

@@ -2525,6 +2525,12 @@ extern "C" void release_task_slot_plan(address plan) on cpu {
     free(unsafe_position<TaskSlotPlan>(plan).rows);
 }
 
+void write_task_bits(address location, u64 value, u32 width) on cpu {
+    for (byte in 0..width) {
+        unsafe_position<u8>(task_payload_at(location,u64(byte))) = u8(value >> (u64(byte)*8u64));
+    }
+}
+
 void rewrite_task_words(TaskSelection state, TaskSlotPlan plan, TaskMoveHost host) on cpu
     requires nonzero(host.location) {
     usize index = 0u64;
@@ -2532,14 +2538,59 @@ void rewrite_task_words(TaskSelection state, TaskSlotPlan plan, TaskMoveHost hos
         let word = unsafe_position<TaskWord>(task_payload_at(state.words,index*size_of<TaskWord>()));
         let target = find_task_destination(plan,word.slot);
         if (target.present == 0) { abort(); }
-        let value = u32(target.binding);
         let location = word.parent == ~0u64 ? unsafe_address(word.byte)
             : host.location(host.context,word.parent,word.byte);
-        for (byte in 0..4) {
-            unsafe_position<u8>(task_payload_at(location,u64(byte))) = u8(value >> (byte*8));
-        }
+        write_task_bits(location,target.binding,4);
         index += 1u64;
     }
+}
+
+extern "C" address memset(address output, i32 value, usize bytes) on cpu from "ucrtbase.dll";
+extern "C" address memcpy(address output, address source, usize bytes) on cpu from "ucrtbase.dll";
+
+extern "C" u32 initialize_task_completions(address layout, address output,
+    TaskCompletionWords words, TaskCompletionLayout host) on cpu
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
+    requires nonzero(host.shape) {
+    let count = host.paths.fields.types.inspect(layout).fields;
+    usize index = 0u64;
+    while (index < count) {
+        let completion = host.paths.entry(layout,Child::Field,index).part;
+        let ready = host.paths.entry(completion.value,Child::Field,0u64).part;
+        let base = task_payload_at(output,u64(completion.offset));
+        write_task_bits(task_payload_at(base,u64(words.extent)),u64(host.shape(ready.value).size),4);
+        write_task_bits(task_payload_at(base,u64(words.payload)),u64(ready.offset),4);
+        index += 1u64;
+    }
+    return u32(count != 0u64);
+}
+
+extern "C" void clear_task_start(address output, usize bytes) on cpu {
+    memset(output,i32(0),bytes);
+}
+
+extern "C" void publish_task_start(address layout, address output, u32 success, u64 value, PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {
+    let node = host.fields.types.inspect(layout);
+    let variant = host.entry(layout,Child::Variant,success != 0 ? 0u64 : 1u64);
+    let data = task_payload_at(output,u64(task_payload_alignment(4,node.alignment)));
+    write_task_bits(output,u64(variant.discriminant),4);
+    if (success != 0) {
+        write_task_bits(data,value,8);
+    } else {
+        let error = host.entry(variant.part.value,Child::Field,0u64).part;
+        write_task_bits(task_payload_at(data,u64(error.offset)),value,4);
+    }
+}
+
+extern "C" void publish_task_completion(address output, address result, usize count,
+    address error, TaskCompletionWords words) on cpu {
+    let extent = read_packed_value(task_payload_at(output,u64(words.extent)),4);
+    let payload = read_packed_value(task_payload_at(output,u64(words.payload)),4);
+    let bytes = min(extent,count);
+    if (bytes != 0u64) { memcpy(task_payload_at(output,payload),result,bytes); }
+    let state = error == address() ? words.success : words.failed;
+    write_task_bits(task_payload_at(output,u64(words.state)),u64(state),4);
 }
 
 extern "C" void apply_task_slots(address selection, address plan, TaskMoveHost host) on cpu

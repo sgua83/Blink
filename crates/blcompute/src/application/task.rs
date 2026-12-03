@@ -5,7 +5,7 @@ use crate::{
     cpu::{CpuDataset, WorkHandle},
     error,
 };
-use blanguage::{ast::Access, ir::{Scalar, TaskPacketKind, TaskPayloadElements, Ty, align_up}};
+use blanguage::{ast::Access, ir::{TaskPacketKind, TaskPayloadElements, Ty}};
 use std::{
     ffi::c_void,
     ptr::{self, NonNull},
@@ -475,27 +475,13 @@ pub(super) unsafe fn start(
     let result_type = index + 1;
     let start_type = &definitions.types[index + 2];
     let mut bytes = vec![0; input_type.size as usize];
-    for &(scalar, offset) in &input_type.components {
-        let offset = offset as usize;
-        unsafe {
-            ptr::copy_nonoverlapping(
-                input.add(offset),
-                bytes.as_mut_ptr().add(offset),
-                scalar.size() as usize,
-            )
-        };
+    unsafe {
+        crate::ffi::copy_layout_fields(input_type, 1, input_type.size as usize, input, bytes.as_mut_ptr());
     }
     let mut worker = unsafe { Frame::from_definitions(definitions.clone(), &[], None) };
     let layout=input_type.arguments.last().unwrap();
     let mut work_output=vec![0;layout.size as usize];
-    for (_,offset,completion) in &layout.fields {
-        let (payload,result)=completion.task_completion_payload();
-        for (word,value) in [(Ty::TASK_COMPLETION_EXTENT,result.size),(Ty::TASK_COMPLETION_PAYLOAD,payload)] {
-            let start=(*offset+word) as usize;
-            work_output[start..start+Scalar::U32.size() as usize].copy_from_slice(&value.to_le_bytes());
-        }
-    }
-    if !layout.fields.is_empty() {
+    if unsafe { layout.initialize_task_completions(work_output.as_mut_ptr()) } {
         worker.task_completion_writes=Some(InputCompletionWrites{
             input_type:index,output_base:work_output.as_ptr() as usize,positions:Vec::new(),
         });
@@ -513,26 +499,20 @@ pub(super) unsafe fn start(
         },
     }));
     let context = unsafe { ptr::addr_of_mut!((*task).work) };
-    let result = unsafe {
-        ptr::write_bytes(output, 0, start_type.size as usize);
-        std::slice::from_raw_parts_mut(output, start_type.size as usize)
-    };
-    let payload = align_up(4, start_type.align) as usize;
+    unsafe { start_type.clear_task_start(output); }
     let handle = match unsafe { WorkHandle::new(execute, context.cast()) } {
         Ok(handle) => handle,
         Err(error) => {
             drop(unsafe { Box::from_raw(task) });
-            let failure = &start_type.variants[1];
-            let code = payload + failure.ty.fields[0].1 as usize;
-            result[..4].copy_from_slice(&failure.discriminant.to_le_bytes());
-            result[code..code + 4]
-                .copy_from_slice(&(error.raw_os_error().unwrap() as u32).to_le_bytes());
+            let code = error.raw_os_error().unwrap() as u32;
+            unsafe { start_type.publish_task_start(output, false, u64::from(code)); }
             return Ok(());
         }
     };
-    unsafe { ptr::addr_of_mut!((*task).handle).write(Some(handle)); }
-    result[..4].copy_from_slice(&start_type.variants[0].discriminant.to_le_bytes());
-    result[payload..payload + 8].copy_from_slice(&(task as u64).to_le_bytes());
+    unsafe {
+        ptr::addr_of_mut!((*task).handle).write(Some(handle));
+        start_type.publish_task_start(output, true, task as u64);
+    }
     Ok(())
 }
 
@@ -592,13 +572,6 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
         }
         Err(error)=>error,
     };
-    let read=|word:u32| u32::from_le(unsafe {completion.add(word as usize).cast::<u32>().read_unaligned()}) as usize;
-    let extent=read(Ty::TASK_COMPLETION_EXTENT);
-    let payload=read(Ty::TASK_COMPLETION_PAYLOAD);
-    let state=if status.is_null(){Ty::TASK_COMPLETION_SUCCESS}else{Ty::TASK_COMPLETION_FAILED};
-    unsafe {
-        ptr::copy_nonoverlapping(work.output.as_ptr(),completion.add(payload),extent.min(work.output.len()));
-        completion.add(Ty::TASK_COMPLETION_STATUS as usize).cast::<u32>().write_unaligned(state.to_le());
-    }
+    unsafe { Ty::publish_task_completion(completion, &work.output, status); }
     status
 }

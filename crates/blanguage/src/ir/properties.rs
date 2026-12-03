@@ -603,6 +603,50 @@ pub(super) fn task_packet_loans<'a>(value: &'a Ty, data: &'a [u8], kind: TaskPac
     })
 }
 
+#[repr(C)]
+struct TaskCompletionWords { state: u32, extent: u32, payload: u32, success: u32, failed: u32 }
+const TASK_COMPLETION_WORDS: TaskCompletionWords = TaskCompletionWords {
+    state: Ty::TASK_COMPLETION_STATUS, extent: Ty::TASK_COMPLETION_EXTENT,
+    payload: Ty::TASK_COMPLETION_PAYLOAD, success: Ty::TASK_COMPLETION_SUCCESS,
+    failed: Ty::TASK_COMPLETION_FAILED,
+};
+
+#[repr(C)]
+struct TaskCompletionLayout {
+    paths: PathHost,
+    shape: unsafe extern "C" fn(*const c_void) -> TaskPayloadShape,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::initialize_task_completions"]
+    fn b_initialize_task_completions(layout: *const c_void, output: *mut u8,
+        words: TaskCompletionWords, host: TaskCompletionLayout) -> u32;
+    #[link_name = "codec.type_layout::clear_task_start"]
+    fn b_clear_task_start(output: *mut u8, bytes: usize);
+    #[link_name = "codec.type_layout::publish_task_start"]
+    fn b_publish_task_start(layout: *const c_void, output: *mut u8, success: u32, value: u64, host: PathHost);
+    #[link_name = "codec.type_layout::publish_task_completion"]
+    fn b_publish_task_completion(output: *mut u8, result: *const u8, count: usize,
+        error: *const c_void, words: TaskCompletionWords);
+}
+
+pub(super) unsafe fn initialize_task_completions(value: &Ty, output: *mut u8) -> bool {
+    let host = TaskCompletionLayout { paths: path_host(), shape: task_payload_shape };
+    unsafe { b_initialize_task_completions(address(value), output, TASK_COMPLETION_WORDS, host) != 0 }
+}
+
+pub(super) unsafe fn clear_task_start(value: &Ty, output: *mut u8) {
+    unsafe { b_clear_task_start(output, value.size as usize) }
+}
+
+pub(super) unsafe fn publish_task_start(value: &Ty, output: *mut u8, success: bool, payload: u64) {
+    unsafe { b_publish_task_start(address(value), output, u32::from(success), payload, path_host()) }
+}
+
+pub(super) unsafe fn publish_task_completion(output: *mut u8, result: &[u8], error: *const c_void) {
+    unsafe { b_publish_task_completion(output, result.as_ptr(), result.len(), error, TASK_COMPLETION_WORDS) }
+}
+
 pub(super) unsafe extern "C" fn layout_equal(left: *const c_void, right: *const c_void) -> u32 {
     u32::from(unsafe { *left.cast::<Ty>() == *right.cast::<Ty>() })
 }
