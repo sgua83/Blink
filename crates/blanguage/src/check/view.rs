@@ -524,6 +524,10 @@ impl BorrowEdgeGroup {
         (self.tree.cast(), self.stride)
     }
 
+    pub(super) fn condition_offset(&self) -> usize {
+        self.condition
+    }
+
     fn writable<K: BorrowEdgeKey>(edges: &mut Edges<K>) -> Self {
         EdgeTree::<K>::group_mut(&mut edges.0.tree)
     }

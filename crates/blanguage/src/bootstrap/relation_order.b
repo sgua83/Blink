@@ -543,12 +543,57 @@ extern "C" usize prune_identity_feedback(address graph,address edges,usize count
     return retained;
 }
 
-bool round_unchanged(address context, usize count, u32 paths, RoundHost host) on cpu
-    requires nonzero(host.equivalent)
+struct RoundPathPair { address before; address after; };
+struct RoundPaths { address pairs; usize count; usize capacity; };
+
+void add_round_path(inout RoundPaths paths, RoundPathPair pair) on cpu {
+    if (paths.count == paths.capacity) {
+        paths.capacity = paths.capacity == 0u64 ? 8u64 : paths.capacity * 2u64;
+        paths.pairs = realloc(paths.pairs,paths.capacity * size_of<RoundPathPair>());
+        if (paths.pairs == address()) { abort(); }
+    }
+    unsafe_position<RoundPathPair>(cell(paths.pairs,paths.count,size_of<RoundPathPair>())) = pair;
+    paths.count += 1u64;
+}
+
+bool collect_round_paths(RoundEdges edges, inout RoundPaths paths, RoundHost host) on cpu
+    requires nonzero(host.same_source)
 {
+    if (edges.before == edges.after) { return true; }
+    let count = unsafe_position<OrderedTree>(edges.before).count;
+    if (count != unsafe_position<OrderedTree>(edges.after).count) { return false; }
+    FactCursor before = ordered_tree_cursor(edges.before,edges.stride);
+    FactCursor after = ordered_tree_cursor(edges.after,edges.stride);
     usize index = 0u64;
     while (index < count) {
-        if (host.equivalent(context,index,paths) == 0) { return false; }
+        let left = ordered_tree_step(edges.before,edges.stride,address_of(before),0);
+        let right = ordered_tree_step(edges.after,edges.stride,address_of(after),0);
+        if (host.same_source(left,right) == 0) { return false; }
+        let before_path = cell(left,edges.condition,1u64);
+        let after_path = cell(right,edges.condition,1u64);
+        if (unsafe_position<address>(before_path) != unsafe_position<address>(after_path)) {
+            add_round_path(paths,RoundPathPair(before_path,after_path));
+        }
+        index += 1u64;
+    }
+    return true;
+}
+
+bool round_unchanged(address context, usize count, inout RoundPaths paths, RoundHost host) on cpu
+    requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
+{
+    paths.count = 0u64;
+    usize index = 0u64;
+    while (index < count) {
+        if (!collect_round_paths(host.edges(context,index),paths,host)) { return false; }
+        index += 1u64;
+    }
+
+    // Each pair borrows the same immutable feedback snapshot until the round returns.
+    index = 0u64;
+    while (index < paths.count) {
+        let pair = unsafe_position<RoundPathPair>(cell(paths.pairs,index,size_of<RoundPathPair>()));
+        if (host.equivalent_path(pair.before,pair.after) == 0) { return false; }
         index += 1u64;
     }
     return true;
@@ -556,8 +601,10 @@ bool round_unchanged(address context, usize count, u32 paths, RoundHost host) on
 
 extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHost host) on cpu
     requires nonzero(host.evaluate) requires nonzero(host.observe)
-    requires nonzero(host.equivalent) requires nonzero(host.forget) requires nonzero(host.advance)
+    requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
+    requires nonzero(host.forget) requires nonzero(host.advance)
 {
+    RoundPaths paths = RoundPaths(address(),0u64,0u64);
     bool initial = true;
     while (true) {
         usize index = initial ? 0u64 : schedule.stable;
@@ -579,7 +626,8 @@ extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHos
         }
 
         host.observe(context);
-        if (round_unchanged(context,active,0,host) && round_unchanged(context,active,1,host)) {
+        if (round_unchanged(context,active,paths,host)) {
+            free(paths.pairs);
             return;
         }
 

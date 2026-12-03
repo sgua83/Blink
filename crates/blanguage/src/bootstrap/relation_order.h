@@ -94,17 +94,21 @@ struct RoundSchedule {
     WalkSlice inputs;
 };
 
+struct RoundEdges { address before; address after; usize stride; usize condition; };
 struct RoundHost {
     cfn<void,address,usize,u32> evaluate;
     cfn<void,address> observe;
-    cfn<u32,address,usize,u32> equivalent;
+    cfn<RoundEdges,address,usize> edges;
+    cfn<u32,address,address> same_source;
+    cfn<u32,address,address> equivalent_path;
     cfn<void,address,usize> forget;
     cfn<void,address> advance;
 };
 
 extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHost host) on cpu
     requires nonzero(host.evaluate) requires nonzero(host.observe)
-    requires nonzero(host.equivalent) requires nonzero(host.forget) requires nonzero(host.advance);
+    requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
+    requires nonzero(host.forget) requires nonzero(host.advance);
 
 struct RelationSelection {
     WalkSlice nodes;

@@ -2220,10 +2220,20 @@ struct RoundSchedule {
 }
 
 #[repr(C)]
+struct RoundEdges {
+    before: Borrowed,
+    after: Borrowed,
+    stride: usize,
+    condition: usize,
+}
+
+#[repr(C)]
 struct RoundHost {
     evaluate: unsafe extern "C" fn(Slot, usize, u32),
     observe: unsafe extern "C" fn(Slot),
-    equivalent: unsafe extern "C" fn(Slot, usize, u32) -> u32,
+    edges: unsafe extern "C" fn(Slot, usize) -> RoundEdges,
+    same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+    equivalent_path: unsafe extern "C" fn(&bounds::Clause, &bounds::Clause) -> u32,
     forget: unsafe extern "C" fn(Slot, usize),
     advance: unsafe extern "C" fn(Slot),
 }
@@ -2253,7 +2263,8 @@ impl RelationSolve<'_, '_> {
         };
         let host = RoundHost {
             evaluate: Self::evaluate, observe: Self::observe,
-            equivalent: Self::equivalent, forget: Self::forget, advance: Self::advance,
+            edges: Self::edges, same_source: Self::same_source, equivalent_path: Self::equivalent_path,
+            forget: Self::forget, advance: Self::advance,
         };
         unsafe { solve_relation(ptr::from_mut(self).cast(), schedule, host) };
     }
@@ -2320,15 +2331,23 @@ impl RelationSolve<'_, '_> {
         }
     }
 
-    unsafe extern "C" fn equivalent(context: Slot, index: usize, paths: u32) -> u32 {
+    unsafe extern "C" fn edges(context: Slot, index: usize) -> RoundEdges {
         let solve = unsafe { &*context.cast::<Self>() };
         let (id, value) = &solve.next[index];
-        let before = &solve.variables[id].sources;
-        u32::from(if paths == 0 {
-            value.sources.same_sources(before)
-        } else {
-            value.sources.equivalent_paths(before)
-        })
+        let before = BorrowEdgeGroup::from(&solve.variables[id].sources);
+        let after = BorrowEdgeGroup::from(&value.sources);
+        let (tree, stride) = before.traversal();
+        RoundEdges {
+            before: tree, after: after.traversal().0, stride, condition: before.condition_offset(),
+        }
+    }
+
+    unsafe extern "C" fn same_source(left: Borrowed, right: Borrowed) -> u32 {
+        u32::from(unsafe { *left.cast::<Origin>() == *right.cast::<Origin>() })
+    }
+
+    unsafe extern "C" fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32 {
+        u32::from(right.equivalent(left))
     }
 
     unsafe extern "C" fn forget(context: Slot, id: usize) {
