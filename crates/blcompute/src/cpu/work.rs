@@ -1,6 +1,6 @@
 //! The native work queue borrows these exact bindings until Windows reports completion.
 use super::{CpuRangeTiming, RangeEntry, RangeWork};
-use std::{ffi::c_void, io, mem, ptr, sync::atomic::{AtomicUsize, Ordering}};
+use std::{ffi::c_void, io, mem, ptr};
 
 type WorkEntry = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
 type ObservedEntry = unsafe extern "C" fn(
@@ -37,9 +37,6 @@ struct RangeInput {
     parameter_words: usize,
     context: *const c_void,
     observed_entry: Option<ObservedEntry>,
-    cursor: *const AtomicUsize,
-    memory_failures: *const AtomicUsize,
-    add: unsafe extern "C" fn(*const AtomicUsize, usize) -> usize,
 }
 
 #[repr(C)]
@@ -90,11 +87,6 @@ pub(super) fn plan(count: u32, workers: usize, width: u32) -> RangePlan {
     unsafe { plan_ranges(count, workers as u32, width) }
 }
 
-unsafe extern "C" fn add(counter: *const AtomicUsize, amount: usize) -> usize {
-    // The C interface carries a raw pointer to the single initialized atomic word.
-    unsafe { &*counter }.fetch_add(amount, Ordering::Relaxed)
-}
-
 unsafe extern "C" fn observed(
     context: *const c_void,
     buffers: *const super::BufferAddress,
@@ -112,8 +104,6 @@ unsafe extern "C" fn observed(
 pub(super) unsafe fn run(
     work: &mut RangeWork<'_>, errors: *mut *mut c_void, timing: Option<*mut CpuRangeTiming>,
 ) -> RangeCompletion {
-    let cursor = AtomicUsize::new(0);
-    let memory_failures = AtomicUsize::new(0);
     work.timing = timing;
     let observed_entry = (work.frame.is_some() || timing.is_some()).then_some(observed as ObservedEntry);
     let completion = unsafe {
@@ -131,9 +121,6 @@ pub(super) unsafe fn run(
             parameter_words: work.range_parameter_words,
             context: ptr::from_ref(work).cast(),
             observed_entry,
-            cursor: &cursor,
-            memory_failures: &memory_failures,
-            add,
         })
     };
     work.timing = None;

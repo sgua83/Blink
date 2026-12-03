@@ -36,22 +36,24 @@ extern "C" RangePlan plan_ranges(u32 count, u32 workers, u32 width) on cpu
 }
 
 struct BufferSlot { address data; u64 stride; };
+struct RangeState { RangeInput input; u64 cursor; u64 memory_failures; };
 
 address offset_at(address start, u64 bytes) on cpu {
     return unsafe_address(address_bits(start) + bytes);
 }
 
-void skip_ranges(RangeInput input, u64 first) on cpu requires nonzero(input.add) {
-    input.add(input.memory_failures, 1u64);
+void skip_ranges(RangeInput input, u64 first, address cursor, address memory_failures) on cpu {
+    atomic_add(unsafe_position<atomic<u64>>(memory_failures), 1u64, relaxed);
     u64 range = first;
     while (range < input.plan.ranges) {
         unsafe_position<address>(offset_at(input.errors, range * 8u64)) = address();
-        range = input.add(input.cursor, 1u64);
+        range = atomic_add(unsafe_position<atomic<u64>>(cursor),1u64,relaxed);
     }
 }
 
-void execute_worker(RangeInput input) on cpu requires nonzero(input.entry) requires nonzero(input.add) {
-    u64 range = input.add(input.cursor, 1u64);
+void execute_worker(RangeInput input, address cursor, address memory_failures) on cpu
+    requires nonzero(input.entry) {
+    u64 range = atomic_add(unsafe_position<atomic<u64>>(cursor),1u64,relaxed);
     if (range >= input.plan.ranges) { return; }
 
     u64 uniform_bytes = input.frame_words * 4u64;
@@ -66,7 +68,7 @@ void execute_worker(RangeInput input) on cpu requires nonzero(input.entry) requi
     if (bytes != 0u64) {
         scratch = HeapAlloc(GetProcessHeap(), 0, bytes);
         if (address_bits(scratch) == 0u64) {
-            skip_ranges(input, range);
+            skip_ranges(input, range, cursor, memory_failures);
             return;
         }
         if (uniform_bytes != 0u64) {
@@ -96,23 +98,25 @@ void execute_worker(RangeInput input) on cpu requires nonzero(input.entry) requi
             failure = input.entry(buffers, uniforms, u32(end), u32(begin), output);
         }
         unsafe_position<address>(offset_at(input.errors, range * 8u64)) = failure;
-        range = input.add(input.cursor, 1u64);
+        range = atomic_add(unsafe_position<atomic<u64>>(cursor),1u64,relaxed);
     }
     if (address_bits(scratch) != 0u64) { HeapFree(GetProcessHeap(), 0, scratch); }
 }
 
 extern "C" void range_callback(address instance, address context, address work) on cpu {
-    RangeInput input = unsafe_position<RangeInput>(context);
-    if (input.entry != cfn<address,address,address,u32,u32,address>()
-        && input.add != cfn<u64,address,u64>()) {
-        execute_worker(input);
+    RangeInput input = unsafe_position<RangeState>(context).input;
+    if (input.entry != cfn<address,address,address,u32,u32,address>()) {
+        address cursor = address_of(unsafe_position<RangeState>(context).cursor);
+        address memory_failures = address_of(unsafe_position<RangeState>(context).memory_failures);
+        execute_worker(input, cursor, memory_failures);
     }
 }
 
 extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
-    requires nonzero(input.entry) requires nonzero(input.add) {
+    requires nonzero(input.entry) {
     if (input.plan.ranges == 0u64) { return RangeCompletion(0, 1); }
-    CreatedWork work = open_work(c_function(range_callback), address_of(input));
+    RangeState state = RangeState(input,0u64,0u64);
+    CreatedWork work = open_work(c_function(range_callback), address_of(state));
     if (work.work == handle()) { return RangeCompletion(work.error, 0); }
     u64 submitted = 0u64;
     while (submitted < input.plan.submissions) {
@@ -120,7 +124,7 @@ extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
         submitted += 1u64;
     }
     complete_work(work.work);
-    // All writers to the failure word have joined. The caller still holds it.
-    u32 error = unsafe_position<u64>(input.memory_failures) == 0u64 ? 0 : 8;
+    // The join ends every callback's access to the counters before the frame is read or released.
+    u32 error = state.memory_failures == 0u64 ? 0 : 8;
     return RangeCompletion(error, 1);
 }
