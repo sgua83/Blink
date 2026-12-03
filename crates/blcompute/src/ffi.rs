@@ -117,14 +117,8 @@ impl LibraryProgram {
 
 // Each pointer covers the corresponding declared fields of these records.
 unsafe fn copy_fields(layout: &BufferLayout, records: usize, source: *const u8, target: *mut u8) {
-    for record in 0..records {
-        for &(scalar, offset) in &layout.ty.components {
-            let byte = record * layout.stride as usize + offset as usize;
-            unsafe {
-                std::ptr::copy_nonoverlapping(source.add(byte), target.add(byte), scalar.size() as usize);
-            }
-        }
-    }
+    let fields = PackedValueLayout::new(&layout.ty.components);
+    unsafe { copy_record_fields(source, target, records, layout.stride as usize, fields) };
 }
 
 #[repr(C)]
@@ -137,9 +131,21 @@ struct PackedValueLayout {
     field: unsafe extern "C" fn(*const c_void, usize) -> PackedValueField,
 }
 
+impl PackedValueLayout {
+    fn new(fields: &[(Scalar, u32)]) -> Self {
+        unsafe extern "C" fn field(fields: *const c_void, index: usize) -> PackedValueField {
+            let (scalar, offset) = unsafe { *fields.cast::<(Scalar, u32)>().add(index) };
+            PackedValueField { scalar: scalar as u32, offset }
+        }
+        Self { fields: fields.as_ptr().cast(), count: fields.len(), field }
+    }
+}
+
 unsafe extern "C" {
     #[link_name = "codec.type_layout::encode_packed_uniform"]
     fn encode_packed_uniform(data: *const c_void, layout: PackedValueLayout, output: *mut Value);
+    #[link_name = "codec.type_layout::copy_record_fields"]
+    fn copy_record_fields(source: *const u8, target: *mut u8, records: usize, stride: usize, layout: PackedValueLayout);
 }
 
 /// 将一个已打包 uniform 的真实字段转换为原生 Rust 调用参数，跳过布局填充。
@@ -147,13 +153,9 @@ unsafe extern "C" {
 /// # Safety
 /// data 指向生成接口所声明的、字段已初始化的 uniform 类型。
 pub unsafe fn uniform_values(data: *const c_void, ty: &blanguage::ir::Ty) -> Vec<Value> {
-    unsafe extern "C" fn field(fields: *const c_void, index: usize) -> PackedValueField {
-        let (scalar, offset) = unsafe { *fields.cast::<(Scalar, u32)>().add(index) };
-        PackedValueField { scalar: scalar as u32, offset }
-    }
     let fields = &ty.components;
     let mut values = Vec::with_capacity(fields.len());
-    let layout = PackedValueLayout { fields: fields.as_ptr().cast(), count: fields.len(), field };
+    let layout = PackedValueLayout::new(fields);
     unsafe {
         encode_packed_uniform(data, layout, values.as_mut_ptr());
         values.set_len(fields.len());

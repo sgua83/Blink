@@ -1109,6 +1109,28 @@ extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, ad
     }
 }
 
+extern "C" void copy_record_fields(address source, address target, usize records, usize stride,
+    PackedValueLayout layout) on cpu requires nonzero(layout.field) {
+    if (records == 0u64) { return; }
+    usize index = 0u64;
+    while (index < layout.count) {
+        let field = layout.field(layout.fields, index);
+        let width = scalar_storage_bits(field.scalar) / 8;
+        usize record = 0u64;
+        while (record < records) {
+            let position = record * stride + u64(field.offset);
+            for (byte in 0..width) {
+                let offset = position + u64(byte);
+                let input = unsafe_address(address_bits(source) + offset);
+                let output = unsafe_address(address_bits(target) + offset);
+                unsafe_position<u8>(output) = unsafe_position<u8>(input);
+            }
+            record += 1u64;
+        }
+        index += 1u64;
+    }
+}
+
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu {
     usize index = offset / 4u64;
     let word = execution_argument_word(words, index);

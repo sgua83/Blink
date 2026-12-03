@@ -265,6 +265,8 @@ struct PackedValueLayout {
 extern "C" ExecutionArgumentScalar read_execution_value(address value) on cpu;
 extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, address output) on cpu
     requires nonzero(layout.field);
+extern "C" void copy_record_fields(address source, address target, usize records, usize stride,
+    PackedValueLayout layout) on cpu requires nonzero(layout.field);
 struct LengthPair { u64 left; u64 right; };
 struct ExecutionArgumentHost {
     cfn<address,address,usize> allocate;
