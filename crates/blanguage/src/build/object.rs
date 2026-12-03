@@ -102,14 +102,15 @@ pub(super) enum PreparedObject {
 }
 pub(super) struct ModuleEmission {
     pub(super) contract: crate::module::ModuleContract,
-    emission: Cell<Option<(crate::module::ModuleCode, Vec<u8>)>>,
+    emission: Cell<Option<(crate::module::ModuleBody, Vec<u8>)>>,
     artifact: PathBuf,
     replace_existing: bool,
 }
 impl ModuleEmission {
     // The direct caller and the graph's emission job each take this payload once.
     pub(super) unsafe fn emit(&self, worker: &crate::compiler::Worker) -> Result<ObjectCompilation> {
-        let (code, manifest) = unsafe { self.emission.take().unwrap_unchecked() };
+        let (body, manifest) = unsafe { self.emission.take().unwrap_unchecked() };
+        let code = body.prepare(worker)?;
         let object = self.contract.emit(&code, worker).map_err(error)?;
         drop(code);
         let bytes = object.build_bytes(&manifest).map_err(error)?;
@@ -231,18 +232,18 @@ pub(super) fn build_declared(
             let (object, native) = match kind {
                 ObjectKind::Module(_) => {
                     let interface = interface.unwrap_or_else(|| crate::module::ModuleInterface::declared(definitions, &module));
-                    let module = unsafe {
+                    let (contract, body) = unsafe {
                         world.run(crate::check::compile_native_module(&world, &module, requests, imported, interface))
                     }?;
                     let direct = world.build_declarations.as_ref().unwrap().borrow();
                     let declarations = super::used_declarations(&world, &direct);
                     let imports = identity::references(definitions, imported,
-                        module.contract.definitions.imports.keys(), declarations.iter());
+                        contract.definitions.imports.keys(), declarations.iter());
                     let manifest = identity::encode(&source, &imports, None, &declarations);
                     return Ok(ArtifactProduct {
                         value: PreparedObject::Module(Box::new(ModuleEmission {
-                            contract: module.contract,
-                            emission: Cell::new(Some((module.code, manifest))),
+                            contract,
+                            emission: Cell::new(Some((body, manifest))),
                             artifact: artifact.clone(),
                             replace_existing,
                         })),

@@ -157,6 +157,12 @@ pub(crate) struct ModuleContract {
     pub(crate) requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
     pub(crate) definitions: Arc<ContractDefinitions>,
 }
+pub(crate) struct ModuleBody {
+    pub(crate) functions: Vec<FunctionBody>,
+    pub(crate) resources: Resources,
+    pub(crate) unframed: std::collections::BTreeSet<String>,
+}
+
 pub(crate) struct ModuleCode {
     pub(crate) functions: Vec<FunctionBody>,
     pub(crate) resources: Option<Resources>,
@@ -222,7 +228,12 @@ impl crate::Compiler {
             let imported = (!imports.modules.is_empty()).then_some(&imports);
             let (world, entry, requests) = crate::read_world(path, module_root, imported, instances, worker, None, None)?;
             let interface = ModuleInterface::declared(&world.declarations, &entry);
-            unsafe { world.run(crate::check::compile_native_module(&world, &entry, requests, imported, interface)) }
+            let (contract, body) = unsafe {
+                world.run(crate::check::compile_native_module(&world, &entry, requests, imported, interface))
+            }?;
+            drop(world);
+            let code = body.prepare(worker).map_err(|error| crate::compiler::diagnostic(path, error))?;
+            Ok(Module { compiler: worker.compiler().clone(), contract, code })
         })
     }
 }

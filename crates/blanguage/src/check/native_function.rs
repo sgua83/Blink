@@ -2382,30 +2382,49 @@ fn resolve_residencies(
     }
     Ok(())
 }
-pub(super) fn calls(code: &mut [Inst], visit: &mut impl FnMut(&mut Call)) {
-    for inst in code {
-        match &mut (inst).kind {
-            InstKind::Call(call) => visit(call),
-            InstKind::Scope(body) | InstKind::Cleanup{body,..} => calls(body, visit),
+pub(super) fn calls<F: FnMut(&mut Call)>(code: &mut [Inst], visit: &mut F) {
+    use crate::ir::dataflow::Span;
+
+    #[repr(C)]
+    struct Fields { first: Span, second: Span, call: *mut Call }
+
+    unsafe extern "C-unwind" {
+        #[link_name = "codec.ir_dataflow::visit_mutable_calls"]
+        fn visit_mutable_calls(code: Span, fields: unsafe extern "C" fn(*mut Inst) -> Fields,
+            context: *mut c_void, visit: unsafe extern "C-unwind" fn(*mut c_void, *mut Call));
+    }
+
+    unsafe extern "C" fn fields(position: *mut Inst) -> Fields {
+        let mut output = Fields { first: Span::EMPTY, second: Span::EMPTY, call: ptr::null_mut() };
+        // Nested spans must retain the exclusive loan of the original IR.
+        match unsafe { &mut (*position).kind } {
+            InstKind::Call(call) => output.call = ptr::from_mut(call),
+            InstKind::Scope(body) | InstKind::Cleanup { body, .. } => output.first = Span::mutable(body),
             InstKind::If { yes, no, .. } => {
-                calls(yes, visit);
-                calls(no, visit);
+                output.first = Span::mutable(yes);
+                output.second = Span::mutable(no);
             }
-            InstKind::Loop {
-                condition, body, ..
-            } => {
-                calls(condition, visit);
-                calls(body, visit);
+            InstKind::Loop { condition, body, .. } => {
+                output.first = Span::mutable(condition);
+                output.second = Span::mutable(body);
             }
             _ => {}
         }
+        output
     }
+
+    unsafe extern "C-unwind" fn visit_call<F: FnMut(&mut Call)>(context: *mut c_void, call: *mut Call) {
+        unsafe { (&mut *context.cast::<F>())(&mut *call) };
+    }
+
+    unsafe { visit_mutable_calls(Span::mutable(code), fields, ptr::from_mut(visit).cast(), visit_call::<F>); }
 }
 pub(super) struct Finalized {
     pub functions: Vec<FunctionBody>,
     pub imports: BTreeMap<String, Vec<u8>>,
     pub exports: BTreeMap<String, Vec<u8>>,
     pub resources: crate::application::Resources,
+    unframed: BTreeSet<String>,
 }
 // The original call keeps its actual Frame binding only until the same module's
 // Dataset contract closes. No function body or resource graph is reconstructed.
@@ -2853,6 +2872,39 @@ fn resolve_range_views(
     Ok(())
 }
 
+fn prune_frames(body: &mut ValueCode, unframed: &BTreeSet<String>) {
+    calls(&mut body.code, &mut |call| {
+        if matches!(&call.target, CallTarget::Defined(name) if unframed.contains(name)) {
+            call.arguments.remove(0);
+        }
+    });
+}
+
+fn prepare_function(function: &mut FunctionBody, unframed: &BTreeSet<String>) {
+    prune_frames(&mut function.body, unframed);
+    if unframed.contains(&function.name) {
+        function.parameters.remove(0);
+        function.body.inputs.drain(..2);
+        GeneratedOrigin::remove_input_prefix(&mut function.body.generated_origin, 2);
+    }
+    crate::optimize::value_code(&mut function.body);
+}
+
+impl crate::module::ModuleBody {
+    pub(crate) fn prepare(mut self, worker: &crate::compiler::Worker) -> std::io::Result<crate::module::ModuleCode> {
+        let unframed = &self.unframed;
+        crate::parallel::try_map(worker, &mut self.functions, |_| (), |_, function| {
+            prepare_function(function, unframed);
+            Ok::<_, std::convert::Infallible>(())
+        }).map_err(|error| match error {
+            crate::parallel::Error::Resource(error) => error,
+            crate::parallel::Error::Work(error) => match error {},
+        })?;
+        let resources = application::module_resources(&mut self.functions, self.resources);
+        Ok(crate::module::ModuleCode { functions: self.functions, resources })
+    }
+}
+
 async fn finalize(
     world:&World,
     mut module: Module,
@@ -2922,15 +2974,8 @@ async fn finalize(
     let unframed = units.iter()
         .filter(|(name, unit)| unit.function.is_some() && !frame.contains(*name))
         .map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
-    fn prune(body: &mut ValueCode, unframed: &BTreeSet<String>) {
-        calls(&mut body.code, &mut |call| {
-            if matches!(&call.target,CallTarget::Defined(name) if unframed.contains(name)) {
-                call.arguments.remove(0);
-            }
-        });
-    }
     if let Some((body,_)) = &mut root {
-        prune(body, &unframed);
+        prune_frames(body, &unframed);
         unsafe { world.call(lower_failure_calls(world,body,None,&fallible,None)).await }?;
     }
     let mut result = Finalized {
@@ -2938,23 +2983,22 @@ async fn finalize(
         imports,
         exports,
         resources,
+        unframed,
     };
-    for (name, mut unit) in units {
-        let local = unit.function.is_some() && owner.is_none_or(|owner| unit.module == owner);
-        if local {
-            let mut function = unit.function.take().unwrap();
-            prune(&mut function.body, &unframed);
-            function.fallible=fallible.contains(&name);
-            if !frame.contains(&name) {
-                function.parameters.remove(0);
-                function.body.inputs.drain(..2);
-                GeneratedOrigin::remove_input_prefix(&mut function.body.generated_origin, 2);
-            }
-            crate::optimize::value_code(&mut function.body);
+    for (name, unit) in units {
+        if let Some(mut function) = unit.function
+            && owner.is_none_or(|owner| unit.module == owner)
+        {
+            function.fallible = unit.contract.fallible;
             result.functions.push(function);
             if owner.is_some() {
                 result.exports.entry(name).or_default();
             }
+        }
+    }
+    if owner.is_none() {
+        for function in &mut result.functions {
+            prepare_function(function, &result.unframed);
         }
     }
     Ok(result)
@@ -3069,7 +3113,7 @@ pub(crate) async fn compile_module(
     requests: crate::ExportRequests<'_>,
     imported: Option<&crate::module::Imports>,
     interface: crate::module::ModuleInterface,
-) -> Result<crate::module::Module> {
+) -> Result<(crate::module::ModuleContract, crate::module::ModuleBody)> {
     let interrupted = InterruptedUnits::default();
     let mut functions = Module::default();
     functions.interrupted_units = Some(interrupted.clone());
@@ -3147,18 +3191,18 @@ pub(crate) async fn compile_module(
     }
     resolve_module_views(world, &mut functions, &prepared)?;
     let finalized = unsafe { world.call(finalize(world, functions, roots, None, Some(entry), &mut [])).await }?;
-    let mut functions = finalized.functions;
-    let resources = application::module_resources(&mut functions, finalized.resources);
-    Ok(crate::module::Module {
-        compiler: world.worker.compiler().clone(),
-        contract: crate::module::ModuleContract {
-            name: entry.into(),
-            header: interface.header,
-            requirements: interface.requirements,
-            definitions: Arc::new(crate::module::ContractDefinitions::new(finalized.imports, finalized.exports)),
-        },
-        code: crate::module::ModuleCode { functions, resources },
-    })
+    let contract = crate::module::ModuleContract {
+        name: entry.into(),
+        header: interface.header,
+        requirements: interface.requirements,
+        definitions: Arc::new(crate::module::ContractDefinitions::new(finalized.imports, finalized.exports)),
+    };
+    let body = crate::module::ModuleBody {
+        functions: finalized.functions,
+        resources: finalized.resources,
+        unframed: finalized.unframed,
+    };
+    Ok((contract, body))
 }
 
 async fn ensure_domain<'a>(
