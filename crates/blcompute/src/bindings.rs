@@ -304,17 +304,11 @@ impl<'a, D: DomainStorage, T> RelationTargets<'a, D, T> {
     }
 }
 
-struct ArgumentField {
+#[repr(C)]
+struct FrameInputField {
     binding: usize,
     start: u32,
-    end: u64,
-}
-
-impl ArgumentField {
-    fn project(&self, offset: u32, width: u32) -> Option<(usize, u32)> {
-        (offset >= self.start && u64::from(offset) + u64::from(width) <= self.end)
-            .then(|| (self.binding, offset - self.start))
-    }
+    bytes: u32,
 }
 
 impl<D> From<Vec<D>> for DomainBindings<D> {
@@ -583,6 +577,83 @@ unsafe extern "C" fn deliver_domain_storage<D: DomainStorage>(
     1
 }
 
+struct FrameInputProjection<'a, 'b, D> {
+    domains: &'a [DomainRelation],
+    targets: &'a RelationTargets<'b, D, FrameInputField>,
+    slots: StorageSlots<'b>,
+    seen: Vec<u64>,
+    counts: Vec<u64>,
+    result: Vec<DomainRelation>,
+}
+
+#[repr(C)]
+struct FrameInputRange {
+    fact: DomainRangeFact,
+    width: u32,
+}
+
+#[repr(C)]
+struct FrameInputHost {
+    context: *mut std::ffi::c_void,
+    source: unsafe extern "C" fn(DomainAddress, usize) -> usize,
+    fields: unsafe extern "C" fn(DomainAddress, usize) -> DomainRemapSpan,
+    prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
+    range: unsafe extern "C" fn(DomainAddress, usize) -> FrameInputRange,
+    interval: unsafe extern "C" fn(DomainAddress, usize) -> DomainInterval,
+    allocate: unsafe extern "C" fn(*mut std::ffi::c_void, usize, u32) -> *mut u64,
+    add_prefix: unsafe extern "C" fn(*mut std::ffi::c_void, DomainPrefix),
+    add_range: unsafe extern "C" fn(*mut std::ffi::c_void, usize, DomainOutputLocation),
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::project_frame_input_facts"]
+    fn project_frame_input_facts(count: usize, writes: StageWriteHost, host: FrameInputHost);
+}
+
+unsafe extern "C" fn projection_source<D: DomainStorage>(address: DomainAddress, original: usize) -> usize {
+    let input = unsafe { &*address.cast::<FrameInputProjection<'_, '_, D>>() };
+    input.slots.selected(original).and_then(|slot| input.targets.source(slot)).unwrap_or(usize::MAX)
+}
+
+unsafe extern "C" fn projection_fields<D>(address: DomainAddress, source: usize) -> DomainRemapSpan {
+    let input = unsafe { &*address.cast::<FrameInputProjection<'_, '_, D>>() };
+    let fields = &input.targets.positions[source];
+    DomainRemapSpan { data: fields.as_ptr().cast(), count: fields.len() }
+}
+
+unsafe extern "C" fn projection_prefix<D>(address: DomainAddress, index: usize) -> DomainPrefix {
+    let input = unsafe { &*address.cast::<FrameInputProjection<'_, '_, D>>() };
+    prefix_fact(&input.domains[index])
+}
+
+unsafe extern "C" fn projection_range<D>(address: DomainAddress, index: usize) -> FrameInputRange {
+    let input = unsafe { &*address.cast::<FrameInputProjection<'_, '_, D>>() };
+    let DomainRelation::Element(range) = &input.domains[index] else { unreachable!() };
+    FrameInputRange { fact: range.into(), width: range.scalar.size() }
+}
+
+unsafe extern "C" fn allocate_projection<D>(address: *mut std::ffi::c_void, count: usize, columns: u32) -> *mut u64 {
+    let input = unsafe { &mut *address.cast::<FrameInputProjection<'_, '_, D>>() };
+    let storage = if columns == 0 { &mut input.seen } else { &mut input.counts };
+    storage.resize(count, 0);
+    storage.as_mut_ptr()
+}
+
+unsafe extern "C" fn add_projection_prefix<D>(address: *mut std::ffi::c_void, prefix: DomainPrefix) {
+    let input = unsafe { &mut *address.cast::<FrameInputProjection<'_, '_, D>>() };
+    input.result.push(prefix.into());
+}
+
+unsafe extern "C" fn add_projection_range<D>(
+    address: *mut std::ffi::c_void, index: usize, location: DomainOutputLocation,
+) {
+    let input = unsafe { &mut *address.cast::<FrameInputProjection<'_, '_, D>>() };
+    let DomainRelation::Element(range) = &input.domains[index] else { unreachable!() };
+    input.result.push(DomainRelation::Element(ElementRange {
+        binding: location.binding, offset: location.offset, ..range.clone()
+    }));
+}
+
 /// Project initial private-frame facts that survive the first stage's writes.
 pub(crate) fn initial_frame_relations<D: DomainStorage>(
     datasets: &[D],
@@ -594,69 +665,23 @@ pub(crate) fn initial_frame_relations<D: DomainStorage>(
         return Vec::new();
     }
     let Some(first_stage) = program.stages().first() else { return Vec::new(); };
-    let writes = stage_write_host(&first_stage.write_regions);
-    let survives = |binding, offset, width| unsafe { !stage_write_overlaps(binding, 0, offset, width, writes) };
     let fields = program.buffers().iter().enumerate().map(|(binding, buffer)| {
         let (source, start) = slots.location(binding);
-        (source, ArgumentField { binding, start, end: u64::from(start) + u64::from(buffer.ty.size) })
+        (source, FrameInputField { binding, start, bytes: buffer.ty.size })
     });
     let targets = RelationTargets::new(datasets, program.buffers().len(), fields);
-    let source = |original| slots.selected(original).and_then(|slot| targets.source(slot));
-    let mut prefixes = BTreeSet::new();
-    let mut elements = BTreeSet::new();
-    let mut remaining_counts = Vec::new();
-    let mut result = Vec::new();
-    for relation in domains {
-        let Some(domain_source) = source(relation.domain()) else { continue; };
-        match relation {
-            DomainRelation::Prefix { offset, bytes, count, .. } => {
-                let Some(count_source) = source(count.binding) else { continue; };
-                if !prefixes.insert((domain_source, *offset, *bytes, count_source, count.word)) {
-                    continue;
-                }
-                let mut domains = targets.positions[domain_source].iter()
-                    .filter_map(|field| field.project(*offset, *bytes));
-                let Some(first_domain) = domains.next() else { continue; };
-                let mut count_fields = targets.positions[count_source].iter()
-                    .filter_map(|field| field.project(count.word, 4))
-                    .filter(|&(binding, word)| survives(binding, word, 4));
-                let Some(first_count) = count_fields.next() else { continue; };
-                let pair = |(domain, offset), (binding, word)| DomainRelation::Prefix {
-                    domain, offset, bytes: *bytes, count: PrefixCount { binding, word },
-                };
-                result.push(pair(first_domain, first_count));
-                let Some(second_domain) = domains.next() else {
-                    result.extend(count_fields.map(|count| pair(first_domain, count)));
-                    continue;
-                };
-                remaining_counts.clear();
-                for count in count_fields {
-                    result.push(pair(first_domain, count));
-                    remaining_counts.push(count);
-                }
-                for domain in std::iter::once(second_domain).chain(domains) {
-                    result.push(pair(domain, first_count));
-                    result.extend(remaining_counts.iter().map(|&count| pair(domain, count)));
-                }
-            },
-            DomainRelation::Element(range) => {
-                // Compare the original interval storage before cloning a receiving field's fact.
-                let key = (domain_source, range.offset, range.scalar, range.intervals.as_slice(), range.known_bits);
-                if !elements.insert(key) {
-                    continue;
-                }
-                let width = range.scalar.size();
-                let fields = targets.positions[domain_source].iter()
-                    .filter_map(|field| field.project(range.offset, width))
-                    .filter(|&(binding, offset)| survives(binding, offset, width));
-                for (binding, offset) in fields {
-                    result.push(DomainRelation::Element(ElementRange { binding, offset, ..range.clone() }));
-                }
-            }
-        }
-    }
-    result.sort_unstable();
-    result
+    let mut input = FrameInputProjection {
+        domains, targets: &targets, slots, seen: Vec::new(), counts: Vec::new(), result: Vec::new(),
+    };
+    let host = FrameInputHost {
+        context: std::ptr::from_mut(&mut input).cast(), source: projection_source::<D>,
+        fields: projection_fields::<D>, prefix: projection_prefix::<D>, range: projection_range::<D>,
+        interval: domain_interval, allocate: allocate_projection::<D>, add_prefix: add_projection_prefix::<D>,
+        add_range: add_projection_range::<D>,
+    };
+    unsafe { project_frame_input_facts(domains.len(), stage_write_host(&first_stage.write_regions), host); }
+    input.result.sort_unstable();
+    input.result
 }
 
 pub(crate) fn produce(
@@ -814,10 +839,7 @@ unsafe extern "C" fn output_known<S, B, C>(address: DomainAddress, index: usize)
 
 unsafe extern "C" fn append_prefix<S, B, C>(address: *mut std::ffi::c_void, prefix: DomainPrefix) {
     let input = unsafe { &mut *address.cast::<DomainPublicationInput<'_, S, B, C>>() };
-    input.domains.push(DomainRelation::Prefix {
-        domain: prefix.domain, offset: prefix.start, bytes: prefix.bytes,
-        count: PrefixCount { binding: prefix.count_binding, word: prefix.word },
-    });
+    input.domains.push(prefix.into());
 }
 
 fn place_domain_range(
@@ -901,6 +923,15 @@ struct DomainPrefix {
     bytes: u32,
     word: u32,
     present: u32,
+}
+
+impl From<DomainPrefix> for DomainRelation {
+    fn from(prefix: DomainPrefix) -> Self {
+        Self::Prefix {
+            domain: prefix.domain, offset: prefix.start, bytes: prefix.bytes,
+            count: PrefixCount { binding: prefix.count_binding, word: prefix.word },
+        }
+    }
 }
 
 #[repr(C)]
@@ -1007,14 +1038,18 @@ unsafe extern "C" fn domain_prefix<F>(address: DomainAddress, index: usize) -> D
     prefix_view(&input.program.prefix_requirements()[index], |i| input.program.buffers()[i].ty.size)
 }
 
-unsafe extern "C" fn known_domain_prefix<F>(address: DomainAddress, index: usize) -> DomainPrefix {
-    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
-    match &input.relation[index] {
+fn prefix_fact(fact: &DomainRelation) -> DomainPrefix {
+    match fact {
         DomainRelation::Prefix { domain, offset, bytes, count } => DomainPrefix {
             domain: *domain, count_binding: count.binding, start: *offset, bytes: *bytes, word: count.word, present: 1,
         },
         DomainRelation::Element(_) => DomainPrefix::default(),
     }
+}
+
+unsafe extern "C" fn known_domain_prefix<F>(address: DomainAddress, index: usize) -> DomainPrefix {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    prefix_fact(&input.relation[index])
 }
 
 fn element_view(fact: &ElementFact) -> DomainElementRequirement {

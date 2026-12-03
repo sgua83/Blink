@@ -1882,3 +1882,169 @@ extern "C" void route_domain_relations(usize count, DomainRoutingHost host) on c
         index += 1u64;
     }
 }
+
+struct ProjectedFactKey { u64 hash; usize root; usize count_root; usize fact; u32 prefix; };
+struct ProjectedField { DomainOutputLocation location; usize next; u32 present; };
+
+u64 frame_fact_hash(u64 hash, u64 value) on cpu {
+    return (hash ^ value) * 0x100000001b3u64;
+}
+
+u64 frame_range_hash(u64 hash, DomainRangeFact range, FrameInputHost host) on cpu requires nonzero(host.interval) {
+    u64 result = frame_fact_hash(frame_fact_hash(hash, u64(range.offset)), u64(range.scalar));
+    result = frame_fact_hash(frame_fact_hash(result, range.mask), range.value);
+    usize index = 0u64;
+    while (index < range.count) {
+        let interval = host.interval(range.intervals, index);
+        result = frame_fact_hash(frame_fact_hash(result, interval.lower), interval.upper);
+        index += 1u64;
+    }
+    return result;
+}
+
+bool same_frame_range(DomainRangeFact left, DomainRangeFact right, FrameInputHost host) on cpu requires nonzero(host.interval) {
+    if (left.offset != right.offset || left.scalar != right.scalar || left.mask != right.mask
+        || left.value != right.value || left.count != right.count) { return false; }
+    usize index = 0u64;
+    while (index < left.count) {
+        let a = host.interval(left.intervals, index);
+        let b = host.interval(right.intervals, index);
+        if (a.lower != b.lower || a.upper != b.upper) { return false; }
+        index += 1u64;
+    }
+    return true;
+}
+
+bool remember_frame_fact(address table, usize slots, ProjectedFactKey key, FrameInputHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    let mask = slots - 1u64;
+    usize index = (key.hash ^ (key.hash >> 32u64)) & mask;
+    while (true) {
+        let position = unsafe_address(address_bits(table) + index * size_of<ProjectedFactKey>());
+        let stored = unsafe_position<ProjectedFactKey>(position);
+        if (stored.fact == 0u64) {
+            unsafe_position<ProjectedFactKey>(position) = key;
+            return true;
+        }
+        if (stored.hash == key.hash && stored.root == key.root && stored.count_root == key.count_root
+            && stored.prefix == key.prefix) {
+            if (key.prefix != 0) {
+                let a = host.prefix(host.context, key.fact - 1u64);
+                let b = host.prefix(host.context, stored.fact - 1u64);
+                if (a.start == b.start && a.bytes == b.bytes && a.word == b.word) { return false; }
+            } else if (same_frame_range(host.range(host.context, key.fact - 1u64).fact,
+                                        host.range(host.context, stored.fact - 1u64).fact, host)) { return false; }
+        }
+        index = (index + 1u64) & mask;
+    }
+}
+
+ProjectedField next_frame_input_field(DomainRemapSpan fields, usize from, u32 offset, u32 width,
+    StageWriteHost writes, bool must_survive) on cpu requires nonzero(writes.visit) {
+    usize index = from;
+    while (index < fields.count) {
+        let at = unsafe_address(address_bits(fields.data) + index * size_of<FrameInputField>());
+        let field = unsafe_position<FrameInputField>(at);
+        index += 1u64;
+        if (field.start <= offset && u64(offset) + u64(width) <= u64(field.start) + u64(field.bytes)) {
+            let local = offset - field.start;
+            if (!must_survive || !stage_write_overlaps(field.binding, 0, local, width, writes)) {
+                return ProjectedField(DomainOutputLocation(field.binding, local), index, 1);
+            }
+        }
+    }
+    return ProjectedField(DomainOutputLocation(0u64, 0), fields.count, 0);
+}
+
+void add_frame_input_prefix(DomainOutputLocation domain, DomainOutputLocation count, u32 bytes,
+    FrameInputHost host) on cpu requires nonzero(host.add_prefix) {
+    host.add_prefix(host.context, DomainPrefix(domain.binding, count.binding, domain.offset, bytes, count.offset, 1));
+}
+
+void project_frame_prefix(DomainPrefix prefix, DomainRemapSpan domains, DomainRemapSpan counts,
+    StageWriteHost writes, FrameInputHost host) on cpu
+    requires nonzero(writes.visit) requires nonzero(host.add_prefix) requires nonzero(host.allocate) {
+    let first = next_frame_input_field(domains, 0u64, prefix.start, prefix.bytes, writes, false);
+    if (first.present == 0) { return; }
+    let first_count = next_frame_input_field(counts, 0u64, prefix.word, 4, writes, true);
+    if (first_count.present == 0) { return; }
+    add_frame_input_prefix(first.location, first_count.location, prefix.bytes, host);
+    ProjectedField domain = next_frame_input_field(domains, first.next, prefix.start, prefix.bytes, writes, false);
+    ProjectedField count = next_frame_input_field(counts, first_count.next, prefix.word, 4, writes, true);
+    if (domain.present == 0 || count.present == 0) {
+        while (count.present != 0) {
+            add_frame_input_prefix(first.location, count.location, prefix.bytes, host);
+            count = next_frame_input_field(counts, count.next, prefix.word, 4, writes, true);
+        }
+        while (domain.present != 0) {
+            add_frame_input_prefix(domain.location, first_count.location, prefix.bytes, host);
+            domain = next_frame_input_field(domains, domain.next, prefix.start, prefix.bytes, writes, false);
+        }
+        return;
+    }
+
+    let row_bytes = size_of<DomainOutputLocation>();
+    let cache = host.allocate(host.context, counts.count * (row_bytes / size_of<u64>()), 1);
+    usize cached = 0u64;
+    while (count.present != 0) {
+        unsafe_position<DomainOutputLocation>(unsafe_address(address_bits(cache) + cached * row_bytes)) = count.location;
+        cached += 1u64;
+        add_frame_input_prefix(first.location, count.location, prefix.bytes, host);
+        count = next_frame_input_field(counts, count.next, prefix.word, 4, writes, true);
+    }
+    while (domain.present != 0) {
+        add_frame_input_prefix(domain.location, first_count.location, prefix.bytes, host);
+        usize index = 0u64;
+        while (index < cached) {
+            let location = unsafe_position<DomainOutputLocation>(unsafe_address(address_bits(cache) + index * row_bytes));
+            add_frame_input_prefix(domain.location, location, prefix.bytes, host);
+            index += 1u64;
+        }
+        domain = next_frame_input_field(domains, domain.next, prefix.start, prefix.bytes, writes, false);
+    }
+}
+
+extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, FrameInputHost host) on cpu
+    requires nonzero(writes.visit) requires nonzero(host.source) requires nonzero(host.fields)
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.allocate) requires nonzero(host.add_prefix) requires nonzero(host.add_range) {
+    let missing = ~0u64;
+    let slots = first_binding_slots(count);
+    address seen = address();
+    usize index = 0u64;
+    while (index < count) {
+        let at = index;
+        index += 1u64;
+        let prefix = host.prefix(host.context, at);
+        if (prefix.present != 0) {
+            let root = host.source(host.context, prefix.domain);
+            if (root == missing) { continue; }
+            let count_root = host.source(host.context, prefix.count_binding);
+            if (count_root == missing) { continue; }
+            if (address_bits(seen) == 0u64) {
+                seen = host.allocate(host.context, slots * (size_of<ProjectedFactKey>() / size_of<u64>()), 0);
+            }
+            let identity = frame_fact_hash(frame_fact_hash(0xcbf29ce484222325u64, root), count_root);
+            let hash = frame_fact_hash(frame_fact_hash(frame_fact_hash(identity, u64(prefix.start)), u64(prefix.bytes)), u64(prefix.word));
+            if (remember_frame_fact(seen, slots, ProjectedFactKey(hash, root, count_root, index, 1), host)) {
+                project_frame_prefix(prefix, host.fields(host.context, root), host.fields(host.context, count_root),
+                    writes, host);
+            }
+        } else {
+            let range = host.range(host.context, at);
+            let root = host.source(host.context, range.fact.binding);
+            if (root == missing) { continue; }
+            if (address_bits(seen) == 0u64) {
+                seen = host.allocate(host.context, slots * (size_of<ProjectedFactKey>() / size_of<u64>()), 0);
+            }
+            let hash = frame_range_hash(frame_fact_hash(0xcbf29ce484222325u64, root), range.fact, host);
+            if (!remember_frame_fact(seen, slots, ProjectedFactKey(hash, root, 0u64, index, 0), host)) { continue; }
+            let fields = host.fields(host.context, root);
+            ProjectedField field = next_frame_input_field(fields, 0u64, range.fact.offset, range.width, writes, true);
+            while (field.present != 0) {
+                host.add_range(host.context, at, field.location);
+                field = next_frame_input_field(fields, field.next, range.fact.offset, range.width, writes, true);
+            }
+        }
+    }
+}

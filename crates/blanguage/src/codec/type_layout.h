@@ -440,3 +440,21 @@ struct DomainRoutingHost {
 extern "C" void route_domain_relations(usize count, DomainRoutingHost host) on cpu
     requires nonzero(host.relation) requires nonzero(host.destinations)
     requires nonzero(host.prefix) requires nonzero(host.element);
+
+struct FrameInputField { usize binding; u32 start; u32 bytes; };
+struct FrameInputRange { DomainRangeFact fact; u32 width; };
+struct FrameInputHost {
+    address context;
+    cfn<usize,address,usize> source;
+    cfn<DomainRemapSpan,address,usize> fields;
+    cfn<DomainPrefix,address,usize> prefix;
+    cfn<FrameInputRange,address,usize> range;
+    cfn<BitRange,address,usize> interval;
+    cfn<address,address,usize,u32> allocate;
+    cfn<void,address,DomainPrefix> add_prefix;
+    cfn<void,address,usize,DomainOutputLocation> add_range;
+};
+extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, FrameInputHost host) on cpu
+    requires nonzero(writes.visit) requires nonzero(host.source) requires nonzero(host.fields)
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.allocate) requires nonzero(host.add_prefix) requires nonzero(host.add_range);
