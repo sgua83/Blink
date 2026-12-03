@@ -88,18 +88,18 @@ extern "C" void describe_cpu_textures(usize count, CpuTextureSource source, addr
     }
 }
 
-extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, Host host) on cpu
+    requires nonzero(host.inspect) {
     u32 lane_bytes = 0;
     usize at = 0u64;
     while (at < code.count) {
-        View instruction = host.ir.inspect(Node(span_item(code, at), N_INSTRUCTION));
+        View instruction = host.inspect(Node(span_item(code, at), N_INSTRUCTION));
         if (instruction.tag == OP_TILE_COLLECTIVE) {
             u32 bytes = 0;
             usize index = 0u64;
             while (index < instruction.first.count) {
-                let scalar = host.scalar(registers, span_word(instruction.first, index));
-                u32 field = ((scalar.bytes + 3) / 4) * 4;
+                u32 scalar = register_scalar(registers, span_word(instruction.first, index), host);
+                u32 field = ((scalar_storage_bits(scalar) / 8 + 3) / 4) * 4;
                 bytes = u32(instruction.b) == u32(CollectiveOperation::Sum) ? max(bytes, field) : bytes + field;
                 index += 1u64;
             }
@@ -514,46 +514,49 @@ usize span_word(Span words, usize index) on cpu {
 }
 
 u32 float_kind(u32 kind) on cpu { return u32(1)<<kind; }
-u32 float_instruction_remaining(View value,Span registers,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.scalar) {
+bool floating_scalar(u32 scalar) on cpu {
+ return scalar==u32(BuiltinScalar::F32) || scalar==u32(BuiltinScalar::F64);
+}
+u32 float_instruction_remaining(View value,Span registers,u32 requested,Host host) on cpu
+ requires nonzero(host.inspect) {
  u32 remaining=requested;
  if(value.tag==OP_MATH && value.b!=0u64 && value.d!=0u64) {
-  remaining&=~float_kind(host.scalar(registers,value.a).kind);
+  remaining&=~float_kind(register_scalar(registers,value.a,host));
  }else if(value.tag==OP_BINARY && value.d!=0u64) {
-  remaining&=~float_kind(host.scalar(registers,value.b).kind);
+  remaining&=~float_kind(register_scalar(registers,value.b,host));
  }else if(value.tag==OP_CAST) {
-  RegisterFacts source=host.scalar(registers,value.b);
-  if(source.floating!=0) {
-   RegisterFacts target=host.scalar(registers,value.a);
-   if(target.integer==0) {
-    remaining&=~(float_kind(target.kind)^float_kind(source.kind));
+  u32 source=register_scalar(registers,value.b,host);
+  if(floating_scalar(source)) {
+   u32 target=register_scalar(registers,value.a,host);
+   if(floating_scalar(target) || target==u32(BuiltinScalar::Bool)) {
+    remaining&=~(float_kind(target)^float_kind(source));
    }
   }
  }else if(value.tag==OP_TILE_COLLECTIVE) {
   usize result=0u64;
   while(result<value.first.count && remaining!=0) {
-   remaining&=~float_kind(host.scalar(registers,span_word(value.first,result)).kind);
+   remaining&=~float_kind(register_scalar(registers,span_word(value.first,result),host));
    result+=1u64;
   }
  }
  return remaining;
 }
 
-u32 float_value_remaining(Node source,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+u32 float_value_remaining(Node source,u32 requested,Host host) on cpu
+ requires nonzero(host.inspect) {
  if(requested==0){return 0;}
- View value=host.ir.inspect(source);
+ View value=host.inspect(source);
  return code_requirements_for<0>(value.first,value.second,host,CodeRequirements(0,0,requested)).remaining_floats;
 }
 
-extern "C" u32 float_operation_remaining(View operation,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+extern "C" u32 float_operation_remaining(View operation,u32 requested,Host host) on cpu
+ requires nonzero(host.inspect) {
  if(requested==0){return 0;}
  u32 remaining=requested;
  if(operation.tag==1 || operation.tag==5 || operation.tag==6) {
-  remaining&=~float_kind(host.ir.inspect(operation.left).tag);
+  remaining&=~float_kind(host.inspect(operation.left).tag);
  }else if(operation.tag==2 || operation.tag==3 || operation.tag==4) {
-  View custom=host.ir.inspect(operation.left);
+  View custom=host.inspect(operation.left);
   remaining=float_value_remaining(custom.left,remaining,host);
   remaining=float_value_remaining(custom.right,remaining,host);
   if(custom.first.count!=0u64) {
@@ -568,14 +571,14 @@ const u32 CODE_SUBGROUP_WIDTHS=2;
 const u32 CODE_ATOMICS=4;
 const u32 CODE_APPEND_ONLY=8;
 
-CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registers,RegisterHost host,CodeRequirements initial) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registers,Host host,CodeRequirements initial) on cpu
+ requires nonzero(host.inspect) {
  CodeRequirements facts=initial;
  usize index=0u64;
  while(index<code.count &&
        ((Queries&CODE_SUBGROUPS)!=0 || ((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3) ||
         ((Queries&CODE_APPEND_ONLY)!=0 && (facts.subgroup&SUBGROUP_APPEND)==0) || facts.remaining_floats!=0)) {
-  View value=host.ir.inspect(Node(span_item(code,index),N_INSTRUCTION));
+  View value=host.inspect(Node(span_item(code,index),N_INSTRUCTION));
   if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
    facts=code_requirements_for<Queries>(value.first,registers,host,facts);
    facts=code_requirements_for<Queries>(value.second,registers,host,facts);
@@ -585,16 +588,16 @@ CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registe
    // Sum, ExclusiveSum, Min and Max share the result register used by the width query.
    bool floating=facts.remaining_floats!=0 && value.c>=13u64 && value.c<=16u64;
    if(width || floating) {
-    RegisterFacts scalar=host.scalar(registers,value.a);
-    if(width && scalar.bytes!=4){facts.subgroup|=SUBGROUP_EXTENDED;}
-    if(floating){facts.remaining_floats&=~float_kind(scalar.kind);}
+    u32 scalar=register_scalar(registers,value.a,host);
+    if(width && scalar_storage_bits(scalar)!=32){facts.subgroup|=SUBGROUP_EXTENDED;}
+    if(floating){facts.remaining_floats&=~float_kind(scalar);}
    }
   }else if((Queries&CODE_SUBGROUPS)!=0 && value.tag==OP_APPEND) {
    facts.subgroup|=SUBGROUP_APPEND|APPEND_OPERATIONS;
   }else if((Queries&CODE_APPEND_ONLY)!=0 && value.tag==OP_APPEND) {
    facts.subgroup|=SUBGROUP_APPEND;
   }else if((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3 && value.tag==OP_ATOMIC && value.b==8u64) {
-   View target=host.ir.inspect(value.left);
+   View target=host.inspect(value.left);
    if(target.tag==0){facts.atomic64|=1;}else if(target.tag==3){facts.atomic64|=2;}
   }else if(facts.remaining_floats!=0) {
    facts.remaining_floats=float_instruction_remaining(value,registers,facts.remaining_floats,host);
@@ -604,18 +607,18 @@ CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registe
  return facts;
 }
 
-extern "C" CodeRequirements code_requirements(Span code, Span registers, RegisterHost host, CodeRequirements initial, CodeQuery query) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+extern "C" CodeRequirements code_requirements(Span code, Span registers, Host host, CodeRequirements initial, CodeQuery query) on cpu
+    requires nonzero(host.inspect) {
     if(query==CodeQuery::Program){return code_requirements_for<7>(code,registers,host,initial);}
     if(query==CodeQuery::Shader){return code_requirements_for<5>(code,registers,host,initial);}
     if(query==CodeQuery::Atomics){return code_requirements_for<4>(code,registers,host,initial);}
     return code_requirements_for<0>(code,registers,host,initial);
 }
 
-extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
-    View stage=host.ir.inspect(source);
-    let remaining=float_operation_remaining(host.ir.inspect(stage.left),requested,host);
+extern "C" u32 float_preserve(Node source,u32 requested,Host host) on cpu
+    requires nonzero(host.inspect) {
+    View stage=host.inspect(source);
+    let remaining=float_operation_remaining(host.inspect(stage.left),requested,host);
     let facts=code_requirements_for<0>(stage.first,stage.second,host,CodeRequirements(0,0,remaining));
     return requested^facts.remaining_floats;
 }
@@ -821,9 +824,9 @@ extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemo
     return result;
 }
 
-extern "C" u32 subgroup_uses(Node source, u32 append_only, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
-    View stage = host.ir.inspect(source);
+extern "C" u32 subgroup_uses(Node source, u32 append_only, Host host) on cpu
+    requires nonzero(host.inspect) {
+    View stage = host.inspect(source);
     let initial = CodeRequirements(0, 0, 0);
     if (append_only != 0) {
         return code_requirements_for<8>(stage.first, stage.second, host, initial).subgroup;
@@ -831,12 +834,12 @@ extern "C" u32 subgroup_uses(Node source, u32 append_only, RegisterHost host) on
     return code_requirements_for<1>(stage.first, stage.second, host, initial).subgroup;
 }
 
-extern "C" u32 program_subgroup_uses(Span stages, u32 append_only, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+extern "C" u32 program_subgroup_uses(Span stages, u32 append_only, Host host) on cpu
+    requires nonzero(host.inspect) {
     CodeRequirements facts = CodeRequirements(0, 0, 0);
     usize index = 0u64;
     while (index < stages.count && (append_only == 0 || facts.subgroup == 0)) {
-        View stage = host.ir.inspect(Node(span_item(stages, index), N_STAGE));
+        View stage = host.inspect(Node(span_item(stages, index), N_STAGE));
         if (append_only != 0) {
             facts = code_requirements_for<8>(stage.first, stage.second, host, facts);
         } else {
@@ -878,14 +881,12 @@ void add_tile_group(inout TileGroupBuffer groups,TileGroup next,StorageLayout la
  groups.count=kept+1u64;
 }
 
-const u32 N_TILE_AT = 44;
-struct SpanIndex { Span values; usize index; };
 struct StorageTile { u64 storage; usize owner; u32 start; u32 bytes; Span components; };
 
 StorageTile storage_tile(StorageHost host, usize index) on cpu
-    requires nonzero(host.fields.ir.inspect) {
+    requires nonzero(host.fields.inspect) {
     let tile_index = SpanIndex(host.tiles, index);
-    View tile = host.fields.ir.inspect(Node(address_of(tile_index), N_TILE_AT));
+    View tile = host.fields.inspect(Node(address_of(tile_index), N_TILE_AT));
     return StorageTile(u64(tile.tag), tile.tag == 0 ? tile.a : index, u32(tile.b), u32(tile.c), tile.first);
 }
 
@@ -917,34 +918,34 @@ void storage_components(StorageTile tile, Host host, i64 phase,
 
 u32 storage_visit(Span code, StorageHost host, i64 first_phase, bool root,
     inout TileGroupBuffer groups, StorageOutput output) on cpu
-    requires nonzero(host.fields.ir.inspect) requires nonzero(host.fields.scalar)
+    requires nonzero(host.fields.inspect)
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
     i64 phase = first_phase;
     u32 preserve = 0;
     usize index = 0u64;
     while (index < code.count) {
-        View inst = host.fields.ir.inspect(Node(span_item(code, index), N_INSTRUCTION));
+        View inst = host.fields.inspect(Node(span_item(code, index), N_INSTRUCTION));
         if (inst.tag == OP_TILE_LOAD) {
             StorageTile tile = storage_tile(host, inst.b);
-            let scalar = host.fields.scalar(host.registers, inst.a);
-            shared_parts(tile, u32(inst.d), scalar.bytes, phase, output);
+            u32 scalar = register_scalar(host.registers, inst.a, host.fields);
+            shared_parts(tile, u32(inst.d), scalar_storage_bits(scalar) / 8, phase, output);
         } else if (inst.tag == OP_LOAD_INDEXED || inst.tag == OP_ATOMIC) {
-            View source = host.fields.ir.inspect(inst.left);
+            View source = host.fields.inspect(inst.left);
             if (source.tag == INDEXED_TILE) {
                 StorageTile tile = storage_tile(host, source.a);
                 if (inst.tag == OP_ATOMIC && inst.second.count == 0u64) {
                     shared_parts(tile, u32(inst.a), u32(inst.b), phase, output);
                 } else {
-                    storage_components(tile, host.fields.ir, phase, groups, output);
+                    storage_components(tile, host.fields, phase, groups, output);
                 }
             }
         } else if (inst.tag == OP_TILE_COLLECTIVE) {
             StorageTile tile = storage_tile(host, inst.a);
             usize result = 0u64;
             while (result < inst.first.count) {
-                let scalar = host.fields.scalar(host.registers, span_word(inst.first, result));
+                u32 scalar = register_scalar(host.registers, span_word(inst.first, result), host.fields);
                 u32 byte = unsafe_position<u32>(span_item(inst.second, result));
-                shared_parts(tile, byte, scalar.bytes, root ? phase : -i64(1), output);
+                shared_parts(tile, byte, scalar_storage_bits(scalar) / 8, root ? phase : -i64(1), output);
                 result += 1u64;
             }
         } else if (inst.tag == OP_SCOPE || inst.tag == OP_BRANCH || inst.tag == OP_LOOP_VALUE) {
@@ -969,7 +970,7 @@ u32 storage_visit(Span code, StorageHost host, i64 first_phase, bool root,
 }
 
 extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, StorageOutput output) on cpu
-    requires nonzero(host.fields.ir.inspect) requires nonzero(host.fields.scalar)
+    requires nonzero(host.fields.inspect)
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
     TileGroupBuffer groups = TileGroupBuffer(address(), 0u64, 0u64);
     u32 preserve = storage_visit(code, host, phase, true, groups, output);

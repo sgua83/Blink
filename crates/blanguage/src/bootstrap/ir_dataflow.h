@@ -450,8 +450,8 @@ struct ShaderCodeRequirements {
  ShaderSubgroups subgroups; u32 atomic64; u32 float_preserve;
 };
 extern "C" ShaderCodeRequirements shader_code_requirements(
- Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+ Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,Host host) on cpu
+ requires nonzero(host.inspect);
 
 struct ShaderRayQueries { Span rows; u32 position_fetch; };
 extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
@@ -464,12 +464,12 @@ struct ProgramRequirements {
  NumericRequirements numeric; u32 sorting;
 };
 struct RequirementHost {
- RegisterHost registers;
+ Host registers;
  cfn<void,address,address,cfn<void,address,u32>> locals;
 };
 extern "C" ProgramRequirements program_requirements(
  Span stages,Span buffers,Span uniforms,u32 requested,bool full,RequirementHost host) on cpu
- requires nonzero(host.registers.ir.inspect) requires nonzero(host.registers.scalar) requires nonzero(host.locals);
+ requires nonzero(host.registers.inspect) requires nonzero(host.locals);
 
 
 // The original program's buffers and type storage are borrowed synchronously.

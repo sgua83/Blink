@@ -7,6 +7,11 @@ Node node_at(Span span,usize index,u32 kind) on cpu {
  return Node(unsafe_address(address_bits(span.data)+u64(index)*u64(span.stride)),kind);
 }
 
+u32 register_scalar(Span registers, usize index, Host host) on cpu requires nonzero(host.inspect) {
+    let position = SpanIndex(registers,index);
+    return host.inspect(Node(address_of(position),N_SCALAR_AT)).tag;
+}
+
 extern "C" u32 visit_span(Span values,address context,cfn<u32,address,usize> visit) on cpu requires nonzero(visit) {
  usize index=0u64;
  while(index<values.count){if(visit(context,word_at(values,index))==0){return 0;}index+=1u64;}

@@ -172,8 +172,8 @@ struct ExecutionBuffers { usize indirect; usize auxiliary; };
 extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buffers,
     cfn<StageSlots,address,usize> ensures memory(read) stage) on cpu requires nonzero(stage);
 
-extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, Host host) on cpu
+    requires nonzero(host.inspect);
 extern "C" u32 tile_uses(Span code, u32 has_tiles, Host host,
     address output, cfn<void,address,usize> include) on cpu
     requires nonzero(host.inspect) requires nonzero(include);
@@ -190,22 +190,22 @@ struct SubgroupFlags {
  u32 shuffle; u32 shuffle_relative; u32 extended_types;
 };
 extern "C" SubgroupFlags subgroup_flags(u32 used) on cpu;
-extern "C" u32 subgroup_uses(Node source, u32 append_only, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
-extern "C" u32 program_subgroup_uses(Span stages, u32 append_only, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" u32 subgroup_uses(Node source, u32 append_only, Host host) on cpu
+    requires nonzero(host.inspect);
+extern "C" u32 program_subgroup_uses(Span stages, u32 append_only, Host host) on cpu
+    requires nonzero(host.inspect);
 
 enum CodeQuery : u32 { FloatOnly=0; Atomics=4; Shader=5; Program=7; };
 struct CodeRequirements { u32 subgroup; u32 atomic64; u32 remaining_floats; };
 
-extern "C" CodeRequirements code_requirements(Span code, Span registers, RegisterHost host, CodeRequirements initial, CodeQuery query) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
-extern "C" u32 float_operation_remaining(View operation, u32 requested, RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" CodeRequirements code_requirements(Span code, Span registers, Host host, CodeRequirements initial, CodeQuery query) on cpu
+    requires nonzero(host.inspect);
+extern "C" u32 float_operation_remaining(View operation, u32 requested, Host host) on cpu
+    requires nonzero(host.inspect);
 
 // The mask uses the original ScalarCode positions, including for a single requested scalar.
-extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" u32 float_preserve(Node source,u32 requested,Host host) on cpu
+ requires nonzero(host.inspect);
 
 struct RayCode { array<Span,4> parts; };
 struct RayResultRange { usize start; usize end; };
@@ -235,7 +235,7 @@ extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemo
 struct StorageHost {
     Span tiles;
     Span registers;
-    RegisterHost fields;
+    Host fields;
 };
 struct TileGroup { u64 storage; usize owner; u32 first; u32 end; };
 struct StorageLayout {
@@ -250,7 +250,7 @@ struct StorageOutput {
 };
 struct StorageFacts { u32 preserve; usize group_count; };
 extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, StorageOutput output) on cpu
-    requires nonzero(host.fields.ir.inspect) requires nonzero(host.fields.scalar)
+    requires nonzero(host.fields.inspect)
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups);
 
 // Typed consumers lend the selected plan, input iterator and one output storage to this call.

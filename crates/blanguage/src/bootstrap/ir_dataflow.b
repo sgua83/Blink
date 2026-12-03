@@ -1844,11 +1844,11 @@ extern "C" void infer_call_effects(usize count,address cursor,cfn<EffectUnit,add
 }
 
 CodeRequirements stage_code_requirements(
- Node operation,ShaderInstructions code,Span registers,RegisterHost host,CodeRequirements facts,CodeQuery query) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+ Node operation,ShaderInstructions code,Span registers,Host host,CodeRequirements facts,CodeQuery query) on cpu
+ requires nonzero(host.inspect) {
  CodeRequirements current=facts;
  if(current.remaining_floats!=0) {
-  current.remaining_floats=float_operation_remaining(host.ir.inspect(operation),current.remaining_floats,host);
+  current.remaining_floats=float_operation_remaining(host.inspect(operation),current.remaining_floats,host);
  }
  for (part in 0..4) {
   current=code_requirements(code.parts[part],registers,host,current,query);
@@ -1937,8 +1937,8 @@ extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
 }
 
 extern "C" ShaderCodeRequirements shader_code_requirements(
- Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+ Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,Host host) on cpu
+ requires nonzero(host.inspect) {
  CodeRequirements initial=CodeRequirements(0,0,requested);
  CodeQuery query=subgroups ? CodeQuery::Shader : CodeQuery::Atomics;
  CodeRequirements facts=stage_code_requirements(operation,code,registers,host,initial,query);
@@ -1977,7 +1977,7 @@ extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  return ShaderRayQueries(Span(usage.rows.data,usage.rows.count,usage.rows.stride),usage.position_fetch);
 }
 
-const u32 N_BUFFER=20;const u32 N_SCALAR=24;
+const u32 N_BUFFER=20;
 void numeric_scalar(inout NumericRequirements flags,u32 scalar,bool code) on cpu {
  if(code && scalar==6){flags.float64=1;}
  if(scalar==7 || scalar==8){flags.integer8=1;}
@@ -1997,46 +1997,46 @@ extern "C" void numeric_local_scalar(address context,u32 scalar) on cpu {
  unsafe_position<NumericRequirements>(context)=flags;
 }
 void numeric_code(inout NumericRequirements flags,View value,RequirementHost host) on cpu
- requires nonzero(host.registers.ir.inspect) requires nonzero(host.locals) {
+ requires nonzero(host.registers.inspect) requires nonzero(host.locals) {
  usize index=0u64;
  while(index<value.second.count) {
-  View scalar=host.registers.ir.inspect(node_at(value.second,index,N_SCALAR));
+  View scalar=host.registers.inspect(node_at(value.second,index,N_SCALAR));
   numeric_scalar(flags,scalar.tag,true);index+=1u64;
  }
  host.locals(unsafe_address(u64(value.c)),address_of(flags),c_function(numeric_local_scalar));
 }
 extern "C" ProgramRequirements program_requirements(
  Span stages,Span buffers,Span uniforms,u32 requested,bool full,RequirementHost host) on cpu
- requires nonzero(host.registers.ir.inspect) requires nonzero(host.registers.scalar) requires nonzero(host.locals) {
+ requires nonzero(host.registers.inspect) requires nonzero(host.locals) {
  NumericRequirements flags=NumericRequirements(0,0,0);
  CodeRequirements code=CodeRequirements(0,0,requested);
  u32 sorting=0;
  usize index=0u64;
  while(index<buffers.count) {
-  View buffer=host.registers.ir.inspect(node_at(buffers,index,N_BUFFER));
-  numeric_components(flags,buffer.first,false,host.registers.ir);
+  View buffer=host.registers.inspect(node_at(buffers,index,N_BUFFER));
+  numeric_components(flags,buffer.first,false,host.registers);
   index+=1u64;
  }
  index=0u64;
  while(index<uniforms.count) {
-  View uniform=host.registers.ir.inspect(node_at(uniforms,index,N_UNIFORM));
-  numeric_components(flags,uniform.first,false,host.registers.ir);
+  View uniform=host.registers.inspect(node_at(uniforms,index,N_UNIFORM));
+  numeric_components(flags,uniform.first,false,host.registers);
   index+=1u64;
  }
  index=0u64;
  while(index<stages.count) {
-  View stage=host.registers.ir.inspect(node_at(stages,index,N_STAGE));
-  View operation=host.registers.ir.inspect(stage.left);
+  View stage=host.registers.inspect(node_at(stages,index,N_STAGE));
+  View operation=host.registers.inspect(stage.left);
   numeric_code(flags,stage,host);
   if(operation.tag==1 || operation.tag==5 || operation.tag==6) {
-   numeric_components(flags,operation.first,true,host.registers.ir);
+   numeric_components(flags,operation.first,true,host.registers);
   }else if(operation.tag==2 || operation.tag==3 || operation.tag==4) {
-   View custom=host.registers.ir.inspect(operation.left);
-   numeric_code(flags,host.registers.ir.inspect(custom.left),host);
-   numeric_code(flags,host.registers.ir.inspect(custom.right),host);
+   View custom=host.registers.inspect(operation.left);
+   numeric_code(flags,host.registers.inspect(custom.left),host);
+   numeric_code(flags,host.registers.inspect(custom.right),host);
    usize project=0u64;
    while(project<custom.first.count) {
-    numeric_code(flags,host.registers.ir.inspect(node_at(custom.first,project,N_VALUE_CODE)),host);
+    numeric_code(flags,host.registers.inspect(node_at(custom.first,project,N_VALUE_CODE)),host);
     project+=1u64;
    }
   }

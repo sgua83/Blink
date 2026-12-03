@@ -131,7 +131,7 @@ impl PrivateSlot {
 struct StorageHost {
     tiles: dataflow::Span,
     registers: dataflow::Span,
-    fields: dataflow::RegisterHost,
+    fields: dataflow::Host,
 }
 
 #[repr(C)]
@@ -200,7 +200,7 @@ fn storage_host(stage: &Stage) -> StorageHost {
     StorageHost {
         tiles: dataflow::Span::slice(&stage.tiles),
         registers: dataflow::Span::slice(&stage.registers),
-        fields: dataflow::REGISTER_HOST,
+        fields: dataflow::HOST,
     }
 }
 
@@ -333,7 +333,7 @@ impl Stage {
     pub(super) fn tile_scratch_bytes_for(&self, width: u32) -> u64 {
         unsafe {
             tile_scratch_bytes(width, dataflow::Span::slice(&self.code),
-                dataflow::Span::slice(&self.registers), dataflow::REGISTER_HOST)
+                dataflow::Span::slice(&self.registers), dataflow::HOST)
         }
     }
     #[cfg(feature = "compiler")]
@@ -362,5 +362,5 @@ unsafe extern "C" fn include_tile(output: *mut c_void, tile: usize) {
 unsafe extern "C" {
     #[link_name = "codec.type_layout::tile_scratch_bytes"]
     fn tile_scratch_bytes(width: u32, code: dataflow::Span, registers: dataflow::Span,
-        host: dataflow::RegisterHost) -> u64;
+        host: dataflow::Host) -> u64;
 }

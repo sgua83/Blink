@@ -20,7 +20,7 @@ struct TileUsageInput {
 struct TileUsageOutput { address context; cfn<address,address,usize> reserve; };
 struct TileUsageResult { StorageFacts storage; usize count; };
 extern "C" TileUsageResult collect_tile_usage(TileUsageInput input, TileUsageOutput output) on cpu
-    requires nonzero(input.source.fields.ir.inspect) requires nonzero(input.source.fields.scalar)
+    requires nonzero(input.source.fields.inspect)
     requires nonzero(input.layout.reserve_groups) requires nonzero(output.reserve);
 
 enum TileScratch:u32 { Rows=0; Members=1; Narrow=2; Wide=3; Cells=4; };
@@ -176,7 +176,7 @@ struct VfMemoryHost {
     cfn<void,address> drop_origin;
 };
 struct VfHost {
-    RegisterHost values;
+    Host values;
     cfn<InstructionStorage,address> storage;
     RewriteHost rewrite;
     cfn<Span,address> instruction_span;
@@ -208,7 +208,7 @@ extern "C" void value_release_origins(address state,cfn<address,address,u64,u64>
     requires nonzero(resize) requires nonzero(host.resize) requires nonzero(host.discard);
 extern "C" VfFlow value_block(address block,address values,address expressions,address context,
     Span registers,VfHost host,bool keep_expressions) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.scalar) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.resize)
@@ -219,7 +219,7 @@ extern "C" void value_discard_flow(VfFlow flow,cfn<address,address,u64,u64> resi
     requires nonzero(resize);
 
 extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.scalar) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.resize) requires nonzero(host.origin.discard)

@@ -12,7 +12,7 @@ enum Kind {
     Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor, Words3,
     Component, Stage, Register, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
-    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding, TileAt,
+    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding, TileAt, ScalarAt,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -377,6 +377,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view
         }
         Kind::Tile => tile_view(unsafe { &*node.data.cast::<Tile>() }),
+        Kind::ScalarAt => {
+            let selected = unsafe { &*node.data.cast::<SpanIndex>() };
+            let scalars = unsafe { selected.values.as_slice::<Scalar>() };
+            View::tag(ScalarCode::from(scalars[selected.index]) as u32)
+        }
         Kind::TileAt => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
             let tiles = unsafe { selected.values.as_slice::<Tile>() };
@@ -591,50 +596,28 @@ fn instruction(value: &Inst) -> View {
     view
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct RegisterFacts { kind: u32, integer: u32, floating: u32, bytes: u32 }
-
-#[repr(C)]
-pub(crate) struct RegisterHost {
-    ir: Host,
-    scalar: unsafe extern "C" fn(Span, usize) -> RegisterFacts,
-}
-
 unsafe extern "C" {
     #[link_name = "codec.type_layout::subgroup_uses"]
-    fn b_stage_subgroup_uses(stage: Node, append_only: u32, host: RegisterHost) -> u32;
+    fn b_stage_subgroup_uses(stage: Node, append_only: u32, host: Host) -> u32;
 
     #[link_name = "codec.type_layout::program_subgroup_uses"]
-    fn b_program_subgroup_uses(stages: Span, append_only: u32, host: RegisterHost) -> u32;
+    fn b_program_subgroup_uses(stages: Span, append_only: u32, host: Host) -> u32;
 
     #[link_name = "codec.type_layout::float_preserve"]
-    fn b_float_preserve(stage: Node, requested: u32, host: RegisterHost) -> u32;
+    fn b_float_preserve(stage: Node, requested: u32, host: Host) -> u32;
 }
 
-unsafe extern "C" fn register_facts(registers: Span, index: usize) -> RegisterFacts {
-    let registers = unsafe { registers.as_slice::<Scalar>() };
-    let scalar = registers[index];
-    RegisterFacts {
-        kind: crate::builtin_types::ScalarCode::from(scalar) as u32,
-        integer: u32::from(scalar.is_integer()),
-        floating: u32::from(scalar.is_float()),
-        bytes: scalar.size(),
-    }
-}
-
-pub(crate) const REGISTER_HOST: RegisterHost = RegisterHost { ir: HOST, scalar: register_facts };
 pub(super) fn stage_subgroup_uses(stage: &Stage, append_only: bool) -> u32 {
-    unsafe { b_stage_subgroup_uses(Node::of(stage, Kind::Stage), u32::from(append_only), REGISTER_HOST) }
+    unsafe { b_stage_subgroup_uses(Node::of(stage, Kind::Stage), u32::from(append_only), HOST) }
 }
 
 pub(super) fn program_subgroup_uses(stages: &[Stage], append_only: bool) -> u32 {
-    unsafe { b_program_subgroup_uses(Span::slice(stages), u32::from(append_only), REGISTER_HOST) }
+    unsafe { b_program_subgroup_uses(Span::slice(stages), u32::from(append_only), HOST) }
 }
 
 pub(super) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
     let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
-    unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, REGISTER_HOST) != 0 }
+    unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, HOST) != 0 }
 }
 
 #[cfg(feature = "compiler")]
@@ -774,7 +757,7 @@ mod compiler {
     unsafe extern "C" {
         #[link_name = "bootstrap.ir_dataflow::shader_code_requirements"]
         fn b_shader_code_requirements(operation: Node, code: ShaderInstructions, registers: Span, requested: u32,
-            subgroups: bool, host: RegisterHost) -> ShaderCodeRequirements;
+            subgroups: bool, host: Host) -> ShaderCodeRequirements;
     }
     pub(crate) fn shader_code_requirements(
         operation: &Operation, code: ShaderInstructions, registers: &[Scalar], float_preserve: bool, subgroups: bool,
@@ -782,7 +765,7 @@ mod compiler {
         let requested = if float_preserve { PRESERVE_FLOATS } else { 0 };
         unsafe {
             b_shader_code_requirements(Node::of(operation, Kind::Operation), code, Span::slice(registers),
-                requested, subgroups, REGISTER_HOST)
+                requested, subgroups, HOST)
         }
     }
     #[repr(C)]
@@ -812,7 +795,7 @@ mod compiler {
     struct NumericRequirements { float64: u32, integer8: u32, integer16: u32 }
     #[repr(C)]
     struct RequirementHost {
-        registers: RegisterHost,
+        registers: Host,
         locals: unsafe extern "C" fn(*const c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, u32)),
     }
     unsafe extern "C" fn numeric_locals(source: *const c_void, context: *mut c_void,
@@ -844,7 +827,7 @@ mod compiler {
         unsafe {
             b_program_requirements(Span::slice(program.stages()), Span::slice(&program.buffers),
                 Span::slice(&program.uniforms), requested, full,
-                RequirementHost { registers: REGISTER_HOST, locals: numeric_locals })
+                RequirementHost { registers: HOST, locals: numeric_locals })
         }
     }
 

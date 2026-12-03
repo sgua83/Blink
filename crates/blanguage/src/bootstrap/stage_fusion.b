@@ -81,7 +81,7 @@ extern "C" void record_tile_read(address owner, u64 storage, usize binding, u32 
 }
 
 extern "C" TileUsageResult collect_tile_usage(TileUsageInput input, TileUsageOutput output) on cpu
-    requires nonzero(input.source.fields.ir.inspect) requires nonzero(input.source.fields.scalar)
+    requires nonzero(input.source.fields.inspect)
     requires nonzero(input.layout.reserve_groups) requires nonzero(output.reserve) {
     OrderedTree tree = OrderedTree(address(), 0u64, 0u64, 0u64);
     address owner = address_of(tree);
@@ -1077,23 +1077,23 @@ void vf_forget_alias(View alias,address values,bool memory,VfHost host) on cpu
     else if(memory){vf_memory_forget(values,alias.a,false,0u64,0,host.memory);}
 }
 void vf_forget_indexed(View indexed,address values,bool memory,VfHost host) on cpu
-    requires nonzero(host.values.ir.inspect)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.memory.move_rows) requires nonzero(host.memory.drop_origin) {
     if(indexed.tag==INDEXED_DATA && memory){
         vf_memory_forget(values,indexed.a,false,0u64,0,host.memory);
     }else if(indexed.tag==INDEXED_POINTER){
         usize index=0u64;
         while(index<indexed.second.count){
-            View alias=host.values.ir.inspect(Node(span_item_at(indexed.second,index),N_MEMORY_ALIAS));
+            View alias=host.values.inspect(Node(span_item_at(indexed.second,index),N_MEMORY_ALIAS));
             vf_forget_alias(alias,values,memory,host);
             index+=1u64;
         }
     }
 }
 void vf_forget_call(Node source,address values,VfHost host) on cpu
-    requires nonzero(host.values.ir.inspect)
+    requires nonzero(host.values.inspect)
     requires nonzero(host.memory.move_rows) requires nonzero(host.memory.drop_origin) {
-    Host ir=host.values.ir;
+    Host ir=host.values;
     View call=ir.inspect(source);
     usize index=0u64;
     while(index<call.first.count){
@@ -1489,23 +1489,23 @@ extern "C" void value_release_origins(address state,cfn<address,address,u64,u64>
     vf_release(book.facts,host.resize);
 }
 
-VfExpression value_expression(View node,Span registers,RegisterHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+VfExpression value_expression(View node,Span registers,Host host) on cpu
+    requires nonzero(host.inspect) {
     u32 kind=node.tag;
     if(kind==OP_CONSTANT){return VfExpression(1,u32(node.c),node.b,0u64,0u64,0u64);}
     if(kind==OP_INDEX_VALUE){return VfExpression(2,0,0u64,0u64,0u64,0u64);}
     if(kind==OP_UNIFORM){return VfExpression(3,0,node.b,0u64,0u64,0u64);}
     if(kind==OP_BUFFER_STRIDE){return VfExpression(4,0,node.b,0u64,0u64,0u64);}
-    if(kind==OP_UNARY){return VfExpression(5,u32(node.c),node.b,u64(host.scalar(registers,node.a).kind),0u64,0u64);}
-    if(kind==OP_BINARY){return VfExpression(6,host.ir.inspect(node.right).tag,node.b,node.c,0u64,0u64);}
-    if(kind==OP_CAST){return VfExpression(7,host.scalar(registers,node.a).kind,node.b,0u64,0u64,0u64);}
+    if(kind==OP_UNARY){return VfExpression(5,u32(node.c),node.b,u64(register_scalar(registers,node.a,host)),0u64,0u64);}
+    if(kind==OP_BINARY){return VfExpression(6,host.inspect(node.right).tag,node.b,node.c,0u64,0u64);}
+    if(kind==OP_CAST){return VfExpression(7,register_scalar(registers,node.a,host),node.b,0u64,0u64,0u64);}
     if(kind==OP_MATH){return VfExpression(8,u32(node.b),0u64,0u64,0u64,node.first.count);}
     if(kind==OP_SELECT_VALUE){return VfExpression(9,0,node.b,node.c,node.d,0u64);}
     return VfExpression(0,0,0u64,0u64,0u64,0u64);
 }
 VfAction value_instruction(address instruction,address retained_at,address values,address expressions,
     inout VfRows divisions,inout VfFlow flow,address context,Span registers,VfHost host) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.scalar) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.resize)
@@ -1518,7 +1518,7 @@ VfAction value_instruction(address instruction,address retained_at,address value
         rewrite_operands(RewriteNode(instruction,N_INSTRUCTION),host.rewrite,
             RewriteInputMap(register_state,c_function(value_root)));
     }
-    View node=host.values.ir.inspect(Node(instruction,N_INSTRUCTION));
+    View node=host.values.inspect(Node(instruction,N_INSTRUCTION));
     u32 kind=node.tag;
     address none=unsafe_address(0u64);
     if(kind==OP_BRANCH || kind==OP_LOOP_VALUE || kind==OP_SCOPE || kind==OP_EXIT_VALUE || kind==OP_RAISE ||
@@ -1526,8 +1526,8 @@ VfAction value_instruction(address instruction,address retained_at,address value
         divisions.count=0u64;
     }
     if(kind==OP_INTEGER_DIVIDE){
-        View result=host.values.ir.inspect(node.right);
-        View divisor=host.values.ir.inspect(node.left);
+        View result=host.values.inspect(node.right);
+        View divisor=host.values.inspect(node.left);
         u32 mask=result.tag==2 ? 3 : result.tag+1;
         u64 quotient_result=result.tag==1 ? 0u64 : result.a;
         u64 remainder_result=result.tag==2 ? result.b : (result.tag==1 ? result.a : 0u64);
@@ -1596,8 +1596,8 @@ VfAction value_instruction(address instruction,address retained_at,address value
     else if(kind==OP_EXIT_VALUE){vf_merge(flow.exits,vf_snapshot(register_state,host.resize_rows),host.resize_rows);continuing=false;}
     else if(kind==OP_BREAK_VALUE || kind==OP_CONTINUE_VALUE){continuing=false;}
     else if(kind==OP_ATOMIC){
-        if(host.values.ir.inspect(node.right).tag!=0){
-            vf_forget_indexed(host.values.ir.inspect(node.left),values,false,host);
+        if(host.values.inspect(node.right).tag!=0){
+            vf_forget_indexed(host.values.inspect(node.left),values,false,host);
         }
         vf_clear_memory(vf_memory_rows(values),host.memory);
     } else if(kind==OP_APPEND || kind==OP_TILE_BARRIER){vf_clear_memory(vf_memory_rows(values),host.memory);}
@@ -1611,7 +1611,7 @@ VfAction value_instruction(address instruction,address retained_at,address value
         vf_put(register_state,VfRegMap::Locals,node.b,node.a,host.resize_rows);
     } else if(kind==OP_STORE_LOCAL){vf_put(register_state,VfRegMap::Locals,node.a,node.b,host.resize_rows);}
     else if(kind==OP_STORE_LOCAL_INDEXED){vf_remove_range(register_state,node.a,node.a+node.b);}
-    else if(kind==OP_STORE_INDEXED){vf_forget_indexed(host.values.ir.inspect(node.left),values,true,host);}
+    else if(kind==OP_STORE_INDEXED){vf_forget_indexed(host.values.inspect(node.left),values,true,host);}
     else if(kind==OP_LOAD){
         VfMemory old=vf_memory_get(values,node.b,node.c,u32(node.d),host.memory);
         if(old.present!=0){
@@ -1642,8 +1642,8 @@ VfAction value_instruction(address instruction,address retained_at,address value
         vf_release_values(yes,host);
         vf_release_values(no,host);
     } else if(kind==OP_LOOP_VALUE){
-        visit_local_writes(node.first,host.values.ir,register_state,c_function(vf_remove_local));
-        visit_local_writes(node.second,host.values.ir,register_state,c_function(vf_remove_local));
+        visit_local_writes(node.first,host.values,register_state,c_function(vf_remove_local));
+        visit_local_writes(node.second,host.values,register_state,c_function(vf_remove_local));
         InstructionStorage storage=host.storage(instruction);
         VfPath after=vf_snapshot(register_state,host.resize_rows);
         vf_clear_memory(vf_memory_rows(values),host.memory);
@@ -1669,7 +1669,7 @@ VfAction value_instruction(address instruction,address retained_at,address value
 }
 extern "C" VfFlow value_block(address block,address values,address expressions,address context,
     Span registers,VfHost host,bool keep_expressions) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.scalar) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.resize)
@@ -1716,7 +1716,7 @@ RewriteSpan vf_reduction_root(address roots,u64 index) on cpu {
 }
 
 extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
-    requires nonzero(host.values.ir.inspect) requires nonzero(host.values.scalar) requires nonzero(host.storage)
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.resize) requires nonzero(host.origin.discard)
@@ -1757,7 +1757,7 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     part=0u64;
     while(part<4u64){
         Span code=host.instruction_span(vf_reduction_part(input.parts,part));
-        value_retain_origins(RewriteSpan(code.data,code.count,code.stride),book,host.values.ir,host.rewrite,host.origin.stride,writer);
+        value_retain_origins(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,host.origin.stride,writer);
         part+=1u64;
     }
     if(origins.inputs!=address()){
