@@ -67,6 +67,15 @@ extern "C" FrameSaveLayout frame_save_layout(ColorLayout scalar, ColorLayout pac
 }
 
 
+u64 align_frame_bytes(u64 end) on cpu {
+    return (end + 15u64) & ~15u64;
+}
+
+u64 range_frame_bytes(u64 end,bool sparse) on cpu {
+    if (end > 2147483647u64) { return end; }
+    return align_frame_bytes(end + (sparse ? 16u64 : 0u64));
+}
+
 extern "C" TileFrameLayout tile_frame(u64 data_end, u64 width, Span shared, TileFrameSource source) on cpu
     requires nonzero(source.live) requires nonzero(source.scalar) {
     u64 stride = width * 4u64;
@@ -165,7 +174,7 @@ u64 save_stack_register(u8 register, u64 cursor, u64 index, FrameOutput output) 
     return end;
 }
 
-FramePrologue save_frame(u32 frame, u64 push_end, u64 pushed, FrameOutput output) on cpu {
+FramePrologue save_frame(u32 frame, u64 push_end, u64 pushed, FrameOutput output, FrameSaveLayout storage) on cpu {
     u64 used = pushed;
     u64 cursor = push_end;
     u64 code = address_bits(output.code);
@@ -180,26 +189,26 @@ FramePrologue save_frame(u32 frame, u64 push_end, u64 pushed, FrameOutput output
         used += 1u64;
     }
     address remaining = unsafe_address(rows + used * size_of<Operation>());
-    u64 saved = preserve_registers(output.saved, cursor, remaining, unsafe_address(code + cursor));
-    return FramePrologue(push_end, cursor, cursor + saved, probe, used + output.count);
+    u64 saved = preserve_registers(storage.saved, cursor, remaining, unsafe_address(code + cursor));
+    return FramePrologue(push_end, cursor, cursor + saved, probe, used + storage.count);
 }
 
-extern "C" FramePrologue function_frame_prologue(u32 frame, bool scratch, u64 start, FrameOutput output) on cpu {
+extern "C" FramePrologue function_frame_prologue(u32 frame, bool scratch, u64 start, FrameOutput output, FrameSaveLayout storage) on cpu {
     u64 end = scratch ? save_stack_register(u8(15), start, 0u64, output) : start;
-    return save_frame(frame, end, u64(scratch), output);
+    return save_frame(frame, end, u64(scratch), output, storage);
 }
 
-extern "C" RangePrologue range_prologue(u32 frame, u64 count, address context, RangeFrameHost host) on cpu
+extern "C" RangePrologue range_prologue(u32 frame, FrameSaveLayout storage, address context, RangeFrameHost host) on cpu
     requires nonzero(host.reserve) requires nonzero(host.publish) {
-    FrameOutput buffers = host.reserve(context, 39u64 + 9u64 * count, 6u64 + count);
+    FrameOutput buffers = host.reserve(context, 39u64 + 9u64 * storage.count, 6u64 + storage.count);
     u64 cursor = 0u64;
     for (index in 0..RANGE_SAVE_COUNT) {
         cursor = save_stack_register(RANGE_SAVES[index], cursor, u64(index), buffers);
     }
-    FramePrologue entry = save_frame(frame, cursor, u64(RANGE_SAVE_COUNT), buffers);
+    FramePrologue entry = save_frame(frame, cursor, u64(RANGE_SAVE_COUNT), buffers, storage);
     u64 end = entry.end + range_arguments(unsafe_address(address_bits(buffers.code) + entry.end));
     host.publish(context, FrameEntry(end, entry.probe_field, entry.operations, u8(entry.end)));
-    return RangePrologue(end, buffers.saved, buffers.count, frame + 8 * RANGE_SAVE_COUNT);
+    return RangePrologue(end, frame + 8 * RANGE_SAVE_COUNT);
 }
 
 struct RestoredFrame { u64 saved_end; u64 frame_end; };
@@ -222,14 +231,14 @@ extern "C" FunctionEpilogue function_epilogue(u32 frame, u32 scratch, SavedLayou
         cursor - bytes, cursor + 1u64 - bytes);
 }
 
-extern "C" u64 range_epilogue(u32 frame, RangePrologue entry, address image, u64 end, u64 exits) on cpu {
+extern "C" u64 range_epilogue(u32 frame, FrameSaveLayout storage, address image, u64 end, u64 exits) on cpu {
     u64 base = address_bits(image);
     u64 start = base + end;
     unsafe_position<u8>(unsafe_address(start)) = u8(0x31);
     unsafe_position<u8>(unsafe_address(start + 1u64)) = u8(0xc0);
     u64 cursor = start + 2u64;
     patch_control_branches(image, end + 2u64, exits);
-    cursor = restore_frame(frame, entry.saved, cursor).frame_end;
+    cursor = restore_frame(frame, storage.saved, cursor).frame_end;
     for (index in 0..RANGE_SAVE_COUNT) {
         u8 register = RANGE_SAVES[RANGE_SAVE_COUNT - 1 - index];
         cursor += stack_register(register, true, unsafe_address(cursor));

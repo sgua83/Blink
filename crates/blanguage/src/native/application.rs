@@ -56,7 +56,7 @@ const FUNCTION_HOST: FunctionHost = FunctionHost {
 
 #[repr(C)]
 struct FunctionCodeInput {
-    data_end: u64,
+    storage: allocation::FrameSaveLayout,
     code: dataflow::Span,
     emitter: *mut c_void,
     result: Node,
@@ -64,7 +64,6 @@ struct FunctionCodeInput {
     parameters: usize,
     inputs: dataflow::Span,
     outputs: dataflow::Span,
-    saved: usize,
 }
 
 #[repr(C)]
@@ -176,7 +175,7 @@ fn emit_value(
 
     let emitter = std::ptr::from_mut(&mut e);
     let input = FunctionCodeInput {
-        data_end: e.frame.end,
+        storage: e.frame.storage,
         code: dataflow::Span::slice(&code),
         emitter: emitter.cast(),
         result: result.map_or(Node::EMPTY, Node::ty),
@@ -184,7 +183,6 @@ fn emit_value(
         parameters: parameters.len(),
         inputs: dataflow::Span::slice(&body.inputs),
         outputs: dataflow::Span::slice(&body.outputs),
-        saved: e.frame.saved_count,
     };
     let mut emission = FunctionEmission { emitter, parameters };
     let compiled = unsafe {

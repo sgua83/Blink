@@ -36,10 +36,11 @@ pub(super) struct SavedLayout {
 }
 
 #[repr(C)]
-struct FrameSaveLayout {
+#[derive(Clone, Copy)]
+pub(super) struct FrameSaveLayout {
     saved: SavedLayout,
     count: usize,
-    end: u64,
+    pub(super) end: u64,
 }
 
 #[repr(C)]
@@ -81,9 +82,7 @@ unsafe extern "C" {
 }
 
 pub(super) struct Frame {
-    pub saved: SavedLayout,
-    pub saved_count: usize,
-    pub end: u64,
+    pub(super) storage: FrameSaveLayout,
     tile_shared: TileLayout,
     tile_private: Span,
 }
@@ -185,7 +184,7 @@ impl Frame {
             slots: allocation.positions.rows.count, context: ptr::from_ref(&facts).cast(),
             live: tile_frame_live, scalar: tile_frame_scalar,
         };
-        let layout = unsafe { tile_frame(self.end, u64::from(workgroup), Span::mutable(&mut shared), source) };
+        let layout = unsafe { tile_frame(self.storage.end, u64::from(workgroup), Span::mutable(&mut shared), source) };
         self.tile_private = layout.private_slots;
         self.tile_shared = shared;
         layout.end
@@ -201,11 +200,8 @@ impl Frame {
 
     pub fn new(scalar: &Allocation, packet: Option<&PacketAllocation>) -> Self {
         let packet_layout = packet.map_or(ColorLayout::default(), |allocation| allocation.layout);
-        let FrameSaveLayout { saved, count, end } = unsafe { frame_save_layout(scalar.layout, packet_layout) };
         Self {
-            saved,
-            saved_count: count,
-            end,
+            storage: unsafe { frame_save_layout(scalar.layout, packet_layout) },
             tile_shared: Vec::new(),
             tile_private: Span::EMPTY,
         }

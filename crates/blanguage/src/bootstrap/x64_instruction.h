@@ -659,9 +659,9 @@ struct MapRangeInput {
     usize binding;
     u32 word;
     u32 selected;
-    u32 frame;
     u32 tile_scope;
-    u64 saved;
+    FrameSaveLayout storage;
+    u64 data_end;
 };
 struct TilePhaseView { Span code; Node step; Span live_in; Span saved; };
 struct ScalarStorageEncoding { u64 length; u64 literal; u64 field; };
@@ -710,7 +710,7 @@ struct FunctionHost {
 
 
 struct FunctionCodeInput {
-    u64 data_end;
+    FrameSaveLayout storage;
     Span code;
     address emitter;
     Node result;
@@ -718,7 +718,6 @@ struct FunctionCodeInput {
     u64 parameters;
     Span inputs;
     Span outputs;
-    u64 saved;
 };
 struct FunctionCode { u64 stack; u32 oversized; u32 status; };
 
@@ -732,7 +731,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish);
 
-struct RangeBodyProduct { u32 stack_bytes; u32 status; };
+struct RangeBodyProduct { u32 stack_bytes; u32 status; u32 oversized; };
 
 struct MapRangeHost {
     address emitter;
@@ -758,8 +757,7 @@ struct CustomRangeInput {
     Span summary;
     CpuRangeBody body;
     CpuRangePlan plan;
-    u32 frame;
-    u64 saved;
+    FrameSaveLayout storage;
 };
 
 // B owns the frame and lexical control targets for this emission. The original

@@ -203,8 +203,7 @@ struct CustomRangeInput {
     summary: Span,
     body: RangeBody,
     plan: RangePlan,
-    frame: u32,
-    saved: usize,
+    storage: allocation::FrameSaveLayout,
 }
 
 unsafe extern "C" {
@@ -270,8 +269,6 @@ pub(super) fn emit(
     let allocation = Allocation::new(&lowered.locals, &mut graph, false);
     drop(graph);
     let layout = Frame::new(&allocation, None);
-    let frame = i32::try_from(layout.end.div_ceil(16) * 16)
-        .map_err(|_| "原生集合栈帧超过 x64 范围函数 ABI")? as u32;
     let mut e = Emitter {
         tile_reads: super::Span::EMPTY,
         unwind: Vec::new(),
@@ -292,15 +289,13 @@ pub(super) fn emit(
         allocation,
         frame: layout,
     };
-    let saved = e.frame.saved_count;
     let emitter = std::ptr::from_mut(&mut e);
     let input = CustomRangeInput {
         code: Span::slice(&lowered.code), summary: Span::slice(&r.ty.components),
-        body, plan, frame, saved,
+        body, plan, storage: e.frame.storage,
     };
     let emitted = unsafe {
         emit_custom_range(emitter.cast(), input, ScalarHost::new(emitter.cast()), RANGE_FRAME_HOST)
     };
-    emitted.status.result()?;
-    Ok(e.finish(emitted.stack_bytes))
+    emitted.finish(e, "原生集合栈帧超过 x64 范围函数 ABI")
 }

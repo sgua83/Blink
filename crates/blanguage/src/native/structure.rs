@@ -181,7 +181,7 @@ impl ScalarHost {
             relocation: scalar_relocation,
             call_site: scalar_call_site,
             tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.private_slots(),
-                stack_end: e.frame.end as u32, observe: observe_parallel },
+                stack_end: e.frame.storage.end as u32, observe: observe_parallel },
             abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
             abi_field_offset: std::mem::offset_of!((Scalar, u32), 1) as u32,
             textures: Span::slice(e.textures),

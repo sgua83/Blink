@@ -3053,7 +3053,7 @@ FunctionFrame function_frame(u64 data_end, AbiType result, u32 flags) on cpu {
     u64 result_at = 0u64;
     if (hidden) { result_at = (data_end + 7u64) & ~7u64; }
     u64 data_bytes = data_end + (hidden ? 8u64 : 0u64);
-    u64 bytes = (data_bytes + 15u64) & ~15u64;
+    u64 bytes = align_frame_bytes(data_bytes);
     if (!scratch && bytes != 0u64) { bytes += 8u64; }
     u64 home = bytes + (scratch ? 16u64 : 8u64);
     return FunctionFrame(bytes, home, result_at, bytes + (scratch ? 8u64 : 0u64), location);
@@ -3079,7 +3079,7 @@ u64 move_function_parameter(address context, u64 index, u64 slot, u64 home, inou
 }
 
 FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
-    u32 flags, FrameOutput output, Span inputs, AbiOperands operands, FunctionHost host) on cpu
+    u32 flags, FrameOutput output, FrameSaveLayout storage, Span inputs, AbiOperands operands, FunctionHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.parameter) requires nonzero(host.publish) {
     u64 image = address_bits(output.code);
     u64 cursor = 0u64;
@@ -3105,7 +3105,7 @@ FrameEntry function_prologue(address context, u64 count, FunctionFrame frame,
         }
         index += 1u64;
     }
-    FramePrologue saved = function_frame_prologue(u32(frame.bytes), (flags & 2) != 0, cursor, output);
+    FramePrologue saved = function_frame_prologue(u32(frame.bytes), (flags & 2) != 0, cursor, output, storage);
     if (saved.push_end != cursor) {
         host.publish(context, FunctionRange(cursor, saved.push_end, 0u64, 0u64, FunctionRangeKind::ScratchSave));
     }
@@ -3177,14 +3177,14 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish) {
     AbiType result_type = abi_type(input.result, abi.ir);
-    FunctionFrame frame = function_frame(input.data_end, result_type, input.flags);
+    FunctionFrame frame = function_frame(input.storage.end, result_type, input.flags);
     if (frame.bytes > 2147483647u64) { return FunctionCode(0u64, 1, 0); }
 
-    u64 entry_bytes = 2u64 + 17u64 + 9u64 * input.saved + 4u64 * 9u64 + 24u64
+    u64 entry_bytes = 2u64 + 17u64 + 9u64 * input.storage.count + 4u64 * 9u64 + 24u64
         + 16u64 * input.parameters + 24u64 * u64(input.inputs.count);
-    FrameOutput entry = storage.reserve(input.emitter, entry_bytes, 2u64 + input.saved);
+    FrameOutput entry = storage.reserve(input.emitter, entry_bytes, 2u64 + input.storage.count);
     AbiOperands operands = abi_operands(scalar);
-    FrameEntry prologue = function_prologue(context, input.parameters, frame, input.flags, entry, input.inputs, operands, abi);
+    FrameEntry prologue = function_prologue(context, input.parameters, frame, input.flags, entry, input.storage, input.inputs, operands, abi);
     u64 exits = 0u64;
     ControlTargets targets = ControlTargets(address_of(exits), address_of(exits), address(), 0u64);
     storage.publish(input.emitter, prologue);
@@ -3213,9 +3213,9 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
         abi.publish(context, FunctionRange(value_end, result_end, 0u64, 0u64, FunctionRangeKind::SuccessStatus));
     }
 
-    NativeCodeBuffer exiting = scalar.reserve(input.emitter, 10u64 + 9u64 * input.saved);
+    NativeCodeBuffer exiting = scalar.reserve(input.emitter, 10u64 + 9u64 * input.storage.count);
     FunctionEpilogue tail = function_epilogue(u32(frame.bytes), (input.flags & 2) >> 1,
-        entry.saved, exiting.image, exiting.end, exits);
+        input.storage.saved, exiting.image, exiting.end, exits);
     scalar.commit(input.emitter, tail.end);
     abi.publish(context, FunctionRange(exiting.end, tail.saved_end, 0u64, 0u64, FunctionRangeKind::NonvolatileRestore));
     if (tail.frame_end != tail.saved_end) {
@@ -6702,11 +6702,11 @@ void advance_tile_phase(MapRangeHost host, Span saved, u64 phase, u32 base, u64 
     map_range_detail(host, buffer.end, end, usize(phase), 0, ParallelRangeKind::TilePhaseAdvance);
 }
 
-u64 finish_range_frame(u32 frame, RangePrologue entry, u64 exits, address context,
+u64 finish_range_frame(u32 frame, FrameSaveLayout storage, u64 exits, address context,
     cfn<NativeCodeBuffer,address,u64> reserve, cfn<void,address,u64> commit) on cpu
     requires nonzero(reserve) requires nonzero(commit) {
-    NativeCodeBuffer buffer = reserve(context, 20u64 + 9u64 * entry.count);
-    u64 end = range_epilogue(frame, entry, buffer.image, buffer.end, exits);
+    NativeCodeBuffer buffer = reserve(context, 20u64 + 9u64 * storage.count);
+    u64 end = range_epilogue(frame, storage, buffer.image, buffer.end, exits);
     commit(context, end);
     return end;
 }
@@ -6721,13 +6721,17 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
     requires nonzero(host.scalar.tile.observe) {
+    bool packet = input.packet != address();
+    u64 bytes = range_frame_bytes(input.data_end, packet && input.selected != 0);
+    if (bytes > 2147483647u64) { return RangeBodyProduct(0, 0, 1); }
+    u32 frame = u32(bytes);
     u64 exits = 0u64;
     ControlTargets targets = ControlTargets(address_of(exits), address_of(exits), address(), 0u64);
-    RangePrologue entry = range_prologue(input.frame, input.saved, host.emitter, host.frame);
-    map_range_detail(host, 0u64, entry.end, usize(0), input.frame, ParallelRangeKind::Enter);
+    RangePrologue entry = range_prologue(frame, input.storage, host.emitter, host.frame);
+    map_range_detail(host, 0u64, entry.end, usize(0), frame, ParallelRangeKind::Enter);
     u32 data = u32(input.binding) * host.scalar.addresses.buffer_bytes;
     u32 stride = data + host.scalar.addresses.stride_field;
-    if (address_bits(input.packet) != 0u64) { emit_map_packet(input, host, targets, data, stride); }
+    if (packet) { emit_map_packet(input, host, targets, data, stride); }
 
     NativeCodeBuffer buffer = host.scalar.reserve(host.emitter, 64u64);
     ScalarRangePrefix prefix = scalar_range_prefix(buffer.image, buffer.end, input.selected, data, stride, input.word);
@@ -6749,7 +6753,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
             u64 begin = move_tile_base(host, base, phase, true);
             emit_tile_private_values(host, row.live_in, phase, true);
             u32 status = emit_scalar_body(host.emitter, row.code, targets, host.scalar);
-            if (status != 0) { return RangeBodyProduct(entry.stack_bytes, status); }
+            if (status != 0) { return RangeBodyProduct(entry.stack_bytes, status, 0); }
             if (address_bits(row.step.data) == 0u64) {
                 advance_tile_phase(host, row.saved, phase, base, begin);
             } else {
@@ -6771,14 +6775,14 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     } else {
         if (input.tile_scope != 0) { emit_map_tile_input(input, host); }
         u32 status = emit_scalar_body(host.emitter, input.code, targets, host.scalar);
-        if (status != 0) { return RangeBodyProduct(entry.stack_bytes, status); }
+        if (status != 0) { return RangeBodyProduct(entry.stack_bytes, status, 0); }
         step = u8(1);
     }
     u64 exit = close_map_loop(host, buffer.end, prefix.exit_field, prefix.skip_field, step,
         ParallelRangeKind::ScalarAdvance, ParallelRangeKind::ScalarBackEdge);
-    u64 end = finish_range_frame(input.frame, entry, exits, host.emitter, host.scalar.reserve, host.scalar.commit);
-    map_range_detail(host, exit, end, usize(0), input.frame, ParallelRangeKind::Exit);
-    return RangeBodyProduct(entry.stack_bytes, 0);
+    u64 end = finish_range_frame(frame, input.storage, exits, host.emitter, host.scalar.reserve, host.scalar.commit);
+    map_range_detail(host, exit, end, usize(0), frame, ParallelRangeKind::Exit);
+    return RangeBodyProduct(entry.stack_bytes, 0, 0);
 }
 
 u64 scalar_storage_read(MoveLocation dst, MoveLocation memory, ScalarEncoding scalar, address output) on cpu {
@@ -7133,12 +7137,15 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish) {
-    RangePrologue entry = range_prologue(input.frame, input.saved, emitter, frame);
+    u64 frame_bytes = range_frame_bytes(input.storage.end, false);
+    if (frame_bytes > 2147483647u64) { return RangeBodyProduct(0, 0, 1); }
+    u32 frame_size = u32(frame_bytes);
+    RangePrologue entry = range_prologue(frame_size, input.storage, emitter, frame);
     u32 stack_bytes = entry.stack_bytes;
     u64 exits = 0u64;
     ControlTargets targets = ControlTargets(address_of(exits), address_of(exits), address(), 0u64);
     u32 status = emit_scalar_body(emitter, range_code_slice(input.code,0u64,input.body.ends[0]), targets, scalar);
-    if (status != 0) { return RangeBodyProduct(stack_bytes, status); }
+    if (status != 0) { return RangeBodyProduct(stack_bytes, status, 0); }
 
     NativeCodeBuffer buffer = scalar.reserve(emitter, 16u64);
     u64 begin = buffer.end;
@@ -7152,14 +7159,14 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
         body_targets = ControlTargets(targets.function, targets.block, address_of(breaks), begin);
     }
     status = emit_scalar_body(emitter, range_code_slice(input.code,input.body.ends[0],input.body.ends[1]), body_targets, scalar);
-    if (status != 0) { return RangeBodyProduct(stack_bytes, status); }
+    if (status != 0) { return RangeBodyProduct(stack_bytes, status, 0); }
     buffer = scalar.reserve(emitter, 8u64);
     RangeEnd range = finish_range(buffer.image, buffer.end, begin, bounds_end - 4u64, 0u64, u8(1));
     scalar.commit(emitter, range.end);
     patch_control_branches(buffer.image, range.end, breaks);
 
     status = emit_scalar_body(emitter, range_code_slice(input.code,input.body.ends[1],input.code.count), targets, scalar);
-    if (status != 0) { return RangeBodyProduct(stack_bytes, status); }
+    if (status != 0) { return RangeBodyProduct(stack_bytes, status, 0); }
     if (input.plan.publish != 0) {
         usize summary_count=input.summary.count+input.plan.summary_extra;
         buffer = scalar.reserve(emitter, 16u64 + 24u64 * summary_count);
@@ -7170,6 +7177,6 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
             summary, abi_operands(scalar), output);
         scalar.commit(emitter, buffer.end + bytes);
     }
-    finish_range_frame(input.frame, entry, exits, emitter, scalar.reserve, scalar.commit);
-    return RangeBodyProduct(stack_bytes, 0);
+    finish_range_frame(frame_size, input.storage, exits, emitter, scalar.reserve, scalar.commit);
+    return RangeBodyProduct(stack_bytes, 0, 0);
 }

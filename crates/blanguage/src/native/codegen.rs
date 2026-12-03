@@ -50,8 +50,6 @@ struct UnwindOperation {
 struct FrameOutput {
     code: *mut u8,
     operations: *mut UnwindOperation,
-    saved: allocation::SavedLayout,
-    count: usize,
 }
 
 #[repr(C)]
@@ -298,7 +296,6 @@ impl Emitter<'_> {
         self.unwind.reserve(operations);
         FrameOutput {
             code: self.code.as_mut_ptr(), operations: self.unwind.as_mut_ptr(),
-            saved: self.frame.saved, count: self.frame.saved_count,
         }
     }
     unsafe fn publish_frame(&mut self, entry: FrameEntry) {
@@ -341,9 +338,9 @@ struct MapRangeInput {
     binding: usize,
     word: u32,
     selected: u32,
-    frame: u32,
     tile_scope: u32,
-    saved: usize,
+    storage: allocation::FrameSaveLayout,
+    data_end: u64,
 }
 
 #[repr(C)]
@@ -365,6 +362,17 @@ type MapRangeSlot = *mut std::ffi::c_void;
 struct RangeBodyProduct {
     stack_bytes: u32,
     status: ScalarBodyStatus,
+    oversized: u32,
+}
+
+impl RangeBodyProduct {
+    fn finish(self, emitter: Emitter<'_>, oversized: &'static str) -> Result<NativeCode, &'static str> {
+        if self.oversized != 0 {
+            return Err(oversized);
+        }
+        self.status.result()?;
+        Ok(emitter.finish(self.stack_bytes))
+    }
 }
 
 #[repr(C)]
@@ -434,11 +442,8 @@ fn emit_map(
     let data_end = if tile_scope {
         frame_layout.layout_tile(&allocation, &registers, &stage.locals, workgroup, &phases, layout)
     } else {
-        frame_layout.end
+        frame_layout.storage.end
     };
-    let bytes = data_end + if packet.is_some() && stage.selection.is_some() { 16 } else { 0 };
-    let frame = i32::try_from(bytes.div_ceil(16) * 16)
-        .map_err(|_| "原生 tile 栈帧超过 x64 范围函数 ABI")? as u32;
     let mut e = Emitter {
         tile_reads: Span::slice(reads),
         unwind: Vec::new(),
@@ -471,8 +476,8 @@ fn emit_map(
         inputs: Span::slice(inputs),
         phase_count: phases.len(),
         packet: packet_input.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-        binding, word, selected, frame,
-        tile_scope: u32::from(tile_scope), saved: e.frame.saved_count,
+        binding, word, selected, tile_scope: u32::from(tile_scope),
+        storage: e.frame.storage, data_end,
     };
     let emitter = std::ptr::from_mut(&mut e).cast();
     let emitted = unsafe {
@@ -484,6 +489,5 @@ fn emit_map(
             phase: map_range_phase,
         })
     };
-    emitted.status.result()?;
-    Ok(e.finish(emitted.stack_bytes))
+    emitted.finish(e, "原生 tile 栈帧超过 x64 范围函数 ABI")
 }
