@@ -184,16 +184,27 @@ Search locate<const VIEW:u32,const DOMAIN:u32 in {0,1,2}>(address records, u64 r
     return result;
 }
 
+void resize_tree(address owner,OrderedTree tree,u64 stride,u64 capacity) on cpu {
+    address records = tree.capacity == 0u64
+        ? HeapAlloc(GetProcessHeap(),0,capacity * stride)
+        : HeapReAlloc(GetProcessHeap(),0,tree.records,capacity * stride);
+    if (records == address()) { abort(); return; }
+    unsafe_position<OrderedTree>(owner).records = records;
+    unsafe_position<OrderedTree>(owner).capacity = capacity;
+}
+
 void grow(address owner, OrderedTree tree, u64 bytes) on cpu requires nonzero(bytes) {
     u64 limit = 9223372036854775807u64 / bytes;
     if (tree.count == limit) { abort(); return; }
     u64 capacity = tree.capacity == 0u64 ? 4u64 : tree.count + min(tree.count,limit - tree.count);
-    address records = tree.capacity == 0u64
-        ? HeapAlloc(GetProcessHeap(),0,capacity * bytes)
-        : HeapReAlloc(GetProcessHeap(),0,tree.records,capacity * bytes);
-    if (records == address()) { abort(); return; }
-    unsafe_position<OrderedTree>(owner).records = records;
-    unsafe_position<OrderedTree>(owner).capacity = capacity;
+    resize_tree(owner,tree,bytes,capacity);
+}
+
+extern "C" void fact_tree_reserve(address owner,u64 count) on cpu {
+    let tree = unsafe_position<OrderedTree>(owner);
+    if (count <= tree.capacity) { return; }
+    if (count > 9223372036854775807u64 / size_of<FactCell>()) { abort(); return; }
+    resize_tree(owner,tree,size_of<FactCell>(),count);
 }
 
 extern "C" void fact_tree_clear(address owner) on cpu {
@@ -798,6 +809,52 @@ extern "C" i32 ordered_tree_compare(address left,address right,u64 stride,
 
 extern "C" i32 fact_tree_compare(address left,address right) on cpu {
     return ordered_tree_compare(left,right,tree_stride<0>(),c_function(order_fact<0>));
+}
+
+extern "C" u64 fact_tree_union_count(address left,address right) on cpu {
+    OrderedTree a = unsafe_position<OrderedTree>(left);
+    OrderedTree b = unsafe_position<OrderedTree>(right);
+    if (a.count > b.count) {
+        let swap = a;
+        a = b;
+        b = swap;
+    }
+    if (a.count == 0u64 || left == right) { return b.count; }
+    u64 count = a.count+b.count;
+    u64 first = extreme<0>(a.records,a.root,false);
+    // A sparse input can count matches without walking the untouched keys.
+    if (a.count <= b.count / max(1u64,unsafe_position<OrderedNode>(node<0>(b.records,b.root)).height)) {
+        while (first != 0u64) {
+            if (locate<0,0>(b.records,b.root,payload<0>(a.records,first)).exact != 0u64) {
+                count-=1u64;
+            }
+            first=neighbor<0>(a.records,first,false);
+        }
+        return count;
+    }
+    u64 second = extreme<0>(b.records,b.root,false);
+    while (first != 0u64 && second != 0u64) {
+        i32 order=order_fact<0>(payload<0>(a.records,first),payload<0>(b.records,second));
+        if (order == 0) { count-=1u64; }
+        if (order <= 0) { first=neighbor<0>(a.records,first,false); }
+        if (order >= 0) { second=neighbor<0>(b.records,second,false); }
+    }
+    return count;
+}
+
+extern "C" void fact_tree_extend_ordered(address output,address source,u64 count) on cpu {
+    fact_tree_reserve(output,count);
+    FactCursor cursor = fact_tree_cursor(source);
+    u64 position = 0u64;
+    address key = fact_tree_next(source,address_of(cursor),0);
+    while (key != address()) {
+        let place=ordered_tree_seek_next(output,size_of<FactCell>(),key,position,c_function(order_fact<0>));
+        if (place.entry == address()) {
+            let slot=ordered_tree_insert_slot(output,size_of<FactCell>(),place.parent,place.order);
+            RtlMoveMemory(slot,key,size_of<FactKey>());
+        }
+        key=fact_tree_next(source,address_of(cursor),0);
+    }
 }
 
 extern "C" u32 fact_tree_relation(address left, address right, u32 subset) on cpu {

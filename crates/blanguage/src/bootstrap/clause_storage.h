@@ -24,10 +24,8 @@ extern "C" void clause_retain_identity(address payload) on cpu;
 extern "C" void clause_release_identity(address payload) on cpu;
 extern "C" void clause_release(address payload) on cpu;
 
-struct MutableQueryFacts { address owner; address facts; };
 extern "C" address query_facts_read(address owner) on cpu;
 extern "C" address query_facts_unique(address owner) on cpu;
-extern "C" MutableQueryFacts query_facts_make_unique(address owner) on cpu;
 extern "C" void query_facts_take(address owner,address output) on cpu;
 
 extern "C" address checked_clause_facts(address facts) on cpu;

@@ -963,39 +963,34 @@ RequiredValue required_leaf_value(address environment,address facts) on cpu {
     return RequiredValue(clause_facts(output), 1);
 }
 
-void append_required(address output,address source) on cpu {
-    FactCursor cursor = fact_tree_cursor(source);
-    while (true) {
-        let key = fact_tree_next(source, address_of(cursor), 0);
-        if (key == address()) { break; }
-        fact_tree_insert(output, key);
-    }
-}
-
 RequiredValue required_union_values(RequiredValue left,RequiredValue right) on cpu {
-    let a = required_facts(left);
-    let b = required_facts(right);
-    if (fact_tree_relation(a, b, 1) != 0) { release_required(left); return right; }
-    if (fact_tree_relation(b, a, 1) != 0) { release_required(right); return left; }
-    if (cross_conflict(a, b, 1) != 0) {
+    let a=required_facts(left);
+    let b=required_facts(right);
+    let a_count=unsafe_position<OrderedTree>(a).count;
+    let b_count=unsafe_position<OrderedTree>(b).count;
+    let count=fact_tree_union_count(a,b);
+    if (count == b_count) { release_required(left); return right; }
+    if (count == a_count) { release_required(right); return left; }
+    if (cross_conflict(a,b,1) != 0) {
         release_required(left);
         release_required(right);
         return required_empty();
     }
-    let swap = unsafe_position<OrderedTree>(a).count < unsafe_position<OrderedTree>(b).count;
-    let larger = swap ? right : left;
-    let smaller = swap ? left : right;
-    if (larger.owned != 0) {
-        let unique = query_facts_make_unique(larger.payload);
-        append_required(unique.facts, required_facts(smaller));
+    let swap=a_count < b_count;
+    let larger=swap ? right : left;
+    let smaller=swap ? left : right;
+    let unique=larger.owned != 0 ? query_facts_unique(larger.payload) : address();
+    if (unique != address()) {
+        fact_tree_extend_ordered(unique,required_facts(smaller),count);
         release_required(smaller);
-        return RequiredValue(unique.owner, 1);
+        return larger;
     }
-    OrderedTree result = OrderedTree(address(), 0u64, 0u64, 0u64);
-    collect_required(a, b, 0, address_of(result));
+    OrderedTree result = OrderedTree(address(),0u64,0u64,0u64);
+    fact_tree_reserve(address_of(result),count);
+    collect_required(a,b,0,address_of(result));
     release_required(left);
     release_required(right);
-    return RequiredValue(clause_facts(address_of(result)), 1);
+    return RequiredValue(clause_facts(address_of(result)),1);
 }
 
 struct RequiredCommon { RequiredValue value; address shared; };

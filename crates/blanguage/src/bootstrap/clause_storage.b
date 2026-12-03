@@ -178,16 +178,6 @@ extern "C" address query_facts_unique(address owner) on cpu {
     return identities == 1u64 ? payload_fields(owner) : address();
 }
 
-extern "C" MutableQueryFacts query_facts_make_unique(address owner) on cpu {
-    let unique = query_facts_unique(owner);
-    if (unique != address()) { return MutableQueryFacts(owner, unique); }
-    OrderedTree copy = OrderedTree(address(), 0u64, 0u64, 0u64);
-    fact_tree_copy(payload_fields(owner), address_of(copy));
-    let replacement = clause_facts(address_of(copy));
-    clause_release(owner);
-    return MutableQueryFacts(replacement, payload_fields(replacement));
-}
-
 extern "C" void query_facts_take(address owner,address output) on cpu {
     let unique = query_facts_unique(owner);
     if (unique == address()) {
