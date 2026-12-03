@@ -183,16 +183,6 @@ pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<Runt
     finish(result, std::fs::remove_dir_all(build).map_err(Into::into))
 }
 
-pub(crate) fn encode_entry(
-    name: &str, sections: &[super::Section], definitions: &[super::Definition],
-) -> Result<super::ObjectBytes> {
-    super::coff::with_native(name, sections, definitions, |output| {
-        let member = super::static_library::MemberView::generated("entry.obj", &output, definitions);
-        super::static_library::encode(std::iter::once(member))
-    }).map(super::ObjectBytes::generated)
-}
-
-
 #[repr(C)]
 struct DllBytes {
     bytes: *const u8,
@@ -247,11 +237,26 @@ struct DllEntrySink {
 enum DllEntryStatus { Complete, NumberRange, StackRange }
 
 #[repr(C)]
+pub(crate) struct EntryArchive {
+    bytes: *mut u8,
+    length: usize,
+    error: super::static_library::ArchiveError,
+}
+
+impl EntryArchive {
+    pub(crate) fn into_bytes(self) -> Result<super::ObjectBytes> {
+        // The B archive writer transfers the initialized process-heap buffer.
+        let bytes = unsafe { FileBytes::from_heap(self.bytes, self.length) };
+        self.error.check()?;
+        Ok(super::ObjectBytes::captured(bytes))
+    }
+}
+
+#[repr(C)]
 struct DllEntryResult {
-    bytes: crate::file_bytes::FileBytes,
+    archive: EntryArchive,
     status: DllEntryStatus,
     coff: super::CoffError,
-    archive: super::static_library::ArchiveError,
 }
 
 unsafe extern "C" {
@@ -301,8 +306,7 @@ pub(crate) fn encode_dll_entry(
         DllEntryStatus::StackRange => return Err("算法 DLL 宿主入口超出 Windows x64 栈位移或代码范围".into()),
     }
     result.coff.check()?;
-    result.archive.check()?;
-    Ok((super::ObjectBytes::captured(result.bytes), exports))
+    Ok((result.archive.into_bytes()?, exports))
 }
 
 pub(crate) fn compile(

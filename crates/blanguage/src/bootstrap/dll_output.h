@@ -2,7 +2,7 @@ module bootstrap.dll_output;
 import codec.layout;
 import bootstrap.type_layout;
 import bootstrap.object_emit;
-import bootstrap.ast_storage;
+import bootstrap.coff;
 
 struct DllArgument {
     address ty;
@@ -52,6 +52,6 @@ struct DllEntrySink {
     cfn<void,address,LayoutText,LayoutText,LayoutText> exports;
 };
 enum EntryStatus:u32 { Complete=0; NumberRange=1; StackRange=2; };
-struct DllEntryResult { SourceBytes bytes; EntryStatus status; u32 coff; u32 archive; };
+struct DllEntryResult { EntryArchive archive; EntryStatus status; u32 coff; };
 extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cpu
     requires nonzero(sink.exports);

@@ -4,43 +4,49 @@ import bootstrap.ir_dataflow;
 import bootstrap.object_emit;
 import bootstrap.unwind;
 import bootstrap.x64_instruction;
+import bootstrap.coff;
+
+extern "C" address calloc(u64 count,u64 size) on cpu from "ucrtbase.dll";
+extern "C" address malloc(u64 size) on cpu from "ucrtbase.dll";
+extern "C" void free(address bytes) on cpu from "ucrtbase.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" address memcpy(address target,address source,u64 length) on cpu from "ucrtbase.dll";
+
+address advance(address base,u64 offset) on cpu {
+    return unsafe_address(address_bits(base)+offset);
+}
 
 extern "C" usize write_factory_suffix(address output) on cpu {
     array<u8,10> suffix="_resources";
-    for(index in 0..10){
-        unsafe_position<u8>(unsafe_address(address_bits(output)+usize(index)))=suffix[index];
-    }
+    memcpy(output,address_of(suffix[0]),10u64);
     return 10u64;
 }
 
-extern "C" usize write_range_name(BindingBytes prefix,usize index,address output) on cpu {
-    array<u8,14> stem="__blink_range_";
-    for(i in 0..14){
-        unsafe_position<u8>(unsafe_address(address_bits(output)+usize(i)))=stem[i];
-    }
-    usize at=0u64;
-    while(at<prefix.length){
-        unsafe_position<u8>(unsafe_address(address_bits(output)+14u64+at))=
-            unsafe_position<u8>(unsafe_address(address_bits(prefix.bytes)+at));
-        at+=1u64;
-    }
-    at+=14u64;
-    unsafe_position<u8>(unsafe_address(address_bits(output)+at))=u8(95);
-    at+=1u64;
+u64 write_index(address output,u64 index) on cpu {
     array<u8,20> digits=array<u8,20>(u8(0));
     u32 first=19;
-    usize remaining=index;
+    u64 remaining=index;
     for(i in 0..20){
         first=19-i;
         digits[first]=u8(48u64+remaining%10u64);
         remaining/=10u64;
         if(remaining==0u64){break;}
     }
+    u64 length=0u64;
     for(i in first..20){
-        unsafe_position<u8>(unsafe_address(address_bits(output)+at))=digits[i];
-        at+=1u64;
+        unsafe_position<u8>(advance(output,length))=digits[i];
+        length+=1u64;
     }
-    return at;
+    return length;
+}
+
+extern "C" usize write_range_name(BindingBytes prefix,usize index,address output) on cpu {
+    array<u8,14> stem="__blink_range_";
+    memcpy(output,address_of(stem[0]),14u64);
+    memcpy(advance(output,14u64),prefix.bytes,prefix.length);
+    let at=14u64+prefix.length;
+    unsafe_position<u8>(advance(output,at))=u8(95);
+    return at+1u64+write_index(advance(output,at+1u64),index);
 }
 
 extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 entries, address code) on cpu {
@@ -52,164 +58,324 @@ extern "C" ModuleFactoryPlan plan_module_factory(usize section, u64 bytes, u64 e
         image.image_field,image.ranges_field,plan.text_flags,u16(1));
 }
 
-usize publish_leaf(usize section, FactoryName name, u64 length, address output, WrapperHost host) on cpu
-    requires nonzero(host.publish) {
-    let none=address();
-    let plan=function_sections(section,0,0,none);
-    host.publish(output,WrapperOutput(name,length,0u64,0,BindingBytes(none,0u64),none,plan));
-    return section+1u64;
+struct FactoryName {BindingBytes bytes;bool prefixed;bool indexed;u64 index;};
+
+struct WrapperObject {
+    BindingBytes prefix;
+    address sections;address definitions;address allocations;
+    u64 section_count;u64 defined;u64 next;
+    address names;address code;address intervals;address relocations;
+    u64 relocated;address record;address unwind;address associated;
+    BindingBytes completion_target;
+    BindingBytes rdata;BindingBytes text;BindingBytes pdata;BindingBytes xdata;
+    EntryArchive archive;
+};
+
+BindingBytes empty_name() on cpu {return BindingBytes(address(),0u64);}
+
+BindingBytes store_literal<const N:u32>(address bytes,array<u8,N> value) on cpu {
+    memcpy(bytes,address_of(value[0]),u64(N));
+    return BindingBytes(bytes,u64(N));
 }
 
-usize publish_call(usize section, FactoryName name, ResourceCallCode code, u32 frame,
-    u32 has_data, u64 data_bytes, address output, WrapperHost host) on cpu
-    requires nonzero(host.publish) {
-    let text=section+u64(has_data);
-    array<u8,12> record;
-    array<u8,12> unwind;
-    let operation=Operation(u8(code.prolog),u8(0),u16(1),frame);
-    let length=unwind_write(address_of(operation),1u64,u8(code.prolog),address_of(unwind[0]));
-    let plan=function_sections(text,code.function_end,1,address_of(record[0]));
-    host.publish(output,WrapperOutput(name,code.length,data_bytes,has_data,
-        BindingBytes(address_of(unwind[0]),length),address_of(record[0]),plan));
-    return plan.xdata+1u64;
-}
-
-usize create_frame(usize section,address output,WrapperHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) {
-    let code=frame_create_code(host.reserve(output,32u64));
-    array<u8,24> factories="__blink_module_factories";
-    array<u8,20> count="__blink_module_count";
-    array<u8,18> target="blink_create_frame";
-    array<u8,12> name="blink_create";
-    host.patch(output,code.factory_field,u16(4),FactoryName(BindingBytes(address_of(factories[0]),24u64),0,0,0u64));
-    host.patch(output,code.count_field,u16(4),FactoryName(BindingBytes(address_of(count[0]),20u64),0,0,0u64));
-    host.patch(output,code.target_field,u16(4),FactoryName(BindingBytes(address_of(target[0]),18u64),0,0,0u64));
-    return publish_leaf(section,FactoryName(BindingBytes(address_of(name[0]),12u64),0,0,0u64),code.length,output,host);
-}
-
-usize allocation_wrappers(u32 count,usize first,address output,WrapperHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) {
-    array<u8,10> type_base="_type_base";
-    array<u8,14> target="blink_allocate";
-    array<u8,10> name="_allocate_";
-    let base=FactoryName(BindingBytes(address_of(type_base[0]),10u64),1,0,0u64);
-    let runtime=FactoryName(BindingBytes(address_of(target[0]),14u64),0,0,0u64);
-    usize section=first;
-    for(index in 0..count){
-        let code=resource_allocate_code(index,host.reserve(output,32u64));
-        host.patch(output,code.base_field,u16(4),base);
-        host.patch(output,code.target_field,u16(4),runtime);
-        section=publish_leaf(section,FactoryName(BindingBytes(address_of(name[0]),10u64),1,1,usize(index)),
-            code.length,output,host);
+BindingBytes own_name(address owner,FactoryName name) on cpu {
+    let prefix=unsafe_position<WrapperObject>(owner).prefix;
+    let bytes=unsafe_position<WrapperObject>(owner).names;
+    u64 length=0u64;
+    if(name.prefixed){
+        memcpy(bytes,prefix.bytes,prefix.length);
+        length=prefix.length;
     }
-    return section;
+    memcpy(advance(bytes,length),name.bytes.bytes,name.bytes.length);
+    length+=name.bytes.length;
+    if(name.indexed){length+=write_index(advance(bytes,length),name.index);}
+    unsafe_position<WrapperObject>(owner).names=advance(bytes,length);
+    return BindingBytes(bytes,length);
 }
 
-usize task_wrapper(usize section,address output,WrapperHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) {
-    let code=task_start_code(host.reserve(output,32u64));
-    array<u8,10> type_base="_type_base";
-    array<u8,16> target="blink_task_start";
+address reserve_wrapper(address owner,u64 capacity,u64 intervals,u64 relocations) on cpu {
+    let object=unsafe_position<WrapperObject>(owner);
+    let relocation_bytes=(relocations+3u64)*size_of<BindingRelocation>();
+    // A wrapper has at most three relocation names and one definition name.
+    let names=4u64*(object.prefix.length+24u64+20u64);
+    let block=malloc(relocation_bytes+16u64+24u64+capacity+intervals+names);
+    if(block==address()){abort();}
+    unsafe_position<address>(advance(object.allocations,object.defined*8u64))=block;
+    let associated=advance(block,relocation_bytes);
+    let record=advance(associated,16u64);
+    let unwind=advance(record,12u64);
+    let code=advance(unwind,12u64);
+    let data=advance(code,capacity);
+    unsafe_position<WrapperObject>(owner).relocations=block;
+    unsafe_position<WrapperObject>(owner).relocated=0u64;
+    unsafe_position<WrapperObject>(owner).associated=associated;
+    unsafe_position<WrapperObject>(owner).record=record;
+    unsafe_position<WrapperObject>(owner).unwind=unwind;
+    unsafe_position<WrapperObject>(owner).code=code;
+    unsafe_position<WrapperObject>(owner).intervals=data;
+    unsafe_position<WrapperObject>(owner).names=advance(data,intervals);
+    return code;
+}
+
+extern "C" address reserve_program(address owner,u64 capacity) on cpu {
+    return reserve_wrapper(owner,capacity,0u64,2u64);
+}
+
+void relocate(address owner,u64 offset,u16 kind,u16 target,u32 value,u64 section,BindingBytes name) on cpu {
+    let object=unsafe_position<WrapperObject>(owner);
+    let row=advance(object.relocations,object.relocated*size_of<BindingRelocation>());
+    unsafe_position<BindingRelocation>(row)=BindingRelocation(offset,kind,target,value,section,name,empty_name());
+    unsafe_position<WrapperObject>(owner).relocated=object.relocated+1u64;
+}
+
+void patch_name(address owner,u64 offset,FactoryName name) on cpu {
+    let name_bytes=own_name(owner,name);
+    relocate(owner,offset,u16(4),u16(1),0,0u64,name_bytes);
+}
+
+void patch_literal<const N:u32>(address owner,u64 offset,array<u8,N> name,bool prefixed) on cpu {
+    patch_name(owner,offset,FactoryName(BindingBytes(address_of(name[0]),u64(N)),prefixed,false,0u64));
+}
+
+extern "C" CompletionStorage reserve_completion(address owner,u64 capacity,u64 intervals,u32 fields) on cpu {
+    let code=reserve_wrapper(owner,capacity,intervals,u64(fields)*2u64);
+    array<u8,20> target="blink_complete_field";
+    let name=own_name(owner,FactoryName(BindingBytes(address_of(target[0]),20u64),false,false,0u64));
+    unsafe_position<WrapperObject>(owner).completion_target=name;
+    return CompletionStorage(code,unsafe_position<WrapperObject>(owner).intervals);
+}
+
+extern "C" void relocate_completion(address owner,u64 interval,u64 call,u32 value) on cpu {
+    let section=unsafe_position<WrapperObject>(owner).section_count;
+    let target=unsafe_position<WrapperObject>(owner).completion_target;
+    relocate(owner,interval,u16(4),u16(0),value,section,empty_name());
+    relocate(owner,call,u16(4),u16(1),0,0u64,target);
+}
+
+void append_section(address owner,BindingBytes name,BindingBytes body,u32 flags,
+    address relocations,u64 count,address associated,u64 associated_count) on cpu {
+    let object=unsafe_position<WrapperObject>(owner);
+    let row=advance(object.sections,object.section_count*size_of<CoffSection>());
+    unsafe_position<CoffSection>(row)=CoffSection(name.bytes,name.length,body.length,u64(flags),count,
+        0u64,0u64,0u64,relocations,associated,associated_count,0u64,0u64,body.bytes,0u64);
+    unsafe_position<WrapperObject>(owner).section_count=object.section_count+1u64;
+}
+
+void define_wrapper(address owner,FactoryName name,u64 section) on cpu {
+    let text=own_name(owner,name);
+    let object=unsafe_position<WrapperObject>(owner);
+    let row=advance(object.definitions,object.defined*size_of<BindingDefinition>());
+    unsafe_position<BindingDefinition>(row)=BindingDefinition(text,section,0u64,1u64);
+    unsafe_position<WrapperObject>(owner).defined=object.defined+1u64;
+}
+
+void publish_leaf(address owner,FactoryName name,u64 length) on cpu {
+    let object=unsafe_position<WrapperObject>(owner);
+    let plan=function_sections(object.section_count,0,0,address());
+    append_section(owner,object.text,BindingBytes(object.code,length),plan.text_flags,
+        object.relocations,object.relocated,address(),0u64);
+    define_wrapper(owner,name,object.section_count);
+}
+
+void publish_call(address owner,FactoryName name,ResourceCallCode code,u32 frame,u64 interval_bytes) on cpu {
+    let object=unsafe_position<WrapperObject>(owner);
+    if(interval_bytes!=0u64){
+        append_section(owner,object.rdata,BindingBytes(object.intervals,interval_bytes),0x40401040,
+            address(),0u64,address(),0u64);
+    }
+    let text=unsafe_position<WrapperObject>(owner).section_count;
+    let plan=function_sections(text,code.function_end,1,object.record);
+    let operation=Operation(u8(code.prolog),u8(0),u16(1),frame);
+    let unwind_length=unwind_write(address_of(operation),1u64,u8(code.prolog),object.unwind);
+    unsafe_position<u64>(object.associated)=plan.pdata;
+    unsafe_position<u64>(advance(object.associated,8u64))=plan.xdata;
+    append_section(owner,object.text,BindingBytes(object.code,code.length),plan.text_flags,
+        object.relocations,object.relocated,object.associated,2u64);
+    let runtime_relocations=advance(object.relocations,object.relocated*size_of<BindingRelocation>());
+    let fields=plan.fields;
+    let kind=u16(fields.relocation);
+    relocate(owner,u64(fields.begin),kind,u16(0),0,text,empty_name());
+    relocate(owner,u64(fields.end),kind,u16(0),0,text,empty_name());
+    relocate(owner,u64(fields.unwind),kind,u16(0),0,plan.xdata,empty_name());
+    append_section(owner,object.pdata,BindingBytes(object.record,12u64),plan.unwind_flags,
+        runtime_relocations,3u64,address(),0u64);
+    append_section(owner,object.xdata,BindingBytes(object.unwind,unwind_length),plan.unwind_flags,
+        address(),0u64,address(),0u64);
+    define_wrapper(owner,name,text);
+}
+
+void create_frame(address owner) on cpu {
+    let code=frame_create_code(reserve_wrapper(owner,32u64,0u64,3u64));
+    patch_literal(owner,code.factory_field,"__blink_module_factories",false);
+    patch_literal(owner,code.count_field,"__blink_module_count",false);
+    patch_literal(owner,code.target_field,"blink_create_frame",false);
+    array<u8,12> name="blink_create";
+    publish_leaf(owner,FactoryName(BindingBytes(address_of(name[0]),12u64),false,false,0u64),code.length);
+}
+
+void allocation_wrappers(address owner,u32 count) on cpu {
+    array<u8,10> name="_allocate_";
+    for(index in 0..count){
+        let code=resource_allocate_code(index,reserve_wrapper(owner,32u64,0u64,2u64));
+        patch_literal(owner,code.base_field,"_type_base",true);
+        patch_literal(owner,code.target_field,"blink_allocate",false);
+        publish_leaf(owner,FactoryName(BindingBytes(address_of(name[0]),10u64),true,true,u64(index)),code.length);
+    }
+}
+
+void task_wrapper(address owner) on cpu {
+    let code=task_start_code(reserve_wrapper(owner,32u64,0u64,2u64));
+    patch_literal(owner,code.base_field,"_type_base",true);
+    patch_literal(owner,code.target_field,"blink_task_start",false);
     array<u8,11> name="_task_start";
-    host.patch(output,code.base_field,u16(4),FactoryName(BindingBytes(address_of(type_base[0]),10u64),1,0,0u64));
-    host.patch(output,code.target_field,u16(4),FactoryName(BindingBytes(address_of(target[0]),16u64),0,0,0u64));
-    return publish_leaf(section,FactoryName(BindingBytes(address_of(name[0]),11u64),1,0,0u64),code.length,output,host);
+    publish_leaf(owner,FactoryName(BindingBytes(address_of(name[0]),11u64),true,false,0u64),code.length);
 }
 
-void export_literal<const N:u32>(address output,WrapperHost host,array<u8,N> name) on cpu
+BindingDefinition definition_at(address owner,u64 index) on cpu {
+    let rows=unsafe_position<WrapperObject>(owner).definitions;
+    return unsafe_position<BindingDefinition>(advance(rows,index*size_of<BindingDefinition>()));
+}
+
+extern "C" BindingDefinition next_definition(address owner) on cpu {
+    let index=unsafe_position<WrapperObject>(owner).next;
+    unsafe_position<WrapperObject>(owner).next=index+1u64;
+    return definition_at(owner,index);
+}
+
+extern "C" void archive_wrappers(address owner,CoffPlan plan) on cpu {
+    let archive=write_entry_archive(plan);
+    unsafe_position<WrapperObject>(owner).archive=archive;
+}
+
+void export_literal<const N:u32>(WrapperHost host,array<u8,N> name) on cpu
     requires nonzero(host.export_name) {
-    host.export_name(output,BindingBytes(address_of(name[0]),usize(N)));
+    host.export_name(host.exports,BindingBytes(address_of(name[0]),u64(N)));
 }
 
-void export_wrappers(WrapperInput input,address output,WrapperHost host) on cpu
-    requires nonzero(host.export_name) requires nonzero(host.export_definition) {
+void export_wrappers(WrapperInput input,address owner,WrapperHost host) on cpu
+    requires nonzero(host.export_name) {
     if(input.root!=0){
-        export_literal(output,host,"blink_destroy");
-        export_literal(output,host,"blink_release");
-        export_literal(output,host,"blink_upload");
-        export_literal(output,host,"blink_download");
-        export_literal(output,host,"blink_address");
-        export_literal(output,host,"blink_storage_address");
-        export_literal(output,host,"blink_allocate");
-        export_literal(output,host,"blink_resize");
-        export_literal(output,host,"blink_run");
-        export_literal(output,host,"blink_complete_field");
-        export_literal(output,host,"blink_error_message");
-        export_literal(output,host,"blink_error_destroy");
-        export_literal(output,host,"blink_error_join");
-        export_literal(output,host,"blink_error_consume");
-        export_literal(output,host,"blink_error_consumed");
-        export_literal(output,host,"blink_task_start");
-        export_literal(output,host,"blink_task_submit");
-        export_literal(output,host,"blink_task_wait");
-        export_literal(output,host,"blink_application_failed");
+        export_literal(host,"blink_destroy");
+        export_literal(host,"blink_release");
+        export_literal(host,"blink_upload");
+        export_literal(host,"blink_download");
+        export_literal(host,"blink_address");
+        export_literal(host,"blink_storage_address");
+        export_literal(host,"blink_allocate");
+        export_literal(host,"blink_resize");
+        export_literal(host,"blink_run");
+        export_literal(host,"blink_complete_field");
+        export_literal(host,"blink_error_message");
+        export_literal(host,"blink_error_destroy");
+        export_literal(host,"blink_error_join");
+        export_literal(host,"blink_error_consume");
+        export_literal(host,"blink_error_consumed");
+        export_literal(host,"blink_task_start");
+        export_literal(host,"blink_task_submit");
+        export_literal(host,"blink_task_wait");
+        export_literal(host,"blink_application_failed");
     }
     let allocate=input.root==0 ? 0u64 : 1u64;
-    let task=allocate+usize(input.types);
-    let run=task+(input.tasks==0 ? 0u64 : 1u64);
-    usize index=allocate;
+    let task=allocate+u64(input.types);
+    let run=task+u64(input.tasks);
+    u64 index=allocate;
     while(index<task){
-        host.export_definition(output,index);
+        host.export_name(host.exports,definition_at(owner,index).name);
         index+=1u64;
     }
     index=run;
     let end=run+input.programs+input.completions;
     while(index<end){
-        host.export_definition(output,index);
+        host.export_name(host.exports,definition_at(owner,index).name);
         index+=1u64;
     }
     if(input.root!=0){
-        host.export_definition(output,0u64);
-        export_literal(output,host,"blink_application_error");
+        host.export_name(host.exports,definition_at(owner,0u64).name);
+        export_literal(host,"blink_application_error");
     }
-    if(input.tasks!=0){host.export_definition(output,task);}
+    if(input.tasks!=0){host.export_name(host.exports,definition_at(owner,task).name);}
 }
 
-extern "C" WrapperStatus generate_wrappers(WrapperInput input,address output,WrapperHost host) on cpu
+WrapperStatus generate_wrappers(WrapperInput input,address resources,address owner,WrapperHost host) on cpu
     requires nonzero(host.ir.inspect)
-    requires nonzero(host.completion.field) requires nonzero(host.completion.limit)
-    requires nonzero(host.completion.interval) requires nonzero(host.completion.reserve)
-    requires nonzero(host.completion.relocate)
     requires nonzero(host.program_at) requires nonzero(host.fields)
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) 
-    requires nonzero(host.export_name) requires nonzero(host.export_definition) {
-    usize section=0u64;
-    if(input.root!=0){section=create_frame(section,output,host);}
-    section=allocation_wrappers(input.types,section,output,host);
-    if(input.tasks!=0){section=task_wrapper(section,output,host);}
+    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval) {
+    if(input.root!=0){create_frame(owner);}
+    allocation_wrappers(owner,input.types);
+    if(input.tasks!=0){task_wrapper(owner);}
 
-    array<u8,13> program_base="_program_base";
-    array<u8,9> run_target="blink_run";
     array<u8,5> run_name="_run_";
-    let base=FactoryName(BindingBytes(address_of(program_base[0]),13u64),1,0,0u64);
-    let run=FactoryName(BindingBytes(address_of(run_target[0]),9u64),0,0,0u64);
-    usize program_index=0u64;
-    while(program_index<input.programs){
-        let call=host.program_at(output,program_index);
-        let image=emit_program_call(call,ProgramCallHost(host.ir,output,host.reserve));
+    u64 index=0u64;
+    while(index<input.programs){
+        let call=host.program_at(resources,index);
+        let image=emit_program_call(call,ProgramCallHost(host.ir,owner,c_function(reserve_program)));
         if(image.status==ResourceCallStatus::NumberRange){return WrapperStatus::NumberRange;}
         if(image.status==ResourceCallStatus::StackRange){return WrapperStatus::ProgramStack;}
-        host.patch(output,image.base_field,u16(4),base);
-        host.patch(output,image.call_field,u16(4),run);
-        section=publish_call(section,FactoryName(BindingBytes(address_of(run_name[0]),5u64),1,1,program_index),
-            image.code,image.frame,0,0u64,output,host);
-        program_index+=1u64;
+        patch_literal(owner,image.base_field,"_program_base",true);
+        patch_literal(owner,image.call_field,"blink_run",false);
+        publish_call(owner,FactoryName(BindingBytes(address_of(run_name[0]),5u64),true,true,index),
+            image.code,image.frame,0u64);
+        index+=1u64;
     }
 
-    array<u8,20> complete_target="blink_complete_field";
     array<u8,10> complete_name="_complete_";
-    let target=BindingBytes(address_of(complete_target[0]),20u64);
-    usize completion=0u64;
-    while(completion<input.completions){
-        let fields=host.fields(output,completion,section,u16(4),target);
+    let completion=CompletionHost(owner,host.field,host.limit,host.interval,
+        c_function(reserve_completion),c_function(relocate_completion));
+    index=0u64;
+    while(index<input.completions){
+        let fields=host.fields(resources,index);
         if(fields.count>4294967295u64){return WrapperStatus::NumberRange;}
-        let image=emit_completion(fields.data,u32(fields.count),host.completion);
+        let image=emit_completion(fields.data,u32(fields.count),completion);
         if(image.status==ResourceCallStatus::NumberRange){return WrapperStatus::NumberRange;}
         if(image.status==ResourceCallStatus::StackRange){return WrapperStatus::CompletionStack;}
-        section=publish_call(section,FactoryName(BindingBytes(address_of(complete_name[0]),10u64),1,1,completion),
-            image.code,image.frame,1,image.interval_bytes,output,host);
-        completion+=1u64;
+        publish_call(owner,FactoryName(BindingBytes(address_of(complete_name[0]),10u64),true,true,index),
+            image.code,image.frame,image.interval_bytes);
+        index+=1u64;
     }
-    export_wrappers(input,output,host);
     return WrapperStatus::Complete;
 }
+
+extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,WrapperHost host) on cpu
+    requires nonzero(host.ir.inspect)
+    requires nonzero(host.field) requires nonzero(host.limit) requires nonzero(host.interval)
+    requires nonzero(host.program_at) requires nonzero(host.fields) requires nonzero(host.export_name) {
+    let leaves=u64(input.root)+u64(input.types)+u64(input.tasks);
+    let count=leaves+input.programs+input.completions;
+    let sections=leaves+3u64*input.programs+4u64*input.completions;
+    let section_bytes=sections*size_of<CoffSection>();
+    let definition_bytes=count*size_of<BindingDefinition>();
+    let owner=calloc(1u64,size_of<WrapperObject>()+section_bytes+definition_bytes+8u64*count+23u64);
+    if(owner==address()){abort();}
+    let section_rows=advance(owner,size_of<WrapperObject>());
+    let definitions=advance(section_rows,section_bytes);
+    let blocks=advance(definitions,definition_bytes);
+    let names=advance(blocks,8u64*count);
+    unsafe_position<WrapperObject>(owner).prefix=input.prefix;
+    unsafe_position<WrapperObject>(owner).sections=section_rows;
+    unsafe_position<WrapperObject>(owner).definitions=definitions;
+    unsafe_position<WrapperObject>(owner).allocations=blocks;
+    unsafe_position<WrapperObject>(owner).rdata=store_literal(names,".rdata");
+    unsafe_position<WrapperObject>(owner).text=store_literal(advance(names,6u64),".text");
+    unsafe_position<WrapperObject>(owner).pdata=store_literal(advance(names,11u64),".pdata");
+    unsafe_position<WrapperObject>(owner).xdata=store_literal(advance(names,17u64),".xdata");
+    let status=generate_wrappers(input,resources,owner,host);
+    u32 coff=0;
+    if(status==WrapperStatus::Complete){
+        let object=unsafe_position<WrapperObject>(owner);
+        let rows=CoffSource(input.prefix,section_rows,object.section_count,object.section_count,
+            object.defined,cfn<CoffSection,address>(),c_function(next_definition),cfn<BindingRelocation,address,u64>());
+        coff=with_output(rows,CoffWork(owner,c_function(archive_wrappers),address()));
+        if(coff==0 && unsafe_position<WrapperObject>(owner).archive.error==0){
+            export_wrappers(input,owner,host);
+        }
+    }
+    let archive=unsafe_position<WrapperObject>(owner).archive;
+    u64 index=0u64;
+    while(index<count){
+        free(unsafe_position<address>(advance(blocks,index*8u64)));
+        index+=1u64;
+    }
+    free(owner);
+    return WrapperResult(archive,status,coff);
+}
+

@@ -6,11 +6,7 @@ import bootstrap.unwind;
 import bootstrap.x64_instruction;
 import bootstrap.coff;
 import bootstrap.bindings;
-import bootstrap.archive;
-import bootstrap.ast_storage;
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize length) on cpu from "KERNEL32.dll";
 extern "C" address calloc(u64 count, u64 size) on cpu from "ucrtbase.dll";
 extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
 extern "C" void free(address buffer) on cpu from "ucrtbase.dll";
@@ -300,8 +296,7 @@ struct DllObject {
     LayoutText text;
     LayoutText pdata;
     LayoutText xdata;
-    SourceBytes archive;
-    u32 archive_error;
+    EntryArchive archive;
 };
 
 struct DllSymbols {
@@ -463,14 +458,6 @@ void entry_code(address owner,address source,LibraryRunLayout layout,DllSymbols 
     entry_definition(owner,LayoutText(address_of(destroy_suffix[0]),8u64),section);
 }
 
-struct DllArchive {
-    address object;
-    CoffPlan plan;
-    address bytes;
-    LayoutText member;
-    bool listed;
-};
-
 BindingDefinition entry_definition_at(address owner,u64 index) on cpu {
     let definitions=unsafe_position<DllObject>(owner).definitions;
     return unsafe_position<BindingDefinition>(advance_text(definitions,index*size_of<BindingDefinition>()));
@@ -482,39 +469,9 @@ extern "C" BindingDefinition next_dll_definition(address owner) on cpu {
     return entry_definition_at(owner,index);
 }
 
-extern "C" ArchiveEntry next_dll_member(address context,address writer) on cpu {
-    if(unsafe_position<DllArchive>(context).listed){return ArchiveEntry(address(),0u64,0u64,0);}
-    unsafe_position<DllArchive>(context).listed=true;
-    let object=unsafe_position<DllArchive>(context).object;
-    let count=unsafe_position<DllObject>(object).defined;
-    u64 index=0u64;
-    while(index<count){
-        let name=entry_definition_at(object,index).name;
-        declare_symbol(writer,name.bytes,name.length);
-        index+=1u64;
-    }
-    let member=unsafe_position<DllArchive>(context).member;
-    let length=unsafe_position<DllArchive>(context).plan.layout.length;
-    return ArchiveEntry(member.bytes,member.length,length,1);
-}
-
-extern "C" address allocate_dll_member(address context,u64 length) on cpu {
-    let bytes=HeapAlloc(GetProcessHeap(),0,length);
-    unsafe_position<DllArchive>(context).bytes=bytes;
-    return bytes;
-}
-
-extern "C" void write_dll_member(address context,address output) on cpu {
-    write_native_sections(unsafe_position<DllArchive>(context).plan,output);
-}
-
 extern "C" void archive_dll_members(address owner,CoffPlan plan) on cpu {
-    array<u8,9> member="entry.obj";
-    DllArchive writer=DllArchive(owner,plan,address(),LayoutText(address_of(member[0]),9u64),false);
-    let result=write_archive(address_of(writer),c_function(next_dll_member),
-        c_function(allocate_dll_member),c_function(write_dll_member));
-    unsafe_position<DllObject>(owner).archive=SourceBytes(writer.bytes,result.length,StorageError(0,0));
-    unsafe_position<DllObject>(owner).archive_error=result.error;
+    let result=write_entry_archive(plan);
+    unsafe_position<DllObject>(owner).archive=result;
 }
 
 LayoutText dll_export(address owner,u64 index) on cpu {
@@ -525,8 +482,8 @@ LayoutText dll_export(address owner,u64 index) on cpu {
 extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cpu
     requires nonzero(sink.exports) {
     let input=unsafe_position<DllEntryInput>(source);
-    let empty=SourceBytes(address(),0u64,StorageError(0,0));
-    if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0,0);}
+    let empty=EntryArchive(address(),0u64,0);
+    if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0);}
     u64 index=0u64;
     u32 addresses=0;
     while(index<input.datasets){
@@ -534,7 +491,7 @@ extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cp
         index+=1u64;
     }
     let layout=library_run_layout(u32(input.datasets),addresses,input.uniforms);
-    if(layout.capacity==0u64){return DllEntryResult(empty,EntryStatus::StackRange,0,0);}
+    if(layout.capacity==0u64){return DllEntryResult(empty,EntryStatus::StackRange,0);}
     // At most five image sections, two three-section calls and one leaf entry.
     let section_bytes=12u64*size_of<CoffSection>();
     let definitions=3u64*size_of<BindingDefinition>();
@@ -551,7 +508,7 @@ extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cp
     let data=advance_text(parents,associated);
     let unnamed=absent_text();
     unsafe_position<DllObject>(owner)=DllObject(input.prefix,sections,symbols,0u64,0u64,0u64,patches,parents,data,
-        unnamed,unnamed,unnamed,unnamed,empty,0);
+        unnamed,unnamed,unnamed,unnamed,empty);
     unsafe_position<DllObject>(owner).rdata=entry_name(owner,".rdata");
     unsafe_position<DllObject>(owner).text=entry_name(owner,".text");
     unsafe_position<DllObject>(owner).pdata=entry_name(owner,".pdata");
@@ -564,10 +521,9 @@ extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cp
         object.count,object.defined,cfn<CoffSection,address>(),c_function(next_dll_definition),cfn<BindingRelocation,address,u64>());
     let coff=with_output(input_rows,CoffWork(owner,c_function(archive_dll_members),address()));
     let archive=unsafe_position<DllObject>(owner).archive;
-    let archive_error=unsafe_position<DllObject>(owner).archive_error;
-    if(coff==0 && archive_error==0){
+    if(coff==0 && archive.error==0){
         sink.exports(sink.context,dll_export(owner,0u64),dll_export(owner,1u64),dll_export(owner,2u64));
     }
     free(owner);
-    return DllEntryResult(archive,EntryStatus::Complete,coff,archive_error);
+    return DllEntryResult(archive,EntryStatus::Complete,coff);
 }

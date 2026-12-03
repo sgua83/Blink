@@ -156,6 +156,11 @@ unsafe impl Send for FileBytes {}
 unsafe impl Sync for FileBytes {}
 
 impl FileBytes {
+    /// Takes ownership of initialized bytes allocated from the Windows process heap.
+    pub(crate) unsafe fn from_heap(data: *mut u8, length: usize) -> Self {
+        Self { data, length, error: syntax::wire::StorageError { kind: 0, native_code: 0 } }
+    }
+
     pub(crate) fn read_path(path: &Path) -> io::Result<Self> {
         Self::read_host_path(path)?.into_result()
     }

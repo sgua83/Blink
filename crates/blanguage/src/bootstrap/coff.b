@@ -1,10 +1,13 @@
 module bootstrap.coff;
 import bootstrap.bindings;
+import bootstrap.archive;
 import bootstrap.metadata;
 import bootstrap.native_import;
 
 extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address allocation) on cpu from "ucrtbase.dll";
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,u64 length) on cpu from "KERNEL32.dll";
 
 CoffSection section_at(address sections,u64 index) on cpu {
     return unsafe_position<CoffSection>(unsafe_address(address_bits(sections)+index*size_of<CoffSection>()));
@@ -425,6 +428,42 @@ extern "C" void write_native_sections(read CoffPlan plan,address output) on cpu 
         if(section.offset!=0u64){write_section_bytes(section,output);}
         i+=1u64;
     }
+}
+
+struct EntryWriter {CoffPlan plan;address name;address bytes;bool listed;};
+
+extern "C" ArchiveEntry entry_member(address context,address writer) on cpu {
+    if(unsafe_position<EntryWriter>(context).listed){return ArchiveEntry(address(),0u64,0u64,0);}
+    unsafe_position<EntryWriter>(context).listed=true;
+    let input=unsafe_position<EntryWriter>(context).plan.input;
+    u64 index=0u64;
+    while(index<input.symbol_count){
+        let symbol=symbol_at(input,index);
+        if(symbol.external!=0u64 && symbol.section!=0u64){
+            declare_symbol(writer,symbol.name,symbol.name_length);
+        }
+        index+=1u64;
+    }
+    return ArchiveEntry(unsafe_position<EntryWriter>(context).name,9u64,
+        unsafe_position<EntryWriter>(context).plan.layout.length,1);
+}
+
+extern "C" address entry_archive_storage(address context,u64 length) on cpu {
+    let bytes=HeapAlloc(GetProcessHeap(),0,length);
+    unsafe_position<EntryWriter>(context).bytes=bytes;
+    return bytes;
+}
+
+extern "C" void entry_archive_body(address context,address output) on cpu {
+    write_native_sections(unsafe_position<EntryWriter>(context).plan,output);
+}
+
+extern "C" EntryArchive write_entry_archive(CoffPlan plan) on cpu {
+    array<u8,9> member="entry.obj";
+    EntryWriter writer=EntryWriter(plan,address_of(member[0]),address(),false);
+    let result=write_archive(address_of(writer),c_function(entry_member),
+        c_function(entry_archive_storage),c_function(entry_archive_body));
+    return EntryArchive(writer.bytes,result.length,result.error);
 }
 
 extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu

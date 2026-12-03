@@ -9,7 +9,7 @@ pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, enco
 pub(crate) mod stack;
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::facts::Layout as CodeLayout;
-pub(crate) use archive::{compile as compile_archive, encode_dll_entry, encode_entry as encode_entry_archive, runtime_libraries, RuntimeLibraries};
+pub(crate) use archive::{compile as compile_archive, encode_dll_entry, runtime_libraries, EntryArchive, RuntimeLibraries};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use archive::{InstalledSdk, SDK_RUNTIME};
 use crate::native::{NativeCode, NativeSymbol};

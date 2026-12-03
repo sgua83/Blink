@@ -767,18 +767,11 @@ fn with_object_sections<'a>(
 }
 
 pub(crate) fn encode_native(name: &str, source: &[Section], declared: &[Definition]) -> Result<Vec<u8>> {
-    with_native(name, source, declared, owned_output)
-}
-
-pub(super) fn with_native(
-    name: &str, source: &[Section], declared: &[Definition],
-    finish: impl FnOnce(CoffOutput<'_>) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
     with_sections(
         name, source.len(), 0,
         source.iter().map(|section| CoffSectionView::from_section(section, CoffPayload::Borrowed(&section.bytes))),
         declared.len(), declared.iter().map(BindingDefinition::from),
-        Some(borrow_relocation), None, finish,
+        Some(borrow_relocation), None, owned_output,
     )
 }
 
@@ -921,7 +914,7 @@ impl CoffError {
 }
 
 #[repr(C)]
-pub(super) struct CoffOutput<'a> {
+struct CoffOutput<'a> {
     input: CoffInput,
     layout: CoffLayout,
     binding: CoffBindingSource,
@@ -929,10 +922,10 @@ pub(super) struct CoffOutput<'a> {
 }
 
 impl CoffOutput<'_> {
-    pub(super) fn len(&self) -> usize { self.layout.length }
+    fn len(&self) -> usize { self.layout.length }
 
     /// The caller owns this exclusive, non-overlapping range of len() bytes.
-    pub(super) unsafe fn write(&self, output: *mut u8) {
+    unsafe fn write(&self, output: *mut u8) {
         unsafe { coff_write(self, output, METADATA_OBJECT); }
     }
 }

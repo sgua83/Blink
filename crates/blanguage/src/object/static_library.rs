@@ -156,7 +156,6 @@ enum MemberBody<'a> {
     Original(Member<'a>),
     Host(&'a coff::HostArchiveMember),
     Import { bytes: &'a [u8], symbol: &'a str },
-    Generated { plan: &'a coff::CoffOutput<'a>, definitions: &'a [super::Definition] },
 }
 
 impl<'a> MemberView<'a> {
@@ -168,18 +167,11 @@ impl<'a> MemberView<'a> {
         Self { name, body: MemberBody::Import { bytes, symbol } }
     }
 
-    pub(super) fn generated(
-        name: &'a str, plan: &'a coff::CoffOutput<'a>, definitions: &'a [super::Definition],
-    ) -> Self {
-        Self { name, body: MemberBody::Generated { plan, definitions } }
-    }
-
     fn output_length(&self) -> usize {
         match self.body {
             MemberBody::Original(member) => member.bytes.len(),
             MemberBody::Host(member) => member.output_length(),
             MemberBody::Import { bytes, .. } => bytes.len(),
-            MemberBody::Generated { plan, .. } => plan.len(),
         }
     }
 
@@ -193,11 +185,6 @@ impl<'a> MemberView<'a> {
             }
             MemberBody::Host(member) => member.declare(writer),
             MemberBody::Import { symbol, .. } => expose(symbol),
-            MemberBody::Generated { definitions, .. } => {
-                for definition in definitions {
-                    expose(&definition.name);
-                }
-            }
         }
         Ok(())
     }
@@ -212,7 +199,6 @@ impl<'a> MemberView<'a> {
                 MemberBody::Import { bytes, .. } => {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
                 }
-                MemberBody::Generated { plan, .. } => plan.write(output),
             }
         }
     }
