@@ -4,7 +4,7 @@ use super::*;
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-enum PathKind { Root, Field, Elements, Invalid }
+enum PathKind { Field=1, Elements, Invalid }
 
 #[repr(C)]
 struct PathPart {
@@ -14,14 +14,40 @@ struct PathPart {
 }
 
 #[repr(C)]
-struct ContractPathInfo { count: usize, first_member: usize }
+struct ContractPathInfo {
+    parts: *mut PathPart,
+    count: usize,
+    root_end: usize,
+    first_member: usize,
+}
+
+impl ContractPathInfo {
+    fn parts(&self) -> &[PathPart] {
+        if self.count == 0 { return &[]; }
+        unsafe { std::slice::from_raw_parts(self.parts,self.count) }
+    }
+
+    fn first_member(&self) -> Option<usize> {
+        (self.first_member != usize::MAX).then_some(self.first_member)
+    }
+}
+
+// Parsing finishes before publication, and the owner frees the immutable array once.
+unsafe impl Send for ContractPathInfo {}
+unsafe impl Sync for ContractPathInfo {}
+
+impl Drop for ContractPathInfo {
+    fn drop(&mut self) { unsafe { release_contract_path(self.parts); } }
+}
 
 #[repr(C)]
 struct ContractPathRange { next: usize, begin: usize, end: usize, present: u32 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::read_contract_path"]
-    fn read_contract_path(text: *const u8, length: usize, parts: *mut PathPart) -> ContractPathInfo;
+    fn read_contract_path(text: *const u8, length: usize) -> ContractPathInfo;
+    #[link_name = "bootstrap.function_inputs::release_contract_path"]
+    fn release_contract_path(parts: *mut PathPart);
     #[link_name = "bootstrap.function_inputs::next_contract_member"]
     fn next_contract_member(parts: *const PathPart, count: usize, start: usize, length: usize) -> ContractPathRange;
     #[link_name = "bootstrap.function_inputs::next_contract_level"]
@@ -34,8 +60,7 @@ unsafe extern "C" {
 
 struct ContractPath<S> {
     text: S,
-    parts: Vec<PathPart>,
-    first_member: Option<usize>,
+    storage: ContractPathInfo,
 }
 
 #[derive(Clone, Copy)]
@@ -47,39 +72,37 @@ struct PathTail<'a> {
 impl<S: AsRef<str>> ContractPath<S> {
     fn new(text: S) -> Self {
         let input = text.as_ref();
-        let mut parts = Vec::with_capacity(input.len() + 1);
-        // The root takes one entry, and each following entry consumes a delimiter.
-        let info = unsafe { read_contract_path(input.as_ptr(),input.len(),parts.as_mut_ptr()) };
-        unsafe { parts.set_len(info.count); }
-        Self { text, parts, first_member:(info.first_member != usize::MAX).then_some(info.first_member) }
+        let storage = unsafe { read_contract_path(input.as_ptr(),input.len()) };
+        Self { text, storage }
     }
 
-    fn root(&self) -> &str { &self.text.as_ref()[..self.parts[0].end] }
+    fn root(&self) -> &str { &self.text.as_ref()[..self.storage.root_end] }
 
     fn member_root(&self) -> &str {
         let text = self.text.as_ref();
-        let end = self.first_member.map_or(text.len(), |start| start - 1);
+        let end = self.storage.first_member().map_or(text.len(), |start| start - 1);
         &text[..end]
     }
 
     fn member_suffix(&self) -> Option<&str> {
-        self.first_member.map(|start| &self.text.as_ref()[start..])
+        self.storage.first_member().map(|start| &self.text.as_ref()[start..])
     }
 
     // An ordinary field extends to the next dot, including any element marker.
     // Common-element selection consumes the same parts as explicit levels.
     fn members(&self) -> impl Iterator<Item = &str> + '_ {
         let text = self.text.as_ref();
-        let mut next = 1;
+        let mut next = 0;
+        let parts = self.storage.parts();
         std::iter::from_fn(move || {
-            let range = unsafe { next_contract_member(self.parts.as_ptr(),self.parts.len(),next,text.len()) };
+            let range = unsafe { next_contract_member(parts.as_ptr(),parts.len(),next,text.len()) };
             next = range.next;
             (range.present != 0).then(|| &text[range.begin..range.end])
         })
     }
 
     fn tail(&self) -> PathTail<'_> {
-        PathTail { text: self.text.as_ref(), parts: &self.parts[1..] }
+        PathTail { text: self.text.as_ref(), parts: self.storage.parts() }
     }
 }
 

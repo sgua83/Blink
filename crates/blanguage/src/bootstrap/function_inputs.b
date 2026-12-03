@@ -561,36 +561,52 @@ usize contract_path_name_end(address text,usize length,usize start) on cpu {
     return at;
 }
 
-void write_contract_path_part(address parts,usize index,ContractPathPart part) on cpu {
-    unsafe_position<ContractPathPart>(unsafe_address(address_bits(parts)+index*size_of<ContractPathPart>()))=part;
+extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address data) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
+struct ContractPathStorage { address parts; usize count; usize capacity; };
+
+void append_contract_path_part(inout ContractPathStorage storage, ContractPathPart part) on cpu {
+    if (storage.count == storage.capacity) {
+        let capacity = max(4u64,storage.capacity*2u64);
+        let grown = realloc(storage.parts,capacity*size_of<ContractPathPart>());
+        if (grown == address()) { abort(); }
+        storage.parts = grown;
+        storage.capacity = capacity;
+    }
+    let position = unsafe_address(address_bits(storage.parts)+storage.count*size_of<ContractPathPart>());
+    unsafe_position<ContractPathPart>(position) = part;
+    storage.count += 1u64;
 }
 
 ContractPathPart contract_path_part(address parts, usize index) on cpu {
     return unsafe_position<ContractPathPart>(unsafe_address(address_bits(parts)+index*size_of<ContractPathPart>()));
 }
 
-extern "C" ContractPathInfo read_contract_path(address text,usize length,address parts) on cpu {
-    usize at=contract_path_name_end(text,length,0u64);
-    write_contract_path_part(parts,0u64,ContractPathPart(0u64,at,ContractPathKind::Root));
-    usize count=1u64;
+extern "C" ContractPathInfo read_contract_path(address text,usize length) on cpu {
+    let root = contract_path_name_end(text,length,0u64);
+    usize at = root;
+    ContractPathStorage storage = ContractPathStorage(address(),0u64,0u64);
     usize first_member=~0u64;
     while(at<length) {
         if(contract_path_byte(text,at)==46) {
             let begin=at+1u64;
             if (first_member == ~0u64) { first_member = begin; }
             at=contract_path_name_end(text,length,begin);
-            write_contract_path_part(parts,count,ContractPathPart(begin,at,ContractPathKind::Field));
+            append_contract_path_part(storage,ContractPathPart(begin,at,ContractPathKind::Field));
         } else if(length-at>=3u64 && contract_path_byte(text,at+1u64)==42 && contract_path_byte(text,at+2u64)==93) {
-            write_contract_path_part(parts,count,ContractPathPart(at,at+3u64,ContractPathKind::Elements));
+            append_contract_path_part(storage,ContractPathPart(at,at+3u64,ContractPathKind::Elements));
             at+=3u64;
         } else {
-            write_contract_path_part(parts,count,ContractPathPart(at,length,ContractPathKind::Invalid));
+            append_contract_path_part(storage,ContractPathPart(at,length,ContractPathKind::Invalid));
             at=length;
         }
-        count+=1u64;
     }
-    return ContractPathInfo(count,first_member);
+    return ContractPathInfo(storage.parts,storage.count,root,first_member);
 }
+
+extern "C" void release_contract_path(address parts) on cpu { free(parts); }
 
 usize find_contract_path_kind(address parts, usize count, usize start, ContractPathKind kind) on cpu {
     usize index = start;
