@@ -481,7 +481,48 @@ struct WorldSignature {
 #[allow(dead_code)] // The check kind is selected by B.
 #[repr(u32)]
 #[derive(Clone, Copy)]
-enum WorldCheck { Constant, Interface, External, TypeSet, Record }
+enum WorldCheck { Interface, TypeSet, Record, External }
+
+#[repr(C)]
+struct WorldJob {
+    index: u64,
+    check: WorldCheck,
+}
+
+#[repr(C)]
+struct WorldWork {
+    rows: *const c_void,
+    count: u64,
+    type_sets: u64,
+    records: u64,
+    index: u64,
+    check: WorldCheck,
+}
+
+// B holds the immutable pending rows until the original worker batch joins.
+// The queue owns the only cursor that advances over those rows.
+unsafe impl Send for WorldWork {}
+
+struct WorldJobs {
+    work: WorldWork,
+    remaining: usize,
+}
+
+impl Iterator for WorldJobs {
+    type Item = WorldJob;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        self.remaining -= 1;
+        Some(unsafe { take_world_work(&mut self.work) })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for WorldJobs {}
 
 #[repr(C)]
 struct WorldPreparation {
@@ -491,18 +532,20 @@ struct WorldPreparation {
     records: *const declarations::Catalog,
     signature: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> WorldSignature,
     track: unsafe extern "C" fn(*mut c_void, u32),
-    finish_interface: unsafe extern "C" fn(*mut c_void),
-    run: unsafe extern "C" fn(*mut c_void, WorldCheck, declarations::Entry) -> u32,
+    constant: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> u32,
+    ready: unsafe extern "C" fn(*mut c_void, WorldWork, usize),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.module_load::prepare_world"]
     fn prepare_world_b(host: WorldPreparation) -> u64;
+    #[link_name = "bootstrap.module_load::take_world_work"]
+    fn take_world_work(work: &mut WorldWork) -> WorldJob;
 }
 
 struct WorldChecks<'w> {
     world: &'w mut World,
-    bindings: Option<Arc<generics::Bindings>>,
+    path: &'w Path,
     track_constants: bool,
     error: Option<Diagnostic>,
 }
@@ -527,58 +570,52 @@ unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
     }
 }
 
-unsafe extern "C" fn finish_interface(raw: *mut c_void) {
-    unsafe { &mut *raw.cast::<WorldChecks<'_>>() }.bindings = None;
+unsafe extern "C" fn prepare_world_constant(raw: *mut c_void, item: declarations::Entry) -> u32 {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    let key = unsafe { item.name.text() };
+    checks.error = unsafe { checks.world.run(checks.world.prepare_constant(key)) }.err();
+    u32::from(checks.error.is_none())
 }
 
-impl WorldChecks<'_> {
-    fn run(&mut self, check: WorldCheck, item: declarations::Entry) -> Result<()> {
-        let world = &*self.world;
-        match check {
-            WorldCheck::Constant => {
-                let name = unsafe { item.name.text() };
-                unsafe { world.run(world.prepare_constant(name)) }.map(|_| ())
-            }
-            WorldCheck::Interface => {
-                let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
-                let bindings = self.bindings.get_or_insert_with(|| Arc::new(generics::Bindings::default()));
-                unsafe { world.run(world.check_interface_types(definition, bindings)) }
-            }
-            WorldCheck::TypeSet => {
-                let name = unsafe { item.name.text() };
-                unsafe { world.run(world.validate_type_set(name)) }
-            }
-            WorldCheck::Record => {
-                let name = unsafe { item.name.text() };
-                let record = unsafe { &*item.value.cast::<RecordDeclaration>() };
-                unsafe { world.run(validate_record(world, name, record)) }
-            }
-            WorldCheck::External => {
-                let name = unsafe { item.name.text() };
-                let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
-                let instance = unsafe { world.run(generics::instantiate(world, name, definition, Vec::new(), &[])) }?;
-                unsafe { world.run(check::external::check_declaration(world, &instance)) }
-            }
+fn check_world_job(world: &World, bindings: &Arc<generics::Bindings>, job: WorldJob) -> Result<()> {
+    // The B cursor supplies indices into these same sealed declaration catalogs.
+    match job.check {
+        WorldCheck::Interface => {
+            let (_, definition) = unsafe { world.functions.ordered(job.index) };
+            unsafe { world.run(world.check_interface_types(definition, bindings)) }
+        }
+        WorldCheck::TypeSet => {
+            let (name, _) = unsafe { world.type_sets.ordered(job.index) };
+            unsafe { world.run(world.validate_type_set(name)) }
+        }
+        WorldCheck::Record => {
+            let (name, record) = unsafe { world.records.ordered(job.index) };
+            unsafe { world.run(validate_record(world, name, record)) }
+        }
+        WorldCheck::External => {
+            let (name, definition) = unsafe { world.functions.ordered(job.index) };
+            let instance = unsafe { world.run(generics::instantiate(world, name, definition, Vec::new(), &[])) }?;
+            unsafe { world.run(check::external::check_declaration(world, &instance)) }
         }
     }
 }
 
-unsafe extern "C" fn run_world_check(raw: *mut c_void, check: WorldCheck, item: declarations::Entry) -> u32 {
+unsafe extern "C" fn run_world_ready(raw: *mut c_void, work: WorldWork, count: usize) {
     let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
-    checks.error = checks.run(check, item).err();
-    u32::from(checks.error.is_none())
+    let declarations = &checks.world.declarations;
+    checks.error = parallel::try_map(
+        &checks.world.worker, WorldJobs { work, remaining: count },
+        |worker| (World::new(Arc::clone(declarations), worker.clone()), Arc::new(generics::Bindings::default())),
+        |(world, bindings), job| check_world_job(world, bindings, job),
+    ).err().map(|error| match error {
+        parallel::Error::Work(diagnostic) => diagnostic,
+        parallel::Error::Resource(error) => compiler::diagnostic(checks.path, error),
+    });
 }
 
-// The declaration owner keeps all borrowed keys and definitions live through
-// planning and checking. Each requested check enters the same World stack.
-fn prepare_world(world: &mut World, track_dependencies: bool) -> Result<()> {
+fn prepare_world(world: &mut World, path: &Path, track_dependencies: bool) -> Result<()> {
     let declarations = Arc::clone(&world.declarations);
-    let mut checks = WorldChecks {
-        world,
-        bindings: None,
-        track_constants: track_dependencies,
-        error: None,
-    };
+    let mut checks = WorldChecks { world, path, track_constants: track_dependencies, error: None };
     let failed_allocation = unsafe {
         prepare_world_b(WorldPreparation {
             context: std::ptr::from_mut(&mut checks).cast(),
@@ -587,8 +624,8 @@ fn prepare_world(world: &mut World, track_dependencies: bool) -> Result<()> {
             records: declarations.records.catalog(),
             signature: check_signature,
             track: track_constants,
-            finish_interface,
-            run: run_world_check,
+            constant: prepare_world_constant,
+            ready: run_world_ready,
         })
     };
     if failed_allocation != 0 {
@@ -1307,7 +1344,7 @@ pub(crate) fn read_world<'a>(
     let mut world = world.publish();
     execution::infer(&mut world, build_declarations.as_ref());
     let mut world = World::new(Arc::new(world), worker.clone());
-    prepare_world(&mut world, build_declarations.is_some())?;
+    prepare_world(&mut world, path, build_declarations.is_some())?;
     world.build_declarations = build_declarations;
     Ok((world, entry, requests))
 }

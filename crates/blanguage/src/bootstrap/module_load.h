@@ -96,8 +96,17 @@ extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,Sour
     requires nonzero(host.signature) requires nonzero(host.function) requires nonzero(host.domain)
     requires nonzero(host.build_program) requires nonzero(host.application);
 
-enum WorldCheck:u32 { Constant=0; Interface=1; External=2; TypeSet=3; Record=4; };
+enum WorldCheck:u32 { Interface=0; TypeSet=1; Record=2; External=3; };
 struct WorldSignature { SignatureNode source; u32 paired; u32 valid; };
+struct WorldJob { u64 index; WorldCheck check; };
+struct WorldWork {
+    address rows;
+    u64 count;
+    u64 type_sets;
+    u64 records;
+    u64 index;
+    WorldCheck check;
+};
 struct WorldPreparation {
     address context;
     address functions;
@@ -105,12 +114,13 @@ struct WorldPreparation {
     address records;
     cfn<WorldSignature,address,Entry> signature;
     cfn<void,address,u32> track;
-    cfn<void,address> finish_interface;
-    cfn<u32,address,WorldCheck,Entry> run;
+    cfn<u32,address,Entry> constant;
+    cfn<void,address,WorldWork,u64> ready;
 };
+extern "C" WorldJob take_world_work(address cursor) on cpu;
 extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.signature)
-    requires nonzero(host.track) requires nonzero(host.finish_interface) requires nonzero(host.run);
+    requires nonzero(host.signature) requires nonzero(host.track)
+    requires nonzero(host.constant) requires nonzero(host.ready);
 
 extern "C" u32 load_export_types(StorageView storage,Slice arguments,address context,
     cfn<bool,address,NameBytes> visit) on cpu requires nonzero(visit);

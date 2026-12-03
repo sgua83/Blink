@@ -126,6 +126,11 @@ impl<T> OrderedDirectory<T> {
         Iter { ordered: self.catalog.ordered, indices: 0..self.catalog.count, values: PhantomData }
     }
 
+    pub(super) unsafe fn ordered(&self, index: u64) -> (&str, &T) {
+        let row = unsafe { ordered_entry(self.catalog.ordered, index) };
+        unsafe { (row.name.text(), &*row.value.cast::<T>()) }
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
         self.iter().map(|(name, _)| name)
     }

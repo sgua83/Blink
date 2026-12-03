@@ -400,7 +400,7 @@ const u32 CHECK_CONSTANT=1;
 const u32 CHECK_INTERFACE=2;
 const u32 CHECK_EXTERNAL=4;
 
-struct PendingCheck { Entry declaration; u32 kinds; };
+struct PendingCheck { u64 declaration; u32 kinds; };
 
 address pending_at(address rows,u64 index) on cpu {
     return at(rows,index*size_of<PendingCheck>());
@@ -418,53 +418,78 @@ u32 required_checks(WorldSignature candidate) on cpu {
     return kinds;
 }
 
-bool run_pending(WorldPreparation host,address rows,u64 count,u32 mask,WorldCheck check) on cpu
-    requires nonzero(host.run) {
+bool prepare_constants(WorldPreparation host,Catalog functions,address rows,u64 count) on cpu
+    requires nonzero(host.constant) requires nonzero(host.track) {
+    host.track(host.context,1);
     u64 index=0u64;
     while (index<count) {
-        PendingCheck item=unsafe_position<PendingCheck>(pending_at(rows,index));
-        if ((item.kinds&mask)!=0 && host.run(host.context,check,item.declaration)==0) { return false; }
+        let item=unsafe_position<PendingCheck>(pending_at(rows,index));
         index+=1u64;
+        if ((item.kinds&CHECK_CONSTANT)!=0
+            && host.constant(host.context,ordered_entry(functions.ordered,item.declaration))==0) {
+            return false;
+        }
     }
-    return true;
-}
-
-bool run_type_checks(WorldPreparation host,address catalog,WorldCheck check) on cpu
-    requires nonzero(host.run) {
-    let declarations=unsafe_position<Catalog>(catalog);
-    u64 index=0u64;
-    while (index<declarations.count) {
-        let item=ordered_entry(declarations.ordered,index);
-        if (host.run(host.context,check,item)==0) { return false; }
-        index+=1u64;
-    }
-    return true;
-}
-
-void run_world_checks(WorldPreparation host,address rows,u64 count) on cpu
-    requires nonzero(host.track) requires nonzero(host.finish_interface) requires nonzero(host.run) {
-    host.track(host.context,1);
-    if (!run_pending(host,rows,count,CHECK_CONSTANT,WorldCheck::Constant)) { return; }
     host.track(host.context,0);
-    bool interfaces=run_pending(host,rows,count,CHECK_INTERFACE,WorldCheck::Interface);
-    host.finish_interface(host.context);
-    if (!interfaces) { return; }
-    if (!run_type_checks(host,host.type_sets,WorldCheck::TypeSet)) { return; }
-    if (!run_type_checks(host,host.records,WorldCheck::Record)) { return; }
-    run_pending(host,rows,count,CHECK_EXTERNAL,WorldCheck::External);
+    return true;
+}
+
+extern "C" WorldJob take_world_work(address cursor) on cpu {
+    while (true) {
+        let work=unsafe_position<WorldWork>(cursor);
+        u64 index=work.index;
+        if (work.check==WorldCheck::Interface) {
+            while (index<work.count) {
+                let item=unsafe_position<PendingCheck>(pending_at(work.rows,index));
+                index+=1u64;
+                if ((item.kinds&CHECK_INTERFACE)!=0) {
+                    unsafe_position<WorldWork>(cursor).index=index;
+                    return WorldJob(item.declaration,work.check);
+                }
+            }
+            unsafe_position<WorldWork>(cursor).check=WorldCheck::TypeSet;
+        } else if (work.check==WorldCheck::TypeSet) {
+            if (index<work.type_sets) {
+                unsafe_position<WorldWork>(cursor).index=index+1u64;
+                return WorldJob(index,work.check);
+            }
+            unsafe_position<WorldWork>(cursor).check=WorldCheck::Record;
+        } else if (work.check==WorldCheck::Record) {
+            if (index<work.records) {
+                unsafe_position<WorldWork>(cursor).index=index+1u64;
+                return WorldJob(index,work.check);
+            }
+            unsafe_position<WorldWork>(cursor).check=WorldCheck::External;
+        } else {
+            // The published work count is consumed once by the original worker queue.
+            while (true) {
+                let item=unsafe_position<PendingCheck>(pending_at(work.rows,index));
+                index+=1u64;
+                if ((item.kinds&CHECK_EXTERNAL)!=0) {
+                    unsafe_position<WorldWork>(cursor).index=index;
+                    return WorldJob(item.declaration,work.check);
+                }
+            }
+        }
+        unsafe_position<WorldWork>(cursor).index=0u64;
+    }
 }
 
 extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.signature)
-    requires nonzero(host.track) requires nonzero(host.finish_interface) requires nonzero(host.run) {
+    requires nonzero(host.signature) requires nonzero(host.track)
+    requires nonzero(host.constant) requires nonzero(host.ready) {
     let functions=unsafe_position<Catalog>(host.functions);
+    let type_sets=unsafe_position<Catalog>(host.type_sets).count;
+    let records=unsafe_position<Catalog>(host.records).count;
     address rows=address();
     u64 count=0u64;
+    u64 ready=type_sets+records;
     bool valid=true;
     u64 index=0u64;
     while (index<functions.count) {
-        let item=ordered_entry(functions.ordered,index);
+        let declaration=index;
         index+=1u64;
+        let item=ordered_entry(functions.ordered,declaration);
         let signature=host.signature(host.context,item);
         if (signature.valid==0) { valid=false; break; }
         u32 kinds=required_checks(signature);
@@ -474,10 +499,13 @@ extern "C" u64 prepare_world(WorldPreparation host) on cpu
             rows=HeapAlloc(GetProcessHeap(),0,bytes);
             if (address_bits(rows)==0u64) { return bytes; }
         }
-        unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(item,kinds);
+        unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(declaration,kinds);
         count+=1u64;
+        ready+=u64((kinds&CHECK_INTERFACE)!=0)+u64((kinds&CHECK_EXTERNAL)!=0);
     }
-    if (valid) { run_world_checks(host,rows,count); }
+    if (valid && prepare_constants(host,functions,rows,count)) {
+        host.ready(host.context,WorldWork(rows,count,type_sets,records,0u64,WorldCheck::Interface),ready);
+    }
     if (address_bits(rows)!=0u64) { HeapFree(GetProcessHeap(),0,rows); }
     return 0u64;
 }
