@@ -76,6 +76,10 @@ extern "C" void clone_term(address source,address output) on cpu {
     fact_tree_copy(source,output);
 }
 
+extern "C" void clone_tree_term(address context,address source,address output) on cpu {
+    clone_term(source,output);
+}
+
 bool add_term(address terms,address candidate,bool borrowed) on cpu {
     let stride=size_of<Term>();
     FactCursor cursor=ordered_tree_cursor(terms,stride);
@@ -117,7 +121,7 @@ void accept_term(address source,address terms) on cpu {
 
 void either_terms(address left,address right,address output) on cpu {
     let stride=size_of<Term>();
-    ordered_tree_clone_owned(left,output,stride,c_function(clone_term));
+    ordered_tree_clone_owned(left,output,stride,address(),c_function(clone_tree_term));
     FactCursor cursor=ordered_tree_cursor(right,stride);
     while(cursor.front!=0u64) {
         let term=ordered_tree_step(right,stride,address_of(cursor),0);

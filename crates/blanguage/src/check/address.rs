@@ -2652,7 +2652,7 @@ pub(super) fn merge_initializations(values:impl IntoIterator<Item=Initialization
     locations.into_iter().map(|(source,when)|Initialization{source,when}).collect()
 }
 pub(super) fn borrow_in_path(borrow:&view::Borrow,path:&bounds::Clause)->view::Borrow {
-    fn edges<K:Ord+Clone>(values:&view::Edges<K>,path:&bounds::Clause)->view::Edges<K>{
+    fn edges<K:view::BorrowEdgeKey>(values:&view::Edges<K>,path:&bounds::Clause)->view::Edges<K>{
         let mut result=view::Edges::default();
         for(key,when)in values.entries() {
             if !bounds::Clause::both(path, &when).possible() {

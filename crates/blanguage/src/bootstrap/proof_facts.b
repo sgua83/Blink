@@ -391,7 +391,8 @@ extern "C" void ordered_tree_retain_owned(address owner,u64 stride,address conte
     }
 }
 
-extern "C" void ordered_tree_clone_owned(address original,address output,u64 stride,cfn<void,address,address> clone) on cpu
+extern "C" void ordered_tree_clone_owned(address original,address output,u64 stride,address context,
+    cfn<void,address,address,address> clone) on cpu
     requires nonzero(clone) {
     OrderedTree source = unsafe_position<OrderedTree>(original);
     if (source.count == 0u64) { return; }
@@ -401,7 +402,7 @@ extern "C" void ordered_tree_clone_owned(address original,address output,u64 str
         let from = row(source.records,stride,index);
         let to = row(destination.records,stride,index);
         unsafe_position<OrderedNode>(to) = unsafe_position<OrderedNode>(from);
-        clone(offset(from,size_of<OrderedNode>()),offset(to,size_of<OrderedNode>()));
+        clone(context,offset(from,size_of<OrderedNode>()),offset(to,size_of<OrderedNode>()));
         index += 1u64;
     }
     unsafe_position<OrderedTree>(output) = destination;

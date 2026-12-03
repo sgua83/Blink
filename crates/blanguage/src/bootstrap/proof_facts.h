@@ -22,7 +22,8 @@ extern "C" void ordered_tree_erase_slot(address owner,u64 stride,address entry) 
     requires nonzero(stride);
 extern "C" void ordered_tree_retain_owned(address owner,u64 stride,address context,cfn<u32,address,address> retain) on cpu
     requires nonzero(retain);
-extern "C" void ordered_tree_clone_owned(address original,address output,u64 stride,cfn<void,address,address> clone) on cpu
+extern "C" void ordered_tree_clone_owned(address original,address output,u64 stride,address context,
+    cfn<void,address,address,address> clone) on cpu
     requires nonzero(clone);
 extern "C" FactCursor ordered_tree_cursor(address owner,u64 stride) on cpu;
 extern "C" address ordered_tree_step(address owner,u64 stride,address cursor,u32 reverse) on cpu;

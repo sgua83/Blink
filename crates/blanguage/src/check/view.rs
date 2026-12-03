@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
 pub(super) struct LoopInput { pub level: usize, pub index: usize }
-// B owns the rows and cursor state. Rust initializes, compares, and drops their typed payloads.
+// Blink owns the ordered rows, cursor state, and retained path condition in each row.
 #[repr(C)]
 #[derive(Default)]
 struct OrderedEdgeTree {
@@ -47,14 +47,12 @@ unsafe extern "C" {
         compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32) -> EdgePlace;
     #[link_name = "bootstrap.proof_facts::ordered_tree_insert_slot"]
     fn insert_edge_slot(tree: &mut OrderedEdgeTree, stride: usize, parent: usize, order: i32) -> *mut std::ffi::c_void;
-    #[link_name = "bootstrap.proof_facts::ordered_tree_erase_slot"]
-    fn erase_edge_slot(tree: &mut OrderedEdgeTree, stride: usize, entry: *mut std::ffi::c_void);
     #[link_name = "bootstrap.proof_facts::ordered_tree_retain_owned"]
     fn retain_edges(tree: &mut OrderedEdgeTree, stride: usize, context: *mut std::ffi::c_void,
         keep: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> u32);
     #[link_name = "bootstrap.proof_facts::ordered_tree_clone_owned"]
-    fn clone_edge_tree(tree: &OrderedEdgeTree, output: &mut OrderedEdgeTree, stride: usize,
-        clone: unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void));
+    fn clone_owned_tree(tree: &OrderedEdgeTree, output: &mut OrderedEdgeTree, stride: usize, context: *const std::ffi::c_void,
+        clone: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void));
     #[link_name = "bootstrap.proof_facts::ordered_tree_cursor"]
     fn edge_cursor(tree: &OrderedEdgeTree, stride: usize) -> EdgeCursor;
     #[link_name = "bootstrap.proof_facts::ordered_tree_step"]
@@ -64,21 +62,34 @@ unsafe extern "C" {
         left: &OrderedEdgeTree, right: &OrderedEdgeTree, stride: usize,
         compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32,
     ) -> i32;
-    #[link_name = "bootstrap.proof_facts::fact_tree_clear"]
-    fn release_edge_rows(tree: &mut OrderedEdgeTree);
+    #[link_name = "bootstrap.call_arguments::compare_loop_borrow_key"]
+    fn compare_loop_borrow_key(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32;
+    #[link_name = "bootstrap.call_arguments::copy_loop_borrow_key"]
+    fn copy_loop_borrow_key(source: *const std::ffi::c_void, output: *mut std::ffi::c_void);
+    #[link_name = "bootstrap.call_arguments::clone_borrow_edge_tree"]
+    fn clone_borrow_edge_tree(source: BorrowEdgeGroup, output: &mut OrderedEdgeTree, copy: Option<EdgeKey>);
+    #[link_name = "bootstrap.call_arguments::release_borrow_edge_payload"]
+    fn release_borrow_edge_payload(entry: *mut std::ffi::c_void, condition: usize, drop: Option<DropEdgeKey>);
+    #[link_name = "bootstrap.call_arguments::take_borrow_edge"]
+    fn take_borrow_edge(group: BorrowEdgeGroup, entry: *mut std::ffi::c_void, drop: Option<DropEdgeKey>)
+        -> Option<bounds::Clause>;
+    #[link_name = "bootstrap.call_arguments::release_borrow_edge_tree"]
+    fn release_borrow_edge_tree(group: BorrowEdgeGroup, drop: Option<DropEdgeKey>);
+    #[link_name = "bootstrap.call_arguments::release_borrow_edge_tail"]
+    fn release_borrow_edge_tail(group: BorrowEdgeGroup, cursor: &mut EdgeCursor, drop: Option<DropEdgeKey>);
 }
 
 #[repr(transparent)]
-struct EdgeTree<K: Ord> {
+struct EdgeTree<K: BorrowEdgeKey> {
     tree: OrderedEdgeTree,
     entries: std::marker::PhantomData<EdgePayload<K>>,
 }
 
 // The heap rows are owned and accessed under the same borrows as the Rust payloads.
-unsafe impl<K: Ord + Send> Send for EdgeTree<K> {}
-unsafe impl<K: Ord + Sync> Sync for EdgeTree<K> {}
+unsafe impl<K: BorrowEdgeKey + Send> Send for EdgeTree<K> {}
+unsafe impl<K: BorrowEdgeKey + Sync> Sync for EdgeTree<K> {}
 
-impl<K: Ord> EdgeTree<K> {
+impl<K: BorrowEdgeKey> EdgeTree<K> {
     const STRIDE: usize = {
         // The B rows come from the Windows x64 heap after four 64-bit links.
         assert!(align_of::<EdgePayload<K>>() <= 16);
@@ -91,10 +102,14 @@ impl<K: Ord> EdgeTree<K> {
     fn len(&self) -> usize { self.tree.count }
     fn is_empty(&self) -> bool { self.len() == 0 }
 
-    unsafe extern "C" fn compare(key: *const std::ffi::c_void, entry: *const std::ffi::c_void) -> i32 {
-        let key = unsafe { &*key.cast::<K>() };
-        let entry = unsafe { &*entry.cast::<EdgePayload<K>>() };
-        key.cmp(&entry.key) as i32
+    const CONDITION: usize = std::mem::offset_of!(EdgePayload<K>, when);
+
+    fn group(&self) -> BorrowEdgeGroup {
+        BorrowEdgeGroup { tree: &self.tree, stride: Self::STRIDE, condition: Self::CONDITION }
+    }
+
+    fn group_mut(tree: &mut OrderedEdgeTree) -> BorrowEdgeGroup {
+        BorrowEdgeGroup { tree: std::ptr::from_mut(tree), stride: Self::STRIDE, condition: Self::CONDITION }
     }
 
     unsafe extern "C" fn compare_rows(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32 {
@@ -128,7 +143,7 @@ impl<K: Ord> EdgeTree<K> {
     }
 
     fn seek(&self, key: &K) -> EdgePlace {
-        unsafe { seek_edge(&self.tree, Self::STRIDE, std::ptr::from_ref(key).cast(), Self::compare) }
+        unsafe { seek_edge(&self.tree, Self::STRIDE, std::ptr::from_ref(key).cast(), K::COMPARE) }
     }
 
     fn get(&self, key: &K) -> Option<&bounds::Clause> {
@@ -152,20 +167,19 @@ impl<K: Ord> EdgeTree<K> {
 
     fn remove(&mut self, key: &K) -> Option<bounds::Clause> {
         let place = self.seek(key);
-        if place.entry.is_null() { return None; }
-        let entry = unsafe { place.entry.cast::<EdgePayload<K>>().read() };
-        unsafe { erase_edge_slot(&mut self.tree, Self::STRIDE, place.entry) };
-        Some(entry.when)
+        unsafe { take_borrow_edge(Self::group_mut(&mut self.tree), place.entry, K::DROP) }
     }
 
     fn retain<F: FnMut(&K, &bounds::Clause) -> bool>(&mut self, mut keep: F) {
-        unsafe extern "C" fn filter<K, F: FnMut(&K, &bounds::Clause) -> bool>(
+        unsafe extern "C" fn filter<K: BorrowEdgeKey, F: FnMut(&K, &bounds::Clause) -> bool>(
             context: *mut std::ffi::c_void, slot: *mut std::ffi::c_void,
         ) -> u32 {
             let keep = unsafe { &mut *context.cast::<F>() };
             let entry = slot.cast::<EdgePayload<K>>();
             let keep = unsafe { keep(&(*entry).key, &(*entry).when) };
-            if !keep { unsafe { entry.drop_in_place() } };
+            if !keep {
+                unsafe { release_borrow_edge_payload(slot, EdgeTree::<K>::CONDITION, K::DROP) };
+            }
             u32::from(keep)
         }
         unsafe { retain_edges(&mut self.tree, Self::STRIDE, std::ptr::from_mut(&mut keep).cast(), filter::<K, F>) }
@@ -196,35 +210,32 @@ impl<K: Ord> EdgeTree<K> {
     }
 }
 
-impl<K: Ord + Clone> Clone for EdgeTree<K> {
+impl<K: BorrowEdgeKey> Clone for EdgeTree<K> {
     fn clone(&self) -> Self {
-        unsafe extern "C" fn clone_entry<K: Clone>(from: *const std::ffi::c_void, to: *mut std::ffi::c_void) {
-            let from = unsafe { &*from.cast::<EdgePayload<K>>() };
-            let entry = EdgePayload { key: from.key.clone(), when: from.when.clone() };
-            unsafe { to.cast::<EdgePayload<K>>().write(entry) };
-        }
         let mut output = Self::new();
-        unsafe { clone_edge_tree(&self.tree, &mut output.tree, Self::STRIDE, clone_entry::<K>) };
+        unsafe { clone_borrow_edge_tree(self.group(), &mut output.tree, K::OWNED_COPY) };
         output
     }
 }
 
-impl<K: Ord> Drop for EdgeTree<K> {
+impl<K: BorrowEdgeKey> Drop for EdgeTree<K> {
     fn drop(&mut self) {
-        if !self.tree.records.is_null() { drop(self.take_entries()); }
+        if !self.tree.records.is_null() {
+            unsafe { release_borrow_edge_tree(Self::group_mut(&mut self.tree), K::DROP) };
+        }
     }
 }
 
-impl<K: Ord> PartialEq for EdgeTree<K> {
+impl<K: BorrowEdgeKey> PartialEq for EdgeTree<K> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.compare_with(other, Self::equal_rows) == 0
     }
 }
-impl<K: Ord> Eq for EdgeTree<K> {}
-impl<K: Ord> PartialOrd for EdgeTree<K> {
+impl<K: BorrowEdgeKey> Eq for EdgeTree<K> {}
+impl<K: BorrowEdgeKey> PartialOrd for EdgeTree<K> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
 }
-impl<K: Ord> Ord for EdgeTree<K> {
+impl<K: BorrowEdgeKey> Ord for EdgeTree<K> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.compare_with(other, Self::compare_rows).cmp(&0)
     }
@@ -236,78 +247,80 @@ struct EdgeWalk {
 }
 
 impl EdgeWalk {
-    fn new<K: Ord>(tree: &OrderedEdgeTree) -> Self {
+    fn new<K: BorrowEdgeKey>(tree: &OrderedEdgeTree) -> Self {
         let cursor = if tree.count == 0 { EdgeCursor::default() } else { unsafe { edge_cursor(tree, EdgeTree::<K>::STRIDE) } };
         Self { cursor, remaining: tree.count }
     }
 
-    fn next<K: Ord>(&mut self, tree: &OrderedEdgeTree, reverse: bool) -> *mut EdgePayload<K> {
+    fn next<K: BorrowEdgeKey>(&mut self, tree: &OrderedEdgeTree, reverse: bool) -> *mut EdgePayload<K> {
         if self.remaining == 0 { return std::ptr::null_mut(); }
         self.remaining -= 1;
         unsafe { edge_step(tree, EdgeTree::<K>::STRIDE, &mut self.cursor, u32::from(reverse)).cast() }
     }
 }
 
-pub(super) struct EdgeEntries<'a, K: Ord> {
+pub(super) struct EdgeEntries<'a, K: BorrowEdgeKey> {
     tree: &'a EdgeTree<K>,
     walk: EdgeWalk,
 }
 
-impl<'a, K: Ord> Iterator for EdgeEntries<'a, K> {
+impl<'a, K: BorrowEdgeKey> Iterator for EdgeEntries<'a, K> {
     type Item = (&'a K, &'a bounds::Clause);
     fn next(&mut self) -> Option<Self::Item> {
         unsafe { self.walk.next::<K>(&self.tree.tree, false).as_ref() }.map(|entry| (&entry.key, &entry.when))
     }
     fn size_hint(&self) -> (usize, Option<usize>) { (self.walk.remaining, Some(self.walk.remaining)) }
 }
-impl<K: Ord> DoubleEndedIterator for EdgeEntries<'_, K> {
+impl<K: BorrowEdgeKey> DoubleEndedIterator for EdgeEntries<'_, K> {
     fn next_back(&mut self) -> Option<Self::Item> {
         unsafe { self.walk.next::<K>(&self.tree.tree, true).as_ref() }.map(|entry| (&entry.key, &entry.when))
     }
 }
-impl<K: Ord> ExactSizeIterator for EdgeEntries<'_, K> {}
+impl<K: BorrowEdgeKey> ExactSizeIterator for EdgeEntries<'_, K> {}
 
-pub(super) struct IntoEdgeEntries<K: Ord> {
+pub(super) struct IntoEdgeEntries<K: BorrowEdgeKey> {
     tree: OrderedEdgeTree,
     walk: EdgeWalk,
     entries: std::marker::PhantomData<EdgePayload<K>>,
 }
-impl<K: Ord> IntoEdgeEntries<K> {
+impl<K: BorrowEdgeKey> IntoEdgeEntries<K> {
     fn step(&mut self, reverse: bool) -> Option<(K, bounds::Clause)> {
         let slot = std::ptr::NonNull::new(self.walk.next::<K>(&self.tree, reverse))?;
         let entry = unsafe { slot.as_ptr().read() };
         Some((entry.key, entry.when))
     }
 }
-impl<K: Ord> Iterator for IntoEdgeEntries<K> {
+impl<K: BorrowEdgeKey> Iterator for IntoEdgeEntries<K> {
     type Item = (K, bounds::Clause);
     fn next(&mut self) -> Option<Self::Item> { self.step(false) }
     fn size_hint(&self) -> (usize, Option<usize>) { (self.walk.remaining, Some(self.walk.remaining)) }
 }
-impl<K: Ord> DoubleEndedIterator for IntoEdgeEntries<K> {
+impl<K: BorrowEdgeKey> DoubleEndedIterator for IntoEdgeEntries<K> {
     fn next_back(&mut self) -> Option<Self::Item> { self.step(true) }
 }
-impl<K: Ord> ExactSizeIterator for IntoEdgeEntries<K> {}
-impl<K: Ord> Drop for IntoEdgeEntries<K> {
+impl<K: BorrowEdgeKey> ExactSizeIterator for IntoEdgeEntries<K> {}
+impl<K: BorrowEdgeKey> Drop for IntoEdgeEntries<K> {
     fn drop(&mut self) {
-        for entry in self.by_ref() { drop(entry); }
-        if !self.tree.records.is_null() { unsafe { release_edge_rows(&mut self.tree) } }
+        if !self.tree.records.is_null() {
+            let group = EdgeTree::<K>::group_mut(&mut self.tree);
+            unsafe { release_borrow_edge_tail(group, &mut self.walk.cursor, K::DROP) };
+        }
     }
 }
 
-impl<K: Ord> FromIterator<(K, bounds::Clause)> for EdgeTree<K> {
+impl<K: BorrowEdgeKey> FromIterator<(K, bounds::Clause)> for EdgeTree<K> {
     fn from_iter<I: IntoIterator<Item = (K, bounds::Clause)>>(entries: I) -> Self {
         let mut output = Self::new();
         for (key, value) in entries { output.insert_with(key, |_| value); }
         output
     }
 }
-impl<'a, K: Ord> IntoIterator for &'a EdgeTree<K> {
+impl<'a, K: BorrowEdgeKey> IntoIterator for &'a EdgeTree<K> {
     type Item = (&'a K, &'a bounds::Clause);
     type IntoIter = EdgeEntries<'a, K>;
     fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
-impl<K: Ord> IntoIterator for EdgeTree<K> {
+impl<K: BorrowEdgeKey> IntoIterator for EdgeTree<K> {
     type Item = (K, bounds::Clause);
     type IntoIter = IntoEdgeEntries<K>;
     fn into_iter(mut self) -> Self::IntoIter { self.take_entries() }
@@ -316,9 +329,9 @@ impl<K: Ord> IntoIterator for EdgeTree<K> {
 // 来源边只持有该来源实际成立的条件。不存在的边和已知不成立的边仍可区分。
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 #[repr(transparent)]
-pub(super) struct Edges<K:Ord>(EdgeTree<K>);
-impl<K:Ord> Default for Edges<K>{fn default()->Self{Self(EdgeTree::new())}}
-impl<K:Ord+Clone> Edges<K>{
+pub(super) struct Edges<K: BorrowEdgeKey>(EdgeTree<K>);
+impl<K: BorrowEdgeKey> Default for Edges<K>{fn default()->Self{Self(EdgeTree::new())}}
+impl<K: BorrowEdgeKey> Edges<K>{
     fn substitute_values(&self, values: &BTreeMap<ValueIdentity,bounds::Proof>) -> Self {
         Self(self.0.iter().map(|(key, when)| (key.clone(), when.substitute_values(values))).collect())
     }
@@ -338,7 +351,7 @@ impl<K:Ord+Clone> Edges<K>{
     }
 
     fn union_paths(&mut self, other: &Self, path: *const bounds::Clause) {
-        let host = BorrowEdgeMerge::new::<K>(clone_edge_key::<K>, std::ptr::null_mut());
+        let host = BorrowEdgeMerge::new::<K>(K::CLONE, std::ptr::null_mut());
         unsafe { union_borrow_edges(BorrowEdgeGroup::writable(self), other.into(), path, host) };
     }
 
@@ -348,7 +361,7 @@ impl<K:Ord+Clone> Edges<K>{
 
     fn merge(&mut self, key: K, when: &bounds::Clause, mode: BorrowEdgeMode) {
         let mut key = std::mem::ManuallyDrop::new(key);
-        let host = BorrowEdgeMerge::new::<K>(move_edge_key::<K>, std::ptr::null_mut());
+        let host = BorrowEdgeMerge::new::<K>(K::MOVE, std::ptr::null_mut());
         let moved = unsafe {
             merge_borrow_edge(BorrowEdgeGroup::writable(self), std::ptr::from_mut(&mut *key).cast(), when, mode, host)
         };
@@ -390,19 +403,19 @@ impl<K:Ord+Clone> Edges<K>{
         Self(self.0.keys().cloned().zip(paths).collect())
     }
 }
-impl<K:Ord+Clone,const N:usize> From<[K;N]> for Edges<K>{fn from(values:[K;N])->Self{values.into_iter().collect()}}
-impl<K:Ord+Clone> FromIterator<K> for Edges<K>{fn from_iter<T:IntoIterator<Item=K>>(values:T)->Self{let mut result=Self::default();for value in values{result.insert(value);}result}}
-impl<'a,K:Ord> IntoIterator for &'a Edges<K> {
+impl<K: BorrowEdgeKey,const N:usize> From<[K;N]> for Edges<K>{fn from(values:[K;N])->Self{values.into_iter().collect()}}
+impl<K: BorrowEdgeKey> FromIterator<K> for Edges<K>{fn from_iter<T:IntoIterator<Item=K>>(values:T)->Self{let mut result=Self::default();for value in values{result.insert(value);}result}}
+impl<'a,K: BorrowEdgeKey> IntoIterator for &'a Edges<K> {
     type Item = &'a K;
     type IntoIter = std::iter::Map<EdgeEntries<'a, K>, fn((&'a K, &'a bounds::Clause)) -> &'a K>;
     fn into_iter(self) -> Self::IntoIter { self.0.iter().map(|(key, _)| key) }
 }
-impl<K:Ord> IntoIterator for Edges<K> {
+impl<K: BorrowEdgeKey> IntoIterator for Edges<K> {
     type Item = K;
     type IntoIter = std::iter::Map<IntoEdgeEntries<K>, fn((K, bounds::Clause)) -> K>;
     fn into_iter(self) -> Self::IntoIter { self.0.into_iter().map(|(key, _)| key) }
 }
-impl<K:Ord+Clone+crate::module::codec::Decode> crate::module::codec::Decode for Edges<K>{
+impl<K: BorrowEdgeKey+crate::module::codec::Decode> crate::module::codec::Decode for Edges<K>{
     fn decode(r: &mut crate::module::codec::Reader<'_>) -> crate::module::codec::Result<Self> {
         let values = <BTreeMap<K, bounds::Condition> as crate::module::codec::Decode>::decode(r)?;
         Ok(Self(values.into_iter().map(|(key, condition)| {
@@ -500,10 +513,9 @@ pub(super) struct BorrowEdgeGroup {
     condition: usize,
 }
 
-impl<K: Ord> From<&Edges<K>> for BorrowEdgeGroup {
+impl<K: BorrowEdgeKey> From<&Edges<K>> for BorrowEdgeGroup {
     fn from(edges: &Edges<K>) -> Self {
-        Self { tree: &edges.0.tree, stride: EdgeTree::<K>::STRIDE,
-            condition: std::mem::offset_of!(EdgePayload<K>, when) }
+        edges.0.group()
     }
 }
 
@@ -512,9 +524,8 @@ impl BorrowEdgeGroup {
         (self.tree.cast(), self.stride)
     }
 
-    fn writable<K: Ord>(edges: &mut Edges<K>) -> Self {
-        Self { tree: std::ptr::from_mut(&mut edges.0.tree), stride: EdgeTree::<K>::STRIDE,
-            condition: std::mem::offset_of!(EdgePayload<K>, when) }
+    fn writable<K: BorrowEdgeKey>(edges: &mut Edges<K>) -> Self {
+        EdgeTree::<K>::group_mut(&mut edges.0.tree)
     }
 }
 
@@ -526,6 +537,33 @@ enum BorrowEdgeMode { Union, Canonical }
 type EdgeArgument = std::mem::ManuallyDrop<bounds::Clause>;
 pub(super) type EdgeCombine = extern "C" fn(EdgeArgument, EdgeArgument) -> bounds::Clause;
 type EdgeKey = unsafe extern "C" fn(*const std::ffi::c_void, *mut std::ffi::c_void);
+type CompareEdgeKey = unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32;
+type DropEdgeKey = unsafe extern "C" fn(*mut std::ffi::c_void);
+
+// Only keys that may be copied as bytes and require no destruction omit ownership callbacks.
+pub(super) unsafe trait BorrowEdgeKey: Ord + Clone {
+    const COMPARE: CompareEdgeKey = compare_edge_key::<Self>;
+    const CLONE: EdgeKey = clone_edge_key::<Self>;
+    const MOVE: EdgeKey = move_edge_key::<Self>;
+    const OWNED_COPY: Option<EdgeKey> = Some(Self::CLONE);
+    const DROP: Option<DropEdgeKey> = Some(drop_edge_key::<Self>);
+}
+
+unsafe impl BorrowEdgeKey for Source {}
+unsafe impl BorrowEdgeKey for view_contracts::CallResult {}
+unsafe impl BorrowEdgeKey for view_contracts::ContentRead {}
+
+unsafe impl BorrowEdgeKey for LoopInput {
+    const COMPARE: CompareEdgeKey = compare_loop_borrow_key;
+    const CLONE: EdgeKey = copy_loop_borrow_key;
+    const MOVE: EdgeKey = copy_loop_borrow_key;
+    const OWNED_COPY: Option<EdgeKey> = None;
+    const DROP: Option<DropEdgeKey> = None;
+}
+
+unsafe extern "C" fn compare_edge_key<K: Ord>(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32 {
+    unsafe { (&*left.cast::<K>()).cmp(&*right.cast::<K>()) as i32 }
+}
 
 #[repr(C)]
 struct BorrowEdgeClauses {
@@ -551,10 +589,10 @@ struct BorrowEdgeMerge {
 }
 
 impl BorrowEdgeMerge {
-    fn new<K: Ord>(key: EdgeKey, normal: *mut bounds::Normalizer) -> Self {
+    fn new<K: BorrowEdgeKey>(key: EdgeKey, normal: *mut bounds::Normalizer) -> Self {
         Self {
             clauses: BorrowEdgeClauses::OPERATIONS,
-            compare: EdgeTree::<K>::compare, key, normal,
+            compare: K::COMPARE, key, normal,
         }
     }
 }
@@ -628,8 +666,8 @@ struct BorrowOutputKey {
 }
 
 impl BorrowOutputKey {
-    const fn for_key<K: Ord>(key: EdgeKey) -> Self {
-        Self { compare: EdgeTree::<K>::compare, key }
+    const fn for_key<K: BorrowEdgeKey>(key: EdgeKey) -> Self {
+        Self { compare: K::COMPARE, key }
     }
 }
 
@@ -646,14 +684,14 @@ impl BorrowOutputMerge {
     const OPERATIONS: Self = Self {
         clauses: BorrowEdgeClauses::OPERATIONS,
         sources: BorrowOutputKey::for_key::<Source>(clone_edge_key::<Source>),
-        inputs: BorrowOutputKey::for_key::<LoopInput>(clone_edge_key::<LoopInput>),
+        inputs: BorrowOutputKey::for_key::<LoopInput>(LoopInput::CLONE),
         calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(clone_edge_key::<view_contracts::CallResult>),
         reads: BorrowOutputKey::for_key::<view_contracts::ContentRead>(clone_edge_key::<view_contracts::ContentRead>),
     };
     const MOVE: Self = Self {
         clauses: BorrowEdgeClauses::OPERATIONS,
         sources: BorrowOutputKey::for_key::<Source>(move_edge_key::<Source>),
-        inputs: BorrowOutputKey::for_key::<LoopInput>(move_edge_key::<LoopInput>),
+        inputs: BorrowOutputKey::for_key::<LoopInput>(LoopInput::MOVE),
         calls: BorrowOutputKey::for_key::<view_contracts::CallResult>(move_edge_key::<view_contracts::CallResult>),
         reads: BorrowOutputKey::for_key::<view_contracts::ContentRead>(move_edge_key::<view_contracts::ContentRead>),
     };
@@ -785,11 +823,11 @@ impl PrefixFields {
 
 impl Clone for PrefixFields {
     fn clone(&self) -> Self {
-        unsafe extern "C" fn clone_row(input: *const std::ffi::c_void, output: *mut std::ffi::c_void) {
+        unsafe extern "C" fn clone_row(_: *const std::ffi::c_void, input: *const std::ffi::c_void, output: *mut std::ffi::c_void) {
             unsafe { output.cast::<PrefixFieldRow>().write((&*input.cast::<PrefixFieldRow>()).clone()) };
         }
         let mut output = Self::default();
-        unsafe { clone_edge_tree(&self.0, &mut output.0, size_of::<PrefixFieldCell>(), clone_row) };
+        unsafe { clone_owned_tree(&self.0, &mut output.0, size_of::<PrefixFieldCell>(), std::ptr::null(), clone_row) };
         output
     }
 }
@@ -1187,7 +1225,7 @@ impl<'a> BorrowOutputConditions<'a> {
     }
 
     unsafe extern "C" fn restore(context: *mut std::ffi::c_void, part: BorrowCallPart, entry: *const std::ffi::c_void) {
-        unsafe fn keep_key<K: Ord + Clone>(group: &mut Edges<K>, entry: *const std::ffi::c_void, when: bounds::Clause) {
+        unsafe fn keep_key<K: BorrowEdgeKey>(group: &mut Edges<K>, entry: *const std::ffi::c_void, when: bounds::Clause) {
             let key = unsafe { &(*entry.cast::<EdgePayload<K>>()).key };
             group.0.insert_with(key.clone(), |_| when);
         }
