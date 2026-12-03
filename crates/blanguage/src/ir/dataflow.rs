@@ -815,96 +815,45 @@ pub(crate) fn shader_code_requirements(
     }
 }
 #[repr(C)]
-struct RayHost {
-    ir: Host, used: *mut c_void,
-    include: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    contains: unsafe extern "C" fn(*mut c_void, usize) -> u32,
-    fields: unsafe extern "C" fn(Span, usize, usize) -> Span,
+pub(crate) struct ShaderRayQueries {
+    pub(crate) rows: Span,
+    pub(crate) position_fetch: u32,
 }
-#[repr(C)]
-pub(crate) struct RayQuery {
-    fields: Span,
-    result: Reg,
-    ordinal: u32,
-    used: u32,
-}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::scan_ray_queries"]
-    fn b_scan_ray_queries(code: Span, host: Host, closest_only: bool, context: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, Span, Reg)) -> u32;
-    #[link_name = "bootstrap.ir_dataflow::scan_shader_ray_queries"]
-    fn b_scan_shader_ray_queries(code: ShaderInstructions, host: Host, context: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, Span, Reg)) -> u32;
+    #[link_name = "bootstrap.ir_dataflow::shader_ray_queries"]
+    fn b_shader_ray_queries(code: ShaderInstructions, host: Host) -> ShaderRayQueries;
+    #[link_name = "bootstrap.ir_dataflow::release_ray_queries"]
+    fn b_release_ray_queries(rows: *const c_void);
     #[link_name = "bootstrap.ir_dataflow::ray_result_queries"]
-    fn b_ray_result_queries(code: Span, queries: Span, ranges: Span, host: RayHost, context: *mut c_void,
-        visit: unsafe extern "C" fn(*mut c_void, usize, usize) -> u32) -> u32;
-    #[link_name = "bootstrap.ir_dataflow::shader_ray_usage"]
-    fn b_shader_ray_usage(code: ShaderInstructions, queries: Span, closest: bool, host: RayHost) -> u32;
-}
-unsafe extern "C" fn push_ray_query(context: *mut c_void, fields: Span, result: Reg) {
-    unsafe { &mut *context.cast::<Vec<RayQuery>>() }.push(RayQuery { fields, result, ordinal: 0, used: 0 });
+    fn b_ray_result_queries(code: Span, ranges: Span, host: Host, context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, usize, Reg) -> u32) -> u32;
 }
 
-fn scan_ray_queries(code: Span) -> (Vec<RayQuery>, bool) {
-    let mut queries = Vec::new();
-    let closest = unsafe {
-        b_scan_ray_queries(code, HOST, true, ptr::from_mut(&mut queries).cast(), push_ray_query) != 0
-    };
-    (queries, closest)
+impl Drop for ShaderRayQueries {
+    fn drop(&mut self) {
+        unsafe { b_release_ray_queries(self.rows.data); }
+    }
 }
 
-fn ray_host(used: &mut BTreeSet<Reg>) -> RayHost {
-    RayHost { ir: HOST, used: ptr::from_mut(used).cast(),
-        include: include_ray_operand, contains: contains_ray_operand, fields: ray_fields }
-}
-
-fn visit_ray_fields<F: FnMut(usize, usize) -> bool>(
-    code: Span, queries: &[RayQuery], ranges: &[std::ops::Range<usize>], output: &mut F,
-) -> bool {
-    let mut used = BTreeSet::new();
-    unsafe { b_ray_result_queries(code, Span::slice(queries), Span::slice(ranges), ray_host(&mut used),
-        ptr::from_mut(output).cast(), visit_ray_query::<F>) != 0 }
+pub(crate) fn shader_ray_queries(code: ShaderInstructions) -> ShaderRayQueries {
+    unsafe { b_shader_ray_queries(code, HOST) }
 }
 
 pub(super) fn ray_result_queries<F: FnMut(usize, Reg) -> bool>(stage: &Stage,
     ranges: &[std::ops::Range<usize>], output: &mut F) -> bool {
-    let code = Span::slice(&stage.code);
-    let (queries, closest) = scan_ray_queries(code);
-    !closest || visit_ray_fields(code, &queries, ranges, &mut |group, query| {
-        output(group, queries[query].result)
-    })
+    let status = unsafe { b_ray_result_queries(Span::slice(&stage.code), Span::slice(ranges), HOST,
+        ptr::from_mut(output).cast(), visit_ray_query::<F>) };
+    match status {
+        0 => false,
+        1 => true,
+        _ => panic!("ray query result range out of bounds"),
+    }
 }
 
-pub(crate) struct ShaderRayQueries {
-    pub(crate) rows: Vec<RayQuery>,
-    pub(crate) position_fetch: u32,
-}
-
-pub(crate) fn shader_ray_queries(code: ShaderInstructions) -> ShaderRayQueries {
-    let mut rows: Vec<RayQuery> = Vec::new();
-    let closest = unsafe {
-        b_scan_shader_ray_queries(code, HOST, ptr::from_mut(&mut rows).cast(), push_ray_query) != 0
-    };
-    let mut used = BTreeSet::new();
-    let position_fetch = unsafe { b_shader_ray_usage(code, Span::mutable(&mut rows), closest, ray_host(&mut used)) };
-    // Lookup order is independent of the declaration ordinal assigned by B.
-    rows.sort_unstable_by_key(|row| (row.result, row.ordinal));
-    ShaderRayQueries { rows, position_fetch }
-}
-
-unsafe extern "C" fn include_ray_operand(context: *mut c_void, reg: usize) -> u32 {
-    unsafe { &mut *context.cast::<BTreeSet<Reg>>() }.insert(reg); 1
-}
-unsafe extern "C" fn contains_ray_operand(context: *mut c_void, reg: usize) -> u32 {
-    u32::from(unsafe { &*context.cast::<BTreeSet<Reg>>() }.contains(&reg))
-}
-unsafe extern "C" fn ray_fields(values: Span, begin: usize, end: usize) -> Span {
-    let fields = unsafe { std::slice::from_raw_parts(values.data.cast::<Reg>(), values.count) };
-    Span::slice(&fields[begin..end])
-}
 unsafe extern "C" fn visit_ray_query<F: FnMut(usize, Reg) -> bool>(context: *mut c_void,
-    group: usize, query: usize) -> u32 {
-    u32::from(unsafe { &mut *context.cast::<F>() }(group, query))
+    group: usize, result: Reg) -> u32 {
+    u32::from(unsafe { &mut *context.cast::<F>() }(group, result))
 }
 
 #[repr(C)]

@@ -509,26 +509,14 @@ const u32 RAY_POSITIONS = 1;
 const u32 RAY_OBJECT_TO_WORLD = 2;
 const u32 RAY_WORLD_TO_OBJECT = 4;
 struct RayQuery { Span fields; usize result; u32 ordinal; u32 used; };
-extern "C" u32 scan_ray_queries(Span code,Host host,bool closest_only,address context,
- cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit);
+struct ShaderRayQueries { Span rows; u32 position_fetch; };
+extern "C" ShaderRayQueries shader_ray_queries(ShaderInstructions code,Host host) on cpu
+ requires nonzero(host.inspect);
+extern "C" void release_ray_queries(address rows) on cpu;
 
-extern "C" u32 scan_shader_ray_queries(ShaderInstructions code,Host host,address context,
- cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit);
-
-struct RayHost {
- Host ir; address used;
- cfn<u32,address,usize> include;
- cfn<u32,address,usize> ensures memory(read) contains;
- cfn<Span,Span,usize,usize> ensures memory(read) fields;
-};
-extern "C" u32 ray_result_queries(Span code,Span queries,Span ranges,RayHost host,address context,
- cfn<u32,address,usize,usize> visit) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
- requires nonzero(host.fields) requires nonzero(visit);
-
-extern "C" u32 shader_ray_usage(ShaderInstructions code,Span queries,bool closest,RayHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
- requires nonzero(host.fields);
+// Result 0 stops at the visitor, 1 completes, and 2 identifies a range outside a closest result.
+extern "C" u32 ray_result_queries(Span code,Span ranges,Host host,address context,
+ cfn<u32,address,usize,usize> visit) on cpu requires nonzero(host.inspect) requires nonzero(visit);
 
 struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };
 struct ProgramRequirements {

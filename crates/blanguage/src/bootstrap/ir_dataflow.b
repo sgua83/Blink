@@ -1,6 +1,7 @@
 module bootstrap.ir_dataflow;
 import codec.builtin_type;
 import codec.type_layout;
+import bootstrap.names;
 
 // These tags describe the existing borrowed Rust IR fields at this one
 // private native handoff. They do not name a public IR format or registry.
@@ -2152,99 +2153,203 @@ extern "C" ShaderCodeRequirements shader_code_requirements(
   u32((used&SUBGROUP_APPEND)!=0));
  return ShaderCodeRequirements(uses,facts.atomic64,requested^facts.remaining_floats);
 }
-void collect_ray_operands(Span code,RayHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.include) {
- usize index=0u64;
- while(index<code.count) {
-  View value=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
-  visit_instruction(value,host.ir,host.used,host.include);
-  if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
-   collect_ray_operands(value.first,host);collect_ray_operands(value.second,host);
-  }
-  index+=1u64;
- }
+const u64 CLOSEST_RAY_FIELDS=39u64;
+const u32 RAY_QUERY_WORDS=u32(size_of<RayQuery>()/size_of<u64>());
+struct RayRows { Span span; usize capacity; usize closest; };
+struct RayRegisters { address data; usize count; };
+
+extern "C" void release_ray_queries(address rows) on cpu {
+ if(rows!=address()){HeapFree(GetProcessHeap(),0,rows);}
 }
-extern "C" u32 scan_ray_queries(Span code,Host host,bool closest_only,address context,
- cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit) {
- u32 closest=0; usize index=0u64;
+
+void release_ray_rows(RayRows rows) on cpu {
+ release_ray_queries(rows.span.data);
+}
+
+void release_ray_registers(RayRegisters registers) on cpu {
+ release_ray_queries(registers.data);
+}
+
+void push_ray_row(inout RayRows rows,Span fields,bool closest) on cpu {
+ usize count=rows.span.count;
+ if(count==rows.capacity) {
+  usize capacity=max(8u64,rows.capacity*2u64);
+  handle heap=GetProcessHeap();
+  rows.span.data=rows.capacity==0u64 ? HeapAlloc(heap,READ_HEAP_EXCEPTIONS,capacity*size_of<RayQuery>())
+      : HeapReAlloc(heap,READ_HEAP_EXCEPTIONS,rows.span.data,capacity*size_of<RayQuery>());
+  rows.capacity=capacity;
+ }
+ address target=node_at(rows.span,count,N_INSTRUCTION).data;
+ unsafe_position<RayQuery>(target)=RayQuery(fields,word_at(fields,0u64),u32(count),0);
+ rows.span.count=count+1u64;
+ rows.closest+=u64(closest);
+}
+
+void scan_ray_rows(Span code,Host host,bool closest_only,inout RayRows rows) on cpu
+ requires nonzero(host.inspect) {
+ usize index=0u64;
  while(index<code.count) {
   View value=host.inspect(node_at(code,index,N_INSTRUCTION));
   if(value.tag==OP_RAY_QUERY) {
-   bool hit=value.first.count==39u64;
-   if(hit || !closest_only){emit(context,value.first,word_at(value.first,0u64));}
-   closest|=u32(hit);
+   bool closest=value.first.count==CLOSEST_RAY_FIELDS;
+   if(closest || !closest_only){push_ray_row(rows,value.first,closest);}
   }else if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
-   closest|=scan_ray_queries(value.first,host,closest_only,context,emit);
-   closest|=scan_ray_queries(value.second,host,closest_only,context,emit);
+   scan_ray_rows(value.first,host,closest_only,rows);
+   scan_ray_rows(value.second,host,closest_only,rows);
   }
   index+=1u64;
  }
- return closest;
 }
 
-extern "C" u32 scan_shader_ray_queries(ShaderInstructions code,Host host,address context,
- cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit) {
- u32 closest=0;
+RayRows shader_ray_rows(ShaderInstructions code,Host host) on cpu requires nonzero(host.inspect) {
+ RayRows rows=RayRows(Span(address(),0u64,size_of<RayQuery>()),0u64,0u64);
  for (part in 0..4) {
-  closest|=scan_ray_queries(code.parts[part],host,false,context,emit);
+  scan_ray_rows(code.parts[part],host,false,rows);
  }
- return closest;
+ return rows;
 }
 
-bool ray_fields_used(Span result,usize begin,usize end,RayHost host) on cpu
- requires nonzero(host.fields) requires nonzero(host.contains) {
- Span fields=host.fields(result,begin,end);
- usize field=0u64;
- while(field<fields.count) {
-  if(host.contains(host.used,word_at(fields,field))!=0){return true;}
+address ray_key_at(RayRegisters registers,usize index) on cpu {
+ return unsafe_address(address_bits(registers.data)+index*size_of<usize>());
+}
+
+address ray_use_at(RayRegisters registers,usize index) on cpu {
+ return unsafe_address(address_bits(ray_key_at(registers,registers.count))+index);
+}
+
+extern "C" bool ray_register_before(address left,address right,address context) on cpu {
+ return unsafe_position<usize>(left)<unsafe_position<usize>(right);
+}
+
+RayRegisters queried_ray_registers(RayRows rows) on cpu {
+ usize count=rows.closest*CLOSEST_RAY_FIELDS;
+ // Sorted keys and their byte flags occupy a single allocation. Flags start clear.
+ address data=count==0u64 ? address() :
+  HeapAlloc(GetProcessHeap(),READ_HEAP_EXCEPTIONS|READ_HEAP_ZERO,count*(size_of<usize>()+1u64));
+ RayRegisters found=RayRegisters(data,count);
+ usize next=0u64;
+ usize query=0u64;
+ while(query<rows.span.count) {
+  Span fields=unsafe_position<RayQuery>(node_at(rows.span,query,N_INSTRUCTION).data).fields;
+  if(fields.count==CLOSEST_RAY_FIELDS) {
+   usize field=0u64;
+   while(field<fields.count) {
+    unsafe_position<usize>(ray_key_at(found,next))=word_at(fields,field);
+    next+=1u64;
+    field+=1u64;
+   }
+  }
+  query+=1u64;
+ }
+ sort_rows<u64>(found.data,found.count,address(),c_function(ray_register_before));
+ return found;
+}
+
+usize find_ray_register(RayRegisters registers,usize reg) on cpu {
+ usize low=0u64;
+ usize high=registers.count;
+ while(low<high) {
+  usize mid=low+(high-low)/2u64;
+  if(unsafe_position<usize>(ray_key_at(registers,mid))<reg){low=mid+1u64;}
+  else{high=mid;}
+ }
+ if(low==registers.count || unsafe_position<usize>(ray_key_at(registers,low))!=reg) {
+  return registers.count;
+ }
+ return low;
+}
+
+extern "C" u32 mark_ray_operand(address context,usize reg) on cpu {
+ RayRegisters registers=unsafe_position<RayRegisters>(context);
+ usize slot=find_ray_register(registers,reg);
+ if(slot<registers.count){unsafe_position<u8>(ray_use_at(registers,slot))=u8(1);}
+ return 1;
+}
+
+void collect_ray_operands(Span code,Host host,address registers) on cpu requires nonzero(host.inspect) {
+ usize index=0u64;
+ while(index<code.count) {
+  View value=host.inspect(node_at(code,index,N_INSTRUCTION));
+  visit_instruction(value,host,registers,c_function(mark_ray_operand));
+  if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
+   collect_ray_operands(value.first,host,registers);
+   collect_ray_operands(value.second,host,registers);
+  }
+  index+=1u64;
+ }
+}
+
+bool ray_fields_used(Span result,usize begin,usize end,RayRegisters registers) on cpu {
+ usize field=begin;
+ while(field<end) {
+  usize slot=find_ray_register(registers,word_at(result,field));
+  if(slot<registers.count && unsafe_position<u8>(ray_use_at(registers,slot))!=0){return true;}
   field+=1u64;
  }
  return false;
 }
 
-extern "C" u32 shader_ray_usage(ShaderInstructions code,Span queries,bool closest,RayHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
- requires nonzero(host.fields) {
- if(closest) {
-  for (part in 0..4) {
-   collect_ray_operands(code.parts[part],host);
-  }
+u32 ray_shader_usage(ShaderInstructions code,RayRows rows,Host host) on cpu
+ requires nonzero(host.inspect) {
+ if(rows.closest==0u64){return 0;}
+ let registers=own(queried_ray_registers(rows),release_ray_registers);
+ let list=registers.value;
+ for (part in 0..4) {
+  collect_ray_operands(code.parts[part],host,address_of(list));
  }
  u32 used=0;
- usize ordinal=0u64;
- while(ordinal<queries.count) {
-  address row=node_at(queries,ordinal,N_INSTRUCTION).data;
+ usize index=0u64;
+ while(index<rows.span.count) {
+  address row=node_at(rows.span,index,N_INSTRUCTION).data;
   RayQuery query=unsafe_position<RayQuery>(row);
-  query.ordinal=u32(ordinal);
-  if(query.fields.count==39u64) {
-   if(ray_fields_used(query.fields,6u64,15u64,host)){query.used|=RAY_POSITIONS;}
-   if(ray_fields_used(query.fields,15u64,27u64,host)){query.used|=RAY_OBJECT_TO_WORLD;}
-   if(ray_fields_used(query.fields,27u64,39u64,host)){query.used|=RAY_WORLD_TO_OBJECT;}
+  if(query.fields.count==CLOSEST_RAY_FIELDS) {
+   if(ray_fields_used(query.fields,6u64,15u64,list)){query.used|=RAY_POSITIONS;}
+   if(ray_fields_used(query.fields,15u64,27u64,list)){query.used|=RAY_OBJECT_TO_WORLD;}
+   if(ray_fields_used(query.fields,27u64,39u64,list)){query.used|=RAY_WORLD_TO_OBJECT;}
+   used|=query.used;
+   unsafe_position<RayQuery>(row)=query;
   }
-  used|=query.used;
-  unsafe_position<RayQuery>(row)=query;
-  ordinal+=1u64;
+  index+=1u64;
  }
- return used & RAY_POSITIONS;
+ return used&RAY_POSITIONS;
 }
 
-extern "C" u32 ray_result_queries(Span code,Span queries,Span ranges,RayHost host,address context,
- cfn<u32,address,usize,usize> visit) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
- requires nonzero(host.fields) requires nonzero(visit) {
- collect_ray_operands(code,host);
- usize query=0u64;
- while(query<queries.count) {
-  Span result=unsafe_position<RayQuery>(node_at(queries,query,N_INSTRUCTION).data).fields;
-  if(result.count==39u64) {
-   usize group=0u64;
-   while(group<ranges.count) {
-    View range=host.ir.inspect(node_at(ranges,group,N_RAY_RANGE));
-    if(ray_fields_used(result,range.a,range.b,host) && visit(context,group,query)==0){return 0;}
-    group+=1u64;
-   }
+extern "C" bool ray_query_before(address left,address right,address context) on cpu {
+ RayQuery a=unsafe_position<RayQuery>(left);
+ RayQuery b=unsafe_position<RayQuery>(right);
+ return a.result==b.result ? a.ordinal<b.ordinal : a.result<b.result;
+}
+
+extern "C" ShaderRayQueries shader_ray_queries(ShaderInstructions code,Host host) on cpu
+ requires nonzero(host.inspect) {
+ let rows=shader_ray_rows(code,host);
+ u32 position_fetch=ray_shader_usage(code,rows,host);
+ // Move complete aligned records with the existing fixed-width row sort.
+ sort_rows<array<u64,RAY_QUERY_WORDS>>(rows.span.data,rows.span.count,address(),c_function(ray_query_before));
+ return ShaderRayQueries(rows.span,position_fetch);
+}
+
+extern "C" u32 ray_result_queries(Span code,Span ranges,Host host,address context,
+ cfn<u32,address,usize,usize> visit) on cpu requires nonzero(host.inspect) requires nonzero(visit) {
+ RayRows rows=RayRows(Span(address(),0u64,size_of<RayQuery>()),0u64,0u64);
+ scan_ray_rows(code,host,true,rows);
+ let owned_rows=own(rows,release_ray_rows);
+ let span=owned_rows.value.span;
+ if(span.count==0u64){return 1;}
+ let registers=own(queried_ray_registers(owned_rows.value),release_ray_registers);
+ let list=registers.value;
+ collect_ray_operands(code,host,address_of(list));
+ usize index=0u64;
+ while(index<span.count) {
+  RayQuery query=unsafe_position<RayQuery>(node_at(span,index,N_INSTRUCTION).data);
+  usize group=0u64;
+  while(group<ranges.count) {
+   View range=host.inspect(node_at(ranges,group,N_RAY_RANGE));
+   if(range.a>range.b || range.b>query.fields.count){return 2;}
+   if(ray_fields_used(query.fields,range.a,range.b,list) && visit(context,group,query.result)==0){return 0;}
+   group+=1u64;
   }
-  query+=1u64;
+  index+=1u64;
  }
  return 1;
 }
