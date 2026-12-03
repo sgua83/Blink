@@ -38,16 +38,69 @@ pub(super) struct RangeCompletion {
     pub(super) joined: u32,
 }
 
+#[repr(C)]
+pub(super) struct BufferReplacement {
+    pub(super) index: usize,
+    pub(super) slot: super::BufferAddress,
+}
+
+#[repr(C)]
+struct SerialRangeBindings {
+    buffers: *mut super::BufferAddress,
+    replacements: *mut BufferReplacement,
+    count: usize,
+    uniforms: *mut u32,
+    frame_words: *mut u32,
+}
+
 unsafe extern "C" {
     #[link_name = "blink.windows.work::plan_ranges"]
     fn plan_ranges(count: u32, workers: u32, width: u32) -> RangePlan;
     #[link_name = "blink.windows.work::run_ranges"]
     fn run_ranges(input: RangeInput) -> RangeCompletion;
+    #[link_name = "blink.windows.work::run_serial_range"]
+    fn run_serial_range(bindings: SerialRangeBindings, context: *const c_void,
+        invoke: unsafe extern "C" fn(*const c_void, *const super::BufferAddress, *mut u32) -> *mut c_void,
+    ) -> *mut c_void;
+    #[link_name = "blink.windows.work::bind_range_frame"]
+    pub(super) fn bind_range_frame(frame_words: *mut u32, frame: *mut c_void);
 }
 
 pub(super) fn plan(count: u32, workers: usize, width: u32) -> RangePlan {
     // The OS reports a positive count of logical processors within its u32 ABI.
     unsafe { plan_ranges(count, workers as u32, width) }
+}
+
+pub(super) struct SerialCall<'a, 'b> {
+    pub(super) work: &'a RangeWork<'b>,
+    pub(super) entry: *mut c_void,
+    pub(super) end: u32,
+    pub(super) output: *mut u32,
+    pub(super) timing: Option<*mut CpuRangeTiming>,
+}
+
+unsafe extern "C" fn serial_entry(
+    context: *const c_void, buffers: *const super::BufferAddress, uniforms: *mut u32,
+) -> *mut c_void {
+    let call = unsafe { &*context.cast::<SerialCall<'_, '_>>() };
+    unsafe { call.work.invoke(call.entry, buffers, uniforms, call.end, 0, call.output, call.timing) }
+}
+
+pub(super) unsafe fn serial(
+    buffers: &mut [super::BufferAddress], replacements: &mut [BufferReplacement], uniforms: &mut [u32],
+    call: SerialCall<'_, '_>,
+) -> *mut c_void {
+    let uniform_count = uniforms.len();
+    let uniforms = uniforms.as_mut_ptr();
+    let frame_words = call.work.frame.map_or(ptr::null_mut(), |(_, word, _, _, _)| {
+        assert!(word + 2 <= uniform_count);
+        unsafe { uniforms.add(word) }
+    });
+    let bindings = SerialRangeBindings {
+        buffers: buffers.as_mut_ptr(), replacements: replacements.as_mut_ptr(), count: replacements.len(),
+        uniforms, frame_words,
+    };
+    unsafe { run_serial_range(bindings, ptr::from_ref(&call).cast(), serial_entry) }
 }
 
 unsafe extern "C" fn observed(

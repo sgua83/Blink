@@ -50,3 +50,17 @@ struct RangeCompletion { u32 error; u32 joined; };
 // storage alive until the returned completion. On join, every error slot is written.
 extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
     requires nonzero(input.entry);
+
+struct SerialRangeBindings {
+    address buffers;
+    address replacements;
+    usize count;
+    address uniforms;
+    address frame_words;
+};
+
+// The invocation borrows the temporary bindings synchronously. The bindings
+// and an optional Frame word pair are restored before the result is returned.
+extern "C" address run_serial_range(SerialRangeBindings bindings,address context,
+    cfn<address,address,address,address> invoke) on cpu requires nonzero(invoke);
+extern "C" void bind_range_frame(address frame_words,address frame) on cpu;

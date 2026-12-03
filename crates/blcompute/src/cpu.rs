@@ -49,11 +49,8 @@ impl RangeWork<'_> {
             frame = unsafe {
                 crate::application::Frame::from_definitions(definitions.clone(), inputs, input_domains)
             };
-            let pointer = std::ptr::from_mut(&mut frame) as usize as u64;
-            // A framed call owns its complete uniform block for this invocation.
-            let frame_uniforms = unsafe { std::slice::from_raw_parts_mut(uniforms, words) };
-            frame_uniforms[offset] = pointer as u32;
-            frame_uniforms[offset + 1] = (pointer >> 32) as u32;
+            let uniforms = unsafe { std::slice::from_raw_parts_mut(uniforms, words) };
+            unsafe { work::bind_range_frame(uniforms[offset..offset + 2].as_mut_ptr(), std::ptr::from_mut(&mut frame).cast()); }
         }
         let entry:RangeEntry=unsafe {std::mem::transmute(address)};
         unsafe {
@@ -65,34 +62,19 @@ impl RangeWork<'_> {
         &self,
         address: *mut c_void,
         buffers: &mut [BufferAddress],
-        replacements: &mut [(usize, BufferAddress)],
+        replacements: &mut [work::BufferReplacement],
         uniforms: &mut [u32],
         end: u32,
         output: *mut u32,
         timings: &mut Option<&mut CpuRangeTimings>,
     ) -> Result<*mut c_void> {
-        // The parallel pass has joined. This entry alone borrows the original
-        // bindings and uniforms until both are restored.
-        for (slot, replacement) in replacements.iter_mut() {
-            std::mem::swap(&mut buffers[*slot], replacement);
-        }
-        let result = unsafe {
+        unsafe {
             observation::capture(timings, self.stage, address as usize, 1, |timing| {
-                let frame_words = self.frame.map(|(_, offset, _, _, _)| {
-                    (offset, [uniforms[offset], uniforms[offset + 1]])
-                });
-                let failure = self.invoke(address, buffers.as_ptr(), uniforms.as_mut_ptr(), end, 0, output, timing);
-                if let Some((offset, words)) = frame_words {
-                    uniforms[offset..offset + words.len()].copy_from_slice(&words);
-                }
-                Ok(failure)
+                Ok(work::serial(buffers, replacements, uniforms, work::SerialCall {
+                    work: self, entry: address, end, output, timing,
+                }))
             })
-        };
-        // The source and target can name the same slot.
-        for (slot, original) in replacements.iter_mut().rev() {
-            std::mem::swap(&mut buffers[*slot], original);
         }
-        result
     }
 }
 /// 原CPU代码入口的当前Windows VM区段快照；不持有代码或授予地址访问权。
@@ -797,7 +779,8 @@ impl CpuCode {
                                     ranges.invoke_serial(
                                         *prefix,
                                         &mut pointers,
-                                        &mut [(*source, summary), (*target, summary)],
+                                        &mut [work::BufferReplacement { index: *source, slot: summary },
+                                            work::BufferReplacement { index: *target, slot: summary }],
                                         &mut uniforms,
                                         range_count as u32,
                                         std::ptr::null_mut(),
@@ -821,7 +804,7 @@ impl CpuCode {
                                         ranges.invoke_serial(
                                             *next,
                                             &mut pointers,
-                                            &mut [(r.fields.source, summary)],
+                                            &mut [work::BufferReplacement { index: r.fields.source, slot: summary }],
                                             &mut uniforms,
                                             range_count as u32,
                                             output,

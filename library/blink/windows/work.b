@@ -168,3 +168,46 @@ extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
     u32 error = state.memory_failures == 0u64 ? 0 : 8;
     return RangeCompletion(error, 1);
 }
+
+struct BufferReplacement { usize index; BufferSlot slot; };
+
+void swap_range_buffer(address buffers,address replacements,usize index) on cpu {
+    let row = offset_at(replacements,index*size_of<BufferReplacement>());
+    let slot = offset_at(buffers,unsafe_position<BufferReplacement>(row).index*size_of<BufferSlot>());
+    let saved = unsafe_position<BufferSlot>(slot);
+    unsafe_position<BufferSlot>(slot) = unsafe_position<BufferReplacement>(row).slot;
+    unsafe_position<BufferReplacement>(row).slot = saved;
+}
+
+extern "C" void bind_range_frame(address frame_words,address frame) on cpu {
+    let bits = address_bits(frame);
+    unsafe_position<u32>(frame_words) = u32(bits);
+    unsafe_position<u32>(offset_at(frame_words,4u64)) = u32(bits>>32);
+}
+
+extern "C" address run_serial_range(SerialRangeBindings bindings,address context,
+    cfn<address,address,address,address> invoke) on cpu requires nonzero(invoke) {
+    usize index = 0u64;
+    while (index < bindings.count) {
+        swap_range_buffer(bindings.buffers,bindings.replacements,index);
+        index += 1u64;
+    }
+    let word = bindings.frame_words;
+    let framed = word != address();
+    u32 low = 0;
+    u32 high = 0;
+    if (framed) {
+        low = unsafe_position<u32>(word);
+        high = unsafe_position<u32>(offset_at(word,4u64));
+    }
+    let failure = invoke(context,bindings.buffers,bindings.uniforms);
+    if (framed) {
+        unsafe_position<u32>(word) = low;
+        unsafe_position<u32>(offset_at(word,4u64)) = high;
+    }
+    while (index != 0u64) {
+        index -= 1u64;
+        swap_range_buffer(bindings.buffers,bindings.replacements,index);
+    }
+    return failure;
+}
