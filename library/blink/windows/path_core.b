@@ -288,7 +288,7 @@ extern "C" void join_encode(UnitSpan base,UnitSpan path,address scratch,
         index+=1u64;
     }
 }
-extern "C" void module_tail(address name,u64 length,u16 suffix) on cpu {
+void module_tail(address name,u64 length,u16 suffix) on cpu {
     UnitSpan input=UnitSpan(name,length);
     u64 index=0u64;
     while (index < length) {
@@ -318,6 +318,47 @@ const u32 ERROR_INVALID_PARAMETER = 87;
 const u32 FILE_CASE_SENSITIVE_INFO_CLASS = 23;
 const u32 ERROR_ALREADY_EXISTS = 183;
 const u32 ERROR_FILENAME_EXCED_RANGE = 206;
+
+extern "C" NativePath join_owned_path(UnitSpan base,UnitSpan path) on cpu {
+    let heap=GetProcessHeap();
+    let rows=join_scratch(base,path);
+    address scratch=address();
+    if (rows!=0u64) {
+        scratch=HeapAlloc(heap,0,rows*size_of<JoinComponent>());
+        if (scratch==address()) { return NativePath(address(),address(),0u64,ERROR_NOT_ENOUGH_MEMORY); }
+    }
+    let plan=join_prepare(base,path,scratch);
+    let output=HeapAlloc(heap,0,(plan.length+1u64)*2u64);
+    if (output!=address()) {
+        join_encode(base,path,scratch,plan,output);
+        put(output,plan.length,u16(0));
+    }
+    if (scratch!=address()) { HeapFree(heap,0,scratch); }
+    if (output==address()) { return NativePath(address(),address(),0u64,ERROR_NOT_ENOUGH_MEMORY); }
+    return NativePath(output,output,plan.length,0);
+}
+
+extern "C" NativePath extend_owned_path(UnitSpan path,UnitSpan suffix) on cpu {
+    let plan=extension_prepare(path,suffix.length);
+    let output=HeapAlloc(GetProcessHeap(),0,(plan.length+1u64)*2u64);
+    if (output==address()) { return NativePath(address(),address(),0u64,ERROR_NOT_ENOUGH_MEMORY); }
+    extension_encode(path,suffix,plan,output);
+    put(output,plan.length,u16(0));
+    return NativePath(output,output,plan.length,0);
+}
+
+extern "C" NativePath module_owned_path(UnitSpan root,UnitSpan name,u16 suffix) on cpu {
+    let heap=GetProcessHeap();
+    let length=name.length+2u64;
+    let tail=HeapAlloc(heap,0,length*2u64);
+    if (tail==address()) { return NativePath(address(),address(),0u64,ERROR_NOT_ENOUGH_MEMORY); }
+    copy_units(name,0u64,name.length,tail,0u64);
+    module_tail(tail,name.length,suffix);
+    let path=join_owned_path(root,UnitSpan(tail,length));
+    HeapFree(heap,0,tail);
+    return path;
+}
+
 
 bool nt_namespace(UnitSpan path) on cpu {
     return path.length >= 4u64 && unit(path,0u64) == u16(92) && unit(path,1u64) == u16(63) &&

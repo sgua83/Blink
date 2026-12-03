@@ -133,18 +133,15 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         println!("cargo:rustc-env=BLINK_BUILT_VALUE_ARCHIVE={}", value_archive.display());
         println!("cargo:rerun-if-changed=src/bootstrap");
         println!("cargo:rerun-if-changed=../../library/blink");
-        for (name, source) in [
-            ("unicode_scalar", "../../library/blink/unicode_scalar"),
-            ("path_core", "../../library/blink/windows/path_core"),
-            ("process_core", "../../library/blink/windows/process_core"),
-        ] {
-            jobs.push(compile(
-                name,
-                &format!("{source}.b"),
-                "../../library",
-                object(name),
-            ));
-        }
+        let unicode = jobs.len();
+        jobs.push(compile("unicode_scalar", "../../library/blink/unicode_scalar.b",
+            "../../library", object("unicode_scalar")));
+        jobs.push(compile("path_core", "../../library/blink/windows/path_core.b",
+            "../../library", object("path_core")));
+        let mut process = compile("process_core", "../../library/blink/windows/process_core.b",
+            "../../library", object("process_core"));
+        process.inputs.push(unicode);
+        jobs.push(process);
         let first_module = jobs.len();
         jobs.extend(MODULES.iter().map(|&name| {
             compile(name, &format!("src/bootstrap/{name}.b"), "src", object(name))

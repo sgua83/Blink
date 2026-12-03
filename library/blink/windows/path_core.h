@@ -30,11 +30,13 @@ extern "C" UnitSpan file_stem(UnitSpan path) on cpu;
 extern "C" ExtensionPlan extension_prepare(UnitSpan path,u64 extension_length) on cpu;
 extern "C" void extension_encode(UnitSpan path,UnitSpan extension,
     ExtensionPlan plan,address output) on cpu;
-// name has two writable units after its original length.
-extern "C" void module_tail(address name,u64 length,u16 suffix) on cpu;
-
 // The input retains its NUL terminator. A nonempty allocation belongs to this call.
 struct NativePath { address name; address allocation; usize units; u32 status; };
+// Derived paths own their returned Windows storage until release_native_path.
+extern "C" NativePath join_owned_path(UnitSpan base,UnitSpan path) on cpu;
+extern "C" NativePath extend_owned_path(UnitSpan path,UnitSpan suffix) on cpu;
+extern "C" NativePath module_owned_path(UnitSpan root,UnitSpan name,u16 suffix) on cpu;
+
 extern "C" NativePath absolute_path(address path,usize units) on cpu;
 // Consume a successful absolute_path span. Nonliteral storage has six writable
 // leading units; a literal span may borrow the original input. The returned

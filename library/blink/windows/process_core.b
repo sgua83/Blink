@@ -1,4 +1,5 @@
 module blink.windows.process_core;
+import blink.unicode_scalar;
 
 extern "C" address GetCommandLineW() on cpu from "KERNEL32.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -135,22 +136,66 @@ extern "C" void blink_process_arguments_write(
     }
 }
 
-extern "C" void blink_process_arguments_visit(
-    address context, cfn<void,address,CommandLineSpan> accept
-) on cpu requires nonzero(accept) {
-    CommandLineSpan line = blink_process_command_line();
-    DecodedArgument executable = decode_argument<0>(line, 0, true, address());
-    u32 cursor = command_line_skip_space(line, executable.next);
-    if (cursor == line.length) { return; }
-
-    handle heap = GetProcessHeap();
-    address scratch = HeapAlloc(heap, 0, usize(line.length - cursor) * 2);
-    if (scratch == address()) { abort(); }
-
-    while (cursor < line.length) {
-        DecodedArgument item = decode_argument<1>(line, cursor, false, scratch);
-        accept(context, CommandLineSpan(scratch, item.length));
-        cursor = command_line_skip_space(line, item.next);
-    }
-    HeapFree(heap, 0, scratch);
+address argument_at(address head,u64 offset) on cpu {
+    return unsafe_address(address_bits(head)+offset);
 }
+
+CommandArgument encode_argument(CommandLineSpan input,address output) on cpu {
+    u32 index=0;
+    u64 written=0u64;
+    u64 text=1u64;
+    while (index<input.length) {
+        u32 value=u32(command_line_at(input,index));
+        index+=1;
+        if (value>=0xd800 && value<=0xdbff && index<input.length) {
+            let next=u32(command_line_at(input,index));
+            if (next>=0xdc00 && next<=0xdfff) {
+                value=0x10000+((value-0xd800)<<10)+(next-0xdc00);
+                index+=1;
+            }
+        }
+        if (value>=0xd800 && value<=0xdfff) { text=0u64; }
+        let encoded=blink.unicode_scalar::utf8_units(value);
+        for (byte in 0..encoded.length) {
+            unsafe_position<u8>(argument_at(output,written))=u8(encoded.bits>>(byte*8));
+            written+=1u64;
+        }
+    }
+    return CommandArgument(output,written,text);
+}
+
+extern "C" NativeArguments read_tool_arguments() on cpu {
+    CommandLineSpan line=blink_process_command_line();
+    let executable=decode_argument<0>(line,0,true,address());
+    u32 cursor=command_line_skip_space(line,executable.next);
+    if (cursor==line.length) { return NativeArguments(address(),address(),0u64); }
+
+    // Every argument consumes a command line unit and adjacent arguments have a separator.
+    u64 units=u64(line.length-cursor);
+    u64 capacity=(units+1u64)/2u64;
+    u64 row_bytes=capacity*size_of<CommandArgument>();
+    u64 span_bytes=capacity*size_of<CommandLineSpan>();
+    address arguments=HeapAlloc(GetProcessHeap(),0,row_bytes+span_bytes+units*5u64);
+    if (arguments==address()) { abort(); }
+    address spans=argument_at(arguments,row_bytes);
+    address wide=argument_at(spans,span_bytes);
+    address bytes=argument_at(wide,units*2u64);
+    u64 count=0u64;
+    while (cursor<line.length) {
+        let item=decode_argument<1>(line,cursor,false,wide);
+        let span=CommandLineSpan(wide,item.length);
+        let argument=encode_argument(span,bytes);
+        unsafe_position<CommandLineSpan>(argument_at(spans,count*size_of<CommandLineSpan>()))=span;
+        unsafe_position<CommandArgument>(argument_at(arguments,count*size_of<CommandArgument>()))=argument;
+        wide=argument_at(wide,u64(item.length)*2u64);
+        bytes=argument_at(bytes,argument.length);
+        count+=1u64;
+        cursor=command_line_skip_space(line,item.next);
+    }
+    return NativeArguments(arguments,spans,count);
+}
+
+extern "C" void release_tool_arguments(NativeArguments arguments) on cpu {
+    if (arguments.rows!=address()) { HeapFree(GetProcessHeap(),0,arguments.rows); }
+}
+

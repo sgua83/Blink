@@ -15,8 +15,9 @@ extern "C" CommandLineSizes blink_process_arguments_size(CommandLineSpan line) o
 extern "C" void blink_process_arguments_write(CommandLineSpan line,CommandLineSizes sizes,
     address units,address ranges) on cpu;
 
-// Visit arguments after argv[0] in Windows command line order. Each UTF-16
-// span is borrowed only for its synchronous callback.
-extern "C" void blink_process_arguments_visit(
-    address context, cfn<void,address,CommandLineSpan> accept
-) on cpu requires nonzero(accept);
+// The tool owns its argument rows and their UTF-16 and WTF-8 spans together.
+struct CommandArgument { address bytes; u64 length; u64 text; };
+struct NativeArguments { address rows; address spans; u64 count; };
+extern "C" NativeArguments read_tool_arguments() on cpu;
+extern "C" void release_tool_arguments(NativeArguments arguments) on cpu;
+

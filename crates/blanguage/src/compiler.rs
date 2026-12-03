@@ -11,6 +11,8 @@ use std::{
 use parallel::Error;
 #[cfg(feature = "compiler")]
 mod process;
+#[cfg(all(feature = "compiler", windows))]
+pub use process::{ToolArgument, ToolArguments};
 
 /// Windows处理器组中的一个逻辑处理器；不是跨机器地址。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

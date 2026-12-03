@@ -871,21 +871,8 @@ void release_tool_path(UnitSpan path) on cpu {
 }
 
 extern "C" UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu {
-    handle heap=GetProcessHeap();
-    usize rows=join_scratch(base,tail);
-    address scratch=address();
-    if(rows!=0u64){
-        scratch=HeapAlloc(heap,0,rows*size_of<JoinComponent>());
-        if(address_bits(scratch)==0u64){return empty_tool_path();}
-    }
-    JoinPlan plan=join_prepare(base,tail,scratch);
-    address output=HeapAlloc(heap,0,(plan.length+1u64)*2u64);
-    if(address_bits(output)!=0u64){
-        join_encode(base,tail,scratch,plan,output);
-        unsafe_position<u16>(unsafe_address(address_bits(output)+plan.length*2u64))=u16(0);
-    }
-    if(rows!=0u64){HeapFree(heap,0,scratch);}
-    return UnitSpan(output,plan.length);
+    let path=join_owned_path(base,tail);
+    return UnitSpan(path.name,path.units);
 }
 
 UnitSpan join_tool_literal<const N:u32>(UnitSpan base,read array<u8,N> tail) on cpu {

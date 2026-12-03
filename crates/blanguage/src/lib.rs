@@ -69,10 +69,8 @@ mod file_bytes;
 #[cfg(feature = "compiler")]
 mod source_path;
 #[cfg(all(feature = "compiler", windows))]
-mod process_arguments;
-#[cfg(all(feature = "compiler", windows))]
 #[doc(hidden)]
-pub use process_arguments::{ToolArgument, ToolArguments};
+pub use compiler::{ToolArgument, ToolArguments};
 
 #[cfg(feature = "compiler")]
 #[doc(hidden)]

@@ -1,4 +1,4 @@
-//! Windows encoding and caller-owned buffers for the shared B path algorithms.
+//! Windows paths at the Rust SDK boundary.
 use std::{ffi::{OsStr, OsString}, io, mem::MaybeUninit, os::windows::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}};
 
 #[derive(Clone, Copy)]
@@ -7,12 +7,7 @@ pub(crate) struct UnitSpan { data: *const u16, length: u64 }
 impl UnitSpan {
     pub(crate) fn of(units: &[u16]) -> Self { Self { data: units.as_ptr(), length: units.len() as u64 } }
 }
-#[repr(C)]
-struct JoinComponent { from_base: bool, start: u64, length: u64, kind: u64 }
-#[repr(C)]
-struct JoinPlan { length: u64, components: u64, base_length: u64, separator: u64 }
-#[repr(C)]
-struct ExtensionPlan { length: u64, copy: u64, append: u64 }
+
 #[repr(C)]
 struct NativePath {
     name: *const u16,
@@ -27,48 +22,44 @@ unsafe extern "C" {
     fn canonicalize_path(path: *const u16, units: usize, scratch: *mut u16, capacity: u32) -> NativePath;
     #[link_name = "blink.windows.path_core::release_native_path"]
     fn release_native_path(path: NativePath);
-    #[link_name = "blink.windows.path_core::module_tail"]
-    fn module_tail(name: *mut u16, length: u64, suffix: u16);
-    #[link_name = "blink.windows.path_core::join_scratch"]
-    fn join_scratch(base: UnitSpan, path: UnitSpan) -> u64;
-    #[link_name = "blink.windows.path_core::join_prepare"]
-    fn join_prepare(base: UnitSpan, path: UnitSpan, scratch: *mut JoinComponent) -> JoinPlan;
-    #[link_name = "blink.windows.path_core::join_encode"]
-    fn join_encode(base: UnitSpan, path: UnitSpan, scratch: *mut JoinComponent, plan: JoinPlan, output: *mut u16);
-    #[link_name = "blink.windows.path_core::extension_prepare"]
-    fn extension_prepare(path: UnitSpan, length: u64) -> ExtensionPlan;
-    #[link_name = "blink.windows.path_core::extension_encode"]
-    fn extension_encode(path: UnitSpan, extension: UnitSpan, plan: ExtensionPlan, output: *mut u16);
+    #[link_name = "blink.windows.path_core::join_owned_path"]
+    fn join_owned_path(base: UnitSpan, tail: UnitSpan) -> NativePath;
+    #[link_name = "blink.windows.path_core::extend_owned_path"]
+    fn extend_owned_path(path: UnitSpan, suffix: UnitSpan) -> NativePath;
+    #[link_name = "blink.windows.path_core::module_owned_path"]
+    fn module_owned_path(root: UnitSpan, name: UnitSpan, suffix: u16) -> NativePath;
+}
+
+impl NativePath {
+    fn consume<T>(self, accept: impl FnOnce(&[u16]) -> T) -> io::Result<T> {
+        if self.status != 0 {
+            return Err(io::Error::from_raw_os_error(self.status as i32));
+        }
+        let units = unsafe { std::slice::from_raw_parts(self.name, self.units) };
+        let value = accept(units);
+        unsafe { release_native_path(self); }
+        Ok(value)
+    }
+
+    fn into_path(self) -> io::Result<PathBuf> {
+        self.consume(|units| PathBuf::from(OsString::from_wide(units)))
+    }
+
+    fn derived(self) -> PathBuf {
+        self.into_path().unwrap_or_else(|_| std::process::abort())
+    }
 }
 
 pub(crate) fn module(root: &Path, name: &str, suffix: u16) -> PathBuf {
-    let mut tail: Vec<u16> = name.encode_utf16().collect();
-    let name_length = tail.len();
-    tail.resize(name_length + 2, 0);
-    // The validated module name and both path inputs remain owned here until
-    // synchronous encoding ends. Scratch holds the original C-layout components.
-    unsafe { module_tail(tail.as_mut_ptr(), name_length as u64, suffix); }
-    join_encoded(root, &tail)
+    let root: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let name: Vec<u16> = name.encode_utf16().collect();
+    unsafe { module_owned_path(UnitSpan::of(&root), UnitSpan::of(&name), suffix) }.derived()
 }
 
 pub(crate) fn join(base: &Path, tail: impl AsRef<Path>) -> PathBuf {
+    let base: Vec<u16> = base.as_os_str().encode_wide().collect();
     let tail: Vec<u16> = tail.as_ref().as_os_str().encode_wide().collect();
-    join_encoded(base, &tail)
-}
-
-fn join_encoded(base: &Path, tail: &[u16]) -> PathBuf {
-    let units: Vec<u16> = base.as_os_str().encode_wide().collect();
-    let left = UnitSpan::of(&units);
-    let right = UnitSpan::of(tail);
-    let mut scratch = Vec::<JoinComponent>::with_capacity(unsafe { join_scratch(left, right) } as usize);
-    let plan = unsafe { join_prepare(left, right, scratch.as_mut_ptr()) };
-    let length = plan.length as usize;
-    let mut output = Vec::<u16>::with_capacity(length);
-    unsafe {
-        join_encode(left, right, scratch.as_mut_ptr(), plan, output.as_mut_ptr());
-        output.set_len(length);
-    }
-    PathBuf::from(OsString::from_wide(&output))
+    unsafe { join_owned_path(UnitSpan::of(&base), UnitSpan::of(&tail)) }.derived()
 }
 
 pub(crate) fn with_extension(path: &Path, suffix: u16) -> PathBuf {
@@ -76,20 +67,8 @@ pub(crate) fn with_extension(path: &Path, suffix: u16) -> PathBuf {
 }
 
 pub(crate) fn with_extension_units(path: &Path, tail: &[u16]) -> PathBuf {
-    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-    PathBuf::from(OsString::from_wide(&with_extension_wide(&units, tail)))
-}
-
-pub(crate) fn with_extension_wide(path: &[u16], tail: &[u16]) -> Vec<u16> {
-    let input = UnitSpan::of(path);
-    let plan = unsafe { extension_prepare(input, tail.len() as u64) };
-    let length = plan.length as usize;
-    let mut output = Vec::<u16>::with_capacity(length);
-    unsafe {
-        extension_encode(input, UnitSpan::of(tail), plan, output.as_mut_ptr());
-        output.set_len(length);
-    }
-    output
+    let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    unsafe { extend_owned_path(UnitSpan::of(&path), UnitSpan::of(tail)) }.derived()
 }
 
 pub(crate) fn path_units(path: &OsStr) -> io::Result<Vec<u16>> {
@@ -99,30 +78,19 @@ pub(crate) fn path_units(path: &OsStr) -> io::Result<Vec<u16>> {
     Ok(path.encode_wide().chain([0]).collect())
 }
 
-fn native_path_result(resolved: NativePath) -> io::Result<PathBuf> {
-    if resolved.status != 0 {
-        return Err(io::Error::from_raw_os_error(resolved.status as i32));
-    }
-    // The native name remains valid in the caller's storage or on the Windows heap.
-    let name = OsString::from_wide(unsafe { std::slice::from_raw_parts(resolved.name, resolved.units) });
-    unsafe { release_native_path(resolved); }
-    Ok(PathBuf::from(name))
-}
-
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot make an empty path absolute"));
     }
     let units = path_units(path.as_os_str())?;
-    native_path_result(unsafe { absolute_path(units.as_ptr(), units.len() - 1) })
+    unsafe { absolute_path(units.as_ptr(), units.len() - 1) }.into_path()
 }
 
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     let units = path_units(path.as_os_str())?;
     let mut scratch = [MaybeUninit::<u16>::uninit(); 512];
-    let resolved = unsafe {
+    unsafe {
         canonicalize_path(units.as_ptr(), units.len() - 1, scratch.as_mut_ptr().cast(), scratch.len() as u32)
-    };
-    native_path_result(resolved)
+    }.into_path()
 }
 

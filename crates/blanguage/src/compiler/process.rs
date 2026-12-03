@@ -53,4 +53,68 @@ mod windows {
         if result.status!=0{return Err(io::Error::from_raw_os_error(result.status as i32));}
         Ok(Output{status:ExitStatus::from_raw(result.exit_code),stdout:std::fs::read(stdout_path)?,stderr:std::fs::read(stderr_path)?})
     }
+
+    use std::{os::windows::ffi::OsStringExt, slice};
+
+    #[repr(C)]
+    pub struct ToolArgument {
+        bytes: *const u8,
+        length: u64,
+        text: u64,
+    }
+
+    #[repr(C)]
+    struct WideArgument {
+        data: *const u16,
+        length: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeArguments {
+        rows: *const ToolArgument,
+        spans: *const WideArgument,
+        count: usize,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "blink.windows.process_core::read_tool_arguments"]
+        fn read_tool_arguments() -> NativeArguments;
+        #[link_name = "blink.windows.process_core::release_tool_arguments"]
+        fn release_tool_arguments(arguments: NativeArguments);
+    }
+
+    pub struct ToolArguments {
+        arguments: NativeArguments,
+        values: Vec<OsString>,
+    }
+
+    impl ToolArguments {
+        pub fn read() -> Self {
+            let arguments = unsafe { read_tool_arguments() };
+            let mut result = Self { arguments, values: Vec::new() };
+            if arguments.count != 0 {
+                let spans = unsafe { slice::from_raw_parts(arguments.spans, arguments.count) };
+                result.values = spans.iter().map(|span| {
+                    let units = unsafe { slice::from_raw_parts(span.data, span.length as usize) };
+                    OsString::from_wide(units)
+                }).collect();
+            }
+            result
+        }
+
+        pub fn values(&self) -> &[OsString] { &self.values }
+
+        pub fn native(&self) -> &[ToolArgument] {
+            if self.arguments.count == 0 { return &[]; }
+            unsafe { slice::from_raw_parts(self.arguments.rows, self.arguments.count) }
+        }
+    }
+
+    impl Drop for ToolArguments {
+        fn drop(&mut self) { unsafe { release_tool_arguments(self.arguments); } }
+    }
 }
+
+#[cfg(windows)]
+pub use windows::{ToolArgument, ToolArguments};
