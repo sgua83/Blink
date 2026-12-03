@@ -33,22 +33,22 @@ extern "C" void fail_worker_start(address owner,address error,WorkHost host) on 
 extern "C" u32 finish_work(address owner,u64 units,cfn<void,address> drop_output) on cpu
  requires nonzero(drop_output);
 
-// Both workers borrow ranges in source stage order until their batch joins.
-struct ResourceProgram { u64 stages; u32 cpu; };
-struct PreparedGpu { u64 slot; u32 ready; };
-struct ResourceRange { u64 slot; u64 stages; u32 ready; };
-struct ResourceBatch { address ranges; u64 count; u64 stages; };
+// The worker batch borrows the ranges until all claimed stages finish.
+enum ResourceWork : u32 { Cpu=0; Gpu=1; GpuPageError=2; };
+struct ResourceProgram { u64 stages; ResourceWork work; };
+struct PreparedGpu { u64 slot; ResourceWork work; };
+struct ResourceRange { u64 slot; u64 stages; ResourceWork work; };
+struct ResourceBatch { address ranges; u64 count; u64 stages; u64 cpu_stages; };
 struct ResourceHost {
  cfn<ResourceProgram,address,u64> ensures memory(read) describe;
- cfn<u32,address,ResourceBatch> compile_cpu;
  cfn<PreparedGpu,address,u64> prepare_gpu;
- cfn<u32,address,ResourceBatch> compile_gpu;
+ cfn<u32,address,ResourceBatch> compile;
  cfn<void,address,u64,u64> emit_cpu;
  cfn<void,address,u64,u64> emit_gpu;
 };
 extern "C" void compile_resource_images(u64 count,address context,ResourceHost host) on cpu
- requires nonzero(host.describe) requires nonzero(host.compile_cpu) requires nonzero(host.prepare_gpu)
- requires nonzero(host.compile_gpu) requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu);
+ requires nonzero(host.describe) requires nonzero(host.prepare_gpu) requires nonzero(host.compile)
+ requires nonzero(host.emit_cpu) requires nonzero(host.emit_gpu);
 
 struct BatchOrder { u64 claimed; u64 limit; u64 failure; u64 done; };
 struct BatchClaim { u64 ordinal; u32 last; };

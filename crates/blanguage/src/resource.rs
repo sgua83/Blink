@@ -82,11 +82,24 @@ mod compilation {
     type CpuStage = (ExecutionStage, native::StageCode);
     type GpuStage = (ExecutionStage, spirv::StageCode);
 
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    enum ResourceWork {
+        Cpu,
+        Gpu,
+        GpuPageError,
+    }
+
+    enum CompiledStage {
+        Cpu(CpuStage),
+        Gpu(GpuStage),
+    }
+
     #[repr(C)]
     struct ResourceRange {
         slot: usize,
         stages: usize,
-        ready: u32,
+        work: ResourceWork,
     }
 
     #[repr(C)]
@@ -94,6 +107,7 @@ mod compilation {
         ranges: *const ResourceRange,
         count: usize,
         stages: usize,
+        cpu_stages: usize,
     }
 
     struct ResourceJobs<I> {
@@ -119,10 +133,10 @@ mod compilation {
 
     impl ResourceBatch {
         // B holds the ranges until the worker batch has joined.
-        unsafe fn jobs(&self) -> impl ExactSizeIterator<Item = (usize, usize, u32)> + Send + '_ {
+        unsafe fn jobs(&self) -> impl ExactSizeIterator<Item = (usize, usize, ResourceWork)> + Send + '_ {
             let ranges = unsafe { slice::from_raw_parts(self.ranges, self.count) };
             let jobs = ranges.iter().flat_map(|range| {
-                (0..range.stages).map(move |stage| (range.slot, stage, range.ready))
+                (0..range.stages).map(move |stage| (range.slot, stage, range.work))
             });
             ResourceJobs { jobs, remaining: self.stages }
         }
@@ -135,17 +149,16 @@ mod compilation {
     }
 
     #[repr(C)]
-    struct ResourceProgram { stages: usize, cpu: u32 }
+    struct ResourceProgram { stages: usize, work: ResourceWork }
 
     #[repr(C)]
-    struct PreparedGpu { slot: usize, ready: u32 }
+    struct PreparedGpu { slot: usize, work: ResourceWork }
 
     #[repr(C)]
     struct ResourceHost {
         describe: unsafe extern "C" fn(*const c_void, usize) -> ResourceProgram,
-        compile_cpu: unsafe extern "C" fn(*mut c_void, ResourceBatch) -> u32,
         prepare_gpu: unsafe extern "C" fn(*mut c_void, usize) -> PreparedGpu,
-        compile_gpu: unsafe extern "C" fn(*mut c_void, ResourceBatch) -> u32,
+        compile: unsafe extern "C" fn(*mut c_void, ResourceBatch) -> u32,
         emit_cpu: unsafe extern "C" fn(*mut c_void, usize, usize),
         emit_gpu: unsafe extern "C" fn(*mut c_void, usize, usize),
     }
@@ -172,20 +185,8 @@ mod compilation {
         unsafe extern "C" fn program(context: *const c_void, index: usize) -> ResourceProgram {
             let state = unsafe { &*context.cast::<Self>() };
             let (target, program) = &state.resources.programs[index];
-            ResourceProgram { stages: program.stages().len(), cpu: u32::from(*target == Target::Cpu) }
-        }
-
-        unsafe extern "C" fn compile_cpu(context: *mut c_void, batch: ResourceBatch) -> u32 {
-            let state = unsafe { &mut *context.cast::<Self>() };
-            let resources = &state.resources.programs;
-            let jobs = unsafe { batch.jobs() };
-            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (index, stage, _)| {
-                native::program::compile_stage(&resources[index].1, stage)
-            });
-            match compiled {
-                Ok(stages) => { state.cpu = stages.into_iter(); 1 }
-                Err(error) => { state.error = Some(std::io::Error::other(error.to_string())); 0 }
-            }
+            let work = if *target == Target::Cpu { ResourceWork::Cpu } else { ResourceWork::Gpu };
+            ResourceProgram { stages: program.stages().len(), work }
         }
 
         unsafe extern "C" fn prepare_gpu(context: *mut c_void, index: usize) -> PreparedGpu {
@@ -197,29 +198,49 @@ mod compilation {
                     state.gpu_programs.push(GpuProgram {
                         index, requirements: program.requirements(), buffers: program.execution_buffers(),
                     });
-                    PreparedGpu { slot, ready: 1 }
+                    PreparedGpu { slot, work: ResourceWork::Gpu }
                 }
                 Err(error) => {
                     let slot = state.gpu_errors.len();
                     state.gpu_errors.push(error);
-                    PreparedGpu { slot, ready: 0 }
+                    PreparedGpu { slot, work: ResourceWork::GpuPageError }
                 }
             }
         }
 
-        unsafe extern "C" fn compile_gpu(context: *mut c_void, batch: ResourceBatch) -> u32 {
+        unsafe extern "C" fn compile(context: *mut c_void, batch: ResourceBatch) -> u32 {
             let state = unsafe { &mut *context.cast::<Self>() };
             let resources = &state.resources.programs;
             let programs = &state.gpu_programs;
             let errors = &state.gpu_errors;
             let jobs = unsafe { batch.jobs() };
-            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (slot, stage, ready)| {
-                if ready == 0 { return Err(errors[slot]); }
-                let actual = &programs[slot];
-                spirv::program::compile_stage(&resources[actual.index].1, stage, actual.requirements, actual.buffers)
+            let compiled = crate::parallel::try_map(state.worker, jobs, |_| (), |_, (slot, stage, work)| {
+                match work {
+                    ResourceWork::Cpu => {
+                        native::program::compile_stage(&resources[slot].1, stage).map(CompiledStage::Cpu)
+                    }
+                    ResourceWork::Gpu => {
+                        let actual = &programs[slot];
+                        spirv::program::compile_stage(&resources[actual.index].1, stage, actual.requirements, actual.buffers)
+                            .map(CompiledStage::Gpu)
+                    }
+                    ResourceWork::GpuPageError => Err(errors[slot]),
+                }
             });
             match compiled {
-                Ok(stages) => { state.gpu = stages.into_iter(); 1 }
+                Ok(stages) => {
+                    let mut cpu = Vec::with_capacity(batch.cpu_stages);
+                    let mut gpu = Vec::with_capacity(batch.stages - batch.cpu_stages);
+                    for stage in stages {
+                        match stage {
+                            CompiledStage::Cpu(stage) => cpu.push(stage),
+                            CompiledStage::Gpu(stage) => gpu.push(stage),
+                        }
+                    }
+                    state.cpu = cpu.into_iter();
+                    state.gpu = gpu.into_iter();
+                    1
+                }
                 Err(error) => { state.error = Some(std::io::Error::other(error.to_string())); 0 }
             }
         }
@@ -245,8 +266,7 @@ mod compilation {
         }
 
         const HOST: ResourceHost = ResourceHost {
-            describe: Self::program, compile_cpu: Self::compile_cpu,
-            prepare_gpu: Self::prepare_gpu, compile_gpu: Self::compile_gpu,
+            describe: Self::program, prepare_gpu: Self::prepare_gpu, compile: Self::compile,
             emit_cpu: Self::emit_cpu, emit_gpu: Self::emit_gpu,
         };
     }
