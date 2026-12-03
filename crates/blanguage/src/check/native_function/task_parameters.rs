@@ -1,27 +1,10 @@
-use crate::ir::{CallArgument, Ty};
+use crate::ir::{CallArgument, Ty, properties::{FIELD_HOST, FieldHost}};
 use std::{ffi::c_void, ptr};
 
-#[derive(Clone, Copy)]
 #[repr(C)]
-struct TypeRef {
-    value: *const Ty,
-    present: u32,
-}
-
-impl TypeRef {
-    fn from(value: Option<&Ty>) -> Self {
-        Self { value: value.map_or(ptr::null(), ptr::from_ref), present: u32::from(value.is_some()) }
-    }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Scope {
-    input: usize,
-    argument: usize,
-    parent: usize,
-    first: usize,
-    nested: u32,
+struct Input {
+    ty: *const Ty,
+    width: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -40,7 +23,9 @@ pub(in crate::check) struct TaskCompletionParameter {
 }
 
 impl TaskCompletionParameter {
-    pub(in crate::check) fn input(&self) -> usize { self.slot.input }
+    pub(in crate::check) fn input(&self) -> usize {
+        self.slot.input
+    }
 
     pub(in crate::check) fn parent(&self) -> Option<(usize, usize)> {
         (self.slot.nested != 0).then_some((self.slot.parent, self.slot.component))
@@ -54,61 +39,75 @@ impl TaskCompletionParameter {
 
 type Plan = Vec<TaskCompletionParameter>;
 
-#[derive(Clone, Copy)]
 #[repr(C)]
-struct Host {
-    visit: unsafe extern "C" fn(*mut c_void, *const Ty, Scope),
+struct PlanHost {
+    fields: FieldHost,
+    next: unsafe extern "C" fn(*mut c_void) -> Input,
     length: unsafe extern "C" fn(*const c_void) -> usize,
     slot: unsafe extern "C" fn(*const c_void, usize) -> Slot,
     same_type: unsafe extern "C" fn(*const c_void, usize, *const Ty) -> u32,
     append: unsafe extern "C" fn(*mut c_void, Slot, *const Ty) -> usize,
+    word: unsafe extern "C" fn(*const Ty, usize) -> u32,
+    result: unsafe extern "C" fn(*const Ty) -> *const Ty,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.task_parameters::plan_input"]
-    fn plan_input(plan: *mut c_void, ty: TypeRef, input: usize, argument: usize, width: usize, host: Host) -> usize;
-
-    #[link_name = "bootstrap.task_parameters::plan_field"]
-    fn plan_field(plan: *mut c_void, scope: Scope, component: usize, result: *const Ty, host: Host);
+    #[link_name = "bootstrap.task_parameters::plan_parameters"]
+    fn plan_parameters(rows: *mut c_void, arguments: *mut c_void, start: usize, host: PlanHost) -> usize;
 }
 
-const HOST: Host = Host { visit, length, slot, same_type, append };
-
-unsafe extern "C" fn visit(plan: *mut c_void, root: *const Ty, scope: Scope) {
-    // root and its children belong to the original argument types, never to the growing plan.
-    unsafe { &*root }.visit_task_fields(|component, result| {
-        unsafe { plan_field(plan, scope, component, result, HOST) };
-    });
+unsafe extern "C" fn next<'a, I: Iterator<Item = (usize, Option<&'a Ty>)>>(arguments: *mut c_void) -> Input {
+    let arguments = unsafe { &mut *arguments.cast::<I>() };
+    match arguments.next() {
+        Some((width, ty)) => Input { ty: ty.map_or(ptr::null(), ptr::from_ref), width },
+        None => Input { ty: ptr::null(), width: 0 },
+    }
 }
 
-unsafe extern "C" fn length(plan: *const c_void) -> usize { unsafe { &*plan.cast::<Plan>() }.len() }
-
-unsafe extern "C" fn slot(plan: *const c_void, index: usize) -> Slot {
-    let plan = unsafe { &*plan.cast::<Plan>() };
-    plan[index].slot
+unsafe extern "C" fn length(rows: *const c_void) -> usize {
+    unsafe { &*rows.cast::<Plan>() }.len()
 }
 
-unsafe extern "C" fn same_type(plan: *const c_void, index: usize, result: *const Ty) -> u32 {
-    u32::from(unsafe { &*plan.cast::<Plan>() }[index].result == *unsafe { &*result })
+unsafe extern "C" fn slot(rows: *const c_void, index: usize) -> Slot {
+    (unsafe { &*rows.cast::<Plan>() })[index].slot
 }
 
-unsafe extern "C" fn append(plan: *mut c_void, slot: Slot, result: *const Ty) -> usize {
-    let plan = unsafe { &mut *plan.cast::<Plan>() };
-    let index = plan.len();
-    plan.push(TaskCompletionParameter { slot, result: unsafe { &*result }.clone() });
+unsafe extern "C" fn same_type(rows: *const c_void, index: usize, result: *const Ty) -> u32 {
+    let rows = unsafe { &*rows.cast::<Plan>() };
+    u32::from(rows[index].result == *unsafe { &*result })
+}
+
+unsafe extern "C" fn append(rows: *mut c_void, slot: Slot, result: *const Ty) -> usize {
+    let rows = unsafe { &mut *rows.cast::<Plan>() };
+    let index = rows.len();
+    rows.push(TaskCompletionParameter { slot, result: unsafe { &*result }.clone() });
     index
 }
 
-pub(in crate::check) fn task_completion_parameters<'a>(
-    parameters: impl IntoIterator<Item = (usize, Option<&'a Ty>)>,
+unsafe extern "C" fn word(ty: *const Ty, index: usize) -> u32 {
+    let ty = unsafe { &*ty };
+    ty.components[index].1
+}
+
+unsafe extern "C" fn result(task: *const Ty) -> *const Ty {
+    let task = unsafe { &*task };
+    &task.arguments[0]
+}
+
+pub(in crate::check) fn task_completion_parameters<'a, P>(
+    parameters: P,
     start: usize,
-) -> (usize, Vec<TaskCompletionParameter>) {
-    let mut plan = Vec::new();
-    let mut input = start;
-    for (argument, (width, ty)) in parameters.into_iter().enumerate() {
-        input = unsafe { plan_input(ptr::from_mut(&mut plan).cast(), TypeRef::from(ty), input, argument, width, HOST) };
-    }
-    (input, plan)
+) -> (usize, Plan)
+where
+    P: IntoIterator<Item = (usize, Option<&'a Ty>)>,
+{
+    let mut rows = Vec::new();
+    let mut arguments = parameters.into_iter();
+    let host = PlanHost { fields: FIELD_HOST, next: next::<P::IntoIter>, length, slot, same_type, append, word, result };
+    let end = unsafe {
+        plan_parameters(ptr::from_mut(&mut rows).cast(), ptr::from_mut(&mut arguments).cast(), start, host)
+    };
+    (end, rows)
 }
 
 pub(in crate::check) fn task_argument_slots(argument: &CallArgument) -> (usize, Option<&Ty>) {

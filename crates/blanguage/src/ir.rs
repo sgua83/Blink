@@ -10,7 +10,7 @@ pub(crate) use origin::SourceContext;
 pub(crate) mod layout;
 #[cfg(feature = "compiler")]
 mod program_description;
-mod properties;
+pub(crate) mod properties;
 #[cfg(feature = "compiler")]
 pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths, dataset_indices, Host as DatasetPathTypeHost, DATASET_PATH_TYPES, PathHost, path_host, MemberHost, MemberIssue, member_host};
 pub use layout::interface_layout_json;

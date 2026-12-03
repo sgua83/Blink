@@ -1,18 +1,21 @@
 module bootstrap.task_parameters;
+import codec.type_layout;
+import bootstrap.type_layout;
 
-struct TypeRef { address value; u32 present; };
-struct Scope { usize input; usize argument; usize parent; usize first; u32 nested; };
+struct Input { address type; usize width; };
 struct Slot { usize input; usize argument; usize parent; usize component; u32 nested; };
-struct Host {
-    cfn<void,address,address,Scope> visit;
+struct PlanHost {
+    FieldHost fields;
+    cfn<Input,address> next;
     cfn<usize,address> length;
     cfn<Slot,address,usize> slot;
     cfn<u32,address,usize,address> same_type;
     cfn<usize,address,Slot,address> append;
+    cfn<u32,address,usize> word;
+    cfn<address,address> result;
 };
-
-extern "C" usize plan_input(address context,TypeRef input_type,usize input,usize argument,usize width,Host host) on cpu
-    requires nonzero(host.visit) requires nonzero(host.length);
-extern "C" void plan_field(address context,Scope scope,usize component,address result,Host host) on cpu
-    requires nonzero(host.length)
-    requires nonzero(host.slot) requires nonzero(host.same_type) requires nonzero(host.append) requires nonzero(host.visit);
+extern "C" usize plan_parameters(address rows,address arguments,usize start,PlanHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.next) requires nonzero(host.length)
+    requires nonzero(host.slot) requires nonzero(host.same_type) requires nonzero(host.append)
+    requires nonzero(host.word) requires nonzero(host.result);

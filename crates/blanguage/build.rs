@@ -178,6 +178,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "source_writes" => &["proof_facts"],
                 "numeric_bounds" => &["fact_key", "proof_facts", "output_bindings"],
                 "contract_apply" => &["condition_index"],
+                "task_parameters" => &["type_layout", "shared_type_layout"],
                 "task_sources" => &["condition_graph", "proof_facts", "fact_key", "condition_index"],
                 "predicate_cases" => &["condition_graph", "condition_evaluation", "clause_storage", "proof_facts",
                     "fact_key", "scalar_fold", "scalar_ranges", "builtin_type", "numeric_bounds",

@@ -35,6 +35,14 @@ extern "C" void dataset_paths(address value, TypeHost host, address context,
     requires nonzero(host.inspect) requires nonzero(host.child) requires nonzero(emit);
 
 enum FieldSelection:u32 { Borrow=0; Address=1; Task=2; };
+enum FieldBranch:u32 { Empty=0; Leaf=1; Variant=2; Aggregate=3; };
+struct FieldShape { FieldBranch branch; usize count; u32 alignment; };
+
+FieldShape field_shape(address value, FieldHost host, FieldSelection selection) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child);
+TypePart field_part(address value, FieldShape shape, usize index, FieldHost host) on cpu
+    requires nonzero(host.types.child) requires nonzero(host.part);
+
 extern "C" void visit_fields(address value, FieldHost host, FieldSelection selection, address context,
     cfn<void,address,u32,address> emit) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)

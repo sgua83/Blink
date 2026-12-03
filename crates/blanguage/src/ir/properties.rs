@@ -44,10 +44,13 @@ struct Part { value: *const c_void, offset: u32 }
 pub(super) enum FieldSelection { Borrow, Address, Task }
 
 #[repr(C)]
-struct FieldHost {
+pub(crate) struct FieldHost {
     types: Host,
     part: unsafe extern "C" fn(*const c_void, usize) -> Part,
 }
+
+#[cfg(feature = "compiler")]
+pub(crate) const FIELD_HOST: FieldHost = FieldHost { types: Host { inspect, child }, part };
 
 #[cfg(feature = "compiler")]
 type DatasetPathEmit = unsafe extern "C" fn(*mut c_void, *const usize, usize);

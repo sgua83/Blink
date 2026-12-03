@@ -224,42 +224,50 @@ extern "C" void visit_fields(address value, FieldHost host, FieldSelection selec
     walk_fields(value,0,host,selection,context,emit);
 }
 
+FieldShape field_shape(address value, FieldHost host, FieldSelection selection) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child) {
+    let node=host.types.inspect(value);
+    if(node.task!=0 || node.view!=0 || node.address!=0){
+        let match=selection==FieldSelection::Borrow
+            || (selection==FieldSelection::Address && node.address!=0)
+            || (selection==FieldSelection::Task && node.task!=0);
+        return FieldShape(match ? FieldBranch::Leaf : FieldBranch::Empty,0u64,0);
+    }
+    if(node.variants!=0u64){return FieldShape(FieldBranch::Variant,node.variants,node.alignment);}
+    if(node.array!=0){
+        if(node.count!=0){
+            let element=host.types.child(value,Child::Array,0u64);
+            let needed=selection==FieldSelection::Task ? Property::Task : Property::Borrows;
+            if(contains(element,needed,host.types)!=0){
+                return FieldShape(FieldBranch::Aggregate,usize(node.count),0);
+            }
+        }
+        return FieldShape(FieldBranch::Empty,0u64,0);
+    }
+    return FieldShape(FieldBranch::Aggregate,node.fields,0);
+}
+
+TypePart field_part(address value,FieldShape shape,usize index,FieldHost host) on cpu
+    requires nonzero(host.types.child) requires nonzero(host.part) {
+    if(shape.branch==FieldBranch::Variant){
+        return TypePart(host.types.child(value,Child::Variant,index),shape.alignment);
+    }
+    return host.part(value,index);
+}
+
 void walk_fields(address value, u32 base, FieldHost host, FieldSelection selection,
     address context, cfn<void,address,u32,address> emit) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.part) requires nonzero(emit) {
-    TypeNode node=host.types.inspect(value);
-    if (node.task!=0 || node.view!=0 || node.address!=0) {
-        if (selection == FieldSelection::Borrow
-            || (selection == FieldSelection::Address && node.address != 0)
-            || (selection == FieldSelection::Task && node.task != 0)) {
-            emit(context,base,value);
-        }
-        return;
-    }
-    if (node.variants!=0u64) {
-        usize i=0u64;
-        while (i<node.variants) {
-            walk_fields(host.types.child(value,Child::Variant,i),base+node.alignment,host,selection,context,emit);
-            i+=1u64;
-        }
-        return;
-    }
-    if (node.array!=0) {
-        if (node.count==0) { return; }
-        address element=host.types.child(value,Child::Array,0u64);
-        Property needed=selection==FieldSelection::Task ? Property::Task : Property::Borrows;
-        if (contains(element,needed,host.types)==0) { return; }
-    }
-    usize count=node.array!=0 ? usize(node.count) : node.fields;
-    usize i=0u64;
-    while (i<count) {
-        TypePart part=host.part(value,i);
+    let shape=field_shape(value,host,selection);
+    if(shape.branch==FieldBranch::Leaf){emit(context,base,value);return;}
+    usize index=0u64;
+    while(index<shape.count){
+        let part=field_part(value,shape,index,host);
         walk_fields(part.value,base+part.offset,host,selection,context,emit);
-        i+=1u64;
+        index+=1u64;
     }
 }
-
 extern "C" void select_snapshot_columns(address columns, usize count, usize ranges, u32 write,
     address context, SnapshotColumnHost host) on cpu
     requires nonzero(host.word) requires nonzero(host.metadata) {
