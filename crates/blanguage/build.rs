@@ -218,7 +218,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "stack_report" => &["names", "bindings", "combine"],
                 "native_resources" => &["bindings", "coff", "metadata", "names"],
                 "spirv_observation" => &["bindings"],
-                "artifact_encoding" => &["spirv_observation", "bindings", "text_core", "unicode_scalar"],
+                "artifact_encoding" => &["spirv_observation", "bindings", "text_core"],
                 "cpu_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
                 "coff_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
                 "source_observation" => &["artifact_encoding", "spirv_observation", "build_digest", "text_core"],
@@ -232,11 +232,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
                 }
                 "cli" => &["artifact_encoding", "export_output", "program_description"],
-                "x64_file" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["cli", "artifact_encoding", "spirv_observation", "number_text", "export_output", "host_sdk",
-                        "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
-                }
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["artifact_encoding", "spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
@@ -376,7 +371,6 @@ const MODULES: &[&str] = &[
     "export_output",
     "program_description",
     "cli",
-    "x64_file",
     "numeric_literal",
     "build_graph",
     "build_schedule",
