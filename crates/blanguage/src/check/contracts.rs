@@ -13,14 +13,29 @@ struct PathPart {
     kind: PathKind,
 }
 
+#[repr(C)]
+struct ContractPathInfo { count: usize, first_member: usize }
+
+#[repr(C)]
+struct ContractPathRange { next: usize, begin: usize, end: usize, present: u32 }
+
 unsafe extern "C" {
     #[link_name = "bootstrap.function_inputs::read_contract_path"]
-    fn read_contract_path(text: *const u8, length: usize, parts: *mut PathPart) -> usize;
+    fn read_contract_path(text: *const u8, length: usize, parts: *mut PathPart) -> ContractPathInfo;
+    #[link_name = "bootstrap.function_inputs::next_contract_member"]
+    fn next_contract_member(parts: *const PathPart, count: usize, start: usize, length: usize) -> ContractPathRange;
+    #[link_name = "bootstrap.function_inputs::next_contract_level"]
+    fn next_contract_level(parts: *const PathPart, count: usize, start: usize) -> ContractPathRange;
+    #[link_name = "bootstrap.function_inputs::contract_path_is_length"]
+    fn contract_path_is_length(text: *const u8, parts: *const PathPart, count: usize) -> u32;
+    #[link_name = "bootstrap.function_inputs::skip_initial_contract_elements"]
+    fn skip_initial_contract_elements(parts: *const PathPart, count: usize) -> usize;
 }
 
 struct ContractPath<S> {
     text: S,
     parts: Vec<PathPart>,
+    first_member: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,38 +49,32 @@ impl<S: AsRef<str>> ContractPath<S> {
         let input = text.as_ref();
         let mut parts = Vec::with_capacity(input.len() + 1);
         // The root takes one entry, and each following entry consumes a delimiter.
-        unsafe {
-            let count = read_contract_path(input.as_ptr(), input.len(), parts.as_mut_ptr());
-            parts.set_len(count);
-        }
-        Self { text, parts }
+        let info = unsafe { read_contract_path(input.as_ptr(),input.len(),parts.as_mut_ptr()) };
+        unsafe { parts.set_len(info.count); }
+        Self { text, parts, first_member:(info.first_member != usize::MAX).then_some(info.first_member) }
     }
 
     fn root(&self) -> &str { &self.text.as_ref()[..self.parts[0].end] }
 
     fn member_root(&self) -> &str {
         let text = self.text.as_ref();
-        let end = self.members_start().next().map_or(text.len(), |start| start - 1);
+        let end = self.first_member.map_or(text.len(), |start| start - 1);
         &text[..end]
     }
 
     fn member_suffix(&self) -> Option<&str> {
-        self.members_start().next().map(|start| &self.text.as_ref()[start..])
-    }
-
-    fn members_start(&self) -> impl Iterator<Item = usize> + '_ {
-        self.parts.iter().filter(|part| part.kind == PathKind::Field).map(|part| part.begin)
+        self.first_member.map(|start| &self.text.as_ref()[start..])
     }
 
     // An ordinary field extends to the next dot, including any element marker.
     // Common-element selection consumes the same parts as explicit levels.
     fn members(&self) -> impl Iterator<Item = &str> + '_ {
         let text = self.text.as_ref();
-        let mut starts = self.members_start().peekable();
+        let mut next = 1;
         std::iter::from_fn(move || {
-            let start = starts.next()?;
-            let end = starts.peek().map_or(text.len(), |next| next - 1);
-            Some(&text[start..end])
+            let range = unsafe { next_contract_member(self.parts.as_ptr(),self.parts.len(),next,text.len()) };
+            next = range.next;
+            (range.present != 0).then(|| &text[range.begin..range.end])
         })
     }
 
@@ -87,23 +96,26 @@ impl<'a> PathTail<'a> {
     }
 
     fn levels(self) -> impl Iterator<Item = Self> + 'a {
-        self.parts.split(|part| part.kind == PathKind::Elements)
-            .map(move |parts| Self { parts, ..self })
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let range = unsafe { next_contract_level(self.parts.as_ptr(),self.parts.len(),next) };
+            next = range.next;
+            (range.present != 0).then(|| Self { parts:&self.parts[range.begin..range.end], ..self })
+        })
     }
 
     fn has_elements(self) -> bool {
-        self.parts.iter().any(|part| part.kind == PathKind::Elements)
+        let first = unsafe { next_contract_level(self.parts.as_ptr(),self.parts.len(),0) };
+        first.end < self.parts.len()
     }
 
     fn is_length(self) -> bool {
-        matches!(self.parts, [part] if part.kind == PathKind::Field && self.text(part) == "length")
+        unsafe { contract_path_is_length(self.text.as_ptr(),self.parts.as_ptr(),self.parts.len()) != 0 }
     }
 
     fn without_elements(self) -> Self {
-        match self.next() {
-            Some((part, rest)) if part.kind == PathKind::Elements => rest,
-            _ => self,
-        }
+        let skip = unsafe { skip_initial_contract_elements(self.parts.as_ptr(),self.parts.len()) };
+        Self { parts:&self.parts[skip..], ..self }
     }
 }
 

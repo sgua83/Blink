@@ -562,16 +562,22 @@ usize contract_path_name_end(address text,usize length,usize start) on cpu {
 }
 
 void write_contract_path_part(address parts,usize index,ContractPathPart part) on cpu {
-    unsafe_position<ContractPathPart>(unsafe_address(address_bits(parts)+index*24u64))=part;
+    unsafe_position<ContractPathPart>(unsafe_address(address_bits(parts)+index*size_of<ContractPathPart>()))=part;
 }
 
-extern "C" usize read_contract_path(address text,usize length,address parts) on cpu {
+ContractPathPart contract_path_part(address parts, usize index) on cpu {
+    return unsafe_position<ContractPathPart>(unsafe_address(address_bits(parts)+index*size_of<ContractPathPart>()));
+}
+
+extern "C" ContractPathInfo read_contract_path(address text,usize length,address parts) on cpu {
     usize at=contract_path_name_end(text,length,0u64);
     write_contract_path_part(parts,0u64,ContractPathPart(0u64,at,ContractPathKind::Root));
     usize count=1u64;
+    usize first_member=~0u64;
     while(at<length) {
         if(contract_path_byte(text,at)==46) {
             let begin=at+1u64;
+            if (first_member == ~0u64) { first_member = begin; }
             at=contract_path_name_end(text,length,begin);
             write_contract_path_part(parts,count,ContractPathPart(begin,at,ContractPathKind::Field));
         } else if(length-at>=3u64 && contract_path_byte(text,at+1u64)==42 && contract_path_byte(text,at+2u64)==93) {
@@ -583,5 +589,44 @@ extern "C" usize read_contract_path(address text,usize length,address parts) on 
         }
         count+=1u64;
     }
+    return ContractPathInfo(count,first_member);
+}
+
+usize find_contract_path_kind(address parts, usize count, usize start, ContractPathKind kind) on cpu {
+    usize index = start;
+    while (index < count) {
+        if (contract_path_part(parts,index).kind == kind) { return index; }
+        index += 1u64;
+    }
     return count;
+}
+
+extern "C" ContractPathRange next_contract_member(address parts, usize count, usize start, usize length) on cpu {
+    let first = find_contract_path_kind(parts,count,start,ContractPathKind::Field);
+    if (first == count) { return ContractPathRange(count,length,length,0); }
+    let next = find_contract_path_kind(parts,count,first+1u64,ContractPathKind::Field);
+    let begin = contract_path_part(parts,first).begin;
+    let end = next == count ? length : contract_path_part(parts,next).begin-1u64;
+    return ContractPathRange(next,begin,end,1);
+}
+
+extern "C" ContractPathRange next_contract_level(address parts, usize count, usize start) on cpu {
+    if (start > count) { return ContractPathRange(start,count,count,0); }
+    let end = find_contract_path_kind(parts,count,start,ContractPathKind::Elements);
+    return ContractPathRange(end+1u64,start,end,1);
+}
+
+extern "C" u32 contract_path_is_length(address text, address parts, usize count) on cpu {
+    if (count != 1u64) { return 0; }
+    let part = contract_path_part(parts,0u64);
+    if (part.kind != ContractPathKind::Field || part.end-part.begin != 6u64) { return 0; }
+    array<u8,6> length = "length";
+    for (index in 0..6) {
+        if (contract_path_byte(text,part.begin+u64(index)) != u32(length[index])) { return 0; }
+    }
+    return 1;
+}
+
+extern "C" usize skip_initial_contract_elements(address parts, usize count) on cpu {
+    return count != 0u64 && contract_path_part(parts,0u64).kind == ContractPathKind::Elements ? 1u64 : 0u64;
 }

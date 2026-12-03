@@ -186,4 +186,10 @@ extern "C" void materialize_local_value(usize first_slot, usize slots, address r
 
 enum ContractPathKind:u32 {Root=0;Field=1;Elements=2;Invalid=3;};
 struct ContractPathPart {usize begin;usize end;ContractPathKind kind;};
-extern "C" usize read_contract_path(address text,usize length,address parts) on cpu;
+struct ContractPathInfo { usize count; usize first_member; };
+struct ContractPathRange { usize next; usize begin; usize end; u32 present; };
+extern "C" ContractPathInfo read_contract_path(address text,usize length,address parts) on cpu;
+extern "C" ContractPathRange next_contract_member(address parts, usize count, usize start, usize length) on cpu;
+extern "C" ContractPathRange next_contract_level(address parts, usize count, usize start) on cpu;
+extern "C" u32 contract_path_is_length(address text, address parts, usize count) on cpu;
+extern "C" usize skip_initial_contract_elements(address parts, usize count) on cpu;
