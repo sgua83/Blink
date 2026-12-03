@@ -322,11 +322,6 @@ impl Ty {
     pub fn task_output_owners(&self) -> Vec<(u32, &Self)> {
         properties::task_output_owners(self)
     }
-    #[doc(hidden)]
-    pub fn ready_task_output_owners(&self, flags: &[u8], first: usize) -> Vec<(u32, &Self)> {
-        properties::ready_task_output_owners(self, flags, first)
-    }
-
     pub fn owns_resources(&self) -> bool {
         properties::contains(self, properties::Query::Resources)
     }
@@ -1612,7 +1607,65 @@ pub struct TaskPacketLoan {
     pub offset: usize,
 }
 
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TaskResultPosition {
+    layout: *const Ty,
+    data: *mut u8,
+}
+
+impl TaskResultPosition {
+    /// # Safety
+    /// The immutable Definitions that supplied the layout must still be alive.
+    pub unsafe fn parts(&self) -> (&Ty, *mut u8) {
+        (unsafe { &*self.layout }, self.data)
+    }
+}
+
+#[doc(hidden)]
+#[repr(u32)]
+pub enum TaskResultAction { Gather, Borrowed, Consume }
+
+#[doc(hidden)]
+pub trait TaskResultAccess {
+    type Error;
+    fn visit(&mut self, position: TaskResultPosition, action: TaskResultAction) -> Result<(), Self::Error>;
+    fn check_cpu(&mut self, slot: usize) -> Result<(), Self::Error>;
+    fn writable_base(&mut self, slot: usize) -> *mut u8;
+}
+
+#[doc(hidden)]
+pub struct TaskResultPacket<'a> {
+    pub types: &'a [Ty],
+    pub input_type: usize,
+    pub input: &'a [u8],
+}
+
+impl TaskResultPacket<'_> {
+    /// # Safety
+    /// Input, output and nested positions must belong to the completed work
+    /// Frame. The selected data and its layout must outlive the handoff.
+    pub unsafe fn capture<A: TaskResultAccess>(
+        self, output: &mut [u8], success: bool, nested: &[TaskResultPosition], access: &mut A,
+    ) -> Result<(), A::Error> {
+        unsafe { properties::capture_task_results(self, output, success, nested, access) }
+    }
+
+    /// # Safety
+    /// The generated packet and output must belong to the worker. The
+    /// originating Definitions and recorded storage must live through cleanup.
+    pub unsafe fn record(self, output: &[u8], positions: &mut Vec<TaskResultPosition>) {
+        unsafe { properties::record_task_results(self, output, positions) }
+    }
+}
+
 impl Ty {
+    #[doc(hidden)]
+    pub fn matches_task_completion(&self, output: *const u8, completion: *const u8) -> bool {
+        properties::matches_task_completion(self, output, completion)
+    }
+
     /// Initialize the completion records in this task's output buffer.
     ///
     /// # Safety

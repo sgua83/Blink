@@ -5,10 +5,12 @@ use crate::{
     cpu::{CpuDataset, WorkHandle},
     error,
 };
-use blanguage::{ast::Access, ir::{TaskPacketKind, TaskPayloadElements, Ty}};
+use blanguage::{ast::Access, ir::{
+    TaskPacketKind, TaskPayloadElements, TaskResultAccess, TaskResultAction, TaskResultPacket, TaskResultPosition, Ty,
+}};
 use std::{
     ffi::c_void,
-    ptr::{self, NonNull},
+    ptr,
 };
 
 pub(super) type Entry = unsafe extern "C" fn(*mut Frame, *const u8, *mut u8) -> *mut c_void;
@@ -152,36 +154,23 @@ fn positions<'a>(
     types: &'a [Ty],
     packet: &'a Ty,
     bytes: &'a [u8],
-) -> impl Iterator<Item = (&'a Ty, *mut u8, bool, Option<usize>)> + 'a {
+) -> impl Iterator<Item = (&'a Ty, *mut u8, bool)> + 'a {
     packet.task_packet_loans(bytes, TaskPacketKind::Position).map(move |loan| {
-        (&types[loan.layout], loan.base as *mut u8, loan.access == Access::InOut, loan.ready)
-    })
-}
-
-fn completed_positions<'a>(
-    types: &'a [Ty], input_type: &'a Ty, input: &'a [u8], output: &'a [u8],
-) -> impl Iterator<Item = (&'a Ty, *mut u8)> + 'a {
-    positions(types, input_type, input).flat_map(move |(ty, address, _, ready)| {
-        let whole = ready.is_none().then_some((ty, address));
-        let selected = ready.into_iter().flat_map(move |base| {
-            ty.ready_task_output_owners(output, base).into_iter()
-                .map(move |(offset, owner)| (owner, address.wrapping_add(offset as usize)))
-        });
-        whole.into_iter().chain(selected)
+        (&types[loan.layout], loan.base as *mut u8, loan.access == Access::InOut)
     })
 }
 
 pub(super) struct InputCompletionWrites {
     input_type:usize,
     output_base:usize,
-    positions: Vec<(NonNull<Ty>, *mut u8)>,
+    positions: Vec<TaskResultPosition>,
 }
 impl InputCompletionWrites {
     fn positions(&self) -> impl Iterator<Item = (&Ty, *mut u8)> {
-        self.positions.iter().map(|(ty, address)| {
+        self.positions.iter().map(|position| {
             // Work Frames inherit the same immutable Definitions from the
             // originating Frame. Each receiving Frame keeps that owner alive.
-            (unsafe { ty.as_ref() }, *address)
+            unsafe { position.parts() }
         })
     }
 
@@ -201,11 +190,11 @@ fn cpu_storage(data: &ResidentData) -> Option<(&Ty, u32, u32, *const u32)> {
 }
 
 unsafe fn gather(frame: &Frame, ty: &Ty, value: *const u8, selected: &mut Selection, shared: bool) -> Result<()> {
-    unsafe { gather_value(frame,ty,value,selected,shared,ptr::null()) }
+    unsafe { gather_value(&frame.data.datasets,ty,value,selected,shared,ptr::null()) }
 }
 
 unsafe fn gather_value(
-    frame: &Frame,
+    datasets: &[Option<ResidentData>],
     ty: &Ty,
     value: *const u8,
     selected: &mut Selection,
@@ -222,7 +211,7 @@ unsafe fn gather_value(
         if !selected.select(slot, false) {
             return Ok(None);
         }
-        let storage = frame.data.datasets[slot].as_ref();
+        let storage = datasets[slot].as_ref();
         if !shared && !matches!(storage, Some(ResidentData::Cpu(CpuDataset::Owned(_)))) {
             return Err(error("CPU task transfer requires owned CPU storage"));
         }
@@ -245,18 +234,22 @@ struct DatasetLoan<'a> {
     base: DatasetBase,
     element: &'a Ty,
     access: Access,
-    ready: Option<usize>,
     count: usize,
     stride: usize,
     offset: usize,
 }
 
+fn require_task_cpu(datasets: &[Option<ResidentData>], slot: usize) -> Result<()> {
+    if !matches!(datasets[slot], Some(ResidentData::Cpu(_) | ResidentData::CpuBorrow(_))) {
+        return Err(error("CPU task read requires CPU storage"));
+    }
+    Ok(())
+}
+
 impl DatasetLoan<'_> {
     fn require_cpu(&self, frame: &Frame) -> Result<()> {
-        if let DatasetBase::Frame(slot) = self.base
-            && !matches!(frame.data.datasets[slot], Some(ResidentData::Cpu(_) | ResidentData::CpuBorrow(_)))
-        {
-            return Err(error("CPU task read requires CPU storage"));
+        if let DatasetBase::Frame(slot) = self.base {
+            require_task_cpu(&frame.data.datasets, slot)?;
         }
         Ok(())
     }
@@ -286,7 +279,7 @@ fn dataset_loans<'a>(packet: &'a Ty, bytes: &'a [u8]) -> impl Iterator<Item = Da
             DatasetBase::Frame(loan.base)
         };
         DatasetLoan {
-            base, element: &packet.arguments[loan.layout], access: loan.access, ready: loan.ready,
+            base, element: &packet.arguments[loan.layout], access: loan.access,
             count: loan.count, stride: loan.stride, offset: loan.offset,
         }
     })
@@ -383,7 +376,7 @@ impl Work {
         });
         let types = &frame.definitions.types;
         let input_type = &types[self.result_type - 1];
-        for (ty, address, _, _) in positions(types, input_type, &self.input) {
+        for (ty, address, _) in positions(types, input_type, &self.input) {
             if ty.contains_dataset() {
                 unsafe { abi::consumed(error, address as usize, ty.size as usize) };
             }
@@ -402,52 +395,51 @@ struct Task {
     work: Work,
 }
 
+struct TaskResults<'a> {
+    datasets: &'a mut [Option<ResidentData>],
+    selected: &'a mut Selection,
+    status: *mut c_void,
+}
+
+impl TaskResultAccess for TaskResults<'_> {
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn visit(&mut self, position: TaskResultPosition, action: TaskResultAction) -> Result<()> {
+        let (ty, address) = unsafe { position.parts() };
+        match action {
+            TaskResultAction::Consume => {
+                unsafe { abi::consumed(self.status, address as usize, ty.size as usize) };
+                Ok(())
+            }
+            TaskResultAction::Gather => {
+                unsafe { gather_value(self.datasets, ty, address, self.selected, false, ptr::null()) }
+            }
+            TaskResultAction::Borrowed => {
+                unsafe { gather_value(self.datasets, ty, address, self.selected, false, self.status) }
+            }
+        }
+    }
+
+    fn check_cpu(&mut self, slot: usize) -> Result<()> {
+        require_task_cpu(self.datasets, slot)
+    }
+
+    fn writable_base(&mut self, slot: usize) -> *mut u8 {
+        self.datasets[slot].as_mut().unwrap().storage_address() as usize as *mut u8
+    }
+}
+
 unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut c_void) {
     let work = unsafe { &mut *context.cast::<Work>() };
     let frame = work.frame.as_mut().unwrap();
     let status = unsafe { (work.entry)(frame, work.input.as_ptr(), work.output.as_mut_ptr()) };
     let mut selected = Selection::default();
-    let collected: Result<()> = (|frame: &mut Frame| {
-        let types = &frame.definitions.types;
-        let input_type = &types[work.result_type - 1];
-        if !status.is_null() {
-            for (ty,address,_,_) in positions(types,input_type,&work.input) {
-                unsafe { abi::consumed(status,address as usize,ty.size as usize) };
-            }
-        } else {
-            let result_type = &types[work.result_type];
-            unsafe { gather(frame,result_type,work.output.as_mut_ptr(),&mut selected,false)?; }
-            for (ty,address) in completed_positions(types,input_type,&work.input,&work.output) {
-                unsafe { gather(frame,ty,address,&mut selected,false)?; }
-            }
-        }
-        for loan in dataset_loans(input_type, &work.input) {
-            if loan.access.writes() && (status.is_null() || loan.access.reads()) && loan.element.contains_dataset() {
-                loan.require_cpu(frame)?;
-                if loan.count == 0 {
-                    continue;
-                }
-                let whole = [(0, loan.element)];
-                let ready = loan.ready.map(|base| loan.element.ready_task_output_owners(&work.output, base));
-                let owners = ready.as_deref().unwrap_or(&whole);
-                if owners.is_empty() {
-                    continue;
-                }
-                for address in loan.elements(&mut frame.data.datasets) {
-                    for &(offset, ty) in owners {
-                        let position = address.wrapping_add(offset as usize);
-                        unsafe { gather_value(frame, ty, position, &mut selected, false, status)? };
-                    }
-                }
-            }
-        }
-        if let Some(completions)=&frame.task_completion_writes {
-            for (ty, address) in completions.positions() {
-                unsafe { gather(frame, ty, address, &mut selected, false)?; }
-            }
-        }
-        Ok(())
-    })(frame);
+    let packet = TaskResultPacket {
+        types: &frame.definitions.types, input_type: work.result_type - 1, input: &work.input,
+    };
+    let nested = frame.task_completion_writes.as_ref().map_or(&[][..], |writes| writes.positions.as_slice());
+    let mut results = TaskResults { datasets: &mut frame.data.datasets, selected: &mut selected, status };
+    let collected = unsafe { packet.capture(&mut work.output, status.is_null(), nested, &mut results) };
     work.completion = Some(
         match collected {
             Ok(()) => {
@@ -530,7 +522,7 @@ pub(super) unsafe fn submit(frame:&mut Frame,owner:*mut c_void,preparation:*mut 
     bind_borrowed_inputs(frame, &mut worker.data, input_type, &work.input, &mut selected)?;
     unsafe {
         gather(frame,input_type,work.input.as_mut_ptr(),&mut selected,false)?;
-        for (ty,address,inout,_) in positions(types,input_type,&work.input) {
+        for (ty,address,inout) in positions(types,input_type,&work.input) {
             if inout { gather(frame,ty,address,&mut selected,false)?; }
         }
         transfer(frame,worker,selected)?;
@@ -553,12 +545,12 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
                 Ok(())=>{
                     if let Some(completions)=&mut frame.task_completion_writes {
                         let layout=frame.definitions.types[completions.input_type].arguments.last().unwrap();
-                        if layout.fields.iter().any(|(_,offset,_)|
-                            completions.output_base+*offset as usize==completion as usize) {
+                        if layout.matches_task_completion(completions.output_base as *const u8, completion) {
                             if status.is_null() {
-                                let types=&worker.definitions.types;
-                                completions.positions.extend(completed_positions(types,&types[work.result_type-1],&work.input,&work.output)
-                                    .filter(|(ty,_)|ty.contains_dataset()).map(|(ty, address)| (NonNull::from(ty), address)));
+                                let packet = TaskResultPacket {
+                                    types: &worker.definitions.types, input_type: work.result_type - 1, input: &work.input,
+                                };
+                                unsafe { packet.record(&work.output, &mut completions.positions); }
                             }
                             if let Some(nested)=worker.task_completion_writes.take() {
                                 completions.positions.extend(nested.positions);

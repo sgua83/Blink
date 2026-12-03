@@ -120,10 +120,6 @@ extern "C" void task_output_owners(address value, u32 base, FieldHost host, addr
     requires nonzero(host.part) requires nonzero(emit);
 
 struct Text { address bytes; usize length; };
-extern "C" u32 ready_task_output_owners(address value, FieldHost host, Text flags,
-    usize first, usize stride, address context, cfn<void,address,u32,address> emit) on cpu
-    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
-    requires nonzero(host.part) requires nonzero(emit);
 struct PathEntry { Text name; TypePart part; u32 discriminant; };
 struct PathHost {
     FieldHost fields;
@@ -518,6 +514,38 @@ struct TaskPacketLoan {
 extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
     requires nonzero(host.cell);
+
+struct TaskResultPosition { address layout; address data; };
+enum TaskResultAction:u32 { Gather=0; Borrowed=1; Consume=2; };
+struct TaskResultPacket {
+    address layout; address types; Text input; Text flags;
+    Text position_prefix; Text dataset_prefix; usize flag_stride;
+};
+struct TaskResultLayout {
+    TaskPacketHost packet;
+    cfn<address,address,usize> ensures memory(read) type_at;
+    cfn<address,address,usize> ensures memory(read) argument;
+};
+struct TaskResultSink {
+    address context;
+    cfn<u32,address,TaskResultPosition,TaskResultAction> visit;
+};
+struct TaskResultStorage {
+    cfn<u32,address,usize> check;
+    cfn<address,address,usize> writable_base;
+};
+extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32 success,
+    address nested, usize nested_count, TaskResultLayout host, TaskResultSink sink, TaskResultStorage storage) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
+    requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(host.argument)
+    requires nonzero(sink.visit) requires nonzero(storage.check) requires nonzero(storage.writable_base);
+extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, TaskResultSink sink) on cpu
+    requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
+    requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
+    requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(sink.visit);
+extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.entry);
 
 struct TaskSelection {
     address members; usize capacity; usize span; usize selected;

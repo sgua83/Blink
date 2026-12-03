@@ -1,5 +1,6 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
 use super::{Access, Scalar, TaskPacketKind, TaskPacketLoan, TaskPayloadElements, Ty, VectorLayout};
+use super::{TaskResultAccess, TaskResultAction, TaskResultPacket, TaskResultPosition};
 use crate::builtin_types::Builtin;
 use std::{ffi::c_void, ptr};
 
@@ -386,23 +387,6 @@ pub(super) fn task_output_owners(value: &Ty) -> Vec<(u32, &Ty)> {
     output
 }
 
-unsafe extern "C" {
-    #[link_name = "codec.type_layout::ready_task_output_owners"]
-    fn b_ready_task_output_owners(value: *const c_void, host: FieldHost, flags: Text,
-        first: usize, stride: usize, context: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, u32, *const c_void)) -> u32;
-}
-
-pub(super) fn ready_task_output_owners<'a>(value: &'a Ty, flags: &[u8], first: usize) -> Vec<(u32, &'a Ty)> {
-    let mut output = Vec::new();
-    let valid = unsafe {
-        b_ready_task_output_owners(address(value), FieldHost { types: Host { inspect, child }, part },
-            Text { bytes: flags.as_ptr(), length: flags.len() }, first, Scalar::Bool.size() as usize,
-            ptr::from_mut(&mut output).cast(), emit)
-    };
-    assert_ne!(valid, 0, "task output readiness markers must match the output owners");
-    output
-}
 unsafe extern "C" fn part(value: *const c_void, index: usize) -> Part {
     let (offset, value) = unsafe { &*value.cast::<Ty>() }.aggregate_part(index);
     Part { value: address(value), offset }
@@ -601,6 +585,139 @@ pub(super) fn task_packet_loans<'a>(value: &'a Ty, data: &'a [u8], kind: TaskPac
             base: raw.root, address: raw.pointer != 0, access, count: raw.count,
             stride: raw.stride, offset: raw.offset })
     })
+}
+
+#[repr(C)]
+struct TaskResultInput {
+    layout: *const c_void,
+    types: *const c_void,
+    input: Text,
+    flags: Text,
+    position_prefix: Text,
+    dataset_prefix: Text,
+    flag_stride: usize,
+}
+
+#[repr(C)]
+struct TaskResultLayout {
+    packet: TaskPacketHost,
+    type_at: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
+    argument: unsafe extern "C" fn(*const c_void, usize) -> *const c_void,
+}
+
+#[repr(C)]
+struct TaskResultSink {
+    context: *mut c_void,
+    visit: unsafe extern "C" fn(*mut c_void, TaskResultPosition, TaskResultAction) -> u32,
+}
+
+#[repr(C)]
+struct TaskResultStorage {
+    check: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    writable_base: unsafe extern "C" fn(*mut c_void, usize) -> *mut u8,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::capture_task_results"]
+    fn b_capture_task_results(input: TaskResultInput, result: *const c_void, success: u32,
+        nested: *const TaskResultPosition, nested_count: usize,
+        host: TaskResultLayout, sink: TaskResultSink, storage: TaskResultStorage) -> u32;
+    #[link_name = "codec.type_layout::record_task_results"]
+    fn b_record_task_results(input: TaskResultInput, host: TaskResultLayout, sink: TaskResultSink) -> u32;
+    #[link_name = "codec.type_layout::matches_task_completion"]
+    fn b_matches_task_completion(layout: *const c_void, output: *const u8, completion: *const u8,
+        host: PathHost) -> u32;
+}
+
+unsafe extern "C" fn task_result_type(types: *const c_void, index: usize) -> *const c_void {
+    let types = unsafe { &*types.cast::<&[Ty]>() };
+    address(&types[index])
+}
+
+unsafe extern "C" fn task_result_argument(ty: *const c_void, index: usize) -> *const c_void {
+    let ty = unsafe { &*ty.cast::<Ty>() };
+    address(&ty.arguments[index])
+}
+
+fn task_result_layout() -> TaskResultLayout {
+    TaskResultLayout { packet: TaskPacketHost { paths: path_host(), cell: task_packet_cell },
+        type_at: task_result_type, argument: task_result_argument }
+}
+
+fn task_result_input(packet: &TaskResultPacket<'_>, flags: Text) -> TaskResultInput {
+    let from_bytes = |bytes: &[u8]| Text { bytes: bytes.as_ptr(), length: bytes.len() };
+    TaskResultInput {
+        layout: address(&packet.types[packet.input_type]), types: ptr::from_ref(&packet.types).cast(),
+        input: from_bytes(packet.input), flags,
+        position_prefix: from_bytes(Ty::TASK_OWNED_REFERENCE_PREFIX.as_bytes()),
+        dataset_prefix: from_bytes(Ty::TASK_BORROWED_DATASET_PREFIX.as_bytes()),
+        flag_stride: Scalar::Bool.size() as usize,
+    }
+}
+
+struct TaskCapture<'a, A: TaskResultAccess> {
+    access: &'a mut A,
+    error: Option<A::Error>,
+}
+
+impl<A: TaskResultAccess> TaskCapture<'_, A> {
+    unsafe extern "C" fn visit(
+        context: *mut c_void, position: TaskResultPosition, action: TaskResultAction,
+    ) -> u32 {
+        let capture = unsafe { &mut *context.cast::<Self>() };
+        capture.error = capture.access.visit(position, action).err();
+        u32::from(capture.error.is_none())
+    }
+
+    unsafe extern "C" fn check(context: *mut c_void, slot: usize) -> u32 {
+        let capture = unsafe { &mut *context.cast::<Self>() };
+        capture.error = capture.access.check_cpu(slot).err();
+        u32::from(capture.error.is_none())
+    }
+
+    unsafe extern "C" fn writable_base(context: *mut c_void, slot: usize) -> *mut u8 {
+        let capture = unsafe { &mut *context.cast::<Self>() };
+        capture.access.writable_base(slot)
+    }
+}
+
+pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
+    packet: TaskResultPacket<'_>, output: &mut [u8], success: bool,
+    nested: &[TaskResultPosition], access: &mut A,
+) -> Result<(), A::Error> {
+    let mut capture = TaskCapture { access, error: None };
+    let input = task_result_input(&packet, Text { bytes: output.as_mut_ptr(), length: output.len() });
+    let sink = TaskResultSink { context: ptr::from_mut(&mut capture).cast(), visit: TaskCapture::<A>::visit };
+    let storage = TaskResultStorage { check: TaskCapture::<A>::check, writable_base: TaskCapture::<A>::writable_base };
+    let result = address(&packet.types[packet.input_type + 1]);
+    let status = unsafe {
+        b_capture_task_results(input, result, u32::from(success), nested.as_ptr(), nested.len(),
+            task_result_layout(), sink, storage)
+    };
+    match status {
+        1 => Ok(()),
+        0 => Err(capture.error.expect("task result capture stopped at the original storage error")),
+        _ => panic!("task result descriptors must match the generated output"),
+    }
+}
+
+pub(super) unsafe fn record_task_results(
+    packet: TaskResultPacket<'_>, output: &[u8], positions: &mut Vec<TaskResultPosition>,
+) {
+    unsafe extern "C" fn push(
+        context: *mut c_void, position: TaskResultPosition, _: TaskResultAction,
+    ) -> u32 {
+        unsafe { &mut *context.cast::<Vec<TaskResultPosition>>() }.push(position);
+        1
+    }
+    let input = task_result_input(&packet, Text { bytes: output.as_ptr(), length: output.len() });
+    let sink = TaskResultSink { context: ptr::from_mut(positions).cast(), visit: push };
+    let status = unsafe { b_record_task_results(input, task_result_layout(), sink) };
+    assert_eq!(status, 1, "task result descriptors must match the generated output");
+}
+
+pub(super) fn matches_task_completion(value: &Ty, output: *const u8, completion: *const u8) -> bool {
+    unsafe { b_matches_task_completion(address(value), output, completion, path_host()) != 0 }
 }
 
 #[repr(C)]
