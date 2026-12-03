@@ -1,7 +1,8 @@
 //! Windows x64 DLL 输出；同一接口同时生成 C/C++ 头文件与 Rust 安全包装器。
-mod source;
 use crate::{
     ExecutableProgram,
+    application::factory::{ResourceFactory, range_name},
+    ast::Target,
     ir::{Ty, dll_identifier as identifier, layout::{DllLayoutHost, Text, invalid_dll_identifier}},
 };
 use std::{ffi::c_void, path::Path, ptr};
@@ -103,8 +104,42 @@ pub(crate) fn compile_in(
 ) -> Result<(crate::object::Object, Option<[u8; 32]>)> {
     let prefix = identifier(prefix)?;
     let (header, binding, dataset_addresses, uniforms) = interface(program, prefix)?;
-    let source::Compiled { entry, functions, resources, mut exports } =
-        source::compile(program, prefix, &dataset_addresses, uniforms, worker)?;
+    let mut functions = Vec::new();
+    let mut resources = None;
+    let mut range_table = None;
+    let cpu = if program.target() == Target::Gpu {
+        None
+    } else {
+        let mut entry = |name: Option<&str>, code| {
+            let index = functions.len();
+            let name = name.map(str::to_owned).unwrap_or_else(|| range_name(prefix, index));
+            functions.push((name, code));
+            index
+        };
+        let root = crate::native::program::compile_linked(worker, program, &mut entry)
+            .map_err(std::io::Error::other)?;
+        if let Some(directory) = &program.resources {
+            let image = crate::resource::compile_linked(directory, &[], worker, |code| entry(None, code))
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let resource_prefix = crate::application::resource_prefix(program.name());
+            let ranges = format!("{resource_prefix}_ranges");
+            resources = Some(ResourceFactory::new(
+                resource_prefix, directory.types.len().try_into()?, directory.programs.len().try_into()?,
+                image, Some(ranges.clone()),
+            ));
+            range_table = Some(ranges);
+        }
+        Some(crate::resource::compiler_output(&root))
+    };
+    let gpu = if program.target() == Target::Cpu {
+        None
+    } else {
+        let root = crate::spirv::program::compile_in(worker, program).map_err(std::io::Error::other)?;
+        Some(root.compiler_output_bytes())
+    };
+    let (entry, mut exports) = crate::object::encode_dll_entry(
+        prefix, cpu.as_deref(), gpu.as_deref(), range_table.as_deref(), &functions, &dataset_addresses, uniforms,
+    )?;
     let imports = program.imports.clone();
     let factory_entry_count = resources.as_ref().map_or(0, |_| functions.len());
     let emitted = crate::object::module_code(functions, factory_entry_count, &imports, prefix)?;

@@ -408,6 +408,25 @@ void write_layout(read CoffPlan plan,address output) on cpu {
     }
 }
 
+void write_section_bytes(CoffSection section,address output) on cpu {
+    if(section.body==address()){
+        zero(output,section.offset,section.byte_length);
+    }else{
+        copy(output,section.offset,section.body,section.byte_length);
+    }
+}
+
+extern "C" void write_native_sections(read CoffPlan plan,address output) on cpu {
+    write_layout(plan,output);
+    let input=plan.input;
+    u64 i=0u64;
+    while(i<input.section_count){
+        let section=section_at(input.sections,i);
+        if(section.offset!=0u64){write_section_bytes(section,output);}
+        i+=1u64;
+    }
+}
+
 extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name) {
     write_layout(plan,output);
@@ -419,10 +438,8 @@ extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host)
             address destination=unsafe_address(address_bits(output)+section.offset);
             if(section.body_kind==1u64){
                 bootstrap.metadata::encode(unsafe_position<MetadataInput>(section.body),destination,host);
-            }else if(address_bits(section.body)==0u64){
-                zero(output,section.offset,section.byte_length);
             }else{
-                copy(output,section.offset,section.body,section.byte_length);
+                write_section_bytes(section,output);
             }
         }
         i+=1u64;

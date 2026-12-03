@@ -39,6 +39,7 @@ extern "C" u64 relocation_symbol(read CoffBindingSource binding,u64 index,u64 re
 extern "C" void write_generated_name(read CoffBindingSource binding,u64 kind,u64 source,address output) on cpu;
 extern "C" u32 needs_body(u64 flags,u64 relocation_count) on cpu;
 void write_layout(read CoffPlan plan,address output) on cpu;
+extern "C" void write_native_sections(read CoffPlan plan,address output) on cpu;
 extern "C" void write(read CoffPlan plan,address output,MetadataObjectHost host) on cpu
     requires nonzero(host.frame) requires nonzero(host.call) requires nonzero(host.name);
 extern "C" void host_headers(address output, u64 sections, u64 symbols, u64 cache_end, u64 cache_length) on cpu;

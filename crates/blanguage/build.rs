@@ -204,7 +204,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                         "metadata", "names", "native_select", "native_resources", "number_text", "path_core", "spirv_observation",
                     ]
                 }
-                "dll_output" => &["type_layout", "object_emit", "unwind", "x64_instruction"],
+                "dll_output" => &["archive", "ast_storage", "bindings", "coff", "type_layout", "object_emit", "unwind", "x64_instruction"],
                 "resource_factory" => &["bindings", "ir_dataflow", "object_emit", "unwind", "x64_instruction"],
                 "object_read" => &["coff_read", "metadata_read", "names", "build_digest", "text_core", "archive", "coff"],
                 "build_schedule" => {

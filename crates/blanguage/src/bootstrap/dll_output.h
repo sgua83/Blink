@@ -2,6 +2,7 @@ module bootstrap.dll_output;
 import codec.layout;
 import bootstrap.type_layout;
 import bootstrap.object_emit;
+import bootstrap.ast_storage;
 
 struct DllArgument {
     address ty;
@@ -33,18 +34,24 @@ extern "C" InterfaceResult write_interface(InterfaceInput input, InterfaceHost h
     requires nonzero(host.layout.shape) requires nonzero(host.layout.field) requires nonzero(host.layout.array_element)
     requires nonzero(host.layout.value) requires nonzero(host.layout.component);
 
-struct ImageAbi { usize bytes; usize codes; usize word; };
-struct ImagePlan { usize data; usize descriptor; usize table; usize table_bytes; usize stride; u16 relocation; };
-extern "C" ImagePlan write_image(usize section, usize bytes, usize codes, u32 kind, ImageAbi abi, address output) on cpu;
-
-struct EntryInput { usize first; usize cpu; usize gpu; u32 factories; address data; usize datasets; u32 uniforms; };
-struct EntryPatch { usize offset; usize section; u16 kind; LayoutText symbol; };
-struct EntryOutput { LayoutText suffix; usize code; LayoutText unwind; address record; NativeFunctionPlan sections; };
-struct EntryHost {
-    cfn<address,address,usize> reserve;
-    cfn<void,address,EntryPatch> patch;
-    cfn<void,address,EntryOutput> publish;
+struct DllImageAbi { usize size; usize data; usize bytes; usize code; usize codes; };
+struct DllEntryInput {
+    LayoutText prefix;
+    LayoutText cpu;
+    LayoutText gpu;
+    LayoutText range_table;
+    address functions;
+    usize function_count;
+    address dataset_flags;
+    usize datasets;
+    u32 uniforms;
+    DllImageAbi image;
+};
+struct DllEntrySink {
+    address context;
+    cfn<void,address,LayoutText,LayoutText,LayoutText> exports;
 };
 enum EntryStatus:u32 { Complete=0; NumberRange=1; StackRange=2; };
-extern "C" EntryStatus write_entries(EntryInput input,address output,EntryHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish);
+struct DllEntryResult { SourceBytes bytes; EntryStatus status; u32 coff; u32 archive; };
+extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cpu
+    requires nonzero(sink.exports);

@@ -4,7 +4,14 @@ import bootstrap.type_layout;
 import bootstrap.object_emit;
 import bootstrap.unwind;
 import bootstrap.x64_instruction;
+import bootstrap.coff;
+import bootstrap.bindings;
+import bootstrap.archive;
+import bootstrap.ast_storage;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize length) on cpu from "KERNEL32.dll";
+extern "C" address calloc(u64 count, u64 size) on cpu from "ucrtbase.dll";
 extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
 extern "C" void free(address buffer) on cpu from "ucrtbase.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
@@ -279,81 +286,288 @@ void write_word(address output,usize offset,usize value,usize width) on cpu {
     }
 }
 
-extern "C" ImagePlan write_image(usize section,usize bytes,usize codes,u32 kind,ImageAbi abi,address output) on cpu {
-    let table_bytes=kind==1 ? codes*abi.word : 0u64;
-    let image=table_bytes==0u64 ? section : section+1u64;
-    write_word(output,abi.bytes,bytes,abi.word);
-    if(kind!=0){write_word(output,abi.codes,codes,abi.word);}
-    return ImagePlan(image,image+1u64,section,table_bytes,abi.word,u16(1));
+struct DllObject {
+    LayoutText prefix;
+    address sections;
+    address definitions;
+    u64 count;
+    u64 defined;
+    u64 next;
+    address relocations;
+    address associated;
+    address data;
+    LayoutText rdata;
+    LayoutText text;
+    LayoutText pdata;
+    LayoutText xdata;
+    SourceBytes archive;
+    u32 archive_error;
+};
+
+struct DllSymbols {
+    LayoutText create;
+    LayoutText run;
+    LayoutText destroy;
+    LayoutText factories;
+    LayoutText count;
+};
+
+address entry_data(address owner,u64 length) on cpu {
+    let data=unsafe_position<DllObject>(owner).data;
+    unsafe_position<DllObject>(owner).data=advance_text(data,length);
+    return data;
 }
 
-void symbol_patch(address output,usize offset,LayoutText name,EntryHost host) on cpu
-    requires nonzero(host.patch) {
-    host.patch(output,EntryPatch(offset,0u64,u16(4),name));
+LayoutText entry_name<const N:u32>(address owner,array<u8,N> value) on cpu {
+    let bytes=entry_data(owner,u64(N));
+    memcpy(bytes,address_of(value[0]),u64(N));
+    return LayoutText(bytes,u64(N));
 }
 
-void section_patch(address output,usize offset,usize section,EntryHost host) on cpu
-    requires nonzero(host.patch) {
-    host.patch(output,EntryPatch(offset,section,u16(4),absent_text()));
+address entry_relocations(address owner,u64 count) on cpu {
+    let rows=unsafe_position<DllObject>(owner).relocations;
+    unsafe_position<DllObject>(owner).relocations=advance_text(rows,count*size_of<BindingRelocation>());
+    return rows;
 }
 
-usize publish_call(address output,usize section,LayoutText suffix,LibraryEntryCode code,EntryHost host) on cpu
-    requires nonzero(host.publish) {
-    array<u8,12> unwind;
-    array<u8,12> record;
-    let operation=Operation(u8(code.prolog),u8(0),u16(1),code.frame);
-    let length=unwind_write(address_of(operation),1u64,u8(code.prolog),address_of(unwind[0]));
-    let plan=function_sections(section,code.function_end,1,address_of(record[0]));
-    host.publish(output,EntryOutput(suffix,code.length,LayoutText(address_of(unwind[0]),length),
-        address_of(record[0]),plan));
-    return plan.xdata+1u64;
+void entry_relocation(address rows,u64 index,u64 offset,u16 kind,u64 section,LayoutText symbol) on cpu {
+    let name=BindingBytes(symbol.bytes,symbol.length);
+    let empty=BindingBytes(address(),0u64);
+    let target=symbol.bytes==address() ? u16(0) : u16(1);
+    unsafe_position<BindingRelocation>(advance_text(rows,index*size_of<BindingRelocation>()))=
+        BindingRelocation(offset,kind,target,0,section,name,empty);
 }
 
-usize create_entry(EntryInput input,address output,EntryHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) {
-    let absent=18446744073709551615u64;
-    let cpu=input.cpu!=absent;
-    let gpu=input.gpu!=absent;
-    let entry=library_create_code(cpu ? 1 : 0,gpu ? 1 : 0,input.factories,host.reserve(output,128u64));
-    array<u8,20> target="blink_library_create";
-    array<u8,7> suffix="_create";
-    symbol_patch(output,entry.entry.call,LayoutText(address_of(target[0]),20u64),host);
-    if(cpu){section_patch(output,entry.cpu,input.cpu,host);}
-    if(gpu){section_patch(output,entry.gpu,input.gpu,host);}
-    if(input.factories!=0){
-        array<u8,24> factories="__blink_module_factories";
-        array<u8,20> count="__blink_module_count";
-        symbol_patch(output,entry.factories,LayoutText(address_of(factories[0]),24u64),host);
-        symbol_patch(output,entry.count,LayoutText(address_of(count[0]),20u64),host);
+u64 entry_section(address owner,LayoutText name,LayoutText body,u32 flags,address relocations,u64 count) on cpu {
+    let object=unsafe_position<DllObject>(owner);
+    let section=advance_text(object.sections,object.count*size_of<CoffSection>());
+    unsafe_position<CoffSection>(section)=CoffSection(name.bytes,name.length,body.length,u64(flags),count,
+        0u64,0u64,0u64,relocations,address(),0u64,0u64,0u64,body.bytes,0u64);
+    unsafe_position<DllObject>(owner).count=object.count+1u64;
+    return object.count;
+}
+
+void entry_definition(address owner,LayoutText suffix,u64 section) on cpu {
+    let prefix=unsafe_position<DllObject>(owner).prefix;
+    let length=prefix.length+suffix.length;
+    let name=entry_data(owner,length);
+    memcpy(name,prefix.bytes,prefix.length);
+    memcpy(advance_text(name,prefix.length),suffix.bytes,suffix.length);
+    let index=unsafe_position<DllObject>(owner).defined;
+    let rows=unsafe_position<DllObject>(owner).definitions;
+    unsafe_position<BindingDefinition>(advance_text(rows,index*size_of<BindingDefinition>()))=
+        BindingDefinition(BindingBytes(name,length),section,0u64,1u64);
+    unsafe_position<DllObject>(owner).defined=index+1u64;
+}
+
+u64 entry_image(address owner,address source,LayoutText image,bool cpu) on cpu {
+    let input=unsafe_position<DllEntryInput>(source);
+    let empty=absent_text();
+    let rdata=unsafe_position<DllObject>(owner).rdata;
+    let abi=input.image;
+    u64 table=0u64;
+    if(cpu && input.range_table.bytes==address() && input.function_count!=0u64){
+        let rows=entry_relocations(owner,input.function_count);
+        u64 index=0u64;
+        while(index<input.function_count){
+            let name=unsafe_position<LayoutText>(advance_text(input.functions,index*size_of<LayoutText>()));
+            entry_relocation(rows,index,index*8u64,u16(1),0u64,name);
+            index+=1u64;
+        }
+        table=entry_section(owner,rdata,LayoutText(address(),input.function_count*8u64),0x40401040,rows,input.function_count);
     }
-    return publish_call(output,input.first,LayoutText(address_of(suffix[0]),7u64),entry.entry,host);
+    let bytes=entry_section(owner,rdata,image,0x40401040,address(),0u64);
+    let descriptor=entry_data(owner,abi.size);
+    write_word(descriptor,abi.bytes,image.length,8u64);
+    let rows=entry_relocations(owner,cpu ? 2u64 : 1u64);
+    entry_relocation(rows,0u64,abi.data,u16(1),bytes,empty);
+    if(cpu){
+        write_word(descriptor,abi.codes,input.function_count,8u64);
+        entry_relocation(rows,1u64,abi.code,u16(1),table,input.range_table);
+    }
+    return entry_section(owner,rdata,LayoutText(descriptor,abi.size),0x40401040,rows,cpu ? 2u64 : 1u64);
 }
 
-extern "C" EntryStatus write_entries(EntryInput input,address output,EntryHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.patch) requires nonzero(host.publish) {
-    let run_section=create_entry(input,output,host);
-    if(input.datasets>4294967295u64){return EntryStatus::NumberRange;}
-    usize index=0u64;
-    u32 addresses=0;
-    while(index<input.datasets){
-        if(unsafe_position<u8>(advance_text(input.data,index))!=u8(0)){addresses+=1;}
+void entry_call(address owner,LayoutText name,address body,LibraryEntryCode code,address relocations,u64 count) on cpu {
+    let object=unsafe_position<DllObject>(owner);
+    let unwind=entry_data(owner,12u64);
+    let record=entry_data(owner,12u64);
+    let operation=Operation(u8(code.prolog),u8(0),u16(1),code.frame);
+    let length=unwind_write(address_of(operation),1u64,u8(code.prolog),unwind);
+    let plan=function_sections(object.count,code.function_end,1,record);
+    let text=entry_section(owner,object.text,LayoutText(body,code.length),plan.text_flags,relocations,count);
+    let fields=plan.fields;
+    let rows=entry_relocations(owner,3u64);
+    let empty=absent_text();
+    entry_relocation(rows,0u64,u64(fields.begin),u16(fields.relocation),text,empty);
+    entry_relocation(rows,1u64,u64(fields.end),u16(fields.relocation),text,empty);
+    entry_relocation(rows,2u64,u64(fields.unwind),u16(fields.relocation),plan.xdata,empty);
+    entry_section(owner,object.pdata,LayoutText(record,12u64),plan.unwind_flags,rows,3u64);
+    entry_section(owner,object.xdata,LayoutText(unwind,length),plan.unwind_flags,address(),0u64);
+    let associated=unsafe_position<DllObject>(owner).associated;
+    unsafe_position<u64>(associated)=plan.pdata;
+    unsafe_position<u64>(advance_text(associated,8u64))=plan.xdata;
+    unsafe_position<DllObject>(owner).associated=advance_text(associated,16u64);
+    let section=advance_text(object.sections,text*size_of<CoffSection>());
+    unsafe_position<CoffSection>(section).associated=associated;
+    unsafe_position<CoffSection>(section).associated_count=2u64;
+    entry_definition(owner,name,text);
+}
+
+void entry_code(address owner,address source,LibraryRunLayout layout,DllSymbols symbols) on cpu {
+    let input=unsafe_position<DllEntryInput>(source);
+    let empty=absent_text();
+    let has_cpu=input.cpu.bytes!=address();
+    let has_gpu=input.gpu.bytes!=address();
+    let factories=input.range_table.bytes!=address();
+    u64 cpu=0u64;
+    u64 gpu=0u64;
+    if(has_cpu){cpu=entry_image(owner,source,input.cpu,true);}
+    if(has_gpu){gpu=entry_image(owner,source,input.gpu,false);}
+    let create_data=entry_data(owner,128u64);
+    let create=library_create_code(u32(has_cpu),u32(has_gpu),u32(factories),create_data);
+    let create_count=1u64+u64(has_cpu)+u64(has_gpu)+2u64*u64(factories);
+    let rows=entry_relocations(owner,create_count);
+    entry_relocation(rows,0u64,create.entry.call,u16(4),0u64,symbols.create);
+    u64 used=1u64;
+    if(has_cpu){
+        entry_relocation(rows,used,create.cpu,u16(4),cpu,empty);
+        used+=1u64;
+    }
+    if(has_gpu){
+        entry_relocation(rows,used,create.gpu,u16(4),gpu,empty);
+        used+=1u64;
+    }
+    if(factories){
+        entry_relocation(rows,used,create.factories,u16(4),0u64,symbols.factories);
+        entry_relocation(rows,used+1u64,create.count,u16(4),0u64,symbols.count);
+    }
+    array<u8,7> create_suffix="_create";
+    entry_call(owner,LayoutText(address_of(create_suffix[0]),7u64),create_data,create.entry,rows,create_count);
+
+    let run_data=entry_data(owner,layout.capacity);
+    let run=library_run_code(layout,input.dataset_flags,u32(input.datasets),input.uniforms,run_data);
+    let run_rows=entry_relocations(owner,1u64);
+    entry_relocation(run_rows,0u64,run.call,u16(4),0u64,symbols.run);
+    array<u8,4> run_suffix="_run";
+    entry_call(owner,LayoutText(address_of(run_suffix[0]),4u64),run_data,run,run_rows,1u64);
+
+    let destroy_data=entry_data(owner,128u64);
+    let destroy=library_destroy_code(destroy_data);
+    let destroy_rows=entry_relocations(owner,1u64);
+    entry_relocation(destroy_rows,0u64,destroy.field,u16(4),0u64,symbols.destroy);
+    let object=unsafe_position<DllObject>(owner);
+    let plan=function_sections(object.count,0,0,address());
+    let section=entry_section(owner,object.text,LayoutText(destroy_data,destroy.length),plan.text_flags,destroy_rows,1u64);
+    array<u8,8> destroy_suffix="_destroy";
+    entry_definition(owner,LayoutText(address_of(destroy_suffix[0]),8u64),section);
+}
+
+struct DllArchive {
+    address object;
+    CoffPlan plan;
+    address bytes;
+    LayoutText member;
+    bool listed;
+};
+
+BindingDefinition entry_definition_at(address owner,u64 index) on cpu {
+    let definitions=unsafe_position<DllObject>(owner).definitions;
+    return unsafe_position<BindingDefinition>(advance_text(definitions,index*size_of<BindingDefinition>()));
+}
+
+extern "C" BindingDefinition next_dll_definition(address owner) on cpu {
+    let index=unsafe_position<DllObject>(owner).next;
+    unsafe_position<DllObject>(owner).next=index+1u64;
+    return entry_definition_at(owner,index);
+}
+
+extern "C" ArchiveEntry next_dll_member(address context,address writer) on cpu {
+    if(unsafe_position<DllArchive>(context).listed){return ArchiveEntry(address(),0u64,0u64,0);}
+    unsafe_position<DllArchive>(context).listed=true;
+    let object=unsafe_position<DllArchive>(context).object;
+    let count=unsafe_position<DllObject>(object).defined;
+    u64 index=0u64;
+    while(index<count){
+        let name=entry_definition_at(object,index).name;
+        declare_symbol(writer,name.bytes,name.length);
         index+=1u64;
     }
-    let datasets=u32(input.datasets);
-    let layout=library_run_layout(datasets,addresses,input.uniforms);
-    if(layout.capacity==0u64){return EntryStatus::StackRange;}
-    let run=library_run_code(layout,input.data,datasets,input.uniforms,host.reserve(output,layout.capacity));
-    array<u8,17> run_target="blink_library_run";
-    array<u8,4> run_name="_run";
-    symbol_patch(output,run.call,LayoutText(address_of(run_target[0]),17u64),host);
-    let destroy_section=publish_call(output,run_section,LayoutText(address_of(run_name[0]),4u64),run,host);
+    let member=unsafe_position<DllArchive>(context).member;
+    let length=unsafe_position<DllArchive>(context).plan.layout.length;
+    return ArchiveEntry(member.bytes,member.length,length,1);
+}
 
-    let destroy=library_destroy_code(host.reserve(output,128u64));
-    array<u8,21> destroy_target="blink_library_destroy";
-    array<u8,8> destroy_name="_destroy";
-    symbol_patch(output,destroy.field,LayoutText(address_of(destroy_target[0]),21u64),host);
-    let none=address();
-    let plan=function_sections(destroy_section,0,0,none);
-    host.publish(output,EntryOutput(LayoutText(address_of(destroy_name[0]),8u64),destroy.length,absent_text(),none,plan));
-    return EntryStatus::Complete;
+extern "C" address allocate_dll_member(address context,u64 length) on cpu {
+    let bytes=HeapAlloc(GetProcessHeap(),0,length);
+    unsafe_position<DllArchive>(context).bytes=bytes;
+    return bytes;
+}
+
+extern "C" void write_dll_member(address context,address output) on cpu {
+    write_native_sections(unsafe_position<DllArchive>(context).plan,output);
+}
+
+extern "C" void archive_dll_members(address owner,CoffPlan plan) on cpu {
+    array<u8,9> member="entry.obj";
+    DllArchive writer=DllArchive(owner,plan,address(),LayoutText(address_of(member[0]),9u64),false);
+    let result=write_archive(address_of(writer),c_function(next_dll_member),
+        c_function(allocate_dll_member),c_function(write_dll_member));
+    unsafe_position<DllObject>(owner).archive=SourceBytes(writer.bytes,result.length,StorageError(0,0));
+    unsafe_position<DllObject>(owner).archive_error=result.error;
+}
+
+LayoutText dll_export(address owner,u64 index) on cpu {
+    let name=entry_definition_at(owner,index).name;
+    return LayoutText(name.bytes,name.length);
+}
+
+extern "C" DllEntryResult encode_entries(address source,DllEntrySink sink) on cpu
+    requires nonzero(sink.exports) {
+    let input=unsafe_position<DllEntryInput>(source);
+    let empty=SourceBytes(address(),0u64,StorageError(0,0));
+    if(input.datasets>4294967295u64){return DllEntryResult(empty,EntryStatus::NumberRange,0,0);}
+    u64 index=0u64;
+    u32 addresses=0;
+    while(index<input.datasets){
+        if(unsafe_position<u8>(advance_text(input.dataset_flags,index))!=u8(0)){addresses+=1;}
+        index+=1u64;
+    }
+    let layout=library_run_layout(u32(input.datasets),addresses,input.uniforms);
+    if(layout.capacity==0u64){return DllEntryResult(empty,EntryStatus::StackRange,0,0);}
+    // At most five image sections, two three-section calls and one leaf entry.
+    let section_bytes=12u64*size_of<CoffSection>();
+    let definitions=3u64*size_of<BindingDefinition>();
+    let relocations=(input.function_count+16u64)*size_of<BindingRelocation>();
+    let associated=32u64;
+    // The four section names and five runtime symbols use 125 bytes in this same allocation.
+    let bytes=2u64*input.image.size+256u64+layout.capacity+48u64+3u64*input.prefix.length+19u64+125u64;
+    let owner=calloc(1u64,size_of<DllObject>()+section_bytes+definitions+relocations+associated+bytes);
+    if(owner==address()){abort();}
+    let sections=advance_text(owner,size_of<DllObject>());
+    let symbols=advance_text(sections,section_bytes);
+    let patches=advance_text(symbols,definitions);
+    let parents=advance_text(patches,relocations);
+    let data=advance_text(parents,associated);
+    let unnamed=absent_text();
+    unsafe_position<DllObject>(owner)=DllObject(input.prefix,sections,symbols,0u64,0u64,0u64,patches,parents,data,
+        unnamed,unnamed,unnamed,unnamed,empty,0);
+    unsafe_position<DllObject>(owner).rdata=entry_name(owner,".rdata");
+    unsafe_position<DllObject>(owner).text=entry_name(owner,".text");
+    unsafe_position<DllObject>(owner).pdata=entry_name(owner,".pdata");
+    unsafe_position<DllObject>(owner).xdata=entry_name(owner,".xdata");
+    entry_code(owner,source,layout,DllSymbols(entry_name(owner,"blink_library_create"),
+        entry_name(owner,"blink_library_run"),entry_name(owner,"blink_library_destroy"),
+        entry_name(owner,"__blink_module_factories"),entry_name(owner,"__blink_module_count")));
+    let object=unsafe_position<DllObject>(owner);
+    let input_rows=CoffSource(BindingBytes(input.prefix.bytes,input.prefix.length),object.sections,object.count,
+        object.count,object.defined,cfn<CoffSection,address>(),c_function(next_dll_definition),cfn<BindingRelocation,address,u64>());
+    let coff=with_output(input_rows,CoffWork(owner,c_function(archive_dll_members),address()));
+    let archive=unsafe_position<DllObject>(owner).archive;
+    let archive_error=unsafe_position<DllObject>(owner).archive_error;
+    if(coff==0 && archive_error==0){
+        sink.exports(sink.context,dll_export(owner,0u64),dll_export(owner,1u64),dll_export(owner,2u64));
+    }
+    free(owner);
+    return DllEntryResult(archive,EntryStatus::Complete,coff,archive_error);
 }

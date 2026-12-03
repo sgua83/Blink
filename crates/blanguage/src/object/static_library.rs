@@ -393,8 +393,22 @@ struct ArchiveEntry {
     status: u32,
 }
 #[repr(u32)]
-enum ArchiveError {
+pub(super) enum ArchiveError {
     None, MemberField, MemberOffset, SymbolCount, MemberCount, MemberIndex, Allocation, Source,
+}
+impl ArchiveError {
+    pub(super) fn check(self) -> Result<()> {
+        match self {
+            ArchiveError::None => Ok(()),
+            ArchiveError::MemberField => Err("静态库成员头字段超出 COFF 格式".into()),
+            ArchiveError::MemberOffset => Err("静态库成员偏移超出 COFF u32 范围".into()),
+            ArchiveError::SymbolCount => Err("静态库符号数量超出 COFF u32 范围".into()),
+            ArchiveError::MemberCount => Err("静态库成员数量超出 COFF u32 范围".into()),
+            ArchiveError::MemberIndex => Err("静态库符号的成员编号超出 COFF u16 范围".into()),
+            ArchiveError::Allocation => Err("静态库写出内存分配失败".into()),
+            ArchiveError::Source => Err("静态库成员生成失败".into()),
+        }
+    }
 }
 #[repr(C)]
 struct ArchiveWriteResult { length: usize, error: ArchiveError }
@@ -542,16 +556,7 @@ pub(crate) fn encode<'a, I: Iterator<Item = MemberView<'a>> + Clone>(members: I)
     if let Some(error) = source.error {
         return Err(error);
     }
-    match result.error {
-        ArchiveError::None => {}
-        ArchiveError::MemberField => return Err("静态库成员头字段超出 COFF 格式".into()),
-        ArchiveError::MemberOffset => return Err("静态库成员偏移超出 COFF u32 范围".into()),
-        ArchiveError::SymbolCount => return Err("静态库符号数量超出 COFF u32 范围".into()),
-        ArchiveError::MemberCount => return Err("静态库成员数量超出 COFF u32 范围".into()),
-        ArchiveError::MemberIndex => return Err("静态库符号的成员编号超出 COFF u16 范围".into()),
-        ArchiveError::Allocation => return Err("静态库写出内存分配失败".into()),
-        ArchiveError::Source => return Err("静态库成员生成失败".into()),
-    }
+    result.error.check()?;
     unsafe { source.output.set_len(result.length); }
     Ok(source.output)
 }
