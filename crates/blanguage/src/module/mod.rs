@@ -53,9 +53,15 @@ impl Imports {
         let Kind::Module { interface, requirements, .. } = kind else {
             return Err(format!("{name} 不是独立模块产物").into());
         };
+        self.insert_module(name, interface, requirements, definitions)
+    }
+    fn insert_module(&mut self, name: String, header: Arc<str>,
+        requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
+        definitions: BTreeMap<String, Vec<u8>>,
+    ) -> codec::Result<()> {
         match self.modules.entry(name) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Imported { header: interface, requirements, definitions: Arc::new(definitions) });
+                entry.insert(Imported { header, requirements, definitions: Arc::new(definitions) });
                 Ok(())
             }
             std::collections::btree_map::Entry::Occupied(entry) => {
@@ -67,32 +73,47 @@ impl Imports {
 
 pub struct Module {
     pub(crate) compiler: crate::Compiler,
+    pub(crate) contract: ModuleContract,
+    pub(crate) code: ModuleCode,
+}
+pub(crate) struct ModuleContract {
     pub(crate) name: String,
     pub(crate) header: Arc<str>,
     pub(crate) requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
-    pub(crate) functions: Vec<FunctionBody>,
     pub(crate) imports: BTreeMap<String, Vec<u8>>,
     pub(crate) exports: BTreeMap<String, Vec<u8>>,
+}
+pub(crate) struct ModuleCode {
+    pub(crate) functions: Vec<FunctionBody>,
     pub(crate) resources: Option<Resources>,
 }
-impl Module {
-    pub fn name(&self) -> &str {
-        &self.name
+
+impl ModuleContract {
+    pub(crate) fn import_into(&self, imports: &mut Imports) -> codec::Result<()> {
+        let definitions = self.exports.iter().chain(&self.imports)
+            .map(|(name, contract)| (name.clone(), contract.clone())).collect();
+        imports.insert_module(self.name.clone(), self.header.clone(), self.requirements.clone(), definitions)
     }
-    pub fn compile(&self) -> codec::Result<Object> {
-        self.compiler.execute(|worker| self.compile_in(worker).map_err(|error| error.to_string()))
-            .map_err(|error| std::io::Error::other(error.to_string()).into())
-    }
-    pub(crate) fn compile_in(&self, worker: &crate::compiler::Worker) -> codec::Result<Object> {
+    pub(crate) fn emit(&self, code: &ModuleCode, worker: &crate::compiler::Worker) -> codec::Result<Object> {
         Unit {
             name: &self.name,
             kind: UnitKind::Module {
                 interface: &self.header, requirements: &self.requirements, exports: &self.exports,
             },
-            functions: &self.functions,
+            functions: &code.functions,
             imports: &self.imports,
-            resources: self.resources.as_ref(),
+            resources: code.resources.as_ref(),
         }.compile(worker, None)
+    }
+}
+
+impl Module {
+    pub fn name(&self) -> &str {
+        &self.contract.name
+    }
+    pub fn compile(&self) -> codec::Result<Object> {
+        self.compiler.execute(|worker| self.contract.emit(&self.code, worker).map_err(|error| error.to_string()))
+            .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
 }
 /// 编译一个普通原生模块；dependencies 是实际已编译模块，instances 选择开放泛型的具体导出。

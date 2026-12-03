@@ -3,7 +3,7 @@ mod image_export;
 mod json;
 mod text;
 
-use std::{ffi::{OsStr, OsString, c_void}, io::Write, num::NonZeroUsize, os::windows::ffi::OsStrExt, path::Path, process::ExitCode};
+use std::{ffi::{OsStr, OsString, c_void}, io::{Read, Write}, num::NonZeroUsize, os::windows::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, process::ExitCode};
 
 use blanguage::{ToolArgument as Argument, ToolArguments};
 
@@ -120,6 +120,7 @@ struct CompileDispatchHost {
     typed_query: CompilerAction,
     object: CompilerAction,
     program_command: CompilerAction,
+    bootstrap_build: CompilerAction,
 }
 
 unsafe extern "C-unwind" {
@@ -250,6 +251,7 @@ fn run() -> CommandResult {
         typed_query: command_typed_query,
         object: command_object,
         program_command: command_program,
+        bootstrap_build: command_bootstrap_build,
     };
     // B parses into the original operands before synchronously using the invocation.
     unsafe { run_compile_command(arguments.as_ptr(), arguments.len(), invocation.operands.sink(), u32::from(inherited), host); }
@@ -623,6 +625,114 @@ unsafe extern "C-unwind" fn command_program(context: *mut c_void, compiler: *con
     let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
     invocation.result = run_program(compiler, invocation.args, line);
+}
+
+unsafe extern "C-unwind" fn command_bootstrap_build(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
+    let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = line.error.result(invocation.args, line.error_index)
+        .and_then(|()| build_bootstrap(compiler));
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BootstrapBytes {
+    data: *const u8,
+    count: usize,
+}
+
+impl BootstrapBytes {
+    unsafe fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.data, self.count) }
+    }
+
+    unsafe fn path(&self) -> PathBuf {
+        let units: Vec<_> = unsafe { self.bytes() }.chunks_exact(2)
+            .map(|code| u16::from_le_bytes(code.try_into().unwrap())).collect();
+        OsString::from_wide(&units).into()
+    }
+
+    unsafe fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        unsafe { self.bytes() }.chunks_exact(8)
+            .map(|index| usize::from_le_bytes(index.try_into().unwrap()))
+    }
+}
+
+#[repr(C)]
+struct BootstrapPlanHost {
+    context: *mut c_void,
+    module: unsafe extern "C" fn(*mut c_void, BootstrapBytes, BootstrapBytes, BootstrapBytes, BootstrapBytes),
+    instance: unsafe extern "C" fn(*mut c_void, BootstrapBytes) -> u32,
+    archive: unsafe extern "C" fn(*mut c_void, BootstrapBytes, BootstrapBytes),
+}
+
+#[expect(dead_code, reason = "B returns the request decoding result")]
+#[repr(u32)]
+enum BootstrapPlanResult { Complete, Invalid, Instance }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.cli::read_bootstrap_plan"]
+    fn read_bootstrap_plan(bytes: BootstrapBytes, host: BootstrapPlanHost) -> BootstrapPlanResult;
+}
+
+struct BootstrapModule {
+    path: PathBuf,
+    root: PathBuf,
+    output: PathBuf,
+    dependencies: Vec<blanguage::build::Dependency<'static>>,
+    instances: Vec<String>,
+}
+
+#[derive(Default)]
+struct BootstrapPlan {
+    modules: Vec<BootstrapModule>,
+    archives: Vec<(PathBuf, Vec<usize>)>,
+}
+
+unsafe extern "C" fn bootstrap_module(
+    context: *mut c_void, source: BootstrapBytes, root: BootstrapBytes, output: BootstrapBytes, dependencies: BootstrapBytes,
+) {
+    let plan = unsafe { &mut *context.cast::<BootstrapPlan>() };
+    plan.modules.push(BootstrapModule {
+        path: unsafe { source.path() },
+        root: unsafe { root.path() },
+        output: unsafe { output.path() },
+        dependencies: unsafe { dependencies.indices() }.map(blanguage::build::Dependency::Unit).collect(),
+        instances: Vec::new(),
+    });
+}
+
+unsafe extern "C" fn bootstrap_instance(context: *mut c_void, name: BootstrapBytes) -> u32 {
+    let plan = unsafe { &mut *context.cast::<BootstrapPlan>() };
+    let Ok(name) = std::str::from_utf8(unsafe { name.bytes() }) else { return 0; };
+    plan.modules.last_mut().unwrap().instances.push(name.to_owned());
+    1
+}
+
+unsafe extern "C" fn bootstrap_archive(context: *mut c_void, output: BootstrapBytes, members: BootstrapBytes) {
+    let plan = unsafe { &mut *context.cast::<BootstrapPlan>() };
+    plan.archives.push((unsafe { output.path() }, unsafe { members.indices() }.collect()));
+}
+
+fn build_bootstrap(compiler: &blanguage::Compiler) -> CommandResult {
+    use blanguage::build::{ObjectKind, Unit, UnitKind};
+    let mut input = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut input)?;
+    let mut plan = BootstrapPlan::default();
+    let host = BootstrapPlanHost { context: std::ptr::from_mut(&mut plan).cast(),
+        module: bootstrap_module, instance: bootstrap_instance, archive: bootstrap_archive };
+    match unsafe { read_bootstrap_plan(BootstrapBytes { data: input.as_ptr(), count: input.len() }, host) } {
+        BootstrapPlanResult::Complete => {}
+        BootstrapPlanResult::Invalid => return Err("B 引导构建请求的长度或记录不完整".into()),
+        BootstrapPlanResult::Instance => return Err("B 引导构建的具体实例名称不是 UTF-8".into()),
+    }
+    drop(input);
+    let units: Vec<_> = plan.modules.iter().map(|module| Unit {
+        path: &module.path, root: &module.root, output: &module.output,
+        kind: UnitKind::Object(ObjectKind::Module(&module.instances)), dependencies: &module.dependencies,
+    }).collect();
+    let archives: Vec<_> = plan.archives.iter().map(|(path, members)| (path.as_path(), members.as_slice())).collect();
+    compiler.build_bootstrap(&units, &archives).map_err(|error| error as Box<dyn std::error::Error>)
 }
 
 fn run_program(compiler: &blanguage::Compiler, args: &[OsString], line: &CompileCommandLine) -> CommandResult {

@@ -21,7 +21,9 @@ extern "C" BuiltArtifact build_artifact(address context,bool replace,ArtifactPro
             return BuiltArtifact::Reused;
         }
     }
-    if (!host.generate(context) || !host.publish(context,true)) { return BuiltArtifact::Failed; }
+    let generated=host.generate(context);
+    if (generated==ArtifactGeneration::Failed ||
+        (generated==ArtifactGeneration::Ready && !host.publish(context,true))) { return BuiltArtifact::Failed; }
     return BuiltArtifact::Fresh;
 }
 
@@ -101,7 +103,7 @@ void release_destinations(address owner) on cpu {
     fact_tree_clear(owner);
 }
 
-struct GraphUnit { GraphRange dependencies; u64 object; };
+struct GraphUnit { GraphRange dependencies; GraphUnitKind kind; };
 struct GraphInput { address units; address edges; u64 count; };
 struct GraphShape { u64 external_edges; u64 entries; };
 struct Visit { u64 unit; u64 next; };
@@ -251,7 +253,7 @@ i32 capture_with_providers(address owner,GraphPlan graph,CaptureSource source,u6
     return status;
 }
 
-i32 capture_sources(address owner,CaptureSource source) on cpu
+i32 capture_sources(address owner,u64 sources,CaptureSource source) on cpu
     requires nonzero(source.key) requires nonzero(source.provider) requires nonzero(source.capture) {
     GraphPlan graph=unsafe_position<GraphPlan>(owner);
     address indices=graph.storage.captures;
@@ -267,7 +269,7 @@ i32 capture_sources(address owner,CaptureSource source) on cpu
     // borrowers. Only owners and independent units read sources.
     u64 count=0u64;
     u64 unit=0u64;
-    while (unit<graph.units) {
+    while (unit<sources) {
         u64 source_unit=grouped ? word(indices,unit) : graph.units;
         if (source_unit<unit) {
             put_word(indices,unit,word(indices,source_unit));
@@ -289,44 +291,55 @@ void put_visit(address visits,u64 index,Visit visit) on cpu {
 }
 
 GraphPlan failure(u64 status,u64 unit) on cpu {
-    GraphStorage empty=GraphStorage(address(),address(),address(),address(),address(),address(),address());
-    return GraphPlan(address(),0u64,empty,0u64,0u64,status,unit,0u64);
+    GraphStorage empty=GraphStorage(address(),address(),address(),address(),address(),address(),address(),address(),address());
+    return GraphPlan(address(),0u64,empty,0u64,0u64,0u64,status,unit,0u64);
 }
 
 void release_allocation(handle heap,address data) on cpu {
     if (data!=address()) { HeapFree(heap,0,data); }
 }
 
-GraphStorage allocate_storage(GraphSource source,u64 edge_count,handle heap) on cpu {
-    u64 rows=source.count*size_of<GraphRange>();
-    u64 words=source.count*size_of<u64>();
-    u64 waiting=rows*2u64;
-    u64 ready=waiting+words;
-    u64 followers=ready+words;
-    u64 captures=followers+edge_count*size_of<u64>();
-    u64 counts=captures+words;
+GraphStorage allocate_storage(u64 units,u64 modules,handle heap) on cpu {
+    u64 jobs=units+modules;
+    u64 following=units*size_of<GraphRange>();
+    u64 waiting=following+jobs*size_of<GraphRange>();
+    u64 ready=waiting+jobs*8u64;
+    u64 captures=ready+jobs*8u64;
+    u64 contracts=captures+units*8u64;
+    u64 stages=contracts+units*8u64;
+    u64 counts=stages+modules*8u64;
     address memory=HeapAlloc(heap,0,counts+size_of<ScheduleCounts>());
     if (memory==address()) {
-        return GraphStorage(memory,memory,memory,memory,memory,memory,memory);
+        return GraphStorage(memory,memory,memory,memory,memory,memory,memory,memory,memory);
     }
-    return GraphStorage(memory,offset(memory,rows),offset(memory,waiting),
-        offset(memory,followers),offset(memory,ready),offset(memory,counts),offset(memory,captures));
+    return GraphStorage(memory,offset(memory,following),offset(memory,waiting),address(),
+        offset(memory,ready),offset(memory,counts),offset(memory,captures),offset(memory,contracts),offset(memory,stages));
 }
 
-GraphShape read_dependencies(GraphSource source,GraphInput input,address external_order) on cpu
+GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage output,address external_order) on cpu
     requires nonzero(source.row) requires nonzero(source.edge) {
     u64 unit=0u64;
     u64 at=0u64;
     u64 external_count=0u64;
     u64 entries=0u64;
+    u64 modules=0u64;
     while (unit<source.count) {
         GraphRow row=source.row(source.units,unit);
-        entries+=u64(row.object==0u64);
+        entries+=u64(row.kind==GraphUnitKind::Entry);
+        u64 contract=unit;
+        if (row.kind==GraphUnitKind::Module) {
+            contract=source.count+modules;
+            put_word(output.stages,modules,unit);
+            modules+=1u64;
+        }
+        put_word(output.contracts,unit,contract);
         unsafe_position<GraphUnit>(offset(input.units,unit*size_of<GraphUnit>()))=
-            GraphUnit(GraphRange(at,row.count),row.object);
+            GraphUnit(GraphRange(at,row.count),row.kind);
         u64 index=0u64;
         while (index<row.count) {
-            GraphEdge edge=source.edge(row.dependencies,index);
+            GraphEdge edge=row.kind==GraphUnitKind::Archive
+                ? GraphEdge(word(row.dependencies,index),0u64)
+                : source.edge(row.dependencies,index);
             put_edge(input,at,edge);
             if (edge.external!=0u64) {
                 put_word(external_order,external_count,at);
@@ -362,7 +375,10 @@ PlanStatus dependency_order(GraphInput input,Scratch work) on cpu {
                     put_visit(work.visits,top,Visit(visit.unit,visit.next+1u64));
                     if (edge.external==0u64) {
                         if (edge.index>=input.count) { return PlanStatus(OUT_OF_RANGE,edge.index); }
-                        if (unit_at(input,edge.index).object==0u64) { return PlanStatus(ENTRY_PROVIDER,edge.index); }
+                        GraphUnitKind kind=unit_at(input,edge.index).kind;
+                        if (kind==GraphUnitKind::Entry || kind==GraphUnitKind::Archive) {
+                            return PlanStatus(ENTRY_PROVIDER,edge.index);
+                        }
                         u64 state=word(work.states,edge.index);
                         if (state==1u64) { return PlanStatus(DEPENDENCY_CYCLE,edge.index); }
                         if (state==0u64) {
@@ -431,7 +447,13 @@ bool expand_providers(GraphInput input,GraphStorage output,Scratch work,handle h
     while (ordered<input.count) {
         u64 index=word(work.order,ordered);
         u64 stamp=index+1u64;
-        GraphRange direct=unit_at(input,index).dependencies;
+        GraphUnit row=unit_at(input,index);
+        if (row.kind==GraphUnitKind::Archive) {
+            put_range(output.providers,index,GraphRange(providers.count,0u64));
+            ordered+=1u64;
+            continue;
+        }
+        GraphRange direct=row.dependencies;
         u64 start=providers.count;
         u64 at=0u64;
         while (at<direct.count) {
@@ -458,91 +480,128 @@ bool expand_providers(GraphInput input,GraphStorage output,Scratch work,handle h
     return true;
 }
 
-u64 compact_direct_dependencies(GraphInput input, GraphStorage output, Scratch work) on cpu {
-    u64 index = 0u64;
-    u64 ready = 0u64;
-    while (index < input.count) {
-        // Provider expansion used stamps 1..count. This pass visits each edge once.
-        u64 stamp = input.count + index + 1u64;
-        GraphRange direct = unit_at(input, index).dependencies;
-        u64 count = 0u64;
-        u64 at = 0u64;
-        while (at < direct.count) {
-            GraphEdge edge = edge_at(input, direct.start + at);
-            if (edge.external == 0u64 && word(work.seen, edge.index) != stamp) {
-                put_word(work.seen, edge.index, stamp);
-                put_word(work.states, edge.index, word(work.states, edge.index) + 1u64);
+void compact_direct_dependencies(GraphInput input,address seen) on cpu {
+    u64 unit=0u64;
+    while (unit<input.count) {
+        address row=offset(input.units,unit*size_of<GraphUnit>());
+        GraphRange direct=unsafe_position<GraphUnit>(row).dependencies;
+        u64 count=0u64;
+        u64 at=0u64;
+        u64 stamp=input.count+unit+1u64;
+        while (at<direct.count) {
+            GraphEdge edge=edge_at(input,direct.start+at);
+            if (edge.external==0u64 && word(seen,edge.index)!=stamp) {
+                put_word(seen,edge.index,stamp);
                 put_edge(input,direct.start+count,edge);
-                count += 1u64;
+                count+=1u64;
             }
-            at += 1u64;
+            at+=1u64;
         }
-        put_word(output.waiting, index, count);
-        // Ascending unit indices form the scheduler's initial min-heap.
-        if (count == 0u64) {
-            put_word(output.ready, ready, index);
-            ready += 1u64;
-        }
-        index += 1u64;
+        unsafe_position<GraphUnit>(row).dependencies.count=count;
+        unit+=1u64;
     }
-    return ready;
 }
 
-void write_schedule(GraphInput input,GraphStorage output,Scratch work) on cpu {
-    // The traversal's state words now serve as incoming counts and write cursors.
+void record_link(address cursor,address followers,u64 producer,u64 consumer) on cpu {
+    u64 index=word(cursor,producer);
+    if (followers!=address()) { put_word(followers,index,consumer); }
+    put_word(cursor,producer,index+1u64);
+}
+
+void schedule_links(GraphInput input,GraphStorage output,Providers providers,address cursor,address followers) on cpu {
+    u64 unit=0u64;
+    while (unit<input.count) {
+        GraphUnit row=unit_at(input,unit);
+        u64 contract=word(output.contracts,unit);
+        u64 count=0u64;
+        if (row.kind==GraphUnitKind::Entry) {
+            // Entry assembly reads each original provider in the selected closure.
+            GraphRange ordered=range_at(output.providers,unit);
+            u64 at=0u64;
+            while (at<ordered.count) {
+                u64 producer=word(providers.ids,ordered.start+at);
+                if (producer<input.count) {
+                    record_link(cursor,followers,producer,unit);
+                    count+=1u64;
+                }
+                at+=1u64;
+            }
+        } else {
+            count=row.dependencies.count;
+            u64 at=0u64;
+            while (at<count) {
+                u64 producer=edge_at(input,row.dependencies.start+at).index;
+                u64 output_slot=row.kind==GraphUnitKind::Archive ? producer : word(output.contracts,producer);
+                record_link(cursor,followers,output_slot,contract);
+                at+=1u64;
+            }
+        }
+        put_word(output.waiting,contract,count);
+        if (contract!=unit) {
+            record_link(cursor,followers,contract,unit);
+            put_word(output.waiting,unit,1u64);
+        }
+        unit+=1u64;
+    }
+}
+
+bool write_schedule(GraphInput input,inout GraphStorage output,Scratch work,Providers providers,u64 jobs,handle heap) on cpu {
+    compact_direct_dependencies(input,work.seen);
     u64 index=0u64;
-    while (index<input.count) { put_word(work.states,index,0u64); index+=1u64; }
-    u64 ready=compact_direct_dependencies(input, output, work);
+    while (index<jobs) { put_word(work.states,index,0u64); index+=1u64; }
+    schedule_links(input,output,providers,work.states,address());
     u64 start=0u64;
+    u64 ready=0u64;
     index=0u64;
-    while (index<input.count) {
+    while (index<jobs) {
         u64 count=word(work.states,index);
         put_range(output.following,index,GraphRange(start,count));
         put_word(work.states,index,start);
         start+=count;
+        if (word(output.waiting,index)==0u64) {
+            put_word(output.ready,ready,index);
+            ready+=1u64;
+        }
         index+=1u64;
     }
-    index = 0u64;
-    while (index < input.count) {
-        GraphRange direct = unit_at(input, index).dependencies;
-        u64 count = word(output.waiting, index);
-        u64 at = 0u64;
-        while (at < count) {
-            u64 provider = edge_at(input, direct.start + at).index;
-            u64 cursor = word(work.states, provider);
-            put_word(output.followers, cursor, index);
-            put_word(work.states, provider, cursor + 1u64);
-            at += 1u64;
-        }
-        index += 1u64;
+    if (start!=0u64) {
+        output.followers=HeapAlloc(heap,0,start*8u64);
+        if (output.followers==address()) { return false; }
+        schedule_links(input,output,providers,work.states,output.followers);
     }
-    unsafe_position<ScheduleCounts>(output.counts)=ScheduleCounts(ready,input.count);
+    unsafe_position<ScheduleCounts>(output.counts)=ScheduleCounts(ready,jobs);
+    return true;
 }
 
 GraphPlan plan(GraphSource source) on cpu
     requires nonzero(source.row) requires nonzero(source.edge) {
     u64 edge_count=0u64;
+    u64 modules=0u64;
     u64 unit=0u64;
     while (unit<source.count) {
-        edge_count+=source.row(source.units,unit).count;
+        GraphRow row=source.row(source.units,unit);
+        edge_count+=row.count;
+        modules+=u64(row.kind==GraphUnitKind::Module);
         unit+=1u64;
     }
     handle heap=GetProcessHeap();
-    GraphStorage output=allocate_storage(source,edge_count,heap);
+    u64 jobs=source.count+modules;
+    GraphStorage output=allocate_storage(source.count,modules,heap);
     if (output.providers==address()) { return failure(ERROR_NOT_ENOUGH_MEMORY,0u64); }
 
     u64 stride=source.count*8u64;
     u64 unit_bytes=source.count*size_of<GraphUnit>();
     u64 edge_bytes=edge_count*size_of<GraphEdge>();
-    address memory=HeapAlloc(heap,8,stride*4u64+unit_bytes+edge_bytes);
+    u64 scratch=jobs*8u64+stride*3u64;
+    address memory=HeapAlloc(heap,8,scratch+unit_bytes+edge_bytes+edge_count*8u64);
     if (memory==address()) {
         HeapFree(heap,0,output.providers);
         return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
     }
-    GraphInput input=GraphInput(offset(memory,stride*4u64),offset(memory,stride*4u64+unit_bytes),source.count);
-    // The final follower table provides the ordering workspace until scheduling.
-    GraphShape shape=read_dependencies(source,input,output.followers);
-    Scratch work=Scratch(memory,offset(memory,stride),offset(memory,stride*2u64),address());
+    address external_order=offset(memory,scratch+unit_bytes+edge_bytes);
+    GraphInput input=GraphInput(offset(memory,scratch),offset(memory,scratch+unit_bytes),source.count);
+    GraphShape shape=read_dependencies(source,input,output,external_order);
+    Scratch work=Scratch(memory,offset(memory,jobs*8u64),offset(memory,jobs*8u64+stride),address());
     PlanStatus order=dependency_order(input,work);
     if (order.status!=0u64) {
         HeapFree(heap,0,memory);
@@ -551,13 +610,13 @@ GraphPlan plan(GraphSource source) on cpu
     }
 
     Providers providers=Providers(address(),0u64,0u64);
-    if (index_externals(input,output.followers,shape.external_edges,heap,providers)) {
+    if (index_externals(input,external_order,shape.external_edges,heap,providers)) {
         work.seen=HeapAlloc(heap,8,stride+providers.count*8u64);
-        if (work.seen!=address() && expand_providers(input,output,work,heap,providers)) {
-            write_schedule(input,output,work);
+        if (work.seen!=address() && expand_providers(input,output,work,heap,providers) &&
+            write_schedule(input,output,work,providers,jobs,heap)) {
             HeapFree(heap,0,work.seen);
             HeapFree(heap,0,memory);
-            return GraphPlan(providers.ids,providers.count,output,source.count,shape.entries,0u64,0u64,0u64);
+            return GraphPlan(providers.ids,providers.count,output,source.count,jobs,shape.entries,0u64,0u64,0u64);
         }
     }
     release_allocation(heap,work.seen);
@@ -567,10 +626,11 @@ GraphPlan plan(GraphSource source) on cpu
     return failure(ERROR_NOT_ENOUGH_MEMORY,0u64);
 }
 
-extern "C" void release_plan(address ids,address storage) on cpu {
+extern "C" void release_plan(address ids,GraphStorage storage) on cpu {
     handle heap=GetProcessHeap();
     release_allocation(heap,ids);
-    release_allocation(heap,storage);
+    release_allocation(heap,storage.followers);
+    release_allocation(heap,storage.providers);
 }
 
 struct PreparationStatus { u64 kind; u64 unit; u64 detail; };
@@ -618,28 +678,29 @@ extern "C" GraphPlan prepare_graph(GraphSource source,GraphPreparation host) on 
     PreparationStatus problem=prepare_units(source.count,host);
     if (problem.kind==0u64) {
         u64 index=0u64;
-        while (index<source.count && host.header(host.capture.context,index)) { index+=1u64; }
-        if (index==source.count) {
-            i32 status=capture_sources(address_of(graph),host.capture);
+        while (index<source.sources && host.header(host.capture.context,index)) { index+=1u64; }
+        if (index==source.sources) {
+            i32 status=capture_sources(address_of(graph),source.sources,host.capture);
             if (status==i32(0)) { return graph; }
             problem=PreparationStatus(SYSTEM_ERROR,0u64,u64(u32(status)));
         } else {
             problem=PreparationStatus(HOST_ERROR,index,0u64);
         }
     }
-    release_plan(graph.ids,graph.storage.providers);
+    release_plan(graph.ids,graph.storage);
     graph=failure(problem.kind,problem.unit);
     graph.detail=problem.detail;
     return graph;
 }
 
-extern "C" u32 run_graph(address owner,address context,u64 capacity,GraphOutput output,GraphJoin host) on cpu
+extern "C" u32 run_graph(address owner,address context,u64 capacity,handle done,GraphOutput output,GraphJoin host) on cpu
     requires nonzero(host.join) requires nonzero(host.drop_output) {
     GraphPlan graph=unsafe_position<GraphPlan>(owner);
     let storage=graph.storage;
-    WorkQueue queue=WorkQueue(storage.ready,storage.waiting,storage.following,storage.followers,storage.counts);
-    WorkState state=WorkState(queue,0u64,0u64,0xffffffffffffffffu64,output.slots,output.stride,output.error);
+    WorkQueue queue=WorkQueue(storage.ready,storage.waiting,storage.following,storage.followers,storage.counts,
+        storage.stages,graph.units);
+    WorkState state=WorkState(queue,0u64,0u64,0xffffffffffffffffu64,output.slots,output.stride,output.error,done);
     // The host's scoped worker operation returns after every borrower ends.
-    host.join(context,address_of(state),graph.units<capacity ? graph.units : capacity);
-    return finish_work(address_of(state),graph.units,host.drop_output);
+    host.join(context,address_of(state),graph.jobs<capacity ? graph.jobs : capacity);
+    return finish_work(address_of(state),graph.units,graph.jobs,host.drop_output);
 }

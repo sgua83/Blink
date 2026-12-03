@@ -79,10 +79,13 @@ enum ArtifactReuse { Missing, Retain, Refresh, Failed }
 #[allow(dead_code)] // The native producer sets the outcome after publication.
 enum BuiltArtifact { Fresh, Reused, Failed }
 
+#[repr(u32)]
+enum ArtifactGeneration { Prepared, Ready, Failed }
+
 #[repr(C)]
 struct ArtifactProduction {
     inspect: unsafe extern "C" fn(*mut c_void) -> ArtifactReuse,
-    compile: unsafe extern "C" fn(*mut c_void) -> bool,
+    compile: unsafe extern "C" fn(*mut c_void) -> ArtifactGeneration,
     publish: unsafe extern "C" fn(*mut c_void, bool) -> bool,
 }
 
@@ -146,9 +149,13 @@ where
         }
     }
 
-    unsafe extern "C" fn compile(context: *mut c_void) -> bool {
+    unsafe extern "C" fn compile(context: *mut c_void) -> ArtifactGeneration {
         let state = unsafe { &mut *context.cast::<Self>() };
-        state.result.write(state.generate.take().unwrap()(&mut state.context)).is_ok()
+        match state.result.write(state.generate.take().unwrap()(&mut state.context)) {
+            Ok(value) if value.publication.is_some() => ArtifactGeneration::Ready,
+            Ok(_) => ArtifactGeneration::Prepared,
+            Err(_) => ArtifactGeneration::Failed,
+        }
     }
 
     unsafe extern "C" fn publish(context: *mut c_void, generated: bool) -> bool {
@@ -156,11 +163,13 @@ where
         // B calls publish only for a successful generation or a changed relink.
         let result = unsafe { state.result.assume_init_read() }.and_then(|mut product| {
             let publication = product.publication.take().unwrap();
+            let data = publication.bytes.as_ref();
+            let identity = publication.identity.as_ref().map(ArtifactIdentity::bytes);
             if generated {
-                crate::file_bytes::create_dir_all(state.path.parent().unwrap())?;
+                publish_generation(state.path, state.replace_existing, data, identity)?;
+            } else {
+                publish(state.path, state.replace_existing, data, identity)?;
             }
-            publish(state.path, state.replace_existing, publication.bytes.as_ref(),
-                publication.identity.as_ref().map(ArtifactIdentity::bytes))?;
             Ok(product)
         });
         state.result.write(result).is_ok()
@@ -671,6 +680,11 @@ fn images(module: resource::Module, artifact: PathBuf, reused: bool) -> Compilat
         reused,
     }
 }
+fn publish_generation(path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>) -> Result<()> {
+    crate::file_bytes::create_dir_all(path.parent().unwrap())?;
+    publish(path, replace_existing, data, identity)
+}
+
 fn publish(path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = format!(".blink-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -709,12 +723,22 @@ impl Output {
         }
     }
 }
-struct Prepared<'a> {
+struct PreparedSource<'a> {
     path: PathBuf,
     root: PathBuf,
+    kind: UnitKind<'a>,
+}
+
+struct Prepared<'a> {
+    source: Option<PreparedSource<'a>>,
     artifact: PathBuf,
     replace_existing: bool,
-    kind: UnitKind<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct GraphRequests<'a, 'source> {
+    units: &'a [Unit<'source>],
+    archives: &'a [(&'source Path, &'source [usize])],
 }
 
 #[repr(C)]
@@ -748,11 +772,14 @@ struct CaptureSource {
     capture: unsafe extern "C" fn(*mut c_void, *const GraphPlan<'_>, usize, bool, ProviderNames) -> i32,
 }
 
+#[repr(u64)]
+enum GraphUnitKind { Entry, Object, Module, Archive }
+
 #[repr(C)]
 struct GraphRow {
     dependencies: *const c_void,
     count: usize,
-    object: usize,
+    kind: GraphUnitKind,
 }
 
 #[repr(C)]
@@ -765,17 +792,26 @@ struct GraphEdge {
 struct GraphSource<'object> {
     units: *const c_void,
     count: usize,
+    sources: usize,
     row: unsafe extern "C" fn(*const c_void, usize) -> GraphRow,
     edge: unsafe extern "C" fn(*const c_void, usize) -> GraphEdge,
     objects: PhantomData<&'object Object>,
 }
 
 unsafe extern "C" fn graph_row(units: *const c_void, index: usize) -> GraphRow {
-    let unit = unsafe { &*units.cast::<Unit<'_>>().add(index) };
+    let requests = unsafe { &*units.cast::<GraphRequests<'_, '_>>() };
+    let Some(unit) = requests.units.get(index) else {
+        let (_, members) = requests.archives[index - requests.units.len()];
+        return GraphRow { dependencies: members.as_ptr().cast(), count: members.len(), kind: GraphUnitKind::Archive };
+    };
     GraphRow {
         dependencies: unit.dependencies.as_ptr().cast(),
         count: unit.dependencies.len(),
-        object: usize::from(matches!(unit.kind, UnitKind::Object(_))),
+        kind: match unit.kind {
+            UnitKind::Entry { .. } => GraphUnitKind::Entry,
+            UnitKind::Object(ObjectKind::Module(_)) => GraphUnitKind::Module,
+            UnitKind::Object(_) => GraphUnitKind::Object,
+        },
     }
 }
 
@@ -787,6 +823,7 @@ unsafe extern "C" fn graph_edge(dependencies: *const c_void, index: usize) -> Gr
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct GraphStorage {
     providers: *const GraphRange,
     following: *const GraphRange,
@@ -795,6 +832,8 @@ struct GraphStorage {
     ready: *mut usize,
     counts: *mut ScheduleCounts,
     captures: *const usize,
+    contracts: *const usize,
+    stages: *const usize,
 }
 
 const OUT_OF_RANGE: u64 = 1;
@@ -807,6 +846,7 @@ struct GraphPlan<'object> {
     count: usize,
     storage: GraphStorage,
     units: usize,
+    jobs: usize,
     entries: usize,
     status: u64,
     unit: usize,
@@ -818,15 +858,16 @@ unsafe extern "C" {
     #[link_name = "bootstrap.build_graph::prepare_graph"]
     fn prepare_graph<'object>(source: GraphSource<'object>, host: GraphPreparation) -> GraphPlan<'object>;
     #[link_name = "bootstrap.build_graph::release_plan"]
-    fn release_dependency_plan(ids: *const usize, storage: *const GraphRange);
+    fn release_dependency_plan(ids: *const usize, storage: GraphStorage);
     #[link_name = "bootstrap.build_graph::lookup_capture_provider"]
     fn lookup_capture_provider(providers: ProviderNames, name: ByteField) -> usize;
     #[link_name = "bootstrap.build_schedule::run_worker"]
-    fn run_worker(owner: *mut c_void, context: *const c_void, error: *mut c_void, host: WorkHost);
+    fn run_worker(owner: *mut c_void, context: *const c_void, error: *mut c_void,
+        semaphore: *mut c_void, host: WorkHost);
     #[link_name = "bootstrap.build_schedule::fail_worker_start"]
     fn fail_worker_start(owner: *mut c_void, error: *mut c_void, host: WorkHost);
     #[link_name = "bootstrap.build_graph::run_graph"]
-    fn run_graph(owner: &GraphPlan<'_>, context: *const c_void, capacity: usize,
+    fn run_graph(owner: &GraphPlan<'_>, context: *const c_void, capacity: usize, done: *mut c_void,
         output: GraphOutput, host: GraphJoin) -> u32;
 }
 
@@ -863,6 +904,18 @@ impl<'object> GraphPlan<'object> {
         row.slice(ids).iter().copied().map(move |id| self.provider(id))
     }
 
+    fn contract(&self, unit: usize) -> usize {
+        // The B planner initialized one contract position for every original unit.
+        unsafe { *self.storage.contracts.add(unit) }
+    }
+
+    fn original_unit(&self, job: usize) -> usize {
+        if job < self.units { job } else {
+            // Extra jobs are the B planner's native-module contract jobs.
+            unsafe { *self.storage.stages.add(job - self.units) }
+        }
+    }
+
     fn capture_index(&self, unit: usize) -> usize {
         // Workers start after B has assigned the final indices for all units.
         let indices = unsafe { std::slice::from_raw_parts(self.storage.captures, self.units) };
@@ -872,7 +925,7 @@ impl<'object> GraphPlan<'object> {
 
 impl Drop for GraphPlan<'_> {
     fn drop(&mut self) {
-        unsafe { release_dependency_plan(self.ids, self.storage.providers); }
+        unsafe { release_dependency_plan(self.ids, self.storage); }
     }
 }
 
@@ -895,10 +948,10 @@ fn check_graph(plan: &GraphPlan<'_>, capture: &GraphCapture<'_, '_>) -> Result<(
             return Err(std::io::Error::other(format!("构建单元引用越界：{index}")).into());
         }
         DEPENDENCY_CYCLE => {
-            return Err(format!("构建依赖形成循环：单元{index} {}", capture.units[index].path.display()).into());
+            return Err(format!("构建依赖形成循环：单元{index} {}", capture.requests.units[index].path.display()).into());
         }
         ENTRY_PROVIDER => {
-            return Err(format!("单元{index}的入口映像不是COFF模块提供者").into());
+            return Err(format!("单元{index}不提供COFF对象").into());
         }
         DESTINATION_NAME => return Err(io::Error::new(ErrorKind::InvalidInput, "产物路径缺少文件名").into()),
         DESTINATION_CONFLICT => return Err(format!("构建图单元 {} 与 {index} 使用同一产物路径：{}",
@@ -922,7 +975,7 @@ struct GraphJoin {
 
 #[repr(C)]
 struct WorkHost {
-    execute: unsafe extern "C" fn(*const c_void, usize, *const c_void, *mut c_void, *mut c_void) -> u32,
+    execute: unsafe extern "C" fn(*const c_void, usize, *const c_void, *mut c_void, *mut c_void, *mut c_void) -> u32,
     move_error: unsafe extern "C" fn(*mut c_void, *mut c_void),
     drop_error: unsafe extern "C" fn(*mut c_void),
     system_error: unsafe extern "C" fn(*mut c_void, u32),
@@ -934,59 +987,121 @@ struct GraphExecution<'graph, 'source> {
     compiler: &'graph Compiler,
     prepared: &'graph [Prepared<'source>],
     inputs: &'graph [Inputs],
+    archives: &'graph [(&'source Path, &'source [usize])],
     plan: GraphPlan<'source>,
+    semaphore: *mut c_void,
 }
 
 // Blink synchronizes the scheduling rows and result publication. Rust only
 // reads the plan's frozen provider and capture indices during execution.
 unsafe impl Sync for GraphExecution<'_, '_> {}
 
-struct Published(*const Output);
+enum GraphValue {
+    Output(Output),
+    Module(Box<object::ModuleEmission>),
+    Archive,
+}
 
-// A worker sees a provider only after Blink has published it. The graph owns
-// that immutable slot until all scoped workers have returned.
+impl GraphValue {
+    fn into_output(self) -> Output {
+        match self { Self::Output(value) => value, Self::Module(_) | Self::Archive => unreachable!() }
+    }
+}
+
+struct Published(*const GraphValue);
+
+// B publishes a slot before any dependent work starts and keeps it until join.
 unsafe impl Sync for Published {}
 
 impl Published {
-    fn object(&self, index: usize) -> &Object {
-        let output = unsafe { &*self.0.add(index) };
-        match output {
-            Output::Object(value) => &value.object,
-            Output::Entry(_) => unsafe { std::hint::unreachable_unchecked() },
+    fn get(&self, index: usize) -> &GraphValue {
+        unsafe { &*self.0.add(index) }
+    }
+
+    fn object(&self, index: usize) -> &Arc<ObjectCompilation> {
+        match self.get(index) {
+            GraphValue::Output(Output::Object(value)) => value,
+            _ => unreachable!(),
+        }
+    }
+
+    fn import_into(&self, index: usize, imports: &mut crate::module::Imports) -> crate::codec::Result<()> {
+        match self.get(index) {
+            GraphValue::Module(emission) => emission.contract.import_into(imports),
+            GraphValue::Output(Output::Object(value)) => imports.object(&value.object),
+            GraphValue::Output(Output::Entry(_)) | GraphValue::Archive => unreachable!(),
         }
     }
 }
 
 impl GraphExecution<'_, '_> {
-    fn compile(&self, index: usize, published: &Published) -> Result<Output> {
+    fn compile(&self, worker: &crate::compiler::Worker, job: usize, published: &Published) -> Result<GraphValue> {
+        let index = self.plan.original_unit(job);
         let unit = &self.prepared[index];
+        let Some(source) = &unit.source else {
+            let (_, members) = self.archives[index - (self.prepared.len() - self.archives.len())];
+            let files: Vec<_> = members.iter().map(|&member| &published.object(member).artifact).collect();
+            crate::linker::host_archive(&files, &unit.artifact).map_err(|error| io::Error::other(error.to_string()))?;
+            return Ok(GraphValue::Archive);
+        };
+        let contract = self.plan.contract(index);
         let inputs = &self.inputs[self.plan.capture_index(index)];
         let artifact = Artifact { path: &unit.artifact, replace_existing: unit.replace_existing };
-        self.compiler.execute(|worker| {
-            let providers = self.plan.dependencies(index).map(|dependency| match dependency {
-                Dependency::Unit(id) => published.object(id),
-                Dependency::Object(object) => object,
-            });
-            match unit.kind {
-                UnitKind::Object(kind) => object::compile(worker, &unit.path, &unit.root,
-                    providers, kind, artifact, Some(inputs))
-                    .map(|value| Output::Object(Arc::new(value))),
-                UnitKind::Entry { entry, target } => compile_in(worker, &unit.path, &unit.root,
-                    entry, target, EntryOutput::Artifact(artifact), Vec::new(), providers,
-                    Some(inputs), inputs.entry_checks()).map(Output::Entry),
+        match source.kind {
+            UnitKind::Object(_) if job != contract => {
+                let object = match published.get(contract) {
+                    // B schedules only one object producer for this contract slot.
+                    GraphValue::Module(emission) => Arc::new(unsafe { emission.emit(worker) }?),
+                    GraphValue::Output(Output::Object(value)) => value.clone(),
+                    GraphValue::Output(Output::Entry(_)) | GraphValue::Archive => unreachable!(),
+                };
+                Ok(GraphValue::Output(Output::Object(object)))
             }
-        }).map_err(|error| match error {
-            crate::parallel::Error::Work(error) => error,
-            crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
-        })
+            UnitKind::Object(kind) => {
+                let import = || {
+                    let mut imports = crate::module::Imports::default();
+                    for provider in self.plan.dependencies(index) {
+                        match provider {
+                            Dependency::Unit(id) => published.import_into(self.plan.contract(id), &mut imports)?,
+                            Dependency::Object(value) => imports.object(value)?,
+                        }
+                    }
+                    Ok(imports)
+                };
+                match object::prepare_importing(worker, &source.path, &source.root, kind, artifact, Some(inputs), import)? {
+                    object::PreparedObject::Built(value) => Ok(GraphValue::Output(Output::Object(Arc::new(value)))),
+                    object::PreparedObject::Module(module) => Ok(GraphValue::Module(module)),
+                }
+            }
+            UnitKind::Entry { entry, target } => {
+                let providers = self.plan.dependencies(index).map(|dependency| match dependency {
+                    Dependency::Unit(id) => &published.object(id).object,
+                    Dependency::Object(object) => object,
+                });
+                compile_in(worker, &source.path, &source.root, entry, target, EntryOutput::Artifact(artifact),
+                    Vec::new(), providers, Some(inputs), inputs.entry_checks())
+                    .map(|value| GraphValue::Output(Output::Entry(value)))
+            }
+        }
     }
 }
 
 unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, outputs: *const c_void,
-    output: *mut c_void, error: *mut c_void) -> u32 {
+    output: *mut c_void, error: *mut c_void, semaphore: *mut c_void) -> u32 {
     let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
-    match graph.compile(index, &Published(outputs.cast())) {
-        Ok(value) => { unsafe { output.cast::<Output>().write(value) }; 1 }
+    let published = Published(outputs.cast());
+    let result = if semaphore.is_null() {
+        graph.compiler.execute(|worker| graph.compile(worker, index, &published))
+            .map_err(|error| match error {
+                crate::parallel::Error::Work(error) => error,
+                crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
+            })
+    } else {
+        let worker = unsafe { graph.compiler.inherited_worker(semaphore) };
+        graph.compile(&worker, index, &published)
+    };
+    match result {
+        Ok(value) => { unsafe { output.cast::<GraphValue>().write(value) }; 1 }
         Err(value) => { unsafe { error.cast::<GraphError>().write(value) }; 0 }
     }
 }
@@ -1004,7 +1119,7 @@ unsafe extern "C" fn system_error(error: *mut c_void, status: u32) {
 }
 
 unsafe extern "C" fn drop_output(output: *mut c_void) {
-    unsafe { ptr::drop_in_place(output.cast::<Output>()) };
+    unsafe { ptr::drop_in_place(output.cast::<GraphValue>()) };
 }
 
 #[repr(C)]
@@ -1022,7 +1137,7 @@ struct GraphPreparation {
 }
 
 struct GraphCapture<'graph, 'source> {
-    units: &'graph [Unit<'source>],
+    requests: GraphRequests<'graph, 'source>,
     prepared: Vec<Prepared<'source>>,
     artifact_units: Vec<u16>,
     headers: Vec<Arc<crate::syntax::Module>>,
@@ -1033,16 +1148,21 @@ struct GraphCapture<'graph, 'source> {
 
 impl<'source> GraphCapture<'_, 'source> {
     fn prepare(&mut self, index: usize, multiple: bool) -> Result<PreparedPath> {
-        let unit = &self.units[index];
-        let header = source_path::canonicalize(&source_path::with_extension(unit.path, u16::from(b'h')))?;
-        let extension: Vec<_> = unit.path.extension().unwrap_or_else(|| OsStr::new("b")).encode_wide().collect();
-        let path = source_path::with_extension_units(&header, &extension);
-        let root = source_path::canonicalize(unit.root)?;
-        let output = source_path::absolute(unit.output)?;
-        let artifact = match unit.kind {
-            UnitKind::Object(_) => output,
-            UnitKind::Entry { entry, target } =>
-                entry_artifact(&path, &root, entry, entry_backend(target)?, &output),
+        let (source, artifact) = match self.requests.units.get(index) {
+            Some(unit) => {
+                let header = source_path::canonicalize(&source_path::with_extension(unit.path, u16::from(b'h')))?;
+                let extension: Vec<_> = unit.path.extension().unwrap_or_else(|| OsStr::new("b")).encode_wide().collect();
+                let path = source_path::with_extension_units(&header, &extension);
+                let root = source_path::canonicalize(unit.root)?;
+                let output = source_path::absolute(unit.output)?;
+                let artifact = match unit.kind {
+                    UnitKind::Object(_) => output,
+                    UnitKind::Entry { entry, target } =>
+                        entry_artifact(&path, &root, entry, entry_backend(target)?, &output),
+                };
+                (Some(PreparedSource { path, root, kind: unit.kind }), artifact)
+            }
+            None => (None, source_path::absolute(self.requests.archives[index - self.requests.units.len()].0)?),
         };
         let (data, units) = if multiple {
             self.artifact_units = source_path::path_units(artifact.as_os_str())?;
@@ -1050,7 +1170,7 @@ impl<'source> GraphCapture<'_, 'source> {
         } else {
             (ptr::null(), 0)
         };
-        self.prepared.push(Prepared { path, root, artifact, replace_existing: false, kind: unit.kind });
+        self.prepared.push(Prepared { source, artifact, replace_existing: false });
         Ok(PreparedPath { data, units, replace: &mut self.prepared[index].replace_existing })
     }
 }
@@ -1068,7 +1188,8 @@ unsafe extern "C" fn prepare_graph_unit(context: *mut c_void, index: usize, mult
 
 unsafe extern "C" fn prepare_graph_header(context: *mut c_void, index: usize) -> bool {
     let capture = unsafe { &mut *context.cast::<GraphCapture<'_, '_>>() };
-    match capture.capture.header(&capture.prepared[index].path) {
+    let unit = capture.prepared[index].source.as_ref().unwrap();
+    match capture.capture.header(&unit.path) {
         Ok(header) => { capture.headers.push(header); true }
         Err(error) => { capture.error = Err(error.into()); false }
     }
@@ -1102,7 +1223,7 @@ impl ProviderBindings<'_, '_> {
 
 unsafe extern "C" fn capture_key(context: *mut c_void, index: usize, key: *mut CapturePath) -> bool {
     let state = unsafe { &*context.cast::<GraphCapture<'_, '_>>() };
-    let unit = &state.prepared[index];
+    let Some(unit) = &state.prepared[index].source else { return false; };
     if !matches!(unit.kind, UnitKind::Entry { .. }) { return false; }
     unsafe { key.write(CapturePath {
         path: unit.path.as_os_str().as_encoded_bytes().into(),
@@ -1123,7 +1244,7 @@ unsafe extern "C" fn capture_provider_name(context: *const c_void, plan: *const 
 unsafe extern "C" fn capture_unit(context: *mut c_void, plan: *const GraphPlan<'_>, index: usize,
     shared: bool, names: ProviderNames) -> i32 {
     let state = unsafe { &mut *context.cast::<GraphCapture<'_, '_>>() };
-    let unit = &state.prepared[index];
+    let unit = state.prepared[index].source.as_ref().unwrap();
     let providers = ProviderBindings { names, plan: unsafe { &*plan }, headers: &state.headers };
     let requests = match unit.kind {
         UnitKind::Object(ObjectKind::Module(requests)) => requests,
@@ -1145,25 +1266,25 @@ struct GraphWorkers<'a, 'graph, 'source> {
 unsafe impl Sync for GraphWorkers<'_, '_, '_> {}
 
 impl GraphWorkers<'_, '_, '_> {
-    fn run(&self) {
+    fn run(&self, semaphore: *mut c_void) {
         let mut error = MaybeUninit::<GraphError>::uninit();
-        unsafe { run_worker(self.state, ptr::from_ref(self.graph).cast(), error.as_mut_ptr().cast(), WORK_HOST) };
+        unsafe { run_worker(self.state, ptr::from_ref(self.graph).cast(), error.as_mut_ptr().cast(), semaphore, WORK_HOST) };
     }
 }
 
 unsafe extern "C" fn join_graph(context: *const c_void, state: *mut c_void, workers: usize) {
     let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
     let workers_state = GraphWorkers { graph, state };
-    let work = || workers_state.run();
+    let helper = || workers_state.run(workers_state.graph.semaphore);
     thread::scope(|scope| {
         for _ in 1..workers {
-            if let Err(error) = thread::Builder::new().spawn_scoped(scope, &work) {
+            if let Err(error) = thread::Builder::new().spawn_scoped(scope, &helper) {
                 let mut error = MaybeUninit::new(Box::new(error) as GraphError);
                 unsafe { fail_worker_start(state, error.as_mut_ptr().cast(), WORK_HOST) };
                 break;
             }
         }
-        work();
+        workers_state.run(ptr::null_mut());
     });
 }
 
@@ -1173,15 +1294,27 @@ pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
 
 impl Compiler {
     pub fn build_graph(&self, units: &[Unit<'_>]) -> Result<Vec<Output>> {
-        if units.is_empty() { return Ok(Vec::new()); }
+        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[] })?;
+        Ok(outputs.into_iter().map(GraphValue::into_output).collect())
+    }
+
+    #[doc(hidden)]
+    pub fn build_bootstrap(&self, units: &[Unit<'_>], archives: &[(&Path, &[usize])]) -> Result<()> {
+        self.build_graph_requests(GraphRequests { units, archives }).map(drop)
+    }
+
+    fn build_graph_requests(&self, requests: GraphRequests<'_, '_>) -> Result<Vec<GraphValue>> {
+        let sources = requests.units.len();
+        let count = sources + requests.archives.len();
+        if count == 0 { return Ok(Vec::new()); }
         let (prepared, inputs, plan) = self.execute(|_| {
             let mut capture = GraphCapture {
-                units, prepared: Vec::with_capacity(units.len()), artifact_units: Vec::new(),
-                headers: Vec::with_capacity(units.len()), capture: Capture::default(),
+                requests, prepared: Vec::with_capacity(count), artifact_units: Vec::new(),
+                headers: Vec::with_capacity(sources), capture: Capture::default(),
                 captured: Vec::new(), error: Ok(()),
             };
             let plan = unsafe { prepare_graph(GraphSource {
-                units: units.as_ptr().cast(), count: units.len(), row: graph_row,
+                units: ptr::from_ref(&requests).cast(), count, sources, row: graph_row,
                 edge: graph_edge, objects: PhantomData,
             }, GraphPreparation {
                 capture: CaptureSource {
@@ -1198,18 +1331,27 @@ impl Compiler {
             crate::parallel::Error::Work(error) => error,
             crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
         })?;
-        let mut outputs = Vec::<Output>::with_capacity(units.len());
+        let mut outputs = Vec::<GraphValue>::with_capacity(plan.jobs);
         let mut error = MaybeUninit::<GraphError>::uninit();
-        let graph = GraphExecution { compiler: self, prepared: &prepared, inputs: &inputs, plan };
-        let output = GraphOutput {
-            slots: outputs.as_mut_ptr().cast(), stride: size_of::<Output>(), error: error.as_mut_ptr().cast(),
+        let shared = self.shared_batch()?;
+        let (capacity, done, semaphore) = match shared.as_ref() {
+            Some(batch) => {
+                let (done, semaphore) = batch.handles();
+                (thread::available_parallelism()?.get(), done, semaphore)
+            }
+            None => (self.workers(), ptr::null_mut(), ptr::null_mut()),
         };
-        let failed = unsafe { run_graph(&graph.plan, ptr::from_ref(&graph).cast(), self.workers(),
+        let graph = GraphExecution { compiler: self, prepared: &prepared, inputs: &inputs,
+            archives: requests.archives, plan, semaphore };
+        let output = GraphOutput {
+            slots: outputs.as_mut_ptr().cast(), stride: size_of::<GraphValue>(), error: error.as_mut_ptr().cast(),
+        };
+        let failed = unsafe { run_graph(&graph.plan, ptr::from_ref(&graph).cast(), capacity, done,
             output, GraphJoin { join: join_graph, drop_output },
         ) };
         if failed != 0 { return Err(unsafe { error.assume_init() }); }
         // The successful schedule published each final slot exactly once.
-        unsafe { outputs.set_len(units.len()) };
+        unsafe { outputs.set_len(count) };
         Ok(outputs)
     }
 }

@@ -3,28 +3,30 @@ import bootstrap.names;
 import bootstrap.build_schedule;
 
 struct GraphRange { u64 start; u64 count; };
-struct GraphRow { address dependencies; u64 count; u64 object; };
+enum GraphUnitKind : u64 { Entry=0u64; Object=1u64; Module=2u64; Archive=3u64; };
+struct GraphRow { address dependencies; u64 count; GraphUnitKind kind; };
 // An external edge's input index is the identity of its borrowed Object.
 struct GraphEdge { u64 index; u64 external; };
 
 struct GraphSource {
     address units;
     u64 count;
+    u64 sources;
     cfn<GraphRow,address,u64> row;
     cfn<GraphEdge,address,u64> edge;
 };
 struct GraphStorage {
     address providers; address following; address waiting; address followers;
-    address ready; address counts; address captures;
+    address ready; address counts; address captures; address contracts; address stages;
 };
 
 // The allocation starts with borrowed external identities. Provider IDs below
 // the unit count name units, and the remaining IDs index that prefix.
 struct GraphPlan {
     address ids; u64 count; GraphStorage storage;
-    u64 units; u64 entries; u64 status; u64 unit; u64 detail;
+    u64 units; u64 jobs; u64 entries; u64 status; u64 unit; u64 detail;
 };
-extern "C" void release_plan(address ids,address storage) on cpu;
+extern "C" void release_plan(address ids,GraphStorage storage) on cpu;
 
 enum DestinationKind : u32 { Available=0; MissingName=1; Conflict=2; SystemError=3; };
 struct DestinationRegistration {
@@ -64,9 +66,11 @@ extern "C" u64 lookup_capture_provider(ProviderNames providers,NameBytes name) o
 enum ArtifactReuse : u32 { Missing = 0; Retain = 1; Refresh = 2; Failed = 3; };
 enum BuiltArtifact : u32 { Fresh = 0; Reused = 1; Failed = 2; };
 
+enum ArtifactGeneration : u32 { Prepared = 0; Ready = 1; Failed = 2; };
+
 struct ArtifactProduction {
     cfn<ArtifactReuse,address> cached;
-    cfn<bool,address> generate;
+    cfn<ArtifactGeneration,address> generate;
     cfn<bool,address,bool> publish;
 };
 
@@ -75,5 +79,5 @@ extern "C" BuiltArtifact build_artifact(address context,bool replace,ArtifactPro
 
 struct GraphOutput { address slots; u64 stride; address error; };
 struct GraphJoin { cfn<void,address,address,u64> join; cfn<void,address> drop_output; };
-extern "C" u32 run_graph(address owner,address context,u64 capacity,GraphOutput output,GraphJoin host) on cpu
+extern "C" u32 run_graph(address owner,address context,u64 capacity,handle done,GraphOutput output,GraphJoin host) on cpu
     requires nonzero(host.join) requires nonzero(host.drop_output);

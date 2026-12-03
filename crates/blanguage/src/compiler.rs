@@ -215,8 +215,13 @@ pub(crate) struct SharedBatch<'a> {
 
 #[cfg(feature = "compiler")]
 impl SharedBatch<'_> {
+    pub(crate) fn handles(&self) -> (*mut c_void, *mut c_void) {
+        (self.done.0.as_ptr(), self.semaphore.0.as_ptr())
+    }
+
     fn scope(&self) -> parallel::BatchScope {
-        parallel::BatchScope { local: 0, done: self.done.0.as_ptr(), semaphore: self.semaphore.0.as_ptr() }
+        let (done, semaphore) = self.handles();
+        parallel::BatchScope { local: 0, done, semaphore }
     }
 }
 
@@ -407,6 +412,11 @@ impl Compiler {
     fn worker(&self, slot: usize) -> Worker {
         self.with_lease(CpuLease::Local(slot))
     }
+    #[cfg(feature = "compiler")]
+    pub(crate) unsafe fn inherited_worker(&self, semaphore: *mut c_void) -> Worker {
+        // The caller transfers one acquired permit from this compiler's inherited semaphore.
+        self.with_lease(CpuLease::Shared(semaphore))
+    }
     pub(crate) fn try_worker(&self) -> Option<Worker> {
         self.resources.local.try_take().map(|slot| self.worker(slot))
     }
@@ -511,7 +521,7 @@ fn bind(_: AssignedProcessor) -> io::Result<()> {
 
 #[cfg(feature = "compiler")]
 pub(crate) mod parallel {
-    use super::{CpuLease, Worker};
+    use super::Worker;
     use std::{ffi::c_void, fmt, io, mem::size_of, ptr, sync::Mutex, thread};
 
     struct StopOnUnwind<F: Fn()>(F);
@@ -784,7 +794,7 @@ pub(crate) mod parallel {
                             queue,
                             error: None,
                             spawn: |semaphore| {
-                                let executing = compiler.with_lease(CpuLease::Shared(semaphore));
+                                let executing = unsafe { compiler.inherited_worker(semaphore) };
                                 helpers.push(thread::Builder::new().spawn_scoped(scope, move || worker(&executing))?);
                                 Ok(true)
                             },

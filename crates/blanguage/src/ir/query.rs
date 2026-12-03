@@ -1482,12 +1482,12 @@ unsafe extern "C" fn visit(value: Value, out: *mut String, name: Text, named: u3
         #[cfg(feature = "compiler")]
         List::ModuleImports => {
             let module = unsafe { value.get::<crate::module::Module>() };
-            visit_items(consumer, module.imports.keys(), |name| Value::text(name))
+            visit_items(consumer, module.contract.imports.keys(), |name| Value::text(name))
         }
         #[cfg(feature = "compiler")]
         List::ModuleExports => {
             let module = unsafe { value.get::<crate::module::Module>() };
-            visit_items(consumer, module.exports.keys(), |name| Value::text(name))
+            visit_items(consumer, module.contract.exports.keys(), |name| Value::text(name))
         }
     }
 }
@@ -2586,11 +2586,11 @@ fn describe_module(value: &crate::module::Module) -> Row {
     Row::new(
         Shape::Module,
         [
-            Value::text(&v.name),
-            Value::list(&v.functions),
+            Value::text(v.name()),
+            Value::list(&v.code.functions),
             Value::iterator(List::ModuleImports, v),
             Value::iterator(List::ModuleExports, v),
-            v.resources
+            v.code.resources
                 .as_ref()
                 .map_or(Value::NULL, |item| Value::node(item)),
         ],
@@ -3451,6 +3451,6 @@ impl crate::module::Module {
         report(Value::node(self))
     }
     pub fn function_ir_json(&self, name: &str) -> Option<String> {
-        named_report(&self.functions, name)
+        named_report(&self.code.functions, name)
     }
 }

@@ -68,7 +68,7 @@ extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHo
 
 enum CompileCommand:u32 {
     Unknown=0; Version=1; Help=2; Inputs=3; X64=4; Image=5; Code=6; Spirv=7;
-    Layout=8; Ir=9; Object=10; Check=11; Build=12;
+    Layout=8; Ir=9; Object=10; Check=11; Build=12; BootstrapBuild=13;
 };
 
 enum CompileError:u32 {
@@ -82,6 +82,7 @@ enum CompileError:u32 {
     LayoutUsage=35; LayoutOption=36; X64Usage=37; X64Option=38;
     X64Repeated=39; ImageUsage=40; SpirvUsage=41;
     X64RangeStart=42; X64RangeOverflow=43; X64RangeOutside=44;
+    BootstrapUsage=45;
 };
 
 struct CompileDiagnosticHost {
@@ -207,6 +208,7 @@ struct CompileDispatchHost {
     cfn<void,address,address,address> typed_query;
     cfn<void,address,address,address> object;
     cfn<void,address,address,address> program_command;
+    cfn<void,address,address,address> bootstrap_build;
 };
 
 // Arguments and operand storage belong to the caller for the synchronous command.
@@ -216,7 +218,19 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
     requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
-    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command);
+    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
+    requires nonzero(host.bootstrap_build);
+
+struct BootstrapBytes { address data; u64 count; };
+struct BootstrapPlanHost {
+    address context;
+    cfn<void,address,BootstrapBytes,BootstrapBytes,BootstrapBytes,BootstrapBytes> module;
+    cfn<u32,address,BootstrapBytes> instance;
+    cfn<void,address,BootstrapBytes,BootstrapBytes> archive;
+};
+enum BootstrapPlanResult:u32 { Complete=0; Invalid=1; Instance=2; };
+extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
+    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.archive);
 
 enum ProgramRequest:u32 { Check=0; All=1; Entry=2; };
 struct ProgramResults { u64 count; u32 generics; u32 success; };

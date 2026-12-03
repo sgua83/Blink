@@ -3065,18 +3065,19 @@ pub(crate) async fn compile_module(
     let resources = application::module_resources(&mut functions, finalized.resources);
     Ok(crate::module::Module {
         compiler: world.worker.compiler().clone(),
-        name: entry.into(),
-        header: world.modules[entry].interface.source.text.clone(),
-        requirements: Arc::new(world
-            .functions
-            .iter()
-            .filter(|(_, d)| d.module == entry && d.public)
-            .map(|(name, d)| (name.to_owned(), d.execution))
-            .collect()),
-        functions,
-        imports: finalized.imports,
-        exports: finalized.exports,
-        resources,
+        contract: crate::module::ModuleContract {
+            name: entry.into(),
+            header: world.modules[entry].interface.source.text.clone(),
+            requirements: Arc::new(world
+                .functions
+                .iter()
+                .filter(|(_, d)| d.module == entry && d.public)
+                .map(|(name, d)| (name.to_owned(), d.execution))
+                .collect()),
+            imports: finalized.imports,
+            exports: finalized.exports,
+        },
+        code: crate::module::ModuleCode { functions, resources },
     })
 }
 

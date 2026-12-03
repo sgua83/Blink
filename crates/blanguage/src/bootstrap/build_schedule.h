@@ -8,6 +8,8 @@ struct WorkQueue {
  address following;
  address followers;
  address counts;
+ address stages;
+ u64 units;
 };
 struct WorkState {
  WorkQueue queue;
@@ -17,20 +19,21 @@ struct WorkState {
  address outputs;
  u64 stride;
  address error;
+ handle done;
 };
 struct WorkHost {
- cfn<u32,address,u64,address,address,address> execute;
+ cfn<u32,address,u64,address,address,address,handle> execute;
  cfn<void,address,address> move_error;
  cfn<void,address> drop_error;
  cfn<void,address,u32> system_error;
 };
 
-extern "C" void run_worker(address owner,address context,address error,WorkHost host) on cpu
+extern "C" void run_worker(address owner,address context,address error,handle semaphore,WorkHost host) on cpu
  requires nonzero(host.execute) requires nonzero(host.move_error)
  requires nonzero(host.drop_error) requires nonzero(host.system_error);
 extern "C" void fail_worker_start(address owner,address error,WorkHost host) on cpu
  requires nonzero(host.move_error) requires nonzero(host.drop_error);
-extern "C" u32 finish_work(address owner,u64 units,cfn<void,address> drop_output) on cpu
+extern "C" u32 finish_work(address owner,u64 units,u64 jobs,cfn<void,address> drop_output) on cpu
  requires nonzero(drop_output);
 
 // The worker batch borrows the ranges until all claimed stages finish.

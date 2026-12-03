@@ -19,7 +19,6 @@ void put_word(address data,u64 index,u64 value) on cpu {
     unsafe_position<u64>(offset(data,index*8u64))=value;
 }
 u64 take_ready(address ready,inout u64 count) on cpu {
-    if (count==0u64) { return 0xffffffffffffffffu64; }
     u64 unit=word(ready,0u64);
     count-=1u64;
     u64 last=word(ready,count);
@@ -80,17 +79,28 @@ void retain_failure(address owner,u64 rank,address error,WorkHost host) on cpu
     }
 }
 
+bool work_pending(address owner) on cpu {
+    let counts=unsafe_position<WorkState>(owner).queue.counts;
+    return unsafe_position<WorkState>(owner).failure==NO_UNIT
+        && unsafe_position<ScheduleCounts>(counts).unfinished!=0u64;
+}
+
+void notify_work(address owner) on cpu {
+    WakeAllConditionVariable(address_of(unsafe_position<WorkState>(owner).changed));
+    let done=unsafe_position<WorkState>(owner).done;
+    if (done!=unsafe_handle(0u64) && !work_pending(owner)) { finish_jobserver_batch(done); }
+}
+
 extern "C" void fail_worker_start(address owner,address error,WorkHost host) on cpu
  requires nonzero(host.move_error) requires nonzero(host.drop_error) {
     let lock=address_of(unsafe_position<WorkState>(owner).lock);
-    let changed=address_of(unsafe_position<WorkState>(owner).changed);
     AcquireSRWLockExclusive(lock);
     retain_failure(owner,0u64,error,host);
-    WakeAllConditionVariable(changed);
+    notify_work(owner);
     ReleaseSRWLockExclusive(lock);
 }
 
-extern "C" void run_worker(address owner,address context,address error,WorkHost host) on cpu
+extern "C" void run_worker(address owner,address context,address error,handle semaphore,WorkHost host) on cpu
  requires nonzero(host.execute) requires nonzero(host.move_error)
  requires nonzero(host.drop_error) requires nonzero(host.system_error) {
     let lock=address_of(unsafe_position<WorkState>(owner).lock);
@@ -98,48 +108,66 @@ extern "C" void run_worker(address owner,address context,address error,WorkHost 
     let queue=unsafe_position<WorkState>(owner).queue;
     let outputs=unsafe_position<WorkState>(owner).outputs;
     let stride=unsafe_position<WorkState>(owner).stride;
+    let done=unsafe_position<WorkState>(owner).done;
 
     AcquireSRWLockExclusive(lock);
-    while (unsafe_position<WorkState>(owner).failure==NO_UNIT &&
-           unsafe_position<ScheduleCounts>(queue.counts).unfinished!=0u64) {
-        let index=take_ready(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready);
-        if (index==NO_UNIT) {
+    while (work_pending(owner)) {
+        if (unsafe_position<ScheduleCounts>(queue.counts).ready==0u64) {
             if (SleepConditionVariableSRW(changed,lock,INFINITE,0)==0) {
                 host.system_error(error,GetLastError());
                 retain_failure(owner,0u64,error,host);
-                WakeAllConditionVariable(changed);
+                notify_work(owner);
             }
-        } else {
-            ReleaseSRWLockExclusive(lock);
-            let success=host.execute(context,index,outputs,offset(outputs,index*stride),error);
-            AcquireSRWLockExclusive(lock);
-            unsafe_position<ScheduleCounts>(queue.counts).unfinished-=1u64;
-            if (success!=0) {
-                put_word(queue.waiting,index,PUBLISHED);
-                let following=unsafe_position<UnitRange>(offset(queue.following,index*size_of<UnitRange>()));
-                complete_unit(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready,queue.waiting,
-                    offset(queue.followers,following.start*8u64),following.count);
-            } else {
-                retain_failure(owner,index+1u64,error,host);
-            }
-            WakeAllConditionVariable(changed);
+            continue;
         }
+        if (semaphore!=unsafe_handle(0u64)) {
+            ReleaseSRWLockExclusive(lock);
+            let permit=wait_jobserver_batch(done,semaphore);
+            AcquireSRWLockExclusive(lock);
+            if (permit.status!=0) {
+                host.system_error(error,permit.status);
+                retain_failure(owner,0u64,error,host);
+                notify_work(owner);
+                break;
+            }
+            if (permit.acquired==0) { break; }
+            if (!work_pending(owner) || unsafe_position<ScheduleCounts>(queue.counts).ready==0u64) {
+                release_jobserver_permit(semaphore);
+                continue;
+            }
+        }
+        let index=take_ready(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready);
+        ReleaseSRWLockExclusive(lock);
+        // The host Worker takes this acquired permit and returns it when its work ends.
+        let success=host.execute(context,index,outputs,offset(outputs,index*stride),error,semaphore);
+        AcquireSRWLockExclusive(lock);
+        unsafe_position<ScheduleCounts>(queue.counts).unfinished-=1u64;
+        if (success!=0) {
+            put_word(queue.waiting,index,PUBLISHED);
+            let following=unsafe_position<UnitRange>(offset(queue.following,index*size_of<UnitRange>()));
+            complete_unit(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready,queue.waiting,
+                offset(queue.followers,following.start*8u64),following.count);
+        } else {
+            u64 unit=index<queue.units ? index : word(queue.stages,index-queue.units);
+            retain_failure(owner,unit+1u64,error,host);
+        }
+        notify_work(owner);
     }
     ReleaseSRWLockExclusive(lock);
 }
 
-extern "C" u32 finish_work(address owner,u64 units,cfn<void,address> drop_output) on cpu
+extern "C" u32 finish_work(address owner,u64 units,u64 jobs,cfn<void,address> drop_output) on cpu
  requires nonzero(drop_output) {
     let state=unsafe_position<WorkState>(owner);
-    if (state.failure==NO_UNIT) { return 0; }
-    u64 index=0u64;
-    while (index<units) {
+    bool failed=state.failure!=NO_UNIT;
+    u64 index=failed ? 0u64 : units;
+    while (index<jobs) {
         if (word(state.queue.waiting,index)==PUBLISHED) {
             drop_output(offset(state.outputs,index*state.stride));
         }
         index+=1u64;
     }
-    return 1;
+    return u32(failed);
 }
 
 extern "C" void compile_resource_images(u64 count,address context,ResourceHost host) on cpu

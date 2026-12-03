@@ -2,7 +2,7 @@
 use super::{ArtifactProduct, Publication, Result, identity, produce};
 use crate::{file_bytes::{host_path, HostFilePart, HostWriteResult}, module::{CompiledInterface, Imports},
     object::Object, source_path::{self, UnitSpan}};
-use std::{io::Error, path::{Path, PathBuf}};
+use std::{cell::Cell, io::Error, path::{Path, PathBuf}};
 /// 与现有三个-c分支相同的产物选择。
 #[derive(Clone, Copy)]
 pub enum ObjectKind<'a> {
@@ -96,12 +96,26 @@ impl crate::Compiler {
             })
     }
 }
-pub(super) fn compile<'a>(
-    worker: &crate::compiler::Worker, path: &Path, root: &Path,
-    dependencies: impl IntoIterator<Item = &'a Object>,
-    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: Option<&super::Inputs>,
-) -> Result<ObjectCompilation> {
-    compile_importing(worker, path, root, kind, output, inputs, || Imports::new(dependencies))
+pub(super) enum PreparedObject {
+    Built(ObjectCompilation),
+    Module(Box<ModuleEmission>),
+}
+pub(super) struct ModuleEmission {
+    pub(super) contract: crate::module::ModuleContract,
+    emission: Cell<Option<(crate::module::ModuleCode, Vec<u8>)>>,
+    artifact: PathBuf,
+    replace_existing: bool,
+}
+impl ModuleEmission {
+    // The direct caller and the graph's emission job each take this payload once.
+    pub(super) unsafe fn emit(&self, worker: &crate::compiler::Worker) -> Result<ObjectCompilation> {
+        let (code, manifest) = unsafe { self.emission.take().unwrap_unchecked() };
+        let object = self.contract.emit(&code, worker).map_err(error)?;
+        drop(code);
+        let bytes = object.build_bytes(&manifest).map_err(error)?;
+        super::publish_generation(&self.artifact, self.replace_existing, &bytes, None)?;
+        Ok(ObjectCompilation { object, artifact: self.artifact.clone(), reused: false })
+    }
 }
 
 fn compile_importing(
@@ -109,6 +123,17 @@ fn compile_importing(
     kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: Option<&super::Inputs>,
     load: impl FnOnce() -> crate::codec::Result<Imports>,
 ) -> Result<ObjectCompilation> {
+    match prepare_importing(worker, path, root, kind, output, inputs, load)? {
+        PreparedObject::Built(value) => Ok(value),
+        PreparedObject::Module(module) => unsafe { module.emit(worker) },
+    }
+}
+
+pub(super) fn prepare_importing(
+    worker: &crate::compiler::Worker, path: &Path, root: &Path,
+    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: Option<&super::Inputs>,
+    load: impl FnOnce() -> crate::codec::Result<Imports>,
+) -> Result<PreparedObject> {
     // .h是模块来源；纯类型模块不依赖伪造的.b。
     let header = source_path::with_extension(path, u16::from(b'h'));
     let (source_path, path, root, artifact) = if inputs.is_some() {
@@ -135,7 +160,7 @@ fn compile_importing(
     let source = identity::sources(&path, &root, selection,
         worker.compiler().max_parameter_bytes(), &world, &module, matches!(kind, ObjectKind::Module(_)))?;
     let runtime = !matches!(kind, ObjectKind::Module(_));
-    let (object, reused) = produce(
+    let (prepared, _) = produce(
         &artifact, output.replace_existing, None,
         |libraries| {
             let Some(bytes) = crate::object::ObjectBytes::read_optional(&artifact)? else { return Ok(None); };
@@ -151,13 +176,29 @@ fn compile_importing(
             })? {
                 return Ok(None);
             }
-            Ok(inputs.restore().map_err(error)?.map(|object| ArtifactProduct { value: object, publication: None }))
+            Ok(inputs.restore().map_err(error)?.map(|object| ArtifactProduct {
+                value: PreparedObject::Built(ObjectCompilation { object, artifact: artifact.clone(), reused: true }),
+                publication: None,
+            }))
         },
         |libraries| {
             let object = match kind {
                 ObjectKind::Module(_) => {
-                    unsafe { world.run(crate::check::compile_native_module(&world, &module, requests, imported)) }?
-                        .compile_in(worker).map_err(error)?
+                    let module = unsafe { world.run(crate::check::compile_native_module(&world, &module, requests, imported)) }?;
+                    let direct = world.build_declarations.as_ref().unwrap().borrow();
+                    let declarations = super::used_declarations(&world, &direct);
+                    let imports = identity::references(definitions, imported,
+                        module.contract.imports.keys().map(String::as_str), declarations.iter());
+                    let manifest = identity::encode(&source, &imports, None, &declarations);
+                    return Ok(ArtifactProduct {
+                        value: PreparedObject::Module(Box::new(ModuleEmission {
+                            contract: module.contract,
+                            emission: Cell::new(Some((module.code, manifest))),
+                            artifact: artifact.clone(),
+                            replace_existing: output.replace_existing,
+                        })),
+                        publication: None,
+                    });
                 }
                 ObjectKind::Application(entry) => {
                     crate::compile_world(&world, module, false, Some((crate::EntryKind::Application, entry)), None)?
@@ -177,8 +218,11 @@ fn compile_importing(
             let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
             let stored = identity::encode(&source, &imports, native.as_ref(), &declarations);
             let bytes = object.build_bytes(&stored).map_err(error)?;
-            Ok(ArtifactProduct { value: object, publication: Some(Publication { bytes, identity: None }) })
+            Ok(ArtifactProduct {
+                value: PreparedObject::Built(ObjectCompilation { object, artifact: artifact.clone(), reused: false }),
+                publication: Some(Publication { bytes, identity: None }),
+            })
         },
     )?;
-    Ok(ObjectCompilation { object, artifact, reused })
+    Ok(prepared)
 }

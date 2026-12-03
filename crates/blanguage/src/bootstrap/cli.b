@@ -816,6 +816,8 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
         command_message(host.context, host.text, "指令范围溢出");
     } else if (error == CompileError::X64RangeOutside) {
         command_message(host.context, host.text, "指令范围超出文件");
+    } else if (error == CompileError::BootstrapUsage) {
+        command_message(host.context, host.text, "用法：bc bootstrap < request");
     }
 }
 
@@ -878,6 +880,7 @@ CompileCommand compiler_command(CliArgument argument) on cpu {
     if (is_token(argument, "-c")) { return CompileCommand::Object; }
     if (is_token(argument, "check")) { return CompileCommand::Check; }
     if (is_token(argument, "build")) { return CompileCommand::Build; }
+    if (is_token(argument, "bootstrap")) { return CompileCommand::BootstrapBuild; }
     return CompileCommand::Unknown;
 }
 
@@ -1000,6 +1003,10 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
     if (command.text == 0u64) { result.error = CompileError::CommandText; return result; }
     result.command = compiler_command(command);
     if (result.command == CompileCommand::Layout || result.command == CompileCommand::Ir) { return result; }
+    if (result.command == CompileCommand::BootstrapBuild) {
+        if (index + 1u64 != count) { result.error = CompileError::BootstrapUsage; }
+        return result;
+    }
     if (index + 1u64 == count) { result.command = CompileCommand::Unknown; result.error = CompileError::MissingSource; return result; }
     result.source_index = index + 1u64;
     if (result.command == CompileCommand::Object) { return parse_object_options(arguments, count, operands, result); }
@@ -1024,7 +1031,8 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
     requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
-    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command) {
+    requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
+    requires nonzero(host.bootstrap_build) {
     CompileCommandLine line = parse_compile_arguments(arguments, count, operands, inherited);
     if (line.prefix_error != CompileError::None) {
         host.diagnostic(host.context, line.prefix_error, line.error_index);
@@ -1052,8 +1060,77 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
         cfn<void,address,address,address> action = host.program_command;
         if (command == CompileCommand::Layout || command == CompileCommand::Ir) { action = host.typed_query; }
         else if (command == CompileCommand::Object) { action = host.object; }
+        else if (command == CompileCommand::BootstrapBuild) { action = host.bootstrap_build; }
         host.with_compiler(host.context, address_of(line), action);
     }
+}
+
+struct BootstrapReader { address data; u64 remaining; bool valid; };
+
+BootstrapBytes bootstrap_take<const WIDTH:u32>(inout BootstrapReader reader,u64 count) on cpu {
+    if (count > reader.remaining / u64(WIDTH)) {
+        reader.valid = false;
+        return BootstrapBytes(address(),0u64);
+    }
+    u64 bytes = count * u64(WIDTH);
+    BootstrapBytes result = BootstrapBytes(reader.data,bytes);
+    reader.data = unsafe_address(address_bits(reader.data) + bytes);
+    reader.remaining -= bytes;
+    return result;
+}
+
+u64 bootstrap_number(inout BootstrapReader reader) on cpu {
+    BootstrapBytes field = bootstrap_take<8>(reader,1u64);
+    if (!reader.valid) { return 0u64; }
+    u64 result = 0u64;
+    u64 at = field.count;
+    while (at != 0u64) {
+        at -= 1u64;
+        u8 byte = unsafe_position<u8>(unsafe_address(address_bits(field.data) + at));
+        result = (result << 8u64) | u64(byte);
+    }
+    return result;
+}
+
+BootstrapBytes bootstrap_field<const WIDTH:u32>(inout BootstrapReader reader) on cpu {
+    u64 count = bootstrap_number(reader);
+    return bootstrap_take<WIDTH>(reader,count);
+}
+
+// Counts and member indices are little-endian u64. Paths contain Windows
+// UTF-16 code units and instance fields contain UTF-8 bytes.
+extern "C" BootstrapPlanResult read_bootstrap_plan(BootstrapBytes bytes,BootstrapPlanHost host) on cpu
+    requires nonzero(host.module) requires nonzero(host.instance) requires nonzero(host.archive) {
+    BootstrapReader reader = BootstrapReader(bytes.data,bytes.count,true);
+    u64 units = bootstrap_number(reader);
+    u64 archives = bootstrap_number(reader);
+    u64 unit = 0u64;
+    while (unit < units) {
+        BootstrapBytes source = bootstrap_field<2>(reader);
+        BootstrapBytes root = bootstrap_field<2>(reader);
+        BootstrapBytes output = bootstrap_field<2>(reader);
+        BootstrapBytes dependencies = bootstrap_field<8>(reader);
+        u64 instances = bootstrap_number(reader);
+        if (!reader.valid) { return BootstrapPlanResult::Invalid; }
+        host.module(host.context,source,root,output,dependencies);
+        u64 instance = 0u64;
+        while (instance < instances) {
+            BootstrapBytes name = bootstrap_field<1>(reader);
+            if (!reader.valid) { return BootstrapPlanResult::Invalid; }
+            if (host.instance(host.context,name)==0) { return BootstrapPlanResult::Instance; }
+            instance += 1u64;
+        }
+        unit += 1u64;
+    }
+    u64 archive = 0u64;
+    while (archive < archives) {
+        BootstrapBytes output = bootstrap_field<2>(reader);
+        BootstrapBytes members = bootstrap_field<8>(reader);
+        if (!reader.valid) { return BootstrapPlanResult::Invalid; }
+        host.archive(host.context,output,members);
+        archive += 1u64;
+    }
+    return reader.valid && reader.remaining == 0u64 ? BootstrapPlanResult::Complete : BootstrapPlanResult::Invalid;
 }
 
 extern "C" void run_program_command(CompileCommand command, u64 arguments, u64 entry, u64 output, ProgramCommandHost host) on cpu
