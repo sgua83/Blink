@@ -208,7 +208,7 @@ unsafe extern "C" {
 }
 
 pub(crate) struct ModuleSource {
-    interface: Arc<syntax::Module>,
+    pub(crate) interface: Arc<syntax::Module>,
     implementation: Option<Arc<syntax::Module>>,
     pub(crate) imports: Imports,
     functions: FunctionDeclarations,
@@ -216,13 +216,13 @@ pub(crate) struct ModuleSource {
 
 impl ModuleSource {
     pub(crate) fn new(interface: Arc<syntax::Module>, implementation: Option<Arc<syntax::Module>>,
-        imports: Option<Imports>, compiled: bool) -> Self {
+        compiled: bool) -> Self {
         let input = ModuleView::new(&interface);
         let body = implementation.as_deref().map_or(input, ModuleView::new);
         let functions = unsafe { prepare_function_declarations(
             input, body, u32::from(implementation.is_some()), u32::from(compiled),
         ) };
-        let imports = imports.unwrap_or_else(|| Imports::syntax(&interface, implementation.as_deref(), true));
+        let imports = Imports::syntax(&interface, implementation.as_deref(), true);
         Self { interface, implementation, imports, functions }
     }
 }
@@ -274,13 +274,15 @@ impl<'a> ModuleLoad<'a> {
     fn source(&self, name: &str, request: ModuleRequestKind, compiled: Option<&'a module::Imported>)
         -> Result<OpenModule<'a>> {
         let source = if let Some(provider) = compiled {
-            let (interface, imports) = match self.inputs {
+            match self.inputs {
                 Some(inputs) => inputs.interface(name, &provider.interface.header)?,
-                None => (Arc::new(parser::parse(Source {
-                    path: PathBuf::from(format!("<{name}>.h")), text: provider.interface.header.clone(),
-                })?), None),
-            };
-            Arc::new(ModuleSource::new(interface, None, imports, true))
+                None => {
+                    let interface = Arc::new(parser::parse(Source {
+                        path: PathBuf::from(format!("<{name}>.h")), text: provider.interface.header.clone(),
+                    })?);
+                    Arc::new(ModuleSource::new(interface, None, true))
+                }
+            }
         } else {
             let import_path;
             let path = match request {
@@ -296,7 +298,7 @@ impl<'a> ModuleLoad<'a> {
                 let header = crate::source_path::with_extension(path, u16::from(b'h'));
                 let body = crate::source_path::with_extension(path, u16::from(b'b'));
                 Arc::new(ModuleSource::new(
-                    Arc::new(parser::parse(read(&header)?)?), read_implementation(&body)?, None, false,
+                    Arc::new(parser::parse(read(&header)?)?), read_implementation(&body)?, false,
                 ))
             }
         };

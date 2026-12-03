@@ -7,17 +7,17 @@ struct CaptureImports { NameRows names; address owner; };
 struct CaptureHost {
     address context;
     cfn<CaptureOpened,address,NameBytes> open;
-    cfn<CaptureImports,address> source_imports;
-    cfn<CaptureImports,address,NameBytes,address,u32> bind_provider;
+    cfn<CaptureImports,address> module_imports;
+    cfn<void,address,NameBytes,address> bind_provider;
     cfn<void,CaptureImports> close;
     cfn<u32,address,NameBytes> provider;
     cfn<u32,address,address,usize> export;
 };
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
-    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
+    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.close) requires nonzero(host.export);
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
+    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
     requires nonzero(host.close) requires nonzero(host.provider);
 
 extern "C" address capture_row(address owner, address key, address data, u32 bytes,

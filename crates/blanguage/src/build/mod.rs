@@ -1298,7 +1298,7 @@ unsafe extern "C" fn prepare_graph_header(context: *mut c_void, index: usize) ->
 pub(super) struct ProviderBindings<'graph, 'source> {
     names: ProviderNames,
     plan: &'graph GraphPlan<'source>,
-    headers: &'graph [Arc<crate::syntax::Module>],
+    prepared: &'graph [Prepared<'source>],
 }
 
 impl ProviderBindings<'_, '_> {
@@ -1315,7 +1315,7 @@ impl ProviderBindings<'_, '_> {
         let id = self.lookup(name);
         if id == usize::MAX { return None; }
         Some(match self.plan.provider(id) {
-            Dependency::Unit(index) => ProviderInterface::Unit(&self.headers[index]),
+            Dependency::Unit(index) => ProviderInterface::Unit(&self.prepared[index].source.as_ref().unwrap().path),
             Dependency::Object(object) => ProviderInterface::Object(object),
         })
     }
@@ -1345,7 +1345,7 @@ unsafe extern "C" fn capture_unit(context: *mut c_void, plan: *const GraphPlan<'
     shared: bool, names: ProviderNames) -> i32 {
     let state = unsafe { &mut *context.cast::<GraphCapture<'_, '_>>() };
     let unit = state.prepared[index].source.as_ref().unwrap();
-    let providers = ProviderBindings { names, plan: unsafe { &*plan }, headers: &state.headers };
+    let providers = ProviderBindings { names, plan: unsafe { &*plan }, prepared: &state.prepared };
     let requests = match unit.kind {
         UnitKind::Object(ObjectKind::Module(requests)) => requests,
         _ => &[],

@@ -1,17 +1,18 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
 use super::ProviderBindings;
-use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::ModuleSource, object::{Kind, Object}, names::{ImportLease as CaptureImports, Imports}, parser, syntax};
+use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::ModuleSource, object::{Kind, Object}, names::ImportLease as CaptureImports, parser, syntax};
 use std::{
     ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop}, path::{Path, PathBuf}, ptr, sync::Arc,
 };
 pub(super) enum ProviderInterface<'a> {
-    Unit(&'a Arc<syntax::Module>),
+    Unit(&'a Path),
     Object(&'a Object),
 }
 
 struct SourceInput {
     interface: Arc<syntax::Module>,
     body: Option<ast::Result<Arc<ModuleSource>>>,
+    provider: Option<Arc<ModuleSource>>,
 }
 struct SourceFile {
     path: PathBuf,
@@ -86,7 +87,7 @@ unsafe extern "C" fn compare_source_path(key: *const c_void, record: *const c_vo
 unsafe extern "C" fn load_source(record: *mut c_void, data: *mut c_void) {
     let path = unsafe { mem::take(&mut *data.cast::<PathBuf>()) };
     let input = crate::read(&path).and_then(parser::parse)
-        .map(|interface| SourceInput { interface: Arc::new(interface), body: None });
+        .map(|interface| SourceInput { interface: Arc::new(interface), body: None, provider: None });
     unsafe { record.cast::<SourceFile>().write(SourceFile { path, input }); }
 }
 
@@ -153,7 +154,7 @@ impl<T> CaptureRows<InterfaceRow<T>> {
     }
 }
 
-type ParsedProvider = ast::Result<Arc<syntax::Module>>;
+type CapturedProvider = ast::Result<Arc<ModuleSource>>;
 
 struct ProviderInterfaceInput<'a> {
     name: &'a str,
@@ -165,14 +166,12 @@ unsafe extern "C" fn parse_provider_interface(record: *mut c_void, data: *mut c_
     let text = input.text.clone();
     let value = parser::parse(Source {
         path: format!("<{}>.h", input.name).into(), text: text.clone(),
-    }).map(Arc::new);
-    unsafe { record.cast::<InterfaceRow<ParsedProvider>>().write(InterfaceRow { name: input.name.into(), text, value }); }
+    }).map(|interface| Arc::new(ModuleSource::new(Arc::new(interface), None, true)));
+    unsafe { record.cast::<InterfaceRow<CapturedProvider>>().write(InterfaceRow { name: input.name.into(), text, value }); }
 }
 
-type CapturedInterface = (Arc<syntax::Module>, Option<Imports>);
-
 pub(super) struct CapturedUnit {
-    interfaces: Interfaces<ast::Result<CapturedInterface>>,
+    interfaces: Interfaces<CapturedProvider>,
     exports: Option<Vec<ast::Result<CapturedExport>>>,
     checks: Option<crate::frontend::EntryChecks>,
 }
@@ -183,7 +182,7 @@ pub(crate) struct Inputs {
 #[derive(Default)]
 pub(super) struct Capture {
     sources: Sources,
-    interfaces: Interfaces<ParsedProvider>,
+    interfaces: Interfaces<CapturedProvider>,
 }
 impl Capture {
     pub(super) fn finish(self, units: Vec<CapturedUnit>) -> Vec<Inputs> {
@@ -221,11 +220,11 @@ impl Capture {
 
     fn capture_interface(
         &mut self, name: &str, text: &Arc<str>,
-    ) -> ast::Result<&Arc<syntax::Module>> {
+    ) -> ast::Result<&Arc<ModuleSource>> {
         let key = InterfaceKey::new(name, text);
         let mut input = ProviderInterfaceInput { name, text };
         let row = unsafe { self.interfaces.capture(ptr::from_ref(&key).cast(), ptr::from_mut(&mut input).cast(),
-            compare_interface::<ParsedProvider>, parse_provider_interface) };
+            compare_interface::<CapturedProvider>, parse_provider_interface) };
         row.value.as_ref().map_err(Clone::clone)
     }
 }
@@ -256,8 +255,8 @@ struct CaptureOpened {
 struct CaptureHost {
     context: *mut std::ffi::c_void,
     open: unsafe extern "C" fn(*mut std::ffi::c_void, CaptureName) -> CaptureOpened,
-    source_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
-    bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void, u32) -> CaptureImports,
+    module_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
+    bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void),
     close: unsafe extern "C" fn(CaptureImports),
     provider: unsafe extern "C" fn(*const std::ffi::c_void, CaptureName) -> u32,
     export: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> u32,
@@ -276,21 +275,21 @@ struct CaptureState<'a, 'provider> {
     root: &'a Path,
     providers: ProviderBindings<'a, 'provider>,
     requests: &'a [String],
-    interfaces: Interfaces<ast::Result<CapturedInterface>>,
+    interfaces: Interfaces<CapturedProvider>,
     exports: Option<Vec<ast::Result<CapturedExport>>>,
 }
 
 impl CaptureState<'_, '_> {
     fn source(&mut self, path: &Path) -> Option<CaptureOpened> {
-        let SourceInput { interface, body } = self.capture.source_input(path).as_mut().ok()?;
+        let SourceInput { interface, body, .. } = self.capture.source_input(path).as_mut().ok()?;
         let current = body.get_or_insert_with(|| {
             let implementation_path = crate::source_path::with_extension(path, u16::from(b'b'));
             let implementation = crate::read_implementation(&implementation_path)?;
-            Ok(Arc::new(ModuleSource::new(interface.clone(), implementation, None, false)))
+            Ok(Arc::new(ModuleSource::new(interface.clone(), implementation, false)))
         }).as_ref().ok()?;
         Some(CaptureOpened {
             name: CaptureName::from_str(interface.name()),
-            value: ptr::from_ref(&current.imports).cast(),
+            value: ptr::from_ref(current).cast(),
             status: CaptureStatus::Source,
         })
     }
@@ -303,7 +302,12 @@ impl CaptureState<'_, '_> {
         }
         let requested = unsafe { name.text() };
         let module = match self.providers.get(requested) {
-            Some(ProviderInterface::Unit(header)) => header,
+            Some(ProviderInterface::Unit(path)) => {
+                let Ok(input) = self.capture.source_input(path) else { return failure; };
+                input.provider.get_or_insert_with(|| {
+                    Arc::new(ModuleSource::new(input.interface.clone(), None, true))
+                })
+            }
             Some(ProviderInterface::Object(object)) => {
                 let Kind::Module { interface, .. } = &object.kind else {
                     // The actual module input builder diagnoses invalid explicit providers.
@@ -323,7 +327,7 @@ impl CaptureState<'_, '_> {
             }
         };
         CaptureOpened {
-            name: CaptureName::from_str(module.name()),
+            name: CaptureName::from_str(module.interface.name()),
             value: ptr::from_ref(module).cast(),
             status: CaptureStatus::Provider,
         }
@@ -331,7 +335,7 @@ impl CaptureState<'_, '_> {
 }
 
 fn capture_host(context: *mut std::ffi::c_void) -> CaptureHost {
-    CaptureHost { context, open: capture_open, source_imports: capture_source_imports,
+    CaptureHost { context, open: capture_open, module_imports: capture_module_imports,
         bind_provider: capture_bind_provider, close: capture_close, provider: capture_provider,
         export: capture_export }
 }
@@ -340,18 +344,15 @@ unsafe extern "C" fn capture_open(context: *mut std::ffi::c_void, name: CaptureN
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
     state.open(name)
 }
-unsafe extern "C" fn capture_source_imports(value: *const c_void) -> CaptureImports {
-    unsafe { &*value.cast::<Imports>() }.lease()
+unsafe extern "C" fn capture_module_imports(value: *const c_void) -> CaptureImports {
+    unsafe { &*value.cast::<Arc<ModuleSource>>() }.imports.lease()
 }
 unsafe extern "C" fn capture_bind_provider(
-    context: *mut c_void, name: CaptureName, value: *const c_void, expand: u32,
-) -> CaptureImports {
-    let interface = unsafe { &*value.cast::<Arc<syntax::Module>>() }.clone();
-    let imports = (expand != 0).then(|| Imports::syntax(&interface, None, true));
-    let frame = imports.as_ref().map_or(CaptureImports::EMPTY, Imports::lease);
+    context: *mut c_void, name: CaptureName, value: *const c_void,
+) {
+    let source = unsafe { &*value.cast::<Arc<ModuleSource>>() }.clone();
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-    state.interfaces.put(unsafe { name.text() }, interface.source.text.clone(), Ok((interface, imports)));
-    frame
+    state.interfaces.put(unsafe { name.text() }, source.interface.source.text.clone(), Ok(source));
 }
 unsafe extern "C" fn capture_close(imports: CaptureImports) {
     unsafe { imports.release() };
@@ -402,7 +403,7 @@ impl Inputs {
         self.unit.exports.as_deref()
     }
 
-    pub(crate) fn interface(&self, name: &str, text: &str) -> ast::Result<CapturedInterface> {
+    pub(crate) fn interface(&self, name: &str, text: &str) -> ast::Result<Arc<ModuleSource>> {
         self.unit.interfaces.interface(name, text).cloned()
             .unwrap_or_else(|| Err(Diagnostic {
                 source: Source { path: format!("<{name}>.h").into(), text: "".into() },
