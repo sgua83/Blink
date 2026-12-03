@@ -1,5 +1,5 @@
-use super::{DecodeError, NativeCode, Relocation, Result, relocation_view::{BorrowedBytes, RelocationRow, relocation}};
-use super::super::disassemble::{Sink, emit};
+use super::{DecodeError, NativeCode, Relocation, report::Result, relocation_view::{BorrowedBytes, RelocationRow, relocation}};
+use super::disassemble::{Sink, emit};
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
@@ -62,7 +62,7 @@ struct Query<'a> {
     error: Option<DecodeError>,
 }
 
-pub(super) fn encode(code: &NativeCode, ip: u64) -> Result<String> {
+pub(super) fn write(code: &NativeCode, ip: u64, sink: Sink) -> Result<()> {
     let tails = code.tail_regions.as_deref().ok_or("native image observation ranges were not retained")?;
     let view = View {
         bytes: BorrowedBytes::new(&code.bytes),
@@ -85,10 +85,8 @@ pub(super) fn encode(code: &NativeCode, ip: u64) -> Result<String> {
         decode,
         origin,
     };
-    let mut output = String::new();
-    let sink = Sink::string(&mut output);
     match unsafe { write_native_code(view, source, ip, sink) } {
-        Encoding::Ready => Ok(output),
+        Encoding::Ready => Ok(()),
         Encoding::DecodeFailed => match query.error {
             Some(error) => Err(error.into()),
             None => Err("native image instruction decode did not complete".into()),

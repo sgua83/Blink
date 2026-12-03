@@ -836,3 +836,368 @@ extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input
     ascii(sink,"}");
     return ObservationQueryStatus::Ready;
 }
+
+bool image_range_overlaps(ImageRange range,usize start,usize end) on cpu {
+    return range.selected==0 || max(range.start,start)<min(range.end,end);
+}
+
+void report_bounds(ArtifactSink sink,usize start,usize end) on cpu requires nonzero(sink.append) {
+    ascii(sink,"\"start_byte\":");decimal(sink,start);
+    ascii(sink,",\"end_byte\":");decimal(sink,end);
+}
+
+void write_source_region(ArtifactSink sink,usize start,usize end,u32 kind) on cpu requires nonzero(sink.append) {
+    ascii(sink,"{\"kind\":");
+    if(kind==0){ascii(sink,"\"main_function\"");}
+    else if(kind==1){ascii(sink,"\"stack_probe\"");}
+    else if(kind==2){ascii(sink,"\"alignment\"");}
+    else{ascii(sink,"\"literal\"");}
+    ascii(sink,",");report_bounds(sink,start,end);
+    ascii(sink,",\"byte_length\":");decimal(sink,end-start);ascii(sink,"}");
+}
+
+extern "C" void write_native_source_report(ImageRegionView view,ImageRange range,ArtifactSink sink,address context,
+    cfn<void,address,ArtifactSink,ImageRange,ImageOriginKind> origin) on cpu
+    requires nonzero(sink.append) requires nonzero(origin) {
+    ascii(sink,"{\"kind\":\"native_source_ranges\",\"address_basis\":\"image_relative\",\"range_unit\":\"byte\",\"range_kind\":\"half_open\",");
+    report_bounds(sink,range.start,range.end);
+    ascii(sink,",\"byte_length\":");decimal(sink,view.total);
+    ascii(sink,",\"function_end\":");decimal(sink,view.main);
+    ascii(sink,",\"regions\":");
+    if(view.retained==0){ascii(sink,"null");}
+    else{
+        ascii(sink,"[");bool first=true;
+        if(image_range_overlaps(range,0u64,view.main)){write_source_region(sink,0u64,view.main,0);first=false;}
+        usize start=view.main;
+        usize index=0u64;
+        while(index<view.tails.length){
+            let row=unsafe_position<NativeTailRegion>(unsafe_address(address_bits(view.tails.data)+index*size_of<NativeTailRegion>()));
+            if(image_range_overlaps(range,start,row.end)){
+                if(!first){ascii(sink,",");}
+                write_source_region(sink,start,row.end,u32(row.kind)+1);first=false;
+            }
+            start=row.end;index+=1u64;
+        }
+        ascii(sink,"]");
+    }
+    ascii(sink,",\"function_abi\":");origin(context,sink,range,ImageOriginKind::Abi);
+    ascii(sink,",\"operation_ranges\":");origin(context,sink,range,ImageOriginKind::Operations);
+    ascii(sink,"}");
+}
+
+extern "C" u32 write_native_stage_report(ImageStage stage,ImageRange range,ArtifactSink sink,ImageEmit output) on cpu
+    requires nonzero(sink.append) requires nonzero(output.leaf) {
+    if(stage.kind==ImageStageKind::Element){
+        ascii(sink,"{\"kind\":\"element\",\"main\":");
+        if(output.leaf(output.context,ImageLeaf::Native,stage.first,range,sink)==0){return 0;}
+        ascii(sink,",\"continuation\":");
+        if(stage.continuation==ImageContinuation::None){ascii(sink,"null");}
+        else if(stage.continuation==ImageContinuation::Scan){
+            ascii(sink,"{\"kind\":\"scan\",\"source\":");decimal(sink,stage.source);
+            ascii(sink,",\"target\":");decimal(sink,stage.target);ascii(sink,",\"prefix\":");
+            if(output.leaf(output.context,ImageLeaf::Native,stage.second,range,sink)==0){return 0;}
+            ascii(sink,",\"apply\":");
+            if(output.leaf(output.context,ImageLeaf::Native,stage.third,range,sink)==0){return 0;}
+            ascii(sink,"}");
+        }else{
+            ascii(sink,"{\"kind\":");
+            if(stage.continuation==ImageContinuation::ReductionTail){ascii(sink,"\"reduction_tail\"");}
+            else if(stage.continuation==ImageContinuation::ScanAdd){ascii(sink,"\"scan_add\"");}
+            else if(stage.continuation==ImageContinuation::CompactScatter){ascii(sink,"\"compact_scatter\"");}
+            else{ascii(sink,"\"segmented_finish\"");}
+            ascii(sink,",\"code\":");
+            if(output.leaf(output.context,ImageLeaf::Native,stage.second,range,sink)==0){return 0;}
+            ascii(sink,"}");
+        }
+        if(stage.values!=0){
+            ascii(sink,",\"result\":{\"kind\":\"values\",\"words\":");decimal(sink,stage.words);ascii(sink,"}}");
+        }else{ascii(sink,",\"result\":{\"kind\":\"none\"}}");}
+    }else{
+        ascii(sink,"{\"kind\":\"sort\",\"source\":");decimal(sink,stage.source);
+        ascii(sink,",\"target\":");decimal(sink,stage.target);
+        ascii(sink,",\"initialize\":[");usize index=0u64;
+        while(index<stage.initialize.length){
+            if(index!=0u64){ascii(sink,",");}
+            let code=unsafe_address(address_bits(stage.initialize.data)+index*stage.stride);
+            if(output.leaf(output.context,ImageLeaf::Native,code,range,sink)==0){return 0;}
+            index+=1u64;
+        }
+        ascii(sink,"],\"histogram\":");
+        if(output.leaf(output.context,ImageLeaf::Native,stage.first,range,sink)==0){return 0;}
+        ascii(sink,",\"scatter\":");
+        if(output.leaf(output.context,ImageLeaf::Native,stage.second,range,sink)==0){return 0;}
+        ascii(sink,",\"gather\":");
+        if(output.leaf(output.context,ImageLeaf::Native,stage.third,range,sink)==0){return 0;}
+        ascii(sink,"}");
+    }
+    return 1;
+}
+
+extern "C" u32 write_native_program_report(ImageProgram image,ImageRange range,ArtifactSink sink,address context,
+    cfn<ImagePart,address,ImageProgramPart,usize> read,ImageEmit output) on cpu
+    requires nonzero(sink.append) requires nonzero(read) requires nonzero(output.leaf) {
+    if(range.selected!=0){ascii(sink,"{\"kind\":\"native_program_source_ranges\",\"program\":");}
+    else{ascii(sink,"{\"kind\":\"native_program_image\",\"program\":");}
+    json_string(sink,image.name);
+    ascii(sink,",\"address_basis\":\"each_image_relative\",\"stages\":[");
+    usize index=0u64;
+    while(index<image.stages){
+        if(index!=0u64){ascii(sink,",");}
+        let part=read(context,ImageProgramPart::Stage,index);
+        if(output.leaf(output.context,ImageLeaf::Stage,part.item,range,sink)==0){return 0;}
+        index+=1u64;
+    }
+    ascii(sink,"],\"functions\":[");index=0u64;
+    while(index<image.functions){
+        if(index!=0u64){ascii(sink,",");}
+        let part=read(context,ImageProgramPart::Function,index);
+        ascii(sink,"{\"name\":");json_string(sink,part.name);ascii(sink,",\"code\":");
+        if(output.leaf(output.context,ImageLeaf::Native,part.item,range,sink)==0){return 0;}
+        ascii(sink,"}");index+=1u64;
+    }
+    ascii(sink,"],\"module_code\":");
+    if(image.module_code==address()){ascii(sink,"null");}
+    else if(range.selected!=0){ascii(sink,"{\"address_basis\":\"section_relative\",\"status\":\"not_collected\"}");}
+    else if(output.leaf(output.context,ImageLeaf::Module,image.module_code,range,sink)==0){return 0;}
+    ascii(sink,",\"resource_images\":[");index=0u64;
+    while(index<image.resources){
+        if(index!=0u64){ascii(sink,",");}
+        let part=read(context,ImageProgramPart::Resource,index);
+        ascii(sink,"{\"index\":");decimal(sink,index);
+        if(part.kind==ImageLeaf::GpuResource){
+            ascii(sink,",\"target\":\"gpu\",\"code\":");
+            if(range.selected!=0){ascii(sink,"{\"status\":\"not_supported\"}");}
+            else if(output.leaf(output.context,part.kind,part.item,range,sink)==0){return 0;}
+        }else{
+            ascii(sink,",\"target\":\"cpu\",\"code\":");
+            if(output.leaf(output.context,part.kind,part.item,range,sink)==0){return 0;}
+        }
+        ascii(sink,"}");index+=1u64;
+    }
+    ascii(sink,"]");
+    if(range.selected!=0){
+        ascii(sink,",\"source_range\":{");report_bounds(sink,range.start,range.end);
+        ascii(sink,",\"range_unit\":\"byte\",\"range_kind\":\"half_open\"}");
+    }
+    ascii(sink,"}");return 1;
+}
+
+struct RuntimeFunctionSpan {usize section;usize start;usize end;usize record;};
+extern "C" void qsort(address data,usize count,usize width,cfn<i32,address,address> compare) on cpu from "ucrtbase.dll";
+
+extern "C" i32 compare_runtime_functions(address left,address right) on cpu {
+    let a=unsafe_position<RuntimeFunctionSpan>(left);
+    let b=unsafe_position<RuntimeFunctionSpan>(right);
+    if(a.section!=b.section){return a.section<b.section ? i32(-1) : i32(1);}
+    if(a.start!=b.start){return a.start<b.start ? i32(-1) : i32(1);}
+    if(a.end!=b.end){return a.end<b.end ? i32(-1) : i32(1);}
+    return a.record==b.record ? i32(0) : a.record<b.record ? i32(-1) : i32(1);
+}
+
+EncodedBytes image_slice(EncodedBytes bytes,usize start,usize end) on cpu {
+    return EncodedBytes(unsafe_address(address_bits(bytes.data)+start),end-start);
+}
+
+bool is_pdata(EncodedBytes name) on cpu {
+    if(name.length!=6u64){return false;}
+    array<u8,6> wanted=".pdata";
+    usize index=0u64;
+    while(index<6u64){
+        if(unsafe_position<u8>(unsafe_address(address_bits(name.data)+index))!=wanted[u32(index)]){return false;}
+        index+=1u64;
+    }
+    return true;
+}
+
+u32 image_addend(address data) on cpu {
+    let base=address_bits(data);
+    return u32(unsafe_position<u8>(data)) |
+        (u32(unsafe_position<u8>(unsafe_address(base+1u64)))<<8) |
+        (u32(unsafe_position<u8>(unsafe_address(base+2u64)))<<16) |
+        (u32(unsafe_position<u8>(unsafe_address(base+3u64)))<<24);
+}
+
+enum PdataPosition:u32 {None=0;Unsupported=1;Imported=2;Resolved=3;};
+struct PdataAddress {ModuleImageResult status;PdataPosition position;u32 addend;usize relocation;usize section;usize value;};
+
+PdataAddress pdata_address(ImageSection section,usize at,usize sections,ModuleImageHost host) on cpu
+    requires nonzero(host.section) requires nonzero(host.relocation) {
+    let addend=image_addend(unsafe_address(address_bits(section.bytes.data)+at));
+    PdataAddress result=PdataAddress(ModuleImageResult::Ready,PdataPosition::None,addend,0u64,0u64,0u64);
+    usize selected=section.relocations;
+    usize index=0u64;
+    while(index<section.relocations){
+        if(host.relocation(section.section,index).offset==at){
+            if(selected!=section.relocations){result.status=ModuleImageResult::MultipleRelocations;return result;}
+            selected=index;
+        }
+        index+=1u64;
+    }
+    if(selected==section.relocations){return result;}
+    result.relocation=selected;
+    let row=host.relocation(section.section,selected);
+    if(row.kind!=3){result.position=PdataPosition::Unsupported;}
+    else if(row.imported!=0){result.position=PdataPosition::Imported;}
+    else{
+        if(row.section>=sections){result.status=ModuleImageResult::TargetSection;return result;}
+        let target=host.section(host.context,row.section);
+        let value=(u64(row.value)+u64(addend))&0xffffffffu64;
+        if(value>target.bytes.length){result.status=ModuleImageResult::TargetOffset;return result;}
+        result.position=PdataPosition::Resolved;
+        result.section=row.section;result.value=value;
+    }
+    return result;
+}
+
+void write_pdata_address(ArtifactSink sink,PdataAddress field) on cpu requires nonzero(sink.append) {
+    ascii(sink,"{\"addend\":");decimal(sink,u64(field.addend));ascii(sink,",\"status\":");
+    if(field.position==PdataPosition::None){ascii(sink,"\"no_relocation\",\"relocation_index\":null");}
+    else{
+        if(field.position==PdataPosition::Unsupported){ascii(sink,"\"relocation_type_not_supported\"");}
+        else if(field.position==PdataPosition::Imported){ascii(sink,"\"target_not_section_relative\"");}
+        else{ascii(sink,"\"resolved\"");}
+        ascii(sink,",\"relocation_index\":");decimal(sink,field.relocation);
+    }
+    ascii(sink,",\"position\":");
+    if(field.position==PdataPosition::Resolved){
+        ascii(sink,"{\"section_index\":");decimal(sink,field.section);
+        ascii(sink,",\"offset_bytes\":");decimal(sink,field.value);ascii(sink,"}");
+    }else{ascii(sink,"null");}
+    ascii(sink,"}");
+}
+
+ModuleImageResult write_function_tables(usize sections,ArtifactSink sink,ModuleImageHost host,inout Buffer work) on cpu
+    requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation) {
+    usize record=0u64;
+    usize section_index=0u64;
+    while(section_index<sections){
+        let section=host.section(host.context,section_index);
+        if(is_pdata(section.name)){
+            if(section.bytes.length%12u64!=0u64){return ModuleImageResult::RecordWidth;}
+            usize at=0u64;
+            while(at<section.bytes.length){
+                let begin=pdata_address(section,at,sections,host);
+                if(begin.status!=ModuleImageResult::Ready){return begin.status;}
+                let end=pdata_address(section,at+4u64,sections,host);
+                if(end.status!=ModuleImageResult::Ready){return end.status;}
+                let unwind=pdata_address(section,at+8u64,sections,host);
+                if(unwind.status!=ModuleImageResult::Ready){return unwind.status;}
+                if(record!=0u64){ascii(sink,",");}
+                ascii(sink,"{\"section_index\":");decimal(sink,section_index);
+                ascii(sink,",\"offset_bytes\":");decimal(sink,at);
+                ascii(sink,",\"record_bytes\":");json_hex(sink,image_slice(section.bytes,at,at+12u64));
+                ascii(sink,",\"status\":");
+                if(begin.position==PdataPosition::Resolved && end.position==PdataPosition::Resolved){
+                    if(begin.section!=end.section){ascii(sink,"\"cross_section_range\"");}
+                    else{
+                        if(begin.value>end.value){return ModuleImageResult::Reversed;}
+                        let span=RuntimeFunctionSpan(begin.section,begin.value,end.value,record);
+                        append_encoded(address_of(work),address_of(span),size_of<RuntimeFunctionSpan>());
+                        if(work.failed){return ModuleImageResult::NoMemory;}
+                        ascii(sink,"\"resolved\"");
+                    }
+                }else{ascii(sink,"\"unresolved\"");}
+                ascii(sink,",\"begin\":");write_pdata_address(sink,begin);
+                ascii(sink,",\"end\":");write_pdata_address(sink,end);
+                ascii(sink,",\"unwind\":");write_pdata_address(sink,unwind);ascii(sink,"}");
+                at+=12u64;record+=1u64;
+            }
+        }
+        section_index+=1u64;
+    }
+    return ModuleImageResult::Ready;
+}
+
+bool write_module_region(ArtifactSink sink,ModuleImageHost host,ImageSection section,
+    usize section_index,usize start,usize end,bool function,usize record) on cpu
+    requires nonzero(sink.append) requires nonzero(host.decode) {
+    if(function){ascii(sink,"{\"kind\":\"runtime_function\",\"offset_bytes\":");}
+    else{ascii(sink,"{\"kind\":\"unclassified\",\"offset_bytes\":");}
+    decimal(sink,start);
+    ascii(sink,",\"length_bytes\":");decimal(sink,end-start);
+    let bytes=image_slice(section.bytes,start,end);
+    ascii(sink,",\"bytes\":");json_hex(sink,bytes);ascii(sink,",\"instructions\":");
+    if(function){
+        if(host.decode(host.context,section_index,start,end,sink)==0){return false;}
+        ascii(sink,",\"function_table_index\":");decimal(sink,record);
+    }else{ascii(sink,"null");}
+    ascii(sink,"}");return true;
+}
+
+void write_module_relocation(ArtifactSink sink,ImageRelocation row) on cpu requires nonzero(sink.append) {
+    ascii(sink,"{\"offset_bytes\":");decimal(sink,row.offset);
+    ascii(sink,",\"type\":");decimal(sink,u64(row.kind));ascii(sink,",\"target\":");
+    if(row.imported!=0){
+        ascii(sink,"{\"kind\":\"import\",\"library\":");json_string(sink,row.library);
+        ascii(sink,",\"symbol\":");json_string(sink,row.symbol);
+    }else{
+        ascii(sink,"{\"kind\":\"section\",\"section_index\":");decimal(sink,row.section);
+        ascii(sink,",\"offset_bytes\":");decimal(sink,u64(row.value));
+    }
+    ascii(sink,"}}");
+}
+
+ModuleImageResult write_module_sections(usize sections,ArtifactSink sink,ModuleImageHost host,Buffer spans) on cpu
+    requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation)
+    requires nonzero(host.decode) {
+    let count=spans.length/size_of<RuntimeFunctionSpan>();
+    if(count>1u64){qsort(spans.data,count,size_of<RuntimeFunctionSpan>(),c_function(compare_runtime_functions));}
+    usize at=0u64;
+    usize index=0u64;
+    while(index<sections){
+        let section=host.section(host.context,index);
+        if(index!=0u64){ascii(sink,",");}
+        ascii(sink,"{\"section_index\":");decimal(sink,index);
+        ascii(sink,",\"name\":");json_string(sink,section.name);
+        ascii(sink,",\"flags\":");decimal(sink,u64(section.flags));
+        ascii(sink,",\"byte_length\":");decimal(sink,section.bytes.length);
+        ascii(sink,",\"bytes\":");json_hex(sink,section.bytes);
+        ascii(sink,",\"regions\":[");bool first=true;usize end=0u64;
+        while(at<count){
+            let span=unsafe_position<RuntimeFunctionSpan>(unsafe_address(address_bits(spans.data)+at*size_of<RuntimeFunctionSpan>()));
+            if(span.section!=index){break;}
+            if(span.start>end){
+                if(!first){ascii(sink,",");}
+                write_module_region(sink,host,section,index,end,span.start,false,0u64);first=false;
+            }
+            if(!first){ascii(sink,",");}
+            if(!write_module_region(sink,host,section,index,span.start,span.end,true,span.record)){return ModuleImageResult::Decode;}
+            first=false;end=max(end,span.end);at+=1u64;
+        }
+        if(end<section.bytes.length){
+            if(!first){ascii(sink,",");}
+            write_module_region(sink,host,section,index,end,section.bytes.length,false,0u64);
+        }
+        ascii(sink,"],\"relocations\":[");usize row=0u64;
+        while(row<section.relocations){
+            if(row!=0u64){ascii(sink,",");}
+            write_module_relocation(sink,host.relocation(section.section,row));
+            row+=1u64;
+        }
+        ascii(sink,"]}");index+=1u64;
+    }
+    return ModuleImageResult::Ready;
+}
+
+extern "C" ModuleImageResult write_module_image_report(usize sections,ArtifactSink sink,ModuleImageHost host) on cpu
+    requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation)
+    requires nonzero(host.symbol) requires nonzero(host.decode) {
+    Buffer spans=Buffer(address(),0u64,0u64,false);
+    ascii(sink,"{\"address_basis\":\"section_relative\",\"function_tables\":[");
+    let status=write_function_tables(sections,sink,host,spans);
+    if(status!=ModuleImageResult::Ready){release_artifact_bytes(spans.data);return status;}
+    ascii(sink,"],\"sections\":[");
+    let written=write_module_sections(sections,sink,host,spans);
+    release_artifact_bytes(spans.data);
+    if(written!=ModuleImageResult::Ready){return written;}
+    ascii(sink,"],\"symbols\":[");bool first=true;
+    ImageSymbol symbol=host.symbol(host.context);
+    while(symbol.present!=0){
+        if(!first){ascii(sink,",");}
+        ascii(sink,"{\"name\":");json_string(sink,symbol.name);
+        ascii(sink,",\"section_index\":");decimal(sink,symbol.section);
+        ascii(sink,",\"offset_bytes\":");decimal(sink,u64(symbol.value));ascii(sink,"}");first=false;
+        symbol=host.symbol(host.context);
+    }
+    ascii(sink,"]}");return ModuleImageResult::Ready;
+}

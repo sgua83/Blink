@@ -200,3 +200,52 @@ struct ObservationOutput {
 };
 extern "C" ObservationQueryStatus write_observation_query(ObservationQuery input,ObservationOutput output) on cpu
     requires nonzero(output.image) requires nonzero(output.sink.append);
+
+struct ImageRange {usize start;usize end;u32 selected;};
+struct ImageRegionView {usize total;usize main;EncodedBytes tails;u32 retained;};
+enum ImageOriginKind:u32 {Abi=0;Operations=1;};
+extern "C" void write_native_source_report(ImageRegionView view,ImageRange range,ArtifactSink sink,address context,
+    cfn<void,address,ArtifactSink,ImageRange,ImageOriginKind> origin) on cpu
+    requires nonzero(sink.append) requires nonzero(origin);
+
+enum ImageLeaf:u32 {Native=0;Stage=1;Module=2;CpuResource=3;GpuResource=4;};
+enum ImageStageKind:u32 {Element=0;Sort=1;};
+enum ImageContinuation:u32 {None=0;ReductionTail=1;ScanAdd=2;CompactScatter=3;SegmentedFinish=4;Scan=5;};
+struct ImageStage {
+    ImageStageKind kind;
+    ImageContinuation continuation;
+    u32 values;
+    usize words;
+    usize source;
+    usize target;
+    address first;
+    address second;
+    address third;
+    EncodedBytes initialize;
+    usize stride;
+};
+struct ImageEmit {address context;cfn<u32,address,ImageLeaf,address,ImageRange,ArtifactSink> leaf;};
+extern "C" u32 write_native_stage_report(ImageStage stage,ImageRange range,ArtifactSink sink,ImageEmit output) on cpu
+    requires nonzero(sink.append) requires nonzero(output.leaf);
+
+enum ImageProgramPart:u32 {Stage=0;Function=1;Resource=2;};
+struct ImageProgram {EncodedBytes name;usize stages;usize functions;usize resources;address module_code;};
+struct ImagePart {address item;EncodedBytes name;ImageLeaf kind;};
+extern "C" u32 write_native_program_report(ImageProgram image,ImageRange range,ArtifactSink sink,address context,
+    cfn<ImagePart,address,ImageProgramPart,usize> read,ImageEmit output) on cpu
+    requires nonzero(sink.append) requires nonzero(read) requires nonzero(output.leaf);
+
+enum ModuleImageResult:u32 {Ready=0;Decode=1;RecordWidth=2;MultipleRelocations=3;TargetSection=4;TargetOffset=5;Reversed=6;NoMemory=7;};
+struct ImageSection {EncodedBytes name;EncodedBytes bytes;address section;u32 flags;usize relocations;};
+struct ImageRelocation {usize offset;usize section;u32 value;u32 kind;u32 imported;EncodedBytes library;EncodedBytes symbol;};
+struct ImageSymbol {EncodedBytes name;usize section;u32 value;u32 present;};
+struct ModuleImageHost {
+    address context;
+    cfn<ImageSection,address,usize> section;
+    cfn<ImageRelocation,address,usize> relocation;
+    cfn<ImageSymbol,address> symbol;
+    cfn<u32,address,usize,usize,usize,ArtifactSink> decode;
+};
+extern "C" ModuleImageResult write_module_image_report(usize sections,ArtifactSink sink,ModuleImageHost host) on cpu
+    requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation)
+    requires nonzero(host.symbol) requires nonzero(host.decode);

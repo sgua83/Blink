@@ -707,7 +707,7 @@ pub(super) mod abi {
         }
     }
 
-    pub(in crate::native::facts) fn emitted_json(abi: &EmittedAbi, selected: Option<&Range<usize>>) -> String {
+    pub(in crate::native) fn emitted_json(abi: &EmittedAbi, selected: Option<&Range<usize>>) -> String {
         let mut output = Writer(Vec::new());
         unsafe {
             report_function_abi(input(abi), selected.into(), Sink::new(&mut output));
@@ -1680,7 +1680,7 @@ pub(super) mod operations {
         }
     }
 
-    pub(in crate::native::facts) fn original_json(ranges: &[OperationRange], selected: Option<&Range<usize>>) -> String {
+    pub(in crate::native) fn original_json(ranges: &[OperationRange], selected: Option<&Range<usize>>) -> String {
         let mut writer = Writer(Vec::new());
         let input = OriginalRanges { context: ranges.as_ptr().cast(), count: ranges.len(), range };
         unsafe {

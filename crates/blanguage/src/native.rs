@@ -16,9 +16,273 @@ mod disassemble;
 pub use disassemble::{DecodeError, instructions_json};
 
 #[cfg(feature = "compiler")]
-mod facts;
+#[path = "native/relocation_view.rs"]
+mod relocation_view;
+#[cfg(feature = "compiler")]
+#[path = "native/image_json.rs"]
+mod image_json;
+#[cfg(feature = "compiler")]
+#[path = "native/facts/material.rs"]
+pub(crate) mod material;
+#[cfg(feature = "compiler")]
+pub use material::SavedSources;
 
+// The native writer consumes these views synchronously, while their image stays borrowed.
 #[cfg(feature = "compiler")]
-pub use facts::SavedSources;
-#[cfg(feature = "compiler")]
-pub(crate) use facts::material;
+mod report {
+    use super::*;
+    use crate::{TemplateProgram, ir::ProgramInterface, resource};
+    use std::{collections::btree_map, ffi::c_void, ops::Range, ptr};
+    use disassemble::{Sink, emit};
+    use relocation_view::BorrowedBytes as Bytes;
+
+    type Addr = *const c_void;
+    type Context = *mut c_void;
+    type Error = Box<dyn std::error::Error>;
+    pub(super) type Result<T> = std::result::Result<T, Error>;
+    fn addr<T>(value: &T) -> Addr { ptr::from_ref(value).cast() }
+    fn text(value: &str) -> Bytes { Bytes::new(value.as_bytes()) }
+    fn report(build: impl FnOnce(Sink) -> Result<()>) -> Result<String> {
+        let mut output = String::new();
+        build(Sink::string(&mut output))?;
+        Ok(output)
+    }
+
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct ImageRange { start: usize, end: usize, selected: u32 }
+    impl ImageRange {
+        fn checked(range: Range<usize>) -> Result<Self> {
+            if range.start > range.end { return Err("CPU source query range is reversed".into()); }
+            Ok(Self { start: range.start, end: range.end, selected: 1 })
+        }
+        fn optional(self) -> Option<Range<usize>> { (self.selected != 0).then_some(self.start..self.end) }
+    }
+    #[repr(C)]
+    struct Regions { total: usize, main: usize, tails: Bytes, retained: u32 }
+    #[repr(C)]
+    struct Stage { kind: u32, continuation: u32, values: u32, words: usize, source: usize, target: usize,
+        first: Addr, second: Addr, third: Addr, initialize: Bytes, stride: usize }
+    #[repr(C)]
+    struct ImageEmit { context: Context, leaf: unsafe extern "C" fn(Context, u32, Addr, ImageRange, Sink) -> u32 }
+    #[repr(C)]
+    struct Program { name: Bytes, stages: usize, functions: usize, resources: usize, module: Addr }
+    #[repr(C)]
+    struct Part { item: Addr, name: Bytes, kind: u32 }
+    #[repr(C)]
+    struct Section { name: Bytes, bytes: Bytes, section: Addr, flags: u32, relocations: usize }
+    #[repr(C)]
+    struct Relocation { offset: usize, section: usize, value: u32, kind: u32, imported: u32, library: Bytes, symbol: Bytes }
+    #[repr(C)]
+    struct Symbol { name: Bytes, section: usize, value: u32, present: u32 }
+    #[repr(C)]
+    struct ModuleHost {
+        context: Context,
+        section: unsafe extern "C" fn(Context, usize) -> Section,
+        relocation: unsafe extern "C" fn(Addr, usize) -> Relocation,
+        symbol: unsafe extern "C" fn(Context) -> Symbol,
+        decode: unsafe extern "C" fn(Context, usize, usize, usize, Sink) -> u32,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.artifact_encoding::write_native_source_report"]
+        fn write_source(view: Regions, range: ImageRange, sink: Sink, source: Addr,
+            origin: unsafe extern "C" fn(Addr, Sink, ImageRange, u32));
+        #[link_name = "bootstrap.artifact_encoding::write_native_stage_report"]
+        fn write_stage(view: Stage, range: ImageRange, sink: Sink, emit: ImageEmit) -> u32;
+        #[link_name = "bootstrap.artifact_encoding::write_native_program_report"]
+        fn write_program(view: Program, range: ImageRange, sink: Sink, image: Addr,
+            part: unsafe extern "C" fn(Addr, u32, usize) -> Part, emit: ImageEmit) -> u32;
+        #[link_name = "bootstrap.artifact_encoding::write_module_image_report"]
+        fn write_module(sections: usize, sink: Sink, host: ModuleHost) -> u32;
+    }
+
+    impl CodeSources {
+        pub(crate) fn function_abi_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
+            match self {
+                Self::Emitted { function_abi: abi, .. } => abi.as_ref().map_or_else(|| "null".into(), |abi| material::abi::emitted_json(abi, selected)),
+                Self::Restored(saved) => saved.function_abi_json(selected),
+                Self::Unavailable => "null".into(),
+            }
+        }
+        pub(crate) fn operation_ranges_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
+            match self {
+                Self::Emitted { operation_ranges, .. } => operation_ranges.as_ref().map_or_else(|| "null".into(),
+                    |ranges| material::operations::original_json(ranges, selected)),
+                Self::Restored(saved) => saved.operation_ranges_json(selected),
+                Self::Unavailable => "null".into(),
+            }
+        }
+    }
+
+    impl NativeCode {
+        /// Borrows original source records for a range relative to byte zero of this code image.
+        pub fn source_json(&self, range: Range<usize>) -> Result<String> {
+            let range = ImageRange::checked(range)?;
+            report(|sink| self.report_into(range, 0, sink))
+        }
+
+        /// Observes emitted code using the caller's address for byte zero.
+        pub fn code_json(&self, ip: u64) -> Result<String> {
+            report(|sink| self.report_into(ImageRange::default(), ip, sink))
+        }
+
+        fn report_into(&self, range: ImageRange, ip: u64, sink: Sink) -> Result<()> {
+            if range.selected == 0 { return image_json::write(self, ip, sink); }
+            unsafe extern "C" fn origin(source: Addr, sink: Sink, range: ImageRange, kind: u32) {
+                let source = unsafe { &*source.cast::<CodeSources>() };
+                match kind {
+                    0 => sink.append(&source.function_abi_json(range.optional().as_ref())),
+                    _ => sink.append(&source.operation_ranges_json(range.optional().as_ref())),
+                }
+            }
+            let view = Regions { total: self.bytes.len(), main: self.function_end,
+                tails: Bytes::new(self.tail_regions.as_deref().unwrap_or(&[])),
+                retained: self.tail_regions.is_some().into() };
+            unsafe { write_source(view, range, sink, addr(&self.sources), origin) };
+            Ok(())
+        }
+    }
+
+    fn emit_image(sink: Sink, build: impl FnOnce(Sink, ImageEmit) -> u32) -> Result<()> {
+        unsafe extern "C" fn leaf(output: Context, kind: u32, item: Addr, range: ImageRange, sink: Sink) -> u32 {
+            let result = unsafe {
+                match kind {
+                    0 => (&*item.cast::<NativeCode>()).report_into(range, 0, sink),
+                    1 => (&*item.cast::<StageCode>()).report_into(range, sink),
+                    2 => (&*item.cast::<ModuleCode>()).report_into(sink),
+                    3 => (&*item.cast::<ProgramImage<TemplateProgram>>()).report_into(range, sink),
+                    4 => (&*item.cast::<crate::spirv::ProgramImage<TemplateProgram>>())
+                        .code_json().map(|value| sink.append(&value)).map_err(Into::into),
+                    _ => unreachable!(),
+                }
+            };
+            match result {
+                Ok(()) => 1,
+                Err(error) => { unsafe { *output.cast::<Option<Error>>() = Some(error) }; 0 }
+            }
+        }
+        let mut error: Option<Error> = None;
+        let host = ImageEmit { context: ptr::from_mut(&mut error).cast(), leaf };
+        if build(sink, host) != 0 { Ok(()) } else { Err(error.unwrap()) }
+    }
+
+    impl StageCode {
+        /// Each leaf is observed at its own byte-zero origin.
+        pub fn code_json(&self) -> Result<String> { report(|sink| self.report_into(ImageRange::default(), sink)) }
+
+        fn report_into(&self, range: ImageRange, sink: Sink) -> Result<()> {
+            let empty = || Bytes::new::<NativeCode>(&[]);
+            let view = match self {
+                Self::Element { main, continuation, result } => {
+                    let (tag, second, third, source, target) = match continuation {
+                        None => (0, ptr::null(), ptr::null(), 0, 0),
+                        Some(ContinuationCode::ReductionTail(code)) => (1, addr(code), ptr::null(), 0, 0),
+                        Some(ContinuationCode::ScanAdd(code)) => (2, addr(code), ptr::null(), 0, 0),
+                        Some(ContinuationCode::CompactScatter(code)) => (3, addr(code), ptr::null(), 0, 0),
+                        Some(ContinuationCode::SegmentedFinish(code)) => (4, addr(code), ptr::null(), 0, 0),
+                        Some(ContinuationCode::Scan { prefix, apply, source, target }) =>
+                            (5, addr(prefix), addr(apply), *source, *target),
+                    };
+                    Stage { kind: 0, continuation: tag, values: matches!(result, RangeResult::Values(_)).into(),
+                        words: result.words(), source, target, first: addr(main), second, third, initialize: empty(), stride: 0 }
+                }
+                Self::Sort(code) => Stage { kind: 1, continuation: 0, values: 0, words: 0, source: code.source,
+                    target: code.target, first: addr(&code.histogram), second: addr(&code.scatter), third: addr(&code.gather),
+                    initialize: Bytes::new(&code.initialize), stride: std::mem::size_of::<NativeCode>() },
+            };
+            emit_image(sink, |sink, host| unsafe { write_stage(view, range, sink, host) })
+        }
+    }
+
+    impl<P> ProgramImage<P> {
+        /// Observes the current compiler output and its resource images.
+        pub fn code_json(&self) -> Result<String> { self.facts_json(None) }
+        pub fn source_json(&self, range: Range<usize>) -> Result<String> {
+            let range = ImageRange::checked(range)?;
+            report(|sink| self.report_into(range, sink))
+        }
+        pub(crate) fn facts_json(&self, selected: Option<&Range<usize>>) -> Result<String> {
+            let range = selected.map_or(Ok(ImageRange::default()), |range| ImageRange::checked(range.clone()))?;
+            report(|sink| self.report_into(range, sink))
+        }
+        fn report_into(&self, range: ImageRange, sink: Sink) -> Result<()> {
+            unsafe extern "C" fn part<P>(image: Addr, kind: u32, index: usize) -> Part {
+                let image = unsafe { &*image.cast::<ProgramImage<P>>() };
+                let (item, name, kind) = match kind {
+                    0 => (addr(&image.stages()[index]), "", 1),
+                    1 => { let (name, code) = &image.functions()[index]; (addr(code), name.as_str(), 0) },
+                    2 => match &image.resources.as_ref().unwrap().images[index] {
+                        resource::Image::Cpu(code) => (addr(code), "", 3),
+                        resource::Image::Gpu(code) => (addr(code), "", 4),
+                    },
+                    _ => unreachable!(),
+                };
+                Part { item, name: text(name), kind }
+            }
+            let view = Program { name: text(self.program().name()), stages: self.stages().len(),
+                functions: self.functions().len(), resources: self.resources.as_ref().map_or(0, |module| module.images.len()),
+                module: self.module_code.as_ref().map_or(ptr::null(), addr) };
+            emit_image(sink, |sink, host| unsafe { write_program(view, range, sink, addr(self), part::<P>, host) })
+        }
+    }
+
+    struct ModuleReport<'a> {
+        image: &'a ModuleCode, symbols: btree_map::Iter<'a, String, (usize, u32)>, error: Option<String>,
+    }
+    impl ModuleReport<'_> {
+        unsafe extern "C" fn section(context: Context, at: usize) -> Section {
+            let section = &unsafe { &*context.cast::<Self>() }.image.sections[at];
+            Section { name: text(&section.name), bytes: Bytes::new(&section.bytes), section: addr(section),
+                flags: section.flags, relocations: section.relocations.len() }
+        }
+        unsafe extern "C" fn relocation(section: Addr, at: usize) -> Relocation {
+            let row = &unsafe { &*section.cast::<ModuleSection>() }.relocations[at];
+            let (section, value, imported, library, symbol) = match &row.target {
+                ModuleTarget::Section { section, value } => (*section, *value, 0, "", ""),
+                ModuleTarget::Import(name) => (0, 0, 1, name.library.as_str(), name.symbol.as_str()),
+            };
+            Relocation { offset: row.offset, section, value, kind: row.kind.into(), imported,
+                library: text(library), symbol: text(symbol) }
+        }
+        unsafe extern "C" fn symbol(context: Context) -> Symbol {
+            match unsafe { &mut *context.cast::<Self>() }.symbols.next() {
+                Some((name, &(section, value))) => Symbol { name: text(name), section, value, present: 1 },
+                None => Symbol { name: text(""), section: 0, value: 0, present: 0 },
+            }
+        }
+        unsafe extern "C" fn decode(context: Context, index: usize, start: usize, end: usize, sink: Sink) -> u32 {
+            let input = unsafe { &mut *context.cast::<Self>() };
+            match emit(&input.image.sections[index].bytes[start..end], start as u64, sink) {
+                Ok(()) => 1,
+                Err(mut error) => {
+                    error.offset += start;
+                    input.error = Some(format!("COFF module section {index}: {error}"));
+                    0
+                }
+            }
+        }
+    }
+
+    impl ModuleCode {
+        /// Observes selected COFF sections, with addresses relative to each section.
+        pub fn code_json(&self) -> Result<String> { report(|sink| self.report_into(sink)) }
+
+        fn report_into(&self, sink: Sink) -> Result<()> {
+            let mut input = ModuleReport { image: self, symbols: self.symbols.iter(), error: None };
+            let host = ModuleHost { context: ptr::from_mut(&mut input).cast(), section: ModuleReport::section,
+                relocation: ModuleReport::relocation, symbol: ModuleReport::symbol, decode: ModuleReport::decode };
+            let message = match unsafe { write_module(self.sections.len(), sink, host) } {
+                0 => return Ok(()),
+                1 => return Err(input.error.unwrap().into()),
+                2 => "COFF module x64 .pdata contains an incomplete function record",
+                3 => "COFF module .pdata field has multiple relocations",
+                4 => "COFF module .pdata target section is outside the section table",
+                5 => "COFF module .pdata address is outside its target section",
+                6 => "COFF module .pdata function range is reversed",
+                7 => "COFF module report range storage allocation failed",
+                _ => unreachable!(),
+            };
+            Err(message.into())
+        }
+    }
+}
