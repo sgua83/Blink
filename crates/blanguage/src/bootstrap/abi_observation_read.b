@@ -114,8 +114,8 @@ void read_fields(address state,read array<AbiField,9> format,address values,u64 
     }
 }
 
-void read_parallel(address state,address row,ArtifactSink sink,bool report,AbiOriginReader host) on cpu
-    requires nonzero(sink.append) requires nonzero(host.origin) {
+void read_parallel(address state,address row,ArtifactSink sink,bool report) on cpu
+    requires nonzero(sink.append) {
     let part=tag(state,23u64,AbiReadStatus::Part);
     unsafe_position<AbiEvent>(row).part=part;
     let values=address_of(unsafe_position<AbiEvent>(row).values[0]);
@@ -129,17 +129,20 @@ void read_parallel(address state,address row,ArtifactSink sink,bool report,AbiOr
     let event=unsafe_position<AbiEvent>(row);
     if(report){abi_part_start(event,sink);}
     let cursor=unsafe_position<Cursor>(state);
-    u64 position=cursor.result.end;
-    if(host.origin(host.context,cursor.input,address_of(position),report ? 1 : 0,sink)==0){
+    let origin=read_operation_origin(cursor.input,cursor.result.end,sink,report ? 1 : 0);
+    unsafe_position<Cursor>(state).result.end=origin.end;
+    if(origin.status!=OperationReadStatus::Ready){
+        unsafe_position<Cursor>(state).result.bad_text=origin.bad_text;
+        unsafe_position<Cursor>(state).result.source_status=origin.source_status;
+        unsafe_position<Cursor>(state).result.origin_status=origin.status;
         fail(state,AbiReadStatus::Origin);
         return;
     }
-    unsafe_position<Cursor>(state).result.end=unsafe_position<u64>(address_of(position));
     if(report){abi_part_fields(event,sink);}
 }
 
-bool read_event(address state,AbiSelection selection,ArtifactSink sink,bool report,bool separated,AbiOriginReader host) on cpu
-    requires nonzero(sink.append) requires nonzero(host.origin) {
+bool read_event(address state,AbiSelection selection,ArtifactSink sink,bool report,bool separated) on cpu
+    requires nonzero(sink.append) {
     let start=number(state,8u64);
     let end=number(state,8u64);
     let kind=tag(state,16u64,AbiReadStatus::Kind);
@@ -158,15 +161,15 @@ bool read_event(address state,AbiSelection selection,ArtifactSink sink,bool repo
         abi_event_start(unsafe_position<AbiEvent>(owner),sink);
     }
     if(kind==1||kind==2){read_parameter(state,sink,selected);}
-    if(kind==15){read_parallel(state,owner,sink,selected,host);}
+    if(kind==15){read_parallel(state,owner,sink,selected);}
     if(selected){ascii(sink,"}");}
     return selected;
 }
 
 extern "C" AbiRead read_function_abi(EncodedBytes input,u64 start,AbiSelection selection,
-    AbiOriginReader host,ArtifactSink sink,u32 output) on cpu
-    requires nonzero(host.origin) requires nonzero(sink.append) {
-    Cursor cursor=Cursor(input,AbiRead(start,0u64,EncodedBytes(address(),0u64),AbiReadStatus::Ready,0,SourceFactStatus::Ready));
+    ArtifactSink sink,u32 output) on cpu
+    requires nonzero(sink.append) {
+    Cursor cursor=Cursor(input,AbiRead(start,0u64,EncodedBytes(address(),0u64),AbiReadStatus::Ready,0,SourceFactStatus::Ready,OperationReadStatus::Ready));
     let state=address_of(cursor);
     let report=output!=0;
     if(report){ascii(sink,"{\"kind\":\"function_abi\",\"definition\":");}
@@ -181,7 +184,7 @@ extern "C" AbiRead read_function_abi(EncodedBytes input,u64 start,AbiSelection s
     u64 index=0u64;
     bool separated=false;
     while(index<count&&status(state)==AbiReadStatus::Ready){
-        separated=read_event(state,selection,sink,report,separated,host)||separated;
+        separated=read_event(state,selection,sink,report,separated)||separated;
         index+=1u64;
     }
     if(report){ascii(sink,"]}");}

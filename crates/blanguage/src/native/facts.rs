@@ -30,12 +30,8 @@ impl CodeSources {
     }
     pub(crate) fn operation_ranges_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
         match self {
-            Self::Emitted { operation_ranges, .. } => operation_ranges.as_ref().map_or_else(|| "null".into(), |ranges| array(ranges.iter().filter(|range| selected.is_none_or(|selected|
-                range.start.max(selected.start) < range.end.min(selected.end))).map(|range| object(&[
-                ("start_byte", range.start.to_string()), ("end_byte", range.end.to_string()),
-                ("byte_length", (range.end - range.start).to_string()),
-                ("includes_nested_operations", range.includes_nested_operations.to_string()), ("origin", range.origin.ir_json()),
-            ])))),
+            Self::Emitted { operation_ranges, .. } => operation_ranges.as_ref().map_or_else(|| "null".into(),
+                |ranges| material::operations::original_json(ranges, selected)),
             Self::Restored(saved) => saved.operation_ranges_json(selected),
             Self::Unavailable => "null".into(),
         }

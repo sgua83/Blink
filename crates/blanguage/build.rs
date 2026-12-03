@@ -223,10 +223,12 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "artifact_encoding" => &["spirv_observation", "bindings", "text_core", "unicode_scalar"],
                 "cpu_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
                 "coff_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
-                "source_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
+                "source_observation" => &["artifact_encoding", "spirv_observation", "build_digest", "text_core"],
                 "source_observation_read" => &["source_observation", "artifact_encoding", "spirv_observation"],
                 "abi_observation" => &["artifact_encoding", "spirv_observation"],
-                "abi_observation_read" => &["abi_observation", "source_observation_read", "source_observation", "artifact_encoding", "spirv_observation"],
+                "operation_observation" => &["artifact_encoding", "spirv_observation"],
+                "operation_observation_read" => &["operation_observation", "source_observation_read", "source_observation", "artifact_encoding", "spirv_observation"],
+                "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding", "spirv_observation"],
                 "export_output" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
@@ -352,6 +354,8 @@ const MODULES: &[&str] = &[
     "source_observation",
     "source_observation_read",
     "abi_observation",
+    "operation_observation",
+    "operation_observation_read",
     "abi_observation_read",
     "spirv_file",
     "static_uses",

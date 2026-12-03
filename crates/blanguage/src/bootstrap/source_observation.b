@@ -1,13 +1,6 @@
 module bootstrap.source_observation;
 import bootstrap.build_digest;
-
-address at(address bytes,u64 offset) on cpu {
-    return unsafe_address(address_bits(bytes)+offset);
-}
-
-u64 byte_at(address bytes,u64 offset) on cpu {
-    return u64(unsafe_position<u8>(at(bytes,offset)));
-}
+import blink.text_core;
 
 void wire_word(ArtifactSink sink,u64 word) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(word),8u64);
@@ -32,37 +25,24 @@ void wire_optional_text(ArtifactSink sink,EncodedBytes bytes,bool present) on cp
     if(present){wire_text(sink,bytes);}
 }
 
-struct Coordinates { u64 line; u64 column; };
-
-void wire_position(ArtifactSink sink,bool present,Coordinates position) on cpu requires nonzero(sink.append) {
-    wire_bool(sink,present);
-    if(present){
-        wire_word(sink,position.line);
-        wire_word(sink,position.column);
-    }
+void wire_position(ArtifactSink sink,SourcePoint point) on cpu requires nonzero(sink.append) {
+    wire_bool(sink,true);
+    wire_word(sink,point.line);
+    wire_word(sink,point.column);
 }
 
 void wire_range(ArtifactSink sink,EncodedBytes source,u64 start,u64 end,bool present) on cpu
     requires nonzero(sink.append) {
     wire_word(sink,start);
     wire_word(sink,end);
-    Coordinates position=Coordinates(1u64,1u64);
-    Coordinates first=position;
-    Coordinates last=position;
     if(present){
-        let stop=start>end ? start : end;
-        u64 index=0u64;
-        while(index<stop){
-            let unit=byte_at(source.data,index);
-            if(unit==10u64){position.line+=1u64;position.column=1u64;}
-            else if((unit&192u64)!=128u64){position.column+=1u64;}
-            index+=1u64;
-            if(index==start){first=position;}
-            if(index==end){last=position;}
-        }
+        let span=source_span(source.data,start,end);
+        wire_position(sink,span.first);
+        wire_position(sink,span.last);
+    }else{
+        wire_bool(sink,false);
+        wire_bool(sink,false);
     }
-    wire_position(sink,present,first);
-    wire_position(sink,present,last);
 }
 
 void wire_definition(ArtifactSink sink,SourceFactDefinition definition) on cpu requires nonzero(sink.append) {
