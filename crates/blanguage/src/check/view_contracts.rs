@@ -2662,13 +2662,12 @@ fn converge(
             }).collect::<Outputs>();
             let access = stored_outputs(worker, &mut evaluation, &exposed, || &parameters)
                 .map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
-            // 来源条件按语义收敛；等价路径的重新组合不是新的调用合同。
+            // A change to another output field already decides the interface result.
             let interface_changed = access != state.interface.access || outputs.iter().any(|(output, value)| {
                 let old = &state.interface.outputs[output];
                 value.inputs != old.inputs || value.calls != old.calls || value.reads != old.reads
-                    || !value.sources.same_sources(&old.sources)
-                    || !value.sources.equivalent_paths(&old.sources)
-            });
+            }) || !relation::equivalent_output_paths(worker, &state.interface.outputs, &outputs)
+                .map_err(|error| borrow_worker_error(functions.values().copied(), crate::parallel::Error::Resource(error)))?;
             let entries = recursive.map(|inputs| inputs.entries);
             Ok((interface_changed || loops != state.loops || entries != state.entries)
                 .then_some(ConvergenceUpdate { name, loops, entries, outputs, stored: access, interface_changed }))

@@ -2227,6 +2227,87 @@ struct RoundEdges {
     condition: usize,
 }
 
+impl RoundEdges {
+    const END: Self = Self { before: ptr::null(), after: ptr::null(), stride: 0, condition: 0 };
+
+    fn borrow(before: &Edges<Origin>, after: &Edges<Origin>) -> Self {
+        let before = BorrowEdgeGroup::from(before);
+        let after = BorrowEdgeGroup::from(after);
+        let (tree, stride) = before.traversal();
+        Self { before: tree, after: after.traversal().0, stride, condition: before.condition_offset() }
+    }
+
+    unsafe extern "C" fn same_source(left: Borrowed, right: Borrowed) -> u32 {
+        u32::from(unsafe { *left.cast::<Origin>() == *right.cast::<Origin>() })
+    }
+}
+
+#[repr(C)]
+struct RoundPathPair<'a> {
+    before: &'a bounds::Clause,
+    after: &'a bounds::Clause,
+}
+
+#[repr(u32)]
+enum PathEquivalence { Different, Equivalent, ResourceError }
+
+#[repr(C)]
+struct PathComparison {
+    next: unsafe extern "C" fn(Slot) -> RoundEdges,
+    same_source: unsafe extern "C" fn(Borrowed, Borrowed) -> u32,
+    prove: unsafe extern "C" fn(Slot, WalkSlice) -> PathEquivalence,
+}
+
+struct OutputPathComparison<'worker, 'outputs> {
+    worker: &'worker crate::compiler::Worker,
+    before: &'outputs Outputs,
+    after: std::collections::btree_map::Iter<'outputs, Output, Borrow>,
+    error: std::mem::MaybeUninit<std::io::Error>,
+}
+
+impl OutputPathComparison<'_, '_> {
+    unsafe extern "C" fn next(context: Slot) -> RoundEdges {
+        let current = unsafe { &mut *context.cast::<Self>() };
+        match current.after.next() {
+            Some((output, value)) => RoundEdges::borrow(&current.before[output].sources, &value.sources),
+            None => RoundEdges::END,
+        }
+    }
+
+    unsafe extern "C" fn prove(context: Slot, work: WalkSlice) -> PathEquivalence {
+        let current = unsafe { &mut *context.cast::<Self>() };
+        // The B scan lends the pairs through the join, and both output maps are immutable.
+        let work = unsafe { std::slice::from_raw_parts(work.data.cast::<RoundPathPair>(), work.count) };
+        match crate::parallel::try_map(current.worker, work, |_| (), |_, pair| {
+            pair.after.equivalent(pair.before).then_some(()).ok_or(())
+        }) {
+            Ok(_) => PathEquivalence::Equivalent,
+            Err(crate::parallel::Error::Work(())) => PathEquivalence::Different,
+            Err(crate::parallel::Error::Resource(error)) => {
+                current.error.write(error);
+                PathEquivalence::ResourceError
+            }
+        }
+    }
+}
+
+pub(super) fn equivalent_output_paths(
+    worker: &crate::compiler::Worker, before: &Outputs, after: &Outputs,
+) -> std::io::Result<bool> {
+    let mut current = OutputPathComparison {
+        worker, before, after: after.iter(), error: std::mem::MaybeUninit::uninit(),
+    };
+    let comparison = PathComparison {
+        next: OutputPathComparison::next, same_source: RoundEdges::same_source,
+        prove: OutputPathComparison::prove,
+    };
+    match unsafe { compare_relation_paths(ptr::from_mut(&mut current).cast(), comparison) } {
+        PathEquivalence::Different => Ok(false),
+        PathEquivalence::Equivalent => Ok(true),
+        PathEquivalence::ResourceError => Err(unsafe { current.error.assume_init() }),
+    }
+}
+
 #[repr(C)]
 struct RoundHost {
     evaluate: unsafe extern "C" fn(Slot, usize, u32),
@@ -2239,6 +2320,8 @@ struct RoundHost {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.relation_order::compare_relation_paths"]
+    fn compare_relation_paths(context: Slot, comparison: PathComparison) -> PathEquivalence;
     #[link_name = "bootstrap.relation_order::solve_relation"]
     fn solve_relation(context: Slot, schedule: RoundSchedule, host: RoundHost);
 }
@@ -2263,7 +2346,7 @@ impl RelationSolve<'_, '_> {
         };
         let host = RoundHost {
             evaluate: Self::evaluate, observe: Self::observe,
-            edges: Self::edges, same_source: Self::same_source, equivalent_path: Self::equivalent_path,
+            edges: Self::edges, same_source: RoundEdges::same_source, equivalent_path: Self::equivalent_path,
             forget: Self::forget, advance: Self::advance,
         };
         unsafe { solve_relation(ptr::from_mut(self).cast(), schedule, host) };
@@ -2334,16 +2417,7 @@ impl RelationSolve<'_, '_> {
     unsafe extern "C" fn edges(context: Slot, index: usize) -> RoundEdges {
         let solve = unsafe { &*context.cast::<Self>() };
         let (id, value) = &solve.next[index];
-        let before = BorrowEdgeGroup::from(&solve.variables[id].sources);
-        let after = BorrowEdgeGroup::from(&value.sources);
-        let (tree, stride) = before.traversal();
-        RoundEdges {
-            before: tree, after: after.traversal().0, stride, condition: before.condition_offset(),
-        }
-    }
-
-    unsafe extern "C" fn same_source(left: Borrowed, right: Borrowed) -> u32 {
-        u32::from(unsafe { *left.cast::<Origin>() == *right.cast::<Origin>() })
+        RoundEdges::borrow(&solve.variables[id].sources, &value.sources)
     }
 
     unsafe extern "C" fn equivalent_path(left: &bounds::Clause, right: &bounds::Clause) -> u32 {

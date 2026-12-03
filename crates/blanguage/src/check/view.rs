@@ -124,18 +124,6 @@ impl<K: BorrowEdgeKey> EdgeTree<K> {
         i32::from(left.key != right.key || left.when != right.when)
     }
 
-    unsafe extern "C" fn same_row_key(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32 {
-        let left = unsafe { &*left.cast::<EdgePayload<K>>() };
-        let right = unsafe { &*right.cast::<EdgePayload<K>>() };
-        i32::from(left.key != right.key)
-    }
-
-    unsafe extern "C" fn equivalent_row_path(left: *const std::ffi::c_void, right: *const std::ffi::c_void) -> i32 {
-        let left = unsafe { &*left.cast::<EdgePayload<K>>() };
-        let right = unsafe { &*right.cast::<EdgePayload<K>>() };
-        i32::from(!left.when.equivalent(&right.when))
-    }
-
     fn compare_with(
         &self, other: &Self, compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32,
     ) -> i32 {
@@ -368,14 +356,6 @@ impl<K: BorrowEdgeKey> Edges<K>{
         if moved == 0 {
             unsafe { std::mem::ManuallyDrop::drop(&mut key) };
         }
-    }
-
-    pub(super) fn same_sources(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len() && self.0.compare_with(&other.0, EdgeTree::<K>::same_row_key) == 0
-    }
-
-    pub(super) fn equivalent_paths(&self, other: &Self) -> bool {
-        self.0.compare_with(&other.0, EdgeTree::<K>::equivalent_row_path) == 0
     }
 
     pub fn remove(&mut self, key: &K) -> Option<bounds::Clause> { self.0.remove(key) }

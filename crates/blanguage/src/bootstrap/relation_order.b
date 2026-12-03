@@ -556,8 +556,8 @@ void add_round_path(inout RoundPaths paths, RoundPathPair pair) on cpu {
     paths.count += 1u64;
 }
 
-bool collect_round_paths(RoundEdges edges, inout RoundPaths paths, RoundHost host) on cpu
-    requires nonzero(host.same_source)
+bool collect_round_paths(RoundEdges edges,inout RoundPaths paths,cfn<u32,address,address> same_source) on cpu
+    requires nonzero(same_source)
 {
     if (edges.before == edges.after) { return true; }
     let count = unsafe_position<OrderedTree>(edges.before).count;
@@ -568,7 +568,7 @@ bool collect_round_paths(RoundEdges edges, inout RoundPaths paths, RoundHost hos
     while (index < count) {
         let left = ordered_tree_step(edges.before,edges.stride,address_of(before),0);
         let right = ordered_tree_step(edges.after,edges.stride,address_of(after),0);
-        if (host.same_source(left,right) == 0) { return false; }
+        if (same_source(left,right) == 0) { return false; }
         let before_path = cell(left,edges.condition,1u64);
         let after_path = cell(right,edges.condition,1u64);
         if (unsafe_position<address>(before_path) != unsafe_position<address>(after_path)) {
@@ -579,13 +579,31 @@ bool collect_round_paths(RoundEdges edges, inout RoundPaths paths, RoundHost hos
     return true;
 }
 
+extern "C" PathEquivalence compare_relation_paths(address context,PathComparison comparison) on cpu
+    requires nonzero(comparison.next) requires nonzero(comparison.same_source) requires nonzero(comparison.prove)
+{
+    RoundPaths paths = RoundPaths(address(),0u64,0u64);
+    RoundEdges edges = comparison.next(context);
+    while (edges.before != address()) {
+        if (!collect_round_paths(edges,paths,comparison.same_source)) {
+            free(paths.pairs);
+            return PathEquivalence::Different;
+        }
+        edges = comparison.next(context);
+    }
+    let result = paths.count == 0u64 ? PathEquivalence::Equivalent
+        : comparison.prove(context,WalkSlice(paths.pairs,paths.count));
+    free(paths.pairs);
+    return result;
+}
+
 bool round_unchanged(address context, usize count, inout RoundPaths paths, RoundHost host) on cpu
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
 {
     paths.count = 0u64;
     usize index = 0u64;
     while (index < count) {
-        if (!collect_round_paths(host.edges(context,index),paths,host)) { return false; }
+        if (!collect_round_paths(host.edges(context,index),paths,host.same_source)) { return false; }
         index += 1u64;
     }
 

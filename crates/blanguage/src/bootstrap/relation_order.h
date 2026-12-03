@@ -95,6 +95,15 @@ struct RoundSchedule {
 };
 
 struct RoundEdges { address before; address after; usize stride; usize condition; };
+enum PathEquivalence : u32 { Different=0; Equivalent=1; ResourceError=2; };
+struct PathComparison {
+    cfn<RoundEdges,address> next;
+    cfn<u32,address,address> same_source;
+    cfn<PathEquivalence,address,WalkSlice> prove;
+};
+extern "C" PathEquivalence compare_relation_paths(address context,PathComparison comparison) on cpu
+    requires nonzero(comparison.next) requires nonzero(comparison.same_source) requires nonzero(comparison.prove);
+
 struct RoundHost {
     cfn<void,address,usize,u32> evaluate;
     cfn<void,address> observe;
