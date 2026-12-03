@@ -194,9 +194,9 @@ struct ResidencyContractHost {
     cfn<ResidencyContractStep,address,address> next;
     cfn<address,address,u64> reserve;
 };
-extern "C" void walk_residency_contracts(address context,address storage,ResidencyContractHost host) on cpu
+extern "C" void walk_residency_contracts(address context,ResidencyContractHost host) on cpu
     requires nonzero(host.root) requires nonzero(host.begin)
-    requires nonzero(host.next) requires nonzero(host.reserve);
+    requires nonzero(host.next);
 
 enum ChoiceAction:u32 { Absent=0; Yes=1; No=2; Join=3; Select=4; };
 enum JoinAction:u32 { Keep=0; Copy=1; Clear=2; Extend=3; Select=4; };

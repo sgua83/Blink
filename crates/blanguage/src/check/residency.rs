@@ -2350,6 +2350,13 @@ fn walk_dependencies(names: Context, mut items: impl Iterator<Item = DependencyI
     unsafe { collect_residency_dependencies(names, ptr::from_mut(&mut cursor).cast(), host) }
 }
 
+pub(super) fn argument_dependencies(arguments: &Arguments) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let actual = arguments.values().map(|value| DependencyItem::node(DependencyItemKind::Residency, value));
+    walk_dependencies(ptr::from_mut(&mut names).cast(), actual);
+    names
+}
+
 pub(super) fn dependencies<'a>(contract: &Contract, models: impl Iterator<Item = &'a Returned>) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let calls = contract.calls.iter().map(|call| DependencyItem::reference(&call.function, &call.arguments));
@@ -2728,22 +2735,20 @@ unsafe extern "C" fn snapshot_edge(context: Context, part: PathPart, index: usiz
     snapshot.fields.pop();
 }
 
-pub(super) fn output_sources<'a>(
-    units: impl Iterator<Item = (&'a str, Option<&'a Returned>, &'a [Option<Returned>])>,
-) -> Outputs {
-    units.map(|(name, returned, written)| {
-        let returned = returned.into_iter().map(|value| (OutputKind::Returned, value));
-        let written = written.iter().enumerate().filter_map(|(index, value)| {
-            value.as_ref().map(|value| (OutputKind::Written(index), value))
-        });
-        let values = returned.chain(written).filter_map(|(kind, value)| {
-            let mut snapshot = OutputSnapshot::default();
-            unsafe {
-                walk_resource_paths(ptr::from_mut(&mut snapshot).cast(), snapshot_shape(value), EmptyElements::Record, SNAPSHOT_PATH_HOST);
-            }
-            (!snapshot.paths.is_empty()).then_some((kind, snapshot.paths))
-        }).collect();
-        (name.to_owned(), values)
+pub(super) fn output_paths(returned: Option<&Returned>, written: &[Option<Returned>])
+    -> BTreeMap<OutputKind, OutputPaths>
+{
+    let returned = returned.into_iter().map(|value| (OutputKind::Returned, value));
+    let written = written.iter().enumerate().filter_map(|(index, value)| {
+        value.as_ref().map(|value| (OutputKind::Written(index), value))
+    });
+    returned.chain(written).filter_map(|(kind, value)| {
+        let mut snapshot = OutputSnapshot::default();
+        unsafe {
+            walk_resource_paths(ptr::from_mut(&mut snapshot).cast(), snapshot_shape(value),
+                EmptyElements::Record, SNAPSHOT_PATH_HOST);
+        }
+        (!snapshot.paths.is_empty()).then_some((kind, snapshot.paths))
     }).collect()
 }
 

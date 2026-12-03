@@ -406,9 +406,9 @@ address residency_work_slot(address work,u64 index) on cpu {
     return unsafe_address(address_bits(work)+index*size_of<ResidencyContractWork>());
 }
 
-extern "C" void walk_residency_contracts(address context,address storage,ResidencyContractHost host) on cpu
-    requires nonzero(host.root) requires nonzero(host.begin)
-    requires nonzero(host.next) requires nonzero(host.reserve) {
+extern "C" void walk_residency_contracts(address context,ResidencyContractHost host) on cpu
+    requires nonzero(host.root) requires nonzero(host.begin) requires nonzero(host.next) {
+    handle heap=GetProcessHeap();
     address work=address();
     u64 capacity=0u64;
     u64 count=0u64;
@@ -416,18 +416,20 @@ extern "C" void walk_residency_contracts(address context,address storage,Residen
     while(address_bits(current.name.bytes)!=0u64){
         host.begin(context,current);
         ResidencyContractStep next=host.next(context,current.provider);
-        while(next.state!=ResidencyContractState::End){
-            if(next.state==ResidencyContractState::Failed){return;}
+        while(next.state==ResidencyContractState::Known || next.state==ResidencyContractState::Loaded){
             if(next.state==ResidencyContractState::Loaded){
                 if(count==capacity){
-                    capacity=max(4u64,capacity*2u64);
-                    work=host.reserve(storage,capacity);
+                    u64 grown=max(4u64,capacity*2u64);
+                    usize bytes=grown*size_of<ResidencyContractWork>();
+                    work=capacity==0u64 ? HeapAlloc(heap,4,bytes) : HeapReAlloc(heap,4,work,bytes);
+                    capacity=grown;
                 }
                 unsafe_position<ResidencyContractWork>(residency_work_slot(work,count))=next.work;
                 count+=1u64;
             }
             next=host.next(context,current.provider);
         }
+        if(next.state==ResidencyContractState::Failed){break;}
         if(count==0u64){
             current=host.root(context);
         }else{
@@ -435,6 +437,7 @@ extern "C" void walk_residency_contracts(address context,address storage,Residen
             current=unsafe_position<ResidencyContractWork>(residency_work_slot(work,count));
         }
     }
+    if(capacity!=0u64){HeapFree(heap,0,work);}
 }
 
 bool same_residency_condition(address a,address b,ResidencyAlgebraHost host) on cpu

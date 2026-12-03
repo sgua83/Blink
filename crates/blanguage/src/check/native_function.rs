@@ -1074,7 +1074,7 @@ impl Builder<'_> {
             if !self.application_entry() {
                 // This range has no application caller whose later closure could consume the call.
                 // Consume the already closed imported contract with its actual CPU inputs now.
-                let (decoded, outputs) = residency_contracts(self.world, &self.functions, None)?;
+                let (decoded, outputs) = residency_contracts(self.world, &self.functions, Some(&call), None)?;
                 let known = ResidencyContracts { units: &self.functions.units, decoded: &decoded };
                 if residency::check_calls(std::iter::once(&call),&known,&outputs)? {
                     return self.fail(span,"B270","CPU范围尚不能交接该已编译函数所需的条件存储位置");
@@ -2059,7 +2059,25 @@ impl<'a> ResidencyContracts<'a> {
 }
 
 
-type ResidencyRoots<'a> = std::iter::Rev<std::collections::btree_map::Iter<'a, String, Option<Unit>>>;
+enum ResidencyRoots<'a> {
+    Module(std::iter::Rev<std::collections::btree_map::Iter<'a, String, Option<Unit>>>),
+    Range {
+        callee: Option<&'a str>,
+        origins: std::collections::btree_set::IntoIter<String>,
+    },
+}
+
+impl<'a> ResidencyRoots<'a> {
+    fn next(&mut self) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        match self {
+            Self::Module(roots) => roots.find_map(|(name, unit)|
+                unit.as_ref().map(|_| Cow::Borrowed(name.as_str()))),
+            Self::Range { callee, origins } => callee.take().map(Cow::Borrowed)
+                .or_else(|| origins.next().map(Cow::Owned)),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -2094,12 +2112,11 @@ struct ResidencyContractHost {
     root: unsafe extern "C" fn(ResidencyContext) -> ResidencyContractWork,
     begin: unsafe extern "C" fn(ResidencyContext, ResidencyContractWork),
     next: unsafe extern "C" fn(ResidencyContext, *const std::ffi::c_void) -> ResidencyContractStep,
-    reserve: unsafe extern "C" fn(ResidencyContext, usize) -> *mut ResidencyContractWork,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_path::walk_residency_contracts"]
-    fn b_walk_residency_contracts(context: ResidencyContext, storage: ResidencyContext, host: ResidencyContractHost);
+    fn walk_residency_contracts(context: ResidencyContext, host: ResidencyContractHost);
 }
 
 struct ResidencyImports<'a> {
@@ -2107,12 +2124,28 @@ struct ResidencyImports<'a> {
     module: &'a Module,
     imports: Option<&'a mut BTreeMap<String, Vec<u8>>>,
     roots: ResidencyRoots<'a>,
+    outputs: residency::Outputs,
     decoded: BTreeMap<String, Contract>,
     dependencies: std::collections::btree_set::IntoIter<String>,
     error: Option<Diagnostic>,
 }
 
 impl ResidencyImports<'_> {
+
+    fn enqueue(&mut self, name: &str, provider: Option<&crate::Definition>) -> Result<Option<ResidencyContractWork>> {
+        if self.outputs.contains_key(name) {
+            return Ok(None);
+        }
+        if let Some((symbol, unit)) = self.module.units.get_key_value(name)
+            .and_then(|(name, unit)| unit.as_ref().map(|unit| (name, unit)))
+        {
+            let contract = &unit.contract;
+            self.outputs.insert(symbol.clone(), residency::output_paths(contract.returned.as_ref(), &contract.written));
+            let owner = self.world.declarations.compiled_function(symbol).map(|(_, declaration, _)| declaration);
+            return Ok(Some(ResidencyContractWork::new(symbol, owner)));
+        }
+        self.load(name.to_owned(), provider).map(Some)
+    }
     fn load(&mut self, name: String, owner: Option<&crate::Definition>) -> Result<ResidencyContractWork> {
         use crate::module::codec::Decode;
         // A compiled call owns the table from which its private dependencies are read.
@@ -2145,6 +2178,7 @@ impl ResidencyImports<'_> {
         if let Some(imports) = &mut self.imports {
             imports.insert(name.clone(), bytes.to_vec());
         }
+        self.outputs.insert(name.clone(), residency::output_paths(contract.returned.as_ref(), &contract.written));
         let inserted = self.decoded.entry(name).insert_entry(contract);
         // B owns work order. The decoded table retains the name's bytes until that work ends.
         Ok(ResidencyContractWork::new(inserted.key(), Some(definition)))
@@ -2153,11 +2187,17 @@ impl ResidencyImports<'_> {
 
 unsafe extern "C" fn residency_import_root(context: ResidencyContext) -> ResidencyContractWork {
     let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
-    let Some((name, _)) = query.roots.find(|(_, unit)| unit.is_some()) else {
-        return ResidencyContractWork::end();
-    };
-    let owner = query.world.declarations.compiled_function(name).map(|(_, declaration, _)| declaration);
-    ResidencyContractWork::new(name, owner)
+    while let Some(name) = query.roots.next() {
+        match query.enqueue(&name, None) {
+            Ok(Some(work)) => return work,
+            Ok(None) => {},
+            Err(error) => {
+                query.error = Some(error);
+                break;
+            }
+        }
+    }
+    ResidencyContractWork::end()
 }
 
 unsafe extern "C" fn residency_import_begin(context: ResidencyContext, work: ResidencyContractWork) {
@@ -2174,14 +2214,18 @@ unsafe extern "C" fn residency_import_next(
     let query = unsafe { &mut *context.cast::<ResidencyImports<'_>>() };
     let mut step = ResidencyContractStep { state: ResidencyContractState::End, work: ResidencyContractWork::end() };
     if let Some(name) = query.dependencies.next() {
-        if query.module.units.get(&name).is_some_and(Option::is_some) || query.decoded.contains_key(&name) {
+        // Each local instance is already an ordered root at the module's own close.
+        if matches!(query.roots, ResidencyRoots::Module(_))
+            && query.module.units.get(&name).is_some_and(Option::is_some)
+        {
             step.state = ResidencyContractState::Known;
         } else {
-            match query.load(name, unsafe { owner.cast::<crate::Definition>().as_ref() }) {
-                Ok(work) => {
+            match query.enqueue(&name, unsafe { owner.cast::<crate::Definition>().as_ref() }) {
+                Ok(Some(work)) => {
                     step.state = ResidencyContractState::Loaded;
                     step.work = work;
                 }
+                Ok(None) => step.state = ResidencyContractState::Known,
                 Err(error) => {
                     step.state = ResidencyContractState::Failed;
                     query.error = Some(error);
@@ -2192,42 +2236,31 @@ unsafe extern "C" fn residency_import_next(
     step
 }
 
-unsafe extern "C" fn residency_reserve(storage: ResidencyContext, capacity: usize) -> *mut ResidencyContractWork {
-    let storage = unsafe { &mut *storage.cast::<Vec<std::mem::MaybeUninit<ResidencyContractWork>>>() };
-    storage.resize_with(capacity, std::mem::MaybeUninit::uninit);
-    storage.as_mut_ptr().cast()
-}
-
-unsafe fn walk_residency_contracts(context: ResidencyContext, host: ResidencyContractHost) {
-    let mut storage = Vec::<std::mem::MaybeUninit<ResidencyContractWork>>::new();
-    // Each work row borrows from the original module or the call's contract table.
-    unsafe { b_walk_residency_contracts(context, std::ptr::from_mut(&mut storage).cast(), host) };
-}
-
 fn residency_contracts(
     world: &World,
     module: &Module,
+    call: Option<&residency::Call>,
     imports: Option<&mut BTreeMap<String, Vec<u8>>>,
 ) -> Result<(BTreeMap<String, residency::Contract>, residency::Outputs)> {
+    let roots = match call {
+        Some(call) => ResidencyRoots::Range {
+            callee: Some(&call.function),
+            origins: residency::argument_dependencies(&call.arguments).into_iter(),
+        },
+        None => ResidencyRoots::Module(module.units.iter().rev()),
+    };
     let mut query = ResidencyImports {
-        world, module, imports, roots: module.units.iter().rev(), decoded: BTreeMap::new(),
+        world, module, imports, roots, outputs: BTreeMap::new(), decoded: BTreeMap::new(),
         dependencies: BTreeSet::new().into_iter(), error: None,
     };
     let host = ResidencyContractHost {
         root: residency_import_root, begin: residency_import_begin, next: residency_import_next,
-        reserve: residency_reserve,
     };
     unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
     if let Some(error) = query.error {
         return Err(error);
     }
-    let local = module.units.iter().filter_map(|(name, unit)| {
-        unit.as_ref().map(|unit| (name, &unit.contract))
-    });
-    let outputs = residency::output_sources(local.chain(&query.decoded).map(|(name, contract)| {
-        (name.as_str(), contract.returned.as_ref(), contract.written.as_slice())
-    }));
-    Ok((query.decoded.into_iter().map(|(name, contract)| (name, contract.residency)).collect(), outputs))
+    Ok((query.decoded.into_iter().map(|(name, contract)| (name, contract.residency)).collect(), query.outputs))
 }
 
 struct ResidencyExports<'a> {
@@ -2286,7 +2319,7 @@ fn export_residency_contracts(
         output: BTreeMap::new(),
     };
     let host = ResidencyContractHost {
-        root: residency_export_root, begin: residency_export_begin, next: residency_export_next, reserve: residency_reserve,
+        root: residency_export_root, begin: residency_export_begin, next: residency_export_next,
     };
     unsafe { walk_residency_contracts(std::ptr::from_mut(&mut query).cast(), host) };
     query.output
@@ -2305,7 +2338,7 @@ fn resolve_residencies(
         residency::Residency::Selected(_,a,b)=>unbound(a)&&unbound(b),
     }}
     resolve_views(world,module,None)?;
-    let (decoded, outputs) = residency_contracts(world, module, imports)?;
+    let (decoded, outputs) = residency_contracts(world, module, None, imports)?;
     let instances = module.units.values_mut()
         .map(|unit| unit.as_mut().unwrap())
         .filter(|unit| unit.function.is_some())
