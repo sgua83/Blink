@@ -518,3 +518,21 @@ struct TaskPacketLoan {
 extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
     requires nonzero(host.cell);
+
+struct TaskSelection {
+    address members; usize capacity; usize span;
+    address words; usize words_count; usize words_capacity;
+};
+struct TaskSelectedSlot { usize slot; u32 flags; };
+extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu;
+extern "C" u32 selected_task_slot(address selection, usize slot) on cpu;
+extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize first) on cpu;
+extern "C" void remember_task_word(address selection, address root, usize parent, usize byte, usize slot) on cpu;
+extern "C" void release_task_selection(address selection) on cpu;
+struct TaskWordHost {
+    address context;
+    cfn<address,address,usize,usize> location;
+    cfn<u32,address,usize> destination;
+};
+extern "C" void rewrite_task_words(address selection, TaskWordHost host) on cpu
+    requires nonzero(host.location) requires nonzero(host.destination);

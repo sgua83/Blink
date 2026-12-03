@@ -7,7 +7,7 @@ use crate::{
 };
 use blanguage::{ast::Access, ir::{Scalar, TaskPacketKind, TaskPayloadElements, Ty, align_up}};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::c_void,
     ptr::{self, NonNull},
 };
@@ -15,18 +15,94 @@ use std::{
 pub(super) type Entry = unsafe extern "C" fn(*mut Frame, *const u8, *mut u8) -> *mut c_void;
 pub(super) type Cleanup = unsafe extern "C" fn(*mut Frame, *const u8, *const u8, *mut c_void, u32) -> *mut c_void;
 
-// A root word belongs to the caller position or the task packet. Element
-// words are addressed through their owned source slot at the actual handoff.
-#[derive(Clone, Copy)]
-enum Word {
-    Root(*mut u32),
-    Element { slot: usize, byte: usize },
-}
-
+// The native selection owns its members and handle positions through the work handoff.
+#[repr(C)]
 #[derive(Default)]
 struct Selection {
-    slots: BTreeSet<usize>,
-    words: Vec<(Word, usize)>,
+    members: *mut c_void,
+    capacity: usize,
+    span: usize,
+    words: *mut c_void,
+    words_count: usize,
+    words_capacity: usize,
+}
+
+#[repr(C)]
+struct SelectedTaskSlot { slot: usize, flags: u32 }
+
+#[repr(C)]
+struct TaskWordHost {
+    context: *mut c_void,
+    location: unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut u8,
+    destination: unsafe extern "C" fn(*const c_void, usize) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::select_task_slot"]
+    fn select_task_slot(selection: &mut Selection, slot: usize, writable: u32) -> u32;
+    #[link_name = "codec.type_layout::selected_task_slot"]
+    fn selected_task_slot(selection: &Selection, slot: usize) -> u32;
+    #[link_name = "codec.type_layout::next_selected_task_slot"]
+    fn next_selected_task_slot(selection: &Selection, first: usize) -> SelectedTaskSlot;
+    #[link_name = "codec.type_layout::remember_task_word"]
+    fn remember_task_word(selection: &mut Selection, root: *const u8, parent: usize, byte: usize, slot: usize);
+    #[link_name = "codec.type_layout::release_task_selection"]
+    fn release_task_selection(selection: &mut Selection);
+    #[link_name = "codec.type_layout::rewrite_task_words"]
+    fn rewrite_task_words(selection: &Selection, host: TaskWordHost);
+}
+
+impl Selection {
+    fn select(&mut self, slot: usize, writable: bool) -> bool {
+        unsafe { select_task_slot(self, slot, u32::from(writable)) != 0 }
+    }
+
+    fn contains(&self, slot: usize) -> bool {
+        unsafe { selected_task_slot(self, slot) != 0 }
+    }
+
+    fn slots(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let mut first = 0;
+        std::iter::from_fn(move || {
+            let slot = unsafe { next_selected_task_slot(self, first) };
+            if slot.flags == 0 { return None; }
+            first = slot.slot + 1;
+            Some((slot.slot, slot.flags & 2 != 0))
+        })
+    }
+
+    fn remember(&mut self, word: *const u8, element: Option<(usize, usize)>, slot: usize) {
+        let (parent, byte) = element.unwrap_or((usize::MAX, 0));
+        unsafe { remember_task_word(self, word, parent, byte, slot); }
+    }
+
+    unsafe fn rewrite(&self, source: &mut Frame, destinations: &BTreeMap<usize, u32>) {
+        let mut transfer = TaskWordTransfer { source, destinations };
+        let host = TaskWordHost { context: ptr::from_mut(&mut transfer).cast(),
+            location: task_word_location, destination: task_word_destination };
+        unsafe { rewrite_task_words(self, host); }
+    }
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) { unsafe { release_task_selection(self); } }
+}
+
+struct TaskWordTransfer<'a> {
+    source: &'a mut Frame,
+    destinations: &'a BTreeMap<usize, u32>,
+}
+
+unsafe extern "C" fn task_word_location(context: *mut c_void, slot: usize, byte: usize) -> *mut u8 {
+    let transfer = unsafe { &mut *context.cast::<TaskWordTransfer<'_>>() };
+    let Some(ResidentData::Cpu(CpuDataset::Owned(data))) = transfer.source.data.datasets[slot].as_mut() else {
+        unreachable!("gathered element belongs to the original CPU owner");
+    };
+    unsafe { data.words.as_mut_ptr().cast::<u8>().add(byte) }
+}
+
+unsafe extern "C" fn task_word_destination(context: *const c_void, slot: usize) -> u32 {
+    unsafe { &*context.cast::<TaskWordTransfer<'_>>() }.destinations[&slot]
 }
 
 fn positions<'a>(
@@ -98,13 +174,9 @@ unsafe fn gather_value(
     };
     let dataset = |slot, word: *const u8, element: Option<(usize, usize)>| {
         if !shared {
-            let location = match element {
-                Some((owner, byte)) => Word::Element { slot: owner, byte },
-                None => Word::Root(word.cast::<u32>().cast_mut()),
-            };
-            selected.words.push((location, slot));
+            selected.remember(word, element, slot);
         }
-        if !selected.slots.insert(slot) {
+        if !selected.select(slot, false) {
             return Ok(None);
         }
         let storage = frame.data.datasets[slot].as_ref();
@@ -182,14 +254,10 @@ fn bind_borrowed_inputs(
     layout: &Ty, bytes: &[u8], owned: &mut Selection,
 ) -> Result<()> {
     let mut borrowed = Selection::default();
-    let mut writable = BTreeSet::new();
     for loan in dataset_loans(layout, bytes) {
         loan.require_cpu(source)?;
         if let DatasetBase::Frame(root) = loan.base {
-            borrowed.slots.insert(root);
-            if loan.access.writes() {
-                writable.insert(root);
-            }
+            borrowed.select(root, loan.access.writes());
         }
         if loan.access.reads() && loan.count != 0 && loan.element.contains_dataset() {
             let shared = loan.access == Access::Read;
@@ -206,16 +274,14 @@ fn bind_borrowed_inputs(
             unsafe { gather(source, field, bytes.as_ptr().add(*offset as usize), &mut borrowed, true)? };
         }
     }
-    let selected=borrowed.slots;
-    if let Some(&last)=selected.last() {
+    if borrowed.span != 0 {
         // Borrowed element storage keeps the caller's nested handle numbers.
-        destination.datasets.try_reserve(last+1)?;
-        destination.datasets.resize_with(last+1,||None);
-        for &slot in &selected {
+        destination.datasets.try_reserve(borrowed.span)?;
+        destination.datasets.resize_with(borrowed.span,||None);
+        for (slot, writable) in borrowed.slots() {
             let (ty, stride, count, pointer) = source.data.datasets[slot].as_ref().and_then(cpu_storage).unwrap();
             // The parent may move storage slots while the task is still active.
             let layout = CpuBorrowLayout::Task(ty.clone());
-            let writable = writable.contains(&slot);
             let pointer = if writable {
                 source.storage_address(slot as u32) as usize as *mut u32
             } else {
@@ -225,15 +291,14 @@ fn bind_borrowed_inputs(
                 layout, stride, count, pointer, writable,
             }));
         }
-        source.data.domains.borrow_task_into(&mut destination.domains, |slot| selected.contains(&slot));
+        source.data.domains.borrow_task_into(&mut destination.domains, |slot| borrowed.contains(slot));
     }
     Ok(())
 }
 
 /// Every recorded word stays live through this Frame handoff. Reserve before rewriting any word.
 unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Selection) -> Result<()> {
-    let Selection { slots: selected, words } = selected;
-    if selected.is_empty() {
+    if selected.span == 0 {
         return Ok(());
     }
     let start = destination.data.datasets.len();
@@ -245,7 +310,8 @@ unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Select
         .filter_map(|(slot, data)| data.is_none().then_some(slot))
         .chain(start..);
     let slots: BTreeMap<_, _> = selected
-        .into_iter()
+        .slots()
+        .map(|(slot, _)| slot)
         .zip(destinations)
         .map(|(source, target)| Ok((source, u32::try_from(target)?)))
         .collect::<Result<_>>()?;
@@ -257,18 +323,8 @@ unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Select
         destination.data.domains.try_reserve(plan.moved)?;
     }
 
-    for (word, old) in words {
-        let word=match word {
-            Word::Root(word)=>word,
-            Word::Element{slot,byte}=>{
-                let Some(ResidentData::Cpu(CpuDataset::Owned(data)))=source.data.datasets[slot].as_mut() else {
-                    unreachable!("gathered element belongs to the original CPU owner");
-                };
-                unsafe { data.words.as_mut_ptr().cast::<u8>().add(byte).cast::<u32>() }
-            }
-        };
-        unsafe { word.write_unaligned(slots[&old].to_le()) };
-    }
+    unsafe { selected.rewrite(source,&slots); }
+    drop(selected);
     for (&old, &new) in &slots {
         let storage = source.data.datasets[old].take().unwrap();
         if new as usize == destination.data.datasets.len() {

@@ -2406,3 +2406,87 @@ extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacke
     return TaskPacketLoan(index,0u64,0u64,0u64,0u64,0u64,0u64,TaskPacketAccess::Read,
         0,0,TaskPacketStatus::End);
 }
+
+extern "C" address realloc(address memory, usize bytes) on cpu from "ucrtbase.dll";
+extern "C" void free(address memory) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
+struct TaskWord { usize parent; usize byte; usize slot; };
+
+address resize_task_selection(address memory, usize bytes) on cpu {
+    let updated = realloc(memory,bytes);
+    if (updated == address()) { abort(); }
+    return updated;
+}
+
+extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu {
+    TaskSelection state = unsafe_position<TaskSelection>(selection);
+    if (slot >= state.capacity) {
+        let capacity = max(slot+1u64,max(64u64,state.capacity*2u64));
+        state.members = resize_task_selection(state.members,capacity);
+        usize index = state.capacity;
+        while (index < capacity) {
+            unsafe_position<u8>(task_payload_at(state.members,index)) = u8(0);
+            index += 1u64;
+        }
+        state.capacity = capacity;
+    }
+    let key = task_payload_at(state.members,slot);
+    let previous = unsafe_position<u8>(key);
+    unsafe_position<u8>(key) = previous | (writable != 0 ? u8(3) : u8(1));
+    state.span = max(state.span,slot+1u64);
+    unsafe_position<TaskSelection>(selection) = state;
+    return u32(previous == 0);
+}
+
+extern "C" u32 selected_task_slot(address selection, usize slot) on cpu {
+    let state = unsafe_position<TaskSelection>(selection);
+    if (slot >= state.span) { return 0; }
+    return u32(unsafe_position<u8>(task_payload_at(state.members,slot)));
+}
+
+extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize first) on cpu {
+    let state = unsafe_position<TaskSelection>(selection);
+    usize slot = first;
+    while (slot < state.span) {
+        let flags = unsafe_position<u8>(task_payload_at(state.members,slot));
+        if (flags != 0) { return TaskSelectedSlot(slot,u32(flags)); }
+        slot += 1u64;
+    }
+    return TaskSelectedSlot(state.span,0);
+}
+
+extern "C" void remember_task_word(address selection, address root, usize parent, usize byte, usize slot) on cpu {
+    TaskSelection state = unsafe_position<TaskSelection>(selection);
+    if (state.words_count == state.words_capacity) {
+        state.words_capacity = max(8u64,state.words_capacity*2u64);
+        state.words = resize_task_selection(state.words,state.words_capacity*size_of<TaskWord>());
+    }
+    let position = task_payload_at(state.words,state.words_count*size_of<TaskWord>());
+    let location = parent == ~0u64 ? address_bits(root) : byte;
+    unsafe_position<TaskWord>(position) = TaskWord(parent,location,slot);
+    state.words_count += 1u64;
+    unsafe_position<TaskSelection>(selection) = state;
+}
+
+extern "C" void release_task_selection(address selection) on cpu {
+    let state = unsafe_position<TaskSelection>(selection);
+    free(state.words);
+    free(state.members);
+}
+
+extern "C" void rewrite_task_words(address selection, TaskWordHost host) on cpu
+    requires nonzero(host.location) requires nonzero(host.destination) {
+    let state = unsafe_position<TaskSelection>(selection);
+    usize index = 0u64;
+    while (index < state.words_count) {
+        let word = unsafe_position<TaskWord>(task_payload_at(state.words,index*size_of<TaskWord>()));
+        let value = host.destination(host.context,word.slot);
+        let location = word.parent == ~0u64 ? unsafe_address(word.byte)
+            : host.location(host.context,word.parent,word.byte);
+        for (byte in 0..4) {
+            unsafe_position<u8>(task_payload_at(location,u64(byte))) = u8(value >> (byte*8));
+        }
+        index += 1u64;
+    }
+}
