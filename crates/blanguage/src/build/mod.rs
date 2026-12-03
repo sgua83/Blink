@@ -60,7 +60,14 @@ impl crate::Compiler {
         &self, path: &Path, root: &Path, entry: &str, target: Target, output: &Path,
         dependencies: Vec<crate::object::Input>,
     ) -> Result<Compilation> {
-        self.execute(|worker| compile_in(worker, path, root, entry, target, EntryOutput::Directory(output), dependencies, std::iter::empty(), None, None))
+        self.execute(|worker| {
+            let prepared = prepare_entry(worker, path, root, entry, target,
+                EntryOutput::Directory(output), || {
+                    if dependencies.is_empty() { return Ok(None); }
+                    crate::module::Imports::inputs(&dependencies).map(Some)
+                }, None, None)?;
+            prepared.complete(dependencies, std::iter::empty())
+        })
             .map_err(|error| match error {
                 crate::parallel::Error::Work(error) => error,
                 crate::parallel::Error::Resource(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
@@ -234,18 +241,48 @@ fn entry_artifact(path: &Path, root: &Path, entry: &str, target: &str, output: &
     output.join(unsafe { std::str::from_utf8_unchecked(&name) })
 }
 
-fn compile_in<'object>(
+struct EntryCode {
+    image: resource::Module,
+    identity: ArtifactIdentity,
+}
+
+struct PreparedEntry {
+    code: EntryCode,
+    declarations: Arc<crate::Declarations>,
+    artifact: PathBuf,
+    replace_existing: bool,
+    reused: bool,
+}
+
+impl PreparedEntry {
+    fn complete<'object>(self, inputs: Vec<crate::object::Input>,
+        borrowed: impl ExactSizeIterator<Item = &'object crate::object::Object>) -> Result<Compilation> {
+        let Self { code: EntryCode { mut image, identity }, declarations, artifact, replace_existing, reused } = self;
+        let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = entry_link(&mut image) {
+            link_entry(link, inputs, borrowed, &declarations)?
+        } else {
+            false
+        };
+        if !reused {
+            publish_generation(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()))?;
+        } else if changed {
+            publish(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()))?;
+        }
+        Ok(images(image, artifact, reused))
+    }
+}
+
+fn prepare_entry(
     worker: &crate::compiler::Worker, path: &Path, root: &Path, entry: &str,
-    target: Target, output: EntryOutput<'_>, dependencies: Vec<crate::object::Input>,
-    borrowed: impl ExactSizeIterator<Item = &'object crate::object::Object> + Clone, inputs: Option<&Inputs>,
-    entry_checks: Option<&crate::frontend::EntryChecks>,
-) -> Result<Compilation> {
+    target: Target, output: EntryOutput<'_>,
+    imports: impl FnOnce() -> crate::codec::Result<Option<crate::module::Imports>>,
+    inputs: Option<&Inputs>, entry_checks: Option<&crate::frontend::EntryChecks>,
+) -> Result<PreparedEntry> {
     let target_name = entry_backend(target)?;
     let path = if inputs.is_some() { path.into() } else { crate::source_path::canonicalize(path)? };
     let root = if inputs.is_some() { root.into() } else { crate::source_path::canonicalize(root)? };
-    let mut imports = crate::module::Imports::inputs(&dependencies).map_err(|e| std::io::Error::other(e.to_string()))?;
-    for object in borrowed.clone() { imports.object(object).map_err(|e| std::io::Error::other(e.to_string()))?; }
-    let imported = if dependencies.is_empty() && borrowed.len() == 0 { None } else { Some(&imports) };
+    let imports = imports().map_err(|error| io::Error::other(error.to_string()))?;
+    let imported = imports.as_ref();
     let (world, module, _) = crate::read_world(&path, &root, imported, &[], worker, inputs,
         Some(std::cell::RefCell::default()))?;
     let (artifact, replace_existing) = match output {
@@ -255,9 +292,9 @@ fn compile_in<'object>(
     let source = identity::sources(&path, &root,
         Selection::Entry { entry: entry.into(), target: target_name.into() },
         worker.compiler().max_parameter_bytes(), &world, &module, false)?;
-    let (image, reused) = produce(
-        &artifact, replace_existing, Some((dependencies, borrowed)),
-        |dependencies| {
+    let (code, reused) = produce::<_, _, Vec<u8>>(
+        &artifact, replace_existing, (),
+        |_| {
             let file = match FileBytes::read_path(&artifact) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -266,26 +303,19 @@ fn compile_in<'object>(
             let (identity, stored_image) = decode(&file)?;
             let Some(inputs) = identity::match_source(identity, &source)? else { return Ok(None); };
             let mut image = unsafe { resource::from_compiler_output(stored_image) }
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                .map_err(|error| io::Error::other(error.to_string()))?;
             let link = entry_link(&mut image);
             if !inputs.matches_entry(&world.declarations, imported, referenced_symbols(link.as_ref())) {
                 return Ok(None);
             }
-            let mut publication = None;
-            if imported.is_some() && let Some(link) = link {
-                let (owned, borrowed) = dependencies.take().unwrap();
-                if link_entry(link, owned, borrowed, &world.declarations)? {
-                    let offset = identity.as_ptr().addr() - file.as_ptr().addr();
-                    let range = offset..offset + identity.len();
-                    publication = Some(Publication {
-                        bytes: resource::compiler_output(&image),
-                        identity: Some(ArtifactIdentity::Existing { file, range }),
-                    });
-                }
-            }
-            Ok(Some(ArtifactProduct { value: image, publication }))
+            let start = identity.as_ptr().addr() - file.as_ptr().addr();
+            let range = start..start + identity.len();
+            Ok(Some(ArtifactProduct {
+                value: EntryCode { image, identity: ArtifactIdentity::Existing { file, range } },
+                publication: None,
+            }))
         },
-        |dependencies| {
+        |_| {
             let compilation =
                 crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), entry_checks)?;
             let compiled_images = compilation.programs.into_iter().map(|p| TemplateProgram(p.0))
@@ -296,9 +326,9 @@ fn compile_in<'object>(
                     } else {
                         crate::spirv::program::compile_in(worker, &p).map(resource::Image::Gpu)
                     }
-                    .map_err(std::io::Error::other)
+                    .map_err(io::Error::other)
                 })
-                .collect::<std::io::Result<Vec<_>>>()?;
+                .collect::<io::Result<Vec<_>>>()?;
             let mut image = resource::Module { types: Vec::new(), images: compiled_images };
             let direct = world.build_declarations.as_ref().unwrap().borrow();
             let declarations = used_declarations(&world, &direct);
@@ -306,19 +336,14 @@ fn compile_in<'object>(
             let imports_identity = identity::references(
                 &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter(),
             );
-            if imported.is_some() && let Some(link) = link {
-                let (owned, borrowed) = dependencies.take().unwrap();
-                link_entry(link, owned, borrowed, &world.declarations)?;
-            }
             let identity = identity::encode(&source, &imports_identity, None, &declarations);
-            let bytes = resource::compiler_output(&image);
             Ok(ArtifactProduct {
-                value: image,
-                publication: Some(Publication { bytes, identity: Some(ArtifactIdentity::Captured(identity)) }),
+                value: EntryCode { image, identity: ArtifactIdentity::Captured(identity) },
+                publication: None,
             })
         },
     )?;
-    Ok(images(image, artifact, reused))
+    Ok(PreparedEntry { code, declarations: world.declarations.clone(), artifact, replace_existing, reused })
 }
 #[repr(C)]
 #[derive(Default)]
@@ -773,7 +798,7 @@ struct CaptureSource {
 }
 
 #[repr(u64)]
-enum GraphUnitKind { Entry, Object, Module, Archive }
+enum GraphUnitKind { Entry, Object, Module, Archive, LinkedEntry }
 
 #[repr(C)]
 struct GraphRow {
@@ -808,6 +833,9 @@ unsafe extern "C" fn graph_row(units: *const c_void, index: usize) -> GraphRow {
         dependencies: unit.dependencies.as_ptr().cast(),
         count: unit.dependencies.len(),
         kind: match unit.kind {
+            UnitKind::Entry { target: Target::Cpu, .. }
+                if unit.dependencies.iter().any(|input| matches!(input, Dependency::Unit(_))) =>
+                    GraphUnitKind::LinkedEntry,
             UnitKind::Entry { .. } => GraphUnitKind::Entry,
             UnitKind::Object(ObjectKind::Module(_)) => GraphUnitKind::Module,
             UnitKind::Object(_) => GraphUnitKind::Object,
@@ -911,7 +939,7 @@ impl<'object> GraphPlan<'object> {
 
     fn original_unit(&self, job: usize) -> usize {
         if job < self.units { job } else {
-            // Extra jobs are the B planner's native-module contract jobs.
+            // Extra jobs prepare module contracts or entry code for their final consumer.
             unsafe { *self.storage.stages.add(job - self.units) }
         }
     }
@@ -999,12 +1027,13 @@ unsafe impl Sync for GraphExecution<'_, '_> {}
 enum GraphValue {
     Output(Output),
     Module(Box<object::ModuleEmission>),
+    Entry(std::cell::UnsafeCell<Option<Box<PreparedEntry>>>),
     Archive,
 }
 
 impl GraphValue {
     fn into_output(self) -> Output {
-        match self { Self::Output(value) => value, Self::Module(_) | Self::Archive => unreachable!() }
+        match self { Self::Output(value) => value, Self::Module(_) | Self::Entry(_) | Self::Archive => unreachable!() }
     }
 }
 
@@ -1029,8 +1058,25 @@ impl Published {
         match self.get(index) {
             GraphValue::Module(emission) => emission.contract.import_into(imports),
             GraphValue::Output(Output::Object(value)) => imports.object(&value.object),
-            GraphValue::Output(Output::Entry(_)) | GraphValue::Archive => unreachable!(),
+            GraphValue::Output(Output::Entry(_)) | GraphValue::Entry(_) | GraphValue::Archive => unreachable!(),
         }
+    }
+
+    fn imports(&self, plan: &GraphPlan<'_>, unit: usize) -> crate::codec::Result<crate::module::Imports> {
+        let mut imports = crate::module::Imports::default();
+        for provider in plan.dependencies(unit) {
+            match provider {
+                Dependency::Unit(id) => self.import_into(plan.contract(id), &mut imports)?,
+                Dependency::Object(value) => imports.object(value)?,
+            }
+        }
+        Ok(imports)
+    }
+
+    fn take_entry(&self, slot: usize) -> Box<PreparedEntry> {
+        let GraphValue::Entry(entry) = self.get(slot) else { unreachable!() };
+        // B only gives this prepared entry to its own publication job.
+        unsafe { (&mut *entry.get()).take().unwrap() }
     }
 }
 
@@ -1053,34 +1099,41 @@ impl GraphExecution<'_, '_> {
                     // B schedules only one object producer for this contract slot.
                     GraphValue::Module(emission) => Arc::new(unsafe { emission.emit(worker) }?),
                     GraphValue::Output(Output::Object(value)) => value.clone(),
-                    GraphValue::Output(Output::Entry(_)) | GraphValue::Archive => unreachable!(),
+                    GraphValue::Output(Output::Entry(_)) | GraphValue::Entry(_) | GraphValue::Archive => unreachable!(),
                 };
                 Ok(GraphValue::Output(Output::Object(object)))
             }
             UnitKind::Object(kind) => {
-                let import = || {
-                    let mut imports = crate::module::Imports::default();
-                    for provider in self.plan.dependencies(index) {
-                        match provider {
-                            Dependency::Unit(id) => published.import_into(self.plan.contract(id), &mut imports)?,
-                            Dependency::Object(value) => imports.object(value)?,
-                        }
-                    }
-                    Ok(imports)
-                };
+                let import = || published.imports(&self.plan, index);
                 match object::prepare_importing(worker, &source.path, &source.root, kind, artifact, Some(inputs), import)? {
                     object::PreparedObject::Built(value) => Ok(GraphValue::Output(Output::Object(Arc::new(value)))),
                     object::PreparedObject::Module(module) => Ok(GraphValue::Module(module)),
                 }
             }
             UnitKind::Entry { entry, target } => {
-                let providers = self.plan.dependencies(index).map(|dependency| match dependency {
+                let providers = || self.plan.dependencies(index).map(|dependency| match dependency {
                     Dependency::Unit(id) => &published.object(id).object,
                     Dependency::Object(object) => object,
                 });
-                compile_in(worker, &source.path, &source.root, entry, target, EntryOutput::Artifact(artifact),
-                    Vec::new(), providers, Some(inputs), inputs.entry_checks())
-                    .map(|value| GraphValue::Output(Output::Entry(value)))
+                if job != contract {
+                    return published.take_entry(contract).complete(Vec::new(), providers())
+                        .map(|value| GraphValue::Output(Output::Entry(value)));
+                }
+                let imports = || {
+                    if self.plan.dependencies(index).len() == 0 { return Ok(None); }
+                    published.imports(&self.plan, index).map(Some)
+                };
+                let prepared = prepare_entry(worker, &source.path, &source.root, entry, target,
+                    EntryOutput::Artifact(artifact), imports, Some(inputs), inputs.entry_checks())?;
+                if contract != index {
+                    return Ok(GraphValue::Entry(std::cell::UnsafeCell::new(Some(Box::new(prepared)))));
+                }
+                let result = if target == Target::Cpu {
+                    prepared.complete(Vec::new(), providers())
+                } else {
+                    prepared.complete(Vec::new(), std::iter::empty())
+                };
+                result.map(|value| GraphValue::Output(Output::Entry(value)))
             }
         }
     }

@@ -103,6 +103,14 @@ void release_destinations(address owner) on cpu {
     fact_tree_clear(owner);
 }
 
+bool entry_kind(GraphUnitKind kind) on cpu {
+    return kind==GraphUnitKind::Entry || kind==GraphUnitKind::LinkedEntry;
+}
+
+bool separate_preparation(GraphUnitKind kind) on cpu {
+    return kind==GraphUnitKind::Module || kind==GraphUnitKind::LinkedEntry;
+}
+
 struct GraphUnit { GraphRange dependencies; GraphUnitKind kind; };
 struct GraphInput { address units; address edges; u64 count; };
 struct GraphShape { u64 external_edges; u64 entries; };
@@ -325,9 +333,9 @@ GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage ou
     u64 modules=0u64;
     while (unit<source.count) {
         GraphRow row=source.row(source.units,unit);
-        entries+=u64(row.kind==GraphUnitKind::Entry);
+        entries+=u64(entry_kind(row.kind));
         u64 contract=unit;
-        if (row.kind==GraphUnitKind::Module) {
+        if (separate_preparation(row.kind)) {
             contract=source.count+modules;
             put_word(output.stages,modules,unit);
             modules+=1u64;
@@ -376,7 +384,7 @@ PlanStatus dependency_order(GraphInput input,Scratch work) on cpu {
                     if (edge.external==0u64) {
                         if (edge.index>=input.count) { return PlanStatus(OUT_OF_RANGE,edge.index); }
                         GraphUnitKind kind=unit_at(input,edge.index).kind;
-                        if (kind==GraphUnitKind::Entry || kind==GraphUnitKind::Archive) {
+                        if (entry_kind(kind) || kind==GraphUnitKind::Archive) {
                             return PlanStatus(ENTRY_PROVIDER,edge.index);
                         }
                         u64 state=word(work.states,edge.index);
@@ -513,33 +521,38 @@ void schedule_links(GraphInput input,GraphStorage output,Providers providers,add
     while (unit<input.count) {
         GraphUnit row=unit_at(input,unit);
         u64 contract=word(output.contracts,unit);
-        u64 count=0u64;
-        if (row.kind==GraphUnitKind::Entry) {
-            // Entry assembly reads each original provider in the selected closure.
+        u64 preparation_count=0u64;
+        u64 publication_count=0u64;
+        if (entry_kind(row.kind)) {
+            // Source preparation reads the selected contracts, not their code.
             GraphRange ordered=range_at(output.providers,unit);
             u64 at=0u64;
             while (at<ordered.count) {
                 u64 producer=word(providers.ids,ordered.start+at);
                 if (producer<input.count) {
-                    record_link(cursor,followers,producer,unit);
-                    count+=1u64;
+                    record_link(cursor,followers,word(output.contracts,producer),contract);
+                    preparation_count+=1u64;
+                    if (row.kind==GraphUnitKind::LinkedEntry) {
+                        record_link(cursor,followers,producer,unit);
+                        publication_count+=1u64;
+                    }
                 }
                 at+=1u64;
             }
         } else {
-            count=row.dependencies.count;
+            preparation_count=row.dependencies.count;
             u64 at=0u64;
-            while (at<count) {
+            while (at<preparation_count) {
                 u64 producer=edge_at(input,row.dependencies.start+at).index;
                 u64 output_slot=row.kind==GraphUnitKind::Archive ? producer : word(output.contracts,producer);
                 record_link(cursor,followers,output_slot,contract);
                 at+=1u64;
             }
         }
-        put_word(output.waiting,contract,count);
+        put_word(output.waiting,contract,preparation_count);
         if (contract!=unit) {
             record_link(cursor,followers,contract,unit);
-            put_word(output.waiting,unit,1u64);
+            put_word(output.waiting,unit,publication_count+1u64);
         }
         unit+=1u64;
     }
@@ -581,7 +594,7 @@ GraphPlan plan(GraphSource source) on cpu
     while (unit<source.count) {
         GraphRow row=source.row(source.units,unit);
         edge_count+=row.count;
-        modules+=u64(row.kind==GraphUnitKind::Module);
+        modules+=u64(separate_preparation(row.kind));
         unit+=1u64;
     }
     handle heap=GetProcessHeap();
