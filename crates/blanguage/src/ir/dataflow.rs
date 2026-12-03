@@ -580,6 +580,38 @@ fn instruction(value: &Inst) -> View {
     view
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RegisterFacts { kind: u32, integer: u32, floating: u32, bytes: u32 }
+
+#[repr(C)]
+pub(crate) struct RegisterHost {
+    ir: Host,
+    scalar: unsafe extern "C" fn(Span, usize) -> RegisterFacts,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::float_preserve"]
+    fn b_float_preserve(stage: Node, requested: u32, host: RegisterHost) -> u32;
+}
+
+unsafe extern "C" fn register_facts(registers: Span, index: usize) -> RegisterFacts {
+    let registers = unsafe { registers.as_slice::<Scalar>() };
+    let scalar = registers[index];
+    RegisterFacts {
+        kind: crate::builtin_types::ScalarCode::from(scalar) as u32,
+        integer: u32::from(scalar.is_integer()),
+        floating: u32::from(scalar.is_float()),
+        bytes: scalar.size(),
+    }
+}
+
+pub(crate) const REGISTER_HOST: RegisterHost = RegisterHost { ir: HOST, scalar: register_facts };
+pub(super) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
+    let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
+    unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, REGISTER_HOST) != 0 }
+}
+
 #[cfg(feature = "compiler")]
 mod compiler {
     use super::*;
@@ -600,44 +632,12 @@ mod compiler {
         unsafe{b_parallel_scope_required(Span::slice(code),HOST)!=0}
     }
 
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    struct RegisterFacts { kind: u32, integer: u32, floating: u32, bytes: u32 }
-
-    #[repr(C)]
-    pub(crate) struct RegisterHost {
-        ir: Host,
-        scalar: unsafe extern "C" fn(Span, usize) -> RegisterFacts,
-    }
-
-    unsafe extern "C" {
-        #[link_name = "bootstrap.ir_dataflow::float_preserve"]
-        fn b_float_preserve(stage: Node, requested: u32, host: RegisterHost) -> u32;
-    }
-
-    unsafe extern "C" fn register_facts(registers: Span, index: usize) -> RegisterFacts {
-        let registers = unsafe { registers.as_slice::<Scalar>() };
-        let scalar = registers[index];
-        RegisterFacts {
-            kind: crate::builtin_types::ScalarCode::from(scalar) as u32,
-            integer: u32::from(scalar.is_integer()),
-            floating: u32::from(scalar.is_float()),
-            bytes: scalar.size(),
-        }
-    }
-
-    pub(crate) const REGISTER_HOST: RegisterHost = RegisterHost { ir: HOST, scalar: register_facts };
     const PRESERVE_F32: u32 = 1 << (crate::builtin_types::ScalarCode::F32 as u32);
     const PRESERVE_F64: u32 = 1 << (crate::builtin_types::ScalarCode::F64 as u32);
     const PRESERVE_FLOATS: u32 = PRESERVE_F32 | PRESERVE_F64;
 
     fn float_modes(bits: u32) -> (bool, bool) {
         (bits & PRESERVE_F32 != 0, bits & PRESERVE_F64 != 0)
-    }
-
-    pub(in crate::ir) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
-        let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
-        unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, REGISTER_HOST) != 0 }
     }
 
     pub(crate) fn storage_usage(stage: &Stage) -> (Vec<TileUse>, u32) {

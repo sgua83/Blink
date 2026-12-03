@@ -8,6 +8,7 @@ const u32 N_DIVISION=13;
 const u32 N_DIVISOR=14;const u32 N_WORDS3=15;
 const u32 N_STAGE=17;
 
+const u32 N_VALUE_CODE=22;
 const u32 N_INSTRUCTION=0;const u32 N_ARGUMENT=3;const u32 N_COMPARISON=32;
 const u32 ARGUMENT_REFERENCE=1;const u32 STORAGE_INDEXED=1;
 const u32 N_COMPONENT=16;const u32 N_UNIFORM=21;const u32 N_TILE=25;
@@ -48,6 +49,13 @@ struct View {
  Span first; Span second; Node left; Node right;
 };
 struct Host { cfn<View,Node> ensures memory(read) inspect; };
+
+// Optimized floating requirements borrow each original body's own registers.
+struct RegisterFacts { u32 kind; u32 integer; u32 floating; u32 bytes; };
+struct RegisterHost {
+ Host ir;
+ cfn<RegisterFacts,Span,usize> ensures memory(read) scalar;
+};
 
 extern "C" u32 visit_span(Span values, address context, cfn<u32,address,usize> visit) on cpu
  requires nonzero(visit);

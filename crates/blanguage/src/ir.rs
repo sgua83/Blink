@@ -1479,44 +1479,7 @@ impl Stage {
         stage_subgroup_uses(&self.code, true) != 0
     }
     pub fn requires_float_preserve(&self, scalar: Scalar) -> bool {
-        #[cfg(feature = "compiler")]
-        { dataflow::float_preserve(self, scalar) }
-        #[cfg(not(feature = "compiler"))]
-        {
-        fn arithmetic(code: &[Inst], registers: &[Scalar], scalar: Scalar) -> bool {
-            code.iter().any(|inst| match &(inst).kind {
-                InstKind::Math { dst, op, .. } => inst.float_preserve && registers[*dst] == scalar && *op != MathOp::Abs,
-                InstKind::Binary { a, .. } => inst.float_preserve && registers[*a] == scalar,
-                InstKind::Cast { dst, src } => {
-                    registers[*src].is_float() && !registers[*dst].is_integer() && ((registers[*dst] == scalar) != (registers[*src] == scalar))
-                }
-                InstKind::TileCollective(c) => {
-                    c.results.iter().any(|(_, r)| registers[*r] == scalar)
-                }
-                InstKind::Subgroup { dst, op, .. } => {
-                    registers[*dst] == scalar
-                        && matches!(
-                            op,
-                            SubgroupOp::Sum
-                                | SubgroupOp::ExclusiveSum
-                                | SubgroupOp::Min
-                                | SubgroupOp::Max
-                        )
-                }
-                InstKind::Scope(body) => arithmetic(body, registers, scalar),
-                InstKind::If { yes, no, .. } => arithmetic(yes, registers, scalar) || arithmetic(no, registers, scalar),
-                InstKind::Loop {
-                    condition, body, ..
-                } => arithmetic(condition, registers, scalar) || arithmetic(body, registers, scalar),
-                _ => false,
-            })
-        }
-        matches!(&self.operation, Operation::Reduce(r) if r.ty.components[0].0 == scalar)
-            || matches!(&self.operation, Operation::CustomReduce(r) | Operation::CustomScan(CustomScan { values:r, .. }) | Operation::CustomSegmentedReduce(CustomSegmentedReduction { values:r, .. }) if [&r.identity,&r.combine].into_iter().chain(&r.project).any(|body| arithmetic(&body.code,&body.registers,scalar)))
-            || matches!(&self.operation, Operation::SegmentedReduce(r) if r.values.ty.components[0].0 == scalar)
-            || matches!(&self.operation, Operation::ScanExclusive(s) if s.ty.components[0].0 == scalar)
-            || arithmetic(&self.code, &self.registers, scalar)
-        }
+        dataflow::float_preserve(self, scalar)
     }
     pub fn has_tile_scope(&self) -> bool {
         self.has_tile_scope_for(&self.code)

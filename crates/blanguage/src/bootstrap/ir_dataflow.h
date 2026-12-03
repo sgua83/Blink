@@ -427,16 +427,6 @@ extern "C" void expand_dependencies(DependencyClosureHost host) on cpu
  requires nonzero(host.inspect) requires nonzero(host.lookup) requires nonzero(host.insert)
  requires nonzero(host.push) requires nonzero(host.pop);
 
-// Optimized floating requirements borrow each original body's own registers.
-struct RegisterFacts { u32 kind; u32 integer; u32 floating; u32 bytes; };
-struct RegisterHost {
- Host ir;
- cfn<RegisterFacts,Span,usize> ensures memory(read) scalar;
-};
-// The mask uses the original ScalarCode positions, including for a single requested scalar.
-extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
-
 // Query only the tile usage facts consumed by the original Stage caller.
 bool tile_phase_step(u32 tag) on cpu;
 void private_spans(Span code,Host host,address context,

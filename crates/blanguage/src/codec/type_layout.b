@@ -503,12 +503,115 @@ const usize CLOSEST_RAY_FIELDS = 39u64;
 struct RayRows { Span span; usize capacity; usize closest; };
 struct RayRegisterSet { address data; usize slots; };
 
-address ray_item(Span span, usize index) on cpu {
+address span_item(Span span, usize index) on cpu {
     return unsafe_address(address_bits(span.data)+index*span.stride);
 }
 
-usize ray_word(Span words, usize index) on cpu {
-    return unsafe_position<usize>(ray_item(words,index));
+usize span_word(Span words, usize index) on cpu {
+    return unsafe_position<usize>(span_item(words,index));
+}
+
+u32 float_kind(u32 kind) on cpu { return u32(1)<<kind; }
+u32 float_instruction_remaining(View value,Span registers,u32 requested,RegisterHost host) on cpu
+ requires nonzero(host.scalar) {
+ u32 remaining=requested;
+ if(value.tag==OP_MATH && value.b!=0u64 && value.d!=0u64) {
+  remaining&=~float_kind(host.scalar(registers,value.a).kind);
+ }else if(value.tag==OP_BINARY && value.d!=0u64) {
+  remaining&=~float_kind(host.scalar(registers,value.b).kind);
+ }else if(value.tag==OP_CAST) {
+  RegisterFacts source=host.scalar(registers,value.b);
+  if(source.floating!=0) {
+   RegisterFacts target=host.scalar(registers,value.a);
+   if(target.integer==0) {
+    remaining&=~(float_kind(target.kind)^float_kind(source.kind));
+   }
+  }
+ }else if(value.tag==OP_TILE_COLLECTIVE) {
+  usize result=0u64;
+  while(result<value.first.count && remaining!=0) {
+   remaining&=~float_kind(host.scalar(registers,span_word(value.first,result)).kind);
+   result+=1u64;
+  }
+ }
+ return remaining;
+}
+
+u32 float_value_remaining(Node source,u32 requested,RegisterHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+ if(requested==0){return 0;}
+ View value=host.ir.inspect(source);
+ return code_requirements_for<0>(value.first,value.second,host,CodeRequirements(0,0,requested)).remaining_floats;
+}
+
+extern "C" u32 float_operation_remaining(View operation,u32 requested,RegisterHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+ if(requested==0){return 0;}
+ u32 remaining=requested;
+ if(operation.tag==1 || operation.tag==5 || operation.tag==6) {
+  remaining&=~float_kind(host.ir.inspect(operation.left).tag);
+ }else if(operation.tag==2 || operation.tag==3 || operation.tag==4) {
+  View custom=host.ir.inspect(operation.left);
+  remaining=float_value_remaining(custom.left,remaining,host);
+  remaining=float_value_remaining(custom.right,remaining,host);
+  if(custom.first.count!=0u64) {
+   remaining=float_value_remaining(Node(span_item(custom.first,0u64),N_VALUE_CODE),remaining,host);
+  }
+ }
+ return remaining;
+}
+
+const u32 CODE_SUBGROUPS=1;
+const u32 CODE_SUBGROUP_WIDTHS=2;
+const u32 CODE_ATOMICS=4;
+
+CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registers,RegisterHost host,CodeRequirements initial) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+ CodeRequirements facts=initial;
+ usize index=0u64;
+ while(index<code.count &&
+       ((Queries&CODE_SUBGROUPS)!=0 || ((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3) || facts.remaining_floats!=0)) {
+  View value=host.ir.inspect(Node(span_item(code,index),N_INSTRUCTION));
+  if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
+   facts=code_requirements_for<Queries>(value.first,registers,host,facts);
+   facts=code_requirements_for<Queries>(value.second,registers,host,facts);
+  }else if(value.tag==OP_SUBGROUP) {
+   if((Queries&CODE_SUBGROUPS)!=0){facts.subgroup|=1<<u32(value.c);}
+   bool width=(Queries&CODE_SUBGROUP_WIDTHS)!=0 && (facts.subgroup&SUBGROUP_EXTENDED)==0;
+   // Sum, ExclusiveSum, Min and Max share the result register used by the width query.
+   bool floating=facts.remaining_floats!=0 && value.c>=13u64 && value.c<=16u64;
+   if(width || floating) {
+    RegisterFacts scalar=host.scalar(registers,value.a);
+    if(width && scalar.bytes!=4){facts.subgroup|=SUBGROUP_EXTENDED;}
+    if(floating){facts.remaining_floats&=~float_kind(scalar.kind);}
+   }
+  }else if((Queries&CODE_SUBGROUPS)!=0 && value.tag==OP_APPEND) {
+   facts.subgroup|=SUBGROUP_APPEND|APPEND_OPERATIONS;
+  }else if((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3 && value.tag==OP_ATOMIC && value.b==8u64) {
+   View target=host.ir.inspect(value.left);
+   if(target.tag==0){facts.atomic64|=1;}else if(target.tag==3){facts.atomic64|=2;}
+  }else if(facts.remaining_floats!=0) {
+   facts.remaining_floats=float_instruction_remaining(value,registers,facts.remaining_floats,host);
+  }
+  index+=1u64;
+ }
+ return facts;
+}
+
+extern "C" CodeRequirements code_requirements(Span code, Span registers, RegisterHost host, CodeRequirements initial, CodeQuery query) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+    if(query==CodeQuery::Program){return code_requirements_for<7>(code,registers,host,initial);}
+    if(query==CodeQuery::Shader){return code_requirements_for<5>(code,registers,host,initial);}
+    if(query==CodeQuery::Atomics){return code_requirements_for<4>(code,registers,host,initial);}
+    return code_requirements_for<0>(code,registers,host,initial);
+}
+
+extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+    View stage=host.ir.inspect(source);
+    let remaining=float_operation_remaining(host.ir.inspect(stage.left),requested,host);
+    let facts=code_requirements_for<0>(stage.first,stage.second,host,CodeRequirements(0,0,remaining));
+    return requested^facts.remaining_floats;
 }
 
 void add_ray_row(inout RayRows rows, Span fields, bool closest, RayMemory memory) on cpu
@@ -520,7 +623,7 @@ void add_ray_row(inout RayRows rows, Span fields, bool closest, RayMemory memory
         rows.span.data=memory.resize(rows.span.data,rows.capacity*stride,capacity*stride);
         rows.capacity=capacity;
     }
-    unsafe_position<RayQuery>(ray_item(rows.span,index))=RayQuery(fields,ray_word(fields,0u64),u32(index),0);
+    unsafe_position<RayQuery>(span_item(rows.span,index))=RayQuery(fields,span_word(fields,0u64),u32(index),0);
     rows.span.count=index+1u64;
     rows.closest+=u64(closest);
 }
@@ -530,7 +633,7 @@ bool ray_block(u32 tag) on cpu {
 }
 
 View ray_instruction(Span code, usize index, Host source) on cpu requires nonzero(source.inspect) {
-    return source.inspect(Node(ray_item(code,index),N_INSTRUCTION));
+    return source.inspect(Node(span_item(code,index),N_INSTRUCTION));
 }
 
 void scan_ray_rows(Span code, Host source, RayMemory memory, bool closest_only,
@@ -595,11 +698,11 @@ RayRegisterSet build_ray_registers(RayRows rows, RayMemory memory) on cpu requir
     }
     usize index=0u64;
     while (index<rows.span.count) {
-        let result=unsafe_position<RayQuery>(ray_item(rows.span,index)).fields;
+        let result=unsafe_position<RayQuery>(span_item(rows.span,index)).fields;
         if (result.count==CLOSEST_RAY_FIELDS) {
             usize field=0u64;
             while (field<result.count) {
-                let reg=ray_word(result,field);
+                let reg=span_word(result,field);
                 let key=ray_register_slot(list,reg);
                 unsafe_position<usize>(ray_register_key(list,key))=reg;
                 unsafe_position<u8>(ray_register_state(list,key))=u8(1);
@@ -644,7 +747,7 @@ RayRegisterSet ray_register_usage(RayCode code, RayRows rows, Host source, RayMe
 bool ray_fields_used(Span fields, usize start, usize end, RayRegisterSet registers) on cpu {
     usize field=start;
     while (field<end) {
-        let slot=ray_register_slot(registers,ray_word(fields,field));
+        let slot=ray_register_slot(registers,span_word(fields,field));
         if (unsafe_position<u8>(ray_register_state(registers,slot))==2) { return true; }
         field+=1u64;
     }
@@ -655,7 +758,7 @@ u32 shader_ray_fields(Span rows, RayRegisterSet registers) on cpu {
     u32 position_fetch=0;
     usize index=0u64;
     while (index<rows.count) {
-        let address_row=ray_item(rows,index);
+        let address_row=span_item(rows,index);
         RayQuery row=unsafe_position<RayQuery>(address_row);
         if (row.fields.count==CLOSEST_RAY_FIELDS) {
             if (ray_fields_used(row.fields,6u64,15u64,registers)) { row.used|=RAY_POSITIONS; }
@@ -684,7 +787,7 @@ u32 select_ray_results(Span rows, Span ranges, RayRegisterSet registers,
     cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu requires nonzero(range_at) requires nonzero(visit) {
     usize index=0u64;
     while (index<rows.count) {
-        let row=unsafe_position<RayQuery>(ray_item(rows,index));
+        let row=unsafe_position<RayQuery>(span_item(rows,index));
         usize group=0u64;
         while (group<ranges.count) {
             let range=range_at(ranges,group);

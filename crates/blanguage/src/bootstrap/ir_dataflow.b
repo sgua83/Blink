@@ -1826,76 +1826,17 @@ extern "C" void infer_call_effects(usize count,address cursor,cfn<EffectUnit,add
  release_reads(storage);
 }
 
-u32 float_kind(u32 kind) on cpu { return u32(1)<<kind; }
-u32 float_instruction_remaining(View value,Span registers,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.scalar) {
- u32 remaining=requested;
- if(value.tag==OP_MATH && value.b!=0u64 && value.d!=0u64) {
-  remaining&=~float_kind(host.scalar(registers,value.a).kind);
- }else if(value.tag==OP_BINARY && value.d!=0u64) {
-  remaining&=~float_kind(host.scalar(registers,value.b).kind);
- }else if(value.tag==OP_CAST) {
-  RegisterFacts source=host.scalar(registers,value.b);
-  if(source.floating!=0) {
-   RegisterFacts target=host.scalar(registers,value.a);
-   if(target.integer==0) {
-    remaining&=~(float_kind(target.kind)^float_kind(source.kind));
-   }
-  }
- }else if(value.tag==OP_TILE_COLLECTIVE) {
-  usize result=0u64;
-  while(result<value.first.count && remaining!=0) {
-   remaining&=~float_kind(host.scalar(registers,word_at(value.first,result)).kind);
-   result+=1u64;
-  }
- }
- return remaining;
-}
-
-u32 float_value_remaining(Node source,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
- if(requested==0){return 0;}
- View value=host.ir.inspect(source);
- return code_requirements<0>(value.first,value.second,host,CodeRequirements(0,0,requested)).remaining_floats;
-}
-
-u32 float_operation_remaining(View operation,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
- if(requested==0){return 0;}
- u32 remaining=requested;
- if(operation.tag==1 || operation.tag==5 || operation.tag==6) {
-  remaining&=~float_kind(host.ir.inspect(operation.left).tag);
- }else if(operation.tag==2 || operation.tag==3 || operation.tag==4) {
-  View custom=host.ir.inspect(operation.left);
-  remaining=float_value_remaining(custom.left,remaining,host);
-  remaining=float_value_remaining(custom.right,remaining,host);
-  if(custom.first.count!=0u64) {
-   remaining=float_value_remaining(node_at(custom.first,0u64,N_VALUE_CODE),remaining,host);
-  }
- }
- return remaining;
-}
-
-CodeRequirements stage_code_requirements<const Queries:u32>(
- Node operation,ShaderInstructions code,Span registers,RegisterHost host,CodeRequirements facts) on cpu
+CodeRequirements stage_code_requirements(
+ Node operation,ShaderInstructions code,Span registers,RegisterHost host,CodeRequirements facts,CodeQuery query) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
  CodeRequirements current=facts;
  if(current.remaining_floats!=0) {
   current.remaining_floats=float_operation_remaining(host.ir.inspect(operation),current.remaining_floats,host);
  }
  for (part in 0..4) {
-  current=code_requirements<Queries>(code.parts[part],registers,host,current);
+  current=code_requirements(code.parts[part],registers,host,current,query);
  }
  return current;
-}
-
-extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
- View stage=host.ir.inspect(source);
- Span empty=Span(address(),0u64,0u64);
- ShaderInstructions code=ShaderInstructions(array<Span,4>(stage.first,empty,empty,empty));
- let facts=stage_code_requirements<0>(stage.left,code,stage.second,host,CodeRequirements(0,0,requested));
- return requested^facts.remaining_floats;
 }
 
 bool tile_phase_step(u32 tag) on cpu {
@@ -1978,52 +1919,12 @@ extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
  }
 }
 
-const u32 CODE_SUBGROUPS=1;
-const u32 CODE_SUBGROUP_WIDTHS=2;
-const u32 CODE_ATOMICS=4;
-
-struct CodeRequirements { u32 subgroup; u32 atomic64; u32 remaining_floats; };
-
-CodeRequirements code_requirements<const Queries:u32>(Span code,Span registers,RegisterHost host,CodeRequirements initial) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
- CodeRequirements facts=initial;
- usize index=0u64;
- while(index<code.count &&
-       ((Queries&CODE_SUBGROUPS)!=0 || ((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3) || facts.remaining_floats!=0)) {
-  View value=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
-  if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
-   facts=code_requirements<Queries>(value.first,registers,host,facts);
-   facts=code_requirements<Queries>(value.second,registers,host,facts);
-  }else if(value.tag==OP_SUBGROUP) {
-   if((Queries&CODE_SUBGROUPS)!=0){facts.subgroup|=1<<u32(value.c);}
-   bool width=(Queries&CODE_SUBGROUP_WIDTHS)!=0 && (facts.subgroup&SUBGROUP_EXTENDED)==0;
-   // Sum, ExclusiveSum, Min and Max share the result register used by the width query.
-   bool floating=facts.remaining_floats!=0 && value.c>=13u64 && value.c<=16u64;
-   if(width || floating) {
-    RegisterFacts scalar=host.scalar(registers,value.a);
-    if(width && scalar.bytes!=4){facts.subgroup|=SUBGROUP_EXTENDED;}
-    if(floating){facts.remaining_floats&=~float_kind(scalar.kind);}
-   }
-  }else if((Queries&CODE_SUBGROUPS)!=0 && value.tag==OP_APPEND) {
-   facts.subgroup|=SUBGROUP_APPEND|APPEND_OPERATIONS;
-  }else if((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3 && value.tag==OP_ATOMIC && value.b==8u64) {
-   View target=host.ir.inspect(value.left);
-   if(target.tag==0){facts.atomic64|=1;}else if(target.tag==3){facts.atomic64|=2;}
-  }else if(facts.remaining_floats!=0) {
-   facts.remaining_floats=float_instruction_remaining(value,registers,facts.remaining_floats,host);
-  }
-  index+=1u64;
- }
- return facts;
-}
-
 extern "C" ShaderCodeRequirements shader_code_requirements(
  Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
  CodeRequirements initial=CodeRequirements(0,0,requested);
- CodeRequirements facts=subgroups
-  ? stage_code_requirements<5>(operation,code,registers,host,initial)
-  : stage_code_requirements<4>(operation,code,registers,host,initial);
+ CodeQuery query=subgroups ? CodeQuery::Shader : CodeQuery::Atomics;
+ CodeRequirements facts=stage_code_requirements(operation,code,registers,host,initial,query);
  u32 used=facts.subgroup;
  ShaderSubgroups uses=ShaderSubgroups(subgroup_flags(used),used&SUBGROUP_BUILTINS,
   u32((used&SUBGROUP_APPEND)!=0));
@@ -2059,7 +1960,7 @@ extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
  return ShaderRayQueries(Span(usage.rows.data,usage.rows.count,usage.rows.stride),usage.position_fetch);
 }
 
-const u32 N_BUFFER=20;const u32 N_VALUE_CODE=22;const u32 N_SCALAR=24;
+const u32 N_BUFFER=20;const u32 N_SCALAR=24;
 void numeric_scalar(inout NumericRequirements flags,u32 scalar,bool code) on cpu {
  if(code && scalar==6){flags.float64=1;}
  if(scalar==7 || scalar==8){flags.integer8=1;}
@@ -2124,7 +2025,7 @@ extern "C" ProgramRequirements program_requirements(
   }
   if(full) {
    code.remaining_floats=float_operation_remaining(operation,code.remaining_floats,host.registers);
-   code=code_requirements<7>(stage.first,stage.second,host.registers,code);
+   code=code_requirements(stage.first,stage.second,host.registers,code,CodeQuery::Program);
    sorting|=u32(operation.tag==8);
   }
   index+=1u64;

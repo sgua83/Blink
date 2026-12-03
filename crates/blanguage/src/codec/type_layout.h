@@ -216,6 +216,18 @@ extern "C" u32 program_subgroup_uses(StageSpan stages, u32 append_only,
     StageSubgroupHost host) on cpu
     requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_type);
 
+enum CodeQuery : u32 { FloatOnly=0; Atomics=4; Shader=5; Program=7; };
+struct CodeRequirements { u32 subgroup; u32 atomic64; u32 remaining_floats; };
+
+extern "C" CodeRequirements code_requirements(Span code, Span registers, RegisterHost host, CodeRequirements initial, CodeQuery query) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" u32 float_operation_remaining(View operation, u32 requested, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+
+// The mask uses the original ScalarCode positions, including for a single requested scalar.
+extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+
 struct RayCode { array<Span,4> parts; };
 struct RayResultRange { usize start; usize end; };
 struct RayMemory {
