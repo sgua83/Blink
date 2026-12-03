@@ -249,7 +249,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "cli" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "spirv_file",
-                        "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest"]
+                        "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest", "number_text"]
                 }
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
