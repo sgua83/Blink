@@ -6,12 +6,6 @@ pub enum MemoryAlias {
     Local { base: usize, len: usize },
     Data(usize),
 }
-impl MemoryAlias {
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
-        if let Self::Local { base, len } = self && *len != 0 { *base = s(*base); }
-    }
-}
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryAccess {
     pub alias: MemoryAlias,
@@ -150,42 +144,4 @@ pub struct Call {
     pub memory_use: Option<usize>,
     pub result: Option<Ty>,
     pub values: Vec<Reg>,
-}
-impl CallReference {
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
-        match &mut self.storage {
-            CallStorage::Local { base, len } => { if *len != 0 { *base = s(*base); } }
-            CallStorage::Indexed(source) => source.map_locals(s),
-        }
-    }
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map_operands(&mut self, r: &impl Fn(Reg) -> Reg) {
-        self.offset = self.offset.map(r);
-        if let CallStorage::Indexed(source) = &mut self.storage { source.map(r); }
-    }
-}
-impl Call {
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
-        for argument in &mut self.arguments {
-            if let CallArgument::Reference { address, .. } = argument { address.map_locals(s); }
-        }
-        for effect in &mut self.memory { effect.alias.map_locals(s); }
-    }
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map_operands(&mut self, r: &impl Fn(Reg) -> Reg) {
-        if let CallTarget::Indirect(reg) = &mut self.target { *reg = r(*reg); }
-        for argument in &mut self.arguments {
-            match argument {
-                CallArgument::Value { values, dataset_borrow, .. } => {
-                    if let Some(borrow)=dataset_borrow {borrow.frame=borrow.frame.map(r);borrow.handle=r(borrow.handle);}
-                    for v in values {
-                        *v = r(*v)
-                    }
-                }
-                CallArgument::Reference { address, .. } => address.map_operands(r),
-            }
-        }
-    }
 }

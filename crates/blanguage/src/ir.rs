@@ -767,12 +767,6 @@ pub enum ElementStride {
     Constant(u64),
     Value([Reg; 2]),
 }
-impl ElementStride {
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map(&mut self,f:&impl Fn(Reg)->Reg){
-        if let Self::Value(words)=self{words.iter_mut().for_each(|reg|*reg=f(*reg));}
-    }
-}
 #[derive(Clone, Debug)]
 pub enum IndexedSource {
     Data {
@@ -794,31 +788,6 @@ pub enum IndexedSource {
         tile: usize,
         index: Reg,
     },
-}
-impl IndexedSource {
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map(&mut self, r: &impl Fn(Reg) -> Reg) {
-        match self {
-            Self::Data { index, .. } | Self::Tile { index, .. } => *index = r(*index),
-            Self::View { address, index, stride } => {
-                address.iter_mut().for_each(|v| *v = r(*v));
-                stride.map(r);
-                *index = r(*index);
-            }
-            Self::Pointer { address, index, .. } => {
-                address.iter_mut().for_each(|v| *v = r(*v));
-                *index = r(*index);
-            }
-        }
-    }
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn map_locals(&mut self, s: &impl Fn(usize) -> usize) {
-        if let Self::Pointer { aliases, .. } = self {
-            for alias in aliases {
-                alias.map_locals(s);
-            }
-        }
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
