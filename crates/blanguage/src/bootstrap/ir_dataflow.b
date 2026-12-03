@@ -1451,25 +1451,6 @@ i32 compare_effect_name(DependencyText left,DependencyText right) on cpu {
  return i32(left.length>right.length)-i32(left.length<right.length);
 }
 
-address find_effect_unit(Span units,DependencyText name) on cpu {
- usize first=0u64;
- usize end=units.count;
- while(first<end){
-  usize middle=first+(end-first)/2u64;
-  address row=node_at(units,middle,N_INSTRUCTION).data;
-  i32 order=compare_effect_name(unsafe_position<EffectUnit>(row).name,name);
-  if(order==0){return row;}
-  if(order<0){first=middle+1u64;}else{end=middle;}
- }
- return unsafe_address(0u64);
-}
-
-extern "C" u32 effect_enabled(address context,DependencyText name) on cpu {
- address row=find_effect_unit(unsafe_position<Span>(context),name);
- if(address_bits(row)==0u64){return 0;}
- return u32(unsafe_position<u8>(unsafe_position<EffectUnit>(row).flag));
-}
-
 bool effect_call(Node source,EffectRead host,u32 explicit_errors) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.contains) {
  View call=host.ir.inspect(source);
@@ -1743,87 +1724,123 @@ extern "C" u32 frame_other(address roots,usize reg) on cpu {
  return reg!=first && reg!=second ? 1 : 0;
 }
 
-u32 frame_operands(View instruction,address roots,Span units,Host ir) on cpu
- requires nonzero(ir.inspect) {
- if(instruction.tag==OP_INVOKE){
-  View call=ir.inspect(instruction.left);
-  View target=ir.inspect(call.left);
-  if(target.tag==1){
-   usize index=1u64;
-   address row=find_effect_unit(units,effect_text(target.first));
-   if(address_bits(row)!=0u64){
-    EffectUnit callee=unsafe_position<EffectUnit>(row);
-    if(callee.roots.count==0u64 && unsafe_position<u8>(callee.flag)==u8(0)){index=0u64;}
-   }
-   while(index<call.first.count){
-    View argument=ir.inspect(node_at(call.first,index,N_ARGUMENT));
-    u32 other=argument.tag==0
-     ? visit_span(argument.first,roots,c_function(frame_other))
-     : visit_reference(argument.left,ir,roots,c_function(frame_other));
-    if(other==0){return 0;}
-    index+=1u64;
-   }
-   return 1;
-  }
- }
- return visit_instruction(instruction,ir,roots,c_function(frame_other));
+struct EffectNode { EffectUnit unit; usize first_caller; usize last_caller; };
+struct EffectEdge { usize caller; usize next; };
+struct EffectGraph { ReadStorage nodes; usize count; ReadList edges; };
+
+address effect_node(EffectGraph graph,usize index) on cpu {
+ return read_row<EffectNode>(graph.nodes,index);
 }
 
-bool frame_code(Span code,address roots,Span units,Host ir) on cpu
+usize find_effect_node(EffectGraph graph,DependencyText name) on cpu {
+ usize first=0u64;
+ usize end=graph.count;
+ while(first<end){
+  usize middle=first+(end-first)/2u64;
+  i32 order=compare_effect_name(unsafe_position<EffectNode>(effect_node(graph,middle)).unit.name,name);
+  if(order==0){return middle;}
+  if(order<0){first=middle+1u64;}else{end=middle;}
+ }
+ return graph.count;
+}
+
+void add_effect_reader(inout EffectGraph graph,usize callee,usize caller) on cpu {
+ address row=effect_node(graph,callee);
+ EffectNode target=unsafe_position<EffectNode>(row);
+ if(target.last_caller==caller){return;}
+ push_read<EffectEdge>(graph.edges,EffectEdge(caller,target.first_caller));
+ target.first_caller=graph.edges.count;
+ target.last_caller=caller;
+ unsafe_position<EffectNode>(row)=target;
+}
+
+bool frame_call_argument(View call,usize start,address roots,Host ir) on cpu
  requires nonzero(ir.inspect) {
- usize index=0u64;
- while(index<code.count){
-  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
-  if(frame_operands(instruction,roots,units,ir)==0){return true;}
-  if(effect_blocks(instruction.tag)){
-   if(frame_code(instruction.first,roots,units,ir)
-      || frame_code(instruction.second,roots,units,ir)){return true;}
-  }
-  index+=1u64;
+ usize first=start;
+ while(first<call.first.count){
+  View argument=ir.inspect(node_at(call.first,first,N_ARGUMENT));
+  u32 other=argument.tag==0
+   ? visit_span(argument.first,roots,c_function(frame_other))
+   : visit_reference(argument.left,ir,roots,c_function(frame_other));
+  if(other==0){return true;}
+  first+=1u64;
  }
  return false;
 }
 
-void mark_frame_roots(Span units,Host ir) on cpu requires nonzero(ir.inspect) {
+bool register_effect_body(Span code,inout EffectGraph graph,usize caller,Span roots,Host ir,u32 failures) on cpu
+ requires nonzero(ir.inspect) {
  usize index=0u64;
- while(index<units.count){
-  EffectUnit unit=unsafe_position<EffectUnit>(node_at(units,index,N_INSTRUCTION).data);
-  if(unit.roots.count!=0u64 && unsafe_position<u8>(unit.flag)==u8(0)){
-   if(frame_code(unit.code,unit.roots.data,units,ir)
-      || visit_span(unit.outputs,unit.roots.data,c_function(frame_other))==0){
-    unsafe_position<u8>(unit.flag)=u8(1);
+ while(index<code.count){
+  View instruction=ir.inspect(node_at(code,index,N_INSTRUCTION));
+  index+=1u64;
+  if(instruction.tag==OP_INVOKE){
+   View call=ir.inspect(instruction.left);
+   if(failures!=0 && call.b!=0u64){return true;}
+   View target=ir.inspect(call.left);
+   if(target.tag==1){
+    usize callee=find_effect_node(graph,effect_text(target.first));
+    usize argument=1u64;
+    if(callee!=graph.count){
+     EffectUnit called=unsafe_position<EffectNode>(effect_node(graph,callee)).unit;
+     if(unsafe_position<u8>(called.flag)!=u8(0)){return true;}
+     argument=called.roots.count==0u64 ? 0u64 : 1u64;
+     add_effect_reader(graph,callee,caller);
+    }
+    if(roots.count!=0u64 && frame_call_argument(call,argument,roots.data,ir)){return true;}
+    continue;
    }
   }
-  index+=1u64;
+  if(roots.count!=0u64 && visit_instruction(instruction,ir,roots.data,c_function(frame_other))==0){return true;}
+  if(effect_blocks(instruction.tag)
+     && (register_effect_body(instruction.first,graph,caller,roots,ir,failures)
+         || register_effect_body(instruction.second,graph,caller,roots,ir,failures))){return true;}
  }
+ return false;
 }
 
 extern "C" void infer_call_effects(usize count,address cursor,cfn<EffectUnit,address> next,Host ir,u32 failures) on cpu
  requires nonzero(next) requires nonzero(ir.inspect) {
- ReadStorage storage=ReadStorage(unsafe_address(0u64),0u64);
- reserve_reads(storage,count,size_of<EffectUnit>(),0);
- Span units=Span(storage.data,count,size_of<EffectUnit>());
+ ReadStorage empty=ReadStorage(unsafe_address(0u64),0u64);
+ EffectGraph graph=EffectGraph(empty,count,ReadList(empty,0u64));
+ reserve_reads(graph.nodes,count,size_of<EffectNode>(),0);
  usize index=0u64;
  while(index<count){
-  unsafe_position<EffectUnit>(read_row<EffectUnit>(storage,index))=next(cursor);
+  unsafe_position<EffectNode>(effect_node(graph,index))=EffectNode(next(cursor),0u64,count);
   index+=1u64;
  }
- if(failures==0){mark_frame_roots(units,ir);}
- EffectRead effects=EffectRead(address_of(units),ir,c_function(effect_enabled));
- bool changed=true;
- while(changed){
-  changed=false;
-  index=0u64;
-  while(index<count){
-   EffectUnit unit=unsafe_position<EffectUnit>(read_row<EffectUnit>(storage,index));
-   if(unsafe_position<u8>(unit.flag)==u8(0) && effect_body(unit.code,effects,failures)){
+
+ ReadList ready=ReadList(empty,0u64);
+ index=0u64;
+ while(index<count){
+  EffectUnit unit=unsafe_position<EffectNode>(effect_node(graph,index)).unit;
+  if(unsafe_position<u8>(unit.flag)!=u8(0)
+     || (unit.roots.count!=0u64 && visit_span(unit.outputs,unit.roots.data,c_function(frame_other))==0)
+     || register_effect_body(unit.code,graph,index,unit.roots,ir,failures)){
+   unsafe_position<u8>(unit.flag)=u8(1);
+   push_read<usize>(ready,index);
+  }
+  index+=1u64;
+ }
+
+ index=0u64;
+ while(index<ready.count){
+  usize callee=unsafe_position<usize>(read_row<usize>(ready.storage,index));
+  usize reader=unsafe_position<EffectNode>(effect_node(graph,callee)).first_caller;
+  index+=1u64;
+  while(reader!=0u64){
+   EffectEdge edge=unsafe_position<EffectEdge>(read_row<EffectEdge>(graph.edges.storage,reader-1u64));
+   EffectUnit unit=unsafe_position<EffectNode>(effect_node(graph,edge.caller)).unit;
+   if(unsafe_position<u8>(unit.flag)==u8(0)){
     unsafe_position<u8>(unit.flag)=u8(1);
-    changed=true;
+    push_read<usize>(ready,edge.caller);
    }
-   index+=1u64;
+   reader=edge.next;
   }
  }
- release_reads(storage);
+ release_reads(ready.storage);
+ release_reads(graph.edges.storage);
+ release_reads(graph.nodes);
 }
 
 CodeRequirements stage_code_requirements(
