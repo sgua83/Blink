@@ -1,24 +1,33 @@
 module bootstrap.return_exit;
-struct Cursor {u32 phase;u32 flags;u64 index;u64 part;};
-enum StatementNeed:u32 {NoContext=0;EvaluateValue=1;EvaluateDataset=2;EvaluateNever=3;MissingValue=4;MissingDataset=5;CheckValue=6;CheckDataset=7;BadNever=8;EmptyValue=9;VoidValue=10;Finish=11;Complete=12;Next=13;};
-struct StatementFacts {u32 context;u32 expected;u32 expression;u32 continuing;u32 present;u32 kind;};
-struct StatementStep {Cursor cursor;StatementNeed need;};
-enum CollectNeed:u32 {Parameter=0;Data=1;Snapshot=2;DataGuards=3;DataCheck=4;DataInitialized=5;DataDefer=6;BadData=7;InsertData=8;View=9;ViewGuards=10;ViewPath=11;GuardPath=12;GuardInitialized=13;GuardDefer=14;BadGuard=15;RestorePath=16;Place=17;ValueGuards=18;Conditional=19;Written=20;Normalize=21;InsertValue=22;Complete=23;Next=24;};
-struct CollectFacts {u32 dataset;u32 tile;u32 writable;u32 write;u32 binding;u32 declared;u32 snapshot;u32 initialized;u32 deferred;u32 possible;u64 parameters;u64 guards;};
-struct CollectStep {Cursor cursor;CollectNeed need;};
-enum CheckNeed:u32 {Output=0;OwnData=1;OwnValue=2;Reset=3;Elements=4;View=5;Complete=6;Next=7;};
-struct CheckFacts {u32 present;u32 kind;};
-struct CheckStep {Cursor cursor;CheckNeed need;};
-enum FinishNeed:u32 {Initialized=0;Value=1;Owned=2;Borrowed=3;Outputs=4;Environment=5;ViewUses=6;Hold=7;Release=8;Remove=9;Initialization=10;Borrow=11;Publish=12;Context=13;Store=14;Exit=15;Push=16;Flow=17;Complete=18;Next=19;};
-struct FinishFacts {u32 present;u32 kind;u32 pending;u32 task;u32 view;u32 scoped;u64 slots;u64 registers;};
-struct FinishStep {Cursor cursor;FinishNeed need;};
-enum InitNeed:u32 {Parameter=0;Project=1;Effects=2;Next=3;};
-struct InitFacts {u32 invocation;u32 dataset;u32 write;u32 data;u64 parameters;};
-struct InitStep {Cursor cursor;InitNeed need;};
-extern "C" Cursor start() on cpu;
-extern "C" StatementStep statement_step(Cursor state,StatementFacts facts) on cpu;
-extern "C" CollectStep collect_step(Cursor state,CollectFacts f) on cpu;
-extern "C" CheckStep check_step(Cursor state,CheckFacts f) on cpu;
-extern "C" FinishStep finish_step(Cursor state,FinishFacts f) on cpu;
-extern "C" InitStep init_step(Cursor state,InitFacts f) on cpu;
+
+enum Statement:u32 {NoContext=0;VoidValue=1;EmptyValue=2;BadNever=3;Finish=4;Value=5;Dataset=6;Never=7;};
+enum Evaluation:u32 {Complete=0;Check=1;MissingValue=2;MissingDataset=3;BadNever=4;};
+enum ReturnedKind:u32 {Unit=0;Value=1;Dataset=2;Owned=3;End=4;};
+extern "C" Statement statement_form(u32 context,u32 expected,u32 expression) on cpu;
+extern "C" Evaluation statement_evaluation(Statement form,u32 continuing,u32 present,u32 kind) on cpu;
+
+enum OutputKind:u32 {End=0;Dataset=1;GuardedDataset=2;Element=3;GuardedValue=4;Value=5;};
+struct ParameterFacts {u32 dataset;u32 tile;u32 writable;u32 write;u32 binding;u32 declared;};
+struct OutputSelection {usize index;OutputKind kind;u32 guarded;};
+extern "C" OutputSelection select_output(address context,usize index,usize count,cfn<ParameterFacts,address,usize> describe) on cpu
+    requires nonzero(describe);
+struct GuardHost {cfn<u32,address> advance;cfn<u32,address> initialized;cfn<u32,address> defer;};
+extern "C" u32 check_element_guards(address context,usize count,GuardHost host) on cpu
+    requires nonzero(host.advance) requires nonzero(host.initialized) requires nonzero(host.defer);
+
+enum CheckPass:u32 {Own=0;View=1;};
+extern "C" u32 check_outputs(address context,CheckPass phase,cfn<ReturnedKind,address> next,cfn<u32,address,ReturnedKind> visit) on cpu
+    requires nonzero(next) requires nonzero(visit);
+extern "C" u32 project_initialization(u32 dataset,u32 write,u32 application) on cpu;
 extern "C" u32 keep_temporary(u32 temporary,u32 owner,u32 may_own) on cpu;
+extern "C" u32 hold_return(u32 kind) on cpu;
+extern "C" void write_exit_slots(address context,usize slots,usize registers,cfn<void,address,usize> store) on cpu
+    requires nonzero(store);
+
+struct ExitRows {address data;usize first;usize count;usize capacity;};
+extern "C" void exit_push(inout ExitRows rows,address source,usize stride) on cpu requires nonzero(stride);
+extern "C" void exit_select(inout ExitRows rows,usize first,usize yes_end,u32 truth,usize stride,cfn<void,address> drop_row) on cpu
+    requires nonzero(drop_row);
+extern "C" u32 exit_take(inout ExitRows rows,address target,usize stride) on cpu;
+extern "C" void exit_release(inout ExitRows rows,usize stride,cfn<void,address> drop_row) on cpu
+    requires nonzero(drop_row);

@@ -1,7 +1,6 @@
 //! 返回点检查自己的输出与值；退出后只合流真实可继续路径，函数域不结束并行实例。
 use super::*;
 mod body;
-mod exit;
 mod recursive;
 
 #[derive(Clone)]
@@ -93,7 +92,7 @@ pub(super) struct ReturnContext {
     expected: Arc<Expected>,
     scoped: bool,
     slots: Vec<usize>,
-    exits: Vec<ReturnExit>,
+    exits: ReturnExits,
     inputs: BTreeMap<String, Value>,
 }
 // 外层函数体的原状态按值交接，不复制当前返回模型或资源树。
@@ -108,14 +107,10 @@ struct BodyState {
 }
 impl ReturnContext {
     pub(super) fn exit_count(&self) -> usize {
-        self.exits.len()
+        self.exits.count
     }
     pub(super) fn select_exits(&mut self, first: usize, yes_end: usize, truth: bool) {
-        if truth {
-            self.exits.truncate(yes_end);
-        } else {
-            self.exits.drain(first..yes_end);
-        }
+        self.exits.select(first, yes_end, truth);
     }
 }
 unsafe extern "C" {
@@ -265,6 +260,384 @@ impl Builder<'_> {
 }
 
 
+
+use std::{ffi::c_void, mem::{ManuallyDrop, MaybeUninit, size_of}, ptr};
+use crate::check::owned_presence::Presence;
+
+#[derive(Default)]
+#[repr(C)]
+struct ReturnExits {
+    data: *mut c_void,
+    first: usize,
+    count: usize,
+    capacity: usize,
+}
+
+#[repr(u32)]
+enum Statement { NoContext, VoidValue, EmptyValue, BadNever, Finish, Value, Dataset, Never }
+#[repr(u32)]
+enum Evaluation { Complete, Check, MissingValue, MissingDataset, BadNever }
+#[repr(u32)]
+enum OutputKind { End, Dataset, GuardedDataset, Element, GuardedValue, Value }
+#[repr(C)]
+struct ParameterFacts { dataset: u32, tile: u32, writable: u32, write: u32, binding: u32, declared: u32 }
+#[repr(C)]
+struct OutputSelection { index: usize, kind: OutputKind, guarded: u32 }
+#[repr(C)]
+struct GuardHost {
+    advance: unsafe extern "C" fn(*mut c_void) -> u32,
+    initialized: unsafe extern "C" fn(*mut c_void) -> u32,
+    defer: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+#[repr(u32)]
+enum CheckPass { Own, View }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.return_exit::statement_form"]
+    fn statement_form(context: u32, expected: u32, expression: u32) -> Statement;
+    #[link_name = "bootstrap.return_exit::statement_evaluation"]
+    fn statement_evaluation(form: Statement, continuing: u32, present: u32, kind: u32) -> Evaluation;
+    #[link_name = "bootstrap.return_exit::select_output"]
+    fn select_output(context: *mut c_void, index: usize, count: usize,
+        describe: unsafe extern "C" fn(*mut c_void, usize) -> ParameterFacts) -> OutputSelection;
+    #[link_name = "bootstrap.return_exit::check_element_guards"]
+    fn check_element_guards(context: *mut c_void, count: usize, host: GuardHost) -> u32;
+    #[link_name = "bootstrap.return_exit::check_outputs"]
+    fn check_outputs(context: *mut c_void, pass: CheckPass, next: unsafe extern "C" fn(*mut c_void) -> u32,
+        visit: unsafe extern "C" fn(*mut c_void, u32) -> u32) -> u32;
+    #[link_name = "bootstrap.return_exit::project_initialization"]
+    fn project_initialization(dataset: u32, write: u32, application: u32) -> u32;
+    #[link_name = "bootstrap.return_exit::keep_temporary"]
+    fn keep_temporary(temporary: u32, owner: u32, may_own: u32) -> u32;
+    #[link_name = "bootstrap.return_exit::hold_return"]
+    fn hold_return(kind: u32) -> u32;
+    #[link_name = "bootstrap.return_exit::write_exit_slots"]
+    fn write_exit_slots(context: *mut c_void, slots: usize, registers: usize,
+        store: unsafe extern "C" fn(*mut c_void, usize));
+    #[link_name = "bootstrap.return_exit::exit_push"]
+    fn exit_push(exits: &mut ReturnExits, source: *const c_void, stride: usize);
+    #[link_name = "bootstrap.return_exit::exit_select"]
+    fn exit_select(exits: &mut ReturnExits, first: usize, end: usize, truth: u32, stride: usize,
+        drop_row: unsafe extern "C" fn(*mut c_void));
+    #[link_name = "bootstrap.return_exit::exit_take"]
+    fn exit_take(exits: &mut ReturnExits, target: *mut c_void, stride: usize) -> u32;
+    #[link_name = "bootstrap.return_exit::exit_release"]
+    fn exit_release(exits: &mut ReturnExits, stride: usize, drop_row: unsafe extern "C" fn(*mut c_void));
+}
+
+// Win64 heap storage is 16-byte aligned. B moves or releases each live slot exactly once.
+const _: () = assert!(std::mem::align_of::<ReturnExit>() <= 16);
+
+unsafe extern "C" fn drop_exit(row: *mut c_void) {
+    unsafe { ptr::drop_in_place(row.cast::<ReturnExit>()) };
+}
+
+impl ReturnExits {
+    fn push(&mut self, exit: ReturnExit) {
+        let exit = ManuallyDrop::new(exit);
+        unsafe { exit_push(self, ptr::from_ref(&*exit).cast(), size_of::<ReturnExit>()) };
+    }
+
+    fn select(&mut self, first: usize, end: usize, truth: bool) {
+        unsafe { exit_select(self, first, end, truth.into(), size_of::<ReturnExit>(), drop_exit) };
+    }
+
+    fn values_mut(&mut self) -> &mut [ReturnExit] {
+        if self.count == 0 { return &mut []; }
+        unsafe { std::slice::from_raw_parts_mut(self.data.cast::<ReturnExit>().add(self.first), self.count) }
+    }
+
+    fn next(&mut self) -> Option<ReturnExit> {
+        let mut output = MaybeUninit::<ReturnExit>::uninit();
+        let present = unsafe { exit_take(self, output.as_mut_ptr().cast(), size_of::<ReturnExit>()) };
+        (present != 0).then(|| unsafe { output.assume_init() })
+    }
+}
+
+impl Drop for ReturnExits {
+    fn drop(&mut self) { unsafe { exit_release(self, size_of::<ReturnExit>(), drop_exit) }; }
+}
+
+const NO_RETURN: u32 = 4;
+
+fn scan_outputs<'a, I, F>(outputs: I, pass: CheckPass, action: F) -> Result<()>
+where I: Iterator<Item = &'a Returned>, F: FnMut(&'a Returned) -> Result<()> {
+    struct Scan<'a, I, F> { remaining: I, current: Option<&'a Returned>, visit: F, result: Result<()> }
+    unsafe extern "C" fn next<'a, I: Iterator<Item = &'a Returned>, F>(context: *mut c_void) -> u32 {
+        let scan = unsafe { &mut *context.cast::<Scan<'a, I, F>>() };
+        scan.current = scan.remaining.next();
+        scan.current.map_or(NO_RETURN, Returned::kind)
+    }
+    unsafe extern "C" fn visit<'a, I, F: FnMut(&'a Returned) -> Result<()>>(context: *mut c_void, _: u32) -> u32 {
+        let scan = unsafe { &mut *context.cast::<Scan<'a, I, F>>() };
+        scan.result = (scan.visit)(scan.current.unwrap());
+        scan.result.is_ok().into()
+    }
+    let mut scan = Scan { remaining: outputs, current: None, visit: action, result: Ok(()) };
+    unsafe { check_outputs(ptr::from_mut(&mut scan).cast(), pass, next::<I, F>, visit::<I, F>) };
+    scan.result
+}
+
+struct GuardInputs { inputs: BTreeMap<String, Value>, returned: Option<Value> }
+
+impl Builder<'_> {
+    pub(in crate::check) async fn return_statement(&mut self, expr: Option<&Expr>, span: Span) -> Result<()> {
+        let expected = self.return_context.as_ref().map(|context| context.expected.clone());
+        let form = unsafe { statement_form(expected.is_some().into(), expected.as_ref().map_or(0, |value| value.kind()), expr.is_some().into()) };
+        let ty = match form {
+            Statement::NoContext => return self.fail(span, "B130", "return 只能结束当前普通函数，不能退出 parallel 实例"),
+            Statement::VoidValue => return self.fail(span, "B228", "void 函数不能返回普通值"),
+            Statement::EmptyValue => return self.fail(span, "B228", "有返回值函数不能使用 return;"),
+            Statement::BadNever => return self.fail(span, "B228", "never 函数不能正常返回"),
+            Statement::Finish => return unsafe { self.world.call(self.finish_return(None, span)).await },
+            Statement::Value => {
+                let Expected::Value(ty) = expected.as_deref().unwrap() else { unreachable!() };
+                Some(std::borrow::Cow::Borrowed(ty))
+            }
+            Statement::Dataset => {
+                let Expected::Dataset { ty, count } = expected.as_deref().unwrap() else { unreachable!() };
+                Some(std::borrow::Cow::Owned(Ty::owned_dataset(ty.clone().syntax(), *count)))
+            }
+            Statement::Never => None,
+        };
+        let expr = expr.unwrap();
+        let mut value = unsafe { self.world.call(self.evaluate_returned(expr, ty.as_deref())).await }?;
+        match unsafe { statement_evaluation(form, self.flow.continues().into(), value.is_some().into(),
+            value.as_ref().map_or(NO_RETURN, Returned::kind)) } {
+            Evaluation::Complete => return Ok(()),
+            Evaluation::MissingValue => return self.fail(span, "B228", "返回需要值或拥有资源"),
+            Evaluation::MissingDataset => return self.fail(span, "B224", "返回需要实际拥有的dataset"),
+            Evaluation::BadNever => return self.fail(span, "B228", "never 函数不能正常返回"),
+            Evaluation::Check => match expected.as_deref().unwrap() {
+                Expected::Value(ty) => unsafe { self.world.call(self.check_returned_type(value.as_mut().unwrap(), ty, expr.span())).await }?,
+                Expected::Dataset { ty, count } => {
+                    let Returned::Dataset(data) = value.as_mut().unwrap() else { unreachable!() };
+                    self.application_data_type(data, ty, *count, span)?;
+                    data.count = *count;
+                }
+                _ => unreachable!(),
+            },
+        }
+        unsafe { self.world.call(self.finish_return(value, span)).await }
+    }
+
+    fn check_element_output(&mut self, place: &Place, guards: Vec<Presence>, span: Span) -> Result<()> {
+        struct Walk<'a, 'world> {
+            builder: &'a mut Builder<'world>, saved: bounds::Clause, span: Span,
+            positions: std::iter::Zip<std::vec::IntoIter<Position>, std::vec::IntoIter<Presence>>,
+            current: Option<Position>, result: Result<bool>,
+        }
+        unsafe extern "C" fn advance(context: *mut c_void) -> u32 {
+            let walk = unsafe { &mut *context.cast::<Walk<'_, '_>>() };
+            let (position, guard) = walk.positions.next().unwrap();
+            walk.current = Some(position);
+            walk.builder.path = guard.condition().assume(&walk.saved, true);
+            walk.builder.path.possible().into()
+        }
+        unsafe extern "C" fn initialized(context: *mut c_void) -> u32 {
+            let walk = unsafe { &*context.cast::<Walk<'_, '_>>() };
+            walk.builder.positions_initialized(std::slice::from_ref(walk.current.as_ref().unwrap())).into()
+        }
+        unsafe extern "C" fn defer(context: *mut c_void) -> u32 {
+            let walk = unsafe { &mut *context.cast::<Walk<'_, '_>>() };
+            walk.result = walk.builder.defer_position_initialization(vec![walk.current.take().unwrap()], "B229", walk.span);
+            matches!(walk.result, Ok(true)).into()
+        }
+        let positions = self.positions(place).into_iter().zip(guards);
+        let count = positions.len();
+        let mut walk = Walk { saved: self.path.clone(), builder: self, positions, current: None, span, result: Ok(true) };
+        let passed = unsafe { check_element_guards(ptr::from_mut(&mut walk).cast(), count, GuardHost { advance, initialized, defer }) };
+        walk.result?;
+        if passed == 0 { return walk.builder.fail(span, "B229", "返回前没有初始化本次dataset借用的输出分量"); }
+        walk.builder.path = walk.saved;
+        Ok(())
+    }
+
+    async fn return_borrowed(&mut self, value: &Option<Returned>, span: Span) -> Result<BTreeMap<String, Returned>> {
+        struct Parameters<'a, 'world> { builder: &'a Builder<'world>, instance: &'a crate::generics::Instance }
+        unsafe extern "C" fn describe(context: *mut c_void, index: usize) -> ParameterFacts {
+            let state = unsafe { &*context.cast::<Parameters<'_, '_>>() };
+            let param = state.instance.definition.function.params().at(index);
+            let binding = match state.builder.env.get(param.name()) {
+                Some(Binding::ApplicationData(_)) => 1, Some(Binding::Data(_)) => 2, _ => 0,
+            };
+            let access = param.access();
+            ParameterFacts {
+                dataset: param.ty().dataset().into(), tile: param.ty().tile().into(),
+                writable: matches!(access, Access::Write | Access::InOut).into(), write: (access == Access::Write).into(),
+                binding, declared: outputs::declared(state.instance, index).into(),
+            }
+        }
+        let world = self.world;
+        let instance = self.return_context.as_ref().unwrap().instance.clone();
+        let params = instance.definition.function.params();
+        let mut index = 0;
+        let mut borrowed = BTreeMap::new();
+        let mut snapshot = None;
+        loop {
+            let mut context = Parameters { builder: self, instance: &instance };
+            let selection = unsafe { select_output(ptr::from_mut(&mut context).cast(), index, params.len(), describe) };
+            if matches!(selection.kind, OutputKind::End) { return Ok(borrowed); }
+            index = selection.index + 1;
+            let param = params.at(selection.index);
+            let name = param.name();
+            if selection.guarded != 0 && snapshot.is_none() {
+                snapshot = Some(GuardInputs { inputs: self.return_context.as_ref().unwrap().inputs.clone(),
+                    returned: value.as_ref().map(|value| self.returned_storage(value)) });
+            }
+            let mut model = match selection.kind {
+                OutputKind::Dataset | OutputKind::GuardedDataset => {
+                    let Binding::ApplicationData(data) = &self.env[name] else { unreachable!() };
+                    let data = data.clone();
+                    if matches!(selection.kind, OutputKind::GuardedDataset) {
+                        let input = snapshot.as_ref().unwrap();
+                        let guards = unsafe { world.call(outputs::guards(self, &instance, selection.index, &data.ty,
+                            &input.inputs, input.returned.as_ref())).await }?;
+                        unsafe { world.call(self.check_data_output(&data, &guards, span)).await }?;
+                    } else if !self.application_initialized(&data) {
+                        let positions = data.ty.components.iter().map(|(_, word)| data.initialization.as_ref().unwrap().application_word(None, *word)).collect();
+                        if !self.defer_dataset_output(&data, positions, span)? {
+                            return self.fail(span, "B229", format!("返回前没有完整初始化独占 dataset 参数 {name}"));
+                        }
+                    }
+                    borrowed.insert(name.to_owned(), Returned::Dataset(data));
+                    continue;
+                }
+                OutputKind::Element => {
+                    let Binding::Data(view) = &self.env[name] else { unreachable!() };
+                    let place = self.dataset_element(&view.clone(), self.global_index, false);
+                    let input = snapshot.as_ref().unwrap();
+                    let guards = unsafe { world.call(outputs::guards(self, &instance, selection.index, place.ty(),
+                        &input.inputs, input.returned.as_ref())).await }?;
+                    self.check_element_output(&place, guards, span)?;
+                    continue;
+                }
+                OutputKind::GuardedValue => {
+                    let place = self.env[name].stored_place().unwrap();
+                    let input = snapshot.as_ref().unwrap();
+                    let guards = unsafe { world.call(outputs::guards(self, &instance, selection.index, place.ty(),
+                        &input.inputs, input.returned.as_ref())).await }?;
+                    drop(place);
+                    unsafe { world.call(self.conditional_written_model(&name, &guards, span)).await }?
+                }
+                OutputKind::Value => unsafe { world.call(self.written_model(&name, span)).await }?,
+                OutputKind::End => unreachable!(),
+            };
+            if let Some(value) = model.view_value_mut() {
+                value.uniform &= self.control_uniform;
+                value.proof.under_path(&value.ty, &self.path);
+            }
+            borrowed.insert(name.to_owned(), model);
+        }
+    }
+
+    async fn return_outputs(&mut self, value: &Option<Returned>, borrowed: &Result<BTreeMap<String, Returned>>,
+        span: Span) -> Result<(view::Borrow, view::Borrow)> {
+        let outputs = || value.iter().chain(borrowed.as_ref().ok().into_iter().flat_map(|written| written.values()));
+        let mut owned = view::Borrow::default();
+        scan_outputs(outputs(), CheckPass::Own, |output| {
+            match output {
+                Returned::Dataset(data) => owned.union(&self.owned_resource_borrow(data)),
+                Returned::OwnedValue(value) => value.visit_resources(&mut |data| owned.union(&self.owned_resource_borrow(data))),
+                _ => unreachable!(),
+            }
+            Ok(())
+        })?;
+        for output in outputs() {
+            unsafe { self.world.call(self.require_element_return_borrows(output, &owned, span)).await }?;
+        }
+        let mut retained = view::Borrow::default();
+        scan_outputs(outputs(), CheckPass::View, |output| {
+            let value = output.view_value().unwrap();
+            let mut proof = value.proof.borrow_state();
+            proof.retain_view_borrows(&value.ty);
+            self.require_view_return_proof(&proof, owned.clone(), span)?;
+            retained.union(&proof.borrowed_view());
+            Ok(())
+        })?;
+        Ok((owned, retained))
+    }
+
+    async fn return_initialization(&self) -> Result<Vec<address::InitializationEffect>> {
+        let mut initialized = std::borrow::Cow::Borrowed(&self.initialized);
+        if self.scope.execution() == crate::execution::Requirement::Invocation {
+            for param in self.scope.parameters() {
+                let dataset = unsafe { self.world.call(param.bound(self.world)).await }?.ty.dataset;
+                let binding = self.env.get(param.name());
+                let application = matches!(binding, Some(Binding::ApplicationData(_)));
+                if unsafe { project_initialization(dataset.into(), (param.access() == Access::Write).into(), application.into()) } != 0 {
+                    let Some(Binding::ApplicationData(data)) = binding else { unreachable!() };
+                    if let Some(output) = address::DatasetOutput::new(data) {
+                        initialized = std::borrow::Cow::Owned(initialized.iter().cloned().map(|position| output.project(position)).collect());
+                    }
+                }
+            }
+        }
+        Ok(address::initialization_effects(&initialized, &self.path))
+    }
+
+    pub(in crate::check) async fn finish_return(&mut self, mut value: Option<Returned>, span: Span) -> Result<()> {
+        let world = self.world;
+        if let Some(output) = value.as_mut() {
+            unsafe { world.call(self.require_returned_initialized(output, span)).await }?;
+            match output {
+                Returned::Value(value) => {
+                    value.uniform &= self.control_uniform;
+                    value.proof = bounds::Proof::returning(value, &self.env, &self.path);
+                }
+                Returned::OwnedValue(value) => value.value.proof = bounds::Proof::returning(&value.value, &self.env, &self.path),
+                _ => {}
+            }
+        }
+        // The branch consumer decides whether the output error belongs to a surviving exit.
+        let borrowed = unsafe { world.call(self.return_borrowed(&value, span)).await };
+        let (owned, retained) = unsafe { world.call(self.return_outputs(&value, &borrowed, span)).await }?;
+        self.env.retain(|name, binding| {
+            let (owner, may_own) = match binding {
+                Binding::ApplicationData(data) => (1, data.ownership.may_own().into()),
+                Binding::OwnedValue(value) => (1, value.ownership.may_own().into()),
+                _ => (0, 0),
+            };
+            unsafe { keep_temporary(name.starts_with('\0').into(), owner, may_own) != 0 }
+        });
+        self.view_uses.returning();
+        let pending = if unsafe { hold_return(value.as_ref().map_or(NO_RETURN, Returned::kind)) } != 0 {
+            let binding = match value.as_ref().unwrap() {
+                Returned::OwnedValue(value) => Binding::OwnedValue(value.clone()),
+                Returned::Dataset(data) => Binding::ApplicationData(data.clone()),
+                _ => unreachable!(),
+            };
+            Some(self.hold_binding(binding))
+        } else { None };
+        let keep = pending.iter().cloned().collect();
+        unsafe { world.call(self.release_application_data(Some(&keep), retained)).await }?;
+        if let Some(pending) = pending { self.env.remove(&pending); }
+        let initialized = unsafe { world.call(self.return_initialization()).await }?;
+        let memory = self.view_model.uses.len();
+        self.require_return_borrow(view::Borrow { reads: view::Edges::from([view_contracts::ContentRead::Returned { memory }]),
+            ..view::Borrow::default() }, owned, span)?;
+        if let (Some(source), Some(value)) = (self.task_return_source, value.as_mut().and_then(Returned::view_value_mut)) {
+            self.publish_task_return_sources(value, source);
+        }
+        let context = self.return_context.as_mut().unwrap();
+        if context.scoped {
+            struct Slots<'a> { code: &'a mut Vec<Inst>, slots: &'a [usize], value: &'a Option<Returned>,
+                source: &'a Option<Arc<crate::ir::SourceSite>> }
+            unsafe extern "C" fn store(context: *mut c_void, at: usize) {
+                let slots = unsafe { &mut *context.cast::<Slots<'_>>() };
+                let register = slots.value.as_ref().unwrap().register(at);
+                slots.code.push(Inst { source_site: slots.source.clone(), ..Inst::new(InstKind::StoreLocal(slots.slots[at], register)) });
+            }
+            let mut slots = Slots { code: &mut self.code, slots: &context.slots, value: &value, source: &self.source_site };
+            unsafe { write_exit_slots(ptr::from_mut(&mut slots).cast(), context.slots.len(),
+                value.as_ref().map_or(0, Returned::register_count), store) };
+            self.code.push(Inst { source_site: self.source_site.clone(), ..Inst::new(InstKind::Exit) });
+        }
+        context.exits.push(ReturnExit { path: self.path.clone(), value, borrowed, initialized });
+        self.flow = Flow::RETURN;
+        Ok(())
+    }
+}
 
 // Physical construction for the original public contract wire.
 crate::codec::contracts::codec!(Returned);

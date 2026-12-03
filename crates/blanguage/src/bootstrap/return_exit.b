@@ -1,167 +1,140 @@
 module bootstrap.return_exit;
-extern "C" Cursor start() on cpu {return Cursor(0,0,0u64,0u64);}
-extern "C" StatementStep statement_step(Cursor state,StatementFacts facts) on cpu {
- Cursor c=state;
- if(c.phase==0){
-  if(facts.context==0){return StatementStep(c,StatementNeed::NoContext);}
-  if(facts.expected==0){return StatementStep(c,facts.expression!=0 ? StatementNeed::VoidValue : StatementNeed::Finish);}
-  if(facts.expected==1){
-   if(facts.expression==0){return StatementStep(c,StatementNeed::BadNever);}
-   c.phase=5;return StatementStep(c,StatementNeed::EvaluateNever);
-  }
-  if(facts.expression==0){return StatementStep(c,StatementNeed::EmptyValue);}
-  if(facts.expected==2){c.phase=1;return StatementStep(c,StatementNeed::EvaluateValue);}
-  c.phase=3;return StatementStep(c,StatementNeed::EvaluateDataset);
- }
- if(c.phase==1){
-  if(facts.continuing==0){return StatementStep(c,StatementNeed::Complete);}
-  if(facts.present==0){return StatementStep(c,StatementNeed::MissingValue);}
-  c.phase=2;return StatementStep(c,StatementNeed::CheckValue);
- }
- if(c.phase==3){
-  if(facts.continuing==0){return StatementStep(c,StatementNeed::Complete);}
-  if(facts.present==0||facts.kind!=2){return StatementStep(c,StatementNeed::MissingDataset);}
-  c.phase=2;return StatementStep(c,StatementNeed::CheckDataset);
- }
- if(c.phase==2){return StatementStep(c,StatementNeed::Finish);}
- if(c.phase==5){return StatementStep(c,facts.continuing==0 ? StatementNeed::Complete : StatementNeed::BadNever);}
- return StatementStep(c,StatementNeed::Next);
+
+extern "C" void abort() on cpu from "ucrtbase.dll";
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address allocation,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address allocation) on cpu from "KERNEL32.dll";
+extern "C" void RtlMoveMemory(address destination,address source,usize bytes) on cpu from "KERNEL32.dll";
+
+extern "C" Statement statement_form(u32 context,u32 expected,u32 expression) on cpu {
+    if(context==0){return Statement::NoContext;}
+    if(expected==0){return expression==0 ? Statement::Finish : Statement::VoidValue;}
+    if(expected==1){return expression==0 ? Statement::BadNever : Statement::Never;}
+    if(expression==0){return Statement::EmptyValue;}
+    return expected==2 ? Statement::Value : Statement::Dataset;
 }
-extern "C" CollectStep collect_step(Cursor state,CollectFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){
-  if(c.index>=f.parameters){return CollectStep(c,CollectNeed::Complete);}
-  c.phase=1;return CollectStep(c,CollectNeed::Parameter);
- }
- if(c.phase==1){
-  if(f.dataset!=0&&f.writable!=0&&f.binding==1){c.phase=2;return CollectStep(c,CollectNeed::Data);}
-  if(f.dataset!=0&&f.write!=0&&f.binding==2){c.phase=10;return CollectStep(c,CollectNeed::View);}
-  if(f.writable!=0&&f.dataset==0&&f.tile==0){
-   if(f.declared!=0){c.phase=20;return CollectStep(c,CollectNeed::Place);}
-   c.phase=22;return CollectStep(c,CollectNeed::Written);
-  }
-  c.index+=1u64;c.phase=0;return CollectStep(c,CollectNeed::Next);
- }
- if(c.phase==2){
-  if(f.declared!=0){
-   if(f.snapshot==0){return CollectStep(c,CollectNeed::Snapshot);}
-   c.phase=3;return CollectStep(c,CollectNeed::DataGuards);
-  }
-  c.phase=4;return CollectStep(c,CollectNeed::DataInitialized);
- }
- if(c.phase==3){c.phase=7;return CollectStep(c,CollectNeed::DataCheck);}
- if(c.phase==4){
-  if(f.initialized==0){c.phase=5;return CollectStep(c,CollectNeed::DataDefer);}
-  c.phase=8;return CollectStep(c,CollectNeed::InsertData);
- }
- if(c.phase==5){
-  if(f.deferred==0){return CollectStep(c,CollectNeed::BadData);}
-  c.phase=8;return CollectStep(c,CollectNeed::InsertData);
- }
- if(c.phase==7){c.phase=8;return CollectStep(c,CollectNeed::InsertData);}
- if(c.phase==8){c.index+=1u64;c.phase=0;return CollectStep(c,CollectNeed::Next);}
- if(c.phase==10){
-  if(f.snapshot==0){return CollectStep(c,CollectNeed::Snapshot);}
-  c.phase=11;return CollectStep(c,CollectNeed::ViewGuards);
- }
- if(c.phase==11){c.part=0u64;c.phase=12;return CollectStep(c,CollectNeed::ViewPath);}
- if(c.phase==12){
-  if(c.part>=f.guards){c.phase=18;return CollectStep(c,CollectNeed::RestorePath);}
-  c.phase=13;return CollectStep(c,CollectNeed::GuardPath);
- }
- if(c.phase==13){
-  if(f.possible!=0){c.phase=14;return CollectStep(c,CollectNeed::GuardInitialized);}
-  c.part+=1u64;c.phase=12;return CollectStep(c,CollectNeed::Next);
- }
- if(c.phase==14){
-  if(f.initialized==0){c.phase=15;return CollectStep(c,CollectNeed::GuardDefer);}
-  c.part+=1u64;c.phase=12;return CollectStep(c,CollectNeed::Next);
- }
- if(c.phase==15){
-  if(f.deferred==0){return CollectStep(c,CollectNeed::BadGuard);}
-  c.part+=1u64;c.phase=12;return CollectStep(c,CollectNeed::Next);
- }
- if(c.phase==18){c.index+=1u64;c.phase=0;return CollectStep(c,CollectNeed::Next);}
- if(c.phase==20){
-  if(f.snapshot==0){return CollectStep(c,CollectNeed::Snapshot);}
-  c.phase=21;return CollectStep(c,CollectNeed::ValueGuards);
- }
- if(c.phase==21){c.phase=22;return CollectStep(c,CollectNeed::Conditional);}
- if(c.phase==22){c.phase=23;return CollectStep(c,CollectNeed::Normalize);}
- if(c.phase==23){c.phase=24;return CollectStep(c,CollectNeed::InsertValue);}
- if(c.phase==24){c.index+=1u64;c.phase=0;return CollectStep(c,CollectNeed::Next);}
- return CollectStep(c,CollectNeed::Next);
+
+extern "C" Evaluation statement_evaluation(Statement form,u32 continuing,u32 present,u32 kind) on cpu {
+    if(continuing==0){return Evaluation::Complete;}
+    if(form==Statement::Never){return Evaluation::BadNever;}
+    if(present==0 || (form==Statement::Dataset && kind!=2)){
+        return form==Statement::Dataset ? Evaluation::MissingDataset : Evaluation::MissingValue;
+    }
+    return Evaluation::Check;
 }
-extern "C" CheckStep check_step(Cursor state,CheckFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return CheckStep(c,CheckNeed::Output);}
- if(c.phase==1){
-  if(f.present==0){c.phase=4;return CheckStep(c,CheckNeed::Reset);}
-  c.phase=0;
-  if(f.kind==2){return CheckStep(c,CheckNeed::OwnData);}
-  if(f.kind==3){return CheckStep(c,CheckNeed::OwnValue);}
-  return CheckStep(c,CheckNeed::Next);
- }
- if(c.phase==4){c.phase=5;return CheckStep(c,CheckNeed::Output);}
- if(c.phase==5){
-  if(f.present==0){c.phase=8;return CheckStep(c,CheckNeed::Reset);}
-  c.phase=4;return CheckStep(c,CheckNeed::Elements);
- }
- if(c.phase==8){c.phase=9;return CheckStep(c,CheckNeed::Output);}
- if(c.phase==9){
-  if(f.present==0){return CheckStep(c,CheckNeed::Complete);}
-  c.phase=8;
-  if(f.kind==1||f.kind==3){return CheckStep(c,CheckNeed::View);}
-  return CheckStep(c,CheckNeed::Next);
- }
- return CheckStep(c,CheckNeed::Next);
+
+extern "C" OutputSelection select_output(address context,usize index,usize count,cfn<ParameterFacts,address,usize> describe) on cpu
+    requires nonzero(describe) {
+    usize at=index;
+    while(at<count){
+        let facts=describe(context,at);
+        if(facts.dataset!=0){
+            if(facts.writable!=0 && facts.binding==1){
+                return OutputSelection(at,facts.declared!=0 ? OutputKind::GuardedDataset : OutputKind::Dataset,facts.declared);
+            }
+            if(facts.write!=0 && facts.binding==2){return OutputSelection(at,OutputKind::Element,1);}
+        }else if(facts.writable!=0 && facts.tile==0){
+            return OutputSelection(at,facts.declared!=0 ? OutputKind::GuardedValue : OutputKind::Value,facts.declared);
+        }
+        at+=1u64;
+    }
+    return OutputSelection(at,OutputKind::End,0);
 }
-extern "C" FinishStep finish_step(Cursor state,FinishFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){c.phase=1;return FinishStep(c,f.present!=0 ? FinishNeed::Initialized : FinishNeed::Next);}
- if(c.phase==1){
-  c.phase=2;
-  if(f.present!=0&&f.kind==1){return FinishStep(c,FinishNeed::Value);}
-  if(f.present!=0&&f.kind==3){return FinishStep(c,FinishNeed::Owned);}
-  return FinishStep(c,FinishNeed::Next);
- }
- if(c.phase==2){c.phase=3;return FinishStep(c,FinishNeed::Borrowed);}
- if(c.phase==3){c.phase=4;return FinishStep(c,FinishNeed::Outputs);}
- if(c.phase==4){c.phase=5;return FinishStep(c,FinishNeed::Environment);}
- if(c.phase==5){c.phase=6;return FinishStep(c,FinishNeed::ViewUses);}
- if(c.phase==6){c.phase=7;return FinishStep(c,f.present!=0&&(f.kind==2||f.kind==3) ? FinishNeed::Hold : FinishNeed::Next);}
- if(c.phase==7){c.phase=8;return FinishStep(c,FinishNeed::Release);}
- if(c.phase==8){c.phase=9;return FinishStep(c,f.pending!=0 ? FinishNeed::Remove : FinishNeed::Next);}
- if(c.phase==9){c.phase=10;return FinishStep(c,FinishNeed::Initialization);}
- if(c.phase==10){c.phase=11;return FinishStep(c,FinishNeed::Borrow);}
- if(c.phase==11){c.phase=12;return FinishStep(c,f.task!=0&&f.view!=0 ? FinishNeed::Publish : FinishNeed::Next);}
- if(c.phase==12){c.phase=13;c.index=0u64;return FinishStep(c,FinishNeed::Context);}
- if(c.phase==13){
-  if(f.scoped!=0){
-   if(f.present!=0&&c.index<f.slots&&c.index<f.registers){c.phase=14;return FinishStep(c,FinishNeed::Store);}
-   c.phase=15;return FinishStep(c,FinishNeed::Exit);
-  }
-  c.phase=16;return FinishStep(c,FinishNeed::Push);
- }
- if(c.phase==14){c.index+=1u64;c.phase=13;return FinishStep(c,FinishNeed::Next);}
- if(c.phase==15){c.phase=16;return FinishStep(c,FinishNeed::Push);}
- if(c.phase==16){c.phase=17;return FinishStep(c,FinishNeed::Flow);}
- if(c.phase==17){return FinishStep(c,FinishNeed::Complete);}
- return FinishStep(c,FinishNeed::Next);
+
+extern "C" u32 check_element_guards(address context,usize count,GuardHost host) on cpu
+    requires nonzero(host.advance) requires nonzero(host.initialized) requires nonzero(host.defer) {
+    usize at=0u64;
+    while(at<count){
+        if(host.advance(context)!=0 && host.initialized(context)==0 && host.defer(context)==0){return 0;}
+        at+=1u64;
+    }
+    return 1;
 }
-extern "C" InitStep init_step(Cursor state,InitFacts f) on cpu {
- Cursor c=state;
- if(c.phase==0){
-  if(f.invocation==0||c.index>=f.parameters){return InitStep(c,InitNeed::Effects);}
-  c.phase=1;return InitStep(c,InitNeed::Parameter);
- }
- if(c.phase==1){
-  if(f.dataset!=0&&f.write!=0&&f.data!=0){c.phase=2;return InitStep(c,InitNeed::Project);}
-  c.index+=1u64;c.phase=0;return InitStep(c,InitNeed::Next);
- }
- if(c.phase==2){c.index+=1u64;c.phase=0;return InitStep(c,InitNeed::Next);}
- return InitStep(c,InitNeed::Next);
+
+extern "C" u32 check_outputs(address context,CheckPass phase,cfn<ReturnedKind,address> next,cfn<u32,address,ReturnedKind> visit) on cpu
+    requires nonzero(next) requires nonzero(visit) {
+    ReturnedKind kind=next(context);
+    while(kind!=ReturnedKind::End){
+        let selected=phase==CheckPass::Own
+            ? kind==ReturnedKind::Dataset || kind==ReturnedKind::Owned
+            : kind==ReturnedKind::Value || kind==ReturnedKind::Owned;
+        if(selected && visit(context,kind)==0){return 0;}
+        kind=next(context);
+    }
+    return 1;
 }
+
+extern "C" u32 project_initialization(u32 dataset,u32 write,u32 application) on cpu {
+    return dataset!=0 && write!=0 && application!=0 ? 1 : 0;
+}
+
 extern "C" u32 keep_temporary(u32 temporary,u32 owner,u32 may_own) on cpu {
- return temporary==0||(owner!=0&&may_own!=0) ? 1 : 0;
+    return temporary==0 || (owner!=0 && may_own!=0) ? 1 : 0;
+}
+
+extern "C" u32 hold_return(u32 kind) on cpu {return kind==2 || kind==3 ? 1 : 0;}
+
+extern "C" void write_exit_slots(address context,usize slots,usize registers,cfn<void,address,usize> store) on cpu
+    requires nonzero(store) {
+    let count=min(slots,registers);
+    usize at=0u64;
+    while(at<count){store(context,at);at+=1u64;}
+}
+
+address exit_address(ExitRows rows,usize index,usize stride) on cpu {
+    return unsafe_address(address_bits(rows.data)+(rows.first+index)*stride);
+}
+
+extern "C" void exit_push(inout ExitRows rows,address source,usize stride) on cpu requires nonzero(stride) {
+    if(rows.first+rows.count==rows.capacity){
+        if(rows.first!=0u64){
+            if(rows.count!=0u64){
+                RtlMoveMemory(rows.data,exit_address(rows,0u64,stride),rows.count*stride);
+            }
+            rows.first=0u64;
+        }else{
+            let limit=9223372036854775807u64/stride;
+            if(rows.capacity==limit){abort();return;}
+            let capacity=min(limit,max(4u64,rows.capacity*2u64));
+            let heap=GetProcessHeap();
+            let data=rows.data==address() ? HeapAlloc(heap,0,capacity*stride)
+                : HeapReAlloc(heap,0,rows.data,capacity*stride);
+            if(data==address()){abort();return;}
+            rows.data=data;
+            rows.capacity=capacity;
+        }
+    }
+    RtlMoveMemory(exit_address(rows,rows.count,stride),source,stride);
+    rows.count+=1u64;
+}
+
+extern "C" void exit_select(inout ExitRows rows,usize first,usize yes_end,u32 truth,usize stride,cfn<void,address> drop_row) on cpu
+    requires nonzero(drop_row) {
+    let end=truth!=0 ? rows.count : yes_end;
+    usize index=truth!=0 ? yes_end : first;
+    while(index<end){drop_row(exit_address(rows,index,stride));index+=1u64;}
+    if(truth!=0){rows.count=yes_end;}
+    else{
+        let tail=rows.count-yes_end;
+        if(tail!=0u64 && first!=yes_end){
+            RtlMoveMemory(exit_address(rows,first,stride),exit_address(rows,yes_end,stride),tail*stride);
+        }
+        rows.count-=yes_end-first;
+    }
+}
+
+extern "C" u32 exit_take(inout ExitRows rows,address target,usize stride) on cpu {
+    if(rows.count==0u64){return 0;}
+    RtlMoveMemory(target,exit_address(rows,0u64,stride),stride);
+    rows.first+=1u64;
+    rows.count-=1u64;
+    return 1;
+}
+
+extern "C" void exit_release(inout ExitRows rows,usize stride,cfn<void,address> drop_row) on cpu
+    requires nonzero(drop_row) {
+    usize index=0u64;
+    while(index<rows.count){drop_row(exit_address(rows,index,stride));index+=1u64;}
+    if(rows.data!=address()){HeapFree(GetProcessHeap(),0,rows.data);}
 }

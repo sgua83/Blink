@@ -143,7 +143,7 @@ impl Builder<'_>{
     BeginNeed::Initial=>{initial=Some(self.application_initialization_state());}
     BeginNeed::Inputs=>{inputs=Some(unsafe{world.call(outputs::entry_inputs(self,instance)).await}?);}
     BeginNeed::Context=>{
-     let caller=self.return_context.replace(ReturnContext{instance:instance.clone(),expected:Arc::new(unsafe{expected.take().unwrap_unchecked()}),scoped:facts.early!=0,slots:std::mem::take(&mut slots),exits:Vec::new(),inputs:unsafe{inputs.take().unwrap_unchecked()}});
+     let caller=self.return_context.replace(ReturnContext{instance:instance.clone(),expected:Arc::new(unsafe{expected.take().unwrap_unchecked()}),scoped:facts.early!=0,slots:std::mem::take(&mut slots),exits:ReturnExits::default(),inputs:unsafe{inputs.take().unwrap_unchecked()}});
      let flow=std::mem::replace(&mut self.flow,Flow::NEXT);let uniform=self.control_uniform;let code_start=self.code.len();
      state=Some(Box::new(BodyState{entry,scoped:facts.early!=0,initial:unsafe{initial.take().unwrap_unchecked()},caller,flow,uniform,code_start}));
     }
@@ -183,8 +183,8 @@ impl Builder<'_>{
     FinishNeed::Initial=>{self.initialized=unsafe{initial.take().unwrap_unchecked()};}
     FinishNeed::First=>{
      let value=unsafe{context.as_mut().unwrap_unchecked()};facts.slots=value.slots.len()as u64;facts.scalars=value.expected.scalar_count()as u64;
-     self.inherit_recursive_element_ranges(&instance.name, code_start, &mut value.exits);
-     exits=Some(std::mem::take(&mut value.exits).into_iter());exit=unsafe{exits.as_mut().unwrap_unchecked()}.next();facts.present=u32::from(exit.is_some());
+     self.inherit_recursive_element_ranges(&instance.name, code_start, value.exits.values_mut());
+     exits=Some(std::mem::take(&mut value.exits));exit=unsafe{exits.as_mut().unwrap_unchecked()}.next();facts.present=u32::from(exit.is_some());
     }
     FinishNeed::NoExit=>{self.flow=Flow::STOP;self.path=bounds::Clause::impossible();return Ok((None,vec![None;definition.function.params().len()]));}
     FinishNeed::FirstModel=>{
