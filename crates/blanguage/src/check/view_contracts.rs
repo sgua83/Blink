@@ -2159,8 +2159,99 @@ fn initializations(function:&Function,state:&State,known:&States,exit_paths:Opti
         fact.when.active().then_some(fact)
     }).collect()
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CallRange { first: usize, end: usize }
+
+#[repr(C)]
+struct CallGraph { rows: *const CallRange, callees: *const usize, count: usize }
+
+#[repr(C)]
+#[derive(Clone, Default)]
+struct CallNode { index: usize, low: usize }
+
+#[repr(C)]
+#[derive(Clone, Default)]
+struct CallVisit { node: usize, next: usize, self_call: u64 }
+
+#[repr(C)]
+struct CallWork { states: *mut CallNode, visits: *mut CallVisit, active: *mut usize }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CallReader { caller: usize, site: usize }
+
+struct ContractCalls<'a> {
+    names: Vec<&'a String>,
+    ranges: Vec<CallRange>,
+    readers: Vec<CallReader>,
+    recursive: BTreeMap<&'a str, Arc<[&'a str]>>,
+}
+
+impl<'a> ContractCalls<'a> {
+    fn new(functions: &'a BTreeMap<String, &Function>) -> Self {
+        unsafe extern "C" {
+            #[link_name = "bootstrap.relation_order::recursive_call_groups"]
+            fn resolve_groups(graph: CallGraph, work: CallWork, groups: *mut usize);
+            #[link_name = "bootstrap.relation_order::index_call_readers"]
+            fn index_call_readers(graph: CallGraph, sites: *const usize, ranges: *mut CallRange,
+                readers: *mut CallReader);
+        }
+
+        let names: Vec<_> = functions.keys().collect();
+        let mut callees = Vec::new();
+        let mut sites = Vec::new();
+        let rows: Vec<_> = functions.values().map(|function| {
+            let first = callees.len();
+            for (site, call) in function.calls.iter().enumerate() {
+                if let Ok(callee) = names.binary_search(&&call.function) {
+                    callees.push(callee);
+                    sites.push(site);
+                }
+            }
+            CallRange { first, end: callees.len() }
+        }).collect();
+        let count = names.len();
+        let graph = || CallGraph { rows: rows.as_ptr(), callees: callees.as_ptr(), count };
+        let mut ranges = vec![CallRange::default(); count];
+        let mut readers = vec![CallReader::default(); callees.len()];
+        let mut states = vec![CallNode::default(); count];
+        let mut visits = vec![CallVisit::default(); count];
+        let mut active = vec![0; count];
+        let mut groups = vec![0; count];
+        unsafe {
+            index_call_readers(graph(), sites.as_ptr(), ranges.as_mut_ptr(), readers.as_mut_ptr());
+            resolve_groups(graph(),
+                CallWork { states: states.as_mut_ptr(), visits: visits.as_mut_ptr(), active: active.as_mut_ptr() },
+                groups.as_mut_ptr());
+        }
+
+        let mut members = BTreeMap::<usize, Vec<&str>>::new();
+        for (&name, group) in names.iter().zip(groups) {
+            if group != 0 {
+                members.entry(group).or_default().push(name.as_str());
+            }
+        }
+        let mut recursive = BTreeMap::new();
+        for members in members.into_values() {
+            let members: Arc<[_]> = Arc::from(members);
+            for &name in members.iter() {
+                recursive.insert(name, Arc::clone(&members));
+            }
+        }
+        Self { names, ranges, readers, recursive }
+    }
+
+    fn readers(&self, callee: &String) -> impl Iterator<Item = (&'a String, usize)> + '_ {
+        let index = self.names.binary_search(&callee).unwrap();
+        let range = self.ranges[index];
+        self.readers[range.first..range.end].iter().map(|reader| (self.names[reader.caller], reader.site))
+    }
+}
+
 fn converge_initializations(
     worker: &crate::compiler::Worker, functions: &BTreeMap<String, &Function>, known: &mut States,
+    calls: &ContractCalls<'_>,
 ) -> Result<()> {
     // First grow written locations, then retain only guarantees on normal return.
     for candidates in [true, false] {
@@ -2171,11 +2262,13 @@ fn converge_initializations(
             functions.iter().filter(|(name, _)| !known[*name].interface.initialization.is_empty())
                 .map(|(name, function)| (name, InitializationExitPaths::new(function))).collect()
         };
-        loop {
-            let tasks = functions.iter()
-                .filter(|(name, _)| candidates || !known[*name].interface.initialization.is_empty())
-                .collect::<Vec<_>>();
-            let changed = crate::parallel::try_map(worker, tasks, |_| (), |_, (name, function)| {
+        let mut ready: BTreeSet<_> = functions.keys().collect();
+        while !ready.is_empty() {
+            let tasks: Vec<_> = ready.into_iter()
+                .filter(|name| candidates || !known[*name].interface.initialization.is_empty())
+                .collect();
+            let changed = crate::parallel::try_map(worker, tasks, |_| (), |_, name| {
+                let function = functions[name];
                 let state = &known[name];
                 let old = &state.interface.initialization;
                 let paths = exit_paths.get(name);
@@ -2192,11 +2285,13 @@ fn converge_initializations(
                 };
                 Ok((facts != state.interface.initialization).then_some((name, facts)))
             }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
-            let changed = changed.into_iter().flatten().collect::<Vec<_>>();
-            if changed.is_empty() {
-                break;
-            }
-            for (name, facts) in changed {
+            ready = BTreeSet::new();
+            for (name, facts) in changed.into_iter().flatten() {
+                ready.extend(calls.readers(name).map(|(caller, _)| caller));
+                // Guarantees intersect their own preceding result.
+                if !candidates && !facts.is_empty() {
+                    ready.insert(name);
+                }
                 known.get_mut(name).unwrap().interface.initialization = facts;
             }
         }
@@ -2205,64 +2300,9 @@ fn converge_initializations(
 }
 fn converge_access(
     worker: &crate::compiler::Worker, functions: &BTreeMap<String, &Function>, known: &mut States,
-    owns_input: &(impl Fn(&str, ValueIdentity) -> bool + Sync),
+    calls: &ContractCalls<'_>, owns_input: &(impl Fn(&str, ValueIdentity) -> bool + Sync),
 ) -> Result<()> {
-    fn recursive_groups<'a>(functions: &'a BTreeMap<String, &Function>) -> BTreeMap<&'a str, Arc<[&'a str]>> {
-        #[repr(C)]
-        struct CallRange { first: usize, end: usize }
-        #[repr(C)]
-        struct CallGraph { rows: *const CallRange, callees: *const usize, count: usize }
-        #[repr(C)]
-        #[derive(Clone, Default)]
-        struct CallNode { index: usize, low: usize }
-        #[repr(C)]
-        #[derive(Clone, Default)]
-        struct CallVisit { node: usize, next: usize, self_call: u64 }
-        #[repr(C)]
-        struct CallWork { states: *mut CallNode, visits: *mut CallVisit, active: *mut usize }
-        unsafe extern "C" {
-            #[link_name = "bootstrap.relation_order::recursive_call_groups"]
-            fn resolve_groups(graph: CallGraph, work: CallWork, groups: *mut usize);
-        }
-
-        let names = functions.keys().map(String::as_str).collect::<Vec<_>>();
-        let mut callees = Vec::new();
-        let rows = functions.values().map(|function| {
-            let first = callees.len();
-            callees.extend(function.calls.iter().filter_map(|call| {
-                names.binary_search(&call.function.as_str()).ok()
-            }));
-            CallRange { first, end: callees.len() }
-        }).collect::<Vec<_>>();
-        let count = names.len();
-        let mut states = vec![CallNode::default(); count];
-        let mut visits = vec![CallVisit::default(); count];
-        let mut active = vec![0; count];
-        let mut groups = vec![0; count];
-        unsafe {
-            resolve_groups(
-                CallGraph { rows: rows.as_ptr(), callees: callees.as_ptr(), count },
-                CallWork { states: states.as_mut_ptr(), visits: visits.as_mut_ptr(), active: active.as_mut_ptr() },
-                groups.as_mut_ptr(),
-            );
-        }
-
-        let mut members = BTreeMap::<usize, Vec<&str>>::new();
-        for (name, group) in names.into_iter().zip(groups) {
-            if group != 0 {
-                members.entry(group).or_default().push(name);
-            }
-        }
-        let mut recursive = BTreeMap::new();
-        for members in members.into_values() {
-            let members: Arc<[_]> = Arc::from(members);
-            for &name in members.iter() {
-                recursive.insert(name, Arc::clone(&members));
-            }
-        }
-        recursive
-    }
-    let groups = recursive_groups(functions);
+    let groups = &calls.recursive;
     fn insert(accesses: &mut BTreeMap<Access<()>, bounds::Condition>, access: Access) {
         let (access, when) = access.replace_when(());
         accesses.entry(access).and_modify(|old|{if *old!=when {
@@ -2380,8 +2420,10 @@ fn converge_access(
             group.iter().any(|name| components.contains_key(name))
         }).flat_map(|group| group.iter().copied()).collect::<Vec<_>>();
         ready.extend(peers);
-        let tasks: Vec<_> = call_accesses.iter_mut().filter(|(name, _)| ready.contains(*name)).collect();
-        let bases = crate::parallel::try_map(worker, tasks, Clone::clone, |worker, (&name, projections)| {
+        let tasks: Vec<_> = ready.iter().map(|&name| {
+            (name, std::mem::take(call_accesses.get_mut(name).unwrap()))
+        }).collect();
+        let bases = crate::parallel::try_map(worker, tasks, Clone::clone, |worker, (name, mut projections)| {
             // This function reads one immutable round of call contracts.
             let _required_scope = bounds::required_scope();
             let (name, function) = functions.get_key_value(name).unwrap();
@@ -2487,8 +2529,12 @@ fn converge_access(
                     insert(&mut access, value);
                 }
             }
-            Ok((name, access))
+            Ok((name, access, projections))
         }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
+        let bases: Vec<_> = bases.into_iter().map(|(name, access, projections)| {
+            *call_accesses.get_mut(name.as_str()).unwrap() = projections;
+            (name, access)
+        }).collect();
         let changed = bases.into_iter().filter_map(|(name, mut access)| {
             if let Some((_, invoked, inputs)) = components.get(name.as_str()) {
                 for (member, bindings) in inputs {
@@ -2520,26 +2566,21 @@ fn converge_access(
         if changed.is_empty() {
             break;
         }
-        // Match each changed callee once while both contracts are available.
-        // Move projections of unchanged requirements to their new slots.
-        let matching = changed.iter().map(|(name, next)| {
-            matching_requirements(&known[*name].interface.access, next)
-        }).collect::<Vec<_>>();
         ready.clear();
-        for (&caller, projections) in &mut call_accesses {
-            for (&index, projection) in projections {
-                let callee = functions[caller].calls[index].function.as_str();
-                if let Ok(change) = changed.binary_search_by_key(&callee, |(name, _)| name.as_str()) {
-                    let mut prior = std::mem::take(&mut projection.access);
-                    projection.access = matching[change].iter().map(|previous| {
-                        previous.and_then(|index| prior[index].take())
-                    }).collect();
-                    ready.insert(caller);
+        for (callee, access) in changed {
+            {
+                let matching = std::cell::LazyCell::new(|| matching_requirements(&known[callee].interface.access, &access));
+                for (caller, site) in calls.readers(callee) {
+                    if let Some(projection) = call_accesses.get_mut(caller.as_str()).unwrap().get_mut(&site) {
+                        let mut prior = std::mem::take(&mut projection.access);
+                        projection.access = matching.iter().map(|previous| {
+                            previous.and_then(|index| prior[index].take())
+                        }).collect();
+                        ready.insert(caller.as_str());
+                    }
                 }
             }
-        }
-        for (name, access) in changed {
-            known.get_mut(name).unwrap().interface.access = access;
+            known.get_mut(callee).unwrap().interface.access = access;
         }
     }
     Ok(())
@@ -2622,6 +2663,7 @@ fn converge(
     worker: &crate::compiler::Worker,
     functions: &BTreeMap<String, &Function>,
     known: &mut States,
+    calls: &ContractCalls<'_>,
     loop_inputs: &BTreeMap<String, BTreeSet<LoopInput>>,
     unknown: &BTreeSet<(String, Output)>,
 ) -> Result<()> {
@@ -2673,19 +2715,11 @@ fn converge(
                 .then_some(ConvergenceUpdate { name, loops, entries, outputs, stored: access, interface_changed }))
 
         }).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
-        let changed = changed.into_iter().flatten().collect::<Vec<_>>();
-        let interfaces: BTreeSet<_> = changed.iter().filter_map(|update| {
-            update.interface_changed.then_some(update.name.as_str())
-        }).collect();
-        // The originating function already consumed its current graph and entries.
-        // A new interface reaches the callers that read it in the preceding round.
         ready = BTreeSet::new();
-        if !interfaces.is_empty() {
-            ready.extend(functions.iter().filter_map(|(name, function)| {
-                function.calls.iter().any(|call| interfaces.contains(call.function.as_str())).then_some(name)
-            }));
-        }
-        for update in changed {
+        for update in changed.into_iter().flatten() {
+            if update.interface_changed {
+                ready.extend(calls.readers(update.name).map(|(caller, _)| caller));
+            }
             let state = known.get_mut(update.name).unwrap();
             state.loops = update.loops;
             state.entries = update.entries;
@@ -2958,6 +2992,7 @@ fn solve<'a>(
     functions: &'a BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
     owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<&'a StorageObserver<'a>>,
 ) -> Result<Solved<'a>> {
+    let calls = ContractCalls::new(functions);
     let loop_inputs = used_loops(functions, &closed);
     let mut known = States {
         functions: closed.into_iter().map(|(name,interface)|(name,State{interface,..State::default()})).collect(),
@@ -2969,11 +3004,11 @@ fn solve<'a>(
         entries:None,
         interface:Interface{outputs:function.outputs.keys().map(|output|(output.clone(),Borrow::default())).collect(),access:BTreeSet::new(),initialization:Vec::new()},
     });}
-    converge(worker, functions, &mut known, &loop_inputs, &BTreeSet::new())?;
+    converge(worker, functions, &mut known, &calls, &loop_inputs, &BTreeSet::new())?;
     let unknown=functions.iter().flat_map(|(name,function)|function.outputs.keys().filter_map(|output|known[name].interface.outputs[output].empty().then_some((name.clone(),output.clone())))).collect::<BTreeSet<_>>();
-    if !unknown.is_empty(){converge(worker, functions, &mut known, &loop_inputs, &unknown)?;}
-    converge_initializations(worker, functions, &mut known)?;
-    converge_access(worker, functions, &mut known, &owns_input)?;
+    if !unknown.is_empty(){converge(worker, functions, &mut known, &calls, &loop_inputs, &unknown)?;}
+    converge_initializations(worker, functions, &mut known, &calls)?;
+    converge_access(worker, functions, &mut known, &calls, &owns_input)?;
     let results = crate::parallel::try_map(worker, functions, Clone::clone,
         |worker, (name, function)| finish_function(worker, function, &known[name], &known),
     ).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;

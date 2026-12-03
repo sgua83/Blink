@@ -433,6 +433,45 @@ CallRange call_row(CallGraph graph, usize node) on cpu {
     return unsafe_position<CallRange>(cell(graph.rows, node, size_of<CallRange>()));
 }
 
+address call_reader_range(address ranges, usize callee) on cpu {
+    return cell(ranges, callee, size_of<CallRange>());
+}
+
+extern "C" void index_call_readers(CallGraph graph, address sites, address ranges, address readers) on cpu {
+    usize edge=0u64;
+    usize edges=graph.count==0u64 ? 0u64 : call_row(graph,graph.count-1u64).end;
+    while (edge<edges) {
+        let callee=unsafe_position<usize>(cell(graph.callees,edge,8u64));
+        let slot=call_reader_range(ranges,callee);
+        unsafe_position<CallRange>(slot).end+=1u64;
+        edge+=1u64;
+    }
+    usize offset=0u64;
+    usize destination=0u64;
+    while (destination<graph.count) {
+        let slot=call_reader_range(ranges,destination);
+        let size=unsafe_position<CallRange>(slot).end;
+        unsafe_position<CallRange>(slot)=CallRange(offset,offset);
+        offset+=size;
+        destination+=1u64;
+    }
+    usize caller=0u64;
+    while (caller<graph.count) {
+        let row=call_row(graph,caller);
+        edge=row.first;
+        while (edge<row.end) {
+            let callee=unsafe_position<usize>(cell(graph.callees,edge,8u64));
+            let site=unsafe_position<usize>(cell(sites,edge,8u64));
+            let range=call_reader_range(ranges,callee);
+            let end=unsafe_position<CallRange>(range).end;
+            unsafe_position<CallReader>(cell(readers,end,size_of<CallReader>()))=CallReader(caller,site);
+            unsafe_position<CallRange>(range).end=end+1u64;
+            edge+=1u64;
+        }
+        caller+=1u64;
+    }
+}
+
 CallNode call_state(CallWork work, usize node) on cpu {
     return unsafe_position<CallNode>(cell(work.states, node, size_of<CallNode>()));
 }
