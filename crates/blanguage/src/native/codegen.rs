@@ -299,12 +299,6 @@ impl Emitter<'_> {
     fn parallel_abi_range(&mut self, range: std::ops::Range<usize>, part: super::ParallelRangePart) {
         self.record_abi_range(range, super::AbiRangeKind::ParallelRange { part, origin: self.range_origin.clone() });
     }
-    fn operation_range(&mut self, inst: &Inst, start: usize, first: usize) {
-        let includes_nested_operations = self.operation_ranges.len() != first;
-        self.operation_ranges.push(super::OperationRange {
-            start, end: self.code.len(), includes_nested_operations, origin: OperationOrigin::from_instruction(inst),
-        });
-    }
 }
 /// 所有范围共用RangeEntry：buffers、uniforms、end、begin、output，返回执行状态。
 /// 算法输出（包括计数）只写第五参数，map及无摘要续阶段不读取该指针。

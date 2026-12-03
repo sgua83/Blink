@@ -24,7 +24,7 @@ impl ScalarBodyStatus {
 }
 
 #[repr(C)]
-pub(super) struct ScalarCursor { start: usize, ranges: usize }
+struct NativeOperationRange { start: usize, end: usize, nested: u32 }
 
 #[repr(u32)]
 #[allow(dead_code)]
@@ -114,8 +114,8 @@ unsafe extern "C" fn observe_parallel(slot: Slot, start: usize, end: usize, row:
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ScalarHost {
-    mark: unsafe extern "C" fn(Slot) -> ScalarCursor,
-    publish: unsafe extern "C" fn(Slot, *const Inst, ScalarCursor),
+    position: unsafe extern "C" fn(Slot) -> usize,
+    publish: unsafe extern "C" fn(Slot, *const Inst, NativeOperationRange),
     addresses: operands::IndexedAddressHost,
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
@@ -157,13 +157,15 @@ unsafe extern "C" fn scalar_call_site(slot: Slot, offset: usize, direct: u32) {
     unsafe { emitter(slot) }.calls.push((direct != 0).then_some(offset));
 }
 
-unsafe extern "C" fn mark_scalar(slot: Slot) -> ScalarCursor {
-    let e = unsafe { emitter(slot) };
-    ScalarCursor { start: e.code.len(), ranges: e.operation_ranges.len() }
+unsafe extern "C" fn scalar_position(slot: Slot) -> usize {
+    unsafe { &*slot.cast::<Emitter<'_>>() }.code.len()
 }
 
-unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, cursor: ScalarCursor) {
-    unsafe { emitter(slot) }.operation_range(unsafe { &*inst }, cursor.start, cursor.ranges);
+unsafe extern "C" fn publish_scalar(slot: Slot, inst: *const Inst, range: NativeOperationRange) {
+    let origin = OperationOrigin::from_instruction(unsafe { &*inst });
+    unsafe { emitter(slot) }.operation_ranges.push(crate::native::OperationRange {
+        start: range.start, end: range.end, includes_nested_operations: range.nested != 0, origin,
+    });
 }
 
 impl ScalarHost {
@@ -172,7 +174,7 @@ impl ScalarHost {
         let e = unsafe { &*emitter };
         let tiles = operands::TileSlots::new(e.tiles, &e.frame);
         Self {
-            mark: mark_scalar,
+            position: scalar_position,
             publish: publish_scalar,
             addresses: operands::scalar_body_addresses(e.allocation.positions, e.registers, e.workgroup, tiles),
             reserve: reserve_scalar,

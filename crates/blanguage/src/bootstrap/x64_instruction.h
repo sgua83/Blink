@@ -90,7 +90,7 @@ struct NativeRelocationTarget {
     NativeRelocationKind kind;
     u8 scalar;
 };
-struct ScalarCursor { u64 start; u64 ranges; };
+struct NativeOperationRange { u64 start; u64 end; u32 nested; };
 enum ScalarBodyStatus:u32 { Done=0; Unlowered=1; Subgroup=2; RayQuery=3; };
 extern "C" u64 encode_branch(u8 condition, u32 test_bits, address output) on cpu;
 
@@ -683,8 +683,8 @@ struct IndexedAddressHost {
 u64 outgoing_bytes(View call, Host ir) on cpu requires nonzero(ir.inspect);
 
 struct ScalarBodyHost {
-    cfn<ScalarCursor,address> mark;
-    cfn<void,address,address,ScalarCursor> publish;
+    cfn<u64,address> ensures memory(read) position;
+    cfn<void,address,address,NativeOperationRange> publish;
     IndexedAddressHost addresses;
     cfn<NativeCodeBuffer,address,u64> reserve;
     cfn<void,address,u64> commit;
@@ -731,7 +731,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish);
+    requires nonzero(scalar.position) requires nonzero(scalar.publish);
 
 struct RangeBodyProduct { u32 stack_bytes; u32 status; u32 oversized; };
 
@@ -750,7 +750,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
-    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
+    requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
     requires nonzero(host.scalar.tile.observe);
 
@@ -771,4 +771,4 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish);
+    requires nonzero(scalar.position) requires nonzero(scalar.publish);

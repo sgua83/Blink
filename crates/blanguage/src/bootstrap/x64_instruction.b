@@ -466,14 +466,18 @@ void patch_control_here(NativeCodeBuffer buffer, u64 field) on cpu {
     patch_relative(unsafe_address(address_bits(buffer.image) + field), field, buffer.end);
 }
 
-u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
+// A body can publish a zero-byte operation. Code length alone cannot establish nesting.
+struct NativeBodyResult { u32 status; bool has_operations; };
+
+NativeBodyResult emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
     ControlTargets targets, ScalarBodyHost host, PacketOperands packet) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.relocation) requires nonzero(host.call_site)
     requires nonzero(host.tile.observe)
-    requires nonzero(host.mark) requires nonzero(host.publish) {
+    requires nonzero(host.position) requires nonzero(host.publish) {
     u32 kind = instruction.tag;
+    bool has_operations = false;
     if (kind == OP_BRANCH) {
         load_control_value<Packet>(emitter, instruction.a, host, packet.positions);
         Span first = instruction.first;
@@ -485,27 +489,30 @@ u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
             branch = ControlJump::Nonzero;
         }
         u64 alternate = append_control_jump(emitter, branch, host);
-        u32 first_status = emit_native_body<Packet>(emitter, first, targets, host, packet);
-        if (first_status != 0) { return first_status; }
+        NativeBodyResult first_result = emit_native_body<Packet>(emitter, first, targets, host, packet);
+        if (first_result.status != 0) { return first_result; }
+        has_operations = first_result.has_operations;
         if (other.count != 0u64) {
             u64 end = append_control_jump(emitter, ControlJump::Always, host);
             patch_control_here(host.reserve(emitter, 0u64), alternate);
-            u32 other_status = emit_native_body<Packet>(emitter, other, targets, host, packet);
-            if (other_status != 0) { return other_status; }
+            NativeBodyResult other_result = emit_native_body<Packet>(emitter, other, targets, host, packet);
+            has_operations = has_operations || other_result.has_operations;
+            if (other_result.status != 0) { return NativeBodyResult(other_result.status, has_operations); }
             patch_control_here(host.reserve(emitter, 0u64), end);
         } else {
             patch_control_here(host.reserve(emitter, 0u64), alternate);
         }
     } else if (kind == OP_LOOP_VALUE) {
         u64 begin = host.reserve(emitter, 0u64).end;
-        u32 test_status = emit_native_body<Packet>(emitter, instruction.first, targets, host, packet);
-        if (test_status != 0) { return test_status; }
+        NativeBodyResult test_result = emit_native_body<Packet>(emitter, instruction.first, targets, host, packet);
+        if (test_result.status != 0) { return test_result; }
         load_control_value<Packet>(emitter, instruction.a, host, packet.positions);
         u64 end = append_control_jump(emitter, ControlJump::Zero, host);
         u64 breaks = 0u64;
         ControlTargets nested = ControlTargets(targets.function, targets.block, address_of(breaks), begin);
-        u32 body_status = emit_native_body<Packet>(emitter, instruction.second, nested, host, packet);
-        if (body_status != 0) { return body_status; }
+        NativeBodyResult body_result = emit_native_body<Packet>(emitter, instruction.second, nested, host, packet);
+        has_operations = test_result.has_operations || body_result.has_operations;
+        if (body_result.status != 0) { return NativeBodyResult(body_result.status, has_operations); }
         append_control_back_edge(emitter, begin, host);
         NativeCodeBuffer buffer = host.reserve(emitter, 0u64);
         patch_control_here(buffer, end);
@@ -513,8 +520,9 @@ u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
     } else if (kind == OP_SCOPE) {
         u64 exits = 0u64;
         ControlTargets nested = ControlTargets(targets.function, address_of(exits), targets.loop_exit, targets.loop_begin);
-        u32 body_status = emit_native_body<Packet>(emitter, instruction.first, nested, host, packet);
-        if (body_status != 0) { return body_status; }
+        NativeBodyResult body_result = emit_native_body<Packet>(emitter, instruction.first, nested, host, packet);
+        if (body_result.status != 0) { return body_result; }
+        has_operations = body_result.has_operations;
         NativeCodeBuffer buffer = host.reserve(emitter, 0u64);
         patch_control_branches(buffer.image, buffer.end, exits);
     } else if (kind == OP_CONTINUE_VALUE) {
@@ -528,7 +536,7 @@ u32 emit_control<const Packet:u32 in {0,1}>(address emitter, View instruction,
         }
         defer_control_branch(emitter, target, host);
     }
-    return 0;
+    return NativeBodyResult(0, has_operations);
 }
 
 void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
@@ -2995,20 +3003,29 @@ struct PacketBodyStep {
     PacketPlanDecision decision;
 };
 
+u64 publish_operation(address emitter,address instruction,u64 start,bool nested,ScalarBodyHost host) on cpu
+    requires nonzero(host.position) requires nonzero(host.publish) {
+    u64 end=host.position(emitter);
+    host.publish(emitter,instruction,NativeOperationRange(start,end,u32(nested)));
+    return end;
+}
+
 // Each specialization walks its actual instruction storage, with the same
 // nested control targets, code buffer and source observations.
-u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, ControlTargets targets,
+NativeBodyResult emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, ControlTargets targets,
     ScalarBodyHost host, PacketOperands packet) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.relocation) requires nonzero(host.call_site)
     requires nonzero(host.tile.observe)
-    requires nonzero(host.mark) requires nonzero(host.publish) {
+    requires nonzero(host.position) requires nonzero(host.publish) {
+    if (code.count == 0u64) { return NativeBodyResult(0, false); }
+    u64 start = host.position(emitter);
     u64 index = 0u64;
     while (index < code.count) {
         address entry = unsafe_address(address_bits(code.data) + index * u64(code.stride));
         address instruction = entry;
-        ScalarCursor cursor = host.mark(emitter);
+        bool nested = false;
         if (Packet == 1) {
             PacketBodyStep step = unsafe_position<PacketBodyStep>(entry);
             instruction = step.instruction;
@@ -3019,7 +3036,8 @@ u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, Cont
                 address second = unsafe_address(address_bits(first) + step.first_count * u64(code.stride));
                 value.first = Span(first, step.first_count, code.stride);
                 value.second = Span(second, step.second_count, code.stride);
-                emit_control<Packet>(emitter, value, targets, host, packet);
+                NativeBodyResult children = emit_control<Packet>(emitter, value, targets, host, packet);
+                nested = children.has_operations;
             } else {
                 u64 capacity = 256u64;
                 if (operation == PacketPlanOperation::ViewLoad) { capacity = 1024u64; }
@@ -3034,16 +3052,18 @@ u32 emit_native_body<const Packet:u32 in {0,1}>(address emitter, Span code, Cont
             View value = host.addresses.values.ir.inspect(Node(instruction, N_INSTRUCTION));
             u32 status = 0;
             if (value.tag >= OP_BRANCH && value.tag <= OP_RAISE) {
-                status = emit_control<Packet>(emitter, value, targets, host, packet);
+                NativeBodyResult children = emit_control<Packet>(emitter, value, targets, host, packet);
+                status = children.status;
+                nested = children.has_operations;
             } else {
                 status = emit_scalar_step(emitter, value, host);
             }
-            if (status != 0) { return status; }
+            if (status != 0) { return NativeBodyResult(status, index != 0u64 || nested); }
             index += 1u64;
         }
-        host.publish(emitter, instruction, cursor);
+        start = publish_operation(emitter, instruction, start, nested, host);
     }
-    return u32(ScalarBodyStatus::Done);
+    return NativeBodyResult(u32(ScalarBodyStatus::Done), true);
 }
 
 u32 emit_scalar_body(address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
@@ -3051,10 +3071,11 @@ u32 emit_scalar_body(address emitter, Span code, ControlTargets targets, ScalarB
  requires nonzero(host.reserve) requires nonzero(host.commit)
     requires nonzero(host.relocation) requires nonzero(host.call_site)
     requires nonzero(host.tile.observe)
-    requires nonzero(host.mark) requires nonzero(host.publish) {
+    requires nonzero(host.position) requires nonzero(host.publish) {
     PacketOperands unused = PacketOperands(ColorPositions(Span(address(), 0u64, 0u64), 0u64),
         PacketLayout(0, 0, 0, 0));
-    return emit_native_body<0>(emitter, code, targets, host, unused);
+    NativeBodyResult body = emit_native_body<0>(emitter, code, targets, host, unused);
+    return body.status;
 }
 
 // Offsets are relative to RSP after the prologue. Indirect results use the saved address slot.
@@ -3190,7 +3211,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish) {
+    requires nonzero(scalar.position) requires nonzero(scalar.publish) {
     AbiType result_type = abi_type(input.result, abi.ir);
     FunctionFrame frame = function_frame(input.storage.end, result_type, input.flags);
     if (frame.bytes > 2147483647u64) { return FunctionCode(0u64, 1, 0); }
@@ -6602,7 +6623,7 @@ void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targ
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
-    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
+    requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
     requires nonzero(host.scalar.tile.observe)
  {
@@ -6750,7 +6771,7 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
-    requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
+    requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
     requires nonzero(host.scalar.tile.observe) {
     bool packet = input.packet != address();
@@ -6791,15 +6812,15 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
             } else {
                 View value = host.scalar.addresses.values.ir.inspect(row.step);
                 if (value.tag == OP_TILE_PUBLISH) {
-                    ScalarCursor cursor = host.scalar.mark(host.emitter);
+                    u64 start = host.scalar.position(host.emitter);
                     emit_tile_publish(host.emitter, value, host.scalar);
-                    host.scalar.publish(host.emitter, row.step.data, cursor);
+                    publish_operation(host.emitter, row.step.data, start, false, host.scalar);
                 }
                 advance_tile_phase(host, row.saved, phase, base, begin);
                 if (value.tag == OP_TILE_COLLECTIVE) {
-                    ScalarCursor cursor = host.scalar.mark(host.emitter);
+                    u64 start = host.scalar.position(host.emitter);
                     emit_tile_collective(host.emitter, value, host.scalar);
-                    host.scalar.publish(host.emitter, row.step.data, cursor);
+                    publish_operation(host.emitter, row.step.data, start, false, host.scalar);
                 }
             }
             phase += 1u64;
@@ -7168,7 +7189,7 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
     requires nonzero(scalar.tile.observe)
-    requires nonzero(scalar.mark) requires nonzero(scalar.publish) {
+    requires nonzero(scalar.position) requires nonzero(scalar.publish) {
     u64 frame_bytes = range_frame_bytes(input.storage.end, false);
     if (frame_bytes > 2147483647u64) { return RangeBodyProduct(0, 0, 1); }
     u32 frame_size = u32(frame_bytes);
