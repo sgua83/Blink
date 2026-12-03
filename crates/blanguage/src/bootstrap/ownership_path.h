@@ -122,6 +122,18 @@ extern "C" void traverse_residency_query(address context,ResidencyQueryHost host
 extern "C" u32 enter_residency_query_child(address context,address child,address path,ResidencyQueryChildHost host) on cpu
     requires nonzero(host.possible) requires nonzero(host.enter) requires nonzero(host.release);
 
+enum ResidencyUseKind:u32 { End=0; At=1; Same=2; };
+struct ResidencyUseRow { ResidencyUseKind kind; address original; address first; address second; address path; address target; };
+struct ResidencyInferenceHost {
+    cfn<ResidencyUseRow,address> next;
+    cfn<u32,address,address,address,u32> evaluate;
+    cfn<u32,address,address,address> require_at;
+    cfn<u32,address,address> require_same;
+};
+extern "C" address infer_residency_uses(address context,ResidencyInferenceHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.evaluate)
+    requires nonzero(host.require_at) requires nonzero(host.require_same);
+
 struct SourceVisit { address value; address path; address result; };
 struct ResidencySourceHost {
     cfn<u32,address> possible;

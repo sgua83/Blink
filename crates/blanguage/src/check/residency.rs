@@ -803,22 +803,124 @@ fn project_loop_requirements(
     }
 }
 
+#[repr(u32)]
+enum ResidencyUseKind {
+    End,
+    At,
+    Same,
+}
+
+#[repr(C)]
+struct ResidencyUseRow {
+    kind: ResidencyUseKind,
+    original: Borrowed,
+    first: Borrowed,
+    second: Borrowed,
+    path: Borrowed,
+    target: Borrowed,
+}
+
+#[repr(C)]
+struct ResidencyInferenceHost {
+    next: unsafe extern "C" fn(Context) -> ResidencyUseRow,
+    evaluate: unsafe extern "C" fn(Context, Borrowed, Borrowed, u32) -> u32,
+    require_at: unsafe extern "C" fn(Context, Borrowed, Borrowed) -> u32,
+    require_same: unsafe extern "C" fn(Context, Borrowed) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_path::infer_residency_uses"]
+    fn infer_residency_uses(context: Context, host: ResidencyInferenceHost) -> *const Use;
+}
+
+struct ResidencyInference<'a> {
+    uses: std::slice::Iter<'a, Use>,
+    outputs: &'a Outputs,
+    evaluated: [Residency; 2],
+    required: Requirements,
+}
+
+unsafe extern "C" fn inference_next(context: Context) -> ResidencyUseRow {
+    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
+    match inference.uses.next() {
+        Some(item @ Use::At { value, path, target, .. }) => ResidencyUseRow {
+            kind: ResidencyUseKind::At,
+            original: ptr::from_ref(item).cast(),
+            first: ptr::from_ref(value).cast(),
+            second: ptr::null(),
+            path: ptr::from_ref(path).cast(),
+            target: ptr::from_ref(target).cast(),
+        },
+        Some(item @ Use::Same(edge)) => ResidencyUseRow {
+            kind: ResidencyUseKind::Same,
+            original: ptr::from_ref(item).cast(),
+            first: ptr::from_ref(&edge.before).cast(),
+            second: ptr::from_ref(&edge.after).cast(),
+            path: ptr::from_ref(&edge.path).cast(),
+            target: ptr::null(),
+        },
+        None => ResidencyUseRow {
+            kind: ResidencyUseKind::End,
+            original: ptr::null(),
+            first: ptr::null(),
+            second: ptr::null(),
+            path: ptr::null(),
+            target: ptr::null(),
+        },
+    }
+}
+
+unsafe extern "C" fn inference_evaluate(
+    context: Context, value: Borrowed, path: Borrowed, slot: u32,
+) -> u32 {
+    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
+    let value = unsafe { &*value.cast::<Residency>() };
+    let path = unsafe { &*path.cast::<bounds::Clause>() };
+    let evaluated = &mut inference.evaluated[slot as usize];
+    *evaluated = evaluate(value, inference.outputs, path);
+    u32::from(!evaluated.absent())
+}
+
+unsafe extern "C" fn inference_require(context: Context, path: Borrowed, target: Borrowed) -> u32 {
+    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
+    let path = unsafe { &*path.cast::<bounds::Clause>() };
+    let target = unsafe { *target.cast::<Target>() };
+    u32::from(consume(&mut inference.required, &inference.evaluated[0], target, path))
+}
+
+unsafe extern "C" fn inference_same(context: Context, path: Borrowed) -> u32 {
+    let inference = unsafe { &mut *context.cast::<ResidencyInference<'_>>() };
+    let path = unsafe { &*path.cast::<bounds::Clause>() };
+    let [before, after] = &inference.evaluated;
+    u32::from(equal_under(before, after, path, &mut |left, right, path| {
+        if let Some(target) = physical_target(left) {
+            consume(&mut inference.required, right, target, path)
+        } else if let Some(target) = physical_target(right) {
+            consume(&mut inference.required, left, target, path)
+        } else {
+            true
+        }
+    }))
+}
+
+const RESIDENCY_INFERENCE_HOST: ResidencyInferenceHost = ResidencyInferenceHost {
+    next: inference_next, evaluate: inference_evaluate,
+    require_at: inference_require, require_same: inference_same,
+};
+
 pub(super) fn infer(inputs:&Inputs,parameters:&BTreeMap<ValueIdentity,bounds::Proof>,outputs:&Outputs,source:&Source,span:Span)->Result<Contract>{
-    let mut required=Requirements::new();
-    for usage in &inputs.uses{match usage {
-        Use::At{value,target,path,source,span}=>{
-            let value=evaluate(value,outputs,path);
-            if !value.absent()&&!consume(&mut required,&value,*target,path){return source.fail(*span,"B266","实际资源来源不满足本次条件CPU／GPU位置要求");}
-        },
-        Use::Same(LoopBackedge { before, after, path, source, span })=>{
-            let before=evaluate(before,outputs,path);let after=evaluate(after,outputs,path);
-            if !before.absent()&&!after.absent()&&!equal_under(&before,&after,path,&mut|a,b,path|{
-                if let Some(target)=physical_target(a){consume(&mut required,b,target,path)}
-                else if let Some(target)=physical_target(b){consume(&mut required,a,target,path)}
-                else{true}
-            }){return source.fail(*span,"B266","循环实际相等位置要求与资源存储位置不一致");}
-        },
-    }}
+    let mut inference = ResidencyInference {
+        uses: inputs.uses.iter(), outputs, evaluated: [Residency::Absent, Residency::Absent],
+        required: Requirements::new(),
+    };
+    let rejected = unsafe { infer_residency_uses(ptr::from_mut(&mut inference).cast(), RESIDENCY_INFERENCE_HOST).as_ref() };
+    if let Some(rejected) = rejected {
+        return match rejected {
+            Use::At { source, span, .. } => source.fail(*span, "B266", "实际资源来源不满足本次条件CPU／GPU位置要求"),
+            Use::Same(edge) => edge.source.fail(edge.span, "B266", "循环实际相等位置要求与资源存储位置不一致"),
+        };
+    }
+    let required = inference.required;
     let required=canonical(&required,parameters,source,span)?;
     let calls=inputs.calls.iter().map(|call|Call{
         function:call.function.clone(),

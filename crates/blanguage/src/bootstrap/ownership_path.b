@@ -292,6 +292,24 @@ extern "C" u32 enter_residency_query_child(address context,address child,address
     return host.enter(context,child,path);
 }
 
+extern "C" address infer_residency_uses(address context,ResidencyInferenceHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.evaluate)
+    requires nonzero(host.require_at) requires nonzero(host.require_same) {
+    ResidencyUseRow row=host.next(context);
+    while(row.kind!=ResidencyUseKind::End){
+        if(host.evaluate(context,row.first,row.path,0)!=0){
+            if(row.kind==ResidencyUseKind::At){
+                if(host.require_at(context,row.path,row.target)==0){return row.original;}
+            }else if(host.evaluate(context,row.second,row.path,1)!=0
+                     && host.require_same(context,row.path)==0){
+                return row.original;
+            }
+        }
+        row=host.next(context);
+    }
+    return address();
+}
+
 extern "C" u32 resolve_residency_source(address context,SourceVisit visit,ResidencySourceHost host) on cpu
     requires nonzero(host.possible)
     requires nonzero(host.selected)

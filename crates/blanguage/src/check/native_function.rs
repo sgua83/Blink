@@ -2306,12 +2306,22 @@ fn resolve_residencies(
     }}
     resolve_views(world,module,None)?;
     let (decoded, outputs) = residency_contracts(world, module, imports)?;
-    for unit in module.units.values_mut() {
-        let unit = unit.as_mut().unwrap();
-        if unit.function.is_none() { continue; }
-        let parameters=residency::input_parameters(&unit.view_model.parameters,unit.contract.inputs.len());
-        unit.contract.residency=residency::infer(&unit.residency,&parameters,&outputs,&unit.source,unit.span)?;
-    }
+    let instances = module.units.values_mut()
+        .map(|unit| unit.as_mut().unwrap())
+        .filter(|unit| unit.function.is_some())
+        .map(|unit| (&mut unit.contract.residency, &unit.residency, &unit.view_model.parameters,
+            unit.contract.inputs.len(), &unit.source, unit.span))
+        .collect::<Vec<_>>();
+    crate::parallel::try_map(&world.worker, instances, |_| (),
+        |_, (contract, usage, parameters, width, source, span)| {
+            let parameters = residency::input_parameters(parameters, width);
+            *contract = residency::infer(usage, &parameters, &outputs, source, span)?;
+            Ok(())
+        },
+    ).map_err(|error| match error {
+        crate::parallel::Error::Work(diagnostic) => diagnostic,
+        crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(std::path::Path::new("<residency>"), error),
+    })?;
     let known = ResidencyContracts { units: &module.units, decoded: &decoded };
     for (name, unit) in &module.units {
         let unit = unit.as_ref().unwrap();
