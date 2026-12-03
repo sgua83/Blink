@@ -17,7 +17,7 @@ struct GraphSource {
 };
 struct GraphStorage {
     address providers; address following; address waiting; address followers;
-    address ready; address counts; address captures; address contracts; address stages;
+    address ready; address counts; address captures; address contracts; address interfaces; address stages;
 };
 
 // The allocation starts with borrowed external identities. Provider IDs below

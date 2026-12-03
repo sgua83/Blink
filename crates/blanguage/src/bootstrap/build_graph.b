@@ -299,7 +299,7 @@ void put_visit(address visits,u64 index,Visit visit) on cpu {
 }
 
 GraphPlan failure(u64 status,u64 unit) on cpu {
-    GraphStorage empty=GraphStorage(address(),address(),address(),address(),address(),address(),address(),address(),address());
+    GraphStorage empty=GraphStorage(address(),address(),address(),address(),address(),address(),address(),address(),address(),address());
     return GraphPlan(address(),0u64,empty,0u64,0u64,0u64,status,unit,0u64);
 }
 
@@ -314,14 +314,15 @@ GraphStorage allocate_storage(u64 units,u64 modules,handle heap) on cpu {
     u64 ready=waiting+jobs*8u64;
     u64 captures=ready+jobs*8u64;
     u64 contracts=captures+units*8u64;
-    u64 stages=contracts+units*8u64;
+    u64 interfaces=contracts+units*8u64;
+    u64 stages=interfaces+units*8u64;
     u64 counts=stages+modules*8u64;
     address memory=HeapAlloc(heap,0,counts+size_of<ScheduleCounts>());
     if (memory==address()) {
-        return GraphStorage(memory,memory,memory,memory,memory,memory,memory,memory,memory);
+        return GraphStorage(memory,memory,memory,memory,memory,memory,memory,memory,memory,memory);
     }
     return GraphStorage(memory,offset(memory,following),offset(memory,waiting),address(),
-        offset(memory,ready),offset(memory,counts),offset(memory,captures),offset(memory,contracts),offset(memory,stages));
+        offset(memory,ready),offset(memory,counts),offset(memory,captures),offset(memory,contracts),offset(memory,interfaces),offset(memory,stages));
 }
 
 GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage output,address external_order) on cpu
@@ -341,6 +342,13 @@ GraphShape read_dependencies(GraphSource source,GraphInput input,GraphStorage ou
             modules+=1u64;
         }
         put_word(output.contracts,unit,contract);
+        u64 interface=contract;
+        if (row.kind==GraphUnitKind::Module) {
+            interface=source.count+modules;
+            put_word(output.stages,modules,unit);
+            modules+=1u64;
+        }
+        put_word(output.interfaces,unit,interface);
         unsafe_position<GraphUnit>(offset(input.units,unit*size_of<GraphUnit>()))=
             GraphUnit(GraphRange(at,row.count),row.kind);
         u64 index=0u64;
@@ -540,13 +548,22 @@ void schedule_links(GraphInput input,GraphStorage output,Providers providers,add
                 at+=1u64;
             }
         } else {
+            u64 interface=word(output.interfaces,unit);
             preparation_count=row.dependencies.count;
             u64 at=0u64;
             while (at<preparation_count) {
                 u64 producer=edge_at(input,row.dependencies.start+at).index;
                 u64 output_slot=row.kind==GraphUnitKind::Archive ? producer : word(output.contracts,producer);
                 record_link(cursor,followers,output_slot,contract);
+                if (interface!=contract) {
+                    record_link(cursor,followers,word(output.interfaces,producer),interface);
+                }
                 at+=1u64;
+            }
+            if (interface!=contract) {
+                put_word(output.waiting,interface,preparation_count);
+                record_link(cursor,followers,interface,contract);
+                preparation_count+=1u64;
             }
         }
         put_word(output.waiting,contract,preparation_count);
@@ -594,7 +611,7 @@ GraphPlan plan(GraphSource source) on cpu
     while (unit<source.count) {
         GraphRow row=source.row(source.units,unit);
         edge_count+=row.count;
-        modules+=u64(separate_preparation(row.kind));
+        modules+=u64(separate_preparation(row.kind))+u64(row.kind==GraphUnitKind::Module);
         unit+=1u64;
     }
     handle heap=GetProcessHeap();

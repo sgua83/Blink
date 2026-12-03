@@ -7,12 +7,48 @@ use crate::{
     ir::FunctionBody,
     object::{self, Kind, Object},
 };
-use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
-pub(crate) struct Imported {
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::{Arc, OnceLock}};
+
+#[derive(Clone)]
+pub(crate) struct ModuleInterface {
     pub header: Arc<str>,
-    pub definitions: Arc<ContractDefinitions>,
     pub requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
 }
+
+#[derive(Clone)]
+pub(crate) struct Imported {
+    pub interface: ModuleInterface,
+    pub definitions: Arc<PublishedContracts>,
+}
+#[derive(Default)]
+pub(crate) struct PublishedContracts(OnceLock<Arc<ContractDefinitions>>);
+
+impl PublishedContracts {
+    fn ready(definitions: ContractDefinitions) -> Self {
+        Self(OnceLock::from(Arc::new(definitions)))
+    }
+
+    pub(crate) fn publish(&self, definitions: Arc<ContractDefinitions>) {
+        self.0.get_or_init(|| definitions);
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
+        // The build graph releases contract consumers after the provider finishes.
+        self.0.get().unwrap().get(name)
+    }
+}
+
+impl ModuleInterface {
+    pub(crate) fn declared(world: &crate::Declarations, name: &str) -> Self {
+        Self {
+            header: world.modules[name].interface.source.text.clone(),
+            requirements: Arc::new(world.functions.iter()
+                .filter(|(_, definition)| definition.module == name && definition.public)
+                .map(|(symbol, definition)| (symbol.to_owned(), definition.execution)).collect()),
+        }
+    }
+}
+
 pub(crate) type ContractTable = OrderedDirectory<Vec<u8>>;
 
 fn contract_table<N: AsRef<str>>(entries: impl IntoIterator<Item = (N, Vec<u8>)>) -> ContractTable {
@@ -35,6 +71,13 @@ impl ContractDefinitions {
 
     pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
         self.imports.compiled(&self.exports, name)
+    }
+
+    pub(crate) fn from_object(object: &Object) -> Self {
+        Self {
+            imports: contract_table(object.imports.iter().map(|(name, contract)| (name, contract.clone()))),
+            exports: contract_table(object.symbols.iter().map(|symbol| (&symbol.definition.name, symbol.contract.clone()))),
+        }
     }
 }
 
@@ -74,26 +117,26 @@ impl Imports {
         let Kind::Module { interface, requirements, .. } = &object.kind else {
             return Err(format!("{} 不是独立模块产物", object.name).into());
         };
-        let definitions = ContractDefinitions {
-            imports: contract_table(object.imports.iter().map(|(name, contract)| (name, contract.clone()))),
-            exports: contract_table(object.symbols.iter().map(|symbol| (&symbol.definition.name, symbol.contract.clone()))),
-        };
-        self.insert_module(object.name.clone(), interface.clone(), requirements.clone(), Arc::new(definitions))
+        let definitions = ContractDefinitions::from_object(object);
+        self.insert_provider(object.name.clone(), Imported {
+            interface: ModuleInterface { header: interface.clone(), requirements: requirements.clone() },
+            definitions: Arc::new(PublishedContracts::ready(definitions)),
+        })
     }
     pub(crate) fn insert(&mut self, name: String, kind: Kind, definitions: BTreeMap<String, Vec<u8>>) -> codec::Result<()> {
         let Kind::Module { interface, requirements, .. } = kind else {
             return Err(format!("{name} 不是独立模块产物").into());
         };
         let definitions = ContractDefinitions::new(BTreeMap::new(), definitions);
-        self.insert_module(name, interface, requirements, Arc::new(definitions))
+        self.insert_provider(name, Imported {
+            interface: ModuleInterface { header: interface, requirements },
+            definitions: Arc::new(PublishedContracts::ready(definitions)),
+        })
     }
-    fn insert_module(&mut self, name: String, header: Arc<str>,
-        requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
-        definitions: Arc<ContractDefinitions>,
-    ) -> codec::Result<()> {
+    pub(crate) fn insert_provider(&mut self, name: String, provider: Imported) -> codec::Result<()> {
         match self.modules.entry(name) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Imported { header, requirements, definitions });
+                entry.insert(provider);
                 Ok(())
             }
             std::collections::btree_map::Entry::Occupied(entry) => {
@@ -120,9 +163,6 @@ pub(crate) struct ModuleCode {
 }
 
 impl ModuleContract {
-    pub(crate) fn import_into(&self, imports: &mut Imports) -> codec::Result<()> {
-        imports.insert_module(self.name.clone(), self.header.clone(), self.requirements.clone(), self.definitions.clone())
-    }
     pub(crate) fn emit(&self, code: &ModuleCode, worker: &crate::compiler::Worker) -> codec::Result<Object> {
         Unit {
             name: &self.name,
@@ -181,7 +221,8 @@ impl crate::Compiler {
             })?;
             let imported = (!imports.modules.is_empty()).then_some(&imports);
             let (world, entry, requests) = crate::read_world(path, module_root, imported, instances, worker, None, None)?;
-            unsafe { world.run(crate::check::compile_native_module(&world, &entry, requests, imported)) }
+            let interface = ModuleInterface::declared(&world.declarations, &entry);
+            unsafe { world.run(crate::check::compile_native_module(&world, &entry, requests, imported, interface)) }
         })
     }
 }

@@ -178,7 +178,7 @@ unsafe extern "C" fn reference_requirement(context: *const c_void, provider: Byt
     let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
     let (provider, name) = unsafe { (reference_text(&provider), reference_text(&name)) };
     source.imported.and_then(|imports| imports.modules.get(provider))
-        .and_then(|module| module.requirements.get(name))
+        .and_then(|module| module.interface.requirements.get(name))
         .map_or(0, |requirement| *requirement as u32 + 1)
 }
 

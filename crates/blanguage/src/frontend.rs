@@ -43,7 +43,7 @@ pub(crate) struct Definition {
     pub(crate) module: String,
     pub(crate) imports: Imports,
     pub(crate) public: bool,
-    pub(crate) compiled: Option<Arc<module::ContractDefinitions>>,
+    pub(crate) compiled: Option<Arc<module::PublishedContracts>>,
     pub(crate) constant: OnceLock<Arc<EvaluatedConstant>>,
 }
 impl Definition {
@@ -275,9 +275,9 @@ impl<'a> ModuleLoad<'a> {
         -> Result<OpenModule<'a>> {
         let source = if let Some(provider) = compiled {
             let (interface, imports) = match self.inputs {
-                Some(inputs) => inputs.interface(name, &provider.header)?,
+                Some(inputs) => inputs.interface(name, &provider.interface.header)?,
                 None => (Arc::new(parser::parse(Source {
-                    path: PathBuf::from(format!("<{name}>.h")), text: provider.header.clone(),
+                    path: PathBuf::from(format!("<{name}>.h")), text: provider.interface.header.clone(),
                 })?), None),
             };
             Arc::new(ModuleSource::new(interface, None, imports, true))
@@ -380,7 +380,7 @@ unsafe extern "C" fn insert_loaded_function(raw: *mut c_void, owner: *const c_vo
     let key = format!("{prefix}::{}", unsafe { name.text() });
     let execution = match data.compiled {
         Some(compiled) => {
-            let Some(requirement) = compiled.requirements.get(&key) else { return 0; };
+            let Some(requirement) = compiled.interface.requirements.get(&key) else { return 0; };
             *requirement
         }
         None => execution::Requirement::Invocation,
@@ -1297,6 +1297,7 @@ pub(crate) enum ExportRequests<'a> {
     Text(std::slice::Iter<'a, String>),
     Parsed(std::vec::IntoIter<ExportRequest>),
     Captured(std::slice::Iter<'a, Result<CapturedExport>>),
+    Owned(std::vec::IntoIter<Result<ExportRequest>>),
 }
 
 impl<'a> Iterator for ExportRequests<'a> {
@@ -1307,6 +1308,7 @@ impl<'a> Iterator for ExportRequests<'a> {
         match self {
             Self::Text(requests) => requests.next().map(|text| ExportRequest::parse(text).map(Cow::Owned)),
             Self::Parsed(requests) => requests.next().map(|request| Ok(Cow::Owned(request))),
+            Self::Owned(requests) => requests.next().map(|request| request.map(Cow::Owned)),
             Self::Captured(requests) => requests.next().map(|request| {
                 request.as_ref().map(|capture| Cow::Borrowed(&capture.request)).map_err(Clone::clone)
             }),
@@ -1314,15 +1316,15 @@ impl<'a> Iterator for ExportRequests<'a> {
     }
 }
 
-pub(crate) fn read_world<'a>(
+pub(crate) fn read_declarations<'a>(
     path: &Path,
     module_root: &Path,
     imported: Option<&module::Imports>,
     requests: &'a [String],
     worker: &compiler::Worker,
     inputs: Option<&'a build::Inputs>,
-    build_declarations: Option<RefCell<build::InputDeclarations>>,
-) -> Result<(World, String, ExportRequests<'a>)> {
+    build_declarations: Option<&RefCell<build::InputDeclarations>>,
+) -> Result<(Declarations, String, ExportRequests<'a>)> {
     let mut world = DeclarationInput::default();
     let entry = load_source_module(
         path,
@@ -1342,10 +1344,33 @@ pub(crate) fn read_world<'a>(
         ExportRequests::Text(requests.iter())
     };
     let mut world = world.publish();
-    execution::infer(&mut world, build_declarations.as_ref(), worker, path)?;
-    let mut world = World::new(Arc::new(world), worker.clone());
+    execution::infer(&mut world, build_declarations, worker, path)?;
+    Ok((world, entry, requests))
+}
+
+pub(crate) fn prepare_declared_world(
+    declarations: Declarations, worker: &compiler::Worker, path: &Path,
+    build_declarations: Option<RefCell<build::InputDeclarations>>,
+) -> Result<World> {
+    let mut world = World::new(Arc::new(declarations), worker.clone());
     prepare_world(&mut world, path, build_declarations.is_some())?;
     world.build_declarations = build_declarations;
+    Ok(world)
+}
+
+pub(crate) fn read_world<'a>(
+    path: &Path,
+    module_root: &Path,
+    imported: Option<&module::Imports>,
+    requests: &'a [String],
+    worker: &compiler::Worker,
+    inputs: Option<&'a build::Inputs>,
+    build_declarations: Option<RefCell<build::InputDeclarations>>,
+) -> Result<(World, String, ExportRequests<'a>)> {
+    let (declarations, entry, requests) = read_declarations(
+        path, module_root, imported, requests, worker, inputs, build_declarations.as_ref(),
+    )?;
+    let world = prepare_declared_world(declarations, worker, path, build_declarations)?;
     Ok((world, entry, requests))
 }
 async fn validate_record(world: &World, name: &str, (record, source, module, imports): &RecordDeclaration) -> Result<()> {

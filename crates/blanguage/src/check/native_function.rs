@@ -3068,6 +3068,7 @@ pub(crate) async fn compile_module(
     entry: &str,
     requests: crate::ExportRequests<'_>,
     imported: Option<&crate::module::Imports>,
+    interface: crate::module::ModuleInterface,
 ) -> Result<crate::module::Module> {
     let interrupted = InterruptedUnits::default();
     let mut functions = Module::default();
@@ -3152,13 +3153,8 @@ pub(crate) async fn compile_module(
         compiler: world.worker.compiler().clone(),
         contract: crate::module::ModuleContract {
             name: entry.into(),
-            header: world.modules[entry].interface.source.text.clone(),
-            requirements: Arc::new(world
-                .functions
-                .iter()
-                .filter(|(_, d)| d.module == entry && d.public)
-                .map(|(name, d)| (name.to_owned(), d.execution))
-                .collect()),
+            header: interface.header,
+            requirements: interface.requirements,
             definitions: Arc::new(crate::module::ContractDefinitions::new(finalized.imports, finalized.exports)),
         },
         code: crate::module::ModuleCode { functions, resources },

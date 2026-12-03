@@ -861,6 +861,7 @@ struct GraphStorage {
     counts: *mut ScheduleCounts,
     captures: *const usize,
     contracts: *const usize,
+    interfaces: *const usize,
     stages: *const usize,
 }
 
@@ -935,6 +936,11 @@ impl<'object> GraphPlan<'object> {
     fn contract(&self, unit: usize) -> usize {
         // The B planner initialized one contract position for every original unit.
         unsafe { *self.storage.contracts.add(unit) }
+    }
+
+    fn interface(&self, unit: usize) -> usize {
+        // Modules publish a source interface before their instance contracts.
+        unsafe { *self.storage.interfaces.add(unit) }
     }
 
     fn original_unit(&self, job: usize) -> usize {
@@ -1027,13 +1033,20 @@ unsafe impl Sync for GraphExecution<'_, '_> {}
 enum GraphValue {
     Output(Output),
     Module(Box<object::ModuleEmission>),
+    Declared(Box<DeclaredModule>),
     Entry(std::cell::UnsafeCell<Option<Box<PreparedEntry>>>),
     Archive,
 }
 
+struct DeclaredModule {
+    name: String,
+    provider: crate::module::Imported,
+    source: std::cell::UnsafeCell<Option<object::DeclaredObject>>,
+}
+
 impl GraphValue {
     fn into_output(self) -> Output {
-        match self { Self::Output(value) => value, Self::Module(_) | Self::Entry(_) | Self::Archive => unreachable!() }
+        match self { Self::Output(value) => value, _ => unreachable!() }
     }
 }
 
@@ -1056,9 +1069,9 @@ impl Published {
 
     fn import_into(&self, index: usize, imports: &mut crate::module::Imports) -> crate::codec::Result<()> {
         match self.get(index) {
-            GraphValue::Module(emission) => emission.contract.import_into(imports),
+            GraphValue::Declared(value) => imports.insert_provider(value.name.clone(), value.provider.clone()),
             GraphValue::Output(Output::Object(value)) => imports.object(&value.object),
-            GraphValue::Output(Output::Entry(_)) | GraphValue::Entry(_) | GraphValue::Archive => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -1066,11 +1079,16 @@ impl Published {
         let mut imports = crate::module::Imports::default();
         for provider in plan.dependencies(unit) {
             match provider {
-                Dependency::Unit(id) => self.import_into(plan.contract(id), &mut imports)?,
+                Dependency::Unit(id) => self.import_into(plan.interface(id), &mut imports)?,
                 Dependency::Object(value) => imports.object(value)?,
             }
         }
         Ok(imports)
+    }
+
+    fn module(&self, slot: usize) -> &DeclaredModule {
+        let GraphValue::Declared(module) = self.get(slot) else { unreachable!() };
+        module
     }
 
     fn take_entry(&self, slot: usize) -> Box<PreparedEntry> {
@@ -1091,21 +1109,50 @@ impl GraphExecution<'_, '_> {
             return Ok(GraphValue::Archive);
         };
         let contract = self.plan.contract(index);
+        let interface = self.plan.interface(index);
         let inputs = &self.inputs[self.plan.capture_index(index)];
         let artifact = Artifact { path: &unit.artifact, replace_existing: unit.replace_existing };
         match source.kind {
+            UnitKind::Object(kind) if interface != contract && job == interface => {
+                let import = || published.imports(&self.plan, index);
+                let declared = object::declare_importing(worker, &source.path, &source.root, kind,
+                    artifact, Some(inputs), import)?;
+                Ok(GraphValue::Declared(Box::new(DeclaredModule {
+                    name: declared.module.clone(),
+                    provider: crate::module::Imported {
+                        interface: declared.interface(),
+                        definitions: Arc::default(),
+                    },
+                    source: std::cell::UnsafeCell::new(Some(declared)),
+                })))
+            }
             UnitKind::Object(_) if job != contract => {
                 let object = match published.get(contract) {
                     // B schedules only one object producer for this contract slot.
                     GraphValue::Module(emission) => Arc::new(unsafe { emission.emit(worker) }?),
                     GraphValue::Output(Output::Object(value)) => value.clone(),
-                    GraphValue::Output(Output::Entry(_)) | GraphValue::Entry(_) | GraphValue::Archive => unreachable!(),
+                    _ => unreachable!(),
                 };
                 Ok(GraphValue::Output(Output::Object(object)))
             }
             UnitKind::Object(kind) => {
-                let import = || published.imports(&self.plan, index);
-                match object::prepare_importing(worker, &source.path, &source.root, kind, artifact, Some(inputs), import)? {
+                let prepared = if interface != contract {
+                    let declared = published.module(interface);
+                    // This is the only job that takes the declaration payload. Other
+                    // units borrow the separately published interface and contract handle.
+                    let input = unsafe { (&mut *declared.source.get()).take().unwrap() };
+                    let prepared = object::build_declared(worker, kind, input, Some(declared.provider.interface.clone()))?;
+                    let definitions = match &prepared {
+                        object::PreparedObject::Module(module) => module.contract.definitions.clone(),
+                        object::PreparedObject::Built(value) => Arc::new(crate::module::ContractDefinitions::from_object(&value.object)),
+                    };
+                    declared.provider.definitions.publish(definitions);
+                    prepared
+                } else {
+                    let import = || published.imports(&self.plan, index);
+                    object::prepare_importing(worker, &source.path, &source.root, kind, artifact, Some(inputs), import)?
+                };
+                match prepared {
                     object::PreparedObject::Built(value) => Ok(GraphValue::Output(Output::Object(Arc::new(value)))),
                     object::PreparedObject::Module(module) => Ok(GraphValue::Module(module)),
                 }
