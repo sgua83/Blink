@@ -477,13 +477,6 @@ extern "C" u64 tile_field_address(u32 width, u32 byte_offset, address output) on
 // The caller owns 48 bytes for reading the two shared words into the original value location.
 extern "C" u64 tile_read_split(MoveLocation dst, MoveLocation low, MoveLocation high, address output) on cpu;
 // R10 holds the lane base. Absent plane offsets are u32::MAX. The caller owns 48 bytes.
-struct TilePublishField {
-    u32 word;
-    usize value;
-    u32 low_offset;
-    u32 high_offset;
-};
-
 struct TileSlots {
     Span tiles;
     Span placed;
@@ -512,12 +505,19 @@ struct TileCollectiveCode {
     u64 fill_loop_start;
 };
 
+enum ParallelRangeKind:u32 {
+    Enter=0; ScalarBounds=1; ScalarSelection=2; ScalarAdvance=3; ScalarBackEdge=4; Exit=5;
+    PacketBounds=6; PacketCollect=7; PacketAdvance=8; PacketBackEdge=9; PacketTail=10;
+    TileInputBoundary=11; TileInputCopy=12; TileBase=13; TilePhaseEnter=14; TilePhaseAdvance=15;
+    TilePrivatePointer=16; TilePrivate=17; TilePublishPointer=18; TilePublishLoad=19;
+    TilePublishShift=20; TilePublishStore=21; TileCollective=22;
+};
+struct ParallelMachineRange { array<u64,9> values; ParallelRangeKind kind; u32 collective; };
 struct TileBodyHost {
     Span reads;
     Span private_slots;
     u32 stack_end;
-    cfn<void,address,usize,u64,u64,TilePublishCode,TilePublishField> observe_publish;
-    cfn<void,address,address,u64,TileCollectiveLayout,TileCollectiveCode,TileCollectiveField,TileCollectiveInput> observe_collective;
+    cfn<void,address,u64,u64,ParallelMachineRange> observe;
 };
 
 // Reduction body capacity is 256 bytes.
@@ -648,11 +648,6 @@ struct ScalarValueEncoding {
     ScalarMathReference math;
 };
 
-enum MapRangePart:u32 {
-    Enter=0; PacketBounds=1; PacketCollect=2; PacketAdvance=3; PacketBackEdge=4;
-    PacketTail=5; ScalarBounds=6; ScalarSelection=7; ScalarAdvance=8; ScalarBackEdge=9; Exit=10;
-    TileBase=11; TilePhaseEnter=12; TilePhaseAdvance=13; TileInputBoundary=14; TilePrivatePointer=15;
-};
 struct MapRangeInput {
     Span code;
     Span inputs;
@@ -665,7 +660,6 @@ struct MapRangeInput {
     u32 tile_scope;
     u64 saved;
 };
-struct MapRangeObservation { u64 start; u64 end; usize index; u32 value; MapRangePart part; };
 struct TilePhaseView { Span code; Node step; Span live_in; Span saved; };
 struct ScalarStorageEncoding { u64 length; u64 literal; u64 field; };
 struct ScalarStorageHost {
@@ -732,7 +726,7 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
-    requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
+    requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish);
 
 struct RangeBodyProduct { u32 stack_bytes; u32 status; };
@@ -742,23 +736,19 @@ struct MapRangeHost {
     address plan;
     RangeFrameHost frame;
     ScalarBodyHost scalar;
-    cfn<void,address,u64,u64,usize,u32,u32,u32> observe_input;
     cfn<TilePhaseView,address,u64> phase;
-    cfn<void,address,u64,u64,u64,bool,TilePrivateKey,u32,u8> observe_private;
-    cfn<void,address,MapRangeObservation> observe;
 };
 
 // The frame, range body and phase steps write to the same emitter.
 extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost host) on cpu
     requires nonzero(host.frame.reserve) requires nonzero(host.frame.publish)
-    requires nonzero(host.observe) requires nonzero(host.observe_input)
-    requires nonzero(host.phase) requires nonzero(host.observe_private)
+    requires nonzero(host.phase)
     requires nonzero(host.scalar.addresses.values.ir.inspect)
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.mark) requires nonzero(host.scalar.publish)
     requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
-    requires nonzero(host.scalar.tile.observe_publish) requires nonzero(host.scalar.tile.observe_collective);
+    requires nonzero(host.scalar.tile.observe);
 
 struct CustomRangeInput {
     Span initialize;
@@ -782,5 +772,5 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
     requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
-    requires nonzero(scalar.tile.observe_publish) requires nonzero(scalar.tile.observe_collective)
+    requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.mark) requires nonzero(scalar.publish);

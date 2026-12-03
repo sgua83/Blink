@@ -29,8 +29,6 @@ mod texture;
 pub(crate) use application::{
     emit as emit_application, emit_function,
 };
-#[path="tile.rs"]
-mod tile;
 pub use custom_reduce::{
     emit_custom_reduce_tail, emit_custom_scan_add, emit_custom_scan_prefix,
     emit_custom_segmented_finish, emit_custom_segmented_prefix,
@@ -349,13 +347,6 @@ struct MapRangeInput {
     saved: usize,
 }
 
-#[repr(u32)]
-enum MapRangePart {
-    Enter, PacketBounds, PacketCollect, PacketAdvance, PacketBackEdge, PacketTail,
-    ScalarBounds, ScalarSelection, ScalarAdvance, ScalarBackEdge, Exit,
-    TileBase, TilePhaseEnter, TilePhaseAdvance, TileInputBoundary, TilePrivatePointer,
-}
-
 #[repr(C)]
 pub(super) struct NativeCodeBuffer { image: *mut u8, end: usize }
 
@@ -364,15 +355,6 @@ impl NativeCodeBuffer {
         code.reserve(count);
         Self { image: code.as_mut_ptr(), end: code.len() }
     }
-}
-
-#[repr(C)]
-struct MapRangeObservation {
-    start: usize,
-    end: usize,
-    index: usize,
-    value: u32,
-    part: MapRangePart,
 }
 
 #[repr(C)]
@@ -392,10 +374,7 @@ struct MapRangeHost {
     plan: *const std::ffi::c_void,
     frame: RangeFrameHost,
     scalar: ScalarHost,
-    observe_input: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, u32, u32),
     phase: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TilePhaseView,
-    observe_private: unsafe extern "C" fn(MapRangeSlot, usize, usize, usize, u32, PrivateSlot, u32, Scalar),
-    observe: unsafe extern "C" fn(MapRangeSlot, MapRangeObservation),
 }
 
 const RANGE_FRAME_HOST: RangeFrameHost = RangeFrameHost {
@@ -421,16 +400,6 @@ impl Emitter<'_> {
     }
 }
 
-unsafe extern "C" fn map_range_observe_input(
-    slot: MapRangeSlot, start: usize, end: usize, binding: usize,
-    source_offset: u32, storage_offset: u32, unit_bytes: u32,
-) {
-    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
-    e.parallel_abi_range(start..end, super::ParallelRangePart::TileInputCopy {
-        binding, source_offset, storage_offset, unit_bytes,
-    });
-}
-
 unsafe extern "C" fn map_range_phase(plan: *const std::ffi::c_void, index: usize) -> TilePhaseView {
     let phases = unsafe { &*plan.cast::<Vec<TilePhase<'_>>>() };
     let phase = &phases[index];
@@ -441,45 +410,6 @@ unsafe extern "C" fn map_range_phase(plan: *const std::ffi::c_void, index: usize
         saved: Span::slice(&phase.saved),
     }
 }
-
-unsafe extern "C" fn map_range_observe_private(
-    slot: MapRangeSlot, start: usize, end: usize, phase: usize, restore: u32, value: PrivateSlot,
-    storage_offset: u32, scalar: Scalar,
-) {
-    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
-    let (local, index) = match value {
-        PrivateSlot::Register(index) => (false, index),
-        PrivateSlot::Local(index) => (true, index),
-    };
-    e.parallel_abi_range(start..end, super::ParallelRangePart::TilePrivate {
-        phase, restore: restore != 0, local, slot: index, storage_offset, scalar,
-    });
-}
-
-unsafe extern "C" fn map_range_observe(slot: MapRangeSlot, event: MapRangeObservation) {
-    use super::ParallelRangePart as Part;
-    let e = unsafe { &mut *slot.cast::<Emitter<'_>>() };
-    let part = match event.part {
-        MapRangePart::Enter => Part::Enter { frame_bytes: event.value },
-        MapRangePart::Exit => Part::Exit { frame_bytes: event.value },
-        MapRangePart::PacketBounds => Part::PacketBounds,
-        MapRangePart::PacketCollect => Part::PacketCollect { binding: event.index, offset: event.value },
-        MapRangePart::PacketAdvance => Part::PacketAdvance,
-        MapRangePart::PacketBackEdge => Part::PacketBackEdge,
-        MapRangePart::PacketTail => Part::PacketTail,
-        MapRangePart::ScalarBounds => Part::ScalarBounds,
-        MapRangePart::ScalarSelection => Part::ScalarSelection { binding: event.index, offset: event.value },
-        MapRangePart::ScalarAdvance => Part::ScalarAdvance,
-        MapRangePart::ScalarBackEdge => Part::ScalarBackEdge,
-        MapRangePart::TileBase => Part::TileBase { storage_offset: event.value },
-        MapRangePart::TilePhaseEnter => Part::TilePhaseEnter { phase: event.index },
-        MapRangePart::TilePhaseAdvance => Part::TilePhaseAdvance { phase: event.index },
-        MapRangePart::TileInputBoundary => Part::TileInputBoundary { width: event.value },
-        MapRangePart::TilePrivatePointer => Part::TilePrivatePointer { phase: event.index, restore: event.value != 0 },
-    };
-    e.parallel_abi_range(event.start..event.end, part);
-}
-
 
 fn emit_map(
     program: &Program, index: usize, inputs: &crate::ir::dataflow::InputFragments,
@@ -552,10 +482,7 @@ fn emit_map(
             plan: std::ptr::from_ref(&phases).cast(),
             frame: RANGE_FRAME_HOST,
             scalar: ScalarHost::new(emitter),
-            observe_input: map_range_observe_input,
             phase: map_range_phase,
-            observe_private: map_range_observe_private,
-            observe: map_range_observe,
         })
     };
     emitted.status.result()?;
