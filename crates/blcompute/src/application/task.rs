@@ -7,7 +7,7 @@ use crate::{
 };
 use blanguage::ir::{
     TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, TaskResultAccess,
-    TaskResultAction, TaskResultPosition, Ty,
+    TaskResultAction, TaskResultPosition, TaskResultPositions, Ty,
 };
 use std::{
     ffi::c_void,
@@ -147,20 +147,13 @@ unsafe extern "C" fn task_slot_move(context: *mut c_void, old: usize, new: usize
 pub(super) struct InputCompletionWrites {
     input_type:usize,
     output_base:usize,
-    positions: Vec<TaskResultPosition>,
+    positions: TaskResultPositions,
 }
 impl InputCompletionWrites {
-    fn positions(&self) -> impl Iterator<Item = (&Ty, *mut u8)> {
-        self.positions.iter().map(|position| {
-            // Work Frames inherit the same immutable Definitions from the
-            // originating Frame. Each receiving Frame keeps that owner alive.
-            unsafe { position.parts() }
-        })
-    }
-
     fn consumed(&self,error:*mut c_void) {
-        for (ty, address) in self.positions() {
-            unsafe { abi::consumed(error, address as usize, ty.size as usize) };
+        // Receiving Frames retain the immutable Definitions that supplied the layouts.
+        unsafe {
+            self.positions.consume(|ty,address| abi::consumed(error,address as usize,ty.size as usize));
         }
     }
 }
@@ -364,7 +357,7 @@ unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut 
     let packet = TaskPacket {
         types: &frame.definitions.types, input_type: work.result_type - 1, input,
     };
-    let nested = frame.task_completion_writes.as_ref().map_or(&[][..], |writes| writes.positions.as_slice());
+    let nested = frame.task_completion_writes.as_ref().map(|writes| &writes.positions);
     let mut results = TaskResults { datasets: &mut frame.data.datasets, selected: &mut selected, status };
     let collected = unsafe { packet.capture(output,status.is_null(),nested,&mut results) };
     work.completion = Some(
@@ -398,7 +391,7 @@ pub(super) unsafe fn start(
     let mut worker = unsafe { Frame::from_definitions(definitions.clone(),&[],None) };
     if buffers.has_nested_completions() {
         worker.task_completion_writes=Some(InputCompletionWrites{
-            input_type:index,output_base:buffers.output_address() as usize,positions:Vec::new(),
+            input_type:index,output_base:buffers.output_address() as usize,positions:TaskResultPositions::default(),
         });
     }
     let task = Box::into_raw(Box::new(Task {
@@ -471,8 +464,8 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
                                 };
                                 unsafe { packet.record(work.buffers.output(),&mut completions.positions); }
                             }
-                            if let Some(nested)=worker.task_completion_writes.take() {
-                                completions.positions.extend(nested.positions);
+                            if let Some(mut nested)=worker.task_completion_writes.take() {
+                                completions.positions.merge(&mut nested.positions);
                             }
                         }
                     }

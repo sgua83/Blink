@@ -1,6 +1,6 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
 use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty, VectorLayout};
-use super::{TaskResultAccess, TaskResultAction, TaskResultPosition};
+use super::{TaskResultAccess, TaskResultAction, TaskResultPosition, TaskResultPositions};
 use crate::builtin_types::Builtin;
 use std::{ffi::c_void, ptr};
 
@@ -592,12 +592,18 @@ unsafe extern "C" {
         values: TaskInputValues, storage: TaskInputStorage) -> u32;
     #[link_name = "codec.type_layout::retire_task_inputs"]
     fn b_retire_task_inputs(input: TaskResultInput, host: TaskResultLayout, values: TaskInputValues) -> u32;
+    #[link_name = "codec.type_layout::consume_task_result_positions"]
+    fn b_consume_task_result_positions(positions: &TaskResultPositions, values: TaskInputValues);
     #[link_name = "codec.type_layout::capture_task_results"]
     fn b_capture_task_results(input: TaskResultInput, result: *const c_void, success: u32,
         nested: *const TaskResultPosition, nested_count: usize,
         host: TaskResultLayout, sink: TaskResultSink, storage: TaskResultStorage) -> u32;
     #[link_name = "codec.type_layout::record_task_results"]
-    fn b_record_task_results(input: TaskResultInput, host: TaskResultLayout, sink: TaskResultSink) -> u32;
+    fn b_record_task_results(input: TaskResultInput, host: TaskResultLayout, positions: &mut TaskResultPositions) -> u32;
+    #[link_name = "codec.type_layout::merge_task_result_positions"]
+    fn b_merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions);
+    #[link_name = "codec.type_layout::release_task_result_positions"]
+    fn b_release_task_result_positions(positions: &mut TaskResultPositions);
     #[link_name = "codec.type_layout::matches_task_completion"]
     fn b_matches_task_completion(layout: *const c_void, output: *const u8, completion: *const u8,
         host: PathHost) -> u32;
@@ -680,19 +686,27 @@ pub(super) unsafe fn bind_task_inputs<A: TaskInputAccess>(
     }
 }
 
+unsafe extern "C" fn consume_task_position<F: FnMut(&Ty,*mut u8)>(
+    context: *mut c_void, position: TaskResultPosition, _: TaskInputAction,
+) -> u32 {
+    let consumed = unsafe { &mut *context.cast::<F>() };
+    let (ty,address) = unsafe { position.parts() };
+    consumed(ty,address);
+    1
+}
+
 pub(super) unsafe fn retire_task_inputs<F: FnMut(&Ty,*mut u8)>(packet: TaskPacket<'_>, mut consumed: F) {
-    unsafe extern "C" fn consume<F: FnMut(&Ty,*mut u8)>(
-        context: *mut c_void, position: TaskResultPosition, _: TaskInputAction,
-    ) -> u32 {
-        let consumed = unsafe { &mut *context.cast::<F>() };
-        let (ty,address) = unsafe { position.parts() };
-        consumed(ty,address);
-        1
-    }
     let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),task_bytes(&[]));
-    let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume::<F> };
+    let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume_task_position::<F> };
     assert_eq!(unsafe { b_retire_task_inputs(input,task_result_layout(),values) },1,
         "retired task descriptors must match the generated packet");
+}
+
+pub(super) unsafe fn consume_task_result_positions<F: FnMut(&Ty,*mut u8)>(
+    positions: &TaskResultPositions, mut consumed: F,
+) {
+    let values = TaskInputValues { context: ptr::from_mut(&mut consumed).cast(), visit: consume_task_position::<F> };
+    unsafe { b_consume_task_result_positions(positions,values); }
 }
 
 struct TaskCapture<'a, A: TaskResultAccess> {
@@ -723,7 +737,7 @@ impl<A: TaskResultAccess> TaskCapture<'_, A> {
 
 pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
     packet: TaskPacket<'_>, output: &mut [u8], success: bool,
-    nested: &[TaskResultPosition], access: &mut A,
+    nested: Option<&TaskResultPositions>, access: &mut A,
 ) -> Result<(), A::Error> {
     let mut capture = TaskCapture { access, error: None };
     let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),
@@ -731,8 +745,9 @@ pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
     let sink = TaskResultSink { context: ptr::from_mut(&mut capture).cast(), visit: TaskCapture::<A>::visit };
     let storage = TaskResultStorage { check: TaskCapture::<A>::check, writable_base: TaskCapture::<A>::writable_base };
     let result = address(&packet.types[packet.input_type + 1]);
+    let (positions,count) = nested.map_or((ptr::null(),0), |nested| (nested.rows.cast_const(),nested.count));
     let status = unsafe {
-        b_capture_task_results(input, result, u32::from(success), nested.as_ptr(), nested.len(),
+        b_capture_task_results(input, result, u32::from(success), positions, count,
             task_result_layout(), sink, storage)
     };
     match status {
@@ -743,18 +758,19 @@ pub(super) unsafe fn capture_task_results<A: TaskResultAccess>(
 }
 
 pub(super) unsafe fn record_task_results(
-    packet: TaskPacket<'_>, output: &[u8], positions: &mut Vec<TaskResultPosition>,
+    packet: TaskPacket<'_>, output: &[u8], positions: &mut TaskResultPositions,
 ) {
-    unsafe extern "C" fn push(
-        context: *mut c_void, position: TaskResultPosition, _: TaskResultAction,
-    ) -> u32 {
-        unsafe { &mut *context.cast::<Vec<TaskResultPosition>>() }.push(position);
-        1
-    }
     let input = task_packet_input(&packet.types,packet.input_type,task_bytes(packet.input),task_bytes(output));
-    let sink = TaskResultSink { context: ptr::from_mut(positions).cast(), visit: push };
-    let status = unsafe { b_record_task_results(input, task_result_layout(), sink) };
+    let status = unsafe { b_record_task_results(input,task_result_layout(),positions) };
     assert_eq!(status, 1, "task result descriptors must match the generated output");
+}
+
+pub(super) unsafe fn merge_task_result_positions(parent: &mut TaskResultPositions, nested: &mut TaskResultPositions) {
+    unsafe { b_merge_task_result_positions(parent,nested); }
+}
+
+pub(super) unsafe fn release_task_result_positions(positions: &mut TaskResultPositions) {
+    unsafe { b_release_task_result_positions(positions); }
 }
 
 pub(super) fn matches_task_completion(value: &Ty, output: *const u8, completion: *const u8) -> bool {

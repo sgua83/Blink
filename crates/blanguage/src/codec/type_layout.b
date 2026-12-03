@@ -2575,18 +2575,58 @@ extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32
     if (datasets != 1) { return datasets; }
     usize index = 0u64;
     while (index < nested_count) {
-        let position = unsafe_position<TaskResultPosition>(task_payload_at(nested,index*16u64));
+        let position = unsafe_position<TaskResultPosition>(task_payload_at(nested,index*size_of<TaskResultPosition>()));
         if (sink.visit(sink.context,position,TaskResultAction::Gather) == 0) { return 0; }
         index += 1u64;
     }
     return 1;
 }
 
-extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, TaskResultSink sink) on cpu
+void reserve_task_result_positions(inout TaskResultPositions positions, usize additional) on cpu {
+    let required = positions.count+additional;
+    if (required <= positions.capacity) { return; }
+    positions.capacity = max(required,max(4u64,positions.capacity*2u64));
+    positions.rows = resize_task_storage(positions.rows,positions.capacity*size_of<TaskResultPosition>());
+}
+
+extern "C" u32 append_task_result_position(address destination, TaskResultPosition position, TaskResultAction action) on cpu {
+    TaskResultPositions positions = unsafe_position<TaskResultPositions>(destination);
+    reserve_task_result_positions(positions,1u64);
+    let location = task_payload_at(positions.rows,positions.count*size_of<TaskResultPosition>());
+    unsafe_position<TaskResultPosition>(location) = position;
+    positions.count += 1u64;
+    unsafe_position<TaskResultPositions>(destination) = positions;
+    return 1;
+}
+
+extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, address positions) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(sink.visit) {
+    requires nonzero(host.packet.cell) requires nonzero(host.type_at) {
+    let sink = TaskResultSink(positions,c_function(append_task_result_position));
     return task_result_positions(packet,1,true,host,sink);
+}
+
+extern "C" void merge_task_result_positions(address parent, address nested) on cpu {
+    let incoming = unsafe_position<TaskResultPositions>(nested);
+    if (incoming.count == 0u64) { return; }
+    TaskResultPositions retained = unsafe_position<TaskResultPositions>(parent);
+    if (retained.count == 0u64) {
+        free(retained.rows);
+        retained = incoming;
+    } else {
+        reserve_task_result_positions(retained,incoming.count);
+        let begin = task_payload_at(retained.rows,retained.count*size_of<TaskResultPosition>());
+        memcpy(begin,incoming.rows,incoming.count*size_of<TaskResultPosition>());
+        retained.count += incoming.count;
+        free(incoming.rows);
+    }
+    unsafe_position<TaskResultPositions>(parent) = retained;
+    unsafe_position<TaskResultPositions>(nested) = TaskResultPositions(address(),0u64,0u64);
+}
+
+extern "C" void release_task_result_positions(address positions) on cpu {
+    free(unsafe_position<TaskResultPositions>(positions).rows);
 }
 
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
@@ -2688,6 +2728,17 @@ extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host
     requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
     requires nonzero(host.type_at) requires nonzero(values.visit) {
     return visit_task_input_references(packet,host,values,true);
+}
+
+extern "C" void consume_task_result_positions(address positions, TaskInputValues values) on cpu
+    requires nonzero(values.visit) {
+    let stored = unsafe_position<TaskResultPositions>(positions);
+    usize index = 0u64;
+    while (index < stored.count) {
+        let value = unsafe_position<TaskResultPosition>(task_payload_at(stored.rows,index*size_of<TaskResultPosition>()));
+        values.visit(values.context,value,TaskInputAction::Consumed);
+        index += 1u64;
+    }
 }
 
 u32 select_task_member(inout TaskSelection state, usize slot, u32 writable) on cpu {

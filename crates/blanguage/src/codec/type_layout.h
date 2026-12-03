@@ -508,6 +508,7 @@ struct TaskPacketHost {
 };
 
 struct TaskResultPosition { address layout; address data; };
+struct TaskResultPositions { address rows; usize count; usize capacity; };
 enum TaskResultAction:u32 { Gather=0; Borrowed=1; Consume=2; };
 struct TaskResultPacket {
     address layout; address types; Text input; Text flags;
@@ -532,10 +533,12 @@ extern "C" u32 capture_task_results(TaskResultPacket packet, address result, u32
     requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
     requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(host.argument)
     requires nonzero(sink.visit) requires nonzero(storage.check) requires nonzero(storage.writable_base);
-extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, TaskResultSink sink) on cpu
+extern "C" u32 record_task_results(TaskResultPacket packet, TaskResultLayout host, address positions) on cpu
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.fields.part) requires nonzero(host.packet.paths.entry)
-    requires nonzero(host.packet.cell) requires nonzero(host.type_at) requires nonzero(sink.visit);
+    requires nonzero(host.packet.cell) requires nonzero(host.type_at);
+extern "C" void merge_task_result_positions(address parent, address nested) on cpu;
+extern "C" void release_task_result_positions(address positions) on cpu;
 extern "C" u32 matches_task_completion(address layout, address output, address completion, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry);
 
@@ -560,6 +563,8 @@ extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host
     requires nonzero(host.packet.paths.fields.types.inspect) requires nonzero(host.packet.paths.fields.types.child)
     requires nonzero(host.packet.paths.entry) requires nonzero(host.packet.cell)
     requires nonzero(host.type_at) requires nonzero(values.visit);
+extern "C" void consume_task_result_positions(address positions, TaskInputValues values) on cpu
+    requires nonzero(values.visit);
 
 struct TaskSelection {
     address members; usize capacity; usize span; usize selected;

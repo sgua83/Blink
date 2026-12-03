@@ -1612,6 +1612,31 @@ impl TaskResultPosition {
 }
 
 #[doc(hidden)]
+#[repr(C)]
+#[derive(Default)]
+pub struct TaskResultPositions {
+    rows: *mut TaskResultPosition,
+    count: usize,
+    capacity: usize,
+}
+
+impl TaskResultPositions {
+    pub fn merge(&mut self, nested: &mut Self) {
+        unsafe { properties::merge_task_result_positions(self,nested); }
+    }
+
+    /// # Safety
+    /// The original Definitions and recorded storage live through cleanup.
+    pub unsafe fn consume(&self, consumed: impl FnMut(&Ty,*mut u8)) {
+        unsafe { properties::consume_task_result_positions(self,consumed); }
+    }
+}
+
+impl Drop for TaskResultPositions {
+    fn drop(&mut self) { unsafe { properties::release_task_result_positions(self); } }
+}
+
+#[doc(hidden)]
 #[repr(u32)]
 pub enum TaskResultAction { Gather, Borrowed, Consume }
 
@@ -1660,7 +1685,7 @@ impl TaskPacket<'_> {
     /// Input, output and nested positions must belong to the completed work
     /// Frame. The selected data and its layout must outlive the handoff.
     pub unsafe fn capture<A: TaskResultAccess>(
-        self, output: &mut [u8], success: bool, nested: &[TaskResultPosition], access: &mut A,
+        self, output: &mut [u8], success: bool, nested: Option<&TaskResultPositions>, access: &mut A,
     ) -> Result<(), A::Error> {
         unsafe { properties::capture_task_results(self, output, success, nested, access) }
     }
@@ -1668,7 +1693,7 @@ impl TaskPacket<'_> {
     /// # Safety
     /// The generated packet and output must belong to the worker. The
     /// originating Definitions and recorded storage must live through cleanup.
-    pub unsafe fn record(self, output: &[u8], positions: &mut Vec<TaskResultPosition>) {
+    pub unsafe fn record(self, output: &[u8], positions: &mut TaskResultPositions) {
         unsafe { properties::record_task_results(self, output, positions) }
     }
 }
