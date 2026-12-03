@@ -588,11 +588,18 @@ struct TaskCompletionLayout {
     PathHost paths;
     cfn<TaskPayloadShape,address> ensures memory(read) shape;
 };
-extern "C" u32 initialize_task_completions(address layout, address output,
-    TaskCompletionWords words, TaskCompletionLayout host) on cpu
-    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
-    requires nonzero(host.shape);
-extern "C" void clear_task_start(address output, usize bytes) on cpu;
+struct TaskBuffers {
+    address allocation;
+    address input; usize input_bytes;
+    address output; usize output_bytes;
+    u32 nested;
+};
+extern "C" TaskBuffers create_task_buffers(address input_layout, address output_layout, address source,
+    PackedValueLayout fields, TaskCompletionWords words, TaskCompletionLayout host) on cpu
+    requires nonzero(fields.field) requires nonzero(host.paths.fields.types.inspect)
+    requires nonzero(host.paths.entry) requires nonzero(host.shape);
+extern "C" void release_task_buffers(address allocation) on cpu;
+extern "C" void clear_task_storage(address output, usize bytes) on cpu;
 extern "C" void publish_task_start(address layout, address output, u32 success, u64 value, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry);
 extern "C" void publish_task_completion(address output, address result, usize count,

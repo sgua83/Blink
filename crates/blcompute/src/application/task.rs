@@ -6,7 +6,7 @@ use crate::{
     error,
 };
 use blanguage::ir::{
-    TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, TaskResultAccess,
+    TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, TaskResultAccess,
     TaskResultAction, TaskResultPosition, Ty,
 };
 use std::{
@@ -285,9 +285,8 @@ struct Work {
     frame: Option<Frame>,
     entry: Entry,
     cleanup: Option<Cleanup>,
-    input: Vec<u8>,
     result_type: usize,
-    output: Vec<u8>,
+    buffers: TaskBuffers,
     completion: Option<std::result::Result<Completion, *mut c_void>>,
 }
 
@@ -302,17 +301,17 @@ impl Work {
         let error=if status.is_null(){error}else{unsafe {abi::blink_error_join(status,error)}};
         let frame = self.frame.as_mut().unwrap();
         let error = self.cleanup.map_or(error, |cleanup| unsafe {
-            cleanup(frame, self.output.as_ptr(), self.input.as_ptr(), error, u32::from(status.is_null()))
+            cleanup(frame,self.buffers.output_address(),self.buffers.input_address(),error,u32::from(status.is_null()))
         });
         let packet = TaskPacket {
-            types: &frame.definitions.types, input_type: self.result_type - 1, input: &self.input,
+            types: &frame.definitions.types, input_type: self.result_type - 1, input: self.buffers.input(),
         };
         unsafe { packet.retire(|ty,address| abi::consumed(error,address as usize,ty.size as usize)); }
         if let Some(completions)=&frame.task_completion_writes {
             completions.consumed(error);
         }
         self.frame = None;
-        self.output.fill(0);
+        self.buffers.clear_output();
         error
     }
 }
@@ -359,14 +358,15 @@ impl TaskResultAccess for TaskResults<'_> {
 unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut c_void) {
     let work = unsafe { &mut *context.cast::<Work>() };
     let frame = work.frame.as_mut().unwrap();
-    let status = unsafe { (work.entry)(frame, work.input.as_ptr(), work.output.as_mut_ptr()) };
+    let status = unsafe { (work.entry)(frame,work.buffers.input_address(),work.buffers.output_address()) };
+    let (input,output) = work.buffers.execution();
     let mut selected = Selection::default();
     let packet = TaskPacket {
-        types: &frame.definitions.types, input_type: work.result_type - 1, input: &work.input,
+        types: &frame.definitions.types, input_type: work.result_type - 1, input,
     };
     let nested = frame.task_completion_writes.as_ref().map_or(&[][..], |writes| writes.positions.as_slice());
     let mut results = TaskResults { datasets: &mut frame.data.datasets, selected: &mut selected, status };
-    let collected = unsafe { packet.capture(&mut work.output, status.is_null(), nested, &mut results) };
+    let collected = unsafe { packet.capture(output,status.is_null(),nested,&mut results) };
     work.completion = Some(
         match collected {
             Ok(()) => {
@@ -393,16 +393,12 @@ pub(super) unsafe fn start(
     let input_type = &definitions.types[index];
     let result_type = index + 1;
     let start_type = &definitions.types[index + 2];
-    let mut bytes = vec![0; input_type.size as usize];
-    unsafe {
-        crate::ffi::copy_layout_fields(input_type, 1, input_type.size as usize, input, bytes.as_mut_ptr());
-    }
-    let mut worker = unsafe { Frame::from_definitions(definitions.clone(), &[], None) };
-    let layout=input_type.arguments.last().unwrap();
-    let mut work_output=vec![0;layout.size as usize];
-    if unsafe { layout.initialize_task_completions(work_output.as_mut_ptr()) } {
+    let layout = input_type.arguments.last().unwrap();
+    let mut buffers = unsafe { input_type.task_buffers(layout,input) };
+    let mut worker = unsafe { Frame::from_definitions(definitions.clone(),&[],None) };
+    if buffers.has_nested_completions() {
         worker.task_completion_writes=Some(InputCompletionWrites{
-            input_type:index,output_base:work_output.as_ptr() as usize,positions:Vec::new(),
+            input_type:index,output_base:buffers.output_address() as usize,positions:Vec::new(),
         });
     }
     let task = Box::into_raw(Box::new(Task {
@@ -411,8 +407,7 @@ pub(super) unsafe fn start(
             frame: Some(worker),
             entry,
             cleanup,
-            input: bytes,
-            output: work_output,
+            buffers,
             result_type,
             completion: None,
         },
@@ -448,7 +443,7 @@ pub(super) unsafe fn submit(frame:&mut Frame,owner:*mut c_void,preparation:*mut 
         let mut inputs = TaskInputs {
             source: frame, destination: &mut worker.data, borrowed: Selection::default(), owned: &mut selected,
         };
-        unsafe { TaskPacket::bind(&worker.definitions.types,work.result_type-1,&mut work.input,&mut inputs)?; }
+        unsafe { TaskPacket::bind(&worker.definitions.types,work.result_type-1,work.buffers.input_mut(),&mut inputs)?; }
     }
     unsafe { transfer(frame,worker,selected)?; }
     let task=Box::into_raw(task);
@@ -472,9 +467,9 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
                         if layout.matches_task_completion(completions.output_base as *const u8, completion) {
                             if status.is_null() {
                                 let packet = TaskPacket {
-                                    types: &worker.definitions.types, input_type: work.result_type - 1, input: &work.input,
+                                    types: &worker.definitions.types, input_type: work.result_type - 1, input: work.buffers.input(),
                                 };
-                                unsafe { packet.record(&work.output, &mut completions.positions); }
+                                unsafe { packet.record(work.buffers.output(),&mut completions.positions); }
                             }
                             if let Some(nested)=worker.task_completion_writes.take() {
                                 completions.positions.extend(nested.positions);
@@ -488,6 +483,6 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
         }
         Err(error)=>error,
     };
-    unsafe { Ty::publish_task_completion(completion, &work.output, status); }
+    unsafe { Ty::publish_task_completion(completion,work.buffers.output(),status); }
     status
 }

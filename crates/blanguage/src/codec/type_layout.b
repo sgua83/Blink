@@ -2428,7 +2428,7 @@ extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct TaskWord { usize parent; usize byte; usize slot; };
 
-address resize_task_selection(address memory, usize bytes) on cpu {
+address resize_task_storage(address memory, usize bytes) on cpu {
     let updated = realloc(memory,bytes);
     if (updated == address()) { abort(); }
     return updated;
@@ -2440,7 +2440,7 @@ extern "C" void append_ready_task_part(address context, u32 offset, address valu
     ReadyTaskParts parts = unsafe_position<ReadyTaskParts>(context);
     if (parts.count == parts.capacity) {
         parts.capacity = max(4u64, parts.capacity * 2u64);
-        parts.parts = resize_task_selection(parts.parts, parts.capacity * 16u64);
+        parts.parts = resize_task_storage(parts.parts, parts.capacity * 16u64);
     }
     unsafe_position<TypePart>(task_payload_at(parts.parts, parts.count * 16u64)) = TypePart(value,offset);
     parts.count += 1u64;
@@ -2693,7 +2693,7 @@ extern "C" u32 retire_task_inputs(TaskResultPacket packet, TaskResultLayout host
 u32 select_task_member(inout TaskSelection state, usize slot, u32 writable) on cpu {
     if (slot >= state.capacity) {
         let capacity = max(slot+1u64,max(64u64,state.capacity*2u64));
-        state.members = resize_task_selection(state.members,capacity);
+        state.members = resize_task_storage(state.members,capacity);
         usize index = state.capacity;
         while (index < capacity) {
             unsafe_position<u8>(task_payload_at(state.members,index)) = u8(0);
@@ -2736,7 +2736,7 @@ extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize fir
 void remember_task_word(inout TaskSelection state, address root, usize parent, usize byte, usize slot) on cpu {
     if (state.words_count == state.words_capacity) {
         state.words_capacity = max(8u64,state.words_capacity*2u64);
-        state.words = resize_task_selection(state.words,state.words_capacity*size_of<TaskWord>());
+        state.words = resize_task_storage(state.words,state.words_capacity*size_of<TaskWord>());
     }
     let position = task_payload_at(state.words,state.words_count*size_of<TaskWord>());
     let location = parent == ~0u64 ? address_bits(root) : byte;
@@ -2760,7 +2760,7 @@ extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, addre
     cfn<u32,address,usize> occupied) on cpu requires nonzero(occupied) {
     let count = unsafe_position<TaskSelection>(selection).selected;
     if (count == 0u64) { return TaskSlotPlan(address(),0u64,0u64,0u64); }
-    let rows = resize_task_selection(address(),count*size_of<TaskSlotMove>());
+    let rows = resize_task_storage(address(),count*size_of<TaskSlotMove>());
     usize first = 0u64;
     usize target = 0u64;
     usize index = 0u64;
@@ -2822,7 +2822,7 @@ void rewrite_task_words(TaskSelection state, TaskSlotPlan plan, TaskMoveHost hos
 extern "C" address memset(address output, i32 value, usize bytes) on cpu from "ucrtbase.dll";
 extern "C" address memcpy(address output, address source, usize bytes) on cpu from "ucrtbase.dll";
 
-extern "C" u32 initialize_task_completions(address layout, address output,
+u32 initialize_task_completions(address layout, address output,
     TaskCompletionWords words, TaskCompletionLayout host) on cpu
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
     requires nonzero(host.shape) {
@@ -2839,9 +2839,32 @@ extern "C" u32 initialize_task_completions(address layout, address output,
     return u32(count != 0u64);
 }
 
-extern "C" void clear_task_start(address output, usize bytes) on cpu {
+extern "C" void clear_task_storage(address output, usize bytes) on cpu {
     memset(output,i32(0),bytes);
 }
+
+extern "C" TaskBuffers create_task_buffers(address input_layout, address output_layout, address source,
+    PackedValueLayout fields, TaskCompletionWords words, TaskCompletionLayout host) on cpu
+    requires nonzero(fields.field) requires nonzero(host.paths.fields.types.inspect)
+    requires nonzero(host.paths.entry) requires nonzero(host.shape) {
+    let input_bytes = u64(host.shape(input_layout).size);
+    let output_bytes = u64(host.shape(output_layout).size);
+    let input_alignment = u64(host.paths.fields.types.inspect(input_layout).alignment);
+    let output_alignment = u64(host.paths.fields.types.inspect(output_layout).alignment);
+    let mask = max(input_alignment,output_alignment)-1u64;
+    let output_mask = output_alignment-1u64;
+    let output_offset = (input_bytes+output_mask)&~output_mask;
+    let used = output_offset+output_bytes;
+    let allocation = resize_task_storage(address(),max(used,1u64)+mask);
+    let aligned = unsafe_address((address_bits(allocation)+mask)&~mask);
+    let output = task_payload_at(aligned,output_offset);
+    clear_task_storage(aligned,used);
+    copy_record_fields(source,aligned,1u64,input_bytes,fields);
+    let nested = initialize_task_completions(output_layout,output,words,host);
+    return TaskBuffers(allocation,aligned,input_bytes,output,output_bytes,nested);
+}
+
+extern "C" void release_task_buffers(address allocation) on cpu { free(allocation); }
 
 extern "C" void publish_task_start(address layout, address output, u32 success, u64 value, PathHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) {

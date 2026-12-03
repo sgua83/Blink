@@ -6,7 +6,7 @@ use crate::{
     vulkan::{Device, GpuProgram},
 };
 use blanguage::{
-    ir::{ExecutionPlan as Program, Scalar, Ty},
+    ir::{ExecutionPlan as Program, Ty},
 };
 use blanguage::{
     ExecutableProgram,
@@ -65,7 +65,7 @@ impl LibraryProgram {
                     let mut data = Dataset::new(p.program(), i, buffer.count)?;
                     if layout.access.reads() {
                         unsafe {
-                            copy_layout_fields(&layout.ty, buffer.count as usize, layout.stride as usize,
+                            layout.ty.copy_initialized_fields(buffer.count as usize,layout.stride as usize,
                                 buffer.data.cast(), data.words_mut().as_mut_ptr().cast());
                         }
                     }
@@ -89,7 +89,7 @@ impl LibraryProgram {
                             let records = page.len() / layout.stride as usize;
                             unsafe {
                                 let source = buffers[index].data.cast::<u8>().add(start);
-                                copy_layout_fields(&layout.ty, records, layout.stride as usize, source, page.as_mut_ptr());
+                                layout.ty.copy_initialized_fields(records,layout.stride as usize,source,page.as_mut_ptr());
                             }
                         }
                     },
@@ -109,7 +109,7 @@ impl LibraryProgram {
             let buffer = &buffers[i];
             let layout = &self.program().buffers()[i];
             unsafe {
-                copy_layout_fields(&layout.ty, buffer.count as usize, layout.stride as usize,
+                layout.ty.copy_initialized_fields(buffer.count as usize,layout.stride as usize,
                     data.words().as_ptr().cast(), buffer.data.cast());
             }
         }
@@ -117,51 +117,15 @@ impl LibraryProgram {
     }
 }
 
-// Each pointer covers the corresponding declared fields of these records.
-pub(crate) unsafe fn copy_layout_fields(
-    layout: &Ty, records: usize, stride: usize, source: *const u8, target: *mut u8,
-) {
-    let fields = PackedValueLayout::new(&layout.components);
-    unsafe { copy_record_fields(source, target, records, stride, fields) };
-}
-
-#[repr(C)]
-struct PackedValueField { scalar: u32, offset: u32 }
-
-#[repr(C)]
-struct PackedValueLayout {
-    fields: *const c_void,
-    count: usize,
-    field: unsafe extern "C" fn(*const c_void, usize) -> PackedValueField,
-}
-
-impl PackedValueLayout {
-    fn new(fields: &[(Scalar, u32)]) -> Self {
-        unsafe extern "C" fn field(fields: *const c_void, index: usize) -> PackedValueField {
-            let (scalar, offset) = unsafe { *fields.cast::<(Scalar, u32)>().add(index) };
-            PackedValueField { scalar: scalar as u32, offset }
-        }
-        Self { fields: fields.as_ptr().cast(), count: fields.len(), field }
-    }
-}
-
-unsafe extern "C" {
-    #[link_name = "codec.type_layout::encode_packed_uniform"]
-    fn encode_packed_uniform(data: *const c_void, layout: PackedValueLayout, output: *mut Value);
-    #[link_name = "codec.type_layout::copy_record_fields"]
-    fn copy_record_fields(source: *const u8, target: *mut u8, records: usize, stride: usize, layout: PackedValueLayout);
-}
-
 /// 将一个已打包 uniform 的真实字段转换为原生 Rust 调用参数，跳过布局填充。
 ///
 /// # Safety
 /// data 指向生成接口所声明的、字段已初始化的 uniform 类型。
-pub unsafe fn uniform_values(data: *const c_void, ty: &blanguage::ir::Ty) -> Vec<Value> {
+pub unsafe fn uniform_values(data: *const c_void, ty: &Ty) -> Vec<Value> {
     let fields = &ty.components;
     let mut values = Vec::with_capacity(fields.len());
-    let layout = PackedValueLayout::new(fields);
     unsafe {
-        encode_packed_uniform(data, layout, values.as_mut_ptr());
+        ty.decode_packed_uniform(data,values.as_mut_ptr());
         values.set_len(fields.len());
     }
     values

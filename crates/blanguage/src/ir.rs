@@ -1673,26 +1673,89 @@ impl TaskPacket<'_> {
     }
 }
 
+#[doc(hidden)]
+#[repr(C)]
+pub struct TaskBuffers {
+    allocation: *mut u8,
+    input: *mut u8,
+    input_bytes: usize,
+    output: *mut u8,
+    output_bytes: usize,
+    nested: u32,
+}
+
+impl TaskBuffers {
+    pub fn input_address(&self) -> *const u8 { self.input }
+
+    pub fn output_address(&mut self) -> *mut u8 { self.output }
+
+    pub fn input(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.input,self.input_bytes) }
+    }
+
+    pub fn input_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.input,self.input_bytes) }
+    }
+
+    pub fn output(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.output,self.output_bytes) }
+    }
+
+    pub fn execution(&mut self) -> (&[u8],&mut [u8]) {
+        // The native owner reserves separate input and output byte spans.
+        unsafe {
+            (std::slice::from_raw_parts(self.input,self.input_bytes),
+             std::slice::from_raw_parts_mut(self.output,self.output_bytes))
+        }
+    }
+
+    pub fn has_nested_completions(&self) -> bool { self.nested != 0 }
+
+    pub fn clear_output(&mut self) {
+        unsafe { properties::clear_task_storage(self.output,self.output_bytes); }
+    }
+}
+
+impl Drop for TaskBuffers {
+    fn drop(&mut self) { unsafe { properties::release_task_buffers(self.allocation); } }
+}
+
 impl Ty {
     #[doc(hidden)]
     pub fn matches_task_completion(&self, output: *const u8, completion: *const u8) -> bool {
         properties::matches_task_completion(self, output, completion)
     }
 
-    /// Initialize the completion records in this task's output buffer.
-    ///
     /// # Safety
-    /// The output holds this generated task layout for the duration of the call.
+    /// The declared input fields are initialized at source. The output type
+    /// is the generated completion layout for this packet.
     #[doc(hidden)]
-    pub unsafe fn initialize_task_completions(&self, output: *mut u8) -> bool {
-        unsafe { properties::initialize_task_completions(self, output) }
+    pub unsafe fn task_buffers(&self, output: &Ty, source: *const u8) -> TaskBuffers {
+        unsafe { properties::create_task_buffers(self,output,source) }
+    }
+
+    /// # Safety
+    /// Each source and destination record covers this type's fields and the
+    /// source fields are initialized. Each record starts at the given stride.
+    #[doc(hidden)]
+    pub unsafe fn copy_initialized_fields(
+        &self, records: usize, stride: usize, source: *const u8, target: *mut u8,
+    ) {
+        unsafe { properties::copy_initialized_fields(self,records,stride,source,target); }
+    }
+
+    /// # Safety
+    /// Source fields are initialized and target has a Value slot per component.
+    #[doc(hidden)]
+    pub unsafe fn decode_packed_uniform(&self, source: *const c_void, target: *mut crate::resource::Value) {
+        unsafe { properties::decode_packed_uniform(self,source,target); }
     }
 
     /// # Safety
     /// The output covers this generated task start result layout.
     #[doc(hidden)]
     pub unsafe fn clear_task_start(&self, output: *mut u8) {
-        unsafe { properties::clear_task_start(self, output) }
+        unsafe { properties::clear_task_storage(output,self.size as usize) }
     }
 
     /// # Safety

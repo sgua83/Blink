@@ -1,5 +1,5 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
-use super::{Scalar, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty, VectorLayout};
+use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty, VectorLayout};
 use super::{TaskResultAccess, TaskResultAction, TaskResultPosition};
 use crate::builtin_types::Builtin;
 use std::{ffi::c_void, ptr};
@@ -775,26 +775,69 @@ struct TaskCompletionLayout {
     shape: unsafe extern "C" fn(*const c_void) -> TaskPayloadShape,
 }
 
+#[repr(C)]
+struct PackedValueField { scalar: u32, offset: u32 }
+
+#[repr(C)]
+struct PackedValueLayout {
+    fields: *const c_void,
+    count: usize,
+    field: unsafe extern "C" fn(*const c_void, usize) -> PackedValueField,
+}
+
+impl PackedValueLayout {
+    fn new(fields: &[(Scalar, u32)]) -> Self {
+        unsafe extern "C" fn field(fields: *const c_void, index: usize) -> PackedValueField {
+            let (scalar, offset) = unsafe { *fields.cast::<(Scalar,u32)>().add(index) };
+            PackedValueField { scalar: scalar as u32, offset }
+        }
+        Self { fields: fields.as_ptr().cast(), count: fields.len(), field }
+    }
+}
+
 unsafe extern "C" {
-    #[link_name = "codec.type_layout::initialize_task_completions"]
-    fn b_initialize_task_completions(layout: *const c_void, output: *mut u8,
-        words: TaskCompletionWords, host: TaskCompletionLayout) -> u32;
-    #[link_name = "codec.type_layout::clear_task_start"]
-    fn b_clear_task_start(output: *mut u8, bytes: usize);
+    #[link_name = "codec.type_layout::create_task_buffers"]
+    fn b_create_task_buffers(input: *const c_void, output: *const c_void, source: *const u8,
+        fields: PackedValueLayout, words: TaskCompletionWords, host: TaskCompletionLayout) -> TaskBuffers;
+    #[link_name = "codec.type_layout::release_task_buffers"]
+    fn b_release_task_buffers(allocation: *mut u8);
+    #[link_name = "codec.type_layout::clear_task_storage"]
+    fn b_clear_task_storage(output: *mut u8, bytes: usize);
     #[link_name = "codec.type_layout::publish_task_start"]
     fn b_publish_task_start(layout: *const c_void, output: *mut u8, success: u32, value: u64, host: PathHost);
     #[link_name = "codec.type_layout::publish_task_completion"]
     fn b_publish_task_completion(output: *mut u8, result: *const u8, count: usize,
         error: *const c_void, words: TaskCompletionWords);
+    #[link_name = "codec.type_layout::copy_record_fields"]
+    fn b_copy_record_fields(source: *const u8, target: *mut u8, records: usize, stride: usize, layout: PackedValueLayout);
+    #[link_name = "codec.type_layout::encode_packed_uniform"]
+    fn b_encode_packed_uniform(source: *const c_void, layout: PackedValueLayout, target: *mut crate::resource::Value);
 }
 
-pub(super) unsafe fn initialize_task_completions(value: &Ty, output: *mut u8) -> bool {
+pub(super) unsafe fn create_task_buffers(input: &Ty, output: &Ty, source: *const u8) -> TaskBuffers {
+    let fields = PackedValueLayout::new(&input.components);
     let host = TaskCompletionLayout { paths: path_host(), shape: task_payload_shape };
-    unsafe { b_initialize_task_completions(address(value), output, TASK_COMPLETION_WORDS, host) != 0 }
+    unsafe { b_create_task_buffers(address(input),address(output),source,fields,TASK_COMPLETION_WORDS,host) }
 }
 
-pub(super) unsafe fn clear_task_start(value: &Ty, output: *mut u8) {
-    unsafe { b_clear_task_start(output, value.size as usize) }
+pub(super) unsafe fn release_task_buffers(allocation: *mut u8) {
+    unsafe { b_release_task_buffers(allocation); }
+}
+
+pub(super) unsafe fn clear_task_storage(output: *mut u8, bytes: usize) {
+    unsafe { b_clear_task_storage(output,bytes); }
+}
+
+pub(super) unsafe fn copy_initialized_fields(
+    layout: &Ty, records: usize, stride: usize, source: *const u8, target: *mut u8,
+) {
+    let fields = PackedValueLayout::new(&layout.components);
+    unsafe { b_copy_record_fields(source,target,records,stride,fields); }
+}
+
+pub(super) unsafe fn decode_packed_uniform(layout: &Ty, source: *const c_void, target: *mut crate::resource::Value) {
+    let fields = PackedValueLayout::new(&layout.components);
+    unsafe { b_encode_packed_uniform(source,fields,target); }
 }
 
 pub(super) unsafe fn publish_task_start(value: &Ty, output: *mut u8, success: bool, payload: u64) {
