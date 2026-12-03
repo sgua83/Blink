@@ -1,6 +1,9 @@
 module bootstrap.runtime_report;
 import bootstrap.ast_storage;
 import bootstrap.build_digest;
+import bootstrap.artifact_buffer;
+import bootstrap.artifact_encoding;
+import blink.text_core;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
@@ -389,6 +392,86 @@ usize report_skip_white(ReportPart input,usize position) on cpu {
         next += scalar.bytes;
     }
     return next;
+}
+
+void cargo_unit(address arguments,u16 unit) on cpu {
+    append_encoded(arguments,address_of(unit),2u64);
+}
+
+extern "C" void append_cargo_text(address arguments,address data,u64 count) on cpu {
+    let text = ReportPart(data,count);
+    usize offset = 0u64;
+    while (offset < count) {
+        let scalar = report_utf8(text,offset);
+        if (scalar.value < 0x10000) {
+            cargo_unit(arguments,u16(scalar.value));
+        } else {
+            let value = scalar.value - 0x10000;
+            cargo_unit(arguments,u16(0xd800 + (value >> 10)));
+            cargo_unit(arguments,u16(0xdc00 + (value & 1023)));
+        }
+        offset += scalar.bytes;
+    }
+}
+
+void cargo_text<const N:u32>(address arguments,read array<u8,N> text) on cpu {
+    append_cargo_text(arguments,address_of(text[0]),u64(N));
+}
+
+void cargo_arguments<const N:u32>(address arguments,read array<u8,N> text) on cpu {
+    array<u16,N> wide = array<u16,N>(u16(0));
+    for (index in 0..N) {
+        wide[index] = text[index] == u8(124) ? u16(0) : u16(text[index]);
+    }
+    append_encoded(arguments,address_of(wide[0]),u64(N) * 2u64);
+}
+
+void cargo_path(address arguments,UnitSpan path) on cpu {
+    append_encoded(arguments,path.data,path.length * 2u64);
+    cargo_unit(arguments,u16(0));
+}
+
+void cargo_config<const N:u32>(address arguments,read array<u8,N> key,ReportPart value) on cpu {
+    cargo_arguments(arguments,"--config|");
+    cargo_text(arguments,key);
+    cargo_unit(arguments,u16(61));
+    append_json_string(value.data,value.bytes,arguments,c_function(append_cargo_text));
+    cargo_unit(arguments,u16(0));
+}
+
+void cargo_jobs(address arguments,usize jobs) on cpu {
+    cargo_text(arguments,"--jobs=");
+    decimal(ArtifactSink(arguments,c_function(append_cargo_text)),jobs);
+    cargo_unit(arguments,u16(0));
+}
+
+extern "C" HostProcessOutput launch_runtime_cargo(RuntimeCargoRequest request,usize jobs,usize mask,u16 group) on cpu {
+    let empty = SourceBytes(address(),0u64,StorageError(0,0));
+    array<u16,10> manifest_name = array<u16,10>(u16(67),u16(97),u16(114),u16(103),u16(111),
+        u16(46),u16(116),u16(111),u16(109),u16(108));
+    let manifest = join_owned_path(request.directory,UnitSpan(address_of(manifest_name[0]),10u64));
+    if (manifest.status != 0) { return HostProcessOutput(empty,empty,0,manifest.status); }
+
+    ArtifactBuffer arguments = ArtifactBuffer(address(),0u64,0u64,false);
+    let builder = address_of(arguments);
+    cargo_arguments(builder,"rustc|");
+    cargo_jobs(builder,jobs);
+    cargo_arguments(builder,"--offline|--locked|--release|--manifest-path|");
+    cargo_path(builder,UnitSpan(manifest.name,manifest.units));
+    release_native_path(manifest);
+    cargo_arguments(builder,"--target-dir|");
+    cargo_path(builder,request.workspace);
+    cargo_arguments(builder,"--package|blcompute|");
+    cargo_config(builder,"build.build-dir",request.cache);
+    cargo_arguments(builder,"--lib|--no-default-features|--config|profile.release.lto=false|--color|never|--message-format=json-render-diagnostics|");
+    if (request.value_archive.data != address()) {
+        cargo_config(builder,"env.BLINK_DEVELOPMENT_VALUE_ARCHIVE.value",request.value_archive);
+        cargo_arguments(builder,"--config|env.BLINK_DEVELOPMENT_VALUE_ARCHIVE.force=true|");
+    }
+    cargo_arguments(builder,"--|--print|native-static-libs|");
+    let buffer = own(arguments.data,release_artifact_bytes);
+    if (arguments.failed) { return HostProcessOutput(empty,empty,0,8); }
+    return run_compiler_process(request.directory.data,buffer.value,arguments.length / 2u64,mask,group);
 }
 
 extern "C" ReportPart runtime_native_libraries(ReportPart stderr) on cpu {

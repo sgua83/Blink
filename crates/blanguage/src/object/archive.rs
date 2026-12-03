@@ -1,7 +1,8 @@
 //! 编译阶段把执行框架和 ABI 编译为静态目标库；链接器不再调用 Cargo 或 rustc。
 use super::{Archive, Result};
 use crate::file_bytes::FileBytes;
-use std::{ffi::OsString, marker::PhantomData, path::{Path, PathBuf}, slice, str, sync::atomic::{AtomicU64, Ordering}};
+use crate::source_path::UnitSpan;
+use std::{marker::PhantomData, path::{Path, PathBuf}, slice, str, sync::atomic::{AtomicU64, Ordering}};
 
 pub(crate) struct InstalledSdk {
     pub(crate) root: PathBuf,
@@ -103,11 +104,12 @@ fn native_libraries(first: &str, bytes: ReportPart<'_>) -> RuntimeLibraries {
     RuntimeLibraries { names, identity }
 }
 
-fn cargo_path_setting(key: &str, value: &str) -> OsString {
-    let mut setting = String::from(key);
-    setting.push('=');
-    crate::json::string(&mut setting, value);
-    setting.into()
+#[repr(C)]
+pub(crate) struct RuntimeCargoRequest<'a> {
+    directory: UnitSpan,
+    workspace: UnitSpan,
+    cache: ReportPart<'a>,
+    value_archive: ReportPart<'a>,
 }
 
 fn development_runtime(
@@ -117,25 +119,18 @@ fn development_runtime(
     worker: &crate::compiler::Worker,
 ) -> Result<RuntimeLibraries> {
     let cache_directory = cache.to_str().ok_or("运行库缓存路径不能编码为 UTF-8")?;
-    // Cargo shares its intermediates, while this call owns the reported final archive until publication.
-    let mut arguments: Vec<OsString> = [
-        "rustc".into(), "--offline".into(), "--locked".into(), "--release".into(),
-        "--manifest-path".into(), sdk.join("Cargo.toml").into_os_string(),
-        "--target-dir".into(), work.as_os_str().into(), "--package".into(), "blcompute".into(),
-        "--config".into(), cargo_path_setting("build.build-dir", cache_directory),
-        "--lib".into(), "--no-default-features".into(), "--config".into(), "profile.release.lto=false".into(),
-        "--color".into(), "never".into(), "--message-format=json-render-diagnostics".into(),
-    ].into();
-    if let Some(archive) = option_env!("BLINK_BUILT_VALUE_ARCHIVE") {
-        arguments.extend([
-            "--config".into(),
-            cargo_path_setting("env.BLINK_DEVELOPMENT_VALUE_ARCHIVE.value", archive),
-            "--config".into(),
-            "env.BLINK_DEVELOPMENT_VALUE_ARCHIVE.force=true".into(),
-        ]);
-    }
-    arguments.extend(["--", "--print", "native-static-libs"].map(OsString::from));
-    let output = worker.cargo_output(arguments, sdk)?;
+    let directory = crate::file_bytes::host_path(sdk)?;
+    let workspace = crate::file_bytes::host_path(work)?;
+    let value_archive = match option_env!("BLINK_BUILT_VALUE_ARCHIVE") {
+        Some(archive) => archive.into(),
+        None => ReportPart { data: std::ptr::null(), length: 0, text: PhantomData },
+    };
+    let output = worker.runtime_cargo(RuntimeCargoRequest {
+        directory: UnitSpan::of(&directory[..directory.len() - 1]),
+        workspace: UnitSpan::of(&workspace[..workspace.len() - 1]),
+        cache: cache_directory.into(),
+        value_archive,
+    });
     let status = output.checked_status()?;
     let stderr = std::str::from_utf8(&output.stderr)?;
     if !status.success() {

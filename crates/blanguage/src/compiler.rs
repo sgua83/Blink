@@ -457,17 +457,24 @@ pub(crate) fn diagnostic(path: &std::path::Path, error: io::Error) -> crate::ast
 impl Worker {
     pub(crate) fn compiler(&self) -> &Compiler { &self.permit.compiler }
     #[cfg(feature = "compiler")]
-    pub(crate) fn cargo_output(&self, mut arguments: Vec<std::ffi::OsString>,
-        working_directory: &std::path::Path) -> io::Result<crate::file_bytes::ProcessOutput> {
+    pub(crate) fn runtime_cargo(
+        &self, request: crate::object::RuntimeCargoRequest<'_>,
+    ) -> crate::file_bytes::ProcessOutput {
+        unsafe extern "C" {
+            #[link_name = "bootstrap.runtime_report::launch_runtime_cargo"]
+            fn launch(
+                request: crate::object::RuntimeCargoRequest<'_>, jobs: usize, mask: usize, group: u16,
+            ) -> crate::file_bytes::ProcessOutput;
+        }
+
         let processor = self.processor();
         let compiler = self.compiler();
         let mut helpers = Vec::new();
         if processor.is_none() && compiler.resources.bootstrap_jobserver.is_none() {
             helpers.extend(std::iter::from_fn(|| compiler.try_worker()));
         }
-        arguments.insert(1, format!("--jobs={}", 1 + helpers.len()).into());
         let (mask, group) = processor.map_or((0, 0), |p| (p.mask, p.group));
-        let output = crate::file_bytes::capture_cargo(&arguments, working_directory, mask, group);
+        let output = unsafe { launch(request, 1 + helpers.len(), mask, group) };
         drop(helpers);
         output
     }
