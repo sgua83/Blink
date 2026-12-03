@@ -88,58 +88,69 @@ struct TailStorage {
 }
 
 #[repr(C)]
-struct TailHost {
-    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize, usize, usize) -> TailStorage,
-    reference: unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const usize, usize, usize),
+#[derive(Clone, Copy)]
+struct TailReferenceHost {
+    reserve: unsafe extern "C" fn(*mut NativeLeaf, usize) -> *mut usize,
+    publish: unsafe extern "C" fn(*mut NativeLeaf, usize, usize),
 }
 
-struct TailOutput<'a> {
-    image: &'a mut Vec<u8>,
-    regions: Vec<super::Region>,
-    references: Vec<super::TailReference>,
-    unwind: Vec<u8>,
+#[repr(C)]
+struct TailHost {
+    reserve: unsafe extern "C" fn(*mut NativeLeaf, usize, usize, usize, usize) -> TailStorage,
+    references: TailReferenceHost,
 }
 
 unsafe extern "C" fn reserve_tail(
-    context: *mut std::ffi::c_void, bytes: usize, regions: usize, references: usize, unwind: usize,
+    context: *mut NativeLeaf, bytes: usize, regions: usize, references: usize, unwind: usize,
 ) -> TailStorage {
-    let output = unsafe { &mut *context.cast::<TailOutput<'_>>() };
-    output.image.reserve_exact(bytes);
+    let output = unsafe { &mut *context };
+    output.bytes.reserve_exact(bytes);
     output.regions.reserve_exact(regions);
     output.references.reserve_exact(references);
     output.unwind.reserve_exact(unwind);
     TailStorage {
-        image: output.image.as_mut_ptr(),
+        image: output.bytes.as_mut_ptr(),
         regions: output.regions.as_mut_ptr(),
         unwind: output.unwind.as_mut_ptr(),
     }
 }
 
-unsafe extern "C" fn publish_tail_reference(
-    context: *mut std::ffi::c_void, target: usize, fields: *const usize, count: usize, stride: usize,
-) {
-    // Each field in the loan is a live, aligned usize in the original patch records.
-    let rel32_fields = (0..count).map(|index| unsafe { fields.byte_add(index * stride).read() }).collect();
-    let references = unsafe { &mut (*context.cast::<TailOutput<'_>>()).references };
-    references.push(super::TailReference { target, rel32_fields });
+unsafe extern "C" fn reserve_tail_fields(context: *mut NativeLeaf, count: usize) -> *mut usize {
+    let fields = unsafe { &mut (*context).reference_fields };
+    fields.reserve_exact(count);
+    fields.as_mut_ptr()
 }
+
+unsafe extern "C" fn publish_tail_reference(context: *mut NativeLeaf, target: usize, count: usize) {
+    let output = unsafe { &mut *context };
+    // B has initialized exactly this final field range before publication.
+    unsafe { output.reference_fields.set_len(count) };
+    let rel32_fields = std::mem::take(&mut output.reference_fields);
+    output.references.push(super::TailReference { target, rel32_fields });
+}
+
+const TAIL_REFERENCE_HOST: TailReferenceHost = TailReferenceHost {
+    reserve: reserve_tail_fields,
+    publish: publish_tail_reference,
+};
 
 #[repr(C)]
 struct CodeTail {
     end: usize,
     region_count: usize,
     unwind_bytes: usize,
+    function_end: usize,
+    stack_bytes: u32,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::release_literal_uses"]
     fn release_literal_uses(uses: &LiteralUses);
     #[link_name = "bootstrap.x64_instruction::finish_tail"]
-    fn finish_tail(end: usize, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
-        context: *mut std::ffi::c_void, host: TailHost) -> CodeTail;
+    fn finish_tail(end: usize, stack_bytes: u32, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
+        context: *mut NativeLeaf, host: TailHost) -> CodeTail;
     #[link_name = "bootstrap.x64_instruction::emit_map_range"]
     fn emit_map_range(input: MapRangeInput, host: MapRangeHost) -> RangeBodyProduct;
-
 }
 
 #[repr(C)]
@@ -149,72 +160,51 @@ struct LeafOutput {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct LeafRange {
-    end: usize,
-    unwind_bytes: usize,
-    stack_bytes: u32,
-}
-
-#[repr(C)]
 struct CollectiveLeafOutput {
     range: LeafOutput,
-    references: *mut usize,
     regions: *mut super::Region,
 }
 
-#[repr(C)]
-struct CollectiveLeaf {
-    range: LeafRange,
-    function_end: usize,
-    literal_target: usize,
-    reference_count: usize,
-    region_count: usize,
-}
-
+#[derive(Default)]
 struct NativeLeaf {
     bytes: Vec<u8>,
     unwind: Vec<u8>,
-    references: [std::mem::MaybeUninit<usize>; 4],
-    regions: [std::mem::MaybeUninit<super::Region>; 2],
+    regions: Vec<super::Region>,
+    references: Vec<super::TailReference>,
+    reference_fields: Vec<usize>,
 }
 
 impl NativeLeaf {
-    fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            unwind: Vec::new(),
-            references: [std::mem::MaybeUninit::uninit(); 4],
-            regions: [std::mem::MaybeUninit::uninit(); 2],
+    fn new() -> Self { Self::default() }
+
+    fn storage(&mut self) -> LeafStorage { LeafStorage::new(std::ptr::from_mut(self)) }
+
+    unsafe fn finish(&mut self, facts: CodeTail) -> NativeCode {
+        unsafe {
+            self.complete(facts, Vec::new(), Vec::new(),
+                super::CodeSources::Emitted { operation_ranges: None, function_abi: None })
         }
     }
 
-    fn storage(&mut self) -> LeafStorage {
-        LeafStorage { context: std::ptr::from_mut(self), reserve: reserve_leaf }
-    }
-
-    unsafe fn finish(&mut self, facts: CollectiveLeaf) -> NativeCode {
-        let tail = unsafe { std::slice::from_raw_parts(self.regions.as_ptr().cast(), facts.region_count) };
-        let fields = unsafe { std::slice::from_raw_parts(self.references.as_ptr().cast(), facts.reference_count) };
-        let references = if fields.is_empty() {
-            Vec::new()
-        } else {
-            vec![super::TailReference { target: facts.literal_target, rel32_fields: fields.to_vec() }]
-        };
+    unsafe fn complete(
+        &mut self, facts: CodeTail, relocations: Vec<Relocation>, calls: Vec<Option<usize>>,
+        sources: super::CodeSources,
+    ) -> NativeCode {
         unsafe {
-            self.bytes.set_len(facts.range.end);
-            self.unwind.set_len(facts.range.unwind_bytes);
+            self.bytes.set_len(facts.end);
+            self.regions.set_len(facts.region_count);
+            self.unwind.set_len(facts.unwind_bytes);
         }
         NativeCode {
             bytes: std::mem::take(&mut self.bytes),
-            relocations: Vec::new(),
-            stack_bytes: facts.range.stack_bytes,
-            calls: Vec::new(),
+            relocations,
+            stack_bytes: facts.stack_bytes,
+            calls,
             function_end: facts.function_end,
             unwind: std::mem::take(&mut self.unwind),
-            tail_regions: Some(tail.to_vec()),
-            tail_references: Some(references),
-            sources: super::CodeSources::Emitted { operation_ranges: None, function_abi: None },
+            tail_regions: Some(std::mem::take(&mut self.regions)),
+            tail_references: Some(std::mem::take(&mut self.references)),
+            sources,
         }
     }
 }
@@ -223,17 +213,24 @@ impl NativeLeaf {
 #[derive(Clone, Copy)]
 struct LeafStorage {
     context: *mut NativeLeaf,
-    reserve: unsafe extern "C" fn(*mut NativeLeaf, usize) -> CollectiveLeafOutput,
+    reserve: unsafe extern "C" fn(*mut NativeLeaf, usize, usize) -> CollectiveLeafOutput,
+    references: TailReferenceHost,
 }
 
-unsafe extern "C" fn reserve_leaf(leaf: *mut NativeLeaf, body_capacity: usize) -> CollectiveLeafOutput {
+impl LeafStorage {
+    fn new(context: *mut NativeLeaf) -> Self {
+        Self { context, reserve: reserve_leaf, references: TAIL_REFERENCE_HOST }
+    }
+}
+
+unsafe extern "C" fn reserve_leaf(leaf: *mut NativeLeaf, bytes: usize, regions: usize) -> CollectiveLeafOutput {
     let leaf = unsafe { &mut *leaf };
-    leaf.bytes.reserve(body_capacity + 16);
+    leaf.bytes.reserve(bytes);
     leaf.unwind.reserve(20);
+    leaf.regions.reserve_exact(regions);
     CollectiveLeafOutput {
         range: LeafOutput { image: leaf.bytes.as_mut_ptr(), unwind: leaf.unwind.as_mut_ptr() },
-        references: leaf.references.as_mut_ptr().cast(),
-        regions: leaf.regions.as_mut_ptr().cast(),
+        regions: leaf.regions.as_mut_ptr(),
     }
 }
 
@@ -261,34 +258,16 @@ impl Emitter<'_> {
     // Literal bytes belong to this code image, after all returning instructions
     // and any local helpers. Their references move with the same image.
     fn finish(mut self, stack_bytes: u32) -> NativeCode {
-        let function_end = self.code.len();
-        let mut output = TailOutput {
-            image: &mut self.code, regions: Vec::new(), references: Vec::new(), unwind: Vec::new(),
+        let mut output = NativeLeaf { bytes: std::mem::take(&mut self.code), ..NativeLeaf::default() };
+        let facts = unsafe {
+            finish_tail(output.bytes.len(), stack_bytes, self.probe, &self.literals, Span::slice(&self.unwind),
+                self.prolog, std::ptr::from_mut(&mut output),
+                TailHost { reserve: reserve_tail, references: TAIL_REFERENCE_HOST })
         };
         unsafe {
-            let tail = finish_tail(
-                function_end, self.probe, &self.literals, Span::slice(&self.unwind), self.prolog,
-                std::ptr::from_mut(&mut output).cast(),
-                TailHost { reserve: reserve_tail, reference: publish_tail_reference },
-            );
-            output.image.set_len(tail.end);
-            output.regions.set_len(tail.region_count);
-            output.unwind.set_len(tail.unwind_bytes);
-        }
-        let TailOutput { regions, references, unwind, .. } = output;
-        NativeCode {
-            bytes: self.code,
-            relocations: self.relocations,
-            stack_bytes,
-            calls: self.calls,
-            function_end,
-            unwind,
-            tail_regions: Some(regions),
-            tail_references: Some(references),
-            sources: super::CodeSources::Emitted {
-                operation_ranges: Some(self.operation_ranges),
-                function_abi: self.function_abi,
-            },
+            output.complete(facts, self.relocations, self.calls, super::CodeSources::Emitted {
+                operation_ranges: Some(self.operation_ranges), function_abi: self.function_abi,
+            })
         }
     }
     fn reserve_frame(&mut self, code_bytes: usize, operations: usize) -> FrameOutput {

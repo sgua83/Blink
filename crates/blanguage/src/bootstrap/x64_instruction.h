@@ -39,11 +39,15 @@ extern "C" void release_literal_uses(read LiteralUses uses) on cpu;
 
 enum TailRegionKind:u32 { StackProbe=0; Alignment=1; Literal=2; };
 struct TailRegion { u64 end; TailRegionKind kind; };
-struct CodeTail { u64 end; u64 region_count; u64 unwind_bytes; };
+struct CodeTail { u64 end; u64 region_count; u64 unwind_bytes; u64 function_end; u32 stack_bytes; };
 struct TailStorage { address image; address regions; address unwind; };
+struct TailReferenceHost {
+    cfn<address,address,u64> reserve;
+    cfn<void,address,u64,u64> publish;
+};
 struct TailHost {
     cfn<TailStorage,address,u64,u64,u64,u64> reserve;
-    cfn<void,address,u64,address,u64,u64> reference;
+    TailReferenceHost references;
 };
 
 // The destination has room for 17 bytes. The caller supplies a nonempty frame.
@@ -63,9 +67,10 @@ extern "C" u64 argument_register(u8 slot, u32 float_size, bool to_home, address 
 // The caller owns sixteen bytes for computing and writing a frame address.
 extern "C" u64 abi_stack_pointer(u32 offset, u32 slot, address output) on cpu;
 
-// Finalize the code tail and unwind bytes. The reference callback borrows fields for this call.
-extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
-    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.reference);
+// The original owner lends the current image, tail records and unwind storage.
+extern "C" CodeTail finish_tail(u64 end,u32 stack_bytes,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
+    address context,TailHost host) on cpu requires nonzero(host.reserve)
+    requires nonzero(host.references.reserve) requires nonzero(host.references.publish);
 // The field address refers to the four-byte displacement at offset in the image.
 extern "C" void patch_relative(address field, u64 offset, u64 target) on cpu;
 // Known-target jump: output has five bytes and offset is its function-relative start.
@@ -354,16 +359,8 @@ extern "C" PacketViewAddress packet_view_address(u32 word, bool uniform_base,
 struct LeafOutput { address image; address unwind; };
 struct LeafRange { u64 end; u64 unwind_bytes; u32 stack_bytes; };
 
-// A collective may append one 4-byte unit identity. The caller also lends
-// seven image bytes, up to four rel32 fields and up to two tail regions.
-struct CollectiveLeafOutput { LeafOutput range; address references; address regions; };
-struct CollectiveLeaf {
-    LeafRange range;
-    u64 function_end;
-    u64 literal_target;
-    u64 reference_count;
-    u64 region_count;
-};
+// A collective may append one 4-byte unit identity and two tail regions.
+struct CollectiveLeafOutput { LeafOutput range; address regions; };
 
 struct CompactScatter {
     u32 source; u32 target; u32 flags; u32 prefix;
@@ -520,7 +517,8 @@ struct TileBodyHost {
 };
 
 // Reduction body capacity is 256 bytes.
-extern "C" CollectiveLeaf reduce_range(ReductionRange input, CollectiveLeafOutput output) on cpu;
+extern "C" CodeTail reduce_range(ReductionRange input, CollectiveLeafOutput output, address context, TailReferenceHost references) on cpu
+    requires nonzero(references.reserve) requires nonzero(references.publish);
 
 struct SegmentedRange {
     ReductionRange values;
@@ -542,7 +540,8 @@ struct ScanRange {
 };
 
 // Each scan pass has a 512-byte body capacity.
-extern "C" CollectiveLeaf scan_range(ScanRange input, u32 add, CollectiveLeafOutput output) on cpu;
+extern "C" CodeTail scan_range(ScanRange input, u32 add, CollectiveLeafOutput output, address context, TailReferenceHost references) on cpu
+    requires nonzero(references.reserve) requires nonzero(references.publish);
 
 struct SegmentedScanRange {
     ScanRange scan;
@@ -606,7 +605,8 @@ struct RangeProduct {
 struct RangeSource { Node operation; Span buffers; u32 buffer_bytes; u32 stride_field; Host ir; };
 struct RangeLeafStorage {
     address context;
-    cfn<CollectiveLeafOutput,address,u64> reserve;
+    cfn<CollectiveLeafOutput,address,u64,u64> reserve;
+    TailReferenceHost references;
 };
 struct CustomSource {
     address values;
@@ -619,15 +619,17 @@ struct RangeSink {
     address context;
     RangeLeafStorage leaf;
     RangeSlots slots;
-    cfn<void,address,address,CollectiveLeaf> publish;
-    cfn<void,address,CollectiveLeaf> initialize;
+    cfn<void,address,address,CodeTail> publish;
+    cfn<void,address,CodeTail> initialize;
     cfn<u32,address,address> map;
     cfn<u32,address,CustomSource,CpuRangePass,address> custom;
 };
-extern "C" CollectiveLeaf emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
-    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve);
+extern "C" CodeTail emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
+    on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve)
+    requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish);
 extern "C" RangeProduct emit_ranges(RangeSource source, u32 complete, RangeSink sink)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
+    requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
     requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
     requires nonzero(sink.custom);
 extern "C" CustomSource resolve_custom_range(RangeSource source,CpuRangePass pass) on cpu

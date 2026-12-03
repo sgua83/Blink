@@ -169,8 +169,8 @@ struct RangeSink {
     context: *mut c_void,
     leaf: LeafStorage,
     slots: RangeSlots,
-    publish: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>, CollectiveLeaf),
-    initialize: unsafe extern "C" fn(*mut c_void, CollectiveLeaf),
+    publish: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>, CodeTail),
+    initialize: unsafe extern "C" fn(*mut c_void, CodeTail),
     map: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>) -> u32,
     custom: unsafe extern "C" fn(*mut c_void, CustomSource, custom_reduce::Pass, *mut Option<NativeCode>) -> u32,
 }
@@ -181,7 +181,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
     fn resolve_custom_range(source: RangeSource, pass: custom_reduce::Pass) -> CustomSource;
     #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
-    fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage) -> CollectiveLeaf;
+    fn emit_builtin_range(source: RangeSource, entry: LeafEntry, key: usize, storage: LeafStorage) -> CodeTail;
 }
 
 struct RangeEmission<'a> {
@@ -218,7 +218,7 @@ impl<'a> RangeEmission<'a> {
         // Code slots stay outside the mutable host context for the whole synchronous B call.
         let sink = RangeSink {
             context: context.cast(),
-            leaf: LeafStorage { context: unsafe { &raw mut (*context).leaf }, reserve: reserve_leaf },
+            leaf: LeafStorage::new(unsafe { &raw mut (*context).leaf }),
             slots: RangeSlots { first, second, third },
             publish: publish_range_leaf,
             initialize: initialize_range_leaf,
@@ -254,13 +254,13 @@ impl<'a> RangeEmission<'a> {
     }
 }
 
-unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: *mut Option<NativeCode>, facts: CollectiveLeaf) {
+unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: *mut Option<NativeCode>, facts: CodeTail) {
     let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
     let code = unsafe { emission.leaf.finish(facts) };
     unsafe { *destination = Some(code) };
 }
 
-unsafe extern "C" fn initialize_range_leaf(context: *mut c_void, facts: CollectiveLeaf) {
+unsafe extern "C" fn initialize_range_leaf(context: *mut c_void, facts: CodeTail) {
     let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
     let code = unsafe { emission.leaf.finish(facts) };
     emission.initializers.push(code);
