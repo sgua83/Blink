@@ -82,88 +82,39 @@ impl DomainRelation {
         }
     }
     pub(crate) fn address_written(&self, binding: usize, offset: u64, bytes: u32, stride: u64, count: u32, record_stride: u32, records: u32) -> bool {
-        let (owner, field, width, step, rows) = match self {
-            Self::Prefix { count, .. } => (count.binding, count.word, 4, 0, 1),
-            Self::Element(range) => (range.binding, range.offset, range.scalar.size(), record_stride, records),
+        let (owner, field, width) = self.write_dependency();
+        let (field_stride, field_count) = match self {
+            Self::Prefix { .. } => (0, 1),
+            Self::Element(_) => (record_stride, records),
         };
-        if owner != binding || count == 0 || rows == 0 || bytes == 0 { return false; }
-        ByteSpans::new(u64::from(field), width, u64::from(step), rows)
-            .intersects(ByteSpans::new(offset, bytes, stride, count))
+        owner == binding && unsafe {
+            domain_write_intersects(
+                DomainFieldSpans { offset: field, bytes: width, stride: field_stride, count: field_count },
+                DomainWriteSpans { offset, stride, bytes, count },
+            )
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-struct ByteSpans {
-    start: i128,
-    width: i128,
-    stride: i128,
-    count: i128,
+#[repr(C)]
+struct DomainFieldSpans {
+    offset: u32,
+    bytes: u32,
+    stride: u32,
+    count: u32,
 }
 
-impl ByteSpans {
-    fn new(start: u64, width: u32, stride: u64, count: u32) -> Self {
-        Self {
-            start: i128::from(start),
-            width: i128::from(width),
-            stride: if count == 1 { 0 } else { i128::from(stride) },
-            count: i128::from(count),
-        }
-    }
-
-    fn end(self) -> i128 {
-        self.start + (self.count - 1) * self.stride + self.width
-    }
-
-    fn intersects(self, other: Self) -> bool {
-        if self.start >= other.end() || other.start >= self.end() {
-            return false;
-        }
-        let (left, right) = if other.stride == 0 { (other, self) } else { (self, other) };
-        if right.stride == 0 {
-            return true;
-        }
-        // Starts with a difference in [1 - right.width, left.width - 1] overlap.
-        left.pairs_at_most(right, left.width - 1) > left.pairs_at_most(right, -right.width)
-    }
-
-    // Count pairs of starts with right - left <= limit, respecting both finite counts.
-    fn pairs_at_most(self, right: Self, limit: i128) -> i128 {
-        let start = self.start - right.start + limit;
-        let first_at_least = |threshold| {
-            if start >= threshold {
-                0
-            } else if self.stride == 0 {
-                self.count
-            } else {
-                ((threshold - start + self.stride - 1) / self.stride).min(self.count)
-            }
-        };
-        let first = first_at_least(0);
-        let full = first_at_least((right.count - 1) * right.stride);
-        let mut pairs = (self.count - full) * right.count;
-        if full > first {
-            let count = full - first;
-            pairs += count + sum_quotients(count, right.stride, self.stride, start + first * self.stride);
-        }
-        pairs
-    }
+#[repr(C)]
+struct DomainWriteSpans {
+    offset: u64,
+    stride: u64,
+    bytes: u32,
+    count: u32,
 }
 
-// Sum floor((start + i * stride) / divisor) by Euclidean reduction.
-fn sum_quotients(mut count: i128, mut divisor: i128, mut stride: i128, mut start: i128) -> i128 {
-    let mut total = 0;
-    loop {
-        total += (count * (count - 1) / 2) * (stride / divisor) + count * (start / divisor);
-        stride %= divisor;
-        start %= divisor;
-        let limit = stride * count + start;
-        if limit < divisor {
-            return total;
-        }
-        count = limit / divisor;
-        start = limit % divisor;
-        std::mem::swap(&mut stride, &mut divisor);
-    }
+unsafe extern "C" {
+    #[link_name = "codec.scalar_ranges::domain_write_intersects"]
+    fn domain_write_intersects(field: DomainFieldSpans, write: DomainWriteSpans) -> bool;
 }
 
 pub struct DomainBindings<D> {

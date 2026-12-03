@@ -35,3 +35,9 @@ RangeSetNext range_set_accept(RangeSetNext pending, BitRange value, address outp
     cfn<void,address,BitRange> push) on cpu requires nonzero(push);
 void sort_ranges(address values, u64 count, cfn<BitRange,address,u64> get,
     cfn<void,address,u64,BitRange> set) on cpu requires nonzero(get) requires nonzero(set);
+
+// Field coordinates are from the record layout. The exposed write uses the
+// byte offset, width, stride and finite count of the original address request.
+struct DomainFieldSpans { u32 offset; u32 bytes; u32 stride; u32 count; };
+struct DomainWriteSpans { u64 offset; u64 stride; u32 bytes; u32 count; };
+extern "C" bool domain_write_intersects(DomainFieldSpans field, DomainWriteSpans write) on cpu;

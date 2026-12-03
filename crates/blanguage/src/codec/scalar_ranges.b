@@ -221,3 +221,71 @@ extern "C" BitPattern intersect_element_ranges(RangeInput left, RangeInput right
     intersect<1>(left, right, output, push);
     return combined;
 }
+
+struct SpanStarts { u64 origin; u64 step; u64 count; };
+
+// Sum floor((base + i * step) / modulus) by exchanging the two axes.
+u64 span_pair_floors(u64 count, u64 divisor, u64 stride, u64 offset) on cpu {
+    u64 length = count;
+    u64 modulus = divisor;
+    u64 step = stride;
+    u64 base = offset;
+    u64 total = 0u64;
+    while (modulus != 0u64) {
+        total += (length * (length - 1u64) / 2u64) * (step / modulus) + length * (base / modulus);
+        step %= modulus;
+        base %= modulus;
+        let limit = step * length + base;
+        if (limit < modulus) { break; }
+        length = limit / modulus;
+        base = limit % modulus;
+        let next = step;
+        step = modulus;
+        modulus = next;
+    }
+    return total;
+}
+
+u64 span_first_at(SpanStarts starts, u64 threshold) on cpu requires nonzero(starts.step) {
+    if (threshold <= starts.origin) { return 0u64; }
+    return (threshold - starts.origin - 1u64) / starts.step + 1u64;
+}
+
+// Count pairs where the right start is at or before the left start. Only
+// the portion of the write that can reach a field row enters the quotient sum.
+u64 span_pair_count(SpanStarts left, SpanStarts right) on cpu {
+    let last = left.origin + (left.count - 1u64) * left.step;
+    if (right.origin > last) { return 0u64; }
+    u64 reachable = right.count;
+    if (right.step != 0u64) {
+        reachable = min(reachable - 1u64, (last - right.origin) / right.step) + 1u64;
+    }
+    if (left.step == 0u64) { return left.count * reachable; }
+
+    let first = span_first_at(left, right.origin);
+    if (right.step == 0u64) { return (left.count - first) * reachable; }
+    let right_last = right.origin + (reachable - 1u64) * right.step;
+    let full = span_first_at(left, right_last);
+    let complete = (left.count - full) * reachable;
+    if (first == full) { return complete; }
+
+    let partial = full - first;
+    let base = left.origin + first * left.step - right.origin;
+    return complete + partial + span_pair_floors(partial, right.step, left.step, base);
+}
+
+extern "C" bool domain_write_intersects(DomainFieldSpans field, DomainWriteSpans write) on cpu {
+    if (field.count == 0 || write.count == 0 || write.bytes == 0) { return false; }
+    // With u32 field dimensions, even the last field byte fits in u64.
+    let left = SpanStarts(u64(field.offset), u64(field.stride), u64(field.count));
+    let right = SpanStarts(write.offset, write.stride, u64(write.count));
+    let max_offset = ~0u64;
+    // For overlap, right.start <= field.end - 1 and right.end > field.start.
+    let eligible = span_pair_count(SpanStarts(left.origin + u64(field.bytes) - 1u64,
+        left.step, left.count), right);
+    if (eligible == 0u64) { return false; }
+    if (right.origin > max_offset - u64(write.bytes)) { return true; }
+    let finished = span_pair_count(left,
+        SpanStarts(right.origin + u64(write.bytes), right.step, right.count));
+    return eligible > finished;
+}
