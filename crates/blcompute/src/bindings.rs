@@ -206,13 +206,70 @@ impl DomainRelations {
     }
 
     pub(crate) fn sort_unique(&mut self) {
-        if matches!(self, Self::Shared(_)) && self.windows(2).all(|pair| pair[0] < pair[1]) {
-            return;
-        }
-        let domains = self.deref_mut();
-        domains.sort();
-        domains.dedup();
+        self.normalize(true);
     }
+
+    fn sort(&mut self) {
+        self.normalize(false);
+    }
+
+    fn normalize(&mut self, unique: bool) {
+        let count = self.len();
+        let mut input = DomainOrderInput { domains: self, scratch: Vec::new() };
+        let host = DomainOrderHost {
+            context: std::ptr::from_mut(&mut input).cast(), prefix: order_prefix, range: order_range,
+            interval: domain_interval, allocate: allocate_domain_order, exchange: exchange_domain_rows,
+            truncate: truncate_domain_rows,
+        };
+        unsafe { order_domain_relations(count, u32::from(unique), host); }
+    }
+}
+
+struct DomainOrderInput<'a> {
+    domains: &'a mut DomainRelations,
+    scratch: Vec<usize>,
+}
+
+#[repr(C)]
+struct DomainOrderHost {
+    context: *mut std::ffi::c_void,
+    prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
+    range: unsafe extern "C" fn(DomainAddress, usize) -> DomainRangeFact,
+    interval: unsafe extern "C" fn(DomainAddress, usize) -> DomainInterval,
+    allocate: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
+    exchange: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
+    truncate: unsafe extern "C" fn(*mut std::ffi::c_void, usize),
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::order_domain_relations"]
+    fn order_domain_relations(count: usize, unique: u32, host: DomainOrderHost);
+}
+
+unsafe extern "C" fn order_prefix(address: DomainAddress, index: usize) -> DomainPrefix {
+    let input = unsafe { &*address.cast::<DomainOrderInput<'_>>() };
+    prefix_fact(&input.domains[index])
+}
+
+unsafe extern "C" fn order_range(address: DomainAddress, index: usize) -> DomainRangeFact {
+    let input = unsafe { &*address.cast::<DomainOrderInput<'_>>() };
+    range_fact(&input.domains[index])
+}
+
+unsafe extern "C" fn allocate_domain_order(address: *mut std::ffi::c_void, count: usize) -> *mut usize {
+    let input = unsafe { &mut *address.cast::<DomainOrderInput<'_>>() };
+    input.scratch.resize(count, 0);
+    input.scratch.as_mut_ptr()
+}
+
+unsafe extern "C" fn exchange_domain_rows(address: *mut std::ffi::c_void, left: usize, right: usize) {
+    let input = unsafe { &mut *address.cast::<DomainOrderInput<'_>>() };
+    input.domains.swap(left, right);
+}
+
+unsafe extern "C" fn truncate_domain_rows(address: *mut std::ffi::c_void, kept: usize) {
+    let input = unsafe { &mut *address.cast::<DomainOrderInput<'_>>() };
+    input.domains.truncate(kept);
 }
 
 #[derive(Clone, Copy)]
@@ -420,10 +477,9 @@ impl<D> DomainBindings<D> {
                 group.iter().copied().enumerate().map(move |(slot, old)| (old, DomainDestination { part, slot }))
             });
             let targets = RelationTargets::new(&self.datasets, count, destinations);
-            let mut relations: Vec<_> = relations.into_iter()
-                .filter_map(|relation| relation.into_mapped(|old| targets.source(old))).collect();
-            relations.sort_unstable();
-            relations.dedup();
+            let mut relations = DomainRelations::Owned(relations.into_iter()
+                .filter_map(|relation| relation.into_mapped(|old| targets.source(old))).collect());
+            relations.sort_unique();
             let host_count = relations.len();
             let mut routing = DomainRoutingInput { relations: &mut relations, positions: &targets.positions, parts };
             let host = DomainRoutingHost {
@@ -439,7 +495,7 @@ impl<D> DomainBindings<D> {
             return Err(error("域绑定重排不能重复可写存储"));
         }
         for part in parts {
-            part.domains.sort_unstable();
+            part.domains.sort();
         }
         Ok(())
     }
@@ -583,7 +639,7 @@ struct FrameInputProjection<'a, 'b, D> {
     slots: StorageSlots<'b>,
     seen: Vec<u64>,
     counts: Vec<u64>,
-    result: Vec<DomainRelation>,
+    result: DomainRelations,
 }
 
 #[repr(C)]
@@ -671,7 +727,7 @@ pub(crate) fn initial_frame_relations<D: DomainStorage>(
     });
     let targets = RelationTargets::new(datasets, program.buffers().len(), fields);
     let mut input = FrameInputProjection {
-        domains, targets: &targets, slots, seen: Vec::new(), counts: Vec::new(), result: Vec::new(),
+        domains, targets: &targets, slots, seen: Vec::new(), counts: Vec::new(), result: DomainRelations::default(),
     };
     let host = FrameInputHost {
         context: std::ptr::from_mut(&mut input).cast(), source: projection_source::<D>,
@@ -680,8 +736,8 @@ pub(crate) fn initial_frame_relations<D: DomainStorage>(
         add_range: add_projection_range::<D>,
     };
     unsafe { project_frame_input_facts(domains.len(), stage_write_host(&first_stage.write_regions), host); }
-    input.result.sort_unstable();
-    input.result
+    input.result.sort();
+    input.result.into_vec()
 }
 
 pub(crate) fn produce(
@@ -1067,12 +1123,16 @@ unsafe extern "C" fn domain_element<F>(address: DomainAddress, index: usize) -> 
     element_view(&input.program.element_requirements()[index])
 }
 
-unsafe extern "C" fn known_domain_element<F>(address: DomainAddress, index: usize) -> DomainRangeFact {
-    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
-    match &input.relation[index] {
+fn range_fact(fact: &DomainRelation) -> DomainRangeFact {
+    match fact {
         DomainRelation::Element(range) => range.into(),
         DomainRelation::Prefix { .. } => DomainRangeFact::default(),
     }
+}
+
+unsafe extern "C" fn known_domain_element<F>(address: DomainAddress, index: usize) -> DomainRangeFact {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    range_fact(&input.relation[index])
 }
 
 unsafe extern "C" fn domain_interval(intervals: DomainAddress, index: usize) -> DomainInterval {

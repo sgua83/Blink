@@ -2048,3 +2048,139 @@ extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, Fr
         }
     }
 }
+
+i32 compare_domain_word(u64 left, u64 right) on cpu {
+    if (left == right) { return i32(0); }
+    return left < right ? i32(-1) : i32(1);
+}
+
+i32 compare_domain_prefix(DomainPrefix a, DomainPrefix b) on cpu {
+    if (a.domain != b.domain) { return compare_domain_word(a.domain, b.domain); }
+    if (a.start != b.start) { return compare_domain_word(u64(a.start), u64(b.start)); }
+    if (a.bytes != b.bytes) { return compare_domain_word(u64(a.bytes), u64(b.bytes)); }
+    if (a.count_binding != b.count_binding) { return compare_domain_word(a.count_binding, b.count_binding); }
+    return compare_domain_word(u64(a.word), u64(b.word));
+}
+
+i32 compare_domain_range(DomainRangeFact a, DomainRangeFact b, DomainOrderHost host) on cpu
+    requires nonzero(host.interval) {
+    if (a.binding != b.binding) { return compare_domain_word(a.binding, b.binding); }
+    if (a.offset != b.offset) { return compare_domain_word(u64(a.offset), u64(b.offset)); }
+    if (a.scalar != b.scalar) { return compare_domain_word(u64(a.scalar), u64(b.scalar)); }
+    let count = min(a.count, b.count);
+    usize index = 0u64;
+    while (index < count) {
+        let left = host.interval(a.intervals, index);
+        let right = host.interval(b.intervals, index);
+        if (left.lower != right.lower) { return compare_domain_word(left.lower, right.lower); }
+        if (left.upper != right.upper) { return compare_domain_word(left.upper, right.upper); }
+        index += 1u64;
+    }
+    if (a.count != b.count) { return compare_domain_word(a.count, b.count); }
+    if (a.mask != b.mask) { return compare_domain_word(a.mask, b.mask); }
+    return compare_domain_word(a.value, b.value);
+}
+
+i32 compare_domain_relation(usize left, usize right, DomainOrderHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    let a = host.prefix(host.context, left);
+    let b = host.prefix(host.context, right);
+    if (a.present != b.present) { return compare_domain_word(u64(b.present), u64(a.present)); }
+    if (a.present != 0) { return compare_domain_prefix(a, b); }
+    return compare_domain_range(host.range(host.context, left), host.range(host.context, right), host);
+}
+
+bool domain_relation_precedes(usize left, usize right, DomainOrderHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    let order = compare_domain_relation(left, right, host);
+    return order < i32(0) || (order == i32(0) && left < right);
+}
+
+// The scratch heap contains source positions. Equal facts retain their original order.
+void sift_domain_order(address entries, usize root_at, usize count, DomainOrderHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval) {
+    let entry = unsafe_position<usize>(frame_slot_at(entries, root_at));
+    usize root = root_at;
+    while (root < count / 2u64) {
+        usize child = root * 2u64 + 1u64;
+        usize candidate = unsafe_position<usize>(frame_slot_at(entries, child));
+        if (child + 1u64 < count) {
+            let alternate = unsafe_position<usize>(frame_slot_at(entries, child + 1u64));
+            if (domain_relation_precedes(candidate, alternate, host)) {
+                child += 1u64;
+                candidate = alternate;
+            }
+        }
+        if (!domain_relation_precedes(entry, candidate, host)) { break; }
+        unsafe_position<usize>(frame_slot_at(entries, root)) = candidate;
+        root = child;
+    }
+    unsafe_position<usize>(frame_slot_at(entries, root)) = entry;
+}
+
+void sort_domain_order(usize count, DomainOrderHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.allocate) requires nonzero(host.exchange) {
+    let entries = host.allocate(host.context, count);
+    usize index = 0u64;
+    while (index < count) {
+        unsafe_position<usize>(frame_slot_at(entries, index)) = index;
+        index += 1u64;
+    }
+    usize root = count / 2u64;
+    while (root != 0u64) {
+        root -= 1u64;
+        sift_domain_order(entries, root, count, host);
+    }
+    usize end = count;
+    while (end > 1u64) {
+        end -= 1u64;
+        let last = frame_slot_at(entries, end);
+        let first = unsafe_position<usize>(entries);
+        unsafe_position<usize>(entries) = unsafe_position<usize>(last);
+        unsafe_position<usize>(last) = first;
+        sift_domain_order(entries, 0u64, end, host);
+    }
+    // Apply destination-to-source cycles to the actual owned rows.
+    index = 0u64;
+    while (index < count) {
+        usize left = index;
+        usize right = unsafe_position<usize>(frame_slot_at(entries, left));
+        while (right != index) {
+            host.exchange(host.context, left, right);
+            unsafe_position<usize>(frame_slot_at(entries, left)) = left;
+            left = right;
+            right = unsafe_position<usize>(frame_slot_at(entries, left));
+        }
+        unsafe_position<usize>(frame_slot_at(entries, left)) = left;
+        index += 1u64;
+    }
+}
+
+extern "C" void order_domain_relations(usize count, u32 unique, DomainOrderHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.allocate) requires nonzero(host.exchange) requires nonzero(host.truncate) {
+    if (count < 2u64) { return; }
+    usize index = 1u64;
+    bool duplicate = false;
+    while (index < count) {
+        let order = compare_domain_relation(index - 1u64, index, host);
+        if (order > i32(0)) { break; }
+        duplicate = duplicate || order == i32(0);
+        index += 1u64;
+    }
+    let ordered = index == count;
+    if (!ordered) { sort_domain_order(count, host); }
+    if (unique == 0 || (ordered && !duplicate)) { return; }
+
+    usize kept = 1u64;
+    index = 1u64;
+    while (index < count) {
+        if (compare_domain_relation(kept - 1u64, index, host) != i32(0)) {
+            if (kept != index) { host.exchange(host.context, kept, index); }
+            kept += 1u64;
+        }
+        index += 1u64;
+    }
+    if (kept != count) { host.truncate(host.context, kept); }
+}

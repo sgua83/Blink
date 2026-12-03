@@ -458,3 +458,16 @@ extern "C" void project_frame_input_facts(usize count, StageWriteHost writes, Fr
     requires nonzero(writes.visit) requires nonzero(host.source) requires nonzero(host.fields)
     requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
     requires nonzero(host.allocate) requires nonzero(host.add_prefix) requires nonzero(host.add_range);
+
+struct DomainOrderHost {
+    address context;
+    cfn<DomainPrefix,address,usize> prefix;
+    cfn<DomainRangeFact,address,usize> range;
+    cfn<BitRange,address,usize> interval;
+    cfn<address,address,usize> allocate;
+    cfn<void,address,usize,usize> exchange;
+    cfn<void,address,usize> truncate;
+};
+extern "C" void order_domain_relations(usize count, u32 unique, DomainOrderHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
+    requires nonzero(host.allocate) requires nonzero(host.exchange) requires nonzero(host.truncate);
