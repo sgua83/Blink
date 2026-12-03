@@ -27,6 +27,149 @@ Request complete(Cursor cursor,Host host,address context,bool success) on cpu
     if(success&&cursor.wrap!=0){host.view(context);}
     return Request(Query::Complete,Site::Root,Binding::Representation,0u64);
 }
+Request step_record_fields(address state, Cursor initial, Host host, address context, address active) on cpu
+    requires nonzero(host.dataset_field) requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name)
+    requires nonzero(host.members) requires nonzero(host.record_done) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
+    requires nonzero(host.set_stride) requires nonzero(host.stride_accepts) requires nonzero(host.use_record) requires nonzero(host.view) {
+    Cursor cursor = initial;
+    while(true){
+        if(cursor.stage==Stage::FieldItem){
+            if(cursor.index<cursor.record.fields){
+                if(!enter_member(host.members(context),MemberKey(MemberKind::Name,host.member_name(context,0,cursor.index),0))){host.failure(context,Site::Field,cursor.index,Problem::DuplicateField,0u64);return complete(cursor,host,context,false);}
+                cursor.stage=Stage::FieldBound;return request(state,cursor,Query::Bind,Site::Field,Binding::Field,cursor.index);
+            }
+            if(!host.record_done(context)){host.failure(context,Site::Root,0u64,Problem::AlignedOverflow,0u64);return complete(cursor,host,context,false);}
+            if(cursor.record.stride!=0){cursor.stage=Stage::RecordStride;return request(state,cursor,Query::RecordStride,Site::Record,Binding::Representation,0u64);}
+            leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
+        }
+        if(cursor.stage==Stage::FieldBound){
+            if((cursor.temporary.flags&1)!=0){
+                cursor.temporary=host.dataset_field(context);cursor.stage=Stage::FieldCount;
+                return request(state,cursor,Query::Reference,Site::Field,Binding::Representation,cursor.index);
+            }
+            cursor.stage=Stage::FieldStore;return request(state,cursor,Query::Child,Site::Field,Binding::Representation,cursor.index);
+        }
+        if(cursor.stage==Stage::FieldCount){cursor.stage=Stage::FieldReference;return request(state,cursor,Query::FieldCount,Site::Field,Binding::Representation,cursor.index);}
+        if(cursor.stage==Stage::FieldReference){host.reference_dataset(context,cursor.count);cursor.stage=Stage::FieldStore;}
+        if(cursor.stage==Stage::FieldStore){
+            if(!host.field(context,cursor.index)){host.failure(context,Site::Field,cursor.index,Problem::FieldOverflow,0u64);return complete(cursor,host,context,false);}
+            cursor.index+=1u64;cursor.stage=Stage::FieldItem;
+        }
+        if(cursor.stage==Stage::RecordStride){
+            if(!host.stride_accepts(context,cursor.scalar)){host.failure(context,Site::Record,0u64,Problem::Stride,u64(cursor.scalar));return complete(cursor,host,context,false);}
+            host.set_stride(context,cursor.scalar);leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
+        }
+    }
+}
+
+Request step_record_variants(address state, Cursor initial, Host host, address context, address active) on cpu
+    requires nonzero(host.begin_variants) requires nonzero(host.facts) requires nonzero(host.failure) requires nonzero(host.member_name)
+    requires nonzero(host.members) requires nonzero(host.record_identity) requires nonzero(host.simple_enum) requires nonzero(host.unit)
+    requires nonzero(host.use_record) requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.view)
+    requires nonzero(host.views) {
+    Cursor cursor = initial;
+    while(true){
+        if(cursor.stage==Stage::RecordRepresentation){cursor.stage=Stage::RecordRepresentationReady;return request(state,cursor,Query::Child,Site::Record,Binding::Representation,0u64);}
+        if(cursor.stage==Stage::RecordRepresentationReady){
+            Facts actual=host.facts(context);
+            if(actual.numeric==0||actual.components!=1u64||actual.integer==0){host.failure(context,Site::Record,0u64,Problem::EnumScalar,0u64);return complete(cursor,host,context,false);}
+            if(cursor.record.variants==0u64){host.simple_enum(context);leave_type(active,TypeIdentity::Record,host.record_identity(context));return complete(cursor,host,context,true);}
+            if(!word(actual.name,"u32")&&!word(actual.name,"i32")){host.failure(context,Site::Record,0u64,Problem::VariantScalar,0u64);return complete(cursor,host,context,false);}
+            host.begin_variants(context);cursor.index=0u64;cursor.stage=Stage::VariantItem;
+        }
+        if(cursor.stage==Stage::VariantItem){
+            if(cursor.index==cursor.record.variants){
+                if(!host.variants_done(context)){host.failure(context,Site::Record,0u64,Problem::VariantOverflow,0u64);return complete(cursor,host,context,false);}
+                leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
+            }
+            if(!enter_member(host.members(context),MemberKey(MemberKind::Name,host.member_name(context,1,cursor.index),0))){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateVariantName,0u64);return complete(cursor,host,context,false);}
+            cursor.stage=Stage::VariantTagged;return request(state,cursor,Query::VariantTag,Site::Variant,Binding::Representation,cursor.index);
+        }
+        if(cursor.stage==Stage::VariantTagged){
+            if(!enter_member(host.members(context),MemberKey(MemberKind::Tag,NameBytes(address(),0u64),cursor.scalar))){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateTag,0u64);return complete(cursor,host,context,false);}
+            cursor.stage=Stage::VariantPayload;return request(state,cursor,Query::Bind,Site::Variant,Binding::Variant,cursor.index);
+        }
+        if(cursor.stage==Stage::VariantPayload){
+            if((cursor.temporary.flags&4)!=0){host.failure(context,Site::Variant,cursor.index,Problem::VariantTile,0u64);return complete(cursor,host,context,false);}
+            cursor.stage=Stage::VariantAfterChild;
+            if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
+            return request(state,cursor,Query::Child,Site::Variant,Binding::Representation,cursor.index);
+        }
+        if(cursor.stage==Stage::VariantAfterChild){
+            cursor.stage=Stage::VariantStore;
+            if((cursor.temporary.flags&1)!=0){
+                if(host.views(context)){host.failure(context,Site::Variant,cursor.index,Problem::DatasetView,0u64);return complete(cursor,host,context,false);}
+                return request(state,cursor,Query::Dataset,Site::Variant,Binding::Representation,cursor.index);
+            }
+        }
+        if(cursor.stage==Stage::VariantStore){host.variant(context,cursor.index,cursor.scalar);cursor.index+=1u64;cursor.stage=Stage::VariantItem;}
+    }
+}
+
+Request step_record(address state, Cursor initial, Host host, address context, address active, bool starting) on cpu
+    requires nonzero(host.argument) requires nonzero(host.arguments_done) requires nonzero(host.begin_record) requires nonzero(host.begin_variants)
+    requires nonzero(host.const_argument) requires nonzero(host.const_domain) requires nonzero(host.dataset_field) requires nonzero(host.facts)
+    requires nonzero(host.failure) requires nonzero(host.field) requires nonzero(host.member_name) requires nonzero(host.members)
+    requires nonzero(host.record) requires nonzero(host.record_done) requires nonzero(host.record_identity) requires nonzero(host.reference_dataset)
+    requires nonzero(host.set_stride) requires nonzero(host.simple_enum) requires nonzero(host.stride_accepts) requires nonzero(host.type_argument)
+    requires nonzero(host.unit) requires nonzero(host.use_record) requires nonzero(host.variant) requires nonzero(host.variants_done)
+    requires nonzero(host.view) requires nonzero(host.views) {
+    Cursor cursor = initial;
+    if(starting){
+        cursor.record=host.record(context);
+        if(cursor.record.ready==0){return complete(cursor,host,context,false);}
+        if(cursor.record.types+cursor.record.values!=cursor.value.arguments){host.failure(context,Site::Root,0u64,Problem::RecordArguments,0u64);return complete(cursor,host,context,false);}
+        cursor.index=0u64;cursor.stage=Stage::RecordTypeItem;
+    }
+    if (u32(cursor.stage) >= u32(Stage::FieldItem)) {
+        return step_record_fields(state, cursor, host, context, active);
+    }
+    if (u32(cursor.stage) >= u32(Stage::RecordRepresentation)) {
+        return step_record_variants(state, cursor, host, context, active);
+    }
+    while(true){
+        if(cursor.stage==Stage::RecordTypeItem){
+            if(cursor.index==cursor.record.types){cursor.index=0u64;cursor.stage=Stage::RecordConstItem;continue;}
+            cursor.temporary=host.argument(cursor.value.value,cursor.index);
+            if(address_bits(cursor.temporary.value)==0u64){host.failure(context,Site::Root,0u64,Problem::RecordType,0u64);return complete(cursor,host,context,false);}
+            if((cursor.temporary.flags&4)!=0){host.failure(context,Site::Root,0u64,Problem::RecordTile,0u64);return complete(cursor,host,context,false);}
+            cursor.stage=Stage::RecordTypeAfterChild;
+            if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
+            return request(state,cursor,Query::Child,Site::Root,Binding::Representation,0u64);
+        }
+        if(cursor.stage==Stage::RecordTypeAfterChild){
+            cursor.stage=Stage::RecordTypeFamily;
+            if((cursor.temporary.flags&1)!=0){
+                if(host.views(context)){host.failure(context,Site::Root,0u64,Problem::DatasetView,0u64);return complete(cursor,host,context,false);}
+                return request(state,cursor,Query::Dataset,Site::Root,Binding::Representation,0u64);
+            }
+        }
+        if(cursor.stage==Stage::RecordTypeFamily){cursor.stage=Stage::RecordTypeAccepted;return request(state,cursor,Query::Family,Site::Root,Binding::Representation,cursor.index);}
+        if(cursor.stage==Stage::RecordTypeAccepted){
+            if(cursor.scalar==0){host.failure(context,Site::Root,cursor.index,Problem::Family,0u64);return complete(cursor,host,context,false);}
+            host.type_argument(context,cursor.index);cursor.index+=1u64;cursor.stage=Stage::RecordTypeItem;
+        }
+        if(cursor.stage==Stage::RecordConstItem){
+            if(cursor.index<cursor.record.values){
+                Type argument=host.argument(cursor.value.value,cursor.record.types+cursor.index);
+                if(!is_shape(argument)){host.failure(context,Site::Root,0u64,Problem::RecordValue,0u64);return complete(cursor,host,context,false);}
+                cursor.stage=Stage::RecordConstStore;return request(state,cursor,Query::ShapeArgument,Site::Root,Binding::Representation,cursor.record.types+cursor.index);
+            }
+            host.arguments_done(context);
+            if(!enter_type(active,TypeIdentity::Record,host.record_identity(context))){host.failure(context,Site::Root,0u64,Problem::RecordCycle,0u64);return complete(cursor,host,context,false);}
+            if(cursor.record.enumeration!=0){cursor.stage=Stage::RecordRepresentation;return request(state,cursor,Query::Bind,Site::Root,Binding::Representation,0u64);}
+            host.begin_record(context);
+            cursor.index=0u64;
+            cursor.stage=Stage::FieldItem;
+            return step_record_fields(state, cursor, host, context, active);
+        }
+        if(cursor.stage==Stage::RecordConstStore){
+            if(!host.const_domain(context,cursor.index,cursor.scalar)){host.failure(context,Site::Root,cursor.index,Problem::RecordDomain,u64(cursor.scalar));return complete(cursor,host,context,false);}
+            host.const_argument(context,cursor.index,cursor.scalar);cursor.index+=1u64;cursor.stage=Stage::RecordConstItem;
+        }
+    }
+}
+
 extern "C" Request type_step(address state,Host host,address context,address active) on cpu
     requires nonzero(host.failure) requires nonzero(host.builtin)
     requires nonzero(host.unit) requires nonzero(host.view) requires nonzero(host.argument) requires nonzero(host.cleanup)
@@ -35,9 +178,9 @@ extern "C" Request type_step(address state,Host host,address context,address act
     requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
     requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
     requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.unique_variant_name) requires nonzero(host.unique_variant_tag)
+    requires nonzero(host.members) requires nonzero(host.member_name)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
-    requires nonzero(host.unique_field) requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
+    requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
     requires nonzero(host.record_done) requires nonzero(host.stride_accepts)
     requires nonzero(host.set_stride) requires nonzero(host.use_record) requires nonzero(host.facts)
     requires nonzero(host.task) requires nonzero(host.views) {
@@ -198,108 +341,5 @@ extern "C" Request type_step(address state,Host host,address context,address act
         return complete(cursor,host,context,true);
     }
 
-    if(starting){
-        cursor.record=host.record(context);
-        if(cursor.record.ready==0){return complete(cursor,host,context,false);}
-        if(cursor.record.types+cursor.record.values!=cursor.value.arguments){host.failure(context,Site::Root,0u64,Problem::RecordArguments,0u64);return complete(cursor,host,context,false);}
-        cursor.index=0u64;cursor.stage=Stage::RecordTypeItem;
-    }
-    while(true){
-        if(cursor.stage==Stage::RecordTypeItem){
-            if(cursor.index==cursor.record.types){cursor.index=0u64;cursor.stage=Stage::RecordConstItem;continue;}
-            cursor.temporary=host.argument(cursor.value.value,cursor.index);
-            if(address_bits(cursor.temporary.value)==0u64){host.failure(context,Site::Root,0u64,Problem::RecordType,0u64);return complete(cursor,host,context,false);}
-            if((cursor.temporary.flags&4)!=0){host.failure(context,Site::Root,0u64,Problem::RecordTile,0u64);return complete(cursor,host,context,false);}
-            cursor.stage=Stage::RecordTypeAfterChild;
-            if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
-            return request(state,cursor,Query::Child,Site::Root,Binding::Representation,0u64);
-        }
-        if(cursor.stage==Stage::RecordTypeAfterChild){
-            cursor.stage=Stage::RecordTypeFamily;
-            if((cursor.temporary.flags&1)!=0){
-                if(host.views(context)){host.failure(context,Site::Root,0u64,Problem::DatasetView,0u64);return complete(cursor,host,context,false);}
-                return request(state,cursor,Query::Dataset,Site::Root,Binding::Representation,0u64);
-            }
-        }
-        if(cursor.stage==Stage::RecordTypeFamily){cursor.stage=Stage::RecordTypeAccepted;return request(state,cursor,Query::Family,Site::Root,Binding::Representation,cursor.index);}
-        if(cursor.stage==Stage::RecordTypeAccepted){
-            if(cursor.scalar==0){host.failure(context,Site::Root,cursor.index,Problem::Family,0u64);return complete(cursor,host,context,false);}
-            host.type_argument(context,cursor.index);cursor.index+=1u64;cursor.stage=Stage::RecordTypeItem;
-        }
-        if(cursor.stage==Stage::RecordConstItem){
-            if(cursor.index<cursor.record.values){
-                Type argument=host.argument(cursor.value.value,cursor.record.types+cursor.index);
-                if(!is_shape(argument)){host.failure(context,Site::Root,0u64,Problem::RecordValue,0u64);return complete(cursor,host,context,false);}
-                cursor.stage=Stage::RecordConstStore;return request(state,cursor,Query::ShapeArgument,Site::Root,Binding::Representation,cursor.record.types+cursor.index);
-            }
-            host.arguments_done(context);
-            if(!enter_type(active,TypeIdentity::Record,host.record_identity(context))){host.failure(context,Site::Root,0u64,Problem::RecordCycle,0u64);return complete(cursor,host,context,false);}
-            if(cursor.record.enumeration!=0){cursor.stage=Stage::RecordRepresentation;return request(state,cursor,Query::Bind,Site::Root,Binding::Representation,0u64);}
-            host.begin_record(context);cursor.index=0u64;cursor.stage=Stage::FieldItem;
-        }
-        if(cursor.stage==Stage::RecordConstStore){
-            if(!host.const_domain(context,cursor.index,cursor.scalar)){host.failure(context,Site::Root,cursor.index,Problem::RecordDomain,u64(cursor.scalar));return complete(cursor,host,context,false);}
-            host.const_argument(context,cursor.index,cursor.scalar);cursor.index+=1u64;cursor.stage=Stage::RecordConstItem;
-        }
-        if(cursor.stage==Stage::RecordRepresentation){cursor.stage=Stage::RecordRepresentationReady;return request(state,cursor,Query::Child,Site::Record,Binding::Representation,0u64);}
-        if(cursor.stage==Stage::RecordRepresentationReady){
-            Facts actual=host.facts(context);
-            if(actual.numeric==0||actual.components!=1u64||actual.integer==0){host.failure(context,Site::Record,0u64,Problem::EnumScalar,0u64);return complete(cursor,host,context,false);}
-            if(cursor.record.variants==0u64){host.simple_enum(context);leave_type(active,TypeIdentity::Record,host.record_identity(context));return complete(cursor,host,context,true);}
-            if(!word(actual.name,"u32")&&!word(actual.name,"i32")){host.failure(context,Site::Record,0u64,Problem::VariantScalar,0u64);return complete(cursor,host,context,false);}
-            host.begin_variants(context);cursor.index=0u64;cursor.stage=Stage::VariantItem;
-        }
-        if(cursor.stage==Stage::VariantItem){
-            if(cursor.index==cursor.record.variants){
-                if(!host.variants_done(context)){host.failure(context,Site::Record,0u64,Problem::VariantOverflow,0u64);return complete(cursor,host,context,false);}
-                leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
-            }
-            if(!host.unique_variant_name(context,cursor.index)){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateVariantName,0u64);return complete(cursor,host,context,false);}
-            cursor.stage=Stage::VariantTagged;return request(state,cursor,Query::VariantTag,Site::Variant,Binding::Representation,cursor.index);
-        }
-        if(cursor.stage==Stage::VariantTagged){
-            if(!host.unique_variant_tag(context,cursor.scalar)){host.failure(context,Site::Variant,cursor.index,Problem::DuplicateTag,0u64);return complete(cursor,host,context,false);}
-            cursor.stage=Stage::VariantPayload;return request(state,cursor,Query::Bind,Site::Variant,Binding::Variant,cursor.index);
-        }
-        if(cursor.stage==Stage::VariantPayload){
-            if((cursor.temporary.flags&4)!=0){host.failure(context,Site::Variant,cursor.index,Problem::VariantTile,0u64);return complete(cursor,host,context,false);}
-            cursor.stage=Stage::VariantAfterChild;
-            if(plain_void(cursor.temporary,true)){host.unit(context);continue;}
-            return request(state,cursor,Query::Child,Site::Variant,Binding::Representation,cursor.index);
-        }
-        if(cursor.stage==Stage::VariantAfterChild){
-            cursor.stage=Stage::VariantStore;
-            if((cursor.temporary.flags&1)!=0){
-                if(host.views(context)){host.failure(context,Site::Variant,cursor.index,Problem::DatasetView,0u64);return complete(cursor,host,context,false);}
-                return request(state,cursor,Query::Dataset,Site::Variant,Binding::Representation,cursor.index);
-            }
-        }
-        if(cursor.stage==Stage::VariantStore){host.variant(context,cursor.index,cursor.scalar);cursor.index+=1u64;cursor.stage=Stage::VariantItem;}
-        if(cursor.stage==Stage::FieldItem){
-            if(cursor.index<cursor.record.fields){
-                if(!host.unique_field(context,cursor.index)){host.failure(context,Site::Field,cursor.index,Problem::DuplicateField,0u64);return complete(cursor,host,context,false);}
-                cursor.stage=Stage::FieldBound;return request(state,cursor,Query::Bind,Site::Field,Binding::Field,cursor.index);
-            }
-            if(!host.record_done(context)){host.failure(context,Site::Root,0u64,Problem::AlignedOverflow,0u64);return complete(cursor,host,context,false);}
-            if(cursor.record.stride!=0){cursor.stage=Stage::RecordStride;return request(state,cursor,Query::RecordStride,Site::Record,Binding::Representation,0u64);}
-            leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
-        }
-        if(cursor.stage==Stage::FieldBound){
-            if((cursor.temporary.flags&1)!=0){
-                cursor.temporary=host.dataset_field(context);cursor.stage=Stage::FieldCount;
-                return request(state,cursor,Query::Reference,Site::Field,Binding::Representation,cursor.index);
-            }
-            cursor.stage=Stage::FieldStore;return request(state,cursor,Query::Child,Site::Field,Binding::Representation,cursor.index);
-        }
-        if(cursor.stage==Stage::FieldCount){cursor.stage=Stage::FieldReference;return request(state,cursor,Query::FieldCount,Site::Field,Binding::Representation,cursor.index);}
-        if(cursor.stage==Stage::FieldReference){host.reference_dataset(context,cursor.count);cursor.stage=Stage::FieldStore;}
-        if(cursor.stage==Stage::FieldStore){
-            if(!host.field(context,cursor.index)){host.failure(context,Site::Field,cursor.index,Problem::FieldOverflow,0u64);return complete(cursor,host,context,false);}
-            cursor.index+=1u64;cursor.stage=Stage::FieldItem;
-        }
-        if(cursor.stage==Stage::RecordStride){
-            if(!host.stride_accepts(context,cursor.scalar)){host.failure(context,Site::Record,0u64,Problem::Stride,u64(cursor.scalar));return complete(cursor,host,context,false);}
-            host.set_stride(context,cursor.scalar);leave_type(active,TypeIdentity::Record,host.record_identity(context));host.use_record(context);return complete(cursor,host,context,true);
-        }
-    }
+    return step_record(state, cursor, host, context, active, starting);
 }

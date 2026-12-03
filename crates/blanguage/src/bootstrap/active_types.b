@@ -50,3 +50,22 @@ extern "C" void release_types(address active) on cpu {
     }
     fact_tree_clear(active);
 }
+
+struct MemberCell { OrderedNode node; MemberKey key; };
+
+extern "C" i32 compare_member(address left, address right) on cpu {
+    let a = unsafe_position<MemberKey>(left);
+    let b = unsafe_position<MemberKey>(right);
+    if (a.kind != b.kind) { return i32(u32(a.kind)) - i32(u32(b.kind)); }
+    if (a.kind == MemberKind::Name) { return compare_name(a.name, b.name); }
+    return i32(a.tag > b.tag) - i32(a.tag < b.tag);
+}
+
+bool enter_member(address members, MemberKey key) on cpu {
+    let stride = size_of<MemberCell>();
+    let place = ordered_tree_seek(members, stride, address_of(key), c_function(compare_member));
+    if (place.entry != address()) { return false; }
+    let entry = ordered_tree_insert_slot(members, stride, place.parent, place.order);
+    unsafe_position<MemberKey>(entry) = key;
+    return true;
+}

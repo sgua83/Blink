@@ -70,12 +70,11 @@ struct Host {
     cfn<NameBytes,address> record_identity;
     cfn<void,address> simple_enum;
     cfn<void,address> begin_variants;
-    cfn<bool,address,u64> unique_variant_name;
-    cfn<bool,address,u32> unique_variant_tag;
+    cfn<address,address> members;
+    cfn<NameBytes,address,u32,u64> member_name;
     cfn<void,address,u64,u32> variant;
     cfn<bool,address> variants_done;
     cfn<void,address> begin_record;
-    cfn<bool,address,u64> unique_field;
     cfn<Type,address> dataset_field;
     cfn<void,address,Count> reference_dataset;
     cfn<bool,address,u64> field;
@@ -98,9 +97,9 @@ extern "C" Request type_step(address state,Host host,address context,address act
     requires nonzero(host.record) requires nonzero(host.type_argument) requires nonzero(host.const_domain)
     requires nonzero(host.const_argument) requires nonzero(host.arguments_done) requires nonzero(host.record_identity)
     requires nonzero(host.simple_enum) requires nonzero(host.begin_variants)
-    requires nonzero(host.unique_variant_name) requires nonzero(host.unique_variant_tag)
+    requires nonzero(host.members) requires nonzero(host.member_name)
     requires nonzero(host.variant) requires nonzero(host.variants_done) requires nonzero(host.begin_record)
-    requires nonzero(host.unique_field) requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
+    requires nonzero(host.dataset_field) requires nonzero(host.reference_dataset) requires nonzero(host.field)
     requires nonzero(host.record_done) requires nonzero(host.stride_accepts)
     requires nonzero(host.set_stride) requires nonzero(host.use_record) requires nonzero(host.facts)
     requires nonzero(host.task) requires nonzero(host.views);

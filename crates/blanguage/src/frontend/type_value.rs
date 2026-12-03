@@ -1,7 +1,7 @@
 //! B controls ordinary type expansion. This file lends the original World,
 //! declared source and single semantic containers to that query. B returns real
 //! semantic child requests; those World queries run after native stepping returns.
-use super::ActiveTypes;
+use super::{ActiveTypes, active_types::MemberKeys};
 use crate::names::Bytes;
 use crate::{
     Diagnostic, Result, Source, World,
@@ -12,7 +12,6 @@ use crate::{
     syntax,
 };
 use std::{
-    collections::BTreeSet,
     ffi::c_void,
     mem, ptr,
     sync::Arc,
@@ -193,8 +192,7 @@ struct RecordState<'a> {
     ty: Option<Ty>,
     representation: Option<Ty>,
     variants: Vec<ir::Variant>,
-    names: BTreeSet<String>,
-    tags: BTreeSet<u32>,
+    members: MemberKeys,
 }
 struct ReleaseState {
     name: String,
@@ -678,12 +676,11 @@ struct Host {
     record_identity: unsafe extern "C" fn(*mut c_void) -> Bytes,
     simple_enum: unsafe extern "C" fn(*mut c_void) -> (),
     begin_variants: unsafe extern "C" fn(*mut c_void) -> (),
-    unique_variant_name: unsafe extern "C" fn(*mut c_void, u64) -> u32,
-    unique_variant_tag: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+    members: unsafe extern "C" fn(*mut c_void) -> *mut MemberKeys,
+    member_name: unsafe extern "C" fn(*mut c_void, u32, u64) -> Bytes,
     variant: unsafe extern "C" fn(*mut c_void, u64, u32) -> (),
     variants_done: unsafe extern "C" fn(*mut c_void) -> u32,
     begin_record: unsafe extern "C" fn(*mut c_void) -> (),
-    unique_field: unsafe extern "C" fn(*mut c_void, u64) -> u32,
     dataset_field: unsafe extern "C" fn(*mut c_void) -> TypeInfo,
     reference_dataset: unsafe extern "C" fn(*mut c_void, Count) -> (),
     field: unsafe extern "C" fn(*mut c_void, u64) -> u32,
@@ -725,12 +722,11 @@ fn host() -> Host {
         record_identity,
         simple_enum,
         begin_variants,
-        unique_variant_name,
-        unique_variant_tag,
+        members,
+        member_name,
         variant,
         variants_done,
         begin_record,
-        unique_field,
         dataset_field,
         reference_dataset,
         field,
@@ -801,8 +797,7 @@ unsafe extern "C" fn record(raw: *mut c_void) -> RecordInfo {
         ty: None,
         representation: None,
         variants: Vec::new(),
-        names: BTreeSet::new(),
-        tags: BTreeSet::new(),
+        members: MemberKeys::default(),
     });
     info
 }
@@ -863,10 +858,17 @@ unsafe extern "C" fn begin_variants(raw: *mut c_void) {
     let f = unsafe { frame(raw) };
     f.record.as_mut().unwrap().representation = f.current.take();
 }
-unsafe extern "C" fn unique_variant_name(raw: *mut c_void, index: u64) -> u32 {
-    let r = unsafe { frame(raw) }.record.as_mut().unwrap();
-    u32::from(r.names
-        .insert(r.source.variants().at(index as usize).name().to_owned()))
+unsafe extern "C" fn members(raw: *mut c_void) -> *mut MemberKeys {
+    &mut unsafe { frame(raw) }.record.as_mut().unwrap().members
+}
+
+unsafe extern "C" fn member_name(raw: *mut c_void, variant: u32, index: u64) -> Bytes {
+    let source = unsafe { frame(raw) }.record.as_ref().unwrap().source;
+    if variant != 0 {
+        Bytes::new(source.variants().at(index as usize).name())
+    } else {
+        Bytes::new(source.fields().at(index as usize).name())
+    }
 }
 async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
     let r=f.record.as_ref().unwrap();let variant=r.source.variants().at(index as usize);
@@ -875,14 +877,6 @@ async fn variant_tag(f:&mut Frame<'_>,index:u64)->Result<u32> {
         c.source,c.module,c.imports,r.representation.as_ref().unwrap(),&expression,&r.bindings)).await }
 }
 
-unsafe extern "C" fn unique_variant_tag(raw: *mut c_void, tag: u32) -> u32 {
-    u32::from(unsafe { frame(raw) }
-        .record
-        .as_mut()
-        .unwrap()
-        .tags
-        .insert(tag))
-}
 unsafe extern "C" fn variant(raw: *mut c_void, index: u64, tag: u32) {
     let f = unsafe { frame(raw) };
     let r = f.record.as_mut().unwrap();
@@ -925,11 +919,6 @@ unsafe extern "C" fn begin_record(raw: *mut c_void) {
         cleanup: None,
         function: None,
     });
-}
-unsafe extern "C" fn unique_field(raw: *mut c_void, index: u64) -> u32 {
-    let r = unsafe { frame(raw) }.record.as_mut().unwrap();
-    u32::from(r.names
-        .insert(r.source.fields().at(index as usize).name().to_owned()))
 }
 unsafe extern "C" fn dataset_field(raw: *mut c_void) -> TypeInfo {
     let f = unsafe { frame(raw) };
