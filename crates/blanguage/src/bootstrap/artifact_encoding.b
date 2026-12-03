@@ -1,123 +1,6 @@
 module bootstrap.artifact_encoding;
-import bootstrap.spirv_observation;
+import bootstrap.artifact_buffer;
 import blink.text_core;
-
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
-extern "C" void RtlMoveMemory(address destination,address source,usize bytes) on cpu from "KERNEL32.dll";
-
-struct Buffer { address data; u64 length; u64 capacity; bool failed; };
-
-bool reserve(inout Buffer buffer,u64 length) on cpu {
-    if (length <= buffer.capacity) { return true; }
-    u64 capacity = length;
-    if (capacity < 256u64) { capacity = 256u64; }
-    if (buffer.capacity <= 0x7fffffffffffffffu64) {
-        u64 doubled = buffer.capacity * 2u64;
-        if (doubled > capacity) { capacity = doubled; }
-    }
-    handle heap = GetProcessHeap();
-    address data;
-    if (buffer.data == address()) { data = HeapAlloc(heap,0,capacity); }
-    else { data = HeapReAlloc(heap,0,buffer.data,capacity); }
-    if (data == address()) { return false; }
-    buffer.data = data;
-    buffer.capacity = capacity;
-    return true;
-}
-
-extern "C" void append_encoded(address context,address bytes,u64 count) on cpu {
-    if (count == 0u64) { return; }
-    if (unsafe_position<Buffer>(context).failed) { return; }
-    u64 length = unsafe_position<Buffer>(context).length;
-    if (count > 0xffffffffffffffffu64 - length ||
-        !reserve(unsafe_position<Buffer>(context),length + count)) {
-        unsafe_position<Buffer>(context).failed = true;
-        return;
-    }
-    address data = unsafe_position<Buffer>(context).data;
-    RtlMoveMemory(unsafe_address(address_bits(data) + length),bytes,count);
-    unsafe_position<Buffer>(context).length = length + count;
-}
-
-extern "C" void release_artifact_bytes(address data) on cpu {
-    if (data != address()) { HeapFree(GetProcessHeap(),0,data); }
-}
-
-struct SpirvBuffers {
-    Buffer summary;
-    Buffer instructions;
-    Buffer diagnostic;
-    Buffer early;
-};
-
-SpirvBuffers spirv_buffers() on cpu {
-    Buffer empty = Buffer(address(),0u64,0u64,false);
-    return SpirvBuffers(empty,empty,empty,empty);
-}
-
-extern "C" Text view_spirv_buffer(address context) on cpu {
-    let buffer = unsafe_position<Buffer>(context);
-    return Text(buffer.data,buffer.length);
-}
-
-extern "C" void clear_spirv_buffer(address context) on cpu {
-    unsafe_position<Buffer>(context).length = 0u64;
-}
-
-Encoding take_spirv_encoding(ReadOutcome decoded,SpirvBuffers buffers) on cpu {
-    release_artifact_bytes(buffers.instructions.data);
-    release_artifact_bytes(buffers.early.data);
-    if (buffers.summary.failed || buffers.instructions.failed || buffers.diagnostic.failed || buffers.early.failed) {
-        release_artifact_bytes(buffers.summary.data);
-        release_artifact_bytes(buffers.diagnostic.data);
-        return Encoding(EncodedBytes(address(),0u64),0xffffffffffffffffu64,EncodeStatus::NoMemory);
-    }
-    if (decoded.valid) {
-        release_artifact_bytes(buffers.diagnostic.data);
-        return Encoding(EncodedBytes(buffers.summary.data,buffers.summary.length),decoded.word_offset,EncodeStatus::Ready);
-    }
-    release_artifact_bytes(buffers.summary.data);
-    return Encoding(EncodedBytes(buffers.diagnostic.data,buffers.diagnostic.length),decoded.word_offset,EncodeStatus::FormatError);
-}
-
-extern "C" SpirvByteEncoding encode_spirv_bytes(address data,u64 length) on cpu {
-    SpirvBuffers buffers = spirv_buffers();
-    Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
-        address_of(buffers.diagnostic),c_function(append_encoded));
-    BytesOutcome outcome = read_bytes(data,length,host);
-    if (outcome.decoded.valid && !buffers.instructions.failed) {
-        finish(host.summary,Text(buffers.instructions.data,buffers.instructions.length),c_function(append_encoded));
-    }
-    return SpirvByteEncoding(take_spirv_encoding(outcome.decoded,buffers),outcome.partial_word);
-}
-
-extern "C" Encoding encode_spirv(address words,u64 count) on cpu {
-    return encode_spirv_bytes(words,count * 4u64).report;
-}
-
-extern "C" Encoding encode_shader(ShaderView shader) on cpu {
-    SpirvBuffers buffers = spirv_buffers();
-    Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
-        address_of(buffers.diagnostic),c_function(append_encoded));
-    ImageOutput output = ImageOutput(host,address_of(buffers.early),
-        c_function(view_spirv_buffer),c_function(clear_spirv_buffer));
-    ReadOutcome decoded = write_shader(shader,output);
-    return take_spirv_encoding(decoded,buffers);
-}
-
-extern "C" Encoding encode_spirv_image(Text name,u64 count,ImageSource source) on cpu
-    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted) {
-    SpirvBuffers buffers = spirv_buffers();
-    Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
-        address_of(buffers.diagnostic),c_function(append_encoded));
-    ImageOutput output = ImageOutput(host,address_of(buffers.early),
-        c_function(view_spirv_buffer),c_function(clear_spirv_buffer));
-    ReadOutcome decoded = write_image(name,count,source,output);
-    return take_spirv_encoding(decoded,buffers);
-}
 
 void ascii<const N:u32>(ArtifactSink sink,read array<u8,N> bytes) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,address_of(bytes[0]),u64(N));
@@ -191,7 +74,7 @@ void print_scalar(ArtifactSink sink,u32 scalar) on cpu requires nonzero(sink.app
 
 extern "C" RelocationText encode_relocations(address source,u64 count,cfn<RelocationRow,address,u64> row) on cpu
     requires nonzero(row) {
-    Buffer output = Buffer(address(),0u64,0u64,false);
+    ArtifactBuffer output = ArtifactBuffer(address(),0u64,0u64,false);
     ArtifactSink sink = ArtifactSink(address_of(output),c_function(append_encoded));
     u64 index = 0u64;
     while (index < count && !output.failed) {
@@ -640,7 +523,7 @@ extern "C" void write_x64_instruction(X64InstructionView view,u64 ordinal,Artifa
 extern "C" X64Encoding write_x64_instructions(address context,cfn<X64Step,address,ArtifactSink,u64> next,
     u64 ip,u64 bytes,ArtifactSink sink) on cpu requires nonzero(next) requires nonzero(sink.append) {
     // Count is published before the array. Encode the array once, then transfer its bytes.
-    Buffer body = Buffer(address(),0u64,0u64,false);
+    ArtifactBuffer body = ArtifactBuffer(address(),0u64,0u64,false);
     ArtifactSink rows = ArtifactSink(address_of(body),c_function(append_encoded));
     u64 count = 0u64;
     while (!body.failed) {
@@ -991,7 +874,7 @@ void write_pdata_address(ArtifactSink sink,PdataAddress field) on cpu requires n
     ascii(sink,"}");
 }
 
-ModuleImageResult write_function_tables(usize sections,ArtifactSink sink,ModuleImageHost host,inout Buffer work) on cpu
+ModuleImageResult write_function_tables(usize sections,ArtifactSink sink,ModuleImageHost host,inout ArtifactBuffer work) on cpu
     requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation) {
     usize record=0u64;
     usize section_index=0u64;
@@ -1062,7 +945,7 @@ void write_module_relocation(ArtifactSink sink,ImageRelocation row) on cpu requi
     ascii(sink,"}}");
 }
 
-ModuleImageResult write_module_sections(usize sections,ArtifactSink sink,ModuleImageHost host,Buffer spans) on cpu
+ModuleImageResult write_module_sections(usize sections,ArtifactSink sink,ModuleImageHost host,ArtifactBuffer spans) on cpu
     requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation)
     requires nonzero(host.decode) {
     let count=spans.length/size_of<RuntimeFunctionSpan>();
@@ -1107,7 +990,7 @@ ModuleImageResult write_module_sections(usize sections,ArtifactSink sink,ModuleI
 extern "C" ModuleImageResult write_module_image_report(usize sections,ArtifactSink sink,ModuleImageHost host) on cpu
     requires nonzero(sink.append) requires nonzero(host.section) requires nonzero(host.relocation)
     requires nonzero(host.symbol) requires nonzero(host.decode) {
-    Buffer spans=Buffer(address(),0u64,0u64,false);
+    ArtifactBuffer spans=ArtifactBuffer(address(),0u64,0u64,false);
     ascii(sink,"{\"address_basis\":\"section_relative\",\"function_tables\":[");
     let status=write_function_tables(sections,sink,host,spans);
     if(status!=ModuleImageResult::Ready){release_artifact_bytes(spans.data);return status;}

@@ -1,22 +1,6 @@
 module bootstrap.artifact_encoding;
-import bootstrap.spirv_observation;
 
 struct EncodedBytes { address data; u64 length; };
-enum EncodeStatus:u32 { Ready=0; FormatError=1; NoMemory=2; };
-struct Encoding {
-    EncodedBytes bytes;
-    u64 word_offset;
-    EncodeStatus status;
-};
-
-// Ready transfers JSON; FormatError transfers the decoder's reason.
-extern "C" Encoding encode_spirv(address words,u64 count) on cpu;
-struct SpirvByteEncoding { Encoding report; bool partial_word; };
-extern "C" SpirvByteEncoding encode_spirv_bytes(address data,u64 length) on cpu;
-extern "C" Encoding encode_shader(ShaderView shader) on cpu;
-extern "C" Encoding encode_spirv_image(Text name,u64 count,ImageSource source) on cpu
-    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted);
-extern "C" void release_artifact_bytes(address data) on cpu;
 
 enum RelocationKind:u32 { Print=0; External=1; Function=2; };
 struct RelocationRow {

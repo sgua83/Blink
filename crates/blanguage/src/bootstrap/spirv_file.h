@@ -1,6 +1,6 @@
 module bootstrap.spirv_file;
 import bootstrap.ast_storage;
-import bootstrap.artifact_encoding;
+import bootstrap.spirv_reports;
 
 struct FileOutcome {
     Encoding report;

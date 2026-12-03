@@ -105,9 +105,9 @@ unsafe extern "C" fn sorted(shaders: *const c_void, index: u64) -> ShaderView {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.artifact_encoding::encode_shader"]
+    #[link_name = "bootstrap.spirv_reports::encode_shader"]
     fn encode_shader(shader: ShaderView) -> Encoding;
-    #[link_name = "bootstrap.artifact_encoding::encode_spirv_image"]
+    #[link_name = "bootstrap.spirv_reports::encode_spirv_image"]
     fn encode_spirv_image(name: Text, count: u64, source: ImageSource) -> Encoding;
 }
 

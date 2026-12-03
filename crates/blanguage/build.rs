@@ -203,7 +203,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &[
                         "artifact_encoding", "ast_storage", "bindings", "cli", "export_output", "host_sdk",
-                        "metadata", "names", "native_select", "native_resources", "number_text", "path_core", "spirv_observation",
+                        "metadata", "names", "native_select", "native_resources", "number_text", "path_core",
                     ]
                 }
                 "dll_output" => &["bindings", "coff", "type_layout", "object_emit", "unwind", "x64_instruction"],
@@ -221,23 +221,24 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "stack_report" => &["names", "bindings", "combine"],
                 "native_resources" => &["bindings", "coff", "metadata", "names"],
                 "spirv_observation" => &["bindings"],
-                "artifact_encoding" => &["spirv_observation", "bindings", "text_core"],
-                "cpu_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
-                "coff_observation" => &["artifact_encoding", "spirv_observation", "build_digest"],
-                "source_observation" => &["artifact_encoding", "spirv_observation", "build_digest", "text_core"],
-                "source_observation_read" => &["source_observation", "artifact_encoding", "spirv_observation"],
-                "abi_observation" => &["artifact_encoding", "spirv_observation"],
-                "operation_observation" => &["artifact_encoding", "spirv_observation"],
-                "operation_observation_read" => &["operation_observation", "source_observation_read", "source_observation", "artifact_encoding", "spirv_observation"],
-                "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding", "spirv_observation"],
+                "spirv_reports" => &["artifact_buffer", "spirv_observation"],
+                "artifact_encoding" => &["artifact_buffer", "bindings", "text_core"],
+                "cpu_observation" => &["artifact_encoding", "build_digest"],
+                "coff_observation" => &["artifact_encoding", "build_digest"],
+                "source_observation" => &["artifact_encoding", "build_digest", "text_core"],
+                "source_observation_read" => &["source_observation", "artifact_encoding"],
+                "abi_observation" => &["artifact_encoding"],
+                "operation_observation" => &["artifact_encoding"],
+                "operation_observation_read" => &["operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
+                "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "export_output" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
                 }
-                "cli" => &["artifact_encoding", "export_output", "program_description"],
+                "cli" => &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "export_output", "program_description"],
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["artifact_encoding", "spirv_observation", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
+                    &["spirv_observation", "spirv_reports", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
                 }
                 "pe" => &["coff_read", "combine"],
                 "function_body" => &["names", "proof_facts"],
@@ -343,7 +344,9 @@ const MODULES: &[&str] = &[
     "x64_instruction",
     "coloring",
     "spirv_envelope",
+    "artifact_buffer",
     "spirv_observation",
+    "spirv_reports",
     "artifact_encoding",
     "cpu_observation",
     "coff_observation",

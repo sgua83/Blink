@@ -48,19 +48,14 @@ impl Words {
     }
 }
 
-#[repr(C)]
-struct EncodedBytes {
-    data: *mut u8,
-    count: u64,
-}
-
 #[repr(u32)]
 #[allow(dead_code)] // Produced by the Blink encoder.
 enum EncodeStatus { Ready, FormatError, NoMemory }
 
 #[repr(C)]
 pub(super) struct Encoding {
-    bytes: EncodedBytes,
+    data: *mut u8,
+    length: u64,
     word_offset: u64,
     status: EncodeStatus,
 }
@@ -74,18 +69,18 @@ struct FileOutcome {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.artifact_encoding::encode_spirv"]
+    #[link_name = "bootstrap.spirv_reports::encode_spirv"]
     fn encode_spirv(input: *const u32, count: u64) -> Encoding;
     #[link_name = "bootstrap.spirv_file::read_path"]
     fn read_path(path: *const u16, units: usize) -> FileOutcome;
-    #[link_name = "bootstrap.artifact_encoding::release_artifact_bytes"]
+    #[link_name = "bootstrap.artifact_buffer::release_artifact_bytes"]
     fn release_artifact_bytes(data: *mut u8);
 }
 
 impl Encoding {
     fn text(&self) -> String {
-        if self.bytes.count == 0 { return String::new(); }
-        let bytes = unsafe { slice::from_raw_parts(self.bytes.data, self.bytes.count as usize) };
+        if self.length == 0 { return String::new(); }
+        let bytes = unsafe { slice::from_raw_parts(self.data, self.length as usize) };
         // The encoder writes validated UTF-8 or ASCII literals and escapes.
         unsafe { str::from_utf8_unchecked(bytes) }.to_owned()
     }
@@ -107,7 +102,7 @@ impl Encoding {
 
 impl Drop for Encoding {
     fn drop(&mut self) {
-        unsafe { release_artifact_bytes(self.bytes.data) };
+        unsafe { release_artifact_bytes(self.data) };
     }
 }
 

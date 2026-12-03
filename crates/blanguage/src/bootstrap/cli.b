@@ -1,4 +1,6 @@
 module bootstrap.cli;
+import bootstrap.artifact_buffer;
+import bootstrap.spirv_reports;
 import bootstrap.artifact_encoding;
 import bootstrap.export_output;
 import bootstrap.program_description;
@@ -171,16 +173,16 @@ bool export_shader(ExportHost host, ExportSpan stem, ExportSpan words) on cpu
         ExportSpan binary = ExportSpan(words.data,words.length * 4u64);
         if (write_export_bytes(host,name,binary)) {
             export_ascii(name, ".json");
-            ExportSpan json = ExportSpan(encoded.bytes.data,encoded.bytes.length);
+            ExportSpan json = ExportSpan(encoded.data,encoded.length);
             written = write_export_bytes(host,name,json);
         }
     } else if (encoded.status == EncodeStatus::FormatError) {
-        host.spirv_error(host.context,encoded.word_offset,ExportSpan(encoded.bytes.data,encoded.bytes.length));
+        host.spirv_error(host.context,encoded.word_offset,ExportSpan(encoded.data,encoded.length));
     } else {
         array<u8,36> reason = "cannot allocate SPIR-V export buffer";
         host.spirv_error(host.context,encoded.word_offset,ExportSpan(address_of(reason[0]),36u64));
     }
-    release_artifact_bytes(encoded.bytes.data);
+    release_artifact_bytes(encoded.data);
     return written;
 }
 
