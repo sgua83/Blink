@@ -1,26 +1,54 @@
 module bootstrap.native_model;
-enum Kind:u32 {Unit=0;Value=1;Owned=2;Data=3;};
-struct Cursor {u32 phase;u64 index;};
-struct Step<T> {Cursor cursor;T need;};
-enum RebindNeed:u32 {Value=0;Owned=1;OwnedPlace=2;Root=3;Length=4;DataPlace=5;Inspect=6;Aggregate=7;Variant=8;Next=9;Complete=10;};
-struct RebindFacts {Kind kind;u32 variant;u32 present;u64 payloads;};
-enum ValueNeed:u32 {Proof=0;Constant=1;Known=2;Uniform=3;Complete=4;};
-enum TranslateNeed:u32 {Scalar=0;Root=1;Length=2;RootProof=3;LengthProof=4;Residency=5;Prefixes=6;Count=7;Elements=8;Inspect=9;Payload=10;Clear=11;Next=12;Complete=13;};
-struct TranslateFacts {Kind kind;Kind model;u32 present;u32 model_present;u64 payloads;u64 model_payloads;};
-struct Component {u32 word;u32 size;};
-struct ProjectionHost {
- cfn<u64,address> count;
- cfn<Component,address,u64> component;
- cfn<u64,address,u64> reg;
- cfn<void,address,u64> append;
-};
-extern "C" Cursor start() on cpu;
-extern "C" Step<RebindNeed> rebind_step(Cursor state,RebindFacts facts) on cpu;
-extern "C" Step<ValueNeed> value_step(Cursor state,u32 constant) on cpu;
-extern "C" Step<TranslateNeed> translate_step(Cursor state,TranslateFacts facts) on cpu;
-extern "C" void project(address parent,address child,address value,u32 offset,address output,ProjectionHost host) on cpu
- requires nonzero(host.count) requires nonzero(host.component) requires nonzero(host.reg) requires nonzero(host.append);
 
+enum Kind:u32 { Unit=0; Value=1; Owned=2; Data=3; };
+struct ModelView { u64 children; Kind kind; u32 variants; };
+struct RegisterPart {
+    address child;
+    address parent_type;
+    address parent_value;
+    address child_type;
+    u32 offset;
+};
+struct Component { u32 word; u32 size; };
+
+struct RebindHost {
+    cfn<ModelView,address> view;
+    cfn<RegisterPart,address,u64,u32> child;
+    cfn<u64,address> component_count;
+    cfn<Component,address,u64> component;
+    cfn<u64,address,u64> register;
+    cfn<void,address,address> root;
+    cfn<void,address> reset;
+    cfn<void,address,u64,u64> append;
+};
+
+// The original register vector is moved at the root. Descendants receive
+// their mapped registers directly in the model that will consume them.
+extern "C" void rebind_model(address value,address registers,RebindHost host) on cpu
+    requires nonzero(host.view) requires nonzero(host.child) requires nonzero(host.component_count)
+    requires nonzero(host.component) requires nonzero(host.register)
+    requires nonzero(host.root) requires nonzero(host.reset) requires nonzero(host.append);
+
+struct Translation { address bindings; u32 stored; u32 element_residency; };
+enum ValuePart:u32 { Scalar=0; DatasetRoot=1; DatasetLength=2; };
+enum DatasetPart:u32 { OutputProofs=0; Residency=1; Prefixes=2; Count=3; Elements=4; };
+struct Values { address value; address model; };
+struct Children { address value; address model; };
+
+struct TranslateHost {
+    cfn<ModelView,address> view;
+    cfn<Values,address,address,ValuePart> values;
+    cfn<u32,Values,Translation> bind_value;
+    cfn<void,address,u32> finish_value;
+    cfn<void,address,address,Translation,DatasetPart> dataset;
+    cfn<Children,address,address,u64> children;
+    cfn<void,address,u64> clear;
+};
+
+extern "C" void translate_model(address value,address model,Translation context,TranslateHost host) on cpu
+    requires nonzero(host.view) requires nonzero(host.values)
+    requires nonzero(host.bind_value) requires nonzero(host.finish_value)
+    requires nonzero(host.dataset) requires nonzero(host.children) requires nonzero(host.clear);
 enum PublicProjectionPhase:u32 { Describe=0; Normalize=1; };
 struct PublicContractModel {
     address value;
