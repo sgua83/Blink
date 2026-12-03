@@ -363,15 +363,15 @@ type StoreInputDeclaration = unsafe extern "C" fn(*mut c_void, *mut c_void);
 const DECLARATION_BYTES: u32 = std::mem::size_of::<Declaration>() as u32;
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_digest::insert_input_declaration"]
+    #[link_name = "bootstrap.build_dependencies::insert_input_declaration"]
     fn insert_input_declaration(owner: &mut InputDeclarations, bytes: u32, row: *mut c_void,
         order: InputDeclarationOrder, store: StoreInputDeclaration);
-    #[link_name = "bootstrap.build_digest::merge_input_declarations"]
+    #[link_name = "bootstrap.build_dependencies::merge_input_declarations"]
     fn merge_input_declarations(owner: &mut InputDeclarations, source: *const InputDeclarations,
         bytes: u32, consume: u32, order: InputDeclarationOrder, store: StoreInputDeclaration);
-    #[link_name = "bootstrap.build_digest::next_input_declaration"]
+    #[link_name = "bootstrap.build_dependencies::next_input_declaration"]
     fn next_input_declaration(owner: &InputDeclarations, cursor: &mut usize, bytes: u32) -> *const c_void;
-    #[link_name = "bootstrap.build_digest::release_input_declarations"]
+    #[link_name = "bootstrap.build_dependencies::release_input_declarations"]
     fn release_input_declarations(owner: &mut InputDeclarations, bytes: u32,
         release: unsafe extern "C" fn(*mut c_void));
 }
@@ -454,12 +454,12 @@ struct UsedDeclaration<'a> {
 type DeclarationOrder = unsafe extern "C" fn(*const UsedDeclaration<'_>, *const UsedDeclaration<'_>) -> i32;
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_digest::insert_used_declaration"]
+    #[link_name = "bootstrap.build_dependencies::insert_used_declaration"]
     fn insert_used_declaration(owner: &mut UsedDeclarations<'_>, row: UsedDeclaration<'_>, compare: DeclarationOrder);
-    #[link_name = "bootstrap.build_digest::complete_declarations"]
+    #[link_name = "bootstrap.build_dependencies::complete_declarations"]
     fn complete_declarations(owner: &mut UsedDeclarations<'_>, world: *const c_void,
         inputs: unsafe extern "C" fn(*const c_void, *mut c_void, ByteField));
-    #[link_name = "bootstrap.build_digest::next_used_declaration"]
+    #[link_name = "bootstrap.build_dependencies::next_used_declaration"]
     fn next_used_declaration(owner: &UsedDeclarations<'_>, cursor: &mut usize) -> *const Declaration;
     #[link_name = "bootstrap.proof_facts::fact_tree_clear"]
     fn release_used_declarations(owner: &mut UsedDeclarations<'_>);

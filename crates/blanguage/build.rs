@@ -229,7 +229,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["build_schedule", "names", "path_core", "proof_facts"]
                 }
-                "build_digest" => &["text_core", "proof_facts", "declarations", "names", "metadata_read", "coff_read"],
+                "build_digest" => &["text_core"],
+                "build_dependencies" => &["build_digest", "proof_facts", "declarations", "names", "metadata_read", "coff_read"],
                 "stack_report" => &["names", "bindings", "combine"],
                 "native_resources" => &["bindings", "coff", "metadata", "names"],
                 "spirv_observation" => &["bindings"],
@@ -400,6 +401,7 @@ const MODULES: &[&str] = &[
     "build_graph",
     "build_schedule",
     "build_digest",
+    "build_dependencies",
     "view_liveness",
     "relation_order",
     "return_scope",

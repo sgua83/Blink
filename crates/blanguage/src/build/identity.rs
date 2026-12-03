@@ -117,7 +117,7 @@ struct ReferenceEntries {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_digest::dependency_digest"]
+    #[link_name = "bootstrap.build_dependencies::dependency_digest"]
     fn dependency_digest(declaration_count: usize, imported: u32, host: ReferenceHost<'_>,
         entries: ReferenceEntries, output: &mut [u8; 32]);
 }
@@ -276,9 +276,9 @@ struct ObjectReuse {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_digest::matches_dependency_reuse"]
+    #[link_name = "bootstrap.build_dependencies::matches_dependency_reuse"]
     fn matches_dependency_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, expected: &[u8; 32]) -> bool;
-    #[link_name = "bootstrap.build_digest::matches_object_reuse"]
+    #[link_name = "bootstrap.build_dependencies::matches_object_reuse"]
     fn matches_object_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, reuse: ObjectReuse) -> u32;
 }
 
@@ -393,7 +393,7 @@ struct SourceHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.build_digest::capture_sources"]
+    #[link_name = "bootstrap.build_dependencies::capture_sources"]
     fn capture_sources(
         modules: &crate::frontend::declarations::Catalog, root: ByteField, host: SourceHost, exports: u32,
     );
