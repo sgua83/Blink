@@ -29,7 +29,6 @@ struct LinkRequest {
     UnitSpan parent;
     EntryPlan plan;
     LinkBindings bindings;
-    BindingBytes sdk_prefix;
     usize objects;
 };
 enum MsvcFailure:u32 { None=0; InvalidTool=1; InvalidText=2; TextLength=3; TextSystem=4; };

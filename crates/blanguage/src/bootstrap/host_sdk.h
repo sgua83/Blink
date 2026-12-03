@@ -2,6 +2,10 @@ module bootstrap.host_sdk;
 import bootstrap.ast_storage;
 import blink.windows.path_core;
 
+// This prefix is written into installed application objects and interpreted by the linker.
+const u32 SDK_RUNTIME_PREFIX_BYTES = 24;
+const array<u8,SDK_RUNTIME_PREFIX_BYTES> SDK_RUNTIME_PREFIX = "crates/blcompute/native/";
+
 // The original process-heap allocation owns the selected UTF-16 span.
 struct HostWide {
     address data;

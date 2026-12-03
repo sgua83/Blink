@@ -471,12 +471,13 @@ StagedResult stage_inputs(inout StagedInputs staged,MsvcGroup archives,usize obj
     return StagedResult(HostWriteResult(HostWriteKind::Written,0),true);
 }
 
-LinkResult link_selected(LinkSources sources,LinkPaths paths,BindingBytes sdk_prefix,usize objects,HostFilePart resources,LinkHost host) on cpu
+LinkResult link_selected(LinkSources sources,LinkPaths paths,usize objects,HostFilePart resources,LinkHost host) on cpu
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
     LinkResult result=link_result(LinkOutputFailure::Native);
     let nodes=allocate(max(sources.libraries.count,sources.exports.count)*size_of<BindingNode>());
+    let sdk_prefix=SDK_RUNTIME_PREFIX;
     let names=select_msvc_names(sources.libraries.spans,sources.libraries.count,sources.exports.spans,
-        sources.exports.count,sdk_prefix.bytes,sdk_prefix.length,nodes);
+        sources.exports.count,address_of(sdk_prefix[0]),u64(SDK_RUNTIME_PREFIX_BYTES),nodes);
     free(nodes);
     UnitSpan sdk=empty_span();
     if(names.needs_sdk!=0u64){
@@ -542,7 +543,7 @@ LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFi
             let paths=LinkPaths(launch.directory,tools.paths[0],request.path,
                 MsvcGroup(address_of(tools.paths[1]),3u64),launch.identity,
                 dll ? 0u64 : request.plan.stack_reserve,u32(dll));
-            result=link_selected(sources,paths,request.sdk_prefix,request.objects,resources,host);
+            result=link_selected(sources,paths,request.objects,resources,host);
             free(sources.archives.spans);
             free(sources.libraries.spans);
             free(sources.exports.spans);

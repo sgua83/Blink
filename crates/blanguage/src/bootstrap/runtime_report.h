@@ -27,6 +27,6 @@ extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart 
     ReportPart cache,UnitSpan workspace,RuntimeCargoReportHost host,address identity) on cpu
     requires nonzero(host.library) requires nonzero(host.validate) requires nonzero(host.diagnostic);
 
-// Reports and manifest text borrow validated UTF-8. The archive transfers its decoded buffer.
-extern "C" void collect_runtime_libraries(ReportPart first, ReportPart list, address context,
-    cfn<void,address,ReportPart> emit, address identity) on cpu requires nonzero(emit);
+// The caller keeps the installed SDK lease and its root path alive during delivery.
+extern "C" RuntimeArchiveDelivery read_installed_runtime(UnitSpan root,RuntimeCargoReportHost host,address identity) on cpu
+    requires nonzero(host.library) requires nonzero(host.validate);

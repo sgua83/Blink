@@ -505,7 +505,7 @@ ReportPart runtime_native_libraries(ReportPart stderr) on cpu {
     return report_absent();
 }
 
-extern "C" void collect_runtime_libraries(ReportPart first, ReportPart list, address context,
+void collect_runtime_libraries(ReportPart first, ReportPart list, address context,
     cfn<void,address,ReportPart> emit, address identity) on cpu requires nonzero(emit) {
     DigestState state = sha256_start();
     array<u8,21> kind = "BlinkNativeLibraries1";
@@ -568,6 +568,11 @@ RuntimeArchiveDelivery runtime_delivery(RuntimeArchiveStatus status,u32 system) 
         HostPublishResult(HostWriteResult(HostWriteKind::Written,0),0,0));
 }
 
+RuntimeArchiveDelivery runtime_read_failure(StorageError error) on cpu {
+    return RuntimeArchiveDelivery(RuntimeArchiveStatus::Read,0,error,
+        HostPublishResult(HostWriteResult(HostWriteKind::Written,0),0,0));
+}
+
 RuntimeArchiveDelivery publish_runtime_archive(UnitSpan destination,ReportPart cache,UnitSpan workspace,SourceBytes archive) on cpu {
     let existing = runtime_cache_status(destination);
     if (existing == 0) { return runtime_delivery(RuntimeArchiveStatus::Ready,0); }
@@ -615,10 +620,7 @@ RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stde
     let opened = read_host_file(path_bytes.value,path.length / 2u64 - 1u64);
     let artifact = own(opened.bytes.data,release_report_input);
     if (opened.open_status != 0) { return runtime_delivery(RuntimeArchiveStatus::System,opened.open_status); }
-    if (opened.bytes.error.kind != 0) {
-        return RuntimeArchiveDelivery(RuntimeArchiveStatus::Read,0,opened.bytes.error,
-            HostPublishResult(HostWriteResult(HostWriteKind::Written,0),0,0));
-    }
+    if (opened.bytes.error.kind != 0) { return runtime_read_failure(opened.bytes.error); }
 
     let bytes = SourceBytes(artifact.value,opened.bytes.length,opened.bytes.error);
     let shared = runtime_shared_name(cache,bytes);
@@ -655,4 +657,29 @@ extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart 
     }
     host.diagnostic(host.context,stderr);
     return runtime_delivery(RuntimeArchiveStatus::Reported,0);
+}
+
+extern "C" RuntimeArchiveDelivery read_installed_runtime(UnitSpan root,RuntimeCargoReportHost host,address identity) on cpu
+    requires nonzero(host.library) requires nonzero(host.validate) {
+    let prefix = SDK_RUNTIME_PREFIX;
+    let filename = "native-static-libs.txt";
+    array<u16,SDK_RUNTIME_PREFIX_BYTES+22> tail = array<u16,SDK_RUNTIME_PREFIX_BYTES+22>(u16(0));
+    for (index in 0..SDK_RUNTIME_PREFIX_BYTES) {
+        let byte = prefix[index];
+        tail[index] = byte == u8(47) ? u16(92) : u16(byte);
+    }
+    for (index in 0..22) {
+        tail[u32(index)+SDK_RUNTIME_PREFIX_BYTES] = u16(filename[index]);
+    }
+    let manifest = join_owned_path(root,UnitSpan(address_of(tail[0]),u64(SDK_RUNTIME_PREFIX_BYTES)+22u64));
+    if (manifest.status != 0) { return runtime_delivery(RuntimeArchiveStatus::System,manifest.status); }
+    let opened = read_host_file(manifest.name,manifest.units);
+    release_native_path(manifest);
+    let contents = own(opened.bytes.data,release_report_input);
+    if (opened.open_status != 0) { return runtime_delivery(RuntimeArchiveStatus::System,opened.open_status); }
+    if (opened.bytes.error.kind != 0) { return runtime_read_failure(opened.bytes.error); }
+    let list = ReportPart(contents.value,opened.bytes.length);
+    if (host.validate(host.context,list) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
+    collect_runtime_libraries(report_absent(),list,host.context,host.library,identity);
+    return runtime_delivery(RuntimeArchiveStatus::Ready,0);
 }

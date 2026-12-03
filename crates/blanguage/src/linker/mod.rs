@@ -237,7 +237,6 @@ mod windows_output {
         parent: PathUnits,
         plan: EntryPlan,
         bindings: LinkBindings,
-        sdk_prefix: HostFilePart,
         objects: usize,
     }
 
@@ -510,7 +509,7 @@ mod windows_output {
             (binding.header.as_str(), binding.binding.as_str(), binding.prefix.as_str()));
         let request = LinkRequest {
             path: PathUnits::terminated(&path), parent: PathUnits::terminated(&parent),
-            plan, objects: objects.len(), sdk_prefix: crate::object::SDK_RUNTIME.as_bytes().into(),
+            plan, objects: objects.len(),
             bindings: LinkBindings {
                 header: header.as_bytes().into(), rust: rust.as_bytes().into(), prefix: prefix.as_bytes().into(),
             },

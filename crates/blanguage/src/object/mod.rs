@@ -12,7 +12,7 @@ pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
 pub(crate) use archive::{compile as compile_archive, encode_dll_entry, runtime_libraries, EntryArchive, RuntimeCargoRequest, RuntimeLibraries};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(crate) use archive::{InstalledSdk, SDK_RUNTIME};
+pub(crate) use archive::InstalledSdk;
 use crate::native::{NativeCode, NativeSymbol};
 use stack::{Call, Frame};
 use std::{collections::BTreeMap, ffi::c_void, mem, path::Path, ptr, sync::Arc};

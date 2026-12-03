@@ -19,8 +19,6 @@ impl InstalledSdk {
     }
 }
 
-pub(crate) const SDK_RUNTIME: &str = "crates/blcompute/native/";
-
 fn sdk_root(_worker: &crate::compiler::Worker) -> std::io::Result<PathBuf> {
     #[cfg(feature = "installed")]
     { _worker.compiler().with_sdk_input(Path::to_path_buf) }
@@ -102,11 +100,10 @@ unsafe extern "C" {
         succeeded: u32, stdout: ReportPart<'_>, stderr: ReportPart<'_>, cache: ReportPart<'_>,
         workspace: UnitSpan, host: RuntimeCargoReportHost, identity: &mut [u8; 32],
     ) -> RuntimeArchiveDelivery;
-    #[link_name = "bootstrap.runtime_report::collect_runtime_libraries"]
-    fn collect_runtime_libraries(
-        first: ReportPart<'_>, list: ReportPart<'_>, context: *mut std::ffi::c_void,
-        emit: LibraryEmitter, identity: &mut [u8; 32],
-    );
+    #[link_name = "bootstrap.runtime_report::read_installed_runtime"]
+    fn read_installed_runtime(
+        root: UnitSpan, host: RuntimeCargoReportHost, identity: &mut [u8; 32],
+    ) -> RuntimeArchiveDelivery;
 }
 
 pub(crate) struct RuntimeLibraries {
@@ -202,12 +199,11 @@ fn development_runtime(
 pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<RuntimeLibraries> {
     let sdk = sdk_root(worker)?;
     if cfg!(feature = "installed") {
-        let text = FileBytes::read_path(&sdk.join(SDK_RUNTIME).join("native-static-libs.txt"))?;
-        let text = str::from_utf8(&text)?;
+        let root = crate::file_bytes::host_path(&sdk)?;
+        let root = UnitSpan::of(&root[..root.len()-1]);
         return native_libraries(|report, identity| {
-            unsafe { collect_runtime_libraries("".into(), text.into(),
-                report.context(), RuntimeReportOutput::library, identity); }
-            Ok(())
+            let result = unsafe { read_installed_runtime(root, report.host(), identity) };
+            result.into_result(report)
         });
     }
     let sdk_target = sdk.join("target");
