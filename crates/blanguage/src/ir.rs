@@ -1303,21 +1303,6 @@ const SUBGROUP_OPERATIONS: [SubgroupOp; 23] = [
     SubgroupOp::Min, SubgroupOp::Max, SubgroupOp::BitAnd, SubgroupOp::BitOr, SubgroupOp::BitXor,
     SubgroupOp::ExclusiveBitAnd, SubgroupOp::ExclusiveBitOr, SubgroupOp::ExclusiveBitXor,
 ];
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct StageSpan {
-    data: *const c_void,
-    count: usize,
-}
-
-impl StageSpan {
-    const EMPTY: Self = Self { data: std::ptr::null(), count: 0 };
-
-    fn borrow<T>(items: &[T]) -> Self {
-        Self { data: items.as_ptr().cast(), count: items.len() }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct SubgroupFlags {

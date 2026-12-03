@@ -127,38 +127,11 @@ impl PrivateSlot {
     }
 }
 
-#[repr(u32)]
-enum StorageInstruction { Ordinary, Read, Components, Collective, Publish, Barrier, Preserve, Block }
-
-#[repr(C)]
-struct StorageStep {
-    kind: StorageInstruction,
-    byte: u32,
-    tile: usize,
-    bytes: u32,
-    first: StageSpan,
-    second: StageSpan,
-}
-
-#[repr(C)]
-struct StorageTile {
-    storage: u64,
-    owner: usize,
-    start: u32,
-    bytes: u32,
-    components: StageSpan,
-}
-
-#[repr(C)]
-struct StoragePart { byte: u32, bytes: u32 }
-
 #[repr(C)]
 struct StorageHost {
-    stage: *const c_void,
-    step: unsafe extern "C" fn(*const c_void, StageSpan, usize) -> StorageStep,
-    tile: unsafe extern "C" fn(*const c_void, usize) -> StorageTile,
-    component: unsafe extern "C" fn(StageSpan, usize) -> StoragePart,
-    result: unsafe extern "C" fn(*const c_void, StageSpan, usize) -> StoragePart,
+    tiles: dataflow::Span,
+    registers: dataflow::Span,
+    fields: dataflow::RegisterHost,
 }
 
 #[repr(C)]
@@ -189,7 +162,7 @@ struct StorageOutput {
 #[cfg(feature = "compiler")]
 #[repr(C)]
 struct TileUsageInput {
-    code: StageSpan,
+    code: dataflow::Span,
     source: StorageHost,
     layout: StorageLayout,
     first_phase: i64,
@@ -211,78 +184,10 @@ pub(super) struct StorageFacts { pub(super) preserve: u32, pub(super) group_coun
 
 unsafe extern "C" {
     #[link_name = "codec.type_layout::storage_facts"]
-    fn b_storage_facts(code: StageSpan, host: StorageHost, phase: i64, output: StorageOutput) -> StorageFacts;
+    fn b_storage_facts(code: dataflow::Span, host: StorageHost, phase: i64, output: StorageOutput) -> StorageFacts;
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.stage_fusion::collect_tile_usage"]
     fn b_collect_tile_usage(input: TileUsageInput, output: TileUsageOutput) -> TileUsageResult;
-}
-
-unsafe extern "C" fn storage_step(stage: *const c_void, code: StageSpan, index: usize) -> StorageStep {
-    use StorageInstruction::*;
-    let inst = unsafe { &*code.data.cast::<Inst>().add(index) };
-    let mut step = StorageStep {
-        kind: Ordinary, byte: 0, tile: 0, bytes: 0, first: StageSpan::EMPTY, second: StageSpan::EMPTY,
-    };
-    match &inst.kind {
-        InstKind::TileLoad { dst, tile, word, .. } => {
-            step.kind = Read;
-            step.tile = *tile;
-            step.byte = *word;
-            step.bytes = unsafe { &*stage.cast::<Stage>() }.registers[*dst].size();
-        }
-        InstKind::Atomic(Atomic { target: IndexedSource::Tile { tile, .. }, word, scalar, offset: None, .. }) => {
-            step.kind = Read;
-            step.tile = *tile;
-            step.byte = *word;
-            step.bytes = scalar.size();
-        }
-        InstKind::LoadIndexed { source: IndexedSource::Tile { tile, .. }, .. }
-        | InstKind::Atomic(Atomic { target: IndexedSource::Tile { tile, .. }, .. }) => {
-            step.kind = Components;
-            step.tile = *tile;
-        }
-        InstKind::TileCollective(value) => {
-            step.kind = Collective;
-            step.tile = value.tile;
-            step.first = StageSpan::borrow(&value.results);
-        }
-        InstKind::TilePublish(value) => {
-            step.kind = Publish;
-            step.tile = value.tile;
-        }
-        InstKind::TileBarrier => step.kind = Barrier,
-        InstKind::Append(_) | InstKind::Subgroup { .. } => step.kind = Preserve,
-        InstKind::Scope(body) => {
-            step.kind = Block;
-            step.first = StageSpan::borrow(body);
-        }
-        InstKind::If { yes, no, .. } | InstKind::Loop { condition: yes, body: no, .. } => {
-            step.kind = Block;
-            step.first = StageSpan::borrow(yes);
-            step.second = StageSpan::borrow(no);
-        }
-        _ => {}
-    }
-    step
-}
-
-unsafe extern "C" fn storage_tile(stage: *const c_void, index: usize) -> StorageTile {
-    let tile = &unsafe { &*stage.cast::<Stage>() }.tiles[index];
-    let (storage, owner, start) = match tile.shared_word(index, 0) {
-        SharedWord::Input { binding, word } => (0, binding, word),
-        SharedWord::Published { tile, word } => (1, tile, word),
-    };
-    StorageTile { storage, owner, start, bytes: tile.ty.size, components: StageSpan::borrow(&tile.ty.components) }
-}
-
-unsafe extern "C" fn storage_component(components: StageSpan, index: usize) -> StoragePart {
-    let (scalar, byte) = unsafe { *components.data.cast::<(Scalar, u32)>().add(index) };
-    StoragePart { byte, bytes: scalar.size() }
-}
-
-unsafe extern "C" fn storage_result(stage: *const c_void, results: StageSpan, index: usize) -> StoragePart {
-    let (byte, reg) = unsafe { *results.data.cast::<(u32, Reg)>().add(index) };
-    StoragePart { byte, bytes: unsafe { &*stage.cast::<Stage>() }.registers[reg].size() }
 }
 
 unsafe extern "C" fn reserve_tile_groups(storage: *mut c_void, count: usize) -> *mut c_void {
@@ -293,8 +198,9 @@ unsafe extern "C" fn reserve_tile_groups(storage: *mut c_void, count: usize) -> 
 
 fn storage_host(stage: &Stage) -> StorageHost {
     StorageHost {
-        stage: std::ptr::from_ref(stage).cast(), step: storage_step, tile: storage_tile,
-        component: storage_component, result: storage_result,
+        tiles: dataflow::Span::slice(&stage.tiles),
+        registers: dataflow::Span::slice(&stage.registers),
+        fields: dataflow::REGISTER_HOST,
     }
 }
 
@@ -321,7 +227,7 @@ pub(super) fn storage_usage(
     );
     let mut reads = Vec::new();
     let input = TileUsageInput {
-        code: StageSpan::borrow(&stage.code), source: storage_host(stage), layout, first_phase,
+        code: dataflow::Span::slice(&stage.code), source: storage_host(stage), layout, first_phase,
     };
     let output = TileUsageOutput { context: std::ptr::from_mut(&mut reads).cast(), reserve: reserve_tile_reads };
     let result = unsafe { b_collect_tile_usage(input, output) };
@@ -360,7 +266,7 @@ impl Stage {
                 context: std::ptr::from_mut(&mut words).cast(), read,
                 layout: StorageLayout::new(std::ptr::null_mut(), std::ptr::null_mut()),
             };
-            unsafe { b_storage_facts(StageSpan::borrow(&self.code), storage_host(self), -1, output); }
+            unsafe { b_storage_facts(dataflow::Span::slice(&self.code), storage_host(self), -1, output); }
         }
         words
     }

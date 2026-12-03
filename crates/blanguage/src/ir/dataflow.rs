@@ -12,7 +12,7 @@ enum Kind {
     Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor, Words3,
     Component, Stage, Register, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
-    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding,
+    TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding, TileAt,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -376,15 +376,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.c = usize::from(scalar.is_signed());
             view
         }
-        Kind::Tile => {
-            let tile = unsafe { &*node.data.cast::<Tile>() };
-            let mut view = match tile.source {
-                TileSource::Input { binding, word } => {
-                    let mut view = View::tag(0); view.a = binding; view.b = word as usize; view
-                }
-                TileSource::Published => View::tag(1),
-            };
-            view.first = Span::slice(&tile.ty.components); view.c = tile.ty.size as usize; view
+        Kind::Tile => tile_view(unsafe { &*node.data.cast::<Tile>() }),
+        Kind::TileAt => {
+            let selected = unsafe { &*node.data.cast::<SpanIndex>() };
+            let tiles = unsafe { selected.values.as_slice::<Tile>() };
+            tile_view(&tiles[selected.index])
         }
     }
 }
@@ -446,6 +442,21 @@ fn binary_code(op: BinaryOp) -> u32 {
         BinaryOp::And => 13, BinaryOp::Or => 14, BinaryOp::Xor => 15,
         BinaryOp::ShiftLeft => 16, BinaryOp::ShiftRightLogical => 17, BinaryOp::ShiftRightArithmetic => 18,
     }
+}
+
+#[repr(C)]
+struct SpanIndex { values: Span, index: usize }
+
+fn tile_view(tile: &Tile) -> View {
+    let mut view = match tile.source {
+        TileSource::Input { binding, word } => {
+            let mut view = View::tag(0); view.a = binding; view.b = word as usize; view
+        }
+        TileSource::Published => View::tag(1),
+    };
+    view.first = Span::slice(&tile.ty.components);
+    view.c = tile.ty.size as usize;
+    view
 }
 
 fn tile_publication(value: &Publication) -> View {

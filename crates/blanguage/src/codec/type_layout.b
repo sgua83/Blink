@@ -878,6 +878,17 @@ void add_tile_group(inout TileGroupBuffer groups,TileGroup next,StorageLayout la
  groups.count=kept+1u64;
 }
 
+const u32 N_TILE_AT = 44;
+struct SpanIndex { Span values; usize index; };
+struct StorageTile { u64 storage; usize owner; u32 start; u32 bytes; Span components; };
+
+StorageTile storage_tile(StorageHost host, usize index) on cpu
+    requires nonzero(host.fields.ir.inspect) {
+    let tile_index = SpanIndex(host.tiles, index);
+    View tile = host.fields.ir.inspect(Node(address_of(tile_index), N_TILE_AT));
+    return StorageTile(u64(tile.tag), tile.tag == 0 ? tile.a : index, u32(tile.b), u32(tile.c), tile.first);
+}
+
 void shared_parts(StorageTile tile,u32 byte,u32 bytes,i64 phase,StorageOutput output) on cpu
  requires nonzero(output.read) {
  u32 part=0;
@@ -888,54 +899,67 @@ void shared_parts(StorageTile tile,u32 byte,u32 bytes,i64 phase,StorageOutput ou
 }
 
 
-u32 storage_visit(StageSpan code, StorageHost host, i64 first_phase, bool root,
+void storage_components(StorageTile tile, Host host, i64 phase,
     inout TileGroupBuffer groups, StorageOutput output) on cpu
-    requires nonzero(host.step) requires nonzero(host.tile)
-    requires nonzero(host.component) requires nonzero(host.result)
+    requires nonzero(host.inspect) requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
+    usize component = 0u64;
+    while (component < tile.components.count) {
+        View field = host.inspect(Node(span_item(tile.components, component), N_COMPONENT));
+        shared_parts(tile, u32(field.a), u32(field.b), phase, output);
+        component += 1u64;
+    }
+    if (phase >= i64(0)) {
+        u32 first = tile.start / 4;
+        u32 count = u32((u64(tile.bytes) + u64(tile.start % 4) + 3u64) / 4u64);
+        add_tile_group(groups, TileGroup(tile.storage, tile.owner, first, first + count), output.layout);
+    }
+}
+
+u32 storage_visit(Span code, StorageHost host, i64 first_phase, bool root,
+    inout TileGroupBuffer groups, StorageOutput output) on cpu
+    requires nonzero(host.fields.ir.inspect) requires nonzero(host.fields.scalar)
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
     i64 phase = first_phase;
     u32 preserve = 0;
     usize index = 0u64;
     while (index < code.count) {
-        StorageStep step = host.step(host.stage, code, index);
-        if (step.kind == StorageInstruction::Read) {
-            StorageTile tile = host.tile(host.stage, step.tile);
-            shared_parts(tile, step.byte, step.bytes, phase, output);
-        } else if (step.kind == StorageInstruction::Components) {
-            StorageTile tile = host.tile(host.stage, step.tile);
-            usize component = 0u64;
-            while (component < tile.components.count) {
-                StoragePart field = host.component(tile.components, component);
-                shared_parts(tile, field.byte, field.bytes, phase, output);
-                component += 1u64;
+        View inst = host.fields.ir.inspect(Node(span_item(code, index), N_INSTRUCTION));
+        if (inst.tag == OP_TILE_LOAD) {
+            StorageTile tile = storage_tile(host, inst.b);
+            let scalar = host.fields.scalar(host.registers, inst.a);
+            shared_parts(tile, u32(inst.d), scalar.bytes, phase, output);
+        } else if (inst.tag == OP_LOAD_INDEXED || inst.tag == OP_ATOMIC) {
+            View source = host.fields.ir.inspect(inst.left);
+            if (source.tag == INDEXED_TILE) {
+                StorageTile tile = storage_tile(host, source.a);
+                if (inst.tag == OP_ATOMIC && inst.second.count == 0u64) {
+                    shared_parts(tile, u32(inst.a), u32(inst.b), phase, output);
+                } else {
+                    storage_components(tile, host.fields.ir, phase, groups, output);
+                }
             }
-            if (phase >= i64(0)) {
-                u32 first = tile.start / 4;
-                u32 count = u32((u64(tile.bytes) + u64(tile.start % 4) + 3u64) / 4u64);
-                add_tile_group(groups, TileGroup(tile.storage, tile.owner, first, first + count), output.layout);
-            }
-        } else if (step.kind == StorageInstruction::Collective) {
-            StorageTile tile = host.tile(host.stage, step.tile);
+        } else if (inst.tag == OP_TILE_COLLECTIVE) {
+            StorageTile tile = storage_tile(host, inst.a);
             usize result = 0u64;
-            while (result < step.first.count) {
-                StoragePart field = host.result(host.stage, step.first, result);
-                shared_parts(tile, field.byte, field.bytes, root ? phase : -i64(1), output);
+            while (result < inst.first.count) {
+                let scalar = host.fields.scalar(host.registers, span_word(inst.first, result));
+                u32 byte = unsafe_position<u32>(span_item(inst.second, result));
+                shared_parts(tile, byte, scalar.bytes, root ? phase : -i64(1), output);
                 result += 1u64;
             }
-        } else if (step.kind == StorageInstruction::Block) {
-            preserve |= storage_visit(step.first, host, phase, false, groups, output);
-            preserve |= storage_visit(step.second, host, phase, false, groups, output);
-        } else if (step.kind == StorageInstruction::Preserve) {
+        } else if (inst.tag == OP_SCOPE || inst.tag == OP_BRANCH || inst.tag == OP_LOOP_VALUE) {
+            preserve |= storage_visit(inst.first, host, phase, false, groups, output);
+            preserve |= storage_visit(inst.second, host, phase, false, groups, output);
+        } else if (inst.tag == OP_APPEND || inst.tag == OP_SUBGROUP) {
             preserve = 1;
         }
         if (root && phase >= i64(0)) {
-            if (step.kind == StorageInstruction::Publish) {
+            if (inst.tag == OP_TILE_PUBLISH) {
                 address target = unsafe_address(address_bits(output.layout.publication_phases)
-                    + u64(step.tile) * size_of<i64>());
+                    + u64(inst.a) * size_of<i64>());
                 unsafe_position<i64>(target) = phase;
             }
-            if (step.kind == StorageInstruction::Publish || step.kind == StorageInstruction::Collective
-                || step.kind == StorageInstruction::Barrier) {
+            if (inst.tag == OP_TILE_PUBLISH || inst.tag == OP_TILE_COLLECTIVE || inst.tag == OP_TILE_BARRIER) {
                 phase += i64(1);
             }
         }
@@ -944,9 +968,8 @@ u32 storage_visit(StageSpan code, StorageHost host, i64 first_phase, bool root,
     return preserve;
 }
 
-extern "C" StorageFacts storage_facts(StageSpan code, StorageHost host, i64 phase, StorageOutput output) on cpu
-    requires nonzero(host.step) requires nonzero(host.tile)
-    requires nonzero(host.component) requires nonzero(host.result)
+extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, StorageOutput output) on cpu
+    requires nonzero(host.fields.ir.inspect) requires nonzero(host.fields.scalar)
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups) {
     TileGroupBuffer groups = TileGroupBuffer(address(), 0u64, 0u64);
     u32 preserve = storage_visit(code, host, phase, true, groups, output);

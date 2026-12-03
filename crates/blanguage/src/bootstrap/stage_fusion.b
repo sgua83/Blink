@@ -81,8 +81,7 @@ extern "C" void record_tile_read(address owner, u64 storage, usize binding, u32 
 }
 
 extern "C" TileUsageResult collect_tile_usage(TileUsageInput input, TileUsageOutput output) on cpu
-    requires nonzero(input.source.step) requires nonzero(input.source.tile)
-    requires nonzero(input.source.component) requires nonzero(input.source.result)
+    requires nonzero(input.source.fields.ir.inspect) requires nonzero(input.source.fields.scalar)
     requires nonzero(input.layout.reserve_groups) requires nonzero(output.reserve) {
     OrderedTree tree = OrderedTree(address(), 0u64, 0u64, 0u64);
     address owner = address_of(tree);

@@ -172,7 +172,6 @@ struct ExecutionBuffers { usize indirect; usize auxiliary; };
 extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buffers,
     cfn<StageSlots,address,usize> ensures memory(read) stage) on cpu requires nonzero(stage);
 
-struct StageSpan { address data; usize count; };
 extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, RegisterHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
 extern "C" u32 tile_uses(Span code, u32 has_tiles, Host host,
@@ -233,23 +232,10 @@ extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemo
     requires nonzero(source.inspect)
     requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(range_at) requires nonzero(visit);
 
-enum StorageInstruction : u32 { Ordinary = 0; Read = 1; Components = 2; Collective = 3; Publish = 4; Barrier = 5; Preserve = 6; Block = 7; };
-struct StorageStep {
-    StorageInstruction kind;
-    u32 byte;
-    usize tile;
-    u32 bytes;
-    StageSpan first;
-    StageSpan second;
-};
-struct StorageTile { u64 storage; usize owner; u32 start; u32 bytes; StageSpan components; };
-struct StoragePart { u32 byte; u32 bytes; };
 struct StorageHost {
-    address stage;
-    cfn<StorageStep,address,StageSpan,usize> ensures memory(read) step;
-    cfn<StorageTile,address,usize> ensures memory(read) tile;
-    cfn<StoragePart,StageSpan,usize> ensures memory(read) component;
-    cfn<StoragePart,address,StageSpan,usize> ensures memory(read) result;
+    Span tiles;
+    Span registers;
+    RegisterHost fields;
 };
 struct TileGroup { u64 storage; usize owner; u32 first; u32 end; };
 struct StorageLayout {
@@ -263,9 +249,8 @@ struct StorageOutput {
     StorageLayout layout;
 };
 struct StorageFacts { u32 preserve; usize group_count; };
-extern "C" StorageFacts storage_facts(StageSpan code, StorageHost host, i64 phase, StorageOutput output) on cpu
-    requires nonzero(host.step) requires nonzero(host.tile)
-    requires nonzero(host.component) requires nonzero(host.result)
+extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, StorageOutput output) on cpu
+    requires nonzero(host.fields.ir.inspect) requires nonzero(host.fields.scalar)
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups);
 
 // Typed consumers lend the selected plan, input iterator and one output storage to this call.
