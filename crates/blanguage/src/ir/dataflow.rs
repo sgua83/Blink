@@ -591,6 +591,12 @@ pub(crate) struct RegisterHost {
 }
 
 unsafe extern "C" {
+    #[link_name = "codec.type_layout::subgroup_uses"]
+    fn b_stage_subgroup_uses(stage: Node, append_only: u32, host: RegisterHost) -> u32;
+
+    #[link_name = "codec.type_layout::program_subgroup_uses"]
+    fn b_program_subgroup_uses(stages: Span, append_only: u32, host: RegisterHost) -> u32;
+
     #[link_name = "codec.type_layout::float_preserve"]
     fn b_float_preserve(stage: Node, requested: u32, host: RegisterHost) -> u32;
 }
@@ -607,6 +613,14 @@ unsafe extern "C" fn register_facts(registers: Span, index: usize) -> RegisterFa
 }
 
 pub(crate) const REGISTER_HOST: RegisterHost = RegisterHost { ir: HOST, scalar: register_facts };
+pub(super) fn stage_subgroup_uses(stage: &Stage, append_only: bool) -> u32 {
+    unsafe { b_stage_subgroup_uses(Node::of(stage, Kind::Stage), u32::from(append_only), REGISTER_HOST) }
+}
+
+pub(super) fn program_subgroup_uses(stages: &[Stage], append_only: bool) -> u32 {
+    unsafe { b_program_subgroup_uses(Span::slice(stages), u32::from(append_only), REGISTER_HOST) }
+}
+
 pub(super) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
     let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
     unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, REGISTER_HOST) != 0 }

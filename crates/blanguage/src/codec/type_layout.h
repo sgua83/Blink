@@ -173,24 +173,11 @@ extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buff
     cfn<StageSlots,address,usize> ensures memory(read) stage) on cpu requires nonzero(stage);
 
 struct StageSpan { address data; usize count; };
-enum StageInstruction : u32 { Ordinary = 0; Tile = 1; Append = 2; Storage = 3; Collective = 4; Block = 5; Subgroup = 6; };
-// Collective uses operand for the operator and first for the original results.
-// Block uses first and second for the original instruction spans.
-struct StageInstructionFields {
-    StageInstruction kind;
-    u32 operand;
-    usize index;
-    StageSpan first;
-    StageSpan second;
-};
-extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
-    cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
-    cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu
-    requires nonzero(inspect) requires nonzero(scalar_type);
-extern "C" u32 tile_uses(StageSpan code, u32 has_tiles,
-    cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
+extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" u32 tile_uses(Span code, u32 has_tiles, Host host,
     address output, cfn<void,address,usize> include) on cpu
-    requires nonzero(inspect) requires nonzero(include);
+    requires nonzero(host.inspect) requires nonzero(include);
 
 // Operation bits follow the existing SubgroupOp discriminants. The two
 // following bits describe use of Append and non-32-bit subgroup results.
@@ -204,17 +191,10 @@ struct SubgroupFlags {
  u32 shuffle; u32 shuffle_relative; u32 extended_types;
 };
 extern "C" SubgroupFlags subgroup_flags(u32 used) on cpu;
-struct StageSubgroupSource { StageSpan code; address registers; };
-struct StageSubgroupHost {
-    cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect;
-    cfn<BuiltinScalar,address,usize> ensures memory(read) scalar_type;
-};
-extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append_only,
-    StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_type);
-extern "C" u32 program_subgroup_uses(StageSpan stages, u32 append_only,
-    cfn<StageSubgroupSource,StageSpan,usize> ensures memory(read) stage,
-    StageSubgroupHost host) on cpu
-    requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_type);
+extern "C" u32 subgroup_uses(Node source, u32 append_only, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
+extern "C" u32 program_subgroup_uses(Span stages, u32 append_only, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
 
 enum CodeQuery : u32 { FloatOnly=0; Atomics=4; Shader=5; Program=7; };
 struct CodeRequirements { u32 subgroup; u32 atomic64; u32 remaining_floats; };

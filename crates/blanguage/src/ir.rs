@@ -1318,63 +1318,6 @@ impl StageSpan {
     }
 }
 
-#[repr(u32)]
-enum StageInstruction {
-    Ordinary, Tile, Append, Storage, Collective, Block, Subgroup,
-}
-
-// The kind selects the original fields. A collective lends its results in first;
-// a block lends its instruction spans. Operand carries the collective or subgroup opcode.
-#[repr(C)]
-struct StageInstructionFields {
-    kind: StageInstruction,
-    operand: u32,
-    index: usize,
-    first: StageSpan,
-    second: StageSpan,
-}
-
-unsafe extern "C" fn stage_instruction(code: StageSpan, index: usize) -> StageInstructionFields {
-    let inst = unsafe { &*code.data.cast::<Inst>().add(index) };
-    let mut fields = StageInstructionFields {
-        kind: StageInstruction::Ordinary, operand: 0, index: 0,
-        first: StageSpan::EMPTY, second: StageSpan::EMPTY,
-    };
-    match &inst.kind {
-        InstKind::TileLength(_) | InstKind::TileLane(_) | InstKind::TilePublish(_) | InstKind::TileBarrier =>
-            fields.kind = StageInstruction::Tile,
-        InstKind::Append(_) => fields.kind = StageInstruction::Append,
-        InstKind::Subgroup { dst, op, .. } => {
-            fields.kind = StageInstruction::Subgroup;
-            fields.operand = *op as u32;
-            fields.index = *dst;
-        }
-        InstKind::TileLoad { tile, .. }
-        | InstKind::Atomic(Atomic { target: IndexedSource::Tile { tile, .. }, .. })
-        | InstKind::LoadIndexed { source: IndexedSource::Tile { tile, .. }, .. } => {
-            fields.kind = StageInstruction::Storage;
-            fields.index = *tile;
-        }
-        InstKind::TileCollective(collective) => {
-            fields.kind = StageInstruction::Collective;
-            fields.index = collective.tile;
-            fields.operand = collective.op.operator() as u32;
-            fields.first = StageSpan::borrow(&collective.results);
-        }
-        InstKind::Scope(body) => {
-            fields.kind = StageInstruction::Block;
-            fields.first = StageSpan::borrow(body);
-        }
-        InstKind::If { yes, no, .. } | InstKind::Loop { condition: yes, body: no, .. } => {
-            fields.kind = StageInstruction::Block;
-            fields.first = StageSpan::borrow(yes);
-            fields.second = StageSpan::borrow(no);
-        }
-        _ => {}
-    }
-    fields
-}
-
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct SubgroupFlags {
@@ -1476,7 +1419,7 @@ impl Stage {
         ray::result(self, ranges, visit)
     }
     pub fn requires_maximal_reconvergence(&self) -> bool {
-        stage_subgroup_uses(&self.code, true) != 0
+        dataflow::stage_subgroup_uses(self, true) != 0
     }
     pub fn requires_float_preserve(&self, scalar: Scalar) -> bool {
         dataflow::float_preserve(self, scalar)
@@ -1507,7 +1450,7 @@ impl Stage {
         self.tile_workgroup_width().unwrap_or(Self::DEFAULT_WORKGROUP_WIDTH)
     }
     pub fn subgroup_operations(&self) -> BTreeSet<SubgroupOp> {
-        let used = stage_subgroup_uses(&self.code, false);
+        let used = dataflow::stage_subgroup_uses(self, false);
         SUBGROUP_OPERATIONS.into_iter()
             .filter(|operation| (used & (1 << *operation as u32)) != 0)
             .collect()
@@ -1520,53 +1463,11 @@ impl SubgroupCapabilities {
     }
 }
 
-#[repr(C)]
-struct StageSubgroupSource {
-    code: StageSpan,
-    registers: *const c_void,
-}
-
-#[repr(C)]
-struct StageSubgroupHost {
-    inspect: unsafe extern "C" fn(StageSpan, usize) -> StageInstructionFields,
-    scalar_type: unsafe extern "C" fn(*const c_void, usize) -> crate::builtin_types::ScalarCode,
-}
-
-const STAGE_SUBGROUP_HOST: StageSubgroupHost = StageSubgroupHost {
-    inspect: stage_instruction, scalar_type: subgroup_scalar_type,
-};
-
-fn stage_subgroup_uses(code: &[Inst], append_only: bool) -> u32 {
-    let source = StageSubgroupSource { code: StageSpan::borrow(code), registers: std::ptr::null() };
-    unsafe { b_subgroup_uses(source, 0, u32::from(append_only), STAGE_SUBGROUP_HOST) }
-}
-
-fn program_subgroup_uses(stages: &[Stage], append_only: bool) -> u32 {
-    unsafe {
-        b_program_subgroup_uses(StageSpan::borrow(stages), u32::from(append_only),
-            stage_subgroup_source, STAGE_SUBGROUP_HOST)
-    }
-}
-
-unsafe extern "C" fn stage_subgroup_source(stages: StageSpan, index: usize) -> StageSubgroupSource {
-    let stage = unsafe { &*stages.data.cast::<Stage>().add(index) };
-    StageSubgroupSource { code: StageSpan::borrow(&stage.code), registers: stage.registers.as_ptr().cast() }
-}
-
 fn subgroup_flags(used: u32) -> SubgroupCapabilities {
     unsafe { b_subgroup_flags(used).into() }
 }
 
-unsafe extern "C" fn subgroup_scalar_type(registers: *const c_void, result: usize) -> crate::builtin_types::ScalarCode {
-    unsafe { *registers.cast::<Scalar>().add(result) }.into()
-}
-
 unsafe extern "C" {
-    #[link_name = "codec.type_layout::subgroup_uses"]
-    fn b_subgroup_uses(source: StageSubgroupSource, used: u32, append_only: u32, host: StageSubgroupHost) -> u32;
-    #[link_name = "codec.type_layout::program_subgroup_uses"]
-    fn b_program_subgroup_uses(stages: StageSpan, append_only: u32,
-        stage: unsafe extern "C" fn(StageSpan, usize) -> StageSubgroupSource, host: StageSubgroupHost) -> u32;
     #[link_name = "codec.type_layout::subgroup_flags"]
     fn b_subgroup_flags(used: u32) -> SubgroupFlags;
 }
@@ -1644,10 +1545,10 @@ impl Program {
         self.textures.iter().any(|t| t.count.is_some())
     }
     pub fn requires_maximal_reconvergence(&self) -> bool {
-        program_subgroup_uses(&self.stages, true) != 0
+        dataflow::program_subgroup_uses(&self.stages, true) != 0
     }
     pub fn subgroup_capabilities(&self) -> SubgroupCapabilities {
-        subgroup_flags(program_subgroup_uses(&self.stages, false))
+        subgroup_flags(dataflow::program_subgroup_uses(&self.stages, false))
     }
 
     /// 内部设备绑定：集合中间量与间接域参数各有一个必要槽，不占源码参数。

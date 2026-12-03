@@ -88,21 +88,19 @@ extern "C" void describe_cpu_textures(usize count, CpuTextureSource source, addr
     }
 }
 
-extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
-    cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
-    cfn<BuiltinScalar,address,StageSpan,usize> ensures memory(read) scalar_type) on cpu
-    requires nonzero(inspect) requires nonzero(scalar_type) {
+extern "C" u64 tile_scratch_bytes(u32 width, Span code, Span registers, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
     u32 lane_bytes = 0;
     usize at = 0u64;
     while (at < code.count) {
-        StageInstructionFields instruction = inspect(code, at);
-        if (instruction.kind == StageInstruction::Collective) {
+        View instruction = host.ir.inspect(Node(span_item(code, at), N_INSTRUCTION));
+        if (instruction.tag == OP_TILE_COLLECTIVE) {
             u32 bytes = 0;
             usize index = 0u64;
             while (index < instruction.first.count) {
-                u32 size = scalar_storage_bits(u32(scalar_type(registers, instruction.first, index))) / 8;
-                u32 field = ((size + 3) / 4) * 4;
-                bytes = instruction.operand == u32(CollectiveOperation::Sum) ? max(bytes, field) : bytes + field;
+                let scalar = host.scalar(registers, span_word(instruction.first, index));
+                u32 field = ((scalar.bytes + 3) / 4) * 4;
+                bytes = u32(instruction.b) == u32(CollectiveOperation::Sum) ? max(bytes, field) : bytes + field;
                 index += 1u64;
             }
             lane_bytes = max(lane_bytes, bytes);
@@ -110,7 +108,7 @@ extern "C" u64 tile_scratch_bytes(u32 width, StageSpan code, address registers,
         at += 1u64;
     }
     u64 lanes = 1u64;
-    while (lanes < u64(width)) { lanes = lanes * 2u64; }
+    while (lanes < u64(width)) { lanes *= 2u64; }
     return lanes * u64(lane_bytes);
 }
 
@@ -455,29 +453,33 @@ extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buff
     return ExecutionBuffers(buffers + summary, auxiliary);
 }
 
-extern "C" u32 tile_uses(StageSpan code, u32 has_tiles,
-    cfn<StageInstructionFields,StageSpan,usize> ensures memory(read) inspect,
+extern "C" u32 tile_uses(Span code, u32 has_tiles, Host host,
     address output, cfn<void,address,usize> include) on cpu
-    requires nonzero(inspect) requires nonzero(include) {
+    requires nonzero(host.inspect) requires nonzero(include) {
     bool collect = output != address();
     bool found = false;
     usize index = 0u64;
     while (index < code.count) {
-        StageInstructionFields instruction = inspect(code, index);
-        StageInstruction kind = instruction.kind;
-        bool uses = kind == StageInstruction::Tile || kind == StageInstruction::Storage
-            || kind == StageInstruction::Collective || ((kind == StageInstruction::Append || kind == StageInstruction::Subgroup) && has_tiles != 0);
-        if (kind == StageInstruction::Block) {
-            u32 first = tile_uses(instruction.first, has_tiles, inspect, output, include);
+        View instruction = host.inspect(Node(span_item(code, index), N_INSTRUCTION));
+        let kind = instruction.tag;
+        bool uses = kind == OP_TILE_BARRIER || kind == OP_TILE_PUBLISH || kind == OP_TILE_LENGTH || kind == OP_TILE_LANE
+            || ((kind == OP_APPEND || kind == OP_SUBGROUP) && has_tiles != 0);
+        if (kind == OP_TILE_LOAD || kind == OP_TILE_COLLECTIVE) {
+            uses = true;
+            if (collect && (kind == OP_TILE_LOAD || instruction.first.count != 0u64)) {
+                include(output, kind == OP_TILE_LOAD ? instruction.b : instruction.a);
+            }
+        } else if (kind == OP_ATOMIC || kind == OP_LOAD_INDEXED) {
+            View source = host.inspect(instruction.left);
+            uses = source.tag == INDEXED_TILE;
+            if (collect && uses) { include(output, source.a); }
+        } else if (kind == OP_SCOPE || kind == OP_BRANCH || kind == OP_LOOP_VALUE) {
+            u32 first = tile_uses(instruction.first, has_tiles, host, output, include);
             if (first != 0 && !collect) { return 1; }
-            u32 second = tile_uses(instruction.second, has_tiles, inspect, output, include);
+            u32 second = tile_uses(instruction.second, has_tiles, host, output, include);
             uses = first != 0 || second != 0;
         }
         if (uses && !collect) { return 1; }
-        if (collect && (kind == StageInstruction::Storage
-            || (kind == StageInstruction::Collective && instruction.first.count != 0u64))) {
-            include(output, instruction.index);
-        }
         found = found || uses;
         index += 1u64;
     }
@@ -564,13 +566,15 @@ extern "C" u32 float_operation_remaining(View operation,u32 requested,RegisterHo
 const u32 CODE_SUBGROUPS=1;
 const u32 CODE_SUBGROUP_WIDTHS=2;
 const u32 CODE_ATOMICS=4;
+const u32 CODE_APPEND_ONLY=8;
 
 CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registers,RegisterHost host,CodeRequirements initial) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
  CodeRequirements facts=initial;
  usize index=0u64;
  while(index<code.count &&
-       ((Queries&CODE_SUBGROUPS)!=0 || ((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3) || facts.remaining_floats!=0)) {
+       ((Queries&CODE_SUBGROUPS)!=0 || ((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3) ||
+        ((Queries&CODE_APPEND_ONLY)!=0 && (facts.subgroup&SUBGROUP_APPEND)==0) || facts.remaining_floats!=0)) {
   View value=host.ir.inspect(Node(span_item(code,index),N_INSTRUCTION));
   if(value.tag==OP_SCOPE || value.tag==OP_BRANCH || value.tag==OP_LOOP_VALUE) {
    facts=code_requirements_for<Queries>(value.first,registers,host,facts);
@@ -587,6 +591,8 @@ CodeRequirements code_requirements_for<const Queries:u32>(Span code,Span registe
    }
   }else if((Queries&CODE_SUBGROUPS)!=0 && value.tag==OP_APPEND) {
    facts.subgroup|=SUBGROUP_APPEND|APPEND_OPERATIONS;
+  }else if((Queries&CODE_APPEND_ONLY)!=0 && value.tag==OP_APPEND) {
+   facts.subgroup|=SUBGROUP_APPEND;
   }else if((Queries&CODE_ATOMICS)!=0 && facts.atomic64!=3 && value.tag==OP_ATOMIC && value.b==8u64) {
    View target=host.ir.inspect(value.left);
    if(target.tag==0){facts.atomic64|=1;}else if(target.tag==3){facts.atomic64|=2;}
@@ -815,40 +821,30 @@ extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemo
     return result;
 }
 
-extern "C" u32 subgroup_uses(StageSubgroupSource source, u32 initial, u32 append_only,
-    StageSubgroupHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.scalar_type) {
-    u32 used = initial;
+extern "C" u32 subgroup_uses(Node source, u32 append_only, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+    View stage = host.ir.inspect(source);
+    let initial = CodeRequirements(0, 0, 0);
+    if (append_only != 0) {
+        return code_requirements_for<8>(stage.first, stage.second, host, initial).subgroup;
+    }
+    return code_requirements_for<1>(stage.first, stage.second, host, initial).subgroup;
+}
+
+extern "C" u32 program_subgroup_uses(Span stages, u32 append_only, RegisterHost host) on cpu
+    requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
+    CodeRequirements facts = CodeRequirements(0, 0, 0);
     usize index = 0u64;
-    while (index < source.code.count && (append_only == 0 || used == 0)) {
-        StageInstructionFields instruction = host.inspect(source.code, index);
-        if (instruction.kind == StageInstruction::Subgroup && append_only == 0) {
-            used |= 1 << instruction.operand;
-            if (source.registers != address() && (used & SUBGROUP_EXTENDED) == 0
-                && scalar_storage_bits(u32(host.scalar_type(source.registers, instruction.index))) != 32) {
-                used |= SUBGROUP_EXTENDED;
-            }
-        } else if (instruction.kind == StageInstruction::Append) {
-            used |= append_only != 0 ? SUBGROUP_APPEND : APPEND_OPERATIONS;
-        } else if (instruction.kind == StageInstruction::Block) {
-            used = subgroup_uses(StageSubgroupSource(instruction.first, source.registers), used, append_only, host);
-            used = subgroup_uses(StageSubgroupSource(instruction.second, source.registers), used, append_only, host);
+    while (index < stages.count && (append_only == 0 || facts.subgroup == 0)) {
+        View stage = host.ir.inspect(Node(span_item(stages, index), N_STAGE));
+        if (append_only != 0) {
+            facts = code_requirements_for<8>(stage.first, stage.second, host, facts);
+        } else {
+            facts = code_requirements_for<3>(stage.first, stage.second, host, facts);
         }
         index += 1u64;
     }
-    return used;
-}
-
-extern "C" u32 program_subgroup_uses(StageSpan stages, u32 append_only,
-    cfn<StageSubgroupSource,StageSpan,usize> ensures memory(read) stage,
-    StageSubgroupHost host) on cpu
-    requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_type) {
-    u32 used = 0;
-    usize index = 0u64;
-    while (index < stages.count && (append_only == 0 || used == 0)) {
-        used = subgroup_uses(stage(stages, index), used, append_only, host);
-        index += 1u64;
-    }
-    return used;
+    return facts.subgroup;
 }
 
 struct TileGroupBuffer { address data; usize count; usize capacity; };

@@ -426,10 +426,8 @@ impl Stage {
     }
     pub(super) fn tile_scratch_bytes_for(&self, width: u32) -> u64 {
         unsafe {
-            tile_scratch_bytes(
-                width, StageSpan::borrow(&self.code), std::ptr::from_ref(&self.registers).cast(),
-                stage_instruction, scratch_field_type,
-            )
+            tile_scratch_bytes(width, dataflow::Span::slice(&self.code),
+                dataflow::Span::slice(&self.registers), dataflow::REGISTER_HOST)
         }
     }
     #[cfg(feature = "compiler")]
@@ -442,13 +440,12 @@ impl Stage {
 pub(super) fn inspect_tile_uses(code: &[Inst], has_tiles: bool, output: Option<&mut BTreeSet<usize>>) -> bool {
     let output = output.map_or(std::ptr::null_mut(), |set| std::ptr::from_mut(set).cast());
     // Both the original code and the optional set are lent through this synchronous query.
-    unsafe { b_tile_uses(StageSpan::borrow(code), u32::from(has_tiles), stage_instruction, output, include_tile) != 0 }
+    unsafe { b_tile_uses(dataflow::Span::slice(code), u32::from(has_tiles), dataflow::HOST, output, include_tile) != 0 }
 }
 
 unsafe extern "C" {
     #[link_name = "codec.type_layout::tile_uses"]
-    fn b_tile_uses(code: StageSpan, has_tiles: u32,
-        inspect: unsafe extern "C" fn(StageSpan, usize) -> StageInstructionFields, output: *mut c_void,
+    fn b_tile_uses(code: dataflow::Span, has_tiles: u32, host: dataflow::Host, output: *mut c_void,
         include: unsafe extern "C" fn(*mut c_void, usize)) -> u32;
 }
 
@@ -458,17 +455,6 @@ unsafe extern "C" fn include_tile(output: *mut c_void, tile: usize) {
 
 unsafe extern "C" {
     #[link_name = "codec.type_layout::tile_scratch_bytes"]
-    fn tile_scratch_bytes(
-        width: u32, code: StageSpan, registers: *const c_void,
-        inspect: unsafe extern "C" fn(StageSpan, usize) -> StageInstructionFields,
-        scalar_type: unsafe extern "C" fn(*const c_void, StageSpan, usize) -> crate::builtin_types::ScalarCode,
-    ) -> u64;
-}
-
-unsafe extern "C" fn scratch_field_type(
-    registers: *const c_void, results: StageSpan, index: usize,
-) -> crate::builtin_types::ScalarCode {
-    let registers = unsafe { &*registers.cast::<Vec<Scalar>>() };
-    let (_, reg) = unsafe { *results.data.cast::<(u32, Reg)>().add(index) };
-    registers[reg].into()
+    fn tile_scratch_bytes(width: u32, code: dataflow::Span, registers: dataflow::Span,
+        host: dataflow::RegisterHost) -> u64;
 }
