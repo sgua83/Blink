@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn ordered_entry(ordered: Address, index: u64) -> Entry;
     #[link_name = "bootstrap.declarations::release"]
     fn release(catalog: &Catalog, drop_value: unsafe extern "C" fn(Address));
+    #[link_name = "bootstrap.declarations::find_compiled"]
+    fn find_compiled(imports: &Catalog, exports: &Catalog, name: Bytes) -> Address;
     #[link_name = "bootstrap.declarations::resolve_imports"]
     fn resolve(catalog: &Catalog, name: Bytes, module: Bytes, imports: NameRows,
         visible: unsafe extern "C" fn(Address) -> u32) -> Resolution;
@@ -101,6 +103,11 @@ impl<T> Directory<T> {
         if node.is_null() { return None; }
         let row = unsafe { entry(node) };
         Some(unsafe { (row.name.text(), &*row.value.cast::<T>()) })
+    }
+
+    pub(crate) fn compiled<'a>(&'a self, exports: &'a Self, name: &str) -> Option<&'a T> {
+        let value = unsafe { find_compiled(&self.catalog, &exports.catalog, Bytes::new(name)) };
+        unsafe { value.cast::<T>().as_ref() }
     }
 
     pub(crate) fn publish(mut self) -> OrderedDirectory<T> {

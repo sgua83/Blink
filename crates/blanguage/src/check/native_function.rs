@@ -3159,8 +3159,7 @@ pub(crate) async fn compile_module(
                 .filter(|(_, d)| d.module == entry && d.public)
                 .map(|(name, d)| (name.to_owned(), d.execution))
                 .collect()),
-            imports: finalized.imports,
-            exports: finalized.exports,
+            definitions: Arc::new(crate::module::ContractDefinitions::new(finalized.imports, finalized.exports)),
         },
         code: crate::module::ModuleCode { functions, resources },
     })

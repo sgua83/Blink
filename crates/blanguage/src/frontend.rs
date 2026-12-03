@@ -43,7 +43,7 @@ pub(crate) struct Definition {
     pub(crate) module: String,
     pub(crate) imports: Imports,
     pub(crate) public: bool,
-    pub(crate) compiled: Option<Arc<BTreeMap<String, Vec<u8>>>>,
+    pub(crate) compiled: Option<Arc<module::ContractDefinitions>>,
     pub(crate) constant: OnceLock<Arc<EvaluatedConstant>>,
 }
 impl Definition {

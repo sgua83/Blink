@@ -1482,12 +1482,12 @@ unsafe extern "C" fn visit(value: Value, out: *mut String, name: Text, named: u3
         #[cfg(feature = "compiler")]
         List::ModuleImports => {
             let module = unsafe { value.get::<crate::module::Module>() };
-            visit_items(consumer, module.contract.imports.keys(), |name| Value::text(name))
+            visit_items(consumer, module.contract.definitions.imports.keys(), |name| Value::text(name))
         }
         #[cfg(feature = "compiler")]
         List::ModuleExports => {
             let module = unsafe { value.get::<crate::module::Module>() };
-            visit_items(consumer, module.contract.exports.keys(), |name| Value::text(name))
+            visit_items(consumer, module.contract.definitions.exports.keys(), |name| Value::text(name))
         }
     }
 }

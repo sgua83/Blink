@@ -10,6 +10,7 @@ extern "C" Insertion insert(address catalog, NameBytes name, address value) on c
 address find_qualified(address catalog,NameBytes prefix,NameBytes name) on cpu;
 extern "C" address find(address catalog, NameBytes name) on cpu;
 extern "C" Entry entry(address node) on cpu;
+extern "C" address find_compiled(address imports, address exports, NameBytes name) on cpu;
 extern "C" bool seal(address catalog) on cpu;
 extern "C" Entry ordered_entry(address ordered, u64 index) on cpu;
 extern "C" void release(address catalog, cfn<void,address> drop_value) on cpu

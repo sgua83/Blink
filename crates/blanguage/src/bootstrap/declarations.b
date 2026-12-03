@@ -132,6 +132,12 @@ extern "C" address find(address catalog, NameBytes name) on cpu {
 }
 extern "C" Entry entry(address node) on cpu { return unsafe_position<Node>(node).entry; }
 
+extern "C" address find_compiled(address imports, address exports, NameBytes name) on cpu {
+    address node = find(imports, name);
+    if (!present(node)) { node = find(exports, name); }
+    return present(node) ? entry(node).value : address();
+}
+
 address ordered_node(address position) on cpu {
     return unsafe_address(unsafe_position<u64>(position));
 }

@@ -47,7 +47,7 @@ impl Application {
             name: &self.name,
             kind: UnitKind::Application(&self.body),
             functions: &self.functions,
-            imports: &self.imports,
+            imports: Cow::Borrowed(&self.imports),
             resources: self.resources.as_ref(),
         }.compile(worker, libraries)
     }
@@ -61,7 +61,7 @@ pub(crate) enum UnitKind<'a> {
     Module {
         interface: &'a Arc<str>,
         requirements: &'a Arc<BTreeMap<String, crate::execution::Requirement>>,
-        exports: &'a BTreeMap<String, Vec<u8>>,
+        exports: &'a crate::module::ContractTable,
     },
 }
 
@@ -69,7 +69,7 @@ pub(crate) struct Unit<'a> {
     pub(crate) name: &'a str,
     pub(crate) kind: UnitKind<'a>,
     pub(crate) functions: &'a [crate::ir::FunctionBody],
-    pub(crate) imports: &'a BTreeMap<String, Vec<u8>>,
+    pub(crate) imports: Cow<'a, BTreeMap<String, Vec<u8>>>,
     pub(crate) resources: Option<&'a Resources>,
 }
 
@@ -83,7 +83,7 @@ impl Unit<'_> {
         };
         let prefix = resource_prefix(self.name);
         let (ordinary, task_types) = prepare_functions(
-            &prefix, body.as_mut(), self.functions, self.imports, self.resources,
+            &prefix, body.as_mut(), self.functions, &self.imports, self.resources,
         ).map_err(std::io::Error::other)?;
         let mut resource_code = Vec::new();
         let crate::resource::UnitCode { root: main, mut functions, resources } = crate::resource::compile_unit(
@@ -100,9 +100,9 @@ impl Unit<'_> {
         functions.extend(resource_code);
         let emitted = match main {
             Some(main) => object::application_code(
-                main, functions, factory_entry_count, self.imports, &prefix, self.name,
+                main, functions, factory_entry_count, &self.imports, &prefix, self.name,
             ),
-            None => object::module_code(functions, factory_entry_count, self.imports, &prefix),
+            None => object::module_code(functions, factory_entry_count, &self.imports, &prefix),
         }?;
         let symbol = |name: &str, contract| {
             let (section, value) = emitted.positions[name];
@@ -126,7 +126,7 @@ impl Unit<'_> {
         };
         let mut object = Object {
             name: self.name.into(), kind, sections: emitted.sections, stack: emitted.stack,
-            symbols, imports: self.imports.clone(), archive,
+            symbols, imports: self.imports.into_owned(), archive,
         };
         if let Some(factory) = factory {
             factory.emit(&mut object, emitted.factory_entries);

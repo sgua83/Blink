@@ -187,7 +187,7 @@ pub(super) fn prepare_importing(
                     let direct = world.build_declarations.as_ref().unwrap().borrow();
                     let declarations = super::used_declarations(&world, &direct);
                     let imports = identity::references(definitions, imported,
-                        module.contract.imports.keys().map(String::as_str), declarations.iter());
+                        module.contract.definitions.imports.keys(), declarations.iter());
                     let manifest = identity::encode(&source, &imports, None, &declarations);
                     return Ok(ArtifactProduct {
                         value: PreparedObject::Module(Box::new(ModuleEmission {
