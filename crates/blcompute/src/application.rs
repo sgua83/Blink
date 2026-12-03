@@ -122,6 +122,76 @@ pub struct FrameCpuDataMemory {
     pub memory: crate::DatasetMemory,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameBindingIndex {
+    bindings: *const DatasetBinding,
+    order: *const usize,
+    slots: *const usize,
+    count: usize,
+}
+
+#[repr(C)]
+struct FrameBindingParameter {
+    bytes: u32,
+    access: u32,
+}
+
+struct FrameBindingStorage<'a> {
+    parameters: &'a [Buffer],
+    slots: Vec<usize>,
+}
+
+#[repr(C)]
+struct FrameBindingHost {
+    context: *mut std::ffi::c_void,
+    parameter: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> FrameBindingParameter,
+    allocate_slots: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> *mut usize,
+}
+
+#[repr(C)]
+struct FrameBindingPlan {
+    owners: usize,
+    valid: u32,
+}
+
+#[repr(C)]
+struct FrameBindingRange {
+    first: usize,
+    end: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::plan_frame_bindings"]
+    fn plan_frame_bindings(index: FrameBindingIndex, host: FrameBindingHost) -> FrameBindingPlan;
+    #[link_name = "codec.type_layout::frame_binding_owner"]
+    fn frame_binding_owner(index: FrameBindingIndex, start: usize, slot: usize) -> usize;
+    #[link_name = "codec.type_layout::frame_binding_lower"]
+    fn frame_binding_lower(index: FrameBindingIndex, handle: usize) -> usize;
+    #[link_name = "codec.type_layout::frame_binding_upper"]
+    fn frame_binding_upper(index: FrameBindingIndex, first: usize, handle: usize) -> usize;
+    #[link_name = "codec.type_layout::frame_projected_fields"]
+    fn frame_projected_fields(index: FrameBindingIndex, start: usize) -> FrameBindingRange;
+}
+
+unsafe extern "C" fn frame_binding_parameter(
+    context: *mut std::ffi::c_void,
+    index: usize,
+) -> FrameBindingParameter {
+    let storage = unsafe { &*context.cast::<FrameBindingStorage<'_>>() };
+    let parameter = &storage.parameters[index];
+    FrameBindingParameter { bytes: parameter.ty.size, access: parameter.access as u32 }
+}
+
+unsafe extern "C" fn allocate_frame_slots(
+    context: *mut std::ffi::c_void,
+    count: usize,
+) -> *mut usize {
+    let slots = &mut unsafe { &mut *context.cast::<FrameBindingStorage<'_>>() }.slots;
+    slots.reserve_exact(count);
+    slots.as_mut_ptr()
+}
+
 pub(crate) struct FrameArguments<'a> {
     bindings: &'a [DatasetBinding],
     by_handle: Vec<usize>,
@@ -131,52 +201,41 @@ pub(crate) struct FrameArguments<'a> {
 
 impl<'a> FrameArguments<'a> {
     fn new(bindings: &'a [DatasetBinding], parameters: &[Buffer]) -> Result<Self> {
-        use blanguage::ast::Access::{Atomic, Read};
-
-        let mut by_handle: Vec<_> = (0..bindings.len()).collect();
-        // 同一起点的零宽字段先处理，保留原字节边界比较。
-        by_handle.sort_unstable_by_key(|&i| (bindings[i].handle, bindings[i].offset, parameters[i].ty.size));
-        let mut slots = None;
-        for group in by_handle.chunk_by(|&a, &b| bindings[a].handle == bindings[b].handle) {
-            if group.len() == 1 {
-                continue;
-            }
-            let slots = slots.get_or_insert_with(|| (0..bindings.len()).collect::<Vec<_>>());
-            let first = *group.iter().min().unwrap();
-            let (mut read_end, mut atomic_end, mut write_end) = (0u64, 0u64, 0u64);
-            for &i in group {
-                let start = u64::from(bindings[i].offset);
-                let (conflict, end) = match parameters[i].access {
-                    Read => (atomic_end.max(write_end), &mut read_end),
-                    Atomic => (read_end.max(write_end), &mut atomic_end),
-                    _ => (read_end.max(atomic_end).max(write_end), &mut write_end),
-                };
-                if start < conflict {
-                    return Err(error("同一存储重叠区域的重复参数必须同为 read 或同为 atomic"));
-                }
-                *end = (*end).max(start + u64::from(parameters[i].ty.size));
-                slots[i] = first;
-            }
-        }
-
-        // 保留本次已排序的实参索引，供按原句柄查找及归并同一字段。
-        // 只有同根重复时才重编号，紧凑槽按实参首次出现顺序分配。
-        let owner_count = if let Some(slots) = &mut slots {
-            let mut next = 0;
-            for i in 0..slots.len() {
-                let first = slots[i];
-                if first == i {
-                    slots[i] = next;
-                    next += 1;
-                } else {
-                    slots[i] = slots[first];
-                }
-            }
-            next
-        } else {
-            bindings.len()
+        let mut by_handle = Vec::with_capacity(bindings.len());
+        let mut storage = FrameBindingStorage { parameters, slots: Vec::new() };
+        let index = FrameBindingIndex {
+            bindings: bindings.as_ptr(),
+            order: by_handle.as_mut_ptr(),
+            slots: std::ptr::null(),
+            count: bindings.len(),
         };
-        Ok(Self { bindings, by_handle, slots, owner_count })
+        let host = FrameBindingHost {
+            context: (&mut storage as *mut FrameBindingStorage<'_>).cast(),
+            parameter: frame_binding_parameter,
+            allocate_slots: allocate_frame_slots,
+        };
+        let plan = unsafe { plan_frame_bindings(index, host) };
+        if plan.valid == 0 {
+            return Err(error("同一存储重叠区域的重复参数必须同为 read 或同为 atomic"));
+        }
+        // Blink fills every index before returning a valid plan.
+        unsafe { by_handle.set_len(bindings.len()); }
+        let slots = if storage.slots.capacity() != 0 {
+            unsafe { storage.slots.set_len(bindings.len()); }
+            Some(storage.slots)
+        } else {
+            None
+        };
+        Ok(Self { bindings, by_handle, slots, owner_count: plan.owners })
+    }
+
+    fn index(&self) -> FrameBindingIndex {
+        FrameBindingIndex {
+            bindings: self.bindings.as_ptr(),
+            order: self.by_handle.as_ptr(),
+            slots: self.slots.as_ref().map_or(std::ptr::null(), |slots| slots.as_ptr()),
+            count: self.bindings.len(),
+        }
     }
 
     fn slot(&self, binding: usize) -> usize {
@@ -184,25 +243,25 @@ impl<'a> FrameArguments<'a> {
     }
 
     fn selected_handles(&self) -> impl Iterator<Item = usize> + '_ {
-        let mut next = 0;
-        self.bindings.iter().enumerate().filter_map(move |(i, binding)| {
-            (self.slot(i) == next).then(|| {
-                next += 1;
-                binding.handle as usize
-            })
+        let mut start = 0;
+        (0..self.owner_count).map(move |slot| {
+            let argument = unsafe { frame_binding_owner(self.index(), start, slot) };
+            start = argument + 1;
+            self.bindings[argument].handle as usize
         })
     }
 
     pub(crate) fn selected(&self, original: usize) -> Option<usize> {
-        self.by_handle.binary_search_by_key(&original, |&i| self.bindings[i].handle as usize)
-            .ok().map(|i| self.slot(self.by_handle[i]))
+        let first = unsafe { frame_binding_lower(self.index(), original) };
+        let argument = *self.by_handle.get(first)?;
+        (self.bindings[argument].handle as usize == original).then(|| self.slot(argument))
     }
 
     pub(crate) fn for_handle(&self, handle: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
-        let first = self.by_handle.partition_point(|&i| (self.bindings[i].handle as usize) < handle);
-        self.by_handle[first..].iter().map(|&i| (i, &self.bindings[i]))
-            .take_while(move |(_, binding)| binding.handle as usize == handle)
-            .map(|(i, binding)| (i, binding.offset))
+        let index = self.index();
+        let first = unsafe { frame_binding_lower(index, handle) };
+        let end = unsafe { frame_binding_upper(index, first, handle) };
+        self.by_handle[first..end].iter().map(|&i| (i, self.bindings[i].offset))
     }
 
     pub(crate) fn location(&self, i: usize) -> (usize, u32) {
@@ -210,9 +269,12 @@ impl<'a> FrameArguments<'a> {
     }
 
     pub(crate) fn projected_fields(&self) -> impl Iterator<Item = &[usize]> + Clone {
-        self.by_handle
-            .chunk_by(|&a, &b| self.original(a) == self.original(b))
-            .filter(|group| self.bindings[group[0]].offset != 0)
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            let range = unsafe { frame_projected_fields(self.index(), start) };
+            start = range.end;
+            (range.first < range.end).then(|| &self.by_handle[range.first..range.end])
+        })
     }
 
     pub(crate) fn original(&self, i: usize) -> (usize, u32) {

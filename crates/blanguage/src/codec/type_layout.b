@@ -1409,3 +1409,197 @@ extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words
     }
     return 1;
 }
+
+struct FrameBindingEnds { u64 read; u64 atomic; u64 exclusive; };
+
+FrameBinding frame_binding(FrameBindingIndex input, usize index) on cpu {
+    let entry = unsafe_address(address_bits(input.bindings) + index * size_of<FrameBinding>());
+    return unsafe_position<FrameBinding>(entry);
+}
+
+address frame_slot_at(address data, usize index) on cpu {
+    return unsafe_address(address_bits(data) + index * size_of<usize>());
+}
+
+usize frame_ordered_argument(FrameBindingIndex input, usize index) on cpu {
+    return unsafe_position<usize>(frame_slot_at(input.order, index));
+}
+
+FrameBinding frame_ordered_binding(FrameBindingIndex input, usize index) on cpu {
+    return frame_binding(input, frame_ordered_argument(input, index));
+}
+
+u64 frame_binding_key(FrameBindingIndex input, usize argument) on cpu {
+    let binding = frame_binding(input, argument);
+    return (u64(binding.handle) << 32u64) | u64(binding.offset);
+}
+
+void sift_frame_bindings(FrameBindingIndex input, usize first, usize count) on cpu {
+    let argument = frame_ordered_argument(input, first);
+    let key = frame_binding_key(input, argument);
+    usize root = first;
+    while (root < count / 2u64) {
+        usize child = 2u64 * root + 1u64;
+        usize candidate = frame_ordered_argument(input, child);
+        u64 candidate_key = frame_binding_key(input, candidate);
+        if (child + 1u64 < count) {
+            let right = frame_ordered_argument(input, child + 1u64);
+            let right_key = frame_binding_key(input, right);
+            if (candidate_key < right_key) {
+                child += 1u64;
+                candidate = right;
+                candidate_key = right_key;
+            }
+        }
+        if (key >= candidate_key) { break; }
+        unsafe_position<usize>(frame_slot_at(input.order, root)) = candidate;
+        root = child;
+    }
+    unsafe_position<usize>(frame_slot_at(input.order, root)) = argument;
+}
+
+void order_frame_bindings(FrameBindingIndex input) on cpu {
+    usize root = input.count / 2u64;
+    while (root != 0u64) {
+        root -= 1u64;
+        sift_frame_bindings(input, root, input.count);
+    }
+    usize end = input.count;
+    while (end > 1u64) {
+        end -= 1u64;
+        let last = frame_slot_at(input.order, end);
+        let first = frame_ordered_argument(input, 0u64);
+        unsafe_position<usize>(input.order) = unsafe_position<usize>(last);
+        unsafe_position<usize>(last) = first;
+        sift_frame_bindings(input, 0u64, end);
+    }
+}
+
+extern "C" FrameBindingPlan plan_frame_bindings(FrameBindingIndex input, FrameBindingHost host) on cpu
+    requires nonzero(host.parameter) requires nonzero(host.allocate_slots) {
+    usize index = 0u64;
+    while (index < input.count) {
+        unsafe_position<usize>(frame_slot_at(input.order, index)) = index;
+        index += 1u64;
+    }
+    order_frame_bindings(input);
+
+    address slots = address();
+    usize first = 0u64;
+    while (first < input.count) {
+        let handle = frame_ordered_binding(input, first).handle;
+        usize end = first + 1u64;
+        while (end < input.count && frame_ordered_binding(input, end).handle == handle) { end += 1u64; }
+        if (end != first + 1u64) {
+            if (address_bits(slots) == 0u64) {
+                slots = host.allocate_slots(host.context, input.count);
+                index = 0u64;
+                while (index < input.count) {
+                    unsafe_position<usize>(frame_slot_at(slots, index)) = index;
+                    index += 1u64;
+                }
+            }
+
+            let read_access = 1;
+            let atomic_access = 4;
+            FrameBindingEnds ends = FrameBindingEnds(0u64, 0u64, 0u64);
+            usize owner = input.count;
+            index = first;
+            while (index < end) {
+                let start = frame_ordered_binding(input, index).offset;
+                // Empty intervals see the ends from earlier starts. At the same
+                // start they behave as if visited before all nonempty intervals.
+                let earlier = ends;
+                while (index < end && frame_ordered_binding(input, index).offset == start) {
+                    let argument = frame_ordered_argument(input, index);
+                    let parameter = host.parameter(host.context, argument);
+                    let seen = parameter.bytes == 0 ? earlier : ends;
+                    let offset = u64(start);
+                    let stop = offset + u64(parameter.bytes);
+                    if (parameter.access == read_access) {
+                        if (offset < max(seen.atomic, seen.exclusive)) { return FrameBindingPlan(0u64, 0); }
+                        ends.read = max(ends.read, stop);
+                    } else if (parameter.access == atomic_access) {
+                        if (offset < max(seen.read, seen.exclusive)) { return FrameBindingPlan(0u64, 0); }
+                        ends.atomic = max(ends.atomic, stop);
+                    } else {
+                        if (offset < max(max(seen.read, seen.atomic), seen.exclusive)) { return FrameBindingPlan(0u64, 0); }
+                        ends.exclusive = max(ends.exclusive, stop);
+                    }
+                    owner = min(owner, argument);
+                    index += 1u64;
+                }
+            }
+            index = first;
+            while (index < end) {
+                let argument = frame_ordered_argument(input, index);
+                unsafe_position<usize>(frame_slot_at(slots, argument)) = owner;
+                index += 1u64;
+            }
+        }
+        first = end;
+    }
+
+    if (address_bits(slots) == 0u64) { return FrameBindingPlan(input.count, 1); }
+    usize owners = 0u64;
+    index = 0u64;
+    while (index < input.count) {
+        let slot = frame_slot_at(slots, index);
+        let owner = unsafe_position<usize>(slot);
+        if (owner == index) {
+            unsafe_position<usize>(slot) = owners;
+            owners += 1u64;
+        } else {
+            unsafe_position<usize>(slot) = unsafe_position<usize>(frame_slot_at(slots, owner));
+        }
+        index += 1u64;
+    }
+    return FrameBindingPlan(owners, 1);
+}
+
+extern "C" usize frame_binding_owner(FrameBindingIndex input, usize start, usize slot) on cpu {
+    if (address_bits(input.slots) == 0u64) { return start; }
+    usize index = start;
+    while (index < input.count && unsafe_position<usize>(frame_slot_at(input.slots, index)) != slot) {
+        index += 1u64;
+    }
+    return index;
+}
+
+extern "C" usize frame_binding_lower(FrameBindingIndex input, usize handle) on cpu {
+    usize first = 0u64;
+    usize end = input.count;
+    while (first < end) {
+        let middle = first + (end - first) / 2u64;
+        if (u64(frame_ordered_binding(input, middle).handle) < handle) { first = middle + 1u64; }
+        else { end = middle; }
+    }
+    return first;
+}
+
+extern "C" usize frame_binding_upper(FrameBindingIndex input, usize first, usize handle) on cpu {
+    usize begin = first;
+    usize end = input.count;
+    while (begin < end) {
+        let middle = begin + (end - begin) / 2u64;
+        if (u64(frame_ordered_binding(input, middle).handle) <= handle) { begin = middle + 1u64; }
+        else { end = middle; }
+    }
+    return begin;
+}
+
+extern "C" FrameBindingRange frame_projected_fields(FrameBindingIndex input, usize start) on cpu {
+    usize first = start;
+    while (first < input.count) {
+        let key = frame_ordered_binding(input, first);
+        usize end = first + 1u64;
+        while (end < input.count) {
+            let next = frame_ordered_binding(input, end);
+            if (key.handle != next.handle || key.offset != next.offset) { break; }
+            end += 1u64;
+        }
+        if (key.offset != 0) { return FrameBindingRange(first, end); }
+        first = end;
+    }
+    return FrameBindingRange(input.count, input.count);
+}

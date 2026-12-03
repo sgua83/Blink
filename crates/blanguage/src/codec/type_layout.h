@@ -313,3 +313,28 @@ extern "C" ViewBindingStatus require_unbound_dataset_views(ViewRecords records) 
 extern "C" usize dataset_view_source(ViewEdges edges, usize word) on cpu;
 extern "C" u32 encode_dataset_views(ViewEdges edges, usize base, ViewWords words, address context,
     cfn<ViewHeader,address,usize> header) on cpu requires nonzero(header);
+
+struct FrameBinding { u32 handle; u32 offset; };
+struct FrameBindingIndex {
+    address bindings;
+    address order;
+    address slots;
+    usize count;
+};
+struct FrameBindingParameter { u32 bytes; u32 access; };
+struct FrameBindingHost {
+    address context;
+    cfn<FrameBindingParameter,address,usize> ensures memory(read) parameter;
+    cfn<address,address,usize> allocate_slots;
+};
+struct FrameBindingPlan { usize owners; u32 valid; };
+struct FrameBindingRange { usize first; usize end; };
+
+// These indices borrow the Frame's actual bindings. Compact slots are only
+// allocated when multiple arguments use one physical root.
+extern "C" FrameBindingPlan plan_frame_bindings(FrameBindingIndex input, FrameBindingHost host) on cpu
+    requires nonzero(host.parameter) requires nonzero(host.allocate_slots);
+extern "C" usize frame_binding_owner(FrameBindingIndex input, usize start, usize slot) on cpu;
+extern "C" usize frame_binding_lower(FrameBindingIndex input, usize handle) on cpu;
+extern "C" usize frame_binding_upper(FrameBindingIndex input, usize first, usize handle) on cpu;
+extern "C" FrameBindingRange frame_projected_fields(FrameBindingIndex input, usize start) on cpu;
