@@ -60,6 +60,22 @@ pub(super) struct Encoding {
     status: EncodeStatus,
 }
 
+#[doc(hidden)]
+#[repr(C)]
+pub struct SpirvByteEncoding {
+    report: Encoding,
+    partial_word: bool,
+}
+
+impl SpirvByteEncoding {
+    pub fn into_result(self) -> Result<String, Box<dyn Error>> {
+        match self.report.into_result() {
+            Err(error) if self.partial_word => Err(error.reason.into()),
+            result => Ok(result?),
+        }
+    }
+}
+
 #[repr(C)]
 struct FileOutcome {
     report: Encoding,
@@ -120,8 +136,5 @@ pub fn module_json_file(path: &Path) -> Result<String, Box<dyn Error>> {
     if outcome.read_error.kind != 0 {
         return Err(file_bytes::source_read_error(outcome.read_error).into());
     }
-    match outcome.report.into_result() {
-        Err(error) if outcome.partial_word => Err(error.reason.into()),
-        result => Ok(result?),
-    }
+    SpirvByteEncoding { report: outcome.report, partial_word: outcome.partial_word }.into_result()
 }

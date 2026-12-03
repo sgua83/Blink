@@ -2,6 +2,8 @@ module bootstrap.cli;
 import codec.number_text;
 import bootstrap.export_output;
 import bootstrap.artifact_encoding;
+import bootstrap.metadata_read;
+import bootstrap.spirv_reports;
 
 // Argument bytes and the input index array are borrowed for the duration of the call.
 struct CliArgument {
@@ -200,10 +202,12 @@ struct CompileDispatchHost {
     cfn<void,address,CompileError,u64> diagnostic;
     cfn<void,address> version;
     cfn<void,address> help;
-    cfn<void,address,u64> inputs;
+    cfn<void,address,EncodedBytes,ArtifactInput,address> inputs;
     cfn<void,address,CompileCommand> raw_query;
-    cfn<void,address,u64,u64> image;
-    cfn<void,address,u64> spirv;
+    cfn<void,address,ImageExportResult> image;
+    cfn<void,address,u32,u32,u32> artifact_read_error;
+    cfn<void,address,address,u64> append_artifact_report;
+    cfn<void,address,SpirvByteEncoding> spirv;
     cfn<void,address,address,cfn<void,address,address,address>> with_compiler;
     cfn<void,address,address,address> typed_query;
     cfn<void,address,address,address> object;
@@ -212,11 +216,12 @@ struct CompileDispatchHost {
 };
 
 // Arguments and operand storage belong to the caller for the synchronous command.
-extern "C" void run_compile_command(address arguments, u64 count, OperandSink operands, u32 inherited,
+extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands, u32 inherited,
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
     requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
+    requires nonzero(host.artifact_read_error) requires nonzero(host.append_artifact_report)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build);

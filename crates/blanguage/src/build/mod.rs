@@ -571,6 +571,17 @@ enum BuildImageStatus {
     Trailing = 3,
 }
 
+impl BuildImageStatus {
+    fn is_build_image(self) -> Result<bool> {
+        match self {
+            Self::Read => Ok(true),
+            Self::Unsupported => Ok(false),
+            Self::Truncated => Err(io::Error::other("模块接口被截断").into()),
+            Self::Trailing => Err(io::Error::other("模块接口有未消费内容").into()),
+        }
+    }
+}
+
 #[repr(C)]
 struct BuildImage {
     identity: ByteField,
@@ -578,29 +589,68 @@ struct BuildImage {
     status: BuildImageStatus,
 }
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.metadata_read::read_build_image"]
-    fn read_build_image(input: ByteField) -> BuildImage;
+#[doc(hidden)]
+#[repr(C)]
+pub struct ArtifactInput {
+    record: crate::object::CoffBuildInputs,
+    envelope_status: BuildImageStatus,
 }
 
-fn read_envelope(bytes: &[u8]) -> Result<Option<(&[u8], &[u8])>> {
-    let fields = unsafe { read_build_image(bytes.into()) };
-    match fields.status {
-        BuildImageStatus::Read => {
-            // B returns two ranges borrowed from this same input snapshot.
-            let slice = |field: ByteField| unsafe {
-                std::slice::from_raw_parts(field.bytes, field.length)
-            };
-            Ok(Some((slice(fields.identity), slice(fields.image))))
-        }
-        BuildImageStatus::Unsupported => Ok(None),
-        BuildImageStatus::Truncated => Err(std::io::Error::other("模块接口被截断").into()),
-        BuildImageStatus::Trailing => Err(std::io::Error::other("模块接口有未消费内容").into()),
+impl ArtifactInput {
+    unsafe fn manifest(self, bytes: &[u8]) -> Result<&[u8]> {
+        self.envelope_status.is_build_image()?;
+        unsafe { self.record.input(bytes) }
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .ok_or_else(|| "该对象未保存构建输入".into())
+    }
+
+    /// The input record and digest must come from these same artifact bytes.
+    pub unsafe fn report(self, bytes: &[u8], digest: &[u8; 32]) -> Result<String> {
+        input_report(unsafe { self.manifest(bytes)? }, digest)
     }
 }
 
+#[doc(hidden)]
+#[repr(C)]
+pub struct ImageExportResult {
+    envelope_status: BuildImageStatus,
+    write: crate::file_bytes::HostWriteResult,
+    length: usize,
+}
+
+impl ImageExportResult {
+    pub fn into_result(self) -> Result<usize> {
+        if !self.envelope_status.is_build_image()? {
+            return Err("不支持的入口构建映像".into());
+        }
+        self.write.into_result()?;
+        Ok(self.length)
+    }
+}
+
+#[repr(C)]
+struct ImageDestination {
+    data: *const u16,
+    units: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.metadata_read::read_build_image"]
+    fn read_build_image(input: ByteField) -> BuildImage;
+    #[link_name = "bootstrap.metadata_read::read_artifact_input"]
+    fn read_artifact_input(input: ByteField) -> ArtifactInput;
+    #[link_name = "bootstrap.export_output::write_execution_image"]
+    fn write_image_file(input: ByteField, target: ImageDestination) -> ImageExportResult;
+}
+
 fn decode(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
-    read_envelope(bytes)?.ok_or_else(|| "不支持的入口构建映像".into())
+    let fields = unsafe { read_build_image(bytes.into()) };
+    if !fields.status.is_build_image()? {
+        return Err("不支持的入口构建映像".into());
+    }
+    // Both views borrow this unchanged input snapshot.
+    let slice = |field: ByteField| unsafe { std::slice::from_raw_parts(field.bytes, field.length) };
+    Ok((slice(fields.identity), slice(fields.image)))
 }
 
 /// Reads the request and consumed source identities stored in an actual artifact.
@@ -620,20 +670,26 @@ pub fn input_facts_with_sha256(path: &Path) -> Result<(InputFacts, String)> {
 #[doc(hidden)]
 pub fn input_facts_json(path: &Path) -> Result<String> {
     let bytes = FileBytes::read_path(path)?;
-    identity::decode_json(input_manifest(&bytes)?, &hash::digest(&bytes))?
+    input_report(input_manifest(&bytes)?, &hash::digest(&bytes))
+}
+
+fn input_report(manifest: &[u8], digest: &[u8; 32]) -> Result<String> {
+    identity::decode_json(manifest, digest)?
         .ok_or_else(|| MISSING_INPUT_FACTS.into())
 }
 
 const MISSING_INPUT_FACTS: &str = "产物未保存当前结构化构建输入；不能从旧摘要还原";
 
 fn input_manifest(bytes: &[u8]) -> Result<&[u8]> {
-    match read_envelope(bytes)? {
-        Some((identity, _)) => Ok(identity),
-        None => crate::object::ObjectReader::new(bytes)
-            .and_then(|reader| reader.build_inputs())
-            .map_err(|error| std::io::Error::other(error.to_string()))?
-            .ok_or_else(|| "该对象未保存构建输入".into()),
+    unsafe { read_artifact_input(bytes.into()).manifest(bytes) }
+}
+
+#[doc(hidden)]
+pub fn artifact_read_error(open: u32, kind: u32, code: u32) -> io::Error {
+    if open != 0 {
+        return io::Error::from_raw_os_error(open as i32);
     }
+    crate::file_bytes::source_read_error(crate::syntax::wire::StorageError { kind, native_code: code })
 }
 
 fn decode_input_facts(bytes: &[u8]) -> Result<InputFacts> {
@@ -643,21 +699,17 @@ fn decode_input_facts(bytes: &[u8]) -> Result<InputFacts> {
 /// Does not interpret build inputs, recompile, load code, or change the source artifact.
 /// Code trust and execution contracts remain with the resource decoder and runtime.
 pub fn execution_image(path: &Path) -> Result<Vec<u8>> {
-    with_execution_image(path, |image| Ok(image.to_vec()))
+    let bytes = FileBytes::read_path(path)?;
+    Ok(decode(&bytes)?.1.to_vec())
 }
 
 /// Delivers the compiler tool's decoded image to its new output file.
 #[doc(hidden)]
 pub fn write_execution_image(path: &Path, output: &Path) -> Result<usize> {
-    with_execution_image(path, |image| {
-        crate::file_bytes::create_new(output, image)?;
-        Ok(image.len())
-    })
-}
-
-fn with_execution_image<T>(path: &Path, consume: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let bytes = FileBytes::read_path(path)?;
-    consume(decode(&bytes)?.1)
+    let output = crate::file_bytes::host_path(output)?;
+    let target = ImageDestination { data: output.as_ptr(), units: output.len() - 1 };
+    unsafe { write_image_file((&*bytes).into(), target) }.into_result()
 }
 /// 独立执行可只装入产物，不读取B源码或调用编译器后端。
 ///

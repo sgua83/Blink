@@ -8,6 +8,7 @@ mod coff;
 pub(crate) use coff::{CoffError, HostMembers, NativeImports, encode_native, encode_native_with_imports};
 pub(crate) mod stack;
 pub(crate) use coff::Reader as ObjectReader;
+pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
 pub(crate) use archive::{compile as compile_archive, encode_dll_entry, runtime_libraries, EntryArchive, RuntimeCargoRequest, RuntimeLibraries};
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

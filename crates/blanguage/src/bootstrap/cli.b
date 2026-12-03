@@ -2,8 +2,14 @@ module bootstrap.cli;
 import bootstrap.artifact_buffer;
 import bootstrap.spirv_reports;
 import bootstrap.artifact_encoding;
+import bootstrap.ast_storage;
+import bootstrap.build_digest;
 import bootstrap.export_output;
+import bootstrap.host_file;
+import bootstrap.spirv_file;
 import bootstrap.program_description;
+import blink.windows.coff;
+import blink.windows.process_core;
 
 extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
 extern "C" void free(address data) on cpu from "ucrtbase.dll";
@@ -1027,11 +1033,53 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
     return result;
 }
 
-extern "C" void run_compile_command(address arguments, u64 count, OperandSink operands, u32 inherited,
+ImageExportPath artifact_path(address arguments,address paths,u64 index) on cpu {
+    let row = argument_at(arguments,index);
+    let wide = unsafe_position<CommandLineSpan>(unsafe_address(address_bits(paths) + index * size_of<CommandLineSpan>()));
+    return ImageExportPath(OutputDirectory(wide.data,u64(wide.length)),EncodedBytes(row.bytes,row.length),row.text!=0u64);
+}
+
+void run_artifact_command(address arguments,address paths,CompileCommandLine line,CompileDispatchHost host) on cpu
+    requires nonzero(host.inputs) requires nonzero(host.image) requires nonzero(host.spirv)
+    requires nonzero(host.artifact_read_error) requires nonzero(host.append_artifact_report) {
+    let source = artifact_path(arguments,paths,line.source_index);
+    let path = source.native_path;
+    if (line.command == CompileCommand::Spirv) {
+        let result = bootstrap.spirv_file::read_path(path.data,path.length);
+        if (result.open_status != 0 || result.read_error.kind != 0) {
+            host.artifact_read_error(host.context,result.open_status,result.read_error.kind,result.read_error.native_code);
+        } else {
+            host.spirv(host.context,SpirvByteEncoding(result.report,result.partial_word));
+        }
+        return;
+    }
+    let file = read_host_file(path.data,path.length);
+    let bytes = file.bytes;
+    if (file.open_status != 0 || bytes.error.kind != 0) {
+        host.artifact_read_error(host.context,file.open_status,bytes.error.kind,bytes.error.native_code);
+    } else {
+        let artifact = EncodedBytes(bytes.data,bytes.length);
+        if (line.command == CompileCommand::Inputs) {
+            let input = read_artifact_input(ReadBytes(bytes.data,bytes.length));
+            array<u64,4> digest = array<u64,4>(0u64,0u64,0u64,0u64);
+            address fingerprint = address_of(digest[0]);
+            if (input.record.present != 0u64) { sha256(bytes.data,bytes.length,fingerprint); }
+            host.inputs(host.context,artifact,input,fingerprint);
+        } else {
+            let target = artifact_path(arguments,paths,line.output_index);
+            let result = export_execution_image(artifact,source,target,ArtifactSink(host.context,host.append_artifact_report));
+            host.image(host.context,result);
+        }
+    }
+    if (bytes.data != address()) { release_source(bytes.data); }
+}
+
+extern "C" void run_compile_command(address arguments,address paths,u64 count, OperandSink operands, u32 inherited,
     CompileDispatchHost host) on cpu
     requires nonzero(operands.import_path) requires nonzero(operands.instance_name) requires nonzero(operands.processor)
     requires nonzero(host.diagnostic) requires nonzero(host.version) requires nonzero(host.help)
     requires nonzero(host.inputs) requires nonzero(host.raw_query) requires nonzero(host.image)
+    requires nonzero(host.artifact_read_error) requires nonzero(host.append_artifact_report)
     requires nonzero(host.spirv) requires nonzero(host.with_compiler)
     requires nonzero(host.typed_query) requires nonzero(host.object) requires nonzero(host.program_command)
     requires nonzero(host.bootstrap_build) {
@@ -1051,12 +1099,8 @@ extern "C" void run_compile_command(address arguments, u64 count, OperandSink op
     } else if (command == CompileCommand::Inputs || command == CompileCommand::Image || command == CompileCommand::Spirv) {
         if (line.error != CompileError::None) {
             host.diagnostic(host.context, line.error, line.error_index);
-        } else if (command == CompileCommand::Inputs) {
-            host.inputs(host.context, line.source_index);
-        } else if (command == CompileCommand::Image) {
-            host.image(host.context, line.source_index, line.output_index);
         } else {
-            host.spirv(host.context, line.source_index);
+            run_artifact_command(arguments,paths,line,host);
         }
     } else {
         cfn<void,address,address,address> action = host.program_command;

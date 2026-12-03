@@ -14,6 +14,6 @@ mod decode;
 pub use decode::{DecodeError, module_json};
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use decode::module_json_file;
+pub use decode::{SpirvByteEncoding, module_json_file};
 #[cfg(feature = "compiler")]
 mod facts;

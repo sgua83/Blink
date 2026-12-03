@@ -175,11 +175,13 @@ extern "C" NativeArguments read_tool_arguments() on cpu {
     u64 capacity=(units+1u64)/2u64;
     u64 row_bytes=capacity*size_of<CommandArgument>();
     u64 span_bytes=capacity*size_of<CommandLineSpan>();
-    address arguments=HeapAlloc(GetProcessHeap(),0,row_bytes+span_bytes+units*5u64);
+    // Separators make room for each native terminator except the final one.
+    u64 wide_bytes=(units+1u64)*2u64;
+    address arguments=HeapAlloc(GetProcessHeap(),0,row_bytes+span_bytes+wide_bytes+units*3u64);
     if (arguments==address()) { abort(); }
     address spans=argument_at(arguments,row_bytes);
     address wide=argument_at(spans,span_bytes);
-    address bytes=argument_at(wide,units*2u64);
+    address bytes=argument_at(wide,wide_bytes);
     u64 count=0u64;
     while (cursor<line.length) {
         let item=decode_argument<1>(line,cursor,false,wide);
@@ -187,7 +189,9 @@ extern "C" NativeArguments read_tool_arguments() on cpu {
         let argument=encode_argument(span,bytes);
         unsafe_position<CommandLineSpan>(argument_at(spans,count*size_of<CommandLineSpan>()))=span;
         unsafe_position<CommandArgument>(argument_at(arguments,count*size_of<CommandArgument>()))=argument;
-        wide=argument_at(wide,u64(item.length)*2u64);
+        let end=argument_at(wide,u64(item.length)*2u64);
+        unsafe_position<u16>(end)=u16(0);
+        wide=argument_at(end,2u64);
         bytes=argument_at(bytes,argument.length);
         count+=1u64;
         cursor=command_line_skip_space(line,item.next);

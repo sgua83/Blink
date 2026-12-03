@@ -154,7 +154,14 @@ impl ReadError {
 struct ReadRange { bytes: ReadBytes, error: ReadError }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ReadBuild { bytes: ReadBytes, present: u64, error: ReadError }
+pub(crate) struct ReadBuild { bytes: ReadBytes, present: u64, error: ReadError }
+impl ReadBuild {
+    /// The record must come from this same unchanged artifact.
+    pub(crate) unsafe fn input(self, _artifact: &[u8]) -> Result<Option<&[u8]>> {
+        self.error.check()?;
+        Ok(if self.present == 0 { None } else { Some(unsafe { self.bytes.borrowed() }) })
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ReadSymbols { strings: ReadBytes, offset: usize, count: usize, error: ReadError }
@@ -1021,9 +1028,9 @@ impl<'a, Input: AsRef<[u8]> + ?Sized> Reader<'a, Input> {
         Ok(Self { bytes, headers: unsafe { headers.bytes.borrowed() } })
     }
     pub(crate) fn build_inputs(&self) -> Result<Option<&'a [u8]>> {
-        let input = unsafe { read_build_inputs(ReadBytes::new(self.bytes.as_ref()), ReadBytes::new(self.headers)) };
-        input.error.check()?;
-        Ok(if input.present == 0 { None } else { Some(unsafe { input.bytes.borrowed() }) })
+        let bytes = self.bytes.as_ref();
+        let input = unsafe { read_build_inputs(ReadBytes::new(bytes), ReadBytes::new(self.headers)) };
+        unsafe { input.input(bytes) }
     }
     fn metadata_sections(&self, include_runtime: bool) -> Result<(ObjectParts, ReadSymbols)> {
         let mut parts = ObjectParts::default();

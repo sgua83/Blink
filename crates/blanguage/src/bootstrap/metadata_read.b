@@ -314,6 +314,15 @@ extern "C" BuildImage read_build_image(ReadBytes input) on cpu {
     return BuildImage(identity.value,image.value,status);
 }
 
+extern "C" ArtifactInput read_artifact_input(ReadBytes input) on cpu {
+    let image = read_build_image(input);
+    if (image.status == 0) { return ArtifactInput(ReadBuild(image.identity,1u64,0),0); }
+    if (image.status != 1) { return ArtifactInput(ReadBuild(empty(),0u64,0),image.status); }
+    let table = headers(input);
+    if (table.error != 0) { return ArtifactInput(ReadBuild(empty(),0u64,table.error),1); }
+    return ArtifactInput(build_inputs(input,table.bytes),1);
+}
+
 const u32 MANIFEST_ABSENT = 1;
 const u32 MANIFEST_UTF8 = 11;
 const u32 MANIFEST_SELECTION = 12;

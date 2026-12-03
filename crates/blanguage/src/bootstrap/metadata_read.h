@@ -55,6 +55,8 @@ extern "C" MetaRecovery restore_metadata(inout MetaCursor cursor, MetaPrefix fie
 
 struct BuildImage {ReadBytes identity;ReadBytes image;u32 status;};
 extern "C" BuildImage read_build_image(ReadBytes input) on cpu;
+struct ArtifactInput { ReadBuild record; u32 envelope_status; };
+extern "C" ArtifactInput read_artifact_input(ReadBytes input) on cpu;
 
 struct ManifestIdentity {
     ReadBytes path;

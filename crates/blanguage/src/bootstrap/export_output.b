@@ -1,5 +1,7 @@
 module bootstrap.export_output;
 import bootstrap.host_file;
+import bootstrap.metadata_read;
+import blink.windows.coff;
 import blink.windows.path_core;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -36,4 +38,40 @@ extern "C" OutputIo write_export_output(OutputDirectory directory,address name,u
     HostWriteResult written = write_host_output(full.name,full.units,data,bytes);
     release_native_path(full);
     return OutputIo(u32(written.kind),written.status);
+}
+
+void image_report_text<const N:u32>(ArtifactSink report,array<u8,N> text) on cpu
+    requires nonzero(report.append) {
+    report.append(report.context,address_of(text[0]),u64(N));
+}
+
+void image_report_path(ArtifactSink report,ImageExportPath path) on cpu requires nonzero(report.append) {
+    if (path.text) { json_string(report,path.name); }
+    else { image_report_text(report,"null"); }
+}
+
+extern "C" ImageExportResult write_execution_image(EncodedBytes artifact,OutputDirectory target) on cpu {
+    let envelope = read_build_image(ReadBytes(artifact.data,artifact.length));
+    if (envelope.status != 0) { return ImageExportResult(envelope.status,OutputIo(0,0),0u64); }
+    let result = create_host_output(target.data,target.length,envelope.image.bytes,envelope.image.length);
+    return ImageExportResult(0,OutputIo(u32(result.kind),result.status),envelope.image.length);
+}
+
+extern "C" ImageExportResult export_execution_image(EncodedBytes artifact,ImageExportPath source,
+    ImageExportPath target,ArtifactSink report) on cpu requires nonzero(report.append) {
+    let result = write_execution_image(artifact,target.native_path);
+    if (result.envelope_status == 0 && result.write.kind == 0) {
+        image_report_text(report,"{\"kind\":\"execution_image_export\",\"source_path\":");
+        image_report_path(report,source);
+        image_report_text(report,",\"source_path_encoded_bytes\":");
+        json_hex(report,source.name);
+        image_report_text(report,",\"output_path\":");
+        image_report_path(report,target);
+        image_report_text(report,",\"output_path_encoded_bytes\":");
+        json_hex(report,target.name);
+        image_report_text(report,",\"byte_length\":");
+        decimal(report,result.length);
+        image_report_text(report,"}");
+    }
+    return result;
 }

@@ -14,7 +14,7 @@ pub use tool_arguments::{ToolArgument, ToolArguments};
 
 #[cfg(all(feature = "compiler", windows))]
 mod tool_arguments {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, slice};
+    use std::{cell::OnceCell, ffi::OsString, os::windows::ffi::OsStringExt, slice};
 
     #[repr(C)]
     pub struct ToolArgument {
@@ -46,29 +46,33 @@ mod tool_arguments {
 
     pub struct ToolArguments {
         arguments: NativeArguments,
-        values: Vec<OsString>,
+        values: OnceCell<Vec<OsString>>,
     }
 
     impl ToolArguments {
         pub fn read() -> Self {
-            let arguments = unsafe { read_tool_arguments() };
-            let mut result = Self { arguments, values: Vec::new() };
-            if arguments.count != 0 {
-                let spans = unsafe { slice::from_raw_parts(arguments.spans, arguments.count) };
-                result.values = spans.iter().map(|span| {
-                    let units = unsafe { slice::from_raw_parts(span.data, span.length as usize) };
-                    OsString::from_wide(units)
-                }).collect();
-            }
-            result
+            Self { arguments: unsafe { read_tool_arguments() }, values: OnceCell::new() }
         }
 
-        pub fn values(&self) -> &[OsString] { &self.values }
+        pub fn values(&self) -> &[OsString] {
+            self.values.get_or_init(|| {
+                if self.arguments.count == 0 { return Vec::new(); }
+                let spans = unsafe { slice::from_raw_parts(self.arguments.spans, self.arguments.count) };
+                spans.iter().map(|span| {
+                    let units = unsafe { slice::from_raw_parts(span.data, span.length as usize) };
+                    OsString::from_wide(units)
+                }).collect()
+            })
+        }
 
         pub fn native(&self) -> &[ToolArgument] {
             if self.arguments.count == 0 { return &[]; }
             unsafe { slice::from_raw_parts(self.arguments.rows, self.arguments.count) }
         }
+
+        /// The native UTF-16 spans borrow the same argument owner as the encoded rows.
+        #[doc(hidden)]
+        pub fn native_paths(&self) -> *const std::ffi::c_void { self.arguments.spans.cast() }
     }
 
     impl Drop for ToolArguments {

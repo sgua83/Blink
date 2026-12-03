@@ -15,7 +15,7 @@ extern "C" CommandLineSizes blink_process_arguments_size(CommandLineSpan line) o
 extern "C" void blink_process_arguments_write(CommandLineSpan line,CommandLineSizes sizes,
     address units,address ranges) on cpu;
 
-// The tool owns its argument rows and their UTF-16 and WTF-8 spans together.
+// The tool owns its rows and both encodings. Each UTF-16 span has a trailing NUL outside its length.
 struct CommandArgument { address bytes; u64 length; u64 text; };
 struct NativeArguments { address rows; address spans; u64 count; };
 extern "C" NativeArguments read_tool_arguments() on cpu;

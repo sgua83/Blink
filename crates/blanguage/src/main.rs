@@ -1,7 +1,4 @@
-mod input_facts;
 mod image_export;
-mod json;
-mod text;
 
 use std::{ffi::{OsStr, OsString, c_void}, io::{Read, Write}, num::NonZeroUsize, os::windows::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, process::ExitCode};
 
@@ -112,10 +109,12 @@ struct CompileDispatchHost {
     diagnostic: unsafe extern "C-unwind" fn(*mut c_void, CompileError, usize),
     version: unsafe extern "C-unwind" fn(*mut c_void),
     help: unsafe extern "C-unwind" fn(*mut c_void),
-    inputs: unsafe extern "C-unwind" fn(*mut c_void, usize),
+    inputs: unsafe extern "C-unwind" fn(*mut c_void, QueryBytes, blanguage::build::ArtifactInput, &[u8; 32]),
     raw_query: unsafe extern "C-unwind" fn(*mut c_void, CompileCommand),
-    image: unsafe extern "C-unwind" fn(*mut c_void, usize, usize),
-    spirv: unsafe extern "C-unwind" fn(*mut c_void, usize),
+    image: unsafe extern "C-unwind" fn(*mut c_void, blanguage::build::ImageExportResult),
+    artifact_read_error: unsafe extern "C-unwind" fn(*mut c_void, u32, u32, u32),
+    append_artifact_report: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+    spirv: unsafe extern "C-unwind" fn(*mut c_void, blanguage::spirv::SpirvByteEncoding),
     with_compiler: unsafe extern "C-unwind" fn(*mut c_void, &CompileCommandLine, CompilerAction),
     typed_query: CompilerAction,
     object: CompilerAction,
@@ -127,6 +126,7 @@ unsafe extern "C-unwind" {
     #[link_name = "bootstrap.cli::run_compile_command"]
     fn run_compile_command(
         arguments: *const Argument,
+        paths: *const c_void,
         count: usize,
         operands: OperandSink,
         inherited: u32,
@@ -223,20 +223,19 @@ fn main() -> ExitCode {
 }
 
 struct CompileInvocation<'a> {
-    args: &'a [OsString],
-    arguments: &'a [Argument],
+    args: &'a ToolArguments,
     operands: &'a mut Operands,
     result: CommandResult,
+    artifact_report: String,
 }
 
 fn run() -> CommandResult {
     let tool_args = ToolArguments::read();
-    let args = tool_args.values();
     let arguments = tool_args.native();
     let inherited = std::env::var_os(worker_protocol::BOOTSTRAP_JOBSERVER).as_deref() == Some(OsStr::new("1"));
     let mut operands = Operands::default();
     let mut invocation = CompileInvocation {
-        args, arguments, operands: &mut operands, result: Ok(()),
+        args: &tool_args, operands: &mut operands, result: Ok(()), artifact_report: String::new(),
     };
     let host = CompileDispatchHost {
         context: std::ptr::from_mut(&mut invocation).cast(),
@@ -246,6 +245,8 @@ fn run() -> CommandResult {
         inputs: command_inputs,
         raw_query: command_raw_query,
         image: command_image,
+        artifact_read_error,
+        append_artifact_report,
         spirv: command_spirv,
         with_compiler: with_compiler,
         typed_query: command_typed_query,
@@ -254,13 +255,20 @@ fn run() -> CommandResult {
         bootstrap_build: command_bootstrap_build,
     };
     // B parses into the original operands before synchronously using the invocation.
-    unsafe { run_compile_command(arguments.as_ptr(), arguments.len(), invocation.operands.sink(), u32::from(inherited), host); }
-    invocation.result
+    unsafe {
+        run_compile_command(arguments.as_ptr(), tool_args.native_paths(), arguments.len(),
+            invocation.operands.sink(), u32::from(inherited), host);
+    }
+    invocation.result?;
+    if !invocation.artifact_report.is_empty() {
+        println!("{}", invocation.artifact_report);
+    }
+    Ok(())
 }
 
 unsafe extern "C-unwind" fn command_diagnostic(context: *mut c_void, error: CompileError, index: usize) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = Err(error.message(invocation.args, index));
+    invocation.result = Err(error.message(invocation.args.values(), index));
 }
 
 unsafe extern "C-unwind" fn command_version(_: *mut c_void) {
@@ -272,20 +280,38 @@ unsafe extern "C-unwind" fn command_help(_: *mut c_void) {
     println!("{}", worker_protocol::BOOTSTRAP_JOBSERVER_HELP);
 }
 
-unsafe extern "C-unwind" fn command_inputs(context: *mut c_void, source: usize) {
+unsafe extern "C-unwind" fn command_inputs(
+    context: *mut c_void,
+    artifact: QueryBytes,
+    manifest: blanguage::build::ArtifactInput,
+    digest: &[u8; 32],
+) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = input_facts::print(Path::new(&invocation.args[source]));
+    let bytes = unsafe { std::slice::from_raw_parts(artifact.data, artifact.length) };
+    invocation.result = unsafe { manifest.report(bytes, digest) }
+        .map(|report| invocation.artifact_report = report)
+        .map_err(|error| error as Box<dyn std::error::Error>);
 }
 
-unsafe extern "C-unwind" fn command_image(context: *mut c_void, source: usize, output: usize) {
+unsafe extern "C-unwind" fn command_image(context: *mut c_void, result: blanguage::build::ImageExportResult) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = image_export::export(Path::new(&invocation.args[source]), Path::new(&invocation.args[output]));
+    invocation.result = result.into_result().map(|_| ())
+        .map_err(|error| error as Box<dyn std::error::Error>);
 }
 
-unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, source: usize) {
+unsafe extern "C-unwind" fn artifact_read_error(context: *mut c_void, open: u32, kind: u32, code: u32) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = blanguage::spirv::module_json_file(Path::new(&invocation.args[source]))
-        .map(|facts| println!("{facts}"));
+    invocation.result = Err(blanguage::build::artifact_read_error(open, kind, code).into());
+}
+
+unsafe extern "C" fn append_artifact_report(context: *mut c_void, bytes: *const u8, length: usize) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    unsafe { append_query(std::ptr::from_mut(&mut invocation.artifact_report).cast(), bytes, length); }
+}
+
+unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, report: blanguage::spirv::SpirvByteEncoding) {
+    let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
+    invocation.result = report.into_result().map(|facts| invocation.artifact_report = facts);
 }
 
 unsafe extern "C-unwind" fn with_compiler(context: *mut c_void, line: &CompileCommandLine, action: CompilerAction) {
@@ -606,31 +632,31 @@ fn observe(command: CompileCommand, compiler: Option<&blanguage::Compiler>, args
 
 unsafe extern "C-unwind" fn command_raw_query(context: *mut c_void, command: CompileCommand) {
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = observe(command, None, invocation.args, invocation.arguments);
+    invocation.result = observe(command, None, invocation.args.values(), invocation.args.native());
 }
 unsafe extern "C-unwind" fn command_typed_query(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
     let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
     let start = line.command_index;
-    invocation.result = observe(line.command, Some(compiler), &invocation.args[start..], &invocation.arguments[start..]);
+    invocation.result = observe(line.command, Some(compiler), &invocation.args.values()[start..], &invocation.args.native()[start..]);
 }
 
 unsafe extern "C-unwind" fn command_object(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
     let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = build_object(compiler, invocation.args, invocation.operands, line);
+    invocation.result = build_object(compiler, invocation.args.values(), invocation.operands, line);
 }
 
 unsafe extern "C-unwind" fn command_program(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
     let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = run_program(compiler, invocation.args, line);
+    invocation.result = run_program(compiler, invocation.args.values(), line);
 }
 
 unsafe extern "C-unwind" fn command_bootstrap_build(context: *mut c_void, compiler: *const c_void, line: &CompileCommandLine) {
     let compiler = unsafe { &*compiler.cast::<blanguage::Compiler>() };
     let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-    invocation.result = line.error.result(invocation.args, line.error_index)
+    invocation.result = line.error.result(invocation.args.values(), line.error_index)
         .and_then(|()| build_bootstrap(compiler));
 }
 
