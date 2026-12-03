@@ -1595,7 +1595,31 @@ pub struct TaskPayloadElements<'a> {
     pub count: u32,
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum TaskPacketKind { Position, Dataset }
+
+#[doc(hidden)]
+pub struct TaskPacketLoan {
+    pub layout: usize,
+    pub ready: Option<usize>,
+    pub base: usize,
+    pub address: bool,
+    pub access: Access,
+    pub count: usize,
+    pub stride: usize,
+    pub offset: usize,
+}
+
 impl Ty {
+    #[doc(hidden)]
+    pub fn task_packet_loans<'a>(&'a self, bytes: &'a [u8], kind: TaskPacketKind)
+        -> impl Iterator<Item = TaskPacketLoan> + 'a
+    {
+        properties::task_packet_loans(self, bytes, kind)
+    }
+
     /// Walk the active dataset handles of a task value and its CPU elements.
     ///
     /// # Safety

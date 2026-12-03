@@ -5,7 +5,7 @@ use crate::{
     cpu::{CpuDataset, WorkHandle},
     error,
 };
-use blanguage::{ast::Access, ir::{Scalar, TaskPayloadElements, Ty, align_up}};
+use blanguage::{ast::Access, ir::{Scalar, TaskPacketKind, TaskPayloadElements, Ty, align_up}};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
@@ -34,12 +34,8 @@ fn positions<'a>(
     packet: &'a Ty,
     bytes: &'a [u8],
 ) -> impl Iterator<Item = (&'a Ty, *mut u8, bool, Option<usize>)> + 'a {
-    packet.fields.iter().filter_map(move |(name, offset, _)| {
-        let (access, ty) = name.strip_prefix(Ty::TASK_OWNED_REFERENCE_PREFIX)?.split_once(':').unwrap();
-        let (ty, ready) = ty.split_once(':').map_or((ty, None), |(ty, ready)| (ty, Some(ready.parse::<usize>().unwrap())));
-        let offset = *offset as usize;
-        let address = usize::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as *mut u8;
-        Some((&types[ty.parse::<usize>().unwrap()], address, access == "inout", ready))
+    packet.task_packet_loans(bytes, TaskPacketKind::Position).map(move |loan| {
+        (&types[loan.layout], loan.base as *mut u8, loan.access == Access::InOut, loan.ready)
     })
 }
 
@@ -168,33 +164,16 @@ impl DatasetLoan<'_> {
 }
 
 fn dataset_loans<'a>(packet: &'a Ty, bytes: &'a [u8]) -> impl Iterator<Item = DatasetLoan<'a>> + 'a {
-    packet.fields.iter().filter_map(move |(name, offset, field)| {
-        let (mode, layout) = name.strip_prefix(Ty::TASK_BORROWED_DATASET_PREFIX)?.split_once(':').unwrap();
-        let (element, ready) = layout.split_once(':')
-            .map_or((layout, None), |(element, ready)| (element, Some(ready.parse().unwrap())));
-        let access = match mode {
-            "read" => Access::Read,
-            "write" => Access::Write,
-            "inout" => Access::InOut,
-            _ => unreachable!(),
+    packet.task_packet_loans(bytes, TaskPacketKind::Dataset).map(move |loan| {
+        let base = if loan.address {
+            DatasetBase::Address(loan.base as *const u8)
+        } else {
+            DatasetBase::Frame(loan.base)
         };
-        let word = |index: usize| {
-            let (scalar, at) = field.components[index];
-            let start = (*offset + at) as usize;
-            let width = scalar.size() as usize;
-            let mut value = [0; 8];
-            value[..width].copy_from_slice(&bytes[start..start + width]);
-            u64::from_le_bytes(value) as usize
-        };
-        let root = word(0);
-        let base = match field.components[0].0 {
-            Scalar::U64 => DatasetBase::Address(root as *const u8),
-            _ => DatasetBase::Frame(root),
-        };
-        Some(DatasetLoan {
-            base, element: &packet.arguments[element.parse::<usize>().unwrap()], access, ready,
-            count: word(1), stride: word(2), offset: word(3),
-        })
+        DatasetLoan {
+            base, element: &packet.arguments[loan.layout], access: loan.access, ready: loan.ready,
+            count: loan.count, stride: loan.stride, offset: loan.offset,
+        }
     })
 }
 

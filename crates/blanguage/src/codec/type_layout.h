@@ -501,3 +501,20 @@ extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost ho
     requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.fields.types.child)
     requires nonzero(host.paths.entry) requires nonzero(host.shape)
     requires nonzero(host.consumed) requires nonzero(host.dataset);
+
+enum TaskPacketKind:u32 { Position=0; Dataset=1; };
+enum TaskPacketAccess:u32 { Read=0; Write=1; InOut=2; };
+enum TaskPacketStatus:u32 { End=0; Ready=1; Invalid=2; };
+struct TaskPacketInput { address layout; Text bytes; Text prefix; usize index; TaskPacketKind kind; };
+struct TaskPacketCell { u32 offset; u32 size; u32 pointer; };
+struct TaskPacketHost {
+    PathHost paths;
+    cfn<TaskPacketCell,address,usize> ensures memory(read) cell;
+};
+struct TaskPacketLoan {
+    usize next; usize layout; usize ready; usize root; usize count; usize stride; usize offset;
+    TaskPacketAccess access; u32 has_ready; u32 pointer; TaskPacketStatus status;
+};
+extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
+    requires nonzero(host.cell);

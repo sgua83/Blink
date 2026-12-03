@@ -1,5 +1,5 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
-use super::{Scalar, TaskPayloadElements, Ty, VectorLayout};
+use super::{Access, Scalar, TaskPacketKind, TaskPacketLoan, TaskPayloadElements, Ty, VectorLayout};
 use crate::builtin_types::Builtin;
 use std::{ffi::c_void, ptr};
 
@@ -541,6 +541,66 @@ where
         borrowed_field: Text { bytes: marker.as_ptr(), length: marker.len() } };
     if unsafe { b_walk_task_payload(address(value), data, host) } != 0 { return Ok(()); }
     Err(input.error.expect("active task payload must use a declared variant tag"))
+}
+
+#[repr(C)]
+struct TaskPacketInput {
+    layout: *const c_void,
+    bytes: Text,
+    prefix: Text,
+    index: usize,
+    kind: TaskPacketKind,
+}
+#[repr(C)]
+struct TaskPacketCell { offset: u32, size: u32, pointer: u32 }
+#[repr(C)]
+struct TaskPacketHost {
+    paths: PathHost,
+    cell: unsafe extern "C" fn(*const c_void, usize) -> TaskPacketCell,
+}
+#[repr(C)]
+struct TaskPacketRawLoan {
+    next: usize, layout: usize, ready: usize, root: usize, count: usize, stride: usize, offset: usize,
+    access: u32, has_ready: u32, pointer: u32, status: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::next_task_packet_loan"]
+    fn b_next_task_packet_loan(input: TaskPacketInput, host: TaskPacketHost) -> TaskPacketRawLoan;
+}
+
+unsafe extern "C" fn task_packet_cell(ty: *const c_void, index: usize) -> TaskPacketCell {
+    let value = unsafe { &*ty.cast::<Ty>() };
+    let (scalar, offset) = value.components[index];
+    TaskPacketCell { offset, size: scalar.size(), pointer: u32::from(scalar == Scalar::U64) }
+}
+
+pub(super) fn task_packet_loans<'a>(value: &'a Ty, data: &'a [u8], kind: TaskPacketKind)
+    -> impl Iterator<Item = TaskPacketLoan> + 'a
+{
+    let prefix = match kind {
+        TaskPacketKind::Position => Ty::TASK_OWNED_REFERENCE_PREFIX,
+        TaskPacketKind::Dataset => Ty::TASK_BORROWED_DATASET_PREFIX,
+    };
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let input = TaskPacketInput { layout: address(value), bytes: Text { bytes: data.as_ptr(), length: data.len() },
+            prefix: Text { bytes: prefix.as_ptr(), length: prefix.len() }, index, kind };
+        let raw = unsafe { b_next_task_packet_loan(input,
+            TaskPacketHost { paths: path_host(), cell: task_packet_cell }) };
+        index = raw.next;
+        if raw.status == 0 { return None; }
+        assert_eq!(raw.status, 1, "task packet must match the generated loan descriptor");
+        let access = match raw.access {
+            0 => Access::Read,
+            1 => Access::Write,
+            2 => Access::InOut,
+            _ => unreachable!("task loan access representation"),
+        };
+        Some(TaskPacketLoan { layout: raw.layout, ready: (raw.has_ready != 0).then_some(raw.ready),
+            base: raw.root, address: raw.pointer != 0, access, count: raw.count,
+            stride: raw.stride, offset: raw.offset })
+    })
 }
 
 pub(super) unsafe extern "C" fn layout_equal(left: *const c_void, right: *const c_void) -> u32 {

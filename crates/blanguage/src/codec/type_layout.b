@@ -2313,3 +2313,96 @@ extern "C" u32 walk_task_payload(address value, address data, TaskPayloadHost ho
     let root = TaskPayloadPosition(data, ~0u64, 0u64);
     return u32(visit_task_payload(value, root, 0u64, host));
 }
+
+struct TaskPacketNumber { usize value; usize next; u32 valid; };
+
+TaskPacketNumber task_packet_number(Text name, usize first) on cpu {
+    usize next = first;
+    if (next < name.length && path_byte(name,next) == u8(43)) { next += 1u64; }
+    let begin = next;
+    usize value = 0u64;
+    while (next < name.length) {
+        let byte = path_byte(name,next);
+        if (byte == u8(58)) { break; }
+        if (byte < u8(48) || byte > u8(57)) { return TaskPacketNumber(0u64,next,0); }
+        let digit = u64(byte-u8(48));
+        if (value > (~0u64-digit)/10u64) { return TaskPacketNumber(0u64,next,0); }
+        value = value*10u64+digit;
+        next += 1u64;
+    }
+    return TaskPacketNumber(value,next,u32(next != begin));
+}
+
+TaskPacketAccess task_packet_access(Text mode, TaskPacketKind kind, inout TaskPacketStatus status) on cpu {
+    array<u8,5> inout_mode = "inout";
+    if (same_name(mode,Text(address_of(inout_mode[0]),5u64))) { return TaskPacketAccess::InOut; }
+    if (kind == TaskPacketKind::Position) { return TaskPacketAccess::Write; }
+    array<u8,4> read_mode = "read";
+    if (same_name(mode,Text(address_of(read_mode[0]),4u64))) { return TaskPacketAccess::Read; }
+    array<u8,5> write_mode = "write";
+    if (!same_name(mode,Text(address_of(write_mode[0]),5u64))) { status = TaskPacketStatus::Invalid; }
+    return TaskPacketAccess::Write;
+}
+
+usize task_packet_value(Text bytes, usize offset, u32 size, inout TaskPacketStatus status) on cpu {
+    if (offset > bytes.length || u64(size) > bytes.length-offset || size > 8) {
+        status = TaskPacketStatus::Invalid;
+        return 0u64;
+    }
+    return read_packed_value(task_payload_at(bytes.bytes,offset),size);
+}
+
+TaskPacketLoan task_packet_loan(TaskPacketInput input, PathEntry entry, usize next, TaskPacketHost host) on cpu
+    requires nonzero(host.cell) {
+    TaskPacketLoan loan = TaskPacketLoan(next,0u64,0u64,0u64,0u64,0u64,0u64,
+        TaskPacketAccess::Read,0,0,TaskPacketStatus::Invalid);
+    let name = entry.name;
+    let begin = input.prefix.length;
+    usize separator = begin;
+    while (separator < name.length && path_byte(name,separator) != u8(58)) { separator += 1u64; }
+    if (separator == name.length) { return loan; }
+    let layout = task_packet_number(name,separator+1u64);
+    if (layout.valid == 0) { return loan; }
+    loan.layout = layout.value;
+    if (layout.next < name.length) {
+        let ready = task_packet_number(name,layout.next+1u64);
+        if (ready.valid == 0 || ready.next != name.length) { return loan; }
+        loan.ready = ready.value;
+        loan.has_ready = 1;
+    }
+    TaskPacketStatus status = TaskPacketStatus::Ready;
+    loan.access = task_packet_access(Text(task_payload_at(name.bytes,begin),separator-begin),input.kind,status);
+    let start = u64(entry.part.offset);
+    if (input.kind == TaskPacketKind::Position) {
+        loan.root = task_packet_value(input.bytes,start,8,status);
+        loan.pointer = 1;
+    } else {
+        let root = host.cell(entry.part.value,0u64);
+        let count = host.cell(entry.part.value,1u64);
+        let stride = host.cell(entry.part.value,2u64);
+        let offset = host.cell(entry.part.value,3u64);
+        loan.root = task_packet_value(input.bytes,start+u64(root.offset),root.size,status);
+        loan.count = task_packet_value(input.bytes,start+u64(count.offset),count.size,status);
+        loan.stride = task_packet_value(input.bytes,start+u64(stride.offset),stride.size,status);
+        loan.offset = task_packet_value(input.bytes,start+u64(offset.offset),offset.size,status);
+        loan.pointer = root.pointer;
+    }
+    loan.status = status;
+    return loan;
+}
+
+extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacketHost host) on cpu
+    requires nonzero(host.paths.fields.types.inspect) requires nonzero(host.paths.entry)
+    requires nonzero(host.cell) {
+    let count = host.paths.fields.types.inspect(input.layout).fields;
+    usize index = input.index;
+    while (index < count) {
+        let entry = host.paths.entry(input.layout,Child::Field,index);
+        index += 1u64;
+        if (task_borrowed_field(entry.name,input.prefix)) {
+            return task_packet_loan(input,entry,index,host);
+        }
+    }
+    return TaskPacketLoan(index,0u64,0u64,0u64,0u64,0u64,0u64,TaskPacketAccess::Read,
+        0,0,TaskPacketStatus::End);
+}
