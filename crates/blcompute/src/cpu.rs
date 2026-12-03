@@ -787,7 +787,7 @@ impl CpuCode {
                                         &mut timings,
                                     )
                                 }?;
-                                unsafe {crate::application::take_errors([failure])}?;
+                                unsafe { crate::application::take_error(failure) }?;
                                 Some(apply)
                             }
                             Continuation::Apply(next) => {
@@ -811,7 +811,7 @@ impl CpuCode {
                                             &mut timings,
                                         )
                                     }?;
-                                    unsafe {crate::application::take_errors([failure])}?;
+                                    unsafe { crate::application::take_error(failure) }?;
                                     None
                                 } else {
                                     if let blanguage::ir::Operation::SegmentedReduce(reduction) = &stage.operation {
@@ -872,20 +872,10 @@ impl CpuCode {
         errors.try_reserve_exact(range_count)?;
         let slots = &mut errors.spare_capacity_mut()[..range_count];
         unsafe {
-            observation::capture(timings, ranges.stage, ranges.entry as usize, range_count, |timing| {
-                let completion = work::run(ranges, slots.as_mut_ptr().cast(), timing);
-                if completion.joined == 0 || completion.error != 0 {
-                    if completion.joined != 0 {
-                        // Every actual completion pointer has one consumer, even on a host failure.
-                        let _ = crate::application::take_errors(slots.iter().map(|slot| slot.assume_init()));
-                    }
-                    return Err(std::io::Error::from_raw_os_error(completion.error as i32).into());
-                }
-                Ok(())
+            let error = observation::capture(timings, ranges.stage, ranges.entry as usize, range_count, |timing| {
+                work::run(ranges, slots.as_mut_ptr().cast(), timing)
             })?;
-            // The callbacks have joined and each range has written its slot. The backing
-            // vector keeps length zero so the next pass borrows only the capacity again.
-            crate::application::take_errors(slots.iter().map(|slot| slot.assume_init()))
+            crate::application::take_error(error)
         }
     }
 }

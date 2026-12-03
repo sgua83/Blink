@@ -51,6 +51,16 @@ struct RangeCompletion { u32 error; u32 joined; };
 extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
     requires nonzero(input.entry);
 
+struct RangeErrorOwner {
+    cfn<address,address,address> join;
+    cfn<void,address> release;
+};
+struct RangeRunResult { address error; u32 system; u32 failed; };
+
+// A completed slot transfers exactly one owned error to this call.
+extern "C" RangeRunResult run_and_collect_ranges(RangeInput input,RangeErrorOwner owner) on cpu
+    requires nonzero(input.entry) requires nonzero(owner.join) requires nonzero(owner.release);
+
 struct SerialRangeBindings {
     address buffers;
     address replacements;

@@ -14,7 +14,7 @@ use blanguage::{
 mod abi;
 mod task;
 #[cfg(windows)]
-pub(crate) use abi::{take_errors,resource_symbol};
+pub(crate) use abi::{blink_error_destroy, blink_error_join, resource_symbol, take_error};
 pub use blanguage::resource::DatasetBinding;
 
 pub enum ProgramImage {

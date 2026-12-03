@@ -17,13 +17,8 @@ mod native {
     }
     impl std::error::Error for NativeError {}
     /// 只在所有原生消费者完成后，消费同一运行库交回的原拥有错误。
-    pub(crate) unsafe fn take_errors(errors:impl IntoIterator<Item=*mut c_void>)->crate::Result<()> {
-        let mut owned: *mut c_void=std::ptr::null_mut();
-        for error in errors {
-            if error.is_null(){continue;}
-            owned=if owned.is_null(){error}else{unsafe {blink_error_join(owned,error)}};
-        }
-        if owned.is_null(){Ok(())}else{Err(unsafe {Box::from_raw(owned.cast::<NativeError>())})}
+    pub(crate) unsafe fn take_error(error: *mut c_void) -> crate::Result<()> {
+        if error.is_null() { Ok(()) } else { Err(unsafe { Box::from_raw(error.cast::<NativeError>()) }) }
     }
     pub(crate) fn resource_symbol(name:&str)->Option<*const ()>{
         Some(match name{
@@ -274,11 +269,11 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(crate) use native::take_errors;
+pub(crate) use native::{blink_error_destroy, blink_error_join, take_error};
 #[cfg(windows)]
 pub(super) use native::consumed;
 #[cfg(windows)]
 pub(crate) use native::resource_symbol;
 
 #[cfg(windows)]
-pub(super) use native::{blink_error_consumed, blink_error_join, into_error};
+pub(super) use native::{blink_error_consumed, into_error};

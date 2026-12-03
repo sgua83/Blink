@@ -33,9 +33,16 @@ struct RangeInput {
 }
 
 #[repr(C)]
-pub(super) struct RangeCompletion {
-    pub(super) error: u32,
-    pub(super) joined: u32,
+struct RangeRunResult {
+    error: *mut c_void,
+    system: u32,
+    failed: u32,
+}
+
+#[repr(C)]
+struct RangeErrorOwner {
+    join: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
 }
 
 #[repr(C)]
@@ -56,8 +63,8 @@ struct SerialRangeBindings {
 unsafe extern "C" {
     #[link_name = "blink.windows.work::plan_ranges"]
     fn plan_ranges(count: u32, workers: u32, width: u32) -> RangePlan;
-    #[link_name = "blink.windows.work::run_ranges"]
-    fn run_ranges(input: RangeInput) -> RangeCompletion;
+    #[link_name = "blink.windows.work::run_and_collect_ranges"]
+    fn run_and_collect_ranges(input: RangeInput, owner: RangeErrorOwner) -> RangeRunResult;
     #[link_name = "blink.windows.work::run_serial_range"]
     fn run_serial_range(bindings: SerialRangeBindings, context: *const c_void,
         invoke: unsafe extern "C" fn(*const c_void, *const super::BufferAddress, *mut u32) -> *mut c_void,
@@ -119,11 +126,11 @@ unsafe extern "C" fn observed(
 
 pub(super) unsafe fn run(
     work: &mut RangeWork<'_>, errors: *mut *mut c_void, timing: Option<*mut CpuRangeTiming>,
-) -> RangeCompletion {
+) -> crate::Result<*mut c_void> {
     work.timing = timing;
     let observed_entry = (work.frame.is_some() || timing.is_some()).then_some(observed as ObservedEntry);
     let completion = unsafe {
-        run_ranges(RangeInput {
+        run_and_collect_ranges(RangeInput {
             plan: work.plan,
             entry: mem::transmute::<*mut c_void, RangeEntry>(work.entry),
             buffers: work.buffers,
@@ -137,8 +144,15 @@ pub(super) unsafe fn run(
             parameter_words: work.range_parameter_words,
             context: ptr::from_ref(work).cast(),
             observed_entry,
+        }, RangeErrorOwner {
+            join: crate::application::blink_error_join,
+            release: crate::application::blink_error_destroy,
         })
     };
     work.timing = None;
-    completion
+    if completion.failed != 0 {
+        Err(std::io::Error::from_raw_os_error(completion.system as i32).into())
+    } else {
+        Ok(completion.error)
+    }
 }

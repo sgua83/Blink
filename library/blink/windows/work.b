@@ -169,6 +169,25 @@ extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
     return RangeCompletion(error, 1);
 }
 
+extern "C" RangeRunResult run_and_collect_ranges(RangeInput input,RangeErrorOwner owner) on cpu
+    requires nonzero(input.entry) requires nonzero(owner.join) requires nonzero(owner.release) {
+    let completion = run_ranges(input);
+    if (completion.joined == 0) { return RangeRunResult(address(),completion.error,1); }
+
+    address error = address();
+    usize index = 0u64;
+    while (index < input.plan.ranges) {
+        let next = unsafe_position<address>(offset_at(input.errors,index*size_of<address>()));
+        if (next != address()) {
+            if (completion.error != 0) { owner.release(next); }
+            else if (error == address()) { error = next; }
+            else { error = owner.join(error,next); }
+        }
+        index += 1u64;
+    }
+    return RangeRunResult(error,completion.error,u32(completion.error!=0));
+}
+
 struct BufferReplacement { usize index; BufferSlot slot; };
 
 void swap_range_buffer(address buffers,address replacements,usize index) on cpu {
