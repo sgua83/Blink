@@ -7,7 +7,6 @@ use crate::{
 };
 use blanguage::{ast::Access, ir::{Scalar, TaskPacketKind, TaskPayloadElements, Ty, align_up}};
 use std::{
-    collections::BTreeMap,
     ffi::c_void,
     ptr::{self, NonNull},
 };
@@ -22,6 +21,7 @@ struct Selection {
     members: *mut c_void,
     capacity: usize,
     span: usize,
+    selected: usize,
     words: *mut c_void,
     words_count: usize,
     words_capacity: usize,
@@ -31,10 +31,27 @@ struct Selection {
 struct SelectedTaskSlot { slot: usize, flags: u32 }
 
 #[repr(C)]
-struct TaskWordHost {
+struct TaskMoveHost {
     context: *mut c_void,
     location: unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut u8,
-    destination: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    move_slot: unsafe extern "C" fn(*mut c_void, usize, usize),
+}
+
+#[repr(C)]
+struct TaskSlotPlan { rows: *mut c_void, count: usize, additional: usize, rejected: usize }
+
+#[repr(C)]
+struct TaskDestination { binding: usize, present: u32 }
+
+impl TaskSlotPlan {
+    fn target(&self, source: usize) -> Option<usize> {
+        let target = unsafe { task_slot_destination(self, source) };
+        (target.present != 0).then_some(target.binding)
+    }
+}
+
+impl Drop for TaskSlotPlan {
+    fn drop(&mut self) { unsafe { release_task_slot_plan(self); } }
 }
 
 unsafe extern "C" {
@@ -48,8 +65,15 @@ unsafe extern "C" {
     fn remember_task_word(selection: &mut Selection, root: *const u8, parent: usize, byte: usize, slot: usize);
     #[link_name = "codec.type_layout::release_task_selection"]
     fn release_task_selection(selection: &mut Selection);
-    #[link_name = "codec.type_layout::rewrite_task_words"]
-    fn rewrite_task_words(selection: &Selection, host: TaskWordHost);
+    #[link_name = "codec.type_layout::plan_task_slots"]
+    fn plan_task_slots(selection: &Selection, existing: usize, context: *const c_void,
+        occupied: unsafe extern "C" fn(*const c_void, usize) -> u32) -> TaskSlotPlan;
+    #[link_name = "codec.type_layout::task_slot_destination"]
+    fn task_slot_destination(plan: &TaskSlotPlan, source: usize) -> TaskDestination;
+    #[link_name = "codec.type_layout::release_task_slot_plan"]
+    fn release_task_slot_plan(plan: &mut TaskSlotPlan);
+    #[link_name = "codec.type_layout::apply_task_slots"]
+    fn apply_task_slots(selection: &Selection, plan: &TaskSlotPlan, host: TaskMoveHost);
 }
 
 impl Selection {
@@ -76,11 +100,18 @@ impl Selection {
         unsafe { remember_task_word(self, word, parent, byte, slot); }
     }
 
-    unsafe fn rewrite(&self, source: &mut Frame, destinations: &BTreeMap<usize, u32>) {
-        let mut transfer = TaskWordTransfer { source, destinations };
-        let host = TaskWordHost { context: ptr::from_mut(&mut transfer).cast(),
-            location: task_word_location, destination: task_word_destination };
-        unsafe { rewrite_task_words(self, host); }
+    fn destinations(&self, frame: &Frame) -> Result<TaskSlotPlan> {
+        let plan = unsafe { plan_task_slots(self, frame.data.datasets.len(), ptr::from_ref(frame).cast(),
+            task_slot_occupied) };
+        u32::try_from(plan.rejected)?;
+        Ok(plan)
+    }
+
+    unsafe fn apply(&self, plan: &TaskSlotPlan, source: &mut Frame, destination: &mut Frame) {
+        let mut transfer = TaskSlotTransfer { source, destination };
+        let host = TaskMoveHost { context: ptr::from_mut(&mut transfer).cast(),
+            location: task_word_location, move_slot: task_slot_move };
+        unsafe { apply_task_slots(self, plan, host); }
     }
 }
 
@@ -88,21 +119,33 @@ impl Drop for Selection {
     fn drop(&mut self) { unsafe { release_task_selection(self); } }
 }
 
-struct TaskWordTransfer<'a> {
+struct TaskSlotTransfer<'a> {
     source: &'a mut Frame,
-    destinations: &'a BTreeMap<usize, u32>,
+    destination: &'a mut Frame,
+}
+
+unsafe extern "C" fn task_slot_occupied(context: *const c_void, slot: usize) -> u32 {
+    let frame = unsafe { &*context.cast::<Frame>() };
+    u32::from(frame.data.datasets[slot].is_some())
 }
 
 unsafe extern "C" fn task_word_location(context: *mut c_void, slot: usize, byte: usize) -> *mut u8 {
-    let transfer = unsafe { &mut *context.cast::<TaskWordTransfer<'_>>() };
+    let transfer = unsafe { &mut *context.cast::<TaskSlotTransfer<'_>>() };
     let Some(ResidentData::Cpu(CpuDataset::Owned(data))) = transfer.source.data.datasets[slot].as_mut() else {
         unreachable!("gathered element belongs to the original CPU owner");
     };
     unsafe { data.words.as_mut_ptr().cast::<u8>().add(byte) }
 }
 
-unsafe extern "C" fn task_word_destination(context: *const c_void, slot: usize) -> u32 {
-    unsafe { &*context.cast::<TaskWordTransfer<'_>>() }.destinations[&slot]
+unsafe extern "C" fn task_slot_move(context: *mut c_void, old: usize, new: usize) {
+    let transfer = unsafe { &mut *context.cast::<TaskSlotTransfer<'_>>() };
+    let storage = transfer.source.data.datasets[old].take().unwrap();
+    let datasets = &mut transfer.destination.data.datasets;
+    if new == datasets.len() {
+        datasets.push(Some(storage));
+    } else {
+        datasets[new] = Some(storage);
+    }
 }
 
 fn positions<'a>(
@@ -301,38 +344,16 @@ unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Select
     if selected.span == 0 {
         return Ok(());
     }
-    let start = destination.data.datasets.len();
-    let destinations = destination
-        .data
-        .datasets
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, data)| data.is_none().then_some(slot))
-        .chain(start..);
-    let slots: BTreeMap<_, _> = selected
-        .slots()
-        .map(|(slot, _)| slot)
-        .zip(destinations)
-        .map(|(source, target)| Ok((source, u32::try_from(target)?)))
-        .collect::<Result<_>>()?;
-    let (_, &last) = slots.last_key_value().unwrap();
-    let additional = (last as usize + 1).saturating_sub(start);
-    let plan = source.data.domains.plan_task_transfer(|old| slots.get(&old).map(|&slot| slot as usize))?;
-    destination.data.datasets.try_reserve(additional)?;
+    let destinations = selected.destinations(destination)?;
+    let plan = source.data.domains.plan_task_transfer(|old| destinations.target(old))?;
+    destination.data.datasets.try_reserve(destinations.additional)?;
     if plan.moved != 0 {
         destination.data.domains.try_reserve(plan.moved)?;
     }
 
-    unsafe { selected.rewrite(source,&slots); }
+    unsafe { selected.apply(&destinations,source,destination); }
     drop(selected);
-    for (&old, &new) in &slots {
-        let storage = source.data.datasets[old].take().unwrap();
-        if new as usize == destination.data.datasets.len() {
-            destination.data.datasets.push(Some(storage));
-        } else {
-            destination.data.datasets[new as usize] = Some(storage);
-        }
-    }
+    drop(destinations);
     source.data.domains.transfer_task_into(&mut destination.data.domains, plan);
     Ok(())
 }

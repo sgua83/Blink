@@ -2435,6 +2435,7 @@ extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on 
     let previous = unsafe_position<u8>(key);
     unsafe_position<u8>(key) = previous | (writable != 0 ? u8(3) : u8(1));
     state.span = max(state.span,slot+1u64);
+    state.selected += u64(previous == 0);
     unsafe_position<TaskSelection>(selection) = state;
     return u32(previous == 0);
 }
@@ -2475,18 +2476,80 @@ extern "C" void release_task_selection(address selection) on cpu {
     free(state.members);
 }
 
-extern "C" void rewrite_task_words(address selection, TaskWordHost host) on cpu
-    requires nonzero(host.location) requires nonzero(host.destination) {
-    let state = unsafe_position<TaskSelection>(selection);
+struct TaskSlotMove { usize source; usize destination; };
+
+TaskSlotMove task_slot_move(TaskSlotPlan plan, usize index) on cpu {
+    return unsafe_position<TaskSlotMove>(task_payload_at(plan.rows,index*size_of<TaskSlotMove>()));
+}
+
+extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, address context,
+    cfn<u32,address,usize> occupied) on cpu requires nonzero(occupied) {
+    let count = unsafe_position<TaskSelection>(selection).selected;
+    if (count == 0u64) { return TaskSlotPlan(address(),0u64,0u64,0u64); }
+    let rows = resize_task_selection(address(),count*size_of<TaskSlotMove>());
+    usize first = 0u64;
+    usize target = 0u64;
+    usize index = 0u64;
+    while (index < count) {
+        let member = next_selected_task_slot(selection,first);
+        while (target < existing && occupied(context,target) != 0) { target += 1u64; }
+        if (target > 4294967295u64) { return TaskSlotPlan(rows,0u64,0u64,target); }
+        let slot = task_payload_at(rows,index*size_of<TaskSlotMove>());
+        unsafe_position<TaskSlotMove>(slot) = TaskSlotMove(member.slot,target);
+        first = member.slot+1u64;
+        target += 1u64;
+        index += 1u64;
+    }
+    let additional = target > existing ? target-existing : 0u64;
+    return TaskSlotPlan(rows,count,additional,0u64);
+}
+
+TaskRelationTarget find_task_destination(TaskSlotPlan plan, usize source) on cpu {
+    usize low = 0u64;
+    usize high = plan.count;
+    while (low < high) {
+        let middle = low + (high-low)/2u64;
+        let site = task_slot_move(plan,middle);
+        if (site.source == source) { return TaskRelationTarget(site.destination,1); }
+        if (site.source < source) { low = middle+1u64; }
+        else { high = middle; }
+    }
+    return TaskRelationTarget(0u64,0);
+}
+
+extern "C" TaskRelationTarget task_slot_destination(address plan, usize source) on cpu {
+    return find_task_destination(unsafe_position<TaskSlotPlan>(plan),source);
+}
+
+extern "C" void release_task_slot_plan(address plan) on cpu {
+    free(unsafe_position<TaskSlotPlan>(plan).rows);
+}
+
+void rewrite_task_words(TaskSelection state, TaskSlotPlan plan, TaskMoveHost host) on cpu
+    requires nonzero(host.location) {
     usize index = 0u64;
     while (index < state.words_count) {
         let word = unsafe_position<TaskWord>(task_payload_at(state.words,index*size_of<TaskWord>()));
-        let value = host.destination(host.context,word.slot);
+        let target = find_task_destination(plan,word.slot);
+        if (target.present == 0) { abort(); }
+        let value = u32(target.binding);
         let location = word.parent == ~0u64 ? unsafe_address(word.byte)
             : host.location(host.context,word.parent,word.byte);
         for (byte in 0..4) {
             unsafe_position<u8>(task_payload_at(location,u64(byte))) = u8(value >> (byte*8));
         }
+        index += 1u64;
+    }
+}
+
+extern "C" void apply_task_slots(address selection, address plan, TaskMoveHost host) on cpu
+    requires nonzero(host.location) requires nonzero(host.move_slot) {
+    let destinations = unsafe_position<TaskSlotPlan>(plan);
+    rewrite_task_words(unsafe_position<TaskSelection>(selection),destinations,host);
+    usize index = 0u64;
+    while (index < destinations.count) {
+        let row = task_slot_move(destinations,index);
+        host.move_slot(host.context,row.source,row.destination);
         index += 1u64;
     }
 }

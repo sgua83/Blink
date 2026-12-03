@@ -520,7 +520,7 @@ extern "C" TaskPacketLoan next_task_packet_loan(TaskPacketInput input, TaskPacke
     requires nonzero(host.cell);
 
 struct TaskSelection {
-    address members; usize capacity; usize span;
+    address members; usize capacity; usize span; usize selected;
     address words; usize words_count; usize words_capacity;
 };
 struct TaskSelectedSlot { usize slot; u32 flags; };
@@ -529,10 +529,15 @@ extern "C" u32 selected_task_slot(address selection, usize slot) on cpu;
 extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize first) on cpu;
 extern "C" void remember_task_word(address selection, address root, usize parent, usize byte, usize slot) on cpu;
 extern "C" void release_task_selection(address selection) on cpu;
-struct TaskWordHost {
+struct TaskSlotPlan { address rows; usize count; usize additional; usize rejected; };
+extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, address context,
+    cfn<u32,address,usize> occupied) on cpu requires nonzero(occupied);
+extern "C" TaskRelationTarget task_slot_destination(address plan, usize source) on cpu;
+extern "C" void release_task_slot_plan(address plan) on cpu;
+struct TaskMoveHost {
     address context;
     cfn<address,address,usize,usize> location;
-    cfn<u32,address,usize> destination;
+    cfn<void,address,usize,usize> move_slot;
 };
-extern "C" void rewrite_task_words(address selection, TaskWordHost host) on cpu
-    requires nonzero(host.location) requires nonzero(host.destination);
+extern "C" void apply_task_slots(address selection, address plan, TaskMoveHost host) on cpu
+    requires nonzero(host.location) requires nonzero(host.move_slot);
