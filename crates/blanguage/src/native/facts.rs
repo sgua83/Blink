@@ -18,119 +18,12 @@ fn region(code: &[u8], kind: &str, start: usize, end: usize, ip: u64, instructio
     Ok(vec![("kind", text(kind)), ("offset_bytes", start.to_string()),
         ("length_bytes", raw.len().to_string()), ("bytes", bytes(raw)), ("instructions", decoded)])
 }
-fn function_abi(value: &super::FunctionAbi, selected: Option<&std::ops::Range<usize>>) -> String {
-    object(&[("kind", text("function_abi")),
-        ("definition", value.definition.as_ref().map_or_else(|| "null".into(), crate::ir::SourceOrigin::ir_json)),
-        ("instance", value.instance.as_deref().map_or_else(|| "null".into(), text)),
-        ("ranges", array(value.ranges.iter().filter(|range| selected.is_none_or(|selected|
-            range.start.max(selected.start) < range.end.min(selected.end))).map(|range| {
-            let mut fields = vec![("start_byte", range.start.to_string()),
-                ("end_byte", range.end.to_string()), ("byte_length", (range.end - range.start).to_string())];
-            let kind = match &range.kind {
-                super::AbiRangeKind::HiddenResultHome { slot } => {
-                    fields.push(("abi_slot", slot.to_string())); "hidden_result_home"
-                }
-                super::AbiRangeKind::ParameterHome { slot, parameter_index, origin }
-                | super::AbiRangeKind::ParameterInput { slot, parameter_index, origin } => {
-                    fields.extend([("abi_slot", slot.to_string()), ("parameter_index", parameter_index.to_string()),
-                        ("origin", origin.as_deref().map_or_else(|| "null".into(), crate::ir::ParameterOrigin::ir_json))]);
-                    if matches!(&range.kind, super::AbiRangeKind::ParameterHome { .. }) { "parameter_home" } else { "parameter_input" }
-                }
-                super::AbiRangeKind::ScratchSave => "scratch_save",
-                super::AbiRangeKind::ScratchRestore => "scratch_restore",
-                super::AbiRangeKind::FrameAllocate { bytes } => { fields.push(("frame_bytes", bytes.to_string())); "frame_allocate" }
-                super::AbiRangeKind::FrameRelease { bytes } => { fields.push(("frame_bytes", bytes.to_string())); "frame_release" }
-                super::AbiRangeKind::NonvolatileSave => "nonvolatile_save",
-                super::AbiRangeKind::NonvolatileRestore => "nonvolatile_restore",
-                super::AbiRangeKind::ResultAddressSave { stack_offset } => { fields.push(("stack_offset_bytes", stack_offset.to_string())); "result_address_save" }
-                super::AbiRangeKind::IndirectResult { stack_offset } => { fields.push(("stack_offset_bytes", stack_offset.to_string())); "indirect_result" }
-                super::AbiRangeKind::FloatResult => "float_result",
-                super::AbiRangeKind::IntegerResult => "integer_result",
-                super::AbiRangeKind::FallibleSuccessStatus => "fallible_success_status",
-                super::AbiRangeKind::FunctionReturn => "function_return",
-                super::AbiRangeKind::ParallelRange { part, origin } => {
-                    fields.extend(parallel_abi_fields(part, origin.ir_json())); "parallel_range"
-                }
-            };
-            fields.insert(0, ("kind", text(kind)));
-            object(&fields)
-        }))),
-    ])
-}
-fn parallel_abi_fields(part: &super::ParallelRangePart, origin: String) -> Vec<(&'static str, String)> {
-    use super::ParallelRangePart::*;
-    let mut fields = vec![("stage_origin", origin)];
-    let part = match part {
-        Enter { frame_bytes } => { fields.push(("local_frame_bytes", frame_bytes.to_string())); "enter" }
-        Exit { frame_bytes } => { fields.push(("local_frame_bytes", frame_bytes.to_string())); "exit" }
-        ScalarSelection { binding, offset } | PacketCollect { binding, offset } => {
-            fields.extend([("binding_index", binding.to_string()), ("field_offset_bytes", offset.to_string())]);
-            if matches!(part, ScalarSelection { .. }) { "scalar_selection" } else { "packet_collect" }
-        }
-        TileBase { storage_offset } => { fields.push(("storage_offset_bytes", storage_offset.to_string())); "tile_base" }
-        TilePhaseEnter { phase } | TilePhaseAdvance { phase } => {
-            fields.push(("phase_index", phase.to_string()));
-            if matches!(part, TilePhaseEnter { .. }) { "tile_phase_enter" } else { "tile_phase_advance" }
-        }
-        TilePrivatePointer { phase, restore } => {
-            fields.push(("phase_index", phase.to_string()));
-            if *restore { "tile_private_restore_pointer" } else { "tile_private_save_pointer" }
-        }
-        TilePrivate { phase, restore, local, slot, storage_offset, scalar } => {
-            fields.extend([("phase_index", phase.to_string()), ("slot_kind", text(if *local { "local" } else { "register" })),
-                ("slot_index", slot.to_string()), ("storage_offset_bytes", storage_offset.to_string()), ("scalar", text(scalar.name()))]);
-            if *restore { "tile_private_restore" } else { "tile_private_save" }
-        }
-        TilePublishPointer { tile } => { fields.push(("tile_index", tile.to_string())); "tile_publish_pointer" }
-        TilePublishLoad { tile, word, value, scalar } => {
-            fields.extend([("tile_index", tile.to_string()), ("value_offset_bytes", word.to_string()),
-                ("value_register_index", value.to_string()), ("scalar", text(scalar.name()))]);
-            "tile_publish_load"
-        }
-        TilePublishShift { tile, word, value, scalar, part } => {
-            fields.extend([("tile_index", tile.to_string()), ("value_offset_bytes", word.to_string()),
-                ("value_register_index", value.to_string()), ("scalar", text(scalar.name()))]);
-            fields.push(("part_index", part.to_string())); "tile_publish_shift"
-        }
-        TilePublishStore { tile, word, value, scalar, part, storage_offset, unit_bytes } => {
-            fields.extend([("tile_index", tile.to_string()), ("value_offset_bytes", word.to_string()),
-                ("value_register_index", value.to_string()), ("scalar", text(scalar.name()))]);
-            fields.extend([("part_index", part.to_string()), ("storage_offset_bytes", storage_offset.to_string()), ("unit_bytes", unit_bytes.to_string())]); "tile_publish_store"
-        }
-        TileCollective { tile, word, result, scalar, operation, part } => {
-            fields.extend([("tile_index", tile.to_string()), ("value_offset_bytes", word.to_string()),
-                ("result_register_index", result.to_string()), ("scalar", text(scalar.name())), ("tile_operation", text(&format!("{operation:?}")))]);
-            match part {
-                super::TileCollectivePart::Setup { input_offset, output_offset, length_offset, plane_stride } => {
-                    fields.extend([("input_offset_bytes", input_offset.to_string()), ("output_offset_bytes", output_offset.to_string()),
-                        ("length_offset_bytes", length_offset.to_string()), ("plane_stride_bytes", plane_stride.to_string())]); "tile_collective_setup"
-                }
-                super::TileCollectivePart::Identity { bits } => { fields.push(("identity_bits", text(&format!("0x{bits:016x}")))); "tile_collective_identity" }
-                super::TileCollectivePart::ScanOutput => "tile_collective_scan_output",
-                super::TileCollectivePart::Accumulate { input_high_delta, loop_start } => {
-                    fields.extend([("input_high_delta_bytes", input_high_delta.to_string()), ("loop_start_byte", loop_start.to_string())]); "tile_collective_accumulate"
-                }
-                super::TileCollectivePart::Fill { length_offset, loop_start } => {
-                    fields.extend([("length_offset_bytes", length_offset.to_string()), ("loop_start_byte", loop_start.to_string())]); "tile_collective_fill"
-                }
-            }
-        }
-        TileInputBoundary { width } => { fields.push(("width", width.to_string())); "tile_input_boundary" }
-        TileInputCopy { binding, source_offset, storage_offset, unit_bytes } => {
-            fields.extend([("binding_index", binding.to_string()), ("source_offset_bytes", source_offset.to_string()),
-                ("storage_offset_bytes", storage_offset.to_string()), ("unit_bytes", unit_bytes.to_string())]); "tile_input_copy"
-        }
-        ScalarBounds => "scalar_bounds", ScalarAdvance => "scalar_advance", ScalarBackEdge => "scalar_back_edge",
-        PacketBounds => "packet_bounds", PacketAdvance => "packet_advance", PacketBackEdge => "packet_back_edge", PacketTail => "packet_tail",
-    };
-    fields.insert(0, ("part", text(part))); fields
-}
 pub(crate) mod material;
 pub use material::SavedSources;
 impl CodeSources {
     pub(crate) fn function_abi_json(&self, selected: Option<&std::ops::Range<usize>>) -> String {
         match self {
-            Self::Emitted { function_abi: abi, .. } => abi.as_ref().map_or_else(|| "null".into(), |abi| function_abi(abi, selected)),
+            Self::Emitted { function_abi: abi, .. } => abi.as_ref().map_or_else(|| "null".into(), |abi| material::abi::emitted_json(abi, selected)),
             Self::Restored(saved) => saved.function_abi_json(selected),
             Self::Unavailable => "null".into(),
         }

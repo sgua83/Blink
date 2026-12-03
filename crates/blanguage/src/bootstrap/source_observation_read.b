@@ -47,7 +47,7 @@ bool read_bool(address state) on cpu {
     return flag==1u64;
 }
 
-bool valid_utf8(EncodedBytes bytes) on cpu {
+extern "C" bool valid_source_utf8(EncodedBytes bytes) on cpu {
     u64 index=0u64;
     while(index<bytes.length){
         let first=byte_at(bytes.data,index);
@@ -74,7 +74,7 @@ bool valid_utf8(EncodedBytes bytes) on cpu {
 EncodedBytes read_text(address state) on cpu {
     let size=read_unsigned<8>(state);
     let value=take(state,size);
-    if(!valid_utf8(value)){
+    if(!valid_source_utf8(value)){
         let cursor=unsafe_position<Cursor>(state);
         unsafe_position<Cursor>(state)=Cursor(cursor.input,cursor.used,SourceFactStatus::Utf8,value);
     }

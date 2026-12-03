@@ -1,5 +1,4 @@
 //! Source-free encoding belongs to the original CPU facts, shared by BLCR and COFF.
-mod abi;
 mod operations;
 use crate::{codec::{Encode, Writer, record, variants}, native::{CodeSources, Region, RegionKind, TailReference}};
 type Result<T> = crate::codec::Result<T>;
@@ -388,7 +387,27 @@ pub(super) mod source {
 
     #[repr(u32)]
     #[allow(dead_code)]
-    enum Status { Ready, Truncated, Overflow, Boolean, Utf8, Path, Syntax, Transition, Representation }
+    pub(super) enum Status { Ready, Truncated, Overflow, Boolean, Utf8, Path, Syntax, Transition, Representation }
+
+    pub(super) fn utf8_error(text: &[u8]) -> Box<dyn std::error::Error> {
+        std::str::from_utf8(text).unwrap_err().into()
+    }
+
+    impl Status {
+        pub(super) unsafe fn check(self, bytes: *const u8, length: usize) -> crate::codec::Result<()> {
+            Err(match self {
+                Status::Ready => return Ok(()),
+                Status::Truncated => "模块接口被截断".into(),
+                Status::Overflow => "模块接口长度溢出".into(),
+                Status::Boolean => "模块布尔值编码错误".into(),
+                Status::Utf8 => utf8_error(unsafe { slice::from_raw_parts(bytes, length) }),
+                Status::Path => "模块枚举编码错误：PathEncoding".into(),
+                Status::Syntax => "模块枚举编码错误：ir::SourceSyntax".into(),
+                Status::Transition => "模块枚举编码错误：ir::DomainTransition".into(),
+                Status::Representation => "模块枚举编码错误：ir::DeclarationRepresentation".into(),
+            })
+        }
+    }
 
     #[repr(C)]
     struct ReadResult {
@@ -437,24 +456,10 @@ pub(super) mod source {
             reader.with_native_input(|input, position| {
                 let no_output = Sink { context: ptr::null_mut(), append: Sink::append };
                 let result = unsafe { read_source_fact(KIND, Bytes::from_slice(input), *position, no_output, 0) };
-                match result.status {
-                    Status::Ready => {
-                        let fact = Self(input[*position..result.end].to_vec());
-                        *position = result.end;
-                        Ok(fact)
-                    }
-                    Status::Truncated => Err("模块接口被截断".into()),
-                    Status::Overflow => Err("模块接口长度溢出".into()),
-                    Status::Boolean => Err("模块布尔值编码错误".into()),
-                    Status::Utf8 => {
-                        let bytes = unsafe { slice::from_raw_parts(result.bad_text.data, result.bad_text.length) };
-                        Err(std::str::from_utf8(bytes).unwrap_err().into())
-                    }
-                    Status::Path => Err("模块枚举编码错误：PathEncoding".into()),
-                    Status::Syntax => Err("模块枚举编码错误：ir::SourceSyntax".into()),
-                    Status::Transition => Err("模块枚举编码错误：ir::DomainTransition".into()),
-                    Status::Representation => Err("模块枚举编码错误：ir::DeclarationRepresentation".into()),
-                }
+                unsafe { result.status.check(result.bad_text.data, result.bad_text.length) }?;
+                let fact = Self(input[*position..result.end].to_vec());
+                *position = result.end;
+                Ok(fact)
             })
         }
     }
@@ -578,10 +583,6 @@ pub(super) mod source {
         }
     }
 
-    pub(crate) fn optional<T: ?Sized>(value: Option<&T>, json: impl FnOnce(&T) -> String) -> String {
-        value.map_or_else(|| "null".into(), json)
-    }
-
     impl Encode for ir::SourceOrigin {
         fn encode(&self, writer: &mut Writer) { Capture::write(DEFINITION, Subject::Definition(self), writer); }
     }
@@ -590,5 +591,470 @@ pub(super) mod source {
     }
     impl Encode for ir::SourceDeclaration {
         fn encode(&self, writer: &mut Writer) { Capture::write(DECLARATION, Subject::Declaration(self), writer); }
+    }
+}
+
+// Blink owns the ABI material records and renders both native and restored facts.
+pub(super) mod abi {
+    use super::{operations::OperationOrigin, source};
+    use crate::{
+        codec::{Decode, Encode, Reader, Result, Writer},
+        ir,
+        native::{AbiRangeKind, FunctionAbi as EmittedAbi, ParallelRangePart, TileCollectivePart},
+    };
+    use std::{ffi::c_void, ops::Range, ptr, slice};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Bytes { data: *const u8, length: usize }
+
+    impl Bytes {
+        fn from_slice(data: &[u8]) -> Self { Self { data: data.as_ptr(), length: data.len() } }
+        unsafe fn borrowed<'a>(self) -> &'a [u8] {
+            unsafe { slice::from_raw_parts(self.data, self.length) }
+        }
+    }
+    impl Default for Bytes {
+        fn default() -> Self { Self::from_slice(&[]) }
+    }
+
+    #[repr(C)]
+    struct Selection { start: usize, end: usize, enabled: u32 }
+
+    impl From<Option<&Range<usize>>> for Selection {
+        fn from(range: Option<&Range<usize>>) -> Self {
+            range.map_or(Self { start: 0, end: 0, enabled: 0 }, |range|
+                Self { start: range.start, end: range.end, enabled: 1 })
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Parameter {
+        name: Bytes, instance: Bytes, site: *const ir::SourceSite, index: usize,
+        kind: u32, generated: u32,
+    }
+
+    impl Parameter {
+        fn from_origin(origin: Option<&ir::ParameterOrigin>) -> Self {
+            match origin {
+                None => Self::default(),
+                Some(ir::ParameterOrigin::Frame) => Self { kind: 1, ..Self::default() },
+                Some(ir::ParameterOrigin::Parameter { index, name, instance, generated, site }) => Self {
+                    name: Bytes::from_slice(name.as_bytes()), instance: Bytes::from_slice(instance.as_bytes()),
+                    site: site.as_deref().map_or(ptr::null(), ptr::from_ref), index: *index,
+                    kind: 2, generated: u32::from(*generated),
+                },
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Event {
+        start: usize,
+        end: usize,
+        values: [u64; 9],
+        parameter: Parameter,
+        origin: *const ir::OperationOrigin,
+        kind: u32,
+        part: u32,
+        collective: u32,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)]
+    enum Leaf { Definition, Site, Operation }
+
+    #[repr(C)]
+    struct Input {
+        context: *const EmittedAbi,
+        definition: *const ir::SourceOrigin,
+        instance: Bytes,
+        count: usize,
+        has_instance: u32,
+        event: unsafe extern "C" fn(*const EmittedAbi, usize) -> Event,
+        leaf: unsafe extern "C" fn(*const c_void, Leaf, u32, Sink),
+    }
+
+    #[repr(C)]
+    struct Sink {
+        context: *mut Writer,
+        append: unsafe extern "C" fn(*mut Writer, *const u8, usize),
+    }
+    impl Sink {
+        fn new(writer: &mut Writer) -> Self {
+            Self { context: ptr::from_mut(writer), append: append_bytes }
+        }
+    }
+
+    unsafe extern "C" fn append_bytes(context: *mut Writer, bytes: *const u8, count: usize) {
+        let writer = unsafe { &mut *context };
+        writer.0.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)]
+    enum ReadStatus {
+        Ready, Truncated, Overflow, Boolean, Utf8, Kind, Parameter, Part, Collective,
+        TileOperation, Scalar, Source, Origin,
+    }
+
+    #[repr(C)]
+    struct ReadResult {
+        end: usize,
+        largest_end: usize,
+        bad_text: Bytes,
+        status: ReadStatus,
+        reversed: u32,
+        source_status: source::Status,
+    }
+
+    #[repr(C)]
+    struct ReadHost {
+        context: *mut OriginReader,
+        origin: unsafe extern "C" fn(*mut OriginReader, Bytes, &mut usize, u32, Sink) -> u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.abi_observation::capture_function_abi"]
+        fn capture_function_abi(input: Input, sink: Sink);
+        #[link_name = "bootstrap.abi_observation::report_function_abi"]
+        fn report_function_abi(input: Input, selection: Selection, sink: Sink);
+        #[link_name = "bootstrap.abi_observation_read::read_function_abi"]
+        fn read_function_abi(input: Bytes, start: usize, selection: Selection, host: ReadHost, sink: Sink, output: u32)
+            -> ReadResult;
+    }
+
+    fn input(abi: &EmittedAbi) -> Input {
+        Input {
+            context: ptr::from_ref(abi), definition: abi.definition.as_ref().map_or(ptr::null(), ptr::from_ref),
+            instance: Bytes::from_slice(abi.instance.as_deref().unwrap_or("").as_bytes()),
+            has_instance: u32::from(abi.instance.is_some()), count: abi.ranges.len(), event, leaf,
+        }
+    }
+
+    unsafe extern "C" fn leaf(value: *const c_void, leaf: Leaf, report: u32, sink: Sink) {
+        let writer = unsafe { &mut *sink.context };
+        match leaf {
+            Leaf::Definition => {
+                let value = unsafe { &*value.cast::<ir::SourceOrigin>() };
+                if report == 0 { value.encode(writer); }
+                else { writer.0.extend_from_slice(value.ir_json().as_bytes()); }
+            }
+            Leaf::Site => {
+                let value = unsafe { &*value.cast::<ir::SourceSite>() };
+                if report == 0 { value.encode(writer); }
+                else { writer.0.extend_from_slice(value.ir_json().as_bytes()); }
+            }
+            Leaf::Operation => {
+                let value = unsafe { &*value.cast::<ir::OperationOrigin>() };
+                if report == 0 { value.encode(writer); }
+                else { writer.0.extend_from_slice(value.ir_json().as_bytes()); }
+            }
+        }
+    }
+
+    impl Encode for EmittedAbi {
+        fn encode(&self, writer: &mut Writer) {
+            unsafe { capture_function_abi(input(self), Sink::new(writer)); }
+        }
+    }
+
+    pub(in crate::native::facts) fn emitted_json(abi: &EmittedAbi, selected: Option<&Range<usize>>) -> String {
+        let mut output = Writer(Vec::new());
+        unsafe {
+            report_function_abi(input(abi), selected.into(), Sink::new(&mut output));
+            String::from_utf8_unchecked(output.0)
+        }
+    }
+
+    unsafe extern "C" fn event(abi: *const EmittedAbi, index: usize) -> Event {
+        let abi = unsafe { &*abi };
+        let current = &abi.ranges[index];
+        let mut row = Event { start: current.start, end: current.end, ..Event::default() };
+        row.kind = match &current.kind {
+            AbiRangeKind::HiddenResultHome { slot } => {
+                row.values[0] = *slot as u64;
+                0
+            }
+            AbiRangeKind::ParameterHome { slot, parameter_index, origin } => {
+                row.values[0] = *slot as u64;
+                row.values[1] = *parameter_index as u64;
+                row.parameter = Parameter::from_origin(origin.as_deref());
+                1
+            }
+            AbiRangeKind::ParameterInput { slot, parameter_index, origin } => {
+                row.values[0] = *slot as u64;
+                row.values[1] = *parameter_index as u64;
+                row.parameter = Parameter::from_origin(origin.as_deref());
+                2
+            }
+            AbiRangeKind::ScratchSave => 3,
+            AbiRangeKind::ScratchRestore => 4,
+            AbiRangeKind::FrameAllocate { bytes } => {
+                row.values[0] = *bytes as u64;
+                5
+            }
+            AbiRangeKind::FrameRelease { bytes } => {
+                row.values[0] = *bytes as u64;
+                6
+            }
+            AbiRangeKind::NonvolatileSave => 7,
+            AbiRangeKind::NonvolatileRestore => 8,
+            AbiRangeKind::ResultAddressSave { stack_offset } => {
+                row.values[0] = *stack_offset as u64;
+                9
+            }
+            AbiRangeKind::IndirectResult { stack_offset } => {
+                row.values[0] = *stack_offset as u64;
+                10
+            }
+            AbiRangeKind::FloatResult => 11,
+            AbiRangeKind::IntegerResult => 12,
+            AbiRangeKind::FallibleSuccessStatus => 13,
+            AbiRangeKind::FunctionReturn => 14,
+            AbiRangeKind::ParallelRange { part, origin } => {
+                row.origin = ptr::from_ref(origin);
+                parallel(part, &mut row);
+                15
+            }
+        };
+        row
+    }
+
+    fn parallel(part: &ParallelRangePart, row: &mut Event) {
+        row.part = match part {
+            ParallelRangePart::Enter { frame_bytes } => {
+                row.values[0] = *frame_bytes as u64;
+                0
+            }
+            ParallelRangePart::ScalarBounds => 1,
+            ParallelRangePart::ScalarSelection { binding, offset } => {
+                row.values[0] = *binding as u64;
+                row.values[1] = *offset as u64;
+                2
+            }
+            ParallelRangePart::ScalarAdvance => 3,
+            ParallelRangePart::ScalarBackEdge => 4,
+            ParallelRangePart::Exit { frame_bytes } => {
+                row.values[0] = *frame_bytes as u64;
+                5
+            }
+            ParallelRangePart::PacketBounds => 6,
+            ParallelRangePart::PacketCollect { binding, offset } => {
+                row.values[0] = *binding as u64;
+                row.values[1] = *offset as u64;
+                7
+            }
+            ParallelRangePart::PacketAdvance => 8,
+            ParallelRangePart::PacketBackEdge => 9,
+            ParallelRangePart::PacketTail => 10,
+            ParallelRangePart::TileInputBoundary { width } => {
+                row.values[0] = *width as u64;
+                11
+            }
+            ParallelRangePart::TileInputCopy { binding, source_offset, storage_offset, unit_bytes } => {
+                row.values[0] = *binding as u64;
+                row.values[1] = *source_offset as u64;
+                row.values[2] = *storage_offset as u64;
+                row.values[3] = *unit_bytes as u64;
+                12
+            }
+            ParallelRangePart::TileBase { storage_offset } => {
+                row.values[0] = *storage_offset as u64;
+                13
+            }
+            ParallelRangePart::TilePhaseEnter { phase } => {
+                row.values[0] = *phase as u64;
+                14
+            }
+            ParallelRangePart::TilePhaseAdvance { phase } => {
+                row.values[0] = *phase as u64;
+                15
+            }
+            ParallelRangePart::TilePrivatePointer { phase, restore } => {
+                row.values[0] = *phase as u64;
+                row.values[1] = u64::from(*restore);
+                16
+            }
+            ParallelRangePart::TilePrivate { phase, restore, local, slot, storage_offset, scalar } => {
+                row.values[0] = *phase as u64;
+                row.values[1] = u64::from(*restore);
+                row.values[2] = u64::from(*local);
+                row.values[3] = *slot as u64;
+                row.values[4] = *storage_offset as u64;
+                row.values[5] = *scalar as u64;
+                17
+            }
+            ParallelRangePart::TilePublishPointer { tile } => {
+                row.values[0] = *tile as u64;
+                18
+            }
+            ParallelRangePart::TilePublishLoad { tile, word, value, scalar } => {
+                row.values[0] = *tile as u64;
+                row.values[1] = *word as u64;
+                row.values[2] = *value as u64;
+                row.values[3] = *scalar as u64;
+                19
+            }
+            ParallelRangePart::TilePublishShift { tile, word, value, scalar, part } => {
+                row.values[0] = *tile as u64;
+                row.values[1] = *word as u64;
+                row.values[2] = *value as u64;
+                row.values[3] = *scalar as u64;
+                row.values[4] = *part as u64;
+                20
+            }
+            ParallelRangePart::TilePublishStore { tile, word, value, scalar, part, storage_offset, unit_bytes } => {
+                row.values[0] = *tile as u64;
+                row.values[1] = *word as u64;
+                row.values[2] = *value as u64;
+                row.values[3] = *scalar as u64;
+                row.values[4] = *part as u64;
+                row.values[5] = *storage_offset as u64;
+                row.values[6] = *unit_bytes as u64;
+                21
+            }
+            ParallelRangePart::TileCollective { tile, word, result, scalar, operation, part } => {
+                row.values[0] = *tile as u64;
+                row.values[1] = *word as u64;
+                row.values[2] = *result as u64;
+                row.values[3] = *scalar as u64;
+                row.values[4] = tile_operation(*operation);
+                collective(part, row);
+                22
+            }
+        };
+    }
+
+    fn collective(part: &TileCollectivePart, row: &mut Event) {
+        row.collective = match part {
+            TileCollectivePart::Setup { input_offset, output_offset, length_offset, plane_stride } => {
+                row.values[5] = *input_offset as u64;
+                row.values[6] = *output_offset as u64;
+                row.values[7] = *length_offset as u64;
+                row.values[8] = *plane_stride as u64;
+                0
+            }
+            TileCollectivePart::Identity { bits } => {
+                row.values[5] = *bits as u64;
+                1
+            }
+            TileCollectivePart::ScanOutput => 2,
+            TileCollectivePart::Accumulate { input_high_delta, loop_start } => {
+                row.values[5] = *input_high_delta as u64;
+                row.values[6] = *loop_start as u64;
+                3
+            }
+            TileCollectivePart::Fill { length_offset, loop_start } => {
+                row.values[5] = *length_offset as u64;
+                row.values[6] = *loop_start as u64;
+                4
+            }
+        };
+    }
+
+    fn tile_operation(value: ir::TileOp) -> u64 {
+        match value {
+            ir::TileOp::ReduceSum => 0,
+            ir::TileOp::ScanExclusiveSum => 1,
+            ir::TileOp::ReduceMin => 2,
+            ir::TileOp::ReduceMax => 3,
+            ir::TileOp::ScanExclusiveMin => 4,
+            ir::TileOp::ScanExclusiveMax => 5,
+            ir::TileOp::ReduceBitAnd => 6,
+            ir::TileOp::ReduceBitOr => 7,
+            ir::TileOp::ReduceBitXor => 8,
+            ir::TileOp::ScanExclusiveBitAnd => 9,
+            ir::TileOp::ScanExclusiveBitOr => 10,
+            ir::TileOp::ScanExclusiveBitXor => 11,
+        }
+    }
+
+    struct OriginReader { error: Option<Box<dyn std::error::Error>> }
+
+    impl OriginReader {
+        fn host(&mut self) -> ReadHost {
+            ReadHost { context: ptr::from_mut(self), origin: Self::read }
+        }
+
+        unsafe extern "C" fn read(context: *mut Self, bytes: Bytes, position: &mut usize, report: u32, sink: Sink) -> u32 {
+            let context = unsafe { &mut *context };
+            let input = unsafe { bytes.borrowed() };
+            let mut reader = Reader::new(&input[*position..]);
+            let result = OperationOrigin::decode(&mut reader)
+                .and_then(|origin| reader.with_native_input(|_, used| Ok((origin, *used))));
+            match result {
+                Ok((value, used)) => {
+                    *position += used;
+                    if report != 0 {
+                        let writer = unsafe { &mut *sink.context };
+                        writer.0.extend_from_slice(value.ir_json().as_bytes());
+                    }
+                    1
+                }
+                Err(error) => { context.error = Some(error); 0 }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct FunctionAbi {
+        bytes: Vec<u8>,
+        largest_end: usize,
+        reversed: bool,
+    }
+
+    impl Encode for FunctionAbi {
+        fn encode(&self, writer: &mut Writer) { writer.0.extend_from_slice(&self.bytes); }
+    }
+
+    impl Decode for FunctionAbi {
+        fn decode(reader: &mut Reader<'_>) -> Result<Self> {
+            reader.with_native_input(|input, position| {
+                let mut origin = OriginReader { error: None };
+                let sink = Sink { context: ptr::null_mut(), append: append_bytes };
+                let result = unsafe { read_function_abi(Bytes::from_slice(input), *position,
+                    None.into(), origin.host(), sink, 0) };
+                match result.status {
+                    ReadStatus::Ready => {}
+                    ReadStatus::Truncated => return Err("模块接口被截断".into()),
+                    ReadStatus::Overflow => return Err("模块接口长度溢出".into()),
+                    ReadStatus::Boolean => return Err("模块布尔值编码错误".into()),
+                    ReadStatus::Utf8 => return Err(source::utf8_error(unsafe { result.bad_text.borrowed() })),
+                    ReadStatus::Kind => return Err("模块枚举编码错误：AbiRangeKind<O,P>".into()),
+                    ReadStatus::Parameter => return Err("模块枚举编码错误：Parameter".into()),
+                    ReadStatus::Part => return Err("模块枚举编码错误：crate::native::ParallelRangePart".into()),
+                    ReadStatus::Collective => return Err("模块枚举编码错误：crate::native::TileCollectivePart".into()),
+                    ReadStatus::TileOperation => return Err("模块枚举编码错误：ir::TileOp".into()),
+                    ReadStatus::Scalar => return Err("模块枚举编码错误：ir::Scalar".into()),
+                    ReadStatus::Source => unsafe { result.source_status.check(result.bad_text.data, result.bad_text.length) }?,
+                    ReadStatus::Origin => return Err(origin.error.unwrap()),
+                }
+                let bytes = input[*position..result.end].to_vec();
+                *position = result.end;
+                Ok(Self { bytes, largest_end: result.largest_end, reversed: result.reversed != 0 })
+            })
+        }
+    }
+
+    impl FunctionAbi {
+        pub(super) fn validate(&self, main_end: usize) -> Result<()> {
+            if self.reversed || self.largest_end > main_end {
+                return Err("CPU ABI range is outside its original main function".into());
+            }
+            Ok(())
+        }
+
+        pub(super) fn json(&self, selected: Option<&Range<usize>>) -> String {
+            let mut output = Writer(Vec::new());
+            let mut origin = OriginReader { error: None };
+            unsafe {
+                read_function_abi(Bytes::from_slice(&self.bytes), 0, selected.into(),
+                    origin.host(), Sink::new(&mut output), 1);
+                String::from_utf8_unchecked(output.0)
+            }
+        }
     }
 }
