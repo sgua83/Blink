@@ -194,3 +194,10 @@ extern "C" ContractPathRange next_contract_member(address parts, usize count, us
 extern "C" ContractPathRange next_contract_level(address parts, usize count, usize start) on cpu;
 extern "C" u32 contract_path_is_length(address text, address parts, usize count) on cpu;
 extern "C" usize skip_initial_contract_elements(address parts, usize count) on cpu;
+
+enum RootLengthState:u32 { Other=0; Pair=1; InvalidKind=2; InvalidRoot=3; };
+struct RootLengthInput { usize left; usize right; RootLengthState state; };
+struct RootLengthFailure { usize index; RootLengthState state; };
+extern "C" RootLengthFailure collect_root_lengths(usize count, address context,
+    cfn<RootLengthInput,address,usize> read, cfn<void,address,usize,usize> publish) on cpu
+    requires nonzero(read) requires nonzero(publish);

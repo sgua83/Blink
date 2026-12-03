@@ -156,18 +156,59 @@ pub(super) fn root_lengths(
     definition: &Definition,
     contracts: &[FunctionContract],
 ) -> Result<Vec<(usize, usize)>> {
-    let mut relations = BTreeSet::new();
-    for contract in contracts {
-        let ContractPredicate::SameLength { left, right } = &contract.predicate else { continue; };
-        if contract.kind != ContractKind::Requires {
-            return definition.source.fail(contract.span, "B225", "same_length声明输入dataset的requires前提");
-        }
-        let (Some(Root::Data(a, _)), Some(Root::Data(b, _))) = (env.get(left), env.get(right)) else {
-            return definition.source.fail(contract.span, "B225", "same_length需要两个dataset形参");
-        };
-        relations.insert(((*a).min(*b), (*a).max(*b)));
+    #[repr(u32)]
+    enum State { Other, Pair, InvalidKind, InvalidRoot }
+    #[repr(C)]
+    struct Input {
+        left: usize,
+        right: usize,
+        state: State,
     }
-    Ok(relations.into_iter().collect())
+    #[repr(C)]
+    struct Failure {
+        index: usize,
+        state: State,
+    }
+    struct Context<'a> {
+        env: &'a BTreeMap<String, Root>,
+        contracts: &'a [FunctionContract],
+        relations: Vec<(usize, usize)>,
+    }
+    unsafe extern "C" fn read(context: *mut std::ffi::c_void, index: usize) -> Input {
+        let context = unsafe { &*context.cast::<Context<'_>>() };
+        let contract = &context.contracts[index];
+        let state = |state| Input { left: 0, right: 0, state };
+        let ContractPredicate::SameLength { left, right } = &contract.predicate else {
+            return state(State::Other);
+        };
+        if contract.kind != ContractKind::Requires {
+            return state(State::InvalidKind);
+        }
+        let (Some(Root::Data(a, _)), Some(Root::Data(b, _))) = (context.env.get(left), context.env.get(right)) else {
+            return state(State::InvalidRoot);
+        };
+        Input { left: *a, right: *b, state: State::Pair }
+    }
+    unsafe extern "C" fn publish(context: *mut std::ffi::c_void, left: usize, right: usize) {
+        let context = unsafe { &mut *context.cast::<Context<'_>>() };
+        context.relations.push((left, right));
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::collect_root_lengths"]
+        fn collect_root_lengths(
+            count: usize, context: *mut std::ffi::c_void,
+            read: unsafe extern "C" fn(*mut std::ffi::c_void, usize) -> Input,
+            publish: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
+        ) -> Failure;
+    }
+    let mut context = Context { env, contracts, relations: Vec::new() };
+    let result = unsafe { collect_root_lengths(contracts.len(), std::ptr::from_mut(&mut context).cast(), read, publish) };
+    let message = match result.state {
+        State::InvalidKind => "same_length声明输入dataset的requires前提",
+        State::InvalidRoot => "same_length需要两个dataset形参",
+        State::Other | State::Pair => return Ok(context.relations),
+    };
+    definition.source.fail(contracts[result.index].span, "B225", message)
 }
 struct Length {
     root: String,

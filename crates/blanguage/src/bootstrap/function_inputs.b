@@ -646,3 +646,63 @@ extern "C" u32 contract_path_is_length(address text, address parts, usize count)
 extern "C" usize skip_initial_contract_elements(address parts, usize count) on cpu {
     return count != 0u64 && contract_path_part(parts,0u64).kind == ContractPathKind::Elements ? 1u64 : 0u64;
 }
+
+struct RootLengthPair { usize left; usize right; };
+
+extern "C" void qsort(address pairs, usize count, usize bytes,
+    cfn<i32,address,address> compare) on cpu from "ucrtbase.dll";
+
+extern "C" i32 compare_root_length_pair(address left, address right) on cpu {
+    let a = unsafe_position<RootLengthPair>(left);
+    let b = unsafe_position<RootLengthPair>(right);
+    if (a.left != b.left) { return a.left < b.left ? i32(-1) : i32(1); }
+    if (a.right != b.right) { return a.right < b.right ? i32(-1) : i32(1); }
+    return i32(0);
+}
+
+address root_length_pair_at(address pairs, usize index) on cpu {
+    return unsafe_address(address_bits(pairs) + index * size_of<RootLengthPair>());
+}
+
+extern "C" RootLengthFailure collect_root_lengths(usize count, address context,
+    cfn<RootLengthInput,address,usize> read, cfn<void,address,usize,usize> publish) on cpu
+    requires nonzero(read) requires nonzero(publish) {
+    address pairs = address();
+    usize capacity = 0u64;
+    usize size = 0u64;
+    usize index = 0u64;
+    while (index < count) {
+        let input = read(context,index);
+        if (input.state != RootLengthState::Other) {
+            if (input.state != RootLengthState::Pair) {
+                free(pairs);
+                return RootLengthFailure(index,input.state);
+            }
+            if (size == capacity) {
+                capacity = max(4u64,capacity*2u64);
+                pairs = realloc(pairs,capacity*size_of<RootLengthPair>());
+                if (pairs == address()) { abort(); }
+            }
+            let pair = RootLengthPair(min(input.left,input.right),max(input.left,input.right));
+            unsafe_position<RootLengthPair>(root_length_pair_at(pairs,size)) = pair;
+            size += 1u64;
+        }
+        index += 1u64;
+    }
+    if (size != 0u64) {
+        qsort(pairs,size,size_of<RootLengthPair>(),c_function(compare_root_length_pair));
+        RootLengthPair previous = unsafe_position<RootLengthPair>(pairs);
+        publish(context,previous.left,previous.right);
+        index = 1u64;
+        while (index < size) {
+            let pair = unsafe_position<RootLengthPair>(root_length_pair_at(pairs,index));
+            if (pair.left != previous.left || pair.right != previous.right) {
+                publish(context,pair.left,pair.right);
+                previous = pair;
+            }
+            index += 1u64;
+        }
+        free(pairs);
+    }
+    return RootLengthFailure(0u64,RootLengthState::Other);
+}
