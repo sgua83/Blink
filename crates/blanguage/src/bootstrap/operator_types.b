@@ -1874,3 +1874,49 @@ extern "C" MatrixIntrinsicStatus matrix_intrinsic_value(MatrixBuiltin builtin,u6
  if(plan.inverse!=0){matrix_result(host);}else{matrix_control(host,MatrixControl::Scalar,0u64,0u64);}
  return MatrixIntrinsicStatus::Valid;
 }
+usize place_component(PlaceComponents components, usize ordinal) on cpu {
+    let data = unsafe_address(address_bits(components.indices)+ordinal*size_of<usize>());
+    return unsafe_position<usize>(data);
+}
+
+void copy_place_component<T>(address output, usize ordinal, address input, usize component) on cpu {
+    let target = unsafe_address(address_bits(output)+ordinal*size_of<T>());
+    let original = unsafe_address(address_bits(input)+component*size_of<T>());
+    unsafe_position<T>(target) = unsafe_position<T>(original);
+}
+
+u32 project_place_components<T>(PlaceComponents components, PlaceWordInput input, address output) on cpu {
+    usize ordinal = 0u64;
+    while (ordinal < components.count) {
+        let component = place_component(components,ordinal);
+        if (component >= input.count) { return 0; }
+        copy_place_component<T>(output,ordinal,input.words,component);
+        ordinal += 1u64;
+    }
+    return 1;
+}
+
+extern "C" u32 project_place_words(PlaceComponents components, PlaceWordInput input, address output) on cpu {
+    return project_place_components<u32>(components,input,output);
+}
+
+extern "C" u32 project_place_slots(PlaceComponents components, PlaceWordInput input, address output) on cpu {
+    return project_place_components<usize>(components,input,output);
+}
+
+extern "C" u32 project_indexed_place(PlaceComponents components, PlaceWordInput input, address output,
+    PlacePositionProjection positions) on cpu requires nonzero(positions.emit) {
+    let location_limit = positions.locations == 0u64 ? input.count : positions.locations;
+    let initialization_limit = positions.initialization == 0u64 ? input.count : positions.initialization;
+    let limit = min(input.count,min(location_limit,initialization_limit));
+    usize ordinal = 0u64;
+    while (ordinal < components.count) {
+        let component = place_component(components,ordinal);
+        if (component >= limit) { return 0; }
+        copy_place_component<u32>(output,ordinal,input.words,component);
+        if (positions.locations != 0u64) { positions.emit(positions.context,component,ProjectedPosition::Location); }
+        if (positions.initialization != 0u64) { positions.emit(positions.context,component,ProjectedPosition::Initialization); }
+        ordinal += 1u64;
+    }
+    return 1;
+}

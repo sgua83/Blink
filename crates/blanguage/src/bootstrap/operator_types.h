@@ -155,6 +155,18 @@ extern "C" u32 indexed_local_byte(usize first_slot, usize storage_start, u32 byt
     cfn<u32,address,usize> ensures memory(read) component_word) on cpu
     requires nonzero(component_word);
 
+struct PlaceComponents { address indices; usize count; };
+struct PlaceWordInput { address words; usize count; };
+enum ProjectedPosition:u32 { Location=0; Initialization=1; };
+struct PlacePositionProjection {
+    address context; usize locations; usize initialization;
+    cfn<void,address,usize,ProjectedPosition> emit;
+};
+extern "C" u32 project_place_words(PlaceComponents components, PlaceWordInput input, address output) on cpu;
+extern "C" u32 project_place_slots(PlaceComponents components, PlaceWordInput input, address output) on cpu;
+extern "C" u32 project_indexed_place(PlaceComponents components, PlaceWordInput input, address output,
+    PlacePositionProjection positions) on cpu requires nonzero(positions.emit);
+
 enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; Field=4; BorrowStride=5; };
 enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; Add32=9; };
 struct DatasetAddressIr {

@@ -1,6 +1,105 @@
 //! 固定数组与数值向量按原逻辑分量索引；动态位置直接访问真实存储。
 use super::*;
 use std::{borrow::Cow, ffi::c_void};
+
+#[repr(C)]
+struct PlaceComponents { indices: *const usize, count: usize }
+
+impl PlaceComponents {
+    fn new(indices: &[usize]) -> Self { Self { indices: indices.as_ptr(), count: indices.len() } }
+}
+
+#[repr(C)]
+struct PlaceWordInput { words: *const c_void, count: usize }
+
+impl PlaceWordInput {
+    fn new<T>(words: &[T]) -> Self { Self { words: words.as_ptr().cast(), count: words.len() } }
+}
+
+#[repr(u32)]
+#[allow(dead_code)] // The native projection supplies the kind.
+enum ProjectedPosition { Location, Initialization }
+
+#[repr(C)]
+struct PlacePositionProjection {
+    context: *mut c_void,
+    locations: usize,
+    initialization: usize,
+    emit: unsafe extern "C" fn(*mut c_void, usize, ProjectedPosition),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.operator_types::project_place_words"]
+    fn b_project_place_words(components: PlaceComponents, input: PlaceWordInput, output: *mut u32) -> u32;
+    #[link_name = "bootstrap.operator_types::project_place_slots"]
+    fn b_project_place_slots(components: PlaceComponents, input: PlaceWordInput, output: *mut usize) -> u32;
+    #[link_name = "bootstrap.operator_types::project_indexed_place"]
+    fn b_project_indexed_place(
+        components: PlaceComponents, input: PlaceWordInput, output: *mut u32, positions: PlacePositionProjection,
+    ) -> u32;
+}
+
+fn project_words(words: &[u32], components: &[usize]) -> Vec<u32> {
+    let mut output = Vec::with_capacity(components.len());
+    let valid = unsafe {
+        b_project_place_words(PlaceComponents::new(components),PlaceWordInput::new(words),output.as_mut_ptr())
+    };
+    assert_ne!(valid,0,"component lies outside the original place");
+    unsafe { output.set_len(components.len()); }
+    output
+}
+
+fn project_slots(slots: &[usize], components: &[usize]) -> Vec<usize> {
+    let mut output = Vec::with_capacity(components.len());
+    let valid = unsafe {
+        b_project_place_slots(PlaceComponents::new(components),PlaceWordInput::new(slots),output.as_mut_ptr())
+    };
+    assert_ne!(valid,0,"component lies outside the original local slots");
+    unsafe { output.set_len(components.len()); }
+    output
+}
+
+struct IndexedProjection<'a> {
+    locations: &'a [Position],
+    initialization: &'a [Position],
+    projected_locations: Vec<Position>,
+    projected_initialization: Vec<Position>,
+}
+
+impl IndexedProjection<'_> {
+    unsafe extern "C" fn emit(context: *mut c_void, component: usize, kind: ProjectedPosition) {
+        let output = unsafe { &mut *context.cast::<Self>() };
+        match kind {
+            ProjectedPosition::Location => output.projected_locations.push(output.locations[component].clone()),
+            ProjectedPosition::Initialization => {
+                output.projected_initialization.push(output.initialization[component].clone());
+            }
+        }
+    }
+}
+
+fn project_indexed(
+    words: &[u32], locations: &[Position], initialization: &[Position], components: &[usize],
+) -> (Vec<u32>,Vec<Position>,Vec<Position>) {
+    let count = components.len();
+    let mut projection = IndexedProjection {
+        locations, initialization,
+        projected_locations: Vec::with_capacity(if locations.is_empty() { 0 } else { count }),
+        projected_initialization: Vec::with_capacity(if initialization.is_empty() { 0 } else { count }),
+    };
+    let host = PlacePositionProjection {
+        context: std::ptr::from_mut(&mut projection).cast(),
+        locations: locations.len(), initialization: initialization.len(), emit: IndexedProjection::emit,
+    };
+    let mut output = Vec::with_capacity(count);
+    let valid = unsafe {
+        b_project_indexed_place(PlaceComponents::new(components),PlaceWordInput::new(words),output.as_mut_ptr(),host)
+    };
+    assert_ne!(valid,0,"component lies outside the original indexed place");
+    unsafe { output.set_len(count); }
+    (output,projection.projected_locations,projection.projected_initialization)
+}
+
 impl Place {
     pub(super) fn read_only(self, local: LocalRead) -> Self {
         match self {
@@ -37,7 +136,7 @@ impl Place {
                 address,
                 scope,
                 access,
-                words: components.iter().map(|i| words[*i]).collect(),
+                words: project_words(&words,components),
             },
             Self::ApplicationElement {
                 handle,
@@ -70,14 +169,14 @@ impl Place {
                 index_range,
                 stride,
                 access,
-                words: components.iter().map(|i| words[*i]).collect(),
+                words: project_words(&words,components),
             },
             Self::AtomicParameter(_) => Self::AtomicParameter(ty),
             Self::Local(_, slots, storage) => {
-                Self::Local(ty, components.iter().map(|i| slots[*i]).collect(), storage)
+                Self::Local(ty,project_slots(&slots,components),storage)
             }
             Self::ReadOnlyLocal(_, slots, storage, local) => {
-                Self::ReadOnlyLocal(ty, components.iter().map(|i| slots[*i]).collect(), storage, local)
+                Self::ReadOnlyLocal(ty,project_slots(&slots,components),storage,local)
             }
             Self::Indexed {
                 base,
@@ -86,21 +185,10 @@ impl Place {
                 initialization,
                 locations,
                 ..
-            } => Self::Indexed {
-                ty,
-                base,
-                offset,
-                words: components.iter().map(|i| words[*i]).collect(),
-                locations: if locations.is_empty() { locations } else { components.iter().map(|i| locations[*i].clone()).collect() },
-                initialization: if initialization.is_empty() {
-                    initialization
-                } else {
-                    components
-                        .iter()
-                        .map(|i| initialization[*i].clone())
-                        .collect()
-                },
-            },
+            } => {
+                let (words,locations,initialization) = project_indexed(&words,&locations,&initialization,components);
+                Self::Indexed { ty,base,offset,words,locations,initialization }
+            }
             Self::Element {
                 binding,
                 index,
@@ -111,7 +199,7 @@ impl Place {
                 ty,
                 binding,
                 index,
-                words: components.iter().map(|i| words[*i]).collect(),
+                words: project_words(&words,components),
                 writable,
             },
             Self::ViewElement {
@@ -131,7 +219,7 @@ impl Place {
                 address,
                 index,
                 stride,
-                words: components.iter().map(|i| words[*i]).collect(),
+                words: project_words(&words,components),
             },
             Self::TileElement {
                 tile, index, words, ..
@@ -139,7 +227,7 @@ impl Place {
                 ty,
                 tile,
                 index,
-                words: components.iter().map(|i| words[*i]).collect(),
+                words: project_words(&words,components),
             },
         }
     }
