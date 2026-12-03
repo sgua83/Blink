@@ -31,3 +31,24 @@ extern "C" i32 GetProcessTimes(
     from "KERNEL32.dll";
 
 u64 file_time_ticks(FileTime value) on cpu;
+
+struct CpuThreadSample { u64 kernel; u64 user; u32 error; u32 available; };
+struct CpuClockSample { i64 ticks; CpuThreadSample thread; };
+struct CpuRangeSample {
+    address result;
+    u32 thread_id;
+    CpuClockSample started;
+    CpuClockSample finished;
+};
+struct CpuRangeCall {
+    // Range coordinates occupy the Win64 integer registers. The native call
+    // supplies full zero-extended registers for existing executable images.
+    cfn<address,address,address,u64,u64,address> entry;
+    address buffers;
+    address uniforms;
+    u32 begin;
+    u32 end;
+    address output;
+};
+extern "C" i64 cpu_range_timer_frequency() on cpu;
+extern "C" CpuRangeSample observe_cpu_range(CpuRangeCall call) on cpu requires nonzero(call.entry);

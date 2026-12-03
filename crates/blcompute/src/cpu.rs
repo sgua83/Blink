@@ -54,7 +54,7 @@ impl RangeWork<'_> {
         }
         let entry:RangeEntry=unsafe {std::mem::transmute(address)};
         unsafe {
-            observation::measure(timing, begin, end, || entry(buffers, uniforms, end, begin, output))
+            observation::measure(timing, observation::RangeCall { entry, buffers, uniforms, begin, end, output })
         }
     }
 

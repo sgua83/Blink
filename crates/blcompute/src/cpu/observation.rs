@@ -1,34 +1,45 @@
 use crate::Result;
+use blanguage::native::{BufferAddress, RangeEntry};
 use std::ffi::c_void;
 
 #[repr(C)]
-#[derive(Default)]
-struct FileTime {
-    low: u32,
-    high: u32,
+struct NativeThreadSample {
+    kernel: u64,
+    user: u64,
+    error: u32,
+    available: u32,
 }
 
-impl FileTime {
-    fn ticks(&self) -> u64 {
-        (u64::from(self.high) << 32) | u64::from(self.low)
-    }
+#[repr(C)]
+struct NativeClockSample {
+    ticks: i64,
+    thread: NativeThreadSample,
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn QueryPerformanceCounter(ticks: *mut i64) -> i32;
-    fn QueryPerformanceFrequency(ticks_per_second: *mut i64) -> i32;
-    fn GetCurrentThread() -> *mut c_void;
-    fn GetCurrentThreadId() -> u32;
-    fn GetThreadTimes(
-        thread: *mut c_void,
-        created: *mut FileTime,
-        exited: *mut FileTime,
-        kernel: *mut FileTime,
-        user: *mut FileTime,
-    ) -> i32;
-    fn GetLastError() -> u32;
-    fn SetLastError(error: u32);
+#[repr(C)]
+struct NativeRangeSample {
+    result: *mut c_void,
+    thread_id: u32,
+    started: NativeClockSample,
+    finished: NativeClockSample,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct RangeCall {
+    pub(super) entry: RangeEntry,
+    pub(super) buffers: *const BufferAddress,
+    pub(super) uniforms: *const u32,
+    pub(super) begin: u32,
+    pub(super) end: u32,
+    pub(super) output: *mut u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.time::cpu_range_timer_frequency"]
+    fn cpu_range_timer_frequency() -> i64;
+    #[link_name = "blink.windows.time::observe_cpu_range"]
+    fn observe_cpu_range(call: RangeCall) -> NativeRangeSample;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,34 +55,16 @@ pub struct CpuTimePoint {
     pub thread_time: std::result::Result<CpuThreadTime, u32>,
 }
 
-impl CpuThreadTime {
-    fn read() -> std::result::Result<Self, u32> {
-        let mut created = FileTime::default();
-        let mut exited = FileTime::default();
-        let mut kernel = FileTime::default();
-        let mut user = FileTime::default();
-        unsafe {
-            let status = GetThreadTimes(
-                GetCurrentThread(),
-                &mut created,
-                &mut exited,
-                &mut kernel,
-                &mut user,
-            );
-            if status == 0 {
-                Err(GetLastError())
-            } else {
-                Ok(Self { kernel_100ns: kernel.ticks(), user_100ns: user.ticks() })
-            }
-        }
+impl From<NativeClockSample> for CpuTimePoint {
+    fn from(sample: NativeClockSample) -> Self {
+        let thread = sample.thread;
+        let thread_time = if thread.available == 0 {
+            Err(thread.error)
+        } else {
+            Ok(CpuThreadTime { kernel_100ns: thread.kernel, user_100ns: thread.user })
+        };
+        Self { qpc_ticks: sample.ticks, thread_time }
     }
-}
-
-fn qpc_ticks() -> i64 {
-    let mut ticks = 0;
-    // A valid output on supported Windows always supplies QPC.
-    unsafe { QueryPerformanceCounter(&mut ticks) };
-    ticks
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,12 +92,7 @@ pub struct CpuRangeTimings {
 
 impl CpuRangeTimings {
     pub fn new() -> Self {
-        let mut ticks_per_second = 0;
-        unsafe {
-            let previous = GetLastError();
-            QueryPerformanceFrequency(&mut ticks_per_second);
-            SetLastError(previous);
-        }
+        let ticks_per_second = unsafe { cpu_range_timer_frequency() };
         Self { ticks_per_second, calls: Vec::new() }
     }
 }
@@ -130,28 +118,16 @@ pub(super) unsafe fn capture<T>(
 }
 
 /// An observed invocation owns its destination until the original caller joins.
-pub(super) unsafe fn measure(
-    timing: Option<*mut CpuRangeTiming>,
-    begin: u32,
-    end: u32,
-    run: impl FnOnce() -> *mut c_void,
-) -> *mut c_void {
+pub(super) unsafe fn measure(timing: Option<*mut CpuRangeTiming>, call: RangeCall) -> *mut c_void {
     let Some(timing) = timing else {
-        return run();
+        return unsafe { (call.entry)(call.buffers, call.uniforms, call.end, call.begin, call.output) };
     };
-    let previous = unsafe { GetLastError() };
-    let thread_id = unsafe { GetCurrentThreadId() };
-    let thread_time = CpuThreadTime::read();
-    let started = CpuTimePoint { qpc_ticks: qpc_ticks(), thread_time };
-    unsafe { SetLastError(previous) };
-
-    let result = run();
-
-    let previous = unsafe { GetLastError() };
-    let finished = CpuTimePoint { qpc_ticks: qpc_ticks(), thread_time: CpuThreadTime::read() };
+    let sample = unsafe { observe_cpu_range(call) };
     unsafe {
-        SetLastError(previous);
-        timing.write(CpuRangeTiming { begin, end, thread_id, failed: !result.is_null(), started, finished });
+        timing.write(CpuRangeTiming {
+            begin: call.begin, end: call.end, thread_id: sample.thread_id, failed: !sample.result.is_null(),
+            started: sample.started.into(), finished: sample.finished.into(),
+        });
     }
-    result
+    sample.result
 }
