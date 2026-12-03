@@ -802,10 +802,6 @@ struct SegmentDispatch {
     u32 lane; u32 shared; u32 pointer; u32 active; u32 count;
     u32 run; u32 end; u32 before;
 };
-enum EntryOutput:u32 {
-    Main=0; Tail=1; ScanAdd=2; Scatter=3; SegmentedFinish=4; RootAdd=5;
-    Dispatch=6; Selector=7; Additional=8;
-};
 enum EntryKernel:u32 {
     None=0; PrepareMain=1; PrepareTail=2; PrepareAdd=3; Temporary=4;
     Main=5; Tail=6; Add=7;
@@ -815,12 +811,24 @@ struct StageEntryInput {
     usize keys; usize prefix_binding; u32 prefix_word;
     u32 workgroup_width;
 };
-struct StageEntryRequest {
-    ShaderPass pass; EntryOutput output; EntryKernel kernel; u32 flags;
+struct StageEntryRequest { ShaderPass pass; EntryKernel kernel; u32 flags; };
+struct StageWords { address data; usize count; usize capacity; };
+struct StageShaderResult { StageWords words; u64 shared_bytes; u32 emitted; };
+enum StageFinish:u32 { Absent=0; Scatter=1; Segmented=2; RootAdd=3; };
+struct AdditionalStageShader { StageWords words; u32 ranks; };
+struct ShaderStageProduct {
+    StageWords main; StageWords tail; StageWords scan_add; StageWords finish;
+    StageWords dispatch; StageWords selector;
+    address additional; usize additional_count;
+    u64 shared_bytes; StageFinish finish_role;
 };
-struct StageEntrySink { address context; cfn<u32,address,StageEntryRequest> emit; };
-extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) on cpu
-    requires nonzero(sink.emit) requires nonzero(input.shape.width);
+struct StageEntrySink {
+    address context;
+    cfn<StageShaderResult,address,StageEntryRequest> emit;
+    cfn<void,address,address,u32> complete;
+};
+extern "C" void emit_stage_product(StageEntryInput input, StageEntrySink sink) on cpu
+    requires nonzero(sink.emit) requires nonzero(sink.complete) requires nonzero(input.shape.width);
 
 struct WorkgroupLayout { u32 scan; u32 local_index; u32 ranks; u32 words; };
 struct ShaderBodyDomain {

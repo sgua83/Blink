@@ -28,6 +28,105 @@ pub struct StageCode {
     pub additional: Option<Vec<ShaderCode>>,
 }
 
+#[cfg(feature = "compiler")]
+pub(super) mod stage_output {
+    use super::{ShaderCode, StageCode};
+    use std::mem::ManuallyDrop;
+
+    #[derive(Default)]
+    #[repr(C)]
+    pub(in crate::spirv) struct StageWords {
+        data: *mut u32,
+        count: usize,
+        capacity: usize,
+    }
+
+    impl From<Vec<u32>> for StageWords {
+        fn from(words: Vec<u32>) -> Self {
+            let mut words = ManuallyDrop::new(words);
+            Self { data: words.as_mut_ptr(), count: words.len(), capacity: words.capacity() }
+        }
+    }
+
+    impl StageWords {
+        unsafe fn into_vec(self) -> Vec<u32> {
+            let words = ManuallyDrop::new(self);
+            unsafe { Vec::from_raw_parts(words.data, words.count, words.capacity) }
+        }
+
+        fn optional(self) -> Option<Vec<u32>> {
+            (!self.data.is_null()).then(|| unsafe { self.into_vec() })
+        }
+    }
+
+    impl Drop for StageWords {
+        fn drop(&mut self) {
+            if !self.data.is_null() {
+                drop(unsafe { Vec::from_raw_parts(self.data, self.count, self.capacity) });
+            }
+        }
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)] // Produced by the B stage planner.
+    enum FinishRole { Absent, Scatter, Segmented, RootAdd }
+
+    impl FinishRole {
+        fn name(self) -> Option<&'static str> {
+            match self {
+                Self::Absent => None,
+                Self::Scatter => Some("scatter"),
+                Self::Segmented => Some("finish"),
+                Self::RootAdd => Some("root-add"),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct AdditionalStageShader { words: StageWords, ranks: u32 }
+
+    #[repr(C)]
+    pub(in crate::spirv) struct ShaderStageProduct {
+        main: StageWords,
+        tail: StageWords,
+        scan_add: StageWords,
+        finish: StageWords,
+        dispatch: StageWords,
+        selector: StageWords,
+        additional: *const AdditionalStageShader,
+        additional_count: usize,
+        shared_bytes: u64,
+        finish_role: FinishRole,
+    }
+
+    impl ShaderStageProduct {
+        pub(in crate::spirv) unsafe fn into_stage(self) -> (StageCode, u64) {
+            let additional = (self.additional_count != 0).then(|| {
+                (0..self.additional_count).map(|index| {
+                    let shader = unsafe { self.additional.add(index).read() };
+                    ShaderCode { words: unsafe { shader.words.into_vec() }, ranks: shader.ranks != 0 }
+                }).collect()
+            });
+            let code = StageCode {
+                main: unsafe { self.main.into_vec() },
+                tail: self.tail.optional(),
+                scan_add: self.scan_add.optional(),
+                finish: self.finish_role.name().map(|name| (name.into(), unsafe { self.finish.into_vec() })),
+                dispatch: self.dispatch.optional(),
+                selector: self.selector.optional(),
+                additional,
+            };
+            (code, self.shared_bytes)
+        }
+
+        pub(in crate::spirv) unsafe fn discard(self) {
+            for index in 0..self.additional_count {
+                drop(unsafe { self.additional.add(index).read() });
+            }
+        }
+    }
+}
+
 pub const SCAN_WIDTH: u32 = 64;
 /// Vulkan dispatch dimensions followed by one shader-side element count.
 pub const DISPATCH_RECORD_BYTES: usize = 16;

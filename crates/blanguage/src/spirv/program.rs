@@ -1,7 +1,7 @@
 //! 编译完整阶段及实际消费的集合／间接启动入口；GPU 资源装载不再调用 Shader 发射器。
 use super::*;
-use crate::spirv::image::ScanShape;
-use std::{ffi::c_void, ops::Deref};
+use crate::spirv::image::{ScanShape, stage_output::{ShaderStageProduct, StageWords}};
+use std::{ffi::c_void, mem::MaybeUninit, ops::Deref};
 
 pub fn compile_program<P: Deref<Target = Program>>(program: P) -> Result<ProgramImage<P>, String> {
     crate::Compiler::available().map_err(|error| error.to_string())?.spirv(program)
@@ -42,12 +42,6 @@ impl crate::Compiler {
 
 #[allow(dead_code)] // Passed by bootstrap.spirv_envelope.
 #[repr(u32)]
-enum EntryOutput {
-    Main, Tail, ScanAdd, Scatter, SegmentedFinish, RootAdd, Dispatch, Selector, Additional,
-}
-
-#[allow(dead_code)] // Passed by bootstrap.spirv_envelope.
-#[repr(u32)]
 enum EntryKernel { None, PrepareMain, PrepareTail, PrepareAdd, Temporary, Main, Tail, Add }
 
 #[repr(C)]
@@ -64,30 +58,73 @@ struct StageEntryInput {
 #[repr(C)]
 struct StageEntryRequest {
     pass: ShaderPass,
-    output: EntryOutput,
     kernel: EntryKernel,
     flags: u32,
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct StageShaderResult {
+    words: StageWords,
+    shared_bytes: u64,
+    emitted: u32,
 }
 
 #[repr(C)]
 struct StageEntrySink {
     context: *mut c_void,
-    emit: unsafe extern "C" fn(*mut c_void, StageEntryRequest) -> u32,
+    emit: unsafe extern "C" fn(*mut c_void, StageEntryRequest) -> StageShaderResult,
+    complete: unsafe extern "C" fn(*mut c_void, *const ShaderStageProduct, u32),
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.spirv_envelope::emit_stage_entries"]
-    fn emit_stage_entries(input: StageEntryInput, sink: StageEntrySink);
+    #[link_name = "bootstrap.spirv_envelope::emit_stage_product"]
+    fn emit_stage_product(input: StageEntryInput, sink: StageEntrySink);
 }
 
-fn compile_entries<F: FnMut(StageEntryRequest) -> bool>(input: StageEntryInput, mut emit: F) {
-    unsafe extern "C" fn forward<F: FnMut(StageEntryRequest) -> bool>(
-        context: *mut c_void, request: StageEntryRequest,
-    ) -> u32 {
-        u32::from(unsafe { (&mut *context.cast::<F>())(request) })
+struct StageAssembly<F> {
+    emit: F,
+    product: MaybeUninit<(StageCode, u64)>,
+    error: Option<&'static str>,
+}
+
+fn compile_entries<F>(input: StageEntryInput, emit: F) -> Result<(StageCode, u64), &'static str>
+where
+    F: FnMut(StageEntryRequest) -> Result<(Vec<u32>, u64), &'static str>,
+{
+    unsafe extern "C" fn emit_entry<F>(context: *mut c_void, request: StageEntryRequest) -> StageShaderResult
+    where
+        F: FnMut(StageEntryRequest) -> Result<(Vec<u32>, u64), &'static str>,
+    {
+        let assembly = unsafe { &mut *context.cast::<StageAssembly<F>>() };
+        match (assembly.emit)(request) {
+            Ok((words, shared_bytes)) => StageShaderResult { words: StageWords::from(words), shared_bytes, emitted: 1 },
+            Err(error) => {
+                assembly.error = Some(error);
+                StageShaderResult::default()
+            }
+        }
     }
-    let context = std::ptr::from_mut(&mut emit).cast();
-    unsafe { emit_stage_entries(input, StageEntrySink { context, emit: forward::<F> }); }
+
+    unsafe extern "C" fn complete<F>(context: *mut c_void, product: *const ShaderStageProduct, ready: u32) {
+        let assembly = unsafe { &mut *context.cast::<StageAssembly<F>>() };
+        // Blink keeps the descriptor array live through this call and transfers each word buffer once.
+        let product = unsafe { product.read() };
+        if ready != 0 {
+            assembly.product.write(unsafe { product.into_stage() });
+        } else {
+            unsafe { product.discard() };
+        }
+    }
+
+    let mut assembly = StageAssembly { emit, product: MaybeUninit::uninit(), error: None };
+    let context = std::ptr::from_mut(&mut assembly).cast();
+    unsafe { emit_stage_product(input, StageEntrySink { context, emit: emit_entry::<F>, complete: complete::<F> }); }
+    match assembly.error {
+        Some(error) => Err(error),
+        // The native producer completes the product after the last successful entry.
+        None => Ok(unsafe { assembly.product.assume_init() }),
+    }
 }
 
 pub(crate) fn compile_stage(
@@ -112,17 +149,12 @@ pub(crate) fn compile_stage(
         shape, prefix: u32::from(stage.prefix.is_some()), root_add: u32::from(root_add),
         keys, prefix_binding, prefix_word, workgroup_width: layout.workgroup_width(),
     };
-    let mut code = StageCode {
-        main: Vec::new(), tail: None, scan_add: None, finish: None, dispatch: None, selector: None, additional: None,
-    };
     let mut original_facts = None;
     let mut main_kernel = None;
     let mut tail_kernel = None;
     let mut add_kernel = None;
-    let mut error = None;
-    compile_entries(input, |request| {
+    let (code, shared_bytes) = compile_entries(input, |request| {
         const SUMMARY: u32 = 1;
-        const RANKS: u32 = 2;
         const SHARED_FACTS: u32 = 4;
         let pass = request.pass;
         let temporary;
@@ -152,28 +184,11 @@ pub(crate) fn compile_stage(
             .then(|| &*original_facts.get_or_insert_with(|| {
                 ShaderStageFacts::new(&stage.operation, &stage.code, &stage.registers, true, true)
             }));
-        let result = emit_shader(
+        emit_shader(
             program, stage, pass, &inputs, &tile_layout, features, kernel, facts,
             request.flags & SUMMARY != 0,
-        );
-        let (words, bytes) = match result {
-            Ok(result) => result,
-            Err(value) => { error = Some(value); return false; }
-        };
-        layout.shared_bytes = layout.shared_bytes.max(bytes);
-        match request.output {
-            EntryOutput::Main => code.main = words,
-            EntryOutput::Tail => code.tail = Some(words),
-            EntryOutput::ScanAdd => code.scan_add = Some(words),
-            EntryOutput::Scatter => code.finish = Some(("scatter".into(), words)),
-            EntryOutput::SegmentedFinish => code.finish = Some(("finish".into(), words)),
-            EntryOutput::RootAdd => code.finish = Some(("root-add".into(), words)),
-            EntryOutput::Dispatch => code.dispatch = Some(words),
-            EntryOutput::Selector => code.selector = Some(words),
-            EntryOutput::Additional => code.additional.get_or_insert_with(Vec::new)
-                .push(ShaderCode { words, ranks: request.flags & RANKS != 0 }),
-        }
-        true
-    });
-    error.map_or(Ok((layout, code)), Err)
+        )
+    })?;
+    layout.shared_bytes = shared_bytes;
+    Ok((layout, code))
 }

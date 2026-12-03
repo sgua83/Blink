@@ -6475,9 +6475,41 @@ extern "C" ShaderPass shader_pass(EntryPass kind, usize parameter, u32 word) on 
     return ShaderPass(kind, u32(numeric), parameter, word, u32(argument_pass(kind)));
 }
 
-bool send_stage_entry(StageEntrySink sink, EntryPass pass, EntryOutput output, EntryKernel kernel,
-    u32 flags, usize parameter, u32 word) on cpu requires nonzero(sink.emit) {
-    return sink.emit(sink.context, StageEntryRequest(shader_pass(pass, parameter, word), output, kernel, flags)) != 0;
+enum EntryOutput:u32 {
+    Main=0; Tail=1; ScanAdd=2; Scatter=3; SegmentedFinish=4; RootAdd=5;
+    Dispatch=6; Selector=7; Additional=8;
+};
+
+bool record_stage_shader(inout ShaderStageProduct product, StageEntrySink sink,
+    StageEntryRequest request, EntryOutput output) on cpu requires nonzero(sink.emit) {
+    StageShaderResult shader = sink.emit(sink.context, request);
+    if (shader.emitted == 0) { return false; }
+
+    product.shared_bytes = max(product.shared_bytes, shader.shared_bytes);
+    if (output == EntryOutput::Main) { product.main = shader.words; }
+    else if (output == EntryOutput::Tail) { product.tail = shader.words; }
+    else if (output == EntryOutput::ScanAdd) { product.scan_add = shader.words; }
+    else if (output == EntryOutput::Dispatch) { product.dispatch = shader.words; }
+    else if (output == EntryOutput::Selector) { product.selector = shader.words; }
+    else if (output == EntryOutput::Additional) {
+        let row = unsafe_address(address_bits(product.additional) +
+            product.additional_count * size_of<AdditionalStageShader>());
+        unsafe_position<AdditionalStageShader>(row) = AdditionalStageShader(
+            shader.words, u32((request.flags & ENTRY_RANKS) != 0));
+        product.additional_count += 1u64;
+    } else {
+        product.finish = shader.words;
+        product.finish_role = output == EntryOutput::Scatter ? StageFinish::Scatter :
+            (output == EntryOutput::SegmentedFinish ? StageFinish::Segmented : StageFinish::RootAdd);
+    }
+    return true;
+}
+
+bool emit_stage_entry(inout ShaderStageProduct product, StageEntrySink sink, EntryPass pass,
+    EntryOutput output, EntryKernel kernel, u32 flags, usize parameter, u32 word) on cpu
+    requires nonzero(sink.emit) {
+    let request = StageEntryRequest(shader_pass(pass, parameter, word), kernel, flags);
+    return record_stage_shader(product, sink, request, output);
 }
 
 StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared) on cpu {
@@ -6503,14 +6535,11 @@ StageEntryRequest sort_stage_entry(usize index, ScanRoles roles, u32 shared) on 
         parameter = index - 20u64;
     }
     if (rank_pass(pass)) { flags |= ENTRY_RANKS; }
-    return StageEntryRequest(shader_pass(pass, parameter, 0), EntryOutput::Additional, EntryKernel::None, flags);
+    return StageEntryRequest(shader_pass(pass, parameter, 0), EntryKernel::None, flags);
 }
 
-extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) on cpu
-    requires nonzero(sink.emit) requires nonzero(input.shape.width) {
-    StageEntries entries = stage_entries(u32(input.shape.operation), input.shape.selected,
-        input.prefix, input.root_add, input.keys);
-    ScanRoles roles = scan_roles(input.shape);
+bool emit_planned_stage(inout ShaderStageProduct product, StageEntryInput input, StageEntries entries,
+    ScanRoles roles, bool single_group, StageEntrySink sink) on cpu requires nonzero(sink.emit) {
     bool custom = entries.original_main == 0;
     u32 shared = custom ? 0 : ENTRY_SHARED_FACTS;
     u32 summary = shared | ENTRY_SUMMARY;
@@ -6519,25 +6548,25 @@ extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) o
     usize index = 0u64;
     while (index < entries.sort_passes) {
         StageEntryRequest request = sort_stage_entry(index, roles, shared);
-        if (sink.emit(sink.context, request) == 0) { return; }
+        if (!record_stage_shader(product, sink, request, EntryOutput::Additional)) { return false; }
         index += 1u64;
     }
 
     u32 main_flags = selected || sorting || roles.root != ScanShader::Terminal ? summary : shared;
-    if (!send_stage_entry(sink, EntryPass::Main, EntryOutput::Main,
-        custom ? EntryKernel::PrepareMain : EntryKernel::None, main_flags, 0u64, 0)) { return; }
+    if (!emit_stage_entry(product, sink, EntryPass::Main, EntryOutput::Main,
+        custom ? EntryKernel::PrepareMain : EntryKernel::None, main_flags, 0u64, 0)) { return false; }
 
     if (entries.tail != 0) {
         EntryPass pass = entries.tail == 1 ? EntryPass::ReductionTail : EntryPass::ScanTail;
         u32 flags = roles.tail != ScanShader::Terminal ? summary : shared;
-        if (!send_stage_entry(sink, pass, EntryOutput::Tail,
-            custom ? EntryKernel::PrepareTail : EntryKernel::None, flags, 0u64, 0)) { return; }
+        if (!emit_stage_entry(product, sink, pass, EntryOutput::Tail,
+            custom ? EntryKernel::PrepareTail : EntryKernel::None, flags, 0u64, 0)) { return false; }
     }
 
     if (entries.scan_add != 0) {
         EntryKernel kernel = EntryKernel::None;
         if (custom) { kernel = entries.finish_kernel == 2 ? EntryKernel::PrepareAdd : EntryKernel::Temporary; }
-        if (!send_stage_entry(sink, EntryPass::ScanAdd, EntryOutput::ScanAdd, kernel, summary, 0u64, 0)) { return; }
+        if (!emit_stage_entry(product, sink, EntryPass::ScanAdd, EntryOutput::ScanAdd, kernel, summary, 0u64, 0)) { return false; }
     }
 
     if (entries.finish != 0) {
@@ -6554,30 +6583,47 @@ extern "C" void emit_stage_entries(StageEntryInput input, StageEntrySink sink) o
             output = EntryOutput::Scatter;
         } else if (entries.finish == 3) {
             output = EntryOutput::SegmentedFinish;
-            bool single_group = input.shape.fixed == 0 || input.shape.count <= input.workgroup_width;
-            if (single_group && !send_stage_entry(sink, EntryPass::SegmentedSingleGroup,
-                EntryOutput::Additional, kernel, summary, 0u64, 0)) { return; }
+            if (single_group && !emit_stage_entry(product, sink, EntryPass::SegmentedSingleGroup,
+                EntryOutput::Additional, kernel, summary, 0u64, 0)) { return false; }
         }
-        if (!send_stage_entry(sink, pass, output, kernel, summary, 0u64, 0)) { return; }
+        if (!emit_stage_entry(product, sink, pass, output, kernel, summary, 0u64, 0)) { return false; }
     }
 
     if (roles.root == ScanShader::Both) {
         EntryPass pass = sorting ? EntryPass::SortScan : (selected ? EntryPass::SelectionScan : EntryPass::Main);
-        if (!send_stage_entry(sink, pass, EntryOutput::Additional,
-            custom ? EntryKernel::Main : EntryKernel::None, shared, 0u64, 0)) { return; }
+        if (!emit_stage_entry(product, sink, pass, EntryOutput::Additional,
+            custom ? EntryKernel::Main : EntryKernel::None, shared, 0u64, 0)) { return false; }
     }
-    if (roles.tail == ScanShader::Both && !send_stage_entry(sink, EntryPass::ScanTail, EntryOutput::Additional,
-        custom ? EntryKernel::Tail : EntryKernel::None, shared, 0u64, 0)) { return; }
+    if (roles.tail == ScanShader::Both && !emit_stage_entry(product, sink, EntryPass::ScanTail, EntryOutput::Additional,
+        custom ? EntryKernel::Tail : EntryKernel::None, shared, 0u64, 0)) { return false; }
 
     if (selected) {
-        if (!send_stage_entry(sink, EntryPass::SelectionArguments, EntryOutput::Dispatch,
-            EntryKernel::None, summary, 0u64, 0)) { return; }
+        if (!emit_stage_entry(product, sink, EntryPass::SelectionArguments, EntryOutput::Dispatch,
+            EntryKernel::None, summary, 0u64, 0)) { return false; }
         u32 flags = roles.root != ScanShader::Terminal ? summary : shared;
-        send_stage_entry(sink, EntryPass::SelectionScan, EntryOutput::Selector, EntryKernel::None, flags, 0u64, 0);
+        return emit_stage_entry(product, sink, EntryPass::SelectionScan, EntryOutput::Selector, EntryKernel::None, flags, 0u64, 0);
     } else if (entries.dispatch == 1) {
-        send_stage_entry(sink, EntryPass::DispatchArguments, EntryOutput::Dispatch,
+        return emit_stage_entry(product, sink, EntryPass::DispatchArguments, EntryOutput::Dispatch,
             EntryKernel::None, summary, input.prefix_binding, input.prefix_word);
     }
+    return true;
+}
+
+extern "C" void emit_stage_product(StageEntryInput input, StageEntrySink sink) on cpu
+    requires nonzero(sink.emit) requires nonzero(sink.complete) requires nonzero(input.shape.width) {
+    StageEntries entries = stage_entries(u32(input.shape.operation), input.shape.selected,
+        input.prefix, input.root_add, input.keys);
+    ScanRoles roles = scan_roles(input.shape);
+    bool single_group = entries.finish == 3 &&
+        (input.shape.fixed == 0 || input.shape.count <= input.workgroup_width);
+    usize additional_count = entries.sort_passes + usize(single_group) +
+        usize(roles.root == ScanShader::Both) + usize(roles.tail == ScanShader::Both);
+    let additional = allocate_collective_words(additional_count * (size_of<AdditionalStageShader>() / 4u64));
+    StageWords absent = StageWords(address(), 0u64, 0u64);
+    ShaderStageProduct product = ShaderStageProduct(absent, absent, absent, absent, absent, absent,
+        additional.value, 0u64, 0u64, StageFinish::Absent);
+    bool complete = emit_planned_stage(product, input, entries, roles, single_group, sink);
+    sink.complete(sink.context, address_of(product), u32(complete));
 }
 
 u32 shader_entry_descriptor(address streams, usize binding) on cpu {
