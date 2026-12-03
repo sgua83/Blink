@@ -241,21 +241,16 @@ extern "C" StorageFacts storage_facts(Span code, StorageHost host, i64 phase, St
     requires nonzero(output.read) requires nonzero(output.layout.reserve_groups);
 
 // Typed consumers lend the selected plan, input iterator and one output storage to this call.
-struct ExecutionArgumentLayout { usize datasets; usize relations; usize stages; usize uniforms; u32 bytes; };
-struct ExecutionArgumentShape { u32 layout; u32 count; u32 fixed; u32 expected; };
+struct ExecutionArgumentLayout { Span buffers; Span relations; Span uniforms; usize stages; u32 bytes; };
+struct ExecutionArgumentShape { address ty; u32 count; u32 byte_offset; u32 projected; };
 struct ExecutionArgumentInput { usize binding; u32 present; };
 enum ExecutionArgumentStatus:u32 {
     Valid=0;DatasetCount=1;Layout=2;FixedCount=3;SameLength=4;Selection=5;Tile=6;
     Compact=7;Sort=8;Scan=9;CustomScan=10;CustomSegmentedReduce=11;SegmentedReduce=12;
     UniformCount=13;UniformType=14;UniformRange=15;
 };
-struct ExecutionArgumentStage {
-    usize domain; usize selection; u32 has_selection;
-    ExecutionArgumentStatus operation; usize source; usize flags; usize target; u32 has_prefix;
-};
-struct ExecutionArgumentUniform { usize components; usize ranges; u32 offset; };
-struct ExecutionArgumentField { u32 scalar; u32 offset; u64 bias; };
-struct ExecutionArgumentRange { usize component; address intervals; usize count; };
+struct ExecutionArgumentStage { usize domain; usize selection; u32 has_selection; u32 has_prefix; Node operation; };
+struct ExecutionArgumentRange { usize component; Span intervals; };
 struct ExecutionArgumentInterval { u64 lower; u64 upper; };
 struct ExecutionArgumentScalar { u64 bits; u32 scalar; u32 size; };
 struct PackedValueField { u32 scalar; u32 offset; };
@@ -267,22 +262,22 @@ extern "C" void encode_packed_uniform(address data, PackedValueLayout layout, ad
     requires nonzero(layout.field);
 extern "C" void copy_record_fields(address source, address target, usize records, usize stride,
     PackedValueLayout layout) on cpu requires nonzero(layout.field);
-struct LengthPair { u64 left; u64 right; };
 struct ExecutionArgumentHost {
+    Host source;
+    PathHost fields;
+    cfn<u32,address,address> ensures memory(read) equal;
     cfn<address,address,usize> allocate;
-    cfn<ExecutionArgumentShape,address,usize> shape;
-    cfn<LengthPair,address,usize> relation;
+    cfn<ExecutionArgumentShape,address> shape;
     cfn<ExecutionArgumentStage,address,usize> stage;
     cfn<ExecutionArgumentInput,address> input;
-    cfn<ExecutionArgumentUniform,address,usize> uniform;
-    cfn<ExecutionArgumentField,address,usize,usize> field;
-    cfn<ExecutionArgumentRange,address,usize,usize> range;
-    cfn<ExecutionArgumentInterval,address,usize> interval;
+    cfn<ExecutionArgumentRange,address> ensures memory(read) range;
+    cfn<ExecutionArgumentInterval,address> ensures memory(read) interval;
 };
 struct ExecutionArgumentResult { ExecutionArgumentStatus status; usize index; };
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
-    requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
-    requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
-    requires nonzero(host.field) requires nonzero(host.range) requires nonzero(host.interval);
+    requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
+    requires nonzero(host.fields.entry) requires nonzero(host.equal) requires nonzero(host.allocate)
+    requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
+    requires nonzero(host.range) requires nonzero(host.interval);
 extern "C" void write_execution_scalar(address words, usize offset, ExecutionArgumentScalar value) on cpu;

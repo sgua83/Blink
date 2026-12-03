@@ -50,6 +50,22 @@ pub const U8: u32 = ScalarCode::U8 as u32;
 pub const I8: u32 = ScalarCode::I8 as u32;
 pub const U16: u32 = ScalarCode::U16 as u32;
 pub const I16: u32 = ScalarCode::I16 as u32;
+// 模块资源 C ABI 的标量：u32 标签与 C union 载荷；所有权仍由实际调用者保持。
+#[repr(C, u32)]
+#[derive(Clone, Copy, Debug)]
+pub enum Value {
+    F32(f32) = F32,
+    U32(u32) = U32,
+    I32(i32) = I32,
+    Bool(bool) = BOOL,
+    U64(u64) = U64,
+    I64(i64) = I64, F64(f64) = F64,
+    U8(u8) = U8,
+    I8(i8) = I8,
+    U16(u16) = U16,
+    I16(i16) = I16,
+}
+
 #[derive(Clone, Debug)]
 pub enum Image<P = TemplateProgram, C = native::NativeCode> {
     Cpu(native::ProgramImage<P, C>),

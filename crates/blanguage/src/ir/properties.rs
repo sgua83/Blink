@@ -436,11 +436,12 @@ pub(crate) fn path_host() -> PathHost {
     PathHost { fields: FieldHost { types: Host { inspect, child }, part }, entry, tag }
 }
 
+pub(super) unsafe extern "C" fn layout_equal(left: *const c_void, right: *const c_void) -> u32 {
+    u32::from(unsafe { *left.cast::<Ty>() == *right.cast::<Ty>() })
+}
+
 pub(super) fn field_layout_at<'a>(value: &'a Ty, offset: u32, expected: &Ty) -> Option<&'a Ty> {
-    unsafe extern "C" fn equal(left: *const c_void, right: *const c_void) -> u32 {
-        u32::from(unsafe { *left.cast::<Ty>() == *right.cast::<Ty>() })
-    }
-    let found = unsafe { b_field_layout_at(address(value), offset, address(expected), path_host(), equal) };
+    let found = unsafe { b_field_layout_at(address(value), offset, address(expected), path_host(), layout_equal) };
     unsafe { found.cast::<Ty>().as_ref() }
 }
 

@@ -1,5 +1,8 @@
 //! 原生执行只消费接口、访问依赖和调度布局；值函数与指令属于编译阶段。
 use super::*;
+use super::dataflow::{Host, Node, Span, HOST};
+use crate::resource::Value;
+use std::ptr;
 use std::{collections::{BTreeMap, BTreeSet}, ops::Deref};
 
 /// A common field value in the original Scalar's ordered numeric encoding.
@@ -341,5 +344,182 @@ impl ExecutionPlan {
             auxiliary_buffers: buffers.auxiliary,
             native_frame: program.native_frame,
         }
+    }
+}
+
+#[repr(C)]
+struct ArgumentLayout {
+    buffers: Span,
+    relations: Span,
+    uniforms: Span,
+    stages: usize,
+    bytes: u32,
+}
+
+#[repr(C)]
+struct ArgumentShape {
+    ty: *const c_void,
+    count: u32,
+    byte_offset: u32,
+    projected: u32,
+}
+
+#[repr(C)]
+struct ArgumentStage {
+    domain: usize,
+    selection: usize,
+    has_selection: u32,
+    has_prefix: u32,
+    operation: Node,
+}
+
+#[repr(C)]
+struct ArgumentInput { binding: usize, present: u32 }
+
+#[repr(C)]
+struct ArgumentRange { component: usize, intervals: Span }
+
+#[repr(C)]
+struct ArgumentInterval { lower: Bits, upper: Bits }
+
+#[repr(C)]
+struct ArgumentHost {
+    inspect: Host,
+    fields: properties::PathHost,
+    equal: unsafe extern "C" fn(*const c_void, *const c_void) -> u32,
+    allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u32,
+    shape: unsafe extern "C" fn(*mut c_void) -> ArgumentShape,
+    stage: unsafe extern "C" fn(*mut c_void, usize) -> ArgumentStage,
+    input: unsafe extern "C" fn(*mut c_void) -> ArgumentInput,
+    range: unsafe extern "C" fn(*const c_void) -> ArgumentRange,
+    interval: unsafe extern "C" fn(*const c_void) -> ArgumentInterval,
+}
+
+#[allow(dead_code)]
+#[repr(u32)]
+enum ExecutionArgumentStatus {
+    Valid, DatasetCount, Layout, FixedCount, SameLength, Selection, Tile, Compact, Sort, Scan,
+    CustomScan, CustomSegmentedReduce, SegmentedReduce, UniformCount, UniformType, UniformRange,
+}
+
+#[repr(C)]
+struct ExecutionArgumentResult { status: ExecutionArgumentStatus, index: usize }
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::prepare_execution_arguments"]
+    fn b_prepare_arguments(layout: ArgumentLayout, shapes: usize, values: Span,
+        context: *mut c_void, host: ArgumentHost) -> ExecutionArgumentResult;
+}
+
+struct ExecutionArguments<'p, I> {
+    program: &'p ExecutionPlan,
+    shapes: I,
+    words: Vec<u32>,
+    inputs: Option<std::collections::btree_set::Iter<'p, (usize, u32)>>,
+}
+
+impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArguments<'_, I> {
+    fn host() -> ArgumentHost {
+        ArgumentHost {
+            inspect: HOST, fields: properties::path_host(), equal: properties::layout_equal,
+            allocate: Self::allocate, shape: Self::shape, stage: Self::stage, input: Self::input,
+            range: Self::range, interval: Self::interval,
+        }
+    }
+
+    unsafe extern "C" fn allocate(context: *mut c_void, count: usize) -> *mut u32 {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        state.words.resize(count, 0);
+        state.words.as_mut_ptr()
+    }
+
+    unsafe extern "C" fn shape(context: *mut c_void) -> ArgumentShape {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let (ty, count, offset) = state.shapes.next().unwrap();
+        ArgumentShape { ty: ptr::from_ref(ty).cast(), count, byte_offset: offset.unwrap_or(0), projected: u32::from(offset.is_some()) }
+    }
+
+    unsafe extern "C" fn stage(context: *mut c_void, index: usize) -> ArgumentStage {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        let stage = &state.program.stages()[index];
+        state.inputs = Some(stage.input_words().iter());
+        ArgumentStage {
+            domain: stage.domain,
+            selection: stage.selection.map_or(0, |source| source.binding),
+            has_selection: u32::from(stage.selection.is_some()),
+            has_prefix: u32::from(stage.prefix.is_some()),
+            operation: Node::runtime_operation(&stage.operation),
+        }
+    }
+
+    unsafe extern "C" fn input(context: *mut c_void) -> ArgumentInput {
+        let state = unsafe { &mut *context.cast::<Self>() };
+        match state.inputs.as_mut().unwrap().next() {
+            Some(&(binding, _)) => ArgumentInput { binding, present: 1 },
+            None => ArgumentInput { binding: 0, present: 0 },
+        }
+    }
+
+    unsafe extern "C" fn range(row: *const c_void) -> ArgumentRange {
+        let (component, intervals) = unsafe { &*row.cast::<(usize, Vec<(Bits, Bits)>)>() };
+        ArgumentRange { component: *component, intervals: Span::slice(intervals) }
+    }
+
+    unsafe extern "C" fn interval(row: *const c_void) -> ArgumentInterval {
+        let (lower, upper) = unsafe { *row.cast::<(Bits, Bits)>() };
+        ArgumentInterval { lower, upper }
+    }
+}
+
+impl ExecutionPlan {
+    #[doc(hidden)]
+    pub fn prepare_arguments<'a, I>(&self, shapes: I, values: &[Value]) -> std::result::Result<Vec<u32>, String>
+    where
+        I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>,
+    {
+        use ExecutionArgumentStatus as Status;
+
+        let program = self;
+        let layout = ArgumentLayout {
+            buffers: Span::slice(program.buffers()),
+            relations: Span::slice(program.length_requirements()),
+            uniforms: Span::slice(program.uniforms()),
+            stages: program.stages().len(),
+            bytes: program.uniform_bytes(),
+        };
+        let count = shapes.len();
+        let mut input = ExecutionArguments { program, shapes, words: Vec::new(), inputs: None };
+        let result = unsafe {
+            b_prepare_arguments(layout, count, Span::slice(values), ptr::from_mut(&mut input).cast(),
+                ExecutionArguments::<I>::host())
+        };
+        let index = result.index;
+        let message = match result.status {
+            Status::Valid => return Ok(input.words),
+            Status::DatasetCount => "设备调用的数据集数量不匹配".into(),
+            Status::Layout => format!("绑定 {} 的数据布局与程序不一致", program.buffers()[index].name),
+            Status::FixedCount => {
+                let expected = &program.buffers()[index];
+                format!("绑定 {} 的元素数不满足程序形状 {:?}", expected.name, expected.count)
+            }
+            Status::SameLength => {
+                let (left, right) = program.length_requirements()[index];
+                format!("程序 {} 的 same_length({}, {}) 不满足：实际元素数 {} 与 {}",
+                    program.name(), program.buffers()[left].name, program.buffers()[right].name,
+                    input.words[2 + left], input.words[2 + right])
+            }
+            Status::Selection => "where 实际谓词容量不能小于原始域容量".into(),
+            Status::Tile => "tile 实际源容量不能小于阶段域容量".into(),
+            Status::Compact => "compact 实际输入／谓词长度或输出容量不满足并行写入要求".into(),
+            Status::Sort => "排序的实际输出容量不足以容纳输入域".into(),
+            Status::Scan => "扫描的实际输出容量不满足输入域".into(),
+            Status::CustomScan => "自定义扫描的实际输出容量不足以容纳输入域".into(),
+            Status::CustomSegmentedReduce => "自定义分段归约的实际输出容量不足以容纳输入段".into(),
+            Status::SegmentedReduce => "分段归约的实际输出容量不足以容纳输入段".into(),
+            Status::UniformCount => format!("需要 {index} 个标量参数，实际 {}", values.len()),
+            Status::UniformType => format!("参数 {} 的分量类型不匹配", program.uniforms()[index].name),
+            Status::UniformRange => format!("参数 {} 的数值不满足统一值入口条件", program.uniforms()[index].name),
+        };
+        Err(message)
     }
 }

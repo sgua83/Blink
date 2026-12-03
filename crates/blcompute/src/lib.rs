@@ -10,28 +10,14 @@ pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMi
 pub mod vulkan;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
 use blanguage::ir::{ExecutionPlan, ProgramInterface, Ty};
-use std::ffi::c_void;
 pub use views::{DatasetView, ReadDataset, ViewBinding};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::other(message.into()).into()
 }
 
-// 模块资源 C ABI 的标量：u32 标签与 C union 载荷；所有权仍由实际调用者保持。
-#[repr(C, u32)]
-#[derive(Clone, Copy, Debug)]
-pub enum Value {
-    F32(f32) = blanguage::resource::F32,
-    U32(u32) = blanguage::resource::U32,
-    I32(i32) = blanguage::resource::I32,
-    Bool(bool) = blanguage::resource::BOOL,
-    U64(u64) = blanguage::resource::U64,
-    I64(i64) = blanguage::resource::I64, F64(f64) = blanguage::resource::F64,
-    U8(u8) = blanguage::resource::U8,
-    I8(i8) = blanguage::resource::I8,
-    U16(u16) = blanguage::resource::U16,
-    I16(i16) = blanguage::resource::I16,
-}
+pub use blanguage::resource::Value;
+
 fn disk_file_length(input: &std::fs::File) -> std::io::Result<Option<u64>> {
     #[cfg(windows)]
     {
@@ -390,228 +376,18 @@ impl Dataset {
     }
 }
 #[repr(C)]
-struct ExecutionArgumentLayout {
-    datasets: usize,
-    relations: usize,
-    stages: usize,
-    uniforms: usize,
-    bytes: u32,
-}
-
-#[repr(C)]
-struct ExecutionArgumentShape { layout: u32, count: u32, fixed: u32, expected: u32 }
-
-#[repr(C)]
-struct ExecutionArgumentPair { left: usize, right: usize }
-
-#[repr(C)]
-struct ExecutionArgumentInput { binding: usize, present: u32 }
-
-#[repr(C)]
-struct ExecutionArgumentStage {
-    domain: usize,
-    selection: usize,
-    has_selection: u32,
-    operation: ExecutionArgumentStatus,
-    source: usize,
-    flags: usize,
-    target: usize,
-    has_prefix: u32,
-}
-
-#[repr(C)]
-struct ExecutionArgumentUniform { components: usize, ranges: usize, offset: u32 }
-
-#[repr(C)]
-struct ExecutionArgumentField { scalar: u32, offset: u32, bias: u64 }
-
-#[repr(C)]
-struct ExecutionArgumentRange { component: usize, intervals: *const c_void, count: usize }
-
-#[repr(C)]
-struct ExecutionArgumentInterval { lower: u64, upper: u64 }
-
-#[repr(C)]
 struct ExecutionArgumentScalar { bits: u64, scalar: u32, size: u32 }
 
-#[repr(C)]
-struct ExecutionValueSpan { data: *const Value, count: usize, stride: usize }
-
-#[repr(C)]
-struct ExecutionArgumentHost {
-    allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u32,
-    shape: unsafe extern "C" fn(*mut c_void, usize) -> ExecutionArgumentShape,
-    relation: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentPair,
-    stage: unsafe extern "C" fn(*mut c_void, usize) -> ExecutionArgumentStage,
-    input: unsafe extern "C" fn(*mut c_void) -> ExecutionArgumentInput,
-    uniform: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentUniform,
-    field: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentField,
-    range: unsafe extern "C" fn(*const c_void, usize, usize) -> ExecutionArgumentRange,
-    interval: unsafe extern "C" fn(*const c_void, usize) -> ExecutionArgumentInterval,
-}
-
-#[allow(dead_code)]
-#[repr(u32)]
-enum ExecutionArgumentStatus {
-    Valid, DatasetCount, Layout, FixedCount, SameLength, Selection, Tile, Compact, Sort, Scan,
-    CustomScan, CustomSegmentedReduce, SegmentedReduce, UniformCount, UniformType, UniformRange,
-}
-
-#[repr(C)]
-struct ExecutionArgumentResult { status: ExecutionArgumentStatus, index: usize }
-
 unsafe extern "C" {
-    #[link_name = "codec.type_layout::prepare_execution_arguments"]
-    fn prepare_execution_arguments(
-        layout: ExecutionArgumentLayout, shapes: usize, values: ExecutionValueSpan,
-        context: *mut c_void, host: ExecutionArgumentHost,
-    ) -> ExecutionArgumentResult;
     #[link_name = "codec.type_layout::read_execution_value"]
     fn read_execution_value(value: *const Value) -> ExecutionArgumentScalar;
     #[link_name = "codec.type_layout::write_execution_scalar"]
     fn write_execution_scalar(words: *mut u32, offset: usize, value: ExecutionArgumentScalar);
 }
 
-struct ExecutionArguments<'p, I> {
-    program: &'p ExecutionPlan,
-    shapes: I,
-    words: Vec<u32>,
-    inputs: Option<std::collections::btree_set::Iter<'p, (usize, u32)>>,
-}
-
-impl<'a, I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>> ExecutionArguments<'_, I> {
-    const HOST: ExecutionArgumentHost = ExecutionArgumentHost {
-        allocate: Self::allocate, shape: Self::shape, relation: Self::relation, stage: Self::stage,
-        input: Self::input, uniform: Self::uniform, field: Self::field,
-        range: Self::range, interval: Self::interval,
-    };
-
-    unsafe extern "C" fn allocate(context: *mut c_void, count: usize) -> *mut u32 {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        state.words.resize(count, 0);
-        state.words.as_mut_ptr()
-    }
-
-    unsafe extern "C" fn shape(context: *mut c_void, index: usize) -> ExecutionArgumentShape {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let (ty, count, offset) = state.shapes.next().unwrap();
-        let expected = &state.program.buffers()[index];
-        let matches = match offset {
-            Some(offset) => ty.field_layout_at(offset, &expected.ty).is_some(),
-            None => *ty == expected.ty,
-        };
-        ExecutionArgumentShape {
-            layout: u32::from(matches), count,
-            fixed: u32::from(expected.count.is_some()), expected: expected.count.unwrap_or(0),
-        }
-    }
-
-    unsafe extern "C" fn relation(context: *const c_void, index: usize) -> ExecutionArgumentPair {
-        let state = unsafe { &*context.cast::<Self>() };
-        let (left, right) = state.program.length_requirements()[index];
-        ExecutionArgumentPair { left, right }
-    }
-
-    unsafe extern "C" fn stage(context: *mut c_void, index: usize) -> ExecutionArgumentStage {
-        use blanguage::ir::Operation;
-        use ExecutionArgumentStatus as Kind;
-
-        let state = unsafe { &mut *context.cast::<Self>() };
-        let stage = &state.program.stages()[index];
-        state.inputs = Some(stage.input_words().iter());
-        let (operation, source, flags, target) = match &stage.operation {
-            Operation::Compact(value) => (Kind::Compact, value.source, value.flags, value.target),
-            Operation::StableSort(value) => (Kind::Sort, value.source, 0, value.target),
-            Operation::ScanExclusive(value) => (Kind::Scan, value.values.source, 0, value.values.target),
-            Operation::CustomScan(value) => (Kind::CustomScan, value.values.fields.source, 0, value.values.fields.target),
-            Operation::CustomSegmentedReduce(value) =>
-                (Kind::CustomSegmentedReduce, value.values.fields.source, 0, value.values.fields.target),
-            Operation::SegmentedReduce(value) => (Kind::SegmentedReduce, value.values.fields.source, 0, value.values.fields.target),
-            _ => (Kind::Valid, 0, 0, 0),
-        };
-        ExecutionArgumentStage {
-            domain: stage.domain, selection: stage.selection.map_or(0, |value| value.binding),
-            has_selection: u32::from(stage.selection.is_some()), operation, source, flags, target,
-            has_prefix: u32::from(stage.prefix.is_some()),
-        }
-    }
-
-    unsafe extern "C" fn input(context: *mut c_void) -> ExecutionArgumentInput {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        match state.inputs.as_mut().unwrap().next() {
-            Some(&(binding, _)) => ExecutionArgumentInput { binding, present: 1 },
-            None => ExecutionArgumentInput { binding: 0, present: 0 },
-        }
-    }
-
-    unsafe extern "C" fn uniform(context: *const c_void, index: usize) -> ExecutionArgumentUniform {
-        let state = unsafe { &*context.cast::<Self>() };
-        let uniform = &state.program.uniforms()[index];
-        ExecutionArgumentUniform { components: uniform.ty.components.len(), ranges: uniform.ranges.len(), offset: uniform.offset }
-    }
-
-    unsafe extern "C" fn field(context: *const c_void, index: usize, component: usize) -> ExecutionArgumentField {
-        let state = unsafe { &*context.cast::<Self>() };
-        let (scalar, offset) = state.program.uniforms()[index].ty.components[component];
-        ExecutionArgumentField { scalar: scalar as u32, offset, bias: scalar.order_bias() }
-    }
-
-    unsafe extern "C" fn range(context: *const c_void, index: usize, range: usize) -> ExecutionArgumentRange {
-        let state = unsafe { &*context.cast::<Self>() };
-        let (component, intervals) = &state.program.uniforms()[index].ranges[range];
-        ExecutionArgumentRange { component: *component, intervals: intervals.as_ptr().cast(), count: intervals.len() }
-    }
-
-    unsafe extern "C" fn interval(intervals: *const c_void, index: usize) -> ExecutionArgumentInterval {
-        let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
-        ExecutionArgumentInterval { lower, upper }
-    }
-}
-
 pub(crate) fn arguments<'a, I>(program: &ExecutionPlan, shapes: I, values: &[Value]) -> Result<Vec<u32>>
 where
     I: ExactSizeIterator<Item = (&'a Ty, u32, Option<u32>)>,
 {
-    use ExecutionArgumentStatus as Status;
-
-    let layout = ExecutionArgumentLayout {
-        datasets: program.buffers().len(), relations: program.length_requirements().len(),
-        stages: program.stages().len(), uniforms: program.uniforms().len(), bytes: program.uniform_bytes(),
-    };
-    let uniforms = ExecutionValueSpan { data: values.as_ptr(), count: values.len(), stride: std::mem::size_of::<Value>() };
-    let count = shapes.len();
-    let mut input = ExecutionArguments { program, shapes, words: Vec::new(), inputs: None };
-    // The original compiler plan supplies the word layout. The call owns the zeroed buffer until it returns.
-    let result = unsafe {
-        prepare_execution_arguments(layout, count, uniforms, std::ptr::from_mut(&mut input).cast(),
-            ExecutionArguments::<I>::HOST)
-    };
-    let index = result.index;
-    let message = match result.status {
-        Status::Valid => return Ok(input.words),
-        Status::DatasetCount => "设备调用的数据集数量不匹配".into(),
-        Status::Layout => format!("绑定 {} 的数据布局与程序不一致", program.buffers()[index].name),
-        Status::FixedCount => {
-            let expected = &program.buffers()[index];
-            format!("绑定 {} 的元素数不满足程序形状 {:?}", expected.name, expected.count)
-        }
-        Status::SameLength => {
-            let (left, right) = program.length_requirements()[index];
-            format!("程序 {} 的 same_length({}, {}) 不满足：实际元素数 {} 与 {}",
-                program.name(), program.buffers()[left].name, program.buffers()[right].name,
-                input.words[2 + left], input.words[2 + right])
-        }
-        Status::Selection => "where 实际谓词容量不能小于原始域容量".into(),
-        Status::Tile => "tile 实际源容量不能小于阶段域容量".into(),
-        Status::Compact => "compact 实际输入／谓词长度或输出容量不满足并行写入要求".into(),
-        Status::Sort => "排序的实际输出容量不足以容纳输入域".into(),
-        Status::Scan => "扫描的实际输出容量不满足输入域".into(),
-        Status::CustomScan => "自定义扫描的实际输出容量不足以容纳输入域".into(),
-        Status::CustomSegmentedReduce => "自定义分段归约的实际输出容量不足以容纳输入段".into(),
-        Status::SegmentedReduce => "分段归约的实际输出容量不足以容纳输入段".into(),
-        Status::UniformCount => format!("需要 {index} 个标量参数，实际 {}", values.len()),
-        Status::UniformType => format!("参数 {} 的分量类型不匹配", program.uniforms()[index].name),
-        Status::UniformRange => format!("参数 {} 的数值不满足统一值入口条件", program.uniforms()[index].name),
-    };
-    Err(error(message))
+    program.prepare_arguments(shapes, values).map_err(error)
 }

@@ -470,24 +470,24 @@ extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch
     return u32(length_root(parents, first) == length_root(parents, second));
 }
 
-enum SlotOperation : u32 {
+enum StageOperation : u32 {
     CustomScan = 3; CustomSegmentedReduce = 4; SegmentedReduce = 5;
     ScanExclusive = 6; Compact = 7; StableSort = 8;
 };
 
 bool sorting_operation(View operation) on cpu {
-    return operation.tag == u32(SlotOperation::StableSort);
+    return operation.tag == u32(StageOperation::StableSort);
 }
 
 void record_device_slots(inout DeviceSlotNeeds needs, View stage, View operation) on cpu {
-    bool scan = operation.tag == u32(SlotOperation::CustomScan)
-        || operation.tag == u32(SlotOperation::CustomSegmentedReduce)
-        || operation.tag == u32(SlotOperation::SegmentedReduce)
-        || operation.tag == u32(SlotOperation::ScanExclusive);
+    bool scan = operation.tag == u32(StageOperation::CustomScan)
+        || operation.tag == u32(StageOperation::CustomSegmentedReduce)
+        || operation.tag == u32(StageOperation::SegmentedReduce)
+        || operation.tag == u32(StageOperation::ScanExclusive);
     needs.selection = needs.selection || stage.b != 0u64;
     needs.prefix = needs.prefix || stage.a != 0u64 || stage.b != 0u64;
     needs.intermediate = needs.intermediate || scan || stage.b != 0u64
-        || operation.tag == u32(SlotOperation::Compact) || sorting_operation(operation);
+        || operation.tag == u32(StageOperation::Compact) || sorting_operation(operation);
     needs.in_place_scan = needs.in_place_scan || (scan && operation.a == operation.b);
 }
 
@@ -1150,25 +1150,44 @@ u32 execution_argument_length(address words, usize binding) on cpu {
     return unsafe_position<u32>(execution_argument_word(words, 2u64 + binding));
 }
 
-ExecutionArgumentStatus execution_argument_capacity(address words, ExecutionArgumentStage stage) on cpu {
-    if (stage.operation == ExecutionArgumentStatus::Valid) { return ExecutionArgumentStatus::Valid; }
-    let source = execution_argument_length(words, stage.source);
-    if (stage.operation == ExecutionArgumentStatus::Compact &&
-        source != execution_argument_length(words, stage.flags)) {
-        return ExecutionArgumentStatus::Compact;
+ExecutionArgumentStatus argument_operation(u32 kind) on cpu {
+    if (kind == u32(StageOperation::Compact)) { return ExecutionArgumentStatus::Compact; }
+    if (kind == u32(StageOperation::StableSort)) { return ExecutionArgumentStatus::Sort; }
+    if (kind == u32(StageOperation::ScanExclusive)) { return ExecutionArgumentStatus::Scan; }
+    if (kind == u32(StageOperation::CustomScan)) { return ExecutionArgumentStatus::CustomScan; }
+    if (kind == u32(StageOperation::CustomSegmentedReduce)) { return ExecutionArgumentStatus::CustomSegmentedReduce; }
+    if (kind == u32(StageOperation::SegmentedReduce)) { return ExecutionArgumentStatus::SegmentedReduce; }
+    return ExecutionArgumentStatus::Valid;
+}
+
+ExecutionArgumentStatus execution_argument_capacity(address words, ExecutionArgumentStage stage, View operation) on cpu {
+    let status = argument_operation(operation.tag);
+    if (status == ExecutionArgumentStatus::Valid) { return status; }
+    let source = execution_argument_length(words, operation.a);
+    if (status == ExecutionArgumentStatus::Compact && source != execution_argument_length(words, operation.c)) {
+        return status;
     }
-    let target = execution_argument_length(words, stage.target);
-    if (stage.operation == ExecutionArgumentStatus::Scan && stage.has_prefix == 0) {
-        return target != source ? stage.operation : ExecutionArgumentStatus::Valid;
+    let target = execution_argument_length(words, operation.b);
+    if (status == ExecutionArgumentStatus::Scan && stage.has_prefix == 0) {
+        return target != source ? status : ExecutionArgumentStatus::Valid;
     }
-    return target < source ? stage.operation : ExecutionArgumentStatus::Valid;
+    return target < source ? status : ExecutionArgumentStatus::Valid;
+}
+
+u64 runtime_uniform_bias(ExecutionArgumentScalar value) on cpu {
+    let scalar = value.scalar;
+    if (scalar == u32(BuiltinScalar::I8) || scalar == u32(BuiltinScalar::I16)
+        || scalar == u32(BuiltinScalar::I32) || scalar == u32(BuiltinScalar::I64)) {
+        return 1u64 << (u64(value.size) * 8u64 - 1u64);
+    }
+    return 0u64;
 }
 
 bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits,
-    cfn<ExecutionArgumentInterval,address,usize> interval) on cpu requires nonzero(interval) {
+    cfn<ExecutionArgumentInterval,address> ensures memory(read) interval) on cpu requires nonzero(interval) {
     usize i = 0u64;
-    while (i < requirement.count) {
-        let range = interval(requirement.intervals, i);
+    while (i < requirement.intervals.count) {
+        let range = interval(span_item(requirement.intervals, i));
         if (range.lower <= bits && bits <= range.upper) { return true; }
         i += 1u64;
     }
@@ -1177,25 +1196,35 @@ bool runtime_uniform_contains(ExecutionArgumentRange requirement, u64 bits,
 
 extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgumentLayout layout, usize shapes, Span values,
     address context, ExecutionArgumentHost host) on cpu
-    requires nonzero(host.allocate) requires nonzero(host.shape) requires nonzero(host.relation)
-    requires nonzero(host.stage) requires nonzero(host.input) requires nonzero(host.uniform)
-    requires nonzero(host.field) requires nonzero(host.range) requires nonzero(host.interval) {
-    if (shapes != layout.datasets) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
+    requires nonzero(host.source.inspect) requires nonzero(host.fields.fields.types.inspect)
+    requires nonzero(host.fields.entry) requires nonzero(host.equal) requires nonzero(host.allocate)
+    requires nonzero(host.shape) requires nonzero(host.stage) requires nonzero(host.input)
+    requires nonzero(host.range) requires nonzero(host.interval) {
+    if (shapes != layout.buffers.count) { return ExecutionArgumentResult(ExecutionArgumentStatus::DatasetCount, 0u64); }
     let words = host.allocate(context, u64(layout.bytes) / 4u64);
     usize index = 0u64;
-    while (index < layout.datasets) {
-        let shape = host.shape(context, index);
-        if (shape.layout == 0) { return ExecutionArgumentResult(ExecutionArgumentStatus::Layout, index); }
-        if (shape.fixed != 0 && shape.count != shape.expected) {
+    while (index < layout.buffers.count) {
+        let shape = host.shape(context);
+        let binding = SpanIndex(layout.buffers, index);
+        let buffer = host.source.inspect(Node(address_of(binding), N_LENGTH_BUFFER));
+        let expected = buffer.left.data;
+        bool matches = false;
+        if (shape.projected != 0) {
+            matches = address_bits(field_layout_at(shape.ty, shape.byte_offset, expected, host.fields, host.equal)) != 0u64;
+        } else {
+            matches = host.equal(shape.ty, expected) != 0;
+        }
+        if (!matches) { return ExecutionArgumentResult(ExecutionArgumentStatus::Layout, index); }
+        if (buffer.tag != 0 && u64(shape.count) != buffer.a) {
             return ExecutionArgumentResult(ExecutionArgumentStatus::FixedCount, index);
         }
         unsafe_position<u32>(execution_argument_word(words, 2u64 + index)) = shape.count;
         index += 1u64;
     }
     index = 0u64;
-    while (index < layout.relations) {
-        let pair = host.relation(context, index);
-        if (execution_argument_length(words, pair.left) != execution_argument_length(words, pair.right)) {
+    while (index < layout.relations.count) {
+        let pair = host.source.inspect(Node(span_item(layout.relations, index), N_LENGTH_RELATION));
+        if (execution_argument_length(words, pair.a) != execution_argument_length(words, pair.b)) {
             return ExecutionArgumentResult(ExecutionArgumentStatus::SameLength, index);
         }
         index += 1u64;
@@ -1213,41 +1242,41 @@ extern "C" ExecutionArgumentResult prepare_execution_arguments(ExecutionArgument
             }
             input = host.input(context);
         }
-        let status = execution_argument_capacity(words, stage);
+        let status = execution_argument_capacity(words, stage, host.source.inspect(stage.operation));
         if (status != ExecutionArgumentStatus::Valid) { return ExecutionArgumentResult(status, index); }
         index += 1u64;
     }
     usize expected = 0u64;
     index = 0u64;
-    while (index < layout.uniforms) {
-        expected += host.uniform(context, index).components;
+    while (index < layout.uniforms.count) {
+        expected += host.source.inspect(Node(span_item(layout.uniforms, index), N_UNIFORM)).first.count;
         index += 1u64;
     }
     if (values.count != expected) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformCount, expected); }
     usize value = 0u64;
     index = 0u64;
-    while (index < layout.uniforms) {
-        let uniform = host.uniform(context, index);
+    while (index < layout.uniforms.count) {
+        let uniform = host.source.inspect(Node(span_item(layout.uniforms, index), N_UNIFORM));
         usize requested = 0u64;
-        ExecutionArgumentRange requirement = ExecutionArgumentRange(0u64, address(), 0u64);
-        if (uniform.ranges != 0u64) { requirement = host.range(context, index, requested); }
+        ExecutionArgumentRange requirement = ExecutionArgumentRange(0u64, Span(address(), 0u64, 0u64));
+        if (uniform.second.count != 0u64) { requirement = host.range(span_item(uniform.second, requested)); }
         usize component = 0u64;
-        while (component < uniform.components) {
-            let field = host.field(context, index, component);
+        while (component < uniform.first.count) {
+            let field = host.source.inspect(Node(span_item(uniform.first, component), N_COMPONENT));
             let actual = read_execution_value(span_item(values, value));
-            if (actual.scalar != field.scalar) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
-            while (requested < uniform.ranges && requirement.component == component) {
-                if (!runtime_uniform_contains(requirement, actual.bits ^ field.bias, host.interval)) {
+            if (u64(actual.scalar) != field.c) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformType, index); }
+            while (requested < uniform.second.count && requirement.component == component) {
+                if (!runtime_uniform_contains(requirement, actual.bits ^ runtime_uniform_bias(actual), host.interval)) {
                     return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index);
                 }
                 requested += 1u64;
-                if (requested < uniform.ranges) { requirement = host.range(context, index, requested); }
+                if (requested < uniform.second.count) { requirement = host.range(span_item(uniform.second, requested)); }
             }
-            write_execution_scalar(words, u64(uniform.offset + field.offset), actual);
+            write_execution_scalar(words, uniform.a + field.a, actual);
             value += 1u64;
             component += 1u64;
         }
-        if (requested != uniform.ranges) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index); }
+        if (requested != uniform.second.count) { return ExecutionArgumentResult(ExecutionArgumentStatus::UniformRange, index); }
         index += 1u64;
     }
     return ExecutionArgumentResult(ExecutionArgumentStatus::Valid, 0u64);

@@ -13,7 +13,7 @@ enum Kind {
     Component, Stage, Register, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
     TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding, TileAt, ScalarAt,
-    LengthBuffer, LengthRelation,
+    LengthBuffer, LengthRelation, RuntimeOperation,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -25,6 +25,9 @@ impl Node {
     fn of<T>(value: &T, kind: Kind) -> Self { Self { data: ptr::from_ref(value).cast(), kind } }
     pub(crate) fn call(value: &Call) -> Self { Self::of(value, Kind::Call) }
     pub(crate) fn ty(value: &Ty) -> Self { Self::of(value, Kind::Type) }
+    pub(super) fn runtime_operation(value: &Operation<ReductionLayout>) -> Self {
+        Self::of(value, Kind::RuntimeOperation)
+    }
     pub(crate) fn operation(value: &Operation) -> Self { Self::of(value, Kind::Operation) }
     pub(crate) fn scan(value: &Scan) -> Self { Self::of(value, Kind::Scan) }
     pub(crate) fn segmented(value: &SegmentedReduction) -> Self { Self::of(value, Kind::SegmentedReduction) }
@@ -298,22 +301,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             view.left = Node::of(&stage.operation, Kind::Operation);
             view.second = Span::slice(&stage.registers); view.c = ptr::from_ref(&stage.locals).addr(); view
         }
-        Kind::Operation => match unsafe { &*node.data.cast::<Operation>() } {
-            Operation::Map => View::tag(0),
-            Operation::Reduce(v) => numeric_range(1, &v.fields, &v.ty, &v.operator, &[]),
-            Operation::CustomReduce(v) => custom_range(2, v, &[]),
-            Operation::CustomScan(v) => custom_range(3, &v.values, v.head_word.as_slice()),
-            Operation::CustomSegmentedReduce(v) => {
-                let mut view = custom_range(4, &v.values, slice::from_ref(&v.head_word));
-                view.c = v.count.binding;
-                view.d = v.count.word as usize;
-                view
-            }
-            Operation::SegmentedReduce(v) => segmented_range(v),
-            Operation::ScanExclusive(v) => scan_range(v),
-            Operation::Compact(v) => compaction_range(v),
-            Operation::StableSort(v) => sort_range(v),
-        }
+        Kind::Operation => operation_view(unsafe { &*node.data.cast::<Operation>() }, custom_range),
+        Kind::RuntimeOperation => operation_view(
+            unsafe { &*node.data.cast::<Operation<ReductionLayout>>() },
+            |tag, value, _| range_bindings(tag, value.fields.source, value.fields.target),
+        ),
         Kind::CollectiveOperator => View::tag(unsafe { *node.data.cast::<CollectiveOperator>() } as u32),
         Kind::Scan => scan_range(unsafe { &*node.data.cast::<Scan>() }),
         Kind::SegmentedReduction => segmented_range(unsafe { &*node.data.cast::<SegmentedReduction>() }),
@@ -379,7 +371,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         }
         Kind::Uniform => {
             let value = unsafe { &*node.data.cast::<Uniform>() };
-            let mut view = View::tag(0); view.first = Span::slice(&value.ty.components); view
+            let mut view = View::tag(0);
+            view.a = value.offset as usize;
+            view.first = Span::slice(&value.ty.components);
+            view.second = Span::slice(&value.ranges);
+            view
         }
         Kind::ValueCode => {
             let value = unsafe { &*node.data.cast::<ValueCode>() };
@@ -417,9 +413,10 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::LengthBuffer => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
             let buffers = unsafe { selected.values.as_slice::<Buffer>() };
-            let count = buffers[selected.index].count;
-            let mut view = View::tag(u32::from(count.is_some()));
-            view.a = count.unwrap_or(0) as usize;
+            let buffer = &buffers[selected.index];
+            let mut view = View::tag(u32::from(buffer.count.is_some()));
+            view.a = buffer.count.unwrap_or(0) as usize;
+            view.left = Node::ty(&buffer.ty);
             view
         }
         Kind::LengthRelation => {
@@ -431,6 +428,25 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let tiles = unsafe { selected.values.as_slice::<Tile>() };
             tile_view(&tiles[selected.index])
         }
+    }
+}
+
+fn operation_view<R>(operation: &Operation<R>, custom: fn(u32, &R, &[u32]) -> View) -> View {
+    match operation {
+        Operation::Map => View::tag(0),
+        Operation::Reduce(v) => numeric_range(1, &v.fields, &v.ty, &v.operator, &[]),
+        Operation::CustomReduce(v) => custom(2, v, &[]),
+        Operation::CustomScan(v) => custom(3, &v.values, v.head_word.as_slice()),
+        Operation::CustomSegmentedReduce(v) => {
+            let mut view = custom(4, &v.values, slice::from_ref(&v.head_word));
+            view.c = v.count.binding;
+            view.d = v.count.word as usize;
+            view
+        }
+        Operation::SegmentedReduce(v) => segmented_range(v),
+        Operation::ScanExclusive(v) => scan_range(v),
+        Operation::Compact(v) => compaction_range(v),
+        Operation::StableSort(v) => sort_range(v),
     }
 }
 
