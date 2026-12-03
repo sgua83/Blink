@@ -6,7 +6,6 @@ use image::{Allocation, LoadedCode};
 mod observation;
 mod sort;
 mod work;
-pub(crate) use work::WorkHandle;
 use crate::{Dataset, DomainBindings, ReadDataset, Result, Value, arguments, error};
 use crate::bindings::{self, DomainRelations, StorageSlots};
 use crate::application::{FrameArguments, ResidentData};

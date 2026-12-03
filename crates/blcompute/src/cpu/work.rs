@@ -1,17 +1,10 @@
 //! The native work queue borrows these exact bindings until Windows reports completion.
 use super::{CpuRangeTiming, RangeEntry, RangeWork};
-use std::{ffi::c_void, io, mem, ptr};
+use std::{ffi::c_void, mem, ptr};
 
-type WorkEntry = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
 type ObservedEntry = unsafe extern "C" fn(
     *const c_void, *const super::BufferAddress, *mut u32, u32, u32, *mut u32, usize,
 ) -> *mut c_void;
-
-#[repr(C)]
-struct CreatedWork {
-    handle: *mut c_void,
-    error: u32,
-}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -46,40 +39,10 @@ pub(super) struct RangeCompletion {
 }
 
 unsafe extern "C" {
-    #[link_name = "blink.windows.work::open_work"]
-    fn open_work(entry: WorkEntry, context: *mut c_void) -> CreatedWork;
-    #[link_name = "blink.windows.work::submit_work"]
-    fn submit_work(work: *mut c_void);
-    #[link_name = "blink.windows.work::complete_work"]
-    fn complete_work(work: *mut c_void);
     #[link_name = "blink.windows.work::plan_ranges"]
     fn plan_ranges(count: u32, workers: u32, width: u32) -> RangePlan;
     #[link_name = "blink.windows.work::run_ranges"]
     fn run_ranges(input: RangeInput) -> RangeCompletion;
-}
-
-pub(crate) struct WorkHandle(*mut c_void);
-
-impl WorkHandle {
-    /// The callback and context remain live until the B owner joins the native work.
-    pub(crate) unsafe fn new(entry: WorkEntry, context: *mut c_void) -> io::Result<Self> {
-        let created = unsafe { open_work(entry, context) };
-        if created.handle.is_null() {
-            Err(io::Error::from_raw_os_error(created.error as i32))
-        } else {
-            Ok(Self(created.handle))
-        }
-    }
-
-    pub(crate) unsafe fn submit(&self) {
-        unsafe { submit_work(self.0) };
-    }
-}
-
-impl Drop for WorkHandle {
-    fn drop(&mut self) {
-        unsafe { complete_work(self.0) };
-    }
 }
 
 pub(super) fn plan(count: u32, workers: usize, width: u32) -> RangePlan {

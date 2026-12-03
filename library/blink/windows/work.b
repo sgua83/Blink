@@ -10,6 +10,7 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap, u32 flags, address bytes) on cpu from "KERNEL32.dll";
 extern "C" void RtlMoveMemory(address output, address input, u64 bytes) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
 
 extern "C" CreatedWork open_work(cfn<void,address,address,address> entry, address context) on cpu
     requires nonzero(entry) {
@@ -22,6 +23,45 @@ extern "C" void submit_work(handle work) on cpu { SubmitThreadpoolWork(work); }
 extern "C" void complete_work(handle work) on cpu {
     WaitForThreadpoolWorkCallbacks(work, i32(0));
     CloseThreadpoolWork(work);
+}
+
+struct TaskWork { handle work; address payload; };
+
+extern "C" address allocate_task_work(usize bytes, usize alignment) on cpu requires nonzero(alignment) {
+    let mask = alignment-1u64;
+    let task = HeapAlloc(GetProcessHeap(),0,size_of<TaskWork>()+mask+bytes);
+    if (task == address()) { abort(); }
+    let begin = address_bits(task)+size_of<TaskWork>();
+    let payload = unsafe_address((begin+mask)&~mask);
+    unsafe_position<TaskWork>(task) = TaskWork(handle(),payload);
+    return task;
+}
+
+extern "C" address task_work_payload(address task) on cpu {
+    return unsafe_position<TaskWork>(task).payload;
+}
+
+extern "C" CreatedTask open_task_work(address task, cfn<void,address,address,address> entry) on cpu
+    requires nonzero(entry) {
+    let created = open_work(entry,task_work_payload(task));
+    unsafe_position<TaskWork>(task).work = created.work;
+    return CreatedTask(created.work == handle() ? address() : task,created.error);
+}
+
+extern "C" void submit_task_work(address task) on cpu {
+    submit_work(unsafe_position<TaskWork>(task).work);
+}
+
+extern "C" void wait_task_work(address task) on cpu {
+    complete_work(unsafe_position<TaskWork>(task).work);
+    unsafe_position<TaskWork>(task).work = handle();
+}
+
+extern "C" void release_task_work(address task, cfn<void,address> drop_payload) on cpu
+    requires nonzero(drop_payload) {
+    if (unsafe_position<TaskWork>(task).work != handle()) { wait_task_work(task); }
+    drop_payload(task_work_payload(task));
+    HeapFree(GetProcessHeap(),0,task);
 }
 
 extern "C" RangePlan plan_ranges(u32 count, u32 workers, u32 width) on cpu

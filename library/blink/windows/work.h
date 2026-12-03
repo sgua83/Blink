@@ -8,6 +8,18 @@ extern "C" CreatedWork open_work(cfn<void,address,address,address> entry, addres
 extern "C" void submit_work(handle work) on cpu;
 extern "C" void complete_work(handle work) on cpu;
 
+struct CreatedTask { address task; u32 error; };
+
+// The caller initializes the payload before opening work or releasing the allocation.
+extern "C" address allocate_task_work(usize bytes, usize alignment) on cpu requires nonzero(alignment);
+extern "C" address task_work_payload(address task) on cpu;
+extern "C" CreatedTask open_task_work(address task, cfn<void,address,address,address> entry) on cpu
+    requires nonzero(entry);
+extern "C" void submit_task_work(address task) on cpu;
+extern "C" void wait_task_work(address task) on cpu;
+extern "C" void release_task_work(address task, cfn<void,address> drop_payload) on cpu
+    requires nonzero(drop_payload);
+
 struct RangePlan {
     u64 count;
     u64 grain;
