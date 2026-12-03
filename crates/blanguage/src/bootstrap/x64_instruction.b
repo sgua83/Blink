@@ -4096,6 +4096,11 @@ extern "C" LeafRange compact_scatter(CompactScatter input, LeafOutput output) on
     return range;
 }
 
+u64 sort_range_start(u64 at) on cpu {
+    // The Win64 u32 argument supplies the low half of the address index.
+    return register_instruction(at, u16(0x89), u8(0), false, u8(9), u8(9)); // mov r9d,r9d
+}
+
 u64 sort_range_end(u64 at) on cpu {
     u64 cursor = register_instruction(at, u16(0x39), u8(0), false, u8(8), u8(9)); // cmp r9d,r8d
     return condition_field(cursor, u8(0x83));
@@ -4123,8 +4128,8 @@ extern "C" LeafRange sort_key(SortKeyEmission input, LeafOutput output) on cpu {
         cursor = register_instruction(cursor, u16(0xaf0f), u8(0), true, u8(0), u8(12));
         cursor = register_instruction(cursor, u16(0x01), u8(0), true, u8(0), u8(10));
     }
-    u64 begin = cursor;
-    u64 end = sort_range_end(cursor);
+    u64 begin = sort_range_start(cursor);
+    u64 end = sort_range_end(begin);
     cursor = end + 4u64;
     MoveLocation index = MoveLocation(4u64, MOVE_MEMORY, u8(11), u8(9), u8(3));
     MoveLocation key = MoveLocation(u64(input.word), MOVE_MEMORY, u8(10), NO_INDEX, u8(0));
@@ -4194,8 +4199,8 @@ extern "C" LeafRange sort_histogram(u32 buffer_bytes, LeafOutput output) on cpu 
     u64 start = image + range.end;
     u64 cursor = load_range_binding(start, u8(10), 2 * buffer_bytes);
     cursor = sort_shift(cursor, buffer_bytes);
-    u64 begin = cursor;
-    u64 end = sort_range_end(cursor);
+    u64 begin = sort_range_start(cursor);
+    u64 end = sort_range_end(begin);
     cursor = sort_digit(end + 4u64);
     // Parameter row: shift followed by the range's private counts.
     MoveLocation count = MoveLocation(4u64, MOVE_MEMORY, u8(2), u8(0), u8(2));
@@ -4213,8 +4218,8 @@ extern "C" LeafRange sort_scatter(u32 buffer_bytes, LeafOutput output) on cpu {
     u64 cursor = load_range_binding(start, u8(10), 2 * buffer_bytes);
     cursor = load_range_binding(cursor, u8(11), 3 * buffer_bytes);
     cursor = sort_shift(cursor, buffer_bytes);
-    u64 begin = cursor;
-    u64 end = sort_range_end(cursor);
+    u64 begin = sort_range_start(cursor);
+    u64 end = sort_range_end(begin);
     cursor = sort_digit(end + 4u64);
     MoveLocation bucket = MoveLocation(4u64, MOVE_MEMORY, u8(2), u8(0), u8(2));
     cursor = encode_operand_instruction(cursor, u16(0x8d), u8(0), true, u8(0), bucket);
@@ -4240,8 +4245,8 @@ extern "C" LeafRange sort_gather(u32 buffer_bytes, u32 stride_offset, u32 record
     cursor = load_range_binding(cursor, u8(10), 0);
     cursor = load_range_binding(cursor, u8(11), buffer_bytes);
     cursor = load_range_binding(cursor, u8(2), 2 * buffer_bytes);
-    u64 begin = cursor;
-    u64 end = sort_range_end(cursor);
+    u64 begin = sort_range_start(cursor);
+    u64 end = sort_range_end(begin);
     MoveLocation index = MoveLocation(4u64, MOVE_MEMORY, u8(2), u8(9), u8(3));
     cursor = encode_operand_instruction(end + 4u64, u16(0x8b), u8(0), false, u8(0), index);
     cursor = register_instruction(cursor, u16(0xaf0f), u8(0), true, u8(0), u8(12));
