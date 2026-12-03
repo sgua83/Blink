@@ -1,4 +1,5 @@
 module codec.type_layout;
+import codec.scalar_ranges;
 import codec.ir_dataflow;
 import codec.builtin_type;
 import codec.number_text;
@@ -346,3 +347,37 @@ extern "C" bool stage_write_overlaps(usize argument, u32 binding_offset, u32 sta
     on cpu requires nonzero(host.visit);
 extern "C" bool frame_stage_write_overlaps(FrameBindingIndex input, usize handle, u32 start, u32 bytes, StageWriteHost host)
     on cpu requires nonzero(host.visit);
+
+struct DomainSlot { usize slot; usize original; u32 offset; };
+struct DomainIdentity { usize key; u32 present; };
+struct DomainPrefix {
+    usize domain; usize count_binding; u32 start; u32 bytes; u32 word; u32 present;
+};
+struct DomainRangeFact {
+    usize binding;
+    address intervals;
+    usize count;
+    u64 mask;
+    u64 value;
+    u64 order_bias;
+    u32 offset;
+    u32 scalar;
+    u32 present;
+};
+struct DomainElementRequirement { DomainRangeFact fact; usize target; u32 index; };
+struct DomainAdmissionHost {
+    address context;
+    cfn<DomainSlot,address,usize> slot;
+    cfn<DomainIdentity,address,usize,u32> identity;
+    cfn<u32,address,usize> elements;
+    cfn<DomainPrefix,address,usize> prefix;
+    cfn<DomainPrefix,address,usize> known_prefix;
+    cfn<DomainElementRequirement,address,usize> element;
+    cfn<DomainRangeFact,address,usize> known_element;
+    cfn<BitRange,address,usize> interval;
+};
+struct DomainAdmission { usize index; u32 status; };
+extern "C" DomainAdmission require_domain_facts(usize prefixes, usize elements, usize known, DomainAdmissionHost host) on cpu
+    requires nonzero(host.slot) requires nonzero(host.identity) requires nonzero(host.elements)
+    requires nonzero(host.prefix) requires nonzero(host.known_prefix) requires nonzero(host.element)
+    requires nonzero(host.known_element) requires nonzero(host.interval);

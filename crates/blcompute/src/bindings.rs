@@ -601,65 +601,221 @@ pub(crate) fn produced_element(domains: &mut Vec<DomainRelation>, range: Element
     }
 }
 
-pub(crate) fn require<'a, D: DomainStorage + 'a>(
-    dataset: impl Fn(usize) -> Option<&'a D>,
+type DomainAddress = *const std::ffi::c_void;
+
+struct DomainRequirementInput<'a, F> {
+    dataset: F,
+    relation: &'a [DomainRelation],
+    program: &'a dyn ProgramInterface,
+    slots: StorageSlots<'a>,
+}
+
+#[repr(C)]
+struct DomainSlot {
+    slot: usize,
+    original: usize,
+    offset: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DomainIdentity {
+    key: usize,
+    present: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DomainPrefix {
+    domain: usize,
+    count_binding: usize,
+    start: u32,
+    bytes: u32,
+    word: u32,
+    present: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DomainRangeFact {
+    binding: usize,
+    intervals: DomainAddress,
+    count: usize,
+    mask: u64,
+    value: u64,
+    order_bias: u64,
+    offset: u32,
+    scalar: u32,
+    present: u32,
+}
+
+impl From<&ElementRange> for DomainRangeFact {
+    fn from(range: &ElementRange) -> Self {
+        Self {
+            binding: range.binding,
+            intervals: range.intervals.as_ptr().cast(),
+            count: range.intervals.len(),
+            mask: range.known_bits.0,
+            value: range.known_bits.1,
+            order_bias: range.scalar.order_bias(),
+            offset: range.offset,
+            scalar: range.scalar as u32,
+            present: 1,
+        }
+    }
+}
+
+#[repr(C)]
+struct DomainElementRequirement {
+    fact: DomainRangeFact,
+    target: usize,
+    index: u32,
+}
+
+#[repr(C)]
+struct DomainInterval {
+    lower: u64,
+    upper: u64,
+}
+
+#[repr(C)]
+struct DomainAdmissionHost {
+    context: DomainAddress,
+    slot: unsafe extern "C" fn(DomainAddress, usize) -> DomainSlot,
+    identity: unsafe extern "C" fn(DomainAddress, usize, u32) -> DomainIdentity,
+    elements: unsafe extern "C" fn(DomainAddress, usize) -> u32,
+    prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
+    known_prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
+    element: unsafe extern "C" fn(DomainAddress, usize) -> DomainElementRequirement,
+    known_element: unsafe extern "C" fn(DomainAddress, usize) -> DomainRangeFact,
+    interval: unsafe extern "C" fn(DomainAddress, usize) -> DomainInterval,
+}
+
+#[repr(C)]
+struct DomainAdmission {
+    index: usize,
+    status: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::require_domain_facts"]
+    fn require_domain_facts(prefixes: usize, elements: usize, known: usize, host: DomainAdmissionHost) -> DomainAdmission;
+}
+
+unsafe extern "C" fn domain_slot<F>(address: DomainAddress, logical: usize) -> DomainSlot {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    let (slot, offset) = input.slots.location(logical);
+    let (original, _) = input.slots.original(logical);
+    DomainSlot { slot, original, offset }
+}
+
+unsafe extern "C" fn domain_identity<'a, D, F>(address: DomainAddress, binding: usize, original: u32) -> DomainIdentity
+where
+    D: DomainStorage + 'a,
+    F: Fn(usize) -> Option<&'a D>,
+{
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    let slot = if original != 0 { input.slots.selected(binding) } else { Some(binding) };
+    slot.and_then(&input.dataset).and_then(D::read_identity)
+        .map_or_else(DomainIdentity::default, |key| DomainIdentity { key, present: 1 })
+}
+
+unsafe extern "C" fn domain_elements<'a, D, F>(address: DomainAddress, slot: usize) -> u32
+where
+    D: DomainStorage + 'a,
+    F: Fn(usize) -> Option<&'a D>,
+{
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    (input.dataset)(slot).unwrap().element_count()
+}
+
+unsafe extern "C" fn domain_prefix<F>(address: DomainAddress, index: usize) -> DomainPrefix {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    let relation = &input.program.prefix_requirements()[index];
+    let (start, bytes) = relation.domain_layout(input.program.buffers());
+    DomainPrefix { domain: relation.domain, count_binding: relation.count.binding, start, bytes, word: relation.count.word, present: 1 }
+}
+
+unsafe extern "C" fn known_domain_prefix<F>(address: DomainAddress, index: usize) -> DomainPrefix {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    match &input.relation[index] {
+        DomainRelation::Prefix { domain, offset, bytes, count } => DomainPrefix {
+            domain: *domain, count_binding: count.binding, start: *offset, bytes: *bytes, word: count.word, present: 1,
+        },
+        DomainRelation::Element(_) => DomainPrefix::default(),
+    }
+}
+
+unsafe extern "C" fn domain_element<F>(address: DomainAddress, index: usize) -> DomainElementRequirement {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    match &input.program.element_requirements()[index] {
+        ElementFact::Range(range) => DomainElementRequirement { fact: range.into(), target: 0, index: 0 },
+        ElementFact::Index { binding, offset, target } => DomainElementRequirement {
+            fact: DomainRangeFact { binding: *binding, offset: *offset, scalar: Scalar::U32 as u32, ..DomainRangeFact::default() },
+            target: *target, index: 1,
+        },
+    }
+}
+
+unsafe extern "C" fn known_domain_element<F>(address: DomainAddress, index: usize) -> DomainRangeFact {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    match &input.relation[index] {
+        DomainRelation::Element(range) => range.into(),
+        DomainRelation::Prefix { .. } => DomainRangeFact::default(),
+    }
+}
+
+unsafe extern "C" fn domain_interval(intervals: DomainAddress, index: usize) -> DomainInterval {
+    let (lower, upper) = unsafe { *intervals.cast::<(u64, u64)>().add(index) };
+    DomainInterval { lower, upper }
+}
+
+pub(crate) fn require<'a, D, F>(
+    dataset: F,
     domains: &[DomainRelation],
     program: &dyn ProgramInterface,
     slots: StorageSlots<'_>,
-) -> Result<()> {
-    let same = |known: usize, original: usize, selected: usize| {
-        known == original || dataset(selected).and_then(D::read_identity).is_some_and(|identity| {
-            slots.selected(known).and_then(&dataset).and_then(D::read_identity) == Some(identity)
-        })
+) -> Result<()>
+where
+    D: DomainStorage + 'a,
+    F: Fn(usize) -> Option<&'a D>,
+{
+    let prefixes = program.prefix_requirements();
+    let elements = program.element_requirements();
+    if prefixes.is_empty() && elements.is_empty() {
+        return Ok(());
+    }
+    let input = DomainRequirementInput { dataset, relation: domains, program, slots };
+    let host = DomainAdmissionHost {
+        context: std::ptr::from_ref(&input).cast(),
+        slot: domain_slot::<F>,
+        identity: domain_identity::<D, F>,
+        elements: domain_elements::<D, F>,
+        prefix: domain_prefix::<F>,
+        known_prefix: known_domain_prefix::<F>,
+        element: domain_element::<F>,
+        known_element: known_domain_element::<F>,
+        interval: domain_interval,
     };
-    for relation in program.prefix_requirements() {
-        let (domain_slot, domain_offset) = slots.location(relation.domain);
-        let (domain_original, _) = slots.original(relation.domain);
-        let (field, size) = relation.domain_layout(program.buffers());
-        let start = u64::from(domain_offset) + u64::from(field);
-        let end = start + u64::from(size);
-        let (count_slot, count_offset) = slots.location(relation.count.binding);
-        let (count_original, _) = slots.original(relation.count.binding);
-        let word = u64::from(relation.count.word) + u64::from(count_offset);
-        if !domains.iter().any(|known| {
-            matches!(known, DomainRelation::Prefix { domain, offset, bytes, count }
-                if same(*domain, domain_original, domain_slot)
-                && u64::from(*offset) <= start
-                && end <= u64::from(*offset) + u64::from(*bytes)
-                && u64::from(count.word) == word
-                && same(count.binding, count_original, count_slot))
-        }) {
-            return Err(error(format!(
-                "程序 {} 缺少绑定 {} 与 {} 的有效域所有权",
-                program.name(),
-                program.buffers()[relation.domain].name,
-                program.buffers()[relation.count.binding].name
-            )));
+    let result = unsafe { require_domain_facts(prefixes.len(), elements.len(), domains.len(), host) };
+    match result.status {
+        0 => Ok(()),
+        1 => {
+            let relation = &prefixes[result.index];
+            Err(error(format!("程序 {} 缺少绑定 {} 与 {} 的有效域所有权", program.name(),
+                program.buffers()[relation.domain].name, program.buffers()[relation.count.binding].name)))
+        }
+        _ => {
+            let (logical, word) = match &elements[result.index] {
+                ElementFact::Range(range) => (range.binding, range.offset),
+                ElementFact::Index { binding, offset, .. } => (*binding, *offset),
+            };
+            Err(error(format!("程序 {} 缺少绑定 {} 字段 {} 的已生产数值范围",
+                program.name(), program.buffers()[logical].name, word)))
         }
     }
-    for requirement in program.element_requirements() {
-        let (logical, word, scalar) = match requirement {
-            ElementFact::Range(range) => (range.binding, range.offset, range.scalar),
-            ElementFact::Index { binding, offset, .. } => (*binding, *offset, Scalar::U32),
-        };
-        let (source, offset) = slots.location(logical);
-        let (original, _) = slots.original(logical);
-        if dataset(source).unwrap().element_count() == 0 { continue; }
-        let holds = domains.iter().any(|known| {
-            let DomainRelation::Element(range) = known else { return false; };
-            same(range.binding, original, source) && u64::from(range.offset) == u64::from(offset) + u64::from(word)
-                && range.scalar == scalar && match requirement {
-                    ElementFact::Range(required) => range.within(required),
-                    ElementFact::Index { target, .. } => {
-                        let allowed=dataset(slots.location(*target).0).unwrap().element_count().checked_sub(1).map(|last|(0,u64::from(last)));
-                        range.intervals.iter().all(|&actual|scalar.covers_range(actual,range.known_bits,allowed.as_slice(),(0,0)))
-                    },
-                }
-        });
-        if !holds { return Err(error(format!("程序 {} 缺少绑定 {} 字段 {} 的已生产数值范围", program.name(), program.buffers()[logical].name, word))); }
-    }
-    Ok(())
 }
+
 type VisitStageWrite = unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32) -> u32;
 
 #[repr(C)]

@@ -1,5 +1,6 @@
 module codec.type_layout;
 import codec.ir_dataflow;
+import codec.scalar_ranges;
 
 extern "C" u32 mip_level_count(MipExtent base) on cpu {
     u32 side = max(base.width, max(base.height, base.depth));
@@ -1623,4 +1624,74 @@ extern "C" bool frame_stage_write_overlaps(FrameBindingIndex input, usize handle
         first += 1u64;
     }
     return false;
+}
+
+bool domain_same_storage(usize known, DomainSlot required, DomainAdmissionHost host) on cpu requires nonzero(host.identity) {
+    if (known == required.original) { return true; }
+    let value = host.identity(host.context, required.slot, 0);
+    if (value.present == 0) { return false; }
+    let prior = host.identity(host.context, known, 1);
+    return prior.present != 0 && prior.key == value.key;
+}
+
+extern "C" BitRange domain_index_interval(address range, u64 index) on cpu {
+    return unsafe_position<BitRange>(range);
+}
+
+bool domain_element_covers(DomainRangeFact known, DomainElementRequirement required, DomainAdmissionHost host) on cpu
+    requires nonzero(host.elements) requires nonzero(host.slot) requires nonzero(host.interval) {
+    let actual = RangeInput(known.intervals, known.count, host.interval);
+    let bits = BitPattern(known.mask, known.value);
+    if (required.index != 0) {
+        let count = host.elements(host.context, host.slot(host.context, required.target).slot);
+        let limit = count == 0 ? 0u64 : u64(count) - 1u64;
+        let interval = BitRange(0u64, limit);
+        let allowed = RangeInput(address_of(interval), u64(count != 0), c_function(domain_index_interval));
+        return element_ranges_within(actual, allowed, 0u64, bits, BitPattern(0u64,0u64));
+    }
+    let allowed = RangeInput(required.fact.intervals, required.fact.count, host.interval);
+    return element_ranges_within(actual, allowed, known.order_bias, bits, BitPattern(required.fact.mask,required.fact.value));
+}
+
+extern "C" DomainAdmission require_domain_facts(usize prefixes, usize elements, usize known, DomainAdmissionHost host) on cpu
+    requires nonzero(host.slot) requires nonzero(host.identity) requires nonzero(host.elements)
+    requires nonzero(host.prefix) requires nonzero(host.known_prefix) requires nonzero(host.element)
+    requires nonzero(host.known_element) requires nonzero(host.interval) {
+    usize index = 0u64;
+    while (index < prefixes) {
+        let required = host.prefix(host.context, index);
+        let domain = host.slot(host.context, required.domain);
+        let count = host.slot(host.context, required.count_binding);
+        let start = u64(domain.offset) + u64(required.start);
+        let end = start + u64(required.bytes);
+        let word = u64(count.offset) + u64(required.word);
+        usize prior = 0u64;
+        while (prior < known) {
+            let value = host.known_prefix(host.context, prior);
+            if (value.present != 0 && u64(value.start) <= start && end <= u64(value.start) + u64(value.bytes)
+                && u64(value.word) == word && domain_same_storage(value.domain, domain, host)
+                && domain_same_storage(value.count_binding, count, host)) { break; }
+            prior += 1u64;
+        }
+        if (prior == known) { return DomainAdmission(index, 1); }
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < elements) {
+        let required = host.element(host.context, index);
+        let location = host.slot(host.context, required.fact.binding);
+        if (host.elements(host.context, location.slot) != 0) {
+            let field = u64(location.offset) + u64(required.fact.offset);
+            usize prior = 0u64;
+            while (prior < known) {
+                let value = host.known_element(host.context, prior);
+                if (value.present != 0 && u64(value.offset) == field && value.scalar == required.fact.scalar
+                    && domain_same_storage(value.binding, location, host) && domain_element_covers(value, required, host)) { break; }
+                prior += 1u64;
+            }
+            if (prior == known) { return DomainAdmission(index, 2); }
+        }
+        index += 1u64;
+    }
+    return DomainAdmission(0u64, 0);
 }
