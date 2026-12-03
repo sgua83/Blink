@@ -742,10 +742,21 @@ address host_command_line(address executable, usize units, address arguments, us
     return data;
 }
 
-HostChild start_host_child(address executable, usize units, address arguments,
-    usize argument_units, handle stdout, handle stderr, u32 flags) on cpu {
-    NativePath path = native_path(executable, units, true);
-    if (path.status != 0) { return HostChild(handle(), path.status); }
+struct HostLaunch {
+    UnitSpan executable;
+    UnitSpan arguments;
+    address directory;
+    u32 flags;
+    handle job;
+    bool explicit_application;
+};
+
+HostChild start_host_child(read HostLaunch launch, handle stdout, handle stderr) on cpu {
+    NativePath path = NativePath(address(), address(), 0u64, 0);
+    if (launch.explicit_application) {
+        path = native_path(launch.executable.data, launch.executable.length, true);
+        if (path.status != 0) { return HostChild(handle(), path.status); }
+    }
 
     let name = array<u16,4>(u16(78), u16(85), u16(76), u16(0)); // NUL
     handle stdin = CreateFileW(address_of(name[0]), GENERIC_READ, 7, address(), OPEN_EXISTING, 0, handle());
@@ -757,11 +768,12 @@ HostChild start_host_child(address executable, usize units, address arguments,
             child.status = GetLastError();
         } else {
             let stdio = array<handle,3>(stdin, stdout, stderr);
-            address command_line = host_command_line(executable, units, arguments, argument_units);
-            if (address_bits(command_line) == 0u64) {
+            address command_line = host_command_line(launch.executable.data, launch.executable.length,
+                launch.arguments.data, launch.arguments.length);
+            if (command_line == address()) {
                 child.status = u32(ERROR_NOT_ENOUGH_MEMORY);
             } else {
-                child = create_host_child(path.name,command_line,address(),flags,stdio,handle());
+                child = create_host_child(path.name, command_line, launch.directory, launch.flags, stdio, launch.job);
                 release_host_wide(command_line);
             }
         }
@@ -770,6 +782,8 @@ HostChild start_host_child(address executable, usize units, address arguments,
     release_native_path(path);
     return child;
 }
+
+struct HostProcessExit { u32 exit_code; u32 status; };
 
 struct HostReadWork { handle pipe; SourceBytes bytes; };
 
@@ -788,6 +802,12 @@ extern "C" HostProcessOutput run_host_process(address executable, usize units,
 
 extern "C" HostProcessOutput capture_host_process(address executable, usize units,
     address arguments, usize argument_units, u32 flags) on cpu {
+    let launch = HostLaunch(UnitSpan(executable, units), UnitSpan(arguments, argument_units),
+        address(), flags, handle(), true);
+    return capture_host_output(launch);
+}
+
+HostProcessOutput capture_host_output(read HostLaunch launch) on cpu {
     SourceBytes empty = SourceBytes(address(), 0u64, StorageError(0, 0));
     HostPipe stdout = host_pipe();
     if (stdout.status != 0) { return HostProcessOutput(empty, empty, 0, stdout.status); }
@@ -798,8 +818,7 @@ extern "C" HostProcessOutput capture_host_process(address executable, usize unit
         return HostProcessOutput(empty, empty, 0, stderr.status);
     }
 
-    HostChild child = start_host_child(executable, units, arguments, argument_units,
-        stdout.write_end, stderr.write_end, flags);
+    HostChild child = start_host_child(launch, stdout.write_end, stderr.write_end);
     CloseHandle(stdout.write_end);
     CloseHandle(stderr.write_end);
     if (child.status != 0) {
@@ -835,33 +854,27 @@ HostProcessExit finish_host_child(handle process) on cpu {
     CloseHandle(process);return HostProcessExit(exit_code,status);
 }
 
-extern "C" HostProcessExit run_compiler_process(address directory,address arguments,
-    usize argument_units,address stdio,usize mask,u16 group) on cpu {
-    u32 i=0;while(i<3){
-        handle item=unsafe_position<handle>(unsafe_address(address_bits(stdio)+usize(i)*size_of<handle>()));
-        if(SetHandleInformation(item,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)==i32(0)){
-            return HostProcessExit(0,GetLastError());
-        }i+=1;
-    }
-    handle job=handle();
-    if(mask!=0u64){
-        job=CreateJobObjectW(address(),address());
-        if(job==handle()){return HostProcessExit(0,GetLastError());}
-        GroupAffinity affinity=GroupAffinity(mask,group,array<u16,3>(u16(0),u16(0),u16(0)));
-        if(SetInformationJobObject(job,i32(14),address_of(affinity),u32(size_of<GroupAffinity>()))==i32(0)){
-            u32 status=GetLastError();CloseHandle(job);return HostProcessExit(0,status);
+extern "C" HostProcessOutput run_compiler_process(address directory, address arguments,
+    usize argument_units, usize mask, u16 group) on cpu {
+    SourceBytes empty = SourceBytes(address(), 0u64, StorageError(0, 0));
+    handle job = handle();
+    if (mask != 0u64) {
+        job = CreateJobObjectW(address(), address());
+        if (job == handle()) { return HostProcessOutput(empty, empty, 0, GetLastError()); }
+        GroupAffinity affinity = GroupAffinity(mask, group, array<u16,3>(u16(0), u16(0), u16(0)));
+        if (SetInformationJobObject(job, i32(14), address_of(affinity), u32(size_of<GroupAffinity>())) == i32(0)) {
+            u32 status = GetLastError();
+            CloseHandle(job);
+            return HostProcessOutput(empty, empty, 0, status);
         }
     }
-    let cargo=array<u16,10>(u16(99),u16(97),u16(114),u16(103),u16(111),u16(46),u16(101),u16(120),u16(101),u16(0));
-    address command=host_command_line(address_of(cargo[0]),9u64,arguments,argument_units);
-    HostProcessExit result=HostProcessExit(0,u32(ERROR_NOT_ENOUGH_MEMORY));
-    if(address_bits(command)!=0u64){
-        HostChild child=create_host_child(address(),command,directory,CREATE_NO_WINDOW,
-            unsafe_position<array<handle,3>>(stdio),job);
-        release_host_wide(command);
-        result=child.status!=0 ? HostProcessExit(0,child.status) : finish_host_child(child.process);
-    }
-    if(job!=handle()){CloseHandle(job);}return result;
+    let cargo = array<u16,10>(u16(99), u16(97), u16(114), u16(103), u16(111),
+        u16(46), u16(101), u16(120), u16(101), u16(0));
+    let launch = HostLaunch(UnitSpan(address_of(cargo[0]), 9u64), UnitSpan(arguments, argument_units),
+        directory, CREATE_NO_WINDOW, job, false);
+    let result = capture_host_output(launch);
+    if (job != handle()) { CloseHandle(job); }
+    return result;
 }
 
 UnitSpan empty_tool_path() on cpu { return UnitSpan(address(),0u64); }

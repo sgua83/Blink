@@ -87,11 +87,10 @@ struct HostArtifact { HostFilePart data; HostFilePart identity; };
 extern "C" HostPublishResult publish_host_file(address target,usize target_units,
     address temporary,usize temporary_units,HostArtifact artifact,u32 replace_existing) on cpu;
 
-struct HostProcessExit { u32 exit_code; u32 status; };
-// Arguments are consecutive NUL-terminated UTF-16 spans. stdio borrows three handles.
-// A zero mask keeps the ordinary process choice; otherwise the Job binds the selected group.
-extern "C" HostProcessExit run_compiler_process(address directory,address arguments,
-    usize argument_units,address stdio,usize mask,u16 group) on cpu;
+// The native launcher holds its pipes until both streams finish. A nonzero mask
+// attaches the selected processor group before Cargo's first instruction.
+extern "C" HostProcessOutput run_compiler_process(address directory, address arguments,
+    usize argument_units, usize mask, u16 group) on cpu;
 
 // Paths own the original Windows heap allocations, including the terminating NUL.
 // The link caller borrows them through argument construction and process completion.

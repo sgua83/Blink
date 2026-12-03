@@ -5,9 +5,11 @@ use std::{
     ops::Deref,
     os::windows::{
         ffi::OsStrExt,
+        process::ExitStatusExt,
         io::{FromRawHandle, RawHandle},
     },
     path::Path,
+    process::ExitStatus,
 };
 
 #[repr(C)]
@@ -15,6 +17,40 @@ pub(crate) struct FileBytes {
     data: *mut u8,
     length: usize,
     error: syntax::wire::StorageError,
+}
+
+#[repr(C)]
+pub(crate) struct ProcessOutput {
+    pub(crate) stdout: FileBytes,
+    pub(crate) stderr: FileBytes,
+    exit_code: u32,
+    status: u32,
+}
+
+impl ProcessOutput {
+    pub(crate) fn checked_status(&self) -> io::Result<ExitStatus> {
+        if self.status != 0 { return Err(io::Error::from_raw_os_error(self.status as i32)); }
+        self.stdout.check()?;
+        self.stderr.check()?;
+        Ok(ExitStatus::from_raw(self.exit_code))
+    }
+}
+
+pub(crate) fn capture_cargo(
+    arguments: &[std::ffi::OsString], directory: &Path, mask: usize, group: u16,
+) -> io::Result<ProcessOutput> {
+    let mut units = Vec::new();
+    for argument in arguments {
+        for unit in argument.encode_wide() {
+            if unit == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "进程参数包含NUL"));
+            }
+            units.push(unit);
+        }
+        units.push(0);
+    }
+    let directory: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+    Ok(unsafe { run_compiler_process(directory.as_ptr(), units.as_ptr(), units.len(), mask, group) })
 }
 
 #[repr(C)]
@@ -88,6 +124,9 @@ struct HostArtifact {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.host_sdk::run_compiler_process"]
+    fn run_compiler_process(directory: *const u16, arguments: *const u16, argument_units: usize,
+        mask: usize, group: u16) -> ProcessOutput;
     #[link_name = "bootstrap.host_sdk::open_shared_read"]
     fn open_host_shared_read(path: *const u16, units: usize) -> HostFileOpen;
     #[link_name = "bootstrap.host_sdk::read_host_file"]

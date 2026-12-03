@@ -9,10 +9,72 @@ use std::{
     thread,
 };
 use parallel::Error;
-#[cfg(feature = "compiler")]
-mod process;
 #[cfg(all(feature = "compiler", windows))]
-pub use process::{ToolArgument, ToolArguments};
+pub use tool_arguments::{ToolArgument, ToolArguments};
+
+#[cfg(all(feature = "compiler", windows))]
+mod tool_arguments {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, slice};
+
+    #[repr(C)]
+    pub struct ToolArgument {
+        bytes: *const u8,
+        length: u64,
+        text: u64,
+    }
+
+    #[repr(C)]
+    struct WideArgument {
+        data: *const u16,
+        length: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeArguments {
+        rows: *const ToolArgument,
+        spans: *const WideArgument,
+        count: usize,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "blink.windows.process_core::read_tool_arguments"]
+        fn read_tool_arguments() -> NativeArguments;
+        #[link_name = "blink.windows.process_core::release_tool_arguments"]
+        fn release_tool_arguments(arguments: NativeArguments);
+    }
+
+    pub struct ToolArguments {
+        arguments: NativeArguments,
+        values: Vec<OsString>,
+    }
+
+    impl ToolArguments {
+        pub fn read() -> Self {
+            let arguments = unsafe { read_tool_arguments() };
+            let mut result = Self { arguments, values: Vec::new() };
+            if arguments.count != 0 {
+                let spans = unsafe { slice::from_raw_parts(arguments.spans, arguments.count) };
+                result.values = spans.iter().map(|span| {
+                    let units = unsafe { slice::from_raw_parts(span.data, span.length as usize) };
+                    OsString::from_wide(units)
+                }).collect();
+            }
+            result
+        }
+
+        pub fn values(&self) -> &[OsString] { &self.values }
+
+        pub fn native(&self) -> &[ToolArgument] {
+            if self.arguments.count == 0 { return &[]; }
+            unsafe { slice::from_raw_parts(self.arguments.rows, self.arguments.count) }
+        }
+    }
+
+    impl Drop for ToolArguments {
+        fn drop(&mut self) { unsafe { release_tool_arguments(self.arguments); } }
+    }
+}
 
 /// Windows处理器组中的一个逻辑处理器；不是跨机器地址。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -384,6 +446,22 @@ pub(crate) fn diagnostic(path: &std::path::Path, error: io::Error) -> crate::ast
 }
 impl Worker {
     pub(crate) fn compiler(&self) -> &Compiler { &self.permit.compiler }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn cargo_output(&self, mut arguments: Vec<std::ffi::OsString>,
+        working_directory: &std::path::Path) -> io::Result<crate::file_bytes::ProcessOutput> {
+        let processor = self.processor();
+        let compiler = self.compiler();
+        let mut helpers = Vec::new();
+        if processor.is_none() && compiler.resources.bootstrap_jobserver.is_none() {
+            helpers.extend(std::iter::from_fn(|| compiler.try_worker()));
+        }
+        arguments.insert(1, format!("--jobs={}", 1 + helpers.len()).into());
+        let (mask, group) = processor.map_or((0, 0), |p| (p.mask, p.group));
+        let output = crate::file_bytes::capture_cargo(&arguments, working_directory, mask, group);
+        drop(helpers);
+        output
+    }
+
     fn processor(&self) -> Option<AssignedProcessor> {
         let lease = self.permit.lease.lock().unwrap();
         let slot = match lease.as_ref()? {

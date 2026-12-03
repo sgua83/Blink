@@ -76,9 +76,10 @@ fn development_runtime(
         ]);
     }
     arguments.extend(["--", "--print", "native-static-libs"].map(OsString::from));
-    let output = worker.cargo_output(arguments, work, sdk)?;
-    let stderr = String::from_utf8(output.stderr)?;
-    if !output.status.success() {
+    let output = worker.cargo_output(arguments, sdk)?;
+    let status = output.checked_status()?;
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    if !status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let messages = stdout.split_inclusive('\n').filter(|line| !line.starts_with('{')).collect::<String>();
         return Err(format!("执行库编译失败：\n{messages}{stderr}").into());
@@ -87,7 +88,7 @@ fn development_runtime(
         .find_map(|line| line.trim().strip_prefix("note: native-static-libs: "))
         .ok_or("Rust 未返回静态目标库的本机库依赖")?;
 
-    let archive = runtime_artifact(&String::from_utf8(output.stdout)?)?;
+    let archive = runtime_artifact(std::str::from_utf8(&output.stdout)?)?;
     let product = crate::file_bytes::FileBytes::read_path(&archive)?;
     let hash = crate::build::hash::hex(&crate::build::hash::digest(&product));
     let shared = cache.join(format!("blink-runtime-{hash}.lib"));

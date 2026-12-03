@@ -213,11 +213,11 @@ use windows_output::link_objects;
 mod windows_output {
     use super::*;
     use crate::{
-        file_bytes::{FileBytes, HostFilePart, HostWriteResult, host_path},
+        file_bytes::{HostFilePart, HostWriteResult, ProcessOutput, host_path},
         object::{CoffError, InstalledSdk, NativeImports, encode_native_with_imports},
         source_path,
     };
-    use std::{ffi::c_void, io, os::windows::{ffi::OsStrExt, process::ExitStatusExt}, process::ExitStatus, ptr};
+    use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, ptr};
 
     #[repr(C)]
     struct PathUnits { data: *const u16, length: usize }
@@ -302,18 +302,6 @@ mod windows_output {
                 return Err(io::Error::last_os_error().into());
             }
             Ok(text?)
-        }
-    }
-
-    #[repr(C)]
-    struct ProcessOutput { stdout: FileBytes, stderr: FileBytes, exit_code: u32, status: u32 }
-
-    impl ProcessOutput {
-        fn checked_status(&self) -> io::Result<ExitStatus> {
-            if self.status != 0 { return Err(io::Error::from_raw_os_error(self.status as i32)); }
-            self.stdout.check()?;
-            self.stderr.check()?;
-            Ok(ExitStatus::from_raw(self.exit_code))
         }
     }
 
