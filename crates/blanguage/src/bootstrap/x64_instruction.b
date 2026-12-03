@@ -6441,78 +6441,78 @@ void publish_builtin_range(View operation, RangeSource source, RangeEntry entry,
     sink.publish(sink.context, destination, builtin_range_body(operation, source, entry, key, sink.leaf));
 }
 
-extern "C" RangeProduct emit_ranges(RangeSource source, u32 complete, RangeSink sink)
+extern "C" void emit_ranges(RangeSource source, u32 complete, RangeSink sink)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
     requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
     requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
-    requires nonzero(sink.custom) {
+    requires nonzero(sink.custom) requires nonzero(sink.stage.map) requires nonzero(sink.stage.values)
+    requires nonzero(sink.stage.reduction) requires nonzero(sink.stage.scan)
+    requires nonzero(sink.stage.segmented) requires nonzero(sink.stage.scan_add)
+    requires nonzero(sink.stage.compact) requires nonzero(sink.stage.sort) {
     View operation = source.ir.inspect(source.operation);
     RangeEntry entry = RangeEntry(operation.tag);
-    RangeProduct single = RangeProduct(RangeShape::Element, 0, 0u64, operation.a, operation.b);
+    RangeSlots slots = sink.slots;
     if (entry == RangeEntry::Map) {
-        sink.map(sink.context,sink.slots.first);
-        return single;
+        bool emitted = sink.map(sink.context,slots.first) != 0;
+        if (emitted && complete != 0) { sink.stage.map(sink.context,slots); }
+        return;
     }
     if (entry == RangeEntry::Sort) {
         usize key = operation.second.count - 1u64;
         if (complete == 0) {
-            publish_builtin_range(operation, source, entry, key, sink.slots.first, sink);
-            return single;
+            publish_builtin_range(operation,source,entry,key,slots.first,sink);
+            return;
         }
         sink.initialize(sink.context,builtin_range_body(operation,source,entry,key,sink.leaf));
         while (key != 0u64) {
             key -= 1u64;
             sink.initialize(sink.context,builtin_range_body(operation,source,RangeEntry::SortKey,key,sink.leaf));
         }
-        publish_builtin_range(operation, source, RangeEntry::SortHistogram, 0u64, sink.slots.first, sink);
-        publish_builtin_range(operation, source, RangeEntry::SortScatter, 0u64, sink.slots.second, sink);
-        publish_builtin_range(operation, source, RangeEntry::SortGather, 0u64, sink.slots.third, sink);
-        return RangeProduct(RangeShape::Sort, 0, 0u64, operation.a, operation.b);
+        publish_builtin_range(operation,source,RangeEntry::SortHistogram,0u64,slots.first,sink);
+        publish_builtin_range(operation,source,RangeEntry::SortScatter,0u64,slots.second,sink);
+        publish_builtin_range(operation,source,RangeEntry::SortGather,0u64,slots.third,sink);
+        sink.stage.sort(sink.context,slots,operation.a,operation.b);
+        return;
     }
-
-    RangeShape shape = RangeShape::Element;
-    usize words = 1u64;
     if (entry == RangeEntry::CustomReduce || entry == RangeEntry::CustomScan || entry == RangeEntry::CustomSegmentedReduce) {
         bool counted = entry == RangeEntry::CustomSegmentedReduce;
         CustomSource values = custom_range_source(operation,entry);
         CpuRangePass main = entry == RangeEntry::CustomReduce ? CpuRangePass::Reduce :
             (counted ? CpuRangePass::SegmentReduce : CpuRangePass::Scan);
-        if (sink.custom(sink.context, values, main, sink.slots.first) == 0 || complete == 0) {
-            return single;
-        }
-        words = usize(range_words(source.ir.inspect(operation.left).b));
+        if (sink.custom(sink.context,values,main,slots.first) == 0 || complete == 0) { return; }
+        usize words = usize(range_words(source.ir.inspect(operation.left).b));
         if (entry == RangeEntry::CustomReduce) {
-            sink.custom(sink.context, values, CpuRangePass::ReduceTail, sink.slots.second);
-            shape = RangeShape::ReduceTail;
+            if (sink.custom(sink.context,values,CpuRangePass::ReduceTail,slots.second) != 0) {
+                sink.stage.reduction(sink.context,slots,words);
+            }
         } else {
             CpuRangePass prefix = counted ? CpuRangePass::SegmentPrefix : CpuRangePass::ScanPrefix;
-            if (sink.custom(sink.context, values, prefix, sink.slots.second) != 0) {
-                CpuRangePass apply = counted ? CpuRangePass::SegmentFinish : CpuRangePass::ScanAdd;
-                sink.custom(sink.context, values, apply, sink.slots.third);
-            }
-            words += counted ? 2u64 : operation.second.count;
-            shape = RangeShape::CustomScan;
-        }
-    } else {
-        publish_builtin_range(operation, source, entry, 0u64, sink.slots.first, sink);
-        if (complete == 0) { return single; }
-        if (entry == RangeEntry::Compact) {
-            publish_builtin_range(operation, source, RangeEntry::CompactScatter, 0u64, sink.slots.second, sink);
-            shape = RangeShape::CompactScatter;
-        } else {
-            words = usize(range_words(source.ir.inspect(operation.left).a));
-            if (entry == RangeEntry::SegmentedReduce) {
-                publish_builtin_range(operation, source, RangeEntry::SegmentedFinish, 0u64, sink.slots.second, sink);
-                words += 2u64;
-                shape = RangeShape::SegmentedFinish;
-            } else if (entry == RangeEntry::Scan) {
-                publish_builtin_range(operation, source, RangeEntry::ScanAdd, 0u64, sink.slots.second, sink);
-                words += operation.second.count;
-                shape = RangeShape::ScanAdd;
+            if (sink.custom(sink.context,values,prefix,slots.second) == 0) { return; }
+            CpuRangePass apply = counted ? CpuRangePass::SegmentFinish : CpuRangePass::ScanAdd;
+            if (sink.custom(sink.context,values,apply,slots.third) != 0) {
+                words += counted ? 2u64 : operation.second.count;
+                sink.stage.scan(sink.context,slots,words,operation.a,operation.b);
             }
         }
+        return;
     }
-    return RangeProduct(shape, 1, words, operation.a, operation.b);
+    publish_builtin_range(operation,source,entry,0u64,slots.first,sink);
+    if (complete == 0) { return; }
+    if (entry == RangeEntry::Compact) {
+        publish_builtin_range(operation,source,RangeEntry::CompactScatter,0u64,slots.second,sink);
+        sink.stage.compact(sink.context,slots,1u64);
+        return;
+    }
+    usize words = usize(range_words(source.ir.inspect(operation.left).a));
+    if (entry == RangeEntry::SegmentedReduce) {
+        publish_builtin_range(operation,source,RangeEntry::SegmentedFinish,0u64,slots.second,sink);
+        sink.stage.segmented(sink.context,slots,words+2u64);
+    } else if (entry == RangeEntry::Scan) {
+        publish_builtin_range(operation,source,RangeEntry::ScanAdd,0u64,slots.second,sink);
+        sink.stage.scan_add(sink.context,slots,words+operation.second.count);
+    } else {
+        sink.stage.values(sink.context,slots,words);
+    }
 }
 
 ScalarValueEncoding value_encoding(BinaryEncoding body, u64 left, bool left_wide,

@@ -592,15 +592,16 @@ enum RangeEntry:u32 {
 };
 // The host lends three distinct NativeCode slots. B chooses their product roles.
 struct RangeSlots { address first; address second; address third; };
-enum RangeShape:u32 {
-    Element=0; ReduceTail=1; CustomScan=2; SegmentedFinish=3; ScanAdd=4; CompactScatter=5; Sort=6;
-};
-struct RangeProduct {
-    RangeShape shape;
-    u32 has_values;
-    usize words;
-    usize source;
-    usize target;
+// Each publication takes the slots generated for that completed stage.
+struct RangeStageSink {
+    cfn<void,address,RangeSlots> map;
+    cfn<void,address,RangeSlots,usize> values;
+    cfn<void,address,RangeSlots,usize> reduction;
+    cfn<void,address,RangeSlots,usize,usize,usize> scan;
+    cfn<void,address,RangeSlots,usize> segmented;
+    cfn<void,address,RangeSlots,usize> scan_add;
+    cfn<void,address,RangeSlots,usize> compact;
+    cfn<void,address,RangeSlots,usize,usize> sort;
 };
 struct RangeSource { Node operation; Span buffers; u32 buffer_bytes; u32 stride_field; Host ir; };
 struct RangeLeafStorage {
@@ -623,15 +624,19 @@ struct RangeSink {
     cfn<void,address,CodeTail> initialize;
     cfn<u32,address,address> map;
     cfn<u32,address,CustomSource,CpuRangePass,address> custom;
+    RangeStageSink stage;
 };
 extern "C" CodeTail emit_builtin_range(RangeSource source, RangeEntry entry, usize key, RangeLeafStorage storage)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(storage.reserve)
     requires nonzero(storage.references.reserve) requires nonzero(storage.references.publish);
-extern "C" RangeProduct emit_ranges(RangeSource source, u32 complete, RangeSink sink)
+extern "C" void emit_ranges(RangeSource source, u32 complete, RangeSink sink)
     on cpu requires nonzero(source.ir.inspect) requires nonzero(sink.leaf.reserve)
     requires nonzero(sink.leaf.references.reserve) requires nonzero(sink.leaf.references.publish)
     requires nonzero(sink.publish) requires nonzero(sink.initialize) requires nonzero(sink.map)
-    requires nonzero(sink.custom);
+    requires nonzero(sink.custom) requires nonzero(sink.stage.map) requires nonzero(sink.stage.values)
+    requires nonzero(sink.stage.reduction) requires nonzero(sink.stage.scan)
+    requires nonzero(sink.stage.segmented) requires nonzero(sink.stage.scan_add)
+    requires nonzero(sink.stage.compact) requires nonzero(sink.stage.sort);
 extern "C" CustomSource resolve_custom_range(RangeSource source,CpuRangePass pass) on cpu
     requires nonzero(source.ir.inspect);
 

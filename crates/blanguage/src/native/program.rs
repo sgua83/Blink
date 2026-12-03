@@ -115,24 +115,43 @@ enum LeafEntry {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct RangeSlots {
     first: *mut Option<NativeCode>,
     second: *mut Option<NativeCode>,
     third: *mut Option<NativeCode>,
 }
 
-#[allow(dead_code)]
-#[repr(u32)]
-enum RangeShape { Element, ReduceTail, CustomScan, SegmentedFinish, ScanAdd, CompactScatter, Sort }
+impl RangeSlots {
+    unsafe fn take(slot: *mut Option<NativeCode>) -> NativeCode {
+        unsafe { (*slot).take().unwrap() }
+    }
+}
+
+type PublishValueStage = unsafe extern "C" fn(*mut c_void, RangeSlots, usize);
 
 #[repr(C)]
-struct RangeProduct {
-    shape: RangeShape,
-    has_values: u32,
-    words: usize,
-    source: usize,
-    target: usize,
+struct RangeStageSink {
+    map: unsafe extern "C" fn(*mut c_void, RangeSlots),
+    values: PublishValueStage,
+    reduction: PublishValueStage,
+    scan: unsafe extern "C" fn(*mut c_void, RangeSlots, usize, usize, usize),
+    segmented: PublishValueStage,
+    scan_add: PublishValueStage,
+    compact: PublishValueStage,
+    sort: unsafe extern "C" fn(*mut c_void, RangeSlots, usize, usize),
 }
+
+const RANGE_STAGE_SINK: RangeStageSink = RangeStageSink {
+    map: publish_map_stage,
+    values: publish_value_stage,
+    reduction: publish_reduction_stage,
+    scan: publish_scan_stage,
+    segmented: publish_segmented_stage,
+    scan_add: publish_scan_add_stage,
+    compact: publish_compact_stage,
+    sort: publish_sort_stage,
+};
 
 #[repr(C)]
 struct RangeSource {
@@ -173,11 +192,12 @@ struct RangeSink {
     initialize: unsafe extern "C" fn(*mut c_void, CodeTail),
     map: unsafe extern "C" fn(*mut c_void, *mut Option<NativeCode>) -> u32,
     custom: unsafe extern "C" fn(*mut c_void, CustomSource, custom_reduce::Pass, *mut Option<NativeCode>) -> u32,
+    stage: RangeStageSink,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::emit_ranges"]
-    fn emit_ranges(source: RangeSource, complete: u32, sink: RangeSink) -> RangeProduct;
+    fn emit_ranges(source: RangeSource, complete: u32, sink: RangeSink);
     #[link_name = "bootstrap.x64_instruction::resolve_custom_range"]
     fn resolve_custom_range(source: RangeSource, pass: custom_reduce::Pass) -> CustomSource;
     #[link_name = "bootstrap.x64_instruction::emit_builtin_range"]
@@ -192,6 +212,7 @@ struct RangeEmission<'a> {
     tile_layout: crate::ir::dataflow::TileLayout,
     leaf: NativeLeaf,
     initializers: Vec<NativeCode>,
+    stage: Option<StageCode>,
     error: Option<&'static str>,
 }
 
@@ -200,7 +221,7 @@ impl<'a> RangeEmission<'a> {
         let (layout, inputs, reads) = program.stages()[index].tile_layout(false);
         Self {
             program, index, inputs, reads, tile_layout: layout.words, leaf: NativeLeaf::new(),
-            initializers: Vec::new(), error: None,
+            initializers: Vec::new(), stage: None, error: None,
         }
     }
 
@@ -211,7 +232,7 @@ impl<'a> RangeEmission<'a> {
         }
     }
 
-    fn generate(&mut self, complete: u32, code: &mut [Option<NativeCode>; 3]) -> Result<RangeProduct, &'static str> {
+    fn generate(&mut self, complete: bool, code: &mut [Option<NativeCode>; 3]) -> Result<(), &'static str> {
         let source = RangeSource::new(self.program, Node::operation(&self.program.stages()[self.index].operation));
         let [first, second, third] = code;
         let context = std::ptr::from_mut(self);
@@ -224,34 +245,73 @@ impl<'a> RangeEmission<'a> {
             initialize: initialize_range_leaf,
             map: emit_range_map,
             custom: emit_range_custom,
+            stage: RANGE_STAGE_SINK,
         };
-        let product = unsafe { emit_ranges(source, complete, sink) };
-        self.error.map_or(Ok(product), Err)
+        unsafe { emit_ranges(source, u32::from(complete), sink) };
+        self.error.map_or(Ok(()), Err)
     }
 
-    fn finish(self, product: RangeProduct, [first, second, third]: [Option<NativeCode>; 3]) -> (ExecutionStage, StageCode) {
+    fn finish(self) -> (ExecutionStage, StageCode) {
         let stage = &self.program.stages()[self.index];
         let layout = ExecutionStage::from_stage(stage, dataflow::input_snapshot_words(&self.inputs));
-        let continuation = match product.shape {
-            RangeShape::Element => None,
-            RangeShape::ReduceTail => Some(ContinuationCode::ReductionTail(second.unwrap())),
-            RangeShape::CustomScan => Some(ContinuationCode::Scan {
-                prefix: second.unwrap(), apply: third.unwrap(),
-                source: product.source, target: product.target,
-            }),
-            RangeShape::SegmentedFinish => Some(ContinuationCode::SegmentedFinish(second.unwrap())),
-            RangeShape::ScanAdd => Some(ContinuationCode::ScanAdd(second.unwrap())),
-            RangeShape::CompactScatter => Some(ContinuationCode::CompactScatter(second.unwrap())),
-            RangeShape::Sort => {
-                return (layout, StageCode::Sort(SortCode {
-                    source: product.source, target: product.target, initialize: self.initializers,
-                    histogram: first.unwrap(), scatter: second.unwrap(), gather: third.unwrap(),
-                }));
-            }
-        };
-        let result = if product.has_values == 0 { RangeResult::None } else { RangeResult::Values(product.words) };
-        (layout, StageCode::Element { main: first.unwrap(), continuation, result })
+        (layout, self.stage.unwrap())
     }
+}
+
+unsafe fn publish_element(
+    context: *mut c_void, main: *mut Option<NativeCode>, continuation: Option<ContinuationCode>, result: RangeResult,
+) {
+    let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+    emission.stage = Some(StageCode::Element { main: unsafe { RangeSlots::take(main) }, continuation, result });
+}
+
+unsafe extern "C" fn publish_map_stage(context: *mut c_void, slots: RangeSlots) {
+    unsafe { publish_element(context, slots.first, None, RangeResult::None) };
+}
+
+unsafe extern "C" fn publish_value_stage(context: *mut c_void, slots: RangeSlots, words: usize) {
+    unsafe { publish_element(context, slots.first, None, RangeResult::Values(words)) };
+}
+
+unsafe extern "C" fn publish_reduction_stage(context: *mut c_void, slots: RangeSlots, words: usize) {
+    let continuation = ContinuationCode::ReductionTail(unsafe { RangeSlots::take(slots.second) });
+    unsafe { publish_element(context, slots.first, Some(continuation), RangeResult::Values(words)) };
+}
+
+unsafe extern "C" fn publish_scan_stage(
+    context: *mut c_void, slots: RangeSlots, words: usize, source: usize, target: usize,
+) {
+    let continuation = ContinuationCode::Scan {
+        prefix: unsafe { RangeSlots::take(slots.second) },
+        apply: unsafe { RangeSlots::take(slots.third) },
+        source, target,
+    };
+    unsafe { publish_element(context, slots.first, Some(continuation), RangeResult::Values(words)) };
+}
+
+unsafe extern "C" fn publish_segmented_stage(context: *mut c_void, slots: RangeSlots, words: usize) {
+    let continuation = ContinuationCode::SegmentedFinish(unsafe { RangeSlots::take(slots.second) });
+    unsafe { publish_element(context, slots.first, Some(continuation), RangeResult::Values(words)) };
+}
+
+unsafe extern "C" fn publish_scan_add_stage(context: *mut c_void, slots: RangeSlots, words: usize) {
+    let continuation = ContinuationCode::ScanAdd(unsafe { RangeSlots::take(slots.second) });
+    unsafe { publish_element(context, slots.first, Some(continuation), RangeResult::Values(words)) };
+}
+
+unsafe extern "C" fn publish_compact_stage(context: *mut c_void, slots: RangeSlots, words: usize) {
+    let continuation = ContinuationCode::CompactScatter(unsafe { RangeSlots::take(slots.second) });
+    unsafe { publish_element(context, slots.first, Some(continuation), RangeResult::Values(words)) };
+}
+
+unsafe extern "C" fn publish_sort_stage(context: *mut c_void, slots: RangeSlots, source: usize, target: usize) {
+    let emission = unsafe { &mut *context.cast::<RangeEmission<'_>>() };
+    emission.stage = Some(StageCode::Sort(SortCode {
+        source, target, initialize: std::mem::take(&mut emission.initializers),
+        histogram: unsafe { RangeSlots::take(slots.first) },
+        scatter: unsafe { RangeSlots::take(slots.second) },
+        gather: unsafe { RangeSlots::take(slots.third) },
+    }));
 }
 
 unsafe extern "C" fn publish_range_leaf(context: *mut c_void, destination: *mut Option<NativeCode>, facts: CodeTail) {
@@ -340,7 +400,7 @@ pub fn emit_sort_gather(program: &Program, value: &Sorting) -> NativeCode {
 pub fn emit(program: &Program, index: usize) -> Result<NativeCode, &'static str> {
     let mut emission = RangeEmission::new(program, index);
     let mut code = Default::default();
-    emission.generate(0, &mut code)?;
+    emission.generate(false, &mut code)?;
     let [main, _, _] = code;
     Ok(main.unwrap())
 }
@@ -348,6 +408,6 @@ pub fn emit(program: &Program, index: usize) -> Result<NativeCode, &'static str>
 pub(crate) fn compile_stage(program: &Program, index: usize) -> Result<(ExecutionStage, StageCode), &'static str> {
     let mut emission = RangeEmission::new(program, index);
     let mut code = Default::default();
-    let product = emission.generate(1, &mut code)?;
-    Ok(emission.finish(product, code))
+    emission.generate(true, &mut code)?;
+    Ok(emission.finish())
 }
