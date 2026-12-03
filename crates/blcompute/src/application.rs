@@ -168,8 +168,10 @@ unsafe extern "C" {
     fn frame_binding_owner(index: FrameBindingIndex, start: usize, slot: usize) -> usize;
     #[link_name = "codec.type_layout::frame_binding_lower"]
     fn frame_binding_lower(index: FrameBindingIndex, handle: usize) -> usize;
-    #[link_name = "codec.type_layout::frame_binding_upper"]
-    fn frame_binding_upper(index: FrameBindingIndex, first: usize, handle: usize) -> usize;
+    #[link_name = "codec.type_layout::frame_stage_write_overlaps"]
+    fn frame_stage_write_overlaps(
+        index: FrameBindingIndex, handle: usize, start: u32, width: u32, host: bindings::StageWriteHost,
+    ) -> bool;
     #[link_name = "codec.type_layout::frame_projected_fields"]
     fn frame_projected_fields(index: FrameBindingIndex, start: usize) -> FrameBindingRange;
 }
@@ -257,11 +259,8 @@ impl<'a> FrameArguments<'a> {
         (self.bindings[argument].handle as usize == original).then(|| self.slot(argument))
     }
 
-    pub(crate) fn for_handle(&self, handle: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
-        let index = self.index();
-        let first = unsafe { frame_binding_lower(index, handle) };
-        let end = unsafe { frame_binding_upper(index, first, handle) };
-        self.by_handle[first..end].iter().map(|&i| (i, self.bindings[i].offset))
+    pub(crate) fn overlaps_stage_write(&self, handle: usize, start: u32, width: u32, host: bindings::StageWriteHost) -> bool {
+        unsafe { frame_stage_write_overlaps(self.index(), handle, start, width, host) }
     }
 
     pub(crate) fn location(&self, i: usize) -> (usize, u32) {

@@ -484,9 +484,8 @@ pub(crate) fn initial_frame_relations<D: DomainStorage>(
         return Vec::new();
     }
     let Some(first_stage) = program.stages().first() else { return Vec::new(); };
-    let survives = |binding, offset, width| {
-        !overlaps_written(first_stage.write_regions.get(&binding), 0, offset, width)
-    };
+    let writes = stage_write_host(&first_stage.write_regions);
+    let survives = |binding, offset, width| unsafe { !stage_write_overlaps(binding, 0, offset, width, writes) };
     let fields = program.buffers().iter().enumerate().map(|(binding, buffer)| {
         let (source, start) = slots.location(binding);
         (source, ArgumentField { binding, start, end: u64::from(start) + u64::from(buffer.ty.size) })
@@ -661,34 +660,49 @@ pub(crate) fn require<'a, D: DomainStorage + 'a>(
     }
     Ok(())
 }
-fn overlaps_written(
-    written: Option<&BTreeSet<(u32, u32)>>,
-    binding_offset: u32,
-    start: u32,
-    width: u32,
-) -> bool {
-    let offset = u64::from(binding_offset);
-    let start = u64::from(start);
-    let end = start + u64::from(width);
-    written.is_some_and(|written| {
-        written.iter().any(|&(from, to)| start < offset + u64::from(to) && offset + u64::from(from) < end)
-    })
+type VisitStageWrite = unsafe extern "C" fn(*mut std::ffi::c_void, u32, u32) -> u32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct StageWriteHost {
+    context: *const std::ffi::c_void,
+    visit: unsafe extern "C" fn(*const std::ffi::c_void, usize, *mut std::ffi::c_void, VisitStageWrite),
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::stage_write_overlaps"]
+    fn stage_write_overlaps(argument: usize, binding_offset: u32, start: u32, width: u32, host: StageWriteHost) -> bool;
+}
+
+fn stage_write_host(write_regions: &BTreeMap<usize, BTreeSet<(u32, u32)>>) -> StageWriteHost {
+    StageWriteHost { context: std::ptr::from_ref(write_regions).cast(), visit: visit_stage_writes }
+}
+
+unsafe extern "C" fn visit_stage_writes(
+    context: *const std::ffi::c_void, binding: usize, state: *mut std::ffi::c_void, visit: VisitStageWrite,
+) {
+    let write_regions = unsafe { &*context.cast::<BTreeMap<usize, BTreeSet<(u32, u32)>>>() };
+    if let Some(regions) = write_regions.get(&binding) {
+        for &(from, to) in regions {
+            if unsafe { visit(state, from, to) } == 0 { break; }
+        }
+    }
 }
 
 pub(crate) fn invalidate(
     domains: &mut DomainRelations,
-    write_regions: &BTreeMap<usize, BTreeSet<(u32,u32)>>,
+    write_regions: &BTreeMap<usize, BTreeSet<(u32, u32)>>,
     slots: StorageSlots<'_>,
 ) {
     if write_regions.is_empty() {
         return;
     }
+    let writes = stage_write_host(write_regions);
     domains.retain(|relation| {
         let (owner, start, width) = relation.write_dependency();
-        let overlaps = |logical, offset| overlaps_written(write_regions.get(&logical), offset, start, width);
         !match slots {
-            StorageSlots::Direct => overlaps(owner, 0),
-            StorageSlots::Frame(arguments) => arguments.for_handle(owner).any(|(logical, offset)| overlaps(logical, offset)),
+            StorageSlots::Direct => unsafe { stage_write_overlaps(owner, 0, start, width, writes) },
+            StorageSlots::Frame(arguments) => arguments.overlaps_stage_write(owner, start, width, writes),
         }
     });
 }

@@ -336,5 +336,13 @@ extern "C" FrameBindingPlan plan_frame_bindings(FrameBindingIndex input, FrameBi
     requires nonzero(host.parameter) requires nonzero(host.allocate_slots);
 extern "C" usize frame_binding_owner(FrameBindingIndex input, usize start, usize slot) on cpu;
 extern "C" usize frame_binding_lower(FrameBindingIndex input, usize handle) on cpu;
-extern "C" usize frame_binding_upper(FrameBindingIndex input, usize first, usize handle) on cpu;
 extern "C" FrameBindingRange frame_projected_fields(FrameBindingIndex input, usize start) on cpu;
+
+struct StageWriteHost {
+    address context;
+    cfn<void,address,usize,address,cfn<u32,address,u32,u32>> visit;
+};
+extern "C" bool stage_write_overlaps(usize argument, u32 binding_offset, u32 start, u32 bytes, StageWriteHost host)
+    on cpu requires nonzero(host.visit);
+extern "C" bool frame_stage_write_overlaps(FrameBindingIndex input, usize handle, u32 start, u32 bytes, StageWriteHost host)
+    on cpu requires nonzero(host.visit);

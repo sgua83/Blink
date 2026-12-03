@@ -1577,17 +1577,6 @@ extern "C" usize frame_binding_lower(FrameBindingIndex input, usize handle) on c
     return first;
 }
 
-extern "C" usize frame_binding_upper(FrameBindingIndex input, usize first, usize handle) on cpu {
-    usize begin = first;
-    usize end = input.count;
-    while (begin < end) {
-        let middle = begin + (end - begin) / 2u64;
-        if (u64(frame_ordered_binding(input, middle).handle) <= handle) { begin = middle + 1u64; }
-        else { end = middle; }
-    }
-    return begin;
-}
-
 extern "C" FrameBindingRange frame_projected_fields(FrameBindingIndex input, usize start) on cpu {
     usize first = start;
     while (first < input.count) {
@@ -1602,4 +1591,36 @@ extern "C" FrameBindingRange frame_projected_fields(FrameBindingIndex input, usi
         first = end;
     }
     return FrameBindingRange(input.count, input.count);
+}
+
+struct StageWriteQuery { u64 start; u64 end; u64 base; u32 hit; };
+
+extern "C" u32 visit_stage_write(address state, u32 first, u32 end) on cpu {
+    let query = unsafe_position<StageWriteQuery>(state);
+    if (query.end <= query.base + u64(first)) { return 0; }
+    if (query.start < query.base + u64(end)) {
+        unsafe_position<StageWriteQuery>(state).hit = 1;
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" bool stage_write_overlaps(usize argument, u32 binding_offset, u32 start, u32 bytes, StageWriteHost host)
+    on cpu requires nonzero(host.visit) {
+    StageWriteQuery query = StageWriteQuery(u64(start), u64(start) + u64(bytes), u64(binding_offset), 0);
+    host.visit(host.context, argument, address_of(query), c_function(visit_stage_write));
+    return query.hit != 0;
+}
+
+extern "C" bool frame_stage_write_overlaps(FrameBindingIndex input, usize handle, u32 start, u32 bytes, StageWriteHost host)
+    on cpu requires nonzero(host.visit) {
+    usize first = frame_binding_lower(input, handle);
+    while (first < input.count) {
+        let argument = frame_ordered_argument(input, first);
+        let binding = frame_binding(input, argument);
+        if (u64(binding.handle) != handle) { break; }
+        if (stage_write_overlaps(argument, binding.offset, start, bytes, host)) { return true; }
+        first += 1u64;
+    }
+    return false;
 }
