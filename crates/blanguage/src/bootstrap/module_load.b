@@ -173,46 +173,69 @@ void store_function_names(ModuleView module,Slice functions,address names,u64 fi
 
 address make_function_pairs(ModuleView interface,Slice declarations,ModuleView implementation,Slice definitions) on cpu {
     u64 count=declarations.count+definitions.count;
-    u64 pair_bytes=count*size_of<u64>();
-    address pairs=HeapAlloc(GetProcessHeap(),0,pair_bytes+count*size_of<FunctionName>());
-    if(pairs==address()){abort();}
-    address names=at(pairs,pair_bytes);
+    handle heap=GetProcessHeap();
+    address pairs=HeapAlloc(heap,0,count*size_of<u64>());
+    address names=HeapAlloc(heap,0,count*size_of<FunctionName>());
+    if(pairs==address()||names==address()){abort();}
     store_function_names(interface,declarations,names,0u64);
     store_function_names(implementation,definitions,names,declarations.count);
     pair_functions(names,declarations.count,definitions.count,pairs);
+    HeapFree(heap,0,names);
     return pairs;
 }
 
-bool check_function_declarations(LoadInput input,Slice declarations,Slice definitions,address pairs,
-    address frame,ModuleLoadHost host) on cpu requires nonzero(host.report) {
-    NameBytes empty=NameBytes(address(),0u64);
-    u64 declaration_index=0u64;
-    while(declaration_index<declarations.count){
-        u64 offset=member(input.interface,declarations,declaration_index);
-        FunctionNode function=node<FunctionNode>(input.interface,offset);
+extern "C" FunctionDeclarations prepare_function_declarations(
+    ModuleView interface,ModuleView implementation,u32 has_implementation,u32 compiled) on cpu {
+    let declarations=node<ModuleNode>(interface,interface.source.offset).functions;
+    Slice definitions=Slice(0u64,0u64);
+    if(has_implementation!=0){definitions=node<ModuleNode>(implementation,implementation.source.offset).functions;}
+    address pairs=address();
+    if(declarations.count!=0u64&&definitions.count!=0u64){
+        pairs=make_function_pairs(interface,declarations,implementation,definitions);
+    }
+    u64 index=0u64;
+    while(index<declarations.count){
+        u64 offset=member(interface,declarations,index);
+        FunctionNode function=node<FunctionNode>(interface,offset);
         if(function.kind!=2&&function.external.present==0){
-            NameBytes function_name=text(input.interface,function.name);
             if(function.body.present!=0){
-                host.report(host.context,frame,LoadFailure::InterfaceBody,input.interface.owner,function.span,empty,empty);return false;
+                return FunctionDeclarations(pairs,index,0u64,FunctionDeclarationIssue::InterfaceBody);
             }
-            if(input.compiled==0){
-                u64 paired_index=definitions.count;
-                if(address_bits(pairs)!=0u64){paired_index=unsafe_position<u64>(at(pairs,declaration_index*size_of<u64>()));}
-                if(paired_index>=definitions.count){
-                    host.report(host.context,frame,LoadFailure::MissingBody,input.interface.owner,function.span,function_name,empty);return false;
+            if(compiled==0){
+                u64 paired=definitions.count;
+                if(pairs!=address()){paired=unsafe_position<u64>(at(pairs,index*size_of<u64>()));}
+                if(paired>=definitions.count){
+                    return FunctionDeclarations(pairs,index,0u64,FunctionDeclarationIssue::MissingBody);
                 }
-                u64 body_offset=member(input.implementation,definitions,paired_index);
-                let declaration=SignatureNode(input.interface.source.storage,offset);
-                let implementation=SignatureNode(input.implementation.source.storage,body_offset);
-                if(!same_signature(declaration,implementation)){
-                    FunctionNode body=node<FunctionNode>(input.implementation,body_offset);
-                    host.report(host.context,frame,LoadFailure::Signature,input.implementation.owner,body.span,function_name,empty);return false;
+                u64 body=member(implementation,definitions,paired);
+                if(!same_signature(SignatureNode(interface.source.storage,offset),SignatureNode(implementation.source.storage,body))){
+                    return FunctionDeclarations(pairs,index,paired,FunctionDeclarationIssue::Signature);
                 }
             }
         }
-        declaration_index+=1u64;
+        index+=1u64;
     }
-    return true;
+    return FunctionDeclarations(pairs,0u64,0u64,FunctionDeclarationIssue::Valid);
+}
+
+extern "C" void release_function_declarations(address pairs) on cpu {
+    if(pairs!=address()){HeapFree(GetProcessHeap(),0,pairs);}
+}
+
+bool accept_function_declarations(LoadInput input,Slice declarations,Slice definitions,FunctionDeclarations facts,
+    address frame,ModuleLoadHost host) on cpu requires nonzero(host.report) {
+    if(facts.issue==FunctionDeclarationIssue::Valid){return true;}
+    NameBytes empty=NameBytes(address(),0u64);
+    let function=node<FunctionNode>(input.interface,member(input.interface,declarations,facts.interface_index));
+    if(facts.issue==FunctionDeclarationIssue::InterfaceBody){
+        host.report(host.context,frame,LoadFailure::InterfaceBody,input.interface.owner,function.span,empty,empty);
+    }else if(facts.issue==FunctionDeclarationIssue::MissingBody){
+        host.report(host.context,frame,LoadFailure::MissingBody,input.interface.owner,function.span,text(input.interface,function.name),empty);
+    }else{
+        let body=node<FunctionNode>(input.implementation,member(input.implementation,definitions,facts.implementation_index));
+        host.report(host.context,frame,LoadFailure::Signature,input.implementation.owner,body.span,text(input.interface,function.name),empty);
+    }
+    return false;
 }
 
 bool load_declarations(LoadInput input,NameBytes module_name,Slice declarations,Slice definitions,address frame,ModuleLoadHost host) on cpu
@@ -221,17 +244,11 @@ bool load_declarations(LoadInput input,NameBytes module_name,Slice declarations,
     if(input.has_implementation!=0&&!load_records(input.implementation,module_name,frame,host)){return false;}
     if(!load_sets(input.interface,module_name,frame,host)){return false;}
     if(input.has_implementation!=0&&!load_sets(input.implementation,module_name,frame,host)){return false;}
-    address pairs=address();
-    if(declarations.count!=0u64&&definitions.count!=0u64){
-        pairs=make_function_pairs(input.interface,declarations,input.implementation,definitions);
-    }
-    bool success=check_function_declarations(input,declarations,definitions,pairs,frame,host)
-        &&load_functions(input.interface,input.interface,module_name,0,input.compiled,pairs,frame,host);
-    if(success&&input.has_implementation!=0){
-        success=load_functions(input.implementation,input.interface,module_name,1,input.compiled,pairs,frame,host);
-    }
-    if(pairs!=address()){HeapFree(GetProcessHeap(),0,pairs);}
-    return success;
+    let facts=unsafe_position<FunctionDeclarations>(input.functions);
+    if(!accept_function_declarations(input,declarations,definitions,facts,frame,host)){return false;}
+    if(!load_functions(input.interface,input.interface,module_name,0,input.compiled,facts.pairs,frame,host)){return false;}
+    return input.has_implementation==0
+        ||load_functions(input.implementation,input.interface,module_name,1,input.compiled,facts.pairs,frame,host);
 }
 
 ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu

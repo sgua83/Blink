@@ -120,6 +120,25 @@ impl ModuleView {
 struct LoadInput {
     interface: ModuleView, implementation: ModuleView,
     has_implementation: u32, compiled: u32,
+    functions: *const FunctionDeclarations,
+}
+
+#[repr(C)]
+struct FunctionDeclarations {
+    pairs: *mut c_void,
+    interface_index: u64,
+    implementation_index: u64,
+    issue: u32,
+}
+
+// B owns the pair storage and freezes it before source consumers can borrow it.
+unsafe impl Send for FunctionDeclarations {}
+unsafe impl Sync for FunctionDeclarations {}
+
+impl Drop for FunctionDeclarations {
+    fn drop(&mut self) {
+        unsafe { release_function_declarations(self.pairs) };
+    }
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -171,6 +190,11 @@ struct ModuleLoadHost {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.module_load::prepare_function_declarations"]
+    fn prepare_function_declarations(interface: ModuleView, implementation: ModuleView,
+        has_implementation: u32, compiled: u32) -> FunctionDeclarations;
+    #[link_name = "bootstrap.module_load::release_function_declarations"]
+    fn release_function_declarations(pairs: *mut c_void);
     #[link_name = "bootstrap.module_load::load"]
     fn load_module(host: ModuleLoadHost, request: ModuleRequestKind, name: Bytes) -> ModuleResult;
     #[link_name = "bootstrap.module_load::load_export_types"]
@@ -183,10 +207,28 @@ unsafe extern "C" {
         name: unsafe extern "C" fn(*const c_void, u64) -> Bytes, host: ModuleLoadHost) -> u32;
 }
 
-struct OpenModule<'a> {
+pub(crate) struct ModuleSource {
     interface: Arc<syntax::Module>,
     implementation: Option<Arc<syntax::Module>>,
-    imports: Imports,
+    pub(crate) imports: Imports,
+    functions: FunctionDeclarations,
+}
+
+impl ModuleSource {
+    pub(crate) fn new(interface: Arc<syntax::Module>, implementation: Option<Arc<syntax::Module>>,
+        imports: Option<Imports>, compiled: bool) -> Self {
+        let input = ModuleView::new(&interface);
+        let body = implementation.as_deref().map_or(input, ModuleView::new);
+        let functions = unsafe { prepare_function_declarations(
+            input, body, u32::from(implementation.is_some()), u32::from(compiled),
+        ) };
+        let imports = imports.unwrap_or_else(|| Imports::syntax(&interface, implementation.as_deref(), true));
+        Self { interface, implementation, imports, functions }
+    }
+}
+
+struct OpenModule<'a> {
+    source: Arc<ModuleSource>,
     compiled: Option<&'a module::Imported>,
 }
 
@@ -231,14 +273,14 @@ impl<'a> ModuleLoad<'a> {
 
     fn source(&self, name: &str, request: ModuleRequestKind, compiled: Option<&'a module::Imported>)
         -> Result<OpenModule<'a>> {
-        let (interface, implementation, captured_imports) = if let Some(provider) = compiled {
+        let source = if let Some(provider) = compiled {
             let (interface, imports) = match self.inputs {
                 Some(inputs) => inputs.interface(name, &provider.header)?,
                 None => (Arc::new(parser::parse(Source {
                     path: PathBuf::from(format!("<{name}>.h")), text: provider.header.clone(),
                 })?), None),
             };
-            (interface, None, imports)
+            Arc::new(ModuleSource::new(interface, None, imports, true))
         } else {
             let import_path;
             let path = match request {
@@ -249,16 +291,16 @@ impl<'a> ModuleLoad<'a> {
                 }
             };
             if let Some(inputs) = self.inputs {
-                let (interface, implementation, imports) = inputs.source(path)?;
-                (interface, implementation, Some(imports))
+                inputs.source(path)?
             } else {
                 let header = crate::source_path::with_extension(path, u16::from(b'h'));
                 let body = crate::source_path::with_extension(path, u16::from(b'b'));
-                (Arc::new(parser::parse(read(&header)?)?), read_implementation(&body)?, None)
+                Arc::new(ModuleSource::new(
+                    Arc::new(parser::parse(read(&header)?)?), read_implementation(&body)?, None, false,
+                ))
             }
         };
-        let imports = captured_imports.unwrap_or_else(|| Imports::syntax(&interface, implementation.as_deref(), true));
-        Ok(OpenModule { interface, implementation, imports, compiled })
+        Ok(OpenModule { source, compiled })
     }
 
     fn checked(&mut self, success: u32) -> Result<()> {
@@ -280,14 +322,16 @@ unsafe extern "C" fn open_module(raw: *mut c_void, name: Bytes, mode: ModuleRequ
     match state.source(name, mode, unsafe { compiled.as_ref() }) {
         Ok(module) => {
             let module = Box::new(module);
-            let interface = ModuleView::new(&module.interface);
+            let source = &module.source;
+            let interface = ModuleView::new(&source.interface);
             let input = LoadInput {
                 interface,
-                implementation: module.implementation.as_deref().map_or(interface, ModuleView::new),
-                has_implementation: u32::from(module.implementation.is_some()),
+                implementation: source.implementation.as_deref().map_or(interface, ModuleView::new),
+                has_implementation: u32::from(source.implementation.is_some()),
                 compiled: u32::from(module.compiled.is_some()),
+                functions: &source.functions,
             };
-            let imports = module.imports.view();
+            let imports = source.imports.view();
             ModuleFrame { owner: Box::into_raw(module).cast(), input: std::mem::MaybeUninit::new(input), imports }
         }
         Err(error) => {
@@ -304,9 +348,9 @@ unsafe extern "C" fn close_module(raw: *mut c_void) {
 unsafe extern "C" fn enter_module(raw: *mut c_void, owner: *const c_void) {
     let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
     let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
-    unsafe { &mut (*state.world).modules }.insert(data.interface.name(), ModuleDeclaration {
-        interface: data.interface.clone(),
-        implementation: data.implementation.as_ref().map(|module| module.source.clone()),
+    unsafe { &mut (*state.world).modules }.insert(data.source.interface.name(), ModuleDeclaration {
+        interface: data.source.interface.clone(),
+        implementation: data.source.implementation.as_ref().map(|module| module.source.clone()),
     });
 }
 
@@ -315,14 +359,14 @@ unsafe extern "C" fn insert_loaded_type(raw: *mut c_void, owner: *const c_void,
     let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
     let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
     let module = unsafe { &*source.cast::<syntax::Module>() };
-    let prefix = data.interface.name();
+    let prefix = data.source.interface.name();
     let key = format!("{prefix}::{}", unsafe { name.text() });
     if namespace == 0 {
         unsafe { &mut (*state.world).records }.insert(&key, (module.root.child::<wire::RecordNode>(offset),
-            module.source.clone(), prefix.to_owned(), data.imports.clone()));
+            module.source.clone(), prefix.to_owned(), data.source.imports.clone()));
     } else {
         unsafe { &mut (*state.world).type_sets }.insert(&key, (module.root.child::<wire::TypeSetNode>(offset),
-            module.source.clone(), prefix.to_owned(), data.imports.clone()));
+            module.source.clone(), prefix.to_owned(), data.source.imports.clone()));
     }
 }
 
@@ -332,7 +376,7 @@ unsafe extern "C" fn insert_loaded_function(raw: *mut c_void, owner: *const c_vo
     let state = unsafe { &mut *raw.cast::<ModuleLoad<'_>>() };
     let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
     let module = unsafe { &*source.cast::<syntax::Module>() };
-    let prefix = data.interface.name();
+    let prefix = data.source.interface.name();
     let key = format!("{prefix}::{}", unsafe { name.text() });
     let execution = match data.compiled {
         Some(compiled) => {
@@ -344,10 +388,10 @@ unsafe extern "C" fn insert_loaded_function(raw: *mut c_void, owner: *const c_vo
     unsafe { &mut (*state.world).functions }.insert(&key, Arc::new(Definition {
         constant: OnceLock::new(),
         function: module.root.child::<wire::FunctionNode>(offset),
-        interface_declaration: (interface.present != 0).then(|| data.interface.root.child::<wire::FunctionNode>(interface.value.offset)),
+        interface_declaration: (interface.present != 0).then(|| data.source.interface.root.child::<wire::FunctionNode>(interface.value.offset)),
         syntax_origin: if data.compiled.is_some() { DefinitionSyntax::CompiledInterface } else { DefinitionSyntax::Source },
         execution,
-        source: module.source.clone(), module: prefix.to_owned(), imports: data.imports.clone(),
+        source: module.source.clone(), module: prefix.to_owned(), imports: data.source.imports.clone(),
         public: public != 0,
         compiled: if link_body != 0 { data.compiled.map(|module| module.definitions.clone()) } else { None },
     }));
@@ -360,7 +404,7 @@ unsafe extern "C" fn report_module_load(raw: *mut c_void, frame: *const c_void, 
     let data = unsafe { &*frame.cast::<OpenModule<'_>>() };
     let module = unsafe { &*source.cast::<syntax::Module>() };
     let subject = || unsafe { subject.text() };
-    let qualified = || format!("{}::{}", data.interface.name(), subject());
+    let qualified = || format!("{}::{}", data.source.interface.name(), subject());
     let (code, message) = match failure {
         LoadFailure::ModuleName => ("B022", ".h 与 .b 的模块名不一致".to_owned()),
         LoadFailure::ImportName => ("B024", format!("导入 {}，文件却声明 {}", subject(), unsafe { actual.text() })),

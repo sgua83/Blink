@@ -1,6 +1,6 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
 use super::ProviderBindings;
-use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, object::{Kind, Object}, names::{ImportLease as CaptureImports, Imports}, parser, syntax};
+use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::ModuleSource, object::{Kind, Object}, names::{ImportLease as CaptureImports, Imports}, parser, syntax};
 use std::{
     ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop}, path::{Path, PathBuf}, ptr, sync::Arc,
 };
@@ -11,11 +11,7 @@ pub(super) enum ProviderInterface<'a> {
 
 struct SourceInput {
     interface: Arc<syntax::Module>,
-    body: Option<ast::Result<CapturedBody>>,
-}
-struct CapturedBody {
-    implementation: Option<Arc<syntax::Module>>,
-    imports: Imports,
+    body: Option<ast::Result<Arc<ModuleSource>>>,
 }
 struct SourceFile {
     path: PathBuf,
@@ -290,8 +286,7 @@ impl CaptureState<'_, '_> {
         let current = body.get_or_insert_with(|| {
             let implementation_path = crate::source_path::with_extension(path, u16::from(b'b'));
             let implementation = crate::read_implementation(&implementation_path)?;
-            let imports = Imports::syntax(interface, implementation.as_deref(), true);
-            Ok(CapturedBody { implementation, imports })
+            Ok(Arc::new(ModuleSource::new(interface.clone(), implementation, None, false)))
         }).as_ref().ok()?;
         Some(CaptureOpened {
             name: CaptureName::from_str(interface.name()),
@@ -417,7 +412,7 @@ impl Inputs {
     }
     pub(crate) fn source(
         &self, path: &Path,
-    ) -> ast::Result<(Arc<syntax::Module>, Option<Arc<syntax::Module>>, Imports)> {
+    ) -> ast::Result<Arc<ModuleSource>> {
         let missing = |path| Diagnostic {
             source: Source { path, text: "".into() },
             span: Span::default(), code: "B020",
@@ -428,6 +423,6 @@ impl Inputs {
             .as_ref().map_err(Clone::clone)?;
         let body = input.body.as_ref().ok_or_else(|| missing(crate::source_path::with_extension(path, u16::from(b'b'))))?
             .as_ref().map_err(Clone::clone)?;
-        Ok((input.interface.clone(), body.implementation.clone(), body.imports.clone()))
+        Ok(body.clone())
     }
 }

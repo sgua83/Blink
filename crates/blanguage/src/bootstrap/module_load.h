@@ -10,6 +10,7 @@ struct LoadInput {
     ModuleView implementation;
     u32 has_implementation;
     u32 compiled;
+    address functions;
 };
 enum LoadFailure:u32 {
     ModuleName=22; ImportName=24; DuplicateRecord=25; InterfaceBody=26;
@@ -19,6 +20,16 @@ enum LoadFailure:u32 {
 enum ModuleRequest:u32 { Entry=0; Import=1; Export=2; };
 
 struct ModuleFrame { address owner; LoadInput input; NameRows imports; };
+enum FunctionDeclarationIssue:u32 { Valid=0; InterfaceBody=1; MissingBody=2; Signature=3; };
+struct FunctionDeclarations {
+    address pairs;
+    u64 interface_index;
+    u64 implementation_index;
+    FunctionDeclarationIssue issue;
+};
+extern "C" FunctionDeclarations prepare_function_declarations(
+    ModuleView interface,ModuleView implementation,u32 has_implementation,u32 compiled) on cpu;
+extern "C" void release_function_declarations(address pairs) on cpu;
 struct ImportSources { SignatureNode interface; SignatureNode implementation; u32 has_implementation; };
 extern "C" NameRows collect_module_imports(read ImportSources sources,u32 ordered) on cpu;
 struct ModuleResult { u32 success; NameBytes name; };
