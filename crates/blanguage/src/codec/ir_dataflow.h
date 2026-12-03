@@ -54,6 +54,10 @@ struct SpanIndex { Span values; usize index; };
 
 u32 register_scalar(Span registers, usize index, Host host) on cpu requires nonzero(host.inspect);
 
+extern "C" u32 texture_binding_elements(Node texture, Host host) on cpu requires nonzero(host.inspect);
+extern "C" usize texture_slot_count(Span textures, usize prefix, Host host) on cpu requires nonzero(host.inspect);
+extern "C" u32 texture_indexing(Span textures, Host host) on cpu requires nonzero(host.inspect);
+
 extern "C" u32 visit_span(Span values, address context, cfn<u32,address,usize> visit) on cpu
  requires nonzero(visit);
 extern "C" u32 visit_reference(Node source, Host host, address context, cfn<u32,address,usize> visit) on cpu

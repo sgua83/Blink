@@ -12,6 +12,33 @@ u32 register_scalar(Span registers, usize index, Host host) on cpu requires nonz
     return host.inspect(Node(address_of(position),N_SCALAR_AT)).tag;
 }
 
+u32 texture_elements(View texture) on cpu {
+    return texture.tag == 0 ? 1 : u32(texture.a);
+}
+
+extern "C" u32 texture_binding_elements(Node texture, Host host) on cpu requires nonzero(host.inspect) {
+    return texture_elements(host.inspect(texture));
+}
+
+extern "C" usize texture_slot_count(Span textures, usize prefix, Host host) on cpu requires nonzero(host.inspect) {
+    usize slot = 0u64;
+    usize index = 0u64;
+    while (index < prefix) {
+        slot += u64(texture_elements(host.inspect(node_at(textures, index, N_TEXTURE_BINDING))));
+        index += 1u64;
+    }
+    return slot;
+}
+
+extern "C" u32 texture_indexing(Span textures, Host host) on cpu requires nonzero(host.inspect) {
+    usize index = 0u64;
+    while (index < textures.count) {
+        if (host.inspect(node_at(textures, index, N_TEXTURE_BINDING)).tag != 0) { return 1; }
+        index += 1u64;
+    }
+    return 0;
+}
+
 extern "C" u32 visit_span(Span values,address context,cfn<u32,address,usize> visit) on cpu requires nonzero(visit) {
  usize index=0u64;
  while(index<values.count){if(visit(context,word_at(values,index))==0){return 0;}index+=1u64;}

@@ -4902,13 +4902,7 @@ u64 emit_texture_access(View access, ScalarBodyHost host, address output) on cpu
     u64 start = address_bits(output);
     u64 cursor = start;
     if (texture.first.count == 0u64) {
-        usize slot = host.buffer_count;
-        usize binding = 0u64;
-        while (binding < texture.a) {
-            View declaration = values.ir.inspect(node_at(host.textures, binding, N_TEXTURE_BINDING));
-            slot += declaration.tag == 0 ? 1u64 : declaration.a;
-            binding += 1u64;
-        }
+        usize slot = host.buffer_count + texture_slot_count(host.textures, texture.a, values.ir);
         cursor = texture_table_at(cursor, slot * u64(host.addresses.buffer_bytes));
     } else {
         usize parameter = indexed_pair_word(texture.first, 0u64);

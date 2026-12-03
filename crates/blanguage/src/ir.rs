@@ -813,7 +813,7 @@ pub struct TextureBinding {
 }
 impl TextureBinding {
     pub fn elements(&self) -> u32 {
-        self.count.unwrap_or(1)
+        dataflow::texture_elements(self)
     }
 }
 #[derive(Clone, Debug)]
@@ -1514,20 +1514,17 @@ impl Program {
         &self.textures
     }
     pub fn texture_count(&self) -> usize {
-        self.textures.iter().map(|t| t.elements() as usize).sum()
+        dataflow::texture_slots(&self.textures)
     }
     pub fn texture_offset(&self, binding: usize) -> usize {
-        self.textures[..binding]
-            .iter()
-            .map(|t| t.elements() as usize)
-            .sum()
+        dataflow::texture_slots(&self.textures[..binding])
     }
     pub fn requires_ray_position_fetch(&self) -> bool {
         self.stages.iter().any(|stage|
             !stage.visit_ray_result_queries(&[6..15], &mut |_, _| false))
     }
     pub fn requires_texture_indexing(&self) -> bool {
-        self.textures.iter().any(|t| t.count.is_some())
+        dataflow::texture_indexing(&self.textures)
     }
     pub fn requires_maximal_reconvergence(&self) -> bool {
         dataflow::program_subgroup_uses(&self.stages, true) != 0

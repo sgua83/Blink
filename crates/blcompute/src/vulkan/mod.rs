@@ -2034,11 +2034,12 @@ impl<'a> DescriptorWriter<'a> {
             let mut write: VkWriteDescriptorSet = zero();
             write.sType = 35;
             write.dstBinding = writes.len() as u32;
-            write.descriptorCount = texture.elements();
+            let elements = texture.elements();
+            write.descriptorCount = elements;
             write.descriptorType = 1;
             write.pImageInfo = (&images[offset] as *const texture::DescriptorImageInfo).cast();
             writes.push(write);
-            offset += texture.elements() as usize;
+            offset += elements as usize;
         }
         Self {
             compiled,

@@ -268,13 +268,10 @@ impl ProgramLayout {
         self.requirements
     }
     pub fn texture_count(&self) -> usize {
-        self.textures.iter().map(|t| t.elements() as usize).sum()
+        dataflow::texture_slots(&self.textures)
     }
     pub fn texture_offset(&self, binding: usize) -> usize {
-        self.textures[..binding]
-            .iter()
-            .map(|t| t.elements() as usize)
-            .sum()
+        dataflow::texture_slots(&self.textures[..binding])
     }
 }
 #[derive(Clone, Debug)]

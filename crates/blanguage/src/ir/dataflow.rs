@@ -597,6 +597,29 @@ fn instruction(value: &Inst) -> View {
 }
 
 unsafe extern "C" {
+    #[link_name = "codec.ir_dataflow::texture_binding_elements"]
+    fn b_texture_binding_elements(texture: Node, host: Host) -> u32;
+
+    #[link_name = "codec.ir_dataflow::texture_slot_count"]
+    fn b_texture_slot_count(textures: Span, prefix: usize, host: Host) -> usize;
+
+    #[link_name = "codec.ir_dataflow::texture_indexing"]
+    fn b_texture_indexing(textures: Span, host: Host) -> u32;
+}
+
+pub(super) fn texture_elements(texture: &TextureBinding) -> u32 {
+    unsafe { b_texture_binding_elements(Node::of(texture, Kind::TextureBinding), HOST) }
+}
+
+pub(super) fn texture_slots(textures: &[TextureBinding]) -> usize {
+    unsafe { b_texture_slot_count(Span::slice(textures), textures.len(), HOST) }
+}
+
+pub(super) fn texture_indexing(textures: &[TextureBinding]) -> bool {
+    unsafe { b_texture_indexing(Span::slice(textures), HOST) != 0 }
+}
+
+unsafe extern "C" {
     #[link_name = "codec.type_layout::subgroup_uses"]
     fn b_stage_subgroup_uses(stage: Node, append_only: u32, host: Host) -> u32;
 
