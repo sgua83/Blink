@@ -385,6 +385,24 @@ pub(super) fn task_output_owners(value: &Ty) -> Vec<(u32, &Ty)> {
     }
     output
 }
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::ready_task_output_owners"]
+    fn b_ready_task_output_owners(value: *const c_void, host: FieldHost, flags: Text,
+        first: usize, stride: usize, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, u32, *const c_void)) -> u32;
+}
+
+pub(super) fn ready_task_output_owners<'a>(value: &'a Ty, flags: &[u8], first: usize) -> Vec<(u32, &'a Ty)> {
+    let mut output = Vec::new();
+    let valid = unsafe {
+        b_ready_task_output_owners(address(value), FieldHost { types: Host { inspect, child }, part },
+            Text { bytes: flags.as_ptr(), length: flags.len() }, first, Scalar::Bool.size() as usize,
+            ptr::from_mut(&mut output).cast(), emit)
+    };
+    assert_ne!(valid, 0, "task output readiness markers must match the output owners");
+    output
+}
 unsafe extern "C" fn part(value: *const c_void, index: usize) -> Part {
     let (offset, value) = unsafe { &*value.cast::<Ty>() }.aggregate_part(index);
     Part { value: address(value), offset }

@@ -322,6 +322,10 @@ impl Ty {
     pub fn task_output_owners(&self) -> Vec<(u32, &Self)> {
         properties::task_output_owners(self)
     }
+    #[doc(hidden)]
+    pub fn ready_task_output_owners(&self, flags: &[u8], first: usize) -> Vec<(u32, &Self)> {
+        properties::ready_task_output_owners(self, flags, first)
+    }
 
     pub fn owns_resources(&self) -> bool {
         properties::contains(self, properties::Query::Resources)

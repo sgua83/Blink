@@ -120,6 +120,10 @@ extern "C" void task_output_owners(address value, u32 base, FieldHost host, addr
     requires nonzero(host.part) requires nonzero(emit);
 
 struct Text { address bytes; usize length; };
+extern "C" u32 ready_task_output_owners(address value, FieldHost host, Text flags,
+    usize first, usize stride, address context, cfn<void,address,u32,address> emit) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.part) requires nonzero(emit);
 struct PathEntry { Text name; TypePart part; u32 discriminant; };
 struct PathHost {
     FieldHost fields;

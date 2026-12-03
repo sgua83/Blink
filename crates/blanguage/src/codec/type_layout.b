@@ -217,31 +217,61 @@ extern "C" u32 numeric(address value,NumericHost host) on cpu
     return contains(value,Property::Resources,host.types)==0 ? 1 : 0;
 }
 
-extern "C" void task_output_owners(address value, u32 base, FieldHost host, address context,
-    cfn<void,address,u32,address> emit) on cpu
+struct TaskOwnerFlags { Text markers; usize stride; };
+
+bool emit_task_owner(address value, u32 base, TaskOwnerFlags flags, inout usize index,
+    address context, cfn<void,address,u32,address> emit) on cpu requires nonzero(emit) {
+    if (flags.markers.bytes != address()) {
+        if (index >= flags.markers.length) { return false; }
+        let ready = path_byte(flags.markers, index) != 0;
+        index += flags.stride;
+        if (!ready) { return true; }
+    }
+    emit(context, base, value);
+    return true;
+}
+
+bool walk_task_output_owners(address value, u32 base, FieldHost host, TaskOwnerFlags flags,
+    inout usize index, address context, cfn<void,address,u32,address> emit) on cpu
     requires nonzero(host.types.inspect) requires nonzero(host.types.child)
     requires nonzero(host.part) requires nonzero(emit) {
     TypeNode node=host.types.inspect(value);
     if (node.task!=0 || node.cleanup!=0 || node.dataset!=0) {
-        emit(context,base,value);
-        return;
+        return emit_task_owner(value,base,flags,index,context,emit);
     }
     if (node.variants!=0u64) {
-        if (contains(value,Property::Resources,host.types)!=0) { emit(context,base,value); }
-        return;
+        if (contains(value,Property::Resources,host.types)==0) { return true; }
+        return emit_task_owner(value,base,flags,index,context,emit);
     }
     if (node.array!=0) {
-        if (node.count==0) { return; }
+        if (node.count==0) { return true; }
         address element=host.types.child(value,Child::Array,0u64);
-        if (contains(element,Property::Resources,host.types)==0) { return; }
+        if (contains(element,Property::Resources,host.types)==0) { return true; }
     }
     usize count=node.array!=0 ? usize(node.count) : node.fields;
     usize i=0u64;
     while (i<count) {
         TypePart part=host.part(value,i);
-        task_output_owners(part.value,base+part.offset,host,context,emit);
+        if (!walk_task_output_owners(part.value,base+part.offset,host,flags,index,context,emit)) { return false; }
         i+=1u64;
     }
+    return true;
+}
+
+extern "C" void task_output_owners(address value, u32 base, FieldHost host, address context,
+    cfn<void,address,u32,address> emit) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.part) requires nonzero(emit) {
+    usize index = 0u64;
+    walk_task_output_owners(value,base,host,TaskOwnerFlags(Text(address(),0u64),0u64),index,context,emit);
+}
+
+extern "C" u32 ready_task_output_owners(address value, FieldHost host, Text flags,
+    usize first, usize stride, address context, cfn<void,address,u32,address> emit) on cpu
+    requires nonzero(host.types.inspect) requires nonzero(host.types.child)
+    requires nonzero(host.part) requires nonzero(emit) {
+    usize index = first;
+    return u32(walk_task_output_owners(value,0,host,TaskOwnerFlags(flags,stride),index,context,emit));
 }
 
 u8 path_byte(Text text, usize index) on cpu {

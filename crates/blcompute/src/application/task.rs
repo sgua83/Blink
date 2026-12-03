@@ -49,21 +49,11 @@ fn completed_positions<'a>(
     positions(types, input_type, input).flat_map(move |(ty, address, _, ready)| {
         let whole = ready.is_none().then_some((ty, address));
         let selected = ready.into_iter().flat_map(move |base| {
-            ready_output_owners(ty, base, output).into_iter()
+            ty.ready_task_output_owners(output, base).into_iter()
                 .map(move |(offset, owner)| (owner, address.wrapping_add(offset as usize)))
         });
         whole.into_iter().chain(selected)
     })
-}
-
-fn ready_output_owners<'a>(ty: &'a Ty, mut flag: usize, output: &[u8]) -> Vec<(u32, &'a Ty)> {
-    let mut owners = ty.task_output_owners();
-    owners.retain(|_| {
-        let ready = output[flag] != 0;
-        flag += Scalar::Bool.size() as usize;
-        ready
-    });
-    owners
 }
 
 pub(super) struct InputCompletionWrites {
@@ -382,7 +372,7 @@ unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut 
                     continue;
                 }
                 let whole = [(0, loan.element)];
-                let ready = loan.ready.map(|base| ready_output_owners(loan.element, base, &work.output));
+                let ready = loan.ready.map(|base| loan.element.ready_task_output_owners(&work.output, base));
                 let owners = ready.as_deref().unwrap_or(&whole);
                 if owners.is_empty() {
                     continue;
