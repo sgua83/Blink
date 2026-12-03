@@ -381,3 +381,35 @@ extern "C" DomainAdmission require_domain_facts(usize prefixes, usize elements, 
     requires nonzero(host.slot) requires nonzero(host.identity) requires nonzero(host.elements)
     requires nonzero(host.prefix) requires nonzero(host.known_prefix) requires nonzero(host.element)
     requires nonzero(host.known_element) requires nonzero(host.interval);
+
+struct DomainOutputLocation { usize binding; u32 offset; };
+struct DomainOutputKey { usize binding; u32 offset; u32 scalar; u32 present; };
+struct DomainElementPublication {
+    usize source;
+    usize merge_at;
+    usize binding;
+    u64 upper;
+    u32 offset;
+    u32 interval;
+};
+struct DomainPublicationHost {
+    address context;
+    cfn<DomainPrefix,address,usize> prefix;
+    cfn<DomainElementRequirement,address,usize> element;
+    cfn<DomainOutputLocation,address,usize> location;
+    cfn<u32,address,usize> count;
+    cfn<usize,address> known_count;
+    cfn<DomainOutputKey,address,usize> known;
+    cfn<void,address,DomainPrefix> add_prefix;
+    cfn<void,address,DomainElementPublication> put_element;
+};
+extern "C" usize find_domain_output(DomainOutputKey key, usize count, address context,
+    cfn<DomainOutputKey,address,usize> known) on cpu requires nonzero(known);
+extern "C" void publish_domain_facts(usize prefixes, usize elements, DomainPublicationHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.element) requires nonzero(host.location)
+    requires nonzero(host.count) requires nonzero(host.known_count) requires nonzero(host.known)
+    requires nonzero(host.add_prefix) requires nonzero(host.put_element);
+
+struct DomainCompletionRanges { address intervals; usize count; address limits; usize limit_count; };
+extern "C" void bound_domain_completion(DomainCompletionRanges input, address output,
+    cfn<void,address,BitRange> push) on cpu requires nonzero(push);

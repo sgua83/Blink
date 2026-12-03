@@ -1695,3 +1695,69 @@ extern "C" DomainAdmission require_domain_facts(usize prefixes, usize elements, 
     }
     return DomainAdmission(0u64, 0);
 }
+
+extern "C" usize find_domain_output(DomainOutputKey key, usize count, address context,
+    cfn<DomainOutputKey,address,usize> known) on cpu requires nonzero(known) {
+    usize index = 0u64;
+    while (index < count) {
+        let prior = known(context, index);
+        if (prior.present != 0 && prior.binding == key.binding
+            && prior.offset == key.offset && prior.scalar == key.scalar) { break; }
+        index += 1u64;
+    }
+    return index;
+}
+
+extern "C" void publish_domain_facts(usize prefixes, usize elements, DomainPublicationHost host) on cpu
+    requires nonzero(host.prefix) requires nonzero(host.element) requires nonzero(host.location)
+    requires nonzero(host.count) requires nonzero(host.known_count) requires nonzero(host.known)
+    requires nonzero(host.add_prefix) requires nonzero(host.put_element) {
+    usize index = 0u64;
+    while (index < prefixes) {
+        let source = host.prefix(host.context, index);
+        let domain = host.location(host.context, source.domain);
+        let count = host.location(host.context, source.count_binding);
+        host.add_prefix(host.context, DomainPrefix(domain.binding, count.binding,
+            domain.offset + source.start, source.bytes, count.offset + source.word, 1));
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < elements) {
+        let source = host.element(host.context, index);
+        let location = host.location(host.context, source.fact.binding);
+        let word = location.offset + source.fact.offset;
+        let count = source.index == 0 ? 0 : host.count(host.context, source.target);
+        let upper = count == 0 ? 0u64 : u64(count) - 1u64;
+        let key = DomainOutputKey(location.binding, word, source.fact.scalar, 1);
+        let at = find_domain_output(key, host.known_count(host.context), host.context, host.known);
+        host.put_element(host.context, DomainElementPublication(index, at, location.binding,
+            upper, word, u32(count != 0)));
+        index += 1u64;
+    }
+}
+
+extern "C" void bound_domain_completion(DomainCompletionRanges input, address output,
+    cfn<void,address,BitRange> push) on cpu requires nonzero(push) {
+    u64 last = ~0u64;
+    if (input.limit_count != 0u64) {
+        u32 limit = ~0;
+        usize index = 0u64;
+        while (index < input.limit_count) {
+            let source = unsafe_address(address_bits(input.limits) + index * size_of<u32>());
+            limit = min(limit, unsafe_position<u32>(source));
+            index += 1u64;
+        }
+        if (limit == 0) { return; }
+        last = u64(limit) - 1u64;
+    }
+    usize index = 0u64;
+    while (index < input.count) {
+        let source = unsafe_address(address_bits(input.intervals) + index * size_of<BitRange>());
+        let interval = unsafe_position<BitRange>(source);
+        let upper = min(interval.upper, last);
+        if (input.limit_count == 0u64 || interval.lower <= upper) {
+            push(output, BitRange(interval.lower, upper));
+        }
+        index += 1u64;
+    }
+}

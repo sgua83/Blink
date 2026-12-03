@@ -871,13 +871,8 @@ impl CpuCode {
                     input_domains = None;
                     continue;
                 }
-                domains.extend(stage.prefix_guarantees.iter().map(|relation|
-                    crate::DomainRelation::Prefix { domain:relation.domain,offset:relation.domain_region.unwrap_or((0,buffers[relation.domain].ty.size)).0,
-                        bytes:relation.domain_region.unwrap_or((0,buffers[relation.domain].ty.size)).1,count:relation.count }));
-                for range in crate::bindings::produced_ranges(&stage.element_guarantees,
-                    |binding| (binding, 0), |target| buffers[target].count) {
-                    crate::bindings::produced_element(domains, range);
-                }
+                crate::bindings::publish(domains, &stage.prefix_guarantees, &stage.element_guarantees,
+                    |binding| buffers[binding].ty.size, |binding| (binding, 0), |target| buffers[target].count);
             }
         }
         Ok(())

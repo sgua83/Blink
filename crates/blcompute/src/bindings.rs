@@ -1,7 +1,7 @@
 //! 域关系随实际数据所有权移动；宿主取出可写存储就放弃关系。
 use crate::application::FrameArguments;
 use crate::{Result, error};
-use blanguage::ir::{ElementRange, ElementFact, ExecutionPlan, PrefixCount, ProgramInterface, Scalar};
+use blanguage::ir::{ElementRange, ElementFact, ExecutionPlan, PrefixCount, PrefixRelation, ProgramInterface, Scalar};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -555,50 +555,208 @@ pub(crate) fn produce(
     binding: impl Fn(usize) -> (usize, u32),
     count: impl Fn(usize) -> u32,
 ) {
-    domains.extend(program.prefix_guarantees().iter().map(|relation| {
-        let (domain, offset) = binding(relation.domain);
-        let (field, bytes) = relation.domain_layout(program.buffers());
-        let (count, word) = binding(relation.count.binding);
-        DomainRelation::Prefix {
-            domain,
-            offset: offset + field,
-            bytes,
-            count: PrefixCount { binding: count, word: word + relation.count.word },
-        }
-    }));
-    for range in produced_ranges(program.element_guarantees(), &binding, count) {
-        produced_element(domains, range);
-    }
+    let prefixes = program.prefix_guarantees();
+    let elements = program.element_guarantees();
+    publish(domains, prefixes, elements, |index| program.buffers()[index].ty.size, binding, count);
     domains.sort_unique();
 }
 
-pub(crate) fn produced_ranges(
-    facts: &[ElementFact],
-    binding: impl Fn(usize) -> (usize, u32),
-    count: impl Fn(usize) -> u32,
-) -> impl Iterator<Item = ElementRange> {
-    facts.iter().map(move |fact| {
-        let range = match fact {
-            ElementFact::Range(range) => range.clone(),
-            ElementFact::Index { binding, offset, target } => ElementRange {
-                binding: *binding, offset: *offset, scalar: Scalar::U32, known_bits:(0,0),
-                intervals: count(*target).checked_sub(1).map(|last| (0, u64::from(last))).into_iter().collect(),
-            },
-        };
-        let (source, offset) = binding(range.binding);
-        ElementRange { binding: source, offset: range.offset + offset, ..range }
-    })
-}
-pub(crate) fn produced_element(domains: &mut Vec<DomainRelation>, range: ElementRange) {
-    if let Some(known) = domains.iter_mut().find_map(|relation| match relation {
-        DomainRelation::Element(known) if known.binding == range.binding && known.offset == range.offset
-            && known.scalar == range.scalar => Some(known),
-        _ => None,
-    }) {
-        known.intersect(&range);
-    } else {
-        domains.push(DomainRelation::Element(range));
+pub(crate) fn publish<S, B, C>(
+    domains: &mut DomainRelations,
+    prefixes: &[PrefixRelation],
+    elements: &[ElementFact],
+    size: S,
+    binding: B,
+    count: C,
+)
+where
+    S: Fn(usize) -> u32,
+    B: Fn(usize) -> (usize, u32),
+    C: Fn(usize) -> u32,
+{
+    if prefixes.is_empty() && elements.is_empty() {
+        return;
     }
+    let mut input = DomainPublicationInput { domains, prefixes, elements, size, binding, count };
+    let host = DomainPublicationHost {
+        context: std::ptr::from_mut(&mut input).cast(),
+        prefix: output_prefix::<S, B, C>,
+        element: output_element::<S, B, C>,
+        location: output_location::<S, B, C>,
+        count: output_count::<S, B, C>,
+        known_count: output_known_count::<S, B, C>,
+        known: output_known::<S, B, C>,
+        add_prefix: append_prefix::<S, B, C>,
+        put_element: put_element::<S, B, C>,
+    };
+    unsafe { publish_domain_facts(prefixes.len(), elements.len(), host); }
+}
+
+struct DomainPublicationInput<'a, S, B, C> {
+    domains: &'a mut Vec<DomainRelation>,
+    prefixes: &'a [PrefixRelation],
+    elements: &'a [ElementFact],
+    size: S,
+    binding: B,
+    count: C,
+}
+
+#[repr(C)]
+struct DomainOutputLocation {
+    binding: usize,
+    offset: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DomainOutputKey {
+    binding: usize,
+    offset: u32,
+    scalar: u32,
+    present: u32,
+}
+
+#[repr(C)]
+struct DomainElementPublication {
+    source: usize,
+    merge_at: usize,
+    binding: usize,
+    upper: u64,
+    offset: u32,
+    interval: u32,
+}
+
+type KnownDomainOutput = unsafe extern "C" fn(DomainAddress, usize) -> DomainOutputKey;
+
+#[repr(C)]
+struct DomainPublicationHost {
+    context: *mut std::ffi::c_void,
+    prefix: unsafe extern "C" fn(DomainAddress, usize) -> DomainPrefix,
+    element: unsafe extern "C" fn(DomainAddress, usize) -> DomainElementRequirement,
+    location: unsafe extern "C" fn(DomainAddress, usize) -> DomainOutputLocation,
+    count: unsafe extern "C" fn(DomainAddress, usize) -> u32,
+    known_count: unsafe extern "C" fn(DomainAddress) -> usize,
+    known: KnownDomainOutput,
+    add_prefix: unsafe extern "C" fn(*mut std::ffi::c_void, DomainPrefix),
+    put_element: unsafe extern "C" fn(*mut std::ffi::c_void, DomainElementPublication),
+}
+
+#[repr(C)]
+struct DomainCompletionRanges {
+    intervals: *const blanguage::resource::ElementInterval,
+    count: usize,
+    limits: *const u32,
+    limit_count: usize,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::publish_domain_facts"]
+    fn publish_domain_facts(prefixes: usize, elements: usize, host: DomainPublicationHost);
+    #[link_name = "codec.type_layout::find_domain_output"]
+    fn find_domain_output(key: DomainOutputKey, count: usize, context: DomainAddress, known: KnownDomainOutput) -> usize;
+    #[link_name = "codec.type_layout::bound_domain_completion"]
+    fn bound_domain_completion(input: DomainCompletionRanges, output: *mut std::ffi::c_void,
+        push: unsafe extern "C" fn(*mut std::ffi::c_void, DomainInterval));
+}
+
+unsafe extern "C" fn output_prefix<S, B, C>(address: DomainAddress, index: usize) -> DomainPrefix
+where S: Fn(usize) -> u32 {
+    let input = unsafe { &*address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    prefix_view(&input.prefixes[index], &input.size)
+}
+
+unsafe extern "C" fn output_element<S, B, C>(address: DomainAddress, index: usize) -> DomainElementRequirement {
+    let input = unsafe { &*address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    element_view(&input.elements[index])
+}
+
+unsafe extern "C" fn output_location<S, B, C>(address: DomainAddress, index: usize) -> DomainOutputLocation
+where B: Fn(usize) -> (usize, u32) {
+    let input = unsafe { &*address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    let (binding, offset) = (input.binding)(index);
+    DomainOutputLocation { binding, offset }
+}
+
+unsafe extern "C" fn output_count<S, B, C>(address: DomainAddress, index: usize) -> u32
+where C: Fn(usize) -> u32 {
+    let input = unsafe { &*address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    (input.count)(index)
+}
+
+unsafe extern "C" fn output_known_count<S, B, C>(address: DomainAddress) -> usize {
+    let input = unsafe { &*address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    input.domains.len()
+}
+
+fn output_key(relation: &DomainRelation) -> DomainOutputKey {
+    match relation {
+        DomainRelation::Element(range) => DomainOutputKey {
+            binding: range.binding, offset: range.offset, scalar: range.scalar as u32, present: 1,
+        },
+        DomainRelation::Prefix { .. } => DomainOutputKey::default(),
+    }
+}
+
+unsafe extern "C" fn output_known<S, B, C>(address: DomainAddress, index: usize) -> DomainOutputKey {
+    let input = unsafe { &*address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    output_key(&input.domains[index])
+}
+
+unsafe extern "C" fn append_prefix<S, B, C>(address: *mut std::ffi::c_void, prefix: DomainPrefix) {
+    let input = unsafe { &mut *address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    input.domains.push(DomainRelation::Prefix {
+        domain: prefix.domain, offset: prefix.start, bytes: prefix.bytes,
+        count: PrefixCount { binding: prefix.count_binding, word: prefix.word },
+    });
+}
+
+fn place_domain_range(
+    domains: &mut Vec<DomainRelation>, at: usize, range: Cow<'_, ElementRange>, binding: usize, offset: u32,
+) {
+    if at == domains.len() {
+        domains.push(DomainRelation::Element(ElementRange { binding, offset, ..range.into_owned() }));
+    } else {
+        let DomainRelation::Element(known) = &mut domains[at] else { unreachable!() };
+        known.intersect(&range);
+    }
+}
+
+unsafe extern "C" fn put_element<S, B, C>(address: *mut std::ffi::c_void, output: DomainElementPublication) {
+    let input = unsafe { &mut *address.cast::<DomainPublicationInput<'_, S, B, C>>() };
+    let range = match &input.elements[output.source] {
+        ElementFact::Range(range) => Cow::Borrowed(range),
+        ElementFact::Index { .. } => Cow::Owned(ElementRange {
+            binding: output.binding, offset: output.offset, scalar: Scalar::U32, known_bits: (0, 0),
+            intervals: (output.interval != 0).then_some((0, output.upper)).into_iter().collect(),
+        }),
+    };
+    place_domain_range(input.domains, output.merge_at, range, output.binding, output.offset);
+}
+
+unsafe extern "C" fn known_output(address: DomainAddress, index: usize) -> DomainOutputKey {
+    let domains = unsafe { &*address.cast::<Vec<DomainRelation>>() };
+    output_key(&domains[index])
+}
+
+fn produced_element(domains: &mut Vec<DomainRelation>, range: ElementRange) {
+    let ElementRange { binding, offset, scalar, .. } = range;
+    let key = DomainOutputKey { binding, offset, scalar: scalar as u32, present: 1 };
+    let selected = unsafe { find_domain_output(key, domains.len(), std::ptr::from_ref(domains).cast(), known_output) };
+    place_domain_range(domains, selected, Cow::Owned(range), binding, offset);
+}
+
+pub(crate) fn completion_intervals(intervals: &[blanguage::resource::ElementInterval], limits: &[u32]) -> Vec<(u64, u64)> {
+    let mut output = Vec::<(u64, u64)>::new();
+    let input = DomainCompletionRanges {
+        intervals: intervals.as_ptr(), count: intervals.len(), limits: limits.as_ptr(), limit_count: limits.len(),
+    };
+    unsafe { bound_domain_completion(input, std::ptr::from_mut(&mut output).cast(), push_completion_interval); }
+    output
+}
+
+unsafe extern "C" fn push_completion_interval(address: *mut std::ffi::c_void, interval: DomainInterval) {
+    let output = unsafe { &mut *address.cast::<Vec<(u64, u64)>>() };
+    output.push((interval.lower, interval.upper));
 }
 
 type DomainAddress = *const std::ffi::c_void;
@@ -729,11 +887,14 @@ where
     (input.dataset)(slot).unwrap().element_count()
 }
 
+fn prefix_view(relation: &PrefixRelation, size: impl FnOnce(usize) -> u32) -> DomainPrefix {
+    let (start, bytes) = relation.domain_region.unwrap_or_else(|| (0, size(relation.domain)));
+    DomainPrefix { domain: relation.domain, count_binding: relation.count.binding, start, bytes, word: relation.count.word, present: 1 }
+}
+
 unsafe extern "C" fn domain_prefix<F>(address: DomainAddress, index: usize) -> DomainPrefix {
     let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
-    let relation = &input.program.prefix_requirements()[index];
-    let (start, bytes) = relation.domain_layout(input.program.buffers());
-    DomainPrefix { domain: relation.domain, count_binding: relation.count.binding, start, bytes, word: relation.count.word, present: 1 }
+    prefix_view(&input.program.prefix_requirements()[index], |i| input.program.buffers()[i].ty.size)
 }
 
 unsafe extern "C" fn known_domain_prefix<F>(address: DomainAddress, index: usize) -> DomainPrefix {
@@ -746,15 +907,19 @@ unsafe extern "C" fn known_domain_prefix<F>(address: DomainAddress, index: usize
     }
 }
 
-unsafe extern "C" fn domain_element<F>(address: DomainAddress, index: usize) -> DomainElementRequirement {
-    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
-    match &input.program.element_requirements()[index] {
+fn element_view(fact: &ElementFact) -> DomainElementRequirement {
+    match fact {
         ElementFact::Range(range) => DomainElementRequirement { fact: range.into(), target: 0, index: 0 },
         ElementFact::Index { binding, offset, target } => DomainElementRequirement {
             fact: DomainRangeFact { binding: *binding, offset: *offset, scalar: Scalar::U32 as u32, ..DomainRangeFact::default() },
             target: *target, index: 1,
         },
     }
+}
+
+unsafe extern "C" fn domain_element<F>(address: DomainAddress, index: usize) -> DomainElementRequirement {
+    let input = unsafe { &*address.cast::<DomainRequirementInput<'_, F>>() };
+    element_view(&input.program.element_requirements()[index])
 }
 
 unsafe extern "C" fn known_domain_element<F>(address: DomainAddress, index: usize) -> DomainRangeFact {
