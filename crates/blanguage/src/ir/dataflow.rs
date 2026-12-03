@@ -3,7 +3,7 @@
 //! results nor own, copy, retain, or rewrite the IR containers.
 use super::*;
 use crate::builtin_types::ScalarCode;
-use std::{ffi::c_void, mem::size_of, ptr, slice};
+use std::{ffi::c_void, mem::{size_of, MaybeUninit}, ptr, slice};
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -13,6 +13,7 @@ enum Kind {
     Component, Stage, Register, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
     TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding, TileAt, ScalarAt,
+    LengthBuffer, LengthRelation,
 }
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -80,6 +81,37 @@ impl View {
 #[repr(C)]
 pub(crate) struct Host { inspect: unsafe extern "C" fn(Node) -> View }
 pub(crate) const HOST: Host = Host { inspect };
+#[repr(C)]
+struct LengthQuery {
+    buffers: Span,
+    relations: Span,
+    left: usize,
+    right: usize,
+}
+
+#[repr(C)]
+struct LengthScratch {
+    context: *mut c_void,
+    allocate: unsafe extern "C" fn(*mut c_void, usize) -> *mut u64,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::same_length"]
+    fn b_same_length(query: LengthQuery, source: Host, scratch: LengthScratch) -> u32;
+}
+
+pub(crate) fn same_length(buffers: &[Buffer], relations: &[(usize, usize)], left: usize, right: usize) -> bool {
+    unsafe extern "C" fn allocate(context: *mut c_void, words: usize) -> *mut u64 {
+        let storage = unsafe { &mut *context.cast::<Vec<MaybeUninit<u64>>>() };
+        storage.resize_with(words, MaybeUninit::uninit);
+        storage.as_mut_ptr().cast()
+    }
+    let mut storage = Vec::<MaybeUninit<u64>>::new();
+    let query = LengthQuery { buffers: Span::slice(buffers), relations: Span::slice(relations), left, right };
+    let scratch = LengthScratch { context: ptr::from_mut(&mut storage).cast(), allocate };
+    unsafe { b_same_length(query, HOST, scratch) != 0 }
+}
+
 #[cfg(feature = "compiler")]
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -381,6 +413,18 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };
             let scalars = unsafe { selected.values.as_slice::<Scalar>() };
             View::tag(ScalarCode::from(scalars[selected.index]) as u32)
+        }
+        Kind::LengthBuffer => {
+            let selected = unsafe { &*node.data.cast::<SpanIndex>() };
+            let buffers = unsafe { selected.values.as_slice::<Buffer>() };
+            let count = buffers[selected.index].count;
+            let mut view = View::tag(u32::from(count.is_some()));
+            view.a = count.unwrap_or(0) as usize;
+            view
+        }
+        Kind::LengthRelation => {
+            let (left, right) = unsafe { *node.data.cast::<(usize, usize)>() };
+            range_bindings(0, left, right)
         }
         Kind::TileAt => {
             let selected = unsafe { &*node.data.cast::<SpanIndex>() };

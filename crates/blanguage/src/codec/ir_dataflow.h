@@ -50,6 +50,7 @@ struct View {
 };
 struct Host { cfn<View,Node> ensures memory(read) inspect; };
 const u32 N_TILE_AT=44;const u32 N_SCALAR_AT=45;
+const u32 N_LENGTH_BUFFER=46;const u32 N_LENGTH_RELATION=47;
 struct SpanIndex { Span values; usize index; };
 
 u32 register_scalar(Span registers, usize index, Host host) on cpu requires nonzero(host.inspect);

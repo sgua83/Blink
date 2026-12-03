@@ -364,9 +364,35 @@ extern "C" address field_layout_at(address value, u32 offset, address expected, 
     return address();
 }
 
-u64 count_member(address context, LengthHost host, u64 binding, u64 count) on cpu
-    requires nonzero(host.fixed_binding) {
-    return count == 0u64 ? binding : host.fixed_binding(context, count, binding);
+struct FixedLengthBucket { u64 key; usize binding; };
+struct FixedLengths { address buckets; usize slots; };
+
+address length_bucket(FixedLengths fixed, usize slot) on cpu {
+    return unsafe_address(address_bits(fixed.buckets) + slot * size_of<FixedLengthBucket>());
+}
+
+u64 fixed_length_key(Span buffers, usize index, Host source) on cpu requires nonzero(source.inspect) {
+    let selected = SpanIndex(buffers, index);
+    let count = source.inspect(Node(address_of(selected), N_LENGTH_BUFFER));
+    // The zero key represents a dynamic length. Fixed zero has a real key.
+    return count.tag == 0 ? 0u64 : count.a + 1u64;
+}
+
+usize count_member(FixedLengths fixed, usize binding, u64 key) on cpu {
+    if (key == 0u64) { return binding; }
+    let mask = fixed.slots - 1u64;
+    let hash = (key ^ (key >> 16u64)) * 0x9e3779b1u64;
+    usize slot = (hash ^ (hash >> 32u64)) & mask;
+    while (true) {
+        let entry = length_bucket(fixed, slot);
+        let prior = unsafe_position<u64>(entry);
+        if (prior == 0u64) {
+            unsafe_position<FixedLengthBucket>(entry) = FixedLengthBucket(key, binding);
+            return binding;
+        }
+        if (prior == key) { return unsafe_position<FixedLengthBucket>(entry).binding; }
+        slot = (slot + 1u64) & mask;
+    }
 }
 
 address parent_slot(address parents, u64 item) on cpu {
@@ -405,23 +431,39 @@ void merge_lengths(address parents, u64 left, u64 right) on cpu {
     }
 }
 
-extern "C" u32 same_length(LengthPair query, u64 relations, address context, LengthHost host) on cpu
-    requires nonzero(host.fixed_count) requires nonzero(host.relation)
-    requires nonzero(host.fixed_binding) requires nonzero(host.allocate) {
+extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch) on cpu
+    requires nonzero(source.inspect) requires nonzero(scratch.allocate) {
     if (query.left == query.right) { return 1; }
-    u64 left = host.fixed_count(context, query.left);
-    u64 right = host.fixed_count(context, query.right);
+    let left = fixed_length_key(query.buffers, query.left, source);
+    let right = fixed_length_key(query.buffers, query.right, source);
     if (left != 0u64 && left == right) { return 1; }
-    if (relations == 0u64) { return 0; }
+    if (query.relations.count == 0u64) { return 0; }
 
-    address parents = host.allocate(context);
-    u64 first = count_member(context, host, query.left, left);
-    u64 second = count_member(context, host, query.right, right);
-    u64 index = 0u64;
-    while (index < relations) {
-        LengthPair relation = host.relation(context, index);
-        u64 a = count_member(context, host, relation.left, host.fixed_count(context, relation.left));
-        u64 b = count_member(context, host, relation.right, host.fixed_count(context, relation.right));
+    // Only the queried bindings and the endpoints of explicit edges can introduce keys.
+    let endpoints = min(query.buffers.count, 2u64 * (query.relations.count + 1u64));
+    usize slots = 2u64;
+    while (slots / 2u64 < endpoints) { slots *= 2u64; }
+    let bucket_words = size_of<FixedLengthBucket>() / size_of<u64>();
+    let parents = scratch.allocate(scratch.context, query.buffers.count + slots * bucket_words);
+    let fixed = FixedLengths(parent_slot(parents, query.buffers.count), slots);
+    usize index = 0u64;
+    while (index < query.buffers.count) {
+        unsafe_position<i64>(parent_slot(parents, index)) = i64(0) - i64(1);
+        index += 1u64;
+    }
+    index = 0u64;
+    while (index < slots) {
+        unsafe_position<u64>(length_bucket(fixed, index)) = 0u64;
+        index += 1u64;
+    }
+
+    let first = count_member(fixed, query.left, left);
+    let second = count_member(fixed, query.right, right);
+    index = 0u64;
+    while (index < query.relations.count) {
+        let relation = source.inspect(Node(span_item(query.relations, index), N_LENGTH_RELATION));
+        let a = count_member(fixed, relation.a, fixed_length_key(query.buffers, relation.a, source));
+        let b = count_member(fixed, relation.b, fixed_length_key(query.buffers, relation.b, source));
         merge_lengths(parents, a, b);
         index += 1u64;
     }

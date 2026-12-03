@@ -144,17 +144,10 @@ extern "C" address field_layout_at(address value, u32 offset, address expected, 
     cfn<u32,address,address> ensures memory(read) equal) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry) requires nonzero(equal);
 
-struct LengthPair { u64 left; u64 right; };
-struct LengthHost {
-    cfn<u64,address,u64> ensures memory(read) fixed_count;
-    cfn<LengthPair,address,u64> ensures memory(read) relation;
-    cfn<u64,address,u64,u64> fixed_binding;
-    cfn<address,address> allocate;
-};
-
-extern "C" u32 same_length(LengthPair query, u64 relations, address context, LengthHost host) on cpu
-    requires nonzero(host.fixed_count) requires nonzero(host.relation)
-    requires nonzero(host.fixed_binding) requires nonzero(host.allocate);
+struct LengthQuery { Span buffers; Span relations; usize left; usize right; };
+struct LengthScratch { address context; cfn<address,address,usize> allocate; };
+extern "C" u32 same_length(LengthQuery query, Host source, LengthScratch scratch) on cpu
+    requires nonzero(source.inspect) requires nonzero(scratch.allocate);
 
 struct DeviceSlotNeeds { bool intermediate; bool prefix; bool selection; bool in_place_scan; };
 struct ExecutionBuffers { usize indirect; usize auxiliary; };
@@ -265,6 +258,7 @@ struct ExecutionArgumentField { u32 scalar; u32 offset; u64 bias; };
 struct ExecutionArgumentRange { usize component; address intervals; usize count; };
 struct ExecutionArgumentInterval { u64 lower; u64 upper; };
 struct ExecutionArgumentScalar { u64 bits; u32 scalar; u32 size; };
+struct LengthPair { u64 left; u64 right; };
 struct ExecutionArgumentHost {
     cfn<address,address,usize> allocate;
     cfn<ExecutionArgumentShape,address,usize> shape;
