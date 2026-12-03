@@ -47,23 +47,8 @@ impl DomainRelation {
         match self { Self::Prefix { domain, .. } => *domain, Self::Element(range) => range.binding }
     }
     pub(crate) fn references(&self, binding: usize) -> bool {
-        self.binding_indices().any(|index| index == binding)
-    }
-    pub(crate) fn binding_indices(&self) -> impl Iterator<Item = usize> {
-        let count = match self {
-            Self::Prefix { count, .. } => Some(count.binding),
-            Self::Element(_) => None,
-        };
-        std::iter::once(self.domain()).chain(count)
-    }
-    pub(crate) fn mapped(&self, binding: impl Fn(usize) -> Option<usize>) -> Option<Self> {
-        Some(match self {
-            Self::Prefix { domain, offset, bytes, count } => Self::Prefix {
-                domain: binding(*domain)?, offset: *offset, bytes: *bytes,
-                count: PrefixCount { binding: binding(count.binding)?, word: count.word },
-            },
-            Self::Element(range) => Self::Element(ElementRange { binding: binding(range.binding)?, ..range.clone() }),
-        })
+        self.domain() == binding
+            || matches!(self, Self::Prefix { count, .. } if count.binding == binding)
     }
     /// 已移出的关系仅重绑索引；原区间存储随同一关系移动。
     pub(crate) fn into_mapped(self, binding: impl Fn(usize) -> Option<usize>) -> Option<Self> {
@@ -192,17 +177,6 @@ impl DomainRelations {
                 }
             }
         }
-    }
-
-    pub(crate) fn extract_matching<'a>(
-        &'a mut self, matches: impl Fn(&DomainRelation) -> bool + 'a,
-    ) -> impl Iterator<Item = DomainRelation> + 'a {
-        let any = match self {
-            Self::Owned(_) => true,
-            Self::Shared(domains) => domains.iter().any(&matches),
-        };
-        let extracted = any.then(|| self.deref_mut().extract_if(.., move |r| matches(r)));
-        extracted.into_iter().flatten()
     }
 
     pub(crate) fn sort_unique(&mut self) {
@@ -547,6 +521,136 @@ struct DomainRoutingRelation {
     prefix: u32,
 }
 
+impl From<&DomainRelation> for DomainRoutingRelation {
+    fn from(relation: &DomainRelation) -> Self {
+        match relation {
+            DomainRelation::Prefix { domain, count, .. } => Self {
+                domain: *domain, count_binding: count.binding, prefix: 1,
+            },
+            DomainRelation::Element(range) => Self { domain: range.binding, count_binding: 0, prefix: 0 },
+        }
+    }
+}
+
+#[repr(C)]
+struct TaskRelationTarget {
+    binding: usize,
+    present: u32,
+}
+
+#[repr(C)]
+struct TaskRelationEdit {
+    index: usize,
+    domain: usize,
+    count_binding: usize,
+    complete: u32,
+}
+
+#[repr(C)]
+struct TaskRelationHost {
+    context: *mut std::ffi::c_void,
+    relation: unsafe extern "C" fn(DomainAddress, usize) -> DomainRoutingRelation,
+    lookup: unsafe extern "C" fn(DomainAddress, usize) -> TaskRelationTarget,
+    emit: unsafe extern "C" fn(*mut std::ffi::c_void, TaskRelationEdit) -> u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::route_task_relations"]
+    fn route_task_relations(count: usize, transfer: u32, host: TaskRelationHost) -> usize;
+}
+
+struct TaskRelationInput<'a, Lookup, Emit> {
+    source: &'a DomainRelations,
+    lookup: Lookup,
+    emit: Emit,
+}
+
+unsafe extern "C" fn task_relation<Lookup, Emit>(address: DomainAddress, index: usize) -> DomainRoutingRelation {
+    let input = unsafe { &*address.cast::<TaskRelationInput<'_, Lookup, Emit>>() };
+    (&input.source[index]).into()
+}
+
+unsafe extern "C" fn task_lookup<Lookup: Fn(usize) -> Option<usize>, Emit>(
+    address: DomainAddress, index: usize,
+) -> TaskRelationTarget {
+    let input = unsafe { &*address.cast::<TaskRelationInput<'_, Lookup, Emit>>() };
+    match (input.lookup)(index) {
+        Some(binding) => TaskRelationTarget { binding, present: 1 },
+        None => TaskRelationTarget { binding: 0, present: 0 },
+    }
+}
+
+unsafe extern "C" fn task_emit<Lookup, Emit: FnMut(TaskRelationEdit) -> bool>(
+    address: *mut std::ffi::c_void, edit: TaskRelationEdit,
+) -> u32 {
+    let input = unsafe { &mut *address.cast::<TaskRelationInput<'_, Lookup, Emit>>() };
+    u32::from((input.emit)(edit))
+}
+
+pub(crate) struct TaskRelationPlan {
+    edits: Vec<TaskRelationEdit>,
+    pub(crate) moved: usize,
+}
+
+impl DomainRelations {
+    fn route_task<Lookup, Emit>(&self, transfer: bool, lookup: Lookup, emit: Emit) -> usize
+    where
+        Lookup: Fn(usize) -> Option<usize>,
+        Emit: FnMut(TaskRelationEdit) -> bool,
+    {
+        let mut input = TaskRelationInput { source: self, lookup, emit };
+        let host = TaskRelationHost { context: std::ptr::from_mut(&mut input).cast(),
+            relation: task_relation::<Lookup, Emit>, lookup: task_lookup::<Lookup, Emit>,
+            emit: task_emit::<Lookup, Emit> };
+        unsafe { route_task_relations(self.len(), u32::from(transfer), host) }
+    }
+
+    pub(crate) fn borrow_task_into(&self, destination: &mut Self, selected: impl Fn(usize) -> bool) {
+        self.route_task(false, |index| selected(index).then_some(index), |edit| {
+            destination.push(self[edit.index].clone());
+            true
+        });
+    }
+
+    pub(crate) fn plan_task_transfer(&self, lookup: impl Fn(usize) -> Option<usize>) -> Result<TaskRelationPlan> {
+        let mut edits = Vec::new();
+        let mut error = None;
+        let moved = self.route_task(true, lookup, |edit| {
+            if let Err(failure) = edits.try_reserve(1) {
+                error = Some(failure);
+                return false;
+            }
+            edits.push(edit);
+            true
+        });
+        if let Some(error) = error { return Err(error.into()); }
+        Ok(TaskRelationPlan { edits, moved })
+    }
+
+    pub(crate) fn transfer_task_into(&mut self, destination: &mut Self, plan: TaskRelationPlan) {
+        if plan.edits.is_empty() { return; }
+        let mut pending = plan.edits.iter().peekable();
+        let mut index = 0;
+        let rows = self.deref_mut().extract_if(.., |_| {
+            let extract = pending.peek().is_some_and(|edit| edit.index == index);
+            if extract { pending.next(); }
+            index += 1;
+            extract
+        });
+        destination.extend(rows.zip(&plan.edits).filter_map(|(mut relation, edit)| {
+            if edit.complete == 0 { return None; }
+            match &mut relation {
+                DomainRelation::Prefix { domain, count, .. } => {
+                    *domain = edit.domain;
+                    count.binding = edit.count_binding;
+                }
+                DomainRelation::Element(range) => range.binding = edit.domain,
+            }
+            Some(relation)
+        }));
+    }
+}
+
 struct DomainRoutingInput<'a, D> {
     relations: &'a mut [DomainRelation],
     positions: &'a [Vec<DomainDestination>],
@@ -586,12 +690,7 @@ unsafe extern "C" fn remap_group(address: DomainAddress, part: usize) -> DomainR
 
 unsafe extern "C" fn remap_relation<D>(address: DomainAddress, index: usize) -> DomainRoutingRelation {
     let routing = unsafe { &*address.cast::<DomainRoutingInput<'_, D>>() };
-    match &routing.relations[index] {
-        DomainRelation::Prefix { domain, count, .. } => DomainRoutingRelation {
-            domain: *domain, count_binding: count.binding, prefix: 1,
-        },
-        DomainRelation::Element(range) => DomainRoutingRelation { domain: range.binding, count_binding: 0, prefix: 0 },
-    }
+    (&routing.relations[index]).into()
 }
 
 unsafe extern "C" fn remap_destinations<D>(address: DomainAddress, source: usize) -> DomainRemapSpan {

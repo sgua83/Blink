@@ -471,3 +471,14 @@ struct DomainOrderHost {
 extern "C" void order_domain_relations(usize count, u32 unique, DomainOrderHost host) on cpu
     requires nonzero(host.prefix) requires nonzero(host.range) requires nonzero(host.interval)
     requires nonzero(host.allocate) requires nonzero(host.exchange) requires nonzero(host.truncate);
+
+struct TaskRelationTarget { usize binding; u32 present; };
+struct TaskRelationEdit { usize index; usize domain; usize count_binding; u32 complete; };
+struct TaskRelationHost {
+    address context;
+    cfn<DomainRoutingRelation,address,usize> relation;
+    cfn<TaskRelationTarget,address,usize> lookup;
+    cfn<u32,address,TaskRelationEdit> emit;
+};
+extern "C" usize route_task_relations(usize count, u32 transfer, TaskRelationHost host) on cpu
+    requires nonzero(host.relation) requires nonzero(host.lookup) requires nonzero(host.emit);

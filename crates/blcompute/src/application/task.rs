@@ -302,9 +302,7 @@ fn bind_borrowed_inputs(
                 layout, stride, count, pointer, writable,
             }));
         }
-        destination.domains.extend(source.data.domains.iter().filter_map(|relation|
-            relation.mapped(|slot|selected.contains(&slot).then_some(slot))
-        ));
+        source.data.domains.borrow_task_into(&mut destination.domains, |slot| selected.contains(&slot));
     }
     Ok(())
 }
@@ -330,14 +328,10 @@ unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Select
         .collect::<Result<_>>()?;
     let (_, &last) = slots.last_key_value().unwrap();
     let additional = (last as usize + 1).saturating_sub(start);
-    let target = |old| slots.get(&old).map(|&slot| slot as usize);
-    let moves = |old| target(old).is_some();
-    let domain_count = source.data.domains.iter()
-        .filter(|relation| relation.binding_indices().all(moves))
-        .count();
+    let plan = source.data.domains.plan_task_transfer(|old| slots.get(&old).map(|&slot| slot as usize))?;
     destination.data.datasets.try_reserve(additional)?;
-    if domain_count != 0 {
-        destination.data.domains.try_reserve(domain_count)?;
+    if plan.moved != 0 {
+        destination.data.domains.try_reserve(plan.moved)?;
     }
 
     for (word, old) in words {
@@ -360,8 +354,7 @@ unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Select
             destination.data.datasets[new as usize] = Some(storage);
         }
     }
-    let departing = source.data.domains.extract_matching(|relation| relation.binding_indices().any(moves));
-    destination.data.domains.extend(departing.filter_map(|relation| relation.into_mapped(target)));
+    source.data.domains.transfer_task_into(&mut destination.data.domains, plan);
     Ok(())
 }
 

@@ -2184,3 +2184,26 @@ extern "C" void order_domain_relations(usize count, u32 unique, DomainOrderHost 
     }
     if (kept != count) { host.truncate(host.context, kept); }
 }
+
+extern "C" usize route_task_relations(usize count, u32 transfer, TaskRelationHost host) on cpu
+    requires nonzero(host.relation) requires nonzero(host.lookup) requires nonzero(host.emit) {
+    usize moved = 0u64;
+    usize index = 0u64;
+    while (index < count) {
+        let relation = host.relation(host.context, index);
+        let domain = host.lookup(host.context, relation.domain);
+        TaskRelationTarget endpoint = domain;
+        if (relation.prefix != 0 && relation.count_binding != relation.domain) {
+            endpoint = host.lookup(host.context, relation.count_binding);
+        }
+        let complete = domain.present != 0 && endpoint.present != 0;
+        let selected = domain.present != 0 || endpoint.present != 0;
+        if (complete || (transfer != 0 && selected)) {
+            let edit = TaskRelationEdit(index, domain.binding, endpoint.binding, u32(complete));
+            if (host.emit(host.context, edit) == 0) { return moved; }
+            moved += u64(complete);
+        }
+        index += 1u64;
+    }
+    return moved;
+}
