@@ -1,5 +1,6 @@
 module bootstrap.constant_evaluation;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 
 // Exact existing builtin spellings, read directly from the original name.
 bool name_is(Name name,u64 spelling,usize length) on cpu {

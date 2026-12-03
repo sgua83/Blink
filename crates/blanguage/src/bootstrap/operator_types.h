@@ -1,5 +1,6 @@
 module bootstrap.operator_types;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.c_function;
 import bootstrap.scalar_fold;
 // Scalar IDs are the original compiler Scalar order. These records borrow no

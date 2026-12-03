@@ -179,17 +179,6 @@ impl CallReference {
             CallStorage::Indexed(source) => source.map_locals(s),
         }
     }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn all_operands(&self, f: &mut impl FnMut(Reg) -> bool) -> bool {
-        super::dataflow::reference_operands(self, f)
-    }
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn all_operands(&self, f: &mut impl FnMut(Reg) -> bool) -> bool {
-        self.offset.iter().all(|reg| f(*reg)) && match &self.storage {
-            CallStorage::Local { .. } => true,
-            CallStorage::Indexed(source) => source.all_operands(f),
-        }
-    }
     #[cfg(not(feature = "compiler"))]
     pub(crate) fn map_operands(&mut self, r: &impl Fn(Reg) -> Reg) {
         self.offset = self.offset.map(r);
@@ -203,19 +192,6 @@ impl Call {
             if let CallArgument::Reference { address, .. } = argument { address.map_locals(s); }
         }
         for effect in &mut self.memory { effect.alias.map_locals(s); }
-    }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn all_operands(&self, f: &mut impl FnMut(Reg) -> bool) -> bool {
-        super::dataflow::call_operands(self, f)
-    }
-    #[cfg(not(feature = "compiler"))]
-    pub(crate) fn all_operands(&self, f: &mut impl FnMut(Reg) -> bool) -> bool {
-        if let CallTarget::Indirect(reg) = &self.target && !f(*reg) { return false; }
-        self.arguments.iter().all(|argument| match argument {
-            CallArgument::Value { values, dataset_borrow, .. } => values.iter().all(|reg| f(*reg))
-                && dataset_borrow.iter().all(|borrow| borrow.frame.iter().chain([&borrow.handle]).all(|reg| f(*reg))),
-            CallArgument::Reference { address, .. } => address.all_operands(f),
-        })
     }
     #[cfg(not(feature = "compiler"))]
     pub(crate) fn map_operands(&mut self, r: &impl Fn(Reg) -> Reg) {

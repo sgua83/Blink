@@ -1,5 +1,6 @@
 module bootstrap.application_snapshot;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
 

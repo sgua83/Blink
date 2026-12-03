@@ -1,5 +1,6 @@
 module bootstrap.task_lower;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 
 extern "C" address calloc(usize count,usize bytes) on cpu from "ucrtbase.dll";
 extern "C" address malloc(usize bytes) on cpu from "ucrtbase.dll";

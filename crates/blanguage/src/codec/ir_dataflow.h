@@ -1,0 +1,59 @@
+module codec.ir_dataflow;
+
+// Typed loans to the original instruction and its actual fields.
+const u32 N_CALL=1;const u32 N_TARGET=2;
+const u32 N_DATASET_BORROW=4;const u32 N_REFERENCE=5;const u32 N_STORAGE=6;
+const u32 N_INDEXED=7;const u32 N_STRIDE=8;const u32 N_TEXTURE=9;const u32 N_ATOMIC_OP=10;
+const u32 N_DIVISION=13;
+const u32 N_DIVISOR=14;const u32 N_WORDS3=15;
+const u32 N_STAGE=17;
+
+const u32 N_INSTRUCTION=0;const u32 N_ARGUMENT=3;const u32 N_COMPARISON=32;
+const u32 ARGUMENT_REFERENCE=1;const u32 STORAGE_INDEXED=1;
+const u32 N_COMPONENT=16;const u32 N_UNIFORM=21;const u32 N_TILE=25;
+const u32 N_TEXTURE_BINDING=43;
+const u32 N_MEMORY_ALIAS=11;const u32 N_MEMORY_EFFECT=12;
+const u32 INDEXED_DATA=0;const u32 INDEXED_POINTER=2;const u32 INDEXED_TILE=3;const u32 ALIAS_LOCAL=0;
+const u32 COMPARE_LESS=2;const u32 COMPARE_GREATER=3;const u32 COMPARE_GREATER_EQUAL=5;
+const u32 OP_TEXTURE_BINDING_ADDRESS=0;const u32 OP_TEXTURE_SAMPLE=1;const u32 OP_TEXTURE_SIZE=2;
+const u32 OP_TEXTURE_LEVELS=3;const u32 OP_TEXTURE_ADDRESS=4;const u32 OP_TEXTURE_FORMAT=5;
+const u32 OP_TEXTURE_READ=6;const u32 OP_TEXTURE_FETCH=7;const u32 OP_LOAD_INDEXED=8;
+const u32 OP_STORE_INDEXED=9;const u32 OP_ATOMIC=10;const u32 OP_APPEND=11;
+const u32 OP_TILE_BARRIER=12;const u32 OP_TILE_PUBLISH=13;const u32 OP_TILE_COLLECTIVE=14;
+const u32 OP_TILE_LENGTH=15;const u32 OP_TILE_LANE=16;const u32 OP_TILE_LOAD=17;
+const u32 OP_SUBGROUP=18;const u32 OP_PRINT=19;const u32 OP_INVOKE=20;const u32 OP_VIEW_LOAD=21;
+const u32 OP_RAY_QUERY=22;const u32 OP_CONSTANT=23;const u32 OP_FUNCTION_ADDRESS=24;
+const u32 OP_POSITION_ADDRESS=25;const u32 OP_BUFFER_STRIDE=26;const u32 OP_INDEX_VALUE=27;
+const u32 OP_UNIFORM=28;const u32 OP_LOAD_LOCAL=29;const u32 OP_STORE_LOCAL=30;
+const u32 OP_LOAD_LOCAL_INDEXED=31;const u32 OP_STORE_LOCAL_INDEXED=32;
+const u32 OP_LOAD=33;const u32 OP_STORE=34;const u32 OP_UNARY=35;const u32 OP_BINARY=36;
+const u32 OP_INTEGER_DIVIDE=37;const u32 OP_CAST=38;const u32 OP_MATH=39;const u32 OP_SELECT_VALUE=40;
+const u32 OP_BRANCH=41;const u32 OP_LOOP_VALUE=42;const u32 OP_BREAK_VALUE=43;
+const u32 OP_CONTINUE_VALUE=44;const u32 OP_SCOPE=45;const u32 OP_EXIT_VALUE=46;
+const u32 OP_RAISE=47;const u32 OP_CLEANUP=48;
+
+
+struct Node { address data; u32 kind; };
+struct Span { address data; usize count; usize stride; };
+// For LoadLocalIndexed and StoreLocalIndexed, first borrows the original u32 byte offset.
+// a/b/c/d retain the register and local-range fields of their respective instruction.
+// ViewLoad.c is the original byte offset. Indexed pointer.b and constant stride.a are byte strides.
+// Atomic.a/b/c are byte offset, width in bytes, and signedness.
+// RayQuery.right borrows the single optional cull register, or its data is null.
+// Reference argument.second borrows the type's original scalar components.
+// Reference.a is the byte offset, first is the optional offset register, and left is the actual storage.
+// Append.first and second borrow the registers and u32 field offsets of the same records; d is the counter byte offset.
+struct View {
+ u32 tag; usize a; usize b; usize c; usize d;
+ Span first; Span second; Node left; Node right;
+};
+struct Host { cfn<View,Node> ensures memory(read) inspect; };
+
+extern "C" u32 visit_span(Span values, address context, cfn<u32,address,usize> visit) on cpu
+ requires nonzero(visit);
+extern "C" u32 visit_reference(Node source, Host host, address context, cfn<u32,address,usize> visit) on cpu
+ requires nonzero(host.inspect) requires nonzero(visit);
+extern "C" u32 visit_instruction(View value, Host host, address context, cfn<u32,address,usize> visit) on cpu
+ requires nonzero(host.inspect) requires nonzero(visit);
+extern "C" u32 operands(Node source, Host host, address context, cfn<u32,address,usize> visit) on cpu
+ requires nonzero(host.inspect) requires nonzero(visit);

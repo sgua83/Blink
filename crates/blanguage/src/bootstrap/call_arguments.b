@@ -4,6 +4,7 @@ import bootstrap.proof_origins;
 import bootstrap.clause_storage;
 import bootstrap.output_bindings;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.names;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
@@ -2034,11 +2035,11 @@ extern "C" void materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, 
     fact_tree_clear(address_of(keys));
 }
 
-address memory_ir_item(bootstrap.ir_dataflow::Span span, usize index) on cpu {
+address memory_ir_item(codec.ir_dataflow::Span span, usize index) on cpu {
     return unsafe_address(address_bits(span.data) + index * span.stride);
 }
 
-void publish_pointer_memory(bootstrap.ir_dataflow::Node source, address owner, MemoryIrOwner kind,
+void publish_pointer_memory(codec.ir_dataflow::Node source, address owner, MemoryIrOwner kind,
     address context, MemoryIrHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.pointer) {
     let value = host.ir.inspect(source);
     if (value.tag == INDEXED_POINTER) {
@@ -2047,26 +2048,26 @@ void publish_pointer_memory(bootstrap.ir_dataflow::Node source, address owner, M
     }
 }
 
-void publish_reference_memory(bootstrap.ir_dataflow::Node reference, address owner, MemoryIrOwner kind,
+void publish_reference_memory(codec.ir_dataflow::Node reference, address owner, MemoryIrOwner kind,
     address context, MemoryIrHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.pointer) {
     let value = host.ir.inspect(reference);
     let storage = host.ir.inspect(value.left);
     if (storage.tag == STORAGE_INDEXED) { publish_pointer_memory(storage.left, owner, kind, context, host); }
 }
 
-extern "C" void publish_ir_memory(bootstrap.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
+extern "C" void publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child) {
     usize at = 0u64;
     while (at < code.count) {
         let owner = memory_ir_item(code, at);
-        let instruction = host.ir.inspect(bootstrap.ir_dataflow::Node(owner, N_INSTRUCTION));
+        let instruction = host.ir.inspect(codec.ir_dataflow::Node(owner, N_INSTRUCTION));
         let op = instruction.tag;
         if (op == OP_INVOKE) {
             let args = host.call(context, owner);
             usize index = 0u64;
             while (index < args.count) {
                 let argument = memory_ir_item(args, index);
-                let view = host.ir.inspect(bootstrap.ir_dataflow::Node(argument, N_ARGUMENT));
+                let view = host.ir.inspect(codec.ir_dataflow::Node(argument, N_ARGUMENT));
                 if (view.tag == ARGUMENT_REFERENCE) {
                     publish_reference_memory(view.left, argument, MemoryIrOwner::Argument, context, host);
                 }

@@ -1,4 +1,5 @@
 module codec.type_layout;
+import codec.ir_dataflow;
 
 extern "C" u32 mip_level_count(MipExtent base) on cpu {
     u32 side = max(base.width, max(base.height, base.depth));
@@ -499,18 +500,18 @@ extern "C" SubgroupFlags subgroup_flags(u32 used) on cpu {
 }
 
 const usize CLOSEST_RAY_FIELDS = 39u64;
-struct RayRows { RayIrSpan span; usize capacity; usize closest; };
+struct RayRows { Span span; usize capacity; usize closest; };
 struct RayRegisterSet { address data; usize slots; };
 
-address ray_item(RayIrSpan span, usize index) on cpu {
+address ray_item(Span span, usize index) on cpu {
     return unsafe_address(address_bits(span.data)+index*span.stride);
 }
 
-usize ray_word(RayIrSpan words, usize index) on cpu {
+usize ray_word(Span words, usize index) on cpu {
     return unsafe_position<usize>(ray_item(words,index));
 }
 
-void add_ray_row(inout RayRows rows, RayIrSpan fields, bool closest, RayMemory memory) on cpu
+void add_ray_row(inout RayRows rows, Span fields, bool closest, RayMemory memory) on cpu
     requires nonzero(memory.resize) {
     usize index=rows.span.count;
     let stride=size_of<RayQuery>();
@@ -524,15 +525,23 @@ void add_ray_row(inout RayRows rows, RayIrSpan fields, bool closest, RayMemory m
     rows.closest+=u64(closest);
 }
 
-void scan_ray_rows(RayIrSpan code, RayInspection source, RayMemory memory, bool closest_only,
+bool ray_block(u32 tag) on cpu {
+    return tag==OP_SCOPE || tag==OP_BRANCH || tag==OP_LOOP_VALUE;
+}
+
+View ray_instruction(Span code, usize index, Host source) on cpu requires nonzero(source.inspect) {
+    return source.inspect(Node(ray_item(code,index),N_INSTRUCTION));
+}
+
+void scan_ray_rows(Span code, Host source, RayMemory memory, bool closest_only,
     inout RayRows rows) on cpu requires nonzero(source.inspect) requires nonzero(memory.resize) {
     usize index=0u64;
     while (index<code.count) {
-        let node=source.inspect(code,index);
-        if (node.kind==RayNodeKind::Query) {
+        let node=ray_instruction(code,index,source);
+        if (node.tag==OP_RAY_QUERY) {
             let closest=node.first.count==CLOSEST_RAY_FIELDS;
             if (closest || !closest_only) { add_ray_row(rows,node.first,closest,memory); }
-        } else if (node.kind==RayNodeKind::Block) {
+        } else if (ray_block(node.tag)) {
             scan_ray_rows(node.first,source,memory,closest_only,rows);
             scan_ray_rows(node.second,source,memory,closest_only,rows);
         }
@@ -540,9 +549,9 @@ void scan_ray_rows(RayIrSpan code, RayInspection source, RayMemory memory, bool 
     }
 }
 
-RayRows collect_ray_rows(RayCode code, RayInspection source, RayMemory memory, bool closest_only) on cpu
+RayRows collect_ray_rows(RayCode code, Host source, RayMemory memory, bool closest_only) on cpu
     requires nonzero(source.inspect) requires nonzero(memory.resize) {
-    RayRows rows=RayRows(RayIrSpan(address(),0u64,size_of<RayQuery>()),0u64,0u64);
+    RayRows rows=RayRows(Span(address(),0u64,size_of<RayQuery>()),0u64,0u64);
     for (part in 0..4) {
         scan_ray_rows(code.parts[part],source,memory,closest_only,rows);
     }
@@ -609,13 +618,13 @@ extern "C" u32 mark_ray_register(address context, usize reg) on cpu {
     return 1;
 }
 
-void mark_ray_operands(RayIrSpan code, RayInspection source, address registers) on cpu
-    requires nonzero(source.inspect) requires nonzero(source.operands) {
+void mark_ray_operands(Span code, Host source, address registers) on cpu
+    requires nonzero(source.inspect) {
     usize index=0u64;
     while (index<code.count) {
-        let node=source.inspect(code,index);
-        source.operands(code,index,registers,c_function(mark_ray_register));
-        if (node.kind==RayNodeKind::Block) {
+        let node=ray_instruction(code,index,source);
+        visit_instruction(node,source,registers,c_function(mark_ray_register));
+        if (ray_block(node.tag)) {
             mark_ray_operands(node.first,source,registers);
             mark_ray_operands(node.second,source,registers);
         }
@@ -623,8 +632,8 @@ void mark_ray_operands(RayIrSpan code, RayInspection source, address registers) 
     }
 }
 
-RayRegisterSet ray_register_usage(RayCode code, RayRows rows, RayInspection source, RayMemory memory) on cpu
-    requires nonzero(source.inspect) requires nonzero(source.operands) requires nonzero(memory.resize) {
+RayRegisterSet ray_register_usage(RayCode code, RayRows rows, Host source, RayMemory memory) on cpu
+    requires nonzero(source.inspect) requires nonzero(memory.resize) {
     let list=build_ray_registers(rows,memory);
     for (part in 0..4) {
         mark_ray_operands(code.parts[part],source,address_of(list));
@@ -632,7 +641,7 @@ RayRegisterSet ray_register_usage(RayCode code, RayRows rows, RayInspection sour
     return list;
 }
 
-bool ray_fields_used(RayIrSpan fields, usize start, usize end, RayRegisterSet registers) on cpu {
+bool ray_fields_used(Span fields, usize start, usize end, RayRegisterSet registers) on cpu {
     usize field=start;
     while (field<end) {
         let slot=ray_register_slot(registers,ray_word(fields,field));
@@ -642,7 +651,7 @@ bool ray_fields_used(RayIrSpan fields, usize start, usize end, RayRegisterSet re
     return false;
 }
 
-u32 shader_ray_fields(RayIrSpan rows, RayRegisterSet registers) on cpu {
+u32 shader_ray_fields(Span rows, RayRegisterSet registers) on cpu {
     u32 position_fetch=0;
     usize index=0u64;
     while (index<rows.count) {
@@ -660,8 +669,8 @@ u32 shader_ray_fields(RayIrSpan rows, RayRegisterSet registers) on cpu {
     return position_fetch;
 }
 
-extern "C" RayUsage shader_ray_usage(RayCode code, RayInspection source, RayMemory memory) on cpu
-    requires nonzero(source.inspect) requires nonzero(source.operands)
+extern "C" RayUsage shader_ray_usage(RayCode code, Host source, RayMemory memory) on cpu
+    requires nonzero(source.inspect)
     requires nonzero(memory.resize) requires nonzero(memory.release) {
     let rows=collect_ray_rows(code,source,memory,false);
     if (rows.closest==0u64) { return RayUsage(rows.span,0); }
@@ -671,14 +680,14 @@ extern "C" RayUsage shader_ray_usage(RayCode code, RayInspection source, RayMemo
     return RayUsage(rows.span,position_fetch);
 }
 
-u32 select_ray_results(RayIrSpan rows, RayIrSpan ranges, RayRegisterSet registers, RayInspection source,
-    address context, cfn<u32,address,usize,usize> visit) on cpu requires nonzero(source.range) requires nonzero(visit) {
+u32 select_ray_results(Span rows, Span ranges, RayRegisterSet registers,
+    cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu requires nonzero(range_at) requires nonzero(visit) {
     usize index=0u64;
     while (index<rows.count) {
         let row=unsafe_position<RayQuery>(ray_item(rows,index));
         usize group=0u64;
         while (group<ranges.count) {
-            let range=source.range(ranges,group);
+            let range=range_at(ranges,group);
             let start=range.start;
             let end=range.end;
             if (start>end || end>row.fields.count) { return 2; }
@@ -690,14 +699,14 @@ u32 select_ray_results(RayIrSpan rows, RayIrSpan ranges, RayRegisterSet register
     return 1;
 }
 
-extern "C" u32 visit_ray_results(RayCode code, RayIrSpan ranges, RayInspection source, RayMemory memory,
-    address context, cfn<u32,address,usize,usize> visit) on cpu
-    requires nonzero(source.inspect) requires nonzero(source.operands)
-    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(source.range) requires nonzero(visit) {
+extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemory memory,
+    cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu
+    requires nonzero(source.inspect)
+    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(range_at) requires nonzero(visit) {
     let rows=collect_ray_rows(code,source,memory,true);
     if (rows.span.count==0u64) { return 1; }
     let registers=ray_register_usage(code,rows,source,memory);
-    let result=select_ray_results(rows.span,ranges,registers,source,context,visit);
+    let result=select_ray_results(rows.span,ranges,registers,range_at,context,visit);
     memory.release(registers.data,ray_registry_bytes(registers.slots));
     memory.release(rows.span.data,rows.capacity*size_of<RayQuery>());
     return result;

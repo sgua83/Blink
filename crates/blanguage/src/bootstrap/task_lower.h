@@ -1,5 +1,6 @@
 module bootstrap.task_lower;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 
 struct TaskText { address data; usize count; };
 struct AddressBook { address rows; address names; u32 found; };

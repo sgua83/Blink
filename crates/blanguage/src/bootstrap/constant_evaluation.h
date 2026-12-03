@@ -1,5 +1,6 @@
 module bootstrap.constant_evaluation;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 
 // Borrowed original names and generated-source identities, not another syntax
 // tree or source registry. All fields live through this synchronous operation.

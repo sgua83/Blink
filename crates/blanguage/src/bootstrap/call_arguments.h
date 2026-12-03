@@ -2,6 +2,7 @@ module bootstrap.call_arguments;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.proof_facts;
 enum CallAccess:u32 {Value=0;Read=1;Write=2;InOut=3;Atomic=4;};
 enum ParameterForm:u32 {Ordinary=0;Dataset=1;Tile=2;Acceleration=3;Texture=4;};
@@ -747,12 +748,12 @@ extern "C" void materialize_ir_memory(MemoryIrRows rows, MemoryIrOutput format, 
 
 enum MemoryIrOwner:u32 { Instruction=0; Argument=1; };
 struct MemoryIrHost {
-    bootstrap.ir_dataflow::Host ir;
-    cfn<bootstrap.ir_dataflow::Span,address,address> call;
+    codec.ir_dataflow::Host ir;
+    cfn<codec.ir_dataflow::Span,address,address> call;
     cfn<void,address,address,MemoryIrOwner,usize> pointer;
-    cfn<bootstrap.ir_dataflow::Span,address,u32> child;
+    cfn<codec.ir_dataflow::Span,address,u32> child;
 };
-extern "C" void publish_ir_memory(bootstrap.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
+extern "C" void publish_ir_memory(codec.ir_dataflow::Span code, address context, MemoryIrHost host) on cpu
     requires nonzero(host.ir.inspect) requires nonzero(host.call) requires nonzero(host.pointer) requires nonzero(host.child);
 
 enum ResourceIdentityKind:u32 { Unknown=0; Input=1; Data=2; Element=3; Projection=4; };

@@ -1,5 +1,6 @@
 module bootstrap.frame_layout;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.stage_fusion;
 
 struct ColorLayout { u64 end; u32 gpr; u32 xmm; };

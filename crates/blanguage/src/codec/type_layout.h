@@ -1,4 +1,5 @@
 module codec.type_layout;
+import codec.ir_dataflow;
 import codec.builtin_type;
 import codec.number_text;
 
@@ -172,7 +173,7 @@ extern "C" ExecutionBuffers device_slots(address stages, usize count, usize buff
     cfn<StageSlots,address,usize> ensures memory(read) stage) on cpu requires nonzero(stage);
 
 struct StageSpan { address data; usize count; };
-enum StageInstruction : u32 { Ordinary = 0; Tile = 1; Append = 2; Storage = 3; Collective = 4; Block = 5; Subgroup = 6; Ray = 7; };
+enum StageInstruction : u32 { Ordinary = 0; Tile = 1; Append = 2; Storage = 3; Collective = 4; Block = 5; Subgroup = 6; };
 // Collective uses operand for the operator and first for the original results.
 // Block uses first and second for the original instruction spans.
 struct StageInstructionFields {
@@ -215,17 +216,8 @@ extern "C" u32 program_subgroup_uses(StageSpan stages, u32 append_only,
     StageSubgroupHost host) on cpu
     requires nonzero(stage) requires nonzero(host.inspect) requires nonzero(host.scalar_type);
 
-struct RayIrSpan { address data; usize count; usize stride; };
-struct RayCode { array<RayIrSpan,4> parts; };
+struct RayCode { array<Span,4> parts; };
 struct RayResultRange { usize start; usize end; };
-enum RayNodeKind : u32 { Ordinary = 0; Block = 1; Query = 2; };
-struct RayNode { RayNodeKind kind; RayIrSpan first; RayIrSpan second; };
-
-struct RayInspection {
-    cfn<RayNode,RayIrSpan,usize> ensures memory(read) inspect;
-    cfn<void,RayIrSpan,usize,address,cfn<u32,address,usize>> operands;
-    cfn<RayResultRange,RayIrSpan,usize> ensures memory(read) range;
-};
 struct RayMemory {
     cfn<address,address,usize,usize> resize;
     cfn<void,address,usize> release;
@@ -234,20 +226,20 @@ struct RayMemory {
 const u32 RAY_POSITIONS = 1;
 const u32 RAY_OBJECT_TO_WORLD = 2;
 const u32 RAY_WORLD_TO_OBJECT = 4;
-struct RayQuery { RayIrSpan fields; usize result; u32 ordinal; u32 used; };
-struct RayUsage { RayIrSpan rows; u32 position_fetch; };
+struct RayQuery { Span fields; usize result; u32 ordinal; u32 used; };
+struct RayUsage { Span rows; u32 position_fetch; };
 
 // The returned rows belong to the supplied allocator. The shader caller sorts
 // these declarations for lookup and retains them through the last emission.
-extern "C" RayUsage shader_ray_usage(RayCode code, RayInspection source, RayMemory memory) on cpu
-    requires nonzero(source.inspect) requires nonzero(source.operands)
+extern "C" RayUsage shader_ray_usage(RayCode code, Host source, RayMemory memory) on cpu
+    requires nonzero(source.inspect)
     requires nonzero(memory.resize) requires nonzero(memory.release);
 
 // 0 stops at the visitor, 1 completes, 2 identifies an invalid result range.
-extern "C" u32 visit_ray_results(RayCode code, RayIrSpan ranges, RayInspection source, RayMemory memory,
-    address context, cfn<u32,address,usize,usize> visit) on cpu
-    requires nonzero(source.inspect) requires nonzero(source.operands)
-    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(source.range) requires nonzero(visit);
+extern "C" u32 visit_ray_results(RayCode code, Span ranges, Host source, RayMemory memory,
+    cfn<RayResultRange,Span,usize> ensures memory(read) range_at, address context, cfn<u32,address,usize,usize> visit) on cpu
+    requires nonzero(source.inspect)
+    requires nonzero(memory.resize) requires nonzero(memory.release) requires nonzero(range_at) requires nonzero(visit);
 
 enum StorageInstruction : u32 { Ordinary = 0; Read = 1; Components = 2; Collective = 3; Publish = 4; Barrier = 5; Preserve = 6; Block = 7; };
 struct StorageStep {

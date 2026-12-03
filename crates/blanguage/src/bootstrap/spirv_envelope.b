@@ -1,5 +1,6 @@
 module bootstrap.spirv_envelope;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import codec.type_layout;
 import bootstrap.stage_fusion;
 import spirv.scan_roles;
@@ -3841,7 +3842,7 @@ void block_ray_query(View source, Span direction_values, BlockValues values, Spa
         }
     }
 
-    bool culling = source.d != 0u64;
+    bool culling = source.right.data != address();
     u64 base_flags = closest ? 1u64 : 5u64;
     u32 flags = shader_constant(stream.streams, BuiltinScalar::U32, base_flags);
     u32 cull_flags = 0;
@@ -3860,7 +3861,7 @@ void block_ray_query(View source, Span direction_values, BlockValues values, Spa
     address body = shader_body_tail(host.streams, (closest ? 587u64 : 61u64) + (culling ? 6u64 : 0u64));
     u64 at = 0u64;
     if (culling) {
-        u32 condition = block_register(registers, source.d - 1u64);
+        u32 condition = block_register(registers, unsafe_position<usize>(source.right.data));
         at = select_words(body, at, u32_type, selected, condition, cull_flags, flags);
         flags = selected;
     }

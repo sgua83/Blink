@@ -1,5 +1,6 @@
 module bootstrap.stage_fusion;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.names;
 import bootstrap.proof_facts;
 import codec.builtin_type;

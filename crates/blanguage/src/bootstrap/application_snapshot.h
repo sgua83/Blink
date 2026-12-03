@@ -1,5 +1,6 @@
 module bootstrap.application_snapshot;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.source_writes;
 
 enum SnapshotTruth:u32 { Unknown=0; Yes=1; No=2; };

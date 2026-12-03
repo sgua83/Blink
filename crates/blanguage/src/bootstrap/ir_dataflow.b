@@ -1,16 +1,12 @@
 module bootstrap.ir_dataflow;
 import codec.builtin_type;
 import codec.type_layout;
+import codec.ir_dataflow;
 import bootstrap.names;
 
 // These tags describe the existing borrowed Rust IR fields at this one
 // private native handoff. They do not name a public IR format or registry.
-const u32 N_CALL=1;const u32 N_TARGET=2;
-const u32 N_DATASET_BORROW=4;const u32 N_REFERENCE=5;const u32 N_STORAGE=6;
-const u32 N_INDEXED=7;const u32 N_STRIDE=8;const u32 N_TEXTURE=9;const u32 N_ATOMIC_OP=10;
-const u32 N_DIVISION=13;
-const u32 N_DIVISOR=14;const u32 N_WORDS3=15;
-const u32 N_STAGE=17;
+
 
 Span empty_span() on cpu {return Span(unsafe_address(0u64),0u64,0u64);}
 Node empty_node() on cpu {return Node(unsafe_address(0u64),0);}
@@ -361,126 +357,6 @@ extern "C" void result_origins(Node source,Host host,address context,
  }
 }
 
-u32 visit_span(Span values,address context,cfn<u32,address,usize> visit) on cpu requires nonzero(visit) {
- usize index=0u64;
- while(index<values.count){if(visit(context,word_at(values,index))==0){return 0;}index+=1u64;}
- return 1;
-}
-u32 visit_stride(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
- requires nonzero(host.inspect) requires nonzero(visit) {
- View value=host.inspect(source);
- return value.tag==1 ? visit_span(value.first,context,visit) : 1;
-}
-u32 visit_indexed(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
- requires nonzero(host.inspect) requires nonzero(visit) {
- View value=host.inspect(source);
- if(value.tag==0||value.tag==3){return visit(context,value.b);}
- if(visit_span(value.first,context,visit)==0){return 0;}
- if(value.tag==1&&visit_stride(value.left,host,context,visit)==0){return 0;}
- return visit(context,value.a);
-}
-u32 visit_reference(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
- requires nonzero(host.inspect) requires nonzero(visit) {
- View value=host.inspect(source);
- if(visit_span(value.first,context,visit)==0){return 0;}
- View storage=host.inspect(value.left);
- return storage.tag==1 ? visit_indexed(storage.left,host,context,visit) : 1;
-}
-u32 visit_call(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
- requires nonzero(host.inspect) requires nonzero(visit) {
- View value=host.inspect(source);View target=host.inspect(value.left);
- if(target.tag==2&&visit(context,target.a)==0){return 0;}
- usize index=0u64;
- while(index<value.first.count){
-  View argument=host.inspect(node_at(value.first,index,N_ARGUMENT));
-  if(argument.tag==0){
-   if(visit_span(argument.first,context,visit)==0){return 0;}
-   if(address_bits(argument.left.data)!=0u64){
-    View borrow=host.inspect(argument.left);
-    if(visit_span(borrow.first,context,visit)==0){return 0;}
-    if(visit_span(borrow.second,context,visit)==0){return 0;}
-   }
-  }else if(visit_reference(argument.left,host,context,visit)==0){return 0;}
-  index+=1u64;
- }
- return 1;
-}
-u32 visit_instruction(View value,Host host,address context,cfn<u32,address,usize> visit) on cpu
- requires nonzero(host.inspect) requires nonzero(visit) {
- u32 kind=value.tag;u32 continued=1;
- if(kind==OP_INVOKE){continued=visit_call(value.left,host,context,visit);}
- else if(kind==OP_RAISE){continued=visit(context,value.a);}
- else if(kind==OP_FUNCTION_ADDRESS){
-  View target=host.inspect(value.left);continued=target.tag==2 ? visit(context,target.a) : 1;
- }else if(kind==OP_POSITION_ADDRESS){continued=visit_reference(value.left,host,context,visit);}
- else if(kind==OP_TEXTURE_SAMPLE||kind==OP_TEXTURE_FETCH){
-  continued=visit_span(value.second,context,visit);
-  if(continued!=0){continued=visit(context,value.a);}
- }else if(kind==OP_TEXTURE_READ){
-  continued=visit_span(value.first,context,visit);
-  if(continued!=0){continued=visit(context,value.b);}
- }else if(kind==OP_TEXTURE_SIZE){continued=visit(context,value.a);}
- else if(kind==OP_APPEND||kind==OP_TILE_PUBLISH){continued=visit_span(value.first,context,visit);}
- else if(kind==OP_ATOMIC){
-  View op=host.inspect(value.right);
-  if(op.tag!=0){
-   continued=visit(context,op.a);
-   if(continued!=0&&op.tag==5){continued=visit(context,op.b);}
-  }
-  if(continued!=0){continued=visit_indexed(value.left,host,context,visit);}
-  if(continued!=0){continued=visit_span(value.second,context,visit);}
- }else if(kind==OP_RAY_QUERY){
-  continued=visit_span(value.second,context,visit);
-  if(continued!=0){View direction=host.inspect(value.left);continued=visit_span(direction.first,context,visit);}
-  if(continued!=0){continued=visit(context,value.a);}
-  if(continued!=0){continued=visit(context,value.b);}
-  if(continued!=0&&value.d!=0u64){continued=visit(context,value.d-1u64);}
- }else if(kind==OP_LOAD_INDEXED||kind==OP_STORE_INDEXED){
-  continued=visit_indexed(value.left,host,context,visit);
-  if(continued!=0){continued=visit(context,kind==OP_LOAD_INDEXED ? value.b : value.a);}
-  if(continued!=0&&kind==OP_STORE_INDEXED){continued=visit(context,value.b);}
- }else if(kind==OP_STORE_LOCAL||kind==OP_PRINT){continued=visit(context,value.b);}
- else if(kind==OP_LOAD_LOCAL_INDEXED){continued=visit(context,value.d);}
- else if(kind==OP_LOAD||kind==OP_TILE_LOAD){continued=visit(context,value.c);}
- else if(kind==OP_STORE_LOCAL_INDEXED||kind==OP_STORE){
-  continued=visit(context,kind==OP_STORE_LOCAL_INDEXED ? value.c : value.b);
-  if(continued!=0){continued=visit(context,value.d);}
- }else if(kind==OP_SUBGROUP){
-  continued=visit_span(value.first,context,visit);
-  if(continued!=0){continued=visit_span(value.second,context,visit);}
- }else if(kind==OP_VIEW_LOAD){
-  continued=visit_span(value.first,context,visit);
-  if(continued!=0){continued=visit_stride(value.left,host,context,visit);}
-  if(continued!=0){continued=visit(context,value.b);}
- }else if(kind==OP_UNARY||kind==OP_CAST){continued=visit(context,value.b);}
- else if(kind==OP_INTEGER_DIVIDE){
-  continued=visit(context,value.a);
-  if(continued!=0){View divisor=host.inspect(value.left);if(divisor.tag==1){continued=visit(context,divisor.a);}}
- }else if(kind==OP_BINARY){
-  continued=visit(context,value.b);
-  if(continued!=0){continued=visit(context,value.c);}
- }else if(kind==OP_MATH){continued=visit_span(value.first,context,visit);}
- else if(kind==OP_SELECT_VALUE){
-  continued=visit(context,value.b);
-  if(continued!=0){continued=visit(context,value.c);}
-  if(continued!=0){continued=visit(context,value.d);}
- }else if(kind==OP_BRANCH||kind==OP_LOOP_VALUE){continued=visit(context,value.a);}
- if(continued!=0&&(kind==OP_TEXTURE_BINDING_ADDRESS||kind==OP_TEXTURE_SAMPLE||kind==OP_TEXTURE_FETCH
-    ||kind==OP_TEXTURE_SIZE||kind==OP_TEXTURE_LEVELS||kind==OP_TEXTURE_ADDRESS
-    ||kind==OP_TEXTURE_FORMAT||kind==OP_TEXTURE_READ)){
-  View texture=host.inspect(value.left);continued=visit_span(texture.first,context,visit);
-  if(continued!=0){continued=visit_span(texture.second,context,visit);}
- }
- return continued;
-}
-extern "C" u32 operands(Node source,Host host,address context,cfn<u32,address,usize> visit) on cpu
- requires nonzero(host.inspect) requires nonzero(visit) {
- if(source.kind==N_CALL){return visit_call(source,host,context,visit);}
- if(source.kind==N_REFERENCE){return visit_reference(source,host,context,visit);}
- if(source.kind==N_INDEXED){return visit_indexed(source,host,context,visit);}
- if(source.kind==N_STRIDE){return visit_stride(source,host,context,visit);}
- return visit_instruction(host.inspect(source),host,context,visit);
-}
 extern "C" u32 parallel_frame_operand(address context,usize reg) on cpu {
  Span frame=unsafe_position<Span>(context);usize index=0u64;
  while(index<frame.count){if(word_at(frame,index)==reg){return 0;}index+=1u64;}
@@ -2175,8 +2051,8 @@ extern "C" bool ray_query_before(address left,address right,address context) on 
  return a.result==b.result ? a.ordinal<b.ordinal : a.result<b.result;
 }
 
-extern "C" ShaderRayQueries shader_ray_queries(RayCode code,RayInspection source) on cpu
- requires nonzero(source.inspect) requires nonzero(source.operands) {
+extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
+ requires nonzero(source.inspect) {
  let memory=RayMemory(c_function(resize_ray_memory),c_function(release_ray_memory));
  let usage=shader_ray_usage(code,source,memory);
  sort_rows<array<u64,RAY_QUERY_WORDS>>(usage.rows.data,usage.rows.count,address(),c_function(ray_query_before));

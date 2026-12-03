@@ -1,5 +1,6 @@
 module bootstrap.operator_types;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.c_function;
 import bootstrap.scalar_fold;
 import codec.builtin_type;

@@ -1,6 +1,7 @@
 module bootstrap.resource_factory;
 import bootstrap.bindings;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.object_emit;
 import bootstrap.x64_instruction;
 

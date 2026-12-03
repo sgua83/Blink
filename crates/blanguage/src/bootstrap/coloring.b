@@ -1,6 +1,7 @@
 module bootstrap.coloring;
 import bootstrap.names;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import bootstrap.stage_fusion;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;

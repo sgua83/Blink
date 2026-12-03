@@ -1,5 +1,6 @@
 module bootstrap.stage_fusion;
 import bootstrap.ir_dataflow;
+import codec.ir_dataflow;
 import codec.type_layout;
 
 struct BindingSpan {

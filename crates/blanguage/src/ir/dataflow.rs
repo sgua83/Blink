@@ -1,17 +1,18 @@
-//! Borrow the original typed IR fields for the compiler's B dataflow queries.
+//! Borrow the original typed IR fields for the shared B dataflow queries.
 //! The model selects roles and order; these views neither enumerate query
 //! results nor own, copy, retain, or rewrite the IR containers.
 use super::*;
 use crate::builtin_types::ScalarCode;
-use tile::TileGroup;
-use std::{ffi::c_void, marker::PhantomData, mem::{MaybeUninit, size_of}, ptr, slice};
+use std::{ffi::c_void, mem::size_of, ptr, slice};
+#[cfg(feature = "compiler")]
+use std::marker::PhantomData;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Kind {
     Instruction, Call, Target, Argument, DatasetBorrow, Reference, Storage,
     Indexed, Stride, Texture, AtomicOp, Alias, Effect, Division, Divisor, Words3,
-    Component, Stage, Operation = 19, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
+    Component, Stage, Register, Operation, Buffer, Uniform, ValueCode, CustomReduction, Scalar, Tile, Registers,
     FirstComponentScalar, PageBuffer, PageType, PageVariant, PageField, Comparison, BinaryOperation,
     TilePublication, TileCollective, Type, CollectiveOperator, Scan, SegmentedReduction, Compaction, Sorting, SortKey, TextureBinding,
 }
@@ -81,9 +82,11 @@ impl View {
 #[repr(C)]
 pub(crate) struct Host { inspect: unsafe extern "C" fn(Node) -> View }
 pub(crate) const HOST: Host = Host { inspect };
+#[cfg(feature = "compiler")]
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub(crate) enum ResultRole { Value, Quotient, Remainder }
+#[cfg(feature = "compiler")]
 impl ResultRole {
     pub(crate) fn reuse(self) -> ReuseResult {
         match self {
@@ -100,17 +103,22 @@ impl ResultRole {
         }
     }
 }
+#[cfg(feature = "compiler")]
 pub(crate) type ResultOriginVisitor =
     unsafe extern "C" fn(*mut c_void, Reg, usize, usize, ResultRole) -> u32;
+#[cfg(feature = "compiler")]
 #[repr(C)]
 struct Word { present: u32, value: usize }
+#[cfg(feature = "compiler")]
 #[repr(C)]
 struct Results { first: Span, second: Span, a: usize, b: usize, inline_count: usize, index: usize }
+#[cfg(feature = "compiler")]
 #[repr(C)]
 struct Locals {
     source: Node, mode: u32, writing: u32, phase: usize, entry: usize, alias: usize,
     position: usize, end: usize, active: u32,
 }
+#[cfg(feature = "compiler")]
 unsafe extern "C" {
     #[link_name = "bootstrap.ir_dataflow::results"]
     fn b_results(source: Node, host: Host) -> Results;
@@ -119,16 +127,15 @@ unsafe extern "C" {
     #[link_name = "bootstrap.ir_dataflow::result_origins"]
     fn b_result_origins(source: Node, host: Host, context: *mut c_void, visit: ResultOriginVisitor);
 
-    #[link_name = "bootstrap.ir_dataflow::operands"]
-    fn b_operands(source: Node, host: Host, context: *mut c_void,
-        visit: unsafe extern "C" fn(*mut c_void, usize) -> u32) -> u32;
     #[link_name = "bootstrap.ir_dataflow::locals"]
     fn b_locals(source: Node, writing: u32, host: Host) -> Locals;
     #[link_name = "bootstrap.ir_dataflow::next_local"]
     fn b_next_local(state: *mut Locals, host: Host) -> Word;
 }
 
+#[cfg(feature = "compiler")]
 struct ResultIter<'a> { state: Results, owner: PhantomData<&'a Inst> }
+#[cfg(feature = "compiler")]
 impl Iterator for ResultIter<'_> {
     type Item = Reg;
     fn next(&mut self) -> Option<Reg> {
@@ -136,7 +143,9 @@ impl Iterator for ResultIter<'_> {
         (value.present != 0).then_some(value.value)
     }
 }
+#[cfg(feature = "compiler")]
 struct LocalIter<'a> { state: Locals, owner: PhantomData<&'a ()> }
+#[cfg(feature = "compiler")]
 impl Iterator for LocalIter<'_> {
     type Item = usize;
     fn next(&mut self) -> Option<usize> {
@@ -145,6 +154,7 @@ impl Iterator for LocalIter<'_> {
     }
 }
 
+#[cfg(feature = "compiler")]
 pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit: F) {
     unsafe extern "C" fn emit<F: FnMut(Reg, ResultRole)>(
         context: *mut c_void, reg: Reg, _: usize, _: usize, role: ResultRole,
@@ -156,34 +166,14 @@ pub(crate) fn result_origins<F: FnMut(Reg, ResultRole)>(value: &Inst, mut visit:
         ptr::from_mut(&mut visit).cast(), emit::<F>); }
 }
 
+#[cfg(feature = "compiler")]
 pub(super) fn results(value: &Inst) -> impl Iterator<Item = Reg> + '_ {
     ResultIter { state: unsafe { b_results(Node::of(value, Kind::Instruction), HOST) }, owner: PhantomData }
 }
+#[cfg(feature = "compiler")]
 pub(super) fn instruction_locals(value: &Inst, writing: bool) -> impl Iterator<Item = usize> + '_ {
     LocalIter { state: unsafe { b_locals(Node::of(value, Kind::Instruction), u32::from(writing), HOST) }, owner: PhantomData }
 }
-unsafe extern "C" fn visit<F: FnMut(Reg) -> bool>(context: *mut c_void, value: usize) -> u32 {
-    u32::from(unsafe { (&mut *context.cast::<F>())(value) })
-}
-fn operands<T, F: FnMut(Reg) -> bool>(value: &T, kind: Kind, f: &mut F) -> bool {
-    unsafe { b_operands(Node::of(value, kind), HOST, ptr::from_mut(f).cast(), visit::<F>) != 0 }
-}
-pub(super) fn instruction_operands(value: &Inst, f: &mut impl FnMut(Reg) -> bool) -> bool {
-    operands(value, Kind::Instruction, f)
-}
-pub(super) fn call_operands(value: &Call, f: &mut impl FnMut(Reg) -> bool) -> bool {
-    operands(value, Kind::Call, f)
-}
-pub(super) fn reference_operands(value: &CallReference, f: &mut impl FnMut(Reg) -> bool) -> bool {
-    operands(value, Kind::Reference, f)
-}
-pub(super) fn indexed_operands(value: &IndexedSource, f: &mut impl FnMut(Reg) -> bool) -> bool {
-    operands(value, Kind::Indexed, f)
-}
-pub(super) fn stride_operands(value: &ElementStride, f: &mut impl FnMut(Reg) -> bool) -> bool {
-    operands(value, Kind::Stride, f)
-}
-
 // Each Node points at the original concrete Rust field with the matching
 // Kind. The caller borrows that owner throughout the synchronous query or
 // lazy iterator. B receives only these views; it does not retain the owner.
@@ -310,6 +300,11 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::Words3 => {
             let values = unsafe { &*node.data.cast::<[Reg; 3]>() };
             let mut view = View::tag(0); view.first = Span::slice(values); view
+        }
+        Kind::Register => {
+            let mut view = View::tag(0);
+            view.a = unsafe { *node.data.cast::<Reg>() };
+            view
         }
         Kind::Component => {
             let (scalar, byte) = unsafe { &*node.data.cast::<(Scalar, u32)>() };
@@ -590,8 +585,8 @@ fn instruction(value: &Inst) -> View {
         InstKind::RayQuery { scene, origin, direction, minimum, maximum, cull_back_faces, result } => {
             view.tag = 22; view.first = Span::slice(match result { RayResult::Any(reg) => std::slice::from_ref(reg), RayResult::Closest(regs) => regs });
             view.second = Span::slice(origin); view.left = Node::of(direction, Kind::Words3); view.a = *minimum; view.b = *maximum;
-            // The optional cull operand stores register + 1. Zero denotes no operand.
-            view.c = *scene; view.d = cull_back_faces.map_or(0, |register| register + 1);
+            view.c = *scene;
+            view.right = cull_back_faces.as_ref().map_or(Node::EMPTY, |register| Node::of(register, Kind::Register));
         }
         InstKind::Constant(dst, scalar, bits) => { view.tag = 23; view.a = *dst; view.b = *bits as usize; view.c = *scalar as usize; }
         InstKind::FunctionAddress(dst, target) => { view.tag = 24; view.a = *dst; view.left = Node::of(target, Kind::Target); }
@@ -631,281 +626,289 @@ fn instruction(value: &Inst) -> View {
         InstKind::Scope(body) => { view.tag = 45; view.first = Span::slice(body); }
         InstKind::Exit => view.tag = 46,
         InstKind::Raise(error) => { view.tag = 47; view.a = *error; }
+        #[cfg(feature = "compiler")]
         InstKind::Cleanup { body, failure, .. } => { view.tag = 48; view.first = Span::slice(body); view.a = usize::from(failure.is_some()); }
     }
     view
 }
 
-#[cfg(feature="compiler")]
-unsafe extern "C" {
-    #[link_name="bootstrap.ir_dataflow::parallel_frame_used"]fn b_parallel_frame_used(code:Span,frame:Span,host:Host)->u32;
-    #[link_name="bootstrap.ir_dataflow::parallel_scope_required"]fn b_parallel_scope_required(code:Span,host:Host)->u32;
-}
-#[cfg(feature="compiler")]
-pub(crate) fn parallel_frame_used(code:&[Inst],frame:&[Reg])->bool {
-    unsafe{b_parallel_frame_used(Span::slice(code),Span::slice(frame),HOST)!=0}
-}
-#[cfg(feature="compiler")]
-pub(crate) fn parallel_scope_required(code:&[Inst])->bool {
-    unsafe{b_parallel_scope_required(Span::slice(code),HOST)!=0}
-}
+#[cfg(feature = "compiler")]
+mod compiler {
+    use super::*;
+    use std::mem::MaybeUninit;
+    use tile::TileGroup;
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct RegisterFacts { kind: u32, integer: u32, floating: u32, bytes: u32 }
-
-#[repr(C)]
-pub(crate) struct RegisterHost {
-    ir: Host,
-    scalar: unsafe extern "C" fn(Span, usize) -> RegisterFacts,
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::float_preserve"]
-    fn b_float_preserve(stage: Node, requested: u32, host: RegisterHost) -> u32;
-}
-
-unsafe extern "C" fn register_facts(registers: Span, index: usize) -> RegisterFacts {
-    let registers = unsafe { registers.as_slice::<Scalar>() };
-    let scalar = registers[index];
-    RegisterFacts {
-        kind: crate::builtin_types::ScalarCode::from(scalar) as u32,
-        integer: u32::from(scalar.is_integer()),
-        floating: u32::from(scalar.is_float()),
-        bytes: scalar.size(),
+    #[cfg(feature="compiler")]
+    unsafe extern "C" {
+        #[link_name="bootstrap.ir_dataflow::parallel_frame_used"]fn b_parallel_frame_used(code:Span,frame:Span,host:Host)->u32;
+        #[link_name="bootstrap.ir_dataflow::parallel_scope_required"]fn b_parallel_scope_required(code:Span,host:Host)->u32;
     }
-}
-
-pub(crate) const REGISTER_HOST: RegisterHost = RegisterHost { ir: HOST, scalar: register_facts };
-const PRESERVE_F32: u32 = 1 << (crate::builtin_types::ScalarCode::F32 as u32);
-const PRESERVE_F64: u32 = 1 << (crate::builtin_types::ScalarCode::F64 as u32);
-const PRESERVE_FLOATS: u32 = PRESERVE_F32 | PRESERVE_F64;
-
-fn float_modes(bits: u32) -> (bool, bool) {
-    (bits & PRESERVE_F32 != 0, bits & PRESERVE_F64 != 0)
-}
-
-pub(super) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
-    let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
-    unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, REGISTER_HOST) != 0 }
-}
-
-pub(crate) fn storage_usage(stage: &Stage) -> (Vec<TileUse>, u32) {
-    if stage.tiles.is_empty() { return (Vec::new(), 0); }
-    let (reads, facts) = tile::storage_usage(stage, None);
-    (reads, facts.preserve)
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct TilePlacedWord {
-    pub(crate) key: TileKey,
-    // A slot index until the CPU frame consumes these rows and writes byte offsets.
-    pub(crate) position: usize,
-    pub(crate) part: u32,
-    pub(crate) unit: ScalarCode,
-}
-pub(crate) type TileLayout = Vec<TilePlacedWord>;
-
-#[repr(C)]
-pub(crate) struct TileUse { pub(super) key: TileKey, pub(super) end: i64, pub(super) read_mask: u32 }
-
-pub(super) struct LayoutFacts {
-    pub(super) reads: Vec<TileUse>,
-    pub(super) publication_phases: Vec<i64>,
-    pub(super) groups: Vec<MaybeUninit<TileGroup>>,
-}
-
-pub(super) fn tile_layout_facts(stage: &Stage) -> LayoutFacts {
-    let mut publication_phases = vec![-1i64; stage.tiles.len()];
-    let mut groups = Vec::new();
-    let (reads, facts) = tile::storage_usage(stage, Some((&mut publication_phases, &mut groups)));
-    groups.truncate(facts.group_count);
-    LayoutFacts { reads, publication_phases, groups }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct TileInputFragment { binding: usize, byte: u32, unit: ScalarCode }
-
-impl TileInputFragment {
-    fn order(&self) -> (usize, u32, u32) { (self.binding, self.byte, self.unit as u32) }
-}
-
-type TileInputWord = unsafe extern "C" fn(*mut c_void, TileInputFragment);
-pub(crate) type InputFragments = Vec<TileInputFragment>;
-
-pub(crate) fn input_snapshot_words(fragments: &[TileInputFragment]) -> BTreeSet<(usize, u32)> {
-    fragments.iter().map(|fragment| (fragment.binding, fragment.byte & !3)).collect()
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::tile_input_words"]
-    fn b_tile_input_words(
-        tiles: Span, host: Host, uses: Span, output: *mut c_void, emit: TileInputWord,
-    );
-}
-
-pub(super) fn input_fragments(stage: &Stage, uses: &[TileUse]) -> InputFragments {
-    let mut output = Vec::new();
-    if uses.is_empty() {
-        return output;
+    #[cfg(feature="compiler")]
+    pub(crate) fn parallel_frame_used(code:&[Inst],frame:&[Reg])->bool {
+        unsafe{b_parallel_frame_used(Span::slice(code),Span::slice(frame),HOST)!=0}
     }
-    unsafe {
-        b_tile_input_words(
-            Span::slice(&stage.tiles), HOST, Span::slice(uses),
-            ptr::from_mut(&mut output).cast(), emit_input_fragment,
-        );
-    }
-    output.sort_unstable_by_key(TileInputFragment::order);
-    output.dedup_by_key(|fragment| fragment.order());
-    output
-}
-
-unsafe extern "C" fn emit_input_fragment(output: *mut c_void, fragment: TileInputFragment) {
-    unsafe { &mut *output.cast::<InputFragments>() }.push(fragment);
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(crate) struct ShaderInstructions {
-    parts: [Span; 4],
-}
-
-impl ShaderInstructions {
-    pub(crate) fn stage(code: &[Inst]) -> Self {
-        Self { parts: [Span::slice(code), Span::EMPTY, Span::EMPTY, Span::EMPTY] }
+    #[cfg(feature="compiler")]
+    pub(crate) fn parallel_scope_required(code:&[Inst])->bool {
+        unsafe{b_parallel_scope_required(Span::slice(code),HOST)!=0}
     }
 
-    pub(crate) fn prepared(kernel: &ReductionParts) -> Self {
-        let [identity, project, combine] = &kernel.parts;
-        Self { parts: [Span::slice(&kernel.stage.code), Span::slice(identity),
-            Span::slice(project), Span::slice(combine)] }
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct RegisterFacts { kind: u32, integer: u32, floating: u32, bytes: u32 }
+
+    #[repr(C)]
+    pub(crate) struct RegisterHost {
+        ir: Host,
+        scalar: unsafe extern "C" fn(Span, usize) -> RegisterFacts,
     }
-}
 
-#[repr(C)]
-struct ShaderSubgroups {
-    capabilities: SubgroupFlags,
-    builtins: u32,
-    maximal_reconvergence: u32,
-}
-#[repr(C)]
-pub(crate) struct ShaderCodeRequirements {
-    subgroups: ShaderSubgroups,
-    atomic64: u32,
-    float_preserve: u32,
-}
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::shader_code_requirements"]
-    fn b_shader_code_requirements(operation: Node, code: ShaderInstructions, registers: Span, requested: u32,
-        subgroups: bool, host: RegisterHost) -> ShaderCodeRequirements;
-}
-pub(crate) fn shader_code_requirements(
-    operation: &Operation, code: ShaderInstructions, registers: &[Scalar], float_preserve: bool, subgroups: bool,
-) -> ShaderCodeRequirements {
-    let requested = if float_preserve { PRESERVE_FLOATS } else { 0 };
-    unsafe {
-        b_shader_code_requirements(Node::of(operation, Kind::Operation), code, Span::slice(registers),
-            requested, subgroups, REGISTER_HOST)
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_dataflow::float_preserve"]
+        fn b_float_preserve(stage: Node, requested: u32, host: RegisterHost) -> u32;
     }
-}
-#[repr(C)]
-pub(crate) struct ShaderRayQueries {
-    pub(crate) rows: Span,
-    pub(crate) position_fetch: u32,
-}
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::shader_ray_queries"]
-    fn b_shader_ray_queries(code: super::ray::Code, source: super::ray::Inspection) -> ShaderRayQueries;
-    #[link_name = "bootstrap.ir_dataflow::release_ray_queries"]
-    fn b_release_ray_queries(rows: *const c_void);
-}
-
-impl Drop for ShaderRayQueries {
-    fn drop(&mut self) {
-        unsafe { b_release_ray_queries(self.rows.data); }
-    }
-}
-
-pub(crate) fn shader_ray_queries(code: ShaderInstructions) -> ShaderRayQueries {
-    let parts = code.parts.map(|part| super::ray::Span {
-        data: part.data, count: part.count, stride: part.stride,
-    });
-    unsafe { b_shader_ray_queries(super::ray::Code { parts }, super::ray::INSPECTION) }
-}
-
-#[repr(C)]
-struct NumericRequirements { float64: u32, integer8: u32, integer16: u32 }
-#[repr(C)]
-struct RequirementHost {
-    registers: RegisterHost,
-    locals: unsafe extern "C" fn(*const c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, u32)),
-}
-unsafe extern "C" fn numeric_locals(source: *const c_void, context: *mut c_void,
-    visit: unsafe extern "C" fn(*mut c_void, u32))
-{
-    for ty in unsafe { &*source.cast::<BTreeMap<usize, Ty>>() }.values() {
-        for (scalar, _) in &ty.components {
-            unsafe { visit(context, crate::builtin_types::ScalarCode::from(*scalar) as u32) };
+    unsafe extern "C" fn register_facts(registers: Span, index: usize) -> RegisterFacts {
+        let registers = unsafe { registers.as_slice::<Scalar>() };
+        let scalar = registers[index];
+        RegisterFacts {
+            kind: crate::builtin_types::ScalarCode::from(scalar) as u32,
+            integer: u32::from(scalar.is_integer()),
+            floating: u32::from(scalar.is_float()),
+            bytes: scalar.size(),
         }
     }
-}
-#[repr(C)]
-struct ProgramRequirements {
-    subgroup: SubgroupFlags,
-    atomic64: u32,
-    float_preserve: u32,
-    maximal_reconvergence: u32,
-    numeric: NumericRequirements,
-    sorting: u32,
-}
 
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::program_requirements"]
-    fn b_program_requirements(stages: Span, buffers: Span, uniforms: Span,
-        requested: u32, full: bool, host: RequirementHost) -> ProgramRequirements;
-}
+    pub(crate) const REGISTER_HOST: RegisterHost = RegisterHost { ir: HOST, scalar: register_facts };
+    const PRESERVE_F32: u32 = 1 << (crate::builtin_types::ScalarCode::F32 as u32);
+    const PRESERVE_F64: u32 = 1 << (crate::builtin_types::ScalarCode::F64 as u32);
+    const PRESERVE_FLOATS: u32 = PRESERVE_F32 | PRESERVE_F64;
 
-fn requirement_facts(program: &Program, requested: u32, full: bool) -> ProgramRequirements {
-    unsafe {
-        b_program_requirements(Span::slice(program.stages()), Span::slice(&program.buffers),
-            Span::slice(&program.uniforms), requested, full,
-            RequirementHost { registers: REGISTER_HOST, locals: numeric_locals })
+    fn float_modes(bits: u32) -> (bool, bool) {
+        (bits & PRESERVE_F32 != 0, bits & PRESERVE_F64 != 0)
+    }
+
+    pub(in crate::ir) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
+        let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
+        unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, REGISTER_HOST) != 0 }
+    }
+
+    pub(crate) fn storage_usage(stage: &Stage) -> (Vec<TileUse>, u32) {
+        if stage.tiles.is_empty() { return (Vec::new(), 0); }
+        let (reads, facts) = tile::storage_usage(stage, None);
+        (reads, facts.preserve)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct TilePlacedWord {
+        pub(crate) key: TileKey,
+        // A slot index until the CPU frame consumes these rows and writes byte offsets.
+        pub(crate) position: usize,
+        pub(crate) part: u32,
+        pub(crate) unit: ScalarCode,
+    }
+    pub(crate) type TileLayout = Vec<TilePlacedWord>;
+
+    #[repr(C)]
+    pub(crate) struct TileUse { pub(in crate::ir) key: TileKey, pub(in crate::ir) end: i64, pub(in crate::ir) read_mask: u32 }
+
+    pub(in crate::ir) struct LayoutFacts {
+        pub(in crate::ir) reads: Vec<TileUse>,
+        pub(in crate::ir) publication_phases: Vec<i64>,
+        pub(in crate::ir) groups: Vec<MaybeUninit<TileGroup>>,
+    }
+
+    pub(in crate::ir) fn tile_layout_facts(stage: &Stage) -> LayoutFacts {
+        let mut publication_phases = vec![-1i64; stage.tiles.len()];
+        let mut groups = Vec::new();
+        let (reads, facts) = tile::storage_usage(stage, Some((&mut publication_phases, &mut groups)));
+        groups.truncate(facts.group_count);
+        LayoutFacts { reads, publication_phases, groups }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct TileInputFragment { binding: usize, byte: u32, unit: ScalarCode }
+
+    impl TileInputFragment {
+        fn order(&self) -> (usize, u32, u32) { (self.binding, self.byte, self.unit as u32) }
+    }
+
+    type TileInputWord = unsafe extern "C" fn(*mut c_void, TileInputFragment);
+    pub(crate) type InputFragments = Vec<TileInputFragment>;
+
+    pub(crate) fn input_snapshot_words(fragments: &[TileInputFragment]) -> BTreeSet<(usize, u32)> {
+        fragments.iter().map(|fragment| (fragment.binding, fragment.byte & !3)).collect()
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_dataflow::tile_input_words"]
+        fn b_tile_input_words(
+            tiles: Span, host: Host, uses: Span, output: *mut c_void, emit: TileInputWord,
+        );
+    }
+
+    pub(in crate::ir) fn input_fragments(stage: &Stage, uses: &[TileUse]) -> InputFragments {
+        let mut output = Vec::new();
+        if uses.is_empty() {
+            return output;
+        }
+        unsafe {
+            b_tile_input_words(
+                Span::slice(&stage.tiles), HOST, Span::slice(uses),
+                ptr::from_mut(&mut output).cast(), emit_input_fragment,
+            );
+        }
+        output.sort_unstable_by_key(TileInputFragment::order);
+        output.dedup_by_key(|fragment| fragment.order());
+        output
+    }
+
+    unsafe extern "C" fn emit_input_fragment(output: *mut c_void, fragment: TileInputFragment) {
+        unsafe { &mut *output.cast::<InputFragments>() }.push(fragment);
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub(crate) struct ShaderInstructions {
+        parts: [Span; 4],
+    }
+
+    impl ShaderInstructions {
+        pub(crate) fn stage(code: &[Inst]) -> Self {
+            Self { parts: [Span::slice(code), Span::EMPTY, Span::EMPTY, Span::EMPTY] }
+        }
+
+        pub(crate) fn prepared(kernel: &ReductionParts) -> Self {
+            let [identity, project, combine] = &kernel.parts;
+            Self { parts: [Span::slice(&kernel.stage.code), Span::slice(identity),
+                Span::slice(project), Span::slice(combine)] }
+        }
+    }
+
+    #[repr(C)]
+    struct ShaderSubgroups {
+        capabilities: SubgroupFlags,
+        builtins: u32,
+        maximal_reconvergence: u32,
+    }
+    #[repr(C)]
+    pub(crate) struct ShaderCodeRequirements {
+        subgroups: ShaderSubgroups,
+        atomic64: u32,
+        float_preserve: u32,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_dataflow::shader_code_requirements"]
+        fn b_shader_code_requirements(operation: Node, code: ShaderInstructions, registers: Span, requested: u32,
+            subgroups: bool, host: RegisterHost) -> ShaderCodeRequirements;
+    }
+    pub(crate) fn shader_code_requirements(
+        operation: &Operation, code: ShaderInstructions, registers: &[Scalar], float_preserve: bool, subgroups: bool,
+    ) -> ShaderCodeRequirements {
+        let requested = if float_preserve { PRESERVE_FLOATS } else { 0 };
+        unsafe {
+            b_shader_code_requirements(Node::of(operation, Kind::Operation), code, Span::slice(registers),
+                requested, subgroups, REGISTER_HOST)
+        }
+    }
+    #[repr(C)]
+    pub(crate) struct ShaderRayQueries {
+        pub(crate) rows: Span,
+        pub(crate) position_fetch: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_dataflow::shader_ray_queries"]
+        fn b_shader_ray_queries(code: ShaderInstructions, source: Host) -> ShaderRayQueries;
+        #[link_name = "bootstrap.ir_dataflow::release_ray_queries"]
+        fn b_release_ray_queries(rows: *const c_void);
+    }
+
+    impl Drop for ShaderRayQueries {
+        fn drop(&mut self) {
+            unsafe { b_release_ray_queries(self.rows.data); }
+        }
+    }
+
+    pub(crate) fn shader_ray_queries(code: ShaderInstructions) -> ShaderRayQueries {
+        unsafe { b_shader_ray_queries(code, HOST) }
+    }
+
+    #[repr(C)]
+    struct NumericRequirements { float64: u32, integer8: u32, integer16: u32 }
+    #[repr(C)]
+    struct RequirementHost {
+        registers: RegisterHost,
+        locals: unsafe extern "C" fn(*const c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, u32)),
+    }
+    unsafe extern "C" fn numeric_locals(source: *const c_void, context: *mut c_void,
+        visit: unsafe extern "C" fn(*mut c_void, u32))
+    {
+        for ty in unsafe { &*source.cast::<BTreeMap<usize, Ty>>() }.values() {
+            for (scalar, _) in &ty.components {
+                unsafe { visit(context, crate::builtin_types::ScalarCode::from(*scalar) as u32) };
+            }
+        }
+    }
+    #[repr(C)]
+    struct ProgramRequirements {
+        subgroup: SubgroupFlags,
+        atomic64: u32,
+        float_preserve: u32,
+        maximal_reconvergence: u32,
+        numeric: NumericRequirements,
+        sorting: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_dataflow::program_requirements"]
+        fn b_program_requirements(stages: Span, buffers: Span, uniforms: Span,
+            requested: u32, full: bool, host: RequirementHost) -> ProgramRequirements;
+    }
+
+    fn requirement_facts(program: &Program, requested: u32, full: bool) -> ProgramRequirements {
+        unsafe {
+            b_program_requirements(Span::slice(program.stages()), Span::slice(&program.buffers),
+                Span::slice(&program.uniforms), requested, full,
+                RequirementHost { registers: REGISTER_HOST, locals: numeric_locals })
+        }
+    }
+
+    pub(crate) fn numeric_requirements(program: &Program) -> (bool, bool, bool) {
+        let flags = requirement_facts(program, 0, false).numeric;
+        (flags.float64 != 0, flags.integer8 != 0, flags.integer16 != 0)
+    }
+
+    pub(in crate::ir) fn program_requirements(program: &Program) -> DeviceRequirements {
+        let facts = requirement_facts(program, PRESERVE_FLOATS, true);
+        let (atomic64, shared_atomic64) = atomic64_flags(facts.atomic64);
+        let (float32_preserve, float64_preserve) = float_modes(facts.float_preserve);
+        DeviceRequirements {
+            float64: facts.numeric.float64 != 0,
+            integer8: facts.numeric.integer8 != 0,
+            integer16: facts.numeric.integer16 != 0,
+            atomic64, shared_atomic64, float32_preserve, float64_preserve,
+            subgroup: facts.subgroup.into(),
+            maximal_reconvergence: facts.maximal_reconvergence != 0,
+            sorting: facts.sorting != 0,
+            ray_query: !program.accelerations.is_empty(),
+            texture_indexing: program.requires_texture_indexing(),
+            position_fetch: program.requires_ray_position_fetch(),
+        }
+    }
+
+    fn atomic64_flags(flags: u32) -> (bool, bool) { (flags & 1 != 0, flags & 2 != 0) }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.ir_dataflow::shader_pages_fit"]
+        fn b_shader_pages_fit(buffers: Span, bytes: u32, host: Host) -> u32;
+    }
+
+    pub(crate) fn shader_pages_fit(program: &Program, bytes: u32) -> bool {
+        unsafe { b_shader_pages_fit(Span::slice(&program.buffers), bytes, HOST) != 0 }
     }
 }
 
-pub(crate) fn numeric_requirements(program: &Program) -> (bool, bool, bool) {
-    let flags = requirement_facts(program, 0, false).numeric;
-    (flags.float64 != 0, flags.integer8 != 0, flags.integer16 != 0)
-}
-
-pub(super) fn program_requirements(program: &Program) -> DeviceRequirements {
-    let facts = requirement_facts(program, PRESERVE_FLOATS, true);
-    let (atomic64, shared_atomic64) = atomic64_flags(facts.atomic64);
-    let (float32_preserve, float64_preserve) = float_modes(facts.float_preserve);
-    DeviceRequirements {
-        float64: facts.numeric.float64 != 0,
-        integer8: facts.numeric.integer8 != 0,
-        integer16: facts.numeric.integer16 != 0,
-        atomic64, shared_atomic64, float32_preserve, float64_preserve,
-        subgroup: facts.subgroup.into(),
-        maximal_reconvergence: facts.maximal_reconvergence != 0,
-        sorting: facts.sorting != 0,
-        ray_query: !program.accelerations.is_empty(),
-        texture_indexing: program.requires_texture_indexing(),
-        position_fetch: program.requires_ray_position_fetch(),
-    }
-}
-
-fn atomic64_flags(flags: u32) -> (bool, bool) { (flags & 1 != 0, flags & 2 != 0) }
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::shader_pages_fit"]
-    fn b_shader_pages_fit(buffers: Span, bytes: u32, host: Host) -> u32;
-}
-
-pub(crate) fn shader_pages_fit(program: &Program, bytes: u32) -> bool {
-    unsafe { b_shader_pages_fit(Span::slice(&program.buffers), bytes, HOST) != 0 }
-}
+#[cfg(feature = "compiler")]
+pub(crate) use compiler::*;
