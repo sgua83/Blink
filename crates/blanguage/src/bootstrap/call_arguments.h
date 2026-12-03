@@ -844,7 +844,13 @@ struct DatasetWriteRegion {
     u32 bytes;
 };
 
-extern "C" void dataset_write_ranges(
-    address regions, usize count, address output,
-    cfn<DatasetWriteRegion,address> next, cfn<void,address,DatasetWriteRegion> emit
-) on cpu requires nonzero(next) requires nonzero(emit);
+struct DatasetWriteHost {
+    cfn<usize,address,usize> select;
+    cfn<DatasetWriteRegion,address> next;
+    cfn<usize,address> field;
+    cfn<usize,address,usize,u32> offset;
+    cfn<void,address,usize,u32> emit;
+};
+extern "C" void lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
+    requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)
+    requires nonzero(host.offset) requires nonzero(host.emit);

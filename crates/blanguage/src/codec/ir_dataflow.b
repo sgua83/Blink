@@ -162,15 +162,21 @@ extern "C" u32 operands(Node source,Host host,address context,cfn<u32,address,us
  return visit_instruction(host.inspect(source),host,context,visit);
 }
 
-extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fields, address context,
-    cfn<void,address,address> visit) on cpu requires nonzero(fields) requires nonzero(visit) {
+void visit_calls(Span code, cfn<MutableCallFields,address> fields, address context,
+    cfn<void,address,address,u32> visit, u32 cleanup) on cpu
+    requires nonzero(fields) requires nonzero(visit) {
     usize index=0u64;
     while (index<code.count) {
         let position=unsafe_address(address_bits(code.data)+index*code.stride);
         let item=fields(position);
-        if (item.call!=address()) { visit(context,item.call); }
-        if (item.first.count!=0u64) { visit_mutable_calls(item.first,fields,context,visit); }
-        if (item.second.count!=0u64) { visit_mutable_calls(item.second,fields,context,visit); }
+        if (item.call!=0) { visit(context,position,cleanup); }
+        if (item.first.count!=0u64) { visit_calls(item.first,fields,context,visit,cleanup|item.cleanup); }
+        if (item.second.count!=0u64) { visit_calls(item.second,fields,context,visit,cleanup); }
         index+=1u64;
     }
+}
+
+extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fields, address context,
+    cfn<void,address,address,u32> visit) on cpu requires nonzero(fields) requires nonzero(visit) {
+    visit_calls(code,fields,context,visit,0);
 }

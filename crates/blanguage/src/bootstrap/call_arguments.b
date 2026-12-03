@@ -2263,25 +2263,41 @@ extern "C" u32 data_external_sources(u32 pending,address context,cfn<u32,address
  while(source!=0){if(source!=1){return 0;}source=next(context);}return 1;
 }
 
+void emit_dataset_window(address context, usize field, DatasetWriteRegion region, DatasetWriteHost host)
+    on cpu requires nonzero(host.offset) requires nonzero(host.emit) {
+    usize start = region.word==0 ? field : host.offset(context,field,region.word);
+    host.emit(context,start,region.bytes);
+}
+
 // Each field window repeats over the same rows with the same stride.
-extern "C" void dataset_write_ranges(
-    address regions, usize count, address output,
-    cfn<DatasetWriteRegion,address> next, cfn<void,address,DatasetWriteRegion> emit
-) on cpu requires nonzero(next) requires nonzero(emit) {
-    if (count==0u64) { return; }
-    DatasetWriteRegion current=next(regions);
+void lower_dataset_windows(address context, usize count, DatasetWriteHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.field) requires nonzero(host.offset)
+    requires nonzero(host.emit) {
+    usize field=host.field(context);
+    DatasetWriteRegion current=host.next(context);
     usize index=1u64;
     while (index<count) {
-        DatasetWriteRegion part=next(regions);
+        DatasetWriteRegion part=host.next(context);
         u64 end=u64(current.word)+u64(current.bytes);
         u64 part_end=u64(part.word)+u64(part.bytes);
         if (u64(part.word)<=end && part_end-u64(current.word)<=4294967295u64) {
             if (part_end>end) { current.bytes=u32(part_end-u64(current.word)); }
         } else {
-            emit(output,current);
+            emit_dataset_window(context,field,current,host);
             current=part;
         }
         index+=1u64;
     }
-    emit(output,current);
+    emit_dataset_window(context,field,current,host);
+}
+
+extern "C" void lower_call_dataset_writes(address context, usize arguments, DatasetWriteHost host) on cpu
+    requires nonzero(host.select) requires nonzero(host.next) requires nonzero(host.field)
+    requires nonzero(host.offset) requires nonzero(host.emit) {
+    usize argument=0u64;
+    while (argument<arguments) {
+        usize count=host.select(context,argument);
+        if (count!=0u64) { lower_dataset_windows(context,count,host); }
+        argument+=1u64;
+    }
 }

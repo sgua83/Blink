@@ -2382,24 +2382,28 @@ fn resolve_residencies(
     }
     Ok(())
 }
-pub(super) fn calls<F: FnMut(&mut Call)>(code: &mut [Inst], visit: &mut F) {
+fn walk_calls<F: FnMut(&mut Inst, bool)>(code: &mut [Inst], visit: &mut F) {
     use crate::ir::dataflow::Span;
 
     #[repr(C)]
-    struct Fields { first: Span, second: Span, call: *mut Call }
+    struct Fields { first: Span, second: Span, call: u32, cleanup: u32 }
 
     unsafe extern "C-unwind" {
         #[link_name = "codec.ir_dataflow::visit_mutable_calls"]
         fn visit_mutable_calls(code: Span, fields: unsafe extern "C" fn(*mut Inst) -> Fields,
-            context: *mut c_void, visit: unsafe extern "C-unwind" fn(*mut c_void, *mut Call));
+            context: *mut c_void, visit: unsafe extern "C-unwind" fn(*mut c_void, *mut Inst, u32));
     }
 
     unsafe extern "C" fn fields(position: *mut Inst) -> Fields {
-        let mut output = Fields { first: Span::EMPTY, second: Span::EMPTY, call: ptr::null_mut() };
+        let mut output = Fields { first: Span::EMPTY, second: Span::EMPTY, call: 0, cleanup: 0 };
         // Nested spans must retain the exclusive loan of the original IR.
         match unsafe { &mut (*position).kind } {
-            InstKind::Call(call) => output.call = ptr::from_mut(call),
-            InstKind::Scope(body) | InstKind::Cleanup { body, .. } => output.first = Span::mutable(body),
+            InstKind::Call(_) => output.call = 1,
+            InstKind::Scope(body) => output.first = Span::mutable(body),
+            InstKind::Cleanup { body, .. } => {
+                output.first = Span::mutable(body);
+                output.cleanup = 1;
+            }
             InstKind::If { yes, no, .. } => {
                 output.first = Span::mutable(yes);
                 output.second = Span::mutable(no);
@@ -2413,11 +2417,20 @@ pub(super) fn calls<F: FnMut(&mut Call)>(code: &mut [Inst], visit: &mut F) {
         output
     }
 
-    unsafe extern "C-unwind" fn visit_call<F: FnMut(&mut Call)>(context: *mut c_void, call: *mut Call) {
-        unsafe { (&mut *context.cast::<F>())(&mut *call) };
+    unsafe extern "C-unwind" fn visit_call<F: FnMut(&mut Inst, bool)>(
+        context: *mut c_void, call: *mut Inst, cleanup: u32,
+    ) {
+        unsafe { (&mut *context.cast::<F>())(&mut *call, cleanup != 0) };
     }
 
     unsafe { visit_mutable_calls(Span::mutable(code), fields, ptr::from_mut(visit).cast(), visit_call::<F>); }
+}
+
+pub(super) fn calls<F: FnMut(&mut Call)>(code: &mut [Inst], visit: &mut F) {
+    walk_calls(code, &mut |instruction, _| {
+        let InstKind::Call(call) = &mut instruction.kind else { unreachable!() };
+        visit(call);
+    });
 }
 pub(super) struct Finalized {
     pub functions: Vec<FunctionBody>,
@@ -2454,28 +2467,31 @@ struct DatasetWriteRegion {
     bytes: u32,
 }
 
-type DatasetWriteRegions<'a> = std::collections::btree_set::Iter<'a, (u32, u32)>;
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.call_arguments::dataset_write_ranges"]
-    fn dataset_write_ranges(
-        regions: *mut DatasetWriteRegions<'_>,
-        count: usize,
-        output: *mut DatasetWriteOutput<'_>,
-        next: unsafe extern "C" fn(*mut DatasetWriteRegions<'_>) -> DatasetWriteRegion,
-        emit: unsafe extern "C" fn(*mut DatasetWriteOutput<'_>, DatasetWriteRegion),
-    );
+#[repr(C)]
+struct DatasetWriteHost {
+    select: unsafe extern "C-unwind" fn(*mut c_void, usize) -> usize,
+    next: unsafe extern "C-unwind" fn(*mut c_void) -> DatasetWriteRegion,
+    field: unsafe extern "C-unwind" fn(*mut c_void) -> Reg,
+    offset: unsafe extern "C-unwind" fn(*mut c_void, Reg, u32) -> Reg,
+    emit: unsafe extern "C-unwind" fn(*mut c_void, Reg, u32),
 }
 
-struct DatasetWriteOutput<'a> {
-    code: &'a mut Vec<InstKind>,
+unsafe extern "C-unwind" {
+    #[link_name = "bootstrap.call_arguments::lower_call_dataset_writes"]
+    fn lower_call_dataset_writes(context: *mut c_void, count: usize, host: DatasetWriteHost);
+}
+
+struct DatasetWriteOutput<'a, 'b> {
+    code: Vec<InstKind>,
     registers: &'a mut Vec<Scalar>,
-    borrow: &'a DatasetBorrow,
-    values: &'a [Reg],
-    field: Option<Reg>,
+    arguments: &'a mut [CallArgument],
+    model: &'a view_contracts::Function,
+    contract: &'a dyn Fn(&str) -> &'b Contract,
+    regions: std::collections::btree_set::IntoIter<(u32, u32)>,
+    borrow: Option<(Box<DatasetBorrow>, usize)>,
 }
 
-impl DatasetWriteOutput<'_> {
+impl DatasetWriteOutput<'_, '_> {
     fn register(&mut self, scalar: Scalar) -> Reg {
         let reg = self.registers.len();
         self.registers.push(scalar);
@@ -2487,34 +2503,49 @@ impl DatasetWriteOutput<'_> {
         self.code.push(InstKind::Constant(reg, scalar, bits));
         reg
     }
+
+    fn values(&self, argument: usize) -> &[Reg] {
+        let CallArgument::Value { values, .. } = &self.arguments[argument] else { unreachable!() };
+        values
+    }
 }
 
-unsafe extern "C" fn next_dataset_write(regions: *mut DatasetWriteRegions<'_>) -> DatasetWriteRegion {
-    // B reads exactly the supplied length from the original ordered set.
-    let &(word, bytes) = unsafe { (*regions).next().unwrap_unchecked() };
+unsafe extern "C-unwind" fn select_dataset_write(context: *mut c_void, argument: usize) -> usize {
+    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
+    let CallArgument::Value { dataset_borrow, .. } = &mut output.arguments[argument] else { return 0 };
+    let Some(borrow) = dataset_borrow.take() else { return 0 };
+    let call = &output.model.calls[borrow.call];
+    output.regions = dataset_write_regions(&borrow, call, (output.contract)(&call.function)).into_iter();
+    output.borrow = Some((borrow, argument));
+    output.regions.len()
+}
+
+unsafe extern "C-unwind" fn next_dataset_write(context: *mut c_void) -> DatasetWriteRegion {
+    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
+    let (word, bytes) = output.regions.next().unwrap();
     DatasetWriteRegion { word, bytes }
 }
 
-unsafe extern "C" fn emit_dataset_write(output: *mut DatasetWriteOutput<'_>, region: DatasetWriteRegion) {
-    let output = unsafe { &mut *output };
-    let field = match output.field {
-        Some(field) => field,
-        None => {
-            let field = output.register(Scalar::U64);
-            output.code.push(InstKind::Cast { dst: field, src: output.values[3] });
-            output.field = Some(field);
-            field
-        }
-    };
-    let offset = if region.word == 0 {
-        field
-    } else {
-        let word = output.constant(Scalar::U64, Bits::from(region.word));
-        let offset = output.register(Scalar::U64);
-        output.code.push(InstKind::Binary { dst: offset, op: BinaryOp::IAdd, a: field, b: word });
-        offset
-    };
-    let bytes = output.constant(Scalar::U32, Bits::from(region.bytes));
+unsafe extern "C-unwind" fn dataset_write_field(context: *mut c_void) -> Reg {
+    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
+    let (_, argument) = output.borrow.as_ref().unwrap();
+    let source = output.values(*argument)[3];
+    let field = output.register(Scalar::U64);
+    output.code.push(InstKind::Cast { dst: field, src: source });
+    field
+}
+
+unsafe extern "C-unwind" fn dataset_write_offset(context: *mut c_void, field: Reg, word: u32) -> Reg {
+    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
+    let word = output.constant(Scalar::U64, Bits::from(word));
+    let offset = output.register(Scalar::U64);
+    output.code.push(InstKind::Binary { dst: offset, op: BinaryOp::IAdd, a: field, b: word });
+    offset
+}
+
+unsafe extern "C-unwind" fn emit_dataset_write(context: *mut c_void, offset: Reg, bytes: u32) {
+    let output = unsafe { &mut *context.cast::<DatasetWriteOutput<'_, '_>>() };
+    let bytes = output.constant(Scalar::U32, Bits::from(bytes));
     let result = application::pointer_type();
     let outputs = result.components.iter().map(|(scalar, _)| output.register(*scalar)).collect();
     let value = |ty, values| CallArgument::Value {
@@ -2524,72 +2555,86 @@ unsafe extern "C" fn emit_dataset_write(output: *mut DatasetWriteOutput<'_>, reg
         values,
         dataset_borrow: None,
     };
-    output.code.push(application::runtime_call(
+    let (borrow, argument) = output.borrow.as_ref().unwrap();
+    let inputs = output.values(*argument);
+    let address = application::runtime_call(
         "address",
         vec![
-            value(application::pointer_type(), output.borrow.frame.to_vec()),
-            value(Ty::scalar(Scalar::U32), vec![output.borrow.handle]),
+            value(application::pointer_type(), borrow.frame.to_vec()),
+            value(Ty::scalar(Scalar::U32), vec![borrow.handle]),
             value(Ty::scalar(Scalar::U64), vec![offset]),
             value(Ty::scalar(Scalar::U32), vec![bytes]),
-            value(Ty::scalar(Scalar::U64), vec![output.values[2]]),
-            value(Ty::scalar(Scalar::U32), vec![output.values[1]]),
+            value(Ty::scalar(Scalar::U64), vec![inputs[2]]),
+            value(Ty::scalar(Scalar::U32), vec![inputs[1]]),
         ],
         Some(result), outputs, None, None,
-    ).kind);
+    );
+    output.code.push(address.kind);
 }
+
+const DATASET_WRITE_HOST: DatasetWriteHost = DatasetWriteHost {
+    select: select_dataset_write,
+    next: next_dataset_write,
+    field: dataset_write_field,
+    offset: dataset_write_offset,
+    emit: emit_dataset_write,
+};
 
 fn lower_dataset_borrows<'a>(
     body: &mut ValueCode,
     model: &view_contracts::Function,
     contract: &impl Fn(&str) -> &'a Contract,
+    sealed: bool,
 ) {
-    fn block<'a>(
-        code: &mut [Inst],
-        registers: &mut Vec<Scalar>,
-        model: &view_contracts::Function,
-        contract: &impl Fn(&str) -> &'a Contract,
-    ) {
-        for instruction in code {
-            match &mut instruction.kind {
-                InstKind::Scope(body) => block(body, registers, model, contract),
-                InstKind::If { yes, no, .. } => {
-                    block(yes, registers, model, contract);
-                    block(no, registers, model, contract);
-                }
-                InstKind::Loop { condition, body, .. } => {
-                    block(condition, registers, model, contract);
-                    block(body, registers, model, contract);
-                }
-                InstKind::Call(call) => {
-                    let mut before = Vec::new();
-                    for argument in &mut call.arguments {
-                        let CallArgument::Value { values, dataset_borrow, .. } = argument else { continue };
-                        let Some(borrow) = dataset_borrow.take() else { continue };
-                        let context = &model.calls[borrow.call];
-                        let regions = dataset_write_regions(&borrow, context, contract(&context.function));
-                        let mut output = DatasetWriteOutput {
-                            code: &mut before, registers, borrow: &borrow, values, field: None,
-                        };
-                        unsafe {
-                            dataset_write_ranges(&mut regions.iter(), regions.len(), &mut output,
-                                next_dataset_write, emit_dataset_write);
-                        }
-                    }
-                    if !before.is_empty() {
-                        let original = std::mem::replace(&mut instruction.kind, InstKind::Scope(Vec::new()));
-                        before.push(original);
-                        instruction.kind = InstKind::Scope(before.into_iter().map(|kind| Inst {
-                            source_site: instruction.source_site.clone(),
-                            generated_origin: instruction.generated_origin.clone(),
-                            ..Inst::new(kind)
-                        }).collect());
-                    }
-                }
-                _ => {}
-            }
+    let registers = &mut body.registers;
+    walk_calls(&mut body.code, &mut |instruction, cleanup| {
+        let InstKind::Call(call) = &mut instruction.kind else { unreachable!() };
+        if sealed {
+            call.failure = None;
+            call.memory_use = None;
         }
+        // Call fields are also transient in cleanup bodies. Their address
+        // preparation belongs to the original cleanup producer.
+        if cleanup {
+            return;
+        }
+        let count = call.arguments.len();
+        let mut output = DatasetWriteOutput {
+            code: Vec::new(), registers, arguments: &mut call.arguments, model, contract,
+            regions: BTreeSet::new().into_iter(), borrow: None,
+        };
+        unsafe { lower_call_dataset_writes(ptr::from_mut(&mut output).cast(), count, DATASET_WRITE_HOST) };
+        if !output.code.is_empty() {
+            let mut before = output.code;
+            before.push(std::mem::replace(&mut instruction.kind, InstKind::Scope(Vec::new())));
+            instruction.kind = InstKind::Scope(before.into_iter().map(|kind| Inst {
+                source_site: instruction.source_site.clone(),
+                generated_origin: instruction.generated_origin.clone(),
+                ..Inst::new(kind)
+            }).collect());
+        }
+    });
+}
+
+fn seal_module_calls(world: &World, units: &mut Units) -> Result<()> {
+    let mut contracts = BTreeMap::new();
+    let mut bodies = Vec::new();
+    for (name, unit) in units {
+        let unit = unit.as_mut().unwrap();
+        contracts.insert(name.as_str(), &unit.contract);
+        if let Some(function) = &mut unit.function {
+            bodies.push((&mut function.body, &unit.view_model));
+        }
+        unit.context = None;
     }
-    block(&mut body.code, &mut body.registers, model, contract);
+    crate::parallel::try_map(&world.worker, bodies, |_| (), |_, (body, model)| {
+        lower_dataset_borrows(body, model, &|callee| contracts[callee], true);
+        Ok::<_, std::convert::Infallible>(())
+    }).map_err(|error| match error {
+        crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(std::path::Path::new("<call-ir>"), error),
+        crate::parallel::Error::Work(error) => match error {},
+    })?;
+    Ok(())
 }
 
 // The existing Module owns the closed effect; no second call graph is built.
@@ -2763,19 +2808,7 @@ async fn lower_module_failures(
         }
         if !changed{break;}
     }
-    // The Dataset contract is complete; address preparation cannot fail.
-    let names=module.units.keys().cloned().collect::<Vec<_>>();
-    for name in names {
-        let mut unit=module.units.get_mut(&name).unwrap().take().unwrap();
-        if let Some(function)=&mut unit.function {
-            let own=&unit.contract;
-            lower_dataset_borrows(&mut function.body,&unit.view_model,&|callee|
-                if callee==name{own}else{&module.units[callee].as_ref().unwrap().contract});
-            calls(&mut function.body.code,&mut |call|{call.failure=None;call.memory_use=None;});
-        }
-        unit.context=None;
-        *module.units.get_mut(&name).unwrap()=Some(unit);
-    }
+    seal_module_calls(world, &mut module.units)?;
     for (program, scopes) in programs.iter_mut() {
         resolve_range_views(&world.worker, module, program, scopes)?;
     }
@@ -2940,7 +2973,7 @@ async fn finalize(
     }
     let fallible=units.iter().filter_map(|(name,unit)|unit.contract.fallible.then(||name.clone())).collect::<BTreeSet<_>>();
     if let Some((body,model))=&mut root {
-        lower_dataset_borrows(body,model,&|callee|&units[callee].contract);
+        lower_dataset_borrows(body,model,&|callee|&units[callee].contract,false);
     }
     let frame=call_effects::frame(&mut units);
     for (name, unit) in &mut units {

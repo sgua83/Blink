@@ -68,6 +68,6 @@ extern "C" u32 visit_instruction(View value, Host host, address context, cfn<u32
 extern "C" u32 operands(Node source, Host host, address context, cfn<u32,address,usize> visit) on cpu
  requires nonzero(host.inspect) requires nonzero(visit);
 
-struct MutableCallFields { Span first; Span second; address call; };
+struct MutableCallFields { Span first; Span second; u32 call; u32 cleanup; };
 extern "C" void visit_mutable_calls(Span code, cfn<MutableCallFields,address> fields, address context,
-    cfn<void,address,address> visit) on cpu requires nonzero(fields) requires nonzero(visit);
+    cfn<void,address,address,u32> visit) on cpu requires nonzero(fields) requires nonzero(visit);
