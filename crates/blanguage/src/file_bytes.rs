@@ -76,10 +76,30 @@ impl HostWriteResult {
 }
 
 #[repr(C)]
-struct HostPublishResult {
+pub(crate) struct HostPublishResult {
     written: HostWriteResult,
     replacement: u32,
     cleanup: u32,
+}
+
+impl HostPublishResult {
+    pub(crate) fn into_result(self, exclusive_path: Option<&Path>) -> io::Result<()> {
+        let result = self.written.into_result().and_then(|()| {
+            if self.replacement == 0 { return Ok(()); }
+            let error = io::Error::from_raw_os_error(self.replacement as i32);
+            if let Some(path) = exclusive_path.filter(|_| error.kind() == io::ErrorKind::AlreadyExists) {
+                return Err(io::Error::new(error.kind(), format!("产物路径已被占用：{}", path.display())));
+            }
+            Err(error)
+        });
+        result.map_err(|error| {
+            if self.cleanup == 0 { error }
+            else {
+                let cleanup = io::Error::from_raw_os_error(self.cleanup as i32);
+                io::Error::other(format!("{error}；删除未完成产物：{cleanup}"))
+            }
+        })
+    }
 }
 
 #[repr(C)]
@@ -259,19 +279,5 @@ pub(crate) fn publish(
             artifact, u32::from(replace_existing),
         )
     };
-    let result = published.written.into_result().and_then(|()| {
-        if published.replacement == 0 { return Ok(()); }
-        let error = io::Error::from_raw_os_error(published.replacement as i32);
-        if !replace_existing && error.kind() == io::ErrorKind::AlreadyExists {
-            return Err(io::Error::new(error.kind(), format!("产物路径已被占用：{}", path.display())));
-        }
-        Err(error)
-    });
-    result.map_err(|error| {
-        if published.cleanup == 0 { error }
-        else {
-            let cleanup = io::Error::from_raw_os_error(published.cleanup as i32);
-            io::Error::other(format!("{error}；删除未完成产物：{cleanup}"))
-        }
-    })
+    published.into_result((!replace_existing).then_some(path))
 }

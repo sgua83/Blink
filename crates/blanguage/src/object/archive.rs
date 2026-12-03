@@ -1,6 +1,6 @@
 //! 编译阶段把执行框架和 ABI 编译为静态目标库；链接器不再调用 Cargo 或 rustc。
 use super::{Archive, Result};
-use crate::file_bytes::FileBytes;
+use crate::file_bytes::{FileBytes, HostPublishResult, source_read_error};
 use crate::source_path::UnitSpan;
 use std::{marker::PhantomData, path::{Path, PathBuf}, slice, str, sync::atomic::{AtomicU64, Ordering}};
 
@@ -49,39 +49,48 @@ impl<'a> From<&'a str> for ReportPart<'a> {
 }
 
 #[repr(u32)]
-#[allow(dead_code)] // Returned by the native report reader.
-enum RuntimeArchiveStatus { Ready, InvalidJson, Filenames, Multiple, Missing }
-
-#[repr(C)]
-struct RuntimeArchiveReport {
-    archive: FileBytes,
-    status: RuntimeArchiveStatus,
+#[allow(dead_code)] // Returned by the Blink archive owner.
+enum RuntimeArchiveStatus {
+    Ready, InvalidJson, Filenames, Multiple, Missing, MissingLibraries, System, Read, Publish,
 }
 
+#[repr(C)]
+struct RuntimeArchiveDelivery {
+    status: RuntimeArchiveStatus,
+    system: u32,
+    read: crate::syntax::wire::StorageError,
+    publication: HostPublishResult,
+}
+
+impl RuntimeArchiveDelivery {
+    fn into_result(self) -> Result<()> {
+        match self.status {
+            RuntimeArchiveStatus::Ready => Ok(()),
+            RuntimeArchiveStatus::InvalidJson => Err("Cargo 返回的执行库构建报告不是有效的 JSON".into()),
+            RuntimeArchiveStatus::Filenames => Err("Cargo 未返回执行库的产物文件名".into()),
+            RuntimeArchiveStatus::Multiple => Err("Cargo 返回了多个执行库静态归档".into()),
+            RuntimeArchiveStatus::Missing => Err("Cargo 未返回执行库的静态归档".into()),
+            RuntimeArchiveStatus::MissingLibraries => Err("Rust 未返回静态目标库的本机库依赖".into()),
+            RuntimeArchiveStatus::System => Err(std::io::Error::from_raw_os_error(self.system as i32).into()),
+            RuntimeArchiveStatus::Read => Err(source_read_error(self.read).into()),
+            RuntimeArchiveStatus::Publish => self.publication.into_result(None).map_err(Into::into),
+        }
+    }
+}
+
+type LibraryEmitter = unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>);
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.runtime_report::runtime_cargo_archive"]
-    fn runtime_cargo_archive(stdout: ReportPart<'_>) -> RuntimeArchiveReport;
-    #[link_name = "bootstrap.runtime_report::runtime_native_libraries"]
-    fn runtime_native_libraries(stderr: ReportPart<'_>) -> ReportPart<'_>;
+    #[link_name = "bootstrap.runtime_report::deliver_runtime_archive"]
+    fn deliver_runtime_archive(
+        stdout: ReportPart<'_>, stderr: ReportPart<'_>, cache: ReportPart<'_>, workspace: UnitSpan,
+        context: *mut std::ffi::c_void, emit: LibraryEmitter, identity: &mut [u8; 32],
+    ) -> RuntimeArchiveDelivery;
     #[link_name = "bootstrap.runtime_report::collect_runtime_libraries"]
     fn collect_runtime_libraries(
         first: ReportPart<'_>, list: ReportPart<'_>, context: *mut std::ffi::c_void,
-        emit: unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>), identity: &mut [u8; 32],
+        emit: LibraryEmitter, identity: &mut [u8; 32],
     );
-}
-
-fn runtime_artifact(stdout: &str) -> Result<PathBuf> {
-    let report = unsafe { runtime_cargo_archive(stdout.into()) };
-    match report.status {
-        RuntimeArchiveStatus::Ready => {
-            // Blink decoded the selected JSON path into UTF-8.
-            Ok(PathBuf::from(unsafe { str::from_utf8_unchecked(&report.archive) }))
-        }
-        RuntimeArchiveStatus::InvalidJson => Err("Cargo 返回的执行库构建报告不是有效的 JSON".into()),
-        RuntimeArchiveStatus::Filenames => Err("Cargo 未返回执行库的产物文件名".into()),
-        RuntimeArchiveStatus::Multiple => Err("Cargo 返回了多个执行库静态归档".into()),
-        RuntimeArchiveStatus::Missing => Err("Cargo 未返回执行库的静态归档".into()),
-    }
 }
 
 pub(crate) struct RuntimeLibraries {
@@ -89,7 +98,9 @@ pub(crate) struct RuntimeLibraries {
     pub(crate) identity: [u8; 32],
 }
 
-fn native_libraries(first: &str, bytes: ReportPart<'_>) -> RuntimeLibraries {
+fn native_libraries(
+    collect: impl FnOnce(*mut std::ffi::c_void, LibraryEmitter, &mut [u8; 32]) -> Result<()>,
+) -> Result<RuntimeLibraries> {
     unsafe extern "C" fn emit(context: *mut std::ffi::c_void, word: ReportPart<'_>) {
         // This span is borrowed from a validated report, manifest, or archive path.
         let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(word.data, word.length)) };
@@ -98,10 +109,8 @@ fn native_libraries(first: &str, bytes: ReportPart<'_>) -> RuntimeLibraries {
 
     let mut names = Vec::new();
     let mut identity = [0; 32];
-    unsafe {
-        collect_runtime_libraries(first.into(), bytes, std::ptr::from_mut(&mut names).cast(), emit, &mut identity)
-    };
-    RuntimeLibraries { names, identity }
+    collect(std::ptr::from_mut(&mut names).cast(), emit, &mut identity)?;
+    Ok(RuntimeLibraries { names, identity })
 }
 
 #[repr(C)]
@@ -125,9 +134,10 @@ fn development_runtime(
         Some(archive) => archive.into(),
         None => ReportPart { data: std::ptr::null(), length: 0, text: PhantomData },
     };
+    let workspace = UnitSpan::of(&workspace[..workspace.len() - 1]);
     let output = worker.runtime_cargo(RuntimeCargoRequest {
         directory: UnitSpan::of(&directory[..directory.len() - 1]),
-        workspace: UnitSpan::of(&workspace[..workspace.len() - 1]),
+        workspace,
         cache: cache_directory.into(),
         value_archive,
     });
@@ -138,25 +148,11 @@ fn development_runtime(
         let messages = stdout.split_inclusive('\n').filter(|line| !line.starts_with('{')).collect::<String>();
         return Err(format!("执行库编译失败：\n{messages}{stderr}").into());
     }
-    let dependencies = unsafe { runtime_native_libraries(stderr.into()) };
-    if dependencies.data.is_null() {
-        return Err("Rust 未返回静态目标库的本机库依赖".into());
-    }
-
-    let archive = runtime_artifact(std::str::from_utf8(&output.stdout)?)?;
-    let product = crate::file_bytes::FileBytes::read_path(&archive)?;
-    let hash = crate::build::hash::hex(&crate::build::hash::digest(&product));
-    let shared = cache.join(format!("blink-runtime-{hash}.lib"));
-    if !shared.try_exists()? {
-        std::fs::create_dir_all(cache)?;
-        if let Err(error) = crate::file_bytes::publish(&shared, &work.join("runtime.lib"), &product, None, true)
-            && !shared.try_exists()?
-        {
-            return Err(error.into());
-        }
-    }
-    let shared = shared.to_str().ok_or("运行库路径不能编码为 UTF-8")?;
-    Ok(native_libraries(shared, dependencies))
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    native_libraries(|context, emit, identity| unsafe {
+        deliver_runtime_archive(stdout.into(), stderr.into(), cache_directory.into(), workspace,
+            context, emit, identity)
+    }.into_result())
 }
 
 pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<RuntimeLibraries> {
@@ -164,7 +160,10 @@ pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<Runt
     if cfg!(feature = "installed") {
         let text = FileBytes::read_path(&sdk.join(SDK_RUNTIME).join("native-static-libs.txt"))?;
         let text = str::from_utf8(&text)?;
-        return Ok(native_libraries("", text.into()));
+        return native_libraries(|context, emit, identity| {
+            unsafe { collect_runtime_libraries("".into(), text.into(), context, emit, identity); }
+            Ok(())
+        });
     }
     let sdk_target = sdk.join("target");
     static NEXT: AtomicU64 = AtomicU64::new(0);

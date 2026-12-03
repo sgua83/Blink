@@ -4,6 +4,8 @@ import bootstrap.build_digest;
 import bootstrap.artifact_buffer;
 import bootstrap.artifact_encoding;
 import blink.text_core;
+import blink.windows.file;
+import blink.windows.error;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
@@ -318,11 +320,13 @@ usize report_line_end(ReportPart input,usize first) on cpu {
     return end;
 }
 
-void release_report_containers(address data) on cpu { release_source(data); }
+void release_report_input(address data) on cpu { release_source(data); }
 
-extern "C" RuntimeArchiveReport runtime_cargo_archive(ReportPart stdout) on cpu {
+struct RuntimeArchiveReport { SourceBytes archive; RuntimeArchiveStatus status; };
+
+RuntimeArchiveReport runtime_cargo_archive(ReportPart stdout) on cpu {
     // Each nested array or object occupies one opening byte of the original report.
-    let allocation = own(HeapAlloc(GetProcessHeap(),4,stdout.bytes),release_report_containers);
+    let allocation = own(HeapAlloc(GetProcessHeap(),4,stdout.bytes),release_report_input);
     let containers = allocation.value;
     SourceBytes archive = SourceBytes(address(),0u64,StorageError(0,0));
     usize start = 0u64;
@@ -474,7 +478,7 @@ extern "C" HostProcessOutput launch_runtime_cargo(RuntimeCargoRequest request,us
     return run_compiler_process(request.directory.data,buffer.value,arguments.length / 2u64,mask,group);
 }
 
-extern "C" ReportPart runtime_native_libraries(ReportPart stderr) on cpu {
+ReportPart runtime_native_libraries(ReportPart stderr) on cpu {
     usize start = 0u64;
     while (start < stderr.bytes) {
         let end = report_line_end(stderr,start);
@@ -512,4 +516,107 @@ extern "C" void collect_runtime_libraries(ReportPart first, ReportPart list, add
         offset = report_skip_white(list,offset);
     }
     sha256_finish(state,identity);
+}
+
+ArtifactBuffer runtime_wide(ReportPart path) on cpu {
+    ArtifactBuffer wide = ArtifactBuffer(address(),0u64,0u64,false);
+    let buffer = address_of(wide);
+    append_cargo_text(buffer,path.data,path.bytes);
+    cargo_unit(buffer,u16(0));
+    return wide;
+}
+
+ArtifactBuffer runtime_shared_name(ReportPart cache,SourceBytes archive) on cpu {
+    array<u8,32> digest = array<u8,32>(u8(0));
+    array<u8,64> hexadecimal = array<u8,64>(u8(0));
+    sha256(archive.data,archive.length,address_of(digest[0]));
+    write_hexadecimal(address_of(digest[0]),32u64,address_of(hexadecimal[0]));
+    ArtifactBuffer name = ArtifactBuffer(address(),0u64,0u64,false);
+    let buffer = address_of(name);
+    let prefix = "\\blink-runtime-";
+    let suffix = ".lib";
+    append_encoded(buffer,cache.data,cache.bytes);
+    append_encoded(buffer,address_of(prefix[0]),15u64);
+    append_encoded(buffer,address_of(hexadecimal[0]),64u64);
+    append_encoded(buffer,address_of(suffix[0]),4u64);
+    return name;
+}
+
+u32 runtime_cache_status(UnitSpan path) on cpu {
+    let physical = native_path(path.data,path.length,true);
+    if (physical.status != 0) { return physical.status; }
+    let attributes = GetFileAttributesW(physical.name);
+    let status = attributes == 0xffffffff ? GetLastError() : 0;
+    release_native_path(physical);
+    return status;
+}
+
+RuntimeArchiveDelivery runtime_delivery(RuntimeArchiveStatus status,u32 system) on cpu {
+    return RuntimeArchiveDelivery(status,system,StorageError(0,0),
+        HostPublishResult(HostWriteResult(HostWriteKind::Written,0),0,0));
+}
+
+RuntimeArchiveDelivery publish_runtime_archive(UnitSpan destination,ReportPart cache,UnitSpan workspace,SourceBytes archive) on cpu {
+    let existing = runtime_cache_status(destination);
+    if (existing == 0) { return runtime_delivery(RuntimeArchiveStatus::Ready,0); }
+    if (existing != 2 && existing != 3) { return runtime_delivery(RuntimeArchiveStatus::System,existing); }
+
+    let directory = runtime_wide(cache);
+    let directory_bytes = own(directory.data,release_artifact_bytes);
+    if (directory.failed) { return runtime_delivery(RuntimeArchiveStatus::System,8); }
+    let created = create_output_directories(directory_bytes.value,directory.length / 2u64 - 1u64);
+    if (created != 0) { return runtime_delivery(RuntimeArchiveStatus::System,created); }
+
+    let temporary_name = array<u16,11>(u16(114),u16(117),u16(110),u16(116),u16(105),u16(109),
+        u16(101),u16(46),u16(108),u16(105),u16(98));
+    let temporary = join_owned_path(workspace,UnitSpan(address_of(temporary_name[0]),11u64));
+    if (temporary.status != 0) { return runtime_delivery(RuntimeArchiveStatus::System,temporary.status); }
+    let part = HostFilePart(archive.data,archive.length);
+    let published = publish_file_parts(destination.data,destination.length,
+        temporary.name,temporary.units,address_of(part),1u64,0);
+    release_native_path(temporary);
+
+    // Another publisher of this content identity may have won the atomic rename.
+    let installed = published.replacement == 0 || published.replacement == 80 || published.replacement == 183;
+    if (published.written.kind == HostWriteKind::Written && published.cleanup == 0 && installed) {
+        return runtime_delivery(RuntimeArchiveStatus::Ready,0);
+    }
+    return RuntimeArchiveDelivery(RuntimeArchiveStatus::Publish,0,StorageError(0,0),published);
+}
+
+extern "C" RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stderr,
+    ReportPart cache,UnitSpan workspace,address context,cfn<void,address,ReportPart> emit,
+    address identity) on cpu requires nonzero(emit) {
+    let dependencies = runtime_native_libraries(stderr);
+    if (dependencies.data == address()) { return runtime_delivery(RuntimeArchiveStatus::MissingLibraries,0); }
+
+    let selected = runtime_cargo_archive(stdout);
+    let report = own(selected.archive.data,release_report_input);
+    if (selected.status != RuntimeArchiveStatus::Ready) { return runtime_delivery(selected.status,0); }
+
+    let path = runtime_wide(ReportPart(report.value,selected.archive.length));
+    let path_bytes = own(path.data,release_artifact_bytes);
+    if (path.failed) { return runtime_delivery(RuntimeArchiveStatus::System,8); }
+    let opened = read_host_file(path_bytes.value,path.length / 2u64 - 1u64);
+    let artifact = own(opened.bytes.data,release_report_input);
+    if (opened.open_status != 0) { return runtime_delivery(RuntimeArchiveStatus::System,opened.open_status); }
+    if (opened.bytes.error.kind != 0) {
+        return RuntimeArchiveDelivery(RuntimeArchiveStatus::Read,0,opened.bytes.error,
+            HostPublishResult(HostWriteResult(HostWriteKind::Written,0),0,0));
+    }
+
+    let bytes = SourceBytes(artifact.value,opened.bytes.length,opened.bytes.error);
+    let shared = runtime_shared_name(cache,bytes);
+    let shared_bytes = own(shared.data,release_artifact_bytes);
+    if (shared.failed) { return runtime_delivery(RuntimeArchiveStatus::System,8); }
+    let name = ReportPart(shared_bytes.value,shared.length);
+    let destination = runtime_wide(name);
+    let destination_bytes = own(destination.data,release_artifact_bytes);
+    if (destination.failed) { return runtime_delivery(RuntimeArchiveStatus::System,8); }
+    let result = publish_runtime_archive(UnitSpan(destination_bytes.value,destination.length / 2u64 - 1u64),
+        cache,workspace,bytes);
+    if (result.status == RuntimeArchiveStatus::Ready) {
+        collect_runtime_libraries(name,dependencies,context,emit,identity);
+    }
+    return result;
 }
