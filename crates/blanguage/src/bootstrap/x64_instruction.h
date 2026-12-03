@@ -83,12 +83,12 @@ extern "C" void patch_branches(address image, u64 target, address fields, u64 co
 void patch_control_branches(address image, u64 target, u64 pending) on cpu;
 // The original emitter owns code and observations. The B entry owns the exit
 // head and lends it to emitted bodies. Nested targets live for their scope.
-enum NativeRelocationKind:u32 { External=0; Defined=1; Print=2; };
-struct NativeRelocationTarget {
-    Span first;
-    Span second;
-    NativeRelocationKind kind;
-    u8 scalar;
+struct NativeReferenceHost {
+    cfn<void,address,u64,Span,Span> external;
+    cfn<void,address,u64,Span> defined;
+    cfn<void,address,u64,u8> print;
+    cfn<void,address,u64> direct_call;
+    cfn<void,address> indirect_call;
 };
 struct NativeOperationRange { u64 start; u64 end; u32 nested; };
 enum ScalarBodyStatus:u32 { Done=0; Unlowered=1; Subgroup=2; RayQuery=3; };
@@ -689,8 +689,7 @@ struct ScalarBodyHost {
     cfn<NativeCodeBuffer,address,u64> reserve;
     cfn<void,address,u64> commit;
     address literals;
-    cfn<void,address,u64,NativeRelocationTarget> relocation;
-    cfn<void,address,u64,bool> call_site;
+    NativeReferenceHost references;
     TileBodyHost tile;
     u32 abi_scalar_offset;
     u32 abi_field_offset;
@@ -729,7 +728,9 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
+    requires nonzero(scalar.references.external) requires nonzero(scalar.references.defined)
+    requires nonzero(scalar.references.print) requires nonzero(scalar.references.direct_call)
+    requires nonzero(scalar.references.indirect_call)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.position) requires nonzero(scalar.publish);
 
@@ -751,7 +752,9 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
+    requires nonzero(host.scalar.references.external) requires nonzero(host.scalar.references.defined)
+    requires nonzero(host.scalar.references.print) requires nonzero(host.scalar.references.direct_call)
+    requires nonzero(host.scalar.references.indirect_call)
     requires nonzero(host.scalar.tile.observe);
 
 struct CustomRangeInput {
@@ -769,6 +772,8 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(frame.reserve) requires nonzero(frame.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
+    requires nonzero(scalar.references.external) requires nonzero(scalar.references.defined)
+    requires nonzero(scalar.references.print) requires nonzero(scalar.references.direct_call)
+    requires nonzero(scalar.references.indirect_call)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.position) requires nonzero(scalar.publish);

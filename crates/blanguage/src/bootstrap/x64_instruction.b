@@ -473,7 +473,9 @@ NativeBodyResult emit_control<const Packet:u32 in {0,1}>(address emitter, View i
     ControlTargets targets, ScalarBodyHost host, PacketOperands packet) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.relocation) requires nonzero(host.call_site)
+    requires nonzero(host.references.external) requires nonzero(host.references.defined)
+    requires nonzero(host.references.print) requires nonzero(host.references.direct_call)
+    requires nonzero(host.references.indirect_call)
     requires nonzero(host.tile.observe)
     requires nonzero(host.position) requires nonzero(host.publish) {
     u32 kind = instruction.tag;
@@ -542,7 +544,7 @@ NativeBodyResult emit_control<const Packet:u32 in {0,1}>(address emitter, View i
 void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
     requires nonzero(host.reserve)
-    requires nonzero(host.commit) requires nonzero(host.relocation) requires nonzero(host.call_site) {
+    requires nonzero(host.commit) requires nonzero(host.references.external) requires nonzero(host.references.direct_call) {
     NativeCodeBuffer buffer = host.reserve(emitter, 128u64);
     address output = unsafe_address(address_bits(buffer.image) + buffer.end);
     ScalarValueEncoding encoded = emit_scalar_value(value, host.addresses.values, output);
@@ -552,8 +554,8 @@ void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
         Span library = Span(address_of(dll[0]), 12u64, 1u64);
         Span name = Span(address_of(encoded.math.name[0]), usize(encoded.math.length), 1u64);
         u64 field = buffer.end + encoded.math.field;
-        host.relocation(emitter, field, NativeRelocationTarget(library, name, NativeRelocationKind::External, u8(0)));
-        host.call_site(emitter, field, true);
+        host.references.external(emitter, field, library, name);
+        host.references.direct_call(emitter, field);
     }
     if (encoded.first.field != 0u64) {
         register_literal(unsafe_position<LiteralUses>(host.literals), buffer.end + encoded.first.field, encoded.first.bits, encoded.first.wide != 0);
@@ -565,30 +567,35 @@ void body_scalar_value(address emitter, View value, ScalarBodyHost host) on cpu
 
 void emit_print_site(address emitter, View value, ScalarBodyHost host) on cpu
 
-    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.relocation) requires nonzero(host.call_site) {
+    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.references.print) requires nonzero(host.references.direct_call) {
     ScalarValueHost values = host.addresses.values;
     NativeCodeBuffer buffer = host.reserve(emitter, 84u64);
     SymbolEncoding code = print_call(scalar_position(values.positions, value.a),
         scalar_position(values.positions, value.b), register_encoding(values.registers, value.b),
         register_encoding(values.registers, value.a), unsafe_address(address_bits(buffer.image) + buffer.end));
     host.commit(emitter, buffer.end + code.length);
-    Span empty = Span(unsafe_address(0u64), 0u64, 0u64);
     u64 field = buffer.end + code.field;
-    u8 scalar = register_scalar(values.registers, value.b);
-    host.relocation(emitter, field, NativeRelocationTarget(empty, empty, NativeRelocationKind::Print, scalar));
-    host.call_site(emitter, field, true);
+    host.references.print(emitter, field, register_scalar(values.registers, value.b));
+    host.references.direct_call(emitter, field);
 }
 
-// Call target tags from the typed IR view. Direct tags match NativeRelocationKind.
+// Target tags come from the original call IR.
+const u32 EXTERNAL_CALL_TARGET = 0;
 const u32 INDIRECT_CALL_TARGET = 2;
 
-NativeRelocationTarget direct_call_target(View target) on cpu {
-    return NativeRelocationTarget(target.first, target.second, NativeRelocationKind(target.tag), u8(0));
+void publish_direct_reference(address context,View target,u64 field,NativeReferenceHost host) on cpu
+    requires nonzero(host.external) requires nonzero(host.defined) {
+    if (target.tag == EXTERNAL_CALL_TARGET) {
+        host.external(context,field,target.first,target.second);
+    } else {
+        host.defined(context,field,target.first);
+    }
 }
 
 void emit_function_address(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
-    requires nonzero(host.reserve) requires nonzero(host.commit) requires nonzero(host.relocation) {
+    requires nonzero(host.reserve) requires nonzero(host.commit)
+    requires nonzero(host.references.external) requires nonzero(host.references.defined) {
     ScalarValueHost values = host.addresses.values;
     View target = values.ir.inspect(value.left);
     bool indirect = target.tag == INDIRECT_CALL_TARGET;
@@ -609,7 +616,7 @@ void emit_function_address(address emitter, View value, ScalarBodyHost host) on 
         result.width / 8, result.kind == ScalarKind::Signed, unsafe_address(start + code.length));
     host.commit(emitter, buffer.end + code.length + store.length);
     if (!indirect) {
-        host.relocation(emitter, buffer.end + code.field, direct_call_target(target));
+        publish_direct_reference(emitter, target, buffer.end + code.field, host.references);
     }
 }
 
@@ -741,7 +748,8 @@ void emit_call(address context, View instruction, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
 
     requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.relocation) requires nonzero(host.call_site) {
+    requires nonzero(host.references.external) requires nonzero(host.references.defined)
+    requires nonzero(host.references.direct_call) requires nonzero(host.references.indirect_call) {
     ScalarValueHost values = host.addresses.values;
     AbiOperands operands = abi_operands(host);
     Span results = instruction.first;
@@ -851,16 +859,20 @@ void emit_call(address context, View instruction, ScalarBodyHost host) on cpu
     }
     if (fallible) { patch_relative(unsafe_address(failed), failed - start, cursor - start); }
     host.commit(context, terminal.end + cursor - start);
-    if (!indirect_target) {
-        host.relocation(context, relocation, direct_call_target(target));
+    if (indirect_target) {
+        host.references.indirect_call(context);
+    } else {
+        publish_direct_reference(context, target, relocation, host.references);
+        host.references.direct_call(context, relocation);
     }
-    host.call_site(context, relocation, !indirect_target);
 }
 
 u32 emit_scalar_step(address emitter, View value, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.relocation) requires nonzero(host.call_site)
+    requires nonzero(host.references.external) requires nonzero(host.references.defined)
+    requires nonzero(host.references.print) requires nonzero(host.references.direct_call)
+    requires nonzero(host.references.indirect_call)
     requires nonzero(host.tile.observe) {
     u32 kind = value.tag;
     if (kind == OP_INVOKE) {
@@ -3016,7 +3028,9 @@ NativeBodyResult emit_native_body<const Packet:u32 in {0,1}>(address emitter, Sp
     ScalarBodyHost host, PacketOperands packet) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.relocation) requires nonzero(host.call_site)
+    requires nonzero(host.references.external) requires nonzero(host.references.defined)
+    requires nonzero(host.references.print) requires nonzero(host.references.direct_call)
+    requires nonzero(host.references.indirect_call)
     requires nonzero(host.tile.observe)
     requires nonzero(host.position) requires nonzero(host.publish) {
     if (code.count == 0u64) { return NativeBodyResult(0, false); }
@@ -3069,7 +3083,9 @@ NativeBodyResult emit_native_body<const Packet:u32 in {0,1}>(address emitter, Sp
 u32 emit_scalar_body(address emitter, Span code, ControlTargets targets, ScalarBodyHost host) on cpu
     requires nonzero(host.addresses.values.ir.inspect)
  requires nonzero(host.reserve) requires nonzero(host.commit)
-    requires nonzero(host.relocation) requires nonzero(host.call_site)
+    requires nonzero(host.references.external) requires nonzero(host.references.defined)
+    requires nonzero(host.references.print) requires nonzero(host.references.direct_call)
+    requires nonzero(host.references.indirect_call)
     requires nonzero(host.tile.observe)
     requires nonzero(host.position) requires nonzero(host.publish) {
     PacketOperands unused = PacketOperands(ColorPositions(Span(address(), 0u64, 0u64), 0u64),
@@ -3209,7 +3225,9 @@ extern "C" FunctionCode emit_function_code(address context, FunctionCodeInput in
     requires nonzero(storage.reserve) requires nonzero(storage.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
+    requires nonzero(scalar.references.external) requires nonzero(scalar.references.defined)
+    requires nonzero(scalar.references.print) requires nonzero(scalar.references.direct_call)
+    requires nonzero(scalar.references.indirect_call)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.position) requires nonzero(scalar.publish) {
     AbiType result_type = abi_type(input.result, abi.ir);
@@ -6624,7 +6642,9 @@ void emit_map_packet(MapRangeInput input, MapRangeHost host, ControlTargets targ
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
+    requires nonzero(host.scalar.references.external) requires nonzero(host.scalar.references.defined)
+    requires nonzero(host.scalar.references.print) requires nonzero(host.scalar.references.direct_call)
+    requires nonzero(host.scalar.references.indirect_call)
     requires nonzero(host.scalar.tile.observe)
  {
     bool sparse = input.selected != 0;
@@ -6772,7 +6792,9 @@ extern "C" RangeBodyProduct emit_map_range(MapRangeInput input, MapRangeHost hos
 
     requires nonzero(host.scalar.reserve) requires nonzero(host.scalar.commit)
     requires nonzero(host.scalar.position) requires nonzero(host.scalar.publish)
-    requires nonzero(host.scalar.relocation) requires nonzero(host.scalar.call_site)
+    requires nonzero(host.scalar.references.external) requires nonzero(host.scalar.references.defined)
+    requires nonzero(host.scalar.references.print) requires nonzero(host.scalar.references.direct_call)
+    requires nonzero(host.scalar.references.indirect_call)
     requires nonzero(host.scalar.tile.observe) {
     bool packet = input.packet != address();
     u64 bytes = range_frame_bytes(input.data_end, packet && input.selected != 0);
@@ -7187,7 +7209,9 @@ extern "C" RangeBodyProduct emit_custom_range(address emitter, CustomRangeInput 
     requires nonzero(frame.reserve) requires nonzero(frame.publish)
     requires nonzero(scalar.addresses.values.ir.inspect)
  requires nonzero(scalar.reserve) requires nonzero(scalar.commit)
-    requires nonzero(scalar.relocation) requires nonzero(scalar.call_site)
+    requires nonzero(scalar.references.external) requires nonzero(scalar.references.defined)
+    requires nonzero(scalar.references.print) requires nonzero(scalar.references.direct_call)
+    requires nonzero(scalar.references.indirect_call)
     requires nonzero(scalar.tile.observe)
     requires nonzero(scalar.position) requires nonzero(scalar.publish) {
     u64 frame_bytes = range_frame_bytes(input.storage.end, false);

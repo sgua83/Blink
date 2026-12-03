@@ -26,16 +26,14 @@ impl ScalarBodyStatus {
 #[repr(C)]
 struct NativeOperationRange { start: usize, end: usize, nested: u32 }
 
-#[repr(u32)]
-#[allow(dead_code)]
-enum NativeRelocationKind { External, Defined, Print }
-
 #[repr(C)]
-struct NativeRelocationTarget {
-    first: Span,
-    second: Span,
-    kind: NativeRelocationKind,
-    scalar: Scalar,
+#[derive(Clone, Copy)]
+struct NativeReferenceHost {
+    external: unsafe extern "C" fn(Slot, usize, Span, Span),
+    defined: unsafe extern "C" fn(Slot, usize, Span),
+    print: unsafe extern "C" fn(Slot, usize, Scalar),
+    direct_call: unsafe extern "C" fn(Slot, usize),
+    indirect_call: unsafe extern "C" fn(Slot),
 }
 
 #[repr(C)]
@@ -120,8 +118,7 @@ pub(super) struct ScalarHost {
     reserve: unsafe extern "C" fn(Slot, usize) -> NativeCodeBuffer,
     commit: unsafe extern "C" fn(Slot, usize),
     literals: *mut LiteralUses,
-    relocation: unsafe extern "C" fn(Slot, usize, NativeRelocationTarget),
-    call_site: unsafe extern "C" fn(Slot, usize, u32),
+    references: NativeReferenceHost,
     tile: TileBodyHost,
     abi_scalar_offset: u32,
     abi_field_offset: u32,
@@ -142,19 +139,29 @@ fn native_name(name: Span) -> String {
     unsafe { std::str::from_utf8_unchecked(name.as_slice::<u8>()) }.to_owned()
 }
 
-unsafe extern "C" fn scalar_relocation(slot: Slot, offset: usize, target: NativeRelocationTarget) {
-    let target = match target.kind {
-        NativeRelocationKind::External => NativeSymbol::External(crate::ast::ExternalName {
-            library: native_name(target.first), symbol: native_name(target.second),
-        }),
-        NativeRelocationKind::Defined => NativeSymbol::Function(native_name(target.first)),
-        NativeRelocationKind::Print => NativeSymbol::Print(target.scalar),
-    };
+unsafe extern "C" fn publish_external(slot: Slot, offset: usize, library: Span, symbol: Span) {
+    let target = NativeSymbol::External(crate::ast::ExternalName {
+        library: native_name(library), symbol: native_name(symbol),
+    });
     unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
 }
 
-unsafe extern "C" fn scalar_call_site(slot: Slot, offset: usize, direct: u32) {
-    unsafe { emitter(slot) }.calls.push((direct != 0).then_some(offset));
+unsafe extern "C" fn publish_defined(slot: Slot, offset: usize, name: Span) {
+    let target = NativeSymbol::Function(native_name(name));
+    unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
+}
+
+unsafe extern "C" fn publish_print(slot: Slot, offset: usize, scalar: Scalar) {
+    let target = NativeSymbol::Print(scalar);
+    unsafe { emitter(slot) }.relocations.push(Relocation { offset, target });
+}
+
+unsafe extern "C" fn publish_direct_call(slot: Slot, offset: usize) {
+    unsafe { emitter(slot) }.calls.push(Some(offset));
+}
+
+unsafe extern "C" fn publish_indirect_call(slot: Slot) {
+    unsafe { emitter(slot) }.calls.push(None);
 }
 
 unsafe extern "C" fn scalar_position(slot: Slot) -> usize {
@@ -180,8 +187,13 @@ impl ScalarHost {
             reserve: reserve_scalar,
             commit: commit_scalar,
             literals: unsafe { std::ptr::addr_of_mut!((*emitter).literals) },
-            relocation: scalar_relocation,
-            call_site: scalar_call_site,
+            references: NativeReferenceHost {
+                external: publish_external,
+                defined: publish_defined,
+                print: publish_print,
+                direct_call: publish_direct_call,
+                indirect_call: publish_indirect_call,
+            },
             tile: TileBodyHost { reads: e.tile_reads, private_slots: e.frame.private_slots(),
                 stack_end: e.frame.storage.end as u32, observe: observe_parallel },
             abi_scalar_offset: std::mem::offset_of!((Scalar, u32), 0) as u32,
