@@ -528,6 +528,13 @@ DestinationLeaf destination_leaf(UnitSpan path,u64 root,bool literal) on cpu {
     return DestinationLeaf(parent,first,end);
 }
 
+u64 canonical_parent_length(UnitSpan path) on cpu {
+    let prefix=lexical_prefix(path,false);
+    u64 root=prefix.end;
+    if (root<path.length && lexical_separator(unit(path,root),false)) { root+=1u64; }
+    return destination_leaf(path,root,prefix.literal).parent;
+}
+
 OutputDestination destination_failure(u32 status) on cpu {
     NativePath empty=NativePath(address(),address(),0u64,0);
     return OutputDestination(NativePath(address(),address(),0u64,status),empty,0,0);

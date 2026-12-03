@@ -1,12 +1,10 @@
 use crate::syntax;
 use std::{
-    fs::File,
     io,
     ops::Deref,
     os::windows::{
         ffi::OsStrExt,
         process::ExitStatusExt,
-        io::{FromRawHandle, RawHandle},
     },
     path::Path,
     process::ExitStatus,
@@ -34,12 +32,6 @@ impl ProcessOutput {
         self.stderr.check()?;
         Ok(ExitStatus::from_raw(self.exit_code))
     }
-}
-
-#[repr(C)]
-struct HostFileOpen {
-    file: RawHandle,
-    status: u32,
 }
 
 #[repr(C)]
@@ -127,8 +119,6 @@ struct HostArtifact {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.host_file::open_shared_read"]
-    fn open_host_shared_read(path: *const u16, units: usize) -> HostFileOpen;
     #[link_name = "bootstrap.host_file::read_host_file"]
     fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
     #[link_name = "bootstrap.artifact_publish::publish_host_file"]
@@ -227,16 +217,6 @@ pub(crate) fn host_path(path: &Path) -> io::Result<Vec<u16>> {
     }
     units.push(0);
     Ok(units)
-}
-
-pub(crate) fn open_shared_read(path: &Path) -> io::Result<File> {
-    let path = host_path(path)?;
-    let opened = unsafe { open_host_shared_read(path.as_ptr(), path.len() - 1) };
-    if opened.status != 0 {
-        return Err(io::Error::from_raw_os_error(opened.status as i32));
-    }
-    // B transfers one handle from CreateFileW to this File owner.
-    Ok(unsafe { File::from_raw_handle(opened.file) })
 }
 
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {

@@ -50,6 +50,8 @@ CanonicalSource normalized_canonical_source(address path,usize units) on cpu;
 CanonicalName canonical_name(handle file,address output,u32 capacity) on cpu;
 u32 close_canonical_source(handle file) on cpu;
 extern "C" NativePath canonicalize_path(address path,usize units,address scratch,u32 capacity) on cpu;
+// Input is a canonical absolute path. A root has no parent.
+u64 canonical_parent_length(UnitSpan path) on cpu;
 // The writable absolute input and both scratch buffers remain borrowed through
 // result consumption. Nonempty NativePath allocations are released by the caller.
 struct OutputDestination { NativePath directory; NativePath name; u32 case_sensitive; u32 exists; };

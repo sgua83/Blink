@@ -173,7 +173,7 @@ struct Resources {
     #[cfg(feature = "compiler")]
     bootstrap_jobserver: Option<JobserverHandle>,
     #[cfg(all(feature = "installed", feature = "compiler"))]
-    sdk_input: Mutex<Option<crate::object::InstalledSdk>>,
+    sdk_input: Mutex<Option<Arc<crate::object::InstalledSdk>>>,
 }
 
 
@@ -399,13 +399,13 @@ impl Compiler {
     }
     pub fn max_parameter_bytes(&self) -> u32 { self.max_parameter_bytes }
     #[cfg(all(feature = "installed", feature = "compiler"))]
-    pub(crate) fn with_sdk_input<T>(&self, use_root: impl FnOnce(&std::path::Path) -> T) -> io::Result<T> {
+    pub(crate) fn installed_sdk(&self) -> io::Result<Arc<crate::object::InstalledSdk>> {
         let mut input = self.resources.sdk_input.lock().unwrap();
         let sdk = match &mut *input {
             Some(sdk) => sdk,
-            empty => empty.insert(crate::object::InstalledSdk::open()?),
+            empty => empty.insert(Arc::new(crate::object::InstalledSdk::open()?)),
         };
-        Ok(use_root(&sdk.root))
+        Ok(Arc::clone(sdk))
     }
     fn with_lease(&self, lease: CpuLease) -> Worker {
         Worker { permit: Arc::new(Permit {
@@ -460,7 +460,7 @@ pub(crate) fn diagnostic(path: &std::path::Path, error: io::Error) -> crate::ast
 }
 impl Worker {
     pub(crate) fn compiler(&self) -> &Compiler { &self.permit.compiler }
-    #[cfg(feature = "compiler")]
+    #[cfg(all(feature = "compiler", not(feature = "installed")))]
     pub(crate) fn runtime_cargo(
         &self, request: crate::object::RuntimeCargoRequest<'_>,
     ) -> crate::file_bytes::ProcessOutput {

@@ -380,7 +380,7 @@ mod windows_output {
 
     struct Link<'a, 'code> {
         objects: &'a [Selected<LinkSectionBytes<'code>>],
-        sdk: Option<(InstalledSdk, Vec<u16>)>,
+        sdk: Option<InstalledSdk>,
         imports: NativeImports<'a>,
         bytes: Vec<u8>,
         program_files: Vec<u16>,
@@ -458,8 +458,8 @@ mod windows_output {
 
     unsafe extern "C" fn open_sdk(context: *mut c_void) -> PathUnits {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        match InstalledSdk::open().and_then(|sdk| host_path(&sdk.root).map(|path| (sdk, path))) {
-            Ok(sdk) => PathUnits::terminated(&link.sdk.insert(sdk).1),
+        match InstalledSdk::open() {
+            Ok(sdk) => PathUnits::of(link.sdk.insert(sdk).root()),
             Err(error) => {
                 link.error = Err(error.into());
                 PathUnits::absent()

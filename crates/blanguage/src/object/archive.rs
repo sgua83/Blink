@@ -2,29 +2,54 @@
 use super::{Archive, Result};
 use crate::file_bytes::{FileBytes, HostPublishResult, source_read_error};
 use crate::source_path::UnitSpan;
-use std::{marker::PhantomData, path::{Path, PathBuf}, slice, str, sync::atomic::{AtomicU64, Ordering}};
+use std::{marker::PhantomData, slice, str};
+#[cfg(not(feature = "installed"))]
+use std::{path::Path, sync::atomic::{AtomicU64, Ordering}};
 
-pub(crate) struct InstalledSdk {
-    pub(crate) root: PathBuf,
-    _version: std::fs::File,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlinkSdkInput {
+    root: *const u16,
+    units: usize,
+    version: *mut std::ffi::c_void,
 }
+
+#[repr(C)]
+struct BlinkSdkOpen { sdk: BlinkSdkInput, status: u32, missing_root: u32 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.host_sdk::open_installed_blink_sdk"]
+    fn open_installed_blink_sdk() -> BlinkSdkOpen;
+    #[link_name = "bootstrap.host_sdk::release_installed_blink_sdk"]
+    fn release_installed_blink_sdk(sdk: BlinkSdkInput);
+}
+
+pub(crate) struct InstalledSdk(BlinkSdkInput);
+
+// The UTF-16 root is read-only. B closes the shared file after the last owner.
+unsafe impl Send for InstalledSdk {}
+unsafe impl Sync for InstalledSdk {}
 
 impl InstalledSdk {
     pub(crate) fn open() -> std::io::Result<Self> {
-        let executable = std::env::current_exe()?.canonicalize()?;
-        let root = executable.parent().and_then(Path::parent).ok_or_else(||
-            std::io::Error::new(std::io::ErrorKind::NotFound, "没有找到安装工具所属的 SDK 根"))?;
-        let version = crate::file_bytes::open_shared_read(&root.join("VERSION"))?;
-        Ok(Self { root: root.to_path_buf(), _version: version })
+        let opened = unsafe { open_installed_blink_sdk() };
+        if opened.missing_root != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "没有找到安装工具所属的 SDK 根"));
+        }
+        if opened.status != 0 { return Err(std::io::Error::from_raw_os_error(opened.status as i32)); }
+        Ok(Self(opened.sdk))
+    }
+
+    pub(crate) fn root(&self) -> &[u16] {
+        unsafe { slice::from_raw_parts(self.0.root, self.0.units) }
     }
 }
 
-fn sdk_root(_worker: &crate::compiler::Worker) -> std::io::Result<PathBuf> {
-    #[cfg(feature = "installed")]
-    { _worker.compiler().with_sdk_input(Path::to_path_buf) }
-    #[cfg(not(feature = "installed"))]
-    { Ok(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().into()) }
+impl Drop for InstalledSdk {
+    fn drop(&mut self) { unsafe { release_installed_blink_sdk(self.0); } }
 }
+
+#[cfg(not(feature = "installed"))]
 fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
@@ -95,11 +120,13 @@ struct RuntimeCargoReportHost {
 }
 
 unsafe extern "C" {
+    #[cfg(not(feature = "installed"))]
     #[link_name = "bootstrap.runtime_report::finish_runtime_cargo"]
     fn finish_runtime_cargo(
         succeeded: u32, stdout: ReportPart<'_>, stderr: ReportPart<'_>, cache: ReportPart<'_>,
         workspace: UnitSpan, host: RuntimeCargoReportHost, identity: &mut [u8; 32],
     ) -> RuntimeArchiveDelivery;
+    #[cfg(feature = "installed")]
     #[link_name = "bootstrap.runtime_report::read_installed_runtime"]
     fn read_installed_runtime(
         root: UnitSpan, host: RuntimeCargoReportHost, identity: &mut [u8; 32],
@@ -159,6 +186,7 @@ fn native_libraries(
     Ok(RuntimeLibraries { names: output.names, identity })
 }
 
+#[cfg(not(feature = "installed"))]
 #[repr(C)]
 pub(crate) struct RuntimeCargoRequest<'a> {
     directory: UnitSpan,
@@ -167,6 +195,7 @@ pub(crate) struct RuntimeCargoRequest<'a> {
     value_archive: ReportPart<'a>,
 }
 
+#[cfg(not(feature = "installed"))]
 fn development_runtime(
     sdk: &Path,
     cache: &Path,
@@ -196,16 +225,18 @@ fn development_runtime(
     })
 }
 
+#[cfg(feature = "installed")]
 pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<RuntimeLibraries> {
-    let sdk = sdk_root(worker)?;
-    if cfg!(feature = "installed") {
-        let root = crate::file_bytes::host_path(&sdk)?;
-        let root = UnitSpan::of(&root[..root.len()-1]);
-        return native_libraries(|report, identity| {
-            let result = unsafe { read_installed_runtime(root, report.host(), identity) };
-            result.into_result(report)
-        });
-    }
+    let sdk = worker.compiler().installed_sdk()?;
+    native_libraries(|report, identity| {
+        let result = unsafe { read_installed_runtime(UnitSpan::of(sdk.root()), report.host(), identity) };
+        result.into_result(report)
+    })
+}
+
+#[cfg(not(feature = "installed"))]
+pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<RuntimeLibraries> {
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let sdk_target = sdk.join("target");
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
@@ -214,7 +245,7 @@ pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<Runt
     std::fs::create_dir_all(&workspaces)?;
     let build = workspaces.join(id);
     std::fs::create_dir(&build)?;
-    let result = development_runtime(&sdk, &sdk_target.join("dll"), &build, worker);
+    let result = development_runtime(sdk, &sdk_target.join("dll"), &build, worker);
     finish(result, std::fs::remove_dir_all(build).map_err(Into::into))
 }
 

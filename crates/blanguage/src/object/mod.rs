@@ -10,7 +10,9 @@ pub(crate) mod stack;
 pub(crate) use coff::Reader as ObjectReader;
 pub(crate) use coff::ReadBuild as CoffBuildInputs;
 pub(crate) use coff::facts::Layout as CodeLayout;
-pub(crate) use archive::{compile as compile_archive, encode_dll_entry, runtime_libraries, EntryArchive, RuntimeCargoRequest, RuntimeLibraries};
+pub(crate) use archive::{compile as compile_archive, encode_dll_entry, runtime_libraries, EntryArchive, RuntimeLibraries};
+#[cfg(not(feature = "installed"))]
+pub(crate) use archive::RuntimeCargoRequest;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) use archive::InstalledSdk;
 use crate::native::{NativeCode, NativeSymbol};
