@@ -39,12 +39,18 @@ fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
 struct ReportPart<'a> {
     data: *const u8,
     length: usize,
-    text: PhantomData<&'a str>,
+    text: PhantomData<&'a [u8]>,
 }
 
 impl<'a> From<&'a str> for ReportPart<'a> {
     fn from(text: &'a str) -> Self {
-        Self { data: text.as_ptr(), length: text.len(), text: PhantomData }
+        text.as_bytes().into()
+    }
+}
+
+impl<'a> From<&'a [u8]> for ReportPart<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self { data: bytes.as_ptr(), length: bytes.len(), text: PhantomData }
     }
 }
 
@@ -52,6 +58,7 @@ impl<'a> From<&'a str> for ReportPart<'a> {
 #[allow(dead_code)] // Returned by the Blink archive owner.
 enum RuntimeArchiveStatus {
     Ready, InvalidJson, Filenames, Multiple, Missing, MissingLibraries, System, Read, Publish,
+    CargoFailed, InvalidText,
 }
 
 #[repr(C)]
@@ -63,7 +70,7 @@ struct RuntimeArchiveDelivery {
 }
 
 impl RuntimeArchiveDelivery {
-    fn into_result(self) -> Result<()> {
+    fn into_result(self, output: &mut RuntimeReportOutput) -> Result<()> {
         match self.status {
             RuntimeArchiveStatus::Ready => Ok(()),
             RuntimeArchiveStatus::InvalidJson => Err("Cargo 返回的执行库构建报告不是有效的 JSON".into()),
@@ -74,17 +81,27 @@ impl RuntimeArchiveDelivery {
             RuntimeArchiveStatus::System => Err(std::io::Error::from_raw_os_error(self.system as i32).into()),
             RuntimeArchiveStatus::Read => Err(source_read_error(self.read).into()),
             RuntimeArchiveStatus::Publish => self.publication.into_result(None).map_err(Into::into),
+            RuntimeArchiveStatus::CargoFailed => Err(std::mem::take(&mut output.diagnostic).into()),
+            RuntimeArchiveStatus::InvalidText => Err(output.invalid_text.take().unwrap().into()),
         }
     }
 }
 
 type LibraryEmitter = unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>);
 
+#[repr(C)]
+struct RuntimeCargoReportHost {
+    context: *mut std::ffi::c_void,
+    library: LibraryEmitter,
+    validate: unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>) -> u32,
+    diagnostic: LibraryEmitter,
+}
+
 unsafe extern "C" {
-    #[link_name = "bootstrap.runtime_report::deliver_runtime_archive"]
-    fn deliver_runtime_archive(
-        stdout: ReportPart<'_>, stderr: ReportPart<'_>, cache: ReportPart<'_>, workspace: UnitSpan,
-        context: *mut std::ffi::c_void, emit: LibraryEmitter, identity: &mut [u8; 32],
+    #[link_name = "bootstrap.runtime_report::finish_runtime_cargo"]
+    fn finish_runtime_cargo(
+        succeeded: u32, stdout: ReportPart<'_>, stderr: ReportPart<'_>, cache: ReportPart<'_>,
+        workspace: UnitSpan, host: RuntimeCargoReportHost, identity: &mut [u8; 32],
     ) -> RuntimeArchiveDelivery;
     #[link_name = "bootstrap.runtime_report::collect_runtime_libraries"]
     fn collect_runtime_libraries(
@@ -98,19 +115,52 @@ pub(crate) struct RuntimeLibraries {
     pub(crate) identity: [u8; 32],
 }
 
-fn native_libraries(
-    collect: impl FnOnce(*mut std::ffi::c_void, LibraryEmitter, &mut [u8; 32]) -> Result<()>,
-) -> Result<RuntimeLibraries> {
-    unsafe extern "C" fn emit(context: *mut std::ffi::c_void, word: ReportPart<'_>) {
-        // This span is borrowed from a validated report, manifest, or archive path.
-        let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(word.data, word.length)) };
-        unsafe { &mut *context.cast::<Vec<String>>() }.push(text.to_owned());
+#[derive(Default)]
+struct RuntimeReportOutput {
+    names: Vec<String>,
+    diagnostic: String,
+    invalid_text: Option<str::Utf8Error>,
+}
+
+impl RuntimeReportOutput {
+    fn context(&mut self) -> *mut std::ffi::c_void { std::ptr::from_mut(self).cast() }
+
+    fn host(&mut self) -> RuntimeCargoReportHost {
+        RuntimeCargoReportHost {
+            context: self.context(), library: Self::library, validate: Self::validate, diagnostic: Self::diagnostic,
+        }
     }
 
-    let mut names = Vec::new();
+    unsafe extern "C" fn library(context: *mut std::ffi::c_void, word: ReportPart<'_>) {
+        // The report validates input before delivering library names.
+        let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(word.data, word.length)) };
+        unsafe { &mut *context.cast::<Self>() }.names.push(text.to_owned());
+    }
+
+    unsafe extern "C" fn validate(context: *mut std::ffi::c_void, text: ReportPart<'_>) -> u32 {
+        let bytes = unsafe { slice::from_raw_parts(text.data, text.length) };
+        match str::from_utf8(bytes) {
+            Ok(_) => 1,
+            Err(error) => {
+                unsafe { &mut *context.cast::<Self>() }.invalid_text = Some(error);
+                0
+            }
+        }
+    }
+
+    unsafe extern "C" fn diagnostic(context: *mut std::ffi::c_void, text: ReportPart<'_>) {
+        let bytes = unsafe { slice::from_raw_parts(text.data, text.length) };
+        unsafe { &mut *context.cast::<Self>() }.diagnostic.push_str(&String::from_utf8_lossy(bytes));
+    }
+}
+
+fn native_libraries(
+    collect: impl FnOnce(&mut RuntimeReportOutput, &mut [u8; 32]) -> Result<()>,
+) -> Result<RuntimeLibraries> {
+    let mut output = RuntimeReportOutput::default();
     let mut identity = [0; 32];
-    collect(std::ptr::from_mut(&mut names).cast(), emit, &mut identity)?;
-    Ok(RuntimeLibraries { names, identity })
+    collect(&mut output, &mut identity)?;
+    Ok(RuntimeLibraries { names: output.names, identity })
 }
 
 #[repr(C)]
@@ -142,17 +192,12 @@ fn development_runtime(
         value_archive,
     });
     let status = output.checked_status()?;
-    let stderr = std::str::from_utf8(&output.stderr)?;
-    if !status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let messages = stdout.split_inclusive('\n').filter(|line| !line.starts_with('{')).collect::<String>();
-        return Err(format!("执行库编译失败：\n{messages}{stderr}").into());
-    }
-    let stdout = std::str::from_utf8(&output.stdout)?;
-    native_libraries(|context, emit, identity| unsafe {
-        deliver_runtime_archive(stdout.into(), stderr.into(), cache_directory.into(), workspace,
-            context, emit, identity)
-    }.into_result())
+    native_libraries(|report, identity| {
+        let result = unsafe { finish_runtime_cargo(u32::from(status.success()),
+            (&output.stdout[..]).into(), (&output.stderr[..]).into(), cache_directory.into(),
+            workspace, report.host(), identity) };
+        result.into_result(report)
+    })
 }
 
 pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<RuntimeLibraries> {
@@ -160,8 +205,9 @@ pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<Runt
     if cfg!(feature = "installed") {
         let text = FileBytes::read_path(&sdk.join(SDK_RUNTIME).join("native-static-libs.txt"))?;
         let text = str::from_utf8(&text)?;
-        return native_libraries(|context, emit, identity| {
-            unsafe { collect_runtime_libraries("".into(), text.into(), context, emit, identity); }
+        return native_libraries(|report, identity| {
+            unsafe { collect_runtime_libraries("".into(), text.into(),
+                report.context(), RuntimeReportOutput::library, identity); }
             Ok(())
         });
     }

@@ -584,7 +584,7 @@ RuntimeArchiveDelivery publish_runtime_archive(UnitSpan destination,ReportPart c
     return RuntimeArchiveDelivery(RuntimeArchiveStatus::Publish,0,StorageError(0,0),published);
 }
 
-extern "C" RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stderr,
+RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stderr,
     ReportPart cache,UnitSpan workspace,address context,cfn<void,address,ReportPart> emit,
     address identity) on cpu requires nonzero(emit) {
     let dependencies = runtime_native_libraries(stderr);
@@ -619,4 +619,26 @@ extern "C" RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,Repo
         collect_runtime_libraries(name,dependencies,context,emit,identity);
     }
     return result;
+}
+
+extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart stdout,ReportPart stderr,
+    ReportPart cache,UnitSpan workspace,RuntimeCargoReportHost host,address identity) on cpu
+    requires nonzero(host.library) requires nonzero(host.validate) requires nonzero(host.diagnostic) {
+    if (host.validate(host.context,stderr) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
+    if (succeeded != 0) {
+        if (host.validate(host.context,stdout) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
+        return deliver_runtime_archive(stdout,stderr,cache,workspace,host.context,host.library,identity);
+    }
+
+    array<u8,25> heading = "执行库编译失败：\n";
+    host.diagnostic(host.context,ReportPart(address_of(heading[0]),25u64));
+    usize start = 0u64;
+    while (start < stdout.bytes) {
+        let end = report_line_end(stdout,start);
+        let next = end == stdout.bytes ? end : end+1u64;
+        if (report_byte(stdout,start) != 123) { host.diagnostic(host.context,report_part(stdout,start,next)); }
+        start = next;
+    }
+    host.diagnostic(host.context,stderr);
+    return runtime_delivery(RuntimeArchiveStatus::CargoFailed,0);
 }
