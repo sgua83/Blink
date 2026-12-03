@@ -47,7 +47,7 @@ unsafe extern "C" fn forget(output:*mut c_void,index:u64,count:u64){unsafe{(&mut
 fn variant_value(value:&Value,ty:&Ty,offset:u32)->Value{
  let mut output=VariantProjection{value,components:Vec::new(),proof:None};
  unsafe{project_variant(ptr::from_ref(&value.ty).cast(),ptr::from_ref(ty).cast(),offset,ptr::from_mut(&mut output).cast(),VariantHost{count:component_count,component,select,proof:project_proof,selected,forget})};
- Value{ty:ty.clone(),regs:output.components.iter().map(|i|value.regs[*i]).collect(),proof:unsafe{output.proof.take().unwrap_unchecked()},uniform:value.uniform,literal:false,constant:None}
+ Value{ty:ty.clone(),regs:crate::check::array::project_slots(&value.regs,&output.components),proof:unsafe{output.proof.take().unwrap_unchecked()},uniform:value.uniform,literal:false,constant:None}
 }
 pub(in crate::check) fn dataset_storage_type(data:&Data)->Ty{
  let layout=unsafe{dataset_layout(data.root.ty.size,data.root.ty.align,data.length.ty.size,data.length.ty.align)};

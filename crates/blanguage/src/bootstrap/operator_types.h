@@ -166,6 +166,13 @@ extern "C" u32 project_place_words(PlaceComponents components, PlaceWordInput in
 extern "C" u32 project_place_slots(PlaceComponents components, PlaceWordInput input, address output) on cpu;
 extern "C" u32 project_indexed_place(PlaceComponents components, PlaceWordInput input, address output,
     PlacePositionProjection positions) on cpu requires nonzero(positions.emit);
+struct ValueComponentOutput { PlaceWordInput source; address output; };
+struct ValueComponentColumns {
+    ValueComponentOutput registers;
+    ValueComponentOutput constants;
+    ValueComponentOutput root;
+};
+extern "C" u32 project_value_components(PlaceComponents components, ValueComponentColumns columns) on cpu;
 
 enum DatasetAddressOrigin:u32 { Root=0; Offset=1; Layout=2; Write=3; Field=4; BorrowStride=5; };
 enum DatasetAddressOp:u32 { Constant32=0; Constant64=1; Cast32=2; Cast64=3; ShiftLeft=4; ShiftRight=5; Or=6; Multiply=7; Add=8; Add32=9; };

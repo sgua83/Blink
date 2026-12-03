@@ -1920,3 +1920,26 @@ extern "C" u32 project_indexed_place(PlaceComponents components, PlaceWordInput 
     }
     return 1;
 }
+
+extern "C" u32 project_value_components(PlaceComponents components, ValueComponentColumns columns) on cpu {
+    let constants = columns.constants.source.words != address();
+    let root = columns.root.source.words != address();
+    let capacity = columns.registers.source.count;
+    let constant_count = constants ? columns.constants.source.count : capacity;
+    let root_count = root ? columns.root.source.count : capacity;
+    let limit = min(capacity,min(constant_count,root_count));
+    usize ordinal = 0u64;
+    while (ordinal < components.count) {
+        let component = place_component(components,ordinal);
+        if (component >= limit) { return 0; }
+        copy_place_component<usize>(columns.registers.output,ordinal,columns.registers.source.words,component);
+        if (constants) {
+            copy_place_component<u64>(columns.constants.output,ordinal,columns.constants.source.words,component);
+        }
+        if (root) {
+            copy_place_component<usize>(columns.root.output,ordinal,columns.root.source.words,component);
+        }
+        ordinal += 1u64;
+    }
+    return 1;
+}

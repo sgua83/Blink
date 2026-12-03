@@ -35,9 +35,7 @@ impl Builder<'_> {
         self.component_value(value,ty,&components)
     }
     pub(super) fn component_value(&self,value:&Value,ty:&Ty,components:&[usize])->Value {
-        Value {ty:ty.clone(),regs:components.iter().map(|i|value.regs[*i]).collect(),
-            proof:value.projected_proof(components),uniform:value.uniform,literal:false,
-            constant:value.constant.as_ref().map(|v|components.iter().map(|i|v[*i]).collect())}
+        value.project_components(ty.clone(),components,None).0
     }
     pub(super) fn unpack_record(&self, owner: &OwnedValue, index: usize) -> Returned {
         let (offset, ty) = owner.value.ty.aggregate_part(index);

@@ -280,18 +280,9 @@ fn select_value<'a>(
                 code: "B225",
                 message: format!("约束字段 {}：{}", path.text, error.message),
             })?;
-        components = indices.iter().map(|i| components[*i]).collect();
-        value = Value {
-            proof: value.projected_proof(&indices),
-            literal: false,
-            ty,
-            regs: indices.iter().map(|i| value.regs[*i]).collect(),
-            uniform: value.uniform,
-            constant: value
-                .constant
-                .as_ref()
-                .map(|v| indices.iter().map(|i| v[*i]).collect()),
-        };
+        let (projected,original) = value.project_components(ty,&indices,Some(&components));
+        components = original.unwrap();
+        value = projected;
     }
     Ok(Selection {
         root: path.root().into(),components,value,element_paths:Vec::new(),scope:None,

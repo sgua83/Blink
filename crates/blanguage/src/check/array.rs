@@ -28,6 +28,26 @@ struct PlacePositionProjection {
     emit: unsafe extern "C" fn(*mut c_void, usize, ProjectedPosition),
 }
 
+#[repr(C)]
+struct ValueComponentOutput { source: PlaceWordInput, output: *mut c_void }
+
+impl ValueComponentOutput {
+    fn new<T>(source: &[T], output: &mut Vec<T>) -> Self {
+        Self { source:PlaceWordInput::new(source),output:output.as_mut_ptr().cast() }
+    }
+
+    const ABSENT: Self = Self {
+        source:PlaceWordInput { words:std::ptr::null(),count:0 }, output:std::ptr::null_mut(),
+    };
+}
+
+#[repr(C)]
+struct ValueComponentColumns {
+    registers: ValueComponentOutput,
+    constants: ValueComponentOutput,
+    root: ValueComponentOutput,
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.operator_types::project_place_words"]
     fn b_project_place_words(components: PlaceComponents, input: PlaceWordInput, output: *mut u32) -> u32;
@@ -37,6 +57,8 @@ unsafe extern "C" {
     fn b_project_indexed_place(
         components: PlaceComponents, input: PlaceWordInput, output: *mut u32, positions: PlacePositionProjection,
     ) -> u32;
+    #[link_name = "bootstrap.operator_types::project_value_components"]
+    fn b_project_value_components(components: PlaceComponents, columns: ValueComponentColumns) -> u32;
 }
 
 fn project_words(words: &[u32], components: &[usize]) -> Vec<u32> {
@@ -49,12 +71,12 @@ fn project_words(words: &[u32], components: &[usize]) -> Vec<u32> {
     output
 }
 
-fn project_slots(slots: &[usize], components: &[usize]) -> Vec<usize> {
+pub(super) fn project_slots(slots: &[usize], components: &[usize]) -> Vec<usize> {
     let mut output = Vec::with_capacity(components.len());
     let valid = unsafe {
         b_project_place_slots(PlaceComponents::new(components),PlaceWordInput::new(slots),output.as_mut_ptr())
     };
-    assert_ne!(valid,0,"component lies outside the original local slots");
+    assert_ne!(valid,0,"component lies outside the original slots");
     unsafe { output.set_len(components.len()); }
     output
 }
@@ -98,6 +120,34 @@ fn project_indexed(
     assert_ne!(valid,0,"component lies outside the original indexed place");
     unsafe { output.set_len(count); }
     (output,projection.projected_locations,projection.projected_initialization)
+}
+
+impl Value {
+    pub(super) fn project_components(
+        &self, ty: Ty, components: &[usize], root: Option<&[usize]>,
+    ) -> (Value,Option<Vec<usize>>) {
+        let count = components.len();
+        let mut regs = Vec::with_capacity(count);
+        let mut constants = self.constant.as_deref().map(|input| (input,Vec::with_capacity(count)));
+        let mut roots = root.map(|input| (input,Vec::with_capacity(count)));
+        let columns = ValueComponentColumns {
+            registers: ValueComponentOutput::new(&self.regs,&mut regs),
+            constants: constants.as_mut().map_or(ValueComponentOutput::ABSENT,
+                |(input,output)| ValueComponentOutput::new(input,output)),
+            root: roots.as_mut().map_or(ValueComponentOutput::ABSENT,
+                |(input,output)| ValueComponentOutput::new(input,output)),
+        };
+        let valid = unsafe { b_project_value_components(PlaceComponents::new(components),columns) };
+        assert_ne!(valid,0,"component lies outside the original value");
+        unsafe {
+            regs.set_len(count);
+            if let Some((_,values)) = &mut constants { values.set_len(count); }
+            if let Some((_,indices)) = &mut roots { indices.set_len(count); }
+        }
+        let value = Value { ty, regs, proof:self.projected_proof(components),uniform:self.uniform,
+            literal:false,constant:constants.map(|(_,values)| values) };
+        (value,roots.map(|(_,indices)| indices))
+    }
 }
 
 impl Place {
@@ -747,14 +797,9 @@ impl Builder<'_> {
         match projection.kind {
             FixedProjectionKind::Components => {
                 let components: Vec<_> = (projection.first..projection.end).collect();
-                Ok(Some(Value {
-                    proof: value.projected_proof(&components),
-                    literal: false,
-                    ty,
-                    regs: components.iter().map(|i| value.regs[*i]).collect(),
-                    uniform: projection.uniform != 0,
-                    constant: value.constant.map(|b| components.iter().map(|i| b[*i]).collect()),
-                }))
+                let (mut projected,_) = value.project_components(ty,&components,None);
+                projected.uniform = projection.uniform != 0;
+                Ok(Some(projected))
             }
             FixedProjectionKind::Vector => {
                 let proof = bounds::Proof::capture(&value);
