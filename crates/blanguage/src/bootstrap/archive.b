@@ -229,12 +229,15 @@ struct ArchiveReadNumber {u64 value;bool valid;};
 u32 read_byte(address bytes,u64 at) on cpu {
     return u32(unsafe_position<u8>(unsafe_address(address_bits(bytes)+at)));
 }
-extern "C" bool has_signature(address bytes, u64 length) on cpu {
-    if (length < 8u64) { return false; }
+bool matches_signature(address bytes) on cpu {
     for (index in 0..8) {
         if (read_byte(bytes, u64(index)) != signature_byte(u64(index))) { return false; }
     }
     return true;
+}
+
+extern "C" bool has_signature(address bytes, u64 length) on cpu {
+    return length >= 8u64 && matches_signature(bytes);
 }
 
 u32 read_word(address bytes,u64 at) on cpu {
@@ -458,8 +461,9 @@ ArchiveReadLayout invalid_read(u32 error,u64 at) on cpu {
     ArchiveRange empty=ArchiveRange(0u64,0u64);
     return ArchiveReadLayout(empty,empty,0u64,0u64,0u64,0,0,ArchiveReadResult(error,at));
 }
-ArchiveReadLayout inspect(address bytes,u64 length) on cpu {
+ArchiveReadLayout inspect(address bytes,u64 length,bool recognized) on cpu {
     if(length<8u64){return invalid_read(1,0u64);}
+    if(!recognized && !matches_signature(bytes)){return invalid_read(13,0u64);}
     u64 at=8u64;
     u32 links=0;
     u64 member_count=0u64;
@@ -491,15 +495,15 @@ ArchiveReadLayout inspect(address bytes,u64 length) on cpu {
 extern "C" ArchiveReadResult visit_members(address bytes,u64 length,address name_context,
     cfn<u32,address,ArchiveRange> validate,address member_context,
     cfn<void,address,ArchiveRange,ArchiveRange> emit) on cpu requires nonzero(validate) requires nonzero(emit) {
-    ArchiveReadLayout layout=inspect(bytes,length);
+    ArchiveReadLayout layout=inspect(bytes,length,true);
     if(layout.result.error!=0){return layout.result;}
     return read_entries(bytes,length,layout,unsafe_address(0u64),name_context,validate,member_context,emit);
 }
 
-extern "C" ArchiveLoad load(address bytes,u64 length,address context,
+extern "C" ArchiveLoad load(address bytes,u64 length,bool recognized,address context,
     cfn<u32,address,ArchiveRange> validate) on cpu requires nonzero(validate) {
     address empty=unsafe_address(0u64);
-    ArchiveReadLayout layout=inspect(bytes,length);
+    ArchiveReadLayout layout=inspect(bytes,length,recognized);
     if(layout.result.error!=0){return ArchiveLoad(empty,layout.result);}
     u64 symbol_offset=directory_member_offset(layout.member_count);
     address library=malloc(symbol_offset+u64(layout.symbol_entries)*size_of<ArchiveSymbol>());

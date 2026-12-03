@@ -268,7 +268,7 @@ struct ArchiveReadMember { name: ArchiveRange, body: ArchiveRange }
 #[derive(Clone, Copy)]
 enum ArchiveReadError {
     None, Truncated, Header, Decimal, MissingDirectory, ZeroIndex,
-    IndexRange, StringOffset, UnterminatedString, UnterminatedName, MemberOffset, Receiver, Allocation,
+    IndexRange, StringOffset, UnterminatedString, UnterminatedName, MemberOffset, Receiver, Allocation, Signature,
 }
 #[repr(C)]
 struct ArchiveReadResult { error: ArchiveReadError, at: usize }
@@ -281,7 +281,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.archive::has_signature"]
     fn archive_has_signature(bytes: *const u8, length: usize) -> bool;
     #[link_name = "bootstrap.archive::load"]
-    fn archive_load(bytes: *const u8, length: usize, context: *mut std::ffi::c_void,
+    fn archive_load(bytes: *const u8, length: usize, recognized: bool, context: *mut std::ffi::c_void,
         validate: unsafe extern "C" fn(*mut std::ffi::c_void, ArchiveRange) -> u32) -> ArchiveLoad;
     #[link_name = "bootstrap.archive::visit_members"]
     fn archive_visit_members(bytes: *const u8, length: usize, name_context: *mut std::ffi::c_void,
@@ -330,6 +330,7 @@ fn archive_read_result(result: ArchiveReadResult) -> Result<()> {
         ArchiveReadError::UnterminatedName => "静态库成员名未终止",
         ArchiveReadError::MemberOffset => "静态库成员偏移超出 COFF 格式",
         ArchiveReadError::Receiver => "静态库输出接收失败",
+        ArchiveReadError::Signature => "COFF 静态库签名错误",
         ArchiveReadError::Allocation => return Err("静态库目录内存分配失败".into()),
     };
     Err(format!("{message}（归档字节偏移 {}）",result.at).into())
@@ -340,8 +341,11 @@ impl Library {
     }
     fn decode(bytes: ObjectBytes, native: bool) -> Result<Self> {
         let mut names = ArchiveNames { bytes: &bytes, error: None };
+        // File input passed archive classification. The embedded range arrives from its COFF section.
+        let recognized = !native;
         let result = unsafe {
-            archive_load(bytes.as_ptr(), bytes.len(), (&mut names as *mut ArchiveNames<'_>).cast(), validate_name)
+            archive_load(bytes.as_ptr(), bytes.len(), recognized,
+                (&mut names as *mut ArchiveNames<'_>).cast(), validate_name)
         };
         if let Some(error) = names.error { return Err(error.into()); }
         archive_read_result(result.read)?;

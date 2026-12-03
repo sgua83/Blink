@@ -30,7 +30,8 @@ extern "C" ArchiveReadResult visit_members(address bytes, u64 length, address na
 // A successful load transfers the directory. Its ranges borrow the original
 // archive until library_destroy. validate checks only the UTF-8 name range.
 struct ArchiveLoad { address library; ArchiveReadResult read; };
-extern "C" ArchiveLoad load(address bytes, u64 length, address context,
+// recognized is true after has_signature accepted this same archive.
+extern "C" ArchiveLoad load(address bytes, u64 length, bool recognized, address context,
     cfn<u32,address,ArchiveRange> validate) on cpu requires nonzero(validate);
 
 struct ArchiveMemberState {ArchiveReadMember member;u32 available;};
