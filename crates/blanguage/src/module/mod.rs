@@ -103,7 +103,7 @@ impl ModuleContract {
             functions: &code.functions,
             imports: &self.imports,
             resources: code.resources.as_ref(),
-        }.compile(worker, None)
+        }.compile(worker, None).map(|(object, _)| object)
     }
 }
 

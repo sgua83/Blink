@@ -193,6 +193,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["path_core", "ast_storage", "coff", "bindings", "names", "metadata"]
                 }
+                "runtime_report" => &["ast_storage", "build_digest"],
                 "metadata_read" => &["coff_read"],
                 "native_import" => &["coff"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
@@ -354,6 +355,7 @@ const MODULES: &[&str] = &[
     "static_uses",
     "native_select",
     "host_sdk",
+    "runtime_report",
     "msvc_link",
     "module_load",
     "ir_dataflow",

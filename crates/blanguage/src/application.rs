@@ -37,10 +37,12 @@ impl Application {
         &self.name
     }
     pub fn compile(&self) -> Result<Object, Box<dyn std::error::Error>> {
-        self.compiler.execute(|worker| self.compile_in(worker, None).map_err(|error| error.to_string()))
+        self.compiler.execute(|worker| self.compile_in(worker, None).map(|(object, _)| object).map_err(|error| error.to_string()))
             .map_err(|error| std::io::Error::other(error.to_string()).into())
     }
-    pub(crate) fn compile_in(&self, worker: &crate::compiler::Worker, libraries: Option<Vec<String>>) -> Result<Object, Box<dyn std::error::Error>> {
+    pub(crate) fn compile_in(
+        &self, worker: &crate::compiler::Worker, libraries: Option<object::RuntimeLibraries>,
+    ) -> object::Result<(Object, Option<[u8; 32]>)> {
         Unit {
             name: &self.name,
             kind: UnitKind::Application(&self.body),
@@ -73,8 +75,8 @@ pub(crate) struct Unit<'a> {
 
 impl Unit<'_> {
     pub(crate) fn compile(
-        self, worker: &crate::compiler::Worker, libraries: Option<Vec<String>>,
-    ) -> object::Result<Object> {
+        self, worker: &crate::compiler::Worker, libraries: Option<object::RuntimeLibraries>,
+    ) -> object::Result<(Object, Option<[u8; 32]>)> {
         let mut body = match &self.kind {
             UnitKind::Application(body) => Some(Cow::Borrowed(*body)),
             UnitKind::Module { .. } => None,
@@ -112,7 +114,10 @@ impl Unit<'_> {
             ),
         };
         symbols.extend(emitted.factory_symbols());
-        let (archive, factory) = compiled_resources.unzip();
+        let (archive, factory, native) = match compiled_resources {
+            Some((archive, factory, native)) => (Some(archive), Some(factory), native),
+            None => (None, None, None),
+        };
         let mut object = Object {
             name: self.name.into(), kind, sections: emitted.sections, stack: emitted.stack,
             symbols, imports: self.imports.clone(), archive,
@@ -120,7 +125,7 @@ impl Unit<'_> {
         if let Some(factory) = factory {
             factory.emit(&mut object, emitted.factory_entries);
         }
-        Ok(object)
+        Ok((object, native))
     }
 }
 
@@ -143,8 +148,8 @@ fn compile_resources(
     task_types: &[Ty],
     root: bool,
     worker: &crate::compiler::Worker,
-    libraries: Option<Vec<String>>,
-) -> Result<(Option<(object::Archive, factory::ResourceFactory)>, Vec<(String, native::NativeCode)>), Box<dyn std::error::Error>> {
+    libraries: Option<object::RuntimeLibraries>,
+) -> object::Result<(Option<(object::Archive, factory::ResourceFactory, Option<[u8; 32]>)>, Vec<(String, native::NativeCode)>)> {
     Ok(if let Some(resources) = resources {
         let mut code = Vec::new();
         let image = crate::resource::compile_linked(resources, task_types, worker, |entry| {
@@ -158,8 +163,8 @@ fn compile_resources(
             prefix.to_owned(), types, u32::try_from(resources.programs.len())?, image, None,
         );
         exports.push(factory.symbol().to_owned());
-        let archive = object::compile_archive(entry, exports, root, worker, libraries)?;
-        (Some((archive, factory)), code)
+        let (archive, native) = object::compile_archive(entry, exports, root, worker, libraries)?;
+        (Some((archive, factory, native)), code)
     } else {
         (None, Vec::new())
     })

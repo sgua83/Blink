@@ -159,7 +159,6 @@ pub(super) fn prepare_importing(
     };
     let source = identity::sources(&path, &root, selection,
         worker.compiler().max_parameter_bytes(), &world, &module, matches!(kind, ObjectKind::Module(_)))?;
-    let runtime = !matches!(kind, ObjectKind::Module(_));
     let (prepared, _) = produce(
         &artifact, output.replace_existing, None,
         |libraries| {
@@ -170,7 +169,7 @@ pub(super) fn prepare_importing(
             let inputs = reader.reuse_inputs().map_err(error)?;
             if !stored.matches_object(definitions, imported, inputs.imports(), || {
                 let actual = crate::object::runtime_libraries(worker).map_err(error)?;
-                let digest = crate::object::runtime_fingerprint(&actual);
+                let digest = actual.identity;
                 *libraries = Some(actual);
                 Ok(digest)
             })? {
@@ -182,7 +181,7 @@ pub(super) fn prepare_importing(
             }))
         },
         |libraries| {
-            let object = match kind {
+            let (object, native) = match kind {
                 ObjectKind::Module(_) => {
                     let module = unsafe { world.run(crate::check::compile_native_module(&world, &module, requests, imported)) }?;
                     let direct = world.build_declarations.as_ref().unwrap().borrow();
@@ -211,8 +210,6 @@ pub(super) fn prepare_importing(
                     crate::dll::compile_in(worker, program, prefix, libraries.take()).map_err(error)?
                 }
             };
-            let native = object.archive.as_ref().filter(|_| runtime)
-                .map(|archive| crate::object::runtime_fingerprint(&archive.libraries));
             let direct = world.build_declarations.as_ref().unwrap().borrow();
             let declarations = super::used_declarations(&world, &direct);
             let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
