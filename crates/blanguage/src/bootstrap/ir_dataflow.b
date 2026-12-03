@@ -2000,18 +2000,24 @@ u32 float_operation_remaining(View operation,u32 requested,RegisterHost host) on
 }
 
 CodeRequirements stage_code_requirements<const Queries:u32>(
- Node operation,Span code,Span registers,RegisterHost host,CodeRequirements initial) on cpu
+ Node operation,ShaderInstructions code,Span registers,RegisterHost host,CodeRequirements facts) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
- u32 remaining=initial.remaining_floats;
- if(remaining!=0){remaining=float_operation_remaining(host.ir.inspect(operation),remaining,host);}
- return code_requirements<Queries>(code,registers,host,
-  CodeRequirements(initial.subgroup,initial.atomic64,remaining));
+ CodeRequirements current=facts;
+ if(current.remaining_floats!=0) {
+  current.remaining_floats=float_operation_remaining(host.ir.inspect(operation),current.remaining_floats,host);
+ }
+ for (part in 0..4) {
+  current=code_requirements<Queries>(code.parts[part],registers,host,current);
+ }
+ return current;
 }
 
 extern "C" u32 float_preserve(Node source,u32 requested,RegisterHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
  View stage=host.ir.inspect(source);
- let facts=stage_code_requirements<0>(stage.left,stage.first,stage.second,host,CodeRequirements(0,0,requested));
+ Span empty=Span(address(),0u64,0u64);
+ ShaderInstructions code=ShaderInstructions(array<Span,4>(stage.first,empty,empty,empty));
+ let facts=stage_code_requirements<0>(stage.left,code,stage.second,host,CodeRequirements(0,0,requested));
  return requested^facts.remaining_floats;
 }
 
@@ -2135,7 +2141,7 @@ CodeRequirements code_requirements<const Queries:u32>(Span code,Span registers,R
 }
 
 extern "C" ShaderCodeRequirements shader_code_requirements(
- Node operation,Span code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
+ Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar) {
  CodeRequirements initial=CodeRequirements(0,0,requested);
  CodeRequirements facts=subgroups
@@ -2176,6 +2182,15 @@ extern "C" u32 scan_ray_queries(Span code,Host host,bool closest_only,address co
  return closest;
 }
 
+extern "C" u32 scan_shader_ray_queries(ShaderInstructions code,Host host,address context,
+ cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit) {
+ u32 closest=0;
+ for (part in 0..4) {
+  closest|=scan_ray_queries(code.parts[part],host,false,context,emit);
+ }
+ return closest;
+}
+
 bool ray_fields_used(Span result,usize begin,usize end,RayHost host) on cpu
  requires nonzero(host.fields) requires nonzero(host.contains) {
  Span fields=host.fields(result,begin,end);
@@ -2187,10 +2202,14 @@ bool ray_fields_used(Span result,usize begin,usize end,RayHost host) on cpu
  return false;
 }
 
-extern "C" u32 shader_ray_usage(Span code,Span queries,bool closest,RayHost host) on cpu
+extern "C" u32 shader_ray_usage(ShaderInstructions code,Span queries,bool closest,RayHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
  requires nonzero(host.fields) {
- if(closest){collect_ray_operands(code,host);}
+ if(closest) {
+  for (part in 0..4) {
+   collect_ray_operands(code.parts[part],host);
+  }
+ }
  u32 used=0;
  usize ordinal=0u64;
  while(ordinal<queries.count) {

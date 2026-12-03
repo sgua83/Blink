@@ -586,7 +586,9 @@ extern "C" void function_storage(FunctionStorageInput input, FunctionStorageHost
         HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS | HEAP_ZERO_MEMORY, input.slots * 4u64);
     FunctionArrayMarks marks = FunctionArrayMarks(locals, 0u64);
     // Each complete declaration marks its final local slot. Duplicate uses share that slot.
-    private_spans(input.code, host.ir, address_of(marks), c_function(mark_function_array));
+    for (part in 0..4) {
+        private_spans(input.code.parts[part], host.ir, address_of(marks), c_function(mark_function_array));
+    }
     address arrays = marks.count == 0u64 ? address() :
         HeapAlloc(heap, EMIT_HEAP_EXCEPTIONS, marks.count * size_of<PrivateArray>());
     address body = shader_stream_tail(streams.body, 4u64 * (input.rays + input.slots));
@@ -7091,11 +7093,6 @@ void shader_sort_entry(read ShaderBodyInput input, Host ir, ShaderInvocation inv
     }
 }
 
-Span collective_code_span(Span code, usize first, usize end) on cpu {
-    address data = unsafe_address(address_bits(code.data) + first * code.stride);
-    return Span(data, end - first, code.stride);
-}
-
 void shader_custom_body(read ShaderBodyInput input, Host ir, ShaderBodySource sources, ShaderInvocation invocation,
     CustomCollectivePhase phase) on cpu
     requires nonzero(ir.inspect) requires nonzero(sources.component)
@@ -7119,13 +7116,11 @@ void shader_custom_body(read ShaderBodyInput input, Host ir, ShaderBodySource so
     let definitions = allocate_collective_words(definition_words);
     address mask = definitions.value;
     clear_workspace(mask, definition_words);
-    reduction_prefix_definitions(collective_code_span(kernel.code, 0u64, kernel.invariant_end), ir, mask);
+    reduction_prefix_definitions(input.code.parts[0], ir, mask);
     CustomCollectiveHost host = CustomCollectiveHost(sources.block, mask,
         register_count - kernel.combine_registers, register_count,
         CollectiveLayout(kernel.value_fields.data, kernel.value_fields.count, sources.component),
-        collective_code_span(kernel.code, kernel.invariant_end, kernel.initialize_end),
-        collective_code_span(kernel.code, kernel.initialize_end, kernel.project_end),
-        collective_code_span(kernel.code, kernel.project_end, kernel.code.count),
+        input.code.parts[1], input.code.parts[2], input.code.parts[3],
         kernel.initial, kernel.source, kernel.projected, kernel.left, kernel.right, kernel.result);
     NumericDispatch dispatch = shader_numeric_dispatch(streams, invocation);
     u32 label = emit_custom_collective(collective, slots, dispatch, shader_numeric_page(input, 0),
@@ -7224,7 +7219,7 @@ void shader_map_entry(read ShaderBodyInput input, ShaderBodySource sources, Shad
     }
     open_shader_invocation(streams, invocation);
     if (input.selection != 0) { shader_selection_index(input); }
-    BlockFlow flow = emit_instruction_block(input.code, control, sources.block);
+    BlockFlow flow = emit_instruction_block(input.code.parts[0], control, sources.block);
     if (flow != BlockFlow::Error) {
         close_shader_invocation(streams, invocation, u32(flow == BlockFlow::Next));
     }
@@ -7249,12 +7244,9 @@ ShaderBodyKind shader_body_kind(EntryPass pass, u32 selection, u32 operation) on
     return ShaderBodyKind::Map;
 }
 
-void emit_shader_invariants(address kernel, address streams, BlockHost block) on cpu
+void emit_shader_invariants(Span invariants, address streams, BlockHost block) on cpu
     requires nonzero(block.ir.inspect) requires nonzero(block.textures.declaration)
     requires nonzero(block.values.scalar) requires nonzero(block.values.binary) {
-    if (address_bits(kernel) == 0u64) { return; }
-    CustomKernel code = unsafe_position<CustomKernel>(kernel);
-    Span invariants = collective_code_span(code.code, 0u64, code.invariant_end);
     emit_instruction_block(invariants, StructuredHost(streams), block);
 }
 
@@ -7292,7 +7284,9 @@ void emit_shader_invoked_body(ShaderBodyKind kind, ShaderBodyInput input,
     requires nonzero(sources.block.values.scalar) requires nonzero(sources.block.values.binary)
     requires nonzero(sources.phases.load) requires nonzero(sources.phases.phase) requires nonzero(sources.component) {
     ShaderInvocation invocation = shader_entry_invocation(input, gid);
-    emit_shader_invariants(input.custom_kernel, input.streams, sources.block);
+    if (address_bits(input.custom_kernel) != 0u64) {
+        emit_shader_invariants(input.code.parts[0], input.streams, sources.block);
+    }
     if (unsafe_position<ShaderStreams>(input.streams).rejection != ShaderFailure::None) { return; }
     emit_shader_operation(kind, input, sources, invocation);
 }

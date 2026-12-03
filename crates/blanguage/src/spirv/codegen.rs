@@ -1,6 +1,6 @@
 //! 按 SPIR-V 1.4 标准直接编码；不调用 HLSL/GLSL 或第三方编译器。
 use crate::ir::*;
-use crate::ir::dataflow::{self, Node, Span};
+use crate::ir::dataflow::{self, Node, ShaderInstructions, Span};
 use super::image::EntryOperation;
 use crate::builtin_types::{ScalarBinaryOp, ScalarCode};
 use super::{PAGE_BYTES, PREFIX_LEVELS, SCAN_WIDTH, ProgramImage, ShaderCode, StageCode};
@@ -256,6 +256,12 @@ struct ShaderStageFacts {
 
 impl ShaderStageFacts {
     fn new(operation: &Operation, code: &[Inst], registers: &[Scalar], numeric: bool, subgroups: bool) -> Self {
+        Self::from_instructions(operation, ShaderInstructions::stage(code), registers, numeric, subgroups)
+    }
+
+    fn from_instructions(
+        operation: &Operation, code: ShaderInstructions, registers: &[Scalar], numeric: bool, subgroups: bool,
+    ) -> Self {
         Self {
             ray_queries: crate::ir::dataflow::shader_ray_queries(code),
             code: crate::ir::dataflow::shader_code_requirements(operation, code, registers, numeric, subgroups),
@@ -265,7 +271,7 @@ impl ShaderStageFacts {
 
 struct PreparedReduction<'a> {
     source: &'a CustomReduction,
-    kernel: PreparedReductionKernel,
+    kernel: ReductionParts,
     facts: ShaderStageFacts,
 }
 
@@ -282,9 +288,10 @@ fn prepare_reduction(stage: &Stage, pass: ShaderPass) -> Option<PreparedReductio
         KernelPreparation::Identity => (false, true),
         KernelPreparation::Combine => (false, false),
     };
-    let kernel = crate::optimize::reduction_parts(reduction, project, identity, None).flatten();
-    let facts = ShaderStageFacts::new(
-        &stage.operation, &kernel.stage.code, &kernel.stage.registers, pass.numeric != 0, pass.kind == EntryPass::Main,
+    let kernel = crate::optimize::reduction_parts(reduction, project, identity, None);
+    let facts = ShaderStageFacts::from_instructions(
+        &stage.operation, ShaderInstructions::prepared(&kernel), &kernel.stage.registers,
+        pass.numeric != 0, pass.kind == EntryPass::Main,
     );
     Some(PreparedReduction { source: reduction, kernel, facts })
 }
@@ -302,12 +309,8 @@ unsafe extern "C" fn layout_component(source: *const std::ffi::c_void, index: us
 
 #[repr(C)]
 struct CustomKernel {
-    code: Span,
     source_fields: Span,
     value_fields: Span,
-    invariant_end: usize,
-    initialize_end: usize,
-    project_end: usize,
     combine_registers: usize,
     initial: Span,
     source: Span,
@@ -324,12 +327,8 @@ impl PreparedReduction<'_> {
         let kernel = &self.kernel;
         let source = self.source;
         CustomKernel {
-            code: Span::slice(&kernel.stage.code),
             source_fields: Span::slice(&source.source_ty.components),
             value_fields: Span::slice(&source.ty.components),
-            invariant_end: kernel.invariant_end,
-            initialize_end: kernel.initialize_end,
-            project_end: kernel.project_end,
             combine_registers: source.combine.registers.len(),
             initial: Span::slice(&kernel.initial),
             source: Span::slice(&kernel.source),
@@ -416,7 +415,7 @@ struct ShaderPageShape {
 
 #[repr(C)]
 struct ShaderStorageSource {
-    code: Span,
+    code: ShaderInstructions,
     register_types: Span,
     placed: Span,
     tiles: Span,
@@ -494,7 +493,7 @@ fn emit_shader(
                 extents: Default::default(),
             };
             let body = &prepared.kernel.stage;
-            (&body.code, &body.registers, &body.locals, &empty_tiles, None, &prepared.facts)
+            (ShaderInstructions::prepared(&prepared.kernel), &body.registers, &body.locals, &empty_tiles, None, &prepared.facts)
         }
         None => {
             let facts = match shared_original_facts {
@@ -506,7 +505,7 @@ fn emit_shader(
                     &local_facts
                 }
             };
-            (&stage.code, &stage.registers, &stage.locals, layout, stage.tile_workgroup_width(), facts)
+            (ShaderInstructions::stage(&stage.code), &stage.registers, &stage.locals, layout, stage.tile_workgroup_width(), facts)
         }
     };
     let ProgramShaderFeatures { float64, integer8, integer16, acceleration, descriptor_indexing, buffers } = program_features;
@@ -575,7 +574,7 @@ fn emit_shader(
         continuation_bytes: (PREFIX_LEVELS * super::DISPATCH_RECORD_BYTES) as u32,
     };
     let storage = ShaderStorageSource {
-        code: Span::slice(code),
+        code,
         register_types: Span::slice(registers),
         placed: Span::slice(&tile_layout.words),
         tiles: Span::slice(&stage.tiles),

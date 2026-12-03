@@ -490,6 +490,10 @@ extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
  cfn<void,address,TileInputFragment> emit) on cpu
  requires nonzero(host.inspect) requires nonzero(emit);
 
+// Ordinary stages borrow their full code in the first span. Prepared collectives
+// borrow the invariant, identity, project, and combine spans in emission order.
+struct ShaderInstructions { array<Span,4> parts; };
+
 // The bits select the stored low word and, for a wide value, the stored high word.
 struct ShaderSubgroups {
  SubgroupFlags capabilities; u32 builtins; u32 maximal_reconvergence;
@@ -498,7 +502,7 @@ struct ShaderCodeRequirements {
  ShaderSubgroups subgroups; u32 atomic64; u32 float_preserve;
 };
 extern "C" ShaderCodeRequirements shader_code_requirements(
- Node operation,Span code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
+ Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,RegisterHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.scalar);
 
 const u32 RAY_POSITIONS = 1;
@@ -506,6 +510,9 @@ const u32 RAY_OBJECT_TO_WORLD = 2;
 const u32 RAY_WORLD_TO_OBJECT = 4;
 struct RayQuery { Span fields; usize result; u32 ordinal; u32 used; };
 extern "C" u32 scan_ray_queries(Span code,Host host,bool closest_only,address context,
+ cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit);
+
+extern "C" u32 scan_shader_ray_queries(ShaderInstructions code,Host host,address context,
  cfn<void,address,Span,usize> emit) on cpu requires nonzero(host.inspect) requires nonzero(emit);
 
 struct RayHost {
@@ -519,7 +526,7 @@ extern "C" u32 ray_result_queries(Span code,Span queries,Span ranges,RayHost hos
  requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
  requires nonzero(host.fields) requires nonzero(visit);
 
-extern "C" u32 shader_ray_usage(Span code,Span queries,bool closest,RayHost host) on cpu
+extern "C" u32 shader_ray_usage(ShaderInstructions code,Span queries,bool closest,RayHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.include) requires nonzero(host.contains)
  requires nonzero(host.fields);
 

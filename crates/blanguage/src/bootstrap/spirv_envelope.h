@@ -130,7 +130,7 @@ struct FunctionLocal { usize end; Node ty; };
 // Pinned to the original local declarations for the duration of this shader.
 struct PrivateArray { usize end; Span components; u32 variable; BuiltinScalar unit; };
 struct FunctionStorageInput {
-    Span code;
+    ShaderInstructions code;
     usize slots;
     usize rays; u32 ray_pointer;
 };
@@ -857,12 +857,8 @@ struct ShaderInvocation {
 };
 
 struct CustomKernel {
-    Span code;
     Span source_fields;
     Span value_fields;
-    usize invariant_end;
-    usize initialize_end;
-    usize project_end;
     usize combine_registers;
     Span initial;
     Span source;
@@ -881,7 +877,7 @@ struct ShaderBodyInput {
     u32 tile_scope;
     Span tile_fragments;
     Node source_operation;
-    Span code;
+    ShaderInstructions code;
     address custom_kernel;
     Span buffers;
     usize scan_source;
@@ -981,7 +977,7 @@ struct ShaderPageShape {
     u32 continuation_bytes;
 };
 struct ShaderStorageSource {
-    Span code;
+    ShaderInstructions code;
     Span register_types;
     Span placed;
     Span tiles;
