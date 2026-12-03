@@ -57,8 +57,12 @@ impl<'a> From<&'a [u8]> for ReportPart<'a> {
 #[repr(u32)]
 #[allow(dead_code)] // Returned by the Blink archive owner.
 enum RuntimeArchiveStatus {
-    Ready, InvalidJson, Filenames, Multiple, Missing, MissingLibraries, System, Read, Publish,
-    CargoFailed, InvalidText,
+    Ready = 0,
+    System = 6,
+    Read = 7,
+    Publish = 8,
+    Reported = 9,
+    InvalidText = 10,
 }
 
 #[repr(C)]
@@ -73,15 +77,10 @@ impl RuntimeArchiveDelivery {
     fn into_result(self, output: &mut RuntimeReportOutput) -> Result<()> {
         match self.status {
             RuntimeArchiveStatus::Ready => Ok(()),
-            RuntimeArchiveStatus::InvalidJson => Err("Cargo 返回的执行库构建报告不是有效的 JSON".into()),
-            RuntimeArchiveStatus::Filenames => Err("Cargo 未返回执行库的产物文件名".into()),
-            RuntimeArchiveStatus::Multiple => Err("Cargo 返回了多个执行库静态归档".into()),
-            RuntimeArchiveStatus::Missing => Err("Cargo 未返回执行库的静态归档".into()),
-            RuntimeArchiveStatus::MissingLibraries => Err("Rust 未返回静态目标库的本机库依赖".into()),
             RuntimeArchiveStatus::System => Err(std::io::Error::from_raw_os_error(self.system as i32).into()),
             RuntimeArchiveStatus::Read => Err(source_read_error(self.read).into()),
             RuntimeArchiveStatus::Publish => self.publication.into_result(None).map_err(Into::into),
-            RuntimeArchiveStatus::CargoFailed => Err(std::mem::take(&mut output.diagnostic).into()),
+            RuntimeArchiveStatus::Reported => Err(std::mem::take(&mut output.diagnostic).into()),
             RuntimeArchiveStatus::InvalidText => Err(output.invalid_text.take().unwrap().into()),
         }
     }

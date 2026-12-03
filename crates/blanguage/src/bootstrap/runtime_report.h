@@ -12,8 +12,7 @@ struct RuntimeCargoRequest { UnitSpan directory; UnitSpan workspace; ReportPart 
 extern "C" HostProcessOutput launch_runtime_cargo(RuntimeCargoRequest request,usize jobs,usize mask,u16 group) on cpu;
 
 enum RuntimeArchiveStatus:u32 {
-    Ready=0; InvalidJson=1; Filenames=2; Multiple=3; Missing=4; MissingLibraries=5;
-    System=6; Read=7; Publish=8; CargoFailed=9; InvalidText=10;
+    Ready=0; System=6; Read=7; Publish=8; Reported=9; InvalidText=10;
 };
 struct RuntimeArchiveDelivery { RuntimeArchiveStatus status; u32 system; StorageError read; HostPublishResult publication; };
 

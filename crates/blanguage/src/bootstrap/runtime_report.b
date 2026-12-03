@@ -322,9 +322,20 @@ usize report_line_end(ReportPart input,usize first) on cpu {
 
 void release_report_input(address data) on cpu { release_source(data); }
 
-struct RuntimeArchiveReport { SourceBytes archive; RuntimeArchiveStatus status; };
+void runtime_report_message<const N:u32>(RuntimeCargoReportHost host,read array<u8,N> text) on cpu
+    requires nonzero(host.diagnostic) {
+    host.diagnostic(host.context,ReportPart(address_of(text[0]),u64(N)));
+}
 
-RuntimeArchiveReport runtime_cargo_archive(ReportPart stdout) on cpu {
+SourceBytes reject_runtime_archive<const N:u32>(SourceBytes archive,RuntimeCargoReportHost host,read array<u8,N> text) on cpu
+    requires nonzero(host.diagnostic) {
+    if (archive.data != address()) { release_report_input(archive.data); }
+    runtime_report_message(host,text);
+    return SourceBytes(address(),0u64,StorageError(0,0));
+}
+
+SourceBytes runtime_cargo_archive(ReportPart stdout,RuntimeCargoReportHost host) on cpu
+    requires nonzero(host.diagnostic) {
     // Each nested array or object occupies one opening byte of the original report.
     let allocation = own(HeapAlloc(GetProcessHeap(),4,stdout.bytes),release_report_input);
     let containers = allocation.value;
@@ -337,12 +348,12 @@ RuntimeArchiveReport runtime_cargo_archive(ReportPart stdout) on cpu {
         if (report_peek(line,0u64) != 123) { continue; }
         let report = read_report_fields(line,containers);
         if (report.end == 0u64 || report_spaces(line,report.end) != line.bytes) {
-            return RuntimeArchiveReport(archive,RuntimeArchiveStatus::InvalidJson);
+            return reject_runtime_archive(archive,host,"Cargo 返回的执行库构建报告不是有效的 JSON");
         }
         let fields = report.fields;
         if (!report_text(fields.reason,"compiler-artifact") || !report_runtime_target(fields.target,containers)) { continue; }
         if (fields.filenames.kind != REPORT_ARRAY) {
-            return RuntimeArchiveReport(archive,RuntimeArchiveStatus::Filenames);
+            return reject_runtime_archive(archive,host,"Cargo 未返回执行库的产物文件名");
         }
         let paths = fields.filenames.bytes;
         usize offset = report_spaces(paths,1u64);
@@ -353,7 +364,7 @@ RuntimeArchiveReport runtime_cargo_archive(ReportPart stdout) on cpu {
                 if (candidate.data != address()) {
                     if (archive.data != address()) {
                         release_source(candidate.data);
-                        return RuntimeArchiveReport(archive,RuntimeArchiveStatus::Multiple);
+                        return reject_runtime_archive(archive,host,"Cargo 返回了多个执行库静态归档");
                     }
                     archive = candidate;
                 }
@@ -363,7 +374,8 @@ RuntimeArchiveReport runtime_cargo_archive(ReportPart stdout) on cpu {
             offset = report_spaces(paths,offset+1u64);
         }
     }
-    return RuntimeArchiveReport(archive,archive.data == address() ? RuntimeArchiveStatus::Missing : RuntimeArchiveStatus::Ready);
+    if (archive.data == address()) { runtime_report_message(host,"Cargo 未返回执行库的静态归档"); }
+    return archive;
 }
 
 
@@ -585,16 +597,19 @@ RuntimeArchiveDelivery publish_runtime_archive(UnitSpan destination,ReportPart c
 }
 
 RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stderr,
-    ReportPart cache,UnitSpan workspace,address context,cfn<void,address,ReportPart> emit,
-    address identity) on cpu requires nonzero(emit) {
+    ReportPart cache,UnitSpan workspace,RuntimeCargoReportHost host,address identity) on cpu
+    requires nonzero(host.library) requires nonzero(host.diagnostic) {
     let dependencies = runtime_native_libraries(stderr);
-    if (dependencies.data == address()) { return runtime_delivery(RuntimeArchiveStatus::MissingLibraries,0); }
+    if (dependencies.data == address()) {
+        runtime_report_message(host,"Rust 未返回静态目标库的本机库依赖");
+        return runtime_delivery(RuntimeArchiveStatus::Reported,0);
+    }
 
-    let selected = runtime_cargo_archive(stdout);
-    let report = own(selected.archive.data,release_report_input);
-    if (selected.status != RuntimeArchiveStatus::Ready) { return runtime_delivery(selected.status,0); }
+    let selected = runtime_cargo_archive(stdout,host);
+    if (selected.data == address()) { return runtime_delivery(RuntimeArchiveStatus::Reported,0); }
+    let report = own(selected.data,release_report_input);
 
-    let path = runtime_wide(ReportPart(report.value,selected.archive.length));
+    let path = runtime_wide(ReportPart(report.value,selected.length));
     let path_bytes = own(path.data,release_artifact_bytes);
     if (path.failed) { return runtime_delivery(RuntimeArchiveStatus::System,8); }
     let opened = read_host_file(path_bytes.value,path.length / 2u64 - 1u64);
@@ -616,7 +631,7 @@ RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stde
     let result = publish_runtime_archive(UnitSpan(destination_bytes.value,destination.length / 2u64 - 1u64),
         cache,workspace,bytes);
     if (result.status == RuntimeArchiveStatus::Ready) {
-        collect_runtime_libraries(name,dependencies,context,emit,identity);
+        collect_runtime_libraries(name,dependencies,host.context,host.library,identity);
     }
     return result;
 }
@@ -627,11 +642,10 @@ extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart 
     if (host.validate(host.context,stderr) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
     if (succeeded != 0) {
         if (host.validate(host.context,stdout) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
-        return deliver_runtime_archive(stdout,stderr,cache,workspace,host.context,host.library,identity);
+        return deliver_runtime_archive(stdout,stderr,cache,workspace,host,identity);
     }
 
-    array<u8,25> heading = "执行库编译失败：\n";
-    host.diagnostic(host.context,ReportPart(address_of(heading[0]),25u64));
+    runtime_report_message(host,"执行库编译失败：\n");
     usize start = 0u64;
     while (start < stdout.bytes) {
         let end = report_line_end(stdout,start);
@@ -640,5 +654,5 @@ extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart 
         start = next;
     }
     host.diagnostic(host.context,stderr);
-    return runtime_delivery(RuntimeArchiveStatus::CargoFailed,0);
+    return runtime_delivery(RuntimeArchiveStatus::Reported,0);
 }
