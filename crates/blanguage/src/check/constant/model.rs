@@ -488,7 +488,7 @@ impl IntegerCursor{
 enum ShapeExpression<'a>{Source(Expr),Reference(&'a crate::ast::Expr)}
 struct ShapeParts<'a>{kind:u32,literal:u32,name:Option<&'a str>,expression:Option<ShapeExpression<'a>>}
 pub(super) async fn source_shape(world:&World,shape:&crate::syntax::Shape,bindings:&Arc<crate::generics::Bindings>,
- source:&Source,span:Span,module:&str,imports:&[String])->Result<u32>{
+ source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<u32>{
  // These are borrowed fields from the original sealed node. The Expr handle
  // keeps that same storage alive; it is not a second syntax representation.
  let parts=match shape.kind(){
@@ -498,7 +498,7 @@ pub(super) async fn source_shape(world:&World,shape:&crate::syntax::Shape,bindin
  };
  Ok(unsafe{shape_value(world,parts,Some(bindings),source,span,module,imports).await?.unwrap_unchecked()})
 }
-pub(in crate::check) async fn shape(world:&World,shape:Option<crate::ast::BorrowedShape<'_>>,source:&Source,span:Span,module:&str,imports:&[String])->Result<Option<u32>>{
+pub(in crate::check) async fn shape(world:&World,shape:Option<crate::ast::BorrowedShape<'_>>,source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<Option<u32>>{
  use crate::ast::BorrowedShape;
  let parts=match shape{
   None=>ShapeParts{kind:0,literal:0,name:None,expression:None},
@@ -509,7 +509,7 @@ pub(in crate::check) async fn shape(world:&World,shape:Option<crate::ast::Borrow
  shape_value(world,parts,None,source,span,module,imports).await
 }
 async fn shape_value(world:&World,parts:ShapeParts<'_>,bindings:Option<&Arc<crate::generics::Bindings>>,
- source:&Source,span:Span,module:&str,imports:&[String])->Result<Option<u32>>{
+ source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<Option<u32>>{
  let mut cursor=unsafe{b_shape_start(parts.kind,u32::from(bindings.is_some()))};
  let mut present=0;let mut bound:Option<u32>=None;let mut key:Option<String>=None;
  let mut constant:Option<&crate::frontend::EvaluatedConstant>=None;

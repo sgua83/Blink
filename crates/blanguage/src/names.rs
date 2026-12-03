@@ -97,20 +97,102 @@ impl ActiveDependencies {
         Some(evaluate().await)
     }
 }
-pub(crate) fn module_imports(
-    interface: &crate::syntax::Module,
-    implementation: Option<&crate::syntax::Module>,
-) -> std::sync::Arc<[String]> {
-    let mut names = interface.imports()
-        .chain(implementation.into_iter().flat_map(crate::syntax::Module::imports))
-        .map(Bytes::new)
-        .collect::<Vec<_>>();
-    // B rearranges borrowed descriptors in this call. Both syntax owners stay live.
-    let count = unsafe { order_imports(names.as_mut_ptr(), names.len() as u64) };
-    names.truncate(count as usize);
-    names.into_iter().map(|name| unsafe { name.text() }.to_owned()).collect()
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct NameRows {
+    data: *const Bytes,
+    count: u64,
 }
 
+impl NameRows {
+    pub(crate) const EMPTY: Self = Self { data: std::ptr::null(), count: 0 };
+}
+
+#[repr(C)]
+struct ImportSources {
+    interface: crate::syntax::wire::SignatureNode,
+    implementation: crate::syntax::wire::SignatureNode,
+    has_implementation: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.module_load::collect_module_imports"]
+    fn collect_module_imports(source: &ImportSources, ordered: u32) -> NameRows;
+    #[link_name = "bootstrap.names::copy_name_rows"]
+    fn copy_name_rows(source: *const Bytes, count: u64) -> NameRows;
+    #[link_name = "bootstrap.names::release_name_rows"]
+    fn release_name_rows(rows: NameRows);
+}
+
+struct ImportStorage {
+    rows: NameRows,
+    // The B rows borrow the exact immutable syntax stores. Explicit names own
+    // their bytes in the same native allocation as the rows.
+    _interface: Option<crate::syntax::Node<crate::syntax::wire::ModuleNode>>,
+    _implementation: Option<crate::syntax::Node<crate::syntax::wire::ModuleNode>>,
+}
+unsafe impl Send for ImportStorage {}
+unsafe impl Sync for ImportStorage {}
+impl Drop for ImportStorage {
+    fn drop(&mut self) { unsafe { release_name_rows(self.rows); } }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Imports(Option<std::sync::Arc<ImportStorage>>);
+
+impl Imports {
+    pub(crate) const EMPTY: Self = Self(None);
+
+    pub(crate) fn syntax(interface: &crate::syntax::Module, implementation: Option<&crate::syntax::Module>, ordered: bool) -> Self {
+        let root = interface.root.signature_node();
+        let source = ImportSources {
+            interface: root,
+            implementation: implementation.map_or(root, |body| body.root.signature_node()),
+            has_implementation: u32::from(implementation.is_some()),
+        };
+        let rows = unsafe { collect_module_imports(&source, u32::from(ordered)) };
+        if rows.count == 0 { return Self::EMPTY; }
+        Self(Some(std::sync::Arc::new(ImportStorage {
+            rows, _interface: Some(interface.root.clone()),
+            _implementation: implementation.map(|body| body.root.clone()),
+        })))
+    }
+
+    pub(crate) fn owned<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let source: Vec<_> = names.into_iter().map(Bytes::new).collect();
+        if source.is_empty() { return Self::EMPTY; }
+        let rows = unsafe { copy_name_rows(source.as_ptr(), source.len() as u64) };
+        Self(Some(std::sync::Arc::new(ImportStorage { rows, _interface: None, _implementation: None })))
+    }
+
+    pub(crate) fn view(&self) -> NameRows {
+        self.0.as_ref().map_or(NameRows::EMPTY, |owner| owner.rows)
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        let names = self.view();
+        let rows = if names.count == 0 { &[] } else {
+            unsafe { std::slice::from_raw_parts(names.data, names.count as usize) }
+        };
+        rows.iter().map(|name| unsafe { name.text() })
+    }
+
+    pub(crate) fn lease(&self) -> ImportLease {
+        self.0.as_ref().map_or(ImportLease::EMPTY, |owner| ImportLease {
+            names: owner.rows, owner: std::sync::Arc::into_raw(owner.clone()).cast(),
+        })
+    }
+}
+
+#[repr(C)]
+pub(crate) struct ImportLease { names: NameRows, owner: *const c_void }
+impl ImportLease {
+    pub(crate) const EMPTY: Self = Self { names: NameRows::EMPTY, owner: std::ptr::null() };
+
+    pub(crate) unsafe fn release(self) {
+        drop(unsafe { std::sync::Arc::from_raw(self.owner.cast::<ImportStorage>()) });
+    }
+}
 
 unsafe extern "C" fn next_module_reference<'a, I: Iterator<Item = &'a str>>(source: *mut c_void) -> Bytes {
     let references = unsafe { &mut *source.cast::<I>() };

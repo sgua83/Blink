@@ -3008,7 +3008,7 @@ pub(crate) async fn compile_module(
             let crate::ExportRequest { source, name, arguments } = request.as_ref();
             let span = Span { start: 0, end: source.text.len() };
             let (key, plan) = world
-                .resolve(name, entry, &[], true).unique()
+                .resolve(name, entry, &crate::names::Imports::EMPTY, true).unique()
 
                 .and_then(|key| {
                     let plan = module_plan(&world.functions[&key], entry, true);
@@ -3021,8 +3021,9 @@ pub(crate) async fn compile_module(
                     message: format!("没有本模块公开导出 {name}"),
                 })?;
             let d = &world.functions[&key];
-            let imports = d.imports.iter().chain(imported.into_iter().flat_map(|input| input.modules.keys()))
-                .cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            let imports = crate::names::Imports::owned(
+                d.imports.iter().chain(imported.into_iter().flat_map(|input| input.modules.keys()).map(String::as_str)),
+            );
             let bindings=Arc::new(crate::generics::Bindings::default());
             let arguments=match arguments.as_ref() {
                 Some(arguments)=>Some(unsafe { world.call(bindings.arguments(world,arguments,

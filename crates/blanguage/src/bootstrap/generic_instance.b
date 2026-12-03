@@ -142,7 +142,7 @@ Need match_step(inout MatchCursor cursor,SignatureNode function,Host host,addres
     requires nonzero(host.keep_type) requires nonzero(host.child) requires nonzero(host.element)
     requires nonzero(host.view) requires nonzero(host.dataset_syntax) requires nonzero(host.cfn_slot)
     requires nonzero(host.type_name) requires nonzero(host.track_record_name)
-    requires nonzero(names.directory.visible) requires nonzero(names.import_name) {
+    requires nonzero(names.directory.visible) {
     SignatureNode syntax=child(function,cursor.offset);
     TypeNode source=row<TypeNode>(syntax.storage,syntax.offset);
     while(true){
@@ -224,8 +224,8 @@ Need match_step(inout MatchCursor cursor,SignatureNode function,Host host,addres
                 continue;
             }
             if(names.tracking!=0) { host.track_record_name(context,source_name); }
-            let resolved=bootstrap.declarations::resolve(names.directory.catalog,source_name,names.module_name,
-                names.imports,names.count,names.import_name,names.directory.visible);
+            let resolved=bootstrap.declarations::resolve_imports(names.directory.catalog,source_name,names.module_name,
+                names.imports,names.directory.visible);
             if(resolved.count!=1u64) {
                 host.fail(context,cursor.mode==MatchMode::Type ? Problem::UnknownRecordType : Problem::UnknownRecordValue,
                     source_name,address(),0,0);
@@ -334,7 +334,7 @@ extern "C" Need walk_specialization(inout SpecializeCursor root,Host host,addres
     requires nonzero(host.element) requires nonzero(host.view) requires nonzero(host.dataset_syntax)
     requires nonzero(host.cfn_slot) requires nonzero(host.type_name) requires nonzero(host.track_record_name)
     requires nonzero(stack.current) requires nonzero(stack.push) requires nonzero(stack.pop)
-    requires nonzero(names.directory.visible) requires nonzero(names.import_name) {
+    requires nonzero(names.directory.visible) {
     while(true) {
         let active=stack.current(context);
         if(address_bits(active)==0u64) {

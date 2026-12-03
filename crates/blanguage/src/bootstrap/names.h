@@ -1,5 +1,10 @@
 module bootstrap.names;
 struct NameBytes {address bytes;u64 length;};
+struct NameRows {address data;u64 count;};
+extern "C" NameBytes name_at(address rows,u64 index) on cpu;
+address allocate_name_rows(u64 count,u64 text_bytes) on cpu;
+extern "C" NameRows copy_name_rows(address source,u64 count) on cpu;
+extern "C" void release_name_rows(NameRows rows) on cpu;
 i32 compare_name(NameBytes left, NameBytes right) on cpu;
 u64 qualification_separator(NameBytes name) on cpu;
 extern "C" u64 order_imports(address names, u64 count) on cpu;

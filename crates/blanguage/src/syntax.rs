@@ -366,7 +366,6 @@ impl Contract {pub fn kind(&self)->crate::ast::ContractKind{self.row().kind}}
 impl Function {pub fn signature_end(&self)->usize{self.row().signature_end as usize} pub fn kind(&self)->crate::ast::FunctionKind{self.row().kind} pub fn target(&self)->crate::ast::Target{self.row().target} pub fn c_abi(&self)->bool{self.row().c_abi!=0}}
 impl Module {
     pub fn name(&self)->&str {self.root.owner.text(self.root.row().name)}
-    pub fn imports(&self)->impl ExactSizeIterator<Item=&str>{self.root.owner.array::<wire::Text>(self.root.row().imports).iter().map(|&text|self.root.owner.text(text))}
     pub fn records(&self)->List<wire::RecordNode>{self.root.list(self.root.row().records)}
     pub fn type_sets(&self)->List<wire::TypeSetNode>{self.root.list(self.root.row().type_sets)}
     pub fn functions(&self)->List<wire::FunctionNode>{self.root.list(self.root.row().functions)}

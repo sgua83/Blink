@@ -389,7 +389,7 @@ pub(super) async fn function_program<P: std::borrow::Borrow<Param>>(
     world: &World,
     name: &str,
     parameters: impl Iterator<Item = impl std::future::Future<Output = Result<P>>>,
-    context: (&Source, &str, &[String], FunctionKind),
+    context: (&Source, &str, &crate::names::Imports, FunctionKind),
     target: Target,
     source_origin: Option<SourceOrigin>,
     mut retain: impl FnMut(P),
@@ -1020,7 +1020,7 @@ pub(super) async fn function_parameters(
         c_abi: u32::from(d.function.c_abi()),
         cooperative: u32::from(d.function.kind() == FunctionKind::Cooperative),
     };
-    let context: (&Source, &str, &[String], FunctionKind) = (&d.source, &d.module, &d.imports, d.function.kind());
+    let context: (&Source, &str, &crate::names::Imports, FunctionKind) = (&d.source, &d.module, &d.imports, d.function.kind());
     let mut cursor = BindingCursor { index: 0, data: 0, texture: 0, acceleration: 0, phase: 0, form: Parameter::Ordinary };
     let mut setup = BindingSetup {
         b, instance, name, producer: bound_parameters.into_iter(), parameter: None, binding: None, ty: None,

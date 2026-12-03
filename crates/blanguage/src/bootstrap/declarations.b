@@ -200,6 +200,11 @@ extern "C" Resolution resolve(address catalog, NameBytes name, NameBytes module,
     }
     return present(found) ? Resolution(entry(found).name, 1u64) : Resolution(empty(), 0u64);
 }
+extern "C" Resolution resolve_imports(address catalog,NameBytes name,NameBytes module,NameRows imports,
+    cfn<u32,address> visible) on cpu requires nonzero(visible) {
+    return resolve(catalog,name,module,imports.data,imports.count,c_function(name_at),visible);
+}
+
 extern "C" void release(address catalog, cfn<void,address> drop_value) on cpu requires nonzero(drop_value) {
     Catalog storage = unsafe_position<Catalog>(catalog);
     handle heap = GetProcessHeap();

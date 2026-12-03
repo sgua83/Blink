@@ -8,7 +8,7 @@ pub(crate) mod declarations;
 mod entry_checks;
 pub(crate) use entry_checks::EntryChecks;
 use declarations::{Directory, OrderedDirectory};
-use crate::names::Bytes;
+use crate::names::{Bytes, Imports, NameRows};
 use crate::syntax::wire;
 use std::ffi::c_void;
 use crate::{file_bytes::FileBytes, *};
@@ -41,7 +41,7 @@ pub(crate) struct Definition {
     pub(crate) execution: execution::Requirement,
     pub(crate) source: Source,
     pub(crate) module: String,
-    pub(crate) imports: Arc<[String]>,
+    pub(crate) imports: Imports,
     pub(crate) public: bool,
     pub(crate) compiled: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     pub(crate) constant: OnceLock<Arc<EvaluatedConstant>>,
@@ -79,7 +79,7 @@ pub struct Compilation {
     pub open_generics: Vec<String>,
     pub applications: Vec<application::Application>,
 }
-type RecordDeclaration = (crate::syntax::Record, Source, String, Arc<[String]>);
+type RecordDeclaration = (crate::syntax::Record, Source, String, Imports);
 
 pub(crate) struct ModuleDeclaration {
     pub(crate) interface: Arc<crate::syntax::Module>,
@@ -95,7 +95,7 @@ struct DeclarationInput {
     modules: Directory<ModuleDeclaration>,
     records: Directory<RecordDeclaration>,
     functions: Directory<Arc<Definition>>,
-    type_sets: Directory<(crate::syntax::TypeSet, Source, String, Arc<[String]>)>,
+    type_sets: Directory<(crate::syntax::TypeSet, Source, String, Imports)>,
 }
 impl DeclarationInput {
     fn publish(self) -> Declarations {
@@ -137,7 +137,7 @@ enum ModuleRequestKind { Entry = 0, Import = 1, Export = 2 }
 struct ModuleFrame {
     owner: *mut c_void,
     input: std::mem::MaybeUninit<LoadInput>,
-    imports: u64,
+    imports: NameRows,
 }
 
 #[repr(C)]
@@ -162,7 +162,6 @@ struct ModuleLoadHost {
     open: unsafe extern "C" fn(*mut c_void, Bytes, ModuleRequestKind, *const module::Imported) -> ModuleFrame,
     close: unsafe extern "C" fn(*mut c_void),
     enter: unsafe extern "C" fn(*mut c_void, *const c_void),
-    import_name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
     insert_type: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, u64, Bytes, u32),
     insert_function: unsafe extern "C" fn(
         *mut c_void, *const c_void, *const c_void, u64, Bytes,
@@ -187,7 +186,7 @@ unsafe extern "C" {
 struct OpenModule<'a> {
     interface: Arc<syntax::Module>,
     implementation: Option<Arc<syntax::Module>>,
-    imports: Arc<[String]>,
+    imports: Imports,
     compiled: Option<&'a module::Imported>,
 }
 
@@ -224,7 +223,6 @@ impl<'a> ModuleLoad<'a> {
             open: open_module,
             close: close_module,
             enter: enter_module,
-            import_name: module_import_name,
             insert_type: insert_loaded_type,
             insert_function: insert_loaded_function,
             report: report_module_load,
@@ -259,7 +257,7 @@ impl<'a> ModuleLoad<'a> {
                 (Arc::new(parser::parse(read(&header)?)?), read_implementation(&body)?, None)
             }
         };
-        let imports = captured_imports.unwrap_or_else(|| crate::names::module_imports(&interface, implementation.as_deref()));
+        let imports = captured_imports.unwrap_or_else(|| Imports::syntax(&interface, implementation.as_deref(), true));
         Ok(OpenModule { interface, implementation, imports, compiled })
     }
 
@@ -289,12 +287,12 @@ unsafe extern "C" fn open_module(raw: *mut c_void, name: Bytes, mode: ModuleRequ
                 has_implementation: u32::from(module.implementation.is_some()),
                 compiled: u32::from(module.compiled.is_some()),
             };
-            let imports = module.imports.len() as u64;
+            let imports = module.imports.view();
             ModuleFrame { owner: Box::into_raw(module).cast(), input: std::mem::MaybeUninit::new(input), imports }
         }
         Err(error) => {
             state.error = Some(error);
-            ModuleFrame { owner: std::ptr::null_mut(), input: std::mem::MaybeUninit::zeroed(), imports: 0 }
+            ModuleFrame { owner: std::ptr::null_mut(), input: std::mem::MaybeUninit::zeroed(), imports: NameRows::EMPTY }
         }
     }
 }
@@ -310,11 +308,6 @@ unsafe extern "C" fn enter_module(raw: *mut c_void, owner: *const c_void) {
         interface: data.interface.clone(),
         implementation: data.implementation.as_ref().map(|module| module.source.clone()),
     });
-}
-
-unsafe extern "C" fn module_import_name(owner: *const c_void, index: u64) -> Bytes {
-    let data = unsafe { &*owner.cast::<OpenModule<'_>>() };
-    Bytes::new(&data.imports[index as usize])
 }
 
 unsafe extern "C" fn insert_loaded_type(raw: *mut c_void, owner: *const c_void,
@@ -566,7 +559,7 @@ pub(crate) struct Declarations {
     pub(crate) modules: OrderedDirectory<ModuleDeclaration>,
     pub(crate) records: OrderedDirectory<RecordDeclaration>,
     pub(crate) functions: OrderedDirectory<Arc<Definition>>,
-    pub(crate) type_sets: OrderedDirectory<(crate::syntax::TypeSet, Source, String, Arc<[String]>)>,
+    pub(crate) type_sets: OrderedDirectory<(crate::syntax::TypeSet, Source, String, Imports)>,
 }
 pub(crate) struct World {
     calls: evaluation::Calls,
@@ -593,12 +586,12 @@ impl World {
     pub(crate) unsafe fn run<F: std::future::Future>(&self, future: F) -> F::Output {
         unsafe { self.calls.run(future) }
     }
-    pub(crate) fn resolve(&self, name: &str, module: &str, imports: &[String], functions: bool) -> NameResolution {
+    pub(crate) fn resolve(&self, name: &str, module: &str, imports: &crate::names::Imports, functions: bool) -> NameResolution {
         if let Some(inputs) = &self.build_declarations {
             let query = if functions {
-                build::Declaration::ValueName { name: name.into(), module: module.into(), imports: imports.to_vec() }
+                build::Declaration::ValueName { name: name.into(), module: module.into(), imports: imports.iter().map(str::to_owned).collect() }
             } else {
-                build::Declaration::RecordName { name: name.into(), module: module.into(), imports: imports.to_vec() }
+                build::Declaration::RecordName { name: name.into(), module: module.into(), imports: imports.iter().map(str::to_owned).collect() }
             };
             inputs.borrow_mut().insert(query);
         }
@@ -738,7 +731,7 @@ impl Compiler {
             let span = Span { start: 0, end: request.len() };
             let name = parser::type_query(source.clone())?;
             let (world, module, _) = read_world(path, root, None, &[], worker, None, None)?;
-            let imports = &world.modules[&module].interface.imports().map(str::to_owned).collect::<Vec<_>>();
+            let imports = &Imports::syntax(&world.modules[&module].interface, None, false);
             let bindings=Arc::new(generics::Bindings::default());
             let name=unsafe { world.run(bindings.type_name(&world,&name,(&source,&module,imports),span)) }?;
             let value = unsafe { world.run(world.ty(&name, &source, span, &module, imports)) }?;
@@ -755,7 +748,7 @@ impl Compiler {
             let span = Span { start: 0, end: request.len() };
             let name = parser::type_query(source.clone())?;
             let (world, module, _) = read_world(path, root, None, &[], worker, None, None)?;
-            let imports = &world.modules[&module].interface.imports().map(str::to_owned).collect::<Vec<_>>();
+            let imports = &Imports::syntax(&world.modules[&module].interface, None, false);
             let bindings=Arc::new(generics::Bindings::default());
             let name=unsafe { world.run(bindings.type_name(&world,&name,(&source,&module,imports),span)) }?;
             let value = unsafe { world.run(world.ty(&name, &source, span, &module, imports)) }?;
@@ -1045,7 +1038,7 @@ pub(crate) fn compile_world(
         };
         let (name, arguments) = parser::entry(source.clone())?;
         let key = world
-            .resolve(&name, &entry, &[], true).unique()
+            .resolve(&name, &entry, &Imports::EMPTY, true).unique()
             .ok_or_else(|| Diagnostic {
                 source: source.clone(),
                 span: Span::default(),
@@ -1315,7 +1308,7 @@ impl Declarations {
         &self,
         name: &str,
         module: &str,
-        imports: &[String],
+        imports: &crate::names::Imports,
         functions: bool,
     ) -> NameResolution {
         if functions { self.functions.resolve(name, module, imports) }
@@ -1323,12 +1316,12 @@ impl Declarations {
     }
 }
 impl World {
-    pub(crate) async fn type_reference(&self, name: &TypeName, source: &Source, span: Span, module: &str, imports: &[String]) -> crate::Result<TypeName> {
+    pub(crate) async fn type_reference(&self, name: &TypeName, source: &Source, span: Span, module: &str, imports: &crate::names::Imports) -> crate::Result<TypeName> {
         let builtin=crate::builtin_types::Builtin::recognize(&name.name);
         unsafe{self.call(type_reference::bind(self,name,source,span,module,imports,builtin)).await}.map(|bound|bound.name)
     }
     async fn type_layout_text(&self, value: &ir::Ty, source: &Source, span: Span,
-        module: &str, imports: &[String]) -> Result<String> {
+        module: &str, imports: &crate::names::Imports) -> Result<String> {
         let mut layout = ir::ExpandedLayout::new(value);
         while let Some(reference) = layout.next() {
             let element = unsafe {
@@ -1340,7 +1333,7 @@ impl World {
     }
 
     pub(crate) async fn stored_borrows(
-        &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &[String],
+        &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
         cleanup: bool,
     ) -> crate::Result<bool> {
         let mode = if cleanup { ir::StorageMode::CleanupBorrow } else { ir::StorageMode::Borrow };
@@ -1349,14 +1342,14 @@ impl World {
     }
 
     pub(crate) async fn cleanup_requirements(
-        &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &[String],
+        &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
     ) -> crate::Result<bool> {
         self.storage_query(ty, (source, span, module, imports),
             &mut BTreeSet::new(), ir::StorageMode::CleanupRequirement).await
     }
 
     async fn storage_query(
-        &self, ty: &ir::Ty, origin: (&Source, Span, &str, &[String]),
+        &self, ty: &ir::Ty, origin: (&Source, Span, &str, &crate::names::Imports),
         consumed: &mut BTreeSet<(String, ir::StorageMode)>, mode: ir::StorageMode,
     ) -> crate::Result<bool> {
         use ir::StorageNeed;
@@ -1396,7 +1389,7 @@ impl World {
     }
 
     pub(crate) async fn validate_type_references(
-        &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &[String],
+        &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
         consumed: &mut BTreeSet<String>,
     ) -> crate::Result<()> {
         use ir::ReferenceNeed;
@@ -1457,7 +1450,7 @@ impl World {
         source: &Source,
         span: Span,
         module: &str,
-        imports: &[String],
+        imports: &crate::names::Imports,
     ) -> Result<ir::Ty> {
         let ty = unsafe { self.call(self.ty_inner(name, source, span, module, imports, &mut ActiveTypes::default())) .await }?;
         unsafe { self.call(self.validate_type_references(&ty, source, span, module, imports, &mut BTreeSet::new())) .await }?;
@@ -1469,7 +1462,7 @@ impl World {
         source: &Source,
         span: Span,
         module: &str,
-        imports: &[String],
+        imports: &crate::names::Imports,
         stack: &mut ActiveTypes,
     ) -> Result<ir::Ty> {
         unsafe { self.call(type_value::resolve(self, name, source, span, module, imports, stack)) .await }

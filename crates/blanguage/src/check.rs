@@ -1811,7 +1811,7 @@ async fn checked_function(
     let name = &instance.name;
     let d = &instance.definition;
     let span = d.function.span();
-    let source: (&Source, &str, &[String]) = (&d.source, &d.module, &d.imports);
+    let source: (&Source, &str, &crate::names::Imports) = (&d.source, &d.module, &d.imports);
     let mut bound_parameters = Vec::new();
     let mut program = None;
     let mut phase = 0;
@@ -2020,7 +2020,7 @@ enum LexicalScope {
         site: Option<Arc<SourceSite>>,
     },
     Values {
-        source: Source, module: String, imports: Vec<String>,
+        source: Source, module: String, imports: crate::names::Imports,
         bindings: Arc<crate::generics::Bindings>, span: Span,
         parameters:Arc<[Param]>,source_definition:Option<Arc<SourceOrigin>>,source_context:Arc<SourceContext>,
     },
@@ -2047,7 +2047,7 @@ impl LexicalScope {
     fn module(&self)->&str {
         match self {Self::Function(instance)|Self::Parallel{owner:instance,..}=>&instance.definition.module,Self::Values{module,..}=>module}
     }
-    fn imports(&self)->&[String] {
+    fn imports(&self)->&crate::names::Imports {
         match self {Self::Function(instance)|Self::Parallel{owner:instance,..}=>&instance.definition.imports,Self::Values{imports,..}=>imports}
     }
     fn bindings(&self)->&Arc<crate::generics::Bindings> {
@@ -2203,11 +2203,11 @@ impl<'a> Builder<'a> {
         }
     }
     fn expression(
-        world: &'a World, program: &'a Program, source: &Source, module: &str, imports: &[String],
+        world: &'a World, program: &'a Program, source: &Source, module: &str, imports: &crate::names::Imports,
         bindings: Arc<crate::generics::Bindings>, span: Span,
     ) -> Self {
         let scope = LexicalScope::Values {
-            source: source.clone(), module: module.into(), imports: imports.to_vec(), bindings, span,
+            source: source.clone(), module: module.into(), imports: imports.clone(), bindings, span,
             parameters:Arc::from([]),source_definition:None,
             source_context:Arc::new(SourceContext{instance:None,inlined_at:Box::default(),domain_path:Arc::from([])}),
         };

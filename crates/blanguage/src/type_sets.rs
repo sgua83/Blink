@@ -56,7 +56,7 @@ impl World {
         source: &Source,
         span: Span,
         module: &str,
-        imports: &[String],
+        imports: &crate::names::Imports,
         stack: &mut ActiveTypes,
     ) -> Result<bool> {
         let Some(family) = family else { return Ok(true); };
@@ -73,7 +73,7 @@ impl World {
         source: &Source,
         span: Span,
         module: &str,
-        imports: &[String],
+        imports: &crate::names::Imports,
     ) -> Result<Vec<TypeArgument>> {
         match family.kind() {
             FamilyKind::Named(name) => {
@@ -94,7 +94,7 @@ impl World {
     }
 
     pub(crate) async fn validate_named_family(
-        &self, name: &str, context: (&Source, Span, &str, &[String]),
+        &self, name: &str, context: (&Source, Span, &str, &crate::names::Imports),
     ) -> Result<()> {
         self.named_family(name, context, &mut ActiveTypes::default(), FamilyUse::Validate).await.map(|_| ())
     }
@@ -106,13 +106,13 @@ impl World {
     async fn named_family(
         &self,
         name: &str,
-        (source, span, module, imports): (&Source, Span, &str, &[String]),
+        (source, span, module, imports): (&Source, Span, &str, &crate::names::Imports),
         stack: &mut ActiveTypes,
         usage: FamilyUse<'_>,
     ) -> Result<bool> {
         if let Some(inputs) = &self.build_declarations {
             inputs.borrow_mut().insert(crate::build::Declaration::TypeSetName {
-                name: name.into(), module: module.into(), imports: imports.to_vec(),
+                name: name.into(), module: module.into(), imports: imports.iter().map(str::to_owned).collect(),
             });
         }
         let key = self.declarations.resolve_type_set(name, module, imports)
@@ -168,7 +168,7 @@ impl World {
 }
 
 impl crate::Declarations {
-    pub(crate) fn resolve_type_set(&self, name: &str, module: &str, imports: &[String]) -> Option<String> {
+    pub(crate) fn resolve_type_set(&self, name: &str, module: &str, imports: &crate::names::Imports) -> Option<String> {
         self.type_sets.resolve(name, module, imports).unique()
     }
 }

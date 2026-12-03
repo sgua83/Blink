@@ -209,7 +209,7 @@ impl Bindings {
     }
     pub(crate) async fn type_name(
         self: &std::sync::Arc<Self>, world: &World, source_type: &crate::syntax::Type,
-        context: (&Source, &str, &[String]), span: Span,
+        context: (&Source, &str, &crate::names::Imports), span: Span,
     ) -> Result<TypeName> {
         self.check_type(source_type, context.0, span)?;
         unsafe { world.call(source_bind::type_name(self, world, source_type, context, span)) .await }
@@ -217,7 +217,7 @@ impl Bindings {
     pub(crate) async fn arguments(
         self: &std::sync::Arc<Self>, world: &World,
         arguments: &crate::syntax::List<crate::syntax::wire::ArgumentNode>,
-        context: (&Source, &str, &[String]), span: Span,
+        context: (&Source, &str, &crate::names::Imports), span: Span,
     ) -> Result<Vec<GenericArgument>> {
         unsafe { world.call(source_bind::arguments(self, world, arguments, context, span)) .await }
     }
@@ -296,7 +296,7 @@ pub(crate) async fn for_each_combination(
     world: &World,
     types: &crate::syntax::List<crate::syntax::wire::TypeParameterNode>,
     values: &crate::syntax::List<crate::syntax::wire::ValueParameterNode>,
-    (source, span, module, imports): (&Source, Span, &str, &[String]),
+    (source, span, module, imports): (&Source, Span, &str, &crate::names::Imports),
     mut consume: impl std::ops::AsyncFnMut(Vec<TypeArgument>, &[u32]) -> Result<()>,
 ) -> Result<bool> {
     use crate::syntax::InstanceCombination;

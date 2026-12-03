@@ -49,7 +49,7 @@ unsafe extern "C" {
     fn step(state:*mut Cursor,context:*mut c_void,host:Host)->Need;
 }
 struct Frame<'world, 'a> {
-    world:&'world World,input:&'a TypeName,source:&'a Source,span:Span,module:&'a str,imports:&'a [String],
+    world:&'world World,input:&'a TypeName,source:&'a Source,span:Span,module:&'a str,imports:&'a crate::names::Imports,
     name:&'a str,resolved:Option<String>,record:Option<&'world RecordDeclaration>,
     arguments:Vec<GenericArgument>,count:Option<u32>,
     result:MaybeUninit<TypeName>,error:Option<Diagnostic>,
@@ -122,7 +122,7 @@ pub(super) struct BoundReference<'a> {
 }
 
 pub(super) async fn bind<'world>(world:&'world World,input:&TypeName,source:&Source,span:Span,
-    module:&str,imports:&[String],builtin:Builtin)->Result<BoundReference<'world>> {
+    module:&str,imports:&crate::names::Imports,builtin:Builtin)->Result<BoundReference<'world>> {
     let name=builtin.canonical(&input.name).unwrap_or(&input.name);
     let (count,pending_count)=match input.count.as_ref() {
         None => (None,0),
@@ -196,7 +196,7 @@ struct PathLookup<'world, 'a> {
     world: &'world World,
     name: &'a TypeName,
     module: &'a str,
-    imports: &'a [String],
+    imports: &'a crate::names::Imports,
     record: Option<&'world RecordDeclaration>,
     selected: Option<(&'world RecordDeclaration, crate::syntax::Type)>,
 }
@@ -231,7 +231,7 @@ unsafe extern "C" fn path_ordinary_record(raw: *mut c_void) -> u32 {
 impl World {
     /// Resolve each selected member in the scope of its declaration before laying out the leaf.
     pub(crate) async fn output_path_type(&self, input: &TypeName, fields: &[&str], source: &Source,
-        span: Span, module: &str, imports: &[String],
+        span: Span, module: &str, imports: &crate::names::Imports,
     ) -> Result<ir::Ty> {
         let mut path = ContractPath { index: 0, count: fields.len() as u64 };
         let mut input = Cow::Borrowed(input);

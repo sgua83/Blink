@@ -26,17 +26,17 @@ impl World {
         Ok(())
     }
     pub(crate) async fn c_function_reference(
-        &self,name:&TypeName,source:&Source,span:Span,module:&str,imports:&[String],
+        &self,name:&TypeName,source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
     )->crate::Result<CFunctionType> {
         unsafe{self.call(c_function::reference(self,name,source,span,module,imports)).await}
     }
     pub(crate) async fn bind_c_function_reference(
         &self,result:TypeName,parameters:Vec<(Access,TypeName)>,outputs:&[ContractPredicate],
-        context:(&Source,Span,&str,&[String]),
+        context:(&Source,Span,&str,&crate::names::Imports),
     )->crate::Result<CFunctionType> {
         unsafe{self.call(c_function::declaration(self,result,parameters,outputs,context)).await}
     }
-    pub(crate) async fn c_function_signature(&self,function:&CFunctionType,source:&Source,span:Span,module:&str,imports:&[String])
+    pub(crate) async fn c_function_signature(&self,function:&CFunctionType,source:&Source,span:Span,module:&str,imports:&crate::names::Imports)
         ->crate::Result<(Vec<CallParameter>,Option<Ty>,bool)> {
         unsafe{self.call(c_function::signature(self,function,source,span,module,imports)).await}
     }

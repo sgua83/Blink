@@ -152,7 +152,7 @@ impl Builder<'_> {
         let lexical = LexicalScope::Values {
             source: self.scope.source().clone(),
             module: self.scope.module().into(),
-            imports: self.scope.imports().to_vec(),
+            imports: self.scope.imports().clone(),
             bindings: self.scope.bindings().clone(),
             span,
             parameters: parameters.clone(),

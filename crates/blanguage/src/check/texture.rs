@@ -57,7 +57,7 @@ fn wire_format(format: Option<TextureFormat>) -> u32 {
 async fn array_length(
     world: &World,
     length: crate::ast::BorrowedShape<'_>,
-    context: (&Source, &str, &[String]),
+    context: (&Source, &str, &crate::names::Imports),
     span: Span,
     actual: Option<u32>,
 ) -> Result<Option<u32>> {
@@ -75,7 +75,7 @@ async fn array_length(
 pub(super) async fn shape(
     world: &World,
     texture: TextureType<'_>,
-    context: (&Source,&str,&[String]),
+    context: (&Source,&str,&crate::names::Imports),
     span: Span,
 ) -> Result<Option<u32>> {
     let Some(length) = texture.length else { return Ok(None); };
@@ -86,7 +86,7 @@ pub(super) async fn binding(
     world: &World,
     param: &Param,
     texture: TextureType<'_>,
-    context: (&Source, &str, &[String]),
+    context: (&Source, &str, &crate::names::Imports),
 ) -> Result<TextureBinding> {
     Ok(TextureBinding {
         name: param.name.clone(),
@@ -101,7 +101,7 @@ async fn borrow_match(
     param: &Param,
     binding: &TextureBinding,
     count: Option<u32>,
-    context: (&Source, &str, &[String]),
+    context: (&Source, &str, &crate::names::Imports),
 ) -> Result<TextureBorrow> {
     let texture = param.ty.texture_type();
     let parameter = texture.map_or_else(TextureParameterType::default, |texture| TextureParameterType {
@@ -129,13 +129,13 @@ pub(super) async fn compatible(
     param: &Param,
     binding: &TextureBinding,
     count: Option<u32>,
-    context: (&Source, &str, &[String]),
+    context: (&Source, &str, &crate::names::Imports),
 ) -> Result<bool> {
     Ok(unsafe { world.call(borrow_match(world, param, binding, count, context)).await }? == TextureBorrow::Match)
 }
 
 impl Builder<'_> {
-    pub(super) async fn texture_parameter(&self, param: &Param, resource: &TextureReference, context:(&Source,&str,&[String]), span: Span) -> Result<()> {
+    pub(super) async fn texture_parameter(&self, param: &Param, resource: &TextureReference, context:(&Source,&str,&crate::names::Imports), span: Span) -> Result<()> {
         let binding = &self.program.textures[resource.source.binding];
         match unsafe { self.world.call(borrow_match(self.world, param, binding, resource.shape(self.program), context)).await }? {
             TextureBorrow::Match => Ok(()),

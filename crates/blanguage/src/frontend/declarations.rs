@@ -1,5 +1,5 @@
 //! The B catalog holds the keys, ordering, and owning locations of native values.
-use crate::{frontend::{Definition, NameResolution}, names::Bytes};
+use crate::{frontend::{Definition, NameResolution}, names::{Bytes, Imports, NameRows}};
 use std::{ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::Arc};
 
 type Address = *mut c_void;
@@ -44,9 +44,8 @@ unsafe extern "C" {
     fn ordered_entry(ordered: Address, index: u64) -> Entry;
     #[link_name = "bootstrap.declarations::release"]
     fn release(catalog: &Catalog, drop_value: unsafe extern "C" fn(Address));
-    #[link_name = "bootstrap.declarations::resolve"]
-    fn resolve(catalog: &Catalog, name: Bytes, module: Bytes, imports: *const c_void, count: u64,
-        import_name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
+    #[link_name = "bootstrap.declarations::resolve_imports"]
+    fn resolve(catalog: &Catalog, name: Bytes, module: Bytes, imports: NameRows,
         visible: unsafe extern "C" fn(Address) -> u32) -> Resolution;
 }
 
@@ -182,7 +181,7 @@ impl Visibility for Arc<Definition> {
     fn is_public(&self) -> bool { self.public }
 }
 
-impl<T> Visibility for (T, crate::ast::Source, String, Arc<[String]>) {
+impl<T> Visibility for (T, crate::ast::Source, String, Imports) {
     fn is_public(&self) -> bool { self.1.path.extension().is_some_and(|extension| extension == "h") }
 }
 
@@ -205,11 +204,10 @@ impl<T: Visibility> Directory<T> {
         ResolutionCatalog { catalog: &self.catalog, visible: visible::<T> }
     }
 
-    pub(crate) fn resolve(&self, name: &str, module: &str, imports: &[String]) -> NameResolution {
+    pub(crate) fn resolve(&self, name: &str, module: &str, imports: &Imports) -> NameResolution {
         let directory = self.resolution_catalog();
         let result = unsafe {
-            resolve(directory.catalog, Bytes::new(name), Bytes::new(module), imports.as_ptr().cast(),
-                imports.len() as u64, import_name, directory.visible)
+            resolve(directory.catalog, Bytes::new(name), Bytes::new(module), imports.view(), directory.visible)
         };
         match result.count {
             0 => NameResolution::Missing,

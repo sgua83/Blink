@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     Definition, Diagnostic,
     check::generics::Actual,
-    frontend::declarations::{ResolutionCatalog, import_name},
+    frontend::declarations::ResolutionCatalog,
     syntax::{self, wire},
 };
 use std::{ffi::c_void, mem, ptr, sync::Arc};
@@ -189,9 +189,7 @@ struct MatchStack {
 struct RecordNames<'a> {
     directory: ResolutionCatalog<'a>,
     module_name: NameBytes,
-    imports: *const c_void,
-    count: u64,
-    import_name: unsafe extern "C" fn(*const c_void, u64) -> crate::names::Bytes,
+    imports: crate::names::NameRows,
     tracking: u32,
 }
 fn host() -> Host {
@@ -312,7 +310,7 @@ struct Context<'a> {
     callee: &'a Arc<Definition>,
     source: &'a Source,
     module: &'a str,
-    imports: &'a [String],
+    imports: &'a crate::names::Imports,
     span: Span,
 }
 struct Frame<'a, 'b> {
@@ -541,7 +539,7 @@ unsafe extern "C" fn track_record_name(raw: *mut c_void, name: NameBytes) {
     let input = crate::build::Declaration::RecordName {
         name: unsafe { text(name) }.into(),
         module: context.callee.module.clone(),
-        imports: context.callee.imports.to_vec(),
+        imports: context.callee.imports.iter().map(str::to_owned).collect(),
     };
     context.world.build_declarations.as_ref().unwrap().borrow_mut().insert(input);
 }
@@ -649,7 +647,7 @@ impl<'a, 'b> Specialization<'a, 'b> {
         key: &'a str,
         actuals: &'a [Actual<'b>],
         explicit: Option<&'a [GenericArgument]>,
-        (source, module, imports): (&'a Source, &'a str, &'a [String]),
+        (source, module, imports): (&'a Source, &'a str, &'a crate::names::Imports),
         span: Span,
     ) -> Self {
         let callee = &world.functions[key];
@@ -689,9 +687,7 @@ impl<'a, 'b> Specialization<'a, 'b> {
         let names = RecordNames {
             directory: c.world.declarations.records.resolution_catalog(),
             module_name: NameBytes::new(&c.callee.module),
-            imports: c.callee.imports.as_ptr().cast(),
-            count: c.callee.imports.len() as u64,
-            import_name,
+            imports: c.callee.imports.view(),
             tracking: u32::from(c.world.build_declarations.is_some()),
         };
         unsafe { walk_specialization(&mut self.cursor, host(), ptr::from_mut(&mut *self.data).cast(), MATCH_STACK, names) }
@@ -702,7 +698,7 @@ pub(crate) async fn specialize(
     key: &str,
     actuals: &[Actual<'_>],
     explicit: Option<&[GenericArgument]>,
-    context: (&Source, &str, &[String]),
+    context: (&Source, &str, &crate::names::Imports),
     span: Span,
 ) -> Result<Instance> {
     let mut query = Specialization::new(world, key, actuals, explicit, context, span);

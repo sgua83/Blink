@@ -125,28 +125,28 @@ pub(super) use model::shape as borrowed_shape;
 impl World {
     pub(crate) async fn source_shape(
         &self,shape:&crate::syntax::Shape,bindings:&Arc<crate::generics::Bindings>,
-        source:&Source,span:Span,module:&str,imports:&[String],
+        source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
     )->Result<u32>{
         model::source_shape(self,shape,bindings,source,span,module,imports).await
     }
     pub(crate) async fn shape(
-        &self,shape:&Option<Shape>,source:&Source,span:Span,module:&str,imports:&[String],
+        &self,shape:&Option<Shape>,source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
     )->Result<Option<u32>>{
         borrowed_shape(self,shape.as_ref().map(Shape::borrowed),source,span,module,imports).await
     }
 }
 
 // 编号与形状共享原整数表达式、类型及常量求值所有者。
-pub(crate) async fn variant_discriminant(world:&World,identity:&str,source:&Source,module:&str,imports:&[String],representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>)->Result<u32> {
+pub(crate) async fn variant_discriminant(world:&World,identity:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>)->Result<u32> {
     unsafe { world.call(integer_expression(world,&format!("<variant-tag>:{identity}"),source,module,imports,representation,expression,bindings,
         ("B268","变体编号必须是可完全编译期求值的底层整数"))).await }
 }
-async fn integer_expression(world:&World,key:&str,source:&Source,module:&str,imports:&[String],representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str))->Result<u32> {
+async fn integer_expression(world:&World,key:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str))->Result<u32> {
     bindings.check_expression(expression,source)?;
     unsafe { world.call(integer_value(world,key,source,module,imports,representation,expression.span(),bindings,diagnostic,
         async |builder| unsafe { world.call(builder.expr(expression)) .await })) .await }
 }
-async fn integer_value(world:&World,key:&str,source:&Source,module:&str,imports:&[String],representation:&Ty,
+async fn integer_value(world:&World,key:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,
     span:Span,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str),
     read:impl std::ops::AsyncFnOnce(&mut Builder<'_>)->Result<Option<Value>>)->Result<u32> {
     unsafe { world.call(world.evaluating_constants.evaluate(key, async || {

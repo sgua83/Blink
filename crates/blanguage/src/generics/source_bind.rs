@@ -80,7 +80,7 @@ impl BindingFrame {
 struct SourceBinding<'a> {
     source: syntax::SourceView<'a>,
     bindings: &'a Arc<Bindings>,
-    context: (&'a Source, &'a str, &'a [String]),
+    context: (&'a Source, &'a str, &'a crate::names::Imports),
     span: Span,
     frames: Vec<BindingFrame>,
     error: Option<Diagnostic>,
@@ -89,7 +89,7 @@ struct SourceBinding<'a> {
 impl<'a> SourceBinding<'a> {
     fn new(
         source: syntax::SourceView<'a>, bindings: &'a Arc<Bindings>, cursor: BindingCursor,
-        context: (&'a Source, &'a str, &'a [String]), span: Span,
+        context: (&'a Source, &'a str, &'a crate::names::Imports), span: Span,
     ) -> Self {
         Self { source, bindings, context, span, frames: vec![BindingFrame::new(cursor)], error: None }
     }
@@ -202,7 +202,7 @@ impl<'a> SourceBinding<'a> {
 
 pub(super) async fn type_name(
     bindings: &Arc<Bindings>, world: &World, source: &syntax::Type,
-    context: (&Source, &str, &[String]), span: Span,
+    context: (&Source, &str, &crate::names::Imports), span: Span,
 ) -> Result<TypeName> {
     let node = source.signature_node();
     let cursor = unsafe { type_start(node.storage, node.offset) };
@@ -213,7 +213,7 @@ pub(super) async fn type_name(
 
 pub(super) async fn arguments(
     bindings: &Arc<Bindings>, world: &World, arguments: &syntax::List<wire::ArgumentNode>,
-    context: (&Source, &str, &[String]), span: Span,
+    context: (&Source, &str, &crate::names::Imports), span: Span,
 ) -> Result<Vec<GenericArgument>> {
     let source = arguments.source_view();
     let cursor = unsafe { arguments_start(arguments.source_slice()) };

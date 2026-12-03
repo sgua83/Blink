@@ -17,3 +17,6 @@ extern "C" void release(address catalog, cfn<void,address> drop_value) on cpu
 extern "C" Resolution resolve(address catalog, NameBytes name, NameBytes module, address imports,
     u64 count, cfn<NameBytes,address,u64> import_name, cfn<u32,address> visible) on cpu
     requires nonzero(import_name) requires nonzero(visible);
+
+extern "C" Resolution resolve_imports(address catalog,NameBytes name,NameBytes module,NameRows imports,
+    cfn<u32,address> visible) on cpu requires nonzero(visible);

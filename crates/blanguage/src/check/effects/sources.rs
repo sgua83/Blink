@@ -39,7 +39,7 @@ impl<'b, 'w> Scope<'b, 'w> {
     pub fn current(builder: &'b Builder<'w>) -> Self {
         Self { world: builder.world, lexical: &builder.scope, builder: Some(builder), binding_uses: None, bindings: Vec::new(), writes: None }
     }
-    async fn declared_type(&self, syntax: &TypeName, context: (&Source,&str,&[String]), span: Span) -> Result<Ty> {
+    async fn declared_type(&self, syntax: &TypeName, context: (&Source,&str,&crate::names::Imports), span: Span) -> Result<Ty> {
         let (source,module,imports)=context;
         let ty = unsafe { self.world.call(self.world.ty(syntax, source, span, module, imports)).await }?;
         Ok(if syntax.dataset {
@@ -120,7 +120,7 @@ impl<'b, 'w> Scope<'b, 'w> {
         if let Some(key) = self.world.resolve(name, self.lexical.module(), self.lexical.imports(), true).unique() {
             let definition = &self.world.functions[&key];
             if definition.function.kind() == FunctionKind::Constant {
-                let context = (&definition.source, definition.module.as_str(), definition.imports.as_ref());
+                let context = (&definition.source, definition.module.as_str(), &definition.imports);
                 let span = definition.function.span();
                 let bindings = Arc::new(crate::generics::Bindings::default());
                 let ty = unsafe { self.world.call(bindings.type_name(self.world, &definition.function.result(), context, span)).await }?;
@@ -210,7 +210,7 @@ impl<'b, 'w> Scope<'b, 'w> {
                 let actuals = unsafe { self.world.call(self.call_actuals(args, limit)).await }?;
                 let instance = unsafe { self.world.call(generics::specialize(self.world, &key, &actuals, explicit, (self.lexical.source(), self.lexical.module(), self.lexical.imports()), span)).await }?;
                 let definition=&instance.definition;
-                let context=(&definition.source,definition.module.as_str(),definition.imports.as_ref());
+                let context=(&definition.source,definition.module.as_str(),&definition.imports);
                 let result=unsafe { self.world.call(instance.bindings.type_name(self.world,&definition.function.result(),context,span)).await }?;
                 if result.name=="void"||result.is_never(){return Ok(None);}
                 return unsafe { self.world.call(self.declared_type(&result,context,span)).await }.map(Some);

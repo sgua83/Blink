@@ -17,6 +17,28 @@ NameBytes text(ModuleView module,Text name) on cpu {
     if(name.kind!=0){bytes=module.source.storage.text;}
     return NameBytes(at(bytes,name.range.start),name.range.end-name.range.start);
 }
+u64 write_imports(ModuleView module,Slice imports,address output,u64 start) on cpu {
+    u64 index=0u64;
+    while (index<imports.count) {
+        let name=node<Text>(module,imports.offset+index*size_of<Text>());
+        unsafe_position<NameBytes>(at(output,(start+index)*size_of<NameBytes>()))=text(module,name);
+        index+=1u64;
+    }
+    return start+index;
+}
+
+extern "C" NameRows collect_module_imports(read ImportSources sources,u32 ordered) on cpu {
+    let header=ModuleView(address(),sources.interface);
+    let body=ModuleView(address(),sources.implementation);
+    let declared=node<ModuleNode>(header,header.source.offset).imports;
+    Slice implemented=Slice(0u64,0u64);
+    if (sources.has_implementation!=0) { implemented=node<ModuleNode>(body,body.source.offset).imports; }
+    let rows=allocate_name_rows(declared.count+implemented.count,0u64);
+    let first=write_imports(header,declared,rows,0u64);
+    let count=write_imports(body,implemented,rows,first);
+    return NameRows(rows,ordered!=0 ? order_imports(rows,count) : count);
+}
+
 bool named<const N:u32>(NameBytes name,read array<u8,N> expected) on cpu {
     if(name.length!=u64(N)){return false;}
     for(index in 0..N){if(unsafe_position<u8>(at(name.bytes,u64(index)))!=expected[index]){return false;}}
@@ -214,7 +236,7 @@ bool load_declarations(LoadInput input,NameBytes module_name,Slice declarations,
 
 ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
     requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
-    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     NameBytes empty=NameBytes(address(),0u64);
     ModuleResult failed=ModuleResult(0,empty);
@@ -236,8 +258,8 @@ ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
     if(present!=address()){return ModuleResult(1,entry(present).name);}
     host.enter(host.context,frame.owner);
     u64 index=0u64;
-    while(index<frame.imports){
-        let requested=host.import_name(frame.owner,index);
+    while(index<frame.imports.count){
+        let requested=name_at(frame.imports.data,index);
         let imported=load(host,ModuleRequest::Import,requested);
         if(imported.success==0){return failed;}
         if(compare_name(imported.name,requested)!=0){
@@ -252,7 +274,7 @@ ModuleResult load_opened(ModuleFrame frame,ModuleLoadHost host) on cpu
 
 extern "C" ModuleResult load(ModuleLoadHost host,ModuleRequest request,NameBytes name) on cpu
     requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
-    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     address compiled=address();
     if(request!=ModuleRequest::Entry){
@@ -516,7 +538,7 @@ extern "C" u32 load_export_types(StorageView storage,Slice arguments,address con
 
 extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoadHost host) on cpu
     requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
-    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     ExportWalk walk=export_walk(storage,arguments);
     let owner=next_export_owner(walk);
@@ -532,7 +554,7 @@ extern "C" u32 load_export_modules(StorageView storage,Slice arguments,ModuleLoa
 extern "C" u32 load_captured_modules(address owners,u64 count,cfn<NameBytes,address,u64> name,ModuleLoadHost host) on cpu
     requires nonzero(name)
     requires nonzero(host.compiled) requires nonzero(host.open) requires nonzero(host.close)
-    requires nonzero(host.enter) requires nonzero(host.import_name)
+    requires nonzero(host.enter)
     requires nonzero(host.insert_type) requires nonzero(host.insert_function) requires nonzero(host.report) {
     u64 index=0u64;
     while(index<count){

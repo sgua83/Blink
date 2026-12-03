@@ -181,7 +181,7 @@ struct Context<'a> {
     source: &'a Source,
     span: Span,
     module: &'a str,
-    imports: &'a [String],
+    imports: &'a crate::names::Imports,
 }
 struct RecordState<'a> {
     source: &'a syntax::Record,
@@ -1039,7 +1039,7 @@ unsafe extern "C" fn task(raw: *mut c_void, error: u32) -> u32 {
 }
 
 pub(super) async fn resolve(
-    world:&World,value:&TypeName,source:&Source,span:Span,module:&str,imports:&[String],
+    world:&World,value:&TypeName,source:&Source,span:Span,module:&str,imports:&crate::names::Imports,
     stack:&mut ActiveTypes,
 )->Result<Ty> {
     let context=Context{world,source,span,module,imports};

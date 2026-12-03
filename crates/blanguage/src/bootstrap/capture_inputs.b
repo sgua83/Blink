@@ -25,7 +25,7 @@ struct CaptureStep { CaptureImports imports; u32 status; };
 CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on cpu
     requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider) {
     CaptureOpened opened = host.open(host.context, name);
-    CaptureImports empty=CaptureImports(address(),0u64);
+    CaptureImports empty=CaptureImports(NameRows(address(),0u64),address());
     if (opened.status == CaptureStatus::Failed) { return CaptureStep(empty,0); }
     if (opened.status == CaptureStatus::Ignored) { return CaptureStep(empty,1); }
     // The catalog owner is a nonzero marker for every present module name.
@@ -73,10 +73,10 @@ void release_capture(inout CaptureStack stack,handle heap,cfn<void,CaptureImport
 
 u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
     requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.name) requires nonzero(host.close) {
+    requires nonzero(host.close) {
     CaptureStep step=open_capture(host,visited,name);
     CaptureImports imports=step.imports;
-    if (imports.count == 0u64) { return step.status; }
+    if (imports.names.count == 0u64) { return step.status; }
     handle heap=GetProcessHeap();
     CaptureStack active=CaptureStack(address(),0u64,0u64);
     if (!push_capture(active,heap,imports)) {
@@ -87,18 +87,18 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
     while (active.count!=0u64) {
         address slot=capture_frame(active.rows,active.count-1u64);
         CaptureFrame frame=unsafe_position<CaptureFrame>(slot);
-        if (frame.next==frame.imports.count) {
+        if (frame.next==frame.imports.names.count) {
             active.count-=1u64;
             host.close(frame.imports);
             continue;
         }
-        NameBytes next=host.name(frame.imports,frame.next);
+        NameBytes next=name_at(frame.imports.names.data,frame.next);
         unsafe_position<CaptureFrame>(slot).next+=1u64;
         if (find(visited,next)!=address()) { continue; }
         CaptureStep child=open_capture(host,visited,next);
         status=child.status;
         if (status!=1) { break; }
-        if (child.imports.count!=0u64 && !push_capture(active,heap,child.imports)) {
+        if (child.imports.names.count!=0u64 && !push_capture(active,heap,child.imports)) {
             host.close(child.imports);
             status=CAPTURE_OUT_OF_MEMORY;
             break;
@@ -110,7 +110,7 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
 
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
     requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.export) {
+    requires nonzero(host.close) requires nonzero(host.export) {
     Catalog visited=Catalog(address(),0u64,0u64,address());
     // The export ABI borrows the catalog only for synchronous re-entry.
     address names=unsafe_address(address_bits(address_of(visited)));
@@ -127,7 +127,7 @@ extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
 
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
     requires nonzero(host.open) requires nonzero(host.source_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.name) requires nonzero(host.close) requires nonzero(host.provider) {
+    requires nonzero(host.close) requires nonzero(host.provider) {
     if (host.provider(host.context,name)==0 || find(visited,name)!=address()) { return 1; }
     u32 result=capture_branch(host,visited,name);
     return result==1 ? 2 : result;

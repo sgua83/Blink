@@ -21,7 +21,7 @@ enum Clauses<'a> {
 pub(super) struct Contract<'a> {
     pub(super) source: &'a crate::Source,
     pub(super) module: &'a str,
-    pub(super) imports: &'a [String],
+    pub(super) imports: &'a crate::names::Imports,
     public: bool,
     clauses: Clauses<'a>,
 }
@@ -34,7 +34,7 @@ impl<'a> From<&'a crate::generics::Instance> for Contract<'a> {
     }
 }
 impl<'a> Contract<'a> {
-    pub(super) fn signature(source:&'a crate::Source,module:&'a str,imports:&'a [String],
+    pub(super) fn signature(source:&'a crate::Source,module:&'a str,imports:&'a crate::names::Imports,
         argument_count:usize,outputs:&'a [ContractPredicate],span:Span)->Self {
         Self { source,module,imports,public:false,clauses:Clauses::Signature(argument_count,outputs,span) }
     }
@@ -136,7 +136,7 @@ enum ConditionParameters<'a> {
 struct ConditionScope<'a> {
     source: &'a Source,
     module: &'a str,
-    imports: &'a [String],
+    imports: &'a crate::names::Imports,
     public: bool,
     parameters: ConditionParameters<'a>,
 }
@@ -599,7 +599,7 @@ impl TaskGuard {
         map:impl Fn(bounds::Operand)->Option<bounds::Operand>,
     )->Result<Vec<Presence>> {
         let source=builder.scope.source().clone();
-        let definition=Contract::signature(&source,"",&[],0,&[],span);
+        let definition=Contract::signature(&source,"",&crate::names::Imports::EMPTY,0,&[],span);
         let mut inputs=BTreeMap::new();
         for (name,(ty,words)) in &self.inputs {
             let mut regs=Vec::with_capacity(words.len());
@@ -700,7 +700,7 @@ async fn normalize(world: &World, definition: ConditionScope<'_>, returned: &Typ
 
 pub(crate) async fn bind_function_contracts(
     world: &World, result: &TypeName, parameters: &[(Access, TypeName)], outputs: &[ContractPredicate],
-    source: &crate::Source, span: Span, module: &str, imports: &[String],
+    source: &crate::Source, span: Span, module: &str, imports: &crate::names::Imports,
 ) -> Result<Vec<ContractPredicate>> {
     if outputs.is_empty() { return Ok(Vec::new()); }
     let contract = ConditionScope { source, module, imports, public: false,
@@ -768,7 +768,7 @@ async fn validate_output<'a>(world:&World,value: &str, condition: &OutputConditi
     // conditions consume the original handle/length storage type.
     let element;
     let ty = if let Some(reference) = &ty.dataset {
-        element = unsafe { world.call(world.ty(reference, source, span, "", &[])).await }?;
+        element = unsafe { world.call(world.ty(reference, source, span, "", &crate::names::Imports::EMPTY)).await }?;
         &element
     } else { ty };
 

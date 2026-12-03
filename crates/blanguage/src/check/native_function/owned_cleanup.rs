@@ -6,7 +6,7 @@ struct Header{parameters:Arc<[Param]>,lexical:LexicalScope,contracts:[FunctionCo
 fn header(builder:&Builder<'_>,name:&str,ty:&Ty,span:Span)->Header{
  let parameters:Arc<[Param]>=Arc::from([Param{name:"value".into(),ty:ty.syntax(),access:Access::Value,span}]);
  let contracts=[FunctionContract{kind:ContractKind::Requires,predicate:ContractPredicate::Cleanup{value:"value".into(),condition:OutputCondition::Bool(true)},span}];
- let lexical=LexicalScope::Values{source:builder.scope.source().clone(),module:builder.scope.module().to_owned(),imports:builder.scope.imports().to_vec(),bindings:builder.scope.bindings().clone(),span,parameters:parameters.clone(),source_definition:None,
+ let lexical=LexicalScope::Values{source:builder.scope.source().clone(),module:builder.scope.module().to_owned(),imports:builder.scope.imports().clone(),bindings:builder.scope.bindings().clone(),span,parameters:parameters.clone(),source_definition:None,
   source_context:Arc::new(SourceContext{instance:Some(Arc::from(name)),inlined_at:Box::default(),domain_path:Arc::from([])})};
  Header{parameters,lexical,contracts}
 }

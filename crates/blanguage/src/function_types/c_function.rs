@@ -82,7 +82,7 @@ unsafe extern "C" {
     fn signature_step(state:*mut SignatureCursor,result:ResultShape,context:*mut c_void,host:SignatureHost)->SignatureNeed;
 }
 #[derive(Clone,Copy)]
-struct Context<'a> {world:&'a World,source:&'a Source,span:Span,module:&'a str,imports:&'a [String]}
+struct Context<'a> {world:&'a World,source:&'a Source,span:Span,module:&'a str,imports:&'a crate::names::Imports}
 impl Context<'_> {
     async fn reference(&self,input:&TypeName)->Result<TypeName> {
         unsafe { self.world.call(self.world.type_reference(input,self.source,self.span,self.module,self.imports)).await }
@@ -146,14 +146,14 @@ async fn drive_binding(mut f:Binding<'_>,mut cursor:BindingCursor)->Result<CFunc
     let contracts=unsafe{c.world.call(crate::check::outputs::bind_function_contracts(c.world,&result,&f.parameters,f.outputs,c.source,c.span,c.module,c.imports)).await}?;
     Ok(CFunctionType{result,parameters:f.parameters,contracts})
 }
-pub(super) async fn reference(world:&World,input:&TypeName,source:&Source,span:Span,module:&str,imports:&[String])->Result<CFunctionType> {
+pub(super) async fn reference(world:&World,input:&TypeName,source:&Source,span:Span,module:&str,imports:&crate::names::Imports)->Result<CFunctionType> {
     let f=Binding{context:Context{world,source,span,module,imports},outputs:input.contracts.as_deref().map_or(&[],|v|v.as_slice()),
         result:None,parameters:Vec::new(),error:None};
     let cursor=unsafe{reference_start((input as *const TypeName).cast(),input.arguments.len() as u64)};
     unsafe{world.call(drive_binding(f,cursor)).await}
 }
 pub(super) async fn declaration(world:&World,result:TypeName,parameters:Vec<(Access,TypeName)>,outputs:&[ContractPredicate],
-    (source,span,module,imports):(&Source,Span,&str,&[String]))->Result<CFunctionType> {
+    (source,span,module,imports):(&Source,Span,&str,&crate::names::Imports))->Result<CFunctionType> {
     let result=Box::new(result);
     let cursor=unsafe{declaration_start((&*result as *const TypeName).cast(),parameters.len() as u64)};
     let f=Binding{context:Context{world,source,span,module,imports},outputs,result:None,parameters,error:None};
@@ -308,7 +308,7 @@ pub(crate) async fn named_signature<'a>(world: &'a World, instance: &'a crate::g
 }
 
 pub(super) async fn signature(world: &World, function: &CFunctionType, source: &Source,
-    span: Span, module: &str, imports: &[String]) -> Result<(Vec<CallParameter>, Option<Ty>, bool)> {
+    span: Span, module: &str, imports: &crate::names::Imports) -> Result<(Vec<CallParameter>, Option<Ty>, bool)> {
     let context = Context {world, source, span, module, imports};
     let signature = unsafe { world.call(drive_signature(SignatureInput::Indirect(function), context)).await }?;
     Ok((signature.parameters, signature.result, signature.never))

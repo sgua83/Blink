@@ -1,6 +1,6 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
 use super::ProviderBindings;
-use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, object::{Kind, Object}, parser, syntax};
+use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, object::{Kind, Object}, names::{ImportLease as CaptureImports, Imports}, parser, syntax};
 use std::{
     ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop}, path::{Path, PathBuf}, ptr, sync::Arc,
 };
@@ -15,7 +15,7 @@ struct SourceInput {
 }
 struct CapturedBody {
     implementation: Option<Arc<syntax::Module>>,
-    imports: Arc<[String]>,
+    imports: Imports,
 }
 struct SourceFile {
     path: PathBuf,
@@ -173,7 +173,7 @@ unsafe extern "C" fn parse_provider_interface(record: *mut c_void, data: *mut c_
     unsafe { record.cast::<InterfaceRow<ParsedProvider>>().write(InterfaceRow { name: input.name.into(), text, value }); }
 }
 
-type CapturedInterface = (Arc<syntax::Module>, Option<Arc<[String]>>);
+type CapturedInterface = (Arc<syntax::Module>, Option<Imports>);
 
 pub(super) struct CapturedUnit {
     interfaces: Interfaces<ast::Result<CapturedInterface>>,
@@ -257,25 +257,11 @@ struct CaptureOpened {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct CaptureImports { data: *const String, count: usize }
-
-impl CaptureImports {
-    const EMPTY: Self = Self { data: ptr::null(), count: 0 };
-
-    fn retain(imports: &Arc<[String]>) -> Self {
-        if imports.is_empty() { return Self::EMPTY; }
-        Self { data: Arc::into_raw(imports.clone()).cast(), count: imports.len() }
-    }
-}
-
-#[repr(C)]
 struct CaptureHost {
     context: *mut std::ffi::c_void,
     open: unsafe extern "C" fn(*mut std::ffi::c_void, CaptureName) -> CaptureOpened,
     source_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
     bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void, u32) -> CaptureImports,
-    name: unsafe extern "C" fn(CaptureImports, usize) -> CaptureName,
     close: unsafe extern "C" fn(CaptureImports),
     provider: unsafe extern "C" fn(*const std::ffi::c_void, CaptureName) -> u32,
     export: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> u32,
@@ -304,7 +290,7 @@ impl CaptureState<'_, '_> {
         let current = body.get_or_insert_with(|| {
             let implementation_path = crate::source_path::with_extension(path, u16::from(b'b'));
             let implementation = crate::read_implementation(&implementation_path)?;
-            let imports = crate::names::module_imports(interface, implementation.as_deref());
+            let imports = Imports::syntax(interface, implementation.as_deref(), true);
             Ok(CapturedBody { implementation, imports })
         }).as_ref().ok()?;
         Some(CaptureOpened {
@@ -351,7 +337,7 @@ impl CaptureState<'_, '_> {
 
 fn capture_host(context: *mut std::ffi::c_void) -> CaptureHost {
     CaptureHost { context, open: capture_open, source_imports: capture_source_imports,
-        bind_provider: capture_bind_provider, name: capture_name, close: capture_close, provider: capture_provider,
+        bind_provider: capture_bind_provider, close: capture_close, provider: capture_provider,
         export: capture_export }
 }
 
@@ -360,24 +346,20 @@ unsafe extern "C" fn capture_open(context: *mut std::ffi::c_void, name: CaptureN
     state.open(name)
 }
 unsafe extern "C" fn capture_source_imports(value: *const c_void) -> CaptureImports {
-    CaptureImports::retain(unsafe { &*value.cast::<Arc<[String]>>() })
+    unsafe { &*value.cast::<Imports>() }.lease()
 }
 unsafe extern "C" fn capture_bind_provider(
     context: *mut c_void, name: CaptureName, value: *const c_void, expand: u32,
 ) -> CaptureImports {
     let interface = unsafe { &*value.cast::<Arc<syntax::Module>>() }.clone();
-    let imports = (expand != 0).then(|| crate::names::module_imports(&interface, None));
-    let frame = imports.as_ref().map_or(CaptureImports::EMPTY, CaptureImports::retain);
+    let imports = (expand != 0).then(|| Imports::syntax(&interface, None, true));
+    let frame = imports.as_ref().map_or(CaptureImports::EMPTY, Imports::lease);
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
     state.interfaces.put(unsafe { name.text() }, interface.source.text.clone(), Ok((interface, imports)));
     frame
 }
-unsafe extern "C" fn capture_name(imports: CaptureImports, index: usize) -> CaptureName {
-    CaptureName::from_str(unsafe { &*imports.data.add(index) })
-}
 unsafe extern "C" fn capture_close(imports: CaptureImports) {
-    let slice = std::ptr::slice_from_raw_parts(imports.data, imports.count);
-    drop(unsafe { Arc::from_raw(slice) });
+    unsafe { imports.release() };
 }
 unsafe extern "C" fn capture_provider(context: *const std::ffi::c_void, name: CaptureName) -> u32 {
     let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
@@ -435,7 +417,7 @@ impl Inputs {
     }
     pub(crate) fn source(
         &self, path: &Path,
-    ) -> ast::Result<(Arc<syntax::Module>, Option<Arc<syntax::Module>>, Arc<[String]>)> {
+    ) -> ast::Result<(Arc<syntax::Module>, Option<Arc<syntax::Module>>, Imports)> {
         let missing = |path| Diagnostic {
             source: Source { path, text: "".into() },
             span: Span::default(), code: "B020",

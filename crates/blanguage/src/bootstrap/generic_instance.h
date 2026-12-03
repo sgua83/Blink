@@ -84,9 +84,7 @@ struct RecordDirectory { address catalog; cfn<u32,address> visible; };
 struct RecordNames {
     RecordDirectory directory;
     NameBytes module_name;
-    address imports;
-    u64 count;
-    cfn<NameBytes,address,u64> import_name;
+    NameRows imports;
     u32 tracking;
 };
 extern "C" Need walk_specialization(inout SpecializeCursor root,Host host,address context,MatchStack stack,RecordNames names) on cpu
@@ -96,7 +94,7 @@ extern "C" Need walk_specialization(inout SpecializeCursor root,Host host,addres
     requires nonzero(host.element) requires nonzero(host.view) requires nonzero(host.dataset_syntax)
     requires nonzero(host.cfn_slot) requires nonzero(host.type_name) requires nonzero(host.track_record_name)
     requires nonzero(stack.current) requires nonzero(stack.push) requires nonzero(stack.pop)
-    requires nonzero(names.directory.visible) requires nonzero(names.import_name);
+    requires nonzero(names.directory.visible);
 extern "C" InstanceChecks bind_instance(SignatureNode function,u32 tracking,u64 type_count,u64 value_count,
     InstanceHost host,address context) on cpu
     requires nonzero(host.implementation) requires nonzero(host.external)

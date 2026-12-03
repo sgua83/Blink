@@ -21,7 +21,7 @@ impl Argument {
     }
 
 }
-pub(super) async fn parameter_type(world: &World, param: &Param, context: (&Source,&str,&[String],FunctionKind), target: Target) -> Result<Ty> {
+pub(super) async fn parameter_type(world: &World, param: &Param, context: (&Source,&str,&crate::names::Imports,FunctionKind), target: Target) -> Result<Ty> {
     let(source,module,imports,kind)=context;
     let declared=&param.ty;
     let mut name = declared.clone();

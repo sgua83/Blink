@@ -55,13 +55,13 @@ unsafe extern "C" fn lookup(context: *mut c_void, caller: u64, name: NameBytes, 
     let name = unsafe { name.text() };
     if let Some(inputs) = lookup.inputs {
         inputs.borrow_mut().insert(Declaration::RecordName {
-            name: name.into(), module: d.module.clone(), imports: d.imports.to_vec(),
+            name: name.into(), module: d.module.clone(), imports: d.imports.iter().map(str::to_owned).collect(),
         });
     }
     if !lookup.world.resolve(name, &d.module, &d.imports, false).is_missing() { return 1; }
     if let Some(inputs) = lookup.inputs {
         inputs.borrow_mut().insert(Declaration::ValueName {
-            name: name.into(), module: d.module.clone(), imports: d.imports.to_vec(),
+            name: name.into(), module: d.module.clone(), imports: d.imports.iter().map(str::to_owned).collect(),
         });
     }
     match lookup.world.resolve(name, &d.module, &d.imports, true) {

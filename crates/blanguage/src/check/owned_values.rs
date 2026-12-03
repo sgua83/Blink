@@ -51,7 +51,7 @@ pub(super) enum StorageLayout {
 
 impl StorageLayout {
     async fn resolve(
-        world: &World, ty: &TypeName, context: (&Source, &str, &[String]), span: Span,
+        world: &World, ty: &TypeName, context: (&Source, &str, &crate::names::Imports), span: Span,
     ) -> Result<Self> {
         let (source, module, imports) = context;
         let value = unsafe { world.call(world.ty(ty, source, span, module, imports)).await }?;
@@ -71,7 +71,7 @@ impl StorageLayout {
     }
 }
 
-pub(super) async fn storage_type(world:&World,ty:&TypeName,context:(&Source,&str,&[String]),span:Span)->Result<Ty> {
+pub(super) async fn storage_type(world:&World,ty:&TypeName,context:(&Source,&str,&crate::names::Imports),span:Span)->Result<Ty> {
     let layout = unsafe { world.call(StorageLayout::resolve(world, ty, context, span)).await }?;
     Ok(match layout {
         StorageLayout::Value(value) => value,

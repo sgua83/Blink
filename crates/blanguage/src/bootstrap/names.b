@@ -3,13 +3,45 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" address HeapReAlloc(handle heap,u32 flags,address rows,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
+
+address allocate_name_rows(u64 count,u64 text_bytes) on cpu {
+    if (count==0u64) { return address(); }
+    let rows=HeapAlloc(GetProcessHeap(),0,count*size_of<NameBytes>()+text_bytes);
+    if (rows==address()) { abort(); }
+    return rows;
+}
+
+extern "C" void release_name_rows(NameRows rows) on cpu {
+    if (rows.data!=address()) { HeapFree(GetProcessHeap(),0,rows.data); }
+}
+
+extern "C" NameRows copy_name_rows(address source,u64 count) on cpu {
+    u64 bytes=0u64;
+    u64 index=0u64;
+    while (index<count) { bytes+=name_at(source,index).length;index+=1u64; }
+    let rows=allocate_name_rows(count,bytes);
+    u64 offset=count*size_of<NameBytes>();
+    index=0u64;
+    while (index<count) {
+        let name=name_at(source,index);
+        let destination=unsafe_address(address_bits(rows)+offset);
+        RtlMoveMemory(destination,name.bytes,name.length);
+        unsafe_position<NameBytes>(row_at<NameBytes>(rows,index))=NameBytes(destination,name.length);
+        offset+=name.length;
+        index+=1u64;
+    }
+    return NameRows(rows,order_imports(rows,count));
+}
+
 
 extern "C" DependencyEntry enter_dependency(address path, NameBytes key) on cpu {
     DependencyPath active=unsafe_position<DependencyPath>(path);
     u64 at=active.count;
     while (at!=0u64) {
         at-=1u64;
-        if (equal(import_at(active.rows,at),key)) {
+        if (equal(name_at(active.rows,at),key)) {
             return DependencyEntry(DependencyStatus::Recursive,0u64);
         }
     }
@@ -52,7 +84,7 @@ extern "C" void release_dependencies(address path) on cpu {
 
 NameBytes empty() on cpu {return NameBytes(unsafe_address(0u64),0u64);}
 u8 byte_at(NameBytes value,u64 at) on cpu {return unsafe_position<u8>(unsafe_address(address_bits(value.bytes)+at));}
-NameBytes import_at(address imports,u64 at) on cpu {return unsafe_position<NameBytes>(row_at<NameBytes>(imports,at));}
+extern "C" NameBytes name_at(address rows,u64 index) on cpu {return unsafe_position<NameBytes>(row_at<NameBytes>(rows,index));}
 bool equal(NameBytes a,NameBytes b) on cpu {
     if(a.length!=b.length){return false;}
     u64 at=0u64;while(at<a.length){if(byte_at(a,at)!=byte_at(b,at)){return false;}at+=1u64;}return true;
@@ -129,7 +161,7 @@ extern "C" u64 order_imports(address names, u64 count) on cpu {
     u64 at = 0u64;
     NameBytes previous = empty();
     while (at < count) {
-        NameBytes name = import_at(names, at);
+        NameBytes name = name_at(names, at);
         if (unique == 0u64 || !equal(name, previous)) {
             unsafe_position<NameBytes>(row_at<NameBytes>(names, unique)) = name;
             previous = name;
@@ -204,7 +236,7 @@ bool local_module_name(address local, u64 count, NameBytes name) on cpu {
     u64 last = count;
     while (first < last) {
         u64 middle = first + (last - first) / 2u64;
-        i32 order = compare_name(import_at(local, middle), name);
+        i32 order = compare_name(name_at(local, middle), name);
         if (order == 0) { return true; }
         if (order < 0) { first = middle + 1u64; }
         else { last = middle; }
