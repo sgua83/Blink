@@ -93,6 +93,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     for (name, module) in [
         ("builtin_type", "codec/builtin_type"),
         ("number_text", "codec/number_text"),
+        ("ir_inspection", "codec/ir_inspection"),
         ("shared_type_layout", "codec/type_layout"),
         ("condition_tree", "codec/condition_tree"),
         ("scalar_ranges", "codec/scalar_ranges"),

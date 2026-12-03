@@ -1819,4 +1819,4 @@ impl CFunctionType {
     }
 }
 
-mod inspect;
+mod query;
