@@ -193,11 +193,11 @@ void resize_tree(address owner,OrderedTree tree,u64 stride,u64 capacity) on cpu 
     unsafe_position<OrderedTree>(owner).capacity = capacity;
 }
 
-void grow(address owner, OrderedTree tree, u64 bytes) on cpu requires nonzero(bytes) {
-    u64 limit = 9223372036854775807u64 / bytes;
-    if (tree.count == limit) { abort(); return; }
-    u64 capacity = tree.capacity == 0u64 ? 4u64 : tree.count + min(tree.count,limit - tree.count);
-    resize_tree(owner,tree,bytes,capacity);
+void grow(address owner, OrderedTree tree, u64 bytes, u64 required) on cpu requires nonzero(bytes) {
+    let limit = 9223372036854775807u64 / bytes;
+    if (required > limit) { abort(); return; }
+    let capacity = tree.capacity == 0u64 ? 4u64 : tree.capacity + min(tree.capacity,limit - tree.capacity);
+    resize_tree(owner,tree,bytes,max(required,capacity));
 }
 
 extern "C" void fact_tree_reserve(address owner,u64 count) on cpu {
@@ -234,7 +234,7 @@ extern "C" void fact_tree_copy(address original, address output) on cpu {
 address ordered_tree_prepare(address owner,u64 stride) on cpu requires nonzero(stride) {
     OrderedTree tree=unsafe_position<OrderedTree>(owner);
     if(tree.count==tree.capacity){
-        grow(owner,tree,stride);
+        grow(owner,tree,stride,tree.count+1u64);
         tree=unsafe_position<OrderedTree>(owner);
     }
     return row(tree.records,stride,tree.count+1u64);
@@ -843,7 +843,10 @@ extern "C" u64 fact_tree_union_count(address left,address right) on cpu {
 }
 
 extern "C" void fact_tree_extend_ordered(address output,address source,u64 count) on cpu {
-    fact_tree_reserve(output,count);
+    let tree = unsafe_position<OrderedTree>(output);
+    if (count > tree.capacity) {
+        grow(output,tree,size_of<FactCell>(),count);
+    }
     FactCursor cursor = fact_tree_cursor(source);
     u64 position = 0u64;
     address key = fact_tree_next(source,address_of(cursor),0);
