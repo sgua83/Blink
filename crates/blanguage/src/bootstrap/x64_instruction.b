@@ -253,8 +253,8 @@ void literal_padding(u64 base, u64 from, u64 start) on cpu {
     }
 }
 
-extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,address context,TailHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.probe) requires nonzero(host.literal) {
+extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
+    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.reference) {
     address uses = literals.data;
     u64 use_count = literals.count;
     // LiteralUse is four consecutive u64 words. The sorter moves each complete row.
@@ -275,11 +275,14 @@ extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,addr
         }
         index+=1u64;
     }
-    TailStorage storage=host.reserve(context,bytes,references+u64(first_literal!=probe_end),references);
+    // The Win64 header is four bytes, followed by up to six bytes per operation and alignment.
+    u64 unwind_capacity=4u64+((6u64*operations.count+3u64)/4u64)*4u64;
+    TailStorage storage=host.reserve(context,bytes,references+u64(first_literal!=probe_end),references,unwind_capacity);
+    u64 unwind_bytes=unwind_write(operations.data,operations.count,prolog,storage.unwind);
     u64 count=0u64;
     if(probe!=0u64){
         append_stack_probe(storage.image,end,probe);
-        host.probe(context,end,probe);
+        host.reference(context,end,address_of(probe),1u64,size_of<u64>());
         tail_region(storage.regions,count,probe_end,TailRegionKind::StackProbe);
         count+=1u64;
     }
@@ -308,11 +311,12 @@ extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,addr
             patch_relative(unsafe_address(base+item.field),item.field,start);
             index+=1u64;
         }
-        host.literal(context,start,group,index-first);
+        address fields=address_of(unsafe_position<LiteralUse>(group).field);
+        host.reference(context,start,fields,index-first,size_of<LiteralUse>());
         tail_region(storage.regions,count,cursor,TailRegionKind::Literal);
         count+=1u64;
     }
-    return CodeTail(cursor,count);
+    return CodeTail(cursor,count,unwind_bytes);
 }
 
 u64 register_instruction(u64 at, u16 opcode, u8 prefix, bool wide, u8 reg, u8 operand) on cpu {

@@ -39,12 +39,11 @@ extern "C" void release_literal_uses(read LiteralUses uses) on cpu;
 
 enum TailRegionKind:u32 { StackProbe=0; Alignment=1; Literal=2; };
 struct TailRegion { u64 end; TailRegionKind kind; };
-struct CodeTail { u64 end; u64 region_count; };
-struct TailStorage { address image; address regions; };
+struct CodeTail { u64 end; u64 region_count; u64 unwind_bytes; };
+struct TailStorage { address image; address regions; address unwind; };
 struct TailHost {
-    cfn<TailStorage,address,u64,u64,u64> reserve;
-    cfn<void,address,u64,u64> probe;
-    cfn<void,address,u64,address,u64> literal;
+    cfn<TailStorage,address,u64,u64,u64,u64> reserve;
+    cfn<void,address,u64,address,u64,u64> reference;
 };
 
 // The destination has room for 17 bytes. The caller supplies a nonempty frame.
@@ -64,9 +63,9 @@ extern "C" u64 argument_register(u8 slot, u32 float_size, bool to_home, address 
 // The caller owns sixteen bytes for computing and writing a frame address.
 extern "C" u64 abi_stack_pointer(u32 offset, u32 slot, address output) on cpu;
 
-// Order the original uses in place, reserve the exact tail, and publish its references.
-extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,address context,TailHost host) on cpu
-    requires nonzero(host.reserve) requires nonzero(host.probe) requires nonzero(host.literal);
+// Finalize the code tail and unwind bytes. The reference callback borrows fields for this call.
+extern "C" CodeTail finish_tail(u64 end,u64 probe,read LiteralUses literals,Span operations,u8 prolog,
+    address context,TailHost host) on cpu requires nonzero(host.reserve) requires nonzero(host.reference);
 // The field address refers to the four-byte displacement at offset in the image.
 extern "C" void patch_relative(address field, u64 offset, u64 target) on cpu;
 // Known-target jump: output has five bytes and offset is its function-relative start.

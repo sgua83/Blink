@@ -6,9 +6,6 @@ mod allocation;
 use allocation::{Allocation, Frame, PacketAllocation};
 #[path="application.rs"]
 mod application;
-#[path="unwind.rs"]
-mod unwind;
-pub(crate) use unwind::{encode as unwind_info, Operation as UnwindOperation};
 #[path="custom_reduce.rs"]
 mod custom_reduce;
 #[path="operands.rs"]
@@ -42,6 +39,14 @@ const BUFFER_BYTES: u32 = std::mem::size_of::<BufferAddress>() as u32;
 const BUFFER_STRIDE: u32 = std::mem::offset_of!(BufferAddress, stride) as u32;
 
 #[repr(C)]
+struct UnwindOperation {
+    offset: u8,
+    reg: u8,
+    kind: u16,
+    amount: u32,
+}
+
+#[repr(C)]
 struct FrameOutput {
     code: *mut u8,
     operations: *mut UnwindOperation,
@@ -64,17 +69,9 @@ struct RangeFrameHost {
 }
 
 #[repr(C)]
-struct LiteralUse {
-    bits: Bits,
-    field: usize,
-    ordinal: usize,
-    wide: u64,
-}
-
-#[repr(C)]
 #[derive(Default)]
 struct LiteralUses {
-    data: *mut LiteralUse,
+    data: *mut std::ffi::c_void,
     count: usize,
     capacity: usize,
 }
@@ -89,58 +86,58 @@ impl Drop for LiteralUses {
 struct TailStorage {
     image: *mut u8,
     regions: *mut super::Region,
+    unwind: *mut u8,
 }
 
 #[repr(C)]
 struct TailHost {
-    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize, usize) -> TailStorage,
-    probe: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
-    literal: unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const LiteralUse, usize),
+    reserve: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize, usize, usize) -> TailStorage,
+    reference: unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const usize, usize, usize),
 }
 
 struct TailOutput<'a> {
     image: &'a mut Vec<u8>,
     regions: Vec<super::Region>,
     references: Vec<super::TailReference>,
+    unwind: Vec<u8>,
 }
 
 unsafe extern "C" fn reserve_tail(
-    context: *mut std::ffi::c_void, bytes: usize, regions: usize, references: usize,
+    context: *mut std::ffi::c_void, bytes: usize, regions: usize, references: usize, unwind: usize,
 ) -> TailStorage {
     let output = unsafe { &mut *context.cast::<TailOutput<'_>>() };
     output.image.reserve_exact(bytes);
     output.regions.reserve_exact(regions);
     output.references.reserve_exact(references);
-    TailStorage { image: output.image.as_mut_ptr(), regions: output.regions.as_mut_ptr() }
+    output.unwind.reserve_exact(unwind);
+    TailStorage {
+        image: output.image.as_mut_ptr(),
+        regions: output.regions.as_mut_ptr(),
+        unwind: output.unwind.as_mut_ptr(),
+    }
 }
 
-unsafe extern "C" fn publish_probe_reference(context: *mut std::ffi::c_void, target: usize, field: usize) {
-    let references = unsafe { &mut (*context.cast::<TailOutput<'_>>()).references };
-    references.push(super::TailReference { target, rel32_fields: vec![field] });
-}
-
-unsafe extern "C" fn publish_literal_references(
-    context: *mut std::ffi::c_void,
-    target: usize,
-    uses: *const LiteralUse,
-    count: usize,
+unsafe extern "C" fn publish_tail_reference(
+    context: *mut std::ffi::c_void, target: usize, fields: *const usize, count: usize, stride: usize,
 ) {
+    // Each field in the loan is a live, aligned usize in the original patch records.
+    let rel32_fields = (0..count).map(|index| unsafe { fields.byte_add(index * stride).read() }).collect();
     let references = unsafe { &mut (*context.cast::<TailOutput<'_>>()).references };
-    let uses = unsafe { std::slice::from_raw_parts(uses, count) };
-    references.push(super::TailReference { target, rel32_fields: uses.iter().map(|item| item.field).collect() });
+    references.push(super::TailReference { target, rel32_fields });
 }
 
 #[repr(C)]
 struct CodeTail {
     end: usize,
     region_count: usize,
+    unwind_bytes: usize,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.x64_instruction::release_literal_uses"]
     fn release_literal_uses(uses: &LiteralUses);
     #[link_name = "bootstrap.x64_instruction::finish_tail"]
-    fn finish_tail(end: usize, probe: usize, literals: &LiteralUses,
+    fn finish_tail(end: usize, probe: usize, literals: &LiteralUses, operations: Span, prolog: u8,
         context: *mut std::ffi::c_void, host: TailHost) -> CodeTail;
     #[link_name = "bootstrap.x64_instruction::emit_map_range"]
     fn emit_map_range(input: MapRangeInput, host: MapRangeHost) -> RangeBodyProduct;
@@ -267,18 +264,20 @@ impl Emitter<'_> {
     // and any local helpers. Their references move with the same image.
     fn finish(mut self, stack_bytes: u32) -> NativeCode {
         let function_end = self.code.len();
-        let unwind = unwind::encode(self.prolog, &self.unwind);
-        let mut output = TailOutput { image: &mut self.code, regions: Vec::new(), references: Vec::new() };
+        let mut output = TailOutput {
+            image: &mut self.code, regions: Vec::new(), references: Vec::new(), unwind: Vec::new(),
+        };
         unsafe {
             let tail = finish_tail(
-                function_end, self.probe, &self.literals,
+                function_end, self.probe, &self.literals, Span::slice(&self.unwind), self.prolog,
                 std::ptr::from_mut(&mut output).cast(),
-                TailHost { reserve: reserve_tail, probe: publish_probe_reference, literal: publish_literal_references },
+                TailHost { reserve: reserve_tail, reference: publish_tail_reference },
             );
             output.image.set_len(tail.end);
             output.regions.set_len(tail.region_count);
+            output.unwind.set_len(tail.unwind_bytes);
         }
-        let TailOutput { regions, references, .. } = output;
+        let TailOutput { regions, references, unwind, .. } = output;
         NativeCode {
             bytes: self.code,
             relocations: self.relocations,
