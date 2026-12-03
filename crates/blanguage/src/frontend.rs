@@ -1342,7 +1342,7 @@ pub(crate) fn read_world<'a>(
         ExportRequests::Text(requests.iter())
     };
     let mut world = world.publish();
-    execution::infer(&mut world, build_declarations.as_ref());
+    execution::infer(&mut world, build_declarations.as_ref(), worker, path)?;
     let mut world = World::new(Arc::new(world), worker.clone());
     prepare_world(&mut world, path, build_declarations.is_some())?;
     world.build_declarations = build_declarations;

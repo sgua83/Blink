@@ -1,8 +1,12 @@
-use crate::{Declarations, ast::*, build::{Declaration, InputDeclarations}, syntax::wire};
-use std::{cell::RefCell, ffi::c_void};
+use crate::{
+    Declarations, Definition, build::{Declaration, InputDeclarations}, compiler::Worker,
+    frontend::declarations::ResolutionCatalog, names::{Bytes, NameRows}, syntax::wire,
+};
+use std::{cell::RefCell, ffi::c_void, path::Path};
 
 /// Participation inferred from definitions, not a source function kind or runtime permit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
 pub(crate) enum Requirement {
     #[default]
     Invocation,
@@ -12,88 +16,109 @@ pub(crate) enum Requirement {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct NameBytes { bytes: *const u8, length: u64 }
-impl NameBytes {
-    fn new(name: &str) -> Self { Self { bytes: name.as_ptr(), length: name.len() as u64 } }
-    unsafe fn text<'a>(self) -> &'a str {
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.length as usize)) }
-    }
-}
+struct BodyState { domain: u32, local: u32, host: u32, target: u32, requirement: Requirement }
 
 #[repr(C)]
-struct FunctionInput { key: NameBytes, source: wire::SignatureNode, compiled: u32, requirement: u32 }
-#[derive(Clone, Copy, Default)]
+struct BodyPlan { state: BodyState, body: wire::Slice }
+
 #[repr(C)]
-struct BodyState { domain: u32, local: u32, host: u32, requirement: u32 }
+struct CallEdge { caller: u64, callee: u64, next: u64, statement: u32 }
+
 #[repr(C)]
-struct CallEdge { caller: u64, callee: u64, statement: u64 }
+struct CallScope { module_name: Bytes, imports: NameRows }
+
+#[allow(dead_code)] // Set by the B declaration resolver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum CallKind { Function, Record, Missing, Ambiguous, Stage }
+
+#[repr(C)]
+struct ResolvedCall { callee: u64, kind: CallKind }
 
 struct Lookup<'a> {
     world: &'a Declarations,
-    functions: &'a [FunctionInput],
-    inputs: Option<&'a RefCell<InputDeclarations>>,
+    caller: u64,
+    definition: &'a Definition,
+    inputs: Option<InputDeclarations>,
     calls: Vec<CallEdge>,
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.participation::scan"]
-    fn scan(functions: *const FunctionInput, count: u64, states: *mut BodyState, context: *mut c_void,
-        lookup: unsafe extern "C" fn(*mut c_void, u64, NameBytes, u32) -> u32);
-    #[link_name = "bootstrap.participation::less_call"]
-    fn less_call(left: *const c_void, right: *const c_void, context: *const c_void) -> u32;
+    #[link_name = "bootstrap.participation::plan_body"]
+    fn plan_body(source: wire::SignatureNode, compiled: u32, requirement: Requirement) -> BodyPlan;
+    #[link_name = "bootstrap.participation::resolve_call"]
+    fn resolve_call(name: Bytes, scope: CallScope, records: ResolutionCatalog<'_>,
+        functions: ResolutionCatalog<'_>) -> ResolvedCall;
+    #[link_name = "bootstrap.participation::scan_body"]
+    fn scan_body(source: wire::SignatureNode, plan: BodyPlan, context: *mut c_void,
+        lookup: unsafe extern "C" fn(*mut c_void, Bytes, u32) -> CallKind) -> BodyState;
     #[link_name = "bootstrap.participation::solve"]
-    fn solve(functions: *const FunctionInput, count: u64, states: *mut BodyState, calls: *mut CallEdge, call_count: u64,
-        less: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> u32);
+    fn solve(states: *mut BodyState, count: usize, calls: *mut CallEdge, call_count: usize) -> bool;
 }
 
-// This adapter asks the original World and records its original dependency. B owns
-// the source traversal and participation rules; this callback retains no B address.
-unsafe extern "C" fn lookup(context: *mut c_void, caller: u64, name: NameBytes, statement: u32) -> u32 {
+unsafe extern "C" fn lookup(context: *mut c_void, name: Bytes, statement: u32) -> CallKind {
     let lookup = unsafe { &mut *context.cast::<Lookup<'_>>() };
-    let key = unsafe { lookup.functions[caller as usize].key.text() };
-    let d = &lookup.world.functions[key];
-    let name = unsafe { name.text() };
-    if let Some(inputs) = lookup.inputs {
-        inputs.borrow_mut().insert(Declaration::RecordName {
+    let d = lookup.definition;
+    let call = unsafe { resolve_call(name, CallScope {
+        module_name: Bytes::new(&d.module), imports: d.imports.view(),
+    }, lookup.world.records.resolution_catalog(), lookup.world.functions.resolution_catalog()) };
+    if let Some(inputs) = &mut lookup.inputs {
+        let name = unsafe { name.text() };
+        inputs.insert(Declaration::RecordName {
             name: name.into(), module: d.module.clone(), imports: d.imports.iter().map(str::to_owned).collect(),
         });
-    }
-    if !lookup.world.resolve(name, &d.module, &d.imports, false).is_missing() { return 1; }
-    if let Some(inputs) = lookup.inputs {
-        inputs.borrow_mut().insert(Declaration::ValueName {
-            name: name.into(), module: d.module.clone(), imports: d.imports.iter().map(str::to_owned).collect(),
-        });
-    }
-    match lookup.world.resolve(name, &d.module, &d.imports, true) {
-        crate::frontend::NameResolution::Unique(key) => {
-            // Both views come from the same sorted original function map.
-            let callee = lookup.functions.partition_point(|function| unsafe { function.key.text() } < key.as_str());
-            lookup.calls.push(CallEdge { caller, callee: callee as u64, statement: u64::from(statement) });
-            0
+        if call.kind != CallKind::Record {
+            inputs.insert(Declaration::ValueName {
+                name: name.into(), module: d.module.clone(), imports: d.imports.iter().map(str::to_owned).collect(),
+            });
         }
-        crate::frontend::NameResolution::Missing => if crate::check::stage_intrinsic(name) { 4 } else { 2 },
-        crate::frontend::NameResolution::Ambiguous => 3,
     }
+    if call.kind == CallKind::Function {
+        lookup.calls.push(CallEdge { caller: lookup.caller, callee: call.callee, next: 0, statement });
+    }
+    if call.kind == CallKind::Missing && crate::check::stage_intrinsic(unsafe { name.text() }) {
+        return CallKind::Stage;
+    }
+    call.kind
 }
 
-pub(crate) fn infer(world: &mut Declarations, inputs: Option<&RefCell<InputDeclarations>>) {
-    let functions = world.functions.iter().map(|(key, definition)| FunctionInput {
-        key: NameBytes::new(key), source: definition.function.signature_node(),
-        compiled: u32::from(definition.compiled.is_some()),
-        requirement: match definition.execution { Requirement::Invocation => 0, Requirement::Domain => 1, Requirement::Host => 2 },
-    }).collect::<Vec<_>>();
-    let mut states = vec![BodyState::default(); functions.len()];
-    let mut lookup = Lookup { world, functions: &functions, inputs, calls: Vec::new() };
-    unsafe { scan(functions.as_ptr(), functions.len() as u64, states.as_mut_ptr(),
-        (&mut lookup as *mut Lookup<'_>).cast(), self::lookup) };
-    unsafe { solve(functions.as_ptr(), functions.len() as u64, states.as_mut_ptr(),
-        lookup.calls.as_mut_ptr(), lookup.calls.len() as u64, less_call) };
-    drop(lookup);
-    drop(functions);
-    // All source and key borrows finish before the original definitions are updated.
-    for (definition, state) in world.functions.values_mut().zip(states) {
-        std::sync::Arc::make_mut(definition).execution = match state.requirement {
-            2 => Requirement::Host, 1 => Requirement::Domain, _ => Requirement::Invocation,
-        };
+pub(crate) fn infer(world: &mut Declarations, inputs: Option<&RefCell<InputDeclarations>>,
+    worker: &Worker, path: &Path,
+) -> crate::Result<()> {
+    let mut states = Vec::with_capacity(world.functions.len());
+    let mut jobs = Vec::new();
+    for (index, (_, definition)) in world.functions.iter().enumerate() {
+        let plan = unsafe { plan_body(definition.function.signature_node(),
+            u32::from(definition.compiled.is_some()), definition.execution) };
+        states.push(plan.state);
+        if plan.body.count != 0 { jobs.push((index, definition.as_ref(), plan)); }
     }
+    let track = inputs.is_some();
+    let world_view = &*world;
+    let results = crate::parallel::try_map(worker, jobs, |_| (), |_, (index, definition, plan)| {
+        let mut call = Lookup { world: world_view, caller: index as u64, definition,
+            inputs: track.then(InputDeclarations::default), calls: Vec::new() };
+        let state = unsafe { scan_body(definition.function.signature_node(), plan,
+            std::ptr::from_mut(&mut call).cast(), lookup) };
+        Ok::<_, crate::ast::Diagnostic>((index, state, call.calls, call.inputs))
+    }).map_err(|error| match error {
+        crate::parallel::Error::Work(error) => error,
+        crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(path, error),
+    })?;
+    let mut calls = Vec::new();
+    let mut observed = inputs.map(RefCell::borrow_mut);
+    for (index, state, mut edges, dependencies) in results {
+        states[index] = state;
+        calls.append(&mut edges);
+        if let Some((target, dependencies)) = observed.as_deref_mut().zip(dependencies) {
+            target.merge(dependencies);
+        }
+    }
+    if !unsafe { solve(states.as_mut_ptr(), states.len(), calls.as_mut_ptr(), calls.len()) } {
+        return Err(crate::compiler::diagnostic(path, std::io::Error::from(std::io::ErrorKind::OutOfMemory)));
+    }
+    for (definition, state) in world.functions.values_mut().zip(states) {
+        std::sync::Arc::make_mut(definition).execution = state.requirement;
+    }
+    Ok(())
 }
