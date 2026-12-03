@@ -190,9 +190,17 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "contract_codec" => &["value_format", "condition_index", "fact_key", "proof_facts", "scalar_fold"],
                 "condition_slots" => &["clause_storage", "condition_graph", "fact_key",
                     "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
+                "host_file" => {
+                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
+                    &["path_core", "ast_storage"]
+                }
                 "host_sdk" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["path_core", "ast_storage", "coff", "bindings", "names", "metadata"]
+                    &["path_core", "ast_storage", "host_file", "names"]
+                }
+                "artifact_publish" => {
+                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
+                    &["path_core", "ast_storage", "host_file", "metadata", "names"]
                 }
                 "runtime_report" => &["ast_storage", "build_digest"],
                 "metadata_read" => &["coff_read"],
@@ -202,7 +210,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "msvc_link" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &[
-                        "artifact_encoding", "ast_storage", "bindings", "cli", "export_output", "host_sdk",
+                        "artifact_encoding", "ast_storage", "bindings", "cli", "export_output", "host_file", "host_sdk",
                         "metadata", "names", "native_select", "native_resources", "number_text", "path_core",
                     ]
                 }
@@ -233,12 +241,12 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "export_output" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["host_sdk", "path_core", "ast_storage", "metadata", "native_select", "names", "bindings"]
+                    &["host_file", "path_core", "ast_storage"]
                 }
                 "cli" => &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "export_output", "program_description"],
                 "spirv_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["spirv_observation", "spirv_reports", "bindings", "host_sdk", "ast_storage", "metadata", "native_select", "names"]
+                    &["spirv_observation", "spirv_reports", "host_file", "path_core", "ast_storage"]
                 }
                 "pe" => &["coff_read", "combine"],
                 "function_body" => &["names", "proof_facts"],
@@ -359,7 +367,9 @@ const MODULES: &[&str] = &[
     "spirv_file",
     "static_uses",
     "native_select",
+    "host_file",
     "host_sdk",
+    "artifact_publish",
     "runtime_report",
     "msvc_link",
     "module_load",

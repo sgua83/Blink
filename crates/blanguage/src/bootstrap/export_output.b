@@ -1,9 +1,10 @@
 module bootstrap.export_output;
-import bootstrap.host_sdk;
+import bootstrap.host_file;
 import blink.windows.path_core;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address allocation) on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu ensures memory(read) from "KERNEL32.dll";
 extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address input,i32 bytes,
     address output,i32 units) on cpu from "KERNEL32.dll";
@@ -25,14 +26,14 @@ extern "C" OutputIo write_export_output(OutputDirectory directory,address name,u
     i32 length = MultiByteToWideChar(65001,8,name,i32(name_bytes),wide,i32(name_bytes));
     if (length == i32(0)) {
         u32 status = GetLastError();
-        release_host_wide(wide);
+        HeapFree(GetProcessHeap(),0,wide);
         return OutputIo(OPEN_ERROR,status);
     }
-    UnitSpan full = join_tool_path(UnitSpan(directory.data,directory.length),UnitSpan(wide,u64(length)));
-    release_host_wide(wide);
-    if (full.data == address()) { return OutputIo(OPEN_ERROR,NO_MEMORY); }
+    NativePath full = join_owned_path(UnitSpan(directory.data,directory.length),UnitSpan(wide,u64(length)));
+    HeapFree(GetProcessHeap(),0,wide);
+    if (full.name == address()) { return OutputIo(OPEN_ERROR,NO_MEMORY); }
 
-    HostWriteResult written = write_host_output(full.data,full.length,data,bytes);
-    release_host_wide(full.data);
+    HostWriteResult written = write_host_output(full.name,full.units,data,bytes);
+    release_native_path(full);
     return OutputIo(u32(written.kind),written.status);
 }

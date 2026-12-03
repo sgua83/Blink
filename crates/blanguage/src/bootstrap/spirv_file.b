@@ -1,6 +1,6 @@
 module bootstrap.spirv_file;
 import bootstrap.ast_storage;
-import bootstrap.host_sdk;
+import bootstrap.host_file;
 import bootstrap.spirv_reports;
 
 extern "C" FileOutcome read_path(address path,usize units) on cpu {

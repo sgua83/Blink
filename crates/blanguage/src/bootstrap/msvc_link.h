@@ -3,6 +3,7 @@ import blink.windows.path_core;
 import bootstrap.bindings;
 import bootstrap.cli;
 import bootstrap.host_sdk;
+import bootstrap.host_file;
 import bootstrap.metadata;
 import bootstrap.native_select;
 import bootstrap.native_resources;

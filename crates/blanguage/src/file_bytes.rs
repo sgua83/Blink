@@ -127,11 +127,11 @@ unsafe extern "C" {
     #[link_name = "bootstrap.host_sdk::run_compiler_process"]
     fn run_compiler_process(directory: *const u16, arguments: *const u16, argument_units: usize,
         mask: usize, group: u16) -> ProcessOutput;
-    #[link_name = "bootstrap.host_sdk::open_shared_read"]
+    #[link_name = "bootstrap.host_file::open_shared_read"]
     fn open_host_shared_read(path: *const u16, units: usize) -> HostFileOpen;
-    #[link_name = "bootstrap.host_sdk::read_host_file"]
+    #[link_name = "bootstrap.host_file::read_host_file"]
     fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
-    #[link_name = "bootstrap.host_sdk::publish_host_file"]
+    #[link_name = "bootstrap.artifact_publish::publish_host_file"]
     fn publish_host_file(
         target: *const u16,
         target_units: usize,
@@ -142,9 +142,9 @@ unsafe extern "C" {
     ) -> HostPublishResult;
     #[link_name = "blink.windows.path_core::create_output_directories"]
     fn create_output_directories(path: *const u16, units: usize) -> u32;
-    #[link_name = "bootstrap.host_sdk::write_host_output"]
+    #[link_name = "bootstrap.host_file::write_host_output"]
     fn write_host_output(path: *const u16, units: usize, data: *const u8, bytes: usize) -> HostWriteResult;
-    #[link_name = "bootstrap.host_sdk::create_host_output"]
+    #[link_name = "bootstrap.host_file::create_host_output"]
     fn create_host_output(path: *const u16, units: usize, data: *const u8, bytes: usize) -> HostWriteResult;
     #[link_name = "bootstrap.ast_storage::release_source"]
     fn release_source(data: *mut u8) -> i32;

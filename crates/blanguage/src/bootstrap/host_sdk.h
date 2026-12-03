@@ -1,6 +1,5 @@
 module bootstrap.host_sdk;
 import bootstrap.ast_storage;
-import bootstrap.metadata;
 import blink.windows.path_core;
 
 // The original process-heap allocation owns the selected UTF-16 span.
@@ -31,28 +30,10 @@ extern "C" void drop_compiler_slots(address pool) on cpu;
 extern "C" AssignedProcessor compiler_slot_processor(address pool,usize slot) on cpu;
 extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu;
 
-struct HostFileOpen { handle file; u32 status; };
-
-// The caller owns the returned handle, with only shared reading permitted.
-extern "C" HostFileOpen open_shared_read(address path, usize units) on cpu;
-
-// The handle ends before this call returns. A successful read transfers its buffer.
-struct HostFileRead { SourceBytes bytes; u32 open_status; };
-extern "C" HostFileRead read_host_file(address path, usize units) on cpu;
-
 struct SdkVersionResult { u32 units; u32 status; };
 
 // pattern borrows units UTF-16 code units followed by NUL. selected holds 260 units.
 extern "C" SdkVersionResult find_sdk_version(address pattern, usize units, address selected) on cpu;
-
-enum HostWriteKind:u32 { Written=0; OpenError=1; WriteError=2; NoProgress=3; CloseError=4; };
-struct HostWriteResult { HostWriteKind kind; u32 status; };
-
-// The path and bytes are borrowed until the synchronous file operation returns.
-extern "C" HostWriteResult write_host_input(address path, usize units, address data, usize bytes) on cpu;
-extern "C" HostWriteResult write_host_output(address path, usize units, address data, usize bytes) on cpu;
-extern "C" HostWriteResult create_host_output(address path, usize units, address data, usize bytes) on cpu;
-extern "C" u32 remove_host_input(address path, usize units) on cpu;
 
 struct HostProcessOutput {
     SourceBytes stdout;
@@ -66,26 +47,6 @@ extern "C" HostProcessOutput run_host_process(address executable, usize units,
     address arguments, usize argument_units) on cpu;
 extern "C" HostProcessOutput capture_host_process(address executable, usize units,
     address arguments, usize argument_units, u32 flags) on cpu;
-
-struct HostFilePart { address data; usize bytes; };
-
-extern "C" HostWriteResult write_object_stack_report(UnitSpan input, UnitSpan output, UnitSpan parent,
-    address context, cfn<HostFilePart,address> render) on cpu requires nonzero(render);
-
-struct ReportFile { UnitSpan path; handle file; };
-
-// A false result leaves the consumer's diagnostic in its context.
-extern "C" bool write_disk_stack_report(address files, usize count, UnitSpan output, UnitSpan parent,
-    address context, cfn<bool,address,SourceBytes> accept, cfn<HostFilePart,address> render,
-    write HostWriteResult written) on cpu
-    requires nonzero(accept) requires nonzero(render)
-    ensures initialized(written, returned);
-
-struct HostPublishResult { HostWriteResult written; u32 replacement; u32 cleanup; };
-// A present identity selects a BLBI envelope around the original image.
-struct HostArtifact { HostFilePart data; HostFilePart identity; };
-extern "C" HostPublishResult publish_host_file(address target,usize target_units,
-    address temporary,usize temporary_units,HostArtifact artifact,u32 replace_existing) on cpu;
 
 // The native launcher holds its pipes until both streams finish. A nonzero mask
 // attaches the selected processor group before Cargo's first instruction.
@@ -105,9 +66,5 @@ struct MsvcTools {
     u32 status;
 };
 extern "C" MsvcTools discover_msvc_tools(UnitSpan program_files) on cpu;
-
-extern "C" HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu;
-
-extern "C" HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu;
 
 extern "C" UnitSpan join_tool_path(UnitSpan base,UnitSpan tail) on cpu;

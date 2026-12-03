@@ -16,7 +16,7 @@ pub struct ObjectCompilation {
     pub reused: bool,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.host_sdk::write_object_stack_report"]
+    #[link_name = "bootstrap.host_file::write_object_stack_report"]
     fn write_object_stack_report(input: UnitSpan, output: UnitSpan, parent: UnitSpan,
         context: *mut std::ffi::c_void, render: unsafe extern "C" fn(*mut std::ffi::c_void) -> HostFilePart)
         -> HostWriteResult;

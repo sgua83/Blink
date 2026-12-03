@@ -133,7 +133,7 @@ pub fn write_stack_report(inputs: &[impl AsRef<Path>], output: &Path, budget: Op
         text: Result<String>,
     }
     unsafe extern "C" {
-        #[link_name = "bootstrap.host_sdk::write_disk_stack_report"]
+        #[link_name = "bootstrap.host_file::write_disk_stack_report"]
         fn write_disk_stack_report(
             files: *mut ReportFile, count: usize, output: UnitSpan, parent: UnitSpan,
             context: *mut c_void, accept: unsafe extern "C" fn(*mut c_void, FileBytes) -> bool,
