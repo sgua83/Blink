@@ -1,5 +1,4 @@
 module bootstrap.cli;
-import codec.number_text;
 import bootstrap.export_output;
 import bootstrap.artifact_encoding;
 import bootstrap.metadata_read;
@@ -365,20 +364,3 @@ struct X64Range {
     u64 start_ip;
     CompileError error;
 };
-
-struct MsvcText { u64 start; u64 units; };
-struct MsvcWide { address data; u64 units; };
-struct MsvcGroup { address spans; u64 count; };
-struct MsvcArguments {
-    address text;
-    MsvcWide output;
-    MsvcGroup inputs;
-    MsvcWide import_library;
-    MsvcGroup search_paths;
-    MsvcGroup libraries;
-    MsvcGroup exports;
-    u64 stack_reserve;
-};
-// Paths borrow MsvcWide rows. Libraries and exports use MsvcText ranges into
-// the caller's encoded names. The caller owns those inputs and the output.
-extern "C" u64 write_msvc_arguments(MsvcArguments input, address output) on cpu;

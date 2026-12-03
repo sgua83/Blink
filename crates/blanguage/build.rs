@@ -214,8 +214,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "msvc_link" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &[
-                        "artifact_encoding", "ast_storage", "bindings", "cli", "export_output", "host_file", "host_sdk",
-                        "metadata", "names", "native_select", "native_resources", "number_text", "path_core",
+                        "artifact_encoding", "ast_storage", "bindings", "export_output", "host_file", "host_sdk",
+                        "metadata", "names", "native_select", "native_resources", "path_core",
                     ]
                 }
                 "dll_output" => &["bindings", "coff", "type_layout", "object_emit", "unwind", "x64_instruction"],
