@@ -1,5 +1,4 @@
 module bootstrap.spirv_envelope;
-import codec.type_layout;
 import bootstrap.ir_dataflow;
 import bootstrap.shader_requirements;
 import codec.ir_dataflow;

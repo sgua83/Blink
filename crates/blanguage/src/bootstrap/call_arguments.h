@@ -1,7 +1,6 @@
 module bootstrap.call_arguments;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
-import codec.type_layout;
 import codec.ir_dataflow;
 import bootstrap.ordered_tree;
 enum CallAccess:u32 {Value=0;Read=1;Write=2;InOut=3;Atomic=4;};
