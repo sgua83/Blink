@@ -64,6 +64,34 @@ extern "C" void release_task_work(address task, cfn<void,address> drop_payload) 
     HeapFree(GetProcessHeap(),0,task);
 }
 
+extern "C" CreatedTask create_task_work(TaskWorkCreate input) on cpu
+    requires nonzero(input.alignment) requires nonzero(input.initialize)
+    requires nonzero(input.entry) requires nonzero(input.drop_payload) {
+    let work = allocate_task_work(input.bytes,input.alignment);
+    input.initialize(input.context,task_work_payload(work));
+    let opened = open_task_work(work,input.entry);
+    if (opened.task == address()) { release_task_work(work,input.drop_payload); }
+    return opened;
+}
+
+extern "C" void prepare_and_submit_task_work(address task,address preparation,address context,
+    cfn<u32,address,address> prepare,cfn<void,address> drop_payload) on cpu
+    requires nonzero(prepare) requires nonzero(drop_payload) {
+    if (preparation == address() && prepare(context,task_work_payload(task)) != 0) {
+        submit_task_work(task);
+        return;
+    }
+    release_task_work(task,drop_payload);
+}
+
+extern "C" address finish_task_work(address task,address context,cfn<address,address,address> publish,
+    cfn<void,address> drop_payload) on cpu requires nonzero(publish) requires nonzero(drop_payload) {
+    wait_task_work(task);
+    let status = publish(context,task_work_payload(task));
+    release_task_work(task,drop_payload);
+    return status;
+}
+
 extern "C" RangePlan plan_ranges(u32 count, u32 workers, u32 width) on cpu
     requires nonzero(workers) requires nonzero(width) {
     u64 target = u64(workers) * 4u64;

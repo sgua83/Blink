@@ -20,6 +20,25 @@ extern "C" void wait_task_work(address task) on cpu;
 extern "C" void release_task_work(address task, cfn<void,address> drop_payload) on cpu
     requires nonzero(drop_payload);
 
+struct TaskWorkCreate {
+    usize bytes;
+    usize alignment;
+    address context;
+    cfn<void,address,address> initialize;
+    cfn<void,address,address,address> entry;
+    cfn<void,address> drop_payload;
+};
+
+// These entries own the work across synchronous handoff and Windows execution.
+extern "C" CreatedTask create_task_work(TaskWorkCreate input) on cpu
+    requires nonzero(input.alignment) requires nonzero(input.initialize)
+    requires nonzero(input.entry) requires nonzero(input.drop_payload);
+extern "C" void prepare_and_submit_task_work(address task,address preparation,address context,
+    cfn<u32,address,address> prepare,cfn<void,address> drop_payload) on cpu
+    requires nonzero(prepare) requires nonzero(drop_payload);
+extern "C" address finish_task_work(address task,address context,cfn<address,address,address> publish,
+    cfn<void,address> drop_payload) on cpu requires nonzero(publish) requires nonzero(drop_payload);
+
 struct RangePlan {
     u64 count;
     u64 grain;

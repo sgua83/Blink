@@ -11,7 +11,7 @@ use blanguage::ir::{
 };
 use std::{
     ffi::c_void,
-    mem::{ManuallyDrop, align_of, size_of},
+    mem::{MaybeUninit, align_of, size_of},
     ptr,
 };
 
@@ -333,44 +333,35 @@ type WorkEntry = unsafe extern "system" fn(*mut c_void,*mut c_void,*mut c_void);
 #[repr(C)]
 struct CreatedTask { task: *mut c_void, error: u32 }
 
-unsafe extern "C" {
-    #[link_name = "blink.windows.work::allocate_task_work"]
-    fn allocate_task_work(bytes: usize, alignment: usize) -> *mut c_void;
-    #[link_name = "blink.windows.work::task_work_payload"]
-    fn task_work_payload(task: *mut c_void) -> *mut c_void;
-    #[link_name = "blink.windows.work::open_task_work"]
-    fn open_task_work(task: *mut c_void, entry: WorkEntry) -> CreatedTask;
-    #[link_name = "blink.windows.work::submit_task_work"]
-    fn submit_task_work(task: *mut c_void);
-    #[link_name = "blink.windows.work::wait_task_work"]
-    fn wait_task_work(task: *mut c_void);
-    #[link_name = "blink.windows.work::release_task_work"]
-    fn release_task_work(task: *mut c_void, drop: unsafe extern "C" fn(*mut c_void));
+#[repr(C)]
+struct TaskWorkCreate {
+    bytes: usize,
+    alignment: usize,
+    context: *mut c_void,
+    initialize: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    entry: WorkEntry,
+    drop_payload: unsafe extern "C" fn(*mut c_void),
 }
 
-struct TaskOwner(*mut c_void);
+unsafe extern "C" {
+    #[link_name = "blink.windows.work::create_task_work"]
+    fn create_task_work(input: TaskWorkCreate) -> CreatedTask;
+    #[link_name = "blink.windows.work::prepare_and_submit_task_work"]
+    fn prepare_and_submit_task_work(task: *mut c_void, preparation: *mut c_void, context: *mut c_void,
+        prepare: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
+        drop_payload: unsafe extern "C" fn(*mut c_void));
+    #[link_name = "blink.windows.work::finish_task_work"]
+    fn finish_task_work(task: *mut c_void, context: *mut c_void,
+        publish: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+        drop_payload: unsafe extern "C" fn(*mut c_void)) -> *mut c_void;
+}
 
-impl TaskOwner {
-    fn new(work: Work) -> Self {
-        let task = unsafe { allocate_task_work(size_of::<Work>(),align_of::<Work>()) };
-        unsafe { task_work_payload(task).cast::<Work>().write(work); }
-        Self(task)
-    }
-
-    /// The Windows callback has yet to start or has already joined.
-    unsafe fn work(&mut self) -> &mut Work {
-        unsafe { &mut *task_work_payload(self.0).cast::<Work>() }
-    }
-
-    fn into_raw(self) -> *mut c_void { ManuallyDrop::new(self).0 }
+unsafe extern "C" fn initialize_task_payload(context: *mut c_void, payload: *mut c_void) {
+    unsafe { payload.cast::<Work>().write(context.cast::<Work>().read()); }
 }
 
 unsafe extern "C" fn drop_task_payload(payload: *mut c_void) {
     unsafe { ptr::drop_in_place(payload.cast::<Work>()); }
-}
-
-impl Drop for TaskOwner {
-    fn drop(&mut self) { unsafe { release_task_work(self.0,drop_task_payload); } }
 }
 
 struct TaskResults<'a> {
@@ -453,28 +444,33 @@ pub(super) unsafe fn start(
             input_type:index,output_base:buffers.output_address() as usize,positions:TaskResultPositions::default(),
         });
     }
-    let task = TaskOwner::new(Work {
+    let mut work = MaybeUninit::new(Work {
         frame: Some(worker), entry, cleanup, buffers, result_type, completion: None,
     });
     unsafe { start_type.clear_task_start(output); }
-    let opened = unsafe { open_task_work(task.0,execute) };
-    if opened.task.is_null() {
-        drop(task);
-        unsafe { start_type.publish_task_start(output,false,u64::from(opened.error)); }
-    } else {
-        let owner = task.into_raw();
-        unsafe { start_type.publish_task_start(output,true,owner as u64); }
-    }
+    let input = TaskWorkCreate { bytes: size_of::<Work>(), alignment: align_of::<Work>(),
+        context: work.as_mut_ptr().cast(), initialize: initialize_task_payload, entry: execute,
+        drop_payload: drop_task_payload };
+    let opened = unsafe { create_task_work(input) };
+    let success = !opened.task.is_null();
+    let payload = if success { opened.task as u64 } else { u64::from(opened.error) };
+    unsafe { start_type.publish_task_start(output, success, payload); }
     Ok(())
 }
 
-/// An accepted work object stays with the caller through its original write cleanup.
-pub(super) unsafe fn submit(frame:&mut Frame,owner:*mut c_void,preparation:*mut c_void)->Result<()> {
-    let mut task=TaskOwner(owner);
-    if !preparation.is_null() {
-        return Ok(());
-    }
-    let work=unsafe { task.work() };
+struct TaskSubmission<'a> {
+    frame: &'a mut Frame,
+    result: Result<()>,
+}
+
+unsafe extern "C" fn prepare_task_payload(context: *mut c_void, payload: *mut c_void) -> u32 {
+    let submission = unsafe { &mut *context.cast::<TaskSubmission<'_>>() };
+    let work = unsafe { &mut *payload.cast::<Work>() };
+    submission.result = unsafe { bind_task_frame(submission.frame, work) };
+    u32::from(submission.result.is_ok())
+}
+
+unsafe fn bind_task_frame(frame: &mut Frame, work: &mut Work) -> Result<()> {
     let worker=work.frame.as_mut().unwrap();
     let mut selected=Selection::default();
     {
@@ -483,17 +479,23 @@ pub(super) unsafe fn submit(frame:&mut Frame,owner:*mut c_void,preparation:*mut 
         };
         unsafe { TaskPacket::bind(&worker.definitions.types,work.result_type-1,work.buffers.input_mut(),&mut inputs)?; }
     }
-    unsafe { transfer(frame,worker,selected)?; }
-    let task=task.into_raw();
-    unsafe { submit_task_work(task); }
-    Ok(())
+    unsafe { transfer(frame,worker,selected) }
 }
 
-/// The task pointer is uniquely owned. Only its native handle is read while work is active.
-pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mut u8) -> *mut c_void {
-    unsafe { wait_task_work(owner); }
-    let mut task = TaskOwner(owner);
-    let work = unsafe { task.work() };
+/// An accepted work object stays with the caller through its original write cleanup.
+pub(super) unsafe fn submit(frame: &mut Frame, owner: *mut c_void, preparation: *mut c_void) -> Result<()> {
+    let mut submission = TaskSubmission { frame, result: Ok(()) };
+    unsafe { prepare_and_submit_task_work(owner, preparation, ptr::from_mut(&mut submission).cast(),
+        prepare_task_payload, drop_task_payload); }
+    submission.result
+}
+
+struct TaskCompletionOutput<'a> { frame: &'a mut Frame, completion: *mut u8 }
+
+unsafe extern "C" fn publish_task_payload(context: *mut c_void, payload: *mut c_void) -> *mut c_void {
+    let TaskCompletionOutput { frame, completion } = unsafe { &mut *context.cast::<TaskCompletionOutput<'_>>() };
+    let completion = *completion;
+    let work = unsafe { &mut *payload.cast::<Work>() };
     let status=match work.completion.take().unwrap() {
         Ok(Completion{selected,status})=>{
             let worker=work.frame.as_mut().unwrap();
@@ -522,4 +524,9 @@ pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mu
     };
     unsafe { Ty::publish_task_completion(completion,work.buffers.output(),status); }
     status
+}
+
+pub(super) unsafe fn wait(frame: &mut Frame, owner: *mut c_void, completion: *mut u8) -> *mut c_void {
+    let mut output = TaskCompletionOutput { frame, completion };
+    unsafe { finish_task_work(owner, ptr::from_mut(&mut output).cast(), publish_task_payload, drop_task_payload) }
 }
