@@ -8,11 +8,7 @@ use blcompute::{
     cpu::{CpuDataset, CpuProgram, TextureInput},
     vulkan::{Completed, Device},
 };
-use std::{
-    ffi::{OsString, c_void},
-    path::Path,
-    time::Instant,
-};
+use std::{ffi::c_void, time::Instant};
 
 #[repr(u32)]
 enum RunnerProgramStatus {
@@ -85,9 +81,8 @@ enum RunnerResult {
     Gpu(Device, Completed),
 }
 
-#[derive(Default)]
 struct RunnerInvocation<'a> {
-    arguments: &'a [OsString],
+    arguments: &'a ToolArguments,
     program: Option<ExecutableProgram>,
     datasets: Vec<Dataset>,
     textures: Vec<TextureInput>,
@@ -119,28 +114,29 @@ impl RunnerInvocation<'_> {
         component: usize,
         arg: usize,
     ) -> Result<()> {
-        let source = &self.arguments[arg];
         match kind {
             RunnerInput::DataFile => {
-                let data = Dataset::read_data(self.program(), binding, Path::new(source))?;
+                let path = self.arguments.path(arg);
+                let data = Dataset::read_data(self.program(), binding, &path)?;
                 self.datasets.push(data);
             }
             RunnerInput::DataCount => {
+                let source = &self.arguments.native()[arg];
                 let count = std::str::from_utf8(&source.as_encoded_bytes()[1..])?.parse()?;
                 let data = Dataset::new(self.program(), binding, count)?;
                 self.datasets.push(data);
             }
             RunnerInput::Texture => {
-                let path = Path::new(source);
+                let path = self.arguments.path(arg);
                 let texture = match self.program().textures()[binding].dimension {
-                    TextureDimension::D2 => blcompute::Texture2D::read(path)?.into(),
-                    TextureDimension::D3 => blcompute::Texture3D::read(path)?.into(),
+                    TextureDimension::D2 => blcompute::Texture2D::read(&path)?.into(),
+                    TextureDimension::D3 => blcompute::Texture3D::read(&path)?.into(),
                 };
                 self.textures.push(texture);
             }
             RunnerInput::Value => {
                 let scalar = self.program().uniforms()[binding].ty.components[component].0;
-                let value = source.to_str().unwrap();
+                let value = self.arguments.native()[arg].as_text().unwrap();
                 self.values.push(match scalar {
                     Scalar::F32 => Value::F32(value.parse()?),
                     Scalar::F64 => Value::F64(value.parse()?),
@@ -208,7 +204,7 @@ impl RunnerInvocation<'_> {
 
     fn write_output(&self, directory: usize, index: usize) -> Result<()> {
         let (binding, name) = &self.outputs[index];
-        let path = Path::new(&self.arguments[directory]).join(format!("{name}.bldata"));
+        let path = self.arguments.path(directory).join(format!("{name}.bldata"));
         match self.result.as_ref().unwrap() {
             RunnerResult::Cpu(data) => data[*binding].write_data(&path, 1),
             RunnerResult::Gpu(device, done) => device
@@ -243,9 +239,9 @@ unsafe extern "C-unwind" fn compile(
 ) -> RunnerProgramStatus {
     let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     let compiled = blanguage::compile_entry(
-        Path::new(&run.arguments[module]),
-        Path::new(&run.arguments[root]),
-        run.arguments[name].to_str().unwrap(),
+        &run.arguments.path(module),
+        &run.arguments.path(root),
+        run.arguments.native()[name].as_text().unwrap(),
     );
     let compiled = match compiled {
         Ok(compiled) => compiled,
@@ -282,11 +278,11 @@ unsafe extern "C-unwind" fn named_error(ctx: *mut c_void, kind: RunnerDiagnostic
     let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
     run.failure = Some(error(match kind {
         RunnerDiagnostic::MissingProgram => {
-            let name = run.arguments[index].to_str().unwrap();
+            let name = run.arguments.native()[index].as_text().unwrap();
             format!("没有公开 program {name}")
         }
         RunnerDiagnostic::ConditionalProgram => {
-            let name = run.arguments[index].to_str().unwrap();
+            let name = run.arguments.native()[index].as_text().unwrap();
             format!(
                 "{name} 具有前缀域前置条件，需要具有域所有权的原生绑定，或通过满足条件的 program 组合成无前置条件入口"
             )
@@ -359,7 +355,7 @@ unsafe extern "C-unwind" fn run_gpu(ctx: *mut c_void, timestamps: u32) -> u32 {
 
 unsafe extern "C-unwind" fn make_output_dir(ctx: *mut c_void, index: usize) -> u32 {
     let run = unsafe { &mut *ctx.cast::<RunnerInvocation<'_>>() };
-    let result = std::fs::create_dir_all(Path::new(&run.arguments[index])).map_err(Into::into);
+    let result = std::fs::create_dir_all(run.arguments.path(index)).map_err(Into::into);
     run.remember(result)
 }
 
@@ -381,8 +377,15 @@ fn main() -> Result<()> {
     let tool_args = ToolArguments::read();
     let args = tool_args.native();
     let mut invocation = RunnerInvocation {
-        arguments: tool_args.values(),
-        ..RunnerInvocation::default()
+        arguments: &tool_args,
+        program: None,
+        datasets: Vec::new(),
+        textures: Vec::new(),
+        values: Vec::new(),
+        outputs: Vec::new(),
+        start: None,
+        result: None,
+        failure: None,
     };
     let host = RunnerCommandHost {
         context: std::ptr::from_mut(&mut invocation).cast(),

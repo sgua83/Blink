@@ -27,6 +27,19 @@ mod tool_arguments {
         text: u64,
     }
 
+    impl ToolArgument {
+        #[doc(hidden)]
+        pub fn as_encoded_bytes(&self) -> &[u8] {
+            unsafe { slice::from_raw_parts(self.bytes, self.length as usize) }
+        }
+
+        #[doc(hidden)]
+        pub fn as_text(&self) -> Option<&str> {
+            // B marks this encoding as text only when it is valid UTF-8.
+            (self.text != 0).then(|| unsafe { str::from_utf8_unchecked(self.as_encoded_bytes()) })
+        }
+    }
+
     #[repr(C)]
     struct WideArgument {
         data: *const u16,
@@ -74,14 +87,11 @@ mod tool_arguments {
 
         #[doc(hidden)]
         pub fn path(&self, index: usize) -> Cow<'_, Path> {
-            let argument = &self.native()[index];
-            if argument.text == 0 {
-                let span = unsafe { &*self.arguments.spans.add(index) };
-                return Cow::Owned(OsString::from_wide(span.units()).into());
+            if let Some(text) = self.native()[index].as_text() {
+                return Cow::Borrowed(Path::new(text));
             }
-            // B marks the borrowed encoding as text only when it is valid UTF-8.
-            let bytes = unsafe { slice::from_raw_parts(argument.bytes, argument.length as usize) };
-            Cow::Borrowed(Path::new(unsafe { str::from_utf8_unchecked(bytes) }))
+            let span = unsafe { &*self.arguments.spans.add(index) };
+            Cow::Owned(OsString::from_wide(span.units()).into())
         }
 
         pub fn native(&self) -> &[ToolArgument] {
