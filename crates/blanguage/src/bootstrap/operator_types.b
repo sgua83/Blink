@@ -184,22 +184,21 @@ extern "C" MatrixBuiltin source_matrix_intrinsic(address bytes,usize length) on 
 }
 extern "C" MatrixIntrinsicPlan matrix_intrinsic(MatrixBuiltin builtin,usize count,address context,
     cfn<MatrixIntrinsicInput,address> ensures memory(read) inspect) on cpu requires nonzero(inspect) {
-    MatrixIntrinsicPlan result=MatrixIntrinsicPlan(MatrixIntrinsicStatus::Valid,0,0,0,0,0,0,0);
+    MatrixIntrinsicPlan result=MatrixIntrinsicPlan(MatrixIntrinsicStatus::Valid,0,0,0,0,0,0);
     if (count!=1u64) { result.status=MatrixIntrinsicStatus::Arity;return result; }
     MatrixIntrinsicInput input=inspect(context);
     if (input.present==0) { result.status=MatrixIntrinsicStatus::Matrix;return result; }
     result.rows=input.rows;result.columns=input.columns;
     if (builtin==MatrixBuiltin::Transpose) {
         result.result_rows=input.columns;result.result_columns=input.rows;
-        result.outputs=input.rows*input.columns;result.transpose=1;
+        result.transpose=1;
         return result;
     }
     if (input.rows!=input.columns) { result.status=MatrixIntrinsicStatus::Square;return result; }
     result.inverse=builtin!=MatrixBuiltin::Determinant ? 1 : 0;
     if (result.inverse!=0) {
         result.result_rows=input.rows;result.result_columns=input.columns;
-        result.outputs=input.rows*input.columns;
-    } else { result.outputs=1; }
+    }
     return result;
 }
 extern "C" void expand_transpose(u32 rows,u32 columns,address context,
@@ -1648,6 +1647,13 @@ extern "C" void build_variant_value(VariantInput input,VariantEmitter emitter) o
         }
         variant_borrow_map(input,true,emitter);
         emitter.action(emitter.context,VariantStep(VariantAction::PayloadFacts,0u64,0u64,0,0,0,0u64));
+    } else {
+        usize index=1u64;
+        while (index<input.components) {
+            let field=emitter.field(emitter.context,VariantSide::Storage,index);
+            emitter.action(emitter.context,VariantStep(VariantAction::ZeroBuild,index,0u64,field.scalar,0,0,0u64));
+            index+=1u64;
+        }
     }
     emitter.action(emitter.context,VariantStep(VariantAction::RetainBuild,0u64,0u64,0,0,0,0u64));
     emitter.action(emitter.context,VariantStep(VariantAction::StartActive,0u64,0u64,0,0,0,0u64));
@@ -1802,10 +1808,6 @@ void matrix_input(MatrixHost host,u64 side,u64 width) on cpu requires nonzero(ho
   matrix_control(host,MatrixControl::Release,0u64,0u64);
  }
 }
-void matrix_result(MatrixHost host) on cpu requires nonzero(host.action) {
- u64 count=matrix_control(host,MatrixControl::ResultBegin,0u64,0u64);
- u64 index=0u64;while(index<count){matrix_control(host,MatrixControl::ResultPart,0u64,0u64);index+=1u64;}
-}
 extern "C" void matrix_binary_value(Plan plan,MatrixHost host) on cpu
  requires nonzero(host.action) requires nonzero(host.emitter.emit) requires nonzero(host.emitter.output) {
  if(plan.cast_left!=0){matrix_control(host,MatrixControl::Cast,0u64,0u64);}
@@ -1813,8 +1815,8 @@ extern "C" void matrix_binary_value(Plan plan,MatrixHost host) on cpu
  u64 left=matrix_control(host,MatrixControl::Width,0u64,0u64);u64 right=matrix_control(host,MatrixControl::Width,1u64,0u64);
  matrix_control(host,MatrixControl::Reserve,left+right,0u64);
  matrix_input(host,0u64,left);matrix_input(host,1u64,right);
+ matrix_control(host,MatrixControl::ResultBegin,0u64,0u64);
  expand_matrix_binary(plan,u32(left),u32(left+right),host.emitter);
- matrix_result(host);
 }
 extern "C" MatrixIntrinsicStatus matrix_intrinsic_value(MatrixBuiltin builtin,u64 count,MatrixHost host) on cpu
  requires nonzero(host.action) requires nonzero(host.inspect) requires nonzero(host.transpose)
@@ -1829,11 +1831,10 @@ extern "C" MatrixIntrinsicStatus matrix_intrinsic_value(MatrixBuiltin builtin,u6
   return MatrixIntrinsicStatus::Valid;
  }
  u64 index=0u64;u64 components=u64(plan.rows)*u64(plan.columns);
- matrix_control(host,MatrixControl::Reserve,components,u64(plan.outputs));
+ matrix_control(host,MatrixControl::Reserve,components,0u64);
  while(index<components){matrix_control(host,MatrixControl::Part,index,0u64);index+=1u64;}
- matrix_control(host,plan.inverse!=0?MatrixControl::OriginalType:MatrixControl::Release,0u64,0u64);
+ matrix_control(host,plan.inverse!=0?MatrixControl::InverseBegin:MatrixControl::Release,0u64,0u64);
  expand_square_matrix(plan.rows,plan.inverse!=0,host.emitter);
- if(plan.inverse!=0){matrix_result(host);}else{matrix_control(host,MatrixControl::Scalar,0u64,0u64);}
  return MatrixIntrinsicStatus::Valid;
 }
 usize place_component(PlaceComponents components, usize ordinal) on cpu {

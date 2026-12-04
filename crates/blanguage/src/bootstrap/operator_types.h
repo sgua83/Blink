@@ -304,7 +304,7 @@ enum MatrixIntrinsicStatus:u32 { Valid=0; Arity=1; Matrix=2; Square=3; };
 struct MatrixIntrinsicInput { u32 present; u32 rows; u32 columns; };
 struct MatrixIntrinsicPlan {
     MatrixIntrinsicStatus status; u32 rows; u32 columns; u32 result_rows; u32 result_columns;
-    u32 outputs; u32 transpose; u32 inverse;
+    u32 transpose; u32 inverse;
 };
 extern "C" MatrixBuiltin source_matrix_intrinsic(address bytes,usize length) on cpu;
 extern "C" MatrixIntrinsicPlan matrix_intrinsic(MatrixBuiltin builtin,usize count,address context,
@@ -512,7 +512,7 @@ struct VariantView { usize component; u32 present; };
 enum VariantAction:u32 {
     InitializeBuild=0; Tag=1; StoreBuild=2; PayloadFacts=3; RetainBuild=4; StartActive=5;
     AddActive=6; Inactive=7; EndActive=8; InitializeRead=9; StoreRead=10; Borrow=11;
-    FinishRead=12; ExpectedTag=13; CompareTag=14;
+    FinishRead=12; ExpectedTag=13; CompareTag=14; ZeroBuild=15;
 };
 struct VariantStep { VariantAction action; usize component; usize other; u32 scalar; u32 offset; u32 known; u64 bits; };
 struct VariantEmitter {
@@ -568,7 +568,7 @@ extern "C" SubgroupInput subgroup_input(SubgroupBuiltin builtin,usize count,bool
 extern "C" void subgroup_emit(address operands,usize count,address context,
     cfn<void,address,usize,usize,bool> emit) on cpu requires nonzero(emit);
 
-enum MatrixControl:u32 {Cast=0;Select=1;Whole=2;Part=3;Release=4;OriginalType=5;TransposeBegin=6;ResultBegin=7;ResultPart=8;Scalar=9;Width=10;Reserve=11;};
+enum MatrixControl:u32 {Cast=0;Select=1;Whole=2;Part=3;Release=4;InverseBegin=5;TransposeBegin=6;ResultBegin=7;Width=8;Reserve=9;};
 struct MatrixCommand {MatrixControl need;u64 first;u64 second;};
 struct MatrixHost {
  MatrixEmitter emitter;

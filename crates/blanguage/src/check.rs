@@ -30,9 +30,8 @@ pub(crate) use native_function::{
     compiled_task_signature, module_bindings, module_instance_arguments,
 };
 mod flow;
-mod matrix;
 mod operators;
-use operators::atomic;
+use operators::{atomic, matrix, results};
 mod numeric_literal;
 mod owned_records;
 #[path = "check/user_owned/cleanup.rs"]
@@ -46,7 +45,6 @@ pub(crate) mod outputs;
 mod prefix;
 pub(crate) use prefix::ElementProofs;
 mod records;
-mod results;
 mod returns;
 mod selection;
 pub(crate) use application::compile_application;
