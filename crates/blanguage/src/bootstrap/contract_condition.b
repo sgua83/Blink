@@ -1,4 +1,5 @@
 module bootstrap.contract_condition;
+import bootstrap.scalar_values;
 import codec.builtin_type;
 
 address nil() on cpu {return unsafe_address(0u64);}

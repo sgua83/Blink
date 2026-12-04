@@ -1,4 +1,5 @@
 module bootstrap.value_conditions;
+import bootstrap.scalar_values;
 import bootstrap.clause_storage;
 import bootstrap.numeric_bounds;
 import bootstrap.ordered_tree;

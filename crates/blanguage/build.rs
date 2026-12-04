@@ -232,9 +232,10 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "proof_sources" => &["proof_projection"],
                 "output_proof_aliases" => &["ordered_tree", "condition_slots", "clause_storage", "fact_key", "proof_facts", "proof_origins", "proof_projection", "proof_sources", "proof_range_storage"],
                 "common_facts" => &["fact_key", "proof_facts", "output_bindings", "ordered_tree", "known_bits"],
+                "contract_condition" => &["scalar_values"],
                 "condition_codec" => &["value_wire", "contract_codec", "condition_index", "clause_storage", "proof_facts", "ordered_tree"],
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts", "ordered_tree"],
-                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree"],
+                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "ordered_tree", "proof_range_storage"],
                 "condition_slots" => &["clause_storage", "condition_index", "fact_key", "output_bindings", "proof_facts", "proof_origins", "scalar_values"],
                 "host_file" => {
                     &["path_core", "ast_storage"]

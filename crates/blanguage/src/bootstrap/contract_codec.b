@@ -1,4 +1,5 @@
 module bootstrap.contract_codec;
+import bootstrap.proof_range_storage;
 import bootstrap.ordered_tree;
 import codec.builtin_type;
 
