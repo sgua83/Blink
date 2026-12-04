@@ -1110,3 +1110,117 @@ impl Builder<'_> {
         values.result.unwrap()
     }
 }
+
+mod subgroup {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Builtin {
+        operation: SubgroupOp,
+        arity: u32,
+        rule: u32,
+    }
+
+    #[allow(dead_code)] // Produced by bootstrap.operator_types.
+    #[repr(u32)]
+    enum Fact { Shape, Numeric, Integer }
+
+    #[allow(dead_code)] // Produced by bootstrap.operator_types.
+    #[repr(u32)]
+    enum OutputShape { U32, Bool, PredicateU32, PredicateBool, Operand, BadShape, BadBits }
+
+    #[allow(dead_code)] // Produced by bootstrap.operator_types.
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    enum Input { None, Operand, Pair, BadTarget, BadArity }
+
+    unsafe extern "C" {
+        #[link_name="bootstrap.operator_types::source_subgroup_name"]
+        fn source_subgroup_name(bytes: *const u8, length: usize) -> Builtin;
+        #[link_name="bootstrap.operator_types::subgroup_input"]
+        fn subgroup_input(builtin: Builtin, count: usize, gpu: u32) -> Input;
+        #[link_name="bootstrap.operator_types::subgroup_result"]
+        fn subgroup_result(rule: u32, ty: *const Ty, fact: unsafe extern "C" fn(*const Ty, Fact) -> u32) -> OutputShape;
+        #[link_name="bootstrap.operator_types::subgroup_emit"]
+        fn subgroup_emit(operands: *const Reg, count: usize, context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, usize, Reg, u32));
+    }
+
+    unsafe extern "C" fn subgroup_fact(ty: *const Ty, fact: Fact) -> u32 {
+        let ty = unsafe { &*ty };
+        u32::from(match fact {
+            Fact::Shape => !ty.components.is_empty() && ty.fields.is_empty() && ty.view.is_none() && ty.array.is_none(),
+            Fact::Numeric => ty.is_numeric(),
+            Fact::Integer => ty.components[0].0.is_integer(),
+        })
+    }
+
+    struct Output<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        ty: &'a Ty,
+        operation: SubgroupOp,
+        lane: Option<Reg>,
+        regs: Vec<Reg>,
+    }
+
+    unsafe extern "C" fn emit_component(context: *mut c_void, index: usize, input: Reg, has_input: u32) {
+        let out = unsafe { &mut *context.cast::<Output<'_, '_>>() };
+        let dst = out.builder.reg(out.ty.components[index].0);
+        out.builder.emit(InstKind::Subgroup {
+            dst, op: out.operation, value: (has_input != 0).then_some(input), argument: out.lane,
+        });
+        out.regs.push(dst);
+    }
+
+    impl Builder<'_> {
+        pub(in crate::check) async fn subgroup(
+            &mut self, name: &str, count: usize, span: Span,
+            mut argument: impl std::ops::AsyncFnMut(&mut Self, usize) -> Result<Option<Value>>,
+            argument_span: impl Fn(usize) -> Span,
+        ) -> Option<Result<Option<Value>>> {
+            let builtin = unsafe { source_subgroup_name(name.as_ptr(), name.len()) };
+            if builtin.rule == 0 { return None; }
+            let input = unsafe { subgroup_input(builtin, count, u32::from(self.program.target == Target::Gpu)) };
+            let world = self.world;
+            Some(unsafe { world.call(async {
+                let value = match input {
+                    Input::BadTarget => return self.fail(span, "B195", "subgroup 协作需要显式 on gpu，不能作为 CPU／通用 compute 语义"),
+                    Input::BadArity => return self.fail(span, "B196", "subgroup 操作参数数量不符"),
+                    Input::None => None,
+                    Input::Operand | Input::Pair => {
+                        let Some(value) = argument(self, 0).await? else { return Ok(None); };
+                        Some(value)
+                    }
+                };
+                let lane = if matches!(input, Input::Pair) {
+                    let Some(lane) = argument(self, 1).await? else { return Ok(None); };
+                    self.require_same(&Ty::scalar(Scalar::U32), &lane.ty, argument_span(1))?;
+                    Some(lane.regs[0])
+                } else {
+                    None
+                };
+                let input_ty = value.as_ref().map_or(std::ptr::null(), |v| std::ptr::from_ref(&v.ty));
+                let shape = subgroup_result(builtin.rule, input_ty, subgroup_fact);
+                let fixed = match shape {
+                    OutputShape::U32 | OutputShape::PredicateU32 => Some(Ty::scalar(Scalar::U32)),
+                    OutputShape::Bool | OutputShape::PredicateBool => Some(Ty::scalar(Scalar::Bool)),
+                    OutputShape::Operand => None,
+                    OutputShape::BadShape => return self.fail(span, "B197", "subgroup 数值协作需要数值标量／向量，广播与 shuffle 也支持 bool；不能传记录或资源 view"),
+                    OutputShape::BadBits => return self.fail(span, "B197", "subgroup 按位协作只接受整数标量或向量"),
+                };
+                if matches!(shape, OutputShape::PredicateU32 | OutputShape::PredicateBool) {
+                    self.require_bool(value.as_ref().unwrap(), span)?;
+                }
+                let ty = fixed.as_ref().unwrap_or_else(|| &value.as_ref().unwrap().ty);
+                let count = ty.components.len();
+                let operands = value.as_ref().map_or(std::ptr::null(), |v| v.regs.as_ptr());
+                let mut out = Output { builder: self, ty, operation: builtin.operation, lane, regs: Vec::with_capacity(count) };
+                subgroup_emit(operands, count, std::ptr::from_mut(&mut out).cast(), emit_component);
+                let regs = out.regs;
+                let ty = fixed.unwrap_or_else(|| value.unwrap().ty);
+                Ok(Some(Value { proof: bounds::Proof::default(), literal: false, ty, regs, uniform: false, constant: None }))
+            }).await })
+        }
+    }
+}

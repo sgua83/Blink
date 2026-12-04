@@ -43,6 +43,32 @@ extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,
     return Optional<ParamRef>(1,ParamRef(child_at(declaration.storage,function.params,index)));
 }
 
+extern "C" CallbackSyntax callback_syntax(StorageView store,Slice arguments) on cpu {
+    let empty=Text(0,Span(0u64,0u64));
+    let no_types=Slice(0u64,0u64);
+    if(arguments.count!=1u64){return CallbackSyntax(CallbackSyntaxKind::Count,empty,no_types);}
+    let expression=read_node<ExprNode>(store,child_at(store,arguments,0u64));
+    match(expression.kind){
+        ExprKind::Name(name){return CallbackSyntax(CallbackSyntaxKind::Name,name,no_types);}
+        ExprKind::FunctionRef(value){return CallbackSyntax(CallbackSyntaxKind::Explicit,value.name,value.types);}
+        ExprKind::Number(unused){}
+        ExprKind::StaticU32(unused){}
+        ExprKind::Bool(unused){}
+        ExprKind::Member(unused){}
+        ExprKind::Index(unused){}
+        ExprKind::Call(unused){}
+        ExprKind::Invoke(unused){}
+        ExprKind::Construct(unused){}
+        ExprKind::Specialize(unused){}
+        ExprKind::Cooperate(unused){}
+        ExprKind::Target(unused){}
+        ExprKind::Unary(unused){}
+        ExprKind::Binary(unused){}
+        ExprKind::Select(unused){}
+    }
+    return CallbackSyntax(CallbackSyntaxKind::Invalid,empty,no_types);
+}
+
 bool initialized_name(NameBytes value,NameBytes name) on cpu {
     if(value.length<name.length){return false;}
     if(value.length>name.length

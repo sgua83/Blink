@@ -45,7 +45,7 @@ struct ReferenceHost {
  cfn<void,address> append;
  cfn<Text,address,u64> parameter;
  cfn<Text,address> name;
- cfn<void,address,u64,u64> rename;
+ cfn<void,address,Text,u64> rename;
  cfn<ReferenceCondition,address> condition;
 };
 extern "C" void reference_contracts(address context,u64 parameters,ReferenceHost host) on cpu

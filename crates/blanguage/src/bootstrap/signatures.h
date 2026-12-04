@@ -12,6 +12,9 @@ extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu;
 extern "C" u32 function_has_requires(SignatureNode declaration) on cpu;
 extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,u64 index) on cpu;
 extern "C" bool declares_initialized_parameter(SignatureNode declaration,u64 index) on cpu;
+enum CallbackSyntaxKind:u32 { Name=0; Explicit=1; Count=2; Invalid=3; };
+struct CallbackSyntax { CallbackSyntaxKind kind; Text name; Slice types; };
+extern "C" CallbackSyntax callback_syntax(StorageView store,Slice arguments) on cpu;
 
 enum InterfaceTypeNeed:u32 { Result=0; Parameter=1; Match=2; Mismatch=3; };
 struct InterfaceTypeCursor { u64 next; u32 matches; };

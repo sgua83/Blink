@@ -128,12 +128,30 @@ bool reference_same_text(Text left,Text right) on cpu {
  while(i<left.length){if(unsafe_position<u8>(unsafe_address(address_bits(left.bytes)+i))!=unsafe_position<u8>(unsafe_address(address_bits(right.bytes)+i))){return false;}i+=1u64;}
  return true;
 }
+void rename_argument(address value,u64 index,u64 end,ReferenceHost host) on cpu
+ requires nonzero(host.rename) {
+    array<u8,28> bytes;
+    u64 storage=address_bits(address_of(bytes[0]));
+    u64 begin=28u64;
+    u64 remaining=index;
+    while(begin==28u64 || remaining!=0u64){
+        begin-=1u64;
+        unsafe_position<u8>(unsafe_address(storage+begin))=u8(48u64+remaining%10u64);
+        remaining/=10u64;
+    }
+    array<u8,8> prefix="argument";
+    begin-=8u64;
+    for(i in 0..8){
+        unsafe_position<u8>(unsafe_address(storage+begin+u64(i)))=prefix[i];
+    }
+    host.rename(value,Text(unsafe_address(storage+begin),28u64-begin),end);
+}
 void reference_name(address value,address context,u64 parameters,ReferenceHost host) on cpu
  requires nonzero(host.parameter) requires nonzero(host.name) requires nonzero(host.rename) {
  Text name=host.name(value);u64 base=0u64;
  while(base<name.length){if(unsafe_position<u8>(unsafe_address(address_bits(name.bytes)+base))==u8(46)){break;}base+=1u64;}
  Text root=Text(name.bytes,base);u64 index=0u64;
- while(index<parameters){if(reference_same_text(root,host.parameter(context,index))){u64 end=base;if(base<name.length&&base+1u64==name.length){end=name.length;}host.rename(value,index,end);return;}index+=1u64;}
+ while(index<parameters){if(reference_same_text(root,host.parameter(context,index))){u64 end=base;if(base<name.length&&base+1u64==name.length){end=name.length;}rename_argument(value,index,end,host);return;}index+=1u64;}
 }
 void reference_condition(address value,address context,u64 parameters,ReferenceHost host) on cpu
  requires nonzero(host.parameter) requires nonzero(host.name) requires nonzero(host.rename) requires nonzero(host.condition) {

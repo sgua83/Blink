@@ -566,12 +566,10 @@ struct AtomicOperationPlan {AtomicArity arity;AtomicInputs inputs;AtomicUpdate u
 extern "C" AtomicOperationPlan atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu;
 
 extern "C" SubgroupBuiltin source_subgroup_name(address bytes,usize length) on cpu;
-struct SubgroupCursor {u32 phase;SubgroupResult result;u64 index;};
-struct SubgroupFacts {u64 count;u64 components;u32 gpu;u32 present;};
-enum SubgroupNeed:u32 {BadTarget=0;BadArity=1;Value=2;Argument=3;ArgumentType=4;Predicate=5;U32=6;Bool=7;Operand=8;Component=9;CompleteScalar=10;CompleteOperand=11;Empty=12;BadShape=13;BadBits=14;};
-struct SubgroupStep {SubgroupCursor cursor;SubgroupNeed need;};
-extern "C" SubgroupStep subgroup_step(SubgroupCursor cursor,SubgroupBuiltin builtin,SubgroupFacts facts,address ty,
- cfn<u32,address,SubgroupFact> fact) on cpu requires nonzero(fact);
+enum SubgroupInput:u32 { None=0; Operand=1; Pair=2; BadTarget=3; BadArity=4; };
+extern "C" SubgroupInput subgroup_input(SubgroupBuiltin builtin,usize count,bool gpu) on cpu;
+extern "C" void subgroup_emit(address operands,usize count,address context,
+    cfn<void,address,usize,usize,bool> emit) on cpu requires nonzero(emit);
 
 enum MatrixControl:u32 {Cast=0;Select=1;Whole=2;Part=3;Release=4;OriginalType=5;TransposeBegin=6;ResultBegin=7;ResultPart=8;Scalar=9;Width=10;Reserve=11;};
 struct MatrixCommand {MatrixControl need;u64 first;u64 second;};
