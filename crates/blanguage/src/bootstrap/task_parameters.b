@@ -266,3 +266,74 @@ extern "C" WaitExtent pack_task_arguments(address context,PacketHost host) on cp
     let size=natural_size(extent.size,alignment);
     return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
 }
+
+const usize NO_LAUNCH_GUARD=0xffffffffffffffffu64;
+struct LaunchGuardRow { usize parameter; usize index; };
+struct LaunchGuardCell { OrderedNode node; LaunchGuardRow guard; };
+
+extern "C" i32 compare_launch_guards(address left,address right) on cpu {
+    let a=unsafe_position<LaunchGuardRow>(left).parameter;
+    let b=unsafe_position<LaunchGuardRow>(right).parameter;
+    return a==b ? i32(0) : a<b ? i32(-1) : i32(1);
+}
+
+extern "C" void collect_launch_outputs(usize arguments,usize guards,address context,LaunchOutputHost host) on cpu
+    requires nonzero(host.argument) requires nonzero(host.guard) requires nonzero(host.append) {
+    OrderedTree ranks=OrderedTree(address(),0u64,0u64,0u64);
+    let tree=address_of(ranks);
+    let stride=size_of<LaunchGuardCell>();
+    usize index=0u64;
+    while(index<guards) {
+        let guard=host.guard(context,index);
+        if(guard.applicable!=0) {
+            let row=LaunchGuardRow(guard.parameter,index);
+            let found=ordered_tree_seek(tree,stride,address_of(row),c_function(compare_launch_guards));
+            let data=found.entry==address()
+                ? ordered_tree_insert_slot(tree,stride,found.parent,found.order) : found.entry;
+            unsafe_position<LaunchGuardRow>(data)=row;
+        }
+        index+=1u64;
+    }
+    index=0u64;
+    usize field=0u64;
+    while(index<arguments) {
+        let arg=host.argument(context,index);
+        if(arg.kind!=LaunchArgumentKind::Frame) {
+            if(arg.writes!=0 && arg.cleanup!=0 && arg.parameter!=NO_LAUNCH_GUARD) {
+                usize guard=NO_LAUNCH_GUARD;
+                if(arg.kind==LaunchArgumentKind::Position || arg.replaces!=0) {
+                    let key=LaunchGuardRow(arg.parameter,0u64);
+                    let found=ordered_tree_seek(tree,stride,address_of(key),c_function(compare_launch_guards));
+                    if(found.entry!=address()) { guard=unsafe_position<LaunchGuardRow>(found.entry).index; }
+                }
+                host.append(context,LaunchOutput(index,field,guard));
+            }
+            field+=1u64;
+        }
+        index+=1u64;
+    }
+    fact_tree_clear(tree);
+}
+
+extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
+    requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append) {
+    u32 tail=space.tail;
+    usize index=0u64;
+    usize marker=0u64;
+    while(index<count) {
+        let ready=host.inspect(context,index);
+        if(ready.present!=0) {
+            let begin=natural_size(tail,space.alignment);
+            if(begin>0xffffffffu64 || ready.owners>0xffffffffu64) { return 0x100000000u64; }
+            let width=u64(space.width)*ready.owners;
+            if(width>0xffffffffu64-begin) { return 0x100000000u64; }
+            tail=u32(begin+width);
+            host.append(context,LaunchOutputPlace(index,marker,u32(begin),1));
+            marker+=1u64;
+        } else {
+            host.append(context,LaunchOutputPlace(index,0u64,0,0));
+        }
+        index+=1u64;
+    }
+    return u64(tail);
+}

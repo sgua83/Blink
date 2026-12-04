@@ -2786,26 +2786,7 @@ impl Builder<'_> {
         borrowed_arguments:BTreeMap<usize,Option<(Ty,Access)>>,dataset_writes:Vec<(Access, DataReference)>,
         retired_outputs:Vec<(Place,returns::Returned)>,memory:usize,call:usize,span:Span)
         -> Result<Option<returns::Returned>> {
-        let guarded = guards.iter().filter_map(|(parameter, guard)|
-            guard.frame_output_type().map(|_| (*parameter, guard))).collect::<BTreeMap<_,_>>();
-        let positions = arguments.iter().enumerate().filter(|(_, argument)| !matches!(argument,
-            CallArgument::Value { ty, .. } if ty.name == "__blink_frame")).enumerate().filter_map(|(field, (argument_index, argument))| {
-            let (ty, access, origin, layout) = match argument {
-                CallArgument::Reference { ty, access, origin: Some(origin), .. } => (ty, access, origin, None),
-                CallArgument::Value { ty, origin: Some(origin), .. } => {
-                    let (element, access) = borrowed_arguments.get(&argument_index)?.as_ref()?;
-                    (element, access, origin, Some(ty.clone()))
-                }
-                _ => return None,
-            };
-            if !access.writes() || !(if layout.is_some() { ty.owns_resources() } else { ty.contains_dataset() }) {
-                return None;
-            }
-            let ArgumentOrigin::Parameter { index, .. } = origin.as_ref() else { return None; };
-            let guard = guarded.get(index).copied();
-            let guard = if layout.is_none() || *access == Access::Write { guard } else { None };
-            Some((field, ty.clone(), guard, layout, *access))
-        }).collect::<Vec<_>>();
+        let output_places=native_function::task_output_places(&arguments,&borrowed_arguments,&guards);
         let formal_frame=usize::from(!matches!(arguments.first(),
             Some(CallArgument::Value{ty,..}) if ty.name=="__blink_frame"))*2;
         let (input_width, completed_inputs) = native_function::task_completion_parameters(
@@ -2818,31 +2799,12 @@ impl Builder<'_> {
         let overflow = || Diagnostic {
             source: self.scope.source().clone(), span, code: "B224", message: "任务完成布局过大".into(),
         };
-        let mut tail = result.task_wait_layout().ok_or_else(&overflow)?.size;
-        let mut selection = Vec::new();
-        let mut drop_positions = Vec::new();
-        let mut drop_datasets = Vec::new();
-        for (field, ty, guard, layout, access) in &positions {
-            let (name, offset, _) = &mut packed.ty.fields[*field];
-            let ready = if let Some(guard) = guard {
-                let base = tail.checked_next_multiple_of(Scalar::Bool.align()).ok_or_else(&overflow)?;
-                let owners = ty.task_output_owners();
-                let width = u32::try_from(owners.len()).ok()
-                    .and_then(|count| count.checked_mul(Scalar::Bool.size())).ok_or_else(&overflow)?;
-                tail = base.checked_add(width).ok_or_else(&overflow)?;
-                name.push_str(&format!(":{base}"));
-                let index = selection.len();
-                selection.push(TaskOutputSelection { base, guard, owners });
-                Some(index)
-            } else {
-                None
-            };
-            if let Some(layout) = layout {
-                drop_datasets.push((*offset, layout, ty, *access, ready));
-            } else {
-                drop_positions.push((*offset, ty, ready));
-            }
-        }
+        let tail=result.task_wait_layout().ok_or_else(&overflow)?.size;
+        let output_layout=native_function::task_output_layout(&output_places,&mut packed.ty,tail).ok_or_else(&overflow)?;
+        let tail=output_layout.tail;
+        let drop_positions=output_layout.positions;
+        let drop_datasets=output_layout.datasets;
+        let selection=output_layout.selection;
         let mut work_output=Ty::unit();
         work_output.name="@task_output".into();
         work_output.size=tail;

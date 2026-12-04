@@ -77,3 +77,31 @@ struct PacketHost {
 };
 extern "C" WaitExtent pack_task_arguments(address context,PacketHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.append);
+
+enum LaunchArgumentKind:u32 { Frame=0; Other=1; Position=2; Dataset=3; };
+struct LaunchArgument {
+    usize parameter;
+    LaunchArgumentKind kind;
+    u32 writes;
+    u32 replaces;
+    u32 cleanup;
+};
+struct LaunchGuard { usize parameter; u32 applicable; };
+struct LaunchOutput { usize argument; usize field; usize guard; };
+struct LaunchOutputHost {
+    cfn<LaunchArgument,address,usize> argument;
+    cfn<LaunchGuard,address,usize> guard;
+    cfn<void,address,LaunchOutput> append;
+};
+extern "C" void collect_launch_outputs(usize arguments,usize guards,address context,LaunchOutputHost host) on cpu
+    requires nonzero(host.argument) requires nonzero(host.guard) requires nonzero(host.append);
+
+struct LaunchReady { usize owners; u32 present; };
+struct LaunchOutputSpace { u32 tail; u32 alignment; u32 width; };
+struct LaunchOutputPlace { usize index; usize marker; u32 base; u32 guarded; };
+struct LaunchOutputLayoutHost {
+    cfn<LaunchReady,address,usize> inspect;
+    cfn<void,address,LaunchOutputPlace> append;
+};
+extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
+    requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append);

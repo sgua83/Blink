@@ -523,7 +523,7 @@ impl TaskCompletionOutput {
 mod task_parameters;
 pub(in crate::check) use task_parameters::{
     initialize_task_completion, merge_task_wait_outputs, read_task_completion, task_argument_slots,
-    task_argument_packet, task_completion_parameters, task_input_slots, task_return_index,
+    task_argument_packet, task_completion_parameters, task_input_slots, task_output_layout, task_output_places, task_return_index,
 };
 
 pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -> Result<()> {

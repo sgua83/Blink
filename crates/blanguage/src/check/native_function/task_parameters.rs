@@ -1,5 +1,5 @@
-use crate::ir::{CallArgument, ElementStride, InstKind, Reg, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
-use crate::check::{Access, Builder, Value, bounds, view::TaskInputCompletion};
+use crate::ir::{ArgumentOrigin, CallArgument, ElementStride, InstKind, Reg, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
+use crate::check::{Access, Builder, Value, application::TaskOutputSelection, bounds, outputs::TaskGuard, view::TaskInputCompletion};
 use std::collections::BTreeMap;
 use std::{ffi::c_void, ptr};
 
@@ -388,4 +388,165 @@ pub(in crate::check) fn task_argument_packet(builder: &mut Builder<'_>, argument
     packet.ty.align = extent.alignment;
     Some(Value { ty: packet.ty, regs: packet.registers, proof: bounds::Proof::default(),
         uniform: false, literal: false, constant: None })
+}
+
+#[repr(u32)]
+enum LaunchArgumentKind { Frame, Other, Position, Dataset }
+
+#[repr(C)]
+struct LaunchArgument {
+    parameter: usize,
+    kind: LaunchArgumentKind,
+    writes: u32,
+    replaces: u32,
+    cleanup: u32,
+}
+
+#[repr(C)]
+struct LaunchGuard { parameter: usize, applicable: u32 }
+
+#[repr(C)]
+struct LaunchOutput { argument: usize, field: usize, guard: usize }
+
+#[repr(C)]
+struct LaunchOutputHost {
+    argument: unsafe extern "C" fn(*const c_void, usize) -> LaunchArgument,
+    guard: unsafe extern "C" fn(*const c_void, usize) -> LaunchGuard,
+    append: unsafe extern "C" fn(*mut c_void, LaunchOutput),
+}
+
+#[repr(C)]
+struct LaunchReady { owners: usize, present: u32 }
+
+#[repr(C)]
+struct LaunchOutputSpace { tail: u32, alignment: u32, width: u32 }
+
+#[repr(C)]
+struct LaunchOutputPlace { index: usize, marker: usize, base: u32, guarded: u32 }
+
+#[repr(C)]
+struct LaunchOutputLayoutHost {
+    inspect: unsafe extern "C" fn(*mut c_void, usize) -> LaunchReady,
+    append: unsafe extern "C" fn(*mut c_void, LaunchOutputPlace),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::collect_launch_outputs"]
+    fn collect_launch_outputs(arguments: usize, guards: usize, context: *mut c_void, host: LaunchOutputHost);
+    #[link_name = "bootstrap.task_parameters::layout_launch_outputs"]
+    fn layout_launch_outputs(space: LaunchOutputSpace, count: usize, context: *mut c_void,
+        host: LaunchOutputLayoutHost) -> u64;
+}
+
+pub(in crate::check) struct TaskOutputPlace<'a> {
+    field: usize,
+    ty: Ty,
+    layout: Option<Ty>,
+    guard: Option<&'a TaskGuard>,
+    access: Access,
+}
+
+pub(in crate::check) fn task_output_places<'a>(arguments: &[CallArgument], borrowed: &BTreeMap<usize, Option<(Ty, Access)>>,
+    guards: &'a [(usize, TaskGuard)]) -> Vec<TaskOutputPlace<'a>> {
+    struct Places<'a, 'b> {
+        arguments: &'a [CallArgument],
+        borrowed: &'a BTreeMap<usize, Option<(Ty, Access)>>,
+        guards: &'b [(usize, TaskGuard)],
+        places: Vec<TaskOutputPlace<'b>>,
+    }
+    unsafe extern "C" fn argument(context: *const c_void, index: usize) -> LaunchArgument {
+        let source = unsafe { &*context.cast::<Places<'_, '_>>() };
+        let view = &source.arguments[index];
+        let absent = LaunchArgument { parameter: usize::MAX, kind: LaunchArgumentKind::Other,
+            writes: 0, replaces: 0, cleanup: 0 };
+        let (origin, kind, access, cleanup) = match view {
+            CallArgument::Value { ty, .. } if ty.name == "__blink_frame" =>
+                return LaunchArgument { kind: LaunchArgumentKind::Frame, ..absent },
+            CallArgument::Reference { ty, access, origin: Some(origin), .. } =>
+                (origin, LaunchArgumentKind::Position, *access, access.writes() && ty.contains_dataset()),
+            CallArgument::Value { origin: Some(origin), .. } => {
+                let Some(Some((element, access))) = source.borrowed.get(&index) else { return absent };
+                (origin, LaunchArgumentKind::Dataset, *access, access.writes() && element.owns_resources())
+            },
+            _ => return absent,
+        };
+        let ArgumentOrigin::Parameter { index, .. } = origin.as_ref() else { return absent };
+        LaunchArgument { parameter: *index, kind, writes: u32::from(access.writes()),
+            replaces: u32::from(access == Access::Write), cleanup: u32::from(cleanup) }
+    }
+
+    unsafe extern "C" fn guard(context: *const c_void, index: usize) -> LaunchGuard {
+        let source = unsafe { &*context.cast::<Places<'_, '_>>() };
+        let (parameter, guard) = &source.guards[index];
+        LaunchGuard { parameter: *parameter, applicable: u32::from(guard.frame_output_type().is_some()) }
+    }
+
+    unsafe extern "C" fn append(context: *mut c_void, output: LaunchOutput) {
+        let source = unsafe { &mut *context.cast::<Places<'_, '_>>() };
+        let (ty, access, layout) = match &source.arguments[output.argument] {
+            CallArgument::Reference { ty, access, .. } => (ty, *access, None),
+            CallArgument::Value { ty, .. } => {
+                let (element, access) = source.borrowed[&output.argument].as_ref().unwrap();
+                (element, *access, Some(ty.clone()))
+            },
+        };
+        source.places.push(TaskOutputPlace { field: output.field, ty: ty.clone(), layout,
+            guard: source.guards.get(output.guard).map(|(_, guard)| guard), access });
+    }
+
+    let mut source = Places { arguments, borrowed, guards, places: Vec::new() };
+    let host = LaunchOutputHost { argument, guard, append };
+    unsafe { collect_launch_outputs(arguments.len(), guards.len(), ptr::from_mut(&mut source).cast(), host) };
+    source.places
+}
+
+pub(in crate::check) struct TaskOutputLayout<'a> {
+    pub tail: u32,
+    pub positions: Vec<(u32, &'a Ty, Option<usize>)>,
+    pub datasets: Vec<(u32, &'a Ty, &'a Ty, Access, Option<usize>)>,
+    pub selection: Vec<TaskOutputSelection<'a>>,
+}
+
+pub(in crate::check) fn task_output_layout<'a>(places: &'a [TaskOutputPlace<'a>], packed: &mut Ty,
+    tail: u32) -> Option<TaskOutputLayout<'a>> {
+    struct Layout<'a, 'b> {
+        places: &'a [TaskOutputPlace<'a>],
+        packed: &'b mut Ty,
+        pending_owners: Vec<(u32, &'a Ty)>,
+        output: TaskOutputLayout<'a>,
+    }
+
+    unsafe extern "C" fn inspect(context: *mut c_void, index: usize) -> LaunchReady {
+        let state = unsafe { &mut *context.cast::<Layout<'_, '_>>() };
+        let place = &state.places[index];
+        let present = place.guard.is_some();
+        if present { state.pending_owners = place.ty.task_output_owners(); }
+        LaunchReady { owners: state.pending_owners.len(), present: u32::from(present) }
+    }
+
+    unsafe extern "C" fn append(context: *mut c_void, row: LaunchOutputPlace) {
+        let state = unsafe { &mut *context.cast::<Layout<'_, '_>>() };
+        let place = &state.places[row.index];
+        let (name, offset, _) = &mut state.packed.fields[place.field];
+        let ready = if row.guarded != 0 {
+            name.push(':');
+            name.push_str(&row.base.to_string());
+            let owners = std::mem::take(&mut state.pending_owners);
+            state.output.selection.push(TaskOutputSelection { base: row.base, guard: place.guard.unwrap(), owners });
+            Some(row.marker)
+        } else { None };
+        if let Some(layout) = &place.layout {
+            state.output.datasets.push((*offset, layout, &place.ty, place.access, ready));
+        } else {
+            state.output.positions.push((*offset, &place.ty, ready));
+        }
+    }
+
+    let output = TaskOutputLayout { tail, positions: Vec::new(), datasets: Vec::new(), selection: Vec::new() };
+    let mut state = Layout { places, packed, pending_owners: Vec::new(), output };
+    let space = LaunchOutputSpace { tail, alignment: Scalar::Bool.align(), width: Scalar::Bool.size() };
+    let host = LaunchOutputLayoutHost { inspect, append };
+    let end = unsafe { layout_launch_outputs(space, places.len(), ptr::from_mut(&mut state).cast(), host) };
+    state.output.tail = u32::try_from(end).ok()?;
+    Some(state.output)
 }
