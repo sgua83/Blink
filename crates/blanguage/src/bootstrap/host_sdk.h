@@ -40,6 +40,15 @@ extern "C" void drop_compiler_slots(address pool) on cpu;
 extern "C" AssignedProcessor compiler_slot_processor(address pool,usize slot) on cpu;
 extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu;
 
+// The worker borrows its compiler's pool or inherited semaphore through its last use.
+struct CompilerLease { u64 lock; address pool; handle semaphore; usize slot; u32 active; };
+extern "C" CompilerLease start_compiler_lease(address pool,handle semaphore,usize slot) on cpu;
+extern "C" AssignedProcessor compiler_lease_processor(address lease) on cpu;
+extern "C" u32 return_compiler_lease(address lease,cfn<void,handle> release_shared) on cpu
+    requires nonzero(release_shared);
+extern "C" u32 resume_compiler_lease(address lease,cfn<u32,handle> acquire_shared) on cpu
+    requires nonzero(acquire_shared);
+
 struct SdkVersionResult { u32 units; u32 status; };
 
 // pattern borrows units UTF-16 code units followed by NUL. selected holds 260 units.

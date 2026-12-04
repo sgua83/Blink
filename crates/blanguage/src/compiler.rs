@@ -1,10 +1,11 @@
 //! 调用方持有的本机编译资源；所有活动工作借用同一份执行许可。
 use std::{
     alloc::{Layout, handle_alloc_error},
+    cell::UnsafeCell,
     ffi::c_void,
     io,
     num::NonZeroUsize,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{Arc, Mutex},
     thread,
 };
@@ -250,12 +251,8 @@ unsafe extern "C" {
     fn create_bound_compiler_slots(workers: usize, processors: *const Processor) -> CompilerSlotSelection;
     #[link_name = "bootstrap.host_sdk::take_compiler_slot"]
     fn take_compiler_slot(pool: NonNull<c_void>, wait: u32) -> CompilerSlot;
-    #[link_name = "bootstrap.host_sdk::release_compiler_slot"]
-    fn release_compiler_slot(pool: NonNull<c_void>, slot: usize);
     #[link_name = "bootstrap.host_sdk::drop_compiler_slots"]
     fn drop_compiler_slots(pool: NonNull<c_void>);
-    #[link_name = "bootstrap.host_sdk::compiler_slot_processor"]
-    fn compiler_slot_processor(pool: NonNull<c_void>, slot: usize) -> AssignedProcessor;
     #[cfg(windows)]
     #[link_name = "bootstrap.host_sdk::bind_compiler_thread"]
     fn bind_compiler_thread(group: u16, mask: usize) -> u32;
@@ -290,11 +287,6 @@ impl LocalPermits {
         Err(io::Error::new(io::ErrorKind::InvalidInput, message))
     }
 
-    fn processor(&self, slot: usize) -> Option<AssignedProcessor> {
-        let processor = unsafe { compiler_slot_processor(self.0, slot) };
-        (processor.mask != 0).then_some(processor)
-    }
-
     fn try_take(&self) -> Option<usize> {
         let slot = unsafe { take_compiler_slot(self.0, 0) }.index;
         (slot != usize::MAX).then_some(slot)
@@ -312,34 +304,39 @@ impl Drop for LocalPermits {
     }
 }
 
-enum CpuLease {
-    Local(usize),
-    #[cfg(feature = "compiler")]
-    Shared(*mut c_void),
+#[repr(C)]
+struct CompilerLease {
+    lock: u64,
+    pool: *mut c_void,
+    semaphore: *mut c_void,
+    slot: usize,
+    active: u32,
 }
 
-// A shared lease borrows the semaphore owned by its enclosing Permit.compiler.
-unsafe impl Send for CpuLease {}
+unsafe extern "C" {
+    #[link_name = "bootstrap.host_sdk::start_compiler_lease"]
+    fn start_compiler_lease(pool: *mut c_void, semaphore: *mut c_void, slot: usize) -> CompilerLease;
+    #[link_name = "bootstrap.host_sdk::compiler_lease_processor"]
+    fn compiler_lease_processor(lease: *mut CompilerLease) -> AssignedProcessor;
+    #[link_name = "bootstrap.host_sdk::return_compiler_lease"]
+    fn return_compiler_lease(lease: *mut CompilerLease, release_shared: unsafe extern "C" fn(*mut c_void)) -> u32;
+    #[link_name = "bootstrap.host_sdk::resume_compiler_lease"]
+    fn resume_compiler_lease(lease: *mut CompilerLease, acquire_shared: unsafe extern "C" fn(*mut c_void) -> u32) -> u32;
+}
+
 struct Permit {
     compiler: Compiler,
-    lease: Mutex<Option<CpuLease>>,
+    lease: UnsafeCell<CompilerLease>,
 }
-impl Permit {
-    fn release(&self, lease: CpuLease) {
-        match lease {
-            CpuLease::Local(slot) => {
-                unsafe { release_compiler_slot(self.compiler.resources.local.0, slot); }
-            }
-            #[cfg(feature = "compiler")]
-            CpuLease::Shared(semaphore) => unsafe { release_jobserver_permit(semaphore) },
-        }
-    }
-}
+
+// Compiler keeps the underlying pool and semaphore alive. B synchronizes
+// changes to the lease shared by Worker handles.
+unsafe impl Send for Permit {}
+unsafe impl Sync for Permit {}
+
 impl Drop for Permit {
     fn drop(&mut self) {
-        if let Some(lease) = self.lease.get_mut().unwrap().take() {
-            self.release(lease);
-        }
+        unsafe { return_compiler_lease(self.lease.get(), release_jobserver_permit); }
     }
 }
 /// 一份正在执行的工作。共享引用不产生新的执行许可。
@@ -407,19 +404,19 @@ impl Compiler {
         };
         Ok(Arc::clone(sdk))
     }
-    fn with_lease(&self, lease: CpuLease) -> Worker {
+    fn with_lease(&self, semaphore: *mut c_void, slot: usize) -> Worker {
         Worker { permit: Arc::new(Permit {
             compiler: self.clone(),
-            lease: Mutex::new(Some(lease)),
+            lease: UnsafeCell::new(unsafe { start_compiler_lease(self.resources.local.0.as_ptr(), semaphore, slot) }),
         }) }
     }
     fn worker(&self, slot: usize) -> Worker {
-        self.with_lease(CpuLease::Local(slot))
+        self.with_lease(ptr::null_mut(), slot)
     }
     #[cfg(feature = "compiler")]
     pub(crate) unsafe fn inherited_worker(&self, semaphore: *mut c_void) -> Worker {
         // The caller transfers one acquired permit from this compiler's inherited semaphore.
-        self.with_lease(CpuLease::Shared(semaphore))
+        self.with_lease(semaphore, usize::MAX)
     }
     pub(crate) fn try_worker(&self) -> Option<Worker> {
         self.resources.local.try_take().map(|slot| self.worker(slot))
@@ -429,7 +426,7 @@ impl Compiler {
     ) -> Result<T, Error<E>> {
         let slot = self.resources.local.take().map_err(Error::Resource)?;
         let worker = self.worker(slot);
-        let Some(processor) = self.resources.local.processor(slot) else {
+        let Some(processor) = worker.processor() else {
             return compile(&worker).map_err(Error::Work);
         };
         thread::scope(|scope| {
@@ -484,13 +481,8 @@ impl Worker {
     }
 
     fn processor(&self) -> Option<AssignedProcessor> {
-        let lease = self.permit.lease.lock().unwrap();
-        let slot = match lease.as_ref()? {
-            CpuLease::Local(slot) => *slot,
-            #[cfg(feature = "compiler")]
-            CpuLease::Shared(_) => return None,
-        };
-        self.compiler().resources.local.processor(slot)
+        let processor = unsafe { compiler_lease_processor(self.permit.lease.get()) };
+        (processor.mask != 0).then_some(processor)
     }
     pub(crate) fn bind(&self) -> io::Result<()> {
         if let Some(processor) = self.processor() {
@@ -500,21 +492,11 @@ impl Worker {
     }
     #[cfg(feature = "compiler")]
     pub(crate) fn wait_for_work<T>(&self, wait: impl FnOnce() -> T) -> io::Result<T> {
-        let lease = self.permit.lease.lock().unwrap().take().unwrap();
-        let shared = match &lease {
-            CpuLease::Shared(semaphore) => Some(*semaphore),
-            CpuLease::Local(_) => None,
-        };
-        self.permit.release(lease);
+        let lease = self.permit.lease.get();
+        assert_ne!(unsafe { return_compiler_lease(lease, release_jobserver_permit) }, 0);
         let result = wait();
-        let lease = if let Some(semaphore) = shared {
-            let status = unsafe { acquire_jobserver_permit(semaphore) };
-            if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
-            CpuLease::Shared(semaphore)
-        } else {
-            CpuLease::Local(self.compiler().resources.local.take()?)
-        };
-        *self.permit.lease.lock().unwrap() = Some(lease);
+        let status = unsafe { resume_compiler_lease(lease, acquire_jobserver_permit) };
+        if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
         self.bind()?;
         Ok(result)
     }

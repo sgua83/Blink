@@ -214,6 +214,60 @@ extern "C" AssignedProcessor compiler_slot_processor(address pool,usize slot) on
     return unsafe_position<AssignedProcessor>(processor_at(processors,slot));
 }
 
+extern "C" CompilerLease start_compiler_lease(address pool,handle semaphore,usize slot) on cpu {
+    return CompilerLease(0u64,pool,semaphore,slot,1);
+}
+
+extern "C" AssignedProcessor compiler_lease_processor(address lease) on cpu {
+    address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
+    AcquireSRWLockExclusive(lock);
+    AssignedProcessor processor=AssignedProcessor(0u64,u16(0));
+    if(unsafe_position<CompilerLease>(lease).active!=0 && unsafe_position<CompilerLease>(lease).semaphore==handle()) {
+        processor=compiler_slot_processor(unsafe_position<CompilerLease>(lease).pool,
+            unsafe_position<CompilerLease>(lease).slot);
+    }
+    ReleaseSRWLockExclusive(lock);
+    return processor;
+}
+
+extern "C" u32 return_compiler_lease(address lease,cfn<void,handle> release_shared) on cpu
+    requires nonzero(release_shared)
+{
+    address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
+    AcquireSRWLockExclusive(lock);
+    let active=unsafe_position<CompilerLease>(lease).active;
+    let slot=unsafe_position<CompilerLease>(lease).slot;
+    unsafe_position<CompilerLease>(lease).active=0;
+    ReleaseSRWLockExclusive(lock);
+    if(active!=0) {
+        let semaphore=unsafe_position<CompilerLease>(lease).semaphore;
+        if(semaphore==handle()){release_compiler_slot(unsafe_position<CompilerLease>(lease).pool,slot);}
+        else{release_shared(semaphore);}
+    }
+    return active;
+}
+
+extern "C" u32 resume_compiler_lease(address lease,cfn<u32,handle> acquire_shared) on cpu
+    requires nonzero(acquire_shared)
+{
+    let semaphore=unsafe_position<CompilerLease>(lease).semaphore;
+    usize slot=NO_COMPILER_SLOT;
+    if(semaphore==handle()) {
+        let acquired=take_compiler_slot(unsafe_position<CompilerLease>(lease).pool,1);
+        if(acquired.status!=0){return acquired.status;}
+        slot=acquired.index;
+    } else {
+        let status=acquire_shared(semaphore);
+        if(status!=0){return status;}
+    }
+    address lock=address_of(unsafe_position<CompilerLease>(lease).lock);
+    AcquireSRWLockExclusive(lock);
+    unsafe_position<CompilerLease>(lease).slot=slot;
+    unsafe_position<CompilerLease>(lease).active=1;
+    ReleaseSRWLockExclusive(lock);
+    return 0;
+}
+
 extern "C" u32 bind_compiler_thread(u16 group,usize mask) on cpu {
     GroupAffinity affinity=GroupAffinity(mask,group,array<u16,3>(u16(0),u16(0),u16(0)));
     return SetThreadGroupAffinity(GetCurrentThread(),affinity,address())==0 ? GetLastError() : 0;
