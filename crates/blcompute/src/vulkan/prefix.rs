@@ -66,14 +66,14 @@ pub(super) fn prepare(
         );
         uniforms[1] = c.inner.properties.limits.maxComputeWorkGroupCount[1];
         (f.vkCmdPushConstants)(
-            commands.command,
+            commands.raw(),
             c.layout,
             0x20,
             0,
             c.program.uniform_bytes(),
             uniforms.as_ptr().cast(),
         );
-        (f.vkCmdDispatch)(commands.command, 1, 1, 1);
+        (f.vkCmdDispatch)(commands.raw(), 1, 1, 1);
         commands.barrier(0x800, 0x802, 0x40, 0x21);
     }
 }
@@ -91,13 +91,13 @@ pub(super) fn dispatch(
         uniforms[0] = 0;
         uniforms[1] = (level * (DISPATCH_RECORD_BYTES / 4)) as u32;
         (f.vkCmdPushConstants)(
-            commands.command,
+            commands.raw(),
             c.layout,
             0x20,
             0,
             c.program.uniform_bytes(),
             uniforms.as_ptr().cast(),
         );
-        (f.vkCmdDispatchIndirect)(commands.command, args.pages[0].buffer, (level * DISPATCH_RECORD_BYTES) as u64);
+        (f.vkCmdDispatchIndirect)(commands.raw(), args.pages[0].buffer, (level * DISPATCH_RECORD_BYTES) as u64);
     }
 }

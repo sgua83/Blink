@@ -339,14 +339,14 @@ pub(super) fn dispatch(
             uniforms[0] = count;
             uniforms[1] = begin * GROUP_WIDTH;
             (f.vkCmdPushConstants)(
-                commands.command,
+                commands.raw(),
                 c.layout,
                 0x20,
                 0,
                 c.program.uniform_bytes(),
                 uniforms.as_ptr().cast(),
             );
-            (f.vkCmdDispatch)(commands.command, n, 1, 1);
+            (f.vkCmdDispatch)(commands.raw(), n, 1, 1);
             begin += n;
         }
     }

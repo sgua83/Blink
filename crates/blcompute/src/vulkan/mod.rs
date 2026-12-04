@@ -1,6 +1,7 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
 mod buffer_memory;
 mod compact;
+mod commands;
 mod execution;
 mod memory;
 mod prefix;
@@ -16,6 +17,7 @@ use crate::application::FrameArguments;
 use crate::bindings::{self, StorageSlots};
 use crate::views::{ViewEdge, Views};
 use transfer::Readback;
+use commands::{CommandBatch, Commands, DescriptorRequest};
 pub use transfer::GpuReadback;
 use crate::{Dataset, DomainBindings, Result, Value, arguments, error};
 use blanguage::{
@@ -277,18 +279,18 @@ functions! { Functions {
     vkDestroyShaderModule:unsafe extern "system" fn(VkDevice,VkShaderModule,*const c_void),
     vkCreateComputePipelines:unsafe extern "system" fn(VkDevice,VkPipelineCache,u32,*const VkComputePipelineCreateInfo,*const c_void,*mut VkPipeline)->i32,
     vkDestroyPipeline:unsafe extern "system" fn(VkDevice,VkPipeline,*const c_void),
-    vkCreateDescriptorPool:unsafe extern "system" fn(VkDevice,*const VkDescriptorPoolCreateInfo,*const c_void,*mut VkDescriptorPool)->i32,
-    vkDestroyDescriptorPool:unsafe extern "system" fn(VkDevice,VkDescriptorPool,*const c_void),
+    vkCreateDescriptorPool:commands::CreatePool,
+    vkDestroyDescriptorPool:commands::DestroyPool,
     vkAllocateDescriptorSets:unsafe extern "system" fn(VkDevice,*const VkDescriptorSetAllocateInfo,*mut VkDescriptorSet)->i32,
     vkUpdateDescriptorSets:unsafe extern "system" fn(VkDevice,u32,*const VkWriteDescriptorSet,u32,*const c_void),
-    vkCreateCommandPool:unsafe extern "system" fn(VkDevice,*const VkCommandPoolCreateInfo,*const c_void,*mut VkCommandPool)->i32,
-    vkDestroyCommandPool:unsafe extern "system" fn(VkDevice,VkCommandPool,*const c_void),
-    vkAllocateCommandBuffers:unsafe extern "system" fn(VkDevice,*const VkCommandBufferAllocateInfo,*mut VkCommandBuffer)->i32,
-    vkBeginCommandBuffer:unsafe extern "system" fn(VkCommandBuffer,*const VkCommandBufferBeginInfo)->i32,
+    vkCreateCommandPool:commands::CreatePool,
+    vkDestroyCommandPool:commands::DestroyPool,
+    vkAllocateCommandBuffers:commands::Allocate,
+    vkBeginCommandBuffer:commands::Begin,
     vkEndCommandBuffer:unsafe extern "system" fn(VkCommandBuffer)->i32,
     vkCmdCopyBuffer:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,VkBuffer,u32,*const VkBufferCopy),
     vkCmdFillBuffer:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,u64,u64,u32),
-    vkCmdPipelineBarrier:unsafe extern "system" fn(VkCommandBuffer,u32,u32,u32,u32,*const VkMemoryBarrier,u32,*const c_void,u32,*const c_void),
+    vkCmdPipelineBarrier:commands::Barrier,
     vkCmdBindPipeline:unsafe extern "system" fn(VkCommandBuffer,u32,VkPipeline),
     vkCmdBindDescriptorSets:unsafe extern "system" fn(VkCommandBuffer,u32,VkPipelineLayout,u32,u32,*const VkDescriptorSet,u32,*const u32),
     vkCmdPushConstants:unsafe extern "system" fn(VkCommandBuffer,VkPipelineLayout,u32,u32,u32,*const c_void),
@@ -299,7 +301,7 @@ functions! { Functions {
     vkResetFences:ResetFences,
     vkWaitForFences:WaitForFences,
     vkGetFenceStatus:GetFenceStatus,
-    vkQueueSubmit:unsafe extern "system" fn(VkQueue,u32,*const VkSubmitInfo,VkFence)->i32,
+    vkQueueSubmit:commands::QueueSubmit,
     vkDeviceWaitIdle:unsafe extern "system" fn(VkDevice)->i32,
     vkCreateQueryPool:CreateQueryPool,
     vkDestroyQueryPool:DestroyQueryPool,
@@ -361,16 +363,17 @@ impl Inner {
             .ok_or_else(|| error("设备队列提交序号耗尽"))
     }
 
-    fn enqueue(&self, next: u64, fence: VkFence, batch: Option<&VkSubmitInfo>) -> Result<()> {
+    fn enqueue(&self, next: u64, fence: VkFence, batch: Option<&CommandBatch<'_>>) -> Result<()> {
         check(self.submit_queue(fence, batch), "vkQueueSubmit")?;
         self.submission_sequence.set(Some(next));
         Ok(())
     }
 
-    fn submit_queue(&self, fence: VkFence, batch: Option<&VkSubmitInfo>) -> i32 {
-        let count = u32::from(batch.is_some());
+    fn submit_queue(&self, fence: VkFence, batch: Option<&CommandBatch<'_>>) -> i32 {
         let info = batch.map_or(null(), std::ptr::from_ref);
-        let result = unsafe { (self.functions.vkQueueSubmit)(self.queue, count, info, fence) };
+        let result = unsafe {
+            commands::submit_command_batch(self.queue, fence, info, self.functions.vkQueueSubmit)
+        };
         self.observe_device_loss(result)
     }
 
@@ -1030,7 +1033,7 @@ impl Device {
             for page in &target.pages {
                 unsafe {
                     (self.inner.functions.vkCmdFillBuffer)(
-                        commands.command,
+                        commands.raw(),
                         page.buffer,
                         0,
                         page.size,
@@ -1657,124 +1660,6 @@ impl Drop for Allocation {
         }
     }
 }
-struct Commands {
-    inner: Rc<Inner>,
-    pool: VkCommandPool,
-    command: VkCommandBuffer,
-    descriptors: VkDescriptorPool,
-    queries: TimestampQueries,
-}
-impl Commands {
-    fn new(inner: Rc<Inner>) -> Result<Self> {
-        Self::with_pool_flags(inner, 1)
-    }
-    fn with_pool_flags(inner: Rc<Inner>, flags: u32) -> Result<Self> {
-        inner.active_sequence()?;
-        unsafe {
-            let mut out = Self {
-                inner,
-                pool: 0,
-                command: null_mut(),
-                descriptors: 0,
-                queries: TimestampQueries::default(),
-            };
-            let f = &out.inner.functions;
-            let device = out.inner.owner.device;
-            let mut pool: VkCommandPoolCreateInfo = zero();
-            pool.sType = 39;
-            pool.queueFamilyIndex = out.inner.family;
-            pool.flags = flags;
-            check(
-                (f.vkCreateCommandPool)(device, &pool, null(), &mut out.pool),
-                "vkCreateCommandPool",
-            )?;
-            let mut alloc: VkCommandBufferAllocateInfo = zero();
-            alloc.sType = 40;
-            alloc.commandPool = out.pool;
-            alloc.commandBufferCount = 1;
-            check(
-                (f.vkAllocateCommandBuffers)(device, &alloc, &mut out.command),
-                "vkAllocateCommandBuffers",
-            )?;
-            out.begin()?;
-            Ok(out)
-        }
-    }
-    fn begin(&self) -> Result<()> {
-        let mut begin: VkCommandBufferBeginInfo = zero();
-        begin.sType = 42;
-        begin.flags = 1;
-        unsafe {
-            check(
-                (self.inner.functions.vkBeginCommandBuffer)(self.command, &begin),
-                "vkBeginCommandBuffer",
-            )
-        }
-    }
-    fn barrier(&self, src_stage: u32, dst_stage: u32, src_access: u32, dst_access: u32) {
-        let mut b: VkMemoryBarrier = zero();
-        b.sType = 46;
-        b.srcAccessMask = src_access;
-        b.dstAccessMask = dst_access;
-        unsafe {
-            (self.inner.functions.vkCmdPipelineBarrier)(
-                self.command,
-                src_stage,
-                dst_stage,
-                0,
-                1,
-                &b,
-                0,
-                null(),
-                0,
-                null(),
-            );
-        }
-    }
-    fn submit_with(&self, wait: &[u64], stages: &[u32], signal: &[u64]) -> Result<Completion> {
-        let next = self.end_recording()?;
-        Completion::submit(self.inner.clone(), next, Some(&self.batch(wait, stages, signal)))
-    }
-    fn resubmit(&self, point: &mut Completion) -> Result<()> {
-        let next = self.end_recording()?;
-        point.reset(next - 1)?;
-        self.inner.enqueue(next, point.handle(), Some(&self.batch(&[], &[], &[])))
-    }
-    fn end_recording(&self) -> Result<u64> {
-        let next = self.inner.next_submission()?;
-        unsafe {
-            check((self.inner.functions.vkEndCommandBuffer)(self.command), "vkEndCommandBuffer")?;
-        }
-        Ok(next)
-    }
-    fn batch(&self, wait: &[u64], stages: &[u32], signal: &[u64]) -> VkSubmitInfo {
-        let mut submit: VkSubmitInfo = zero();
-        submit.sType = 4;
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &self.command;
-        submit.waitSemaphoreCount = wait.len() as u32;
-        submit.pWaitSemaphores = wait.as_ptr();
-        submit.pWaitDstStageMask = stages.as_ptr();
-        submit.signalSemaphoreCount = signal.len() as u32;
-        submit.pSignalSemaphores = signal.as_ptr();
-        submit
-    }
-}
-impl Drop for Commands {
-    fn drop(&mut self) {
-        unsafe {
-            let f = &self.inner.functions;
-            let d = self.inner.owner.device;
-            self.queries.release(&self.inner);
-            if self.descriptors != 0 {
-                (f.vkDestroyDescriptorPool)(d, self.descriptors, null());
-            }
-            if self.pool != 0 {
-                (f.vkDestroyCommandPool)(d, self.pool, null());
-            }
-        }
-    }
-}
 #[derive(Clone, Copy)]
 enum TerminalPipeline {
     Canonical,
@@ -1834,7 +1719,7 @@ impl<'a> ComputeCommands<'a> {
             return;
         }
         unsafe {
-            (self.inner.functions.vkCmdBindPipeline)(self.command, 1, pipeline);
+            (self.inner.functions.vkCmdBindPipeline)(self.raw(), 1, pipeline);
         }
     }
 
@@ -1844,7 +1729,7 @@ impl<'a> ComputeCommands<'a> {
         }
         unsafe {
             (self.inner.functions.vkCmdBindDescriptorSets)(
-                self.command, 1, self.layout, 0, 1, &set, 0, null(),
+                self.raw(), 1, self.layout, 0, 1, &set, 0, null(),
             );
         }
     }
@@ -2019,7 +1904,7 @@ impl<'a> DescriptorWriter<'a> {
         }
         Self {
             compiled,
-            pool: commands.descriptors,
+            pool: commands.descriptor_pool(),
             infos,
             writes,
             _accelerations: accelerations,
@@ -2762,35 +2647,12 @@ impl GpuProgram {
                 commands.barrier(0x10000, 0x800, 0x10000, access);
             }
             let infos = if sets != 0 {
-                let mut sizes = vec![VkDescriptorPoolSize {
-                    r#type: 7,
-                    descriptorCount: u32::try_from(
-                        (data.len() + c.program.auxiliary_buffers()) as u64 * sets as u64,
-                    )?,
-                }];
-                if !accelerations.is_empty() {
-                    sizes.push(VkDescriptorPoolSize {
-                        r#type: 1000150000,
-                        descriptorCount: u32::try_from(accelerations.len() as u64 * sets as u64)?,
-                    });
-                }
-                if !textures.is_empty() {
-                    sizes.push(VkDescriptorPoolSize {
-                        r#type: 1,
-                        descriptorCount: u32::try_from(
-                            textures.len() as u64 * sets as u64,
-                        )?,
-                    });
-                }
-                let mut pool: VkDescriptorPoolCreateInfo = zero();
-                pool.sType = 33;
-                pool.maxSets = sets;
-                pool.poolSizeCount = sizes.len() as u32;
-                pool.pPoolSizes = sizes.as_ptr();
-                check(
-                    (f.vkCreateDescriptorPool)(device, &pool, null(), &mut commands.descriptors),
-                    "vkCreateDescriptorPool",
-                )?;
+                commands.allocate_descriptor_pool(DescriptorRequest {
+                    buffers: (data.len() + c.program.auxiliary_buffers()) as u64,
+                    accelerations: accelerations.len() as u64,
+                    textures: textures.len() as u64,
+                    sets,
+                })?;
                 let bytes = u64::from(blanguage::spirv::BINDING_BYTES);
                 let mut infos = Vec::<VkDescriptorBufferInfo>::with_capacity(data.len());
                 let info_slots = &mut infos.spare_capacity_mut()[..data.len()];
@@ -2860,7 +2722,8 @@ impl GpuProgram {
                 }
             }
             if self.capture_timestamps {
-                commands.queries.begin(&commands.inner, commands.command, query_count)?;
+                let command = commands.raw();
+                commands.queries.begin(&commands.inner, command, query_count)?;
             }
             let commands = ComputeCommands::new(&commands, c.layout);
             for step in 0..steps.get() {
@@ -2881,8 +2744,8 @@ impl GpuProgram {
                         .then(|| (step as usize * stage_count + i) as u32 * 2);
                     if !stage_has_work(stage, count) {
                         if let Some(query) = query {
-                            commands.queries.record(commands.command, query, f.vkCmdWriteTimestamp);
-                            commands.queries.record(commands.command, query + 1, f.vkCmdWriteTimestamp);
+                            commands.queries.record(commands.raw(), query, f.vkCmdWriteTimestamp);
+                            commands.queries.record(commands.raw(), query + 1, f.vkCmdWriteTimestamp);
                         }
                         continue;
                     }
@@ -2912,7 +2775,7 @@ impl GpuProgram {
                     }
                     uniforms[0] = count;
                     if let Some(query) = query {
-                        commands.queries.record(commands.command, query, f.vkCmdWriteTimestamp);
+                        commands.queries.record(commands.raw(), query, f.vkCmdWriteTimestamp);
                     }
                     let usage = uses.next_if(|usage| usage.stage == i);
                     let temporary = usage.map(|usage| &scratch[usage.slot]);
@@ -2988,7 +2851,7 @@ impl GpuProgram {
                                 uniforms[0] = (begin + size) as u32;
                                 uniforms[1] = begin as u32;
                                 (f.vkCmdPushConstants)(
-                                    commands.command,
+                                    commands.raw(),
                                     c.layout,
                                     0x20,
                                     0,
@@ -2996,7 +2859,7 @@ impl GpuProgram {
                                     uniforms.as_ptr().cast(),
                                 );
                                 (f.vkCmdDispatch)(
-                                    commands.command,
+                                    commands.raw(),
                                     (size as u32).div_ceil(width),
                                     1,
                                     1,
@@ -3168,7 +3031,7 @@ impl GpuProgram {
                         }
                     }
                     if let Some(query) = query {
-                        commands.queries.record(commands.command, query + 1, f.vkCmdWriteTimestamp);
+                        commands.queries.record(commands.raw(), query + 1, f.vkCmdWriteTimestamp);
                     }
                     for &b in &stage.reads {
                         accesses[physical(b)].pending_read = true;

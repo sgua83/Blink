@@ -180,7 +180,7 @@ pub(super) struct Completion {
 }
 
 impl Completion {
-    pub fn submit(inner: Rc<Inner>, next: u64, batch: Option<&VkSubmitInfo>) -> Result<Self> {
+    pub fn submit(inner: Rc<Inner>, next: u64, batch: Option<&CommandBatch<'_>>) -> Result<Self> {
         let fence = NativeFence::new(&inner)?;
         let point = Self { inner, sequence: next - 1, fence };
         point.inner.enqueue(next, point.handle(), batch)?;

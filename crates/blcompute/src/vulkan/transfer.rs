@@ -122,7 +122,7 @@ impl Device {
         };
         unsafe {
             (self.inner.functions.vkCmdCopyBuffer)(
-                commands.command,
+                commands.raw(),
                 source.buffer,
                 target.buffer,
                 1,
@@ -456,7 +456,7 @@ impl<'a> PendingReadback<'a> {
 fn record_readback_page(commands: &Commands, source: &Allocation, target: &Allocation, bytes: u64) {
     let copy = VkBufferCopy { srcOffset: 0, dstOffset: 0, size: bytes.div_ceil(4) * 4 };
     unsafe {
-        (commands.inner.functions.vkCmdCopyBuffer)(commands.command, source.buffer, target.buffer, 1, &copy);
+        (commands.inner.functions.vkCmdCopyBuffer)(commands.raw(), source.buffer, target.buffer, 1, &copy);
     }
 }
 

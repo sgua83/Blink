@@ -331,7 +331,7 @@ impl Device {
                 };
                 unsafe {
                     (self.inner.functions.vkCmdCopyBuffer)(
-                        commands.command,
+                        commands.raw(),
                         page.buffer,
                         allocation.buffer,
                         1,
@@ -476,7 +476,7 @@ impl Device {
             0x200020,
         );
         unsafe {
-            (ray.build)(commands.command, 1, &info, &ranges);
+            (ray.build)(commands.raw(), 1, &info, &ranges);
         }
         let built = Execution::submit(
             ExecutionResources::Acceleration {

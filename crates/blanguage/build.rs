@@ -120,6 +120,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("cpu_time", "library/blink/windows/time"),
         ("vulkan_query", "library/blink/windows/vulkan_query"),
         ("vulkan_fence", "library/blink/windows/vulkan_fence"),
+        ("vulkan_commands", "library/blink/windows/vulkan_commands"),
         ("path_core", "library/blink/windows/path_core"),
         ("text_core", "library/blink/text_core"),
     ] {

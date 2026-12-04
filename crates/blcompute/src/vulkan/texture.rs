@@ -396,7 +396,7 @@ impl Commands {
             let commands = recording.commands;
             unsafe {
                 (commands.inner.functions.vkCmdCopyBufferToImage)(
-                    commands.command, buffer.buffer, recording.image, 7, 1, &copy,
+                    commands.raw(), buffer.buffer, recording.image, 7, 1, &copy,
                 );
             }
         }
@@ -498,7 +498,7 @@ impl Device {
         self.write_image(texture, Some(staging), Dependencies::default(), |commands, texture, _| {
             unsafe {
                 (self.inner.functions.vkCmdCopyBufferToImage)(
-                    commands.command, buffer, texture.image, 7, copies.regions.len() as u32, copies.regions.as_ptr(),
+                    commands.raw(), buffer, texture.image, 7, copies.regions.len() as u32, copies.regions.as_ptr(),
                 );
             }
         })
@@ -632,7 +632,7 @@ impl Device {
                 range,
             };
             (f.vkCmdPipelineBarrier)(
-                commands.command,
+                commands.raw(),
                 1,
                 0x1000,
                 0,
@@ -660,7 +660,7 @@ impl Device {
                 range,
             };
             (f.vkCmdPipelineBarrier)(
-                commands.command,
+                commands.raw(),
                 0x1000,
                 0x800,
                 0,
@@ -719,7 +719,7 @@ impl Device {
                 range: SubresourceRange::color(sampled.mips),
             };
             (self.inner.functions.vkCmdPipelineBarrier)(
-                commands.command,
+                commands.raw(),
                 0x10000,
                 0x1000,
                 0,
@@ -731,7 +731,7 @@ impl Device {
                 (&barrier as *const ImageBarrier).cast(),
             );
             (self.inner.functions.vkCmdCopyImageToBuffer)(
-                commands.command,
+                commands.raw(),
                 texture.image,
                 6,
                 target.buffer,
@@ -746,7 +746,7 @@ impl Device {
                 ..barrier
             };
             (self.inner.functions.vkCmdPipelineBarrier)(
-                commands.command,
+                commands.raw(),
                 0x1000,
                 0x800,
                 0,

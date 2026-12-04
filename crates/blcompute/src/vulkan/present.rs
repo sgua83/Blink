@@ -513,7 +513,7 @@ impl Swapchain {
                 range: range(),
             };
             (f.vkCmdPipelineBarrier)(
-                commands.command,
+                commands.raw(),
                 1,
                 0x1000,
                 0,
@@ -541,7 +541,7 @@ impl Swapchain {
                 range: range(),
             };
             (f.vkCmdPipelineBarrier)(
-                commands.command,
+                commands.raw(),
                 0x1000,
                 0x2000,
                 0,
@@ -645,13 +645,7 @@ impl Drop for Swapchain {
             if matches!(self.acquisition, Acquisition::Acquired) && !self.inner.queue_lost() {
                 // No copy reached the queue. Finish the outstanding WSI signal before destroying it.
                 let stage = 1;
-                let submit = VkSubmitInfo {
-                    sType: 4,
-                    waitSemaphoreCount: 1,
-                    pWaitSemaphores: &self.acquired,
-                    pWaitDstStageMask: &stage,
-                    ..zero()
-                };
+                let submit = CommandBatch::drain(&self.acquired, &stage);
                 if !needs_idle {
                     let completion = self.inner.next_submission().and_then(|next| {
                         Completion::submit(self.inner.clone(), next, Some(&submit))

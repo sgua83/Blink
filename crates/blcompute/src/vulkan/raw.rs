@@ -422,22 +422,6 @@ pub struct VkComputePipelineCreateInfo {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VkDescriptorPoolSize {
-    pub r#type: u32,
-    pub descriptorCount: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkDescriptorPoolCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub maxSets: u32,
-    pub poolSizeCount: u32,
-    pub pPoolSizes: *const VkDescriptorPoolSize,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct VkDescriptorSetAllocateInfo {
     pub sType: u32,
     pub pNext: *const c_void,
@@ -468,56 +452,10 @@ pub struct VkWriteDescriptorSet {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VkCommandPoolCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub queueFamilyIndex: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkCommandBufferAllocateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub commandPool: VkCommandPool,
-    pub level: u32,
-    pub commandBufferCount: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkCommandBufferBeginInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub pInheritanceInfo: *const c_void,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct VkBufferCopy {
     pub srcOffset: u64,
     pub dstOffset: u64,
     pub size: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkMemoryBarrier {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub srcAccessMask: u32,
-    pub dstAccessMask: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkSubmitInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub waitSemaphoreCount: u32,
-    pub pWaitSemaphores: *const VkSemaphore,
-    pub pWaitDstStageMask: *const u32,
-    pub commandBufferCount: u32,
-    pub pCommandBuffers: *const VkCommandBuffer,
-    pub signalSemaphoreCount: u32,
-    pub pSignalSemaphores: *const VkSemaphore,
 }
 
 #[repr(C)]
