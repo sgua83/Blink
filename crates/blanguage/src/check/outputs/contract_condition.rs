@@ -494,6 +494,97 @@ pub(super) fn output_root(value: &str, name: &str) -> bool {
     unsafe { b_output_root(Bytes::of(value), Bytes::of(name)) != 0 }
 }
 
+#[repr(C)]
+struct GuardDeclaration { target: Bytes, present: u32 }
+
+#[repr(C)]
+struct GuardProjection {
+    previous: *const usize,
+    selected: *mut usize,
+    count: usize,
+    ok: u32,
+}
+
+#[repr(C)]
+struct GuardSelection {
+    next: unsafe extern "C" fn(Address) -> GuardDeclaration,
+    whole: unsafe extern "C" fn(Address) -> *mut usize,
+    member: unsafe extern "C" fn(Address, Bytes) -> GuardProjection,
+    finish: unsafe extern "C" fn(Address),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.contract_condition::select_guard_clauses"]
+    fn b_select_guard_clauses(root: Bytes, width: usize, context: Address, host: GuardSelection) -> u32;
+}
+
+pub(super) fn select_guard_clauses<I>(source: &Source, name: &str, root: &Ty, clauses: I) -> Result<Vec<GuardClause>>
+where I: Iterator<Item = FunctionContract> {
+    struct Selection<'a, I> {
+        source: &'a Source,
+        root: &'a Ty,
+        clauses: I,
+        current: Option<(String, OutputCondition, Span)>,
+        layout: Option<Ty>,
+        previous: Vec<usize>,
+        selected: Vec<usize>,
+        error: Option<Diagnostic>,
+        output: Vec<GuardClause>,
+    }
+
+    unsafe extern "C" fn next<I: Iterator<Item = FunctionContract>>(context: Address) -> GuardDeclaration {
+        let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
+        state.layout = None;
+        state.current = state.clauses.find_map(|clause| {
+            match clause.predicate {
+                ContractPredicate::Initialized { value, condition } => Some((value, condition, clause.span)),
+                _ => None,
+            }
+        });
+        match &state.current {
+            Some((name, _, _)) => GuardDeclaration { target: Bytes::of(name), present: 1 },
+            None => GuardDeclaration { target: Bytes::of(""), present: 0 },
+        }
+    }
+
+    unsafe extern "C" fn whole<I>(context: Address) -> *mut usize {
+        let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
+        state.selected.resize(state.root.components.len(), 0);
+        state.selected.as_mut_ptr()
+    }
+
+    unsafe extern "C" fn member<I>(context: Address, field: Bytes) -> GuardProjection {
+        let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
+        let layout = state.layout.as_ref().unwrap_or(state.root);
+        let (_, _, span) = state.current.as_ref().unwrap();
+        match member_type(layout, unsafe { field.text() }, state.source, *span) {
+            Ok((layout, selected)) => {
+                state.previous = std::mem::replace(&mut state.selected, selected);
+                let previous = state.layout.replace(layout).map_or(ptr::null(), |_| state.previous.as_ptr());
+                GuardProjection { previous, selected: state.selected.as_mut_ptr(), count: state.selected.len(), ok: 1 }
+            }
+            Err(error) => {
+                state.error = Some(error);
+                GuardProjection { previous: ptr::null(), selected: ptr::null_mut(), count: 0, ok: 0 }
+            }
+        }
+    }
+
+    unsafe extern "C" fn finish<I>(context: Address) {
+        let state = unsafe { &mut *context.cast::<Selection<'_, I>>() };
+        let (_, condition, span) = state.current.take().unwrap();
+        state.output.push((std::mem::take(&mut state.selected), condition, span));
+    }
+
+    let host = GuardSelection { next: next::<I>, whole: whole::<I>, member: member::<I>, finish: finish::<I> };
+    let mut state = Selection { source, root, clauses, current: None, layout: None, previous: Vec::new(),
+        selected: Vec::new(), error: None, output: Vec::new() };
+    unsafe { b_select_guard_clauses(Bytes::of(name), root.components.len(), ptr::from_mut(&mut state).cast(), host) };
+    if let Some(error) = state.error { return Err(error); }
+    Ok(state.output)
+}
+
+
 async fn path(
     builder: &mut Builder<'_>,
     definition: Contract<'_>,

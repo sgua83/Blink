@@ -417,27 +417,9 @@ type GuardClause = (Vec<usize>, OutputCondition, Span);
 fn output_clauses(
     definition:Contract<'_>, parameter:usize, ty:&Ty,
 )->Result<Vec<GuardClause>> {
-    let name = definition.parameter_name(parameter);
-    let mut clauses = Vec::new();
-    for contract in definition.contracts() {
-        let (predicate, span) = (contract.predicate, contract.span);
-        let ContractPredicate::Initialized { value, condition } = predicate else {
-            continue;
-        };
-        if !output_root(&value, &name) {
-            continue;
-        }
-        let fields = value.split('.').skip(1);
-        let mut selected = ty.clone();
-        let mut components = (0..ty.components.len()).collect::<Vec<_>>();
-        for field in fields {
-            let (next, projection) = member_type(&selected, field, definition.source, span)?;
-            components = projection.iter().map(|i| components[*i]).collect();
-            selected = next;
-        }
-        clauses.push((components, condition, span));
-    }
-    Ok(clauses)
+    contract_condition::select_guard_clauses(
+        definition.source, &definition.parameter_name(parameter), ty, definition.contracts(),
+    )
 }
 
 async fn evaluate_guards<'a>(

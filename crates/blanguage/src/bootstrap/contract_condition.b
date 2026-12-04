@@ -750,3 +750,47 @@ extern "C" LowerRequest lower_advance(address stack,address context,address root
         if(frames.count==1u64){return end;}
     }
 }
+
+extern "C" u32 select_guard_clauses(Bytes root,usize width,address context,GuardSelection host) on cpu
+    requires nonzero(host.next) requires nonzero(host.whole)
+    requires nonzero(host.member) requires nonzero(host.finish) {
+    while(true) {
+        let clause=host.next(context);
+        if(clause.present==0) { return 1; }
+        let target=clause.target;
+        if(output_root(target,root)==0) { continue; }
+        if(target.count==root.count) {
+            let selected=host.whole(context);
+            usize component=0u64;
+            while(component<width) {
+                unsafe_position<usize>(unsafe_address(address_bits(selected)+component*size_of<usize>()))=component;
+                component+=1u64;
+            }
+        } else {
+            usize delimiter=root.count;
+            while(delimiter<target.count) {
+                let begin=delimiter+1u64;
+                usize end=begin;
+                while(end<target.count) {
+                    if(unsafe_position<u8>(unsafe_address(address_bits(target.data)+end))==46) { break; }
+                    end+=1u64;
+                }
+                let field=Bytes(unsafe_address(address_bits(target.data)+begin),end-begin);
+                let projection=host.member(context,field);
+                if(projection.ok==0) { return 0; }
+                if(projection.previous!=address()) {
+                    usize part=0u64;
+                    while(part<projection.count) {
+                        let slot=unsafe_address(address_bits(projection.selected)+part*size_of<usize>());
+                        let index=unsafe_position<usize>(slot);
+                        unsafe_position<usize>(slot)=unsafe_position<usize>(
+                            unsafe_address(address_bits(projection.previous)+index*size_of<usize>()));
+                        part+=1u64;
+                    }
+                }
+                delimiter=end;
+            }
+        }
+        host.finish(context);
+    }
+}

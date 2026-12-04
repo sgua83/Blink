@@ -162,3 +162,15 @@ extern "C" LowerRequest lower_advance(address stack,address context,address root
     requires nonzero(host.emit);
 extern "C" void lower_drop(address stack,u64 stride,cfn<void,address> drop_left) on cpu
     requires nonzero(drop_left);
+
+struct GuardDeclaration { Bytes target; u32 present; };
+struct GuardProjection { address previous; address selected; usize count; u32 ok; };
+struct GuardSelection {
+    cfn<GuardDeclaration,address> next;
+    cfn<address,address> whole;
+    cfn<GuardProjection,address,Bytes> member;
+    cfn<void,address> finish;
+};
+extern "C" u32 select_guard_clauses(Bytes root,usize width,address context,GuardSelection host) on cpu
+    requires nonzero(host.next) requires nonzero(host.whole)
+    requires nonzero(host.member) requires nonzero(host.finish);
