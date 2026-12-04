@@ -1401,6 +1401,28 @@ where Scope: Fn(&Ty, bounds::Proof) -> bounds::Proof,
     *state.uniform &= next_uniform;
     let scope = state.scopes[index].get_or_init(|| (state.scope)(&edge.path, &edge.env));
     let next = scope(&Ty::scalar(scalar), next);
+    // A carried value describes a completed iteration. Its local identities
+    // cannot constrain the iteration whose test leads to this exit.
+    let registers = state.context.first_register..state.builder.registers.len();
+    let uses = state.context.first_use..state.builder.view_model.uses.len();
+    let bindings = next.scalar_identities().into_iter()
+        .filter(|identity| !match identity {
+            ValueIdentity::Register(reg) | ValueIdentity::TaskControl(reg)
+            | ValueIdentity::TaskCompletion(reg, _) => registers.contains(reg),
+            ValueIdentity::MemoryValue(memory, _) => uses.contains(memory),
+            ValueIdentity::LoopValue(scope, _) => state.context.view_scope == Some(*scope)
+                || state.builder.view_model.history.get(scope).is_some_and(|inner|
+                    inner.registers.start >= registers.start && inner.registers.end <= registers.end),
+            _ => false,
+        })
+        .map(|identity| (identity, bounds::Proof::default().with_identity(identity)))
+        .collect();
+    let mut carried = next.numeric_at_call(&bindings);
+    if let Some(borrow) = next.view_borrow_ref(0) {
+        carried.set_view_borrow(0, borrow.clone());
+    }
+    carried.addresses = next.addresses;
+    let next = carried;
     if let Some((common, aliases, reg)) = state.repeated.as_mut() {
         *aliases = bounds::Clause::either(aliases, &next.output_aliases(&[*reg], &state.builder.registers, &bounds::OutputBindings::new()));
         common.join(&next, 1, None);
