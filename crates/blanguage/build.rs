@@ -104,6 +104,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("gpu_dependencies", "library/blink/windows/gpu_dependencies"),
         ("cpu_sort", "library/blink/windows/cpu_sort"),
         ("cpu_work", "library/blink/windows/work"),
+        ("native_error", "library/blink/windows/native_error"),
         ("cpu_time", "library/blink/windows/time"),
         ("vulkan_query", "library/blink/windows/vulkan_query"),
         ("vulkan_fence", "library/blink/windows/vulkan_fence"),

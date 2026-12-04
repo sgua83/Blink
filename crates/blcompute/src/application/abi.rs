@@ -6,19 +6,54 @@ mod native {
     use crate::Value;
     use std::ffi::c_void;
 
-    // 表示只由本运行库解释；跨模块交接不透明指针，不交接Rust容器。
-    #[derive(Debug)]
-    struct NativeError {
-        message: String,
-        consumed: Vec<(usize,usize)>,
+    unsafe extern "C" {
+        #[link_name = "blink.windows.native_error::new_native_error"]
+        fn create_error(text: *const u8, length: usize) -> *mut c_void;
+        #[link_name = "blink.windows.native_error::native_error_text"]
+        fn error_text(error: *const c_void, length: *mut usize) -> *const u8;
+        #[link_name = "blink.windows.native_error::drop_native_error"]
+        fn release_error(error: *mut c_void);
+        #[link_name = "blink.windows.native_error::join_native_errors"]
+        fn join_errors(primary: *mut c_void, secondary: *mut c_void) -> *mut c_void;
+        #[link_name = "blink.windows.native_error::consume_native_error_position"]
+        fn consume_error_position(error: *mut c_void, base: usize, extent: usize);
+        #[link_name = "blink.windows.native_error::native_error_position_consumed"]
+        fn error_position_consumed(error: *const c_void, base: usize, extent: usize) -> u32;
     }
+
+    struct NativeError(std::ptr::NonNull<c_void>);
+
+    // The Rust owner receives the error after native cleanup. Shared reads borrow its immutable text.
+    unsafe impl Send for NativeError {}
+    unsafe impl Sync for NativeError {}
+
+    impl NativeError {
+        fn text(&self) -> &str {
+            let mut length = 0;
+            let bytes = unsafe { error_text(self.0.as_ptr(), &mut length) };
+            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, length)) }
+        }
+    }
+
     impl std::fmt::Display for NativeError {
-        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.message)}
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.text()) }
+    }
+    impl std::fmt::Debug for NativeError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("NativeError").field("message", &self.text()).finish()
+        }
     }
     impl std::error::Error for NativeError {}
+    impl Drop for NativeError {
+        fn drop(&mut self) { unsafe { release_error(self.0.as_ptr()) } }
+    }
+
     /// 只在所有原生消费者完成后，消费同一运行库交回的原拥有错误。
     pub(crate) unsafe fn take_error(error: *mut c_void) -> crate::Result<()> {
-        if error.is_null() { Ok(()) } else { Err(unsafe { Box::from_raw(error.cast::<NativeError>()) }) }
+        match std::ptr::NonNull::new(error) {
+            Some(owner) => Err(Box::new(NativeError(owner))),
+            None => Ok(()),
+        }
     }
     pub(crate) fn resource_symbol(name:&str)->Option<*const ()>{
         Some(match name{
@@ -64,7 +99,8 @@ mod native {
     }
 
     pub(in crate::application) fn into_error(error: Box<dyn std::error::Error + Send + Sync>) -> *mut c_void {
-        Box::into_raw(Box::new(NativeError { message: error.to_string(), consumed: Vec::new() })).cast()
+        let text = error.to_string();
+        unsafe { create_error(text.as_ptr(), text.len()) }
     }
 
     fn finish<T>(result: crate::Result<T>, output: impl FnOnce(T)) -> *mut c_void {
@@ -78,31 +114,24 @@ mod native {
     /// 返回文本只借用到该错误销毁；不会借用Frame。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn blink_error_message(error: *const c_void, bytes: *mut usize) -> *const u8 {
-        let error = unsafe { &*error.cast::<NativeError>() };
-        unsafe { bytes.write(error.message.len()) };
-        error.message.as_ptr()
+        unsafe { error_text(error, bytes) }
     }
     /// # Safety
     /// error是本运行库交回且仍由调用者唯一持有的非空错误；结束所有文本借用后恰好消费一次。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn blink_error_destroy(error: *mut c_void) {
-        drop(unsafe { Box::from_raw(error.cast::<NativeError>()) });
+        unsafe { release_error(error) };
     }
     /// # Safety
     /// primary和secondary是本运行库交回的两个独立、唯一拥有且无活动文本借用的错误。
     /// 同次消费二者并交回一个拥有错误；原primary分配继续承载全部实际错误文本。
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn blink_error_join(primary:*mut c_void,secondary:*mut c_void)->*mut c_void {
-        let other=unsafe { Box::from_raw(secondary.cast::<NativeError>()) };
-        let error=unsafe { &mut *primary.cast::<NativeError>() };
-        error.message.push(char::from(10));
-        error.message.push_str(&other.message);
-        error.consumed.extend(other.consumed);
-        primary
+        unsafe { join_errors(primary, secondary) }
     }
 
     pub(in crate::application) unsafe fn consumed(error:*mut c_void, address:usize, size:usize) {
-        unsafe { &mut *error.cast::<NativeError>() }.consumed.push((address,size));
+        unsafe { consume_error_position(error, address, size) };
     }
 
     /// Record an owning position destroyed in storage borrowed from the caller.
@@ -114,10 +143,7 @@ mod native {
     /// Query the owning positions already destroyed on this native failure.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn blink_error_consumed(error:*const c_void, address:usize, size:usize)->u32 {
-        if error.is_null(){return 0;}
-        u32::from(unsafe { &*error.cast::<NativeError>() }.consumed.iter().any(|&(base,extent)|
-            address>=base && (address-base)<=extent && size<=extent-(address-base)
-        ))
+        unsafe { error_position_consumed(error, address, size) }
     }
     /// # Safety
     /// frame属于本运行库，ty是已绑定模块的实际类型索引；调用遵守独占所有权。
