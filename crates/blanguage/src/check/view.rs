@@ -1768,10 +1768,7 @@ impl Borrow{
                     guards:guards.iter().cloned().map(|mut guard| {
                         guard.target=guard.target.substitute_values(values);
                         guard.map_arguments(|proof|proof.substitute_values(values));
-                        guard.map_inputs(|word|match word {
-                            bounds::Operand::Value(id) if values.contains_key(&id)=>word.at_call(values),
-                            _=>Some(word),
-                        });
+                        guard.substitute_inputs(values);
                         guard
                     }).collect(),
                 }),
@@ -2581,7 +2578,7 @@ impl<'a> CallSource<'a> {
                 let guard = &mut guards[index];
                 guard.target = guard.target.at_call(bindings);
                 guard.map_arguments(|proof| proof.at_call(bindings));
-                guard.map_inputs(|word| word.at_call(bindings));
+                guard.bind_call_inputs(bindings);
             }
         }
     }

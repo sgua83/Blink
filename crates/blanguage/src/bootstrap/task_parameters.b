@@ -2,6 +2,9 @@ module bootstrap.task_parameters;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 import bootstrap.output_bindings;
+import bootstrap.scalar_fold;
+import codec.builtin_type;
+import codec.scalar_ranges;
 
 struct Walk {
     address root; usize input; usize argument;
@@ -480,8 +483,38 @@ extern "C" void clear_task_snapshots(address snapshots,cfn<void,address> drop_ty
     fact_tree_clear(snapshots);
 }
 
-extern "C" void remap_task_snapshots(address snapshots,address context,cfn<SnapshotOperand,address,SnapshotOperand> map) on cpu
-    requires nonzero(map) {
+SnapshotOperand snapshot_integer(u64 bits,u32 present) on cpu {
+    let unused=NumericIdentity(IdentityKind::Register,0u64,0u64,0u64);
+    return SnapshotOperand(make_key_operand(NumericOperand(OperandKind::Constant,unused,BuiltinScalar::U32,bits)),present);
+}
+
+extern "C" CallIndexInput read_task_snapshot_index(address input,address identity) on cpu {
+    return unsafe_position<CallIndexInput>(input);
+}
+
+SnapshotOperand bind_task_snapshot_argument(SnapshotOperand operand,address context,u32 preserve_unbound,
+    cfn<TaskSnapshotArgument,address,address> find) on cpu requires nonzero(find) {
+    let identity=unsafe_address(address_bits(address_of(operand.value.first)));
+    let argument=find(context,identity);
+    if(argument.exists==0) {
+        return preserve_unbound!=0 ? operand : snapshot_integer(0u64,0);
+    }
+    let range=argument.count==0u64 ? BitRange(0u64,0u64) : unsafe_position<BitRange>(argument.ranges);
+    let query=CallIndexInput(range.lower,range.upper,argument.count,argument.symbolic);
+    let zero=IntegerWide(0u64,0u64);
+    let mapped=bind_call_index(address_of(query),identity,CallIndexAffine(0,zero,zero),
+        c_function(read_task_snapshot_index));
+    if(mapped.kind==CallIndexKind::Identity) {
+        let target=unsafe_address(address_bits(address_of(argument.identity)));
+        let value=NumericOperand(OperandKind::Value,capture_key_identity(target),BuiltinScalar::U32,0u64);
+        return SnapshotOperand(make_key_operand(value),1);
+    }
+    if(mapped.kind==CallIndexKind::Constant) { return snapshot_integer(mapped.bits,1); }
+    return snapshot_integer(0u64,0);
+}
+
+extern "C" void bind_task_snapshot_arguments(address snapshots,address context,u32 preserve_unbound,
+    cfn<TaskSnapshotArgument,address,address> find) on cpu requires nonzero(find) {
     FactCursor cursor=task_snapshot_cursor(snapshots);
     let current=next_task_snapshot(snapshots,address_of(cursor));
     while(current!=address()) {
@@ -489,8 +522,9 @@ extern "C" void remap_task_snapshots(address snapshots,address context,cfn<Snaps
         usize index=0u64;
         while(index<row.count) {
             let word=task_snapshot_word(row.words,index);
-            if(unsafe_position<SnapshotOperand>(word).present!=0) {
-                unsafe_position<SnapshotOperand>(word)=map(context,unsafe_position<SnapshotOperand>(word));
+            let operand=unsafe_position<SnapshotOperand>(word);
+            if(operand.present!=0 && operand.value.kind==OperandKind::Value) {
+                unsafe_position<SnapshotOperand>(word)=bind_task_snapshot_argument(operand,context,preserve_unbound,find);
             }
             index+=1u64;
         }
@@ -498,21 +532,16 @@ extern "C" void remap_task_snapshots(address snapshots,address context,cfn<Snaps
     }
 }
 
-extern "C" SnapshotOperand bind_task_snapshot_operand(address bindings,SnapshotOperand operand) on cpu {
-    if(operand.value.kind==OperandKind::Value) {
-        let source=unsafe_address(address_bits(address_of(operand.value.first)));
-        let target=find_output_binding(bindings,source);
-        if(target!=address()) {
-            let value=capture_key_operand(unsafe_address(address_bits(address_of(operand.value))));
-            return SnapshotOperand(make_key_operand(NumericOperand(value.kind,
-                capture_key_identity(target),value.scalar,value.bits)),operand.present);
-        }
+extern "C" TaskSnapshotArgument find_task_snapshot_name(address bindings,address source) on cpu {
+    let target=find_output_binding(bindings,source);
+    if(target==address()) {
+        return TaskSnapshotArgument(unsafe_position<IdentityKey>(source),address(),0u64,0,0);
     }
-    return operand;
+    return TaskSnapshotArgument(unsafe_position<IdentityKey>(target),address(),0u64,1,1);
 }
 
-extern "C" void bind_task_snapshot_outputs(address snapshots,address bindings) on cpu {
-    remap_task_snapshots(snapshots,bindings,c_function(bind_task_snapshot_operand));
+extern "C" void bind_task_snapshot_names(address snapshots,address bindings,TaskSnapshotNames role) on cpu {
+    bind_task_snapshot_arguments(snapshots,bindings,u32(role==TaskSnapshotNames::Output),c_function(find_task_snapshot_name));
 }
 
 void append_task_word(address context,cfn<usize,address,u8,u64> constant,

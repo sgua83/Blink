@@ -493,8 +493,16 @@ impl TaskGuard {
         (!self.clauses.is_empty() && self.ty.contains_dataset()).then_some(&self.ty)
     }
 
-    pub(super) fn map_inputs(&mut self, map:impl Fn(bounds::Operand)->Option<bounds::Operand>) {
-        self.inputs.remap(map);
+    pub(super) fn bind_call_inputs(&mut self, bindings: &BTreeMap<ValueIdentity, bounds::Proof>) {
+        self.inputs.bind_arguments(bindings, false);
+    }
+
+    pub(super) fn substitute_inputs(&mut self, bindings: &BTreeMap<ValueIdentity, bounds::Proof>) {
+        self.inputs.bind_arguments(bindings, true);
+    }
+
+    pub(super) fn bind_input_parameters(&mut self, bindings: &bounds::OutputBindings) {
+        self.inputs.bind_parameters(bindings);
     }
 
     pub(super) fn bind_input_outputs(&mut self, bindings: &bounds::OutputBindings) {

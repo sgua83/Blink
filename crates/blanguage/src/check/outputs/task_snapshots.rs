@@ -42,6 +42,18 @@ impl Native for SnapshotOperand {
     }
 }
 
+#[repr(u32)]
+enum SnapshotNames { Output, Parameter }
+
+#[repr(C)]
+struct SnapshotArgument {
+    identity: ValueIdentity,
+    ranges: *const crate::ir::scalar_ranges::BitRange,
+    count: usize,
+    exists: u32,
+    symbolic: u32,
+}
+
 #[repr(C)]
 struct SnapshotRow {
     name: Bytes,
@@ -107,11 +119,11 @@ unsafe extern "C" {
     fn snapshot_cursor(source: &TaskSnapshots) -> Cursor;
     #[link_name = "bootstrap.task_parameters::next_task_snapshot"]
     fn next_snapshot(source: &TaskSnapshots, cursor: &mut Cursor) -> *const SnapshotRow;
-    #[link_name = "bootstrap.task_parameters::remap_task_snapshots"]
-    fn remap_snapshots(output: &mut TaskSnapshots, context: Address,
-        map: unsafe extern "C" fn(Address, SnapshotOperand) -> SnapshotOperand);
-    #[link_name = "bootstrap.task_parameters::bind_task_snapshot_outputs"]
-    fn bind_snapshot_outputs(output: &mut TaskSnapshots, bindings: &bounds::OutputBindings);
+    #[link_name = "bootstrap.task_parameters::bind_task_snapshot_names"]
+    fn bind_snapshot_names(output: &mut TaskSnapshots, bindings: &bounds::OutputBindings, role: SnapshotNames);
+    #[link_name = "bootstrap.task_parameters::bind_task_snapshot_arguments"]
+    fn bind_snapshot_arguments(output: &mut TaskSnapshots, context: *const c_void, preserve_unbound: u32,
+        find: unsafe extern "C" fn(*const c_void, &ValueIdentity) -> SnapshotArgument);
     #[link_name = "bootstrap.task_parameters::materialize_task_conditions"]
     fn materialize_snapshots(source: &TaskSnapshots, context: Address, host: MaterializeHost) -> u32;
     #[link_name = "codec.value_format::contract_write_text"]
@@ -183,18 +195,26 @@ impl TaskSnapshots {
         output
     }
 
-    pub(super) fn remap<F>(&mut self, mut apply: F)
-    where F: Fn(bounds::Operand) -> Option<bounds::Operand> {
-        unsafe extern "C" fn remap<F>(context: Address, word: SnapshotOperand) -> SnapshotOperand
-        where F: Fn(bounds::Operand) -> Option<bounds::Operand> {
-            let apply = unsafe { &*context.cast::<F>() };
-            word.operand().and_then(apply).into()
+    pub(super) fn bind_arguments(&mut self, bindings: &BTreeMap<ValueIdentity, bounds::Proof>, preserve_unbound: bool) {
+        unsafe extern "C" fn find(context: *const c_void, identity: &ValueIdentity) -> SnapshotArgument {
+            let bindings = unsafe { &*context.cast::<BTreeMap<ValueIdentity, bounds::Proof>>() };
+            let Some(proof) = bindings.get(identity) else {
+                return SnapshotArgument { identity: *identity, ranges: ptr::null(), count: 0, exists: 0, symbolic: 0 };
+            };
+            let actual = proof.known_identity(0);
+            let view = proof.element_view(0);
+            SnapshotArgument { identity: actual.unwrap_or(*identity), ranges: view.ranges, count: view.count,
+                exists: 1, symbolic: u32::from(actual.is_some()) }
         }
-        unsafe { remap_snapshots(self, ptr::from_mut(&mut apply).cast(), remap::<F>) };
+        unsafe { bind_snapshot_arguments(self, ptr::from_ref(bindings).cast(), u32::from(preserve_unbound), find) };
     }
 
     pub(super) fn bind_outputs(&mut self, bindings: &bounds::OutputBindings) {
-        unsafe { bind_snapshot_outputs(self, bindings) };
+        unsafe { bind_snapshot_names(self, bindings, SnapshotNames::Output) };
+    }
+
+    pub(super) fn bind_parameters(&mut self, bindings: &bounds::OutputBindings) {
+        unsafe { bind_snapshot_names(self, bindings, SnapshotNames::Parameter) };
     }
 
     pub(super) fn materialize<F>(&self, builder: &mut Builder<'_>, map: F) -> Option<BTreeMap<String, Value>>

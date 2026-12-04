@@ -130,10 +130,18 @@ extern "C" void clear_task_snapshots(address snapshots,cfn<void,address> drop_ty
     requires nonzero(drop_type);
 extern "C" FactCursor task_snapshot_cursor(address snapshots) on cpu;
 extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu;
-extern "C" void remap_task_snapshots(address snapshots,address context,cfn<SnapshotOperand,address,SnapshotOperand> map) on cpu
-    requires nonzero(map);
+enum TaskSnapshotNames:u32 { Output=0; Parameter=1; };
+extern "C" void bind_task_snapshot_names(address snapshots,address bindings,TaskSnapshotNames role) on cpu;
 
-extern "C" void bind_task_snapshot_outputs(address snapshots,address bindings) on cpu;
+struct TaskSnapshotArgument {
+    IdentityKey identity;
+    address ranges;
+    usize count;
+    u32 exists;
+    u32 symbolic;
+};
+extern "C" void bind_task_snapshot_arguments(address snapshots,address context,u32 preserve_unbound,
+    cfn<TaskSnapshotArgument,address,address> find) on cpu requires nonzero(find);
 
 enum TaskWordKind:u32 { Missing=0; Register=1; Constant=2; };
 struct TaskWord { u64 value; TaskWordKind kind; u8 scalar; };

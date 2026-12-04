@@ -1762,7 +1762,7 @@ fn canonical_with_guards(
             guards:task_guards.into_iter().map(|mut guard|{
                 guard.target=canonical_with_guards(guard.target,function,None,exposed,guards,BorrowProjection::Input);
                 guard.map_arguments(|proof|proof.at_call(parameters));
-                guard.map_inputs(|word|word.map(|id|function.parameters.get(&id).copied()));
+                guard.bind_input_parameters(&function.parameters);
                 guard
             }).collect(),
         }),
