@@ -19,3 +19,13 @@ extern "C" usize plan_parameters(address rows,address arguments,usize start,Plan
     requires nonzero(host.fields.part) requires nonzero(host.next) requires nonzero(host.length)
     requires nonzero(host.slot) requires nonzero(host.same_type) requires nonzero(host.append)
     requires nonzero(host.word) requires nonzero(host.result);
+
+struct ComponentSlots { address data; usize capacity; };
+struct ComponentHost {
+    FieldHost fields;
+    cfn<u32,address,usize> word;
+    cfn<ComponentSlots,address,usize> grow;
+};
+extern "C" usize task_components(address root,address output,ComponentHost host) on cpu
+    requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
+    requires nonzero(host.fields.part) requires nonzero(host.word) requires nonzero(host.grow);

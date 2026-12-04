@@ -206,11 +206,7 @@ impl Ty {
     pub(crate) const TASK_RETURN_SOURCE: &'static str = "__blink_task_return_source";
     #[cfg(feature = "compiler")]
     pub(crate) fn task_components(&self) -> Vec<usize> {
-        let mut components = Vec::new();
-        self.visit_task_fields(|component, _| components.push(component));
-        components.sort_unstable();
-        components.dedup();
-        components
+        properties::task_components(self)
     }
     pub(crate) fn task_return_layout(components:&[usize]) -> Self {
         let mut ty=Self::unit();
@@ -558,13 +554,6 @@ impl Ty {
     /// Borrow-bearing values in this layout, without following their pointees.
     #[cfg(feature = "compiler")]
     pub(crate) fn borrow_fields(&self) -> Vec<(u32, &Ty)> { properties::borrows(self) }
-    #[cfg(feature = "compiler")]
-    pub(crate) fn visit_task_fields<'a>(&'a self, mut visit: impl FnMut(usize, &'a Ty)) {
-        properties::visit_fields(self, properties::FieldSelection::Task, |offset, task| {
-            let component = self.components.iter().position(|(_, at)| *at == offset).unwrap();
-            visit(component, &task.arguments[0]);
-        });
-    }
     /// 全部可能的view字段，仅用于类型能力；重叠载荷不同时活动。
     pub fn view_fields(&self) -> Vec<(u32, &Ty)> { crate::codec::types::view_fields(self) }
     /// 只遍历本条记录的实际活动载荷，引用子存储由其自身类型和所有者处理。

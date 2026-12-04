@@ -42,7 +42,7 @@ struct NumericHost {
 struct Part { value: *const c_void, offset: u32 }
 #[cfg(feature = "compiler")]
 #[repr(u32)]
-pub(super) enum FieldSelection { Borrow, Address, Task }
+pub(super) enum FieldSelection { Borrow, Address }
 
 #[repr(C)]
 pub(crate) struct FieldHost {
@@ -52,6 +52,46 @@ pub(crate) struct FieldHost {
 
 #[cfg(feature = "compiler")]
 pub(crate) const FIELD_HOST: FieldHost = FieldHost { types: Host { inspect, child }, part };
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct ComponentSlots { data: *mut usize, capacity: usize }
+
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct TaskComponentHost {
+    fields: FieldHost,
+    word: unsafe extern "C" fn(*const Ty, usize) -> u32,
+    grow: unsafe extern "C" fn(*mut c_void, usize) -> ComponentSlots,
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::task_components"]
+    fn b_task_components(value: *const Ty, output: *mut c_void, host: TaskComponentHost) -> usize;
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) unsafe extern "C" fn task_component_word(value: *const Ty, index: usize) -> u32 {
+    let ty = unsafe { &*value };
+    ty.components[index].1
+}
+
+#[cfg(feature = "compiler")]
+pub(super) fn task_components(value: &Ty) -> Vec<usize> {
+    unsafe extern "C" fn grow(output: *mut c_void, initialized: usize) -> ComponentSlots {
+        let components = unsafe { &mut *output.cast::<Vec<usize>>() };
+        // Blink has filled this prefix before requesting more capacity.
+        unsafe { components.set_len(initialized) };
+        components.reserve(1);
+        ComponentSlots { data: components.as_mut_ptr(), capacity: components.capacity() }
+    }
+    let mut components = Vec::new();
+    let host = TaskComponentHost { fields: FIELD_HOST, word: task_component_word, grow };
+    let count = unsafe { b_task_components(value, ptr::from_mut(&mut components).cast(), host) };
+    unsafe { components.set_len(count) };
+    components
+}
 
 #[cfg(feature = "compiler")]
 type DatasetPathEmit = unsafe extern "C" fn(*mut c_void, *const usize, usize);

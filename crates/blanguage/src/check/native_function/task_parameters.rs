@@ -1,4 +1,4 @@
-use crate::ir::{CallArgument, Ty, properties::{FIELD_HOST, FieldHost}};
+use crate::ir::{CallArgument, Ty, properties::{FIELD_HOST, FieldHost, task_component_word}};
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
@@ -84,11 +84,6 @@ unsafe extern "C" fn append(rows: *mut c_void, slot: Slot, result: *const Ty) ->
     index
 }
 
-unsafe extern "C" fn word(ty: *const Ty, index: usize) -> u32 {
-    let ty = unsafe { &*ty };
-    ty.components[index].1
-}
-
 unsafe extern "C" fn result(task: *const Ty) -> *const Ty {
     let task = unsafe { &*task };
     &task.arguments[0]
@@ -103,7 +98,8 @@ where
 {
     let mut rows = Vec::new();
     let mut arguments = parameters.into_iter();
-    let host = PlanHost { fields: FIELD_HOST, next: next::<P::IntoIter>, length, slot, same_type, append, word, result };
+    let host = PlanHost { fields: FIELD_HOST, next: next::<P::IntoIter>, length, slot, same_type, append,
+        word: task_component_word, result };
     let end = unsafe {
         plan_parameters(ptr::from_mut(&mut rows).cast(), ptr::from_mut(&mut arguments).cast(), start, host)
     };
