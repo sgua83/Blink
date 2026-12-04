@@ -648,7 +648,7 @@ pub(crate) struct World {
     calls: evaluation::Calls,
     pub(crate) declarations: Arc<Declarations>,
     pub(crate) worker: compiler::Worker,
-    pub(crate) evaluating_constants: crate::names::ActiveDependencies,
+    pub(crate) evaluating_constants: crate::check::ActiveDependencies,
     pub(crate) build_declarations: Option<RefCell<build::InputDeclarations>>,
 }
 impl std::ops::Deref for World {
@@ -657,7 +657,7 @@ impl std::ops::Deref for World {
 }
 impl World {
     pub(crate) fn new(declarations: Arc<Declarations>, worker: compiler::Worker) -> Self {
-        Self { declarations, worker, calls: evaluation::Calls::default(), evaluating_constants: crate::names::ActiveDependencies::default(), build_declarations: None }
+        Self { declarations, worker, calls: evaluation::Calls::default(), evaluating_constants: crate::check::ActiveDependencies::default(), build_declarations: None }
     }
     /// The child is awaited by this World's current original invocation.
     /// The caller preserves that invocation protocol through completion.

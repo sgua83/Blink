@@ -1,7 +1,6 @@
 module bootstrap.names;
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address rows,usize bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";
@@ -35,52 +34,6 @@ extern "C" NameRows copy_name_rows(address source,u64 count) on cpu {
     return NameRows(rows,order_imports(rows,count));
 }
 
-
-extern "C" DependencyEntry enter_dependency(address path, NameBytes key) on cpu {
-    DependencyPath active=unsafe_position<DependencyPath>(path);
-    u64 at=active.count;
-    while (at!=0u64) {
-        at-=1u64;
-        if (equal(name_at(active.rows,at),key)) {
-            return DependencyEntry(DependencyStatus::Recursive,0u64);
-        }
-    }
-
-    if (active.count==active.capacity) {
-        u64 max_rows=9223372036854775807u64/size_of<NameBytes>();
-        if (active.capacity==max_rows) {
-            return DependencyEntry(DependencyStatus::Overflow,0u64);
-        }
-        u64 capacity=4u64;
-        if (active.capacity!=0u64) {
-            capacity=active.capacity<=max_rows/2u64 ? active.capacity*2u64 : max_rows;
-        }
-        u64 bytes=capacity*size_of<NameBytes>();
-        handle heap=GetProcessHeap();
-        address rows;
-        if (active.capacity==0u64) { rows=HeapAlloc(heap,0,bytes); }
-        else { rows=HeapReAlloc(heap,0,active.rows,bytes); }
-        if (address_bits(rows)==0u64) {
-            return DependencyEntry(DependencyStatus::Allocation,bytes);
-        }
-        active.rows=rows;
-        active.capacity=capacity;
-    }
-
-    unsafe_position<NameBytes>(row_at<NameBytes>(active.rows,active.count))=key;
-    active.count+=1u64;
-    unsafe_position<DependencyPath>(path)=active;
-    return DependencyEntry(DependencyStatus::Entered,0u64);
-}
-
-extern "C" void leave_dependency(address path) on cpu {
-    unsafe_position<DependencyPath>(path).count-=1u64;
-}
-
-extern "C" void release_dependencies(address path) on cpu {
-    address rows=unsafe_position<DependencyPath>(path).rows;
-    if (address_bits(rows)!=0u64) { HeapFree(GetProcessHeap(),0,rows); }
-}
 
 NameBytes empty() on cpu {return NameBytes(unsafe_address(0u64),0u64);}
 u8 byte_at(NameBytes value,u64 at) on cpu {return unsafe_position<u8>(unsafe_address(address_bits(value.bytes)+at));}

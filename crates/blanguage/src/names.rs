@@ -1,10 +1,11 @@
-//! Shared name spans and the original ordered name and dependency operations.
-use std::{cell::UnsafeCell, ffi::c_void, marker::PhantomData};
+//! Shared name spans and ordered name operations.
+use std::{ffi::c_void, marker::PhantomData};
 #[derive(Clone,Copy)]
 #[repr(C)]
 pub(crate) struct Bytes { bytes:*const u8, length:u64 }
 impl Bytes {
-    pub(crate) fn new(value:&str)->Self {Self{bytes:value.as_ptr(),length:value.len()as u64}}
+    pub(crate) fn new(value:&str)->Self {Self::slice(value.as_bytes())}
+    pub(crate) fn slice(value:&[u8])->Self {Self{bytes:value.as_ptr(),length:value.len()as u64}}
     pub(crate) fn absent()->Self {Self{bytes:std::ptr::null(),length:0}}
     pub(crate) unsafe fn text<'a>(self)->&'a str {
         unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes,self.length as usize))}
@@ -33,70 +34,10 @@ unsafe extern "C" {
         references: *mut c_void, next: unsafe extern "C" fn(*mut c_void) -> Bytes,
         external: *mut c_void, push: unsafe extern "C" fn(*mut c_void, Bytes),
     );
-    #[link_name = "bootstrap.names::enter_dependency"]
-    fn enter_dependency(path: *mut DependencyPath, key: Bytes) -> DependencyEntry;
-    #[link_name = "bootstrap.names::leave_dependency"]
-    fn leave_dependency(path: *mut DependencyPath);
-    #[link_name = "bootstrap.names::release_dependencies"]
-    fn release_dependencies(path: *mut DependencyPath);
     #[link_name = "bootstrap.names::order_imports"]
     fn order_imports(names: *mut Bytes, count: u64) -> u64;
 }
 
-#[repr(C)]
-struct DependencyPath {
-    rows: *mut Bytes,
-    count: u64,
-    capacity: u64,
-}
-
-#[allow(dead_code)] // Produced by the B stack.
-#[repr(u32)]
-enum DependencyStatus { Entered, Recursive, Allocation, Overflow }
-
-#[repr(C)]
-struct DependencyEntry { status: DependencyStatus, bytes: u64 }
-
-pub(crate) struct ActiveDependencies {
-    path: UnsafeCell<DependencyPath>,
-}
-
-impl Default for ActiveDependencies {
-    fn default() -> Self {
-        Self { path: UnsafeCell::new(DependencyPath { rows: std::ptr::null_mut(), count: 0, capacity: 0 }) }
-    }
-}
-
-impl Drop for ActiveDependencies {
-    fn drop(&mut self) {
-        unsafe { release_dependencies(self.path.get_mut()); }
-    }
-}
-
-struct DependencyScope<'a>(&'a ActiveDependencies);
-
-impl Drop for DependencyScope<'_> {
-    fn drop(&mut self) {
-        unsafe { leave_dependency(self.0.path.get()); }
-    }
-}
-
-impl ActiveDependencies {
-    pub(crate) async fn evaluate<T>(&self, key: &str, evaluate: impl std::ops::AsyncFnOnce() -> T) -> Option<T> {
-        let entered = unsafe { enter_dependency(self.path.get(), Bytes::new(key)) };
-        match entered.status {
-            DependencyStatus::Entered => {}
-            DependencyStatus::Recursive => return None,
-            DependencyStatus::Allocation => std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(entered.bytes as usize, std::mem::align_of::<Bytes>()).unwrap(),
-            ),
-            DependencyStatus::Overflow => panic!("capacity overflow"),
-        }
-        // The original key remains borrowed until this evaluation leaves the B stack.
-        let _scope = DependencyScope(self);
-        Some(evaluate().await)
-    }
-}
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct NameRows {

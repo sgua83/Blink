@@ -1,6 +1,6 @@
 //! 从声明绑定具体类型与静态值；具体实例沿原入口检查和 IR 执行。
 use crate::{World, ast::*, ir::Ty};
-use std::{ffi::c_void, fmt, marker::PhantomData};
+use std::{ffi::c_void, marker::PhantomData};
 
 mod source_bind;
 mod instance;
@@ -86,14 +86,6 @@ struct BindingTable {
     capacity: u64,
 }
 
-#[repr(C)]
-struct BindingEntry {
-    name: NameBytes,
-    type_value: *const c_void,
-    const_value: u32,
-    kind: u32,
-}
-
 #[derive(Default)]
 pub(crate) struct Bindings(BindingTable);
 
@@ -112,8 +104,6 @@ unsafe extern "C" {
     fn bound_type(table: BindingView<'_>, name: NameBytes) -> *const c_void;
     #[link_name = "bootstrap.generic_bindings::bound_value"]
     fn bound_value(table: BindingView<'_>, name: NameBytes) -> crate::syntax::wire::Optional<u32>;
-    #[link_name = "bootstrap.generic_bindings::entry_at"]
-    fn binding_entry(table: BindingView<'_>, index: u64) -> BindingEntry;
     #[link_name = "bootstrap.generic_bindings::release"]
     fn release_bindings(table: BindingView<'_>, release: unsafe extern "C" fn(*mut c_void));
 }
@@ -149,31 +139,6 @@ impl Bindings {
     pub(crate) fn value(&self, name: &str) -> Option<u32> {
         let value = unsafe { bound_value(self.view(), NameBytes::new(name)) };
         (value.present != 0).then_some(value.value)
-    }
-    pub(crate) fn shape_identity(&self) -> impl fmt::Display + '_ {
-        fmt::from_fn(|format| {
-            self.format_entries(format, 1)?;
-            format.write_str(":")?;
-            self.format_entries(format, 2)
-        })
-    }
-    fn format_entries(&self, format: &mut fmt::Formatter<'_>, kind: u32) -> fmt::Result {
-        let mut map = format.debug_map();
-        for index in 0..self.0.view.count {
-            let entry = unsafe { binding_entry(self.view(), index) };
-            if entry.kind != kind { continue; }
-            let name = unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                    entry.name.bytes, entry.name.length as usize,
-                ))
-            };
-            if kind == 1 {
-                map.entry(&name, unsafe { &*entry.type_value.cast::<TypeName>() });
-            } else {
-                map.entry(&name, &entry.const_value);
-            }
-        }
-        map.finish()
     }
     pub(crate) fn type_call(&self,name:&str)->Option<TypeCall<'_>> {
         let actual = unsafe { bound_type(self.view(), NameBytes::new(name)).cast::<TypeName>().as_ref()? };

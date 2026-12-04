@@ -3,6 +3,75 @@ import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
+import bootstrap.names;
+import bootstrap.generic_bindings;
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address rows,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
+
+address dependency_at(address rows, u64 index) on cpu {
+    return unsafe_address(address_bits(rows) + index * size_of<DependencyKey>());
+}
+
+bool same_dependency(DependencyKey left, DependencyKey right,
+        cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type) {
+    if (compare_name(left.name, right.name) != 0) { return false; }
+    if (address_bits(left.shape) == address_bits(right.shape)) { return true; }
+    if (address_bits(left.shape) == 0u64 || address_bits(right.shape) == 0u64) { return false; }
+    ShapeDependency a = unsafe_position<ShapeDependency>(left.shape);
+    ShapeDependency b = unsafe_position<ShapeDependency>(right.shape);
+    return a.offset == b.offset
+        && compare_name(a.path, b.path) == 0 && same_bindings(a.bindings, b.bindings, equal_type);
+}
+
+extern "C" DependencyEntry enter_dependency(address path, DependencyKey key,
+        cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type) {
+    DependencyPath active=unsafe_position<DependencyPath>(path);
+    u64 at=active.count;
+    while (at!=0u64) {
+        at-=1u64;
+        if (same_dependency(unsafe_position<DependencyKey>(dependency_at(active.rows, at)), key, equal_type)) {
+            return DependencyEntry(DependencyStatus::Recursive,0u64);
+        }
+    }
+
+    if (active.count==active.capacity) {
+        u64 max_rows=9223372036854775807u64/size_of<DependencyKey>();
+        if (active.capacity==max_rows) {
+            return DependencyEntry(DependencyStatus::Overflow,0u64);
+        }
+        u64 capacity=4u64;
+        if (active.capacity!=0u64) {
+            capacity=active.capacity<=max_rows/2u64 ? active.capacity*2u64 : max_rows;
+        }
+        u64 bytes=capacity*size_of<DependencyKey>();
+        handle heap=GetProcessHeap();
+        address rows;
+        if (active.capacity==0u64) { rows=HeapAlloc(heap,0,bytes); }
+        else { rows=HeapReAlloc(heap,0,active.rows,bytes); }
+        if (address_bits(rows)==0u64) {
+            return DependencyEntry(DependencyStatus::Allocation,bytes);
+        }
+        active.rows=rows;
+        active.capacity=capacity;
+    }
+
+    unsafe_position<DependencyKey>(dependency_at(active.rows, active.count))=key;
+    active.count+=1u64;
+    unsafe_position<DependencyPath>(path)=active;
+    return DependencyEntry(DependencyStatus::Entered,0u64);
+}
+
+extern "C" void leave_dependency(address path) on cpu {
+    unsafe_position<DependencyPath>(path).count-=1u64;
+}
+
+extern "C" void release_dependencies(address path) on cpu {
+    address rows=unsafe_position<DependencyPath>(path).rows;
+    if (address_bits(rows)!=0u64) { HeapFree(GetProcessHeap(),0,rows); }
+}
 
 // Exact existing builtin spellings, read directly from the original name.
 bool name_is(Name name,u64 spelling,usize length) on cpu {

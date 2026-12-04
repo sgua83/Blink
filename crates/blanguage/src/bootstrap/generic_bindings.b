@@ -120,10 +120,20 @@ extern "C" Optional<u32> bound_value(BindingView table, NameBytes name) on cpu {
     return Optional<u32>(0, 0);
 }
 
-extern "C" BindingEntry entry_at(BindingView table, u64 index) on cpu {
-    BindingRow row = unsafe_position<BindingRow>(row_at(table, index));
-    address type_value = unsafe_address(row.kind == 1 ? row.value : 0u64);
-    return BindingEntry(row.name, type_value, row.kind == 2 ? u32(row.value) : 0, row.kind);
+bool same_bindings(BindingView left, BindingView right,
+        cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type) {
+    if (left.count != right.count) { return false; }
+    u64 index = 0u64;
+    while (index < left.count) {
+        BindingRow a = unsafe_position<BindingRow>(row_at(left, index));
+        BindingRow b = unsafe_position<BindingRow>(row_at(right, index));
+        if (a.kind != b.kind || compare_name(a.name, b.name) != 0) { return false; }
+        if (a.value != b.value && (a.kind != 1 || !equal_type(unsafe_address(a.value), unsafe_address(b.value)))) {
+            return false;
+        }
+        index += 1u64;
+    }
+    return true;
 }
 
 u32 use_kind(BindingView table, NameBytes name, u32 kind) on cpu {

@@ -166,7 +166,7 @@ async fn evaluate_value<'w>(world: &'w World, key: &str, calls: &[String], recor
     let constant = match unsafe { b_module_entry(u32::from(cached.is_some())) } {
         // The entry is selected only from this same original cache borrow.
         ModuleEntry::Cached => unsafe { cached.unwrap_unchecked() }.as_ref(),
-        ModuleEntry::Evaluate => unsafe { world.call(world.evaluating_constants.evaluate(key, async || {
+        ModuleEntry::Evaluate => unsafe { world.call(world.evaluating_constants.evaluate(DependencyKey::named(key), async || {
             let parent_inputs = world.build_declarations.as_ref().map(|inputs| inputs.take());
             let result = module_value(world, key, calls, definition).await;
             let mut used = Default::default();
@@ -555,15 +555,14 @@ async fn shape_value(world:&World,parts:ShapeParts<'_>,bindings:Option<&Arc<crat
     return match unsafe{parts.expression.as_ref().unwrap_unchecked()}{
      ShapeExpression::Source(expression)=>{
       let bindings=unsafe{bindings.unwrap_unchecked()};
-      let key=format!("<shape>:{}:{module}:{:?}:{:?}:{}",
-       source.path.display(),expression,expression.span(),bindings.shape_identity());
-      unsafe{world.call(integer_expression(world,&key,source,module,imports,&Ty::scalar(Scalar::U32),
+      let shape=ShapeDependency::new(source,expression,bindings);
+      unsafe{world.call(integer_expression(world,DependencyKey::shape(module,&shape),source,module,imports,&Ty::scalar(Scalar::U32),
        expression,bindings,("B234","形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用"))).await}.map(Some)
      }
      ShapeExpression::Reference(expression)=>{
       let key=format!("<shape>:{}:{module}:{}",source.path.display(),crate::ast::expression_name(expression));
       let bindings=Arc::new(crate::generics::Bindings::default());
-      unsafe{world.call(integer_value(world,&key,source,module,imports,&Ty::scalar(Scalar::U32),expression.span,&bindings,
+      unsafe{world.call(integer_value(world,DependencyKey::named(&key),source,module,imports,&Ty::scalar(Scalar::U32),expression.span,&bindings,
        ("B234","形状或const实参必须完全在编译期求值，不能包含运行期运算或副作用"),
        async |builder|unsafe{world.call(builder.reference_expr(expression,None)).await})).await}.map(Some)
      }

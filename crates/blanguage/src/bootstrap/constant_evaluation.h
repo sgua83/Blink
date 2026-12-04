@@ -3,6 +3,19 @@ import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
+import bootstrap.names;
+import bootstrap.generic_bindings;
+
+// Each active dependency borrows the original name or source shape until it leaves evaluation.
+struct DependencyKey { NameBytes name; address shape; };
+struct ShapeDependency { NameBytes path; u64 offset; BindingView bindings; };
+struct DependencyPath { address rows; u64 count; u64 capacity; };
+enum DependencyStatus:u32 { Entered=0; Recursive=1; Allocation=2; Overflow=3; };
+struct DependencyEntry { DependencyStatus status; u64 bytes; };
+extern "C" DependencyEntry enter_dependency(address path, DependencyKey key,
+    cfn<bool,address,address> equal_type) on cpu requires nonzero(equal_type);
+extern "C" void leave_dependency(address path) on cpu;
+extern "C" void release_dependencies(address path) on cpu;
 
 // Borrowed original names and generated-source identities, not another syntax
 // tree or source registry. All fields live through this synchronous operation.

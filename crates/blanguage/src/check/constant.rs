@@ -1,6 +1,119 @@
 //! 标量常量按实际类型与位宽求值；已知值直接成为既有 IR 常量。
 use super::*;
+use crate::{
+    generics::{BindingView, Bindings},
+    names::Bytes,
+};
+use std::{cell::UnsafeCell, ffi::c_void};
 mod model;
+
+#[repr(C)]
+struct ShapeDependency<'a> {
+    path: Bytes,
+    offset: u64,
+    bindings: BindingView<'a>,
+}
+
+impl<'a> ShapeDependency<'a> {
+    fn new(source: &'a Source, expression: &Expr, bindings: &'a Bindings) -> Self {
+        Self {
+            path: Bytes::slice(source.path.as_os_str().as_encoded_bytes()),
+            offset: expression.signature_node().offset,
+            bindings: bindings.view(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct DependencyKey<'a> {
+    name: Bytes,
+    shape: Option<&'a ShapeDependency<'a>>,
+}
+
+impl<'a> DependencyKey<'a> {
+    fn named(name: &'a str) -> Self { Self { name: Bytes::new(name), shape: None } }
+    fn shape(module: &'a str, shape: &'a ShapeDependency<'a>) -> Self {
+        Self { name: Bytes::new(module), shape: Some(shape) }
+    }
+    fn name(self) -> &'a str { unsafe { self.name.text() } }
+}
+
+impl std::fmt::Display for DependencyKey<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.shape.is_some() { out.write_str("<shape>:")?; }
+        out.write_str(self.name())
+    }
+}
+
+unsafe extern "C" fn equal_dependency_type(left: *const c_void, right: *const c_void) -> bool {
+    unsafe { *left.cast::<TypeName>() == *right.cast::<TypeName>() }
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.constant_evaluation::enter_dependency"]
+    fn enter_dependency(path: *mut DependencyPath, key: DependencyKey<'_>,
+        equal_type: unsafe extern "C" fn(*const c_void, *const c_void) -> bool) -> DependencyEntry;
+    #[link_name = "bootstrap.constant_evaluation::leave_dependency"]
+    fn leave_dependency(path: *mut DependencyPath);
+    #[link_name = "bootstrap.constant_evaluation::release_dependencies"]
+    fn release_dependencies(path: *mut DependencyPath);
+}
+
+#[repr(C)]
+struct DependencyPath {
+    rows: *mut c_void,
+    count: u64,
+    capacity: u64,
+}
+
+#[allow(dead_code)] // Produced by the B stack.
+#[repr(u32)]
+enum DependencyStatus { Entered, Recursive, Allocation, Overflow }
+
+#[repr(C)]
+struct DependencyEntry { status: DependencyStatus, bytes: u64 }
+
+pub(crate) struct ActiveDependencies {
+    path: UnsafeCell<DependencyPath>,
+}
+
+impl Default for ActiveDependencies {
+    fn default() -> Self {
+        Self { path: UnsafeCell::new(DependencyPath { rows: std::ptr::null_mut(), count: 0, capacity: 0 }) }
+    }
+}
+
+impl Drop for ActiveDependencies {
+    fn drop(&mut self) {
+        unsafe { release_dependencies(self.path.get_mut()); }
+    }
+}
+
+struct DependencyScope<'a>(&'a ActiveDependencies);
+
+impl Drop for DependencyScope<'_> {
+    fn drop(&mut self) {
+        unsafe { leave_dependency(self.0.path.get()); }
+    }
+}
+
+impl ActiveDependencies {
+    async fn evaluate<T>(&self, key: DependencyKey<'_>, evaluate: impl std::ops::AsyncFnOnce() -> T) -> Option<T> {
+        let entered = unsafe { enter_dependency(self.path.get(), key, equal_dependency_type) };
+        match entered.status {
+            DependencyStatus::Entered => {}
+            DependencyStatus::Recursive => return None,
+            DependencyStatus::Allocation => std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align(entered.bytes as usize, std::mem::align_of::<DependencyKey<'_>>()).unwrap(),
+            ),
+            DependencyStatus::Overflow => panic!("capacity overflow"),
+        }
+        // The source and bindings remain borrowed through the active B frame.
+        let _scope = DependencyScope(self);
+        Some(evaluate().await)
+    }
+}
 
 impl Builder<'_> {
     pub(super) async fn module_constant(&mut self, key: String) -> Result<Value> {
@@ -138,19 +251,19 @@ impl World {
 
 // 编号与形状共享原整数表达式、类型及常量求值所有者。
 pub(crate) async fn variant_discriminant(world:&World,identity:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>)->Result<u32> {
-    unsafe { world.call(integer_expression(world,&format!("<variant-tag>:{identity}"),source,module,imports,representation,expression,bindings,
+    unsafe { world.call(integer_expression(world,DependencyKey::named(&format!("<variant-tag>:{identity}")),source,module,imports,representation,expression,bindings,
         ("B268","变体编号必须是可完全编译期求值的底层整数"))).await }
 }
-async fn integer_expression(world:&World,key:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str))->Result<u32> {
+async fn integer_expression(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,expression:&Expr,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str))->Result<u32> {
     bindings.check_expression(expression,source)?;
     unsafe { world.call(integer_value(world,key,source,module,imports,representation,expression.span(),bindings,diagnostic,
         async |builder| unsafe { world.call(builder.expr(expression)) .await })) .await }
 }
-async fn integer_value(world:&World,key:&str,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,
+async fn integer_value(world:&World,key:DependencyKey<'_>,source:&Source,module:&str,imports:&crate::names::Imports,representation:&Ty,
     span:Span,bindings:&Arc<crate::generics::Bindings>,diagnostic:(&'static str,&'static str),
     read:impl std::ops::AsyncFnOnce(&mut Builder<'_>)->Result<Option<Value>>)->Result<u32> {
     unsafe { world.call(world.evaluating_constants.evaluate(key, async || {
-        let context=constant_context(key);
+        let context=constant_context(key.name());
         let mut builder=Builder::expression(world,&context,source,module,imports,bindings.clone(),span);
         builder.in_function=true;
         let mut cursor=model::IntegerCursor::start();
