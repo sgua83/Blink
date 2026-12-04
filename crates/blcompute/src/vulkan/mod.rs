@@ -14,7 +14,7 @@ mod transfer;
 use crate::application::FrameArguments;
 use crate::bindings::{self, StorageSlots};
 use crate::views::{ViewEdge, Views};
-use transfer::Readback;
+pub(crate) use transfer::Readback;
 use commands::{CommandBatch, Commands, DescriptorRequest, compact, prefix, scan, selection, sort};
 use descriptors::{AllocateDescriptorSet, DescriptorStep, DescriptorWriter, UpdateDescriptors};
 pub use transfer::GpuReadback;

@@ -1,7 +1,7 @@
 use super::graph_batch::planned_side_extent;
 use crate::{
     Dataset, Result,
-    vulkan::{Device, GpuProgram, Instance},
+    vulkan::{Device, GpuProgram, Instance, Readback},
 };
 use blanguage::{ExecutableProgram, spirv::ProgramImage};
 use std::{collections::BTreeMap, io, num::NonZeroU32};
@@ -186,6 +186,7 @@ impl Backend {
             publish(index, facts)?;
         }
         let values = [crate::Value::U32(lanes)];
+        let mut readback = Readback::new(&self.device);
         let mut finished = 0;
         let mut bindings = bindings.into();
         for (level, output) in ready {
@@ -202,8 +203,11 @@ impl Backend {
             }
             // This readback waits on the buffer's actual last GPU use. It must
             // finish before the device reuses the export rows in the next layer.
-            let data = self.device.download(&bindings.datasets()[EXPORT_BINDING])?;
-            output.publish(&data.words, &mut publish)?;
+            let words = readback.download_plain_prefix(
+                &bindings.datasets()[EXPORT_BINDING],
+                output.rows,
+            )?;
+            output.publish(&words, &mut publish)?;
         }
         Ok(())
     }

@@ -275,8 +275,8 @@ impl Uploaded {
     }
 }
 
-/// One synchronous download owns the source memo and reuses its transfer until the last root.
-pub(super) struct Readback<'a> {
+/// Synchronous copies share staging and commands. A graph download also owns its source memo.
+pub(crate) struct Readback<'a> {
     device: &'a Device,
     sources: BTreeMap<usize, crate::ReadDataset>,
     completion: Option<Completion>,
@@ -501,7 +501,7 @@ impl ReadbackPayload {
     }
 }
 impl<'a> Readback<'a> {
-    pub(super) fn new(device: &'a Device) -> Self {
+    pub(crate) fn new(device: &'a Device) -> Self {
         Self {
             device,
             sources: BTreeMap::new(),
@@ -547,6 +547,18 @@ impl<'a> Readback<'a> {
         }))
     }
 
+    pub(crate) fn download_plain_prefix(&mut self, data: &GpuDataset, count: u32) -> Result<Vec<u32>> {
+        if !Rc::ptr_eq(&self.device.inner, &data.allocation.inner) {
+            return Err(error("数据集属于另一设备"));
+        }
+        self.device.inner.active_sequence()?;
+        if count > data.count || data.instances.is_some() || data.ty.contains_views() {
+            return Err(error("读回范围必须位于无资源引用的数据集中"));
+        }
+        let previous = Execution::borrow_synchronous(data.dependency())?;
+        self.read_payload(data, u64::from(count) * u64::from(data.stride), previous)
+    }
+
     fn read_graph(&mut self, data: &GpuDataset) -> Result<ReadbackPayload> {
         let previous = Execution::borrow_synchronous(data.dependency())?;
         let mut sources = Vec::with_capacity(data.views.sources.len());
@@ -554,7 +566,7 @@ impl<'a> Readback<'a> {
             let key = Rc::as_ptr(&source.0) as usize;
             sources.push(self.download_read(&source.0, key)?);
         }
-        let words = self.read_payload(data, previous)?;
+        let words = self.read_payload(data, data.bytes(), previous)?;
         Ok(ReadbackPayload {
             stride: data.stride,
             count: data.count,
@@ -567,27 +579,34 @@ impl<'a> Readback<'a> {
         let Some(previous) = previous else {
             return Ok(());
         };
-        if let Some(point) = &self.completion {
-            // Any earlier copy in this readback followed all of its input submissions.
+        if let Some(point) = &self.completion
+            && point.sequence > previous.point.sequence
+        {
+            // Completion of the later copy also covers this source on the same queue.
             Execution::wait_synchronous(point, Some(previous))
         } else {
             previous.wait()
         }
     }
 
-    fn read_payload(&mut self, data: &GpuDataset, mut previous: Option<&Execution>) -> Result<Vec<u32>> {
-        let Some(first) = data.pages.first() else {
+    fn read_payload(
+        &mut self,
+        data: &GpuDataset,
+        byte_count: u64,
+        mut previous: Option<&Execution>,
+    ) -> Result<Vec<u32>> {
+        if byte_count == 0 {
             self.finish_source(previous)?;
             return Ok(Vec::new());
-        };
-        let byte_count = data.bytes() as usize;
-        // The allocated pages cover all logical bytes, in storage order.
+        }
+        let staging_size = data.pages[0].size.min(byte_count.next_multiple_of(4));
+        // The allocated pages cover the requested bytes in storage order.
         unsafe {
-            readback_words(byte_count, data.instances.is_some(), |output| {
-                if self.staging.as_ref().is_none_or(|staging| staging.size < first.size) {
+            readback_words(byte_count as usize, data.instances.is_some(), |output| {
+                if self.staging.as_ref().is_none_or(|staging| staging.size < staging_size) {
                     // A previous copy has finished and its bytes have reached the CPU result.
                     drop(self.staging.take());
-                    self.staging = Some(Allocation::new(self.device.inner.clone(), first.size, 2, 6, 4)?);
+                    self.staging = Some(Allocation::new(self.device.inner.clone(), staging_size, 2, 6, 4)?);
                 }
                 let staging = self.staging.as_ref().unwrap();
                 let commands = match &mut self.commands {
@@ -595,7 +614,10 @@ impl<'a> Readback<'a> {
                     slot @ None => slot.insert(Commands::with_pool_flags(self.device.inner.clone(), 3)?),
                 };
                 for (page, range) in data.logical_pages() {
-                    let bytes = (range.end - range.start) as usize;
+                    if range.start >= byte_count {
+                        break;
+                    }
+                    let bytes = (range.end.min(byte_count) - range.start) as usize;
                     if self.completion.is_some() {
                         commands.begin()?;
                     }
