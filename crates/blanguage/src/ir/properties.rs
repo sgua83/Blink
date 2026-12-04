@@ -65,13 +65,13 @@ pub(crate) struct PathHost {
     entry: unsafe extern "C" fn(*const c_void, Child, usize) -> PathEntry,
     tag: unsafe extern "C" fn(*const c_void, u32) -> u32,
 }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
 #[repr(u32)]
 #[cfg(feature = "compiler")]
 pub(crate) enum StorageMode { Borrow, CleanupBorrow, CleanupRequirement }
 #[repr(u32)]
 #[cfg(feature = "compiler")]
-pub(crate) enum StorageNeed { Absent, Present, Enter, Contract, Field, Variant, Array, Dataset }
+pub(crate) enum StorageNeed { Absent, Present, Contract, Field, Variant, Array, Dataset }
 #[repr(C)]
 #[cfg(feature = "compiler")]
 struct StorageCursor {
@@ -86,19 +86,21 @@ pub(crate) struct StorageStep {
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) struct StorageWalk {
+pub(crate) struct StorageWalk<'a> {
     cursor: StorageCursor,
     node: Node,
     empty_dataset: u32,
+    name: &'a str,
 }
 
 #[cfg(feature = "compiler")]
-impl StorageWalk {
-    pub(crate) fn new(ty: &Ty, mode: StorageMode) -> Self {
+impl<'a> StorageWalk<'a> {
+    pub(crate) fn new(ty: &'a Ty, mode: StorageMode) -> Self {
         Self {
             cursor: StorageCursor { next: 0, mode },
             node: unsafe { inspect(address(ty)) },
             empty_dataset: u32::from(ty.values.first() == Some(&0)),
+            name: &ty.name,
         }
     }
 
@@ -106,8 +108,9 @@ impl StorageWalk {
         self.cursor.mode
     }
 
-    pub(crate) fn step(&mut self, found: bool) -> StorageStep {
-        unsafe { b_storage_step(&mut self.cursor, &self.node, self.empty_dataset, u32::from(found)) }
+    pub(crate) fn step(&mut self, found: bool, visited: &mut crate::frontend::ActiveTypes) -> StorageStep {
+        unsafe { b_storage_step(&mut self.cursor, &self.node, self.empty_dataset, u32::from(found),
+            visited, crate::names::Bytes::new(self.name)) }
     }
 }
 
@@ -189,7 +192,8 @@ unsafe extern "C" {
         visited: &mut crate::frontend::ActiveTypes, name: crate::names::Bytes) -> ReferenceStep;
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.type_layout::storage_step"]
-    fn b_storage_step(cursor: &mut StorageCursor, node: &Node, empty_dataset: u32, found: u32) -> StorageStep;
+    fn b_storage_step(cursor: &mut StorageCursor, node: &Node, empty_dataset: u32, found: u32,
+        visited: &mut crate::frontend::ActiveTypes, name: crate::names::Bytes) -> StorageStep;
     #[link_name = "codec.type_layout::contains"]
     fn b_contains(value: *const c_void, query: Query, host: Host) -> u32;
     #[cfg(feature = "compiler")]

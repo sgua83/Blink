@@ -9,6 +9,7 @@ struct SignatureNode {
 extern "C" i32 compare_condition(SignatureNode left, SignatureNode right) on cpu;
 extern "C" i32 compare_predicate(SignatureNode left, SignatureNode right) on cpu;
 extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu;
+extern "C" u32 function_has_requires(SignatureNode declaration) on cpu;
 
 enum RecordMember : u32 {
     Missing() = 0;

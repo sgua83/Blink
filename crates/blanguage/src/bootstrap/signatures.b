@@ -479,6 +479,18 @@ const u32 ACCESS_WRITE = 2;
 const u32 ACCESS_INOUT = 3;
 const u32 ACCESS_ATOMIC = 4;
 
+extern "C" u32 function_has_requires(SignatureNode declaration) on cpu {
+    let store = declaration.storage;
+    let function = read_node<FunctionNode>(store, declaration.offset);
+    u64 index = 0u64;
+    while (index < function.contracts.count) {
+        let contract = read_node<ContractNode>(store, child_at(store, function.contracts, index));
+        if (contract.kind == CONTRACT_REQUIRES) { return 1; }
+        index += 1u64;
+    }
+    return 0;
+}
+
 bool c_contract_allowed(StorageView store, ContractNode contract, bool imported) on cpu {
     match (read_node<PredicateNode>(store, contract.predicate.offset)) {
         PredicateNode::Nonzero(unused) { return contract.kind == CONTRACT_REQUIRES; }

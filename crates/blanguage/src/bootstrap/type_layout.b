@@ -51,8 +51,14 @@ extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read Refer
     return ReferenceStep(0u64, ReferenceNeed::Done);
 }
 
+TypeIdentity storage_identity(StorageMode mode) on cpu {
+    if (mode == StorageMode::Borrow) { return TypeIdentity::StoredBorrow; }
+    if (mode == StorageMode::CleanupBorrow) { return TypeIdentity::StoredCleanupBorrow; }
+    return TypeIdentity::StoredCleanupRequirement;
+}
+
 extern "C" StorageStep storage_step(inout StorageCursor cursor, read TypeNode node,
-        u32 empty_dataset, u32 found) on cpu {
+        u32 empty_dataset, u32 found, address visited, NameBytes name) on cpu {
     if (found != 0) { return StorageStep(0u64, StorageNeed::Present); }
 
     bool array = node.array != 0 && node.count != 0;
@@ -70,8 +76,10 @@ extern "C" StorageStep storage_step(inout StorageCursor cursor, read TypeNode no
         if (node.fields == 0u64 && node.variants == 0u64 && !array && !dataset) {
             return StorageStep(0u64, StorageNeed::Absent);
         }
+        if (!enter_type(visited, storage_identity(cursor.mode), name)) {
+            return StorageStep(0u64, StorageNeed::Absent);
+        }
         cursor.next = 1u64;
-        return StorageStep(0u64, StorageNeed::Enter);
     }
 
     usize index = cursor.next - 1u64;

@@ -23,6 +23,8 @@ use std::{
 unsafe extern "C" {
     #[link_name = "codec.type_layout::accepts_stride"]
     fn accepts_record_stride(size: u32, alignment: u32, stride: u32) -> bool;
+    #[link_name = "bootstrap.signatures::function_has_requires"]
+    fn function_has_requires(declaration: wire::SignatureNode) -> u32;
 }
 
 #[derive(Clone)]
@@ -1446,39 +1448,32 @@ impl World {
     ) -> crate::Result<bool> {
         let mode = if cleanup { ir::StorageMode::CleanupBorrow } else { ir::StorageMode::Borrow };
         self.storage_query(ty, (source, span, module, imports),
-            &mut BTreeSet::new(), mode).await
+            &mut ActiveTypes::default(), mode).await
     }
 
     pub(crate) async fn cleanup_requirements(
         &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
     ) -> crate::Result<bool> {
         self.storage_query(ty, (source, span, module, imports),
-            &mut BTreeSet::new(), ir::StorageMode::CleanupRequirement).await
+            &mut ActiveTypes::default(), ir::StorageMode::CleanupRequirement).await
     }
 
     async fn storage_query(
         &self, ty: &ir::Ty, origin: (&Source, Span, &str, &crate::names::Imports),
-        consumed: &mut BTreeSet<(String, ir::StorageMode)>, mode: ir::StorageMode,
+        visited: &mut ActiveTypes, mode: ir::StorageMode,
     ) -> crate::Result<bool> {
         use ir::StorageNeed;
 
         let mut walk = ir::StorageWalk::new(ty, mode);
         let mut found = false;
         loop {
-            let step = walk.step(found);
+            let step = walk.step(found, visited);
             let child = match step.need {
                 StorageNeed::Absent => return Ok(false),
                 StorageNeed::Present => return Ok(true),
-                StorageNeed::Enter => {
-                    if !consumed.insert((ty.name.clone(), walk.mode())) {
-                        return Ok(false);
-                    }
-                    continue;
-                }
                 StorageNeed::Contract => {
                     let cleanup = &self.functions[ty.cleanup.as_ref().unwrap()];
-                    return Ok(cleanup.function.contracts().iter()
-                        .any(|contract| contract.kind() == ContractKind::Requires));
+                    return Ok(unsafe { function_has_requires(cleanup.function.signature_node()) } != 0);
                 }
                 StorageNeed::Field => ty.fields[step.index].2.as_ref(),
                 StorageNeed::Variant => ty.variants[step.index].ty.as_ref(),
@@ -1488,11 +1483,11 @@ impl World {
                     let reference = ty.dataset.as_deref().unwrap();
                     let element = unsafe { self.call(self.ty_inner(reference, source, span, module, imports,
                         &mut ActiveTypes::default())).await }?;
-                    found = unsafe { self.call(self.storage_query(&element, origin, consumed, walk.mode())).await }?;
+                    found = unsafe { self.call(self.storage_query(&element, origin, visited, walk.mode())).await }?;
                     continue;
                 }
             };
-            found = unsafe { self.call(self.storage_query(child, origin, consumed, walk.mode())).await }?;
+            found = unsafe { self.call(self.storage_query(child, origin, visited, walk.mode())).await }?;
         }
     }
 
