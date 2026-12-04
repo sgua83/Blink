@@ -1,6 +1,8 @@
 module bootstrap.constant_evaluation;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
+import bootstrap.ast_storage;
+import bootstrap.signatures;
 
 // Borrowed original names and generated-source identities, not another syntax
 // tree or source registry. All fields live through this synchronous operation.
@@ -11,17 +13,18 @@ struct OriginHost {
  cfn<void,address,address> append;
 };
 extern "C" u32 declaration_type(Name name,u32 wrappers) on cpu;
-extern "C" u32 constant_result(u32 facts,Span code,Host ir) on cpu
+extern "C" u32 constant_result(u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect);
-extern "C" void source_operations(Span code,usize first,Span used,address output,OriginHost origin,Host ir) on cpu
+extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec.ir_dataflow::Span used,address output,OriginHost origin,Host ir) on cpu
  requires nonzero(origin.inspect) requires nonzero(origin.append) requires nonzero(ir.inspect);
 
 enum ModuleEntry:u32 {Cached=0;Evaluate=1;};
-enum ModuleNeed:u32 {Instance=0;ReturnType=1;Body=2;InvalidType=3;};
+enum ModuleNeed:u32 {Instance=0;ReturnType=1;Expression=2;InvalidType=3;};
 struct ModuleCursor {u32 phase;};
+struct ModuleRequest {ModuleNeed need;u64 expression;};
 extern "C" ModuleEntry module_entry(u32 cached) on cpu;
 extern "C" ModuleCursor module_start() on cpu;
-extern "C" ModuleNeed module_step(inout ModuleCursor cursor,u32 type_allowed) on cpu;
+extern "C" ModuleRequest module_step(inout ModuleCursor cursor,u32 type_allowed,SignatureNode source) on cpu;
 
 enum ExpressionKind:u32 {Number=0;StaticU32=1;Bool=2;Name=3;Member=4;Index=5;Call=6;Invoke=7;Construct=8;Specialize=9;FunctionRef=10;Cooperate=11;Target=12;Unary=13;Binary=14;Select=15;};
 struct ExpressionView {
@@ -37,7 +40,7 @@ extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expre
 enum ValueNeed:u32 {Expected=0;Read=1;Validate=2;Reject=3;Sources=4;Literal=5;Reference=6;};
 struct ValueCursor {u32 phase;u32 flags;};
 extern "C" ValueCursor value_start(u32 flags) on cpu;
-extern "C" ValueNeed value_step(inout ValueCursor cursor,u32 facts,Span code,Host ir) on cpu
+extern "C" ValueNeed value_step(inout ValueCursor cursor,u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect);
 
 struct PlaceHost {
@@ -66,7 +69,7 @@ extern "C" ShapeNeed shape_step(inout ShapeCursor cursor,u32 present) on cpu;
 enum IntegerNeed:u32 {Read=0;Validate=1;Reject=2;Finish=3;};
 struct IntegerCursor {u32 phase;};
 extern "C" IntegerCursor integer_start() on cpu;
-extern "C" IntegerNeed integer_step(inout IntegerCursor cursor,u32 facts,Span code,Host ir) on cpu
+extern "C" IntegerNeed integer_step(inout IntegerCursor cursor,u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect);
 
 struct CallInput {Name name;u32 explicit;address types;usize type_count;usize arg_count;u32 expected_result;};
@@ -78,4 +81,4 @@ extern "C" CallCursor call_start() on cpu;
 extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts facts,CallHost host) on cpu
  requires nonzero(host.type_argument);
 enum CReferenceNeed:u32 {Count=0;Name=1;FunctionRef=2;Invalid=3;};
-extern "C" CReferenceNeed c_reference(Span args,ExpressionHost host) on cpu requires nonzero(host.inspect);
+extern "C" CReferenceNeed c_reference(codec.ir_dataflow::Span args,ExpressionHost host) on cpu requires nonzero(host.inspect);

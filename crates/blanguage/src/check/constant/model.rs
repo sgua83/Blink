@@ -52,22 +52,24 @@ pub(super) fn source_operations(code:&[Inst],first:usize,used:&[Reg])->Vec<Opera
 #[repr(u32)]
 enum ModuleEntry {Cached,Evaluate}
 #[repr(u32)]
-enum ModuleNeed {Instance,ReturnType,Body,InvalidType}
+enum ModuleNeed {Instance,ReturnType,Expression,InvalidType}
 #[repr(C)]
 struct ModuleCursor {phase:u32}
+#[repr(C)]
+struct ModuleRequest {need:ModuleNeed,expression:u64}
 unsafe extern "C" {
     #[link_name="bootstrap.constant_evaluation::module_entry"]
     fn b_module_entry(cached:u32)->ModuleEntry;
     #[link_name="bootstrap.constant_evaluation::module_start"]
     fn b_module_start()->ModuleCursor;
     #[link_name="bootstrap.constant_evaluation::module_step"]
-    fn b_module_step(cursor:*mut ModuleCursor,type_allowed:u32)->ModuleNeed;
+    fn b_module_step(cursor:*mut ModuleCursor,type_allowed:u32,source:crate::syntax::wire::SignatureNode)->ModuleRequest;
 }
 
 type ConstantValue=(Ty,Vec<Bits>,Option<Arc<GeneratedOrigin>>);
 
 // The B request owns control, while this future holds the one original typed
-// instance across binding and body needs. Every child leaves native before it
+// instance across binding and expression needs. Every child leaves native before it
 // is awaited on this same World.
 async fn module_value(
     world:&World,key:&str,calls:&[String],definition:&Arc<crate::frontend::Definition>,
@@ -77,7 +79,8 @@ async fn module_value(
     let mut result_name=None;
     let mut type_allowed=0;
     loop {
-        match unsafe{b_module_step(&mut cursor,type_allowed)} {
+        let request=unsafe{b_module_step(&mut cursor,type_allowed,definition.function.signature_node())};
+        match request.need {
             ModuleNeed::Instance=>{
                 instance=Some(unsafe{world.call(crate::generics::instantiate(
                     world,key,definition,Vec::new(),&[])).await}?);
@@ -95,28 +98,40 @@ async fn module_value(
             }
             ModuleNeed::InvalidType=>return definition.source.fail(
                 definition.function.span(),"B234","const 需要普通值类型，不能持有资源或 void"),
-            ModuleNeed::Body=>{
+            ModuleNeed::Expression=>{
                 let instance=unsafe{instance.take().unwrap_unchecked()};
-                return module_body(world,key,calls,definition,instance,unsafe{result_name.as_ref().unwrap_unchecked()}).await;
+                let expression=definition.function.source_view().node(request.expression);
+                return module_expression(world,key,calls,definition,instance,unsafe{result_name.as_ref().unwrap_unchecked()},&expression).await;
             }
         }
     }
 }
 
-async fn module_body(
+async fn module_expression(
     world:&World,key:&str,calls:&[String],definition:&Arc<crate::frontend::Definition>,
-    instance:crate::generics::Instance,result_name:&TypeName,
+    instance:crate::generics::Instance,result_name:&TypeName,expression:&Expr,
 )->Result<ConstantValue> {
     let context=constant_context(key);
     let mut builder = unsafe { world.call(Builder::new(world, &instance, &context, 0, Some(key))).await }?;
     builder.in_function=true;
     builder.calls.extend_from_slice(calls);
     builder.calls.push(key.into());
-    let body=definition.function.body().unwrap();
-    let(returned,_)=unsafe{world.call(builder.function_body(&instance,result_name,None,&body)).await}?;
-    let value=builder.ordinary_return(returned,definition.function.span())?.unwrap();
+    let span = definition.function.span();
+    let expected = unsafe { world.call(world.ty(result_name, &definition.source, span,
+        &definition.module, &definition.imports)).await }?;
+    if expected.owns_resources() {
+        return definition.source.fail(span, "B224",
+            "拥有结果由普通CPU函数返回；并行元素与通用拥有聚合尚未实现");
+    }
+    let returned = unsafe { world.call(builder.evaluate_returned(expression, Some(&expected))).await }?;
+    let mut returned = returned.ok_or_else(|| Diagnostic {
+        source: definition.source.clone(), span: expression.span(), code: "B228",
+        message: "返回需要值或拥有资源".into(),
+    })?;
+    unsafe { world.call(builder.check_returned_type(&mut returned, &expected, expression.span())).await }?;
+    let value = builder.ordinary_return(Some(returned), span)?.unwrap();
     if !constant_result(value.ty.contains_views(),value.constant.is_some(),&builder.code) {
-        return definition.source.fail(definition.function.span(),"B234",
+        return definition.source.fail(span,"B234",
             "const 初始化尚不能完全在编译期求值；不允许资源、运行期运算或控制流");
     }
     let operations=source_operations(&builder.code,0,&[]);

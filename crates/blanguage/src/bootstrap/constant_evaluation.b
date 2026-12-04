@@ -1,6 +1,8 @@
 module bootstrap.constant_evaluation;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
+import bootstrap.ast_storage;
+import bootstrap.signatures;
 
 // Exact existing builtin spellings, read directly from the original name.
 bool name_is(Name name,u64 spelling,usize length) on cpu {
@@ -16,10 +18,10 @@ bool name_is(Name name,u64 spelling,usize length) on cpu {
 extern "C" u32 declaration_type(Name name,u32 wrappers) on cpu {
  return wrappers==0&&!name_is(name,1684631414u64,4u64)&&!name_is(name,491328529774u64,5u64) ? 1 : 0;
 }
-Node instruction_at(Span code,usize index) on cpu {
+Node instruction_at(codec.ir_dataflow::Span code,usize index) on cpu {
  return Node(unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride)),0);
 }
-extern "C" u32 constant_result(u32 facts,Span code,Host ir) on cpu
+extern "C" u32 constant_result(u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect) {
  if((facts&1)!=0||(facts&2)==0){return 0;}
  usize index=0u64;
@@ -29,7 +31,7 @@ extern "C" u32 constant_result(u32 facts,Span code,Host ir) on cpu
  }
  return 1;
 }
-bool selected_register(Span used,usize value) on cpu {
+bool selected_register(codec.ir_dataflow::Span used,usize value) on cpu {
  usize first=0u64;usize last=used.count;
  while(first<last){
   usize middle=first+(last-first)/2u64;
@@ -38,7 +40,7 @@ bool selected_register(Span used,usize value) on cpu {
  }
  return first<used.count&&unsafe_position<usize>(unsafe_address(address_bits(used.data)+u64(first)*u64(used.stride)))==value;
 }
-extern "C" void source_operations(Span code,usize first,Span used,address output,OriginHost origin,Host ir) on cpu
+extern "C" void source_operations(codec.ir_dataflow::Span code,usize first,codec.ir_dataflow::Span used,address output,OriginHost origin,Host ir) on cpu
  requires nonzero(origin.inspect) requires nonzero(origin.append) requires nonzero(ir.inspect) {
  usize index=0u64;u32 previous=0;
  address source=unsafe_address(0u64);address generated=unsafe_address(0u64);
@@ -66,10 +68,22 @@ extern "C" ModuleEntry module_entry(u32 cached) on cpu {
  return cached!=0 ? ModuleEntry::Cached : ModuleEntry::Evaluate;
 }
 extern "C" ModuleCursor module_start() on cpu {return ModuleCursor(0);}
-extern "C" ModuleNeed module_step(inout ModuleCursor cursor,u32 type_allowed) on cpu {
- if(cursor.phase==0){cursor.phase=1;return ModuleNeed::Instance;}
- if(cursor.phase==1){cursor.phase=2;return ModuleNeed::ReturnType;}
- return type_allowed!=0 ? ModuleNeed::Body : ModuleNeed::InvalidType;
+extern "C" ModuleRequest module_step(inout ModuleCursor cursor,u32 type_allowed,SignatureNode source) on cpu {
+ if(cursor.phase==0){cursor.phase=1;return ModuleRequest(ModuleNeed::Instance,0u64);}
+ if(cursor.phase==1){cursor.phase=2;return ModuleRequest(ModuleNeed::ReturnType,0u64);}
+ if(type_allowed==0){return ModuleRequest(ModuleNeed::InvalidType,0u64);}
+ let nodes=address_bits(source.storage.nodes);
+ let function=unsafe_position<FunctionNode>(unsafe_address(nodes+source.offset));
+ let offset=unsafe_position<u64>(unsafe_address(nodes+function.body.value.offset));
+ let statement=unsafe_position<StmtNode>(unsafe_address(nodes+offset));
+ // The parser represents a constant initializer as its one generated return expression.
+ match(statement.kind){
+  StmtKind::Return(value){return ModuleRequest(ModuleNeed::Expression,value.value.offset);}
+  StmtKind::Declare(unused){} StmtKind::Let(unused){} StmtKind::Assign(unused){} StmtKind::Expr(unused){}
+  StmtKind::If(unused){} StmtKind::Match(unused){} StmtKind::While(unused){} StmtKind::For(unused){}
+  StmtKind::Parallel(unused){} StmtKind::Break(){} StmtKind::Continue(){} StmtKind::Phase(){} StmtKind::Seek(unused){}
+ }
+ return ModuleRequest(ModuleNeed::InvalidType,0u64);
 }
 
 extern "C" SyntaxCursor syntax_start() on cpu {return SyntaxCursor(0);}
@@ -105,7 +119,7 @@ extern "C" SyntaxNeed syntax_step(inout SyntaxCursor cursor,ExpressionView expre
  cursor.phase=2;return SyntaxNeed::Second;
 }
 extern "C" ValueCursor value_start(u32 flags) on cpu {return ValueCursor(0,flags);}
-extern "C" ValueNeed value_step(inout ValueCursor cursor,u32 facts,Span code,Host ir) on cpu
+extern "C" ValueNeed value_step(inout ValueCursor cursor,u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect) {
  if(cursor.phase==0){
   cursor.phase=1;
@@ -229,7 +243,7 @@ extern "C" ShapeNeed shape_step(inout ShapeCursor cursor,u32 present) on cpu {
  return present!=0 ? ShapeNeed::Constant : ShapeNeed::InvalidType;
 }
 extern "C" IntegerCursor integer_start() on cpu {return IntegerCursor(0);}
-extern "C" IntegerNeed integer_step(inout IntegerCursor cursor,u32 facts,Span code,Host ir) on cpu
+extern "C" IntegerNeed integer_step(inout IntegerCursor cursor,u32 facts,codec.ir_dataflow::Span code,Host ir) on cpu
  requires nonzero(ir.inspect) {
  if(cursor.phase==0){cursor.phase=1;return IntegerNeed::Read;}
  if(cursor.phase==1){cursor.phase=2;return IntegerNeed::Validate;}
@@ -346,7 +360,7 @@ extern "C" CallNeed call_step(inout CallCursor cursor,CallInput input,CallFacts 
   return CallNeed::Builtin;
  }
 }
-extern "C" CReferenceNeed c_reference(Span args,ExpressionHost host) on cpu requires nonzero(host.inspect) {
+extern "C" CReferenceNeed c_reference(codec.ir_dataflow::Span args,ExpressionHost host) on cpu requires nonzero(host.inspect) {
  if(args.count!=1u64){return CReferenceNeed::Count;}
  ExpressionView first=host.inspect(args.data);
  if(first.kind==ExpressionKind::Name){return CReferenceNeed::Name;}
