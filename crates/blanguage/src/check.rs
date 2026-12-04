@@ -31,7 +31,8 @@ pub(crate) use native_function::{
 };
 mod flow;
 mod operators;
-use operators::{atomic, matrix, results};
+use operators::{atomic, matrix, records, results};
+use function_inputs::texture;
 mod numeric_literal;
 mod owned_records;
 #[path = "check/user_owned/cleanup.rs"]
@@ -44,11 +45,9 @@ mod ownership;
 pub(crate) mod outputs;
 mod prefix;
 pub(crate) use prefix::ElementProofs;
-mod records;
 mod returns;
 mod selection;
 pub(crate) use application::compile_application;
-mod texture;
 mod tile;
 mod view;
 mod view_liveness;

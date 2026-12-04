@@ -1063,3 +1063,317 @@ pub(super) async fn function_parameters(
         }
     }
 }
+
+pub(super) mod texture {
+    use super::*;
+    use crate::ast::TextureType;
+    #[derive(Clone)]
+    pub(in crate::check) struct TextureReference {
+        pub source: TextureSource,
+        pub uniform: bool,
+    }
+    impl TextureReference {
+        pub fn binding(binding: usize) -> Self {
+            Self {
+                source: TextureSource {
+                    binding,
+                    element: None,
+                    parameter: None,
+                },
+                uniform: true,
+            }
+        }
+        pub fn shape(&self, program: &Program) -> Option<u32> {
+            if self.source.element.is_some() {
+                None
+            } else {
+                program.textures[self.source.binding].count
+            }
+        }
+    }
+    #[derive(Default)]
+    #[repr(C)]
+    struct TextureParameterType { dimensions: u32, format: u32, array: u32 }
+
+    impl From<TextureType<'_>> for TextureParameterType {
+        fn from(texture: TextureType<'_>) -> Self {
+            Self {
+                dimensions: texture.dimension.components() as u32,
+                format: wire_format(texture.format),
+                array: u32::from(texture.length.is_some()),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct TextureResourceType { dimensions: u32, format: u32, count: u32, access: Access }
+
+    #[allow(dead_code)] // Produced by B.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(u32)]
+    enum TextureBorrow { Access, Mismatch, Match, Length }
+
+    #[allow(dead_code)] // Produced by B.
+    #[repr(u32)]
+    enum TextureLength { Empty, Match, Mismatch }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::texture_borrow"]
+        fn texture_borrow(access: Access, parameter: TextureParameterType, resource: TextureResourceType) -> TextureBorrow;
+
+        #[link_name = "bootstrap.function_inputs::texture_length"]
+        fn texture_length(declared: u32, actual: u32, compare: u32) -> TextureLength;
+    }
+
+    // Zero means an unspecified format. Actual encoded formats start at zero.
+    fn wire_format(format: Option<TextureFormat>) -> u32 {
+        format.map_or(0, |format| format as u32 + 1)
+    }
+
+    async fn array_length(
+        world: &World,
+        length: crate::ast::BorrowedShape<'_>,
+        context: (&Source, &str, &crate::names::Imports),
+        span: Span,
+        actual: Option<u32>,
+    ) -> Result<Option<u32>> {
+        let (source, module, imports) = context;
+        let count = unsafe {
+            world.call(constant::borrowed_shape(world, Some(length), source, span, module, imports)).await
+        }?.unwrap();
+        match unsafe { texture_length(count, actual.unwrap_or(0), u32::from(actual.is_some())) } {
+            TextureLength::Empty => source.fail(span, "B239", "纹理资源数组长度必须为正"),
+            TextureLength::Match => Ok(Some(count)),
+            TextureLength::Mismatch => Ok(None),
+        }
+    }
+
+    pub(in crate::check) async fn shape(
+        world: &World,
+        texture: TextureType<'_>,
+        context: (&Source,&str,&crate::names::Imports),
+        span: Span,
+    ) -> Result<Option<u32>> {
+        let Some(length) = texture.length else { return Ok(None); };
+        unsafe { world.call(array_length(world, length, context, span, None)).await }
+    }
+
+    pub(in crate::check) async fn binding(
+        world: &World,
+        param: &Param,
+        texture: TextureType<'_>,
+        target: Target,
+        context: (&Source, &str, &crate::names::Imports),
+    ) -> Result<TextureBinding> {
+        let kind = match unsafe { texture_binding(param.access, texture.into(), u32::from(target == Target::Gpu)) } {
+            TextureBindingChoice::Sampled2D => TextureBindingKind::Sampled2D,
+            TextureBindingChoice::Sampled3D => TextureBindingKind::Sampled3D,
+            TextureBindingChoice::Storage2D => TextureBindingKind::Storage2D,
+            TextureBindingChoice::Invalid => return context.0.fail(param.span, "B239",
+                "纹理需要 read 权限，GPU 的 write 纹理需要明确格式的单张 texture2d"),
+        };
+        Ok(TextureBinding {
+            name: param.name.clone(),
+            count: unsafe { world.call(shape(world, texture, context, param.span)).await }?,
+            kind,
+            format: texture.format,
+        })
+    }
+
+    async fn borrow_match(
+        world: &World,
+        param: &Param,
+        binding: &TextureBinding,
+        count: Option<u32>,
+        context: (&Source, &str, &crate::names::Imports),
+    ) -> Result<TextureBorrow> {
+        let texture = param.ty.texture_type();
+        let parameter = texture.map(TextureParameterType::from).unwrap_or_default();
+        let resource = TextureResourceType {
+            dimensions: binding.dimension().components() as u32,
+            format: wire_format(binding.format),
+            count: count.unwrap_or(0),
+            access: match binding.kind {
+                TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D => Access::Read,
+                TextureBindingKind::Storage2D => Access::Write,
+            },
+        };
+        match unsafe { texture_borrow(param.access, parameter, resource) } {
+            TextureBorrow::Length => {
+                let length = texture.unwrap().length.unwrap();
+                let matched = unsafe { world.call(array_length(world, length, context, param.span, Some(count.unwrap_or(0)))).await }?;
+                Ok(if matched.is_some() { TextureBorrow::Match } else { TextureBorrow::Mismatch })
+            }
+            result => Ok(result),
+        }
+    }
+
+    pub(in crate::check) async fn compatible(
+        world: &World,
+        param: &Param,
+        binding: &TextureBinding,
+        count: Option<u32>,
+        context: (&Source, &str, &crate::names::Imports),
+    ) -> Result<bool> {
+        Ok(unsafe { world.call(borrow_match(world, param, binding, count, context)).await }? == TextureBorrow::Match)
+    }
+
+    impl Builder<'_> {
+        pub(in crate::check) async fn texture_parameter(&self, param: &Param, resource: &TextureReference, context:(&Source,&str,&crate::names::Imports), span: Span) -> Result<()> {
+            let binding = &self.program.textures[resource.source.binding];
+            match unsafe { self.world.call(borrow_match(self.world, param, binding, resource.shape(self.program), context)).await }? {
+                TextureBorrow::Match => Ok(()),
+                TextureBorrow::Access => self.fail(span, "B239", "纹理借用必须使用实际资源的访问权限"),
+                TextureBorrow::Mismatch => self.fail(span, "B239", "纹理维度、格式或资源数组形状与借用参数不一致"),
+                TextureBorrow::Length => unreachable!(),
+            }
+        }
+        pub(in crate::check) async fn texture_argument(&mut self, expr: &Expr) -> Result<Option<TextureReference>> {
+            let source=expr.source_view();let signature=expr.signature_node();
+            let mut cursor=LexicalCursor{phase:0,flags:0,index:0,part:0};let mut facts=TextureArgumentFacts{present:0,array:0,bounded:0};
+            let mut resource=None;let mut count=None;let mut value=None;
+            loop{let step=unsafe{texture_argument_step(cursor,signature,TextureArgumentFacts{..facts})};cursor=step.cursor;match step.need{
+                TextureArgumentNeed::Binding=>{resource=match self.env.get(source.text(step.name)){Some(Binding::Texture(resource))=>Some(resource.clone()),_=>None};facts.present=u32::from(resource.is_some());},
+                TextureArgumentNeed::Resource=>return Ok(resource.take()),
+                TextureArgumentNeed::Base=>{let base=expr.child(cursor.part);resource=unsafe{self.world.call(self.texture_argument(&base)).await}?;facts.present=u32::from(resource.is_some());},
+                TextureArgumentNeed::Shape=>{count=resource.as_ref().unwrap().shape(self.program);facts.array=u32::from(count.is_some());},
+                TextureArgumentNeed::BadShape=>return self.fail(expr.child::<crate::syntax::wire::ExprNode>(cursor.part).span(),"B239","纹理下标需要资源数组"),
+                TextureArgumentNeed::Index=>{let index=expr.child(cursor.index);value=unsafe{self.world.call(self.expr(&index)).await}?;facts.present=u32::from(value.is_some());},
+                TextureArgumentNeed::IndexType=>self.require_same(&Ty::scalar(Scalar::U32),&value.as_ref().unwrap().ty,expr.child::<crate::syntax::wire::ExprNode>(cursor.index).span())?,
+                TextureArgumentNeed::Bounds=>facts.bounded=u32::from(self.index_in(value.as_ref().unwrap(),IndexDomain::Fixed(count.unwrap()),count.unwrap(),None)),
+                TextureArgumentNeed::BadBounds=>return self.fail(expr.child::<crate::syntax::wire::ExprNode>(cursor.index).span(),"B137","纹理下标有效性无法静态证明；使用数组 length 或有界条件"),
+                TextureArgumentNeed::Select=>{let mut resource=resource.take().unwrap();let value=value.take().unwrap();resource.source.element=Some(value.regs[0]);resource.uniform=value.uniform;return Ok(Some(resource));},
+                TextureArgumentNeed::Empty=>return Ok(None),
+                TextureArgumentNeed::BadArguments=>return self.fail(expr.span(),"B239","unsafe_read(纹理数组, u32 下标) 需要两个参数"),
+                TextureArgumentNeed::BadSource=>return self.fail(expr.span(),"B239","需要已有的 texture2d／texture3d 资源名称"),
+            }}
+        }
+        pub(in crate::check) async fn texture_store(&mut self, args: &Expressions, span: Span) -> Result<()> {
+            match unsafe { texture_source_use(TextureUse::Store, u32::from(self.program.target == Target::Gpu),
+                u32::from(self.in_function), args.len()) } {
+                TextureAdmission::Ready => {}
+                TextureAdmission::Context =>
+                    return self.fail(span, "B239", "texture_store 只能在 GPU program 的 parallel 内使用"),
+                TextureAdmission::Count =>
+                    return self.fail(span, "B239", "texture_store(write texture2d, float4) 需要两个参数"),
+            }
+            let target = args.at(0);
+            let Some(texture) = (unsafe { self.world.call(self.texture_argument(&target)).await })? else {
+                return Ok(());
+            };
+            let binding = texture.source.binding;
+            if !self.program.textures[binding].writable() {
+                return self.fail(target.span(), "B239", "texture_store 需要 write texture2d");
+            }
+
+            let source = args.at(1);
+            let ty = Ty::vector(Scalar::F32, 4);
+            let Some(value) = (unsafe { self.world.call(self.expr_expected(&source, Some(&ty))).await })? else {
+                return Ok(());
+            };
+            self.require_same(&ty, &value.ty, source.span())?;
+
+            let offset = unsafe {
+                texture_store_row(self.program.texture_row_width_start(), binding, self.program, storage_binding)
+            };
+            let row_width = self.reg(Scalar::U32);
+            self.emit(InstKind::Uniform(row_width, offset));
+            let x = self.reg(Scalar::U32);
+            let y = self.reg(Scalar::U32);
+            self.emit(InstKind::IntegerDivide {
+                result: IntegerDivisionResult::Both { quotient: y, remainder: x },
+                src: self.global_index,
+                divisor: IntegerDivisor::Value(row_width),
+            });
+            self.emit(InstKind::TextureStore {
+                texture: texture.source,
+                coordinate: [x, y],
+                value: std::array::from_fn(|component| value.regs[component]),
+            });
+            Ok(())
+        }
+
+        pub(in crate::check) async fn texture_sample(&mut self, args: &Expressions, span: Span) -> Result<Option<Value>> {
+            let admission = unsafe { texture_source_use(TextureUse::Sample, 0, 0, args.len()) };
+            if !matches!(admission, TextureAdmission::Ready) {
+                return self.fail(span, "B239", "texture_sample(texture, float2／float3 坐标, f32 lod) 需要三个参数");
+            }
+
+            let texture_expr = args.at(0);
+            let Some(texture) = (unsafe { self.world.call(self.texture_argument(&texture_expr)).await })? else {
+                return Ok(None);
+            };
+            if texture.shape(self.program).is_some() {
+                return self.fail(texture_expr.span(), "B239", "采样需要单张纹理；用下标选择资源数组元素");
+            }
+            let coordinate_expr = args.at(1);
+            let Some(coordinate) = (unsafe { self.world.call(self.expr(&coordinate_expr)).await })? else {
+                return Ok(None);
+            };
+            let lod_expr = args.at(2);
+            let Some(lod) = (unsafe { self.world.call(self.expr(&lod_expr)).await })? else {
+                return Ok(None);
+            };
+
+            let actual = &self.program.textures[texture.source.binding];
+            let plan = unsafe {
+                texture_sample_plan(actual.kind, u32::from(texture.uniform),
+                    u32::from(coordinate.uniform), u32::from(lod.uniform))
+            };
+            if plan.dimensions == 0 {
+                return self.fail(texture_expr.span(), "B239", "texture_sample 需要 read 纹理");
+            }
+            self.require_same(&Ty::vector(Scalar::F32, plan.dimensions as usize), &coordinate.ty, coordinate_expr.span())?;
+            self.require_same(&Ty::scalar(Scalar::F32), &lod.ty, lod_expr.span())?;
+            let proof = bounds::Proof::texture_sample(actual.format, &coordinate, &lod);
+            let result = std::array::from_fn(|_| self.reg(Scalar::F32));
+            self.emit(InstKind::TextureSample {
+                result, texture: texture.source, coordinate: coordinate.regs, lod: lod.regs[0],
+            });
+            Ok(Some(Value {
+                proof, literal: false, ty: Ty::vector(Scalar::F32, 4), regs: result.to_vec(),
+                uniform: plan.uniform != 0, constant: None,
+            }))
+        }
+
+    }
+
+    #[repr(C)]struct TextureArgumentFacts{present:u32,array:u32,bounded:u32}
+    #[repr(u32)]enum TextureArgumentNeed{Binding,Resource,Base,Shape,BadShape,Index,IndexType,Bounds,BadBounds,Select,Empty,BadArguments,BadSource}
+    #[repr(C)]struct TextureArgumentStep{cursor:LexicalCursor,need:TextureArgumentNeed,name:crate::syntax::wire::Text}
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_body::texture_argument_step"]
+        fn texture_argument_step(cursor: LexicalCursor, source: crate::syntax::wire::SignatureNode,
+            facts: TextureArgumentFacts) -> TextureArgumentStep;
+    }
+
+    #[allow(dead_code)] // Produced by bootstrap.function_inputs.
+    #[repr(u32)]
+    enum TextureBindingChoice { Invalid = 0, Sampled2D = 2, Sampled3D = 3, Storage2D = 4 }
+
+    #[repr(u32)]
+    enum TextureUse { Sample, Store }
+
+    #[allow(dead_code)] // Produced by bootstrap.function_body.
+    #[repr(u32)]
+    enum TextureAdmission { Ready, Context, Count }
+
+    #[repr(C)]
+    struct TextureSamplePlan { dimensions: u32, uniform: u32 }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_inputs::texture_binding"]
+        fn texture_binding(access: Access, parameter: TextureParameterType, gpu: u32) -> TextureBindingChoice;
+        #[link_name = "bootstrap.function_body::texture_source_use"]
+        fn texture_source_use(use_kind: TextureUse, gpu: u32, in_function: u32, count: usize) -> TextureAdmission;
+        #[link_name = "bootstrap.function_body::texture_sample_plan"]
+        fn texture_sample_plan(kind: TextureBindingKind, texture_uniform: u32, coordinate_uniform: u32, lod_uniform: u32) -> TextureSamplePlan;
+        #[link_name = "bootstrap.function_body::texture_store_row"]
+        fn texture_store_row(first: u32, binding: usize, program: *const Program,
+            storage: unsafe extern "C" fn(*const Program, usize) -> u32) -> u32;
+    }
+
+    unsafe extern "C" fn storage_binding(program: *const Program, index: usize) -> u32 {
+        u32::from(unsafe { &*program }.textures[index].writable())
+    }
+}

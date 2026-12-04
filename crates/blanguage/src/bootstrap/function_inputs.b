@@ -52,6 +52,16 @@ extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts
     return ApplicationInputCheck::Complete;
 }
 
+extern "C" TextureBindingChoice texture_binding(CallAccess access,TextureParameterType parameter,bool gpu) on cpu {
+    if (access==CallAccess::Read) {
+        return parameter.dimensions==2 ? TextureBindingChoice::Sampled2D : TextureBindingChoice::Sampled3D;
+    }
+    if (access==CallAccess::Write && gpu && parameter.dimensions==2 && parameter.format!=0 && parameter.array==0) {
+        return TextureBindingChoice::Storage2D;
+    }
+    return TextureBindingChoice::Invalid;
+}
+
 extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
     TextureResourceType resource) on cpu {
     if (access != resource.access) { return TextureBorrow::Access; }

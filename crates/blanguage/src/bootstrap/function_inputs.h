@@ -59,6 +59,8 @@ extern "C" u32 uniform_bytes(u32 buffers) on cpu;
 struct TextureParameterType { u32 dimensions; u32 format; u32 array; };
 struct TextureResourceType { u32 dimensions; u32 format; u32 count; CallAccess access; };
 enum TextureBorrow:u32 { Access=0; Mismatch=1; Match=2; Length=3; };
+enum TextureBindingChoice:u32 { Invalid=0; Sampled2D=2; Sampled3D=3; Storage2D=4; };
+extern "C" TextureBindingChoice texture_binding(CallAccess access,TextureParameterType parameter,bool gpu) on cpu;
 extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
     TextureResourceType resource) on cpu;
 

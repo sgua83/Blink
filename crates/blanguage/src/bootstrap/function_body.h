@@ -349,10 +349,13 @@ struct TextureArgumentFacts {u32 present;u32 array;u32 bounded;};
 enum TextureArgumentNeed:u32 {Binding=0;Resource=1;Base=2;Shape=3;BadShape=4;Index=5;IndexType=6;Bounds=7;BadBounds=8;Select=9;Empty=10;BadArguments=11;BadSource=12;};
 struct TextureArgumentStep {Cursor cursor;TextureArgumentNeed need;Text name;};
 extern "C" TextureArgumentStep texture_argument_step(Cursor cursor,SignatureNode source,TextureArgumentFacts facts) on cpu;
-struct TextureSampleFacts {u64 count;u32 present;u32 array;u32 texture_uniform;u32 coordinate_uniform;u32 lod_uniform;};
-enum TextureSampleNeed:u32 {BadArguments=0;Texture=1;Shape=2;BadArray=3;Coordinate=4;Lod=5;Binding=6;CoordinateType=7;LodType=8;Proof=9;Registers=10;Emit=11;Value=12;Empty=13;};
-struct TextureSampleStep {LocalCursor cursor;TextureSampleNeed need;u32 uniform;};
-extern "C" TextureSampleStep texture_sample_step(LocalCursor cursor,TextureSampleFacts facts) on cpu;
+enum TextureUse:u32 { Sample=0; Store=1; };
+enum TextureAdmission:u32 { Ready=0; Context=1; Count=2; };
+struct TextureSamplePlan {u32 dimensions;u32 uniform;};
+extern "C" TextureAdmission texture_source_use(TextureUse use_kind,bool gpu,bool in_function,usize count) on cpu;
+extern "C" TextureSamplePlan texture_sample_plan(u32 kind,bool texture_uniform,bool coordinate_uniform,bool lod_uniform) on cpu;
+extern "C" u32 texture_store_row(u32 first,usize binding,address context,
+    cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage);
 
 enum PrefixOutputKind:u32 { BadArguments=0; BadOutput=1; Name=2; };
 struct PrefixOutput { PrefixOutputKind kind; Text name; };
@@ -382,7 +385,7 @@ enum AggregateStatus:u32 {Value=0;BadCount=1;BadType=2;};
 struct AggregateResult {AggregateStatus status;u32 flags;};
 struct AggregateHost {
     cfn<AggregateField,address,usize,AggregateKind> field;
-    cfn<void,address,usize,AggregateKind,u32> append;
+    cfn<void,address,usize,bool,u32> append;
 };
 extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,AggregateHost host)
     on cpu requires nonzero(host.field) requires nonzero(host.append);

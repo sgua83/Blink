@@ -1732,19 +1732,26 @@ extern "C" TextureArgumentStep texture_argument_step(Cursor cursor,SignatureNode
  if(c.phase==6&&facts.bounded==0){result.need=TextureArgumentNeed::BadBounds;return result;}
  result.need=TextureArgumentNeed::Select;return result;
 }
-extern "C" TextureSampleStep texture_sample_step(LocalCursor cursor,TextureSampleFacts facts) on cpu {
- LocalCursor c=cursor;
- if(c.phase==0){if(facts.count!=3u64){return TextureSampleStep(c,TextureSampleNeed::BadArguments,0);}c.phase=1;return TextureSampleStep(c,TextureSampleNeed::Texture,0);}
- if(c.phase==1){if(facts.present==0){return TextureSampleStep(c,TextureSampleNeed::Empty,0);}c.phase=2;return TextureSampleStep(c,TextureSampleNeed::Shape,0);}
- if(c.phase==2){if(facts.array!=0){return TextureSampleStep(c,TextureSampleNeed::BadArray,0);}c.phase=3;return TextureSampleStep(c,TextureSampleNeed::Coordinate,0);}
- if(c.phase==3){if(facts.present==0){return TextureSampleStep(c,TextureSampleNeed::Empty,0);}c.phase=4;return TextureSampleStep(c,TextureSampleNeed::Lod,0);}
- if(c.phase==4){if(facts.present==0){return TextureSampleStep(c,TextureSampleNeed::Empty,0);}c.phase=5;return TextureSampleStep(c,TextureSampleNeed::Binding,0);}
- if(c.phase==5){c.phase=6;return TextureSampleStep(c,TextureSampleNeed::CoordinateType,0);}
- if(c.phase==6){c.phase=7;return TextureSampleStep(c,TextureSampleNeed::LodType,0);}
- if(c.phase==7){c.phase=8;return TextureSampleStep(c,TextureSampleNeed::Proof,0);}
- if(c.phase==8){c.phase=9;return TextureSampleStep(c,TextureSampleNeed::Registers,0);}
- if(c.phase==9){c.phase=10;return TextureSampleStep(c,TextureSampleNeed::Emit,0);}
- return TextureSampleStep(c,TextureSampleNeed::Value,facts.texture_uniform!=0&&facts.coordinate_uniform!=0&&facts.lod_uniform!=0 ? 1 : 0);
+extern "C" TextureAdmission texture_source_use(TextureUse use_kind,bool gpu,bool in_function,usize count) on cpu {
+    if (use_kind==TextureUse::Store && (!gpu || in_function)) { return TextureAdmission::Context; }
+    let arguments=use_kind==TextureUse::Store ? 2u64 : 3u64;
+    return count==arguments ? TextureAdmission::Ready : TextureAdmission::Count;
+}
+
+extern "C" TextureSamplePlan texture_sample_plan(u32 kind,bool texture_uniform,bool coordinate_uniform,bool lod_uniform) on cpu {
+    let dimensions=kind==4 ? 0 : kind;
+    return TextureSamplePlan(dimensions,u32(texture_uniform && coordinate_uniform && lod_uniform));
+}
+
+extern "C" u32 texture_store_row(u32 first,usize binding,address context,
+    cfn<u32,address,usize> ensures memory(read) storage) on cpu requires nonzero(storage) {
+    u32 offset=first;
+    usize index=0u64;
+    while (index<binding) {
+        offset+=4*storage(context,index);
+        index+=1u64;
+    }
+    return offset;
 }
 
 Optional<Text> source_argument_name(StorageView source,Slice arguments,usize index) on cpu {
@@ -1892,7 +1899,7 @@ extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,A
         AggregateField field=host.field(context,index,input.kind);
         if(field.accepted==0) { return AggregateResult(AggregateStatus::BadType,0); }
         flags=record_properties(flags,field.uniform,field.constant);
-        if(record) { host.append(context,index,input.kind,flags&2); }
+        if(record) { host.append(context,index,true,flags&2); }
         index+=1u64;
     }
     if(record) { return AggregateResult(AggregateStatus::Value,flags); }
@@ -1902,7 +1909,8 @@ extern "C" AggregateResult pack_aggregate(AggregateInput input,address context,A
     if(input.empty==0) {
         usize part=0u64;
         while(part<input.fields) {
-            host.append(context,input.arguments==1u64?0u64:part,input.kind,flags&2);
+            let fill=input.arguments==1u64;
+            host.append(context,fill ? 0u64 : part,!fill || part+1u64==input.fields,flags&2);
             part+=1u64;
         }
     }
