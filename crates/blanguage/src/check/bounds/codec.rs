@@ -161,8 +161,8 @@ struct GraphIdentities {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ConditionNodes {
-    fields: *const c_void,
-    count: usize,
+    pub(super) fields: *const c_void,
+    pub(super) count: usize,
 }
 
 #[repr(C)]

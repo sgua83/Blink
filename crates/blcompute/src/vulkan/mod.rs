@@ -140,6 +140,36 @@ impl PhysicalDevice {
             .to_string_lossy()
             .into_owned()
     }
+    /// 通过实际物理设备的 Vulkan UUID 在不同设备线程上保留同一身份。
+    #[doc(hidden)]
+    pub fn device_uuid(&self) -> Result<[u8; 16]> {
+        #[repr(C)]
+        struct Identity {
+            kind: u32,
+            next: *mut c_void,
+            device: [u8; 16],
+            driver: [u8; 16],
+            luid: [u8; 8],
+            node_mask: u32,
+            luid_valid: u32,
+        }
+        #[repr(C)]
+        struct Properties {
+            kind: u32,
+            next: *mut c_void,
+            base: VkPhysicalDeviceProperties,
+        }
+        let mut identity: Identity = zero();
+        let mut properties: Properties = zero();
+        identity.kind = 1000071004;
+        properties.kind = 1000059001;
+        properties.next = std::ptr::from_mut(&mut identity).cast();
+        let get: logical_devices::QueryProperties = unsafe {
+            self.owner.library.get(self.owner.instance, c"vkGetPhysicalDeviceProperties2")
+        }?;
+        unsafe { get(self.physical, std::ptr::from_mut(&mut properties).cast()) };
+        Ok(identity.device)
+    }
     /// 本物理句柄已查询的推送常量容量，单位为字节。
     pub fn max_push_constant_bytes(&self) -> u32 {
         self.properties.limits.maxPushConstantsSize

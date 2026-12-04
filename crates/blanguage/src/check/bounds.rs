@@ -1,5 +1,6 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
+mod device_graph;
 mod selection_proof;
 mod fact_fields;
 use fact_fields::map_domain;
@@ -3480,8 +3481,21 @@ pub(super) fn scoped_proof(ty: &Ty, proof: Proof, path: &Clause, env: &BTreeMap<
 
 pub(super) fn proof_scope(path: &Clause, env: &BTreeMap<String, Binding>) -> impl Fn(&Ty, Proof) -> Proof + use<> {
     let environment = environment_facts(env);
-    let scope = path.required_in(&environment);
+    apply_proof_scope(path.required_in(&environment))
+}
 
+pub(super) fn proof_scope_with_worker(
+    path: &Clause, worker: &crate::compiler::Worker,
+) -> std::io::Result<impl Fn(&Ty, Proof) -> Proof + use<>> {
+    let environment = Facts::new();
+    let scope = required_roots::try_required(path, &environment, || {
+        let mut query = condition_graph::RequiredQuery::new(path);
+        condition_graph::required_closure_with_worker(&mut query, &environment, EqualityRoots::new(), worker)
+    })?;
+    Ok(apply_proof_scope(scope))
+}
+
+fn apply_proof_scope(scope: Option<RequiredFacts>) -> impl Fn(&Ty, Proof) -> Proof {
     move |ty, mut proof| {
         if let Some(RequiredFacts { facts, roots }) = &scope {
             proof.extend_equalities(roots);

@@ -135,13 +135,35 @@ RequiredEvaluation required_evaluate(address query,RequiredInput input) on cpu {
     return RequiredEvaluation(result,work.records);
 }
 
+RequiredEvaluation required_round(address query,RequiredInput input,RequiredDeviceHost device) on cpu {
+    if(device.run==cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address>()) {
+        return required_evaluate(query,input);
+    }
+    let work=required_work(query);
+    let node=required_node(work.nodes,work.root);
+    if(node.kind!=NodeKind::Both&&node.kind!=NodeKind::Either) {
+        return required_evaluate(query,input);
+    }
+    let value=create_required_value(work.records);
+    let request=RequiredDeviceRound(work.nodes,work.root,input.environment,input.roots,work.records);
+    let outcome=device.run(device.context,request,value.facts);
+    if(outcome==RequiredDeviceOutcome::Facts) {
+        return RequiredEvaluation(value,work.records);
+    }
+    release_required(work.records,value);
+    if(outcome==RequiredDeviceOutcome::Host) {
+        return required_evaluate(query,input);
+    }
+    return RequiredEvaluation(RequiredValue(address(),address()),work.records);
+}
+
 extern "C" u32 required_fact_closure(address query,address input,address output,address roots,
-    cfn<u32,address,address,address> numeric) on cpu requires nonzero(numeric) {
+    cfn<u32,address,address,address> numeric,RequiredDeviceHost device) on cpu requires nonzero(numeric) {
     RequiredClosure closure=start_required_closure(input,output,roots);
     let state=address_of(closure);
     RequiredClosureResult result=RequiredClosureResult::Continue;
     while(result==RequiredClosureResult::Continue){
-        let evaluation=required_evaluate(query,closure.input);
+        let evaluation=required_round(query,closure.input,device);
         result=finish_required_round(state,evaluation,numeric);
     }
     drop_required_closure(state);

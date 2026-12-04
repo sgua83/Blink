@@ -12,9 +12,18 @@ name = "brun"
 required-features = ["compiler"]
 path = "src/main.rs"
 
+[[bin]]
+name = "bc"
+required-features = ["compiler"]
+path = "../blanguage/src/main.rs"
+
 [dependencies]
 blanguage = { path = "../blanguage", default-features = false }
 
+[build-dependencies]
+blanguage = { path = "../blanguage", optional = true }
+
 [features]
 default = ["compiler"]
-compiler = ["blanguage/compiler"]
+compiler = ["dep:blanguage", "blanguage/compiler"]
+installed = ["blanguage/installed"]

@@ -185,12 +185,22 @@ pub struct BorrowSolveEvent<'a> {
 #[cfg(feature = "compiler")]
 pub(crate) type BorrowSolveObserver = dyn for<'a> Fn(BorrowSolveEvent<'a>) + Send + Sync;
 
+#[cfg(feature = "compiler")]
+mod device_work;
+#[cfg(feature = "compiler")]
+#[doc(hidden)]
+pub use device_work::{GraphAnswer, GraphReply, GraphResult, GraphWork};
+#[cfg(feature = "compiler")]
+pub(crate) use device_work::GraphBatch;
+
 #[derive(Clone)]
 pub struct Compiler {
     resources: Arc<Resources>,
     max_parameter_bytes: u32,
     #[cfg(feature = "compiler")]
     pub(crate) borrow_solve_observer: Option<Arc<BorrowSolveObserver>>,
+    #[cfg(feature = "compiler")]
+    device: Option<Arc<device_work::Device>>,
 }
 struct Resources {
     workers: usize,
@@ -391,6 +401,8 @@ impl Compiler {
         }),
             #[cfg(feature = "compiler")]
             borrow_solve_observer: None,
+            #[cfg(feature = "compiler")]
+            device: None,
         }
     }
     pub fn workers(&self) -> usize { self.resources.workers }

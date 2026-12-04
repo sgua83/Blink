@@ -687,18 +687,99 @@ pub(super) struct RequiredQuery<'a> {
     _index: super::codec::CanonicalGraph<'a>,
     query: Slot,
 }
+#[repr(C)]
+struct RequiredDeviceRound<'a> {
+    nodes: super::codec::ConditionNodes,
+    root: usize,
+    environment: &'a Facts,
+    roots: &'a super::EqualityRoots,
+    records: Slot,
+}
+
+#[repr(u32)]
+enum DeviceOutcome {
+    Host,
+    Impossible,
+    Facts,
+    Failed,
+}
+
+type DeviceRun = unsafe extern "C" fn(Slot, RequiredDeviceRound<'_>, &mut Facts) -> DeviceOutcome;
+
+#[repr(C)]
+struct DeviceHost {
+    context: Slot,
+    run: Option<DeviceRun>,
+}
+
 unsafe extern "C" {
     #[link_name = "bootstrap.condition_required_evaluate::required_fact_closure"]
     fn close_required(query: Slot, input: &Facts, output: &mut Facts, roots: &mut super::EqualityRoots,
-        numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32) -> u32;
+        numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32, device: DeviceHost) -> u32;
 }
 
 pub(super) fn required_closure(
-    query: &mut RequiredQuery<'_>, environment: &Facts, mut roots: super::EqualityRoots,
+    query: &mut RequiredQuery<'_>, environment: &Facts, roots: super::EqualityRoots,
+) -> Option<super::RequiredFacts> {
+    close(query, environment, roots, DeviceHost { context: ptr::null_mut(), run: None })
+}
+
+fn close(
+    query: &mut RequiredQuery<'_>, environment: &Facts, mut roots: super::EqualityRoots, device: DeviceHost,
 ) -> Option<super::RequiredFacts> {
     let mut facts = Facts::new();
-    let found = unsafe { close_required(query.query, environment, &mut facts, &mut roots, required_numeric) };
+    let found = unsafe { close_required(query.query, environment, &mut facts, &mut roots, required_numeric, device) };
     (found != 0).then_some(super::RequiredFacts { facts, roots })
+}
+
+pub(super) fn required_closure_with_worker(
+    query: &mut RequiredQuery<'_>, environment: &Facts, roots: super::EqualityRoots, worker: &crate::compiler::Worker,
+) -> std::io::Result<Option<super::RequiredFacts>> {
+    use super::device_graph::{PreparedRequired, prepare_required};
+    use crate::compiler::{GraphAnswer, GraphBatch};
+
+    let Some(batch) = worker.graph_batch() else {
+        return Ok(required_closure(query, environment, roots));
+    };
+
+    struct Execution<'a> {
+        worker: &'a crate::compiler::Worker,
+        batch: GraphBatch<'a>,
+        failure: Option<std::io::Error>,
+    }
+
+    unsafe extern "C" fn execute(context: Slot, request: RequiredDeviceRound<'_>, output: &mut Facts) -> DeviceOutcome {
+        let state = unsafe { &mut *context.cast::<Execution<'_>>() };
+        let result = (|| {
+            let PreparedRequired::Device(work, mapping) = prepare_required(
+                request.nodes, request.root, request.environment, request.roots, request.records,
+            )? else { return Ok(DeviceOutcome::Host); };
+            state.batch.submit([request.root], work);
+            let (_, reply) = state.batch.next(state.worker)?;
+            match reply.map_err(std::io::Error::other)? {
+                GraphAnswer::Evaluated(Some(rows)) => {
+                    mapping.restore(rows, output).map_err(std::io::Error::other)?;
+                    Ok(DeviceOutcome::Facts)
+                }
+                GraphAnswer::Evaluated(None) => Ok(DeviceOutcome::Impossible),
+                GraphAnswer::NotAdmitted => Ok(DeviceOutcome::Host),
+            }
+        })();
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                state.failure = Some(error);
+                DeviceOutcome::Failed
+            }
+        }
+    }
+
+    let mut execution = Execution { worker, batch, failure: None };
+    let result = close(query, environment, roots, DeviceHost {
+        context: ptr::from_mut(&mut execution).cast(),
+        run: Some(execute),
+    });
+    execution.failure.map_or(Ok(result), Err)
 }
 
 unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment: &Facts, output: *mut Facts) -> u32 {

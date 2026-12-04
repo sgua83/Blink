@@ -3166,8 +3166,12 @@ fn finish_function(
                 } else {
                     memory_use_effect(&mut evaluation, usages, &resolved, &mut consumer, || (*path).clone())
                 };
-                let scope = (snapshots.is_some() && !effect.has_external_write())
-                    .then(|| bounds::proof_scope(&path, &BTreeMap::new()));
+                let scope = if snapshots.is_some() && !effect.has_external_write() {
+                    Some(bounds::proof_scope_with_worker(&path, worker)
+                        .map_err(|error| crate::compiler::diagnostic(&usage.source.path, error))?)
+                } else {
+                    None
+                };
                 (effect, scope)
             };
             if let Some(snapshots) = snapshots {

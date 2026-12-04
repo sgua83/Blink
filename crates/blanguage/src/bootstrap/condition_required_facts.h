@@ -12,6 +12,7 @@ struct RequiredInput {
  address roots;
  EqualityMembers members;
 };
+RequiredValue create_required_value(address records) on cpu;
 extern "C" void clear_required_records(RequiredRecords records) on cpu;
 extern "C" bool required_facts_consistent(address environment,address facts) on cpu;
 extern "C" void retain_required(RequiredValue value) on cpu;

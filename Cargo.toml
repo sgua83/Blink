@@ -7,3 +7,6 @@ resolver = "3"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+[profile.release.package.blanguage]
+opt-level = 3

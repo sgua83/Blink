@@ -9,6 +9,10 @@ extern "C" never abort() on cpu from "ucrtbase.dll";
 
 struct RequiredQuery { RequiredWork work; RequiredRecords records; };
 
+RequiredWork required_work(address query) on cpu {
+    return unsafe_position<RequiredQuery>(query).work;
+}
+
 NodeFields required_node(ConditionNodes nodes,usize index) on compute {
     return unsafe_position<NodeFields>(unsafe_address(address_bits(nodes.fields)+index*size_of<NodeFields>()));
 }
@@ -52,7 +56,7 @@ usize register_user(RequiredWork work,usize length,usize id) on cpu {
 }
 
 extern "C" void required_prepare(address query,usize root) on cpu {
-    let work=unsafe_position<RequiredQuery>(query).work;
+    let work=required_work(query);
     usize index=0u64;
     while(index<work.prepared){
         let id=unsafe_position<usize>(required_pending(work.pending,index));
@@ -75,7 +79,7 @@ extern "C" void required_prepare(address query,usize root) on cpu {
 }
 
 RequiredWork required_start(address query) on cpu {
-    let work=unsafe_position<RequiredQuery>(query).work;
+    let work=required_work(query);
     usize index=0u64;
     while(index<work.prepared){
         let id=unsafe_position<usize>(required_pending(work.pending,index));

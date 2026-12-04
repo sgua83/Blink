@@ -2,16 +2,12 @@
 name = "blanguage"
 version = "0.1.0"
 edition = "2024"
+autobins = false
 license = "MIT"
 build = "build.rs"
 
 [lib]
 path = "src/lib.rs"
-
-[[bin]]
-name = "bc"
-required-features = ["compiler"]
-path = "src/main.rs"
 
 [[bin]]
 name = "blink"

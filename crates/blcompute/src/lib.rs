@@ -9,6 +9,9 @@ mod texture;
 mod views;
 pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMip, TextureMip3D, TextureTexels};
 pub mod vulkan;
+#[cfg(feature = "compiler")]
+#[doc(hidden)]
+pub mod compiler_devices;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
 use blanguage::ir::{ExecutionPlan, ProgramInterface, Ty};
 use asset_file::AssetFile;

@@ -89,14 +89,25 @@ pub(super) fn required(
     environment: &Facts,
     evaluate: impl FnOnce() -> Option<RequiredFacts>,
 ) -> Option<RequiredFacts> {
+    match try_required(root, environment, || Ok::<_, std::convert::Infallible>(evaluate())) {
+        Ok(value) => value,
+        Err(impossible) => match impossible {},
+    }
+}
+
+pub(super) fn try_required<E>(
+    root: &Clause,
+    environment: &Facts,
+    evaluate: impl FnOnce() -> Result<Option<RequiredFacts>, E>,
+) -> Result<Option<RequiredFacts>, E> {
     let mut output = MaybeUninit::<RequiredFacts>::uninit();
-    match cached(root, environment, output.as_mut_ptr()) {
+    Ok(match cached(root, environment, output.as_mut_ptr()) {
         CacheHit::Impossible => None,
         CacheHit::Possible => Some(unsafe { output.assume_init() }),
         CacheHit::Miss => {
-            let mut value = evaluate();
+            let mut value = evaluate()?;
             remember(root, environment, &mut value, true);
             value
         }
-    }
+    })
 }

@@ -211,6 +211,7 @@ impl CompileCommandLine {
         })
     }
 }
+mod compiler_gpus;
 mod worker_protocol;
 fn main() -> ExitCode {
     match run() {
@@ -317,7 +318,9 @@ unsafe extern "C-unwind" fn command_spirv(context: *mut c_void, report: blanguag
 unsafe extern "C-unwind" fn with_compiler(context: *mut c_void, line: &CompileCommandLine, action: CompilerAction) {
     let compiler = {
         let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
-        match line.compiler(std::mem::take(&mut invocation.operands.processors)) {
+        match line.compiler(std::mem::take(&mut invocation.operands.processors))
+            .and_then(compiler_gpus::attach)
+        {
             Ok(compiler) => compiler,
             Err(error) => {
                 invocation.result = Err(error.into());
