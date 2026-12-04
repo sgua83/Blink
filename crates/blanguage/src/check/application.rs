@@ -3066,27 +3066,16 @@ impl Builder<'_> {
         layout:&Ty,slots:&[usize],base:u32,span:Span)->Result<()> {
         let mut outputs=Vec::<Arc<native_function::TaskCompletionOutput>>::new();
         for input in completions {
-            let words=input.layout.components.iter().map(|&(scalar,word)| {
-                let component=layout.components.iter().position(|&(kind,offset)|
-                    kind==scalar&&offset==base+input.offset+word).unwrap();
-                slots[component]
-            }).collect();
+            let words=native_function::task_input_slots(layout,slots,input,base);
             let parent=input.parent.map(|(parent,component)|(outputs[parent].clone(),component));
             let output=Arc::new(native_function::TaskCompletionOutput{
-                result:input.result.clone(),layout:input.layout.clone(),slots:words,task:input.task.clone(),parent,span,
+                result:input.result.clone(),layout:input.layout.clone(),task_components:Default::default(),
+                slots:words,task:input.task.clone(),parent,span,
             });
             unsafe { self.world.call(output.complete_if_ready(self)).await }?;
             outputs.push(output);
         }
         Ok(())
-    }
-
-    pub(super) fn initialize_task_completion(&mut self,layout:&Ty,slots:&[usize]) {
-        let (payload,work)=layout.task_completion_payload();
-        for (&slot,value) in slots.iter().zip([Ty::TASK_COMPLETION_PENDING,work.size,payload]) {
-            let value=self.constant(Scalar::U32,Bits::from(value)).regs[0];
-            self.emit(InstKind::StoreLocal(slot,value));
-        }
     }
 
     pub(super) async fn wait_task_value<T>(&mut self, mut owner: Value, span: Span,
@@ -3109,9 +3098,10 @@ impl Builder<'_> {
             (CallStorage::Indexed(IndexedSource::View{address,index:zero,stride:ElementStride::Constant(0)}),None)
         } else {
             let (slots,range)=self.local_slots(&storage_layout);
-            self.initialize_task_completion(&storage_layout,&slots);
+            native_function::initialize_task_completion(self,&storage_layout,&slots);
             let output=native_function::TaskCompletionOutput{
-                result:result.clone(),layout:storage_layout.clone(),slots,task:sources.clone(),parent:None,span,
+                result:result.clone(),layout:storage_layout.clone(),task_components:Default::default(),
+                slots,task:sources.clone(),parent:None,span,
             };
             (CallStorage::Local{base:range.start,len:range.len()},Some(output))
         };
@@ -3138,15 +3128,8 @@ impl Builder<'_> {
                 builder.emit(InstKind::ViewLoad{dst:payload,address,index:zero,stride:ElementStride::Constant(0),word:Ty::TASK_COMPLETION_PAYLOAD});
                 (address,payload)
             });
-            let mut regs=layout.components[..returned_words].iter().enumerate().map(|(component,&(scalar,word))| {
-                let dst=builder.reg(scalar);
-                let load=match completion {
-                    Some((address,payload))=>InstKind::ViewLoad{dst,address,index:payload,stride:ElementStride::Constant(1),word},
-                    None=>InstKind::LoadLocal(dst,local.as_ref().unwrap().slots[3+component]),
-                };
-                builder.emit(load);
-                dst
-            }).collect::<Vec<_>>();
+            let slots=local.as_ref().map_or(&[][..],|output|output.slots.as_slice());
+            let mut regs=native_function::read_task_completion(builder,&layout,returned_words,slots,completion);
             let origins=regs.split_off(result.components.len());
             let returned=regs.iter().enumerate().map(|(component,reg)|Some(match identity {
                 Some(identity)=>ValueIdentity::TaskCompletion(identity,component),

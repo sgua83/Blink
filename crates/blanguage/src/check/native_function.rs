@@ -461,6 +461,7 @@ fn prepare_declaration(
 pub(super) struct TaskCompletionOutput {
     pub result:Ty,
     pub layout:Ty,
+    pub task_components:std::sync::OnceLock<Vec<usize>>,
     pub slots:Vec<usize>,
     pub task:view::Borrow,
     pub parent:Option<(Arc<TaskCompletionOutput>,usize)>,
@@ -468,18 +469,17 @@ pub(super) struct TaskCompletionOutput {
 }
 impl TaskCompletionOutput {
     pub(super) fn payload_source(&self,builder:&mut Builder<'_>,word:u32)->Reg {
-        let (payload,_)=self.layout.task_completion_payload();
-        let component=self.layout.components.iter().position(|&(scalar,offset)|
-            scalar==Scalar::U32&&offset==payload+word).unwrap();
+        let slot=task_parameters::completion_payload_slot(&self.layout,&self.slots,word);
         let reg=builder.reg(Scalar::U32);
-        builder.emit(InstKind::LoadLocal(reg,self.slots[component]));
+        builder.emit(InstKind::LoadLocal(reg,slot));
         reg
     }
 
     fn return_source(&self,builder:&mut Builder<'_>,component:usize)->Reg {
-        let part=self.result.task_components().into_iter().position(|part|part==component).unwrap();
+        let components=self.task_components.get_or_init(||self.result.task_components());
+        let slot=task_parameters::completion_return_slot(&self.slots,&self.result,components,component);
         let reg=builder.reg(Scalar::U32);
-        builder.emit(InstKind::LoadLocal(reg,self.slots[3+self.result.components.len()+part]));
+        builder.emit(InstKind::LoadLocal(reg,slot));
         reg
     }
 
@@ -491,11 +491,7 @@ impl TaskCompletionOutput {
             parent.payload_source(builder,word))
     }
     fn value(&self,builder:&mut Builder<'_>)->Value {
-        let regs=self.slots[3..].iter().zip(&self.result.components).map(|(&slot,&(scalar,_))| {
-            let reg=builder.reg(scalar);
-            builder.emit(InstKind::LoadLocal(reg,slot));
-            reg
-        }).collect();
+        let regs=read_task_completion(builder,&self.result,self.result.components.len(),&self.slots,None);
         Value{ty:self.result.clone(),regs,proof:bounds::Proof::default(),literal:false,uniform:false,constant:None}
     }
     pub(super) fn has_owned_outputs(&self)->bool {
@@ -526,7 +522,8 @@ impl TaskCompletionOutput {
 }
 mod task_parameters;
 pub(in crate::check) use task_parameters::{
-    merge_task_wait_outputs, task_argument_slots, task_completion_parameters, task_return_index,
+    initialize_task_completion, merge_task_wait_outputs, read_task_completion, task_argument_slots,
+    task_completion_parameters, task_input_slots, task_return_index,
 };
 
 pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -> Result<()> {
@@ -1328,10 +1325,12 @@ impl Builder<'_> {
                     CallStorage::Indexed(IndexedSource::View{address,index:self.constant(Scalar::U32,0).regs[0],stride:ElementStride::Constant(0)})
                 } else {
                     let (slots,range)=self.local_slots(&layout);
-                    self.initialize_task_completion(&layout,&slots);
+                    initialize_task_completion(self,&layout,&slots);
                     let parent=parent_position.and_then(|(parent,component)|completion_slots.get(&(first_completion+2*parent))
                         .map(|output:&Arc<TaskCompletionOutput>|(output.clone(),component)));
-                    completion_slots.insert(output,Arc::new(TaskCompletionOutput{result,layout:layout.clone(),slots,task:source,parent,span}));
+                    completion_slots.insert(output,Arc::new(TaskCompletionOutput{
+                        result,layout:layout.clone(),task_components:task_components.into(),slots,task:source,parent,span,
+                    }));
                     CallStorage::Local{base:range.start,len:range.len()}
                 };
                 arguments.push(CallArgument::Reference{origin:None,ty:layout,access:Access::InOut,

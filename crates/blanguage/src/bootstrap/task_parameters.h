@@ -42,3 +42,21 @@ struct WaitHost {
 extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
     requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.append);
 extern "C" usize task_return_index(address components,usize count,usize component) on cpu;
+
+struct CompletionFields { address type; usize count; };
+extern "C" usize completion_word(CompletionFields fields,WaitWord word,cfn<WaitWord,address,usize> inspect) on cpu
+    requires nonzero(inspect);
+extern "C" usize project_completion_slots(CompletionFields output,address slots,CompletionFields input,
+    u32 base,address projected,cfn<WaitWord,address,usize> inspect) on cpu requires nonzero(inspect);
+extern "C" usize completion_return_index(usize result_count,address components,
+    usize count,usize component) on cpu;
+struct CompletionHeader { u32 size; u32 payload; };
+extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,address context,
+    cfn<void,address,usize,u32> store) on cpu requires nonzero(store);
+struct CompletionReadHost {
+    cfn<WaitWord,address,usize> inspect;
+    cfn<usize,address,u8,usize> local;
+    cfn<usize,address,u8,u32> indexed;
+};
+extern "C" void read_completion(CompletionFields fields,address slots,address registers,address context,
+    CompletionReadHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.local) requires nonzero(host.indexed);

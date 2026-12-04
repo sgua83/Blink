@@ -1,5 +1,5 @@
-use crate::ir::{CallArgument, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
-use crate::check::view::TaskInputCompletion;
+use crate::ir::{CallArgument, ElementStride, InstKind, Reg, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
+use crate::check::{Builder, view::TaskInputCompletion};
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
@@ -145,15 +145,11 @@ where
             None => WaitInput { ty: ptr::null(), components: 0, offset: 0, extent: WaitExtent { size: 0, alignment: 0 } },
         }
     }
-    unsafe extern "C" fn word(input: *const Ty, index: usize) -> WaitWord {
-        let (scalar, offset) = unsafe { &*input }.components[index];
-        WaitWord { offset, scalar }
-    }
     unsafe extern "C" fn append(output: *mut Ty, word: WaitWord) {
         unsafe { &mut *output }.components.push((word.scalar, word.offset));
     }
     let extent = WaitExtent { size: layout.size, alignment: layout.align };
-    let host = WaitHost { next: next::<I>, word, append };
+    let host = WaitHost { next: next::<I>, word: completion_field, append };
     let combined = unsafe { merge_wait_layout(ptr::from_mut(&mut inputs).cast(), layout, extent, host) };
     layout.size = combined.size;
     layout.align = combined.alignment;
@@ -162,4 +158,116 @@ where
 pub(in crate::check) fn task_return_index(components: &[usize], component: usize) -> Option<usize> {
     let result = unsafe { b_task_return_index(components.as_ptr(), components.len(), component) };
     (result < components.len()).then_some(result)
+}
+
+unsafe extern "C" fn completion_field(input: *const Ty, index: usize) -> WaitWord {
+    let (scalar, offset) = unsafe { &*input }.components[index];
+    WaitWord { offset, scalar }
+}
+
+#[repr(C)]
+struct CompletionFields {
+    ty: *const Ty,
+    count: usize,
+}
+
+#[repr(C)]
+struct CompletionHeader {
+    size: u32,
+    payload: u32,
+}
+
+#[repr(C)]
+struct CompletionReadHost {
+    inspect: unsafe extern "C" fn(*const Ty, usize) -> WaitWord,
+    local: unsafe extern "C" fn(*mut c_void, Scalar, usize) -> Reg,
+    indexed: unsafe extern "C" fn(*mut c_void, Scalar, u32) -> Reg,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::completion_word"]
+    fn completion_word(fields: CompletionFields, word: WaitWord,
+        inspect: unsafe extern "C" fn(*const Ty, usize) -> WaitWord) -> usize;
+    #[link_name = "bootstrap.task_parameters::project_completion_slots"]
+    fn project_completion_slots(output: CompletionFields, slots: *const usize, input: CompletionFields,
+        base: u32, projected: *mut usize, inspect: unsafe extern "C" fn(*const Ty, usize) -> WaitWord) -> usize;
+    #[link_name = "bootstrap.task_parameters::completion_return_index"]
+    fn completion_return_index(result_count: usize, components: *const usize,
+        count: usize, component: usize) -> usize;
+    #[link_name = "bootstrap.task_parameters::initialize_completion"]
+    fn initialize_completion(slots: *const usize, status: u32, header: CompletionHeader,
+        context: *mut c_void, store: unsafe extern "C" fn(*mut c_void, usize, u32));
+    #[link_name = "bootstrap.task_parameters::read_completion"]
+    fn read_completion(fields: CompletionFields, slots: *const usize, registers: *mut Reg,
+        context: *mut c_void, host: CompletionReadHost);
+}
+
+pub(in crate::check) fn task_input_slots(layout: &Ty, slots: &[usize], input: &TaskInputCompletion,
+    payload: u32) -> Vec<usize> {
+    let count = input.layout.components.len();
+    let mut projected = Vec::with_capacity(count);
+    let mapped = unsafe {
+        project_completion_slots(
+            CompletionFields { ty: layout, count: layout.components.len() }, slots.as_ptr(),
+            CompletionFields { ty: &input.layout, count }, payload + input.offset, projected.as_mut_ptr(), completion_field,
+        )
+    };
+    assert_eq!(mapped, count, "completion input field is missing from its containing layout");
+    unsafe { projected.set_len(mapped) };
+    projected
+}
+
+pub(super) fn completion_payload_slot(layout: &Ty, slots: &[usize], word: u32) -> usize {
+    let (payload, _) = layout.task_completion_payload();
+    let fields = CompletionFields { ty: layout, count: layout.components.len() };
+    let word = WaitWord { offset: payload + word, scalar: Scalar::U32 };
+    slots[unsafe { completion_word(fields, word, completion_field) }]
+}
+
+pub(super) fn completion_return_slot(slots: &[usize], result: &Ty, components: &[usize],
+    component: usize) -> usize {
+    let index = unsafe { completion_return_index(result.components.len(), components.as_ptr(), components.len(), component) };
+    slots[index]
+}
+
+pub(in crate::check) fn initialize_task_completion(builder: &mut Builder<'_>, layout: &Ty, slots: &[usize]) {
+    unsafe extern "C" fn store(context: *mut c_void, slot: usize, value: u32) {
+        let builder = unsafe { &mut *context.cast::<Builder<'_>>() };
+        let value = builder.constant(Scalar::U32, u64::from(value)).regs[0];
+        builder.emit(InstKind::StoreLocal(slot, value));
+    }
+    let (payload, work) = layout.task_completion_payload();
+    let header = CompletionHeader { size: work.size, payload };
+    unsafe { initialize_completion(slots.as_ptr(), Ty::TASK_COMPLETION_PENDING, header, ptr::from_mut(builder).cast(), store) };
+}
+
+pub(in crate::check) fn read_task_completion(builder: &mut Builder<'_>, layout: &Ty, count: usize,
+    slots: &[usize], forwarded: Option<([Reg; 2], Reg)>) -> Vec<Reg> {
+    struct Reader<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        indexed: Option<([Reg; 2], Reg)>,
+    }
+    unsafe extern "C" fn local(context: *mut c_void, scalar: Scalar, slot: usize) -> Reg {
+        let reader = unsafe { &mut *context.cast::<Reader<'_, '_>>() };
+        let dst = reader.builder.reg(scalar);
+        reader.builder.emit(InstKind::LoadLocal(dst, slot));
+        dst
+    }
+    unsafe extern "C" fn indexed(context: *mut c_void, scalar: Scalar, word: u32) -> Reg {
+        let reader = unsafe { &mut *context.cast::<Reader<'_, '_>>() };
+        let (address, index) = reader.indexed.unwrap();
+        let dst = reader.builder.reg(scalar);
+        reader.builder.emit(InstKind::ViewLoad { dst, address, index, stride: ElementStride::Constant(1), word });
+        dst
+    }
+    let mut reader = Reader { builder, indexed: forwarded };
+    let mut registers = Vec::with_capacity(count);
+    let fields = CompletionFields { ty: layout, count };
+    let host = CompletionReadHost { inspect: completion_field, local, indexed };
+    let slots = forwarded.map_or(slots.as_ptr(), |_| ptr::null());
+    unsafe {
+        read_completion(fields, slots, registers.as_mut_ptr(), ptr::from_mut(&mut reader).cast(), host);
+        registers.set_len(count);
+    }
+    registers
 }

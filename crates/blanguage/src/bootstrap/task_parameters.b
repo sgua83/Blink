@@ -186,3 +186,55 @@ extern "C" usize task_return_index(address components,usize count,usize componen
     }
     return count;
 }
+
+const usize COMPLETION_HEADER_WORDS=3u64;
+
+extern "C" usize completion_word(CompletionFields fields,WaitWord word,cfn<WaitWord,address,usize> inspect) on cpu
+    requires nonzero(inspect) {
+    usize index=0u64;
+    while(index<fields.count) {
+        let current=inspect(fields.type,index);
+        if(current.offset==word.offset && current.scalar==word.scalar) { return index; }
+        index+=1u64;
+    }
+    return fields.count;
+}
+
+extern "C" usize project_completion_slots(CompletionFields output,address slots,CompletionFields input,
+    u32 base,address projected,cfn<WaitWord,address,usize> inspect) on cpu requires nonzero(inspect) {
+    usize index=0u64;
+    while(index<input.count) {
+        let word=inspect(input.type,index);
+        let entry=completion_word(output,WaitWord(base+word.offset,word.scalar),inspect);
+        if(entry==output.count) { return index; }
+        unsafe_position<usize>(component_slot(projected,index))=unsafe_position<usize>(component_slot(slots,entry));
+        index+=1u64;
+    }
+    return index;
+}
+
+extern "C" usize completion_return_index(usize result_count,address components,
+    usize count,usize component) on cpu {
+    let index=task_return_index(components,count,component);
+    return index==count ? 0xffffffffffffffffu64 : COMPLETION_HEADER_WORDS+result_count+index;
+}
+
+extern "C" void initialize_completion(address slots,u32 status,CompletionHeader header,address context,
+    cfn<void,address,usize,u32> store) on cpu requires nonzero(store) {
+    store(context,unsafe_position<usize>(component_slot(slots,0u64)),status);
+    store(context,unsafe_position<usize>(component_slot(slots,1u64)),header.size);
+    store(context,unsafe_position<usize>(component_slot(slots,2u64)),header.payload);
+}
+
+extern "C" void read_completion(CompletionFields fields,address slots,address registers,address context,
+    CompletionReadHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.local) requires nonzero(host.indexed) {
+    usize index=0u64;
+    while(index<fields.count) {
+        let word=host.inspect(fields.type,index);
+        let reg=slots==address()
+            ? host.indexed(context,word.scalar,word.offset)
+            : host.local(context,word.scalar,unsafe_position<usize>(component_slot(slots,COMPLETION_HEADER_WORDS+index)));
+        unsafe_position<usize>(component_slot(registers,index))=reg;
+        index+=1u64;
+    }
+}
