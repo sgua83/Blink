@@ -35,7 +35,15 @@ void drop_term(Term term,Host host) on cpu
 {
     host.drop_node(term.value);if(!empty(term.ty)){host.drop_type(term.ty);}
 }
-Term constant_term(address original,address ty,address bits,u32 literal,Host host) on cpu
+ConstantBits create_bits(u64 count,Host host) on cpu requires nonzero(host.allocate_bits) {
+    return ConstantBits(host.allocate_bits(count),count);
+}
+
+void write_bit(ConstantBits storage,u64 index,u64 value) on cpu {
+    unsafe_position<u64>(working_slot(storage.data,index * size_of<u64>())) = value;
+}
+
+Term constant_term(address original,address ty,ConstantBits bits,u32 literal,Host host) on cpu
     requires nonzero(host.copy_type)
     requires nonzero(host.make_constant)
 {
@@ -43,13 +51,12 @@ Term constant_term(address original,address ty,address bits,u32 literal,Host hos
     return Term(value,original,ty,literal,1);
 }
 Term scalar_term(address original,u32 scalar,u64 bits,u32 literal,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.copy_type)
     requires nonzero(host.make_constant)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
 {
-    address values=host.bits(1u64);host.push_bit(values,bits);
+    ConstantBits values=create_bits(1u64,host);write_bit(values,0u64,bits);
     return constant_term(original,host.scalar_type(scalar,1u64),values,literal,host);
 }
 Literal number_value(address context,Bytes text,bool negative,Host host) on cpu
@@ -70,11 +77,10 @@ TypeResult number_type(address context,Bytes text,bool negative,Host host) on cp
     u32 scalar=literal_scalar(decoded.kind);return TypeResult(host.scalar_type(scalar,1u64),scalar_storage_bits(scalar)==32 ? 1 : 0,1);
 }
 Term number_term(address context,address original,Bytes text,bool negative,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.copy_type)
     requires nonzero(host.fail)
     requires nonzero(host.make_constant)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
 {
     Literal decoded=number_value(context,text,negative,host);if(decoded.error!=LiteralError::None){return failed();}
@@ -82,7 +88,7 @@ Term number_term(address context,address original,Bytes text,bool negative,Host 
     return scalar_term(original,scalar,decoded.bits,scalar_storage_bits(scalar)==32 ? 1 : 0,host);
 }
 Term cast_term(Term term,u32 scalar,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
@@ -91,21 +97,20 @@ Term cast_term(Term term,u32 scalar,Host host) on cpu
     requires nonzero(host.drop_type)
     requires nonzero(host.make_constant)
     requires nonzero(host.node)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
 {
     Condition source_node=host.node(term.value);if(source_node.kind!=7){return term;}
     Constant value=host.constant(source_node.constant);TypeInfo source=host.type_info(value.ty);
-    address bits=host.bits(value.count);bool present=true;
+    ConstantBits bits=create_bits(value.count,host);bool present=true;
     u64 i=0u64;while(i<value.count){
         u64 current=bit_at(value.bits,i);
         if(source.scalar==scalar){
-            u32 width=scalar_storage_bits(scalar);if(width<64){current=current&((1u64<<u64(width))-1u64);}host.push_bit(bits,current);
+            u32 width=scalar_storage_bits(scalar);if(width<64){current=current&((1u64<<u64(width))-1u64);}write_bit(bits,i,current);
         }
         else {
             FoldedCast casted=cast(scalar_encoding(source.scalar),scalar_encoding(scalar),current);
-            if(casted.present==0){present=false;break;}host.push_bit(bits,casted.bits);
+            if(casted.present==0){present=false;break;}write_bit(bits,i,casted.bits);
         }
         i+=1u64;
     }
@@ -136,7 +141,7 @@ BinaryOperation binary_operation(u32 op) on cpu {
     if(op==18){return BinaryOperation::ShiftRight;}return BinaryOperation::ShiftRightSigned;
 }
 Result bind_member(address context,address base,Bytes field,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.constant)
     requires nonzero(host.drop_indices)
     requires nonzero(host.drop_node)
@@ -145,34 +150,33 @@ Result bind_member(address context,address base,Bytes field,Host host) on cpu
     requires nonzero(host.make_member)
     requires nonzero(host.member)
     requires nonzero(host.node)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.variant)
 {
         Condition bound=host.node(base);if(bound.kind!=7){return Result(host.make_member(base,field),1);}
         Constant constant=host.constant(bound.constant);TypeInfo info=host.type_info(constant.ty);
-        address ty=nil();address bits=nil();
+        address ty=nil();ConstantBits bits=ConstantBits(nil(),0u64);
         if(info.is_variant!=0){
             Variant variant=host.variant(constant.ty,field);
             if(variant.found==0){host.drop_node(base);host.fail(context,3,field);return Result(nil(),0);}
-            ty=host.scalar_type(3,1u64);bits=host.bits(1u64);
-            host.push_bit(bits,bit_at(constant.bits,0u64)==u64(variant.discriminant) ? 1u64 : 0u64);
+            ty=host.scalar_type(3,1u64);bits=create_bits(1u64,host);
+            write_bit(bits,0u64,bit_at(constant.bits,0u64)==u64(variant.discriminant) ? 1u64 : 0u64);
         }
         else if(info.is_array!=0&&length_name(field)){
-            ty=host.scalar_type(1,1u64);bits=host.bits(1u64);host.push_bit(bits,info.length);
+            ty=host.scalar_type(1,1u64);bits=create_bits(1u64,host);write_bit(bits,0u64,info.length);
         }
         else {
             Member member=host.member(context,constant.ty,field);
             if(member.ok==0){host.drop_node(base);return Result(nil(),0);}
-            ty=member.ty;bits=host.bits(member.count);
-            u64 i=0u64;while(i<member.count){host.push_bit(bits,bit_at(constant.bits,bit_at(member.indices,i)));i+=1u64;}
+            ty=member.ty;bits=create_bits(member.count,host);
+            u64 i=0u64;while(i<member.count){write_bit(bits,i,bit_at(constant.bits,bit_at(member.indices,i)));i+=1u64;}
             host.drop_indices(member.owner);
         }
         address selected=host.make_constant(ty,bits,bound.constant);host.drop_node(base);return Result(selected,1);
 }
 Term unary_identity(address context,address value,Condition node,Term operand_input,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_type)
     requires nonzero(host.drop_node)
@@ -180,7 +184,6 @@ Term unary_identity(address context,address value,Condition node,Term operand_in
     requires nonzero(host.make_constant)
     requires nonzero(host.make_unary)
     requires nonzero(host.node)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type)
@@ -191,8 +194,8 @@ Term unary_identity(address context,address value,Condition node,Term operand_in
             address typed=operand.ty;
             UnaryRule rule=host.unary_type(context,node.name,typed);
             if(rule.ok==0){drop_term(operand,host);return failed();}
-            Constant constant=host.constant(folded.constant);TypeInfo info=host.type_info(typed);address bits=host.bits(constant.count);
-            u64 i=0u64;while(i<constant.count){host.push_bit(bits,unary_bits(rule.operation,info.width,bit_at(constant.bits,i)));i+=1u64;}
+            Constant constant=host.constant(folded.constant);TypeInfo info=host.type_info(typed);ConstantBits bits=create_bits(constant.count,host);
+            u64 i=0u64;while(i<constant.count){write_bit(bits,i,unary_bits(rule.operation,info.width,bit_at(constant.bits,i)));i+=1u64;}
             operand.ty=nil();drop_term(operand,host);return constant_term(value,typed,bits,1,host);
           }
         }
@@ -202,7 +205,7 @@ Term unary_identity(address context,address value,Condition node,Term operand_in
 }
 Term binary_identity(address context,address value,Condition node,Term left_input,Term right_input,address a,address b,Host host) on cpu
     requires nonzero(host.binary_type)
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.broadcast_bit)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
@@ -214,7 +217,6 @@ Term binary_identity(address context,address value,Condition node,Term left_inpu
     requires nonzero(host.make_binary)
     requires nonzero(host.make_constant)
     requires nonzero(host.node)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
 {
@@ -234,7 +236,7 @@ Term binary_identity(address context,address value,Condition node,Term left_inpu
               Condition a_value=host.node(left.value);Condition b_value=host.node(right.value);
               if(a_value.kind==7&&b_value.kind==7){
                 TypeInfo info=host.type_info(ty);
-                address bits=host.bits(info.components);
+                ConstantBits bits=create_bits(info.components,host);
                 u64 i=0u64;while(i<info.components){
                     u64 x=host.broadcast_bit(a_value.constant,i);u64 y=host.broadcast_bit(b_value.constant,i);u64 folded=0u64;
                     ScalarEncoding scalar=scalar_encoding(rule.scalar);
@@ -247,7 +249,7 @@ Term binary_identity(address context,address value,Condition node,Term left_inpu
                         if(division.present==0){host.fail(context,4,node.name);host.drop_bits(bits);host.drop_type(ty);drop_term(left,host);drop_term(right,host);return failed();}
                         folded=division.bits;
                     }
-                    host.push_bit(bits,folded);i+=1u64;
+                    write_bit(bits,i,folded);i+=1u64;
                 }
                 drop_term(left,host);drop_term(right,host);return constant_term(value,ty,bits,1,host);
               }
@@ -370,7 +372,7 @@ extern "C" void drop_query_slots(address slots,SlotDrops drops) on cpu
 }
 
 extern "C" BindingNeed bind_step(address state,address slots,address context,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
@@ -386,7 +388,6 @@ extern "C" BindingNeed bind_step(address state,address slots,address context,Hos
     requires nonzero(host.member)
     requires nonzero(host.node)
     requires nonzero(host.parameter)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.variant)
@@ -439,7 +440,7 @@ void put_identity(address slots,Term value,Host host) on cpu
 }
 extern "C" IdentityNeed identity_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.binary_type)
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.broadcast_bit)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
@@ -452,7 +453,6 @@ extern "C" IdentityNeed identity_step(address state,address slots,address contex
     requires nonzero(host.make_constant)
     requires nonzero(host.make_unary)
     requires nonzero(host.node)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type)

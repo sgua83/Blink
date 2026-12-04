@@ -1,5 +1,5 @@
 //! B traverses the original conditions; World children finish outside native stepping.
-//! Result nodes, types, bits and member indices keep their original native owners.
+//! B writes the constant bits and transfers completed sequences to the original nodes.
 use super::*;
 use crate::codec::types::{Condition, condition as node};
 use std::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr};
@@ -19,6 +19,13 @@ impl Bytes {
 struct TypeResult { ty: Address, literal: u32, ok: u32 }
 #[repr(C)]
 struct Constant { ty: Address, bits: Address, count: u64 }
+#[repr(C)]
+struct ConstantBits { data: Address, count: u64 }
+impl ConstantBits {
+    unsafe fn take(self) -> Box<[MaybeUninit<Bits>]> {
+        unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(self.data.cast(), self.count as usize)) }
+    }
+}
 #[repr(C)]
 struct TypeInfo { scalar: u32, width: u32, is_array: u32, is_variant: u32, components: u64, length: u64 }
 #[repr(C)]
@@ -45,10 +52,9 @@ struct Host {
     drop_node: unsafe extern "C" fn(Address),
     drop_type: unsafe extern "C" fn(Address),
     scalar_type: unsafe extern "C" fn(u32, u64) -> Address,
-    bits: unsafe extern "C" fn(u64) -> Address,
-    push_bit: unsafe extern "C" fn(Address, u64),
-    drop_bits: unsafe extern "C" fn(Address),
-    make_constant: unsafe extern "C" fn(Address, Address, Address) -> Address,
+    allocate_bits: unsafe extern "C" fn(u64) -> Address,
+    drop_bits: unsafe extern "C" fn(ConstantBits),
+    make_constant: unsafe extern "C" fn(Address, ConstantBits, Address) -> Address,
     make_member: unsafe extern "C" fn(Address, Bytes) -> Address,
     make_unary: unsafe extern "C" fn(Bytes, Address) -> Address,
     make_binary: unsafe extern "C" fn(Bytes, Address, Address) -> Address,
@@ -216,17 +222,20 @@ unsafe extern "C" fn copy_type(value: Address) -> Address { own(unsafe { borrowe
 unsafe extern "C" fn drop_node(value: Address) { drop(unsafe { take::<OutputCondition>(value) }); }
 unsafe extern "C" fn drop_type(value: Address) { drop(unsafe { take::<Ty>(value) }); }
 unsafe extern "C" fn scalar_type(scalar: u32, count: u64) -> Address { own(Ty::vector(SCALARS[scalar as usize], count as usize)) }
-unsafe extern "C" fn bits(count: u64) -> Address { own(Vec::<Bits>::with_capacity(count as usize)) }
-unsafe extern "C" fn push_bit(value: Address, bits: u64) { unsafe { &mut *value.cast::<Vec<Bits>>() }.push(bits); }
-unsafe extern "C" fn drop_bits(value: Address) { drop(unsafe { take::<Vec<Bits>>(value) }); }
+unsafe extern "C" fn allocate_bits(count: u64) -> Address {
+    Box::into_raw(Box::<[Bits]>::new_uninit_slice(count as usize)).cast()
+}
+unsafe extern "C" fn drop_bits(bits: ConstantBits) { drop(unsafe { bits.take() }); }
 // Consumes the original result containers. Origin only borrows the source
 // constant until the newly owned result has its original GeneratedOrigin.
-unsafe extern "C" fn make_constant(ty: Address, bits: Address, origin: Address) -> Address {
+unsafe extern "C" fn make_constant(ty: Address, bits: ConstantBits, origin: Address) -> Address {
     let generated_origin = if origin.is_null() { None } else {
         let value = unsafe { borrowed::<OutputConstant>(origin) };
         value.generated_origin.clone()
     };
-    own(OutputCondition::Constant(OutputConstant { ty: unsafe { take(ty) }, bits: unsafe { take(bits) }, generated_origin }))
+    // B supplies a fully written sequence, or releases the uninitialized buffer.
+    let bits = unsafe { bits.take().assume_init() }.into_vec();
+    own(OutputCondition::Constant(OutputConstant { ty: unsafe { take(ty) }, bits, generated_origin }))
 }
 unsafe extern "C" fn make_member(base: Address, field: Bytes) -> Address {
     own(OutputCondition::Member(unsafe { Box::from_raw(base.cast()) }, unsafe { field.text() }.into()))
@@ -341,7 +350,7 @@ unsafe extern "C" fn fail(ctx: Address, kind: u32, text: Bytes) {
 }
 fn host() -> Host {
     Host { node, constant, broadcast_bit, type_info, copy_node, copy_type, drop_node, drop_type, scalar_type,
-        bits, push_bit, drop_bits, make_constant, make_member, make_unary, make_binary,
+        allocate_bits, drop_bits, make_constant, make_member, make_unary, make_binary,
         parameter, lookup, variant, member, drop_indices, unary_type, binary_type, same_type, fail }
 }
 #[repr(C)]

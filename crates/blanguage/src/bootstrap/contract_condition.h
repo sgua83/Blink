@@ -7,6 +7,7 @@ import codec.value_wire;
 struct Result {address value;u32 ok;};
 struct TypeResult {address ty;u32 literal;u32 ok;};
 struct Constant {address ty;address bits;u64 count;};
+struct ConstantBits {address data;u64 count;};
 struct TypeInfo {u32 scalar;u32 width;u32 is_array;u32 is_variant;u64 components;u64 length;};
 struct Lookup {Bytes key;u32 found;u32 constant;u32 is_public;};
 struct Variant {u32 found;u32 discriminant;};
@@ -26,10 +27,9 @@ struct Host {
     cfn<void,address> drop_node;
     cfn<void,address> drop_type;
     cfn<address,u32,u64> scalar_type;
-    cfn<address,u64> bits;
-    cfn<void,address,u64> push_bit;
-    cfn<void,address> drop_bits;
-    cfn<address,address,address,address> make_constant;
+    cfn<address,u64> allocate_bits;
+    cfn<void,ConstantBits> drop_bits;
+    cfn<address,address,ConstantBits,address> make_constant;
     cfn<address,address,Bytes> make_member;
     cfn<address,Bytes,address> make_unary;
     cfn<address,Bytes,address,address> make_binary;
@@ -72,7 +72,7 @@ extern "C" QueryCursor identity_start(address value) on cpu;
 extern "C" QueryCursor type_start(address value) on cpu;
 
 extern "C" BindingNeed bind_step(address state,address slots,address context,Host host) on cpu
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
     requires nonzero(host.copy_type)
@@ -88,14 +88,13 @@ extern "C" BindingNeed bind_step(address state,address slots,address context,Hos
     requires nonzero(host.member)
     requires nonzero(host.node)
     requires nonzero(host.parameter)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.variant);
 
 extern "C" IdentityNeed identity_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.binary_type)
-    requires nonzero(host.bits)
+    requires nonzero(host.allocate_bits)
     requires nonzero(host.broadcast_bit)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
@@ -108,7 +107,6 @@ extern "C" IdentityNeed identity_step(address state,address slots,address contex
     requires nonzero(host.make_constant)
     requires nonzero(host.make_unary)
     requires nonzero(host.node)
-    requires nonzero(host.push_bit)
     requires nonzero(host.scalar_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type);
