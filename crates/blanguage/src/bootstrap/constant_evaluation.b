@@ -86,6 +86,19 @@ bool name_is(Name name,u64 spelling,usize length) on cpu {
 extern "C" u32 declaration_type(Name name,u32 wrappers) on cpu {
  return wrappers==0&&!name_is(name,1684631414u64,4u64)&&!name_is(name,491328529774u64,5u64) ? 1 : 0;
 }
+extern "C" void emit_constant_components(Node ty, codec.ir_dataflow::Span bits, address output,
+    cfn<void,address,u32,u64> emit, Host ir) on cpu requires nonzero(emit) requires nonzero(ir.inspect) {
+    codec.ir_dataflow::Span components=ir.inspect(ty).second;
+    usize count=min(components.count,bits.count);
+    usize index=0u64;
+    while (index<count) {
+        Node component=Node(unsafe_address(address_bits(components.data)+u64(components.stride)*u64(index)),N_COMPONENT);
+        address word=unsafe_address(address_bits(bits.data)+u64(bits.stride)*u64(index));
+        emit(output,u32(ir.inspect(component).c),unsafe_position<u64>(word));
+        index+=1u64;
+    }
+}
+
 Node instruction_at(codec.ir_dataflow::Span code,usize index) on cpu {
  return Node(unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride)),0);
 }

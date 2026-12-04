@@ -178,7 +178,7 @@ bool ascii_word<const N:u32 in {3,8}>(address bytes,u64 length,read array<u8,N> 
     return true;
 }
 
-Literal decimal_float(address bytes,u64 length,LiteralKind kind) on cpu {
+Literal decimal_float(address bytes,u64 length,BuiltinScalar kind) on cpu {
     u64 start=0u64;
     bool negative=false;
     if (length!=0u64 && (byte(bytes,0u64)==43 || byte(bytes,0u64)==45)) {
@@ -194,10 +194,10 @@ Literal decimal_float(address bytes,u64 length,LiteralKind kind) on cpu {
     for (index in 0..788) { storage[index]=u8(0); }
     Decimal value=Decimal(address_of(storage),0,i32(0),false);
     if (!scan_decimal(bytes,length,start,value)) { return Literal(0u64,kind,LiteralError::Float); }
-    u32 precision=kind==LiteralKind::F64 ? 53 : 24;
-    i32 minimum=kind==LiteralKind::F64 ? -1022 : -126;
-    i32 infinity=kind==LiteralKind::F64 ? i32(2047) : i32(255);
-    u64 sign=negative ? 1u64<<u64(kind==LiteralKind::F64 ? 63 : 31) : 0u64;
+    u32 precision=kind==BuiltinScalar::F64 ? 53 : 24;
+    i32 minimum=kind==BuiltinScalar::F64 ? -1022 : -126;
+    i32 infinity=kind==BuiltinScalar::F64 ? i32(2047) : i32(255);
+    u64 sign=negative ? 1u64<<u64(kind==BuiltinScalar::F64 ? 63 : 31) : 0u64;
     if (value.count==0 || value.point < -324) { return Literal(sign,kind,LiteralError::None); }
     if (value.point>=310) { return Literal(0u64,kind,LiteralError::NonFinite); }
     i32 exponent=i32(0);
@@ -237,8 +237,8 @@ Literal decimal_float(address bytes,u64 length,LiteralKind kind) on cpu {
     return Literal(sign | (u64(power)<<u64(precision-1)) | (mantissa&(hidden-1u64)),kind,LiteralError::None);
 }
 
-Literal unsigned_literal(address bytes,u64 length,LiteralKind kind) on cpu {
-    u64 maximum=kind==LiteralKind::U64 ? 18446744073709551615u64 : 4294967295u64;
+Literal unsigned_literal(address bytes,u64 length,BuiltinScalar kind) on cpu {
+    u64 maximum=kind==BuiltinScalar::U64 ? 18446744073709551615u64 : 4294967295u64;
     ParsedNumber value;
     if (length>=2u64 && byte(bytes,0u64)==48 && byte(bytes,1u64)==120) {
         value=hexadecimal_number(offset(bytes,2u64),length-2u64,maximum);
@@ -250,10 +250,10 @@ Literal positive_literal(address bytes,u64 length) on cpu {
     bool hex=length>=2u64 && byte(bytes,0u64)==48 && byte(bytes,1u64)==120;
     if (length>=3u64) {
         if (!hex && byte(bytes,length-3u64)==102 && byte(bytes,length-2u64)==54 && byte(bytes,length-1u64)==52) {
-            return decimal_float(bytes,length-3u64,LiteralKind::F64);
+            return decimal_float(bytes,length-3u64,BuiltinScalar::F64);
         }
         if (byte(bytes,length-3u64)==117 && byte(bytes,length-2u64)==54 && byte(bytes,length-1u64)==52) {
-            return unsigned_literal(bytes,length-3u64,LiteralKind::U64);
+            return unsigned_literal(bytes,length-3u64,BuiltinScalar::U64);
         }
     }
     bool floating=length!=0u64 && byte(bytes,length-1u64)==102;
@@ -266,22 +266,22 @@ Literal positive_literal(address bytes,u64 length) on cpu {
     u64 end=length;
     if (!hex && floating) {
         while (end!=0u64 && byte(bytes,end-1u64)==102) { end-=1u64; }
-        return decimal_float(bytes,end,LiteralKind::F32);
+        return decimal_float(bytes,end,BuiltinScalar::F32);
     }
     while (end!=0u64 && byte(bytes,end-1u64)==117) { end-=1u64; }
-    return unsigned_literal(bytes,end,LiteralKind::U32);
+    return unsigned_literal(bytes,end,BuiltinScalar::U32);
 }
 
 extern "C" Literal decode(address bytes,u64 length,bool negative) on cpu {
     Literal value=positive_literal(bytes,length);
     if (value.error!=LiteralError::None || !negative) { return value; }
-    if (value.kind==LiteralKind::F32) { return Literal(value.bits^2147483648u64,value.kind,LiteralError::None); }
-    if (value.kind==LiteralKind::F64) { return Literal(value.bits^9223372036854775808u64,value.kind,LiteralError::None); }
-    if (value.kind==LiteralKind::U32 && value.bits<=2147483648u64) {
-        return Literal((0u64-value.bits)&4294967295u64,LiteralKind::I32,LiteralError::None);
+    if (value.kind==BuiltinScalar::F32) { return Literal(value.bits^2147483648u64,value.kind,LiteralError::None); }
+    if (value.kind==BuiltinScalar::F64) { return Literal(value.bits^9223372036854775808u64,value.kind,LiteralError::None); }
+    if (value.kind==BuiltinScalar::U32 && value.bits<=2147483648u64) {
+        return Literal((0u64-value.bits)&4294967295u64,BuiltinScalar::I32,LiteralError::None);
     }
-    if (value.kind==LiteralKind::U64 && value.bits<=9223372036854775808u64) {
-        return Literal(0u64-value.bits,LiteralKind::I64,LiteralError::None);
+    if (value.kind==BuiltinScalar::U64 && value.bits<=9223372036854775808u64) {
+        return Literal(0u64-value.bits,BuiltinScalar::I64,LiteralError::None);
     }
     return Literal(0u64,value.kind,LiteralError::NegativeRange);
 }

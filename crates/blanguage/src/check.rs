@@ -10,6 +10,7 @@ mod collective;
 mod bounds;
 pub(crate) use bounds::{Proof, clear_ordered_tree};
 use external::callback;
+#[path = "check/constant/model.rs"]
 mod constant;
 mod source_call;
 mod call_arguments;
@@ -33,7 +34,6 @@ mod flow;
 mod operators;
 use operators::{atomic, matrix, records, results};
 use function_inputs::texture;
-mod numeric_literal;
 mod owned_records;
 #[path = "check/user_owned/cleanup.rs"]
 mod user_owned;
@@ -1970,8 +1970,32 @@ async fn finish_checked_function(
         functions: b.functions,
     }))
 }
+#[repr(u32)]
+enum LiteralError { None, Integer, Float, NonFinite, NegativeRange }
+#[repr(C)]
+struct SourceLiteral { bits: Bits, scalar: u32, error: LiteralError }
+unsafe extern "C" {
+    #[link_name = "bootstrap.numeric_literal::decode"]
+    fn decode_literal(bytes: *const u8, length: u64, negative: u32) -> SourceLiteral;
+}
+fn read_literal(source: &Source, span: Span, text: &str, negative: bool) -> Result<(Ty, Bits)> {
+    let value = unsafe { decode_literal(text.as_ptr(), text.len() as u64, u32::from(negative)) };
+    finish_literal(source, span, text, value)
+}
+
+fn finish_literal(source: &Source, span: Span, text: &str, value: SourceLiteral) -> Result<(Ty, Bits)> {
+    let scalar = operators::SCALARS[value.scalar as usize];
+    match value.error {
+        LiteralError::None => Ok((Ty::scalar(scalar), value.bits)),
+        LiteralError::Integer => source.fail(span, "B123", format!("非法 {} 常量 {text}", scalar.name())),
+        LiteralError::Float => source.fail(span, "B121", format!("非法 {} 常量 {text}", scalar.name())),
+        LiteralError::NonFinite => source.fail(span, "B122", format!("浮点常量超出有限 {} 范围", scalar.name())),
+        LiteralError::NegativeRange => source.fail(span, "B180", "负整数字面量超出其有符号类型范围"),
+    }
+}
+
 fn number(source: &Source, span: Span, n: &str) -> Result<(Ty, Bits)> {
-    numeric_literal::number(source, span, n, false)
+    read_literal(source, span, n, false)
 }
 // 原检查事实只保持到该Call的真实失败出口，不进入资源ABI或执行映像。
 #[derive(Clone)]
@@ -2832,7 +2856,7 @@ impl<'a> Builder<'a> {
         }}
     }
     fn negative_number(&mut self, literal: &str, span: Span) -> Result<Value> {
-        let (ty, bits) = numeric_literal::number(self.scope.source(), span, literal, true)?;
+        let (ty, bits) = read_literal(self.scope.source(), span, literal, true)?;
         let scalar = ty.components[0].0;
         let mut value = self.constant_value(ty, vec![bits], None);
         value.literal = scalar.size() == 4;

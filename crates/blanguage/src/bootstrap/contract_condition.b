@@ -23,11 +23,6 @@ bool comparison(Bytes op) on cpu {
     return text_is(op,61,61,2u64)||text_is(op,33,61,2u64)||text_is(op,60,0,1u64)
         ||text_is(op,62,0,1u64)||text_is(op,60,61,2u64)||text_is(op,62,61,2u64);
 }
-u32 literal_scalar(LiteralKind kind) on cpu {
-    if(kind==LiteralKind::F32){return 0;}if(kind==LiteralKind::F64){return 6;}
-    if(kind==LiteralKind::U32){return 1;}if(kind==LiteralKind::U64){return 4;}
-    if(kind==LiteralKind::I32){return 2;}return 5;
-}
 Term failed() on cpu {return Term(nil(),nil(),nil(),0,0);}
 TypeResult failed_type() on cpu {return TypeResult(nil(),0,0);}
 void drop_term(Term term,Host host) on cpu
@@ -64,7 +59,7 @@ Literal number_value(address context,Bytes text,bool negative,Host host) on cpu
     requires nonzero(host.fail)
 {
     Literal decoded=decode(text.data,text.count,negative);
-    u32 scalar=literal_scalar(decoded.kind);
+    u32 scalar=u32(decoded.kind);
     if(decoded.error!=LiteralError::None){
         host.fail(context,100+u32(decoded.error)*16+scalar,text);
     }
@@ -75,7 +70,7 @@ TypeResult number_type(address context,Bytes text,bool negative,Host host) on cp
     requires nonzero(host.scalar_type)
 {
     Literal decoded=number_value(context,text,negative,host);if(decoded.error!=LiteralError::None){return failed_type();}
-    u32 scalar=literal_scalar(decoded.kind);return TypeResult(host.scalar_type(scalar,1u64),scalar_storage_bits(scalar)==32 ? 1 : 0,1);
+    u32 scalar=u32(decoded.kind);return TypeResult(host.scalar_type(scalar,1u64),scalar_storage_bits(scalar)==32 ? 1 : 0,1);
 }
 Term number_term(address context,address original,Bytes text,bool negative,Host host) on cpu
     requires nonzero(host.allocate_bits)
@@ -85,7 +80,7 @@ Term number_term(address context,address original,Bytes text,bool negative,Host 
     requires nonzero(host.scalar_type)
 {
     Literal decoded=number_value(context,text,negative,host);if(decoded.error!=LiteralError::None){return failed();}
-    u32 scalar=literal_scalar(decoded.kind);
+    u32 scalar=u32(decoded.kind);
     return scalar_term(original,scalar,decoded.bits,scalar_storage_bits(scalar)==32 ? 1 : 0,host);
 }
 Term cast_term(Term term,u32 scalar,Host host) on cpu

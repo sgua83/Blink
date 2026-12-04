@@ -1,4 +1,5 @@
 module bootstrap.ownership_projection;
+import codec.builtin_type;
 
 address at(address base,u64 offset) on cpu {return unsafe_address(address_bits(base)+offset);}
 ExprNode expression(Source source,ExprRef reference) on cpu {return unsafe_position<ExprNode>(at(source.nodes,reference.offset));}
@@ -49,7 +50,7 @@ extern "C" LoopIndexSelection loop_index(Source source, bool preserve_value, Loo
             if (decoded.error != LiteralError::None) {
                 return LoopIndexSelection::Invalid(LoopIndexLiteral(value, decoded));
             }
-            if (decoded.kind == LiteralKind::U32) { return LoopIndexSelection::Constant(u32(decoded.bits)); }
+            if (decoded.kind == BuiltinScalar::U32) { return LoopIndexSelection::Constant(u32(decoded.bits)); }
             return LoopIndexSelection::Missing();
         }
         ExprKind::Name(value) {

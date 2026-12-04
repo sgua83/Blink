@@ -55,7 +55,7 @@ enum LoopIndexWrite {
 #[repr(C)]
 struct LoopIndexLiteral {
     token: Text,
-    literal: numeric_literal::Literal,
+    literal: SourceLiteral,
 }
 
 #[repr(C, u32)]
@@ -444,7 +444,7 @@ impl Builder<'_> {
         Ok(match (selected, query.binding) {
             (LoopIndexSelection::Constant(value), _) => Some(constant(Bits::from(value))),
             (LoopIndexSelection::Invalid(invalid), _) => {
-                return numeric_literal::finish(self.scope.source(), index.span(),
+                return finish_literal(self.scope.source(), index.span(),
                     index.source_view().text(invalid.token), invalid.literal)
                     .map(|(_, value)| Some(constant(value)));
             }

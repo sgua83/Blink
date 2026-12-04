@@ -16,6 +16,9 @@ extern "C" DependencyEntry enter_dependency(address path, DependencyKey key,
 extern "C" void leave_dependency(address path) on cpu;
 extern "C" void release_dependencies(address path) on cpu;
 
+extern "C" void emit_constant_components(Node ty, codec.ir_dataflow::Span bits, address output,
+    cfn<void,address,u32,u64> emit, Host ir) on cpu requires nonzero(emit) requires nonzero(ir.inspect);
+
 // Borrowed original names and generated-source identities, not another syntax
 // tree or source registry. All fields live through this synchronous operation.
 struct Name {address data;usize count;};
