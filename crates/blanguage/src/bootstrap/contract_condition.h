@@ -136,18 +136,22 @@ extern "C" u32 path_fields(address value,address stop,PathMode mode,address cont
     requires nonzero(inspect) requires nonzero(layout) requires nonzero(field);
 extern "C" u32 output_root(Bytes value,Bytes name) on cpu;
 
-struct LowerFrame {address value;u32 phase;};
+enum LowerPhase:u32 { Enter=0; Resume=1; Unary=2; Left=3; Right=4; };
+struct LowerFrame {address value;LowerPhase phase;};
+struct LowerStack {address frames;u64 count;u64 capacity;};
 enum LowerOperation:u32 { Number=0; Boolean=1; U32=2; Constant=3; Negative=4; SaveLeft=5; Unary=6; Binary=7; Bound=8; };
 enum LowerNeed:u32 { End=0; Path=1; Logical=2; };
 struct LowerRequest {LowerNeed need;address value;Bytes operation;};
 struct LowerHost {
     cfn<Condition,address> inspect;
-    cfn<LowerFrame,address> frame;
-    cfn<void,address,address> enter;
-    cfn<void,address,u32> phase;
-    cfn<u32,address> leave;
-    cfn<u32,address,LowerOperation,Condition> emit;
+    cfn<address,address,u64> reserve;
+    cfn<void,address> drop_left;
+    cfn<u32,address,address,LowerOperation,Condition> emit;
+    address storage;
+    u64 stride;
 };
-extern "C" LowerRequest lower_advance(address state,u32 value,LowerHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.frame) requires nonzero(host.enter)
-    requires nonzero(host.phase) requires nonzero(host.leave) requires nonzero(host.emit);
+extern "C" LowerRequest lower_advance(address stack,address context,address root,u32 value,LowerHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.reserve) requires nonzero(host.drop_left)
+    requires nonzero(host.emit);
+extern "C" void lower_drop(address stack,u64 stride,cfn<void,address> drop_left) on cpu
+    requires nonzero(drop_left);

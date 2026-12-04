@@ -2,7 +2,7 @@
 //! Result nodes, types, bits and member indices keep their original native owners.
 use super::*;
 use crate::codec::types::{Condition, condition as node};
-use std::{ffi::c_void, marker::PhantomData, ptr};
+use std::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr};
 type Address = *mut c_void;
 
 #[repr(C)]
@@ -522,6 +522,10 @@ async fn path(
 #[derive(Clone, Copy)]
 struct LowerFrame { value: Address, phase: u32 }
 
+#[repr(C)]
+#[derive(Default)]
+struct LowerStack { frames: Address, count: u64, capacity: u64 }
+
 #[repr(u32)]
 enum LowerOperation { Number, Boolean, U32, Constant, Negative, SaveLeft, Unary, Binary, Bound }
 
@@ -534,62 +538,79 @@ struct LowerRequest { need: LowerNeed, value: Address, operation: Bytes }
 #[repr(C)]
 struct LowerHost {
     inspect: unsafe extern "C" fn(*const c_void) -> Condition,
-    frame: unsafe extern "C" fn(Address) -> LowerFrame,
-    enter: unsafe extern "C" fn(Address, Address),
-    phase: unsafe extern "C" fn(Address, u32),
-    leave: unsafe extern "C" fn(Address) -> u32,
-    emit: unsafe extern "C" fn(Address, LowerOperation, Condition) -> u32,
+    reserve: unsafe extern "C" fn(Address, u64) -> Address,
+    drop_left: unsafe extern "C" fn(Address),
+    emit: unsafe extern "C" fn(Address, Address, LowerOperation, Condition) -> u32,
+    storage: Address,
+    stride: u64,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::lower_advance"]
-    fn lower_advance(state: Address, value: u32, host: LowerHost) -> LowerRequest;
+    fn lower_advance(stack: &mut LowerStack, context: Address, root: Address, value: u32, host: LowerHost) -> LowerRequest;
+    #[link_name = "bootstrap.contract_condition::lower_drop"]
+    fn lower_drop(stack: &mut LowerStack, stride: u64, drop_left: unsafe extern "C" fn(Address));
 }
 
+#[repr(C)]
 struct OperandFrame {
     frame: LowerFrame,
-    left: Option<Value>,
+    left: MaybeUninit<Value>,
+}
+
+// B owns the frame count and knows which saved operands are live. Rust
+// allocates the backing slots with Value's alignment and drops live Values
+// when B releases them.
+#[derive(Default)]
+struct LowerFrames {
+    stack: LowerStack,
+    storage: Vec<MaybeUninit<OperandFrame>>,
+}
+
+impl LowerFrames {
+    const STRIDE: u64 = size_of::<OperandFrame>() as u64;
+
+    unsafe extern "C" fn reserve(storage: Address, count: u64) -> Address {
+        let slots = unsafe { &mut *storage.cast::<Vec<MaybeUninit<OperandFrame>>>() };
+        slots.resize_with(count as usize, MaybeUninit::uninit);
+        slots.as_mut_ptr().cast()
+    }
+
+    unsafe extern "C" fn drop_left(frame: Address) {
+        unsafe { (*frame.cast::<OperandFrame>()).left.assume_init_drop() };
+    }
+}
+
+impl Drop for LowerFrames {
+    fn drop(&mut self) {
+        unsafe { lower_drop(&mut self.stack, Self::STRIDE, Self::drop_left) };
+    }
 }
 
 struct Lowering<'a, 'w> {
     builder: &'a mut Builder<'w>,
     span: Span,
-    frames: Vec<OperandFrame>,
     current: Option<Value>,
     error: Option<Diagnostic>,
 }
 
 impl Lowering<'_, '_> {
-    fn advance(&mut self) -> LowerRequest {
-        unsafe extern "C" fn frame(ctx: Address) -> LowerFrame {
-            unsafe { &*ctx.cast::<Lowering<'_, '_>>() }.frames.last().unwrap().frame
-        }
-        unsafe extern "C" fn enter(ctx: Address, value: Address) {
-            unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() }.frames.push(OperandFrame {
-                frame: LowerFrame { value, phase: 0 }, left: None,
-            });
-        }
-        unsafe extern "C" fn phase(ctx: Address, phase: u32) {
-            unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() }.frames.last_mut().unwrap().frame.phase = phase;
-        }
-        unsafe extern "C" fn leave(ctx: Address) -> u32 {
+    fn advance(&mut self, frames: &mut LowerFrames, condition: &OutputCondition) -> LowerRequest {
+        unsafe extern "C" fn emit(ctx: Address, frame: Address, operation: LowerOperation, node: Condition) -> u32 {
             let state = unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() };
-            state.frames.pop();
-            u32::from(!state.frames.is_empty())
-        }
-        unsafe extern "C" fn emit(ctx: Address, operation: LowerOperation, node: Condition) -> u32 {
-            let state = unsafe { &mut *ctx.cast::<Lowering<'_, '_>>() };
-            match state.emit(operation, node) {
+            let left = unsafe { &mut (*frame.cast::<OperandFrame>()).left };
+            match state.emit(left, operation, node) {
                 Ok(()) => if state.current.is_some() { 2 } else { 1 },
                 Err(err) => { state.error = Some(err); 0 }
             }
         }
         let value = if self.current.is_some() { 2 } else { 1 };
-        unsafe { lower_advance(ptr::from_mut(self).cast(), value,
-            LowerHost { inspect: node, frame, enter, phase, leave, emit }) }
+        unsafe { lower_advance(&mut frames.stack, ptr::from_mut(self).cast(), address(condition), value,
+            LowerHost { inspect: node, reserve: LowerFrames::reserve, drop_left: LowerFrames::drop_left,
+                emit, storage: ptr::from_mut(&mut frames.storage).cast(), stride: LowerFrames::STRIDE }) }
     }
 
-    fn emit(&mut self, operation: LowerOperation, node: Condition) -> Result<()> {
+    fn emit(&mut self, left: &mut MaybeUninit<Value>, operation: LowerOperation, node: Condition) -> Result<()> {
         let builder = &mut self.builder;
         let span = self.span;
         let current = &mut self.current;
@@ -603,12 +624,12 @@ impl Lowering<'_, '_> {
             }
             LowerOperation::Negative => Some(builder.negative_number(unsafe { node.name.as_str() }, span)?),
             LowerOperation::SaveLeft => {
-                self.frames.last_mut().unwrap().left = current.take();
+                left.write(current.take().unwrap());
                 None
             }
             LowerOperation::Unary => Some(builder.unary_value(unsafe { node.name.as_str() }, current.take().unwrap(), span)?),
             LowerOperation::Binary => {
-                let left = self.frames.last_mut().unwrap().left.take().unwrap();
+                let left = unsafe { left.assume_init_read() };
                 Some(builder.binary(unsafe { node.name.as_str() }, left, current.take().unwrap(), span, None)?)
             }
             LowerOperation::Bound => {
@@ -625,14 +646,10 @@ pub(super) async fn lower(
     inputs: &BTreeMap<String, Value>, returned: Option<&Value>, span: Span,
 ) -> Result<Option<Value>> {
     let world = builder.world;
-    let mut state = Lowering {
-        builder, span, frames: vec![OperandFrame {
-            frame: LowerFrame { value: address(condition), phase: 0 }, left: None,
-        }],
-        current: None, error: None,
-    };
+    let mut state = Lowering { builder, span, current: None, error: None };
+    let mut frames = LowerFrames::default();
     loop {
-        let request = state.advance();
+        let request = state.advance(&mut frames, condition);
         if let Some(error) = state.error.take() { return Err(error); }
         match request.need {
             LowerNeed::End => return Ok(state.current),

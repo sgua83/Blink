@@ -647,54 +647,85 @@ extern "C" u32 output_root(Bytes value,Bytes name) on cpu {
     return u32(i==value.count || u32(unsafe_position<u8>(unsafe_address(address_bits(value.data)+i)))==46);
 }
 
-extern "C" LowerRequest lower_advance(address state,u32 value,LowerHost host) on cpu
-    requires nonzero(host.inspect) requires nonzero(host.frame) requires nonzero(host.enter)
-    requires nonzero(host.phase) requires nonzero(host.leave) requires nonzero(host.emit)
+void lower_push(address stack,address value,LowerHost host) on cpu requires nonzero(host.reserve) {
+    let frames = unsafe_position<LowerStack>(stack);
+    if (frames.count == frames.capacity) {
+        u64 capacity = frames.capacity == 0u64 ? 1u64 : frames.capacity * 2u64;
+        unsafe_position<LowerStack>(stack).frames = host.reserve(host.storage,capacity);
+        unsafe_position<LowerStack>(stack).capacity = capacity;
+    }
+    let slot = working_slot(unsafe_position<LowerStack>(stack).frames,frames.count * host.stride);
+    unsafe_position<LowerFrame>(slot) = LowerFrame(value,LowerPhase::Enter);
+    unsafe_position<LowerStack>(stack).count = frames.count + 1u64;
+}
+
+extern "C" void lower_drop(address stack,u64 stride,cfn<void,address> drop_left) on cpu
+    requires nonzero(drop_left)
+{
+    let frames = unsafe_position<LowerStack>(stack);
+    u64 index=0u64;
+    while (index < frames.count) {
+        let slot = working_slot(frames.frames,index * stride);
+        if (unsafe_position<LowerFrame>(slot).phase == LowerPhase::Right) { drop_left(slot); }
+        index+=1u64;
+    }
+    unsafe_position<LowerStack>(stack).count = 0u64;
+}
+
+extern "C" LowerRequest lower_advance(address stack,address context,address root,u32 value,LowerHost host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.reserve) requires nonzero(host.drop_left)
+    requires nonzero(host.emit)
 {
     LowerRequest end=LowerRequest(LowerNeed::End,nil(),Bytes(nil(),0u64));
     u32 result=value;
+    if (unsafe_position<LowerStack>(stack).count == 0u64) { lower_push(stack,root,host); }
     while(true) {
-        LowerFrame frame=host.frame(state);
+        let frames = unsafe_position<LowerStack>(stack);
+        let slot = working_slot(frames.frames,(frames.count - 1u64) * host.stride);
+        LowerFrame frame=unsafe_position<LowerFrame>(slot);
         Condition node=host.inspect(frame.value);
-        if(frame.phase==0) {
+        if(frame.phase==LowerPhase::Enter) {
             if(node.kind==0 || node.kind==3) {
-                host.phase(state,1);
+                unsafe_position<LowerFrame>(slot).phase=LowerPhase::Resume;
                 return LowerRequest(LowerNeed::Path,frame.value,Bytes(nil(),0u64));
             }
             if(node.kind==4) {
                 Condition child=host.inspect(node.a);
                 if(text_is(node.name,45,0,1u64) && child.kind==1) {
-                    result=host.emit(state,LowerOperation::Negative,child);
+                    result=host.emit(context,slot,LowerOperation::Negative,child);
                 } else {
-                    host.phase(state,2);
-                    host.enter(state,node.a);
+                    unsafe_position<LowerFrame>(slot).phase=LowerPhase::Unary;
+                    lower_push(stack,node.a,host);
                     continue;
                 }
             } else if(node.kind==5){
-                host.phase(state,3);
-                host.enter(state,node.a);
+                unsafe_position<LowerFrame>(slot).phase=LowerPhase::Left;
+                lower_push(stack,node.a,host);
                 continue;
-            } else if(node.kind==1){result=host.emit(state,LowerOperation::Number,node);}
-            else if(node.kind==2){result=host.emit(state,LowerOperation::Boolean,node);}
-            else if(node.kind==6){result=host.emit(state,LowerOperation::U32,node);}
-            else {result=host.emit(state,LowerOperation::Constant,node);}
-        } else if(frame.phase==2 && result==2) {
-            result=host.emit(state,LowerOperation::Unary,node);
-        } else if(frame.phase==3 && result==2) {
+            } else if(node.kind==1){result=host.emit(context,slot,LowerOperation::Number,node);}
+            else if(node.kind==2){result=host.emit(context,slot,LowerOperation::Boolean,node);}
+            else if(node.kind==6){result=host.emit(context,slot,LowerOperation::U32,node);}
+            else {result=host.emit(context,slot,LowerOperation::Constant,node);}
+        } else if(frame.phase==LowerPhase::Unary && result==2) {
+            result=host.emit(context,slot,LowerOperation::Unary,node);
+        } else if(frame.phase==LowerPhase::Left && result==2) {
             if(logical(node.name)) {
-                host.phase(state,1);
+                unsafe_position<LowerFrame>(slot).phase=LowerPhase::Resume;
                 return LowerRequest(LowerNeed::Logical,node.b,node.name);
             }
-            host.emit(state,LowerOperation::SaveLeft,node);
-            host.phase(state,4);
-            host.enter(state,node.b);
+            host.emit(context,slot,LowerOperation::SaveLeft,node);
+            unsafe_position<LowerFrame>(slot).phase=LowerPhase::Right;
+            lower_push(stack,node.b,host);
             continue;
-        } else if(frame.phase==4 && result==2) {
-            result=host.emit(state,LowerOperation::Binary,node);
+        } else if(frame.phase==LowerPhase::Right) {
+            unsafe_position<LowerFrame>(slot).phase=LowerPhase::Resume;
+            if(result==2){result=host.emit(context,slot,LowerOperation::Binary,node);}
+            else{host.drop_left(slot);}
         }
 
         if(result==0){return end;}
-        if(result==2){host.emit(state,LowerOperation::Bound,node);}
-        if(host.leave(state)==0){return end;}
+        if(result==2){host.emit(context,slot,LowerOperation::Bound,node);}
+        unsafe_position<LowerStack>(stack).count=frames.count-1u64;
+        if(frames.count==1u64){return end;}
     }
 }
