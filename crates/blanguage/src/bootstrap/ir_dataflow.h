@@ -10,7 +10,6 @@ enum SubgroupOperation:u32 {
     Sum=13; ExclusiveSum=14; Min=15; Max=16; BitAnd=17; BitOr=18; BitXor=19;
     ExclusiveBitAnd=20; ExclusiveBitOr=21; ExclusiveBitXor=22;
 };
-Node node_at(Span span,usize index,u32 kind) on cpu;
 
 struct TileKey { u64 storage; u64 owner; u32 byte; };
 struct TileUse { TileKey key; i64 end; u32 read_mask; };
@@ -438,44 +437,6 @@ extern "C" void tile_input_words(Span tiles,Host host,Span uses,address output,
  cfn<void,address,TileInputFragment> emit) on cpu
  requires nonzero(host.inspect) requires nonzero(emit);
 
-// Ordinary stages borrow their full code in the first span. Prepared collectives
-// borrow the invariant, identity, project, and combine spans in emission order.
-struct ShaderInstructions { array<Span,4> parts; };
-
-// The bits select the stored low word and, for a wide value, the stored high word.
-struct ShaderSubgroups {
- SubgroupFlags capabilities; u32 builtins; u32 maximal_reconvergence;
-};
-struct ShaderCodeRequirements {
- ShaderSubgroups subgroups; u32 atomic64; u32 float_preserve;
-};
-extern "C" ShaderCodeRequirements shader_code_requirements(
- Node operation,ShaderInstructions code,Span registers,u32 requested,bool subgroups,Host host) on cpu
- requires nonzero(host.inspect);
-
-struct ShaderRayQueries { Span rows; u32 position_fetch; };
-extern "C" ShaderRayQueries shader_ray_queries(RayCode code,Host source) on cpu
- requires nonzero(source.inspect);
-extern "C" void release_ray_queries(address rows) on cpu;
-
-struct NumericRequirements { u32 float64; u32 integer8; u32 integer16; };
-enum ProgramQuery : u32 { Requirements=0; Image=1; Shader=2; };
-struct ProgramRequirements {
- SubgroupFlags subgroup; u32 atomic64; u32 float_preserve; u32 maximal_reconvergence;
- NumericRequirements numeric; u32 sorting; ExecutionBuffers buffers;
-};
-struct RequirementHost {
- Host registers;
- cfn<void,address,address,cfn<void,address,u32>> locals;
-};
-extern "C" ProgramRequirements program_requirements(
- Span stages,Span buffers,Span uniforms,u32 requested,ProgramQuery query,RequirementHost host) on cpu
- requires nonzero(host.registers.inspect) requires nonzero(host.locals);
-
-
-// The original program's buffers and type storage are borrowed synchronously.
-extern "C" u32 shader_pages_fit(Span buffers,u32 bytes,Host host) on cpu requires nonzero(host.inspect);
-
 // The host lends or moves whole instructions. The scheduler owns their order.
 // B reports whether the original block was materialized and writes each output phase end.
 struct ReadPhases { Span ends; usize instructions; usize registers; };
@@ -504,48 +465,6 @@ extern "C" bool place_read_block(address input,address pending,Span original,add
  requires nonzero(host.ir.inspect) requires nonzero(host.math_outgoing)
  requires nonzero(host.next) requires nonzero(host.sample) requires nonzero(host.children)
  requires nonzero(host.save) requires nonzero(host.queued) requires nonzero(host.emit) requires nonzero(host.append) requires nonzero(host.materialize_prefix);
-
-enum CpuRangePass:u32 { Reduce=0; ReduceTail=1; Scan=2; ScanPrefix=3; ScanAdd=4;
- SegmentReduce=5; SegmentPrefix=6; SegmentFinish=7; };
-enum CpuRangeType:u32 { U32=0; Bool=1; Value=2; };
-enum CpuRangeOp:u32 { Index=0; Constant=1; Load=2; Store=3; LocalLoad=4; LocalStore=5;
- Add=6; Subtract=7; Equal=8; Or=9; Uniform=10; Break=11; };
-
-struct CpuRangePlan {
- u32 project; u32 identity; u32 apply; u32 finish; u32 packed; u32 prefix; u32 publish;
- u32 payload_bytes; usize summary_words; usize summary_extra; usize buffer_count;
-};
-// Each borrowed address names one distinct original instruction container.
-struct CpuRangeBlocks { address body; address yes; address no; address project; address combine; };
-struct CpuRangeInput {
- CpuRangePass pass; u32 has_head; u32 head_word; u32 counted;
- usize source; usize target; usize temporary; usize count_binding; u32 count_word;
- u32 source_word; u32 target_word; usize local_end;
- Span values; Span source_values;
- Span initial; Span left; Span source_registers; Span projected; Span result;
- CpuRangeBlocks blocks;
-};
-struct CpuRangeBody {
- array<usize,2> ends; usize carry; u32 break_on_head;
-};
-struct CpuRangeHost {
- Host ir;
- cfn<usize,address,CpuRangeType,usize> reg;
- cfn<void,address,CpuRangeType,usize> local;
- cfn<void,address,address,CpuRangeOp,usize,usize,usize,u32> put;
- cfn<void,address,address> move_block;
- cfn<void,address,usize,address,address> branch;
- cfn<usize,address> ensures memory(read) size;
- cfn<void,address,usize,bool> keep_slot;
-};
-extern "C" CpuRangePlan cpu_range_plan(CpuRangePass pass,u32 value_bytes,u32 has_head,u32 counted,usize buffers) on cpu;
-extern "C" CpuRangeBody cpu_range_body(CpuRangeInput input,CpuRangePlan plan,address context,CpuRangeHost host) on cpu
- requires nonzero(host.ir.inspect)
- requires nonzero(host.reg) requires nonzero(host.local) requires nonzero(host.put)
- requires nonzero(host.move_block) requires nonzero(host.branch) requires nonzero(host.size)
- requires nonzero(host.keep_slot);
-
-
 
 // SDK resource calls borrow the checked IR and its original resource directory.
 // Rust holds the code and type containers until each synchronous lowering returns.

@@ -854,7 +854,7 @@ mod compiler {
         float_preserve: u32,
     }
     unsafe extern "C" {
-        #[link_name = "bootstrap.ir_dataflow::shader_code_requirements"]
+        #[link_name = "bootstrap.shader_requirements::shader_code_requirements"]
         fn b_shader_code_requirements(operation: Node, code: ShaderInstructions, registers: Span, requested: u32,
             subgroups: bool, host: Host) -> ShaderCodeRequirements;
     }
@@ -874,9 +874,9 @@ mod compiler {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ir_dataflow::shader_ray_queries"]
+        #[link_name = "bootstrap.shader_requirements::shader_ray_queries"]
         fn b_shader_ray_queries(code: ShaderInstructions, source: Host) -> ShaderRayQueries;
-        #[link_name = "bootstrap.ir_dataflow::release_ray_queries"]
+        #[link_name = "bootstrap.shader_requirements::release_ray_queries"]
         fn b_release_ray_queries(rows: *const c_void);
     }
 
@@ -920,7 +920,7 @@ mod compiler {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ir_dataflow::program_requirements"]
+        #[link_name = "bootstrap.shader_requirements::program_requirements"]
         fn b_program_requirements(stages: Span, buffers: Span, uniforms: Span,
             requested: u32, query: ProgramQuery, host: RequirementHost) -> ProgramRequirements;
     }
@@ -969,7 +969,7 @@ mod compiler {
     fn atomic64_flags(flags: u32) -> (bool, bool) { (flags & 1 != 0, flags & 2 != 0) }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ir_dataflow::shader_pages_fit"]
+        #[link_name = "bootstrap.shader_requirements::shader_pages_fit"]
         fn b_shader_pages_fit(buffers: Span, bytes: u32, host: Host) -> u32;
     }
 

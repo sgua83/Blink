@@ -53,6 +53,8 @@ const u32 N_TILE_AT=44;const u32 N_SCALAR_AT=45;
 const u32 N_LENGTH_BUFFER=46;const u32 N_LENGTH_RELATION=47;
 struct SpanIndex { Span values; usize index; };
 
+usize word_at(Span span,usize index) on cpu;
+Node node_at(Span span,usize index,u32 kind) on cpu;
 u32 register_scalar(Span registers, usize index, Host host) on cpu requires nonzero(host.inspect);
 
 extern "C" u32 texture_binding_elements(Node texture, Host host) on cpu requires nonzero(host.inspect);

@@ -109,9 +109,9 @@ struct RangeHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::cpu_range_plan"]
+    #[link_name = "bootstrap.cpu_range::cpu_range_plan"]
     fn cpu_range_plan(pass: Pass, value_bytes: u32, has_head: u32, counted: u32, buffers: usize) -> RangePlan;
-    #[link_name = "bootstrap.ir_dataflow::cpu_range_body"]
+    #[link_name = "bootstrap.cpu_range::cpu_range_body"]
     fn cpu_range_body(input: RangeInput, plan: RangePlan, context: *mut c_void,
         host: RangeHost) -> RangeBody;
     #[link_name = "bootstrap.private_liveness::private_range_live"]

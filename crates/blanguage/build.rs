@@ -245,6 +245,9 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "coff_write" => &["bindings", "coff_format", "archive", "metadata"],
                 "native_import" => &["bindings", "names", "coff", "coff_format", "coff_write"],
                 "ir_dataflow" => &["shared_type_layout", "shared_ir_dataflow"],
+                "shader_requirements" => &["shared_type_layout", "shared_ir_dataflow", "names"],
+                "cpu_range" => &["shared_ir_dataflow"],
+                "x64_instruction" => &["shared_ir_dataflow"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
                 "msvc_link" => {
                     &[
@@ -397,6 +400,8 @@ const MODULES: &[&str] = &[
     "msvc_link",
     "module_load",
     "ir_dataflow",
+    "shader_requirements",
+    "cpu_range",
     "application_snapshot",
     "private_liveness",
     "stage_fusion",
