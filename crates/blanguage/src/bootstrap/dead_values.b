@@ -1,5 +1,6 @@
 module bootstrap.dead_values;
 import bootstrap.private_liveness;
+import bootstrap.ir_dataflow;
 import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";

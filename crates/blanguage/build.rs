@@ -219,7 +219,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "value_conditions" => &["fact_key", "scalar_fold", "proof_facts", "scalar_ranges", "clause_storage", "numeric_bounds", "ordered_tree"],
                 "call_projection" => &["clause_storage", "proof_facts", "ordered_tree"],
                 "private_liveness" => &["ir_dataflow", "ordered_tree"],
-                "dead_values" => &["private_liveness", "ir_dataflow", "ordered_tree"],
+                "dead_values" => &["ir_dataflow", "ordered_tree"],
                 "coloring" => &["private_liveness", "ordered_tree"],
                 "condition_graph" => &["condition_index", "clause_storage", "proof_facts", "fact_key", "numeric_bounds", "output_bindings", "names", "common_facts", "scalar_fold", "ordered_tree"],
                 "proof_projection" => &["ordered_tree", "clause_storage", "proof_facts", "fact_key", "numeric_bounds", "output_bindings", "scalar_fold", "scalar_ranges"],
