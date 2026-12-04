@@ -1,12 +1,10 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
 mod admission;
-mod buffer_memory;
 mod commands;
 mod descriptors;
 mod execution;
 mod instances;
 mod logical_devices;
-mod memory;
 mod pipelines;
 mod present;
 mod raw;
@@ -29,7 +27,6 @@ pub use execution::{GpuCompletion, GpuStageTimestamps, GpuTimestamps};
 use execution::{Completion, CreateFence, CreateQueryPool, Dependencies, DependencySources, DestroyFence,
     DestroyQueryPool, Execution, ExecutionResources, GetFenceStatus, GetQueryPoolResults, QueryPool,
     ResetFences, ResetQueryPool, TimestampQueries, WaitForFences, WriteTimestamp};
-pub use memory::{MemoryBudget, MemoryHeapBudget};
 use pipelines::{CreatePipelines, CreateVulkanObject, DestroyVulkanObject, NativePipelines};
 pub use present::{PresentStatus, Swapchain};
 use raw::*;
@@ -191,10 +188,10 @@ functions! { Functions {
     vkDestroySampler:unsafe extern "system" fn(VkDevice,u64,*const c_void),
     vkCmdCopyBufferToImage:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,u64,u32,u32,*const BufferImageCopy),
     vkCmdCopyImageToBuffer:unsafe extern "system" fn(VkCommandBuffer,u64,u32,VkBuffer,u32,*const BufferImageCopy),
-    vkCreateBuffer:buffer_memory::CreateBuffer,
+    vkCreateBuffer:CreateVkBuffer,
     vkDestroyBuffer:unsafe extern "system" fn(VkDevice,VkBuffer,*const c_void),
-    vkGetBufferMemoryRequirements2:buffer_memory::Requirements,
-    vkGetBufferDeviceAddress:buffer_memory::AddressFor,
+    vkGetBufferMemoryRequirements2:BufferRequirements,
+    vkGetBufferDeviceAddress:BufferAddressFor,
     vkAllocateMemory:unsafe extern "system" fn(VkDevice,*const VkMemoryAllocateInfo,*const c_void,*mut VkDeviceMemory)->i32,
     vkFreeMemory:unsafe extern "system" fn(VkDevice,VkDeviceMemory,*const c_void),
     vkBindBufferMemory:unsafe extern "system" fn(VkDevice,VkBuffer,VkDeviceMemory,u64)->i32,
@@ -255,8 +252,8 @@ struct Inner {
     family: u32,
     present_fences: bool,
     memory: VkPhysicalDeviceMemoryProperties,
-    memory_budget: Option<memory::BudgetQuery>,
-    buffer_memory: std::cell::UnsafeCell<buffer_memory::Pool>,
+    memory_budget: Option<QueryMemoryProperties>,
+    buffer_memory: std::cell::UnsafeCell<BufferPool>,
     samplers: RefCell<texture::SamplerCache>,
     max_buffer_size: Option<u64>,
     properties: VkPhysicalDeviceProperties,
@@ -334,6 +331,20 @@ pub struct Device {
     inner: Rc<Inner>,
 }
 impl Device {
+    /// VK_EXT_memory_budget 当前进程分配估计与动态预算；无此驱动能力时显式返回 None。
+    /// usage 不保证物理驻留，也不是整张显卡或引擎逻辑资源容量。
+    pub fn memory_budget(&self) -> Option<MemoryBudget> {
+        let query = self.inner.memory_budget?;
+        let mut rows = [std::mem::MaybeUninit::<MemoryHeapBudgetRow>::uninit(); 16];
+        let count = unsafe { memory_heap_budget(self.inner.physical, query, rows.as_mut_ptr().cast()) };
+        let heaps = rows[..count as usize].iter().map(|row| {
+            let value = unsafe { row.assume_init_ref() };
+            MemoryHeapBudget { device_local: value.device_local != 0, size: value.size,
+                budget: value.budget, usage: value.usage }
+        }).collect();
+        Some(MemoryBudget { heaps })
+    }
+
     /// 是否为同一个逻辑设备与队列所有者；同一物理GPU上的独立设备仍不同。
     pub fn same_device(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
@@ -425,7 +436,7 @@ impl Device {
                     }
                 };
                 let memory_budget = if extensions & logical_devices::MEMORY_BUDGET != 0 {
-                    Some(memory::BudgetQuery::load(&owner)?)
+                    Some(owner.library.get(instance, c"vkGetPhysicalDeviceMemoryProperties2")?)
                 } else { None };
                 let max_buffer_size = (properties.apiVersion >= ((1 << 22) | (3 << 12)))
                     .then(|| logical_devices::max_buffer_size(physical, get));
@@ -1064,17 +1075,154 @@ impl PagedBuffer {
 fn binding_header(pages: u64, stride: u32, offset: u32) -> [u32; 4] {
     [pages as u32, (pages >> 32) as u32, stride, offset]
 }
+type CreateVkBuffer =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkBuffer) -> i32;
+type BufferRequirements = unsafe extern "system" fn(VkDevice, *const c_void, *mut c_void);
+type BufferAddressFor = unsafe extern "system" fn(VkDevice, *const c_void) -> u64;
+type AllocateVkMemory = unsafe extern "system" fn(VkDevice, *const VkMemoryAllocateInfo, *const c_void, *mut VkDeviceMemory) -> i32;
+type MapVkMemory = unsafe extern "system" fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut c_void) -> i32;
+type BindVkBuffer = unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32;
+type DestroyVkBufferMemory = unsafe extern "system" fn(VkDevice, u64, *const c_void);
+type UnmapVkMemory = unsafe extern "system" fn(VkDevice, VkDeviceMemory);
+
+#[repr(C)]
+#[derive(Default)]
+struct BufferPool {
+    first: *mut c_void,
+    last: *mut c_void,
+}
+
+#[repr(C)]
+struct BufferRange {
+    block: *mut c_void,
+    offset: u64,
+    bytes: u64,
+}
+
+#[repr(C)]
+struct BufferMemoryInfo {
+    memory: VkDeviceMemory,
+    allocation_bytes: u64,
+    memory_type: u32,
+    properties: u32,
+    heap: u32,
+}
+
+#[repr(C)]
+struct BufferRequest {
+    bytes: u64,
+    alignment: u64,
+    limit: u64,
+    limited: u32,
+    usage: u32,
+    properties: u32,
+}
+
+#[repr(C)]
+struct MemoryHeapInfo {
+    properties: u32,
+    index: u32,
+    size: u64,
+}
+
+#[repr(u32)]
+enum BufferFailure {
+    None,
+    Limit,
+    Buffer,
+    MemoryType,
+    Allocate,
+    Map,
+    Bind,
+}
+
+#[repr(C)]
+struct BufferStart {
+    buffer: VkBuffer,
+    size: u64,
+    range: BufferRange,
+    failure: BufferFailure,
+    status: i32,
+    memory_type: u32,
+    allocation_bytes: u64,
+    heap: MemoryHeapInfo,
+}
+
+#[repr(C)]
+struct BufferRelease {
+    destroy_buffer: DestroyVkBufferMemory,
+    free_memory: DestroyVkBufferMemory,
+    unmap: UnmapVkMemory,
+}
+
+impl BufferRelease {
+    fn from_device(inner: &Inner) -> Self {
+        let driver = &inner.functions;
+        Self { destroy_buffer: driver.vkDestroyBuffer, free_memory: driver.vkFreeMemory,
+            unmap: driver.vkUnmapMemory }
+    }
+}
+
+#[repr(C)]
+struct BufferDriver {
+    create_buffer: CreateVkBuffer,
+    requirements: BufferRequirements,
+    allocate: AllocateVkMemory,
+    map: MapVkMemory,
+    bind: BindVkBuffer,
+    release: BufferRelease,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_buffers::create_buffer"]
+    fn create_buffer(pool: *mut BufferPool, device: VkDevice, request: BufferRequest,
+        memory: *const VkPhysicalDeviceMemoryProperties, driver: BufferDriver) -> BufferStart;
+    #[link_name = "blink.windows.vulkan_buffers::buffer_memory_info"]
+    fn buffer_memory_info(range: *const BufferRange, memory: *const VkPhysicalDeviceMemoryProperties) -> BufferMemoryInfo;
+    #[link_name = "blink.windows.vulkan_buffers::buffer_mapping"]
+    fn buffer_mapping(range: *const BufferRange) -> *mut u8;
+    #[link_name = "blink.windows.vulkan_buffers::memory_heap_budget"]
+    fn memory_heap_budget(physical: VkPhysicalDevice, query: QueryMemoryProperties,
+        rows: *mut MemoryHeapBudgetRow) -> u32;
+    #[link_name = "blink.windows.vulkan_buffers::buffer_device_address"]
+    fn buffer_device_address(device: VkDevice, buffer: VkBuffer, query: BufferAddressFor) -> u64;
+    #[link_name = "blink.windows.vulkan_buffers::release_buffer"]
+    fn release_buffer(pool: *mut BufferPool, device: VkDevice, buffer: VkBuffer, range: *const BufferRange,
+        driver: BufferRelease);
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryHeapBudget {
+    pub device_local: bool,
+    pub size: u64,
+    pub budget: u64,
+    pub usage: u64,
+}
+#[derive(Clone, Debug)]
+pub struct MemoryBudget {
+    pub heaps: Vec<MemoryHeapBudget>,
+}
+
+type QueryMemoryProperties = unsafe extern "system" fn(VkPhysicalDevice, *mut c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryHeapBudgetRow {
+    device_local: u32,
+    size: u64,
+    budget: u64,
+    usage: u64,
+}
+
 struct Allocation {
     inner: Rc<Inner>,
     buffer: VkBuffer,
-    memory: buffer_memory::Range,
+    memory: BufferRange,
     size: u64,
 }
 impl Allocation {
     fn memory_info(&self, role: GpuBufferRole) -> GpuBufferMemory {
-        let memory = self.memory.info();
-        let memory_type = memory.memory_type;
-        let properties = self.inner.memory.memoryTypes[memory_type as usize];
+        let memory = unsafe { buffer_memory_info(&self.memory, &self.inner.memory) };
         GpuBufferMemory {
             role,
             buffer: self.buffer,
@@ -1083,26 +1231,49 @@ impl Allocation {
             memory_offset: self.memory.offset,
             range_bytes: self.memory.bytes,
             allocation_bytes: memory.allocation_bytes,
-            memory_type,
-            memory_properties: properties.propertyFlags,
-            heap_index: properties.heapIndex,
+            memory_type: memory.memory_type,
+            memory_properties: memory.properties,
+            heap_index: memory.heap,
         }
     }
     fn descriptor(&self) -> VkDescriptorBufferInfo {
         VkDescriptorBufferInfo { buffer: self.buffer, offset: 0, range: self.size }
     }
     fn address(&self) -> u64 {
-        buffer_memory::address(&self.inner, self.buffer)
+        unsafe { buffer_device_address(self.inner.owner.device, self.buffer,
+            self.inner.functions.vkGetBufferDeviceAddress) }
     }
     fn new(inner: Rc<Inner>, bytes: u64, usage: u32, flags: u32, alignment: u64) -> Result<Self> {
-        let (buffer, size, memory) = buffer_memory::create(&inner, bytes, usage, flags, alignment)?;
-        Ok(Self { inner, buffer, memory, size })
+        let limit = inner.max_buffer_size.unwrap_or_default();
+        let request = BufferRequest { bytes, alignment, limit,
+            limited: u32::from(inner.max_buffer_size.is_some()), usage, properties: flags };
+        let f = &inner.functions;
+        let driver = BufferDriver { create_buffer: f.vkCreateBuffer, requirements: f.vkGetBufferMemoryRequirements2,
+            allocate: f.vkAllocateMemory, map: f.vkMapMemory, bind: f.vkBindBufferMemory,
+            release: BufferRelease::from_device(&inner) };
+        let value = unsafe { create_buffer(inner.buffer_memory.get(), inner.owner.device, request, &inner.memory, driver) };
+        match value.failure {
+            BufferFailure::None => (),
+            BufferFailure::Limit => return Err(error(format!(
+                "VkBuffer 请求 {} 字节超过设备 maxBufferSize={limit}，usage={usage:#x}", value.size
+            ))),
+            BufferFailure::Buffer => check(value.status, "vkCreateBuffer")?,
+            BufferFailure::MemoryType => return Err(error(format!("目标设备缺少内存类型 flags={flags:#x}"))),
+            BufferFailure::Allocate => return Err(error(format!(
+                "vkAllocateMemory 返回 VkResult {}：block_bytes={} memory_type={} properties={:#x} heap={} heap_bytes={}",
+                value.status, value.allocation_bytes, value.memory_type, value.heap.properties, value.heap.index,
+                value.heap.size
+            ))),
+            BufferFailure::Map => check(value.status, "vkMapMemory(buffer block)")?,
+            BufferFailure::Bind => check(value.status, "vkBindBufferMemory")?,
+        }
+        Ok(Self { inner, buffer: value.buffer, memory: value.range, size: value.size })
     }
     fn range_bytes(&self) -> u64 {
         self.memory.bytes
     }
     fn mapping(&self) -> Result<*mut u8> {
-        let mapped = self.memory.info().mapped;
+        let mapped = unsafe { buffer_mapping(&self.memory) };
         std::ptr::NonNull::new(mapped).map(std::ptr::NonNull::as_ptr)
             .ok_or_else(|| error("只能映射 host-visible 数据传输内存"))
     }
@@ -1123,7 +1294,8 @@ impl Allocation {
 }
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.memory.release(&self.inner, self.buffer);
+        unsafe { release_buffer(self.inner.buffer_memory.get(), self.inner.owner.device, self.buffer, &self.memory,
+            BufferRelease::from_device(&self.inner)); }
     }
 }
 #[derive(Clone, Copy)]

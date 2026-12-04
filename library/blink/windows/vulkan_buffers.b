@@ -10,6 +10,15 @@ const u64 BLOCK_BYTES = 1048576u64;
 struct Span { u64 start; u64 end; };
 struct MemoryClass { u32 index; u32 addressable; u32 mapped; };
 struct MemoryType { u32 flags; u32 heap; };
+struct VkMemoryHeap { u64 size; u32 flags; };
+struct VkPhysicalDeviceMemoryProperties {
+    u32 type_count;
+    array<MemoryType,32> types;
+    u32 heap_count;
+    array<VkMemoryHeap,16> heaps;
+};
+struct VkMemoryProperties2 { u32 kind; address next; VkPhysicalDeviceMemoryProperties memory; };
+struct VkMemoryBudgetProperties { u32 kind; address next; array<u64,16> budget; array<u64,16> usage; };
 struct TypeChoice { u32 index; bool found; };
 struct MemoryLane {
     address previous;
@@ -122,11 +131,24 @@ BufferRange take_span(address owner, u64 bytes, u64 alignment) on cpu requires n
     return no_range();
 }
 
-TypeChoice select_memory_type(MemoryTypes types, u32 mask, u32 properties, bool prefer_cache) on cpu {
+MemoryType memory_type(address memory, u32 index) on cpu {
+    let entries = address_of(unsafe_position<VkPhysicalDeviceMemoryProperties>(memory).types[0]);
+    return unsafe_position<MemoryType>(byte_offset(entries, u64(index) * size_of<MemoryType>()));
+}
+
+MemoryHeapInfo heap_info(address memory, u32 index) on cpu {
+    let kind = memory_type(memory, index);
+    let heaps = address_of(unsafe_position<VkPhysicalDeviceMemoryProperties>(memory).heaps[0]);
+    let heap = unsafe_position<VkMemoryHeap>(byte_offset(heaps, u64(kind.heap) * size_of<VkMemoryHeap>()));
+    return MemoryHeapInfo(kind.flags, kind.heap, heap.size);
+}
+
+TypeChoice select_memory_type(address memory, u32 mask, u32 properties, bool prefer_cache) on cpu {
     TypeChoice choice = TypeChoice(0, false);
     u32 index = 0;
-    while (index < types.count) {
-        let kind = unsafe_position<MemoryType>(byte_offset(types.records, u64(index) * size_of<MemoryType>()));
+    let count = unsafe_position<VkPhysicalDeviceMemoryProperties>(memory).type_count;
+    while (index < count) {
+        let kind = memory_type(memory, index);
         if ((mask & (1 << index)) != 0 && (kind.flags & properties) == properties) {
             if (!prefer_cache || (kind.flags & 8) != 0) { return TypeChoice(index, true); }
             if (!choice.found) { choice = TypeChoice(index, true); }
@@ -273,50 +295,84 @@ RangeChoice choose_range(address pool, address device, VkMemoryRequirements requ
 }
 
 extern "C" BufferStart create_buffer(address pool, address device, BufferRequest request,
-    MemoryTypes types, BufferDriver driver) on cpu requires nonzero(driver.create_buffer)
+    address memory, BufferDriver driver) on cpu requires nonzero(driver.create_buffer)
     requires nonzero(driver.requirements) requires nonzero(driver.allocate) requires nonzero(driver.map)
     requires nonzero(driver.bind) requires nonzero(driver.release.destroy_buffer)
     requires nonzero(driver.release.free_memory) requires nonzero(driver.release.unmap) {
     let size = max((request.bytes / 4u64 + u64(request.bytes % 4u64 != 0u64)) * 4u64, 4u64);
     if (request.limited != 0 && size > request.limit) {
-        return BufferStart(0u64, size, no_range(), BufferFailure::Limit, i32(0), 0, 0u64);
+        return BufferStart(0u64, size, no_range(), BufferFailure::Limit, i32(0), 0, 0u64, MemoryHeapInfo(0, 0, 0u64));
     }
     let info = VkBufferCreateInfo(12, address(), 0, size, request.usage, 0, 0, address());
     u64 buffer = 0u64;
     i32 status = driver.create_buffer(device, address_of(info), address(), address_of(buffer));
-    if (status != 0) { return BufferStart(0u64, size, no_range(), BufferFailure::Buffer, status, 0, 0u64); }
+    if (status != 0) { return BufferStart(0u64, size, no_range(), BufferFailure::Buffer, status, 0, 0u64, MemoryHeapInfo(0, 0, 0u64)); }
 
     let input = VkBufferMemoryRequirementsInfo2(1000146000, address(), buffer);
     VkMemoryDedicatedRequirements dedicated = VkMemoryDedicatedRequirements(1000127000, address(), 0, 0);
     VkMemoryRequirements2 output = VkMemoryRequirements2(1000146003, address_of(dedicated), VkMemoryRequirements(0u64, 0u64, 0));
     driver.requirements(device, address_of(input), address_of(output));
-    let selected = select_memory_type(types, output.requirements.types, request.properties,
+    let selected = select_memory_type(memory, output.requirements.types, request.properties,
         request.usage == 2 && (request.properties & 2) != 0);
     if (!selected.found) {
         driver.release.destroy_buffer(device, buffer, address());
-        return BufferStart(0u64, size, no_range(), BufferFailure::MemoryType, i32(0), 0, 0u64);
+        return BufferStart(0u64, size, no_range(), BufferFailure::MemoryType, i32(0), 0, 0u64, MemoryHeapInfo(0, 0, 0u64));
     }
     let kind = MemoryClass(selected.index, u32((request.usage & 0x20000) != 0), u32((request.properties & 2) != 0));
     let placement = choose_range(pool, device, output.requirements, dedicated.required != 0 ? buffer : 0u64,
         request.alignment, kind, driver);
     if (placement.failure != BufferFailure::None) {
         driver.release.destroy_buffer(device, buffer, address());
-        return BufferStart(0u64, size, no_range(), placement.failure, placement.status, kind.index, placement.allocation_bytes);
+        let heap = placement.failure == BufferFailure::Allocate ? heap_info(memory, kind.index) : MemoryHeapInfo(0, 0, 0u64);
+        return BufferStart(0u64, size, no_range(), placement.failure, placement.status,
+            kind.index, placement.allocation_bytes, heap);
     }
     let range = placement.range;
     status = driver.bind(device, buffer, unsafe_position<Block>(range.block).memory, range.offset);
     if (status != 0) {
         release_buffer(pool, device, buffer, address_of(range), driver.release);
-        return BufferStart(0u64, size, no_range(), BufferFailure::Bind, status, kind.index, placement.allocation_bytes);
+        return BufferStart(0u64, size, no_range(), BufferFailure::Bind, status, kind.index, placement.allocation_bytes, MemoryHeapInfo(0, 0, 0u64));
     }
-    return BufferStart(buffer, size, range, BufferFailure::None, i32(0), kind.index, placement.allocation_bytes);
+    return BufferStart(buffer, size, range, BufferFailure::None, i32(0), kind.index, placement.allocation_bytes, MemoryHeapInfo(0, 0, 0u64));
 }
 
-extern "C" BufferMemoryInfo buffer_memory_info(address range) on cpu {
+extern "C" BufferMemoryInfo buffer_memory_info(address range, address memory) on cpu {
     let selected = unsafe_position<BufferRange>(range);
     let block = unsafe_position<Block>(selected.block);
-    let mapped = block.mapped == address() ? address() : byte_offset(block.mapped, selected.offset);
-    return BufferMemoryInfo(block.memory, block.size, mapped, block.memory_type);
+    let kind = memory_type(memory, block.memory_type);
+    return BufferMemoryInfo(block.memory, block.size, block.memory_type, kind.flags, kind.heap);
+}
+
+extern "C" address buffer_mapping(address range) on cpu {
+    let selected = unsafe_position<BufferRange>(range);
+    let mapped = unsafe_position<Block>(selected.block).mapped;
+    return mapped == address() ? address() : byte_offset(mapped, selected.offset);
+}
+
+extern "C" u32 memory_heap_budget(address physical, cfn<void,address,address> query, address rows) on cpu
+    requires nonzero(query) {
+    VkMemoryBudgetProperties budget = VkMemoryBudgetProperties(1000237000, address(),
+        array<u64,16>(0u64), array<u64,16>(0u64));
+    let empty = VkPhysicalDeviceMemoryProperties(0, array<MemoryType,32>(MemoryType(0, 0)),
+        0, array<VkMemoryHeap,16>(VkMemoryHeap(0u64, 0)));
+    VkMemoryProperties2 properties = VkMemoryProperties2(1000059006, address_of(budget), empty);
+    query(physical, address_of(properties));
+    let count = properties.memory.heap_count;
+    u32 index = 0;
+    // The Vulkan driver provides one budget and one usage value per reported heap.
+    while (index < count) {
+        let offset = u64(index);
+        let heap = unsafe_position<VkMemoryHeap>(byte_offset(address_of(properties.memory.heaps[0]),
+            offset * size_of<VkMemoryHeap>()));
+        let bytes = offset * size_of<u64>();
+        let available = unsafe_position<u64>(byte_offset(address_of(budget.budget[0]), bytes));
+        let used = unsafe_position<u64>(byte_offset(address_of(budget.usage[0]), bytes));
+        let row = byte_offset(rows, offset * size_of<MemoryHeapBudgetRow>());
+        unsafe_position<MemoryHeapBudgetRow>(row) =
+            MemoryHeapBudgetRow(u32((heap.flags & 1) != 0), heap.size, available, used);
+        index += 1;
+    }
+    return count;
 }
 
 extern "C" u64 buffer_device_address(address device, u64 buffer, cfn<u64,address,address> address_for)
