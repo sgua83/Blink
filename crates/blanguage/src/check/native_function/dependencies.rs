@@ -72,13 +72,13 @@ struct ClosureHost {
 }
 
 unsafe extern "C-unwind" {
-    #[link_name = "bootstrap.ir_dataflow::collect_dependencies"]
+    #[link_name = "bootstrap.ir_call_effects::collect_dependencies"]
     fn collect(code: Span, host: DirectHost);
-    #[link_name = "bootstrap.ir_dataflow::collect_program_dependencies"]
+    #[link_name = "bootstrap.ir_call_effects::collect_program_dependencies"]
     fn collect_program(stages: Span, inspect: unsafe extern "C-unwind" fn(*const Stage) -> StageView, host: DirectHost);
-    #[link_name = "bootstrap.ir_dataflow::seed_dependencies"]
+    #[link_name = "bootstrap.ir_call_effects::seed_dependencies"]
     fn seed(host: SeedHost);
-    #[link_name = "bootstrap.ir_dataflow::expand_dependencies"]
+    #[link_name = "bootstrap.ir_call_effects::expand_dependencies"]
     fn expand(host: ClosureHost);
 }
 

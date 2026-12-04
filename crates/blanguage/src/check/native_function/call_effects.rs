@@ -30,7 +30,7 @@ type Failures<'a> = btree_map::IterMut<'a, String, Option<Unit>>;
 type Frames<'a> = btree_map::IterMut<'a, String, Unit>;
 
 unsafe extern "C-unwind" {
-    #[link_name = "bootstrap.ir_dataflow::infer_call_effects"]
+    #[link_name = "bootstrap.ir_call_effects::infer_call_effects"]
     fn infer(
         count: usize,
         cursor: *mut c_void,

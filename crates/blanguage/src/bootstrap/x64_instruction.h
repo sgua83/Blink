@@ -1,5 +1,6 @@
 module bootstrap.x64_instruction;
 import bootstrap.scalar_fold;
+import codec.type_layout;
 import bootstrap.ir_dataflow;
 import bootstrap.cpu_range;
 import codec.ir_dataflow;

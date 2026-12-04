@@ -1,5 +1,8 @@
 module bootstrap.spirv_envelope;
+import codec.builtin_type;
 import bootstrap.ir_dataflow;
+import bootstrap.ir_reduction;
+import bootstrap.ir_tiles;
 import codec.ir_dataflow;
 import codec.type_layout;
 import bootstrap.stage_fusion;

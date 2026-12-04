@@ -1,5 +1,7 @@
 module bootstrap.stage_fusion;
 import bootstrap.ir_dataflow;
+import bootstrap.ir_rewrite;
+import bootstrap.ir_tiles;
 import codec.ir_dataflow;
 import bootstrap.names;
 import bootstrap.ordered_tree;

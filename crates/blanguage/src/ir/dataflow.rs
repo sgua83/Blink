@@ -797,7 +797,7 @@ mod compiler {
     }
 
     unsafe extern "C" {
-        #[link_name = "bootstrap.ir_dataflow::tile_input_words"]
+        #[link_name = "bootstrap.ir_tiles::tile_input_words"]
         fn b_tile_input_words(
             tiles: Span, host: Host, uses: Span, output: *mut c_void, emit: TileInputWord,
         );

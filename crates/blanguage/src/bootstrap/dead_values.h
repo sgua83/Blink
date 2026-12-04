@@ -1,5 +1,4 @@
 module bootstrap.dead_values;
-import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.stage_fusion;
 

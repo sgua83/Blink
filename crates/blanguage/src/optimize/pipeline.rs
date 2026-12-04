@@ -146,12 +146,12 @@ struct MapInput {
     cross: *mut usize, cross_count: usize,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::optimize_program"] fn b_program(count: usize, host: ProgramHost);
-    #[link_name = "bootstrap.ir_dataflow::optimize_stage"] fn b_stage(host: StageHost, has_tiles: u32);
-    #[link_name = "bootstrap.ir_dataflow::optimize_value"] fn b_value(value: *mut c_void, host: ValueHost);
-    #[link_name = "bootstrap.ir_dataflow::optimize_root"]
+    #[link_name = "bootstrap.ir_pipeline::optimize_program"] fn b_program(count: usize, host: ProgramHost);
+    #[link_name = "bootstrap.ir_pipeline::optimize_stage"] fn b_stage(host: StageHost, has_tiles: u32);
+    #[link_name = "bootstrap.ir_pipeline::optimize_value"] fn b_value(value: *mut c_void, host: ValueHost);
+    #[link_name = "bootstrap.ir_pipeline::optimize_root"]
     fn b_root(instruction: *mut c_void, preserve: u32, host: ReadHost, rewrite: crate::ir::rewrite::Host) -> RootEdit;
-    #[link_name = "bootstrap.ir_dataflow::optimize_bindings"]
+    #[link_name = "bootstrap.ir_pipeline::optimize_bindings"]
     fn b_bindings(input: MapInput, ir: crate::ir::dataflow::Host, words: Span) -> usize;
 }
 

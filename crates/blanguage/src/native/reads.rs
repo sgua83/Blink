@@ -57,10 +57,10 @@ struct Host {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::place_reads"]
+    #[link_name = "bootstrap.ir_reads::place_reads"]
     fn place_reads(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
         writes: Span, phases: ReadPhases, host: Host) -> bool;
-    #[link_name = "bootstrap.ir_dataflow::place_read_block"]
+    #[link_name = "bootstrap.ir_reads::place_read_block"]
     fn place_read_block(input: *mut c_void, pending: *mut Vec<Inst>, original: Span,
         scratch: *mut c_void, writes: Span, host: Host) -> bool;
 }

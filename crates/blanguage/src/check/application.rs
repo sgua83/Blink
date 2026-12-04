@@ -1761,7 +1761,7 @@ const STORED_POSITION_HOST: StoredPositionHost = StoredPositionHost {
 };
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::stored_position"]
+    #[link_name = "bootstrap.ir_control::stored_position"]
     fn source_stored_position(
         code: dataflow::Span, registers: dataflow::Span, word: u32, scalar: u32,
         context: *const c_void, host: StoredPositionHost,
@@ -1882,9 +1882,9 @@ const STORED_WRITE_HOST: StoredWriteHost = StoredWriteHost {
 };
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::stored_write_paths"]
+    #[link_name = "bootstrap.ir_control::stored_write_paths"]
     fn source_stored_write_paths(code: dataflow::Span, context: *mut c_void, host: StoredWriteHost);
-    #[link_name = "bootstrap.ir_dataflow::stored_arms"]
+    #[link_name = "bootstrap.ir_control::stored_arms"]
     fn source_stored_arms(
         context: *mut c_void, truth: StoredTruth, arm: unsafe extern "C" fn(*mut c_void, u32, u32),
     );
@@ -2012,7 +2012,7 @@ const INTERFERENCE_HOST: InterferenceHost = InterferenceHost {
 };
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::iteration_interference"]
+    #[link_name = "bootstrap.ir_control::iteration_interference"]
     fn source_iteration_interference(code: dataflow::Span, context: *mut c_void, host: InterferenceHost);
 }
 
@@ -2182,7 +2182,7 @@ enum ApplicationResourceKind { Allocate = 0, Run = 1, Complete = 2, TaskStart = 
 struct ApplicationResourceSlot { kind: ApplicationResourceKind, index: usize }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::application_resource_slot"]
+    #[link_name = "bootstrap.ir_sdk_resources::application_resource_slot"]
     fn application_resource_slot(library: dataflow::Span, symbol: dataflow::Span) -> ApplicationResourceSlot;
 }
 

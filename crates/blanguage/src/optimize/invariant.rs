@@ -24,7 +24,7 @@ struct Host {
     value_flow: unsafe extern "C" fn(*mut c_void),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::reduction_kernel"] fn b_kernel(input: Input, host: Host);
+    #[link_name = "bootstrap.ir_reduction::reduction_kernel"] fn b_kernel(input: Input, host: Host);
 }
 struct State<'a> {
     kernel: ReductionParts,

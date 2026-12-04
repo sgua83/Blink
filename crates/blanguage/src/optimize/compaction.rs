@@ -30,7 +30,7 @@ struct State {
     locals: *mut BTreeMap<usize, Ty>,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::compact_slots"]
+    #[link_name = "bootstrap.ir_rewrite::compact_slots"]
     fn compact(input: Input, host: Host) -> usize;
 }
 unsafe extern "C" fn next(context: *mut State) -> Declaration {

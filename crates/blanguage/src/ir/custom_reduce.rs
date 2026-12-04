@@ -117,7 +117,7 @@ impl ReductionParts {
 
 #[cfg(feature = "compiler")]
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::reduction_prefix_definitions"]
+    #[link_name = "bootstrap.ir_reduction::reduction_prefix_definitions"]
     fn reduction_prefix_definitions(code: super::dataflow::Span, ir: super::dataflow::Host, definitions: *mut u8);
 }
 

@@ -327,7 +327,7 @@ struct CleanupFactsHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::cleanup_success_facts"]
+    #[link_name = "bootstrap.ir_failure::cleanup_success_facts"]
     fn cleanup_success_facts(code: ir::dataflow::Span, slot: usize, facts: *mut Facts, host: CleanupFactsHost);
 }
 

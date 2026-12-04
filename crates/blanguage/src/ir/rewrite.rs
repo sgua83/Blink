@@ -62,7 +62,7 @@ impl View {
 pub(crate) struct Host { inspect: unsafe extern "C" fn(Node) -> View }
 pub(crate) const HOST: Host = Host { inspect };
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::bind_reduction_arguments"]
+    #[link_name = "bootstrap.ir_rewrite::bind_reduction_arguments"]
     fn bind_arguments(
         code: Span,
         result: Span,

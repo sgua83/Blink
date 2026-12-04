@@ -1,6 +1,8 @@
 module bootstrap.x64_instruction;
 import bootstrap.unwind;
+import codec.type_layout;
 import bootstrap.ir_dataflow;
+import bootstrap.ir_tiles;
 import codec.ir_dataflow;
 import bootstrap.names;
 import bootstrap.stage_fusion;

@@ -3,6 +3,7 @@ import bootstrap.ordered_tree;
 import bootstrap.proof_origins;
 import bootstrap.clause_storage;
 import bootstrap.output_bindings;
+import codec.type_layout;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.names;

@@ -1495,13 +1495,13 @@ struct LoopPathHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::loop_exit_paths"]
+    #[link_name = "bootstrap.ir_control::loop_exit_paths"]
     fn source_loop_exit_paths(code: dataflow::Span, paths: LoopPaths, host: LoopPathHost);
 
-    #[link_name = "bootstrap.ir_dataflow::loop_path_branch"]
+    #[link_name = "bootstrap.ir_control::loop_path_branch"]
     fn source_loop_branch(yes: dataflow::Span, no: dataflow::Span, parent: LoopPaths, yes_paths: LoopPaths, no_paths: LoopPaths, host: LoopPathHost);
 
-    #[link_name = "bootstrap.ir_dataflow::loop_path_scope"]
+    #[link_name = "bootstrap.ir_control::loop_path_scope"]
     fn source_loop_scope(code: dataflow::Span, parent: LoopPaths, child: LoopPaths, host: LoopPathHost);
 }
 
@@ -1625,7 +1625,7 @@ struct InitialLoopStep {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::initial_loop_step"]
+    #[link_name = "bootstrap.ir_control::initial_loop_step"]
     fn initial_loop_step(cursor: InitialLoopCursor, produced: u32, inserted: usize, host: InitialLoopEditor) -> InitialLoopStep;
 }
 

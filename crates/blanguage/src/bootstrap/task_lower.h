@@ -1,5 +1,5 @@
 module bootstrap.task_lower;
-import bootstrap.ir_dataflow;
+import bootstrap.ir_rewrite;
 import codec.ir_dataflow;
 
 struct TaskText { address data; usize count; };

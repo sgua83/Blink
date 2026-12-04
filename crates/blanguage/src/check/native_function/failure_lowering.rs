@@ -62,17 +62,17 @@ struct FoldHost {
     replace: unsafe extern "C-unwind" fn(*mut Inst, Reg, u32),
 }
 unsafe extern "C-unwind" {
-    #[link_name = "bootstrap.ir_dataflow::lower_failure_start"]
+    #[link_name = "bootstrap.ir_failure::lower_failure_start"]
     fn b_start(state: *mut LowerCursor, block: *mut c_void, output: *mut Vec<Inst>, host: LowerHost) -> LowerNeed;
-    #[link_name = "bootstrap.ir_dataflow::lower_failure_child"]
+    #[link_name = "bootstrap.ir_failure::lower_failure_child"]
     fn b_child(state: *mut LowerCursor, block: *mut c_void, output: *mut Vec<Inst>, nested: u32, host: LowerHost) -> LowerNeed;
-    #[link_name = "bootstrap.ir_dataflow::lower_failure_branch"]
+    #[link_name = "bootstrap.ir_failure::lower_failure_branch"]
     fn b_branch(state: *mut LowerCursor, block: *mut c_void, output: *mut Vec<Inst>, host: LowerHost) -> LowerNeed;
-    #[link_name = "bootstrap.ir_dataflow::failure_branch_prepare"]
+    #[link_name = "bootstrap.ir_failure::failure_branch_prepare"]
     fn b_prepare(block: *mut c_void, yes: *mut Vec<Inst>, branch: Branch, host: LowerHost) -> FailureBranchNeed;
-    #[link_name = "bootstrap.ir_dataflow::failure_branch_finish"]
+    #[link_name = "bootstrap.ir_failure::failure_branch_finish"]
     fn b_finish(block: *mut c_void, output: *mut Vec<Inst>, yes: *mut Vec<Inst>, no: *mut Vec<Inst>, test: Word, branch: Branch, host: LowerHost);
-    #[link_name = "bootstrap.ir_dataflow::fold_empty_status"]
+    #[link_name = "bootstrap.ir_failure::fold_empty_status"]
     fn b_fold(code: Span, slot: usize, host: FoldHost);
 }
 

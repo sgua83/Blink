@@ -1,5 +1,4 @@
 module bootstrap.constant_evaluation;
-import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.ast_storage;
 import bootstrap.signatures;

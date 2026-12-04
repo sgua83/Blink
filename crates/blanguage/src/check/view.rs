@@ -1331,7 +1331,7 @@ struct LoopBorrowHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::project_loop_borrow"]
+    #[link_name = "bootstrap.ir_control::project_loop_borrow"]
     fn source_project_loop_borrow(context: *mut std::ffi::c_void, scope: usize, host: LoopBorrowHost);
 }
 

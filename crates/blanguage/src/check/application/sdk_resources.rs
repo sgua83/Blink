@@ -113,9 +113,9 @@ struct State {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::lower_sdk_resources"]
+    #[link_name = "bootstrap.ir_sdk_resources::lower_sdk_resources"]
     fn lower(input: *const Input, host: ResourceHost);
-    #[link_name = "bootstrap.ir_dataflow::sdk_resource_block"]
+    #[link_name = "bootstrap.ir_sdk_resources::sdk_resource_block"]
     fn lower_block(state: *mut State, input: *const Input, host: ResourceHost, block: *mut c_void);
 }
 

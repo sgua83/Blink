@@ -1754,7 +1754,7 @@ struct ReturnAliasHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.ir_dataflow::returned_input_aliases"]
+    #[link_name = "bootstrap.ir_return_alias::returned_input_aliases"]
     fn b_returned_input_aliases(function: ReturnAliasFunction, host: ReturnAliasHost,
         result: *mut c_void, emit: unsafe extern "C" fn(*mut c_void, usize, usize));
 }

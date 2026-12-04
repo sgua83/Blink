@@ -1,5 +1,4 @@
 module bootstrap.private_liveness;
-import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.ordered_tree;
 import bootstrap.stage_fusion;
