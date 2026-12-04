@@ -107,14 +107,14 @@ impl RuntimeArchiveDelivery {
     }
 }
 
-type LibraryEmitter = unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>);
+type ReportReceiver = unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>);
 
 #[repr(C)]
 struct RuntimeCargoReportHost {
     context: *mut std::ffi::c_void,
-    library: LibraryEmitter,
-    validate: unsafe extern "C" fn(*mut std::ffi::c_void, ReportPart<'_>) -> u32,
-    diagnostic: LibraryEmitter,
+    library: ReportReceiver,
+    invalid_text: ReportReceiver,
+    diagnostic: ReportReceiver,
 }
 
 unsafe extern "C" {
@@ -148,7 +148,7 @@ impl RuntimeReportOutput {
 
     fn host(&mut self) -> RuntimeCargoReportHost {
         RuntimeCargoReportHost {
-            context: self.context(), library: Self::library, validate: Self::validate, diagnostic: Self::diagnostic,
+            context: self.context(), library: Self::library, invalid_text: Self::invalid_text, diagnostic: Self::diagnostic,
         }
     }
 
@@ -158,20 +158,15 @@ impl RuntimeReportOutput {
         unsafe { &mut *context.cast::<Self>() }.names.push(text.to_owned());
     }
 
-    unsafe extern "C" fn validate(context: *mut std::ffi::c_void, text: ReportPart<'_>) -> u32 {
+    unsafe extern "C" fn invalid_text(context: *mut std::ffi::c_void, text: ReportPart<'_>) {
         let bytes = unsafe { slice::from_raw_parts(text.data, text.length) };
-        match str::from_utf8(bytes) {
-            Ok(_) => 1,
-            Err(error) => {
-                unsafe { &mut *context.cast::<Self>() }.invalid_text = Some(error);
-                0
-            }
-        }
+        unsafe { &mut *context.cast::<Self>() }.invalid_text = str::from_utf8(bytes).err();
     }
 
     unsafe extern "C" fn diagnostic(context: *mut std::ffi::c_void, text: ReportPart<'_>) {
-        let bytes = unsafe { slice::from_raw_parts(text.data, text.length) };
-        unsafe { &mut *context.cast::<Self>() }.diagnostic.push_str(&String::from_utf8_lossy(bytes));
+        // The B report emits valid slices and complete replacement scalars.
+        let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(text.data, text.length)) };
+        unsafe { &mut *context.cast::<Self>() }.diagnostic.push_str(text);
     }
 }
 

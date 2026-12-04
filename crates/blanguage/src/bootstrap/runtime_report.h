@@ -25,14 +25,14 @@ struct RuntimeArchiveDelivery { RuntimeArchiveStatus status; u32 system; Storage
 struct RuntimeCargoReportHost {
     address context;
     cfn<void,address,ReportPart> library;
-    cfn<u32,address,ReportPart> validate;
+    cfn<void,address,ReportPart> invalid_text;
     cfn<void,address,ReportPart> diagnostic;
 };
 // Borrow actual Cargo output and paths through synchronous delivery.
 extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart stdout,ReportPart stderr,
     ReportPart cache,UnitSpan workspace,RuntimeCargoReportHost host,address identity) on cpu
-    requires nonzero(host.library) requires nonzero(host.validate) requires nonzero(host.diagnostic);
+    requires nonzero(host.library) requires nonzero(host.invalid_text) requires nonzero(host.diagnostic);
 
 // The caller keeps the installed SDK lease and its root path alive during delivery.
 extern "C" RuntimeArchiveDelivery read_installed_runtime(UnitSpan root,RuntimeCargoReportHost host,address identity) on cpu
-    requires nonzero(host.library) requires nonzero(host.validate);
+    requires nonzero(host.library) requires nonzero(host.invalid_text);

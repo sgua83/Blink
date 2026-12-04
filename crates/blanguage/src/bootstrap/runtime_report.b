@@ -4,6 +4,7 @@ import bootstrap.build_digest;
 import bootstrap.artifact_buffer;
 import bootstrap.artifact_encoding;
 import blink.text_core;
+import blink.unicode_scalar;
 import blink.windows.file;
 import blink.windows.error;
 
@@ -330,6 +331,44 @@ void runtime_report_message<const N:u32>(RuntimeCargoReportHost host,read array<
     host.diagnostic(host.context,ReportPart(address_of(text[0]),u64(N)));
 }
 
+Utf8Prefix report_utf8_prefix(ReportPart text,usize start) on cpu {
+    let first=report_byte(text,start);
+    if (first<0x80) { return Utf8Prefix(first,1,Utf8Issue::None); }
+    return utf8_prefix(first,report_peek(text,start+1u64),report_peek(text,start+2u64),
+        report_peek(text,start+3u64),text.bytes-start);
+}
+
+bool valid_report_text(ReportPart text,RuntimeCargoReportHost host) on cpu
+    requires nonzero(host.invalid_text) {
+    usize start=0u64;
+    while (start<text.bytes) {
+        let prefix=report_utf8_prefix(text,start);
+        if (prefix.issue!=Utf8Issue::None) {
+            host.invalid_text(host.context,text);
+            return false;
+        }
+        start+=u64(prefix.bytes);
+    }
+    return true;
+}
+
+void report_lossy_diagnostic(ReportPart text,RuntimeCargoReportHost host) on cpu
+    requires nonzero(host.diagnostic) {
+    usize start=0u64;
+    usize cursor=0u64;
+    while (cursor<text.bytes) {
+        let prefix=report_utf8_prefix(text,cursor);
+        let end=cursor+u64(prefix.bytes);
+        if (prefix.issue!=Utf8Issue::None) {
+            if (start!=cursor) { host.diagnostic(host.context,report_part(text,start,cursor)); }
+            runtime_report_message(host,"�");
+            start=end;
+        }
+        cursor=end;
+    }
+    if (start!=cursor) { host.diagnostic(host.context,report_part(text,start,cursor)); }
+}
+
 SourceBytes reject_runtime_archive<const N:u32>(SourceBytes archive,RuntimeCargoReportHost host,read array<u8,N> text) on cpu
     requires nonzero(host.diagnostic) {
     if (archive.data != address()) { release_report_input(archive.data); }
@@ -385,16 +424,8 @@ SourceBytes runtime_cargo_archive(ReportPart stdout,RuntimeCargoReportHost host)
 // The caller validated UTF-8 before borrowing the report.
 struct ReportScalar { u32 value; usize bytes; };
 ReportScalar report_utf8(ReportPart input,usize index) on cpu {
-    u32 first = report_byte(input,index);
-    if (first < 128) { return ReportScalar(first,1u64); }
-    usize width = first < 224 ? 2u64 : (first < 240 ? 3u64 : 4u64);
-    u32 value = first & (127 >> u32(width));
-    usize next = 1u64;
-    while (next < width) {
-        value = (value<<6) | (report_byte(input,index+next)&63);
-        next += 1u64;
-    }
-    return ReportScalar(value,width);
+    let prefix=report_utf8_prefix(input,index);
+    return ReportScalar(prefix.value,u64(prefix.bytes));
 }
 
 bool report_whitespace(u32 scalar) on cpu {
@@ -721,10 +752,10 @@ RuntimeArchiveDelivery deliver_runtime_archive(ReportPart stdout,ReportPart stde
 
 extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart stdout,ReportPart stderr,
     ReportPart cache,UnitSpan workspace,RuntimeCargoReportHost host,address identity) on cpu
-    requires nonzero(host.library) requires nonzero(host.validate) requires nonzero(host.diagnostic) {
-    if (host.validate(host.context,stderr) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
+    requires nonzero(host.library) requires nonzero(host.invalid_text) requires nonzero(host.diagnostic) {
+    if (!valid_report_text(stderr,host)) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
     if (succeeded != 0) {
-        if (host.validate(host.context,stdout) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
+        if (!valid_report_text(stdout,host)) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
         return deliver_runtime_archive(stdout,stderr,cache,workspace,host,identity);
     }
 
@@ -733,7 +764,7 @@ extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart 
     while (start < stdout.bytes) {
         let end = report_line_end(stdout,start);
         let next = end == stdout.bytes ? end : end+1u64;
-        if (report_byte(stdout,start) != 123) { host.diagnostic(host.context,report_part(stdout,start,next)); }
+        if (report_byte(stdout,start) != 123) { report_lossy_diagnostic(report_part(stdout,start,next),host); }
         start = next;
     }
     host.diagnostic(host.context,stderr);
@@ -741,7 +772,7 @@ extern "C" RuntimeArchiveDelivery finish_runtime_cargo(u32 succeeded,ReportPart 
 }
 
 extern "C" RuntimeArchiveDelivery read_installed_runtime(UnitSpan root,RuntimeCargoReportHost host,address identity) on cpu
-    requires nonzero(host.library) requires nonzero(host.validate) {
+    requires nonzero(host.library) requires nonzero(host.invalid_text) {
     let prefix = SDK_RUNTIME_PREFIX;
     let filename = "native-static-libs.txt";
     array<u16,SDK_RUNTIME_PREFIX_BYTES+22> tail = array<u16,SDK_RUNTIME_PREFIX_BYTES+22>(u16(0));
@@ -760,7 +791,7 @@ extern "C" RuntimeArchiveDelivery read_installed_runtime(UnitSpan root,RuntimeCa
     if (opened.open_status != 0) { return runtime_delivery(RuntimeArchiveStatus::System,opened.open_status); }
     if (opened.bytes.error.kind != 0) { return runtime_read_failure(opened.bytes.error); }
     let list = ReportPart(contents.value,opened.bytes.length);
-    if (host.validate(host.context,list) == 0) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
+    if (!valid_report_text(list,host)) { return runtime_delivery(RuntimeArchiveStatus::InvalidText,0); }
     collect_runtime_libraries(report_absent(),list,host.context,host.library,identity);
     return runtime_delivery(RuntimeArchiveStatus::Ready,0);
 }

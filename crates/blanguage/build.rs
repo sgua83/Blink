@@ -206,7 +206,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 }
                 "runtime_report" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["artifact_buffer", "artifact_encoding", "ast_storage", "build_digest", "host_file", "host_sdk", "path_core", "text_core"]
+                    &["artifact_buffer", "artifact_encoding", "ast_storage", "build_digest", "host_file", "host_sdk", "path_core", "text_core", "unicode_scalar"]
                 }
                 "metadata_read" => &["coff_read"],
                 "coff" => &["archive"],

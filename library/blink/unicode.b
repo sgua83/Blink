@@ -5,48 +5,31 @@ result<DecodedScalar,DecodeError> decode_utf8(read dataset<u8> text,u32 offset) 
     if (offset >= text.length) {
         return Err(DecodeError(offset,DecodeReason::EndOfInput));
     }
-    u32 first=u32(text[offset]);
-    u32 second_index=offset+1;
-    if (first < 0x80) { return Ok(DecodedScalar(first,second_index)); }
-    if (first < 0xc2 || first > 0xf4) {
-        return Err(DecodeError(offset,DecodeReason::InvalidLead));
+    let first=u32(text[offset]);
+    if (first < 0x80) { return Ok(DecodedScalar(first,offset+1)); }
+    let available=text.length-offset;
+    u32 second=0;
+    u32 third=0;
+    u32 fourth=0;
+    let second_index=offset+1;
+    if (second_index < text.length) {
+        second=u32(text[second_index]);
+        let third_index=second_index+1;
+        if (third_index < text.length) {
+            third=u32(text[third_index]);
+            let fourth_index=third_index+1;
+            if (fourth_index < text.length) {
+                fourth=u32(text[fourth_index]);
+            }
+        }
     }
-    if (second_index >= text.length) {
-        return Err(DecodeError(second_index,DecodeReason::Truncated));
-    }
-    u32 second=u32(text[second_index]);
-    if (second < 0x80 || second > 0xbf) {
-        return Err(DecodeError(second_index,DecodeReason::InvalidContinuation));
-    }
-    u32 third_index=second_index+1;
-    if (first <= 0xdf) {
-        return Ok(DecodedScalar(((first&0x1f)<<6)|(second&0x3f),third_index));
-    }
-    if ((first == 0xe0 && second < 0xa0)
-        || (first == 0xed && second > 0x9f)
-        || (first == 0xf0 && second < 0x90)
-        || (first == 0xf4 && second > 0x8f)) {
-        return Err(DecodeError(second_index,DecodeReason::InvalidSequence));
-    }
-    if (third_index >= text.length) {
-        return Err(DecodeError(third_index,DecodeReason::Truncated));
-    }
-    u32 third=u32(text[third_index]);
-    if (third < 0x80 || third > 0xbf) {
-        return Err(DecodeError(third_index,DecodeReason::InvalidContinuation));
-    }
-    u32 fourth_index=third_index+1;
-    if (first <= 0xef) {
-        return Ok(DecodedScalar(((first&0x0f)<<12)|((second&0x3f)<<6)|(third&0x3f),fourth_index));
-    }
-    if (fourth_index >= text.length) {
-        return Err(DecodeError(fourth_index,DecodeReason::Truncated));
-    }
-    u32 fourth=u32(text[fourth_index]);
-    if (fourth < 0x80 || fourth > 0xbf) {
-        return Err(DecodeError(fourth_index,DecodeReason::InvalidContinuation));
-    }
-    return Ok(DecodedScalar(((first&7)<<18)|((second&0x3f)<<12)|((third&0x3f)<<6)|(fourth&0x3f),fourth_index+1));
+    let prefix=utf8_prefix(first,second,third,fourth,u64(available));
+    let end=offset+prefix.bytes;
+    if (prefix.issue == Utf8Issue::None) { return Ok(DecodedScalar(prefix.value,end)); }
+    if (prefix.issue == Utf8Issue::InvalidLead) { return Err(DecodeError(offset,DecodeReason::InvalidLead)); }
+    if (prefix.issue == Utf8Issue::Truncated) { return Err(DecodeError(end,DecodeReason::Truncated)); }
+    if (prefix.issue == Utf8Issue::InvalidContinuation) { return Err(DecodeError(end,DecodeReason::InvalidContinuation)); }
+    return Err(DecodeError(end,DecodeReason::InvalidSequence));
 }
 
 result<DecodedScalar,DecodeError> decode_utf16(read dataset<u16> text,u32 offset) on cpu {
