@@ -213,8 +213,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts"],
                 "contract_codec" => &["value_format", "fact_key", "proof_facts", "scalar_fold"],
                 "condition_slots" => &["clause_storage", "condition_index", "fact_key",
-                    "output_bindings",
-    "length_proof", "proof_facts", "proof_origins", "scalar_fold"],
+                    "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
                 "host_file" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["path_core", "ast_storage"]
