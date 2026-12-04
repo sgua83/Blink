@@ -1,4 +1,5 @@
 use super::*;
+use super::execution::NativeFence;
 use std::{collections::VecDeque, rc::Weak, task::Poll};
 
 #[derive(Default)]
@@ -190,7 +191,7 @@ enum Acquisition {
 enum PresentCompletion {
     NoPresent,
     Unfenced,
-    Fenced(VecDeque<VkFence>),
+    Fenced(VecDeque<NativeFence>),
 }
 
 struct PresentCopy {
@@ -568,10 +569,11 @@ impl Swapchain {
         }
     }
     fn queue_present(&mut self, index: u32, acquired: PresentStatus) -> Result<PresentStatus> {
-        let fence = match &mut self.presentation {
-            PresentCompletion::Fenced(pending) => take_present_fence(&self.inner, pending)?,
-            PresentCompletion::NoPresent | PresentCompletion::Unfenced => 0,
+        let next_fence = match &mut self.presentation {
+            PresentCompletion::Fenced(pending) => Some(take_present_fence(&self.inner, pending)?),
+            PresentCompletion::NoPresent | PresentCompletion::Unfenced => None,
         };
+        let fence = next_fence.as_ref().map_or(0, NativeFence::handle);
         let fence_info = PresentFenceInfo {
             kind: 1000275001,
             next: null(),
@@ -592,14 +594,14 @@ impl Swapchain {
         let result = self.inner.observe_device_loss(result);
         // These rejection results still enqueue the wait on the copy signal.
         if matches!(result, 0 | 1000001003 | -1000000000 | -1000001004 | -1000255000 | -1000208000) {
-            if let PresentCompletion::Fenced(pending) = &mut self.presentation {
+            if let (PresentCompletion::Fenced(pending), Some(fence)) = (&mut self.presentation, next_fence) {
                 pending.push_back(fence);
             } else {
                 self.presentation = PresentCompletion::Unfenced;
             }
             self.acquisition = Acquisition::Failed(None);
-        } else if fence != 0 {
-            destroy_present_fence(&self.inner, fence);
+        } else if let Some(fence) = next_fence {
+            fence.release(&self.inner);
         }
         let queued = PresentStatus::read(result, "vkQueuePresentKHR")?;
         if acquired == PresentStatus::Suboptimal {
@@ -610,38 +612,28 @@ impl Swapchain {
     }
 }
 
-fn take_present_fence(inner: &Inner, pending: &mut VecDeque<VkFence>) -> Result<VkFence> {
-    if let Some(&oldest) = pending.front() {
-        let device = inner.owner.device;
-        let functions = &inner.functions;
-        let status = unsafe { (functions.vkGetFenceStatus)(device, oldest) };
-        if status != 1 {
-            check(inner.observe_device_loss(status), "vkGetFenceStatus(present)")?;
-            pending.pop_front();
-            let reset = unsafe { (functions.vkResetFences)(device, 1, &oldest) };
+fn take_present_fence(inner: &Inner, pending: &mut VecDeque<NativeFence>) -> Result<NativeFence> {
+    if let Some(oldest) = pending.front() {
+        if oldest.poll(inner, "vkGetFenceStatus(present)")? {
+            let oldest = pending.pop_front().unwrap();
+            let reset = oldest.reset(inner);
             if let Err(error) = check(inner.observe_device_loss(reset), "vkResetFences(present)") {
-                destroy_present_fence(inner, oldest);
+                oldest.release(inner);
                 return Err(error);
             }
             return Ok(oldest);
         }
     }
     pending.try_reserve(1)?;
-    inner.create_fence()
+    NativeFence::new(inner)
 }
 
-fn wait_present_fence(inner: &Inner, fence: VkFence) {
-    let result = unsafe {
-        (inner.functions.vkWaitForFences)(inner.owner.device, 1, &fence, 1, u64::MAX)
-    };
-    if !matches!(inner.observe_device_loss(result), 0 | -4) {
+fn wait_present_fence(inner: &Inner, fence: &NativeFence) {
+    let result = fence.wait(inner);
+    if !matches!(result, 0 | -4) {
         eprintln!("呈现资源终止：vkWaitForFences={result}");
         std::process::abort();
     }
-}
-
-fn destroy_present_fence(inner: &Inner, fence: VkFence) {
-    unsafe { (inner.functions.vkDestroyFence)(inner.owner.device, fence, null()); }
 }
 
 impl Drop for Swapchain {
@@ -686,12 +678,12 @@ impl Drop for Swapchain {
                 if let PresentCompletion::Fenced(pending) = &mut self.presentation {
                     // The last present fence covers earlier presents to this chain on the same queue.
                     if !self.inner.queue_lost()
-                        && let Some(&last) = pending.back()
+                        && let Some(last) = pending.back()
                     {
                         wait_present_fence(&self.inner, last);
                     }
                     for fence in pending.drain(..) {
-                        destroy_present_fence(&self.inner, fence);
+                        fence.release(&self.inner);
                     }
                 }
                 if let Acquisition::Failed(Some(copy)) = &self.acquisition

@@ -114,6 +114,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("cpu_work", "library/blink/windows/work"),
         ("cpu_time", "library/blink/windows/time"),
         ("vulkan_query", "library/blink/windows/vulkan_query"),
+        ("vulkan_fence", "library/blink/windows/vulkan_fence"),
         ("text_core", "library/blink/text_core"),
     ] {
         for extension in ["b", "h"] {

@@ -508,13 +508,6 @@ pub struct VkMemoryBarrier {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VkFenceCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct VkSubmitInfo {
     pub sType: u32,
     pub pNext: *const c_void,

@@ -23,9 +23,9 @@ use blanguage::{
     ir::{DeviceRequirements, ExecutionPlan as Program, ProgramInterface, SubgroupCapabilities, Ty},
 };
 pub use execution::{GpuCompletion, GpuStageTimestamps, GpuTimestamps};
-use execution::{Completion, CreateQueryPool, Dependencies, DependencySources, DestroyQueryPool,
-    Execution, ExecutionResources, GetQueryPoolResults, QueryPool, ResetQueryPool, TimestampQueries,
-    WriteTimestamp};
+use execution::{Completion, CreateFence, CreateQueryPool, Dependencies, DependencySources, DestroyFence,
+    DestroyQueryPool, Execution, ExecutionResources, GetFenceStatus, GetQueryPoolResults, QueryPool,
+    ResetFences, ResetQueryPool, TimestampQueries, WaitForFences, WriteTimestamp};
 pub use memory::{MemoryBudget, MemoryHeapBudget};
 pub use present::{PresentStatus, Swapchain};
 use raw::*;
@@ -294,11 +294,11 @@ functions! { Functions {
     vkCmdPushConstants:unsafe extern "system" fn(VkCommandBuffer,VkPipelineLayout,u32,u32,u32,*const c_void),
     vkCmdDispatch:unsafe extern "system" fn(VkCommandBuffer,u32,u32,u32),
     vkCmdDispatchIndirect:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,u64),
-    vkCreateFence:unsafe extern "system" fn(VkDevice,*const VkFenceCreateInfo,*const c_void,*mut VkFence)->i32,
-    vkDestroyFence:unsafe extern "system" fn(VkDevice,VkFence,*const c_void),
-    vkResetFences:unsafe extern "system" fn(VkDevice,u32,*const VkFence)->i32,
-    vkWaitForFences:unsafe extern "system" fn(VkDevice,u32,*const VkFence,u32,u64)->i32,
-    vkGetFenceStatus:unsafe extern "system" fn(VkDevice,VkFence)->i32,
+    vkCreateFence:CreateFence,
+    vkDestroyFence:DestroyFence,
+    vkResetFences:ResetFences,
+    vkWaitForFences:WaitForFences,
+    vkGetFenceStatus:GetFenceStatus,
     vkQueueSubmit:unsafe extern "system" fn(VkQueue,u32,*const VkSubmitInfo,VkFence)->i32,
     vkDeviceWaitIdle:unsafe extern "system" fn(VkDevice)->i32,
     vkCreateQueryPool:CreateQueryPool,
@@ -348,17 +348,6 @@ struct Inner {
     submission_sequence: Cell<Option<u64>>,
 }
 impl Inner {
-    fn create_fence(&self) -> Result<VkFence> {
-        let mut fence = 0;
-        let mut info: VkFenceCreateInfo = zero();
-        info.sType = 8;
-        let result = unsafe {
-            (self.functions.vkCreateFence)(self.owner.device, &info, null(), &mut fence)
-        };
-        check(result, "vkCreateFence")?;
-        Ok(fence)
-    }
-
     fn queue_lost(&self) -> bool {
         self.submission_sequence.get().is_none()
     }
@@ -1749,7 +1738,7 @@ impl Commands {
     fn resubmit(&self, point: &mut Completion) -> Result<()> {
         let next = self.end_recording()?;
         point.reset(next - 1)?;
-        self.inner.enqueue(next, point.fence.get(), Some(&self.batch(&[], &[], &[])))
+        self.inner.enqueue(next, point.handle(), Some(&self.batch(&[], &[], &[])))
     }
     fn end_recording(&self) -> Result<u64> {
         let next = self.inner.next_submission()?;

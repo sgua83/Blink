@@ -79,86 +79,140 @@ impl GpuTimestamps {
     }
 }
 
+pub(super) type CreateFence =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkFence) -> i32;
+pub(super) type ResetFences = unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> i32;
+pub(super) type WaitForFences =
+    unsafe extern "system" fn(VkDevice, u32, *const VkFence, u32, u64) -> i32;
+pub(super) type GetFenceStatus = unsafe extern "system" fn(VkDevice, VkFence) -> i32;
+pub(super) type DestroyFence = unsafe extern "system" fn(VkDevice, VkFence, *const c_void);
+type ReportDeviceLoss = unsafe extern "C" fn(*const c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FenceState {
+    handle: VkFence,
+    status: i32,
+    known: u32,
+}
+
+#[repr(C)]
+struct FenceObservation {
+    status: i32,
+    known: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_fence::create_fence_state"]
+    fn create_fence_state(state: *mut FenceState, device: VkDevice, create: CreateFence) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::reset_fence_state"]
+    fn reset_fence_state(state: *mut FenceState, device: VkDevice, reset: ResetFences) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::terminal_fence"]
+    fn terminal_fence(state: *const FenceState, queue_lost: u32) -> FenceObservation;
+    #[link_name = "blink.windows.vulkan_fence::wait_fence"]
+    fn wait_fence(state: *mut FenceState, device: VkDevice, queue_lost: u32,
+        wait: WaitForFences, queue: *const c_void, report_loss: ReportDeviceLoss) -> i32;
+    #[link_name = "blink.windows.vulkan_fence::poll_fence"]
+    fn poll_fence(state: *mut FenceState, device: VkDevice, queue_lost: u32,
+        poll: GetFenceStatus, queue: *const c_void, report_loss: ReportDeviceLoss) -> FenceObservation;
+    #[link_name = "blink.windows.vulkan_fence::inherit_fence_observation"]
+    fn inherit_fence_observation(state: *mut FenceState, completed: *const FenceState);
+    #[link_name = "blink.windows.vulkan_fence::complete_fence_dependency"]
+    fn complete_fence_dependency(state: *mut FenceState, result: i32);
+    #[link_name = "blink.windows.vulkan_fence::release_fence_state"]
+    fn release_fence_state(state: *mut FenceState, device: VkDevice, destroy: DestroyFence);
+}
+
+unsafe extern "C" fn report_device_loss(queue: *const c_void) {
+    unsafe { &*queue.cast::<Inner>() }.observe_device_loss(-4);
+}
+
+pub(super) struct NativeFence(Cell<FenceState>);
+
+impl NativeFence {
+    pub(super) fn new(inner: &Inner) -> Result<Self> {
+        let mut fence = std::mem::MaybeUninit::uninit();
+        let status = unsafe {
+            create_fence_state(fence.as_mut_ptr(), inner.owner.device, inner.functions.vkCreateFence)
+        };
+        check(status, "vkCreateFence")?;
+        Ok(Self(Cell::new(unsafe { fence.assume_init() })))
+    }
+
+    pub(super) fn handle(&self) -> VkFence {
+        self.0.get().handle
+    }
+
+    pub(super) fn reset(&self, inner: &Inner) -> i32 {
+        unsafe { reset_fence_state(self.0.as_ptr(), inner.owner.device, inner.functions.vkResetFences) }
+    }
+
+    fn terminal(&self, queue_lost: bool) -> Option<i32> {
+        let result = unsafe { terminal_fence(self.0.as_ptr(), u32::from(queue_lost)) };
+        (result.known != 0).then_some(result.status)
+    }
+
+    pub(super) fn wait(&self, inner: &Inner) -> i32 {
+        unsafe {
+            wait_fence(self.0.as_ptr(), inner.owner.device, u32::from(inner.queue_lost()),
+                inner.functions.vkWaitForFences, std::ptr::from_ref(inner).cast(), report_device_loss)
+        }
+    }
+
+    pub(super) fn poll(&self, inner: &Inner, operation: &str) -> Result<bool> {
+        let result = unsafe {
+            poll_fence(self.0.as_ptr(), inner.owner.device, u32::from(inner.queue_lost()),
+                inner.functions.vkGetFenceStatus, std::ptr::from_ref(inner).cast(), report_device_loss)
+        };
+        check(result.status, operation)?;
+        Ok(result.known != 0)
+    }
+
+    pub(super) fn release(&self, inner: &Inner) {
+        unsafe { release_fence_state(self.0.as_ptr(), inner.owner.device, inner.functions.vkDestroyFence); }
+    }
+}
+
 pub(super) struct Completion {
     pub inner: Rc<Inner>,
-    pub fence: Cell<VkFence>,
     pub sequence: u64,
-    result: Cell<Option<i32>>,
+    fence: NativeFence,
 }
+
 impl Completion {
     pub fn submit(inner: Rc<Inner>, next: u64, batch: Option<&VkSubmitInfo>) -> Result<Self> {
-        let point = Self::new(inner, next - 1)?;
-        point.inner.enqueue(next, point.fence.get(), batch)?;
+        let fence = NativeFence::new(&inner)?;
+        let point = Self { inner, sequence: next - 1, fence };
+        point.inner.enqueue(next, point.handle(), batch)?;
         Ok(point)
     }
 
-    fn new(inner: Rc<Inner>, sequence: u64) -> Result<Self> {
-        let fence = inner.create_fence()?;
-        Ok(Self {
-            inner,
-            fence: Cell::new(fence),
-            sequence,
-            result: Cell::new(None),
-        })
+    pub(super) fn handle(&self) -> VkFence {
+        self.fence.handle()
     }
+
     pub fn reset(&mut self, sequence: u64) -> Result<()> {
-        let fence = self.fence.get();
-        unsafe {
-            check(
-                (self.inner.functions.vkResetFences)(self.inner.owner.device, 1, &fence),
-                "vkResetFences",
-            )?;
-        }
+        check(self.fence.reset(&self.inner), "vkResetFences")?;
         self.sequence = sequence;
-        self.result.set(None);
         Ok(())
     }
+
     fn terminal_result(&self) -> Option<i32> {
-        self.result.get().or_else(|| self.inner.queue_lost().then_some(-4))
+        self.fence.terminal(self.inner.queue_lost())
     }
-    fn record_observation(&self, result: i32) -> i32 {
-        self.inner.observe_device_loss(result);
-        if matches!(result, 0 | -4) {
-            self.result.set(Some(result));
-        }
-        result
-    }
+
     pub fn wait(&self) -> Result<()> {
-        let r = if let Some(r) = self.terminal_result() {
-            r
-        } else {
-            let fence = self.fence.get();
-            let r = unsafe {
-                (self.inner.functions.vkWaitForFences)(
-                    self.inner.owner.device,
-                    1,
-                    &fence,
-                    1,
-                    u64::MAX,
-                )
-            };
-            self.record_observation(r)
-        };
-        check(r, "vkWaitForFences")
+        check(self.fence.wait(&self.inner), "vkWaitForFences")
     }
+
     fn observed_complete(&self) -> Result<bool> {
         let Some(result) = self.terminal_result() else { return Ok(false); };
         check(result, "vkGetFenceStatus")?;
         Ok(true)
     }
+
     fn is_complete(&self) -> Result<bool> {
-        if self.observed_complete()? {
-            return Ok(true);
-        }
-        let r = unsafe {
-            (self.inner.functions.vkGetFenceStatus)(self.inner.owner.device, self.fence.get())
-        };
-        let r = self.record_observation(r);
-        if r == 1 {
-            return Ok(false);
-        }
-        check(r, "vkGetFenceStatus")?;
-        Ok(true)
+        self.fence.poll(&self.inner, "vkGetFenceStatus")
     }
     pub fn finish_for_drop(&self) {
         if self.terminal_result().is_some() {
@@ -166,18 +220,14 @@ impl Completion {
         }
         if let Err(e) = self.wait() {
             eprintln!("设备提交生命周期终止：{e}");
-            if self.result.get() != Some(-4) {
+            if self.fence.terminal(false) != Some(-4) {
                 std::process::abort();
             }
         }
     }
+
     fn release_fence(&self) {
-        let fence = self.fence.replace(0);
-        if fence != 0 {
-            unsafe {
-                (self.inner.functions.vkDestroyFence)(self.inner.owner.device, fence, null());
-            }
-        }
+        self.fence.release(&self.inner);
     }
 }
 impl Drop for Completion {
@@ -587,7 +637,7 @@ impl Execution {
         let result = point.wait();
         point.finish_for_drop();
         if let Some(previous) = previous {
-            previous.point.result.set(previous.point.result.get().or(point.result.get()));
+            unsafe { inherit_fence_observation(previous.point.fence.0.as_ptr(), point.fence.0.as_ptr()); }
             previous.release_known();
         }
         result
@@ -595,7 +645,7 @@ impl Execution {
     fn take_completed_dependencies(&self, result: i32) -> Option<Dependencies> {
         let dependencies = self.dependencies.take()?;
         // 保留真实原生终态；同队列成功覆盖生产依赖，设备丢失仍是错误。
-        self.point.result.set(Some(self.point.result.get().unwrap_or(result)));
+        unsafe { complete_fence_dependency(self.point.fence.0.as_ptr(), result); }
         Some(dependencies)
     }
     fn release_dependencies(dependencies: Dependencies, result: i32) {
