@@ -555,7 +555,7 @@ impl Swapchain {
             let signal = self.rendered[index as usize];
             let execution = Execution::submit_with(
                 ExecutionResources::Present { commands, _source_pages: source_pages },
-                previous.cloned().map_or(Dependencies::Empty, Dependencies::Single),
+                previous.cloned().map_or_else(Dependencies::default, Dependencies::single),
                 &[self.acquired],
                 &[0x1000],
                 &[signal],

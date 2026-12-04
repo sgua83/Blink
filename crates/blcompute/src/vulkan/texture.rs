@@ -495,7 +495,7 @@ impl Device {
             }
         }
         let buffer = staging.buffer;
-        self.write_image(texture, Some(staging), Dependencies::Empty, |commands, texture, _| {
+        self.write_image(texture, Some(staging), Dependencies::default(), |commands, texture, _| {
             unsafe {
                 (self.inner.functions.vkCmdCopyBufferToImage)(
                     commands.command, buffer, texture.image, 7, copies.regions.len() as u32, copies.regions.as_ptr(),

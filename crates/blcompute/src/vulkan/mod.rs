@@ -2541,7 +2541,7 @@ impl GpuProgram {
         }
         let pending_inputs = dependencies.is_empty();
         let dependencies = if pending_inputs {
-            Dependencies::Empty
+            Dependencies::default()
         } else {
             resource_stage = 0;
             resource_access = 0;

@@ -441,61 +441,194 @@ pub(super) struct Execution {
     discarded: RefCell<Vec<DiscardedDataset>>,
 }
 
+#[repr(C)]
 #[derive(Default)]
-pub(super) enum Dependencies {
-    #[default]
-    Empty,
-    Single(Rc<Execution>),
-    Multiple(Vec<Rc<Execution>>),
+struct NativeSubmissionEntry {
+    sequence: u64,
+    source: *const c_void,
 }
 
-impl Dependencies {
-    pub fn observe(&self, mut observe: impl FnMut(&Execution) -> Result<bool>) -> Result<bool> {
-        let sources = match self {
-            Self::Empty => &[][..],
-            Self::Single(source) => std::slice::from_ref(source),
-            Self::Multiple(sources) => sources.as_slice(),
+#[repr(C)]
+#[derive(Default)]
+struct NativeDependencyRows {
+    data: *mut NativeSubmissionEntry,
+    count: u64,
+    capacity: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeDependencyList {
+    first: NativeSubmissionEntry,
+    rows: NativeDependencyRows,
+}
+
+#[repr(u32)]
+enum DependencyObservation {
+    Waiting = 0,
+    Complete = 1,
+    Failed = 2,
+}
+
+type DependencyReference = unsafe extern "C" fn(*const c_void);
+type ObserveDependency =
+    unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> DependencyObservation;
+type TakeDependencies =
+    unsafe extern "C" fn(*const c_void, i32, *mut NativeDependencyList) -> u32;
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.gpu_dependencies::insert_submission_dependency"]
+    fn insert_submission_dependency(
+        owner: *mut NativeDependencyList, entry: NativeSubmissionEntry, owned: u32,
+        retain: DependencyReference, release: DependencyReference,
+    );
+    #[link_name = "blink.windows.gpu_dependencies::observe_submission_dependencies"]
+    fn observe_submission_dependencies(
+        owner: *const NativeDependencyList, context: *mut c_void, observe: ObserveDependency,
+    ) -> DependencyObservation;
+    #[link_name = "blink.windows.gpu_dependencies::prepare_submission_dependencies"]
+    fn prepare_submission_dependencies(
+        owner: *mut NativeDependencyList, context: *mut c_void, observe: ObserveDependency,
+        release: DependencyReference,
+    ) -> DependencyObservation;
+    #[link_name = "blink.windows.gpu_dependencies::drop_submission_dependencies"]
+    fn drop_submission_dependencies(owner: *mut NativeDependencyList, release: DependencyReference);
+    #[link_name = "blink.windows.gpu_dependencies::retire_submission_dependencies"]
+    fn retire_submission_dependencies(
+        owner: *mut NativeDependencyList, result: i32, take: TakeDependencies,
+        release: DependencyReference, retire: DependencyReference,
+    );
+}
+
+unsafe extern "C" fn retain_execution(source: *const c_void) {
+    unsafe { Rc::increment_strong_count(source.cast::<Execution>()); }
+}
+
+unsafe extern "C" fn release_execution(source: *const c_void) {
+    drop(unsafe { Rc::from_raw(source.cast::<Execution>()) });
+}
+
+unsafe extern "C" fn take_completed_dependencies(
+    source: *const c_void, result: i32, output: *mut NativeDependencyList,
+) -> u32 {
+    let source = unsafe { &*source.cast::<Execution>() };
+    let Some(mut dependencies) = source.dependencies.take() else {
+        return 0;
+    };
+    unsafe {
+        complete_fence_dependency(source.point.fence.0.as_ptr(), result);
+        output.write(std::mem::take(&mut dependencies.0));
+    }
+    1
+}
+
+unsafe extern "C" fn retire_execution(source: *const c_void) {
+    let source = unsafe { Rc::from_raw(source.cast::<Execution>()) };
+    source.release_resources();
+}
+
+struct DependencyObserver<F> {
+    observe: F,
+    result: Result<()>,
+}
+
+impl<F: FnMut(&Execution) -> Result<bool>> DependencyObserver<F> {
+    fn new(observe: F) -> Self {
+        Self { observe, result: Ok(()) }
+    }
+
+    fn context(&mut self) -> *mut c_void {
+        std::ptr::from_mut(self).cast()
+    }
+
+    unsafe extern "C" fn observe(
+        context: *mut c_void, source: *const c_void, recorded_only: u32,
+    ) -> DependencyObservation {
+        let observer = unsafe { &mut *context.cast::<Self>() };
+        let source = unsafe { &*source.cast::<Execution>() };
+        let result = if recorded_only == 0 {
+            (observer.observe)(source)
+        } else {
+            source.point.observed_complete()
         };
-        let mut complete = true;
-        for source in sources {
-            if complete {
-                complete = observe(source)?;
-            } else {
-                // A later execution can already know an error.
-                source.point.observed_complete()?;
+        match result {
+            Ok(true) => DependencyObservation::Complete,
+            Ok(false) => DependencyObservation::Waiting,
+            Err(error) => {
+                observer.result = Err(error);
+                DependencyObservation::Failed
             }
         }
-        Ok(complete)
     }
 
-    fn append_to(self, completed: &mut Vec<Rc<Execution>>) {
-        match self {
-            Self::Empty => {}
-            Self::Single(previous) => completed.push(previous),
-            Self::Multiple(sources) => completed.extend(sources),
+    fn result(self, status: DependencyObservation) -> Result<bool> {
+        self.result.map(|()| matches!(status, DependencyObservation::Complete))
+    }
+
+    fn prepare(&mut self, dependencies: &mut NativeDependencyList) -> DependencyObservation {
+        unsafe {
+            prepare_submission_dependencies(dependencies, self.context(), Self::observe, release_execution)
         }
     }
 }
 
 #[derive(Default)]
-pub(super) enum DependencySources {
-    #[default]
-    Empty,
-    Single(Rc<Execution>),
-    Multiple(BTreeMap<u64, Rc<Execution>>),
+pub(super) struct Dependencies(NativeDependencyList);
+
+impl Dependencies {
+    pub fn single(source: Rc<Execution>) -> Self {
+        let mut sources = DependencySources::default();
+        sources.insert_owned(source);
+        sources.0
+    }
+
+    pub fn observe<F: FnMut(&Execution) -> Result<bool>>(&self, observe: F) -> Result<bool> {
+        let mut observer = DependencyObserver::new(observe);
+        let result = unsafe {
+            observe_submission_dependencies(&self.0, observer.context(), DependencyObserver::<F>::observe)
+        };
+        observer.result(result)
+    }
+
+    fn retire(mut self, result: i32) {
+        unsafe {
+            retire_submission_dependencies(
+                &mut self.0, result, take_completed_dependencies, release_execution, retire_execution,
+            );
+        }
+    }
 }
+
+impl Drop for Dependencies {
+    fn drop(&mut self) {
+        unsafe { drop_submission_dependencies(&mut self.0, release_execution); }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DependencySources(Dependencies);
 
 impl DependencySources {
     pub fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        self.0.0.rows.count == 0
     }
 
     pub fn insert(&mut self, source: &Rc<Execution>) {
-        self.insert_with(source.point.sequence, || source.clone());
+        self.insert_reference(source.point.sequence, Rc::as_ptr(source), 0);
     }
 
     pub fn insert_owned(&mut self, source: Rc<Execution>) {
-        self.insert_with(source.point.sequence, || source);
+        self.insert_reference(source.point.sequence, Rc::into_raw(source), 1);
+    }
+
+    fn insert_reference(&mut self, sequence: u64, source: *const Execution, owned: u32) {
+        unsafe {
+            insert_submission_dependency(
+                &mut self.0.0, NativeSubmissionEntry { sequence, source: source.cast() },
+                owned, retain_execution,
+                release_execution,
+            );
+        }
     }
 
     pub fn insert_pending(&mut self, source: Option<&Rc<Execution>>) -> Result<()> {
@@ -507,52 +640,12 @@ impl DependencySources {
         Ok(())
     }
 
-    fn insert_with(&mut self, sequence: u64, source: impl FnOnce() -> Rc<Execution>) {
-        *self = match std::mem::take(self) {
-            Self::Empty => Self::Single(source()),
-            Self::Single(first) if first.point.sequence == sequence => Self::Single(first),
-            Self::Single(first) => {
-                let mut sources = BTreeMap::new();
-                sources.insert(first.point.sequence, first);
-                sources.insert(sequence, source());
-                Self::Multiple(sources)
-            }
-            Self::Multiple(mut sources) => {
-                sources.entry(sequence).or_insert_with(source);
-                Self::Multiple(sources)
-            }
-        };
-    }
-
     pub fn prepare(self) -> Result<Dependencies> {
-        let mut sources = match self {
-            Self::Empty => return Ok(Dependencies::Empty),
-            Self::Single(source) => {
-                return Ok(if source.is_complete()? {
-                    Dependencies::Empty
-                } else {
-                    Dependencies::Single(source)
-                });
-            }
-            Self::Multiple(sources) => sources.into_values(),
-        };
-        while let Some(source) = sources.next() {
-            if source.is_complete()? {
-                continue;
-            }
-            if sources.len() == 0 {
-                return Ok(Dependencies::Single(source));
-            }
-            let mut pending = Vec::with_capacity(1 + sources.len());
-            pending.push(source);
-            // A later point can already hold an error. Read its recorded result without polling.
-            for later in sources {
-                later.point.observed_complete()?;
-                pending.push(later);
-            }
-            return Ok(Dependencies::Multiple(pending));
-        }
-        Ok(Dependencies::Empty)
+        let mut dependencies = self.0;
+        let mut observer = DependencyObserver::new(Execution::is_complete);
+        let result = observer.prepare(&mut dependencies.0);
+        observer.result(result)?;
+        Ok(dependencies)
     }
 }
 
@@ -619,7 +712,7 @@ impl Execution {
         if let Some(result) = self.point.terminal_result()
             && let Some(dependencies) = self.dependencies.take()
         {
-            Self::release_dependencies(dependencies, result);
+            dependencies.retire(result);
             self.release_resources();
         }
     }
@@ -641,43 +734,6 @@ impl Execution {
             previous.release_known();
         }
         result
-    }
-    fn take_completed_dependencies(&self, result: i32) -> Option<Dependencies> {
-        let dependencies = self.dependencies.take()?;
-        // 保留真实原生终态；同队列成功覆盖生产依赖，设备丢失仍是错误。
-        unsafe { complete_fence_dependency(self.point.fence.0.as_ptr(), result); }
-        Some(dependencies)
-    }
-    fn release_dependencies(dependencies: Dependencies, result: i32) {
-        let (mut completed, mut index) = match dependencies {
-            Dependencies::Empty => return,
-            Dependencies::Single(previous) => {
-                let Some(sources) = previous.take_completed_dependencies(result) else {
-                    return;
-                };
-                if matches!(sources, Dependencies::Empty) {
-                    previous.release_resources();
-                    return;
-                }
-                let mut completed = vec![previous];
-                sources.append_to(&mut completed);
-                (completed, 1)
-            }
-            Dependencies::Multiple(completed) => (completed, 0),
-        };
-        while index < completed.len() {
-            let previous = &completed[index];
-            let Some(sources) = previous.take_completed_dependencies(result) else {
-                completed.swap_remove(index);
-                continue;
-            };
-            sources.append_to(&mut completed);
-            index += 1;
-        }
-        // Publish the entire closure before destructors can consult an earlier point.
-        for previous in completed.into_iter().rev() {
-            previous.release_resources();
-        }
     }
     fn release_resources(&self) {
         drop(self.resources.take());

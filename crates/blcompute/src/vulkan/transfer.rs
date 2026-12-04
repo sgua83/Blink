@@ -144,7 +144,7 @@ impl Device {
                 _staging: staging,
                 covers_view_sources,
             },
-            Dependencies::Empty,
+            Dependencies::default(),
         )
     }
 }
@@ -402,7 +402,7 @@ impl<'a> PendingReadback<'a> {
         let executions = match readback.commands {
             Some(commands) => {
                 commands.barrier(0x1000, 0x4000, 0x1000, 0x2000);
-                Dependencies::Single(Execution::submit(
+                Dependencies::single(Execution::submit(
                     ExecutionResources::DatasetReadback { commands, _source_pages: readback.source_pages },
                     dependencies,
                 )?)

@@ -1,10 +1,9 @@
 module blink.windows.cpu_image;
 import blink.windows.coff;
+import blink.windows.native_rows;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 size) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap, u32 flags, address data, u64 size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap, u32 flags, address data) on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
 extern "C" handle GetCurrentProcess() on cpu from "KERNEL32.dll";
 extern "C" address VirtualAlloc(address base, u64 size, u32 kind, u32 protection) on cpu from "KERNEL32.dll";
@@ -28,7 +27,6 @@ const u64 U32_MAX = 4294967295u64;
 const u64 I32_MAX = 2147483647u64;
 
 struct RuntimeFunction { u32 begin; u32 end; u32 unwind; };
-struct Rows { address data; u64 count; u64 capacity; };
 struct ImageOwner { address base; Rows registered; Rows libraries; };
 struct ImportSlot { ImageName name; u64 offset; };
 struct Search { u64 index; bool found; };
@@ -59,30 +57,6 @@ ImageError failure(ImageFailure kind, u32 detail) on cpu {
 ImageResult empty_result(ImageError error) on cpu {
     address empty = unsafe_address(0u64);
     return ImageResult(empty, empty, empty, empty, empty, error);
-}
-
-Rows empty_rows() on cpu { return Rows(unsafe_address(0u64), 0u64, 0u64); }
-
-void free_bytes(address bytes) on cpu {
-    if (address_bits(bytes) != 0u64) { HeapFree(GetProcessHeap(), 0, bytes); }
-}
-
-bool reserve_one(inout Rows rows, u64 stride) on cpu requires nonzero(stride) {
-    if (rows.count < rows.capacity) { return true; }
-    u64 capacity = rows.capacity == 0u64 ? 4u64 : rows.capacity * 2u64;
-    address data = rows.capacity == 0u64
-        ? HeapAlloc(GetProcessHeap(), 0, capacity * stride)
-        : HeapReAlloc(GetProcessHeap(), 0, rows.data, capacity * stride);
-    if (address_bits(data) == 0u64) { return false; }
-    rows.data = data;
-    rows.capacity = capacity;
-    return true;
-}
-
-void shift_rows(Rows rows, u64 index, u64 stride) on cpu {
-    if (index == rows.count) { return; }
-    RtlMoveMemory(offset_at(rows.data, (index + 1u64) * stride), offset_at(rows.data, index * stride),
-        (rows.count - index) * stride);
 }
 
 i32 compare_bytes(ReadBytes a, ReadBytes b) on cpu {

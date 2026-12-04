@@ -109,7 +109,9 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     let shared_type_layout_job = jobs.iter().position(|job| job.name == "shared_type_layout").unwrap();
     jobs[value_format_job].inputs.push(shared_type_layout_job);
     for (name, source) in [
+        ("native_rows", "library/blink/windows/native_rows"),
         ("cpu_image", "library/blink/windows/cpu_image"),
+        ("gpu_dependencies", "library/blink/windows/gpu_dependencies"),
         ("cpu_sort", "library/blink/windows/cpu_sort"),
         ("cpu_work", "library/blink/windows/work"),
         ("cpu_time", "library/blink/windows/time"),
@@ -122,6 +124,12 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
             println!("cargo:rerun-if-changed=../../{source}.{extension}");
         }
         jobs.push(compile(name, &format!("../../{source}.b"), "../../library", object(name)));
+    }
+    let native_rows = jobs.iter().position(|job| job.name == "native_rows").unwrap();
+    for job in &mut jobs {
+        if matches!(job.name, "cpu_image" | "gpu_dependencies") {
+            job.inputs.push(native_rows);
+        }
     }
     println!("cargo:rerun-if-changed=src/codec/asset_io.h");
     let asset_io = jobs.len();
