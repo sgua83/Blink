@@ -1,4 +1,5 @@
 module bootstrap.type_layout;
+import bootstrap.active_types;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
@@ -6,17 +7,17 @@ extern "C" address HeapReAlloc(handle heap, u32 flags, address rows, usize bytes
 extern "C" i32 HeapFree(handle heap, u32 flags, address rows) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
-extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read ReferenceShape shape) on cpu {
+extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read ReferenceShape shape,
+        address visited, NameBytes name) on cpu {
     if (cursor.phase == 0) {
         if (shape.arguments == 0u64 && shape.fields == 0u64 && shape.variants == 0u64
             && shape.signature == 0 && shape.array == 0 && shape.view == 0 && shape.dataset == 0) {
             return ReferenceStep(0u64, ReferenceNeed::Done);
         }
+        if (!enter_type(visited, TypeIdentity::Reference, name)) {
+            return ReferenceStep(0u64, ReferenceNeed::Done);
+        }
         cursor.phase = 1;
-        return ReferenceStep(0u64, ReferenceNeed::Enter);
-    }
-    if (cursor.phase == 1) {
-        cursor.phase = 2;
         if (shape.signature != 0) {
             return ReferenceStep(0u64, ReferenceNeed::Signature);
         }

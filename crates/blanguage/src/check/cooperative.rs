@@ -81,7 +81,7 @@ impl<'a> CallParameters<'a>{
                     CallParameterKind::Value(ty) | CallParameterKind::Reference {ty,..} => ty,
                 };
                 unsafe { world.call(world.validate_type_references(ty,caller.source(),span,
-                    caller.module(),caller.imports(),&mut BTreeSet::new())).await }?;
+                    caller.module(),caller.imports(),&mut crate::frontend::ActiveTypes::default())).await }?;
                 Ok(Some(Cow::Borrowed(ty)))
             }
         }

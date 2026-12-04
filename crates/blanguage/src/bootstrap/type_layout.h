@@ -2,6 +2,7 @@ module bootstrap.type_layout;
 import codec.type_layout;
 import codec.layout;
 import codec.builtin_type;
+import bootstrap.names;
 
 enum StorageMode:u32 { Borrow=0; CleanupBorrow=1; CleanupRequirement=2; };
 enum StorageNeed:u32 {
@@ -13,8 +14,8 @@ extern "C" StorageStep storage_step(inout StorageCursor cursor, read TypeNode no
     u32 empty_dataset, u32 found) on cpu;
 
 enum ReferenceNeed:u32 {
-    Done=0; Enter=1; Signature=2; Parameter=3; Result=4;
-    Argument=5; Field=6; Variant=7; Array=8; View=9; Dataset=10;
+    Done=0; Signature=1; Parameter=2; Result=3;
+    Argument=4; Field=5; Variant=6; Array=7; View=8; Dataset=9;
 };
 struct ReferenceCursor { usize next; u32 phase; };
 struct ReferenceShape {
@@ -22,7 +23,8 @@ struct ReferenceShape {
     u32 signature; u32 result; u32 array; u32 view; u32 dataset;
 };
 struct ReferenceStep { usize index; ReferenceNeed need; };
-extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read ReferenceShape shape) on cpu;
+extern "C" ReferenceStep reference_step(inout ReferenceCursor cursor, read ReferenceShape shape,
+    address visited, NameBytes name) on cpu;
 
 extern "C" usize dataset_count(address value, TypeHost host) on cpu
     requires nonzero(host.inspect) requires nonzero(host.child);

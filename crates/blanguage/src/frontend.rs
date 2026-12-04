@@ -1498,7 +1498,7 @@ impl World {
 
     pub(crate) async fn validate_type_references(
         &self, ty: &ir::Ty, source: &Source, span: Span, module: &str, imports: &crate::names::Imports,
-        consumed: &mut BTreeSet<String>,
+        visited: &mut ActiveTypes,
     ) -> crate::Result<()> {
         use ir::ReferenceNeed;
 
@@ -1506,15 +1506,9 @@ impl World {
         let mut parameters = Vec::new();
         let mut result = None;
         loop {
-            let step = walk.step();
+            let step = walk.step(visited);
             let nested = match step.need {
                 ReferenceNeed::Done => return Ok(()),
-                ReferenceNeed::Enter => {
-                    if !consumed.insert(ty.name.clone()) {
-                        return Ok(());
-                    }
-                    continue;
-                }
                 ReferenceNeed::Signature => {
                     let function = ty.function.as_deref().unwrap();
                     (parameters, result, _) = unsafe {
@@ -1543,12 +1537,12 @@ impl World {
                         self.call(self.ty_inner(reference, source, span, module, imports, &mut ActiveTypes::default())).await
                     }?;
                     return unsafe {
-                        self.call(self.validate_type_references(&element, source, span, module, imports, consumed)).await
+                        self.call(self.validate_type_references(&element, source, span, module, imports, visited)).await
                     };
                 }
             };
             unsafe {
-                self.call(self.validate_type_references(nested, source, span, module, imports, consumed)).await
+                self.call(self.validate_type_references(nested, source, span, module, imports, visited)).await
             }?;
         }
     }
@@ -1561,7 +1555,7 @@ impl World {
         imports: &crate::names::Imports,
     ) -> Result<ir::Ty> {
         let ty = unsafe { self.call(self.ty_inner(name, source, span, module, imports, &mut ActiveTypes::default())) .await }?;
-        unsafe { self.call(self.validate_type_references(&ty, source, span, module, imports, &mut BTreeSet::new())) .await }?;
+        unsafe { self.call(self.validate_type_references(&ty, source, span, module, imports, &mut ActiveTypes::default())).await }?;
         Ok(ty)
     }
     pub(crate) async fn ty_inner(

@@ -114,7 +114,7 @@ impl StorageWalk {
 #[repr(u32)]
 #[cfg(feature = "compiler")]
 pub(crate) enum ReferenceNeed {
-    Done, Enter, Signature, Parameter, Result, Argument, Field, Variant, Array, View, Dataset,
+    Done, Signature, Parameter, Result, Argument, Field, Variant, Array, View, Dataset,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -144,16 +144,18 @@ pub(crate) struct ReferenceStep {
 }
 
 #[cfg(feature = "compiler")]
-pub(crate) struct ReferenceWalk {
+pub(crate) struct ReferenceWalk<'a> {
     cursor: ReferenceCursor,
     shape: ReferenceShape,
+    name: &'a str,
 }
 
 #[cfg(feature = "compiler")]
-impl ReferenceWalk {
-    pub(crate) fn new(ty: &Ty) -> Self {
+impl<'a> ReferenceWalk<'a> {
+    pub(crate) fn new(ty: &'a Ty) -> Self {
         Self {
             cursor: ReferenceCursor::default(),
+            name: &ty.name,
             shape: ReferenceShape {
                 arguments: ty.arguments.len(),
                 fields: ty.fields.len(),
@@ -173,8 +175,8 @@ impl ReferenceWalk {
         self.shape.result = u32::from(result);
     }
 
-    pub(crate) fn step(&mut self) -> ReferenceStep {
-        unsafe { b_reference_step(&mut self.cursor, &self.shape) }
+    pub(crate) fn step(&mut self, visited: &mut crate::frontend::ActiveTypes) -> ReferenceStep {
+        unsafe { b_reference_step(&mut self.cursor, &self.shape, visited, crate::names::Bytes::new(self.name)) }
     }
 }
 
@@ -183,7 +185,8 @@ unsafe extern "C" {
     fn b_numeric(value:*const c_void,host:NumericHost)->u32;
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.type_layout::reference_step"]
-    fn b_reference_step(cursor: &mut ReferenceCursor, shape: &ReferenceShape) -> ReferenceStep;
+    fn b_reference_step(cursor: &mut ReferenceCursor, shape: &ReferenceShape,
+        visited: &mut crate::frontend::ActiveTypes, name: crate::names::Bytes) -> ReferenceStep;
     #[cfg(feature = "compiler")]
     #[link_name = "bootstrap.type_layout::storage_step"]
     fn b_storage_step(cursor: &mut StorageCursor, node: &Node, empty_dataset: u32, found: u32) -> StorageStep;
