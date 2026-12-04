@@ -5,6 +5,7 @@ mod commands;
 mod descriptors;
 mod execution;
 mod memory;
+mod pipelines;
 mod prefix;
 mod present;
 mod raw;
@@ -31,6 +32,7 @@ use execution::{Completion, CreateFence, CreateQueryPool, Dependencies, Dependen
     DestroyQueryPool, Execution, ExecutionResources, GetFenceStatus, GetQueryPoolResults, QueryPool,
     ResetFences, ResetQueryPool, TimestampQueries, WaitForFences, WriteTimestamp};
 pub use memory::{MemoryBudget, MemoryHeapBudget};
+use pipelines::{CreatePipelines, CreateVulkanObject, DestroyVulkanObject, NativePipelines};
 pub use present::{PresentStatus, Swapchain};
 use raw::*;
 pub use ray::{Acceleration, BottomLevel, RayInstance};
@@ -273,14 +275,14 @@ functions! { Functions {
     vkBindBufferMemory:unsafe extern "system" fn(VkDevice,VkBuffer,VkDeviceMemory,u64)->i32,
     vkMapMemory:unsafe extern "system" fn(VkDevice,VkDeviceMemory,u64,u64,u32,*mut *mut c_void)->i32,
     vkUnmapMemory:unsafe extern "system" fn(VkDevice,VkDeviceMemory),
-    vkCreateDescriptorSetLayout:unsafe extern "system" fn(VkDevice,*const VkDescriptorSetLayoutCreateInfo,*const c_void,*mut VkDescriptorSetLayout)->i32,
-    vkDestroyDescriptorSetLayout:unsafe extern "system" fn(VkDevice,VkDescriptorSetLayout,*const c_void),
-    vkCreatePipelineLayout:unsafe extern "system" fn(VkDevice,*const VkPipelineLayoutCreateInfo,*const c_void,*mut VkPipelineLayout)->i32,
-    vkDestroyPipelineLayout:unsafe extern "system" fn(VkDevice,VkPipelineLayout,*const c_void),
-    vkCreateShaderModule:unsafe extern "system" fn(VkDevice,*const VkShaderModuleCreateInfo,*const c_void,*mut VkShaderModule)->i32,
-    vkDestroyShaderModule:unsafe extern "system" fn(VkDevice,VkShaderModule,*const c_void),
-    vkCreateComputePipelines:unsafe extern "system" fn(VkDevice,VkPipelineCache,u32,*const VkComputePipelineCreateInfo,*const c_void,*mut VkPipeline)->i32,
-    vkDestroyPipeline:unsafe extern "system" fn(VkDevice,VkPipeline,*const c_void),
+    vkCreateDescriptorSetLayout:CreateVulkanObject,
+    vkDestroyDescriptorSetLayout:DestroyVulkanObject,
+    vkCreatePipelineLayout:CreateVulkanObject,
+    vkDestroyPipelineLayout:DestroyVulkanObject,
+    vkCreateShaderModule:CreateVulkanObject,
+    vkDestroyShaderModule:DestroyVulkanObject,
+    vkCreateComputePipelines:CreatePipelines,
+    vkDestroyPipeline:DestroyVulkanObject,
     vkCreateDescriptorPool:commands::CreatePool,
     vkDestroyDescriptorPool:commands::DestroyPool,
     vkAllocateDescriptorSets:AllocateDescriptorSet,
@@ -1645,20 +1647,6 @@ impl StagePipelines {
         self.terminal_scans[usize::from(scan::groups(count) > 1)]
     }
 
-    fn handles(&self) -> impl Iterator<Item = VkPipeline> + '_ {
-        std::iter::once(self.main)
-            .chain(self.tail)
-            .chain(self.scan_add)
-            .chain(self.finish)
-            .chain(self.dispatch.as_ref().map(|prepare| prepare.pipeline))
-            .chain(self.selector)
-            .chain(self.sort.iter().copied())
-            .chain(self.segmented_single_group)
-            .chain(self.terminal_scans.iter().filter_map(|pipeline| match pipeline {
-                Some(TerminalPipeline::Alternate(handle)) => Some(*handle),
-                _ => None,
-            }))
-    }
 }
 
 // The compute bind point belongs to this recording of one compiled layout.
@@ -1707,23 +1695,7 @@ struct Compiled {
     set_layout: VkDescriptorSetLayout,
     layout: VkPipelineLayout,
     stages: Vec<StagePipelines>,
-}
-impl Drop for Compiled {
-    fn drop(&mut self) {
-        unsafe {
-            let f = &self.inner.functions;
-            let d = self.inner.owner.device;
-            for handle in self.stages.iter().flat_map(StagePipelines::handles) {
-                (f.vkDestroyPipeline)(d, handle, null());
-            }
-            if self.layout != 0 {
-                (f.vkDestroyPipelineLayout)(d, self.layout, null());
-            }
-            if self.set_layout != 0 {
-                (f.vkDestroyDescriptorSetLayout)(d, self.set_layout, null());
-            }
-        }
-    }
+    native: Option<NativePipelines>,
 }
 struct Scratch {
     buffers: Vec<PagedBuffer>,
@@ -1742,64 +1714,6 @@ struct ScratchUse {
     slot: usize,
     reused: bool,
     prepare_map: bool,
-}
-fn pipeline(
-    inner: &Inner,
-    layout: VkPipelineLayout,
-    words: &[u32],
-    subgroup: bool,
-    entry: &CStr,
-    continuation: Option<u64>,
-) -> Result<VkPipeline> {
-    unsafe {
-        let f = &inner.functions;
-        let device = inner.owner.device;
-        let mut ci: VkShaderModuleCreateInfo = zero();
-        ci.sType = 16;
-        ci.codeSize = words.len() * 4;
-        ci.pCode = words.as_ptr();
-        let mut module = 0;
-        check(
-            (f.vkCreateShaderModule)(device, &ci, null(), &mut module),
-            "vkCreateShaderModule",
-        )?;
-        let mut pipeline: VkComputePipelineCreateInfo = zero();
-        pipeline.sType = 29;
-        pipeline.layout = layout;
-        pipeline.basePipelineIndex = -1;
-        pipeline.stage.sType = 18;
-        pipeline.stage.stage = 0x20;
-        pipeline.stage.module = module;
-        let required = sort::RequiredSize {
-            kind: 1000225001,
-            next: null(),
-            size: 32,
-        };
-        if subgroup {
-            pipeline.stage.flags = 2;
-            pipeline.stage.pNext = (&required as *const sort::RequiredSize).cast();
-        }
-        pipeline.stage.pName = entry.as_ptr();
-        let map = VkSpecializationMapEntry {
-            constantID: blanguage::spirv::DISPATCH_CONTINUATION_SPEC_ID,
-            offset: 0,
-            size: size_of::<u64>(),
-        };
-        let data = continuation.map(|value| value.to_le());
-        let specialization = data.as_ref().map(|value| VkSpecializationInfo {
-            mapEntryCount: 1,
-            pMapEntries: &map,
-            dataSize: size_of::<u64>(),
-            pData: std::ptr::from_ref(value).cast(),
-        });
-        pipeline.stage.pSpecializationInfo = specialization.as_ref()
-            .map_or(null(), |info| std::ptr::from_ref(info).cast());
-        let mut handle = 0;
-        let result = (f.vkCreateComputePipelines)(device, 0, 1, &pipeline, null(), &mut handle);
-        (f.vkDestroyShaderModule)(device, module, null());
-        check(result, "vkCreateComputePipelines")?;
-        Ok(handle)
-    }
 }
 #[derive(Clone)]
 pub struct GpuProgram {
@@ -1948,104 +1862,65 @@ impl GpuProgram {
                 return Err(error("计算程序超出目标设备的资源能力"));
             }
         }
+        let program = image.shared_program();
+        let native = has_pipeline.then(|| NativePipelines::new(inner.clone(), &program, auxiliary)).transpose()?;
         let mut out = Compiled {
             inner,
-            program: image.shared_program(),
-            set_layout: 0,
-            layout: 0,
+            program,
+            set_layout: native.as_ref().map_or(0, |value| value.set_layout),
+            layout: native.as_ref().map_or(0, |value| value.layout),
             stages: Vec::new(),
+            native,
         };
-        if has_pipeline {
-            unsafe {
-                let f = &out.inner.functions;
-                let device = out.inner.owner.device;
-                let bindings: Vec<_> = (0..out.program.buffers().len())
-                    .map(|_| (7, 1))
-                    .chain((0..out.program.accelerations().len()).map(|_| (1000150000, 1)))
-                    .chain(out.program.textures().iter().map(|t| (1, t.elements())))
-                    .chain((0..auxiliary).map(|_| (7, 1)))
-                    .enumerate()
-                    .map(|(i, (kind, count))| VkDescriptorSetLayoutBinding {
-                        binding: i as u32,
-                        descriptorType: kind,
-                        descriptorCount: count,
-                        stageFlags: 0x20,
-                        pImmutableSamplers: null(),
-                    })
-                    .collect();
-                let mut ci: VkDescriptorSetLayoutCreateInfo = zero();
-                ci.sType = 32;
-                ci.bindingCount = bindings.len() as u32;
-                ci.pBindings = bindings.as_ptr();
-                check(
-                    (f.vkCreateDescriptorSetLayout)(device, &ci, null(), &mut out.set_layout),
-                    "vkCreateDescriptorSetLayout",
-                )?;
-                let range = VkPushConstantRange {
-                    stageFlags: 0x20,
-                    offset: 0,
-                    size: out.program.uniform_bytes(),
-                };
-                let mut layout: VkPipelineLayoutCreateInfo = zero();
-                layout.sType = 30;
-                layout.setLayoutCount = 1;
-                layout.pSetLayouts = &out.set_layout;
-                layout.pushConstantRangeCount = 1;
-                layout.pPushConstantRanges = &range;
-                check(
-                    (f.vkCreatePipelineLayout)(device, &layout, null(), &mut out.layout),
-                    "vkCreatePipelineLayout",
-                )?;
-                for (stage, shader) in image.stages().iter().enumerate() {
-                    let make = |words: &[u32]| pipeline(&out.inner, out.layout, words, false, c"main", None);
-                    let stage_layout = &out.program.stages()[stage];
-                    let entry = shader.dispatch.as_deref().map(prefix::entry);
-                    let packed = entry == Some(prefix::PREPARE_ENTRY);
-                    let continuation = packed.then_some(blanguage::spirv::DISPATCH_RECORD_BYTES as u64);
-                    // The compiled owner records each handle before another creation can fail.
-                    out.stages.push(StagePipelines {
-                        main: make(&shader.main)?,
-                        tail: None,
-                        scan_add: None,
-                        finish: None,
-                        dispatch: None,
-                        selector: None,
-                        sort: Vec::new(),
-                        segmented_single_group: None,
-                        terminal_scans: [None; 2],
-                    });
-                    let pipelines = &mut out.stages[stage];
-                    pipelines.tail = shader.tail.as_deref().map(make).transpose()?;
-                    pipelines.scan_add = shader.scan_add.as_deref().map(make).transpose()?;
-                    pipelines.finish = shader.finish.as_ref().map(|(_, words)| {
-                        let offset = if stage_layout.selection.is_some() { continuation } else { None };
-                        pipeline(&out.inner, out.layout, words, false, c"main", offset)
-                    }).transpose()?;
-                    pipelines.dispatch = shader.dispatch.as_deref().zip(entry).map(|(words, name)| {
-                        let offset = if matches!(stage_layout.operation, blanguage::ir::Operation::StableSort(_)) {
-                            continuation
-                        } else {
-                            None
-                        };
-                        pipeline(&out.inner, out.layout, words, false, name, offset)
-                            .map(|pipeline| prefix::Preparation { pipeline, packed })
-                    }).transpose()?;
-                    pipelines.selector = shader.selector.as_deref().map(make).transpose()?;
-                    use blanguage::spirv::TerminalScan;
-                    let entries = shader.additional_shaders(&out.program, stage_layout);
-                    for shader in entries.sort {
-                        pipelines.sort.push(pipeline(&out.inner, out.layout, &shader.words, shader.ranks, c"main", None)?);
-                    }
-                    pipelines.segmented_single_group = entries.segmented_single_group
-                        .map(|shader| make(&shader.words)).transpose()?;
-                    for (pipeline, shader) in pipelines.terminal_scans.iter_mut().zip(entries.terminal_scans) {
-                        *pipeline = match shader {
-                            Some(TerminalScan::Canonical) => Some(TerminalPipeline::Canonical),
-                            Some(TerminalScan::Alternate(shader)) =>
-                                Some(TerminalPipeline::Alternate(make(&shader.words)?)),
-                            None => None,
-                        };
-                    }
+        if let Some(native) = &out.native {
+            for (stage, shader) in image.stages().iter().enumerate() {
+                let make = |words: &[u32]| native.shader(words, false, c"main", None);
+                let stage_layout = &out.program.stages()[stage];
+                let entry = shader.dispatch.as_deref().map(prefix::entry);
+                let packed = entry == Some(prefix::PREPARE_ENTRY);
+                let continuation = packed.then_some(blanguage::spirv::DISPATCH_RECORD_BYTES as u64);
+                out.stages.push(StagePipelines {
+                    main: make(&shader.main)?,
+                    tail: None,
+                    scan_add: None,
+                    finish: None,
+                    dispatch: None,
+                    selector: None,
+                    sort: Vec::new(),
+                    segmented_single_group: None,
+                    terminal_scans: [None; 2],
+                });
+                let pipelines = &mut out.stages[stage];
+                pipelines.tail = shader.tail.as_deref().map(make).transpose()?;
+                pipelines.scan_add = shader.scan_add.as_deref().map(make).transpose()?;
+                pipelines.finish = shader.finish.as_ref().map(|(_, words)| {
+                    let offset = if stage_layout.selection.is_some() { continuation } else { None };
+                    native.shader(words, false, c"main", offset)
+                }).transpose()?;
+                pipelines.dispatch = shader.dispatch.as_deref().zip(entry).map(|(words, name)| {
+                    let offset = if matches!(stage_layout.operation, blanguage::ir::Operation::StableSort(_)) {
+                        continuation
+                    } else {
+                        None
+                    };
+                    native.shader(words, false, name, offset)
+                        .map(|pipeline| prefix::Preparation { pipeline, packed })
+                }).transpose()?;
+                pipelines.selector = shader.selector.as_deref().map(make).transpose()?;
+                use blanguage::spirv::TerminalScan;
+                let entries = shader.additional_shaders(&out.program, stage_layout);
+                for shader in entries.sort {
+                    pipelines.sort.push(native.shader(&shader.words, shader.ranks, c"main", None)?);
+                }
+                pipelines.segmented_single_group = entries.segmented_single_group
+                    .map(|shader| make(&shader.words)).transpose()?;
+                for (pipeline, shader) in pipelines.terminal_scans.iter_mut().zip(entries.terminal_scans) {
+                    *pipeline = match shader {
+                        Some(TerminalScan::Canonical) => Some(TerminalPipeline::Canonical),
+                        Some(TerminalScan::Alternate(shader)) =>
+                            Some(TerminalPipeline::Alternate(make(&shader.words)?)),
+                        None => None,
+                    };
                 }
             }
         }

@@ -11,14 +11,12 @@ pub type VkDeviceMemory = u64;
 pub type VkSampler = u64;
 pub type VkDescriptorSetLayout = u64;
 pub type VkPipelineLayout = u64;
-pub type VkShaderModule = u64;
 pub type VkPipeline = u64;
 pub type VkDescriptorPool = u64;
 pub type VkDescriptorSet = u64;
 pub type VkCommandPool = u64;
 pub type VkFence = u64;
 pub type VkSemaphore = u64;
-pub type VkPipelineCache = u64;
 #[repr(C)]
 pub struct VkPhysicalDeviceFeatures2 {
     pub sType: u32,
@@ -313,86 +311,6 @@ pub struct VkMappedMemoryRange {
     pub memory: VkDeviceMemory,
     pub offset: u64,
     pub size: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkDescriptorSetLayoutBinding {
-    pub binding: u32,
-    pub descriptorType: u32,
-    pub descriptorCount: u32,
-    pub stageFlags: u32,
-    pub pImmutableSamplers: *const VkSampler,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkDescriptorSetLayoutCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub bindingCount: u32,
-    pub pBindings: *const VkDescriptorSetLayoutBinding,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkPushConstantRange {
-    pub stageFlags: u32,
-    pub offset: u32,
-    pub size: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkPipelineLayoutCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub setLayoutCount: u32,
-    pub pSetLayouts: *const VkDescriptorSetLayout,
-    pub pushConstantRangeCount: u32,
-    pub pPushConstantRanges: *const VkPushConstantRange,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkShaderModuleCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub codeSize: usize,
-    pub pCode: *const u32,
-}
-#[repr(C)]
-pub struct VkSpecializationMapEntry {
-    pub constantID: u32,
-    pub offset: u32,
-    pub size: usize,
-}
-#[repr(C)]
-pub struct VkSpecializationInfo {
-    pub mapEntryCount: u32,
-    pub pMapEntries: *const VkSpecializationMapEntry,
-    pub dataSize: usize,
-    pub pData: *const c_void,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkPipelineShaderStageCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub stage: u32,
-    pub module: VkShaderModule,
-    pub pName: *const c_char,
-    pub pSpecializationInfo: *const c_void,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkComputePipelineCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub stage: VkPipelineShaderStageCreateInfo,
-    pub layout: VkPipelineLayout,
-    pub basePipelineHandle: VkPipeline,
-    pub basePipelineIndex: i32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

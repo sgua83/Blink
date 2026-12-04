@@ -16,12 +16,6 @@ pub(super) struct ControlProperties {
     pub max_groups: u32,
     pub stages: u32,
 }
-#[repr(C)]
-pub(super) struct RequiredSize {
-    pub kind: u32,
-    pub next: *const c_void,
-    pub size: u32,
-}
 
 pub(super) struct Storage {
     pairs: [PagedBuffer; 2],
