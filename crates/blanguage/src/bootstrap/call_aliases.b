@@ -2,12 +2,15 @@ module bootstrap.call_aliases;
 import bootstrap.fact_key;
 
 bool incompatible(ArgumentInfo a,ArgumentInfo b) on cpu {
- return a.exclusive!=0||b.exclusive!=0
-  ||(a.declared_dataset!=0&&a.value!=0)
-  ||(b.declared_dataset!=0&&b.value!=0)
-  ||(a.declared_dataset!=0&&b.declared_dataset!=0
-    &&((a.atomic!=0&&b.atomic==0)||(b.atomic!=0&&a.atomic==0)))
-  ||(a.value!=0&&a.owned_value!=0)||(b.value!=0&&b.owned_value!=0);
+ bool value_a=a.access==AliasAccess::Value;
+ bool value_b=b.access==AliasAccess::Value;
+ bool atomic_a=a.access==AliasAccess::Atomic;
+ bool atomic_b=b.access==AliasAccess::Atomic;
+ return a.access==AliasAccess::Write || a.access==AliasAccess::InOut
+  || b.access==AliasAccess::Write || b.access==AliasAccess::InOut
+  || (value_a&&(a.declared_dataset!=0||a.owned_value!=0))
+  || (value_b&&(b.declared_dataset!=0||b.owned_value!=0))
+  || (a.declared_dataset!=0&&b.declared_dataset!=0&&atomic_a!=atomic_b);
 }
 extern "C" u32 identities_overlap(IdentitySpan a,IdentitySpan b) on cpu {
  u64 i=0u64;
@@ -23,22 +26,34 @@ extern "C" u32 identities_overlap(IdentitySpan a,IdentitySpan b) on cpu {
  }
  return 0;
 }
+u32 stored_word(FieldSpan fields,u64 index) on cpu {
+ return unsafe_position<u32>(unsafe_address(address_bits(fields.stored)+index*size_of<u32>()));
+}
+struct StageWord {u32 start;u32 end;};
+StageWord stage_word(FieldSpan fields,u64 index,AliasHost host) on cpu requires nonzero(host.component) {
+ FieldWord component=host.component(fields.layout,index);
+ u32 start=address_bits(fields.stored)==0u64 ? fields.offset+component.offset : stored_word(fields,index);
+ return StageWord(start,start+component.bytes);
+}
+u32 region_word(FieldSpan fields,u64 index,AliasHost host) on cpu requires nonzero(host.component) {
+ if(address_bits(fields.stored)!=0u64){return stored_word(fields,index);}
+ return fields.offset+host.component(fields.layout,index).offset;
+}
 u32 overlaps(address context,u64 a,u64 b,ArgumentInfo first,ArgumentInfo second,AliasHost host) on cpu
  requires nonzero(host.stage)
- requires nonzero(host.stage_word)
+ requires nonzero(host.component)
  requires nonzero(host.place_overlap)
  requires nonzero(host.region)
- requires nonzero(host.region_word)
  requires nonzero(host.with_handles) {
  if(first.stage_dataset!=0||second.stage_dataset!=0){
   StageInfo left=host.stage(context,a);StageInfo right=host.stage(context,b);
   if(left.present!=0&&right.present!=0){
    if(left.binding!=right.binding){return 0;}
    u64 i=0u64;
-   while(i<left.count){
-    StageWord word=host.stage_word(context,a,i);u64 j=0u64;
-    while(j<right.count){
-     StageWord other=host.stage_word(context,b,j);
+   while(i<left.fields.count){
+    StageWord word=stage_word(left.fields,i,host);u64 j=0u64;
+    while(j<right.fields.count){
+     StageWord other=stage_word(right.fields,j,host);
      if(word.start<other.end&&other.start<word.end){return 1;}
      j+=1u64;
     }
@@ -52,10 +67,10 @@ u32 overlaps(address context,u64 a,u64 b,ArgumentInfo first,ArgumentInfo second,
  if(left.present!=0&&right.present!=0){
   if(identities_overlap(left.sources,right.sources)==0){return 0;}
   u64 i=0u64;
-  while(i<left.words){
-   u32 word=host.region_word(context,a,i);u64 j=0u64;
-   while(j<right.words){
-    if(word==host.region_word(context,b,j)){return 1;}
+  while(i<left.fields.count){
+   u32 word=region_word(left.fields,i,host);u64 j=0u64;
+   while(j<right.fields.count){
+    if(word==region_word(right.fields,j,host)){return 1;}
     j+=1u64;
    }
    i+=1u64;
@@ -67,10 +82,9 @@ u32 overlaps(address context,u64 a,u64 b,ArgumentInfo first,ArgumentInfo second,
 extern "C" u64 first_conflict(address context,u64 count,AliasHost host) on cpu
  requires nonzero(host.argument)
  requires nonzero(host.stage)
- requires nonzero(host.stage_word)
+ requires nonzero(host.component)
  requires nonzero(host.place_overlap)
  requires nonzero(host.region)
- requires nonzero(host.region_word)
  requires nonzero(host.with_handles) {
  u64 index=0u64;
  while(index<count){

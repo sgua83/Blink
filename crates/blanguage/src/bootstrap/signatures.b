@@ -35,6 +35,46 @@ NameBytes text_bytes(StorageView store, Text value) on cpu {
     return NameBytes(unsafe_address(address_bits(bytes) + value.range.start), value.range.end - value.range.start);
 }
 
+extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,u64 index) on cpu {
+    let function=read_node<FunctionNode>(declaration.storage,declaration.offset);
+    if(function.types.count!=0u64 || function.values.count!=0u64){
+        return Optional<ParamRef>(0,ParamRef(0u64));
+    }
+    return Optional<ParamRef>(1,ParamRef(child_at(declaration.storage,function.params,index)));
+}
+
+bool initialized_name(NameBytes value,NameBytes name) on cpu {
+    if(value.length<name.length){return false;}
+    if(value.length>name.length
+        && unsafe_position<u8>(unsafe_address(address_bits(value.bytes)+name.length))!=u8(46)){return false;}
+    return compare_name(NameBytes(value.bytes,name.length),name)==0;
+}
+
+extern "C" bool declares_initialized_parameter(SignatureNode declaration,u64 index) on cpu {
+    let store=declaration.storage;
+    let function=read_node<FunctionNode>(store,declaration.offset);
+    let parameter=read_node<ParamNode>(store,child_at(store,function.params,index));
+    let name=text_bytes(store,parameter.name);
+    u64 contract_index=0u64;
+    while(contract_index<function.contracts.count){
+        let contract=read_node<ContractNode>(store,child_at(store,function.contracts,contract_index));
+        match(read_node<PredicateNode>(store,contract.predicate.offset)){
+            PredicateNode::Initialized(value){if(initialized_name(text_bytes(store,value.value),name)){return true;}}
+            PredicateNode::Prefix(unused){}
+            PredicateNode::Nonzero(unused){}
+            PredicateNode::Nonempty(unused){}
+            PredicateNode::Index(unused){}
+            PredicateNode::Contiguous(unused){}
+            PredicateNode::SameLength(unused){}
+            PredicateNode::Cleanup(unused){}
+            PredicateNode::Memory(unused){}
+            PredicateNode::Range(unused){}
+        }
+        contract_index+=1u64;
+    }
+    return false;
+}
+
 i32 text_order(StorageView left, Text a, StorageView right, Text b) on cpu {
     return compare_name(text_bytes(left, a), text_bytes(right, b));
 }

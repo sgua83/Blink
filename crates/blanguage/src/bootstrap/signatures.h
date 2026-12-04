@@ -10,6 +10,8 @@ extern "C" i32 compare_condition(SignatureNode left, SignatureNode right) on cpu
 extern "C" i32 compare_predicate(SignatureNode left, SignatureNode right) on cpu;
 extern "C" bool same_signature(SignatureNode left, SignatureNode right) on cpu;
 extern "C" u32 function_has_requires(SignatureNode declaration) on cpu;
+extern "C" Optional<ParamRef> concrete_call_parameter(SignatureNode declaration,u64 index) on cpu;
+extern "C" bool declares_initialized_parameter(SignatureNode declaration,u64 index) on cpu;
 
 enum InterfaceTypeNeed:u32 { Result=0; Parameter=1; Match=2; Mismatch=3; };
 struct InterfaceTypeCursor { u64 next; u32 matches; };

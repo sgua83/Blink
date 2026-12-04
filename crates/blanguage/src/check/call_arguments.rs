@@ -1,8 +1,7 @@
 //! Typed storage and World requests for the shared B argument preparation.
 use super::*;
-use cooperative::{Argument, CallParameters};
 use returns::Returned;
-use std::{collections::btree_map, ffi::c_void};
+use std::{borrow::Cow, collections::btree_map, ffi::c_void};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -636,5 +635,335 @@ async fn checks<F: Fn(usize) -> Span>(builder: &mut Builder<'_>, parameters: Cal
                 unsafe { world.call(builder.require_place_access(place(&arguments[index]), cursor.input.access, span)).await }?;
             }
         }
+    }
+}
+
+
+unsafe extern "C" {
+    #[link_name="bootstrap.signatures::concrete_call_parameter"]
+    fn concrete_call_parameter(declaration:crate::syntax::wire::SignatureNode,index:u64)
+        ->crate::syntax::wire::Optional<crate::syntax::wire::ParamRef>;
+    #[link_name="bootstrap.signatures::declares_initialized_parameter"]
+    fn declares_initialized_parameter(declaration:crate::syntax::wire::SignatureNode,index:u64)->bool;
+}
+
+pub(super) enum Argument {
+    BorrowedData(application::DataReference),
+    Acceleration(usize),
+    Texture(texture::TextureReference),
+    Value(Value),
+    Dataset(DatasetView),
+    ApplicationData(application::Data),
+    Scoped { value: returns::Returned, owner: String },
+    OwnedValue(owned_values::OwnedValue),
+    OwnedReference{value:owned_values::OwnedValue,place:Place,owner:Option<String>},
+    Tile(TileView),
+    Atomic(Place),
+    Reference(OwnedBinding),
+}
+impl Argument {
+    pub(super) fn resource(value:returns::Returned)->Self {
+        match value {returns::Returned::Dataset(data)=>Self::ApplicationData(data),returns::Returned::OwnedValue(value)=>Self::OwnedValue(value),returns::Returned::Value(value)=>Self::Value(*value),returns::Returned::Unit=>unreachable!()}
+    }
+
+}
+pub(super) async fn parameter_type(world: &World, param: &Param, context: (&Source,&str,&crate::names::Imports,FunctionKind), target: Target) -> Result<Ty> {
+    let(source,module,imports,kind)=context;
+    let declared=&param.ty;
+    let mut name = declared.clone();
+    name.tile = false;
+    let ty = unsafe { world.call(world.ty(
+        &name,
+        source,
+        param.span,
+        module,
+        imports,
+    )).await }?;
+    match call_execution::parameter_error(param,&ty,kind,target){
+        call_execution::ParameterError::None=>{},
+        call_execution::ParameterError::Owned=>return source.fail(param.span,"B224","拥有聚合通过普通CPU函数按值交接或read／write／inout借用；其他访问与执行目标尚未实现"),
+        call_execution::ParameterError::Tile=>return source.fail(param.span,"B207","tile 借用只能包含普通值，不能包含资源 view"),
+        call_execution::ParameterError::Atomic=>return source.fail(param.span,"B223","原子借用参数不能包含资源 view"),
+    }
+    Ok(ty)
+}
+#[derive(Clone,Copy)]
+pub(super) enum CallParameters<'a>{
+    Declaration(&'a Definition),
+    CFunction(&'a [CallParameter], Span),
+}
+impl<'a> CallParameters<'a>{
+    pub(super) fn len(self)->usize{match self{
+        Self::Declaration(definition)=>definition.function.params().len(),
+        Self::CFunction(parameters,..)=>parameters.len(),
+    }}
+    pub(super) fn access(self,index:usize)->Access{match self{
+        Self::Declaration(definition)=>definition.function.params().at(index).access(),
+        Self::CFunction(parameters,..)=>match &parameters[index].kind {
+            CallParameterKind::Value(_) => Access::Value,
+            CallParameterKind::Reference {access,..} => *access,
+        },
+    }}
+    pub(super) fn form(self,index:usize)->DeclaredArgumentForm{match self{
+        Self::Declaration(definition)=>declared_argument_form(&definition.function.params().at(index).ty()),
+        // The cfn producer has already checked its ordinary C ABI layout.
+        Self::CFunction(..)=>DeclaredArgumentForm::Ordinary,
+    }}
+    pub(super) async fn expected(self,world:&World,caller:&LexicalScope,index:usize)->Result<Option<Cow<'a,Ty>>>{
+        match self{
+            Self::Declaration(definition)=>{
+                let formal=unsafe{concrete_call_parameter(definition.function.signature_node(),index as u64)};
+                if formal.present==0{return Ok(None);}
+                let parameter:crate::syntax::Param=definition.function.child(formal.value.offset);
+                // This declaration has no generic formals; its lexical names
+                // resolve in its own module, never through the caller's bindings.
+                let bindings=Arc::new(crate::generics::Bindings::default());
+                let syntax=unsafe { world.call(bindings.type_name(world,&parameter.ty(),
+                    (&definition.source,&definition.module,&definition.imports),parameter.span())).await }?;
+                unsafe { world.call(world.ty(&syntax,&definition.source,parameter.span(),&definition.module,&definition.imports)).await }
+                    .map(|ty|Some(Cow::Owned(ty)))
+            }
+            Self::CFunction(parameters,span)=>{
+                let ty=match &parameters[index].kind {
+                    CallParameterKind::Value(ty) | CallParameterKind::Reference {ty,..} => ty,
+                };
+                unsafe { world.call(world.validate_type_references(ty,caller.source(),span,
+                    caller.module(),caller.imports(),&mut crate::frontend::ActiveTypes::default())).await }?;
+                Ok(Some(Cow::Borrowed(ty)))
+            }
+        }
+    }
+    pub(super) fn declares_output(self,index:usize)->bool{
+        match self{
+            Self::Declaration(definition)=>unsafe{
+                declares_initialized_parameter(definition.function.signature_node(),index as u64)
+            }
+            Self::CFunction(..)=>false,
+        }
+    }
+}
+
+impl<'a> Builder<'a> {
+    #[inline(never)]
+    pub(super) async fn function_arguments(&mut self, key: &str, args: &Expressions, span: Span) -> Result<Option<Vec<Argument>>> {
+        let callee = self.world.functions[key].clone();
+        unsafe { self.world.call(self.call_arguments(CallParameters::Declaration(&callee), args, span)).await }
+    }
+    pub(super) async fn call_arguments(&mut self,parameters:CallParameters<'_>,args:&Expressions,span:Span)->Result<Option<Vec<Argument>>> {
+        unsafe{self.world.call(build(self,parameters,args.len(),span,|index|args.at(index).span(),
+            async |builder,index,parameter|unsafe{builder.world.call(source(builder,parameters,index,parameter,&args.at(index))).await})).await}
+    }
+    pub(super) fn check_argument_aliases(&self, parameter: impl Fn(usize)->(Access,bool), arguments: &[Argument], span: impl Fn(usize) -> Span) -> Result<()> {
+        if let Some(index)=aliases::conflict(self,parameter,arguments){
+            return self.fail(span(index),"B227","同一次调用的独占借用不能重叠，也不能与同一存储的只读或原子借用重叠");
+        }
+        Ok(())
+    }
+    pub(super) async fn invoke_instance(
+        &mut self,
+        instance: crate::generics::Instance,
+        args: Vec<Argument>,
+        span: Span,
+        syntax: Option<&Expressions>,
+    ) -> Result<Option<Value>> {
+        let result = unsafe { self.world.call(self.invoke_returned(instance, args, span, None, syntax)).await }?;
+        self.ordinary_return(result, span)
+    }
+}
+ 
+mod aliases {
+    use super::*;
+    type Address=*const c_void;
+    #[repr(C)]
+    struct ArgumentInfo {
+        access: Access,
+        declared_dataset: u32,
+        stage_dataset: u32,
+        reference: u32,
+        owned_value: u32,
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct FieldSpan {
+        layout: *const Ty,
+        stored: *const u32,
+        count: u64,
+        offset: u32,
+    }
+
+    impl FieldSpan {
+        fn from_layout(offset: u32, ty: &Ty) -> Self {
+            Self { layout: ty, count: ty.components.len() as u64, offset, ..Self::default() }
+        }
+
+        fn stored(words: &[u32], ty: Option<&Ty>) -> Self {
+            let count = ty.map_or(words.len(), |layout| words.len().min(layout.components.len()));
+            Self {
+                layout: ty.map_or(std::ptr::null(), std::ptr::from_ref),
+                stored: words.as_ptr(),
+                count: count as u64,
+                offset: 0,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct StageInfo {
+        present: u32,
+        binding: u64,
+        fields: FieldSpan,
+    }
+
+    #[repr(C)]
+    struct FieldWord {
+        offset: u32,
+        bytes: u32,
+    }
+    #[repr(C)]
+    struct IdentitySpan { values: *const ValueIdentity, count: u64 }
+    impl IdentitySpan {
+     fn borrowed(values: &[ValueIdentity]) -> Self {
+      Self { values: values.as_ptr(), count: values.len() as u64 }
+     }
+    }
+    #[repr(C)]
+    struct RegionInfo {
+        present: u32,
+        sources: IdentitySpan,
+        fields: FieldSpan,
+    }
+    type HandleQuery=unsafe extern "C" fn(IdentitySpan,IdentitySpan)->u32;
+    #[repr(C)]
+    struct AliasHost{
+     argument:unsafe extern "C" fn(Address,u64)->ArgumentInfo,
+     stage:unsafe extern "C" fn(Address,u64)->StageInfo,
+     component:unsafe extern "C" fn(*const Ty,u64)->FieldWord,
+     place_overlap:unsafe extern "C" fn(Address,u64,u64)->u32,
+     region:unsafe extern "C" fn(Address,u64)->RegionInfo,
+     with_handles:unsafe extern "C" fn(Address,u64,u64,HandleQuery)->u32,
+    }
+    unsafe extern "C"{
+     #[link_name="bootstrap.call_aliases::first_conflict"]
+     fn first_conflict(context:Address,count:u64,host:AliasHost)->u64;
+    }
+    struct Context<'a,'b,P>{
+     builder:&'a Builder<'b>,
+     arguments:&'a[Argument],
+     parameter:P,
+    }
+    pub(super) fn conflict<P:Fn(usize)->(Access,bool)>(builder:&Builder<'_>,parameter:P,arguments:&[Argument])->Option<usize>{
+     let context=Context{builder,arguments,parameter};
+     let index=unsafe{first_conflict((&context as *const Context<'_,'_,P>).cast(),arguments.len()as u64,AliasHost{
+      argument:argument::<P>,stage:stage_info::<P>,component,place_overlap:place_overlap::<P>,
+      region:region_info::<P>,with_handles:with_handles::<P>,
+     })}as usize;
+     (index<arguments.len()).then_some(index)
+    }
+    unsafe fn context<'a,'b,P>(value:Address)->&'a Context<'a,'b,P>{unsafe{&*value.cast::<Context<'a,'b,P>>()}}
+    unsafe extern "C" fn argument<P:Fn(usize)->(Access,bool)>(value:Address,index:u64)->ArgumentInfo{
+     let cx=unsafe{context::<P>(value)};let argument=&cx.arguments[index as usize];let(access,dataset)=(cx.parameter)(index as usize);
+     ArgumentInfo{access,declared_dataset:u32::from(dataset),stage_dataset:u32::from(matches!(argument,Argument::Dataset(_))),
+      reference:u32::from(matches!(argument,Argument::Reference(_)|Argument::Atomic(_)|Argument::OwnedReference{..})),
+      owned_value:u32::from(matches!(argument,Argument::OwnedValue(_)))}
+    }
+    unsafe extern "C" fn stage_info<P>(value: Address, index: u64) -> StageInfo {
+        let context = unsafe { context::<P>(value) };
+        let (binding, fields) = match &context.arguments[index as usize] {
+            Argument::Dataset(view) => {
+                let (offset, ty) = context.builder.dataset_layout(view);
+                (view.binding, FieldSpan::from_layout(offset, ty))
+            }
+            Argument::Reference(OwnedBinding { place, .. })
+            | Argument::Atomic(place)
+            | Argument::OwnedReference { place, .. } => {
+                let Place::Element { binding, ty, words, .. } = place.storage() else {
+                    return StageInfo::default();
+                };
+                (*binding, FieldSpan::stored(words, Some(ty)))
+            }
+            _ => return StageInfo::default(),
+        };
+        StageInfo { present: 1, binding: binding as u64, fields }
+    }
+
+    unsafe extern "C" fn component(layout: *const Ty, index: u64) -> FieldWord {
+        let (scalar, offset) = unsafe { &*layout }.components[index as usize];
+        FieldWord { offset, bytes: scalar.size() }
+    }
+
+    fn place<'a>(builder:&'a Builder<'_>,argument:&'a Argument)->Option<&'a Place>{
+     match argument{
+      Argument::Reference(owner)=>Some(&owner.place),Argument::Atomic(place)=>Some(place),
+      Argument::OwnedReference{place,..}=>Some(place),Argument::OwnedValue(value)=>value.place.as_ref(),
+      Argument::Scoped{owner,..}=>match builder.env.get(owner){
+       Some(Binding::OwnedValue(value))=>value.place.as_ref(),Some(Binding::Owned(value))=>Some(&value.place),_=>None,
+      },
+      _=>None,
+     }
+    }
+    unsafe extern "C" fn place_overlap<P>(value:Address,first:u64,second:u64)->u32{
+     let cx=unsafe{context::<P>(value)};
+     u32::from(place(cx.builder,&cx.arguments[first as usize]).zip(place(cx.builder,&cx.arguments[second as usize]))
+      .is_some_and(|(a,b)|a.overlaps(b)))
+    }
+    unsafe extern "C" fn region_info<P>(value: Address, index: u64) -> RegionInfo {
+        let context = unsafe { context::<P>(value) };
+        let (sources, fields) = match &context.arguments[index as usize] {
+            Argument::BorrowedData(data) => {
+                let (offset, ty) = data.element_layout();
+                (data.sources.as_slice(), FieldSpan::from_layout(offset, ty))
+            }
+            Argument::Reference(OwnedBinding { place, .. })
+            | Argument::Atomic(place)
+            | Argument::OwnedReference { place, .. } => {
+                let Place::ApplicationElement { sources, words, .. } = place.storage() else {
+                    return RegionInfo { present: 0, sources: IdentitySpan::borrowed(&[]), fields: FieldSpan::default() };
+                };
+                (sources.as_slice(), FieldSpan::stored(words, None))
+            }
+            _ => return RegionInfo { present: 0, sources: IdentitySpan::borrowed(&[]), fields: FieldSpan::default() },
+        };
+        RegionInfo { present: 1, sources: IdentitySpan::borrowed(sources), fields }
+    }
+    // These are the original semantic owner-query products, not a second argument
+    // or resource state. B only borrows their identities during the final comparison.
+    fn owners(borrow:view::Borrow)->Vec<ValueIdentity>{
+     borrow.owners().sources.into_iter().filter_map(|source|if let view::Source::Data(id)=source{Some(id)}else{None}).collect()
+    }
+    fn handles(argument:&Argument)->Vec<ValueIdentity>{
+     match argument{
+      Argument::BorrowedData(reference)=>{
+       let mut handles=reference.sources.clone();handles.extend(owners(view::resource_borrow(&reference.data)));handles
+      },
+      Argument::ApplicationData(data)=>vec![data.root.identity()],
+      Argument::Scoped{value,..}=>match value{
+       returns::Returned::Dataset(data)=>vec![data.root.identity()],returns::Returned::OwnedValue(value)=>value.handles(),
+       returns::Returned::Value(value)=>owners(value.proof.typed_view_borrow(&value.ty)),_=>Vec::new(),
+      },
+      Argument::OwnedValue(value)=>value.handles(),
+      Argument::OwnedReference{value,place,..}=>{
+       let mut handles=value.handles();if let Place::ApplicationElement{sources,resource,..}=place.storage(){
+        handles.extend(sources);handles.extend(owners(resource.clone()));
+       }handles
+      },
+      Argument::Value(value)=>owners(value.proof.typed_view_borrow(&value.ty)),
+      Argument::Reference(owner)=>{
+       let mut handles=owners(owner.proof.typed_view_borrow(owner.place.ty()));
+       if let Place::ApplicationElement{sources,resource,..}=owner.place.storage(){handles.extend(sources);handles.extend(owners(resource.clone()));}
+       handles
+      },
+      Argument::Atomic(place)=>match place.storage(){
+       Place::ApplicationElement{sources,resource,..}=>{let mut handles=sources.clone();handles.extend(owners(resource.clone()));handles},
+       _=>Vec::new(),
+      },
+      _=>Vec::new(),
+     }
+    }
+    unsafe extern "C" fn with_handles<P>(value:Address,a:u64,b:u64,query:HandleQuery)->u32{
+     let cx=unsafe{context::<P>(value)};
+     let first=handles(&cx.arguments[a as usize]);let second=handles(&cx.arguments[b as usize]);
+     unsafe{query(IdentitySpan::borrowed(&first),IdentitySpan::borrowed(&second))}
     }
 }
