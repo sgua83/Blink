@@ -337,3 +337,55 @@ extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address
     }
     return u64(tail);
 }
+
+struct TaskSnapshotRoot { OrderedNode node; NameBytes name; };
+
+extern "C" i32 compare_snapshot_roots(address left,address right) on cpu {
+    return compare_name(unsafe_position<NameBytes>(left),unsafe_position<NameBytes>(right));
+}
+
+extern "C" void remember_snapshot_root(address roots,NameBytes name) on cpu {
+    let stride=size_of<TaskSnapshotRoot>();
+    let found=ordered_tree_seek(roots,stride,address_of(name),c_function(compare_snapshot_roots));
+    if(found.entry==address()) {
+        let slot=ordered_tree_insert_slot(roots,stride,found.parent,found.order);
+        unsafe_position<NameBytes>(slot)=name;
+    }
+}
+
+NameBytes task_snapshot_root(NameBytes key) on cpu {
+    u64 index=0u64;
+    while(index<key.length) {
+        let byte=unsafe_position<u8>(unsafe_address(address_bits(key.bytes)+index));
+        if(byte==46) { break; }
+        index+=1u64;
+    }
+    return NameBytes(key.bytes,index);
+}
+
+extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapshotHost host) on cpu
+    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.component) requires nonzero(host.finish) {
+    OrderedTree names=OrderedTree(address(),0u64,0u64,0u64);
+    let roots=address_of(names);
+    let stride=size_of<TaskSnapshotRoot>();
+    usize clause=0u64;
+    while(clause<clauses) {
+        host.roots(context,clause,roots,c_function(remember_snapshot_root));
+        clause+=1u64;
+    }
+    while(names.count!=0u64) {
+        let input=host.next(context);
+        if(input.key.bytes==address()) { break; }
+        let root=task_snapshot_root(input.key);
+        let found=ordered_tree_seek(roots,stride,address_of(root),c_function(compare_snapshot_roots));
+        if(found.entry!=address()) {
+            usize part=0u64;
+            while(part<input.components) {
+                host.component(context,part,input.literal);
+                part+=1u64;
+            }
+            host.finish(context);
+        }
+    }
+    fact_tree_clear(roots);
+}

@@ -823,3 +823,76 @@ pub(super) async fn condition_type<'a>(
 ) -> Result<Layout<'a>> {
     Ok(unsafe { world.call(type_value(world,value,path,source,span)).await }?.layout)
 }
+
+#[repr(C)]
+struct TaskSnapshotInput {
+    key: Bytes,
+    components: usize,
+    literal: u32,
+}
+
+type SnapshotRoot = unsafe extern "C" fn(Address, Bytes);
+
+#[repr(C)]
+struct TaskSnapshotHost {
+    roots: unsafe extern "C" fn(Address, usize, Address, SnapshotRoot),
+    next: unsafe extern "C" fn(Address) -> TaskSnapshotInput,
+    component: unsafe extern "C" fn(Address, usize, u32),
+    finish: unsafe extern "C" fn(Address),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::capture_task_snapshots"]
+    fn b_capture_task_snapshots(clauses: usize, context: Address, host: TaskSnapshotHost);
+}
+
+type TaskSnapshots = BTreeMap<String, (Ty, Vec<Option<bounds::Operand>>)>;
+
+pub(super) fn capture_task_snapshots(clauses: &[(Vec<usize>, OutputCondition)],
+    inputs: &BTreeMap<String, Value>) -> TaskSnapshots {
+    struct Capture<'a> {
+        clauses: &'a [(Vec<usize>, OutputCondition)],
+        input: std::collections::btree_map::Iter<'a, String, Value>,
+        current: Option<(&'a String, &'a Value)>,
+        words: Vec<Option<bounds::Operand>>,
+        values: TaskSnapshots,
+    }
+
+    unsafe extern "C" fn roots(context: Address, index: usize, output: Address, emit: SnapshotRoot) {
+        let state = unsafe { &*context.cast::<Capture<'_>>() };
+        let condition = &state.clauses[index].1;
+        unsafe { b_input_names(address(condition), output, node, emit) };
+    }
+
+    unsafe extern "C" fn next(context: Address) -> TaskSnapshotInput {
+        let state = unsafe { &mut *context.cast::<Capture<'_>>() };
+        state.current = state.input.next();
+        match state.current {
+            Some((key, value)) => TaskSnapshotInput { key: Bytes::of(key),
+                components: value.regs.len(), literal: u32::from(value.constant.is_some()) },
+            None => TaskSnapshotInput { key: Bytes { data: ptr::null(), count: 0 }, components: 0, literal: 0 },
+        }
+    }
+
+    unsafe extern "C" fn component(context: Address, index: usize, literal: u32) {
+        let state = unsafe { &mut *context.cast::<Capture<'_>>() };
+        let (_, value) = state.current.unwrap();
+        let operand = if literal != 0 {
+            bounds::Operand::Constant(value.ty.components[index].0, value.constant.as_ref().unwrap()[index])
+        } else {
+            bounds::Operand::Value(ValueIdentity::Register(value.regs[index]))
+        };
+        state.words.push(Some(operand));
+    }
+
+    unsafe extern "C" fn finish(context: Address) {
+        let state = unsafe { &mut *context.cast::<Capture<'_>>() };
+        let (key, value) = state.current.take().unwrap();
+        state.values.insert(key.clone(), (value.ty.clone(), std::mem::take(&mut state.words)));
+    }
+
+    let mut state = Capture { clauses, input: inputs.iter(), current: None, words: Vec::new(), values: BTreeMap::new() };
+    let host = TaskSnapshotHost { roots, next, component, finish };
+    unsafe { b_capture_task_snapshots(clauses.len(), ptr::from_mut(&mut state).cast(), host) };
+    state.values
+}

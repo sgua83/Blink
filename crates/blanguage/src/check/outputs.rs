@@ -504,21 +504,11 @@ impl TaskGuard {
         model:Option<Returned>, arguments:&BTreeMap<ValueIdentity,bounds::Proof>, returned:&[Reg],
     )->Result<Self> {
         let mut clauses=Vec::new();
-        let mut names = BTreeSet::new();
         for (components,condition,span) in output_clauses(definition,parameter,ty)? {
             let condition=unsafe { builder.world.call(bind_constants(builder.world,definition.condition_scope(),&condition,span)).await }?;
-            add_input_names(&condition, &mut names);
             clauses.push((components,condition));
         }
-        let inputs=inputs.iter()
-            .filter(|(name,_)| names.contains(name.split_once('.').map_or(name.as_str(), |(root,_)| root)))
-            .map(|(name,value)| {
-            let words=value.regs.iter().enumerate().map(|(at,&reg)| Some(match &value.constant {
-                Some(bits)=>bounds::Operand::Constant(value.ty.components[at].0,bits[at]),
-                None=>bounds::Operand::Value(ValueIdentity::Register(reg)),
-            })).collect();
-            (name.clone(),(value.ty.clone(),words))
-        }).collect();
+        let inputs=contract_condition::capture_task_snapshots(&clauses,inputs);
         Ok(Self{target,ty:ty.clone(),clauses,result:result.clone(),model,
             arguments:arguments.clone(),returned:returned.to_vec(),inputs})
     }

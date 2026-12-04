@@ -1,6 +1,7 @@
 module bootstrap.task_parameters;
 import codec.type_layout;
 import bootstrap.type_layout;
+import bootstrap.names;
 
 struct Input { address type; usize width; };
 struct Slot { usize input; usize argument; usize parent; usize component; u32 nested; };
@@ -105,3 +106,14 @@ struct LaunchOutputLayoutHost {
 };
 extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
     requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append);
+
+struct TaskSnapshotInput { NameBytes key; usize components; u32 literal; };
+struct TaskSnapshotHost {
+    cfn<void,address,usize,address,cfn<void,address,NameBytes>> roots;
+    cfn<TaskSnapshotInput,address> next;
+    cfn<void,address,usize,u32> component;
+    cfn<void,address> finish;
+};
+// The bound names borrow the original conditions and parameters for this call.
+extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapshotHost host) on cpu
+    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.component) requires nonzero(host.finish);
