@@ -116,13 +116,6 @@ struct AddressInfo {
     next: *const c_void,
     structure: u64,
 }
-#[repr(C)]
-pub(super) struct WriteAcceleration {
-    pub kind: u32,
-    pub next: *const c_void,
-    pub count: u32,
-    pub structures: *const u64,
-}
 pub(super) struct RayDevice {
     create: unsafe extern "system" fn(VkDevice, *const Create, *const c_void, *mut u64) -> i32,
     destroy: unsafe extern "system" fn(VkDevice, u64, *const c_void),

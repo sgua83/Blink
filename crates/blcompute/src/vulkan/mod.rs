@@ -2,6 +2,7 @@
 mod buffer_memory;
 mod compact;
 mod commands;
+mod descriptors;
 mod execution;
 mod memory;
 mod prefix;
@@ -18,6 +19,7 @@ use crate::bindings::{self, StorageSlots};
 use crate::views::{ViewEdge, Views};
 use transfer::Readback;
 use commands::{CommandBatch, Commands, DescriptorRequest};
+use descriptors::{AllocateDescriptorSet, DescriptorStep, DescriptorWriter, UpdateDescriptors};
 pub use transfer::GpuReadback;
 use crate::{Dataset, DomainBindings, Result, Value, arguments, error};
 use blanguage::{
@@ -281,8 +283,8 @@ functions! { Functions {
     vkDestroyPipeline:unsafe extern "system" fn(VkDevice,VkPipeline,*const c_void),
     vkCreateDescriptorPool:commands::CreatePool,
     vkDestroyDescriptorPool:commands::DestroyPool,
-    vkAllocateDescriptorSets:unsafe extern "system" fn(VkDevice,*const VkDescriptorSetAllocateInfo,*mut VkDescriptorSet)->i32,
-    vkUpdateDescriptorSets:unsafe extern "system" fn(VkDevice,u32,*const VkWriteDescriptorSet,u32,*const c_void),
+    vkAllocateDescriptorSets:AllocateDescriptorSet,
+    vkUpdateDescriptorSets:UpdateDescriptors,
     vkCreateCommandPool:commands::CreatePool,
     vkDestroyCommandPool:commands::DestroyPool,
     vkAllocateCommandBuffers:commands::Allocate,
@@ -1799,160 +1801,6 @@ fn pipeline(
         Ok(handle)
     }
 }
-enum DescriptorStep {
-    Single,
-    Capture,
-    Reuse(usize),
-}
-
-struct DescriptorWriter<'a> {
-    compiled: &'a Compiled,
-    pool: u64,
-    infos: &'a [VkDescriptorBufferInfo],
-    writes: Vec<VkWriteDescriptorSet>,
-    _accelerations: &'a [Acceleration],
-    _structures: Vec<ray::WriteAcceleration>,
-    _images: Vec<texture::DescriptorImageInfo>,
-    step: DescriptorStep,
-    step_sets: Vec<u64>,
-}
-impl<'a> DescriptorWriter<'a> {
-    fn new(
-        commands: &Commands,
-        compiled: &'a Compiled,
-        infos: &'a [VkDescriptorBufferInfo],
-        accelerations: &'a [Acceleration],
-        textures: &[TextureInput],
-    ) -> Self {
-        let structures: Vec<_> = accelerations.iter().map(|structure| ray::WriteAcceleration {
-            kind: 1000150007,
-            next: null(),
-            count: 1,
-            structures: structure.handle(),
-        }).collect();
-        let images: Vec<_> = textures.iter().map(TextureInput::descriptor).collect();
-        let mut writes = Vec::with_capacity(
-            infos.len() + accelerations.len() + compiled.program.textures().len() + 4,
-        );
-        for (binding, info) in infos.iter().enumerate() {
-            writes.push(Self::buffer_write(binding, info));
-        }
-        // The backing allocations remain fixed while the writer borrows their addresses.
-        for structure in &structures {
-            let mut write: VkWriteDescriptorSet = zero();
-            write.sType = 35;
-            write.pNext = (structure as *const ray::WriteAcceleration).cast();
-            write.dstBinding = writes.len() as u32;
-            write.descriptorCount = 1;
-            write.descriptorType = 1000150000;
-            writes.push(write);
-        }
-        let mut offset = 0;
-        for texture in compiled.program.textures() {
-            let mut write: VkWriteDescriptorSet = zero();
-            write.sType = 35;
-            write.dstBinding = writes.len() as u32;
-            let elements = texture.elements();
-            write.descriptorCount = elements;
-            write.descriptorType = 1;
-            write.pImageInfo = (&images[offset] as *const texture::DescriptorImageInfo).cast();
-            writes.push(write);
-            offset += elements as usize;
-        }
-        Self {
-            compiled,
-            pool: commands.descriptor_pool(),
-            infos,
-            writes,
-            _accelerations: accelerations,
-            _structures: structures,
-            _images: images,
-            step: DescriptorStep::Single,
-            step_sets: Vec::new(),
-        }
-    }
-
-    fn buffer_write(binding: usize, info: &VkDescriptorBufferInfo) -> VkWriteDescriptorSet {
-        let mut write: VkWriteDescriptorSet = zero();
-        write.sType = 35;
-        write.dstBinding = binding as u32;
-        write.descriptorCount = 1;
-        write.descriptorType = 7;
-        write.pBufferInfo = info;
-        write
-    }
-
-    fn binding(&self, binding: usize) -> VkDescriptorBufferInfo {
-        self.infos[binding]
-    }
-
-    fn set(
-        &mut self,
-        replacements: &[Option<(usize, VkDescriptorBufferInfo)>],
-        auxiliary: Option<VkDescriptorBufferInfo>,
-        indirect: Option<VkDescriptorBufferInfo>,
-        selection: Option<VkDescriptorBufferInfo>,
-        scan_source: Option<VkDescriptorBufferInfo>,
-    ) -> Result<u64> {
-        if let DescriptorStep::Reuse(index) = &mut self.step {
-            let set = self.step_sets[*index];
-            *index += 1;
-            return Ok(set);
-        }
-        let compiled = self.compiled;
-        let f = &compiled.inner.functions;
-        let device = compiled.inner.owner.device;
-        let mut alloc: VkDescriptorSetAllocateInfo = zero();
-        alloc.sType = 34;
-        alloc.descriptorPool = self.pool;
-        alloc.descriptorSetCount = 1;
-        alloc.pSetLayouts = &compiled.set_layout;
-        let mut set = 0;
-        check(
-            unsafe { (f.vkAllocateDescriptorSets)(device, &alloc, &mut set) },
-            "vkAllocateDescriptorSets",
-        )?;
-
-        let base = self.writes.len();
-        let info_count = self.infos.len();
-        for write in &mut self.writes {
-            write.dstSet = set;
-        }
-        // Apply replacements in declaration order so the final one for a root slot wins.
-        for (binding, info) in replacements.iter().flatten() {
-            if let Some(write) = self.writes[..info_count].get_mut(*binding) {
-                write.pBufferInfo = info;
-            }
-        }
-        let auxiliary_infos = [
-            (info_count, auxiliary),
-            (compiled.program.indirect_buffer(), indirect),
-            (compiled.program.selection_buffer(), selection),
-            (compiled.program.scan_source_buffer(), scan_source),
-        ];
-        let resources = base - info_count;
-        for (binding, info) in &auxiliary_infos {
-            if let Some(info) = info {
-                let mut write = Self::buffer_write(binding + resources, info);
-                write.dstSet = set;
-                self.writes.push(write);
-            }
-        }
-        unsafe {
-            (f.vkUpdateDescriptorSets)(device, self.writes.len() as u32, self.writes.as_ptr(), 0, null());
-        }
-        self.writes.truncate(base);
-        for (binding, _) in replacements.iter().flatten() {
-            if let Some(write) = self.writes[..info_count].get_mut(*binding) {
-                write.pBufferInfo = &self.infos[*binding];
-            }
-        }
-        if matches!(self.step, DescriptorStep::Capture) {
-            self.step_sets.push(set);
-        }
-        Ok(set)
-    }
-}
 #[derive(Clone)]
 pub struct GpuProgram {
     compiled: Rc<Compiled>,
@@ -2651,7 +2499,8 @@ impl GpuProgram {
                 Vec::new()
             };
             let mut descriptors = (sets != 0)
-                .then(|| DescriptorWriter::new(&commands, c, &infos, accelerations, &textures));
+                .then(|| DescriptorWriter::new(&commands, c, &infos, accelerations, &textures))
+                .transpose()?;
             let root_set = needs_root_set
                 .then(|| descriptors.as_mut().unwrap().set(&[], None, None, None, None))
                 .transpose()?;
@@ -2687,11 +2536,11 @@ impl GpuProgram {
                 // Stage bindings and the order of set requests depend on fixed storage.
                 // The device updates buffer contents and indirect counts between steps.
                 if let Some(descriptors) = &mut descriptors {
-                    descriptors.step = match step {
+                    descriptors.step(match step {
                         0 if steps.get() == 1 => DescriptorStep::Single,
                         0 => DescriptorStep::Capture,
-                        _ => DescriptorStep::Reuse(0),
-                    };
+                        _ => DescriptorStep::Reuse,
+                    });
                 }
                 let mut uses = scratch_uses.iter().peekable();
                 let mut sorting_sets = sorting_sets.iter();

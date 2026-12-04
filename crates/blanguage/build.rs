@@ -128,6 +128,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("vulkan_fence", "library/blink/windows/vulkan_fence"),
         ("vulkan_commands", "library/blink/windows/vulkan_commands"),
         ("vulkan_buffers", "library/blink/windows/vulkan_buffers"),
+        ("vulkan_descriptors", "library/blink/windows/vulkan_descriptors"),
         ("path_core", "library/blink/windows/path_core"),
         ("text_core", "library/blink/text_core"),
     ] {
@@ -138,7 +139,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     }
     let native_rows = jobs.iter().position(|job| job.name == "native_rows").unwrap();
     for job in &mut jobs {
-        if matches!(job.name, "cpu_image" | "gpu_dependencies" | "vulkan_buffers") {
+        if matches!(job.name, "cpu_image" | "gpu_dependencies" | "vulkan_buffers" | "vulkan_descriptors") {
             job.inputs.push(native_rows);
         }
     }

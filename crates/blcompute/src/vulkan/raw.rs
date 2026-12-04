@@ -15,7 +15,6 @@ pub type VkShaderModule = u64;
 pub type VkPipeline = u64;
 pub type VkDescriptorPool = u64;
 pub type VkDescriptorSet = u64;
-pub type VkBufferView = u64;
 pub type VkCommandPool = u64;
 pub type VkFence = u64;
 pub type VkSemaphore = u64;
@@ -397,33 +396,10 @@ pub struct VkComputePipelineCreateInfo {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VkDescriptorSetAllocateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub descriptorPool: VkDescriptorPool,
-    pub descriptorSetCount: u32,
-    pub pSetLayouts: *const VkDescriptorSetLayout,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct VkDescriptorBufferInfo {
     pub buffer: VkBuffer,
     pub offset: u64,
     pub range: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkWriteDescriptorSet {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub dstSet: VkDescriptorSet,
-    pub dstBinding: u32,
-    pub dstArrayElement: u32,
-    pub descriptorCount: u32,
-    pub descriptorType: u32,
-    pub pImageInfo: *const c_void,
-    pub pBufferInfo: *const VkDescriptorBufferInfo,
-    pub pTexelBufferView: *const VkBufferView,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
