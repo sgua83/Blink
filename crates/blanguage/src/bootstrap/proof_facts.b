@@ -781,6 +781,9 @@ void fact_tree_finish_sorted(address output) on cpu {
 }
 
 extern "C" void fact_tree_collect_merge(address left,address right,address cursors,u32 operation,address output) on cpu {
+    if (operation == 0 && unsafe_position<OrderedTree>(output).capacity == 0u64) {
+        fact_tree_reserve(output,fact_tree_union_count(left,right));
+    }
     address key = fact_tree_merge(left,right,cursors,operation);
     while (key != address()) {
         fact_tree_append_sorted(output,key);
