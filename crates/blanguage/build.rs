@@ -110,7 +110,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     }
     let value_format_job = jobs.iter().position(|job| job.name == "value_format").unwrap();
     let shared_type_layout_job = jobs.iter().position(|job| job.name == "shared_type_layout").unwrap();
-    jobs[value_format_job].inputs.push(shared_type_layout_job);
     let value_wire_job = jobs.iter().position(|job| job.name == "value_wire").unwrap();
     jobs[value_format_job].inputs.push(value_wire_job);
     for job in &mut jobs {
@@ -142,17 +141,20 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
             job.inputs.push(native_rows);
         }
     }
-    println!("cargo:rerun-if-changed=src/codec/asset_io.h");
-    let asset_io = jobs.len();
-    jobs.push(compile("asset_io", "src/codec/asset_io.h", "src", object("asset_io")));
     for extension in ["b", "h"] {
         println!("cargo:rerun-if-changed=src/codec/asset_file.{extension}");
     }
     let mut asset = compile("asset_file", "src/codec/asset_file.b", "src", object("asset_file"));
     asset.arguments.extend(["-I".into(), "../../library".into()]);
-    asset.inputs.push(asset_io);
     asset.inputs.push(jobs.iter().position(|job| job.name == "path_core").unwrap());
+    let asset_file_job = jobs.len();
     jobs.push(asset);
+    for extension in ["b", "h"] {
+        println!("cargo:rerun-if-changed=src/codec/asset_format.{extension}");
+    }
+    let mut asset_format = compile("asset_format", "src/codec/asset_format.b", "src", object("asset_format"));
+    asset_format.inputs.extend([asset_file_job, shared_type_layout_job]);
+    jobs.push(asset_format);
     let source = "library/blink/windows/cpu_collective";
     for extension in ["b", "h"] {
         println!("cargo:rerun-if-changed=../../{source}.{extension}");

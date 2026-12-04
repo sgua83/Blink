@@ -1,78 +1,8 @@
 module codec.value_format;
 import codec.builtin_type;
 import codec.value_wire;
-import codec.type_layout;
-import codec.asset_io;
 // Borrowed typed projections and construction slots for the shared value format.
 // Callers retain original inputs, containers and the sole Reader position.
-
-struct LittleEndianWord { u8 b0; u8 b1; u8 b2; u8 b3; };
-
-// BLDATA v1 is a fixed little-endian header at the start of the file.
-struct BldataWire {
-    LittleEndianWord magic_low; LittleEndianWord magic_high; LittleEndianWord version;
-    LittleEndianWord count; LittleEndianWord stride; LittleEndianWord steps;
-};
-enum BldataStatus : u32 { Valid=0; Magic=1; Version=2; Binding=3; Stride=4; Short=5; Extra=6; Platform=7; };
-struct BldataHeader { BldataStatus status; u32 count; u32 stride; };
-extern "C" BldataHeader decode_bldata_header(read BldataWire bytes) on cpu;
-extern "C" void encode_bldata_header(write BldataWire bytes, u32 count, u32 stride, u32 steps) on cpu;
-
-struct BldataLayout { u32 valid; u32 stride; };
-
-struct BldataInput {
-    address context;
-    cfn<u32,address,address,u64> read_exact;
-    cfn<BldataLayout,address> layout;
-    cfn<BldataLength,address> length;
-    cfn<address,address,u32> allocate;
-    cfn<FileTail,address> tail;
-};
-struct FileWriteHost {
-    address context;
-    cfn<u32,address,address,u64> write_all;
-    cfn<u32,address> flush;
-};
-
-// The input lends its initialized word storage through the end of this call.
-extern "C" BldataStatus read_bldata(BldataInput host, u32 little_endian) on cpu
-    requires nonzero(host.read_exact) requires nonzero(host.layout) requires nonzero(host.length)
-    requires nonzero(host.allocate) requires nonzero(host.tail);
-extern "C" u32 write_bldata(FileWriteHost host, u32 count, u32 stride, u32 steps,
-    address words, u32 little_endian) on cpu
-    requires nonzero(host.write_all) requires nonzero(host.flush);
-
-enum TextureMipStatus:u32 { Valid=0; EmptyExtent=1; Overflow=2; Extent=3; TooMany=4; };
-struct TextureMipResult { u64 bytes; TextureMipStatus status; };
-struct TextureMipLayout { u64 levels; MipExtent next; };
-
-extern "C" TextureMipResult texture_mip_accept(inout TextureMipLayout layout, MipExtent extent, u64 stride) on cpu;
-
-enum BltexStatus:u32 {
-    Valid=0; Input=1; Magic=2; Version=3; Dimension=4; Empty=5;
-    EmptyExtent=6; Overflow=7; Extent=8; TooMany=9; Short=10; Extra=11;
-};
-struct BltexInput {
-    address context;
-    cfn<u32,address,address,u64> read_exact;
-    cfn<u64,address,u32> select_format;
-    cfn<void,address> begin;
-    cfn<address,address,u64> reserve;
-    cfn<void,address,MipExtent> commit;
-    cfn<FileTail,address> tail;
-};
-struct BltexMipInput { MipExtent extent; Bytes pixels; };
-struct BltexSource {
-    address context;
-    cfn<BltexMipInput,address,u32> mip;
-};
-
-extern "C" BltexStatus read_bltex(u32 dimensions, u64 bytes, u32 disk, BltexInput input) on cpu
-    requires nonzero(input.read_exact) requires nonzero(input.select_format) requires nonzero(input.begin)
-    requires nonzero(input.reserve) requires nonzero(input.commit) requires nonzero(input.tail);
-extern "C" u32 write_bltex(u32 dimensions, u32 format, u32 count, BltexSource source, FileWriteHost output) on cpu
-    requires nonzero(source.mip) requires nonzero(output.write_all) requires nonzero(output.flush);
-
 
 struct Span { address data; u64 count; u64 stride; };
 

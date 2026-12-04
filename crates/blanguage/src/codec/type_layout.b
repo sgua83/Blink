@@ -2952,3 +2952,30 @@ extern "C" void apply_task_slots(address selection, address plan, TaskMoveHost h
         index += 1u64;
     }
 }
+
+extern "C" TextureMipResult texture_mip_accept(inout TextureMipLayout layout, MipExtent extent, u64 stride) on cpu {
+    u64 width = u64(extent.width);
+    u64 height = u64(extent.height);
+    u64 depth = u64(extent.depth);
+    if (width == 0u64 || height == 0u64 || depth == 0u64) {
+        return TextureMipResult(0u64, TextureMipStatus::EmptyExtent);
+    }
+
+    u64 limit = 0xffffffffffffffffu64;
+    if (stride > limit / width) { return TextureMipResult(0u64, TextureMipStatus::Overflow); }
+    u64 bytes = stride * width;
+    if (bytes > limit / height) { return TextureMipResult(0u64, TextureMipStatus::Overflow); }
+    bytes *= height;
+    if (bytes > limit / depth) { return TextureMipResult(0u64, TextureMipStatus::Overflow); }
+    bytes *= depth;
+
+    if (layout.next.width != 0) {
+        if (extent.width != layout.next.width || extent.height != layout.next.height || extent.depth != layout.next.depth) {
+            return TextureMipResult(0u64, TextureMipStatus::Extent);
+        }
+    } else if (layout.levels > u64(mip_level_count(extent))) {
+        return TextureMipResult(0u64, TextureMipStatus::TooMany);
+    }
+    layout.next = mip_extent(extent, 1);
+    return TextureMipResult(bytes, TextureMipStatus::Valid);
+}

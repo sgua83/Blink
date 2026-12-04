@@ -11,7 +11,7 @@ pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMi
 pub mod vulkan;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
 use blanguage::ir::{ExecutionPlan, ProgramInterface, Ty};
-use asset_file::{AssetFile, FileLength, FileTail, FileWriteHost, asset_length, asset_read_exact, asset_tail};
+use asset_file::AssetFile;
 pub use views::{DatasetView, ReadDataset, ViewBinding};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
@@ -44,25 +44,20 @@ type DataFileError = Box<dyn std::error::Error + Send + Sync>;
 #[repr(C)]
 struct BldataInput {
     context: DataFileSlot,
-    read_exact: unsafe extern "C-unwind" fn(DataFileSlot, *mut u8, usize) -> u32,
     layout: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLayout,
-    length: unsafe extern "C-unwind" fn(DataFileSlot) -> FileLength,
     allocate: unsafe extern "C-unwind" fn(DataFileSlot, u32) -> *mut u8,
-    tail: unsafe extern "C-unwind" fn(DataFileSlot) -> FileTail,
 }
 
 unsafe extern "C-unwind" {
-    #[link_name = "codec.value_format::read_bldata"]
-    fn read_bldata(input: BldataInput, little_endian: u32) -> BldataStatus;
+    #[link_name = "codec.asset_format::read_bldata"]
+    fn read_bldata(file: &mut AssetFile, input: BldataInput, little_endian: u32) -> BldataStatus;
 
-    #[link_name = "codec.value_format::write_bldata"]
-    fn write_bldata(output: FileWriteHost, count: u32, stride: u32, steps: u32,
+    #[link_name = "codec.asset_format::write_bldata"]
+    fn write_bldata(file: &mut AssetFile, count: u32, stride: u32, steps: u32,
         words: *const u32, little_endian: u32) -> u32;
 }
 
-#[repr(C)]
 struct DataFileInput<'a> {
-    file: AssetFile,
     program: &'a dyn ProgramInterface,
     binding: usize,
     ty: Option<&'a Ty>,
@@ -171,18 +166,16 @@ impl Dataset {
         binding: usize,
         path: &std::path::Path,
     ) -> Result<Self> {
+        let mut file = AssetFile::open(path, false)?;
         let mut input = DataFileInput {
-            file: AssetFile::open(path, false)?, program, binding, ty: None, data: None, failure: None,
+            program, binding, ty: None, data: None, failure: None,
         };
         let host = BldataInput {
             context: std::ptr::from_mut(&mut input).cast(),
-            read_exact: asset_read_exact,
             layout: bldata_read_layout,
-            length: asset_length,
             allocate: bldata_allocate,
-            tail: asset_tail,
         };
-        match unsafe { read_bldata(host, u32::from(cfg!(target_endian = "little"))) } {
+        match unsafe { read_bldata(&mut file, host, u32::from(cfg!(target_endian = "little"))) } {
             BldataStatus::Valid => Ok(input.data.unwrap()),
             BldataStatus::Magic => Err(error("不是 BLDATA 数据")),
             BldataStatus::Version => Err(error("不支持的 BLDATA 版本")),
@@ -192,13 +185,13 @@ impl Dataset {
             BldataStatus::Short => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer",
             ).into()),
-            BldataStatus::Platform => Err(input.failure.unwrap_or_else(|| input.file.error().into())),
+            BldataStatus::Platform => Err(input.failure.unwrap_or_else(|| file.error().into())),
         }
     }
     pub fn write_data(&self, path: &std::path::Path, steps: u32) -> Result<()> {
         let mut output = AssetFile::open(path, true)?;
         let ok = unsafe {
-            write_bldata(output.writer(), self.count, self.stride, steps, self.words.as_ptr(),
+            write_bldata(&mut output, self.count, self.stride, steps, self.words.as_ptr(),
                 u32::from(cfg!(target_endian = "little")))
         };
         output.finish(ok)

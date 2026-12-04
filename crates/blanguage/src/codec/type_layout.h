@@ -609,3 +609,9 @@ extern "C" void publish_task_start(address layout, address output, u32 success, 
     requires nonzero(host.fields.types.inspect) requires nonzero(host.entry);
 extern "C" void publish_task_completion(address output, address result, usize count,
     address error, TaskCompletionWords words) on cpu;
+
+enum TextureMipStatus:u32 { Valid=0; EmptyExtent=1; Overflow=2; Extent=3; TooMany=4; };
+struct TextureMipResult { u64 bytes; TextureMipStatus status; };
+struct TextureMipLayout { u64 levels; MipExtent next; };
+
+extern "C" TextureMipResult texture_mip_accept(inout TextureMipLayout layout, MipExtent extent, u64 stride) on cpu;
