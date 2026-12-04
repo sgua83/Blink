@@ -28,7 +28,7 @@ unsafe extern "C" {
     #[link_name = "bootstrap.output_bindings::extend_equality_roots"]
     fn extend_roots(roots: &mut Roots, facts: &Facts) -> u32;
     #[link_name = "bootstrap.output_bindings::close_computed_facts"]
-    fn close_computed(roots: &mut Roots, environment: &Facts, additions: *const Facts);
+    fn close_computed(roots: &mut Roots, environment: &Facts, additions: *const Facts) -> u32;
 }
 
 pub(super) fn roots(facts: &Facts) -> Roots {

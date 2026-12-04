@@ -688,7 +688,7 @@ pub(super) struct RequiredQuery<'a> {
     query: Slot,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::required_fact_closure"]
+    #[link_name = "bootstrap.condition_required_evaluate::required_fact_closure"]
     fn close_required(query: Slot, input: &Facts, output: &mut Facts, roots: &mut super::EqualityRoots,
         numeric: unsafe extern "C" fn(&super::EqualityRoots, &Facts, *mut Facts) -> u32) -> u32;
 }
@@ -708,11 +708,11 @@ unsafe extern "C" fn required_numeric(roots: &super::EqualityRoots, environment:
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::required_create"]
+    #[link_name = "bootstrap.condition_required::required_create"]
     fn create_required(nodes: super::codec::ConditionNodes) -> Slot;
-    #[link_name = "bootstrap.condition_graph::required_drop"]
+    #[link_name = "bootstrap.condition_required::required_drop"]
     fn drop_required(query: Slot);
-    #[link_name = "bootstrap.condition_graph::required_prepare"]
+    #[link_name = "bootstrap.condition_required::required_prepare"]
     fn prepare_required(query: Slot, root: usize);
 }
 

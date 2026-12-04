@@ -34,7 +34,7 @@ extern "C" void extend_proof_origins(address roots,address rows) on cpu;
 extern "C" void copy_output_bindings(address original,address output) on cpu;
 extern "C" u32 same_output_bindings(address left,address right) on cpu;
 extern "C" u32 extend_equality_roots(address roots,address facts) on cpu;
-extern "C" void close_computed_facts(address roots,address environment,address additions) on cpu;
+extern "C" u32 close_computed_facts(address roots,address environment,address additions) on cpu;
 extern "C" u32 additional_equality_roots(address environment,address original,address additions,address output) on cpu;
 
 struct EqualityMembers { address records; usize count; };

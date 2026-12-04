@@ -362,7 +362,8 @@ void remember_expression(address roots,address produced,address equalities,addre
     if (mapped != address()) { remember_inverse(produced, equalities, domain, mapped); }
 }
 
-void resolve_computed_roots(address roots,address sources,usize count) on cpu {
+u32 resolve_computed_roots(address roots,address sources,usize count) on cpu {
+    u32 changed = 0;
     OrderedTree produced = OrderedTree(address(), 0u64, 0u64, 0u64);
     OrderedTree equalities = OrderedTree(address(), 0u64, 0u64, 0u64);
     while (true) {
@@ -373,7 +374,7 @@ void resolve_computed_roots(address roots,address sources,usize count) on cpu {
             index += 1u64;
         }
         if (equalities.count == 0u64) { break; }
-        extend_equality_roots(roots, address_of(equalities));
+        changed |= extend_equality_roots(roots, address_of(equalities));
         produced.root = 0u64;
         produced.count = 0u64;
         equalities.root = 0u64;
@@ -381,6 +382,7 @@ void resolve_computed_roots(address roots,address sources,usize count) on cpu {
     }
     fact_tree_clear(address_of(equalities));
     fact_tree_clear(address_of(produced));
+    return changed;
 }
 
 
@@ -423,13 +425,14 @@ void collect_computed_sources(inout ComputedSources sources,address facts) on cp
     }
 }
 
-extern "C" void close_computed_facts(address roots,address environment,address additions) on cpu {
+extern "C" u32 close_computed_facts(address roots,address environment,address additions) on cpu {
     ComputedSources sources = ComputedSources(address(), 0u64, 0u64);
     collect_computed_sources(sources, environment);
     if (additions != address()) { collect_computed_sources(sources, additions); }
-    if (sources.count == 0u64) { return; }
-    resolve_computed_roots(roots, sources.records, sources.count);
+    if (sources.count == 0u64) { return 0; }
+    let changed = resolve_computed_roots(roots, sources.records, sources.count);
     HeapFree(GetProcessHeap(), 0, sources.records);
+    return changed;
 }
 
 bool adds_equality_roots(address original,address additions) on cpu {
