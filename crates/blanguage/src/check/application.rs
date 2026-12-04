@@ -2812,7 +2812,9 @@ impl Builder<'_> {
             arguments.iter().map(native_function::task_argument_slots), 0,
         );
         let first_completion = formal_frame + input_width;
-        let mut packed=self.task_argument_packet(arguments,&borrowed_arguments,span)?;
+        let mut packed=native_function::task_argument_packet(self,arguments,&borrowed_arguments).ok_or_else(||Diagnostic{
+            source:self.scope.source().clone(),span,code:"B224",message:"任务参数布局过大".into(),
+        })?;
         let overflow = || Diagnostic {
             source: self.scope.source().clone(), span, code: "B224", message: "任务完成布局过大".into(),
         };
@@ -2998,52 +3000,6 @@ impl Builder<'_> {
             self.forget_output_positions(&positions,span)?;
         }
         unsafe { self.world.call(self.task_value(value, residency::Residency::cpu())).await }.map(Some)
-    }
-
-    fn task_argument_packet(&mut self,arguments:Vec<CallArgument>,borrowed_arguments:&BTreeMap<usize,Option<(Ty,Access)>>,span:Span)->Result<Value> {
-        let mut packet=Ty::unit();
-        packet.name="@task_arguments".into();
-        let mut registers=Vec::new();
-        let source=self.scope.source().clone();
-        let overflow=||Diagnostic{source:source.clone(),span,code:"B224",message:"任务参数布局过大".into()};
-        for (index,argument) in arguments.into_iter().enumerate() {
-            let owned_position=matches!(&argument,
-                CallArgument::Reference{ty,access,..} if access.writes()&&ty.owns_resources());
-            let (ty,values)=match argument {
-                CallArgument::Value{ty,..} if ty.name=="__blink_frame"=>continue,
-                CallArgument::Value{ty,values,..}=>(ty,values),
-                CallArgument::Reference{address,..}=>{
-                    let dst=self.reg(Scalar::U64);
-                    self.emit(InstKind::PositionAddress{dst,address});
-                    (Ty::builtin("address").unwrap(),vec![dst])
-                },
-            };
-            let offset = packet.append_field_layout(&ty).ok_or_else(&overflow)?;
-            let field=packet.fields.len();
-            let name=if owned_position {
-                format!("{}{field}",Ty::TASK_OWNED_REFERENCE_PREFIX)
-            } else {
-                match borrowed_arguments.get(&index) {
-                    Some(Some((element,access))) => {
-                        let element_index=packet.arguments.len();
-                        packet.arguments.push(element.clone());
-                        let mode=match access {
-                            Access::Read=>"read",
-                            Access::Write=>"write",
-                            Access::InOut=>"inout",
-                            _=>unreachable!(),
-                        };
-                        format!("{}{mode}:{element_index}",Ty::TASK_BORROWED_DATASET_PREFIX)
-                    }
-                    Some(None) => format!("{}{field}", Ty::TASK_READ_FIELD_PREFIX),
-                    None => field.to_string(),
-                }
-            };
-            packet.fields.push((name,offset,Box::new(ty)));
-            registers.extend(values);
-        }
-        packet.finish_record_layout().ok_or_else(overflow)?;
-        Ok(Value{ty:packet,regs:registers,proof:bounds::Proof::default(),uniform:false,literal:false,constant:None})
     }
 
     pub(super) fn task_wait_output_layout(&self,result:&Ty,sources:&view::Borrow,span:Span)->Result<(Ty,Vec<usize>)> {

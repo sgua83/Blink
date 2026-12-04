@@ -1,5 +1,6 @@
 use crate::ir::{CallArgument, ElementStride, InstKind, Reg, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
-use crate::check::{Builder, view::TaskInputCompletion};
+use crate::check::{Access, Builder, Value, bounds, view::TaskInputCompletion};
+use std::collections::BTreeMap;
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
@@ -270,4 +271,121 @@ pub(in crate::check) fn read_task_completion(builder: &mut Builder<'_>, layout: 
         registers.set_len(count);
     }
     registers
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum PacketArgumentKind { End, Frame, Value, Position }
+
+#[repr(u32)]
+enum PacketFieldMode { Value, Read, OwnedPosition, ReadDataset, WriteDataset, InOutDataset }
+
+#[repr(C)]
+struct PacketArgument {
+    extent: WaitExtent,
+    kind: PacketArgumentKind,
+    mode: PacketFieldMode,
+    owns_position: u32,
+}
+
+#[repr(C)]
+struct PacketField {
+    offset: u32,
+    mode: PacketFieldMode,
+    ordinal: usize,
+}
+
+#[repr(C)]
+struct PacketHost {
+    next: unsafe extern "C" fn(*mut c_void) -> PacketArgument,
+    append: unsafe extern "C" fn(*mut c_void, PacketField),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::pack_task_arguments"]
+    fn pack_task_arguments(context: *mut c_void, host: PacketHost) -> WaitExtent;
+}
+
+pub(in crate::check) fn task_argument_packet(builder: &mut Builder<'_>, arguments: Vec<CallArgument>,
+    borrowed: &BTreeMap<usize, Option<(Ty, Access)>>) -> Option<Value> {
+    struct Packet<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        arguments: std::iter::Enumerate<std::vec::IntoIter<CallArgument>>,
+        borrowed: &'a BTreeMap<usize, Option<(Ty, Access)>>,
+        pending: Option<(usize, CallArgument)>,
+        reference: Ty,
+        ty: Ty,
+        registers: Vec<Reg>,
+    }
+    unsafe extern "C" fn next(context: *mut c_void) -> PacketArgument {
+        let packet = unsafe { &mut *context.cast::<Packet<'_, '_>>() };
+        packet.pending = packet.arguments.next();
+        let Some((index, argument)) = &packet.pending else {
+            return PacketArgument { extent: WaitExtent { size: 0, alignment: 1 },
+                kind: PacketArgumentKind::End, mode: PacketFieldMode::Value, owns_position: 0 };
+        };
+        let (ty, kind, owns_position) = match argument {
+            CallArgument::Value { ty, .. } if ty.name == "__blink_frame" =>
+                (ty, PacketArgumentKind::Frame, false),
+            CallArgument::Value { ty, .. } => (ty, PacketArgumentKind::Value, false),
+            CallArgument::Reference { ty, access, .. } =>
+                (&packet.reference, PacketArgumentKind::Position, access.writes() && ty.owns_resources()),
+        };
+        let borrowed = if owns_position || matches!(kind, PacketArgumentKind::Frame) { None } else { packet.borrowed.get(index) };
+        let mode = match borrowed {
+            Some(Some((_, Access::Read))) => PacketFieldMode::ReadDataset,
+            Some(Some((_, Access::Write))) => PacketFieldMode::WriteDataset,
+            Some(Some((_, Access::InOut))) => PacketFieldMode::InOutDataset,
+            Some(Some(_)) => unreachable!(),
+            Some(None) => PacketFieldMode::Read,
+            None => PacketFieldMode::Value,
+        };
+        PacketArgument {
+            extent: WaitExtent { size: ty.size, alignment: ty.align },
+            kind, mode, owns_position: u32::from(owns_position),
+        }
+    }
+    unsafe extern "C" fn append(context: *mut c_void, field: PacketField) {
+        let packet = unsafe { &mut *context.cast::<Packet<'_, '_>>() };
+        let (index, argument) = packet.pending.take().unwrap();
+        let (ty, values) = match argument {
+            CallArgument::Value { ty, values, .. } => (ty, values),
+            CallArgument::Reference { address, .. } => {
+                let dst = packet.builder.reg(Scalar::U64);
+                packet.builder.emit(InstKind::PositionAddress { dst, address });
+                (packet.reference.clone(), vec![dst])
+            },
+        };
+        let ordinal = field.ordinal;
+        let name = match field.mode {
+            PacketFieldMode::Value => ordinal.to_string(),
+            PacketFieldMode::Read => format!("{}{ordinal}", Ty::TASK_READ_FIELD_PREFIX),
+            PacketFieldMode::OwnedPosition => format!("{}{ordinal}", Ty::TASK_OWNED_REFERENCE_PREFIX),
+            mode => {
+                let (element, _) = packet.borrowed[&index].as_ref().unwrap();
+                packet.ty.arguments.push(element.clone());
+                let access = match mode {
+                    PacketFieldMode::ReadDataset => "read",
+                    PacketFieldMode::WriteDataset => "write",
+                    PacketFieldMode::InOutDataset => "inout",
+                    _ => unreachable!(),
+                };
+                format!("{}{access}:{ordinal}", Ty::TASK_BORROWED_DATASET_PREFIX)
+            },
+        };
+        packet.ty.components.extend(ty.components.iter().map(|&(kind, word)| (kind, field.offset + word)));
+        packet.ty.fields.push((name, field.offset, Box::new(ty)));
+        packet.registers.extend(values);
+    }
+
+    let mut ty = Ty::unit();
+    ty.name = "@task_arguments".into();
+    let mut packet = Packet { builder, arguments: arguments.into_iter().enumerate(), borrowed, pending: None,
+        reference: Ty::builtin("address").unwrap(), ty, registers: Vec::new() };
+    let extent = unsafe { pack_task_arguments(ptr::from_mut(&mut packet).cast(), PacketHost { next, append }) };
+    if extent.alignment == 0 { return None; }
+    packet.ty.size = extent.size;
+    packet.ty.align = extent.alignment;
+    Some(Value { ty: packet.ty, regs: packet.registers, proof: bounds::Proof::default(),
+        uniform: false, literal: false, constant: None })
 }

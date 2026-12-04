@@ -238,3 +238,31 @@ extern "C" void read_completion(CompletionFields fields,address slots,address re
         index+=1u64;
     }
 }
+
+extern "C" WaitExtent pack_task_arguments(address context,PacketHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.append) {
+    WaitExtent extent=WaitExtent(0,1);
+    usize field=0u64;
+    usize dataset=0u64;
+    while(true) {
+        let argument=host.next(context);
+        if(argument.kind==PacketArgumentKind::End) { break; }
+        if(argument.kind==PacketArgumentKind::Frame) { continue; }
+        let alignment=argument.extent.alignment;
+        if(alignment==0) { return WaitExtent(0,0); }
+        let placement=place(extent.size,extent.alignment,argument.extent.size,alignment);
+        if(placement.end>0xffffffffu64) { return WaitExtent(0,0); }
+        extent=WaitExtent(u32(placement.end),placement.alignment);
+        let mode=argument.kind==PacketArgumentKind::Position && argument.owns_position!=0
+            ? PacketFieldMode::OwnedPosition : argument.mode;
+        let borrowed=mode==PacketFieldMode::ReadDataset || mode==PacketFieldMode::WriteDataset || mode==PacketFieldMode::InOutDataset;
+        let ordinal=borrowed ? dataset : field;
+        host.append(context,PacketField(u32(placement.offset),mode,ordinal));
+        field+=1u64;
+        if(borrowed) { dataset+=1u64; }
+    }
+    let alignment=extent.alignment;
+    if(alignment==0) { return WaitExtent(0,0); }
+    let size=natural_size(extent.size,alignment);
+    return size>0xffffffffu64 ? WaitExtent(0,0) : WaitExtent(u32(size),extent.alignment);
+}

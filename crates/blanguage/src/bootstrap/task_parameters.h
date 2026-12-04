@@ -60,3 +60,20 @@ struct CompletionReadHost {
 };
 extern "C" void read_completion(CompletionFields fields,address slots,address registers,address context,
     CompletionReadHost host) on cpu requires nonzero(host.inspect) requires nonzero(host.local) requires nonzero(host.indexed);
+
+enum PacketArgumentKind:u32 { End=0; Frame=1; Value=2; Position=3; };
+enum PacketFieldMode:u32 { Value=0; Read=1; OwnedPosition=2; ReadDataset=3; WriteDataset=4; InOutDataset=5; };
+
+struct PacketArgument {
+    WaitExtent extent;
+    PacketArgumentKind kind;
+    PacketFieldMode mode;
+    u32 owns_position;
+};
+struct PacketField { u32 offset; PacketFieldMode mode; usize ordinal; };
+struct PacketHost {
+    cfn<PacketArgument,address> next;
+    cfn<void,address,PacketField> append;
+};
+extern "C" WaitExtent pack_task_arguments(address context,PacketHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.append);
