@@ -55,14 +55,14 @@ pub(crate) const FIELD_HOST: FieldHost = FieldHost { types: Host { inspect, chil
 
 #[cfg(feature = "compiler")]
 #[repr(C)]
-struct ComponentSlots { data: *mut usize, capacity: usize }
+pub(crate) struct TaskSlots { data: *mut c_void, capacity: usize }
 
 #[cfg(feature = "compiler")]
 #[repr(C)]
 struct TaskComponentHost {
     fields: FieldHost,
     word: unsafe extern "C" fn(*const Ty, usize) -> u32,
-    grow: unsafe extern "C" fn(*mut c_void, usize) -> ComponentSlots,
+    grow: unsafe extern "C" fn(*mut c_void, usize) -> TaskSlots,
 }
 
 #[cfg(feature = "compiler")]
@@ -78,16 +78,18 @@ pub(crate) unsafe extern "C" fn task_component_word(value: *const Ty, index: usi
 }
 
 #[cfg(feature = "compiler")]
+pub(crate) unsafe extern "C" fn grow_task_slots<T>(output: *mut c_void, initialized: usize) -> TaskSlots {
+    let values = unsafe { &mut *output.cast::<Vec<T>>() };
+    // Blink has initialized this prefix before requesting more capacity.
+    unsafe { values.set_len(initialized) };
+    values.reserve(1);
+    TaskSlots { data: values.as_mut_ptr().cast(), capacity: values.capacity() }
+}
+
+#[cfg(feature = "compiler")]
 pub(super) fn task_components(value: &Ty) -> Vec<usize> {
-    unsafe extern "C" fn grow(output: *mut c_void, initialized: usize) -> ComponentSlots {
-        let components = unsafe { &mut *output.cast::<Vec<usize>>() };
-        // Blink has filled this prefix before requesting more capacity.
-        unsafe { components.set_len(initialized) };
-        components.reserve(1);
-        ComponentSlots { data: components.as_mut_ptr(), capacity: components.capacity() }
-    }
     let mut components = Vec::new();
-    let host = TaskComponentHost { fields: FIELD_HOST, word: task_component_word, grow };
+    let host = TaskComponentHost { fields: FIELD_HOST, word: task_component_word, grow: grow_task_slots::<usize> };
     let count = unsafe { b_task_components(value, ptr::from_mut(&mut components).cast(), host) };
     unsafe { components.set_len(count) };
     components
