@@ -97,134 +97,99 @@ pub(super) struct ImageBarrier {
     pub(super) range: SubresourceRange,
 }
 
+pub(super) type ImageMemoryRequirements = unsafe extern "system" fn(VkDevice, u64, *mut c_void);
+
 #[repr(C)]
-pub(super) struct ImageCreateInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    image_type: u32,
-    format: u32,
-    extent: VkExtent3D,
-    mips: u32,
-    layers: u32,
-    samples: u32,
-    tiling: u32,
-    usage: u32,
-    sharing: u32,
-    family_count: u32,
-    families: *const u32,
-    initial_layout: u32,
+#[derive(Clone, Copy, Default)]
+pub(super) struct SamplerSlot {
+    sampler: u64,
+    users: u64,
 }
+
+pub(super) type SamplerCache = [SamplerSlot; 8];
+
+type FormatProperties = unsafe extern "system" fn(VkPhysicalDevice, u32, *mut c_void);
+type ImageProperties = unsafe extern "system" fn(VkPhysicalDevice, u32, u32, u32, u32, u32, *mut c_void) -> i32;
+
 #[repr(C)]
-pub(super) struct ImageViewCreateInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
+struct ImageRequest {
+    extent: VkExtent3D,
+    dimensions: u32,
+    format: u32,
+    mips: u32,
+    repeat_axes: u32,
+}
+
+#[repr(C)]
+struct ImageMemoryTypes {
+    records: *const VkMemoryType,
+    count: u32,
+}
+
+#[repr(C)]
+struct ImageStorage {
     image: u64,
-    view_type: u32,
-    format: u32,
-    components: [u32; 4],
-    range: SubresourceRange,
+    memory: u64,
+    bytes: u64,
 }
+
 #[repr(C)]
-pub(super) struct SamplerCreateInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    mag_filter: u32,
-    min_filter: u32,
-    mipmap_mode: u32,
-    address_u: u32,
-    address_v: u32,
-    address_w: u32,
-    mip_bias: f32,
-    anisotropy: u32,
-    max_anisotropy: f32,
-    compare: u32,
-    compare_op: u32,
-    min_lod: f32,
-    max_lod: f32,
-    border: u32,
-    unnormalized: u32,
+#[derive(Clone, Copy)]
+struct ImageSampling {
+    view: u64,
+    sampler: u64,
+    slot: u32,
 }
+
 #[repr(C)]
-struct FormatProperties {
-    linear: u32,
-    optimal: u32,
-    buffer: u32,
+struct ImageRelease {
+    destroy: DestroyVulkanObject,
+    free: DestroyVulkanObject,
 }
+
 #[repr(C)]
-struct ImageFormatProperties {
-    extent: VkExtent3D,
-    mips: u32,
-    layers: u32,
-    samples: u32,
-    resource_bytes: u64,
+struct SamplingRelease {
+    destroy_view: DestroyVulkanObject,
+    destroy_sampler: DestroyVulkanObject,
 }
+
+#[repr(C)]
+struct ImageDriver {
+    format_properties: FormatProperties,
+    image_properties: ImageProperties,
+    create_image: CreateVulkanObject,
+    memory_requirements: ImageMemoryRequirements,
+    allocate: unsafe extern "system" fn(VkDevice, *const VkMemoryAllocateInfo, *const c_void, *mut VkDeviceMemory) -> i32,
+    bind: unsafe extern "system" fn(VkDevice, u64, VkDeviceMemory, u64) -> i32,
+    create_view: CreateVulkanObject,
+    create_sampler: CreateVulkanObject,
+    image_release: ImageRelease,
+    sampling_release: SamplingRelease,
+}
+
+#[repr(C)]
+struct ImageStart {
+    storage: ImageStorage,
+    sampling: ImageSampling,
+    failure: u32,
+    status: i32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_images::create_image"]
+    fn create_image(physical: VkPhysicalDevice, device: VkDevice, samplers: *mut SamplerSlot,
+        request: ImageRequest, memory: ImageMemoryTypes, driver: ImageDriver) -> ImageStart;
+    #[link_name = "blink.windows.vulkan_images::release_image_storage"]
+    fn release_image_storage(device: VkDevice, storage: ImageStorage, release: ImageRelease);
+    #[link_name = "blink.windows.vulkan_images::release_image_sampling"]
+    fn release_image_sampling(device: VkDevice, samplers: *mut SamplerSlot, sampling: ImageSampling, release: SamplingRelease);
+}
+
 #[repr(C)]
 pub(super) struct DescriptorImageInfo {
     sampler: u64,
     view: u64,
     layout: u32,
-}
-pub(super) struct Sampler {
-    inner: Rc<Inner>,
-    handle: u64,
-    address: [crate::TextureAddress; 3],
-}
-impl Sampler {
-    fn slot(address: [crate::TextureAddress; 3]) -> usize {
-        address.into_iter().enumerate().fold(0, |slot, (axis, mode)|
-            slot | (usize::from(mode == crate::TextureAddress::Repeat) << axis))
-    }
-}
-impl Inner {
-    fn sampler(self: &Rc<Self>, address: [crate::TextureAddress; 3]) -> Result<Rc<Sampler>> {
-        let mut samplers = self.samplers.borrow_mut();
-        let slot = &mut samplers[Sampler::slot(address)];
-        if let Some(sampler) = slot.upgrade() {
-            return Ok(sampler);
-        }
-        let mode = |axis: usize| match address[axis] {
-            crate::TextureAddress::Clamp => 2,
-            crate::TextureAddress::Repeat => 0,
-        };
-        let info = SamplerCreateInfo {
-            kind: 31,
-            next: null(),
-            flags: 0,
-            mag_filter: 1,
-            min_filter: 1,
-            mipmap_mode: 1,
-            address_u: mode(0),
-            address_v: mode(1),
-            address_w: mode(2),
-            mip_bias: 0.0,
-            anisotropy: 0,
-            max_anisotropy: 1.0,
-            compare: 0,
-            compare_op: 7,
-            min_lod: 0.0,
-            // VK_LOD_CLAMP_NONE. The image view supplies the actual mip range.
-            max_lod: 1000.0,
-            border: 0,
-            unnormalized: 0,
-        };
-        let mut handle = 0;
-        check(
-            unsafe { (self.functions.vkCreateSampler)(self.owner.device, &info, null(), &mut handle) },
-            "vkCreateSampler",
-        )?;
-        let sampler = Rc::new(Sampler { inner: self.clone(), handle, address });
-        *slot = Rc::downgrade(&sampler);
-        Ok(sampler)
-    }
-}
-impl Drop for Sampler {
-    fn drop(&mut self) {
-        self.inner.samplers.borrow_mut()[Self::slot(self.address)] = std::rc::Weak::new();
-        unsafe { (self.inner.functions.vkDestroySampler)(self.inner.owner.device, self.handle, null()) };
-    }
 }
 pub(super) struct Storage {
     inner: Rc<Inner>,
@@ -234,16 +199,21 @@ pub(super) struct Storage {
 }
 struct ImageView {
     inner: Rc<Inner>,
-    handle: u64,
+    sampling: ImageSampling,
 }
+
 impl Drop for ImageView {
     fn drop(&mut self) {
-        unsafe { (self.inner.functions.vkDestroyImageView)(self.inner.owner.device, self.handle, null()) };
+        let functions = &self.inner.functions;
+        let release = SamplingRelease { destroy_view: functions.vkDestroyImageView,
+            destroy_sampler: functions.vkDestroySampler };
+        let mut cache = self.inner.samplers.borrow_mut();
+        unsafe { release_image_sampling(self.inner.owner.device, cache.as_mut_ptr(), self.sampling, release) };
     }
 }
+
 struct SampledImage {
     view: ImageView,
-    sampler: Rc<Sampler>,
     storage: Storage,
     dimensions: [u32; 3],
     mips: u32,
@@ -256,10 +226,9 @@ struct Image {
 }
 impl Drop for Image {
     fn drop(&mut self) {
-        let SampledImage { view, sampler, storage, .. } =
+        let SampledImage { view, storage, .. } =
             unsafe { ManuallyDrop::take(&mut self.sampled) };
         drop(view);
-        drop(sampler);
         self.produced.discard_image(storage);
     }
 }
@@ -277,7 +246,13 @@ impl<const D: usize> Texture<D> {
         self.0.sampled.format
     }
     pub fn address(&self) -> [crate::TextureAddress; D] {
-        std::array::from_fn(|i| self.0.sampled.sampler.address[i])
+        std::array::from_fn(|axis| {
+            if self.0.sampled.view.sampling.slot & (1 << axis) == 0 {
+                crate::TextureAddress::Clamp
+            } else {
+                crate::TextureAddress::Repeat
+            }
+        })
     }
     pub fn dimensions(&self) -> [u32; D] {
         std::array::from_fn(|i| self.0.sampled.dimensions[i])
@@ -303,8 +278,8 @@ impl<const D: usize> Texture<D> {
     }
     pub(super) fn descriptor(&self) -> DescriptorImageInfo {
         DescriptorImageInfo {
-            sampler: self.0.sampled.sampler.handle,
-            view: self.0.sampled.view.handle,
+            sampler: self.0.sampled.view.sampling.sampler,
+            view: self.0.sampled.view.sampling.view,
             layout: 5,
         }
     }
@@ -506,111 +481,55 @@ impl Device {
     fn create_image<const D: usize>(&self, dimensions: [u32; 3], address: [crate::TextureAddress; 3],
         format: crate::TextureFormat, mips: u32) -> Result<SampledImage> {
         let inner = &self.inner;
-        let native_format = match format {
-            crate::TextureFormat::Rgba32Float => 109,
-            crate::TextureFormat::Rgba8Unorm => 37,
-            crate::TextureFormat::Rgba8Srgb => 43,
-            crate::TextureFormat::R8Unorm => 9,
-            crate::TextureFormat::Rg16Unorm => 77,
-            crate::TextureFormat::Rgb10A2Unorm => 64,
-            crate::TextureFormat::R11G11B10Float => 122,
-            crate::TextureFormat::R16Float => 76,
+        let instance = &inner.owner._instance;
+        let functions = &inner.functions;
+        let driver = unsafe {
+            ImageDriver {
+                format_properties: instance.library.get(instance.instance, c"vkGetPhysicalDeviceFormatProperties")?,
+                image_properties: instance.library.get(instance.instance, c"vkGetPhysicalDeviceImageFormatProperties")?,
+                create_image: functions.vkCreateImage,
+                memory_requirements: functions.vkGetImageMemoryRequirements,
+                allocate: functions.vkAllocateMemory,
+                bind: functions.vkBindImageMemory,
+                create_view: functions.vkCreateImageView,
+                create_sampler: functions.vkCreateSampler,
+                image_release: ImageRelease { destroy: functions.vkDestroyImage, free: functions.vkFreeMemory },
+                sampling_release: SamplingRelease { destroy_view: functions.vkDestroyImageView,
+                    destroy_sampler: functions.vkDestroySampler },
+            }
         };
-        unsafe {
-            let instance = &inner.owner._instance;
-            let properties: unsafe extern "system" fn(
-                VkPhysicalDevice,
-                u32,
-                *mut FormatProperties,
-            ) = instance
-                .library
-                .get(instance.instance, c"vkGetPhysicalDeviceFormatProperties")?;
-            let mut support: FormatProperties = zero();
-            properties(inner.physical, native_format, &mut support);
-            if support.optimal & 0xd001 != 0xd001 {
-                return Err(error(format!(
-                    "设备不支持{format:?} sampled image的线性过滤与双向传输"
-                )));
-            }
-            let image_properties: unsafe extern "system" fn(
-                VkPhysicalDevice, u32, u32, u32, u32, u32, *mut ImageFormatProperties,
-            ) -> i32 = instance.library.get(instance.instance, c"vkGetPhysicalDeviceImageFormatProperties")?;
-            let mut support: ImageFormatProperties = zero();
-            check(image_properties(inner.physical, native_format, D as u32 - 1, 0, 7, 0, &mut support),
-                "vkGetPhysicalDeviceImageFormatProperties")?;
-            let maximum = [support.extent.width, support.extent.height, support.extent.depth];
-            if dimensions.iter().zip(maximum).any(|(n, max)| *n > max)
-                || mips > support.mips || support.samples & 1 == 0
-            {
-                return Err(error(format!("纹理尺寸、mip或采样数超出设备 image{D}D 格式能力")));
-            }
-            let mut texture = Storage {
-                inner: inner.clone(),
-                image: 0,
-                memory: 0,
-                allocated_bytes: 0,
-            };
-            let f = &inner.functions;
-            let device = inner.owner.device;
-            let mut ci: ImageCreateInfo = zero();
-            ci.kind = 14;
-            ci.image_type = D as u32 - 1;
-            ci.format = native_format;
-            ci.extent = VkExtent3D {
-                width: dimensions[0],
-                height: dimensions[1],
-                depth: dimensions[2],
-            };
-            ci.mips = mips;
-            ci.layers = 1;
-            ci.samples = 1;
-            ci.usage = 7;
-            check(
-                (f.vkCreateImage)(device, &ci, null(), &mut texture.image),
-                "vkCreateImage",
-            )?;
-            let mut required: VkMemoryRequirements = zero();
-            (f.vkGetImageMemoryRequirements)(device, texture.image, &mut required);
-            texture.allocated_bytes = required.size;
-            let index = (0..inner.memory.memoryTypeCount)
-                .find(|i| {
-                    required.memoryTypeBits & (1 << i) != 0
-                        && inner.memory.memoryTypes[*i as usize].propertyFlags & 1 != 0
-                })
-                .ok_or_else(|| error("纹理缺少 device-local 内存类型"))?;
-            let ai = VkMemoryAllocateInfo {
-                sType: 5,
-                pNext: null(),
-                allocationSize: required.size,
-                memoryTypeIndex: index,
-            };
-            check(
-                (f.vkAllocateMemory)(device, &ai, null(), &mut texture.memory),
-                "vkAllocateMemory(image)",
-            )?;
-            check(
-                (f.vkBindImageMemory)(device, texture.image, texture.memory, 0),
-                "vkBindImageMemory",
-            )?;
-            let vi = ImageViewCreateInfo {
-                kind: 15,
-                next: null(),
-                flags: 0,
-                image: texture.image,
-                view_type: D as u32 - 1,
-                format: native_format,
-                components: [0; 4],
-                range: SubresourceRange::color(mips),
-            };
-            let mut handle = 0;
-            check(
-                (f.vkCreateImageView)(device, &vi, null(), &mut handle),
-                "vkCreateImageView",
-            )?;
-            let view = ImageView { inner: inner.clone(), handle };
-            let sampler = inner.sampler(address)?;
-            Ok(SampledImage { view, sampler, storage: texture, dimensions, mips, format })
+        let [width,height,depth] = dimensions;
+        let repeat_axes = address.into_iter().enumerate().fold(0, |mask,(axis,mode)| {
+            mask | (u32::from(mode == crate::TextureAddress::Repeat) << axis)
+        });
+        let request = ImageRequest {
+            extent: VkExtent3D { width,height,depth },
+            dimensions: D as u32,
+            format: format as u32,
+            mips,
+            repeat_axes,
+        };
+        let memory = ImageMemoryTypes { records: inner.memory.memoryTypes.as_ptr(),
+            count: inner.memory.memoryTypeCount };
+        let started = unsafe { create_image(inner.physical, inner.owner.device,
+            inner.samplers.borrow_mut().as_mut_ptr(), request, memory, driver) };
+        match started.failure {
+            0 => (),
+            1 => return Err(error(format!("设备不支持{format:?} sampled image的线性过滤与双向传输"))),
+            2 => check(started.status, "vkGetPhysicalDeviceImageFormatProperties")?,
+            3 => return Err(error(format!("纹理尺寸、mip或采样数超出设备 image{D}D 格式能力"))),
+            4 => check(started.status, "vkCreateImage")?,
+            5 => return Err(error("纹理缺少 device-local 内存类型")),
+            6 => check(started.status, "vkAllocateMemory(image)")?,
+            7 => check(started.status, "vkBindImageMemory")?,
+            8 => check(started.status, "vkCreateImageView")?,
+            9 => check(started.status, "vkCreateSampler")?,
+            _ => unreachable!(),
         }
+        let view = ImageView { inner: inner.clone(), sampling: started.sampling };
+        let storage = Storage { inner: inner.clone(), image: started.storage.image,
+            memory: started.storage.memory, allocated_bytes: started.storage.bytes };
+        Ok(SampledImage { view, storage, dimensions, mips, format })
     }
     fn write_image<const D: usize>(&self, sampled: SampledImage, staging: Option<Allocation>,
         dependencies: Dependencies, record: impl FnOnce(&Commands, &Storage, &mut Vec<Rc<Allocation>>)) -> Result<Texture<D>> {
@@ -782,15 +701,9 @@ impl Device {
 }
 impl Drop for Storage {
     fn drop(&mut self) {
-        unsafe {
-            let f = &self.inner.functions;
-            let device = self.inner.owner.device;
-            if self.image != 0 {
-                (f.vkDestroyImage)(device, self.image, null());
-            }
-            if self.memory != 0 {
-                (f.vkFreeMemory)(device, self.memory, null());
-            }
-        }
+        let functions = &self.inner.functions;
+        let storage = ImageStorage { image: self.image, memory: self.memory, bytes: self.allocated_bytes };
+        let release = ImageRelease { destroy: functions.vkDestroyImage, free: functions.vkFreeMemory };
+        unsafe { release_image_storage(self.inner.owner.device, storage, release) };
     }
 }

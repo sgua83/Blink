@@ -130,6 +130,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("vulkan_buffers", "library/blink/windows/vulkan_buffers"),
         ("vulkan_descriptors", "library/blink/windows/vulkan_descriptors"),
         ("vulkan_pipelines", "library/blink/windows/vulkan_pipelines"),
+        ("vulkan_images", "library/blink/windows/vulkan_images"),
         ("path_core", "library/blink/windows/path_core"),
         ("text_core", "library/blink/text_core"),
     ] {
