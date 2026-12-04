@@ -400,7 +400,7 @@ struct CallProjectionHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::project_call_graph"]
+    #[link_name = "bootstrap.call_projection::project_call_graph"]
     fn project_call_graph(roots: Span, slot: Slot, shared: u32, host: CallProjectionHost);
 }
 
