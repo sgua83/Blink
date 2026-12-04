@@ -1751,45 +1751,17 @@ extern "C" bool atomic_scalar_supported(u32 scalar) on cpu {
     return scalar==1 || scalar==2 || scalar==4 || scalar==5;
 }
 
-extern "C" AtomicOrder source_atomic_order(u32 named,address bytes,usize length) on cpu {
-    if(named==0){return AtomicOrder::Unknown;}
-    if(source_spelling(bytes,length,"relaxed")){return AtomicOrder::Relaxed;}
-    if(source_spelling(bytes,length,"acquire")){return AtomicOrder::Acquire;}
-    if(source_spelling(bytes,length,"release")){return AtomicOrder::Release;}
-    if(source_spelling(bytes,length,"acq_rel")){return AtomicOrder::AcquireRelease;}
-    return AtomicOrder::Unknown;
-}
-
-AtomicUpdate atomic_update(AtomicSourceKind kind) on cpu {
-    if(kind==AtomicSourceKind::Add){return AtomicUpdate::Add;}
-    if(kind==AtomicSourceKind::Sub){return AtomicUpdate::Sub;}
-    if(kind==AtomicSourceKind::Exchange){return AtomicUpdate::Exchange;}
-    if(kind==AtomicSourceKind::Min){return AtomicUpdate::Min;}
-    if(kind==AtomicSourceKind::Max){return AtomicUpdate::Max;}
-    if(kind==AtomicSourceKind::And){return AtomicUpdate::And;}
-    if(kind==AtomicSourceKind::Or){return AtomicUpdate::Or;}
-    if(kind==AtomicSourceKind::Xor){return AtomicUpdate::Xor;}
-    return AtomicUpdate::Unknown;
-}
-
 extern "C" AtomicOperationPlan atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu {
-    AtomicSourceKind kind=builtin.kind;
-    AtomicArity arity=AtomicArity::Valid;
-    if(count!=usize(builtin.arity)){
-        arity=kind==AtomicSourceKind::Store ? AtomicArity::Store : AtomicArity::Other;
+    let kind=builtin.kind;
+    let arity=count==usize(builtin.arity) ? AtomicArity::Valid
+        : (kind==AtomicSourceKind::Store ? AtomicArity::Store : AtomicArity::Other);
+    if (kind==AtomicSourceKind::Load) { return AtomicOperationPlan(arity,AtomicInputs::Load,0,1); }
+    if (kind==AtomicSourceKind::Store) { return AtomicOperationPlan(arity,AtomicInputs::Store,1,0); }
+    if (kind==AtomicSourceKind::CompareExchange) {
+        return AtomicOperationPlan(arity,AtomicInputs::Compare,1,1);
     }
-    if(kind==AtomicSourceKind::Load){
-        return AtomicOperationPlan(arity,AtomicInputs::Load,AtomicUpdate::Unknown,0,1);
-    }
-    if(kind==AtomicSourceKind::Store){
-        return AtomicOperationPlan(arity,AtomicInputs::Store,AtomicUpdate::Unknown,1,0);
-    }
-    if(kind==AtomicSourceKind::CompareExchange){
-        return AtomicOperationPlan(arity,AtomicInputs::Compare,AtomicUpdate::Unknown,1,1);
-    }
-    let update=atomic_update(kind);
-    let proof=u32(update==AtomicUpdate::Exchange || update==AtomicUpdate::Min || update==AtomicUpdate::Max);
-    return AtomicOperationPlan(arity,AtomicInputs::Update,update,proof,1);
+    let proof=u32(kind==AtomicSourceKind::Exchange || kind==AtomicSourceKind::Min || kind==AtomicSourceKind::Max);
+    return AtomicOperationPlan(arity,AtomicInputs::Update,proof,1);
 }
 
 extern "C" SubgroupBuiltin source_subgroup_name(address bytes,usize length) on cpu {

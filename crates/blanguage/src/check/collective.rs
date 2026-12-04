@@ -679,3 +679,160 @@ pub(super) async fn compile_custom(
         }
     }
 }
+
+mod prefix_append {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[allow(dead_code)] // Produced by bootstrap.function_body.
+    #[repr(u32)]
+    enum PrefixOutputKind { BadArguments, BadOutput, Name }
+
+    #[repr(C)]
+    struct PrefixOutput {
+        kind: PrefixOutputKind,
+        name: crate::syntax::wire::Text,
+    }
+
+    #[allow(dead_code)] // Produced by bootstrap.function_body.
+    #[repr(u32)]
+    enum Admission { Accepted, Views, Domain, Pair }
+
+    #[repr(C)]
+    struct ClearPlan {
+        allowed: u32,
+        end: u32,
+        bits: Bits,
+        boundary: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.function_body::prefix_output"]
+        fn prefix_output(source: crate::syntax::wire::StorageView, args: crate::syntax::wire::Slice, count: usize) -> PrefixOutput;
+        #[link_name = "bootstrap.function_body::append_targets"]
+        fn append_targets(output: usize, counter: usize, target: Access, count: Access, initialized: u32, single_u32: u32) -> u32;
+        #[link_name = "bootstrap.function_body::append_admission"]
+        fn append_admission(views: u32, overlaps: u32, target: usize, count: usize, word: u32,
+            context: *mut PositionAppendIter<'_>, next: unsafe extern "C" fn(*mut PositionAppendIter<'_>) -> PositionAppend) -> Admission;
+        #[link_name = "bootstrap.function_body::append_fields"]
+        fn append_fields(count: usize, context: *mut c_void, field: unsafe extern "C" fn(*mut c_void, usize));
+        #[link_name = "bootstrap.function_body::clear_prefix_plan"]
+        fn clear_prefix_plan(output: usize, counter: usize, target: Access, count: Access, single: u32, word: u32) -> ClearPlan;
+    }
+
+    pub(in crate::check) fn clear_prefix(
+        program: &mut Program, env: &BTreeMap<String, Root>, args: &Expressions, d: &Definition,
+        span: Span, facts: &mut prefix::Facts, trigger: Option<Arc<SourceSite>>,
+    ) -> Result<crate::module::domain::Output> {
+        let source = args.source_view();
+        let output = unsafe { prefix_output(source.storage(), args.source_slice(), 2) };
+        let (target, target_access) = match output.kind {
+            PrefixOutputKind::BadArguments =>
+                return d.source.fail(span, "B220", "clear_prefix(输出, 计数字段) 需要两个参数"),
+            PrefixOutputKind::BadOutput =>
+                return d.source.fail(args.at(0).span(), "B190", "集合输入／输出需要命名 dataset"),
+            PrefixOutputKind::Name => match env.get(source.text(output.name)) {
+                Some(Root::Data(binding, access)) => (*binding, *access),
+                _ => return d.source.fail(args.at(0).span(), "B190", "集合输入／输出需要命名 dataset"),
+            },
+        };
+        let (binding, word, count_access) = collective_field(program, env, &args.at(1), d, Scalar::U32)?;
+        let plan = unsafe { clear_prefix_plan(target, binding, target_access, count_access,
+            u32::from(program.buffers[binding].count == Some(1)), word) };
+        if plan.allowed == 0 {
+            return d.source.fail(span, "B221", "clear_prefix 需要独立的普通可写输出和形状 1 的 u32 计数字段");
+        }
+        let relation = PrefixRelation {
+            domain_region: None, domain: target, count: PrefixCount { binding, word },
+        };
+        facts.written(program, binding, word, plan.end, None);
+        facts.grant(relation);
+        let origin = Arc::new(GeneratedOrigin { reason: GenerationReason::ClearPrefix,
+            trigger: trigger.map(GenerationAnchor::Syntax) });
+        let code = vec![
+            Inst::generated(InstKind::Constant(0, Scalar::U32, plan.bits), origin.clone()),
+            Inst::generated(InstKind::Store { binding, index: 0, word, value: 0 }, origin.clone()),
+        ];
+        program.stages.push(Stage {
+            operation_source: None, generated_origin: Some(origin), domain: binding,
+            prefix: None, selection: None, operation: Operation::Map, boundary_before: plan.boundary != 0,
+            registers: vec![Scalar::U32], locals: Default::default(), code, reads: Vec::new(),
+            writes: vec![binding], write_regions: BTreeMap::from([(binding, BTreeSet::from([(word, plan.end)]))]),
+            prefix_guarantees: vec![relation], element_guarantees: Vec::new(),
+            cross_access: Vec::new(), tiles: Vec::new(),
+        });
+        Ok(crate::module::domain::Output { binding, domain: None, words: vec![word] })
+    }
+
+    struct AppendFields<'a, 'w> {
+        builder: &'a mut Builder<'w>,
+        target: usize,
+        value: &'a Value,
+        fields: Vec<(u32, Reg)>,
+    }
+
+    unsafe extern "C" fn append_field(context: *mut c_void, index: usize) {
+        let append = unsafe { &mut *context.cast::<AppendFields<'_, '_>>() };
+        let (scalar, word) = append.value.ty.components[index];
+        append.builder.memory_regions.entry(append.target).or_default().1
+            .insert((word, word + scalar.size()), None);
+        append.fields.push((word, append.value.regs[index]));
+    }
+
+    impl Builder<'_> {
+        pub(in crate::check) async fn append(&mut self, args: &Expressions, span: Span) -> Result<Option<Value>> {
+            let source = args.source_view();
+            let output = unsafe { prefix_output(source.storage(), args.source_slice(), 3) };
+            let target = match output.kind {
+                PrefixOutputKind::BadArguments =>
+                    return self.fail(span, "B220", "append(输出, 计数字段, 完整记录值) 需要三个参数"),
+                PrefixOutputKind::BadOutput =>
+                    return self.fail(args.at(0).span(), "B221", "append 输出需要命名 dataset"),
+                PrefixOutputKind::Name => match self.env.get(source.text(output.name)) {
+                    Some(Binding::Data(view)) => view.binding,
+                    _ => return self.fail(args.at(0).span(), "B221", "append 输出需要命名 dataset"),
+                },
+            };
+            let (binding, word, ty) = self.dataset_field(&args.at(1))?;
+            let count = PrefixCount { binding, word };
+            let allowed = unsafe { append_targets(target, binding, self.view_access[&target], self.view_access[&binding],
+                u32::from(self.initialized.contains(&Position::Element(binding, word))),
+                u32::from(self.program.buffers[binding].count == Some(1) && ty == Ty::scalar(Scalar::U32))) };
+            if allowed == 0 {
+                return self.fail(span, "B221", "append 需要普通独占元素／tile 输入域之外的可写输出及独立 inout 形状 1 资源中的 u32 计数字段；两者不能别名");
+            }
+            let argument = args.at(2);
+            let Some(value) = (unsafe { self.world.call(self.expr(&argument)).await })? else { return Ok(None); };
+            self.require_same(&self.program.buffers[target].ty, &value.ty, argument.span())?;
+            let overlaps = self.element_domains.contains(&target) || self.element_domains.contains(&binding);
+            let admission = unsafe { append_admission(u32::from(value.ty.contains_views()), u32::from(overlaps),
+                target, binding, word, &mut self.appends.iter(), next_position_append) };
+            match admission {
+                Admission::Accepted => {}
+                Admission::Views =>
+                    return self.fail(argument.span(), "B185", "append不能写出持久view载荷；原引用图须保持"),
+                Admission::Domain =>
+                    return self.fail(span, "B221", "append 输出／计数不能与本阶段普通独占元素或 tile 输入域重叠"),
+                Admission::Pair =>
+                    return self.fail(span, "B222", "同一并行阶段的 append 输出与计数必须一对一配对"),
+            }
+            self.appends.insert(target, count);
+            self.reads.insert(binding);
+            self.writes.extend([target, binding]);
+            self.memory_regions.entry(binding).or_default().1.insert((word, word + 4), None);
+            self.cross_access.extend([target, binding]);
+            let accepted = self.reg(Scalar::Bool);
+            let width = value.ty.components.len();
+            let mut append = AppendFields { builder: self, target, value: &value, fields: Vec::with_capacity(width) };
+            unsafe { append_fields(width, std::ptr::from_mut(&mut append).cast(), append_field) };
+            let fields = append.fields;
+            self.emit(InstKind::Append(Append { accepted, target, count, values: fields }));
+            Ok(Some(Value {
+                proof: bounds::Proof::default(), literal: false, ty: Ty::scalar(Scalar::Bool),
+                regs: vec![accepted], uniform: false, constant: None,
+            }))
+        }
+    }
+}
+
+pub(super) use prefix_append::clear_prefix;

@@ -354,16 +354,17 @@ enum TextureSampleNeed:u32 {BadArguments=0;Texture=1;Shape=2;BadArray=3;Coordina
 struct TextureSampleStep {LocalCursor cursor;TextureSampleNeed need;u32 uniform;};
 extern "C" TextureSampleStep texture_sample_step(LocalCursor cursor,TextureSampleFacts facts) on cpu;
 
-struct AppendFacts {u32 present;u32 access;u32 views;u32 target_domain;u32 count_domain;u64 target;u64 count;u64 target_components;u64 value_components;u64 registers;};
-enum AppendNeed:u32 {BadArguments=0;Binding=1;BadOutput=2;Count=3;TargetAccess=4;CountAccess=5;Initialized=6;Shape=7;CountType=8;BadContract=9;Value=10;Empty=11;ValueType=12;BadViews=13;Domains=14;BadDomain=15;Pairs=16;BadPair=17;Pair=18;Read=19;Writes=20;CountRegion=21;MemoryField=22;Cross=23;Register=24;ValueField=25;Emit=26;Complete=27;};
-struct AppendStep {Cursor cursor;AppendNeed need;Text name;};
-extern "C" AppendStep append_step(Cursor cursor,StorageView source,Slice arguments,AppendFacts facts) on cpu;
-extern "C" u32 append_pair_conflict(u64 target,u64 count,u32 word,address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next);
-
-struct ClearPrefixFacts {u32 present;u32 target_access;u32 count_access;u32 single;u64 target;u64 count;u32 word;};
-enum ClearPrefixNeed:u32 {BadArguments=0;Binding=1;BadOutput=2;Count=3;Shape=4;BadContract=5;Written=6;Relation=7;Origin=8;RegisterU32=9;Constant=10;Store=11;WriteCount=12;WriteRegion=13;StageMap=14;Output=15;};
-struct ClearPrefixStep {LocalCursor cursor;ClearPrefixNeed need;Text name;usize reg;u32 end;u64 bits;u32 boundary;};
-extern "C" ClearPrefixStep clear_prefix_step(LocalCursor cursor,StorageView source,Slice arguments,ClearPrefixFacts facts) on cpu;
+enum PrefixOutputKind:u32 { BadArguments=0; BadOutput=1; Name=2; };
+struct PrefixOutput { PrefixOutputKind kind; Text name; };
+extern "C" PrefixOutput prefix_output(StorageView source,Slice arguments,usize count) on cpu;
+extern "C" bool append_targets(usize target,usize count,u32 target_access,u32 count_access,bool initialized,bool single_u32) on cpu;
+enum AppendAdmission:u32 { Accepted=0; Views=1; Domain=2; Pair=3; };
+extern "C" AppendAdmission append_admission(bool views,bool overlaps,usize target,usize count,u32 word,
+    address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next);
+extern "C" void append_fields(usize count,address context,cfn<void,address,usize> field) on cpu requires nonzero(field);
+struct ClearPrefixPlan { u32 allowed; u32 end; u64 bits; u32 boundary; };
+extern "C" ClearPrefixPlan clear_prefix_plan(usize target,usize count,u32 target_access,u32 count_access,bool single,u32 word) on cpu;
+extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu;
 
 struct OrdinalFacts {u32 binding;u32 place;u32 minimum;u32 maximum;};
 enum OrdinalNeed:u32 {BadArguments=0;BadName=1;Binding=2;BadCursor=3;Application=4;Dataset=5;Tile=6;View=7;};

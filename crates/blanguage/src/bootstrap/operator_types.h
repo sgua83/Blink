@@ -557,12 +557,9 @@ struct AtomicTargetPlan {AtomicLocation location;u32 reference_effect;};
 extern "C" AtomicTargetPlan atomic_target(u32 kind,u32 access,u32 indexed) on cpu;
 extern "C" bool atomic_scalar_supported(u32 scalar) on cpu;
 enum AtomicOrder:u32 {Unknown=0;Relaxed=1;Acquire=2;Release=3;AcquireRelease=4;};
-extern "C" AtomicOrder source_atomic_order(u32 named,address bytes,usize length) on cpu;
-
 enum AtomicArity:u32 {Valid=0;Store=1;Other=2;};
 enum AtomicInputs:u32 {Load=0;Store=1;Update=2;Compare=3;};
-enum AtomicUpdate:u32 {Unknown=0;Add=1;Sub=2;Exchange=3;Min=4;Max=5;And=6;Or=7;Xor=8;};
-struct AtomicOperationPlan {AtomicArity arity;AtomicInputs inputs;AtomicUpdate update;u32 proof_value;u32 result;};
+struct AtomicOperationPlan {AtomicArity arity;AtomicInputs inputs;u32 proof_value;u32 result;};
 extern "C" AtomicOperationPlan atomic_operation_plan(AtomicBuiltin builtin,usize count) on cpu;
 
 extern "C" SubgroupBuiltin source_subgroup_name(address bytes,usize length) on cpu;

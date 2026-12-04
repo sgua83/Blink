@@ -4,10 +4,8 @@ use crate::{
     syntax::{Expr, ExprKind, Stmt, StmtKind, MatchArm, ParallelDomain, Block, Expressions, MatchArms},
     ir::{self, *},
 };
-mod append;
 mod address;
 mod array;
-mod atomic;
 mod collective;
 mod bounds;
 pub(crate) use bounds::{Proof, clear_ordered_tree};
@@ -34,6 +32,7 @@ pub(crate) use native_function::{
 mod flow;
 mod matrix;
 mod operators;
+use operators::atomic;
 mod numeric_literal;
 mod owned_records;
 #[path = "check/user_owned/cleanup.rs"]
@@ -1015,7 +1014,7 @@ async fn expand_stage_expression(
                 StageExpressionAction::BeginSegment => begin_segment(program, facts, calls),
                 StageExpressionAction::Clear => {
                     let site = input.operation_source(expression.span(), SourceSyntax::Expression, path);
-                    let output = append::clear(program, env, args.as_ref().unwrap(), d, statement.span(), facts, site)?;
+                    let output = collective::clear_prefix(program, env, args.as_ref().unwrap(), d, statement.span(), facts, site)?;
                     facts.outputs.push(output);
                 }
                 StageExpressionAction::Sort | StageExpressionAction::Compact => {

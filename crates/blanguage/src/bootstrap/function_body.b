@@ -1747,72 +1747,85 @@ extern "C" TextureSampleStep texture_sample_step(LocalCursor cursor,TextureSampl
  return TextureSampleStep(c,TextureSampleNeed::Value,facts.texture_uniform!=0&&facts.coordinate_uniform!=0&&facts.lod_uniform!=0 ? 1 : 0);
 }
 
-extern "C" AppendStep append_step(Cursor cursor,StorageView source,Slice arguments,AppendFacts facts) on cpu {
- Cursor c=cursor;AppendStep result=AppendStep(c,AppendNeed::BadOutput,Text(0,Span(0u64,0u64)));
- if(c.phase==0){
-  if(arguments.count!=3u64){result.need=AppendNeed::BadArguments;return result;}
-  ExprNode first=binding_node<ExprNode>(source.nodes,binding_member(source.nodes,arguments,0u64));
-  match(first.kind){
-   ExprKind::Name(value){result.cursor.phase=1;result.need=AppendNeed::Binding;result.name=value;}
-   ExprKind::Number(unused){}ExprKind::StaticU32(unused){}ExprKind::Bool(unused){}ExprKind::Member(unused){}ExprKind::Index(unused){}
-   ExprKind::Call(unused){}ExprKind::Invoke(unused){}ExprKind::Construct(unused){}ExprKind::Specialize(unused){}ExprKind::FunctionRef(unused){}
-   ExprKind::Cooperate(unused){}ExprKind::Target(unused){}ExprKind::Unary(unused){}ExprKind::Binary(unused){}ExprKind::Select(unused){}
-  }
-  return result;
- }
- if(c.phase==1){if(facts.present==0){return result;}c.phase=2;result.cursor=c;result.need=AppendNeed::Count;return result;}
- if(c.phase==2){c.phase=3;result.cursor=c;result.need=AppendNeed::TargetAccess;return result;}
- if(c.phase==3){if(facts.access!=2&&facts.access!=3){result.need=AppendNeed::BadContract;return result;}c.phase=4;result.cursor=c;result.need=AppendNeed::CountAccess;return result;}
- if(c.phase==4){if(facts.access!=2&&facts.access!=3){result.need=AppendNeed::BadContract;return result;}if(facts.access==2){c.phase=5;result.cursor=c;result.need=AppendNeed::Initialized;return result;}c.phase=6;}
- if(c.phase==5){if(facts.present==0){result.need=AppendNeed::BadContract;return result;}c.phase=6;}
- if(c.phase==6){if(facts.target==facts.count){result.need=AppendNeed::BadContract;return result;}c.phase=7;result.cursor=c;result.need=AppendNeed::Shape;return result;}
- if(c.phase==7){if(facts.present==0){result.need=AppendNeed::BadContract;return result;}c.phase=8;result.cursor=c;result.need=AppendNeed::CountType;return result;}
- if(c.phase==8){if(facts.present==0){result.need=AppendNeed::BadContract;return result;}c.phase=9;result.cursor=c;result.need=AppendNeed::Value;return result;}
- if(c.phase==9){if(facts.present==0){result.need=AppendNeed::Empty;return result;}c.phase=10;result.cursor=c;result.need=AppendNeed::ValueType;return result;}
- if(c.phase==10){if(facts.views!=0){result.need=AppendNeed::BadViews;return result;}c.phase=11;result.cursor=c;result.need=AppendNeed::Domains;return result;}
- if(c.phase==11){if(facts.target_domain!=0||facts.count_domain!=0){result.need=AppendNeed::BadDomain;return result;}c.phase=12;result.cursor=c;result.need=AppendNeed::Pairs;return result;}
- if(c.phase==12){if(facts.present!=0){result.need=AppendNeed::BadPair;return result;}c.phase=13;result.cursor=c;result.need=AppendNeed::Pair;return result;}
- if(c.phase==13){c.phase=14;result.cursor=c;result.need=AppendNeed::Read;return result;}
- if(c.phase==14){c.phase=15;result.cursor=c;result.need=AppendNeed::Writes;return result;}
- if(c.phase==15){c.phase=16;result.cursor=c;result.need=AppendNeed::CountRegion;return result;}
- if(c.phase==16){c.index=0u64;c.phase=17;}
- if(c.phase==18){c.index+=1u64;c.phase=17;}
- if(c.phase==17){if(c.index<facts.target_components){c.phase=18;result.cursor=c;result.need=AppendNeed::MemoryField;return result;}c.phase=19;result.cursor=c;result.need=AppendNeed::Cross;return result;}
- if(c.phase==19){c.phase=20;result.cursor=c;result.need=AppendNeed::Register;return result;}
- if(c.phase==20){c.index=0u64;c.phase=21;}
- if(c.phase==22){c.index+=1u64;c.phase=21;}
- if(c.phase==21){if(c.index<facts.value_components&&c.index<facts.registers){c.phase=22;result.cursor=c;result.need=AppendNeed::ValueField;return result;}c.phase=23;result.cursor=c;result.need=AppendNeed::Emit;return result;}
- result.need=AppendNeed::Complete;return result;
-}
-extern "C" u32 append_pair_conflict(u64 target,u64 count,u32 word,address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next) {
- while(true){PositionAppend item=next(context);if(item.present==0){return 0;}if((item.output==target||item.count==count)&&(item.output!=target||item.count!=count||item.word!=word)){return 1;}}
+Optional<Text> source_argument_name(StorageView source,Slice arguments,usize index) on cpu {
+    let expression=binding_node<ExprNode>(source.nodes,binding_member(source.nodes,arguments,index));
+    match(expression.kind) {
+        ExprKind::Name(value) { return Optional<Text>(1,value); }
+        ExprKind::Number(unused) {}
+        ExprKind::StaticU32(unused) {}
+        ExprKind::Bool(unused) {}
+        ExprKind::Member(unused) {}
+        ExprKind::Index(unused) {}
+        ExprKind::Call(unused) {}
+        ExprKind::Invoke(unused) {}
+        ExprKind::Construct(unused) {}
+        ExprKind::Specialize(unused) {}
+        ExprKind::FunctionRef(unused) {}
+        ExprKind::Cooperate(unused) {}
+        ExprKind::Target(unused) {}
+        ExprKind::Unary(unused) {}
+        ExprKind::Binary(unused) {}
+        ExprKind::Select(unused) {}
+    }
+    return Optional<Text>(0,Text(0,Span(0u64,0u64)));
 }
 
-extern "C" ClearPrefixStep clear_prefix_step(LocalCursor cursor,StorageView source,Slice arguments,ClearPrefixFacts facts) on cpu {
- LocalCursor c=cursor;ClearPrefixStep result=ClearPrefixStep(c,ClearPrefixNeed::BadOutput,Text(0,Span(0u64,0u64)),0u64,0,0u64,0);
- if(c.phase==0){
-  if(arguments.count!=2u64){result.need=ClearPrefixNeed::BadArguments;return result;}
-  ExprNode first=binding_node<ExprNode>(source.nodes,binding_member(source.nodes,arguments,0u64));
-  match(first.kind){
-   ExprKind::Name(value){result.cursor.phase=1;result.need=ClearPrefixNeed::Binding;result.name=value;}
-   ExprKind::Number(unused){}ExprKind::StaticU32(unused){}ExprKind::Bool(unused){}ExprKind::Member(unused){}ExprKind::Index(unused){}
-   ExprKind::Call(unused){}ExprKind::Invoke(unused){}ExprKind::Construct(unused){}ExprKind::Specialize(unused){}ExprKind::FunctionRef(unused){}
-   ExprKind::Cooperate(unused){}ExprKind::Target(unused){}ExprKind::Unary(unused){}ExprKind::Binary(unused){}ExprKind::Select(unused){}
-  }
-  return result;
- }
- if(c.phase==1){if(facts.present==0){return result;}c.phase=2;result.cursor=c;result.need=ClearPrefixNeed::Count;return result;}
- if(c.phase==2){if((facts.target_access!=2&&facts.target_access!=3)||(facts.count_access!=2&&facts.count_access!=3)||facts.target==facts.count){result.need=ClearPrefixNeed::BadContract;return result;}c.phase=3;result.cursor=c;result.need=ClearPrefixNeed::Shape;return result;}
- if(c.phase==3){if(facts.single==0){result.need=ClearPrefixNeed::BadContract;return result;}c.phase=4;result.cursor=c;result.need=ClearPrefixNeed::Written;result.end=facts.word+4;return result;}
- if(c.phase==4){c.phase=5;result.cursor=c;result.need=ClearPrefixNeed::Relation;return result;}
- if(c.phase==5){c.phase=6;result.cursor=c;result.need=ClearPrefixNeed::Origin;return result;}
- if(c.phase==6){c.phase=7;result.cursor=c;result.need=ClearPrefixNeed::RegisterU32;return result;}
- if(c.phase==7){c.phase=8;result.cursor=c;result.need=ClearPrefixNeed::Constant;return result;}
- if(c.phase==8){c.phase=9;result.cursor=c;result.need=ClearPrefixNeed::Store;return result;}
- if(c.phase==9){c.phase=10;result.cursor=c;result.need=ClearPrefixNeed::WriteCount;return result;}
- if(c.phase==10){c.phase=11;result.cursor=c;result.need=ClearPrefixNeed::WriteRegion;result.end=facts.word+4;return result;}
- if(c.phase==11){c.phase=12;result.cursor=c;result.need=ClearPrefixNeed::StageMap;result.boundary=1;return result;}
- result.need=ClearPrefixNeed::Output;return result;
+extern "C" PrefixOutput prefix_output(StorageView source,Slice arguments,usize count) on cpu {
+    if (arguments.count!=count) { return PrefixOutput(PrefixOutputKind::BadArguments,Text(0,Span(0u64,0u64))); }
+    let name=source_argument_name(source,arguments,0u64);
+    return PrefixOutput(name.present!=0 ? PrefixOutputKind::Name : PrefixOutputKind::BadOutput,name.value);
+}
+
+bool prefix_writable(u32 access) on cpu {
+    return access==2 || access==3;
+}
+
+extern "C" bool append_targets(usize target,usize count,u32 target_access,u32 count_access,bool initialized,bool single_u32) on cpu {
+    return prefix_writable(target_access) && prefix_writable(count_access)
+        && (count_access==3 || initialized) && target!=count && single_u32;
+}
+
+extern "C" AppendAdmission append_admission(bool views,bool overlaps,usize target,usize count,u32 word,
+    address context,cfn<PositionAppend,address> next) on cpu requires nonzero(next) {
+    if (views) { return AppendAdmission::Views; }
+    if (overlaps) { return AppendAdmission::Domain; }
+    while (true) {
+        let item=next(context);
+        if (item.present==0) { return AppendAdmission::Accepted; }
+        if ((item.output==target || item.count==count)
+            && (item.output!=target || item.count!=count || item.word!=word)) {
+            return AppendAdmission::Pair;
+        }
+    }
+}
+
+extern "C" void append_fields(usize count,address context,cfn<void,address,usize> field) on cpu requires nonzero(field) {
+    usize index=0u64;
+    while (index<count) {
+        field(context,index);
+        index+=1u64;
+    }
+}
+
+extern "C" ClearPrefixPlan clear_prefix_plan(usize target,usize count,u32 target_access,u32 count_access,bool single,u32 word) on cpu {
+    if (!prefix_writable(target_access) || !prefix_writable(count_access) || target==count || !single) {
+        return ClearPrefixPlan(0,0,0u64,0);
+    }
+    return ClearPrefixPlan(1,word+4,0u64,1);
+}
+
+bool atomic_order_name(StorageView source,Text name,read array<u8,7> expected) on cpu {
+    return binding_name(source.source,source.text,name,address_of(expected[0]),7u64);
+}
+
+extern "C" AtomicOrder atomic_argument_order(StorageView source,Slice arguments,usize index) on cpu {
+    let name=source_argument_name(source,arguments,index);
+    if (name.present==0) { return AtomicOrder::Unknown; }
+    if (atomic_order_name(source,name.value,"relaxed")) { return AtomicOrder::Relaxed; }
+    if (atomic_order_name(source,name.value,"acquire")) { return AtomicOrder::Acquire; }
+    if (atomic_order_name(source,name.value,"release")) { return AtomicOrder::Release; }
+    if (atomic_order_name(source,name.value,"acq_rel")) { return AtomicOrder::AcquireRelease; }
+    return AtomicOrder::Unknown;
 }
 
 extern "C" OrdinalStep ordinal_step(LocalCursor cursor,StorageView source,Slice arguments,OrdinalFacts facts) on cpu {
