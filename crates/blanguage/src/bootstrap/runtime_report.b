@@ -12,7 +12,6 @@ extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "K
 extern "C" i32 CreateDirectoryW(address path,address security) on cpu from "KERNEL32.dll";
 extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address input,i32 units,address output,i32 capacity,
     address default_character,address used_default) on cpu from "KERNEL32.dll";
-extern "C" u32 UuidCreate(address identity) on cpu from "RPCRT4.dll";
 
 struct RuntimeJsonValue { ReportPart bytes; u32 kind; };
 struct RuntimeArchiveFields { RuntimeJsonValue reason; RuntimeJsonValue target; RuntimeJsonValue filenames; RuntimeJsonValue name; };
@@ -588,13 +587,9 @@ u32 prepare_workspace_path(inout RuntimeWorkspace workspace,ReportPart package) 
     let created=create_output_directories(parent.value.name,parent.value.units);
     if (created!=0) { return created; }
 
-    array<u64,2> token=array<u64,2>(0u64);
-    let identity=UuidCreate(address_of(token[0]));
-    if (identity!=0 && identity!=1824) { return identity; }
-    array<u8,32> digits=array<u8,32>(u8(0));
-    write_hexadecimal(address_of(token[0]),16u64,address_of(digits[0]));
-    let name=runtime_ascii_path(digits);
-    let path=join_owned_path(UnitSpan(parent.value.name,parent.value.units),UnitSpan(address_of(name[0]),32u64));
+    let identity=temporary_identity();
+    if (identity.status!=0) { return identity.status; }
+    let path=join_owned_path(UnitSpan(parent.value.name,parent.value.units),UnitSpan(address_of(identity.units[0]),32u64));
     if (path.status!=0) { return path.status; }
     let native=own(native_path(path.name,path.units,true),release_native_path);
     let status=native.value.status!=0 ? native.value.status :

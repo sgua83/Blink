@@ -217,7 +217,7 @@ mod windows_output {
         object::{CoffError, InstalledSdk, NativeImports, encode_native_with_imports},
         source_path,
     };
-    use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, ptr};
+    use std::{ffi::c_void, io, ptr};
 
     #[repr(C)]
     struct PathUnits { data: *const u16, length: usize }
@@ -243,8 +243,6 @@ mod windows_output {
     #[repr(C)]
     struct LinkArchive { bytes: HostFilePart, libraries: usize, exports: usize }
 
-    #[repr(C)]
-    struct LinkLaunch { directory: PathUnits, identity: PathUnits }
 
     #[repr(u32)]
     #[allow(dead_code)]
@@ -262,8 +260,6 @@ mod windows_output {
         input: unsafe extern "C" fn(*mut c_void, LinkInputKind, usize) -> LinkInput,
         consumed: unsafe extern "C" fn(*mut c_void),
         sdk: unsafe extern "C" fn(*mut c_void) -> PathUnits,
-        program_files: unsafe extern "C" fn(*mut c_void) -> PathUnits,
-        launch: unsafe extern "C" fn(*mut c_void) -> LinkLaunch,
         pe: unsafe extern "C" fn(*mut c_void, u64) -> HostFilePart,
     }
 
@@ -280,7 +276,7 @@ mod windows_output {
 
     #[repr(u32)]
     #[allow(dead_code)]
-    enum LinkFailure { None, Native, MissingArchive, LibraryName, NoProduct }
+    enum LinkFailure { None, Native, MissingArchive, LibraryName, NoProduct, MissingProgramFiles }
 
     #[repr(C)]
     struct HostWide { data: *const u16, first: u32, units: u32, status: i32 }
@@ -331,6 +327,7 @@ mod windows_output {
                 LinkFailure::None => return Ok(()),
                 LinkFailure::MissingArchive => return Err("DLL 目标文件没有静态目标库".into()),
                 LinkFailure::LibraryName => return Err("DLL 文件名不是 UTF-8".into()),
+                LinkFailure::MissingProgramFiles => return Err("缺少 Windows ProgramFiles(x86)".into()),
                 LinkFailure::NoProduct => unreachable!(),
                 LinkFailure::Native => {}
             }
@@ -383,9 +380,6 @@ mod windows_output {
         sdk: Option<InstalledSdk>,
         imports: NativeImports<'a>,
         bytes: Vec<u8>,
-        program_files: Vec<u16>,
-        directory: Vec<u16>,
-        identity: Vec<u16>,
         error: Result<()>,
     }
 
@@ -467,31 +461,6 @@ mod windows_output {
         }
     }
 
-    unsafe extern "C" fn program_files(context: *mut c_void) -> PathUnits {
-        let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        let result: Result<Vec<u16>> = std::env::var_os("ProgramFiles(x86)").ok_or_else(|| "缺少 Windows ProgramFiles(x86)".into())
-            .and_then(|value| host_path(Path::new(&value)).map_err(Into::into));
-        match result {
-            Ok(units) => { link.program_files = units; PathUnits::terminated(&link.program_files) }
-            Err(error) => { link.error = Err(error); PathUnits::absent() }
-        }
-    }
-
-    unsafe extern "C" fn launch(context: *mut c_void) -> LinkLaunch {
-        let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
-        match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(created) => {
-                link.identity = format!("{}-{}", std::process::id(), created.as_nanos()).encode_utf16().collect();
-                link.directory = std::env::temp_dir().as_os_str().encode_wide().collect();
-                LinkLaunch { directory: PathUnits::of(&link.directory), identity: PathUnits::of(&link.identity) }
-            }
-            Err(error) => {
-                link.error = Err(error.into());
-                LinkLaunch { directory: PathUnits::absent(), identity: PathUnits::absent() }
-            }
-        }
-    }
-
     unsafe extern "C" fn link_pe(context: *mut c_void, reserve: u64) -> HostFilePart {
         let link = unsafe { &mut *context.cast::<Link<'_, '_>>() };
         match link_pe_image(link.objects, reserve) {
@@ -516,12 +485,12 @@ mod windows_output {
         };
         let mut link = Link {
             objects: &objects, sdk: None, imports: NativeImports::default(),
-            bytes: Vec::new(), program_files: Vec::new(), directory: Vec::new(), identity: Vec::new(), error: Ok(()),
+            bytes: Vec::new(), error: Ok(()),
         };
         let result = unsafe { deliver_link_output(request, LinkCallbacks {
             context: ptr::from_mut(&mut link).cast(), archive: link_archive, name: link_name,
             resource: link_resource, input: link_input, consumed: release_input,
-            sdk: open_sdk, program_files, launch, pe: link_pe,
+            sdk: open_sdk, pe: link_pe,
         }) };
         link.error?;
         result.into_result(&output)

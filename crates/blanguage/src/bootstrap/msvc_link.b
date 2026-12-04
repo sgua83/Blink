@@ -14,6 +14,11 @@ extern "C" void abort() on cpu from "ucrtbase.dll";
 extern "C" i32 MultiByteToWideChar(u32 page,u32 flags,address bytes,i32 length,address output,i32 size)
     on cpu from "KERNEL32.dll";
 extern "C" u32 GetLastError() on cpu from "KERNEL32.dll";
+extern "C" void SetLastError(u32 status) on cpu from "KERNEL32.dll";
+extern "C" u32 GetEnvironmentVariableW(address name,address buffer,u32 capacity) on cpu from "KERNEL32.dll";
+extern "C" handle GetModuleHandleW(address name) on cpu from "KERNEL32.dll";
+extern "C" address GetProcAddress(handle library,address name) on cpu from "KERNEL32.dll";
+extern "C" u32 GetTempPathW(u32 capacity,address output) on cpu from "KERNEL32.dll";
 extern "C" void RtlMoveMemory(address destination,address source,usize count) on cpu from "KERNEL32.dll";
 extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address text,i32 units,address output,i32 length,
     address default_char,address used_default) on cpu from "KERNEL32.dll";
@@ -528,25 +533,72 @@ LinkResult link_selected(LinkSources sources,LinkPaths paths,usize objects,HostF
     return result;
 }
 
+NativePath msvc_program_files() on cpu {
+    let name=array<u16,18>(u16(80),u16(114),u16(111),u16(103),u16(114),u16(97),u16(109),u16(70),u16(105),
+        u16(108),u16(101),u16(115),u16(40),u16(120),u16(56),u16(54),u16(41),u16(0));
+    let key=address_of(name[0]);
+    u32 capacity=GetEnvironmentVariableW(key,address(),0);
+    if(capacity==0){return NativePath(address(),address(),0u64,GetLastError());}
+    let heap=GetProcessHeap();
+    while (true) {
+        let data=HeapAlloc(heap,0,u64(capacity)*2u64);
+        if (data==address()) { return NativePath(address(),address(),0u64,8); }
+        SetLastError(0);
+        let units=GetEnvironmentVariableW(key,data,capacity);
+        let status=units==0 ? GetLastError() : 0;
+        if (units<capacity && status==0) { return NativePath(data,data,u64(units),0); }
+        HeapFree(heap,0,data);
+        if (status!=0) { return NativePath(address(),address(),0u64,status); }
+        capacity=units>capacity ? units : capacity+1;
+    }
+}
+
+u32 msvc_temp_path(address output,u32 capacity) on cpu {
+    let module_name=array<u16,13>(u16(75),u16(69),u16(82),u16(78),u16(69),u16(76),
+        u16(51),u16(50),u16(46),u16(100),u16(108),u16(108),u16(0));
+    let api_name=array<u8,14>(u8(71),u8(101),u8(116),u8(84),u8(101),u8(109),u8(112),u8(80),
+        u8(97),u8(116),u8(104),u8(50),u8(87),u8(0));
+    let kernel=GetModuleHandleW(address_of(module_name[0]));
+    let entry=kernel==handle() ? address() : GetProcAddress(kernel,address_of(api_name[0]));
+    if (entry==address()) { return GetTempPathW(capacity,output); }
+    let temp=unsafe_function<cfn<u32,u32,address>>(entry);
+    return temp(capacity,output);
+}
+
 LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFilePart resources) on cpu
     requires nonzero(host.archive) requires nonzero(host.name)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
-    requires nonzero(host.program_files) requires nonzero(host.launch) {
+    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
     LinkResult result=link_result(LinkOutputFailure::Native);
-    let program_files=host.program_files(host.context);
-    if(program_files.data==address()){return result;}
-    MsvcTools tools=discover_msvc_tools(program_files);
+    let program_files=msvc_program_files();
+    if(program_files.status==203){return link_result(LinkOutputFailure::MissingProgramFiles);}
+    if(program_files.status!=0){
+        result.discovery=MsvcDiscovery::System;
+        result.status=program_files.status;
+        return result;
+    }
+    MsvcTools tools=discover_msvc_tools(UnitSpan(program_files.name,program_files.units));
+    release_native_path(program_files);
     if(tools.failure==MsvcDiscovery::Found){
-        let launch=host.launch(host.context);
-        if(launch.directory.data!=address()){
-            LinkSources sources=link_sources(request.objects,host);
-            let paths=LinkPaths(launch.directory,tools.paths[0],request.path,
-                MsvcGroup(address_of(tools.paths[1]),3u64),launch.identity,
-                dll ? 0u64 : request.plan.stack_reserve,u32(dll));
-            result=link_selected(sources,paths,request.objects,resources,host);
-            free(sources.archives.spans);
-            free(sources.libraries.spans);
-            free(sources.exports.spans);
+        array<u16,261> directory=array<u16,261>(u16(0));
+        let units=msvc_temp_path(address_of(directory[0]),261);
+        if(units==0||units>=261){
+            result.discovery=MsvcDiscovery::System;
+            result.status=units==0 ? GetLastError() : 206;
+        } else {
+            let identity=temporary_identity();
+            if(identity.status!=0){
+                result.discovery=MsvcDiscovery::System;
+                result.status=identity.status;
+            } else {
+                LinkSources sources=link_sources(request.objects,host);
+                let paths=LinkPaths(UnitSpan(address_of(directory[0]),u64(units)),tools.paths[0],request.path,
+                    MsvcGroup(address_of(tools.paths[1]),3u64),UnitSpan(address_of(identity.units[0]),32u64),
+                    dll ? 0u64 : request.plan.stack_reserve,u32(dll));
+                result=link_selected(sources,paths,request.objects,resources,host);
+                free(sources.archives.spans);
+                free(sources.libraries.spans);
+                free(sources.exports.spans);
+            }
         }
     } else {
         result.discovery=tools.failure;
@@ -561,8 +613,7 @@ LinkResult link_with_resources(LinkRequest request,LinkHost host,bool dll,HostFi
 
 LinkResult link_msvc(LinkRequest request,LinkHost host,bool dll) on cpu
     requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
-    requires nonzero(host.program_files) requires nonzero(host.launch) {
+    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
     let object=encode_object(ResourceFeed(host.context,request.objects,host.resource));
     if(object.issue.error!=0u64 || object.coff!=0){
         LinkResult result=link_result(LinkOutputFailure::Native);
@@ -614,8 +665,7 @@ HostWriteResult write_link_bindings(UnitSpan path, LinkBindings bindings, Metada
 
 LinkResult link_dll(LinkRequest request,LinkHost host) on cpu
     requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
-    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
-    requires nonzero(host.program_files) requires nonzero(host.launch) {
+    requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk) {
     UnitSpan stem=file_stem(request.path);
     if(stem.length==0u64){return link_result(LinkOutputFailure::LibraryName);}
     i32 size=WideCharToMultiByte(UTF8,REJECT_INVALID_UTF16,stem.data,i32(stem.length),
@@ -644,7 +694,7 @@ LinkResult link_dll(LinkRequest request,LinkHost host) on cpu
 extern "C" LinkResult deliver_link_output(LinkRequest request,LinkHost host) on cpu
     requires nonzero(host.archive) requires nonzero(host.name) requires nonzero(host.resource)
     requires nonzero(host.input) requires nonzero(host.consumed) requires nonzero(host.sdk)
-    requires nonzero(host.program_files) requires nonzero(host.launch) requires nonzero(host.pe) {
+    requires nonzero(host.pe) {
     u32 directory=create_output_directories(request.parent.data,request.parent.length);
     if(directory!=0){
         LinkResult result=link_result(LinkOutputFailure::None);

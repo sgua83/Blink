@@ -4,6 +4,9 @@ import blink.windows.path_core;
 
 struct HostFileOpen { handle file; u32 status; };
 
+struct TemporaryIdentity { array<u16,32> units; u32 status; };
+TemporaryIdentity temporary_identity() on cpu;
+
 // The caller owns the returned handle, with only shared reading permitted.
 extern "C" HostFileOpen open_shared_read(address path, usize units) on cpu;
 

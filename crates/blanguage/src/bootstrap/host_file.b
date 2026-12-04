@@ -19,6 +19,22 @@ const u32 SHARE_READ = 1;
 const u32 SHARE_ALL = 7;
 const u32 FILE_ATTRIBUTE_NORMAL = 128;
 
+extern "C" u32 UuidCreate(address identity) on cpu from "RPCRT4.dll";
+
+TemporaryIdentity temporary_identity() on cpu {
+    array<u32,4> token=array<u32,4>(0);
+    let status=UuidCreate(address_of(token[0]));
+    array<u16,32> units=array<u16,32>(u16(0));
+    if (status!=0 && status!=1824) { return TemporaryIdentity(units,status); }
+    let digits="0123456789abcdef";
+    for (index in 0..16) {
+        let byte=(token[index/4]>>((index%4)*8))&255;
+        units[index*2]=u16(digits[byte>>4]);
+        units[index*2+1]=u16(digits[byte&15]);
+    }
+    return TemporaryIdentity(units,0);
+}
+
 HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu {
     NativePath name = native_path(path, units, true);
     if (name.status != 0) { return HostFileOpen(INVALID_HANDLE_VALUE, name.status); }
