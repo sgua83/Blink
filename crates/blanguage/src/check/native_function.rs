@@ -484,12 +484,9 @@ impl TaskCompletionOutput {
     }
 
     fn selected_task(&self,builder:&mut Builder<'_>)->view::Borrow {
-        let Some((parent,component))=&self.parent else {return self.task.clone();};
-        let task=parent.selected_task(builder).task_projection(view::TaskProjection::Returned(*component,None));
-        let source=parent.return_source(builder,*component);
-        builder.bind_work_task_return_sources(&task,*component,source,0,&|builder,word|
-            parent.payload_source(builder,word))
+        task_completion::select_nested_task(builder,self)
     }
+
     fn value(&self,builder:&mut Builder<'_>)->Value {
         let regs=read_task_completion(builder,&self.result,self.result.components.len(),&self.slots,None);
         Value{ty:self.result.clone(),regs,proof:bounds::Proof::default(),literal:false,uniform:false,constant:None}

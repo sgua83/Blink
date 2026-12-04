@@ -292,3 +292,55 @@ pub(super) fn select_task_return_groups(builder: &mut Builder<'_>, origin: Reg,
     let selected = unsafe { b_select_task_return_groups(state.alternatives.len(), ptr::from_mut(&mut state).cast(), host) };
     (selected != 0).then_some(state.selected)
 }
+
+#[repr(C)]
+struct CompletionParent {
+    output: *const TaskCompletionOutput,
+    component: usize,
+}
+
+#[repr(C)]
+struct NestedTaskHost {
+    parent: unsafe extern "C" fn(*const TaskCompletionOutput) -> CompletionParent,
+    root: unsafe extern "C" fn(*mut c_void, *const TaskCompletionOutput),
+    project: unsafe extern "C" fn(*mut c_void, CompletionParent),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_sources::replay_nested_task"]
+    fn replay_nested_task(output: *const TaskCompletionOutput, context: *mut c_void, host: NestedTaskHost);
+}
+
+pub(super) fn select_nested_task(builder: &mut Builder<'_>, output: &TaskCompletionOutput) -> view::Borrow {
+    struct Selection<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        task: view::Borrow,
+    }
+
+    unsafe extern "C" fn parent(output: *const TaskCompletionOutput) -> CompletionParent {
+        match &unsafe { &*output }.parent {
+            Some((parent, component)) => CompletionParent { output: Arc::as_ptr(parent), component: *component },
+            None => CompletionParent { output: ptr::null(), component: 0 },
+        }
+    }
+
+    unsafe extern "C" fn root(context: *mut c_void, output: *const TaskCompletionOutput) {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        state.task = unsafe { &*output }.task.clone();
+    }
+
+    unsafe extern "C" fn project(context: *mut c_void, parent: CompletionParent) {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        let output = unsafe { &*parent.output };
+        let part = parent.component;
+        let task = state.task.task_projection(view::TaskProjection::Returned(part, None));
+        let origin = output.return_source(state.builder, part);
+        state.task = state.builder.bind_work_task_return_sources(&task, part, origin, 0,
+            &|builder, word| output.payload_source(builder, word));
+    }
+
+    let mut state = Selection { builder, task: view::Borrow::default() };
+    let host = NestedTaskHost { parent, root, project };
+    unsafe { replay_nested_task(output, ptr::from_mut(&mut state).cast(), host) };
+    state.task
+}

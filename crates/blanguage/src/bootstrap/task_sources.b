@@ -255,3 +255,26 @@ extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnH
     fact_tree_clear(owner);
     return 1;
 }
+
+extern "C" void replay_nested_task(address output,address context,NestedTaskHost host) on cpu
+    requires nonzero(host.parent) requires nonzero(host.root) requires nonzero(host.project) {
+    TraversalStack chain=TraversalStack(address(),0u64,0u64);
+    let stride=size_of<TaskCompletionParent>();
+    address current=output;
+    TaskCompletionParent parent=host.parent(current);
+    while(parent.output!=address()) {
+        if(chain.length==chain.capacity) { grow_traversal_stack(chain,stride); }
+        let slot=unsafe_address(address_bits(chain.records)+chain.length*stride);
+        unsafe_position<TaskCompletionParent>(slot)=parent;
+        chain.length+=1u64;
+        current=parent.output;
+        parent=host.parent(current);
+    }
+    host.root(context,current);
+    while(chain.length!=0u64) {
+        chain.length-=1u64;
+        let slot=unsafe_address(address_bits(chain.records)+chain.length*stride);
+        host.project(context,unsafe_position<TaskCompletionParent>(slot));
+    }
+    traversal_stack_drop(chain);
+}
