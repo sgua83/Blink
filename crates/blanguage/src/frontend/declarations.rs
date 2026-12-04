@@ -77,6 +77,8 @@ impl<T> Drop for Directory<T> {
 }
 
 impl<T> Directory<T> {
+    pub(crate) fn catalog(&self) -> &Catalog { &self.catalog }
+
     pub(super) unsafe fn catalog_address(directory: *mut Self) -> *mut Catalog {
         unsafe { &raw mut (*directory).catalog }
     }
@@ -133,7 +135,7 @@ impl<T> OrderedDirectory<T> {
         Iter { ordered: self.catalog.ordered, indices: 0..self.catalog.count, values: PhantomData }
     }
 
-    pub(super) unsafe fn ordered(&self, index: u64) -> (&str, &T) {
+    pub(crate) unsafe fn ordered(&self, index: u64) -> (&str, &T) {
         let row = unsafe { ordered_entry(self.catalog.ordered, index) };
         unsafe { (row.name.text(), &*row.value.cast::<T>()) }
     }

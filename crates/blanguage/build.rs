@@ -197,6 +197,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "aggregate_positions" => &["clause_storage", "fact_key", "proof_facts", "ownership_position", "builtin_type"],
                 "aggregate_proof" => &["aggregate_positions", "clause_storage", "fact_key", "proof_facts", "proof_origins", "ownership_position"],
                 "proof_columns" => &["proof_facts"],
+                "scalar_fold" => &["builtin_type", "scalar_ranges", "fact_key", "proof_facts"],
                 "proof_ranges" => &["scalar_fold", "scalar_ranges", "proof_columns"],
                 "value_proof_capture" => &["fact_key", "proof_facts", "proof_origins", "scalar_fold",
                     "scalar_ranges", "condition_slots", "clause_storage", "value_conditions", "branch_refinement", "proof_ranges", "proof_columns"],
@@ -257,6 +258,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "metadata_read" => &["coff_read"],
                 "coff" => &["archive"],
                 "native_import" => &["coff"],
+                "ir_dataflow" => &["shared_type_layout", "shared_ir_dataflow"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
                 "msvc_link" => {
                     jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
@@ -453,6 +455,7 @@ const MODULES: &[&str] = &[
     "build_dependencies",
     "view_liveness",
     "relation_order",
+    "view_call_topology",
     "return_scope",
     "source_writes",
     "operator_types",

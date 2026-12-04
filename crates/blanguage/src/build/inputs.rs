@@ -1,6 +1,6 @@
 //! 一次构建持有的解析输入；跨次复用仍由正式对象／映像拥有。
 use super::ProviderBindings;
-use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::ModuleSource, object::{Kind, Object}, names::ImportLease as CaptureImports, parser, syntax};
+use crate::{CapturedExport, ExportRequest, ast::{self, Diagnostic, Source, Span}, frontend::{ModuleSource, declarations::{Catalog, Directory}}, object::{Kind, Object}, names::ImportLease as CaptureImports, parser, source_path, syntax};
 use std::{
     ffi::c_void, marker::PhantomData, mem::{self, ManuallyDrop}, path::{Path, PathBuf}, ptr, sync::Arc,
 };
@@ -78,7 +78,11 @@ impl<T> CaptureRows<T> {
     }
 }
 
-type Sources = CaptureRows<SourceFile>;
+#[derive(Default)]
+struct Sources {
+    files: CaptureRows<SourceFile>,
+    selected: Directory<PathBuf>,
+}
 
 unsafe extern "C" fn compare_source_path(key: *const c_void, record: *const c_void) -> i32 {
     unsafe { (*key.cast::<PathBuf>()).cmp(&(*record.cast::<SourceFile>()).path) as i32 }
@@ -91,8 +95,9 @@ unsafe extern "C" fn load_source(record: *mut c_void, data: *mut c_void) {
     unsafe { record.cast::<SourceFile>().write(SourceFile { path, input }); }
 }
 
-impl Sources {
-    fn open_file(&mut self, mut header: PathBuf) -> &mut ast::Result<SourceInput> {
+impl CaptureRows<SourceFile> {
+    fn open_source(&mut self, path: &Path) -> &mut ast::Result<SourceInput> {
+        let mut header = source_path::with_extension(path, u16::from(b'h'));
         let key = ptr::from_mut(&mut header).cast();
         let record = unsafe { self.capture(key, key, compare_source_path, load_source) };
         &mut record.input
@@ -100,6 +105,14 @@ impl Sources {
 
     fn file(&self, header: &PathBuf) -> Option<&ast::Result<SourceInput>> {
         unsafe { self.get(ptr::from_ref(header).cast(), compare_source_path) }.map(|record| &record.input)
+    }
+}
+
+impl Sources {
+    fn import_path(&self, root: &Path, name: &str) -> PathBuf {
+        let selected = unsafe { capture_source_path(self.selected.catalog(), CaptureName::from_str(name)).as_ref() };
+        selected.cloned()
+            .unwrap_or_else(|| source_path::module(root, name, u16::from(b'b')))
     }
 }
 
@@ -189,22 +202,29 @@ impl Capture {
         let sources = Arc::new(self.sources);
         units.into_iter().map(|unit| Inputs { sources: sources.clone(), unit }).collect()
     }
-    pub(super) fn header(&mut self, path: &Path) -> ast::Result<Arc<syntax::Module>> {
-        self.source_input(path).as_ref().map(|input| input.interface.clone()).map_err(Clone::clone)
-    }
-
-    fn source_input(&mut self, path: &Path) -> &mut ast::Result<SourceInput> {
-        self.sources.open_file(crate::source_path::with_extension(path, u16::from(b'h')))
+    pub(super) fn header(&mut self, path: &Path, selected: bool) -> ast::Result<Arc<syntax::Module>> {
+        let header = self.sources.files.open_source(path).as_ref().map(|input| input.interface.clone()).map_err(Clone::clone)?;
+        if selected {
+            let name = header.name();
+            match self.sources.selected.get(name) {
+                None => self.sources.selected.insert(name, path.to_owned()),
+                Some(previous) if previous == path => (),
+                Some(previous) => return header.source.fail(Span::default(), "B020",
+                    format!("引导构建为模块 {name} 选择了两个源码：{}、{}", previous.display(), path.display())),
+            }
+        }
+        Ok(header)
     }
 
     pub(super) fn capture(
-        &mut self, path: &Path, root: &Path, providers: ProviderBindings<'_, '_>,
+        &mut self, path: &PathBuf, root: &Path, providers: ProviderBindings<'_, '_>,
         requests: &[String], share_checks: bool,
     ) -> Result<CapturedUnit, i32> {
         let exports = (!providers.is_empty() && !requests.is_empty()).then(Vec::new);
         let count = if exports.is_some() { requests.len() } else { 0 };
         let mut state = CaptureState {
-            capture: self, path, root, providers, requests,
+            files: &mut self.sources.files, selected: &self.sources.selected, parsed: &mut self.interfaces,
+            path, root, providers, requests,
             interfaces: Interfaces::default(), exports,
         };
         let context = std::ptr::from_mut(&mut state).cast();
@@ -218,12 +238,15 @@ impl Capture {
         })
     }
 
-    fn capture_interface(
+}
+
+impl CaptureRows<InterfaceRow<CapturedProvider>> {
+    fn parse_interface(
         &mut self, name: &str, text: &Arc<str>,
     ) -> ast::Result<&Arc<ModuleSource>> {
         let key = InterfaceKey::new(name, text);
         let mut input = ProviderInterfaceInput { name, text };
-        let row = unsafe { self.interfaces.capture(ptr::from_ref(&key).cast(), ptr::from_mut(&mut input).cast(),
+        let row = unsafe { self.capture(ptr::from_ref(&key).cast(), ptr::from_mut(&mut input).cast(),
             compare_interface::<CapturedProvider>, parse_provider_interface) };
         row.value.as_ref().map_err(Clone::clone)
     }
@@ -254,15 +277,20 @@ struct CaptureOpened {
 #[repr(C)]
 struct CaptureHost {
     context: *mut std::ffi::c_void,
-    open: unsafe extern "C" fn(*mut std::ffi::c_void, CaptureName) -> CaptureOpened,
+    entry: *const PathBuf,
+    sources: *const Catalog,
+    source: unsafe extern "C" fn(*mut c_void, CaptureName, *const PathBuf) -> CaptureOpened,
+    open_provider: unsafe extern "C" fn(*mut c_void, CaptureName, usize) -> CaptureOpened,
     module_imports: unsafe extern "C" fn(*const c_void) -> CaptureImports,
     bind_provider: unsafe extern "C" fn(*mut c_void, CaptureName, *const c_void),
     close: unsafe extern "C" fn(CaptureImports),
-    provider: unsafe extern "C" fn(*const std::ffi::c_void, CaptureName) -> u32,
+    provider: unsafe extern "C" fn(*const c_void, CaptureName) -> usize,
     export: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> u32,
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.capture_inputs::capture_source_path"]
+    fn capture_source_path(sources: &Catalog, name: CaptureName) -> *const PathBuf;
     #[link_name = "bootstrap.capture_inputs::capture_build_inputs"]
     fn capture_build_inputs(host: CaptureHost, requests: usize) -> i32;
     #[link_name = "bootstrap.capture_inputs::capture_export_owner"]
@@ -270,8 +298,10 @@ unsafe extern "C" {
 }
 
 struct CaptureState<'a, 'provider> {
-    capture: &'a mut Capture,
-    path: &'a Path,
+    files: &'a mut CaptureRows<SourceFile>,
+    selected: &'a Directory<PathBuf>,
+    parsed: &'a mut Interfaces<CapturedProvider>,
+    path: &'a PathBuf,
     root: &'a Path,
     providers: ProviderBindings<'a, 'provider>,
     requests: &'a [String],
@@ -281,7 +311,7 @@ struct CaptureState<'a, 'provider> {
 
 impl CaptureState<'_, '_> {
     fn source(&mut self, path: &Path) -> Option<CaptureOpened> {
-        let SourceInput { interface, body, .. } = self.capture.source_input(path).as_mut().ok()?;
+        let SourceInput { interface, body, .. } = self.files.open_source(path).as_mut().ok()?;
         let current = body.get_or_insert_with(|| {
             let implementation_path = crate::source_path::with_extension(path, u16::from(b'b'));
             let implementation = crate::read_implementation(&implementation_path)?;
@@ -294,36 +324,28 @@ impl CaptureState<'_, '_> {
         })
     }
 
-    fn open(&mut self, name: CaptureName) -> CaptureOpened {
+    fn open_provider(&mut self, name: CaptureName, provider: usize) -> CaptureOpened {
         let failure = CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Failed };
-        if name.bytes.is_null() {
-            let path = self.path;
-            return self.source(path).unwrap_or(failure);
-        }
         let requested = unsafe { name.text() };
-        let module = match self.providers.get(requested) {
-            Some(ProviderInterface::Unit(path)) => {
-                let Ok(input) = self.capture.source_input(path) else { return failure; };
+        let module = match self.providers.interface(provider) {
+            ProviderInterface::Unit(path) => {
+                let Ok(input) = self.files.open_source(path) else { return failure; };
                 input.provider.get_or_insert_with(|| {
                     Arc::new(ModuleSource::new(input.interface.clone(), None, true))
                 })
             }
-            Some(ProviderInterface::Object(object)) => {
+            ProviderInterface::Object(object) => {
                 let Kind::Module { interface, .. } = &object.kind else {
                     // The actual module input builder diagnoses invalid explicit providers.
                     return CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Ignored };
                 };
-                match self.capture.capture_interface(requested, interface) {
+                match self.parsed.parse_interface(requested, interface) {
                     Ok(module) => module,
                     Err(error) => {
                         self.interfaces.put(requested, interface.clone(), Err(error));
                         return failure;
                     }
                 }
-            }
-            None => {
-                let path = crate::source_path::module(self.root, requested, u16::from(b'b'));
-                return self.source(&path).unwrap_or(failure);
             }
         };
         CaptureOpened {
@@ -335,14 +357,28 @@ impl CaptureState<'_, '_> {
 }
 
 fn capture_host(context: *mut std::ffi::c_void) -> CaptureHost {
-    CaptureHost { context, open: capture_open, module_imports: capture_module_imports,
+    let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
+    CaptureHost { context, entry: state.path, sources: state.selected.catalog(),
+        source: capture_open_source, open_provider: capture_open_provider, module_imports: capture_module_imports,
         bind_provider: capture_bind_provider, close: capture_close, provider: capture_provider,
         export: capture_export }
 }
 
-unsafe extern "C" fn capture_open(context: *mut std::ffi::c_void, name: CaptureName) -> CaptureOpened {
+unsafe extern "C" fn capture_open_source(context: *mut c_void, name: CaptureName, path: *const PathBuf) -> CaptureOpened {
     let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
-    state.open(name)
+    let conventional;
+    let path = match unsafe { path.as_ref() } {
+        Some(path) => path,
+        None => {
+            conventional = source_path::module(state.root, unsafe { name.text() }, u16::from(b'b'));
+            &conventional
+        }
+    };
+    state.source(path).unwrap_or(CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Failed })
+}
+unsafe extern "C" fn capture_open_provider(context: *mut c_void, name: CaptureName, provider: usize) -> CaptureOpened {
+    let state = unsafe { &mut *context.cast::<CaptureState<'_, '_>>() };
+    state.open_provider(name, provider)
 }
 unsafe extern "C" fn capture_module_imports(value: *const c_void) -> CaptureImports {
     unsafe { &*value.cast::<Arc<ModuleSource>>() }.imports.lease()
@@ -357,9 +393,9 @@ unsafe extern "C" fn capture_bind_provider(
 unsafe extern "C" fn capture_close(imports: CaptureImports) {
     unsafe { imports.release() };
 }
-unsafe extern "C" fn capture_provider(context: *const std::ffi::c_void, name: CaptureName) -> u32 {
+unsafe extern "C" fn capture_provider(context: *const c_void, name: CaptureName) -> usize {
     let state = unsafe { &*context.cast::<CaptureState<'_, '_>>() };
-    u32::from(state.providers.contains(unsafe { name.text() }))
+    state.providers.lookup(unsafe { name.text() })
 }
 unsafe extern "C" fn capture_export(context: *mut std::ffi::c_void, visited: *mut std::ffi::c_void, index: usize) -> u32 {
     const OUT_OF_MEMORY: u32 = 8;
@@ -395,6 +431,10 @@ unsafe extern "C" fn capture_export(context: *mut std::ffi::c_void, visited: *mu
 }
 
 impl Inputs {
+    pub(crate) fn import_path(&self, root: &Path, name: &str) -> PathBuf {
+        self.sources.import_path(root, name)
+    }
+
     pub(super) fn entry_checks(&self) -> Option<&crate::frontend::EntryChecks> {
         self.unit.checks.as_ref()
     }
@@ -420,7 +460,7 @@ impl Inputs {
             message: "模块不在本次已捕获的构建输入中".into(),
         };
         let header = crate::source_path::with_extension(path, u16::from(b'h'));
-        let input = self.sources.file(&header).ok_or_else(|| missing(header))?
+        let input = self.sources.files.file(&header).ok_or_else(|| missing(header))?
             .as_ref().map_err(Clone::clone)?;
         let body = input.body.as_ref().ok_or_else(|| missing(crate::source_path::with_extension(path, u16::from(b'b'))))?
             .as_ref().map_err(Clone::clone)?;

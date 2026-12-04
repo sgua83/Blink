@@ -56,14 +56,6 @@ extern "C" usize prepare_plan_inputs(address graph, address work, address roots,
 
 extern "C" usize count_acyclic(Input input, Workspace work) on cpu;
 
-struct CallRange { usize first; usize end; };
-struct CallGraph { address rows; address callees; usize count; };
-struct CallWork { address states; address visits; address active; };
-
-struct CallReader { usize caller; usize site; };
-extern "C" void index_call_readers(CallGraph graph, address sites, address ranges, address readers) on cpu;
-extern "C" void recursive_call_groups(CallGraph graph, CallWork work, address groups) on cpu;
-
 struct IdentityFeedbackHost {
     cfn<usize,address,usize> edge;
     cfn<usize,address,usize> next;

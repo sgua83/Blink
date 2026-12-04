@@ -54,6 +54,14 @@ extern "C" ModuleResult load(ModuleLoadHost host,ModuleRequest request,NameBytes
 enum ModuleEntry:u32 { Native=0; DomainProgram=1; Check=2; Reject=3; };
 struct ModulePlan { ModuleEntry entry; u32 query_domain; u32 publish; u32 schedule; };
 extern "C" ModulePlan native_module_plan(SignatureNode source,u32 compiled,u32 local,u32 domain,u32 exported,u32 explicit) on cpu;
+struct ModuleBindingSource { SignatureNode source; u32 compiled; u32 local; u32 domain; u32 exported; };
+struct ModuleBindingHost {
+    address context;
+    cfn<ModuleBindingSource,address,u64> declaration;
+    cfn<void,address,u64,ModulePlan> schedule;
+};
+extern "C" void plan_module_bindings(u64 declarations,ModuleBindingHost host) on cpu
+    requires nonzero(host.declaration) requires nonzero(host.schedule);
 
 enum SourceMode:u32 { Automatic=0; SelectedProgram=1; Application=2; };
 enum SourceRoute:u32 { Function=0; CheckDomain=1; ValidateProgram=2; Program=3; Application=4; };
@@ -97,29 +105,21 @@ extern "C" void compile_source_instance(SourceRoute route,u32 cpu_signature,Sour
     requires nonzero(host.build_program) requires nonzero(host.application);
 
 enum WorldCheck:u32 { Interface=0; TypeSet=1; Record=2; External=3; };
-struct WorldSignature { SignatureNode source; u32 paired; u32 valid; };
+struct WorldSignature { SignatureNode source; u32 paired; u32 valid; u32 owns_checks; };
 struct WorldJob { u64 index; WorldCheck check; };
-struct WorldWork {
-    address rows;
-    u64 count;
-    u64 type_sets;
-    u64 records;
-    u64 index;
-    WorldCheck check;
-};
 struct WorldPreparation {
     address context;
     address functions;
     address type_sets;
     address records;
     cfn<WorldSignature,address,Entry> signature;
+    cfn<u32,address,Entry,WorldCheck> owns_type;
     cfn<void,address,u32> track;
     cfn<u32,address,Entry> constant;
-    cfn<void,address,WorldWork,u64> ready;
+    cfn<void,address,address,u64> ready;
 };
-extern "C" WorldJob take_world_work(address cursor) on cpu;
 extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.signature) requires nonzero(host.track)
+    requires nonzero(host.signature) requires nonzero(host.owns_type) requires nonzero(host.track)
     requires nonzero(host.constant) requires nonzero(host.ready);
 
 extern "C" u32 load_export_types(StorageView storage,Slice arguments,address context,

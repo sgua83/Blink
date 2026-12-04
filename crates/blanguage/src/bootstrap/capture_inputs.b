@@ -17,14 +17,29 @@ extern "C" address memcpy(address target, address source, u64 bytes) on cpu from
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
 const u32 CAPTURE_OUT_OF_MEMORY=8;
+const u64 NO_CAPTURE_PROVIDER=18446744073709551615u64;
 
 extern "C" void discard_capture_value(address value) on cpu {}
 
 struct CaptureStep { CaptureImports imports; u32 status; };
 
+extern "C" address capture_source_path(address sources, NameBytes name) on cpu {
+    let row=find(sources,name);
+    return row==address() ? address() : entry(row).value;
+}
+
 CaptureStep open_capture(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
-    CaptureOpened opened = host.open(host.context, name);
+    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) {
+    CaptureOpened opened;
+    if (name.bytes==address()) {
+        opened=host.source(host.context,name,host.entry);
+    } else {
+        u64 provider=host.provider(host.context,name);
+        opened=provider==NO_CAPTURE_PROVIDER ?
+            host.source(host.context,name,capture_source_path(host.sources,name)) :
+            host.open_provider(host.context,name,provider);
+    }
     CaptureImports empty=CaptureImports(NameRows(address(),0u64),address());
     if (opened.status == CaptureStatus::Failed) { return CaptureStep(empty,0); }
     if (opened.status == CaptureStatus::Ignored) { return CaptureStep(empty,1); }
@@ -69,8 +84,8 @@ void release_capture(inout CaptureStack stack,handle heap,cfn<void,CaptureImport
 }
 
 u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.close) {
+    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) requires nonzero(host.close) {
     CaptureStep step=open_capture(host,visited,name);
     CaptureImports imports=step.imports;
     if (imports.names.count == 0u64) { return step.status; }
@@ -106,8 +121,9 @@ u32 capture_branch(CaptureHost host, address visited, NameBytes name) on cpu
 }
 
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
-    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.close) requires nonzero(host.export) {
+    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) requires nonzero(host.close)
+    requires nonzero(host.export) {
     Catalog visited=Catalog(address(),0u64,0u64,address());
     // The export ABI borrows the catalog only for synchronous re-entry.
     address names=unsafe_address(address_bits(address_of(visited)));
@@ -123,9 +139,9 @@ extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
 }
 
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.close) requires nonzero(host.provider) {
-    if (host.provider(host.context,name)==0 || find(visited,name)!=address()) { return 1; }
+    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) requires nonzero(host.close) {
+    if (find(visited,name)!=address() || host.provider(host.context,name)==NO_CAPTURE_PROVIDER) { return 1; }
     u32 result=capture_branch(host,visited,name);
     return result==1 ? 2 : result;
 }

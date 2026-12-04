@@ -814,6 +814,7 @@ struct Prepared<'a> {
 struct GraphRequests<'a, 'source> {
     units: &'a [Unit<'source>],
     archives: &'a [(&'source Path, &'source [usize])],
+    bootstrap: bool,
 }
 
 #[repr(C)]
@@ -904,15 +905,10 @@ unsafe extern "C" fn graph_edge(dependencies: *const c_void, index: usize) -> Gr
 #[derive(Clone, Copy)]
 struct GraphStorage {
     providers: *const GraphRange,
-    following: *const GraphRange,
-    waiting: *mut usize,
-    followers: *const usize,
-    ready: *mut usize,
-    counts: *mut ScheduleCounts,
     captures: *const usize,
     contracts: *const usize,
     interfaces: *const usize,
-    stages: *const usize,
+    queue: *mut c_void,
 }
 
 const OUT_OF_RANGE: u64 = 1;
@@ -993,13 +989,6 @@ impl<'object> GraphPlan<'object> {
         unsafe { *self.storage.interfaces.add(unit) }
     }
 
-    fn original_unit(&self, job: usize) -> usize {
-        if job < self.units { job } else {
-            // Extra jobs prepare module contracts or entry code for their final consumer.
-            unsafe { *self.storage.stages.add(job - self.units) }
-        }
-    }
-
     fn capture_index(&self, unit: usize) -> usize {
         // Workers start after B has assigned the final indices for all units.
         let indices = unsafe { std::slice::from_raw_parts(self.storage.captures, self.units) };
@@ -1013,11 +1002,6 @@ impl Drop for GraphPlan<'_> {
     }
 }
 
-#[repr(C)]
-struct ScheduleCounts {
-    ready: usize,
-    unfinished: usize,
-}
 
 const DESTINATION_NAME: u64 = 4;
 const DESTINATION_CONFLICT: u64 = 5;
@@ -1057,15 +1041,57 @@ struct GraphJoin {
     drop_output: unsafe extern "C" fn(*mut c_void),
 }
 
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum BuildWork {
+    SourceDeclarations,
+    ModuleContract,
+    ModuleObject,
+    EntryCode,
+    EntryLink,
+    Object,
+    Archive,
+    SourceCheck,
+    ModuleBinding,
+    ModuleInstance,
+    ModuleContractRecord,
+    ModuleCode,
+    ModuleView,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BuildNode {
+    source: usize,
+    work: BuildWork,
+    detail: usize,
+    binding: usize,
+}
+
+#[repr(u64)]
+enum WorkCompletion { Failed, Complete, BindModule, PublishDeclarations, PublishInstanceInputs, PrepareEmission, PrepareViews }
+
+#[repr(C)]
+struct WorkResult {
+    completion: WorkCompletion,
+    checks: usize,
+    children: usize,
+    dependencies: *const crate::check::ViewDependency,
+    dependency_count: usize,
+}
+
 #[repr(C)]
 struct WorkHost {
-    execute: unsafe extern "C" fn(*const c_void, usize, *const c_void, *mut c_void, *mut c_void, *mut c_void) -> u32,
+    execute: unsafe extern "C" fn(*const c_void, usize, BuildNode, *const c_void,
+        *mut c_void, *mut c_void, *mut c_void) -> WorkResult,
     move_error: unsafe extern "C" fn(*mut c_void, *mut c_void),
     drop_error: unsafe extern "C" fn(*mut c_void),
     system_error: unsafe extern "C" fn(*mut c_void, u32),
 }
 
-const WORK_HOST: WorkHost = WorkHost { execute: execute_unit, move_error, drop_error, system_error };
+const WORK_HOST: WorkHost = WorkHost {
+    execute: execute_unit, move_error, drop_error, system_error,
+};
 
 struct GraphExecution<'graph, 'source> {
     compiler: &'graph Compiler,
@@ -1082,7 +1108,7 @@ unsafe impl Sync for GraphExecution<'_, '_> {}
 
 enum GraphValue {
     Output(Output),
-    Module(Box<object::ModuleEmission>),
+    ModuleContracts,
     Declared(Box<DeclaredModule>),
     Entry(std::cell::UnsafeCell<Option<Box<PreparedEntry>>>),
     Archive,
@@ -1091,7 +1117,24 @@ enum GraphValue {
 struct DeclaredModule {
     name: String,
     provider: crate::module::Imported,
-    source: std::cell::UnsafeCell<Option<object::DeclaredObject>>,
+    checks: Vec<crate::frontend::WorldJob>,
+    source: std::cell::UnsafeCell<Option<ModuleInput>>,
+    emission: std::cell::UnsafeCell<Option<Box<object::ModuleEmission>>>,
+}
+
+enum ModuleInput {
+    Declared(Box<object::DeclaredObject>),
+    Bindings(object::ModuleBindings),
+    Views(Box<object::ModuleViews>),
+}
+
+enum WorkProduct {
+    Published(GraphValue),
+    Completed,
+    Bindings(usize),
+    InstanceInputs(usize),
+    Views(Box<object::ModuleViews>),
+    EmissionInputs { contracts: usize, code: usize },
 }
 
 impl GraphValue {
@@ -1149,8 +1192,61 @@ impl Published {
 }
 
 impl GraphExecution<'_, '_> {
-    fn compile(&self, worker: &crate::compiler::Worker, job: usize, published: &Published) -> Result<GraphValue> {
-        let index = self.plan.original_unit(job);
+    fn execute<T: Send>(&self, semaphore: *mut c_void,
+        run: impl FnOnce(&crate::compiler::Worker) -> Result<T> + Send,
+    ) -> Result<T> {
+        if semaphore.is_null() {
+            self.compiler.execute(run).map_err(|error| match error {
+                crate::parallel::Error::Work(error) => error,
+                crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
+            })
+        } else {
+            let worker = unsafe { self.compiler.inherited_worker(semaphore) };
+            run(&worker)
+        }
+    }
+
+    fn module_contract(&self, worker: &crate::compiler::Worker, index: usize, published: &Published) -> Result<WorkProduct> {
+        let unit = &self.prepared[index];
+        let UnitKind::Object(ObjectKind::Module(instances)) = unit.source.as_ref().unwrap().kind else { unreachable!() };
+        let declared = published.module(self.plan.interface(index));
+        // The B contract job owns preparation. The object job takes the finished emission after all its dependencies.
+        // The scheduler only resumes this job after all borrowings of its input have ended.
+        let slot = unsafe { &mut *declared.source.get() };
+        let (views, published_inputs) = match slot.take().unwrap() {
+            ModuleInput::Declared(source) => match object::prepare_module(
+                worker, *source, instances, Some(declared.provider.interface.clone()),
+            )? {
+                object::ModulePreparation::Reused(value) => {
+                    declared.provider.definitions.publish(Arc::new(crate::module::ContractDefinitions::from_object(&value.object)));
+                    return Ok(WorkProduct::Published(GraphValue::Output(Output::Object(Arc::new(value)))));
+                }
+                object::ModulePreparation::Source(input) => {
+                    let bindings = input.bind();
+                    let count = bindings.len();
+                    if count != 0 {
+                        *slot = Some(ModuleInput::Bindings(bindings));
+                        return Ok(WorkProduct::Bindings(count));
+                    }
+                    (bindings.prepare(worker)?, false)
+                }
+            },
+            ModuleInput::Bindings(bindings) => (bindings.prepare(worker)?, false),
+            ModuleInput::Views(views) => (*views, true),
+        };
+        if !published_inputs && views.len() != 0 {
+            return Ok(WorkProduct::Views(Box::new(views)));
+        }
+        let emission = Box::new(views.finish(worker)?);
+        declared.provider.definitions.publish(emission.contracts.contract.definitions.clone());
+        let contracts = emission.contracts.len();
+        let code = emission.code.len();
+        unsafe { *declared.emission.get() = Some(emission) };
+        Ok(WorkProduct::EmissionInputs { contracts, code })
+    }
+
+    fn compile(&self, worker: &crate::compiler::Worker, job: usize, node: BuildNode, published: &Published) -> Result<GraphValue> {
+        let index = node.source;
         let unit = &self.prepared[index];
         let Some(source) = &unit.source else {
             let (_, members) = self.archives[index - (self.prepared.len() - self.archives.len())];
@@ -1158,71 +1254,69 @@ impl GraphExecution<'_, '_> {
             crate::linker::host_archive(&files, &unit.artifact).map_err(|error| io::Error::other(error.to_string()))?;
             return Ok(GraphValue::Archive);
         };
-        let contract = self.plan.contract(index);
-        let interface = self.plan.interface(index);
         let inputs = &self.inputs[self.plan.capture_index(index)];
         let artifact = Artifact { path: &unit.artifact, replace_existing: unit.replace_existing };
-        match source.kind {
-            UnitKind::Object(kind) if interface != contract && job == interface => {
-                let import = || published.imports(&self.plan, index);
+        let import = || published.imports(&self.plan, index);
+        match (node.work, source.kind) {
+            (BuildWork::SourceDeclarations, UnitKind::Object(kind @ ObjectKind::Module(instances))) => {
+                let mut checks = Vec::new();
                 let declared = object::declare_importing(worker, &source.path, &source.root, kind,
-                    artifact, Some(inputs), import)?;
+                    artifact, Some(inputs), import, Some(&mut checks))?;
+                let name = declared.module.clone();
+                let interface = declared.interface();
+                let module = if unit.replace_existing {
+                    ModuleInput::Declared(Box::new(declared))
+                } else {
+                    // Destination registration found no object to restore.
+                    ModuleInput::Bindings(object::module_source(worker, declared, instances, Some(interface.clone()))?.bind())
+                };
                 Ok(GraphValue::Declared(Box::new(DeclaredModule {
-                    name: declared.module.clone(),
+                    name,
                     provider: crate::module::Imported {
-                        interface: declared.interface(),
-                        definitions: Arc::default(),
+                        interface,
+                        definitions: Arc::new(crate::module::PublishedContracts::from_source(index)),
                     },
-                    source: std::cell::UnsafeCell::new(Some(declared)),
+                    checks,
+                    source: std::cell::UnsafeCell::new(Some(module)),
+                    emission: std::cell::UnsafeCell::new(None),
                 })))
             }
-            UnitKind::Object(_) if job != contract => {
-                let object = match published.get(contract) {
-                    // B schedules only one object producer for this contract slot.
-                    GraphValue::Module(emission) => Arc::new(unsafe { emission.emit(worker) }?),
+            (BuildWork::ModuleObject, UnitKind::Object(_)) => {
+                let object = match published.get(self.plan.contract(index)) {
+                    GraphValue::ModuleContracts => {
+                        let module = published.module(self.plan.interface(index));
+                        let emission = unsafe { (&mut *module.emission.get()).take().unwrap() };
+                        Arc::new(emission.emit(worker)?)
+                    }
                     GraphValue::Output(Output::Object(value)) => value.clone(),
                     _ => unreachable!(),
                 };
                 Ok(GraphValue::Output(Output::Object(object)))
             }
-            UnitKind::Object(kind) => {
-                let prepared = if interface != contract {
-                    let declared = published.module(interface);
-                    // This is the only job that takes the declaration payload. Other
-                    // units borrow the separately published interface and contract handle.
-                    let input = unsafe { (&mut *declared.source.get()).take().unwrap() };
-                    let prepared = object::build_declared(worker, kind, input, Some(declared.provider.interface.clone()))?;
-                    let definitions = match &prepared {
-                        object::PreparedObject::Module(module) => module.contract.definitions.clone(),
-                        object::PreparedObject::Built(value) => Arc::new(crate::module::ContractDefinitions::from_object(&value.object)),
-                    };
-                    declared.provider.definitions.publish(definitions);
-                    prepared
-                } else {
-                    let import = || published.imports(&self.plan, index);
-                    object::prepare_importing(worker, &source.path, &source.root, kind, artifact, Some(inputs), import)?
-                };
+            (BuildWork::Object, UnitKind::Object(kind)) => {
+                let prepared = object::prepare_importing(worker, &source.path, &source.root, kind, artifact,
+                    Some(inputs), import)?;
                 match prepared {
                     object::PreparedObject::Built(value) => Ok(GraphValue::Output(Output::Object(Arc::new(value)))),
-                    object::PreparedObject::Module(module) => Ok(GraphValue::Module(module)),
+                    object::PreparedObject::Module(_) => unreachable!(),
                 }
             }
-            UnitKind::Entry { entry, target } => {
+            (work @ (BuildWork::EntryCode | BuildWork::EntryLink), UnitKind::Entry { entry, target }) => {
                 let providers = || self.plan.dependencies(index).map(|dependency| match dependency {
                     Dependency::Unit(id) => &published.object(id).object,
                     Dependency::Object(object) => object,
                 });
-                if job != contract {
-                    return published.take_entry(contract).complete(Vec::new(), providers())
+                if let BuildWork::EntryLink = work {
+                    return published.take_entry(self.plan.contract(index)).complete(Vec::new(), providers())
                         .map(|value| GraphValue::Output(Output::Entry(value)));
                 }
                 let imports = || {
                     if self.plan.dependencies(index).len() == 0 { return Ok(None); }
-                    published.imports(&self.plan, index).map(Some)
+                    import().map(Some)
                 };
                 let prepared = prepare_entry(worker, &source.path, &source.root, entry, target,
                     EntryOutput::Artifact(artifact), imports, Some(inputs), inputs.entry_checks())?;
-                if contract != index {
+                if job != index {
                     return Ok(GraphValue::Entry(std::cell::UnsafeCell::new(Some(Box::new(prepared)))));
                 }
                 let result = if target == Target::Cpu {
@@ -1232,27 +1326,110 @@ impl GraphExecution<'_, '_> {
                 };
                 result.map(|value| GraphValue::Output(Output::Entry(value)))
             }
+            _ => unreachable!(),
         }
     }
 }
 
-unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, outputs: *const c_void,
-    output: *mut c_void, error: *mut c_void, semaphore: *mut c_void) -> u32 {
+unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, node: BuildNode,
+    outputs: *const c_void, output: *mut c_void, error: *mut c_void, semaphore: *mut c_void) -> WorkResult {
     let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
     let published = Published(outputs.cast());
-    let result = if semaphore.is_null() {
-        graph.compiler.execute(|worker| graph.compile(worker, index, &published))
-            .map_err(|error| match error {
-                crate::parallel::Error::Work(error) => error,
-                crate::parallel::Error::Resource(error) => Box::new(error) as GraphError,
-            })
-    } else {
-        let worker = unsafe { graph.compiler.inherited_worker(semaphore) };
-        graph.compile(&worker, index, &published)
+    let result = graph.execute(semaphore, |worker| match node.work {
+        BuildWork::SourceCheck => {
+            let module = published.module(graph.plan.interface(node.source));
+            let input = unsafe { &*module.source.get() }.as_ref().unwrap();
+            let declarations = match input {
+                ModuleInput::Declared(input) => &input.declarations,
+                ModuleInput::Bindings(bindings) => bindings.declarations(),
+                ModuleInput::Views(_) => unreachable!(),
+
+            };
+            crate::frontend::check_prepared_declaration(declarations, worker, module.checks[node.detail])?;
+            Ok(WorkProduct::Completed)
+        }
+        BuildWork::ModuleBinding => {
+            let module = published.module(graph.plan.interface(node.source));
+            let Some(ModuleInput::Bindings(bindings)) = (unsafe { &*module.source.get() }) else { unreachable!() };
+            let instances = bindings.bind(worker, node.detail);
+            Ok(if instances == 0 { WorkProduct::Completed } else { WorkProduct::InstanceInputs(instances) })
+        }
+        BuildWork::ModuleInstance => {
+            let module = published.module(graph.plan.interface(node.source));
+            let Some(ModuleInput::Bindings(bindings)) = (unsafe { &*module.source.get() }) else { unreachable!() };
+            unsafe { bindings.bind_instance(worker, node.binding, node.detail) };
+            Ok(WorkProduct::Completed)
+        }
+        BuildWork::ModuleView => {
+            let module = published.module(graph.plan.interface(node.source));
+            let Some(ModuleInput::Views(views)) = (unsafe { &*module.source.get() }) else { unreachable!() };
+            views.solve(worker, node.detail);
+            Ok(WorkProduct::Completed)
+        }
+        BuildWork::ModuleContractRecord => {
+            let module = published.module(graph.plan.interface(node.source));
+            unsafe { (&*module.emission.get()).as_ref().unwrap().contracts.encode(node.detail) };
+            Ok(WorkProduct::Completed)
+        }
+        BuildWork::ModuleCode => {
+            let module = published.module(graph.plan.interface(node.source));
+            unsafe { (&*module.emission.get()).as_ref().unwrap().code.lower(worker, node.detail) }?;
+            Ok(WorkProduct::Completed)
+        }
+        BuildWork::ModuleContract => graph.module_contract(worker, node.source, &published),
+        _ => graph.compile(worker, index, node, &published).map(WorkProduct::Published),
+    });
+    let complete = WorkResult {
+        completion: WorkCompletion::Complete, checks: 0, children: 0,
+        dependencies: ptr::null(), dependency_count: 0,
     };
     match result {
-        Ok(value) => { unsafe { output.cast::<GraphValue>().write(value) }; 1 }
-        Err(value) => { unsafe { error.cast::<GraphError>().write(value) }; 0 }
+        Ok(WorkProduct::Published(mut value)) => {
+            let result = match &mut value {
+                GraphValue::Declared(module) => {
+                    let bindings = match module.source.get_mut().as_ref().unwrap() {
+                        ModuleInput::Bindings(bindings) => bindings.len(),
+                        ModuleInput::Declared(_) => 0,
+                        ModuleInput::Views(_) => unreachable!(),
+
+                    };
+                    WorkResult {
+                        completion: WorkCompletion::PublishDeclarations, checks: module.checks.len(), children: bindings,
+                        ..complete
+                    }
+                }
+                _ => complete,
+            };
+            unsafe { output.cast::<GraphValue>().write(value) };
+            result
+        }
+        Ok(WorkProduct::Completed) => complete,
+        Ok(WorkProduct::Bindings(count)) => WorkResult {
+            completion: WorkCompletion::BindModule, children: count, ..complete
+        },
+        Ok(WorkProduct::InstanceInputs(count)) => WorkResult {
+            completion: WorkCompletion::PublishInstanceInputs, children: count, ..complete
+        },
+        Ok(WorkProduct::Views(views)) => {
+            let module = published.module(graph.plan.interface(node.source));
+            let dependencies = views.dependencies();
+            let result = WorkResult {
+                completion: WorkCompletion::PrepareViews, checks: 0, children: views.len(),
+                dependencies: dependencies.as_ptr(), dependency_count: dependencies.len(),
+            };
+            unsafe { *module.source.get() = Some(ModuleInput::Views(views)) };
+            result
+        }
+        Ok(WorkProduct::EmissionInputs { contracts, code }) => {
+            unsafe { output.cast::<GraphValue>().write(GraphValue::ModuleContracts) };
+            WorkResult {
+                completion: WorkCompletion::PrepareEmission, checks: contracts, children: code, ..complete
+            }
+        }
+        Err(value) => {
+            unsafe { error.cast::<GraphError>().write(value) };
+            WorkResult { completion: WorkCompletion::Failed, ..complete }
+        }
     }
 }
 
@@ -1339,7 +1516,7 @@ unsafe extern "C" fn prepare_graph_unit(context: *mut c_void, index: usize, mult
 unsafe extern "C" fn prepare_graph_header(context: *mut c_void, index: usize) -> bool {
     let capture = unsafe { &mut *context.cast::<GraphCapture<'_, '_>>() };
     let unit = capture.prepared[index].source.as_ref().unwrap();
-    match capture.capture.header(&unit.path) {
+    match capture.capture.header(&unit.path, capture.requests.bootstrap) {
         Ok(header) => { capture.headers.push(header); true }
         Err(error) => { capture.error = Err(error.into()); false }
     }
@@ -1354,20 +1531,16 @@ pub(super) struct ProviderBindings<'graph, 'source> {
 impl ProviderBindings<'_, '_> {
     pub(super) fn is_empty(&self) -> bool { self.names.count == 0 }
 
-    fn lookup(&self, name: &str) -> usize {
+    pub(super) fn lookup(&self, name: &str) -> usize {
         // The B rows and their borrowed names stay live through this capture.
         unsafe { lookup_capture_provider(self.names, name.as_bytes().into()) }
     }
 
-    pub(super) fn contains(&self, name: &str) -> bool { self.lookup(name) != usize::MAX }
-
-    pub(super) fn get(&self, name: &str) -> Option<ProviderInterface<'_>> {
-        let id = self.lookup(name);
-        if id == usize::MAX { return None; }
-        Some(match self.plan.provider(id) {
+    pub(super) fn interface(&self, id: usize) -> ProviderInterface<'_> {
+        match self.plan.provider(id) {
             Dependency::Unit(index) => ProviderInterface::Unit(&self.prepared[index].source.as_ref().unwrap().path),
             Dependency::Object(object) => ProviderInterface::Object(object),
-        })
+        }
     }
 }
 
@@ -1444,13 +1617,13 @@ pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
 
 impl Compiler {
     pub fn build_graph(&self, units: &[Unit<'_>]) -> Result<Vec<Output>> {
-        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[] })?;
+        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[], bootstrap: false })?;
         Ok(outputs.into_iter().map(GraphValue::into_output).collect())
     }
 
     #[doc(hidden)]
     pub fn build_bootstrap(&self, units: &[Unit<'_>], archives: &[(&Path, &[usize])]) -> Result<()> {
-        self.build_graph_requests(GraphRequests { units, archives }).map(drop)
+        self.build_graph_requests(GraphRequests { units, archives, bootstrap: true }).map(drop)
     }
 
     fn build_graph_requests(&self, requests: GraphRequests<'_, '_>) -> Result<Vec<GraphValue>> {

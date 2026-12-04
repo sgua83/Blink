@@ -328,6 +328,17 @@ extern "C" ModulePlan native_module_plan(SignatureNode source,u32 compiled,u32 l
     return ModulePlan(ModuleEntry::Check,0,0,1);
 }
 
+extern "C" void plan_module_bindings(u64 declarations,ModuleBindingHost host) on cpu
+    requires nonzero(host.declaration) requires nonzero(host.schedule) {
+    u64 index=0u64;
+    while (index<declarations) {
+        let input=host.declaration(host.context,index);
+        let plan=native_module_plan(input.source,input.compiled,input.local,input.domain,input.exported,0);
+        if (plan.schedule!=0) { host.schedule(host.context,index,plan); }
+        index+=1u64;
+    }
+}
+
 extern "C" u32 source_module_entry(SignatureNode source,u32 local,u32 exported) on cpu {
     FunctionNode definition = unsafe_position<FunctionNode>(at(source.storage.nodes,source.offset));
     return local != 0 && exported != 0 && definition.kind == 0 ? 1 : 0;
@@ -411,7 +422,7 @@ u32 required_checks(WorldSignature candidate) on cpu {
     let declaration=unsafe_position<FunctionNode>(at(source.storage.nodes,source.offset));
     u32 kinds=0;
     if (declaration.kind==2) { kinds|=CHECK_CONSTANT; }
-    if (declaration.types.count==0u64 && declaration.values.count==0u64) {
+    if (candidate.owns_checks!=0 && declaration.types.count==0u64 && declaration.values.count==0u64) {
         if (candidate.paired!=0) { kinds|=CHECK_INTERFACE; }
         if (declaration.c_abi!=0) { kinds|=CHECK_EXTERNAL; }
     }
@@ -434,79 +445,66 @@ bool prepare_constants(WorldPreparation host,Catalog functions,address rows,u64 
     return true;
 }
 
-extern "C" WorldJob take_world_work(address cursor) on cpu {
-    while (true) {
-        let work=unsafe_position<WorldWork>(cursor);
-        u64 index=work.index;
-        if (work.check==WorldCheck::Interface) {
-            while (index<work.count) {
-                let item=unsafe_position<PendingCheck>(pending_at(work.rows,index));
-                index+=1u64;
-                if ((item.kinds&CHECK_INTERFACE)!=0) {
-                    unsafe_position<WorldWork>(cursor).index=index;
-                    return WorldJob(item.declaration,work.check);
-                }
-            }
-            unsafe_position<WorldWork>(cursor).check=WorldCheck::TypeSet;
-        } else if (work.check==WorldCheck::TypeSet) {
-            if (index<work.type_sets) {
-                unsafe_position<WorldWork>(cursor).index=index+1u64;
-                return WorldJob(index,work.check);
-            }
-            unsafe_position<WorldWork>(cursor).check=WorldCheck::Record;
-        } else if (work.check==WorldCheck::Record) {
-            if (index<work.records) {
-                unsafe_position<WorldWork>(cursor).index=index+1u64;
-                return WorldJob(index,work.check);
-            }
-            unsafe_position<WorldWork>(cursor).check=WorldCheck::External;
-        } else {
-            // The published work count is consumed once by the original worker queue.
-            while (true) {
-                let item=unsafe_position<PendingCheck>(pending_at(work.rows,index));
-                index+=1u64;
-                if ((item.kinds&CHECK_EXTERNAL)!=0) {
-                    unsafe_position<WorldWork>(cursor).index=index;
-                    return WorldJob(item.declaration,work.check);
-                }
-            }
-        }
-        unsafe_position<WorldWork>(cursor).index=0u64;
+void push_world_job(address jobs,inout u64 count,u64 index,WorldCheck kind) on cpu {
+    unsafe_position<WorldJob>(at(jobs,count*size_of<WorldJob>()))=WorldJob(index,kind);
+    count+=1u64;
+}
+
+void append_signature_checks(address rows,u64 count,u32 mask,WorldCheck kind,address jobs,inout u64 ready) on cpu {
+    u64 index=0u64;
+    while (index<count) {
+        let item=unsafe_position<PendingCheck>(pending_at(rows,index));
+        if ((item.kinds&mask)!=0) { push_world_job(jobs,ready,item.declaration,kind); }
+        index+=1u64;
+    }
+}
+
+void append_type_checks(WorldPreparation host,Catalog source,WorldCheck kind,address jobs,inout u64 ready) on cpu
+    requires nonzero(host.owns_type) {
+    u64 index=0u64;
+    while (index<source.count) {
+        let entry=ordered_entry(source.ordered,index);
+        if (host.owns_type(host.context,entry,kind)!=0) { push_world_job(jobs,ready,index,kind); }
+        index+=1u64;
     }
 }
 
 extern "C" u64 prepare_world(WorldPreparation host) on cpu
-    requires nonzero(host.signature) requires nonzero(host.track)
+    requires nonzero(host.signature) requires nonzero(host.owns_type) requires nonzero(host.track)
     requires nonzero(host.constant) requires nonzero(host.ready) {
     let functions=unsafe_position<Catalog>(host.functions);
-    let type_sets=unsafe_position<Catalog>(host.type_sets).count;
-    let records=unsafe_position<Catalog>(host.records).count;
-    address rows=address();
+    let type_sets=unsafe_position<Catalog>(host.type_sets);
+    let records=unsafe_position<Catalog>(host.records);
+    u64 signature_bytes=functions.count*size_of<PendingCheck>();
+    u64 bytes=signature_bytes+(2u64*functions.count+type_sets.count+records.count)*size_of<WorldJob>();
+    if (bytes==0u64) { return 0u64; }
+    let heap=GetProcessHeap();
+    let rows=HeapAlloc(heap,0,bytes);
+    if (rows==address()) { return bytes; }
+
     u64 count=0u64;
-    u64 ready=type_sets+records;
-    bool valid=true;
     u64 index=0u64;
+    bool valid=true;
     while (index<functions.count) {
-        let declaration=index;
-        index+=1u64;
-        let item=ordered_entry(functions.ordered,declaration);
-        let signature=host.signature(host.context,item);
+        let signature=host.signature(host.context,ordered_entry(functions.ordered,index));
         if (signature.valid==0) { valid=false; break; }
-        u32 kinds=required_checks(signature);
-        if (kinds==0) { continue; }
-        if (address_bits(rows)==0u64) {
-            u64 bytes=functions.count*size_of<PendingCheck>();
-            rows=HeapAlloc(GetProcessHeap(),0,bytes);
-            if (address_bits(rows)==0u64) { return bytes; }
+        let kinds=required_checks(signature);
+        if (kinds!=0) {
+            unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(index,kinds);
+            count+=1u64;
         }
-        unsafe_position<PendingCheck>(pending_at(rows,count))=PendingCheck(declaration,kinds);
-        count+=1u64;
-        ready+=u64((kinds&CHECK_INTERFACE)!=0)+u64((kinds&CHECK_EXTERNAL)!=0);
+        index+=1u64;
     }
     if (valid && prepare_constants(host,functions,rows,count)) {
-        host.ready(host.context,WorldWork(rows,count,type_sets,records,0u64,WorldCheck::Interface),ready);
+        let jobs=at(rows,signature_bytes);
+        u64 ready=0u64;
+        append_signature_checks(rows,count,CHECK_INTERFACE,WorldCheck::Interface,jobs,ready);
+        append_type_checks(host,type_sets,WorldCheck::TypeSet,jobs,ready);
+        append_type_checks(host,records,WorldCheck::Record,jobs,ready);
+        append_signature_checks(rows,count,CHECK_EXTERNAL,WorldCheck::External,jobs,ready);
+        host.ready(host.context,jobs,ready);
     }
-    if (address_bits(rows)!=0u64) { HeapFree(GetProcessHeap(),0,rows); }
+    HeapFree(heap,0,rows);
     return 0u64;
 }
 

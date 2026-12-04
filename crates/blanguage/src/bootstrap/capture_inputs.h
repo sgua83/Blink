@@ -6,19 +6,24 @@ struct CaptureOpened { NameBytes name; address value; CaptureStatus status; };
 struct CaptureImports { NameRows names; address owner; };
 struct CaptureHost {
     address context;
-    cfn<CaptureOpened,address,NameBytes> open;
+    address entry;
+    address sources;
+    cfn<CaptureOpened,address,NameBytes,address> source;
+    cfn<CaptureOpened,address,NameBytes,u64> open_provider;
     cfn<CaptureImports,address> module_imports;
     cfn<void,address,NameBytes,address> bind_provider;
     cfn<void,CaptureImports> close;
-    cfn<u32,address,NameBytes> provider;
+    cfn<u64,address,NameBytes> provider;
     cfn<u32,address,address,usize> export;
 };
+extern "C" address capture_source_path(address sources, NameBytes name) on cpu;
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
-    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.close) requires nonzero(host.export);
+    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) requires nonzero(host.close)
+    requires nonzero(host.export);
 extern "C" u32 capture_export_owner(CaptureHost host, address visited, NameBytes name) on cpu
-    requires nonzero(host.open) requires nonzero(host.module_imports) requires nonzero(host.bind_provider)
-    requires nonzero(host.close) requires nonzero(host.provider);
+    requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)
+    requires nonzero(host.module_imports) requires nonzero(host.bind_provider) requires nonzero(host.close);
 
 extern "C" address capture_row(address owner, address key, address data, u32 bytes,
     cfn<i32,address,address> compare, cfn<void,address,address> construct) on cpu

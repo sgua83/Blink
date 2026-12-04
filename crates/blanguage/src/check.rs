@@ -26,7 +26,12 @@ mod effects;
 pub(crate) mod external;
 mod native_function;
 mod residency;
-pub(crate) use native_function::{check_domain, compile_module as compile_native_module, compiled_task_signature};
+pub(crate) use native_function::{
+    BoundModuleInstances, Contract as NativeContract, ModuleBinding, ModuleInstanceArguments, ModulePlan, ModuleRange, ModuleViews, ViewDependency,
+    bind_module_instance,
+    bind_module_instances, check_domain, compile_module as compile_native_module, finish_module_views, prepare_module_views,
+    compiled_task_signature, module_bindings, module_instance_arguments,
+};
 mod flow;
 pub(crate) mod generics;
 mod matrix;
@@ -1836,7 +1841,7 @@ async fn checked_function(
         }
     };
 
-    let signature = std::rc::Rc::new(native_function::InstanceSignature::new(bound_parameters));
+    let signature = Arc::new(native_function::InstanceSignature::new(bound_parameters));
     if application.is_some() {
         functions.publish_signature(name, &signature);
     }

@@ -96,6 +96,7 @@ type RecordDeclaration = (crate::syntax::Record, Source, String, Imports);
 pub(crate) struct ModuleDeclaration {
     pub(crate) interface: Arc<crate::syntax::Module>,
     implementation: Option<Source>,
+    validation_owner: Option<usize>,
 }
 impl ModuleDeclaration {
     pub(crate) fn source(&self) -> &Source {
@@ -300,7 +301,10 @@ impl<'a> ModuleLoad<'a> {
             let path = match request {
                 ModuleRequestKind::Entry => self.entry,
                 ModuleRequestKind::Import | ModuleRequestKind::Export => {
-                    import_path = crate::source_path::module(self.root, name, u16::from(b'b'));
+                    import_path = match self.inputs {
+                        Some(inputs) => inputs.import_path(self.root, name),
+                        None => crate::source_path::module(self.root, name, u16::from(b'b')),
+                    };
                     import_path.as_path()
                 }
             };
@@ -365,6 +369,7 @@ unsafe extern "C" fn enter_module(raw: *mut c_void, owner: *const c_void) {
     unsafe { &mut (*state.world).modules }.insert(data.source.interface.name(), ModuleDeclaration {
         interface: data.source.interface.clone(),
         implementation: data.source.implementation.as_ref().map(|module| module.source.clone()),
+        validation_owner: data.compiled.and_then(|module| module.definitions.source_unit),
     });
 }
 
@@ -490,6 +495,7 @@ struct WorldSignature {
     source: wire::SignatureNode,
     paired: u32,
     valid: u32,
+    owns_checks: u32,
 }
 
 #[allow(dead_code)] // The check kind is selected by B.
@@ -497,46 +503,12 @@ struct WorldSignature {
 #[derive(Clone, Copy)]
 enum WorldCheck { Interface, TypeSet, Record, External }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct WorldJob {
+pub(crate) struct WorldJob {
     index: u64,
     check: WorldCheck,
 }
-
-#[repr(C)]
-struct WorldWork {
-    rows: *const c_void,
-    count: u64,
-    type_sets: u64,
-    records: u64,
-    index: u64,
-    check: WorldCheck,
-}
-
-// B holds the immutable pending rows until the original worker batch joins.
-// The queue owns the only cursor that advances over those rows.
-unsafe impl Send for WorldWork {}
-
-struct WorldJobs {
-    work: WorldWork,
-    remaining: usize,
-}
-
-impl Iterator for WorldJobs {
-    type Item = WorldJob;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
-        self.remaining -= 1;
-        Some(unsafe { take_world_work(&mut self.work) })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl ExactSizeIterator for WorldJobs {}
 
 #[repr(C)]
 struct WorldPreparation {
@@ -545,34 +517,46 @@ struct WorldPreparation {
     type_sets: *const declarations::Catalog,
     records: *const declarations::Catalog,
     signature: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> WorldSignature,
+    owns_type: unsafe extern "C" fn(*const c_void, declarations::Entry, WorldCheck) -> u32,
     track: unsafe extern "C" fn(*mut c_void, u32),
     constant: unsafe extern "C" fn(*mut c_void, declarations::Entry) -> u32,
-    ready: unsafe extern "C" fn(*mut c_void, WorldWork, usize),
+    ready: unsafe extern "C" fn(*mut c_void, *const WorldJob, usize),
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.module_load::prepare_world"]
     fn prepare_world_b(host: WorldPreparation) -> u64;
-    #[link_name = "bootstrap.module_load::take_world_work"]
-    fn take_world_work(work: &mut WorldWork) -> WorldJob;
 }
 
 struct WorldChecks<'w> {
     world: &'w mut World,
     path: &'w Path,
     track_constants: bool,
+    jobs: Option<&'w mut Vec<WorldJob>>,
     error: Option<Diagnostic>,
 }
 
 unsafe extern "C" fn check_signature(raw: *mut c_void, item: declarations::Entry) -> WorldSignature {
     let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
     let definition = unsafe { &*item.value.cast::<Arc<Definition>>() };
-    checks.error = generics::validate_declaration(definition).err();
+    let owns_checks = checks.world.modules[&definition.module].validation_owner.is_none();
+    checks.error = if owns_checks { generics::validate_declaration(definition).err() } else { None };
     WorldSignature {
         source: definition.function.signature_node(),
         paired: u32::from(definition.interface_declaration.is_some()),
         valid: u32::from(checks.error.is_none()),
+        owns_checks: u32::from(owns_checks),
     }
+}
+
+unsafe extern "C" fn owns_type_checks(raw: *const c_void, item: declarations::Entry, kind: WorldCheck) -> u32 {
+    let checks = unsafe { &*raw.cast::<WorldChecks<'_>>() };
+    let module = match kind {
+        WorldCheck::TypeSet => &unsafe { &*item.value.cast::<(crate::syntax::TypeSet, Source, String, Imports)>() }.2,
+        WorldCheck::Record => &unsafe { &*item.value.cast::<RecordDeclaration>() }.2,
+        _ => unreachable!(),
+    };
+    u32::from(checks.world.modules[module].validation_owner.is_none())
 }
 
 unsafe extern "C" fn track_constants(raw: *mut c_void, active: u32) {
@@ -614,11 +598,12 @@ fn check_world_job(world: &World, bindings: &Arc<generics::Bindings>, job: World
     }
 }
 
-unsafe extern "C" fn run_world_ready(raw: *mut c_void, work: WorldWork, count: usize) {
+unsafe extern "C" fn run_world_ready(raw: *mut c_void, jobs: *const WorldJob, count: usize) {
     let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    let jobs = unsafe { std::slice::from_raw_parts(jobs, count) };
     let declarations = &checks.world.declarations;
     checks.error = parallel::try_map(
-        &checks.world.worker, WorldJobs { work, remaining: count },
+        &checks.world.worker, jobs.iter().copied(),
         |worker| (World::new(Arc::clone(declarations), worker.clone()), Arc::new(generics::Bindings::default())),
         |(world, bindings), job| check_world_job(world, bindings, job),
     ).err().map(|error| match error {
@@ -627,9 +612,24 @@ unsafe extern "C" fn run_world_ready(raw: *mut c_void, work: WorldWork, count: u
     });
 }
 
-fn prepare_world(world: &mut World, path: &Path, track_dependencies: bool) -> Result<()> {
+unsafe extern "C" fn collect_world_ready(raw: *mut c_void, jobs: *const WorldJob, count: usize) {
+    let checks = unsafe { &mut *raw.cast::<WorldChecks<'_>>() };
+    checks.jobs.as_mut().unwrap().extend_from_slice(unsafe { std::slice::from_raw_parts(jobs, count) });
+}
+
+pub(crate) fn check_prepared_declaration(
+    declarations: &Arc<Declarations>, worker: &compiler::Worker, job: WorldJob,
+) -> Result<()> {
+    let world = World::new(Arc::clone(declarations), worker.clone());
+    check_world_job(&world, &Arc::new(generics::Bindings::default()), job)
+}
+
+fn prepare_world(
+    world: &mut World, path: &Path, track_dependencies: bool, jobs: Option<&mut Vec<WorldJob>>,
+) -> Result<()> {
     let declarations = Arc::clone(&world.declarations);
-    let mut checks = WorldChecks { world, path, track_constants: track_dependencies, error: None };
+    let ready = if jobs.is_some() { collect_world_ready } else { run_world_ready };
+    let mut checks = WorldChecks { world, path, track_constants: track_dependencies, jobs, error: None };
     let failed_allocation = unsafe {
         prepare_world_b(WorldPreparation {
             context: std::ptr::from_mut(&mut checks).cast(),
@@ -637,9 +637,10 @@ fn prepare_world(world: &mut World, path: &Path, track_dependencies: bool) -> Re
             type_sets: declarations.type_sets.catalog(),
             records: declarations.records.catalog(),
             signature: check_signature,
+            owns_type: owns_type_checks,
             track: track_constants,
             constant: prepare_world_constant,
-            ready: run_world_ready,
+            ready,
         })
     };
     if failed_allocation != 0 {
@@ -1478,10 +1479,10 @@ fn infer_participation(world: &mut Declarations, observed: Option<&RefCell<build
 
 pub(crate) fn prepare_declared_world(
     declarations: Declarations, worker: &compiler::Worker, path: &Path,
-    build_declarations: Option<RefCell<build::InputDeclarations>>,
+    build_declarations: Option<RefCell<build::InputDeclarations>>, jobs: Option<&mut Vec<WorldJob>>,
 ) -> Result<World> {
     let mut world = World::new(Arc::new(declarations), worker.clone());
-    prepare_world(&mut world, path, build_declarations.is_some())?;
+    prepare_world(&mut world, path, build_declarations.is_some(), jobs)?;
     world.build_declarations = build_declarations;
     Ok(world)
 }
@@ -1498,7 +1499,7 @@ pub(crate) fn read_world<'a>(
     let (declarations, entry, requests) = read_declarations(
         path, module_root, imported, requests, worker, inputs, build_declarations.as_ref(),
     )?;
-    let world = prepare_declared_world(declarations, worker, path, build_declarations)?;
+    let world = prepare_declared_world(declarations, worker, path, build_declarations, None)?;
     Ok((world, entry, requests))
 }
 async fn validate_record(world: &World, name: &str, (record, source, module, imports): &RecordDeclaration) -> Result<()> {

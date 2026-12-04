@@ -12,6 +12,7 @@ mod failure_lowering;
 mod model;
 pub(super) use model::{rebind_model,translate_returned,translate_in_place};
 use view_contracts::ModelOutput;
+pub(crate) use view_contracts::ViewDependency;
 
 type Units = BTreeMap<String, Option<Unit>>;
 type InterruptedUnits = std::rc::Rc<std::cell::RefCell<Option<Units>>>;
@@ -19,7 +20,7 @@ type InterruptedUnits = std::rc::Rc<std::cell::RefCell<Option<Units>>>;
 #[derive(Default)]
 pub(super) struct Module {
     pub(super) units: Units,
-    signatures: crate::frontend::declarations::Directory<std::rc::Rc<InstanceSignature>>,
+    signatures: crate::frontend::declarations::Directory<Arc<InstanceSignature>>,
     pub(super) resources: crate::application::Resources,
     programs: Vec<Option<PendingProgram>>,
     interrupted_units: Option<InterruptedUnits>,
@@ -36,6 +37,14 @@ struct PendingProgram {
     target: Target,
     program: Program,
     scopes: BTreeMap<usize, RangeContext>,
+    deferred_source: Option<std::path::PathBuf>,
+}
+
+pub(crate) struct ModuleRange {
+    target: Target,
+    program: Program,
+    scoped: BTreeSet<usize>,
+    needs_frame: bool,
     deferred_source: Option<std::path::PathBuf>,
 }
 
@@ -222,7 +231,7 @@ impl Module {
     fn effect_access(&self, world: &World, name: &str) -> Result<Option<&BTreeSet<view_contracts::Access>>> {
         let Some(unit) = self.units.get(name).and_then(Option::as_ref) else { return Ok(None); };
         if let Some(pending) = &unit.module_view {
-            let outcome = pending.get_or_init(|| view_work(self, Some(name)).unwrap().solve(&world.worker));
+            let outcome = pending.get_or_init(|| view_work(&self.units, Some(name)).unwrap().solve(&world.worker));
             return match outcome {
                 Ok(outputs) => Ok(Some(&outputs[0].1.interface.access)),
                 Err(error) => Err(error.clone()),
@@ -323,7 +332,7 @@ pub(super) struct Unit {
     c_abi: bool,
     residency: residency::Inputs,
     view_model: view_contracts::Function,
-    module_view: Option<std::cell::OnceCell<Result<ViewOutputs>>>,
+    module_view: Option<std::sync::OnceLock<Result<ViewOutputs>>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewDemand {
@@ -356,14 +365,7 @@ async fn declaration(
         ViewDemand::Caller => finish_declaration(world, &lexical, c_abi, checked),
         ViewDemand::ModuleOutput => {
             let (name, mut module) = prepare_declaration(&lexical, c_abi, checked);
-            let ready = module.units[&name].as_ref().unwrap().view_model.calls.iter().all(|call| {
-                call.function == name || module.access(&call.function).is_some()
-            });
-            if ready {
-                module.units.get_mut(&name).unwrap().as_mut().unwrap().module_view = Some(Default::default());
-            } else {
-                resolve_views(world, &mut module, Some(&name))?;
-            }
+            module.units.get_mut(&name).unwrap().as_mut().unwrap().module_view = Some(Default::default());
             Ok(module)
         },
     }
@@ -530,12 +532,12 @@ pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -
 }
 pub(super) struct InstanceSignature {
     pub(super) parameters: Vec<Param>,
-    result: std::cell::OnceCell<TypeName>,
+    result: std::sync::OnceLock<TypeName>,
 }
 
 impl InstanceSignature {
     pub(super) fn new(parameters: Vec<Param>) -> Self {
-        Self { parameters, result: std::cell::OnceCell::new() }
+        Self { parameters, result: std::sync::OnceLock::new() }
     }
 
     pub(super) async fn result(&self, world: &World, instance: &crate::generics::Instance) -> Result<&TypeName> {
@@ -550,8 +552,8 @@ impl InstanceSignature {
 }
 
 impl Module {
-    pub(super) fn publish_signature(&mut self, name: &str, signature: &std::rc::Rc<InstanceSignature>) {
-        self.signatures.insert(name, std::rc::Rc::clone(signature));
+    pub(super) fn publish_signature(&mut self, name: &str, signature: &Arc<InstanceSignature>) {
+        self.signatures.insert(name, signature.clone());
     }
 }
 
@@ -596,7 +598,7 @@ impl Builder<'_> {
                 for parameter in instance.parameters(self.world) {
                     parameters.push(unsafe { self.world.call(parameter).await }?);
                 }
-                let signature = std::rc::Rc::new(InstanceSignature::new(parameters));
+                let signature = Arc::new(InstanceSignature::new(parameters));
                 self.functions.publish_signature(&instance.name, &signature);
                 signature
             }
@@ -1897,16 +1899,16 @@ impl ViewWork<'_> {
     }
 }
 
-fn view_work<'a>(module: &'a Module, root: Option<&str>) -> Option<ViewWork<'a>> {
+fn view_work<'a>(units: &'a Units, root: Option<&str>) -> Option<ViewWork<'a>> {
     let mut work = ViewWork::default();
     let mut pending = root.map(|name| vec![name.to_owned()]).unwrap_or_else(|| {
-        module.units.iter().filter_map(|(name, unit)| {
+        units.iter().filter_map(|(name, unit)| {
             unit.as_ref().unwrap().contract.view_access.is_none().then(|| name.clone())
         }).collect()
     });
     while let Some(name) = pending.pop() {
         if work.functions.contains_key(&name) || work.closed.contains_key(&name) { continue; }
-        let unit = module.units[&name].as_ref()?;
+        let unit = units[&name].as_ref()?;
         if unit.contract.view_access.is_some() {
             work.closed.insert(name, view_outputs(&unit.contract));
         } else {
@@ -1923,44 +1925,88 @@ fn view_work<'a>(module: &'a Module, root: Option<&str>) -> Option<ViewWork<'a>>
 fn resolve_views(world: &World, module: &mut Module, root: Option<&str>) -> Result<()> {
     if let Some(name) = root
         && let Some(outcome) = module.units.get_mut(name).and_then(Option::as_mut)
-            .and_then(|unit| unit.module_view.as_mut()).and_then(std::cell::OnceCell::take)
+            .and_then(|unit| unit.module_view.as_mut()).and_then(std::sync::OnceLock::take)
     {
         publish_views(module, outcome?);
         return Ok(());
     }
-    if let Some(work) = view_work(module, root) {
+    if let Some(work) = view_work(&module.units, root) {
         let solved = work.solve(&world.worker)?;
         publish_views(module, solved);
     }
     Ok(())
 }
 
-fn publish_ready_views(world: &World, module: &mut Module, ready: &mut Vec<&str>) -> Result<()> {
-    let jobs: Vec<_> = ready.drain(..).map(|name| view_work(module, Some(name)).unwrap()).collect();
-    let results = crate::parallel::try_map(&world.worker, jobs, Clone::clone, |worker, work| work.solve(worker))
-        .map_err(|error| match error {
-            crate::parallel::Error::Work(diagnostic) => diagnostic,
-            crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(std::path::Path::new("<borrow-solver>"), error),
-        })?;
-    for outputs in results {
-        publish_views(module, outputs);
-    }
-    Ok(())
+pub(crate) struct ModuleViews {
+    units: Units,
+    signatures: crate::frontend::declarations::Directory<Arc<InstanceSignature>>,
+    resources: crate::application::Resources,
+    programs: Vec<Option<PendingProgram>>,
+    roots: BTreeSet<String>,
+    owners: BTreeMap<String, usize>,
+    jobs: Vec<ModuleViewJob>,
+    dependencies: Vec<ViewDependency>,
+    diagnostics: Vec<usize>,
 }
 
-fn resolve_module_views(world: &World, module: &mut Module, roots: &[String]) -> Result<()> {
-    let mut ready = Vec::new();
-    for name in roots {
-        let Some(pending) = module.units.get(name).and_then(Option::as_ref)
-            .and_then(|unit| unit.module_view.as_ref()) else { continue; };
-        if pending.get().is_some() {
-            publish_ready_views(world, module, &mut ready)?;
-            resolve_views(world, module, Some(name))?;
-        } else if !ready.contains(&name.as_str()) {
-            ready.push(name.as_str());
-        }
+struct ModuleViewJob {
+    members: Vec<String>,
+    result: std::sync::OnceLock<Result<ViewOutputs>>,
+}
+
+impl ModuleViews {
+    pub(crate) fn len(&self) -> usize { self.jobs.len() }
+
+    pub(crate) fn dependencies(&self) -> &[ViewDependency] { &self.dependencies }
+
+    pub(crate) fn solve(&self, worker: &crate::compiler::Worker, index: usize) {
+        self.jobs[index].result.get_or_init(|| self.solve_group(worker, index));
     }
-    publish_ready_views(world, module, &mut ready)
+
+    fn solve_group(&self, worker: &crate::compiler::Worker, index: usize) -> Result<ViewOutputs> {
+        let mut work = ViewWork::default();
+        for name in &self.jobs[index].members {
+            let unit = self.units[name].as_ref().unwrap();
+            work.functions.insert(name.clone(), &unit.view_model);
+            work.sources.insert(name.clone(), ViewSource {
+                source: &unit.source, span: unit.span, input_access: &unit.input_access,
+            });
+            for call in &unit.view_model.calls {
+                let callee = &call.function;
+                let producer = self.owners.get(callee).copied();
+                if producer == Some(index) || work.closed.contains_key(callee) { continue; }
+                let interface = if let Some(producer) = producer {
+                    let outputs = self.jobs[producer].result.get().unwrap().as_ref().map_err(Clone::clone)?;
+                    outputs.iter().find(|(name, _)| name == callee).unwrap().1.interface.clone()
+                } else {
+                    view_outputs(&self.units[callee].as_ref().unwrap().contract)
+                };
+                work.closed.insert(callee.clone(), interface);
+            }
+        }
+        work.solve(worker)
+    }
+
+    fn solve_inline(&self, world: &World, entry: &str) -> Result<()> {
+        let mut levels = vec![0; self.len()];
+        for edge in &self.dependencies {
+            levels[edge.consumer] = levels[edge.consumer].max(levels[edge.producer] + 1);
+        }
+        let mut batches = vec![Vec::new(); levels.iter().max().map_or(0, |level| level + 1)];
+        for (index, level) in levels.into_iter().enumerate() {
+            batches[level].push(index);
+        }
+        for jobs in batches {
+            crate::parallel::try_map(&world.worker, jobs, Clone::clone, |worker, index| {
+                self.solve(worker, index);
+                Ok::<_, std::convert::Infallible>(())
+            }).map_err(|error| match error {
+                crate::parallel::Error::Work(error) => match error {},
+                crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(&world.modules[entry].source().path, error),
+            })?;
+        }
+        Ok(())
+    }
 }
 
 fn publish_views(module: &mut Module, outputs: ViewOutputs) {
@@ -2244,18 +2290,18 @@ struct ResidencyExports<'a> {
     units: &'a BTreeMap<String, Unit>,
     entries: BTreeSet<String>,
     dependencies: std::collections::btree_set::IntoIter<String>,
-    output: BTreeMap<String, Vec<u8>>,
+    reachable: &'a BTreeSet<String>,
+    output: BTreeSet<String>,
 }
 
 unsafe extern "C" fn residency_export_root(context: ResidencyContext) -> ResidencyContractWork {
-    use crate::module::codec::Encode;
     let query = unsafe { &mut *context.cast::<ResidencyExports<'_>>() };
     let Some(name) = query.entries.pop_last() else {
         return ResidencyContractWork::end();
     };
     let (symbol, unit) = query.units.get_key_value(&name).unwrap();
     if unit.function.is_some() && unit.module == query.owner {
-        query.output.insert(name, unit.contract.bytes());
+        query.output.insert(name);
     }
     ResidencyContractWork::new(symbol, None)
 }
@@ -2269,17 +2315,16 @@ unsafe extern "C" fn residency_export_begin(context: ResidencyContext, work: Res
 unsafe extern "C" fn residency_export_next(
     context: ResidencyContext, _owner: *const std::ffi::c_void,
 ) -> ResidencyContractStep {
-    use crate::module::codec::Encode;
     let query = unsafe { &mut *context.cast::<ResidencyExports<'_>>() };
     let mut step = ResidencyContractStep { state: ResidencyContractState::End, work: ResidencyContractWork::end() };
     if let Some(name) = query.dependencies.next() {
         step.state = ResidencyContractState::Known;
         if let Some((symbol, unit)) = query.units.get_key_value(&name)
             && unit.function.is_some() && unit.module == query.owner
+            && query.reachable.contains(symbol)
             && !query.entries.contains(symbol)
-            && let std::collections::btree_map::Entry::Vacant(output) = query.output.entry(name)
+            && query.output.insert(name)
         {
-            output.insert(unit.contract.bytes());
             step.state = ResidencyContractState::Loaded;
             step.work = ResidencyContractWork::new(symbol, None);
         }
@@ -2288,11 +2333,11 @@ unsafe extern "C" fn residency_export_next(
 }
 
 fn export_residency_contracts(
-    owner: &str, units: &BTreeMap<String, Unit>, entries: BTreeSet<String>,
-) -> BTreeMap<String, Vec<u8>> {
+    owner: &str, units: &BTreeMap<String, Unit>, entries: BTreeSet<String>, reachable: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut query = ResidencyExports {
-        owner, units, entries, dependencies: BTreeSet::new().into_iter(),
-        output: BTreeMap::new(),
+        owner, units, entries, reachable, dependencies: BTreeSet::new().into_iter(),
+        output: BTreeSet::new(),
     };
     let host = ResidencyContractHost {
         root: residency_export_root, begin: residency_export_begin, next: residency_export_next,
@@ -2411,9 +2456,13 @@ pub(super) fn calls<F: FnMut(&mut Call)>(code: &mut [Inst], visit: &mut F) {
 pub(super) struct Finalized {
     pub functions: Vec<FunctionBody>,
     pub imports: BTreeMap<String, Vec<u8>>,
-    pub exports: BTreeMap<String, Vec<u8>>,
+    module_imports: BTreeMap<String, Contract>,
+    module_exports: BTreeMap<String, Option<Contract>>,
     pub resources: crate::application::Resources,
     unframed: BTreeSet<String>,
+    framed: BTreeSet<String>,
+    fallible: BTreeSet<String>,
+    ranges: Vec<ModuleRange>,
 }
 // The original call keeps its actual Frame binding only until the same module's
 // Dataset contract closes. No function body or resource graph is reconstructed.
@@ -2832,7 +2881,7 @@ async fn bind_range_body(
 }
 async fn bind_range_program(
     world: &World, program: &mut Program, framed: &BTreeSet<String>, fallible: &BTreeSet<String>,
-    needs_frame: bool, scopes: &BTreeMap<usize, RangeContext>,
+    needs_frame: bool, scoped: impl Fn(usize) -> bool,
 ) -> Result<()> {
     if needs_frame && program.native_frame.is_none() {
         let offset=ir::align_up(program.uniform_bytes,8);
@@ -2844,7 +2893,7 @@ async fn bind_range_program(
             registers:std::mem::take(&mut stage.registers),locals:std::mem::take(&mut stage.locals),
             code:std::mem::take(&mut stage.code),inputs:Vec::new(),outputs:Vec::new(),
         };
-        unsafe { world.call(bind_range_body(world, &mut body, framed, fallible, program.native_frame, scopes.contains_key(&index))).await }?;
+        unsafe { world.call(bind_range_body(world, &mut body, framed, fallible, program.native_frame, scoped(index))).await }?;
         stage.registers=body.registers;stage.locals=body.locals;stage.code=body.code;
         let values=match &mut stage.operation{
             Operation::CustomReduce(value)=>Some(value),
@@ -2899,18 +2948,33 @@ fn prepare_function(function: &mut FunctionBody, unframed: &BTreeSet<String>) {
     crate::optimize::value_code(&mut function.body);
 }
 
-impl crate::module::ModuleBody {
-    pub(crate) fn prepare(mut self, worker: &crate::compiler::Worker) -> std::io::Result<crate::module::ModuleCode> {
-        let unframed = &self.unframed;
-        crate::parallel::try_map(worker, &mut self.functions, |_| (), |_, function| {
-            prepare_function(function, unframed);
-            Ok::<_, std::convert::Infallible>(())
-        }).map_err(|error| match error {
-            crate::parallel::Error::Resource(error) => error,
-            crate::parallel::Error::Work(error) => match error {},
-        })?;
-        let resources = application::module_resources(&mut self.functions, self.resources);
-        Ok(crate::module::ModuleCode { functions: self.functions, resources })
+impl crate::module::ModuleCodeBuild {
+    pub(crate) unsafe fn lower(&self, worker: &crate::compiler::Worker, index: usize) -> Result<()> {
+        if index < self.functions.len() {
+            let function = unsafe { &mut *self.functions[index].get() };
+            prepare_function(function, &self.unframed);
+        } else {
+            let range = unsafe { &mut *self.ranges[index - self.functions.len()].get() };
+            let world = World::new(self.declarations.clone(), worker.clone());
+            unsafe { world.run(bind_range_program(&world, &mut range.program, &self.framed, &self.fallible,
+                range.needs_frame, |index| range.scoped.contains(&index))) }?;
+            if let Some(source) = &range.deferred_source {
+                crate::optimize::optimize(&mut range.program, worker)
+                    .map_err(|error| crate::compiler::diagnostic(source, error))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assemble(self) -> crate::module::ModuleCode {
+        let mut functions: Vec<_> = self.functions.into_iter().map(std::cell::UnsafeCell::into_inner).collect();
+        let mut resources = self.resources;
+        resources.programs = self.ranges.into_iter().map(|slot| {
+            let range = slot.into_inner();
+            (range.target, range.program)
+        }).collect();
+        let resources = application::module_resources(&mut functions, resources);
+        crate::module::ModuleCode { functions, resources }
     }
 }
 
@@ -2956,12 +3020,12 @@ async fn finalize(
         if unit.c_abi && unit.contract.frame {
             return unit.source.fail(unit.span, "B263", "C入口的实际调用闭包需要Frame；C ABI不能隐式取得执行上下文");
         }
-        if (unit.function.is_none() || owner.is_some_and(|owner| unit.module != owner))
-            && (!standalone || reachable.contains(name))
+        if owner.is_none() && unit.function.is_none() && (!standalone || reachable.contains(name))
         {
             imports.insert(name.clone(), unit.contract.bytes());
         }
     }
+    let mut range_frames = Vec::new();
     for (program, scopes, source, names) in &mut programs {
         for name in names.iter() {
             if frame.contains(name) && program.target()!=Target::Cpu {
@@ -2970,18 +3034,29 @@ async fn finalize(
             }
         }
         let needs_frame=names.iter().any(|name|frame.contains(name));
-        unsafe { world.call(bind_range_program(world, program, &frame, &fallible, needs_frame, scopes)).await }?;
+        if owner.is_some() {
+            range_frames.push(needs_frame);
+            continue;
+        }
+        unsafe { world.call(bind_range_program(world, program, &frame, &fallible, needs_frame, |index| scopes.contains_key(&index))).await }?;
         if let Some(source) = source {
             crate::optimize::optimize(program, &world.worker)
                 .map_err(|error| crate::compiler::diagnostic(source, error))?;
         }
     }
     drop(programs);
-    resources.programs = pending_programs.into_iter().map(|pending| (pending.target, pending.program)).collect();
-    units.retain(|name, _| reachable.contains(name));
-    let exports = owner.map_or_else(BTreeMap::new, |owner| export_residency_contracts(owner, &units, entries));
+    let ranges = if owner.is_some() {
+        pending_programs.into_iter().zip(range_frames).map(|(pending, needs_frame)| ModuleRange {
+            target: pending.target, program: pending.program, scoped: pending.scopes.into_keys().collect(),
+            needs_frame, deferred_source: pending.deferred_source,
+        }).collect()
+    } else {
+        resources.programs = pending_programs.into_iter().map(|pending| (pending.target, pending.program)).collect();
+        Vec::new()
+    };
+    let exports = owner.map_or_else(BTreeSet::new, |owner| export_residency_contracts(owner, &units, entries, &reachable));
     let unframed = units.iter()
-        .filter(|(name, unit)| unit.function.is_some() && !frame.contains(*name))
+        .filter(|(name, unit)| reachable.contains(*name) && unit.function.is_some() && !frame.contains(*name))
         .map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
     if let Some((body,_)) = &mut root {
         prune_frames(body, &unframed);
@@ -2990,19 +3065,27 @@ async fn finalize(
     let mut result = Finalized {
         functions: Vec::new(),
         imports,
-        exports,
+        module_imports: BTreeMap::new(),
+        module_exports: BTreeMap::new(),
         resources,
         unframed,
+        framed: frame,
+        fallible,
+        ranges,
     };
     for (name, unit) in units {
-        if let Some(mut function) = unit.function
-            && owner.is_none_or(|owner| unit.module == owner)
+        if let Some(owner) = owner
+            && (unit.function.is_none() || unit.module != owner)
         {
+            result.module_imports.insert(name, unit.contract);
+            continue;
+        }
+        if reachable.contains(&name) && let Some(mut function) = unit.function {
             function.fallible = unit.contract.fallible;
-            result.functions.push(function);
             if owner.is_some() {
-                result.exports.entry(name).or_default();
+                result.module_exports.insert(name.clone(), exports.contains(&name).then_some(unit.contract));
             }
+            result.functions.push(function);
         }
     }
     if owner.is_none() {
@@ -3042,7 +3125,7 @@ enum ModuleEntry {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct ModulePlan {
+pub(crate) struct ModulePlan {
     entry: ModuleEntry,
     query_domain: u32,
     publish: u32,
@@ -3061,15 +3144,158 @@ unsafe extern "C" {
     ) -> ModulePlan;
 }
 
-fn module_plan(definition: &crate::Definition, entry: &str, explicit: bool) -> ModulePlan {
-    unsafe { native_module_plan(
-        definition.function.signature_node(),
-        u32::from(definition.compiled.is_some()),
-        u32::from(definition.module == entry),
-        u32::from(definition.execution == crate::frontend::Requirement::Domain),
-        u32::from(definition.public),
-        u32::from(explicit),
-    ) }
+#[repr(C)]
+struct ModuleBindingSource {
+    source: crate::syntax::wire::SignatureNode,
+    compiled: u32,
+    local: u32,
+    domain: u32,
+    exported: u32,
+}
+
+impl ModuleBindingSource {
+    fn new(definition: &crate::Definition, entry: &str) -> Self {
+        Self {
+            source: definition.function.signature_node(),
+            compiled: u32::from(definition.compiled.is_some()),
+            local: u32::from(definition.module == entry),
+            domain: u32::from(definition.execution == crate::frontend::Requirement::Domain),
+            exported: u32::from(definition.public),
+        }
+    }
+
+    fn requested(self) -> ModulePlan {
+        unsafe { native_module_plan(self.source, self.compiled, self.local, self.domain, self.exported, 1) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ModuleBinding {
+    Declaration { index: u64, plan: ModulePlan },
+    Requested(usize),
+}
+
+#[repr(C)]
+struct ModuleBindingHost {
+    context: *mut c_void,
+    declaration: unsafe extern "C" fn(*const c_void, u64) -> ModuleBindingSource,
+    schedule: unsafe extern "C" fn(*mut c_void, u64, ModulePlan),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.module_load::plan_module_bindings"]
+    fn plan_module_bindings(declarations: usize, host: ModuleBindingHost);
+}
+
+struct ModuleBindingPlan<'a> {
+    declarations: &'a crate::Declarations,
+    entry: &'a str,
+    bindings: Vec<ModuleBinding>,
+}
+
+unsafe extern "C" fn module_binding_source(context: *const c_void, index: u64) -> ModuleBindingSource {
+    let planner = unsafe { &*context.cast::<ModuleBindingPlan<'_>>() };
+    let (_, definition) = unsafe { planner.declarations.functions.ordered(index) };
+    ModuleBindingSource::new(definition, planner.entry)
+}
+
+unsafe extern "C" fn add_module_binding(context: *mut c_void, index: u64, plan: ModulePlan) {
+    let planner = unsafe { &mut *context.cast::<ModuleBindingPlan<'_>>() };
+    planner.bindings.push(ModuleBinding::Declaration { index, plan });
+}
+
+pub(crate) fn module_bindings(declarations: &crate::Declarations, entry: &str, requested: usize) -> Vec<ModuleBinding> {
+    let mut plan = ModuleBindingPlan { declarations, entry, bindings: Vec::new() };
+    unsafe { plan_module_bindings(declarations.functions.len(), ModuleBindingHost {
+        context: ptr::from_mut(&mut plan).cast(),
+        declaration: module_binding_source,
+        schedule: add_module_binding,
+    }) };
+    plan.bindings.extend((0..requested).map(ModuleBinding::Requested));
+    plan.bindings
+}
+
+pub(crate) struct BoundModuleInstances {
+    instances: Vec<crate::generics::Instance>,
+    plan: ModulePlan,
+}
+
+pub(crate) struct ModuleInstanceArguments {
+    types: Vec<crate::generics::TypeArgument>,
+    values: Vec<u32>,
+}
+
+pub(crate) async fn module_instance_arguments(world: &World, index: u64) -> Result<Vec<ModuleInstanceArguments>> {
+    let (_, definition) = unsafe { world.functions.ordered(index) };
+    let function = &definition.function;
+    let mut rows = Vec::new();
+    unsafe { world.call(crate::generics::for_each_combination(world, &function.types(), &function.values(),
+        (&definition.source, function.span(), &definition.module, &definition.imports),
+        async |types, values| {
+            rows.push(ModuleInstanceArguments { types, values: values.to_vec() });
+            Ok(())
+        },
+    )).await }?;
+    Ok(rows)
+}
+
+pub(crate) async fn bind_module_instance(
+    world: &World, index: u64, input: ModuleInstanceArguments,
+) -> Result<crate::generics::Instance> {
+    let (key, definition) = unsafe { world.functions.ordered(index) };
+    unsafe { world.call(crate::generics::instantiate(world, key, definition, input.types, &input.values)).await }
+}
+
+impl BoundModuleInstances {
+    pub(crate) fn new(instances: Vec<crate::generics::Instance>, plan: ModulePlan) -> Self {
+        Self { instances, plan }
+    }
+}
+
+pub(crate) async fn bind_module_instances(
+    world: &World,
+    entry: &str,
+    imported: Option<&crate::module::Imports>,
+    requested: &[Result<crate::frontend::ExportRequest>],
+    binding: ModuleBinding,
+) -> Result<BoundModuleInstances> {
+    match binding {
+        ModuleBinding::Declaration { index, plan } => {
+            let (key, definition) = unsafe { world.functions.ordered(index) };
+            let mut instances = Vec::new();
+            unsafe { world.call(crate::generics::for_each_instance(world, key, definition,
+                |instance| instances.push(instance))).await }?;
+            Ok(BoundModuleInstances { instances, plan })
+        }
+        ModuleBinding::Requested(index) => {
+            let crate::ExportRequest { source, name, arguments } = requested[index].as_ref().map_err(Clone::clone)?;
+            let span = Span { start: 0, end: source.text.len() };
+            let (key, plan) = world.resolve(name, entry, &crate::names::Imports::EMPTY, true).unique()
+                .and_then(|key| {
+                    let plan = ModuleBindingSource::new(&world.functions[&key], entry).requested();
+                    (plan.schedule != 0).then_some((key, plan))
+                })
+                .ok_or_else(|| Diagnostic {
+                    source: source.clone(),
+                    span: Span::default(),
+                    code: "B270",
+                    message: format!("没有本模块公开导出 {name}"),
+                })?;
+            let definition = &world.functions[&key];
+            let imports = crate::names::Imports::owned(definition.imports.iter()
+                .chain(imported.into_iter().flat_map(|input| input.modules.keys()).map(String::as_str)));
+            let bindings = Arc::new(crate::generics::Bindings::default());
+            let arguments = match arguments.as_ref() {
+                Some(arguments) => Some(unsafe { world.call(bindings.arguments(world, arguments,
+                    (source, &definition.module, &imports), span)).await }?),
+                None => None,
+            };
+            let instance = unsafe { world.call(super::generics::specialize(
+                world, &key, &[], arguments.as_deref(), (source, &definition.module, &imports), span,
+            )).await }?;
+            Ok(BoundModuleInstances { instances: vec![instance], plan })
+        }
+    }
 }
 
 async fn module_instance(
@@ -3122,62 +3348,33 @@ pub(crate) async fn compile_module(
     requests: crate::ExportRequests<'_>,
     imported: Option<&crate::module::Imports>,
     interface: crate::module::ModuleInterface,
-) -> Result<(crate::module::ModuleContract, crate::module::ModuleBody)> {
+) -> Result<(crate::module::ContractBuild, crate::module::ModuleBody)> {
+    let requested = requests.map(|request| request.map(std::borrow::Cow::into_owned)).collect::<Vec<_>>();
+    let mut bindings = module_bindings(&world.declarations, entry, requested.len()).into_iter();
+    let views = unsafe { world.call(prepare_module_views(world, async || {
+        let binding = bindings.next()?;
+        Some(unsafe { world.call(bind_module_instances(world, entry, imported, &requested, binding)).await })
+    })).await }?;
+    views.solve_inline(world, entry)?;
+    unsafe { world.call(finish_module_views(world, entry, interface, views)).await }
+}
+
+pub(crate) async fn prepare_module_views(
+    world: &World,
+    mut next: impl AsyncFnMut() -> Option<Result<BoundModuleInstances>>,
+) -> Result<ModuleViews> {
     let interrupted = InterruptedUnits::default();
     let mut functions = Module::default();
     functions.interrupted_units = Some(interrupted.clone());
     let mut roots = BTreeSet::new();
     let mut prepared = Vec::new();
     let preparation = async {
-        for (key, definition) in &world.functions {
-            let plan = module_plan(definition, entry, false);
-            if plan.schedule == 0 {
-                continue;
-            }
-            let mut instances = Vec::new();
-            unsafe { world.call(crate::generics::for_each_instance(world, key, definition, |instance| instances.push(instance))).await }?;
+        while let Some(bound) = next().await {
+            let BoundModuleInstances { instances, plan } = bound?;
             for instance in instances {
                 unsafe { world.call(module_instance(world, &instance, &mut functions, &mut roots, plan)).await }?;
                 prepared.push(instance.name.clone());
             }
-        }
-        for request in requests {
-            let request = request?;
-            let crate::ExportRequest { source, name, arguments } = request.as_ref();
-            let span = Span { start: 0, end: source.text.len() };
-            let (key, plan) = world
-                .resolve(name, entry, &crate::names::Imports::EMPTY, true).unique()
-
-                .and_then(|key| {
-                    let plan = module_plan(&world.functions[&key], entry, true);
-                    (plan.schedule != 0).then_some((key, plan))
-                })
-                .ok_or_else(|| Diagnostic {
-                    source: source.clone(),
-                    span: Span::default(),
-                    code: "B270",
-                    message: format!("没有本模块公开导出 {name}"),
-                })?;
-            let d = &world.functions[&key];
-            let imports = crate::names::Imports::owned(
-                d.imports.iter().chain(imported.into_iter().flat_map(|input| input.modules.keys()).map(String::as_str)),
-            );
-            let bindings=Arc::new(crate::generics::Bindings::default());
-            let arguments=match arguments.as_ref() {
-                Some(arguments)=>Some(unsafe { world.call(bindings.arguments(world,arguments,
-                    (source,&d.module,&imports),span)).await }?),
-                None=>None,
-            };
-            let instance = unsafe { world.call(super::generics::specialize(
-                world,
-                &key,
-                &[],
-                arguments.as_deref(),
-                (source, &d.module, &imports),
-                span,
-            )).await }?;
-            unsafe { world.call(module_instance(world, &instance, &mut functions, &mut roots, plan)).await }?;
-            prepared.push(instance.name.clone());
         }
 
         Ok::<(), Diagnostic>(())
@@ -3198,18 +3395,57 @@ pub(crate) async fn compile_module(
         }
         return Err(error);
     }
-    resolve_module_views(world, &mut functions, &prepared)?;
-    let finalized = unsafe { world.call(finalize(world, functions, roots, None, Some(entry), &mut [])).await }?;
-    let contract = crate::module::ModuleContract {
-        name: entry.into(),
-        header: interface.header,
-        requirements: interface.requirements,
-        definitions: Arc::new(crate::module::ContractDefinitions::new(finalized.imports, finalized.exports)),
-    };
+    for name in &prepared {
+        if functions.units.get(name).and_then(Option::as_ref).and_then(|unit| unit.module_view.as_ref())
+            .is_some_and(|pending| pending.get().is_some()) {
+            resolve_views(world, &mut functions, Some(name))?;
+        }
+    }
+    let models = functions.units.iter().filter_map(|(name, unit)| {
+        let unit = unit.as_ref().unwrap();
+        unit.contract.view_access.is_none().then(|| (name.clone(), &unit.view_model))
+    }).collect();
+    let (components, dependencies) = view_contracts::view_components(models);
+    let jobs: Vec<_> = components.into_iter()
+        .map(|members| ModuleViewJob { members, result: std::sync::OnceLock::new() }).collect();
+    let owners: BTreeMap<_, _> = jobs.iter().enumerate().flat_map(|(index, job)|
+        job.members.iter().map(move |name| (name.clone(), index))).collect();
+    let mut seen = BTreeSet::new();
+    let diagnostics = prepared.iter().filter_map(|name| owners.get(name).copied())
+        .chain(0..jobs.len()).filter(|&index| seen.insert(index)).collect();
+    Ok(ModuleViews {
+        units: std::mem::take(&mut functions.units), signatures: std::mem::take(&mut functions.signatures),
+        resources: std::mem::take(&mut functions.resources), programs: std::mem::take(&mut functions.programs),
+        roots, owners, jobs, dependencies, diagnostics,
+    })
+}
+
+pub(crate) async fn finish_module_views(
+    world: &World,
+    entry: &str,
+    interface: crate::module::ModuleInterface,
+    views: ModuleViews,
+) -> Result<(crate::module::ContractBuild, crate::module::ModuleBody)> {
+    let ModuleViews { units, signatures, resources, programs, roots, jobs, diagnostics, .. } = views;
+    let mut module = Module { units, signatures, resources, programs, interrupted_units: None };
+    for index in diagnostics {
+        jobs[index].result.get().unwrap().as_ref().map_err(Clone::clone)?;
+    }
+    for job in jobs {
+        publish_views(&mut module, job.result.into_inner().unwrap()?);
+    }
+    let finalized = unsafe { world.call(finalize(world, module, roots, None, Some(entry), &mut [])).await }?;
+    let contract = crate::module::ContractBuild::new(
+        entry.into(), interface, finalized.imports, finalized.module_imports, finalized.module_exports,
+    );
     let body = crate::module::ModuleBody {
         functions: finalized.functions,
         resources: finalized.resources,
         unframed: finalized.unframed,
+        framed: finalized.framed,
+        fallible: finalized.fallible,
+        ranges: finalized.ranges,
+        declarations: world.declarations.clone(),
     };
     Ok((contract, body))
 }

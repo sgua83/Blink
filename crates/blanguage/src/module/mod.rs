@@ -7,7 +7,7 @@ use crate::{
     ir::FunctionBody,
     object::{self, Kind, Object},
 };
-use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::{Arc, OnceLock}};
+use std::{borrow::Cow, cell::UnsafeCell, collections::{BTreeMap, BTreeSet}, path::Path, sync::{Arc, OnceLock}};
 
 #[derive(Clone)]
 pub(crate) struct ModuleInterface {
@@ -20,21 +20,27 @@ pub(crate) struct Imported {
     pub interface: ModuleInterface,
     pub definitions: Arc<PublishedContracts>,
 }
-#[derive(Default)]
-pub(crate) struct PublishedContracts(OnceLock<Arc<ContractDefinitions>>);
+pub(crate) struct PublishedContracts {
+    pub(crate) source_unit: Option<usize>,
+    definitions: OnceLock<Arc<ContractDefinitions>>,
+}
 
 impl PublishedContracts {
     fn ready(definitions: ContractDefinitions) -> Self {
-        Self(OnceLock::from(Arc::new(definitions)))
+        Self { source_unit: None, definitions: OnceLock::from(Arc::new(definitions)) }
+    }
+
+    pub(crate) fn from_source(source_unit: usize) -> Self {
+        Self { source_unit: Some(source_unit), definitions: OnceLock::new() }
     }
 
     pub(crate) fn publish(&self, definitions: Arc<ContractDefinitions>) {
-        self.0.get_or_init(|| definitions);
+        self.definitions.get_or_init(|| definitions);
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
         // The build graph releases contract consumers after the provider finishes.
-        self.0.get().unwrap().get(name)
+        self.definitions.get().unwrap().get(name)
     }
 }
 
@@ -49,12 +55,13 @@ impl ModuleInterface {
     }
 }
 
-pub(crate) type ContractTable = OrderedDirectory<Vec<u8>>;
+pub(crate) type ContractSlot = Arc<OnceLock<Vec<u8>>>;
+pub(crate) type ContractTable = OrderedDirectory<ContractSlot>;
 
 fn contract_table<N: AsRef<str>>(entries: impl IntoIterator<Item = (N, Vec<u8>)>) -> ContractTable {
     let mut directory = Directory::default();
     for (name, bytes) in entries {
-        directory.insert(name.as_ref(), bytes);
+        directory.insert(name.as_ref(), Arc::new(OnceLock::from(bytes)));
     }
     directory.publish()
 }
@@ -70,7 +77,7 @@ impl ContractDefinitions {
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Vec<u8>> {
-        self.imports.compiled(&self.exports, name)
+        self.imports.compiled(&self.exports, name).and_then(|slot| slot.get())
     }
 
     pub(crate) fn from_object(object: &Object) -> Self {
@@ -157,10 +164,125 @@ pub(crate) struct ModuleContract {
     pub(crate) requirements: Arc<BTreeMap<String, crate::frontend::Requirement>>,
     pub(crate) definitions: Arc<ContractDefinitions>,
 }
+pub(crate) struct ContractBuild {
+    pub(crate) contract: ModuleContract,
+    encodings: Vec<ContractEncoding>,
+}
+
+struct ContractEncoding {
+    value: UnsafeCell<Option<crate::check::NativeContract>>,
+    output: ContractSlot,
+}
+
+// The build graph hands each contract input to a single encoder.
+unsafe impl Sync for ContractEncoding {}
+
+impl ContractBuild {
+    pub(crate) fn new(
+        name: String,
+        interface: ModuleInterface,
+        mut imported: BTreeMap<String, Vec<u8>>,
+        imports: BTreeMap<String, crate::check::NativeContract>,
+        exports: BTreeMap<String, Option<crate::check::NativeContract>>,
+    ) -> Self {
+        let mut import_slots = Directory::default();
+        let mut export_slots = Directory::default();
+        let mut encodings = Vec::new();
+        for (name, contract) in imports {
+            imported.remove(&name);
+            let output = Arc::new(OnceLock::new());
+            import_slots.insert(&name, output.clone());
+            encodings.push(ContractEncoding { value: UnsafeCell::new(Some(contract)), output });
+        }
+        for (name, bytes) in imported {
+            import_slots.insert(&name, Arc::new(OnceLock::from(bytes)));
+        }
+        for (name, contract) in exports {
+            let output = if let Some(contract) = contract {
+                let output = Arc::new(OnceLock::new());
+                encodings.push(ContractEncoding { value: UnsafeCell::new(Some(contract)), output: output.clone() });
+                output
+            } else {
+                Arc::new(OnceLock::from(Vec::new()))
+            };
+            export_slots.insert(&name, output);
+        }
+        Self {
+            contract: ModuleContract {
+                name, header: interface.header, requirements: interface.requirements,
+                definitions: Arc::new(ContractDefinitions { imports: import_slots.publish(), exports: export_slots.publish() }),
+            },
+            encodings,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize { self.encodings.len() }
+
+    pub(crate) unsafe fn encode(&self, index: usize) {
+        use self::codec::Encode;
+        let encoding = &self.encodings[index];
+        let value = unsafe { (&mut *encoding.value.get()).take().unwrap() };
+        encoding.output.get_or_init(|| value.bytes());
+    }
+
+    pub(crate) fn finish(&self, worker: &crate::compiler::Worker) -> std::io::Result<()> {
+        // The direct build lends these same disjoint slots to its original worker batch.
+        crate::parallel::try_map(worker, 0..self.len(), |_| (), |_, index| {
+            unsafe { self.encode(index) };
+            Ok::<_, std::convert::Infallible>(())
+        }).map_err(|error| match error {
+            crate::parallel::Error::Resource(error) => error,
+            crate::parallel::Error::Work(error) => match error {},
+        })?;
+        Ok(())
+    }
+}
+
 pub(crate) struct ModuleBody {
     pub(crate) functions: Vec<FunctionBody>,
     pub(crate) resources: Resources,
-    pub(crate) unframed: std::collections::BTreeSet<String>,
+    pub(crate) unframed: BTreeSet<String>,
+    pub(crate) framed: BTreeSet<String>,
+    pub(crate) fallible: BTreeSet<String>,
+    pub(crate) ranges: Vec<crate::check::ModuleRange>,
+    pub(crate) declarations: Arc<crate::Declarations>,
+}
+
+pub(crate) struct ModuleCodeBuild {
+    pub(crate) functions: Vec<UnsafeCell<FunctionBody>>,
+    pub(crate) ranges: Vec<UnsafeCell<crate::check::ModuleRange>>,
+    pub(crate) resources: Resources,
+    pub(crate) unframed: BTreeSet<String>,
+    pub(crate) framed: BTreeSet<String>,
+    pub(crate) fallible: BTreeSet<String>,
+    pub(crate) declarations: Arc<crate::Declarations>,
+}
+
+// Every lowering job has an exclusive code slot. The object sees them after they finish.
+unsafe impl Sync for ModuleCodeBuild {}
+
+impl ModuleBody {
+    pub(crate) fn into_build(self) -> ModuleCodeBuild {
+        ModuleCodeBuild {
+            functions: self.functions.into_iter().map(UnsafeCell::new).collect(),
+            ranges: self.ranges.into_iter().map(UnsafeCell::new).collect(),
+            resources: self.resources,
+            unframed: self.unframed, framed: self.framed, fallible: self.fallible, declarations: self.declarations,
+        }
+    }
+}
+
+impl ModuleCodeBuild {
+    pub(crate) fn len(&self) -> usize { self.functions.len() + self.ranges.len() }
+
+    pub(crate) fn prepare(&self, worker: &crate::compiler::Worker, path: &Path) -> crate::ast::Result<()> {
+        crate::parallel::try_map(worker, 0..self.len(), Clone::clone, |worker, index| unsafe { self.lower(worker, index) })
+            .map_err(|error| match error {
+                crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(path, error),
+                crate::parallel::Error::Work(error) => error,
+            })?;
+        Ok(())
+    }
 }
 
 pub(crate) struct ModuleCode {
@@ -177,7 +299,7 @@ impl ModuleContract {
             },
             functions: &code.functions,
             imports: Cow::Owned(self.definitions.imports.iter()
-                .map(|(name, contract)| (name.to_owned(), contract.clone())).collect()),
+                .map(|(name, contract)| (name.to_owned(), contract.get().unwrap().clone())).collect()),
             resources: code.resources.as_ref(),
         }.compile(worker, None).map(|(object, _)| object)
     }
@@ -232,8 +354,11 @@ impl crate::Compiler {
                 world.run(crate::check::compile_native_module(&world, &entry, requests, imported, interface))
             }?;
             drop(world);
-            let code = body.prepare(worker).map_err(|error| crate::compiler::diagnostic(path, error))?;
-            Ok(Module { compiler: worker.compiler().clone(), contract, code })
+            contract.finish(worker).map_err(|error| crate::compiler::diagnostic(path, error))?;
+            let code = body.into_build();
+            code.prepare(worker, path)?;
+            let code = code.assemble();
+            Ok(Module { compiler: worker.compiler().clone(), contract: contract.contract, code })
         })
     }
 }

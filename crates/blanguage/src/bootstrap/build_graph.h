@@ -16,8 +16,11 @@ struct GraphSource {
     cfn<GraphEdge,address,u64> edge;
 };
 struct GraphStorage {
-    address providers; address following; address waiting; address followers;
-    address ready; address counts; address captures; address contracts; address interfaces; address stages;
+    address providers;
+    address captures;
+    address contracts;
+    address interfaces;
+    address queue;
 };
 
 // The allocation starts with borrowed external identities. Provider IDs below

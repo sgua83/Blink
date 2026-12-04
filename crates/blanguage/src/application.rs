@@ -116,7 +116,7 @@ impl Unit<'_> {
             UnitKind::Application(_) => (Kind::Application { stack_bytes }, vec![symbol("main", Vec::new())]),
             UnitKind::Module { interface, requirements, exports } => (
                 Kind::Module { interface: interface.clone(), requirements: requirements.clone(), stack_bytes },
-                exports.iter().map(|(name, contract)| symbol(name, contract.clone())).collect(),
+                exports.iter().map(|(name, contract)| symbol(name, contract.get().unwrap().clone())).collect(),
             ),
         };
         symbols.extend(emitted.factory_symbols());

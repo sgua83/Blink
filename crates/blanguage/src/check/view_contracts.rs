@@ -2164,6 +2164,7 @@ fn initializations(function:&Function,state:&State,known:&States,exit_paths:Opti
 struct CallRange { first: usize, end: usize }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct CallGraph { rows: *const CallRange, callees: *const usize, count: usize }
 
 #[repr(C)]
@@ -2181,6 +2182,73 @@ struct CallWork { states: *mut CallNode, visits: *mut CallVisit, active: *mut us
 #[derive(Clone, Copy, Default)]
 struct CallReader { caller: usize, site: usize }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CallComponent { group: usize, recursive: u64 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewDependency {
+    pub(super) producer: usize,
+    pub(super) consumer: usize,
+}
+
+#[repr(C)]
+struct CallPlan { groups: usize, edges: usize }
+
+impl CallGraph {
+    fn new(rows: &[CallRange], callees: &[usize]) -> Self {
+        Self { rows: rows.as_ptr(), callees: callees.as_ptr(), count: rows.len() }
+    }
+
+    fn components(self, dependencies: &mut [ViewDependency]) -> (Vec<CallComponent>, CallPlan) {
+        unsafe extern "C" {
+            #[link_name = "bootstrap.view_call_topology::plan_call_components"]
+            fn partition(graph: CallGraph, work: CallWork, components: *mut CallComponent,
+                dependencies: *mut ViewDependency) -> CallPlan;
+        }
+        let mut states = vec![CallNode::default(); self.count];
+        let mut visits = vec![CallVisit::default(); self.count];
+        let mut active = vec![0; self.count];
+        let mut components = vec![CallComponent::default(); self.count];
+        let edges = if dependencies.is_empty() { std::ptr::null_mut() } else { dependencies.as_mut_ptr() };
+        let plan = unsafe { partition(self, CallWork {
+            states: states.as_mut_ptr(), visits: visits.as_mut_ptr(), active: active.as_mut_ptr(),
+        }, components.as_mut_ptr(), edges) };
+        (components, plan)
+    }
+}
+
+fn call_inputs(
+    functions: &BTreeMap<String, &Function>, names: &[&String], mut record_site: impl FnMut(usize),
+) -> (Vec<CallRange>, Vec<usize>) {
+    let mut callees = Vec::new();
+    let rows = functions.values().map(|function| {
+        let first = callees.len();
+        for (site, call) in function.calls.iter().enumerate() {
+            if let Ok(callee) = names.binary_search(&&call.function) {
+                callees.push(callee);
+                record_site(site);
+            }
+        }
+        CallRange { first, end: callees.len() }
+    }).collect();
+    (rows, callees)
+}
+
+pub(super) fn view_components(functions: BTreeMap<String, &Function>) -> (Vec<Vec<String>>, Vec<ViewDependency>) {
+    let names: Vec<_> = functions.keys().collect();
+    let (rows, callees) = call_inputs(&functions, &names, |_| {});
+    let mut edges = vec![ViewDependency::default(); callees.len()];
+    let (components, plan) = CallGraph::new(&rows, &callees).components(&mut edges);
+    edges.truncate(plan.edges);
+    let mut groups = vec![Vec::new(); plan.groups];
+    for ((name, _), component) in functions.into_iter().zip(components) {
+        groups[component.group].push(name);
+    }
+    (groups, edges)
+}
+
 struct ContractCalls<'a> {
     names: Vec<&'a String>,
     ranges: Vec<CallRange>,
@@ -2191,45 +2259,24 @@ struct ContractCalls<'a> {
 impl<'a> ContractCalls<'a> {
     fn new(functions: &'a BTreeMap<String, &Function>) -> Self {
         unsafe extern "C" {
-            #[link_name = "bootstrap.relation_order::recursive_call_groups"]
-            fn resolve_groups(graph: CallGraph, work: CallWork, groups: *mut usize);
-            #[link_name = "bootstrap.relation_order::index_call_readers"]
+            #[link_name = "bootstrap.view_call_topology::index_call_readers"]
             fn index_call_readers(graph: CallGraph, sites: *const usize, ranges: *mut CallRange,
                 readers: *mut CallReader);
         }
 
         let names: Vec<_> = functions.keys().collect();
-        let mut callees = Vec::new();
         let mut sites = Vec::new();
-        let rows: Vec<_> = functions.values().map(|function| {
-            let first = callees.len();
-            for (site, call) in function.calls.iter().enumerate() {
-                if let Ok(callee) = names.binary_search(&&call.function) {
-                    callees.push(callee);
-                    sites.push(site);
-                }
-            }
-            CallRange { first, end: callees.len() }
-        }).collect();
-        let count = names.len();
-        let graph = || CallGraph { rows: rows.as_ptr(), callees: callees.as_ptr(), count };
-        let mut ranges = vec![CallRange::default(); count];
+        let (rows, callees) = call_inputs(functions, &names, |site| sites.push(site));
+        let graph = CallGraph::new(&rows, &callees);
+        let mut ranges = vec![CallRange::default(); names.len()];
         let mut readers = vec![CallReader::default(); callees.len()];
-        let mut states = vec![CallNode::default(); count];
-        let mut visits = vec![CallVisit::default(); count];
-        let mut active = vec![0; count];
-        let mut groups = vec![0; count];
-        unsafe {
-            index_call_readers(graph(), sites.as_ptr(), ranges.as_mut_ptr(), readers.as_mut_ptr());
-            resolve_groups(graph(),
-                CallWork { states: states.as_mut_ptr(), visits: visits.as_mut_ptr(), active: active.as_mut_ptr() },
-                groups.as_mut_ptr());
-        }
+        unsafe { index_call_readers(graph, sites.as_ptr(), ranges.as_mut_ptr(), readers.as_mut_ptr()) };
+        let (groups, _) = graph.components(&mut []);
 
         let mut members = BTreeMap::<usize, Vec<&str>>::new();
         for (&name, group) in names.iter().zip(groups) {
-            if group != 0 {
-                members.entry(group).or_default().push(name.as_str());
+            if group.recursive != 0 {
+                members.entry(group.group).or_default().push(name.as_str());
             }
         }
         let mut recursive = BTreeMap::new();

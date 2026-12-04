@@ -6,6 +6,7 @@ import blink.windows.environment;
 extern "C" void WakeAllConditionVariable(address condition) on cpu from "KERNEL32.dll";
 
 extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
+extern "C" address realloc(address storage,u64 bytes) on cpu from "ucrtbase.dll";
 extern "C" void free(address storage) on cpu from "ucrtbase.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
 
@@ -18,7 +19,15 @@ u64 word(address data,u64 index) on cpu {
 void put_word(address data,u64 index,u64 value) on cpu {
     unsafe_position<u64>(offset(data,index*8u64))=value;
 }
-u64 take_ready(address ready,inout u64 count) on cpu {
+bool ready_before(address rows,u64 left,u64 right) on cpu {
+    let first=unsafe_position<BuildRow>(offset(rows,left*size_of<BuildRow>())).node.work;
+    let second=unsafe_position<BuildRow>(offset(rows,right*size_of<BuildRow>())).node.work;
+    let opens_source=first==BuildWork::SourceDeclarations;
+    let other_opens_source=second==BuildWork::SourceDeclarations;
+    return opens_source==other_opens_source ? left<right : !opens_source;
+}
+
+u64 take_ready(address rows,address ready,inout u64 count) on cpu {
     u64 unit=word(ready,0u64);
     count-=1u64;
     u64 last=word(ready,count);
@@ -26,9 +35,9 @@ u64 take_ready(address ready,inout u64 count) on cpu {
     u64 child=1u64;
     while (child<count) {
         u64 right=child+1u64;
-        if (right<count && word(ready,right)<word(ready,child)) { child=right; }
+        if (right<count && ready_before(rows,word(ready,right),word(ready,child))) { child=right; }
         u64 next=word(ready,child);
-        if (last<=next) { break; }
+        if (!ready_before(rows,next,last)) { break; }
         put_word(ready,hole,next);
         hole=child;
         child=hole*2u64+1u64;
@@ -37,66 +46,241 @@ u64 take_ready(address ready,inout u64 count) on cpu {
     return unit;
 }
 
-void push_ready(address ready,inout u64 count,u64 unit) on cpu {
+void push_ready(address rows,address ready,inout u64 count,u64 unit) on cpu {
     u64 hole=count;
     count+=1u64;
     while (hole>0u64) {
         u64 parent=(hole-1u64)/2u64;
         u64 next=word(ready,parent);
-        if (next<=unit) { break; }
+        if (!ready_before(rows,unit,next)) { break; }
         put_word(ready,hole,next);
         hole=parent;
     }
     put_word(ready,hole,unit);
 }
 
-void complete_unit(address ready,inout u64 count,address waiting,address followers,u64 length) on cpu {
-    u64 index=0u64;
-    while (index<length) {
-        u64 follower=word(followers,index);
-        u64 pending=word(waiting,follower)-1u64;
-        put_word(waiting,follower,pending);
-        if (pending==0u64) { push_ready(ready,count,follower); }
-        index+=1u64;
-    }
-}
-
 const u64 NO_UNIT=0xffffffffffffffffu64;
 
-// The waiting count is no longer needed once this row owns a published output.
-const u64 PUBLISHED = 0xffffffffffffffffu64;
+// Once published, this waiting count is no longer needed.
+const u64 PUBLISHED=0xffffffffffffffffu64;
 
-void retain_failure(address owner,u64 rank,address error,WorkHost host) on cpu
+struct BuildRow { BuildNode node; u64 waiting; u64 first; };
+struct BuildEdge { u64 consumer; u64 next; };
+struct WorkQueue {
+    address rows;
+    address edges;
+    address ready;
+    u64 jobs;
+    u64 capacity;
+    u64 edge_count;
+    u64 edge_capacity;
+    u64 ready_count;
+    u64 unfinished;
+};
+
+address build_row(address queue,u64 index) on cpu {
+    let rows=unsafe_position<WorkQueue>(queue).rows;
+    return offset(rows,index*size_of<BuildRow>());
+}
+
+bool reserve_build_nodes(address queue,u64 required) on cpu {
+    let capacity=unsafe_position<WorkQueue>(queue).capacity;
+    if (required<=capacity) { return true; }
+    let next=required>capacity*2u64 ? required : capacity*2u64;
+    let rows=realloc(unsafe_position<WorkQueue>(queue).rows,next*size_of<BuildRow>());
+    if (rows==address()) { return false; }
+    unsafe_position<WorkQueue>(queue).rows=rows;
+    let ready=realloc(unsafe_position<WorkQueue>(queue).ready,next*8u64);
+    if (ready==address()) { return false; }
+    unsafe_position<WorkQueue>(queue).ready=ready;
+    unsafe_position<WorkQueue>(queue).capacity=next;
+    return true;
+}
+
+extern "C" bool reserve_build_edges(address queue,u64 required) on cpu {
+    let capacity=unsafe_position<WorkQueue>(queue).edge_capacity;
+    if (required<=capacity) { return true; }
+    let next=required>capacity*2u64 ? required : capacity*2u64;
+    let edges=realloc(unsafe_position<WorkQueue>(queue).edges,next*size_of<BuildEdge>());
+    if (edges==address()) { return false; }
+    unsafe_position<WorkQueue>(queue).edges=edges;
+    unsafe_position<WorkQueue>(queue).edge_capacity=next;
+    return true;
+}
+
+extern "C" address create_build_queue(u64 jobs) on cpu {
+    let queue=malloc(size_of<WorkQueue>());
+    if (queue==address()) { return queue; }
+    unsafe_position<WorkQueue>(queue)=WorkQueue(address(),address(),address(),jobs,0u64,0u64,0u64,0u64,jobs);
+    if (!reserve_build_nodes(queue,jobs)) {
+        release_build_queue(queue);
+        return address();
+    }
+    return queue;
+}
+
+extern "C" void release_build_queue(address queue) on cpu {
+    let data=unsafe_position<WorkQueue>(queue);
+    free(data.rows);
+    free(data.edges);
+    free(data.ready);
+    free(queue);
+}
+
+extern "C" void set_build_node(address queue,u64 index,BuildNode node) on cpu {
+    unsafe_position<BuildRow>(build_row(queue,index))=BuildRow(node,0u64,NO_UNIT);
+}
+
+extern "C" void link_build_nodes(address queue,u64 producer,u64 consumer) on cpu {
+    let index=unsafe_position<WorkQueue>(queue).edge_count;
+    let edges=unsafe_position<WorkQueue>(queue).edges;
+    let row=build_row(queue,producer);
+    let target=build_row(queue,consumer);
+    unsafe_position<BuildEdge>(offset(edges,index*size_of<BuildEdge>()))=
+        BuildEdge(consumer,unsafe_position<BuildRow>(row).first);
+    unsafe_position<BuildRow>(row).first=index;
+    unsafe_position<BuildRow>(target).waiting+=1u64;
+    unsafe_position<WorkQueue>(queue).edge_count=index+1u64;
+}
+
+extern "C" void activate_build_queue(address queue) on cpu {
+    let data=unsafe_position<WorkQueue>(queue);
+    u64 count=0u64;
+    u64 index=0u64;
+    while (index<data.jobs) {
+        if (unsafe_position<BuildRow>(build_row(queue,index)).waiting==0u64) {
+            push_ready(data.rows,data.ready,count,index);
+        }
+        index+=1u64;
+    }
+    unsafe_position<WorkQueue>(queue).ready_count=count;
+}
+
+void finish_build_node(address queue,u64 index,u64 publication) on cpu {
+    let data=unsafe_position<WorkQueue>(queue);
+    u64 count=data.ready_count;
+    u64 completed=index;
+    while (completed!=NO_UNIT) {
+        let row=build_row(queue,completed);
+        u64 edge=unsafe_position<BuildRow>(row).first;
+        unsafe_position<BuildRow>(row).waiting=PUBLISHED;
+        unsafe_position<WorkQueue>(queue).unfinished-=1u64;
+        completed=NO_UNIT;
+        while (edge!=NO_UNIT) {
+            let link=unsafe_position<BuildEdge>(offset(data.edges,edge*size_of<BuildEdge>()));
+            let follower=build_row(queue,link.consumer);
+            let waiting=unsafe_position<BuildRow>(follower).waiting-1u64;
+            unsafe_position<BuildRow>(follower).waiting=waiting;
+            if (waiting==0u64) {
+                // Only the owning module's prepared contract is published by its last record.
+                if (link.consumer==publication) { completed=publication; }
+                else { push_ready(data.rows,data.ready,count,link.consumer); }
+            }
+            edge=link.next;
+        }
+    }
+    unsafe_position<WorkQueue>(queue).ready_count=count;
+}
+
+void retain_failure(address owner,u64 rank,u64 order,address error,WorkHost host) on cpu
  requires nonzero(host.move_error) requires nonzero(host.drop_error) {
     let previous=unsafe_position<WorkState>(owner).failure;
-    if (rank<previous) {
+    if (rank<previous || (rank==previous && order<unsafe_position<WorkState>(owner).failure_order)) {
         let destination=unsafe_position<WorkState>(owner).error;
         if (previous!=NO_UNIT) { host.drop_error(destination); }
         host.move_error(destination,error);
         unsafe_position<WorkState>(owner).failure=rank;
+        unsafe_position<WorkState>(owner).failure_order=order;
     } else {
         host.drop_error(error);
     }
 }
 
 bool work_pending(address owner) on cpu {
-    let counts=unsafe_position<WorkState>(owner).queue.counts;
+    let queue=unsafe_position<WorkState>(owner).queue;
     return unsafe_position<WorkState>(owner).failure==NO_UNIT
-        && unsafe_position<ScheduleCounts>(counts).unfinished!=0u64;
+        && unsafe_position<WorkQueue>(queue).unfinished!=0u64;
 }
 
-void notify_work(address owner) on cpu {
-    WakeAllConditionVariable(address_of(unsafe_position<WorkState>(owner).changed));
+void notify_work(address owner,bool was_empty) on cpu {
+    let finished=!work_pending(owner);
+    let queue=unsafe_position<WorkState>(owner).queue;
+    // A sleeping worker observed an empty ready queue under the same lock.
+    if (finished || (was_empty && unsafe_position<WorkQueue>(queue).ready_count!=0u64)) {
+        WakeAllConditionVariable(address_of(unsafe_position<WorkState>(owner).changed));
+    }
     let done=unsafe_position<WorkState>(owner).done;
-    if (done!=unsafe_handle(0u64) && !work_pending(owner)) { finish_jobserver_batch(done); }
+    if (finished && done!=unsafe_handle(0u64)) { finish_jobserver_batch(done); }
+}
+
+bool register_children(address queue,u64 contract,BuildNode parent,WorkResult result) on cpu {
+    bool emission=result.completion==WorkCompletion::PrepareEmission;
+    BuildWork primary=emission ? BuildWork::ModuleContractRecord : BuildWork::SourceCheck;
+    BuildWork secondary=emission ? BuildWork::ModuleCode : BuildWork::ModuleBinding;
+    if (result.completion==WorkCompletion::PublishInstanceInputs) { secondary=BuildWork::ModuleInstance; }
+    if (result.completion==WorkCompletion::PrepareViews) { secondary=BuildWork::ModuleView; }
+    let count=result.checks+result.children;
+    let first=unsafe_position<WorkQueue>(queue).jobs;
+    let end=first+count;
+    let edges=unsafe_position<WorkQueue>(queue).edge_count+count+result.dependency_count;
+    if (!reserve_build_nodes(queue,end) || !reserve_build_edges(queue,edges)) { return false; }
+    let rows=unsafe_position<WorkQueue>(queue).rows;
+    let ready=unsafe_position<WorkQueue>(queue).ready;
+    u64 ready_count=unsafe_position<WorkQueue>(queue).ready_count;
+    u64 index=0u64;
+    while (index<count) {
+        let child=first+index;
+        bool first_group=index<result.checks;
+        let work=first_group ? BuildNode(parent.source,primary,index,0u64)
+            : BuildNode(parent.source,secondary,index-result.checks,parent.detail);
+        set_build_node(queue,child,work);
+        link_build_nodes(queue,child,emission && !first_group ? parent.source : contract);
+        index+=1u64;
+    }
+    index=0u64;
+    while (index<result.dependency_count) {
+        let edge=unsafe_position<WorkDependency>(offset(result.dependencies,index*size_of<WorkDependency>()));
+        link_build_nodes(queue,first+edge.producer,first+edge.consumer);
+        index+=1u64;
+    }
+    index=first;
+    while (index<end) {
+        if (unsafe_position<BuildRow>(build_row(queue,index)).waiting==0u64) {
+            push_ready(rows,ready,ready_count,index);
+        }
+        index+=1u64;
+    }
+    unsafe_position<WorkQueue>(queue).ready_count=ready_count;
+    unsafe_position<WorkQueue>(queue).jobs=end;
+    unsafe_position<WorkQueue>(queue).unfinished+=count;
+    return true;
+}
+
+void finish_work_step(address owner,address queue,u64 index,BuildNode node,WorkResult result,address error,WorkHost host) on cpu
+ requires nonzero(host.move_error) requires nonzero(host.drop_error) requires nonzero(host.system_error) {
+    if (result.completion==WorkCompletion::Failed) {
+        let order=node.work==BuildWork::SourceCheck ? node.detail+1u64 : 0u64;
+        retain_failure(owner,node.source+1u64,order,error,host);
+        unsafe_position<WorkQueue>(queue).unfinished-=1u64;
+    } else {
+        let contracts=unsafe_position<WorkState>(owner).contracts;
+        if (result.checks+result.children!=0u64 && !register_children(queue,word(contracts,node.source),node,result)) {
+            host.system_error(error,8);
+            retain_failure(owner,node.source+1u64,0u64,error,host);
+        }
+        if (result.completion==WorkCompletion::BindModule || result.completion==WorkCompletion::PrepareViews
+            || (result.completion==WorkCompletion::PrepareEmission && result.checks!=0u64)) { return; }
+        let publication=node.work==BuildWork::ModuleContractRecord ? word(contracts,node.source) : NO_UNIT;
+        finish_build_node(queue,index,publication);
+    }
 }
 
 extern "C" void fail_worker_start(address owner,address error,WorkHost host) on cpu
  requires nonzero(host.move_error) requires nonzero(host.drop_error) {
     let lock=address_of(unsafe_position<WorkState>(owner).lock);
     AcquireSRWLockExclusive(lock);
-    retain_failure(owner,0u64,error,host);
-    notify_work(owner);
+    retain_failure(owner,0u64,0u64,error,host);
+    notify_work(owner,false);
     ReleaseSRWLockExclusive(lock);
 }
 
@@ -112,11 +296,11 @@ extern "C" void run_worker(address owner,address context,address error,handle se
 
     AcquireSRWLockExclusive(lock);
     while (work_pending(owner)) {
-        if (unsafe_position<ScheduleCounts>(queue.counts).ready==0u64) {
+        if (unsafe_position<WorkQueue>(queue).ready_count==0u64) {
             if (SleepConditionVariableSRW(changed,lock,INFINITE,0)==0) {
                 host.system_error(error,GetLastError());
-                retain_failure(owner,0u64,error,host);
-                notify_work(owner);
+                retain_failure(owner,0u64,0u64,error,host);
+                notify_work(owner,false);
             }
             continue;
         }
@@ -126,32 +310,28 @@ extern "C" void run_worker(address owner,address context,address error,handle se
             AcquireSRWLockExclusive(lock);
             if (permit.status!=0) {
                 host.system_error(error,permit.status);
-                retain_failure(owner,0u64,error,host);
-                notify_work(owner);
+                retain_failure(owner,0u64,0u64,error,host);
+                notify_work(owner,false);
                 break;
             }
             if (permit.acquired==0) { break; }
-            if (!work_pending(owner) || unsafe_position<ScheduleCounts>(queue.counts).ready==0u64) {
+            if (!work_pending(owner) || unsafe_position<WorkQueue>(queue).ready_count==0u64) {
                 release_jobserver_permit(semaphore);
                 continue;
             }
         }
-        let index=take_ready(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready);
+        let ready=unsafe_position<WorkQueue>(queue).ready;
+        let rows=unsafe_position<WorkQueue>(queue).rows;
+        let index=take_ready(rows,ready,unsafe_position<WorkQueue>(queue).ready_count);
+        let node=unsafe_position<BuildRow>(build_row(queue,index)).node;
+        let output=index<unsafe_position<WorkState>(owner).initial_jobs ? offset(outputs,index*stride) : address();
         ReleaseSRWLockExclusive(lock);
-        // The host Worker takes this acquired permit and returns it when its work ends.
-        let success=host.execute(context,index,outputs,offset(outputs,index*stride),error,semaphore);
+        // The host Worker owns the acquired permit through its call.
+        let result=host.execute(context,index,node,outputs,output,error,semaphore);
         AcquireSRWLockExclusive(lock);
-        unsafe_position<ScheduleCounts>(queue.counts).unfinished-=1u64;
-        if (success!=0) {
-            put_word(queue.waiting,index,PUBLISHED);
-            let following=unsafe_position<UnitRange>(offset(queue.following,index*size_of<UnitRange>()));
-            complete_unit(queue.ready,unsafe_position<ScheduleCounts>(queue.counts).ready,queue.waiting,
-                offset(queue.followers,following.start*8u64),following.count);
-        } else {
-            u64 unit=index<queue.units ? index : word(queue.stages,index-queue.units);
-            retain_failure(owner,unit+1u64,error,host);
-        }
-        notify_work(owner);
+        let was_empty=unsafe_position<WorkQueue>(queue).ready_count==0u64;
+        finish_work_step(owner,queue,index,node,result,error,host);
+        notify_work(owner,was_empty);
     }
     ReleaseSRWLockExclusive(lock);
 }
@@ -162,7 +342,7 @@ extern "C" u32 finish_work(address owner,u64 units,u64 jobs,cfn<void,address> dr
     bool failed=state.failure!=NO_UNIT;
     u64 index=failed ? 0u64 : units;
     while (index<jobs) {
-        if (word(state.queue.waiting,index)==PUBLISHED) {
+        if (unsafe_position<BuildRow>(build_row(state.queue,index)).waiting==PUBLISHED) {
             drop_output(offset(state.outputs,index*state.stride));
         }
         index+=1u64;
