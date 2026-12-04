@@ -525,7 +525,9 @@ impl TaskCompletionOutput {
     }
 }
 mod task_parameters;
-pub(in crate::check) use task_parameters::{task_argument_slots, task_completion_parameters};
+pub(in crate::check) use task_parameters::{
+    merge_task_wait_outputs, task_argument_slots, task_completion_parameters, task_return_index,
+};
 
 pub(super) async fn check(world: &World, instance: &crate::generics::Instance) -> Result<()> {
     let mut functions = unsafe { world.call(declaration(world, instance, Module::default(), ViewDemand::Caller)).await }?;
@@ -1312,12 +1314,13 @@ impl Builder<'_> {
                 };
                 let result = completion.result;
                 completion_sources.push((source.clone(),forwarded.and_then(|(_,identity)|identity)));
-                let layout=self.task_wait_output_layout(&result,&source,span)?.task_completion_storage().ok_or_else(||Diagnostic{
+                let (layout,task_components)=self.task_wait_output_layout(&result,&source,span)?;
+                let layout=layout.task_completion_storage().ok_or_else(||Diagnostic{
                     source:self.scope.source().clone(),span,code:"B224",message:"任务完成布局过大".into(),
                 })?;
                 let storage=if let Some((address,identity))=forwarded {
                     if let Some(identity)=identity {
-                        for component in 0..result.components.len()+result.task_components().len() {
+                        for component in 0..result.components.len()+task_components.len() {
                             completion_inputs.insert(ValueIdentity::TaskCompletion(output,component),
                                 bounds::Proof::default().with_identity(ValueIdentity::TaskCompletion(identity,component)));
                         }

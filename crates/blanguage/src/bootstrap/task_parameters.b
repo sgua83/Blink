@@ -1,5 +1,6 @@
 module bootstrap.task_parameters;
 import bootstrap.names;
+import bootstrap.proof_facts;
 
 struct Walk {
     address root; usize input; usize argument;
@@ -129,4 +130,59 @@ extern "C" usize task_components(address root,address output,ComponentHost host)
         index+=1u64;
     }
     return unique;
+}
+
+struct WaitWordCell { OrderedNode node; WaitWord word; };
+
+extern "C" i32 compare_wait_words(address left,address right) on cpu {
+    let a=unsafe_position<WaitWord>(left);
+    let b=unsafe_position<WaitWord>(right);
+    if (a.offset!=b.offset) { return a.offset<b.offset ? i32(-1) : i32(1); }
+    return i32(a.scalar)-i32(b.scalar);
+}
+
+extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.append) {
+    WaitExtent extent=original;
+    OrderedTree words=OrderedTree(address(),0u64,0u64,0u64);
+    let tree=address_of(words);
+    let stride=size_of<WaitWordCell>();
+    while (true) {
+        let input=host.next(inputs);
+        if (input.type==address()) { break; }
+        extent.size=max(extent.size,input.offset+input.extent.size);
+        extent.alignment=max(extent.alignment,input.extent.alignment);
+        usize component=0u64;
+        while (component<input.components) {
+            let relative=host.word(input.type,component);
+            let word=WaitWord(input.offset+relative.offset,relative.scalar);
+            let found=ordered_tree_seek(tree,stride,address_of(word),c_function(compare_wait_words));
+            if (found.entry==address()) {
+                let entry=ordered_tree_insert_slot(tree,stride,found.parent,found.order);
+                unsafe_position<WaitWord>(entry)=word;
+            }
+            component+=1u64;
+        }
+    }
+    FactCursor cursor=ordered_tree_cursor(tree,stride);
+    address entry=ordered_tree_step(tree,stride,address_of(cursor),0);
+    while (entry!=address()) {
+        host.append(output,unsafe_position<WaitWord>(entry));
+        entry=ordered_tree_step(tree,stride,address_of(cursor),0);
+    }
+    fact_tree_clear(tree);
+    return extent;
+}
+
+extern "C" usize task_return_index(address components,usize count,usize component) on cpu {
+    usize first=0u64;
+    usize end=count;
+    while (first<end) {
+        let middle=first+(end-first)/2u64;
+        let value=unsafe_position<usize>(component_slot(components,middle));
+        if (value==component) { return middle; }
+        if (value<component) { first=middle+1u64; }
+        else { end=middle; }
+    }
+    return count;
 }

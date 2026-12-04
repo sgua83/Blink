@@ -1,4 +1,5 @@
-use crate::ir::{CallArgument, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
+use crate::ir::{CallArgument, Scalar, Ty, properties::{FIELD_HOST, FieldHost, TaskSlots, grow_task_slots, task_component_word}};
+use crate::check::view::TaskInputCompletion;
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
@@ -108,4 +109,57 @@ pub(in crate::check) fn task_argument_slots(argument: &CallArgument) -> (usize, 
         CallArgument::Value { ty, .. } => (ty.components.len(), Some(ty)),
         CallArgument::Reference { .. } => (2, None),
     }
+}
+
+#[repr(C)]
+struct WaitExtent { size: u32, alignment: u32 }
+#[repr(C)]
+struct WaitInput { ty: *const Ty, components: usize, offset: u32, extent: WaitExtent }
+#[repr(C)]
+struct WaitWord { offset: u32, scalar: Scalar }
+#[repr(C)]
+struct WaitHost {
+    next: unsafe extern "C" fn(*mut c_void) -> WaitInput,
+    word: unsafe extern "C" fn(*const Ty, usize) -> WaitWord,
+    append: unsafe extern "C" fn(*mut Ty, WaitWord),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::merge_wait_layout"]
+    fn merge_wait_layout(inputs: *mut c_void, output: *mut Ty, extent: WaitExtent, host: WaitHost) -> WaitExtent;
+    #[link_name = "bootstrap.task_parameters::task_return_index"]
+    fn b_task_return_index(components: *const usize, count: usize, component: usize) -> usize;
+}
+
+pub(in crate::check) fn merge_task_wait_outputs<'a, I>(layout: &mut Ty, mut inputs: I)
+where
+    I: Iterator<Item = &'a TaskInputCompletion>,
+{
+    unsafe extern "C" fn next<'a, I: Iterator<Item = &'a TaskInputCompletion>>(inputs: *mut c_void) -> WaitInput {
+        let inputs = unsafe { &mut *inputs.cast::<I>() };
+        match inputs.next() {
+            Some(value) => WaitInput {
+                ty: &value.layout, components: value.layout.components.len(), offset: value.offset,
+                extent: WaitExtent { size: value.layout.size, alignment: value.layout.align },
+            },
+            None => WaitInput { ty: ptr::null(), components: 0, offset: 0, extent: WaitExtent { size: 0, alignment: 0 } },
+        }
+    }
+    unsafe extern "C" fn word(input: *const Ty, index: usize) -> WaitWord {
+        let (scalar, offset) = unsafe { &*input }.components[index];
+        WaitWord { offset, scalar }
+    }
+    unsafe extern "C" fn append(output: *mut Ty, word: WaitWord) {
+        unsafe { &mut *output }.components.push((word.scalar, word.offset));
+    }
+    let extent = WaitExtent { size: layout.size, alignment: layout.align };
+    let host = WaitHost { next: next::<I>, word, append };
+    let combined = unsafe { merge_wait_layout(ptr::from_mut(&mut inputs).cast(), layout, extent, host) };
+    layout.size = combined.size;
+    layout.align = combined.alignment;
+}
+
+pub(in crate::check) fn task_return_index(components: &[usize], component: usize) -> Option<usize> {
+    let result = unsafe { b_task_return_index(components.as_ptr(), components.len(), component) };
+    (result < components.len()).then_some(result)
 }

@@ -30,3 +30,15 @@ struct ComponentHost {
 extern "C" usize task_components(address root,address output,ComponentHost host) on cpu
     requires nonzero(host.fields.types.inspect) requires nonzero(host.fields.types.child)
     requires nonzero(host.fields.part) requires nonzero(host.word) requires nonzero(host.grow);
+
+struct WaitExtent { u32 size; u32 alignment; };
+struct WaitInput { address type; usize components; u32 offset; WaitExtent extent; };
+struct WaitWord { u32 offset; u8 scalar; };
+struct WaitHost {
+    cfn<WaitInput,address> next;
+    cfn<WaitWord,address,usize> word;
+    cfn<void,address,WaitWord> append;
+};
+extern "C" WaitExtent merge_wait_layout(address inputs,address output,WaitExtent original,WaitHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.word) requires nonzero(host.append);
+extern "C" usize task_return_index(address components,usize count,usize component) on cpu;

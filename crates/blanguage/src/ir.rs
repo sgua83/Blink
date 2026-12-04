@@ -218,7 +218,10 @@ impl Ty {
     }
     #[cfg(feature = "compiler")]
     pub(crate) fn task_wait_layout(&self) -> Option<Self> {
-        let sources=self.task_components().len();
+        self.task_wait_layout_for_sources(self.task_components().len())
+    }
+    #[cfg(feature = "compiler")]
+    pub(crate) fn task_wait_layout_for_sources(&self, sources: usize) -> Option<Self> {
         let size=unsafe { task_wait_size(self.size, self.align, sources) };
         let size=u32::try_from(size).ok()?;
         let mut ty=self.clone();

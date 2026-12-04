@@ -2852,10 +2852,11 @@ impl Builder<'_> {
                 None=>self.view_model.calls[call].arguments[&ValueIdentity::Register(completion.input()+formal_frame)].view_borrow(0),
             };
             let result = completion.result;
-            let layout=self.task_wait_output_layout(&result,&task,span)?.task_completion_storage().ok_or_else(&overflow)?;
+            let (layout,task_components)=self.task_wait_output_layout(&result,&task,span)?;
+            let layout=layout.task_completion_storage().ok_or_else(&overflow)?;
             let offset = work_output.append_field_layout(&layout).ok_or_else(&overflow)?;
             let input=first_completion+2*completions.len();
-            for (part,_) in result.task_components().into_iter().enumerate() {
+            for part in 0..task_components.len() {
                 let slot=result.components.len()+part;
                 let (_,word)=layout.components[3+slot];
                 let (payload,_)=layout.task_completion_payload();
@@ -3045,22 +3046,20 @@ impl Builder<'_> {
         Ok(Value{ty:packet,regs:registers,proof:bounds::Proof::default(),uniform:false,literal:false,constant:None})
     }
 
-    pub(super) fn task_wait_output_layout(&self,result:&Ty,sources:&view::Borrow,span:Span)->Result<Ty> {
-        let mut layout=result.task_wait_layout().ok_or_else(||Diagnostic{
+    pub(super) fn task_wait_output_layout(&self,result:&Ty,sources:&view::Borrow,span:Span)->Result<(Ty,Vec<usize>)> {
+        let task_components=result.task_components();
+        let mut layout=result.task_wait_layout_for_sources(task_components.len()).ok_or_else(||Diagnostic{
             source:self.scope.source().clone(),span,code:"B224",message:"任务结果布局过大".into(),
         })?;
-        let mut words=BTreeSet::new();
-        for (source,when) in sources.sources.entries() {
+        let inputs=sources.sources.entries().filter_map(|(source,when)| {
             if self.path.overlaps(&when) && let view::Source::Task{completions,..}=source {
-                for input in completions {
-                    layout.size=layout.size.max(input.offset+input.layout.size);
-                    layout.align=layout.align.max(input.layout.align);
-                    words.extend(input.layout.components.iter().map(|&(scalar,word)|(input.offset+word,scalar)));
-                }
+                Some(completions.iter())
+            } else {
+                None
             }
-        }
-        layout.components.extend(words.into_iter().map(|(word,scalar)|(scalar,word)));
-        Ok(layout)
+        }).flatten();
+        native_function::merge_task_wait_outputs(&mut layout,inputs);
+        Ok((layout,task_components))
     }
 
     pub(super) async fn complete_task_input_slots(&mut self,completions:&[view::TaskInputCompletion],
@@ -3100,8 +3099,8 @@ impl Builder<'_> {
         owner.ty=Ty::scalar(Scalar::U64);
         let completion=self.task_completion_destination(owner.regs[0],&result,&sources);
         let identity=completion.and_then(|(_,identity)|identity);
-        let layout=self.task_wait_output_layout(&result,&sources,span)?;
-        let returned_words=result.components.len()+result.task_components().len();
+        let (layout,task_components)=self.task_wait_output_layout(&result,&sources,span)?;
+        let returned_words=result.components.len()+task_components.len();
         let storage_layout=layout.task_completion_storage().ok_or_else(||Diagnostic {
             source:self.scope.source().clone(),span,code:"B224",message:"任务完成布局过大".into(),
         })?;
@@ -3149,7 +3148,6 @@ impl Builder<'_> {
                 dst
             }).collect::<Vec<_>>();
             let origins=regs.split_off(result.components.len());
-            let origins=result.task_components().into_iter().zip(origins.into_iter().enumerate()).collect::<BTreeMap<_,_>>();
             let returned=regs.iter().enumerate().map(|(component,reg)|Some(match identity {
                 Some(identity)=>ValueIdentity::TaskCompletion(identity,component),
                 None=>ValueIdentity::Register(*reg),
@@ -3166,10 +3164,12 @@ impl Builder<'_> {
                     bounds::origin_store::OriginList::from([ValueIdentity::Register(*reg),ValueIdentity::TaskCompletion(identity,component)])).collect();
             }
             for component in view_contracts::components(&result){
-                let source=identity.zip(origins.get(&component)).map(|(input,(slot,_))|
+                let slot=native_function::task_return_index(&task_components,component);
+                let source=identity.zip(slot).map(|(input,slot)|
                     ValueIdentity::TaskCompletion(input,result.components.len()+slot));
                 let borrow=sources.task_projection(view::TaskProjection::Returned(component,source));
-                let borrow=if let Some(&(_,origin))=origins.get(&component) {
+                let borrow=if let Some(slot)=slot {
+                    let origin=origins[slot];
                     builder.bind_work_task_return_sources(&borrow,component,origin,0,&|builder,word| {
                         if let Some((address,payload))=completion {
                             let marker=builder.reg(Scalar::U32);
