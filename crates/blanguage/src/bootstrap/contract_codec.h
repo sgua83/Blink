@@ -2,7 +2,6 @@ module bootstrap.contract_codec;
 import codec.value_format;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
-import bootstrap.condition_index;
 
 import codec.scalar_ranges;
 import bootstrap.scalar_fold;
@@ -518,17 +517,6 @@ extern "C" ReadStatus numeric_read_fact(Bytes input,inout u64 position,address o
 
 extern "C" void numeric_write_ranges(address intervals,u64 count,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
 extern "C" ReadStatus numeric_read_ranges(Bytes input,inout u64 position,address output) on cpu;
-
-struct ConditionOrderRoots { address when_false; address when_true; };
-extern "C" bool equal_condition_structure(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
-extern "C" i32 compare_proof_condition(ConditionOrderRoots left, ConditionOrderRoots right) on cpu;
-extern "C" i32 compare_clause_order(address left, address right) on cpu;
-extern "C" bool equal_relation_paths(ConditionOrderRoots left, ConditionOrderRoots right, cfn<address,address> negate) on cpu
- requires nonzero(negate);
-extern "C" i32 compare_relation_path_order(ConditionOrderRoots left, ConditionOrderRoots right, cfn<address,address> negate) on cpu
- requires nonzero(negate);
-
-
 
 extern "C" void contract_write_requirement(address key,address condition,address output,cfn<void,address,address> key_write,cfn<void,address,address> condition_write,cfn<void,address,address,u64> append) on cpu requires nonzero(key_write) requires nonzero(condition_write) requires nonzero(append);
 

@@ -196,7 +196,7 @@ struct OutputClauseSpan {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::rename_output_clauses"]
+    #[link_name = "bootstrap.condition_slots::rename_output_clauses"]
     fn rename_output_clauses(output: *mut Clause, roots: OutputClauseSpan, bindings: &OutputBindings);
     #[link_name = "bootstrap.condition_slots::rename_condition_slots"]
     fn rename_condition_slots(output: &mut ConditionSlots, original: &ConditionSlots, bindings: &OutputBindings);

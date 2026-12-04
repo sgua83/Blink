@@ -5,7 +5,6 @@ import bootstrap.condition_evaluation;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
 import bootstrap.scalar_fold;
-import bootstrap.condition_graph;
 import bootstrap.condition_slots;
 import bootstrap.value_conditions;
 import codec.builtin_type;
@@ -64,7 +63,7 @@ extern "C" void arithmetic_index_domains(address context,u32 operation,Arithmeti
   arithmetic_index_project(context,0,0,host.select,host.next,host.emit);arithmetic_index_project(context,1,0,host.select,host.next,host.emit);return;
  }
  if(operation==4||operation==3){
-  IndexBounds right=host.bounds(context,1);if(right.lower==0u64){return;}
+  BitRange right=host.bounds(context,1);if(right.lower==0u64){return;}
   u32 strict=operation==3&&host.nonzero(context,0)!=0&&right.lower>1u64 ? 1 : 0;
   arithmetic_index_project(context,0,strict,host.select,host.next,host.emit);
   if(operation==4){arithmetic_index_project(context,1,1,host.select,host.next,host.emit);}return;
@@ -74,7 +73,7 @@ extern "C" void arithmetic_index_domains(address context,u32 operation,Arithmeti
   arithmetic_index_project(context,0,strict,host.select,host.next,host.emit);return;
  }
  if(operation!=0&&operation!=1){return;}
- IndexBounds left=host.bounds(context,0);IndexBounds right=host.bounds(context,1);IndexConstant second=host.constant(context,1);
+ BitRange left=host.bounds(context,0);BitRange right=host.bounds(context,1);IndexConstant second=host.constant(context,1);
  if(operation==1){
   if(second.present!=0&&left.lower>=second.bits){arithmetic_index_project(context,0,second.bits!=0u64 ? 1 : 0,host.select,host.next,host.emit);}
   if(left.lower<right.upper){return;}
@@ -202,11 +201,11 @@ void comparison_constraint_ends(address facts,ComparisonSource left,ComparisonSo
     }
 }
 
-BitRange comparison_range_at(Span spans,u64 index) on cpu {
-    return proof_range_record(spans.data,index);
+BitRange comparison_range_at(RangeRecords spans,u64 index) on cpu {
+    return proof_range_record(spans.records,index);
 }
 
-bool comparison_overlaps(Span left,Span right,u64 mask) on cpu {
+bool comparison_overlaps(RangeRecords left,RangeRecords right,u64 mask) on cpu {
     u64 a=0u64;
     u64 b=0u64;
     while(a<left.count&&b<right.count){
@@ -220,7 +219,7 @@ bool comparison_overlaps(Span left,Span right,u64 mask) on cpu {
     return false;
 }
 
-u64 comparison_right_max(Span ranges,BitRange first,u64 mask) on cpu {
+u64 comparison_right_max(RangeRecords ranges,BitRange first,u64 mask) on cpu {
     u64 accepted=0u64;
     u64 end=ranges.count;
     u64 upper=first.upper;
@@ -321,7 +320,7 @@ ComparisonCases comparison_case_order(address no,address yes,u32 operation) on c
     return operation==u32(ComparisonKind::NotEqual) ? ComparisonCases(yes,no) : ComparisonCases(no,yes);
 }
 
-BitRange comparison_hull(Span ranges) on cpu {
+BitRange comparison_hull(RangeRecords ranges) on cpu {
     return BitRange(comparison_range_at(ranges,0u64).lower,comparison_range_at(ranges,ranges.count-1u64).upper);
 }
 
@@ -460,7 +459,7 @@ bool same_origin(IdentityRecords left,IdentityRecords right) on cpu {
 }
 
 ComparisonRanges comparison_ranges(address id,address domains,address records,usize count) on cpu {
-    return ComparisonRanges(ComparisonSource(id,domains),Span(records,count));
+    return ComparisonRanges(ComparisonSource(id,domains),RangeRecords(records,count));
 }
 
 struct ComparisonInput {
@@ -851,6 +850,62 @@ extern "C" void call_fact(address context,FactView fact,FactProjectionHost host)
   if(address_bits(left.identity)!=0){call_fact_domains(context,host,left,left.identity,fact,2,common);}
   if(address_bits(right.identity)!=0){call_fact_domains(context,host,right,right.identity,fact,2,common);}
   host.commit(context);
+ }
+}
+
+extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
+ requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
+ requires nonzero(host.range) requires nonzero(host.sum) {
+ u64 margin=u64(strict);
+ IndexFields index=host.next(context,0);
+ while(index.present!=0) {
+  if((index.kind==1||index.kind==2||index.kind==3)&&host.resource(context,index)!=0){return 1;}
+  if(index.distance>=margin) {
+   if(index.kind==9&&host.origin(context,1,index.first)!=0){return 1;}
+   if(index.kind==11&&(host.sum(context,index.first,index.second)!=0||host.sum(context,index.second,index.first)!=0)){return 1;}
+  }
+  index=host.next(context,0);
+ }
+ IndexFields length=host.next(context,1);
+ while(length.present!=0) {
+  if(length.kind==12) {
+   if(length.distance>=margin&&(host.origin(context,0,length.first)!=0
+    ||host.range(context,IndexOutput::Offset,length,0,u32(length.distance-margin))!=0)){return 1;}
+   u32 minimum=length.distance>=margin?0:1;
+   if(host.range(context,IndexOutput::Upper,length,minimum,4294967295)!=0){return 1;}
+  }
+  length=host.next(context,1);
+ }
+ return 0;
+}
+
+
+extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofCallHost host) on cpu
+ requires nonzero(host.begin) requires nonzero(host.input) requires nonzero(host.merge_input) requires nonzero(host.keep_origin)
+ requires nonzero(host.domain) requires nonzero(host.direct) requires nonzero(host.common) requires nonzero(host.derived) {
+ usize component=0u64;
+ while(component<widths.origins||component<widths.domains) {
+  bool has_origins=component<widths.origins;
+  bool has_domains=component<widths.domains;
+  host.begin(context,component,has_origins?1:0,(has_origins||has_domains)?1:0);
+  if(has_origins) {
+   CallFactInput input=host.input(context);
+   while(input.original!=address()||input.identity!=address()) {
+    if(input.original!=address()){host.merge_input(context,input.original);}
+    else{host.keep_origin(context,input.identity);}
+    input=host.input(context);
+   }
+  }
+  if(has_domains) {
+   ProofCallDomain next=host.domain(context);
+   while(next.original!=address()) {
+    if(next.kind==1){host.common(context,next.original);}
+    else if(next.kind==2){host.derived(context,next.original);}
+    else{host.direct(context,next.original);}
+    next=host.domain(context);
+   }
+  }
+  component+=1u64;
  }
 }
 

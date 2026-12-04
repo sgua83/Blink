@@ -571,3 +571,144 @@ extern "C" u32 clause_input_identities(address owner,address context,u32 nested_
         }
     }
 }
+
+struct PostorderFrame { address source; u32 expanded; };
+
+address stack_slot(address records,u64 index,u64 stride) on cpu {
+    return unsafe_address(address_bits(records)+index*stride);
+}
+
+extern "C" void grow_traversal_stack(inout TraversalStack stack,u64 stride) on cpu
+    requires nonzero(stride) {
+    u64 limit=9223372036854775807u64/stride;
+    if(stack.length==limit){abort();}
+    u64 capacity=stack.capacity==0u64?4u64:stack.length+min(stack.length,limit-stack.length);
+    address records=stack.capacity==0u64
+        ? HeapAlloc(GetProcessHeap(),0,capacity*stride)
+        : HeapReAlloc(GetProcessHeap(),0,stack.records,capacity*stride);
+    if(records==address()){abort();}
+    stack.records=records;
+    stack.capacity=capacity;
+}
+
+void push_postorder_frame(inout TraversalStack stack,PostorderFrame frame) on cpu {
+    u64 stride=size_of<PostorderFrame>();
+    if(stack.length==stack.capacity){grow_traversal_stack(stack,stride);}
+    unsafe_position<PostorderFrame>(stack_slot(stack.records,stack.length,stride))=frame;
+    stack.length+=1u64;
+}
+
+extern "C" void clause_postorder_push(inout TraversalStack stack,address root) on cpu {
+    push_postorder_frame(stack,PostorderFrame(root,0));
+}
+
+extern "C" void clause_postorder_start(inout TraversalStack stack,address context,cfn<address,address> next) on cpu
+    requires nonzero(next) {
+    address root=next(context);
+    while(root!=address()){
+        clause_postorder_push(stack,root);
+        root=next(context);
+    }
+    u64 left=0u64;
+    u64 right=stack.length;
+    while(left<right){
+        right-=1u64;
+        if(left==right){break;}
+        address first=stack_slot(stack.records,left,size_of<PostorderFrame>());
+        address last=stack_slot(stack.records,right,size_of<PostorderFrame>());
+        PostorderFrame saved=unsafe_position<PostorderFrame>(first);
+        unsafe_position<PostorderFrame>(first)=unsafe_position<PostorderFrame>(last);
+        unsafe_position<PostorderFrame>(last)=saved;
+        left+=1u64;
+    }
+}
+
+extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
+    cfn<u32,address,address> completed) on cpu requires nonzero(completed) {
+    while(stack.length!=0u64){
+        stack.length-=1u64;
+        PostorderFrame frame=unsafe_position<PostorderFrame>(stack_slot(stack.records,stack.length,size_of<PostorderFrame>()));
+        // Descendants finish before this frame and cannot visit their ancestor.
+        if(frame.expanded!=0){return frame.source;}
+        if(completed(context,frame.source)!=0){continue;}
+        SourceNode source=clause_source(frame.source);
+        if(source.kind<2){return frame.source;}
+        address right=source.kind==4&&source.truth==0 ? source.no : source.right;
+        push_postorder_frame(stack,PostorderFrame(frame.source,1));
+        clause_postorder_push(stack,right);
+        clause_postorder_push(stack,source.left);
+    }
+    return address();
+}
+
+extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu {
+    address records=stack.records;
+    if(records!=address()){HeapFree(GetProcessHeap(),0,records);}
+}
+
+address condition_slot_at(address owner,usize index) on cpu {
+    return unsafe_address(address_bits(unsafe_position<OrderedTree>(owner).records)+index*size_of<address>());
+}
+
+extern "C" address condition_slots_take(address owner,usize index) on cpu {
+    address slot=condition_slot_at(owner,index);
+    address previous=unsafe_position<address>(slot);
+    unsafe_position<address>(slot)=address();
+    return previous;
+}
+
+void release_condition_slot(address owner,usize index) on cpu {
+    address previous=condition_slots_take(owner,index);
+    if(previous!=address()){clause_release(previous);}
+}
+
+extern "C" void condition_slots_push(address owner,address payload) on cpu {
+    address slot=ordered_tree_prepare(owner,size_of<address>());
+    unsafe_position<address>(slot)=payload;
+    unsafe_position<OrderedTree>(owner).count+=1u64;
+}
+
+extern "C" void condition_slots_resize(address owner,usize width) on cpu {
+    while(unsafe_position<OrderedTree>(owner).count>width){
+        unsafe_position<OrderedTree>(owner).count-=1u64;
+        release_condition_slot(owner,unsafe_position<OrderedTree>(owner).count);
+    }
+    while(unsafe_position<OrderedTree>(owner).count<width){
+        condition_slots_push(owner,address());
+    }
+}
+
+extern "C" void condition_slots_clear(address owner) on cpu {
+    condition_slots_resize(owner,0u64);
+    fact_tree_clear(owner);
+}
+
+extern "C" void condition_slots_copy(address original,address result) on cpu {
+    ordered_tree_copy(original,result,size_of<address>());
+    usize index=0u64;
+    while(index<unsafe_position<OrderedTree>(result).count){
+        address payload=unsafe_position<address>(condition_slot_at(result,index));
+        if(payload!=address()){clause_retain(payload);}
+        index+=1u64;
+    }
+}
+
+extern "C" void condition_slots_set(address owner,usize index,address payload) on cpu {
+    release_condition_slot(owner,index);
+    unsafe_position<address>(condition_slot_at(owner,index))=payload;
+}
+
+extern "C" void condition_slots_replace_field(address output,usize index,address original,usize source) on cpu {
+    address payload=address();
+    if(original!=address() && source<unsafe_position<OrderedTree>(original).count){
+        payload=unsafe_position<address>(condition_slot_at(original,source));
+        if(payload!=address()){clause_retain(payload);}
+    }
+    condition_slots_set(output,index,payload);
+}
+
+extern "C" void condition_slots_move_field(address output,usize index,address original,usize source) on cpu {
+    address payload=address();
+    if(source<unsafe_position<OrderedTree>(original).count){payload=condition_slots_take(original,source);}
+    condition_slots_set(output,index,payload);
+}

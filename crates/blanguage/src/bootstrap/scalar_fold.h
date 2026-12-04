@@ -14,6 +14,10 @@ enum BinaryOperation : u32 {
     Equal = 10; NotEqual = 11; Less = 12; Greater = 13; LessEqual = 14; GreaterEqual = 15;
 };
 
+struct InternalScalar { u32 kind; u32 width; u64 mask; u64 bias; };
+struct InternalOperand { address identity; u64 bits; address scalar; u32 is_constant; };
+struct InternalPredicate { address scalar; BinaryOperation operation; InternalOperand left; InternalOperand right; };
+
 extern "C" u64 unary(UnaryOperation operation, u32 width, u64 bits) on cpu;
 extern "C" u64 binary(BinaryOperation operation, u32 width, u32 signed, u64 left, u64 right) on cpu;
 extern "C" u64 float_binary(BinaryOperation operation, u32 width, u64 left, u64 right) on cpu;

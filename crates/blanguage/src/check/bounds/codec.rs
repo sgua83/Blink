@@ -210,7 +210,7 @@ impl<'a> ConditionOrderRoots<'a> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::condition_node_ids"]
+    #[link_name = "bootstrap.condition_index::condition_node_ids"]
     fn canonical_ids(stack: &mut TraversalStack, graph: Slot, keep_pairs: u32);
     #[link_name = "bootstrap.condition_index::condition_node_index"]
     fn canonical_index(graph: Address, key: usize) -> usize;
@@ -222,15 +222,15 @@ unsafe extern "C" {
     fn encode_conditions(source: ConditionView, output: Slot, append: Append);
     #[link_name = "bootstrap.condition_codec::decode_conditions"]
     fn decode_conditions(input: Bytes, position: *mut usize, output: Slot) -> ConditionRead;
-    #[link_name = "bootstrap.contract_codec::equal_condition_structure"]
+    #[link_name = "bootstrap.condition_order::equal_condition_structure"]
     fn equal(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> bool;
-    #[link_name = "bootstrap.contract_codec::compare_proof_condition"]
+    #[link_name = "bootstrap.condition_order::compare_proof_condition"]
     fn compare(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> i32;
-    #[link_name = "bootstrap.contract_codec::compare_clause_order"]
+    #[link_name = "bootstrap.condition_order::compare_clause_order"]
     fn compare_clause(left: &Clause, right: &Clause) -> i32;
-    #[link_name = "bootstrap.condition_codec::same_relation"]
+    #[link_name = "bootstrap.condition_order::equal_relation_paths"]
     fn same_relation(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> bool;
-    #[link_name = "bootstrap.condition_codec::order_relation"]
+    #[link_name = "bootstrap.condition_order::compare_relation_path_order"]
     fn compare_relation(left: ConditionOrderRoots<'_>, right: ConditionOrderRoots<'_>) -> i32;
 }
 

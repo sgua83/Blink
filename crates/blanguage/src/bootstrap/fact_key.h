@@ -44,6 +44,9 @@ struct CommonRangeFields { address identity; address source; address targets; };
 CommonRangeFields inspect_common_range(address domain) on cpu;
 void write_scope_known_bits(address domain, u8 scalar, u64 mask, u64 value) on cpu;
 
+struct IndexFields {u32 present;u32 kind;address original;address payload;address first;address second;u64 distance;};
+enum IndexOutput:u32 {Original=0;Data=1;Tile=2;View=3;ApplicationData=4;Upper=5;Shifted=6;Sum=7;Offset=8;Room=9;};
+
 struct DomainCastView { DomainKind kind; address low; address extended; u64 mask; u64 value; };
 extern "C" DomainCastView inspect_domain_cast(address domain) on cpu;
 extern "C" void write_common_range_cast(address domain, u8 low, u8 extended, u8 target) on cpu;
@@ -56,6 +59,7 @@ extern "C" FactView read_fact_fields(address source) on cpu;
 extern "C" FactView inspect_fact(address source) on cpu;
 extern "C" FactView fact_bound(address identity, address scalar, u64 value, u32 minimum) on cpu;
 extern "C" void materialize_fact(FactView source, address output) on cpu;
+extern "C" FactView fact_numeric_alias(FactView input,u32 scalar_kind) on cpu;
 extern "C" NumericIdentity capture_key_identity(address source) on cpu;
 extern "C" NumericOperand capture_key_operand(address source) on cpu;
 extern "C" NumericPredicate capture_key_predicate(address source) on cpu;
@@ -79,3 +83,6 @@ struct FloatingBoundView {
     u32 upper_form;
 };
 FloatingBoundView inspect_floating_bound(address key) on cpu;
+
+extern "C" FactView ordered_fact_equal(FactView value,i32 order) on cpu;
+extern "C" FactView complement_fact(FactView value,address unsigned32,i32 order) on cpu;

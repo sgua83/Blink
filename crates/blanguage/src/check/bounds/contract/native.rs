@@ -333,7 +333,7 @@ struct SemanticHost {
     unsigned32: Borrowed,
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::contract_fact"]
+    #[link_name = "bootstrap.condition_contract::contract_fact"]
     fn b_fact(context: Slot, fact: fact_fields::Fields, host: SemanticHost) -> usize;
     #[link_name = "bootstrap.contract_codec::described_contract_integer"]
     fn described_integer(owner: &Descriptions, id: Borrowed, unsigned32: &Scalar) -> Borrowed;
@@ -366,13 +366,13 @@ pub(super) fn fact(normal: &mut Normalizer, fact: Fact) -> usize {
     }
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::contract_unary"]
+    #[link_name = "bootstrap.condition_contract::contract_unary"]
     fn b_unary(
         fact: fact_fields::Fields,
         predicate: unsafe extern "C" fn(Borrowed) -> fact_fields::PredicateView,
         domain: unsafe extern "C" fn(Borrowed) -> fact_fields::DomainView,
     ) -> u32;
-    #[link_name = "bootstrap.condition_graph::contract_all_unary"]
+    #[link_name = "bootstrap.condition_contract::contract_all_unary"]
     fn b_all_unary(
         context: Slot,
         next: unsafe extern "C" fn(Slot) -> fact_fields::Fields,
@@ -475,7 +475,7 @@ struct OperandsHost {
     emit: unsafe extern "C" fn(Slot, Borrowed, u32),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::contract_operands"]
+    #[link_name = "bootstrap.condition_contract::contract_operands"]
     fn b_operands(context: Slot, either: u32, host: OperandsHost);
 }
 fn operands<'a>(normal: &Normalizer, root: &'a Clause, or: bool) -> OrderedOperands<'a> {
@@ -655,7 +655,7 @@ struct ImportHost {
     remember: unsafe extern "C" fn(Slot, Borrowed, usize),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::contract_import"]
+    #[link_name = "bootstrap.condition_contract::contract_import"]
     fn b_import(context: Slot, root: Borrowed, host: ImportHost) -> usize;
 }
 pub(super) fn import(normal: &mut Normalizer, root: &Clause) -> usize {
@@ -842,7 +842,7 @@ struct EmitHost {
     release: unsafe extern "C" fn(Slot),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::contract_emit"]
+    #[link_name = "bootstrap.condition_contract::contract_emit"]
     fn b_emit(context: Slot, root: usize, host: EmitHost);
 }
 pub(super) fn emit(normal: &mut Normalizer, root: usize) -> Clause {
@@ -914,7 +914,7 @@ struct UnionHost {
     emit: unsafe extern "C" fn(Slot, u32, usize),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::contract_union"]
+    #[link_name = "bootstrap.condition_contract::contract_union"]
     fn b_union(context: Slot, host: UnionHost);
 }
 pub(super) fn union(normal: &mut Normalizer, left: &Condition, right: &Condition) -> Condition {

@@ -2,6 +2,7 @@ module bootstrap.condition_evaluation;
 import codec.builtin_type;
 import bootstrap.clause_storage;
 import bootstrap.proof_facts;
+import bootstrap.fact_key;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
@@ -69,31 +70,6 @@ void traversal_stack_drop(inout TraversalStack stack) on cpu {
     address records=stack.records;
     if(records!=address()){HeapFree(GetProcessHeap(),0,records);}
 }
-
-extern "C" FactView ordered_fact_equal(FactView value,i32 order) on cpu {
- FactView key=value;key.kind=FactKind::Equal;
- if(order>i32(0)){address first=key.first;key.first=key.second;key.second=first;}
- return key;
-}
-extern "C" FactView complement_fact(FactView value,address unsigned32,i32 order) on cpu {
- FactView fact=value;
- if(fact.kind==FactKind::Minimum){
-  if(fact.value==0u64){fact.present=0;}else{fact.kind=FactKind::Maximum;fact.value-=1u64;}
- }else if(fact.kind==FactKind::Maximum){
-  if(fact.value==fact.mask){fact.present=0;}else{fact.kind=FactKind::Minimum;fact.value+=1u64;}
- }else if(fact.kind==FactKind::NonZero){fact.kind=FactKind::Zero;
- }else if(fact.kind==FactKind::Zero){fact.kind=FactKind::NonZero;
- }else if(fact.kind==FactKind::Boolean||fact.kind==FactKind::Predicate){fact.flag=1-fact.flag;
- }else if(fact.kind==FactKind::Equal){fact.kind=FactKind::NotEqual;
- }else if(fact.kind==FactKind::NotEqual){fact=ordered_fact_equal(fact,order);
- }else if(fact.kind==FactKind::Below){
-  address first=fact.first;fact.first=fact.second;fact.second=first;fact.flag=1-fact.flag;
- }else if(fact.kind==FactKind::Index){
-  if(fact.fixed!=0){fact.kind=FactKind::Minimum;fact.scalar=unsigned32;}else{fact.kind=FactKind::Outside;}
- }else if(fact.kind==FactKind::Outside){fact.kind=FactKind::Index;}
- return fact;
-}
-
 
 struct EvaluationPlan {
     u32 kind;

@@ -2,81 +2,14 @@ module bootstrap.condition_slots;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 import bootstrap.clause_storage;
-import bootstrap.condition_graph;
+import bootstrap.condition_index;
 import bootstrap.output_bindings;
 import bootstrap.proof_origins;
 import bootstrap.scalar_fold;
 
-address slot_at(address owner,usize index) on cpu {
-    return unsafe_address(address_bits(unsafe_position<OrderedTree>(owner).records)+index*size_of<address>());
-}
-
-extern "C" address condition_slots_take(address owner,usize index) on cpu {
-    address slot=slot_at(owner,index);
-    address previous=unsafe_position<address>(slot);
-    unsafe_position<address>(slot)=address();
-    return previous;
-}
-
-void release_condition_slot(address owner,usize index) on cpu {
-    address previous=condition_slots_take(owner,index);
-    if(previous!=address()){clause_release(previous);}
-}
-
-extern "C" void condition_slots_push(address owner,address payload) on cpu {
-    address slot=ordered_tree_prepare(owner,size_of<address>());
-    unsafe_position<address>(slot)=payload;
-    unsafe_position<OrderedTree>(owner).count+=1u64;
-}
-
-extern "C" void condition_slots_resize(address owner,usize width) on cpu {
-    while(unsafe_position<OrderedTree>(owner).count>width){
-        unsafe_position<OrderedTree>(owner).count-=1u64;
-        release_condition_slot(owner,unsafe_position<OrderedTree>(owner).count);
-    }
-    while(unsafe_position<OrderedTree>(owner).count<width){
-        condition_slots_push(owner,address());
-    }
-}
-
-extern "C" void condition_slots_clear(address owner) on cpu {
-    condition_slots_resize(owner,0u64);
-    fact_tree_clear(owner);
-}
-
-extern "C" void condition_slots_copy(address original,address result) on cpu {
-    ordered_tree_copy(original,result,size_of<address>());
-    usize index=0u64;
-    while(index<unsafe_position<OrderedTree>(result).count){
-        address payload=unsafe_position<address>(slot_at(result,index));
-        if(payload!=address()){clause_retain(payload);}
-        index+=1u64;
-    }
-}
-
-extern "C" void condition_slots_set(address owner,usize index,address payload) on cpu {
-    release_condition_slot(owner,index);
-    unsafe_position<address>(slot_at(owner,index))=payload;
-}
-
-extern "C" void condition_slots_replace_field(address output,usize index,address original,usize source) on cpu {
-    address payload=address();
-    if(original!=address() && source<unsafe_position<OrderedTree>(original).count){
-        payload=unsafe_position<address>(slot_at(original,source));
-        if(payload!=address()){clause_retain(payload);}
-    }
-    condition_slots_set(output,index,payload);
-}
-
-extern "C" void condition_slots_move_field(address output,usize index,address original,usize source) on cpu {
-    address payload=address();
-    if(source<unsafe_position<OrderedTree>(original).count){payload=condition_slots_take(original,source);}
-    condition_slots_set(output,index,payload);
-}
-
 extern "C" void condition_slots_conjoin_field(address output,usize index,address original) on cpu {
     if(index>=unsafe_position<OrderedTree>(original).count){return;}
-    let payload=unsafe_position<address>(slot_at(original,index));
+    let payload=unsafe_position<address>(condition_slot_at(original,index));
     if(payload!=address()){
         let cases=clause_source(address_of(payload));
         condition_slots_conjoin(output,index,unsafe_position<address>(cases.left),unsafe_position<address>(cases.right));
@@ -110,7 +43,7 @@ address condition_payload(ProofConditionCases cases) on cpu {
 }
 
 extern "C" void condition_slots_conjoin(address owner,usize index,address no,address yes) on cpu {
-    let original=unsafe_position<address>(slot_at(owner,index));
+    let original=unsafe_position<address>(condition_slot_at(owner,index));
     let cases=constrain_condition_cases(original,no,yes,address());
     condition_slots_set(owner,index,condition_payload(cases));
 }
@@ -156,7 +89,7 @@ extern "C" void condition_slots_bind_path(address owner,address path,PathConditi
     address environment=address();
     usize index=0u64;
     while(index<width){
-        let original=unsafe_position<address>(slot_at(owner,index));
+        let original=unsafe_position<address>(condition_slot_at(owner,index));
         if(original!=address()&&environment==address()&&backing!=address()){
             environment=capture(backing);
         }
@@ -167,7 +100,7 @@ extern "C" void condition_slots_bind_path(address owner,address path,PathConditi
 }
 
 extern "C" void condition_slots_deny(address owner,usize index,u32 branch) on cpu {
-    address original=unsafe_position<address>(slot_at(owner,index));
+    address original=unsafe_position<address>(condition_slot_at(owner,index));
     address other=address();
     if(original==address()){
         OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
@@ -188,7 +121,7 @@ extern "C" void normalize_public_proof(address owner,ProofBorrowSpan views,Proof
     usize index=0u64;
     usize count=unsafe_position<OrderedTree>(owner).count;
     while(index<count){
-        address slot=slot_at(owner,index);
+        address slot=condition_slot_at(owner,index);
         address previous=unsafe_position<address>(slot);
         if(previous!=address()){
             SourceNode cases=clause_source(address_of(previous));
@@ -219,12 +152,170 @@ ProofConditionCases borrowed_condition_cases(address payload) on cpu {
     return ProofConditionCases(unsafe_position<address>(view.left),unsafe_position<address>(view.right));
 }
 
+struct OutputRenaming { ContractClauseMemo memo; TraversalStack stack; };
+
+address output_result(address memo,address source) on cpu {
+    return contract_memo_emitted(memo,address_bits(unsafe_position<address>(source)),0);
+}
+
+address output_condition(address memo,SourceNode node,address no,address yes) on cpu {
+    let key = address_bits(unsafe_position<address>(node.condition));
+    let previous = contract_memo_emitted(memo,key,0);
+    if (previous != address()) { return previous; }
+    clause_retain(no);
+    clause_retain(yes);
+    let result = clause_pair(StoredClauseKind::Condition,0,no,yes);
+    remember_contract_emission(memo,key,result);
+    return result;
+}
+
+address rename_output_facts(address original,address facts,address bindings) on cpu {
+    FactCursor cursor = fact_tree_cursor(facts);
+    FactKey key;
+    let result = unsafe_address(address_bits(address_of(key)));
+    address changed = address();
+    while (true) {
+        changed = fact_tree_next(facts,address_of(cursor),0);
+        if (changed == address()) {
+            clause_retain(original);
+            return original;
+        }
+        rename_fact_key(changed,result,bindings,c_function(find_output_binding));
+        if (order_fact<0>(changed,result) != i32(0)) { break; }
+    }
+
+    OrderedTree renamed = OrderedTree(address(),0u64,0u64,0u64);
+    let output = address_of(renamed);
+    FactCursor prefix = fact_tree_cursor(facts);
+    while (true) {
+        let fact = fact_tree_next(facts,address_of(prefix),0);
+        if (fact == changed) { break; }
+        fact_tree_insert(output,fact);
+    }
+    fact_tree_insert(output,result);
+    while (true) {
+        let fact = fact_tree_next(facts,address_of(cursor),0);
+        if (fact == address()) { break; }
+        rename_fact_key(fact,result,bindings,c_function(find_output_binding));
+        fact_tree_insert(output,result);
+    }
+    if (fact_tree_compare(output,facts) == i32(0)) {
+        fact_tree_clear(output);
+        clause_retain(original);
+        return original;
+    }
+    return checked_clause_facts(output);
+}
+
+address rename_output_node(address memo,address original,SourceNode node,address bindings) on cpu {
+    if (node.kind == 1 && node.empty == 0) {
+        return rename_output_facts(original,query_facts_read(original),bindings);
+    }
+    if (node.kind >= 2) {
+        let left = output_result(memo,node.left);
+        let right = output_result(memo,node.right);
+        let left_same = left == unsafe_position<address>(node.left);
+        let right_same = right == unsafe_position<address>(node.right);
+        if (node.kind == 4) {
+            let no = output_result(memo,node.no);
+            let cases_same = right_same && no == unsafe_position<address>(node.no);
+            if (!left_same || !cases_same) {
+                let condition = cases_same ? unsafe_position<address>(node.condition)
+                    : output_condition(memo,node,no,right);
+                return combine_clause_branch(left,condition,node.truth);
+            }
+        } else if (!left_same || !right_same) {
+            return node.kind == 2 ? combine_clause_both(left,right)
+                : combine_clause_either(left,right);
+        }
+    }
+    clause_retain(original);
+    return original;
+}
+
+struct OutputRenameFrame { address payload; u32 expanded; };
+
+address output_frame_slot(TraversalStack stack,usize index) on cpu {
+    return unsafe_address(address_bits(stack.records)+index*size_of<OutputRenameFrame>());
+}
+
+void push_output_frame(inout TraversalStack stack,OutputRenameFrame frame) on cpu {
+    if (stack.length == stack.capacity) { grow_traversal_stack(stack,size_of<OutputRenameFrame>()); }
+    unsafe_position<OutputRenameFrame>(output_frame_slot(stack,stack.length)) = frame;
+    stack.length += 1u64;
+}
+
+address rename_graph_root(address root,address bindings,inout OutputRenaming renaming) on cpu {
+    if (unsafe_position<OrderedTree>(bindings).count == 0u64) {
+        clause_retain(root);
+        return root;
+    }
+    let memo = address_of(renaming.memo);
+    push_output_frame(renaming.stack,OutputRenameFrame(root,0));
+    while (renaming.stack.length != 0u64) {
+        renaming.stack.length -= 1u64;
+        let frame = unsafe_position<OutputRenameFrame>(output_frame_slot(renaming.stack,renaming.stack.length));
+        let original = frame.payload;
+        let key = address_bits(original);
+        if (contract_memo_emitted(memo,key,0) != address()) { continue; }
+        let node = clause_source(address_of(original));
+        if (frame.expanded == 0 && node.kind >= 2) {
+            push_output_frame(renaming.stack,OutputRenameFrame(original,1));
+            push_output_frame(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.right),0));
+            if (node.kind == 4) { push_output_frame(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.no),0)); }
+            push_output_frame(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.left),0));
+            continue;
+        }
+        let result = rename_output_node(memo,original,node,bindings);
+        remember_contract_emission(memo,key,result);
+    }
+    return contract_memo_emitted(memo,address_bits(root),1);
+}
+
+OutputRenaming begin_output_renaming() on cpu {
+    let empty = IdentityTable(address(),0u64,0u64);
+    return OutputRenaming(ContractClauseMemo(empty,empty,empty),TraversalStack(address(),0u64,0u64));
+}
+
+void finish_output_renaming(inout OutputRenaming renaming) on cpu {
+    traversal_stack_drop(renaming.stack);
+    drop_contract_clause_memo(address_of(renaming.memo));
+}
+
+address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu {
+    let renamed_no = rename_graph_root(no,bindings,renaming);
+    let renamed_yes = rename_graph_root(yes,bindings,renaming);
+    return clause_pair(StoredClauseKind::Condition,0,renamed_no,renamed_yes);
+}
+
+extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu {
+    OutputRenaming renaming = begin_output_renaming();
+    usize index = 0u64;
+    while (index < roots.count) {
+        let offset = index * size_of<address>();
+        let entry = unsafe_address(address_bits(roots.data)+offset);
+        let slot = roots.layout == OutputClauseLayout::References ? unsafe_position<address>(entry) : entry;
+        let root = unsafe_position<address>(slot);
+        let result = rename_graph_root(root,bindings,renaming);
+        unsafe_position<address>(unsafe_address(address_bits(output)+offset)) = result;
+        index += 1u64;
+    }
+    finish_output_renaming(renaming);
+}
+
+address rename_output_condition(address no,address yes,address bindings) on cpu {
+    OutputRenaming renaming = begin_output_renaming();
+    let result = rename_output_pair(renaming,no,yes,bindings);
+    finish_output_renaming(renaming);
+    return result;
+}
+
 extern "C" void rename_condition_slots(address output,address original,address bindings) on cpu {
     OutputRenaming renaming=begin_output_renaming();
     usize index=0u64;
     let width=unsafe_position<OrderedTree>(original).count;
     while(index<width){
-        let payload=unsafe_position<address>(slot_at(original,index));
+        let payload=unsafe_position<address>(condition_slot_at(original,index));
         address result=address();
         if(payload!=address()){
             let cases=borrowed_condition_cases(payload);
@@ -279,7 +370,7 @@ extern "C" ProofConditionCases select_condition_cases(ProofConditionCases branch
 
 address condition_field(address slots,usize component) on cpu {
     if(component>=unsafe_position<OrderedTree>(slots).count){return address();}
-    return unsafe_position<address>(slot_at(slots,component));
+    return unsafe_position<address>(condition_slot_at(slots,component));
 }
 
 address rename_condition_pair(ProofConditionCases cases,address source,usize output) on cpu {

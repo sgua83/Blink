@@ -424,7 +424,7 @@ struct LengthRelationHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::proof_length_relation"]
+    #[link_name = "bootstrap.predicate_cases::proof_length_relation"]
     fn b_length_relation(context: Slot, strict: u32, host: LengthRelationHost) -> u32;
 }
 

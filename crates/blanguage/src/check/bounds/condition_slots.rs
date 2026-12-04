@@ -14,19 +14,19 @@ unsafe impl Send for ConditionSlots {}
 unsafe impl Sync for ConditionSlots {}
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_slots::condition_slots_push"]
+    #[link_name = "bootstrap.clause_storage::condition_slots_push"]
     fn push(owner: &mut ConditionSlots, payload: *mut c_void);
-    #[link_name = "bootstrap.condition_slots::condition_slots_resize"]
+    #[link_name = "bootstrap.clause_storage::condition_slots_resize"]
     fn resize(owner: &mut ConditionSlots, width: usize);
-    #[link_name = "bootstrap.condition_slots::condition_slots_clear"]
+    #[link_name = "bootstrap.clause_storage::condition_slots_clear"]
     fn clear(owner: &mut ConditionSlots);
-    #[link_name = "bootstrap.condition_slots::condition_slots_copy"]
+    #[link_name = "bootstrap.clause_storage::condition_slots_copy"]
     fn copy(original: &ConditionSlots, output: &mut ConditionSlots);
-    #[link_name = "bootstrap.condition_slots::condition_slots_set"]
+    #[link_name = "bootstrap.clause_storage::condition_slots_set"]
     fn set(owner: &mut ConditionSlots, index: usize, payload: *mut c_void);
     #[link_name = "bootstrap.condition_slots::condition_slots_conjoin"]
     fn conjoin(owner: &mut ConditionSlots, index: usize, no: *mut c_void, yes: *mut c_void);
-    #[link_name = "bootstrap.condition_slots::condition_slots_take"]
+    #[link_name = "bootstrap.clause_storage::condition_slots_take"]
     fn take(owner: &mut ConditionSlots, index: usize) -> *mut StoredClause;
 }
 

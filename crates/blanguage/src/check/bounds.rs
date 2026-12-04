@@ -1965,14 +1965,14 @@ struct ClausePostorder<'a> {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::clause_postorder_start"]
+    #[link_name = "bootstrap.clause_storage::clause_postorder_start"]
     fn postorder_start(stack: &mut TraversalStack, context: *mut std::ffi::c_void,
                        next: unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_void);
-    #[link_name = "bootstrap.condition_graph::clause_postorder_next"]
+    #[link_name = "bootstrap.clause_storage::clause_postorder_next"]
     fn postorder_next(stack: &mut TraversalStack, context: *const std::ffi::c_void,
                       completed: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> u32)
                       -> *const std::ffi::c_void;
-    #[link_name = "bootstrap.condition_graph::traversal_stack_drop"]
+    #[link_name = "bootstrap.clause_storage::traversal_stack_drop"]
     fn traversal_stack_drop(stack: &mut TraversalStack);
 }
 

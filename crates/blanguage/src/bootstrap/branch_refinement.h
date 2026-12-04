@@ -1,5 +1,4 @@
 module bootstrap.branch_refinement;
-import bootstrap.condition_graph;
 import bootstrap.fact_key;
 
 enum BranchBindingKind:u32 { End=0; Skip=1; Typed=2; Eligible=3; };
@@ -51,7 +50,6 @@ extern "C" BranchIndexRange refine_branch_position(BranchSolution solution, usiz
 
 struct ProofDomainColumns { address range; address nonzero; address domains; };
 void bind_proof_domain_columns(ProofDomainColumns columns,address domain) on cpu;
-extern "C" ProofDomainView describe_proof_domain(address domain) on cpu;
 extern "C" void restrict_proof_range(address range,u64 lower,u64 upper) on cpu;
 extern "C" void bound_proof_range(address range,u64 limit) on cpu;
 extern "C" void extend_numeric_proof_domains(address destination,address source) on cpu;

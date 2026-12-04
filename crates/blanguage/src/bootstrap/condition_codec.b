@@ -2,9 +2,6 @@ module bootstrap.condition_codec;
 import codec.value_format;
 import bootstrap.contract_codec;
 import bootstrap.condition_index;
-import bootstrap.condition_graph;
-import bootstrap.condition_evaluation;
-import bootstrap.condition_slots;
 import bootstrap.clause_storage;
 import bootstrap.proof_facts;
 
@@ -207,12 +204,4 @@ extern "C" ConditionRead decode_conditions(Bytes input, inout u64 position, addr
     }
     condition_slots_clear(owner);
     return result;
-}
-
-extern "C" bool same_relation(ConditionOrderRoots left, ConditionOrderRoots right) on cpu {
-    return equal_relation_paths(left, right, c_function(negate_graph));
-}
-
-extern "C" i32 order_relation(ConditionOrderRoots left, ConditionOrderRoots right) on cpu {
-    return compare_relation_path_order(left, right, c_function(negate_graph));
 }

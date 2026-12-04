@@ -309,6 +309,15 @@ extern "C" FactView fact_bound(address identity, address scalar, u64 value, u32 
     return FactView(1,kind,identity,address(),address(),scalar,value,inspect_fact_scalar(scalar).mask,0,0);
 }
 
+// Canonical unsigned endpoints share the same fact label in every consumer.
+extern "C" FactView fact_numeric_alias(FactView input,u32 scalar_kind) on cpu {
+ FactView fact=input;
+ if(scalar_kind==0){
+  if(fact.kind==FactKind::Minimum&&fact.value==1u64){fact.kind=FactKind::NonZero;}
+  else if(fact.kind==FactKind::Maximum&&fact.value==0u64){fact.kind=FactKind::Zero;}
+ }return fact;
+}
+
 extern "C" void materialize_fact(FactView source, address output) on cpu {
     address first = field(output,8u64);
     address tail = field(output,40u64);
@@ -568,4 +577,28 @@ extern "C" u32 visit_domain_identities(address source,address context,cfn<u32,ad
         if(identity!=address()&&accept(context,identity)!=0){return 1;}
     }
     return 0;
+}
+
+extern "C" FactView ordered_fact_equal(FactView value,i32 order) on cpu {
+ FactView key=value;key.kind=FactKind::Equal;
+ if(order>i32(0)){address first=key.first;key.first=key.second;key.second=first;}
+ return key;
+}
+extern "C" FactView complement_fact(FactView value,address unsigned32,i32 order) on cpu {
+ FactView fact=value;
+ if(fact.kind==FactKind::Minimum){
+  if(fact.value==0u64){fact.present=0;}else{fact.kind=FactKind::Maximum;fact.value-=1u64;}
+ }else if(fact.kind==FactKind::Maximum){
+  if(fact.value==fact.mask){fact.present=0;}else{fact.kind=FactKind::Minimum;fact.value+=1u64;}
+ }else if(fact.kind==FactKind::NonZero){fact.kind=FactKind::Zero;
+ }else if(fact.kind==FactKind::Zero){fact.kind=FactKind::NonZero;
+ }else if(fact.kind==FactKind::Boolean||fact.kind==FactKind::Predicate){fact.flag=1-fact.flag;
+ }else if(fact.kind==FactKind::Equal){fact.kind=FactKind::NotEqual;
+ }else if(fact.kind==FactKind::NotEqual){fact=ordered_fact_equal(fact,order);
+ }else if(fact.kind==FactKind::Below){
+  address first=fact.first;fact.first=fact.second;fact.second=first;fact.flag=1-fact.flag;
+ }else if(fact.kind==FactKind::Index){
+  if(fact.fixed!=0){fact.kind=FactKind::Minimum;fact.scalar=unsigned32;}else{fact.kind=FactKind::Outside;}
+ }else if(fact.kind==FactKind::Outside){fact.kind=FactKind::Index;}
+ return fact;
 }

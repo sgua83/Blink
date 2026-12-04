@@ -9,15 +9,6 @@ import bootstrap.output_bindings;
 // These descriptors borrow the original Clause query and its physical buffers.
 // They are private native fields, not a stored condition or public graph format.
 struct Span { address data; usize count; };
-struct TraversalStack { address records; u64 length; u64 capacity; };
-
-extern "C" void clause_postorder_start(inout TraversalStack stack,address context,cfn<address,address> next) on cpu
-    requires nonzero(next);
-extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
-    cfn<u32,address,address> completed) on cpu requires nonzero(completed);
-extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs) on cpu;
-extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu;
-
 struct CallProjected { address clause; u32 private_numeric; };
 struct CallProjectionHost {
     cfn<CallProjected,address,address> leaf;
@@ -88,106 +79,6 @@ struct FactHost {
  address unsigned32;
  cfn<i32,address,address> ensures memory(read) compare;
 };
-struct InternalScalar { u32 kind; u32 width; u64 mask; u64 bias; };
-struct InternalOperand { address identity; u64 bits; address scalar; u32 is_constant; };
-struct InternalPredicate { address scalar; BinaryOperation operation; InternalOperand left; InternalOperand right; };
-
-extern "C" void canonical_normalize(address source,address output) on cpu;
-
-// One synchronous public-contract normalizer owns every typed container.
-struct ContractEnd { u64 low; u64 high; };
-struct ContractCell { u32 present; ContractEnd end; usize value; };
-struct ContractIndex { u32 present; usize value; };
-struct ContractPending { u32 present; u32 ready; usize index; };
-struct ContractDomain { u32 kind; address identity; u32 count; u32 distance; };
-struct ContractVariable { u32 kind; FactView fact; ContractEnd end; };
-struct ContractImport { u32 present; u32 fold; address clause; u32 either; usize next; usize result; usize count; };
-struct ContractSemanticHost {
- cfn<usize,address,FactView> atom;
- cfn<usize,address,address,address,u64> range;
- cfn<usize,address,usize,usize,u32> operation;
- cfn<usize,address,usize> invert;
- cfn<address,address,address,u32> integer;
- cfn<u32,address,address> ensures memory(read) boolean;
- cfn<address,address,address> length;
- cfn<i32,address,address> ensures memory(read) compare;
- cfn<u32,address,address> ensures memory(read) same_scalar;
- cfn<InternalScalar,address> ensures memory(read) scalar;
- cfn<InternalPredicate,address> ensures memory(read) predicate;
- cfn<ContractDomain,address> ensures memory(read) domain;
- address unsigned32;
-};
-struct ContractOperandsHost {
- cfn<address,address> pop;
- cfn<void,address,address> push;
- cfn<u32,address,address> seen;
- cfn<u32,address,address> ensures memory(read) imported;
- cfn<u32,address> all_unary;
- cfn<void,address,address,u32> emit;
-};
-struct ContractImportHost {
- cfn<ContractImport,address> pop;
- cfn<void,address,address> visit;
- cfn<void,address,address,u32,usize> start;
- cfn<void,address,address,u32,usize,usize> resume;
- cfn<ContractIndex,address,address> ensures memory(read) lookup;
- cfn<void,address,address> begin;
- cfn<FactView,address> next;
- cfn<InternalPredicate,address> ensures memory(read) predicate;
- cfn<ContractDomain,address> ensures memory(read) domain;
- cfn<usize,address,FactView> fact;
- cfn<usize,address,usize,usize,u32> operation;
- cfn<address,address,usize> ensures memory(read) operand;
- cfn<void,address,address,usize> remember;
-};
-struct ContractEmitHost {
- cfn<ContractPending,address> pop;
- cfn<void,address,usize,u32> push;
- cfn<u32,address,usize> ensures memory(read) known;
- cfn<void,address,usize> load;
- cfn<ContractVariable,address> ensures memory(read) variable;
- cfn<usize,address> ensures memory(read) count;
- cfn<ContractCell,address,usize> ensures memory(read) cell;
- cfn<void,address,FactView> bound;
- cfn<void,address,ContractEnd,ContractEnd> guard;
- cfn<void,address,FactView> atom;
- cfn<void,address> negate;
- cfn<address,address> ensures memory(read) guard_clause;
- cfn<void,address,usize> child;
- cfn<void,address,usize> both;
- cfn<void,address> first;
- cfn<void,address> either;
- cfn<void,address,usize,u32> remember;
- cfn<void,address> release;
-};
-struct ContractUnionHost {
- cfn<address,address,u32,u32> ensures memory(read) case;
- cfn<usize,address,address> import;
- cfn<usize,address,usize,usize,u32> operation;
- cfn<void,address,u32,usize> emit;
-};
-
-extern "C" usize contract_fact(address context,FactView input,ContractSemanticHost host) on cpu
- requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain);
-
-extern "C" u32 contract_unary(FactView fact,cfn<InternalPredicate,address> ensures memory(read) predicate,cfn<ContractDomain,address> ensures memory(read) domain) on cpu
- requires nonzero(predicate) requires nonzero(domain);
-
-extern "C" u32 contract_all_unary(address context,cfn<FactView,address> next,cfn<InternalPredicate,address> ensures memory(read) predicate,cfn<ContractDomain,address> ensures memory(read) domain) on cpu
- requires nonzero(next) requires nonzero(predicate) requires nonzero(domain);
-
-extern "C" void contract_operands(address context,u32 either,ContractOperandsHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.seen) requires nonzero(host.imported) requires nonzero(host.all_unary) requires nonzero(host.emit);
-
-extern "C" usize contract_import(address context,address root,ContractImportHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.visit) requires nonzero(host.start) requires nonzero(host.resume) requires nonzero(host.lookup) requires nonzero(host.begin) requires nonzero(host.next) requires nonzero(host.predicate) requires nonzero(host.domain) requires nonzero(host.fact) requires nonzero(host.operation) requires nonzero(host.operand) requires nonzero(host.remember);
-
-extern "C" void contract_emit(address context,usize root,ContractEmitHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.known) requires nonzero(host.load) requires nonzero(host.variable) requires nonzero(host.count) requires nonzero(host.cell) requires nonzero(host.bound) requires nonzero(host.guard) requires nonzero(host.atom) requires nonzero(host.negate) requires nonzero(host.guard_clause) requires nonzero(host.child) requires nonzero(host.both) requires nonzero(host.first) requires nonzero(host.either) requires nonzero(host.remember) requires nonzero(host.release);
-
-extern "C" void contract_union(address context,ContractUnionHost host) on cpu
- requires nonzero(host.case) requires nonzero(host.import) requires nonzero(host.operation) requires nonzero(host.emit);
-
 struct RelationAffine {u32 present;address source;IntegerWide scale;IntegerWide offset;};
 struct RelationRange {u32 present;IntegerWide lower;IntegerWide upper;};
 struct RelationExpression {u32 present;u32 operation;address scalar;InternalOperand left;InternalOperand right;address definition;};
@@ -226,38 +117,6 @@ extern "C" RelationSourcePlan relation_source_plan(RelationSourceQuery input,add
 extern "C" u32 relation_source_below(RelationSourceQuery input,address left,address right,address plan_ref,RangeInput intervals) on cpu
  requires nonzero(intervals.get);
 
-struct IndexFields {u32 present;u32 kind;address original;address payload;address first;address second;u64 distance;};
-enum IndexOutput:u32 {Original=0;Data=1;Tile=2;View=3;ApplicationData=4;Upper=5;Shifted=6;Sum=7;Offset=8;Room=9;};
-struct IndexBelowHost {cfn<IndexFields,address> next;cfn<void,address,IndexOutput,IndexFields> emit;};
-struct LengthRelationHost {
- cfn<IndexFields,address,u32> next;
- cfn<u32,address,u32,address> ensures memory(read) origin;
- cfn<u32,address,IndexFields> ensures memory(read) resource;
- cfn<u32,address,IndexOutput,IndexFields,u32,u32> ensures memory(read) range;
- cfn<u32,address,address,address> ensures memory(read) sum;
-};
-extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
- requires nonzero(host.range) requires nonzero(host.sum);
-
-
-struct IndexBounds {u64 lower;u64 upper;};
-struct IndexConstant {u32 present;u64 bits;};
-struct ArithmeticIndexHost {
- cfn<void,address,u32> select;
- cfn<IndexFields,address> next;
- cfn<void,address,IndexOutput,IndexFields> emit;
- cfn<u32,address> ensures memory(read) same;
- cfn<IndexBounds,address,u32> ensures memory(read) bounds;
- cfn<IndexConstant,address,u32> ensures memory(read) constant;
- cfn<u32,address,u32> ensures memory(read) nonzero;
- cfn<u32,address> ensures memory(read) shift_zero;
- cfn<address,address,u32> identity;
- cfn<u32,address,u32,address> ensures memory(read) room;
- cfn<void,address,u32> scratch;
- cfn<u32,address,IndexOutput,IndexFields> ensures memory(read) contains;
-};
-struct ComparisonDomain {u32 present;u32 common;address original;};
 struct ProofFactsInput {
  InternalScalar scalar;address scalar_ref;address primary;usize origins;usize ranges;
  u32 mode;u32 nonzero;u32 constant;u64 bits;u32 numeric_only;
@@ -265,7 +124,7 @@ struct ProofFactsInput {
 struct ProofFactDomain {IndexFields fields;u32 known_bits;};
 struct ProofFactsHost {
  cfn<address,address,usize> ensures memory(read) origin;
- cfn<IndexBounds,address,usize> ensures memory(read) range;
+ cfn<BitRange,address,usize> ensures memory(read) range;
  cfn<void,address> rewind;cfn<ProofFactDomain,address> next;
  cfn<u32,address> boolean_cases;
  cfn<void,address,FactView> emit;
@@ -286,58 +145,4 @@ extern "C" void output_aliases(address context,usize components,usize conditions
  requires nonzero(host.case_identity) requires nonzero(host.join_cases)
  requires nonzero(facts.origin) requires nonzero(facts.range) requires nonzero(facts.rewind) requires nonzero(facts.next)
  requires nonzero(facts.boolean_cases) requires nonzero(facts.emit) requires nonzero(facts.compare);
-
-// The original fact and input proofs stay borrowed for this synchronous call.
-struct CallFactInput {address original;address identity;u32 nonzero;};
-struct CallFactRange {u64 lower;u64 upper;};
-struct CallFactCase {address original;u32 empty;};
-struct CallFactCommon {address source;address from;address low;address extended;address to;};
-struct CallFactConverted {u64 lower;u64 upper;u32 contains_zero;u32 known;u64 value;};
-struct CallFactOrigin {address original;u32 element;};
-enum OutputClauseLayout:u32 { Contiguous=0; References=1; };
-struct OutputClauseSpan { address data; usize count; OutputClauseLayout layout; };
-struct OutputRenaming { ContractClauseMemo memo; TraversalStack stack; };
-OutputRenaming begin_output_renaming() on cpu;
-void finish_output_renaming(inout OutputRenaming renaming) on cpu;
-address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu;
-extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu;
-address rename_output_condition(address no,address yes,address bindings) on cpu;
-
-
-enum ProofDomainKind:u32 { Other=0; FixedLength=1; ResourceLength=2; KnownBits=3; Numeric=4; };
-struct ProofDomainView { ProofDomainKind kind; u64 value; };
-struct ProofDomainHost {
- cfn<ProofDomainView,address> describe;
- cfn<void,address> nonzero;
- cfn<void,address,u64> bounded;
- cfn<void,address,address> retain;
-};
-struct ProofRefinementHost {
- ProofDomainHost domains;
- cfn<void,address,u32> deny;
- cfn<void,address,u64,u64> range;
-};
-extern "C" void bind_proof_domain(address context,address domain,ProofDomainHost host) on cpu
- requires nonzero(host.describe) requires nonzero(host.nonzero) requires nonzero(host.bounded) requires nonzero(host.retain);
-extern "C" void refine_proof_fact(address context,u32 scalar_code,FactView fact,ProofRefinementHost host) on cpu
- requires nonzero(host.domains.describe) requires nonzero(host.domains.nonzero)
- requires nonzero(host.domains.bounded) requires nonzero(host.domains.retain)
- requires nonzero(host.deny) requires nonzero(host.range);
-
-
-struct ProofCallWidths { usize origins; usize domains; };
-struct ProofCallDomain { address original; u32 kind; };
-struct ProofCallHost {
- cfn<void,address,usize,u32,u32> begin;
- cfn<CallFactInput,address> input;
- cfn<void,address,address> merge_input;
- cfn<void,address,address> keep_origin;
- cfn<ProofCallDomain,address> domain;
- cfn<void,address,address> direct;
- cfn<void,address,address> common;
- cfn<void,address,address> derived;
-};
-extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofCallHost host) on cpu
- requires nonzero(host.begin) requires nonzero(host.input) requires nonzero(host.merge_input) requires nonzero(host.keep_origin)
- requires nonzero(host.domain) requires nonzero(host.direct) requires nonzero(host.common) requires nonzero(host.derived);
 

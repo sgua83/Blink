@@ -1,7 +1,5 @@
 module bootstrap.canonical_terms;
 import bootstrap.clause_storage;
-import bootstrap.condition_evaluation;
-import bootstrap.condition_graph;
 import bootstrap.condition_index;
 import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
@@ -110,6 +108,59 @@ bool add_term(address terms,address candidate,bool borrowed) on cpu {
         unsafe_position<OrderedTree>(candidate)=empty_tree();
     }
     return true;
+}
+
+void canonical_normalize(address source,address output) on cpu {
+ OrderedTree folded=OrderedTree(address(),0u64,0u64,0u64);
+ address bounds=address_of(folded);
+ numeric_bounds(source,address(),bounds);
+ FactCursor cursor=fact_tree_cursor(source);
+ FactCursor minima=fact_tree_cursor(bounds);
+ FactView lower=read_internal_fact(address());
+ bool lower_started=false;
+ while(true){
+  address row=fact_tree_next(source,address_of(cursor),0);
+  if(row==address()){break;}
+  FactView fact=read_fact_fields(row);
+  if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum){continue;}
+  if(fact.kind==FactKind::Below&&fact.flag==0&&order_identity(fact.first,fact.second)==0){
+   if(inspect_fact_scalar(fact.scalar).kind<2){continue;}
+  }
+  if(fact.kind==FactKind::Index){
+   InternalUpper upper=inspect_fact_upper(fact.payload);
+   if(upper.present!=0&&upper.distance==0&&order_identity(fact.first,upper.identity)==0){continue;}
+  }
+  if(fact.kind==FactKind::NonZero){
+   if(!lower_started){lower=read_internal_fact(fact_tree_next(bounds,address_of(minima),0));lower_started=true;}
+   bool redundant=false;
+   while(lower.present!=0&&lower.kind==FactKind::Minimum){
+    i32 order=order_identity(lower.first,fact.first);
+    if(order>0){break;}
+    if(order==0&&lower.value>1u64&&inspect_fact_scalar(lower.scalar).kind==0){redundant=true;break;}
+    lower=read_internal_fact(fact_tree_next(bounds,address_of(minima),0));
+   }
+   if(redundant){continue;}
+  }
+  fact_tree_insert(output,row);
+ }
+ FactCursor selected=fact_tree_cursor(bounds);
+ FactKey key;
+ address raw=unsafe_address(address_bits(address_of(key)));
+ while(true){
+  FactView bound=read_internal_fact(fact_tree_next(bounds,address_of(selected),0));
+  if(bound.present==0){break;}
+  if(bound.kind==FactKind::Minimum&&bound.value==0u64){continue;}
+  if(bound.kind==FactKind::Maximum&&bound.value==bound.mask){continue;}
+  FactScalarView scalar=inspect_fact_scalar(bound.scalar);
+  FactView zero=bound;zero.kind=FactKind::Zero;
+  if(scalar.kind<2){
+   materialize_fact(zero,raw);
+   if(fact_tree_contains(source,raw)!=0){continue;}
+  }
+  materialize_fact(fact_numeric_alias(bound,scalar.kind),raw);
+  fact_tree_insert(output,raw);
+ }
+ fact_tree_clear(bounds);
 }
 
 void accept_term(address source,address terms) on cpu {
@@ -270,16 +321,9 @@ void finish_use(address row) on cpu {
     if(unsafe_position<CanonicalRow>(row).consumers==0u64) { clear_terms(row_terms(row)); }
 }
 
-extern "C" address take_root(address pending) on cpu {
-    let root=unsafe_position<address>(pending);
-    unsafe_position<address>(pending)=address();
-    return root;
-}
-
 extern "C" address canonical_clause(address root) on cpu {
     TraversalStack stack=TraversalStack(address(),0u64,0u64);
-    address pending=root;
-    clause_postorder_start(stack,address_of(pending),c_function(take_root));
+    clause_postorder_push(stack,root);
     CanonicalGraph graph=CanonicalGraph(empty_tree(),IdentityTable(address(),0u64,0u64));
     let owner=address_of(graph);
     condition_node_ids(address_of(stack),owner,1);

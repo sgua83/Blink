@@ -45,9 +45,30 @@ extern "C" void required_cache_clear(address cache) on cpu;
 
 extern "C" address combine_clause_branch(address parent,address condition,u32 truth) on cpu;
 
+struct TraversalStack { address records; u64 length; u64 capacity; };
+
+extern "C" void grow_traversal_stack(inout TraversalStack stack,u64 stride) on cpu
+    requires nonzero(stride);
+extern "C" void clause_postorder_push(inout TraversalStack stack,address root) on cpu;
+extern "C" void clause_postorder_start(inout TraversalStack stack,address context,cfn<address,address> next) on cpu
+    requires nonzero(next);
+extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
+    cfn<u32,address,address> completed) on cpu requires nonzero(completed);
+extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu;
+
 extern "C" void clause_walk_drop(address owner) on cpu;
 extern "C" void clause_fact_walk_start(address owner,address context,cfn<address,address> next) on cpu
     requires nonzero(next);
 extern "C" address clause_fact_walk_next(address owner) on cpu;
 extern "C" u32 clause_input_identities(address owner,address context,u32 nested_domains,cfn<u32,address,address> accept) on cpu
     requires nonzero(accept);
+
+address condition_slot_at(address owner,usize index) on cpu;
+extern "C" void condition_slots_push(address owner,address payload) on cpu;
+extern "C" void condition_slots_resize(address owner,usize width) on cpu;
+extern "C" void condition_slots_clear(address owner) on cpu;
+extern "C" void condition_slots_copy(address original,address result) on cpu;
+extern "C" void condition_slots_set(address owner,usize index,address payload) on cpu;
+extern "C" void condition_slots_replace_field(address output,usize index,address original,usize source) on cpu;
+extern "C" void condition_slots_move_field(address output,usize index,address original,usize source) on cpu;
+extern "C" address condition_slots_take(address owner,usize index) on cpu;

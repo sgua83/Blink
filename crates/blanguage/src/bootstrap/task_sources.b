@@ -1,5 +1,5 @@
 module bootstrap.task_sources;
-import bootstrap.condition_graph;
+import bootstrap.clause_storage;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 import bootstrap.scalar_fold;
@@ -11,12 +11,6 @@ extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
 extern "C" never abort() on cpu from "ucrtbase.dll";
-
-extern "C" address take_root(address pending) on cpu {
-    let root=unsafe_position<address>(pending);
-    unsafe_position<address>(pending)=address();
-    return root;
-}
 
 struct TaskSourceSet {
     u32 known;
@@ -88,8 +82,7 @@ TaskSourceSet combine_task_sources(address left,address right,bool either) on cp
 
 extern "C" u32 task_return_sources(address root,address identity,address output) on cpu {
     TraversalStack stack=TraversalStack(address(),0u64,0u64);
-    address pending=root;
-    clause_postorder_start(stack,address_of(pending),c_function(take_root));
+    clause_postorder_push(stack,root);
     CanonicalGraph graph=CanonicalGraph(OrderedTree(address(),0u64,0u64,0u64),IdentityTable(address(),0u64,0u64));
     let owner=address_of(graph);
     condition_node_ids(address_of(stack),owner,0);

@@ -4,16 +4,12 @@ import codec.builtin_type;
 import bootstrap.proof_facts;
 import bootstrap.numeric_bounds;
 import bootstrap.common_facts;
-import bootstrap.condition_evaluation;
 import bootstrap.names;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 bytes) on cpu from "KERNEL32.dll";
-extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 bytes) on cpu from "KERNEL32.dll";
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
-
-struct PostorderFrame { address source; u32 expanded; };
 
 address stack_slot(address records,u64 index,u64 stride) on cpu {
     return unsafe_address(address_bits(records)+index*stride);
@@ -21,17 +17,7 @@ address stack_slot(address records,u64 index,u64 stride) on cpu {
 
 void stack_push<T>(inout TraversalStack stack,T value) on cpu {
     u64 stride=size_of<T>();
-    if(stack.length==stack.capacity){
-        u64 limit=9223372036854775807u64/stride;
-        if(stack.length==limit){abort();return;}
-        u64 capacity=stack.capacity==0u64?4u64:stack.length+min(stack.length,limit-stack.length);
-        address records=stack.capacity==0u64
-            ? HeapAlloc(GetProcessHeap(),0,capacity*stride)
-            : HeapReAlloc(GetProcessHeap(),0,stack.records,capacity*stride);
-        if(records==address()){abort();return;}
-        stack.records=records;
-        stack.capacity=capacity;
-    }
+    if(stack.length==stack.capacity){grow_traversal_stack(stack,stride);}
     unsafe_position<T>(stack_slot(stack.records,stack.length,stride))=value;
     stack.length+=1u64;
 }
@@ -41,76 +27,8 @@ T stack_pop<T>(inout TraversalStack stack) on cpu {
     return unsafe_position<T>(stack_slot(stack.records,stack.length,size_of<T>()));
 }
 
-extern "C" void clause_postorder_start(inout TraversalStack stack,address context,cfn<address,address> next) on cpu
-    requires nonzero(next) {
-    address root=next(context);
-    while(root!=address()){
-        stack_push(stack,PostorderFrame(root,0));
-        root=next(context);
-    }
-    u64 left=0u64;
-    u64 right=stack.length;
-    while(left<right){
-        right-=1u64;
-        if(left==right){break;}
-        address first=stack_slot(stack.records,left,size_of<PostorderFrame>());
-        address last=stack_slot(stack.records,right,size_of<PostorderFrame>());
-        PostorderFrame saved=unsafe_position<PostorderFrame>(first);
-        unsafe_position<PostorderFrame>(first)=unsafe_position<PostorderFrame>(last);
-        unsafe_position<PostorderFrame>(last)=saved;
-        left+=1u64;
-    }
-}
-
-extern "C" address clause_postorder_next(inout TraversalStack stack,address context,
-    cfn<u32,address,address> completed) on cpu requires nonzero(completed) {
-    while(stack.length!=0u64){
-        PostorderFrame frame=stack_pop<PostorderFrame>(stack);
-        // Descendants finish before this frame and cannot visit their ancestor.
-        if(frame.expanded!=0){return frame.source;}
-        if(completed(context,frame.source)!=0){continue;}
-        SourceNode source=clause_source(frame.source);
-        if(source.kind<2){return frame.source;}
-        address right=source.kind==4&&source.truth==0 ? source.no : source.right;
-        stack_push(stack,PostorderFrame(frame.source,1));
-        stack_push(stack,PostorderFrame(right,0));
-        stack_push(stack,PostorderFrame(source.left,0));
-    }
-    return address();
-}
-
 u64 numbered_clause_key(address clause) on cpu {
     return address_bits(unsafe_position<address>(clause));
-}
-
-extern "C" u32 numbered_clause_completed(address graph,address clause) on cpu {
-    return u32(condition_node_index(graph,numbered_clause_key(clause))!=18446744073709551615u64);
-}
-
-NodeFields numbered_clause_shape(address graph,SourceNode source) on cpu {
-    if(source.kind==0){return NodeFields(NodeKind::Impossible,address(),0u64,0u64);}
-    if(source.kind==1){return NodeFields(NodeKind::Facts,source.left,0u64,0u64);}
-    address right=source.kind==4&&source.truth==0 ? source.no : source.right;
-    NodeKind kind=source.kind==3 ? NodeKind::Either : NodeKind::Both;
-    u64 first=condition_node_index(graph,numbered_clause_key(source.left));
-    u64 second=condition_node_index(graph,numbered_clause_key(right));
-    return NodeFields(kind,address(),first,second);
-}
-
-extern "C" void condition_node_ids(address storage,address graph,u32 keep_pairs) on cpu {
-    OrderedTree order=OrderedTree(address(),0u64,0u64,0u64);
-    address source=clause_postorder_next(unsafe_position<TraversalStack>(storage),graph,c_function(numbered_clause_completed));
-    while(source!=address()){
-        NodeFields shape=numbered_clause_shape(graph,clause_source(source));
-        condition_index_insert(graph,address_of(order),numbered_clause_key(source),shape,keep_pairs);
-        source=clause_postorder_next(unsafe_position<TraversalStack>(storage),graph,c_function(numbered_clause_completed));
-    }
-    fact_tree_clear(address_of(order));
-}
-
-extern "C" void traversal_stack_drop(inout TraversalStack stack) on cpu {
-    address records=stack.records;
-    if(records!=address()){HeapFree(GetProcessHeap(),0,records);}
 }
 
 usize word_at(Span span,usize index) on cpu {
@@ -799,10 +717,9 @@ extern "C" void missing_call_bounds(address source,address candidates,address mi
     TraversalStack pending=TraversalStack(address(),0u64,0u64);
     CanonicalGraph graph=CanonicalGraph(OrderedTree(address(),0u64,0u64,0u64),IdentityTable(address(),0u64,0u64));
     let owner=address_of(graph);
-    let storage=address_of(pending);
-    stack_push(pending,PostorderFrame(source,0));
-    condition_node_ids(storage,owner,0);
-    traversal_stack_drop(unsafe_position<TraversalStack>(storage));
+    clause_postorder_push(pending,source);
+    condition_node_ids(address_of(pending),owner,0);
+    traversal_stack_drop(pending);
     let root=condition_node_index(owner,numbered_clause_key(source));
     let nodes=condition_seal(owner);
 
@@ -1382,7 +1299,7 @@ extern "C" void project_call_graph(Span roots,address context,u32 shared,CallPro
     usize index = roots.count;
     while (index != 0u64) {
         index -= 1u64;
-        stack_push(stack,PostorderFrame(call_projection_root(roots,index),0));
+        clause_postorder_push(stack,call_projection_root(roots,index));
     }
     OrderedTree results = OrderedTree(address(),0u64,0u64,0u64);
     let table = address_of(results);
@@ -1399,233 +1316,6 @@ extern "C" void project_call_graph(Span roots,address context,u32 shared,CallPro
     fact_tree_clear(table);
 }
 
-
-extern "C" void canonical_normalize(address source,address output) on cpu {
- OrderedTree folded=OrderedTree(address(),0u64,0u64,0u64);
- address bounds=address_of(folded);
- numeric_bounds(source,address(),bounds);
- FactCursor cursor=fact_tree_cursor(source);
- FactCursor minima=fact_tree_cursor(bounds);
- FactView lower=read_internal_fact(address());
- bool lower_started=false;
- while(true){
-  address row=fact_tree_next(source,address_of(cursor),0);
-  if(row==address()){break;}
-  FactView fact=read_fact_fields(row);
-  if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum){continue;}
-  if(fact.kind==FactKind::Below&&fact.flag==0&&order_identity(fact.first,fact.second)==0){
-   if(inspect_fact_scalar(fact.scalar).kind<2){continue;}
-  }
-  if(fact.kind==FactKind::Index){
-   InternalUpper upper=inspect_fact_upper(fact.payload);
-   if(upper.present!=0&&upper.distance==0&&order_identity(fact.first,upper.identity)==0){continue;}
-  }
-  if(fact.kind==FactKind::NonZero){
-   if(!lower_started){lower=read_internal_fact(fact_tree_next(bounds,address_of(minima),0));lower_started=true;}
-   bool redundant=false;
-   while(lower.present!=0&&lower.kind==FactKind::Minimum){
-    i32 order=order_identity(lower.first,fact.first);
-    if(order>0){break;}
-    if(order==0&&lower.value>1u64&&inspect_fact_scalar(lower.scalar).kind==0){redundant=true;break;}
-    lower=read_internal_fact(fact_tree_next(bounds,address_of(minima),0));
-   }
-   if(redundant){continue;}
-  }
-  fact_tree_insert(output,row);
- }
- FactCursor selected=fact_tree_cursor(bounds);
- FactKey key;
- address raw=unsafe_address(address_bits(address_of(key)));
- while(true){
-  FactView bound=read_internal_fact(fact_tree_next(bounds,address_of(selected),0));
-  if(bound.present==0){break;}
-  if(bound.kind==FactKind::Minimum&&bound.value==0u64){continue;}
-  if(bound.kind==FactKind::Maximum&&bound.value==bound.mask){continue;}
-  FactScalarView scalar=inspect_fact_scalar(bound.scalar);
-  FactView zero=bound;zero.kind=FactKind::Zero;
-  if(scalar.kind<2){
-   materialize_fact(zero,raw);
-   if(fact_tree_contains(source,raw)!=0){continue;}
-  }
-  materialize_fact(fact_numeric_alias(bound,scalar.kind),raw);
-  fact_tree_insert(output,raw);
- }
- fact_tree_clear(bounds);
-}
-
-bool contract_end_equal(ContractEnd a,ContractEnd b) on cpu {return a.high==b.high&&a.low==b.low;}
-// Semantic helpers share the original typed normalizer and actual scalar fields.
-usize contract_cut(address context,address identity,address scalar,u64 upper,ContractSemanticHost host) on cpu requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- if(upper>=host.scalar(scalar).mask){return 1u64;}return host.range(context,identity,scalar,upper);
-}
-usize contract_minimum(address context,address identity,address scalar,u64 lower,ContractSemanticHost host) on cpu requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- if(lower==0u64){return 1u64;}return host.invert(context,contract_cut(context,identity,scalar,lower-1u64,host));
-}
-usize contract_zero(address context,address identity,address scalar,ContractSemanticHost host) on cpu requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- u64 zero=host.scalar(scalar).bias;usize upper=contract_cut(context,identity,scalar,zero,host);
- usize lower=contract_minimum(context,identity,scalar,zero,host);return host.operation(context,lower,upper,0);
-}
-usize contract_less(address context,address a,address b,address scalar,ContractSemanticHost host) on cpu requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- if(host.compare(a,b)==0){return 0u64;}
- FactView fact=FactView(1,FactKind::Below,a,b,address(),scalar,0u64,0u64,1,0);
- usize relation=host.atom(context,fact);usize before=contract_cut(context,a,scalar,host.scalar(scalar).mask-1u64,host);
- usize after=contract_minimum(context,b,scalar,1u64,host);relation=host.operation(context,relation,before,0);return host.operation(context,relation,after,0);
-}
-ContractIndex contract_comparison_less(address context,InternalOperand a,InternalOperand b,address scalar,ContractSemanticHost host) on cpu requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- ContractIndex result=ContractIndex(1,0u64);InternalScalar info=host.scalar(scalar);
- if(a.is_constant==0&&b.is_constant==0){result.value=contract_less(context,a.identity,b.identity,scalar,host);return result;}
- if(a.is_constant==0&&b.is_constant!=0&&host.same_scalar(b.scalar,scalar)!=0){u64 order=(b.bits&info.mask)^info.bias;
-  if(order!=0u64){result.value=contract_cut(context,a.identity,scalar,order-1u64,host);}return result;
- }
- if(a.is_constant!=0&&b.is_constant==0&&host.same_scalar(a.scalar,scalar)!=0){u64 order=(a.bits&info.mask)^info.bias;
-  if(order!=info.mask){result.value=contract_minimum(context,b.identity,scalar,order+1u64,host);}return result;
- }
- if(a.is_constant!=0&&b.is_constant!=0&&host.same_scalar(a.scalar,scalar)!=0&&host.same_scalar(b.scalar,scalar)!=0){
-  result.value=((a.bits&info.mask)^info.bias)<((b.bits&info.mask)^info.bias) ? 1u64 : 0u64;return result;
- }result.present=0;return result;
-}
-ContractIndex contract_compare(address context,BinaryOperation operation,address scalar,InternalOperand a,InternalOperand b,ContractSemanticHost host) on cpu requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- ContractIndex result=ContractIndex(0,0u64);if(host.scalar(scalar).kind>=2){return result;}
- if(operation==BinaryOperation::Less){return contract_comparison_less(context,a,b,scalar,host);}
- if(operation==BinaryOperation::Greater){return contract_comparison_less(context,b,a,scalar,host);}
- if(operation==BinaryOperation::LessEqual||operation==BinaryOperation::GreaterEqual){
-  result=operation==BinaryOperation::LessEqual ? contract_comparison_less(context,b,a,scalar,host) : contract_comparison_less(context,a,b,scalar,host);
-  if(result.present!=0){result.value=host.invert(context,result.value);}return result;
- }
- result=contract_comparison_less(context,a,b,scalar,host);if(result.present==0){return result;}
- ContractIndex right=contract_comparison_less(context,b,a,scalar,host);if(right.present==0){return right;}
- result.value=host.operation(context,result.value,right.value,1);
- if(operation==BinaryOperation::Equal){result.value=host.invert(context,result.value);}return result;
-}
-InternalOperand contract_value(address identity) on cpu {return InternalOperand(identity,0u64,address(),0);}
-extern "C" usize contract_fact(address context,FactView input,ContractSemanticHost host) on cpu
- requires nonzero(host.atom) requires nonzero(host.range) requires nonzero(host.operation) requires nonzero(host.invert) requires nonzero(host.integer) requires nonzero(host.boolean) requires nonzero(host.length) requires nonzero(host.compare) requires nonzero(host.same_scalar) requires nonzero(host.scalar) requires nonzero(host.predicate) requires nonzero(host.domain) {
- FactView fact=input;
- if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum){fact=fact_numeric_alias(fact,host.scalar(fact.scalar).kind);}
- if(fact.kind==FactKind::Minimum){return contract_minimum(context,fact.first,fact.scalar,fact.value,host);}
- if(fact.kind==FactKind::Maximum){return contract_cut(context,fact.first,fact.scalar,fact.value,host);}
- if(fact.kind==FactKind::Zero||fact.kind==FactKind::NonZero){
-  address scalar=host.integer(context,fact.first,0);
-  if(scalar!=address()){usize zero=contract_zero(context,fact.first,scalar,host);return fact.kind==FactKind::Zero ? zero : host.invert(context,zero);}
-  if(host.boolean(context,fact.first)!=0){FactView truth=fact;truth.kind=FactKind::Boolean;truth.flag=1;usize value=host.atom(context,truth);return fact.kind==FactKind::NonZero ? value : host.invert(context,value);}
- }
- if(fact.kind==FactKind::Equal||fact.kind==FactKind::NotEqual){
-  if(host.compare(fact.first,fact.second)==0){return fact.kind==FactKind::Equal ? 1u64 : 0u64;}
- }
- if(fact.kind==FactKind::Below&&host.scalar(fact.scalar).kind<2){
-  return contract_compare(context,fact.flag!=0 ? BinaryOperation::Less : BinaryOperation::LessEqual,fact.scalar,contract_value(fact.first),contract_value(fact.second),host).value;
- }
- if(fact.kind==FactKind::Predicate){
-  InternalPredicate predicate=host.predicate(fact.payload);ContractIndex value=contract_compare(context,predicate.operation,predicate.scalar,predicate.left,predicate.right,host);
-  if(value.present!=0){return fact.flag!=0 ? value.value : host.invert(context,value.value);}
- }
- if(fact.kind==FactKind::Index||fact.kind==FactKind::Outside){
-  ContractDomain domain=host.domain(fact.payload);ContractIndex relation=ContractIndex(0,0u64);
-  if(domain.kind==1){relation.present=1;if(domain.count!=0){relation.value=contract_cut(context,fact.first,host.unsigned32,u64(domain.count)-1u64,host);}}
-  else if(domain.kind==2&&domain.distance<=1){
-   address scalar=host.integer(context,fact.first,0);address other=host.integer(context,domain.identity,1);
-   if(scalar!=address()&&other!=address()&&host.scalar(scalar).kind==0&&host.same_scalar(scalar,other)!=0){
-    relation=contract_compare(context,domain.distance==0 ? BinaryOperation::LessEqual : BinaryOperation::Less,scalar,contract_value(fact.first),contract_value(domain.identity),host);
-   }
-  }else if(domain.kind==3||domain.kind==4){
-   address length=host.length(context,domain.identity);
-   if(length!=address()){
-    address scalar=host.integer(context,fact.first,0);address other=host.integer(context,length,1);
-    if(scalar!=address()&&other!=address()&&host.scalar(scalar).kind==0&&host.same_scalar(scalar,other)!=0){
-     relation=contract_compare(context,domain.kind==3 ? BinaryOperation::Less : BinaryOperation::LessEqual,scalar,contract_value(fact.first),contract_value(length),host);
-    }
-   }
-  }if(relation.present!=0){return fact.kind==FactKind::Index ? relation.value : host.invert(context,relation.value);}
- }
- u32 truth=1;
- if(fact.kind==FactKind::Boolean){truth=fact.flag;fact.flag=1;}
- else if(fact.kind==FactKind::NonZero){fact.kind=FactKind::Zero;truth=0;}
- else if(fact.kind==FactKind::Equal||fact.kind==FactKind::NotEqual){truth=fact.kind==FactKind::Equal ? 1 : 0;fact.kind=FactKind::Equal;
-  if(host.compare(fact.first,fact.second)>0){address swap=fact.first;fact.first=fact.second;fact.second=swap;}
- }else if(fact.kind==FactKind::Outside){fact.kind=FactKind::Index;truth=0;}
- else if(fact.kind==FactKind::Predicate){truth=fact.flag;fact.flag=1;}
- usize value=host.atom(context,fact);return truth!=0 ? value : host.invert(context,value);
-}
-
-extern "C" u32 contract_unary(FactView fact,cfn<InternalPredicate,address> ensures memory(read) predicate,cfn<ContractDomain,address> ensures memory(read) domain) on cpu
- requires nonzero(predicate) requires nonzero(domain) {
- if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum||fact.kind==FactKind::Zero||fact.kind==FactKind::NonZero||fact.kind==FactKind::Boolean){return 1;}
- if(fact.kind==FactKind::Index||fact.kind==FactKind::Outside){return domain(fact.payload).kind==1 ? 1 : 0;}
- if(fact.kind==FactKind::Predicate){InternalPredicate p=predicate(fact.payload);return p.left.is_constant!=0||p.right.is_constant!=0 ? 1 : 0;}return 0;
-}
-
-extern "C" u32 contract_all_unary(address context,cfn<FactView,address> next,cfn<InternalPredicate,address> ensures memory(read) predicate,cfn<ContractDomain,address> ensures memory(read) domain) on cpu
- requires nonzero(next) requires nonzero(predicate) requires nonzero(domain) {
- while(true){FactView fact=next(context);if(fact.present==0){return 1;}if(contract_unary(fact,predicate,domain)==0){return 0;}}
-}
-
-extern "C" void contract_operands(address context,u32 either,ContractOperandsHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.seen) requires nonzero(host.imported) requires nonzero(host.all_unary) requires nonzero(host.emit) {
- while(true){address clause=host.pop(context);if(clause==address()){return;}if(host.seen(context,clause)==0){continue;}
-  SourceNode node=clause_source(clause);
-  bool flatten=(either==0&&(node.kind==2||node.kind==4))||(either!=0&&node.kind==3);
-  if(flatten&&host.imported(context,clause)==0){
-   host.push(context,node.kind==4&&node.truth==0 ? node.no : node.right);
-   host.push(context,node.left);
-  }else{
-   u32 priority=node.kind==0 ? 1 : 0;
-   if(node.kind==1){priority=host.all_unary(node.left);}
-   host.emit(context,clause,priority);
-  }
- }
-}
-
-extern "C" usize contract_import(address context,address root,ContractImportHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.visit) requires nonzero(host.start) requires nonzero(host.resume) requires nonzero(host.lookup) requires nonzero(host.begin) requires nonzero(host.next) requires nonzero(host.predicate) requires nonzero(host.domain) requires nonzero(host.fact) requires nonzero(host.operation) requires nonzero(host.operand) requires nonzero(host.remember) {
- host.visit(context,root);
- while(true){ContractImport work=host.pop(context);if(work.present==0){break;}
-  if(work.fold==0){
-   if(host.lookup(context,work.clause).present!=0){continue;}SourceNode node=clause_source(work.clause);usize result=0u64;
-   if(node.kind==1){result=1u64;u32 phase=0;while(phase<2){host.begin(context,node.left);
-    while(true){FactView fact=host.next(context);if(fact.present==0){break;}
-     if(contract_unary(fact,host.predicate,host.domain)==(phase==0 ? 1 : 0)){result=host.operation(context,result,host.fact(context,fact),0);}
-    }phase+=1;
-   }}else if(node.kind!=0){u32 either=node.kind==3 ? 1 : 0;host.start(context,work.clause,either,either!=0 ? 0u64 : 1u64);continue;}
-   host.remember(context,work.clause,result);
-  }else{
-   usize next=work.next;usize result=work.result;
-   while(next<work.count&&result!=usize(work.either)){
-    address operand=host.operand(context,next);ContractIndex value=host.lookup(context,operand);if(value.present==0){break;}
-    result=host.operation(context,result,value.value,work.either);next+=1u64;
-   }
-   if(next<work.count&&result!=usize(work.either)){address operand=host.operand(context,next);host.resume(context,work.clause,work.either,next,result);host.visit(context,operand);}
-   else{host.remember(context,work.clause,result);}
-  }
- }return host.lookup(context,root).value;
-}
-
-extern "C" void contract_emit(address context,usize root,ContractEmitHost host) on cpu
- requires nonzero(host.pop) requires nonzero(host.push) requires nonzero(host.known) requires nonzero(host.load) requires nonzero(host.variable) requires nonzero(host.count) requires nonzero(host.cell) requires nonzero(host.bound) requires nonzero(host.guard) requires nonzero(host.atom) requires nonzero(host.negate) requires nonzero(host.guard_clause) requires nonzero(host.child) requires nonzero(host.both) requires nonzero(host.first) requires nonzero(host.either) requires nonzero(host.remember) requires nonzero(host.release) {
- host.push(context,root,0);
- while(true){ContractPending work=host.pop(context);if(work.present==0){return;}if(host.known(context,work.index)!=0){continue;}
-  host.load(context,work.index);usize count=host.count(context);
-  if(work.ready==0){host.push(context,work.index,1);while(count!=0u64){count-=1u64;host.push(context,host.cell(context,count).value,0);}host.release(context);continue;}
-  ContractVariable variable=host.variable(context);ContractEnd begin=ContractEnd(0u64,0u64);u32 found=0;usize at=0u64;
-  while(at<count){ContractCell cell=host.cell(context,at);at+=1u64;
-   if(cell.value!=0u64){
-    if(variable.kind==0){
-     if(begin.low!=0u64||begin.high!=0u64){FactView lower=variable.fact;lower.kind=FactKind::Minimum;lower.value=begin.low;host.bound(context,lower);}
-     if(!contract_end_equal(cell.end,variable.end)){FactView upper=variable.fact;upper.kind=FactKind::Maximum;upper.value=cell.end.low-1u64;host.bound(context,upper);}
-     host.guard(context,begin,cell.end);
-    }else{host.atom(context,variable.fact);if(begin.low==0u64&&begin.high==0u64){host.negate(context);}}
-    if(cell.value!=1u64){SourceNode guard=clause_source(host.guard_clause(context));
-     if(guard.kind==1&&guard.empty!=0){host.child(context,cell.value);}else{host.both(context,cell.value);}
-    }
-    if(found==0){host.first(context);found=1;}else{host.either(context);}
-   }begin=cell.end;
-  }host.remember(context,work.index,found);host.release(context);
- }
-}
-
-extern "C" void contract_union(address context,ContractUnionHost host) on cpu
- requires nonzero(host.case) requires nonzero(host.import) requires nonzero(host.operation) requires nonzero(host.emit) {
- u32 truth=0;while(truth<2){usize a=host.import(context,host.case(context,0,truth));usize b=host.import(context,host.case(context,1,truth));host.emit(context,truth,host.operation(context,a,b,truth));truth+=1;}
-}
 
 bool relation_wide_equal(IntegerWide a,IntegerWide b) on cpu {return a.low==b.low&&a.high==b.high;}
 bool relation_wide_nonzero(IntegerWide a) on cpu {return a.low!=0u64||a.high!=0u64;}
@@ -1944,15 +1634,6 @@ extern "C" u32 relation_facts(address context,RelationFactInput input,RelationFa
 }
 
 
-// One endpoint rule for the original source-path and public-contract consumers.
-FactView fact_numeric_alias(FactView input,u32 scalar_kind) on cpu {
- FactView fact=input;
- if(scalar_kind==0){
-  if(fact.kind==FactKind::Minimum&&fact.value==1u64){fact.kind=FactKind::NonZero;}
-  else if(fact.kind==FactKind::Maximum&&fact.value==0u64){fact.kind=FactKind::Zero;}
- }return fact;
-}
-
 RelationExpression select_relation_source_expression(RelationSourceQuery input,address id) on cpu {
  address root=relation_root(input.bounds,id);
  let tag=fact_scalar_tag(input.scalar);
@@ -2107,7 +1788,7 @@ extern "C" void proof_facts(address context,ProofFactsInput input,ProofFactsHost
  if(input.scalar.kind==3){impossible=host.boolean_cases(context);
  }else{
   usize index=0u64;
-  while(index<input.ranges){IndexBounds interval=host.range(context,index);index+=1u64;
+  while(index<input.ranges){BitRange interval=host.range(context,index);index+=1u64;
    u64 lo=interval.lower;u64 hi=min(interval.upper,input.scalar.mask);if(lo>hi){continue;}
    if(input.mode==1&&input.constant!=0){u64 value=input.bits^input.scalar.bias;lo=max(lo,value);hi=min(hi,value);if(lo>hi){continue;}}
    if(input.mode==1&&input.nonzero!=0){
@@ -2186,230 +1867,6 @@ extern "C" void output_aliases(address context,usize components,usize conditions
   FactView yes=no;yes.flag=1;
   host.join_cases(context,index,no,yes);
   index+=1u64;
- }
-}
-
-address output_result(address memo,address source) on cpu {
-    return contract_memo_emitted(memo,numbered_clause_key(source),0);
-}
-
-address output_condition(address memo,SourceNode node,address no,address yes) on cpu {
-    let key = numbered_clause_key(node.condition);
-    let previous = contract_memo_emitted(memo,key,0);
-    if (previous != address()) { return previous; }
-    clause_retain(no);
-    clause_retain(yes);
-    let result = clause_pair(StoredClauseKind::Condition,0,no,yes);
-    remember_contract_emission(memo,key,result);
-    return result;
-}
-
-address rename_output_facts(address original,address facts,address bindings) on cpu {
-    OrderedTree renamed = OrderedTree(address(),0u64,0u64,0u64);
-    let output = address_of(renamed);
-    FactCursor cursor = fact_tree_cursor(facts);
-    FactKey key;
-    let result = unsafe_address(address_bits(address_of(key)));
-    while (true) {
-        let fact = fact_tree_next(facts,address_of(cursor),0);
-        if (fact == address()) { break; }
-        rename_fact_key(fact,result,bindings,c_function(find_output_binding));
-        fact_tree_insert(output,result);
-    }
-    if (fact_tree_compare(output,facts) == i32(0)) {
-        fact_tree_clear(output);
-        clause_retain(original);
-        return original;
-    }
-    return checked_clause_facts(output);
-}
-
-address rename_output_node(address memo,address original,SourceNode node,address bindings) on cpu {
-    if (node.kind == 1 && node.empty == 0) {
-        return rename_output_facts(original,query_facts_read(original),bindings);
-    }
-    if (node.kind >= 2) {
-        let left = output_result(memo,node.left);
-        let right = output_result(memo,node.right);
-        let left_same = left == unsafe_position<address>(node.left);
-        let right_same = right == unsafe_position<address>(node.right);
-        if (node.kind == 4) {
-            let no = output_result(memo,node.no);
-            let cases_same = right_same && no == unsafe_position<address>(node.no);
-            if (!left_same || !cases_same) {
-                let condition = cases_same ? unsafe_position<address>(node.condition)
-                    : output_condition(memo,node,no,right);
-                return combine_clause_branch(left,condition,node.truth);
-            }
-        } else if (!left_same || !right_same) {
-            return node.kind == 2 ? combine_clause_both(left,right)
-                : combine_clause_either(left,right);
-        }
-    }
-    clause_retain(original);
-    return original;
-}
-
-struct OutputRenameFrame { address payload; u32 expanded; };
-
-address rename_graph_root(inout OutputRenaming renaming,address root,address bindings) on cpu {
-    let memo = address_of(renaming.memo);
-    stack_push(renaming.stack,OutputRenameFrame(root,0));
-    while (renaming.stack.length != 0u64) {
-        let frame = stack_pop<OutputRenameFrame>(renaming.stack);
-        let original = frame.payload;
-        let key = address_bits(original);
-        if (contract_memo_emitted(memo,key,0) != address()) { continue; }
-        let node = clause_source(address_of(original));
-        if (frame.expanded == 0 && node.kind >= 2) {
-            stack_push(renaming.stack,OutputRenameFrame(original,1));
-            stack_push(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.right),0));
-            if (node.kind == 4) { stack_push(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.no),0)); }
-            stack_push(renaming.stack,OutputRenameFrame(unsafe_position<address>(node.left),0));
-            continue;
-        }
-        let result = rename_output_node(memo,original,node,bindings);
-        remember_contract_emission(memo,key,result);
-    }
-    return contract_memo_emitted(memo,address_bits(root),1);
-}
-
-OutputRenaming begin_output_renaming() on cpu {
-    let empty = IdentityTable(address(),0u64,0u64);
-    return OutputRenaming(ContractClauseMemo(empty,empty,empty),TraversalStack(address(),0u64,0u64));
-}
-
-void finish_output_renaming(inout OutputRenaming renaming) on cpu {
-    traversal_stack_drop(renaming.stack);
-    drop_contract_clause_memo(address_of(renaming.memo));
-}
-
-address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu {
-    let renamed_no = rename_graph_root(renaming,no,bindings);
-    let renamed_yes = rename_graph_root(renaming,yes,bindings);
-    return clause_pair(StoredClauseKind::Condition,0,renamed_no,renamed_yes);
-}
-
-extern "C" void rename_output_clauses(address output,OutputClauseSpan roots,address bindings) on cpu {
-    OutputRenaming renaming = begin_output_renaming();
-    let has_bindings = unsafe_position<OrderedTree>(bindings).count != 0u64;
-    usize index = 0u64;
-    while (index < roots.count) {
-        let entry = stack_slot(roots.data,index,size_of<address>());
-        let slot = roots.layout == OutputClauseLayout::References ? unsafe_position<address>(entry) : entry;
-        let root = unsafe_position<address>(slot);
-        address result = root;
-        if (has_bindings) { result = rename_graph_root(renaming,root,bindings); }
-        else { clause_retain(result); }
-        unsafe_position<address>(stack_slot(output,index,size_of<address>())) = result;
-        index += 1u64;
-    }
-    finish_output_renaming(renaming);
-}
-
-address rename_output_condition(address no,address yes,address bindings) on cpu {
-    OutputRenaming renaming = begin_output_renaming();
-    let result = rename_output_pair(renaming,no,yes,bindings);
-    finish_output_renaming(renaming);
-    return result;
-}
-
-
-void apply_proof_domain(address context,address domain,ProofDomainView value,ProofDomainHost host) on cpu
- requires nonzero(host.nonzero) requires nonzero(host.bounded) requires nonzero(host.retain) {
- if(value.kind==ProofDomainKind::KnownBits&&value.value!=0u64){host.nonzero(context);}
- if(value.kind==ProofDomainKind::FixedLength){host.bounded(context,value.value);}
- else if(value.kind==ProofDomainKind::ResourceLength){host.bounded(context,4294967295u64);}
- host.retain(context,domain);
-}
-
-extern "C" void bind_proof_domain(address context,address domain,ProofDomainHost host) on cpu
- requires nonzero(host.describe) requires nonzero(host.nonzero) requires nonzero(host.bounded) requires nonzero(host.retain) {
- apply_proof_domain(context,domain,host.describe(domain),host);
-}
-
-extern "C" void refine_proof_fact(address context,u32 scalar_code,FactView fact,ProofRefinementHost host) on cpu
- requires nonzero(host.domains.describe) requires nonzero(host.domains.nonzero)
- requires nonzero(host.domains.bounded) requires nonzero(host.domains.retain)
- requires nonzero(host.deny) requires nonzero(host.range) {
- ScalarEncoding scalar=scalar_encoding(scalar_code);
- if(fact.kind==FactKind::Boolean&&scalar.kind==ScalarKind::Boolean) {
-  host.deny(context,fact.flag==0?1:0);
- }else if(fact.kind==FactKind::Index&&scalar.kind==ScalarKind::Unsigned) {
-  ProofDomainView value=host.domains.describe(fact.payload);
-  if(scalar.width==32||value.kind==ProofDomainKind::Numeric||value.kind==ProofDomainKind::KnownBits) {
-   apply_proof_domain(context,fact.payload,value,host.domains);
-  }
- }else if(fact.kind==FactKind::Minimum||fact.kind==FactKind::Maximum) {
-  if(scalar_code==u32(unsafe_position<u8>(fact.scalar))) {
-   if(fact.kind==FactKind::Minimum) {
-    host.range(context,fact.value,fact.mask);
-    if(scalar.kind!=ScalarKind::Signed&&fact.value!=0u64){host.domains.nonzero(context);}
-   }else{host.range(context,0u64,fact.value);}
-  }
- }else if(scalar.kind==ScalarKind::Unsigned||scalar.kind==ScalarKind::Signed) {
-  if(fact.kind==FactKind::Zero){
-   u64 zero=scalar.kind==ScalarKind::Signed ? 1u64<<(u64(scalar.width)-1u64) : 0u64;
-   host.range(context,zero,zero);
-  }
-  else if(fact.kind==FactKind::NonZero){host.domains.nonzero(context);}
- }
-}
-
-
-extern "C" u32 proof_length_relation(address context,u32 strict,LengthRelationHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.origin) requires nonzero(host.resource)
- requires nonzero(host.range) requires nonzero(host.sum) {
- u64 margin=u64(strict);
- IndexFields index=host.next(context,0);
- while(index.present!=0) {
-  if((index.kind==1||index.kind==2||index.kind==3)&&host.resource(context,index)!=0){return 1;}
-  if(index.distance>=margin) {
-   if(index.kind==9&&host.origin(context,1,index.first)!=0){return 1;}
-   if(index.kind==11&&(host.sum(context,index.first,index.second)!=0||host.sum(context,index.second,index.first)!=0)){return 1;}
-  }
-  index=host.next(context,0);
- }
- IndexFields length=host.next(context,1);
- while(length.present!=0) {
-  if(length.kind==12) {
-   if(length.distance>=margin&&(host.origin(context,0,length.first)!=0
-    ||host.range(context,IndexOutput::Offset,length,0,u32(length.distance-margin))!=0)){return 1;}
-   u32 minimum=length.distance>=margin?0:1;
-   if(host.range(context,IndexOutput::Upper,length,minimum,4294967295)!=0){return 1;}
-  }
-  length=host.next(context,1);
- }
- return 0;
-}
-
-
-extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofCallHost host) on cpu
- requires nonzero(host.begin) requires nonzero(host.input) requires nonzero(host.merge_input) requires nonzero(host.keep_origin)
- requires nonzero(host.domain) requires nonzero(host.direct) requires nonzero(host.common) requires nonzero(host.derived) {
- usize component=0u64;
- while(component<widths.origins||component<widths.domains) {
-  bool has_origins=component<widths.origins;
-  bool has_domains=component<widths.domains;
-  host.begin(context,component,has_origins?1:0,(has_origins||has_domains)?1:0);
-  if(has_origins) {
-   CallFactInput input=host.input(context);
-   while(input.original!=address()||input.identity!=address()) {
-    if(input.original!=address()){host.merge_input(context,input.original);}
-    else{host.keep_origin(context,input.identity);}
-    input=host.input(context);
-   }
-  }
-  if(has_domains) {
-   ProofCallDomain next=host.domain(context);
-   while(next.original!=address()) {
-    if(next.kind==1){host.common(context,next.original);}
-    else if(next.kind==2){host.derived(context,next.original);}
-    else{host.direct(context,next.original);}
-    next=host.domain(context);
-   }
-  }
-  component+=1u64;
  }
 }
 

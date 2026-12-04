@@ -363,7 +363,7 @@ struct ProofHost {
     derived: unsafe extern "C" fn(Slot, Borrowed),
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.condition_graph::project_call_proof"]
+    #[link_name = "bootstrap.predicate_cases::project_call_proof"]
     fn b_project_proof(context: Slot, widths: ProofWidths, host: ProofHost);
 }
 
