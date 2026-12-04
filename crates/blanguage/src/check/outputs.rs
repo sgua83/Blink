@@ -511,23 +511,7 @@ impl TaskGuard {
             uniform:false,literal:false,constant:None};
         let mut output=unsafe { builder.world.call(builder.template_returned(value,true)).await }?;
         if let Some(model)=&self.model {
-            let mut bindings=self.arguments.clone();
-            if let Some(returned)=returned {
-                let proof=bounds::Proof::capture(returned);
-                for (component,source) in self.returned.iter().enumerate() {
-                    bindings.insert(ValueIdentity::Register(*source),proof.project(&[component],returned.regs.len()));
-                }
-            }
-            let actual=builder.returned_storage(&output);
-            let model_proof=bounds::Proof::capture(&builder.returned_storage(model));
-            for (component,&target) in actual.regs.iter().take(model.register_count()).enumerate() {
-                let source=model.register(component);
-                let proof=bounds::Proof::default().with_identity(ValueIdentity::Register(target));
-                bindings.insert(ValueIdentity::Register(source),proof.clone());
-                if let Some(id)=model_proof.known_identity(component) {
-                    bindings.entry(id).or_insert(proof);
-                }
-            }
+            let bindings=contract_condition::written_task_bindings(&self.arguments,&self.returned,returned,&output,model);
             native_function::translate_returned(&mut output,model,&bindings,false);
         }
         residency::visit(&mut output,&mut residency::Input::new(0),

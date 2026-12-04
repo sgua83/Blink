@@ -136,3 +136,15 @@ extern "C" u32 materialize_task_conditions(address context,TaskConditionWords ho
     requires nonzero(host.next) requires nonzero(host.finish);
 extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
     requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append);
+
+struct TaskBindingExtent { address result; usize count; usize output_words; usize model_words; };
+struct TaskModelRegisters { usize model; usize actual; u32 has_symbolic; };
+struct TaskBindingHost {
+    cfn<void,address,usize,usize> result;
+    cfn<TaskModelRegisters,address,usize> model;
+    cfn<void,address,usize,usize> physical;
+    cfn<void,address,usize> symbolic;
+};
+extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,TaskBindingHost host) on cpu
+    requires nonzero(host.result) requires nonzero(host.model)
+    requires nonzero(host.physical) requires nonzero(host.symbolic);

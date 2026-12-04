@@ -1121,3 +1121,87 @@ where F: Fn(bounds::Operand) -> Option<bounds::Operand> {
     let complete = unsafe { b_materialize_task_conditions(ptr::from_mut(&mut state).cast(), host) };
     (complete != 0).then_some(state.input.mapped)
 }
+
+#[repr(C)]
+struct TaskBindingExtent {
+    result: *const Reg,
+    count: usize,
+    output_words: usize,
+    model_words: usize,
+}
+
+#[repr(C)]
+struct TaskModelRegisters {
+    model: Reg,
+    actual: Reg,
+    has_symbolic: u32,
+}
+
+#[repr(C)]
+struct TaskBindingHost {
+    result: unsafe extern "C" fn(Address, Reg, usize),
+    model: unsafe extern "C" fn(Address, usize) -> TaskModelRegisters,
+    physical: unsafe extern "C" fn(Address, Reg, Reg),
+    symbolic: unsafe extern "C" fn(Address, Reg),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::bind_task_written_model"]
+    fn bind_task_written_model(extent: TaskBindingExtent, context: Address, host: TaskBindingHost);
+}
+
+pub(super) fn written_task_bindings(arguments: &BTreeMap<ValueIdentity, bounds::Proof>,
+    result_registers: &[Reg], result: Option<&Value>, output: &Returned, model: &Returned)
+    -> BTreeMap<ValueIdentity, bounds::Proof> {
+    struct WriteBindings<'a> {
+        result: Option<(bounds::Proof, usize)>,
+        output: &'a Returned,
+        model: &'a Returned,
+        alias: Option<ValueIdentity>,
+        bindings: BTreeMap<ValueIdentity, bounds::Proof>,
+    }
+
+    unsafe extern "C" fn result_word(context: Address, register: Reg, index: usize) {
+        let state = unsafe { &mut *context.cast::<WriteBindings<'_>>() };
+        let (proof, width) = state.result.as_ref().unwrap();
+        state.bindings.insert(ValueIdentity::Register(register), proof.project(&[index], *width));
+    }
+
+    unsafe extern "C" fn model_word(context: Address, index: usize) -> TaskModelRegisters {
+        let state = unsafe { &mut *context.cast::<WriteBindings<'_>>() };
+        let register = state.model.register(index);
+        let identity = match state.model {
+            Returned::Value(value) => value.component_identity(index),
+            Returned::OwnedValue(value) => value.value.component_identity(index),
+            Returned::Dataset(data) if index == 0 => data.root.component_identity(0),
+            Returned::Dataset(data) => data.length.component_identity(0),
+            Returned::Unit => unreachable!("unit task writeback has no register"),
+        };
+        state.alias = (identity != ValueIdentity::Register(register)).then_some(identity);
+        TaskModelRegisters { model: register, actual: state.output.register(index),
+            has_symbolic: u32::from(state.alias.is_some()) }
+    }
+
+    unsafe extern "C" fn physical(context: Address, model: Reg, actual: Reg) {
+        let state = unsafe { &mut *context.cast::<WriteBindings<'_>>() };
+        state.bindings.insert(ValueIdentity::Register(model),
+            bounds::Proof::default().with_identity(ValueIdentity::Register(actual)));
+    }
+
+    unsafe extern "C" fn symbolic(context: Address, actual: Reg) {
+        let state = unsafe { &mut *context.cast::<WriteBindings<'_>>() };
+        let identity = state.alias.take().unwrap();
+        state.bindings.entry(identity)
+            .or_insert_with(|| bounds::Proof::default().with_identity(ValueIdentity::Register(actual)));
+    }
+
+    let result = result.filter(|_| !result_registers.is_empty())
+        .map(|value| (bounds::Proof::capture(value), value.regs.len()));
+    let extent = TaskBindingExtent { result: result_registers.as_ptr(),
+        count: if result.is_some() { result_registers.len() } else { 0 },
+        output_words: output.register_count(), model_words: model.register_count() };
+    let mut state = WriteBindings { result, output, model, alias: None, bindings: arguments.clone() };
+    let host = TaskBindingHost { result: result_word, model: model_word, physical, symbolic };
+    unsafe { bind_task_written_model(extent, ptr::from_mut(&mut state).cast(), host) };
+    state.bindings
+}

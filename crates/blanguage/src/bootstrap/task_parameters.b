@@ -446,3 +446,24 @@ extern "C" u32 materialize_task_result(usize count,usize available,address conte
     HeapFree(heap,0,words);
     return 1;
 }
+
+extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,TaskBindingHost host) on cpu
+    requires nonzero(host.result) requires nonzero(host.model)
+    requires nonzero(host.physical) requires nonzero(host.symbolic) {
+    usize index=0u64;
+    while(index<extent.count) {
+        let register=unsafe_position<usize>(unsafe_address(address_bits(extent.result)+index*size_of<usize>()));
+        host.result(context,register,index);
+        index+=1u64;
+    }
+    let shared=extent.output_words<extent.model_words ? extent.output_words : extent.model_words;
+    index=0u64;
+    while(index<shared) {
+        let word=host.model(context,index);
+        host.physical(context,word.model,word.actual);
+        if(word.has_symbolic!=0) {
+            host.symbolic(context,word.actual);
+        }
+        index+=1u64;
+    }
+}
