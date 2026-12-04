@@ -603,6 +603,29 @@ struct TaskMoveHost {
 extern "C" void apply_task_slots(address selection, address plan, TaskMoveHost host) on cpu
     requires nonzero(host.location) requires nonzero(host.move_slot);
 
+struct TaskOutcome {
+    TaskSelection selected;
+    address status;
+    u32 transferable;
+};
+struct TaskOutcomeExecution {
+    address context;
+    cfn<address,address> invoke;
+    cfn<address,address,address,address> collect;
+    cfn<void,address> finish_device;
+    cfn<address,address,address,address> abandon;
+};
+struct TaskOutcomeTransfer {
+    address context;
+    cfn<address,address,address,address> transfer;
+    cfn<address,address,address,address> abandon;
+};
+extern "C" void execute_task_outcome(address outcome,TaskOutcomeExecution host) on cpu
+    requires nonzero(host.invoke) requires nonzero(host.collect)
+    requires nonzero(host.finish_device) requires nonzero(host.abandon);
+extern "C" address transfer_task_outcome(address outcome,TaskOutcomeTransfer host) on cpu
+    requires nonzero(host.transfer) requires nonzero(host.abandon);
+
 struct TaskCompletionWords { u32 state; u32 extent; u32 payload; u32 success; u32 failed; };
 struct TaskCompletionLayout {
     PathHost paths;

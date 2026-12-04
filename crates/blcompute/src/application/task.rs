@@ -294,29 +294,35 @@ unsafe fn transfer(source: &mut Frame, destination: &mut Frame, selected: Select
 }
 
 struct Work {
+    payload: TaskPayload,
+    outcome: TaskOutcome,
+}
+
+struct TaskPayload {
     frame: Option<Frame>,
     entry: Entry,
     cleanup: Option<Cleanup>,
-    result_type: usize,
+    input_type: usize,
     buffers: TaskBuffers,
-    completion: Option<std::result::Result<Completion, *mut c_void>>,
 }
 
-struct Completion {
+#[repr(C)]
+#[derive(Default)]
+struct TaskOutcome {
     selected: Selection,
     status: *mut c_void,
+    transferable: u32,
 }
 
-impl Work {
-    fn abandon_result(&mut self, error: Box<dyn std::error::Error + Send + Sync>, status:*mut c_void) -> *mut c_void {
-        let error = abi::into_error(error);
+impl TaskPayload {
+    fn abandon_result(&mut self, error: *mut c_void, status:*mut c_void) -> *mut c_void {
         let error=if status.is_null(){error}else{unsafe {abi::blink_error_join(status,error)}};
         let frame = self.frame.as_mut().unwrap();
         let error = self.cleanup.map_or(error, |cleanup| unsafe {
             cleanup(frame,self.buffers.output_address(),self.buffers.input_address(),error,u32::from(status.is_null()))
         });
         let packet = TaskPacket {
-            types: &frame.definitions.types, input_type: self.result_type - 1, input: self.buffers.input(),
+            types: &frame.definitions.types, input_type: self.input_type, input: self.buffers.input(),
         };
         unsafe { packet.retire(|ty,address| abi::consumed(error,address as usize,ty.size as usize)); }
         if let Some(completions)=&frame.task_completion_writes {
@@ -398,29 +404,64 @@ impl TaskResultAccess for TaskResults<'_> {
     }
 }
 
-unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut c_void) {
-    let work = unsafe { &mut *context.cast::<Work>() };
-    let frame = work.frame.as_mut().unwrap();
-    let status = unsafe { (work.entry)(frame,work.buffers.input_address(),work.buffers.output_address()) };
-    let (input,output) = work.buffers.execution();
-    let mut selected = Selection::default();
-    let packet = TaskPacket {
-        types: &frame.definitions.types, input_type: work.result_type - 1, input,
-    };
+#[repr(C)]
+struct TaskOutcomeExecution {
+    context: *mut c_void,
+    invoke: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    collect: unsafe extern "C" fn(*mut c_void, &mut Selection, *mut c_void) -> *mut c_void,
+    finish_device: unsafe extern "C" fn(*mut c_void),
+    abandon: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void,
+}
+
+#[repr(C)]
+struct TaskOutcomeTransfer {
+    context: *mut c_void,
+    transfer: unsafe extern "C" fn(*mut c_void, &mut Selection, *mut c_void) -> *mut c_void,
+    abandon: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void,
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::execute_task_outcome"]
+    fn execute_task_outcome(outcome: &mut TaskOutcome, host: TaskOutcomeExecution);
+    #[link_name = "codec.type_layout::transfer_task_outcome"]
+    fn transfer_task_outcome(outcome: &mut TaskOutcome, host: TaskOutcomeTransfer) -> *mut c_void;
+}
+
+unsafe extern "C" fn invoke_task_body(context: *mut c_void) -> *mut c_void {
+    let payload = unsafe { &mut *context.cast::<TaskPayload>() };
+    let frame = payload.frame.as_mut().unwrap();
+    unsafe { (payload.entry)(frame, payload.buffers.input_address(), payload.buffers.output_address()) }
+}
+
+unsafe extern "C" fn collect_task_outputs(context: *mut c_void, selected: &mut Selection, status: *mut c_void) -> *mut c_void {
+    let payload = unsafe { &mut *context.cast::<TaskPayload>() };
+    let frame = payload.frame.as_mut().unwrap();
+    let (input, output) = payload.buffers.execution();
+    let packet = TaskPacket { types: &frame.definitions.types, input_type: payload.input_type, input };
     let nested = frame.task_completion_writes.as_ref().map(|writes| &writes.positions);
-    let mut results = TaskResults { datasets: &mut frame.data.datasets, selected: &mut selected, status };
-    let collected = unsafe { packet.capture(output,status.is_null(),nested,&mut results) };
-    work.completion = Some(
-        match collected {
-            Ok(()) => {
-                // Only owned CPU results leave the work thread. Device consumers end here.
-                frame.gpu_programs = Vec::new();
-                frame.device = None;
-                Ok(Completion{selected,status})
-            }
-            Err(error) => Err(work.abandon_result(error,status)),
-        },
-    );
+    let mut results = TaskResults { datasets: &mut frame.data.datasets, selected, status };
+    unsafe { packet.capture(output, status.is_null(), nested, &mut results) }
+        .err().map_or(ptr::null_mut(), abi::into_error)
+}
+
+unsafe extern "C" fn finish_task_device(context: *mut c_void) {
+    let payload = unsafe { &mut *context.cast::<TaskPayload>() };
+    let frame = payload.frame.as_mut().unwrap();
+    // Device consumers stay with the worker; the result handoff moves CPU storage.
+    frame.gpu_programs = Vec::new();
+    frame.device = None;
+}
+
+unsafe extern "C" fn abandon_task_body(context: *mut c_void, status: *mut c_void, error: *mut c_void) -> *mut c_void {
+    unsafe { &mut *context.cast::<TaskPayload>() }.abandon_result(error, status)
+}
+
+unsafe extern "system" fn execute(_: *mut c_void, context: *mut c_void, _: *mut c_void) {
+    let Work { payload, outcome } = unsafe { &mut *context.cast::<Work>() };
+    let host = TaskOutcomeExecution { context: ptr::from_mut(payload).cast(),
+        invoke: invoke_task_body, collect: collect_task_outputs, finish_device: finish_task_device,
+        abandon: abandon_task_body };
+    unsafe { execute_task_outcome(outcome, host) };
 }
 
 /// The input and output storage are the layouts bound by the originating module.
@@ -434,7 +475,6 @@ pub(super) unsafe fn start(
 ) -> Result<()> {
     let definitions = &frame.definitions;
     let input_type = &definitions.types[index];
-    let result_type = index + 1;
     let start_type = &definitions.types[index + 2];
     let layout = input_type.arguments.last().unwrap();
     let mut buffers = unsafe { input_type.task_buffers(layout,input) };
@@ -444,9 +484,8 @@ pub(super) unsafe fn start(
             input_type:index,output_base:buffers.output_address() as usize,positions:TaskResultPositions::default(),
         });
     }
-    let mut work = MaybeUninit::new(Work {
-        frame: Some(worker), entry, cleanup, buffers, result_type, completion: None,
-    });
+    let payload = TaskPayload { frame: Some(worker), entry, cleanup, input_type: index, buffers };
+    let mut work = MaybeUninit::new(Work { payload, outcome: TaskOutcome::default() });
     unsafe { start_type.clear_task_start(output); }
     let input = TaskWorkCreate { bytes: size_of::<Work>(), alignment: align_of::<Work>(),
         context: work.as_mut_ptr().cast(), initialize: initialize_task_payload, entry: execute,
@@ -466,18 +505,18 @@ struct TaskSubmission<'a> {
 unsafe extern "C" fn prepare_task_payload(context: *mut c_void, payload: *mut c_void) -> u32 {
     let submission = unsafe { &mut *context.cast::<TaskSubmission<'_>>() };
     let work = unsafe { &mut *payload.cast::<Work>() };
-    submission.result = unsafe { bind_task_frame(submission.frame, work) };
+    submission.result = unsafe { bind_task_frame(submission.frame, &mut work.payload) };
     u32::from(submission.result.is_ok())
 }
 
-unsafe fn bind_task_frame(frame: &mut Frame, work: &mut Work) -> Result<()> {
+unsafe fn bind_task_frame(frame: &mut Frame, work: &mut TaskPayload) -> Result<()> {
     let worker=work.frame.as_mut().unwrap();
     let mut selected=Selection::default();
     {
         let mut inputs = TaskInputs {
             source: frame, destination: &mut worker.data, borrowed: Selection::default(), owned: &mut selected,
         };
-        unsafe { TaskPacket::bind(&worker.definitions.types,work.result_type-1,work.buffers.input_mut(),&mut inputs)?; }
+        unsafe { TaskPacket::bind(&worker.definitions.types,work.input_type,work.buffers.input_mut(),&mut inputs)?; }
     }
     unsafe { transfer(frame,worker,selected) }
 }
@@ -492,37 +531,50 @@ pub(super) unsafe fn submit(frame: &mut Frame, owner: *mut c_void, preparation: 
 
 struct TaskCompletionOutput<'a> { frame: &'a mut Frame, completion: *mut u8 }
 
-unsafe extern "C" fn publish_task_payload(context: *mut c_void, payload: *mut c_void) -> *mut c_void {
-    let TaskCompletionOutput { frame, completion } = unsafe { &mut *context.cast::<TaskCompletionOutput<'_>>() };
-    let completion = *completion;
-    let work = unsafe { &mut *payload.cast::<Work>() };
-    let status=match work.completion.take().unwrap() {
-        Ok(Completion{selected,status})=>{
-            let worker=work.frame.as_mut().unwrap();
-            match unsafe { transfer(worker,frame,selected) } {
-                Ok(())=>{
-                    if let Some(completions)=&mut frame.task_completion_writes {
-                        let layout=frame.definitions.types[completions.input_type].arguments.last().unwrap();
-                        if layout.matches_task_completion(completions.output_base as *const u8, completion) {
-                            if status.is_null() {
-                                let packet = TaskPacket {
-                                    types: &worker.definitions.types, input_type: work.result_type - 1, input: work.buffers.input(),
-                                };
-                                unsafe { packet.record(work.buffers.output(),&mut completions.positions); }
-                            }
-                            if let Some(mut nested)=worker.task_completion_writes.take() {
-                                completions.positions.merge(&mut nested.positions);
-                            }
-                        }
-                    }
-                    status
-                }
-                Err(error)=>work.abandon_result(error,status),
+struct TaskOutcomePublication<'a, 'payload> {
+    destination: &'a mut Frame,
+    output: *mut u8,
+    payload: &'payload mut TaskPayload,
+}
+
+unsafe extern "C" fn transfer_task_outputs(context: *mut c_void, selected: &mut Selection, status: *mut c_void) -> *mut c_void {
+    let plan = unsafe { &mut *context.cast::<TaskOutcomePublication<'_, '_>>() };
+    let payload = &mut *plan.payload;
+    let worker = payload.frame.as_mut().unwrap();
+    let destination = &mut *plan.destination;
+    if let Err(error) = unsafe { transfer(worker, destination, std::mem::take(selected)) } {
+        return abi::into_error(error);
+    }
+    if let Some(completions) = &mut destination.task_completion_writes {
+        let layout = destination.definitions.types[completions.input_type].arguments.last().unwrap();
+        if layout.matches_task_completion(completions.output_base as *const u8, plan.output) {
+            if status.is_null() {
+                let packet = TaskPacket {
+                    types: &worker.definitions.types, input_type: payload.input_type, input: payload.buffers.input(),
+                };
+                unsafe { packet.record(payload.buffers.output(), &mut completions.positions); }
+            }
+            if let Some(mut nested) = worker.task_completion_writes.take() {
+                completions.positions.merge(&mut nested.positions);
             }
         }
-        Err(error)=>error,
-    };
-    unsafe { Ty::publish_task_completion(completion,work.buffers.output(),status); }
+    }
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn abandon_task_outputs(context: *mut c_void, status: *mut c_void, error: *mut c_void) -> *mut c_void {
+    let plan = unsafe { &mut *context.cast::<TaskOutcomePublication<'_, '_>>() };
+    plan.payload.abandon_result(error, status)
+}
+
+unsafe extern "C" fn publish_task_payload(context: *mut c_void, payload: *mut c_void) -> *mut c_void {
+    let TaskCompletionOutput { frame, completion } = unsafe { &mut *context.cast::<TaskCompletionOutput<'_>>() };
+    let Work { payload, outcome } = unsafe { &mut *payload.cast::<Work>() };
+    let mut plan = TaskOutcomePublication { destination: frame, output: *completion, payload };
+    let host = TaskOutcomeTransfer { context: ptr::from_mut(&mut plan).cast(),
+        transfer: transfer_task_outputs, abandon: abandon_task_outputs };
+    let status = unsafe { transfer_task_outcome(outcome, host) };
+    unsafe { Ty::publish_task_completion(plan.output, plan.payload.buffers.output(), status); }
     status
 }
 

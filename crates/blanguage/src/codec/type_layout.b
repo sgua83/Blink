@@ -2859,6 +2859,34 @@ extern "C" void release_task_selection(address selection) on cpu {
     free(state.members);
 }
 
+extern "C" void execute_task_outcome(address outcome,TaskOutcomeExecution host) on cpu
+    requires nonzero(host.invoke) requires nonzero(host.collect)
+    requires nonzero(host.finish_device) requires nonzero(host.abandon) {
+    let status=host.invoke(host.context);
+    let selection=address_of(unsafe_position<TaskOutcome>(outcome).selected);
+    let error=host.collect(host.context,selection,status);
+    if(error==address()) {
+        host.finish_device(host.context);
+        unsafe_position<TaskOutcome>(outcome).status=status;
+        unsafe_position<TaskOutcome>(outcome).transferable=1;
+    } else {
+        let failure=host.abandon(host.context,status,error);
+        release_task_selection(selection);
+        let empty=TaskSelection(address(),0u64,0u64,0u64,address(),0u64,0u64);
+        unsafe_position<TaskOutcome>(outcome)=TaskOutcome(empty,failure,0);
+    }
+}
+
+extern "C" address transfer_task_outcome(address outcome,TaskOutcomeTransfer host) on cpu
+    requires nonzero(host.transfer) requires nonzero(host.abandon) {
+    let status=unsafe_position<TaskOutcome>(outcome).status;
+    if(unsafe_position<TaskOutcome>(outcome).transferable==0) { return status; }
+    let selection=address_of(unsafe_position<TaskOutcome>(outcome).selected);
+    let error=host.transfer(host.context,selection,status);
+    if(error!=address()) { return host.abandon(host.context,status,error); }
+    return status;
+}
+
 struct TaskSlotMove { usize source; usize destination; };
 
 TaskSlotMove task_slot_move(TaskSlotPlan plan, usize index) on cpu {
