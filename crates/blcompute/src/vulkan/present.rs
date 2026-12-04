@@ -2,42 +2,13 @@ use super::*;
 use super::execution::NativeFence;
 use std::{collections::VecDeque, rc::Weak, task::Poll};
 
-#[derive(Default)]
 pub(super) struct MaintenanceExtensions {
     khr: bool,
     ext: bool,
 }
 impl MaintenanceExtensions {
-    pub(super) fn enable(library: &Library, extensions: &mut Vec<*const c_char>) -> Result<Self> {
-        let enumerate: unsafe extern "system" fn(*const c_char, *mut u32, *mut ExtensionProperties) -> i32 =
-            unsafe { library.get(null_mut(), c"vkEnumerateInstanceExtensionProperties")? };
-        let mut count = 0;
-        check(
-            unsafe { enumerate(null(), &mut count, null_mut()) },
-            "vkEnumerateInstanceExtensionProperties(count)",
-        )?;
-        let mut available: Vec<ExtensionProperties> = (0..count).map(|_| zero()).collect();
-        check(
-            unsafe { enumerate(null(), &mut count, available.as_mut_ptr()) },
-            "vkEnumerateInstanceExtensionProperties",
-        )?;
-        let available = &available[..count as usize];
-        let has = |name| available.iter().any(|e| unsafe { CStr::from_ptr(e.name.as_ptr()) } == name);
-        if !has(c"VK_KHR_get_surface_capabilities2") {
-            return Ok(Self::default());
-        }
-        let khr = has(c"VK_KHR_surface_maintenance1");
-        let ext = has(c"VK_EXT_surface_maintenance1");
-        if khr || ext {
-            extensions.push(c"VK_KHR_get_surface_capabilities2".as_ptr());
-        }
-        if khr {
-            extensions.push(c"VK_KHR_surface_maintenance1".as_ptr());
-        }
-        if ext {
-            extensions.push(c"VK_EXT_surface_maintenance1".as_ptr());
-        }
-        Ok(Self { khr, ext })
+    pub(super) fn from_instance_bits(bits: u32) -> Self {
+        Self { khr: bits & 2 != 0, ext: bits & 4 != 0 }
     }
 
     pub(super) fn device_extension(&self, available: &[ExtensionProperties]) -> Option<&'static CStr> {

@@ -76,29 +76,6 @@ pub struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VkApplicationInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub pApplicationName: *const c_char,
-    pub applicationVersion: u32,
-    pub pEngineName: *const c_char,
-    pub engineVersion: u32,
-    pub apiVersion: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkInstanceCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub pApplicationInfo: *const VkApplicationInfo,
-    pub enabledLayerCount: u32,
-    pub ppEnabledLayerNames: *const *const c_char,
-    pub enabledExtensionCount: u32,
-    pub ppEnabledExtensionNames: *const *const c_char,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct VkDeviceQueueCreateInfo {
     pub sType: u32,
     pub pNext: *const c_void,

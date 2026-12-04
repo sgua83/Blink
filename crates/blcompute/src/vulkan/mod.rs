@@ -4,6 +4,7 @@ mod compact;
 mod commands;
 mod descriptors;
 mod execution;
+mod instances;
 mod memory;
 mod pipelines;
 mod prefix;
@@ -99,9 +100,7 @@ struct InstanceOwner {
 }
 impl Drop for InstanceOwner {
     fn drop(&mut self) {
-        unsafe {
-            (self.destroy)(self.instance, null());
-        }
+        unsafe { instances::destroy_instance(self.instance, self.destroy) };
     }
 }
 /// Vulkan 实例；物理设备与逻辑设备共同持有其实际生命周期。
@@ -118,84 +117,15 @@ impl Instance {
         Self::create(true)
     }
     fn create(presentation: bool) -> Result<Self> {
-        unsafe {
-            let library = Library::new()?;
-            let create: unsafe extern "system" fn(
-                *const VkInstanceCreateInfo,
-                *const c_void,
-                *mut VkInstance,
-            ) -> i32 = library.get(null_mut(), c"vkCreateInstance")?;
-            let mut app: VkApplicationInfo = zero();
-            app.sType = 0;
-            app.pApplicationName = c"BLCompute".as_ptr();
-            app.pEngineName = c"BLCompute".as_ptr();
-            app.apiVersion = (1 << 22) | (2 << 12);
-            let mut extensions = Vec::new();
-            let present_maintenance = if presentation {
-                extensions.extend([c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()]);
-                present::MaintenanceExtensions::enable(&library, &mut extensions)?
-            } else {
-                present::MaintenanceExtensions::default()
-            };
-            let mut info: VkInstanceCreateInfo = zero();
-            info.sType = 1;
-            info.pApplicationInfo = &app;
-            info.enabledExtensionCount = extensions.len() as u32;
-            info.ppEnabledExtensionNames = extensions.as_ptr();
-            let mut instance = null_mut();
-            check(create(&info, null(), &mut instance), "vkCreateInstance")?;
-            let destroy = library.get(instance, c"vkDestroyInstance")?;
-            Ok(Self {
-                owner: Rc::new(InstanceOwner {
-                    instance,
-                    destroy,
-                    library,
-                    presentation,
-                    present_maintenance,
-                }),
-            })
-        }
+        let library = Library::new()?;
+        let (instance, destroy, present_maintenance) = instances::create(&library, presentation)?;
+        Ok(Self { owner: Rc::new(InstanceOwner {
+            instance, destroy, library, presentation, present_maintenance,
+        }) })
     }
     /// 返回本实例的真实物理句柄；保留驱动顺序，不筛去集成 GPU 或其他类型。
     pub fn physical_devices(&self) -> Result<Vec<PhysicalDevice>> {
-        unsafe {
-            let owner = &self.owner;
-            let instance = owner.instance;
-            let enumerate: unsafe extern "system" fn(
-                VkInstance,
-                *mut u32,
-                *mut VkPhysicalDevice,
-            ) -> i32 = owner.library.get(instance, c"vkEnumeratePhysicalDevices")?;
-            let properties: unsafe extern "system" fn(
-                VkPhysicalDevice,
-                *mut VkPhysicalDeviceProperties,
-            ) = owner
-                .library
-                .get(instance, c"vkGetPhysicalDeviceProperties")?;
-            let mut count = 0;
-            check(
-                enumerate(instance, &mut count, null_mut()),
-                "vkEnumeratePhysicalDevices(count)",
-            )?;
-            let mut devices = vec![null_mut(); count as usize];
-            check(
-                enumerate(instance, &mut count, devices.as_mut_ptr()),
-                "vkEnumeratePhysicalDevices",
-            )?;
-            devices.truncate(count as usize);
-            Ok(devices
-                .into_iter()
-                .map(|physical| {
-                    let mut p = zero();
-                    properties(physical, &mut p);
-                    PhysicalDevice {
-                        owner: owner.clone(),
-                        physical,
-                        properties: p,
-                    }
-                })
-                .collect())
-        }
+        instances::devices(&self.owner)
     }
 }
 #[repr(C)]
