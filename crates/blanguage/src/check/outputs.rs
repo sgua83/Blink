@@ -497,6 +497,10 @@ impl TaskGuard {
         self.inputs.remap(map);
     }
 
+    pub(super) fn bind_input_outputs(&mut self, bindings: &bounds::OutputBindings) {
+        self.inputs.bind_outputs(bindings);
+    }
+
     pub(super) fn map_arguments(&mut self,map:impl Fn(&bounds::Proof)->bounds::Proof) {
         for argument in self.arguments.values_mut(){*argument=map(argument);}
     }

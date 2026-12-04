@@ -2729,7 +2729,7 @@ impl<'a> OutputSource<'a> {
                 let guard = &mut guards[index];
                 guard.target = guard.target.output_bound(bindings);
                 guard.map_arguments(|proof| proof.output_bound(bindings));
-                guard.map_inputs(|word| word.map(|id| bindings.get(&id).copied()));
+                guard.bind_input_outputs(bindings);
             }
         }
     }

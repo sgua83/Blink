@@ -110,6 +110,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.task_parameters::remap_task_snapshots"]
     fn remap_snapshots(output: &mut TaskSnapshots, context: Address,
         map: unsafe extern "C" fn(Address, SnapshotOperand) -> SnapshotOperand);
+    #[link_name = "bootstrap.task_parameters::bind_task_snapshot_outputs"]
+    fn bind_snapshot_outputs(output: &mut TaskSnapshots, bindings: &bounds::OutputBindings);
     #[link_name = "bootstrap.task_parameters::materialize_task_conditions"]
     fn materialize_snapshots(source: &TaskSnapshots, context: Address, host: MaterializeHost) -> u32;
     #[link_name = "codec.value_format::contract_write_text"]
@@ -189,6 +191,10 @@ impl TaskSnapshots {
             word.operand().and_then(apply).into()
         }
         unsafe { remap_snapshots(self, ptr::from_mut(&mut apply).cast(), remap::<F>) };
+    }
+
+    pub(super) fn bind_outputs(&mut self, bindings: &bounds::OutputBindings) {
+        unsafe { bind_snapshot_outputs(self, bindings) };
     }
 
     pub(super) fn materialize<F>(&self, builder: &mut Builder<'_>, map: F) -> Option<BTreeMap<String, Value>>

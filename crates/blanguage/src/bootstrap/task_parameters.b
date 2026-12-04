@@ -1,6 +1,7 @@
 module bootstrap.task_parameters;
 import bootstrap.names;
 import bootstrap.ordered_tree;
+import bootstrap.output_bindings;
 
 struct Walk {
     address root; usize input; usize argument;
@@ -495,6 +496,23 @@ extern "C" void remap_task_snapshots(address snapshots,address context,cfn<Snaps
         }
         current=next_task_snapshot(snapshots,address_of(cursor));
     }
+}
+
+extern "C" SnapshotOperand bind_task_snapshot_operand(address bindings,SnapshotOperand operand) on cpu {
+    if(operand.value.kind==OperandKind::Value) {
+        let source=unsafe_address(address_bits(address_of(operand.value.first)));
+        let target=find_output_binding(bindings,source);
+        if(target!=address()) {
+            let value=capture_key_operand(unsafe_address(address_bits(address_of(operand.value))));
+            return SnapshotOperand(make_key_operand(NumericOperand(value.kind,
+                capture_key_identity(target),value.scalar,value.bits)),operand.present);
+        }
+    }
+    return operand;
+}
+
+extern "C" void bind_task_snapshot_outputs(address snapshots,address bindings) on cpu {
+    remap_task_snapshots(snapshots,bindings,c_function(bind_task_snapshot_operand));
 }
 
 void append_task_word(address context,cfn<usize,address,u8,u64> constant,

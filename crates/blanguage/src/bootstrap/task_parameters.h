@@ -133,6 +133,8 @@ extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu;
 extern "C" void remap_task_snapshots(address snapshots,address context,cfn<SnapshotOperand,address,SnapshotOperand> map) on cpu
     requires nonzero(map);
 
+extern "C" void bind_task_snapshot_outputs(address snapshots,address bindings) on cpu;
+
 enum TaskWordKind:u32 { Missing=0; Register=1; Constant=2; };
 struct TaskWord { u64 value; TaskWordKind kind; u8 scalar; };
 struct TaskWordHost {
