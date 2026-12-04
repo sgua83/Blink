@@ -389,3 +389,60 @@ extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapsho
     }
     fact_tree_clear(roots);
 }
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
+void append_task_word(address context,TaskWordHost host,TaskWord word) on cpu
+    requires nonzero(host.constant) requires nonzero(host.append) {
+    let reg=word.kind==TaskWordKind::Constant ? host.constant(context,word.scalar,word.value) : word.value;
+    host.append(context,reg);
+}
+
+extern "C" u32 materialize_task_conditions(address context,TaskConditionWords host) on cpu
+    requires nonzero(host.words.word) requires nonzero(host.words.constant) requires nonzero(host.words.append)
+    requires nonzero(host.next) requires nonzero(host.finish) {
+    while(true) {
+        let group=host.next(context);
+        if(group.present==0) { return 1; }
+        usize index=0u64;
+        while(index<group.count) {
+            let word=host.words.word(context,index);
+            if(word.kind==TaskWordKind::Missing) { return 0; }
+            append_task_word(context,host.words,word);
+            index+=1u64;
+        }
+        host.finish(context);
+    }
+}
+
+extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
+    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append) {
+    if(count>available) { return 0; }
+    if(count==0u64) { return 1; }
+    let stride=size_of<TaskWord>();
+    if(count>0xffffffffffffffffu64/stride) { abort(); }
+    let heap=GetProcessHeap();
+    let words=HeapAlloc(heap,0,count*stride);
+    if(words==address()) { abort(); }
+    usize index=0u64;
+    while(index<count) {
+        let word=host.word(context,index);
+        if(word.kind==TaskWordKind::Missing) {
+            HeapFree(heap,0,words);
+            return 0;
+        }
+        unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride))=word;
+        index+=1u64;
+    }
+    index=0u64;
+    while(index<count) {
+        let word=unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride));
+        append_task_word(context,host,word);
+        index+=1u64;
+    }
+    HeapFree(heap,0,words);
+    return 1;
+}

@@ -117,3 +117,22 @@ struct TaskSnapshotHost {
 // The bound names borrow the original conditions and parameters for this call.
 extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapshotHost host) on cpu
     requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.component) requires nonzero(host.finish);
+
+enum TaskWordKind:u32 { Missing=0; Register=1; Constant=2; };
+struct TaskWord { u64 value; TaskWordKind kind; u8 scalar; };
+struct TaskWordSet { usize count; u32 present; };
+struct TaskWordHost {
+    cfn<TaskWord,address,usize> word;
+    cfn<usize,address,u8,u64> constant;
+    cfn<void,address,usize> append;
+};
+struct TaskConditionWords {
+    TaskWordHost words;
+    cfn<TaskWordSet,address> next;
+    cfn<void,address> finish;
+};
+extern "C" u32 materialize_task_conditions(address context,TaskConditionWords host) on cpu
+    requires nonzero(host.words.word) requires nonzero(host.words.constant) requires nonzero(host.words.append)
+    requires nonzero(host.next) requires nonzero(host.finish);
+extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
+    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append);

@@ -566,20 +566,7 @@ impl TaskGuard {
         &self,builder:&mut Builder<'_>,returned:&[Option<ValueIdentity>],
         bindings:&BTreeMap<ValueIdentity,bounds::Proof>,
     )->Option<Value> {
-        let operands=returned.iter().zip(&self.result.components).map(|(source,(scalar,_))| {
-            let proof=bindings.get(source.as_ref()?)?;
-            proof.known_identity(0).map(bounds::Operand::Value).or_else(||
-                proof.known_value(&Ty::scalar(*scalar)).map(|bits|bounds::Operand::Constant(*scalar,bits[0])))
-        }).collect::<Option<Vec<_>>>()?;
-        if operands.len()!=self.result.components.len(){return None;}
-        let mut regs=Vec::with_capacity(operands.len());
-        for operand in operands {
-            match operand {
-                bounds::Operand::Constant(scalar,bits)=>regs.push(builder.constant(scalar,bits).regs[0]),
-                bounds::Operand::Value(ValueIdentity::Register(reg))=>regs.push(reg),
-                _=>return None,
-            }
-        }
+        let regs=contract_condition::materialize_task_result(builder,&self.result,returned,bindings)?;
         Some(Value{ty:self.result.clone(),regs,proof:bounds::Proof::default(),
             uniform:false,literal:false,constant:None})
     }
@@ -590,19 +577,9 @@ impl TaskGuard {
     )->Result<Vec<Presence>> {
         let source=builder.scope.source().clone();
         let definition=Contract::signature(&source,"",&crate::names::Imports::EMPTY,0,&[],span);
-        let mut inputs=BTreeMap::new();
-        for (name,(ty,words)) in &self.inputs {
-            let mut regs=Vec::with_capacity(words.len());
-            for word in words {
-                match word.and_then(&map) {
-                    Some(bounds::Operand::Constant(scalar,bits))=>regs.push(builder.constant(scalar,bits).regs[0]),
-                    Some(bounds::Operand::Value(ValueIdentity::Register(reg)))=>regs.push(reg),
-                    _=>return builder.fail(span,"B224","任务条件输出所引用的实际输入快照未交接"),
-                }
-            }
-            inputs.insert(name.clone(),Value{ty:ty.clone(),regs,proof:bounds::Proof::default(),
-                uniform:false,literal:false,constant:None});
-        }
+        let Some(inputs)=contract_condition::materialize_task_conditions(builder,&self.inputs,map) else {
+            return builder.fail(span,"B224","任务条件输出所引用的实际输入快照未交接");
+        };
         let clauses=self.clauses.iter().map(|(parts,condition)|(parts.as_slice(),condition,span));
         unsafe { builder.world.call(evaluate_guards(builder,definition,&self.ty,clauses,&inputs,returned)).await }
     }
