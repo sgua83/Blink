@@ -1,16 +1,14 @@
 pub use crate::texture::{TextureInput, CpuTextureBinding, CpuTextures};
-mod collective;
 mod dataset;
 mod image;
 use image::{Allocation, LoadedCode};
-mod sort;
 use crate::{Dataset, DomainBindings, ReadDataset, Result, Value, arguments, error};
 use crate::bindings::{self, DomainRelations, StorageSlots};
 use crate::application::{FrameArguments, ResidentData};
 use blanguage::{
     ExecutableProgram, TemplateProgram,
-    ir::{ExecutionPlan as Program, Ty},
-    native::{BufferAddress, RangeResult},
+    ir::{CollectiveOperator, ExecutionPlan as Program, Ty},
+    native::{BufferAddress, RangeResult, SortCode},
 };
 pub use dataset::CpuDataset;
 use std::{ffi::c_void, sync::Arc};
@@ -64,11 +62,26 @@ struct RangeRunResult {
     failed: u32,
 }
 
+impl RangeRunResult {
+    fn into_error(self) -> Result<*mut c_void> {
+        if self.failed == 0 {
+            Ok(self.error)
+        } else {
+            Err(std::io::Error::from_raw_os_error(self.system as i32).into())
+        }
+    }
+}
+
 #[repr(C)]
 struct RangeErrorOwner {
     join: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
     release: unsafe extern "C" fn(*mut c_void),
 }
+
+const RANGE_ERROR_OWNER: RangeErrorOwner = RangeErrorOwner {
+    join: crate::application::blink_error_join,
+    release: crate::application::blink_error_destroy,
+};
 
 #[repr(C)]
 struct BufferReplacement {
@@ -172,13 +185,25 @@ unsafe fn capture_ranges<T>(
     let Some(timings) = timings.as_deref_mut().filter(|_| count != 0) else {
         return run(None);
     };
+    let mut call = reserve_range_call(timings, stage, entry, count)?;
+    let result = run(Some(call.ranges.as_mut_ptr()))?;
+    unsafe { publish_range_call(timings, call, count) };
+    Ok(result)
+}
+
+fn reserve_range_call(
+    timings: &mut CpuRangeTimings, stage: usize, entry: usize, count: usize,
+) -> Result<CpuRangeCall> {
     timings.calls.try_reserve(1)?;
     let mut ranges = Vec::new();
     ranges.try_reserve_exact(count)?;
-    let result = run(Some(ranges.as_mut_ptr()))?;
-    unsafe { ranges.set_len(count) };
-    timings.calls.push(CpuRangeCall { stage, entry, ranges });
-    Ok(result)
+    Ok(CpuRangeCall { stage, entry, ranges })
+}
+
+/// The completed invocation initialized all recorded ranges.
+unsafe fn publish_range_call(timings: &mut CpuRangeTimings, mut call: CpuRangeCall, count: usize) {
+    unsafe { call.ranges.set_len(count) };
+    timings.calls.push(call);
 }
 
 #[repr(C)]
@@ -267,14 +292,8 @@ impl RangeWork<'_> {
             partials: self.partials, result_words: self.result.words(), errors,
             parameters: self.range_parameters, parameter_words: self.range_parameter_words,
             context: self.context(timing),
-        }, RangeErrorOwner {
-            join: crate::application::blink_error_join, release: crate::application::blink_error_destroy,
-        }) };
-        if completion.failed != 0 {
-            Err(std::io::Error::from_raw_os_error(completion.system as i32).into())
-        } else {
-            Ok(completion.error)
-        }
+        }, RANGE_ERROR_OWNER) };
+        completion.into_error()
     }
 
     unsafe fn invoke_serial(
@@ -388,13 +407,139 @@ enum Continuation {
         target: usize,
     },
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SummaryRows {
+    data: *mut c_void,
+    count: usize,
+    stride: usize,
+}
+
+#[repr(C)]
+struct SummaryComponent {
+    scalar: u32,
+    offset: u32,
+}
+
+#[repr(C)]
+struct SummaryType<'a> {
+    layout: *const c_void,
+    components: usize,
+    bytes: u32,
+    component: unsafe extern "C" fn(*const c_void, usize) -> SummaryComponent,
+    borrow: std::marker::PhantomData<&'a Ty>,
+}
+
+impl<'a> SummaryType<'a> {
+    fn new(layout: &'a Ty) -> Self {
+        Self { layout: std::ptr::from_ref(layout).cast(), components: layout.components.len(),
+            bytes: layout.size, component: summary_component, borrow: std::marker::PhantomData }
+    }
+}
+
+unsafe extern "C" fn summary_component(layout: *const c_void, index: usize) -> SummaryComponent {
+    let layout = unsafe { &*layout.cast::<Ty>() };
+    let (scalar, offset) = layout.components[index];
+    SummaryComponent { scalar: scalar as u32, offset }
+}
+
+#[repr(C)]
+struct SortImage {
+    source: usize,
+    target: usize,
+    initializers: *const *mut c_void,
+    keys: usize,
+    histogram: *mut c_void,
+    scatter: *mut c_void,
+    gather: *mut c_void,
+}
+
+#[repr(C)]
+struct SortTimingSlots {
+    slots: *mut CpuRangeTiming,
+    failed: u32,
+}
+
+#[repr(C)]
+struct SortObservation {
+    context: *mut c_void,
+    stride: usize,
+    reserve: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> SortTimingSlots,
+    complete: unsafe extern "C" fn(*mut c_void),
+    publish: unsafe extern "C" fn(*mut CpuRangeTiming, NativeRangeSample, u32, u32),
+}
+
+struct SortTimingCapture<'a> {
+    timings: &'a mut CpuRangeTimings,
+    stage: usize,
+    pending: Option<(CpuRangeCall, usize)>,
+    failure: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+unsafe extern "C" fn reserve_sort_timings(context: *mut c_void, entry: *mut c_void, count: usize) -> SortTimingSlots {
+    let capture = unsafe { &mut *context.cast::<SortTimingCapture<'_>>() };
+    match reserve_range_call(capture.timings, capture.stage, entry as usize, count) {
+        Ok(mut call) => {
+            let slots = call.ranges.as_mut_ptr();
+            capture.pending = Some((call, count));
+            SortTimingSlots { slots, failed: 0 }
+        }
+        Err(error) => {
+            capture.failure = Some(error);
+            SortTimingSlots { slots: std::ptr::null_mut(), failed: 1 }
+        }
+    }
+}
+
+unsafe extern "C" fn complete_sort_timings(context: *mut c_void) {
+    let capture = unsafe { &mut *context.cast::<SortTimingCapture<'_>>() };
+    let (call, count) = capture.pending.take().expect("completed sort pass reserved its timings");
+    unsafe { publish_range_call(capture.timings, call, count) };
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.cpu_collective::reduce_summary"]
+    fn reduce_summary(rows: SummaryRows, layout: SummaryType<'_>, operation: CollectiveOperator, output: *mut u8);
+    #[link_name = "blink.windows.cpu_collective::scan_summary"]
+    fn scan_summary(rows: SummaryRows, layout: SummaryType<'_>, operation: CollectiveOperator, segmented: u32);
+    #[link_name = "blink.windows.cpu_collective::segmented_summary"]
+    fn segmented_summary(rows: SummaryRows, layout: SummaryType<'_>, operation: CollectiveOperator,
+        count: u32, output: *mut u8);
+    #[link_name = "blink.windows.cpu_collective::compact_prefix"]
+    fn compact_prefix(rows: SummaryRows, output: *mut u8);
+    #[link_name = "blink.windows.cpu_sort::sort_records"]
+    fn sort_records(image: SortImage, buffers: *const BufferAddress, count: u32, workers: u32,
+        owner: RangeErrorOwner, observation: SortObservation) -> RangeRunResult;
+}
+
+fn run_sort(
+    code: &SortCode<*mut c_void>, pointers: &[BufferAddress], count: u32, workers: u32,
+    stage: usize, timings: Option<&mut CpuRangeTimings>,
+) -> Result<()> {
+    let image = SortImage {
+        source: code.source, target: code.target, initializers: code.initialize.as_ptr(),
+        keys: code.initialize.len(), histogram: code.histogram, scatter: code.scatter, gather: code.gather,
+    };
+    let mut capture = timings.map(|timings| SortTimingCapture { timings, stage, pending: None, failure: None });
+    let context = capture.as_mut().map_or(std::ptr::null_mut(), |capture| std::ptr::from_mut(capture).cast());
+    let observation = SortObservation {
+        context, stride: size_of::<CpuRangeTiming>(), reserve: reserve_sort_timings,
+        complete: complete_sort_timings, publish: publish_range_sample,
+    };
+    let result = unsafe { sort_records(image, pointers.as_ptr(), count, workers, RANGE_ERROR_OWNER, observation) };
+    if let Some(error) = capture.and_then(|capture| capture.failure) {
+        return Err(error);
+    }
+    unsafe { crate::application::take_error(result.into_error()?) }
+}
+
 enum StageCode {
     Element {
         main: *mut c_void,
         continuation: Option<Continuation>,
         result: RangeResult,
     },
-    Sort(sort::Code),
+    Sort(SortCode<*mut c_void>),
 }
 pub struct CpuProgram {
     code: CpuCode,
@@ -705,7 +850,7 @@ impl CpuCode {
                     }
                 }
                 StageCode::Sort(code) => {
-                    for address in code.entries() {
+                    for address in code.initialize.iter().copied().chain([code.histogram, code.scatter, code.gather]) {
                         add(stage, address)?;
                     }
                 }
@@ -789,7 +934,11 @@ impl CpuCode {
     fn load_stages<C>(stages: &[blanguage::native::StageCode<C>], load: &mut impl FnMut(&C) -> *mut c_void) -> Vec<StageCode> {
         use blanguage::native::{ContinuationCode,StageCode as ImageStage};
         stages.iter().map(|image|match image{
-            ImageStage::Sort(code)=>StageCode::Sort(sort::Code::load(code,load)),
+            ImageStage::Sort(code)=>StageCode::Sort(SortCode {
+                source: code.source, target: code.target,
+                initialize: code.initialize.iter().map(&mut *load).collect(),
+                histogram: load(&code.histogram), scatter: load(&code.scatter), gather: load(&code.gather),
+            }),
             ImageStage::Element{main,continuation,result}=>StageCode::Element{
                 main:load(main),
                 continuation:continuation.as_ref().map(|continuation|match continuation{
@@ -945,7 +1094,8 @@ impl CpuCode {
                 buffers[stage.domain].count
             };
             match code {
-                StageCode::Sort(code) => sort::run(self, code, &pointers, count, stage_index, &mut errors, &mut timings)?,
+                StageCode::Sort(code) => run_sort(code, &pointers, count, self.workers as u32, stage_index,
+                    timings.as_deref_mut())?,
                 StageCode::Element { main, continuation, result } => {
                     let result = *result;
                     uniforms[0] = count;
@@ -974,12 +1124,16 @@ impl CpuCode {
                     };
                     // On success every range has written the fields and metadata consumed below.
                     self.execute(&mut ranges, &mut errors, &mut timings)?;
-                    let summaries = collective::SummaryRows::new(partials, range_count, result.words());
+                    let summaries = SummaryRows {
+                        data: partials.as_mut_ptr().cast(),
+                        count: range_count,
+                        stride: result.words() * size_of::<u32>(),
+                    };
                     if let blanguage::ir::Operation::Reduce(reduction) = &stage.operation {
                         unsafe {
                             let output = buffers[reduction.fields.target].pointer.cast::<u8>()
                                 .add(reduction.fields.target_word as usize);
-                            summaries.reduce(&reduction.ty, reduction.operator, output);
+                            reduce_summary(summaries, SummaryType::new(&reduction.ty), reduction.operator, output);
                         }
                     }
                     if let Some(continuation) = continuation {
@@ -1035,10 +1189,11 @@ impl CpuCode {
                                         unsafe {
                                             let output = buffers[reduction.count.binding].pointer.cast::<u8>()
                                                 .add(reduction.count.word as usize);
-                                            summaries.segmented_reduce(&values.ty, values.operator, count, output);
+                                            segmented_summary(summaries, SummaryType::new(&values.ty), values.operator, count, output);
                                         }
                                     } else if let blanguage::ir::Operation::ScanExclusive(scan) = &stage.operation {
-                                        unsafe { summaries.scan(&scan.ty, scan.operator, scan.head_word.is_some()) };
+                                        unsafe { scan_summary(summaries, SummaryType::new(&scan.ty), scan.operator,
+                                            u32::from(scan.head_word.is_some())) };
                                     } else {
                                         unsafe {
                                             let output = match &stage.operation {
@@ -1046,7 +1201,7 @@ impl CpuCode {
                                                     .pointer.cast::<u8>().add(compaction.count_word as usize),
                                                 _ => std::ptr::null_mut(),
                                             };
-                                            collective::compact_prefix(summaries, output);
+                                            compact_prefix(summaries, output);
                                         }
                                     }
                                     Some(next)

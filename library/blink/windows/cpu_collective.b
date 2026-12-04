@@ -22,6 +22,20 @@ void write_bits(address target, u64 bytes, u64 bits) on cpu {
     RtlMoveMemory(target, address_of(bits), bytes);
 }
 
+struct SummaryColumn { u64 offset; u32 width; u32 signed; u32 floating; CollectiveOperation operation; };
+
+SummaryColumn summary_column(SummaryComponent component, CollectiveOperation operation) on cpu {
+    let scalar = BuiltinScalar(component.scalar);
+    bool signed = scalar == BuiltinScalar::I8 || scalar == BuiltinScalar::I16
+        || scalar == BuiltinScalar::I32 || scalar == BuiltinScalar::I64;
+    bool floating = scalar == BuiltinScalar::F32 || scalar == BuiltinScalar::F64;
+    return SummaryColumn(u64(component.offset), scalar_storage_bits(component.scalar), u32(signed), u32(floating), operation);
+}
+
+u64 summary_value_bytes(u32 bytes) on cpu {
+    return ((u64(bytes) + 3u64) / 4u64) * 4u64;
+}
+
 u64 combine(SummaryColumn column, u64 left, u64 right) on cpu {
     CollectiveOperation operation = column.operation;
     if (operation == CollectiveOperation::BitAnd) { return left & right; }
@@ -51,7 +65,7 @@ u64 combine(SummaryColumn column, u64 left, u64 right) on cpu {
     return select_left ? left : right;
 }
 
-extern "C" void reduce_column(SummaryRows rows, SummaryColumn column, address output) on cpu {
+void reduce_column(SummaryRows rows, SummaryColumn column, address output) on cpu {
     u64 bytes = u64(column.width / 8);
     u64 total = collective_identity(column.operation, column.width, column.signed, column.floating);
     u64 index = 0u64;
@@ -63,7 +77,7 @@ extern "C" void reduce_column(SummaryRows rows, SummaryColumn column, address ou
     write_bits(offset_at(output, column.offset), bytes, total);
 }
 
-extern "C" void scan_column(SummaryRows rows, SummaryColumn column, u64 head, u32 segmented) on cpu {
+void scan_column(SummaryRows rows, SummaryColumn column, u64 head, u32 segmented) on cpu {
     u64 bytes = u64(column.width / 8);
     u64 prefix = collective_identity(column.operation, column.width, column.signed, column.floating);
     u64 index = 0u64;
@@ -79,7 +93,7 @@ extern "C" void scan_column(SummaryRows rows, SummaryColumn column, u64 head, u3
     }
 }
 
-extern "C" void segment_counts(SummaryRows rows, u64 metadata, u32 count, address output) on cpu {
+void segment_counts(SummaryRows rows, u64 metadata, u32 count, address output) on cpu {
     u32 segments = 0;
     u64 index = 0u64;
     while (index < rows.count) {
@@ -92,6 +106,33 @@ extern "C" void segment_counts(SummaryRows rows, u64 metadata, u32 count, addres
         index += 1u64;
     }
     unsafe_position<u32>(output) = segments;
+}
+
+extern "C" void reduce_summary(SummaryRows rows, SummaryType layout, CollectiveOperation operation, address output)
+    on cpu requires nonzero(layout.component) {
+    u64 index = 0u64;
+    while (index < layout.components) {
+        let column = summary_column(layout.component(layout.layout, index), operation);
+        reduce_column(rows, column, output);
+        index += 1u64;
+    }
+}
+
+extern "C" void scan_summary(SummaryRows rows, SummaryType layout, CollectiveOperation operation, u32 segmented)
+    on cpu requires nonzero(layout.component) {
+    let head = summary_value_bytes(layout.bytes);
+    u64 index = 0u64;
+    while (index < layout.components) {
+        let column = summary_column(layout.component(layout.layout, index), operation);
+        scan_column(rows, column, head, segmented);
+        index += 1u64;
+    }
+}
+
+extern "C" void segmented_summary(SummaryRows rows, SummaryType layout, CollectiveOperation operation,
+    u32 count, address output) on cpu requires nonzero(layout.component) {
+    scan_summary(rows, layout, operation, 1);
+    segment_counts(rows, summary_value_bytes(layout.bytes), count, output);
 }
 
 extern "C" void compact_prefix(SummaryRows rows, address output) on cpu {

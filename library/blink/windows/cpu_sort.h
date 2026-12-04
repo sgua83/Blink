@@ -1,32 +1,29 @@
 module blink.windows.cpu_sort;
 
 import blink.windows.work;
+import blink.windows.time;
 
 struct SortBuffer { address data; u64 stride; };
-struct SortPass {
-    address entry;
-    address buffers;
-    RangePlan plan;
-    address parameters;
-    u64 parameter_slot;
-    u64 parameter_words;
-};
-struct SortInput {
-    SortBuffer source;
-    SortBuffer target;
-    u32 count;
-    u32 workers;
+struct SortImage {
+    usize source;
+    usize target;
     address initializers;
-    u64 keys;
-    address histogram;
-    address scatter;
-    address gather;
-    address context;
-    cfn<u32,address,SortPass> execute;
+    usize keys;
+    cfn<address,address,address,u64,u64,address> histogram;
+    cfn<address,address,address,u64,u64,address> scatter;
+    cfn<address,address,address,u64,u64,address> gather;
 };
-enum SortStatus : u32 { Complete = 0; Allocation = 1; NativePass = 2; };
+struct SortTimingSlots { address slots; u32 failed; };
+struct SortObservation {
+    address context;
+    usize stride;
+    cfn<SortTimingSlots,address,address,usize> reserve;
+    cfn<void,address> complete;
+    cfn<void,address,CpuRangeSample,u32,u32> publish;
+};
 
-// A pass completes all its ranges before returning. The initializer table is
-// borrowed in the order supplied by the native sort image.
-extern "C" SortStatus sort_records(SortInput input) on cpu
-    requires nonzero(input.workers) requires nonzero(input.execute);
+// The image and buffer table are borrowed through the last joined native pass.
+extern "C" RangeRunResult sort_records(SortImage image, address buffers, u32 count, u32 workers,
+    RangeErrorOwner owner, SortObservation observation) on cpu
+    requires nonzero(workers) requires nonzero(owner.join) requires nonzero(owner.release)
+    requires nonzero(observation.reserve) requires nonzero(observation.complete) requires nonzero(observation.publish);
