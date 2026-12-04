@@ -16,7 +16,7 @@ pub use tool_arguments::{ToolArgument, ToolArguments};
 #[cfg(all(feature = "compiler", windows))]
 mod tool_arguments {
     use std::{
-        borrow::Cow, cell::OnceCell, ffi::OsString, os::windows::ffi::OsStringExt,
+        borrow::Cow, ffi::OsString, os::windows::ffi::OsStringExt,
         path::Path, slice, str,
     };
 
@@ -69,29 +69,25 @@ mod tool_arguments {
 
     pub struct ToolArguments {
         arguments: NativeArguments,
-        values: OnceCell<Vec<OsString>>,
     }
 
     impl ToolArguments {
         pub fn read() -> Self {
-            Self { arguments: unsafe { read_tool_arguments() }, values: OnceCell::new() }
-        }
-
-        pub fn values(&self) -> &[OsString] {
-            self.values.get_or_init(|| {
-                if self.arguments.count == 0 { return Vec::new(); }
-                let spans = unsafe { slice::from_raw_parts(self.arguments.spans, self.arguments.count) };
-                spans.iter().map(|span| OsString::from_wide(span.units())).collect()
-            })
+            Self { arguments: unsafe { read_tool_arguments() } }
         }
 
         #[doc(hidden)]
         pub fn path(&self, index: usize) -> Cow<'_, Path> {
-            if let Some(text) = self.native()[index].as_text() {
-                return Cow::Borrowed(Path::new(text));
+            match self.native()[index].as_text() {
+                Some(text) => Cow::Borrowed(Path::new(text)),
+                None => Cow::Owned(OsString::from_wide(unsafe { self.wide(index) }).into()),
             }
-            let span = unsafe { &*self.arguments.spans.add(index) };
-            Cow::Owned(OsString::from_wide(span.units()).into())
+        }
+
+        #[doc(hidden)]
+        /// The index must name an argument in this invocation.
+        pub unsafe fn wide(&self, index: usize) -> &[u16] {
+            unsafe { &*self.arguments.spans.add(index) }.units()
         }
 
         pub fn native(&self) -> &[ToolArgument] {
