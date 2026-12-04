@@ -2,6 +2,8 @@ module bootstrap.task_parameters;
 import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.names;
+import bootstrap.fact_key;
+import bootstrap.proof_facts;
 
 struct Input { address type; usize width; };
 struct Slot { usize input; usize argument; usize parent; usize component; u32 nested; };
@@ -107,33 +109,46 @@ struct LaunchOutputLayoutHost {
 extern "C" u64 layout_launch_outputs(LaunchOutputSpace space,usize count,address context,LaunchOutputLayoutHost host) on cpu
     requires nonzero(space.alignment) requires nonzero(host.inspect) requires nonzero(host.append);
 
-struct TaskSnapshotInput { NameBytes key; usize components; u32 literal; };
+struct SnapshotOperand { OperandKey value; u32 present; };
+struct TaskSnapshotRow { NameBytes name; address type; address words; usize count; };
+struct TaskSnapshotInput { NameBytes key; address value; address type; usize components; u32 literal; };
 struct TaskSnapshotHost {
     cfn<void,address,usize,address,cfn<void,address,NameBytes>> roots;
     cfn<TaskSnapshotInput,address> next;
-    cfn<void,address,usize,u32> component;
-    cfn<void,address> finish;
+    cfn<SnapshotOperand,address,usize,u32> word;
+    cfn<address,address> keep_type;
+    cfn<void,address> drop_type;
 };
-// The bound names borrow the original conditions and parameters for this call.
-extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapshotHost host) on cpu
-    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.component) requires nonzero(host.finish);
+extern "C" void capture_task_snapshots(address snapshots,usize clauses,address context,TaskSnapshotHost host) on cpu
+    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.word)
+    requires nonzero(host.keep_type) requires nonzero(host.drop_type);
+extern "C" void insert_task_snapshot(address snapshots,TaskSnapshotRow row,cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type);
+extern "C" void clone_task_snapshots(address snapshots,address copy,cfn<address,address> retain_type) on cpu
+    requires nonzero(retain_type);
+extern "C" void clear_task_snapshots(address snapshots,cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type);
+extern "C" FactCursor task_snapshot_cursor(address snapshots) on cpu;
+extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu;
+extern "C" void remap_task_snapshots(address snapshots,address context,cfn<SnapshotOperand,address,SnapshotOperand> map) on cpu
+    requires nonzero(map);
 
 enum TaskWordKind:u32 { Missing=0; Register=1; Constant=2; };
 struct TaskWord { u64 value; TaskWordKind kind; u8 scalar; };
-struct TaskWordSet { usize count; u32 present; };
 struct TaskWordHost {
     cfn<TaskWord,address,usize> word;
     cfn<usize,address,u8,u64> constant;
     cfn<void,address,usize> append;
 };
 struct TaskConditionWords {
-    TaskWordHost words;
-    cfn<TaskWordSet,address> next;
-    cfn<void,address> finish;
+    cfn<TaskWord,address,SnapshotOperand> word;
+    cfn<usize,address,u8,u64> constant;
+    cfn<void,address,usize> append;
+    cfn<void,address,TaskSnapshotRow> finish;
 };
-extern "C" u32 materialize_task_conditions(address context,TaskConditionWords host) on cpu
-    requires nonzero(host.words.word) requires nonzero(host.words.constant) requires nonzero(host.words.append)
-    requires nonzero(host.next) requires nonzero(host.finish);
+extern "C" u32 materialize_task_conditions(address snapshots,address context,TaskConditionWords host) on cpu
+    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append)
+    requires nonzero(host.finish);
 extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
     requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append);
 

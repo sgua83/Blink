@@ -7,10 +7,10 @@ type Address = *mut c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Bytes { data: *const u8, count: u64 }
+pub(super) struct Bytes { pub(super) data: *const u8, pub(super) count: u64 }
 impl Bytes {
-    fn of(text: &str) -> Self { Self { data: text.as_ptr(), count: text.len() as u64 } }
-    unsafe fn text<'a>(self) -> &'a str {
+    pub(super) fn of(text: &str) -> Self { Self { data: text.as_ptr(), count: text.len() as u64 } }
+    pub(super) unsafe fn text<'a>(self) -> &'a str {
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data, self.count as usize)) }
     }
 }
@@ -915,84 +915,17 @@ pub(super) async fn condition_type<'a>(
     Ok(unsafe { world.call(type_value(world,value,path,source,span)).await }?.layout)
 }
 
-#[repr(C)]
-struct TaskSnapshotInput {
-    key: Bytes,
-    components: usize,
-    literal: u32,
-}
+pub(super) type SnapshotRoot = unsafe extern "C" fn(Address, Bytes);
 
-type SnapshotRoot = unsafe extern "C" fn(Address, Bytes);
-
-#[repr(C)]
-struct TaskSnapshotHost {
-    roots: unsafe extern "C" fn(Address, usize, Address, SnapshotRoot),
-    next: unsafe extern "C" fn(Address) -> TaskSnapshotInput,
-    component: unsafe extern "C" fn(Address, usize, u32),
-    finish: unsafe extern "C" fn(Address),
-}
-
-unsafe extern "C" {
-    #[link_name = "bootstrap.task_parameters::capture_task_snapshots"]
-    fn b_capture_task_snapshots(clauses: usize, context: Address, host: TaskSnapshotHost);
-}
-
-type TaskSnapshots = BTreeMap<String, (Ty, Vec<Option<bounds::Operand>>)>;
-
-pub(super) fn capture_task_snapshots(clauses: &[(Vec<usize>, OutputCondition)],
-    inputs: &BTreeMap<String, Value>) -> TaskSnapshots {
-    struct Capture<'a> {
-        clauses: &'a [(Vec<usize>, OutputCondition)],
-        input: std::collections::btree_map::Iter<'a, String, Value>,
-        current: Option<(&'a String, &'a Value)>,
-        words: Vec<Option<bounds::Operand>>,
-        values: TaskSnapshots,
-    }
-
-    unsafe extern "C" fn roots(context: Address, index: usize, output: Address, emit: SnapshotRoot) {
-        let state = unsafe { &*context.cast::<Capture<'_>>() };
-        let condition = &state.clauses[index].1;
-        unsafe { b_input_names(address(condition), output, node, emit) };
-    }
-
-    unsafe extern "C" fn next(context: Address) -> TaskSnapshotInput {
-        let state = unsafe { &mut *context.cast::<Capture<'_>>() };
-        state.current = state.input.next();
-        match state.current {
-            Some((key, value)) => TaskSnapshotInput { key: Bytes::of(key),
-                components: value.regs.len(), literal: u32::from(value.constant.is_some()) },
-            None => TaskSnapshotInput { key: Bytes { data: ptr::null(), count: 0 }, components: 0, literal: 0 },
-        }
-    }
-
-    unsafe extern "C" fn component(context: Address, index: usize, literal: u32) {
-        let state = unsafe { &mut *context.cast::<Capture<'_>>() };
-        let (_, value) = state.current.unwrap();
-        let operand = if literal != 0 {
-            bounds::Operand::Constant(value.ty.components[index].0, value.constant.as_ref().unwrap()[index])
-        } else {
-            bounds::Operand::Value(ValueIdentity::Register(value.regs[index]))
-        };
-        state.words.push(Some(operand));
-    }
-
-    unsafe extern "C" fn finish(context: Address) {
-        let state = unsafe { &mut *context.cast::<Capture<'_>>() };
-        let (key, value) = state.current.take().unwrap();
-        state.values.insert(key.clone(), (value.ty.clone(), std::mem::take(&mut state.words)));
-    }
-
-    let mut state = Capture { clauses, input: inputs.iter(), current: None, words: Vec::new(), values: BTreeMap::new() };
-    let host = TaskSnapshotHost { roots, next, component, finish };
-    unsafe { b_capture_task_snapshots(clauses.len(), ptr::from_mut(&mut state).cast(), host) };
-    state.values
+pub(super) fn visit_input_names(condition: &OutputCondition, output: Address, emit: SnapshotRoot) {
+    unsafe { b_input_names(address(condition), output, node, emit) };
 }
 
 #[repr(u32)]
 enum TaskWordKind { Missing, Register, Constant }
 
 #[repr(C)]
-struct TaskWord {
+pub(super) struct TaskWord {
     value: u64,
     kind: TaskWordKind,
     scalar: Scalar,
@@ -1010,25 +943,13 @@ impl From<Option<bounds::Operand>> for TaskWord {
 }
 
 #[repr(C)]
-struct TaskWordSet { count: usize, present: u32 }
-
-#[repr(C)]
 struct TaskWordHost {
     word: unsafe extern "C" fn(Address, usize) -> TaskWord,
     constant: unsafe extern "C" fn(Address, Scalar, u64) -> Reg,
     append: unsafe extern "C" fn(Address, Reg),
 }
 
-#[repr(C)]
-struct TaskConditionWords {
-    words: TaskWordHost,
-    next: unsafe extern "C" fn(Address) -> TaskWordSet,
-    finish: unsafe extern "C" fn(Address),
-}
-
 unsafe extern "C" {
-    #[link_name = "bootstrap.task_parameters::materialize_task_conditions"]
-    fn b_materialize_task_conditions(context: Address, host: TaskConditionWords) -> u32;
     #[link_name = "bootstrap.task_parameters::materialize_task_result"]
     fn b_materialize_task_result(count: usize, available: usize, context: Address, host: TaskWordHost) -> u32;
 }
@@ -1078,48 +999,6 @@ pub(super) fn materialize_task_result(builder: &mut Builder<'_>, result: &Ty,
         b_materialize_task_result(result.components.len(), sources.len(), ptr::from_mut(&mut output).cast(), host)
     };
     (complete != 0).then_some(output.registers)
-}
-
-pub(super) fn materialize_task_conditions<F>(builder: &mut Builder<'_>, snapshots: &TaskSnapshots,
-    map: F) -> Option<BTreeMap<String, Value>>
-where F: Fn(bounds::Operand) -> Option<bounds::Operand> {
-    struct Inputs<'a, F> {
-        source: std::collections::btree_map::Iter<'a, String, (Ty, Vec<Option<bounds::Operand>>)>,
-        current: Option<(&'a String, &'a (Ty, Vec<Option<bounds::Operand>>))>,
-        mapped: BTreeMap<String, Value>,
-        map: F,
-    }
-
-    unsafe extern "C" fn next<F>(context: Address) -> TaskWordSet {
-        let state = unsafe { &mut *context.cast::<TaskWordOutput<'_, '_, Inputs<'_, F>>>() };
-        state.input.current = state.input.source.next();
-        match state.input.current {
-            Some((_, (_, words))) => TaskWordSet { count: words.len(), present: 1 },
-            None => TaskWordSet { count: 0, present: 0 },
-        }
-    }
-
-    unsafe extern "C" fn word<F>(context: Address, index: usize) -> TaskWord
-    where F: Fn(bounds::Operand) -> Option<bounds::Operand> {
-        let state = unsafe { &*context.cast::<TaskWordOutput<'_, '_, Inputs<'_, F>>>() };
-        let (_, (_, words)) = state.input.current.unwrap();
-        words[index].and_then(&state.input.map).into()
-    }
-
-    unsafe extern "C" fn finish<F>(context: Address) {
-        let state = unsafe { &mut *context.cast::<TaskWordOutput<'_, '_, Inputs<'_, F>>>() };
-        let (name, (ty, _)) = state.input.current.take().unwrap();
-        let regs = std::mem::take(&mut state.registers);
-        state.input.mapped.insert(name.clone(), Value { ty: ty.clone(), regs, proof: bounds::Proof::default(),
-            uniform: false, literal: false, constant: None });
-    }
-
-    let mut state = TaskWordOutput { builder, registers: Vec::new(),
-        input: Inputs { source: snapshots.iter(), current: None, mapped: BTreeMap::new(), map } };
-    let host = TaskConditionWords { words: TaskWordOutput::<Inputs<'_, F>>::host(word::<F>),
-        next: next::<F>, finish: finish::<F> };
-    let complete = unsafe { b_materialize_task_conditions(ptr::from_mut(&mut state).cast(), host) };
-    (complete != 0).then_some(state.input.mapped)
 }
 
 #[repr(C)]

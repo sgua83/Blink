@@ -363,8 +363,59 @@ NameBytes task_snapshot_root(NameBytes key) on cpu {
     return NameBytes(key.bytes,index);
 }
 
-extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapshotHost host) on cpu
-    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.component) requires nonzero(host.finish) {
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
+extern "C" address memcpy(address target,address source,usize size) on cpu from "ucrtbase.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
+struct TaskSnapshotRecord { OrderedNode node; TaskSnapshotRow row; };
+
+TaskSnapshotRow allocate_task_snapshot(NameBytes name,address type,usize count) on cpu {
+    let limit=0xffffffffffffffffu64;
+    let stride=size_of<SnapshotOperand>();
+    let alignment=align_of<SnapshotOperand>();
+    if(name.length>limit-(alignment-1u64)) { abort(); }
+    let offset=(name.length+(alignment-1u64))&~(alignment-1u64);
+    if(count>(limit-offset)/stride) { abort(); }
+    let storage=HeapAlloc(GetProcessHeap(),0,max(1u64,offset+count*stride));
+    if(storage==address()) { abort(); }
+    if(name.length!=0u64) { memcpy(storage,name.bytes,name.length); }
+    let words=unsafe_address(address_bits(storage)+offset);
+    return TaskSnapshotRow(NameBytes(storage,name.length),type,words,count);
+}
+
+TaskSnapshotRow copy_task_snapshot(TaskSnapshotRow row,address type) on cpu {
+    let output=allocate_task_snapshot(row.name,type,row.count);
+    if(row.count!=0u64) { memcpy(output.words,row.words,row.count*size_of<SnapshotOperand>()); }
+    return output;
+}
+
+void drop_task_snapshot(TaskSnapshotRow row,cfn<void,address> drop_type) on cpu requires nonzero(drop_type) {
+    drop_type(row.type);
+    HeapFree(GetProcessHeap(),0,row.name.bytes);
+}
+
+void store_task_snapshot(address snapshots,TaskSnapshotRow row,cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type) {
+    let stride=size_of<TaskSnapshotRecord>();
+    let place=ordered_tree_seek(snapshots,stride,address_of(row.name),c_function(compare_snapshot_roots));
+    address destination=place.entry;
+    if(destination==address()) {
+        destination=ordered_tree_insert_slot(snapshots,stride,place.parent,place.order);
+    } else {
+        drop_task_snapshot(unsafe_position<TaskSnapshotRow>(destination),drop_type);
+    }
+    unsafe_position<TaskSnapshotRow>(destination)=row;
+}
+
+address task_snapshot_word(address row,usize index) on cpu {
+    return unsafe_address(address_bits(row)+index*size_of<SnapshotOperand>());
+}
+
+extern "C" void capture_task_snapshots(address snapshots,usize clauses,address context,TaskSnapshotHost host) on cpu
+    requires nonzero(host.roots) requires nonzero(host.next) requires nonzero(host.word)
+    requires nonzero(host.keep_type) requires nonzero(host.drop_type) {
     OrderedTree names=OrderedTree(address(),0u64,0u64,0u64);
     let roots=address_of(names);
     let stride=size_of<TaskSnapshotRoot>();
@@ -379,43 +430,99 @@ extern "C" void capture_task_snapshots(usize clauses,address context,TaskSnapsho
         let root=task_snapshot_root(input.key);
         let found=ordered_tree_seek(roots,stride,address_of(root),c_function(compare_snapshot_roots));
         if(found.entry!=address()) {
+            let row=allocate_task_snapshot(input.key,host.keep_type(input.type),input.components);
             usize part=0u64;
             while(part<input.components) {
-                host.component(context,part,input.literal);
+                unsafe_position<SnapshotOperand>(task_snapshot_word(row.words,part))
+                    =host.word(input.value,part,input.literal);
                 part+=1u64;
             }
-            host.finish(context);
+            store_task_snapshot(snapshots,row,host.drop_type);
         }
     }
     fact_tree_clear(roots);
 }
 
-extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
-extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";
-extern "C" i32 HeapFree(handle heap,u32 flags,address records) on cpu from "KERNEL32.dll";
-extern "C" never abort() on cpu from "ucrtbase.dll";
-
-void append_task_word(address context,TaskWordHost host,TaskWord word) on cpu
-    requires nonzero(host.constant) requires nonzero(host.append) {
-    let reg=word.kind==TaskWordKind::Constant ? host.constant(context,word.scalar,word.value) : word.value;
-    host.append(context,reg);
+extern "C" void insert_task_snapshot(address snapshots,TaskSnapshotRow row,cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type) {
+    store_task_snapshot(snapshots,copy_task_snapshot(row,row.type),drop_type);
 }
 
-extern "C" u32 materialize_task_conditions(address context,TaskConditionWords host) on cpu
-    requires nonzero(host.words.word) requires nonzero(host.words.constant) requires nonzero(host.words.append)
-    requires nonzero(host.next) requires nonzero(host.finish) {
-    while(true) {
-        let group=host.next(context);
-        if(group.present==0) { return 1; }
+extern "C" FactCursor task_snapshot_cursor(address snapshots) on cpu {
+    return ordered_tree_cursor(snapshots,size_of<TaskSnapshotRecord>());
+}
+
+extern "C" address next_task_snapshot(address snapshots,address cursor) on cpu {
+    return ordered_tree_step(snapshots,size_of<TaskSnapshotRecord>(),cursor,0);
+}
+
+extern "C" void clone_task_snapshots(address snapshots,address copy,cfn<address,address> retain_type) on cpu
+    requires nonzero(retain_type) {
+    ordered_tree_copy(snapshots,copy,size_of<TaskSnapshotRecord>());
+    FactCursor cursor=task_snapshot_cursor(copy);
+    let row=next_task_snapshot(copy,address_of(cursor));
+    while(row!=address()) {
+        let snapshot=unsafe_position<TaskSnapshotRow>(row);
+        unsafe_position<TaskSnapshotRow>(row)=copy_task_snapshot(snapshot,retain_type(snapshot.type));
+        row=next_task_snapshot(copy,address_of(cursor));
+    }
+}
+
+extern "C" void clear_task_snapshots(address snapshots,cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type) {
+    FactCursor cursor=task_snapshot_cursor(snapshots);
+    let row=next_task_snapshot(snapshots,address_of(cursor));
+    while(row!=address()) {
+        drop_task_snapshot(unsafe_position<TaskSnapshotRow>(row),drop_type);
+        row=next_task_snapshot(snapshots,address_of(cursor));
+    }
+    fact_tree_clear(snapshots);
+}
+
+extern "C" void remap_task_snapshots(address snapshots,address context,cfn<SnapshotOperand,address,SnapshotOperand> map) on cpu
+    requires nonzero(map) {
+    FactCursor cursor=task_snapshot_cursor(snapshots);
+    let current=next_task_snapshot(snapshots,address_of(cursor));
+    while(current!=address()) {
+        let row=unsafe_position<TaskSnapshotRow>(current);
         usize index=0u64;
-        while(index<group.count) {
-            let word=host.words.word(context,index);
-            if(word.kind==TaskWordKind::Missing) { return 0; }
-            append_task_word(context,host.words,word);
+        while(index<row.count) {
+            let word=task_snapshot_word(row.words,index);
+            if(unsafe_position<SnapshotOperand>(word).present!=0) {
+                unsafe_position<SnapshotOperand>(word)=map(context,unsafe_position<SnapshotOperand>(word));
+            }
             index+=1u64;
         }
-        host.finish(context);
+        current=next_task_snapshot(snapshots,address_of(cursor));
     }
+}
+
+void append_task_word(address context,cfn<usize,address,u8,u64> constant,
+    cfn<void,address,usize> append,TaskWord word) on cpu requires nonzero(constant) requires nonzero(append) {
+    let reg=word.kind==TaskWordKind::Constant ? constant(context,word.scalar,word.value) : word.value;
+    append(context,reg);
+}
+
+extern "C" u32 materialize_task_conditions(address snapshots,address context,TaskConditionWords host) on cpu
+    requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append)
+    requires nonzero(host.finish) {
+    FactCursor cursor=task_snapshot_cursor(snapshots);
+    let current=next_task_snapshot(snapshots,address_of(cursor));
+    while(current!=address()) {
+        let row=unsafe_position<TaskSnapshotRow>(current);
+        usize index=0u64;
+        while(index<row.count) {
+            let operand=unsafe_position<SnapshotOperand>(task_snapshot_word(row.words,index));
+            if(operand.present==0) { return 0; }
+            let word=host.word(context,operand);
+            if(word.kind==TaskWordKind::Missing) { return 0; }
+            append_task_word(context,host.constant,host.append,word);
+            index+=1u64;
+        }
+        host.finish(context,row);
+        current=next_task_snapshot(snapshots,address_of(cursor));
+    }
+    return 1;
 }
 
 extern "C" u32 materialize_task_result(usize count,usize available,address context,TaskWordHost host) on cpu
@@ -440,7 +547,7 @@ extern "C" u32 materialize_task_result(usize count,usize available,address conte
     index=0u64;
     while(index<count) {
         let word=unsafe_position<TaskWord>(unsafe_address(address_bits(words)+index*stride));
-        append_task_word(context,host,word);
+        append_task_word(context,host.constant,host.append,word);
         index+=1u64;
     }
     HeapFree(heap,0,words);

@@ -7,6 +7,9 @@ use owned_presence::Presence;
 use returns::Returned;
 #[path="outputs/contract_condition.rs"]
 mod contract_condition;
+#[path="outputs/task_snapshots.rs"]
+mod task_snapshots;
+use task_snapshots::TaskSnapshots;
 use contract_condition::{ConditionPath,PathField,PathMode,add_input_names,bind_constants,condition_type,output_root,positional_index};
 use std::borrow::Cow;
 
@@ -453,7 +456,7 @@ pub(super) struct TaskGuard {
     model:Option<Returned>,
     arguments:BTreeMap<ValueIdentity,bounds::Proof>,
     returned:Vec<Reg>,
-    inputs:BTreeMap<String,(Ty,Vec<Option<bounds::Operand>>)>,
+    inputs:TaskSnapshots,
 }
 
 impl Ord for TaskGuard {
@@ -481,7 +484,7 @@ impl TaskGuard {
             let condition=unsafe { builder.world.call(bind_constants(builder.world,definition.condition_scope(),&condition,span)).await }?;
             clauses.push((components,condition));
         }
-        let inputs=contract_condition::capture_task_snapshots(&clauses,inputs);
+        let inputs=TaskSnapshots::capture(&clauses,inputs);
         Ok(Self{target,ty:ty.clone(),clauses,result:result.clone(),model,
             arguments:arguments.clone(),returned:returned.to_vec(),inputs})
     }
@@ -491,11 +494,7 @@ impl TaskGuard {
     }
 
     pub(super) fn map_inputs(&mut self, map:impl Fn(bounds::Operand)->Option<bounds::Operand>) {
-        for (_,words) in self.inputs.values_mut() {
-            for word in words {
-                *word=word.and_then(&map);
-            }
-        }
+        self.inputs.remap(map);
     }
 
     pub(super) fn map_arguments(&mut self,map:impl Fn(&bounds::Proof)->bounds::Proof) {
@@ -534,7 +533,7 @@ impl TaskGuard {
     )->Result<Vec<Presence>> {
         let source=builder.scope.source().clone();
         let definition=Contract::signature(&source,"",&crate::names::Imports::EMPTY,0,&[],span);
-        let Some(inputs)=contract_condition::materialize_task_conditions(builder,&self.inputs,map) else {
+        let Some(inputs)=self.inputs.materialize(builder,map) else {
             return builder.fail(span,"B224","任务条件输出所引用的实际输入快照未交接");
         };
         let clauses=self.clauses.iter().map(|(parts,condition)|(parts.as_slice(),condition,span));
@@ -947,7 +946,7 @@ const _: () = {
                 model: <Option<Returned> as Native>::empty(),
                 arguments: <BTreeMap<ValueIdentity, bounds::Proof> as Native>::empty(),
                 returned: <Vec<Reg> as Native>::empty(),
-                inputs: <BTreeMap<String, (Ty, Vec<Option<bounds::Operand>>)> as Native>::empty(),
+                inputs: <TaskSnapshots as Native>::empty(),
             }
         }
         unsafe fn write(&self, output: Slot) {
@@ -975,7 +974,7 @@ const _: () = {
                         arguments: contracts::write_value::<BTreeMap<ValueIdentity, bounds::Proof>>,
                         returned: contracts::write_value::<Vec<Reg>>,
                         inputs: contracts::write_value::<
-                            BTreeMap<String, (Ty, Vec<Option<bounds::Operand>>)>,
+                            TaskSnapshots,
                         >,
                     },
                 )
@@ -1006,7 +1005,7 @@ const _: () = {
                         arguments: contracts::read_value::<BTreeMap<ValueIdentity, bounds::Proof>>,
                         returned: contracts::read_value::<Vec<Reg>>,
                         inputs: contracts::read_value::<
-                            BTreeMap<String, (Ty, Vec<Option<bounds::Operand>>)>,
+                            TaskSnapshots,
                         >,
                     },
                 )
