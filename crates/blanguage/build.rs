@@ -93,6 +93,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     for (name, module) in [
         ("builtin_type", "codec/builtin_type"),
         ("value_wire", "codec/value_wire"),
+        ("resource_plan", "codec/resource_plan"),
+        ("resource_image", "codec/resource_image"),
         ("number_text", "codec/number_text"),
         ("ir_inspection", "codec/ir_inspection"),
         ("shared_type_layout", "codec/type_layout"),
@@ -111,6 +113,11 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     jobs[value_format_job].inputs.push(shared_type_layout_job);
     let value_wire_job = jobs.iter().position(|job| job.name == "value_wire").unwrap();
     jobs[value_format_job].inputs.push(value_wire_job);
+    for job in &mut jobs {
+        if matches!(job.name, "resource_plan" | "resource_image") {
+            job.inputs.push(value_wire_job);
+        }
+    }
     for (name, source) in [
         ("native_rows", "library/blink/windows/native_rows"),
         ("cpu_image", "library/blink/windows/cpu_image"),
