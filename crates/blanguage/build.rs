@@ -283,12 +283,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "dll_output" => &["bindings", "coff", "type_layout", "object_emit", "unwind", "x64_instruction", "coff_format", "coff_write"],
                 "resource_factory" => &["bindings", "coff", "object_emit", "unwind", "x64_instruction", "coff_format", "coff_write"],
                 "object_read" => &["bindings", "coff_read", "metadata_read", "names", "build_digest", "text_core", "archive", "coff", "coff_format", "coff_write"],
-                "build_schedule" => {
-                    &[]
-                }
-                "build_graph" => {
-                    &["build_schedule", "names", "path_core", "ordered_tree"]
-                }
                 "build_digest" => &["text_core"],
                 "build_dependencies" => &["build_digest", "declarations", "names", "metadata_read", "coff_read", "ordered_tree"],
                 "stack_report" => &["names", "bindings", "combine"],

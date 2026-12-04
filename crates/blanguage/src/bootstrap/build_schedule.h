@@ -29,12 +29,13 @@ struct WorkState {
  address error;
  handle done;
  address contracts;
+ u64 in_flight;
 };
 enum WorkCompletion : u64 { Failed=0u64; Complete=1u64; BindModule=2u64; PublishDeclarations=3u64; PublishInstanceInputs=4u64; PrepareEmission=5u64; PrepareViews=6u64; };
 struct WorkDependency { u64 producer; u64 consumer; };
 struct WorkResult { WorkCompletion completion; u64 checks; u64 children; address dependencies; u64 dependency_count; };
 struct WorkHost {
- cfn<WorkResult,address,u64,BuildNode,address,address,address,handle> execute;
+ cfn<void,address,address,u64,BuildNode,address,address,address,handle> execute;
  cfn<void,address,address> move_error;
  cfn<void,address> drop_error;
  cfn<void,address,u32> system_error;
@@ -50,6 +51,8 @@ extern "C" void activate_build_queue(address queue) on cpu;
 extern "C" void run_worker(address owner,address context,address error,handle semaphore,WorkHost host) on cpu
  requires nonzero(host.execute) requires nonzero(host.move_error)
  requires nonzero(host.drop_error) requires nonzero(host.system_error);
+extern "C" void publish_work(address owner,u64 index,WorkResult result,address error,WorkHost host) on cpu
+ requires nonzero(host.move_error) requires nonzero(host.drop_error) requires nonzero(host.system_error);
 extern "C" void fail_worker_start(address owner,address error,WorkHost host) on cpu
  requires nonzero(host.move_error) requires nonzero(host.drop_error);
 extern "C" u32 finish_work(address owner,u64 units,u64 jobs,cfn<void,address> drop_output) on cpu

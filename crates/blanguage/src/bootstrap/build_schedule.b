@@ -284,6 +284,19 @@ extern "C" void fail_worker_start(address owner,address error,WorkHost host) on 
     ReleaseSRWLockExclusive(lock);
 }
 
+extern "C" void publish_work(address owner,u64 index,WorkResult result,address error,WorkHost host) on cpu
+ requires nonzero(host.move_error) requires nonzero(host.drop_error) requires nonzero(host.system_error) {
+    let lock=address_of(unsafe_position<WorkState>(owner).lock);
+    let queue=unsafe_position<WorkState>(owner).queue;
+    AcquireSRWLockExclusive(lock);
+    let node=unsafe_position<BuildRow>(build_row(queue,index)).node;
+    let was_empty=unsafe_position<WorkQueue>(queue).ready_count==0u64;
+    finish_work_step(owner,queue,index,node,result,error,host);
+    unsafe_position<WorkState>(owner).in_flight-=1u64;
+    notify_work(owner,was_empty);
+    ReleaseSRWLockExclusive(lock);
+}
+
 extern "C" void run_worker(address owner,address context,address error,handle semaphore,WorkHost host) on cpu
  requires nonzero(host.execute) requires nonzero(host.move_error)
  requires nonzero(host.drop_error) requires nonzero(host.system_error) {
@@ -295,8 +308,8 @@ extern "C" void run_worker(address owner,address context,address error,handle se
     let done=unsafe_position<WorkState>(owner).done;
 
     AcquireSRWLockExclusive(lock);
-    while (work_pending(owner)) {
-        if (unsafe_position<WorkQueue>(queue).ready_count==0u64) {
+    while (work_pending(owner) || unsafe_position<WorkState>(owner).in_flight!=0u64) {
+        if (!work_pending(owner) || unsafe_position<WorkQueue>(queue).ready_count==0u64) {
             if (SleepConditionVariableSRW(changed,lock,INFINITE,0)==0) {
                 host.system_error(error,GetLastError());
                 retain_failure(owner,0u64,0u64,error,host);
@@ -325,13 +338,11 @@ extern "C" void run_worker(address owner,address context,address error,handle se
         let index=take_ready(rows,ready,unsafe_position<WorkQueue>(queue).ready_count);
         let node=unsafe_position<BuildRow>(build_row(queue,index)).node;
         let output=index<unsafe_position<WorkState>(owner).initial_jobs ? offset(outputs,index*stride) : address();
+        unsafe_position<WorkState>(owner).in_flight+=1u64;
         ReleaseSRWLockExclusive(lock);
-        // The host Worker owns the acquired permit through its call.
-        let result=host.execute(context,index,node,outputs,output,error,semaphore);
+        // The executor publishes after producing the result, even after this call returns.
+        host.execute(owner,context,index,node,outputs,output,error,semaphore);
         AcquireSRWLockExclusive(lock);
-        let was_empty=unsafe_position<WorkQueue>(queue).ready_count==0u64;
-        finish_work_step(owner,queue,index,node,result,error,host);
-        notify_work(owner,was_empty);
     }
     ReleaseSRWLockExclusive(lock);
 }

@@ -694,7 +694,7 @@ extern "C" u32 run_graph(address owner,address context,u64 capacity,handle done,
     requires nonzero(host.join) requires nonzero(host.drop_output) {
     GraphPlan graph=unsafe_position<GraphPlan>(owner);
     WorkState state=WorkState(graph.storage.queue,graph.jobs,0u64,0u64,0xffffffffffffffffu64,0u64,
-        output.slots,output.stride,output.error,done,graph.storage.contracts);
+        output.slots,output.stride,output.error,done,graph.storage.contracts,0u64);
     // Declaration work can grow the graph after the worker scope starts.
     let workers=graph.jobs>graph.units || capacity<graph.jobs ? capacity : graph.jobs;
     host.join(context,address_of(state),workers);

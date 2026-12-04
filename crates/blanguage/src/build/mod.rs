@@ -939,6 +939,8 @@ unsafe extern "C" {
     #[link_name = "bootstrap.build_schedule::run_worker"]
     fn run_worker(owner: *mut c_void, context: *const c_void, error: *mut c_void,
         semaphore: *mut c_void, host: WorkHost);
+    #[link_name = "bootstrap.build_schedule::publish_work"]
+    fn publish_work(owner: *mut c_void, index: usize, result: WorkResult, error: *mut c_void, host: WorkHost);
     #[link_name = "bootstrap.build_schedule::fail_worker_start"]
     fn fail_worker_start(owner: *mut c_void, error: *mut c_void, host: WorkHost);
     #[link_name = "bootstrap.build_graph::run_graph"]
@@ -1082,8 +1084,8 @@ struct WorkResult {
 
 #[repr(C)]
 struct WorkHost {
-    execute: unsafe extern "C" fn(*const c_void, usize, BuildNode, *const c_void,
-        *mut c_void, *mut c_void, *mut c_void) -> WorkResult,
+    execute: unsafe extern "C" fn(*mut c_void, *const c_void, usize, BuildNode, *const c_void,
+        *mut c_void, *mut c_void, *mut c_void),
     move_error: unsafe extern "C" fn(*mut c_void, *mut c_void),
     drop_error: unsafe extern "C" fn(*mut c_void),
     system_error: unsafe extern "C" fn(*mut c_void, u32),
@@ -1331,8 +1333,8 @@ impl GraphExecution<'_, '_> {
     }
 }
 
-unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, node: BuildNode,
-    outputs: *const c_void, output: *mut c_void, error: *mut c_void, semaphore: *mut c_void) -> WorkResult {
+unsafe extern "C" fn execute_unit(owner: *mut c_void, context: *const c_void, index: usize, node: BuildNode,
+    outputs: *const c_void, output: *mut c_void, error: *mut c_void, semaphore: *mut c_void) {
     let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
     let published = Published(outputs.cast());
     let result = graph.execute(semaphore, |worker| match node.work {
@@ -1383,7 +1385,7 @@ unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, node: Bu
         completion: WorkCompletion::Complete, checks: 0, children: 0,
         dependencies: ptr::null(), dependency_count: 0,
     };
-    match result {
+    let publication = match result {
         Ok(WorkProduct::Published(mut value)) => {
             let result = match &mut value {
                 GraphValue::Declared(module) => {
@@ -1430,7 +1432,8 @@ unsafe extern "C" fn execute_unit(context: *const c_void, index: usize, node: Bu
             unsafe { error.cast::<GraphError>().write(value) };
             WorkResult { completion: WorkCompletion::Failed, ..complete }
         }
-    }
+    };
+    unsafe { publish_work(owner, index, publication, error, WORK_HOST) };
 }
 
 unsafe extern "C" fn move_error(target: *mut c_void, source: *mut c_void) {
