@@ -35,7 +35,7 @@ TemporaryIdentity temporary_identity() on cpu {
     return TemporaryIdentity(units,0);
 }
 
-HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu {
+extern "C" HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu {
     NativePath name = native_path(path, units, true);
     if (name.status != 0) { return HostFileOpen(INVALID_HANDLE_VALUE, name.status); }
 
@@ -59,7 +59,7 @@ extern "C" HostFileRead read_host_file(address path, usize units) on cpu {
     return HostFileRead(bytes, 0);
 }
 
-HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu {
+extern "C" HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu {
     HostWriteResult result = HostWriteResult(HostWriteKind::Written, 0);
     usize completed = 0u64;
     while (completed < bytes) {

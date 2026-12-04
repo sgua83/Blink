@@ -4,6 +4,7 @@ import blink.windows.path_core;
 import blink.windows.process;
 import blink.windows.system;
 import bootstrap.ast_storage;
+import bootstrap.host_file;
 import bootstrap.host_sdk;
 import installer_payload;
 

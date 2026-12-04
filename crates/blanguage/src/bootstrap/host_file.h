@@ -4,6 +4,8 @@ import blink.windows.path_core;
 
 struct HostFileOpen { handle file; u32 status; };
 
+extern "C" HostFileOpen open_host_file(address path, usize units, u32 access, u32 share, u32 creation, u32 flags) on cpu;
+
 struct TemporaryIdentity { array<u16,32> units; u32 status; };
 TemporaryIdentity temporary_identity() on cpu;
 
@@ -16,6 +18,8 @@ extern "C" HostFileRead read_host_file(address path, usize units) on cpu;
 
 enum HostWriteKind:u32 { Written=0; OpenError=1; WriteError=2; NoProgress=3; CloseError=4; };
 struct HostWriteResult { HostWriteKind kind; u32 status; };
+
+extern "C" HostWriteResult write_host_bytes(handle file, address data, usize bytes) on cpu;
 
 // The path and bytes are borrowed until the synchronous file operation returns.
 extern "C" HostWriteResult write_host_input(address path, usize units, address data, usize bytes) on cpu;

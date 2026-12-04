@@ -3,6 +3,7 @@ import blink.windows.error;
 import blink.windows.file;
 import blink.windows.process;
 import blink.windows.system;
+import bootstrap.host_file;
 import bootstrap.host_sdk;
 import installer_files;
 import installer_windows;
