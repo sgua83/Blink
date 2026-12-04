@@ -579,10 +579,16 @@ struct TaskSelection {
     address members; usize capacity; usize span; usize selected;
     address words; usize words_count; usize words_capacity;
 };
-struct TaskSelectedSlot { usize slot; u32 flags; };
 extern "C" u32 select_task_slot(address selection, usize slot, u32 writable) on cpu;
 extern "C" u32 selected_task_slot(address selection, usize slot) on cpu;
-extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize first) on cpu;
+struct TaskBorrowHost {
+    address context;
+    cfn<u32,address,usize> reserve;
+    cfn<void,address,usize,u32> install;
+    cfn<void,address,address> relations;
+};
+extern "C" void install_task_borrows(address selection, TaskBorrowHost host) on cpu
+    requires nonzero(host.reserve) requires nonzero(host.install) requires nonzero(host.relations);
 extern "C" void release_task_selection(address selection) on cpu;
 struct TaskSlotPlan { address rows; usize count; usize additional; usize rejected; };
 extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, address context,

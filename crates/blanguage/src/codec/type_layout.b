@@ -2818,8 +2818,9 @@ extern "C" u32 selected_task_slot(address selection, usize slot) on cpu {
     return u32(unsafe_position<u8>(task_payload_at(state.members,slot)));
 }
 
-extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize first) on cpu {
-    let state = unsafe_position<TaskSelection>(selection);
+struct TaskSelectedSlot { usize slot; u32 flags; };
+
+TaskSelectedSlot next_selected_task_slot(read TaskSelection state, usize first) on cpu {
     usize slot = first;
     while (slot < state.span) {
         let flags = unsafe_position<u8>(task_payload_at(state.members,slot));
@@ -2827,6 +2828,18 @@ extern "C" TaskSelectedSlot next_selected_task_slot(address selection, usize fir
         slot += 1u64;
     }
     return TaskSelectedSlot(state.span,0);
+}
+
+extern "C" void install_task_borrows(address selection, TaskBorrowHost host) on cpu
+    requires nonzero(host.reserve) requires nonzero(host.install) requires nonzero(host.relations) {
+    let state = unsafe_position<TaskSelection>(selection);
+    if (state.span == 0u64 || host.reserve(host.context,state.span) == 0) { return; }
+    let member = next_selected_task_slot(state,0u64);
+    while (member.flags != 0) {
+        host.install(host.context,member.slot,u32((member.flags & 2) != 0));
+        member = next_selected_task_slot(state,member.slot+1u64);
+    }
+    host.relations(host.context,selection);
 }
 
 void remember_task_word(inout TaskSelection state, address root, usize parent, usize byte, usize slot) on cpu {
@@ -2854,14 +2867,15 @@ TaskSlotMove task_slot_move(TaskSlotPlan plan, usize index) on cpu {
 
 extern "C" TaskSlotPlan plan_task_slots(address selection, usize existing, address context,
     cfn<u32,address,usize> occupied) on cpu requires nonzero(occupied) {
-    let count = unsafe_position<TaskSelection>(selection).selected;
+    let state = unsafe_position<TaskSelection>(selection);
+    let count = state.selected;
     if (count == 0u64) { return TaskSlotPlan(address(),0u64,0u64,0u64); }
     let rows = resize_task_storage(address(),count*size_of<TaskSlotMove>());
     usize first = 0u64;
     usize target = 0u64;
     usize index = 0u64;
     while (index < count) {
-        let member = next_selected_task_slot(selection,first);
+        let member = next_selected_task_slot(state,first);
         while (target < existing && occupied(context,target) != 0) { target += 1u64; }
         if (target > 4294967295u64) { return TaskSlotPlan(rows,0u64,0u64,target); }
         let slot = task_payload_at(rows,index*size_of<TaskSlotMove>());

@@ -32,7 +32,12 @@ struct Selection {
 }
 
 #[repr(C)]
-struct SelectedTaskSlot { slot: usize, flags: u32 }
+struct TaskBorrowHost {
+    context: *mut c_void,
+    reserve: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    install: unsafe extern "C" fn(*mut c_void, usize, u32),
+    relations: unsafe extern "C" fn(*mut c_void, &Selection),
+}
 
 #[repr(C)]
 struct TaskMoveHost {
@@ -63,8 +68,8 @@ unsafe extern "C" {
     fn select_task_slot(selection: &mut Selection, slot: usize, writable: u32) -> u32;
     #[link_name = "codec.type_layout::selected_task_slot"]
     fn selected_task_slot(selection: &Selection, slot: usize) -> u32;
-    #[link_name = "codec.type_layout::next_selected_task_slot"]
-    fn next_selected_task_slot(selection: &Selection, first: usize) -> SelectedTaskSlot;
+    #[link_name = "codec.type_layout::install_task_borrows"]
+    fn install_task_borrows(selection: &Selection, host: TaskBorrowHost);
     #[link_name = "codec.type_layout::release_task_selection"]
     fn release_task_selection(selection: &mut Selection);
     #[link_name = "codec.type_layout::plan_task_slots"]
@@ -85,16 +90,6 @@ impl Selection {
 
     fn contains(&self, slot: usize) -> bool {
         unsafe { selected_task_slot(self, slot) != 0 }
-    }
-
-    fn slots(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
-        let mut first = 0;
-        std::iter::from_fn(move || {
-            let slot = unsafe { next_selected_task_slot(self, first) };
-            if slot.flags == 0 { return None; }
-            first = slot.slot + 1;
-            Some((slot.slot, slot.flags & 2 != 0))
-        })
     }
 
     fn destinations(&self, frame: &Frame) -> Result<TaskSlotPlan> {
@@ -233,27 +228,50 @@ impl TaskInputAccess for TaskInputs<'_> {
 
     fn install(&mut self) -> Result<()> {
         let borrowed = std::mem::take(&mut self.borrowed);
-        let Self { source,destination,.. } = self;
-        if borrowed.span == 0 { return Ok(()); }
-        // Borrowed element storage keeps the caller's nested handle numbers.
-        destination.datasets.try_reserve(borrowed.span)?;
-        destination.datasets.resize_with(borrowed.span,||None);
-        for (slot, writable) in borrowed.slots() {
-            let (ty, stride, count, pointer) = source.data.datasets[slot].as_ref().and_then(cpu_storage).unwrap();
-            // The parent may move storage slots while the task is still active.
-            let layout = CpuBorrowLayout::Task(ty.clone());
-            let pointer = if writable {
-                source.storage_address(slot as u32) as usize as *mut u32
-            } else {
-                pointer.cast_mut()
-            };
-            destination.datasets[slot] = Some(ResidentData::CpuBorrow(CpuBorrow {
-                layout, stride, count, pointer, writable,
-            }));
-        }
-        source.data.domains.borrow_task_into(&mut destination.domains, |slot| borrowed.contains(slot));
-        Ok(())
+        let Self { source, destination, .. } = self;
+        let mut installation = TaskBorrowInstallation { source, destination, result: Ok(()) };
+        let host = TaskBorrowHost { context: ptr::from_mut(&mut installation).cast(),
+            reserve: reserve_task_borrows, install: install_task_borrow, relations: install_task_borrow_relations };
+        unsafe { install_task_borrows(&borrowed, host) };
+        installation.result
     }
+}
+
+struct TaskBorrowInstallation<'a> {
+    source: &'a mut Frame,
+    destination: &'a mut DomainBindings<Option<ResidentData>>,
+    result: Result<()>,
+}
+
+unsafe extern "C" fn reserve_task_borrows(context: *mut c_void, span: usize) -> u32 {
+    let state = unsafe { &mut *context.cast::<TaskBorrowInstallation<'_>>() };
+    if let Err(error) = state.destination.datasets.try_reserve(span) {
+        state.result = Err(error.into());
+        return 0;
+    }
+    state.destination.datasets.resize_with(span, || None);
+    1
+}
+
+unsafe extern "C" fn install_task_borrow(context: *mut c_void, slot: usize, writable: u32) {
+    let state = unsafe { &mut *context.cast::<TaskBorrowInstallation<'_>>() };
+    let (ty, stride, count, pointer) = state.source.data.datasets[slot].as_ref().and_then(cpu_storage).unwrap();
+    // The parent may move its slots before the task completes.
+    let layout = CpuBorrowLayout::Task(ty.clone());
+    let writable = writable != 0;
+    let pointer = if writable {
+        state.source.storage_address(slot as u32) as usize as *mut u32
+    } else {
+        pointer.cast_mut()
+    };
+    state.destination.datasets[slot] = Some(ResidentData::CpuBorrow(CpuBorrow {
+        layout, stride, count, pointer, writable,
+    }));
+}
+
+unsafe extern "C" fn install_task_borrow_relations(context: *mut c_void, selected: &Selection) {
+    let state = unsafe { &mut *context.cast::<TaskBorrowInstallation<'_>>() };
+    state.source.data.domains.borrow_task_into(&mut state.destination.domains, |slot| selected.contains(slot));
 }
 
 /// Every recorded word stays live through this Frame handoff. Reserve before rewriting any word.
