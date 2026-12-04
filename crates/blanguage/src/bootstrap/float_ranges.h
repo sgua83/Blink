@@ -14,7 +14,7 @@ extern "C" f64 float_number(u32 width,u64 value) on cpu;
 extern "C" f64 float_rounded(u32 width,f64 value,u32 lower) on cpu;
 extern "C" f64 float_sum_bound(u32 width,f64 left,f64 right,u32 lower) on cpu;
 extern "C" FloatRange float_interval(u32 width,f64 low,f64 high) on cpu;
-extern "C" u32 float_comparison_possible(ComparisonKind operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu;
+u32 float_comparison_possible(ComparisonKind operation,u32 width,BitRange left,BitRange right,u32 truth_code) on compute;
 
 
 u64 fp_sign(u32 width) on cpu;

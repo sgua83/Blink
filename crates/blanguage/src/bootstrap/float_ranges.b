@@ -90,24 +90,30 @@ extern "C" FloatRange float_interval(u32 width,f64 low,f64 high) on cpu {
     if(upper==0.0f64){upper=0.0f64;}
     return FloatRange(float_order(width,fp_raw(width,lower)),float_order(width,fp_raw(width,upper)),1);
 }
-FloatInterval fp_numeric(u32 width,BitRange range) on cpu {
-    u64 lower=range.lower;u64 upper=range.upper;
-    u64 first=float_order(width,fp_raw(width,bitcast_f64(0xfff0000000000000u64)));
-    u64 last=float_order(width,fp_raw(width,bitcast_f64(0x7ff0000000000000u64)));
-    if(lower<first){lower=first;}if(upper>last){upper=last;}
-    if(lower>upper){return FloatInterval(0.0f64,0.0f64,0);}
-    f64 a=float_number(width,lower);f64 b=float_number(width,upper);f64 normal=fp_normal(width);
-    if(a>0.0f64&&a<normal){a=0.0f64;}if(b<0.0f64&&b>-normal){b=0.0f64;}
-    return FloatInterval(a,b,1);
+// Float fact endpoints already use the unsigned IEEE order. Keep the original
+// outward subnormal bounds and compare signed zeros at the same position.
+BitRange comparison_interval(BitRange range,u64 first,u64 last,u64 zero,u64 normal) on compute {
+    u64 lower=max(range.lower,first);
+    u64 upper=min(range.upper,last);
+    if(lower>upper){return BitRange(lower,upper);}
+    if(lower>=zero-1u64&&lower<zero+normal){lower=zero;}
+    if(upper>zero-normal-1u64&&upper<=zero){upper=zero;}
+    return BitRange(lower,upper);
 }
-extern "C" u32 float_comparison_possible(ComparisonKind operation,u32 width,BitRange left,BitRange right,u32 truth_code) on cpu {
+
+u32 float_comparison_possible(ComparisonKind operation,u32 width,BitRange left,BitRange right,u32 truth_code) on compute {
     if(left.lower>left.upper||right.lower>right.upper){return 0;}
-    u64 first=float_order(width,fp_raw(width,bitcast_f64(0xfff0000000000000u64)));
-    u64 last=float_order(width,fp_raw(width,bitcast_f64(0x7ff0000000000000u64)));
-    bool nan=left.lower<first||left.upper>last||right.lower<first||right.upper>last;bool truth=truth_code!=0;
+    u64 zero=width==32 ? 0x80000000u64 : 0x8000000000000000u64;
+    u64 infinity=width==32 ? 0x7f800000u64 : 0x7ff0000000000000u64;
+    u64 normal=width==32 ? 0x00800000u64 : 0x0010000000000000u64;
+    u64 first=zero-infinity-1u64;
+    u64 last=zero+infinity;
+    bool nan=left.lower<first||left.upper>last||right.lower<first||right.upper>last;
+    bool truth=truth_code!=0;
     if(nan&&truth==(operation==ComparisonKind::NotEqual)){return 1;}
-    FloatInterval a=fp_numeric(width,left);FloatInterval b=fp_numeric(width,right);
-    if(a.present==0||b.present==0){return 0;}
+    BitRange a=comparison_interval(left,first,last,zero,normal);
+    BitRange b=comparison_interval(right,first,last,zero,normal);
+    if(a.lower>a.upper||b.lower>b.upper){return 0;}
     bool possible=false;
     if(operation==ComparisonKind::Less){possible=truth ? a.lower<b.upper : a.upper>=b.lower;}
     else if(operation==ComparisonKind::LessEqual){possible=truth ? a.lower<=b.upper : a.upper>b.lower;}
