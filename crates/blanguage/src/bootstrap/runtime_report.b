@@ -9,6 +9,10 @@ import blink.windows.error;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 CreateDirectoryW(address path,address security) on cpu from "KERNEL32.dll";
+extern "C" i32 WideCharToMultiByte(u32 page,u32 flags,address input,i32 units,address output,i32 capacity,
+    address default_character,address used_default) on cpu from "KERNEL32.dll";
+extern "C" u32 UuidCreate(address identity) on cpu from "RPCRT4.dll";
 
 struct RuntimeJsonValue { ReportPart bytes; u32 kind; };
 struct RuntimeArchiveFields { RuntimeJsonValue reason; RuntimeJsonValue target; RuntimeJsonValue filenames; RuntimeJsonValue name; };
@@ -536,6 +540,88 @@ ArtifactBuffer runtime_wide(ReportPart path) on cpu {
     append_cargo_text(buffer,path.data,path.bytes);
     cargo_unit(buffer,u16(0));
     return wide;
+}
+
+array<u16,N> runtime_ascii_path<const N:u32>(read array<u8,N> text) on cpu {
+    array<u16,N> units=array<u16,N>(u16(0));
+    for (index in 0..N) {
+        units[index]=text[index]==u8(47) ? u16(92) : u16(text[index]);
+    }
+    return units;
+}
+
+void release_runtime_workspace_paths(RuntimeWorkspace workspace) on cpu {
+    if (workspace.directory.data!=address()) { release_artifact_bytes(workspace.directory.data); }
+    if (workspace.cache.data!=address()) { release_source(workspace.cache.data); }
+    if (workspace.path.data!=address()) { release_source(workspace.path.data); }
+}
+
+u32 prepare_workspace_cache(UnitSpan directory,inout ReportPart cache) on cpu {
+    let suffix=runtime_ascii_path("target/dll");
+    let name=join_owned_path(directory,UnitSpan(address_of(suffix[0]),10u64));
+    let owned=own(name,release_native_path);
+    if (name.status!=0) { return name.status; }
+    let bytes=WideCharToMultiByte(65001,128,owned.value.name,i32(name.units),address(),i32(0),address(),address());
+    if (bytes<=i32(0)) { return GetLastError(); }
+    let storage=HeapAlloc(GetProcessHeap(),0,u64(bytes));
+    if (storage==address()) { return 8; }
+    cache=ReportPart(storage,u64(bytes));
+    let written=WideCharToMultiByte(65001,128,owned.value.name,i32(name.units),storage,bytes,address(),address());
+    return written==bytes ? 0 : GetLastError();
+}
+
+u32 prepare_workspace_path(inout RuntimeWorkspace workspace,ReportPart package) on cpu {
+    let wide=runtime_wide(package);
+    workspace.directory=UnitSpan(wide.data,0u64);
+    if (wide.failed) { return 8; }
+    let crates=canonical_parent_length(UnitSpan(wide.data,wide.length/2u64-1u64));
+    let sdk=canonical_parent_length(UnitSpan(wide.data,crates));
+    if (sdk==0u64) { return 3; }
+    unsafe_position<u16>(unsafe_address(address_bits(wide.data)+sdk*2u64))=u16(0);
+    workspace.directory.length=sdk;
+    let cache_status=prepare_workspace_cache(workspace.directory,workspace.cache);
+    if (cache_status!=0) { return cache_status; }
+
+    let suffix=runtime_ascii_path("target/blc-object");
+    let parent=own(join_owned_path(workspace.directory,UnitSpan(address_of(suffix[0]),17u64)),release_native_path);
+    if (parent.value.status!=0) { return parent.value.status; }
+    let created=create_output_directories(parent.value.name,parent.value.units);
+    if (created!=0) { return created; }
+
+    array<u64,2> token=array<u64,2>(0u64);
+    let identity=UuidCreate(address_of(token[0]));
+    if (identity!=0 && identity!=1824) { return identity; }
+    array<u8,32> digits=array<u8,32>(u8(0));
+    write_hexadecimal(address_of(token[0]),16u64,address_of(digits[0]));
+    let name=runtime_ascii_path(digits);
+    let path=join_owned_path(UnitSpan(parent.value.name,parent.value.units),UnitSpan(address_of(name[0]),32u64));
+    if (path.status!=0) { return path.status; }
+    let native=own(native_path(path.name,path.units,true),release_native_path);
+    let status=native.value.status!=0 ? native.value.status :
+        (CreateDirectoryW(native.value.name,address())==0 ? GetLastError() : 0);
+    if (status!=0) {
+        release_native_path(path);
+        return status;
+    }
+    workspace.path=UnitSpan(path.name,path.units);
+    return 0;
+}
+
+extern "C" RuntimeWorkspaceOpen prepare_runtime_workspace(ReportPart package) on cpu {
+    let empty=UnitSpan(address(),0u64);
+    RuntimeWorkspace workspace=RuntimeWorkspace(empty,empty,report_absent());
+    let status=prepare_workspace_path(workspace,package);
+    if (status!=0) {
+        release_runtime_workspace_paths(workspace);
+        workspace=RuntimeWorkspace(empty,empty,report_absent());
+    }
+    return RuntimeWorkspaceOpen(workspace,status);
+}
+
+extern "C" u32 finish_runtime_workspace(RuntimeWorkspace workspace) on cpu {
+    let status=remove_runtime_workspace(workspace.path.data,workspace.path.length);
+    release_runtime_workspace_paths(workspace);
+    return status;
 }
 
 ArtifactBuffer runtime_shared_name(ReportPart cache,SourceBytes archive) on cpu {

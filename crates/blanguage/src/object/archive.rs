@@ -3,8 +3,6 @@ use super::{Archive, Result};
 use crate::file_bytes::{FileBytes, HostPublishResult, source_read_error};
 use crate::source_path::UnitSpan;
 use std::{marker::PhantomData, slice, str};
-#[cfg(not(feature = "installed"))]
-use std::{path::Path, sync::atomic::{AtomicU64, Ordering}};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -196,31 +194,53 @@ pub(crate) struct RuntimeCargoRequest<'a> {
 }
 
 #[cfg(not(feature = "installed"))]
+#[repr(C)]
+struct RuntimeWorkspace {
+    directory: UnitSpan,
+    path: UnitSpan,
+    cache: *const u8,
+    cache_bytes: usize,
+}
+
+#[cfg(not(feature = "installed"))]
+impl RuntimeWorkspace {
+    fn cache(&self) -> ReportPart<'_> {
+        ReportPart { data: self.cache, length: self.cache_bytes, text: PhantomData }
+    }
+}
+
+#[cfg(not(feature = "installed"))]
+#[repr(C)]
+struct RuntimeWorkspaceOpen { workspace: RuntimeWorkspace, status: u32 }
+
+#[cfg(not(feature = "installed"))]
+unsafe extern "C" {
+    #[link_name = "bootstrap.runtime_report::prepare_runtime_workspace"]
+    fn prepare_runtime_workspace(package: ReportPart<'_>) -> RuntimeWorkspaceOpen;
+    #[link_name = "bootstrap.runtime_report::finish_runtime_workspace"]
+    fn finish_runtime_workspace(workspace: RuntimeWorkspace) -> u32;
+}
+
+#[cfg(not(feature = "installed"))]
 fn development_runtime(
-    sdk: &Path,
-    cache: &Path,
-    work: &Path,
+    workspace: &RuntimeWorkspace,
     worker: &crate::compiler::Worker,
 ) -> Result<RuntimeLibraries> {
-    let cache_directory = cache.to_str().ok_or("运行库缓存路径不能编码为 UTF-8")?;
-    let directory = crate::file_bytes::host_path(sdk)?;
-    let workspace = crate::file_bytes::host_path(work)?;
     let value_archive = match option_env!("BLINK_BUILT_VALUE_ARCHIVE") {
         Some(archive) => archive.into(),
         None => ReportPart { data: std::ptr::null(), length: 0, text: PhantomData },
     };
-    let workspace = UnitSpan::of(&workspace[..workspace.len() - 1]);
     let output = worker.runtime_cargo(RuntimeCargoRequest {
-        directory: UnitSpan::of(&directory[..directory.len() - 1]),
-        workspace,
-        cache: cache_directory.into(),
+        directory: workspace.directory,
+        workspace: workspace.path,
+        cache: workspace.cache(),
         value_archive,
     });
     let status = output.checked_status()?;
     native_libraries(|report, identity| {
         let result = unsafe { finish_runtime_cargo(u32::from(status.success()),
-            (&output.stdout[..]).into(), (&output.stderr[..]).into(), cache_directory.into(),
-            workspace, report.host(), identity) };
+            (&output.stdout[..]).into(), (&output.stderr[..]).into(), workspace.cache(),
+            workspace.path, report.host(), identity) };
         result.into_result(report)
     })
 }
@@ -236,25 +256,12 @@ pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<Runt
 
 #[cfg(not(feature = "installed"))]
 pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<RuntimeLibraries> {
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let sdk_target = sdk.join("target");
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let id = format!("{}-{created}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    let workspaces = sdk_target.join("blc-object");
-    std::fs::create_dir_all(&workspaces)?;
-    let build = workspaces.join(id);
-    std::fs::create_dir(&build)?;
-    let result = development_runtime(sdk, &sdk_target.join("dll"), &build, worker);
-    let cleanup = crate::file_bytes::host_path(&build).and_then(|path| {
-        unsafe extern "C" {
-            #[link_name = "bootstrap.host_file::remove_runtime_workspace"]
-            fn remove_runtime_workspace(path: *const u16, units: usize) -> u32;
-        }
-        let status = unsafe { remove_runtime_workspace(path.as_ptr(), path.len() - 1) };
-        if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32)) }
-    });
-    finish(result, cleanup.map_err(Into::into))
+    let opened = unsafe { prepare_runtime_workspace(env!("CARGO_MANIFEST_DIR").into()) };
+    if opened.status != 0 { return Err(std::io::Error::from_raw_os_error(opened.status as i32).into()); }
+    let result = development_runtime(&opened.workspace, worker);
+    let status = unsafe { finish_runtime_workspace(opened.workspace) };
+    let cleanup = if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32).into()) };
+    finish(result, cleanup)
 }
 
 #[repr(C)]

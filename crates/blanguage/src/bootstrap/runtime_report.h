@@ -11,6 +11,12 @@ struct ReportPart { address data; usize bytes; };
 struct RuntimeCargoRequest { UnitSpan directory; UnitSpan workspace; ReportPart cache; ReportPart value_archive; };
 extern "C" HostProcessOutput launch_runtime_cargo(RuntimeCargoRequest request,usize jobs,usize mask,u16 group) on cpu;
 
+// Package is the UTF-8 Cargo manifest directory. The caller borrows the returned paths through delivery.
+struct RuntimeWorkspace { UnitSpan directory; UnitSpan path; ReportPart cache; };
+struct RuntimeWorkspaceOpen { RuntimeWorkspace workspace; u32 status; };
+extern "C" RuntimeWorkspaceOpen prepare_runtime_workspace(ReportPart package) on cpu;
+extern "C" u32 finish_runtime_workspace(RuntimeWorkspace workspace) on cpu;
+
 enum RuntimeArchiveStatus:u32 {
     Ready=0; System=6; Read=7; Publish=8; Reported=9; InvalidText=10;
 };
