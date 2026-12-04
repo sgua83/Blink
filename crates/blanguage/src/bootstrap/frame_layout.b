@@ -4,7 +4,7 @@ import bootstrap.unwind;
 import bootstrap.ir_tiles;
 import codec.ir_dataflow;
 import bootstrap.stage_fusion;
-import bootstrap.scalar_fold;
+import bootstrap.scalar_values;
 
 extern "C" never abort() on cpu from "ucrtbase.dll";
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";

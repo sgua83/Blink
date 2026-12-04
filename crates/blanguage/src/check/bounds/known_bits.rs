@@ -33,7 +33,7 @@ struct KnownProjection {
 
 type Reader = unsafe extern "C" fn(*const c_void, usize) -> Range;
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::known_cast_path"]
+    #[link_name = "bootstrap.known_bits::known_cast_path"]
     fn cast_values(
         source: *const Scalar,
         targets: *const Scalar,
@@ -41,9 +41,9 @@ unsafe extern "C" {
         first_required: usize,
         value: Pattern,
     ) -> Pattern;
-    #[link_name = "bootstrap.scalar_fold::known_bitwise"]
+    #[link_name = "bootstrap.known_bits::known_bitwise"]
     fn binary(operation: Operation, a: Pattern, b: Pattern) -> Pattern;
-    #[link_name = "bootstrap.scalar_fold::known_proof"]
+    #[link_name = "bootstrap.known_bits::known_proof"]
     fn read_proof(
         mask: Bits,
         bias: Bits,
@@ -54,7 +54,7 @@ unsafe extern "C" {
     ) -> Pattern;
     #[link_name = "bootstrap.common_facts::known_fact_values"]
     fn read_facts(sets: *const &Facts, count: usize, identity: &ValueIdentity, scalar: &Scalar) -> KnownProjection;
-    #[link_name = "bootstrap.scalar_fold::known_shifted"]
+    #[link_name = "bootstrap.known_bits::known_shifted"]
     fn shift(
         mask: Bits,
         bias: Bits,

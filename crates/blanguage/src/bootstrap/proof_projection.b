@@ -6,7 +6,7 @@ import bootstrap.clause_storage;
 import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
 import bootstrap.output_bindings;
-import bootstrap.scalar_fold;
+import bootstrap.proof_range_storage;
 
 address proof_part(address base,usize index,usize stride) on cpu {
     return unsafe_address(address_bits(base)+index*stride);

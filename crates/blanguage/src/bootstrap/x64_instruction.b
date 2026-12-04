@@ -5,7 +5,7 @@ import bootstrap.ir_tiles;
 import codec.ir_dataflow;
 import bootstrap.names;
 import bootstrap.stage_fusion;
-import bootstrap.scalar_fold;
+import bootstrap.scalar_values;
 import codec.builtin_type;
 
 extern "C" never abort() on cpu from "ucrtbase.dll";

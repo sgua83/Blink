@@ -5,6 +5,8 @@ import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.proof_columns;
 import bootstrap.proof_ranges;
+import bootstrap.proof_range_storage;
+import bootstrap.known_bits;
 import bootstrap.scalar_fold;
 import bootstrap.condition_slots;
 import bootstrap.clause_storage;

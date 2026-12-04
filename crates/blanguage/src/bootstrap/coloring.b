@@ -8,7 +8,7 @@ import bootstrap.stage_fusion;
 import bootstrap.ordered_tree;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
-import bootstrap.scalar_fold;
+import bootstrap.scalar_values;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";

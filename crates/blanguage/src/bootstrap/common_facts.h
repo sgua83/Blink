@@ -1,5 +1,5 @@
 module bootstrap.common_facts;
-import bootstrap.scalar_fold;
+import bootstrap.known_bits;
 
 import bootstrap.output_bindings;
 

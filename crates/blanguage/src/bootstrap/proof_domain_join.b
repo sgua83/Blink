@@ -3,6 +3,8 @@ import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.fact_key;
+import bootstrap.proof_range_storage;
+import bootstrap.known_bits;
 import bootstrap.scalar_fold;
 import codec.scalar_ranges;
 

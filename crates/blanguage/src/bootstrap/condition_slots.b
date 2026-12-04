@@ -6,7 +6,7 @@ import bootstrap.clause_storage;
 import bootstrap.condition_index;
 import bootstrap.output_bindings;
 import bootstrap.proof_origins;
-import bootstrap.scalar_fold;
+import bootstrap.scalar_values;
 
 extern "C" void condition_slots_conjoin_field(address output,usize index,address original) on cpu {
     if(index>=unsafe_position<OrderedTree>(original).count){return;}

@@ -1,5 +1,4 @@
 module bootstrap.contract_condition;
-import bootstrap.scalar_fold;
 import bootstrap.numeric_literal;
 import codec.value_format;
 import codec.value_wire;

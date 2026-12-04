@@ -2,6 +2,7 @@ module bootstrap.operator_types;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.c_function;
+import bootstrap.scalar_values;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
 import codec.type_layout;
@@ -1253,7 +1254,7 @@ extern "C" ConversionOutcome convert_value(ConversionInput input,ConversionEmitt
         while (index<input.constant_count) {
             u64 bits=unsafe_position<u64>(unsafe_address(address_bits(input.constants)+u64(index)*8u64));
             ScalarEncoding source=scalar_encoding(emitter.source(emitter.context,index,ConversionSource::Type));
-            FoldedCast value=bootstrap.scalar_fold::cast(source,target,bits);
+            FoldedCast value=bootstrap.scalar_values::cast(source,target,bits);
             if (value.present==0) {
                 emitter.action(emitter.context,ConversionAction::DiscardConstants,0u64);constant=false;break;
             }
@@ -1380,7 +1381,7 @@ extern "C" ValueUnaryOutcome expand_unary_value(ValueUnaryInput input,ValueUnary
         usize index=0u64;
         while (index<input.constant_count) {
             u64 bits=unsafe_position<u64>(unsafe_address(address_bits(input.constants)+u64(index)*8u64));
-            emitter.constant(emitter.context,bootstrap.scalar_fold::unary(operation,width,bits));
+            emitter.constant(emitter.context,bootstrap.scalar_values::unary(operation,width,bits));
             index+=1u64;
         }
     }
@@ -1419,8 +1420,8 @@ FoldedCast numeric_binary_fold(u32 code,ScalarEncoding scalar,u64 left,u64 right
     else if (code==18) { operation=BinaryOperation::ShiftRight; }
     else if (code==19) { operation=BinaryOperation::ShiftRightSigned; }
     u64 bits;
-    if (floating) { bits=bootstrap.scalar_fold::float_binary(operation,scalar.width,left,right); }
-    else { bits=bootstrap.scalar_fold::binary(operation,scalar.width,scalar.kind==ScalarKind::Signed ? 1 : 0,left,right); }
+    if (floating) { bits=bootstrap.scalar_values::float_binary(operation,scalar.width,left,right); }
+    else { bits=bootstrap.scalar_values::binary(operation,scalar.width,scalar.kind==ScalarKind::Signed ? 1 : 0,left,right); }
     return FoldedCast(bits,1);
 }
 extern "C" ValueBinaryOutcome expand_binary_value(ValueBinaryInput input,ValueBinaryEmitter emitter) on cpu

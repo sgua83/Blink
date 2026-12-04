@@ -1,4 +1,5 @@
 module bootstrap.condition_graph;
+import bootstrap.integer_ranges;
 import codec.scalar_ranges;
 import codec.builtin_type;
 import bootstrap.ordered_tree;

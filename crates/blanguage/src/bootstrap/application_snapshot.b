@@ -1,7 +1,7 @@
 module bootstrap.application_snapshot;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
-import bootstrap.scalar_fold;
+import bootstrap.scalar_values;
 import codec.builtin_type;
 
 address item_at(Span span, usize index) on cpu {
@@ -139,7 +139,7 @@ extern "C" Word application_register_constant(SnapshotSource source, RegisterHos
         if (input.present != 0) {
             ScalarEncoding from = scalar_encoding(u32(register_scalar(source.registers, inst.b)));
             ScalarEncoding into = scalar_encoding(u32(register_scalar(source.registers, reg)));
-            FoldedCast value = bootstrap.scalar_fold::cast(from, into, input.value);
+            FoldedCast value = bootstrap.scalar_values::cast(from, into, input.value);
             return Word(value.present, value.bits);
         }
         return Word(0, 0u64);

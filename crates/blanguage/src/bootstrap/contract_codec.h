@@ -4,7 +4,6 @@ import bootstrap.fact_key;
 import bootstrap.proof_facts;
 
 import codec.scalar_ranges;
-import bootstrap.scalar_fold;
 
 struct ContractValueFields {address proof;address literal;address ty;address regs;address uniform;address constant;};
 

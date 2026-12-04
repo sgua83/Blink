@@ -1,6 +1,5 @@
 module bootstrap.condition_contract;
 import bootstrap.fact_key;
-import bootstrap.scalar_fold;
 
 // One synchronous public-contract normalizer owns every typed container.
 struct ContractEnd { u64 low; u64 high; };

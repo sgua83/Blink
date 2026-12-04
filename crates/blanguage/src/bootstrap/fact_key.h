@@ -1,5 +1,6 @@
 module bootstrap.fact_key;
 import codec.builtin_type;
+import bootstrap.scalar_values;
 
 enum IdentityKind:u32 { Register=0; DataLength=1; TileLength=2; ParameterContent=3; ResourceParameter=4; ParameterStorage=5; ElementComponent=6; ElementParent=7; ElementIndex=8; DatasetContent=9; MemoryValue=10; LoopValue=11; TaskResult=12; TaskCompletion=13; TaskWorkCompletion=14; TaskControl=15; TaskReturnSource=16; };
 enum OperandKind:u32 { Value=0; Constant=1; };
@@ -8,6 +9,10 @@ enum DomainKind:u32 { Data=0; Fixed=1; Tile=2; DataLength=3; TileLength=4; View=
 enum FactKind:u32 { Equal=0; Index=1; Minimum=2; Maximum=3; NonZero=4; Boolean=5; Below=6; Outside=7; Zero=8; NotEqual=9; Predicate=10; };
 struct NumericIdentity { IdentityKind kind; u64 first; u64 second; u64 third; };
 struct NumericOperand { OperandKind kind; NumericIdentity identity; BuiltinScalar scalar; u64 bits; };
+struct InternalScalar { u32 kind; u32 width; u64 mask; u64 bias; };
+struct InternalOperand { address identity; u64 bits; address scalar; u32 is_constant; };
+struct InternalPredicate { address scalar; BinaryOperation operation; InternalOperand left; InternalOperand right; };
+
 struct NumericPredicate { ComparisonKind operation; BuiltinScalar scalar; NumericOperand left; NumericOperand right; };
 struct FactView { u32 present; FactKind kind; address first; address second; address payload; address scalar; u64 value; u64 mask; u32 flag; u32 fixed; };
 

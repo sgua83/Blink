@@ -3,6 +3,7 @@ import bootstrap.clause_storage;
 import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
+import bootstrap.proof_range_storage;
 import bootstrap.scalar_fold;
 import codec.scalar_ranges;
 import codec.builtin_type;

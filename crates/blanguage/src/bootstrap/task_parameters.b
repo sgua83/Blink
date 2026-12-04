@@ -2,7 +2,7 @@ module bootstrap.task_parameters;
 import bootstrap.names;
 import bootstrap.ordered_tree;
 import bootstrap.output_bindings;
-import bootstrap.scalar_fold;
+import bootstrap.integer_ranges;
 import codec.builtin_type;
 import codec.scalar_ranges;
 

@@ -1,6 +1,6 @@
 module bootstrap.proof_ranges;
 
-import bootstrap.scalar_fold;
+import bootstrap.proof_range_storage;
 import bootstrap.proof_columns;
 import codec.scalar_ranges;
 

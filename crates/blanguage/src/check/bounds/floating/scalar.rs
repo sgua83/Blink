@@ -20,15 +20,15 @@ pub(super) fn decoded(value: NumericalRange) -> ScalarRanges {
     }
 }
 unsafe extern "C" {
-    #[link_name="bootstrap.scalar_fold::float_order"] fn source_order(width:u32,value:Bits)->Bits;
-    #[link_name="bootstrap.scalar_fold::float_interval"] fn source_interval(width:u32,lower:f64,upper:f64)->NumericalRange;
-    #[link_name = "bootstrap.scalar_fold::float_math"]
+    #[link_name="bootstrap.float_ranges::float_order"] fn source_order(width:u32,value:Bits)->Bits;
+    #[link_name="bootstrap.float_ranges::float_interval"] fn source_interval(width:u32,lower:f64,upper:f64)->NumericalRange;
+    #[link_name = "bootstrap.float_proofs::float_math"]
     fn source_math(operation: u32, scalar: u32, left: ProofComponentInput, right: ProofComponentInput) -> NumericalRange;
-    #[link_name = "bootstrap.scalar_fold::float_sum_range"]
+    #[link_name = "bootstrap.float_proofs::float_sum_range"]
     fn source_sum(scalar: u32, input: ProofComponentInput, maximum: Bits) -> NumericalRange;
-    #[link_name = "bootstrap.scalar_fold::texture_sample_range"]
+    #[link_name = "bootstrap.float_proofs::texture_sample_range"]
     fn source_texture_sample(format: TextureFormat, input: TextureSampleInput) -> NumericalRange;
-    #[link_name = "bootstrap.scalar_fold::float_negate"]
+    #[link_name = "bootstrap.float_proofs::float_negate"]
     fn source_negate(scalar: u32, input: ProofComponentInput) -> NumericalRange;
 }
 pub(in crate::check::bounds) fn order(scalar:Scalar,value:Bits)->Bits {unsafe{source_order(scalar.bit_width(),value)}}

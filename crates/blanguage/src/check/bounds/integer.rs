@@ -65,7 +65,7 @@ struct CallIndexBinding {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::bind_call_index"]
+    #[link_name = "bootstrap.integer_ranges::bind_call_index"]
     fn b_bind_call_index(context: *mut c_void, identity: *const ValueIdentity, affine: CallIndexAffine,
         lookup: unsafe extern "C" fn(*mut c_void, *const ValueIdentity) -> CallIndexInput) -> CallIndexBinding;
 }
@@ -185,15 +185,15 @@ fn decoded(value: Pieces) -> ScalarRanges {
     )
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::integer_range_unary"]
+    #[link_name = "bootstrap.integer_ranges::integer_range_unary"]
     fn evaluate_unary(operation: Unary, width: u32, signed: u32, value: Range) -> Pieces;
-    #[link_name = "bootstrap.scalar_fold::tile_nonzero_bound"]
+    #[link_name = "bootstrap.integer_ranges::tile_nonzero_bound"]
     fn nonzero_bound(
         context: *mut c_void, width: u32, maximum: u32,
         next_lane: unsafe extern "C" fn(*mut c_void) -> TileLane,
         next_residue: unsafe extern "C" fn(*mut c_void) -> TileResidue,
     ) -> TileNonzeroBound;
-    #[link_name = "bootstrap.scalar_fold::integer_range_tile_sum"]
+    #[link_name = "bootstrap.integer_ranges::integer_range_tile_sum"]
     fn evaluate_tile_sum(width: u32, signed: u32, values: Range, lanes: TileSumLanes) -> Pieces;
 }
 pub(super) fn unary(operation: Unary, scalar: Scalar, value: (Bits, Bits)) -> ScalarRanges {

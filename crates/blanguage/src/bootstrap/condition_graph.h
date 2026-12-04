@@ -1,6 +1,6 @@
 module bootstrap.condition_graph;
 import codec.scalar_ranges;
-import bootstrap.scalar_fold;
+import bootstrap.integer_ranges;
 import bootstrap.fact_key;
 import bootstrap.condition_index;
 import bootstrap.clause_storage;

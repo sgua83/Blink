@@ -7,6 +7,8 @@ import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.proof_ranges;
+import bootstrap.scalar_values;
+import bootstrap.proof_range_storage;
 import bootstrap.scalar_fold;
 import codec.builtin_type;
 import codec.scalar_ranges;

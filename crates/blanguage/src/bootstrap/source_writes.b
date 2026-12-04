@@ -1,4 +1,5 @@
 module bootstrap.source_writes;
+import bootstrap.integer_ranges;
 import bootstrap.fact_key;
 
 struct LoopSlotCell { OrderedNode node; usize slot; };

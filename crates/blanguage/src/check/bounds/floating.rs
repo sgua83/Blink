@@ -7,12 +7,12 @@ use range_sets::ProofComponentInput;
 pub(super) use scalar::{order,interval,math,sum,negate};
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::float_bound_at_call"]
+    #[link_name = "bootstrap.float_proofs::float_bound_at_call"]
     fn float_bound_at_call(
         input: RangeInput, maximum: u64, source: BitRange,
         scale: f64, offset: f64, reciprocal: f64, include_numeric: u32,
     ) -> FloatBoundProjection;
-    #[link_name = "bootstrap.scalar_fold::float_ranges_require_preserve"]
+    #[link_name = "bootstrap.float_proofs::float_ranges_require_preserve"]
     fn ranges_require_preserve(scalar: u32, input: ProofComponentInput, domains: *const Domains) -> bool;
 }
 
@@ -100,7 +100,7 @@ struct ArithmeticHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::float_arithmetic_proof"]
+    #[link_name = "bootstrap.float_proofs::float_arithmetic_proof"]
     fn produce_arithmetic(
         op: u32, scalar_code: u32, left: ProofComponentInput, right: ProofComponentInput,
         left_domains: *const Domains, right_domains: *const Domains, host: ArithmeticHost,

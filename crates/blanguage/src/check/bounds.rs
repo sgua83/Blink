@@ -414,7 +414,7 @@ fn output_identity(identity: ValueIdentity, bindings: &OutputBindings) -> ValueI
     bindings.get(&identity).copied().unwrap_or(identity)
 }
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::cast_index_domain"]
+    #[link_name = "bootstrap.known_bits::cast_index_domain"]
     fn cast_index_domain(domain: *mut IndexDomain, path: *const Scalar, count: usize) -> u32;
 }
 

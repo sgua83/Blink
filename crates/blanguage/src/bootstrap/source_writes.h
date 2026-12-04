@@ -2,7 +2,7 @@ module bootstrap.source_writes;
 import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.c_function;
-import bootstrap.scalar_fold;
+import bootstrap.integer_ranges;
 import bootstrap.ordered_tree;
 
 enum WritePath:u32 { Direct=0; WhenTrue=1; WhenFalse=2; Unknown=3; TrueMoves=4; FalseMoves=5; Range=6; Elements=7; Loop=8; };
@@ -87,10 +87,10 @@ enum NumericKind:u32 { Missing=0; Unknown=1; Ordered=2; Assign=3; Reflect=4; Shi
 struct NumericTransfer {
     NumericKind kind;
     u32 flags;
-    bootstrap.scalar_fold::IntegerWide low;
-    bootstrap.scalar_fold::IntegerWide high;
-    bootstrap.scalar_fold::IntegerWide least;
-    bootstrap.scalar_fold::IntegerWide most;
+    bootstrap.integer_ranges::IntegerWide low;
+    bootstrap.integer_ranges::IntegerWide high;
+    bootstrap.integer_ranges::IntegerWide least;
+    bootstrap.integer_ranges::IntegerWide most;
 };
 enum NumericProofAction:u32 { None=0; Left=1; Right=2; Join=3; Retain=4; Shift=5; Reflect=6; };
 struct NumericCombination { NumericTransfer effect; NumericProofAction proof; };

@@ -1,7 +1,7 @@
 module bootstrap.condition_contract;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
-import bootstrap.scalar_fold;
+import bootstrap.scalar_values;
 
 bool contract_end_equal(ContractEnd a,ContractEnd b) on cpu {return a.high==b.high&&a.low==b.low;}
 // Semantic helpers share the original typed normalizer and actual scalar fields.

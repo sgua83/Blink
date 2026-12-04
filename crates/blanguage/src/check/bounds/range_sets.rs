@@ -243,21 +243,21 @@ fn output(run: impl FnOnce(Slot)) -> ScalarRanges {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.scalar_fold::proof_range_record"]
+    #[link_name = "bootstrap.proof_range_storage::proof_range_record"]
     pub(super) fn read_record(records: Borrowed, index: usize) -> Range;
-    #[link_name = "bootstrap.scalar_fold::proof_range_clone"]
+    #[link_name = "bootstrap.proof_range_storage::proof_range_clone"]
     fn clone_ranges(storage: Borrowed, output: Slot);
-    #[link_name = "bootstrap.scalar_fold::proof_range_drop"]
+    #[link_name = "bootstrap.proof_range_storage::proof_range_drop"]
     fn drop_ranges(storage: Slot);
-    #[link_name = "bootstrap.scalar_fold::proof_range_append"]
+    #[link_name = "bootstrap.proof_range_storage::proof_range_append"]
     fn append_ranges(storage: Slot, source: Borrowed) -> usize;
-    #[link_name = "bootstrap.scalar_fold::proof_range_collect"]
+    #[link_name = "bootstrap.proof_range_storage::proof_range_collect"]
     fn collect_ranges(input: Slot, pull: Pull, output: Slot);
-    #[link_name = "bootstrap.scalar_fold::range_set_sorted"]
+    #[link_name = "bootstrap.proof_range_storage::range_set_sorted"]
     fn sorted(input: Slot, pull: Pull, output: Slot);
-    #[link_name = "bootstrap.scalar_fold::range_set_full"]
+    #[link_name = "bootstrap.proof_range_storage::range_set_full"]
     fn all(output: Slot);
-    #[link_name = "bootstrap.scalar_fold::range_set_interval"]
+    #[link_name = "bootstrap.proof_range_storage::range_set_interval"]
     fn single(output: Slot, lower: u64, upper: u64);
     #[link_name = "bootstrap.scalar_fold::proof_range_hull"]
     fn outer(input: RangeRecords) -> Range;

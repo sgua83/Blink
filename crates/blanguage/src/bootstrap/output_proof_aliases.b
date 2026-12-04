@@ -7,7 +7,7 @@ import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.proof_projection;
 import bootstrap.proof_sources;
-import bootstrap.scalar_fold;
+import bootstrap.proof_range_storage;
 
 struct OutputAliasBatch {
     OutputAliasInput input;
