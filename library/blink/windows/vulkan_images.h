@@ -4,6 +4,7 @@ enum ImageFormat:u32 {
     Rgba32Float = 0; Rgba8Unorm = 1; Rgba8Srgb = 2; R8Unorm = 3;
     Rg16Unorm = 4; Rgb10A2Unorm = 5; R11G11B10Float = 6; R16Float = 7;
 };
+enum ImageUsage:u32 { Sampled = 0; SampledStorage = 1; };
 struct ImageExtent { u32 width; u32 height; u32 depth; };
 struct ImageRequest {
     ImageExtent extent;
@@ -11,6 +12,7 @@ struct ImageRequest {
     ImageFormat format;
     u32 mips;
     u32 repeat_axes;
+    ImageUsage usage;
 };
 struct ImageMemoryTypes { address records; u32 count; };
 struct ImageStorage { u64 image; u64 memory; u64 bytes; };

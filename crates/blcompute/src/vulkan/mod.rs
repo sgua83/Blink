@@ -46,7 +46,7 @@ use std::{
     ptr::{null, null_mut},
     rc::Rc,
 };
-pub use texture::{Texture, TextureCopyLevel, TextureInput};
+pub use texture::{Texture, TextureCopyLevel, TextureInput, TextureUsage};
 use texture::{BufferImageCopy, ImageBarrier, SubresourceRange};
 
 type Gipa = unsafe extern "system" fn(VkInstance, *const c_char) -> *const c_void;

@@ -1,4 +1,4 @@
-//! 不可变 sampled image；复制和采样命令持有各自使用的原生资源。
+//! 纹理图像、视图和采样器。复制及采样命令持有各自使用的原生资源。
 use super::*;
 use crate::texture::{mip_extent, mip_level_count};
 #[repr(C)]
@@ -112,6 +112,7 @@ struct ImageRequest {
     format: u32,
     mips: u32,
     repeat_axes: u32,
+    usage: TextureUsage,
 }
 
 #[repr(C)]
@@ -190,6 +191,7 @@ pub(super) struct Storage {
     image: u64,
     memory: u64,
     allocated_bytes: u64,
+    usage: TextureUsage,
 }
 pub(super) struct ImageView {
     storage: Rc<Storage>,
@@ -223,6 +225,27 @@ pub struct TextureCopyLevel {
     pub source: usize,
     pub offset: u64,
     pub row_stride: u32,
+}
+/// 创建二维图像时选择的 GPU 用途。两种图像均可采样和显式复制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TextureUsage {
+    Sampled = 0,
+    SampledStorage = 1,
+}
+impl TextureUsage {
+    fn shader_layout(self) -> u32 {
+        match self {
+            Self::Sampled => 5,
+            Self::SampledStorage => 1,
+        }
+    }
+    fn shader_access(self) -> u32 {
+        match self {
+            Self::Sampled => 0x20,
+            Self::SampledStorage => 0x60,
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Texture<const D: usize = 2>(Rc<Image>);
@@ -265,7 +288,7 @@ impl<const D: usize> Texture<D> {
         DescriptorImageInfo {
             sampler: self.0.sampled.view.sampling.sampler,
             view: self.0.sampled.view.sampling.view,
-            layout: 5,
+            layout: self.0.sampled.view.storage.usage.shader_layout(),
         }
     }
 }
@@ -378,13 +401,17 @@ impl Commands {
 }
 impl Device {
     pub fn upload_texture(&self, source: &crate::Texture2D) -> Result<Texture> {
+        self.upload_texture_with_usage(source, TextureUsage::Sampled)
+    }
+    /// 上传二维纹理并按实际用途创建原图像。
+    pub fn upload_texture_with_usage(&self, source: &crate::Texture2D, usage: TextureUsage) -> Result<Texture> {
         let [width, height] = source.dimensions();
         let [u, v] = source.address();
-        self.upload_image([width, height, 1], [u, v, crate::TextureAddress::Clamp], source.format(),
+        self.upload_image([width, height, 1], [u, v, crate::TextureAddress::Clamp], source.format(), usage,
             source.levels.iter().map(|m| &m.pixels))
     }
     pub fn upload_texture3d(&self, source: &crate::Texture3D) -> Result<Texture<3>> {
-        self.upload_image(source.dimensions(), source.address(), source.format(),
+        self.upload_image(source.dimensions(), source.address(), source.format(), TextureUsage::Sampled,
             source.levels.iter().map(|m| &m.pixels))
     }
     /// 从同设备原GPU记录直接复制已有mip；记录stride就是format的真实texel字节数。
@@ -392,6 +419,12 @@ impl Device {
     pub fn copy_texture(&self, sources: &mut [GpuDataset], dimensions: [u32; 2],
         format: crate::TextureFormat, address: [crate::TextureAddress; 2],
         levels: &[TextureCopyLevel]) -> Result<Texture> {
+        self.copy_texture_with_usage(sources, dimensions, format, address, levels, TextureUsage::Sampled)
+    }
+    /// 从同设备记录复制二维 mip，并按实际用途创建原图像。
+    pub fn copy_texture_with_usage(&self, sources: &mut [GpuDataset], dimensions: [u32; 2],
+        format: crate::TextureFormat, address: [crate::TextureAddress; 2],
+        levels: &[TextureCopyLevel], usage: TextureUsage) -> Result<Texture> {
         let base = [dimensions[0], dimensions[1], 1];
         if dimensions.contains(&0) || levels.is_empty() || levels.len() > mip_level_count(base) {
             return Err(error("纹理尺寸和mip链必须是非空的合法二维链"));
@@ -429,7 +462,7 @@ impl Device {
         }
         let dependencies = dependencies.prepare()?;
         let texture = self.create_image::<2>(base,
-            [address[0], address[1], crate::TextureAddress::Clamp], format, levels.len() as u32)?;
+            [address[0], address[1], crate::TextureAddress::Clamp], format, levels.len() as u32, usage)?;
         let texture = self.write_image(texture, None, dependencies, |commands, texture, source_pages| {
             commands.barrier(source_stage, 0x1000, source_access, 0x800);
             for (mip, level) in levels.iter().enumerate() {
@@ -448,8 +481,9 @@ impl Device {
         Ok(texture)
     }
     fn upload_image<'a, const D: usize>(&self, dimensions: [u32; 3], address: [crate::TextureAddress; 3],
-        format: crate::TextureFormat, levels: impl ExactSizeIterator<Item = &'a crate::TextureTexels>) -> Result<Texture<D>> {
-        let texture = self.create_image::<D>(dimensions, address, format, levels.len() as u32)?;
+        format: crate::TextureFormat, usage: TextureUsage,
+        levels: impl ExactSizeIterator<Item = &'a crate::TextureTexels>) -> Result<Texture<D>> {
+        let texture = self.create_image::<D>(dimensions, address, format, levels.len() as u32, usage)?;
         let (copies, bytes) = mip_copies(dimensions, texture.mips, format.texel_bytes() as u64);
         let staging = Allocation::new(self.inner.clone(), bytes, 1, 6, 1)?;
         let mapped = staging.mapping()?;
@@ -471,7 +505,7 @@ impl Device {
         })
     }
     fn create_image<const D: usize>(&self, dimensions: [u32; 3], address: [crate::TextureAddress; 3],
-        format: crate::TextureFormat, mips: u32) -> Result<SampledImage> {
+        format: crate::TextureFormat, mips: u32, usage: TextureUsage) -> Result<SampledImage> {
         let inner = &self.inner;
         let instance = &inner.owner._instance;
         let functions = &inner.functions;
@@ -500,6 +534,7 @@ impl Device {
             format: format as u32,
             mips,
             repeat_axes,
+            usage,
         };
         let memory = ImageMemoryTypes { records: inner.memory.memoryTypes.as_ptr(),
             count: inner.memory.memoryTypeCount };
@@ -507,7 +542,13 @@ impl Device {
             inner.samplers.borrow_mut().as_mut_ptr(), request, memory, driver) };
         match started.failure {
             0 => (),
-            1 => return Err(error(format!("设备不支持{format:?} sampled image的线性过滤与双向传输"))),
+            1 => {
+                let operations = match usage {
+                    TextureUsage::Sampled => "线性过滤与双向传输",
+                    TextureUsage::SampledStorage => "线性过滤、双向传输与存储",
+                };
+                return Err(error(format!("设备不支持{format:?} sampled image的{operations}")));
+            }
             2 => check(started.status, "vkGetPhysicalDeviceImageFormatProperties")?,
             3 => return Err(error(format!("纹理尺寸、mip或采样数超出设备 image{D}D 格式能力"))),
             4 => check(started.status, "vkCreateImage")?,
@@ -523,6 +564,7 @@ impl Device {
             image: started.storage.image,
             memory: started.storage.memory,
             allocated_bytes: started.storage.bytes,
+            usage,
         });
         let view = Rc::new(ImageView { storage, sampling: started.sampling });
         Ok(SampledImage { view, dimensions, mips, format })
@@ -566,9 +608,9 @@ impl Device {
                 kind: 45,
                 next: null(),
                 source_access: 0x1000,
-                target_access: 0x20,
+                target_access: texture.usage.shader_access(),
                 old_layout: 7,
-                new_layout: 5,
+                new_layout: texture.usage.shader_layout(),
                 source_family: u32::MAX,
                 target_family: u32::MAX,
                 image: texture.image,
@@ -598,7 +640,7 @@ impl Device {
         )?;
         Ok(Texture(Rc::new(Image { sampled, produced })))
     }
-    /// 显式同步读回真实图像的全部 mip；返回独立 CPU 存储并恢复采样布局。
+    /// 显式同步读回真实图像的全部 mip；返回独立 CPU 存储并恢复图像访问布局。
     pub fn download_texture(&self, source: &Texture) -> Result<crate::Texture2D> {
         let levels = self.download_image(source, |[width, height, _], pixels| crate::TextureMip { width, height, pixels })?;
         Ok(crate::Texture2D { levels: levels.into(), address: source.address() })
@@ -625,13 +667,13 @@ impl Device {
         let target = Allocation::new(self.inner.clone(), bytes, 2, 6, 1)?;
         let commands = Commands::new(self.inner.clone())?;
         unsafe {
-            // 布局转换覆盖本队列此前的上传与采样，复制后恢复采样布局。
+            // 等待本队列此前的图像访问，复制后恢复原图像布局。
             let barrier = ImageBarrier {
                 kind: 45,
                 next: null(),
                 source_access: 0x18000,
                 target_access: 0x800,
-                old_layout: 5,
+                old_layout: texture.usage.shader_layout(),
                 new_layout: 6,
                 source_family: u32::MAX,
                 target_family: u32::MAX,
@@ -660,9 +702,9 @@ impl Device {
             );
             let barrier = ImageBarrier {
                 source_access: 0x800,
-                target_access: 0x20,
+                target_access: texture.usage.shader_access(),
                 old_layout: 6,
-                new_layout: 5,
+                new_layout: texture.usage.shader_layout(),
                 ..barrier
             };
             (self.inner.functions.vkCmdPipelineBarrier)(

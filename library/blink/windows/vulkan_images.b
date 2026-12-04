@@ -2,6 +2,8 @@ module blink.windows.vulkan_images;
 
 const u32 SAMPLED_TRANSFER_USAGE = 7;
 const u32 SAMPLED_TRANSFER_FEATURES = 0xd001;
+const u32 STORAGE_USAGE = 8;
+const u32 STORAGE_FEATURE = 2;
 const u32 SAMPLE_COUNT_ONE = 1;
 
 struct VkFormatProperties { u32 linear; u32 optimal; u32 buffer; };
@@ -124,13 +126,16 @@ extern "C" ImageStart create_image(address physical, address device, address sam
     requires nonzero(driver.sampling_release.destroy_view) requires nonzero(driver.sampling_release.destroy_sampler) {
     let format = vulkan_format(request.format);
     let image_type = request.dimensions - 1;
+    let sampled_storage = request.usage == ImageUsage::SampledStorage;
+    let usage = SAMPLED_TRANSFER_USAGE | (sampled_storage ? STORAGE_USAGE : 0);
+    let features = SAMPLED_TRANSFER_FEATURES | (sampled_storage ? STORAGE_FEATURE : 0);
     VkFormatProperties format_properties = VkFormatProperties(0, 0, 0);
     driver.format_properties(physical, format, address_of(format_properties));
-    if ((format_properties.optimal & SAMPLED_TRANSFER_FEATURES) != SAMPLED_TRANSFER_FEATURES) {
+    if ((format_properties.optimal & features) != features) {
         return image_error(ImageFailure::Features, i32(0));
     }
     VkImageFormatProperties supported = VkImageFormatProperties(ImageExtent(0, 0, 0), 0, 0, 0, 0u64);
-    i32 status = driver.image_properties(physical, format, image_type, 0, SAMPLED_TRANSFER_USAGE, 0, address_of(supported));
+    i32 status = driver.image_properties(physical, format, image_type, 0, usage, 0, address_of(supported));
     if (status != 0) { return image_error(ImageFailure::Properties, status); }
     if (!fits(request.extent, supported.extent) || request.mips > supported.mips ||
         (supported.samples & SAMPLE_COUNT_ONE) == 0) {
@@ -138,7 +143,7 @@ extern "C" ImageStart create_image(address physical, address device, address sam
     }
 
     let image_info = VkImageCreateInfo(14, address(), 0, image_type, format, request.extent, request.mips, 1,
-        SAMPLE_COUNT_ONE, 0, SAMPLED_TRANSFER_USAGE, 0, 0, address(), 0);
+        SAMPLE_COUNT_ONE, 0, usage, 0, 0, address(), 0);
     u64 image = 0u64;
     status = driver.create_image(device, address_of(image_info), address(), address_of(image));
     if (status != 0) { return image_error(ImageFailure::Image, status); }
