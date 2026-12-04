@@ -1,4 +1,5 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
+mod admission;
 mod buffer_memory;
 mod compact;
 mod commands;
@@ -367,36 +368,11 @@ impl Device {
         candidates: impl IntoIterator<Item = PhysicalDevice>,
         programs: impl IntoIterator<Item = &'a Program>,
     ) -> Result<Self> {
-        let mut requirements = DeviceRequirements::default();
-        let mut uniform_bytes = 0;
-        let mut texture_count = 0;
-        let mut resource_count = 0;
-        let mut storage_count = 0;
-        let mut acceleration_count = 0;
-        let mut workgroup_width = 0;
-        let mut shared_bytes = 0;
-        for program in programs {
-            let stages = program.stages();
-            if !stages.is_empty() {
-                uniform_bytes = uniform_bytes.max(program.uniform_bytes());
-                let textures = program.texture_count();
-                texture_count = texture_count.max(textures);
-                let storage = program.buffers().len() + program.auxiliary_buffers();
-                storage_count = storage_count.max(storage);
-                acceleration_count = acceleration_count.max(program.accelerations().len());
-                resource_count = resource_count.max(storage + textures);
-                for stage in stages {
-                    workgroup_width = workgroup_width.max(stage.workgroup_width());
-                    shared_bytes = shared_bytes.max(stage.shared_bytes());
-                }
-            }
-            requirements.include(program.requirements());
-        }
+        let (demand, requirements) = admission::demand(programs.into_iter());
+        let required = admission::RequiredFeatures::new(&requirements, subgroup_operation_mask(requirements.subgroup));
         let DeviceRequirements { ray_query, sorting, maximal_reconvergence, texture_indexing,
-            position_fetch, float64, float32_preserve, float64_preserve, integer8, integer16,
-            atomic64, shared_atomic64, subgroup } = requirements;
+            position_fetch, float64, integer8, integer16, atomic64, shared_atomic64, subgroup, .. } = requirements;
         let subgroup_extended_types = subgroup.extended_types;
-        let required_subgroup = subgroup_operation_mask(subgroup);
         let mut candidates: Vec<_> = candidates.into_iter().collect();
         candidates.sort_by_key(|candidate| !candidate.is_discrete());
         let mut unavailable = Vec::new();
@@ -410,13 +386,7 @@ impl Device {
                 let instance = owner.instance;
                 let presentation = owner.presentation;
                 let device_name = CStr::from_ptr(properties.deviceName.as_ptr()).to_string_lossy();
-                let families_fn: unsafe extern "system" fn(
-                    VkPhysicalDevice,
-                    *mut u32,
-                    *mut VkQueueFamilyProperties,
-                ) = owner
-                    .library
-                    .get(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?;
+                let families_fn: admission::QueueFamilies = owner.library.get(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?;
                 let memory_fn: unsafe extern "system" fn(
                     VkPhysicalDevice,
                     *mut VkPhysicalDeviceMemoryProperties,
@@ -431,40 +401,8 @@ impl Device {
                 ) -> i32 = owner.library.get(instance, c"vkCreateDevice")?;
                 let destroy_device: DestroyDevice = owner.library.get(instance, c"vkDestroyDevice")?;
                 let get_device: Gdpa = owner.library.get(instance, c"vkGetDeviceProcAddr")?;
-                if properties.apiVersion < ((1 << 22) | (2 << 12)) {
-                    unavailable.push(format!("{device_name}: {}", "目标 GPU 需要 Vulkan 1.2"));
-                    continue 'physical;
-                }
-                if uniform_bytes > properties.limits.maxPushConstantsSize {
-                    unavailable.push(format!("{device_name}: 程序推送常量需要{uniform_bytes}字节，maxPushConstantsSize为{}", properties.limits.maxPushConstantsSize));
-                    continue 'physical;
-                }
-                if texture_count > properties.limits.maxPerStageDescriptorSamplers as usize
-                    || texture_count > properties.limits.maxPerStageDescriptorSampledImages as usize
-                    || texture_count > properties.limits.maxDescriptorSetSamplers as usize
-                    || texture_count > properties.limits.maxDescriptorSetSampledImages as usize
-                {
-                    unavailable.push(format!("{device_name}: 纹理描述符需要{texture_count}项，maxPerStageDescriptorSamplers={}，maxPerStageDescriptorSampledImages={}，maxDescriptorSetSamplers={}，maxDescriptorSetSampledImages={}", properties.limits.maxPerStageDescriptorSamplers, properties.limits.maxPerStageDescriptorSampledImages, properties.limits.maxDescriptorSetSamplers, properties.limits.maxDescriptorSetSampledImages));
-                    continue 'physical;
-                }
-                if storage_count > properties.limits.maxPerStageDescriptorStorageBuffers as usize
-                    || storage_count > properties.limits.maxDescriptorSetStorageBuffers as usize
-                {
-                    unavailable.push(format!("{device_name}: storage描述符需要{storage_count}项，maxPerStageDescriptorStorageBuffers={}，maxDescriptorSetStorageBuffers={}", properties.limits.maxPerStageDescriptorStorageBuffers, properties.limits.maxDescriptorSetStorageBuffers));
-                    continue 'physical;
-                }
-                if resource_count > properties.limits.maxPerStageResources as usize {
-                    unavailable.push(format!("{device_name}: 程序compute stage资源需要{resource_count}项，maxPerStageResources为{}", properties.limits.maxPerStageResources));
-                    continue 'physical;
-                }
-                if workgroup_width > properties.limits.maxComputeWorkGroupInvocations
-                    || workgroup_width > properties.limits.maxComputeWorkGroupSize[0]
-                {
-                    unavailable.push(format!("{device_name}: 程序工作组需要{workgroup_width}个调用，maxComputeWorkGroupInvocations={}，maxComputeWorkGroupSize[0]={}", properties.limits.maxComputeWorkGroupInvocations, properties.limits.maxComputeWorkGroupSize[0]));
-                    continue 'physical;
-                }
-                if shared_bytes > properties.limits.maxComputeSharedMemorySize as u64 {
-                    unavailable.push(format!("{device_name}: 程序共享内存需要{shared_bytes}字节，maxComputeSharedMemorySize为{}", properties.limits.maxComputeSharedMemorySize));
+                if let Some(reason) = admission::limits(demand, &properties) {
+                    unavailable.push(format!("{device_name}: {reason}"));
                     continue 'physical;
                 }
                 let features_fn: unsafe extern "system" fn(
@@ -551,33 +489,17 @@ impl Device {
                     features.pNext = (&mut indexing as *mut texture::IndexingFeatures).cast();
                 }
                 features_fn(physical, &mut features);
-                if atomic64 && atomics.shaderBufferInt64Atomics == 0 {
-                    unavailable.push(format!("{device_name}: {}", "64位dataset原子需要shaderBufferInt64Atomics，目标GPU不支持"));
-                    continue 'physical;
-                }
-                if shared_atomic64 && atomics.shaderSharedInt64Atomics == 0 {
-                    unavailable.push(format!("{device_name}: {}", "64位tile原子需要shaderSharedInt64Atomics，目标GPU不支持"));
-                    continue 'physical;
-                }
-                if integer8 && (arithmetic8.shaderInt8 == 0 || storage8.storageBuffer8BitAccess == 0) {
-                    unavailable.push(format!("{device_name}: {}", "程序需要shaderInt8与storageBuffer8BitAccess，目标GPU不支持"));
-                    continue 'physical;
-                }
-                if integer16 && (features.features[41] == 0 || storage16.storageBuffer16BitAccess == 0) {
-                    unavailable.push(format!("{device_name}: {}", "程序需要shaderInt16与storageBuffer16BitAccess，目标GPU不支持"));
-                    continue 'physical;
-                }
-                if subgroup_extended_types && extended_types.shaderSubgroupExtendedTypes == 0 {
-                    unavailable.push(format!("{device_name}: {}", "subgroup扩展类型需要设备支持shaderSubgroupExtendedTypes"));
-                    continue 'physical;
-                }
-                // VkPhysicalDeviceDescriptorIndexingFeatures::shaderSampledImageArrayNonUniformIndexing。
-                if texture_indexing && indexing.capabilities[4] == 0 {
-                    unavailable.push(format!("{device_name}: {}", "纹理资源数组需要 sampled-image 非一致下标能力"));
-                    continue 'physical;
-                }
-                if maximal_reconvergence && reconvergence.shaderMaximalReconvergence == 0 {
-                    unavailable.push(format!("{device_name}: {}", "append 需要 shaderMaximalReconvergence，以保证分歧路径的活动集合合并预留"));
+                let driver_features = admission::DriverFeatures {
+                    buffer_atomics: atomics.shaderBufferInt64Atomics,
+                    shared_atomics: atomics.shaderSharedInt64Atomics,
+                    shader_int8: arithmetic8.shaderInt8, storage8: storage8.storageBuffer8BitAccess,
+                    shader_int16: features.features[41], storage16: storage16.storageBuffer16BitAccess,
+                    subgroup_extended: extended_types.shaderSubgroupExtendedTypes,
+                    // VkPhysicalDeviceDescriptorIndexingFeatures::shaderSampledImageArrayNonUniformIndexing.
+                    texture_indexing: indexing.capabilities[4], reconvergence: reconvergence.shaderMaximalReconvergence,
+                };
+                if let Some(reason) = admission::features(required, driver_features) {
+                    unavailable.push(format!("{device_name}: {reason}"));
                     continue 'physical;
                 }
                 let get: unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2) =
@@ -605,61 +527,27 @@ impl Device {
                 properties2.kind = 1000059001;
                 properties2.next = (&mut subgroup as *mut VkPhysicalDeviceSubgroupProperties).cast();
                 get(physical, &mut properties2);
-                let float32_supported = float_controls.shaderDenormPreserveFloat32 != 0
-                    && float_controls.shaderSignedZeroInfNanPreserveFloat32 != 0;
-                let float64_supported = float_controls.shaderDenormPreserveFloat64 != 0
-                    && float_controls.shaderSignedZeroInfNanPreserveFloat64 != 0;
-                let subgroup_operations = if subgroup.stages & 0x20 != 0 { subgroup.operations } else { 0 };
-                if float32_preserve && !float32_supported {
-                    unavailable.push(format!("{device_name}: f32运算需要DenormPreserve与SignedZeroInfNanPreserve"));
-                    continue 'physical;
-                }
-                if float64_preserve && !float64_supported {
-                    unavailable.push(format!("{device_name}: f64运算需要DenormPreserve与SignedZeroInfNanPreserve"));
-                    continue 'physical;
-                }
-                if subgroup_operations & required_subgroup != required_subgroup {
-                    unavailable.push(format!("{device_name}: compute subgroup操作需要{required_subgroup:#x}，实际{subgroup_operations:#x}"));
-                    continue 'physical;
-                }
-                if sorting {
-                    if subgroup_features.size_control == 0
-                        || subgroup_features.full == 0
-                        || control.minimum > 32
-                        || control.maximum < 32
-                        || control.max_groups < 2
-                        || control.stages & 0x20 == 0
-                        || subgroup.stages & 0x20 == 0
-                        || subgroup.operations & 9 != 9
-                    {
-                        unavailable.push(format!("{device_name}: {}", "稳定键排序需要 compute ballot、32 lane subgroup 与 full subgroup 能力"));
+                let driver_properties = admission::DriverProperties {
+                    denorm32: float_controls.shaderDenormPreserveFloat32,
+                    signed_zero32: float_controls.shaderSignedZeroInfNanPreserveFloat32,
+                    denorm64: float_controls.shaderDenormPreserveFloat64,
+                    signed_zero64: float_controls.shaderSignedZeroInfNanPreserveFloat64,
+                    subgroup_stages: subgroup.stages, subgroup_operations: subgroup.operations,
+                    size_control: subgroup_features.size_control, full_subgroups: subgroup_features.full,
+                    subgroup_minimum: control.minimum, subgroup_maximum: control.maximum,
+                    subgroup_groups: control.max_groups, size_control_stages: control.stages,
+                    device_address: address.bufferDeviceAddress, shader_int64: features.features[40],
+                    acceleration: acceleration_features.acceleration, ray_query: query_features.ray_query,
+                    position_fetch: position_features.position_fetch, shader_float64: features.features[39],
+                    stage_accelerations: ray_properties.per_stage, set_accelerations: ray_properties.per_set,
+                };
+                let admitted = match admission::properties(required, driver_properties, demand.accelerations) {
+                    Ok(admitted) => admitted,
+                    Err(reason) => {
+                        unavailable.push(format!("{device_name}: {reason}"));
                         continue 'physical;
                     }
-                }
-                if address.bufferDeviceAddress == 0 || features.features[40] == 0 {
-                    unavailable.push(format!("{device_name}: {}", "目标 GPU 需要 bufferDeviceAddress 和 shaderInt64"));
-                    continue 'physical;
-                }
-                if ray_query
-                    && (query_features.ray_query == 0 || acceleration_features.acceleration == 0)
-                {
-                    unavailable.push(format!("{device_name}: {}", "程序需要 accelerationStructure 与 rayQuery，目标设备不支持"));
-                    continue 'physical;
-                }
-                if position_fetch && position_features.position_fetch == 0 {
-                    unavailable.push(format!("{device_name}: {}", "程序读取命中顶点，需要 rayTracingPositionFetch"));
-                    continue 'physical;
-                }
-                if float64 && features.features[39] == 0 {
-                    unavailable.push(format!("{device_name}: {}", "程序需要 shaderFloat64，目标 GPU 不支持"));
-                    continue 'physical;
-                }
-                if acceleration_count > ray_properties.per_stage as usize
-                    || acceleration_count > ray_properties.per_set as usize
-                {
-                    unavailable.push(format!("{device_name}: AS绑定需要{acceleration_count}项，maxPerStageDescriptorAccelerationStructures={}，maxDescriptorSetAccelerationStructures={}", ray_properties.per_stage, ray_properties.per_set));
-                    continue 'physical;
-                }
+                };
                 features.features.fill(0);
                 features.features[39] = u32::from(float64); // VkPhysicalDeviceFeatures::shaderFloat64.
                 features.features[40] = 1; // VkPhysicalDeviceFeatures::shaderInt64。
@@ -771,20 +659,15 @@ impl Device {
                         .cast_mut()
                         .cast();
                 }
-                let mut count = 0;
-                families_fn(physical, &mut count, null_mut());
-                let mut families = vec![zero::<VkQueueFamilyProperties>(); count as usize];
-                families_fn(physical, &mut count, families.as_mut_ptr());
-                let Some((family, queue_properties)) = families.iter().enumerate()
-                    .find(|(_, q)| q.queueFlags & 2 != 0 && q.queueCount > 0)
-                else {
+                let Some(queue_family) = admission::queue(physical, families_fn)? else {
                     unavailable.push(format!("{device_name}: 缺少计算队列"));
                     continue 'physical;
                 };
+                let family = queue_family.index;
                 let priority = 1.0;
                 let mut q: VkDeviceQueueCreateInfo = zero();
                 q.sType = 2;
-                q.queueFamilyIndex = family as u32;
+                q.queueFamilyIndex = family;
                 q.queueCount = 1;
                 q.pQueuePriorities = &priority;
                 let mut device_extensions = Vec::new();
@@ -867,7 +750,7 @@ impl Device {
                     None
                 };
                 let mut queue = null_mut();
-                (functions.vkGetDeviceQueue)(device, family as u32, 0, &mut queue);
+                (functions.vkGetDeviceQueue)(device, family, 0, &mut queue);
                 let mut memory = zero();
                 memory_fn(physical, &mut memory);
                 return Ok(Self {
@@ -876,7 +759,7 @@ impl Device {
                         functions,
                         physical,
                         queue,
-                        family: family as u32,
+                        family,
                         present_fences: maintenance.enabled != 0,
                         memory,
                         memory_budget,
@@ -884,22 +767,22 @@ impl Device {
                         samplers: RefCell::default(),
                         max_buffer_size,
                         properties,
-                        timestamp_bits: queue_properties.timestampValidBits,
+                        timestamp_bits: queue_family.timestamp_bits,
                         ray,
                         sorting,
                         maximal_reconvergence,
                         texture_indexing,
                         position_fetch,
                         subgroup_extended_types,
-                        subgroup_operations,
+                        subgroup_operations: admitted.subgroup,
                         submission_sequence: Cell::new(Some(0)),
                         float64,
                         integer8,
                         integer16,
                         atomic64,
                         shared_atomic64,
-                        float64_preserve: float64_supported,
-                        float32_preserve: float32_supported,
+                        float64_preserve: admitted.preserve64 != 0,
+                        float32_preserve: admitted.preserve32 != 0,
                     }),
                 });
             }

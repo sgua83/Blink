@@ -100,14 +100,6 @@ pub struct VkDeviceCreateInfo {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VkQueueFamilyProperties {
-    pub queueFlags: u32,
-    pub queueCount: u32,
-    pub timestampValidBits: u32,
-    pub minImageTransferGranularity: VkExtent3D,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct VkExtent3D {
     pub width: u32,
     pub height: u32,
