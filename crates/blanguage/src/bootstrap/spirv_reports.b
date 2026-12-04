@@ -47,7 +47,9 @@ extern "C" SpirvByteEncoding encode_spirv_bytes(address data,u64 length) on cpu 
     if (outcome.decoded.valid && !buffers.instructions.failed) {
         finish(host.summary,Text(buffers.instructions.data,buffers.instructions.length),c_function(append_encoded));
     }
-    return SpirvByteEncoding(take_spirv_encoding(outcome.decoded,buffers),outcome.partial_word);
+    let report = take_spirv_encoding(outcome.decoded,buffers);
+    let result = outcome.partial_word && report.status != EncodeStatus::Ready ? ByteResult::TextError : ByteResult::Standard;
+    return SpirvByteEncoding(report,result);
 }
 
 extern "C" Encoding encode_spirv(address words,u64 count) on cpu {
@@ -64,13 +66,13 @@ extern "C" Encoding encode_shader(ShaderView shader) on cpu {
     return take_spirv_encoding(decoded,buffers);
 }
 
-extern "C" Encoding encode_spirv_image(Text name,u64 count,ImageSource source) on cpu
-    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted) {
+extern "C" Encoding encode_spirv_image(Text name,u64 stages,u64 plan,ImageSource source) on cpu
+    requires nonzero(source.stage) requires nonzero(source.words) requires nonzero(source.shader) {
     SpirvBuffers buffers = spirv_buffers();
     Host host = Host(address_of(buffers.summary),address_of(buffers.instructions),
         address_of(buffers.diagnostic),c_function(append_encoded));
     ImageOutput output = ImageOutput(host,address_of(buffers.early),
         c_function(view_spirv_buffer),c_function(clear_spirv_buffer));
-    ReadOutcome decoded = write_image(name,count,source,output);
+    ReadOutcome decoded = write_image(name,stages,plan,source,output);
     return take_spirv_encoding(decoded,buffers);
 }

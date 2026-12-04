@@ -187,14 +187,18 @@ impl ScanShape {
 }
 
 #[repr(C)]
-struct ShaderWords { data: *const u32, count: usize }
+pub(super) struct ShaderWords { data: *const u32, count: usize }
+
+impl ShaderWords {
+    const ABSENT: Self = Self { data: ptr::null(), count: 0 };
+}
 
 impl From<&[u32]> for ShaderWords {
     fn from(words: &[u32]) -> Self { Self { data: words.as_ptr(), count: words.len() } }
 }
 
 #[repr(C)]
-struct StageShaders {
+pub(super) struct StageShaders {
     shape: ScanShape,
     sort_keys: usize,
     additional_count: usize,
@@ -245,7 +249,9 @@ pub struct AdditionalShaders<'a> {
 }
 
 impl StageCode {
-    pub fn additional_shaders(&self, plan: &ExecutionPlan, stage: &crate::ir::ExecutionStage) -> AdditionalShaders<'_> {
+    pub(super) fn additional_input(
+        &self, plan: &ExecutionPlan, stage: &crate::ir::ExecutionStage,
+    ) -> (StageShaders, &[ShaderCode]) {
         let shaders = self.additional.as_deref().unwrap_or_default();
         let input = StageShaders {
             shape: ScanShape::new((&stage.operation).into(), stage.selection.is_some(), plan.buffers()[stage.domain].count),
@@ -255,10 +261,15 @@ impl StageCode {
             },
             additional_count: shaders.len(),
             main: self.main.as_slice().into(),
-            tail: self.tail.as_deref().unwrap_or_default().into(),
-            selector: self.selector.as_deref().unwrap_or_default().into(),
+            tail: self.tail.as_deref().map_or(ShaderWords::ABSENT, ShaderWords::from),
+            selector: self.selector.as_deref().map_or(ShaderWords::ABSENT, ShaderWords::from),
             binding: (plan.buffers().len() + plan.accelerations().len() + plan.textures().len()) as u32,
         };
+        (input, shaders)
+    }
+
+    pub fn additional_shaders(&self, plan: &ExecutionPlan, stage: &crate::ir::ExecutionStage) -> AdditionalShaders<'_> {
+        let (input, shaders) = self.additional_input(plan, stage);
         let entries = unsafe { additional_entries(input, ptr::from_ref(&shaders).cast(), additional_words) };
         AdditionalShaders {
             sort: &shaders[..entries.sort],

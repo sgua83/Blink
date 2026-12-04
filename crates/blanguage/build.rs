@@ -288,7 +288,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "build_dependencies" => &["build_digest", "declarations", "names", "metadata_read", "coff_read", "ordered_tree"],
                 "stack_report" => &["names", "bindings", "combine"],
                 "native_resources" => &["bindings", "coff", "metadata", "names", "coff_format", "coff_write"],
-                "spirv_observation" => &["bindings"],
+                "spirv_observation" => &["bindings", "scan_roles"],
                 "spirv_reports" => &["artifact_buffer", "spirv_observation"],
                 "artifact_encoding" => &["artifact_buffer", "bindings", "text_core"],
                 "cpu_observation" => &["artifact_encoding", "build_digest"],

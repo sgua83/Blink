@@ -1215,7 +1215,7 @@ compiler SDK的`spirv::module_json(words: &[u32]) -> Result<String, spirv::Decod
 
 ### 原GPU映像全部模块的结构查询
 
-compiler功能可用`spirv::ShaderCode::code_json()`和`ProgramImage<P>::code_json()`，均返回`Result<String, spirv::DecodeError>`。映像查询沿同一阶段的实际布局交接全部StageCode模块。它们只借用自己的原words／字段，逐模块复用module_json，不读B源、创建Compiler／设备、改写执行代码或重新生成shader；返回JSON及临时解析由调用者持有和释放，不延长原映像与GPU消费者寿命。
+compiler功能可用`spirv::ShaderCode::code_json()`和`ProgramImage<P>::code_json()`，均返回`Result<String, spirv::DecodeError>`。映像查询从每阶段的实际布局取得主／辅助模块，并沿同一原扫描角色选择报告中的排序、单组及终层入口。它们只借用自己的原words／字段，逐模块复用module_json，不读B源、创建Compiler／设备、改写执行代码或重新生成shader；返回JSON及临时解析由调用者持有和释放，不延长原映像与GPU消费者寿命。
 
 ShaderCode结果kind=spirv_shader，保留原ranks布尔角色及module；ranks不是实测数值。StageCode结果kind=spirv_stage，main是原模块结构；tail／scan_add／dispatch／selector为原可选模块或null，finish为原name及module或null，sort交接实际排序轮、其扫描、回收及其余键的ShaderCode原次序，其他阶段为null。single_group交接单组分段写回；terminal_root和terminal_tail交接原记录扫描及递归扫描的终层入口。独立入口给出原ShaderCode，复用正常入口时为`{"canonical":true}`，缺少该入口时为null。`bc build`沿原模块路径导出，并将实际独立入口分别写入`.terminal-root.spv`和`.terminal-tail.spv`。复用入口对应原main、selector或原排序扫描，以及各自的tail。ProgramImage结果kind=gpu_program_image，program为原程序名，offset_basis=each_module_relative，stages按原次序保留全部阶段。各模块的ID和偏移始终只属于该模块，不按相同ID数值合并跨模块关系。
 

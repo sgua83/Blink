@@ -1047,10 +1047,10 @@ void run_artifact_command(address arguments,address paths,CompileCommandLine lin
     let path = source.native_path;
     if (line.command == CompileCommand::Spirv) {
         let result = bootstrap.spirv_file::read_path(path.data,path.length);
-        if (result.open_status != 0 || result.read_error.kind != 0) {
+        if (result.result != bootstrap.spirv_file::FileResult::Report) {
             host.artifact_read_error(host.context,result.open_status,result.read_error.kind,result.read_error.native_code);
         } else {
-            host.spirv(host.context,SpirvByteEncoding(result.report,result.partial_word));
+            host.spirv(host.context,result.report);
         }
         return;
     }

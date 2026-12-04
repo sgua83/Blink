@@ -1,4 +1,7 @@
 module bootstrap.spirv_observation;
+import spirv.scan_roles;
+
+extern "C" void abort() on cpu from "ucrtbase.dll";
 import bootstrap.bindings;
 import bootstrap.spirv_catalog;
 
@@ -1511,14 +1514,19 @@ ReadOutcome shader_field<const N:u32>(ShaderView shader,Sink destination,ImageOu
     return image_shader(shader,destination,output,location);
 }
 
-ReadOutcome terminal_field<const N:u32>(TerminalView terminal,Sink destination,ImageOutput output,u64 stage,
+ReadOutcome terminal_field<const N:u32>(TerminalEntry terminal,address additional,ImageSource source,
+    Sink destination,ImageOutput output,u64 stage,
     read array<u8,N> field) on cpu requires nonzero(destination.append) requires nonzero(output.host.append)
-    requires nonzero(output.clear) requires nonzero(output.view) {
-    if (terminal.kind == 1) {
+    requires nonzero(output.clear) requires nonzero(output.view) requires nonzero(source.shader) {
+    if (terminal.kind == TerminalKind::Canonical) {
         literal(destination,"{\"canonical\":true}");
         return ReadOutcome(0u64,true);
     }
-    return shader_field(terminal.shader,destination,output,stage,field,NO_POSITION);
+    if (terminal.kind == TerminalKind::Alternate) {
+        return shader_field(source.shader(additional,terminal.index),destination,output,stage,field,NO_POSITION);
+    }
+    literal(destination,"null");
+    return ReadOutcome(0u64,true);
 }
 
 ReadOutcome image_finish(StageView stage,Sink early,ImageOutput output,u64 index) on cpu
@@ -1536,18 +1544,18 @@ ReadOutcome image_finish(StageView stage,Sink early,ImageOutput output,u64 index
     return outcome;
 }
 
-ReadOutcome image_sort(AdditionalView additional,ImageSource source,Sink early,ImageOutput output,u64 stage)
-    on cpu requires nonzero(source.sorted) requires nonzero(early.append) requires nonzero(output.host.append)
+ReadOutcome image_sort(address additional,u64 count,ImageSource source,Sink early,ImageOutput output,u64 stage)
+    on cpu requires nonzero(source.shader) requires nonzero(early.append) requires nonzero(output.host.append)
     requires nonzero(output.clear) requires nonzero(output.view) {
-    if (additional.sort_count == 0u64) {
+    if (count == 0u64) {
         literal(early,"null");
         return ReadOutcome(0u64,true);
     }
     literal(early,"[");
     u64 index = 0u64;
-    while (index < additional.sort_count) {
+    while (index < count) {
         if (index != 0u64) { literal(early,","); }
-        ReadOutcome outcome = shader_field(source.sorted(additional.sort,index),early,output,stage,"sort",index);
+        ReadOutcome outcome = shader_field(source.shader(additional,index),early,output,stage,"sort",index);
         if (!outcome.valid) { return outcome; }
         index += 1u64;
     }
@@ -1555,8 +1563,23 @@ ReadOutcome image_sort(AdditionalView additional,ImageSource source,Sink early,I
     return ReadOutcome(0u64,true);
 }
 
+Words report_words(ShaderWords words) on cpu {
+    return Words(words.data,words.count);
+}
+
+AdditionalEntries select_entries(StageShaders inputs,address additional,ImageSource source) on cpu
+    requires nonzero(source.words) {
+    if (inputs.shape.width != 0) {
+        return additional_entries(inputs,additional,source.words);
+    }
+    // A StageShaders record is produced by the same scan plan as the GPU loader.
+    abort();
+    let absent = TerminalEntry(0u64,TerminalKind::Absent);
+    return AdditionalEntries(0u64,inputs.additional_count,absent,absent);
+}
+
 ReadOutcome image_stage(ImageSource source,ImageOutput output,u64 index) on cpu
-    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted)
+    requires nonzero(source.stage) requires nonzero(source.words) requires nonzero(source.shader)
     requires nonzero(output.host.append) requires nonzero(output.clear) requires nonzero(output.view) {
     StageView stage = source.stage(source.context,index);
     Sink early = Sink(output.early,output.host.append);
@@ -1566,20 +1589,26 @@ ReadOutcome image_stage(ImageSource source,ImageOutput output,u64 index) on cpu
     ReadOutcome outcome = image_finish(stage,early,output,index);
     if (!outcome.valid) { return outcome; }
     u64 finish_end = output.view(early.output).count;
-    AdditionalView additional = source.additional(source.context,index);
-    outcome = image_sort(additional,source,early,output,index);
+    let inputs = stage.shaders;
+    let entries = select_entries(inputs,stage.additional,source);
+    outcome = image_sort(stage.additional,entries.sort,source,early,output,index);
     if (!outcome.valid) { return outcome; }
     u64 sort_end = output.view(early.output).count;
-    outcome = shader_field(additional.single_group,early,output,index,"single_group",NO_POSITION);
-    if (!outcome.valid) { return outcome; }
+    if (entries.single_group < inputs.additional_count) {
+        outcome = shader_field(source.shader(stage.additional,entries.single_group),early,output,index,
+            "single_group",NO_POSITION);
+        if (!outcome.valid) { return outcome; }
+    } else {
+        literal(early,"null");
+    }
 
     Sink out = Sink(output.host.summary,output.host.append);
     Text pending = output.view(early.output);
     literal(out,"{\"kind\":\"spirv_stage\",\"main\":");
-    outcome = image_field(stage.main,out,output,index,"main");
+    outcome = image_field(report_words(stage.shaders.main),out,output,index,"main");
     if (!outcome.valid) { return outcome; }
     literal(out,",\"tail\":");
-    outcome = image_field(stage.tail,out,output,index,"tail");
+    outcome = image_field(report_words(stage.shaders.tail),out,output,index,"tail");
     if (!outcome.valid) { return outcome; }
     literal(out,",\"scan_add\":");
     outcome = image_field(stage.scan_add,out,output,index,"scan_add");
@@ -1590,17 +1619,17 @@ ReadOutcome image_stage(ImageSource source,ImageOutput output,u64 index) on cpu
     outcome = image_field(stage.dispatch,out,output,index,"dispatch");
     if (!outcome.valid) { return outcome; }
     literal(out,",\"selector\":");
-    outcome = image_field(stage.selector,out,output,index,"selector");
+    outcome = image_field(report_words(stage.shaders.selector),out,output,index,"selector");
     if (!outcome.valid) { return outcome; }
     literal(out,",\"sort\":");
     append_text(out,Text(at(pending.bytes,finish_end),sort_end - finish_end));
     literal(out,",\"single_group\":");
     append_text(out,Text(at(pending.bytes,sort_end),pending.count - sort_end));
     literal(out,",\"terminal_root\":");
-    outcome = terminal_field(additional.root,out,output,index,"terminal_root");
+    outcome = terminal_field(entries.root,stage.additional,source,out,output,index,"terminal_root");
     if (!outcome.valid) { return outcome; }
     literal(out,",\"terminal_tail\":");
-    outcome = terminal_field(additional.tail,out,output,index,"terminal_tail");
+    outcome = terminal_field(entries.tail,stage.additional,source,out,output,index,"terminal_tail");
     if (outcome.valid) { literal(out,"}"); }
     return outcome;
 }
@@ -1612,15 +1641,15 @@ extern "C" ReadOutcome write_shader(ShaderView shader,ImageOutput output) on cpu
     return image_shader(shader,Sink(output.host.summary,output.host.append),output,location);
 }
 
-extern "C" ReadOutcome write_image(Text name,u64 count,ImageSource source,ImageOutput output) on cpu
-    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted)
+extern "C" ReadOutcome write_image(Text name,u64 stages,u64 plan,ImageSource source,ImageOutput output) on cpu
+    requires nonzero(source.stage) requires nonzero(source.words) requires nonzero(source.shader)
     requires nonzero(output.host.append) requires nonzero(output.view) requires nonzero(output.clear) {
     Sink out = Sink(output.host.summary,output.host.append);
     literal(out,"{\"kind\":\"gpu_program_image\",\"program\":");
     quoted(out,name);
     literal(out,",\"offset_basis\":\"each_module_relative\",\"stages\":[");
     u64 index = 0u64;
-    while (index < count) {
+    while (index < min(stages,plan)) {
         if (index != 0u64) { literal(out,","); }
         ReadOutcome outcome = image_stage(source,output,index);
         if (!outcome.valid) { return outcome; }

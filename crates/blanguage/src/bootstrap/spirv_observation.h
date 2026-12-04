@@ -1,4 +1,5 @@
 module bootstrap.spirv_observation;
+import spirv.scan_roles;
 
 struct Words { address data; u64 count; };
 struct Text { address bytes; u64 count; };
@@ -28,31 +29,22 @@ struct ImageOutput {
 };
 struct ShaderView { Words words; u64 ranks; };
 struct StageView {
-    Words main;
-    Words tail;
+    StageShaders shaders;
+    address additional;
     Words scan_add;
     Words finish_words;
     Text finish_name;
     Words dispatch;
-    Words selector;
-};
-struct TerminalView { ShaderView shader; u32 kind; };
-struct AdditionalView {
-    address sort;
-    u64 sort_count;
-    ShaderView single_group;
-    TerminalView root;
-    TerminalView tail;
 };
 struct ImageSource {
     address context;
     cfn<StageView,address,u64> stage;
-    cfn<AdditionalView,address,u64> additional;
-    cfn<ShaderView,address,u64> sorted;
+    cfn<ShaderWords,address,u64> ensures memory(read) words;
+    cfn<ShaderView,address,u64> shader;
 };
 
 extern "C" ReadOutcome write_shader(ShaderView shader,ImageOutput output) on cpu
     requires nonzero(output.host.append) requires nonzero(output.view) requires nonzero(output.clear);
-extern "C" ReadOutcome write_image(Text name,u64 count,ImageSource source,ImageOutput output) on cpu
-    requires nonzero(source.stage) requires nonzero(source.additional) requires nonzero(source.sorted)
+extern "C" ReadOutcome write_image(Text name,u64 stages,u64 plan,ImageSource source,ImageOutput output) on cpu
+    requires nonzero(source.stage) requires nonzero(source.words) requires nonzero(source.shader)
     requires nonzero(output.host.append) requires nonzero(output.view) requires nonzero(output.clear);
