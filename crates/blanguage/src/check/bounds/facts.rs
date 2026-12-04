@@ -59,7 +59,7 @@ enum MergeOperation {
 
 unsafe extern "C" {
     #[link_name = "bootstrap.proof_facts::fact_tree_clear"]
-    pub(super) fn clear_tree(tree: Slot);
+    pub(crate) fn clear_tree(tree: Slot);
     #[link_name = "bootstrap.proof_facts::fact_tree_copy"]
     fn copy(original: &Facts, output: &mut Facts);
     #[link_name = "bootstrap.proof_facts::fact_tree_insert"]

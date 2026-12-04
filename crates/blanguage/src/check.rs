@@ -10,7 +10,7 @@ mod array;
 mod atomic;
 mod collective;
 mod bounds;
-pub(crate) use bounds::Proof;
+pub(crate) use bounds::{Proof, clear_ordered_tree};
 mod callback;
 mod constant;
 mod source_call;

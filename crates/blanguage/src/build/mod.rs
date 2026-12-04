@@ -461,8 +461,6 @@ unsafe extern "C" {
         inputs: unsafe extern "C" fn(*const c_void, *mut c_void, ByteField));
     #[link_name = "bootstrap.build_dependencies::next_used_declaration"]
     fn next_used_declaration(owner: &UsedDeclarations<'_>, cursor: &mut usize) -> *const Declaration;
-    #[link_name = "bootstrap.proof_facts::fact_tree_clear"]
-    fn release_used_declarations(owner: &mut UsedDeclarations<'_>);
 }
 
 unsafe extern "C" fn declaration_order(left: *const UsedDeclaration<'_>, right: *const UsedDeclaration<'_>) -> i32 {
@@ -488,7 +486,7 @@ impl<'a> UsedDeclarations<'a> {
 }
 
 impl Drop for UsedDeclarations<'_> {
-    fn drop(&mut self) { unsafe { release_used_declarations(self) } }
+    fn drop(&mut self) { unsafe { crate::check::clear_ordered_tree(std::ptr::from_mut(self).cast()) } }
 }
 
 struct UsedDeclarationIter<'a> {

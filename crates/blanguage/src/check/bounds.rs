@@ -19,6 +19,7 @@ mod proof_capture;
 mod output_bindings;
 pub(super) use output_bindings::{Entries as OutputBindingEntries, OutputBindings};
 mod facts;
+pub(crate) use facts::clear_tree as clear_ordered_tree;
 pub(super) mod domain_store;
 mod fact_key;
 mod call_projection;

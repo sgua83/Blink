@@ -286,7 +286,7 @@ impl LoopSlots {
 
 impl Drop for LoopSlots {
     fn drop(&mut self) {
-        unsafe { drop_loop_slots(std::ptr::from_mut(self).cast()) };
+        unsafe { super::clear_ordered_tree(std::ptr::from_mut(self).cast()) };
     }
 }
 
@@ -295,8 +295,6 @@ unsafe extern "C" {
     fn has_loop_slot(slots: &LoopSlots, slot: usize) -> u32;
     #[link_name = "bootstrap.source_writes::insert_loop_slot"]
     fn insert_loop_slot(slots: &mut LoopSlots, slot: usize);
-    #[link_name = "bootstrap.proof_facts::fact_tree_clear"]
-    fn drop_loop_slots(slots: *mut std::ffi::c_void);
     #[link_name = "bootstrap.source_writes::drop_loop_storage"]
     fn drop_loop_storage(storage: &mut LoopStorage);
 }
