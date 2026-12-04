@@ -2135,43 +2135,6 @@ impl<'a> Builder<'a> {
     fn task_completion(&self, source:TaskCompletionSource, result:&Ty) -> Option<[Reg;2]> {
         self.task_completions.get(&source)?.iter().find(|(ty,_)|ty==result).map(|(_,address)|*address)
     }
-    fn task_completion_destination(
-        &mut self, task:Reg, result:&Ty, sources:&view::Borrow,
-    ) -> Option<([Reg;2],Option<Reg>)> {
-        if sources.inputs.entries().any(|(_,when)|self.path.overlaps(&when))
-            || sources.calls.entries().any(|(_,when)|self.path.overlaps(&when))
-            || sources.reads.entries().any(|(_,when)|self.path.overlaps(&when)) {
-            return None;
-        }
-        let mut destinations=BTreeMap::new();
-        for (source,_) in sources.sources.entries().filter(|(_,when)|self.path.overlaps(when)) {
-            let source=match source {
-                view::Source::Parameter(ValueIdentity::Register(input),_)=>TaskCompletionSource::Input(*input),
-                view::Source::TaskOutput{projection:view::TaskProjection::Returned(component,
-                    Some(ValueIdentity::TaskCompletion(parent,_))),..}=>TaskCompletionSource::Returned(*parent,*component),
-                _=>return None,
-            };
-            destinations.insert(source,self.task_completion(source,result)?);
-        }
-        let (last,mut destination)=destinations.pop_last()?;
-        if destinations.is_empty() {
-            return Some((destination,Some(destination[0])));
-        }
-        if !matches!(last,TaskCompletionSource::Input(_)) {return None;}
-        for (source,address) in destinations {
-            let TaskCompletionSource::Input(candidate)=source else {return None;};
-            let selected=self.reg(Scalar::Bool);
-            self.emit(InstKind::Binary {
-                dst:selected,op:BinaryOp::Compare(Comparison::Equal),a:task,b:candidate,
-            });
-            destination=std::array::from_fn(|part| {
-                let dst=self.reg(Scalar::U32);
-                self.emit(InstKind::Select{dst,condition:selected,a:address[part],b:destination[part]});
-                dst
-            });
-        }
-        Some((destination,None))
-    }
     fn task_completion_layout(&self,result:&Ty,span:Span)->Result<Ty> {
         result.task_completion().ok_or_else(||Diagnostic{
             source:self.scope.source().clone(),span,code:"B224",message:"任务完成布局过大".into(),

@@ -528,3 +528,56 @@ extern "C" void plan_call_replays(address slots,usize slot_count,address guards,
         guard_index+=1u64;
     }
 }
+
+struct DestinationRow { OrderedNode links; DestinationCandidate value; };
+
+extern "C" i32 compare_completion_keys(address left,address right) on cpu {
+    let a=unsafe_position<ReplaySource>(left);
+    let b=unsafe_position<ReplaySource>(right);
+    if(a.kind!=b.kind) { return u32(a.kind)<u32(b.kind) ? i32(-1) : i32(1); }
+    if(a.input!=b.input) { return a.input<b.input ? i32(-1) : i32(1); }
+    if(a.component!=b.component) { return a.component<b.component ? i32(-1) : i32(1); }
+    return i32(0);
+}
+
+extern "C" CompletionDestination choose_task_completion(address context,CompletionDestinationHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.select) {
+    OrderedTree destinations=OrderedTree(address(),0u64,0u64,0u64);
+    let tree=address_of(destinations);
+    let stride=size_of<DestinationRow>();
+    let missing=CompletionDestination(CompletionAddress(0u64,0u64),DestinationKind::Missing);
+    while(true) {
+        let candidate=host.next(context);
+        if(candidate.kind==DestinationCandidateKind::End) { break; }
+        if(candidate.kind==DestinationCandidateKind::Unavailable) {
+            fact_tree_clear(tree);
+            return missing;
+        }
+        let found=ordered_tree_seek(tree,stride,address_of(candidate.source),c_function(compare_completion_keys));
+        let row=found.entry==address()
+            ? ordered_tree_insert_slot(tree,stride,found.parent,found.order) : found.entry;
+        unsafe_position<DestinationCandidate>(row)=candidate;
+    }
+    if(destinations.count==0u64) { return missing; }
+
+    FactCursor cursor=ordered_tree_cursor(tree,stride);
+    let last=unsafe_position<DestinationCandidate>(ordered_tree_step(tree,stride,address_of(cursor),1));
+    if(destinations.count==1u64) {
+        fact_tree_clear(tree);
+        return CompletionDestination(last.location,DestinationKind::Single);
+    }
+    if(last.source.kind!=ReplaySourceKind::Input) {
+        fact_tree_clear(tree);
+        return missing;
+    }
+
+    CompletionAddress result=last.location;
+    let row=ordered_tree_step(tree,stride,address_of(cursor),0);
+    while(row!=address()) {
+        let candidate=unsafe_position<DestinationCandidate>(row);
+        result=host.select(context,candidate.source.input,candidate.location,result);
+        row=ordered_tree_step(tree,stride,address_of(cursor),0);
+    }
+    fact_tree_clear(tree);
+    return CompletionDestination(result,DestinationKind::Selected);
+}

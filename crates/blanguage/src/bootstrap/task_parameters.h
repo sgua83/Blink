@@ -156,3 +156,15 @@ struct ReplayGuard { ReplaySource source; address words; usize count; };
 struct ReplayWord { usize input; u32 local; };
 extern "C" void plan_call_replays(address slots,usize slot_count,address guards,usize guard_count,
     address selected,cfn<ReplayWord,address,usize> word) on cpu requires nonzero(word);
+
+struct CompletionAddress { usize low; usize high; };
+enum DestinationCandidateKind:u32 { End=0; Ready=1; Unavailable=2; };
+enum DestinationKind:u32 { Missing=0; Single=1; Selected=2; };
+struct DestinationCandidate { ReplaySource source; CompletionAddress location; DestinationCandidateKind kind; };
+struct CompletionDestination { CompletionAddress location; DestinationKind kind; };
+struct CompletionDestinationHost {
+    cfn<DestinationCandidate,address> next;
+    cfn<CompletionAddress,address,usize,CompletionAddress,CompletionAddress> select;
+};
+extern "C" CompletionDestination choose_task_completion(address context,CompletionDestinationHost host) on cpu
+    requires nonzero(host.next) requires nonzero(host.select);

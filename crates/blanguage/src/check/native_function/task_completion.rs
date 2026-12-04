@@ -350,6 +350,10 @@ pub(super) fn formal_completion_source(task: &view::Borrow) -> Option<TaskComple
     let mut sources = task.sources.iter();
     let source = sources.next()?;
     if sources.next().is_some() { return None; }
+    completion_source(source)
+}
+
+fn completion_source(source: &view::Source) -> Option<TaskCompletionSource> {
     match source {
         view::Source::Parameter(ValueIdentity::Register(input), _) => Some(TaskCompletionSource::Input(*input)),
         view::Source::TaskOutput { projection: view::TaskProjection::Returned(component,
@@ -420,4 +424,97 @@ pub(super) fn plan_call_replays<'a>(
         b_plan_call_replays(slots.as_mut_ptr(), slots.len(), guards.as_ptr(), guards.len(), selected.as_mut_ptr(), word);
     }
     CallReplays { slots, guards: selected }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CompletionAddress { low: Reg, high: Reg }
+
+impl CompletionAddress {
+    const EMPTY: Self = Self { low: 0, high: 0 };
+
+    fn words(self) -> [Reg; 2] { [self.low, self.high] }
+}
+
+#[repr(u32)]
+enum DestinationCandidateKind { End, Ready, Unavailable }
+
+#[repr(u32)]
+enum DestinationKind { Missing, Single, Selected }
+
+#[repr(C)]
+struct DestinationCandidate { source: ReplaySource, location: CompletionAddress, kind: DestinationCandidateKind }
+
+#[repr(C)]
+struct CompletionDestination { location: CompletionAddress, kind: DestinationKind }
+
+#[repr(C)]
+struct CompletionDestinationHost {
+    next: unsafe extern "C" fn(*mut c_void) -> DestinationCandidate,
+    select: unsafe extern "C" fn(*mut c_void, Reg, CompletionAddress, CompletionAddress) -> CompletionAddress,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::choose_task_completion"]
+    fn choose_task_completion(context: *mut c_void, host: CompletionDestinationHost) -> CompletionDestination;
+}
+
+impl Builder<'_> {
+    pub(in crate::check) fn task_completion_destination(&mut self, task: Reg, result: &Ty,
+        sources: &view::Borrow) -> Option<([Reg; 2], Option<Reg>)> {
+        if sources.inputs.entries().any(|(_, when)| self.path.overlaps(&when))
+            || sources.calls.entries().any(|(_, when)| self.path.overlaps(&when))
+            || sources.reads.entries().any(|(_, when)| self.path.overlaps(&when)) {
+            return None;
+        }
+
+        struct Selection<'a, 'b, I> { builder: &'a mut Builder<'b>, task: Reg, result: &'a Ty, sources: I }
+
+        unsafe extern "C" fn next<'a, I>(context: *mut c_void) -> DestinationCandidate
+        where I: Iterator<Item=(&'a view::Source, bounds::Clause)> {
+            let state = unsafe { &mut *context.cast::<Selection<'_, '_, I>>() };
+            let mut candidate = DestinationCandidate { source: None.into(), location: CompletionAddress::EMPTY,
+                kind: DestinationCandidateKind::End };
+            let Some((source, _)) = state.sources.find(|(_, when)| state.builder.path.overlaps(when)) else {
+                return candidate;
+            };
+            candidate.kind = DestinationCandidateKind::Unavailable;
+            if let Some(identity) = completion_source(source)
+                && let Some([low, high]) = state.builder.task_completion(identity, state.result) {
+                candidate.source = Some(identity).into();
+                candidate.location = CompletionAddress { low, high };
+                candidate.kind = DestinationCandidateKind::Ready;
+            }
+            candidate
+        }
+
+        unsafe extern "C" fn select<I>(context: *mut c_void, candidate: Reg,
+            choice: CompletionAddress, default: CompletionAddress) -> CompletionAddress {
+            let state = unsafe { &mut *context.cast::<Selection<'_, '_, I>>() };
+            let selected = state.builder.reg(Scalar::Bool);
+            state.builder.emit(InstKind::Binary { dst: selected, op: BinaryOp::Compare(Comparison::Equal),
+                a: state.task, b: candidate });
+            let yes = choice.words();
+            let no = default.words();
+            let [low, high] = std::array::from_fn(|part| {
+                let dst = state.builder.reg(Scalar::U32);
+                state.builder.emit(InstKind::Select { dst, condition: selected, a: yes[part], b: no[part] });
+                dst
+            });
+            CompletionAddress { low, high }
+        }
+
+        fn select_destination<'a, I>(mut state: Selection<'_, '_, I>) -> CompletionDestination
+        where I: Iterator<Item=(&'a view::Source, bounds::Clause)> {
+            let host = CompletionDestinationHost { next: next::<I>, select: select::<I> };
+            unsafe { choose_task_completion(ptr::from_mut(&mut state).cast(), host) }
+        }
+
+        let output = select_destination(Selection { builder: self, task, result, sources: sources.sources.entries() });
+        match output.kind {
+            DestinationKind::Missing => None,
+            DestinationKind::Single => Some((output.location.words(), Some(output.location.low))),
+            DestinationKind::Selected => Some((output.location.words(), None)),
+        }
+    }
 }
