@@ -1722,10 +1722,11 @@ impl GpuProgram {
             || textures.iter().any(|t| !t.belongs_to(&c.inner))
             || textures.iter().zip(c.program.textures().iter().flat_map(|binding|
                 std::iter::repeat_n(binding, binding.elements() as usize)))
-                .any(|(texture, binding)| texture.dimension() != binding.dimension
-                    || binding.format.is_some_and(|format| texture.format() != format))
+                .any(|(texture, binding)| texture.dimension() != binding.dimension()
+                    || binding.format.is_some_and(|format| texture.format() != format)
+                    || (binding.kind == blanguage::ir::TextureBindingKind::Storage2D && !texture.can_bind_storage()))
         {
-            return Err(error("纹理数量、维度、格式或设备归属与程序不一致"));
+            return Err(error("纹理数量、维度、格式、用途或设备归属与程序不一致"));
         }
         for texture in &textures {
             dependencies.insert(texture.produced());
@@ -2007,7 +2008,7 @@ impl GpuProgram {
                 commands.allocate_descriptor_pool(DescriptorRequest {
                     buffers: (data.len() + c.program.auxiliary_buffers()) as u64,
                     accelerations: accelerations.len() as u64,
-                    textures: textures.len() as u64,
+                    textures: descriptors::TextureBindings::new(c.program.textures()),
                     sets,
                 })?;
                 let bytes = u64::from(blanguage::spirv::BINDING_BYTES);

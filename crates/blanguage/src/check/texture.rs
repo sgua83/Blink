@@ -91,7 +91,10 @@ pub(super) async fn binding(
     Ok(TextureBinding {
         name: param.name.clone(),
         count: unsafe { world.call(shape(world, texture, context, param.span)).await }?,
-        dimension: texture.dimension,
+        kind: match texture.dimension {
+            TextureDimension::D2 => TextureBindingKind::Sampled2D,
+            TextureDimension::D3 => TextureBindingKind::Sampled3D,
+        },
         format: texture.format,
     })
 }
@@ -110,7 +113,7 @@ async fn borrow_match(
         array: u32::from(texture.length.is_some()),
     });
     let resource = TextureResourceType {
-        dimensions: binding.dimension.components() as u32,
+        dimensions: binding.dimension().components() as u32,
         format: wire_format(binding.format),
         count: count.unwrap_or(0),
     };
@@ -174,7 +177,7 @@ impl Builder<'_> {
             TextureSampleNeed::BadArray=>return self.fail(args.at(0).span(),"B239","采样需要单张纹理；用下标选择资源数组元素"),
             TextureSampleNeed::Coordinate=>{coordinate=unsafe{self.world.call(self.expr(&args.at(1))).await}?;facts.present=u32::from(coordinate.is_some());facts.coordinate_uniform=coordinate.as_ref().map_or(0,|value|u32::from(value.uniform));},
             TextureSampleNeed::Lod=>{lod=unsafe{self.world.call(self.expr(&args.at(2))).await}?;facts.present=u32::from(lod.is_some());facts.lod_uniform=lod.as_ref().map_or(0,|value|u32::from(value.uniform));},
-            TextureSampleNeed::Binding=>{let actual=&self.program.textures[texture.as_ref().unwrap().source.binding];binding=Some((actual.dimension,actual.format));},
+            TextureSampleNeed::Binding=>{let actual=&self.program.textures[texture.as_ref().unwrap().source.binding];binding=Some((actual.dimension(),actual.format));},
             TextureSampleNeed::CoordinateType=>self.require_same(&Ty::vector(Scalar::F32,binding.unwrap().0.components()),&coordinate.as_ref().unwrap().ty,args.at(1).span())?,
             TextureSampleNeed::LodType=>self.require_same(&Ty::scalar(Scalar::F32),&lod.as_ref().unwrap().ty,args.at(2).span())?,
             TextureSampleNeed::Proof=>proof=Some(bounds::Proof::texture_sample(binding.unwrap().1,coordinate.as_ref().unwrap(),lod.as_ref().unwrap())),

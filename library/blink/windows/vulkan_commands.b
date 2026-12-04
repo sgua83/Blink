@@ -4,7 +4,7 @@ struct VkCommandPoolCreateInfo { u32 kind; address next; u32 flags; u32 family; 
 struct VkCommandBufferAllocateInfo { u32 kind; address next; u64 pool; u32 level; u32 count; };
 struct VkCommandBufferBeginInfo { u32 kind; address next; u32 flags; address inheritance; };
 struct VkDescriptorPoolSize { u32 kind; u32 count; };
-struct VkDescriptorPoolCreateInfo { u32 kind; address next; u32 flags; u32 sets; u32 count; address sizes; };
+
 struct VkMemoryBarrier { u32 kind; address next; u32 src_access; u32 dst_access; };
 struct VkSubmitInfo {
     u32 kind;
@@ -53,24 +53,39 @@ extern "C" RecordingStart create_recording(address device, u32 family, u32 flags
 }
 
 extern "C" DescriptorStatus create_descriptor_pool(address owner, address device, DescriptorRequest request,
-    cfn<i32,address,address,address,address> create) on cpu requires nonzero(request.sets) requires nonzero(create) {
+    cfn<i32,address,read<VkDescriptorPoolCreateInfo>,address,write<u64>> ensures initialized(argument3,returned==0) create) on cpu
+    requires nonzero(request.sets) requires nonzero(request.textures.binding) requires nonzero(create) {
+    u64 sampled = 0u64;
+    u64 storage = 0u64;
+    u64 index = 0u64;
+    while (index < request.textures.count) {
+        let descriptor = request.textures.binding(request.textures.entries, index);
+        if (descriptor.descriptor == 3) { storage += u64(descriptor.count); }
+        else { sampled += u64(descriptor.count); }
+        index += 1u64;
+    }
     let maximum = 4294967295u64 / u64(request.sets);
-    if (request.buffers > maximum || request.accelerations > maximum || request.textures > maximum) {
+    if (request.buffers > maximum || request.accelerations > maximum || sampled > maximum || storage > maximum) {
         return DescriptorStatus(i32(0), 1);
     }
     let buffer = VkDescriptorPoolSize(7, u32(request.buffers) * request.sets);
     let acceleration = VkDescriptorPoolSize(1000150000, u32(request.accelerations) * request.sets);
-    let texture = VkDescriptorPoolSize(1, u32(request.textures) * request.sets);
-    let sizes = array<VkDescriptorPoolSize,3>(
-        buffer.count != 0 ? buffer : acceleration.count != 0 ? acceleration : texture,
-        buffer.count != 0 && acceleration.count != 0 ? acceleration : texture,
-        texture
-    );
-    u32 count = u32(buffer.count != 0) + u32(acceleration.count != 0) + u32(texture.count != 0);
+    let entries = array<VkDescriptorPoolSize,4>(
+        buffer, acceleration, VkDescriptorPoolSize(1, u32(sampled) * request.sets),
+        VkDescriptorPoolSize(3, u32(storage) * request.sets));
+    array<VkDescriptorPoolSize,4> sizes = entries;
+    u32 count = 0;
+    for (position in 0..4) {
+        let entry = entries[position];
+        if (entry.count != 0) {
+            sizes = array<VkDescriptorPoolSize,4>(entry, sizes[0], sizes[1], sizes[2]);
+            count += 1;
+        }
+    }
     let info = VkDescriptorPoolCreateInfo(33, address(), 0, request.sets, count,
         count == 0 ? address() : address_of(sizes));
     u64 pool = 0u64;
-    i32 status = create(device, address_of(info), address(), address_of(pool));
+    i32 status = create(device, info, address(), pool);
     if (status == 0) {
         unsafe_position<Recording>(owner).descriptors = pool;
     }

@@ -1,4 +1,5 @@
 module blink.windows.vulkan_commands;
+import blink.windows.vulkan_descriptors;
 
 struct Recording { u64 pool; address command; u64 descriptors; };
 enum RecordingOperation : u32 { CreatePool = 0; Allocate = 1; Begin = 2; };
@@ -9,7 +10,8 @@ struct RecordingDriver {
     cfn<i32,address,address> begin;
     cfn<void,address,u64,address> destroy_pool;
 };
-struct DescriptorRequest { u64 buffers; u64 accelerations; u64 textures; u32 sets; };
+struct DescriptorRequest { u64 buffers; u64 accelerations; TextureBindings textures; u32 sets; };
+struct VkDescriptorPoolCreateInfo { u32 kind; address next; u32 flags; u32 sets; u32 count; address sizes; };
 struct DescriptorStatus { i32 driver; u32 overflow; };
 struct CommandBatch { address command; address waits; address stages; address signals; u32 wait_count; u32 signal_count; };
 
@@ -19,7 +21,7 @@ extern "C" RecordingStart create_recording(address device, u32 family, u32 flags
 extern "C" i32 begin_recording(address command, cfn<i32,address,address> begin)
     on cpu requires nonzero(begin);
 extern "C" DescriptorStatus create_descriptor_pool(address owner, address device, DescriptorRequest request,
-    cfn<i32,address,address,address,address> create) on cpu requires nonzero(request.sets) requires nonzero(create);
+    cfn<i32,address,read<VkDescriptorPoolCreateInfo>,address,write<u64>> ensures initialized(argument3,returned==0) create) on cpu requires nonzero(request.sets) requires nonzero(request.textures.binding) requires nonzero(create);
 extern "C" void record_memory_barrier(address command, u32 src_stage, u32 dst_stage, u32 src_access, u32 dst_access,
     cfn<void,address,u32,u32,u32,u32,address,u32,address,u32,address> barrier) on cpu requires nonzero(barrier);
 extern "C" i32 submit_command_batch(address queue, u64 fence, address batch, cfn<i32,address,u32,address,u64> submit)

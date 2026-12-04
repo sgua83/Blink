@@ -46,7 +46,7 @@ struct PipelineResult { u64 pipeline; PipelineFailure failure; i32 status; };
 
 extern "C" PipelineLayoutResult create_pipeline_layout(address device, PipelineLayoutInput input, LayoutDriver driver)
     on cpu requires nonzero(driver.create_set_layout) requires nonzero(driver.create_pipeline_layout)
-    requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.elements);
+    requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.binding);
 extern "C" PipelineResult create_pipeline(address owner, PipelineShader shader, ShaderDriver driver)
     on cpu requires nonzero(driver.create_shader) requires nonzero(driver.destroy_shader)
     requires nonzero(driver.create_pipeline);

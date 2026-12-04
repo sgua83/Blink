@@ -247,7 +247,7 @@ unsafe extern "C" fn texture(program: *const c_void, index: usize) -> Texture {
     let value = &unsafe { &*program.cast::<Program>() }.textures[index];
     Texture {
         name: value.name.as_str().into(),
-        dimension: value.dimension.name().into(),
+        dimension: value.dimension().name().into(),
         format: value.format.map_or("", |format| format.name()).into(),
         count: value.count.unwrap_or_default(),
         fixed_count: u32::from(value.count.is_some()),

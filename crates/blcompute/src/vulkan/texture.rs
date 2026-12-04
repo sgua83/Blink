@@ -380,6 +380,10 @@ impl TextureInput {
     pub(super) fn belongs_to(&self, inner: &Rc<Inner>) -> bool {
         Rc::ptr_eq(&self.view().storage.inner, inner)
     }
+    pub(super) fn can_bind_storage(&self) -> bool {
+        let view = self.view();
+        view.storage.usage == TextureUsage::SampledStorage && view.range.levels == 1
+    }
     pub(super) fn descriptor(&self) -> DescriptorImageInfo {
         let view = self.view();
         DescriptorImageInfo {

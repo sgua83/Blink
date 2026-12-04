@@ -1,9 +1,11 @@
 module blink.windows.vulkan_descriptors;
 
+struct TextureDescriptor { u32 count; u32 descriptor; };
+
 struct TextureBindings {
     address entries;
     u64 count;
-    cfn<u32,address,u64> elements;
+    cfn<TextureDescriptor,address,u64> binding;
 };
 
 struct DescriptorInputs {
@@ -23,7 +25,7 @@ struct DescriptorDriver {
 enum DescriptorStep : u32 { Single = 0; Capture = 1; Reuse = 2; };
 
 extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout,
-    DescriptorInputs inputs, DescriptorSlots slots) on cpu requires nonzero(inputs.textures.elements);
+    DescriptorInputs inputs, DescriptorSlots slots) on cpu requires nonzero(inputs.textures.binding);
 extern "C" void descriptor_step(address owner, DescriptorStep step) on cpu;
 extern "C" i32 write_descriptor_set(address owner, address replacements, u64 replacement_count,
     DescriptorScratch scratch, DescriptorDriver driver, address output) on cpu

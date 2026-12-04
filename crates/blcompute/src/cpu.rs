@@ -1058,7 +1058,7 @@ impl CpuCode {
         if textures.len() != self.program.texture_count()
             || textures.iter().zip(self.program.textures().iter().flat_map(|binding|
                 std::iter::repeat_n(binding, binding.elements() as usize)))
-                .any(|(texture, binding)| texture.dimension() != binding.dimension
+                .any(|(texture, binding)| texture.dimension() != binding.dimension()
                     || binding.format.is_some_and(|format| texture.format_code() != format as u32)) {
             return Err(error("纹理绑定数量、维度或格式与程序接口不一致"));
         }

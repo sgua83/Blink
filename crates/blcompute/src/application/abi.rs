@@ -183,7 +183,7 @@ mod native {
         let groups = unsafe { std::slice::from_raw_parts(textures, plan.textures().len()) };
         let textures = groups.iter().zip(plan.textures()).flat_map(|(group, binding)| {
             let group = unsafe { std::slice::from_raw_parts(*group, binding.elements() as usize) };
-            group.iter().map(|texture| unsafe { crate::cpu::CpuTextureBinding::from_raw(binding.dimension, texture.address) })
+            group.iter().map(|texture| unsafe { crate::cpu::CpuTextureBinding::from_raw(binding.dimension(), texture.address) })
         }).collect::<Vec<_>>();
         let result = unsafe { &mut *frame }.run(program, data, values, &textures);
         finish(result, |()| {})

@@ -54,7 +54,7 @@ void emit_binding(address records, u64 index, u32 descriptor, u32 count) on cpu 
         VkDescriptorSetLayoutBinding(u32(index), descriptor, count, 0x20, address());
 }
 
-void emit_bindings(address records, PipelineLayoutInput input) on cpu requires nonzero(input.textures.elements) {
+void emit_bindings(address records, PipelineLayoutInput input) on cpu requires nonzero(input.textures.binding) {
     let resource_start = input.buffers;
     let texture_start = resource_start + input.accelerations;
     let auxiliary_start = texture_start + input.textures.count;
@@ -69,8 +69,8 @@ void emit_bindings(address records, PipelineLayoutInput input) on cpu requires n
         index += 1u64;
     }
     while (index < auxiliary_start) {
-        let count = input.textures.elements(input.textures.entries, index - texture_start);
-        emit_binding(records, index, 1, count);
+        let descriptor = input.textures.binding(input.textures.entries, index - texture_start);
+        emit_binding(records, index, descriptor.descriptor, descriptor.count);
         index += 1u64;
     }
     while (index < end) {
@@ -81,7 +81,7 @@ void emit_bindings(address records, PipelineLayoutInput input) on cpu requires n
 
 extern "C" PipelineLayoutResult create_pipeline_layout(address device, PipelineLayoutInput input, LayoutDriver driver)
     on cpu requires nonzero(driver.create_set_layout) requires nonzero(driver.create_pipeline_layout)
-    requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.elements) {
+    requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.binding) {
     let owner = HeapAlloc(GetProcessHeap(), 0, size_of<Pipelines>());
     if (owner == address()) {
         return PipelineLayoutResult(address(), 0u64, 0u64, PipelineFailure::HostMemory, i32(0));

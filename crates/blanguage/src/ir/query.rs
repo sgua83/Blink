@@ -2504,7 +2504,7 @@ fn describe_texture_binding(value: &TextureBinding) -> Row {
         Shape::TextureBinding,
         [
             Value::text(&v.name),
-            number!(v.dimension.components()),
+            number!(v.dimension().components()),
             v.count
                 .as_ref()
                 .map_or(Value::NULL, |number| number!(*number)),

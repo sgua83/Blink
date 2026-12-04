@@ -79,7 +79,7 @@ unsafe extern "C" fn texture_declaration(
 ) -> TextureDeclaration {
     let texture = unsafe { &*textures.cast::<TextureBinding>().add(index) };
     TextureDeclaration {
-        dimensions: texture.dimension.components() as u32,
+        dimensions: texture.dimension().components() as u32,
         arrayed: u32::from(texture.count.is_some()),
         length: texture.count.unwrap_or(0),
     }

@@ -128,7 +128,7 @@ impl RunnerInvocation<'_> {
             }
             RunnerInput::Texture => {
                 let path = self.arguments.path(arg);
-                let texture = match self.program().textures()[binding].dimension {
+                let texture = match self.program().textures()[binding].dimension() {
                     TextureDimension::D2 => blcompute::Texture2D::read(&path)?.into(),
                     TextureDimension::D3 => blcompute::Texture3D::read(&path)?.into(),
                 };

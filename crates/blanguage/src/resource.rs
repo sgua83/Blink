@@ -780,25 +780,51 @@ const _: () = {
     use crate::codec::contracts::{
         self, Native, Read as ReadCallback, Slot, Write as WriteCallback,
     };
+    use crate::ir::TextureBindingKind;
+
+    impl Native for TextureBindingKind {
+        fn empty() -> Self {
+            Self::Sampled2D
+        }
+
+        unsafe fn write(&self, output: Slot) {
+            unsafe { <u32 as Native>::write(&(*self as u32), output) };
+        }
+
+        unsafe fn read(context: Slot, output: &mut Self) -> ReadStatus {
+            let mut tag = 0;
+            let status = unsafe { <u32 as Native>::read(context, &mut tag) };
+            if status != ReadStatus::Success {
+                return status;
+            }
+            *output = match tag {
+                2 => Self::Sampled2D,
+                3 => Self::Sampled3D,
+                4 => Self::Storage2D,
+                _ => return ReadStatus::ContractTextureDimension,
+            };
+            ReadStatus::Success
+        }
+    }
     #[repr(C)]
     struct Fields {
         name: Slot,
         count: Slot,
-        dimension: Slot,
+        kind: Slot,
         format: Slot,
     }
     #[repr(C)]
     struct Writer {
         name: WriteCallback,
         count: WriteCallback,
-        dimension: WriteCallback,
+        kind: WriteCallback,
         format: WriteCallback,
     }
     #[repr(C)]
     struct Reader {
         name: ReadCallback,
         count: ReadCallback,
-        dimension: ReadCallback,
+        kind: ReadCallback,
         format: ReadCallback,
     }
     unsafe extern "C" {
@@ -812,7 +838,7 @@ const _: () = {
             Self {
                 name: <String as Native>::empty(),
                 count: <Option<u32> as Native>::empty(),
-                dimension: <crate::ast::TextureDimension as Native>::empty(),
+                kind: <TextureBindingKind as Native>::empty(),
                 format: <Option<crate::ast::TextureFormat> as Native>::empty(),
             }
         }
@@ -823,13 +849,13 @@ const _: () = {
                     Fields {
                         name: contracts::address(&self.name).cast_mut(),
                         count: contracts::address(&self.count).cast_mut(),
-                        dimension: contracts::address(&self.dimension).cast_mut(),
+                        kind: contracts::address(&self.kind).cast_mut(),
                         format: contracts::address(&self.format).cast_mut(),
                     },
                     Writer {
                         name: contracts::write_value::<String>,
                         count: contracts::write_value::<Option<u32>>,
-                        dimension: contracts::write_value::<crate::ast::TextureDimension>,
+                        kind: contracts::write_value::<TextureBindingKind>,
                         format: contracts::write_value::<Option<crate::ast::TextureFormat>>,
                     },
                 )
@@ -842,13 +868,13 @@ const _: () = {
                     Fields {
                         name: contracts::slot(&mut output.name),
                         count: contracts::slot(&mut output.count),
-                        dimension: contracts::slot(&mut output.dimension),
+                        kind: contracts::slot(&mut output.kind),
                         format: contracts::slot(&mut output.format),
                     },
                     Reader {
                         name: contracts::read_value::<String>,
                         count: contracts::read_value::<Option<u32>>,
-                        dimension: contracts::read_value::<crate::ast::TextureDimension>,
+                        kind: contracts::read_value::<TextureBindingKind>,
                         format: contracts::read_value::<Option<crate::ast::TextureFormat>>,
                     },
                 )

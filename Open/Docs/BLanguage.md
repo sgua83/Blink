@@ -3231,6 +3231,8 @@ Device::copy_texture(sources, dimensions, format, address, levels) 沿同一Devi
 
 Rust SDK 创建二维纹理时可由 `upload_texture_with_usage` 或 `copy_texture_with_usage` 选择 `TextureUsage::SampledStorage`。图像支持原采样、显式复制和 Vulkan 存储用途。格式检查与图像创建使用同一组选定用途。普通采样描述符与显式读回消费图像自己的布局，采样兼存储图像使用 GENERAL。
 
+执行映像以 TextureBinding 记录二维采样、三维采样或二维存储类别。GPU 装入、管线布局和提交共用此类别，分别使用组合图像采样器或存储图像描述符。二维存储绑定消费具有存储用途的单 mip 视图，沿原执行所有者持有到 GPU 工作完成。执行映像继续读取既有的二维和三维采样标签。
+
 二维 GPU 纹理的 Texture::sampled_mip(level) 从当前采样视图选定一个 mip，返回同一图像上的纹理视图，可直接交给原 Bindings.textures。level 相对当前视图编号，着色器从所选 mip 的局部 LOD 0 采样。dimensions 和 mip_count 表达返回视图的范围。新视图与原纹理共用图像分配、生产完成点及同一寻址模式下的采样器，按实际绑定持有到设备执行完成。
 
 Device::download_texture(&texture) 显式等待真实 image→buffer 复制和原图像布局恢复，将当前视图的 mip 返回为独立 CPU Texture2D；源纹理可以继续共享和采样，返回值在源 GPU 引用退出后仍有效。操作从实际图像读出，不缓存原 CPU 像素、不经采样重建颜色、不翻转行。传入另一逻辑 Device 的图像明确报设备归属错误；需要交接时，调用者先用源设备读回，再把该 CPU 数据交给目标设备上传。独立逻辑设备及本机离散／集成两块物理 GPU 的双向显式交接已有原生记录，不表示直接设备间通信或隐式迁移已经完成。Texture::is_complete／wait 仍只观察原图像生产，采样结果仍沿实际提交观察。

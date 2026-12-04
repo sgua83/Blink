@@ -795,14 +795,29 @@ pub struct TextureSource {
     /// 普通CPU形参借用的原BufferAddress列表；绑定入口由原范围参数表提供。
     pub parameter: Option<Reg>,
 }
+// The sampled variants retain the dimension words in existing execution images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TextureBindingKind {
+    Sampled2D = 2,
+    Sampled3D = 3,
+    Storage2D = 4,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextureBinding {
     pub name: String,
     pub count: Option<u32>,
-    pub dimension: TextureDimension,
+    pub kind: TextureBindingKind,
     pub format: Option<crate::ast::TextureFormat>,
 }
 impl TextureBinding {
+    pub fn dimension(&self) -> TextureDimension {
+        match self.kind {
+            TextureBindingKind::Sampled2D | TextureBindingKind::Storage2D => TextureDimension::D2,
+            TextureBindingKind::Sampled3D => TextureDimension::D3,
+        }
+    }
     pub fn elements(&self) -> u32 {
         dataflow::texture_elements(self)
     }

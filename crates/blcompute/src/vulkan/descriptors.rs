@@ -2,7 +2,7 @@ use super::{
     Acceleration, Commands, Compiled, Result, TextureInput, VkDescriptorBufferInfo, VkDescriptorSet,
     VkDescriptorSetLayout, VkDevice, check, error, texture::DescriptorImageInfo,
 };
-use blanguage::ir::TextureBinding;
+use blanguage::ir::{TextureBinding, TextureBindingKind};
 use std::{
     ffi::c_void,
     marker::PhantomData,
@@ -18,7 +18,7 @@ pub(super) type UpdateDescriptors =
 pub(super) struct TextureBindings<'a> {
     entries: *const c_void,
     count: usize,
-    elements: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    binding: unsafe extern "C" fn(*const c_void, usize) -> TextureDescriptor,
     borrowed: PhantomData<&'a [TextureBinding]>,
 }
 
@@ -27,15 +27,25 @@ impl<'a> TextureBindings<'a> {
         Self {
             entries: bindings.as_ptr().cast(),
             count: bindings.len(),
-            elements: texture_elements,
+            binding: texture_descriptor,
             borrowed: PhantomData,
         }
     }
 }
 
-unsafe extern "C" fn texture_elements(entries: *const c_void, index: usize) -> u32 {
+#[repr(C)]
+struct TextureDescriptor {
+    count: u32,
+    descriptor: u32,
+}
+
+unsafe extern "C" fn texture_descriptor(entries: *const c_void, index: usize) -> TextureDescriptor {
     let binding = unsafe { &*entries.cast::<TextureBinding>().add(index) };
-    binding.elements()
+    let descriptor = match binding.kind {
+        TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D => 1,
+        TextureBindingKind::Storage2D => 3,
+    };
+    TextureDescriptor { count: binding.elements(), descriptor }
 }
 
 #[repr(C)]

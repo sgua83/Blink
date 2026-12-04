@@ -42,10 +42,10 @@ struct RecordingDriver {
 }
 
 #[repr(C)]
-pub(super) struct DescriptorRequest {
+pub(super) struct DescriptorRequest<'a> {
     pub buffers: u64,
     pub accelerations: u64,
-    pub textures: u64,
+    pub textures: super::descriptors::TextureBindings<'a>,
     pub sets: u32,
 }
 
@@ -86,7 +86,7 @@ unsafe extern "C" {
     #[link_name = "blink.windows.vulkan_commands::begin_recording"]
     fn begin_recording(command: VkCommandBuffer, begin: Begin) -> i32;
     #[link_name = "blink.windows.vulkan_commands::create_descriptor_pool"]
-    fn create_descriptor_pool(owner: *mut Recording, device: VkDevice, request: DescriptorRequest,
+    fn create_descriptor_pool(owner: *mut Recording, device: VkDevice, request: DescriptorRequest<'_>,
         create: CreatePool) -> DescriptorStatus;
     #[link_name = "blink.windows.vulkan_commands::record_memory_barrier"]
     fn record_memory_barrier(command: VkCommandBuffer, src_stage: u32, dst_stage: u32, src_access: u32,
@@ -133,7 +133,7 @@ impl Commands {
         self.recording.descriptors
     }
 
-    pub(super) fn allocate_descriptor_pool(&mut self, request: DescriptorRequest) -> Result<()> {
+    pub(super) fn allocate_descriptor_pool(&mut self, request: DescriptorRequest<'_>) -> Result<()> {
         let status = unsafe { create_descriptor_pool(&mut self.recording, self.inner.owner.device,
             request, self.inner.functions.vkCreateDescriptorPool) };
         if status.overflow != 0 {
