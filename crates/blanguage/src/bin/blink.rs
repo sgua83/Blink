@@ -1,5 +1,5 @@
 use blanguage::{ToolArgument, ToolArguments};
-use std::{ffi::{OsString, c_void}, io::Write, path::Path, process::ExitCode, ptr, slice, str};
+use std::{borrow::Cow, ffi::c_void, io::Write, path::Path, process::ExitCode, ptr, slice, str};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -23,8 +23,8 @@ unsafe extern "C" {
 }
 
 struct LinkInvocation<'a> {
-    args: &'a [OsString],
-    paths: Vec<&'a Path>,
+    args: &'a ToolArguments,
+    paths: Vec<Cow<'a, Path>>,
     result: Result,
 }
 
@@ -40,9 +40,8 @@ fn main() -> ExitCode {
 
 fn run() -> Result {
     let tool_args = ToolArguments::read();
-    let args = tool_args.values();
     let arguments = tool_args.native();
-    let mut invocation = LinkInvocation { args, paths: Vec::new(), result: Ok(()) };
+    let mut invocation = LinkInvocation { args: &tool_args, paths: Vec::new(), result: Ok(()) };
     let host = LinkCommandHost {
         context: ptr::from_mut(&mut invocation).cast(),
         append_input,
@@ -62,7 +61,7 @@ fn run() -> Result {
 
 unsafe extern "C" fn append_input(context: *mut c_void, index: usize) {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
-    invocation.paths.push(Path::new(&invocation.args[index]));
+    invocation.paths.push(invocation.args.path(index));
 }
 
 unsafe extern "C" fn diagnostic(context: *mut c_void, text: *const u8, length: usize) {
@@ -87,11 +86,11 @@ unsafe extern "C" fn version(context: *mut c_void) {
 unsafe fn produce(
     context: *mut c_void,
     output: usize,
-    product: impl FnOnce(&[&Path], &Path) -> Result,
+    product: impl FnOnce(&[Cow<'_, Path>], &Path) -> Result,
 ) -> u32 {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
-    let path = Path::new(&invocation.args[output]);
-    invocation.result = product(&invocation.paths, path);
+    let path = invocation.args.path(output);
+    invocation.result = product(&invocation.paths, &path);
     u32::from(invocation.result.is_ok())
 }
 
@@ -115,7 +114,7 @@ unsafe extern "C" fn stack_report(context: *mut c_void, output: usize, budget: u
 unsafe extern "C" fn complete(context: *mut c_void, output: usize, text: *const u8, length: usize) {
     let invocation = unsafe { &mut *context.cast::<LinkInvocation<'_>>() };
     let label = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(text, length)) };
-    let path = Path::new(&invocation.args[output]);
+    let path = invocation.args.path(output);
     invocation.result = writeln!(std::io::stdout().lock(), "{label} {} input(s) -> {}", invocation.paths.len(), path.display())
         .map_err(Into::into);
 }

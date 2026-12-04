@@ -15,7 +15,10 @@ pub use tool_arguments::{ToolArgument, ToolArguments};
 
 #[cfg(all(feature = "compiler", windows))]
 mod tool_arguments {
-    use std::{cell::OnceCell, ffi::OsString, os::windows::ffi::OsStringExt, slice};
+    use std::{
+        borrow::Cow, cell::OnceCell, ffi::OsString, os::windows::ffi::OsStringExt,
+        path::Path, slice, str,
+    };
 
     #[repr(C)]
     pub struct ToolArgument {
@@ -28,6 +31,12 @@ mod tool_arguments {
     struct WideArgument {
         data: *const u16,
         length: u32,
+    }
+
+    impl WideArgument {
+        fn units(&self) -> &[u16] {
+            unsafe { slice::from_raw_parts(self.data, self.length as usize) }
+        }
     }
 
     #[repr(C)]
@@ -59,11 +68,20 @@ mod tool_arguments {
             self.values.get_or_init(|| {
                 if self.arguments.count == 0 { return Vec::new(); }
                 let spans = unsafe { slice::from_raw_parts(self.arguments.spans, self.arguments.count) };
-                spans.iter().map(|span| {
-                    let units = unsafe { slice::from_raw_parts(span.data, span.length as usize) };
-                    OsString::from_wide(units)
-                }).collect()
+                spans.iter().map(|span| OsString::from_wide(span.units())).collect()
             })
+        }
+
+        #[doc(hidden)]
+        pub fn path(&self, index: usize) -> Cow<'_, Path> {
+            let argument = &self.native()[index];
+            if argument.text == 0 {
+                let span = unsafe { &*self.arguments.spans.add(index) };
+                return Cow::Owned(OsString::from_wide(span.units()).into());
+            }
+            // B marks the borrowed encoding as text only when it is valid UTF-8.
+            let bytes = unsafe { slice::from_raw_parts(argument.bytes, argument.length as usize) };
+            Cow::Borrowed(Path::new(unsafe { str::from_utf8_unchecked(bytes) }))
         }
 
         pub fn native(&self) -> &[ToolArgument] {
