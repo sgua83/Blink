@@ -6,6 +6,7 @@ mod commands;
 mod descriptors;
 mod execution;
 mod instances;
+mod logical_devices;
 mod memory;
 mod pipelines;
 mod prefix;
@@ -97,7 +98,7 @@ struct InstanceOwner {
     destroy: DestroyInstance,
     library: Library,
     presentation: bool,
-    present_maintenance: present::MaintenanceExtensions,
+    present_maintenance: u32,
 }
 impl Drop for InstanceOwner {
     fn drop(&mut self) {
@@ -175,9 +176,7 @@ struct DeviceOwner {
 }
 impl Drop for DeviceOwner {
     fn drop(&mut self) {
-        unsafe {
-            (self.destroy)(self.device, null());
-        }
+        unsafe { logical_devices::destroy_device(self.device, self.destroy) };
     }
 }
 
@@ -393,351 +392,50 @@ impl Device {
                 ) = owner
                     .library
                     .get(instance, c"vkGetPhysicalDeviceMemoryProperties")?;
-                let create_device: unsafe extern "system" fn(
-                    VkPhysicalDevice,
-                    *const VkDeviceCreateInfo,
-                    *const c_void,
-                    *mut VkDevice,
-                ) -> i32 = owner.library.get(instance, c"vkCreateDevice")?;
+                let create_device: logical_devices::CreateDevice = owner.library.get(instance, c"vkCreateDevice")?;
                 let destroy_device: DestroyDevice = owner.library.get(instance, c"vkDestroyDevice")?;
                 let get_device: Gdpa = owner.library.get(instance, c"vkGetDeviceProcAddr")?;
                 if let Some(reason) = admission::limits(demand, &properties) {
                     unavailable.push(format!("{device_name}: {reason}"));
                     continue 'physical;
                 }
-                let features_fn: unsafe extern "system" fn(
-                    VkPhysicalDevice,
-                    *mut VkPhysicalDeviceFeatures2,
-                ) = owner
-                    .library
-                    .get(instance, c"vkGetPhysicalDeviceFeatures2")?;
-                let mut address: VkPhysicalDeviceBufferDeviceAddressFeatures = zero();
-                address.sType = 1000257000;
-                let mut position_features = ray::PositionFetchFeatures {
-                    kind: 1000481000,
-                    next: null_mut(),
-                    position_fetch: 0,
-                };
-                let mut query_features = ray::QueryFeatures {
-                    kind: 1000348013,
-                    next: if position_fetch {
-                        (&mut position_features as *mut ray::PositionFetchFeatures).cast()
-                    } else {
-                        null_mut()
-                    },
-                    ray_query: 0,
-                };
-                let mut acceleration_features: ray::AccelerationFeatures = zero();
-                acceleration_features.kind = 1000150013;
-                acceleration_features.next = (&mut query_features as *mut ray::QueryFeatures).cast();
-                if ray_query {
-                    address.pNext =
-                        (&mut acceleration_features as *mut ray::AccelerationFeatures).cast();
-                }
-                let mut features: VkPhysicalDeviceFeatures2 = zero();
-                features.sType = 1000059000;
-                features.pNext =
-                    (&mut address as *mut VkPhysicalDeviceBufferDeviceAddressFeatures).cast();
-                let mut atomics: VkPhysicalDeviceShaderAtomicInt64Features = zero();
-                atomics.sType = 1000180000;
-                if atomic64 || shared_atomic64 {
-                    atomics.pNext = features.pNext;
-                    features.pNext = (&mut atomics as *mut VkPhysicalDeviceShaderAtomicInt64Features).cast();
-                }
-                let mut storage8: VkPhysicalDevice8BitStorageFeatures = zero();
-                storage8.sType = 1000177000;
-                let mut arithmetic8: VkPhysicalDeviceShaderFloat16Int8Features = zero();
-                arithmetic8.sType = 1000082000;
-                if integer8 {
-                    storage8.pNext = features.pNext;
-                    arithmetic8.pNext = (&mut storage8 as *mut VkPhysicalDevice8BitStorageFeatures).cast();
-                    features.pNext = (&mut arithmetic8 as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast();
-                }
-                let mut storage16: VkPhysicalDevice16BitStorageFeatures = zero();
-                storage16.sType = 1000083000;
-                if integer16 {
-                    storage16.pNext = features.pNext;
-                    features.pNext = (&mut storage16 as *mut VkPhysicalDevice16BitStorageFeatures).cast();
-                }
-                let mut subgroup_features = sort::Features {
-                    kind: 1000225002,
-                    next: features.pNext,
-                    size_control: 0,
-                    full: 0,
-                };
-                if sorting {
-                    features.pNext = (&mut subgroup_features as *mut sort::Features).cast();
-                }
-                let mut extended_types: VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures = zero();
-                extended_types.sType = 1000175000;
-                if subgroup_extended_types {
-                    extended_types.pNext = features.pNext;
-                    features.pNext = (&mut extended_types as *mut VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures).cast();
-                }
-                let mut reconvergence: VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR = zero();
-                reconvergence.sType = 1000434000;
-                if maximal_reconvergence {
-                    reconvergence.pNext = features.pNext;
-                    features.pNext = (&mut reconvergence
-                        as *mut VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR)
-                        .cast();
-                }
-                let mut indexing: texture::IndexingFeatures = zero();
-                indexing.kind = 1000161001;
-                if texture_indexing {
-                    indexing.next = features.pNext;
-                    features.pNext = (&mut indexing as *mut texture::IndexingFeatures).cast();
-                }
-                features_fn(physical, &mut features);
-                let driver_features = admission::DriverFeatures {
-                    buffer_atomics: atomics.shaderBufferInt64Atomics,
-                    shared_atomics: atomics.shaderSharedInt64Atomics,
-                    shader_int8: arithmetic8.shaderInt8, storage8: storage8.storageBuffer8BitAccess,
-                    shader_int16: features.features[41], storage16: storage16.storageBuffer16BitAccess,
-                    subgroup_extended: extended_types.shaderSubgroupExtendedTypes,
-                    // VkPhysicalDeviceDescriptorIndexingFeatures::shaderSampledImageArrayNonUniformIndexing.
-                    texture_indexing: indexing.capabilities[4], reconvergence: reconvergence.shaderMaximalReconvergence,
-                };
-                if let Some(reason) = admission::features(required, driver_features) {
+                let features_fn: logical_devices::QueryFeatures = owner.library.get(instance, c"vkGetPhysicalDeviceFeatures2")?;
+                let features = logical_devices::query_features(physical, features_fn, required);
+                if let Some(reason) = admission::feature_failure(features.rejection) {
                     unavailable.push(format!("{device_name}: {reason}"));
                     continue 'physical;
                 }
-                let get: unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2) =
-                    owner
-                        .library
-                        .get(instance, c"vkGetPhysicalDeviceProperties2")?;
+                let get: logical_devices::QueryProperties = owner.library.get(instance, c"vkGetPhysicalDeviceProperties2")?;
                 let mut ray_properties: ray::Properties = zero();
-                ray_properties.kind = 1000150014;
-                let mut control: sort::ControlProperties = zero();
-                control.kind = 1000225000;
-                let mut float_controls: VkPhysicalDeviceFloatControlsProperties = zero();
-                float_controls.sType = 1000197000;
-                if ray_query {
-                    float_controls.pNext = (&mut ray_properties as *mut ray::Properties).cast();
-                }
-                if sorting {
-                    control.next = float_controls.pNext;
-                    float_controls.pNext = (&mut control as *mut sort::ControlProperties).cast();
-                }
-                let mut subgroup: VkPhysicalDeviceSubgroupProperties = zero();
-                subgroup.sType = 1000094000;
-                subgroup.pNext =
-                    (&mut float_controls as *mut VkPhysicalDeviceFloatControlsProperties).cast();
-                let mut properties2: VkPhysicalDeviceProperties2 = zero();
-                properties2.kind = 1000059001;
-                properties2.next = (&mut subgroup as *mut VkPhysicalDeviceSubgroupProperties).cast();
-                get(physical, &mut properties2);
-                let driver_properties = admission::DriverProperties {
-                    denorm32: float_controls.shaderDenormPreserveFloat32,
-                    signed_zero32: float_controls.shaderSignedZeroInfNanPreserveFloat32,
-                    denorm64: float_controls.shaderDenormPreserveFloat64,
-                    signed_zero64: float_controls.shaderSignedZeroInfNanPreserveFloat64,
-                    subgroup_stages: subgroup.stages, subgroup_operations: subgroup.operations,
-                    size_control: subgroup_features.size_control, full_subgroups: subgroup_features.full,
-                    subgroup_minimum: control.minimum, subgroup_maximum: control.maximum,
-                    subgroup_groups: control.max_groups, size_control_stages: control.stages,
-                    device_address: address.bufferDeviceAddress, shader_int64: features.features[40],
-                    acceleration: acceleration_features.acceleration, ray_query: query_features.ray_query,
-                    position_fetch: position_features.position_fetch, shader_float64: features.features[39],
-                    stage_accelerations: ray_properties.per_stage, set_accelerations: ray_properties.per_set,
-                };
-                let admitted = match admission::properties(required, driver_properties, demand.accelerations) {
-                    Ok(admitted) => admitted,
-                    Err(reason) => {
-                        unavailable.push(format!("{device_name}: {reason}"));
-                        continue 'physical;
-                    }
-                };
-                features.features.fill(0);
-                features.features[39] = u32::from(float64); // VkPhysicalDeviceFeatures::shaderFloat64.
-                features.features[40] = 1; // VkPhysicalDeviceFeatures::shaderInt64。
-                features.features[41] = u32::from(integer16); // VkPhysicalDeviceFeatures::shaderInt16。
-                let position_enabled = ray::PositionFetchFeatures {
-                    kind: 1000481000,
-                    next: null_mut(),
-                    position_fetch: 1,
-                };
-                let query_enabled = ray::QueryFeatures {
-                    kind: 1000348013,
-                    next: if position_fetch {
-                        (&position_enabled as *const ray::PositionFetchFeatures)
-                            .cast_mut()
-                            .cast()
-                    } else {
-                        null_mut()
-                    },
-                    ray_query: 1,
-                };
-                let acceleration_enabled = ray::AccelerationFeatures {
-                    kind: 1000150013,
-                    next: (&query_enabled as *const ray::QueryFeatures)
-                        .cast_mut()
-                        .cast(),
-                    acceleration: 1,
-                    capture: 0,
-                    indirect: 0,
-                    host: 0,
-                    update_after_bind: 0,
-                };
-                let address_enabled = VkPhysicalDeviceBufferDeviceAddressFeatures {
-                    sType: 1000257000,
-                    pNext: if ray_query {
-                        (&acceleration_enabled as *const ray::AccelerationFeatures)
-                            .cast_mut()
-                            .cast()
-                    } else {
-                        null_mut()
-                    },
-                    bufferDeviceAddress: 1,
-                    bufferDeviceAddressCaptureReplay: 0,
-                    bufferDeviceAddressMultiDevice: 0,
-                };
-                features.pNext = (&address_enabled
-                    as *const VkPhysicalDeviceBufferDeviceAddressFeatures)
-                    .cast_mut()
-                    .cast();
-                if atomic64 || shared_atomic64 {
-                    atomics.pNext = features.pNext;
-                    atomics.shaderBufferInt64Atomics = u32::from(atomic64);
-                    atomics.shaderSharedInt64Atomics = u32::from(shared_atomic64);
-                    features.pNext = (&mut atomics as *mut VkPhysicalDeviceShaderAtomicInt64Features).cast();
-                }
-                if integer8 {
-                    storage8.pNext = features.pNext;
-                    storage8.storageBuffer8BitAccess = 1;
-                    storage8.uniformAndStorageBuffer8BitAccess = 0;
-                    storage8.storagePushConstant8 = 0;
-                    arithmetic8.pNext = (&mut storage8 as *mut VkPhysicalDevice8BitStorageFeatures).cast();
-                    arithmetic8.shaderFloat16 = 0;
-                    arithmetic8.shaderInt8 = 1;
-                    features.pNext = (&mut arithmetic8 as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast();
-                }
-                if integer16 {
-                    storage16.pNext = features.pNext;
-                    storage16.storageBuffer16BitAccess = 1;
-                    storage16.uniformAndStorageBuffer16BitAccess = 0;
-                    storage16.storagePushConstant16 = 0;
-                    storage16.storageInputOutput16 = 0;
-                    features.pNext = (&mut storage16 as *mut VkPhysicalDevice16BitStorageFeatures).cast();
-                }
-                let subgroup_enabled = sort::Features {
-                    kind: 1000225002,
-                    next: features.pNext,
-                    size_control: 1,
-                    full: 1,
-                };
-                if sorting {
-                    features.pNext = (&subgroup_enabled as *const sort::Features)
-                        .cast_mut()
-                        .cast();
-                }
-                let extended_types_enabled = VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures {
-                    sType: 1000175000,
-                    pNext: features.pNext,
-                    shaderSubgroupExtendedTypes: 1,
-                };
-                if subgroup_extended_types {
-                    features.pNext = (&extended_types_enabled as *const VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures).cast_mut().cast();
-                }
-                let reconvergence_enabled = VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
-                    sType: 1000434000,
-                    pNext: features.pNext,
-                    shaderMaximalReconvergence: 1,
-                };
-                if maximal_reconvergence {
-                    features.pNext = (&reconvergence_enabled
-                        as *const VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR)
-                        .cast_mut()
-                        .cast();
-                }
-                let mut indexing_enabled: texture::IndexingFeatures = zero();
-                indexing_enabled.kind = 1000161001;
-                indexing_enabled.capabilities[4] = 1;
-                if texture_indexing {
-                    indexing_enabled.next = features.pNext;
-                    features.pNext = (&indexing_enabled as *const texture::IndexingFeatures)
-                        .cast_mut()
-                        .cast();
+                let admitted = logical_devices::query_properties(physical, get, required, features,
+                    demand.accelerations, &mut ray_properties);
+                if let Some(reason) = admission::property_failure(required, &admitted, demand.accelerations, &ray_properties) {
+                    unavailable.push(format!("{device_name}: {reason}"));
+                    continue 'physical;
                 }
                 let Some(queue_family) = admission::queue(physical, families_fn)? else {
                     unavailable.push(format!("{device_name}: 缺少计算队列"));
                     continue 'physical;
                 };
                 let family = queue_family.index;
-                let priority = 1.0;
-                let mut q: VkDeviceQueueCreateInfo = zero();
-                q.sType = 2;
-                q.queueFamilyIndex = family;
-                q.queueCount = 1;
-                q.pQueuePriorities = &priority;
-                let mut device_extensions = Vec::new();
-                if maximal_reconvergence {
-                    device_extensions.push(c"VK_KHR_shader_maximal_reconvergence".as_ptr());
-                }
-                if sorting {
-                    device_extensions.push(c"VK_EXT_subgroup_size_control".as_ptr());
-                }
-                if presentation {
-                    device_extensions.push(c"VK_KHR_swapchain".as_ptr());
-                }
-                if ray_query {
-                    device_extensions.extend([
-                        c"VK_KHR_acceleration_structure".as_ptr(),
-                        c"VK_KHR_ray_query".as_ptr(),
-                        c"VK_KHR_deferred_host_operations".as_ptr(),
-                    ]);
-                }
-                if position_fetch {
-                    device_extensions.push(c"VK_KHR_ray_tracing_position_fetch".as_ptr());
-                }
-                let enumerate: unsafe extern "system" fn(
-                    VkPhysicalDevice, *const c_char, *mut u32, *mut ExtensionProperties,
-                ) -> i32 = owner.library.get(instance, c"vkEnumerateDeviceExtensionProperties")?;
-                let mut count = 0;
-                check(enumerate(physical, null(), &mut count, null_mut()), "vkEnumerateDeviceExtensionProperties(count)")?;
-                let mut extensions: Vec<ExtensionProperties> = (0..count).map(|_| zero()).collect();
-                check(enumerate(physical, null(), &mut count, extensions.as_mut_ptr()), "vkEnumerateDeviceExtensionProperties")?;
-                let extensions = &extensions[..count as usize];
-                for extension in &device_extensions {
-                    let required = CStr::from_ptr(*extension);
-                    if !extensions.iter().any(|e| CStr::from_ptr(e.name.as_ptr()) == required) {
-                        unavailable.push(format!("{device_name}: 需要设备扩展{}", required.to_string_lossy()));
+                let enumerate: logical_devices::EnumerateExtensions =
+                    owner.library.get(instance, c"vkEnumerateDeviceExtensionProperties")?;
+                let extensions = match logical_devices::extensions(physical, enumerate, required,
+                    presentation, owner.present_maintenance)?
+                {
+                    logical_devices::DeviceExtensions::Enabled(extensions) => extensions,
+                    logical_devices::DeviceExtensions::Missing(extension) => {
+                        unavailable.push(format!("{device_name}: 需要设备扩展{extension}"));
                         continue 'physical;
                     }
-                }
-                let memory_budget = if extensions.iter().any(|e| CStr::from_ptr(e.name.as_ptr()) == c"VK_EXT_memory_budget") {
-                    device_extensions.push(c"VK_EXT_memory_budget".as_ptr());
+                };
+                let memory_budget = if extensions & logical_devices::MEMORY_BUDGET != 0 {
                     Some(memory::BudgetQuery::load(&owner)?)
                 } else { None };
-                let max_buffer_size = memory::max_buffer_size(&owner, physical, properties.apiVersion)?;
-                let mut maintenance = present::MaintenanceFeatures {
-                    kind: 1000275000,
-                    next: null_mut(),
-                    enabled: 0,
-                };
-                if let Some(extension) = owner.present_maintenance.device_extension(extensions) {
-                    let mut query: VkPhysicalDeviceFeatures2 = zero();
-                    query.sType = 1000059000;
-                    query.pNext = (&mut maintenance as *mut present::MaintenanceFeatures).cast();
-                    features_fn(physical, &mut query);
-                    if maintenance.enabled != 0 {
-                        device_extensions.push(extension.as_ptr());
-                        maintenance.next = features.pNext;
-                        features.pNext = (&mut maintenance as *mut present::MaintenanceFeatures).cast();
-                    }
-                }
-                let mut ci: VkDeviceCreateInfo = zero();
-                ci.sType = 3;
-                ci.pNext = (&features as *const VkPhysicalDeviceFeatures2).cast();
-                ci.queueCreateInfoCount = 1;
-                ci.pQueueCreateInfos = &q;
-                ci.enabledExtensionCount = device_extensions.len() as u32;
-                ci.ppEnabledExtensionNames = device_extensions.as_ptr();
-                let mut device = null_mut();
-                check(
-                    create_device(physical, &ci, null(), &mut device),
-                    "vkCreateDevice",
-                )?;
+                let max_buffer_size = (properties.apiVersion >= ((1 << 22) | (3 << 12)))
+                    .then(|| logical_devices::max_buffer_size(physical, get));
+                let (device, present_fences) = logical_devices::open(physical, features_fn, create_device,
+                    required, extensions, family)?;
                 let device_owner = Rc::new(DeviceOwner {
                     device,
                     destroy: destroy_device,
@@ -749,8 +447,7 @@ impl Device {
                 } else {
                     None
                 };
-                let mut queue = null_mut();
-                (functions.vkGetDeviceQueue)(device, family, 0, &mut queue);
+                let queue = logical_devices::device_queue(device, family, functions.vkGetDeviceQueue);
                 let mut memory = zero();
                 memory_fn(physical, &mut memory);
                 return Ok(Self {
@@ -760,7 +457,7 @@ impl Device {
                         physical,
                         queue,
                         family,
-                        present_fences: maintenance.enabled != 0,
+                        present_fences,
                         memory,
                         memory_budget,
                         buffer_memory: std::cell::UnsafeCell::default(),

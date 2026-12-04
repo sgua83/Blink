@@ -2,28 +2,6 @@
 use super::*;
 
 #[repr(C)]
-pub(super) struct AccelerationFeatures {
-    pub kind: u32,
-    pub next: *mut c_void,
-    pub acceleration: u32,
-    pub capture: u32,
-    pub indirect: u32,
-    pub host: u32,
-    pub update_after_bind: u32,
-}
-#[repr(C)]
-pub(super) struct QueryFeatures {
-    pub kind: u32,
-    pub next: *mut c_void,
-    pub ray_query: u32,
-}
-#[repr(C)]
-pub(super) struct PositionFetchFeatures {
-    pub kind: u32,
-    pub next: *mut c_void,
-    pub position_fetch: u32,
-}
-#[repr(C)]
 pub(super) struct Properties {
     pub kind: u32,
     pub next: *mut c_void,

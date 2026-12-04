@@ -1,22 +1,5 @@
 //! 稳定键排序的 GPU 基数阶段、临时存储与必要 subgroup 能力。
 use super::*;
-#[repr(C)]
-pub(super) struct Features {
-    pub kind: u32,
-    pub next: *mut c_void,
-    pub size_control: u32,
-    pub full: u32,
-}
-#[repr(C)]
-pub(super) struct ControlProperties {
-    pub kind: u32,
-    pub next: *mut c_void,
-    pub minimum: u32,
-    pub maximum: u32,
-    pub max_groups: u32,
-    pub stages: u32,
-}
-
 pub(super) struct Storage {
     pairs: [PagedBuffer; 2],
     histogram: PagedBuffer,

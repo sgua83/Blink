@@ -2,12 +2,6 @@
 use super::*;
 use crate::texture::{mip_extent, mip_level_count};
 #[repr(C)]
-pub(super) struct IndexingFeatures {
-    pub(super) kind: u32,
-    pub(super) next: *mut c_void,
-    pub(super) capabilities: [u32; 20],
-}
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Subresource {
     pub(super) aspect: u32,

@@ -39,22 +39,8 @@ impl RequiredFeatures {
             ray_query: need.ray_query.into(), position_fetch: need.position_fetch.into(), float64: need.float64.into() }
     }
 }
-#[repr(C)]
-pub(super) struct DriverFeatures {
-    pub buffer_atomics: u32, pub shared_atomics: u32, pub shader_int8: u32, pub storage8: u32,
-    pub shader_int16: u32, pub storage16: u32, pub subgroup_extended: u32, pub texture_indexing: u32,
-    pub reconvergence: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct DriverProperties {
-    pub denorm32: u32, pub signed_zero32: u32, pub denorm64: u32, pub signed_zero64: u32,
-    pub subgroup_stages: u32, pub subgroup_operations: u32, pub size_control: u32, pub full_subgroups: u32,
-    pub subgroup_minimum: u32, pub subgroup_maximum: u32, pub subgroup_groups: u32, pub size_control_stages: u32,
-    pub device_address: u32, pub shader_int64: u32, pub acceleration: u32, pub ray_query: u32,
-    pub position_fetch: u32, pub shader_float64: u32, pub stage_accelerations: u32, pub set_accelerations: u32,
-}
 #[repr(u32)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)] // Blink reports the actual first failed device requirement.
 pub(super) enum Rejection {
     Ready, Version, PushConstants, Textures, Storage, Resources, Workgroup, SharedMemory,
@@ -79,10 +65,6 @@ unsafe extern "C" {
         stage: unsafe extern "C" fn(*mut c_void, u64) -> StageShape) -> DeviceDemand;
     #[link_name = "blink.windows.vulkan_device_admission::reject_limits"]
     fn reject_limits(demand: DeviceDemand, limits: Limits) -> Rejection;
-    #[link_name = "blink.windows.vulkan_device_admission::reject_features"]
-    fn reject_features(need: RequiredFeatures, actual: DriverFeatures) -> Rejection;
-    #[link_name = "blink.windows.vulkan_device_admission::device_properties"]
-    fn device_properties(need: RequiredFeatures, actual: DriverProperties, accelerations: u64) -> PropertyAdmission;
     #[link_name = "blink.windows.vulkan_device_admission::compute_queue"]
     fn compute_queue(physical: VkPhysicalDevice, enumerate: QueueFamilies) -> QueueFamily;
 }
@@ -139,8 +121,8 @@ pub(super) fn limits(demand: DeviceDemand, properties: &VkPhysicalDeviceProperti
     Some(message)
 }
 
-pub(super) fn features(need: RequiredFeatures, actual: DriverFeatures) -> Option<&'static str> {
-    Some(match unsafe { reject_features(need,actual) } {
+pub(super) fn feature_failure(rejection: Rejection) -> Option<&'static str> {
+    Some(match rejection {
         Rejection::Ready => return None,
         Rejection::BufferAtomics => "64位dataset原子需要shaderBufferInt64Atomics，目标GPU不支持",
         Rejection::SharedAtomics => "64位tile原子需要shaderSharedInt64Atomics，目标GPU不支持",
@@ -153,10 +135,11 @@ pub(super) fn features(need: RequiredFeatures, actual: DriverFeatures) -> Option
     })
 }
 
-pub(super) fn properties(need: RequiredFeatures, actual: DriverProperties, accelerations: u64) -> std::result::Result<PropertyAdmission,String> {
-    let admitted = unsafe { device_properties(need,actual,accelerations) };
+pub(super) fn property_failure(need: RequiredFeatures, admitted: &PropertyAdmission, accelerations: u64,
+    ray: &super::ray::Properties) -> Option<String>
+{
     let message = match admitted.rejection {
-        Rejection::Ready => return Ok(admitted),
+        Rejection::Ready => return None,
         Rejection::Preserve32 => "f32运算需要DenormPreserve与SignedZeroInfNanPreserve".into(),
         Rejection::Preserve64 => "f64运算需要DenormPreserve与SignedZeroInfNanPreserve".into(),
         Rejection::SubgroupOperations => format!("compute subgroup操作需要{:#x}，实际{:#x}", need.subgroup_operations, admitted.subgroup),
@@ -166,10 +149,10 @@ pub(super) fn properties(need: RequiredFeatures, actual: DriverProperties, accel
         Rejection::PositionFetch => "程序读取命中顶点，需要 rayTracingPositionFetch".into(),
         Rejection::Float64 => "程序需要 shaderFloat64，目标 GPU 不支持".into(),
         Rejection::Accelerations => format!("AS绑定需要{accelerations}项，maxPerStageDescriptorAccelerationStructures={}，maxDescriptorSetAccelerationStructures={}",
-            actual.stage_accelerations, actual.set_accelerations),
+            ray.per_stage, ray.per_set),
         _ => unreachable!(),
     };
-    Err(message)
+    Some(message)
 }
 
 pub(super) fn queue(physical: VkPhysicalDevice, enumerate: QueueFamilies) -> Result<Option<QueueFamily>> {

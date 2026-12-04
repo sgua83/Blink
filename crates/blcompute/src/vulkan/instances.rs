@@ -1,5 +1,5 @@
 use super::{DestroyInstance, Gipa, InstanceOwner, Library, PhysicalDevice, Result, VkInstance, VkPhysicalDevice,
-    VkPhysicalDeviceProperties, check, error, present::MaintenanceExtensions, zero};
+    VkPhysicalDeviceProperties, check, error, zero};
 use std::{ffi::c_void, ptr, rc::Rc};
 
 #[repr(u32)]
@@ -49,12 +49,12 @@ unsafe extern "C" {
         slot: unsafe extern "C" fn(*mut c_void, VkPhysicalDevice) -> *mut VkPhysicalDeviceProperties) -> Status;
 }
 
-pub(super) fn create(library: &Library, presentation: bool) -> Result<(VkInstance, DestroyInstance, MaintenanceExtensions)> {
+pub(super) fn create(library: &Library, presentation: bool) -> Result<(VkInstance, DestroyInstance, u32)> {
     let started = unsafe { create_instance(library.gipa, u32::from(presentation)) };
     started.status.result()?;
     // The native creator returns the actual destroy entry with a successful instance.
     let destroy = unsafe { std::mem::transmute::<*const c_void, DestroyInstance>(started.destroy) };
-    Ok((started.instance, destroy, MaintenanceExtensions::from_instance_bits(started.maintenance)))
+    Ok((started.instance, destroy, started.maintenance))
 }
 
 pub(super) fn devices(owner: &Rc<InstanceOwner>) -> Result<Vec<PhysicalDevice>> {

@@ -2,35 +2,6 @@ use super::*;
 use super::execution::NativeFence;
 use std::{collections::VecDeque, rc::Weak, task::Poll};
 
-pub(super) struct MaintenanceExtensions {
-    khr: bool,
-    ext: bool,
-}
-impl MaintenanceExtensions {
-    pub(super) fn from_instance_bits(bits: u32) -> Self {
-        Self { khr: bits & 2 != 0, ext: bits & 4 != 0 }
-    }
-
-    pub(super) fn device_extension(&self, available: &[ExtensionProperties]) -> Option<&'static CStr> {
-        [
-            (self.khr, c"VK_KHR_swapchain_maintenance1"),
-            (self.ext, c"VK_EXT_swapchain_maintenance1"),
-        ]
-        .into_iter()
-        .find_map(|(enabled, name)| {
-            (enabled && available.iter().any(|e| unsafe { CStr::from_ptr(e.name.as_ptr()) } == name))
-                .then_some(name)
-        })
-    }
-}
-
-#[repr(C)]
-pub(super) struct MaintenanceFeatures {
-    pub kind: u32,
-    pub next: *mut c_void,
-    pub enabled: u32,
-}
-
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetWindowDpiAwarenessContext(window: *mut c_void) -> *mut c_void;
