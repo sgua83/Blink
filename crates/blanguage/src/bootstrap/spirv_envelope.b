@@ -267,16 +267,16 @@ u64 type_declaration(TypeShape shape, u32 id, u32 first, u32 second, address wor
     if (shape == TypeShape::RayQuery) { return words_one(words, 0u64, 4472, id); }
     if (shape == TypeShape::Pointer) { return words_three(words, 0u64, 32, id, first, second); }
 
-    // The sampled image's dimensionality is the source texture coordinate width.
+    bool storage = shape == TypeShape::StorageImage2D;
     put(words, 0u64, instruction(25, 9));
     put(words, 1u64, id);
     put(words, 2u64, first);
-    put(words, 3u64, second - 1);
+    put(words, 3u64, storage ? 1 : second - 1);
     put(words, 4u64, 0); // Not a depth image.
     put(words, 5u64, 0); // Descriptor arrays wrap the sampled image type.
     put(words, 6u64, 0); // Single sample.
-    put(words, 7u64, 1); // Used with a sampler.
-    put(words, 8u64, 0); // Unknown image format.
+    put(words, 7u64, storage ? 2 : 1);
+    put(words, 8u64, storage ? second : 0);
     return 9u64;
 }
 
@@ -442,14 +442,18 @@ u32 define_annotated(inout ResourceCursor out, VariableAnnotation annotation, u3
     return id;
 }
 
-SampledType texture_type(inout ResourceCursor out, u32 float_type, u32 dimensions) on cpu {
-    u32 image = define_type(out, TypeShape::Image, float_type, dimensions);
-    u32 sampled = define_type(out, TypeShape::SampledImage, image, 0);
-    u32 pointer = define_pointer(out, StorageClass::UniformConstant, sampled);
-    return SampledType(sampled, pointer);
+TextureObjectType texture_type(inout ResourceCursor out, u32 float_type, TextureDeclaration binding) on cpu {
+    u32 object = 0;
+    if (binding.image_format == TextureImageFormat::Sampled) {
+        u32 image = define_type(out, TypeShape::Image, float_type, binding.dimensions);
+        object = define_type(out, TypeShape::SampledImage, image, 0);
+    } else {
+        object = define_type(out, TypeShape::StorageImage2D, float_type, u32(binding.image_format));
+    }
+    return TextureObjectType(object, define_pointer(out, StorageClass::UniformConstant, object));
 }
 
-extern "C" void shader_resources(ShaderResourceInput input, ShaderResourceHost host, inout ShaderStreams streams) on cpu
+extern "C" bool shader_resources(ShaderResourceInput input, ShaderResourceHost host, inout ShaderStreams streams) on cpu
     requires nonzero(host.texture) {
     address types = address_of(streams.scalar_types.types[0]);
     u32 float_type = scalar_id(types, BuiltinScalar::F32);
@@ -461,6 +465,7 @@ extern "C" void shader_resources(ShaderResourceInput input, ShaderResourceHost h
     address table = slots == 0u64 ? address() :
         HeapAlloc(GetProcessHeap(), EMIT_HEAP_EXCEPTIONS, slots * 4u64);
     ShaderResourceTable resources = ShaderResourceTable(table, input.slots, input.accelerations, input.textures);
+    streams.resources = resources;
     address texture_ids = resource_textures(resources);
     address acceleration_ids = resource_accelerations(resources);
     u64 capacity = 96u64 + 32u64 * input.textures + 4u64 * (input.accelerations + input.slots);
@@ -471,23 +476,26 @@ extern "C" void shader_resources(ShaderResourceInput input, ShaderResourceHost h
     u32 vec3 = define_type(out, TypeShape::Vector, float_type, 3);
     u32 vec2 = define_type(out, TypeShape::Vector, float_type, 2);
     u32 vec4 = 0;
-    SampledType sampled2 = SampledType(0, 0);
-    SampledType sampled3 = SampledType(0, 0);
+    let empty = TextureObjectType(0, 0);
+    array<TextureObjectType,4> texture_types = array<TextureObjectType,4>(empty, empty, empty, empty);
     if (input.textures != 0u64) {
         vec4 = define_type(out, TypeShape::Vector, float_type, 4);
         usize i = 0u64;
         while (i < input.textures) {
             TextureDeclaration texture = host.texture(host.textures, i);
-            SampledType sampled = texture.dimensions == 2 ? sampled2 : sampled3;
-            if (sampled.sampled == 0) {
-                sampled = texture_type(out, float_type, texture.dimensions);
-                if (texture.dimensions == 2) { sampled2 = sampled; }
-                else { sampled3 = sampled; }
+            if (texture.image_format == TextureImageFormat::UnsupportedStorage) { return false; }
+            let slot = texture.image_format == TextureImageFormat::Sampled
+                ? (texture.dimensions == 2 ? 0 : 1)
+                : (texture.image_format == TextureImageFormat::Rgba32f ? 2 : 3);
+            TextureObjectType type = texture_types[slot];
+            if (type.object == 0) {
+                type = texture_type(out, float_type, texture);
+                texture_types[slot] = type;
             }
-            u32 pointer = sampled.pointer;
+            u32 pointer = type.pointer;
             if (texture.arrayed != 0) {
                 u32 length = define_word(out, streams.constants, word_type, texture.length);
-                u32 array = define_type(out, TypeShape::Array, sampled.sampled, length);
+                u32 array = define_type(out, TypeShape::Array, type.object, length);
                 pointer = define_pointer(out, StorageClass::UniformConstant, array);
             }
             u32 binding = u32(input.buffers + input.accelerations + i);
@@ -547,11 +555,11 @@ extern "C" void shader_resources(ShaderResourceInput input, ShaderResourceHost h
     u32 push_pointer = define_pointer(out, StorageClass::PushConstant, word_type);
     streams.definitions.used += out.words;
     streams.decorations.used += out.annotations;
-    streams.resources = resources;
     streams.next_id = out.next;
     streams.resource_ids = ShaderResourceIds(vec3, vec2, vec4, acceleration,
         ray_pointer, index_type, global, num_groups, words32, words64, bytes, shorts,
-        table_pointer, push, push_pointer, sampled2, sampled3);
+        table_pointer, push, push_pointer, texture_types[0], texture_types[1]);
+    return true;
 }
 
 u32 function_variable(inout ResourceCursor out, address body, inout u64 words, u32 pointer) on cpu {
@@ -2522,7 +2530,7 @@ void block_texture_sample(View sample, View texture, BlockValues values, Texture
     bool volume = bindings.declaration(bindings.bindings, texture.a).dimensions == 3;
     ShaderResourceIds types = unsafe_position<ShaderStreams>(stream.streams).resource_ids;
     ShaderResourceTable resources = unsafe_position<ShaderStreams>(stream.streams).resources;
-    SampledType type = volume ? types.sampled3 : types.sampled2;
+    TextureObjectType type = volume ? types.sampled3 : types.sampled2;
     u32 coordinate_type = volume ? types.vec3 : types.vec2;
     u32 variable = block_register(resource_textures(resources), texture.a);
     bool arrayed = texture.second.count != 0u64;
@@ -2545,7 +2553,7 @@ void block_texture_sample(View sample, View texture, BlockValues values, Texture
     }
     u32 coordinate = sampled + 1;
     u32 result = sampled + 2;
-    at = words_three(words.body, at, 61, type.sampled, sampled, pointer);
+    at = words_three(words.body, at, 61, type.object, sampled, pointer);
     u32 x = block_span_register(registers, sample.second, 0u64);
     u32 y = block_span_register(registers, sample.second, 1u64);
     if (volume) {
@@ -7442,7 +7450,7 @@ extern "C" KernelPreparation custom_kernel_preparation(EntryPass pass, u32 segme
 
 ShaderStreams begin_shader_emission() on cpu {
     ShaderWordStream empty = ShaderWordStream(address(), 0u64, 0u64);
-    SampledType sampled = SampledType(0, 0);
+    TextureObjectType sampled = TextureObjectType(0, 0);
     ShaderResourceIds ids = ShaderResourceIds(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sampled, sampled);
     array<u32,SHADER_SCALAR_COUNT> types = array<u32,SHADER_SCALAR_COUNT>(0);
     return ShaderStreams(empty, empty, empty, ShaderLocals(address(), address(), 0u64), 1, 0,
@@ -7490,8 +7498,6 @@ ShaderStageDeclarations declare_shader_stage(read ShaderAssemblyInput input, rea
     ShaderResourceInput resources = ShaderResourceInput(buffers, buffers + domain.auxiliary, domain.indirect,
         input.textures, input.accelerations, input.uniform_bytes, input.publishes_summary, u32(single_group),
         u32(arguments), u32(domain.prefix.present != 0 || domain.selection.present != 0));
-    shader_resources(resources, ShaderResourceHost(textures.bindings, textures.declaration),
-        unsafe_position<ShaderStreams>(streams));
     ShaderTileLayout tile = input.tile;
     bool main_pass = entry.kind == EntryPass::Main;
     WorkgroupDeclaration layout = WorkgroupDeclaration(plan.workgroup, plan.subgroup_mask, plan.features.subgroup_ballot,
@@ -7499,6 +7505,11 @@ ShaderStageDeclarations declare_shader_stage(read ShaderAssemblyInput input, rea
         main_pass ? tile.scratch_words : 0u64);
     SharedArray absent = SharedArray(0, 0);
     WorkgroupVariables groups = WorkgroupVariables(0u64, 0, 0, 0, 0, 0, 0, 0, 0, absent, absent, absent);
+    if (!shader_resources(resources, ShaderResourceHost(textures.bindings, textures.declaration),
+        unsafe_position<ShaderStreams>(streams))) {
+        reject_shader(streams, ShaderFailure::StorageImageFormat);
+        return ShaderStageDeclarations(plan, groups, ext, 0);
+    }
     if (workgroup_declarations(layout, unsafe_position<ShaderStreams>(streams), address_of(groups)) == 0) {
         reject_shader(streams, ShaderFailure::SharedLength);
         return ShaderStageDeclarations(plan, groups, ext, 0);

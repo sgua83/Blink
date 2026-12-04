@@ -32,7 +32,7 @@ struct Envelope {
     u32 prepare;
     Features features;
 };
-struct SampledType { u32 sampled; u32 pointer; };
+struct TextureObjectType { u32 object; u32 pointer; };
 struct ShaderResourceIds {
     u32 vec3;
     u32 vec2;
@@ -49,8 +49,8 @@ struct ShaderResourceIds {
     u32 table_pointer;
     u32 push;
     u32 push_pointer;
-    SampledType sampled2;
-    SampledType sampled3;
+    TextureObjectType sampled2;
+    TextureObjectType sampled3;
 };
 struct ShaderEntryIds {
     array<u32,2> workgroup_inputs;
@@ -71,7 +71,7 @@ struct ShaderScalarTypes {
 struct ShaderConstantPool { address rows; usize slots; usize used; };
 struct EmitStorage { address data; usize capacity; };
 struct ShaderTileState { EmitStorage components; u32 lane; u32 length; };
-enum ShaderFailure:u32 { None=0; Print=1; CpuCall=2; CpuTexture=3; CpuAddress=4; CpuFunction=5; FloatMath=6; AtomicAddress=7; SortPass=8; SegmentedPass=9; SharedLength=10; };
+enum ShaderFailure:u32 { None=0; Print=1; CpuCall=2; CpuTexture=3; CpuAddress=4; CpuFunction=5; FloatMath=6; AtomicAddress=7; SortPass=8; SegmentedPass=9; SharedLength=10; StorageImageFormat=11; };
 struct ShaderStreams {
     ShaderWordStream definitions; ShaderWordStream decorations; ShaderWordStream body;
     ShaderLocals locals;
@@ -97,7 +97,7 @@ extern "C" u32 shader_physical_pointer(address streams,BuiltinScalar scalar) on 
 extern "C" u32 shader_scalars(u32 float64,u32 integer8,u32 integer16,inout ShaderStreams streams) on cpu;
 extern "C" u32 shader_constant(address streams,BuiltinScalar scalar,u64 bits) on cpu;
 
-enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; };
+enum TypeShape:u32 { Void=0; Vector=1; Matrix=2; SampledImage=3; Array=4; Function=5; Acceleration=6; RayQuery=7; Image=8; Pointer=9; StorageImage2D=10; };
 
 extern "C" u32 declare_shader_type(address streams,TypeShape shape,u32 first,u32 second) on cpu;
 // A zero length ID selects the runtime array for the page table.
@@ -113,14 +113,15 @@ struct ShaderResourceInput {
     u32 argument_pass;
     u32 grid;
 };
-struct TextureDeclaration { u32 dimensions; u32 arrayed; u32 length; };
+enum TextureImageFormat:u32 { Sampled=0; Rgba32f=1; Rgba8=4; UnsupportedStorage=4294967295; };
+struct TextureDeclaration { u32 dimensions; u32 arrayed; u32 length; TextureImageFormat image_format; };
 struct ShaderResourceHost {
     address textures;
     cfn<TextureDeclaration,address,usize> texture;
 };
 // Borrow the original texture list. Initialize every interface slot
 // and write declarations into the emitter's definition and decoration buffers.
-extern "C" void shader_resources(ShaderResourceInput input, ShaderResourceHost host, inout ShaderStreams streams) on cpu
+extern "C" bool shader_resources(ShaderResourceInput input, ShaderResourceHost host, inout ShaderStreams streams) on cpu
     requires nonzero(host.texture);
 
 enum StorageClass:u32 {

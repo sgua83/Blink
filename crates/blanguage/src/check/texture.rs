@@ -1,4 +1,4 @@
-//! 纹理按只读资源身份传递；采样没有普通值地址或可写别名。
+//! 纹理参数保留原图像身份、绑定类别与 texel 格式。
 use super::*;
 use crate::ast::TextureType;
 #[derive(Clone)]
@@ -30,12 +30,12 @@ impl TextureReference {
 struct TextureParameterType { dimensions: u32, format: u32, array: u32 }
 
 #[repr(C)]
-struct TextureResourceType { dimensions: u32, format: u32, count: u32 }
+struct TextureResourceType { dimensions: u32, format: u32, count: u32, access: Access }
 
 #[allow(dead_code)] // Produced by B.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-enum TextureBorrow { WriteAccess, Mismatch, Match, Length }
+enum TextureBorrow { Access, Mismatch, Match, Length }
 
 #[allow(dead_code)] // Produced by B.
 #[repr(u32)]
@@ -86,15 +86,22 @@ pub(super) async fn binding(
     world: &World,
     param: &Param,
     texture: TextureType<'_>,
+    target: Target,
     context: (&Source, &str, &crate::names::Imports),
 ) -> Result<TextureBinding> {
+    let kind = match (param.access, texture.dimension, target) {
+        (Access::Read, TextureDimension::D2, _) => TextureBindingKind::Sampled2D,
+        (Access::Read, TextureDimension::D3, _) => TextureBindingKind::Sampled3D,
+        (Access::Write, TextureDimension::D2, Target::Gpu) if texture.format.is_some() => {
+            TextureBindingKind::Storage2D
+        }
+        _ => return context.0.fail(param.span, "B239",
+            "纹理需要 read 权限，GPU 的 write 纹理需要明确格式的 texture2d"),
+    };
     Ok(TextureBinding {
         name: param.name.clone(),
         count: unsafe { world.call(shape(world, texture, context, param.span)).await }?,
-        kind: match texture.dimension {
-            TextureDimension::D2 => TextureBindingKind::Sampled2D,
-            TextureDimension::D3 => TextureBindingKind::Sampled3D,
-        },
+        kind,
         format: texture.format,
     })
 }
@@ -116,6 +123,10 @@ async fn borrow_match(
         dimensions: binding.dimension().components() as u32,
         format: wire_format(binding.format),
         count: count.unwrap_or(0),
+        access: match binding.kind {
+            TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D => Access::Read,
+            TextureBindingKind::Storage2D => Access::Write,
+        },
     };
     match unsafe { texture_borrow(param.access, parameter, resource) } {
         TextureBorrow::Length => {
@@ -142,7 +153,7 @@ impl Builder<'_> {
         let binding = &self.program.textures[resource.source.binding];
         match unsafe { self.world.call(borrow_match(self.world, param, binding, resource.shape(self.program), context)).await }? {
             TextureBorrow::Match => Ok(()),
-            TextureBorrow::WriteAccess => self.fail(span, "B239", "纹理只能只读借用"),
+            TextureBorrow::Access => self.fail(span, "B239", "纹理借用必须使用实际资源的访问权限"),
             TextureBorrow::Mismatch => self.fail(span, "B239", "纹理维度、格式或资源数组形状与借用参数不一致"),
             TextureBorrow::Length => unreachable!(),
         }
@@ -164,7 +175,7 @@ impl Builder<'_> {
             TextureArgumentNeed::Select=>{let mut resource=resource.take().unwrap();let value=value.take().unwrap();resource.source.element=Some(value.regs[0]);resource.uniform=value.uniform;return Ok(Some(resource));},
             TextureArgumentNeed::Empty=>return Ok(None),
             TextureArgumentNeed::BadArguments=>return self.fail(expr.span(),"B239","unsafe_read(纹理数组, u32 下标) 需要两个参数"),
-            TextureArgumentNeed::BadSource=>return self.fail(expr.span(),"B239","需要已有的 read texture2d／texture3d 资源名称"),
+            TextureArgumentNeed::BadSource=>return self.fail(expr.span(),"B239","需要已有的 texture2d／texture3d 资源名称"),
         }}
     }
     pub(super) async fn texture_sample(&mut self, args: &Expressions, span: Span) -> Result<Option<Value>> {
@@ -177,7 +188,14 @@ impl Builder<'_> {
             TextureSampleNeed::BadArray=>return self.fail(args.at(0).span(),"B239","采样需要单张纹理；用下标选择资源数组元素"),
             TextureSampleNeed::Coordinate=>{coordinate=unsafe{self.world.call(self.expr(&args.at(1))).await}?;facts.present=u32::from(coordinate.is_some());facts.coordinate_uniform=coordinate.as_ref().map_or(0,|value|u32::from(value.uniform));},
             TextureSampleNeed::Lod=>{lod=unsafe{self.world.call(self.expr(&args.at(2))).await}?;facts.present=u32::from(lod.is_some());facts.lod_uniform=lod.as_ref().map_or(0,|value|u32::from(value.uniform));},
-            TextureSampleNeed::Binding=>{let actual=&self.program.textures[texture.as_ref().unwrap().source.binding];binding=Some((actual.dimension(),actual.format));},
+            TextureSampleNeed::Binding => {
+                let binding_index = texture.as_ref().unwrap().source.binding;
+                let actual = &self.program.textures[binding_index];
+                if actual.kind == TextureBindingKind::Storage2D {
+                    return self.fail(args.at(0).span(), "B239", "texture_sample 需要 read 纹理");
+                }
+                binding = Some((actual.dimension(), actual.format));
+            },
             TextureSampleNeed::CoordinateType=>self.require_same(&Ty::vector(Scalar::F32,binding.unwrap().0.components()),&coordinate.as_ref().unwrap().ty,args.at(1).span())?,
             TextureSampleNeed::LodType=>self.require_same(&Ty::scalar(Scalar::F32),&lod.as_ref().unwrap().ty,args.at(2).span())?,
             TextureSampleNeed::Proof=>proof=Some(bounds::Proof::texture_sample(binding.unwrap().1,coordinate.as_ref().unwrap(),lod.as_ref().unwrap())),

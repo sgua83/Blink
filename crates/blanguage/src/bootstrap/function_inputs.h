@@ -3,7 +3,7 @@ import bootstrap.call_execution;
 enum Parameter:u32 {Acceleration=0;Texture=1;Dataset=2;Tile=3;Ordinary=4;};
 enum DomainLayout:u32 {Accept=0;Reject=1;PlainLayout=2;};
 struct DomainParameter { Parameter form; DomainLayout layout; };
-enum DomainAccessError:u32 {None=0;Texture=1;Acceleration=2;Dataset=3;Uniform=4;};
+enum DomainAccessError:u32 {None=0;Acceleration=1;Dataset=2;Uniform=3;};
 struct DomainBinding { DomainAccessError access_error; u32 view_check; };
 enum Dataset:u32 {Device=0;Owned=1;Borrowed=2;};
 enum ValueForm:u32 {OwnedRead=0;AtomicParameter=1;Reference=2;Value=3;};
@@ -57,8 +57,8 @@ extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts
 extern "C" u32 uniform_bytes(u32 buffers) on cpu;
 
 struct TextureParameterType { u32 dimensions; u32 format; u32 array; };
-struct TextureResourceType { u32 dimensions; u32 format; u32 count; };
-enum TextureBorrow:u32 { WriteAccess=0; Mismatch=1; Match=2; Length=3; };
+struct TextureResourceType { u32 dimensions; u32 format; u32 count; CallAccess access; };
+enum TextureBorrow:u32 { Access=0; Mismatch=1; Match=2; Length=3; };
 extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
     TextureResourceType resource) on cpu;
 
@@ -81,7 +81,7 @@ enum DomainPlace:u32 { Texture=0; Acceleration=1; Uniform=2; };
 enum DomainQuery:u32 { Owns=0; Views=1; Size=2; Alignment=3; };
 enum DomainWorkKind:u32 {
     Start=0; Resolve=1; Texture=2; Dataset=3; Done=4;
-    Owned=5; Views=6; TextureAccess=7; AccelerationAccess=8; DatasetAccess=9; UniformAccess=10;
+    Owned=5; Views=6; AccelerationAccess=7; DatasetAccess=8; UniformAccess=9;
 };
 struct DomainWork { usize index; DomainWorkKind kind; DomainBinding binding; Parameter form; u32 stride; };
 struct DomainParameterHost {

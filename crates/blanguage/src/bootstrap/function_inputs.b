@@ -54,7 +54,7 @@ extern "C" ApplicationInputCheck check_application_inputs(ApplicationInputCounts
 
 extern "C" TextureBorrow texture_borrow(CallAccess access, TextureParameterType parameter,
     TextureResourceType resource) on cpu {
-    if (access != CallAccess::Read) { return TextureBorrow::WriteAccess; }
+    if (access != resource.access) { return TextureBorrow::Access; }
     if (parameter.dimensions != resource.dimensions ||
         (parameter.format != 0 && parameter.format != resource.format)) {
         return TextureBorrow::Mismatch;
@@ -120,7 +120,7 @@ extern "C" DomainParameter domain_parameter(Facts facts, CallAccess access) on c
 
 DomainBinding domain_binding(Parameter form, CallAccess access, u32 gpu, u32 qualified) on cpu {
     if (form == Parameter::Texture) {
-        return DomainBinding(access == CallAccess::Read ? DomainAccessError::None : DomainAccessError::Texture, 0);
+        return DomainBinding(DomainAccessError::None, 0);
     }
     if (form == Parameter::Acceleration) {
         return DomainBinding(access == CallAccess::Read && gpu != 0 ?
@@ -137,7 +137,6 @@ DomainBinding domain_binding(Parameter form, CallAccess access, u32 gpu, u32 qua
 }
 
 DomainWorkKind domain_access_error(DomainAccessError error) on cpu {
-    if (error == DomainAccessError::Texture) { return DomainWorkKind::TextureAccess; }
     if (error == DomainAccessError::Acceleration) { return DomainWorkKind::AccelerationAccess; }
     if (error == DomainAccessError::Dataset) { return DomainWorkKind::DatasetAccess; }
     return DomainWorkKind::UniformAccess;

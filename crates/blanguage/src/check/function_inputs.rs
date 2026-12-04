@@ -24,7 +24,6 @@ pub(super) struct DomainParameter {
 #[repr(u32)]
 enum DomainAccessError {
     None,
-    Texture,
     Acceleration,
     Dataset,
     Uniform,
@@ -155,7 +154,7 @@ enum DomainQuery { Owns, Views, Size, Alignment }
 #[repr(u32)]
 enum DomainWorkKind {
     Start, Resolve, Texture, Dataset, Done, Owned, Views,
-    TextureAccess, AccelerationAccess, DatasetAccess, UniformAccess,
+    AccelerationAccess, DatasetAccess, UniformAccess,
 }
 
 #[repr(C)]
@@ -317,7 +316,8 @@ pub(super) async fn domain_parameters(
         DomainBindings::Shared(bindings) => parameters.len().min(bindings.len()),
         DomainBindings::Unqualified => parameters.len(),
     };
-    let gpu = u32::from(program.target == Target::Gpu);
+    let target = program.target;
+    let gpu = u32::from(target == Target::Gpu);
     let mut inputs = DomainParameters { parameters, bindings, layout: None, program, roots, entry };
     let mut work = DomainWork {
         index: 0, kind: DomainWorkKind::Start, form: Parameter::Ordinary, stride: 0,
@@ -341,7 +341,7 @@ pub(super) async fn domain_parameters(
             DomainWorkKind::Texture => {
                 let parameter = &parameters[work.index];
                 inputs.program.textures.push(unsafe {
-                    world.call(texture::binding(world, parameter, parameter.ty.texture_type().unwrap(), (source, module, imports))).await
+                    world.call(texture::binding(world, parameter, parameter.ty.texture_type().unwrap(), target, (source, module, imports))).await
                 }?);
                 if let Some(entry) = inputs.entry.as_deref_mut() { entry.texture(); }
                 continue;
@@ -360,7 +360,6 @@ pub(super) async fn domain_parameters(
             }
             DomainWorkKind::Owned => ("B224", "拥有结果属于CPU资源组织，不能成为program的普通存储或uniform"),
             DomainWorkKind::Views => ("B185", "含view的整域根需要read／inout dataset；write／atomic或uniform不能构造引用图"),
-            DomainWorkKind::TextureAccess => ("B239", "texture2d／texture3d 必须声明 read 资源权限"),
             DomainWorkKind::AccelerationAccess => ("B182", "acceleration 必须是 GPU program 的 read 资源"),
             DomainWorkKind::DatasetAccess => ("B101", "dataset 必须声明 read、write、inout 或 atomic"),
             DomainWorkKind::UniformAccess => ("B102", "标量参数按值传递；访问权限只用于 dataset"),
@@ -420,7 +419,7 @@ pub(super) async fn function_program<P: std::borrow::Borrow<Param>>(
                     buffers.push(Buffer { name: p.name.clone(), access: p.access, stride: ir::align_up(ty.size, ty.align), ty, count });
                 }
                 ProgramNeed::Texture => {
-                    textures.push(unsafe { world.call(texture::binding(world, p, texture.take().unwrap(), (source, module, imports))).await }?);
+                    textures.push(unsafe { world.call(texture::binding(world, p, texture.take().unwrap(), target, (source, module, imports))).await }?);
                 }
                 ProgramNeed::Done => break,
             }

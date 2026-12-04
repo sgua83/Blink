@@ -67,21 +67,33 @@ struct ShaderModuleRequest {
     descriptor_indexing: u32,
 }
 
+#[repr(u32)]
+enum TextureImageFormat { Sampled = 0, Rgba32f = 1, Rgba8 = 4, UnsupportedStorage = u32::MAX }
+
 #[repr(C)]
 struct TextureDeclaration {
     dimensions: u32,
     arrayed: u32,
     length: u32,
+    image_format: TextureImageFormat,
 }
 
 unsafe extern "C" fn texture_declaration(
     textures: *const std::ffi::c_void, index: usize,
 ) -> TextureDeclaration {
     let texture = unsafe { &*textures.cast::<TextureBinding>().add(index) };
+    use crate::ast::TextureFormat;
+    let image_format = match (texture.kind, texture.format) {
+        (TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D, _) => TextureImageFormat::Sampled,
+        (TextureBindingKind::Storage2D, Some(TextureFormat::Rgba32Float)) => TextureImageFormat::Rgba32f,
+        (TextureBindingKind::Storage2D, Some(TextureFormat::Rgba8Unorm)) => TextureImageFormat::Rgba8,
+        (TextureBindingKind::Storage2D, _) => TextureImageFormat::UnsupportedStorage,
+    };
     TextureDeclaration {
         dimensions: texture.dimension().components() as u32,
         arrayed: u32::from(texture.count.is_some()),
         length: texture.count.unwrap_or(0),
+        image_format,
     }
 }
 
@@ -99,6 +111,7 @@ enum ShaderFailure {
     SortPass,
     SegmentedPass,
     SharedLength,
+    StorageImageFormat,
 }
 
 impl ShaderFailure {
@@ -113,6 +126,7 @@ impl ShaderFailure {
             Self::CpuFunction => "CPU函数符号地址不能在GPU内核中生成",
             Self::SortPass => "排序操作不支持该代码生成阶段",
             Self::SegmentedPass => "分段扫描不支持该代码生成阶段",
+            Self::StorageImageFormat => "当前 GPU 存储图像支持 rgba32_float 或 rgba8_unorm",
             Self::SharedLength => "tile 共享数组超过 SPIR-V 长度范围",
             Self::FloatMath => "GPU f64 超越函数尚未实现；GLSL.std.450 对应指令不接受64位浮点，不能隐式降低精度",
         })
