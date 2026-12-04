@@ -672,18 +672,25 @@ unsafe extern "C" fn select_child(target: Item, selection: Address, index: usize
 #[repr(C)]
 struct LookupNode { item: Item, place: Address, payload: Address, ty: Address, projected: u32 }
 
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum LookupMode { Collect, TaskWrite }
+
 #[repr(C)]
 struct LookupHost {
     matches_place: unsafe extern "C" fn(Address, Address) -> u32,
     capture: unsafe extern "C" fn(Address, LookupNode),
     inspect: unsafe extern "C" fn(Address) -> Info,
     field: unsafe extern "C" fn(Address, u64) -> Field,
-    visit_child: unsafe extern "C" fn(Address, LookupNode, usize, Field),
+    visit_child: unsafe extern "C" fn(Address, LookupNode, usize, Field, LookupMode) -> u32,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.ownership_payload::collect_owned_places"]
-    fn source_collect_places(context: Address, node: LookupNode, host: LookupHost);
+    fn source_collect_places(context: Address, node: LookupNode, mode: LookupMode, host: LookupHost) -> u32;
+    #[link_name = "bootstrap.ownership_payload::find_task_owned_place"]
+    fn source_find_task_place(context: Address, count: usize, owner: unsafe extern "C" fn(Address, usize) -> LookupNode,
+        host: LookupHost);
 }
 
 const LOOKUP: LookupHost = LookupHost {
@@ -726,7 +733,7 @@ impl Builder<'_> {
             let node = LookupNode {
                 item, place: place_pointer(storage), payload: std::ptr::null_mut(), ty, projected: 0,
             };
-            unsafe { source_collect_places(pointer_mut(&mut context), node, LOOKUP); }
+            unsafe { source_collect_places(pointer_mut(&mut context), node, LookupMode::Collect, LOOKUP); }
         }
         output
     }
@@ -760,7 +767,8 @@ unsafe extern "C" fn capture_owned_place(context: Address, node: LookupNode) {
 
 unsafe extern "C" fn lookup_shape(ty: Address) -> Info {
     let ty = unsafe { &*ty.cast::<Ty>() };
-    Info { count: ty.aggregate_len() as u64, flags: u32::from(ty.has_variants()) }
+    Info { count: ty.aggregate_len() as u64,
+        flags: u32::from(ty.has_variants()) | (u32::from(ty.has_owned_presence()) << 1) }
 }
 
 unsafe extern "C" fn lookup_field(ty: Address, index: u64) -> Field {
@@ -768,7 +776,7 @@ unsafe extern "C" fn lookup_field(ty: Address, index: u64) -> Field {
     Field { ty: pointer(ty), offset, owns: u32::from(ty.owns_resources()) }
 }
 
-unsafe extern "C" fn visit_lookup_child(context: Address, parent: LookupNode, index: usize, field: Field) {
+fn lookup_child(parent: LookupNode, index: usize, field: Field, visit: impl FnOnce(LookupNode) -> u32) -> u32 {
     let owner = unsafe { &*parent.item.node.cast::<OwnedValuePayload>() };
     let payload = unsafe { owner.payloads[index].as_deref().unwrap_unchecked() };
     let item = returned_item(Some(payload));
@@ -788,9 +796,56 @@ unsafe extern "C" fn visit_lookup_child(context: Address, parent: LookupNode, in
         item, place: place_pointer(place), payload: pointer(payload), ty: field.ty,
         projected: u32::from(projected.is_some()),
     };
+    visit(node)
+}
+
+unsafe extern "C" fn visit_lookup_child(context: Address, parent: LookupNode, index: usize,
+    field: Field, mode: LookupMode) -> u32 {
     unsafe { &mut *context.cast::<CandidateLookup<'_, '_>>() }.path.push(index);
-    unsafe { source_collect_places(context, node, LOOKUP); }
+    let result = lookup_child(parent, index, field, |node| unsafe { source_collect_places(context, node, mode, LOOKUP) });
     unsafe { &mut *context.cast::<CandidateLookup<'_, '_>>() }.path.pop();
+    result
+}
+
+struct TaskPlaceLookup<'a, 'b> {
+    builder: &'a Builder<'b>,
+    owners: &'a [OwnedValue],
+    target: &'a [Position],
+    result: Option<Place>,
+}
+
+unsafe extern "C" fn task_write_owner(context: Address, index: usize) -> LookupNode {
+    let state = unsafe { &*context.cast::<TaskPlaceLookup<'_, '_>>() };
+    let value = &state.owners[index];
+    LookupNode { item: Item { node: pointer(value.as_ref()), kind: 4 }, place: place_pointer(value.place.as_ref()),
+        payload: std::ptr::null_mut(), ty: pointer(&value.value.ty), projected: 0 }
+}
+
+unsafe extern "C" fn task_write_place_matches(context: Address, place: Address) -> u32 {
+    let state = unsafe { &*context.cast::<TaskPlaceLookup<'_, '_>>() };
+    let place = unsafe { &*place.cast::<Place>() };
+    u32::from(state.builder.positions(place) == state.target)
+}
+
+unsafe extern "C" fn task_write_place_capture(context: Address, node: LookupNode) {
+    let state = unsafe { &mut *context.cast::<TaskPlaceLookup<'_, '_>>() };
+    state.result = Some(unsafe { &*node.place.cast::<Place>() }.clone());
+}
+
+unsafe extern "C" fn task_write_place_child(context: Address, parent: LookupNode, index: usize,
+    field: Field, mode: LookupMode) -> u32 {
+    lookup_child(parent, index, field, |node| unsafe { source_collect_places(context, node, mode, TASK_LOOKUP) })
+}
+
+const TASK_LOOKUP: LookupHost = LookupHost { matches_place: task_write_place_matches,
+    capture: task_write_place_capture, inspect: lookup_shape, field: lookup_field, visit_child: task_write_place_child };
+
+impl Builder<'_> {
+    pub(in super::super) fn task_owned_write_place(&self, owners: &[OwnedValue], target: &[Position]) -> Option<Place> {
+        let mut state = TaskPlaceLookup { builder: self, owners, target, result: None };
+        unsafe { source_find_task_place(pointer_mut(&mut state), owners.len(), task_write_owner, TASK_LOOKUP) };
+        state.result
+    }
 }
 
 

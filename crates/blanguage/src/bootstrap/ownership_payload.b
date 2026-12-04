@@ -531,26 +531,42 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
     }
 }
 
-extern "C" void collect_owned_places(address context,LookupNode node,LookupHost host) on cpu
+extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,LookupHost host) on cpu
     requires nonzero(host.matches_place)
     requires nonzero(host.capture)
     requires nonzero(host.inspect)
     requires nonzero(host.field)
     requires nonzero(host.visit_child) {
+    bool task=mode==LookupMode::TaskWrite;
+    if(task&&node.item.kind!=4){return 0;}
     if(address_bits(node.place)!=0u64&&host.matches_place(context,node.place)!=0){
         host.capture(context,node);
-        return;
+        return u32(task);
     }
-    if(node.item.kind!=4){return;}
+    if(node.item.kind!=4){return 0;}
     Info shape=host.inspect(node.ty);
-    if((shape.flags&1)!=0){return;}
+    u32 boundaries=task ? 3 : 1;
+    if((shape.flags&boundaries)!=0){return 0;}
     u64 i=0u64;
     while(i<shape.count){
         Field field=host.field(node.ty,i);
-        if(field.owns!=0){host.visit_child(context,node,i,field);}
+        if(field.owns!=0&&host.visit_child(context,node,i,field,mode)!=0){return 1;}
         i+=1u64;
     }
+    return 0;
 }
+
+extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
+    LookupHost host) on cpu
+    requires nonzero(owner) requires nonzero(host.matches_place) requires nonzero(host.capture)
+    requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.visit_child) {
+    usize index=0u64;
+    while(index<count) {
+        if(collect_owned_places(context,owner(context,index),LookupMode::TaskWrite,host)!=0){return;}
+        index+=1u64;
+    }
+}
+
 
 extern "C" void retain_presence(PayloadPair pair,address presence,u32 take_right,RetainedHost host) on cpu
     requires nonzero(host.inspect)

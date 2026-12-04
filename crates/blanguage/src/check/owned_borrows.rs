@@ -156,17 +156,6 @@ impl Builder<'_>{
         returned:impl Fn(&mut Self,&outputs::TaskGuard)->Option<Value>,success:Option<&Value>,
         complete_inputs:impl std::ops::AsyncFn(&mut Self,&[view::TaskInputCompletion])->Result<()>,span:Span,
     )->Result<()> {
-        fn find(builder:&mut Builder<'_>,value:&owned_values::OwnedValue,target:&[Position])->Option<Place> {
-            if let Some(place)=value.place() && builder.positions(&place)==target {return Some(place);}
-            let ty=&value.value.ty;
-            if ty.has_variants() || ty.has_owned_presence(){return None;}
-            for index in 0..ty.aggregate_len() {
-                if ty.aggregate_part(index).1.owns_resources()
-                    && let Returned::OwnedValue(child)=builder.unpack_record(value,index)
-                    && let Some(place)=find(builder,&child,target) {return Some(place);}
-            }
-            None
-        }
         let sources=sources.restricted(&self.path);
         let active=sources.sources.entries().filter(|(_,when)|when.possible()).collect::<Vec<_>>();
         let closed=!sources.inputs.entries().any(|(_,when)|when.possible())
@@ -197,7 +186,7 @@ impl Builder<'_>{
                             outputs::apply_ownership(&mut model, &guard.ty, 0, &guards);
                             unsafe { builder.world.call(builder.apply_application_dataset_model(&reference, application::ElementFacts::Known(Box::new(model)))).await }?;
                             builder.initialize_output_positions(target, &guards);
-                        } else if let Some(place)=owners.iter().find_map(|owner|find(builder,owner,&target)) {
+                        } else if let Some(place)=builder.task_owned_write_place(&owners,&target) {
                             let returned=returned(builder,guard);
                             let guards=unsafe { builder.world.call(guard.guards(builder,returned.as_ref(),span,Some)).await }?;
                             let mut model=unsafe { builder.world.call(guard.written_value(builder,returned.as_ref())).await }?;

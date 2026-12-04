@@ -227,20 +227,25 @@ extern "C" void select_presence(Item target,address inputs,u64 count,SelectionHo
     requires nonzero(host.select_child);
 
 struct LookupNode { Item item; address place; address payload; address ty; u32 projected; };
+enum LookupMode:u32 { Collect=0; TaskWrite=1; };
 struct LookupHost {
     cfn<u32,address,address> matches_place;
     cfn<void,address,LookupNode> capture;
     cfn<Info,address> inspect;
     cfn<Field,address,u64> field;
-    cfn<void,address,LookupNode,u64,Field> visit_child;
+    cfn<u32,address,LookupNode,u64,Field,LookupMode> visit_child;
 };
 
-extern "C" void collect_owned_places(address context,LookupNode node,LookupHost host) on cpu
+extern "C" u32 collect_owned_places(address context,LookupNode node,LookupMode mode,LookupHost host) on cpu
     requires nonzero(host.matches_place)
     requires nonzero(host.capture)
     requires nonzero(host.inspect)
     requires nonzero(host.field)
     requires nonzero(host.visit_child);
+extern "C" void find_task_owned_place(address context,usize count,cfn<LookupNode,address,usize> owner,
+    LookupHost host) on cpu
+    requires nonzero(owner) requires nonzero(host.matches_place) requires nonzero(host.capture)
+    requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.visit_child);
 
 struct PayloadPair { Item left; Item right; };
 enum DataInitial:u32 {Left=0;Right=1;Selected=2;};
