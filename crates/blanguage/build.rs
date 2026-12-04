@@ -92,6 +92,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     ];
     for (name, module) in [
         ("builtin_type", "codec/builtin_type"),
+        ("value_wire", "codec/value_wire"),
         ("number_text", "codec/number_text"),
         ("ir_inspection", "codec/ir_inspection"),
         ("shared_type_layout", "codec/type_layout"),
@@ -108,6 +109,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     let value_format_job = jobs.iter().position(|job| job.name == "value_format").unwrap();
     let shared_type_layout_job = jobs.iter().position(|job| job.name == "shared_type_layout").unwrap();
     jobs[value_format_job].inputs.push(shared_type_layout_job);
+    let value_wire_job = jobs.iter().position(|job| job.name == "value_wire").unwrap();
+    jobs[value_format_job].inputs.push(value_wire_job);
     for (name, source) in [
         ("native_rows", "library/blink/windows/native_rows"),
         ("cpu_image", "library/blink/windows/cpu_image"),
@@ -209,9 +212,9 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "value_conditions" => &["fact_key", "scalar_fold", "proof_facts", "scalar_ranges", "clause_storage", "numeric_bounds"],
                 "condition_graph" => &["condition_index", "clause_storage", "proof_facts", "fact_key", "numeric_bounds", "output_bindings", "names", "common_facts", "scalar_fold"],
                 "common_facts" => &["fact_key", "proof_facts", "scalar_fold", "output_bindings"],
-                "condition_codec" => &["value_format", "contract_codec", "condition_index", "clause_storage", "proof_facts"],
+                "condition_codec" => &["value_wire", "contract_codec", "condition_index", "clause_storage", "proof_facts"],
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts"],
-                "contract_codec" => &["value_format", "fact_key", "proof_facts", "scalar_fold"],
+                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "scalar_fold"],
                 "condition_slots" => &["clause_storage", "condition_index", "fact_key",
                     "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
                 "host_file" => {

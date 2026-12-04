@@ -1,5 +1,4 @@
 module bootstrap.condition_codec;
-import codec.value_format;
 import bootstrap.contract_codec;
 import bootstrap.condition_index;
 import bootstrap.clause_storage;

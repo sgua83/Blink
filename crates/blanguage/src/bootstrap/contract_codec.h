@@ -1,5 +1,5 @@
 module bootstrap.contract_codec;
-import codec.value_format;
+import codec.value_wire;
 import bootstrap.fact_key;
 import bootstrap.proof_facts;
 

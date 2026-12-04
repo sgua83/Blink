@@ -1,5 +1,6 @@
 module codec.condition_tree;
 import codec.value_format;
+import codec.value_wire;
 
 struct ConditionConstruction {
     cfn<ConditionFields,address,ConditionTag> fields;

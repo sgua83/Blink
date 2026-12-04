@@ -1,5 +1,6 @@
 module codec.value_format;
 import codec.builtin_type;
+import codec.value_wire;
 import codec.type_layout;
 import codec.asset_io;
 // Borrowed typed projections and construction slots for the shared value format.
@@ -72,7 +73,6 @@ extern "C" BltexStatus read_bltex(u32 dimensions, u64 bytes, u32 disk, BltexInpu
 extern "C" u32 write_bltex(u32 dimensions, u32 format, u32 count, BltexSource source, FileWriteHost output) on cpu
     requires nonzero(source.mip) requires nonzero(output.write_all) requires nonzero(output.flush);
 
-struct Bytes { address data; u64 count; };
 
 struct Span { address data; u64 count; u64 stride; };
 
@@ -187,7 +187,6 @@ extern "C" ViewWalkFailure visit_view_fields(address source,u32 base,Host host,a
     requires nonzero(host.ty) requires nonzero(host.variant) requires nonzero(host.field)
     requires nonzero(visit.contains) requires nonzero(visit.tag) requires nonzero(visit.emit);
 
-enum ReadStatus:u32 { Success=0; Overflow=1; Truncated=2; Boolean=3; Scalar=4; Access=5; Target=6; Shape=7; Argument=8; Expression=9; Predicate=10; Condition=11; RustError=12; Identity=13; Operand=14; IntegerOperation=15; IntegerExpression=16; Comparison=17; FloatingForm=18; IndexDomain=19; Fact=20; ConditionVersion=21; ConditionNode=22; ContractAddressRoot=23; ContractInitializationSource=24; ContractElementFacts=25; ContractDataLayout=26; ContractReturned=27; ContractTaskProjection=28; ContractExclusion=29; ContractViewAccess=30; ContractResidencyPart=31; ContractResidencyOrigin=32; ContractResidency=33; ContractResidencyOutputKind=34; ContractTextureDimension=35; ContractTextureFormat=36; ContractElementFact=37; ContractCallParameterKind=38; ContractContractKind=39; ContractRelationOp=40; ContractOwnership=41; ContractAddressIdentity=42; ContractBorrowSource=43; ResourceSortOrder=44; ResourceCollectiveOperator=45; ResourceOperation=46; ResourceImage=47; ResourceLinkedImage=48; ResourceModuleTarget=49; ResourceNativeSymbol=50; ResourceRangeResult=51; ResourceContinuationCode=52; ResourceCpuStageCode=53;  };
 
 
 enum AccessTag:u32 { Value=0; Read=1; Write=2; InOut=3; Atomic=4; };
@@ -1163,12 +1162,4 @@ extern "C" void resource_write_gpu_image(address output,ResourceGpuImageFields f
 
 extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFields fields,ResourceGpuImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages);
 
-struct ReadValue { u64 value;ReadStatus status; };
-struct ReadScalar { BuiltinScalar value;ReadStatus status; };
-void byte(u8 value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-ReadValue fixed_value(Bytes input,inout u64 position,u32 bytes) on cpu requires range(bytes,1,8);
 address item(Span values,u64 index) on cpu;
-ReadValue read_boolean(Bytes input,inout u64 position) on cpu;
-ReadScalar read_scalar(Bytes input,inout u64 position) on cpu;
-void wide(u64 value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);
-void word(u32 value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append);

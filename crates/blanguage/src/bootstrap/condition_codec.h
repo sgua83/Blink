@@ -1,5 +1,5 @@
 module bootstrap.condition_codec;
-import codec.value_format;
+import codec.value_wire;
 
 struct ConditionView { address records; u64 width; u32 slots; };
 struct ConditionRead { ReadStatus wire; u32 invalid_reference; };
