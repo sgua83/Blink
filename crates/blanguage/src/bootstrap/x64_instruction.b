@@ -882,7 +882,7 @@ u32 emit_scalar_step(address emitter, View value, ScalarBodyHost host) on cpu
         emit_call(emitter, value, host);
     } else if (kind == OP_PRINT) {
         emit_print_site(emitter, value, host);
-    } else if (kind == OP_TEXTURE_SAMPLE || kind == OP_CLEANUP) {
+    } else if (kind == OP_TEXTURE_SAMPLE || kind == OP_TEXTURE_STORE || kind == OP_CLEANUP) {
         return u32(ScalarBodyStatus::Unlowered);
     } else if (kind <= OP_TEXTURE_FETCH) {
         NativeCodeBuffer buffer = host.reserve(emitter, 248u64);

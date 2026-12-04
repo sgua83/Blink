@@ -92,11 +92,11 @@ pub(super) async fn binding(
     let kind = match (param.access, texture.dimension, target) {
         (Access::Read, TextureDimension::D2, _) => TextureBindingKind::Sampled2D,
         (Access::Read, TextureDimension::D3, _) => TextureBindingKind::Sampled3D,
-        (Access::Write, TextureDimension::D2, Target::Gpu) if texture.format.is_some() => {
+        (Access::Write, TextureDimension::D2, Target::Gpu) if texture.format.is_some() && texture.length.is_none() => {
             TextureBindingKind::Storage2D
         }
         _ => return context.0.fail(param.span, "B239",
-            "纹理需要 read 权限，GPU 的 write 纹理需要明确格式的 texture2d"),
+            "纹理需要 read 权限，GPU 的 write 纹理需要明确格式的单张 texture2d"),
     };
     Ok(TextureBinding {
         name: param.name.clone(),
@@ -178,6 +178,48 @@ impl Builder<'_> {
             TextureArgumentNeed::BadSource=>return self.fail(expr.span(),"B239","需要已有的 texture2d／texture3d 资源名称"),
         }}
     }
+    pub(super) async fn texture_store(&mut self, args: &Expressions, span: Span) -> Result<()> {
+        if self.program.target != Target::Gpu || self.in_function {
+            return self.fail(span, "B239", "texture_store 只能在 GPU program 的 parallel 内使用");
+        }
+        if args.len() != 2 {
+            return self.fail(span, "B239", "texture_store(write texture2d, float4) 需要两个参数");
+        }
+        let target = args.at(0);
+        let Some(texture) = (unsafe { self.world.call(self.texture_argument(&target)).await })? else {
+            return Ok(());
+        };
+        let binding = texture.source.binding;
+        if !self.program.textures[binding].writable() {
+            return self.fail(target.span(), "B239", "texture_store 需要 write texture2d");
+        }
+
+        let source = args.at(1);
+        let ty = Ty::vector(Scalar::F32, 4);
+        let Some(value) = (unsafe { self.world.call(self.expr_expected(&source, Some(&ty))).await })? else {
+            return Ok(());
+        };
+        self.require_same(&ty, &value.ty, source.span())?;
+
+        let ordinal = self.program.textures[..binding].iter().filter(|texture| texture.writable()).count() as u32;
+        let offset = self.program.texture_row_width_start() + 4 * ordinal;
+        let row_width = self.reg(Scalar::U32);
+        self.emit(InstKind::Uniform(row_width, offset));
+        let x = self.reg(Scalar::U32);
+        let y = self.reg(Scalar::U32);
+        self.emit(InstKind::IntegerDivide {
+            result: IntegerDivisionResult::Both { quotient: y, remainder: x },
+            src: self.global_index,
+            divisor: IntegerDivisor::Value(row_width),
+        });
+        self.emit(InstKind::TextureStore {
+            texture: texture.source,
+            coordinate: [x, y],
+            value: std::array::from_fn(|component| value.regs[component]),
+        });
+        Ok(())
+    }
+
     pub(super) async fn texture_sample(&mut self, args: &Expressions, span: Span) -> Result<Option<Value>> {
         let mut cursor=SourceValueCursor{phase:0};let mut facts=TextureSampleFacts{count:args.len()as u64,present:0,array:0,texture_uniform:0,coordinate_uniform:0,lod_uniform:0};
         let mut texture=None;let mut coordinate=None;let mut lod=None;let mut binding=None;let mut proof=None;let mut result:Option<[Reg;4]>=None;

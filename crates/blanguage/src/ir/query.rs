@@ -413,6 +413,7 @@ enum Shape {
     AnchorDomainCallLiteral = 186,
     AnchorDeclarationReference = 187,
     AnchorContractCondition = 188,
+    InstructionTextureStore = 189,
 }
 
 pub(super) trait ReportRecord {
@@ -1937,6 +1938,10 @@ fn describe_instruction(value: &Inst) -> Row {
                 number!(*level),
                 number!(*width as u8),
             ],
+        ),
+        TextureStore { texture, coordinate, value } => Row::new(
+            Shape::InstructionTextureStore,
+            [Value::node(texture), Value::list(coordinate), Value::list(value)],
         ),
         TextureFetch {
             result,

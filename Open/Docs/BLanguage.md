@@ -3239,7 +3239,7 @@ Device::download_texture(&texture) 显式等待真实 image→buffer 复制和�
 
 二维独立资产 `.bltex` 写入 **BLTEX v2**：8 字节 `BLTEX\0\0\0`，小端 u32 version=2、format、mip_count；format 0／1／2／3／4／5／6 分别为 RGBA32F／RGBA8 UNORM／RGBA8 sRGB／R8 UNORM／RG16 UNORM／RGB10A2 UNORM／R11G11B10 FLOAT。每层为小端 u32 width、height，再跟按行紧密排列的原始 texel，分别每 texel 16／4／4／1／4／4／4 字节，RG16 为小端 R、G 两个 u16；RGB10A2 为小端 u32，R／G／B／A 位于 0..9／10..19／20..29／30..31，R11G11B10同样为小端u32，R／G／B位于0..10／11..21／22..31，5位指数／偏置15，尾数为6／6／5位；零、次正规、正常、Inf／NaN按真实浮点编码解释，不作UNORM转换。文件层间无填充。现有 v1 资产仍明确解释为原 RGBA32F 布局，未知版本／格式直接报错。行方向由资产生产者确定，读取不翻转像素。CPU 资源按真实 u32 维度、可表示的总字节数、完整负载与 mip 布局接收，二维／三维共用原字节大小计算；原生寻址使用 64 位整数，不以 f32 坐标精度设置资源尺寸上限。坐标运算仍遵循实际 f32 精度。GPU 受实际 image2D／image3D 尺寸、内存和所选格式的线性过滤／传输能力限制。二维和三维资产读取按层先接收层头。基础尺寸确定允许的层数，后续尺寸沿逐轴减半校验。层头合格后读取本级像素，直接填入对应格式的最终存储。磁盘截断可在申请本级载荷前报告，无磁盘长度的输入沿实际读取逐段扩展同一存储。GPU 上传显式构造主机暂存并提交异步复制。
 
-当前计算入口、源内展开及普通CPU原生调用支持只读二维／三维采样；显式on cpu整域入口与无源obj／lib沿原Frame同步借用实际纹理，GPU整域输入仍见C-003.2.3.1.2.2，GPU独立普通调用仍见C-021.3.1，未解决的 NVIDIA 三维过滤偏差仍见 C-003.2.4.1.2，不宣称全部目标已通过。固定纹理资源数组见下一节；压缩与整数采样、可写图像、二维数组图像、通用 bindless、隐式导数、各向异性、一般资源泛型及运行时自动 mip 构建尚未实现。规范依据 [SPIR-V 标准](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html) 和 [Vulkan 图像格式](https://docs.vulkan.org/refpages/latest/refpages/source/VkFormat.html)。
+当前计算入口、源内展开及普通CPU原生调用支持只读二维／三维采样；显式on cpu整域入口与无源obj／lib沿原Frame同步借用实际纹理，GPU整域输入仍见C-003.2.3.1.2.2，GPU独立普通调用仍见C-021.3.1，未解决的 NVIDIA 三维过滤偏差仍见 C-003.2.4.1.2，不宣称全部目标已通过。固定纹理资源数组见下一节；压缩与整数采样、二维数组图像、通用 bindless、隐式导数、各向异性、一般资源泛型及运行时自动 mip 构建尚未实现。规范依据 [SPIR-V 标准](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html) 和 [Vulkan 图像格式](https://docs.vulkan.org/refpages/latest/refpages/source/VkFormat.html)。
 
 BLEngine 的 `Programs/material/textured.h/.b` 使用同一资源语义实现批量 GGX，CPU／GPU 均实际执行。引擎全图入口现已消费 `.blmat` 材质资产、几何分组与原始 UV，具体格式和职责见 引擎内部材质资产资料（不公开）；天然纹理、完整光传输和白玉视觉目标仍未完成。
 
@@ -3300,6 +3300,14 @@ GPU 一个资源数组占一个 descriptor binding，其 descriptorCount 为 N�
 CLI 同样在所有 dataset 文件之后，按上述展开顺序提供每张 `.bltex`。现有格式不变，数组不向资产写入平台句柄或地址。所有 N 个槽必须绑定实际纹理；共享同一图像时显式克隆只读所有者即可。Commands 持有整个本次实际使用的资源列表至原生完成，没有可变描述符更新、占位纹理、全局资源注册表或新的提交寿命。
 
 `material.textured::indexed_ggx<N>(maps,material,point)` 已将此接口用于真实 B 材质求值，使用开放 `const N:u32`，要求调用前证明 `index(material,maps)`；内部调用原 textured_ggx。N 可从实际纹理数组的静态长度推导，也可显式给出；一般资源类型泛型仍未实现。集合长度目前参与编译，运行时可变长度、部分绑定、描述符在途更新、纹理句柄进入普通记录与通用 bindless／虚拟纹理仍未实现。
+
+## GPU 写入既有二维 mip
+
+在 `on gpu` 计算入口的 `parallel` 中，`texture_store(target, color)` 将一个 `float4` 写入 `write texture2d<格式>`。目标是同一 `TextureUsage::SampledStorage` 图像上的单个 mip 视图，写入使用 `rgba8_unorm` 或 `rgba32_float` 的实际格式。
+
+写入时把当前并行域的 `index()` 除以绑定行宽。余数为列，整数商为行。默认使用所选 mip 的物理宽度，`Texture::with_storage_row_width` 可以指定不大于物理宽度的正行宽。同一提交中的一个写绑定共用一个行宽，有效行数由程序的并行域决定。超出物理视图的坐标沿 Vulkan 图像写入规则处理。[Vulkan 图像写入](https://docs.vulkan.org/spec/latest/chapters/images.html#images-writes)
+
+不同阶段按图像身份和 mip 范围交接写入结果。GPU 阶段访问纹理数组的固定元素时，只登记实际访问的元素；动态索引按该数组可能访问的范围登记。同一阶段的可写视图与其他被访问绑定覆盖同一 mip 时，提交会拒绝该绑定组合。
 
 ## 不可变 CPU／GPU 数据视图
 

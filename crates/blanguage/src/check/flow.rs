@@ -2072,13 +2072,15 @@ impl Builder<'_> {
 #[repr(C)]#[derive(Clone,Copy)]struct AssignmentFacts {operation:OperatorSpelling,owns:u32,kind:u32,dataset:u32,present:u32,name:u32,borrowed:u32}
 #[repr(u32)]enum AssignmentNeed {Type,Projection,Inspect,BaseType,ElementType,Reference,Project,Name,NamedData,Application,Place,PlaceType,Owned,BorrowKind,Hold,Right,Release,Read,Combine,Write,Reverse,Element,Complete}
 #[repr(C)]struct AssignmentStep {cursor:AssignmentCursor,need:AssignmentNeed}
-#[repr(C)]#[derive(Clone,Copy)]struct ExpressionFacts {kind:u32,atomic:u32,barrier:u32,present:u32}
-#[repr(u32)]enum ExpressionNeed {Inspect,AtomicQuery,BarrierQuery,Atomic,Barrier,Cooperate,Evaluate,Drop,Complete}
+#[allow(dead_code)] // Produced by B.
+#[repr(u32)]#[derive(Clone,Copy)]enum StatementBuiltin {None,TileBarrier,TextureStore}
+#[repr(C)]#[derive(Clone,Copy)]struct ExpressionFacts {kind:u32,atomic:u32,builtin:StatementBuiltin,present:u32}
+#[repr(u32)]enum ExpressionNeed {Inspect,AtomicQuery,BuiltinQuery,Atomic,Barrier,Cooperate,Evaluate,Drop,Complete,TextureStore}
 #[repr(C)]struct ExpressionStep {cursor:LocalCursor,need:ExpressionNeed}
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::assignment_step"]fn assignment_step(cursor:AssignmentCursor,facts:AssignmentFacts)->AssignmentStep;
  #[link_name="bootstrap.function_body::reverse_projection"]fn reverse_projection(count:usize,context:*mut Vec<Expr>,exchange:unsafe extern "C" fn(*mut Vec<Expr>,usize,usize));
- #[link_name="bootstrap.function_body::statement_barrier"]fn statement_barrier(bytes:*const u8,length:usize)->u32;
+ #[link_name="bootstrap.function_body::statement_builtin"]fn statement_builtin(bytes:*const u8,length:usize)->StatementBuiltin;
  #[link_name="bootstrap.function_body::expression_step"]fn expression_step(cursor:LocalCursor,facts:ExpressionFacts)->ExpressionStep;
 }
 unsafe extern "C" fn exchange_projection(context:*mut Vec<Expr>,a:usize,b:usize){unsafe {&mut *context}.swap(a,b);}
@@ -2115,13 +2117,17 @@ impl Builder<'_> {
  }
  #[inline(never)]
  pub(super) async fn expression_statement(&mut self,e:&Expr)->Result<()> {
-  let mut cursor=LocalCursor {phase:0};let mut facts=ExpressionFacts {kind:0,atomic:0,barrier:0,present:0};let mut call=None;let mut cooperative=None;let mut builtin=None;let mut result=None;
+  let mut cursor=LocalCursor {phase:0};let mut facts=ExpressionFacts {kind:0,atomic:0,builtin:StatementBuiltin::None,present:0};let mut call=None;let mut cooperative=None;let mut builtin=None;let mut result=None;
   loop {let step=unsafe {expression_step(cursor,facts)};cursor=step.cursor;match step.need {
    ExpressionNeed::Inspect=>match e.kind(){ExprKind::Call(name,args)=>{call=Some((name,args));facts.kind=1;},ExprKind::Cooperate(name,explicit,args)=>{cooperative=Some((name,explicit,args));facts.kind=2;},_=>facts.kind=0},
    ExpressionNeed::AtomicQuery=>{builtin=atomic::AtomicBuiltin::from_source(call.as_ref().unwrap().0,true);facts.atomic=u32::from(builtin.is_some());},
-   ExpressionNeed::BarrierQuery=>{let name=call.as_ref().unwrap().0;facts.barrier=unsafe {statement_barrier(name.as_ptr(),name.len())};},
+   ExpressionNeed::BuiltinQuery=>{let name=call.as_ref().unwrap().0;facts.builtin=unsafe {statement_builtin(name.as_ptr(),name.len())};},
    ExpressionNeed::Atomic=>{let(name,args)=call.as_ref().unwrap();unsafe {self.world.call(self.atomic_operation(builtin.take().unwrap(),name,args,e.span())).await}?;return Ok(());},
    ExpressionNeed::Barrier=>return self.tile_barrier(&call.as_ref().unwrap().1,e.span()),
+   ExpressionNeed::TextureStore=>{
+    let (_,args)=call.as_ref().unwrap();
+    return unsafe {self.world.call(self.texture_store(args,e.span())).await};
+   },
    ExpressionNeed::Cooperate=>{let(name,explicit,args)=cooperative.as_ref().unwrap();unsafe {self.world.call(self.cooperate(name,explicit.as_ref(),args,e.span())).await}?;return Ok(());},
    ExpressionNeed::Evaluate=>{result=unsafe {self.world.call(self.evaluate_returned(e,None)).await}?;facts.present=u32::from(result.is_some());},
    ExpressionNeed::Drop=>return unsafe {self.world.call(self.drop_returned(result.take().unwrap(),&view::Borrow::default(),e.span())).await},

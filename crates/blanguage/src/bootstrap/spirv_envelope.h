@@ -51,6 +51,9 @@ struct ShaderResourceIds {
     u32 push_pointer;
     TextureObjectType sampled2;
     TextureObjectType sampled3;
+    u32 texel_coordinate;
+    u32 storage_rgba32f;
+    u32 storage_rgba8;
 };
 struct ShaderEntryIds {
     array<u32,2> workgroup_inputs;
@@ -360,6 +363,8 @@ struct TileStorage {
 
 struct TextureSampling {
     address bindings;
+    address offsets;
+    address used;
     cfn<TextureDeclaration,address,usize> declaration;
 };
 

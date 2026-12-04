@@ -810,6 +810,9 @@ pub struct TextureBinding {
     pub format: Option<crate::ast::TextureFormat>,
 }
 impl TextureBinding {
+    pub fn writable(&self) -> bool {
+        self.kind == TextureBindingKind::Storage2D
+    }
     pub fn dimension(&self) -> TextureDimension {
         match self.kind {
             TextureBindingKind::Sampled2D | TextureBindingKind::Storage2D => TextureDimension::D2,
@@ -1021,6 +1024,11 @@ pub enum InstKind {
     Raise(Reg),
     #[cfg(feature = "compiler")]
     Cleanup { slot:usize, body:Vec<Inst>, failure:Option<Box<crate::check::FailureScope>> },
+    TextureStore {
+        texture: TextureSource,
+        coordinate: [Reg; 2],
+        value: [Reg; 4],
+    },
 }
 #[derive(Clone, Debug)]
 pub enum RayResult {

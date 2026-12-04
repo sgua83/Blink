@@ -78,7 +78,7 @@ u32 align_uniform(u32 bytes, u32 alignment) on cpu {
     return (bytes + alignment - 1) & ~(alignment - 1);
 }
 
-extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 limit, address context,
+extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 texture_row_widths, u32 limit, address context,
     cfn<UniformField,address,usize> ensures memory(read) field,
     cfn<void,address,usize,u32> place) on cpu
     requires nonzero(field) requires nonzero(place) {
@@ -91,7 +91,7 @@ extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 limit, addr
         bytes = offset + value.size;
         index += 1u64;
     }
-    bytes = align_uniform(bytes, 4);
+    bytes = align_uniform(bytes, 4) + 4 * texture_row_widths;
     return DomainBytes(bytes, bytes > limit);
 }
 

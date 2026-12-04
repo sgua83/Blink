@@ -31,7 +31,7 @@ const u32 OP_LOAD=33;const u32 OP_STORE=34;const u32 OP_UNARY=35;const u32 OP_BI
 const u32 OP_INTEGER_DIVIDE=37;const u32 OP_CAST=38;const u32 OP_MATH=39;const u32 OP_SELECT_VALUE=40;
 const u32 OP_BRANCH=41;const u32 OP_LOOP_VALUE=42;const u32 OP_BREAK_VALUE=43;
 const u32 OP_CONTINUE_VALUE=44;const u32 OP_SCOPE=45;const u32 OP_EXIT_VALUE=46;
-const u32 OP_RAISE=47;const u32 OP_CLEANUP=48;
+const u32 OP_RAISE=47;const u32 OP_CLEANUP=48;const u32 OP_TEXTURE_STORE=49;
 
 
 struct Node { address data; u32 kind; };

@@ -281,7 +281,7 @@ impl TextureUsage {
     }
 }
 #[derive(Clone)]
-pub struct Texture<const D: usize = 2>(Rc<Image>, Rc<ImageView>);
+pub struct Texture<const D: usize = 2>(Rc<Image>, Rc<ImageView>, Option<NonZeroU32>);
 impl<const D: usize> Texture<D> {
     pub fn format(&self) -> crate::TextureFormat {
         self.0.format
@@ -350,7 +350,15 @@ impl Texture<2> {
         let operation = if started.failure == 9 { "vkCreateSampler" } else { "vkCreateImageView" };
         check(started.status, operation)?;
         let view = Rc::new(ImageView { storage: storage.clone(), sampling: started.sampling, range });
-        Ok(Self(self.0.clone(), view))
+        Ok(Self(self.0.clone(), view, None))
+    }
+
+    /// 单个可写 mip 的逻辑行宽按 texel 计，最多为本视图的物理宽度。
+    pub fn with_storage_row_width(&self, width: NonZeroU32) -> Result<Self> {
+        if width.get() > self.extent()[0] {
+            return Err(error("可写纹理的逻辑行宽超过物理 mip 宽度"));
+        }
+        Ok(Self(self.0.clone(), self.1.clone(), Some(width)))
     }
 }
 /// 提交输入保留原图像所有者；不同维度不会改变同一图像的身份。
@@ -380,6 +388,13 @@ impl TextureInput {
     pub(super) fn belongs_to(&self, inner: &Rc<Inner>) -> bool {
         Rc::ptr_eq(&self.view().storage.inner, inner)
     }
+    pub(super) fn storage_row_width(&self) -> u32 {
+        match self {
+            Self::D2(texture) => texture.2.map_or_else(|| texture.dimensions()[0], NonZeroU32::get),
+            Self::D3(texture) => texture.dimensions()[0],
+        }
+    }
+
     pub(super) fn can_bind_storage(&self) -> bool {
         let view = self.view();
         view.storage.usage == TextureUsage::SampledStorage && view.range.levels == 1
@@ -397,6 +412,13 @@ impl TextureInput {
             Self::D2(texture) => &texture.1,
             Self::D3(texture) => &texture.1,
         }
+    }
+    pub(super) fn overlaps_mips(&self, other: &Self) -> bool {
+        let first = self.view();
+        let second = other.view();
+        Rc::ptr_eq(&first.storage, &second.storage)
+            && first.range.base_mip < second.range.base_mip + second.range.levels
+            && second.range.base_mip < first.range.base_mip + first.range.levels
     }
     pub(super) fn sampling_view(&self) -> Rc<ImageView> {
         self.view().clone()
@@ -720,7 +742,7 @@ impl Device {
             },
             dependencies,
         )?;
-        Ok(Texture(Rc::new(Image { dimensions: sampled.dimensions, format: sampled.format, produced }), sampled.view))
+        Ok(Texture(Rc::new(Image { dimensions: sampled.dimensions, format: sampled.format, produced }), sampled.view, None))
     }
     /// 同步读回该纹理视图的 mip，返回独立 CPU 存储并恢复图像访问布局。
     pub fn download_texture(&self, source: &Texture) -> Result<crate::Texture2D> {

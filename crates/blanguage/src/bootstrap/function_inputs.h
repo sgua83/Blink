@@ -67,7 +67,7 @@ extern "C" TextureLength texture_length(u32 declared, u32 actual, u32 compare) o
 
 struct UniformField { u32 size; u32 alignment; };
 struct DomainBytes { u32 bytes; bool exceeded; };
-extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 limit, address context,
+extern "C" DomainBytes layout_uniforms(u32 buffers, usize count, u32 texture_row_widths, u32 limit, address context,
     cfn<UniformField,address,usize> ensures memory(read) field,
     cfn<void,address,usize,u32> place) on cpu
     requires nonzero(field) requires nonzero(place);

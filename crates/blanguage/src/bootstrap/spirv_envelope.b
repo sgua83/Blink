@@ -505,6 +505,10 @@ extern "C" bool shader_resources(ShaderResourceInput input, ShaderResourceHost h
         }
     }
 
+    let rgba32f = texture_types[2].object;
+    let rgba8 = texture_types[3].object;
+    let texel_coordinate = rgba32f != 0 || rgba8 != 0
+        ? define_type(out, TypeShape::Vector, word_type, 2) : 0;
     u32 acceleration = 0;
     u32 ray_pointer = 0;
     if (input.accelerations != 0u64) {
@@ -558,7 +562,7 @@ extern "C" bool shader_resources(ShaderResourceInput input, ShaderResourceHost h
     streams.next_id = out.next;
     streams.resource_ids = ShaderResourceIds(vec3, vec2, vec4, acceleration,
         ray_pointer, index_type, global, num_groups, words32, words64, bytes, shorts,
-        table_pointer, push, push_pointer, texture_types[0], texture_types[1]);
+        table_pointer, push, push_pointer, texture_types[0], texture_types[1], texel_coordinate, rgba32f, rgba8);
     return true;
 }
 
@@ -1750,14 +1754,15 @@ void clear_shader_constants(inout ShaderConstantPool pool) on cpu {
     pool = ShaderConstantPool(address(), 0u64, 0u64);
 }
 
-bool is_shader_constant(read ShaderConstantPool pool,u32 id) on cpu {
-    if (id == 0) { return false; }
+address shader_constant_by_id(read ShaderConstantPool pool, u32 id) on cpu {
+    if (id == 0) { return address(); }
     usize index = 0u64;
     while (index < pool.slots) {
-        if (unsafe_position<ConstantSlot>(constant_slot_at(pool.rows, index)).id == id) { return true; }
+        address row = constant_slot_at(pool.rows, index);
+        if (unsafe_position<ConstantSlot>(row).id == id) { return row; }
         index += 1u64;
     }
-    return false;
+    return address();
 }
 
 struct ReturnEdges { EmitStorage storage; usize used; };
@@ -2127,6 +2132,8 @@ BlockFlow emit_leaf(View value, StructuredHost host, BlockHost emit) on cpu
         return reject_shader_block(host.streams, ShaderFailure::CpuCall);
     } else if (kind == OP_TEXTURE_SAMPLE) {
         block_texture_sample(value, emit.ir.inspect(value.left), emit.values, emit.textures);
+    } else if (kind == OP_TEXTURE_STORE) {
+        block_texture_store(value, emit.ir.inspect(value.left), emit.values, emit.textures);
     } else if (kind <= OP_TEXTURE_FETCH) {
         return reject_shader_block(host.streams, ShaderFailure::CpuTexture);
     } else if (kind == OP_APPEND) {
@@ -2432,7 +2439,7 @@ void emit_tile_phases(u32 active, StructuredHost control, TilePhaseHost host, Bl
             if (slot.space == TilePrivateSpace::Local) { continue; }
             u32 value = block_register(emit.values.registers, slot.index);
             // Module constants dominate both paths. Only live SSA registers need a Phi for the inactive tail.
-            if (!is_shader_constant(unsafe_position<ShaderStreams>(stream.streams).constants, value)) {
+            if (shader_constant_by_id(unsafe_position<ShaderStreams>(stream.streams).constants, value) == address()) {
                 u32 result = shader_ids(control.streams, 1);
                 BuiltinScalar scalar = emit.values.scalar(stream.context, slot.index);
                 u32 type_id = shader_scalar_id(stream.streams, scalar);
@@ -2523,24 +2530,71 @@ u32 block_span_register(address registers, Span values, usize index) on cpu {
     return block_register(registers, unsafe_position<usize>(at));
 }
 
+TextureDeclaration use_texture(TextureSampling source, usize binding, address streams, u32 index_id) on cpu
+    requires nonzero(source.declaration) {
+    TextureDeclaration declaration = source.declaration(source.bindings, binding);
+    if (source.used != address()) {
+        usize first = unsafe_position<usize>(unsafe_address(address_bits(source.offsets) + binding * size_of<usize>()));
+        usize count = declaration.arrayed == 0 ? 1u64 : usize(declaration.length);
+        address index = shader_constant_by_id(unsafe_position<ShaderStreams>(streams).constants, index_id);
+        if (index != address()) {
+            first += usize(unsafe_position<ConstantSlot>(index).bits);
+            count = 1u64;
+        }
+        usize end = first + count;
+        while (first < end) {
+            unsafe_position<u8>(unsafe_address(address_bits(source.used) + first)) = u8(1);
+            first += 1u64;
+        }
+    }
+    return declaration;
+}
+
+void block_texture_store(View store, View texture, BlockValues values, TextureSampling bindings) on cpu
+    requires nonzero(bindings.declaration) {
+    address streams = values.scalars.streams;
+    ShaderResourceIds types = unsafe_position<ShaderStreams>(streams).resource_ids;
+    ShaderResourceTable resources = unsafe_position<ShaderStreams>(streams).resources;
+    let format = use_texture(bindings, texture.a, streams, 0).image_format;
+    let image_type = format == TextureImageFormat::Rgba32f ? types.storage_rgba32f : types.storage_rgba8;
+    let variable = block_register(resource_textures(resources), texture.a);
+    let image = shader_ids(streams, 3);
+    let coordinate = image + 1;
+    let texel = image + 2;
+    let body = shader_body_tail(streams, 20u64);
+    u64 at = words_three(body, 0u64, 61, image_type, image, variable);
+    at = words_four(body, at, 80, types.texel_coordinate, coordinate,
+        block_span_register(values.registers, store.first, 0u64),
+        block_span_register(values.registers, store.first, 1u64));
+    put(body, at, instruction(80, 7));
+    put(body, at + 1u64, types.vec4);
+    put(body, at + 2u64, texel);
+    for (component in 0..4) {
+        put(body, at + 3u64 + u64(component),
+            block_span_register(values.registers, store.second, u64(component)));
+    }
+    at = words_three(body, at + 7u64, 99, image, coordinate, texel);
+    finish_shader_body(streams, at);
+}
+
 void block_texture_sample(View sample, View texture, BlockValues values, TextureSampling bindings) on cpu
     requires nonzero(bindings.declaration) {
     ScalarHost stream = values.scalars;
     address registers = values.registers;
-    bool volume = bindings.declaration(bindings.bindings, texture.a).dimensions == 3;
+    bool arrayed = texture.second.count != 0u64;
+    u32 element = arrayed ? block_span_register(registers, texture.second, 0u64) : 0;
+    bool volume = use_texture(bindings, texture.a, stream.streams, element).dimensions == 3;
     ShaderResourceIds types = unsafe_position<ShaderStreams>(stream.streams).resource_ids;
     ShaderResourceTable resources = unsafe_position<ShaderStreams>(stream.streams).resources;
     TextureObjectType type = volume ? types.sampled3 : types.sampled2;
     u32 coordinate_type = volume ? types.vec3 : types.vec2;
     u32 variable = block_register(resource_textures(resources), texture.a);
-    bool arrayed = texture.second.count != 0u64;
     u32 sampled = shader_ids(stream.streams, arrayed ? 5 : 3);
     u32 pointer = variable;
     u64 at = 0u64;
     u64 annotated = 0u64;
     ScalarStreams words = reserve_scalar_words(stream.streams, 46u64, arrayed ? 9u64 : 0u64);
     if (arrayed) {
-        u32 element = block_span_register(registers, texture.second, 0u64);
         u32 index = sampled;
         pointer = sampled + 1;
         sampled += 2;
@@ -7451,7 +7505,7 @@ extern "C" KernelPreparation custom_kernel_preparation(EntryPass pass, u32 segme
 ShaderStreams begin_shader_emission() on cpu {
     ShaderWordStream empty = ShaderWordStream(address(), 0u64, 0u64);
     TextureObjectType sampled = TextureObjectType(0, 0);
-    ShaderResourceIds ids = ShaderResourceIds(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sampled, sampled);
+    ShaderResourceIds ids = ShaderResourceIds(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, sampled, sampled, 0, 0, 0);
     array<u32,SHADER_SCALAR_COUNT> types = array<u32,SHADER_SCALAR_COUNT>(0);
     return ShaderStreams(empty, empty, empty, ShaderLocals(address(), address(), 0u64), 1, 0,
         ShaderResourceTable(address(), 0u64, 0u64, 0u64), ids, array<u32,2>(0), 0,

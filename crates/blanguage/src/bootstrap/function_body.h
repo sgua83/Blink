@@ -181,10 +181,11 @@ enum AssignmentNeed:u32 {Type=0;Projection=1;Inspect=2;BaseType=3;ElementType=4;
 struct AssignmentStep {AssignmentCursor cursor;AssignmentNeed need;};
 extern "C" AssignmentStep assignment_step(AssignmentCursor cursor,AssignmentFacts facts) on cpu;
 extern "C" void reverse_projection(u64 count,address context,cfn<void,address,u64,u64> exchange) on cpu requires nonzero(exchange);
-struct ExpressionFacts {u32 kind;u32 atomic;u32 barrier;u32 present;};
-enum ExpressionNeed:u32 {Inspect=0;AtomicQuery=1;BarrierQuery=2;Atomic=3;Barrier=4;Cooperate=5;Evaluate=6;Drop=7;Complete=8;};
+enum StatementBuiltin:u32 {None=0;TileBarrier=1;TextureStore=2;};
+struct ExpressionFacts {u32 kind;u32 atomic;StatementBuiltin builtin;u32 present;};
+enum ExpressionNeed:u32 {Inspect=0;AtomicQuery=1;BuiltinQuery=2;Atomic=3;Barrier=4;Cooperate=5;Evaluate=6;Drop=7;Complete=8;TextureStore=9;};
 struct ExpressionStep {LocalCursor cursor;ExpressionNeed need;};
-extern "C" u32 statement_barrier(address bytes,u64 length) on cpu;
+extern "C" StatementBuiltin statement_builtin(address bytes,u64 length) on cpu;
 extern "C" ExpressionStep expression_step(LocalCursor cursor,ExpressionFacts facts) on cpu;
 
 struct JumpFacts {u32 local;u32 breaking;u32 iterator;};

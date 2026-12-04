@@ -623,7 +623,10 @@ async fn expand_domain(
         world.call(function_inputs::domain_parameters(world, d, parameters, bindings, &mut program, &mut env, entry)).await
     }?;
     let limit = world.worker.compiler().max_parameter_bytes();
-    let bytes = function_inputs::layout_uniforms(program.buffers.len() as u32, &mut program.uniforms, &mut env, limit);
+    let bytes = function_inputs::layout_uniforms(
+        program.buffers.len() as u32, program.writable_texture_count(),
+        &mut program.uniforms, &mut env, limit,
+    );
     if bytes.exceeded {
         return d.source.fail(input.span(), "B103", format!(
             "程序参数占 {} 字节，超过本次编译配置的 {} 字节参数上限；此处未查询实际设备能力", bytes.bytes, limit,

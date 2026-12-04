@@ -60,6 +60,12 @@ pub trait ProgramInterface {
     fn textures(&self) -> &[TextureBinding];
     fn uniforms(&self) -> &[Uniform];
     fn uniform_bytes(&self) -> u32;
+    fn writable_texture_count(&self) -> u32 {
+        self.textures().iter().filter(|texture| texture.writable()).count() as u32
+    }
+    fn texture_row_width_start(&self) -> u32 {
+        self.uniform_bytes() - 4 * self.writable_texture_count()
+    }
     fn prefix_requirements(&self) -> &[PrefixRelation];
     fn prefix_guarantees(&self) -> &[PrefixRelation];
     fn element_requirements(&self) -> &[ElementFact];
@@ -169,6 +175,9 @@ impl ProgramLayout {
     pub fn requirements(&self) -> DeviceRequirements {
         self.requirements
     }
+    pub fn has_writable_textures(&self) -> bool {
+        self.writable_texture_count() != 0
+    }
     pub fn texture_count(&self) -> usize {
         dataflow::texture_slots(&self.textures)
     }
@@ -212,6 +221,8 @@ pub struct ExecutionStage {
     pub inputs: BTreeSet<(usize, u32)>,
     pub tile_scope: bool,
     pub width: u32,
+    /// 该阶段实际着色器使用的展平纹理绑定位置。
+    pub texture_slots: Vec<usize>,
     /// GPU各入口静态Workgroup声明总字节的峰值，由发射者交出；CPU映像不分配Workgroup。
     pub shared_bytes: u64,
 }
@@ -253,6 +264,7 @@ impl ExecutionStage {
             tile_scope: tile_width.is_some(),
             width: tile_width.unwrap_or(Stage::DEFAULT_WORKGROUP_WIDTH),
             shared_bytes: 0,
+            texture_slots: Vec::new(),
         }
     }
 

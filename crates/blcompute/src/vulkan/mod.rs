@@ -1701,17 +1701,25 @@ impl GpuProgram {
         let c = &self.compiled;
         let location = |i| slots.location(i);
         let physical = |i| location(i).0;
-        if textures.len() != c.program.texture_count()
-            || textures.iter().any(|t| !t.belongs_to(&c.inner))
-            || textures.iter().zip(c.program.textures().iter().flat_map(|binding|
-                std::iter::repeat_n(binding, binding.elements() as usize)))
-                .any(|(texture, binding)| texture.dimension() != binding.dimension()
-                    || binding.format.is_some_and(|format| texture.format() != format)
-                    || (binding.kind == blanguage::ir::TextureBindingKind::Storage2D && !texture.can_bind_storage()))
-        {
-            return Err(error("纹理数量、维度、格式、用途或设备归属与程序不一致"));
+        if textures.len() != c.program.texture_count() {
+            return Err(error("纹理数量与程序不一致"));
         }
-        for texture in &textures {
+        let mut row_word = c.program.texture_row_width_start() as usize / 4;
+        let texture_bindings = c.program.textures().iter().flat_map(|binding| {
+            std::iter::repeat_n(binding, binding.elements() as usize)
+        });
+        for (texture, binding) in textures.iter().zip(texture_bindings) {
+            if !texture.belongs_to(&c.inner)
+                || texture.dimension() != binding.dimension()
+                || binding.format.is_some_and(|format| texture.format() != format)
+                || (binding.writable() && !texture.can_bind_storage())
+            {
+                return Err(error("纹理维度、格式、用途或设备归属与程序不一致"));
+            }
+            if binding.writable() {
+                uniforms[row_word] = texture.storage_row_width();
+                row_word += 1;
+            }
             dependencies.insert(texture.produced());
         }
         let data = DatasetProjection {
@@ -1783,6 +1791,13 @@ impl GpuProgram {
         // Each Count word and workgroup width owns one ordinary Map record.
         // The bool describes whether the current step already prepares it.
         let mut map_arguments = BTreeMap::<(usize, u64, u32), (usize, bool)>::new();
+        let mut writable_image_slots = Vec::new();
+        if c.program.has_writable_textures() {
+            for binding in c.program.textures() {
+                let writes = binding.kind == blanguage::ir::TextureBindingKind::Storage2D;
+                writable_image_slots.extend(std::iter::repeat_n(writes, binding.elements() as usize));
+            }
+        }
         let stage_count = c.program.stages().len();
         let query_count = if self.capture_timestamps {
             u32::try_from(stage_count as u64 * 2 * steps.get() as u64)?
@@ -1802,6 +1817,13 @@ impl GpuProgram {
             let count = data[stage.domain].count;
             if !stage_has_work(stage, count) {
                 continue;
+            }
+            let overlaps = stage.texture_slots.iter().copied().filter(|&slot| writable_image_slots[slot])
+                .any(|output| stage.texture_slots.iter().copied().any(|slot| {
+                    slot != output && textures[output].overlaps_mips(&textures[slot])
+                }));
+            if overlaps {
+                return Err(error("同一 GPU 阶段中有写入的纹理绑定覆盖同一图像 mip"));
             }
             let map_prefix = stage.prefix.filter(|_| {
                 stage.selection.is_none() && matches!(stage.operation, blanguage::ir::Operation::Map)
@@ -1971,6 +1993,8 @@ impl GpuProgram {
             return Ok(GpuCompletion { execution, queries: None });
         }
         let mut commands = Commands::new(c.inner.clone())?;
+        let mut pending_image_reads = BTreeSet::new();
+        let mut pending_image_writes = BTreeSet::new();
         let mut accesses: Vec<_> = data.owners.iter().map(|dataset| BindingAccess {
             producer: dataset.borrow().producer,
             pending_read: false,
@@ -2100,7 +2124,12 @@ impl GpuProgram {
                         .writes
                         .iter()
                         .any(|&b| accesses[physical(b)].pending_read);
-                    if write_hazard || war || resource_stage != 0 {
+                    let image_hazard = stage.texture_slots.iter().any(|&slot| {
+                        let overlaps = |&other: &usize| textures[slot].overlaps_mips(&textures[other]);
+                        pending_image_writes.iter().any(overlaps)
+                            || (writable_image_slots[slot] && pending_image_reads.iter().any(overlaps))
+                    });
+                    if write_hazard || war || image_hazard || resource_stage != 0 {
                         let mut src = resource_stage | if war { 0x800 } else { 0 };
                         let mut access = resource_access | if war { 0x20 } else { 0 };
                         for binding in &mut accesses {
@@ -2110,6 +2139,16 @@ impl GpuProgram {
                             }
                             binding.pending_read = false;
                             binding.pending_write = false;
+                        }
+                        if !pending_image_reads.is_empty() {
+                            src |= 0x800;
+                            access |= 0x20;
+                            pending_image_reads.clear();
+                        }
+                        if !pending_image_writes.is_empty() {
+                            src |= 0x800;
+                            access |= 0x40;
+                            pending_image_writes.clear();
                         }
                         commands.barrier(src, 0x800, access, 0x60);
                         resource_stage = 0;
@@ -2382,6 +2421,13 @@ impl GpuProgram {
                         let binding = &mut accesses[physical(b)];
                         binding.pending_write = true;
                         binding.producer = Usage::Compute;
+                    }
+                    for &slot in &stage.texture_slots {
+                        if writable_image_slots[slot] {
+                            pending_image_writes.insert(slot);
+                        } else {
+                            pending_image_reads.insert(slot);
+                        }
                     }
                 }
             }

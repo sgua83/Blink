@@ -94,6 +94,9 @@ extern "C" u32 visit_instruction(View value,Host host,address context,cfn<u32,ad
  else if(kind==OP_TEXTURE_SAMPLE||kind==OP_TEXTURE_FETCH){
   continued=visit_span(value.second,context,visit);
   if(continued!=0){continued=visit(context,value.a);}
+ }else if(kind==OP_TEXTURE_STORE){
+  continued=visit_span(value.first,context,visit);
+  if(continued!=0){continued=visit_span(value.second,context,visit);}
  }else if(kind==OP_TEXTURE_READ){
   continued=visit_span(value.first,context,visit);
   if(continued!=0){continued=visit(context,value.b);}
@@ -147,7 +150,7 @@ extern "C" u32 visit_instruction(View value,Host host,address context,cfn<u32,ad
  }else if(kind==OP_BRANCH||kind==OP_LOOP_VALUE){continued=visit(context,value.a);}
  if(continued!=0&&(kind==OP_TEXTURE_BINDING_ADDRESS||kind==OP_TEXTURE_SAMPLE||kind==OP_TEXTURE_FETCH
     ||kind==OP_TEXTURE_SIZE||kind==OP_TEXTURE_LEVELS||kind==OP_TEXTURE_ADDRESS
-    ||kind==OP_TEXTURE_FORMAT||kind==OP_TEXTURE_READ)){
+    ||kind==OP_TEXTURE_FORMAT||kind==OP_TEXTURE_READ||kind==OP_TEXTURE_STORE)){
   View texture=host.inspect(value.left);continued=visit_span(texture.first,context,visit);
   if(continued!=0){continued=visit_span(texture.second,context,visit);}
  }

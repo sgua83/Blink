@@ -285,13 +285,16 @@ extern "C" ReadStatus resource_read_native_image(address context,ResourceNativeI
  return ReadStatus::Success;
 }
 
-extern "C" void resource_write_gpu_image(address output,ResourceGpuImageFields fields,ResourceGpuImageWriter host) on cpu requires nonzero(host.plan) requires nonzero(host.stages) {
+extern "C" void resource_write_gpu_image(address output,ResourceGpuImageFields fields,ResourceGpuImageWriter host) on cpu requires nonzero(host.plan) requires nonzero(host.stages)
+ requires nonzero(host.writable_textures) requires nonzero(host.texture_slots) {
  host.plan(fields.plan,output);
  host.stages(fields.stages,output);
+ if(host.writable_textures(fields.plan)!=0){host.texture_slots(fields.plan,output);}
 }
 
-extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFields fields,ResourceGpuImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages) {
+extern "C" ReadStatus resource_read_gpu_image(address context,ResourceGpuImageFields fields,ResourceGpuImageReader host) on cpu requires nonzero(host.plan) requires nonzero(host.stages)
+ requires nonzero(host.writable_textures) requires nonzero(host.texture_slots) {
  ReadStatus s0=host.plan(context,fields.plan);if(s0!=ReadStatus::Success){return s0;}
  ReadStatus s1=host.stages(context,fields.stages);if(s1!=ReadStatus::Success){return s1;}
- return ReadStatus::Success;
+ return host.writable_textures(fields.plan)==0 ? ReadStatus::Success : host.texture_slots(context,fields.plan);
 }

@@ -191,34 +191,41 @@ bool pipeline_cross(PipelineAccess left,PipelineAccess right) on cpu {
  }
  return false;
 }
-bool pipeline_ordered(Span code,Host host) on cpu requires nonzero(host.inspect) {
+struct StageOrder { bool known; bool ordered; bool texture_read; bool texture_write; };
+
+StageOrder pipeline_order(Span code,Host host) on cpu requires nonzero(host.inspect) {
+ StageOrder order=StageOrder(true,false,false,false);
  usize index=0u64;
  while(index<code.count){
   View value=host.inspect(node_at(code,index,N_INSTRUCTION));u32 kind=value.tag;
   if(kind==OP_APPEND||kind==OP_SUBGROUP||kind==OP_PRINT||kind==OP_INVOKE
      ||kind==OP_TILE_LENGTH||kind==OP_TILE_LANE||kind==OP_TILE_PUBLISH||kind==OP_TILE_BARRIER
-     ||kind==OP_TILE_COLLECTIVE||kind==OP_TILE_LOAD){return true;}
+     ||kind==OP_TILE_COLLECTIVE||kind==OP_TILE_LOAD){return StageOrder(true,true,false,false);}
   if(kind==OP_LOAD_INDEXED||kind==OP_ATOMIC){
-   View source=host.inspect(value.left);if(source.tag==3){return true;}
+   View source=host.inspect(value.left);
+   if(source.tag==3){return StageOrder(true,true,false,false);}
   }
+  if(kind==OP_TEXTURE_SAMPLE){order.texture_read=true;}
+  if(kind==OP_TEXTURE_STORE){order.texture_write=true;}
   if(kind==OP_SCOPE||kind==OP_BRANCH||kind==OP_LOOP_VALUE){
-   if(pipeline_ordered(value.first,host)||pipeline_ordered(value.second,host)){return true;}
+   let first=pipeline_order(value.first,host);
+   let second=pipeline_order(value.second,host);
+   if(first.ordered||second.ordered){return StageOrder(true,true,false,false);}
+   order.texture_read=order.texture_read||first.texture_read||second.texture_read;
+   order.texture_write=order.texture_write||first.texture_write||second.texture_write;
   }
   index+=1u64;
  }
- return false;
+ return order;
 }
+
 bool pipeline_same_field(PipelineField left,PipelineField right) on cpu {
  return left.present==right.present&&left.binding==right.binding&&left.word==right.word;
-}
-enum StageOrder:u32 { Unknown=0; Unordered=1; Ordered=2; };
-StageOrder pipeline_order(Span code,Host host) on cpu requires nonzero(host.inspect) {
- return pipeline_ordered(code,host) ? StageOrder::Ordered : StageOrder::Unordered;
 }
 bool pipeline_fusible(address previous,address current,inout StageOrder previous_order,
  inout StageOrder current_order,PipelineFusion host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.access) {
- if(previous_order==StageOrder::Ordered){return false;}
+ if(previous_order.ordered){return false;}
  View left_ir=host.ir.inspect(Node(previous,N_STAGE));
  if(host.ir.inspect(left_ir.left).tag!=0){return false;}
  View right_ir=host.ir.inspect(Node(current,N_STAGE));
@@ -228,12 +235,15 @@ bool pipeline_fusible(address previous,address current,inout StageOrder previous
  if(left.domain!=right.domain||right.boundary!=0
     ||!pipeline_same_field(left.prefix,right.prefix)||!pipeline_same_field(left.selection,right.selection)
     ||pipeline_cross(left,right)){return false;}
- if(previous_order==StageOrder::Unknown){
+ if(!previous_order.known){
   previous_order=pipeline_order(left_ir.first,host.ir);
-  if(previous_order==StageOrder::Ordered){return false;}
+  if(previous_order.ordered){return false;}
  }
  current_order=pipeline_order(right_ir.first,host.ir);
- return current_order==StageOrder::Unordered;
+ // Distinct shader bindings can name overlapping views of the same image.
+ return !current_order.ordered
+     &&!(previous_order.texture_write&&(current_order.texture_read||current_order.texture_write))
+     &&!(previous_order.texture_read&&current_order.texture_write);
 }
 usize pipeline_fuse(usize count,u32 record,PipelineFusion host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.at) requires nonzero(host.access)
@@ -243,10 +253,10 @@ usize pipeline_fuse(usize count,u32 record,PipelineFusion host) on cpu
  usize index=0u64;
  usize kept=0u64;
  usize last_join=0u64;
- StageOrder previous_order=StageOrder::Unknown;
+ StageOrder previous_order=StageOrder(false,false,false,false);
  while(index<count){
   bool merged=false;
-  StageOrder current_order=StageOrder::Unknown;
+  StageOrder current_order=StageOrder(false,false,false,false);
   if(kept!=0u64){
    usize target=kept-1u64;
    address previous=host.at(host.context,target);
@@ -258,7 +268,8 @@ usize pipeline_fuse(usize count,u32 record,PipelineFusion host) on cpu
     rewrite_offsets(layout.code,host.rewrite,offsets);
     host.retain(previous,current);
     host.commit(host.context,target,index,offsets.locals);
-    // The fused body consists only of the two bodies already classified as unordered.
+    previous_order.texture_read=previous_order.texture_read||current_order.texture_read;
+    previous_order.texture_write=previous_order.texture_write||current_order.texture_write;
     if(record!=0&&last_join!=kept){
      host.joined(host.context,target);
      last_join=kept;

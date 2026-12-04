@@ -193,6 +193,7 @@ unsafe extern "C" {
     fn native_layout_uniforms(
         buffers: u32,
         count: usize,
+        texture_row_widths: u32,
         limit: u32,
         context: *mut std::ffi::c_void,
         field: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> UniformField,
@@ -225,6 +226,7 @@ unsafe extern "C" fn place_uniform(context: *mut std::ffi::c_void, index: usize,
 
 pub(super) fn layout_uniforms(
     buffers: u32,
+    texture_row_widths: u32,
     uniforms: &mut [Uniform],
     roots: &mut BTreeMap<String, Root>,
     limit: u32,
@@ -232,7 +234,7 @@ pub(super) fn layout_uniforms(
     let count = uniforms.len();
     let mut layout = UniformLayout { uniforms, roots };
     unsafe {
-        native_layout_uniforms(buffers, count, limit, std::ptr::from_mut(&mut layout).cast(), uniform_field, place_uniform)
+        native_layout_uniforms(buffers, count, texture_row_widths, limit, std::ptr::from_mut(&mut layout).cast(), uniform_field, place_uniform)
     }
 }
 

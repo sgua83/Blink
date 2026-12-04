@@ -567,6 +567,12 @@ fn instruction(value: &Inst) -> View {
             view.tag = 7; view.first = Span::slice(result); view.second = Span::slice(coordinate);
             view.a = *level; view.left = Node::of(texture, Kind::Texture);
         }
+        InstKind::TextureStore { texture, coordinate, value } => {
+            view.tag = 49;
+            view.left = Node::of(texture, Kind::Texture);
+            view.first = Span::slice(coordinate);
+            view.second = Span::slice(value);
+        }
         InstKind::LoadIndexed { dst, source, offset, word } => {
             view.tag = 8; view.a = *dst; view.b = *offset; view.c = *word as usize; view.left = Node::of(source, Kind::Indexed);
         }

@@ -144,6 +144,8 @@ unsafe extern "C" fn value_binary(op: *const BinaryOp) -> ScalarBinaryOp {
 #[repr(C)]
 struct TextureSampling {
     bindings: *const std::ffi::c_void,
+    offsets: *const usize,
+    used: *mut u8,
     declaration: unsafe extern "C" fn(*const std::ffi::c_void, usize) -> TextureDeclaration,
 }
 
@@ -240,7 +242,7 @@ pub fn emit_pass(
     };
     let pass = unsafe { shader_pass(kind, parameter, word) };
     let reduction = prepare_reduction(stage, pass);
-    emit_shader(program, stage, pass, &inputs, &layout, features, reduction.as_ref(), None, true)
+    emit_shader(program, stage, pass, &inputs, &layout, features, reduction.as_ref(), None, true, &[], &mut [])
         .map(|(words, _)| words)
 }
 fn shader_stage_inputs(
@@ -495,6 +497,7 @@ fn emit_shader(
     inputs: &crate::ir::dataflow::InputFragments, layout: &PlacedTiles,
     program_features: ProgramShaderFeatures, reduction: Option<&PreparedReduction<'_>>,
     shared_original_facts: Option<&ShaderStageFacts>, publishes_summary: bool,
+    texture_offsets: &[usize], used_textures: &mut [u8],
 ) -> Result<(Vec<u32>, u64), &'static str> {
     let numeric_pass = request.numeric != 0;
     let local_facts;
@@ -625,6 +628,8 @@ fn emit_shader(
         },
         textures: TextureSampling {
             bindings: program.textures.as_ptr().cast(),
+            offsets: texture_offsets.as_ptr(),
+            used: if used_textures.is_empty() { std::ptr::null_mut() } else { used_textures.as_mut_ptr() },
             declaration: texture_declaration,
         },
         scalar: value_scalar,

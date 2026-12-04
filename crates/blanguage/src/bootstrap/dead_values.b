@@ -131,7 +131,8 @@ u32 scope_observation(View value,address after,DceHost host) on cpu requires non
     if(kind==OP_STORE_LOCAL_INDEXED){return u32(dce_any_local(after,value.a,value.b));}
     if(kind==OP_LOOP_VALUE||kind==OP_STORE_INDEXED||kind==OP_STORE
         ||kind==OP_ATOMIC||kind==OP_APPEND||kind==OP_PRINT||kind==OP_INVOKE
-        ||kind==OP_TILE_PUBLISH||kind==OP_TILE_COLLECTIVE||kind==OP_TILE_BARRIER){return 1;}
+        ||kind==OP_TILE_PUBLISH||kind==OP_TILE_COLLECTIVE||kind==OP_TILE_BARRIER
+        ||kind==OP_TEXTURE_STORE){return 1;}
     return dce_results(value,after,host).needed;
 }
 

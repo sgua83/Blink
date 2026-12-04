@@ -148,6 +148,16 @@ pub(crate) fn compile_stage(
         shape, prefix: u32::from(stage.prefix.is_some()), root_add: u32::from(root_add),
         keys, prefix_binding, prefix_word, workgroup_width: layout.workgroup_width(),
     };
+    let mut texture_offsets = Vec::new();
+    let mut used_textures = Vec::new();
+    if program.textures.iter().any(|binding| binding.kind == TextureBindingKind::Storage2D) {
+        let mut slots = 0;
+        for texture in &program.textures {
+            texture_offsets.push(slots);
+            slots += texture.elements() as usize;
+        }
+        used_textures.resize(slots, 0);
+    }
     let mut original_facts = None;
     let mut main_kernel = None;
     let mut tail_kernel = None;
@@ -185,9 +195,12 @@ pub(crate) fn compile_stage(
             }));
         emit_shader(
             program, stage, pass, &inputs, &tile_layout, features, kernel, facts,
-            request.flags & SUMMARY != 0,
+            request.flags & SUMMARY != 0, &texture_offsets, &mut used_textures,
         )
     })?;
     layout.shared_bytes = shared_bytes;
+    layout.texture_slots.extend(used_textures.into_iter().enumerate().filter_map(|(slot, used)| {
+        (used != 0).then_some(slot)
+    }));
     Ok((layout, code))
 }

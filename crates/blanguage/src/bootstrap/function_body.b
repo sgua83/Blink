@@ -986,12 +986,20 @@ extern "C" AssignmentStep assignment_step(AssignmentCursor cursor,AssignmentFact
 extern "C" void reverse_projection(u64 count,address context,cfn<void,address,u64,u64> exchange) on cpu requires nonzero(exchange) {
  u64 index=0u64;while(index<count/2u64){exchange(context,index,count-1u64-index);index+=1u64;}
 }
-extern "C" u32 statement_barrier(address bytes,u64 length) on cpu {return local_spelling(bytes,length,"tile_barrier") ? 1 : 0;}
+extern "C" StatementBuiltin statement_builtin(address bytes,u64 length) on cpu {
+ if(local_spelling(bytes,length,"tile_barrier")){return StatementBuiltin::TileBarrier;}
+ if(local_spelling(bytes,length,"texture_store")){return StatementBuiltin::TextureStore;}
+ return StatementBuiltin::None;
+}
 extern "C" ExpressionStep expression_step(LocalCursor cursor,ExpressionFacts facts) on cpu {
  LocalCursor c=cursor;if(c.phase==0){c.phase=1;return ExpressionStep(c,ExpressionNeed::Inspect);}
  if(c.phase==1){if(facts.kind==1){c.phase=2;return ExpressionStep(c,ExpressionNeed::AtomicQuery);}if(facts.kind==2){return ExpressionStep(c,ExpressionNeed::Cooperate);}c.phase=4;return ExpressionStep(c,ExpressionNeed::Evaluate);}
- if(c.phase==2){if(facts.atomic!=0){return ExpressionStep(c,ExpressionNeed::Atomic);}c.phase=3;return ExpressionStep(c,ExpressionNeed::BarrierQuery);}
- if(c.phase==3){if(facts.barrier!=0){return ExpressionStep(c,ExpressionNeed::Barrier);}c.phase=4;return ExpressionStep(c,ExpressionNeed::Evaluate);}
+ if(c.phase==2){if(facts.atomic!=0){return ExpressionStep(c,ExpressionNeed::Atomic);}c.phase=3;return ExpressionStep(c,ExpressionNeed::BuiltinQuery);}
+ if(c.phase==3){
+  if(facts.builtin==StatementBuiltin::TileBarrier){return ExpressionStep(c,ExpressionNeed::Barrier);}
+  if(facts.builtin==StatementBuiltin::TextureStore){return ExpressionStep(c,ExpressionNeed::TextureStore);}
+  c.phase=4;return ExpressionStep(c,ExpressionNeed::Evaluate);
+ }
  return ExpressionStep(c,facts.present!=0 ? ExpressionNeed::Drop : ExpressionNeed::Complete);
 }
 

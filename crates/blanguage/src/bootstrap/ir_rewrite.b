@@ -249,7 +249,7 @@ void rewrite_inputs(RewriteView value,RewriteHost host,RewriteInputMap mapping) 
  u32 kind=value.tag;
  if(kind==OP_TEXTURE_BINDING_ADDRESS||kind==OP_TEXTURE_SAMPLE||kind==OP_TEXTURE_FETCH
     ||kind==OP_TEXTURE_SIZE||kind==OP_TEXTURE_LEVELS||kind==OP_TEXTURE_ADDRESS
-    ||kind==OP_TEXTURE_FORMAT||kind==OP_TEXTURE_READ){
+    ||kind==OP_TEXTURE_FORMAT||kind==OP_TEXTURE_READ||kind==OP_TEXTURE_STORE){
   RewriteView texture=host.inspect(value.left);
   rewrite_optional(texture.a,mapping.context,mapping.reg);rewrite_optional(texture.b,mapping.context,mapping.reg);
  }
@@ -272,6 +272,9 @@ void rewrite_inputs(RewriteView value,RewriteHost host,RewriteInputMap mapping) 
   if(divisor.tag==1){rewrite_word(divisor.a,mapping.context,mapping.reg);}
  }else if(kind==OP_TEXTURE_SAMPLE||kind==OP_TEXTURE_FETCH){
   rewrite_words(value.second,mapping.context,mapping.reg);rewrite_word(value.a,mapping.context,mapping.reg);
+ }else if(kind==OP_TEXTURE_STORE){
+  rewrite_words(value.first,mapping.context,mapping.reg);
+  rewrite_words(value.second,mapping.context,mapping.reg);
  }else if(kind==OP_TEXTURE_READ){
   rewrite_words(value.first,mapping.context,mapping.reg);rewrite_word(value.b,mapping.context,mapping.reg);
  }else if(kind==OP_TEXTURE_SIZE){rewrite_word(value.a,mapping.context,mapping.reg);}

@@ -197,6 +197,12 @@ fn instruction(value: &mut Inst) -> View {
         InstKind::TextureFormat { dst, texture } => { v.tag=5; v.a=dst; v.left=Node::of(texture,Kind::Texture); }
         InstKind::TextureRead { dst, texture, coordinate, level, .. } => { v.tag=6; v.a=dst; v.b=level; v.first=Span::slice(coordinate); v.left=Node::of(texture,Kind::Texture); }
         InstKind::TextureFetch { result, texture, coordinate, level } => { v.tag=7; v.first=Span::slice(result); v.second=Span::slice(coordinate); v.a=level; v.left=Node::of(texture,Kind::Texture); }
+        InstKind::TextureStore { texture, coordinate, value } => {
+            v.tag = 49;
+            v.left = Node::of(texture, Kind::Texture);
+            v.first = Span::slice(coordinate);
+            v.second = Span::slice(value);
+        }
         InstKind::LoadIndexed { dst, source, offset, .. } => { v.tag=8; v.a=dst; v.b=offset; v.left=Node::of(source,Kind::Indexed); }
         InstKind::StoreIndexed { source, offset, value, .. } => { v.tag=9; v.a=offset; v.b=value; v.left=Node::of(source,Kind::Indexed); }
         InstKind::Atomic(a) => { v.tag=10; v.a=optional(&mut a.result); v.b=optional(&mut a.offset); v.left=Node::of(&mut a.target,Kind::Indexed); v.right=Node::of(&mut a.op,Kind::AtomicOp); }

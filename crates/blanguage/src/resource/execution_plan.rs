@@ -98,7 +98,7 @@ projected_record!(Selection,"codec.resource_plan::resource_write_selection","cod
     word: u32,
 });
 
-projected_record!(ExecutionStage,"codec.resource_plan::resource_write_execution_stage","codec.resource_plan::resource_read_execution_stage", {
+projected_record!(@ [],ExecutionStage,"codec.resource_plan::resource_write_execution_stage","codec.resource_plan::resource_read_execution_stage", {
     domain: usize,
     prefix: Option<PrefixCount>,
     selection: Option<Selection>,
@@ -112,7 +112,7 @@ projected_record!(ExecutionStage,"codec.resource_plan::resource_write_execution_
     tile_scope: bool,
     width: u32,
     shared_bytes: u64,
-});
+},{ texture_slots: Vec::new() });
 
 projected_record!(ExecutionPlan,"codec.resource_plan::resource_write_execution_plan","codec.resource_plan::resource_read_execution_plan", {
     interface: ProgramLayout,

@@ -1202,11 +1202,32 @@ const _: () = {
     struct Writer {
         plan: Write,
         stages: Write,
+        writable_textures: unsafe extern "C" fn(Slot) -> u32,
+        texture_slots: Write,
     }
     #[repr(C)]
     struct Reader {
         plan: Read,
         stages: Read,
+        writable_textures: unsafe extern "C" fn(Slot) -> u32,
+        texture_slots: Read,
+    }
+    unsafe extern "C" fn writable_textures(plan: Slot) -> u32 {
+        u32::from(unsafe { &*plan.cast::<ExecutionPlan>() }.has_writable_textures())
+    }
+    unsafe extern "C" fn write_texture_slots(plan: contracts::Address, output: Slot) {
+        for stage in unsafe { &*plan.cast::<ExecutionPlan>() }.stages() {
+            unsafe { stage.texture_slots.write(output) };
+        }
+    }
+    unsafe extern "C" fn read_texture_slots(context: Slot, plan: Slot) -> ReadStatus {
+        for stage in &mut unsafe { &mut *plan.cast::<ExecutionPlan>() }.stages {
+            let status = unsafe { Native::read(context, &mut stage.texture_slots) };
+            if status != ReadStatus::Success {
+                return status;
+            }
+        }
+        ReadStatus::Success
     }
     unsafe extern "C" {
         #[link_name = "codec.resource_image::resource_write_gpu_image"]
@@ -1230,6 +1251,8 @@ const _: () = {
                     Writer {
                         plan: contracts::write_value::<ExecutionPlan>,
                         stages: contracts::write_slice_value::<spirv::StageCode>,
+                        writable_textures,
+                        texture_slots: write_texture_slots,
                     },
                 )
             }
@@ -1247,6 +1270,8 @@ const _: () = {
                     Reader {
                         plan: contracts::read_value::<ExecutionPlan>,
                         stages: contracts::read_value::<Vec<spirv::StageCode>>,
+                        writable_textures,
+                        texture_slots: read_texture_slots,
                     },
                 )
             };
