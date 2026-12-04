@@ -31,7 +31,7 @@ impl Code {
 struct SortPass {
     entry: *mut c_void,
     buffers: *const BufferAddress,
-    plan: work::RangePlan,
+    plan: RangePlan,
     parameters: *const u32,
     parameter_slot: usize,
     parameter_words: usize,
@@ -79,7 +79,6 @@ unsafe extern "C" fn execute_pass(context: *mut c_void, pass: SortPass) -> u32 {
         range_parameters: pass.parameters,
         range_parameter_words: pass.parameter_words,
         stage: context.stage,
-        timing: None,
     };
     match context.host.execute(&mut work, context.errors, context.timings) {
         Ok(()) => 0,

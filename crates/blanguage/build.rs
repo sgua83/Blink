@@ -125,6 +125,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         jobs.push(compile(name, &format!("../../{source}.b"), "../../library", object(name)));
     }
     let native_rows = jobs.iter().position(|job| job.name == "native_rows").unwrap();
+    let cpu_time = jobs.iter().position(|job| job.name == "cpu_time").unwrap();
+    jobs.iter_mut().find(|job| job.name == "cpu_work").unwrap().inputs.push(cpu_time);
     for job in &mut jobs {
         if matches!(job.name, "cpu_image" | "gpu_dependencies" | "vulkan_buffers" | "vulkan_descriptors" | "vulkan_pipelines") {
             job.inputs.push(native_rows);

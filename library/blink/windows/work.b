@@ -1,4 +1,5 @@
 module blink.windows.work;
+import blink.windows.time;
 
 extern "C" handle CreateThreadpoolWork(cfn<void,address,address,address> callback,
     address context, address environment) on cpu requires nonzero(callback) from "KERNEL32.dll";
@@ -110,6 +111,44 @@ address offset_at(address start, u64 bytes) on cpu {
     return unsafe_address(address_bits(start) + bytes);
 }
 
+address frame_words(address uniforms,usize offset) on cpu {
+    return offset_at(uniforms,offset*size_of<u32>());
+}
+
+void bind_range_frame(address words,address frame) on cpu {
+    let bits = address_bits(frame);
+    unsafe_position<u32>(words) = u32(bits);
+    unsafe_position<u32>(offset_at(words,4u64)) = u32(bits>>32);
+}
+
+address invoke_range(RangeInvocation invocation) on cpu
+    requires nonzero(invocation.call.entry) requires nonzero(invocation.publish) {
+    let call = invocation.call;
+    if (invocation.timing == address()) {
+        return call.entry(call.buffers,call.uniforms,u64(call.end),u64(call.begin),call.output);
+    }
+    let sample = observe_cpu_range(call);
+    invocation.publish(invocation.timing,sample,call.begin,call.end);
+    return sample.result;
+}
+
+extern "C" address invoke_range_with_frame(RangeInvocation invocation,address frame) on cpu
+    requires nonzero(invocation.call.entry) requires nonzero(invocation.publish) {
+    bind_range_frame(frame_words(invocation.call.uniforms,invocation.frame_offset),frame);
+    return invoke_range(invocation);
+}
+
+address dispatch_range(CpuRangeCall call,RangeContext context,usize range) on cpu
+    requires nonzero(call.entry) requires nonzero(context.publish) {
+    let timing = context.timings == address() ? address()
+        : offset_at(context.timings,range*context.timing_stride);
+    let invocation = RangeInvocation(call,context.frame_offset,timing,context.publish);
+    if (context.with_frame != cfn<address,address,RangeInvocation>()) {
+        return context.with_frame(context.frame,invocation);
+    }
+    return invoke_range(invocation);
+}
+
 void skip_ranges(RangeInput input, u64 first, address cursor, address memory_failures) on cpu {
     atomic_add(unsafe_position<atomic<u64>>(memory_failures), 1u64, relaxed);
     u64 range = first;
@@ -120,7 +159,7 @@ void skip_ranges(RangeInput input, u64 first, address cursor, address memory_fai
 }
 
 void execute_worker(RangeInput input, address cursor, address memory_failures) on cpu
-    requires nonzero(input.entry) {
+    requires nonzero(input.entry) requires nonzero(input.context.publish) {
     u64 range = atomic_add(unsafe_position<atomic<u64>>(cursor),1u64,relaxed);
     if (range >= input.plan.ranges) { return; }
 
@@ -159,12 +198,7 @@ void execute_worker(RangeInput input, address cursor, address memory_failures) o
         u64 end = min(begin + input.plan.grain, input.plan.count);
         address output = input.result_words == 0u64 ? address()
             : offset_at(input.partials, range * input.result_words * 4u64);
-        address failure = address();
-        if (input.observed_entry != cfn<address,address,address,address,u32,u32,address,u64>()) {
-            failure = input.observed_entry(input.context, buffers, uniforms, u32(end), u32(begin), output, range);
-        } else {
-            failure = input.entry(buffers, uniforms, u32(end), u32(begin), output);
-        }
+        let failure = dispatch_range(CpuRangeCall(input.entry,buffers,uniforms,u32(begin),u32(end),output),input.context,range);
         unsafe_position<address>(offset_at(input.errors, range * 8u64)) = failure;
         range = atomic_add(unsafe_position<atomic<u64>>(cursor),1u64,relaxed);
     }
@@ -173,7 +207,8 @@ void execute_worker(RangeInput input, address cursor, address memory_failures) o
 
 extern "C" void range_callback(address instance, address context, address work) on cpu {
     RangeInput input = unsafe_position<RangeState>(context).input;
-    if (input.entry != cfn<address,address,address,u32,u32,address>()) {
+    if (input.entry != cfn<address,address,address,u64,u64,address>()
+        && input.context.publish != cfn<void,address,CpuRangeSample,u32,u32>()) {
         address cursor = address_of(unsafe_position<RangeState>(context).cursor);
         address memory_failures = address_of(unsafe_position<RangeState>(context).memory_failures);
         execute_worker(input, cursor, memory_failures);
@@ -181,7 +216,7 @@ extern "C" void range_callback(address instance, address context, address work) 
 }
 
 extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
-    requires nonzero(input.entry) {
+    requires nonzero(input.entry) requires nonzero(input.context.publish) {
     if (input.plan.ranges == 0u64) { return RangeCompletion(0, 1); }
     RangeState state = RangeState(input,0u64,0u64);
     CreatedWork work = open_work(c_function(range_callback), address_of(state));
@@ -198,7 +233,8 @@ extern "C" RangeCompletion run_ranges(RangeInput input) on cpu
 }
 
 extern "C" RangeRunResult run_and_collect_ranges(RangeInput input,RangeErrorOwner owner) on cpu
-    requires nonzero(input.entry) requires nonzero(owner.join) requires nonzero(owner.release) {
+    requires nonzero(input.entry) requires nonzero(input.context.publish)
+    requires nonzero(owner.join) requires nonzero(owner.release) {
     let completion = run_ranges(input);
     if (completion.joined == 0) { return RangeRunResult(address(),completion.error,1); }
 
@@ -226,28 +262,23 @@ void swap_range_buffer(address buffers,address replacements,usize index) on cpu 
     unsafe_position<BufferReplacement>(row).slot = saved;
 }
 
-extern "C" void bind_range_frame(address frame_words,address frame) on cpu {
-    let bits = address_bits(frame);
-    unsafe_position<u32>(frame_words) = u32(bits);
-    unsafe_position<u32>(offset_at(frame_words,4u64)) = u32(bits>>32);
-}
-
-extern "C" address run_serial_range(SerialRangeBindings bindings,address context,
-    cfn<address,address,address,address> invoke) on cpu requires nonzero(invoke) {
+extern "C" address run_serial_range(SerialRangeBindings bindings,RangeContext context,
+    cfn<address,address,address,u64,u64,address> entry,u32 end,address output) on cpu
+    requires nonzero(entry) requires nonzero(context.publish) {
     usize index = 0u64;
     while (index < bindings.count) {
         swap_range_buffer(bindings.buffers,bindings.replacements,index);
         index += 1u64;
     }
-    let word = bindings.frame_words;
-    let framed = word != address();
+    let framed = context.with_frame != cfn<address,address,RangeInvocation>();
+    let word = frame_words(bindings.uniforms,context.frame_offset);
     u32 low = 0;
     u32 high = 0;
     if (framed) {
         low = unsafe_position<u32>(word);
         high = unsafe_position<u32>(offset_at(word,4u64));
     }
-    let failure = invoke(context,bindings.buffers,bindings.uniforms);
+    let failure = dispatch_range(CpuRangeCall(entry,bindings.buffers,bindings.uniforms,0,end,output),context,0u64);
     if (framed) {
         unsafe_position<u32>(word) = low;
         unsafe_position<u32>(offset_at(word,4u64)) = high;

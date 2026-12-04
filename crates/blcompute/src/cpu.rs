@@ -3,20 +3,20 @@ mod collective;
 mod dataset;
 mod image;
 use image::{Allocation, LoadedCode};
-mod observation;
 mod sort;
-mod work;
 use crate::{Dataset, DomainBindings, ReadDataset, Result, Value, arguments, error};
 use crate::bindings::{self, DomainRelations, StorageSlots};
 use crate::application::{FrameArguments, ResidentData};
 use blanguage::{
     ExecutableProgram, TemplateProgram,
     ir::{ExecutionPlan as Program, Ty},
-    native::{BufferAddress, RangeEntry, RangeResult},
+    native::{BufferAddress, RangeResult},
 };
 pub use dataset::CpuDataset;
-pub use observation::{CpuRangeCall, CpuRangeTiming, CpuRangeTimings, CpuThreadTime, CpuTimePoint};
 use std::{ffi::c_void, sync::Arc};
+
+type NativeRangeEntry =
+    unsafe extern "C" fn(*const BufferAddress, *const u32, u64, u64, *mut u32) -> *mut c_void;
 
 struct RangeWork<'a> {
     frame: Option<(&'a Arc<crate::application::Definitions>, usize, usize, &'a [CpuBuffer<'a>], Option<&'a Arc<Vec<crate::DomainRelation>>>)>,
@@ -25,58 +25,275 @@ struct RangeWork<'a> {
     // 范围摘要替换数据集后的私有槽；普通 map 的完整表在其后还可包含纹理。
     range_parameter_slot: usize,
     uniforms: *const u32,
-    plan: work::RangePlan,
+    plan: RangePlan,
     result: RangeResult,
     partials: *mut u32,
     range_parameters: *const u32,
     range_parameter_words: usize,
     stage: usize,
-    timing: Option<*mut CpuRangeTiming>,
 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RangePlan {
+    count: usize,
+    grain: usize,
+    ranges: usize,
+    submissions: usize,
+}
+
+#[repr(C)]
+struct RangeInput {
+    plan: RangePlan,
+    entry: NativeRangeEntry,
+    buffers: *const BufferAddress,
+    parameter_slot: usize,
+    uniforms: *const u32,
+    frame_words: usize,
+    partials: *mut u32,
+    result_words: usize,
+    errors: *mut *mut c_void,
+    parameters: *const u32,
+    parameter_words: usize,
+    context: RangeContext,
+}
+
+#[repr(C)]
+struct RangeRunResult {
+    error: *mut c_void,
+    system: u32,
+    failed: u32,
+}
+
+#[repr(C)]
+struct RangeErrorOwner {
+    join: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct BufferReplacement {
+    index: usize,
+    slot: BufferAddress,
+}
+
+#[repr(C)]
+struct SerialRangeBindings {
+    buffers: *mut BufferAddress,
+    replacements: *mut BufferReplacement,
+    count: usize,
+    uniforms: *mut u32,
+}
+
+#[repr(C)]
+struct NativeThreadSample {
+    kernel: u64,
+    user: u64,
+    error: u32,
+    available: u32,
+}
+
+#[repr(C)]
+struct NativeClockSample {
+    ticks: i64,
+    thread: NativeThreadSample,
+}
+
+#[repr(C)]
+struct NativeRangeSample {
+    result: *mut c_void,
+    thread_id: u32,
+    started: NativeClockSample,
+    finished: NativeClockSample,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuThreadTime {
+    pub kernel_100ns: u64,
+    pub user_100ns: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuTimePoint {
+    pub qpc_ticks: i64,
+    /// Cumulative worker CPU time or the original Windows query error.
+    pub thread_time: std::result::Result<CpuThreadTime, u32>,
+}
+
+impl From<NativeClockSample> for CpuTimePoint {
+    fn from(sample: NativeClockSample) -> Self {
+        let thread = sample.thread;
+        let thread_time = if thread.available == 0 {
+            Err(thread.error)
+        } else {
+            Ok(CpuThreadTime { kernel_100ns: thread.kernel, user_100ns: thread.user })
+        };
+        Self { qpc_ticks: sample.ticks, thread_time }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuRangeTiming {
+    pub begin: u32,
+    pub end: u32,
+    pub thread_id: u32,
+    pub failed: bool,
+    pub started: CpuTimePoint,
+    pub finished: CpuTimePoint,
+}
+
+pub struct CpuRangeCall {
+    /// The stage index in the original execution plan.
+    pub stage: usize,
+    /// The actual loaded entry at the time of the call.
+    pub entry: usize,
+    pub ranges: Vec<CpuRangeTiming>,
+}
+
+pub struct CpuRangeTimings {
+    pub ticks_per_second: i64,
+    pub calls: Vec<CpuRangeCall>,
+}
+
+impl CpuRangeTimings {
+    pub fn new() -> Self {
+        let ticks_per_second = unsafe { cpu_range_timer_frequency() };
+        Self { ticks_per_second, calls: Vec::new() }
+    }
+}
+
+/// A successful invocation writes all requested slots before returning.
+unsafe fn capture_ranges<T>(
+    timings: &mut Option<&mut CpuRangeTimings>,
+    stage: usize,
+    entry: usize,
+    count: usize,
+    run: impl FnOnce(Option<*mut CpuRangeTiming>) -> Result<T>,
+) -> Result<T> {
+    let Some(timings) = timings.as_deref_mut().filter(|_| count != 0) else {
+        return run(None);
+    };
+    timings.calls.try_reserve(1)?;
+    let mut ranges = Vec::new();
+    ranges.try_reserve_exact(count)?;
+    let result = run(Some(ranges.as_mut_ptr()))?;
+    unsafe { ranges.set_len(count) };
+    timings.calls.push(CpuRangeCall { stage, entry, ranges });
+    Ok(result)
+}
+
+#[repr(C)]
+struct RangeCall {
+    entry: NativeRangeEntry,
+    buffers: *const BufferAddress,
+    uniforms: *mut u32,
+    begin: u32,
+    end: u32,
+    output: *mut u32,
+}
+
+#[repr(C)]
+struct RangeInvocation {
+    call: RangeCall,
+    frame_offset: usize,
+    timing: *mut CpuRangeTiming,
+    publish: unsafe extern "C" fn(*mut CpuRangeTiming, NativeRangeSample, u32, u32),
+}
+
+type WithRangeFrame = unsafe extern "C" fn(*const c_void, RangeInvocation) -> *mut c_void;
+
+#[repr(C)]
+struct RangeContext {
+    frame: *const c_void,
+    frame_offset: usize,
+    with_frame: Option<WithRangeFrame>,
+    timings: *mut CpuRangeTiming,
+    timing_stride: usize,
+    publish: unsafe extern "C" fn(*mut CpuRangeTiming, NativeRangeSample, u32, u32),
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.time::cpu_range_timer_frequency"]
+    fn cpu_range_timer_frequency() -> i64;
+    #[link_name = "blink.windows.work::plan_ranges"]
+    fn plan_ranges(count: u32, workers: u32, width: u32) -> RangePlan;
+    #[link_name = "blink.windows.work::run_and_collect_ranges"]
+    fn run_and_collect_ranges(input: RangeInput, owner: RangeErrorOwner) -> RangeRunResult;
+    #[link_name = "blink.windows.work::run_serial_range"]
+    fn run_serial_range(bindings: SerialRangeBindings, context: RangeContext, entry: NativeRangeEntry,
+        end: u32, output: *mut u32) -> *mut c_void;
+    #[link_name = "blink.windows.work::invoke_range_with_frame"]
+    fn invoke_range_with_frame(invocation: RangeInvocation, frame: *mut c_void) -> *mut c_void;
+}
+
+fn plan_work(count: u32, workers: usize, width: u32) -> RangePlan {
+    // The OS reports a positive count of logical processors within its u32 ABI.
+    unsafe { plan_ranges(count, workers as u32, width) }
+}
+
+unsafe extern "C" fn publish_range_sample(
+    timing: *mut CpuRangeTiming, sample: NativeRangeSample, begin: u32, end: u32,
+) {
+    unsafe { timing.write(CpuRangeTiming {
+        begin, end, thread_id: sample.thread_id, failed: !sample.result.is_null(),
+        started: sample.started.into(), finished: sample.finished.into(),
+    }) };
+}
+
+unsafe extern "C" fn with_range_frame(context: *const c_void, invocation: RangeInvocation) -> *mut c_void {
+    let work = unsafe { &*context.cast::<RangeWork<'_>>() };
+    let (definitions, _, _, inputs, input_domains) = work.frame.unwrap();
+    let mut frame = unsafe { crate::application::Frame::from_definitions(definitions.clone(), inputs, input_domains) };
+    unsafe { invoke_range_with_frame(invocation, std::ptr::from_mut(&mut frame).cast()) }
+}
+
 impl RangeWork<'_> {
-    unsafe fn invoke(
-        &self,
-        address: *mut c_void,
-        buffers: *const BufferAddress,
-        uniforms: *mut u32,
-        end: u32,
-        begin: u32,
-        output: *mut u32,
-        timing: Option<*mut CpuRangeTiming>,
-    ) -> *mut c_void {
-        let mut frame;
-        if let Some((definitions, offset, words, inputs, input_domains)) = self.frame {
-            frame = unsafe {
-                crate::application::Frame::from_definitions(definitions.clone(), inputs, input_domains)
-            };
-            let uniforms = unsafe { std::slice::from_raw_parts_mut(uniforms, words) };
-            unsafe { work::bind_range_frame(uniforms[offset..offset + 2].as_mut_ptr(), std::ptr::from_mut(&mut frame).cast()); }
+    fn context(&self, timing: Option<*mut CpuRangeTiming>) -> RangeContext {
+        let (frame_offset, with_frame) = self.frame.map_or((0, None), |(_, offset, words, _, _)| {
+            assert!(offset + 2 <= words);
+            (offset, Some(with_range_frame as WithRangeFrame))
+        });
+        RangeContext {
+            frame: std::ptr::from_ref(self).cast(), frame_offset, with_frame,
+            timings: timing.unwrap_or(std::ptr::null_mut()), timing_stride: size_of::<CpuRangeTiming>(),
+            publish: publish_range_sample,
         }
-        let entry:RangeEntry=unsafe {std::mem::transmute(address)};
-        unsafe {
-            observation::measure(timing, observation::RangeCall { entry, buffers, uniforms, begin, end, output })
+    }
+
+    unsafe fn run(&self, errors: *mut *mut c_void, timing: Option<*mut CpuRangeTiming>) -> Result<*mut c_void> {
+        let entry = unsafe { std::mem::transmute::<*mut c_void, NativeRangeEntry>(self.entry) };
+        let completion = unsafe { run_and_collect_ranges(RangeInput {
+            plan: self.plan, entry, buffers: self.buffers, parameter_slot: self.range_parameter_slot,
+            uniforms: self.uniforms, frame_words: self.frame.map_or(0, |(_, _, words, _, _)| words),
+            partials: self.partials, result_words: self.result.words(), errors,
+            parameters: self.range_parameters, parameter_words: self.range_parameter_words,
+            context: self.context(timing),
+        }, RangeErrorOwner {
+            join: crate::application::blink_error_join, release: crate::application::blink_error_destroy,
+        }) };
+        if completion.failed != 0 {
+            Err(std::io::Error::from_raw_os_error(completion.system as i32).into())
+        } else {
+            Ok(completion.error)
         }
     }
 
     unsafe fn invoke_serial(
-        &self,
-        address: *mut c_void,
-        buffers: &mut [BufferAddress],
-        replacements: &mut [work::BufferReplacement],
-        uniforms: &mut [u32],
-        end: u32,
-        output: *mut u32,
-        timings: &mut Option<&mut CpuRangeTimings>,
+        &self, address: *mut c_void, buffers: &mut [BufferAddress], replacements: &mut [BufferReplacement],
+        uniforms: &mut [u32], end: u32, output: *mut u32, timings: &mut Option<&mut CpuRangeTimings>,
     ) -> Result<*mut c_void> {
-        unsafe {
-            observation::capture(timings, self.stage, address as usize, 1, |timing| {
-                Ok(work::serial(buffers, replacements, uniforms, work::SerialCall {
-                    work: self, entry: address, end, output, timing,
-                }))
-            })
+        if let Some((_, offset, _, _, _)) = self.frame {
+            assert!(offset + 2 <= uniforms.len());
         }
+        let entry = unsafe { std::mem::transmute::<*mut c_void, NativeRangeEntry>(address) };
+        let bindings = SerialRangeBindings {
+            buffers: buffers.as_mut_ptr(), replacements: replacements.as_mut_ptr(),
+            count: replacements.len(), uniforms: uniforms.as_mut_ptr(),
+        };
+        unsafe { capture_ranges(timings, self.stage, address as usize, 1,
+            |timing| Ok(run_serial_range(bindings, self.context(timing), entry, end, output))) }
     }
 }
+
 /// 原CPU代码入口的当前Windows VM区段快照；不持有代码或授予地址访问权。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuCodeMemory {
@@ -733,7 +950,7 @@ impl CpuCode {
                     let result = *result;
                     uniforms[0] = count;
                     let width = if stage.has_tile_scope() { stage.workgroup_width() } else { 1 };
-                    let plan = work::plan(count, self.workers, width);
+                    let plan = plan_work(count, self.workers, width);
                     let range_count = plan.ranges;
                     let partial_words = range_count * result.words();
                     let mut storage = Vec::<u32>::new();
@@ -754,7 +971,6 @@ impl CpuCode {
                         range_parameters: std::ptr::null(),
                         range_parameter_words: result.words(),
                         stage: stage_index,
-                        timing: None,
                     };
                     // On success every range has written the fields and metadata consumed below.
                     self.execute(&mut ranges, &mut errors, &mut timings)?;
@@ -779,8 +995,8 @@ impl CpuCode {
                                     ranges.invoke_serial(
                                         *prefix,
                                         &mut pointers,
-                                        &mut [work::BufferReplacement { index: *source, slot: summary },
-                                            work::BufferReplacement { index: *target, slot: summary }],
+                                        &mut [BufferReplacement { index: *source, slot: summary },
+                                            BufferReplacement { index: *target, slot: summary }],
                                         &mut uniforms,
                                         range_count as u32,
                                         std::ptr::null_mut(),
@@ -804,7 +1020,7 @@ impl CpuCode {
                                         ranges.invoke_serial(
                                             *next,
                                             &mut pointers,
-                                            &mut [work::BufferReplacement { index: r.fields.source, slot: summary }],
+                                            &mut [BufferReplacement { index: r.fields.source, slot: summary }],
                                             &mut uniforms,
                                             range_count as u32,
                                             output,
@@ -872,8 +1088,8 @@ impl CpuCode {
         errors.try_reserve_exact(range_count)?;
         let slots = &mut errors.spare_capacity_mut()[..range_count];
         unsafe {
-            let error = observation::capture(timings, ranges.stage, ranges.entry as usize, range_count, |timing| {
-                work::run(ranges, slots.as_mut_ptr().cast(), timing)
+            let error = capture_ranges(timings, ranges.stage, ranges.entry as usize, range_count, |timing| {
+                ranges.run(slots.as_mut_ptr().cast(), timing)
             })?;
             crate::application::take_error(error)
         }
