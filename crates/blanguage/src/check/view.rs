@@ -2728,8 +2728,7 @@ impl<'a> OutputSource<'a> {
             CallSourceTaskPart::Guard => {
                 let guard = &mut guards[index];
                 guard.target = guard.target.output_bound(bindings);
-                let actual = bindings.iter().map(|(from, to)| (*from, identity_proof(*to))).collect();
-                guard.map_arguments(|proof| proof.at_call(&actual));
+                guard.map_arguments(|proof| proof.output_bound(bindings));
                 guard.map_inputs(|word| word.map(|id| bindings.get(&id).copied()));
             }
         }
