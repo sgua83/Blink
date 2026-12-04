@@ -1,4 +1,6 @@
 module bootstrap.condition_slots;
+import bootstrap.clause_storage;
+import bootstrap.condition_index;
 
 enum OutputClauseLayout:u32 { Contiguous=0; References=1; };
 struct OutputClauseSpan { address data; usize count; OutputClauseLayout layout; };
@@ -44,3 +46,9 @@ extern "C" ProofConditionCases read_condition_cases(ProofConditionOperand operan
 extern "C" void join_condition_slots(address output,usize width,ModeledConditionOperand left,
     ModeledConditionOperand right,ProofConditionCases branch) on cpu
     requires nonzero(left.source.shape.scalar) requires nonzero(right.source.shape.scalar);
+
+struct OutputRenaming { ContractClauseMemo memo; TraversalStack stack; };
+ProofConditionCases borrowed_condition_cases(address payload) on cpu;
+OutputRenaming begin_output_renaming() on cpu;
+void finish_output_renaming(inout OutputRenaming renaming) on cpu;
+address rename_output_pair(inout OutputRenaming renaming,address no,address yes,address bindings) on cpu;

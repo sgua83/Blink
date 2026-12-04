@@ -153,8 +153,6 @@ ProofConditionCases borrowed_condition_cases(address payload) on cpu {
     return ProofConditionCases(unsafe_position<address>(view.left),unsafe_position<address>(view.right));
 }
 
-struct OutputRenaming { ContractClauseMemo memo; TraversalStack stack; };
-
 address output_result(address memo,address source) on cpu {
     return contract_memo_emitted(memo,address_bits(unsafe_position<address>(source)),0);
 }
