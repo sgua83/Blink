@@ -5,6 +5,8 @@ import bootstrap.object_emit;
 import bootstrap.unwind;
 import bootstrap.x64_instruction;
 import bootstrap.coff;
+import bootstrap.coff_format;
+import bootstrap.coff_write;
 
 extern "C" address calloc(u64 count,u64 size) on cpu from "ucrtbase.dll";
 extern "C" address malloc(u64 size) on cpu from "ucrtbase.dll";
@@ -378,4 +380,3 @@ extern "C" WrapperResult encode_wrappers(WrapperInput input,address resources,Wr
     free(owner);
     return WrapperResult(archive,status,coff);
 }
-

@@ -45,7 +45,7 @@ impl Drop for NativeImportArchive {
 unsafe extern "C" {
     #[link_name = "bootstrap.native_import::build_members"]
     fn build_members(rows: *mut c_void, runtime: BindingBytes) -> NativeImportArchive;
-    #[link_name = "bootstrap.native_import::release_imports"]
+    #[link_name = "bootstrap.bindings::release_imports"]
     fn release_imports(rows: *mut c_void);
     #[link_name = "bootstrap.native_import::release_members"]
     fn release_members(members: *const NativeImportMember, count: usize);

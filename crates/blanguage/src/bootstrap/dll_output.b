@@ -5,6 +5,8 @@ import bootstrap.object_emit;
 import bootstrap.unwind;
 import bootstrap.x64_instruction;
 import bootstrap.coff;
+import bootstrap.coff_format;
+import bootstrap.coff_write;
 import bootstrap.bindings;
 
 extern "C" address calloc(u64 count, u64 size) on cpu from "ucrtbase.dll";

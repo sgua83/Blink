@@ -3,6 +3,7 @@ import codec.layout;
 import bootstrap.type_layout;
 import bootstrap.object_emit;
 import bootstrap.coff;
+import bootstrap.coff_write;
 
 struct DllArgument {
     address ty;

@@ -1,8 +1,13 @@
 module bootstrap.bindings;
+import bootstrap.names;
 // Windows x64 C ABI and caller-owned array strides.
 const u64 NODE_BYTES=72u64;
 struct BindingBytes {address bytes;u64 length;};
 struct BindingKey {BindingBytes first;BindingBytes second;};
+// Stored keys borrow the original relocation names until collection ends.
+extern "C" bool collect_import(address owner,BindingKey key) on cpu;
+extern "C" void release_imports(address storage) on cpu;
+NameRows ordered_import_rows(address storage) on cpu;
 struct HostAnchorName {BindingBytes identity;u64 section;u32 value;};
 extern "C" u64 host_anchor_name_size(HostAnchorName name) on cpu;
 extern "C" void write_host_anchor_name(HostAnchorName name,address output) on cpu;

@@ -1,4 +1,50 @@
 module bootstrap.bindings;
+import bootstrap.names;
+
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address memory,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
+struct ImportRows {u64 count;u64 capacity;};
+
+u64 key_bytes(u64 capacity) on cpu {return size_of<ImportRows>()+capacity*size_of<NamePair>();}
+address key_rows(address storage) on cpu {return unsafe_address(address_bits(storage)+size_of<ImportRows>());}
+
+extern "C" bool collect_import(address owner,BindingKey key) on cpu {
+    address storage=unsafe_position<address>(owner);
+    if(storage==address()){
+        storage=HeapAlloc(GetProcessHeap(),0,key_bytes(16u64));
+        if(storage==address()){return false;}
+        unsafe_position<ImportRows>(storage)=ImportRows(0u64,16u64);
+        unsafe_position<address>(owner)=storage;
+    }
+    ImportRows rows=unsafe_position<ImportRows>(storage);
+    if(rows.count==rows.capacity){
+        u64 capacity=2u64*rows.capacity;
+        address next=HeapReAlloc(GetProcessHeap(),0,storage,key_bytes(capacity));
+        if(next==address()){return false;}
+        storage=next;
+        rows.capacity=capacity;
+        unsafe_position<address>(owner)=storage;
+    }
+    address at=unsafe_address(address_bits(key_rows(storage))+rows.count*size_of<NamePair>());
+    unsafe_position<NamePair>(at)=NamePair(NameBytes(key.first.bytes,key.first.length),
+        NameBytes(key.second.bytes,key.second.length));
+    rows.count+=1u64;
+    unsafe_position<ImportRows>(storage)=rows;
+    return true;
+}
+
+extern "C" void release_imports(address storage) on cpu {
+    if(storage!=address()){HeapFree(GetProcessHeap(),0,storage);}
+}
+
+NameRows ordered_import_rows(address storage) on cpu {
+    if(storage==address()){return NameRows(address(),0u64);}
+    let keys=key_rows(storage);
+    return NameRows(keys,order_name_pairs(keys,unsafe_position<ImportRows>(storage).count));
+}
 
 BindingBytes empty() on cpu {return BindingBytes(unsafe_address(0u64),0u64);}
 BindingNode node_at(BindingForest forest,u64 index) on cpu {

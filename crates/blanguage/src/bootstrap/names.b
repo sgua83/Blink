@@ -125,8 +125,6 @@ extern "C" u64 order_imports(address names, u64 count) on cpu {
     return unique;
 }
 
-struct NamePair { NameBytes first; NameBytes second; };
-
 i32 compare_pair(NamePair left, NamePair right) on cpu {
     i32 first = compare_name(left.first, right.first);
     return first != 0 ? first : compare_name(left.second, right.second);

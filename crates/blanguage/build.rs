@@ -239,8 +239,11 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                     &["artifact_buffer", "artifact_encoding", "ast_storage", "build_digest", "host_file", "host_sdk", "path_core", "text_core", "unicode_scalar"]
                 }
                 "metadata_read" => &["coff_read"],
-                "coff" => &["archive"],
-                "native_import" => &["coff"],
+                "bindings" => &["names"],
+                "coff_format" => &["bindings"],
+                "coff" => &["bindings", "coff_format"],
+                "coff_write" => &["bindings", "coff_format", "archive", "metadata"],
+                "native_import" => &["bindings", "names", "coff", "coff_format", "coff_write"],
                 "ir_dataflow" => &["shared_type_layout", "shared_ir_dataflow"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
                 "msvc_link" => {
@@ -249,9 +252,9 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                         "metadata", "names", "native_select", "native_resources", "path_core",
                     ]
                 }
-                "dll_output" => &["bindings", "coff", "type_layout", "object_emit", "unwind", "x64_instruction"],
-                "resource_factory" => &["bindings", "coff", "ir_dataflow", "object_emit", "unwind", "x64_instruction"],
-                "object_read" => &["coff_read", "metadata_read", "names", "build_digest", "text_core", "archive", "coff"],
+                "dll_output" => &["bindings", "coff", "type_layout", "object_emit", "unwind", "x64_instruction", "coff_format", "coff_write"],
+                "resource_factory" => &["bindings", "coff", "ir_dataflow", "object_emit", "unwind", "x64_instruction", "coff_format", "coff_write"],
+                "object_read" => &["bindings", "coff_read", "metadata_read", "names", "build_digest", "text_core", "archive", "coff", "coff_format", "coff_write"],
                 "build_schedule" => {
                     &[]
                 }
@@ -261,7 +264,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "build_digest" => &["text_core"],
                 "build_dependencies" => &["build_digest", "declarations", "names", "metadata_read", "coff_read", "ordered_tree"],
                 "stack_report" => &["names", "bindings", "combine"],
-                "native_resources" => &["bindings", "coff", "metadata", "names"],
+                "native_resources" => &["bindings", "coff", "metadata", "names", "coff_format", "coff_write"],
                 "spirv_observation" => &["bindings"],
                 "spirv_reports" => &["artifact_buffer", "spirv_observation"],
                 "artifact_encoding" => &["artifact_buffer", "bindings", "text_core"],
@@ -350,7 +353,9 @@ const MODULES: &[&str] = &[
     "return_exit",
     "written_output",
     "archive",
+    "coff_format",
     "coff",
+    "coff_write",
     "object_emit",
     "dll_output",
     "resource_factory",

@@ -1,5 +1,6 @@
 module bootstrap.names;
 struct NameBytes {address bytes;u64 length;};
+struct NamePair { NameBytes first; NameBytes second; };
 struct NameRows {address data;u64 count;};
 extern "C" NameBytes name_at(address rows,u64 index) on cpu;
 address allocate_name_rows(u64 count,u64 text_bytes) on cpu;

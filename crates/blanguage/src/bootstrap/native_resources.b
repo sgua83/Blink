@@ -1,6 +1,8 @@
 module bootstrap.native_resources;
 import bootstrap.bindings;
 import bootstrap.coff;
+import bootstrap.coff_format;
+import bootstrap.coff_write;
 
 const u64 COFF_MAX = 4294967295u64;
 extern "C" address malloc(u64 bytes) on cpu from "ucrtbase.dll";
