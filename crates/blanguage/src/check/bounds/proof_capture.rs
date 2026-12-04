@@ -1,5 +1,6 @@
 //! The original Value supplies fields, and the original Proof owns each result.
 use super::*;
+use crate::ir::scalar_ranges::RangeInput;
 use std::{mem::{offset_of, size_of}, ptr::{self, NonNull}};
 
 #[repr(u32)]
@@ -74,6 +75,18 @@ unsafe extern "C" {
     fn capture_condition(source: Source, component: usize) -> Option<NonNull<StoredClause>>;
     #[link_name = "bootstrap.value_proof_capture::capture_value_proof"]
     fn capture(source: *const Proof, input: Input, kind: CaptureKind, host: Host);
+    #[link_name = "bootstrap.value_proof_capture::declared_range_path"]
+    fn declared_range_path(source: Source, scalar: &Scalar, ranges: RangeInput) -> NonNull<std::ffi::c_void>;
+    #[link_name = "bootstrap.value_proof_capture::observed_range_path"]
+    fn observed_range_path(source: Source, scalar: &Scalar) -> NonNull<std::ffi::c_void>;
+}
+
+pub(super) fn declared_range(value: &Value, scalar: Scalar, ranges: &[(Bits, Bits)]) -> Clause {
+    unsafe { Clause::from_raw(declared_range_path(Source::borrow(value), &scalar, RangeInput::borrowed(&ranges))) }
+}
+
+pub(super) fn observed_range(value: &Value, scalar: Scalar) -> Clause {
+    unsafe { Clause::from_raw(observed_range_path(Source::borrow(value), &scalar)) }
 }
 
 pub(super) fn value_condition(value: &Value, component: usize) -> Option<SharedCondition> {

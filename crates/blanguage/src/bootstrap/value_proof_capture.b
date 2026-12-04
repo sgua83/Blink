@@ -358,3 +358,67 @@ extern "C" void bitcast_value_proof(ValueProofSource source,u32 target,address o
     }
     proof_range_column_commit(output,source.registers_count);
 }
+
+address range_endpoint_clause(address scalar,address identity,BitRange interval) on cpu {
+    OrderedTree facts=OrderedTree(address(),0u64,0u64,0u64);
+    FactKey key;
+    let raw=unsafe_address(address_bits(address_of(key)));
+    materialize_fact(fact_bound(identity,scalar,interval.lower,1),raw);
+    fact_tree_insert(address_of(facts),raw);
+    materialize_fact(fact_bound(identity,scalar,interval.upper,0),raw);
+    fact_tree_insert(address_of(facts),raw);
+    return checked_clause_facts(address_of(facts));
+}
+
+address append_component_range(address path,ValueProofSource source,usize component,address scalar,RangeInput ranges) on cpu
+    requires nonzero(ranges.get) {
+    let register=captured_register(source,component);
+    let origin=component_identity(source,component);
+    let identity=origin==address() ? unsafe_address(address_bits(address_of(register))) : origin;
+    address selected=clause_impossible();
+    usize index=0u64;
+    while(index<ranges.count){
+        let interval=range_endpoint_clause(scalar,identity,ranges.get(ranges.values,index));
+        let extended=combine_clause_either(selected,interval);
+        clause_release(interval);
+        clause_release(selected);
+        selected=extended;
+        index+=1u64;
+    }
+    let combined=combine_clause_both(path,selected);
+    clause_release(path);
+    clause_release(selected);
+    return combined;
+}
+
+extern "C" address declared_range_path(ValueProofSource source,address scalar,RangeInput ranges) on cpu
+    requires nonzero(ranges.get) {
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    address path=clause_facts(address_of(empty));
+    usize component=0u64;
+    while(component<source.registers_count){
+        path=append_component_range(path,source,component,scalar,ranges);
+        component+=1u64;
+    }
+    return path;
+}
+
+extern "C" address observed_range_path(ValueProofSource source,address scalar) on cpu {
+    OrderedTree empty=OrderedTree(address(),0u64,0u64,0u64);
+    address path=clause_facts(address_of(empty));
+    let full=BitRange(0u64,18446744073709551615u64);
+    let fallback=unsafe_address(address_bits(address_of(full)));
+    let tag=u32(fact_scalar_tag(scalar));
+    usize component=0u64;
+    while(component<source.registers_count){
+        let input=capture_component(source,component,fallback);
+        ProofRangeStorage projected=ProofRangeStorage(0u64,BitRange(0u64,0u64));
+        let storage=address_of(projected);
+        proof_component_ranges(tag,input,capture_nonzero(source,component),false,storage);
+        let ranges=RangeInput(proof_range_records(storage),projected.count,c_function(proof_range_record));
+        path=append_component_range(path,source,component,scalar,ranges);
+        proof_range_drop(storage);
+        component+=1u64;
+    }
+    return path;
+}

@@ -1,5 +1,6 @@
 module bootstrap.value_proof_capture;
 import bootstrap.proof_columns;
+import codec.scalar_ranges;
 
 enum ValueCaptureKind:u32 { Full=0; Selected=1; Append=2; Returned=3; Projected=4; };
 enum CaptureStorage:u32 { None=0; Project=1; ConditionsOnly=2; };
@@ -49,3 +50,7 @@ struct ValueCastInput { ValueProofSource source; address origins; address condit
 extern "C" void cast_value_proof(address addresses,ValueCastInput input,u32 target,
     cfn<void,address,usize> clear_address) on cpu requires nonzero(clear_address);
 extern "C" void bitcast_value_proof(ValueProofSource source,u32 target,address output) on cpu;
+
+extern "C" address declared_range_path(ValueProofSource source,address scalar,RangeInput ranges) on cpu
+    requires nonzero(ranges.get);
+extern "C" address observed_range_path(ValueProofSource source,address scalar) on cpu;

@@ -2598,19 +2598,14 @@ impl Condition {
     pub fn of(value: &Value) -> Self {
         Self::component(value, 0)
     }
-    pub(super) fn range_value<I: IntoIterator<Item = (Bits, Bits)>>(value: &Value, scalar: Scalar, intervals: impl Fn(usize) -> I) -> Self {
-        let mut condition = Clause::default();
-        for component in 0..value.regs.len() {
-            let identity = value.component_identity(component);
-            let mut selected = Clause::impossible();
-            for (lower, upper) in intervals(component) {
-                selected = Clause::either(&selected, &Clause::facts([
-                    Fact::Minimum(identity, scalar, lower), Fact::Maximum(identity, scalar, upper),
-                ].into()));
-            }
-            condition = Clause::both(&condition, &selected);
-        }
-        Self { cases: [condition.negate(), condition] }
+    pub(super) fn range_value(value: &Value, scalar: Scalar, intervals: &[(Bits, Bits)]) -> Self {
+        Self::guard(proof_capture::declared_range(value, scalar, intervals))
+    }
+
+    pub(super) fn floating_range_covers(value: &Value, scalar: Scalar, intervals: &[(Bits, Bits)], path: &Clause) -> bool {
+        let rejected = proof_capture::declared_range(value, scalar, intervals).negate();
+        let observed = proof_capture::observed_range(value, scalar);
+        !rejected.overlaps(&Clause::both(&observed, path))
     }
     fn component(value: &Value, component: usize) -> Self {
         let scalar = &value.ty.components[component].0;

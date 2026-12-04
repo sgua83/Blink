@@ -927,9 +927,7 @@ async fn holds(builder:&Builder<'_>,requirement:&Requirement,span:Span)->Result<
             Predicate::Nonzero(selection) => selection.empty() || builder.condition_truth(&bounds::Condition::nonzero_value(&selection.value),None)==Some(true),
             Predicate::Range(selection, scalar, intervals) => {
                 selection.empty() || if scalar.is_float() {
-                    let required = bounds::Condition::range_value(&selection.value, *scalar, |_| intervals.iter().copied());
-                    let values = bounds::Condition::range_value(&selection.value, *scalar, |component| selection.value.component_ranges(component).to_pairs());
-                    required.covers(&values.logical(bounds::Condition::guard(builder.residency_path()), false))
+                    bounds::Condition::floating_range_covers(&selection.value, *scalar, intervals, &builder.residency_path())
                 } else {
                     let proof = builder.path_proof(&selection.value.ty, bounds::Proof::capture(&selection.value));
                     (0..selection.value.regs.len()).all(|component| proof.holds_range(component, *scalar, intervals,(0,0)))
@@ -1173,7 +1171,7 @@ async fn requirement_condition(builder:&mut Builder<'_>,definition:outputs::Cont
     Ok(match &requirement.predicate {
         Predicate::Nonzero(selection)=>bounds::Condition::nonzero_value(&selection.value),
         Predicate::Range(selection, scalar, intervals)=>{
-            let condition = bounds::Condition::range_value(&selection.value, *scalar, |_| intervals.iter().copied());
+            let condition = bounds::Condition::range_value(&selection.value, *scalar, intervals);
             match &selection.scope { Some(scope) => scope.clone().negate().logical(condition, true), None => condition }
         },
         Predicate::Nonempty(resource)=>unsafe { builder.world.call(nonempty_condition(builder,definition,env,resource,span)).await }?,
