@@ -18,6 +18,19 @@ struct ImageMemoryTypes { address records; u32 count; };
 struct ImageStorage { u64 image; u64 memory; u64 bytes; };
 struct ImageSampling { u64 view; u64 sampler; u32 slot; };
 struct SamplerSlot { u64 sampler; u64 users; };
+struct SampledViewRequest {
+    u64 image;
+    u32 dimensions;
+    ImageFormat format;
+    u32 base_mip;
+    u32 mips;
+    u32 repeat_axes;
+};
+struct SampledViewDriver {
+    cfn<i32,address,address,address,address> create_view;
+    cfn<i32,address,address,address,address> create_sampler;
+    cfn<void,address,u64,address> destroy_view;
+};
 
 struct ImageRelease {
     cfn<void,address,u64,address> destroy;
@@ -49,6 +62,13 @@ struct ImageStart {
     ImageFailure failure;
     i32 status;
 };
+
+struct SampledViewStart { ImageSampling sampling; ImageFailure failure; i32 status; };
+
+extern "C" SampledViewStart create_sampled_view(address device, address samplers, SampledViewRequest request,
+    SampledViewDriver driver) on cpu
+    requires nonzero(driver.create_view) requires nonzero(driver.create_sampler)
+    requires nonzero(driver.destroy_view);
 
 extern "C" ImageStart create_image(address physical, address device, address samplers, ImageRequest request,
     ImageMemoryTypes memory, ImageDriver driver) on cpu

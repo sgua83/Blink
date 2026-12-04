@@ -34,6 +34,7 @@ unsafe extern "C-unwind" {
 }
 
 struct MipCopies {
+    range: SubresourceRange,
     regions: Vec<BufferImageCopy>,
     payloads: Vec<usize>,
 }
@@ -44,21 +45,25 @@ unsafe extern "C-unwind" fn record_mip_copy(context: *mut c_void, mip: u32, plan
         offset: plan.offset,
         row_length: 0,
         image_height: 0,
-        subresource: Subresource { aspect: 1, mip, base_layer: 0, layers: 1 },
+        subresource: Subresource {
+            aspect: copies.range.aspect, mip: copies.range.base_mip + mip,
+            base_layer: copies.range.base_layer, layers: copies.range.layers,
+        },
         image_offset: [0; 3],
         extent: plan.extent,
     });
     copies.payloads.push(plan.bytes as usize);
 }
 
-fn mip_copies(dimensions: [u32; 3], levels: u32, texel_bytes: u64) -> (MipCopies, u64) {
+fn mip_copies(dimensions: [u32; 3], range: SubresourceRange, texel_bytes: u64) -> (MipCopies, u64) {
     let mut copies = MipCopies {
-        regions: Vec::with_capacity(levels as usize),
-        payloads: Vec::with_capacity(levels as usize),
+        range,
+        regions: Vec::with_capacity(range.levels as usize),
+        payloads: Vec::with_capacity(range.levels as usize),
     };
     let [width, height, depth] = dimensions;
     let bytes = unsafe {
-        staged_image_mips(VkExtent3D { width, height, depth }, levels, texel_bytes, 4,
+        staged_image_mips(VkExtent3D { width, height, depth }, range.levels, texel_bytes, 4,
             std::ptr::from_mut(&mut copies).cast(), record_mip_copy)
     };
     (copies, bytes)
@@ -73,8 +78,8 @@ pub(super) struct SubresourceRange {
     pub(super) layers: u32,
 }
 impl SubresourceRange {
-    fn color(levels: u32) -> Self {
-        Self { aspect: 1, base_mip: 0, levels, base_layer: 0, layers: 1 }
+    fn color(base_mip: u32, levels: u32) -> Self {
+        Self { aspect: 1, base_mip, levels, base_layer: 0, layers: 1 }
     }
 }
 #[repr(C)]
@@ -137,6 +142,30 @@ struct ImageSampling {
 }
 
 #[repr(C)]
+struct SampledViewRequest {
+    image: u64,
+    dimensions: u32,
+    format: u32,
+    base_mip: u32,
+    mips: u32,
+    repeat_axes: u32,
+}
+
+#[repr(C)]
+struct SampledViewDriver {
+    create_view: CreateVulkanObject,
+    create_sampler: CreateVulkanObject,
+    destroy_view: DestroyVulkanObject,
+}
+
+#[repr(C)]
+struct SampledViewStart {
+    sampling: ImageSampling,
+    failure: u32,
+    status: i32,
+}
+
+#[repr(C)]
 struct ImageRelease {
     destroy: DestroyVulkanObject,
     free: DestroyVulkanObject,
@@ -174,6 +203,9 @@ unsafe extern "C" {
     #[link_name = "blink.windows.vulkan_images::create_image"]
     fn create_image(physical: VkPhysicalDevice, device: VkDevice, samplers: *mut SamplerSlot,
         request: ImageRequest, memory: ImageMemoryTypes, driver: ImageDriver) -> ImageStart;
+    #[link_name = "blink.windows.vulkan_images::create_sampled_view"]
+    fn create_sampled_view(device: VkDevice, samplers: *mut SamplerSlot,
+        request: SampledViewRequest, driver: SampledViewDriver) -> SampledViewStart;
     #[link_name = "blink.windows.vulkan_images::release_image_storage"]
     fn release_image_storage(device: VkDevice, storage: ImageStorage, release: ImageRelease);
     #[link_name = "blink.windows.vulkan_images::release_image_sampling"]
@@ -196,6 +228,7 @@ pub(super) struct Storage {
 pub(super) struct ImageView {
     storage: Rc<Storage>,
     sampling: ImageSampling,
+    range: SubresourceRange,
 }
 
 impl Drop for ImageView {
@@ -212,11 +245,11 @@ impl Drop for ImageView {
 struct SampledImage {
     view: Rc<ImageView>,
     dimensions: [u32; 3],
-    mips: u32,
     format: crate::TextureFormat,
 }
 struct Image {
-    sampled: SampledImage,
+    dimensions: [u32; 3],
+    format: crate::TextureFormat,
     produced: Rc<Execution>,
 }
 /// 一个既有二维mip在原GPU数据集中的记录布局；每条记录是一份已编码texel。
@@ -248,14 +281,14 @@ impl TextureUsage {
     }
 }
 #[derive(Clone)]
-pub struct Texture<const D: usize = 2>(Rc<Image>);
+pub struct Texture<const D: usize = 2>(Rc<Image>, Rc<ImageView>);
 impl<const D: usize> Texture<D> {
     pub fn format(&self) -> crate::TextureFormat {
-        self.0.sampled.format
+        self.0.format
     }
     pub fn address(&self) -> [crate::TextureAddress; D] {
         std::array::from_fn(|axis| {
-            if self.0.sampled.view.sampling.slot & (1 << axis) == 0 {
+            if self.1.sampling.slot & (1 << axis) == 0 {
                 crate::TextureAddress::Clamp
             } else {
                 crate::TextureAddress::Repeat
@@ -263,13 +296,17 @@ impl<const D: usize> Texture<D> {
         })
     }
     pub fn dimensions(&self) -> [u32; D] {
-        std::array::from_fn(|i| self.0.sampled.dimensions[i])
+        let extent = self.extent();
+        std::array::from_fn(|axis| extent[axis])
+    }
+    fn extent(&self) -> [u32; 3] {
+        mip_extent(self.0.dimensions, self.1.range.base_mip)
     }
     pub fn mip_count(&self) -> u32 {
-        self.0.sampled.mips
+        self.1.range.levels
     }
     pub fn allocated_bytes(&self) -> u64 {
-        self.0.sampled.view.storage.allocated_bytes
+        self.1.storage.allocated_bytes
     }
     /// 只观察本张图像的生产复制，不代表后续采样消费者已经完成。
     pub fn is_complete(&self) -> Result<bool> {
@@ -282,14 +319,38 @@ impl<const D: usize> Texture<D> {
         &self.0.produced
     }
     pub(super) fn belongs_to(&self, inner: &Rc<Inner>) -> bool {
-        Rc::ptr_eq(&self.0.sampled.view.storage.inner, inner)
+        Rc::ptr_eq(&self.1.storage.inner, inner)
     }
-    pub(super) fn descriptor(&self) -> DescriptorImageInfo {
-        DescriptorImageInfo {
-            sampler: self.0.sampled.view.sampling.sampler,
-            view: self.0.sampled.view.sampling.view,
-            layout: self.0.sampled.view.storage.usage.shader_layout(),
+}
+impl Texture<2> {
+    /// 借用同一图像创建指定 mip 的采样视图。mip 相对当前视图编号。
+    pub fn sampled_mip(&self, mip: u32) -> Result<Self> {
+        if mip >= self.1.range.levels {
+            return Err(error("采样绑定的 mip 超出图像范围"));
         }
+        let storage = &self.1.storage;
+        let inner = &storage.inner;
+        let functions = &inner.functions;
+        let range = SubresourceRange::color(self.1.range.base_mip + mip, 1);
+        let request = SampledViewRequest {
+            image: storage.image,
+            dimensions: 2,
+            format: self.0.format as u32,
+            base_mip: range.base_mip,
+            mips: range.levels,
+            repeat_axes: self.1.sampling.slot,
+        };
+        let driver = SampledViewDriver {
+            create_view: functions.vkCreateImageView,
+            create_sampler: functions.vkCreateSampler,
+            destroy_view: functions.vkDestroyImageView,
+        };
+        let started = unsafe { create_sampled_view(inner.owner.device,
+            inner.samplers.borrow_mut().as_mut_ptr(), request, driver) };
+        let operation = if started.failure == 9 { "vkCreateSampler" } else { "vkCreateImageView" };
+        check(started.status, operation)?;
+        let view = Rc::new(ImageView { storage: storage.clone(), sampling: started.sampling, range });
+        Ok(Self(self.0.clone(), view))
     }
 }
 /// 提交输入保留原图像所有者；不同维度不会改变同一图像的身份。
@@ -299,26 +360,42 @@ impl From<Texture> for TextureInput { fn from(value: Texture) -> Self { Self::D2
 impl From<Texture<3>> for TextureInput { fn from(value: Texture<3>) -> Self { Self::D3(value) } }
 impl TextureInput {
     pub(super) fn format(&self) -> crate::TextureFormat {
-        match self { Self::D2(t) => t.format(), Self::D3(t) => t.format() }
+        match self {
+            Self::D2(t) => t.format(),
+            Self::D3(t) => t.format(),
+        }
     }
     pub fn dimension(&self) -> blanguage::ast::TextureDimension {
-        match self { Self::D2(_) => blanguage::ast::TextureDimension::D2, Self::D3(_) => blanguage::ast::TextureDimension::D3 }
+        match self {
+            Self::D2(_) => blanguage::ast::TextureDimension::D2,
+            Self::D3(_) => blanguage::ast::TextureDimension::D3,
+        }
     }
     pub(super) fn produced(&self) -> &Rc<Execution> {
-        match self { Self::D2(t) => t.produced(), Self::D3(t) => t.produced() }
+        match self {
+            Self::D2(t) => t.produced(),
+            Self::D3(t) => t.produced(),
+        }
     }
     pub(super) fn belongs_to(&self, inner: &Rc<Inner>) -> bool {
-        match self { Self::D2(t) => t.belongs_to(inner), Self::D3(t) => t.belongs_to(inner) }
+        Rc::ptr_eq(&self.view().storage.inner, inner)
     }
     pub(super) fn descriptor(&self) -> DescriptorImageInfo {
-        match self { Self::D2(t) => t.descriptor(), Self::D3(t) => t.descriptor() }
+        let view = self.view();
+        DescriptorImageInfo {
+            sampler: view.sampling.sampler,
+            view: view.sampling.view,
+            layout: view.storage.usage.shader_layout(),
+        }
+    }
+    fn view(&self) -> &Rc<ImageView> {
+        match self {
+            Self::D2(texture) => &texture.1,
+            Self::D3(texture) => &texture.1,
+        }
     }
     pub(super) fn sampling_view(&self) -> Rc<ImageView> {
-        let view = match self {
-            Self::D2(texture) => &texture.0.sampled.view,
-            Self::D3(texture) => &texture.0.sampled.view,
-        };
-        view.clone()
+        self.view().clone()
     }
 }
 #[allow(dead_code)] // Produced by the B range check.
@@ -484,7 +561,7 @@ impl Device {
         format: crate::TextureFormat, usage: TextureUsage,
         levels: impl ExactSizeIterator<Item = &'a crate::TextureTexels>) -> Result<Texture<D>> {
         let texture = self.create_image::<D>(dimensions, address, format, levels.len() as u32, usage)?;
-        let (copies, bytes) = mip_copies(dimensions, texture.mips, format.texel_bytes() as u64);
+        let (copies, bytes) = mip_copies(dimensions, texture.view.range, format.texel_bytes() as u64);
         let staging = Allocation::new(self.inner.clone(), bytes, 1, 6, 1)?;
         let mapped = staging.mapping()?;
         for (pixels, (copy, &count)) in levels.zip(copies.regions.iter().zip(&copies.payloads)) {
@@ -566,15 +643,16 @@ impl Device {
             allocated_bytes: started.storage.bytes,
             usage,
         });
-        let view = Rc::new(ImageView { storage, sampling: started.sampling });
-        Ok(SampledImage { view, dimensions, mips, format })
+        let view = Rc::new(ImageView { storage, sampling: started.sampling,
+            range: SubresourceRange::color(0, mips) });
+        Ok(SampledImage { view, dimensions, format })
     }
     fn write_image<const D: usize>(&self, sampled: SampledImage, staging: Option<Allocation>,
         dependencies: Dependencies, record: impl FnOnce(&Commands, &Storage, &mut Vec<Rc<Allocation>>)) -> Result<Texture<D>> {
         let f = &self.inner.functions;
         let commands = Commands::new(self.inner.clone())?;
         let texture = &sampled.view.storage;
-        let range = SubresourceRange::color(sampled.mips);
+        let range = sampled.view.range;
         unsafe {
             let barrier = ImageBarrier {
                 kind: 45,
@@ -638,9 +716,9 @@ impl Device {
             },
             dependencies,
         )?;
-        Ok(Texture(Rc::new(Image { sampled, produced })))
+        Ok(Texture(Rc::new(Image { dimensions: sampled.dimensions, format: sampled.format, produced }), sampled.view))
     }
-    /// 显式同步读回真实图像的全部 mip；返回独立 CPU 存储并恢复图像访问布局。
+    /// 同步读回该纹理视图的 mip，返回独立 CPU 存储并恢复图像访问布局。
     pub fn download_texture(&self, source: &Texture) -> Result<crate::Texture2D> {
         let levels = self.download_image(source, |[width, height, _], pixels| crate::TextureMip { width, height, pixels })?;
         Ok(crate::Texture2D { levels: levels.into(), address: source.address() })
@@ -657,13 +735,10 @@ impl Device {
         }
         self.inner.active_sequence()?;
         let previous = Execution::borrow_synchronous(Some(source.produced()))?;
-        let sampled = &source.0.sampled;
-        let texture = &sampled.view.storage;
-        let (copies, bytes) = mip_copies(
-            sampled.dimensions,
-            sampled.mips,
-            sampled.format.texel_bytes() as u64,
-        );
+        let view = &source.1;
+        let texture = &view.storage;
+        let format = source.format();
+        let (copies, bytes) = mip_copies(source.extent(), view.range, format.texel_bytes() as u64);
         let target = Allocation::new(self.inner.clone(), bytes, 2, 6, 1)?;
         let commands = Commands::new(self.inner.clone())?;
         unsafe {
@@ -678,7 +753,7 @@ impl Device {
                 source_family: u32::MAX,
                 target_family: u32::MAX,
                 image: texture.image,
-                range: SubresourceRange::color(sampled.mips),
+                range: view.range,
             };
             (self.inner.functions.vkCmdPipelineBarrier)(
                 commands.raw(),
@@ -734,7 +809,7 @@ impl Device {
                 let depth = copy.extent.depth;
                 let bytes =
                     unsafe { std::slice::from_raw_parts(mapped.add(copy.offset as usize), count) };
-                let pixels = crate::TextureTexels::from_bytes(sampled.format, bytes)?;
+                let pixels = crate::TextureTexels::from_bytes(format, bytes)?;
                 levels.push(mip([width, height, depth], pixels));
             }
             Ok(())

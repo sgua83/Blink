@@ -112,6 +112,27 @@ i32 retain_sampler(address samplers, address device, u32 slot, address result,
     return status;
 }
 
+extern "C" SampledViewStart create_sampled_view(address device, address samplers, SampledViewRequest request,
+    SampledViewDriver driver) on cpu
+    requires nonzero(driver.create_view) requires nonzero(driver.create_sampler)
+    requires nonzero(driver.destroy_view) {
+    let info = VkImageViewCreateInfo(15, address(), 0, request.image, request.dimensions - 1,
+        vulkan_format(request.format), VkComponentMapping(0, 0, 0, 0),
+        VkImageSubresourceRange(1, request.base_mip, request.mips, 0, 1));
+    u64 view = 0u64;
+    i32 status = driver.create_view(device, address_of(info), address(), address_of(view));
+    if (status != 0) {
+        return SampledViewStart(ImageSampling(0u64, 0u64, 0), ImageFailure::View, status);
+    }
+    u64 sampler = 0u64;
+    status = retain_sampler(samplers, device, request.repeat_axes, address_of(sampler), driver.create_sampler);
+    if (status != 0) {
+        driver.destroy_view(device, view, address());
+        return SampledViewStart(ImageSampling(0u64, 0u64, 0), ImageFailure::Sampler, status);
+    }
+    return SampledViewStart(ImageSampling(view, sampler, request.repeat_axes), ImageFailure::None, i32(0));
+}
+
 ImageStart image_error(ImageFailure failure, i32 status) on cpu {
     return ImageStart(ImageStorage(0u64, 0u64, 0u64), ImageSampling(0u64, 0u64, 0), failure, status);
 }
@@ -169,23 +190,14 @@ extern "C" ImageStart create_image(address physical, address device, address sam
         return image_error(ImageFailure::Bind, status);
     }
 
-    let info = VkImageViewCreateInfo(15, address(), 0, image, image_type, format,
-        VkComponentMapping(0, 0, 0, 0), VkImageSubresourceRange(1, 0, request.mips, 0, 1));
-    u64 view = 0u64;
-    status = driver.create_view(device, address_of(info), address(), address_of(view));
-    if (status != 0) {
+    let sampled = create_sampled_view(device, samplers,
+        SampledViewRequest(image, request.dimensions, request.format, 0, request.mips, request.repeat_axes),
+        SampledViewDriver(driver.create_view, driver.create_sampler, driver.sampling_release.destroy_view));
+    if (sampled.failure != ImageFailure::None) {
         release_image_storage(device, storage, driver.image_release);
-        return image_error(ImageFailure::View, status);
+        return image_error(sampled.failure, sampled.status);
     }
-
-    u64 sampler = 0u64;
-    status = retain_sampler(samplers, device, request.repeat_axes, address_of(sampler), driver.create_sampler);
-    if (status != 0) {
-        driver.sampling_release.destroy_view(device, view, address());
-        release_image_storage(device, storage, driver.image_release);
-        return image_error(ImageFailure::Sampler, status);
-    }
-    return ImageStart(storage, ImageSampling(view, sampler, request.repeat_axes), ImageFailure::None, i32(0));
+    return ImageStart(storage, sampled.sampling, ImageFailure::None, i32(0));
 }
 
 extern "C" void release_image_storage(address device, ImageStorage storage, ImageRelease release) on cpu
