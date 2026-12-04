@@ -1,10 +1,11 @@
 use super::{DeviceRequirements, Program, Result, VkPhysicalDevice, VkPhysicalDeviceProperties, error};
+use blanguage::ir::TextureBindingKind;
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
 #[derive(Default)]
 struct ProgramShape {
-    stages: u64, buffers: u64, auxiliary: u64, textures: u64, accelerations: u64,
+    stages: u64, buffers: u64, auxiliary: u64, sampled_images: u64, storage_images: u64, accelerations: u64,
     uniforms: u32, present: u32,
 }
 #[repr(C)]
@@ -12,13 +13,14 @@ struct StageShape { width: u32, shared_bytes: u64 }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct DeviceDemand {
-    textures: u64, storage: u64, resources: u64, pub(super) accelerations: u64,
+    sampled_images: u64, storage_images: u64, storage: u64, resources: u64, pub(super) accelerations: u64,
     shared_bytes: u64, uniforms: u32, workgroup_width: u32,
 }
 #[repr(C)]
 struct Limits {
     api_version: u32, push_constants: u32, stage_samplers: u32, stage_sampled_images: u32,
-    set_samplers: u32, set_sampled_images: u32, stage_storage: u32, set_storage: u32,
+    set_samplers: u32, set_sampled_images: u32, stage_storage_images: u32, set_storage_images: u32,
+    stage_storage: u32, set_storage: u32,
     stage_resources: u32, invocations: u32, workgroup_width: u32, shared_bytes: u32,
 }
 #[repr(C)]
@@ -46,7 +48,7 @@ pub(super) enum Rejection {
     Ready, Version, PushConstants, Textures, Storage, Resources, Workgroup, SharedMemory,
     BufferAtomics, SharedAtomics, Integer8, Integer16, SubgroupExtended, TextureIndexing, Reconvergence,
     Preserve32, Preserve64, SubgroupOperations, Sorting, DeviceAddress, RayQuery, PositionFetch, Float64,
-    Accelerations,
+    Accelerations, StorageImages,
 }
 #[repr(C)]
 pub(super) struct PropertyAdmission {
@@ -69,23 +71,32 @@ unsafe extern "C" {
     fn compute_queue(physical: VkPhysicalDevice, enumerate: QueueFamilies) -> QueueFamily;
 }
 
-pub(super) fn demand<'a, I: Iterator<Item = &'a Program>>(programs: I) -> (DeviceDemand, DeviceRequirements) {
+pub(super) fn demand<'a, I: Iterator<Item = (&'a Program, usize)>>(programs: I) -> (DeviceDemand, DeviceRequirements) {
     struct Programs<'a, I> { input: I, current: Option<&'a Program>, requirements: DeviceRequirements }
 
-    unsafe extern "C" fn next<'a, I: Iterator<Item = &'a Program>>(context: *mut c_void) -> ProgramShape {
+    unsafe extern "C" fn next<'a, I: Iterator<Item = (&'a Program, usize)>>(context: *mut c_void) -> ProgramShape {
         let state = unsafe { &mut *context.cast::<Programs<'a, I>>() };
-        let Some(program) = state.input.next() else { return ProgramShape::default() };
+        let Some((program, auxiliary)) = state.input.next() else { return ProgramShape::default() };
         state.requirements.include(program.requirements());
         state.current = Some(program);
         let stages = program.stages().len() as u64;
         if stages == 0 {
             return ProgramShape { present: 1, ..ProgramShape::default() };
         }
-        ProgramShape { stages, buffers: program.buffers().len() as u64, auxiliary: program.auxiliary_buffers() as u64,
-            textures: program.texture_count() as u64, accelerations: program.accelerations().len() as u64,
+        let mut sampled_images = 0;
+        let mut storage_images = 0;
+        for binding in program.textures() {
+            let count = u64::from(binding.elements());
+            match binding.kind {
+                TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D => sampled_images += count,
+                TextureBindingKind::Storage2D => storage_images += count,
+            }
+        }
+        ProgramShape { stages, buffers: program.buffers().len() as u64, auxiliary: auxiliary as u64,
+            sampled_images, storage_images, accelerations: program.accelerations().len() as u64,
             uniforms: program.uniform_bytes(), present: 1 }
     }
-    unsafe extern "C" fn stage<'a, I: Iterator<Item = &'a Program>>(context: *mut c_void, index: u64) -> StageShape {
+    unsafe extern "C" fn stage<'a, I: Iterator<Item = (&'a Program, usize)>>(context: *mut c_void, index: u64) -> StageShape {
         let state = unsafe { &*context.cast::<Programs<'a, I>>() };
         let stage = &state.current.unwrap().stages()[index as usize];
         StageShape { width: stage.workgroup_width(), shared_bytes: stage.shared_bytes() }
@@ -100,6 +111,7 @@ pub(super) fn limits(demand: DeviceDemand, properties: &VkPhysicalDeviceProperti
     let actual = Limits { api_version: properties.apiVersion, push_constants: limits.maxPushConstantsSize,
         stage_samplers: limits.maxPerStageDescriptorSamplers, stage_sampled_images: limits.maxPerStageDescriptorSampledImages,
         set_samplers: limits.maxDescriptorSetSamplers, set_sampled_images: limits.maxDescriptorSetSampledImages,
+        stage_storage_images: limits.maxPerStageDescriptorStorageImages, set_storage_images: limits.maxDescriptorSetStorageImages,
         stage_storage: limits.maxPerStageDescriptorStorageBuffers, set_storage: limits.maxDescriptorSetStorageBuffers,
         stage_resources: limits.maxPerStageResources, invocations: limits.maxComputeWorkGroupInvocations,
         workgroup_width: limits.maxComputeWorkGroupSize[0], shared_bytes: limits.maxComputeSharedMemorySize };
@@ -107,9 +119,11 @@ pub(super) fn limits(demand: DeviceDemand, properties: &VkPhysicalDeviceProperti
         Rejection::Ready => return None,
         Rejection::Version => "目标 GPU 需要 Vulkan 1.2".into(),
         Rejection::PushConstants => format!("程序推送常量需要{}字节，maxPushConstantsSize为{}", demand.uniforms, limits.maxPushConstantsSize),
-        Rejection::Textures => format!("纹理描述符需要{}项，maxPerStageDescriptorSamplers={}，maxPerStageDescriptorSampledImages={}，maxDescriptorSetSamplers={}，maxDescriptorSetSampledImages={}",
-            demand.textures, limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages,
+        Rejection::Textures => format!("采样图像描述符需要{}项，maxPerStageDescriptorSamplers={}，maxPerStageDescriptorSampledImages={}，maxDescriptorSetSamplers={}，maxDescriptorSetSampledImages={}",
+            demand.sampled_images, limits.maxPerStageDescriptorSamplers, limits.maxPerStageDescriptorSampledImages,
             limits.maxDescriptorSetSamplers, limits.maxDescriptorSetSampledImages),
+        Rejection::StorageImages => format!("存储图像描述符需要{}项，maxPerStageDescriptorStorageImages={}，maxDescriptorSetStorageImages={}",
+            demand.storage_images, limits.maxPerStageDescriptorStorageImages, limits.maxDescriptorSetStorageImages),
         Rejection::Storage => format!("storage描述符需要{}项，maxPerStageDescriptorStorageBuffers={}，maxDescriptorSetStorageBuffers={}",
             demand.storage, limits.maxPerStageDescriptorStorageBuffers, limits.maxDescriptorSetStorageBuffers),
         Rejection::Resources => format!("程序compute stage资源需要{}项，maxPerStageResources为{}", demand.resources, limits.maxPerStageResources),

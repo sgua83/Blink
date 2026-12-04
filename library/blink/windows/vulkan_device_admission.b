@@ -15,15 +15,16 @@ struct VkQueueFamilyProperties {
 extern "C" DeviceDemand program_demand(address context,cfn<ProgramShape,address> next,
     cfn<StageShape,address,u64> stage) on cpu requires nonzero(next) requires nonzero(stage)
 {
-    DeviceDemand demand=DeviceDemand(0u64,0u64,0u64,0u64,0u64,0,0);
+    DeviceDemand demand=DeviceDemand(0u64,0u64,0u64,0u64,0u64,0u64,0,0);
     while (true) {
         ProgramShape shape=next(context);
         if (shape.present == 0) { return demand; }
         if (shape.stages == 0u64) { continue; }
         let storage=shape.buffers+shape.auxiliary;
-        let resources=storage+shape.textures;
+        let resources=storage+shape.sampled_images+shape.storage_images;
         if (shape.uniforms > demand.uniforms) { demand.uniforms=shape.uniforms; }
-        if (shape.textures > demand.textures) { demand.textures=shape.textures; }
+        if (shape.sampled_images > demand.sampled_images) { demand.sampled_images=shape.sampled_images; }
+        if (shape.storage_images > demand.storage_images) { demand.storage_images=shape.storage_images; }
         if (storage > demand.storage) { demand.storage=storage; }
         if (resources > demand.resources) { demand.resources=resources; }
         if (shape.accelerations > demand.accelerations) { demand.accelerations=shape.accelerations; }
@@ -40,9 +41,12 @@ extern "C" DeviceDemand program_demand(address context,cfn<ProgramShape,address>
 extern "C" Rejection reject_limits(DeviceDemand demand,Limits limits) on cpu {
     if (limits.api_version < VULKAN_1_2) { return Rejection::Version; }
     if (demand.uniforms > limits.push_constants) { return Rejection::PushConstants; }
-    if (demand.textures > u64(limits.stage_samplers) || demand.textures > u64(limits.stage_sampled_images)
-        || demand.textures > u64(limits.set_samplers) || demand.textures > u64(limits.set_sampled_images)) {
+    if (demand.sampled_images > u64(limits.stage_samplers) || demand.sampled_images > u64(limits.stage_sampled_images)
+        || demand.sampled_images > u64(limits.set_samplers) || demand.sampled_images > u64(limits.set_sampled_images)) {
         return Rejection::Textures;
+    }
+    if (demand.storage_images > u64(limits.stage_storage_images) || demand.storage_images > u64(limits.set_storage_images)) {
+        return Rejection::StorageImages;
     }
     if (demand.storage > u64(limits.stage_storage) || demand.storage > u64(limits.set_storage)) { return Rejection::Storage; }
     if (demand.resources > u64(limits.stage_resources)) { return Rejection::Resources; }

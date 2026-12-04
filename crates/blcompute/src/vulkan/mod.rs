@@ -373,7 +373,8 @@ impl Device {
         candidates: impl IntoIterator<Item = PhysicalDevice>,
         programs: impl IntoIterator<Item = &'a Program>,
     ) -> Result<Self> {
-        let (demand, requirements) = admission::demand(programs.into_iter());
+        let layouts = programs.into_iter().map(|program| (program, program.auxiliary_buffers()));
+        let (demand, requirements) = admission::demand(layouts);
         let required = admission::RequiredFeatures::new(&requirements, subgroup_operation_mask(requirements.subgroup));
         let DeviceRequirements { ray_query, sorting, maximal_reconvergence, texture_indexing,
             position_fetch, float64, integer8, integer16, atomic64, shared_atomic64, subgroup, .. } = requirements;
@@ -1516,27 +1517,9 @@ impl GpuProgram {
         }
         let auxiliary = program.auxiliary_buffers();
         if has_pipeline {
-            let limits = &inner.properties.limits;
-            let texture_count = program.texture_count();
-            if texture_count > limits.maxPerStageDescriptorSampledImages as usize
-                || texture_count > limits.maxPerStageDescriptorSamplers as usize
-                || texture_count > limits.maxDescriptorSetSampledImages as usize
-                || texture_count > limits.maxDescriptorSetSamplers as usize
-            {
-                return Err(error("纹理绑定数量超出设备能力"));
-            }
-            let storage_count = program.buffers().len() + auxiliary;
-            if program.uniform_bytes() > limits.maxPushConstantsSize
-                || storage_count > limits.maxPerStageDescriptorStorageBuffers as usize
-                || storage_count > limits.maxDescriptorSetStorageBuffers as usize
-                || storage_count + texture_count > limits.maxPerStageResources as usize
-                || program.stages().iter().any(|s| {
-                    s.workgroup_width() > limits.maxComputeWorkGroupInvocations
-                        || s.workgroup_width() > limits.maxComputeWorkGroupSize[0]
-                        || s.shared_bytes() > limits.maxComputeSharedMemorySize as u64
-                })
-            {
-                return Err(error("计算程序超出目标设备的资源能力"));
+            let (demand, _) = admission::demand(std::iter::once((program, auxiliary)));
+            if let Some(reason) = admission::limits(demand, &inner.properties) {
+                return Err(error(reason));
             }
         }
         let program = image.shared_program();

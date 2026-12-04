@@ -1,17 +1,18 @@
 module blink.windows.vulkan_device_admission;
 
 struct ProgramShape {
-    u64 stages; u64 buffers; u64 auxiliary; u64 textures; u64 accelerations;
+    u64 stages; u64 buffers; u64 auxiliary; u64 sampled_images; u64 storage_images; u64 accelerations;
     u32 uniforms; u32 present;
 };
 struct StageShape { u32 width; u64 shared_bytes; };
 struct DeviceDemand {
-    u64 textures; u64 storage; u64 resources; u64 accelerations; u64 shared_bytes;
+    u64 sampled_images; u64 storage_images; u64 storage; u64 resources; u64 accelerations; u64 shared_bytes;
     u32 uniforms; u32 workgroup_width;
 };
 struct Limits {
     u32 api_version; u32 push_constants; u32 stage_samplers; u32 stage_sampled_images;
-    u32 set_samplers; u32 set_sampled_images; u32 stage_storage; u32 set_storage;
+    u32 set_samplers; u32 set_sampled_images; u32 stage_storage_images; u32 set_storage_images;
+    u32 stage_storage; u32 set_storage;
     u32 stage_resources; u32 invocations; u32 workgroup_width; u32 shared_bytes;
 };
 struct RequiredFeatures {
@@ -36,7 +37,7 @@ enum Rejection:u32 {
     Ready=0; Version=1; PushConstants=2; Textures=3; Storage=4; Resources=5; Workgroup=6; SharedMemory=7;
     BufferAtomics=8; SharedAtomics=9; Integer8=10; Integer16=11; SubgroupExtended=12;
     TextureIndexing=13; Reconvergence=14; Preserve32=15; Preserve64=16; SubgroupOperations=17;
-    Sorting=18; DeviceAddress=19; RayQuery=20; PositionFetch=21; Float64=22; Accelerations=23;
+    Sorting=18; DeviceAddress=19; RayQuery=20; PositionFetch=21; Float64=22; Accelerations=23; StorageImages=24;
 };
 struct PropertyAdmission { u32 subgroup; u32 preserve32; u32 preserve64; Rejection rejection; };
 struct QueueFamily { u32 index; u32 timestamp_bits; u32 found; u32 allocation_failed; };
