@@ -2,8 +2,10 @@ use super::{
     Acceleration, Commands, Compiled, Result, TextureInput, VkDescriptorBufferInfo, VkDescriptorSet,
     VkDescriptorSetLayout, VkDevice, check, error, texture::DescriptorImageInfo,
 };
+use blanguage::ir::TextureBinding;
 use std::{
     ffi::c_void,
+    marker::PhantomData,
     ptr::{NonNull, from_ref, null},
 };
 
@@ -13,14 +15,37 @@ pub(super) type UpdateDescriptors =
     unsafe extern "system" fn(VkDevice, u32, *const c_void, u32, *const c_void);
 
 #[repr(C)]
-struct DescriptorInputs {
+pub(super) struct TextureBindings<'a> {
+    entries: *const c_void,
+    count: usize,
+    elements: unsafe extern "C" fn(*const c_void, usize) -> u32,
+    borrowed: PhantomData<&'a [TextureBinding]>,
+}
+
+impl<'a> TextureBindings<'a> {
+    pub(super) fn new(bindings: &'a [TextureBinding]) -> Self {
+        Self {
+            entries: bindings.as_ptr().cast(),
+            count: bindings.len(),
+            elements: texture_elements,
+            borrowed: PhantomData,
+        }
+    }
+}
+
+unsafe extern "C" fn texture_elements(entries: *const c_void, index: usize) -> u32 {
+    let binding = unsafe { &*entries.cast::<TextureBinding>().add(index) };
+    binding.elements()
+}
+
+#[repr(C)]
+struct DescriptorInputs<'a> {
     buffers: *const VkDescriptorBufferInfo,
     buffer_count: usize,
     accelerations: *const u64,
     acceleration_count: usize,
     images: *const DescriptorImageInfo,
-    image_counts: *const u32,
-    image_binding_count: usize,
+    textures: TextureBindings<'a>,
 }
 
 #[repr(C)]
@@ -63,7 +88,7 @@ unsafe extern "C" {
         device: VkDevice,
         pool: u64,
         layout: VkDescriptorSetLayout,
-        inputs: DescriptorInputs,
+        inputs: DescriptorInputs<'_>,
         slots: DescriptorSlots,
     ) -> *mut c_void;
     #[link_name = "blink.windows.vulkan_descriptors::descriptor_step"]
@@ -98,15 +123,13 @@ impl<'a> DescriptorWriter<'a> {
     ) -> Result<Self> {
         let structures: Vec<_> = accelerations.iter().map(|structure| *structure.handle()).collect();
         let images: Vec<_> = textures.iter().map(TextureInput::descriptor).collect();
-        let image_counts: Vec<_> = compiled.program.textures().iter().map(|texture| texture.elements()).collect();
         let inputs = DescriptorInputs {
             buffers: infos.as_ptr(),
             buffer_count: infos.len(),
             accelerations: structures.as_ptr(),
             acceleration_count: structures.len(),
             images: images.as_ptr(),
-            image_counts: image_counts.as_ptr(),
-            image_binding_count: image_counts.len(),
+            textures: TextureBindings::new(compiled.program.textures()),
         };
         let slots = DescriptorSlots {
             indirect: compiled.program.indirect_buffer(),

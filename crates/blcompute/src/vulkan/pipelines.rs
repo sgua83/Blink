@@ -1,4 +1,7 @@
-use super::{Inner, Program, Result, VkDescriptorSetLayout, VkDevice, VkPipeline, VkPipelineLayout, check, error};
+use super::{
+    Inner, Program, Result, VkDescriptorSetLayout, VkDevice, VkPipeline, VkPipelineLayout,
+    check, descriptors::TextureBindings, error,
+};
 use std::{ffi::{CStr, c_char, c_void}, ptr::NonNull, rc::Rc};
 
 pub(super) type CreateVulkanObject =
@@ -8,9 +11,8 @@ pub(super) type CreatePipelines =
     unsafe extern "system" fn(VkDevice, u64, u32, *const c_void, *const c_void, *mut VkPipeline) -> i32;
 
 #[repr(C)]
-struct PipelineLayoutInput {
-    texture_counts: *const u32,
-    texture_bindings: usize,
+struct PipelineLayoutInput<'a> {
+    textures: TextureBindings<'a>,
     buffers: usize,
     accelerations: usize,
     auxiliary: usize,
@@ -69,7 +71,7 @@ unsafe extern "C" {
     #[link_name = "blink.windows.vulkan_pipelines::create_pipeline_layout"]
     fn start_pipeline_layout(
         device: VkDevice,
-        input: PipelineLayoutInput,
+        input: PipelineLayoutInput<'_>,
         driver: LayoutDriver,
     ) -> PipelineLayoutResult;
     #[link_name = "blink.windows.vulkan_pipelines::create_pipeline"]
@@ -100,10 +102,8 @@ pub(super) struct NativePipelines {
 
 impl NativePipelines {
     pub(super) fn new(inner: Rc<Inner>, program: &Program, auxiliary: usize) -> Result<Self> {
-        let counts: Vec<_> = program.textures().iter().map(|texture| texture.elements()).collect();
         let input = PipelineLayoutInput {
-            texture_counts: counts.as_ptr(),
-            texture_bindings: counts.len(),
+            textures: TextureBindings::new(program.textures()),
             buffers: program.buffers().len(),
             accelerations: program.accelerations().len(),
             auxiliary,

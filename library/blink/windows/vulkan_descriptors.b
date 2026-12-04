@@ -53,8 +53,8 @@ VkWriteDescriptorSet buffer_write(u64 set, u64 binding, address buffer) on cpu {
 }
 
 extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout,
-    DescriptorInputs inputs, DescriptorSlots slots) on cpu {
-    let base = inputs.buffer_count + inputs.acceleration_count + inputs.image_binding_count;
+    DescriptorInputs inputs, DescriptorSlots slots) on cpu requires nonzero(inputs.textures.elements) {
+    let base = inputs.buffer_count + inputs.acceleration_count + inputs.textures.count;
     let write_bytes = (base + 4u64) * size_of<VkWriteDescriptorSet>();
     let bytes = size_of<Writer>() + write_bytes + inputs.acceleration_count * size_of<AccelerationBinding>();
     let owner = HeapAlloc(GetProcessHeap(), 0, bytes);
@@ -84,8 +84,8 @@ extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout
     }
     u64 image = 0u64;
     i = 0u64;
-    while (i < inputs.image_binding_count) {
-        let count = unsafe_position<u32>(offset(inputs.image_counts, i * size_of<u32>()));
+    while (i < inputs.textures.count) {
+        let count = inputs.textures.elements(inputs.textures.entries, i);
         let binding = inputs.buffer_count + inputs.acceleration_count + i;
         unsafe_position<VkWriteDescriptorSet>(write_at(writes, binding)) =
             VkWriteDescriptorSet(35, address(), 0u64, u32(binding), 0, count, 1,

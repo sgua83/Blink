@@ -54,10 +54,10 @@ void emit_binding(address records, u64 index, u32 descriptor, u32 count) on cpu 
         VkDescriptorSetLayoutBinding(u32(index), descriptor, count, 0x20, address());
 }
 
-void emit_bindings(address records, PipelineLayoutInput input) on cpu {
+void emit_bindings(address records, PipelineLayoutInput input) on cpu requires nonzero(input.textures.elements) {
     let resource_start = input.buffers;
     let texture_start = resource_start + input.accelerations;
-    let auxiliary_start = texture_start + input.texture_bindings;
+    let auxiliary_start = texture_start + input.textures.count;
     let end = auxiliary_start + input.auxiliary;
     u64 index = 0u64;
     while (index < resource_start) {
@@ -69,7 +69,7 @@ void emit_bindings(address records, PipelineLayoutInput input) on cpu {
         index += 1u64;
     }
     while (index < auxiliary_start) {
-        let count = unsafe_position<u32>(offset(input.texture_counts, (index - texture_start) * size_of<u32>()));
+        let count = input.textures.elements(input.textures.entries, index - texture_start);
         emit_binding(records, index, 1, count);
         index += 1u64;
     }
@@ -81,12 +81,12 @@ void emit_bindings(address records, PipelineLayoutInput input) on cpu {
 
 extern "C" PipelineLayoutResult create_pipeline_layout(address device, PipelineLayoutInput input, LayoutDriver driver)
     on cpu requires nonzero(driver.create_set_layout) requires nonzero(driver.create_pipeline_layout)
-    requires nonzero(driver.destroy_set_layout) {
+    requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.elements) {
     let owner = HeapAlloc(GetProcessHeap(), 0, size_of<Pipelines>());
     if (owner == address()) {
         return PipelineLayoutResult(address(), 0u64, 0u64, PipelineFailure::HostMemory, i32(0));
     }
-    let count = input.buffers + input.accelerations + input.texture_bindings + input.auxiliary;
+    let count = input.buffers + input.accelerations + input.textures.count + input.auxiliary;
     let records = count == 0u64 ? address() :
         HeapAlloc(GetProcessHeap(), 0, count * size_of<VkDescriptorSetLayoutBinding>());
     if (count != 0u64 && records == address()) {

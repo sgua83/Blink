@@ -1,8 +1,8 @@
 module blink.windows.vulkan_pipelines;
+import blink.windows.vulkan_descriptors;
 
 struct PipelineLayoutInput {
-    address texture_counts;
-    u64 texture_bindings;
+    TextureBindings textures;
     u64 buffers;
     u64 accelerations;
     u64 auxiliary;
@@ -46,7 +46,7 @@ struct PipelineResult { u64 pipeline; PipelineFailure failure; i32 status; };
 
 extern "C" PipelineLayoutResult create_pipeline_layout(address device, PipelineLayoutInput input, LayoutDriver driver)
     on cpu requires nonzero(driver.create_set_layout) requires nonzero(driver.create_pipeline_layout)
-    requires nonzero(driver.destroy_set_layout);
+    requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.elements);
 extern "C" PipelineResult create_pipeline(address owner, PipelineShader shader, ShaderDriver driver)
     on cpu requires nonzero(driver.create_shader) requires nonzero(driver.destroy_shader)
     requires nonzero(driver.create_pipeline);
