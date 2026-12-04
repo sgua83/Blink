@@ -185,7 +185,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "ownership_position" => &["fact_key"],
                 "ownership_projection" => &["numeric_literal"],
                 "ownership_presence" => &["ownership_position", "fact_key", "clause_storage", "proof_facts", "ordered_tree"],
-                "clause_storage" => &["proof_facts", "fact_key", "numeric_bounds", "output_bindings"],
+                "clause_storage" => &["proof_facts", "fact_key", "numeric_bounds", "output_bindings", "ordered_tree"],
                 "capture_inputs" => &["declarations", "ordered_tree"],
                 "output_bindings" => &["fact_key", "proof_facts", "proof_origins", "ordered_tree"],
                 "length_proof" => &["output_bindings", "fact_key", "proof_facts", "scalar_fold", "builtin_type", "scalar_ranges", "ordered_tree"],
@@ -222,7 +222,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "common_facts" => &["fact_key", "proof_facts", "scalar_fold", "output_bindings", "ordered_tree"],
                 "condition_codec" => &["value_wire", "contract_codec", "condition_index", "clause_storage", "proof_facts", "ordered_tree"],
                 "condition_order" => &["condition_index", "condition_evaluation", "contract_codec", "clause_storage", "fact_key", "proof_facts", "ordered_tree"],
-                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "scalar_fold"],
+                "contract_codec" => &["value_wire", "fact_key", "proof_facts", "scalar_fold", "ordered_tree"],
                 "condition_slots" => &["clause_storage", "condition_index", "fact_key",
                     "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
                 "host_file" => {

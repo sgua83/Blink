@@ -1,4 +1,5 @@
 module bootstrap.contract_codec;
+import bootstrap.ordered_tree;
 import codec.builtin_type;
 
 void numeric_write_scalar(BuiltinScalar value,address output,cfn<void,address,address,u64> append) on cpu requires nonzero(append) {

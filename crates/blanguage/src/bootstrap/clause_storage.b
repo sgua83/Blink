@@ -1,4 +1,5 @@
 module bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
 
