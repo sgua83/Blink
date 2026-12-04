@@ -1,5 +1,5 @@
 use crate::{
-    Definition, World,
+    Definition, World, generics,
     ast::*,
     syntax::{Expr, ExprKind, Stmt, StmtKind, MatchArm, ParallelDomain, Block, Expressions, MatchArms},
     ir::{self, *},
@@ -33,7 +33,6 @@ pub(crate) use native_function::{
     compiled_task_signature, module_bindings, module_instance_arguments,
 };
 mod flow;
-pub(crate) mod generics;
 mod matrix;
 mod operators;
 mod numeric_literal;

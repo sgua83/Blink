@@ -89,7 +89,7 @@ pub(super) async fn signature_named<'a>(world:&World,caller:&LexicalScope,name:&
   NamedNeed::Contracts=>{let value=instance.as_ref().unwrap();contracts=Some(reference_contracts(value.contracts(),value.definition.function.params()));},
   NamedNeed::Result=>{let value=instance.as_ref().unwrap();let d=&value.definition;result=Some(unsafe{world.call(value.bindings.type_name(world,&d.function.result(),(&d.source,&d.module,&d.imports),d.function.span())).await}?);},
   NamedNeed::Parameter=>{let value=instance.as_ref().unwrap();let d=&value.definition;let parameter=d.function.params().at(cursor.index as usize);let ty=unsafe{world.call(value.bindings.type_name(world,&parameter.ty(),(&d.source,&d.module,&d.imports),parameter.span())).await}?;parameters.push((parameter.access(),ty));},
-  NamedNeed::Bind=>{let d=&instance.as_ref().unwrap().definition;ty=Some(unsafe{world.call(world.bind_c_function_reference(result.take().unwrap(),std::mem::take(&mut parameters),contracts.as_ref().unwrap(),(&d.source,d.function.span(),&d.module,&d.imports))).await}?.into_ty());},
+  NamedNeed::Bind=>{let d=&instance.as_ref().unwrap().definition;ty=Some(unsafe{world.call(crate::c_function::declaration(world,result.take().unwrap(),std::mem::take(&mut parameters),contracts.as_ref().unwrap(),(&d.source,d.function.span(),&d.module,&d.imports))).await}?.into_ty());},
   NamedNeed::Complete=>return Ok((instance.take().unwrap(),ty.take().unwrap())),
  }}
 }

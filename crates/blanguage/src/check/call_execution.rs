@@ -19,6 +19,43 @@ use std::ffi::c_void;
 #[derive(Clone,Copy,Default)]
 #[repr(C)] struct Count{present:u32,value:u32}
 impl From<Option<u32>> for Count{fn from(value:Option<u32>)->Self{match value{None=>Self{present:0,value:0},Some(value)=>Self{present:1,value}}}}
+
+impl Builder<'_> {
+    pub(super) async fn specialized_arguments(
+        &self, key: String, arguments: &[Argument], explicit: Option<&[GenericArgument]>, span: Span,
+    ) -> Result<generics::Instance> {
+        use generics::Actual;
+        let project = |index: usize| match &arguments[index] {
+            Argument::Acceleration(_) => Actual { ty: None, count: None },
+            Argument::Texture(texture) => Actual { ty: None, count: texture.shape(self.program) },
+            Argument::OwnedValue(value) | Argument::OwnedReference { value, .. } =>
+                Actual::value(&value.value.ty),
+            Argument::Value(value) => Actual::value(&value.ty),
+            Argument::Dataset(view) => Actual {
+                ty: Some(std::borrow::Cow::Borrowed(self.dataset_layout(view).1)),
+                count: self.program.buffers[view.binding].count,
+            },
+            Argument::BorrowedData(reference) =>
+                Actual::dataset(reference.element_layout().1, reference.count),
+            Argument::ApplicationData(data) => Actual::dataset(&data.ty, data.count),
+            Argument::Scoped { value, .. } => match value {
+                Returned::Dataset(data) => Actual::dataset(&data.ty, data.count),
+                Returned::OwnedValue(value) => Actual::value(&value.value.ty),
+                Returned::Value(value) => Actual::value(&value.ty),
+                Returned::Unit => unreachable!(),
+            },
+            Argument::Tile(view) => Actual::value(&view.ty),
+            Argument::Atomic(place) => Actual::value(place.ty()),
+            Argument::Reference(binding) => Actual::value(binding.place.ty()),
+        };
+        let context = (self.scope.source(), self.scope.module(), self.scope.imports());
+        unsafe {
+            self.world.call(generics::specialize_projected(
+                self.world, &key, arguments.len(), &project, explicit, context, span,
+            )).await
+        }
+    }
+}
 #[derive(Clone,Copy,Default)]
 #[repr(C)] struct InlineFacts{
  target:u32,callee_target:u32,kind:u32,recursive:u32,

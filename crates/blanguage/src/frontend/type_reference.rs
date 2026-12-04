@@ -138,7 +138,7 @@ pub(super) async fn bind<'world>(world:&'world World,input:&TypeName,source:&Sou
         if let Some(error)=f.error.take(){return Err(error);}
         match need {
             Need::Done=>return Ok(BoundReference{name:unsafe{f.result.assume_init()},record:f.record}),
-            Need::Function=>return unsafe{world.call(world.c_function_reference(input,source,span,module,imports)).await}.map(|value|BoundReference{name:value.into_syntax(),record:None}),
+            Need::Function=>return unsafe{world.call(crate::c_function::reference(world,input,source,span,module,imports)).await}.map(|value|BoundReference{name:value.into_syntax(),record:None}),
             Need::Type=>{
                 let value=unsafe{&*cursor.reference.cast::<TypeName>()};
                 let builtin=Builtin::recognize(&value.name);

@@ -134,7 +134,7 @@ impl Builder<'_>{
     loop{let next=unsafe{resource_step(at,resources.len()as u64)};at=next.cursor;if next.need==0{break;}self.application_movable(resources[(at.index-1)as usize],retained,span)?;}
    }
    UserNeed::Argument=>{argument=Some(cooperative::Argument::resource(unsafe{payload.take().unwrap_unchecked()}));}
-   UserNeed::Instance=>{instance=Some(unsafe{self.world.call(self.specialized_function(value.value.ty.cleanup.as_ref().unwrap_unchecked().clone(),std::slice::from_ref(argument.as_ref().unwrap_unchecked()),span)).await}?);}
+   UserNeed::Instance=>{instance=Some(unsafe{self.world.call(self.specialized_arguments(value.value.ty.cleanup.as_ref().unwrap_unchecked().clone(),std::slice::from_ref(argument.as_ref().unwrap_unchecked()),None,span)).await}?);}
    UserNeed::Invoke=>{
     let origin=Arc::new(GeneratedOrigin{reason:ir::GenerationReason::UserOwnedDrop,trigger:self.source_site.clone().map(ir::GenerationAnchor::Syntax)});
     unsafe{self.world.call(self.invoke_returned(instance.take().unwrap_unchecked(),vec![argument.take().unwrap_unchecked()],span,Some(origin),None)).await}?;

@@ -428,7 +428,7 @@ unsafe extern "C" fn failure(
 }
 async fn function(f:&mut Frame<'_>)->Result<()> {
     let c=f.context;
-    let value=unsafe { c.world.call(c.world.c_function_reference(&f.input,c.source,c.span,c.module,c.imports)).await }?;
+    let value=unsafe { c.world.call(crate::c_function::reference(c.world,&f.input,c.source,c.span,c.module,c.imports)).await }?;
     f.current=Some(value.into_ty());Ok(())
 }
 
@@ -540,8 +540,8 @@ unsafe extern "C" fn cleanup_identity(raw: *mut c_void) -> Bytes {
 async fn specialize_cleanup(f:&mut Frame<'_>)->Result<()> {
     let r=f.release.as_mut().unwrap();
     let definition=&f.context.world.functions[&r.name];
-    let instance=unsafe { f.context.world.call(crate::check::generics::specialize(f.context.world,&r.name,
-        &[crate::check::generics::Actual::value(&r.owner.as_ref().unwrap().arguments[0])],None,
+    let instance=unsafe { f.context.world.call(crate::generics::specialize(f.context.world,&r.name,
+        &[crate::generics::Actual::value(&r.owner.as_ref().unwrap().arguments[0])],None,
         (&definition.source,&definition.module,&definition.imports),definition.function.span())).await }
         .map_err(|error|Diagnostic{source:f.context.source.clone(),span:f.context.span,code:error.code,
             message:format!("释放函数 {}：{}",r.name,error.message)})?;

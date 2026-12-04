@@ -4,7 +4,7 @@ use cooperative::Argument;
 use std::{collections::VecDeque, ffi::c_void, ptr};
 
 pub(crate) async fn check_declaration(world: &World, instance: &crate::generics::Instance) -> Result<()> {
-    let signature = unsafe { world.call(crate::function_types::named_signature(world, instance)).await }?;
+    let signature = unsafe { world.call(crate::c_function::named_signature(world, instance)).await }?;
     unsafe { world.call(outputs::validate_named(
         world, instance, |index| signature.parameter_type(index), &signature.result_name, signature.result.as_ref(),
     )).await }
@@ -125,7 +125,7 @@ impl Builder<'_> {
     #[inline(never)]
     pub(super) async fn external_call(&mut self, instance: &crate::generics::Instance, args: Vec<Argument>, span: Span, generated_origin: Option<Arc<GeneratedOrigin>>) -> Result<Option<Value>> {
         let d = &instance.definition;
-        let signature = unsafe { self.world.call(crate::function_types::named_signature(self.world, instance)).await }?;
+        let signature = unsafe { self.world.call(crate::c_function::named_signature(self.world, instance)).await }?;
         let name = d.function.external().unwrap();
         let target = CallTarget::External(ExternalName {library: name.library().into(), symbol: name.symbol().into()});
         unsafe { self.world.call(self.c_call(
@@ -152,7 +152,7 @@ impl Builder<'_> {
             FunctionValueNeed::BadKind=>return self.fail(callee_span,"B263","间接调用目标需要cfn原生C签名值"),
             FunctionValueNeed::Nonzero=>facts.nonzero=u32::from(value.as_ref().unwrap().is_nonzero()),
             FunctionValueNeed::Zero=>return self.fail(callee_span,"B137","调用cfn需要已证明的非零目标；使用同签名空值比较或requires nonzero"),
-            FunctionValueNeed::Signature=>{let function=value.as_ref().unwrap().ty.function.as_deref().unwrap();signature=Some(unsafe{self.world.call(self.world.c_function_signature(function,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);},
+            FunctionValueNeed::Signature=>{let function=value.as_ref().unwrap().ty.function.as_deref().unwrap();signature=Some(unsafe{self.world.call(crate::c_function::signature(self.world,function,self.scope.source(),span,self.scope.module(),self.scope.imports())).await}?);},
             FunctionValueNeed::Arguments=>{arguments=prepare.take().unwrap()(self,&signature.as_ref().unwrap().0).await?;facts.present=u32::from(arguments.is_some());},
             FunctionValueNeed::Contracts=>facts.contracts=u32::from(!value.as_ref().unwrap().ty.function.as_deref().unwrap().contracts.is_empty()),
             FunctionValueNeed::ReadyPlain=>break false,

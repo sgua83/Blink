@@ -2,6 +2,71 @@
 use crate::{frontend::{Definition, NameResolution}, names::{Bytes, Imports, NameRows}};
 use std::{ffi::c_void, marker::PhantomData, ops::{Deref, Index}, sync::Arc};
 
+#[repr(C)]
+struct InterfaceTypeCursor {
+    next: u64,
+    matches: u32,
+}
+
+#[repr(u32)]
+#[expect(dead_code, reason = "returned by the Blink signature producer")]
+enum InterfaceTypeNeed { Result, Parameter, Match, Mismatch }
+
+#[repr(C)]
+struct InterfaceTypeStep {
+    cursor: InterfaceTypeCursor,
+    need: InterfaceTypeNeed,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.signatures::interface_type_step"]
+    fn interface_type_step(cursor: InterfaceTypeCursor, declared: u64, implemented: u64,
+        matches: u32) -> InterfaceTypeStep;
+}
+
+impl crate::World {
+    pub(crate) async fn check_interface_types(&self, definition: &Definition,
+        bindings: &Arc<crate::generics::Bindings>,
+    ) -> crate::Result<()> {
+        let Some(declaration) = &definition.interface_declaration else { return Ok(()); };
+        let implementation = &definition.function;
+        let interface = &self.modules[&definition.module].interface;
+        let declared = declaration.params();
+        let implemented = implementation.params();
+        let bind = async |ty: &crate::syntax::Type, source: &crate::Source,
+                          span: crate::ast::Span| -> crate::Result<crate::ast::TypeName> {
+            let context = (source, definition.module.as_str(), &definition.imports);
+            let name = unsafe { self.call(bindings.type_name(self, ty, context, span)).await }?;
+            unsafe { self.call(self.type_reference(&name, source, span, context.1, context.2)).await }
+        };
+        let mut cursor = InterfaceTypeCursor { next: 0, matches: 0 };
+        let mut matches = 0;
+        loop {
+            let position = cursor.next;
+            let step = unsafe { interface_type_step(cursor, declared.len() as u64, implemented.len() as u64, matches) };
+            cursor = step.cursor;
+            let (left, left_span, right, right_span) = match step.need {
+                InterfaceTypeNeed::Result => (
+                    declaration.result(), declaration.span(), implementation.result(), implementation.span(),
+                ),
+                InterfaceTypeNeed::Parameter => {
+                    let left = declared.at((position - 1) as usize);
+                    let right = implemented.at((position - 1) as usize);
+                    (left.ty(), left.span(), right.ty(), right.span())
+                }
+                InterfaceTypeNeed::Match => return Ok(()),
+                InterfaceTypeNeed::Mismatch => return definition.source.fail(
+                    implementation.span(), "B028",
+                    format!("{} 的实际类型或函数值合同与 .h 不一致", implementation.name()),
+                ),
+            };
+            let left = unsafe { self.call(bind(&left, &interface.source, left_span)).await }?;
+            let right = unsafe { self.call(bind(&right, &definition.source, right_span)).await }?;
+            matches = u32::from(left == right);
+        }
+    }
+}
+
 type Address = *mut c_void;
 
 #[repr(C)]

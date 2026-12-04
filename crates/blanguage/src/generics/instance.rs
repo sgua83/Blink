@@ -4,7 +4,6 @@
 use super::*;
 use crate::{
     Definition, Diagnostic,
-    check::generics::Actual,
     frontend::declarations::ResolutionCatalog,
     syntax::{self, wire},
 };
@@ -313,9 +312,15 @@ struct Context<'a> {
     imports: &'a crate::names::Imports,
     span: Span,
 }
+enum Actuals<'a, 'b> {
+    Prepared(&'a [Actual<'b>]),
+    Projected { count: usize, read: &'a dyn Fn(usize) -> Actual<'b> },
+}
+
 struct Frame<'a, 'b> {
     context: Context<'a>,
-    actuals: &'a [Actual<'b>],
+    actuals: Actuals<'a, 'b>,
+    projected: Option<Actual<'b>>,
     explicit: Option<&'a [GenericArgument]>,
     current: Option<Ty>,
     matches: Vec<Matching>,
@@ -448,14 +453,16 @@ unsafe extern "C" fn fail(
     });
 }
 unsafe extern "C" fn actual(raw: *mut c_void, index: u64) -> ActualArgument {
-    let f = unsafe { &*raw.cast::<Frame<'_, '_>>() };
-    let value = &f.actuals[index as usize];
+    let f = unsafe { frame(raw) };
+    let selected: &Actual<'_> = match &f.actuals {
+        Actuals::Prepared(actuals) => &actuals[index as usize],
+        // The B specialization cursor requests another actual only after the
+        // current match is done. Until then the frame owns this projected Ty.
+        Actuals::Projected { read, .. } => f.projected.insert(read(index as usize)),
+    };
     ActualArgument {
-        ty: value
-            .ty
-            .as_deref()
-            .map_or_else(TypeInfo::absent, TypeInfo::of),
-        count: optional(value.count),
+        ty: selected.ty.as_deref().map_or_else(TypeInfo::absent, TypeInfo::of),
+        count: optional(selected.count),
     }
 }
 unsafe extern "C" fn explicit_argument(raw: *mut c_void, index: u64) -> SemanticInfo {
@@ -645,16 +652,20 @@ impl<'a, 'b> Specialization<'a, 'b> {
     fn new(
         world: &'a World,
         key: &'a str,
-        actuals: &'a [Actual<'b>],
+        actuals: Actuals<'a, 'b>,
         explicit: Option<&'a [GenericArgument]>,
         (source, module, imports): (&'a Source, &'a str, &'a crate::names::Imports),
         span: Span,
     ) -> Self {
         let callee = &world.functions[key];
+        let count = match &actuals {
+            Actuals::Prepared(values) => values.len(),
+            Actuals::Projected { count, .. } => *count,
+        };
         let cursor = unsafe {
             specialize_start(
                 callee.function.signature_node(),
-                actuals.len() as u64,
+                count as u64,
                 wire::Optional {
                     present: u32::from(explicit.is_some()),
                     value: explicit.map_or(0, |v| v.len() as u64),
@@ -672,6 +683,7 @@ impl<'a, 'b> Specialization<'a, 'b> {
                     span,
                 },
                 actuals,
+                projected: None,
                 explicit,
                 current: None,
                 matches: Vec::new(),
@@ -699,6 +711,29 @@ pub(crate) async fn specialize(
     actuals: &[Actual<'_>],
     explicit: Option<&[GenericArgument]>,
     context: (&Source, &str, &crate::names::Imports),
+    span: Span,
+) -> Result<Instance> {
+    specialize_actuals(world, key, Actuals::Prepared(actuals), explicit, context, span).await
+}
+
+pub(crate) async fn specialize_projected<'a, 'b>(
+    world: &World,
+    key: &str,
+    count: usize,
+    read: &'a dyn Fn(usize) -> Actual<'b>,
+    explicit: Option<&[GenericArgument]>,
+    context: (&Source, &str, &crate::names::Imports),
+    span: Span,
+) -> Result<Instance> {
+    specialize_actuals(world, key, Actuals::Projected { count, read }, explicit, context, span).await
+}
+
+async fn specialize_actuals<'a, 'b>(
+    world: &'a World,
+    key: &'a str,
+    actuals: Actuals<'a, 'b>,
+    explicit: Option<&'a [GenericArgument]>,
+    context: (&'a Source, &'a str, &'a crate::names::Imports),
     span: Span,
 ) -> Result<Instance> {
     let mut query = Specialization::new(world, key, actuals, explicit, context, span);

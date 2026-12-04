@@ -8,6 +8,19 @@ extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KER
 extern "C" i32 HeapFree(handle heap,u32 flags,address rows) on cpu from "KERNEL32.dll";
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
+extern "C" InterfaceTypeStep interface_type_step(InterfaceTypeCursor cursor,
+    u64 declared, u64 implemented, u32 matches) on cpu {
+    if (cursor.next == 0u64) {
+        return InterfaceTypeStep(InterfaceTypeCursor(1u64, 1), InterfaceTypeNeed::Result);
+    }
+    let same = cursor.matches & matches;
+    if (cursor.next <= declared && cursor.next <= implemented) {
+        return InterfaceTypeStep(InterfaceTypeCursor(cursor.next + 1u64, same), InterfaceTypeNeed::Parameter);
+    }
+    return InterfaceTypeStep(InterfaceTypeCursor(cursor.next, same),
+        same != 0 ? InterfaceTypeNeed::Match : InterfaceTypeNeed::Mismatch);
+}
+
 T read_node<T>(StorageView store, u64 offset) on cpu {
     return unsafe_position<T>(unsafe_address(address_bits(store.nodes) + offset));
 }

@@ -15,8 +15,8 @@ mod check;
 #[cfg(feature = "compiler")]
 pub mod dll;
 #[cfg(feature = "compiler")]
-#[cfg(feature = "compiler")]
-mod function_types;
+#[path = "function_types/c_function.rs"]
+mod c_function;
 #[cfg(feature = "compiler")]
 mod generics;
 pub mod ir;

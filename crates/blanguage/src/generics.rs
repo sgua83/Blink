@@ -4,7 +4,21 @@ use std::{ffi::c_void, marker::PhantomData};
 
 mod source_bind;
 mod instance;
-pub(crate) use instance::specialize;
+pub(crate) use instance::{specialize, specialize_projected};
+
+pub(crate) struct Actual<'a> {
+    pub ty: Option<std::borrow::Cow<'a, Ty>>,
+    pub count: Option<u32>,
+}
+
+impl<'a> Actual<'a> {
+    pub(crate) fn dataset(element: &Ty, count: Option<u32>) -> Self {
+        Self { ty: Some(std::borrow::Cow::Owned(Ty::owned_dataset(element.syntax(), count))), count }
+    }
+    pub fn value(ty: &'a Ty) -> Self {
+        Self { ty: Some(std::borrow::Cow::Borrowed(ty)), count: None }
+    }
+}
 
 pub(crate) use instance::is_open;
 #[repr(C)]

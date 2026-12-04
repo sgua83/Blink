@@ -2777,7 +2777,7 @@ impl Builder<'_> {
         )).await }?;
         let Some(parameters)=parameters else {return Ok(None);};
         if let Some(held)=held {self.env.remove(&held);}
-        let worker=unsafe { self.world.call(self.specialized_function(key,&parameters,span)).await }?;
+        let worker=unsafe { self.world.call(self.specialized_arguments(key,&parameters,None,span)).await }?;
         unsafe { self.world.call(self.native_function(worker,parameters,span,None,None,Some(packed))).await }
     }
 

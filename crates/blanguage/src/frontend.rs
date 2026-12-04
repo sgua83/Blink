@@ -1189,7 +1189,7 @@ pub(crate) fn compile_world(
                             (source, &definition.module, &definition.imports), span)).await }?),
                         None => None,
                     };
-                    unsafe { world.call(check::generics::specialize(world, key, &[], arguments.as_deref(),
+                    unsafe { world.call(crate::generics::specialize(world, key, &[], arguments.as_deref(),
                         (source, &definition.module, &definition.imports), span)).await }
                 }) }?;
                 (instance, route, false)
@@ -1632,7 +1632,7 @@ impl World {
                 ReferenceNeed::Signature => {
                     let function = ty.function.as_deref().unwrap();
                     (parameters, result, _) = unsafe {
-                        self.call(self.c_function_signature(function, source, span, module, imports)).await
+                        self.call(crate::c_function::signature(self, function, source, span, module, imports)).await
                     }?;
                     unsafe {
                         self.call(crate::check::outputs::validate_function_contracts(
