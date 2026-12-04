@@ -66,7 +66,7 @@ struct LengthProofPath {
 type RequiredLengthPath = unsafe extern "C" fn(*mut c_void) -> LengthProofPath;
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.output_bindings::equal_length_proofs"]
+    #[link_name = "bootstrap.length_proof::equal_length_proofs"]
     fn equal_length_proofs(left: LengthProofInput, right: LengthProofInput, context: *mut c_void,
         required: RequiredLengthPath) -> bool;
 }
