@@ -815,6 +815,13 @@ struct GraphRequests<'a, 'source> {
     units: &'a [Unit<'source>],
     archives: &'a [(&'source Path, &'source [usize])],
     library: Option<&'source Path>,
+    interfaces: &'source [(&'source str, &'source crate::module::Imported)],
+}
+
+enum GraphProvider<'source> {
+    Unit(usize),
+    Object(&'source Object),
+    Interface(&'source str, &'source crate::module::Imported),
 }
 
 #[repr(C)]
@@ -880,9 +887,14 @@ unsafe extern "C" fn graph_row(units: *const c_void, index: usize) -> GraphRow {
         let (_, members) = requests.archives[index - requests.units.len()];
         return GraphRow { dependencies: members.as_ptr().cast(), count: members.len(), kind: GraphUnitKind::Archive };
     };
+    let (dependencies, count) = if requests.interfaces.is_empty() {
+        (unit.dependencies.as_ptr().cast(), unit.dependencies.len())
+    } else {
+        (requests.interfaces.as_ptr().cast(), requests.interfaces.len())
+    };
     GraphRow {
-        dependencies: unit.dependencies.as_ptr().cast(),
-        count: unit.dependencies.len(),
+        dependencies,
+        count,
         kind: match unit.kind {
             UnitKind::Entry { target: Target::Cpu, .. }
                 if unit.dependencies.iter().any(|input| matches!(input, Dependency::Unit(_))) =>
@@ -899,6 +911,10 @@ unsafe extern "C" fn graph_edge(dependencies: *const c_void, index: usize) -> Gr
         Dependency::Unit(index) => GraphEdge { index, external: 0 },
         Dependency::Object(object) => GraphEdge { index: ptr::from_ref(object).expose_provenance(), external: 1 },
     }
+}
+
+unsafe extern "C" fn interface_edge(_: *const c_void, index: usize) -> GraphEdge {
+    GraphEdge { index, external: 1 }
 }
 
 #[repr(C)]
@@ -963,22 +979,25 @@ impl<'object> GraphPlan<'object> {
         }
     }
 
-    fn provider(&self, id: usize) -> Dependency<'object> {
+    fn provider(&self, id: usize, interfaces: &[(&'object str, &'object crate::module::Imported)]) -> GraphProvider<'object> {
         if id < self.units {
-            Dependency::Unit(id)
+            return GraphProvider::Unit(id);
+        }
+        let external = self.ids()[id - self.units];
+        if interfaces.is_empty() {
+            let object = ptr::with_exposed_provenance::<Object>(external);
+            // The plan retains only the borrowed identities supplied by graph_edge.
+            GraphProvider::Object(unsafe { &*object })
         } else {
-            let object = ptr::with_exposed_provenance::<Object>(self.ids()[id - self.units]);
-            // Each identity in the prefix came from a borrowed Dependency::Object.
-            Dependency::Object(unsafe { &*object })
+            let (name, provider) = interfaces[external];
+            GraphProvider::Interface(name, provider)
         }
     }
 
-    fn dependencies(&self, unit: usize) -> impl ExactSizeIterator<Item = Dependency<'object>> + Clone + '_ {
-        let ids = self.ids();
+    fn dependency_ids(&self, unit: usize) -> &[usize] {
         // A successful B plan initializes one provider row per input unit.
         let rows = unsafe { std::slice::from_raw_parts(self.storage.providers, self.units) };
-        let row = rows[unit];
-        row.slice(ids).iter().copied().map(move |id| self.provider(id))
+        rows[unit].slice(self.ids())
     }
 
     fn contract(&self, unit: usize) -> usize {
@@ -1100,6 +1119,7 @@ struct GraphExecution<'graph, 'source> {
     prepared: &'graph [Prepared<'source>],
     inputs: &'graph [Inputs],
     archives: &'graph [(&'source Path, &'source [usize])],
+    interfaces: &'source [(&'source str, &'source crate::module::Imported)],
     plan: GraphPlan<'source>,
     semaphore: *mut c_void,
 }
@@ -1170,12 +1190,13 @@ impl Published {
         }
     }
 
-    fn imports(&self, plan: &GraphPlan<'_>, unit: usize) -> crate::codec::Result<crate::module::Imports> {
+    fn imports(&self, graph: &GraphExecution<'_, '_>, unit: usize) -> crate::codec::Result<crate::module::Imports> {
         let mut imports = crate::module::Imports::default();
-        for provider in plan.dependencies(unit) {
+        for provider in graph.dependencies(unit) {
             match provider {
-                Dependency::Unit(id) => self.import_into(plan.interface(id), &mut imports)?,
-                Dependency::Object(value) => imports.object(value)?,
+                GraphProvider::Unit(id) => self.import_into(graph.plan.interface(id), &mut imports)?,
+                GraphProvider::Object(value) => imports.object(value)?,
+                GraphProvider::Interface(name, value) => imports.insert_provider(name.to_owned(), value.clone())?,
             }
         }
         Ok(imports)
@@ -1193,7 +1214,11 @@ impl Published {
     }
 }
 
-impl GraphExecution<'_, '_> {
+impl<'source> GraphExecution<'_, 'source> {
+    fn dependencies(&self, unit: usize) -> impl ExactSizeIterator<Item = GraphProvider<'source>> + Clone + '_ {
+        self.plan.dependency_ids(unit).iter().map(move |&id| self.plan.provider(id, self.interfaces))
+    }
+
     fn execute<T: Send>(&self, semaphore: *mut c_void,
         run: impl FnOnce(&crate::compiler::Worker) -> Result<T> + Send,
     ) -> Result<T> {
@@ -1258,12 +1283,12 @@ impl GraphExecution<'_, '_> {
         };
         let inputs = &self.inputs[self.plan.capture_index(index)];
         let artifact = Artifact { path: &unit.artifact, replace_existing: unit.replace_existing };
-        let import = || published.imports(&self.plan, index);
+        let import = || published.imports(self, index);
         match (node.work, source.kind) {
             (BuildWork::SourceDeclarations, UnitKind::Object(kind @ ObjectKind::Module(instances))) => {
                 let mut checks = Vec::new();
                 let declared = object::declare_importing(worker, &source.path, &source.root, kind,
-                    artifact, Some(inputs), import, Some(&mut checks))?;
+                    artifact, inputs, import, Some(&mut checks))?;
                 let name = declared.module.clone();
                 let interface = declared.interface();
                 let module = if unit.replace_existing {
@@ -1296,24 +1321,22 @@ impl GraphExecution<'_, '_> {
                 Ok(GraphValue::Output(Output::Object(object)))
             }
             (BuildWork::Object, UnitKind::Object(kind)) => {
-                let prepared = object::prepare_importing(worker, &source.path, &source.root, kind, artifact,
-                    Some(inputs), import)?;
-                match prepared {
-                    object::PreparedObject::Built(value) => Ok(GraphValue::Output(Output::Object(Arc::new(value)))),
-                    object::PreparedObject::Module(_) => unreachable!(),
-                }
+                let value = object::prepare_importing(worker, &source.path, &source.root, kind, artifact,
+                    inputs, import)?;
+                Ok(GraphValue::Output(Output::Object(Arc::new(value))))
             }
             (work @ (BuildWork::EntryCode | BuildWork::EntryLink), UnitKind::Entry { entry, target }) => {
-                let providers = || self.plan.dependencies(index).map(|dependency| match dependency {
-                    Dependency::Unit(id) => &published.object(id).object,
-                    Dependency::Object(object) => object,
+                let providers = || self.dependencies(index).map(|dependency| match dependency {
+                    GraphProvider::Unit(id) => &published.object(id).object,
+                    GraphProvider::Object(object) => object,
+                    GraphProvider::Interface(..) => unreachable!("linked build entries consume objects"),
                 });
                 if let BuildWork::EntryLink = work {
                     return published.take_entry(self.plan.contract(index)).complete(Vec::new(), providers())
                         .map(|value| GraphValue::Output(Output::Entry(value)));
                 }
                 let imports = || {
-                    if self.plan.dependencies(index).len() == 0 { return Ok(None); }
+                    if self.plan.dependency_ids(index).is_empty() { return Ok(None); }
                     import().map(Some)
                 };
                 let prepared = prepare_entry(worker, &source.path, &source.root, entry, target,
@@ -1529,6 +1552,7 @@ pub(super) struct ProviderBindings<'graph, 'source> {
     names: ProviderNames,
     plan: &'graph GraphPlan<'source>,
     prepared: &'graph [Prepared<'source>],
+    interfaces: &'source [(&'source str, &'source crate::module::Imported)],
 }
 
 impl ProviderBindings<'_, '_> {
@@ -1540,9 +1564,10 @@ impl ProviderBindings<'_, '_> {
     }
 
     pub(super) fn interface(&self, id: usize) -> ProviderInterface<'_> {
-        match self.plan.provider(id) {
-            Dependency::Unit(index) => ProviderInterface::Unit(&self.prepared[index].source.as_ref().unwrap().path),
-            Dependency::Object(object) => ProviderInterface::Object(object),
+        match self.plan.provider(id, self.interfaces) {
+            GraphProvider::Unit(index) => ProviderInterface::Unit(&self.prepared[index].source.as_ref().unwrap().path),
+            GraphProvider::Object(object) => ProviderInterface::Object(object),
+            GraphProvider::Interface(_, provider) => ProviderInterface::Interface(&provider.interface.header),
         }
     }
 }
@@ -1560,9 +1585,10 @@ unsafe extern "C" fn capture_key(context: *mut c_void, index: usize, key: *mut C
 
 unsafe extern "C" fn capture_provider_name(context: *const c_void, plan: *const GraphPlan<'_>, id: usize) -> ByteField {
     let state = unsafe { &*context.cast::<GraphCapture<'_, '_>>() };
-    let name = match unsafe { &*plan }.provider(id) {
-        Dependency::Unit(index) => state.headers[index].name(),
-        Dependency::Object(object) => object.name(),
+    let name = match unsafe { &*plan }.provider(id, state.requests.interfaces) {
+        GraphProvider::Unit(index) => state.headers[index].name(),
+        GraphProvider::Object(object) => object.name(),
+        GraphProvider::Interface(name, _) => name,
     };
     name.as_bytes().into()
 }
@@ -1571,7 +1597,9 @@ unsafe extern "C" fn capture_unit(context: *mut c_void, plan: *const GraphPlan<'
     shared: bool, names: ProviderNames) -> i32 {
     let state = unsafe { &mut *context.cast::<GraphCapture<'_, '_>>() };
     let unit = state.prepared[index].source.as_ref().unwrap();
-    let providers = ProviderBindings { names, plan: unsafe { &*plan }, prepared: &state.prepared };
+    let providers = ProviderBindings {
+        names, plan: unsafe { &*plan }, prepared: &state.prepared, interfaces: state.requests.interfaces,
+    };
     let requests = match unit.kind {
         UnitKind::Object(ObjectKind::Module(requests)) => requests,
         _ => &[],
@@ -1620,13 +1648,30 @@ pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
 
 impl Compiler {
     pub fn build_graph(&self, units: &[Unit<'_>]) -> Result<Vec<Output>> {
-        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[], library: None })?;
+        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[], library: None, interfaces: &[] })?;
         Ok(outputs.into_iter().map(GraphValue::into_output).collect())
     }
 
     #[doc(hidden)]
     pub fn build_bootstrap(&self, units: &[Unit<'_>], archives: &[(&Path, &[usize])], library: &Path) -> Result<()> {
-        self.build_graph_requests(GraphRequests { units, archives, library: Some(library) }).map(drop)
+        self.build_graph_requests(GraphRequests { units, archives, library: Some(library), interfaces: &[] }).map(drop)
+    }
+
+    fn build_object_graph(
+        &self, path: &Path, root: &Path, kind: ObjectKind<'_>, output: &Path,
+        imports: crate::codec::Result<crate::module::Imports>,
+    ) -> Result<ObjectCompilation> {
+        let imports = imports.map_err(|error| crate::ast::Diagnostic {
+            source: crate::ast::Source { path: path.to_path_buf(), text: "".into() },
+            span: crate::ast::Span::default(), code: "B270", message: error.to_string(),
+        })?;
+        let interfaces: Vec<_> = imports.modules.iter().map(|(name, provider)| (name.as_str(), provider)).collect();
+        let unit = Unit { path, root, kind: UnitKind::Object(kind), dependencies: &[], output };
+        let mut outputs = self.build_graph_requests(GraphRequests {
+            units: std::slice::from_ref(&unit), archives: &[], library: None, interfaces: &interfaces,
+        })?;
+        let GraphValue::Output(Output::Object(built)) = outputs.swap_remove(0) else { unreachable!() };
+        Ok(Arc::into_inner(built).expect("the graph released all internal object references"))
     }
 
     fn build_graph_requests(&self, requests: GraphRequests<'_, '_>) -> Result<Vec<GraphValue>> {
@@ -1641,7 +1686,7 @@ impl Compiler {
             };
             let plan = unsafe { prepare_graph(GraphSource {
                 units: ptr::from_ref(&requests).cast(), count, sources, row: graph_row,
-                edge: graph_edge, objects: PhantomData,
+                edge: if requests.interfaces.is_empty() { graph_edge } else { interface_edge }, objects: PhantomData,
             }, GraphPreparation {
                 capture: CaptureSource {
                     context: ptr::from_mut(&mut capture).cast(),
@@ -1668,7 +1713,7 @@ impl Compiler {
             None => (self.workers(), ptr::null_mut(), ptr::null_mut()),
         };
         let graph = GraphExecution { compiler: self, prepared: &prepared, inputs: &inputs,
-            archives: requests.archives, plan, semaphore };
+            archives: requests.archives, interfaces: requests.interfaces, plan, semaphore };
         let output = GraphOutput {
             slots: outputs.as_mut_ptr().cast(), stride: size_of::<GraphValue>(), error: error.as_mut_ptr().cast(),
         };

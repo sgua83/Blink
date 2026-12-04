@@ -74,31 +74,15 @@ impl crate::Compiler {
     pub fn build_object(
         &self, path: &Path, root: &Path, dependencies: &[Object], kind: ObjectKind<'_>, output: &Path,
     ) -> Result<ObjectCompilation> {
-        self.build_object_importing(path, root, kind, output, || Imports::new(dependencies))
+        self.build_object_graph(path, root, kind, output, Imports::new(dependencies))
     }
 
     /// Builds an object using the declared interfaces of compiled providers.
     pub fn build_object_with_interfaces(
         &self, path: &Path, root: &Path, interfaces: Vec<CompiledInterface>, kind: ObjectKind<'_>, output: &Path,
     ) -> Result<ObjectCompilation> {
-        self.build_object_importing(path, root, kind, output, || Imports::interfaces(interfaces))
+        self.build_object_graph(path, root, kind, output, Imports::interfaces(interfaces))
     }
-
-    fn build_object_importing(
-        &self, path: &Path, root: &Path, kind: ObjectKind<'_>, output: &Path,
-        load: impl FnOnce() -> crate::codec::Result<Imports> + Send,
-    ) -> Result<ObjectCompilation> {
-        self.execute(|worker| compile_importing(worker, path, root, kind,
-            super::Artifact { path: output, replace_existing: true }, None, load))
-            .map_err(|value| match value {
-                crate::parallel::Error::Work(error) => error,
-                crate::parallel::Error::Resource(value) => Box::new(value) as Box<dyn std::error::Error + Send + Sync>,
-            })
-    }
-}
-pub(super) enum PreparedObject {
-    Built(ObjectCompilation),
-    Module(Box<ModuleEmission>),
 }
 pub(super) struct ModuleEmission {
     pub(super) contracts: crate::module::ContractBuild,
@@ -119,22 +103,11 @@ impl ModuleEmission {
     }
 }
 
-fn compile_importing(
-    worker: &crate::compiler::Worker, path: &Path, root: &Path,
-    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: Option<&super::Inputs>,
-    load: impl FnOnce() -> crate::codec::Result<Imports>,
-) -> Result<ObjectCompilation> {
-    match prepare_importing(worker, path, root, kind, output, inputs, load)? {
-        PreparedObject::Built(value) => Ok(value),
-        PreparedObject::Module(module) => module.emit(worker),
-    }
-}
-
 pub(super) fn prepare_importing(
     worker: &crate::compiler::Worker, path: &Path, root: &Path,
-    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: Option<&super::Inputs>,
+    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: &super::Inputs,
     load: impl FnOnce() -> crate::codec::Result<Imports>,
-) -> Result<PreparedObject> {
+) -> Result<ObjectCompilation> {
     let source = declare_importing(worker, path, root, kind, output, inputs, load, None)?;
     build_declared(worker, kind, source)
 }
@@ -159,31 +132,27 @@ impl DeclaredObject {
 
 pub(super) fn declare_importing(
     worker: &crate::compiler::Worker, path: &Path, root: &Path,
-    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: Option<&super::Inputs>,
+    kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: &super::Inputs,
     load: impl FnOnce() -> crate::codec::Result<Imports>, jobs: Option<&mut Vec<crate::frontend::WorldJob>>,
 ) -> Result<DeclaredObject> {
     // .h是模块来源；纯类型模块不依赖伪造的.b。
     let header = source_path::with_extension(path, u16::from(b'h'));
-    let (source_path, path, root, artifact) = if inputs.is_some() {
-        (path.to_path_buf(), header, root.to_path_buf(), output.path.to_path_buf())
-    } else {
-        (source_path::absolute(path)?, source_path::canonicalize(&header)?, source_path::canonicalize(root)?, source_path::absolute(output.path)?)
-    };
+    let artifact = output.path.to_path_buf();
     let imports = load().map_err(|value| crate::ast::Diagnostic {
-            source: crate::ast::Source { path: source_path.clone(), text: "".into() },
+            source: crate::ast::Source { path: path.to_path_buf(), text: "".into() },
             span: crate::ast::Span::default(), code: "B270", message: value.to_string(),
         })?;
     let imported = (!imports.modules.is_empty()).then_some(&imports);
     let requests = match kind { ObjectKind::Module(requests) => requests, _ => &[] };
     let used = std::cell::RefCell::default();
     let (declarations, module, requests) = crate::frontend::read_declarations(
-        &source_path, &root, imported, requests, worker, inputs, Some(&used),
+        path, root, imported, requests, worker, Some(inputs), Some(&used),
     )?;
     let requested = requests.map(|request| request.map(std::borrow::Cow::into_owned)).collect();
-    let world = crate::frontend::prepare_declared_world(declarations, worker, &source_path, Some(used), jobs)?;
+    let world = crate::frontend::prepare_declared_world(declarations, worker, path, Some(used), jobs)?;
     Ok(DeclaredObject {
         module, declarations: world.declarations, requested, imports,
-        used: world.build_declarations.unwrap(), path, root, artifact,
+        used: world.build_declarations.unwrap(), path: header, root: root.to_path_buf(), artifact,
         replace_existing: output.replace_existing,
     })
 }
@@ -421,24 +390,11 @@ impl ModuleViews {
     }
 }
 
-pub(super) fn build_declared(
+fn build_declared(
     worker: &crate::compiler::Worker, kind: ObjectKind<'_>, source: DeclaredObject,
-) -> Result<PreparedObject> {
+) -> Result<ObjectCompilation> {
     let selection = match kind {
-        ObjectKind::Module(instances) => {
-            return match prepare_module(worker, source, instances, None)? {
-                ModulePreparation::Reused(object) => Ok(PreparedObject::Built(object)),
-                ModulePreparation::Source(input) => {
-                    let path = input.input.path.clone();
-                    let emission = input.complete(worker, |world, module, requests, imported, interface| {
-                        unsafe { world.run(crate::check::compile_native_module(world, module, requests, imported, interface)) }
-                    })?;
-                    emission.contracts.finish(worker)?;
-                    emission.code.prepare(worker, &path)?;
-                    Ok(PreparedObject::Module(Box::new(emission)))
-                }
-            };
-        }
+        ObjectKind::Module(_) => unreachable!("B plans module objects through their published contracts"),
         ObjectKind::Application(entry) => identity::Selection::Application(entry.into()),
         ObjectKind::Library { entry, prefix } => identity::Selection::Library {
             entry: entry.into(), prefix: prefix.into(),
@@ -480,5 +436,5 @@ pub(super) fn build_declared(
             })
         },
     )?;
-    Ok(PreparedObject::Built(object))
+    Ok(object)
 }

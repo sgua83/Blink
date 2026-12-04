@@ -7,6 +7,7 @@ use std::{
 pub(super) enum ProviderInterface<'a> {
     Unit(&'a Path),
     Object(&'a Object),
+    Interface(&'a Arc<str>),
 }
 
 struct SourceInput {
@@ -345,25 +346,32 @@ impl CaptureState<'_, '_> {
     fn open_provider(&mut self, name: CaptureName, provider: usize) -> CaptureOpened {
         let failure = CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Failed };
         let requested = unsafe { name.text() };
-        let module = match self.providers.interface(provider) {
+        let header = match self.providers.interface(provider) {
             ProviderInterface::Unit(path) => {
                 let Ok(input) = self.files.open_source(path) else { return failure; };
-                input.provider.get_or_insert_with(|| {
+                let module = input.provider.get_or_insert_with(|| {
                     Arc::new(ModuleSource::new(input.interface.clone(), None, true))
-                })
+                });
+                return CaptureOpened {
+                    name: CaptureName::from_str(module.interface.name()),
+                    value: ptr::from_ref(module).cast(),
+                    status: CaptureStatus::Provider,
+                };
             }
             ProviderInterface::Object(object) => {
                 let Kind::Module { interface, .. } = &object.kind else {
-                    // The actual module input builder diagnoses invalid explicit providers.
+                    // The module's import builder reports invalid explicit providers.
                     return CaptureOpened { name, value: ptr::null(), status: CaptureStatus::Ignored };
                 };
-                match self.parsed.parse_interface(requested, interface) {
-                    Ok(module) => module,
-                    Err(error) => {
-                        self.interfaces.put(requested, interface.clone(), Err(error));
-                        return failure;
-                    }
-                }
+                interface
+            }
+            ProviderInterface::Interface(header) => header,
+        };
+        let module = match self.parsed.parse_interface(requested, header) {
+            Ok(module) => module,
+            Err(error) => {
+                self.interfaces.put(requested, header.clone(), Err(error));
+                return failure;
             }
         };
         CaptureOpened {
