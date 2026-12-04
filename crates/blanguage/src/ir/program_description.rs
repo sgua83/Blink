@@ -86,6 +86,7 @@ struct Texture {
     format: Text,
     count: u32,
     fixed_count: u32,
+    access: Access,
 }
 
 #[repr(C)]
@@ -249,6 +250,7 @@ unsafe extern "C" fn texture(program: *const c_void, index: usize) -> Texture {
         name: value.name.as_str().into(),
         dimension: value.dimension().name().into(),
         format: value.format.map_or("", |format| format.name()).into(),
+        access: if value.writable() { Access::Write } else { Access::Read },
         count: value.count.unwrap_or_default(),
         fixed_count: u32::from(value.count.is_some()),
     }

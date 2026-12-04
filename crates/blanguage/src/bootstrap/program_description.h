@@ -41,6 +41,7 @@ struct ReportTexture {
     ReportText format;
     u32 count;
     u32 fixed_count;
+    u32 access;
 };
 
 struct ReportRelation {

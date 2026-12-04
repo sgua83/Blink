@@ -208,7 +208,9 @@ extern "C" void describe_program(ReportProgram source,ReportSink sink) on cpu
         ReportTexture row = source.texture(source.context,index);
         literal(sink,"  texture ");
         number(sink,facts.buffers + facts.accelerations + index);
-        literal(sink,": Read ");
+        literal(sink,": ");
+        access(sink,row.access);
+        literal(sink," ");
         text(sink,row.name);
         literal(sink," : ");
         text(sink,row.dimension);
