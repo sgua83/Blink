@@ -3,39 +3,21 @@ mod bootstrap_jobs;
 #[path = "src/build/compiler_identity.rs"]
 mod compiler_identity;
 
-use bootstrap_jobs::Job;
+use bootstrap_jobs::{Archive, Job};
 use std::{
     env,
-    ffi::OsString,
     fs, io,
-    ops::Range,
     path::{Path, PathBuf},
 };
 
 fn compile(name: &'static str, source: &str, include: &str, output: PathBuf) -> Job {
     Job {
         name,
-        compiler: true,
-        arguments: [
-            "-c".into(),
-            source.into(),
-            "-I".into(),
-            include.into(),
-            "--module".into(),
-        ]
-        .into(),
-        inputs: Vec::new(),
+        source: source.into(),
+        root: include.into(),
         output,
-    }
-}
-
-fn archive(name: &'static str, members: Range<usize>, output: &Path) -> Job {
-    Job {
-        name,
-        compiler: false,
-        arguments: Vec::new(),
-        inputs: members.collect(),
-        output: output.to_owned(),
+        inputs: Vec::new(),
+        instances: &[],
     }
 }
 
@@ -44,7 +26,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     // Cargo already owns one job for this build script and exposes the remaining budget.
     let cargo = unsafe { jobserver::Client::from_env() }
         .ok_or_else(|| io::Error::other("缺少Cargo的B引导构建工作许可"))?;
-    let cpu_budget: std::num::NonZeroUsize = env::var("NUM_JOBS")?.parse()?;
     println!("cargo:rerun-if-env-changed=BLINK_BOOTSTRAP_SDK");
     let seed = match env::var_os("BLINK_BOOTSTRAP_SDK") {
         Some(path) => PathBuf::from(path),
@@ -152,7 +133,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         println!("cargo:rerun-if-changed=src/codec/asset_file.{extension}");
     }
     let mut asset = compile("asset_file", "src/codec/asset_file.b", "src", object("asset_file"));
-    asset.arguments.extend(["-I".into(), "../../library".into()]);
     asset.inputs.push(jobs.iter().position(|job| job.name == "path_core").unwrap());
     let asset_file_job = jobs.len();
     jobs.push(asset);
@@ -169,7 +149,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     let mut collective = compile(
         "cpu_collective", &format!("../../{source}.b"), "../../library", object("cpu_collective"),
     );
-    collective.arguments.extend(["-I".into(), "src".into()]);
     collective.inputs.push(jobs.iter().position(|job| job.name == "builtin_type").unwrap());
     jobs.push(collective);
     let compiler_start = jobs.len();
@@ -247,19 +226,15 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "condition_slots" => &["clause_storage", "condition_index", "fact_key",
                     "output_bindings", "proof_facts", "proof_origins", "scalar_fold"],
                 "host_file" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["path_core", "ast_storage"]
                 }
                 "host_sdk" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["path_core", "ast_storage", "host_file", "names"]
                 }
                 "artifact_publish" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["path_core", "ast_storage", "host_file", "metadata", "names"]
                 }
                 "runtime_report" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["artifact_buffer", "artifact_encoding", "ast_storage", "build_digest", "host_file", "host_sdk", "path_core", "text_core", "unicode_scalar"]
                 }
                 "metadata_read" => &["coff_read"],
@@ -268,7 +243,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "ir_dataflow" => &["shared_type_layout", "shared_ir_dataflow"],
                 "object_emit" => &["bindings", "unwind", "x64_instruction"],
                 "msvc_link" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &[
                         "artifact_encoding", "ast_storage", "bindings", "export_output", "host_file", "host_sdk",
                         "metadata", "names", "native_select", "native_resources", "path_core",
@@ -278,12 +252,10 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "resource_factory" => &["bindings", "coff", "ir_dataflow", "object_emit", "unwind", "x64_instruction"],
                 "object_read" => &["coff_read", "metadata_read", "names", "build_digest", "text_core", "archive", "coff"],
                 "build_schedule" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &[]
                 }
                 "build_graph" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
-                    &["build_schedule", "names", "path_core", "proof_facts"]
+                    &["build_schedule", "names", "path_core", "ordered_tree"]
                 }
                 "build_digest" => &["text_core"],
                 "build_dependencies" => &["build_digest", "declarations", "names", "metadata_read", "coff_read", "ordered_tree"],
@@ -301,16 +273,13 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "operation_observation_read" => &["operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "abi_observation_read" => &["abi_observation", "operation_observation_read", "operation_observation", "source_observation_read", "source_observation", "artifact_encoding"],
                 "export_output" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["host_file", "path_core", "ast_storage", "metadata_read", "artifact_encoding"]
                 }
                 "cli" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "spirv_file",
                         "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest", "number_text"]
                 }
                 "spirv_file" => {
-                    jobs[index].arguments.extend(["-I".into(), "../../library".into()]);
                     &["spirv_observation", "spirv_reports", "host_file", "path_core", "ast_storage"]
                 }
                 "pe" => &["coff_read", "combine"],
@@ -329,43 +298,25 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 jobs[index].inputs.push(producer);
             }
             if name == "fact_key" {
-                jobs[index].arguments.extend(
-                    ["--instance", "order_fact<0>", "--instance", "order_fact<1>"].map(OsString::from),
-                );
+                jobs[index].instances = &["order_fact<0>", "order_fact<1>"];
             }
             if name == "names" {
-                jobs[index].arguments.extend(
-                    [
-                        "--instance",
-                        "sort_rows<u64>",
-                        "--instance",
-                        "sort_rows<u32>",
-                        "--instance",
-                        "sort_rows<array<u64,3>>",
-                        "--instance",
-                        "sort_rows<array<u64,4>>",
-                        "--instance",
-                        "sort_rows<array<u64,5>>",
-                    ]
-                    .map(OsString::from),
-                );
+                jobs[index].instances = &[
+                    "sort_rows<u64>",
+                    "sort_rows<u32>",
+                    "sort_rows<array<u64,3>>",
+                    "sort_rows<array<u64,4>>",
+                    "sort_rows<array<u64,5>>",
+                ];
             }
         }
     }
-    let compiler_end = jobs.len();
-    jobs.push(archive(
-        "blink_value_format.lib",
-        0..compiler_start,
-        &value_archive,
-    ));
+    let mut archives = vec![Archive { output: &value_archive, members: 0..compiler_start }];
     if compiler {
-        jobs.push(archive(
-            "blink_compiler_bootstrap.lib",
-            compiler_start..compiler_end,
-            &compiler_archive,
-        ));
+        archives.push(Archive { output: &compiler_archive, members: compiler_start..jobs.len() });
     }
-    bootstrap_jobs::run(&seed, &jobs, cargo, cpu_budget.get())?;
+    let library = fs::canonicalize("../../library")?;
+    bootstrap_jobs::run(&seed, &jobs, &archives, &library, cargo)?;
     if compiler {
         println!("cargo:rustc-link-lib=static=blink_compiler_bootstrap");
         let mut identity = compiler_identity::Identity::new()?;

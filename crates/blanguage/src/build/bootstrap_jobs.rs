@@ -1,237 +1,85 @@
 use std::{
-    ffi::OsString,
-    io,
-    os::windows::{
-        io::{AsHandle, AsRawHandle, RawHandle},
-        process::ExitStatusExt,
-    },
+    io::{self, Write},
+    ops::Range,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
-    sync::mpsc,
-    thread,
+    process::{Command, Stdio},
 };
+
 #[path = "../worker_protocol.rs"]
 mod worker_protocol;
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
-    fn GetExitCodeProcess(process: RawHandle, exit_code: *mut u32) -> i32;
-}
-
-fn wait_for_exit(handle: RawHandle) -> io::Result<ExitStatus> {
-    let mut code = 0;
-    if unsafe {
-        WaitForSingleObject(handle, u32::MAX) != 0 || GetExitCodeProcess(handle, &mut code) == 0
-    } {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(ExitStatus::from_raw(code))
-}
-
 pub struct Job {
     pub name: &'static str,
-    pub compiler: bool,
-    pub arguments: Vec<OsString>,
-    pub inputs: Vec<usize>,
+    pub source: PathBuf,
+    pub root: PathBuf,
     pub output: PathBuf,
+    pub inputs: Vec<usize>,
+    pub instances: &'static [&'static str],
 }
 
-impl Job {
-    fn start(
-        &self,
-        seed: &Path,
-        jobs: &[Job],
-        workers: usize,
-        shared: Option<&jobserver::Client>,
-    ) -> io::Result<Child> {
-        let mut process = if self.compiler {
-            let mut command = Command::new(seed.join("bin/bc.exe"));
-            if let Some(cargo) = shared {
-                cargo.configure(&mut command);
-                command.env(worker_protocol::BOOTSTRAP_JOBSERVER, "1");
-            } else {
-                command.arg("--jobs").arg(workers.to_string());
-                command.env_remove(worker_protocol::BOOTSTRAP_JOBSERVER);
-            }
-            command
-        } else {
-            let mut command = Command::new(seed.join("bin/blink.exe"));
-            command.arg("--host-archive");
-            command
-        };
-        process.args(&self.arguments);
-        for &input in &self.inputs {
-            if self.compiler {
-                process.arg("--import");
-            }
-            process.arg(&jobs[input].output);
-        }
-        process
-            .arg("-o")
-            .arg(&self.output)
-            .spawn()
+pub struct Archive<'a> {
+    pub output: &'a Path,
+    pub members: Range<usize>,
+}
+
+fn number(bytes: &mut Vec<u8>, value: usize) {
+    bytes.extend_from_slice(&(value as u64).to_le_bytes());
+}
+
+fn path(bytes: &mut Vec<u8>, value: &Path) {
+    let value = value.as_os_str();
+    number(bytes, value.encode_wide().count());
+    for unit in value.encode_wide() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
     }
 }
 
-fn shared_workers(seed: &Path) -> io::Result<bool> {
-    let help = Command::new(seed.join("bin/bc.exe"))
-        .arg("--help")
-        .output()?;
-    if !help.status.success() {
-        return Err(io::Error::other(format!(
-            "Blink种子{}读取工作许可能力失败：{}",
-            seed.display(),
-            help.status
-        )));
-    }
-    Ok(String::from_utf8_lossy(&help.stdout)
-        .lines()
-        .any(|line| line == worker_protocol::BOOTSTRAP_JOBSERVER_HELP))
-}
-
-struct Running {
-    child: Option<Child>,
-    implicit: bool,
-    shared: bool,
-    _permits: Vec<jobserver::Acquired>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            // A cooperating child can own permits from Cargo. Let it return them.
-            if !self.shared {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
+fn indices(bytes: &mut Vec<u8>, values: impl ExactSizeIterator<Item = usize>) {
+    number(bytes, values.len());
+    for value in values {
+        number(bytes, value);
     }
 }
 
-enum Event {
-    Permit(io::Result<jobserver::Acquired>),
-    Complete(usize, io::Result<ExitStatus>),
+// bc bootstrap reads this little-endian request from its standard input.
+fn request(modules: &[Job], archives: &[Archive<'_>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    number(&mut bytes, modules.len());
+    number(&mut bytes, archives.len());
+    for module in modules {
+        path(&mut bytes, &module.source);
+        path(&mut bytes, &module.root);
+        path(&mut bytes, &module.output);
+        indices(&mut bytes, module.inputs.iter().copied());
+        number(&mut bytes, module.instances.len());
+        for name in module.instances {
+            number(&mut bytes, name.len());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+    }
+    for archive in archives {
+        path(&mut bytes, archive.output);
+        indices(&mut bytes, archive.members.clone());
+    }
+    bytes
 }
 
-pub fn run(seed: &Path, jobs: &[Job], cargo: jobserver::Client, limit: usize) -> io::Result<()> {
-    let shared = (jobs.iter().any(|job| job.compiler) && shared_workers(seed)?).then_some(&cargo);
-    thread::scope(|scope| {
-        let (send, receive) = mpsc::channel();
-        let permit_send = send.clone();
-        let waiter = cargo.clone().into_helper_thread(move |token| {
-            let _ = permit_send.send(Event::Permit(token));
-        })?;
-        let mut waiting = false;
-        let mut implicit_free = true;
-        let mut permits = Vec::new();
-        let mut started = vec![false; jobs.len()];
-        let mut finished = vec![false; jobs.len()];
-        let mut running: Vec<Option<Running>> = (0..jobs.len()).map(|_| None).collect();
-        let mut active = 0;
-        let mut completed = 0;
-
-        while completed != jobs.len() {
-            let ready: Vec<_> = jobs
-                .iter()
-                .enumerate()
-                .filter(|(index, job)| {
-                    !started[*index] && job.inputs.iter().all(|input| finished[*input])
-                })
-                .collect();
-            if ready.is_empty() {
-                permits.clear();
-                if active == 0 {
-                    return Err(io::Error::other("B引导构建依赖不能继续"));
-                }
-            } else {
-                let wanted = if shared.is_none() && ready.iter().any(|(_, job)| job.compiler) {
-                    limit
-                } else {
-                    ready.len()
-                };
-                while permits.len() + usize::from(implicit_free) < wanted {
-                    let Some(permit) = cargo.try_acquire()? else {
-                        break;
-                    };
-                    permits.push(permit);
-                }
-
-                let budget = permits.len() + usize::from(implicit_free);
-                let launches = budget.min(ready.len());
-                let compilers = ready[..launches]
-                    .iter()
-                    .filter(|(_, job)| job.compiler)
-                    .count();
-                let mut surplus = if shared.is_some() {
-                    0
-                } else {
-                    budget - launches
-                };
-                let mut remaining_compilers = compilers;
-                for &(index, job) in &ready[..launches] {
-                    let mut workers = 1;
-                    if job.compiler {
-                        let extra = surplus.div_ceil(remaining_compilers);
-                        surplus -= extra;
-                        remaining_compilers -= 1;
-                        workers += extra;
-                    }
-                    let implicit = implicit_free;
-                    implicit_free = false;
-                    let owned =
-                        permits.split_off(permits.len() - (workers - usize::from(implicit)));
-                    let child = job.start(seed, jobs, workers, shared)?;
-                    let wait_handle = child.as_handle().try_clone_to_owned();
-                    let process = Running {
-                        child: Some(child),
-                        implicit,
-                        shared: job.compiler && shared.is_some(),
-                        _permits: owned,
-                    };
-                    let handle = wait_handle?;
-                    running[index] = Some(process);
-                    let send = send.clone();
-                    started[index] = true;
-                    active += 1;
-                    thread::Builder::new().spawn_scoped(scope, move || {
-                        // The scheduler retains the child so it can stop its own work on error.
-                        let result = wait_for_exit(handle.as_raw_handle());
-                        let _ = send.send(Event::Complete(index, result));
-                    })?;
-                }
-                permits.clear();
-                if launches < ready.len() && !waiting {
-                    // Cargo can return a permit while the current compiler is still running.
-                    waiting = true;
-                    waiter.request_token();
-                }
-            }
-            match receive.recv().map_err(io::Error::other)? {
-                Event::Permit(token) => {
-                    waiting = false;
-                    permits.push(token?);
-                }
-                Event::Complete(index, result) => {
-                    let status = result?;
-                    let mut process = running[index].take().expect("owned bootstrap process");
-                    drop(process.child.take());
-                    if !status.success() {
-                        return Err(io::Error::other(format!(
-                            "Blink种子{}生成{}失败：{status}",
-                            seed.display(),
-                            jobs[index].name,
-                        )));
-                    }
-                    active -= 1;
-                    implicit_free |= process.implicit;
-                    finished[index] = true;
-                    completed += 1;
-                }
-            }
-        }
-        Ok(())
-    })
+pub fn run(seed: &Path, modules: &[Job], archives: &[Archive<'_>], library: &Path, cargo: jobserver::Client) -> io::Result<()> {
+    let bytes = request(modules, archives);
+    let compiler = seed.join("bin/bc.exe");
+    let mut command = Command::new(&compiler);
+    cargo.configure(&mut command);
+    let mut child = command
+        .arg("bootstrap")
+        .env(worker_protocol::BOOTSTRAP_JOBSERVER, "1")
+        .env(worker_protocol::BOOTSTRAP_LIBRARY, library)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let sent = child.stdin.take().expect("configured child stdin").write_all(&bytes);
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("B引导构建 {} 返回 {status}", compiler.display())));
+    }
+    sent
 }

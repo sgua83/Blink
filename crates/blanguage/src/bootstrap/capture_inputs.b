@@ -23,6 +23,12 @@ extern "C" void discard_capture_value(address value) on cpu {}
 
 struct CaptureStep { CaptureImports imports; u32 status; };
 
+extern "C" u32 capture_library_namespace(NameBytes name) on cpu {
+    array<u8,6> prefix = "blink.";
+    return name.length >= 6u64 && compare_name(NameBytes(name.bytes,6u64),
+        NameBytes(address_of(prefix[0]),6u64)) == i32(0) ? 1 : 0;
+}
+
 extern "C" address capture_source_path(address sources, NameBytes name) on cpu {
     let row=find(sources,name);
     return row==address() ? address() : entry(row).value;

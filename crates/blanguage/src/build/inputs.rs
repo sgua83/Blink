@@ -82,6 +82,7 @@ impl<T> CaptureRows<T> {
 struct Sources {
     files: CaptureRows<SourceFile>,
     selected: Directory<PathBuf>,
+    library: Option<PathBuf>,
 }
 
 unsafe extern "C" fn compare_source_path(key: *const c_void, record: *const c_void) -> i32 {
@@ -108,11 +109,18 @@ impl CaptureRows<SourceFile> {
     }
 }
 
+fn source_module_path(root: &Path, library: Option<&Path>, name: &str) -> PathBuf {
+    let selected = library.filter(|_| unsafe {
+        capture_library_namespace(CaptureName::from_str(name)) != 0
+    }).unwrap_or(root);
+    source_path::module(selected, name, u16::from(b'b'))
+}
+
 impl Sources {
     fn import_path(&self, root: &Path, name: &str) -> PathBuf {
         let selected = unsafe { capture_source_path(self.selected.catalog(), CaptureName::from_str(name)).as_ref() };
         selected.cloned()
-            .unwrap_or_else(|| source_path::module(root, name, u16::from(b'b')))
+            .unwrap_or_else(|| source_module_path(root, self.library.as_deref(), name))
     }
 }
 
@@ -198,6 +206,13 @@ pub(super) struct Capture {
     interfaces: Interfaces<CapturedProvider>,
 }
 impl Capture {
+    pub(super) fn new(library: Option<&Path>) -> Self {
+        Self {
+            sources: Sources { library: library.map(Path::to_owned), ..Sources::default() },
+            interfaces: Interfaces::default(),
+        }
+    }
+
     pub(super) fn finish(self, units: Vec<CapturedUnit>) -> Vec<Inputs> {
         let sources = Arc::new(self.sources);
         units.into_iter().map(|unit| Inputs { sources: sources.clone(), unit }).collect()
@@ -224,7 +239,7 @@ impl Capture {
         let count = if exports.is_some() { requests.len() } else { 0 };
         let mut state = CaptureState {
             files: &mut self.sources.files, selected: &self.sources.selected, parsed: &mut self.interfaces,
-            path, root, providers, requests,
+            path, root, library: self.sources.library.as_deref(), providers, requests,
             interfaces: Interfaces::default(), exports,
         };
         let context = std::ptr::from_mut(&mut state).cast();
@@ -289,6 +304,8 @@ struct CaptureHost {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.capture_inputs::capture_library_namespace"]
+    fn capture_library_namespace(name: CaptureName) -> u32;
     #[link_name = "bootstrap.capture_inputs::capture_source_path"]
     fn capture_source_path(sources: &Catalog, name: CaptureName) -> *const PathBuf;
     #[link_name = "bootstrap.capture_inputs::capture_build_inputs"]
@@ -303,6 +320,7 @@ struct CaptureState<'a, 'provider> {
     parsed: &'a mut Interfaces<CapturedProvider>,
     path: &'a PathBuf,
     root: &'a Path,
+    library: Option<&'a Path>,
     providers: ProviderBindings<'a, 'provider>,
     requests: &'a [String],
     interfaces: Interfaces<CapturedProvider>,
@@ -370,7 +388,7 @@ unsafe extern "C" fn capture_open_source(context: *mut c_void, name: CaptureName
     let path = match unsafe { path.as_ref() } {
         Some(path) => path,
         None => {
-            conventional = source_path::module(state.root, unsafe { name.text() }, u16::from(b'b'));
+            conventional = source_module_path(state.root, state.library, unsafe { name.text() });
             &conventional
         }
     };

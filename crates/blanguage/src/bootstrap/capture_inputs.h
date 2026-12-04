@@ -16,6 +16,7 @@ struct CaptureHost {
     cfn<u64,address,NameBytes> provider;
     cfn<u32,address,address,usize> export;
 };
+extern "C" u32 capture_library_namespace(NameBytes name) on cpu;
 extern "C" address capture_source_path(address sources, NameBytes name) on cpu;
 extern "C" i32 capture_build_inputs(CaptureHost host, usize requests) on cpu
     requires nonzero(host.source) requires nonzero(host.open_provider) requires nonzero(host.provider)

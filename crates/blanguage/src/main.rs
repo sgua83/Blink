@@ -767,7 +767,9 @@ fn build_bootstrap(compiler: &blanguage::Compiler) -> CommandResult {
         kind: UnitKind::Object(ObjectKind::Module(&module.instances)), dependencies: &module.dependencies,
     }).collect();
     let archives: Vec<_> = plan.archives.iter().map(|(path, members)| (path.as_path(), members.as_slice())).collect();
-    compiler.build_bootstrap(&units, &archives).map_err(|error| error as Box<dyn std::error::Error>)
+    let library = std::env::var_os(worker_protocol::BOOTSTRAP_LIBRARY)
+        .map(PathBuf::from).ok_or("B 引导构建缺少库源码根")?;
+    compiler.build_bootstrap(&units, &archives, &library).map_err(|error| error as Box<dyn std::error::Error>)
 }
 
 fn run_program(compiler: &blanguage::Compiler, args: &ToolArguments, line: &CompileCommandLine) -> CommandResult {

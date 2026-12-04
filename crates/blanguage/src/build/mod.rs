@@ -814,7 +814,7 @@ struct Prepared<'a> {
 struct GraphRequests<'a, 'source> {
     units: &'a [Unit<'source>],
     archives: &'a [(&'source Path, &'source [usize])],
-    bootstrap: bool,
+    library: Option<&'source Path>,
 }
 
 #[repr(C)]
@@ -1516,7 +1516,7 @@ unsafe extern "C" fn prepare_graph_unit(context: *mut c_void, index: usize, mult
 unsafe extern "C" fn prepare_graph_header(context: *mut c_void, index: usize) -> bool {
     let capture = unsafe { &mut *context.cast::<GraphCapture<'_, '_>>() };
     let unit = capture.prepared[index].source.as_ref().unwrap();
-    match capture.capture.header(&unit.path, capture.requests.bootstrap) {
+    match capture.capture.header(&unit.path, capture.requests.library.is_some()) {
         Ok(header) => { capture.headers.push(header); true }
         Err(error) => { capture.error = Err(error.into()); false }
     }
@@ -1617,13 +1617,13 @@ pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
 
 impl Compiler {
     pub fn build_graph(&self, units: &[Unit<'_>]) -> Result<Vec<Output>> {
-        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[], bootstrap: false })?;
+        let outputs = self.build_graph_requests(GraphRequests { units, archives: &[], library: None })?;
         Ok(outputs.into_iter().map(GraphValue::into_output).collect())
     }
 
     #[doc(hidden)]
-    pub fn build_bootstrap(&self, units: &[Unit<'_>], archives: &[(&Path, &[usize])]) -> Result<()> {
-        self.build_graph_requests(GraphRequests { units, archives, bootstrap: true }).map(drop)
+    pub fn build_bootstrap(&self, units: &[Unit<'_>], archives: &[(&Path, &[usize])], library: &Path) -> Result<()> {
+        self.build_graph_requests(GraphRequests { units, archives, library: Some(library) }).map(drop)
     }
 
     fn build_graph_requests(&self, requests: GraphRequests<'_, '_>) -> Result<Vec<GraphValue>> {
@@ -1633,7 +1633,7 @@ impl Compiler {
         let (prepared, inputs, plan) = self.execute(|_| {
             let mut capture = GraphCapture {
                 requests, prepared: Vec::with_capacity(count), artifact_units: Vec::new(),
-                headers: Vec::with_capacity(sources), capture: Capture::default(),
+                headers: Vec::with_capacity(sources), capture: Capture::new(requests.library),
                 captured: Vec::new(), error: Ok(()),
             };
             let plan = unsafe { prepare_graph(GraphSource {
