@@ -1,7 +1,6 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
 mod admission;
 mod buffer_memory;
-mod compact;
 mod commands;
 mod descriptors;
 mod execution;
@@ -12,15 +11,13 @@ mod pipelines;
 mod present;
 mod raw;
 mod ray;
-mod selection;
-mod sort;
 mod texture;
 mod transfer;
 use crate::application::FrameArguments;
 use crate::bindings::{self, StorageSlots};
 use crate::views::{ViewEdge, Views};
 use transfer::Readback;
-use commands::{CommandBatch, Commands, DescriptorRequest, prefix, scan};
+use commands::{CommandBatch, Commands, DescriptorRequest, compact, prefix, scan, selection, sort};
 use descriptors::{AllocateDescriptorSet, DescriptorStep, DescriptorWriter, UpdateDescriptors};
 pub use transfer::GpuReadback;
 use crate::{Dataset, DomainBindings, Result, Value, arguments, error};

@@ -254,6 +254,11 @@ ScanSet scan_descriptor_request(ScanInputs input,ScanBuffer source,ScanBuffer ta
 
 extern "C" u32 select_scan_sets(ScanDescriptors owner,ScanGeometry geometry,ScanInputs input,address output) on cpu
     requires nonzero(geometry.width) requires nonzero(owner.buffer) requires nonzero(owner.set) {
+    return select_scan_sets_from(owner,geometry,input,output,0u64);
+}
+
+u32 select_scan_sets_from(ScanDescriptors owner,ScanGeometry geometry,ScanInputs input,address output,usize start) on cpu
+    requires nonzero(geometry.width) requires nonzero(owner.buffer) requires nonzero(owner.set) {
     let levels=scan_level_count(input.count,geometry.width);
     usize level=0u64;
     while(level<levels){
@@ -261,9 +266,9 @@ extern "C" u32 select_scan_sets(ScanDescriptors owner,ScanGeometry geometry,Scan
         if(level==0u64&&input.first_set!=0u64){
             unsafe_position<u64>(slot)=input.first_set;
         }else{
-            let source=level==0u64 ? input.input : owner.buffer(owner.context,(level-1u64)*2u64);
-            let target=level==0u64 ? input.output : owner.buffer(owner.context,(level-1u64)*2u64+1u64);
-            let config=scan_descriptor_request(input,source,target,scan_summary(owner,level*2u64),level>0u64);
+            let source=level==0u64 ? input.input : owner.buffer(owner.context,start+(level-1u64)*2u64);
+            let target=level==0u64 ? input.output : owner.buffer(owner.context,start+(level-1u64)*2u64+1u64);
+            let config=scan_descriptor_request(input,source,target,scan_summary(owner,start+level*2u64),level>0u64);
             if(owner.set(owner.context,config,slot)==0){return 0;}
         }
         level+=1u64;
@@ -271,9 +276,9 @@ extern "C" u32 select_scan_sets(ScanDescriptors owner,ScanGeometry geometry,Scan
     level=levels-1u64;
     while(level>0u64){
         level-=1u64;
-        let source=owner.buffer(owner.context,level*2u64+1u64);
-        let target=level==0u64 ? input.output : owner.buffer(owner.context,(level-1u64)*2u64+1u64);
-        let auxiliary=level==0u64&&input.segmented!=0 ? scan_summary(owner,0u64) : missing_scan_buffer();
+        let source=owner.buffer(owner.context,start+level*2u64+1u64);
+        let target=level==0u64 ? input.output : owner.buffer(owner.context,start+(level-1u64)*2u64+1u64);
+        let auxiliary=level==0u64&&input.segmented!=0 ? scan_summary(owner,start) : missing_scan_buffer();
         let config=scan_descriptor_request(input,source,target,auxiliary,true);
         if(owner.set(owner.context,config,scan_set_slot(output,levels+level))==0){return 0;}
     }
@@ -380,4 +385,165 @@ extern "C" u32 record_segmented_reduce(ScanRecording recording,ScanPlan plan,Sca
     }
     record_scan_dispatch(recording,plan.kernels[3],plan.count,0u64);
     return 1;
+}
+
+// Collection storage and descriptor bindings follow the same scan geometry as recording.
+extern "C" u32 allocate_collection_rows(u32 count,u32 width,u32 rows,bool legacy,address context,
+    cfn<u32,address,u32,u32> allocate) on cpu requires nonzero(width) requires nonzero(allocate) {
+    if(allocate_scan_rows(count,width,1,legacy,context,allocate)==0){return 0;}
+    u32 row=0;
+    while(row<rows){
+        if(allocate(context,count,1)==0){return 0;}
+        row+=1;
+    }
+    return 1;
+}
+
+extern "C" u32 allocate_sort_rows(u32 count,u32 histogram,u32 width,bool legacy,address context,
+    cfn<u32,address,u32,u32> allocate) on cpu requires nonzero(width) requires nonzero(allocate) {
+    if(allocate(context,count,2)==0||allocate(context,count,2)==0){return 0;}
+    if(allocate(context,histogram,1)==0||allocate(context,histogram,1)==0){return 0;}
+    return allocate_scan_rows(histogram,width,1,legacy,context,allocate);
+}
+
+extern "C" u64 sort_descriptor_count(u32 histogram,u32 width) on cpu requires nonzero(width) {
+    return 5u64+2u64*scan_level_count(histogram,width);
+}
+
+ScanSet collection_set(ScanOptionalBuffer auxiliary,ScanOptionalBuffer arguments,ScanOptionalBuffer selection) on cpu {
+    let missing=missing_scan_buffer();
+    let none=ScanBinding(missing,0u64);
+    return ScanSet(array<ScanBinding,2>(none,none),auxiliary,arguments,selection,missing);
+}
+
+extern "C" u32 select_where_sets(ScanDescriptors owner,ScanGeometry geometry,u32 count,usize selection,
+    ScanOptionalBuffer arguments,WhereLayers layers,address root,address finish) on cpu
+    requires nonzero(owner.buffer) requires nonzero(owner.set) requires nonzero(layers.next)
+    requires nonzero(geometry.width) {
+    let prefix_index=owner.temporary-2u64;
+    let summary=ScanDescriptors(owner.context,prefix_index,owner.buffer,owner.set);
+    let prefix=owner.buffer(owner.context,prefix_index);
+    let indices=scan_buffer(owner.buffer(owner.context,prefix_index+1u64));
+    let selected=scan_buffer(prefix);
+    if(owner.set(owner.context,collection_set(scan_summary(summary,0u64),arguments,selected),root)==0){return 0;}
+    if(owner.set(owner.context,collection_set(indices,arguments,selected),finish)==0){return 0;}
+    let first=unsafe_position<u64>(root);
+    let empty=ScanBuffer(0u64,0u64,0u64);
+    usize layer=0u64;
+    while(layer<layers.count){
+        usize source=0u64;
+        let sets=layers.next(layers.context,address_of(source));
+        let input=ScanInputs(source,selection,selection,empty,prefix,arguments,first,count,0);
+        if(select_scan_sets_from(summary,geometry,input,sets,0u64)==0){return 0;}
+        layer+=1u64;
+    }
+    return 1;
+}
+
+extern "C" void record_where(ScanRecording recording,ScanPlan plan,address sets,u64 finish,u64 scatter,u64 main,
+    bool packed,bool reused) on cpu requires nonzero(recording.emit) requires nonzero(recording.geometry.width)
+    requires nonzero(recording.limit_x) requires nonzero(recording.partition) requires nonzero(recording.stage_width) {
+    scan_bind(recording,ScanCommandKind::BindSet,unsafe_position<u64>(sets));
+    record_prefix_prepare(recording,reused);
+    record_scan_levels(recording,plan,sets);
+    let continuation=prefix_continuation(recording.geometry,packed);
+    if(continuation<scan_level_count(plan.count,recording.geometry.width)){
+        // Scatter replaces a scan record after its last command and shader reads.
+        scan_barrier(recording,0x802,0x800,0x61,0x60);
+    }else{
+        scan_barrier(recording,0x800,0x800,0x40,0x60);
+    }
+    scan_bind(recording,ScanCommandKind::BindSet,finish);
+    record_prefix_dispatch(recording,scatter,0u64);
+    scan_barrier(recording,0x800,0x802,0x40,0x21);
+    record_prefix_dispatch(recording,main,continuation);
+}
+
+extern "C" u32 record_compact(ScanRecording recording,ScanPlan plan,ScanDescriptors owner,ScanInputs input,
+    address sets,u64 finish,u32 count,bool reused) on cpu requires nonzero(recording.emit)
+    requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x) requires nonzero(recording.partition)
+    requires nonzero(recording.stage_width) requires nonzero(owner.buffer) requires nonzero(owner.set) {
+    let summaries=owner.temporary-1u64;
+    let prefix=owner.buffer(owner.context,summaries);
+    let summary=ScanDescriptors(owner.context,summaries,owner.buffer,owner.set);
+    let scan=ScanInputs(input.source,input.target,input.selection,input.input,prefix,input.arguments,0u64,input.count,0);
+    if(record_scan(recording,plan,summary,scan,sets,reused)==0){return 0;}
+    scan_barrier(recording,0x800,0x800,0x40,0x60);
+    u64 set=0u64;
+    if(owner.set(owner.context,collection_set(scan_buffer(prefix),input.arguments,missing_scan_buffer()),address_of(set))==0){
+        return 0;
+    }
+    scan_bind(recording,ScanCommandKind::BindSet,set);
+    record_scan_dispatch(recording,finish,count,0u64);
+    return 1;
+}
+
+extern "C" u32 select_sort_sets(ScanDescriptors owner,ScanGeometry geometry,SortInputs input,address scan_sets,
+    address result) on cpu requires nonzero(owner.buffer) requires nonzero(owner.set) requires nonzero(geometry.width) {
+    let missing=missing_scan_buffer();
+    let left=scan_buffer(owner.buffer(owner.context,0u64));
+    let right=scan_buffer(owner.buffer(owner.context,1u64));
+    let histogram=owner.buffer(owner.context,2u64);
+    let prefixes=owner.buffer(owner.context,3u64);
+    let initialize=ScanSet(array<ScanBinding,2>(ScanBinding(left,input.target),ScanBinding(missing,0u64)),
+        missing,input.arguments,missing,missing);
+    u64 first=0u64;
+    if(owner.set(owner.context,initialize,address_of(first))==0){return 0;}
+    array<u64,2> histogram_sets=array<u64,2>(0u64,0u64);
+    array<u64,2> scatter_sets=array<u64,2>(0u64,0u64);
+    for(parity in 0..2){
+        let bindings=array<ScanBinding,2>(ScanBinding(parity==0 ? left : right,input.source),
+            ScanBinding(parity==0 ? right : left,input.target));
+        let build=ScanSet(bindings,scan_buffer(histogram),input.arguments,missing,missing);
+        let scatter=ScanSet(bindings,scan_buffer(prefixes),input.arguments,missing,missing);
+        u64 step=0u64;
+        if(owner.set(owner.context,build,address_of(step))==0){return 0;}
+        histogram_sets[parity]=step;
+        if(owner.set(owner.context,scatter,address_of(step))==0){return 0;}
+        scatter_sets[parity]=step;
+    }
+    let scan=ScanInputs(input.source,input.target,input.selection,histogram,prefixes,input.arguments,0u64,input.histogram,0);
+    if(select_scan_sets_from(owner,geometry,scan,scan_sets,4u64)==0){return 0;}
+    u64 finish=0u64;
+    if(owner.set(owner.context,collection_set(left,input.arguments,missing),address_of(finish))==0){return 0;}
+    unsafe_position<SortSets>(result)=SortSets(first,histogram_sets,scatter_sets,finish);
+    return 1;
+}
+
+u64 sort_kernel(SortDispatch dispatch,usize index) on cpu {
+    return unsafe_position<u64>(scan_set_slot(dispatch.kernels,index));
+}
+
+extern "C" void record_sort(ScanRecording recording,SortDispatch dispatch,SortSets sets,address scan_sets,bool reused) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x)
+    requires nonzero(recording.partition) requires nonzero(recording.stage_width) {
+    let first_scan=unsafe_position<u64>(scan_sets);
+    let argument_base=recording.arguments.present!=0 ? prefix_continuation(recording.geometry,dispatch.packed) : 0u64;
+    let add=sort_kernel(dispatch,18u64);
+    let kernels=array<u64,4>(sort_kernel(dispatch,16u64),sort_kernel(dispatch,17u64),add,add);
+    let plan=ScanPlan(kernels,dispatch.alternate,dispatch.histogram,argument_base);
+    let count=dispatch.count;
+    usize key=dispatch.keys;
+    while(key>0u64){
+        key-=1u64;
+        scan_bind(recording,ScanCommandKind::BindSet,sets.initialize);
+        let first=key+1u64==dispatch.keys;
+        if(first&&recording.arguments.present!=0){record_prefix_prepare(recording,reused);}
+        let initialize=first ? dispatch.main : sort_kernel(dispatch,20u64+key);
+        record_scan_dispatch(recording,initialize,count,0u64);
+        for(pass in 0..8){
+            scan_barrier(recording,0x800,0x800,0x40,0x60);
+            scan_bind(recording,ScanCommandKind::BindSet,pass%2==0 ? sets.histogram[0] : sets.histogram[1]);
+            record_scan_dispatch(recording,sort_kernel(dispatch,usize(pass)),count,0u64);
+            scan_barrier(recording,0x800,0x800,0x40,0x60);
+            scan_bind(recording,ScanCommandKind::BindSet,first_scan);
+            record_scan_levels(recording,plan,scan_sets);
+            scan_barrier(recording,0x800,0x800,0x40,0x60);
+            scan_bind(recording,ScanCommandKind::BindSet,pass%2==0 ? sets.scatter[0] : sets.scatter[1]);
+            record_scan_dispatch(recording,sort_kernel(dispatch,8u64+usize(pass)),count,0u64);
+        }
+        scan_barrier(recording,0x800,0x800,0x40,0x60);
+    }
+    scan_bind(recording,ScanCommandKind::BindSet,sets.finish);
+    record_scan_dispatch(recording,sort_kernel(dispatch,19u64),count,0u64);
 }

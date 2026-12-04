@@ -347,11 +347,14 @@ struct ScanPlan { kernels: [VkPipeline; 4], alternate: VkPipeline, count: u32, a
 
 impl ScanPlan {
     fn new(c: &Compiled, stage: usize, kernels: [VkPipeline; 4], count: u32, argument_base: usize) -> Self {
-        let alternate = match c.stages[stage].scan_terminal(count) {
-            Some(TerminalPipeline::Alternate(pipeline)) => pipeline,
-            _ => 0,
-        };
-        Self { kernels, alternate, count, argument_base }
+        Self { kernels, alternate: scan_alternate(c, stage, count), count, argument_base }
+    }
+}
+
+fn scan_alternate(c: &Compiled, stage: usize, count: u32) -> VkPipeline {
+    match c.stages[stage].scan_terminal(count) {
+        Some(TerminalPipeline::Alternate(pipeline)) => pipeline,
+        _ => 0,
     }
 }
 
@@ -407,10 +410,6 @@ unsafe extern "C" {
     fn record_prefix_dispatch(recording: ScanRecording, pipeline: VkPipeline, level: usize);
     #[link_name = "blink.windows.vulkan_commands::record_scan_dispatch"]
     fn record_scan_dispatch(recording: ScanRecording, pipeline: VkPipeline, count: u32, level: usize);
-    #[link_name = "blink.windows.vulkan_commands::select_scan_sets"]
-    fn select_scan_sets(owner: ScanDescriptors, geometry: ScanGeometry, input: ScanInputs, output: *mut VkDescriptorSet) -> u32;
-    #[link_name = "blink.windows.vulkan_commands::record_scan_levels"]
-    fn record_scan_levels(recording: ScanRecording, plan: ScanPlan, sets: *const VkDescriptorSet);
     #[link_name = "blink.windows.vulkan_commands::record_scan"]
     fn record_scan(recording: ScanRecording, plan: ScanPlan, owner: ScanDescriptors, input: ScanInputs,
         sets: *mut VkDescriptorSet, reused: bool) -> u32;
@@ -483,60 +482,19 @@ pub(super) mod scan {
         owner.buffers.map(|buffers| Scratch { buffers, arguments: None, sorting: None })
     }
 
-    pub(in crate::vulkan) struct Descriptors([VkDescriptorSet; 2 * PREFIX_LEVELS - 1]);
-
-    impl Descriptors {
-        pub(in crate::vulkan) fn with_root(root: VkDescriptorSet) -> Self {
-            let mut sets = Self([0; 2 * PREFIX_LEVELS - 1]);
-            sets.0[0] = root;
-            sets
-        }
-
-        pub(in crate::vulkan) fn root(&self) -> VkDescriptorSet { self.0[0] }
-    }
-
-    pub(in crate::vulkan) enum ScanRoot { Source(VkDescriptorBufferInfo), Set(VkDescriptorSet) }
-
-    fn inputs(writer: &DescriptorWriter<'_>, binding: (usize, usize), segmented: bool, count: u32,
-        first: ScanRoot, output: VkDescriptorBufferInfo, arguments: Option<VkDescriptorBufferInfo>) -> ScanInputs {
-        let (input, first_set) = match first {
-            ScanRoot::Source(buffer) => (buffer, 0),
-            ScanRoot::Set(set) => (VkDescriptorBufferInfo { buffer: 0, offset: 0, range: 0 }, set),
-        };
-        ScanInputs { source: binding.0, target: binding.1, selection: writer.compiled.program.selection_buffer(), input, output,
-            arguments: ScanOptionalBuffer::new(arguments), first_set, count, segmented: u32::from(segmented) }
-    }
-
-    pub(in crate::vulkan) fn descriptors(writer: &mut DescriptorWriter<'_>, binding: (usize, usize), segmented: bool,
-        count: u32, first: ScanRoot, root_target: VkDescriptorBufferInfo, temporary: &[PagedBuffer],
-        arguments: Option<VkDescriptorBufferInfo>) -> Result<Descriptors> {
-        let input = inputs(writer, binding, segmented, count, first, root_target, arguments);
-        let mut owner = DescriptorLoan { writer, temporary, result: Ok(()) };
-        let mut sets = Descriptors::with_root(0);
-        unsafe { select_scan_sets(owner.host(), SCAN_GEOMETRY, input, sets.0.as_mut_ptr()); }
-        owner.result.map(|()| sets)
-    }
-
     pub(in crate::vulkan) fn record(commands: &ComputeCommands<'_>, writer: &mut DescriptorWriter<'_>, c: &Compiled,
         stage: usize, kernels: [VkPipeline; 4], r: &blanguage::ir::Reduction, segmented: bool,
         source: (u32, VkDescriptorBufferInfo), root_target: VkDescriptorBufferInfo, temporary: &[PagedBuffer],
         arguments: Option<&PagedBuffer>, uniforms: &mut [u32], partition: NonZeroU32, reused: bool) -> Result<()> {
-        let input = inputs(writer, (r.source, r.target), segmented, source.0, ScanRoot::Source(source.1), root_target,
-            arguments.map(PagedBuffer::descriptor));
+        let input = ScanInputs { source: r.source, target: r.target, selection: c.program.selection_buffer(),
+            input: source.1, output: root_target, arguments: ScanOptionalBuffer::new(arguments.map(PagedBuffer::descriptor)),
+            first_set: 0, count: source.0, segmented: u32::from(segmented) };
         let loan = CommandLoan { commands, compiled: c, uniforms: uniforms.as_mut_ptr() };
         let mut owner = DescriptorLoan { writer, temporary, result: Ok(()) };
-        let mut sets = Descriptors::with_root(0);
+        let mut sets = [0; 2 * PREFIX_LEVELS - 1];
         let plan = ScanPlan::new(c, stage, kernels, source.0, 0);
-        unsafe { record_scan(loan.host(Some(stage), arguments, partition.get()), plan, owner.host(), input, sets.0.as_mut_ptr(), reused); }
+        unsafe { record_scan(loan.host(Some(stage), arguments, partition.get()), plan, owner.host(), input, sets.as_mut_ptr(), reused); }
         owner.result
-    }
-
-    pub(in crate::vulkan) fn record_dispatches(commands: &ComputeCommands<'_>, c: &Compiled, stage: usize, kernels: [VkPipeline; 4],
-        count: u32, sets: &Descriptors, arguments: Option<&PagedBuffer>, uniforms: &mut [u32], partition: NonZeroU32,
-        argument_base: usize) {
-        let loan = CommandLoan { commands, compiled: c, uniforms: uniforms.as_mut_ptr() };
-        let plan = ScanPlan::new(c, stage, kernels, count, argument_base);
-        unsafe { record_scan_levels(loan.host(Some(stage), arguments, partition.get()), plan, sets.0.as_ptr()); }
     }
 
     pub(in crate::vulkan) fn record_segmented_reduce(commands: &ComputeCommands<'_>, writer: &mut DescriptorWriter<'_>, c: &Compiled,
@@ -559,5 +517,228 @@ pub(super) mod scan {
         uniforms: &mut [u32], partition: NonZeroU32, arguments: Option<&PagedBuffer>, level: usize) {
         let loan = CommandLoan { commands, compiled: c, uniforms: uniforms.as_mut_ptr() };
         unsafe { record_scan_dispatch(loan.host(None, arguments, partition.get()), pipeline, count, level); }
+    }
+}
+
+#[repr(C)]
+struct WhereLayers {
+    context: *mut c_void,
+    count: usize,
+    next: unsafe extern "C" fn(*mut c_void, *mut usize) -> *mut VkDescriptorSet,
+}
+
+#[repr(C)]
+struct SortInputs {
+    source: usize,
+    target: usize,
+    selection: usize,
+    histogram: u32,
+    arguments: ScanOptionalBuffer,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SortSets {
+    initialize: VkDescriptorSet,
+    histogram: [VkDescriptorSet; 2],
+    scatter: [VkDescriptorSet; 2],
+    finish: VkDescriptorSet,
+}
+
+#[repr(C)]
+struct SortDispatch {
+    kernels: *const VkPipeline,
+    keys: usize,
+    count: u32,
+    histogram: u32,
+    alternate: VkPipeline,
+    main: VkPipeline,
+    packed: bool,
+}
+
+type CollectionAllocation = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_commands::allocate_collection_rows"]
+    fn allocate_collection_rows(count: u32, width: u32, rows: u32, legacy: bool,
+        context: *mut c_void, allocate: CollectionAllocation) -> u32;
+    #[link_name = "blink.windows.vulkan_commands::allocate_sort_rows"]
+    fn allocate_sort_rows(count: u32, histogram: u32, width: u32, legacy: bool,
+        context: *mut c_void, allocate: CollectionAllocation) -> u32;
+    #[link_name = "blink.windows.vulkan_commands::sort_descriptor_count"]
+    fn sort_descriptor_count(histogram: u32, width: u32) -> u64;
+    #[link_name = "blink.windows.vulkan_commands::select_where_sets"]
+    fn select_where_sets(owner: ScanDescriptors, geometry: ScanGeometry, count: u32, selection: usize,
+        arguments: ScanOptionalBuffer, layers: WhereLayers, root: *mut VkDescriptorSet, finish: *mut VkDescriptorSet) -> u32;
+    #[link_name = "blink.windows.vulkan_commands::record_where"]
+    fn record_where(recording: ScanRecording, plan: ScanPlan, sets: *const VkDescriptorSet,
+        finish: VkDescriptorSet, scatter: VkPipeline, main: VkPipeline, packed: bool, reused: bool);
+    #[link_name = "blink.windows.vulkan_commands::record_compact"]
+    fn record_compact(recording: ScanRecording, plan: ScanPlan, owner: ScanDescriptors, input: ScanInputs,
+        sets: *mut VkDescriptorSet, finish: VkPipeline, count: u32, reused: bool) -> u32;
+    #[link_name = "blink.windows.vulkan_commands::select_sort_sets"]
+    fn select_sort_sets(owner: ScanDescriptors, geometry: ScanGeometry, input: SortInputs,
+        scan_sets: *mut VkDescriptorSet, result: *mut SortSets) -> u32;
+    #[link_name = "blink.windows.vulkan_commands::record_sort"]
+    fn record_sort(recording: ScanRecording, dispatch: SortDispatch, sets: SortSets,
+        scan_sets: *const VkDescriptorSet, reused: bool);
+}
+
+fn collection_scratch(c: &Compiled, stage: usize, count: u32, rows: u32) -> Result<Scratch> {
+    let mut owner = ScanAllocation { device: &c.inner, buffers: Ok(Vec::new()) };
+    let legacy = c.stages[stage].scan_terminal(count).is_none();
+    unsafe {
+        allocate_collection_rows(count, SCAN_WIDTH, rows, legacy, std::ptr::from_mut(&mut owner).cast(), allocate_scan_row);
+    }
+    owner.buffers.map(|buffers| Scratch { buffers, arguments: None, sorting: None })
+}
+
+pub(super) mod compact {
+    use super::*;
+    use blanguage::ir::Compaction;
+
+    pub(in crate::vulkan) fn allocate(c: &Compiled, stage: usize, count: u32) -> Result<Scratch> {
+        collection_scratch(c, stage, count, 1)
+    }
+
+    pub(in crate::vulkan) fn record(commands: &ComputeCommands<'_>, writer: &mut DescriptorWriter<'_>, c: &Compiled,
+        stage: usize, selection: &Compaction, data: &impl std::ops::Index<usize, Output = GpuDataset>, scratch: &Scratch,
+        uniforms: &mut [u32], partition: NonZeroU32, reused: bool) -> Result<()> {
+        let stage_code = &c.stages[stage];
+        let add = stage_code.scan_add.unwrap();
+        let count = data[selection.flags].count;
+        let arguments = scratch.arguments.as_ref();
+        let input = ScanInputs {
+            source: selection.flags, target: selection.target, selection: c.program.selection_buffer(),
+            input: writer.binding(selection.flags), output: ScanOptionalBuffer::new(None).value,
+            arguments: ScanOptionalBuffer::new(arguments.map(PagedBuffer::descriptor)),
+            first_set: 0, count, segmented: 0,
+        };
+        let plan = ScanPlan::new(c, stage, [stage_code.main, stage_code.tail.unwrap(), add, add], count, 0);
+        let loan = CommandLoan { commands, compiled: c, uniforms: uniforms.as_mut_ptr() };
+        let mut owner = DescriptorLoan { writer, temporary: &scratch.buffers, result: Ok(()) };
+        let mut sets = [0; 2 * PREFIX_LEVELS - 1];
+        unsafe {
+            record_compact(loan.host(Some(stage), arguments, partition.get()), plan, owner.host(), input,
+                sets.as_mut_ptr(), stage_code.finish.unwrap(), data[selection.source].count, reused);
+        }
+        owner.result
+    }
+}
+
+pub(super) mod selection {
+    use super::*;
+
+    type Levels = [VkDescriptorSet; 2 * PREFIX_LEVELS - 1];
+
+    pub(in crate::vulkan) struct Descriptors {
+        root: Levels,
+        finish: VkDescriptorSet,
+        layers: BTreeMap<usize, Levels>,
+    }
+
+    struct LayerOwner<'a> {
+        sources: std::collections::btree_set::IntoIter<usize>,
+        layers: &'a mut BTreeMap<usize, Levels>,
+    }
+
+    unsafe extern "C" fn next_layer(context: *mut c_void, output: *mut usize) -> *mut VkDescriptorSet {
+        let owner = unsafe { &mut *context.cast::<LayerOwner<'_>>() };
+        let source = owner.sources.next().unwrap();
+        unsafe { output.write(source); }
+        owner.layers.entry(source).or_insert([0; 2 * PREFIX_LEVELS - 1]).as_mut_ptr()
+    }
+
+    pub(in crate::vulkan) fn allocate(c: &Compiled, stage: usize, count: u32) -> Result<Scratch> {
+        collection_scratch(c, stage, count, 2)
+    }
+
+    pub(in crate::vulkan) fn descriptors(writer: &mut DescriptorWriter<'_>, scratch: &Scratch, count: u32,
+        sources: BTreeSet<usize>) -> Result<Descriptors> {
+        let selection = writer.compiled.program.selection_buffer();
+        let arguments = ScanOptionalBuffer::new(scratch.arguments.as_ref().map(PagedBuffer::descriptor));
+        let mut sets = Descriptors { root: [0; 2 * PREFIX_LEVELS - 1], finish: 0, layers: BTreeMap::new() };
+        let mut owner = DescriptorLoan { writer, temporary: &scratch.buffers, result: Ok(()) };
+        let mut layer_owner = LayerOwner { sources: sources.into_iter(), layers: &mut sets.layers };
+        let layers = WhereLayers { count: layer_owner.sources.len(), context: std::ptr::from_mut(&mut layer_owner).cast(),
+            next: next_layer };
+        unsafe {
+            select_where_sets(owner.host(), SCAN_GEOMETRY, count, selection, arguments, layers,
+                sets.root.as_mut_ptr(), &mut sets.finish);
+        }
+        owner.result.map(|()| sets)
+    }
+
+    pub(in crate::vulkan) fn record(commands: &ComputeCommands<'_>, sets: &Descriptors, c: &Compiled, stage: usize,
+        count: u32, args: &PagedBuffer, uniforms: &mut [u32], partition: NonZeroU32, reused: bool) {
+        let scan = if sets.layers.is_empty() {
+            &sets.root
+        } else {
+            let source = c.program.stages()[stage].selection.unwrap().binding;
+            &sets.layers[&source]
+        };
+        let stage_code = &c.stages[stage];
+        let add = stage_code.scan_add.unwrap();
+        let plan = ScanPlan::new(c, stage, [stage_code.selector.unwrap(), stage_code.tail.unwrap(), add, add], count, 0);
+        let loan = CommandLoan { commands, compiled: c, uniforms: uniforms.as_mut_ptr() };
+        unsafe {
+            record_where(loan.host(Some(stage), Some(args), partition.get()), plan, scan.as_ptr(), sets.finish,
+                stage_code.finish.unwrap(), stage_code.main, stage_code.dispatch.as_ref().unwrap().packed, reused);
+        }
+    }
+}
+
+pub(super) mod sort {
+    use super::*;
+    use blanguage::ir::Sorting;
+
+    pub(in crate::vulkan) struct Storage {
+        buffers: Vec<PagedBuffer>,
+        histogram: u32,
+    }
+
+    impl Storage {
+        pub(in crate::vulkan) fn descriptor_count(&self) -> u64 {
+            unsafe { sort_descriptor_count(self.histogram, SCAN_WIDTH) }
+        }
+    }
+
+    pub(in crate::vulkan) struct Descriptors {
+        stages: SortSets,
+        scan: [VkDescriptorSet; 2 * PREFIX_LEVELS - 1],
+    }
+
+    pub(in crate::vulkan) fn allocate(c: &Compiled, stage: usize, count: u32) -> Result<Storage> {
+        let histogram = sort_histogram_count(count);
+        let mut owner = ScanAllocation { device: &c.inner, buffers: Ok(Vec::new()) };
+        let legacy = c.stages[stage].scan_terminal(histogram).is_none();
+        unsafe {
+            allocate_sort_rows(count, histogram, SCAN_WIDTH, legacy, std::ptr::from_mut(&mut owner).cast(), allocate_scan_row);
+        }
+        owner.buffers.map(|buffers| Storage { buffers, histogram })
+    }
+
+    pub(in crate::vulkan) fn descriptors(writer: &mut DescriptorWriter<'_>, sorting: &Sorting,
+        storage: &Storage, arguments: Option<&PagedBuffer>) -> Result<Descriptors> {
+        let input = SortInputs { source: sorting.source, target: sorting.target,
+            selection: writer.compiled.program.selection_buffer(), histogram: storage.histogram,
+            arguments: ScanOptionalBuffer::new(arguments.map(PagedBuffer::descriptor)) };
+        let mut sets = Descriptors { stages: SortSets::default(), scan: [0; 2 * PREFIX_LEVELS - 1] };
+        let mut owner = DescriptorLoan { writer, temporary: &storage.buffers, result: Ok(()) };
+        unsafe { select_sort_sets(owner.host(), SCAN_GEOMETRY, input, sets.scan.as_mut_ptr(), &mut sets.stages); }
+        owner.result.map(|()| sets)
+    }
+
+    pub(in crate::vulkan) fn record(commands: &ComputeCommands<'_>, c: &Compiled, stage: usize, key_count: usize,
+        count: u32, storage: &Storage, sets: &Descriptors, arguments: Option<&PagedBuffer>, uniforms: &mut [u32],
+        partition: NonZeroU32, reused: bool) {
+        let stage_code = &c.stages[stage];
+        let dispatch = SortDispatch {
+            kernels: stage_code.sort.as_ptr(), keys: key_count, count, histogram: storage.histogram,
+            alternate: scan_alternate(c, stage, storage.histogram), main: stage_code.main,
+            packed: stage_code.dispatch.as_ref().is_some_and(|prepare| prepare.packed),
+        };
+        let loan = CommandLoan { commands, compiled: c, uniforms: uniforms.as_mut_ptr() };
+        unsafe { record_sort(loan.host(Some(stage), arguments, partition.get()), dispatch, sets.stages, sets.scan.as_ptr(), reused); }
     }
 }

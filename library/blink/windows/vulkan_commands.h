@@ -111,3 +111,33 @@ extern "C" u32 record_segmented_reduce(ScanRecording recording,ScanPlan plan,Sca
     ScanOptionalBuffer arguments,bool reused) on cpu requires nonzero(recording.emit) requires nonzero(recording.geometry.width)
     requires nonzero(recording.limit_x) requires nonzero(recording.partition) requires nonzero(recording.stage_width)
     requires nonzero(owner.buffer) requires nonzero(owner.set);
+
+struct WhereLayers {
+    address context;
+    usize count;
+    cfn<address,address,address> next;
+};
+struct SortInputs { usize source; usize target; usize selection; u32 histogram; ScanOptionalBuffer arguments; };
+struct SortSets { u64 initialize; array<u64,2> histogram; array<u64,2> scatter; u64 finish; };
+struct SortDispatch { address kernels; usize keys; u32 count; u32 histogram; u64 alternate; u64 main; bool packed; };
+
+extern "C" u32 allocate_collection_rows(u32 count,u32 width,u32 rows,bool legacy,address context,
+    cfn<u32,address,u32,u32> allocate) on cpu requires nonzero(width) requires nonzero(allocate);
+extern "C" u32 allocate_sort_rows(u32 count,u32 histogram,u32 width,bool legacy,address context,
+    cfn<u32,address,u32,u32> allocate) on cpu requires nonzero(width) requires nonzero(allocate);
+extern "C" u64 sort_descriptor_count(u32 histogram,u32 width) on cpu requires nonzero(width);
+extern "C" u32 select_where_sets(ScanDescriptors owner,ScanGeometry geometry,u32 count,usize selection,
+    ScanOptionalBuffer arguments,WhereLayers layers,address root,address finish) on cpu
+    requires nonzero(owner.buffer) requires nonzero(owner.set) requires nonzero(layers.next) requires nonzero(geometry.width);
+extern "C" void record_where(ScanRecording recording,ScanPlan plan,address sets,u64 finish,u64 scatter,u64 main,bool packed,bool reused) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x)
+    requires nonzero(recording.partition) requires nonzero(recording.stage_width);
+extern "C" u32 record_compact(ScanRecording recording,ScanPlan plan,ScanDescriptors owner,ScanInputs input,
+    address sets,u64 finish,u32 count,bool reused) on cpu requires nonzero(recording.emit) requires nonzero(recording.geometry.width)
+    requires nonzero(recording.limit_x) requires nonzero(recording.partition) requires nonzero(recording.stage_width)
+    requires nonzero(owner.buffer) requires nonzero(owner.set);
+extern "C" u32 select_sort_sets(ScanDescriptors owner,ScanGeometry geometry,SortInputs input,address scan_sets,
+    address result) on cpu requires nonzero(owner.buffer) requires nonzero(owner.set) requires nonzero(geometry.width);
+extern "C" void record_sort(ScanRecording recording,SortDispatch dispatch,SortSets sets,address scan_sets,bool reused) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x)
+    requires nonzero(recording.partition) requires nonzero(recording.stage_width);
