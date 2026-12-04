@@ -6,6 +6,7 @@ import bootstrap.fact_key;
 import bootstrap.scalar_fold;
 import codec.scalar_ranges;
 import codec.builtin_type;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.names;
 import bootstrap.clause_storage;

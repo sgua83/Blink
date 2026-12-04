@@ -1,7 +1,7 @@
 module bootstrap.capture_inputs;
 import bootstrap.names;
 import bootstrap.declarations;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize size) on cpu from "KERNEL32.dll";

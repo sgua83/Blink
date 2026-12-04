@@ -4,7 +4,7 @@ import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import bootstrap.private_liveness;
 import bootstrap.stage_fusion;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
 import bootstrap.scalar_fold;

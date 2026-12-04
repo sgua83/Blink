@@ -1,5 +1,6 @@
 module bootstrap.output_bindings;
 import bootstrap.fact_key;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 

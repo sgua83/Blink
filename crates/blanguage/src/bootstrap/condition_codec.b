@@ -2,6 +2,7 @@ module bootstrap.condition_codec;
 import bootstrap.contract_codec;
 import bootstrap.condition_index;
 import bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 struct RootReferences { address no; address yes; };

@@ -1,6 +1,6 @@
 module bootstrap.dead_values;
 import bootstrap.private_liveness;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
@@ -317,4 +317,3 @@ extern "C" void eliminate_values(address block,Span roots,address context,DceHos
     eliminate_code(block,DceLive(live,none,none,none),none,context,host);
     private_slots_clear(live);
 }
-

@@ -1,4 +1,5 @@
 module bootstrap.proof_domain_join;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.fact_key;

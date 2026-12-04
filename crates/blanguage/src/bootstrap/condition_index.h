@@ -1,5 +1,5 @@
 module bootstrap.condition_index;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 enum NodeKind:u32 { Impossible=0; Facts=1; Both=2; Either=3; };
 

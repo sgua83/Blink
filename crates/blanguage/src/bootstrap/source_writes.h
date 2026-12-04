@@ -3,7 +3,7 @@ import bootstrap.ast_storage;
 import bootstrap.signatures;
 import bootstrap.c_function;
 import bootstrap.scalar_fold;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 enum WritePath:u32 { Direct=0; WhenTrue=1; WhenFalse=2; Unknown=3; TrueMoves=4; FalseMoves=5; Range=6; Elements=7; Loop=8; };
 enum Truth:u32 { Absent=0; Conditional=1; False=2; True=3; };

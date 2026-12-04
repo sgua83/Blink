@@ -1,6 +1,6 @@
 module bootstrap.relation_order;
 import bootstrap.clause_storage;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 extern "C" address calloc(usize count, usize bytes) on cpu from "ucrtbase.dll";
 extern "C" address realloc(address data, usize bytes) on cpu from "ucrtbase.dll";

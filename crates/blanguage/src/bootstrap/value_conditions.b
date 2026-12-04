@@ -1,6 +1,7 @@
 module bootstrap.value_conditions;
 import bootstrap.clause_storage;
 import bootstrap.numeric_bounds;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import codec.scalar_ranges;
 

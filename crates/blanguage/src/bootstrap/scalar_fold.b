@@ -1,5 +1,6 @@
 module bootstrap.scalar_fold;
 import bootstrap.fact_key;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import codec.scalar_ranges;
 
@@ -2274,4 +2275,3 @@ extern "C" u32 proof_range_binary(address spelling, u64 length, RangeRecords lef
 extern "C" void range_set_intersection(RangeRecords left, RangeRecords right, address output) on cpu {
     intersect_ranges(range_source(left), range_source(right), output, c_function(proof_range_push));
 }
-

@@ -1,6 +1,6 @@
 module bootstrap.task_parameters;
 import bootstrap.names;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 struct Walk {
     address root; usize input; usize argument;

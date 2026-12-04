@@ -2,7 +2,7 @@ module bootstrap.function_body;
 import bootstrap.ownership_payload;
 import bootstrap.return_scope;
 import bootstrap.names;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 extern "C" u32 loop_terminal_paths(address context,usize edges,LoopTerminalHost host) on cpu
     requires nonzero(host.bounded) requires nonzero(host.project) {

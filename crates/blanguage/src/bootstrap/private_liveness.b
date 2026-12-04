@@ -1,7 +1,7 @@
 module bootstrap.private_liveness;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
@@ -312,4 +312,3 @@ extern "C" void private_tile_phases(Span code,Host ir,
 bool live_has(address slots,TilePrivateSpace space,usize index) on cpu {
     return live_place(slots,TilePrivateKey(space,index)).entry != address();
 }
-

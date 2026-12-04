@@ -4,6 +4,7 @@ import bootstrap.condition_evaluation;
 import bootstrap.condition_index;
 import bootstrap.contract_codec;
 import bootstrap.fact_key;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";

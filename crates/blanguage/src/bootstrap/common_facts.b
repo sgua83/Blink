@@ -2,6 +2,7 @@ module bootstrap.common_facts;
 import codec.scalar_ranges;
 import bootstrap.scalar_fold;
 import bootstrap.fact_key;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 struct FactSources { address original; address projected; };

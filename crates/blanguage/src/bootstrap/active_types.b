@@ -1,5 +1,5 @@
 module bootstrap.active_types;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
 extern "C" address HeapAlloc(handle heap, u32 flags, u64 bytes) on cpu from "KERNEL32.dll";

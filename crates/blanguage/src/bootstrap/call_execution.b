@@ -1,5 +1,5 @@
 module bootstrap.call_execution;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 extern "C" InvokeNeed advance_invoke(inout Phase cursor,InvokeFacts facts) on cpu {
  if(cursor.phase==1){return facts.kernel==0 ? InvokeNeed::Native : InvokeNeed::Domain;}
  if(facts.external!=0){return InvokeNeed::External;}

@@ -1,4 +1,5 @@
 module bootstrap.condition_slots;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 import bootstrap.clause_storage;

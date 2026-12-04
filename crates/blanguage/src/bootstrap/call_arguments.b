@@ -1,5 +1,5 @@
 module bootstrap.call_arguments;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 import bootstrap.proof_origins;
 import bootstrap.clause_storage;
 import bootstrap.output_bindings;

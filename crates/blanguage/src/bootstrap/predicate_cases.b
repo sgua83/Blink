@@ -3,6 +3,7 @@ module bootstrap.predicate_cases;
 import bootstrap.clause_storage;
 import bootstrap.condition_evaluation;
 import bootstrap.fact_key;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.scalar_fold;
 import bootstrap.condition_slots;
@@ -908,4 +909,3 @@ extern "C" void project_call_proof(address context,ProofCallWidths widths,ProofC
   component+=1u64;
  }
 }
-

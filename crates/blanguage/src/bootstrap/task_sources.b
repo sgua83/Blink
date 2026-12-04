@@ -1,5 +1,6 @@
 module bootstrap.task_sources;
 import bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 import bootstrap.scalar_fold;

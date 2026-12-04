@@ -1,6 +1,7 @@
 module bootstrap.condition_evaluation;
 import codec.builtin_type;
 import bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.fact_key;
 
@@ -255,4 +256,3 @@ extern "C" address negate_graph(address root) on cpu {
 extern "C" EvaluatedCondition execution_condition(address root) on cpu {
     return evaluate_condition_graph(root,true);
 }
-

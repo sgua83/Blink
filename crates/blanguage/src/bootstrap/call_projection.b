@@ -1,5 +1,6 @@
 module bootstrap.call_projection;
 import bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 struct CallProjectionEntry {

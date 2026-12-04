@@ -3,7 +3,7 @@ import codec.type_layout;
 import bootstrap.type_layout;
 import bootstrap.names;
 import bootstrap.fact_key;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 
 struct Input { address type; usize width; };
 struct Slot { usize input; usize argument; usize parent; usize component; u32 nested; };

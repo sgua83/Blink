@@ -1,7 +1,7 @@
 module bootstrap.build_graph;
 import bootstrap.build_schedule;
 import bootstrap.names;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 import blink.windows.path_core;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";

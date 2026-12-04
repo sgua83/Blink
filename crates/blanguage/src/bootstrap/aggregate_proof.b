@@ -3,7 +3,7 @@ import bootstrap.aggregate_positions;
 import bootstrap.ownership_position;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 import bootstrap.proof_origins;
 
 address aggregate_word(address base, usize offset) on cpu {

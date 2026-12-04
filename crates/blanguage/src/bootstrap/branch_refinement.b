@@ -3,6 +3,7 @@ import bootstrap.condition_slots;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
 import bootstrap.output_bindings;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.proof_origins;
 import bootstrap.proof_ranges;

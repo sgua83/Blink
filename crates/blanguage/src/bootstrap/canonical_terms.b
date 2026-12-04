@@ -3,6 +3,7 @@ import bootstrap.clause_storage;
 import bootstrap.condition_index;
 import bootstrap.fact_key;
 import bootstrap.numeric_bounds;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import codec.builtin_type;
 

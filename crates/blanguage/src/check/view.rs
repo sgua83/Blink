@@ -42,22 +42,22 @@ struct EdgeCursor {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.proof_facts::ordered_tree_seek"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_seek"]
     fn seek_edge(tree: &OrderedEdgeTree, stride: usize, key: *const std::ffi::c_void,
         compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32) -> EdgePlace;
-    #[link_name = "bootstrap.proof_facts::ordered_tree_insert_slot"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_insert_slot"]
     fn insert_edge_slot(tree: &mut OrderedEdgeTree, stride: usize, parent: usize, order: i32) -> *mut std::ffi::c_void;
-    #[link_name = "bootstrap.proof_facts::ordered_tree_retain_owned"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_retain_owned"]
     fn retain_edges(tree: &mut OrderedEdgeTree, stride: usize, context: *mut std::ffi::c_void,
         keep: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> u32);
-    #[link_name = "bootstrap.proof_facts::ordered_tree_clone_owned"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_clone_owned"]
     fn clone_owned_tree(tree: &OrderedEdgeTree, output: &mut OrderedEdgeTree, stride: usize, context: *const std::ffi::c_void,
         clone: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void));
-    #[link_name = "bootstrap.proof_facts::ordered_tree_cursor"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_cursor"]
     fn edge_cursor(tree: &OrderedEdgeTree, stride: usize) -> EdgeCursor;
-    #[link_name = "bootstrap.proof_facts::ordered_tree_step"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_step"]
     fn edge_step(tree: &OrderedEdgeTree, stride: usize, cursor: &mut EdgeCursor, reverse: u32) -> *mut std::ffi::c_void;
-    #[link_name = "bootstrap.proof_facts::ordered_tree_compare"]
+    #[link_name = "bootstrap.ordered_tree::ordered_tree_compare"]
     fn compare_edge_trees(
         left: &OrderedEdgeTree, right: &OrderedEdgeTree, stride: usize,
         compare: unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32,

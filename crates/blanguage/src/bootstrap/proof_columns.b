@@ -1,5 +1,6 @@
 module bootstrap.proof_columns;
 
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";

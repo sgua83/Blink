@@ -1,6 +1,6 @@
 module bootstrap.build_dependencies;
 import bootstrap.build_digest;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 import bootstrap.declarations;
 import bootstrap.names;
 import bootstrap.metadata_read;

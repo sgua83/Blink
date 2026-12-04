@@ -1,6 +1,7 @@
 module bootstrap.condition_graph;
 import codec.scalar_ranges;
 import codec.builtin_type;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.numeric_bounds;
 import bootstrap.common_facts;
@@ -1764,4 +1765,3 @@ extern "C" void output_aliases(address context,usize components,usize conditions
   index+=1u64;
  }
 }
-

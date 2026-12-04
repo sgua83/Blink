@@ -2,6 +2,7 @@ module bootstrap.ownership_presence;
 import bootstrap.ownership_position;
 import bootstrap.fact_key;
 import bootstrap.clause_storage;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 
 struct PresenceInputHead { IdentityKey identity; u64 reg; };

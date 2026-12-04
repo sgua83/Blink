@@ -3,6 +3,7 @@ import codec.scalar_ranges;
 import codec.builtin_type;
 import bootstrap.scalar_fold;
 import bootstrap.fact_key;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import bootstrap.output_bindings;
 

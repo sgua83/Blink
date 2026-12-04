@@ -1,5 +1,5 @@
 module bootstrap.proof_origins;
-import bootstrap.proof_facts;
+import bootstrap.ordered_tree;
 import bootstrap.fact_key;
 
 extern "C" void RtlMoveMemory(address output,address input,u64 bytes) on cpu from "KERNEL32.dll";

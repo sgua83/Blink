@@ -2,6 +2,7 @@ module bootstrap.aggregate_positions;
 import bootstrap.clause_storage;
 import bootstrap.fact_key;
 import bootstrap.ownership_position;
+import bootstrap.ordered_tree;
 import bootstrap.proof_facts;
 import codec.builtin_type;
 
