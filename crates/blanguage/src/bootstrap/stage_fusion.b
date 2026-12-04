@@ -486,9 +486,7 @@ address span_item_at(Span code,u64 index) on cpu {
     return unsafe_address(address_bits(code.data)+index*u64(code.stride));
 }
 
-TilePrivateKey tile_private_at(Span slots, usize index) on cpu {
-    return unsafe_position<TilePrivateKey>(span_item_at(slots,index));
-}
+
 
 VfRows vf_empty_rows() on cpu {
     return VfRows(0u64,0u64,0u64);

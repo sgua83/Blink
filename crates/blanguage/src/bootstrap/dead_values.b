@@ -1,4 +1,5 @@
 module bootstrap.dead_values;
+import bootstrap.private_slots;
 import bootstrap.private_liveness;
 import bootstrap.ir_dataflow;
 import bootstrap.ordered_tree;

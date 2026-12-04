@@ -72,9 +72,6 @@ extern "C" GuaranteeCounts retain_stage_guarantees(address writes, GuaranteeCoun
 
 struct LocalValue { u64 slot; u64 value; };
 
-enum TilePrivateSpace:u64 { Register=0u64; Local=1u64; };
-struct TilePrivateKey { TilePrivateSpace space; usize index; };
-TilePrivateKey tile_private_at(Span slots,usize index) on cpu;
 
 
 struct InstructionStorage { address first_code; address second_code; address payload; address input; };

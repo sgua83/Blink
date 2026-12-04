@@ -1,4 +1,5 @@
 module bootstrap.coloring;
+import bootstrap.private_slots;
 import bootstrap.names;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_tiles;

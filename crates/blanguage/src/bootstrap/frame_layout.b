@@ -1,4 +1,5 @@
 module bootstrap.frame_layout;
+import bootstrap.private_slots;
 import bootstrap.x64_instruction;
 import bootstrap.unwind;
 import bootstrap.ir_tiles;

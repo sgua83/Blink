@@ -1,4 +1,5 @@
 module bootstrap.frame_layout;
+import bootstrap.private_slots;
 import codec.ir_dataflow;
 import bootstrap.stage_fusion;
 

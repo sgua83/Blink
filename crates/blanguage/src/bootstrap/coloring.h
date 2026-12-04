@@ -1,6 +1,5 @@
 module bootstrap.coloring;
 import codec.ir_dataflow;
-import bootstrap.private_liveness;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
 

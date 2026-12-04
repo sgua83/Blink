@@ -1,4 +1,5 @@
 module bootstrap.spirv_envelope;
+import bootstrap.private_slots;
 import bootstrap.scalar_values;
 import codec.builtin_type;
 import bootstrap.ir_dataflow;

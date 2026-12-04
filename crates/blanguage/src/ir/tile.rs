@@ -97,9 +97,36 @@ pub(crate) enum PrivateSlot {
 pub(crate) struct TilePhase<'a> {
     pub code: &'a [Inst],
     pub step: Option<&'a Inst>,
-    pub live_in: Vec<PrivateSlot>,
-    pub saved: Vec<PrivateSlot>,
+    pub live_in: PrivateSnapshot,
+    pub saved: PrivateSnapshot,
 }
+#[cfg(feature = "compiler")]
+#[repr(C)]
+struct NativeTilePhase {
+    begin: usize,
+    end: usize,
+    live_in: dataflow::Span,
+    saved: dataflow::Span,
+}
+
+#[cfg(feature = "compiler")]
+pub(crate) struct PrivateSnapshot(dataflow::Span);
+
+#[cfg(feature = "compiler")]
+impl std::ops::Deref for PrivateSnapshot {
+    type Target = [PrivateSlot];
+
+    fn deref(&self) -> &Self::Target {
+        if self.0.count == 0 { return &[]; }
+        unsafe { self.0.as_slice() }
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl Drop for PrivateSnapshot {
+    fn drop(&mut self) { unsafe { release_private_snapshot(self.0) } }
+}
+
 #[cfg(feature = "compiler")]
 #[derive(Default)]
 #[repr(C)]
@@ -112,16 +139,16 @@ pub(crate) struct PrivateSlots {
 
 #[cfg(feature = "compiler")]
 unsafe extern "C" {
-    #[link_name = "bootstrap.private_liveness::private_slots_insert"]
+    #[link_name = "bootstrap.private_slots::private_slots_insert"]
     fn insert_private_slot(slots: &mut PrivateSlots, key: PrivateSlot);
-    #[link_name = "bootstrap.private_liveness::private_slots_clear"]
+    #[link_name = "bootstrap.private_slots::private_slots_clear"]
     fn clear_private_slots(slots: &mut PrivateSlots);
-    #[link_name = "bootstrap.private_liveness::private_slots_write"]
-    fn write_private_slots(slots: &PrivateSlots, output: *mut PrivateSlot);
-    #[link_name = "bootstrap.private_liveness::private_tile_phases"]
-    fn private_tile_phases(code: dataflow::Span, ir: dataflow::Host, context: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, usize, usize, &PrivateSlots),
-        save: unsafe extern "C" fn(*mut c_void, &PrivateSlots));
+    #[link_name = "bootstrap.private_slots::release_private_snapshot"]
+    fn release_private_snapshot(snapshot: dataflow::Span);
+    #[link_name = "bootstrap.tile_liveness::build_tile_phases"]
+    fn build_tile_phases(code: dataflow::Span, ir: dataflow::Host) -> dataflow::Span;
+    #[link_name = "bootstrap.tile_liveness::release_tile_phase_rows"]
+    fn release_tile_phase_rows(phases: dataflow::Span);
 }
 
 #[cfg(feature = "compiler")]
@@ -130,14 +157,6 @@ impl PrivateSlots {
         unsafe { insert_private_slot(self, slot) }
     }
 
-    fn snapshot(&self) -> Vec<PrivateSlot> {
-        let mut output = Vec::with_capacity(self.count);
-        unsafe {
-            write_private_slots(self, output.as_mut_ptr());
-            output.set_len(self.count);
-        }
-        output
-    }
 }
 
 #[cfg(feature = "compiler")]
@@ -157,33 +176,17 @@ impl Drop for PrivateSlots {
 #[cfg(feature = "compiler")]
 impl<'a> TilePhase<'a> {
     pub(crate) fn from_code(code: &'a [Inst]) -> Vec<Self> {
-        struct Phases<'a> {
-            code: &'a [Inst],
-            phases: Vec<TilePhase<'a>>,
-            saved: Vec<PrivateSlot>,
-        }
-
-        unsafe extern "C" fn emit(context: *mut c_void, begin: usize, end: usize, live: &PrivateSlots) {
-            let output = unsafe { &mut *context.cast::<Phases<'_>>() };
-            output.phases.push(TilePhase {
-                code: &output.code[begin..end],
-                step: output.code.get(end),
-                live_in: live.snapshot(),
-                saved: std::mem::take(&mut output.saved),
-            });
-        }
-
-        unsafe extern "C" fn save(context: *mut c_void, live: &PrivateSlots) {
-            unsafe { &mut *context.cast::<Phases<'_>>() }.saved = live.snapshot();
-        }
-
-        let mut output = Phases { code, phases: Vec::new(), saved: Vec::new() };
-        unsafe {
-            private_tile_phases(dataflow::Span::slice(code), dataflow::HOST,
-                std::ptr::from_mut(&mut output).cast(), emit, save);
-        }
-        output.phases.reverse();
-        output.phases
+        let rows = unsafe { build_tile_phases(dataflow::Span::slice(code), dataflow::HOST) };
+        if rows.count == 0 { return Vec::new(); }
+        let phases = unsafe { rows.as_slice::<NativeTilePhase>() };
+        let result = phases.iter().map(|phase| TilePhase {
+            code: &code[phase.begin..phase.end],
+            step: code.get(phase.end),
+            live_in: PrivateSnapshot(phase.live_in),
+            saved: PrivateSnapshot(phase.saved),
+        }).collect();
+        unsafe { release_tile_phase_rows(rows) };
+        result
     }
 }
 

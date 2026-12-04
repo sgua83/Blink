@@ -4,10 +4,6 @@ import codec.type_layout;
 import codec.builtin_type;
 import bootstrap.ir_rewrite;
 
-bool tile_phase_step(u32 tag) on cpu {
- return tag==OP_TILE_PUBLISH || tag==OP_TILE_COLLECTIVE || tag==OP_TILE_BARRIER;
-}
-
 void private_spans(Span code,Host host,address context,
                               cfn<void,address,usize,usize> emit) on cpu
  requires nonzero(host.inspect) requires nonzero(emit) {

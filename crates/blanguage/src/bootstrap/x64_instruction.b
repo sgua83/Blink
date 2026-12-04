@@ -1,4 +1,5 @@
 module bootstrap.x64_instruction;
+import bootstrap.private_slots;
 import bootstrap.unwind;
 import bootstrap.ir_dataflow;
 import bootstrap.ir_tiles;
