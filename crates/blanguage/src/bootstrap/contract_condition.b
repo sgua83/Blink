@@ -291,7 +291,85 @@ IdentityNeed give_identity(address state,QueryCursor cursor,IdentityNeed need) o
 TypeNeed give_type(address state,QueryCursor cursor,TypeNeed need) on cpu {
     unsafe_position<QueryCursor>(state)=cursor;return need;
 }
-extern "C" BindingNeed bind_step(address state,address context,Host host) on cpu
+address working_slot(address slots,u64 offset) on cpu {
+    return unsafe_address(address_bits(slots)+offset);
+}
+
+extern "C" address take_bound(address slots,u32 index) on cpu {
+    let slot = working_slot(slots,u64(index)*size_of<address>());
+    let value = unsafe_position<address>(slot);
+    unsafe_position<address>(slot) = nil();
+    return value;
+}
+
+extern "C" void put_bound(address slots,u32 index,address value,cfn<void,address> drop_node) on cpu
+    requires nonzero(drop_node) {
+    let slot = working_slot(slots,u64(index)*size_of<address>());
+    let previous = unsafe_position<address>(slot);
+    if (!empty(previous)) { drop_node(previous); }
+    unsafe_position<address>(slot) = value;
+}
+
+extern "C" void drop_bound_slots(address slots,cfn<void,address> drop_node) on cpu requires nonzero(drop_node) {
+    put_bound(slots,0,nil(),drop_node);
+    put_bound(slots,1,nil(),drop_node);
+}
+
+address term_slot(address slots,u32 index) on cpu { return working_slot(slots,u64(index)*size_of<Term>()); }
+
+address type_slot(address slots,u32 index) on cpu {
+    return working_slot(slots,2u64*size_of<Term>()+u64(index)*size_of<TypeSlot>());
+}
+
+Term read_term(address slots,u32 index) on cpu { return unsafe_position<Term>(term_slot(slots,index)); }
+
+TypeResult read_type(address slots,u32 index) on cpu {
+    return unsafe_position<TypeSlot>(type_slot(slots,index)).value;
+}
+
+address term_type(address slots,u32 index) on cpu {
+    let ty = read_term(slots,index).ty;
+    return empty(ty) ? read_type(slots,index).ty : ty;
+}
+
+extern "C" Term take_term(address slots,u32 index) on cpu {
+    let slot = term_slot(slots,index);
+    let value = unsafe_position<Term>(slot);
+    unsafe_position<Term>(slot) = failed();
+    return value;
+}
+
+extern "C" TypeSlot take_type(address slots,u32 index) on cpu {
+    let slot = type_slot(slots,index);
+    let value = unsafe_position<TypeSlot>(slot);
+    unsafe_position<TypeSlot>(slot) = TypeSlot(failed_type(),0);
+    return value;
+}
+
+extern "C" void put_term(address slots,u32 index,Term value,SlotDrops drops) on cpu
+    requires nonzero(drops.node) requires nonzero(drops.ty) {
+    let previous = take_term(slots,index);
+    if (!empty(previous.value)) { drops.node(previous.value); }
+    if (!empty(previous.ty)) { drops.ty(previous.ty); }
+    unsafe_position<Term>(term_slot(slots,index)) = value;
+}
+
+extern "C" void put_type(address slots,u32 index,TypeSlot value,cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type) {
+    let previous = take_type(slots,index);
+    if (previous.owned != 0) { drop_type(previous.value.ty); }
+    unsafe_position<TypeSlot>(type_slot(slots,index)) = value;
+}
+
+extern "C" void drop_query_slots(address slots,SlotDrops drops) on cpu
+    requires nonzero(drops.node) requires nonzero(drops.ty) {
+    put_term(slots,0,failed(),drops);
+    put_term(slots,1,failed(),drops);
+    put_type(slots,0,TypeSlot(failed_type(),0),drops.ty);
+    put_type(slots,1,TypeSlot(failed_type(),0),drops.ty);
+}
+
+extern "C" BindingNeed bind_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
@@ -309,9 +387,7 @@ extern "C" BindingNeed bind_step(address state,address context,Host host) on cpu
     requires nonzero(host.node)
     requires nonzero(host.parameter)
     requires nonzero(host.push_bit)
-    requires nonzero(host.put_bound)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.take_bound)
     requires nonzero(host.type_info)
     requires nonzero(host.variant)
 {
@@ -327,41 +403,41 @@ extern "C" BindingNeed bind_step(address state,address context,Host host) on cpu
         }
         if(node.kind==6){
             Term term=scalar_term(cursor.source,1,u64(node.literal),0,host);
-            host.drop_type(term.ty);host.put_bound(context,0,term.value);
+            host.drop_type(term.ty);put_bound(slots,0,term.value,host.drop_node);
             return give_binding(state,cursor,BindingNeed::Done);
         }
         if(node.kind==3||node.kind==4||node.kind==5){
             cursor.request=node.a;cursor.stage=1;
             return give_binding(state,cursor,BindingNeed::Child);
         }
-        host.put_bound(context,0,host.copy_node(cursor.source));
+        put_bound(slots,0,host.copy_node(cursor.source),host.drop_node);
         return give_binding(state,cursor,BindingNeed::Done);
     }
     if(cursor.stage==1){
         if(node.kind==3){
-            Result result=bind_member(context,host.take_bound(context,0),node.name,host);
-            if(result.ok!=0){host.put_bound(context,0,result.value);}
+            Result result=bind_member(context,take_bound(slots,0),node.name,host);
+            if(result.ok!=0){put_bound(slots,0,result.value,host.drop_node);}
             return give_binding(state,cursor,BindingNeed::Done);
         }
         if(node.kind==4){
-            host.put_bound(context,0,host.make_unary(node.name,host.take_bound(context,0)));
+            put_bound(slots,0,host.make_unary(node.name,take_bound(slots,0)),host.drop_node);
             return give_binding(state,cursor,BindingNeed::Done);
         }
-        host.put_bound(context,1,host.take_bound(context,0));
+        put_bound(slots,1,take_bound(slots,0),host.drop_node);
         cursor.request=node.b;cursor.stage=2;
         return give_binding(state,cursor,BindingNeed::Child);
     }
     if(cursor.stage==2){
-        host.put_bound(context,0,host.make_binary(node.name,host.take_bound(context,1),host.take_bound(context,0)));
+        put_bound(slots,0,host.make_binary(node.name,take_bound(slots,1),take_bound(slots,0)),host.drop_node);
     }
     return give_binding(state,cursor,BindingNeed::Done);
 }
-void put_identity(address context,Term value,Host host) on cpu
-    requires nonzero(host.put_term)
+void put_identity(address slots,Term value,Host host) on cpu
+    requires nonzero(host.drop_node) requires nonzero(host.drop_type)
 {
-    if(value.ok!=0){host.put_term(context,0,value);}
+    if(value.ok!=0){put_term(slots,0,value,SlotDrops(host.drop_node,host.drop_type));}
 }
-extern "C" IdentityNeed identity_step(address state,address context,Host host) on cpu
+extern "C" IdentityNeed identity_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.binary_type)
     requires nonzero(host.bits)
     requires nonzero(host.broadcast_bit)
@@ -377,34 +453,30 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
     requires nonzero(host.make_unary)
     requires nonzero(host.node)
     requires nonzero(host.push_bit)
-    requires nonzero(host.put_term)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.take_term)
-    requires nonzero(host.term)
-    requires nonzero(host.term_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type)
 {
     QueryCursor cursor=unsafe_position<QueryCursor>(state);
     Condition node=host.node(cursor.source);
     if(cursor.stage==0){
-        if(node.kind==1){put_identity(context,number_term(context,cursor.source,node.name,false,host),host);return give_identity(state,cursor,IdentityNeed::Done);}
+        if(node.kind==1){put_identity(slots,number_term(context,cursor.source,node.name,false,host),host);return give_identity(state,cursor,IdentityNeed::Done);}
         if(node.kind==2||node.kind==6){
-            put_identity(context,scalar_term(cursor.source,node.kind==2 ? 3 : 1,u64(node.literal),0,host),host);
+            put_identity(slots,scalar_term(cursor.source,node.kind==2 ? 3 : 1,u64(node.literal),0,host),host);
             return give_identity(state,cursor,IdentityNeed::Done);
         }
         if(node.kind==7){
-            host.put_term(context,0,Term(host.copy_node(cursor.source),cursor.source,host.copy_type(host.constant(node.constant).ty),0,1));
+            put_identity(slots,Term(host.copy_node(cursor.source),cursor.source,host.copy_type(host.constant(node.constant).ty),0,1),host);
             return give_identity(state,cursor,IdentityNeed::Done);
         }
         if(node.kind==0||node.kind==3){
-            host.put_term(context,0,Term(host.copy_node(cursor.source),cursor.source,nil(),0,1));
+            put_identity(slots,Term(host.copy_node(cursor.source),cursor.source,nil(),0,1),host);
             return give_identity(state,cursor,IdentityNeed::Done);
         }
         if(node.kind==4){
             Condition operand=host.node(node.a);
             if(text_is(node.name,45,0,1u64)&&operand.kind==1){
-                put_identity(context,number_term(context,cursor.source,operand.name,true,host),host);
+                put_identity(slots,number_term(context,cursor.source,operand.name,true,host),host);
                 return give_identity(state,cursor,IdentityNeed::Done);
             }
         }
@@ -412,7 +484,7 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
         return give_identity(state,cursor,IdentityNeed::Child);
     }
     if(cursor.stage==1){
-        put_identity(context,unary_identity(context,cursor.source,node,host.take_term(context,0),host),host);
+        put_identity(slots,unary_identity(context,cursor.source,node,take_term(slots,0),host),host);
         return give_identity(state,cursor,IdentityNeed::Done);
     }
     if(cursor.stage==2){
@@ -420,9 +492,9 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
         return give_identity(state,cursor,IdentityNeed::Child);
     }
     if(cursor.stage==3){
-        Term left=host.term(context,0);Term right=host.term(context,1);
+        Term left=read_term(slots,0);Term right=read_term(slots,1);
         if(logical(node.name)||(left.literal==0&&right.literal==0)){
-            put_identity(context,binary_identity(context,cursor.source,node,host.take_term(context,0),host.take_term(context,1),nil(),nil(),host),host);
+            put_identity(slots,binary_identity(context,cursor.source,node,take_term(slots,0),take_term(slots,1),nil(),nil(),host),host);
             return give_identity(state,cursor,IdentityNeed::Done);
         }
         cursor.stage=4;
@@ -432,33 +504,29 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
         }
     }
     if(cursor.stage==4){
-        cursor.stage=5;Term right=host.term(context,1);
+        cursor.stage=5;Term right=read_term(slots,1);
         if(empty(right.ty)){
             cursor.request=right.value;cursor.slot=1;
             return give_identity(state,cursor,IdentityNeed::Type);
         }
     }
-    address a=host.term_type(context,0);address b=host.term_type(context,1);
-    put_identity(context,binary_identity(context,cursor.source,node,host.take_term(context,0),host.take_term(context,1),a,b,host),host);
+    address a=term_type(slots,0);address b=term_type(slots,1);
+    put_identity(slots,binary_identity(context,cursor.source,node,take_term(slots,0),take_term(slots,1),a,b,host),host);
     return give_identity(state,cursor,IdentityNeed::Done);
 }
-void put_condition(address context,TypeResult value,Host host) on cpu
-    requires nonzero(host.put_type)
+void put_condition(address slots,TypeResult value,Host host) on cpu requires nonzero(host.drop_type)
 {
-    if(value.ok!=0){host.put_type(context,0,value);}
+    if(value.ok!=0){put_type(slots,0,TypeSlot(value,1),host.drop_type);}
 }
-extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
+extern "C" TypeNeed type_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.binary_type)
-    requires nonzero(host.clear_type)
     requires nonzero(host.constant)
     requires nonzero(host.copy_type)
     requires nonzero(host.drop_type)
     requires nonzero(host.fail)
     requires nonzero(host.node)
-    requires nonzero(host.put_type)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.typed)
     requires nonzero(host.unary_type)
 {
     QueryCursor cursor=unsafe_position<QueryCursor>(state);
@@ -468,19 +536,19 @@ extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
             cursor.request=cursor.source;cursor.slot=0;cursor.stage=1;
             return give_type(state,cursor,TypeNeed::Path);
         }
-        if(node.kind==1){put_condition(context,number_type(context,node.name,false,host),host);return give_type(state,cursor,TypeNeed::Done);}
+        if(node.kind==1){put_condition(slots,number_type(context,node.name,false,host),host);return give_type(state,cursor,TypeNeed::Done);}
         if(node.kind==2||node.kind==6){
-            host.put_type(context,0,TypeResult(host.scalar_type(node.kind==2 ? 3 : 1,1u64),0,1));
+            put_condition(slots,TypeResult(host.scalar_type(node.kind==2 ? 3 : 1,1u64),0,1),host);
             return give_type(state,cursor,TypeNeed::Done);
         }
         if(node.kind==7){
-            host.put_type(context,0,TypeResult(host.copy_type(host.constant(node.constant).ty),0,1));
+            put_condition(slots,TypeResult(host.copy_type(host.constant(node.constant).ty),0,1),host);
             return give_type(state,cursor,TypeNeed::Done);
         }
         if(node.kind==4){
             Condition operand=host.node(node.a);
             if(text_is(node.name,45,0,1u64)&&operand.kind==1){
-                put_condition(context,number_type(context,operand.name,true,host),host);
+                put_condition(slots,number_type(context,operand.name,true,host),host);
                 return give_type(state,cursor,TypeNeed::Done);
             }
         }
@@ -488,7 +556,7 @@ extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
         return give_type(state,cursor,TypeNeed::Child);
     }
     if(cursor.stage==2){
-        UnaryRule rule=host.unary_type(context,node.name,host.typed(context,0).ty);
+        UnaryRule rule=host.unary_type(context,node.name,read_type(slots,0).ty);
         return give_type(state,cursor,TypeNeed::Done);
     }
     if(cursor.stage==3){
@@ -496,8 +564,8 @@ extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
         return give_type(state,cursor,TypeNeed::Child);
     }
     if(cursor.stage==4){
-        TypeResult result=binary_condition(context,node,host.typed(context,0),host.typed(context,1),host);
-        if(result.ok!=0){host.put_type(context,0,result);host.clear_type(context,1);}
+        TypeResult result=binary_condition(context,node,read_type(slots,0),read_type(slots,1),host);
+        if(result.ok!=0){put_condition(slots,result,host);put_type(slots,1,TypeSlot(failed_type(),0),host.drop_type);}
     }
     return give_type(state,cursor,TypeNeed::Done);
 }

@@ -42,16 +42,23 @@ struct Host {
     cfn<BinaryRule,address,Bytes,address,u32,address,u32> binary_type;
     cfn<u32,address,address,address> same_type;
     cfn<void,address,u32,Bytes> fail;
-    cfn<address,address,u32> take_bound;
-    cfn<void,address,u32,address> put_bound;
-    cfn<Term,address,u32> term;
-    cfn<Term,address,u32> take_term;
-    cfn<void,address,u32,Term> put_term;
-    cfn<address,address,u32> term_type;
-    cfn<TypeResult,address,u32> typed;
-    cfn<void,address,u32,TypeResult> put_type;
-    cfn<void,address,u32> clear_type;
 };
+struct SlotDrops { cfn<void,address> node; cfn<void,address> ty; };
+struct TypeSlot { TypeResult value; u32 owned; };
+
+extern "C" void put_bound(address slots, u32 index, address value, cfn<void,address> drop_node) on cpu
+    requires nonzero(drop_node);
+extern "C" address take_bound(address slots, u32 index) on cpu;
+extern "C" void drop_bound_slots(address slots, cfn<void,address> drop_node) on cpu requires nonzero(drop_node);
+extern "C" void put_term(address slots, u32 index, Term value, SlotDrops drops) on cpu
+    requires nonzero(drops.node) requires nonzero(drops.ty);
+extern "C" Term take_term(address slots, u32 index) on cpu;
+extern "C" void put_type(address slots, u32 index, TypeSlot value, cfn<void,address> drop_type) on cpu
+    requires nonzero(drop_type);
+extern "C" TypeSlot take_type(address slots, u32 index) on cpu;
+extern "C" void drop_query_slots(address slots, SlotDrops drops) on cpu
+    requires nonzero(drops.node) requires nonzero(drops.ty);
+
 enum BindingNeed:u32 { Done=0; Child=1; Constant=2; };
 enum IdentityNeed:u32 { Done=0; Child=1; Type=2; };
 enum TypeNeed:u32 { Done=0; Child=1; Path=2; };
@@ -64,7 +71,7 @@ extern "C" QueryCursor identity_start(address value) on cpu;
 
 extern "C" QueryCursor type_start(address value) on cpu;
 
-extern "C" BindingNeed bind_step(address state,address context,Host host) on cpu
+extern "C" BindingNeed bind_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.bits)
     requires nonzero(host.constant)
     requires nonzero(host.copy_node)
@@ -82,13 +89,11 @@ extern "C" BindingNeed bind_step(address state,address context,Host host) on cpu
     requires nonzero(host.node)
     requires nonzero(host.parameter)
     requires nonzero(host.push_bit)
-    requires nonzero(host.put_bound)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.take_bound)
     requires nonzero(host.type_info)
     requires nonzero(host.variant);
 
-extern "C" IdentityNeed identity_step(address state,address context,Host host) on cpu
+extern "C" IdentityNeed identity_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.binary_type)
     requires nonzero(host.bits)
     requires nonzero(host.broadcast_bit)
@@ -104,26 +109,19 @@ extern "C" IdentityNeed identity_step(address state,address context,Host host) o
     requires nonzero(host.make_unary)
     requires nonzero(host.node)
     requires nonzero(host.push_bit)
-    requires nonzero(host.put_term)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.take_term)
-    requires nonzero(host.term)
-    requires nonzero(host.term_type)
     requires nonzero(host.type_info)
     requires nonzero(host.unary_type);
 
-extern "C" TypeNeed type_step(address state,address context,Host host) on cpu
+extern "C" TypeNeed type_step(address state,address slots,address context,Host host) on cpu
     requires nonzero(host.binary_type)
-    requires nonzero(host.clear_type)
     requires nonzero(host.constant)
     requires nonzero(host.copy_type)
     requires nonzero(host.drop_type)
     requires nonzero(host.fail)
     requires nonzero(host.node)
-    requires nonzero(host.put_type)
     requires nonzero(host.same_type)
     requires nonzero(host.scalar_type)
-    requires nonzero(host.typed)
     requires nonzero(host.unary_type);
 
 extern "C" void input_names(address condition,address context,cfn<Condition,address> inspect,
