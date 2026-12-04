@@ -19,6 +19,8 @@ extern "C" HostWriteResult write_host_input(address path, usize units, address d
 extern "C" HostWriteResult write_host_output(address path, usize units, address data, usize bytes) on cpu;
 extern "C" HostWriteResult create_host_output(address path, usize units, address data, usize bytes) on cpu;
 extern "C" u32 remove_host_input(address path, usize units) on cpu;
+// The caller owns this completed runtime workspace. Children are opened relative to their parent handle.
+extern "C" u32 remove_runtime_workspace(address path, usize units) on cpu;
 
 struct HostFilePart { address data; usize bytes; };
 

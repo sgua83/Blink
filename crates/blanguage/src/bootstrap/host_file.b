@@ -193,6 +193,180 @@ extern "C" u32 remove_host_input(address path, usize units) on cpu {
 const u32 ERROR_ACCESS_DENIED = 5;
 const u32 ERROR_SHARING_VIOLATION = 32;
 
+const u32 WORKSPACE_DIRECTORY = 16;
+const u32 WORKSPACE_REPARSE_POINT = 1024;
+const u32 WORKSPACE_LIST_DIRECTORY = 1;
+const u32 WORKSPACE_READ_ATTRIBUTES = 128;
+const u32 WORKSPACE_SYNCHRONIZE = 0x00100000;
+const u32 WORKSPACE_DIRECTORY_ACCESS = DELETE_ACCESS | WORKSPACE_LIST_DIRECTORY | WORKSPACE_READ_ATTRIBUTES | WORKSPACE_SYNCHRONIZE;
+const u32 WORKSPACE_DELETE_RETRIES = 50;
+const u32 WORKSPACE_DIRECTORY_BUFFER = 16384;
+
+struct WorkspaceName { u16 bytes; u16 capacity; address text; };
+struct WorkspaceObject { u32 bytes; handle parent; address name; u32 flags; address security; address quality; };
+struct WorkspaceIoStatus { usize status; usize information; };
+struct WorkspaceDirectoryEntry {
+    u32 next;
+    u32 index;
+    i64 created;
+    i64 accessed;
+    i64 written;
+    i64 changed;
+    i64 size;
+    i64 allocation;
+    u32 attributes;
+    u32 name_bytes;
+    u32 extended;
+    u16 first;
+};
+struct WorkspaceHandles { address data; usize length; usize capacity; };
+
+extern "C" i32 NtOpenFile(inout handle file,u32 access,address object,address status,u32 share,u32 options)
+    on cpu from "NTDLL.dll";
+extern "C" u32 RtlNtStatusToDosError(i32 status) on cpu from "NTDLL.dll";
+extern "C" i32 GetFileInformationByHandleEx(handle file,u32 kind,address buffer,u32 bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 SwitchToThread() on cpu from "KERNEL32.dll";
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) on cpu from "KERNEL32.dll";
+
+address workspace_handle_slot(WorkspaceHandles entries,usize index) on cpu {
+    return unsafe_address(address_bits(entries.data)+index*size_of<handle>());
+}
+
+u32 push_workspace_handle(inout WorkspaceHandles entries,handle file) on cpu {
+    if (entries.length==entries.capacity) {
+        let capacity=entries.capacity==0u64 ? 16u64 : entries.capacity*2u64;
+        let heap=GetProcessHeap();
+        let bytes=capacity*size_of<handle>();
+        let data=entries.data==address() ? HeapAlloc(heap,0,bytes) : HeapReAlloc(heap,0,entries.data,bytes);
+        if (data==address()) { return 8; }
+        entries.data=data;
+        entries.capacity=capacity;
+    }
+    unsafe_position<handle>(workspace_handle_slot(entries,entries.length))=file;
+    entries.length+=1u64;
+    return 0;
+}
+
+HostFileOpen open_workspace_entry(handle parent,WorkspaceName name,u32 access) on cpu {
+    let object=WorkspaceObject(u32(size_of<WorkspaceObject>()),parent,address_of(name),0x1000,address(),address());
+    let io=WorkspaceIoStatus(0u64,0u64);
+    handle file=INVALID_HANDLE_VALUE;
+    u32 attempt=0;
+    while (true) {
+        let status=NtOpenFile(file,access,address_of(object),address_of(io),SHARE_ALL,FILE_FLAG_OPEN_REPARSE_POINT | 32);
+        if (status>=i32(0)) { return HostFileOpen(file,0); }
+        let code=RtlNtStatusToDosError(status);
+        if (u32(status)==0xc0000056 || code==2 || code==3 || code==53 || code==67) {
+            return HostFileOpen(INVALID_HANDLE_VALUE,0);
+        }
+        attempt+=1;
+        if (code!=ERROR_SHARING_VIOLATION || attempt==WORKSPACE_DELETE_RETRIES) {
+            return HostFileOpen(INVALID_HANDLE_VALUE,code);
+        }
+        SwitchToThread();
+    }
+}
+
+u32 workspace_entry_attributes(handle file,address attributes) on cpu {
+    array<u32,2> metadata=array<u32,2>(0);
+    if (GetFileInformationByHandleEx(file,9,address_of(metadata[0]),8)==0) { return GetLastError(); }
+    unsafe_position<u32>(attributes)=metadata[0];
+    return 0;
+}
+
+bool workspace_is_directory(u32 attributes) on cpu {
+    return (attributes & (WORKSPACE_DIRECTORY|WORKSPACE_REPARSE_POINT))==WORKSPACE_DIRECTORY;
+}
+
+u32 remove_workspace_entry(handle file,u32 wait_status) on cpu {
+    u32 result=0;
+    for (attempt in 0..WORKSPACE_DELETE_RETRIES) {
+        result=remove_open_file(file);
+        if (result!=wait_status) { break; }
+        SwitchToThread();
+    }
+    CloseHandle(file);
+    return result;
+}
+
+u32 collect_workspace_directory(handle directory,address buffer,inout WorkspaceHandles entries) on cpu {
+    address current=buffer;
+    while (true) {
+        let entry=unsafe_position<WorkspaceDirectoryEntry>(current);
+        let name=address_of(unsafe_position<WorkspaceDirectoryEntry>(current).first);
+        let dot=entry.first==u16(46) && (entry.name_bytes==2 ||
+            (entry.name_bytes==4 && unsafe_position<u16>(unsafe_address(address_bits(name)+2u64))==u16(46)));
+        if (!dot) {
+            let access=DELETE_ACCESS|WORKSPACE_SYNCHRONIZE|WORKSPACE_READ_ATTRIBUTES|
+                (workspace_is_directory(entry.attributes) ? WORKSPACE_LIST_DIRECTORY : 0);
+            let opened=open_workspace_entry(directory,WorkspaceName(u16(entry.name_bytes),u16(entry.name_bytes),name),access);
+            if (opened.status!=0) { return opened.status; }
+            if (opened.file!=INVALID_HANDLE_VALUE) {
+                u32 attributes=0;
+                u32 status=workspace_entry_attributes(opened.file,address_of(attributes));
+                if (status==0 && workspace_is_directory(attributes)) {
+                    status=push_workspace_handle(entries,opened.file);
+                    if (status!=0) { CloseHandle(opened.file); }
+                } else if (status==0) {
+                    status=remove_workspace_entry(opened.file,ERROR_SHARING_VIOLATION);
+                } else {
+                    CloseHandle(opened.file);
+                }
+                if (status!=0) { return status; }
+            }
+        }
+        if (entry.next==0) { return 0; }
+        current=unsafe_address(address_bits(current)+u64(entry.next));
+    }
+}
+
+extern "C" u32 remove_runtime_workspace(address path,usize units) on cpu {
+    let opened=open_host_file(path,units,WORKSPACE_DIRECTORY_ACCESS,SHARE_ALL,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT|0x02000000);
+    if (opened.status!=0) { return opened.status; }
+    u32 attributes=0;
+    u32 status=workspace_entry_attributes(opened.file,address_of(attributes));
+    if (status!=0 || (attributes&WORKSPACE_DIRECTORY)==0) {
+        CloseHandle(opened.file);
+        return status==0 ? 267 : status;
+    }
+    if (!workspace_is_directory(attributes)) { return remove_workspace_entry(opened.file,ERROR_SHARING_VIOLATION); }
+
+    let buffer=HeapAlloc(GetProcessHeap(),0,u64(WORKSPACE_DIRECTORY_BUFFER));
+    if (buffer==address()) {
+        CloseHandle(opened.file);
+        return 8;
+    }
+    WorkspaceHandles entries=WorkspaceHandles(address(),0u64,0u64);
+    status=push_workspace_handle(entries,opened.file);
+    if (status!=0) {
+        CloseHandle(opened.file);
+        release_source(buffer);
+        return status;
+    }
+    while (entries.length!=0u64 && status==0) {
+        let directory=unsafe_position<handle>(workspace_handle_slot(entries,entries.length-1u64));
+        if (GetFileInformationByHandleEx(directory,14,buffer,WORKSPACE_DIRECTORY_BUFFER)!=0) {
+            status=collect_workspace_directory(directory,buffer,entries);
+        } else {
+            status=GetLastError();
+            if (status==18) {
+                entries.length-=1u64;
+                status=remove_workspace_entry(directory,145);
+            }
+        }
+    }
+    while (entries.length!=0u64) {
+        entries.length-=1u64;
+        CloseHandle(unsafe_position<handle>(workspace_handle_slot(entries,entries.length)));
+    }
+    release_source(entries.data);
+    release_source(buffer);
+    return status;
+}
+
 u32 rename_host_file(handle file,address target,usize target_units,bool replace_existing) on cpu {
     NativePath to = native_path(target,target_units,true);
     if (to.status!=0) { return to.status; }

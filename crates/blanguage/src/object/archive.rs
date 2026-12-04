@@ -246,7 +246,15 @@ pub(crate) fn runtime_libraries(worker: &crate::compiler::Worker) -> Result<Runt
     let build = workspaces.join(id);
     std::fs::create_dir(&build)?;
     let result = development_runtime(sdk, &sdk_target.join("dll"), &build, worker);
-    finish(result, std::fs::remove_dir_all(build).map_err(Into::into))
+    let cleanup = crate::file_bytes::host_path(&build).and_then(|path| {
+        unsafe extern "C" {
+            #[link_name = "bootstrap.host_file::remove_runtime_workspace"]
+            fn remove_runtime_workspace(path: *const u16, units: usize) -> u32;
+        }
+        let status = unsafe { remove_runtime_workspace(path.as_ptr(), path.len() - 1) };
+        if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32)) }
+    });
+    finish(result, cleanup.map_err(Into::into))
 }
 
 #[repr(C)]
