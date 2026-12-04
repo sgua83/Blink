@@ -349,7 +349,7 @@ pub(super) enum ExecutionResources {
         commands: Commands,
         _staging: Option<Allocation>,
         _source_pages: Vec<Rc<Allocation>>,
-        discarded: Option<texture::Storage>,
+        _storage: Rc<texture::Storage>,
     },
     Acceleration {
         commands: Commands,
@@ -699,13 +699,6 @@ impl Execution {
             && let Some(ExecutionResources::Acceleration { retired, .. }) = self.resources.borrow_mut().as_mut()
         {
             *retired = Some(Box::new(storage));
-        }
-    }
-    pub(super) fn discard_image(&self, storage: texture::Storage) {
-        if self.point.terminal_result().is_none()
-            && let Some(ExecutionResources::ImageCopy { discarded, .. }) = self.resources.borrow_mut().as_mut()
-        {
-            *discarded = Some(storage);
         }
     }
     fn release_known(&self) {

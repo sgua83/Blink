@@ -1,4 +1,4 @@
-//! 不可变 sampled image；实际命令持有纹理直到原生完成。
+//! 不可变 sampled image；复制和采样命令持有各自使用的原生资源。
 use super::*;
 use crate::texture::{mip_extent, mip_level_count};
 #[repr(C)]
@@ -191,40 +191,31 @@ pub(super) struct Storage {
     memory: u64,
     allocated_bytes: u64,
 }
-struct ImageView {
-    inner: Rc<Inner>,
+pub(super) struct ImageView {
+    storage: Rc<Storage>,
     sampling: ImageSampling,
 }
 
 impl Drop for ImageView {
     fn drop(&mut self) {
-        let functions = &self.inner.functions;
+        let inner = &self.storage.inner;
+        let functions = &inner.functions;
         let release = SamplingRelease { destroy_view: functions.vkDestroyImageView,
             destroy_sampler: functions.vkDestroySampler };
-        let mut cache = self.inner.samplers.borrow_mut();
-        unsafe { release_image_sampling(self.inner.owner.device, cache.as_mut_ptr(), self.sampling, release) };
+        let mut cache = inner.samplers.borrow_mut();
+        unsafe { release_image_sampling(inner.owner.device, cache.as_mut_ptr(), self.sampling, release) };
     }
 }
 
 struct SampledImage {
-    view: ImageView,
-    storage: Storage,
+    view: Rc<ImageView>,
     dimensions: [u32; 3],
     mips: u32,
     format: crate::TextureFormat,
 }
-// 采样视图与采样器在最后一个采样持有者退出时释放。原复制只接收图像分配。
 struct Image {
-    sampled: ManuallyDrop<SampledImage>,
+    sampled: SampledImage,
     produced: Rc<Execution>,
-}
-impl Drop for Image {
-    fn drop(&mut self) {
-        let SampledImage { view, storage, .. } =
-            unsafe { ManuallyDrop::take(&mut self.sampled) };
-        drop(view);
-        self.produced.discard_image(storage);
-    }
 }
 /// 一个既有二维mip在原GPU数据集中的记录布局；每条记录是一份已编码texel。
 #[derive(Clone, Copy, Debug)]
@@ -255,7 +246,7 @@ impl<const D: usize> Texture<D> {
         self.0.sampled.mips
     }
     pub fn allocated_bytes(&self) -> u64 {
-        self.0.sampled.storage.allocated_bytes
+        self.0.sampled.view.storage.allocated_bytes
     }
     /// 只观察本张图像的生产复制，不代表后续采样消费者已经完成。
     pub fn is_complete(&self) -> Result<bool> {
@@ -268,7 +259,7 @@ impl<const D: usize> Texture<D> {
         &self.0.produced
     }
     pub(super) fn belongs_to(&self, inner: &Rc<Inner>) -> bool {
-        Rc::ptr_eq(&self.0.sampled.storage.inner, inner)
+        Rc::ptr_eq(&self.0.sampled.view.storage.inner, inner)
     }
     pub(super) fn descriptor(&self) -> DescriptorImageInfo {
         DescriptorImageInfo {
@@ -298,6 +289,13 @@ impl TextureInput {
     }
     pub(super) fn descriptor(&self) -> DescriptorImageInfo {
         match self { Self::D2(t) => t.descriptor(), Self::D3(t) => t.descriptor() }
+    }
+    pub(super) fn sampling_view(&self) -> Rc<ImageView> {
+        let view = match self {
+            Self::D2(texture) => &texture.0.sampled.view,
+            Self::D3(texture) => &texture.0.sampled.view,
+        };
+        view.clone()
     }
 }
 #[allow(dead_code)] // Produced by the B range check.
@@ -520,16 +518,20 @@ impl Device {
             9 => check(started.status, "vkCreateSampler")?,
             _ => unreachable!(),
         }
-        let view = ImageView { inner: inner.clone(), sampling: started.sampling };
-        let storage = Storage { inner: inner.clone(), image: started.storage.image,
-            memory: started.storage.memory, allocated_bytes: started.storage.bytes };
-        Ok(SampledImage { view, storage, dimensions, mips, format })
+        let storage = Rc::new(Storage {
+            inner: inner.clone(),
+            image: started.storage.image,
+            memory: started.storage.memory,
+            allocated_bytes: started.storage.bytes,
+        });
+        let view = Rc::new(ImageView { storage, sampling: started.sampling });
+        Ok(SampledImage { view, dimensions, mips, format })
     }
     fn write_image<const D: usize>(&self, sampled: SampledImage, staging: Option<Allocation>,
         dependencies: Dependencies, record: impl FnOnce(&Commands, &Storage, &mut Vec<Rc<Allocation>>)) -> Result<Texture<D>> {
         let f = &self.inner.functions;
         let commands = Commands::new(self.inner.clone())?;
-        let texture = &sampled.storage;
+        let texture = &sampled.view.storage;
         let range = SubresourceRange::color(sampled.mips);
         unsafe {
             let barrier = ImageBarrier {
@@ -586,10 +588,15 @@ impl Device {
             );
         }
         let produced = Execution::submit(
-            ExecutionResources::ImageCopy { commands, _staging: staging, _source_pages: source_pages, discarded: None },
+            ExecutionResources::ImageCopy {
+                commands,
+                _staging: staging,
+                _source_pages: source_pages,
+                _storage: texture.clone(),
+            },
             dependencies,
         )?;
-        Ok(Texture(Rc::new(Image { sampled: ManuallyDrop::new(sampled), produced })))
+        Ok(Texture(Rc::new(Image { sampled, produced })))
     }
     /// 显式同步读回真实图像的全部 mip；返回独立 CPU 存储并恢复采样布局。
     pub fn download_texture(&self, source: &Texture) -> Result<crate::Texture2D> {
@@ -609,7 +616,7 @@ impl Device {
         self.inner.active_sequence()?;
         let previous = Execution::borrow_synchronous(Some(source.produced()))?;
         let sampled = &source.0.sampled;
-        let texture = &sampled.storage;
+        let texture = &sampled.view.storage;
         let (copies, bytes) = mip_copies(
             sampled.dimensions,
             sampled.mips,

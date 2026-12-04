@@ -1215,7 +1215,7 @@ struct Scratch {
 struct ComputeResources {
     _compiled: Rc<Compiled>,
     _accelerations: Vec<Acceleration>,
-    _textures: Vec<TextureInput>,
+    _texture_views: Vec<Rc<texture::ImageView>>,
     _scratch: Vec<Scratch>,
     _binding_parameters: Option<Allocation>,
 }
@@ -2242,7 +2242,7 @@ impl GpuProgram {
         let resources = used_bindings.then(|| ComputeResources {
             _compiled: c.clone(),
             _accelerations: accelerations.to_vec(),
-            _textures: textures,
+            _texture_views: textures.iter().map(TextureInput::sampling_view).collect(),
             _scratch: scratch,
             _binding_parameters: binding_parameters,
         });
