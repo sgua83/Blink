@@ -1,5 +1,6 @@
 //! 编译程序的设备执行、数据存储与生命周期所有者。
 pub mod application;
+mod asset_file;
 mod bindings;
 mod library;
 pub mod cpu;
@@ -10,6 +11,7 @@ pub use texture::{Texture2D, Texture3D, TextureAddress, TextureFormat, TextureMi
 pub mod vulkan;
 pub use bindings::{DomainBindings, DomainRelation, DomainStorage};
 use blanguage::ir::{ExecutionPlan, ProgramInterface, Ty};
+use asset_file::{AssetFile, FileLength, FileTail, FileWriteHost, asset_length, asset_read_exact, asset_tail};
 pub use views::{DatasetView, ReadDataset, ViewBinding};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) fn error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
@@ -17,33 +19,6 @@ pub(crate) fn error(message: impl Into<String>) -> Box<dyn std::error::Error + S
 }
 
 pub use blanguage::resource::Value;
-
-fn disk_file_length(input: &std::fs::File) -> std::io::Result<Option<u64>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetFileType(file: *mut std::ffi::c_void) -> u32;
-        }
-        match unsafe { GetFileType(input.as_raw_handle()) } {
-            1 => Ok(Some(input.metadata()?.len())), // FILE_TYPE_DISK
-            0 => {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(0) {
-                    return Err(error);
-                }
-                Ok(None) // Valid FILE_TYPE_UNKNOWN has no disk length.
-            }
-            _ => Ok(None),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let metadata = input.metadata()?;
-        Ok(metadata.is_file().then_some(metadata.len()))
-    }
-}
 
 /// 同步读取原CPU数据字存储所得的字节快照；不持有存储或OS堆状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,17 +35,8 @@ pub struct DatasetMemory {
 #[repr(u32)]
 enum BldataStatus { Valid, Magic, Version, Binding, Stride, Short, Extra, Platform }
 
-#[repr(u32)]
-enum BldataLengthKind { Error, Unknown, Disk }
-
-#[repr(C)]
-struct BldataLength { bytes: u64, kind: BldataLengthKind }
-
 #[repr(C)]
 struct BldataLayout { valid: u32, stride: u32 }
-
-#[repr(u32)]
-enum FileTail { Error, End, Extra }
 
 type DataFileSlot = *mut std::ffi::c_void;
 type DataFileError = Box<dyn std::error::Error + Send + Sync>;
@@ -80,16 +46,9 @@ struct BldataInput {
     context: DataFileSlot,
     read_exact: unsafe extern "C-unwind" fn(DataFileSlot, *mut u8, usize) -> u32,
     layout: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLayout,
-    length: unsafe extern "C-unwind" fn(DataFileSlot) -> BldataLength,
+    length: unsafe extern "C-unwind" fn(DataFileSlot) -> FileLength,
     allocate: unsafe extern "C-unwind" fn(DataFileSlot, u32) -> *mut u8,
     tail: unsafe extern "C-unwind" fn(DataFileSlot) -> FileTail,
-}
-
-#[repr(C)]
-struct FileWriteHost {
-    context: DataFileSlot,
-    write_all: unsafe extern "C-unwind" fn(DataFileSlot, *const u8, usize) -> u32,
-    flush: unsafe extern "C-unwind" fn(DataFileSlot) -> u32,
 }
 
 unsafe extern "C-unwind" {
@@ -101,49 +60,14 @@ unsafe extern "C-unwind" {
         words: *const u32, little_endian: u32) -> u32;
 }
 
+#[repr(C)]
 struct DataFileInput<'a> {
-    file: std::fs::File,
+    file: AssetFile,
     program: &'a dyn ProgramInterface,
     binding: usize,
     ty: Option<&'a Ty>,
     data: Option<Dataset>,
     failure: Option<DataFileError>,
-}
-
-struct DataFileOutput {
-    file: std::io::BufWriter<std::fs::File>,
-    failure: Option<std::io::Error>,
-}
-
-impl DataFileOutput {
-    fn create(path: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self {
-            file: std::io::BufWriter::new(std::fs::File::create(path)?),
-            failure: None,
-        })
-    }
-
-    fn host(&mut self) -> FileWriteHost {
-        FileWriteHost {
-            context: std::ptr::from_mut(self).cast(),
-            write_all: file_write_all,
-            flush: file_flush,
-        }
-    }
-
-    fn finish(self, ok: u32) -> Result<()> {
-        if ok == 0 { return Err(self.failure.unwrap().into()); }
-        Ok(())
-    }
-}
-
-// Every span is borrowed synchronously from the B header or the original Dataset.
-unsafe extern "C-unwind" fn bldata_read_exact(context: DataFileSlot, out: *mut u8, length: usize) -> u32 {
-    use std::io::Read;
-    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
-    let target = unsafe { std::slice::from_raw_parts_mut(out, length) };
-    input.failure = input.file.read_exact(target).err().map(Into::into);
-    u32::from(input.failure.is_none())
 }
 
 unsafe extern "C-unwind" fn bldata_read_layout(context: DataFileSlot) -> BldataLayout {
@@ -158,18 +82,6 @@ unsafe extern "C-unwind" fn bldata_read_layout(context: DataFileSlot) -> BldataL
     }
 }
 
-unsafe extern "C-unwind" fn bldata_read_length(context: DataFileSlot) -> BldataLength {
-    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
-    match disk_file_length(&input.file) {
-        Ok(Some(bytes)) => BldataLength { bytes, kind: BldataLengthKind::Disk },
-        Ok(None) => BldataLength { bytes: 0, kind: BldataLengthKind::Unknown },
-        Err(failure) => {
-            input.failure = Some(failure.into());
-            BldataLength { bytes: 0, kind: BldataLengthKind::Error }
-        }
-    }
-}
-
 unsafe extern "C-unwind" fn bldata_allocate(context: DataFileSlot, count: u32) -> *mut u8 {
     let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
     match Dataset::with_type(input.ty.unwrap().clone(), count) {
@@ -179,34 +91,6 @@ unsafe extern "C-unwind" fn bldata_allocate(context: DataFileSlot, count: u32) -
             std::ptr::null_mut()
         }
     }
-}
-
-unsafe extern "C-unwind" fn bldata_read_tail(context: DataFileSlot) -> FileTail {
-    use std::io::Read;
-    let input = unsafe { &mut *context.cast::<DataFileInput<'_>>() };
-    match input.file.read(&mut [0u8; 1]) {
-        Ok(0) => FileTail::End,
-        Ok(_) => FileTail::Extra,
-        Err(failure) => {
-            input.failure = Some(failure.into());
-            FileTail::Error
-        }
-    }
-}
-
-unsafe extern "C-unwind" fn file_write_all(context: DataFileSlot, bytes: *const u8, length: usize) -> u32 {
-    use std::io::Write;
-    let output = unsafe { &mut *context.cast::<DataFileOutput>() };
-    let source = unsafe { std::slice::from_raw_parts(bytes, length) };
-    output.failure = output.file.write_all(source).err();
-    u32::from(output.failure.is_none())
-}
-
-unsafe extern "C-unwind" fn file_flush(context: DataFileSlot) -> u32 {
-    use std::io::Write;
-    let output = unsafe { &mut *context.cast::<DataFileOutput>() };
-    output.failure = output.file.flush().err();
-    u32::from(output.failure.is_none())
 }
 
 pub struct Dataset {
@@ -288,15 +172,15 @@ impl Dataset {
         path: &std::path::Path,
     ) -> Result<Self> {
         let mut input = DataFileInput {
-            file: std::fs::File::open(path)?, program, binding, ty: None, data: None, failure: None,
+            file: AssetFile::open(path, false)?, program, binding, ty: None, data: None, failure: None,
         };
         let host = BldataInput {
             context: std::ptr::from_mut(&mut input).cast(),
-            read_exact: bldata_read_exact,
+            read_exact: asset_read_exact,
             layout: bldata_read_layout,
-            length: bldata_read_length,
+            length: asset_length,
             allocate: bldata_allocate,
-            tail: bldata_read_tail,
+            tail: asset_tail,
         };
         match unsafe { read_bldata(host, u32::from(cfg!(target_endian = "little"))) } {
             BldataStatus::Valid => Ok(input.data.unwrap()),
@@ -308,13 +192,13 @@ impl Dataset {
             BldataStatus::Short => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer",
             ).into()),
-            BldataStatus::Platform => Err(input.failure.unwrap()),
+            BldataStatus::Platform => Err(input.failure.unwrap_or_else(|| input.file.error().into())),
         }
     }
     pub fn write_data(&self, path: &std::path::Path, steps: u32) -> Result<()> {
-        let mut output = DataFileOutput::create(path)?;
+        let mut output = AssetFile::open(path, true)?;
         let ok = unsafe {
-            write_bldata(output.host(), self.count, self.stride, steps, self.words.as_ptr(),
+            write_bldata(output.writer(), self.count, self.stride, steps, self.words.as_ptr(),
                 u32::from(cfg!(target_endian = "little")))
         };
         output.finish(ok)

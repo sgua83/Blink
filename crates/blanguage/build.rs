@@ -115,6 +115,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         ("cpu_time", "library/blink/windows/time"),
         ("vulkan_query", "library/blink/windows/vulkan_query"),
         ("vulkan_fence", "library/blink/windows/vulkan_fence"),
+        ("path_core", "library/blink/windows/path_core"),
         ("text_core", "library/blink/text_core"),
     ] {
         for extension in ["b", "h"] {
@@ -122,6 +123,17 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         }
         jobs.push(compile(name, &format!("../../{source}.b"), "../../library", object(name)));
     }
+    println!("cargo:rerun-if-changed=src/codec/asset_io.h");
+    let asset_io = jobs.len();
+    jobs.push(compile("asset_io", "src/codec/asset_io.h", "src", object("asset_io")));
+    for extension in ["b", "h"] {
+        println!("cargo:rerun-if-changed=src/codec/asset_file.{extension}");
+    }
+    let mut asset = compile("asset_file", "src/codec/asset_file.b", "src", object("asset_file"));
+    asset.arguments.extend(["-I".into(), "../../library".into()]);
+    asset.inputs.push(asset_io);
+    asset.inputs.push(jobs.iter().position(|job| job.name == "path_core").unwrap());
+    jobs.push(asset);
     let source = "library/blink/windows/cpu_collective";
     for extension in ["b", "h"] {
         println!("cargo:rerun-if-changed=../../{source}.{extension}");
@@ -140,8 +152,6 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
         let unicode = jobs.len();
         jobs.push(compile("unicode_scalar", "../../library/blink/unicode_scalar.b",
             "../../library", object("unicode_scalar")));
-        jobs.push(compile("path_core", "../../library/blink/windows/path_core.b",
-            "../../library", object("path_core")));
         let mut process = compile("process_core", "../../library/blink/windows/process_core.b",
             "../../library", object("process_core"));
         process.inputs.push(unicode);

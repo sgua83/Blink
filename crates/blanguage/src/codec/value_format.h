@@ -1,6 +1,7 @@
 module codec.value_format;
 import codec.builtin_type;
 import codec.type_layout;
+import codec.asset_io;
 // Borrowed typed projections and construction slots for the shared value format.
 // Callers retain original inputs, containers and the sole Reader position.
 
@@ -16,10 +17,7 @@ struct BldataHeader { BldataStatus status; u32 count; u32 stride; };
 extern "C" BldataHeader decode_bldata_header(read BldataWire bytes) on cpu;
 extern "C" void encode_bldata_header(write BldataWire bytes, u32 count, u32 stride, u32 steps) on cpu;
 
-enum BldataLengthKind : u32 { Error=0; Unknown=1; Disk=2; };
-struct BldataLength { u64 bytes; BldataLengthKind kind; };
 struct BldataLayout { u32 valid; u32 stride; };
-enum FileTail : u32 { Error=0; End=1; Extra=2; };
 
 struct BldataInput {
     address context;

@@ -1,9 +1,9 @@
 //! 不可变有类型纹理与独立资产；CPU描述只借用实际texel存储，不生成解码镜像。
 use crate::{Result, error};
+use crate::asset_file::{AssetFile, FileTail, FileWriteHost, asset_read_exact, asset_tail};
 use std::{
     ffi::c_void,
-    fs::File,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::Path,
     sync::Arc,
 };
@@ -336,7 +336,7 @@ struct BltexInput {
     begin: unsafe extern "C-unwind" fn(*mut c_void),
     reserve: unsafe extern "C-unwind" fn(*mut c_void, usize) -> *mut u8,
     commit: unsafe extern "C-unwind" fn(*mut c_void, MipExtent),
-    tail: unsafe extern "C-unwind" fn(*mut c_void) -> crate::FileTail,
+    tail: unsafe extern "C-unwind" fn(*mut c_void) -> FileTail,
 }
 
 #[repr(C)]
@@ -360,7 +360,7 @@ unsafe extern "C-unwind" {
     fn read_bltex(dimensions: u32, bytes: u64, disk: u32, input: BltexInput) -> BltexStatus;
 
     #[link_name = "codec.value_format::write_bltex"]
-    fn write_bltex(dimensions: u32, format: u32, count: u32, source: BltexSource, output: crate::FileWriteHost) -> u32;
+    fn write_bltex(dimensions: u32, format: u32, count: u32, source: BltexSource, output: FileWriteHost) -> u32;
 }
 
 enum ReadMipLevels { Two(Vec<TextureMip>), Three(Vec<TextureMip3D>) }
@@ -385,8 +385,9 @@ impl<'a> MipLevels<'a> {
 }
 
 
+#[repr(C)]
 struct TextureFile {
-    file: File,
+    file: AssetFile,
     levels: ReadMipLevels,
     format: Option<TextureFormat>,
     pending: Option<TextureTexels>,
@@ -396,21 +397,25 @@ struct TextureFile {
 impl TextureFile {
     fn read(path: &Path, levels: ReadMipLevels) -> Result<ReadMipLevels> {
         let dimensions = match &levels { ReadMipLevels::Two(_) => 2, ReadMipLevels::Three(_) => 3 };
-        let file = File::open(path)?;
-        let length = crate::disk_file_length(&file)?;
+        let mut file = AssetFile::open(path, false)?;
+        let length = file.disk_length()?;
         let mut source = Self { file, levels, format: None, pending: None, failure: None };
         let input = BltexInput {
             context: std::ptr::from_mut(&mut source).cast(),
-            read_exact: read_bltex_bytes,
+            read_exact: asset_read_exact,
             select_format: select_bltex_format,
             begin: begin_bltex_mip,
             reserve: reserve_bltex_bytes,
             commit: commit_bltex_mip,
-            tail: finish_bltex_input,
+            tail: asset_tail,
         };
         match unsafe { read_bltex(dimensions, length.unwrap_or(0), u32::from(length.is_some()), input) } {
             BltexStatus::Valid => Ok(source.levels),
-            BltexStatus::Input => Err(source.failure.unwrap()),
+            BltexStatus::Input => Err(source.failure.unwrap_or_else(|| {
+                let failure = source.file.error();
+                if failure.kind() == ErrorKind::UnexpectedEof { error("纹理文件不完整") }
+                else { failure.into() }
+            })),
             BltexStatus::Magic => Err(error("不是BLTEX资产")),
             BltexStatus::Version if dimensions == 3 => Err(error("不支持的三维BLTEX版本")),
             BltexStatus::Version => Err(error("不支持的BLTEX版本")),
@@ -422,20 +427,6 @@ impl TextureFile {
             BltexStatus::Overflow => Err(mip_error(TextureMipStatus::Overflow, dimensions)),
             BltexStatus::Extent => Err(mip_error(TextureMipStatus::Extent, dimensions)),
             BltexStatus::TooMany => Err(mip_error(TextureMipStatus::TooMany, dimensions)),
-        }
-    }
-}
-
-unsafe extern "C-unwind" fn read_bltex_bytes(context: *mut c_void, bytes: *mut u8, length: usize) -> u32 {
-    let source = unsafe { &mut *context.cast::<TextureFile>() };
-    let output = unsafe { std::slice::from_raw_parts_mut(bytes, length) };
-    match source.file.read_exact(output) {
-        Ok(()) => 1,
-        Err(failure) => {
-            source.failure = Some(if failure.kind() == ErrorKind::UnexpectedEof {
-                error("纹理文件不完整")
-            } else { failure.into() });
-            0
         }
     }
 }
@@ -501,18 +492,6 @@ unsafe extern "C-unwind" fn commit_bltex_mip(context: *mut c_void, extent: MipEx
     }
 }
 
-unsafe extern "C-unwind" fn finish_bltex_input(context: *mut c_void) -> crate::FileTail {
-    let source = unsafe { &mut *context.cast::<TextureFile>() };
-    match source.file.read_exact(&mut [0]) {
-        Ok(()) => crate::FileTail::Extra,
-        Err(failure) if failure.kind() == ErrorKind::UnexpectedEof => crate::FileTail::End,
-        Err(failure) => {
-            source.failure = Some(failure.into());
-            crate::FileTail::Error
-        }
-    }
-}
-
 unsafe extern "C-unwind" fn bltex_mip(context: *const c_void, index: u32) -> BltexMipInput {
     let levels = unsafe { &*context.cast::<MipLevels<'_>>() };
     let (extent, pixels) = levels.get(index as usize);
@@ -521,9 +500,9 @@ unsafe extern "C-unwind" fn bltex_mip(context: *const c_void, index: u32) -> Blt
 }
 
 fn write_texture_file(path: &Path, dimensions: u32, format: TextureFormat, count: u32, mips: MipLevels<'_>) -> Result<()> {
-    let mut output = crate::DataFileOutput::create(path)?;
+    let mut output = AssetFile::open(path, true)?;
     let source = BltexSource { context: std::ptr::from_ref(&mips).cast(), mip: bltex_mip };
-    let ok = unsafe { write_bltex(dimensions, format as u32, count, source, output.host()) };
+    let ok = unsafe { write_bltex(dimensions, format as u32, count, source, output.writer()) };
     output.finish(ok)
 }
 
