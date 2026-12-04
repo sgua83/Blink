@@ -124,3 +124,134 @@ extern "C" u32 task_return_sources(address root,address identity,address output)
     condition_graph_drop(owner);
     return result.known;
 }
+
+struct TaskReturnGroup { RangeRecords values; usize control; u32 selected; };
+struct TaskReturnGroupCell { OrderedNode node; TaskReturnGroup group; };
+
+extern "C" i32 order_task_return_groups(address left,address right) on cpu {
+    let a=unsafe_position<TaskReturnGroup>(left).values;
+    let b=unsafe_position<TaskReturnGroup>(right).values;
+    usize index=0u64;
+    while(index<a.count && index<b.count) {
+        let x=proof_range_record(a.records,index);
+        let y=proof_range_record(b.records,index);
+        if(x.lower!=y.lower) { return x.lower<y.lower ? i32(-1) : i32(1); }
+        if(x.upper!=y.upper) {
+            // A shorter run sorts first only when it ends the entire set.
+            if(x.upper<y.upper) { return index+1u64==a.count ? i32(-1) : i32(1); }
+            return index+1u64==b.count ? i32(1) : i32(-1);
+        }
+        index+=1u64;
+    }
+    return a.count==b.count ? i32(0) : a.count<b.count ? i32(-1) : i32(1);
+}
+
+bool task_return_groups_disjoint(RangeRecords a,RangeRecords b) on cpu {
+    usize left=0u64;
+    usize right=0u64;
+    while(left<a.count && right<b.count) {
+        let x=proof_range_record(a.records,left);
+        let y=proof_range_record(b.records,right);
+        if(x.upper<y.lower) { left+=1u64; }
+        else if(y.upper<x.lower) { right+=1u64; }
+        else { return false; }
+    }
+    return true;
+}
+
+struct TaskReturnMembership { u64 next; u32 present; };
+
+TaskReturnMembership task_return_membership(RangeRecords ranges,u64 value) on cpu {
+    usize index=0u64;
+    while(index<ranges.count) {
+        let range=proof_range_record(ranges.records,index);
+        if(value<range.lower) { return TaskReturnMembership(range.lower,0); }
+        if(value<=range.upper) { return TaskReturnMembership(range.upper+1u64,1); }
+        index+=1u64;
+    }
+    return TaskReturnMembership(0x100000000u64,0);
+}
+
+void emit_task_return_cases(address groups,usize stride,usize index,RangeRecords values,address context,TaskReturnHost host) on cpu
+    requires nonzero(host.begin) requires nonzero(host.restrict) requires nonzero(host.publish) {
+    usize interval=0u64;
+    while(interval<values.count) {
+        let range=proof_range_record(values.records,interval);
+        u64 value=range.lower;
+        let end=range.upper+1u64;
+        while(value<end) {
+            host.begin(context,index);
+            u64 next=end;
+            FactCursor controls=ordered_tree_cursor(groups,stride);
+            address entry=ordered_tree_step(groups,stride,address_of(controls),0);
+            while(entry!=address()) {
+                let group=unsafe_position<TaskReturnGroup>(entry);
+                if(group.selected!=0) {
+                    let member=task_return_membership(group.values,value);
+                    next=min(next,member.next);
+                    host.restrict(context,group.control,member.present);
+                }
+                entry=ordered_tree_step(groups,stride,address_of(controls),0);
+            }
+            host.publish(context);
+            value=next;
+        }
+        interval+=1u64;
+    }
+}
+
+extern "C" u32 select_task_return_groups(usize count,address context,TaskReturnHost host) on cpu
+    requires nonzero(host.alternative) requires nonzero(host.compare) requires nonzero(host.either)
+    requires nonzero(host.begin) requires nonzero(host.restrict) requires nonzero(host.publish) {
+    OrderedTree groups=OrderedTree(address(),0u64,0u64,0u64);
+    let owner=address_of(groups);
+    let stride=size_of<TaskReturnGroupCell>();
+    usize index=0u64;
+    while(index<count) {
+        let alternative=host.alternative(context,index);
+        if(alternative.active!=0 && alternative.values.count!=0u64) {
+            let group=TaskReturnGroup(alternative.values,0u64,0);
+            let found=ordered_tree_seek(owner,stride,address_of(group),c_function(order_task_return_groups));
+            if(found.entry==address()) {
+                let slot=ordered_tree_insert_slot(owner,stride,found.parent,found.order);
+                unsafe_position<TaskReturnGroup>(slot)=group;
+            }
+        }
+        index+=1u64;
+    }
+    if(groups.count<2u64) {
+        fact_tree_clear(owner);
+        return 0;
+    }
+    FactCursor cursor=ordered_tree_cursor(owner,stride);
+    address entry=ordered_tree_step(owner,stride,address_of(cursor),0);
+    u64 comparisons=groups.count;
+    if(comparisons==2u64) {
+        FactCursor following=cursor;
+        let other=ordered_tree_step(owner,stride,address_of(following),0);
+        if(task_return_groups_disjoint(unsafe_position<TaskReturnGroup>(entry).values,
+            unsafe_position<TaskReturnGroup>(other).values)) { comparisons=1u64; }
+    }
+    while(comparisons!=0u64) {
+        let values=unsafe_position<TaskReturnGroup>(entry).values;
+        usize control=host.compare(context,proof_range_record(values.records,0u64));
+        usize range=1u64;
+        while(range<values.count) {
+            let right=host.compare(context,proof_range_record(values.records,range));
+            control=host.either(context,control,right);
+            range+=1u64;
+        }
+        unsafe_position<TaskReturnGroup>(entry).control=control;
+        unsafe_position<TaskReturnGroup>(entry).selected=1;
+        entry=ordered_tree_step(owner,stride,address_of(cursor),0);
+        comparisons-=1u64;
+    }
+    index=0u64;
+    while(index<count) {
+        let alternative=host.alternative(context,index);
+        emit_task_return_cases(owner,stride,index,alternative.values,context,host);
+        index+=1u64;
+    }
+    fact_tree_clear(owner);
+    return 1;
+}

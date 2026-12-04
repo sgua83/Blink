@@ -200,3 +200,95 @@ impl Builder<'_> {
         })).await }
     }
 }
+
+use crate::ir::scalar_ranges::BitRange;
+
+#[repr(C)]
+struct SourceRanges {
+    records: *const BitRange,
+    count: usize,
+}
+#[repr(C)]
+struct ReturnOrigin {
+    ranges: SourceRanges,
+    active: u32,
+}
+#[repr(C)]
+struct ReturnHost {
+    alternative: unsafe extern "C" fn(*const c_void, usize) -> ReturnOrigin,
+    compare: unsafe extern "C" fn(*mut c_void, BitRange) -> Reg,
+    either: unsafe extern "C" fn(*mut c_void, Reg, Reg) -> Reg,
+    begin: unsafe extern "C" fn(*mut c_void, usize),
+    restrict: unsafe extern "C" fn(*mut c_void, Reg, u32),
+    publish: unsafe extern "C" fn(*mut c_void),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_sources::select_task_return_groups"]
+    fn b_select_task_return_groups(count: usize, context: *mut c_void, host: ReturnHost) -> u32;
+}
+
+pub(super) fn select_task_return_groups(builder: &mut Builder<'_>, origin: Reg,
+    alternatives: Vec<(view::Borrow, bounds::ScalarRanges)>) -> Option<view::Borrow> {
+    struct Alternative { borrow: view::Borrow, ranges: bounds::ScalarRanges, active: bool }
+    struct Selection<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        origin: Reg,
+        alternatives: Vec<Alternative>,
+        candidate: view::Borrow,
+        selected: view::Borrow,
+    }
+    impl Selection<'_, '_> {
+        fn compare(&mut self, op: Comparison, value: u64) -> Reg {
+            let b = self.builder.constant(Scalar::U32, value).regs[0];
+            let dst = self.builder.reg(Scalar::Bool);
+            self.builder.emit(InstKind::Binary { dst, op: BinaryOp::Compare(op), a: self.origin, b });
+            dst
+        }
+    }
+    unsafe extern "C" fn alternative(context: *const c_void, index: usize) -> ReturnOrigin {
+        let state = unsafe { &*context.cast::<Selection<'_, '_>>() };
+        let alt = &state.alternatives[index];
+        let values = alt.ranges.records();
+        ReturnOrigin { ranges: SourceRanges { records: values.as_ptr(), count: values.len() },
+            active: u32::from(alt.active) }
+    }
+    unsafe extern "C" fn compare(context: *mut c_void, range: BitRange) -> Reg {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        if range.lower == range.upper { return state.compare(Comparison::Equal, range.lower); }
+        if range.lower == 0 { return state.compare(Comparison::LessEqual, range.upper); }
+        if range.upper == u64::from(u32::MAX) { return state.compare(Comparison::GreaterEqual, range.lower); }
+        let left = state.compare(Comparison::GreaterEqual, range.lower);
+        let right = state.compare(Comparison::LessEqual, range.upper);
+        let dst = state.builder.reg(Scalar::Bool);
+        state.builder.emit(InstKind::Binary { dst, op: BinaryOp::And, a: left, b: right });
+        dst
+    }
+    unsafe extern "C" fn either(context: *mut c_void, a: Reg, b: Reg) -> Reg {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        let dst = state.builder.reg(Scalar::Bool);
+        state.builder.emit(InstKind::Binary { dst, op: BinaryOp::Or, a, b });
+        dst
+    }
+    unsafe extern "C" fn begin(context: *mut c_void, index: usize) {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        state.candidate = state.alternatives[index].borrow.clone();
+    }
+    unsafe extern "C" fn restrict(context: *mut c_void, control: Reg, present: u32) {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        state.candidate = state.candidate.restricted(&bounds::Clause::task_control(control, present != 0));
+    }
+    unsafe extern "C" fn publish(context: *mut c_void) {
+        let state = unsafe { &mut *context.cast::<Selection<'_, '_>>() };
+        state.selected.union(&state.candidate);
+    }
+    let alternatives = alternatives.into_iter().map(|(borrow, ranges)| {
+        let active = !ranges.records().is_empty() && borrow.active();
+        Alternative { borrow, ranges, active }
+    }).collect::<Vec<_>>();
+    let mut state = Selection { builder, origin, alternatives,
+        candidate: view::Borrow::default(), selected: view::Borrow::default() };
+    let host = ReturnHost { alternative, compare, either, begin, restrict, publish };
+    let selected = unsafe { b_select_task_return_groups(state.alternatives.len(), ptr::from_mut(&mut state).cast(), host) };
+    (selected != 0).then_some(state.selected)
+}

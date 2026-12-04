@@ -466,6 +466,7 @@ impl Default for ScalarRanges {
 impl ScalarRanges {
     fn empty() -> Self { Self(range_sets::RangeStorage::empty()) }
     pub(super) fn to_pairs(&self) -> Vec<(Bits, Bits)> { self.0.to_pairs() }
+    pub(super) fn records(&self) -> &[crate::ir::scalar_ranges::BitRange] { self.0.as_slice() }
     fn cast(&self,source:Scalar,target:Scalar,nonzero:bool)->Self {range_sets::cast(&self.0,source,target,nonzero)}
     fn from_intervals(values:impl IntoIterator<Item=(Bits,Bits)>)->Self {range_sets::from_intervals(values)}
     fn from_sorted_intervals(values:impl IntoIterator<Item=(Bits,Bits)>)->Self {range_sets::from_sorted_intervals(values)}
@@ -2293,14 +2294,10 @@ impl Clause {
         let source=Bits::from(source);
         Self::facts([Fact::Minimum(id,Scalar::U32,source),Fact::Maximum(id,Scalar::U32,source)].into())
     }
-    pub(super) fn task_return_sources(&self,component:usize) -> Option<BTreeSet<u32>> {
+    pub(super) fn task_return_sources(&self,component:usize) -> Option<ScalarRanges> {
         let identity = ValueIdentity::TaskReturnSource(component);
         let mut ranges = ScalarRanges::empty();
-        (unsafe { task_source_ranges(self, &identity, &mut ranges) } != 0).then(|| {
-            ranges.0.as_slice().iter()
-                .flat_map(|range| (range.lower as u32)..=(range.upper as u32))
-                .collect()
-        })
+        (unsafe { task_source_ranges(self, &identity, &mut ranges) } != 0).then_some(ranges)
     }
     pub(super) fn cleanup_success(code: &[Inst], slot: usize) -> Self {
         let mut facts = Facts::new();

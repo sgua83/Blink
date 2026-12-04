@@ -1695,38 +1695,7 @@ impl Builder<'_> {
             let origins=when.canonical().task_return_sources(component)?;
             Some((translate(source,&when),origins))
         }).collect::<Option<Vec<_>>>()?;
-        let groups=alternatives.iter().filter(|(task,origins)|task.active()&&!origins.is_empty())
-            .map(|(_,origins)|origins.clone()).collect::<BTreeSet<_>>();
-        if groups.len()<2{return None;}
-        let comparisons=if groups.len()==2&&groups.first()?.is_disjoint(groups.last()?){1}else{groups.len()};
-        let choices=groups.into_iter().take(comparisons).map(|origins| {
-            let mut tests=origins.iter().map(|&source| {
-                let constant=self.constant(Scalar::U32,Bits::from(source)).regs[0];
-                let selected=self.reg(Scalar::Bool);
-                self.emit(InstKind::Binary {
-                    dst:selected,op:BinaryOp::Compare(Comparison::Equal),a:origin,b:constant,
-                });
-                selected
-            }).collect::<Vec<_>>().into_iter();
-            let selected=tests.next().unwrap();
-            let selected=tests.fold(selected,|left,right| {
-                let dst=self.reg(Scalar::Bool);
-                self.emit(InstKind::Binary{dst,op:BinaryOp::Or,a:left,b:right});
-                dst
-            });
-            (origins,selected)
-        }).collect::<Vec<_>>();
-        let mut selected=view::Borrow::default();
-        for (task,origins) in alternatives {
-            for source in origins {
-                let mut task=task.clone();
-                for (group,condition) in &choices {
-                    task=task.restricted(&bounds::Clause::task_control(*condition,group.contains(&source)));
-                }
-                selected.union(&task);
-            }
-        }
-        Some(selected)
+        task_completion::select_task_return_groups(self,origin,alternatives)
     }
 }
 fn append_actual(actual: &mut Vec<Option<bounds::Proof>>, value: &Value) {
