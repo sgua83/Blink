@@ -42,7 +42,7 @@ impl Builder<'_>{
    d::NativeNeed::Invoke=>{
     let(name,signature)=unsafe{declaration.take().unwrap_unchecked()};drop(ty);
     let contract=outputs::Contract::native(&signature.lexical,&signature.parameters,&signature.contracts,&name,span);let result=TypeName::named("void");
-    unsafe{self.world.call(self.native_call(&name,CallSignature{parameters:&signature.parameters,result:&result,contract,lexical:&signature.lexical,kind:FunctionKind::Value,execution:crate::execution::Requirement::Invocation,c_abi:false},vec![Argument::resource(value)],span,Some(origin),None,None)).await}?;
+    unsafe{self.world.call(self.native_call(&name,CallSignature{parameters:&signature.parameters,result:&result,contract,lexical:&signature.lexical,kind:FunctionKind::Value,execution:crate::frontend::Requirement::Invocation,c_abi:false},vec![Argument::resource(value)],span,Some(origin),None,None)).await}?;
     return Ok(());
    }
    d::NativeNeed::Next=>{},

@@ -442,7 +442,7 @@ impl Builder<'_> {
                 key = world.resolve(name, self.scope.module(), self.scope.imports(), true).unique();
                 match key.as_ref().map(|key| world.functions[key].execution) {
                     None => TargetDeclaration::Missing,
-                    Some(crate::execution::Requirement::Domain) => TargetDeclaration::Domain,
+                    Some(crate::frontend::Requirement::Domain) => TargetDeclaration::Domain,
                     Some(_) => TargetDeclaration::Ordinary,
                 }
             });

@@ -642,7 +642,7 @@ impl Builder<'_> {
                 },
                 // Domain effects stay possible writes; its execution interface is not an ordinary call contract.
                 Write::External{call,instance:Some(instance),arguments,syntax}
-                    if instance.definition.execution!=crate::execution::Requirement::Domain
+                    if instance.definition.execution!=crate::frontend::Requirement::Domain
                         || instance.definition.function.target()==Target::Cpu&&!unsafe { self.world.call(super::kernel_interface(self.world,&instance)).await }?=>{
                     unsafe { self.world.call(self.native_declaration(&instance)).await }?;
                     if self.functions.read_only(&instance.name) {

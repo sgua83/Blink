@@ -1687,7 +1687,7 @@ fn declared_argument_form(ty: &crate::syntax::Type) -> DeclaredArgumentForm {
 pub(crate) fn validate_signature(d: &Definition) -> Result<()> {
     use crate::syntax::wire::{SignatureErrorKind as Kind, signature_error};
 
-    let domain = u32::from(d.execution == crate::execution::Requirement::Domain);
+    let domain = u32::from(d.execution == crate::frontend::Requirement::Domain);
     let error = unsafe { signature_error(d.function.signature_node(), domain) };
     let (code, message) = match error.kind {
         Kind::Valid => return Ok(()),
@@ -2069,9 +2069,9 @@ impl LexicalScope {
     fn body(&self)->Option<Block> {
         self.function().and_then(|instance|instance.definition.function.body())
     }
-    fn execution(&self)->crate::execution::Requirement {
-        match self {Self::Function(instance)=>instance.definition.execution,Self::Parallel{..}=>crate::execution::Requirement::Domain,
-            Self::Values{..}=>crate::execution::Requirement::Invocation}
+    fn execution(&self)->crate::frontend::Requirement {
+        match self {Self::Function(instance)=>instance.definition.execution,Self::Parallel{..}=>crate::frontend::Requirement::Domain,
+            Self::Values{..}=>crate::frontend::Requirement::Invocation}
     }
     fn syntax_context(&self,instance:Option<&str>)->(Option<Arc<SourceOrigin>>,Arc<SourceContext>) {
         match self {
@@ -3085,12 +3085,6 @@ impl<'a> Builder<'a> {
 
 }
 use effects::{BindingUses, collect_binding_uses, expression_assignments};
-
-pub(crate) fn stage_intrinsic(name: &str) -> bool {
-    matches!(name, "clear_prefix" | "stable_sort_by_key" | "compact")
-        || collective::from_source(name).is_stage()
-        || collective::ValueKind::from_custom_source(name).is_some()
-}
 
 pub(crate) struct KernelSignature {
     parameters: Vec<Param>,

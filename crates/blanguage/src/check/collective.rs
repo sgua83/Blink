@@ -25,10 +25,6 @@ impl Builtin {
         matches!(self.form, Form::TileReduce | Form::TileScan)
     }
 
-    pub(super) fn is_stage(&self) -> bool {
-        matches!(self.form, Form::Reduce | Form::SegmentedReduce | Form::Scan | Form::SegmentedScan)
-    }
-
     pub(super) fn tile(self) -> Option<TileOp> {
         use CollectiveOperator::*;
         use Form::*;
@@ -492,7 +488,7 @@ async fn value_kernel(
             }
             ValueKernelNeed::Signature=>{
                 let callee=&world.functions[key.as_ref().unwrap()];
-                facts.valid=unsafe {value_kernel_signature(callee.function.signature_node(),u32::from(callee.execution==crate::execution::Requirement::Invocation),parameters.len() as u64,captures.len() as u64)};
+                facts.valid=unsafe {value_kernel_signature(callee.function.signature_node(),u32::from(callee.execution==crate::frontend::Requirement::Invocation),parameters.len() as u64,captures.len() as u64)};
             }
             ValueKernelNeed::Parameter=>{
                 let b=builder.as_mut().unwrap();let ty=parameters[step.index as usize];

@@ -12,7 +12,7 @@ use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::{Arc, OnceLock}}
 #[derive(Clone)]
 pub(crate) struct ModuleInterface {
     pub header: Arc<str>,
-    pub requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
+    pub requirements: Arc<BTreeMap<String, crate::frontend::Requirement>>,
 }
 
 #[derive(Clone)]
@@ -154,7 +154,7 @@ pub struct Module {
 pub(crate) struct ModuleContract {
     pub(crate) name: String,
     pub(crate) header: Arc<str>,
-    pub(crate) requirements: Arc<BTreeMap<String, crate::execution::Requirement>>,
+    pub(crate) requirements: Arc<BTreeMap<String, crate::frontend::Requirement>>,
     pub(crate) definitions: Arc<ContractDefinitions>,
 }
 pub(crate) struct ModuleBody {

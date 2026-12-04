@@ -35,12 +35,22 @@ pub(crate) struct EvaluatedConstant {
     pub(crate) inputs: build::InputDeclarations,
 }
 
+/// Participation inferred from definitions, not a source function kind or runtime permit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub(crate) enum Requirement {
+    #[default]
+    Invocation,
+    Domain,
+    Host,
+}
+
 #[derive(Clone)]
 pub(crate) struct Definition {
     pub(crate) function: crate::syntax::Function,
     pub(crate) interface_declaration: Option<crate::syntax::Function>,
     pub(crate) syntax_origin: DefinitionSyntax,
-    pub(crate) execution: execution::Requirement,
+    pub(crate) execution: Requirement,
     pub(crate) source: Source,
     pub(crate) module: String,
     pub(crate) imports: Imports,
@@ -387,7 +397,7 @@ unsafe extern "C" fn insert_loaded_function(raw: *mut c_void, owner: *const c_vo
             let Some(requirement) = compiled.interface.requirements.get(&key) else { return 0; };
             *requirement
         }
-        None => execution::Requirement::Invocation,
+        None => Requirement::Invocation,
     };
     unsafe { &mut (*state.world).functions }.insert(&key, Arc::new(Definition {
         constant: OnceLock::new(),
@@ -984,7 +994,7 @@ unsafe extern "C" fn next_source_candidate(context: *mut SourcePlanner<'_>) -> S
         compiled: u32::from(definition.compiled.is_some()),
         local: u32::from(definition.module == planner.entry),
         exported: u32::from(definition.public),
-        domain: u32::from(definition.execution == execution::Requirement::Domain),
+        domain: u32::from(definition.execution == Requirement::Domain),
         selected: u32::from(planner.selected.is_some_and(|(selected, ..)| selected == key)),
     }
 }
@@ -1348,8 +1358,122 @@ pub(crate) fn read_declarations<'a>(
         ExportRequests::Text(requests.iter())
     };
     let mut world = world.publish();
-    execution::infer(&mut world, build_declarations, worker, path)?;
+    infer_participation(&mut world, build_declarations, worker, path)?;
     Ok((world, entry, requests))
+}
+
+struct ParticipationRows(std::ptr::NonNull<c_void>);
+
+// The scheduler assigns one function to each job. Each scan mutates only that native row.
+unsafe impl Sync for ParticipationRows {}
+
+impl ParticipationRows {
+    fn scan(&self, ordinal: usize, source: wire::SignatureNode, inputs: ParticipationInputs<'_>) {
+        unsafe { scan_participation_body(self.0, ordinal, source, inputs) };
+    }
+}
+
+impl Drop for ParticipationRows {
+    fn drop(&mut self) {
+        unsafe { release_participation_rows(self.0) };
+    }
+}
+
+#[repr(C)]
+struct ParticipationScope {
+    module_name: Bytes,
+    imports: NameRows,
+}
+
+#[repr(C)]
+struct ParticipationInputs<'a> {
+    scope: ParticipationScope,
+    records: declarations::ResolutionCatalog<'a>,
+    functions: declarations::ResolutionCatalog<'a>,
+    observed: *mut c_void,
+    record: unsafe extern "C" fn(*mut c_void, Bytes, u32),
+}
+
+struct ParticipationObservation<'a> {
+    definition: &'a Definition,
+    inputs: build::InputDeclarations,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.participation::create_rows"]
+    fn create_participation_rows(count: usize) -> Option<std::ptr::NonNull<c_void>>;
+    #[link_name = "bootstrap.participation::plan_body"]
+    fn plan_participation_body(rows: std::ptr::NonNull<c_void>, ordinal: usize,
+        source: wire::SignatureNode, compiled: u32, requirement: Requirement) -> u32;
+    #[link_name = "bootstrap.participation::scan_body"]
+    fn scan_participation_body(rows: std::ptr::NonNull<c_void>, ordinal: usize,
+        source: wire::SignatureNode, inputs: ParticipationInputs<'_>);
+    #[link_name = "bootstrap.participation::solve"]
+    fn solve_participation(rows: std::ptr::NonNull<c_void>) -> bool;
+    #[link_name = "bootstrap.participation::read_requirement"]
+    fn read_participation(rows: std::ptr::NonNull<c_void>, ordinal: usize) -> Requirement;
+    #[link_name = "bootstrap.participation::release_rows"]
+    fn release_participation_rows(rows: std::ptr::NonNull<c_void>);
+}
+
+unsafe extern "C" fn observe_participation_call(context: *mut c_void, name: Bytes, include_value: u32) {
+    let observed = unsafe { &mut *context.cast::<ParticipationObservation<'_>>() };
+    let definition = observed.definition;
+    let name = unsafe { name.text() };
+    let imports: Vec<String> = definition.imports.iter().map(str::to_owned).collect();
+    let value = (include_value != 0).then(|| build::Declaration::ValueName {
+        name: name.into(), module: definition.module.clone(), imports: imports.clone(),
+    });
+    observed.inputs.insert(build::Declaration::RecordName {
+        name: name.into(), module: definition.module.clone(), imports,
+    });
+    if let Some(value) = value {
+        observed.inputs.insert(value);
+    }
+}
+
+fn infer_participation(world: &mut Declarations, observed: Option<&RefCell<build::InputDeclarations>>,
+    worker: &compiler::Worker, path: &Path) -> crate::Result<()> {
+    let out_of_memory = || crate::compiler::diagnostic(path, std::io::Error::from(std::io::ErrorKind::OutOfMemory));
+    let rows = ParticipationRows(unsafe { create_participation_rows(world.functions.len()) }.ok_or_else(out_of_memory)?);
+    let mut jobs = Vec::new();
+    for (ordinal, (_, definition)) in world.functions.iter().enumerate() {
+        let has_body = unsafe { plan_participation_body(rows.0, ordinal, definition.function.signature_node(),
+            u32::from(definition.compiled.is_some()), definition.execution) } != 0;
+        if has_body {
+            jobs.push((ordinal, definition.as_ref()));
+        }
+    }
+    let world_view = &*world;
+    let track = observed.is_some();
+    let results = crate::parallel::try_map(worker, jobs, |_| (), |_, (ordinal, definition)| {
+        let mut observed = track.then(|| ParticipationObservation { definition, inputs: build::InputDeclarations::default() });
+        let inputs = ParticipationInputs {
+            scope: ParticipationScope { module_name: Bytes::new(&definition.module), imports: definition.imports.view() },
+            records: world_view.records.resolution_catalog(),
+            functions: world_view.functions.resolution_catalog(),
+            observed: observed.as_mut().map_or(std::ptr::null_mut(), |value| std::ptr::from_mut(value).cast()),
+            record: observe_participation_call,
+        };
+        rows.scan(ordinal, definition.function.signature_node(), inputs);
+        Ok::<_, crate::ast::Diagnostic>(observed.map(|result| result.inputs))
+    }).map_err(|error| match error {
+        crate::parallel::Error::Work(error) => error,
+        crate::parallel::Error::Resource(error) => crate::compiler::diagnostic(path, error),
+    })?;
+    if let Some(observed) = observed {
+        let mut observed = observed.borrow_mut();
+        for dependencies in results.into_iter().flatten() {
+            observed.merge(dependencies);
+        }
+    }
+    if !unsafe { solve_participation(rows.0) } {
+        return Err(out_of_memory());
+    }
+    for (ordinal, definition) in world.functions.values_mut().enumerate() {
+        Arc::make_mut(definition).execution = unsafe { read_participation(rows.0, ordinal) };
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_declared_world(

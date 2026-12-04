@@ -105,7 +105,7 @@ impl<'a> Builder<'a>{
  pub(super) async fn invoke_returned(&mut self,instance:crate::generics::Instance,args:Vec<Argument>,span:Span,generated_origin:Option<Arc<GeneratedOrigin>>,syntax:Option<&Expressions>)->Result<Option<Returned>>{
   let mut cursor=Phase::default();
   let mut signature = None;
-  let mut facts=InvokeFacts{external:u32::from(instance.definition.function.external().is_some()),compiled:u32::from(instance.definition.compiled.is_some()),domain:u32::from(instance.definition.execution==crate::execution::Requirement::Domain),
+  let mut facts=InvokeFacts{external:u32::from(instance.definition.function.external().is_some()),compiled:u32::from(instance.definition.compiled.is_some()),domain:u32::from(instance.definition.execution==crate::frontend::Requirement::Domain),
    application:u32::from(self.application.is_some()),entry:u32::from(self.application_entry()),target:target(self.program.target),callee_target:target(instance.definition.function.target()),kind:kind(instance.definition.function.kind()),kernel:0};
   loop{match unsafe{b_advance_invoke(&mut cursor,facts)}{
    InvokeNeed::External=>return unsafe{self.world.call(self.external_call(&instance,args,span,generated_origin)).await}.map(|v|v.map(Returned::value)),
@@ -567,7 +567,7 @@ pub(super) async fn domain_call(
     let facts = DomainCallFacts {
         arguments: args.len() as u64,
         parameters: callee.function.params().len() as u64,
-        domain: u32::from(callee.execution == crate::execution::Requirement::Domain),
+        domain: u32::from(callee.execution == crate::frontend::Requirement::Domain),
         target: target(program.target), callee_target: target(callee.function.target()),
         explicit: u32::from(explicit.is_some()),
     };

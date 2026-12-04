@@ -163,7 +163,7 @@ pub(crate) struct Archive {
 pub(crate) enum Kind {
     Module {
         interface: Arc<str>,
-        requirements: Arc<std::collections::BTreeMap<String, crate::execution::Requirement>>,
+        requirements: Arc<std::collections::BTreeMap<String, crate::frontend::Requirement>>,
         stack_bytes: u32,
     },
     Application {

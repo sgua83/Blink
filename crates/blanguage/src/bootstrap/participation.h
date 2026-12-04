@@ -4,22 +4,21 @@ import bootstrap.signatures;
 import bootstrap.names;
 import bootstrap.declarations;
 
-struct BodyState { u32 domain; u32 local; u32 host; u32 target; u32 requirement; };
-struct BodyPlan { BodyState state; Slice body; };
-struct CallEdge { u64 caller; u64 callee; u64 next; u32 statement; };
-
 struct ResolutionCatalog { address catalog; cfn<u32,address> visible; };
 struct CallScope { NameBytes module_name; NameRows imports; };
-enum CallKind:u32 { Function=0; Record=1; Missing=2; Ambiguous=3; Stage=4; };
-struct ResolvedCall { u64 callee; CallKind kind; };
+struct CallInputs {
+    CallScope scope;
+    ResolutionCatalog records;
+    ResolutionCatalog functions;
+    address observed;
+    cfn<void,address,NameBytes,u32> record;
+};
 
-extern "C" BodyPlan plan_body(SignatureNode source,u32 compiled,u32 requirement) on cpu;
-extern "C" ResolvedCall resolve_call(NameBytes name,CallScope scope,
-    ResolutionCatalog records,ResolutionCatalog functions) on cpu
-    requires nonzero(records.visible) requires nonzero(functions.visible);
-
-// The worker borrows its original declaration and records only its actual call inputs.
-extern "C" BodyState scan_body(SignatureNode source,BodyPlan plan,address context,
-    cfn<CallKind,address,NameBytes,u32> lookup) on cpu requires nonzero(lookup);
-
-extern "C" bool solve(address states,u64 count,address calls,u64 call_count) on cpu;
+extern "C" address create_rows(u64 count) on cpu;
+extern "C" u32 plan_body(address owner,u64 ordinal,SignatureNode source,u32 compiled,u32 requirement) on cpu;
+extern "C" void scan_body(address owner,u64 ordinal,SignatureNode source,CallInputs inputs) on cpu
+    requires nonzero(inputs.records.visible) requires nonzero(inputs.functions.visible)
+    requires nonzero(inputs.record);
+extern "C" bool solve(address owner) on cpu;
+extern "C" u32 read_requirement(address owner,u64 ordinal) on cpu;
+extern "C" void release_rows(address owner) on cpu;

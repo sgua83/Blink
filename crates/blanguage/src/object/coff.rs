@@ -482,7 +482,7 @@ struct MetadataNameSink {
 
 #[derive(Default)]
 struct MetadataNames {
-    requirements: BTreeMap<String, crate::execution::Requirement>,
+    requirements: BTreeMap<String, crate::frontend::Requirement>,
     libraries: Vec<String>,
     exports: Vec<String>,
     archive: bool,
@@ -518,9 +518,9 @@ unsafe extern "C" fn consume_metadata_name(
     match group {
         MetadataNameGroup::Requirement => {
             let requirement = match requirement {
-                ReadRequirementKind::Invocation => crate::execution::Requirement::Invocation,
-                ReadRequirementKind::Domain => crate::execution::Requirement::Domain,
-                ReadRequirementKind::Host => crate::execution::Requirement::Host,
+                ReadRequirementKind::Invocation => crate::frontend::Requirement::Invocation,
+                ReadRequirementKind::Domain => crate::frontend::Requirement::Domain,
+                ReadRequirementKind::Host => crate::frontend::Requirement::Host,
             };
             names.requirements.insert(name.to_owned(), requirement);
         }
@@ -652,7 +652,7 @@ unsafe extern "C" fn metadata_call(source: *const c_void, frame: usize, index: u
 struct MetadataRows<'a> {
     object: &'a Object,
     build: Option<&'a [u8]>,
-    requirements: Option<std::collections::btree_map::Iter<'a, String, crate::execution::Requirement>>,
+    requirements: Option<std::collections::btree_map::Iter<'a, String, crate::frontend::Requirement>>,
     imports: std::collections::btree_map::Iter<'a, String, Vec<u8>>,
     result: Option<Result<Vec<u8>>>,
 }
@@ -664,9 +664,9 @@ impl MetadataRows<'_> {
         MetadataRequirement {
             name: MetadataBytes::new(name.as_bytes()),
             kind: match requirement {
-                crate::execution::Requirement::Invocation => 0,
-                crate::execution::Requirement::Domain => 1,
-                crate::execution::Requirement::Host => 2,
+                crate::frontend::Requirement::Invocation => 0,
+                crate::frontend::Requirement::Domain => 1,
+                crate::frontend::Requirement::Host => 2,
             },
         }
     }

@@ -200,7 +200,7 @@ impl Builder<'_> {
         }
     }
     pub(super) fn defer_dataset_output(&mut self,data:&application::Data,positions:Vec<Position>,span:Span)->Result<bool> {
-        if data.access!=Access::Write||self.scope.execution()!=crate::execution::Requirement::Invocation {
+        if data.access!=Access::Write||self.scope.execution()!=crate::frontend::Requirement::Invocation {
             return self.defer_position_initialization(positions,"B229",span);
         }
         let read = address::InitializationRead {
@@ -560,7 +560,7 @@ impl Builder<'_> {
 
     async fn return_initialization(&self) -> Result<Vec<address::InitializationEffect>> {
         let mut initialized = std::borrow::Cow::Borrowed(&self.initialized);
-        if self.scope.execution() == crate::execution::Requirement::Invocation {
+        if self.scope.execution() == crate::frontend::Requirement::Invocation {
             for param in self.scope.parameters() {
                 let dataset = unsafe { self.world.call(param.bound(self.world)).await }?.ty.dataset;
                 let binding = self.env.get(param.name());

@@ -15,7 +15,6 @@ mod check;
 #[cfg(feature = "compiler")]
 pub mod dll;
 #[cfg(feature = "compiler")]
-mod execution;
 #[cfg(feature = "compiler")]
 mod function_types;
 #[cfg(feature = "compiler")]

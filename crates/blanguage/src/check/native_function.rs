@@ -561,7 +561,7 @@ struct CallSignature<'a> {
     contract:outputs::Contract<'a>,
     lexical:&'a LexicalScope,
     kind:FunctionKind,
-    execution:crate::execution::Requirement,
+    execution:crate::frontend::Requirement,
     c_abi:bool,
 }
 impl Builder<'_> {
@@ -779,7 +779,7 @@ impl Builder<'_> {
                 Argument::BorrowedData(mut reference)=>{
                     let source=self.data_value_borrow(&reference.data);
                     resource_inputs.insert(ValueIdentity::ResourceParameter(index,0),{let mut component_proof=bounds::Proof::default();component_proof.set_view_borrow(0,prefix::domain(&reference));component_proof});
-                    let borrow=if matches!(p.access,Access::Read|Access::Atomic) && signature.execution==crate::execution::Requirement::Invocation {
+                    let borrow=if matches!(p.access,Access::Read|Access::Atomic) && signature.execution==crate::frontend::Requirement::Invocation {
                         let (_,ty)=reference.element_layout();
                         address::Origin{
                             root:address::Root::Derived(source),layout:address::Layout::of(ty),
@@ -907,7 +907,7 @@ impl Builder<'_> {
                     }
                     let borrow=unsafe { self.world.call(self.position_origin(&place,span)).await }?.normalize();
                     memory_borrow.union(&borrow);
-                    let pointer=if signature.execution==crate::execution::Requirement::Invocation {
+                    let pointer=if signature.execution==crate::frontend::Requirement::Invocation {
                         let address=self.reg(Scalar::U64);
                         self.code.push(Inst::generated(InstKind::PositionAddress{dst:address,address:CallReference{
                             storage:CallStorage::Indexed(IndexedSource::Data{binding,index:zero.regs[0]}),offset:None,word:0,
@@ -922,7 +922,7 @@ impl Builder<'_> {
                     let stride=Value{ty:Ty::scalar(Scalar::U64),regs:vec![step],proof:bounds::Proof::default(),literal:false,uniform:true,constant:None};
                     let offset=self.constant_with_origin(Scalar::U32,Bits::from(field),Some(origin.clone()));
                     let descriptor=Self::borrowed_dataset_parameter_type(p.access,signature.execution);
-                    let stride=if signature.execution==crate::execution::Requirement::Invocation{stride}else{
+                    let stride=if signature.execution==crate::frontend::Requirement::Invocation{stride}else{
                         let reg=self.reg(Scalar::U32);self.emit(InstKind::Cast{dst:reg,src:stride.regs[0]});
                         Value{ty:Ty::scalar(Scalar::U32),regs:vec![reg],proof:bounds::Proof::default(),literal:false,uniform:true,constant:None}
                     };
@@ -971,7 +971,7 @@ impl Builder<'_> {
                     let mut value=self.application_reference_value(&reference,descriptor,span)?;
                     let(field,ty)=reference.element_layout();
                     value.proof.set_view_borrow(0,application::dataset_origin(&reference.data,field,ty,p.access.reads()).normalize());
-                    if p.access==Access::Write&&signature.execution==crate::execution::Requirement::Invocation {
+                    if p.access==Access::Write&&signature.execution==crate::frontend::Requirement::Invocation {
                         let borrow=if reference.root.ty.components[0].0==Scalar::U64&&reference.projection.is_empty() {
                             view::Borrow::source(view::Source::Parameter(reference.root.identity(),Vec::new()))
                         }else{
@@ -3066,7 +3066,7 @@ fn module_plan(definition: &crate::Definition, entry: &str, explicit: bool) -> M
         definition.function.signature_node(),
         u32::from(definition.compiled.is_some()),
         u32::from(definition.module == entry),
-        u32::from(definition.execution == crate::execution::Requirement::Domain),
+        u32::from(definition.execution == crate::frontend::Requirement::Domain),
         u32::from(definition.public),
         u32::from(explicit),
     ) }

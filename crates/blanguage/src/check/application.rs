@@ -4199,8 +4199,8 @@ impl Builder<'_> {
         }
     }
 
-    pub(super) fn borrowed_dataset_parameter_type(access: Access, execution: crate::execution::Requirement) -> Ty {
-        unsafe { dataset_descriptor_abi(access as u32, u32::from(execution == crate::execution::Requirement::Invocation), 0) }.ty()
+    pub(super) fn borrowed_dataset_parameter_type(access: Access, execution: crate::frontend::Requirement) -> Ty {
+        unsafe { dataset_descriptor_abi(access as u32, u32::from(execution == crate::frontend::Requirement::Invocation), 0) }.ty()
     }
 
     pub(super) fn application_reference_value(&mut self, data: &DataReference, ty: Ty, span: Span) -> Result<Value> {
