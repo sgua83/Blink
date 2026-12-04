@@ -1,311 +1,159 @@
-//! 同一逻辑设备的缓冲区物理内存；区间随实际 Allocation 释放，不保留空闲块。
+//! Native buffer allocation and suballocation are owned by Blink.
 use super::*;
-use std::{cell::RefCell, collections::btree_map::Entry, ops::Range as ByteRange, rc::Weak};
 
-// 小缓冲区的物理分块政策，不是资源容量或语言边界。
-const BLOCK_BYTES: u64 = 1024 * 1024;
+pub(super) type CreateBuffer =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut VkBuffer) -> i32;
+pub(super) type Requirements = unsafe extern "system" fn(VkDevice, *const c_void, *mut c_void);
+pub(super) type AddressFor = unsafe extern "system" fn(VkDevice, *const c_void) -> u64;
+type Allocate = unsafe extern "system" fn(VkDevice, *const VkMemoryAllocateInfo, *const c_void, *mut VkDeviceMemory) -> i32;
+type Map = unsafe extern "system" fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut c_void) -> i32;
+type Bind = unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> i32;
+type Destroy = unsafe extern "system" fn(VkDevice, u64, *const c_void);
+type Unmap = unsafe extern "system" fn(VkDevice, VkDeviceMemory);
 
 #[repr(C)]
-pub(super) struct BufferInfo {
-    kind: u32,
-    next: *const c_void,
-    buffer: VkBuffer,
-}
-#[repr(C)]
-pub(super) struct Requirements2 {
-    kind: u32,
-    next: *mut c_void,
-    memory: VkMemoryRequirements,
-}
-#[repr(C)]
-struct DedicatedRequirements {
-    kind: u32,
-    next: *mut c_void,
-    preferred: u32,
-    required: u32,
-}
-#[repr(C)]
-struct DedicatedInfo {
-    kind: u32,
-    next: *const c_void,
-    image: u64,
-    buffer: VkBuffer,
-}
-pub(super) fn requirements(inner: &Inner, buffer: VkBuffer) -> (VkMemoryRequirements, bool) {
-    let input = BufferInfo {
-        kind: 1000146000,
-        next: null(),
-        buffer,
-    };
-    let mut dedicated = DedicatedRequirements {
-        kind: 1000127000,
-        next: null_mut(),
-        preferred: 0,
-        required: 0,
-    };
-    let mut output = Requirements2 {
-        kind: 1000146003,
-        next: (&mut dedicated as *mut DedicatedRequirements).cast(),
-        memory: zero(),
-    };
-    unsafe {
-        (inner.functions.vkGetBufferMemoryRequirements2)(inner.owner.device, &input, &mut output);
-    }
-    (output.memory, dedicated.required != 0)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Class {
-    memory_type: u32,
-    address: bool,
-    mapped: bool,
-}
 #[derive(Default)]
 pub(super) struct Pool {
-    blocks: BTreeMap<Class, Vec<Weak<Block>>>,
+    first: *mut c_void,
+    last: *mut c_void,
 }
-impl Pool {
-    fn remove(&mut self, block: &Block) {
-        if let Entry::Occupied(mut class) = self.blocks.entry(block.class) {
-            let blocks = class.get_mut();
-            if let Some(index) = blocks.iter().position(|entry| std::ptr::eq(entry.as_ptr(), block)) {
-                blocks.remove(index);
-            }
-            if blocks.is_empty() {
-                class.remove();
-            }
-        }
+
+#[repr(C)]
+pub(super) struct Range {
+    block: *mut c_void,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+pub(super) struct MemoryInfo {
+    pub memory: VkDeviceMemory,
+    pub allocation_bytes: u64,
+    pub mapped: *mut u8,
+    pub memory_type: u32,
+}
+
+#[repr(C)]
+struct Request {
+    bytes: u64,
+    alignment: u64,
+    limit: u64,
+    limited: u32,
+    usage: u32,
+    properties: u32,
+}
+
+#[repr(C)]
+struct MemoryTypes {
+    records: *const VkMemoryType,
+    count: u32,
+}
+
+#[repr(u32)]
+enum Failure {
+    None,
+    Limit,
+    Buffer,
+    MemoryType,
+    Allocate,
+    Map,
+    Bind,
+}
+
+#[repr(C)]
+struct Start {
+    buffer: VkBuffer,
+    size: u64,
+    range: Range,
+    failure: Failure,
+    status: i32,
+    memory_type: u32,
+    allocation_bytes: u64,
+}
+
+#[repr(C)]
+struct Release {
+    destroy_buffer: Destroy,
+    free_memory: Destroy,
+    unmap: Unmap,
+}
+
+impl Release {
+    fn from_device(inner: &Inner) -> Self {
+        let driver = &inner.functions;
+        Self { destroy_buffer: driver.vkDestroyBuffer, free_memory: driver.vkFreeMemory,
+            unmap: driver.vkUnmapMemory }
     }
 }
-struct Block {
-    owner: Rc<DeviceOwner>,
-    pool_owner: Weak<Inner>,
-    memory: VkDeviceMemory,
-    size: u64,
-    class: Class,
-    mapped: *mut u8,
-    free: RefCell<Vec<ByteRange<u64>>>,
-    free_memory: unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const c_void),
-    unmap: unsafe extern "system" fn(VkDevice, VkDeviceMemory),
+
+#[repr(C)]
+struct Driver {
+    create_buffer: CreateBuffer,
+    requirements: Requirements,
+    allocate: Allocate,
+    map: Map,
+    bind: Bind,
+    release: Release,
 }
-impl Block {
-    fn new(inner: &Inner, class: Class, size: u64, dedicated_buffer: VkBuffer) -> Result<Self> {
-        let dedicated = DedicatedInfo {
-            kind: 1000127001,
-            next: null(),
-            image: 0,
-            buffer: dedicated_buffer,
-        };
-        let mut address = VkMemoryAllocateFlagsInfo {
-            sType: 1000060000,
-            pNext: if dedicated_buffer != 0 {
-                (&dedicated as *const DedicatedInfo).cast()
-            } else {
-                null()
-            },
-            flags: 2,
-            deviceMask: 0,
-        };
-        let next = if class.address {
-            (&mut address as *mut VkMemoryAllocateFlagsInfo).cast()
-        } else if dedicated_buffer != 0 {
-            (&dedicated as *const DedicatedInfo).cast()
-        } else {
-            null()
-        };
-        let info = VkMemoryAllocateInfo {
-            sType: 5,
-            pNext: next,
-            allocationSize: size,
-            memoryTypeIndex: class.memory_type,
-        };
-        let mut memory = 0;
-        let result = unsafe {
-            (inner.functions.vkAllocateMemory)(inner.owner.device, &info, null(), &mut memory)
-        };
-        if result != 0 {
-            let ty = inner.memory.memoryTypes[class.memory_type as usize];
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_buffers::create_buffer"]
+    fn create_buffer(pool: *mut Pool, device: VkDevice, request: Request,
+        types: MemoryTypes, driver: Driver) -> Start;
+    #[link_name = "blink.windows.vulkan_buffers::buffer_memory_info"]
+    fn buffer_memory_info(range: *const Range) -> MemoryInfo;
+    #[link_name = "blink.windows.vulkan_buffers::buffer_device_address"]
+    fn buffer_device_address(device: VkDevice, buffer: VkBuffer, query: AddressFor) -> u64;
+    #[link_name = "blink.windows.vulkan_buffers::release_buffer"]
+    fn release_buffer(pool: *mut Pool, device: VkDevice, buffer: VkBuffer, range: *const Range,
+        driver: Release);
+}
+
+pub(super) fn create(inner: &Inner, bytes: u64, usage: u32, properties: u32, alignment: u64)
+    -> Result<(VkBuffer, u64, Range)>
+{
+    let limit = inner.max_buffer_size.unwrap_or_default();
+    let request = Request { bytes, alignment, limit,
+        limited: u32::from(inner.max_buffer_size.is_some()), usage, properties };
+    let types = MemoryTypes { records: inner.memory.memoryTypes.as_ptr(), count: inner.memory.memoryTypeCount };
+    let f = &inner.functions;
+    let driver = Driver { create_buffer: f.vkCreateBuffer, requirements: f.vkGetBufferMemoryRequirements2,
+        allocate: f.vkAllocateMemory, map: f.vkMapMemory, bind: f.vkBindBufferMemory,
+        release: Release::from_device(inner) };
+    let value = unsafe { create_buffer(inner.buffer_memory.get(), inner.owner.device, request, types, driver) };
+    match value.failure {
+        Failure::None => (),
+        Failure::Limit => return Err(error(format!(
+            "VkBuffer 请求 {} 字节超过设备 maxBufferSize={limit}，usage={usage:#x}", value.size
+        ))),
+        Failure::Buffer => check(value.status, "vkCreateBuffer")?,
+        Failure::MemoryType => return Err(error(format!("目标设备缺少内存类型 flags={properties:#x}"))),
+        Failure::Allocate => {
+            let ty = inner.memory.memoryTypes[value.memory_type as usize];
             return Err(error(format!(
-                "vkAllocateMemory 返回 VkResult {result}：block_bytes={size} memory_type={} properties={:#x} heap={} heap_bytes={}",
-                class.memory_type,
-                ty.propertyFlags,
-                ty.heapIndex,
+                "vkAllocateMemory 返回 VkResult {}：block_bytes={} memory_type={} properties={:#x} heap={} heap_bytes={}",
+                value.status, value.allocation_bytes, value.memory_type, ty.propertyFlags, ty.heapIndex,
                 inner.memory.memoryHeaps[ty.heapIndex as usize].size
             )));
         }
-        let mut block = Self {
-            owner: inner.owner.clone(),
-            pool_owner: Weak::new(),
-            memory,
-            size: info.allocationSize,
-            class,
-            mapped: null_mut(),
-            free: RefCell::default(),
-            free_memory: inner.functions.vkFreeMemory,
-            unmap: inner.functions.vkUnmapMemory,
-        };
-        if class.mapped {
-            let mut pointer = null_mut();
-            unsafe {
-                check(
-                    (inner.functions.vkMapMemory)(
-                        inner.owner.device,
-                        memory,
-                        0,
-                        size,
-                        0,
-                        &mut pointer,
-                    ),
-                    "vkMapMemory(buffer block)",
-                )?;
-            }
-            block.mapped = pointer.cast();
-        }
-        Ok(block)
+        Failure::Map => check(value.status, "vkMapMemory(buffer block)")?,
+        Failure::Bind => check(value.status, "vkBindBufferMemory")?,
     }
-    fn first_range(mut self, size: u64) -> Range {
-        if size < self.size {
-            *self.free.get_mut() = vec![size..self.size];
-        }
-        Range {
-            block: Rc::new(self),
-            offset: 0,
-            size,
-        }
-    }
-    fn take(self: &Rc<Self>, size: u64, alignment: u64) -> Option<Range> {
-        let mut free = self.free.borrow_mut();
-        let (index, offset) = free.iter().enumerate().find_map(|(index, span)| {
-            let offset = span.start.div_ceil(alignment) * alignment;
-            (offset <= span.end && size <= span.end - offset).then_some((index, offset))
-        })?;
-        let end = offset + size;
-        let span = &mut free[index];
-        match (span.start < offset, end < span.end) {
-            (true, true) => {
-                let right = end..span.end;
-                span.end = offset;
-                free.insert(index + 1, right);
-            }
-            (true, false) => span.end = offset,
-            (false, true) => span.start = end,
-            (false, false) => {
-                free.remove(index);
-            }
-        }
-        Some(Range {
-            block: self.clone(),
-            offset,
-            size,
-        })
-    }
+    Ok((value.buffer, value.size, value.range))
 }
-impl Drop for Block {
-    fn drop(&mut self) {
-        if let Some(inner) = self.pool_owner.upgrade() {
-            inner.buffer_memory.borrow_mut().remove(self);
-        }
-        unsafe {
-            if !self.mapped.is_null() {
-                (self.unmap)(self.owner.device, self.memory);
-            }
-            (self.free_memory)(self.owner.device, self.memory, null());
-        }
-    }
+
+pub(super) fn address(inner: &Inner, buffer: VkBuffer) -> u64 {
+    unsafe { buffer_device_address(inner.owner.device, buffer, inner.functions.vkGetBufferDeviceAddress) }
 }
-pub(super) struct Range {
-    block: Rc<Block>,
-    pub offset: u64,
-    size: u64,
-}
+
 impl Range {
-    pub fn bytes(&self) -> u64 {
-        self.size
+    pub(super) fn info(&self) -> MemoryInfo {
+        unsafe { buffer_memory_info(self) }
     }
-    pub fn allocation_bytes(&self) -> u64 {
-        self.block.size
+
+    pub(super) fn release(&self, inner: &Inner, buffer: VkBuffer) {
+        // Allocation keeps Inner alive until this native release has returned.
+        unsafe { release_buffer(inner.buffer_memory.get(), inner.owner.device, buffer, self,
+            Release::from_device(inner)); }
     }
-    pub fn memory_type(&self) -> u32 {
-        self.block.class.memory_type
-    }
-    pub fn memory(&self) -> VkDeviceMemory {
-        self.block.memory
-    }
-    pub fn pointer(&self) -> Option<*mut u8> {
-        std::ptr::NonNull::new(self.block.mapped)
-            .map(|base| unsafe { base.as_ptr().add(self.offset as usize) })
-    }
-}
-impl Drop for Range {
-    fn drop(&mut self) {
-        // Only a block with another live range can reuse this interval.
-        if Rc::strong_count(&self.block) == 1 {
-            return;
-        }
-        let mut free = self.block.free.borrow_mut();
-        let start = self.offset;
-        let end = start + self.size;
-        let index = free.partition_point(|span| span.start < start);
-        let joins_right = free.get(index).is_some_and(|span| span.start == end);
-        if index != 0 && free[index - 1].end == start {
-            let end = if joins_right { free.remove(index).end } else { end };
-            free[index - 1].end = end;
-        } else if joins_right {
-            free[index].start = start;
-        } else {
-            free.insert(index, start..end);
-        }
-    }
-}
-pub(super) fn allocate(
-    inner: &Rc<Inner>,
-    required: VkMemoryRequirements,
-    dedicated: bool,
-    buffer: VkBuffer,
-    usage: u32,
-    flags: u32,
-    alignment: u64,
-) -> Result<Range> {
-    let alignment = alignment.max(required.alignment);
-    let memory = &inner.memory;
-    let host_read = usage == 2 && flags & 2 != 0;
-    let index = (0..memory.memoryTypeCount)
-        .filter(|i| {
-            required.memoryTypeBits & (1 << i) != 0
-                && memory.memoryTypes[*i as usize].propertyFlags & flags == flags
-        })
-        .min_by_key(|i| host_read && memory.memoryTypes[*i as usize].propertyFlags & 8 == 0)
-        .ok_or_else(|| error(format!("目标设备缺少内存类型 flags={flags:#x}")))?;
-    let class = Class {
-        memory_type: index,
-        address: usage & 0x20000 != 0,
-        mapped: flags & 2 != 0,
-    };
-    if dedicated || required.size >= BLOCK_BYTES {
-        let block = Block::new(
-            inner,
-            class,
-            required.size,
-            if dedicated { buffer } else { 0 },
-        )?;
-        return Ok(block.first_range(required.size));
-    }
-    if let Some(blocks) = inner.buffer_memory.borrow().blocks.get(&class) {
-        for block in blocks.iter().filter_map(Weak::upgrade) {
-            if let Some(range) = block.take(required.size, alignment) {
-                return Ok(range);
-            }
-        }
-    }
-    let mut block = Block::new(inner, class, BLOCK_BYTES, 0)?;
-    block.pool_owner = Rc::downgrade(inner);
-    let range = block.first_range(required.size);
-    inner
-        .buffer_memory
-        .borrow_mut()
-        .blocks
-        .entry(class)
-        .or_default()
-        .push(Rc::downgrade(&range.block));
-    Ok(range)
 }

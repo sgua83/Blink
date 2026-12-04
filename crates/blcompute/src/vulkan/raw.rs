@@ -78,19 +78,6 @@ pub struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
     pub shaderMaximalReconvergence: u32,
 }
 #[repr(C)]
-pub struct VkMemoryAllocateFlagsInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub deviceMask: u32,
-}
-#[repr(C)]
-pub struct VkBufferDeviceAddressInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub buffer: VkBuffer,
-}
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VkApplicationInfo {
     pub sType: u32,
@@ -303,18 +290,6 @@ pub struct VkMemoryType {
 pub struct VkMemoryHeap {
     pub size: u64,
     pub flags: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkBufferCreateInfo {
-    pub sType: u32,
-    pub pNext: *const c_void,
-    pub flags: u32,
-    pub size: u64,
-    pub usage: u32,
-    pub sharingMode: u32,
-    pub queueFamilyIndexCount: u32,
-    pub pQueueFamilyIndices: *const u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

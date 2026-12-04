@@ -262,10 +262,10 @@ functions! { Functions {
     vkDestroySampler:unsafe extern "system" fn(VkDevice,u64,*const c_void),
     vkCmdCopyBufferToImage:unsafe extern "system" fn(VkCommandBuffer,VkBuffer,u64,u32,u32,*const BufferImageCopy),
     vkCmdCopyImageToBuffer:unsafe extern "system" fn(VkCommandBuffer,u64,u32,VkBuffer,u32,*const BufferImageCopy),
-    vkCreateBuffer:unsafe extern "system" fn(VkDevice,*const VkBufferCreateInfo,*const c_void,*mut VkBuffer)->i32,
+    vkCreateBuffer:buffer_memory::CreateBuffer,
     vkDestroyBuffer:unsafe extern "system" fn(VkDevice,VkBuffer,*const c_void),
-    vkGetBufferMemoryRequirements2:unsafe extern "system" fn(VkDevice,*const buffer_memory::BufferInfo,*mut buffer_memory::Requirements2),
-    vkGetBufferDeviceAddress:unsafe extern "system" fn(VkDevice,*const VkBufferDeviceAddressInfo)->u64,
+    vkGetBufferMemoryRequirements2:buffer_memory::Requirements,
+    vkGetBufferDeviceAddress:buffer_memory::AddressFor,
     vkAllocateMemory:unsafe extern "system" fn(VkDevice,*const VkMemoryAllocateInfo,*const c_void,*mut VkDeviceMemory)->i32,
     vkFreeMemory:unsafe extern "system" fn(VkDevice,VkDeviceMemory,*const c_void),
     vkBindBufferMemory:unsafe extern "system" fn(VkDevice,VkBuffer,VkDeviceMemory,u64)->i32,
@@ -327,7 +327,7 @@ struct Inner {
     present_fences: bool,
     memory: VkPhysicalDeviceMemoryProperties,
     memory_budget: Option<memory::BudgetQuery>,
-    buffer_memory: RefCell<buffer_memory::Pool>,
+    buffer_memory: std::cell::UnsafeCell<buffer_memory::Pool>,
     samplers: RefCell<[std::rc::Weak<texture::Sampler>; 8]>,
     max_buffer_size: Option<u64>,
     properties: VkPhysicalDeviceProperties,
@@ -946,7 +946,7 @@ impl Device {
                         present_fences: maintenance.enabled != 0,
                         memory,
                         memory_budget,
-                        buffer_memory: RefCell::default(),
+                        buffer_memory: std::cell::UnsafeCell::default(),
                         samplers: RefCell::default(),
                         max_buffer_size,
                         properties,
@@ -1558,22 +1558,22 @@ fn binding_header(pages: u64, stride: u32, offset: u32) -> [u32; 4] {
 struct Allocation {
     inner: Rc<Inner>,
     buffer: VkBuffer,
-    memory: Option<buffer_memory::Range>,
+    memory: buffer_memory::Range,
     size: u64,
 }
 impl Allocation {
     fn memory_info(&self, role: GpuBufferRole) -> GpuBufferMemory {
-        let memory = self.memory.as_ref().unwrap();
-        let memory_type = memory.memory_type();
+        let memory = self.memory.info();
+        let memory_type = memory.memory_type;
         let properties = self.inner.memory.memoryTypes[memory_type as usize];
         GpuBufferMemory {
             role,
             buffer: self.buffer,
             buffer_bytes: self.size,
-            memory: memory.memory(),
-            memory_offset: memory.offset,
-            range_bytes: memory.bytes(),
-            allocation_bytes: memory.allocation_bytes(),
+            memory: memory.memory,
+            memory_offset: self.memory.offset,
+            range_bytes: self.memory.bytes,
+            allocation_bytes: memory.allocation_bytes,
             memory_type,
             memory_properties: properties.propertyFlags,
             heap_index: properties.heapIndex,
@@ -1583,55 +1583,18 @@ impl Allocation {
         VkDescriptorBufferInfo { buffer: self.buffer, offset: 0, range: self.size }
     }
     fn address(&self) -> u64 {
-        let info = VkBufferDeviceAddressInfo {
-            sType: 1000244001,
-            pNext: null(),
-            buffer: self.buffer,
-        };
-        unsafe { (self.inner.functions.vkGetBufferDeviceAddress)(self.inner.owner.device, &info) }
+        buffer_memory::address(&self.inner, self.buffer)
     }
     fn new(inner: Rc<Inner>, bytes: u64, usage: u32, flags: u32, alignment: u64) -> Result<Self> {
-        let size = (bytes.div_ceil(4) * 4).max(4);
-        if let Some(limit) = inner.max_buffer_size {
-            if size > limit {
-                return Err(error(format!(
-                    "VkBuffer 请求 {size} 字节超过设备 maxBufferSize={limit}，usage={usage:#x}",
-                )));
-            }
-        }
-        unsafe {
-            let mut out = Self {
-                inner,
-                buffer: 0,
-                memory: None,
-                size,
-            };
-            let f = &out.inner.functions;
-            let device = out.inner.owner.device;
-            let mut ci: VkBufferCreateInfo = zero();
-            ci.sType = 12;
-            ci.size = out.size;
-            ci.usage = usage;
-            check(
-                (f.vkCreateBuffer)(device, &ci, null(), &mut out.buffer),
-                "vkCreateBuffer",
-            )?;
-            let (required, dedicated) = buffer_memory::requirements(&out.inner, out.buffer);
-            let memory = buffer_memory::allocate(&out.inner, required, dedicated, out.buffer, usage, flags, alignment)?;
-            out.memory = Some(memory);
-            let memory = out.memory.as_ref().unwrap();
-            check(
-                (f.vkBindBufferMemory)(device, out.buffer, memory.memory(), memory.offset),
-                "vkBindBufferMemory",
-            )?;
-            Ok(out)
-        }
+        let (buffer, size, memory) = buffer_memory::create(&inner, bytes, usage, flags, alignment)?;
+        Ok(Self { inner, buffer, memory, size })
     }
     fn range_bytes(&self) -> u64 {
-        self.memory.as_ref().unwrap().bytes()
+        self.memory.bytes
     }
     fn mapping(&self) -> Result<*mut u8> {
-        self.memory.as_ref().unwrap().pointer()
+        let mapped = self.memory.info().mapped;
+        std::ptr::NonNull::new(mapped).map(std::ptr::NonNull::as_ptr)
             .ok_or_else(|| error("只能映射 host-visible 数据传输内存"))
     }
     fn write_with<T: Copy>(&self, words: &[T], encode: impl FnOnce(&mut [u32])) -> Result<()> {
@@ -1651,13 +1614,7 @@ impl Allocation {
 }
 impl Drop for Allocation {
     fn drop(&mut self) {
-        unsafe {
-            let f = &self.inner.functions;
-            let device = self.inner.owner.device;
-            if self.buffer != 0 {
-                (f.vkDestroyBuffer)(device, self.buffer, null());
-            }
-        }
+        self.memory.release(&self.inner, self.buffer);
     }
 }
 #[derive(Clone, Copy)]

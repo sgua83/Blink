@@ -1,0 +1,42 @@
+module blink.windows.vulkan_buffers;
+
+struct BufferPool { address first; address last; };
+struct BufferRange { address block; u64 offset; u64 bytes; };
+struct BufferMemoryInfo { u64 memory; u64 allocation_bytes; address mapped; u32 memory_type; };
+struct BufferRequest { u64 bytes; u64 alignment; u64 limit; u32 limited; u32 usage; u32 properties; };
+struct MemoryTypes { address records; u32 count; };
+enum BufferFailure : u32 { None = 0; Limit = 1; Buffer = 2; MemoryType = 3; Allocate = 4; Map = 5; Bind = 6; };
+struct BufferStart {
+    u64 buffer;
+    u64 size;
+    BufferRange range;
+    BufferFailure failure;
+    i32 status;
+    u32 memory_type;
+    u64 allocation_bytes;
+};
+
+struct BufferRelease {
+    cfn<void,address,u64,address> destroy_buffer;
+    cfn<void,address,u64,address> free_memory;
+    cfn<void,address,u64> unmap;
+};
+struct BufferDriver {
+    cfn<i32,address,address,address,address> create_buffer;
+    cfn<void,address,address,address> requirements;
+    cfn<i32,address,address,address,address> allocate;
+    cfn<i32,address,u64,u64,u64,u32,address> map;
+    cfn<i32,address,u64,u64,u64> bind;
+    BufferRelease release;
+};
+
+extern "C" BufferStart create_buffer(address pool, address device, BufferRequest request,
+    MemoryTypes types, BufferDriver driver) on cpu requires nonzero(driver.create_buffer)
+    requires nonzero(driver.requirements) requires nonzero(driver.allocate) requires nonzero(driver.map)
+    requires nonzero(driver.bind) requires nonzero(driver.release.destroy_buffer)
+    requires nonzero(driver.release.free_memory) requires nonzero(driver.release.unmap);
+extern "C" BufferMemoryInfo buffer_memory_info(address range) on cpu;
+extern "C" u64 buffer_device_address(address device, u64 buffer, cfn<u64,address,address> address_for)
+    on cpu requires nonzero(address_for);
+extern "C" void release_buffer(address pool, address device, u64 buffer, address range, BufferRelease release)
+    on cpu requires nonzero(release.destroy_buffer) requires nonzero(release.free_memory) requires nonzero(release.unmap);
