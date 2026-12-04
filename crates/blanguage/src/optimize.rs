@@ -3,7 +3,6 @@ use crate::ir::*;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, ptr};
 mod invariant;
 mod value_flow;
-mod eliminate;
 mod compaction;
 mod pipeline;
 pub(crate) use invariant::prepare as reduction_parts;

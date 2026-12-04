@@ -323,10 +323,102 @@ unsafe extern "C" fn stage_flow(context: *mut c_void) {
     let state = unsafe { &mut *context.cast::<StageState<'_>>() };
     value_flow::run(&mut state.stage.code, &state.stage.registers);
 }
+#[repr(u32)]
+enum RemovalKind { Values, Division, DirectWrite, IndexedWrite }
+#[repr(u32)]
+enum DivisionChoice { Quotient = 1, Remainder, Both }
+#[repr(C)]
+struct Removal { kind: RemovalKind, value: Reg, index: Reg, length: usize, word: usize }
+#[repr(C)]
+struct CollectiveRows { rows: BlockSpan, register_offset: usize }
+
+#[repr(C)]
+struct EliminateHost {
+    ir: crate::ir::dataflow::Host,
+    storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
+    read_block: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
+    swap_instructions: unsafe extern "C" fn(*mut Inst, *mut Inst),
+    discard_prefix: unsafe extern "C" fn(*mut Vec<Inst>, usize),
+    record: unsafe extern "C" fn(*mut EliminateContext<'_>, *const Inst, Removal),
+    prune_division: unsafe extern "C" fn(*mut Inst, *mut IntegerDivisionResult, DivisionChoice, Reg, Reg),
+    collective_rows: unsafe extern "C" fn(*mut TileCollective) -> CollectiveRows,
+    resize_collective: unsafe extern "C" fn(*mut TileCollective, usize),
+}
+struct EliminateContext<'a> { registers: &'a [Scalar], removed: &'a mut Vec<EliminatedOperation> }
+unsafe extern "C" {
+    #[link_name = "bootstrap.dead_values::eliminate_values"]
+    fn eliminate_values(code: *mut Vec<Inst>, roots: Span, context: &mut EliminateContext<'_>, host: EliminateHost);
+}
+
+unsafe extern "C" fn record(context: *mut EliminateContext<'_>, instruction: *const Inst, removal: Removal) {
+    let context = unsafe { &mut *context }; let inst = unsafe { &*instruction };
+    let origin = OperationOrigin::from_instruction(inst);
+    let operation = match removal.kind {
+        RemovalKind::Values | RemovalKind::Division => {
+            let mut result_types = Vec::new();
+            let mut integer_division_results = None;
+            crate::ir::dataflow::result_origins(inst, |reg, role| {
+                result_types.push(context.registers[reg]);
+                if let Some(role) = role.division() {
+                    integer_division_results.get_or_insert_with(Vec::new).push(role);
+                }
+            });
+            EliminatedOperation::ValueResults { result_types, integer_division_results, origin }
+        }
+        RemovalKind::DirectWrite => EliminatedOperation::DirectPrivateWrite { scalar: context.registers[removal.value], origin },
+        RemovalKind::IndexedWrite => EliminatedOperation::IndexedPrivateWrite { component_count: removal.length,
+            index_type: context.registers[removal.index], byte_offset: removal.word as u32,
+            scalar: context.registers[removal.value], origin },
+    };
+    context.removed.push(operation);
+}
+unsafe extern "C" fn prune_division(instruction: *mut Inst, result: *mut IntegerDivisionResult,
+    choice: DivisionChoice, quotient: Reg, remainder: Reg) {
+    let original = unsafe { *result };
+    let retained = match choice {
+        DivisionChoice::Quotient => IntegerDivisionResult::Quotient(quotient),
+        DivisionChoice::Remainder => IntegerDivisionResult::Remainder(remainder),
+        DivisionChoice::Both => IntegerDivisionResult::Both { quotient, remainder },
+    };
+    unsafe { *result = retained };
+    let inst = unsafe { &mut *instruction }; let origin = OperationOrigin::from_instruction(inst);
+    inst.generated_origin = Some(std::sync::Arc::new(GeneratedOrigin {
+        reason: GenerationReason::IntegerDivisionResultPrune,
+        trigger: Some(GenerationAnchor::IntegerDivisionResultPrune { retained: origin,
+            input_results: original.outputs().map(|(result, _)| result).collect(),
+            output_results: retained.outputs().map(|(result, _)| result).collect() }),
+    }));
+}
+unsafe extern "C" fn collective_rows(collective: *mut TileCollective) -> CollectiveRows {
+    let rows = &mut unsafe { &mut *collective }.results;
+    CollectiveRows {
+        rows: BlockSpan { data: rows.as_mut_ptr().cast(), count: rows.len(), stride: size_of::<(u32, Reg)>() },
+        register_offset: std::mem::offset_of!((u32, Reg), 1),
+    }
+}
+
+unsafe extern "C" fn resize_collective(collective: *mut TileCollective, count: usize) {
+    unsafe { &mut *collective }.results.truncate(count);
+}
+
+const ELIMINATE_HOST: EliminateHost = EliminateHost {
+    ir: crate::ir::dataflow::HOST, storage: instruction_storage, read_block: instruction_span,
+    swap_instructions, discard_prefix, record, prune_division, collective_rows, resize_collective,
+};
+
+unsafe extern "C" fn discard_prefix(code: *mut Vec<Inst>, count: usize) {
+    drop(unsafe { &mut *code }.drain(..count));
+}
+fn eliminate(code: &mut Vec<Inst>, outputs: &[Reg], registers: &[Scalar]) -> Vec<EliminatedOperation> {
+    let mut removed = Vec::new();
+    let mut context = EliminateContext { registers, removed: &mut removed };
+    unsafe { eliminate_values(code, Span::of(outputs), &mut context, ELIMINATE_HOST); }
+    removed
+}
+
 unsafe extern "C" fn stage_eliminate(context: *mut c_void) {
     let stage = &mut unsafe { &mut *context.cast::<StageState<'_>>() }.stage;
-    let removed = eliminate::run(&mut stage.code, &mut BTreeSet::new(), &BTreeSet::new(),
-        &BTreeSet::new(), &BTreeSet::new(), &stage.registers);
+    let removed = eliminate(&mut stage.code, &[], &stage.registers);
     GeneratedOrigin::eliminated_operations(&mut stage.generated_origin, removed);
 }
 unsafe extern "C" fn stage_words(context: *mut c_void) -> u32 {
@@ -477,9 +569,7 @@ unsafe extern "C" fn value_flow(context: *mut c_void) {
 }
 unsafe extern "C" fn value_eliminate(context: *mut c_void) {
     let value = unsafe { &mut *context.cast::<ValueCode>() };
-    let mut needed = value.outputs.iter().copied().map(PrivateSlot::Register).collect();
-    let removed = eliminate::run(&mut value.code, &mut needed, &BTreeSet::new(),
-        &BTreeSet::new(), &BTreeSet::new(), &value.registers);
+    let removed = eliminate(&mut value.code, &value.outputs, &value.registers);
     GeneratedOrigin::eliminated_operations(&mut value.generated_origin, removed);
 }
 unsafe extern "C" fn value_compact(context: *mut c_void) {

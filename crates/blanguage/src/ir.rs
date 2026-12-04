@@ -1253,7 +1253,7 @@ pub(crate) mod rewrite;
 mod tile;
 pub use tile::SharedWord;
 #[cfg(feature = "compiler")]
-pub(crate) use tile::{PRIVATE_LIVE_HOST, PrivateLiveHost, TilePhase};
+pub(crate) use tile::{PrivateSlots, TilePhase};
 #[cfg(feature = "compiler")]
 #[cfg(feature = "compiler")]
 pub(crate) use tile::{PlacedTiles, PrivateSlot, TileKey};

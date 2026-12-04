@@ -1,7 +1,7 @@
 //! 按结构化 IR 活跃性着色；调用跨越值使用 ABI 保留寄存器，溢出槽按干涉复用。
 use super::*;
 use crate::ir::dataflow::{Span, TileLayout};
-use std::{collections::{BTreeMap, BTreeSet, btree_map}, ffi::c_void, ptr};
+use std::{collections::{BTreeMap, btree_map}, ffi::c_void, ptr};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -90,31 +90,74 @@ pub(super) struct Graph {
     pub(super) state: *mut c_void,
     pub(super) needs_r15: bool,
 }
-#[path = "allocation/graph.rs"]
-mod graph;
+#[repr(C)]
+struct GraphHost {
+    ir: crate::ir::dataflow::Host,
+    next_local: unsafe extern "C" fn(*mut c_void) -> Span,
+}
+
+#[repr(C)]
+struct GraphRequest {
+    code: Span,
+    registers: Span,
+    local_slots: usize,
+    locals: *mut c_void,
+    live: *mut PrivateSlots,
+    empty: *const PrivateSlots,
+}
+
+#[repr(C)]
+struct GraphBuilt {
+    state: *mut c_void,
+    uses_r15: u32,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.coloring::graph_create"]
+    fn graph_create(request: &GraphRequest, host: GraphHost) -> GraphBuilt;
+    #[link_name = "bootstrap.coloring::graph_phase_interference"]
+    fn graph_phase_interference(graph: *mut c_void, live: Span);
+    #[link_name = "bootstrap.coloring::graph_inputs"]
+    fn graph_inputs(graph: *mut c_void, inputs: *const Reg, count: usize);
+}
+
+unsafe extern "C" fn next_graph_local(context: *mut c_void) -> Span {
+    let types = unsafe { &mut *context.cast::<btree_map::Values<'_, usize, Ty>>() };
+    types.next().map_or(Span::EMPTY, |ty| Span::field(&ty.components, |component| &component.0))
+}
+
 impl Graph {
-    pub(super) fn function_inputs(&mut self,inputs:&[Reg]) {
-        // Entry values are simultaneous definitions supplied by the native caller.
-        graph::inputs(self, inputs);
+    pub(super) fn function_inputs(&mut self, inputs: &[Reg]) {
+        unsafe { graph_inputs(self.state, inputs.as_ptr(), inputs.len()) }
     }
-    pub fn with_live(
+
+    pub(super) fn with_live(
         code: &[Inst],
         scalars: &[Scalar],
-        locals: &std::collections::BTreeMap<usize, Ty>,
-        mut live: BTreeSet<PrivateSlot>,
+        locals: &BTreeMap<usize, Ty>,
+        mut live: PrivateSlots,
     ) -> Self {
-        let (state, needs_r15) = graph::build(code, scalars, locals, &mut live);
-        Self { state, needs_r15 }
+        let mut types = locals.values();
+        let empty = PrivateSlots::default();
+        let request = GraphRequest {
+            code: Span::slice(code), registers: Span::slice(scalars),
+            local_slots: locals.last_key_value().map_or(0, |(&end, _)| end),
+            locals: ptr::from_mut(&mut types).cast(), live: &mut live, empty: &empty,
+        };
+        let built = unsafe {
+            graph_create(&request, GraphHost { ir: crate::ir::dataflow::HOST, next_local: next_graph_local })
+        };
+        Self { state: built.state, needs_r15: built.uses_r15 != 0 }
     }
 
     pub(super) fn tile_interference(&mut self, phases: &[TilePhase<'_>]) {
         // 前一阶段的出站保存槽属于后一阶段的入口活跃集合。
         for phase in phases {
-            graph::phase_interference(self, &phase.live_in);
+            unsafe { graph_phase_interference(self.state, Span::slice(&phase.live_in)); }
         }
     }
-
 }
+
 impl Drop for Graph {
     fn drop(&mut self) {
         unsafe { graph_release(self.state); }

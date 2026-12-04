@@ -2,7 +2,7 @@
 use super::*;
 use structure::ScalarHost;
 use crate::ir::dataflow::Span;
-use std::{collections::BTreeSet, ffi::c_void};
+use std::ffi::c_void;
 
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,16 +114,15 @@ unsafe extern "C" {
     #[link_name = "bootstrap.ir_dataflow::cpu_range_body"]
     fn cpu_range_body(input: RangeInput, plan: RangePlan, context: *mut c_void,
         host: RangeHost) -> RangeBody;
-    #[link_name = "bootstrap.stage_fusion::private_range_live"]
-    fn private_range_live(code: Span, live: *mut BTreeSet<PrivateSlot>,
-        empty: *const BTreeSet<PrivateSlot>, host: PrivateLiveHost);
+    #[link_name = "bootstrap.private_liveness::private_range_live"]
+    fn private_range_live(code: Span, live: &mut PrivateSlots, ir: crate::ir::dataflow::Host);
 }
 
 struct RangeWriter<'a> {
     registers: &'a mut Vec<Scalar>,
     locals: &'a mut std::collections::BTreeMap<usize, Ty>,
     reduction: &'a CustomReduction,
-    live: &'a mut BTreeSet<PrivateSlot>,
+    live: &'a mut PrivateSlots,
 }
 
 unsafe extern "C" fn range_reg(context: *mut c_void, ty: RangeType, component: usize) -> Reg {
@@ -237,7 +236,7 @@ pub(super) fn emit(
 
     let mut yes = Vec::new();
     let mut no = Vec::new();
-    let mut live = BTreeSet::new();
+    let mut live = PrivateSlots::default();
     let input = RangeInput {
         pass, has_head, head_word: head_word.unwrap_or_default(), counted: u32::from(counted),
         source: r.fields.source, target: r.fields.target, temporary: private,
@@ -263,7 +262,7 @@ pub(super) fn emit(
     let [initialize_end, loop_end] = body.ends;
     unsafe {
         private_range_live(Span::slice(&lowered.code[initialize_end..loop_end]), &mut live,
-            &BTreeSet::new(), PRIVATE_LIVE_HOST);
+            crate::ir::dataflow::HOST);
     }
     let mut graph = allocation::Graph::with_live(&lowered.code, &lowered.registers, &lowered.locals, live);
     let allocation = Allocation::new(&lowered.locals, &mut graph, false);

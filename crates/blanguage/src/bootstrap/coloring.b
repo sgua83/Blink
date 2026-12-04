@@ -2,7 +2,9 @@ module bootstrap.coloring;
 import bootstrap.names;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
+import bootstrap.private_liveness;
 import bootstrap.stage_fusion;
+import bootstrap.proof_facts;
 import bootstrap.x64_instruction;
 import bootstrap.frame_layout;
 import bootstrap.scalar_fold;
@@ -26,7 +28,7 @@ struct ColorNode {
     u64 affinities;
 };
 struct GraphPair {u64 first;u64 second;u64 kind;};
-struct GraphWalk {address rows;u64 count;u64 capacity;};
+struct GraphWalk {address rows;u64 count;u64 capacity;u32 uses_r15;};
 struct GraphData {
     u64 count;
     u64 registers;
@@ -506,25 +508,52 @@ void graph_weight(address graph,u64 id,u64 amount) on cpu {
     address row=node_at(graph,id);
     unsafe_position<ColorNode>(row).weight=graph_saturating_add(unsafe_position<ColorNode>(row).weight,amount);
 }
-extern "C" void graph_live_event(address graph,address live,GraphSpace space,u64 index,u64 ordinal,GraphEvent event,GraphCore core) on cpu
-    requires nonzero(core.visit_set) {
-    u64 id=graph_slot_id(graph,space,index);
-    if(event.kind==0){
-        if((event.skip_present==0 || id!=event.skip) && unsafe_position<ColorPlace>(place_at(unsafe_position<GraphData>(graph).places,id)).width!=0){
-            graph_edge(graph,event.anchor,id);
-        }
-    } else if(event.kind==1){
-        if(unsafe_position<ColorPlace>(place_at(unsafe_position<GraphData>(graph).places,id)).width!=0){
-            core.visit_set(live,ordinal,graph,GraphEvent(id,0u64,0,0));
-        }
-    } else {unsafe_position<ColorNode>(node_at(graph,id)).across_call=1u64;}
+u64 live_graph_slot(address graph,address next) on cpu {
+    TilePrivateKey key=unsafe_position<TilePrivateKey>(next);
+    return graph_slot_id(graph,GraphSpace(u32(u64(key.space))),key.index);
 }
-extern "C" void graph_together(address graph,address live,GraphCore core) on cpu
-    requires nonzero(core.visit_set) {
-    core.visit_set(live,18446744073709551615u64,graph,GraphEvent(0u64,0u64,1,0));
+
+bool graph_slot_colored(address graph,u64 id) on cpu {
+    address places=unsafe_position<GraphData>(graph).places;
+    return unsafe_position<ColorPlace>(place_at(places,id)).width!=0;
 }
+
+void graph_link_live(address graph,address live,u64 anchor,usize limit,u64 skip,bool skip_present) on cpu {
+    FactCursor cursor=live_cursor(live);
+    usize visited=0u64;
+    while(visited<limit){
+        address next=live_next(live,address_of(cursor));
+        if(next==address()){break;}
+        u64 other=live_graph_slot(graph,next);
+        if((!skip_present||other!=skip)&&graph_slot_colored(graph,other)){graph_edge(graph,anchor,other);}
+        visited+=1u64;
+    }
+}
+
+void graph_together(address graph,address live) on cpu {
+    FactCursor cursor=live_cursor(live);
+    usize before=0u64;
+    while(true){
+        address next=live_next(live,address_of(cursor));
+        if(next==address()){return;}
+        u64 id=live_graph_slot(graph,next);
+        if(graph_slot_colored(graph,id)){graph_link_live(graph,live,id,before,0u64,false);}
+        before+=1u64;
+    }
+}
+
+void graph_live_across_call(address graph,address live) on cpu {
+    FactCursor cursor=live_cursor(live);
+    while(true){
+        address next=live_next(live,address_of(cursor));
+        if(next==address()){return;}
+        u64 id=live_graph_slot(graph,next);
+        unsafe_position<ColorNode>(node_at(graph,id)).across_call=1u64;
+    }
+}
+
 u64 graph_phase_slot(address graph, Span live, usize index) on cpu {
-    TilePrivateKey slot = tile_private_at(live, index);
+    TilePrivateKey slot = unsafe_position<TilePrivateKey>(color_offset(live.data,index*u64(live.stride)));
     return graph_slot_id(graph, GraphSpace(u32(u64(slot.space))), slot.index);
 }
 
@@ -559,23 +588,24 @@ extern "C" void graph_inputs(address graph,address inputs,u64 count) on cpu {
         index+=1u64;
     }
 }
-struct GraphDefinition { u64 weight; u64 transfer_dst; u64 transfer_src; u64 bits; u32 transfer; u32 literal; u32 pass; };
-void graph_definition(address graph,address live,GraphSpace space,u64 index,GraphDefinition definition,GraphCore core,LiveHost slots) on cpu
-    requires nonzero(core.visit_set) requires nonzero(slots.change) {
-    if(definition.pass!=0){slots.change(LiveSetAction::RemoveRegister,live,address(),index);return;}
+struct GraphDefinition { u64 weight; u64 transfer_dst; u64 transfer_src; u64 bits; u32 transfer; u32 literal; };
+void graph_definition(address graph,address live,GraphSpace space,u64 index,GraphDefinition definition) on cpu {
     if(space==GraphSpace::Register){record_definition(place_at(unsafe_position<GraphData>(graph).places,index),definition.literal,definition.bits);}
     u64 id=graph_slot_id(graph,space,index);
-    if(unsafe_position<ColorPlace>(place_at(unsafe_position<GraphData>(graph).places,id)).width!=0){
-        GraphEvent event=GraphEvent(id,definition.transfer_src,0,0);
-        if(definition.transfer!=0 && id==definition.transfer_dst){event.skip_present=1;}
-        core.visit_set(live,18446744073709551615u64,graph,event);
+    if(graph_slot_colored(graph,id)){
+        bool skip=definition.transfer!=0&&id==definition.transfer_dst;
+        graph_link_live(graph,live,id,18446744073709551615u64,definition.transfer_src,skip);
     }
     graph_weight(graph,id,definition.weight);
 }
-extern "C" void graph_register_read(address graph,usize index,u64 weight) on cpu {
-    graph_weight(graph,index,weight);
-}
 struct GraphOperand {address graph;address live;u64 weight;};
+
+extern "C" u32 graph_register_operand(address context,usize index) on cpu {
+    let operand=unsafe_position<GraphOperand>(context);
+    graph_weight(operand.graph,index,operand.weight);
+    return live_register(operand.live,index);
+}
+
 Node graph_node_at(Span span, usize index, u32 kind) on cpu {
     return Node(unsafe_address(address_bits(span.data)+u64(index)*u64(span.stride)),kind);
 }
@@ -591,25 +621,29 @@ bool graph_call_uses_r15(Span arguments, Host ir) on cpu requires nonzero(ir.ins
     }
     return false;
 }
-u32 graph_instruction(address graph,View node,Span registers,address live,
-    u64 weight,GraphHost host) on cpu
-    requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect)
-    requires nonzero(host.register_operand) requires nonzero(host.live.change) {
+struct GraphCall { u64 outgoing; u32 uses_r15; };
+struct GraphTransfer { u64 destination; u64 source; u32 present; };
+
+GraphCall graph_call(View node,Host ir) on cpu requires nonzero(ir.inspect) {
     u32 uses_r15=0;
     u64 outgoing=0u64;
     if(node.tag==OP_INVOKE){
-        View call=host.live.ir.inspect(node.left);
-        outgoing=outgoing_bytes(call,host.live.ir);
-        if(graph_call_uses_r15(call.first,host.live.ir)){uses_r15=1;}
+        View call=ir.inspect(node.left);
+        outgoing=outgoing_bytes(call,ir);
+        if(graph_call_uses_r15(call.first,ir)){uses_r15=1;}
     } else if(node.tag==OP_POSITION_ADDRESS){
-        if(graph_indexed_reference(node.left,host.live.ir)){uses_r15=1;}
+        if(graph_indexed_reference(node.left,ir)){uses_r15=1;}
     } else if(node.tag==OP_TEXTURE_BINDING_ADDRESS || (node.tag>=OP_TEXTURE_SIZE && node.tag<=OP_TEXTURE_FETCH) ||
         node.tag==OP_VIEW_LOAD || node.tag==OP_LOAD_INDEXED || node.tag==OP_STORE_INDEXED || node.tag==OP_ATOMIC){
         uses_r15=1;
     } else if(node.tag==OP_PRINT){outgoing=32u64;}
     else if(node.tag==OP_MATH){outgoing=scalar_math_outgoing(ScalarMathOperation(u32(node.b)));}
 
+    return GraphCall(outgoing,uses_r15);
+}
+
+GraphTransfer graph_affinity(address graph,View node,Span registers,u64 outgoing,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     u32 transfer=0;
     u64 destination=node.a;
     u64 source=node.b;
@@ -629,7 +663,7 @@ u32 graph_instruction(address graph,View node,Span registers,address live,
         else if(node.tag==OP_BINARY){
             preferred=1;
             if(node.left.kind==N_COMPARISON){
-                u32 comparison=host.live.ir.inspect(node.left).tag;
+                u32 comparison=ir.inspect(node.left).tag;
                 address places=unsafe_position<GraphData>(graph).places;
                 bool floating=unsafe_position<ColorPlace>(place_at(places,node.b)).floating!=0;
                 bool reverse=floating ? (comparison==COMPARE_GREATER || comparison==COMPARE_GREATER_EQUAL) :
@@ -641,43 +675,68 @@ u32 graph_instruction(address graph,View node,Span registers,address live,
             preferred_source=unsafe_position<usize>(node.first.data);
         }
     }
-    if(preferred!=0){
-        graph_pair(graph,preferred_destination,preferred_source,AFFINITY);
+    if(preferred!=0){graph_pair(graph,preferred_destination,preferred_source,AFFINITY);}
+    return GraphTransfer(destination,source,transfer);
+}
+
+void graph_remove_definitions(address live,Results results) on cpu {
+    Results cursor=results;
+    Word next=next_result(cursor);
+    while(next.present!=0){
+        live_remove(live,TilePrivateKey(TilePrivateSpace::Register,next.value));
+        next=next_result(cursor);
     }
-    u32 literal=node.tag==OP_CONSTANT ? 1 : 0;
-    GraphDefinition definition=GraphDefinition(weight,destination,source,u64(node.b),transfer,literal,0);
+}
+
+void graph_outputs(address graph,View node,address live,GraphDefinition definition,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     if(node.tag==OP_STORE_LOCAL){
-        graph_definition(graph,live,GraphSpace::Local,node.a,definition,host.core,host.live);
-        host.live.change(LiveSetAction::RemoveLocal,live,address(),node.a);
-    }else{
-        Results results=view_results(node,host.live.ir);
-        for(pass in 0..2){
-            definition.pass=u32(pass);
-            Results cursor=results;
-            Word next=next_result(cursor);
-            while(next.present!=0){
-                graph_definition(graph,live,GraphSpace::Register,next.value,definition,host.core,host.live);
-                next=next_result(cursor);
-            }
-        }
+        graph_definition(graph,live,GraphSpace::Local,node.a,definition);
+        live_remove(live,TilePrivateKey(TilePrivateSpace::Local,node.a));
+        return;
     }
-    if(node.tag==OP_INVOKE || outgoing!=0u64){
-        if(outgoing>unsafe_position<GraphData>(graph).outgoing){
-            unsafe_position<GraphData>(graph).outgoing=outgoing;
-        }
-        host.core.visit_set(live,18446744073709551615u64,graph,GraphEvent(0u64,0u64,2,0));
+    Results results=view_results(node,ir);
+    Results cursor=results;
+    Word next=next_result(cursor);
+    while(next.present!=0){
+        graph_definition(graph,live,GraphSpace::Register,next.value,definition);
+        next=next_result(cursor);
     }
+    graph_remove_definitions(live,results);
+}
+
+void graph_inputs_at_instruction(address graph,View node,address live,u64 weight,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     GraphOperand operand=GraphOperand(graph,live,weight);
-    visit_instruction(node,host.live.ir,address_of(operand),host.register_operand);
-    Locals local_reads=view_locals(node,0,host.live.ir);
-    Word next=next_local(local_reads,host.live.ir);
+    visit_instruction(node,ir,address_of(operand),c_function(graph_register_operand));
+    Locals local_reads=view_locals(node,0,ir);
+    Word next=next_local(local_reads,ir);
     while(next.present!=0){
         graph_weight(graph,graph_slot_id(graph,GraphSpace::Local,next.value),weight);
-        host.live.change(LiveSetAction::InsertLocal,live,address(),next.value);
-        next=next_local(local_reads,host.live.ir);
+        private_slots_insert(live,TilePrivateKey(TilePrivateSpace::Local,next.value));
+        next=next_local(local_reads,ir);
     }
-    return uses_r15;
 }
+
+void graph_call_allocation(address graph,address live,u64 outgoing) on cpu {
+    if(outgoing>unsafe_position<GraphData>(graph).outgoing){
+        unsafe_position<GraphData>(graph).outgoing=outgoing;
+    }
+    graph_live_across_call(graph,live);
+}
+
+u32 graph_instruction(address graph,View node,Span registers,address live,u64 weight,Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    GraphCall call=graph_call(node,ir);
+    GraphTransfer transfer=graph_affinity(graph,node,registers,call.outgoing,ir);
+    u32 literal=node.tag==OP_CONSTANT ? 1 : 0;
+    GraphDefinition definition=GraphDefinition(weight,transfer.destination,transfer.source,u64(node.b),transfer.present,literal);
+    graph_outputs(graph,node,live,definition,ir);
+    if(node.tag==OP_INVOKE||call.outgoing!=0u64){graph_call_allocation(graph,live,call.outgoing);}
+    graph_inputs_at_instruction(graph,node,live,weight,ir);
+    return call.uses_r15;
+}
+
 struct WalkBlock {Span code;address live;address breaks;address continues;address exits;u64 weight;};
 struct WalkJoin {address live;address yes;u64 test;u64 weight;};
 struct WalkCondition {WalkBlock block;address before;address header;u64 test;};
@@ -714,115 +773,112 @@ void save_walk_tail(address work,WalkBlock block,u64 remaining) on cpu {
         push_walk(work,GraphWork::Block(WalkBlock(tail,block.live,block.breaks,block.continues,block.exits,block.weight)));
     }
 }
-void walk_branch(address work,View node,WalkBlock block,GraphHost host) on cpu requires nonzero(host.live.clone_set) {
-    address yes=host.live.clone_set(block.live);
+void walk_branch(address work,View node,WalkBlock block) on cpu {
+    address yes=live_clone(block.live);
     push_walk(work,GraphWork::Join(WalkJoin(block.live,yes,node.a,block.weight)));
     push_walk(work,GraphWork::Block(WalkBlock(node.second,block.live,block.breaks,block.continues,block.exits,block.weight)));
     push_walk(work,GraphWork::Block(WalkBlock(node.first,yes,block.breaks,block.continues,block.exits,block.weight)));
 }
-void walk_loop(address work,View node,WalkBlock block,address empty,GraphHost host) on cpu
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.live.insert_register)
-    requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change) {
-    address header=private_loop(node.first,node.a,node.second,block.live,block.breaks,block.continues,block.exits,empty,host.live);
-    address before=host.live.clone_set(header);
+void walk_loop(address work,View node,WalkBlock block,address empty,Host ir) on cpu
+    requires nonzero(ir.inspect) 
+    {
+    address header=private_loop(node.first,node.a,node.second,block.live,block.breaks,block.continues,block.exits,empty,ir);
+    address before=live_clone(header);
     u64 weight=graph_nested_weight(block.weight);
     WalkBlock condition=WalkBlock(node.first,block.live,block.breaks,block.continues,block.exits,weight);
     push_walk(work,GraphWork::Condition(WalkCondition(condition,before,header,node.a)));
     push_walk(work,GraphWork::Block(WalkBlock(node.second,before,block.live,header,block.exits,weight)));
 }
-void walk_scope(address work,View node,WalkBlock block,GraphHost host) on cpu requires nonzero(host.live.clone_set) {
-    address before=host.live.clone_set(block.live);
+void walk_scope(address work,View node,WalkBlock block) on cpu {
+    address before=live_clone(block.live);
     push_walk(work,GraphWork::Replace(WalkReplace(block.live,before,address())));
     push_walk(work,GraphWork::Block(WalkBlock(node.first,before,block.breaks,block.continues,block.live,block.weight)));
 }
-void walk_join(address graph,WalkJoin join,GraphHost host) on cpu
-    requires nonzero(host.live.change) requires nonzero(host.live.drop_set) requires nonzero(host.live.insert_register) {
-    host.live.change(LiveSetAction::DrainUnion,join.live,join.yes,0u64);
-    host.live.drop_set(join.yes);
-    host.live.insert_register(join.live,join.test);
+void walk_join(address graph,WalkJoin join) on cpu
+    {
+    live_drain(join.live,join.yes);
+    live_drop(join.yes);
+    live_register(join.live,join.test);
     graph_weight(graph,join.test,join.weight);
 }
-void walk_condition(address graph,address work,WalkCondition condition,GraphHost host) on cpu
-    requires nonzero(host.live.change) requires nonzero(host.live.insert_register) {
+void walk_condition(address graph,address work,WalkCondition condition) on cpu
+    {
     WalkBlock block=condition.block;
-    host.live.change(LiveSetAction::DrainUnion,condition.before,block.live,0u64);
-    host.live.insert_register(condition.before,condition.test);
+    live_drain(condition.before,block.live);
+    live_register(condition.before,condition.test);
     graph_weight(graph,condition.test,block.weight);
     push_walk(work,GraphWork::Replace(WalkReplace(block.live,condition.before,condition.header)));
     push_walk(work,GraphWork::Block(WalkBlock(block.code,condition.before,block.breaks,block.continues,block.exits,block.weight)));
 }
-void walk_replace(WalkReplace replace,GraphHost host) on cpu
-    requires nonzero(host.live.change) requires nonzero(host.live.drop_set) {
-    host.live.change(LiveSetAction::Swap,replace.live,replace.before,0u64);
-    host.live.drop_set(replace.before);
-    if(replace.header!=address()){host.live.drop_set(replace.header);}
+void walk_replace(WalkReplace replace) on cpu
+    {
+    live_swap(replace.live,replace.before);
+    live_drop(replace.before);
+    if(replace.header!=address()){live_drop(replace.header);}
 }
-u32 walk_block(address graph,address work,WalkBlock block,Span registers,address empty,GraphHost host) on cpu
-    requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect)
-    requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
-    requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
-    u32 uses_r15=0;
-    u64 remaining=block.code.count;
-    while(remaining!=0u64){
-        remaining-=1u64;
-        Node instruction=graph_node_at(block.code,remaining,N_INSTRUCTION);
-        View node=host.live.ir.inspect(instruction);
-        if(node.tag==OP_BRANCH){
-            save_walk_tail(work,block,remaining);
-            walk_branch(work,node,block,host);
-            return uses_r15;
-        }
-        if(node.tag==OP_LOOP_VALUE){
-            save_walk_tail(work,block,remaining);
-            walk_loop(work,node,block,empty,host);
-            return uses_r15;
-        }
-        if(node.tag==OP_SCOPE){
-            save_walk_tail(work,block,remaining);
-            walk_scope(work,node,block,host);
-            return uses_r15;
-        }
-        if(node.tag==OP_RAISE){
-            host.live.change(LiveSetAction::Clear,block.live,address(),0u64);
-            host.live.insert_register(block.live,node.a);
-            graph_weight(graph,node.a,block.weight);
-        }else if(node.tag==OP_EXIT_VALUE){host.live.change(LiveSetAction::Copy,block.live,block.exits,0u64);}
-        else if(node.tag==OP_BREAK_VALUE){host.live.change(LiveSetAction::Copy,block.live,block.breaks,0u64);}
-        else if(node.tag==OP_CONTINUE_VALUE){host.live.change(LiveSetAction::Copy,block.live,block.continues,0u64);}
-        else{uses_r15|=graph_instruction(graph,node,registers,block.live,block.weight,host);}
-    }
-    return uses_r15;
+bool graph_control(u32 tag) on cpu { return tag==OP_BRANCH||tag==OP_LOOP_VALUE||tag==OP_SCOPE; }
+
+void schedule_graph_control(address work,View node,WalkBlock block,address empty,Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    if(node.tag==OP_BRANCH){walk_branch(work,node,block);}
+    else if(node.tag==OP_LOOP_VALUE){walk_loop(work,node,block,empty,ir);}
+    else{walk_scope(work,node,block);}
 }
-u32 walk_step(address graph,address work,GraphWork step,Span registers,address empty,GraphHost host) on cpu
-    requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect)
-    requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
-    requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
-    match(step){
-        GraphWork::Block(block){return walk_block(graph,work,block,registers,empty,host);}
-        GraphWork::Join(join){walk_join(graph,join,host);}
-        GraphWork::Condition(condition){walk_condition(graph,work,condition,host);}
-        GraphWork::Replace(replace){walk_replace(replace,host);}
-    }
+
+u32 walk_graph_instruction(address graph,WalkBlock block,View node,Span registers,Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    if(node.tag==OP_RAISE){
+        private_slots_clear(block.live);
+        live_register(block.live,node.a);
+        graph_weight(graph,node.a,block.weight);
+    }else if(node.tag==OP_EXIT_VALUE){live_assign(block.live,block.exits);}
+    else if(node.tag==OP_BREAK_VALUE){live_assign(block.live,block.breaks);}
+    else if(node.tag==OP_CONTINUE_VALUE){live_assign(block.live,block.continues);}
+    else{return graph_instruction(graph,node,registers,block.live,block.weight,ir);}
     return 0;
 }
-u32 walk_graph(address graph,GraphRequest input,GraphHost host) on cpu
-    requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect)
-    requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
-    requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
+
+u32 walk_block(address graph,address work,WalkBlock block,Span registers,address empty,Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    if(block.code.count==0u64){return 0;}
+    u64 remaining=block.code.count-1u64;
+    View node=ir.inspect(graph_node_at(block.code,remaining,N_INSTRUCTION));
+    save_walk_tail(work,block,remaining);
+    if(graph_control(node.tag)){
+        schedule_graph_control(work,node,block,empty,ir);
+        return 0;
+    }
+    return walk_graph_instruction(graph,block,node,registers,ir);
+}
+
+void advance_graph(address graph,address work,Span registers,address empty,Host ir) on cpu
+    requires nonzero(ir.inspect) {
+    GraphWork step=pop_walk(work);
+    match(step){
+        GraphWork::Block(block){
+            u32 uses=walk_block(graph,work,block,registers,empty,ir);
+            unsafe_position<GraphWalk>(work).uses_r15|=uses;
+        }
+        GraphWork::Join(join){walk_join(graph,join);}
+        GraphWork::Condition(condition){walk_condition(graph,work,condition);}
+        GraphWork::Replace(replace){walk_replace(replace);}
+    }
+}
+
+u32 walk_graph(address graph,GraphRequest input,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     address work=color_offset(graph,size_of<GraphData>());
     WalkBlock root=WalkBlock(input.code,input.live,input.empty,input.empty,input.empty,1u64);
-    u32 uses_r15=walk_block(graph,work,root,input.registers,input.empty,host);
+    if(input.code.count!=0u64){push_walk(work,GraphWork::Block(root));}
     while(unsafe_position<GraphWalk>(work).count!=0u64){
-        GraphWork step=pop_walk(work);
-        uses_r15|=walk_step(graph,work,step,input.registers,input.empty,host);
+        advance_graph(graph,work,input.registers,input.empty,ir);
     }
-    release_graph_memory(unsafe_position<GraphWalk>(work).rows);
-    unsafe_position<GraphWalk>(work)=GraphWalk(address(),0u64,0u64);
-    return uses_r15;
+    GraphWalk result=unsafe_position<GraphWalk>(work);
+    release_graph_memory(result.rows);
+    unsafe_position<GraphWalk>(work)=GraphWalk(address(),0u64,0u64,0);
+    return result.uses_r15;
 }
+
 ScalarEncoding graph_scalar(Span scalars,usize index) on cpu {
     return scalar_encoding(u32(unsafe_position<u8>(color_offset(scalars.data,index*u64(scalars.stride)))));
 }
@@ -852,7 +908,7 @@ extern "C" void mark_private(address graph, usize begin, usize end) on cpu {
 }
 
 void initialize_scalar_places(address graph,GraphRequest input,GraphHost host) on cpu
-    requires nonzero(host.next_local) requires nonzero(host.live.ir.inspect) {
+    requires nonzero(host.next_local) requires nonzero(host.ir.inspect) {
     address places=unsafe_position<GraphData>(graph).places;
     u32 widths=0;
     usize first=initialize_scalar_span(places,0u64,input.registers,widths);
@@ -863,19 +919,17 @@ void initialize_scalar_places(address graph,GraphRequest input,GraphHost host) o
     }
     // Keep logical widths before marking addressable places.
     unsafe_position<GraphData>(graph).scalar_widths=widths;
-    private_spans(input.code,host.live.ir,graph,c_function(mark_private));
+    private_spans(input.code,host.ir,graph,c_function(mark_private));
 }
 
 extern "C" GraphBuilt graph_create(address request,GraphHost host) on cpu
-    requires nonzero(host.core.visit_set)
-    requires nonzero(host.live.ir.inspect)
+    requires nonzero(host.ir.inspect)
     requires nonzero(host.next_local)
-    requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set) requires nonzero(host.live.change)
-    requires nonzero(host.live.insert_register) requires nonzero(host.register_operand) {
+     {
     GraphRequest input=unsafe_position<GraphRequest>(request);
     address graph=graph_storage(input.registers.count+input.local_slots,input.registers.count);
     initialize_scalar_places(graph,input,host);
-    graph_together(graph,input.live,host.core);
-    u32 uses_r15=walk_graph(graph,input,host);
+    graph_together(graph,input.live);
+    u32 uses_r15=walk_graph(graph,input,host.ir);
     return GraphBuilt(graph,uses_r15);
 }

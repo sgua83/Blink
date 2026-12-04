@@ -2,6 +2,7 @@ module bootstrap.stage_fusion;
 import bootstrap.ir_dataflow;
 import codec.ir_dataflow;
 import codec.type_layout;
+import bootstrap.proof_facts;
 
 struct BindingSpan {
     address data;
@@ -70,67 +71,12 @@ extern "C" GuaranteeCounts retain_stage_guarantees(address writes, GuaranteeCoun
 
 struct LocalValue { u64 slot; u64 value; };
 
-// The original IR and PrivateSlot sets stay in their native owning containers.
-// Every borrowed block and temporary clone ends with this synchronous query.
-enum LiveSetAction:u32 { Copy=0; Union=1; RemoveRegister=2; InsertLocal=3; RemoveLocal=4; Swap=5; DrainUnion=6; Clear=7; };
-struct LiveHost {
-    Host ir;
-    cfn<u32,address,usize> insert_register;
-    cfn<address,address> clone_set;
-    cfn<void,address> drop_set;
-    cfn<void,LiveSetAction,address,address,u64> change;
-};
-
-// Add the scheduled collection loop's entry needs to its already-retained slots.
-extern "C" void private_range_live(Span code, address live, address empty, LiveHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.insert_register)
-    requires nonzero(host.clone_set) requires nonzero(host.drop_set) requires nonzero(host.change);
-// Transfer the original computed loop-header set to the caller for mutation or release.
-extern "C" address private_loop(Span condition, u64 test, Span body,
-    address after, address break_live, address continue_live, address exit_live,
-    address empty, LiveHost host) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.insert_register)
-    requires nonzero(host.clone_set) requires nonzero(host.drop_set) requires nonzero(host.change);
-// Emit borrowed code ranges and the original slot sets from the last phase to the first.
-// The ordered phase rows borrow Rust's original PrivateSlot tag and index.
 enum TilePrivateSpace:u64 { Register=0u64; Local=1u64; };
 struct TilePrivateKey { TilePrivateSpace space; usize index; };
-TilePrivateKey tile_private_at(Span slots, usize index) on cpu;
+TilePrivateKey tile_private_at(Span slots,usize index) on cpu;
 
-extern "C" void private_tile_phases(Span code, address live, address empty, LiveHost host,
-    address context, cfn<void,address,u64,u64,address> emit, cfn<void,address,address> save) on cpu
-    requires nonzero(host.ir.inspect) requires nonzero(host.insert_register)
-    requires nonzero(host.clone_set) requires nonzero(host.drop_set) requires nonzero(host.change)
-    requires nonzero(emit) requires nonzero(save);
 
-enum DceRemovalKind:u32 { Values=0; Division=1; DirectWrite=2; IndexedWrite=3; };
-enum DceDivisionChoice:u32 { Quotient=1; Remainder=2; Both=3; };
 struct InstructionStorage { address first_code; address second_code; address payload; address input; };
-struct DceResults { u32 present; u32 needed; };
-struct DceRemoval { DceRemovalKind kind; u64 value; u64 index; u64 length; u64 word; };
-struct DceHost {
-    LiveHost live;
-    cfn<InstructionStorage,address> storage;
-    cfn<Span,address> read_block;
-    cfn<u32,address,u32,u64> contains;
-    cfn<void,address,address> swap_instructions;
-    cfn<void,address,u64> discard_prefix;
-    cfn<void,address,address,DceRemoval> record;
-    cfn<void,address,address,DceDivisionChoice,u64,u64> prune_division;
-    cfn<void,address,address> prune_collective;
-};
-
-// The IR owner enumerates actual results and moves retained instructions.
-// B owns every elimination and propagation decision during that borrow.
-extern "C" void eliminate_code(address block,address needed,
-    address break_live,address continue_live,address exit_live,address empty,
-    address context,DceHost host) on cpu
-    requires nonzero(host.live.ir.inspect) requires nonzero(host.storage) requires nonzero(host.read_block)
-    requires nonzero(host.contains) requires nonzero(host.live.change)
-    requires nonzero(host.live.clone_set) requires nonzero(host.live.drop_set)
-    requires nonzero(host.swap_instructions) requires nonzero(host.discard_prefix)
-    requires nonzero(host.live.insert_register) requires nonzero(host.record)
-    requires nonzero(host.prune_division) requires nonzero(host.prune_collective);
 
 enum VfRegMap:u32 { Aliases=0; Locals=1; };
 enum VfDivisionChoice:u32 { Quotient=1; Remainder=2; Both=3; };

@@ -3,11 +3,6 @@ use super::*;
 use std::{ffi::c_void, mem::MaybeUninit};
 #[cfg(feature = "compiler")]
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "compiler")]
-mod private_live;
-#[cfg(feature = "compiler")]
-pub(crate) use private_live::{HOST as PRIVATE_LIVE_HOST, Host as PrivateLiveHost};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SharedWord {
     Input { binding: usize, word: u32 },
@@ -106,9 +101,89 @@ pub(crate) struct TilePhase<'a> {
     pub saved: Vec<PrivateSlot>,
 }
 #[cfg(feature = "compiler")]
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct PrivateSlots {
+    records: *mut c_void,
+    root: usize,
+    count: usize,
+    capacity: usize,
+}
+
+#[cfg(feature = "compiler")]
+unsafe extern "C" {
+    #[link_name = "bootstrap.private_liveness::private_slots_insert"]
+    fn insert_private_slot(slots: &mut PrivateSlots, key: PrivateSlot);
+    #[link_name = "bootstrap.private_liveness::private_slots_clear"]
+    fn clear_private_slots(slots: &mut PrivateSlots);
+    #[link_name = "bootstrap.private_liveness::private_slots_write"]
+    fn write_private_slots(slots: &PrivateSlots, output: *mut PrivateSlot);
+    #[link_name = "bootstrap.private_liveness::private_tile_phases"]
+    fn private_tile_phases(code: dataflow::Span, ir: dataflow::Host, context: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, usize, usize, &PrivateSlots),
+        save: unsafe extern "C" fn(*mut c_void, &PrivateSlots));
+}
+
+#[cfg(feature = "compiler")]
+impl PrivateSlots {
+    pub(crate) fn insert(&mut self, slot: PrivateSlot) {
+        unsafe { insert_private_slot(self, slot) }
+    }
+
+    fn snapshot(&self) -> Vec<PrivateSlot> {
+        let mut output = Vec::with_capacity(self.count);
+        unsafe {
+            write_private_slots(self, output.as_mut_ptr());
+            output.set_len(self.count);
+        }
+        output
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl FromIterator<PrivateSlot> for PrivateSlots {
+    fn from_iter<T: IntoIterator<Item = PrivateSlot>>(source: T) -> Self {
+        let mut slots = Self::default();
+        for slot in source { slots.insert(slot); }
+        slots
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl Drop for PrivateSlots {
+    fn drop(&mut self) { unsafe { clear_private_slots(self) } }
+}
+
+#[cfg(feature = "compiler")]
 impl<'a> TilePhase<'a> {
     pub(crate) fn from_code(code: &'a [Inst]) -> Vec<Self> {
-        private_live::tile_phases(code)
+        struct Phases<'a> {
+            code: &'a [Inst],
+            phases: Vec<TilePhase<'a>>,
+            saved: Vec<PrivateSlot>,
+        }
+
+        unsafe extern "C" fn emit(context: *mut c_void, begin: usize, end: usize, live: &PrivateSlots) {
+            let output = unsafe { &mut *context.cast::<Phases<'_>>() };
+            output.phases.push(TilePhase {
+                code: &output.code[begin..end],
+                step: output.code.get(end),
+                live_in: live.snapshot(),
+                saved: std::mem::take(&mut output.saved),
+            });
+        }
+
+        unsafe extern "C" fn save(context: *mut c_void, live: &PrivateSlots) {
+            unsafe { &mut *context.cast::<Phases<'_>>() }.saved = live.snapshot();
+        }
+
+        let mut output = Phases { code, phases: Vec::new(), saved: Vec::new() };
+        unsafe {
+            private_tile_phases(dataflow::Span::slice(code), dataflow::HOST,
+                std::ptr::from_mut(&mut output).cast(), emit, save);
+        }
+        output.phases.reverse();
+        output.phases
     }
 }
 
