@@ -237,31 +237,14 @@ impl Builder<'_>{
         }
         Ok(())
     }
-    fn task_source_controls<'a>(&'a self, active: &[(&view::Source, bounds::Clause)]) -> BTreeMap<Reg, Cow<'a, Value>> {
-        let task_sources=active.iter().filter_map(|(_,when)|when.task_controls().map(|controls|(when,controls)))
-            .collect::<Vec<_>>();
-        let task_controls=task_sources.first().map(|(_,controls)|controls.keys().copied()
-            .filter(|reg|task_sources.iter().all(|(_,controls)|controls.contains_key(reg)))
-            .collect::<Vec<_>>()).unwrap_or_default();
-        let mut decisions=self.env.values().filter_map(|binding|match binding {
-            Binding::Value(value) if value.ty==Ty::scalar(Scalar::Bool)=>Some((value.regs[0], Cow::Borrowed(value))),
-            _=>None,
-        }).collect::<BTreeMap<_,_>>();
-        for reg in task_controls {
-            let mut cases=std::array::from_fn(|_|bounds::Clause::impossible());
-            for (when,controls) in &task_sources {
-                let index=usize::from(controls[&reg]);
-                cases[index]=bounds::Clause::either(&cases[index],when);
-            }
-            let [no,yes]=cases;
-            let proof=bounds::Proof::condition(bounds::Condition::paths(yes,no));
-            decisions.insert(reg, Cow::Owned(Value {
-                ty:Ty::scalar(Scalar::Bool),regs:vec![reg],proof,
-                literal:false,uniform:false,constant:None,
-            }));
-        }
-        decisions
+    fn task_source_controls<'a>(&'a self, active: &[(&view::Source, bounds::Clause)]) -> Vec<Cow<'a, Value>> {
+        let values = self.env.values().filter_map(|binding| match binding {
+            Binding::Value(value) if value.ty == Ty::scalar(Scalar::Bool) => Some(value),
+            _ => None,
+        });
+        task_control_values(active, values)
     }
+
     pub(super) fn task_source_presence(
         &self, source: &view::Source, active: &[(&view::Source, bounds::Clause)],
     ) -> Option<Presence> {
@@ -375,7 +358,75 @@ unsafe extern "C" {
 }
 
 type Address = *mut c_void;
-type SourceControls<'a> = std::collections::btree_map::IntoValues<Reg, Cow<'a, Value>>;
+type SourceControls<'a> = std::vec::IntoIter<Cow<'a, Value>>;
+
+#[repr(C)]
+struct TaskControlValue {
+    register: Reg,
+    value: *const Value,
+}
+
+#[repr(C)]
+struct TaskControlHost {
+    environment: unsafe extern "C" fn(Address) -> TaskControlValue,
+    required: unsafe extern "C" fn(Address, usize) -> *const c_void,
+    add_case: unsafe extern "C" fn(Address, usize, u32),
+    append: unsafe extern "C" fn(Address, TaskControlValue),
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_presence::task_source_controls"]
+    fn b_task_source_controls(sources: usize, context: Address, host: TaskControlHost);
+}
+
+fn task_control_values<'a, I>(active: &[(&view::Source, bounds::Clause)], values: I) -> Vec<Cow<'a, Value>>
+where I: Iterator<Item = &'a Value> {
+    struct Controls<'a, 'b, I> {
+        active: &'b [(&'b view::Source, bounds::Clause)],
+        values: I,
+        required: bounds::TaskControlFacts,
+        paths: [bounds::Clause; 2],
+        results: Vec<Cow<'a, Value>>,
+    }
+
+    unsafe extern "C" fn environment<'a, I: Iterator<Item = &'a Value>>(context: Address) -> TaskControlValue {
+        let state = unsafe { &mut *context.cast::<Controls<'a, '_, I>>() };
+        match state.values.next() {
+            Some(value) => TaskControlValue { register: value.regs[0], value },
+            None => TaskControlValue { register: 0, value: ptr::null() },
+        }
+    }
+
+    unsafe extern "C" fn required<I>(context: Address, index: usize) -> *const c_void {
+        let state = unsafe { &mut *context.cast::<Controls<'_, '_, I>>() };
+        state.required.required(&state.active[index].1)
+    }
+
+    unsafe extern "C" fn add_case<I>(context: Address, index: usize, truth: u32) {
+        let state = unsafe { &mut *context.cast::<Controls<'_, '_, I>>() };
+        let path = &mut state.paths[truth as usize];
+        *path = bounds::Clause::either(path, &state.active[index].1);
+    }
+
+    unsafe extern "C" fn append<I>(context: Address, control: TaskControlValue) {
+        let state = unsafe { &mut *context.cast::<Controls<'_, '_, I>>() };
+        if let Some(value) = unsafe { control.value.as_ref() } {
+            state.results.push(Cow::Borrowed(value));
+        } else {
+            let [no, yes] = std::mem::replace(&mut state.paths, std::array::from_fn(|_| bounds::Clause::impossible()));
+            let proof = bounds::Proof::condition(bounds::Condition::paths(yes, no));
+            state.results.push(Cow::Owned(Value { ty: Ty::scalar(Scalar::Bool), regs: vec![control.register],
+                proof, literal: false, uniform: false, constant: None }));
+        }
+    }
+
+    let mut state = Controls { active, values, required: bounds::TaskControlFacts::default(),
+        paths: std::array::from_fn(|_| bounds::Clause::impossible()), results: Vec::new() };
+    let host = TaskControlHost { environment: environment::<I>, required: required::<I>,
+        add_case: add_case::<I>, append: append::<I> };
+    unsafe { b_task_source_controls(active.len(), ptr::from_mut(&mut state).cast(), host) };
+    state.results
+}
 
 struct TaskSourceSearch<'a, 'world> {
     builder: &'a Builder<'world>,
@@ -427,7 +478,7 @@ unsafe extern "C" fn source_matches(input: Address, index: usize) -> u32 {
 unsafe extern "C" fn next_control(input: Address) -> *const c_void {
     let search = unsafe { &mut *input.cast::<TaskSourceSearch<'_, '_>>() };
     let controls = search.controls.get_or_insert_with(||
-        search.builder.task_source_controls(search.active).into_values());
+        search.builder.task_source_controls(search.active).into_iter());
     search.current = controls.next();
     search.current.as_deref().map_or(ptr::null(), |value| ptr::from_ref(value).cast())
 }

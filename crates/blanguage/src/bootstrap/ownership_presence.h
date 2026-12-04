@@ -301,3 +301,15 @@ extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranc
     requires nonzero(host.partition)
     requires nonzero(host.truth)
     requires nonzero(host.merge);
+
+struct TaskControlValue { u64 register; address value; };
+struct TaskControlHost {
+    cfn<TaskControlValue,address> environment;
+    cfn<address,address,u64> required;
+    cfn<void,address,u64,u32> add_case;
+    cfn<void,address,TaskControlValue> append;
+};
+// The required fact tree is borrowed until the next source query.
+extern "C" void task_source_controls(u64 sources,address context,TaskControlHost host) on cpu
+    requires nonzero(host.environment) requires nonzero(host.required)
+    requires nonzero(host.add_case) requires nonzero(host.append);

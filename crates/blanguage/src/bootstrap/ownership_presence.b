@@ -984,3 +984,82 @@ extern "C" TaskSplit task_source_split(u64 count,address control,TaskSourceBranc
     host.merge(output,control,branches.yes_result,branches.no_result);
     return TaskSplit::Selected;
 }
+
+const u64 TASK_ENVIRONMENT_CONTROL=0xffffffffffffffffu64;
+struct TaskControlRow { u64 register; u64 source; u32 truth; address value; };
+struct TaskControlCell { OrderedNode node; TaskControlRow row; };
+
+extern "C" i32 order_task_controls(address left,address right) on cpu {
+    let a=unsafe_position<TaskControlRow>(left);
+    let b=unsafe_position<TaskControlRow>(right);
+    if(a.register!=b.register) { return a.register<b.register ? i32(-1) : i32(1); }
+    return a.source==b.source ? i32(0) : a.source<b.source ? i32(-1) : i32(1);
+}
+
+void add_task_control(address rows,u64 stride,TaskControlRow row) on cpu requires nonzero(stride) {
+    let found=ordered_tree_seek(rows,stride,address_of(row),c_function(order_task_controls));
+    let slot=found.entry==address()
+        ? ordered_tree_insert_slot(rows,stride,found.parent,found.order) : found.entry;
+    unsafe_position<TaskControlRow>(slot)=row;
+}
+
+extern "C" void task_source_controls(u64 sources,address context,TaskControlHost host) on cpu
+    requires nonzero(host.environment) requires nonzero(host.required)
+    requires nonzero(host.add_case) requires nonzero(host.append) {
+    OrderedTree controls=OrderedTree(address(),0u64,0u64,0u64);
+    let rows=address_of(controls);
+    let stride=size_of<TaskControlCell>();
+    while(true) {
+        let value=host.environment(context);
+        if(value.value==address()) { break; }
+        add_task_control(rows,stride,TaskControlRow(value.register,TASK_ENVIRONMENT_CONTROL,0,value.value));
+    }
+    u64 valid=0u64;
+    u64 source=0u64;
+    while(source<sources) {
+        let required=host.required(context,source);
+        if(required!=address()) {
+            valid+=1u64;
+            FactCursor facts=fact_tree_kind_range(required,u32(FactKind::Boolean),u32(FactKind::Boolean));
+            address item=fact_tree_next(required,address_of(facts),0);
+            while(item!=address()) {
+                let fact=inspect_fact(item);
+                let identity=capture_key_identity(fact.first);
+                if(identity.kind==IdentityKind::TaskControl) {
+                    add_task_control(rows,stride,TaskControlRow(identity.first,source,fact.flag,address()));
+                }
+                item=fact_tree_next(required,address_of(facts),0);
+            }
+        }
+        source+=1u64;
+    }
+    FactCursor cursor=ordered_tree_cursor(rows,stride);
+    address entry=ordered_tree_step(rows,stride,address_of(cursor),0);
+    while(entry!=address()) {
+        let register=unsafe_position<TaskControlRow>(entry).register;
+        address begin=entry;
+        FactCursor cases=cursor;
+        u64 votes=0u64;
+        address value=address();
+        while(entry!=address()) {
+            let row=unsafe_position<TaskControlRow>(entry);
+            if(row.register!=register) { break; }
+            if(row.source==TASK_ENVIRONMENT_CONTROL) { value=row.value; }
+            else { votes+=1u64; }
+            entry=ordered_tree_step(rows,stride,address_of(cursor),0);
+        }
+        if(valid!=0u64 && votes==valid) {
+            u64 remaining=votes;
+            while(remaining!=0u64) {
+                let row=unsafe_position<TaskControlRow>(begin);
+                host.add_case(context,row.source,row.truth);
+                begin=ordered_tree_step(rows,stride,address_of(cases),0);
+                remaining-=1u64;
+            }
+            host.append(context,TaskControlValue(register,address()));
+        } else if(value!=address()) {
+            host.append(context,TaskControlValue(register,value));
+        }
+    }
+    fact_tree_clear(rows);
+}

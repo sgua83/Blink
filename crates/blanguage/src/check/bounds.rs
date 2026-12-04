@@ -302,6 +302,16 @@ pub(super) struct FloatingBound {
 
 use facts::Facts;
 
+#[derive(Default)]
+pub(super) struct TaskControlFacts(Option<Facts>);
+
+impl TaskControlFacts {
+    pub(super) fn required(&mut self, clause: &Clause) -> *const std::ffi::c_void {
+        self.0 = clause.required();
+        self.0.as_ref().map_or(std::ptr::null(), |facts| std::ptr::from_ref(facts).cast())
+    }
+}
+
 #[repr(C)]
 struct CleanupError {
     present: u32,
@@ -2303,12 +2313,6 @@ impl Clause {
     }
     pub(super) fn task_control(reg:Reg,truth:bool) -> Self {
         Self::facts([Fact::Boolean(ValueIdentity::TaskControl(reg),truth)].into())
-    }
-    pub(super) fn task_controls(&self) -> Option<BTreeMap<Reg,bool>> {
-        Some(self.required()?.into_iter().filter_map(|fact|match fact {
-            Fact::Boolean(ValueIdentity::TaskControl(reg),truth)=>Some((reg,truth)),
-            _=>None,
-        }).collect())
     }
     fn required(&self) -> Option<Facts> {
         self.required_in(&Facts::new()).map(|required| required.facts)
