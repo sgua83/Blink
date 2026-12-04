@@ -1063,3 +1063,46 @@ extern "C" void task_source_controls(u64 sources,address context,TaskControlHost
     }
     fact_tree_clear(rows);
 }
+
+extern "C" void merge_output_guards(address values,address declared,address components,usize count,
+    address when,Host host) on cpu
+    requires nonzero(host.input_mentions)
+    requires nonzero(host.drop_payload)
+    requires nonzero(host.clone_input)
+    requires nonzero(host.children_scope)
+    requires nonzero(host.clone_scope)
+    requires nonzero(host.truth_scope)
+    requires nonzero(host.position_equal)
+    requires nonzero(host.condition_input)
+    requires nonzero(host.condition_index)
+    requires nonzero(host.condition_substitute)
+    requires nonzero(host.input_offset)
+    requires nonzero(host.condition_query) {
+    let width=unsafe_position<PresenceView>(host.layout).width;
+    usize cursor=0u64;
+    while(cursor<count) {
+        let component=unsafe_position<usize>(unsafe_address(address_bits(components)+cursor*size_of<usize>()));
+        let entry=unsafe_address(address_bits(values)+component*width);
+        let state=unsafe_address(address_bits(declared)+component);
+        if(unsafe_position<u8>(state)==0) {
+            clone_presence(entry,when,host);
+            unsafe_position<u8>(state)=u8(1);
+        } else {
+            combine_cloned(entry,when,1,0,host);
+        }
+        cursor+=1u64;
+    }
+}
+
+extern "C" void finish_output_guards(address values,address declared,usize count,Host host) on cpu
+    requires nonzero(host.drop_payload) {
+    let width=unsafe_position<PresenceView>(host.layout).width;
+    usize index=0u64;
+    while(index<count) {
+        if(unsafe_position<u8>(unsafe_address(address_bits(declared)+index))==0) {
+            let entry=unsafe_address(address_bits(values)+index*width);
+            write_truth(entry,1,host.layout,host.drop_payload);
+        }
+        index+=1u64;
+    }
+}

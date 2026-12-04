@@ -419,3 +419,38 @@ unsafe extern "C" fn emit_branch(context: Address, condition: Reg, yes: Address,
     let no = std::mem::take(unsafe { &mut *no.cast::<Vec<Inst>>() });
     state.emit(InstKind::If { condition, yes, no });
 }
+
+pub(in crate::check) struct OutputGuards {
+    values: Vec<Presence>,
+    declared: Vec<u8>,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ownership_presence::merge_output_guards"]
+    fn merge_output_guards(values: Address, declared: *mut u8, components: *const usize,
+        count: usize, when: Address, host: Host);
+    #[link_name = "bootstrap.ownership_presence::finish_output_guards"]
+    fn finish_output_guards(values: Address, declared: *const u8, count: usize, host: Host);
+}
+
+impl OutputGuards {
+    pub(in crate::check) fn new(count: usize) -> Self {
+        let mut values = Vec::new();
+        values.resize_with(count, || Presence::None);
+        Self { values, declared: vec![0; count] }
+    }
+
+    pub(in crate::check) fn merge(&mut self, components: &[usize], when: &Presence) {
+        unsafe {
+            merge_output_guards(self.values.as_mut_ptr().cast(), self.declared.as_mut_ptr(), components.as_ptr(),
+                components.len(), pointer(when), HOST);
+        }
+    }
+
+    pub(in crate::check) fn finish(mut self) -> Vec<Presence> {
+        unsafe {
+            finish_output_guards(self.values.as_mut_ptr().cast(), self.declared.as_ptr(), self.values.len(), HOST);
+        }
+        self.values
+    }
+}

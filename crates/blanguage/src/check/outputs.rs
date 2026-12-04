@@ -426,7 +426,7 @@ async fn evaluate_guards<'a>(
     builder:&mut Builder<'_>, definition:Contract<'_>, ty:&Ty,
     clauses:impl IntoIterator<Item=(&'a [usize],&'a OutputCondition,Span)>, inputs:&BTreeMap<String,Value>, returned:Option<&Value>,
 )->Result<Vec<Presence>> {
-    let mut guards = vec![None::<Presence>; ty.components.len()];
+    let mut guards = owned_presence::OutputGuards::new(ty.components.len());
     for (components,condition,span) in clauses {
         let when = Presence::input(&unsafe { builder.world.call(expression(
             builder,
@@ -437,18 +437,9 @@ async fn evaluate_guards<'a>(
             span,
             Some(&Ty::scalar(Scalar::Bool)),
         )).await }?);
-        for &component in components {
-            guards[component] = Some(
-                guards[component]
-                    .take()
-                    .map_or_else(|| when.clone(), |old| old.or(when.clone())),
-            );
-        }
+        guards.merge(components, &when);
     }
-    Ok(guards
-        .into_iter()
-        .map(|when| when.unwrap_or(Presence::All))
-        .collect())
+    Ok(guards.finish())
 }
 
 

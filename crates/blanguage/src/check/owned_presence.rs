@@ -34,6 +34,7 @@ pub(super) enum Presence {
     Either(PresenceNode, PresenceNode) = 6,
 }
 mod host;
+pub(super) use host::OutputGuards;
 pub(in crate::check) use host::{PresenceNode, PresenceView, SharedNodeKind, PRESENCE_VIEW, drop_payload};
 pub(super) mod path;
 

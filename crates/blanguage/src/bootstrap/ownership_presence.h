@@ -313,3 +313,20 @@ struct TaskControlHost {
 extern "C" void task_source_controls(u64 sources,address context,TaskControlHost host) on cpu
     requires nonzero(host.environment) requires nonzero(host.required)
     requires nonzero(host.add_case) requires nonzero(host.append);
+
+extern "C" void merge_output_guards(address values,address declared,address components,usize count,
+    address when,Host host) on cpu
+    requires nonzero(host.input_mentions)
+    requires nonzero(host.drop_payload)
+    requires nonzero(host.clone_input)
+    requires nonzero(host.children_scope)
+    requires nonzero(host.clone_scope)
+    requires nonzero(host.truth_scope)
+    requires nonzero(host.position_equal)
+    requires nonzero(host.condition_input)
+    requires nonzero(host.condition_index)
+    requires nonzero(host.condition_substitute)
+    requires nonzero(host.input_offset)
+    requires nonzero(host.condition_query);
+extern "C" void finish_output_guards(address values,address declared,usize count,Host host) on cpu
+    requires nonzero(host.drop_payload);
