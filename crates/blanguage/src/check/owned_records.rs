@@ -1,11 +1,243 @@
 //! 记录的字段投影保持原局部槽、Frame 数据和每个资源叶的唯一拥有关系。
 use super::*;
 use application::Ownership;
-use owned_values::{OwnedValue,ReadName as MemberName,read_field as member_field,read_field_name as member_field_name};
+use owned_values::{OwnedValue,OwnedValuePayload,ReadName as MemberName,read_field as member_field,read_field_name as member_field_name};
 use returns::Returned;
-mod projection;
+mod projection {
+    use super::*;
+    use crate::check::owned_values::{self, InitialWrite, LoopTarget};
+    use std::{ffi::c_void,ptr};
+    type Address=*const c_void;
+    #[derive(Clone,Copy)]
+    #[repr(C)]pub(in crate::check) struct SyntaxSource{nodes:Address,source:Address,stored:Address,expression:crate::syntax::wire::ExprRef}
+    #[derive(Clone,Copy)]
+    #[repr(C)]pub(in crate::check) struct Bytes{data:*const u8,count:u64}
+    impl Bytes{pub(in crate::check) unsafe fn text<'a>(self)->&'a str{unsafe{std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.data,self.count as usize))}}}
+
+    #[repr(u32)]
+    #[allow(dead_code)] // Produced by the B syntax query.
+    enum PlaceRootKind { Other, Named, Address, Temporary }
+
+    #[repr(C)]
+    struct RawPlaceRoot { name: Bytes, kind: PlaceRootKind }
+
+    #[derive(Clone, Copy)]
+    pub(in crate::check) enum PlaceRoot<'a> {
+        Other,
+        Name(&'a str),
+        Address,
+        Temporary,
+    }
+
+    impl<'a> PlaceRoot<'a> {
+        pub(in crate::check) fn name(self) -> Option<&'a str> {
+            match self { Self::Name(name) => Some(name), _ => None }
+        }
+
+        pub(in crate::check) fn is_address(self) -> bool { matches!(self, Self::Address) }
+    }
+
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct TypeInfo{array:Address,length:u64,fields:u64,components:u64,cleanup:bool}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Field{name:Bytes,offset:u32,ty:Address}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Part{offset:u32,ty:Address}
+    #[derive(Clone,Copy,Default)]
+    #[repr(C)]struct KnownIndex{present:u32,value:u32}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Projection{ty:Address,root:crate::syntax::wire::Text,offset:u32}
+    #[derive(Clone,Copy)]
+    #[repr(C)]struct Host{
+     root:unsafe extern "C" fn(Address,Bytes)->Address,
+     index:unsafe extern "C" fn(Address,Bytes)->KnownIndex,
+     ty:unsafe extern "C" fn(Address)->TypeInfo,
+     owns:unsafe extern "C" fn(Address)->bool,
+     field:unsafe extern "C" fn(Address,u64)->Field,
+     element:unsafe extern "C" fn(Address,u64)->Part,
+     selected_field:unsafe extern "C" fn(Address,Bytes)->Address,
+     word:unsafe extern "C" fn(Address,u64)->u32,
+     push:unsafe extern "C" fn(*mut c_void,u64),
+    }
+    unsafe extern "C"{
+     #[link_name="bootstrap.ownership_projection::owned"]
+     fn b_owned(source:SyntaxSource,env:Address,path:*mut c_void,host:Host)->Projection;
+     #[link_name="bootstrap.ownership_projection::owned_type"]
+     fn b_type(source:SyntaxSource,env:Address,extraction:bool,host:Host)->OwnedType;
+     #[link_name="bootstrap.ownership_projection::initial_loop_projection"]
+     fn b_loop_projection(source: SyntaxSource, context: *mut c_void, shape: bool, host: Host) -> InitialPlace;
+     #[link_name="bootstrap.ownership_projection::place_root"]
+     fn b_place_root(source: SyntaxSource) -> RawPlaceRoot;
+     #[link_name="bootstrap.ownership_projection::field_layout"]
+     fn b_field_layout(root: Address, fields: *const usize, count: u64, host: Host) -> Part;
+     #[link_name="bootstrap.ownership_projection::components"]
+     fn b_components(root:Address,selected:Address,offset:u32,output:*mut c_void,host:Host);
+     #[link_name="bootstrap.ownership_projection::path_components"]
+     fn b_path_components(root:Address,fields:*const usize,count:u64,output:*mut c_void,host:Host);
+     #[link_name="bootstrap.ownership_projection::static_function"]
+     fn b_static_function(source:SyntaxSource)->Bytes;
+     #[link_name="bootstrap.ownership_projection::visit_path"]
+     pub(super) fn visit_path(fields:*const usize,count:u64,context:*mut c_void,
+         select:unsafe extern "C" fn(*mut c_void,u64)->bool);
+    }
+    fn address<T>(value:&T)->Address{ptr::from_ref(value).cast()}
+    pub(in crate::check) fn source(expr:&Expr)->SyntaxSource{
+     let node=expr.signature_node();
+     SyntaxSource{nodes:node.storage.nodes.cast_const(),source:node.storage.source.cast_const(),
+      stored:node.storage.text.cast_const(),expression:crate::syntax::wire::ExprRef{offset:node.offset}}
+    }
+    unsafe extern "C" fn root(env:Address,name:Bytes)->Address{
+     match unsafe{&*env.cast::<BTreeMap<String,Binding>>()}.get(unsafe{name.text()}){
+      Some(Binding::OwnedValue(value))=>address(&value.value.ty),_=>ptr::null(),
+     }
+    }
+    unsafe extern "C" fn known_index(env:Address,name:Bytes)->KnownIndex{
+     let known=match unsafe{&*env.cast::<BTreeMap<String,Binding>>()}.get(unsafe{name.text()}){
+      Some(Binding::Value(value))if value.ty==Ty::scalar(Scalar::U32)=>value.constant.as_ref().and_then(|v|v.first().copied()).map(|v|v as u32),
+      Some(Binding::Owned(value))if value.place.ty()==&Ty::scalar(Scalar::U32)=>value.proof.known_value(value.place.ty()).and_then(|v|v.first().copied()).map(|v|v as u32),
+      _=>None,
+     };
+     known.map_or_else(KnownIndex::default,|value|KnownIndex{present:1,value})
+    }
+    unsafe extern "C" fn type_info(value:Address)->TypeInfo{
+     let ty=unsafe{&*value.cast::<Ty>()};
+     TypeInfo{array:ty.array.as_deref().map_or(ptr::null(),address),length:if ty.array.is_some(){ty.aggregate_len()as u64}else{0},
+      fields:ty.fields.len()as u64,components:ty.components.len()as u64,cleanup:ty.cleanup.is_some()}
+    }
+    unsafe extern "C" fn owns(value:Address)->bool{
+        unsafe{&*value.cast::<Ty>()}.owns_resources()
+    }
+    unsafe extern "C" fn field(value:Address,index:u64)->Field{
+     let(name,offset,ty)=&unsafe{&*value.cast::<Ty>()}.fields[index as usize];
+     Field{name:Bytes{data:name.as_ptr(),count:name.len()as u64},offset:*offset,ty:address(ty.as_ref())}
+    }
+    unsafe extern "C" fn element(value:Address,index:u64)->Part{
+     let(offset,ty)=unsafe{&*value.cast::<Ty>()}.aggregate_part(index as usize);
+     Part{offset,ty:address(ty)}
+    }
+    unsafe extern "C" fn selected_field(value:Address,name:Bytes)->Address{
+     unsafe{&*value.cast::<Ty>()}.field(unsafe{name.text()}).map_or(ptr::null(),|(_,ty)|address(ty))
+    }
+    unsafe extern "C" fn word(value:Address,index:u64)->u32{unsafe{&*value.cast::<Ty>()}.components[index as usize].1}
+    unsafe extern "C" fn push(output:*mut c_void,value:u64){unsafe{&mut *output.cast::<Vec<usize>>()}.push(value as usize);}
+    const HOST:Host=Host{root,index:known_index,ty:type_info,owns,field,element,selected_field,word,push};
+    pub(super) fn owned<'a>(builder:&'a Builder<'_>,expr:&Expr)->Option<(OwnedProjection,&'a Ty)>{
+     let mut path=Vec::new();
+     let result=unsafe{b_owned(source(expr),address(&builder.env),ptr::from_mut(&mut path).cast(),HOST)};
+     // Every returned Ty is a borrow from this unchanged env and its actual fields.
+     let ty=unsafe{result.ty.cast::<Ty>().as_ref()}?;
+     let root=expr.source_view().text(result.root).to_owned();
+     Some((OwnedProjection{root,path,offset:result.offset},ty))
+    }
+    #[repr(C)]
+    struct OwnedType { ty: Address, requires_extraction: bool }
+
+    pub(super) fn ty<'a>(builder:&'a Builder<'_>,expr:&Expr)->Option<&'a Ty>{
+        let selection=unsafe{b_type(source(expr),address(&builder.env),false,HOST)};
+        unsafe{selection.ty.cast::<Ty>().as_ref()}
+    }
+
+    pub(in crate::check) fn requires_extraction(builder:&Builder<'_>,expr:&Expr)->bool{
+        unsafe{b_type(source(expr),address(&builder.env),true,HOST)}.requires_extraction
+    }
+
+    pub(super) fn static_function(expr:&Expr)->Option<&str>{
+        let name=unsafe{b_static_function(source(expr))};
+        (!name.data.is_null()).then(||unsafe{name.text()})
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)] // Produced by bootstrap.ownership_projection.
+    enum InitialPlace { Ready, Root, Child, RootShape }
+
+    struct LoopProjection<'a> {
+        bindings: &'a BTreeMap<String, Binding>,
+        root: Option<&'a Binding>,
+        selected: Option<LoopTarget<'a>>,
+    }
+
+    unsafe extern "C" fn loop_root(context: Address, name: Bytes) -> Address {
+        let probe = unsafe { &mut *context.cast_mut().cast::<LoopProjection<'_>>() };
+        probe.root = probe.bindings.get(unsafe { name.text() });
+        match probe.root {
+            Some(Binding::OwnedValue(owner)) => {
+                probe.selected = Some(LoopTarget::Aggregate(owner));
+                address(&owner.value.ty)
+            }
+            _ => ptr::null(),
+        }
+    }
+
+    unsafe extern "C" fn loop_index(context: Address, name: Bytes) -> KnownIndex {
+        let probe = unsafe { &*context.cast::<LoopProjection<'_>>() };
+        unsafe { known_index(address(probe.bindings), name) }
+    }
+
+    unsafe extern "C" fn loop_payload(context: *mut c_void, index: u64) {
+        let probe = unsafe { &mut *context.cast::<LoopProjection<'_>>() };
+        let owner = match probe.selected.take() {
+            Some(LoopTarget::Aggregate(owner)) => Some(owner),
+            Some(LoopTarget::Projected(Returned::OwnedValue(owner))) => Some(owner.as_ref()),
+            _ => None,
+        };
+        // A known prefix may still select an ordinary field or precede a dynamic index.
+        probe.selected = owner.and_then(|owner| owner.payloads.get(index as usize))
+            .and_then(Option::as_deref).map(LoopTarget::Projected);
+    }
+
+    const LOOP_HOST: Host = Host { root: loop_root, index: loop_index, push: loop_payload, ..HOST };
+
+    pub(in crate::check) fn initial_loop_write(builder: &Builder<'_>, expr: &Expr, shape: bool) -> InitialWrite {
+        let mut probe = LoopProjection { bindings: &builder.env, root: None, selected: None };
+        let selection = unsafe { b_loop_projection(source(expr), ptr::from_mut(&mut probe).cast(), shape, LOOP_HOST) };
+        match selection {
+            InitialPlace::Ready => InitialWrite::Ready,
+            InitialPlace::Child => owned_values::initial_write(builder, probe.selected.unwrap(), shape),
+            InitialPlace::Root | InitialPlace::RootShape => {
+                let root = match probe.root {
+                    Some(Binding::OwnedValue(owner)) => LoopTarget::Aggregate(owner),
+                    Some(Binding::ApplicationData(data)) => LoopTarget::Dataset(data),
+                    _ => return InitialWrite::Ready,
+                };
+                if matches!(selection, InitialPlace::Root) {
+                    owned_values::initial_write(builder, root, shape)
+                } else if owned_values::initial_root_incomplete(root) {
+                    InitialWrite::IncompleteShape
+                } else {
+                    InitialWrite::Ready
+                }
+            }
+        }
+    }
+
+    pub(in crate::check) fn place_root(expr: &Expr) -> PlaceRoot<'_> {
+        let root = unsafe { b_place_root(source(expr)) };
+        match root.kind {
+            PlaceRootKind::Other => PlaceRoot::Other,
+            // The name borrows the sealed syntax held by expr.
+            PlaceRootKind::Named => PlaceRoot::Name(unsafe { root.name.text() }),
+            PlaceRootKind::Address => PlaceRoot::Address,
+            PlaceRootKind::Temporary => PlaceRoot::Temporary,
+        }
+    }
+
+    pub(in crate::check) fn root_name(expr: &Expr) -> Option<&str> { place_root(expr).name() }
+    pub(in crate::check) fn field_layout<'a>(root: &'a Ty, fields: &[usize]) -> (u32, &'a Ty) {
+        let selected = unsafe { b_field_layout(address(root), fields.as_ptr(), fields.len() as u64, HOST) };
+        // The checked field path selects a Ty borrowed from the original layout.
+        (selected.offset, unsafe { &*selected.ty.cast::<Ty>() })
+    }
+    pub(in crate::check) fn components(root:&Ty,selected:&Ty,offset:u32)->Vec<usize>{
+     let mut output=Vec::new();unsafe{b_components(address(root),address(selected),offset,ptr::from_mut(&mut output).cast(),HOST)};output
+    }
+    pub(in crate::check) fn path_components(root:&Ty,fields:&[usize])->Vec<usize>{
+        let mut result=Vec::new();
+        unsafe{b_path_components(address(root),fields.as_ptr(),fields.len()as u64,ptr::from_mut(&mut result).cast(),HOST);}
+        result
+    }
+}
 pub(super) use projection::{Bytes as ProjectionBytes, SyntaxSource as ProjectionSource, source as projection_source};
-pub(super) use projection::{PlaceRoot, components as field_components, field_layout, initial_loop_write, path_components, place_root, root_name};
+pub(super) use projection::{requires_extraction, PlaceRoot, components as field_components, field_layout, initial_loop_write, path_components, place_root, root_name};
 
 #[derive(Clone)]
 pub(super) struct OwnedProjection {
@@ -54,18 +286,7 @@ impl Builder<'_> {
         Some(place.project(ty.clone(),&components))
     }
     pub(super) async fn projected_owned(&mut self, p: &OwnedProjection, span: Span) -> Result<Returned> {
-        let Some(Binding::OwnedValue(root)) = self.env.get(&p.root).cloned() else {
-            unreachable!()
-        };
-        let mut item = Returned::OwnedValue(root);
-        for index in &p.path {
-            if let Returned::OwnedValue(owner)=&mut item {self.require_user_owner(owner,span)?;}
-            item = match item {
-                Returned::OwnedValue(owner) => self.unpack_record(&owner, *index),
-                Returned::Value(value) => Returned::value(self.record_component(&value, *index)),
-                _ => unreachable!(),
-            };
-        }
+        let mut item = self.project_payload(p,span)?;
         self.resolve_owned_model(&mut item,None);
         match item {
             Returned::Value(value) => {
@@ -360,4 +581,125 @@ impl Builder<'_> {
 unsafe extern "C" {
  #[link_name="bootstrap.function_body::member_step"]fn member_step(cursor:super::flow::LocalCursor,facts:MemberFacts)->MemberStep;
  #[link_name="bootstrap.function_body::owned_index_step"]fn owned_index_step(cursor:super::flow::LocalCursor,facts:OwnedIndexFacts)->OwnedIndexStep;
+}
+
+struct PayloadPath<'a,'w> {
+    builder: &'a mut Builder<'w>,
+    item: Option<Result<Returned>>,
+    span: Span,
+}
+
+unsafe extern "C" fn select_payload(context:*mut std::ffi::c_void,index:u64)->bool {
+    let path=unsafe{&mut *context.cast::<PayloadPath<'_,'_>>()};
+    let index=index as usize;
+    let item=path.item.take().unwrap().unwrap();
+    let result=match item {
+        Returned::OwnedValue(mut owner)=>path.builder.require_user_owner(&mut owner,path.span)
+            .map(|()|path.builder.unpack_record(&owner,index)),
+        Returned::Value(value)=>Ok(Returned::value(path.builder.record_component(&value,index))),
+        other=>{
+            path.item=Some(Ok(other));
+            return false;
+        }
+    };
+    let continues=result.is_ok();
+    path.item=Some(result);
+    continues
+}
+
+#[derive(Clone,Copy)]
+#[allow(dead_code)] // Produced by bootstrap.ownership_cleanup.
+#[repr(u32)]
+enum UserInput { Ready, Arity, Target }
+
+#[allow(dead_code)] // Produced by bootstrap.ownership_cleanup.
+#[repr(u32)]
+enum UserPayload { Scalar, Resource, Extract, NeedOwner, NeedWrapper }
+
+unsafe extern "C" {
+    #[link_name="bootstrap.ownership_cleanup::user_input"]
+    fn user_input(wrapping:bool,count:u64,cpu_application:bool)->UserInput;
+    #[link_name="bootstrap.ownership_cleanup::user_payload"]
+    fn user_payload(wrapping:bool,owner:bool,wrapper:bool,resource:bool)->UserPayload;
+}
+
+impl Builder<'_> {
+    fn project_payload(&mut self,projection:&OwnedProjection,span:Span)->Result<Returned>{
+        let Some(Binding::OwnedValue(root))=self.env.get(&projection.root).cloned() else{unreachable!()};
+        let mut path=PayloadPath{builder:self,item:Some(Ok(Returned::OwnedValue(root))),span};
+        unsafe{
+            projection::visit_path(projection.path.as_ptr(),projection.path.len()as u64,
+                std::ptr::from_mut(&mut path).cast(),select_payload);
+        }
+        path.item.unwrap()
+    }
+
+    pub(super) fn require_user_projection(&mut self,expr:&Expr)->Result<()> {
+        if let Some(projection)=self.owned_projection(expr){
+            self.project_payload(&projection,expr.span())?;
+        }
+        Ok(())
+    }
+
+    fn require_user_owner(&mut self,owner:&mut OwnedValue,span:Span)->Result<()> {
+        if owner.value.ty.cleanup.is_some(){
+            owner.ownership=self.resolve_ownership(&owner.ownership,None);
+            if !owner.ownership.available(){
+                return self.fail(span,"B227","用户拥有值已经移动或尚未初始化，不能访问其载荷");
+            }
+            self.prepare_owned_value(&owner);
+        }
+        Ok(())
+    }
+
+    pub(super) fn user_owned_function<'a>(source:&Source,function:&'a Expr)->Result<&'a str> {
+        match projection::static_function(function){
+            Some(name)=>Ok(name),
+            None=>source.fail(function.span(),"B224","释放函数使用静态函数名称，其类型从载荷推导"),
+        }
+    }
+
+    pub(super) async fn user_owned_type(world:&World,scope:&LexicalScope,payload:&Ty,function:&str,span:Span)->Result<Ty>{
+        let mut syntax=TypeName::named("owned");
+        syntax.arguments=vec![GenericArgument::Type(payload.syntax()),GenericArgument::Type(TypeName::named(function))];
+        unsafe{world.call(world.ty(&syntax,scope.source(),span,scope.module(),scope.imports())).await}
+    }
+
+    #[inline(never)]
+    pub(super) async fn make_user_owned(&mut self,args:&Expressions,span:Span)->Result<Option<Returned>> {
+        let cpu_application=self.application.is_some() && self.program.target==Target::Cpu;
+        match unsafe{user_input(true,args.len()as u64,cpu_application)}{
+            UserInput::Ready=>{},
+            UserInput::Arity=>return self.fail(span,"B157","own(value,F)需要实际载荷和静态释放函数"),
+            UserInput::Target=>return self.fail(span,"B224","用户拥有值由普通CPU应用组织"),
+        }
+        let function_reference=args.at(1);
+        let function=Self::user_owned_function(self.scope.source(),&function_reference)?;
+        let Some(payload)=unsafe{self.world.call(self.evaluate_returned(&args.at(0),None)).await}? else{return Ok(None)};
+        let value=self.returned_storage(&payload);
+        let ty=unsafe{self.world.call(Self::user_owned_type(self.world,&self.scope,&value.ty,function,span)).await}?;
+        let value=self.pack_record(ty,vec![value],span)?;
+        let action=unsafe{user_payload(true,false,false,value.ty.arguments[0].owns_resources())};
+        let payloads=vec![matches!(action,UserPayload::Resource).then(||Box::new(payload))];
+        Ok(Some(Returned::OwnedValue(Box::new(OwnedValuePayload{value,payloads,ownership:Ownership::Owned,place:None,declaration:0}))))
+    }
+
+    #[inline(never)]
+    pub(super) async fn into_user_inner(&mut self,args:&Expressions,span:Span)->Result<Option<Returned>> {
+        if matches!(unsafe{user_input(false,args.len()as u64,false)},UserInput::Arity){
+            return self.fail(span,"B157","into_inner需要一个实际拥有包装");
+        }
+        let Some(value)=unsafe{self.world.call(self.evaluate_returned(&args.at(0),None)).await}? else{return Ok(None)};
+        let owner=match &value{
+            Returned::OwnedValue(owner)=>Some(owner),
+            _=>None,
+        };
+        let wrapped=owner.is_some_and(|owner|owner.value.ty.cleanup.is_some());
+        match unsafe{user_payload(false,owner.is_some(),wrapped,false)}{
+            UserPayload::NeedOwner=>self.fail(span,"B224","into_inner需要实际用户拥有包装"),
+            UserPayload::NeedWrapper=>self.fail(span,"B224","into_inner只解除用户拥有包装"),
+            UserPayload::Extract=>Ok(Some(self.unpack_record(owner.unwrap(),0))),
+            _=>unreachable!(),
+        }
+    }
 }

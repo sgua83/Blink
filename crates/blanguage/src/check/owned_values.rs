@@ -444,7 +444,7 @@ impl Builder<'_> {
     }
     #[inline(never)]
     pub(super) fn require_returned_projection(&self, expr: &Expr) -> Result<()> {
-        if self.inside_user_owner(expr) && self.owned_element_type(expr).is_some_and(|ty|ty.owns_resources()) {
+        if owned_records::requires_extraction(self,expr) {
             return self.fail(expr.span(),"B224","拥有包装的资源载荷须用into_inner移出，不能部分移动其字段");
         }
         Ok(())

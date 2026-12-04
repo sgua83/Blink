@@ -5,17 +5,24 @@ struct Source {address nodes;address source;address stored;ExprRef expression;};
 struct Bytes {address data;u64 count;};
 enum PlaceRootKind:u32 { Other=0; Named=1; Address=2; Temporary=3; };
 struct PlaceRoot { Bytes name; PlaceRootKind kind; };
-struct TypeInfo {address array;u64 length;u64 fields;u64 components;};
+struct TypeInfo {
+    address array;
+    u64 length;
+    u64 fields;
+    u64 components;
+    bool cleanup;
+};
 struct Field {Bytes name;u32 offset;address ty;};
 struct Part {u32 offset;address ty;};
 struct KnownIndex {u32 present;u32 value;};
 struct Projection {address ty;Text root;u32 offset;};
-enum LoopPlace:u32 { Missing=0; Root=1; Child=2; };
-struct LoopSelection { address ty; LoopPlace place; };
+struct OwnedType { address ty; bool requires_extraction; };
+enum InitialPlace:u32 { Ready=0; Root=1; Child=2; RootShape=3; };
 struct Host {
     cfn<address,address,Bytes> root;
     cfn<KnownIndex,address,Bytes> index;
     cfn<TypeInfo,address> ty;
+    cfn<bool,address> owns;
     cfn<Field,address,u64> field;
     cfn<Part,address,u64> element;
     cfn<address,address,Bytes> selected_field;
@@ -25,11 +32,11 @@ struct Host {
 extern "C" Projection owned(Source source,address env,address path,Host host) on cpu
     requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
     requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
-extern "C" address owned_type(Source source,address env,Host host) on cpu
-    requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
+extern "C" OwnedType owned_type(Source source,address env,bool extraction,Host host) on cpu
+    requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
     requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
-extern "C" LoopSelection loop_projection(Source source,address context,Host host) on cpu
-    requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
+extern "C" InitialPlace initial_loop_projection(Source source,address context,bool shape,Host host) on cpu
+    requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty)
     requires nonzero(host.field) requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push);
 extern "C" PlaceRoot place_root(Source source) on cpu;
 enum LoopIndexBinding:u32 { Missing=0; Value=1; Stored=2; };
@@ -59,3 +66,11 @@ extern "C" Part field_layout(address root,address fields,u64 count,Host host) on
     requires nonzero(host.element);
 extern "C" void components(address root,address selected,u32 offset,address output,Host host) on cpu
     requires nonzero(host.ty) requires nonzero(host.word) requires nonzero(host.push);
+
+extern "C" Bytes static_function(Source source) on cpu;
+extern "C" void path_components(address root,address fields,u64 count,address output,Host host) on cpu
+    requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.word)
+    requires nonzero(host.push);
+
+extern "C" void visit_path(address fields,u64 count,address context,cfn<bool,address,u64> select) on cpu
+    requires nonzero(select);

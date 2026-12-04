@@ -75,3 +75,14 @@ extern "C" void fields(address list,u64 count,u32 offset,address path,address co
   i+=1u64;
  }
 }
+
+extern "C" UserInput user_input(bool wrapping,u64 count,bool cpu_application) on cpu {
+    if(count != (wrapping ? 2u64 : 1u64)){return UserInput::Arity;}
+    if(wrapping && !cpu_application){return UserInput::Target;}
+    return UserInput::Ready;
+}
+extern "C" UserPayload user_payload(bool wrapping,bool owner,bool wrapper,bool resource) on cpu {
+    if(wrapping){return resource ? UserPayload::Resource : UserPayload::Scalar;}
+    if(!owner){return UserPayload::NeedOwner;}
+    return wrapper ? UserPayload::Extract : UserPayload::NeedWrapper;
+}

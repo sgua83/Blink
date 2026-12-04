@@ -37,6 +37,7 @@ mod matrix;
 mod operators;
 mod numeric_literal;
 mod owned_records;
+#[path = "check/user_owned/cleanup.rs"]
 mod user_owned;
 mod owned_borrows;
 mod owned_presence;

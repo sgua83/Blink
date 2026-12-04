@@ -35,3 +35,8 @@ extern "C" void views_selected(address node,u32 offset,address path,address cont
  requires nonzero(host.child) requires nonzero(host.offset);
 extern "C" void fields(address list,u64 count,u32 offset,address path,address context,Host host) on cpu
  requires nonzero(host.word) requires nonzero(host.field) requires nonzero(host.emit);
+
+enum UserInput:u32 { Ready=0; Arity=1; Target=2; };
+enum UserPayload:u32 { Scalar=0; Resource=1; Extract=2; NeedOwner=3; NeedWrapper=4; };
+extern "C" UserInput user_input(bool wrapping,u64 count,bool cpu_application) on cpu;
+extern "C" UserPayload user_payload(bool wrapping,bool owner,bool wrapper,bool resource) on cpu;

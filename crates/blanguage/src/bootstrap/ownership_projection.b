@@ -193,10 +193,11 @@ KnownIndex index(Source source,ExprRef reference,address env,Host host) on cpu r
         ExprKind::Select(unused){return KnownIndex(0,0);}
     }
 }
-enum ProjectionQuery:u32 { TypeOnly=0; Static=1; Loop=2; };
-struct ProjectionWalk { Projection value; address logical; LoopPlace place; };
-ProjectionWalk unlocated(address logical) on cpu {
-    return ProjectionWalk(absent(),logical,LoopPlace::Missing);
+enum ProjectionQuery:u32 { TypeOnly=0; Static=1; Loop=2; Ownership=3; };
+enum LoopPlace:u32 { Missing=0; Root=1; Child=2; };
+struct ProjectionWalk { Projection value; address logical; LoopPlace place; bool wrapped; };
+ProjectionWalk unlocated(address logical, bool wrapped) on cpu {
+    return ProjectionWalk(absent(),logical,LoopPlace::Missing,wrapped);
 }
 
 ProjectionWalk project(Source source,ExprRef reference,address env,address path,Host host,ProjectionQuery query) on cpu
@@ -207,19 +208,19 @@ ProjectionWalk project(Source source,ExprRef reference,address env,address path,
         ExprKind::Name(name){
             address ty=host.root(env,text(source,name));
             address logical=query==ProjectionQuery::Static ? address() : ty;
-            if(query==ProjectionQuery::TypeOnly){return unlocated(logical);}
-            return ProjectionWalk(Projection(ty,name,0),logical,LoopPlace::Root);
+            if(query==ProjectionQuery::TypeOnly || query==ProjectionQuery::Ownership){return unlocated(logical,false);}
+            return ProjectionWalk(Projection(ty,name,0),logical,LoopPlace::Root,false);
         }
         ExprKind::Index(value){
             ProjectionWalk selected=project(source,value.base,env,path,host,query);
             address logical=selected.logical;
             if(address_bits(logical)!=0u64){logical=host.ty(logical).array;}
             address parent=selected.value.ty;
-            if(address_bits(parent)==0u64){return unlocated(logical);}
+            if(address_bits(parent)==0u64){return unlocated(logical,selected.wrapped);}
             KnownIndex chosen=index(source,value.index,env,host);
-            if(chosen.present==0){return unlocated(logical);}
+            if(chosen.present==0){return unlocated(logical,selected.wrapped);}
             TypeInfo ty=host.ty(parent);
-            if(address_bits(ty.array)==0u64 || u64(chosen.value)>=ty.length){return unlocated(logical);}
+            if(address_bits(ty.array)==0u64 || u64(chosen.value)>=ty.length){return unlocated(logical,selected.wrapped);}
             Part part=host.element(parent,u64(chosen.value));
             selected.value.ty=part.ty;
             selected.value.offset+=part.offset;
@@ -232,9 +233,12 @@ ProjectionWalk project(Source source,ExprRef reference,address env,address path,
             ProjectionWalk selected=project(source,value.base,env,path,host,query);
             Bytes name=text(source,value.field);
             if(address_bits(selected.logical)!=0u64){
+                if(query==ProjectionQuery::Ownership && !selected.wrapped){
+                    selected.wrapped=host.ty(selected.logical).cleanup;
+                }
                 selected.logical=host.selected_field(selected.logical,name);
             }
-            if(address_bits(selected.value.ty)==0u64){return unlocated(selected.logical);}
+            if(address_bits(selected.value.ty)==0u64){return unlocated(selected.logical,selected.wrapped);}
             TypeInfo ty=host.ty(selected.value.ty);
             u64 i=0u64;
             while(i<ty.fields){
@@ -248,21 +252,21 @@ ProjectionWalk project(Source source,ExprRef reference,address env,address path,
                 }
                 i+=1u64;
             }
-            return unlocated(selected.logical);
+            return unlocated(selected.logical,selected.wrapped);
         }
-        ExprKind::Number(unused){return unlocated(address());}
-        ExprKind::StaticU32(unused){return unlocated(address());}
-        ExprKind::Bool(unused){return unlocated(address());}
-        ExprKind::FunctionRef(unused){return unlocated(address());}
-        ExprKind::Call(unused){return unlocated(address());}
-        ExprKind::Invoke(unused){return unlocated(address());}
-        ExprKind::Specialize(unused){return unlocated(address());}
-        ExprKind::Cooperate(unused){return unlocated(address());}
-        ExprKind::Construct(unused){return unlocated(address());}
-        ExprKind::Target(unused){return unlocated(address());}
-        ExprKind::Unary(unused){return unlocated(address());}
-        ExprKind::Binary(unused){return unlocated(address());}
-        ExprKind::Select(unused){return unlocated(address());}
+        ExprKind::Number(unused){return unlocated(address(),false);}
+        ExprKind::StaticU32(unused){return unlocated(address(),false);}
+        ExprKind::Bool(unused){return unlocated(address(),false);}
+        ExprKind::FunctionRef(unused){return unlocated(address(),false);}
+        ExprKind::Call(unused){return unlocated(address(),false);}
+        ExprKind::Invoke(unused){return unlocated(address(),false);}
+        ExprKind::Specialize(unused){return unlocated(address(),false);}
+        ExprKind::Cooperate(unused){return unlocated(address(),false);}
+        ExprKind::Construct(unused){return unlocated(address(),false);}
+        ExprKind::Target(unused){return unlocated(address(),false);}
+        ExprKind::Unary(unused){return unlocated(address(),false);}
+        ExprKind::Binary(unused){return unlocated(address(),false);}
+        ExprKind::Select(unused){return unlocated(address(),false);}
     }
 }
 bool unsafe_position_name(Bytes value) on cpu {
@@ -278,16 +282,25 @@ extern "C" Projection owned(Source source,address env,address path,Host host) on
     requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
     return project(source,source.expression,env,path,host,ProjectionQuery::Static).value;
 }
-extern "C" address owned_type(Source source,address env,Host host) on cpu
-    requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
+extern "C" OwnedType owned_type(Source source,address env,bool extraction,Host host) on cpu
+    requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
     requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
-    return project(source,source.expression,env,address(),host,ProjectionQuery::TypeOnly).logical;
+    ProjectionQuery query = extraction ? ProjectionQuery::Ownership : ProjectionQuery::TypeOnly;
+    ProjectionWalk selected=project(source,source.expression,env,address(),host,query);
+    bool requires_extraction = selected.wrapped && address_bits(selected.logical)!=0u64
+        && host.owns(selected.logical);
+    return OwnedType(selected.logical,requires_extraction);
 }
-extern "C" LoopSelection loop_projection(Source source,address context,Host host) on cpu
-    requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
+extern "C" InitialPlace initial_loop_projection(Source source,address context,bool shape,Host host) on cpu
+    requires nonzero(host.owns) requires nonzero(host.root) requires nonzero(host.index) requires nonzero(host.ty) requires nonzero(host.field)
     requires nonzero(host.element) requires nonzero(host.selected_field) requires nonzero(host.push) {
     ProjectionWalk selected=project(source,source.expression,context,context,host,ProjectionQuery::Loop);
-    return LoopSelection(selected.logical,selected.place);
+    if(address_bits(selected.logical)!=0u64){
+        if(!host.owns(selected.logical)){return InitialPlace::Ready;}
+        if(selected.place==LoopPlace::Child){return InitialPlace::Child;}
+    }
+    if(selected.place==LoopPlace::Root){return InitialPlace::Root;}
+    return shape ? InitialPlace::RootShape : InitialPlace::Ready;
 }
 extern "C" Part field_layout(address root,address fields,u64 count,Host host) on cpu
     requires nonzero(host.element) {
@@ -320,5 +333,52 @@ extern "C" void components(address root,address selected,u32 offset,address outp
         u32 word=offset+host.word(selected,i);
         while(host.word(root,found)!=word){found+=1u64;}
         host.push(output,found);i+=1u64;
+    }
+}
+
+extern "C" void path_components(address root,address fields,u64 count,address output,Host host) on cpu
+    requires nonzero(host.element) requires nonzero(host.ty) requires nonzero(host.word)
+    requires nonzero(host.push) {
+    if(count==0u64){
+        u64 components_count=host.ty(root).components;
+        u64 index=0u64;
+        while(index<components_count){host.push(output,index);index+=1u64;}
+        return;
+    }
+    Part selected=field_layout(root,fields,count,host);
+    components(root,selected.ty,selected.offset,output,host);
+}
+
+extern "C" Bytes static_function(Source source) on cpu {
+    match(expression(source,source.expression).kind){
+        ExprKind::Name(name){return text(source,name);}
+        ExprKind::FunctionRef(value){
+            if(value.types.count==0u64){return text(source,value.name);}
+        }
+        ExprKind::Number(unused){}
+        ExprKind::StaticU32(unused){}
+        ExprKind::Bool(unused){}
+        ExprKind::Member(unused){}
+        ExprKind::Index(unused){}
+        ExprKind::Call(unused){}
+        ExprKind::Invoke(unused){}
+        ExprKind::Construct(unused){}
+        ExprKind::Specialize(unused){}
+        ExprKind::Cooperate(unused){}
+        ExprKind::Target(unused){}
+        ExprKind::Unary(unused){}
+        ExprKind::Binary(unused){}
+        ExprKind::Select(unused){}
+    }
+    return Bytes(address(),0u64);
+}
+
+extern "C" void visit_path(address fields,u64 count,address context,cfn<bool,address,u64> select) on cpu
+    requires nonzero(select) {
+    u64 index=0u64;
+    while(index<count){
+        u64 field=unsafe_position<u64>(at(fields,index*8u64));
+        if(!select(context,field)){return;}
+        index+=1u64;
     }
 }

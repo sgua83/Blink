@@ -1,5 +1,8 @@
 //! B owns cleanup-borrow production; the original typed facts and output stay borrowed.
 use super::*;
+use application::Ownership;
+use owned_values::OwnedValuePayload;
+use returns::Returned;
 use std::{ffi::c_void,ptr};
 type Address=*const c_void;
 #[derive(Clone,Copy,Default)]
