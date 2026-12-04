@@ -1,6 +1,7 @@
 module bootstrap.ir_call_effects;
 import codec.ir_dataflow;
 import codec.type_layout;
+import bootstrap.ir_dataflow;
 
 struct DependencyText { address data; usize length; };
 
@@ -15,42 +16,41 @@ struct EffectRead {
  cfn<u32,address,DependencyText> contains;
 };
 
-// A lowering cursor owns the original node, not a second IR representation.
-// Direct native dependencies and their single-owner transitive selection.
+// Direct dependency discovery borrows the same original IR as call effects.
 struct DependencyOwner { u32 present; DependencyText name; };
-struct DependencyNode { Span first; Span second; address target; };
-struct DependencyStage { Span body; Span project; Span identity; Span combine; };
 struct DependencyUnit { Span body; DependencyText name; };
-struct DependencyWork { u32 present; Span body; };
-struct DependencyHost {
+struct DependencyVisit {
  address output;
- cfn<DependencyNode,address> ensures memory(read) inspect;
- cfn<void,address,address> add;
+ Host ir;
+ cfn<void,address,DependencyText> add;
 };
+
+extern "C" void collect_dependencies(Span code,DependencyVisit visit) on cpu
+ requires nonzero(visit.ir.inspect) requires nonzero(visit.add);
+extern "C" void collect_program_dependencies(Span stages,DependencyVisit visit) on cpu
+ requires nonzero(visit.ir.inspect) requires nonzero(visit.add);
+
 struct DependencySeedHost {
- address iterator; address units; address pending; DependencyOwner owner;
- cfn<address,address> next;
- cfn<DependencyUnit,address,address> ensures memory(read) lookup;
- cfn<void,address,Span> push;
+ address iterator;
+ address units;
+ DependencyOwner owner;
+ cfn<DependencyText,address> next;
+ cfn<DependencyUnit,address,DependencyText> ensures memory(read) lookup;
 };
 struct DependencyClosureHost {
- address units; address required; address pending; DependencyOwner owner;
- cfn<DependencyNode,address> ensures memory(read) inspect;
- cfn<DependencyUnit,address,address> ensures memory(read) lookup;
- cfn<u32,address,address> insert;
- cfn<void,address,Span> push;
- cfn<DependencyWork,address> pop;
+ address units;
+ address required;
+ DependencyOwner owner;
+ Host ir;
+ cfn<DependencyUnit,address,DependencyText> ensures memory(read) lookup;
+ cfn<u32,address,DependencyText> insert;
 };
-extern "C" void collect_dependencies(Span code,DependencyHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.add);
-extern "C" void collect_program_dependencies(Span stages,
- cfn<DependencyStage,address> ensures memory(read) inspect,DependencyHost host) on cpu
- requires nonzero(inspect) requires nonzero(host.inspect) requires nonzero(host.add);
-extern "C" void seed_dependencies(DependencySeedHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.lookup) requires nonzero(host.push);
-extern "C" void expand_dependencies(DependencyClosureHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.lookup) requires nonzero(host.insert)
- requires nonzero(host.push) requires nonzero(host.pop);
+
+extern "C" ReadList seed_dependencies(DependencySeedHost host) on cpu
+ requires nonzero(host.next) requires nonzero(host.lookup);
+extern "C" void expand_dependencies(inout ReadList pending,DependencyClosureHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert);
+extern "C" void release_dependencies(address data,usize capacity) on cpu;
 
 bool effect_blocks(u32 kind) on cpu;
 DependencyText effect_text(Span bytes) on cpu;

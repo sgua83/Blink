@@ -1,6 +1,6 @@
 //! Physical owners and constructors for B's native failure IR lowering.
 use super::{FailureContext, FailureContinuation, FailureScope, Module, World, Result};
-use super::call_effects::Text;
+use crate::names::Bytes;
 use crate::check::application;
 use crate::ir::{BinaryOp, CallArgument, Comparison, GeneratedOrigin, Inst, InstKind, Reg, Scalar, SourceSite, Ty, ValueCode};
 use crate::ir::dataflow::{self, Host, Span};
@@ -13,14 +13,12 @@ struct Word { present: u32, value: usize }
 struct EffectRead {
     known: *const BTreeSet<String>,
     ir: Host,
-    contains: unsafe extern "C-unwind" fn(*const BTreeSet<String>, Text) -> u32,
+    contains: unsafe extern "C-unwind" fn(*const BTreeSet<String>, Bytes) -> u32,
 }
 
-unsafe extern "C-unwind" fn contains_effect(known: *const BTreeSet<String>, name: Text) -> u32 {
+unsafe extern "C-unwind" fn contains_effect(known: *const BTreeSet<String>, name: Bytes) -> u32 {
     // A defined target lends the bytes of its original String.
-    let name = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(name.data, name.length))
-    };
+    let name = unsafe { name.text() };
     u32::from(unsafe { &*known }.contains(name))
 }
 
@@ -55,7 +53,7 @@ struct LowerHost {
 }
 #[repr(C)]
 struct FoldHost {
-    reads: *mut BTreeSet<Reg>, runtime: Text,
+    reads: *mut BTreeSet<Reg>, runtime: Bytes,
     ir: Host,
     insert: unsafe extern "C-unwind" fn(*mut BTreeSet<Reg>, Reg),
     contains: unsafe extern "C-unwind" fn(*const BTreeSet<Reg>, Reg) -> u32,
@@ -236,7 +234,7 @@ unsafe extern "C-unwind" fn finish_if(context: *mut c_void, output: *mut Vec<Ins
 }
 unsafe extern "C-unwind" fn fold(code: *mut Vec<Inst>, slot: usize) {
     let span=Span::mutable(unsafe { &mut *code });let mut reads=BTreeSet::new();
-    unsafe { b_fold(span,slot,FoldHost { reads: &mut reads, runtime: Text::of(crate::application::RUNTIME_LIBRARY), ir: dataflow::HOST, insert: insert_read, contains: contains_read, replace: replace_read }); }
+    unsafe { b_fold(span,slot,FoldHost { reads: &mut reads, runtime: Bytes::new(crate::application::RUNTIME_LIBRARY), ir: dataflow::HOST, insert: insert_read, contains: contains_read, replace: replace_read }); }
 }
 unsafe extern "C-unwind" fn insert_read(reads: *mut BTreeSet<Reg>, value: Reg) { unsafe { (&mut *reads).insert(value); } }
 unsafe extern "C-unwind" fn contains_read(reads: *const BTreeSet<Reg>, value: Reg) -> u32 { u32::from(unsafe { (&*reads).contains(&value) }) }

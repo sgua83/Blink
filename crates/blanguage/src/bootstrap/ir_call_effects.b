@@ -47,82 +47,96 @@ bool effect_body(Span code,EffectRead host,u32 explicit_errors) on cpu
  }
  return false;
 }
-extern "C" void collect_dependencies(Span code,DependencyHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.add) {
+DependencyText dependency_target(View instruction,Host ir) on cpu requires nonzero(ir.inspect) {
+ Node node;
+ if (instruction.tag==OP_INVOKE) { node=ir.inspect(instruction.left).left; }
+ else if (instruction.tag==OP_FUNCTION_ADDRESS) { node=instruction.left; }
+ else { return DependencyText(address(),0u64); }
+ View target=ir.inspect(node);
+ return target.tag==1 ? effect_text(target.first) : DependencyText(address(),0u64);
+}
+
+extern "C" void collect_dependencies(Span code,DependencyVisit visit) on cpu
+ requires nonzero(visit.ir.inspect) requires nonzero(visit.add) {
  usize index=0u64;
- while(index<code.count) {
-  address instruction=unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride));
-  DependencyNode item=host.inspect(instruction);
-  if(address_bits(item.target)!=0u64){host.add(host.output,item.target);}
-  collect_dependencies(item.first,host);
-  collect_dependencies(item.second,host);
+ while (index<code.count) {
+  View instruction=visit.ir.inspect(node_at(code,index,N_INSTRUCTION));
   index+=1u64;
- }
-}
-
-extern "C" void collect_program_dependencies(Span stages,
- cfn<DependencyStage,address> ensures memory(read) inspect,DependencyHost host) on cpu
- requires nonzero(inspect) requires nonzero(host.inspect) requires nonzero(host.add) {
- usize index=0u64;
- while(index<stages.count) {
-  address stage=unsafe_address(address_bits(stages.data)+u64(index)*u64(stages.stride));
-  DependencyStage item=inspect(stage);
-  collect_dependencies(item.body,host);
-  collect_dependencies(item.project,host);
-  collect_dependencies(item.identity,host);
-  collect_dependencies(item.combine,host);
-  index+=1u64;
- }
-}
-
-bool dependency_local(DependencyUnit unit,DependencyOwner owner) on cpu {
- if(owner.present==0){return true;}
- if(unit.name.length!=owner.name.length){return false;}
- usize index=0u64;
- while(index<owner.name.length) {
-  u8 left=unsafe_position<u8>(unsafe_address(address_bits(unit.name.data)+u64(index)));
-  u8 right=unsafe_position<u8>(unsafe_address(address_bits(owner.name.data)+u64(index)));
-  if(left!=right){return false;}
-  index+=1u64;
- }
- return true;
-}
-
-extern "C" void seed_dependencies(DependencySeedHost host) on cpu
- requires nonzero(host.next) requires nonzero(host.lookup) requires nonzero(host.push) {
- while(true) {
-  address name=host.next(host.iterator);
-  if(address_bits(name)==0u64){return;}
-  DependencyUnit unit=host.lookup(host.units,name);
-  if(unit.body.count!=0u64 && dependency_local(unit,host.owner)){host.push(host.pending,unit.body);}
- }
-}
-
-void expand_dependency_body(Span code,DependencyClosureHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.lookup) requires nonzero(host.insert)
- requires nonzero(host.push) requires nonzero(host.pop) {
- usize index=0u64;
- while(index<code.count) {
-  address instruction=unsafe_address(address_bits(code.data)+u64(index)*u64(code.stride));
-  DependencyNode item=host.inspect(instruction);
-  if(address_bits(item.target)!=0u64 && host.insert(host.required,item.target)!=0) {
-   DependencyUnit unit=host.lookup(host.units,item.target);
-   if(unit.body.count!=0u64 && dependency_local(unit,host.owner)){host.push(host.pending,unit.body);}
+  if (effect_blocks(instruction.tag)) {
+   collect_dependencies(instruction.first,visit);
+   collect_dependencies(instruction.second,visit);
+  } else {
+   DependencyText name=dependency_target(instruction,visit.ir);
+   if (name.data!=address()) { visit.add(visit.output,name); }
   }
-  expand_dependency_body(item.first,host);
-  expand_dependency_body(item.second,host);
-  index+=1u64;
  }
 }
 
-extern "C" void expand_dependencies(DependencyClosureHost host) on cpu
- requires nonzero(host.inspect) requires nonzero(host.lookup) requires nonzero(host.insert)
- requires nonzero(host.push) requires nonzero(host.pop) {
- while(true) {
-  DependencyWork item=host.pop(host.pending);
-  if(item.present==0){return;}
-  expand_dependency_body(item.body,host);
+extern "C" void collect_program_dependencies(Span stages,DependencyVisit visit) on cpu
+ requires nonzero(visit.ir.inspect) requires nonzero(visit.add) {
+ usize index=0u64;
+ while (index<stages.count) {
+  View stage=visit.ir.inspect(node_at(stages,index,N_STAGE));
+  index+=1u64;
+  collect_dependencies(stage.first,visit);
+  View operation=visit.ir.inspect(stage.left);
+  // CustomReduce, CustomScan and CustomSegmentedReduce lend the same value bodies.
+  if (operation.tag>=2 && operation.tag<=4) {
+   View reduction=visit.ir.inspect(operation.left);
+   if (reduction.first.count!=0u64) {
+    collect_dependencies(visit.ir.inspect(node_at(reduction.first,0u64,N_VALUE_CODE)).first,visit);
+   }
+   collect_dependencies(visit.ir.inspect(reduction.left).first,visit);
+   collect_dependencies(visit.ir.inspect(reduction.right).first,visit);
+  }
  }
+}
+
+void queue_dependency(inout ReadList pending,DependencyUnit unit,DependencyOwner owner) on cpu {
+ if (unit.body.count!=0u64 && (owner.present==0 || compare_effect_name(unit.name,owner.name)==0)) {
+  unsafe_position<Span>(append_read(pending,size_of<Span>()))=unit.body;
+ }
+}
+
+extern "C" ReadList seed_dependencies(DependencySeedHost host) on cpu
+ requires nonzero(host.next) requires nonzero(host.lookup) {
+ ReadList pending=ReadList(ReadStorage(address(),0u64),0u64);
+ while (true) {
+  DependencyText name=host.next(host.iterator);
+  if (name.data==address()) { return pending; }
+  queue_dependency(pending,host.lookup(host.units,name),host.owner);
+ }
+}
+
+void expand_dependency_body(Span code,DependencyClosureHost host,inout ReadList pending) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
+ usize index=0u64;
+ while (index<code.count) {
+  View instruction=host.ir.inspect(node_at(code,index,N_INSTRUCTION));
+  index+=1u64;
+  if (effect_blocks(instruction.tag)) {
+   expand_dependency_body(instruction.first,host,pending);
+   expand_dependency_body(instruction.second,host,pending);
+  } else {
+   DependencyText name=dependency_target(instruction,host.ir);
+   if (name.data!=address() && host.insert(host.required,name)!=0) {
+    queue_dependency(pending,host.lookup(host.units,name),host.owner);
+   }
+  }
+ }
+}
+
+extern "C" void expand_dependencies(inout ReadList pending,DependencyClosureHost host) on cpu
+ requires nonzero(host.ir.inspect) requires nonzero(host.lookup) requires nonzero(host.insert) {
+ while (pending.count!=0u64) {
+  pending.count-=1u64;
+  Span body=unsafe_position<Span>(read_row(pending.storage,pending.count,size_of<Span>()));
+  expand_dependency_body(body,host,pending);
+ }
+}
+
+extern "C" void release_dependencies(address data,usize capacity) on cpu {
+ release_reads(ReadStorage(data,capacity));
 }
 
 extern "C" u32 frame_other(address roots,usize reg) on cpu {

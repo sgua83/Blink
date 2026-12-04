@@ -2,12 +2,11 @@
 use super::*;
 use cooperative::Argument;
 use returns::Returned;
-use std::{ffi::c_void, ptr};
-mod call_effects;
+use std::{collections::{btree_map, btree_set}, ffi::c_void, ptr};
+use crate::{ir::dataflow::{self, Host as IrHost, Span as IrSpan}, names::Bytes};
 mod owned_cleanup;
 mod task_completion;
 mod task_callbacks;
-mod dependencies;
 mod failure_lowering;
 mod model;
 pub(super) use model::{rebind_model,translate_returned,translate_in_place};
@@ -2662,10 +2661,67 @@ fn seal_module_calls(world: &World, units: &mut Units) -> Result<()> {
     Ok(())
 }
 
-// The existing Module owns the closed effect; no second call graph is built.
-fn failure_effects(module: &mut Module) {
-    call_effects::fallibility(module);
+// The B effect graph borrows the original flag through the final propagation.
+#[repr(C)]
+struct EffectUnit {
+    name: Bytes,
+    code: IrSpan,
+    roots: IrSpan,
+    outputs: IrSpan,
+    flag: *mut bool,
 }
+
+unsafe extern "C-unwind" {
+    #[link_name = "bootstrap.ir_call_effects::infer_call_effects"]
+    fn infer_call_effects(
+        count: usize, cursor: *mut c_void,
+        next: unsafe extern "C-unwind" fn(*mut c_void) -> EffectUnit,
+        ir: IrHost, failures: u32,
+    );
+}
+
+fn effect_unit(name: &str, unit: &mut Unit, failures: bool) -> EffectUnit {
+    let Unit { contract, function, .. } = unit;
+    let mut row = EffectUnit {
+        name: Bytes::new(name),
+        code: IrSpan::EMPTY,
+        roots: IrSpan::EMPTY,
+        outputs: IrSpan::EMPTY,
+        flag: if failures { &mut contract.fallible } else { &mut contract.frame },
+    };
+    if let Some(function) = function {
+        let body = &function.body;
+        row.code = IrSpan::slice(&body.code);
+        if !failures {
+            row.roots = IrSpan::slice(&body.inputs[..2]);
+            row.outputs = IrSpan::slice(&body.outputs);
+        }
+    }
+    row
+}
+
+unsafe extern "C-unwind" fn next_failure(cursor: *mut c_void) -> EffectUnit {
+    let units = unsafe { &mut *cursor.cast::<btree_map::IterMut<'_, String, Option<Unit>>>() };
+    let (name, unit) = units.next().unwrap();
+    effect_unit(name, unit.as_mut().unwrap(), true)
+}
+
+unsafe extern "C-unwind" fn next_frame(cursor: *mut c_void) -> EffectUnit {
+    let units = unsafe { &mut *cursor.cast::<btree_map::IterMut<'_, String, Unit>>() };
+    let (name, unit) = units.next().unwrap();
+    effect_unit(name, unit, false)
+}
+
+fn failure_effects(module: &mut Module) {
+    let mut units = module.units.iter_mut();
+    unsafe { infer_call_effects(units.len(), ptr::from_mut(&mut units).cast(), next_failure, dataflow::HOST, 1) };
+}
+
+fn frame_effects(units: &mut BTreeMap<String, Unit>) {
+    let mut units = units.iter_mut();
+    unsafe { infer_call_effects(units.len(), ptr::from_mut(&mut units).cast(), next_frame, dataflow::HOST, 0) };
+}
+
 struct FailureContext<'a> {
     program: &'a Program,
     output_scopes: &'a mut usize,
@@ -2846,11 +2902,11 @@ async fn lower_module_failures(
 }
 
 async fn bind_range_body(
-    world: &World, body: &mut ValueCode, framed: &BTreeSet<String>, fallible: &BTreeSet<String>,
+    world: &World, body: &mut ValueCode, framed: &impl Fn(&str) -> bool, fallible: &BTreeSet<String>,
     offset: Option<u32>, scoped: bool,
 ) -> Result<()> {
     let mut uses=false;
-    calls(&mut body.code,&mut |call|uses|=matches!(&call.target,CallTarget::Defined(name)if framed.contains(name)));
+    calls(&mut body.code,&mut |call|uses|=matches!(&call.target,CallTarget::Defined(name)if framed(name)));
     if uses {
         let offset = offset.unwrap();
         let frame = match body.code.as_slice() {
@@ -2868,7 +2924,7 @@ async fn bind_range_body(
             }
         };
         calls(&mut body.code,&mut |call|{
-            if matches!(&call.target,CallTarget::Defined(name)if framed.contains(name)) {
+            if matches!(&call.target,CallTarget::Defined(name)if framed(name)) {
                 call.arguments.insert(0,CallArgument::Value{origin:Some(Arc::new(ArgumentOrigin::Frame)),dataset_borrow:None,ty:application::pointer_type(),values:frame.clone()});
             }
         });
@@ -2880,7 +2936,7 @@ async fn bind_range_body(
     Ok(())
 }
 async fn bind_range_program(
-    world: &World, program: &mut Program, framed: &BTreeSet<String>, fallible: &BTreeSet<String>,
+    world: &World, program: &mut Program, framed: &impl Fn(&str) -> bool, fallible: &BTreeSet<String>,
     needs_frame: bool, scoped: impl Fn(usize) -> bool,
 ) -> Result<()> {
     if needs_frame && program.native_frame.is_none() {
@@ -2956,7 +3012,7 @@ impl crate::module::ModuleCodeBuild {
         } else {
             let range = unsafe { &mut *self.ranges[index - self.functions.len()].get() };
             let world = World::new(self.declarations.clone(), worker.clone());
-            unsafe { world.run(bind_range_program(&world, &mut range.program, &self.framed, &self.fallible,
+            unsafe { world.run(bind_range_program(&world, &mut range.program, &|name| self.framed.contains(name), &self.fallible,
                 range.needs_frame, |index| range.scoped.contains(&index))) }?;
             if let Some(source) = &range.deferred_source {
                 crate::optimize::optimize(&mut range.program, worker)
@@ -2976,6 +3032,112 @@ impl crate::module::ModuleCodeBuild {
         let resources = application::module_resources(&mut functions, resources);
         crate::module::ModuleCode { functions, resources }
     }
+}
+
+#[repr(C)]
+struct DependencyOwner {
+    present: u32,
+    name: Bytes,
+}
+
+#[repr(C)]
+struct DependencyUnit {
+    body: IrSpan,
+    module: Bytes,
+}
+
+type NativeUnits = BTreeMap<String, Unit>;
+type Dependencies = BTreeSet<String>;
+
+#[repr(C)]
+struct DependencyVisit {
+    output: *mut Dependencies,
+    ir: IrHost,
+    add: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes),
+}
+
+#[repr(C)]
+struct DependencySeed<'a> {
+    roots: *mut btree_set::Iter<'a, String>,
+    units: *const NativeUnits,
+    owner: DependencyOwner,
+    next: unsafe extern "C-unwind" fn(*mut btree_set::Iter<'_, String>) -> Bytes,
+    lookup: unsafe extern "C-unwind" fn(*const NativeUnits, Bytes) -> DependencyUnit,
+}
+
+#[repr(C)]
+struct DependencyClosure {
+    units: *const NativeUnits,
+    required: *mut Dependencies,
+    owner: DependencyOwner,
+    ir: IrHost,
+    lookup: unsafe extern "C-unwind" fn(*const NativeUnits, Bytes) -> DependencyUnit,
+    insert: unsafe extern "C-unwind" fn(*mut Dependencies, Bytes) -> u32,
+}
+
+#[repr(C)]
+struct DependencyWork {
+    data: *mut c_void,
+    capacity: usize,
+    count: usize,
+}
+
+impl Drop for DependencyWork {
+    fn drop(&mut self) {
+        // The B list owns this allocation and the original code owns the spans.
+        unsafe { release_dependencies(self.data, self.capacity) };
+    }
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "bootstrap.ir_call_effects::collect_dependencies"]
+    fn collect_dependencies(code: IrSpan, visit: DependencyVisit);
+    #[link_name = "bootstrap.ir_call_effects::collect_program_dependencies"]
+    fn collect_program_dependencies(stages: IrSpan, visit: DependencyVisit);
+    #[link_name = "bootstrap.ir_call_effects::seed_dependencies"]
+    fn seed_dependencies(seed: DependencySeed<'_>) -> DependencyWork;
+    #[link_name = "bootstrap.ir_call_effects::expand_dependencies"]
+    fn expand_dependencies(work: &mut DependencyWork, closure: DependencyClosure);
+    #[link_name = "bootstrap.ir_call_effects::release_dependencies"]
+    fn release_dependencies(data: *mut c_void, capacity: usize);
+}
+
+unsafe extern "C-unwind" fn insert_dependency(output: *mut Dependencies, name: Bytes) -> u32 {
+    let name = unsafe { name.text() };
+    let output = unsafe { &mut *output };
+    u32::from(!output.contains(name) && output.insert(name.into()))
+}
+
+unsafe extern "C-unwind" fn add_dependency(output: *mut Dependencies, name: Bytes) {
+    unsafe { insert_dependency(output, name) };
+}
+
+unsafe extern "C-unwind" fn next_dependency(roots: *mut btree_set::Iter<'_, String>) -> Bytes {
+    unsafe { &mut *roots }.next().map_or_else(Bytes::absent, |name| Bytes::new(name))
+}
+
+unsafe extern "C-unwind" fn dependency_unit(units: *const NativeUnits, name: Bytes) -> DependencyUnit {
+    let unit = &unsafe { &*units }[unsafe { name.text() }];
+    let body = unit.function.as_ref().map_or(IrSpan::EMPTY, |function| IrSpan::slice(&function.body.code));
+    DependencyUnit { body, module: Bytes::new(&unit.module) }
+}
+
+fn direct_dependencies(source: IrSpan, collect: unsafe extern "C-unwind" fn(IrSpan, DependencyVisit)) -> Dependencies {
+    let mut output = Dependencies::new();
+    unsafe { collect(source, DependencyVisit { output: &mut output, ir: dataflow::HOST, add: add_dependency }) };
+    output
+}
+
+fn close_dependencies(units: &NativeUnits, required: &mut Dependencies, owner: Option<&str>) {
+    let module = || DependencyOwner { present: u32::from(owner.is_some()), name: Bytes::new(owner.unwrap_or("")) };
+    let mut pending = {
+        let mut roots = required.iter();
+        unsafe { seed_dependencies(DependencySeed { roots: &mut roots, units, owner: module(),
+            next: next_dependency, lookup: dependency_unit }) }
+    };
+    // The set's root iterator ends before B publishes additional names into it.
+    unsafe { expand_dependencies(&mut pending, DependencyClosure { units, required, owner: module(),
+        ir: dataflow::HOST, lookup: dependency_unit, insert: insert_dependency }) };
 }
 
 async fn finalize(
@@ -2998,7 +3160,7 @@ async fn finalize(
         .chain(pending_programs.iter_mut().map(|pending|
             (&mut pending.program, &pending.scopes, pending.deferred_source.as_deref())))
         .map(|(program, scopes, source)| {
-            let names=dependencies::program(program);
+            let names=direct_dependencies(IrSpan::slice(&program.stages), collect_program_dependencies);
             (program, scopes, source, names)
         }).collect::<Vec<_>>();
     let mut reachable = entries.clone();
@@ -3006,7 +3168,7 @@ async fn finalize(
     let mut units = std::mem::take(&mut module.units).into_iter()
         .map(|(name, unit)| (name, unit.unwrap()))
         .collect::<BTreeMap<_, _>>();
-    dependencies::complete(&units, &mut reachable, owner);
+    close_dependencies(&units, &mut reachable, owner);
     if standalone {
         // Carry the external contracts of the whole emitted code closure.
         imports.retain(|name, _| reachable.contains(name));
@@ -3015,7 +3177,7 @@ async fn finalize(
     if let Some((body,model))=&mut root {
         lower_dataset_borrows(body,model,&|callee|&units[callee].contract,false);
     }
-    let frame=call_effects::frame(&mut units);
+    frame_effects(&mut units);
     for (name, unit) in &mut units {
         if unit.c_abi && unit.contract.frame {
             return unit.source.fail(unit.span, "B263", "C入口的实际调用闭包需要Frame；C ABI不能隐式取得执行上下文");
@@ -3026,19 +3188,27 @@ async fn finalize(
         }
     }
     let mut range_frames = Vec::new();
+    let mut deferred_frames = BTreeSet::new();
     for (program, scopes, source, names) in &mut programs {
+        let mut needs_frame = false;
         for name in names.iter() {
-            if frame.contains(name) && program.target()!=Target::Cpu {
-                let unit = &units[name];
-                return unit.source.fail(unit.span, "B263", "该范围产物尚未交接真实Frame及同源资源定义");
+            let unit = &units[name];
+            if unit.contract.frame {
+                if program.target() != Target::Cpu {
+                    return unit.source.fail(unit.span, "B263", "该范围产物尚未交接真实Frame及同源资源定义");
+                }
+                needs_frame = true;
+                if owner.is_some() {
+                    deferred_frames.insert(name.clone());
+                }
             }
         }
-        let needs_frame=names.iter().any(|name|frame.contains(name));
         if owner.is_some() {
             range_frames.push(needs_frame);
             continue;
         }
-        unsafe { world.call(bind_range_program(world, program, &frame, &fallible, needs_frame, |index| scopes.contains_key(&index))).await }?;
+        unsafe { world.call(bind_range_program(world, program, &|name| units[name].contract.frame,
+            &fallible, needs_frame, |index| scopes.contains_key(&index))).await }?;
         if let Some(source) = source {
             crate::optimize::optimize(program, &world.worker)
                 .map_err(|error| crate::compiler::diagnostic(source, error))?;
@@ -3056,7 +3226,7 @@ async fn finalize(
     };
     let exports = owner.map_or_else(BTreeSet::new, |owner| export_residency_contracts(owner, &units, entries, &reachable));
     let unframed = units.iter()
-        .filter(|(name, unit)| reachable.contains(*name) && unit.function.is_some() && !frame.contains(*name))
+        .filter(|(name, unit)| reachable.contains(*name) && unit.function.is_some() && !unit.contract.frame)
         .map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
     if let Some((body,_)) = &mut root {
         prune_frames(body, &unframed);
@@ -3069,7 +3239,7 @@ async fn finalize(
         module_exports: BTreeMap::new(),
         resources,
         unframed,
-        framed: frame,
+        framed: deferred_frames,
         fallible,
         ranges,
     };
@@ -3096,7 +3266,7 @@ async fn finalize(
     Ok(result)
 }
 pub(super) async fn finish(world:&World, module: Module, root: &mut ValueCode, model:&view_contracts::Function) -> Result<Finalized> {
-    let roots = dependencies::code(&root.code);
+    let roots = direct_dependencies(IrSpan::slice(&root.code), collect_dependencies);
     unsafe { world.call(finalize(world, module, roots, Some((root,model)), None, &mut [])).await }
 }
 pub(super) async fn finish_program(
