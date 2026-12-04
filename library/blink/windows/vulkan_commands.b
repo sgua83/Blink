@@ -104,3 +104,280 @@ extern "C" void release_recording(address owner, address device, cfn<void,addres
         destroy_pool(device, recording.pool, address());
     }
 }
+
+u32 dispatch_word(address words,usize index) on cpu {
+    return unsafe_position<u32>(unsafe_address(address_bits(words)+index*size_of<u32>()));
+}
+
+extern "C" bool uses_packed_dispatch(address words,usize count) on cpu {
+    usize index=5u64;
+    while(index<count){
+        let header=dispatch_word(words,index);
+        let length=usize(header>>16);
+        if(length==0u64||length>count-index){break;}
+        let opcode=header&65535;
+        if(opcode==54){break;}
+        if(opcode==15&&length>=5u64&&dispatch_word(words,index+1u64)==5
+            &&dispatch_word(words,index+3u64)==0x70657270&&dispatch_word(words,index+4u64)==0x00657261){
+            return true;
+        }
+        index+=length;
+    }
+    return false;
+}
+
+u32 rounded_groups(u32 count,u32 width) on cpu requires nonzero(width) {
+    return count/width+u32(count%width!=0);
+}
+
+extern "C" u32 scan_group_count(u32 count,u32 width) on cpu requires nonzero(width) {
+    return max(1,rounded_groups(count,width));
+}
+
+extern "C" usize scan_level_count(u32 count,u32 width) on cpu requires nonzero(width) {
+    usize levels=1u64;
+    u32 length=count;
+    while(length>width){
+        length=rounded_groups(length,width);
+        levels+=1u64;
+    }
+    return levels;
+}
+
+extern "C" usize prefix_continuation(ScanGeometry geometry,bool packed) on cpu {
+    return packed ? 1u64 : usize(geometry.prefix_levels);
+}
+
+extern "C" usize prefix_argument_records(ScanGeometry geometry,ScanDispatchKind kind,u32 count,u32 histogram,bool packed)
+    on cpu requires nonzero(geometry.width) {
+    if(kind==ScanDispatchKind::Selection){
+        return packed ? max(2u64,scan_level_count(count,geometry.width)) : usize(geometry.prefix_levels)+1u64;
+    }
+    if(kind==ScanDispatchKind::Map){return 1u64;}
+    if(kind==ScanDispatchKind::Sort){
+        return packed ? 1u64+scan_level_count(histogram,geometry.width) : usize(geometry.prefix_levels)*2u64;
+    }
+    return packed ? scan_level_count(count,geometry.width) : usize(geometry.prefix_levels);
+}
+
+extern "C" u32 allocate_scan_rows(u32 count,u32 width,u32 words,bool legacy,address context,
+    cfn<u32,address,u32,u32> allocate) on cpu requires nonzero(width) requires nonzero(allocate) {
+    let levels=scan_level_count(count,width);
+    usize level=0u64;
+    u32 length=count;
+    while(level<levels){
+        length=scan_group_count(length,width);
+        let continuing=level+1u64<levels;
+        if((continuing||legacy)&&allocate(context,length,words)==0){return 0;}
+        if(continuing&&allocate(context,length,words)==0){return 0;}
+        level+=1u64;
+    }
+    return 1;
+}
+
+void scan_barrier(ScanRecording recording,u32 source_stage,u32 target_stage,u32 source_access,u32 target_access) on cpu
+    requires nonzero(recording.emit) {
+    recording.emit(recording.context,ScanCommand(ScanCommandKind::Barrier,source_stage,target_stage,source_access,target_access,0,0u64,0u64));
+}
+
+void scan_bind(ScanRecording recording,ScanCommandKind kind,u64 handle) on cpu requires nonzero(recording.emit) {
+    recording.emit(recording.context,ScanCommand(kind,0,0,0,0,0,handle,0u64));
+}
+
+void scan_uniforms(address uniforms,u32 first,u32 second) on cpu {
+    unsafe_position<u32>(uniforms)=first;
+    unsafe_position<u32>(unsafe_address(address_bits(uniforms)+size_of<u32>()))=second;
+}
+
+extern "C" void record_prefix_prepare(ScanRecording recording,bool reused) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.stage_width) {
+    if(reused){scan_barrier(recording,0x802,0x800,0x61,0x40);}
+    scan_bind(recording,ScanCommandKind::BindPipeline,recording.preparation);
+    scan_uniforms(recording.uniforms,min(recording.limit_x,rounded_groups(recording.partition,recording.stage_width)),recording.limit_y);
+    recording.emit(recording.context,ScanCommand(ScanCommandKind::Direct,0,0,0,0,1,0u64,0u64));
+    scan_barrier(recording,0x800,0x802,0x40,0x21);
+}
+
+extern "C" void record_prefix_dispatch(ScanRecording recording,u64 pipeline,usize level) on cpu
+    requires nonzero(recording.emit) {
+    scan_bind(recording,ScanCommandKind::BindPipeline,pipeline);
+    let offset=level*usize(recording.geometry.record_bytes);
+    scan_uniforms(recording.uniforms,0,u32(offset/size_of<u32>()));
+    recording.emit(recording.context,ScanCommand(ScanCommandKind::Indirect,0,0,0,0,0,recording.arguments.value.buffer,offset));
+}
+
+extern "C" void record_scan_dispatch(ScanRecording recording,u64 pipeline,u32 count,usize level) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x)
+    requires nonzero(recording.partition) {
+    if(recording.arguments.present!=0){
+        record_prefix_dispatch(recording,pipeline,level);
+        return;
+    }
+    scan_bind(recording,ScanCommandKind::BindPipeline,pipeline);
+    let width=recording.geometry.width;
+    let group_count=scan_group_count(count,width);
+    let batch=min(recording.limit_x,rounded_groups(recording.partition,width));
+    u32 begin=0;
+    while(begin<group_count){
+        let groups=min(group_count-begin,batch);
+        scan_uniforms(recording.uniforms,count,begin*width);
+        recording.emit(recording.context,ScanCommand(ScanCommandKind::Direct,0,0,0,0,groups,0u64,0u64));
+        begin+=groups;
+    }
+}
+
+ScanOptionalBuffer missing_scan_buffer() on cpu {
+    return ScanOptionalBuffer(ScanBuffer(0u64,0u64,0u64),0);
+}
+
+ScanOptionalBuffer scan_buffer(ScanBuffer value) on cpu {
+    return ScanOptionalBuffer(value,1);
+}
+
+ScanOptionalBuffer scan_summary(ScanDescriptors owner,usize index) on cpu requires nonzero(owner.buffer) {
+    return index<owner.temporary ? scan_buffer(owner.buffer(owner.context,index)) : missing_scan_buffer();
+}
+
+address scan_set_slot(address sets,usize index) on cpu {
+    return unsafe_address(address_bits(sets)+index*size_of<u64>());
+}
+
+ScanSet scan_descriptor_request(ScanInputs input,ScanBuffer source,ScanBuffer target,ScanOptionalBuffer auxiliary,bool source_override) on cpu {
+    let missing=missing_scan_buffer();
+    let incoming=scan_buffer(source);
+    let outgoing=scan_buffer(target);
+    let distinct=input.source!=input.target;
+    let bindings=array<ScanBinding,2>(ScanBinding(distinct ? incoming : missing,input.source),ScanBinding(outgoing,input.target));
+    return ScanSet(bindings,auxiliary,input.arguments,input.target==input.selection ? outgoing : missing,
+        !distinct&&source_override ? incoming : missing);
+}
+
+extern "C" u32 select_scan_sets(ScanDescriptors owner,ScanGeometry geometry,ScanInputs input,address output) on cpu
+    requires nonzero(geometry.width) requires nonzero(owner.buffer) requires nonzero(owner.set) {
+    let levels=scan_level_count(input.count,geometry.width);
+    usize level=0u64;
+    while(level<levels){
+        let slot=scan_set_slot(output,level);
+        if(level==0u64&&input.first_set!=0u64){
+            unsafe_position<u64>(slot)=input.first_set;
+        }else{
+            let source=level==0u64 ? input.input : owner.buffer(owner.context,(level-1u64)*2u64);
+            let target=level==0u64 ? input.output : owner.buffer(owner.context,(level-1u64)*2u64+1u64);
+            let config=scan_descriptor_request(input,source,target,scan_summary(owner,level*2u64),level>0u64);
+            if(owner.set(owner.context,config,slot)==0){return 0;}
+        }
+        level+=1u64;
+    }
+    level=levels-1u64;
+    while(level>0u64){
+        level-=1u64;
+        let source=owner.buffer(owner.context,level*2u64+1u64);
+        let target=level==0u64 ? input.output : owner.buffer(owner.context,(level-1u64)*2u64+1u64);
+        let auxiliary=level==0u64&&input.segmented!=0 ? scan_summary(owner,0u64) : missing_scan_buffer();
+        let config=scan_descriptor_request(input,source,target,auxiliary,true);
+        if(owner.set(owner.context,config,scan_set_slot(output,levels+level))==0){return 0;}
+    }
+    return 1;
+}
+
+u32 scan_length(u32 count,u32 width,usize level) on cpu requires nonzero(width) {
+    u32 length=count;
+    usize remaining=level;
+    while(remaining>0u64){
+        length=rounded_groups(length,width);
+        remaining-=1u64;
+    }
+    return length;
+}
+
+u64 scan_level_pipeline(ScanPlan plan,usize level,usize levels) on cpu {
+    if(level+1u64==levels&&plan.alternate!=0u64){return plan.alternate;}
+    return level==0u64 ? plan.kernels[0] : plan.kernels[1];
+}
+
+extern "C" void record_scan_levels(ScanRecording recording,ScanPlan plan,address sets) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x)
+    requires nonzero(recording.partition) {
+    let width=recording.geometry.width;
+    let levels=scan_level_count(plan.count,width);
+    usize level=0u64;
+    while(level<levels){
+        if(level>0u64){
+            scan_barrier(recording,0x800,0x800,0x40,0x60);
+            scan_bind(recording,ScanCommandKind::BindSet,unsafe_position<u64>(scan_set_slot(sets,level)));
+        }
+        record_scan_dispatch(recording,scan_level_pipeline(plan,level,levels),scan_length(plan.count,width,level),plan.argument_base+level);
+        level+=1u64;
+    }
+    level=levels-1u64;
+    while(level>0u64){
+        level-=1u64;
+        scan_barrier(recording,0x800,0x800,0x40,0x60);
+        scan_bind(recording,ScanCommandKind::BindSet,unsafe_position<u64>(scan_set_slot(sets,levels+level)));
+        let pipeline=level==0u64 ? plan.kernels[3] : plan.kernels[2];
+        record_scan_dispatch(recording,pipeline,scan_length(plan.count,width,level),plan.argument_base+level);
+    }
+}
+
+extern "C" u32 record_scan(ScanRecording recording,ScanPlan plan,ScanDescriptors owner,ScanInputs input,address sets,bool reused) on cpu
+    requires nonzero(recording.emit) requires nonzero(recording.geometry.width) requires nonzero(recording.limit_x) requires nonzero(recording.partition)
+    requires nonzero(recording.stage_width) requires nonzero(owner.buffer) requires nonzero(owner.set) {
+    if(select_scan_sets(owner,recording.geometry,input,sets)==0){return 0;}
+    scan_bind(recording,ScanCommandKind::BindSet,unsafe_position<u64>(sets));
+    if(recording.arguments.present!=0){record_prefix_prepare(recording,reused);}
+    record_scan_levels(recording,plan,sets);
+    return 1;
+}
+
+ScanSet segmented_descriptor(usize source,usize target,ScanOptionalBuffer incoming,ScanOptionalBuffer outgoing,
+    ScanOptionalBuffer auxiliary,ScanOptionalBuffer arguments) on cpu {
+    let missing=missing_scan_buffer();
+    let distinct=source!=target;
+    let bindings=array<ScanBinding,2>(ScanBinding(distinct ? incoming : missing,source),ScanBinding(outgoing,target));
+    return ScanSet(bindings,auxiliary,arguments,missing,distinct ? missing : incoming);
+}
+
+extern "C" u32 record_segmented_reduce(ScanRecording recording,ScanPlan plan,ScanDescriptors owner,usize source,usize target,
+    ScanOptionalBuffer arguments,bool reused) on cpu requires nonzero(recording.emit) requires nonzero(recording.geometry.width)
+    requires nonzero(recording.limit_x) requires nonzero(recording.partition) requires nonzero(recording.stage_width)
+    requires nonzero(owner.buffer) requires nonzero(owner.set) {
+    let width=recording.geometry.width;
+    let levels=scan_level_count(plan.count,width);
+    let missing=missing_scan_buffer();
+    usize level=0u64;
+    while(level<levels){
+        if(level>0u64){scan_barrier(recording,0x800,0x800,0x40,0x60);}
+        let incoming=level==0u64 ? missing : scan_buffer(owner.buffer(owner.context,(level-1u64)*2u64));
+        let outgoing=level==0u64 ? missing : scan_buffer(owner.buffer(owner.context,(level-1u64)*2u64+1u64));
+        let config=segmented_descriptor(source,target,incoming,outgoing,scan_summary(owner,level*2u64),arguments);
+        u64 set=0u64;
+        if(owner.set(owner.context,config,address_of(set))==0){return 0;}
+        scan_bind(recording,ScanCommandKind::BindSet,set);
+        if(level==0u64&&recording.arguments.present!=0){record_prefix_prepare(recording,reused);}
+        record_scan_dispatch(recording,scan_level_pipeline(plan,level,levels),scan_length(plan.count,width,level),level);
+        level+=1u64;
+    }
+    // Only summary layers propagate backward. The final dispatch reads the original input.
+    level=levels-1u64;
+    while(level>1u64){
+        level-=1u64;
+        scan_barrier(recording,0x800,0x800,0x40,0x60);
+        let incoming=scan_buffer(owner.buffer(owner.context,level*2u64+1u64));
+        let outgoing=scan_buffer(owner.buffer(owner.context,(level-1u64)*2u64+1u64));
+        let config=segmented_descriptor(source,target,incoming,outgoing,missing,arguments);
+        u64 set=0u64;
+        if(owner.set(owner.context,config,address_of(set))==0){return 0;}
+        scan_bind(recording,ScanCommandKind::BindSet,set);
+        record_scan_dispatch(recording,plan.kernels[2],scan_length(plan.count,width,level),level);
+    }
+    scan_barrier(recording,0x800,0x800,0x40,0x60);
+    if(levels>1u64){
+        let auxiliary=scan_buffer(owner.buffer(owner.context,1u64));
+        let config=segmented_descriptor(source,target,missing,missing,auxiliary,arguments);
+        u64 set=0u64;
+        if(owner.set(owner.context,config,address_of(set))==0){return 0;}
+        scan_bind(recording,ScanCommandKind::BindSet,set);
+    }
+    record_scan_dispatch(recording,plan.kernels[3],plan.count,0u64);
+    return 1;
+}
