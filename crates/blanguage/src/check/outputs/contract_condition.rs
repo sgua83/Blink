@@ -252,8 +252,10 @@ unsafe extern "C" fn parameter(ctx: Address, name: Bytes) -> u32 {
 }
 unsafe extern "C" fn lookup(ctx: Address, name: Bytes) -> Lookup {
     let ctx = unsafe { binding_context(ctx) };
-    let (world, definition) = (ctx.world, &ctx.definition);
-    let found = world.resolve(unsafe { name.text() }, definition.module, definition.imports, true).unique();
+    find_condition_constant(ctx.world, ctx.definition, unsafe { name.text() })
+}
+fn find_condition_constant(world: &World, definition: ConditionScope<'_>, name: &str) -> Lookup {
+    let found = world.resolve(name, definition.module, definition.imports, true).unique();
     if let Some((key, definition)) = found.as_ref().and_then(|key| world.functions.get_key_value(key)) {
         Lookup { key: Bytes::of(key), found: 1, constant: u32::from(definition.function.kind() == FunctionKind::Constant), is_public: u32::from(definition.public) }
     } else { Lookup { key: Bytes::of(""), found: 0, constant: 0, is_public: 0 } }
@@ -408,7 +410,22 @@ pub(super) fn add_input_names(condition: &OutputCondition, names: &mut BTreeSet<
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct PathStart { name: Bytes, base: Address, length: Address, kind: u32 }
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum PathValueKind { Snapshot, CapturedLength, Constant, MissingInput, UnknownName, PrivateConstant }
+
+#[repr(C)]
+struct PathValueRoot { value: Address, key: Bytes, kind: PathValueKind }
+
+#[repr(C)]
+struct PathValueHost {
+    input: unsafe extern "C" fn(Address, Bytes, u32) -> Address,
+    parameter: unsafe extern "C" fn(Address, Bytes) -> u32,
+    lookup: unsafe extern "C" fn(Address, Bytes) -> Lookup,
+}
 
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -421,6 +438,8 @@ pub(super) enum PathMode { Declaration, Type, Value }
 unsafe extern "C" {
     #[link_name = "bootstrap.contract_condition::path_start"]
     fn path_start(value: Address, inspect: unsafe extern "C" fn(*const c_void) -> Condition) -> PathStart;
+    #[link_name = "bootstrap.contract_condition::path_value_root"]
+    fn path_value_root(path: PathStart, returned: Address, public: u32, context: Address, host: PathValueHost) -> PathValueRoot;
     #[link_name = "bootstrap.contract_condition::path_fields"]
     fn path_fields(value: Address, stop: Address, mode: PathMode, context: Address,
         inspect: unsafe extern "C" fn(*const c_void) -> Condition, layout: unsafe extern "C" fn(Address) -> u32,
@@ -442,7 +461,6 @@ impl<'a> ConditionPath<'a> {
 
     pub(super) fn name(&self) -> &'a str { unsafe { self.start.name.text() } }
     pub(super) fn returned(&self) -> bool { self.start.kind == 2 }
-    pub(super) fn has_direct_length(&self) -> bool { !self.start.length.is_null() }
 
     pub(super) fn fields<S, L, F>(&self, mode: PathMode, from_length: bool, state: &mut S, layout: L, field: F) -> Result<()>
     where
@@ -487,27 +505,53 @@ async fn path(
     let Some(path) = ConditionPath::new(value) else {
         return builder.fail(span, "B225", "输出条件的字段选择来自输入或 returned 的声明布局");
     };
-    let name = path.name();
-    let length = path.has_direct_length().then(|| inputs.get(&format!("{name}.length"))).flatten();
-    let value = if let Some(value) = length.or_else(|| if path.returned() { returned } else { inputs.get(name) }) {
-        value.clone()
-    } else {
-        if path.returned() || definition.condition_scope().has_parameter(name) {
+    struct Roots<'a> {
+        world: &'a World,
+        definition: ConditionScope<'a>,
+        inputs: &'a BTreeMap<String, Value>,
+    }
+    unsafe extern "C" fn input(ctx: Address, name: Bytes, captured_length: u32) -> Address {
+        let roots = unsafe { borrowed::<Roots<'_>>(ctx) };
+        let name = unsafe { name.text() };
+        let value = if captured_length != 0 {
+            roots.inputs.get(&format!("{name}.length"))
+        } else {
+            roots.inputs.get(name)
+        };
+        value.map_or(ptr::null_mut(), address)
+    }
+    unsafe extern "C" fn parameter(ctx: Address, name: Bytes) -> u32 {
+        let roots = unsafe { borrowed::<Roots<'_>>(ctx) };
+        u32::from(roots.definition.has_parameter(unsafe { name.text() }))
+    }
+    unsafe extern "C" fn lookup(ctx: Address, name: Bytes) -> Lookup {
+        let roots = unsafe { borrowed::<Roots<'_>>(ctx) };
+        find_condition_constant(roots.world, roots.definition, unsafe { name.text() })
+    }
+
+    let roots = Roots { world: builder.world, definition: definition.condition_scope(), inputs };
+    let root = unsafe { path_value_root(path.start, returned.map_or(ptr::null_mut(), address),
+        u32::from(definition.public), address(&roots), PathValueHost { input, parameter, lookup }) };
+    let value = match root.kind {
+        PathValueKind::Snapshot | PathValueKind::CapturedLength => unsafe { borrowed::<Value>(root.value) }.clone(),
+        PathValueKind::Constant => {
+            let key = unsafe { root.key.text() };
+            let constant = unsafe { builder.world.call(constant::evaluate(builder.world, key, &[])).await }?;
+            let (ty, bits, origin) = constant.value.clone();
+            builder.evaluated_constant(ty, bits, origin)
+        }
+        PathValueKind::MissingInput => {
             return definition.source.fail(span, "B225", "输出条件只引用按值输入快照、资源长度和实际 returned");
         }
-        let key = builder.world.resolve(name, &definition.module, &definition.imports, true).unique()
-            .filter(|key| builder.world.functions[key].function.kind() == FunctionKind::Constant)
-            .ok_or_else(|| Diagnostic { source: definition.source.clone(), span, code: "B225",
-                message: format!("输出条件没有输入或编译期常量 {name}") })?;
-        if definition.public && !builder.world.functions[&key].public {
+        PathValueKind::UnknownName => {
+            return definition.source.fail(span, "B225", format!("输出条件没有输入或编译期常量 {}", path.name()));
+        }
+        PathValueKind::PrivateConstant => {
             return definition.source.fail(span, "B225", "公开输出条件的模块常量必须在接口中可见");
         }
-        let constant = unsafe { builder.world.call(constant::evaluate(builder.world, &key, &[])).await }?;
-        let (ty, bits, origin) = constant.value.clone();
-        builder.evaluated_constant(ty, bits, origin)
     };
     let mut current = Some(value);
-    path.fields(PathMode::Value, length.is_some(), &mut current,
+    path.fields(PathMode::Value, matches!(root.kind, PathValueKind::CapturedLength), &mut current,
         |current| current.as_ref().map(|value| &value.ty), |current, action, field| {
             let value = current.take().unwrap();
             *current = Some(match action {

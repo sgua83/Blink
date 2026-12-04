@@ -604,6 +604,27 @@ extern "C" PathStart path_start(address value,cfn<Condition,address> inspect) on
     return PathStart(child.name,current,length,returned_name(child.name)?2:1);
 }
 
+extern "C" PathValueRoot path_value_root(PathStart path,address returned,u32 is_public,address context,PathValueHost host) on cpu
+    requires nonzero(host.input) requires nonzero(host.parameter) requires nonzero(host.lookup)
+{
+    Bytes no_key=Bytes(nil(),0u64);
+    if(!empty(path.length)) {
+        address length=host.input(context,path.name,1);
+        if(!empty(length)){return PathValueRoot(length,no_key,PathValueKind::CapturedLength);}
+    }
+    if(path.kind==2) {
+        if(!empty(returned)){return PathValueRoot(returned,no_key,PathValueKind::Snapshot);}
+        return PathValueRoot(nil(),no_key,PathValueKind::MissingInput);
+    }
+    address snapshot=host.input(context,path.name,0);
+    if(!empty(snapshot)){return PathValueRoot(snapshot,no_key,PathValueKind::Snapshot);}
+    if(host.parameter(context,path.name)!=0){return PathValueRoot(nil(),no_key,PathValueKind::MissingInput);}
+    Lookup found=host.lookup(context,path.name);
+    if(found.found==0||found.constant==0){return PathValueRoot(nil(),no_key,PathValueKind::UnknownName);}
+    if(is_public!=0&&found.is_public==0){return PathValueRoot(nil(),no_key,PathValueKind::PrivateConstant);}
+    return PathValueRoot(nil(),found.key,PathValueKind::Constant);
+}
+
 u32 visit_path(address value,address stop,PathMode mode,address context,cfn<Condition,address> inspect,
     cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field,bool terminal) on cpu
     requires nonzero(inspect) requires nonzero(layout) requires nonzero(field)

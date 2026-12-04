@@ -128,6 +128,15 @@ extern "C" void input_names(address condition,address context,cfn<Condition,addr
 struct PathStart {Bytes name;address base;address length;u32 kind;};
 enum PathMode:u32 {Declaration=0;Type=1;Value=2;};
 enum PathField:u32 {Member=0;Length=1;Variant=2;};
+enum PathValueKind:u32 {Snapshot=0;CapturedLength=1;Constant=2;MissingInput=3;UnknownName=4;PrivateConstant=5;};
+struct PathValueRoot {address value;Bytes key;PathValueKind kind;};
+struct PathValueHost {
+    cfn<address,address,Bytes,u32> input;
+    cfn<u32,address,Bytes> parameter;
+    cfn<Lookup,address,Bytes> lookup;
+};
+extern "C" PathValueRoot path_value_root(PathStart path,address returned,u32 is_public,address context,PathValueHost host) on cpu
+    requires nonzero(host.input) requires nonzero(host.parameter) requires nonzero(host.lookup);
 extern "C" PathStart path_start(address value,cfn<Condition,address> inspect) on cpu requires nonzero(inspect);
 extern "C" u32 path_fields(address value,address stop,PathMode mode,address context,cfn<Condition,address> inspect,
     cfn<u32,address> layout,cfn<u32,address,PathField,Bytes> field) on cpu
