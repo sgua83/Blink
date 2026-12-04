@@ -1,6 +1,6 @@
 //! JSON of the original value and program interface layouts. Blink controls the
 //! traversal and writes the schema. The host lends values and owns the buffers.
-use super::{ProgramInterface, Ty};
+use super::{ProgramInterface, Scalar, Ty};
 #[cfg(feature = "compiler")]
 use crate::ast::TypeName;
 #[cfg(feature = "compiler")]
@@ -504,7 +504,7 @@ unsafe extern "C" fn match_node(value: *const c_void) -> LayoutMatchNode {
 #[cfg(feature = "compiler")]
 #[repr(C)]
 struct DllComponent {
-    scalar: crate::builtin_types::ScalarCode,
+    scalar: crate::ir::layout::ScalarCode,
     offset: u32,
     size: u32,
 }
@@ -589,4 +589,95 @@ unsafe extern "C" fn slots_match(left: *const c_void, right: *const c_void, tag_
     let a = unsafe { &(*left.cast::<Ty>()).components };
     let b = unsafe { &(*right.cast::<Ty>()).components };
     u32::from(if tag_only != 0 { a.first() == b.first() } else { a == b })
+}
+
+// These discriminants are produced by the B implementation of the static C ABI.
+#[allow(dead_code)]
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Missing = 0,
+    Numeric = 1,
+    Address = 2,
+    Handle = 3,
+    RayHit = 4,
+    Array = 5,
+    Result = 6,
+    Owned = 7,
+    Task = 8,
+    TaskStartError = 9,
+    Void = 10,
+    Never = 11,
+    CFunction = 12,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub(crate) enum ScalarCode { F32 = 0, U32 = 1, I32 = 2, Bool = 3, U64 = 4, I64 = 5, F64 = 6, U8 = 7, I8 = 8, U16 = 9, I16 = 10 }
+
+
+impl From<Scalar> for ScalarCode {
+    fn from(scalar: Scalar) -> Self {
+        match scalar {
+            Scalar::F32 => Self::F32, Scalar::U32 => Self::U32, Scalar::I32 => Self::I32,
+            Scalar::Bool => Self::Bool, Scalar::U64 => Self::U64, Scalar::I64 => Self::I64,
+            Scalar::F64 => Self::F64, Scalar::U8 => Self::U8, Scalar::I8 => Self::I8,
+            Scalar::U16 => Self::U16, Scalar::I16 => Self::I16,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Builtin {
+    pub kind: Kind,
+    scalar: ScalarCode,
+    pub rows: u32,
+    pub columns: u32,
+}
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Returned by the B value layout classifier.
+pub(crate) enum BuiltinLayout { None, Scalar, Vector, Matrix, Address, Handle, RayHit }
+
+unsafe extern "C" {
+    #[link_name = "codec.builtin_type::recognize"]
+    fn recognize(name: *const u8, length: u64) -> Builtin;
+    #[link_name = "codec.builtin_type::value_layout"]
+    fn value_layout(builtin: Builtin) -> BuiltinLayout;
+}
+impl Builtin {
+    pub fn recognize(name: &str) -> Self { unsafe { recognize(name.as_ptr(), name.len() as u64) } }
+    pub(crate) fn layout(self) -> BuiltinLayout { unsafe { value_layout(self) } }
+    #[cfg(feature = "compiler")]
+    pub fn is_present(self) -> bool {
+        self.layout() != BuiltinLayout::None
+    }
+    #[cfg(feature = "compiler")]
+    pub fn is_scalar(self) -> bool {
+        matches!(self.layout(), BuiltinLayout::Scalar | BuiltinLayout::Address)
+    }
+    pub fn scalar(self) -> Scalar {
+        match self.scalar {
+            ScalarCode::F32 => Scalar::F32,
+            ScalarCode::U32 => Scalar::U32,
+            ScalarCode::I32 => Scalar::I32,
+            ScalarCode::Bool => Scalar::Bool,
+            ScalarCode::U64 => Scalar::U64,
+            ScalarCode::I64 => Scalar::I64,
+            ScalarCode::F64 => Scalar::F64,
+            ScalarCode::U8 => Scalar::U8,
+            ScalarCode::I8 => Scalar::I8,
+            ScalarCode::U16 => Scalar::U16,
+            ScalarCode::I16 => Scalar::I16,
+        }
+    }
+    #[cfg(feature = "compiler")]
+    pub fn canonical(self, name: &str) -> Option<&str> {
+        match self.layout() {
+            BuiltinLayout::None => None,
+            BuiltinLayout::Scalar => Some(self.scalar().name()),
+            _ => Some(name),
+        }
+    }
 }

@@ -2,7 +2,7 @@
 //! The model selects roles and order; these views neither enumerate query
 //! results nor own, copy, retain, or rewrite the IR containers.
 use super::*;
-use crate::builtin_types::ScalarCode;
+use crate::ir::layout::ScalarCode;
 use std::{ffi::c_void, mem::{size_of, MaybeUninit}, ptr, slice};
 
 #[derive(Clone, Copy)]
@@ -292,7 +292,7 @@ unsafe extern "C" fn inspect(node: Node) -> View {
         Kind::Component => {
             let (scalar, byte) = unsafe { &*node.data.cast::<(Scalar, u32)>() };
             let mut view = View::tag(0); view.a = *byte as usize; view.b = scalar.size() as usize;
-            view.c = crate::builtin_types::ScalarCode::from(*scalar) as usize; view
+            view.c = crate::ir::layout::ScalarCode::from(*scalar) as usize; view
         }
         Kind::Stage => {
             let stage = unsafe { &*node.data.cast::<Stage>() };
@@ -394,7 +394,7 @@ unsafe extern "C" fn inspect(node: Node) -> View {
             let values = unsafe { &*node.data.cast::<Vec<Reg>>() };
             let mut view = View::tag(0); view.first = Span::slice(values); view
         }
-        Kind::Scalar => View::tag(crate::builtin_types::ScalarCode::from(unsafe { *node.data.cast::<Scalar>() }) as u32),
+        Kind::Scalar => View::tag(crate::ir::layout::ScalarCode::from(unsafe { *node.data.cast::<Scalar>() }) as u32),
         Kind::FirstComponentScalar => {
             let ty = unsafe { &*node.data.cast::<Ty>() };
             let scalar = ty.components[0].0;
@@ -715,7 +715,7 @@ pub(super) fn program_subgroup_uses(stages: &[Stage], append_only: bool) -> u32 
 }
 
 pub(super) fn float_preserve(stage: &Stage, scalar: Scalar) -> bool {
-    let requested = 1 << (crate::builtin_types::ScalarCode::from(scalar) as u32);
+    let requested = 1 << (crate::ir::layout::ScalarCode::from(scalar) as u32);
     unsafe { b_float_preserve(Node::of(stage, Kind::Stage), requested, HOST) != 0 }
 }
 
@@ -739,8 +739,8 @@ mod compiler {
         unsafe{b_parallel_scope_required(Span::slice(code),HOST)!=0}
     }
 
-    const PRESERVE_F32: u32 = 1 << (crate::builtin_types::ScalarCode::F32 as u32);
-    const PRESERVE_F64: u32 = 1 << (crate::builtin_types::ScalarCode::F64 as u32);
+    const PRESERVE_F32: u32 = 1 << (crate::ir::layout::ScalarCode::F32 as u32);
+    const PRESERVE_F64: u32 = 1 << (crate::ir::layout::ScalarCode::F64 as u32);
     const PRESERVE_FLOATS: u32 = PRESERVE_F32 | PRESERVE_F64;
 
     fn float_modes(bits: u32) -> (bool, bool) {
@@ -902,7 +902,7 @@ mod compiler {
     {
         for ty in unsafe { &*source.cast::<BTreeMap<usize, Ty>>() }.values() {
             for (scalar, _) in &ty.components {
-                unsafe { visit(context, crate::builtin_types::ScalarCode::from(*scalar) as u32) };
+                unsafe { visit(context, crate::ir::layout::ScalarCode::from(*scalar) as u32) };
             }
         }
     }

@@ -1103,7 +1103,7 @@ impl ApplicationLoads<'_, '_> {
 
     fn stored_position<'a>(&self, code: &'a [Inst], data: &Data, index: &Value, word: u32, scalar: Scalar, state: &flow::LoopState, writes: &effects::LoopWrites) -> Option<&'a IndexedSource> {
         let query = StoredPositionQuery { builder: self.0, data, index, state, writes };
-        let scalar = crate::builtin_types::ScalarCode::from(scalar) as u32;
+        let scalar = crate::ir::layout::ScalarCode::from(scalar) as u32;
         // B returns a source borrowed from the original store or call reference in code.
         unsafe {
             source_stored_position(

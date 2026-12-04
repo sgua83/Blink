@@ -58,6 +58,17 @@ extern "C" BuiltinType recognize(address name, u64 length) on cpu {
     return BuiltinType(BuiltinKind::Missing, BuiltinScalar::F32, 0, 0);
 }
 
+extern "C" BuiltinLayout value_layout(BuiltinType builtin) on cpu {
+    if (builtin.kind == BuiltinKind::Numeric) {
+        if (builtin.rows > 1) { return BuiltinLayout::Matrix; }
+        return builtin.columns == 1 ? BuiltinLayout::Scalar : BuiltinLayout::Vector;
+    }
+    if (builtin.kind == BuiltinKind::Address) { return BuiltinLayout::Address; }
+    if (builtin.kind == BuiltinKind::Handle) { return BuiltinLayout::Handle; }
+    if (builtin.kind == BuiltinKind::RayHit) { return BuiltinLayout::RayHit; }
+    return BuiltinLayout::None;
+}
+
 u32 scalar_storage_bits(u32 scalar) on cpu {
     if (scalar == u32(BuiltinScalar::U8) || scalar == u32(BuiltinScalar::I8)) { return 8; }
     if (scalar == u32(BuiltinScalar::U16) || scalar == u32(BuiltinScalar::I16)) { return 16; }

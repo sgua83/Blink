@@ -393,6 +393,8 @@ pub(crate) struct BuiltinFamilyNames {
 }
 
 unsafe extern "C" {
+    #[link_name = "bootstrap.type_families::family_name"]
+    fn named_family_source(family: *const wire::TypeFamilyNode) -> wire::Optional<wire::Text>;
     #[link_name = "bootstrap.type_families::builtin_members"]
     fn builtin_family_members(family: *const wire::TypeFamilyNode, output: *mut BuiltinFamilyName) -> u32;
     #[link_name = "bootstrap.type_families::builtin_has_member"]
@@ -400,6 +402,11 @@ unsafe extern "C" {
 }
 
 impl TypeFamily {
+    pub(crate) fn named_set(&self) -> Option<&str> {
+        let name = unsafe { named_family_source(&self.row()) };
+        (name.present != 0).then(|| self.owner.text(name.value))
+    }
+
     pub(crate) fn contains_builtin(&self, name: &str) -> bool {
         unsafe { builtin_family_has_member(&self.row(), name.as_ptr(), name.len()) }
     }

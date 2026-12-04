@@ -2,7 +2,7 @@
 use crate::ir::*;
 use crate::ir::dataflow::{self, Node, ShaderInstructions, Span};
 use super::image::EntryOperation;
-use crate::builtin_types::{ScalarBinaryOp, ScalarCode};
+use crate::ir::{ScalarBinaryOp, layout::ScalarCode};
 use super::{PAGE_BYTES, PREFIX_LEVELS, SCAN_WIDTH, ProgramImage, ShaderCode, StageCode};
 #[path = "program.rs"]
 pub(crate) mod program;

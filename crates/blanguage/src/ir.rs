@@ -503,33 +503,31 @@ impl Ty {
         ty
     }
     pub fn matrix_shape(&self) -> Option<(usize, usize)> {
-        let name = crate::builtin_types::Builtin::recognize(&self.name);
-        (name.kind == crate::builtin_types::Kind::Numeric && name.rows > 1)
+        let name = crate::ir::layout::Builtin::recognize(&self.name);
+        (name.layout() == layout::BuiltinLayout::Matrix)
             .then_some((name.rows as usize, name.columns as usize))
     }
     pub fn builtin(name: &str) -> Option<Self> {
-        Self::from_builtin(crate::builtin_types::Builtin::recognize(name))
+        Self::from_builtin(crate::ir::layout::Builtin::recognize(name))
     }
-    pub(crate) fn from_builtin(builtin: crate::builtin_types::Builtin) -> Option<Self> {
-        use crate::builtin_types::Kind;
-        match builtin.kind {
-            Kind::Numeric => Some(if builtin.rows > 1 {
-                Self::matrix(builtin.rows as usize, builtin.columns as usize)
-            } else {
-                Self::vector(builtin.scalar(), builtin.columns as usize)
-            }),
-            Kind::Address => {
+    pub(crate) fn from_builtin(builtin: crate::ir::layout::Builtin) -> Option<Self> {
+        use layout::BuiltinLayout;
+        match builtin.layout() {
+            BuiltinLayout::Scalar | BuiltinLayout::Vector =>
+                Some(Self::vector(builtin.scalar(), builtin.columns as usize)),
+            BuiltinLayout::Matrix => Some(Self::matrix(builtin.rows as usize, builtin.columns as usize)),
+            BuiltinLayout::Address => {
                 let mut ty = Self::scalar(Scalar::U64);
                 ty.name = "address".into();
                 Some(ty)
             }
-            Kind::Handle => {
+            BuiltinLayout::Handle => {
                 let mut ty = Self::vector(Scalar::U32, 2);
                 ty.name = "handle".into();
                 Some(ty)
             }
-            Kind::RayHit => Some(Self::ray_hit()),
-            _ => None,
+            BuiltinLayout::RayHit => Some(Self::ray_hit()),
+            BuiltinLayout::None => None,
         }
     }
     fn ray_hit() -> Self {
@@ -542,10 +540,10 @@ impl Ty {
         ty
     }
     pub fn is_address(&self) -> bool {
-        crate::builtin_types::Builtin::recognize(&self.name).kind == crate::builtin_types::Kind::Address
+        crate::ir::layout::Builtin::recognize(&self.name).kind == crate::ir::layout::Kind::Address
     }
     pub fn is_handle(&self) -> bool {
-        crate::builtin_types::Builtin::recognize(&self.name).kind == crate::builtin_types::Kind::Handle
+        crate::ir::layout::Builtin::recognize(&self.name).kind == crate::ir::layout::Kind::Handle
     }
     pub fn is_c_function(&self) -> bool {
         self.function.is_some()
@@ -1857,3 +1855,51 @@ impl CFunctionType {
 }
 
 mod query;
+
+// Shared bootstrap.scalar_fold::BinaryOperation ABI used by folding and SPIR-V.
+#[cfg(feature = "compiler")]
+#[repr(u32)]
+pub(crate) enum ScalarBinaryOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    And,
+    Or,
+    Xor,
+    ShiftLeft,
+    ShiftRight,
+    ShiftRightSigned,
+    Equal,
+    NotEqual,
+    Less,
+    Greater,
+    LessEqual,
+    GreaterEqual,
+}
+
+#[cfg(feature = "compiler")]
+impl From<BinaryOp> for ScalarBinaryOp {
+    fn from(op: BinaryOp) -> Self {
+        match op {
+            BinaryOp::IAdd | BinaryOp::FAdd => Self::Add,
+            BinaryOp::ISub | BinaryOp::FSub => Self::Subtract,
+            BinaryOp::IMul | BinaryOp::FMul => Self::Multiply,
+            BinaryOp::FDiv => Self::Divide,
+            BinaryOp::And => Self::And,
+            BinaryOp::Or => Self::Or,
+            BinaryOp::Xor => Self::Xor,
+            BinaryOp::ShiftLeft => Self::ShiftLeft,
+            BinaryOp::ShiftRightLogical => Self::ShiftRight,
+            BinaryOp::ShiftRightArithmetic => Self::ShiftRightSigned,
+            BinaryOp::Compare(comparison) => match comparison {
+                Comparison::Equal => Self::Equal,
+                Comparison::NotEqual => Self::NotEqual,
+                Comparison::Less => Self::Less,
+                Comparison::Greater => Self::Greater,
+                Comparison::LessEqual => Self::LessEqual,
+                Comparison::GreaterEqual => Self::GreaterEqual,
+            },
+        }
+    }
+}

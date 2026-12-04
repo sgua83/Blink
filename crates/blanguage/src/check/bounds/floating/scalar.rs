@@ -1,7 +1,7 @@
 //! Synchronous POD numerical calls; Proof, Value and ScalarRanges stay native.
 use super::*;
 use crate::ast::TextureFormat;
-use crate::builtin_types::ScalarBinaryOp;
+use crate::ir::ScalarBinaryOp;
 #[repr(C)]
 struct TextureSampleInput {
     x: ProofComponentInput,

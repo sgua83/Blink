@@ -8,6 +8,8 @@ struct BuiltinName {
     u32 length;
 };
 
+extern "C" Optional<Text> family_name(read TypeFamilyNode family) on cpu;
+
 // Output has space for all 19 numeric names. Only the returned prefix is written.
 extern "C" u32 builtin_members(read TypeFamilyNode family, address output) on cpu;
 extern "C" bool builtin_has_member(read TypeFamilyNode family, address name, usize length) on cpu;
@@ -28,6 +30,6 @@ extern "C" NamedSetStep named_set_next(address cursor, address active, NameBytes
 // Return whether the bound value has an enumeration consumer.
 extern "C" u32 named_set_member(address cursor, NameBytes expected, NameBytes actual) on cpu;
 
-struct NamedMemberOrder { NameBytes name; u64 source; };
-extern "C" u64 finish_named_members(address rows, u64 count, address context,
-    cfn<void,address,u64,u64> swap) on cpu requires nonzero(swap);
+extern "C" u64 finish_named_members(u64 count, address context,
+    cfn<NameBytes,address,u64> name, cfn<void,address,u64,u64> swap) on cpu
+    requires nonzero(name) requires nonzero(swap);

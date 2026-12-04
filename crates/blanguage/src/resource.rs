@@ -1,5 +1,5 @@
 //! 模块资源 ABI：标量值与实际字节布局；不传递 Rust 容器表示。
-use crate::builtin_types::ScalarCode;
+use crate::ir::layout::ScalarCode;
 use crate::codec::{self, Decode, Encode, Reader, Writer};
 use crate::{TemplateProgram, ir::*, native, spirv};
 #[cfg(feature = "compiler")]

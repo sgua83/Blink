@@ -39,9 +39,6 @@ pub(crate) use syntax::parser;
 pub(crate) use compiler::parallel;
 pub mod resource;
 pub mod spirv;
-mod builtin_types;
-#[cfg(feature = "compiler")]
-mod type_sets;
 
 #[cfg(feature = "compiler")]
 use ast::*;

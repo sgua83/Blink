@@ -1,6 +1,10 @@
 module bootstrap.type_families;
 import bootstrap.active_types;
 
+extern "C" address malloc(usize size) on cpu from "ucrtbase.dll";
+extern "C" void free(address data) on cpu from "ucrtbase.dll";
+extern "C" void abort() on cpu from "ucrtbase.dll";
+
 const u32 FLOATING = 1;
 const u32 INTEGER = 2;
 const u32 SCALAR = 4;
@@ -12,15 +16,22 @@ BuiltinName member<const N:u32 in {2,3,4,5,6}>(read array<u8,N> name) on cpu {
     return BuiltinName(bytes,N);
 }
 
-Optional<u32> family_requirement(read TypeFamilyNode family) on cpu {
+struct FamilyDescription { Optional<Text> name; u32 required; };
+
+FamilyDescription describe_family(read TypeFamilyNode family) on cpu {
+    let builtin = Optional<Text>(0, Text(0, Span(0u64, 0u64)));
     match (family) {
-        TypeFamilyNode::Numeric() { return Optional<u32>(1, 0); }
-        TypeFamilyNode::Floating() { return Optional<u32>(1, FLOATING); }
-        TypeFamilyNode::Integer() { return Optional<u32>(1, INTEGER); }
-        TypeFamilyNode::ScalarNumeric() { return Optional<u32>(1, SCALAR); }
-        TypeFamilyNode::ScalarInteger() { return Optional<u32>(1, SCALAR | INTEGER); }
-        TypeFamilyNode::Named(name) { return Optional<u32>(0, 0); }
+        TypeFamilyNode::Numeric() { return FamilyDescription(builtin, 0); }
+        TypeFamilyNode::Floating() { return FamilyDescription(builtin, FLOATING); }
+        TypeFamilyNode::Integer() { return FamilyDescription(builtin, INTEGER); }
+        TypeFamilyNode::ScalarNumeric() { return FamilyDescription(builtin, SCALAR); }
+        TypeFamilyNode::ScalarInteger() { return FamilyDescription(builtin, SCALAR | INTEGER); }
+        TypeFamilyNode::Named(name) { return FamilyDescription(Optional<Text>(1, name), 0); }
     }
+}
+
+extern "C" Optional<Text> family_name(read TypeFamilyNode family) on cpu {
+    return describe_family(family).name;
 }
 
 array<BuiltinName,19> ordered_members() on cpu {
@@ -46,13 +57,13 @@ bool matches_family(read BuiltinName name, u32 required) on cpu {
 }
 
 extern "C" u32 builtin_members(read TypeFamilyNode family, address output) on cpu {
-    Optional<u32> required = family_requirement(family);
-    if (required.present == 0) { return 0; }
+    let description = describe_family(family);
+    if (description.name.present != 0) { return 0; }
     array<BuiltinName,19> members = ordered_members();
     u32 count = 0;
     for (index in 0..members.length) {
         BuiltinName name = members[index];
-        if (matches_family(name, required.value)) {
+        if (matches_family(name, description.required)) {
             address slot = unsafe_address(address_bits(output) + u64(count) * size_of<BuiltinName>());
             unsafe_position<BuiltinName>(slot) = name;
             count += 1;
@@ -71,11 +82,11 @@ bool matches_name(read BuiltinName member, address name, usize length) on cpu {
 }
 
 extern "C" bool builtin_has_member(read TypeFamilyNode family, address name, usize length) on cpu {
-    Optional<u32> required = family_requirement(family);
-    if (required.present == 0) { return false; }
+    let description = describe_family(family);
+    if (description.name.present != 0) { return false; }
     array<BuiltinName,19> members = ordered_members();
     for (index in 0..members.length) {
-        if (matches_name(members[index], name, length)) { return matches_family(members[index], required.value); }
+        if (matches_name(members[index], name, length)) { return matches_family(members[index], description.required); }
     }
     return false;
 }
@@ -111,6 +122,8 @@ extern "C" u32 named_set_member(address cursor, NameBytes expected, NameBytes ac
     return 0;
 }
 
+struct NamedMemberOrder { NameBytes name; u64 source; };
+
 address named_member_at(address rows, u64 index) on cpu {
     return unsafe_address(address_bits(rows) + index * size_of<NamedMemberOrder>());
 }
@@ -122,8 +135,17 @@ extern "C" bool named_member_before(address left, address right, address context
     return ordering == 0 ? first.source > second.source : ordering < 0;
 }
 
-extern "C" u64 finish_named_members(address rows, u64 count, address context,
-    cfn<void,address,u64,u64> swap) on cpu requires nonzero(swap) {
+extern "C" u64 finish_named_members(u64 count, address context,
+    cfn<NameBytes,address,u64> name, cfn<void,address,u64,u64> swap) on cpu
+    requires nonzero(name) requires nonzero(swap) {
+    if (count == 0u64) { return 0u64; }
+    let rows = malloc(count * size_of<NamedMemberOrder>());
+    if (rows == address()) { abort(); return 0u64; }
+    u64 member_index = 0u64;
+    while (member_index < count) {
+        unsafe_position<NamedMemberOrder>(named_member_at(rows, member_index)) = NamedMemberOrder(name(context, member_index), member_index);
+        member_index += 1u64;
+    }
     sort_rows<array<u64,3>>(rows, count, address(), c_function(named_member_before));
     u64 unique = 0u64;
     u64 index = 0u64;
@@ -156,5 +178,6 @@ extern "C" u64 finish_named_members(address rows, u64 count, address context,
         }
         target += 1u64;
     }
+    free(rows);
     return unique;
 }

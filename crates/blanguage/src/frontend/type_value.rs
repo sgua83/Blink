@@ -6,7 +6,7 @@ use crate::names::Bytes;
 use crate::{
     Diagnostic, Result, Source, World,
     ast::*,
-    builtin_types::{Builtin, Kind},
+    ir::layout::{Builtin, Kind},
     generics,
     ir::{self, Ty},
     syntax,

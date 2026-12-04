@@ -2,7 +2,7 @@
 //! native stepping returns; this query retains its actual partial arguments.
 use super::super::*;
 use super::RecordDeclaration;
-use crate::{builtin_types::{Builtin,Kind},syntax::wire::Optional};
+use crate::{ir::layout::{Builtin,Kind},syntax::wire::Optional};
 use std::{borrow::Cow,ffi::c_void,mem::{self,MaybeUninit},ptr,slice,str,sync::Arc};
 
 #[repr(C)]

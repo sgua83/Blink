@@ -142,7 +142,7 @@ impl Bindings {
     }
     pub(crate) fn type_call(&self,name:&str)->Option<TypeCall<'_>> {
         let actual = unsafe { bound_type(self.view(), NameBytes::new(name)).cast::<TypeName>().as_ref()? };
-        Some(if actual.arguments.is_empty()&&crate::builtin_types::Builtin::recognize(&actual.name).is_scalar() {
+        Some(if actual.arguments.is_empty()&&crate::ir::layout::Builtin::recognize(&actual.name).is_scalar() {
             TypeCall::Builtin(&actual.name)
         }else{TypeCall::Construct(actual)})
     }

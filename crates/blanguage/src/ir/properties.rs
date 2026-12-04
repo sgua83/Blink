@@ -1,7 +1,7 @@
 //! Synchronously borrow the original Ty containers for B layout queries.
 use super::{Scalar, TaskBuffers, TaskInputAccess, TaskPacket, TaskPayloadElements, TaskPayloadError, Ty, VectorLayout};
 use super::{TaskResultAccess, TaskResultAction, TaskResultPosition, TaskResultPositions};
-use crate::builtin_types::Builtin;
+use crate::ir::layout::Builtin;
 use std::{ffi::c_void, ptr};
 
 fn address(value: &Ty) -> *const c_void { ptr::from_ref(value).cast() }

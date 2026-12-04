@@ -1552,7 +1552,7 @@ impl Declarations {
 }
 impl World {
     pub(crate) async fn type_reference(&self, name: &TypeName, source: &Source, span: Span, module: &str, imports: &crate::names::Imports) -> crate::Result<TypeName> {
-        let builtin=crate::builtin_types::Builtin::recognize(&name.name);
+        let builtin=crate::ir::layout::Builtin::recognize(&name.name);
         unsafe{self.call(type_reference::bind(self,name,source,span,module,imports,builtin)).await}.map(|bound|bound.name)
     }
     async fn type_layout_text(&self, value: &ir::Ty, source: &Source, span: Span,
