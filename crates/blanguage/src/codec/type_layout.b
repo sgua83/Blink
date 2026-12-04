@@ -2348,6 +2348,52 @@ TaskPacketNumber task_packet_number(Text name, usize first) on cpu {
     return TaskPacketNumber(value,next,u32(next != begin));
 }
 
+usize task_packet_separator(Text name,usize first) on cpu {
+    usize separator=first;
+    while(separator<name.length && path_byte(name,separator)!=u8(58)) { separator+=1u64; }
+    return separator;
+}
+
+void relocate_task_position(address type,usize field,Text name,usize base,Text prefix,LinkedTaskTypes host) on cpu
+    requires nonzero(host.replace) {
+    let separator=task_packet_separator(name,prefix.length);
+    if(separator==name.length) { return; }
+    let first=separator+1u64;
+    let layout=task_packet_number(name,first);
+    if(layout.valid==0) { return; }
+    usize id=base+layout.value;
+    array<u8,20> digits=array<u8,20>(u8(0));
+    u32 start=19;
+    for(index in 0..20) {
+        start=19-index;
+        digits[start]=u8(48u64+id%10u64);
+        id/=10u64;
+        if(id==0u64) { break; }
+    }
+    let text=Text(task_payload_at(address_of(digits[0]),u64(start)),20u64-u64(start));
+    host.replace(type,field,first,layout.next,text);
+}
+
+extern "C" void relocate_task_positions(address types,usize count,usize base,Text prefix,LinkedTaskTypes host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.replace) {
+    array<u8,15> task_name="@task_arguments";
+    usize index=0u64;
+    while(index<count) {
+        let type=host.inspect(types,index);
+        if(same_name(type.name,Text(address_of(task_name[0]),15u64))) {
+            usize field=0u64;
+            while(field<type.fields) {
+                let name=host.field(type.value,field);
+                if(task_borrowed_field(name,prefix)) {
+                    relocate_task_position(type.value,field,name,base,prefix,host);
+                }
+                field+=1u64;
+            }
+        }
+        index+=1u64;
+    }
+}
+
 TaskPacketAccess task_packet_access(Text mode, TaskPacketKind kind, inout TaskPacketStatus status) on cpu {
     array<u8,5> inout_mode = "inout";
     if (same_name(mode,Text(address_of(inout_mode[0]),5u64))) { return TaskPacketAccess::InOut; }
@@ -2373,8 +2419,7 @@ TaskPacketLoan task_packet_loan(TaskPacketInput input, PathEntry entry, usize ne
         TaskPacketAccess::Read,0,0,TaskPacketStatus::Invalid);
     let name = entry.name;
     let begin = input.prefix.length;
-    usize separator = begin;
-    while (separator < name.length && path_byte(name,separator) != u8(58)) { separator += 1u64; }
+    let separator = task_packet_separator(name,begin);
     if (separator == name.length) { return loan; }
     let layout = task_packet_number(name,separator+1u64);
     if (layout.valid == 0) { return loan; }

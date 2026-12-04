@@ -139,6 +139,45 @@ unsafe fn read_module<F>(
     }
 }
 
+#[repr(C)]
+struct LinkedTaskType {
+    value: *mut Ty,
+    name: contracts::Bytes,
+    fields: usize,
+}
+
+#[repr(C)]
+struct LinkedTaskTypes {
+    inspect: unsafe extern "C" fn(*mut Ty, usize) -> LinkedTaskType,
+    field: unsafe extern "C" fn(*const Ty, usize) -> contracts::Bytes,
+    replace: unsafe extern "C" fn(*mut Ty, usize, usize, usize, contracts::Bytes),
+}
+
+unsafe extern "C" {
+    #[link_name = "codec.type_layout::relocate_task_positions"]
+    fn relocate_task_positions(types: *mut Ty, count: usize, base: usize,
+        prefix: contracts::Bytes, host: LinkedTaskTypes);
+}
+
+unsafe extern "C" fn linked_task_type(types: *mut Ty, index: usize) -> LinkedTaskType {
+    let value = unsafe { &mut *types.add(index) };
+    LinkedTaskType { name: contracts::Bytes { data: value.name.as_ptr(), count: value.name.len() },
+        fields: value.fields.len(), value }
+}
+
+unsafe extern "C" fn linked_task_field(ty: *const Ty, index: usize) -> contracts::Bytes {
+    let ty = unsafe { &*ty };
+    let name = &ty.fields[index].0;
+    contracts::Bytes { data: name.as_ptr(), count: name.len() }
+}
+
+unsafe extern "C" fn replace_task_position(ty: *mut Ty, index: usize, start: usize, end: usize,
+    digits: contracts::Bytes) {
+    let ty = unsafe { &mut *ty };
+    let digits = unsafe { digits.as_str() };
+    ty.fields[index].0.replace_range(start..end, digits);
+}
+
 pub(super) fn read_linked_module<F>(
     reader: &mut codec::Reader<'_>, types: &mut Vec<Ty>, mut receive: F,
 ) -> codec::Result<()>
@@ -150,10 +189,20 @@ where
     ) -> ReadStatus {
         unsafe { contracts::read_elements(context, &mut *output.cast::<F>()) }
     }
+    let base = types.len();
     codec::types::reading::with_context(reader, |context| {
         let status = unsafe { read_module(context, types, &mut receive, read_images::<F>) };
         (status, ())
-    })
+    })?;
+    if base != 0 {
+        // The code and data use the same module base. Only this factory's new records contain local indices.
+        let module_types = &mut types[base..];
+        let host = LinkedTaskTypes { inspect: linked_task_type, field: linked_task_field, replace: replace_task_position };
+        let prefix = Ty::TASK_OWNED_REFERENCE_PREFIX;
+        let prefix = contracts::Bytes { data: prefix.as_ptr(), count: prefix.len() };
+        unsafe { relocate_task_positions(module_types.as_mut_ptr(), module_types.len(), base, prefix, host) };
+    }
+    Ok(())
 }
 
 impl<C> Native for Module<C>

@@ -507,6 +507,15 @@ struct TaskPacketHost {
     cfn<TaskPacketCell,address,usize> ensures memory(read) cell;
 };
 
+struct LinkedTaskType { address value; Text name; usize fields; };
+struct LinkedTaskTypes {
+    cfn<LinkedTaskType,address,usize> inspect;
+    cfn<Text,address,usize> field;
+    cfn<void,address,usize,usize,usize,Text> replace;
+};
+extern "C" void relocate_task_positions(address types,usize count,usize base,Text prefix,LinkedTaskTypes host) on cpu
+    requires nonzero(host.inspect) requires nonzero(host.field) requires nonzero(host.replace);
+
 struct TaskResultPosition { address layout; address data; };
 struct TaskResultPositions { address rows; usize count; usize capacity; };
 enum TaskResultAction:u32 { Gather=0; Borrowed=1; Consume=2; };
