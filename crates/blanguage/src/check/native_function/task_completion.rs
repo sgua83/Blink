@@ -344,3 +344,80 @@ pub(super) fn select_nested_task(builder: &mut Builder<'_>, output: &TaskComplet
     unsafe { replay_nested_task(output, ptr::from_mut(&mut state).cast(), host) };
     state.task
 }
+
+pub(super) fn formal_completion_source(task: &view::Borrow) -> Option<TaskCompletionSource> {
+    if !task.inputs.is_empty() || !task.calls.is_empty() || !task.reads.is_empty() { return None; }
+    let mut sources = task.sources.iter();
+    let source = sources.next()?;
+    if sources.next().is_some() { return None; }
+    match source {
+        view::Source::Parameter(ValueIdentity::Register(input), _) => Some(TaskCompletionSource::Input(*input)),
+        view::Source::TaskOutput { projection: view::TaskProjection::Returned(component,
+            Some(ValueIdentity::TaskCompletion(parent, _))), .. } => Some(TaskCompletionSource::Returned(*parent, *component)),
+        _ => None,
+    }
+}
+
+#[repr(u32)]
+enum ReplaySourceKind { Unknown, Input, Returned }
+
+#[repr(C)]
+struct ReplaySource { input: usize, component: usize, kind: ReplaySourceKind }
+
+impl From<Option<TaskCompletionSource>> for ReplaySource {
+    fn from(source: Option<TaskCompletionSource>) -> Self {
+        match source {
+            Some(TaskCompletionSource::Input(input)) => Self { input, component: 0, kind: ReplaySourceKind::Input },
+            Some(TaskCompletionSource::Returned(input, component)) => Self { input, component, kind: ReplaySourceKind::Returned },
+            None => Self { input: 0, component: 0, kind: ReplaySourceKind::Unknown },
+        }
+    }
+}
+
+#[repr(C)]
+pub(super) struct ReplaySlot {
+    source: ReplaySource,
+    pub(super) input: usize,
+    pub(super) read: u32,
+    pub(super) covered: u32,
+}
+
+#[repr(C)]
+struct ReplayGuard { source: ReplaySource, words: *const c_void, count: usize }
+
+#[repr(C)]
+struct ReplayWord { input: usize, local: u32 }
+
+pub(super) struct CallReplays {
+    pub(super) slots: Vec<ReplaySlot>,
+    pub(super) guards: Vec<usize>,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.task_parameters::plan_call_replays"]
+    fn b_plan_call_replays(slots: *mut ReplaySlot, slot_count: usize, guards: *const ReplayGuard,
+        guard_count: usize, selected: *mut usize, word: unsafe extern "C" fn(*const c_void, usize) -> ReplayWord);
+}
+
+pub(super) fn plan_call_replays<'a>(
+    slots: &BTreeMap<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>,
+    guards: impl Iterator<Item=(&'a [Option<ValueIdentity>],Option<TaskCompletionSource>)>,
+) -> CallReplays {
+    unsafe extern "C" fn word(words: *const c_void, index: usize) -> ReplayWord {
+        match unsafe { *words.cast::<Option<ValueIdentity>>().add(index) } {
+            Some(ValueIdentity::TaskCompletion(input, _)) => ReplayWord { input, local: 1 },
+            _ => ReplayWord { input: 0, local: 0 },
+        }
+    }
+    let mut slots: Vec<_> = slots.iter().map(|(&input, (_, source))| ReplaySlot {
+        source: Some(*source).into(), input, read: 0, covered: 0,
+    }).collect();
+    let guards: Vec<_> = guards.map(|(words, source)| ReplayGuard {
+        source: source.into(), words: words.as_ptr().cast(), count: words.len(),
+    }).collect();
+    let mut selected = vec![usize::MAX; guards.len()];
+    unsafe {
+        b_plan_call_replays(slots.as_mut_ptr(), slots.len(), guards.as_ptr(), guards.len(), selected.as_mut_ptr(), word);
+    }
+    CallReplays { slots, guards: selected }
+}

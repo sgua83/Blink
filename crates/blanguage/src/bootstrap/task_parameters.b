@@ -467,3 +467,64 @@ extern "C" void bind_task_written_model(TaskBindingExtent extent,address context
         index+=1u64;
     }
 }
+
+address replay_slot(address slots,usize index) on cpu {
+    return unsafe_address(address_bits(slots)+index*size_of<ReplaySlot>());
+}
+
+usize find_replay_slot(address slots,usize count,usize input) on cpu {
+    usize first=0u64;
+    usize last=count;
+    while(first<last) {
+        let middle=first+(last-first)/2u64;
+        let candidate=unsafe_position<ReplaySlot>(replay_slot(slots,middle)).input;
+        if(candidate==input) { return middle; }
+        if(candidate<input) { first=middle+1u64; }
+        else { last=middle; }
+    }
+    return count;
+}
+
+usize find_replay_source(address slots,usize count,ReplaySource source) on cpu {
+    if(source.kind==ReplaySourceKind::Unknown) { return count; }
+    usize found=count;
+    usize index=0u64;
+    while(index<count) {
+        let candidate=unsafe_position<ReplaySlot>(replay_slot(slots,index)).source;
+        if(candidate.kind==source.kind&&candidate.input==source.input&&candidate.component==source.component) {
+            if(found!=count) { return count; }
+            found=index;
+        }
+        index+=1u64;
+    }
+    return found;
+}
+
+extern "C" void plan_call_replays(address slots,usize slot_count,address guards,usize guard_count,
+    address selected,cfn<ReplayWord,address,usize> word) on cpu requires nonzero(word) {
+    usize guard_index=0u64;
+    while(guard_index<guard_count) {
+        let guard=unsafe_position<ReplayGuard>(unsafe_address(address_bits(guards)+guard_index*size_of<ReplayGuard>()));
+        usize completion=find_replay_source(slots,slot_count,guard.source);
+        usize index=0u64;
+        while(index<guard.count) {
+            let result=word(guard.words,index);
+            if(result.local!=0) {
+                let slot=find_replay_slot(slots,slot_count,result.input);
+                if(slot!=slot_count) {
+                    unsafe_position<ReplaySlot>(replay_slot(slots,slot)).read=1;
+                    if(completion==slot_count) { completion=slot; }
+                }
+            }
+            index+=1u64;
+        }
+        usize input=0xffffffffffffffffu64;
+        if(completion!=slot_count) {
+            let slot=replay_slot(slots,completion);
+            unsafe_position<ReplaySlot>(slot).covered=1;
+            input=unsafe_position<ReplaySlot>(slot).input;
+        }
+        unsafe_position<usize>(unsafe_address(address_bits(selected)+guard_index*size_of<usize>()))=input;
+        guard_index+=1u64;
+    }
+}

@@ -148,3 +148,11 @@ struct TaskBindingHost {
 extern "C" void bind_task_written_model(TaskBindingExtent extent,address context,TaskBindingHost host) on cpu
     requires nonzero(host.result) requires nonzero(host.model)
     requires nonzero(host.physical) requires nonzero(host.symbolic);
+
+enum ReplaySourceKind:u32 { Unknown=0; Input=1; Returned=2; };
+struct ReplaySource { usize input; usize component; ReplaySourceKind kind; };
+struct ReplaySlot { ReplaySource source; usize input; u32 read; u32 covered; };
+struct ReplayGuard { ReplaySource source; address words; usize count; };
+struct ReplayWord { usize input; u32 local; };
+extern "C" void plan_call_replays(address slots,usize slot_count,address guards,usize guard_count,
+    address selected,cfn<ReplayWord,address,usize> word) on cpu requires nonzero(word);

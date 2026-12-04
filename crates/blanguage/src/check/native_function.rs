@@ -1279,7 +1279,7 @@ impl Builder<'_> {
         } else {
             Vec::new()
         };
-        let mut completion_slots = BTreeMap::new();
+        let mut completion_slots = BTreeMap::<usize,(Arc<TaskCompletionOutput>,TaskCompletionSource)>::new();
         let mut completion_inputs = BTreeMap::new();
         if has_task_abi {
             let (_, task_parameters) = task_completion_parameters(
@@ -1306,6 +1306,7 @@ impl Builder<'_> {
                         (source,forwarded)
                     },
                 };
+                let input=completion.input();
                 let result = completion.result;
                 completion_sources.push((source.clone(),forwarded.and_then(|(_,identity)|identity)));
                 let (layout,task_components)=self.task_wait_output_layout(&result,&source,span)?;
@@ -1324,10 +1325,14 @@ impl Builder<'_> {
                     let (slots,range)=self.local_slots(&layout);
                     initialize_task_completion(self,&layout,&slots);
                     let parent=parent_position.and_then(|(parent,component)|completion_slots.get(&(first_completion+2*parent))
-                        .map(|output:&Arc<TaskCompletionOutput>|(output.clone(),component)));
-                    completion_slots.insert(output,Arc::new(TaskCompletionOutput{
+                        .map(|(output,_)|(output.clone(),component)));
+                    let identity=parent_position.map_or(TaskCompletionSource::Input(input), |(parent,component)| {
+                        TaskCompletionSource::Returned(first_completion+2*parent,component)
+                    });
+                    let output_value=Arc::new(TaskCompletionOutput{
                         result,layout:layout.clone(),task_components:task_components.into(),slots,task:source,parent,span,
-                    }));
+                    });
+                    completion_slots.insert(output,(output_value,identity));
                     CallStorage::Local{base:range.start,len:range.len()}
                 };
                 arguments.push(CallArgument::Reference{origin:None,ty:layout,access:Access::InOut,
@@ -1349,7 +1354,8 @@ impl Builder<'_> {
         for owner in preparing {self.env.remove(&owner);}
         let mut failure=self.failure_continuation(written.iter().filter(|(_,place)|place.ty().owns_resources()).map(|(_,place)|place.clone()).collect());
         if let Some(FailureContinuation::Scope(scope))=&mut failure {
-            scope.task_outputs.extend(completion_slots.values().filter(|output|output.has_owned_outputs()).map(|output|(**output).clone()));
+            scope.task_outputs.extend(completion_slots.values().filter(|(output,_)|output.has_owned_outputs())
+                .map(|(output,_)|(**output).clone()));
         }
         self.code.push(Inst { kind: InstKind::Call(Call {
             failure,
@@ -1427,22 +1433,25 @@ impl Builder<'_> {
             (component,reg)
         }).collect::<Vec<_>>();
         let initialized=self.functions.units[name].as_ref().and_then(|unit|unit.contract.initialization.clone());
-        let mut guarded=BTreeSet::new();
+        let mut guarded=BTreeMap::new();
         for fact in initialized.iter().flatten() {
             let address::InitializationSource::Task(borrow)=&fact.source else{continue;};
             if fact.when.guaranteed_at_call(&bindings).truth_in(&self.path)!=Some(true){continue;}
             for (source,when) in borrow.sources.entries() {
                 if let view::Source::TaskOutput{task,projection:view::TaskProjection::Initialized(returned)}=source
                     && bounds::Condition::guard(when).guaranteed_at_call(&bindings).truth_in(&self.path)==Some(true) {
-                    guarded.insert((task.at_call(&bindings),returned.clone()));
+                    let identity=task_completion::formal_completion_source(task);
+                    guarded.entry((task.at_call(&bindings),returned.clone()))
+                        .and_modify(|previous| { if *previous!=identity { *previous=None; } })
+                        .or_insert(identity);
                 }
             }
         }
-        let needed=guarded.iter().flat_map(|(_,returned)|returned.iter().flatten()).filter_map(|id|match id {
-            ValueIdentity::TaskCompletion(task,_)=>Some(*task),_=>None,
-        }).collect::<BTreeSet<_>>();
-        for (&task,output) in &completion_slots {
-            if !needed.contains(&task){continue;}
+        let replays=task_completion::plan_call_replays(&completion_slots,
+            guarded.iter().map(|((_,returned),source)| (returned.as_slice(),*source)));
+        for slot in replays.slots.iter().filter(|slot|slot.read!=0) {
+            let task=slot.input;
+            let (output,_)=&completion_slots[&task];
             for (component,reg) in output.value(self).regs.into_iter().enumerate() {
                 bindings.insert(ValueIdentity::TaskCompletion(task,component),bounds::Proof::default().with_identity(ValueIdentity::Register(reg)));
             }
@@ -1458,18 +1467,17 @@ impl Builder<'_> {
             None=>vec![address::InitializationEffect::Call{call:view_call.unwrap(),when:bounds::Condition::constant(true)}],
         };
         self.initialized.extend(effects.into_iter().flat_map(|effect|effect.into_positions(&self.path)));
-        for (task,returned) in guarded {
-            let completion=returned.iter().flatten().find_map(|id|match id {
-                ValueIdentity::TaskCompletion(input,_)=>completion_slots.get(input),_=>None,
-            });
+        for (((task,returned),_),input) in guarded.into_iter().zip(replays.guards) {
+            let completion=completion_slots.get(&input).map(|(output,_)|output);
             let task=completion.map_or(task,|output|output.selected_task(self));
             unsafe { self.world.call(self.complete_task_owned_places(&task,|builder,guard|guard.result_at_call(builder,&returned,&bindings),None,
                 async |builder,inputs|match completion {
                     Some(output)=>unsafe { builder.world.call(output.complete_inputs(builder,inputs)).await },None=>Ok(()),
                 },span)).await }?;
         }
-        for (&task,output) in &completion_slots {
-            if !needed.contains(&task) && output.has_owned_outputs() {
+        for slot in replays.slots.iter().filter(|slot|slot.covered==0) {
+            let (output,_)=&completion_slots[&slot.input];
+            if output.has_owned_outputs() {
                 unsafe { self.world.call(output.complete_if_ready(self)).await }?;
             }
         }
@@ -1571,7 +1579,7 @@ impl Builder<'_> {
                     for original in &borrow.sources {
                         let view::Source::TaskOutput{task,projection:view::TaskProjection::Returned(part,
                             Some(ValueIdentity::TaskCompletion(input,slot)))}=original else{continue;};
-                        let Some(output)=completion_slots.get(input) else{continue;};
+                        let Some((output,_))=completion_slots.get(input) else{continue;};
                         let marker=self.reg(Scalar::U32);
                         self.emit(InstKind::LoadLocal(marker,output.slots[3+slot]));
                         let actual=task.at_call(&bindings).task_projection(view::TaskProjection::Returned(*part,None));
