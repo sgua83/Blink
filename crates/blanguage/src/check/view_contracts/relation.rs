@@ -1007,6 +1007,7 @@ struct MemoryEventCursor {
 struct MemoryUseFacts {
     target: usize,
     kind: u32,
+    writes_contents: u32,
 }
 
 #[repr(C)]
@@ -1073,12 +1074,16 @@ pub(super) fn memory_events(function: &Function) -> impl Iterator<Item = (usize,
 
 unsafe extern "C" fn memory_use_facts(uses: Borrowed, index: usize) -> MemoryUseFacts {
     let usage = unsafe { &*uses.cast::<Use>().add(index) };
-    match &usage.requirement {
-        Requirement::Memory { target: address::MemoryTarget::Call(target), .. } =>
-            MemoryUseFacts { kind: 2, target: *target },
-        Requirement::Memory { .. } => MemoryUseFacts { kind: 1, target: 0 },
-        _ => MemoryUseFacts { kind: 0, target: 0 },
-    }
+    let Requirement::Memory { target, access, written, address_fields, .. } = &usage.requirement else {
+        return MemoryUseFacts { kind: 0, target: 0, writes_contents: 0 };
+    };
+    let (kind, target) = match target {
+        address::MemoryTarget::Call(target) => (2, *target),
+        _ => (1, 0),
+    };
+    let writes = access.is_some_and(super::super::Access::writes);
+    let writes_contents = u32::from(writes && (written.is_none() || !address_fields.is_empty()));
+    MemoryUseFacts { kind, target, writes_contents }
 }
 
 #[repr(C)]
@@ -1154,16 +1159,46 @@ unsafe extern "C" fn stored_use(uses: Borrowed, index: usize) -> StoredUse {
     event
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+struct ContentWriteSite {
+    memory: usize,
+    call: usize,
+}
+
 unsafe extern "C" {
+    #[link_name = "bootstrap.relation_order::prepare_content_history"]
+    fn prepare_content_history(
+        uses: WalkSlice, calls: WalkSlice, context: Slot, host: MemoryEventHost,
+        append: unsafe extern "C" fn(Slot, ContentWriteSite),
+    );
+
     #[link_name = "bootstrap.relation_order::visit_content_history"]
     fn visit_content_history(
-        uses: WalkSlice, calls: WalkSlice, limit: usize, context: Slot, host: MemoryEventHost,
-        project: unsafe extern "C" fn(Slot, usize, usize),
+        history: WalkSlice, limit: usize, context: Slot,
+        project: unsafe extern "C" fn(Slot, ContentWriteSite),
     );
 }
 
-impl Function {
-    pub(super) fn visit_content_history<F>(&self, limit: usize, project: F)
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ContentHistory(Vec<ContentWriteSite>);
+
+impl ContentHistory {
+    pub(super) fn new(function: &Function) -> Self {
+        unsafe extern "C" fn append(context: Slot, site: ContentWriteSite) {
+            unsafe { &mut *context.cast::<Vec<ContentWriteSite>>() }.push(site);
+        }
+        let mut sites = Vec::new();
+        unsafe {
+            prepare_content_history(WalkSlice::of(&function.uses), WalkSlice::of(&function.calls),
+                ptr::from_mut(&mut sites).cast(), MemoryEventHost {
+                    usage: memory_use_facts, call: Function::memory_call_facts,
+                }, append);
+        }
+        Self(sites)
+    }
+
+    pub(super) fn visit<F>(&self, function: &Function, limit: usize, project: F)
     where
         F: FnMut(usize, Option<(usize, &Call)>),
     {
@@ -1172,19 +1207,17 @@ impl Function {
             apply: F,
         }
         unsafe extern "C" fn project_at<F: FnMut(usize, Option<(usize, &Call)>)>(
-            context: Slot, memory: usize, index: usize,
+            context: Slot, site: ContentWriteSite,
         ) {
             let context = unsafe { &mut *context.cast::<Projection<'_, F>>() };
-            let call = context.calls.get(index).map(|call| (index, call));
-            (context.apply)(memory, call);
+            let call = context.calls.get(site.call).map(|call| (site.call, call));
+            (context.apply)(site.memory, call);
         }
 
-        let mut context = Projection { calls: &self.calls, apply: project };
+        let mut context = Projection { calls: &function.calls, apply: project };
         unsafe {
-            visit_content_history(WalkSlice::of(&self.uses), WalkSlice::of(&self.calls), limit,
-                ptr::from_mut(&mut context).cast(), MemoryEventHost {
-                    usage: memory_use_facts, call: Function::memory_call_facts,
-                }, project_at::<F>);
+            visit_content_history(WalkSlice::of(&self.0), limit,
+                ptr::from_mut(&mut context).cast(), project_at::<F>);
         }
     }
 }
@@ -1970,12 +2003,12 @@ impl Graph {
     }
 
     pub(super) fn loops(
-        inputs: &BTreeSet<LoopInput>, function: &Function, name: &str, known: &States,
+        inputs: &BTreeSet<LoopInput>, function: &Function, scope: LoopScope<'_>, known: &States,
     ) -> Option<Arc<Self>> {
         if inputs.is_empty() {
             return None;
         }
-        let mut builder = Self::builder(function, LoopScope { name, loops: None }, known);
+        let mut builder = Self::builder(function, LoopScope { loops: None, ..scope }, known);
         for &input in inputs {
             builder.key(Key::Loop(input));
         }

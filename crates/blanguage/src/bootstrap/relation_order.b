@@ -1416,30 +1416,51 @@ extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, address 
     }
 }
 
-extern "C" void visit_content_history(WalkSlice uses, WalkSlice calls, usize limit,
-    address context, MemoryEventHost host, cfn<void,address,usize,usize> project) on cpu
-    requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(project)
+extern "C" void prepare_content_history(WalkSlice uses, WalkSlice calls, address context,
+    MemoryEventHost host, cfn<void,address,ContentWriteSite> append) on cpu
+    requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(append)
 {
-    if (limit == 0u64) { return; }
-    usize memory = limit;
-    usize end = first_memory_call(calls,limit,host.call);
-    MemoryCallFacts previous = MemoryCallFacts(WALK_END,0);
-    while (memory != 0u64) {
-        memory -= 1u64;
-        if (host.usage(uses.data,memory).kind == NON_MEMORY_USE) { continue; }
-        usize matched = WALK_END;
-        while (end != 0u64) {
-            if (previous.memory == WALK_END) {
-                previous = host.call(calls.data,end - 1u64);
+    usize next_call = 0u64;
+    let no_call = MemoryCallFacts(WALK_END,0);
+    MemoryCallFacts call = calls.count == 0u64 ? no_call : host.call(calls.data,next_call);
+    usize memory = 0u64;
+    while (memory < uses.count) {
+        let use = host.usage(uses.data,memory);
+        usize first = WALK_END;
+        while (call.memory <= memory) {
+            if (call.memory == memory && call.deferred == 0 && first == WALK_END) {
+                first = next_call;
             }
-            if (previous.memory < memory) { break; }
-            end -= 1u64;
-            if (previous.memory == memory && previous.deferred == 0) {
-                matched = end;
-            }
-            previous.memory = WALK_END;
+            next_call += 1u64;
+            call = next_call == calls.count ? no_call : host.call(calls.data,next_call);
         }
-        project(context,memory,matched);
+        if (use.kind != NON_MEMORY_USE && (first != WALK_END || use.writes_contents != 0)) {
+            append(context,ContentWriteSite(memory,first));
+        }
+        memory += 1u64;
+    }
+}
+
+ContentWriteSite write_site(WalkSlice history,usize index) on cpu {
+    return unsafe_position<ContentWriteSite>(cell(history.data,index,size_of<ContentWriteSite>()));
+}
+
+extern "C" void visit_content_history(WalkSlice history, usize limit, address context,
+    cfn<void,address,ContentWriteSite> project) on cpu requires nonzero(project)
+{
+    usize first = 0u64;
+    usize end = history.count;
+    while (first < end) {
+        let middle = first + (end - first) / 2u64;
+        if (write_site(history,middle).memory < limit) {
+            first = middle + 1u64;
+        } else {
+            end = middle;
+        }
+    }
+    while (first != 0u64) {
+        first -= 1u64;
+        project(context,write_site(history,first));
     }
 }
 

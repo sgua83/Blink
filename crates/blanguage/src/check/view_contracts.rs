@@ -911,16 +911,18 @@ struct State {
     name: Arc<str>,
     loops: Option<Arc<relation::Graph>>,
     entries: Option<BTreeMap<ValueIdentity, Borrow>>,
+    content_history: relation::ContentHistory,
     interface: Interface,
 }
 #[derive(Clone, Copy)]
 struct LoopScope<'a> {
     name: &'a str,
     loops: Option<&'a Arc<relation::Graph>>,
+    content_history: &'a relation::ContentHistory,
 }
 impl State {
     fn loop_scope(&self) -> LoopScope<'_> {
-        LoopScope { name: &self.name, loops: self.loops.as_ref() }
+        LoopScope { name: &self.name, loops: self.loops.as_ref(), content_history: &self.content_history }
     }
 }
 pub(super) type StorageObserver = dyn Fn(&str, crate::compiler::BorrowSolveStorage) + Send + Sync;
@@ -1418,7 +1420,7 @@ impl BorrowEvaluation<'_>{
         }
         let mut result=ContentAtRead::default();
         let function = self.function;
-        function.visit_content_history(memory, |at, call| {
+        self.state.content_history.visit(function, memory, |at, call| {
             let names = std::cell::LazyCell::new(|| function.history_names(at, memory, None));
             self.content_event(Some((origin, word)), position.as_ref(), at, || call,
                 |borrow, when, complete| result.write_with_history(std::borrow::Cow::Owned(borrow), &when, complete, &names));
@@ -2718,8 +2720,8 @@ fn converge(
         let changed = crate::parallel::try_map(worker, ready, Clone::clone, |worker, name| {
             let function = functions[name];
             let state = &known[name];
-            let loops = relation::Graph::loops(&loop_inputs[name], function, &state.name, known);
-            let scope = LoopScope { name: &state.name, loops: loops.as_ref() };
+            let loops = relation::Graph::loops(&loop_inputs[name], function, state.loop_scope(), known);
+            let scope = LoopScope { loops: loops.as_ref(), ..state.loop_scope() };
             let recursive = relation::Graph::recursive_inputs(name, function, scope, known);
             let entry_bindings = recursive.as_ref().and_then(|inputs| inputs.forwarding.as_ref());
             let mut evaluation=BorrowEvaluation{function,state:scope,known,expand_loops:true,deferred_reads:false,loop_bindings:None,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};
@@ -2960,10 +2962,11 @@ pub(super) fn solve_range_memory<'a>(
             let interface = &known[callee].interface;
             !interface.access.is_empty() || !interface.initialization.is_empty()
         });
-        let state = State {
-            loops: relation::Graph::loops(&inputs, function, "", &known),
+        let mut state = State {
+            content_history: relation::ContentHistory::new(function),
             ..State::default()
         };
+        state.loops = relation::Graph::loops(&inputs, function, state.loop_scope(), &known);
         let (memory, _) = finish_function(worker, function, &state, &known)?;
         Ok((index, memory))
     }).map_err(|error| borrow_worker_error(ranges.map(|(_, function)| function), error))
@@ -3097,6 +3100,7 @@ fn solve_interfaces(
         name: Arc::from(name.as_str()),
         loops: None,
         entries:None,
+        content_history: relation::ContentHistory::new(function),
         interface:Interface{outputs:function.outputs.keys().map(|output|(output.clone(),Borrow::default())).collect(),access:BTreeSet::new(),initialization:Vec::new()},
     });}
     converge(worker, functions, &mut known, &calls, &loop_inputs, &BTreeSet::new())?;
@@ -3164,7 +3168,7 @@ fn prepare_returned_writes(
             let position = content_position(origin, *word);
             let mut events = Vec::new();
             let mut writes = Vec::new();
-            function.visit_content_history(latest, |at, call| {
+            state.content_history.visit(function, latest, |at, call| {
                 let first = writes.len();
                 evaluation.content_event(Some((origin, *word)), position.as_ref(), at, || call,
                     |borrow, when, complete| writes.push(ExitWrite { borrow, when, complete }));

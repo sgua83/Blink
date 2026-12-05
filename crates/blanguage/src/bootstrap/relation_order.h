@@ -268,6 +268,7 @@ struct MemoryEventCursor {
 struct MemoryUseFacts {
     usize target;
     u32 kind;
+    u32 writes_contents;
 };
 
 struct MemoryEventHost {
@@ -298,9 +299,17 @@ struct StoredLocationHost {
 extern "C" void visit_stored_locations(WalkSlice uses, WalkSlice calls, address context, StoredLocationHost host) on cpu
     requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(host.project);
 
-extern "C" void visit_content_history(WalkSlice uses, WalkSlice calls, usize limit,
-    address context, MemoryEventHost host, cfn<void,address,usize,usize> project) on cpu
-    requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(project);
+struct ContentWriteSite {
+    usize memory;
+    usize call;
+};
+
+extern "C" void prepare_content_history(WalkSlice uses, WalkSlice calls, address context,
+    MemoryEventHost host, cfn<void,address,ContentWriteSite> append) on cpu
+    requires nonzero(host.usage) requires nonzero(host.call) requires nonzero(append);
+
+extern "C" void visit_content_history(WalkSlice history, usize limit, address context,
+    cfn<void,address,ContentWriteSite> project) on cpu requires nonzero(project);
 
 extern "C" void collect_stored_returns(WalkSlice uses, address context,
     cfn<u32,address,usize> marked, cfn<void,address,usize> accept) on cpu
