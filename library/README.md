@@ -4,7 +4,7 @@
 
 ## blink.map
 
-`U64Map<V>` 保存 `u64` 键和普通可复制的 `V`。`create<V>()` 创建空映射。`lookup` 交付 `Missing` 或带值的 `Present`。`put` 插入新键或替换已有值，容量耗尽由 `Err` 将拥有的原映射交还调用者。`erase` 删除指定键，采用尾元素填补移除的位置。查找按现有条目扫描，存储由原 dataset 拥有。
+`U64Map<V>` 保存 `u64` 键和普通可复制的 `V`。`create<V>()` 创建空映射。`lookup` 交付 `Missing` 或带值的 `Present`。`put` 插入新键或替换已有值，容量耗尽由 `Err` 将拥有的原映射交还调用者。`erase` 删除指定键，采用尾元素填补移除的位置。查找按现有条目扫描。映射通过单一枚举载荷持有 dataset，修改时交接整份拥有载荷。
 
 安装包在 `Plugins/std/BlinkMap` 交付 `u32` 值的原生实例及 B 泛型源码。其它普通值类型可从包内 `SDK/blink/map.b` 用 `--instance` 编译自己的实例。公开声明在 `SDK/blink/map.h`。
 
