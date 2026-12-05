@@ -1,5 +1,211 @@
 //! Blink owns the driver records and native recording resources.
 use super::*;
+use super::texture::DescriptorImageInfo;
+use blanguage::ir::{TextureBinding, TextureBindingKind};
+use std::{marker::PhantomData, ptr::{NonNull, from_ref, null}};
+
+pub(super) type AllocateDescriptorSet =
+    unsafe extern "system" fn(VkDevice, *const c_void, *mut VkDescriptorSet) -> i32;
+pub(super) type UpdateDescriptors =
+    unsafe extern "system" fn(VkDevice, u32, *const c_void, u32, *const c_void);
+
+#[repr(C)]
+pub(super) struct TextureBindings<'a> {
+    entries: *const c_void,
+    count: usize,
+    binding: unsafe extern "C" fn(*const c_void, usize) -> TextureDescriptor,
+    borrowed: PhantomData<&'a [TextureBinding]>,
+}
+
+impl<'a> TextureBindings<'a> {
+    pub(super) fn new(bindings: &'a [TextureBinding]) -> Self {
+        Self {
+            entries: bindings.as_ptr().cast(),
+            count: bindings.len(),
+            binding: texture_descriptor,
+            borrowed: PhantomData,
+        }
+    }
+}
+
+#[repr(C)]
+struct TextureDescriptor {
+    count: u32,
+    descriptor: u32,
+}
+
+unsafe extern "C" fn texture_descriptor(entries: *const c_void, index: usize) -> TextureDescriptor {
+    let binding = unsafe { &*entries.cast::<TextureBinding>().add(index) };
+    let descriptor = match binding.kind {
+        TextureBindingKind::Sampled2D | TextureBindingKind::Sampled3D => 1,
+        TextureBindingKind::Storage2D => 3,
+    };
+    TextureDescriptor { count: binding.elements(), descriptor }
+}
+
+#[repr(C)]
+struct DescriptorInputs<'a> {
+    buffers: *const VkDescriptorBufferInfo,
+    buffer_count: usize,
+    accelerations: *const c_void,
+    acceleration_count: usize,
+    acceleration: unsafe extern "C" fn(*const c_void, usize) -> u64,
+    images: *const c_void,
+    image_count: usize,
+    image: unsafe extern "C" fn(*const c_void, usize) -> DescriptorImageInfo,
+    textures: TextureBindings<'a>,
+}
+
+unsafe extern "C" fn acceleration_handle(inputs: *const c_void, index: usize) -> u64 {
+    *unsafe { &*inputs.cast::<Acceleration>().add(index) }.handle()
+}
+
+unsafe extern "C" fn texture_image(inputs: *const c_void, index: usize) -> DescriptorImageInfo {
+    unsafe { &*inputs.cast::<TextureInput>().add(index) }.descriptor()
+}
+
+#[repr(C)]
+struct DescriptorSlots {
+    indirect: usize,
+    selection: usize,
+    scan_source: usize,
+}
+
+#[repr(C)]
+struct DescriptorScratch {
+    auxiliary: *const VkDescriptorBufferInfo,
+    indirect: *const VkDescriptorBufferInfo,
+    selection: *const VkDescriptorBufferInfo,
+    scan_source: *const VkDescriptorBufferInfo,
+}
+
+#[repr(C)]
+struct DescriptorReplacement {
+    binding: usize,
+    buffer: VkDescriptorBufferInfo,
+}
+
+#[repr(C)]
+struct DescriptorDriver {
+    allocate: AllocateDescriptorSet,
+    update: UpdateDescriptors,
+}
+
+#[repr(u32)]
+pub(super) enum DescriptorStep {
+    Single,
+    Capture,
+    Reuse,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_descriptors::create_descriptor_writer"]
+    fn create_writer(
+        device: VkDevice,
+        pool: u64,
+        layout: VkDescriptorSetLayout,
+        inputs: DescriptorInputs<'_>,
+        slots: DescriptorSlots,
+    ) -> *mut c_void;
+    #[link_name = "blink.windows.vulkan_descriptors::descriptor_step"]
+    fn descriptor_step(owner: NonNull<c_void>, step: DescriptorStep);
+    #[link_name = "blink.windows.vulkan_descriptors::write_descriptor_set"]
+    fn write_set(
+        owner: NonNull<c_void>,
+        replacements: *const DescriptorReplacement,
+        replacement_count: usize,
+        scratch: DescriptorScratch,
+        driver: DescriptorDriver,
+        output: *mut VkDescriptorSet,
+    ) -> i32;
+    #[link_name = "blink.windows.vulkan_descriptors::release_descriptor_writer"]
+    fn release_writer(owner: NonNull<c_void>);
+}
+
+pub(super) struct DescriptorWriter<'a> {
+    owner: NonNull<c_void>,
+    pub(super) compiled: &'a Compiled,
+    infos: &'a [VkDescriptorBufferInfo],
+}
+
+impl<'a> DescriptorWriter<'a> {
+    pub(super) fn new(
+        commands: &Commands,
+        compiled: &'a Compiled,
+        infos: &'a [VkDescriptorBufferInfo],
+        accelerations: &[Acceleration],
+        textures: &[TextureInput],
+    ) -> Result<Self> {
+        let inputs = DescriptorInputs {
+            buffers: infos.as_ptr(),
+            buffer_count: infos.len(),
+            accelerations: accelerations.as_ptr().cast(),
+            acceleration_count: accelerations.len(),
+            acceleration: acceleration_handle,
+            images: textures.as_ptr().cast(),
+            image_count: textures.len(),
+            image: texture_image,
+            textures: TextureBindings::new(compiled.program.textures()),
+        };
+        let slots = DescriptorSlots {
+            indirect: compiled.program.indirect_buffer(),
+            selection: compiled.program.selection_buffer(),
+            scan_source: compiled.program.scan_source_buffer(),
+        };
+        let owner = unsafe {
+            create_writer(compiled.inner.owner.device, commands.descriptor_pool(), compiled.set_layout, inputs, slots)
+        };
+        let owner = NonNull::new(owner).ok_or_else(|| error("无法分配 Vulkan 描述符记录"))?;
+        Ok(Self { owner, compiled, infos })
+    }
+
+    pub(super) fn binding(&self, binding: usize) -> VkDescriptorBufferInfo {
+        self.infos[binding]
+    }
+
+    pub(super) fn step(&mut self, step: DescriptorStep) {
+        unsafe { descriptor_step(self.owner, step) };
+    }
+
+    pub(super) fn set<const N: usize>(
+        &mut self,
+        replacements: &[Option<(usize, VkDescriptorBufferInfo)>; N],
+        auxiliary: Option<VkDescriptorBufferInfo>,
+        indirect: Option<VkDescriptorBufferInfo>,
+        selection: Option<VkDescriptorBufferInfo>,
+        scan_source: Option<VkDescriptorBufferInfo>,
+    ) -> Result<VkDescriptorSet> {
+        let replacements: [DescriptorReplacement; N] = std::array::from_fn(|index| {
+            let (binding, buffer) = replacements[index].unwrap_or((
+                usize::MAX, VkDescriptorBufferInfo { buffer: 0, offset: 0, range: 0 },
+            ));
+            DescriptorReplacement { binding, buffer }
+        });
+        let scratch = DescriptorScratch {
+            auxiliary: auxiliary.as_ref().map_or(null(), from_ref),
+            indirect: indirect.as_ref().map_or(null(), from_ref),
+            selection: selection.as_ref().map_or(null(), from_ref),
+            scan_source: scan_source.as_ref().map_or(null(), from_ref),
+        };
+        let functions = &self.compiled.inner.functions;
+        let driver = DescriptorDriver {
+            allocate: functions.vkAllocateDescriptorSets,
+            update: functions.vkUpdateDescriptorSets,
+        };
+        let mut set = 0;
+        check(
+            unsafe { write_set(self.owner, replacements.as_ptr(), N, scratch, driver, &mut set) },
+            "vkAllocateDescriptorSets",
+        )?;
+        Ok(set)
+    }
+}
+
+impl Drop for DescriptorWriter<'_> {
+    fn drop(&mut self) {
+        unsafe { release_writer(self.owner) };
+    }
+}
 
 pub(super) type CreatePool =
     unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut u64) -> i32;
@@ -45,7 +251,7 @@ struct RecordingDriver {
 pub(super) struct DescriptorRequest<'a> {
     pub buffers: u64,
     pub accelerations: u64,
-    pub textures: super::descriptors::TextureBindings<'a>,
+    pub textures: TextureBindings<'a>,
     pub sets: u32,
 }
 
@@ -426,10 +632,8 @@ pub(super) mod prefix {
         pub(in crate::vulkan) packed: bool,
     }
 
-    pub(in crate::vulkan) const PREPARE_ENTRY: &CStr = c"prepare";
-
-    pub(in crate::vulkan) fn entry(words: &[u32]) -> &'static CStr {
-        if unsafe { uses_packed_dispatch(words.as_ptr(), words.len()) } { PREPARE_ENTRY } else { c"main" }
+    pub(in crate::vulkan) fn packed(words: &[u32]) -> bool {
+        unsafe { uses_packed_dispatch(words.as_ptr(), words.len()) }
     }
 
     pub(in crate::vulkan) fn continuation_slot(c: &Compiled, stage: usize) -> usize {

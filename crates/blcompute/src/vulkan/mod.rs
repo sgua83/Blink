@@ -1,11 +1,9 @@
 //! Vulkan 执行后端。每个逻辑设备拥有队列，执行资源在原生完成后释放。
 mod admission;
 mod commands;
-mod descriptors;
 mod execution;
 mod instances;
 mod logical_devices;
-mod pipelines;
 mod present;
 mod raw;
 mod ray;
@@ -15,19 +13,19 @@ use crate::application::FrameArguments;
 use crate::bindings::{self, StorageSlots};
 use crate::views::{ViewEdge, Views};
 pub(crate) use transfer::Readback;
-use commands::{CommandBatch, Commands, DescriptorRequest, compact, prefix, scan, selection, sort};
-use descriptors::{AllocateDescriptorSet, DescriptorStep, DescriptorWriter, UpdateDescriptors};
+use commands::{AllocateDescriptorSet, CommandBatch, Commands, DescriptorRequest, DescriptorStep, DescriptorWriter,
+    TextureBindings, UpdateDescriptors, compact, prefix, scan, selection, sort};
 pub use transfer::GpuReadback;
 use crate::{Dataset, DomainBindings, Result, Value, arguments, error};
 use blanguage::{
     ExecutableProgram, TemplateProgram,
-    ir::{DeviceRequirements, ExecutionPlan as Program, ProgramInterface, SubgroupCapabilities, Ty},
+    ir::{DeviceRequirements, ExecutionPlan as Program, ExecutionStage, Operation, ProgramInterface, SubgroupCapabilities, Ty},
+    spirv::{DISPATCH_CONTINUATION_SPEC_ID, DISPATCH_RECORD_BYTES, ShaderCode, StageCode, TerminalScan},
 };
 pub use execution::{GpuCompletion, GpuStageTimestamps, GpuTimestamps};
 use execution::{Completion, CreateFence, CreateQueryPool, Dependencies, DependencySources, DestroyFence,
     DestroyQueryPool, Execution, ExecutionResources, GetFenceStatus, GetQueryPoolResults, QueryPool,
     ResetFences, ResetQueryPool, TimestampQueries, WaitForFences, WriteTimestamp};
-use pipelines::{CreatePipelines, CreateVulkanObject, DestroyVulkanObject, NativePipelines};
 pub use present::{PresentStatus, Swapchain};
 use raw::*;
 pub use ray::{Acceleration, BottomLevel, RayInstance};
@@ -37,7 +35,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, c_char, c_void},
     mem::ManuallyDrop,
-    ptr::{null, null_mut},
+    ptr::{NonNull, null, null_mut},
     rc::Rc,
 };
 pub use texture::{Texture, TextureCopyLevel, TextureInput, TextureUsage};
@@ -1397,6 +1395,237 @@ impl std::ops::Deref for ComputeCommands<'_> {
     }
 }
 
+type CreateVulkanObject =
+    unsafe extern "system" fn(VkDevice, *const c_void, *const c_void, *mut u64) -> i32;
+type DestroyVulkanObject = unsafe extern "system" fn(VkDevice, u64, *const c_void);
+type CreatePipelines =
+    unsafe extern "system" fn(VkDevice, u64, u32, *const c_void, *const c_void, *mut VkPipeline) -> i32;
+
+#[repr(C)]
+struct PipelineLayoutInput<'a> {
+    textures: TextureBindings<'a>,
+    buffers: usize,
+    accelerations: usize,
+    auxiliary: usize,
+    push_bytes: u32,
+}
+
+#[repr(C)]
+struct ShaderWords {
+    words: *const u32,
+    count: usize,
+}
+
+impl ShaderWords {
+    fn from_slice(words: &[u32]) -> Self {
+        Self { words: words.as_ptr(), count: words.len() }
+    }
+
+    fn optional(words: Option<&[u32]>) -> Self {
+        words.map_or(Self { words: null(), count: 0 }, Self::from_slice)
+    }
+}
+
+#[repr(C)]
+struct SortShader { source: ShaderWords, ranks: u32 }
+
+unsafe extern "C" fn sort_shader(source: *const c_void, index: usize) -> SortShader {
+    let shader = unsafe { &*source.cast::<ShaderCode>().add(index) };
+    SortShader { source: ShaderWords::from_slice(&shader.words), ranks: u32::from(shader.ranks) }
+}
+
+#[repr(C)]
+struct TerminalShader { source: ShaderWords, canonical: u32 }
+
+#[repr(C)]
+struct StageShaders {
+    main: ShaderWords,
+    tail: ShaderWords,
+    scan_add: ShaderWords,
+    finish: ShaderWords,
+    dispatch: ShaderWords,
+    selector: ShaderWords,
+    segmented_single_group: ShaderWords,
+    terminals: [TerminalShader; 2],
+    sort_sources: *const c_void,
+    sort_count: usize,
+    sort_shader: unsafe extern "C" fn(*const c_void, usize) -> SortShader,
+    continuation_bytes: u64,
+    continuation_id: u32,
+    packed_dispatch: u32,
+    selection: u32,
+    stable_sort: u32,
+}
+
+#[repr(C)]
+struct LayoutDriver {
+    create_set_layout: CreateVulkanObject,
+    create_pipeline_layout: CreateVulkanObject,
+    destroy_set_layout: DestroyVulkanObject,
+}
+
+#[repr(C)]
+struct ShaderDriver {
+    create_shader: CreateVulkanObject,
+    destroy_shader: DestroyVulkanObject,
+    create_pipeline: CreatePipelines,
+}
+
+#[repr(C)]
+struct PipelineRelease {
+    destroy_pipeline: DestroyVulkanObject,
+    destroy_pipeline_layout: DestroyVulkanObject,
+    destroy_set_layout: DestroyVulkanObject,
+}
+
+#[repr(C)]
+struct PipelineLayoutResult {
+    owner: *mut c_void,
+    set_layout: VkDescriptorSetLayout,
+    layout: VkPipelineLayout,
+    failure: u32,
+    status: i32,
+}
+
+#[repr(C)]
+struct TerminalHandle {
+    pipeline: VkPipeline,
+    canonical: u32,
+}
+
+#[repr(C)]
+struct StagePipelineResult {
+    fixed: [VkPipeline; 6],
+    segmented_single_group: VkPipeline,
+    terminal: [TerminalHandle; 2],
+    failure: u32,
+    status: i32,
+}
+
+unsafe extern "C" {
+    #[link_name = "blink.windows.vulkan_pipelines::create_pipeline_layout"]
+    fn start_pipeline_layout(
+        device: VkDevice,
+        input: PipelineLayoutInput<'_>,
+        driver: LayoutDriver,
+    ) -> PipelineLayoutResult;
+    #[link_name = "blink.windows.vulkan_pipelines::create_stage_pipelines"]
+    fn create_stage_pipelines(owner: NonNull<c_void>, stage: StageShaders, sort_output: *mut VkPipeline,
+        driver: ShaderDriver) -> StagePipelineResult;
+    #[link_name = "blink.windows.vulkan_pipelines::release_pipelines"]
+    fn release_pipelines(owner: NonNull<c_void>, release: PipelineRelease);
+}
+
+fn check_pipeline(failure: u32, status: i32) -> Result<()> {
+    let call = match failure {
+        0 => return Ok(()),
+        1 => return Err(error("无法分配 Vulkan 管线记录")),
+        2 => "vkCreateDescriptorSetLayout",
+        3 => "vkCreatePipelineLayout",
+        4 => "vkCreateShaderModule",
+        5 => "vkCreateComputePipelines",
+        _ => unreachable!(),
+    };
+    check(status, call)
+}
+
+struct NativePipelines {
+    owner: NonNull<c_void>,
+    set_layout: VkDescriptorSetLayout,
+    layout: VkPipelineLayout,
+}
+
+impl NativePipelines {
+    fn new(inner: &Inner, program: &Program, auxiliary: usize) -> Result<Self> {
+        let input = PipelineLayoutInput {
+            textures: TextureBindings::new(program.textures()),
+            buffers: program.buffers().len(),
+            accelerations: program.accelerations().len(),
+            auxiliary,
+            push_bytes: program.uniform_bytes(),
+        };
+        let functions = &inner.functions;
+        let driver = LayoutDriver {
+            create_set_layout: functions.vkCreateDescriptorSetLayout,
+            create_pipeline_layout: functions.vkCreatePipelineLayout,
+            destroy_set_layout: functions.vkDestroyDescriptorSetLayout,
+        };
+        let started = unsafe { start_pipeline_layout(inner.owner.device, input, driver) };
+        check_pipeline(started.failure, started.status)?;
+        let owner = NonNull::new(started.owner).expect("Vulkan pipeline layout owner");
+        Ok(Self { owner, set_layout: started.set_layout, layout: started.layout })
+    }
+
+    fn stage(
+        &self,
+        inner: &Inner,
+        program: &Program,
+        layout: &ExecutionStage,
+        source: &StageCode,
+    ) -> Result<StagePipelines> {
+        let entries = source.additional_shaders(program, layout);
+        let packed = source.dispatch.as_deref().is_some_and(prefix::packed);
+        let shaders = StageShaders {
+            main: ShaderWords::from_slice(&source.main),
+            tail: ShaderWords::optional(source.tail.as_deref()),
+            scan_add: ShaderWords::optional(source.scan_add.as_deref()),
+            finish: ShaderWords::optional(source.finish.as_ref().map(|(_, words)| words.as_slice())),
+            dispatch: ShaderWords::optional(source.dispatch.as_deref()),
+            selector: ShaderWords::optional(source.selector.as_deref()),
+            segmented_single_group: ShaderWords::optional(entries.segmented_single_group.map(|shader| shader.words.as_slice())),
+            terminals: entries.terminal_scans.map(|terminal| match terminal {
+                None => TerminalShader { source: ShaderWords::optional(None), canonical: 0 },
+                Some(TerminalScan::Canonical) => TerminalShader { source: ShaderWords::optional(None), canonical: 1 },
+                Some(TerminalScan::Alternate(shader)) =>
+                    TerminalShader { source: ShaderWords::from_slice(&shader.words), canonical: 0 },
+            }),
+            sort_sources: entries.sort.as_ptr().cast(),
+            sort_count: entries.sort.len(),
+            sort_shader,
+            continuation_bytes: DISPATCH_RECORD_BYTES as u64,
+            continuation_id: DISPATCH_CONTINUATION_SPEC_ID,
+            packed_dispatch: u32::from(packed),
+            selection: u32::from(layout.selection.is_some()),
+            stable_sort: u32::from(matches!(layout.operation, Operation::StableSort(_))),
+        };
+        let functions = &inner.functions;
+        let driver = ShaderDriver {
+            create_shader: functions.vkCreateShaderModule,
+            destroy_shader: functions.vkDestroyShaderModule,
+            create_pipeline: functions.vkCreateComputePipelines,
+        };
+        let mut sort = Vec::with_capacity(entries.sort.len());
+        let created = unsafe { create_stage_pipelines(self.owner, shaders, sort.as_mut_ptr(), driver) };
+        check_pipeline(created.failure, created.status)?;
+        unsafe { sort.set_len(entries.sort.len()); }
+        let [main, tail, scan_add, finish, dispatch, selector] = created.fixed;
+        let present = |pipeline| (pipeline != 0).then_some(pipeline);
+        Ok(StagePipelines {
+            main,
+            tail: present(tail),
+            scan_add: present(scan_add),
+            finish: present(finish),
+            dispatch: present(dispatch).map(|pipeline| prefix::Preparation { pipeline, packed }),
+            selector: present(selector),
+            sort,
+            segmented_single_group: present(created.segmented_single_group),
+            terminal_scans: created.terminal.map(|value| {
+                if value.canonical != 0 { Some(TerminalPipeline::Canonical) }
+                else { present(value.pipeline).map(TerminalPipeline::Alternate) }
+            }),
+        })
+    }
+    fn release(self, inner: &Inner) {
+        let functions = &inner.functions;
+        let release = PipelineRelease {
+            destroy_pipeline: functions.vkDestroyPipeline,
+            destroy_pipeline_layout: functions.vkDestroyPipelineLayout,
+            destroy_set_layout: functions.vkDestroyDescriptorSetLayout,
+        };
+        unsafe { release_pipelines(self.owner, release) };
+    }
+}
+
 struct Compiled {
     inner: Rc<Inner>,
     program: std::sync::Arc<Program>,
@@ -1404,6 +1633,14 @@ struct Compiled {
     layout: VkPipelineLayout,
     stages: Vec<StagePipelines>,
     native: Option<NativePipelines>,
+}
+
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        if let Some(pipelines) = self.native.take() {
+            pipelines.release(&self.inner);
+        }
+    }
 }
 struct Scratch {
     buffers: Vec<PagedBuffer>,
@@ -1553,7 +1790,7 @@ impl GpuProgram {
             }
         }
         let program = image.shared_program();
-        let native = has_pipeline.then(|| NativePipelines::new(inner.clone(), &program, auxiliary)).transpose()?;
+        let native = has_pipeline.then(|| NativePipelines::new(&inner, &program, auxiliary)).transpose()?;
         let mut out = Compiled {
             inner,
             program,
@@ -1564,54 +1801,7 @@ impl GpuProgram {
         };
         if let Some(native) = &out.native {
             for (stage, shader) in image.stages().iter().enumerate() {
-                let make = |words: &[u32]| native.shader(words, false, c"main", None);
-                let stage_layout = &out.program.stages()[stage];
-                let entry = shader.dispatch.as_deref().map(prefix::entry);
-                let packed = entry == Some(prefix::PREPARE_ENTRY);
-                let continuation = packed.then_some(blanguage::spirv::DISPATCH_RECORD_BYTES as u64);
-                out.stages.push(StagePipelines {
-                    main: make(&shader.main)?,
-                    tail: None,
-                    scan_add: None,
-                    finish: None,
-                    dispatch: None,
-                    selector: None,
-                    sort: Vec::new(),
-                    segmented_single_group: None,
-                    terminal_scans: [None; 2],
-                });
-                let pipelines = &mut out.stages[stage];
-                pipelines.tail = shader.tail.as_deref().map(make).transpose()?;
-                pipelines.scan_add = shader.scan_add.as_deref().map(make).transpose()?;
-                pipelines.finish = shader.finish.as_ref().map(|(_, words)| {
-                    let offset = if stage_layout.selection.is_some() { continuation } else { None };
-                    native.shader(words, false, c"main", offset)
-                }).transpose()?;
-                pipelines.dispatch = shader.dispatch.as_deref().zip(entry).map(|(words, name)| {
-                    let offset = if matches!(stage_layout.operation, blanguage::ir::Operation::StableSort(_)) {
-                        continuation
-                    } else {
-                        None
-                    };
-                    native.shader(words, false, name, offset)
-                        .map(|pipeline| prefix::Preparation { pipeline, packed })
-                }).transpose()?;
-                pipelines.selector = shader.selector.as_deref().map(make).transpose()?;
-                use blanguage::spirv::TerminalScan;
-                let entries = shader.additional_shaders(&out.program, stage_layout);
-                for shader in entries.sort {
-                    pipelines.sort.push(native.shader(&shader.words, shader.ranks, c"main", None)?);
-                }
-                pipelines.segmented_single_group = entries.segmented_single_group
-                    .map(|shader| make(&shader.words)).transpose()?;
-                for (pipeline, shader) in pipelines.terminal_scans.iter_mut().zip(entries.terminal_scans) {
-                    *pipeline = match shader {
-                        Some(TerminalScan::Canonical) => Some(TerminalPipeline::Canonical),
-                        Some(TerminalScan::Alternate(shader)) =>
-                            Some(TerminalPipeline::Alternate(make(&shader.words)?)),
-                        None => None,
-                    };
-                }
+                out.stages.push(native.stage(&out.inner, &out.program, &out.program.stages()[stage], shader)?);
             }
         }
         Ok(Self {
@@ -2045,7 +2235,7 @@ impl GpuProgram {
                 commands.allocate_descriptor_pool(DescriptorRequest {
                     buffers: (data.len() + c.program.auxiliary_buffers()) as u64,
                     accelerations: accelerations.len() as u64,
-                    textures: descriptors::TextureBindings::new(c.program.textures()),
+                    textures: TextureBindings::new(c.program.textures()),
                     sets,
                 })?;
                 let bytes = u64::from(blanguage::spirv::BINDING_BYTES);

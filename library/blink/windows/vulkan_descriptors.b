@@ -6,7 +6,6 @@ extern "C" address HeapAlloc(handle heap, u32 flags, u64 size) on cpu from "KERN
 extern "C" void abort() on cpu from "ucrtbase.dll";
 
 struct DescriptorBuffer { u64 buffer; u64 offset; u64 bytes; };
-struct DescriptorImage { u64 sampler; u64 view; u32 layout; };
 struct Replacement { u64 binding; DescriptorBuffer buffer; };
 struct VkDescriptorSetAllocateInfo { u32 kind; address next; u64 pool; u32 count; address layouts; };
 struct VkWriteDescriptorSet {
@@ -53,10 +52,13 @@ VkWriteDescriptorSet buffer_write(u64 set, u64 binding, address buffer) on cpu {
 }
 
 extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout,
-    DescriptorInputs inputs, DescriptorSlots slots) on cpu requires nonzero(inputs.textures.binding) {
+    DescriptorInputs inputs, DescriptorSlots slots) on cpu
+    requires nonzero(inputs.textures.binding) requires nonzero(inputs.acceleration) requires nonzero(inputs.image)
+{
     let base = inputs.buffer_count + inputs.acceleration_count + inputs.textures.count;
     let write_bytes = (base + 4u64) * size_of<VkWriteDescriptorSet>();
-    let bytes = size_of<Writer>() + write_bytes + inputs.acceleration_count * size_of<AccelerationBinding>();
+    let acceleration_bytes = inputs.acceleration_count * size_of<AccelerationBinding>();
+    let bytes = size_of<Writer>() + write_bytes + acceleration_bytes + inputs.image_count * size_of<DescriptorImage>();
     let owner = HeapAlloc(GetProcessHeap(), 0, bytes);
     if (owner == address()) { return owner; }
 
@@ -64,6 +66,7 @@ extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout
         inputs.buffer_count, base, DescriptorStep::Single, 0u64, empty_rows());
     let writes = offset(owner, size_of<Writer>());
     let acceleration_records = offset(writes, write_bytes);
+    let image_records = offset(acceleration_records, acceleration_bytes);
     u64 i = 0u64;
     while (i < inputs.buffer_count) {
         unsafe_position<VkWriteDescriptorSet>(write_at(writes, i)) =
@@ -73,13 +76,18 @@ extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout
     i = 0u64;
     while (i < inputs.acceleration_count) {
         let record = offset(acceleration_records, i * size_of<AccelerationBinding>());
-        let value = unsafe_position<u64>(offset(inputs.accelerations, i * size_of<u64>()));
+        let value = inputs.acceleration(inputs.accelerations, i);
         let binding = inputs.buffer_count + i;
         let handle_ref = address_of(unsafe_position<AccelerationBinding>(record).structure);
         unsafe_position<AccelerationBinding>(record) = AccelerationBinding(
             VkWriteDescriptorSetAccelerationStructure(1000150007, address(), 1, handle_ref), value);
         unsafe_position<VkWriteDescriptorSet>(write_at(writes, binding)) =
             VkWriteDescriptorSet(35, record, 0u64, u32(binding), 0, 1, 1000150000, address(), address(), address());
+        i += 1u64;
+    }
+    i = 0u64;
+    while (i < inputs.image_count) {
+        unsafe_position<DescriptorImage>(offset(image_records, i * size_of<DescriptorImage>())) = inputs.image(inputs.images, i);
         i += 1u64;
     }
     u64 image = 0u64;
@@ -89,7 +97,7 @@ extern "C" address create_descriptor_writer(address device, u64 pool, u64 layout
         let binding = inputs.buffer_count + inputs.acceleration_count + i;
         unsafe_position<VkWriteDescriptorSet>(write_at(writes, binding)) =
             VkWriteDescriptorSet(35, address(), 0u64, u32(binding), 0, descriptor.count, descriptor.descriptor,
-                offset(inputs.images, image * size_of<DescriptorImage>()), address(), address());
+                offset(image_records, image * size_of<DescriptorImage>()), address(), address());
         image += u64(descriptor.count);
         i += 1u64;
     }

@@ -8,14 +8,21 @@ struct PipelineLayoutInput {
     u64 auxiliary;
     u32 push_bytes;
 };
-struct PipelineShader {
-    address words;
-    u64 word_count;
-    address entry;
-    u64 continuation;
-    u32 has_continuation;
+struct ShaderWords { address words; u64 count; };
+struct SortShader { ShaderWords source; u32 ranks; };
+struct TerminalShader { ShaderWords source; u32 canonical; };
+struct StageShaders {
+    ShaderWords main; ShaderWords tail; ShaderWords scan_add; ShaderWords finish;
+    ShaderWords dispatch; ShaderWords selector; ShaderWords segmented_single_group;
+    array<TerminalShader,2> terminals;
+    address sort_sources;
+    u64 sort_count;
+    cfn<SortShader,address,u64> sort_shader;
+    u64 continuation_bytes;
     u32 continuation_id;
-    u32 subgroup_size;
+    u32 packed_dispatch;
+    u32 selection;
+    u32 stable_sort;
 };
 struct LayoutDriver {
     cfn<i32,address,address,address,address> create_set_layout;
@@ -42,14 +49,21 @@ struct PipelineLayoutResult {
     PipelineFailure failure;
     i32 status;
 };
-struct PipelineResult { u64 pipeline; PipelineFailure failure; i32 status; };
+struct TerminalPipeline { u64 pipeline; u32 canonical; };
+struct StagePipelineResult {
+    array<u64,6> fixed;
+    u64 segmented_single_group;
+    array<TerminalPipeline,2> terminal;
+    PipelineFailure failure;
+    i32 status;
+};
 
 extern "C" PipelineLayoutResult create_pipeline_layout(address device, PipelineLayoutInput input, LayoutDriver driver)
     on cpu requires nonzero(driver.create_set_layout) requires nonzero(driver.create_pipeline_layout)
     requires nonzero(driver.destroy_set_layout) requires nonzero(input.textures.binding);
-extern "C" PipelineResult create_pipeline(address owner, PipelineShader shader, ShaderDriver driver)
-    on cpu requires nonzero(driver.create_shader) requires nonzero(driver.destroy_shader)
-    requires nonzero(driver.create_pipeline);
+extern "C" StagePipelineResult create_stage_pipelines(address owner, StageShaders stage, address sort_output,
+    ShaderDriver driver) on cpu requires nonzero(stage.sort_shader)
+    requires nonzero(driver.create_shader) requires nonzero(driver.destroy_shader) requires nonzero(driver.create_pipeline);
 extern "C" void release_pipelines(address owner, PipelineRelease release) on cpu
     requires nonzero(release.destroy_pipeline) requires nonzero(release.destroy_pipeline_layout)
     requires nonzero(release.destroy_set_layout);

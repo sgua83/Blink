@@ -45,6 +45,20 @@ struct VkComputePipelineCreateInfo {
     i32 base_index;
 };
 struct Pipelines { address device; u64 set_layout; u64 layout; Rows handles; };
+struct PipelineShader {
+    ShaderWords source;
+    address entry;
+    u64 continuation;
+    u32 has_continuation;
+    u32 continuation_id;
+    u32 subgroup_size;
+};
+struct PipelineResult { u64 pipeline; PipelineFailure failure; i32 status; };
+
+StagePipelineResult failed_stage(PipelineResult failure) on cpu {
+    return StagePipelineResult(array<u64,6>(0u64), 0u64,
+        array<TerminalPipeline,2>(TerminalPipeline(0u64, 0)), failure.failure, failure.status);
+}
 
 address offset(address base, u64 bytes) on cpu { return unsafe_address(address_bits(base) + bytes); }
 
@@ -118,14 +132,14 @@ extern "C" PipelineLayoutResult create_pipeline_layout(address device, PipelineL
     return PipelineLayoutResult(owner, set_layout, layout, PipelineFailure::None, i32(0));
 }
 
-extern "C" PipelineResult create_pipeline(address owner, PipelineShader shader, ShaderDriver driver)
+PipelineResult create_pipeline(address owner, PipelineShader shader, ShaderDriver driver)
     on cpu requires nonzero(driver.create_shader) requires nonzero(driver.destroy_shader)
     requires nonzero(driver.create_pipeline) {
     if (!reserve_one(unsafe_position<Pipelines>(owner).handles, size_of<u64>())) {
         return PipelineResult(0u64, PipelineFailure::HostMemory, i32(0));
     }
     let current = unsafe_position<Pipelines>(owner);
-    let module_info = VkShaderModuleCreateInfo(16, address(), 0, shader.word_count * size_of<u32>(), shader.words);
+    let module_info = VkShaderModuleCreateInfo(16, address(), 0, shader.source.count * size_of<u32>(), shader.source.words);
     u64 module_handle = 0u64;
     let device = current.device;
     i32 status = driver.create_shader(device, address_of(module_info), address(), address_of(module_handle));
@@ -148,6 +162,58 @@ extern "C" PipelineResult create_pipeline(address owner, PipelineShader shader, 
     unsafe_position<u64>(offset(current.handles.data, current.handles.count * size_of<u64>())) = pipeline;
     unsafe_position<Pipelines>(owner).handles.count += 1u64;
     return PipelineResult(pipeline, PipelineFailure::None, i32(0));
+}
+
+extern "C" StagePipelineResult create_stage_pipelines(address owner, StageShaders stage, address sort_output,
+    ShaderDriver driver) on cpu requires nonzero(stage.sort_shader)
+    requires nonzero(driver.create_shader) requires nonzero(driver.destroy_shader) requires nonzero(driver.create_pipeline)
+{
+    let main_name = "main\0";
+    let prepare_name = "prepare\0";
+    let main = address_of(main_name[0]);
+    let packed = stage.packed_dispatch != 0;
+    let dispatch = packed ? address_of(prepare_name[0]) : main;
+    let sources = array<ShaderWords,6>(stage.main, stage.tail, stage.scan_add, stage.finish, stage.dispatch, stage.selector);
+    array<u64,6> fixed = array<u64,6>(0u64);
+    for (index in 0..6) {
+        let source = sources[index];
+        if (source.words != address()) {
+            let specialized = packed && ((index == 3 && stage.selection != 0) || (index == 4 && stage.stable_sort != 0));
+            let shader = PipelineShader(source, index == 4 ? dispatch : main, stage.continuation_bytes,
+                u32(specialized), stage.continuation_id, 0);
+            let built = create_pipeline(owner, shader, driver);
+            if (built.failure != PipelineFailure::None) { return failed_stage(built); }
+            fixed[index] = built.pipeline;
+        }
+    }
+    u64 sort_index = 0u64;
+    while (sort_index < stage.sort_count) {
+        let source = stage.sort_shader(stage.sort_sources, sort_index);
+        let built = create_pipeline(owner, PipelineShader(source.source, main, 0u64, 0,
+            stage.continuation_id, source.ranks != 0 ? 32 : 0), driver);
+        if (built.failure != PipelineFailure::None) { return failed_stage(built); }
+        unsafe_position<u64>(offset(sort_output, sort_index * size_of<u64>())) = built.pipeline;
+        sort_index += 1u64;
+    }
+    let segmented = stage.segmented_single_group;
+    u64 single_group = 0u64;
+    if (segmented.words != address()) {
+        let built = create_pipeline(owner, PipelineShader(segmented, main, 0u64, 0, stage.continuation_id, 0), driver);
+        if (built.failure != PipelineFailure::None) { return failed_stage(built); }
+        single_group = built.pipeline;
+    }
+    array<TerminalPipeline,2> terminal = array<TerminalPipeline,2>(TerminalPipeline(0u64, 0));
+    for (index in 0..2) {
+        let source = stage.terminals[index];
+        if (source.canonical != 0) {
+            terminal[index] = TerminalPipeline(0u64, source.canonical);
+        } else if (source.source.words != address()) {
+            let built = create_pipeline(owner, PipelineShader(source.source, main, 0u64, 0, stage.continuation_id, 0), driver);
+            if (built.failure != PipelineFailure::None) { return failed_stage(built); }
+            terminal[index] = TerminalPipeline(built.pipeline, 0);
+        }
+    }
+    return StagePipelineResult(fixed, single_group, terminal, PipelineFailure::None, i32(0));
 }
 
 extern "C" void release_pipelines(address owner, PipelineRelease release) on cpu
