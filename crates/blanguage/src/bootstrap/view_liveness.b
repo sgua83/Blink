@@ -1,451 +1,12 @@
 module bootstrap.view_liveness;
 
-address at(address data,u64 offset) on cpu {return unsafe_address(address_bits(data)+offset);}
-T node<T>(StorageView storage,u64 offset) on cpu {return unsafe_position<T>(at(storage.nodes,offset));}
-u64 item(StorageView storage,Slice values,u64 index) on cpu {return node<u64>(storage,values.offset+index*8u64);}
-Bytes text(StorageView storage,Text value) on cpu {
-    return Bytes(at(value.kind==0 ? storage.source : storage.text,value.range.start),value.range.end-value.range.start);
+T statement_node<T>(StorageView storage,u64 offset) on cpu {
+    return unsafe_position<T>(unsafe_address(address_bits(storage.nodes)+offset));
 }
-bool same(Bytes a,Bytes b) on cpu {
-    if(a.length!=b.length){return false;}
-    u64 i=0u64;
-    while(i<a.length){if(unsafe_position<u8>(at(a.data,i))!=unsafe_position<u8>(at(b.data,i))){return false;}i+=1u64;}
-    return true;
-}
-bool word<const N:u32 in {1,2,3,5,7}>(Bytes name,read array<u8,N> expected) on cpu {
-    if(name.length!=u64(N)){return false;}
-    for(i in 0..N){if(unsafe_position<u8>(at(name.data,u64(i)))!=expected[i]){return false;}}
-    return true;
-}
-bool prefix(PathView a,PathView b,cfn<PathStep,address,u64> step) on cpu requires nonzero(step) {
-    if(a.count>b.count){return false;}
-    u64 i=0u64;
-    while(i<a.count){
-        PathStep left=step(a.path,i);PathStep right=step(b.path,i);
-        if(left.kind!=right.kind){return false;}
-        if(left.kind==0){if(!same(left.field,right.field)){return false;}}
-        else {if(left.known!=right.known || (left.known!=0 && left.index!=right.index)){return false;}}
-        i+=1u64;
-    }
-    return true;
-}
-extern "C" u32 retain_action(LocationView location,LocationView written,u32 name_only,
-    cfn<PathStep,address,u64> step) on cpu requires nonzero(step) {
-    if(!same(location.name,written.name)){return 1;}
-    if(name_only!=0 || prefix(written.path,location.path,step)){return 0;}
-    return prefix(location.path,written.path,step) ? 2 : 1;
-}
-void unite(Host host,address live,address other) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    address rows=host.iterate(other,0);
-    Row r=host.next(rows);
-    while(r.present!=0){
-        address current=host.entry(live,r.key,r.value);
-        if(address_bits(current)!=0u64){
-            address result=host.make_paths();
-            address left=host.iterate(current,1);Row a=host.next(left);
-            while(a.present!=0){
-                address right=host.iterate(r.value,1);Row b=host.next(right);
-                while(b.present!=0){
-                    PathView pa=PathView(a.key,a.count);
-                    PathView pb=PathView(b.key,b.count);
-                    if(prefix(pa,pb,host.step)){host.insert_path(result,b.key);}
-                    else {if(prefix(pb,pa,host.step)){host.insert_path(result,a.key);}}
-                    b=host.next(right);
-                }
-                host.drop_iterator(right);a=host.next(left);
-            }
-            host.drop_iterator(left);host.replace_paths(current,result);
-        }
-        r=host.next(rows);
-    }
-    host.drop_iterator(rows);
-}
-void kill(Host host,address live,address written) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    LocationView location=host.location(written);u64 i=0u64;
-    while(i<location.path.count){PathStep part=host.step(location.path.path,i);if(part.kind==1 && part.known==0){return;}i+=1u64;}
-    host.retain(live,written,0);
-}
-void kill_name(Host host,address live,Bytes name) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    address location=host.make_location(name);host.retain(live,location,1);host.drop_location(location);
-}
-address location(Host host,address context,StorageView storage,ExprRef expr) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    ExprNode value=node<ExprNode>(storage,expr.offset);
-    match(value.kind){
-        ExprKind::Name(name) {return host.make_location(text(storage,name));}
-        ExprKind::Member(member) {address base=location(host,context,storage,member.base);
-            if(address_bits(base)!=0u64){host.field(base,text(storage,member.field));}return base;}
-        ExprKind::Index(index) {address base=location(host,context,storage,index.base);
-            if(address_bits(base)!=0u64){host.index(base,host.literal(context,index.index));}return base;}
-        ExprKind::Number(ignored) {return address();}
-        ExprKind::StaticU32(ignored) {return address();}
-        ExprKind::Bool(ignored) {return address();}
-        ExprKind::Call(ignored) {return address();}
-        ExprKind::Invoke(ignored) {return address();}
-        ExprKind::Construct(ignored) {return address();}
-        ExprKind::Specialize(ignored) {return address();}
-        ExprKind::FunctionRef(ignored) {return address();}
-        ExprKind::Cooperate(ignored) {return address();}
-        ExprKind::Target(ignored) {return address();}
-        ExprKind::Unary(ignored) {return address();}
-        ExprKind::Binary(ignored) {return address();}
-        ExprKind::Select(ignored) {return address();}
-    }
-}
-void point(Host host,address context,Span span,address before,address after) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    address invocation=host.point_invocation(context,span);
-    host.put_point(context,span,host.copy(before),after,invocation);
-}
-address address_use(Host host,address context,StorageView storage,ExprRef expr,address after,address outputs,address broken,address continued) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    ExprNode value=node<ExprNode>(storage,expr.offset);address before;
-    match(value.kind){
-        ExprKind::Name(ignored) {before=host.copy(after);}
-        ExprKind::Member(member) {before=address_use(host,context,storage,member.base,host.copy(after),outputs,broken,continued);}
-        ExprKind::Index(index) {address live=expression(host,context,storage,index.index,host.copy(after),outputs,broken,continued);
-            before=address_use(host,context,storage,index.base,live,outputs,broken,continued);}
-        ExprKind::Number(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::StaticU32(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Bool(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Call(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Invoke(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Construct(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Specialize(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::FunctionRef(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Cooperate(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Target(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Unary(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Binary(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-        ExprKind::Select(ignored) {return expression(host,context,storage,expr,after,outputs,broken,continued);}
-    }
-    point(host,context,value.span,before,after);return before;
-}
-bool never(StorageView storage,FunctionNode declaration) on cpu {
-    TypeNode result=node<TypeNode>(storage,declaration.result.offset);
-    return word(text(storage,result.name),"never") && result.arguments.count==0u64 && result.dataset==0 && result.tile==0 && result.view==0 && result.count.present==0 && result.contracts.present==0;
-}
-address call(Host host,address context,StorageView storage,Text name,Slice args,Span span,address after,address outputs,address broken,address continued) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    Bytes called=text(storage,name);Optional<SignatureNode> function=host.resolve(context,called);
-    Slice params=Slice(0u64,0u64);StorageView formal_storage=storage;bool terminator=false;
-    if(function.present!=0){
-        formal_storage=function.value.storage;FunctionNode declaration=node<FunctionNode>(formal_storage,function.value.offset);
-        params=declaration.params;terminator=never(formal_storage,declaration);
-    }
-    address invocation=terminator ? host.fresh() : host.copy(after);
-    u64 count=params.count<args.count ? params.count : args.count;
-    u64 i=0u64;
-    while(i<count){
-        ParamNode param=node<ParamNode>(formal_storage,item(formal_storage,params,i));
-        TypeNode ty=node<TypeNode>(formal_storage,param.ty.offset);
-        if(ty.dataset==0 && param.access==2){
-            address place=location(host,context,storage,ExprRef(item(storage,args,i)));
-            if(address_bits(place)!=0u64){kill(host,invocation,place);host.drop_location(place);}
-        }
-        i+=1u64;
-    }
-    i=0u64;
-    while(i<count){
-        ParamNode param=node<ParamNode>(formal_storage,item(formal_storage,params,i));
-        TypeNode ty=node<TypeNode>(formal_storage,param.ty.offset);
-        if(ty.dataset==0 && param.access==3){
-            address place=location(host,context,storage,ExprRef(item(storage,args,i)));
-            if(address_bits(place)!=0u64){host.read(invocation,place);}
-        }
-        i+=1u64;
-    }
-    if(word(called,"try")){unite(host,invocation,outputs);}
-    host.put_point(context,span,host.fresh(),host.copy(after),host.copy(invocation));
-    address live=invocation;i=args.count;
-    while(i!=0u64){
-        i-=1u64;bool place_only=word(called,"ordinal");
-        if(i<params.count){ParamNode param=node<ParamNode>(formal_storage,item(formal_storage,params,i));TypeNode ty=node<TypeNode>(formal_storage,param.ty.offset);place_only=place_only || (ty.dataset==0 && param.access==2);}
-        ExprRef arg=ExprRef(item(storage,args,i));
-        if(place_only){live=address_use(host,context,storage,arg,live,outputs,broken,continued);}
-        else {live=expression(host,context,storage,arg,live,outputs,broken,continued);}
-    }
-    if(function.present==0){host.read(live,host.make_location(called));}
-    return live;
-}
-address arguments(Host host,address context,StorageView storage,Slice args,address incoming,address outputs,address broken,address continued) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    address live=incoming;
-    u64 i=args.count;
-    while(i!=0u64){i-=1u64;live=expression(host,context,storage,ExprRef(item(storage,args,i)),live,outputs,broken,continued);}
-    return live;
-}
-address expression(Host host,address context,StorageView storage,ExprRef expr,address after,address outputs,address broken,address continued) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    ExprNode value=node<ExprNode>(storage,expr.offset);address place=location(host,context,storage,expr);address before;
-    if(address_bits(place)!=0u64){
-        address live=host.copy(after);host.read(live,place);before=address_use(host,context,storage,expr,live,outputs,broken,continued);
-    } else {
-        match(value.kind){
-        ExprKind::Call(c) {before=call(host,context,storage,c.name,c.arguments,value.span,after,outputs,broken,continued);}
-        ExprKind::Specialize(c) {before=call(host,context,storage,c.name,c.arguments,value.span,after,outputs,broken,continued);}
-        ExprKind::Cooperate(c) {before=call(host,context,storage,c.name,c.arguments,value.span,after,outputs,broken,continued);}
-        ExprKind::Invoke(c) {host.put_point(context,value.span,host.fresh(),host.copy(after),host.copy(after));
-                address live=arguments(host,context,storage,c.arguments,host.copy(after),outputs,broken,continued);
-                before=expression(host,context,storage,c.callee,live,outputs,broken,continued);}
-        ExprKind::Construct(c) {before=arguments(host,context,storage,c.arguments,host.copy(after),outputs,broken,continued);}
-        ExprKind::Target(c) {before=expression(host,context,storage,c.value,host.copy(after),outputs,broken,continued);}
-        ExprKind::Unary(c) {before=expression(host,context,storage,c.value,host.copy(after),outputs,broken,continued);}
-        ExprKind::Member(c) {before=expression(host,context,storage,c.base,host.copy(after),outputs,broken,continued);}
-        ExprKind::Index(c) {address live=expression(host,context,storage,c.index,host.copy(after),outputs,broken,continued);
-                before=expression(host,context,storage,c.base,live,outputs,broken,continued);}
-        ExprKind::Binary(c) {address live=expression(host,context,storage,c.right,host.copy(after),outputs,broken,continued);
-                Bytes op=text(storage,c.operation);if(word(op,"&&") || word(op,"||")){unite(host,live,after);}
-                before=expression(host,context,storage,c.left,live,outputs,broken,continued);}
-        ExprKind::Select(c) {address yes=expression(host,context,storage,c.yes,host.copy(after),outputs,broken,continued);
-                address no=expression(host,context,storage,c.no,host.copy(after),outputs,broken,continued);
-                unite(host,yes,no);host.release(no);before=expression(host,context,storage,c.condition,yes,outputs,broken,continued);}
-        ExprKind::Number(ignored) {before=host.copy(after);}
-        ExprKind::StaticU32(ignored) {before=host.copy(after);}
-        ExprKind::Bool(ignored) {before=host.copy(after);}
-        ExprKind::Name(ignored) {before=host.copy(after);}
-        ExprKind::FunctionRef(ignored) {before=host.copy(after);}
-    }
-    }
-    point(host,context,value.span,before,after);return before;
-}
-address edge(Host host,address live) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {return address_bits(live)==0u64 ? host.fresh() : host.copy(live);}
+
+address edge(address live) on cpu {return address_bits(live)==0u64 ? fresh() : copy(live);}
 u32 boolean(StorageView storage,ExprRef expr) on cpu {
-    ExprNode value=node<ExprNode>(storage,expr.offset);match(value.kind){
+    ExprNode value=statement_node<ExprNode>(storage,expr.offset);match(value.kind){
         ExprKind::Bool(v) {return v==0 ? 1 : 2;}
         ExprKind::Number(ignored) {return 0;}
         ExprKind::StaticU32(ignored) {return 0;}
@@ -464,149 +25,267 @@ u32 boolean(StorageView storage,ExprRef expr) on cpu {
         ExprKind::Select(ignored) {return 0;}
     }
 }
-address block(Host host,address context,StorageView storage,Slice body,address incoming,address outputs,address broken,address continued) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    address live=incoming;
-    u64 i=body.count;
-    while(i!=0u64){i-=1u64;live=statement(host,context,storage,StmtRef(item(storage,body,i)),live,outputs,broken,continued);}
-    return live;
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,u64 size) on cpu from "KERNEL32.dll";
+extern "C" address HeapReAlloc(handle heap,u32 flags,address data,u64 size) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
+
+struct StatementInput { Host host; Analysis context; StorageView storage; address outputs; };
+struct ControlEdges { address broken; address continued; };
+struct BodyWork { Slice body; ControlEdges edges; };
+struct StatementWork { StmtRef statement; ControlEdges edges; };
+struct StatementPoint { Span span; address after; };
+struct FollowingIf { Slice no; ControlEdges edges; ExprRef condition; u32 known; address after; };
+struct CompletedIf { ExprRef condition; u32 known; address yes; };
+struct MatchWork { Slice arms; u64 index; ControlEdges edges; ExprRef value; address after; address accumulated; };
+struct MatchArm { MatchWork match_work; Optional<Text> binding; };
+struct WhileWork { Slice body; ExprRef condition; u32 known; address after; address head; };
+struct ForWork { Slice body; Text name; ExprRef start; Optional<ExprRef> end; address after; address head; };
+struct ParallelWork { Text name; u64 domain; };
+
+enum StatementStep:u32 {
+    Body(BodyWork)=0;
+    Statement(StatementWork)=1;
+    Point(StatementPoint)=2;
+    NextIf(FollowingIf)=3;
+    JoinIf(CompletedIf)=4;
+    NextMatch(MatchArm)=5;
+    FinishWhile(WhileWork)=6;
+    FinishFor(ForWork)=7;
+    FinishParallel(ParallelWork)=8;
+};
+struct StatementWalk { address pending; u64 count; u64 capacity; address live; };
+
+address statement_step_at(address rows,u64 index) on cpu {
+    return unsafe_address(address_bits(rows)+index*size_of<StatementStep>());
 }
-address statement(Host host,address context,StorageView storage,StmtRef stmt,address after,address outputs,address broken,address continued) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
-    requires nonzero(host.resolve)
-    requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    StmtNode value=node<StmtNode>(storage,stmt.offset);address before;
-    match(value.kind){
-        StmtKind::Declare(c) {before=host.copy(after);kill_name(host,before,text(storage,c.name));}
-        StmtKind::Let(c) {address live=host.copy(after);kill_name(host,live,text(storage,c.name));before=expression(host,context,storage,c.value,live,outputs,broken,continued);}
-        StmtKind::Assign(c) {address live=host.copy(after);address place=location(host,context,storage,c.target);
-            if(address_bits(place)!=0u64){kill(host,live,place);host.drop_location(place);}
-            live=expression(host,context,storage,c.value,live,outputs,broken,continued);
-            if(!word(text(storage,c.operation),"=")){place=location(host,context,storage,c.target);if(address_bits(place)!=0u64){host.read(live,place);}}
-            before=address_use(host,context,storage,c.target,live,outputs,broken,continued);}
-        StmtKind::Expr(c) {before=expression(host,context,storage,c,host.copy(after),outputs,broken,continued);}
-        StmtKind::Return(c) {before=host.copy(outputs);if(c.present!=0){before=expression(host,context,storage,c.value,before,outputs,broken,continued);}}
-        StmtKind::Break() {before=edge(host,broken);}
-        StmtKind::Continue() {before=edge(host,continued);}
-        StmtKind::Seek(c) {before=expression(host,context,storage,c.value,edge(host,continued),outputs,broken,continued);}
-        StmtKind::If(c) {address yes=block(host,context,storage,c.yes,host.copy(after),outputs,broken,continued);
-            address no=block(host,context,storage,c.no,host.copy(after),outputs,broken,continued);
-            u32 known=boolean(storage,c.condition);
-            if(known==2){host.release(no);before=yes;}
-            else {if(known==1){host.release(yes);before=no;}else{unite(host,yes,no);host.release(no);before=yes;}}
-            before=expression(host,context,storage,c.condition,before,outputs,broken,continued);}
-        StmtKind::Match(c) {address live=host.fresh();u64 i=0u64;
-            while(i<c.arms.count){
-                ArmNode arm=node<ArmNode>(storage,item(storage,c.arms,i));address branch=block(host,context,storage,arm.body,host.copy(after),outputs,broken,continued);
-                if(arm.binding.present!=0){kill_name(host,branch,text(storage,arm.binding.value));}
-                unite(host,live,branch);host.release(branch);i+=1u64;
-            }
-            before=expression(host,context,storage,c.value,live,outputs,broken,continued);}
-        StmtKind::While(c) {u32 known=boolean(storage,c.condition);
-            if(known==1){before=expression(host,context,storage,c.condition,host.copy(after),outputs,broken,continued);}
-            else {
-                address head=host.copy(after);
-                while(true){
-                    address live=block(host,context,storage,c.body,host.copy(head),outputs,after,head);
-                    if(known!=2){unite(host,live,after);}
-                    live=expression(host,context,storage,c.condition,live,outputs,broken,continued);
-                    bool done=host.equal(live,head);host.release(head);head=live;if(done){break;}
-                }
-                before=head;
-            }}
-        StmtKind::For(c) {bool empty=false;
-            if(c.end.present!=0){Optional<u32> begin=host.literal(context,c.start);Optional<u32> end=host.literal(context,c.end.value);empty=begin.present!=0 && end.present!=0 && begin.value>=end.value;}
-            if(empty){address live=expression(host,context,storage,c.end.value,host.copy(after),outputs,broken,continued);before=expression(host,context,storage,c.start,live,outputs,broken,continued);}
-            else {
-                address head=host.copy(after);
-                while(true){
-                    address live=block(host,context,storage,c.body,host.copy(head),outputs,after,head);unite(host,live,after);
-                    if(host.equal(live,head)){host.release(live);break;}host.release(head);head=live;
-                }
-                kill_name(host,head,text(storage,c.name));if(c.end.present!=0){head=expression(host,context,storage,c.end.value,head,outputs,broken,continued);}
-                before=expression(host,context,storage,c.start,head,outputs,broken,continued);
-            }}
-        StmtKind::Parallel(c) {address live=block(host,context,storage,c.body,host.copy(after),outputs,address(),address());kill_name(host,live,text(storage,c.name));
-            ParallelNode domain=node<ParallelNode>(storage,c.domain.offset);
-            if(domain.selection.present!=0){live=expression(host,context,storage,domain.selection.value,live,outputs,broken,continued);}
-            if(domain.count.present!=0){live=expression(host,context,storage,domain.count.value,live,outputs,broken,continued);}
-            host.read(live,host.make_location(text(storage,domain.dataset)));before=live;}
-        StmtKind::Phase() {before=host.copy(after);}
+void schedule_statement(inout StatementWalk walk,StatementStep step) on cpu {
+    if(walk.count==walk.capacity){
+        u64 capacity=walk.capacity==0u64 ? 8u64 : walk.capacity*2u64;
+        u64 bytes=capacity*size_of<StatementStep>();
+        handle heap=GetProcessHeap();
+        walk.pending=walk.capacity==0u64 ? HeapAlloc(heap,4,bytes) : HeapReAlloc(heap,4,walk.pending,bytes);
+        walk.capacity=capacity;
     }
-    point(host,context,value.span,before,after);return before;
+    unsafe_position<StatementStep>(statement_step_at(walk.pending,walk.count))=step;
+    walk.count+=1u64;
 }
-extern "C" void run(SignatureNode function,Host host,address context) on cpu 
-    requires nonzero(host.fresh)
-    requires nonzero(host.copy)
-    requires nonzero(host.release)
-    requires nonzero(host.equal)
-    requires nonzero(host.make_location)
-    requires nonzero(host.field)
-    requires nonzero(host.index)
-    requires nonzero(host.drop_location)
-    requires nonzero(host.read)
-    requires nonzero(host.retain)
-    requires nonzero(host.entry)
-    requires nonzero(host.iterate)
-    requires nonzero(host.next)
-    requires nonzero(host.drop_iterator)
-    requires nonzero(host.make_paths)
-    requires nonzero(host.insert_path)
-    requires nonzero(host.replace_paths)
-    requires nonzero(host.location)
-    requires nonzero(host.step)
-    requires nonzero(host.point_invocation)
-    requires nonzero(host.put_point)
+StatementStep take_statement(inout StatementWalk walk) on cpu {
+    walk.count-=1u64;
+    return unsafe_position<StatementStep>(statement_step_at(walk.pending,walk.count));
+}
+void schedule_body(inout StatementWalk walk,Slice body,ControlEdges edges,address live) on cpu {
+    walk.live=live;
+    schedule_statement(walk,StatementStep::Body(BodyWork(body,edges)));
+}
+void update_expression(StatementInput input,ExprRef expr,inout StatementWalk walk) on cpu
+    requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
+    address after=walk.live;
+    walk.live=expression(input.host,input.context,input.storage,expr,after,input.outputs);
+}
+void start_match_arm(StatementInput input,MatchWork work,inout StatementWalk walk) on cpu {
+    ArmNode arm=statement_node<ArmNode>(input.storage,item(input.storage,work.arms,work.index));
+    schedule_statement(walk,StatementStep::NextMatch(MatchArm(work,arm.binding)));
+    schedule_body(walk,arm.body,work.edges,copy(work.after));
+}
+
+void visit_statement(StatementInput input,StatementWork work,inout StatementWalk walk) on cpu
+    requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
+    StorageView storage=input.storage;
+    StmtNode value=statement_node<StmtNode>(storage,work.statement.offset);
+    address after=walk.live;
+    schedule_statement(walk,StatementStep::Point(StatementPoint(value.span,after)));
+    match(value.kind){
+        StmtKind::Declare(c) {
+            walk.live=copy(after);
+            kill_name(walk.live,bootstrap.view_liveness_expression::text(storage,c.name));
+        }
+        StmtKind::Let(c) {
+            walk.live=copy(after);
+            kill_name(walk.live,bootstrap.view_liveness_expression::text(storage,c.name));
+            update_expression(input,c.value,walk);
+        }
+        StmtKind::Assign(c) {
+            walk.live=copy(after);
+            address place=location(input.host.literal,input.context.query,storage,c.target);
+            if(place!=address()){kill(walk.live,place);}
+            update_expression(input,c.value,walk);
+            if(place!=address()){
+                let operation=bootstrap.view_liveness_expression::text(storage,c.operation);
+                if(operation.length==1u64 && unsafe_position<u8>(operation.data)==u8(61)){
+                    drop_location(place);
+                }else{
+                    read_place(walk.live,place);
+                }
+            }
+            address live=walk.live;
+            walk.live=address_use(input.host,input.context,storage,c.target,live,input.outputs);
+        }
+        StmtKind::Expr(c) {
+            walk.live=copy(after);
+            update_expression(input,c,walk);
+        }
+        StmtKind::Return(c) {
+            walk.live=copy(input.outputs);
+            if(c.present!=0){update_expression(input,c.value,walk);}
+        }
+        StmtKind::Break() {walk.live=edge(work.edges.broken);}
+        StmtKind::Continue() {walk.live=edge(work.edges.continued);}
+        StmtKind::Seek(c) {
+            walk.live=edge(work.edges.continued);
+            update_expression(input,c.value,walk);
+        }
+        StmtKind::If(c) {
+            u32 known=boolean(storage,c.condition);
+            schedule_statement(walk,StatementStep::NextIf(FollowingIf(c.no,work.edges,c.condition,known,after)));
+            schedule_body(walk,c.yes,work.edges,copy(after));
+        }
+        StmtKind::Match(c) {
+            address accumulated=fresh();
+            if(c.arms.count==0u64){
+                walk.live=accumulated;
+                update_expression(input,c.value,walk);
+            }else{
+                start_match_arm(input,MatchWork(c.arms,0u64,work.edges,c.value,after,accumulated),walk);
+            }
+        }
+        StmtKind::While(c) {
+            u32 known=boolean(storage,c.condition);
+            if(known==1){
+                walk.live=copy(after);
+                update_expression(input,c.condition,walk);
+            }else{
+                address head=copy(after);
+                schedule_statement(walk,StatementStep::FinishWhile(WhileWork(c.body,c.condition,known,after,head)));
+                schedule_body(walk,c.body,ControlEdges(after,head),copy(head));
+            }
+        }
+        StmtKind::For(c) {
+            bool empty=false;
+            if(c.end.present!=0){
+                Optional<u32> begin=input.host.literal(input.context.query,c.start);
+                Optional<u32> end=input.host.literal(input.context.query,c.end.value);
+                empty=begin.present!=0 && end.present!=0 && begin.value>=end.value;
+            }
+            if(empty){
+                walk.live=copy(after);
+                update_expression(input,c.end.value,walk);
+                update_expression(input,c.start,walk);
+            }else{
+                address head=copy(after);
+                schedule_statement(walk,StatementStep::FinishFor(ForWork(c.body,c.name,c.start,c.end,after,head)));
+                schedule_body(walk,c.body,ControlEdges(after,head),copy(head));
+            }
+        }
+        StmtKind::Parallel(c) {
+            schedule_statement(walk,StatementStep::FinishParallel(ParallelWork(c.name,c.domain.offset)));
+            schedule_body(walk,c.body,ControlEdges(address(),address()),copy(after));
+        }
+        StmtKind::Phase() {walk.live=copy(after);}
+    }
+}
+void advance_statement(StatementInput input,inout StatementWalk walk) on cpu
+    requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
+    StatementStep step=take_statement(walk);
+    match(step){
+        StatementStep::Body(work) {
+            if(work.body.count!=0u64){
+                u64 at=work.body.count-1u64;
+                let next=StatementWork(StmtRef(item(input.storage,work.body,at)),work.edges);
+                if(at!=0u64){
+                    schedule_statement(walk,StatementStep::Body(BodyWork(Slice(work.body.offset,at),work.edges)));
+                }
+                schedule_statement(walk,StatementStep::Statement(next));
+            }
+        }
+        StatementStep::Statement(work) {visit_statement(input,work,walk);}
+        StatementStep::Point(work) {point(input.context,work.span,walk.live,work.after);}
+        StatementStep::NextIf(work) {
+            let join=CompletedIf(work.condition,work.known,walk.live);
+            schedule_statement(walk,StatementStep::JoinIf(join));
+            schedule_body(walk,work.no,work.edges,copy(work.after));
+        }
+        StatementStep::JoinIf(work) {
+            if(work.known==2){
+                release_live_set(walk.live);
+                walk.live=work.yes;
+            }else if(work.known==1){
+                release_live_set(work.yes);
+            }else{
+                unite(work.yes,walk.live);
+                release_live_set(walk.live);
+                walk.live=work.yes;
+            }
+            update_expression(input,work.condition,walk);
+        }
+        StatementStep::NextMatch(completed) {
+            MatchWork work=completed.match_work;
+            if(completed.binding.present!=0){
+                kill_name(walk.live,bootstrap.view_liveness_expression::text(input.storage,completed.binding.value));
+            }
+            unite(work.accumulated,walk.live);
+            release_live_set(walk.live);
+            u64 next=work.index+1u64;
+            if(next==work.arms.count){
+                walk.live=work.accumulated;
+                update_expression(input,work.value,walk);
+            }else{
+                start_match_arm(input,MatchWork(work.arms,next,work.edges,work.value,work.after,work.accumulated),walk);
+            }
+        }
+        StatementStep::FinishWhile(work) {
+            if(work.known!=2){unite(walk.live,work.after);}
+            update_expression(input,work.condition,walk);
+            bool done=equal(walk.live,work.head);
+            release_live_set(work.head);
+            if(!done){
+                address head=walk.live;
+                schedule_statement(walk,StatementStep::FinishWhile(WhileWork(work.body,work.condition,work.known,work.after,head)));
+                schedule_body(walk,work.body,ControlEdges(work.after,head),copy(head));
+            }
+        }
+        StatementStep::FinishFor(work) {
+            unite(walk.live,work.after);
+            if(equal(walk.live,work.head)){
+                release_live_set(walk.live);
+                walk.live=work.head;
+                kill_name(walk.live,bootstrap.view_liveness_expression::text(input.storage,work.name));
+                if(work.end.present!=0){update_expression(input,work.end.value,walk);}
+                update_expression(input,work.start,walk);
+            }else{
+                release_live_set(work.head);
+                address head=walk.live;
+                schedule_statement(walk,StatementStep::FinishFor(ForWork(work.body,work.name,work.start,work.end,work.after,head)));
+                schedule_body(walk,work.body,ControlEdges(work.after,head),copy(head));
+            }
+        }
+        StatementStep::FinishParallel(work) {
+            kill_name(walk.live,bootstrap.view_liveness_expression::text(input.storage,work.name));
+            ParallelNode domain=statement_node<ParallelNode>(input.storage,work.domain);
+            if(domain.selection.present!=0){update_expression(input,domain.selection.value,walk);}
+            if(domain.count.present!=0){update_expression(input,domain.count.value,walk);}
+            read_place(walk.live,make_location(bootstrap.view_liveness_expression::text(input.storage,domain.dataset)));
+        }
+    }
+}
+address walk_body(StatementInput input,Slice body,address live) on cpu
+    requires nonzero(input.host.resolve) requires nonzero(input.host.literal) {
+    StatementWalk walk=StatementWalk(address(),0u64,0u64,live);
+    schedule_body(walk,body,ControlEdges(address(),address()),live);
+    while(walk.count!=0u64){advance_statement(input,walk);}
+    HeapFree(GetProcessHeap(),0,walk.pending);
+    return walk.live;
+}
+extern "C" address run(SignatureNode function,Host host,address query) on cpu 
     requires nonzero(host.resolve)
     requires nonzero(host.literal)
-    requires nonzero(host.finish) {
-    StorageView storage=function.storage;FunctionNode declaration=node<FunctionNode>(storage,function.offset);
-    address outputs=host.fresh();u64 i=0u64;
-    while(i<declaration.params.count){ParamNode param=node<ParamNode>(storage,item(storage,declaration.params,i));if(param.access==2 || param.access==3){host.read(outputs,host.make_location(text(storage,param.name)));}i+=1u64;}
-    address current=block(host,context,storage,declaration.body.value,host.copy(outputs),outputs,address(),address());
-    host.finish(context,current,outputs);
+{
+    let state=create_liveness_state();
+    let context=Analysis(query,state);
+    StorageView storage=function.storage;FunctionNode declaration=statement_node<FunctionNode>(storage,function.offset);
+    address outputs=fresh();u64 i=0u64;
+    while(i<declaration.params.count){ParamNode param=statement_node<ParamNode>(storage,item(storage,declaration.params,i));if(param.access==2 || param.access==3){read_place(outputs,make_location(bootstrap.view_liveness_expression::text(storage,param.name)));}i+=1u64;}
+    address current=walk_body(StatementInput(host,context,storage,outputs),declaration.body.value,copy(outputs));
+    publish_liveness_state(state,current,outputs);
+    return state;
 }
