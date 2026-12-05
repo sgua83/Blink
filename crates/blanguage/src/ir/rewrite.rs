@@ -1,7 +1,7 @@
 //! Mutable physical fields of the original compiler IR. B selects field roles,
 //! order and structured recursion; this module only projects concrete storage.
 use super::*;
-use std::{ffi::c_void, mem::size_of, ptr};
+use std::{collections::btree_map, ffi::c_void, mem::{size_of, MaybeUninit}, ptr};
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -251,4 +251,84 @@ fn instruction(value: &mut Inst) -> View {
         InstKind::Raise(error) => { v.tag=47; v.a=error; }
         InstKind::Cleanup { .. } => v.tag=48,
     } v
+}
+
+#[repr(C)]
+struct CompactInput {
+    code: dataflow::Span,
+    registers: dataflow::Span,
+    inputs: dataflow::Span,
+    outputs: dataflow::Span,
+    local_count: usize,
+}
+
+#[repr(C)]
+struct CompactDeclaration { present: u32, end: usize, count: usize }
+
+#[repr(C)]
+struct CompactHost {
+    ir: dataflow::Host,
+    context: *mut CompactLocals,
+    declaration: *mut Ty,
+    next: unsafe extern "C" fn(*mut CompactLocals, *mut Ty) -> CompactDeclaration,
+    whole: unsafe extern "C" fn(*mut CompactLocals, *mut Ty, usize),
+    scalar: unsafe extern "C" fn(*mut CompactLocals, *const Ty, usize, usize),
+    release: unsafe extern "C" fn(*mut Ty),
+    rewrite: Host,
+}
+
+struct CompactLocals {
+    original: btree_map::IntoIter<usize, Ty>,
+    output: *mut BTreeMap<usize, Ty>,
+}
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.ir_rewrite::compact_slots"]
+    fn write_compact_slots(input: CompactInput, host: CompactHost) -> usize;
+}
+
+unsafe extern "C" fn take_declaration(context: *mut CompactLocals, declaration: *mut Ty) -> CompactDeclaration {
+    let locals = unsafe { &mut *context };
+    match locals.original.next() {
+        Some((end, ty)) => {
+            let count = ty.components.len();
+            unsafe { declaration.write(ty); }
+            CompactDeclaration { present: 1, end, count }
+        }
+        None => CompactDeclaration { present: 0, end: 0, count: 0 },
+    }
+}
+
+unsafe extern "C" fn keep_declaration(context: *mut CompactLocals, declaration: *mut Ty, end: usize) {
+    unsafe { (&mut *(*context).output).insert(end, declaration.read()); }
+}
+
+unsafe extern "C" fn keep_component(context: *mut CompactLocals, declaration: *const Ty, index: usize, end: usize) {
+    let scalar = unsafe { &*declaration }.components[index].0;
+    unsafe { (&mut *(*context).output).insert(end, Ty::scalar(scalar)); }
+}
+
+unsafe extern "C" fn release_declaration(declaration: *mut Ty) {
+    unsafe { ptr::drop_in_place(declaration); }
+}
+
+pub(crate) fn compact_slots(
+    code: &mut [Inst], registers: &mut Vec<Scalar>, locals: &mut BTreeMap<usize, Ty>,
+    inputs: &mut [Reg], outputs: &mut [Reg],
+) {
+    let mut declaration = MaybeUninit::uninit();
+    let input = CompactInput {
+        code: dataflow::Span::mutable(code), registers: dataflow::Span::mutable(registers),
+        inputs: dataflow::Span::mutable(inputs), outputs: dataflow::Span::mutable(outputs),
+        local_count: locals.last_key_value().map_or(0, |(&end, _)| end),
+    };
+    let mut context = CompactLocals { original: std::mem::take(locals).into_iter(), output: locals };
+    let host = CompactHost {
+        ir: dataflow::HOST, context: &mut context, declaration: declaration.as_mut_ptr(),
+        next: take_declaration, whole: keep_declaration, scalar: keep_component,
+        release: release_declaration, rewrite: HOST,
+    };
+    // The original Rust vector contains the initialized prefix written by B.
+    let kept = unsafe { write_compact_slots(input, host) };
+    unsafe { registers.set_len(kept); }
 }

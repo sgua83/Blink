@@ -288,7 +288,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "ir_control" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout"],
                 "ir_rewrite" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout"],
                 "ir_reduction" => &["ir_dataflow", "ir_rewrite", "shared_ir_dataflow"],
-                "ir_pipeline" => &["ir_dataflow", "ir_rewrite", "ir_tiles", "shared_ir_dataflow", "shared_type_layout"],
+                "ir_pipeline" => &["ir_dataflow", "ir_rewrite", "ir_tiles", "shared_ir_dataflow", "shared_type_layout", "stage_fusion", "builtin_type"],
                 "ir_call_effects" => &["ir_dataflow", "shared_ir_dataflow", "shared_type_layout"],
                 "ir_failure" => &["ir_call_effects", "shared_ir_dataflow", "shared_type_layout"],
                 "ir_tiles" => &["ir_rewrite", "shared_ir_dataflow", "shared_type_layout", "builtin_type"],

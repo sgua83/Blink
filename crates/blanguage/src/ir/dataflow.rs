@@ -730,6 +730,7 @@ mod compiler {
     use super::*;
     use std::mem::MaybeUninit;
     use tile::TileGroup;
+    pub(crate) use tile::StorageLayout;
 
     #[cfg(feature="compiler")]
     unsafe extern "C" {
@@ -751,12 +752,6 @@ mod compiler {
 
     fn float_modes(bits: u32) -> (bool, bool) {
         (bits & PRESERVE_F32 != 0, bits & PRESERVE_F64 != 0)
-    }
-
-    pub(crate) fn storage_usage(stage: &Stage) -> (Vec<TileUse>, u32) {
-        if stage.tiles.is_empty() { return (Vec::new(), 0); }
-        let (reads, facts) = tile::storage_usage(stage, None);
-        (reads, facts.preserve)
     }
 
     #[repr(C)]
@@ -782,7 +777,7 @@ mod compiler {
     pub(in crate::ir) fn tile_layout_facts(stage: &Stage) -> LayoutFacts {
         let mut publication_phases = vec![-1i64; stage.tiles.len()];
         let mut groups = Vec::new();
-        let (reads, facts) = tile::storage_usage(stage, Some((&mut publication_phases, &mut groups)));
+        let (reads, facts) = tile::storage_usage(stage, &mut publication_phases, &mut groups);
         groups.truncate(facts.group_count);
         LayoutFacts { reads, publication_phases, groups }
     }

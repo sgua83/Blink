@@ -1,6 +1,8 @@
 module bootstrap.ir_pipeline;
 import codec.ir_dataflow;
+import codec.type_layout;
 import bootstrap.ir_rewrite;
+import bootstrap.stage_fusion;
 
 // Complete Select control borrows one original Stage. Scratch is overwritten
 // before every plan; output rows live only until that branch is emitted.
@@ -8,18 +10,18 @@ import bootstrap.ir_rewrite;
 struct SelectionSlot { usize yes; usize no; };
 struct SelectionValue { usize slot; usize destination; usize yes; usize no; };
 struct SelectionInput { Span registers; usize local_count; usize domain; };
-struct SelectionChildren { address first; address second; };
-struct SelectionStage { address code; SelectionInput input; };
+struct StageCode { address code; SelectionInput input; Span tiles; };
 struct SelectionTail { Span code; usize capacity; };
 struct SelectionPlan { address values; usize count; };
-struct SelectionEdit { SelectionChildren arms; usize condition; SelectionPlan plan; address keep; };
 struct SelectionHost {
  Host ir;
  cfn<Span,address> ensures memory(read) block;
- cfn<SelectionChildren,address> children;
+ cfn<InstructionStorage,address> storage;
  cfn<SelectionTail,address,usize> start;
  cfn<void,address,address> keep;
- cfn<void,address,address,SelectionEdit> apply;
+ cfn<void,address,usize,SelectionValue> emit;
+ cfn<void,address,usize> discard;
+ cfn<void,address> empty;
  cfn<void,SelectionTail> release;
 };
 
@@ -61,25 +63,19 @@ struct PipelineValue {
 };
 struct PipelineStageHost {
  Host ir; address context; PipelineValue values;
- cfn<address,address> ensures memory(read) stage;
  cfn<PipelineValues,address> custom;
  cfn<void,address> flow;
  cfn<void,address> eliminate;
- cfn<u32,address> words;
- cfn<u32,address,u32> prune;
- cfn<SelectionStage,address> ensures memory(read) select_source;
+ StorageLayout tile_layout;
+ cfn<void,address,usize,usize> swap_root;
+ cfn<void,address,usize> resize_root;
+ cfn<void,address,usize> trim_publication;
+ RewriteHost rewrite;
+ cfn<StageCode,address> ensures memory(read) select_source;
  SelectionHost selection;
- cfn<void,address> bindings;
- cfn<void,address> release_words;
+ cfn<void,address,Span> bindings;
  cfn<void,address> compact;
 };
-struct PipelineRead {
- Span words;
- address registers;
- cfn<u32,address,usize> ensures memory(read) scalar_bytes;
-};
-enum PipelineRootAction:u32 { Keep=0; Drop=1; Trim=2; };
-struct PipelineRootEdit { PipelineRootAction action; usize count; };
 struct PipelineMap {
  Span code; Span tiles; PipelineField prefix; PipelineField selection;
  address output; cfn<void,address,usize,bool> append;
@@ -93,18 +89,15 @@ extern "C" void optimize_program(usize count,PipelineProgram host) on cpu
  requires nonzero(host.fusion.joined) requires nonzero(host.batch) requires nonzero(host.removed)
  requires nonzero(host.boundary) requires nonzero(host.origin);
 extern "C" void optimize_stage(PipelineStageHost host,u32 has_tiles) on cpu
- requires nonzero(host.ir.inspect) requires nonzero(host.stage) requires nonzero(host.custom)
+ requires nonzero(host.ir.inspect) requires nonzero(host.custom)
  requires nonzero(host.values.flow) requires nonzero(host.values.eliminate) requires nonzero(host.values.compact)
- requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.words)
- requires nonzero(host.prune) requires nonzero(host.bindings) requires nonzero(host.select_source)
- requires nonzero(host.selection.ir.inspect) requires nonzero(host.selection.block) requires nonzero(host.selection.children)
- requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.apply) requires nonzero(host.selection.release)
- requires nonzero(host.release_words) requires nonzero(host.compact);
+ requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.tile_layout.reserve_groups)
+ requires nonzero(host.swap_root) requires nonzero(host.resize_root) requires nonzero(host.trim_publication)
+ requires nonzero(host.rewrite.inspect) requires nonzero(host.bindings) requires nonzero(host.select_source)
+ requires nonzero(host.selection.ir.inspect) requires nonzero(host.selection.block) requires nonzero(host.selection.storage)
+ requires nonzero(host.selection.start) requires nonzero(host.selection.keep) requires nonzero(host.selection.emit) requires nonzero(host.selection.discard) requires nonzero(host.selection.empty) requires nonzero(host.selection.release)
+ requires nonzero(host.compact);
 extern "C" void optimize_value(address value,PipelineValue host) on cpu
  requires nonzero(host.flow) requires nonzero(host.eliminate) requires nonzero(host.compact);
 extern "C" usize optimize_bindings(PipelineMap input,Host ir,Span words) on cpu
  requires nonzero(ir.inspect) requires nonzero(input.append);
-
-
-extern "C" PipelineRootEdit optimize_root(address instruction,u32 preserve_scope,PipelineRead host,RewriteHost rewrite) on cpu
- requires nonzero(host.scalar_bytes) requires nonzero(rewrite.inspect);

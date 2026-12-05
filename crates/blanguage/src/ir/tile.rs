@@ -224,7 +224,7 @@ pub(super) struct TileGroup {
 type StorageRead = unsafe extern "C" fn(*mut c_void, u64, usize, u32, i64);
 
 #[repr(C)]
-struct StorageLayout {
+pub(crate) struct StorageLayout {
     publication_phases: *mut i64,
     group_storage: *mut c_void,
     reserve_groups: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
@@ -283,6 +283,12 @@ fn storage_host(stage: &Stage) -> StorageHost {
 }
 
 impl StorageLayout {
+    pub(crate) const READS: Self = Self {
+        publication_phases: std::ptr::null_mut(),
+        group_storage: std::ptr::null_mut(),
+        reserve_groups: reserve_tile_groups,
+    };
+
     fn new(publication_phases: *mut i64, group_storage: *mut c_void) -> Self {
         Self { publication_phases, group_storage, reserve_groups: reserve_tile_groups }
     }
@@ -297,15 +303,12 @@ unsafe extern "C" fn reserve_tile_reads(context: *mut c_void, count: usize) -> *
 
 #[cfg(feature = "compiler")]
 pub(super) fn storage_usage(
-    stage: &Stage, layout: Option<(&mut [i64], &mut Vec<MaybeUninit<TileGroup>>)>,
+    stage: &Stage, phases: &mut [i64], groups: &mut Vec<MaybeUninit<TileGroup>>,
 ) -> (Vec<dataflow::TileUse>, StorageFacts) {
-    let (first_phase, layout) = layout.map_or_else(
-        || (-1, StorageLayout::new(std::ptr::null_mut(), std::ptr::null_mut())),
-        |(phases, groups)| (0, StorageLayout::new(phases.as_mut_ptr(), std::ptr::from_mut(groups).cast())),
-    );
+    let layout = StorageLayout::new(phases.as_mut_ptr(), std::ptr::from_mut(groups).cast());
     let mut reads = Vec::new();
     let input = TileUsageInput {
-        code: dataflow::Span::slice(&stage.code), source: storage_host(stage), layout, first_phase,
+        code: dataflow::Span::slice(&stage.code), source: storage_host(stage), layout, first_phase: 0,
     };
     let output = TileUsageOutput { context: std::ptr::from_mut(&mut reads).cast(), reserve: reserve_tile_reads };
     let result = unsafe { b_collect_tile_usage(input, output) };
@@ -342,7 +345,7 @@ impl Stage {
             }
             let output = StorageOutput {
                 context: std::ptr::from_mut(&mut words).cast(), read,
-                layout: StorageLayout::new(std::ptr::null_mut(), std::ptr::null_mut()),
+                layout: StorageLayout::READS,
             };
             unsafe { b_storage_facts(dataflow::Span::slice(&self.code), storage_host(self), -1, output); }
         }

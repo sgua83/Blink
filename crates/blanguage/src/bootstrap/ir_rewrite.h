@@ -4,8 +4,7 @@ import bootstrap.ir_dataflow;
 
 // Complete compaction borrows the original IR, Copy scalar records and root
 // indices. The two zeroed maps have one word per original register/local slot.
-// A declaration is owned by the host iterator until B moves it whole or emits
-// its selected scalar components; next releases the last original declaration.
+// B moves or releases each typed declaration before advancing the iterator.
 // Exclusive, synchronous projections of the same original IR storage.
 struct RewriteNode { address data; u32 kind; };
 struct RewriteSpan { address data; usize count; usize stride; };
@@ -21,15 +20,16 @@ struct CompactInput {
 };
 struct CompactDecl { u32 present; usize end; usize count; };
 struct CompactHost {
- Host ir; address context;
- cfn<CompactDecl,address> next;
- cfn<void,address,usize> whole;
- cfn<void,address,usize,usize> scalar;
+ Host ir; address context; address declaration;
+ cfn<CompactDecl,address,address> next;
+ cfn<void,address,address,usize> whole;
+ cfn<void,address,address,usize,usize> scalar;
+ cfn<void,address> release;
  RewriteHost rewrite;
 };
 extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.next)
- requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.rewrite.inspect);
+ requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.release) requires nonzero(host.rewrite.inspect);
 struct RewriteOffsets { usize registers; usize locals; };
 struct RewriteInputMap { address context; cfn<usize,address,usize> reg; };
 extern "C" void bind_reduction_arguments(RewriteSpan code,RewriteSpan result,Span right,Span projected,

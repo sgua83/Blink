@@ -108,7 +108,7 @@ usize compact_registers(Span values,address marks) on cpu {
 }
 extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
  requires nonzero(host.ir.inspect) requires nonzero(host.next)
- requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.rewrite.inspect) {
+ requires nonzero(host.whole) requires nonzero(host.scalar) requires nonzero(host.release) requires nonzero(host.rewrite.inspect) {
  ReadStorage maps=ReadStorage(address(),0u64);
  reserve_reads(maps,input.registers.count+input.local_count,size_of<usize>(),READ_HEAP_ZERO);
  address register_map=maps.data;
@@ -119,20 +119,24 @@ extern "C" usize compact_slots(CompactInput input,CompactHost host) on cpu
  number_used_slots(local_map,u64(input.local_count));
  usize kept=compact_registers(input.registers,register_map);
  while(true){
-  CompactDecl item=host.next(host.context);if(item.present==0){break;}
-  if(item.count==0u64){continue;}
-  usize begin=item.end-item.count;
-  usize first=compact_index(local_map,begin);
-  usize last=compact_index(local_map,item.end-1u64);
-  if(first!=0u64&&last==first+item.count-1u64){host.whole(host.context,last);}
-  else{
+  CompactDecl item=host.next(host.context,host.declaration);
+  if(item.present==0){break;}
+  if(item.count!=0u64){
+   usize begin=item.end-item.count;
+   usize first=compact_index(local_map,begin);
+   usize last=compact_index(local_map,item.end-1u64);
+   if(first!=0u64&&last==first+item.count-1u64){
+    host.whole(host.context,host.declaration,last);
+    continue;
+   }
    usize index=0u64;
    while(index<item.count){
     usize position=compact_index(local_map,begin+index);
-    if(position!=0u64){host.scalar(host.context,index,position);}
+    if(position!=0u64){host.scalar(host.context,host.declaration,index,position);}
     index+=1u64;
    }
   }
+  host.release(host.declaration);
  }
  // No read-only instruction view or original local declaration remains live.
  rewrite_compact(RewriteSpan(input.code.data,input.code.count,input.code.stride),host.rewrite,
