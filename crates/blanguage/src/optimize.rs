@@ -1,11 +1,10 @@
 //! 仅在读写与跨元素依赖允许时融合同域阶段；phase 保留全域阶段边界。
 use crate::ir::*;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, ptr};
-mod invariant;
 mod value_flow;
 mod compaction;
 mod pipeline;
-pub(crate) use invariant::prepare as reduction_parts;
+pub(crate) use value_flow::prepare as reduction_parts;
 
 #[repr(C)]
 struct BlockSpan { data: *mut c_void, count: usize, stride: usize }

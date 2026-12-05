@@ -10,16 +10,17 @@ struct ReductionInput { Node source; u32 project; u32 identity; };
 struct ReductionHeader { usize registers; usize locals; };
 struct ReductionHost {
  Host ir; address context;
+ array<address,3> parts;
+ array<address,6> roots;
  cfn<ReductionHeader,address> ensures memory(read) header;
- cfn<RewriteSpan,address,usize,Node,usize> clone;
+ cfn<RewriteSpan,address,address,Node,usize> clone;
  RewriteHost rewrite;
- cfn<void,address,usize,usize> push_root;
- cfn<Span,address,usize> open_part;
+ cfn<void,address,usize> push_root;
+ cfn<Span,address> open_part;
  cfn<void,address,usize,address,u32,usize> hoist;
- cfn<void,address,usize,usize> close_part;
- cfn<void,address> value_flow;
+ cfn<void,address,usize> close_part;
 };
 
 extern "C" void reduction_prefix_definitions(Span code,Host ir,address definitions) on cpu
  requires nonzero(ir.inspect);
-extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part) requires nonzero(host.value_flow);
+extern "C" void reduction_kernel(ReductionInput input,ReductionHost host) on cpu requires nonzero(host.ir.inspect) requires nonzero(host.header) requires nonzero(host.clone) requires nonzero(host.rewrite.inspect) requires nonzero(host.push_root) requires nonzero(host.open_part) requires nonzero(host.hoist) requires nonzero(host.close_part);

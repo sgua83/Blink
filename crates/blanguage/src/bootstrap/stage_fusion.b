@@ -646,12 +646,6 @@ void vf_rebind_roots(address registers,RewriteSpan roots) on cpu {
     }
 }
 
-extern "C" void value_rebind_roots(address aliases,RewriteSpan roots) on cpu {
-    VfRegisters registers=VfRegisters(unsafe_position<VfRows>(aliases),vf_empty_rows());
-    vf_rebind_roots(address_of(registers),roots);
-    vf_release(registers.aliases);
-}
-
 struct VfPath { VfRows rows; u32 reached; };
 struct VfFlow { VfPath next; VfPath exits; };
 
@@ -1125,7 +1119,7 @@ bool vf_retain_origin_block(RewriteSpan code,address state,Host read,RewriteHost
     return true;
 }
 
-extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
+void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach) {
     if(unsafe_position<VfOriginBook>(state).facts.count!=0u64){
@@ -1134,7 +1128,7 @@ extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,Re
     }
 }
 
-extern "C" bool value_take_input_origins(address state,u64 result,address sink,VfOriginHost host,
+bool value_take_input_origins(address state,u64 result,address sink,VfOriginHost host,
     cfn<void,address,address> accept) on cpu requires nonzero(host.discard) requires nonzero(accept) {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     u64 at=vf_origin_lower(book,result,host.stride);
@@ -1153,7 +1147,7 @@ extern "C" bool value_take_input_origins(address state,u64 result,address sink,V
     return accepted;
 }
 
-extern "C" void value_release_origins(address state,VfOriginHost host) on cpu
+void value_release_origins(address state,VfOriginHost host) on cpu
  requires nonzero(host.discard) {
     VfOriginBook book=unsafe_position<VfOriginBook>(state);
     if(book.facts.count!=0u64){
@@ -1508,21 +1502,40 @@ void vf_walk_values(address block,address values,address expressions,address con
     vf_release(frames);
 }
 
-extern "C" void value_block(address block,address output,address context,
-    Span registers,VfHost host) on cpu
+void vf_read_input_origins(address book,RewriteSpan roots,u32 role,VfOriginHost host,VfInputOrigins origins) on cpu
+    requires nonzero(host.discard) requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+    u64 index=0u64;
+    while(index<roots.count){
+        u64 reg=unsafe_position<u64>(unsafe_address(address_bits(roots.data)+index*roots.stride));
+        if(value_take_input_origins(book,reg,origins.reads,host,origins.accept)){
+            origins.finish_input(origins.reads,origins.inputs,role,index);
+        }
+        index+=1u64;
+    }
+}
+
+extern "C" void value_block(VfBlockInput input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
-    requires nonzero(host.origin.capture)
-    requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
+    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
+    requires nonzero(writer.collect) requires nonzero(writer.attach)
+    requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
-    address table=address_of(expressions);
     VfValues values=vf_empty_values();
+    VfOriginBook pending=VfOriginBook(vf_empty_rows(),vf_empty_rows());
     address state=address_of(values);
-    vf_walk_values(block,state,table,context,registers,host,true);
+    address table=address_of(expressions);
+    address book=address_of(pending);
+    vf_walk_values(input.code,state,table,book,input.registers,host,true);
     vf_release_expressions(table);
-    unsafe_position<VfRows>(output)=values.registers.aliases;
-    values.registers.aliases=vf_empty_rows();
+    Span code=host.instruction_span(input.code);
+    value_retain_origins(RewriteSpan(code.data,code.count,code.stride),book,host.values,host.rewrite,
+        host.origin.stride,writer);
+    vf_rebind_roots(vf_registers(state),input.outputs);
+    vf_read_input_origins(book,RewriteSpan(input.inputs.data,input.inputs.count,input.inputs.stride),0,host.origin,origins);
+    value_release_origins(book,host.origin);
     vf_release_values(state);
 }
 
@@ -1534,7 +1547,9 @@ RewriteSpan vf_reduction_root(address roots,u64 index) on cpu {
     return unsafe_position<RewriteSpan>(unsafe_address(address_bits(roots)+index*size_of<RewriteSpan>()));
 }
 
-extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
+struct VfReduction { address parts; Span registers; address roots; };
+
+void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
@@ -1585,14 +1600,7 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
         u64 role=0u64;
         while(role<3u64){
             RewriteSpan root=vf_reduction_root(input.roots,role==2u64 ? 0u64 : 3u64+role);
-            u64 index=0u64;
-            while(index<root.count){
-                u64 reg=unsafe_position<u64>(unsafe_address(address_bits(root.data)+index*root.stride));
-                if(value_take_input_origins(book,reg,origins.reads,host.origin,origins.accept)){
-                    origins.finish_input(origins.reads,origins.inputs,u32(role),index);
-                }
-                index+=1u64;
-            }
+            vf_read_input_origins(book,root,u32(role),host.origin,origins);
             role+=1u64;
         }
     }
@@ -1603,4 +1611,22 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
         root+=1u64;
     }
     vf_release_registers(merged);
+}
+
+extern "C" void prepare_reduction(ReductionInput input,ReductionHost kernel,
+    cfn<VfReductionRows,address> ensures memory(read) flow_rows,VfHost host,VfOriginWriter writer,VfInputOrigins origins) on cpu
+    requires nonzero(kernel.ir.inspect) requires nonzero(kernel.header) requires nonzero(kernel.clone)
+    requires nonzero(kernel.rewrite.inspect) requires nonzero(kernel.push_root) requires nonzero(kernel.open_part)
+    requires nonzero(kernel.hoist) requires nonzero(kernel.close_part) requires nonzero(flow_rows)
+    requires nonzero(host.values.inspect) requires nonzero(host.storage)
+    requires nonzero(host.rewrite.inspect)
+    requires nonzero(host.rewrite_division) requires nonzero(host.pair)
+    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+
+    requires nonzero(host.instruction_span) requires nonzero(host.truncate)
+    requires nonzero(writer.collect) requires nonzero(writer.attach)
+    requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
+    reduction_kernel(input,kernel);
+    VfReductionRows rows=flow_rows(kernel.context);
+    value_reduction(VfReduction(address_of(rows.parts),rows.registers,address_of(rows.roots)),host,writer,origins);
 }
