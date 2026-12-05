@@ -3,7 +3,7 @@ use std::{fmt::{self, Display}, error::Error};
 
 #[path = "instruction_json.rs"]
 mod instruction_json;
-pub(super) use instruction_json::{Sink, emit};
+pub(crate) use instruction_json::{Sink, emit};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {

@@ -14,6 +14,8 @@ pub(crate) use codegen::{emit_application,emit_function,program};
 mod disassemble;
 #[cfg(feature = "compiler")]
 pub use disassemble::{DecodeError, instructions_json};
+#[cfg(feature = "compiler")]
+pub(crate) use disassemble::{Sink as InstructionSink, emit as append_instructions};
 
 #[cfg(feature = "compiler")]
 #[path = "native/relocation_view.rs"]

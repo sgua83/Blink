@@ -263,3 +263,354 @@ extern "C" CoffPdataStatus coff_pdata(CoffObservationInput input,CoffPdataConsum
     }
     return CoffPdataStatus::Ready;
 }
+
+void query_ascii<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu
+    requires nonzero(sink.append) {
+    sink.append(sink.context,address_of(text[0]),u64(N));
+}
+EncodedBytes query_slice(EncodedBytes input,u64 start,u64 end) on cpu {
+    return EncodedBytes(at(input.data,start),end-start);
+}
+bool query_equal(EncodedBytes first,EncodedBytes second) on cpu {
+    if(first.length!=second.length){return false;}
+    u64 index=0u64;
+    while(index<first.length){
+        if(unsafe_position<u8>(at(first.data,index))!=unsafe_position<u8>(at(second.data,index))){return false;}
+        index+=1u64;
+    }
+    return true;
+}
+extern "C" CoffQuerySelection select_coff_report(CoffQueryTarget target,u64 sections,u64 symbols,address context,
+    cfn<CoffQuerySymbol,address,u64> symbol) on cpu requires nonzero(symbol) {
+    CoffQuerySelection selected=CoffQuerySelection(0u64,0u64,0u64,CoffReportStatus::Ready);
+    if(target.kind==CoffQueryKind::CodeSections){return selected;}
+    if(target.kind==CoffQueryKind::Section){
+        selected.number=target.number;
+        if(target.number==0u64||target.number>sections){selected.status=CoffReportStatus::Outside;}
+        return selected;
+    }
+    u64 next=0u64;
+    bool found=false;
+    i64 section=i64(0);
+    while(next<symbols){
+        let row=symbol(context,next);
+        if(row.function!=0u64&&query_equal(row.name,target.name)){
+            if(found){selected.status=CoffReportStatus::Ambiguous;return selected;}
+            selected.symbol=next;
+            selected.value=row.value;
+            section=row.section;
+            found=true;
+        }
+        next=row.next;
+    }
+    if(!found){selected.status=CoffReportStatus::Missing;}
+    else if(section<=i64(0)||u64(section)>sections){selected.status=CoffReportStatus::Undefined;}
+    else{selected.number=u64(section);}
+    return selected;
+}
+void query_selection(ArtifactSink sink,CoffQueryTarget target,CoffQuerySelection selected) on cpu
+    requires nonzero(sink.append) {
+    if(target.kind==CoffQueryKind::CodeSections){query_ascii(sink,"{\"kind\":\"code_sections\"}");return;}
+    if(target.kind==CoffQueryKind::Section){
+        query_ascii(sink,"{\"kind\":\"section\",\"section_number\":");
+        decimal(sink,selected.number);
+    }else{
+        query_ascii(sink,"{\"kind\":\"function\",\"name\":");
+        json_string(sink,target.name);
+        query_ascii(sink,",\"symbol_index\":");decimal(sink,selected.symbol);
+        query_ascii(sink,",\"section_number\":");decimal(sink,selected.number);
+        query_ascii(sink,",\"value\":");decimal(sink,selected.value);
+    }
+    query_ascii(sink,"}");
+}
+void query_number(ArtifactSink sink,i64 value) on cpu requires nonzero(sink.append) {
+    if(value<i64(0)){query_ascii(sink,"-");decimal(sink,u64(-value));}
+    else{decimal(sink,u64(value));}
+}
+void query_bool(ArtifactSink sink,bool value) on cpu requires nonzero(sink.append) {
+    if(value){query_ascii(sink,"true");}else{query_ascii(sink,"false");}
+}
+CoffObservationRelocation query_relocation(EncodedBytes records,u64 index) on cpu {
+    return unsafe_position<CoffObservationRelocation>(at(records.data,index*size_of<CoffObservationRelocation>()));
+}
+void query_relocation_row(ArtifactSink sink,CoffObservationRelocation row,CoffObservationSymbol symbol) on cpu
+    requires nonzero(sink.append) {
+    query_ascii(sink,"{\"offset_bytes\":");decimal(sink,row.offset);
+    query_ascii(sink,",\"type\":");decimal(sink,row.kind);
+    query_ascii(sink,",\"symbol_index\":");decimal(sink,row.symbol);
+    query_ascii(sink,",\"symbol_name\":");json_string(sink,symbol.name);
+    query_ascii(sink,",\"symbol_section_number\":");query_number(sink,symbol.section);
+    query_ascii(sink,",\"symbol_value\":");decimal(sink,symbol.value);
+    query_ascii(sink,"}");
+}
+void query_pdata_address(ArtifactSink sink,CoffObservationSection section,CoffObservationInput physical,CoffPdataAddress row) on cpu
+    requires nonzero(sink.append) requires nonzero(physical.symbol) {
+    query_ascii(sink,"{\"addend\":");decimal(sink,u64(row.addend));
+    query_ascii(sink,",\"status\":");
+    if(row.kind==CoffPdataAddressKind::NoRelocation){query_ascii(sink,"\"no_relocation\"");}
+    else if(row.kind==CoffPdataAddressKind::RelocationType){query_ascii(sink,"\"relocation_type_not_supported\"");}
+    else if(row.kind==CoffPdataAddressKind::SectionRelative){query_ascii(sink,"\"symbol_not_section_relative\"");}
+    else{query_ascii(sink,"\"resolved\"");}
+    query_ascii(sink,",\"relocation\":");
+    if(row.relocation<section.relocations.length){
+        let relocation=query_relocation(section.relocations,row.relocation);
+        let symbol=physical.symbol(physical.context,relocation.symbol);
+        query_relocation_row(sink,relocation,CoffObservationSymbol(row.name,symbol.section,symbol.value));
+    }else{query_ascii(sink,"null");}
+    query_ascii(sink,",\"position\":");
+    if(row.kind==CoffPdataAddressKind::Resolved){
+        query_ascii(sink,"{\"section_number\":");decimal(sink,row.section+1u64);
+        query_ascii(sink,",\"offset_bytes\":");decimal(sink,row.offset);query_ascii(sink,"}");
+    }else{query_ascii(sink,"null");}
+    query_ascii(sink,"}");
+}
+extern "C" void write_coff_pdata_row(CoffObservationInput physical,ArtifactSink sink,u64 section,u64 offset,
+    address addresses,CoffPdataRangeKind kind) on cpu
+    requires nonzero(sink.append) requires nonzero(physical.section) requires nonzero(physical.symbol) {
+    let row=physical.section(physical.context,section);
+    query_ascii(sink,"{\"section_number\":");decimal(sink,section+1u64);
+    query_ascii(sink,",\"offset_bytes\":");decimal(sink,offset);
+    query_ascii(sink,",\"record_bytes\":");json_hex(sink,query_slice(row.bytes,offset,offset+12u64));
+    query_ascii(sink,",\"status\":");
+    if(kind==CoffPdataRangeKind::Resolved){query_ascii(sink,"\"resolved\"");}
+    else if(kind==CoffPdataRangeKind::CrossSection){query_ascii(sink,"\"cross_section_range\"");}
+    else{query_ascii(sink,"\"unresolved\"");}
+    query_ascii(sink,",\"begin\":");
+    query_pdata_address(sink,row,physical,unsafe_position<CoffPdataAddress>(addresses));
+    query_ascii(sink,",\"end\":");
+    query_pdata_address(sink,row,physical,unsafe_position<CoffPdataAddress>(at(addresses,size_of<CoffPdataAddress>())));
+    query_ascii(sink,",\"unwind\":");
+    query_pdata_address(sink,row,physical,unsafe_position<CoffPdataAddress>(at(addresses,2u64*size_of<CoffPdataAddress>())));
+    query_ascii(sink,"}");
+}
+
+bool query_symbols(CoffQueryInput input,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) requires nonzero(input.symbol) requires nonzero(input.name) {
+    u64 index=0u64;
+    while(index<input.symbol_count){
+        let row=input.symbol(input.context,index);
+        if(!input.name(input.context,row.name)){return false;}
+        let begin=input.symbols_offset+index*18u64;
+        let end=input.symbols_offset+row.next*18u64;
+        if(index!=0u64){query_ascii(sink,",");}
+        query_ascii(sink,"{\"symbol_index\":");decimal(sink,index);
+        query_ascii(sink,",\"file_offset_bytes\":");decimal(sink,begin);
+        query_ascii(sink,",\"name\":");json_string(sink,row.name);
+        query_ascii(sink,",\"name_bytes\":");json_hex(sink,row.name);
+        query_ascii(sink,",\"section_number\":");query_number(sink,row.section);
+        query_ascii(sink,",\"value\":");decimal(sink,row.value);
+        query_ascii(sink,",\"storage_class\":");decimal(sink,row.storage);
+        query_ascii(sink,",\"function\":");query_bool(sink,row.function!=0u64);
+        query_ascii(sink,",\"record_bytes\":");json_hex(sink,query_slice(input.artifact,begin,begin+18u64));
+        query_ascii(sink,",\"auxiliary_count\":");decimal(sink,row.auxiliary);
+        query_ascii(sink,",\"auxiliary_bytes\":");json_hex(sink,query_slice(input.artifact,begin+18u64,end));
+        query_ascii(sink,"}");
+        index=row.next;
+    }
+    return true;
+}
+enum CoffQueryRegion:u32 { Runtime=0; Generated=1; StackProbe=2; Alignment=3; Literal=4; Unclassified=5; };
+void query_region_kind(ArtifactSink sink,CoffQueryRegion kind) on cpu requires nonzero(sink.append) {
+    if(kind==CoffQueryRegion::Runtime){query_ascii(sink,"\"runtime_function\"");}
+    else if(kind==CoffQueryRegion::Generated){query_ascii(sink,"\"generated_code\"");}
+    else if(kind==CoffQueryRegion::StackProbe){query_ascii(sink,"\"stack_probe\"");}
+    else if(kind==CoffQueryRegion::Alignment){query_ascii(sink,"\"alignment\"");}
+    else if(kind==CoffQueryRegion::Literal){query_ascii(sink,"\"literal\"");}
+    else{query_ascii(sink,"\"unclassified\"");}
+}
+struct CoffQueryRegionRow { CoffQueryRegion kind; u64 start; u64 end; u64 pdata; u64 record; };
+bool query_region(CoffQueryInput input,ArtifactSink sink,u64 section,EncodedBytes bytes,CoffQueryRange range,
+    CoffQueryRegionRow row,inout bool emitted) on cpu requires nonzero(sink.append) requires nonzero(input.decode) {
+    if(range.source!=0&&max(row.start,range.start)>=min(row.end,range.end)){return true;}
+    if(emitted){query_ascii(sink,",");}
+    emitted=true;
+    query_ascii(sink,"{\"kind\":");query_region_kind(sink,row.kind);
+    if(range.source!=0){
+        query_ascii(sink,",\"start_byte\":");decimal(sink,row.start);
+        query_ascii(sink,",\"end_byte\":");decimal(sink,row.end);
+        query_ascii(sink,",\"byte_length\":");decimal(sink,row.end-row.start);
+    }else{
+        let raw=query_slice(bytes,row.start,row.end);
+        query_ascii(sink,",\"offset_bytes\":");decimal(sink,row.start);
+        query_ascii(sink,",\"length_bytes\":");decimal(sink,raw.length);
+        query_ascii(sink,",\"bytes\":");json_hex(sink,raw);
+        query_ascii(sink,",\"instructions\":");
+        if(row.kind==CoffQueryRegion::Runtime||row.kind==CoffQueryRegion::Generated||row.kind==CoffQueryRegion::StackProbe){
+            if(!input.decode(input.context,section,row.start,raw,sink)){return false;}
+        }else{query_ascii(sink,"null");}
+        if(row.pdata!=0u64){
+            query_ascii(sink,",\"pdata_section_number\":");decimal(sink,row.pdata);
+            query_ascii(sink,",\"pdata_record_offset_bytes\":");decimal(sink,row.record);
+        }
+    }
+    query_ascii(sink,"}");
+    return true;
+}
+CoffReportResult query_regions(CoffQueryInput input,ArtifactSink sink,u64 index,CoffObservationSection section,CoffQueryLayout layout,
+    CoffQueryRange range) on cpu requires nonzero(sink.append) requires nonzero(input.decode) {
+    if(range.source!=0&&layout.view.kind==CoffLayoutKind::Missing){
+        query_ascii(sink,"null");return CoffReportResult(CoffReportStatus::Ready,CoffMaterialStatus::Ready);
+    }
+    query_ascii(sink,"[");
+    bool emitted=false;
+    u64 end=0u64;
+    u64 i=0u64;
+    if(layout.view.kind!=CoffLayoutKind::Missing){
+        let ranges=coff_layout_ranges(layout.view,section.bytes.length,section.spans);
+        if(ranges.status!=CoffMaterialStatus::Ready){return CoffReportResult(CoffReportStatus::Layout,ranges.status);}
+        let kind=layout.view.kind==CoffLayoutKind::Function ? CoffQueryRegion::Runtime : CoffQueryRegion::Generated;
+        if(!query_region(input,sink,index,section.bytes,range,CoffQueryRegionRow(kind,0u64,ranges.main_end,0u64,0u64),emitted)){
+            return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);
+        }
+        end=ranges.main_end;
+        while(i<layout.view.tails.length){
+            let tail=unsafe_position<NativeTailRegion>(at(layout.view.tails.data,i*size_of<NativeTailRegion>()));
+            CoffQueryRegion type=tail.kind==NativeTailKind::StackProbe ? CoffQueryRegion::StackProbe
+                : (tail.kind==NativeTailKind::Alignment ? CoffQueryRegion::Alignment : CoffQueryRegion::Literal);
+            if(!query_region(input,sink,index,section.bytes,range,CoffQueryRegionRow(type,end,tail.end,0u64,0u64),emitted)){
+                return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);
+            }
+            end=tail.end;
+            i+=1u64;
+        }
+    }else{
+        while(i<section.spans.length){
+            let row=span(section.spans,i);
+            if(row.start>end){
+                query_region(input,sink,index,section.bytes,range,CoffQueryRegionRow(CoffQueryRegion::Unclassified,end,row.start,0u64,0u64),emitted);
+            }
+            if(!query_region(input,sink,index,section.bytes,range,
+                CoffQueryRegionRow(CoffQueryRegion::Runtime,row.start,row.end,row.pdata_section+1u64,row.record_offset),emitted)){
+                return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);
+            }
+            end=max(end,row.end);
+            i+=1u64;
+        }
+        if(end<section.bytes.length){
+            query_region(input,sink,index,section.bytes,range,CoffQueryRegionRow(CoffQueryRegion::Unclassified,end,section.bytes.length,0u64,0u64),emitted);
+        }
+    }
+    query_ascii(sink,"]");
+    return CoffReportResult(CoffReportStatus::Ready,CoffMaterialStatus::Ready);
+}
+void query_generation(ArtifactSink sink,CoffQueryLayout layout) on cpu requires nonzero(sink.append) {
+    if(layout.view.kind==CoffLayoutKind::Startup){query_ascii(sink,"{\"reason\":\"application_startup\"}");}
+    else if(layout.view.kind==CoffLayoutKind::ImportThunk){query_ascii(sink,"{\"reason\":\"import_thunk\"}");}
+    else if(layout.view.kind==CoffLayoutKind::ResourceFactory){query_ascii(sink,"{\"reason\":\"resource_factory\"}");}
+    else if(layout.view.kind==CoffLayoutKind::Print){
+        query_ascii(sink,"{\"reason\":\"scalar_output\",\"scalar\":");json_string(sink,layout.scalar);query_ascii(sink,"}");
+    }else{query_ascii(sink,"null");}
+}
+void query_references(ArtifactSink sink,CoffQueryInput input,CoffQueryLayout layout) on cpu
+    requires nonzero(sink.append) requires nonzero(input.reference) {
+    if(layout.has_references==0){query_ascii(sink,"null");return;}
+    query_ascii(sink,"[");
+    u64 index=0u64;
+    while(index<layout.references.length){
+        if(index!=0u64){query_ascii(sink,",");}
+        let row=input.reference(layout.references.data,index);
+        query_ascii(sink,"{\"target_offset_bytes\":");decimal(sink,row.target);
+        query_ascii(sink,",\"rel32_field_offsets_bytes\":[");
+        u64 field=0u64;
+        while(field<row.fields.length){
+            if(field!=0u64){query_ascii(sink,",");}
+            decimal(sink,unsafe_position<u64>(at(row.fields.data,field*8u64)));
+            field+=1u64;
+        }
+        query_ascii(sink,"]}");
+        index+=1u64;
+    }
+    query_ascii(sink,"]");
+}
+CoffReportResult query_section(CoffQueryInput input,ArtifactSink sink,CoffQueryRange range,u64 index,CoffObservationSection row,bool selected)
+    on cpu requires nonzero(sink.append) requires nonzero(input.name) requires nonzero(input.section) requires nonzero(input.layout)
+    requires nonzero(input.decode) requires nonzero(input.physical.symbol) requires nonzero(input.origin) requires nonzero(input.reference) {
+    if(!input.name(input.context,row.name)){return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);}
+    query_ascii(sink,"{\"section_number\":");decimal(sink,index+1u64);
+    query_ascii(sink,",\"name\":");json_string(sink,row.name);
+    if(range.source==0){
+        let file=input.section(input.context,index);
+        query_ascii(sink,",\"header_file_offset_bytes\":");decimal(sink,20u64+index*40u64);
+        query_ascii(sink,",\"data_file_offset_bytes\":");decimal(sink,address_bits(row.bytes.data)-address_bits(input.artifact.data));
+        query_ascii(sink,",\"relocation_table_file_offset_bytes\":");decimal(sink,file.relocation_offset);
+        query_ascii(sink,",\"header_bytes\":");json_hex(sink,query_slice(input.headers,index*40u64,(index+1u64)*40u64));
+        query_ascii(sink,",\"characteristics\":");decimal(sink,row.flags);
+        query_ascii(sink,",\"byte_length\":");decimal(sink,row.bytes.length);
+        query_ascii(sink,",\"relocation_count\":");decimal(sink,row.relocations.length);
+        query_ascii(sink,",\"selected\":");query_bool(sink,selected);
+        if(file.zero_fill!=0u64){query_ascii(sink,",\"zero_fill_bytes\":");decimal(sink,file.zero_fill);}
+        if(!selected){query_ascii(sink,"}");return CoffReportResult(CoffReportStatus::Ready,CoffMaterialStatus::Ready);}
+        query_ascii(sink,",\"bytes\":");json_hex(sink,row.bytes);
+    }else{query_ascii(sink,",\"byte_length\":");decimal(sink,row.bytes.length);}
+    let layout=input.layout(input.context,index);
+    query_ascii(sink,",\"regions\":");
+    let regions=query_regions(input,sink,index,row,layout,range);
+    if(regions.status!=CoffReportStatus::Ready){return regions;}
+    if(range.source==0){
+        query_ascii(sink,",\"relocations\":[");
+        u64 relocation=0u64;
+        while(relocation<row.relocations.length){
+            let entry=query_relocation(row.relocations,relocation);
+            let symbol=input.physical.symbol(input.physical.context,entry.symbol);
+            if(!input.name(input.context,symbol.name)){return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);}
+            if(relocation!=0u64){query_ascii(sink,",");}
+            query_relocation_row(sink,entry,symbol);
+            relocation+=1u64;
+        }
+        query_ascii(sink,"]");
+    }
+    query_ascii(sink,",\"generation\":");query_generation(sink,layout);
+    query_ascii(sink,",\"function_abi\":");input.origin(input.context,index,range,0,sink);
+    query_ascii(sink,",\"operation_ranges\":");input.origin(input.context,index,range,1,sink);
+    if(range.source==0){query_ascii(sink,",\"tail_references\":");query_references(sink,input,layout);}
+    query_ascii(sink,"}");
+    return CoffReportResult(CoffReportStatus::Ready,CoffMaterialStatus::Ready);
+}
+extern "C" CoffReportResult write_coff_report(CoffQueryInput input,CoffQueryRange range,CoffQueryTarget target,
+    CoffQuerySelection selected,ArtifactSink sink) on cpu
+    requires nonzero(sink.append) requires nonzero(input.physical.section) requires nonzero(input.physical.symbol)
+    requires nonzero(input.symbol) requires nonzero(input.section) requires nonzero(input.layout) requires nonzero(input.reference)
+    requires nonzero(input.name) requires nonzero(input.decode) requires nonzero(input.origin) {
+    if(range.source==0){query_ascii(sink,"{\"kind\":\"coff_code\",\"artifact_sha256\":");}
+    else{query_ascii(sink,"{\"kind\":\"coff_source_ranges\",\"artifact_sha256\":");}
+    array<u8,32> digest;
+    sha256(input.artifact.data,input.artifact.length,address_of(digest[0]));
+    json_hex(sink,EncodedBytes(address_of(digest[0]),32u64));
+    if(range.source==0){
+        query_ascii(sink,",\"bitness\":64,\"address_basis\":\"section_relative\",\"header_bytes\":");
+        json_hex(sink,query_slice(input.artifact,0u64,20u64));
+        query_ascii(sink,",\"symbol_table_file_offset_bytes\":");decimal(sink,input.symbols_offset);
+        query_ascii(sink,",\"string_table_file_offset_bytes\":");decimal(sink,address_bits(input.strings.data)-address_bits(input.artifact.data));
+        query_ascii(sink,",\"string_table_bytes\":");json_hex(sink,input.strings);
+    }else{
+        query_ascii(sink,",\"address_basis\":\"section_relative\",\"range_unit\":\"byte\",\"range_kind\":\"half_open\",\"start_byte\":");
+        decimal(sink,range.start);query_ascii(sink,",\"end_byte\":");decimal(sink,range.end);
+    }
+    query_ascii(sink,",\"selection\":");query_selection(sink,target,selected);
+    if(range.source==0){
+        query_ascii(sink,",\"symbol_record_count\":");decimal(sink,input.symbol_count);
+        query_ascii(sink,",\"symbols\":[");
+        if(!query_symbols(input,sink)){return CoffReportResult(CoffReportStatus::Typed,CoffMaterialStatus::Ready);}
+        query_ascii(sink,"],\"function_tables\":[");
+        sink.append(sink.context,input.records.data,input.records.length);
+        query_ascii(sink,"]");
+    }
+    query_ascii(sink,",\"sections\":[");
+    bool first=true;
+    u64 index=0u64;
+    while(index<input.physical.count){
+        let row=input.physical.section(input.physical.context,index);
+        bool include=selected.number==0u64 ? (row.flags&32u64)!=0u64 : index+1u64==selected.number;
+        if(range.source==0||include){
+            if(!first){query_ascii(sink,",");}
+            let result=query_section(input,sink,range,index,row,include);
+            if(result.status!=CoffReportStatus::Ready){return result;}
+            first=false;
+        }
+        index+=1u64;
+    }
+    query_ascii(sink,"]");
+    if(range.source==0&&input.material!=0){query_ascii(sink,",\"code_observations\":\"matched\"");}
+    query_ascii(sink,"}");
+    return CoffReportResult(CoffReportStatus::Ready,CoffMaterialStatus::Ready);
+}

@@ -6,12 +6,16 @@ use iced_x86::{
 use std::{ffi::c_void, fmt, fmt::Write, ptr, slice, str};
 
 #[repr(C)]
-pub(in crate::native) struct Sink {
+pub(crate) struct Sink {
     context: *mut c_void,
     append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 }
 
 impl Sink {
+    pub(crate) fn borrowed(context: *mut c_void, append: unsafe extern "C" fn(*mut c_void, *const u8, usize)) -> Self {
+        Self { context, append }
+    }
+
     pub(in crate::native) fn string(output: &mut String) -> Self {
         Self { context: ptr::from_mut(output).cast(), append: append_string }
     }
@@ -201,7 +205,7 @@ struct Row<'a> {
     names: &'a mut [String; 4],
 }
 
-pub(in crate::native) fn emit(raw: &[u8], ip: u64, sink: Sink) -> Result<(), DecodeError> {
+pub(crate) fn emit(raw: &[u8], ip: u64, sink: Sink) -> Result<(), DecodeError> {
     let mut stream = Stream {
         raw,
         decoder: Decoder::with_ip(64, raw, ip, DecoderOptions::NONE),
