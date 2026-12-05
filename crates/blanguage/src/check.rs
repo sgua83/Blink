@@ -8,7 +8,8 @@ mod address;
 mod array;
 mod collective;
 mod bounds;
-pub(crate) use bounds::{Proof, clear_ordered_tree};
+pub(crate) use bounds::{Proof, RequiredCache, clear_ordered_tree};
+pub(crate) use view_contracts::PreparedViewEffects;
 use external::callback;
 #[path = "check/constant/model.rs"]
 mod constant;

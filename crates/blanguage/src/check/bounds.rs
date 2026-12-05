@@ -2,6 +2,7 @@
 mod condition_graph;
 mod device_graph;
 pub(super) use condition_graph::native_equivalent;
+pub(crate) use condition_graph::RequiredCache;
 mod selection_proof;
 mod fact_fields;
 use fact_fields::map_domain;
@@ -3400,11 +3401,15 @@ pub(super) fn proof_scope(path: &Clause, env: &BTreeMap<String, Binding>) -> imp
     apply_proof_scope(path.required_in(&environment))
 }
 
-pub(super) fn proof_scope_with_worker(
-    path: &Clause, worker: &crate::compiler::Worker,
+pub(super) async fn memory_proof_scope(
+    path: &Clause, device: Option<&crate::compiler::GraphDevice>,
 ) -> std::io::Result<impl Fn(&Ty, Proof) -> Proof + use<>> {
     let environment = Facts::new();
-    let scope = condition_graph::required_with_worker(path, &environment, worker)?;
+    let scope = if let Some(device) = device {
+        condition_graph::required_on_device(path, &environment, device).await?
+    } else {
+        condition_graph::required(path, &environment)
+    };
     Ok(apply_proof_scope(scope))
 }
 

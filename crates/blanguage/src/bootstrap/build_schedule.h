@@ -14,6 +14,7 @@ enum BuildWork : u64 {
     ModuleContractRecord=10u64;
     ModuleCode=11u64;
     ModuleView=12u64;
+    ModuleViewFunction=13u64;
 };
 
 struct BuildNode { u64 source; BuildWork work; u64 detail; u64 binding; };
@@ -31,7 +32,7 @@ struct WorkState {
  address contracts;
  u64 in_flight;
 };
-enum WorkCompletion : u64 { Failed=0u64; Complete=1u64; BindModule=2u64; PublishDeclarations=3u64; PublishInstanceInputs=4u64; PrepareEmission=5u64; PrepareViews=6u64; };
+enum WorkCompletion : u64 { Failed=0u64; Complete=1u64; BindModule=2u64; PublishDeclarations=3u64; PublishInstanceInputs=4u64; PrepareEmission=5u64; PrepareViews=6u64; Resume=7u64; PrepareViewFunctions=8u64; };
 struct WorkDependency { u64 producer; u64 consumer; };
 struct WorkResult { WorkCompletion completion; u64 checks; u64 children; address dependencies; u64 dependency_count; };
 struct WorkHost {

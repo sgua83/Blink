@@ -219,6 +219,7 @@ bool register_children(address queue,u64 contract,BuildNode parent,WorkResult re
     BuildWork secondary=emission ? BuildWork::ModuleCode : BuildWork::ModuleBinding;
     if (result.completion==WorkCompletion::PublishInstanceInputs) { secondary=BuildWork::ModuleInstance; }
     if (result.completion==WorkCompletion::PrepareViews) { secondary=BuildWork::ModuleView; }
+    if (result.completion==WorkCompletion::PrepareViewFunctions) { secondary=BuildWork::ModuleViewFunction; }
     let count=result.checks+result.children;
     let first=unsafe_position<WorkQueue>(queue).jobs;
     let end=first+count;
@@ -264,11 +265,13 @@ void finish_work_step(address owner,address queue,u64 index,BuildNode node,WorkR
         unsafe_position<WorkQueue>(queue).unfinished-=1u64;
     } else {
         let contracts=unsafe_position<WorkState>(owner).contracts;
-        if (result.checks+result.children!=0u64 && !register_children(queue,word(contracts,node.source),node,result)) {
+        let join=result.completion==WorkCompletion::PrepareViewFunctions ? index : word(contracts,node.source);
+        if (result.checks+result.children!=0u64 && !register_children(queue,join,node,result)) {
             host.system_error(error,8);
             retain_failure(owner,node.source+1u64,0u64,error,host);
         }
         if (result.completion==WorkCompletion::BindModule || result.completion==WorkCompletion::PrepareViews
+            || result.completion==WorkCompletion::PrepareViewFunctions
             || (result.completion==WorkCompletion::PrepareEmission && result.checks!=0u64)) { return; }
         let publication=node.work==BuildWork::ModuleContractRecord ? word(contracts,node.source) : NO_UNIT;
         finish_build_node(queue,index,publication);
@@ -289,9 +292,18 @@ extern "C" void publish_work(address owner,u64 index,WorkResult result,address e
     let lock=address_of(unsafe_position<WorkState>(owner).lock);
     let queue=unsafe_position<WorkState>(owner).queue;
     AcquireSRWLockExclusive(lock);
-    let node=unsafe_position<BuildRow>(build_row(queue,index)).node;
     let was_empty=unsafe_position<WorkQueue>(queue).ready_count==0u64;
-    finish_work_step(owner,queue,index,node,result,error,host);
+    if (result.completion==WorkCompletion::Resume) {
+        // The producer finished the wait. The original row still owes its result.
+        if (work_pending(owner)) {
+            let rows=unsafe_position<WorkQueue>(queue).rows;
+            let ready=unsafe_position<WorkQueue>(queue).ready;
+            push_ready(rows,ready,unsafe_position<WorkQueue>(queue).ready_count,index);
+        }
+    } else {
+        let node=unsafe_position<BuildRow>(build_row(queue,index)).node;
+        finish_work_step(owner,queue,index,node,result,error,host);
+    }
     unsafe_position<WorkState>(owner).in_flight-=1u64;
     notify_work(owner,was_empty);
     ReleaseSRWLockExclusive(lock);

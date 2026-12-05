@@ -1,8 +1,11 @@
 //! Work handed from a compiler query to its selected device executor.
 use super::{Compiler, Worker};
 use std::{
+    future::Future,
     io,
-    sync::{Arc, mpsc},
+    pin::Pin,
+    sync::{Arc, Mutex, mpsc},
+    task::{Context, Poll, Wake, Waker},
 };
 
 #[doc(hidden)]
@@ -48,58 +51,70 @@ pub enum GraphAnswer {
 
 pub type GraphResult = Result<GraphAnswer, String>;
 
+#[derive(Default)]
+struct ReplyState {
+    result: Option<GraphResult>,
+    wake: Option<Waker>,
+}
+
 #[doc(hidden)]
 pub struct GraphReply {
-    output: usize,
-    sender: Option<mpsc::Sender<(usize, GraphResult)>>,
+    pending: Option<Arc<Mutex<ReplyState>>>,
 }
 
 impl GraphReply {
     pub fn finish(mut self, result: GraphResult) {
-        let _ = self.sender.take().unwrap().send((self.output, result));
+        let pending = self.pending.take().unwrap();
+        let wake = {
+            let mut pending = pending.lock().unwrap();
+            pending.result = Some(result);
+            pending.wake.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
     }
 }
 
 impl Drop for GraphReply {
     fn drop(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send((
-                self.output,
-                Err("compiler device abandoned an accepted reply".into()),
-            ));
+        if let Some(pending) = self.pending.take() {
+            let wake = {
+                let mut pending = pending.lock().unwrap();
+                pending.result = Some(Err("compiler device abandoned an accepted reply".into()));
+                pending.wake.take()
+            };
+            if let Some(wake) = wake {
+                wake.wake();
+            }
         }
     }
 }
 
 type Submit = dyn Fn(GraphWork, Vec<GraphReply>) + Send + Sync;
-pub(super) struct Device(Box<Submit>);
+pub(crate) struct Device(Box<Submit>);
 
-pub(crate) struct GraphBatch<'a> {
-    device: &'a Device,
-    sender: mpsc::Sender<(usize, GraphResult)>,
-    receiver: mpsc::Receiver<(usize, GraphResult)>,
+struct PendingReply(Arc<Mutex<ReplyState>>);
+
+impl Future for PendingReply {
+    type Output = GraphResult;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(result) = pending.result.take() {
+            Poll::Ready(result)
+        } else {
+            pending.wake = Some(context.waker().clone());
+            Poll::Pending
+        }
+    }
 }
 
-impl GraphBatch<'_> {
-    pub(crate) fn submit(&self, outputs: impl IntoIterator<Item = usize>, work: GraphWork) {
-        let replies = outputs
-            .into_iter()
-            .map(|output| GraphReply {
-                output,
-                sender: Some(self.sender.clone()),
-            })
-            .collect();
-        (self.device.0)(work, replies);
-    }
-
-    pub(crate) fn next(&self, worker: &Worker) -> io::Result<(usize, GraphResult)> {
-        match self.receiver.try_recv() {
-            Ok(reply) => Ok(reply),
-            Err(mpsc::TryRecvError::Empty) => worker
-                .wait_for_work(|| self.receiver.recv())?
-                .map_err(io::Error::other),
-            Err(error) => Err(io::Error::other(error)),
-        }
+impl Device {
+    pub(crate) async fn evaluate(&self, work: GraphWork) -> GraphResult {
+        let pending = Arc::new(Mutex::new(ReplyState::default()));
+        (self.0)(work, vec![GraphReply { pending: Some(pending.clone()) }]);
+        PendingReply(pending).await
     }
 }
 
@@ -118,16 +133,31 @@ impl Compiler {
         self.device = Some(Arc::new(Device(Box::new(submit))));
         self
     }
+
+    pub(crate) fn graph_device(&self) -> Option<Arc<Device>> {
+        self.device.clone()
+    }
 }
 
 impl Worker {
-    pub(crate) fn graph_batch(&self) -> Option<GraphBatch<'_>> {
-        let device = self.compiler().device.as_deref()?;
-        let (sender, receiver) = mpsc::channel();
-        Some(GraphBatch {
-            device,
-            sender,
-            receiver,
-        })
+    pub(crate) fn wait_for_device<T>(&self, operation: impl Future<Output = T>) -> io::Result<T> {
+        struct ReplyReady(mpsc::SyncSender<()>);
+
+        impl Wake for ReplyReady {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
+            }
+        }
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let wake = Waker::from(Arc::new(ReplyReady(sender)));
+        let mut context = Context::from_waker(&wake);
+        let mut operation = std::pin::pin!(operation);
+        loop {
+            match operation.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return Ok(result),
+                Poll::Pending => self.wait_for_work(|| receiver.recv())?.map_err(io::Error::other)?,
+            }
+        }
     }
 }

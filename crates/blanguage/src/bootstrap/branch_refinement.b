@@ -55,8 +55,7 @@ extern "C" void refine_branch_bindings(BranchInputs input, BranchBindingHost hos
     let empty = OrderedTree(address(), 0u64, 0u64, 0u64);
     RequiredResult required = RequiredResult(empty, empty);
     let original = unsafe_position<address>(input.path);
-    let device = RequiredDeviceHost(address(), cfn<RequiredDeviceOutcome,address,RequiredDeviceRound,address>());
-    if (clause_required_result(input.cache, input.path, input.environment, address_of(required), device)
+    if (clause_required_result(input.cache, input.path, input.environment, address_of(required))
         != RequiredAnswer::Possible) {
         return;
     }

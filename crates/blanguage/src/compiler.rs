@@ -191,7 +191,7 @@ mod device_work;
 #[doc(hidden)]
 pub use device_work::{GraphAnswer, GraphReply, GraphResult, GraphWork};
 #[cfg(feature = "compiler")]
-pub(crate) use device_work::GraphBatch;
+pub(crate) use device_work::Device as GraphDevice;
 
 #[derive(Clone)]
 pub struct Compiler {

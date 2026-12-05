@@ -391,7 +391,7 @@ pub(super) fn equivalent(left: &Clause, right: &Clause) -> bool {
 
 #[repr(C)]
 #[derive(Default)]
-struct RequiredCache {
+pub(crate) struct RequiredCache {
     records: Slot,
     root: usize,
     count: usize,
@@ -406,6 +406,28 @@ impl Drop for RequiredCache {
 
 thread_local! {
     static REQUIRED_CACHE: RefCell<Option<RequiredCache>> = const { RefCell::new(None) };
+}
+
+// Each queued function owns one B cache, installed only while it runs on a CPU worker.
+unsafe impl Send for RequiredCache {}
+
+impl RequiredCache {
+    pub(crate) fn new() -> Self { Self::default() }
+
+    pub(crate) fn with<T>(&mut self, execute: impl FnOnce() -> T) -> T {
+        struct Scope<'a> {
+            owner: &'a mut RequiredCache,
+            previous: Option<RequiredCache>,
+        }
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                *self.owner = REQUIRED_CACHE.replace(self.previous.take()).unwrap();
+            }
+        }
+        let previous = REQUIRED_CACHE.replace(Some(std::mem::take(self)));
+        let _scope = Scope { owner: self, previous };
+        execute()
+    }
 }
 
 pub(super) fn required_scope() -> impl Drop {
@@ -434,31 +456,46 @@ struct RequiredDeviceRound<'a> {
 }
 
 #[repr(u32)]
+enum CacheHit {
+    Miss,
+    Impossible,
+    Possible,
+}
+
+#[repr(u32)]
 enum DeviceOutcome {
     Host,
     Impossible,
     Facts,
-    Failed,
 }
 
-type DeviceRun = unsafe extern "C" fn(Slot, RequiredDeviceRound<'_>, &mut Facts) -> DeviceOutcome;
-
-#[repr(C)]
-struct DeviceHost {
-    context: Slot,
-    run: Option<DeviceRun>,
+#[repr(u32)]
+enum ClosureResult {
+    Impossible,
+    Fixed,
+    Continue,
 }
-
-const CPU_REQUIRED: DeviceHost = DeviceHost { context: ptr::null_mut(), run: None };
 
 unsafe extern "C" {
     #[link_name = "bootstrap.clause_storage::required_cache_clear"]
     fn clear_required_cache(cache: &mut RequiredCache);
+    #[link_name = "bootstrap.clause_storage::required_cache_lookup"]
+    fn lookup_required_cache(cache: Slot, source: Slot, environment: &Facts, output: *mut super::RequiredFacts) -> CacheHit;
+    #[link_name = "bootstrap.clause_storage::required_cache_store"]
+    fn store_required_cache(cache: Slot, source: Slot, environment: &Facts, value: *const super::RequiredFacts, keep: u32);
     #[link_name = "bootstrap.condition_required_evaluate::clause_required_result"]
     fn clause_required_result(cache: Slot, source: &Clause, environment: &Facts,
-        output: *mut super::RequiredFacts, device: DeviceHost) -> u32;
+        output: *mut super::RequiredFacts) -> u32;
     #[link_name = "bootstrap.condition_required_evaluate::numbered_clause_possible"]
     fn numbered_clause_possible(cache: Slot, source: &Clause, query: Slot, root: usize) -> u32;
+    #[link_name = "bootstrap.condition_required_evaluate::open_required_device_clause"]
+    fn open_device_clause(source: &Clause, environment: &Facts, facts: &mut Facts, roots: &mut super::EqualityRoots) -> Slot;
+    #[link_name = "bootstrap.condition_required_evaluate::required_device_clause_round"]
+    fn device_round(owner: Slot, output: *mut RequiredDeviceRound<'_>) -> bool;
+    #[link_name = "bootstrap.condition_required_evaluate::advance_required_device_clause"]
+    fn advance_device_clause(owner: Slot, outcome: DeviceOutcome, facts: *mut Facts) -> ClosureResult;
+    #[link_name = "bootstrap.condition_required_evaluate::close_required_device_clause"]
+    fn close_device_clause(owner: Slot);
     #[link_name = "bootstrap.condition_required::required_create"]
     fn create_required(nodes: super::codec::ConditionNodes) -> Slot;
     #[link_name = "bootstrap.condition_required::required_drop"]
@@ -466,72 +503,107 @@ unsafe extern "C" {
 }
 
 pub(super) fn required(source: &Clause, environment: &Facts) -> Option<super::RequiredFacts> {
-    required_with_device(source, environment, CPU_REQUIRED)
-}
-
-fn required_with_device(
-    source: &Clause, environment: &Facts, device: DeviceHost,
-) -> Option<super::RequiredFacts> {
     let mut output = MaybeUninit::uninit();
     let found = with_required_cache(|cache| unsafe {
-        clause_required_result(cache, source, environment, output.as_mut_ptr(), device) == 1
+        clause_required_result(cache, source, environment, output.as_mut_ptr()) == 1
     });
     found.then(|| unsafe { output.assume_init() })
 }
 
-pub(super) fn required_with_worker(
-    source: &Clause, environment: &Facts, worker: &crate::compiler::Worker,
-) -> std::io::Result<Option<super::RequiredFacts>> {
-    use super::device_graph::{PreparedRequired, prepare_required};
-    use crate::compiler::{GraphAnswer, GraphBatch};
+struct DeviceClause(std::ptr::NonNull<std::ffi::c_void>);
 
-    let Some(batch) = worker.graph_batch() else {
-        return Ok(required(source, environment));
-    };
+// Its query and closure are owned by one pinned function job. The job's
+// borrowed input and boxed output stay alive across each device completion.
+unsafe impl Send for DeviceClause {}
 
-    struct Execution<'a> {
-        worker: &'a crate::compiler::Worker,
-        batch: GraphBatch<'a>,
-        failure: Option<std::io::Error>,
+impl Drop for DeviceClause {
+    fn drop(&mut self) {
+        unsafe { close_device_clause(self.0.as_ptr()) }
     }
+}
 
-    unsafe extern "C" fn execute(context: Slot, request: RequiredDeviceRound<'_>, output: &mut Facts) -> DeviceOutcome {
-        let state = unsafe { &mut *context.cast::<Execution<'_>>() };
-        let result = (|| {
-            let PreparedRequired::Device(work, mapping) = prepare_required(
-                request.nodes, request.root, request.environment, request.roots, request.records,
-            )? else { return Ok(DeviceOutcome::Host); };
-            state.batch.submit([request.root], work);
-            let (_, reply) = state.batch.next(state.worker)?;
-            match reply.map_err(std::io::Error::other)? {
-                GraphAnswer::Evaluated(Some(rows)) => {
-                    mapping.restore(rows, output).map_err(std::io::Error::other)?;
-                    Ok(DeviceOutcome::Facts)
-                }
-                GraphAnswer::Evaluated(None) => Ok(DeviceOutcome::Impossible),
-                GraphAnswer::NotAdmitted => Ok(DeviceOutcome::Host),
-            }
-        })();
-        match result {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                state.failure = Some(error);
-                DeviceOutcome::Failed
-            }
+impl DeviceClause {
+    fn prepare(&mut self) -> std::io::Result<Option<(crate::compiler::GraphWork, super::device_graph::GraphMap)>> {
+        use super::device_graph::{PreparedRequired, prepare_required};
+
+        let mut round = MaybeUninit::uninit();
+        if !unsafe { device_round(self.0.as_ptr(), round.as_mut_ptr()) } {
+            return Ok(None);
+        }
+        let round = unsafe { round.assume_init() };
+        match prepare_required(round.nodes, round.root, round.environment, round.roots, round.records)? {
+            PreparedRequired::Host => Ok(None),
+            PreparedRequired::Device(work, mapping) => Ok(Some((work, mapping))),
         }
     }
+}
 
-    let mut execution = Execution { worker, batch, failure: None };
-    let result = required_with_device(source, environment, DeviceHost {
-        context: ptr::from_mut(&mut execution).cast(),
-        run: Some(execute),
+pub(super) async fn required_on_device(
+    source: &Clause, environment: &Facts, device: &crate::compiler::GraphDevice,
+) -> std::io::Result<Option<super::RequiredFacts>> {
+    let mut cached = MaybeUninit::uninit();
+    let hit = with_required_cache(|cache| {
+        if cache.is_null() {
+            CacheHit::Miss
+        } else {
+            unsafe { lookup_required_cache(cache, source.raw(), environment, cached.as_mut_ptr()) }
+        }
     });
-    execution.failure.map_or(Ok(result), Err)
+    match hit {
+        CacheHit::Possible => return Ok(Some(unsafe { cached.assume_init() })),
+        CacheHit::Impossible => return Ok(None),
+        CacheHit::Miss => {}
+    }
+
+    let result = solve_on_device(source, environment, device).await?;
+    with_required_cache(|cache| {
+        if !cache.is_null() {
+            let value = result.as_ref().map_or(ptr::null(), ptr::from_ref);
+            unsafe { store_required_cache(cache, source.raw(), environment, value, 1) };
+        }
+    });
+    Ok(result)
+}
+
+async fn solve_on_device(
+    source: &Clause, environment: &Facts, device: &crate::compiler::GraphDevice,
+) -> std::io::Result<Option<super::RequiredFacts>> {
+    use crate::compiler::GraphAnswer;
+
+    let mut result = Box::new(super::RequiredFacts { facts: Facts::new(), roots: super::EqualityRoots::new() });
+    let Some(owner) = std::ptr::NonNull::new(unsafe {
+        open_device_clause(source, environment, &mut result.facts, &mut result.roots)
+    }) else { return Ok(None); };
+    let mut clause = DeviceClause(owner);
+    loop {
+        let mut facts = Facts::new();
+        let outcome = if let Some((work, mapping)) = clause.prepare()? {
+            match device.evaluate(work).await.map_err(std::io::Error::other)? {
+                GraphAnswer::Evaluated(Some(rows)) => {
+                    mapping.restore(rows, &mut facts).map_err(std::io::Error::other)?;
+                    DeviceOutcome::Facts
+                }
+                GraphAnswer::Evaluated(None) => DeviceOutcome::Impossible,
+                GraphAnswer::NotAdmitted => DeviceOutcome::Host,
+            }
+        } else {
+            DeviceOutcome::Host
+        };
+        let additions = if matches!(outcome, DeviceOutcome::Facts) { &mut facts } else { ptr::null_mut() };
+        match unsafe { advance_device_clause(clause.0.as_ptr(), outcome, additions) } {
+            ClosureResult::Impossible => break Ok(None),
+            ClosureResult::Fixed => {
+                drop(clause);
+                break Ok(Some(*result));
+            }
+            ClosureResult::Continue => {}
+        }
+    }
 }
 
 pub(super) fn possible(source: &Clause, environment: &Facts, shared: bool) -> bool {
     let evaluate = |cache| unsafe {
-        clause_required_result(cache, source, environment, ptr::null_mut(), CPU_REQUIRED) == 1
+        clause_required_result(cache, source, environment, ptr::null_mut()) == 1
     };
     if shared { with_required_cache(evaluate) } else { evaluate(ptr::null_mut()) }
 }

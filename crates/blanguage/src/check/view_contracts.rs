@@ -907,8 +907,8 @@ impl Function {
     }
 }
 #[derive(Clone,Default,PartialEq,Eq)]
-struct State<'a> {
-    name: &'a str,
+struct State {
+    name: Arc<str>,
     loops: Option<Arc<relation::Graph>>,
     entries: Option<BTreeMap<ValueIdentity, Borrow>>,
     interface: Interface,
@@ -918,24 +918,24 @@ struct LoopScope<'a> {
     name: &'a str,
     loops: Option<&'a Arc<relation::Graph>>,
 }
-impl State<'_> {
+impl State {
     fn loop_scope(&self) -> LoopScope<'_> {
-        LoopScope { name: self.name, loops: self.loops.as_ref() }
+        LoopScope { name: &self.name, loops: self.loops.as_ref() }
     }
 }
-type StorageObserver<'a> = dyn Fn(&str, crate::compiler::BorrowSolveStorage) + Sync + 'a;
+pub(super) type StorageObserver = dyn Fn(&str, crate::compiler::BorrowSolveStorage) + Send + Sync;
 
-struct States<'a> {
-    functions: BTreeMap<String, State<'a>>,
-    observe: Option<&'a StorageObserver<'a>>,
+struct States {
+    functions: BTreeMap<String, State>,
+    observe: Option<Arc<StorageObserver>>,
 }
 
-impl<'a> std::ops::Deref for States<'a> {
-    type Target = BTreeMap<String, State<'a>>;
+impl std::ops::Deref for States {
+    type Target = BTreeMap<String, State>;
     fn deref(&self) -> &Self::Target { &self.functions }
 }
 
-impl std::ops::DerefMut for States<'_> {
+impl std::ops::DerefMut for States {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.functions }
 }
 
@@ -1291,7 +1291,7 @@ impl LoopBindings<'_> {
 }
 
 struct BorrowEvaluation<'a>{
-    function:&'a Function,state:LoopScope<'a>,known:&'a States<'a>,expand_loops:bool,deferred_reads:bool,
+    function:&'a Function,state:LoopScope<'a>,known:&'a States,expand_loops:bool,deferred_reads:bool,
     loop_bindings: Option<&'a LoopBindings<'a>>,
     values: BTreeMap<(LoopSources, EvaluationInput), Borrow>,
     stored: Option<Arc<StoredLocations>>,
@@ -2718,8 +2718,8 @@ fn converge(
         let changed = crate::parallel::try_map(worker, ready, Clone::clone, |worker, name| {
             let function = functions[name];
             let state = &known[name];
-            let loops = relation::Graph::loops(&loop_inputs[name], function, state.name, known);
-            let scope = LoopScope { name: state.name, loops: loops.as_ref() };
+            let loops = relation::Graph::loops(&loop_inputs[name], function, &state.name, known);
+            let scope = LoopScope { name: &state.name, loops: loops.as_ref() };
             let recursive = relation::Graph::recursive_inputs(name, function, scope, known);
             let entry_bindings = recursive.as_ref().and_then(|inputs| inputs.forwarding.as_ref());
             let mut evaluation=BorrowEvaluation{function,state:scope,known,expand_loops:true,deferred_reads:false,loop_bindings:None,values:BTreeMap::new(),stored: None, exit_writes: None,stored_paths:Default::default()};
@@ -2873,27 +2873,76 @@ pub(super) struct SolvedFunction {
 pub(super) fn solve_views(
     worker: &crate::compiler::Worker,
     functions: &BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
-    owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<&StorageObserver<'_>>,
+    owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<Arc<StorageObserver>>,
 ) -> Result<Vec<(String, SolvedFunction)>> {
-    let Solved { mut states, memory, mut values } = solve(worker, functions, closed, owns_input, observe)?;
-    Ok(memory.into_iter().map(|(name, memory)| {
-        let mut interface = states.remove(&name).unwrap().interface;
-        let mut values = values.remove(&name);
-        if let Some(values) = values.as_mut() {
-            let parameters = &functions[&name].parameters;
-            for proof in values.values_mut() {
-                *proof = proof.output_bound(parameters);
-            }
-            for borrow in interface.outputs.values_mut() {
-                *borrow = borrow.substitute_values(values);
-            }
-            interface.access = interface.access.iter().map(|access| access.substitute_values(values)).collect();
-            for initialization in &mut interface.initialization {
-                *initialization = initialization.substitute_values(values);
-            }
+    let solved = solve(worker, functions, closed, owns_input, observe)?;
+    Ok(publish_solved(functions, solved))
+}
+
+fn publish_function(
+    function: &Function, mut interface: Interface, memory: MemoryEffects, mut values: Option<ScalarValues>,
+) -> SolvedFunction {
+    if let Some(values) = values.as_mut() {
+        for proof in values.values_mut() {
+            *proof = proof.output_bound(&function.parameters);
         }
-        (name, SolvedFunction { interface, memory, values })
-    }).collect())
+        for borrow in interface.outputs.values_mut() {
+            *borrow = borrow.substitute_values(values);
+        }
+        interface.access = interface.access.iter().map(|access| access.substitute_values(values)).collect();
+        for initialization in &mut interface.initialization {
+            *initialization = initialization.substitute_values(values);
+        }
+    }
+    SolvedFunction { interface, memory, values }
+}
+
+fn publish_solved(functions: &BTreeMap<String, &Function>, solved: Solved) -> Vec<(String, SolvedFunction)> {
+    let Solved { mut states, memory, mut values } = solved;
+    memory.into_iter().map(|(name, memory)| {
+        let interface = states.remove(&name).unwrap().interface;
+        let result = publish_function(functions[&name], interface, memory, values.remove(&name));
+        (name, result)
+    }).collect()
+}
+
+pub(super) struct PreparedViews(States);
+
+pub(crate) struct PreparedViewEffects(Result<(MemoryEffects, Option<ScalarValues>)>);
+
+impl PreparedViews {
+    pub(super) fn new(
+        worker: &crate::compiler::Worker,
+        functions: &BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
+        owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<Arc<StorageObserver>>,
+    ) -> Result<Self> {
+        solve_interfaces(worker, functions, closed, owns_input, observe).map(Self)
+    }
+
+    pub(super) fn finish(
+        &self, worker: &crate::compiler::Worker, name: &str, function: &Function,
+    ) -> Result<SolvedFunction> {
+        let state = &self.0[name];
+        let (memory, values) = finish_function(worker, function, state, &self.0)?;
+        Ok(publish_function(function, state.interface.clone(), memory, values))
+    }
+
+    pub(super) async fn prepare_on_device(
+        &self, device: &crate::compiler::GraphDevice,
+        name: &str, function: &Function,
+    ) -> PreparedViewEffects {
+        let state = &self.0[name];
+        PreparedViewEffects(finish_memory_effects(function, state, &self.0, Some(device)).await)
+    }
+
+    pub(super) fn finish_prepared(
+        &self, worker: &crate::compiler::Worker, name: &str, function: &Function,
+        effects: PreparedViewEffects,
+    ) -> Result<SolvedFunction> {
+        let state = &self.0[name];
+        let (memory, values) = finish_function_uses(worker, function, state, &self.0, effects.0?)?;
+        Ok(publish_function(function, state.interface.clone(), memory, values))
+    }
 }
 
 pub(super) fn solve_range_memory<'a>(
@@ -2920,8 +2969,8 @@ pub(super) fn solve_range_memory<'a>(
     }).map_err(|error| borrow_worker_error(ranges.map(|(_, function)| function), error))
 }
 
-struct Solved<'a> {
-    states: BTreeMap<String, State<'a>>,
+struct Solved {
+    states: BTreeMap<String, State>,
     memory: BTreeMap<String, MemoryEffects>,
     values: BTreeMap<String, ScalarValues>,
 }
@@ -3033,11 +3082,11 @@ fn memory_use_effect(
     effect
 }
 
-fn solve<'a>(
+fn solve_interfaces(
     worker: &crate::compiler::Worker,
-    functions: &'a BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
-    owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<&'a StorageObserver<'a>>,
-) -> Result<Solved<'a>> {
+    functions: &BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
+    owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<Arc<StorageObserver>>,
+) -> Result<States> {
     let calls = ContractCalls::new(functions);
     let loop_inputs = used_loops(functions, &closed);
     let mut known = States {
@@ -3045,7 +3094,7 @@ fn solve<'a>(
         observe,
     };
     for(name,function)in functions{known.insert(name.clone(),State{
-        name,
+        name: Arc::from(name.as_str()),
         loops: None,
         entries:None,
         interface:Interface{outputs:function.outputs.keys().map(|output|(output.clone(),Borrow::default())).collect(),access:BTreeSet::new(),initialization:Vec::new()},
@@ -3055,6 +3104,15 @@ fn solve<'a>(
     if !unknown.is_empty(){converge(worker, functions, &mut known, &calls, &loop_inputs, &unknown)?;}
     converge_initializations(worker, functions, &mut known, &calls)?;
     converge_access(worker, functions, &mut known, &calls, &owns_input)?;
+    Ok(known)
+}
+
+fn solve(
+    worker: &crate::compiler::Worker,
+    functions: &BTreeMap<String, &Function>, closed: BTreeMap<String, Interface>,
+    owns_input: impl Fn(&str, ValueIdentity) -> bool + Sync, observe: Option<Arc<StorageObserver>>,
+) -> Result<Solved> {
+    let known = solve_interfaces(worker, functions, closed, owns_input, observe)?;
     let results = crate::parallel::try_map(worker, functions, Clone::clone,
         |worker, (name, function)| finish_function(worker, function, &known[name], &known),
     ).map_err(|error| borrow_worker_error(functions.values().copied(), error))?;
@@ -3089,7 +3147,7 @@ struct ExitContents {
 type ReturnedWrites = Vec<ExitContents>;
 
 fn prepare_returned_writes(
-    worker: &crate::compiler::Worker, function: &Function, state: &State, known: &States<'_>,
+    worker: &crate::compiler::Worker, function: &Function, state: &State, known: &States,
     paths: &CallWritePaths,
 ) -> Result<Option<ReturnedWrites>> {
     let Some(latest) = function.latest_shared_stored_return() else { return Ok(None); };
@@ -3123,10 +3181,10 @@ fn prepare_returned_writes(
     Ok(Some(writes))
 }
 
-fn finish_function(
-    worker: &crate::compiler::Worker, function: &Function, state: &State<'_>, known: &States<'_>,
+async fn finish_memory_effects(
+    function: &Function, state: &State, known: &States,
+    device: Option<&crate::compiler::GraphDevice>,
 ) -> Result<(MemoryEffects, Option<ScalarValues>)> {
-    let _required_scope = bounds::required_scope();
     let mut evaluation = BorrowEvaluation {
         function, state: state.loop_scope(), known, expand_loops: true, deferred_reads: false,
         loop_bindings: None, values: BTreeMap::new(), stored: None, exit_writes: None, stored_paths: Default::default(),
@@ -3166,7 +3224,7 @@ fn finish_function(
                     memory_use_effect(&mut evaluation, usages, &resolved, &mut consumer, || (*path).clone())
                 };
                 let scope = if snapshots.is_some() && !effect.has_external_write() {
-                    Some(bounds::proof_scope_with_worker(&path, worker)
+                    Some(bounds::memory_proof_scope(&path, device).await
                         .map_err(|error| crate::compiler::diagnostic(&usage.source.path, error))?)
                 } else {
                     None
@@ -3224,6 +3282,31 @@ fn finish_function(
         }
     }
     let resolved = function.pending_values().then_some(resolved);
+    Ok((effects, resolved))
+}
+
+fn finish_function(
+    worker: &crate::compiler::Worker, function: &Function, state: &State, known: &States,
+) -> Result<(MemoryEffects, Option<ScalarValues>)> {
+    use std::{future::Future, task::{Context, Poll, Waker}};
+    let _required_scope = bounds::required_scope();
+    let device = worker.compiler().graph_device();
+    let memory = finish_memory_effects(function, state, known, device.as_deref());
+    let effects = if device.is_some() {
+        worker.wait_for_device(memory)
+            .map_err(|error| borrow_worker_error(std::iter::once(function), crate::parallel::Error::Resource(error)))??
+    } else {
+        let mut memory = std::pin::pin!(memory);
+        let Poll::Ready(effects) = memory.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { unreachable!() };
+        effects?
+    };
+    finish_function_uses(worker, function, state, known, effects)
+}
+
+fn finish_function_uses(
+    worker: &crate::compiler::Worker, function: &Function, state: &State, known: &States,
+    (effects, resolved): (MemoryEffects, Option<ScalarValues>),
+) -> Result<(MemoryEffects, Option<ScalarValues>)> {
     let context = function.value_context(resolved.as_ref());
     let paths = CallWritePaths::default();
     let symbolic_paths = CallWritePaths::default();

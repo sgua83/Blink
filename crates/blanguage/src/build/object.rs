@@ -1,4 +1,5 @@
 //! 正式COFF对象的构建输入与最终产物复用；链接端不参与。
+use std::sync::Arc;
 use super::{ArtifactProduct, Publication, Result, identity, produce};
 use crate::{file_bytes::{host_path, HostFilePart, HostWriteResult}, module::{CompiledInterface, Imports},
     object::Object, source_path::{self, UnitSpan}};
@@ -364,13 +365,13 @@ impl ModuleBindings {
             Some(receipt.instances)
         })) }?;
         source.input.used = world.build_declarations.take().unwrap();
-        Ok(ModuleViews { source, views })
+        Ok(ModuleViews { source, views: Arc::new(views) })
     }
 }
 
 pub(super) struct ModuleViews {
     source: Box<ModuleSource>,
-    views: crate::check::ModuleViews,
+    views: Arc<crate::check::ModuleViews>,
 }
 
 impl ModuleViews {
@@ -382,8 +383,11 @@ impl ModuleViews {
         self.views.solve(worker, index);
     }
 
+    pub(super) fn view_jobs(&self) -> Arc<crate::check::ModuleViews> { self.views.clone() }
+
     pub(super) fn finish(self, worker: &crate::compiler::Worker) -> Result<ModuleEmission> {
         let Self { source, views } = self;
+        let views = Arc::into_inner(views).expect("all view jobs have finished");
         source.complete(worker, |world, module, _, _, interface| {
             unsafe { world.run(crate::check::finish_module_views(world, module, interface, views)) }
         })

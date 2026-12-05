@@ -1078,6 +1078,7 @@ enum BuildWork {
     ModuleContractRecord,
     ModuleCode,
     ModuleView,
+    ModuleViewFunction,
 }
 
 #[derive(Clone, Copy)]
@@ -1090,7 +1091,7 @@ struct BuildNode {
 }
 
 #[repr(u64)]
-enum WorkCompletion { Failed, Complete, BindModule, PublishDeclarations, PublishInstanceInputs, PrepareEmission, PrepareViews }
+enum WorkCompletion { Failed, Complete, BindModule, PublishDeclarations, PublishInstanceInputs, PrepareEmission, PrepareViews, Resume, PrepareViewFunctions }
 
 #[repr(C)]
 struct WorkResult {
@@ -1114,6 +1115,43 @@ const WORK_HOST: WorkHost = WorkHost {
     execute: execute_unit, move_error, drop_error, system_error,
 };
 
+type ViewFuture = std::pin::Pin<Box<dyn std::future::Future<Output = crate::check::PreparedViewEffects> + Send>>;
+
+struct DeviceViewJob {
+    future: ViewFuture,
+    cache: crate::check::RequiredCache,
+}
+
+impl DeviceViewJob {
+    fn new(
+        views: std::sync::Arc<crate::check::ModuleViews>,
+        device: std::sync::Arc<crate::compiler::GraphDevice>, group: usize, index: usize,
+    ) -> Self {
+        let future = Box::pin(async move { views.prepare_device_function(&device, group, index).await });
+        Self { future, cache: crate::check::RequiredCache::new() }
+    }
+
+    fn poll(
+        &mut self, wake: &std::task::Waker, complete: impl FnOnce(crate::check::PreparedViewEffects),
+    ) -> std::task::Poll<()> {
+        let Self { future, cache } = self;
+        cache.with(|| future.as_mut().poll(&mut std::task::Context::from_waker(wake)).map(complete))
+    }
+}
+
+struct DeviceViewWake { graph: usize, node: usize }
+
+impl std::task::Wake for DeviceViewWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        let result = WorkResult {
+            completion: WorkCompletion::Resume, checks: 0, children: 0,
+            dependencies: ptr::null(), dependency_count: 0,
+        };
+        // An accepted device reply holds this row in flight until it wakes it.
+        unsafe { publish_work(self.graph as *mut c_void, self.node, result, ptr::null_mut(), WORK_HOST) };
+    }
+}
+
 struct GraphExecution<'graph, 'source> {
     compiler: &'graph Compiler,
     prepared: &'graph [Prepared<'source>],
@@ -1122,6 +1160,9 @@ struct GraphExecution<'graph, 'source> {
     interfaces: &'source [(&'source str, &'source crate::module::Imported)],
     plan: GraphPlan<'source>,
     semaphore: *mut c_void,
+    device_views: std::sync::Mutex<std::collections::BTreeMap<
+        usize, std::sync::Arc<std::sync::Mutex<DeviceViewJob>>,
+    >>,
 }
 
 // Blink synchronizes the scheduling rows and result publication. Rust only
@@ -1153,9 +1194,11 @@ enum ModuleInput {
 enum WorkProduct {
     Published(GraphValue),
     Completed,
+    Pending,
     Bindings(usize),
     InstanceInputs(usize),
     Views(Box<object::ModuleViews>),
+    ViewFunctions(usize),
     EmissionInputs { contracts: usize, code: usize },
 }
 
@@ -1360,6 +1403,7 @@ unsafe extern "C" fn execute_unit(owner: *mut c_void, context: *const c_void, in
     outputs: *const c_void, output: *mut c_void, error: *mut c_void, semaphore: *mut c_void) {
     let graph = unsafe { &*context.cast::<GraphExecution<'_, '_>>() };
     let published = Published(outputs.cast());
+    let graph_address = owner as usize;
     let result = graph.execute(semaphore, |worker| match node.work {
         BuildWork::SourceCheck => {
             let module = published.module(graph.plan.interface(node.source));
@@ -1388,7 +1432,34 @@ unsafe extern "C" fn execute_unit(owner: *mut c_void, context: *const c_void, in
         BuildWork::ModuleView => {
             let module = published.module(graph.plan.interface(node.source));
             let Some(ModuleInput::Views(views)) = (unsafe { &*module.source.get() }) else { unreachable!() };
-            views.solve(worker, node.detail);
+            let functions = views.view_jobs().view_functions(worker, node.detail);
+            Ok(if functions == 0 { WorkProduct::Completed } else { WorkProduct::ViewFunctions(functions) })
+        }
+        BuildWork::ModuleViewFunction => {
+            let module = published.module(graph.plan.interface(node.source));
+            let Some(ModuleInput::Views(views)) = (unsafe { &*module.source.get() }) else { unreachable!() };
+            if let Some(device) = graph.compiler.graph_device() {
+                let job = {
+                    let mut active = graph.device_views.lock().unwrap();
+                    active.entry(index).or_insert_with(|| {
+                        std::sync::Arc::new(std::sync::Mutex::new(
+                            DeviceViewJob::new(views.view_jobs(), device, node.binding, node.detail),
+                        ))
+                    }).clone()
+                };
+                let wake = std::task::Waker::from(std::sync::Arc::new(DeviceViewWake {
+                    graph: graph_address, node: index,
+                }));
+                let status = job.lock().unwrap().poll(&wake, |effects| {
+                    views.view_jobs().finish_device_function(worker, node.binding, node.detail, effects);
+                });
+                if status.is_pending() {
+                    return Ok(WorkProduct::Pending);
+                }
+                graph.device_views.lock().unwrap().remove(&index);
+            } else {
+                views.view_jobs().solve_function(worker, node.binding, node.detail);
+            }
             Ok(WorkProduct::Completed)
         }
         BuildWork::ModuleContractRecord => {
@@ -1429,6 +1500,10 @@ unsafe extern "C" fn execute_unit(owner: *mut c_void, context: *const c_void, in
             result
         }
         Ok(WorkProduct::Completed) => complete,
+        Ok(WorkProduct::Pending) => return,
+        Ok(WorkProduct::ViewFunctions(count)) => WorkResult {
+            completion: WorkCompletion::PrepareViewFunctions, children: count, ..complete
+        },
         Ok(WorkProduct::Bindings(count)) => WorkResult {
             completion: WorkCompletion::BindModule, children: count, ..complete
         },
@@ -1640,6 +1715,7 @@ unsafe extern "C" fn join_graph(context: *const c_void, state: *mut c_void, work
         }
         workers_state.run(ptr::null_mut());
     });
+    graph.device_views.lock().unwrap().clear();
 }
 
 pub fn compile_graph(units: &[Unit<'_>]) -> Result<Vec<Output>> {
@@ -1713,7 +1789,7 @@ impl Compiler {
             None => (self.workers(), ptr::null_mut(), ptr::null_mut()),
         };
         let graph = GraphExecution { compiler: self, prepared: &prepared, inputs: &inputs,
-            archives: requests.archives, interfaces: requests.interfaces, plan, semaphore };
+            archives: requests.archives, interfaces: requests.interfaces, plan, semaphore, device_views: Default::default() };
         let output = GraphOutput {
             slots: outputs.as_mut_ptr().cast(), stride: size_of::<GraphValue>(), error: error.as_mut_ptr().cast(),
         };

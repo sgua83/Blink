@@ -998,16 +998,14 @@ impl Function {
 }
 
 pub(super) fn memory_events(function: &Function) -> impl Iterator<Item = (usize, Option<&Call>, &[Use])> {
-    let uses = WalkSlice::of(&function.uses);
-    let calls = WalkSlice::of(&function.calls);
     let mut cursor = MemoryEventCursor { next_use: 0, next_call: 0, call_memory: usize::MAX };
     std::iter::from_fn(move || {
         let first = cursor.next_use;
-        if first == uses.count {
+        if first == function.uses.len() {
             return None;
         }
         let call = unsafe {
-            next_memory_event(uses, calls, ptr::from_mut(&mut cursor).cast(), MemoryEventHost {
+            next_memory_event(WalkSlice::of(&function.uses), WalkSlice::of(&function.calls), ptr::from_mut(&mut cursor).cast(), MemoryEventHost {
                 usage: memory_use_facts, call: Function::memory_call_facts,
             })
         };
@@ -1327,7 +1325,7 @@ impl BorrowEvaluation<'_> {
     }
 }
 
-struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States<'a>,keys:BTreeMap<Key,usize>,prefix:FramePrefix,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
+struct Builder<'a> { function:&'a Function,state:LoopScope<'a>,known:&'a States,keys:BTreeMap<Key,usize>,prefix:FramePrefix,graph:Graph,parameters:BTreeMap<ValueIdentity,usize> }
 impl Builder<'_> {
     fn empty(&mut self)->usize{let id=self.graph.nodes.len();self.graph.nodes.push(Node::default());id}
     fn edge(&mut self,to:usize,from:usize,op:Op,when:bounds::Clause){self.graph.nodes[to].edges.push(Edge{from,op,when:RelationPath::Guard(when)})}
@@ -1518,7 +1516,7 @@ impl Builder<'_> {
             }
             let frame=Frame{parent,writes};let id=match self.graph.frames.iter().position(|f|*f==frame){Some(id)=>id,None=>{let id=self.graph.frames.len();self.graph.frames.push(frame);id}};parent=Some(id);
         }
-        if let Some(observe) = self.known.observe {
+        if let Some(observe) = &self.known.observe {
             observe(self.state.name, crate::compiler::BorrowSolveStorage::ReadFrame {
                 memory, tables: normal.storage(),
             });
@@ -1818,7 +1816,7 @@ impl SelfCallInputs<'_, '_> {
 }
 
 impl Graph {
-    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States<'a>)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),prefix:FramePrefix::default(),graph:Self::default(),parameters:BTreeMap::new()}}
+    fn builder<'a>(function:&'a Function,state:LoopScope<'a>,known:&'a States)->Builder<'a>{Builder{function,state,known,keys:BTreeMap::new(),prefix:FramePrefix::default(),graph:Self::default(),parameters:BTreeMap::new()}}
     pub(super) fn recursive_inputs(
         name: &str, function: &Function, state: LoopScope<'_>, known: &States,
     ) -> Option<SelfRecursiveInputs> {
@@ -1880,7 +1878,7 @@ impl Graph {
         entry: &'name str,
         members: &[&'name str],
         functions: &'state BTreeMap<String, &'state Function>,
-        known: &'state States<'state>,
+        known: &'state States,
         calls: &BTreeMap<&'name str, Vec<ComponentCall<'name, 'state>>>,
         public_parameters: impl Fn(&'name str) -> &'bindings BTreeMap<ValueIdentity, bounds::Proof>,
     ) -> Vec<(&'name str, BTreeMap<ValueIdentity, bounds::Proof>)> {
@@ -2384,7 +2382,7 @@ impl RelationSolve<'_, '_> {
 
     unsafe extern "C" fn observe(context: Slot) {
         let solve = unsafe { &*context.cast::<Self>() };
-        if let Some(observe) = solve.evaluation.known.observe {
+        if let Some(observe) = &solve.evaluation.known.observe {
             use crate::compiler::{AnalysisStorage, BorrowSolveStorage};
             observe(solve.evaluation.state.name, BorrowSolveStorage::Relation {
                 root: solve.root,

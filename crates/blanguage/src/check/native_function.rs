@@ -2299,40 +2299,77 @@ struct ViewWork<'a> {
     closed: BTreeMap<String, view_contracts::Interface>,
 }
 
+struct ViewObservation {
+    observer: Arc<crate::compiler::BorrowSolveObserver>,
+    functions: Vec<(String, Source, Span)>,
+}
+
+impl ViewObservation {
+    fn observe(&self, phase: crate::compiler::BorrowSolvePhase<'_>) {
+        use crate::compiler::{BorrowSolveEvent, BorrowSolveFunction};
+        let functions = self.functions.iter().map(|(name, source, span)| {
+            BorrowSolveFunction { name, source, span: *span }
+        }).collect::<Vec<_>>();
+        (self.observer)(BorrowSolveEvent { phase, functions: &functions });
+    }
+
+    fn storage(self: &Arc<Self>) -> Arc<view_contracts::StorageObserver> {
+        let observation = self.clone();
+        Arc::new(move |function, storage| observation.observe(
+            crate::compiler::BorrowSolvePhase::Storage { function, storage },
+        ))
+    }
+}
+
 impl ViewWork<'_> {
+    fn observation(&self, worker: &crate::compiler::Worker) -> Option<Arc<ViewObservation>> {
+        let observer = worker.compiler().borrow_solve_observer.clone()?;
+        let functions = self.sources.iter().map(|(name, unit)| {
+            (name.clone(), unit.source.clone(), unit.span)
+        }).collect();
+        let observation = Arc::new(ViewObservation { observer, functions });
+        observation.observe(crate::compiler::BorrowSolvePhase::Started);
+        Some(observation)
+    }
+
     fn solve(self, worker: &crate::compiler::Worker) -> Result<ViewOutputs> {
+        let observation = self.observation(worker);
         let Self { functions, sources, closed } = self;
         let owns_input = |function: &str, id| match id {
             ValueIdentity::ResourceParameter(parameter, _) => sources[function].input_access[parameter] == Access::Value,
             _ => false,
         };
-        let outputs = if let Some(observe) = &worker.compiler().borrow_solve_observer {
-            use crate::compiler::{BorrowSolveEvent, BorrowSolveFunction, BorrowSolvePhase};
-            let participating: Vec<_> = sources.iter().map(|(name, unit)| {
-                BorrowSolveFunction { name, source: unit.source, span: unit.span }
-            }).collect();
-            observe(BorrowSolveEvent { phase: BorrowSolvePhase::Started, functions: &participating });
-            let storage = |function: &str, storage| observe(BorrowSolveEvent {
-                phase: BorrowSolvePhase::Storage { function, storage },
-                functions: &participating,
-            });
-            let result = view_contracts::solve_views(worker, &functions, closed, owns_input, Some(&storage));
-            observe(BorrowSolveEvent {
-                phase: BorrowSolvePhase::Finished { succeeded: result.is_ok() },
-                functions: &participating,
-            });
-            result
-        } else {
-            view_contracts::solve_views(worker, &functions, closed, owns_input, None)
-        }?;
-        for (name, solved) in &outputs {
-            if solved.interface.outputs.values().any(view::Borrow::has_local) {
-                let unit = &sources[name];
-                return unit.source.fail(unit.span,"B227","地址不能返回或输出当前函数的局部存储");
-            }
+        let result = view_contracts::solve_views(worker, &functions, closed, owns_input,
+            observation.as_ref().map(ViewObservation::storage));
+        if let Some(observation) = &observation {
+            observation.observe(crate::compiler::BorrowSolvePhase::Finished { succeeded: result.is_ok() });
         }
-        Ok(outputs)
+        validate_view_outputs(&sources, result?)
     }
+
+    fn prepare(self, worker: &crate::compiler::Worker) -> (Result<view_contracts::PreparedViews>, Option<Arc<ViewObservation>>) {
+        let observation = self.observation(worker);
+        let Self { functions, sources, closed } = self;
+        let owns_input = |function: &str, id| match id {
+            ValueIdentity::ResourceParameter(parameter, _) => sources[function].input_access[parameter] == Access::Value,
+            _ => false,
+        };
+        let prepared = view_contracts::PreparedViews::new(worker, &functions, closed, owns_input,
+            observation.as_ref().map(ViewObservation::storage));
+        (prepared, observation)
+    }
+}
+
+fn validate_view_outputs(
+    sources: &BTreeMap<String, ViewSource<'_>>, outputs: ViewOutputs,
+) -> Result<ViewOutputs> {
+    for (name, solved) in &outputs {
+        if solved.interface.outputs.values().any(view::Borrow::has_local) {
+            let unit = &sources[name];
+            return unit.source.fail(unit.span,"B227","地址不能返回或输出当前函数的局部存储");
+        }
+    }
+    Ok(outputs)
 }
 
 fn view_work<'a>(units: &'a Units, root: Option<&str>) -> Option<ViewWork<'a>> {
@@ -2387,6 +2424,8 @@ pub(crate) struct ModuleViews {
 
 struct ModuleViewJob {
     members: Vec<String>,
+    prepared: std::sync::Mutex<Option<(Arc<view_contracts::PreparedViews>, Option<Arc<ViewObservation>>)>>,
+    functions: Box<[std::sync::Mutex<Option<Result<view_contracts::SolvedFunction>>>]>,
     result: std::sync::OnceLock<Result<ViewOutputs>>,
 }
 
@@ -2399,7 +2438,83 @@ impl ModuleViews {
         self.jobs[index].result.get_or_init(|| self.solve_group(worker, index));
     }
 
+    pub(crate) fn view_functions(&self, worker: &crate::compiler::Worker, index: usize) -> usize {
+        let job = &self.jobs[index];
+        let prepared = job.prepared.lock().unwrap().take();
+        if let Some((_, observation)) = prepared {
+            let mut outputs = Vec::with_capacity(job.members.len());
+            let result = job.members.iter().zip(job.functions.iter()).try_for_each(|(name, function)| {
+                let solved = function.lock().unwrap().take().unwrap()?;
+                outputs.push((name.clone(), solved));
+                Ok(())
+            });
+            if let Some(observation) = observation {
+                observation.observe(crate::compiler::BorrowSolvePhase::Finished { succeeded: result.is_ok() });
+            }
+            job.result.get_or_init(|| result.and_then(|()| self.validate_group(outputs)));
+            return 0;
+        }
+        let (prepared, observation) = match self.group(index) {
+            Ok(work) => work.prepare(worker),
+            Err(error) => (Err(error), None),
+        };
+        match prepared {
+            Ok(prepared) => {
+                *job.prepared.lock().unwrap() = Some((Arc::new(prepared), observation));
+                job.members.len()
+            }
+            Err(error) => {
+                if let Some(observation) = observation {
+                    observation.observe(crate::compiler::BorrowSolvePhase::Finished { succeeded: false });
+                }
+                job.result.get_or_init(|| Err(error));
+                0
+            }
+        }
+    }
+
+    pub(crate) fn solve_function(&self, worker: &crate::compiler::Worker, group: usize, index: usize) {
+        let job = &self.jobs[group];
+        let name = &job.members[index];
+        let prepared = job.prepared.lock().unwrap().as_ref().unwrap().0.clone();
+        let solved = prepared.finish(worker, name, &self.units[name].as_ref().unwrap().view_model);
+        *job.functions[index].lock().unwrap() = Some(solved);
+    }
+
+    pub(crate) async fn prepare_device_function(
+        &self, device: &crate::compiler::GraphDevice, group: usize, index: usize,
+    ) -> view_contracts::PreparedViewEffects {
+        let job = &self.jobs[group];
+        let name = &job.members[index];
+        let prepared = job.prepared.lock().unwrap().as_ref().unwrap().0.clone();
+        prepared.prepare_on_device(device, name, &self.units[name].as_ref().unwrap().view_model).await
+    }
+
+    pub(crate) fn finish_device_function(
+        &self, worker: &crate::compiler::Worker, group: usize, index: usize, effects: view_contracts::PreparedViewEffects,
+    ) {
+        let job = &self.jobs[group];
+        let name = &job.members[index];
+        let prepared = job.prepared.lock().unwrap().as_ref().unwrap().0.clone();
+        let solved = prepared.finish_prepared(worker, name, &self.units[name].as_ref().unwrap().view_model, effects);
+        *job.functions[index].lock().unwrap() = Some(solved);
+    }
+
+    fn validate_group(&self, outputs: ViewOutputs) -> Result<ViewOutputs> {
+        for (name, solved) in &outputs {
+            if solved.interface.outputs.values().any(view::Borrow::has_local) {
+                let unit = self.units[name].as_ref().unwrap();
+                return unit.source.fail(unit.span,"B227","地址不能返回或输出当前函数的局部存储");
+            }
+        }
+        Ok(outputs)
+    }
+
     fn solve_group(&self, worker: &crate::compiler::Worker, index: usize) -> Result<ViewOutputs> {
+        self.group(index)?.solve(worker)
+    }
+
+    fn group(&self, index: usize) -> Result<ViewWork<'_>> {
         let mut work = ViewWork::default();
         for name in &self.jobs[index].members {
             let unit = self.units[name].as_ref().unwrap();
@@ -2420,7 +2535,7 @@ impl ModuleViews {
                 work.closed.insert(callee.clone(), interface);
             }
         }
-        work.solve(worker)
+        Ok(work)
     }
 
     fn solve_inline(&self, world: &World, entry: &str) -> Result<()> {
@@ -4014,7 +4129,12 @@ pub(crate) async fn prepare_module_views(
     }).collect();
     let (components, dependencies) = view_contracts::view_components(models);
     let jobs: Vec<_> = components.into_iter()
-        .map(|members| ModuleViewJob { members, result: std::sync::OnceLock::new() }).collect();
+        .map(|members| {
+            let functions = members.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            ModuleViewJob {
+                members, prepared: std::sync::Mutex::new(None), functions, result: std::sync::OnceLock::new(),
+            }
+        }).collect();
     let owners: BTreeMap<_, _> = jobs.iter().enumerate().flat_map(|(index, job)|
         job.members.iter().map(move |name| (name.clone(), index))).collect();
     let mut seen = BTreeSet::new();
