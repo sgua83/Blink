@@ -89,7 +89,6 @@ struct VfReuse { address origin; VfReuseKind kind; VfRole role; u32 paired; };
 struct VfResultLocation { u64 index; u64 count; ResultRole role; };
 struct VfOriginHost {
     u64 stride;
-    cfn<address,address,u64,u64> resize;
     cfn<void,address,u64,address,VfReuse> capture;
     cfn<void,address> discard;
 };
@@ -111,8 +110,6 @@ struct VfExpressions { VfRows entries; VfRows arguments; VfRows buckets; };
 struct VfMemoryHost {
     usize stride;
     usize origin_offset;
-    cfn<address,address,u64,u64> resize;
-    cfn<void,address,address,u64> move_rows;
     cfn<void,address,address> capture_origin;
     cfn<void,address,address> copy_origin;
     cfn<void,address> drop_origin;
@@ -124,8 +121,6 @@ struct VfHost {
     cfn<Span,address> instruction_span;
     cfn<void,address,address> swap_instructions;
     cfn<void,address,u64> truncate;
-    cfn<address,address,u64,u64> resize_rows;
-    cfn<address,address,u64,u64> scratch;
     cfn<void,address,VfDivisionChoice,u64,u64> rewrite_division;
     cfn<void,address,address,address,address,u64,u64,u64> pair;
     VfOriginHost origin;
@@ -134,36 +129,36 @@ struct VfHost {
 // All pointers borrow this invocation's actual nodes or native owning containers.
 extern "C" u64 value_root(address values,u64 reg) on cpu;
 extern "C" void value_rebind_roots(address registers,RewriteSpan roots) on cpu;
-extern "C" void value_release_registers(address values,cfn<address,address,u64,u64> resize) on cpu
-    requires nonzero(resize);
+extern "C" void value_release_registers(address values) on cpu
+;
 extern "C" void value_release_memory(address state,VfMemoryHost memory) on cpu
-    requires nonzero(memory.resize) requires nonzero(memory.drop_origin);
-extern "C" void value_release_expressions(address state,cfn<address,address,u64,u64> resize) on cpu
-    requires nonzero(resize);
+ requires nonzero(memory.drop_origin);
+extern "C" void value_release_expressions(address state) on cpu
+;
 extern "C" void value_order_origins(address state,u64 stride) on cpu;
 extern "C" void value_retain_origins(RewriteSpan code,address state,Host read,RewriteHost write,
     u64 stride,VfOriginWriter writer) on cpu requires nonzero(read.inspect) requires nonzero(write.inspect)
     requires nonzero(writer.collect) requires nonzero(writer.attach);
 extern "C" bool value_take_input_origins(address state,u64 result,address sink,VfOriginHost host,
     cfn<void,address,address> accept) on cpu requires nonzero(host.discard) requires nonzero(accept);
-extern "C" void value_release_origins(address state,cfn<address,address,u64,u64> resize,VfOriginHost host) on cpu
-    requires nonzero(resize) requires nonzero(host.resize) requires nonzero(host.discard);
+extern "C" void value_release_origins(address state,VfOriginHost host) on cpu
+ requires nonzero(host.discard);
 extern "C" void value_block(address block,address values,address expressions,address context,
     Span registers,VfHost host,bool keep_expressions) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
-    requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
+    requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
-    requires nonzero(host.origin.capture) requires nonzero(host.origin.resize)
-    requires nonzero(host.memory.resize) requires nonzero(host.memory.move_rows)
+    requires nonzero(host.origin.capture)
+
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate);
 
 extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
-    requires nonzero(host.rewrite.inspect) requires nonzero(host.resize_rows) requires nonzero(host.scratch)
+    requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
-    requires nonzero(host.origin.capture) requires nonzero(host.origin.resize) requires nonzero(host.origin.discard)
-    requires nonzero(host.memory.resize) requires nonzero(host.memory.move_rows)
+    requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
+
     requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.swap_instructions) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)

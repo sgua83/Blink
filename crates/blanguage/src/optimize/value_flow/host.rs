@@ -5,9 +5,6 @@ use crate::ir::{dataflow::{self, Span}, rewrite};
 use std::mem::{offset_of, size_of, MaybeUninit};
 
 #[repr(C)]
-struct LocalValue { slot: usize, value: Reg }
-
-#[repr(C)]
 #[derive(Default)]
 struct Rows { data: usize, count: usize, capacity: usize }
 
@@ -17,7 +14,7 @@ struct Registers { aliases: Rows, locals: Rows }
 
 impl Drop for Registers {
     fn drop(&mut self) {
-        unsafe { value_release_registers(self, resize_rows::<LocalValue>); }
+        unsafe { value_release_registers(self); }
     }
 }
 
@@ -63,7 +60,7 @@ pub(super) struct Expressions {
 
 impl Drop for Expressions {
     fn drop(&mut self) {
-        unsafe { value_release_expressions(self, resize_rows::<u64>); }
+        unsafe { value_release_expressions(self); }
     }
 }
 
@@ -105,7 +102,6 @@ struct OriginWriter {
 #[derive(Clone, Copy)]
 struct OriginHost {
     stride: usize,
-    resize: ResizeRows,
     capture: unsafe extern "C" fn(*mut OriginRow, Reg, *const Inst, Reuse),
     discard: unsafe extern "C" fn(*mut OriginRow),
 }
@@ -128,20 +124,17 @@ impl Reuses {
 
 impl Drop for Reuses {
     fn drop(&mut self) {
-        unsafe { value_release_origins(self, resize_rows::<u64>, ORIGIN_HOST); }
+        unsafe { value_release_origins(self, ORIGIN_HOST); }
     }
 }
 #[repr(u32)]
 enum DivisionChoice { Quotient = 1, Remainder, Both }
-type ResizeRows = unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MemoryHost {
     stride: usize,
     origin_offset: usize,
-    resize: ResizeRows,
-    move_rows: unsafe extern "C" fn(*mut MemoryRow, *const MemoryRow, usize),
     capture_origin: unsafe extern "C" fn(*mut MemoryRow, *const Inst),
     copy_origin: unsafe extern "C" fn(*mut MemoryRow, *const MemoryRow),
     drop_origin: unsafe extern "C" fn(*mut MemoryRow),
@@ -154,8 +147,6 @@ struct Host {
     instruction_span: unsafe extern "C" fn(*mut Vec<Inst>) -> BlockSpan,
     swap_instructions: unsafe extern "C" fn(*mut Inst, *mut Inst),
     truncate: unsafe extern "C" fn(*mut Vec<Inst>, usize),
-    resize_rows: ResizeRows,
-    scratch: ResizeRows,
     rewrite_division: unsafe extern "C" fn(*mut IntegerDivisionResult, DivisionChoice, Reg, Reg),
     pair: unsafe extern "C" fn(*mut Inst, *const Inst, *const Inst, *const IntegerDivisor, Reg, Reg, Reg),
     origin: OriginHost,
@@ -173,16 +164,16 @@ unsafe extern "C" {
     #[link_name = "bootstrap.stage_fusion::value_take_input_origins"]
     fn value_take_input_origins(state: *mut Reuses, reg: Reg, sink: *mut c_void, host: OriginHost, accept: AcceptOrigin) -> bool;
     #[link_name = "bootstrap.stage_fusion::value_release_origins"]
-    fn value_release_origins(state: *mut Reuses, resize: ResizeRows, host: OriginHost);
+    fn value_release_origins(state: *mut Reuses, host: OriginHost);
     #[link_name = "bootstrap.stage_fusion::value_block"]
     fn value_block(code: *mut Vec<Inst>, values: *mut Values, expressions: *mut Expressions,
         reuses: *mut Reuses, registers: Span, host: Host, keep_expressions: bool);
     #[link_name = "bootstrap.stage_fusion::value_release_expressions"]
-    fn value_release_expressions(expressions: *mut Expressions, resize: ResizeRows);
+    fn value_release_expressions(expressions: *mut Expressions);
     #[link_name = "bootstrap.stage_fusion::value_rebind_roots"]
     fn value_rebind_roots(registers: *const c_void, roots: rewrite::Span);
     #[link_name = "bootstrap.stage_fusion::value_release_registers"]
-    fn value_release_registers(values: *mut Registers, resize: ResizeRows);
+    fn value_release_registers(values: *mut Registers);
     #[link_name = "bootstrap.stage_fusion::value_release_memory"]
     fn value_release_memory(values: *mut Rows, memory: MemoryHost);
 }
@@ -221,26 +212,6 @@ pub(super) fn run(code: &mut Vec<Inst>, values: &mut Values, expressions: &mut E
         value_block(code, values, expressions, reuses, Span::slice(registers), HOST, keep_expressions);
     }
 }
-unsafe extern "C" fn resize_rows<T>(rows: *mut c_void, old: usize, new: usize) -> *mut c_void {
-    use std::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
-    if new == 0 {
-        unsafe { dealloc(rows.cast(), Layout::array::<T>(old).unwrap()); }
-        return ptr::null_mut();
-    }
-
-    let layout = Layout::array::<T>(new).unwrap();
-    let allocated = if old == 0 {
-        unsafe { alloc(layout) }
-    } else {
-        let previous = Layout::array::<T>(old).unwrap();
-        unsafe { realloc(rows.cast(), previous, layout.size()) }
-    };
-    if allocated.is_null() {
-        handle_alloc_error(layout);
-    }
-    allocated.cast()
-}
-
 unsafe extern "C" fn truncate(code: *mut Vec<Inst>, kept: usize) {
     unsafe { &mut *code }.truncate(kept);
 }
@@ -279,14 +250,10 @@ unsafe extern "C" fn discard_origin(row: *mut OriginRow) {
 
 const ORIGIN_HOST: OriginHost = OriginHost {
     stride: size_of::<OriginRow>(),
-    resize: resize_rows::<OriginRow>,
     capture: capture_origin,
     discard: discard_origin,
 };
 
-unsafe extern "C" fn move_memory_rows(target: *mut MemoryRow, source: *const MemoryRow, count: usize) {
-    unsafe { ptr::copy(source, target, count); }
-}
 
 unsafe extern "C" fn capture_memory_origin(target: *mut MemoryRow, source: *const Inst) {
     let origin = OperationOrigin::from_instruction(unsafe { &*source });
@@ -305,13 +272,11 @@ unsafe extern "C" fn drop_memory_origin(row: *mut MemoryRow) {
 const MEMORY_HOST: MemoryHost = MemoryHost {
     stride: size_of::<MemoryRow>(),
     origin_offset: offset_of!(MemoryRow, origin),
-    resize: resize_rows::<MemoryRow>,
-    move_rows: move_memory_rows,
     capture_origin: capture_memory_origin,
     copy_origin: copy_memory_origin,
     drop_origin: drop_memory_origin,
 };
 const HOST: Host = Host {
     values: dataflow::HOST, storage: instruction_storage, rewrite: rewrite::HOST, instruction_span, swap_instructions, truncate,
-    resize_rows: resize_rows::<LocalValue>, scratch: resize_rows::<u64>, rewrite_division, pair, origin: ORIGIN_HOST, memory: MEMORY_HOST,
+    rewrite_division, pair, origin: ORIGIN_HOST, memory: MEMORY_HOST,
 };
