@@ -23,13 +23,15 @@ blink app.obj "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.exe
 | Package | Purpose | Direct package dependencies |
 |---|---|---|
 | [BlinkMap](std/BlinkMap/plugin.blplugin) | An associative map of u64 keys and ordinary copyable values | |
-| [BlinkVector](std/BlinkVector/plugin.blplugin) | Three-dimensional f32 dot and cross products on CPU and batched dot products on Vulkan | |
+| [BlinkVector](std/BlinkVector/plugin.blplugin) | Three-dimensional f32 dot and cross products and batched dot products on CPU and Vulkan | |
 | [BlinkSequence](std/BlinkSequence/plugin.blplugin) | Generic dataset sequence operations and the instances used by other standard packages | |
 | [BlinkText](std/BlinkText/plugin.blplugin) | Integer and hexadecimal formatting | |
 | [BlinkUnicode](std/BlinkUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BlinkSequence |
 | [BlinkFileIO](std/BlinkFileIO/plugin.blplugin) | Windows file I/O | BlinkSequence, BlinkUnicode |
 
 The map ships u32 instances and its generic source. Its entry storage uses a linear key search, with deletion filling the slot from the tail. Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. Standard packages own their source inputs and generic instances in the artifact entries of their manifests. Windows CPU libraries use `Binaries/windows-x64/` and Vulkan GPU libraries use `Binaries/vulkan/`.
+
+BlinkVector ships the B module archive for B callers, `VectorDot.dll` with its generated C header and import library for native hosts, and `VectorDot.bll` for Vulkan. The DLL and BLL use the same `blink.vector::dot3_many` implementation. Native hosts use the DLL's `VectorDot_create`, `VectorDot_run` and `VectorDot_destroy` entry points. Vulkan callers select the qualified B entry through the package manifest.
 
 ## Domain plugins
 

@@ -17,6 +17,20 @@
       ]
     },
     {
+      "kind": "algorithm-library",
+      "target": "windows-x64",
+      "path": "Binaries/windows-x64/VectorDot.dll",
+      "requires": [],
+      "input": {
+        "source": "blink/vector.b",
+        "program": "dot3_many"
+      },
+      "companions": [
+        "Binaries/windows-x64/VectorDot.abi.h",
+        "Binaries/windows-x64/VectorDot.lib"
+      ]
+    },
+    {
       "kind": "gpu-image",
       "target": "vulkan",
       "path": "Binaries/vulkan/VectorDot.bll",
