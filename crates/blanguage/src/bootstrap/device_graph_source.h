@@ -1,6 +1,6 @@
 module bootstrap.device_graph_source;
 import bootstrap.device_batch;
-import bootstrap.condition_required_evaluate;
+import bootstrap.condition_required;
 import bootstrap.device_graph_rows;
 
 struct DeviceSourceGraph {

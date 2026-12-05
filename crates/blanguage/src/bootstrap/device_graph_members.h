@@ -1,5 +1,5 @@
 module bootstrap.device_graph_members;
-import bootstrap.condition_required_evaluate;
+import bootstrap.condition_required;
 
 struct SourceGraph {
  address records;

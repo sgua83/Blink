@@ -1,5 +1,5 @@
 module bootstrap.device_graph_members;
-import bootstrap.condition_required_evaluate;
+import bootstrap.condition_required;
 import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
 import bootstrap.device_condition_symbols;
