@@ -8,6 +8,26 @@ Blink language sources and the single-machine runtime are open source in crates 
 | [DomainCompute](DomainCompute/README.md) | Distributed native execution | Closed source | Planned |
 | [DomainFoundation](DomainFoundation/README.md) | Integration of the shared BLCluster, BLNode, Supervisor and Admin | Closed source | Planned |
 
+## Standard library
+
+Installations assemble the standard packages in `Plugins/std/`. Each package includes its public B header in `SDK/`. Pass a package manifest to `bc --import` for compilation and to `blink` for linking. Both tools read the required Windows x64 module archives through the declared package dependencies.
+
+```powershell
+bc -c app.b --import "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.obj
+blink app.obj "$blink/Plugins/std/BlinkFileIO/plugin.blplugin" -o app.exe
+```
+
+| Package | Purpose | Direct package dependencies |
+|---|---|---|
+| [BlinkSequence](std/BlinkSequence/plugin.blplugin) | Generic dataset sequence operations and the instances used by other standard packages | |
+| [BlinkText](std/BlinkText/plugin.blplugin) | Integer and hexadecimal formatting | |
+| [BlinkUnicode](std/BlinkUnicode/plugin.blplugin) | Unicode encoding, decoding and conversion | BlinkSequence |
+| [BlinkFileIO](std/BlinkFileIO/plugin.blplugin) | Windows file I/O | BlinkSequence, BlinkUnicode |
+
+Additional sequence instances compile from `BlinkSequence/SDK/blink/sequence.b`. Code that uses an installed concrete instance can import the compiled module archive. Plugin manifests use UTF-8 without BOM. The actual package name is also its dependency name. A package may deliver a Windows CPU library at `Binaries/windows-x64/` and a Vulkan GPU library at `Binaries/vulkan/`.
+
+## Domain plugins
+
 Closed plugin directories contain public documentation and released binaries. Platform artifacts use `Binaries/<os>-<architecture>`. Distribution terms accompany each released closed package. Windows x64 is the current base toolchain target. Domain plugin binaries have not been released.
 
 | Target directory | Native artifacts | Support |

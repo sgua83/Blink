@@ -10,6 +10,7 @@ enum LinkCommand:u32 {
     StackReport=3;
     Help=4;
     Version=5;
+    GpuLibrary=6;
 };
 
 enum LinkArgumentError:u32 {
@@ -40,6 +41,7 @@ struct LinkBudget {
 
 LinkCommand product(CommandArgument argument) on cpu {
     if (is_token(argument, "--archive")) { return LinkCommand::Archive; }
+    if (is_token(argument, "--bll")) { return LinkCommand::GpuLibrary; }
     if (is_token(argument, "--host-archive")) { return LinkCommand::HostArchive; }
     if (is_token(argument, "--stack-report")) { return LinkCommand::StackReport; }
     return LinkCommand::Link;
@@ -158,13 +160,13 @@ void link_complete<const N:u32>(LinkCommandHost host, u64 output, read array<u8,
 
 extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost host) on cpu
     requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
-    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive)
+    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive) requires nonzero(host.gpu_library)
     requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete) {
     LinkCommandLine line = parse_link_arguments(arguments, count, host.context, host.append_input);
     if (line.error != LinkArgumentError::None) {
         link_error(line.error, host);
     } else if (line.command == LinkCommand::Help) {
-        command_message(host.context, host.help, "Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
+        command_message(host.context, host.help, "Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --bll <entry.blbi> -o <library.bll>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
     } else if (line.command == LinkCommand::Version) {
         host.version(host.context);
     } else if (line.command == LinkCommand::StackReport) {
@@ -174,6 +176,10 @@ extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost h
     } else if (line.command == LinkCommand::Archive) {
         if (host.archive(host.context, line.output_index) != 0) {
             link_complete(host, line.output_index, "archived");
+        }
+    } else if (line.command == LinkCommand::GpuLibrary) {
+        if (host.gpu_library(host.context, line.output_index) != 0) {
+            link_complete(host, line.output_index, "linked GPU library");
         }
     } else if (line.command == LinkCommand::HostArchive) {
         if (host.host_archive(host.context, line.output_index) != 0) {

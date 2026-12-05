@@ -1,15 +1,14 @@
 {
   "format": "blink.plugin",
-  "schema": 1,
-  "id": "blink.linker",
+  "schema": 2,
+  "name": "BlinkLinker",
+  "author": "BLEngine contributors",
+  "version": "1.0",
   "artifacts": [
     {
       "kind": "host-library",
       "target": "windows-x64",
       "path": "Binaries/windows-x64/BlinkLinker.dll",
-      "entry": "blink_linker_run",
-      "interface": "blink.linker.command",
-      "abi": 1,
       "requires": []
     }
   ]

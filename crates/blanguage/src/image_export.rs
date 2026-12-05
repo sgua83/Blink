@@ -101,7 +101,6 @@ enum FileContent {
     NativeJson,
     Layout,
     LayoutJson,
-    GpuLibrary,
 }
 
 #[repr(C)]
@@ -395,11 +394,6 @@ unsafe extern "C" fn render(context: *mut c_void, content: FileContent, data: Sp
         },
         FileContent::Layout => Span::new(export.layout.as_bytes()),
         FileContent::LayoutJson => export.generated(interface_layout_json(export.program)),
-        FileContent::GpuLibrary => {
-            let image = unsafe { &*data.data.cast::<GpuImage>() };
-            export.material = image.compiler_output_bytes();
-            Span::new(&export.material)
-        }
     };
     ExportPayload { bytes, ready: 1 }
 }

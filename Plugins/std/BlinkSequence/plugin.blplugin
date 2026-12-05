@@ -1,0 +1,33 @@
+{
+    "format":  "blink.plugin",
+    "schema":  2,
+    "name":  "BlinkSequence",
+    "author":  "BLEngine contributors",
+    "version":  "1.0",
+    "artifacts":  [
+                      {
+                          "kind":  "module-library",
+                          "target":  "windows-x64",
+                          "path":  "Binaries/windows-x64/BlinkSequence.lib",
+                          "requires":  [
+
+                                       ]
+                      },
+                      {
+                          "kind":  "b-header",
+                          "target":  "portable",
+                          "path":  "SDK/blink/sequence.h",
+                          "requires":  [
+
+                                       ]
+                      },
+                      {
+                          "kind":  "b-source",
+                          "target":  "portable",
+                          "path":  "SDK/blink/sequence.b",
+                          "requires":  [
+
+                                       ]
+                      }
+                  ]
+}

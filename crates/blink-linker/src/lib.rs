@@ -12,6 +12,7 @@ struct LinkCommandHost {
     version: unsafe extern "C" fn(*mut c_void),
     link: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     archive: unsafe extern "C" fn(*mut c_void, usize) -> u32,
+    gpu_library: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     host_archive: unsafe extern "C" fn(*mut c_void, usize) -> u32,
     stack_report: unsafe extern "C" fn(*mut c_void, usize, u64, u64) -> u32,
     complete: unsafe extern "C" fn(*mut c_void, usize, *const u8, usize),
@@ -51,6 +52,7 @@ fn run() -> Result {
         version,
         link,
         archive,
+        gpu_library,
         host_archive,
         stack_report,
         complete,
@@ -95,12 +97,30 @@ unsafe fn produce(
     u32::from(invocation.result.is_ok())
 }
 
+fn module_inputs<'a>(inputs: &'a [Cow<'_, Path>]) -> std::io::Result<Vec<Cow<'a, Path>>> {
+    let mut modules = blink_plugin::ModuleInputs::default();
+    let mut paths = Vec::new();
+    for input in inputs {
+        paths.extend(modules.expand(input)?);
+    }
+    Ok(paths)
+}
+
 unsafe extern "C" fn link(context: *mut c_void, output: usize) -> u32 {
-    unsafe { produce(context, output, |inputs, path| blanguage::linker::link_inputs(inputs, path)) }
+    unsafe { produce(context, output, |inputs, path| blanguage::linker::link_inputs(&module_inputs(inputs)?, path)) }
 }
 
 unsafe extern "C" fn archive(context: *mut c_void, output: usize) -> u32 {
     unsafe { produce(context, output, |inputs, path| blanguage::object::archive(inputs, path)) }
+}
+
+unsafe extern "C" fn gpu_library(context: *mut c_void, output: usize) -> u32 {
+    unsafe {
+        produce(context, output, |inputs, path| {
+            let [input] = inputs else { return Err("blink --bll requires one compiled .blbi input".into()); };
+            blanguage::linker::gpu_library(input, path)
+        })
+    }
 }
 
 unsafe extern "C" fn host_archive(context: *mut c_void, output: usize) -> u32 {
@@ -109,7 +129,7 @@ unsafe extern "C" fn host_archive(context: *mut c_void, output: usize) -> u32 {
 
 unsafe extern "C" fn stack_report(context: *mut c_void, output: usize, budget: u64, has_budget: u64) -> u32 {
     let budget = (has_budget != 0).then_some(budget);
-    unsafe { produce(context, output, |inputs, path| blanguage::linker::write_stack_report(inputs, path, budget)) }
+    unsafe { produce(context, output, |inputs, path| blanguage::linker::write_stack_report(&module_inputs(inputs)?, path, budget)) }
 }
 
 unsafe extern "C" fn complete(context: *mut c_void, output: usize, text: *const u8, length: usize) {

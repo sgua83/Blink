@@ -17,6 +17,66 @@ pub(crate) const MODULE_RUNTIME_SYMBOLS: &[&str] = &[
     "blink_task_start",
     "blink_task_wait",
 ];
+#[cfg(feature = "compiler")]
+pub(crate) use build_artifact::{BuildImageStatus, ByteField, decode_build_image};
+
+#[cfg(feature = "compiler")]
+mod build_artifact {
+    #[repr(C)]
+    pub(crate) struct ByteField {
+        pub(crate) bytes: *const u8,
+        pub(crate) length: usize,
+    }
+
+    impl From<&[u8]> for ByteField {
+        fn from(bytes: &[u8]) -> Self {
+            Self { bytes: bytes.as_ptr(), length: bytes.len() }
+        }
+    }
+
+    #[repr(u32)]
+    #[expect(dead_code, reason = "the B decoder produces every status")]
+    pub(crate) enum BuildImageStatus {
+        Read = 0,
+        Unsupported = 1,
+        Truncated = 2,
+        Trailing = 3,
+    }
+
+    impl BuildImageStatus {
+        pub(crate) fn is_build_image(self) -> std::io::Result<bool> {
+            match self {
+                Self::Read => Ok(true),
+                Self::Unsupported => Ok(false),
+                Self::Truncated => Err(std::io::Error::other("模块接口被截断")),
+                Self::Trailing => Err(std::io::Error::other("模块接口有未消费内容")),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct BuildImage {
+        identity: ByteField,
+        image: ByteField,
+        status: BuildImageStatus,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.metadata_read::read_build_image"]
+        fn read_build_image(input: ByteField) -> BuildImage;
+    }
+
+    pub(crate) fn decode_build_image(bytes: &[u8]) -> std::io::Result<(&[u8], &[u8])> {
+        let fields = unsafe { read_build_image(bytes.into()) };
+        if !fields.status.is_build_image()? {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "不支持的入口构建映像"));
+        }
+        // Both views borrow this unchanged input snapshot.
+        let slice = |field: ByteField| unsafe { std::slice::from_raw_parts(field.bytes, field.length) };
+        Ok((slice(fields.identity), slice(fields.image)))
+    }
+}
+
 mod device_requirements;
 mod program_layout;
 mod execution_plan;
@@ -400,19 +460,33 @@ pub(crate) fn compiler_output<T: Encode>(value: &T) -> Vec<u8> {
 pub unsafe fn gpu_library_entry(
     bytes: &[u8], name: &str,
 ) -> std::io::Result<spirv::ProgramImage<crate::ExecutableProgram>> {
-    use std::io::{Error, ErrorKind};
-    let image: spirv::ProgramImage<TemplateProgram> = decode_compiler_output(bytes)
-        .map_err(|error| Error::new(ErrorKind::InvalidData, error.to_string()))?;
-    let plan = image.program();
-    if plan.interface.name() != name {
-        return Err(Error::new(ErrorKind::NotFound, format!("GPU 库没有入口 {name}")));
-    }
-    if plan.requires_bindings() {
-        return Err(Error::new(ErrorKind::InvalidInput, "GPU 库入口需要带前置条件的原生绑定"));
-    }
-    // The standalone entry has no preconditions to carry into the runtime.
-    Ok(unsafe { image.with_entry_type() })
+    unsafe { read_gpu_library(bytes) }?.executable(name)
 }
+
+/// # Safety
+/// The image must be a compiler-produced GPU library trusted by the caller.
+#[doc(hidden)]
+pub unsafe fn read_gpu_library(bytes: &[u8]) -> std::io::Result<spirv::ProgramImage<TemplateProgram>> {
+    decode_compiler_output(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
+}
+
+impl spirv::ProgramImage<TemplateProgram> {
+    #[doc(hidden)]
+    pub fn executable(self, name: &str) -> std::io::Result<spirv::ProgramImage<crate::ExecutableProgram>> {
+        use std::io::{Error, ErrorKind};
+        let plan = self.program();
+        if plan.interface.name() != name {
+            return Err(Error::new(ErrorKind::NotFound, format!("GPU 库没有入口 {name}")));
+        }
+        if plan.requires_bindings() {
+            return Err(Error::new(ErrorKind::InvalidInput, "GPU 程序需要前置条件和原生绑定"));
+        }
+        // The standalone entry has no preconditions to carry into the runtime.
+        Ok(unsafe { self.with_entry_type() })
+    }
+}
+
 fn resource_payload(bytes: &[u8]) -> codec::Result<&[u8]> {
     bytes.strip_prefix(ABI).ok_or_else(|| "不支持的模块资源 ABI".into())
 }

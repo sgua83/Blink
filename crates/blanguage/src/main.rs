@@ -68,6 +68,7 @@ enum EntryMode {
     Module,
     Application,
     Program,
+    GpuProgram,
 }
 
 #[repr(u32)]
@@ -439,6 +440,7 @@ struct Query<'a> {
     source: std::path::PathBuf,
     root: Option<std::path::PathBuf>,
     imports: Vec<std::path::PathBuf>,
+    module_inputs: blink_plugin::ModuleInputs,
     interfaces: Vec<blanguage::module::CompiledInterface>,
     bytes: Vec<u8>,
     observations: Option<Vec<u8>>,
@@ -532,7 +534,7 @@ impl Query<'_> {
                     application.function_ir_json(name).ok_or_else(|| format!("本次应用没有保留普通函数 {name}"))?
                 } else { application.ir_json() }
             }
-            EntryMode::Program => {
+            EntryMode::Program | EntryMode::GpuProgram => {
                 let compilation = compiler.compile_entry_with_interfaces(&self.source, root, entry, interfaces)?;
                 let program = compilation.programs.iter().map(|p| &**p)
                     .chain(compilation.templates.iter().map(|p| &**p)).next().ok_or("本次入口没有并行IR")?;
@@ -596,9 +598,9 @@ unsafe extern "C" fn query_instance(context: *const c_void, index: usize) -> Que
 }
 unsafe extern "C" fn query_import(context: *mut c_void, index: usize) -> u32 {
     let query = unsafe { &mut *context.cast::<Query<'_>>() };
-    match blanguage::module::CompiledInterface::read(&query.imports[index]) {
+    match read_interfaces(&mut query.module_inputs, &query.imports[index]) {
         Ok(interfaces) => { query.interfaces.extend(interfaces); 1 }
-        Err(error) => { query.error = Some(error.into()); 0 }
+        Err(error) => { query.error = Some(error); 0 }
     }
 }
 unsafe extern "C" fn query_code(context: *mut c_void, request: CodeRequest) -> QueryValue {
@@ -639,7 +641,7 @@ unsafe extern "C" fn append_query(context: *mut c_void, bytes: *const u8, length
 fn observe(command: CompileCommand, compiler: Option<&blanguage::Compiler>, args: &ToolArguments, first_arg: usize) -> CommandResult {
     let mut query = Query {
         command, args, first_arg, compiler, operands: Operands::default(), source: std::path::PathBuf::new(), root: None,
-        imports: Vec::new(), interfaces: Vec::new(), bytes: Vec::new(), observations: None,
+        imports: Vec::new(), module_inputs: Default::default(), interfaces: Vec::new(), bytes: Vec::new(), observations: None,
         json: String::new(), name: String::new(), error: None,
     };
     let arguments = &args.native()[first_arg..];
@@ -970,6 +972,7 @@ struct ObjectCommand<'a> {
     compiler: &'a blanguage::Compiler,
     args: &'a ToolArguments,
     operands: &'a Operands,
+    module_inputs: blink_plugin::ModuleInputs,
     imports: Vec<blanguage::module::CompiledInterface>,
     result: ObjectCommandResult,
 }
@@ -980,7 +983,7 @@ fn build_object(
     operands: &Operands,
     line: &CompileCommandLine,
 ) -> ObjectCommandResult {
-    let mut command = ObjectCommand { compiler, args, operands, imports: Vec::new(), result: Ok(()) };
+    let mut command = ObjectCommand { compiler, args, operands, module_inputs: Default::default(), imports: Vec::new(), result: Ok(()) };
     let host = ObjectCommandHost { import_interface, diagnostic: object_diagnostic, compile: compile_requested_object };
     unsafe {
         run_object_command(line, operands.imports.as_ptr(), operands.imports.len(),
@@ -989,15 +992,25 @@ fn build_object(
     command.result
 }
 
+fn read_interfaces(
+    modules: &mut blink_plugin::ModuleInputs, path: &Path,
+) -> Result<Vec<blanguage::module::CompiledInterface>, Box<dyn std::error::Error>> {
+    let mut interfaces = Vec::new();
+    for input in modules.expand(path)? {
+        interfaces.extend(blanguage::module::CompiledInterface::read(&input)?);
+    }
+    Ok(interfaces)
+}
+
 unsafe extern "C" fn import_interface(context: *mut c_void, index: usize) -> u32 {
     let command = unsafe { &mut *context.cast::<ObjectCommand<'_>>() };
-    match blanguage::module::CompiledInterface::read(command.args.path(index).as_ref()) {
+    match read_interfaces(&mut command.module_inputs, command.args.path(index).as_ref()) {
         Ok(interfaces) => {
             command.imports.extend(interfaces);
             1
         }
         Err(error) => {
-            command.result = Err(error.into());
+            command.result = Err(error);
             0
         }
     }
@@ -1028,6 +1041,15 @@ impl ObjectCommand<'_> {
             EntryMode::Module => {
                 instances = self.operands.instances(arguments);
                 ObjectKind::Module(&instances)
+            }
+            EntryMode::GpuProgram => {
+                let entry = unsafe { parsed_text(&arguments[line.entry_index]) };
+                self.compiler.build_gpu_object(
+                    path.as_ref(), root, entry, std::mem::take(&mut self.imports), output.as_ref(),
+                ).map_err(|error| -> Box<dyn std::error::Error> { error })?;
+                use std::io::Write;
+                writeln!(std::io::stdout().lock(), "GPU object {entry} -> {}", output.display())?;
+                return Ok(());
             }
             EntryMode::Program => {
                 let entry = unsafe { parsed_text(&arguments[line.entry_index]) };

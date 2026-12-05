@@ -8,6 +8,7 @@ pub(crate) use inputs::Inputs;
 pub use identity::{Declaration, Inputs as InputFacts, Selection, SourceInput, SourceInputs};
 pub use object::{ObjectCompilation, ObjectKind, compile_object};
 use crate::{file_bytes::FileBytes, native::program::ModuleLink};
+use crate::resource::{BuildImageStatus, ByteField, decode_build_image as decode};
 use crate::{Compiler, ExecutableProgram, TemplateProgram, ast::Target, object::Object, resource, source_path};
 use inputs::{Capture, CapturedUnit, ProviderInterface};
 use std::{
@@ -56,6 +57,26 @@ impl crate::Compiler {
     ) -> Result<Compilation> {
         self.build_entry_with_inputs(path, root, entry, target, output, Vec::new())
     }
+    #[doc(hidden)]
+    pub fn build_gpu_object(
+        &self, path: &Path, root: &Path, entry: &str, interfaces: Vec<crate::module::CompiledInterface>,
+        output: &Path,
+    ) -> Result<()> {
+        if output.extension() != Some(OsStr::new("blbi")) {
+            return Err("GPU object output requires a .blbi path".into());
+        }
+        let output = source_path::absolute(output)?;
+        self.execute(|worker| {
+            let prepared = prepare_entry(worker, path, root, entry, Target::Gpu,
+                EntryOutput::Artifact(Artifact { path: &output, replace_existing: true }),
+                || crate::module::Imports::interfaces(interfaces).map(Some), None, None)?;
+            prepared.publish(false).map(drop)
+        }).map_err(|error| match error {
+            crate::parallel::Error::Work(error) => error,
+            crate::parallel::Error::Resource(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
+        })
+    }
+
     pub fn build_entry_with_inputs(
         &self, path: &Path, root: &Path, entry: &str, target: Target, output: &Path,
         dependencies: Vec<crate::object::Input>,
@@ -255,14 +276,18 @@ struct PreparedEntry {
 }
 
 impl PreparedEntry {
-    fn complete<'object>(self, inputs: Vec<crate::object::Input>,
+    fn complete<'object>(mut self, inputs: Vec<crate::object::Input>,
         borrowed: impl ExactSizeIterator<Item = &'object crate::object::Object>) -> Result<Compilation> {
-        let Self { code: EntryCode { mut image, identity }, declarations, artifact, replace_existing, reused } = self;
-        let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = entry_link(&mut image) {
-            link_entry(link, inputs, borrowed, &declarations)?
+        let changed = if (!inputs.is_empty() || borrowed.len() != 0) && let Some(link) = entry_link(&mut self.code.image) {
+            link_entry(link, inputs, borrowed, &self.declarations)?
         } else {
             false
         };
+        self.publish(changed)
+    }
+
+    fn publish(self, changed: bool) -> Result<Compilation> {
+        let Self { code: EntryCode { image, identity }, artifact, replace_existing, reused, .. } = self;
         if !reused {
             publish_generation(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()))?;
         } else if changed {
@@ -548,45 +573,6 @@ fn link_entry<'object>(
     }).map_err(std::io::Error::other)
 }
 
-#[repr(C)]
-struct ByteField {
-    bytes: *const u8,
-    length: usize,
-}
-
-impl From<&[u8]> for ByteField {
-    fn from(bytes: &[u8]) -> Self {
-        Self { bytes: bytes.as_ptr(), length: bytes.len() }
-    }
-}
-
-#[repr(u32)]
-#[expect(dead_code, reason = "the B decoder produces every status")]
-enum BuildImageStatus {
-    Read = 0,
-    Unsupported = 1,
-    Truncated = 2,
-    Trailing = 3,
-}
-
-impl BuildImageStatus {
-    fn is_build_image(self) -> Result<bool> {
-        match self {
-            Self::Read => Ok(true),
-            Self::Unsupported => Ok(false),
-            Self::Truncated => Err(io::Error::other("模块接口被截断").into()),
-            Self::Trailing => Err(io::Error::other("模块接口有未消费内容").into()),
-        }
-    }
-}
-
-#[repr(C)]
-struct BuildImage {
-    identity: ByteField,
-    image: ByteField,
-    status: BuildImageStatus,
-}
-
 #[doc(hidden)]
 #[repr(C)]
 pub struct ArtifactInput {
@@ -633,22 +619,10 @@ struct ImageDestination {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.metadata_read::read_build_image"]
-    fn read_build_image(input: ByteField) -> BuildImage;
     #[link_name = "bootstrap.metadata_read::read_artifact_input"]
     fn read_artifact_input(input: ByteField) -> ArtifactInput;
     #[link_name = "bootstrap.export_output::write_execution_image"]
     fn write_image_file(input: ByteField, target: ImageDestination) -> ImageExportResult;
-}
-
-fn decode(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
-    let fields = unsafe { read_build_image(bytes.into()) };
-    if !fields.status.is_build_image()? {
-        return Err("不支持的入口构建映像".into());
-    }
-    // Both views borrow this unchanged input snapshot.
-    let slice = |field: ByteField| unsafe { std::slice::from_raw_parts(field.bytes, field.length) };
-    Ok((slice(fields.identity), slice(fields.image)))
 }
 
 /// Reads the request and consumed source identities stored in an actual artifact.

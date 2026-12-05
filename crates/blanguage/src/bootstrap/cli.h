@@ -58,7 +58,7 @@ enum CompileError:u32 {
     LayoutUsage=35; LayoutOption=36; X64Usage=37; X64Option=38;
     X64Repeated=39; ImageUsage=40; SpirvUsage=41;
     X64RangeStart=42; X64RangeOverflow=43; X64RangeOutside=44;
-    BootstrapUsage=45;
+    BootstrapUsage=45; GpuStackReport=46;
 };
 
 struct CompileDiagnosticHost {
@@ -72,7 +72,7 @@ extern "C" void render_compile_error(CompileError error, u64 index, CompileDiagn
 extern "C" void write_compile_help(address context, cfn<void,address,address,u64> emit) on cpu
     requires nonzero(emit);
 
-enum EntryMode:u32 { Module=0; Application=1; Program=2; };
+enum EntryMode:u32 { Module=0; Application=1; Program=2; GpuProgram=3; };
 
 struct OperandSink {
     address context;
@@ -108,7 +108,7 @@ struct CompileCommandLine {
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
 enum ExportContent:u32 {
-    Native=0; NativeJson=1; Layout=2; LayoutJson=3; GpuLibrary=4;
+    Native=0; NativeJson=1; Layout=2; LayoutJson=3;
 };
 
 struct ExportGpuStage {

@@ -18,9 +18,20 @@ fn run() -> io::Result<u32> {
     let root = executable.parent().and_then(std::path::Path::parent)
         .ok_or_else(|| io::Error::other("Blink 工具缺少安装根"))?;
     let package = Package::open(&root.join("Plugins/BlinkLinker/plugin.blplugin"))?;
-    let image = package.artifact(
-        "host-library", "windows-x64", "blink_linker_run", "blink.linker.command", 1, &[], "dll",
-    )?;
+    let image = match package.name() {
+        Some("BlinkLinker") => {
+            let artifacts = package.named_artifacts("host-library", "windows-x64", "dll")?;
+            let [artifact] = artifacts.as_slice() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "BlinkLinker requires one Windows x64 library"));
+            };
+            artifact.bind()?;
+            artifact.path().to_owned()
+        }
+        Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected the BlinkLinker plugin")),
+        None => package.artifact(
+            "host-library", "windows-x64", "blink_linker_run", "blink.linker.command", 1, &[], "dll",
+        )?,
+    };
     let path: Vec<u16> = image.as_os_str().encode_wide().chain(Some(0)).collect();
     const SEARCH_LIBRARY_DIRECTORY: u32 = 0x0000_0100;
     const SEARCH_DEFAULT_DIRECTORIES: u32 = 0x0000_1000;

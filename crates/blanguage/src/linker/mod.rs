@@ -15,6 +15,26 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn link(input: &Path, output: &Path) -> Result<()> {
     link_inputs(&[input], output)
 }
+/// Assembles the GPU program and its execution layout from an already compiled entry artifact.
+pub fn gpu_library(input: &Path, output: &Path) -> Result<()> {
+    use crate::ir::ProgramInterface;
+
+    if output.extension() != Some(std::ffi::OsStr::new("bll")) {
+        return Err("GPU library output requires a .bll path".into());
+    }
+    let file = crate::file_bytes::FileBytes::read_path(input)?;
+    let (_, image) = crate::resource::decode_build_image(&file)?;
+    let module = unsafe { crate::resource::from_compiler_output(image) }?;
+    let [crate::resource::Image::Gpu(program)] = module.images.as_slice() else {
+        return Err("GPU libraries require exactly one compiled GPU program".into());
+    };
+    if program.program().requires_bindings() {
+        return Err("GPU libraries require a standalone program".into());
+    }
+    crate::file_bytes::write(output, &program.compiler_output_bytes())?;
+    Ok(())
+}
+
 pub fn link_inputs(inputs: &[impl AsRef<Path>], output: &Path) -> Result<()> {
     let bytes = inputs.iter().map(|path| ObjectBytes::read(path.as_ref()));
     link_objects(read_inputs(bytes, false)?, output)
