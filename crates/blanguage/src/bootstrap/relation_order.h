@@ -50,21 +50,21 @@ extern "C" u32 match_relation(address graph,address context,WalkLimits limits,us
     RelationSource source,cfn<u32,address,address,usize> accept) on cpu
     requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
     requires nonzero(source.write) requires nonzero(source.field) requires nonzero(accept);
-struct PlanInputsHost {
-    WalkEdges edges;
-    cfn<usize,address> next;
-    cfn<u32,address,usize> variable;
-    cfn<void,address,usize> begin;
-    cfn<usize,address,usize> finish;
+
+struct EvaluationPlan {
+    Input graph;
+    Workspace work;
+    address schedule_flags;
+    address inputs;
+    usize ordinary;
 };
 
-extern "C" usize prepare_plan_inputs(address graph, address work, address roots, address rows,
-    u32 materialize, PlanInputsHost host) on cpu
-    requires nonzero(host.edges.source.edges) requires nonzero(host.edges.source.edge)
-    requires nonzero(host.edges.source.frame) requires nonzero(host.edges.source.write)
-    requires nonzero(host.edges.source.field) requires nonzero(host.edges.mark_frame)
-    requires nonzero(host.edges.publish) requires nonzero(host.next) requires nonzero(host.variable)
-    requires nonzero(host.begin) requires nonzero(host.finish);
+extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,
+    RelationSource source,cfn<u32,address,usize> variable) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(variable);
+
+extern "C" void release_relation_plan(EvaluationPlan plan) on cpu;
 
 extern "C" usize count_acyclic(Input input, Workspace work) on cpu;
 
@@ -78,13 +78,6 @@ extern "C" usize prune_identity_feedback(address graph,address edges,usize count
     requires nonzero(host.edge) requires nonzero(host.next) requires nonzero(host.exchange);
 extern "C" usize resolve_identity_binding(address context, usize root, cfn<usize,address,usize> next) on cpu
     requires nonzero(next);
-
-struct RoundSchedule {
-    Input graph;
-    Workspace work;
-    address schedule_flags;
-    address inputs;
-};
 
 struct RoundEdges { address before; address after; usize stride; usize condition; };
 enum PathEquivalence : u32 { Different=0; Equivalent=1; ResourceError=2; };
@@ -107,7 +100,7 @@ struct RoundHost {
     cfn<void,address> advance;
 };
 
-extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHost host) on cpu
+extern "C" void solve_relation(address context, EvaluationPlan schedule, RoundHost host) on cpu
     requires nonzero(host.bind_inputs) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
     requires nonzero(host.forget) requires nonzero(host.advance);

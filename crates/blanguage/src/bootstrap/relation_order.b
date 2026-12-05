@@ -247,32 +247,108 @@ extern "C" void release_reachable(RelationSelection selection) on cpu {
     free(selection.nodes.data);
 }
 
-extern "C" usize prepare_plan_inputs(address graph, address work, address roots, address rows,
-    u32 materialize, PlanInputsHost host) on cpu
-    requires nonzero(host.edges.source.edges) requires nonzero(host.edges.source.edge)
-    requires nonzero(host.edges.source.frame) requires nonzero(host.edges.source.write)
-    requires nonzero(host.edges.source.field) requires nonzero(host.edges.mark_frame)
-    requires nonzero(host.edges.publish) requires nonzero(host.next) requires nonzero(host.variable)
-    requires nonzero(host.begin) requires nonzero(host.finish)
-{
-    usize ordinary_count = 0u64;
-    usize end = 0u64;
-    usize id = host.next(roots);
-    while (id != WALK_END) {
-        u32 variable = host.variable(graph,id);
-        if (variable == 0) { ordinary_count += 1u64; }
-        usize first = end;
-        u64 flags = REACHABLE | (variable != 0 ? VARIABLE : 0u64);
-        if (materialize != 0 || variable == 0) {
-            host.begin(work,id);
-            u32 reads = walk_inputs(graph,work,WalkVisit(id,0),0,host.edges);
-            if (materialize != 0 && reads != 0) { flags |= READS; }
-            end = host.finish(work,first);
+
+struct PlanDependencies {
+    address nodes;
+    address frames;
+    address values;
+    usize length;
+    usize capacity;
+    usize stamp;
+    address rows;
+    address discovered;
+    usize count;
+};
+
+extern "C" u32 mark_plan_frame(address context,WalkVisit visit) on cpu {
+    let plan = unsafe_position<PlanDependencies>(context);
+    let marking = cell(plan.frames,visit.node,size_of<usize>());
+    if (unsafe_position<usize>(marking) == plan.stamp) { return 0; }
+    unsafe_position<usize>(marking) = plan.stamp;
+    return 1;
+}
+
+extern "C" void publish_plan_dependency(address context,WalkVisit visit) on cpu {
+    let plan = unsafe_position<PlanDependencies>(context);
+    let marking = cell(plan.nodes,visit.node,size_of<usize>());
+    if (unsafe_position<usize>(marking) == plan.stamp) { return; }
+    unsafe_position<usize>(marking) = plan.stamp;
+
+    if (plan.discovered != address()) {
+        let row = cell(plan.rows,visit.node,size_of<Dependencies>());
+        if ((unsafe_position<Dependencies>(row).flags & REACHABLE) == 0u64) {
+            unsafe_position<Dependencies>(row).flags = REACHABLE;
+            unsafe_position<usize>(cell(plan.discovered,plan.count,size_of<usize>())) = visit.node;
+            unsafe_position<PlanDependencies>(context).count = plan.count + 1u64;
         }
-        unsafe_position<Dependencies>(cell(rows,id,size_of<Dependencies>())) = Dependencies(first,end,flags);
-        id = host.next(roots);
     }
-    return ordinary_count;
+
+    if (plan.length == plan.capacity) {
+        let capacity = plan.capacity == 0u64 ? 8u64 : plan.capacity * 2u64;
+        let values = realloc(plan.values,capacity * size_of<usize>());
+        if (values == address()) { abort(); }
+        unsafe_position<PlanDependencies>(context).values = values;
+        unsafe_position<PlanDependencies>(context).capacity = capacity;
+    }
+    let values = unsafe_position<PlanDependencies>(context).values;
+    unsafe_position<usize>(cell(values,plan.length,size_of<usize>())) = visit.node;
+    unsafe_position<PlanDependencies>(context).length = plan.length + 1u64;
+}
+
+extern "C" EvaluationPlan prepare_relation_plan(address graph,WalkLimits limits,usize root,
+    RelationSource source,cfn<u32,address,usize> variable) on cpu
+    requires nonzero(source.edges) requires nonzero(source.edge) requires nonzero(source.frame)
+    requires nonzero(source.write) requires nonzero(source.field) requires nonzero(variable)
+{
+    let rows = plan_cells(limits.nodes,size_of<Dependencies>());
+    let ready = plan_cells(limits.nodes,size_of<usize>());
+    let evaluate = root != WALK_END;
+    let discovered = evaluate ? ready : address();
+    PlanDependencies dependencies = PlanDependencies(plan_cells(limits.nodes,size_of<usize>()),
+        plan_cells(limits.frames,size_of<usize>()),address(),0u64,0u64,0u64,rows,discovered,
+        evaluate ? 1u64 : limits.nodes);
+    if (evaluate) {
+        unsafe_position<Dependencies>(cell(rows,root,size_of<Dependencies>())).flags = REACHABLE;
+        unsafe_position<usize>(ready) = root;
+    }
+    let pending = address_of(dependencies);
+    let edges = WalkEdges(source,c_function(mark_plan_frame),c_function(publish_plan_dependency));
+    usize ordinary_count = 0u64;
+    usize index = 0u64;
+    while (index < dependencies.count) {
+        let id = evaluate ? unsafe_position<usize>(cell(ready,index,size_of<usize>())) : index;
+        let bound = variable(graph,id);
+        if (bound == 0) { ordinary_count += 1u64; }
+        let first = dependencies.length;
+        u64 flags = REACHABLE | (bound != 0 ? VARIABLE : 0u64);
+        if (evaluate || bound == 0) {
+            dependencies.stamp = id + 1u64;
+            let reads = walk_inputs(graph,pending,WalkVisit(id,0),0,edges);
+            if (evaluate && reads != 0) { flags |= READS; }
+        }
+        unsafe_position<Dependencies>(cell(rows,id,size_of<Dependencies>())) =
+            Dependencies(first,dependencies.length,flags);
+        index += 1u64;
+    }
+    free(dependencies.frames);
+    free(dependencies.nodes);
+
+    let input = Input(rows,dependencies.values,limits.nodes);
+    let work = Workspace(plan_cells(limits.nodes,size_of<State>()),
+        plan_cells(dependencies.length,size_of<usize>()),ready);
+    let flags = evaluate ? plan_cells(limits.nodes,1u64) : address();
+    let inputs = evaluate ? plan_cells(dependencies.count,size_of<usize>()) : address();
+    return EvaluationPlan(input,work,flags,inputs,ordinary_count);
+}
+
+extern "C" void release_relation_plan(EvaluationPlan plan) on cpu {
+    free(plan.inputs);
+    free(plan.schedule_flags);
+    free(plan.work.ready);
+    free(plan.work.users);
+    free(plan.work.states);
+    free(plan.graph.dependencies);
+    free(plan.graph.rows);
 }
 
 Dependencies input_row(Input input, usize index) on cpu {
@@ -662,7 +738,7 @@ bool round_unchanged(address context, usize count, inout RoundPaths paths, Round
     return true;
 }
 
-extern "C" void solve_relation(address context, RoundSchedule schedule, RoundHost host) on cpu
+extern "C" void solve_relation(address context, EvaluationPlan schedule, RoundHost host) on cpu
     requires nonzero(host.bind_inputs) requires nonzero(host.evaluate) requires nonzero(host.observe)
     requires nonzero(host.edges) requires nonzero(host.same_source) requires nonzero(host.equivalent_path)
     requires nonzero(host.forget) requires nonzero(host.advance)
