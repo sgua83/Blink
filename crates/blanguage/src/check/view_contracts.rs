@@ -2316,6 +2316,7 @@ fn converge_initializations(
                 .filter(|name| candidates || !known[*name].interface.initialization.is_empty())
                 .collect();
             let changed = crate::parallel::try_map(worker, tasks, |_| (), |_, name| {
+                let _required_scope = bounds::required_scope();
                 let function = functions[name];
                 let state = &known[name];
                 let old = &state.interface.initialization;
@@ -2361,6 +2362,7 @@ fn converge_access(
     // Borrow sources, stored writes and initialization are fixed before this stage.
     // Only the access requirements propagated through calls change between rounds.
     let direct = crate::parallel::try_map(worker, functions, |_| (), |_, (name, function)| {
+        let _required_scope = bounds::required_scope();
         let state = &known[name];
         let parameters = residency::input_parameters(&function.parameters, function.input_width);
         let mut access=BTreeMap::new();
@@ -2718,6 +2720,7 @@ fn converge(
     let mut ready: BTreeSet<_> = functions.keys().collect();
     while !ready.is_empty() {
         let changed = crate::parallel::try_map(worker, ready, Clone::clone, |worker, name| {
+            let _required_scope = bounds::required_scope();
             let function = functions[name];
             let state = &known[name];
             let loops = relation::Graph::loops(&loop_inputs[name], function, state.loop_scope(), known);
