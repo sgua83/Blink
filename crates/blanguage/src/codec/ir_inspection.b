@@ -152,7 +152,7 @@ void hex_word(IrHost host,address out,u64 word) on cpu requires nonzero(host.tex
     literal(host,out,"\"");
 }
 
-void write_fields(IrFields fields,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+void write_fields(IrFields fields,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     let shapes=address_of(SHAPE_OFFSETS[0]);
     let keys=address_of(SHAPE_LABELS[0]);
@@ -188,13 +188,144 @@ void write_fields(IrFields fields,address out,IrHost host) on cpu requires nonze
 }
 
 extern "C" void write_report_item(IrValue value,u64 ordinal,address out,IrHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     if(ordinal!=0u64){literal(host,out,",");}
     write_value(value,out,host);
 }
 
-void write_value(IrValue value,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+const array<u32,50> EMPTY_INSTRUCTION_SHAPES=array<u32,50>(0,0,0,0,0,0,0,0,0,0,0,0,74,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,105,106,0,108,0,0,0);
+
+IrValue nil() on cpu {return IrValue(address(),0u64,0u64,ValueKind::Null,0);}
+IrValue missing() on cpu {return IrValue(address(),0u64,0u64,ValueKind::Missing,0);}
+IrValue number(u64 n) on cpu {return IrValue(address(),n,0u64,ValueKind::Number,0);}
+IrValue enumeration(u32 role,u64 n) on cpu {return IrValue(address(),n,0u64,ValueKind::Label,role);}
+IrValue record(Node node,u32 role) on cpu {return IrValue(node.data,0u64,0u64,ValueKind::Record,role);}
+IrValue raw_type(Node node) on cpu {
+    return node.data==address() ? nil() : IrValue(node.data,0u64,0u64,ValueKind::Raw,0);
+}
+IrValue span_value(Span span,ValueKind kind,u32 role) on cpu {
+    return IrValue(span.data,span.count,span.stride,kind,role);
+}
+IrValue registers(Span span) on cpu {return span_value(span,ValueKind::RegisterList,0);}
+IrValue instructions(Span span) on cpu {return span_value(span,ValueKind::InstructionList,0);}
+IrValue record_list(Span span,u32 role) on cpu {return span_value(span,ValueKind::RecordList,role);}
+IrValue optional_register(Span span) on cpu {
+    return span.count==0u64 ? nil() : number(codec.ir_dataflow::word_at(span,0u64));
+}
+IrValue components(Span registers,Span offsets) on cpu {
+    return IrValue(registers.data,registers.count,address_bits(offsets.data),ValueKind::ComponentList,u32(registers.stride));
+}
+IrFields empty_row(u32 shape) on cpu {
+    array<IrValue,21> values;
+    for(i in 0..21){values[i]=missing();}
+    return IrFields(values,shape,0);
+}
+IrFields row<const N:u32>(u32 shape,read array<IrValue,N> values) on cpu {
+    IrFields out=empty_row(shape);
+    for(i in 0..N){out.values[i]=values[i];}
+    out.used=N;
+    return out;
+}
+
+IrFields instruction_row(View v,InstructionDetails extra,IrHost host) on cpu requires nonzero(host.ir.inspect) {
+    if(v.tag==OP_TEXTURE_BINDING_ADDRESS){return row(64,array<IrValue,2>(number(v.a),record(v.left,18)));}
+    if(v.tag==OP_TEXTURE_SAMPLE){return row(62,array<IrValue,4>(registers(v.first),record(v.left,18),registers(v.second),number(v.a)));}
+    if(v.tag==OP_TEXTURE_SIZE){return row(63,array<IrValue,3>(registers(v.first),record(v.left,18),number(v.a)));}
+    if(v.tag==OP_TEXTURE_LEVELS){return row(65,array<IrValue,2>(number(v.a),record(v.left,18)));}
+    if(v.tag==OP_TEXTURE_ADDRESS){return row(66,array<IrValue,2>(number(v.a),record(v.left,18)));}
+    if(v.tag==OP_TEXTURE_FORMAT){return row(67,array<IrValue,2>(number(v.a),record(v.left,18)));}
+    if(v.tag==OP_TEXTURE_READ){return row(68,array<IrValue,5>(number(v.a),record(v.left,18),registers(v.first),number(v.b),number(v.c)));}
+    if(v.tag==OP_TEXTURE_FETCH){return row(69,array<IrValue,4>(registers(v.first),record(v.left,18),registers(v.second),number(v.a)));}
+    if(v.tag==OP_TEXTURE_STORE){return row(189,array<IrValue,3>(record(v.left,18),registers(v.first),registers(v.second)));}
+    if(v.tag==OP_LOAD_INDEXED){return row(70,array<IrValue,4>(number(v.a),record(v.left,8),number(v.b),number(v.c)));}
+    if(v.tag==OP_STORE_INDEXED){return row(71,array<IrValue,4>(record(v.left,8),number(v.a),number(v.c),number(v.b)));}
+    if(v.tag==OP_ATOMIC){return row(72,array<IrValue,7>(optional_register(v.first),extra.detail,record(v.left,8),number(v.a),optional_register(v.second),IrValue(v.right.data,0u64,0u64,ValueKind::AtomicOperation,0),enumeration(2,v.d)));}
+    if(v.tag==OP_APPEND){return row(73,array<IrValue,4>(number(v.a),number(v.c),IrValue(address(),v.b,v.d,ValueKind::Prefix,0),components(v.first,v.second)));}
+    if(v.tag==OP_TILE_PUBLISH){return row(75,array<IrValue,2>(number(v.a),components(v.first,v.second)));}
+    if(v.tag==OP_TILE_COLLECTIVE){return row(76,array<IrValue,3>(extra.detail,number(v.a),components(v.first,v.second)));}
+    if(v.tag==OP_TILE_LENGTH){return row(77,array<IrValue,1>(number(v.a)));}
+    if(v.tag==OP_TILE_LANE){return row(78,array<IrValue,1>(number(v.a)));}
+    if(v.tag==OP_TILE_LOAD){return row(79,array<IrValue,4>(number(v.a),number(v.b),number(v.c),number(v.d)));}
+    if(v.tag==OP_SUBGROUP){return row(80,array<IrValue,4>(number(v.a),enumeration(5,v.c),optional_register(v.first),optional_register(v.second)));}
+    if(v.tag==OP_PRINT){return row(81,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==OP_INVOKE){
+        let call=host.ir.inspect(v.left);
+        return row(82,array<IrValue,7>(record(call.left,11),record_list(call.first,16),record_list(call.second,17),extra.detail,raw_type(call.right),registers(v.first),optional_register(v.second)));}
+    if(v.tag==OP_VIEW_LOAD){return row(83,array<IrValue,5>(number(v.a),registers(v.first),number(v.b),record(v.left,7),number(v.c)));}
+    if(v.tag==OP_RAY_QUERY){
+        let cull=v.right.data==address() ? nil() : number(host.ir.inspect(v.right).a);
+        return row(84,array<IrValue,7>(number(v.c),registers(v.second),registers(host.ir.inspect(v.left).first),number(v.a),number(v.b),cull,span_value(v.first,ValueKind::RayResult,0)));}
+    if(v.tag==OP_CONSTANT){return row(85,array<IrValue,3>(number(v.a),enumeration(0,v.c),IrValue(address(),v.b,0u64,ValueKind::Hex,0)));}
+    if(v.tag==OP_FUNCTION_ADDRESS){return row(86,array<IrValue,2>(number(v.a),record(v.left,11)));}
+    if(v.tag==OP_POSITION_ADDRESS){return row(87,array<IrValue,2>(number(v.a),record(v.left,10)));}
+    if(v.tag==OP_BUFFER_STRIDE){return row(88,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==OP_INDEX_VALUE){return row(89,array<IrValue,1>(number(v.a)));}
+    if(v.tag==OP_UNIFORM){return row(90,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==OP_LOAD_LOCAL){return row(91,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==OP_STORE_LOCAL){return row(92,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==OP_LOAD_LOCAL_INDEXED){return row(93,array<IrValue,5>(number(v.a),number(v.b),number(v.c),number(v.d),number(u64(unsafe_position<u32>(v.first.data)))));}
+    if(v.tag==OP_STORE_LOCAL_INDEXED){return row(94,array<IrValue,5>(number(v.a),number(v.b),number(v.c),number(u64(unsafe_position<u32>(v.first.data))),number(v.d)));}
+    if(v.tag==OP_LOAD){return row(95,array<IrValue,4>(number(v.a),number(v.b),number(v.c),number(v.d)));}
+    if(v.tag==OP_STORE){return row(96,array<IrValue,4>(number(v.a),number(v.b),number(v.c),number(v.d)));}
+    if(v.tag==OP_UNARY){return row(97,array<IrValue,3>(number(v.a),enumeration(6,v.c),number(v.b)));}
+    if(v.tag==OP_BINARY){return row(98,array<IrValue,4>(number(v.a),record(v.right,21),number(v.b),number(v.c)));}
+    if(v.tag==OP_INTEGER_DIVIDE){return row(99,array<IrValue,3>(record(v.right,22),number(v.a),record(v.left,23)));}
+    if(v.tag==OP_CAST){return row(100,array<IrValue,2>(number(v.a),number(v.b)));}
+    if(v.tag==OP_MATH){return row(101,array<IrValue,3>(number(v.a),enumeration(7,v.b),registers(v.first)));}
+    if(v.tag==OP_SELECT_VALUE){return row(102,array<IrValue,4>(number(v.a),number(v.b),number(v.c),number(v.d)));}
+    if(v.tag==OP_BRANCH){return row(103,array<IrValue,3>(number(v.a),instructions(v.first),instructions(v.second)));}
+    if(v.tag==OP_LOOP_VALUE){return row(104,array<IrValue,3>(instructions(v.first),number(v.a),instructions(v.second)));}
+    if(v.tag==OP_SCOPE){return row(107,array<IrValue,1>(instructions(v.first)));}
+    if(v.tag==OP_RAISE){return row(109,array<IrValue,1>(number(v.a)));}
+    if(v.tag==OP_CLEANUP){return row(110,array<IrValue,2>(extra.detail,instructions(v.first)));}
+
+    return empty_row(word_at(address_of(EMPTY_INSTRUCTION_SHAPES[0]),u64(v.tag)));
+}
+
+IrFields atomic_row(View v) on cpu {
+    let shapes=array<u32,11>(39,30,31,32,33,
+        40,34,35,36,37,38);
+    let shape=word_at(address_of(shapes[0]),u64(v.tag));
+    if(v.tag==0){return empty_row(shape);}
+    if(v.tag==5){return row(shape,array<IrValue,3>(number(v.a),number(v.b),enumeration(2,v.c)));}
+    return row(shape,array<IrValue,1>(number(v.a)));
+}
+
+void write_instruction(address instruction,address out,IrHost host) on cpu 
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
+    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
+    let extra=host.instruction(instruction);
+    IrFields fields=instruction_row(host.ir.inspect(Node(instruction,N_INSTRUCTION)),extra,host);
+    let values=address_of(fields.values[0]);
+    unsafe_position<IrValue>(at(values,u64(fields.used)*size_of<IrValue>()))=extra.source;
+    unsafe_position<IrValue>(at(values,(u64(fields.used)+1u64)*size_of<IrValue>()))=extra.generated;
+    write_fields(fields,out,host);
+}
+
+void write_borrowed_list(IrValue value,address out,IrHost host) on cpu 
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
+    requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
+    literal(host,out,"[");
+    u64 index=0u64;
+    while(index<value.word){
+        if(index!=0u64){literal(host,out,",");}
+        if(value.kind==ValueKind::ComponentList){
+            let offset=unsafe_position<u32>(at(unsafe_address(value.detail),index*u64(value.role)));
+            let register=unsafe_position<u64>(at(value.data,index*u64(value.role)));
+            write_fields(row(111,array<IrValue,2>(number(u64(offset)),number(register))),out,host);
+        }else{
+            let item=at(value.data,index*value.detail);
+            if(value.kind==ValueKind::InstructionList){write_instruction(item,out,host);}
+            else if(value.kind==ValueKind::RegisterList){host.number(out,unsafe_position<u64>(item));}
+            else{write_fields(host.project(IrValue(item,0u64,0u64,ValueKind::Record,value.role)),out,host);}
+        }
+        index+=1u64;
+    }
+    literal(host,out,"]");
+}
+
+void write_value(IrValue value,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     if(value.kind==ValueKind::Null){literal(host,out,"null");return;}
     if(value.kind==ValueKind::Boolean){
@@ -230,6 +361,23 @@ void write_value(IrValue value,address out,IrHost host) on cpu requires nonzero(
         return;
     }
     if(value.kind==ValueKind::Raw){host.raw(value,out);return;}
+    if(value.kind==ValueKind::Instruction){write_instruction(value.data,out,host);return;}
+    if(value.kind==ValueKind::InstructionList||value.kind==ValueKind::RegisterList||
+        value.kind==ValueKind::RecordList||value.kind==ValueKind::ComponentList){
+        write_borrowed_list(value,out,host);return;
+    }
+    if(value.kind==ValueKind::AtomicOperation){
+        write_fields(atomic_row(host.ir.inspect(Node(value.data,N_ATOMIC_OP))),out,host);return;
+    }
+    if(value.kind==ValueKind::Prefix){
+        write_fields(row(0,array<IrValue,2>(number(value.word),number(value.detail))),out,host);return;
+    }
+    if(value.kind==ValueKind::RayResult){
+        let result=Span(value.data,value.word,value.detail);
+        let shape=value.word==1u64 ? row(41,array<IrValue,1>(number(codec.ir_dataflow::word_at(result,0u64))))
+                                   : row(42,array<IrValue,1>(registers(result)));
+        write_fields(shape,out,host);return;
+    }
     write_fields(host.project(value),out,host);
 }
 
@@ -244,7 +392,7 @@ bool equal(IrText first,IrText second) on cpu {
 }
 
 extern "C" u32 write_named_item(IrValue value,IrText name,address out,IrHost host) on cpu
-    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+    requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     let fields=host.project(value);
     let actual=fields.values[0];
@@ -253,12 +401,12 @@ extern "C" u32 write_named_item(IrValue value,IrText name,address out,IrHost hos
     return 0;
 }
 
-extern "C" void write_report(IrValue value,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+extern "C" void write_report(IrValue value,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     write_value(value,out,host);
 }
 
-extern "C" u32 write_named_report(IrValue functions,IrText name,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw)
+extern "C" u32 write_named_report(IrValue functions,IrText name,address out,IrHost host) on cpu requires nonzero(host.project) requires nonzero(host.visit) requires nonzero(host.raw) requires nonzero(host.ir.inspect) requires nonzero(host.instruction)
     requires nonzero(host.text) requires nonzero(host.string) requires nonzero(host.number) {
     return host.visit(functions,out,name,1)==0 ? 1 : 0;
 }

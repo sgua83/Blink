@@ -29,12 +29,9 @@ pub(super) enum Record {
     Argument = 16,
     MemoryAccess = 17,
     Texture = 18,
-    AtomicOperation = 19,
-    RayResult = 20,
     BinaryOperator = 21,
     DivisionResult = 22,
     Divisor = 23,
-    Instruction = 24,
     Component = 25,
     Local = 26,
     ValueCode = 27,
@@ -112,7 +109,6 @@ enum List {
     Components = 3,
     Arguments = 4,
     MemoryAccesses = 5,
-    Instructions = 6,
     Scalars = 7,
     SortKeys = 8,
     Relations = 9,
@@ -220,6 +216,7 @@ enum ValueKind {
     Raw = 9,
     Position = 10,
     IntervalOrder = 11,
+    InstructionList = 13,
 }
 #[repr(u32)]
 #[derive(Clone, Copy)]
@@ -255,19 +252,6 @@ enum Shape {
     ReferenceArgument = 27,
     MemoryAccess = 28,
     Texture = 29,
-    AtomicStore = 30,
-    AtomicAdd = 31,
-    AtomicSub = 32,
-    AtomicExchange = 33,
-    AtomicMin = 34,
-    AtomicMax = 35,
-    AtomicAnd = 36,
-    AtomicOr = 37,
-    AtomicXor = 38,
-    AtomicLoad = 39,
-    AtomicCompareExchange = 40,
-    RayAny = 41,
-    RayClosest = 42,
     BinaryFAdd = 43,
     BinaryFSub = 44,
     BinaryFMul = 45,
@@ -287,55 +271,6 @@ enum Shape {
     DivisionBoth = 59,
     ConstantDivisor = 60,
     RegisterDivisor = 61,
-    InstructionTextureSample = 62,
-    InstructionTextureSize = 63,
-    InstructionTextureBindingAddress = 64,
-    InstructionTextureLevels = 65,
-    InstructionTextureAddress = 66,
-    InstructionTextureFormat = 67,
-    InstructionTextureRead = 68,
-    InstructionTextureFetch = 69,
-    InstructionLoadIndexed = 70,
-    InstructionStoreIndexed = 71,
-    InstructionAtomic = 72,
-    InstructionAppend = 73,
-    InstructionTileBarrier = 74,
-    InstructionTilePublish = 75,
-    InstructionTileCollective = 76,
-    InstructionTileLength = 77,
-    InstructionTileLane = 78,
-    InstructionTileLoad = 79,
-    InstructionSubgroup = 80,
-    InstructionPrint = 81,
-    InstructionCall = 82,
-    InstructionViewLoad = 83,
-    InstructionRayQuery = 84,
-    InstructionConstant = 85,
-    InstructionFunctionAddress = 86,
-    InstructionPositionAddress = 87,
-    InstructionBufferStride = 88,
-    InstructionIndex = 89,
-    InstructionUniform = 90,
-    InstructionLoadLocal = 91,
-    InstructionStoreLocal = 92,
-    InstructionLoadLocalIndexed = 93,
-    InstructionStoreLocalIndexed = 94,
-    InstructionLoad = 95,
-    InstructionStore = 96,
-    InstructionUnary = 97,
-    InstructionBinary = 98,
-    InstructionIntegerDivide = 99,
-    InstructionCast = 100,
-    InstructionMath = 101,
-    InstructionSelect = 102,
-    InstructionIf = 103,
-    InstructionLoop = 104,
-    InstructionBreak = 105,
-    InstructionContinue = 106,
-    InstructionScope = 107,
-    InstructionExit = 108,
-    InstructionRaise = 109,
-    InstructionCleanup = 110,
     Component = 111,
     Local = 112,
     ValueCode = 113,
@@ -481,12 +416,6 @@ impl ReportRecord for MemoryAccess {
 impl ReportRecord for TextureSource {
     const KIND: Record = Record::Texture;
 }
-impl ReportRecord for AtomicOp {
-    const KIND: Record = Record::AtomicOperation;
-}
-impl ReportRecord for RayResult {
-    const KIND: Record = Record::RayResult;
-}
 impl ReportRecord for BinaryOp {
     const KIND: Record = Record::BinaryOperator;
 }
@@ -495,9 +424,6 @@ impl ReportRecord for IntegerDivisionResult {
 }
 impl ReportRecord for IntegerDivisor {
     const KIND: Record = Record::Divisor;
-}
-impl ReportRecord for Inst {
-    const KIND: Record = Record::Instruction;
 }
 impl ReportRecord for (u32, Reg) {
     const KIND: Record = Record::Component;
@@ -589,9 +515,6 @@ impl ReportItem for CallArgument {
 }
 impl ReportItem for MemoryAccess {
     const KIND: List = List::MemoryAccesses;
-}
-impl ReportItem for Inst {
-    const KIND: List = List::Instructions;
 }
 impl ReportItem for Scalar {
     const KIND: List = List::Scalars;
@@ -862,6 +785,16 @@ impl Value {
         }
     }
 
+    fn instructions(values: &[Inst]) -> Self {
+        Self {
+            data: values.as_ptr().cast(),
+            word: values.len() as u64,
+            detail: size_of::<Inst>() as u64,
+            kind: ValueKind::InstructionList,
+            role: 0,
+        }
+    }
+
     fn iterator<T>(list: List, value: &T) -> Self {
         Self::borrowed(value, 0, ValueKind::List, list as u32)
     }
@@ -919,13 +852,7 @@ impl Row {
         row
     }
 
-    #[cfg(feature = "compiler")]
-    fn with_tail(mut self, values: [Value; 2]) -> Self {
-        let start = self.used as usize;
-        self.values[start..start + values.len()].copy_from_slice(&values);
-        self.used += values.len() as u32;
-        self
-    }
+
 }
 
 #[repr(C)]
@@ -973,6 +900,8 @@ impl ListConsumer {
 #[repr(C)]
 struct Host {
     project: unsafe extern "C" fn(Value) -> Row,
+    ir: dataflow::Host,
+    instruction: unsafe extern "C" fn(*const Inst) -> InstructionDetails,
     visit: unsafe extern "C" fn(Value, *const ArtifactSink, Text, u32) -> u32,
     raw: unsafe extern "C" fn(Value, *const ArtifactSink),
     text: unsafe extern "C" fn(*const ArtifactSink, Text),
@@ -1187,14 +1116,11 @@ unsafe extern "C" fn project(value: Value) -> Row {
         Record::Argument => describe_argument(unsafe { value.get::<CallArgument>() }),
         Record::MemoryAccess => describe_memory_access(unsafe { value.get::<MemoryAccess>() }),
         Record::Texture => describe_texture(unsafe { value.get::<TextureSource>() }),
-        Record::AtomicOperation => describe_atomic_operation(unsafe { value.get::<AtomicOp>() }),
-        Record::RayResult => describe_ray_result(unsafe { value.get::<RayResult>() }),
         Record::BinaryOperator => describe_binary_operator(unsafe { value.get::<BinaryOp>() }),
         Record::DivisionResult => {
             describe_division_result(unsafe { value.get::<IntegerDivisionResult>() })
         }
         Record::Divisor => describe_divisor(unsafe { value.get::<IntegerDivisor>() }),
-        Record::Instruction => describe_instruction(unsafe { value.get::<Inst>() }),
         Record::Component => describe_component(unsafe { value.get::<(u32, Reg)>() }),
         Record::Local => describe_local(unsafe { value.get::<Local<'_>>() }),
         Record::ValueCode => describe_value_code(unsafe { value.get::<ValueCode>() }),
@@ -1375,9 +1301,6 @@ unsafe extern "C" fn visit(value: Value, out: *const ArtifactSink, name: Text, n
                 Value::node(item)
             })
         }
-        List::Instructions => visit_items(consumer, unsafe { value.slice::<Inst>() }, |item| {
-            Value::node(item)
-        }),
         List::Scalars => visit_items(consumer, unsafe { value.slice::<Scalar>() }, |item| {
             label!(Label::Scalar, *item)
         }),
@@ -1790,40 +1713,6 @@ fn describe_texture(value: &TextureSource) -> Row {
     )
 }
 
-fn describe_atomic_operation(value: &AtomicOp) -> Row {
-    match value {
-        AtomicOp::Load => Row::new(Shape::AtomicLoad, []),
-        AtomicOp::Store(v) => Row::new(Shape::AtomicStore, [number!(*v)]),
-        AtomicOp::Add(v) => Row::new(Shape::AtomicAdd, [number!(*v)]),
-        AtomicOp::Sub(v) => Row::new(Shape::AtomicSub, [number!(*v)]),
-        AtomicOp::Exchange(v) => Row::new(Shape::AtomicExchange, [number!(*v)]),
-        AtomicOp::Min(v) => Row::new(Shape::AtomicMin, [number!(*v)]),
-        AtomicOp::Max(v) => Row::new(Shape::AtomicMax, [number!(*v)]),
-        AtomicOp::And(v) => Row::new(Shape::AtomicAnd, [number!(*v)]),
-        AtomicOp::Or(v) => Row::new(Shape::AtomicOr, [number!(*v)]),
-        AtomicOp::Xor(v) => Row::new(Shape::AtomicXor, [number!(*v)]),
-        AtomicOp::CompareExchange {
-            expected,
-            desired,
-            failure,
-        } => Row::new(
-            Shape::AtomicCompareExchange,
-            [
-                number!(*expected),
-                number!(*desired),
-                label!(Label::MemoryOrder, *failure),
-            ],
-        ),
-    }
-}
-
-fn describe_ray_result(value: &RayResult) -> Row {
-    match value {
-        RayResult::Any(register) => Row::new(Shape::RayAny, [number!(*register)]),
-        RayResult::Closest(registers) => Row::new(Shape::RayClosest, [Value::list(registers)]),
-    }
-}
-
 fn describe_binary_operator(value: &BinaryOp) -> Row {
     match value {
         BinaryOp::FAdd => Row::new(Shape::BinaryFAdd, []),
@@ -1871,412 +1760,22 @@ fn describe_divisor(value: &IntegerDivisor) -> Row {
     }
 }
 
-fn describe_instruction(value: &Inst) -> Row {
-    use InstKind::*;
-    let result = match &value.kind {
-        TextureSample {
-            result,
-            texture: source,
-            coordinate,
-            lod,
-        } => Row::new(
-            Shape::InstructionTextureSample,
-            [
-                Value::list(result),
-                Value::node(source),
-                Value::list(coordinate),
-                number!(*lod),
-            ],
-        ),
-        TextureSize {
-            result,
-            texture: source,
-            level,
-        } => Row::new(
-            Shape::InstructionTextureSize,
-            [Value::list(result), Value::node(source), number!(*level)],
-        ),
-        TextureBindingAddress {
-            dst,
-            texture: source,
-        } => Row::new(
-            Shape::InstructionTextureBindingAddress,
-            [number!(*dst), Value::node(source)],
-        ),
-        TextureLevels {
-            dst,
-            texture: source,
-        } => Row::new(
-            Shape::InstructionTextureLevels,
-            [number!(*dst), Value::node(source)],
-        ),
-        TextureAddress {
-            dst,
-            texture: source,
-        } => Row::new(
-            Shape::InstructionTextureAddress,
-            [number!(*dst), Value::node(source)],
-        ),
-        TextureFormat {
-            dst,
-            texture: source,
-        } => Row::new(
-            Shape::InstructionTextureFormat,
-            [number!(*dst), Value::node(source)],
-        ),
-        TextureRead {
-            dst,
-            texture: source,
-            coordinate,
-            level,
-            width,
-        } => Row::new(
-            Shape::InstructionTextureRead,
-            [
-                number!(*dst),
-                Value::node(source),
-                Value::list(coordinate),
-                number!(*level),
-                number!(*width as u8),
-            ],
-        ),
-        TextureStore { texture, coordinate, value } => Row::new(
-            Shape::InstructionTextureStore,
-            [Value::node(texture), Value::list(coordinate), Value::list(value)],
-        ),
-        TextureFetch {
-            result,
-            texture: source,
-            coordinate,
-            level,
-        } => Row::new(
-            Shape::InstructionTextureFetch,
-            [
-                Value::list(result),
-                Value::node(source),
-                Value::list(coordinate),
-                number!(*level),
-            ],
-        ),
-        LoadIndexed {
-            dst,
-            source,
-            offset,
-            word,
-        } => Row::new(
-            Shape::InstructionLoadIndexed,
-            [
-                number!(*dst),
-                Value::node(source),
-                number!(*offset),
-                number!(*word),
-            ],
-        ),
-        StoreIndexed {
-            source,
-            offset,
-            word,
-            value,
-        } => Row::new(
-            Shape::InstructionStoreIndexed,
-            [
-                Value::node(source),
-                number!(*offset),
-                number!(*word),
-                number!(*value),
-            ],
-        ),
-        Atomic(v) => Row::new(
-            Shape::InstructionAtomic,
-            [
-                v.result
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-                label!(Label::Scalar, v.scalar),
-                Value::node(&v.target),
-                number!(v.word),
-                v.offset
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-                Value::node(&v.op),
-                label!(Label::MemoryOrder, v.order),
-            ],
-        ),
-        Append(v) => Row::new(
-            Shape::InstructionAppend,
-            [
-                number!(v.accepted),
-                number!(v.target),
-                Value::node(&v.count),
-                Value::list(&v.values),
-            ],
-        ),
-        TileBarrier => Row::new(Shape::InstructionTileBarrier, []),
-        TilePublish(v) => Row::new(
-            Shape::InstructionTilePublish,
-            [number!(v.tile), Value::list(&v.values)],
-        ),
-        TileCollective(v) => Row::new(
-            Shape::InstructionTileCollective,
-            [
-                label!(Label::TileOp, v.op),
-                number!(v.tile),
-                Value::list(&v.results),
-            ],
-        ),
-        TileLength(dst) => Row::new(Shape::InstructionTileLength, [number!(*dst)]),
-        TileLane(dst) => Row::new(Shape::InstructionTileLane, [number!(*dst)]),
-        TileLoad {
-            dst,
-            tile,
-            index,
-            word,
-        } => Row::new(
-            Shape::InstructionTileLoad,
-            [
-                number!(*dst),
-                number!(*tile),
-                number!(*index),
-                number!(*word),
-            ],
-        ),
-        Subgroup {
-            dst,
-            op,
-            value,
-            argument,
-        } => Row::new(
-            Shape::InstructionSubgroup,
-            [
-                number!(*dst),
-                label!(Label::SubgroupOp, *op),
-                value
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-                argument
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-            ],
-        ),
-        Print { dst, value } => Row::new(Shape::InstructionPrint, [number!(*dst), number!(*value)]),
-        Call(v) => Row::new(
-            Shape::InstructionCall,
-            [
-                Value::node(&v.target),
-                Value::list(&v.arguments),
-                Value::list(&v.memory),
-                v.memory_use
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-                v.result
-                    .as_ref()
-                    .map_or(Value::NULL, |item| Value::raw(item)),
-                Value::list(&v.values),
-                v.error
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-            ],
-        ),
-        ViewLoad {
-            dst,
-            address,
-            index,
-            stride,
-            word,
-        } => Row::new(
-            Shape::InstructionViewLoad,
-            [
-                number!(*dst),
-                Value::list(address),
-                number!(*index),
-                Value::node(stride),
-                number!(*word),
-            ],
-        ),
-        RayQuery {
-            scene,
-            origin,
-            direction,
-            minimum,
-            maximum,
-            cull_back_faces,
-            result,
-        } => Row::new(
-            Shape::InstructionRayQuery,
-            [
-                number!(*scene),
-                Value::list(origin),
-                Value::list(direction),
-                number!(*minimum),
-                number!(*maximum),
-                cull_back_faces
-                    .as_ref()
-                    .map_or(Value::NULL, |number| number!(*number)),
-                Value::node(result),
-            ],
-        ),
-        Constant(dst, scalar, bits) => Row::new(
-            Shape::InstructionConstant,
-            [
-                number!(*dst),
-                label!(Label::Scalar, *scalar),
-                Value::hex(*bits),
-            ],
-        ),
-        FunctionAddress(dst, value) => Row::new(
-            Shape::InstructionFunctionAddress,
-            [number!(*dst), Value::node(value)],
-        ),
-        PositionAddress { dst, address } => Row::new(
-            Shape::InstructionPositionAddress,
-            [number!(*dst), Value::node(address)],
-        ),
-        BufferStride(dst, binding) => Row::new(
-            Shape::InstructionBufferStride,
-            [number!(*dst), number!(*binding)],
-        ),
-        Index(dst) => Row::new(Shape::InstructionIndex, [number!(*dst)]),
-        Uniform(dst, offset) => {
-            Row::new(Shape::InstructionUniform, [number!(*dst), number!(*offset)])
-        }
-        LoadLocal(dst, slot) => {
-            Row::new(Shape::InstructionLoadLocal, [number!(*dst), number!(*slot)])
-        }
-        StoreLocal(slot, value) => Row::new(
-            Shape::InstructionStoreLocal,
-            [number!(*slot), number!(*value)],
-        ),
-        LoadLocalIndexed {
-            dst,
-            base,
-            len,
-            index,
-            word,
-        } => Row::new(
-            Shape::InstructionLoadLocalIndexed,
-            [
-                number!(*dst),
-                number!(*base),
-                number!(*len),
-                number!(*index),
-                number!(*word),
-            ],
-        ),
-        StoreLocalIndexed {
-            base,
-            len,
-            index,
-            word,
-            value,
-        } => Row::new(
-            Shape::InstructionStoreLocalIndexed,
-            [
-                number!(*base),
-                number!(*len),
-                number!(*index),
-                number!(*word),
-                number!(*value),
-            ],
-        ),
-        Load {
-            dst,
-            binding,
-            index,
-            word,
-        } => Row::new(
-            Shape::InstructionLoad,
-            [
-                number!(*dst),
-                number!(*binding),
-                number!(*index),
-                number!(*word),
-            ],
-        ),
-        Store {
-            binding,
-            index,
-            word,
-            value,
-        } => Row::new(
-            Shape::InstructionStore,
-            [
-                number!(*binding),
-                number!(*index),
-                number!(*word),
-                number!(*value),
-            ],
-        ),
-        Unary { dst, op, a } => Row::new(
-            Shape::InstructionUnary,
-            [number!(*dst), label!(Label::UnaryOp, *op), number!(*a)],
-        ),
-        Binary { dst, op, a, b } => Row::new(
-            Shape::InstructionBinary,
-            [number!(*dst), Value::node(op), number!(*a), number!(*b)],
-        ),
-        IntegerDivide {
-            result,
-            src,
-            divisor,
-        } => Row::new(
-            Shape::InstructionIntegerDivide,
-            [Value::node(result), number!(*src), Value::node(divisor)],
-        ),
-        Cast { dst, src } => Row::new(Shape::InstructionCast, [number!(*dst), number!(*src)]),
-        Math { dst, op, args } => Row::new(
-            Shape::InstructionMath,
-            [number!(*dst), label!(Label::MathOp, *op), Value::list(args)],
-        ),
-        Select {
-            dst,
-            condition,
-            a,
-            b,
-        } => Row::new(
-            Shape::InstructionSelect,
-            [number!(*dst), number!(*condition), number!(*a), number!(*b)],
-        ),
-        If { condition, yes, no } => Row::new(
-            Shape::InstructionIf,
-            [number!(*condition), Value::list(yes), Value::list(no)],
-        ),
-        Loop {
-            condition,
-            test,
-            body: instructions,
-        } => Row::new(
-            Shape::InstructionLoop,
-            [
-                Value::list(condition),
-                number!(*test),
-                Value::list(instructions),
-            ],
-        ),
-        Break => Row::new(Shape::InstructionBreak, []),
-        Continue => Row::new(Shape::InstructionContinue, []),
-        Scope(instructions) => Row::new(Shape::InstructionScope, [Value::list(instructions)]),
-        Exit => Row::new(Shape::InstructionExit, []),
-        Raise(error) => Row::new(Shape::InstructionRaise, [number!(*error)]),
-        #[cfg(feature = "compiler")]
-        Cleanup {
-            slot,
-            body: instructions,
-            ..
-        } => Row::new(
-            Shape::InstructionCleanup,
-            [number!(*slot), Value::list(instructions)],
-        ),
-    };
-    #[cfg(feature = "compiler")]
-    {
-        result.with_tail([
-            value.source_site().map_or(Value::NULL, Value::node),
-            value.generated_origin().map_or(Value::NULL, Value::node),
-        ])
-    }
-    #[cfg(not(feature = "compiler"))]
-    {
-        result
+#[repr(C)]
+struct InstructionDetails { source: Value, generated: Value, detail: Value }
+
+unsafe extern "C" fn instruction(value: *const Inst) -> InstructionDetails {
+    let value = unsafe { &*value };
+    InstructionDetails {
+        source: compiler_value!(value.source_site().map_or(Value::NULL, Value::node)),
+        generated: compiler_value!(value.generated_origin().map_or(Value::NULL, Value::node)),
+        detail: match &value.kind {
+            InstKind::Atomic(value) => label!(Label::Scalar, value.scalar),
+            InstKind::TileCollective(value) => label!(Label::TileOp, value.op),
+            InstKind::Call(value) => value.memory_use.map_or(Value::NULL, |word| number!(word)),
+            #[cfg(feature = "compiler")]
+            InstKind::Cleanup { slot, .. } => number!(*slot),
+            _ => Value::MISSING,
+        },
     }
 }
 
@@ -2301,7 +1800,7 @@ fn describe_value_code(value: &ValueCode) -> Row {
             Value::iterator(List::Locals, &v.locals),
             Value::list(&v.inputs),
             Value::list(&v.outputs),
-            Value::list(&v.code),
+            Value::instructions(&v.code),
         ],
     )
 }
@@ -2471,7 +1970,7 @@ fn describe_stage(value: &Stage) -> Row {
             compiler_value!(v.generated_origin().map_or(Value::NULL, Value::node)),
             Value::list(&v.registers),
             Value::iterator(List::Locals, &v.locals),
-            Value::list(&v.code),
+            Value::instructions(&v.code),
             Value::list(&v.reads),
             Value::list(&v.writes),
             Value::list(&v.cross_access),
@@ -3368,6 +2867,8 @@ pub(super) fn report_record(value: &impl ReportRecord) -> String {
 fn host() -> Host {
     Host {
         project,
+        ir: dataflow::HOST,
+        instruction,
         visit,
         raw: emit_raw,
         text: emit_text,

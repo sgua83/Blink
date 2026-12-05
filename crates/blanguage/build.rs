@@ -92,6 +92,8 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
     let value_format_job = jobs.iter().position(|job| job.name == "value_format").unwrap();
     let shared_type_layout_job = jobs.iter().position(|job| job.name == "shared_type_layout").unwrap();
     let value_wire_job = jobs.iter().position(|job| job.name == "value_wire").unwrap();
+    let ir_dataflow_job = jobs.iter().position(|job| job.name == "shared_ir_dataflow").unwrap();
+    jobs.iter_mut().find(|job| job.name == "ir_inspection").unwrap().inputs.push(ir_dataflow_job);
     jobs[value_format_job].inputs.push(value_wire_job);
     for job in &mut jobs {
         if matches!(job.name, "resource_plan" | "resource_image") {
