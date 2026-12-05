@@ -1093,13 +1093,36 @@ void publish_facts(read dataset<Fact> atoms, atomic dataset<Fact> arena,
     publish(work,slot,NodeResult(FACTS,facts,live_until));
 }
 
+void solve_leaf_scope(read dataset<Code> codes, read dataset<Fact> atoms,
+                      atomic dataset<u32> work, atomic dataset<Fact> arena,
+                      Graph graph, Span leaf, NodePlan plan, u32 slot) on compute {
+    let environment=Bag(graph.environment.start,graph.environment.count,1);
+    Bag additions=Bag(graph.arena.start+plan.facts_begin,0,0);
+    for (index in leaf.start..leaf.start+leaf.count) {
+        let fact=unsafe_read(atoms,index);
+        if (!environment_contains(atoms,environment,fact)) {
+            write_fact(arena,additions.start+additions.count,fact);
+            additions.count+=1;
+        }
+    }
+    if (cross_conflict(codes,atoms,arena,environment,additions,Span(0,additions.count))) {
+        publish(work,slot,NodeResult(IMPOSSIBLE,Bag(0,0,0),0));
+        return;
+    }
+    publish(work,slot,NodeResult(FACTS,additions,plan.last_use));
+}
+
 u32 prepare_operation(read dataset<Code> codes,
                       read dataset<Node> nodes, read dataset<Fact> atoms,
                       atomic dataset<u32> work, atomic dataset<Fact> arena,
                       Graph graph, Node node, NodePlan plan, u32 id, u32 lane_count) on compute {
+    u32 slot=node_slot(graph,id);
+    if (node.kind==5) {
+        solve_leaf_scope(codes,atoms,work,arena,graph,node.leaf,plan,slot);
+        return 0;
+    }
     NodeResult left=result_at(nodes,work,graph,node.left);
     NodeResult right=result_at(nodes,work,graph,node.right);
-    u32 slot=node_slot(graph,id);
     if(node.kind==2 && (left.status==IMPOSSIBLE || right.status==IMPOSSIBLE)) {
         publish(work,slot,NodeResult(IMPOSSIBLE,Bag(0,0,0),0));
         return 0;

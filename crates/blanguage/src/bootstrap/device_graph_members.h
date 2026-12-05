@@ -2,8 +2,6 @@ module bootstrap.device_graph_members;
 import bootstrap.condition_required;
 
 struct SourceGraph {
- address records;
- address leaves;
  address reach;
  address names;
  address code_source;

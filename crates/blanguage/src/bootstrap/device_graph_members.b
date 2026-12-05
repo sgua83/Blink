@@ -1,6 +1,5 @@
 module bootstrap.device_graph_members;
 import bootstrap.condition_required;
-import bootstrap.condition_required_facts;
 import bootstrap.condition_index;
 import bootstrap.device_condition_symbols;
 import bootstrap.ordered_tree;
@@ -25,21 +24,19 @@ address graph_storage(u64 size) on cpu {
 void graph_release(address block) on cpu {
  HeapFree(GetProcessHeap(),0,block);
 }
-u64 mark_graph_leaves(RequiredDeviceRound round,SourceGraph owner) on cpu {
- unsafe_position<u8>(graph_entry<u8>(owner.reach,round.root))=u8(1);
+u64 mark_graph_leaves(RequiredDeviceRound round,address reach) on cpu {
+ unsafe_position<u8>(graph_entry<u8>(reach,round.root))=u8(1);
  u64 count=unsafe_position<OrderedTree>(round.environment).count;
  u64 index=round.root+1u64;
  while(index>0u64){
   index-=1u64;
-  if(graph_row<u8>(owner.reach,index)!=u8(0)){
+  if(graph_row<u8>(reach,index)!=u8(0)){
    let node=condition_fields(round.nodes,index);
    if(node.kind==NodeKind::Both||node.kind==NodeKind::Either){
-    unsafe_position<u8>(graph_entry<u8>(owner.reach,node.first))=u8(1);
-    unsafe_position<u8>(graph_entry<u8>(owner.reach,node.second))=u8(1);
+    unsafe_position<u8>(graph_entry<u8>(reach,node.first))=u8(1);
+    unsafe_position<u8>(graph_entry<u8>(reach,node.second))=u8(1);
    }else if(node.kind==NodeKind::Facts){
-    let value=required_leaf_value(round.records,round.environment,node.facts);
-    unsafe_position<RequiredValue>(graph_entry<RequiredValue>(owner.leaves,index))=value;
-    if(value.facts!=address()){count+=unsafe_position<OrderedTree>(value.facts).count;}
+    count+=unsafe_position<OrderedTree>(node.facts).count;
    }
   }
  }
@@ -47,15 +44,9 @@ u64 mark_graph_leaves(RequiredDeviceRound round,SourceGraph owner) on cpu {
 }
 extern "C" void release_device_source(address source) on cpu {
  let graph=unsafe_position<SourceGraph>(source);
- u64 index=0u64;
- while(index<graph.nodes){
-  let value=graph_row<RequiredValue>(graph.leaves,index);
-  if(value.record!=address()){release_required(graph.records,value);}
-  index+=1u64;
- }
  if(graph.names!=address()){graph_release(graph.names);}
  if(graph.code_source!=address()){graph_release(graph.code_source);}
- graph_release(graph.leaves);
+ graph_release(graph.reach);
  graph_release(source);
 }
 void collect_root_names(address roots,address names,inout u64 count) on cpu {
@@ -72,8 +63,10 @@ bool gather_source_graph(RequiredDeviceRound round,SourceGraph owner,inout u64 c
  if(!gather_graph_names(round.environment,owner.names,address_of(count))){return false;}
  u64 index=0u64;
  while(index<owner.nodes){
-  let leaf=graph_row<RequiredValue>(owner.leaves,index);
-  if(!gather_graph_names(leaf.facts,owner.names,address_of(count))){return false;}
+  if(graph_row<u8>(owner.reach,index)!=u8(0)){
+   let node=condition_fields(round.nodes,index);
+   if(node.kind==NodeKind::Facts&&!gather_graph_names(node.facts,owner.names,address_of(count))){return false;}
+  }
   index+=1u64;
  }
  collect_root_names(round.roots,owner.names,count);
@@ -84,12 +77,10 @@ extern "C" OpenSource open_source_graph(RequiredDeviceRound round) on cpu {
  u64 count=round.nodes.count;
  if(count>1073741823u64){return OpenSource(address(),0u64);}
  address source=graph_storage(size_of<SourceGraph>());
- u64 leaf_bytes=count*size_of<RequiredValue>();
- address leaves=graph_storage(leaf_bytes+count);
- let live=unsafe_address(address_bits(leaves)+leaf_bytes);
- SourceGraph owner=SourceGraph(round.records,leaves,live,address(),address(),count,0u64,0u64);
+ let live=graph_storage(count);
+ SourceGraph owner=SourceGraph(live,address(),address(),count,0u64,0u64);
  unsafe_position<SourceGraph>(source)=owner;
- let atoms=mark_graph_leaves(round,owner);
+ let atoms=mark_graph_leaves(round,live);
  let roots_count=unsafe_position<OrderedTree>(round.roots).count;
  if(atoms>=2147483648u64||roots_count>=2147483648u64){
   release_device_source(source);

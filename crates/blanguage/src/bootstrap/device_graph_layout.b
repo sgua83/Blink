@@ -21,9 +21,9 @@ struct PackedRequiredNode {
 };
 struct DeviceExtent { u64 facts; u64 height; };
 
-// Kind 4 is a completed disjunction from another region. Its facts are
-// read as an input, but a conjunction must still check its additions.
-bool packed_computation(u32 kind) on cpu { return kind==2 || kind==3; }
+// Kind 4 is a completed disjunction whose additions a conjunction still checks.
+// Kind 5 is a fact leaf with its own environment-scope job.
+bool packed_join(u32 kind) on cpu { return kind==2 || kind==3; }
 bool packed_fact_leaf(u32 kind) on cpu { return kind==1 || kind==4; }
 bool packed_disjunction(u32 kind) on cpu { return kind==3 || kind==4; }
 
@@ -265,7 +265,7 @@ void device_prune(address nodes,usize count,u32 environment) on cpu {
  while(at<count){
   address slot=unsafe_address(address_bits(nodes)+u64(at)*size_of<PackedRequiredNode>());
   PackedRequiredNode node=unsafe_position<PackedRequiredNode>(slot);
-  if(packed_computation(node.kind)){
+  if(packed_join(node.kind)){
    PackedRequiredNode left=unsafe_position<PackedRequiredNode>(unsafe_address(
     address_bits(nodes)+u64(node.left)*size_of<PackedRequiredNode>()));
    PackedRequiredNode right=unsafe_position<PackedRequiredNode>(unsafe_address(
@@ -295,7 +295,9 @@ bool device_extents(DeviceFrontierBuffers buffers,DeviceFactEnvelope envelope) o
   DeviceExtent extent=DeviceExtent(0u64,0u64);
   if(packed_fact_leaf(node.kind)){
    extent.facts=u64(node.leaf_count);
-  }else if(packed_computation(node.kind)){
+  }else if(node.kind==5){
+   extent=DeviceExtent(u64(node.leaf_count),1u64);
+  }else if(packed_join(node.kind)){
    DeviceExtent left=device_extent(buffers.extents,u64(node.left));
    DeviceExtent right=device_extent(buffers.extents,u64(node.right));
    extent.height=max(left.height,right.height)+1u64;
@@ -389,7 +391,7 @@ extern "C" u32 device_pruned_reachability(address nodes,usize count,u32 environm
   at-=1u64;
   if(unsafe_position<u8>(frontier_address<u8>(live,at))==u8(0)){continue;}
   PackedRequiredNode node=unsafe_position<PackedRequiredNode>(frontier_address<PackedRequiredNode>(nodes,at));
-  if(packed_computation(node.kind)){
+  if(packed_join(node.kind)){
    unsafe_position<u8>(frontier_address<u8>(live,u64(node.left)))=u8(1);
    unsafe_position<u8>(frontier_address<u8>(live,u64(node.right)))=u8(1);
   }
@@ -417,9 +419,11 @@ bool frontier_nodes(DeviceFrontierBuffers buffers,u32 layers,DeviceFactEnvelope 
   DeviceExtent extent=device_extent(buffers.extents,at);
   u32 level=u32(extent.height);
   DeviceFrontierNode plan=DeviceFrontierNode(level,level,0,0,0,0,0);
-  if(packed_computation(row.kind)){
+  if(packed_join(row.kind)){
    frontier_last_use(buffers,row.left,level);
    frontier_last_use(buffers,row.right,level);
+  }
+  if(level!=0){
    plan.facts_limit=u32(extent.facts);
    if(row.kind==3) {
     DeviceExtent a=device_extent(buffers.extents,u64(row.left));
@@ -534,6 +538,7 @@ FrontierAllocation frontier_take(DeviceFrontierBuffers buffers,u32 initial_head,
 }
 
 u64 frontier_class_words(DeviceFrontierBuffers buffers,PackedRequiredNode node) on cpu {
+ if(node.kind==5){return 0u64;}
  u64 names=u64(buffers.names);
  if(node.kind==3){
   DeviceExtent left=device_extent(buffers.extents,u64(node.left));

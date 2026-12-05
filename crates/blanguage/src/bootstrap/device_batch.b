@@ -158,6 +158,7 @@ DeviceSideExtent device_side_extent(address graphs,address nodes,address layers,
    array<u32,2> job=device_table_row<array<u32,2>>(jobs,u64(layer[0])+u64(index));
    array<u32,15> graph=device_table_row<array<u32,15>>(graphs,u64(job[0]));
    array<u32,6> node=device_table_row<array<u32,6>>(nodes,u64(graph[1])+u64(job[1]));
+   if(node[2]==5){continue;}
    u64 side=node[2]==3 ? u64(max(graph[4],1)) : u64(lanes);
    size+=side*2u64;
   }
