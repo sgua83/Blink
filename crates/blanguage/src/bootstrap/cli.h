@@ -4,31 +4,6 @@ import bootstrap.artifact_encoding;
 import bootstrap.metadata_read;
 import bootstrap.spirv_reports;
 
-// Argument bytes and the input index array are borrowed for the duration of the call.
-struct CliArgument {
-    address bytes;
-    u64 length;
-    u64 text;
-};
-
-struct LinkCommandHost {
-    address context;
-    cfn<void,address,u64> append_input;
-    cfn<void,address,address,u64> diagnostic;
-    cfn<void,address,address,u64> help;
-    cfn<void,address> version;
-    cfn<u32,address,u64> link;
-    cfn<u32,address,u64> archive;
-    cfn<u32,address,u64> host_archive;
-    cfn<u32,address,u64,u64,u64> stack_report;
-    cfn<void,address,u64,address,u64> complete;
-};
-
-extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost host) on cpu
-    requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
-    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive)
-    requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete);
-
 enum RunnerProgramStatus:u32 { Failed=0; Ready=1; Missing=2; Conditional=3; NativeBindings=4; };
 enum RunnerInput:u32 { DataFile=0; DataCount=1; Texture=2; Value=3; };
 enum RunnerDiagnostic:u32 { MissingProgram=0; ConditionalProgram=1; MissingValue=2; NonTextValue=3; };

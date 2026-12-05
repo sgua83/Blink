@@ -18,7 +18,7 @@ struct LinkCommandHost {
 }
 
 unsafe extern "C" {
-    #[link_name = "bootstrap.cli::run_link_command"]
+    #[link_name = "bootstrap.link_command::run_link_command"]
     fn run_link_command(arguments: *const ToolArgument, count: usize, host: LinkCommandHost);
 }
 

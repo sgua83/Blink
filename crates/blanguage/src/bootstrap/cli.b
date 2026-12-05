@@ -1,5 +1,6 @@
 module bootstrap.cli;
 import codec.number_text;
+import bootstrap.command_arguments;
 import bootstrap.artifact_buffer;
 import bootstrap.spirv_reports;
 import bootstrap.artifact_encoding;
@@ -14,49 +15,6 @@ import blink.windows.process_core;
 
 extern "C" address malloc(u64 length) on cpu from "ucrtbase.dll";
 extern "C" void free(address data) on cpu from "ucrtbase.dll";
-
-enum LinkCommand:u32 {
-    Link=0;
-    Archive=1;
-    HostArchive=2;
-    StackReport=3;
-    Help=4;
-    Version=5;
-};
-
-enum LinkArgumentError:u32 {
-    None=0;
-    ProductConflict=1;
-    MissingBudget=2;
-    BudgetText=3;
-    EmptyBudget=4;
-    InvalidBudget=5;
-    BudgetOverflow=6;
-    MissingOutputOperand=7;
-    BudgetWithoutReport=8;
-    MissingOutput=9;
-};
-
-struct LinkCommandLine {
-    LinkCommand command;
-    LinkArgumentError error;
-    u64 output_index;
-    u64 budget;
-    u64 has_budget;
-};
-
-struct LinkBudget {
-    u64 bytes;
-    LinkArgumentError error;
-};
-
-CliArgument argument_at(address arguments, u64 index) on cpu {
-    return unsafe_position<CliArgument>(unsafe_address(address_bits(arguments) + index * size_of<CliArgument>()));
-}
-
-u8 argument_byte(CliArgument argument, u64 index) on cpu {
-    return unsafe_position<u8>(unsafe_address(address_bits(argument.bytes) + index));
-}
 
 extern "C" void run_object_command(address command, address imports, u64 count,
     address context, ObjectCommandHost host) on cpu
@@ -121,7 +79,7 @@ void export_number(inout ExportSpan output, u64 number) on cpu {
 }
 
 void export_stem(inout ExportSpan output, ExportSpan name, u64 ordinal) on cpu {
-    CliArgument input = CliArgument(name.data, name.length, 1u64);
+    CommandArgument input = CommandArgument(name.data, name.length, 1u64);
     u64 source = 0u64;
     while (source < name.length) {
         u8 byte = argument_byte(input, source);
@@ -398,160 +356,9 @@ extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u
     free(names);
 }
 
-bool is_token<const N:u32 in {2,3,4,5,6,7,8,9,10,14,16,21}>(CliArgument argument, read array<u8,N> token) on cpu {
-    if (argument.length != u64(N)) { return false; }
-    u32 index = 0;
-    while (index < N) {
-        if (argument_byte(argument, u64(index)) != token[index]) { return false; }
-        index += 1;
-    }
-    return true;
-}
-
-LinkCommand product(CliArgument argument) on cpu {
-    if (is_token(argument, "--archive")) { return LinkCommand::Archive; }
-    if (is_token(argument, "--host-archive")) { return LinkCommand::HostArchive; }
-    if (is_token(argument, "--stack-report")) { return LinkCommand::StackReport; }
-    return LinkCommand::Link;
-}
-
-
-LinkBudget parse_budget(CliArgument argument) on cpu {
-    if (argument.text == 0u64) { return LinkBudget(0u64, LinkArgumentError::BudgetText); }
-    ParsedNumber number = unsigned_number<10>(argument.bytes, 0u64, argument.length, 18446744073709551615u64);
-    if (number.error == NumberError::Empty) { return LinkBudget(0u64, LinkArgumentError::EmptyBudget); }
-    if (number.error == NumberError::Invalid) { return LinkBudget(0u64, LinkArgumentError::InvalidBudget); }
-    if (number.error == NumberError::Overflow) { return LinkBudget(0u64, LinkArgumentError::BudgetOverflow); }
-    return LinkBudget(number.value, LinkArgumentError::None);
-}
-
-LinkCommandLine parse_link_arguments(address arguments, u64 count, address context, cfn<void,address,u64> append_input) on cpu
-    requires nonzero(append_input) {
-    LinkCommandLine result = LinkCommandLine(LinkCommand::Link, LinkArgumentError::None, count, 0u64, 0u64);
-    if (count == 0u64) {
-        result.command = LinkCommand::Help;
-        return result;
-    }
-    CliArgument first = argument_at(arguments, 0u64);
-    if (count == 1u64 && is_token(first, "--version")) {
-        result.command = LinkCommand::Version;
-        return result;
-    }
-    if (is_token(first, "--help")) {
-        result.command = LinkCommand::Help;
-        return result;
-    }
-
-    u64 index = 0u64;
-    while (index < count) {
-        CliArgument argument = argument_at(arguments, index);
-        LinkCommand requested = product(argument);
-        if (requested != LinkCommand::Link) {
-            if (result.command != LinkCommand::Link && result.command != requested) {
-                result.error = LinkArgumentError::ProductConflict;
-                return result;
-            }
-            result.command = requested;
-        } else if (is_token(argument, "--stack-budget")) {
-            index += 1u64;
-            if (index == count) {
-                result.error = LinkArgumentError::MissingBudget;
-                return result;
-            }
-            LinkBudget budget = parse_budget(argument_at(arguments, index));
-            if (budget.error != LinkArgumentError::None) {
-                result.error = budget.error;
-                return result;
-            }
-            result.budget = budget.bytes;
-            result.has_budget = 1u64;
-        } else if (is_token(argument, "-o")) {
-            index += 1u64;
-            if (index == count) {
-                result.error = LinkArgumentError::MissingOutputOperand;
-                return result;
-            }
-            result.output_index = index;
-        } else {
-            append_input(context, index);
-        }
-        index += 1u64;
-    }
-    if (result.has_budget != 0u64 && result.command != LinkCommand::StackReport) {
-        result.error = LinkArgumentError::BudgetWithoutReport;
-    } else if (result.output_index == count) {
-        result.error = LinkArgumentError::MissingOutput;
-    }
-    return result;
-}
-
 void command_message<const N:u32>(address context, cfn<void,address,address,u64> emit, read array<u8,N> text) on cpu
     requires nonzero(emit) {
     emit(context, address_of(text[0]), u64(N));
-}
-
-void link_error(LinkArgumentError error, LinkCommandHost host) on cpu
-    requires nonzero(host.diagnostic) {
-    if (error == LinkArgumentError::ProductConflict) {
-        command_message(host.context, host.diagnostic, "blink只能选择一种产物命令");
-    }
-    else if (error == LinkArgumentError::MissingBudget) {
-        command_message(host.context, host.diagnostic, "--stack-budget缺少字节数");
-    }
-    else if (error == LinkArgumentError::BudgetText) {
-        command_message(host.context, host.diagnostic, "--stack-budget需要十进制字节数");
-    }
-    else if (error == LinkArgumentError::EmptyBudget) {
-        command_message(host.context, host.diagnostic, "cannot parse integer from empty string");
-    }
-    else if (error == LinkArgumentError::InvalidBudget) {
-        command_message(host.context, host.diagnostic, "invalid digit found in string");
-    }
-    else if (error == LinkArgumentError::BudgetOverflow) {
-        command_message(host.context, host.diagnostic, "number too large to fit in target type");
-    }
-    else if (error == LinkArgumentError::MissingOutputOperand) {
-        command_message(host.context, host.diagnostic, "-o 缺少输出路径");
-    }
-    else if (error == LinkArgumentError::BudgetWithoutReport) {
-        command_message(host.context, host.diagnostic, "--stack-budget只用于--stack-report命令");
-    }
-    else if (error == LinkArgumentError::MissingOutput) {
-        command_message(host.context, host.diagnostic, "用法：blink <input.obj|library.lib>... -o <output.exe|output.dll>；B接口库使用 --archive，原生宿主库使用 --host-archive");
-    }
-}
-
-void link_complete<const N:u32>(LinkCommandHost host, u64 output, read array<u8,N> label) on cpu
-    requires nonzero(host.complete) {
-    host.complete(host.context, output, address_of(label[0]), u64(N));
-}
-
-extern "C" void run_link_command(address arguments, u64 count, LinkCommandHost host) on cpu
-    requires nonzero(host.append_input) requires nonzero(host.diagnostic) requires nonzero(host.help)
-    requires nonzero(host.version) requires nonzero(host.link) requires nonzero(host.archive)
-    requires nonzero(host.host_archive) requires nonzero(host.stack_report) requires nonzero(host.complete) {
-    LinkCommandLine line = parse_link_arguments(arguments, count, host.context, host.append_input);
-    if (line.error != LinkArgumentError::None) {
-        link_error(line.error, host);
-    } else if (line.command == LinkCommand::Help) {
-        command_message(host.context, host.help, "Blink linker\nblink --version\nblink <input.obj|library.lib>... -o <output.exe|output.dll>\nblink --archive <module.obj|library.lib>... -o <library.lib>\nblink --host-archive <module.obj|library.lib>... -o <host.lib>\nblink --stack-report <application.obj|library.lib>... -o <report.txt> [--stack-budget bytes]\n");
-    } else if (line.command == LinkCommand::Version) {
-        host.version(host.context);
-    } else if (line.command == LinkCommand::StackReport) {
-        if (host.stack_report(host.context, line.output_index, line.budget, line.has_budget) != 0) {
-            link_complete(host, line.output_index, "stack report");
-        }
-    } else if (line.command == LinkCommand::Archive) {
-        if (host.archive(host.context, line.output_index) != 0) {
-            link_complete(host, line.output_index, "archived");
-        }
-    } else if (line.command == LinkCommand::HostArchive) {
-        if (host.host_archive(host.context, line.output_index) != 0) {
-            link_complete(host, line.output_index, "host archived");
-        }
-    } else if (host.link(host.context, line.output_index) != 0) {
-        link_complete(host, line.output_index, "linked");
-    }
 }
 
 bool bind_runner_files(address arguments, u64 first, RunnerProgram shape, RunnerCommandHost host) on cpu
@@ -559,7 +366,7 @@ bool bind_runner_files(address arguments, u64 first, RunnerProgram shape, Runner
     u64 cursor = first;
     u64 dataset = 0u64;
     while (dataset < shape.datasets) {
-        CliArgument argument = argument_at(arguments, cursor);
+        CommandArgument argument = argument_at(arguments, cursor);
         RunnerInput input = RunnerInput::DataFile;
         if (argument.length != 0u64 && argument_byte(argument, 0u64) == 58) {
             input = RunnerInput::DataCount;
@@ -652,7 +459,7 @@ extern "C" void run_runner_command(address arguments, u64 count, RunnerCommandHo
     u64 first = 0u64;
     u32 timestamps = 0;
     if (count != 0u64) {
-        CliArgument initial = argument_at(arguments, 0u64);
+        CommandArgument initial = argument_at(arguments, 0u64);
         if (count == 1u64 && is_token(initial, "--version")) {
             host.version(host.context);
             return;
@@ -669,7 +476,7 @@ brun [--gpu-timestamps] <cpu|gpu> <module.b> <program> <module-root> <output-dir
 brun [--gpu-timestamps] gpu-image <file.bll|plugin.blplugin> <entry> <output-directory> <binding.bldata|:count>... [texture.bltex...] [-- value...]");
         return;
     }
-    CliArgument backend = argument_at(arguments, first);
+    CommandArgument backend = argument_at(arguments, first);
     bool image = is_token(backend, "gpu-image");
     bool gpu = image || is_token(backend, "gpu");
     if (!gpu && !is_token(backend, "cpu")) {
@@ -853,14 +660,14 @@ CompileError compile_number_error(NumberError error) on cpu {
     return CompileError::None;
 }
 
-ResourceOption resource_option(CliArgument argument) on cpu {
+ResourceOption resource_option(CommandArgument argument) on cpu {
     if (is_token(argument, "--jobs")) { return ResourceOption::Jobs; }
     if (is_token(argument, "--cpus")) { return ResourceOption::Cpus; }
     if (is_token(argument, "--max-parameter-bytes")) { return ResourceOption::ParameterLimit; }
     return ResourceOption::None;
 }
 
-CompileError parse_cpus(CliArgument argument, OperandSink operands) on cpu
+CompileError parse_cpus(CommandArgument argument, OperandSink operands) on cpu
     requires nonzero(operands.processor) {
     u64 begin = 0u64;
     while (begin <= argument.length) {
@@ -883,7 +690,7 @@ CompileError parse_cpus(CliArgument argument, OperandSink operands) on cpu
     return CompileError::None;
 }
 
-CompileCommand early_command(CliArgument argument) on cpu {
+CompileCommand early_command(CommandArgument argument) on cpu {
     if (is_token(argument, "inputs")) { return CompileCommand::Inputs; }
     if (is_token(argument, "x64")) { return CompileCommand::X64; }
     if (is_token(argument, "image")) { return CompileCommand::Image; }
@@ -892,7 +699,7 @@ CompileCommand early_command(CliArgument argument) on cpu {
     return CompileCommand::Unknown;
 }
 
-CompileCommand compiler_command(CliArgument argument) on cpu {
+CompileCommand compiler_command(CommandArgument argument) on cpu {
     if (is_token(argument, "layout")) { return CompileCommand::Layout; }
     if (is_token(argument, "ir")) { return CompileCommand::Ir; }
     if (is_token(argument, "-c")) { return CompileCommand::Object; }
@@ -907,7 +714,7 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
     CompileCommandLine result = line;
     u64 index = line.source_index + 1u64;
     while (index < count) {
-        CliArgument option = argument_at(arguments, index);
+        CommandArgument option = argument_at(arguments, index);
         if (is_token(option, "--module")) {
             result.mode = EntryMode::Module;
             result.entry_index = count;
@@ -918,7 +725,7 @@ CompileCommandLine parse_object_options(address arguments, u64 count, OperandSin
         result.error_index = index;
         if (operand == count) { result.error = CompileError::MissingOptionOperand; return result; }
         if (option.text == 0u64) { result.error = CompileError::OptionText; return result; }
-        CliArgument argument = argument_at(arguments, operand);
+        CommandArgument argument = argument_at(arguments, operand);
         if (is_token(option, "-o")) { result.output_index = operand; }
         else if (is_token(option, "-I")) { result.root_index = operand; }
         else if (is_token(option, "--stack-report")) { result.report_index = operand; }
@@ -960,7 +767,7 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
         CompileCommand::Unknown, CompileError::None, CompileError::None, 0,
         0u64, count, count, count, count, count, count, 0u64, 0u64, EntryMode::Application, CompilerResources::Available, 0u64, 0u64);
     if (count == 0u64) { result.command = CompileCommand::Help; return result; }
-    CliArgument first = argument_at(arguments, 0u64);
+    CommandArgument first = argument_at(arguments, 0u64);
     if (count == 1u64 && is_token(first, "--version")) { result.command = CompileCommand::Version; return result; }
     result.command = early_command(first);
     if (result.command != CompileCommand::Unknown) {
@@ -988,7 +795,7 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
         result.error_index = index;
         u64 operand = index + 1u64;
         if (operand == count) { result.prefix_error = CompileError::MissingResourceOperand; return result; }
-        CliArgument argument = argument_at(arguments, operand);
+        CommandArgument argument = argument_at(arguments, operand);
         if (argument.text == 0u64) { result.prefix_error = CompileError::ResourceText; return result; }
         if (option == ResourceOption::Jobs) {
             if (result.jobs != 0u64) { result.prefix_error = CompileError::DuplicateJobs; return result; }
@@ -1016,7 +823,7 @@ CompileCommandLine parse_compile_arguments(address arguments, u64 count, Operand
     else if (result.jobs != 0u64) { result.resources = CompilerResources::Workers; }
     result.command_index = index;
     if (index == count) { result.command = CompileCommand::Help; return result; }
-    CliArgument command = argument_at(arguments, index);
+    CommandArgument command = argument_at(arguments, index);
     if (is_token(command, "--help")) { result.command = CompileCommand::Help; return result; }
     if (command.text == 0u64) { result.error = CompileError::CommandText; return result; }
     result.command = compiler_command(command);
@@ -1225,7 +1032,7 @@ CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu {
         CodeInput::Entry, CodeQuery::Code, CompileError::CodeUsage, CodeSelector::Sections,
         1u64, count, 0u64, 0u64, 0u64);
     if (count <= 1u64) { return line; }
-    CliArgument input = argument_at(arguments, 1u64);
+    CommandArgument input = argument_at(arguments, 1u64);
     if (is_token(input, "--object")) {
         line.input = CodeInput::Object;
         line.error = CompileError::ObjectCodeUsage;
@@ -1240,8 +1047,8 @@ CodeCommandLine parse_code_arguments(address arguments, u64 count) on cpu {
     while (index < count) {
         u64 operand = index + 1u64;
         if (operand == count) { return line; }
-        CliArgument option = argument_at(arguments, index);
-        CliArgument value = argument_at(arguments, operand);
+        CommandArgument option = argument_at(arguments, index);
+        CommandArgument value = argument_at(arguments, operand);
         if (is_token(option, "--observations") && line.observations_index == count) {
             line.observations_index = operand;
         } else if (is_token(option, "--source-range") && line.query == CodeQuery::Code) {
@@ -1298,7 +1105,7 @@ IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink opera
     bool has_instances = false;
     u64 index = 2u64;
     while (index < count) {
-        CliArgument option = argument_at(arguments, index);
+        CommandArgument option = argument_at(arguments, index);
         if (is_token(option, "--module")) {
             if (explicit_mode) { line.error = CompileError::IrModeRepeated; return line; }
             explicit_mode = true;
@@ -1308,7 +1115,7 @@ IrCommandLine parse_ir_arguments(address arguments, u64 count, OperandSink opera
 
         u64 operand = index + 1u64;
         if (operand == count || option.text == 0u64) { line.error = CompileError::IrUsage; return line; }
-        CliArgument value = argument_at(arguments, operand);
+        CommandArgument value = argument_at(arguments, operand);
         if (is_token(option, "-I")) {
             line.root_index = operand;
         } else if (is_token(option, "--entry") || is_token(option, "--program")) {
@@ -1363,7 +1170,7 @@ LayoutCommandLine parse_layout_arguments(address arguments, u64 count) on cpu {
     while (index < count) {
         u64 operand = index + 1u64;
         if (operand == count) { return line; }
-        CliArgument option = argument_at(arguments, index);
+        CommandArgument option = argument_at(arguments, index);
         if (option.text == 0u64) { return line; }
         if (is_token(option, "-I")) {
             line.root_index = operand;
@@ -1389,7 +1196,7 @@ X64CommandLine parse_x64_arguments(address arguments, u64 count) on cpu {
     while (index < count) {
         u64 operand = index + 1u64;
         if (operand == count) { return line; }
-        CliArgument option = argument_at(arguments, index);
+        CommandArgument option = argument_at(arguments, index);
         if (option.text == 0u64) { return line; }
         bool ip = is_token(option, "--ip");
         bool offset = is_token(option, "--offset");
@@ -1399,7 +1206,7 @@ X64CommandLine parse_x64_arguments(address arguments, u64 count) on cpu {
             line.error = CompileError::X64Option;
             return line;
         }
-        CliArgument value = argument_at(arguments, operand);
+        CommandArgument value = argument_at(arguments, operand);
         if (value.text == 0u64) { return line; }
         bool hex = value.length >= 2u64 && argument_byte(value, 0u64) == 48 && argument_byte(value, 1u64) == 120;
         ParsedNumber number = hex ? unsigned_number<16>(value.bytes, 2u64, value.length, 18446744073709551615u64) :
@@ -1452,7 +1259,7 @@ void query_literal<const N:u32>(ArtifactSink sink,read array<u8,N> text) on cpu 
 void query_raw(ArtifactSink sink,EncodedBytes text) on cpu requires nonzero(sink.append) {
     sink.append(sink.context,text.data,text.length);
 }
-void query_text(ArtifactSink sink,CliArgument text) on cpu requires nonzero(sink.append) {
+void query_text(ArtifactSink sink,CommandArgument text) on cpu requires nonzero(sink.append) {
     json_string(sink,EncodedBytes(text.bytes,text.length));
 }
 void query_optional(ArtifactSink sink,address args,u64 count,u64 index) on cpu requires nonzero(sink.append) {

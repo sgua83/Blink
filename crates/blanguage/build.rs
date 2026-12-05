@@ -327,9 +327,11 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "export_output" => {
                     &["host_file", "path_core", "ast_storage", "metadata_read", "artifact_encoding"]
                 }
+                "command_arguments" => &["process_core"],
+                "link_command" => &["command_arguments", "process_core", "number_text"],
                 "cli" => {
                     &["artifact_buffer", "artifact_encoding", "spirv_observation", "spirv_reports", "spirv_file",
-                        "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest", "number_text"]
+                        "export_output", "program_description", "host_file", "ast_storage", "metadata_read", "build_digest", "number_text", "command_arguments", "process_core"]
                 }
                 "spirv_file" => {
                     &["spirv_observation", "spirv_reports", "host_file", "path_core", "ast_storage"]
@@ -351,6 +353,13 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
             }
             if name == "fact_key" {
                 jobs[index].instances = &["order_fact<0>", "order_fact<1>"];
+            }
+            if name == "command_arguments" {
+                jobs[index].instances = &[
+                    "is_token<2>", "is_token<3>", "is_token<4>", "is_token<5>", "is_token<6>",
+                    "is_token<7>", "is_token<8>", "is_token<9>", "is_token<10>", "is_token<14>",
+                    "is_token<16>", "is_token<21>",
+                ];
             }
             if name == "names" {
                 jobs[index].instances = &[
@@ -483,6 +492,8 @@ const MODULES: &[&str] = &[
     "participation",
     "export_output",
     "program_description",
+    "command_arguments",
+    "link_command",
     "cli",
     "numeric_literal",
     "build_graph",
