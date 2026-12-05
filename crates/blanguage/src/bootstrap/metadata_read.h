@@ -112,6 +112,7 @@ struct ManifestReceiver {
     ManifestWriter json;
     ReadBytes artifact_digest;
 };
+// With an expected identity, an incompatible source is absent from the reuse path.
 extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver receiver, address expected) on cpu
     requires nonzero(receiver.valid_text) requires nonzero(receiver.name)
     requires nonzero(receiver.selection) requires nonzero(receiver.source)

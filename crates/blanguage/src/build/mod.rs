@@ -1,12 +1,1321 @@
 //! 正式入口构建：复用实际源码与公开合同编译，原链接器消费当前模块代码。
-mod object;
-mod identity;
+mod object {
+    //! 正式COFF对象的构建输入与最终产物复用；链接端不参与。
+    use std::sync::Arc;
+    use super::{ArtifactPublication, Result, identity, produce, publish};
+    use crate::{file_bytes::{host_path, HostFilePart, HostWriteResult}, module::{CompiledInterface, Imports},
+        object::Object, source_path::{self, UnitSpan}};
+    use std::{cell::{RefCell, UnsafeCell}, io::Error, path::{Path, PathBuf}, sync::OnceLock};
+    /// 与现有三个-c分支相同的产物选择。
+    #[derive(Clone, Copy)]
+    pub enum ObjectKind<'a> {
+        Module(&'a [String]),
+        Application(&'a str),
+        Library { entry: &'a str, prefix: &'a str },
+    }
+    pub struct ObjectCompilation {
+        pub object: Object,
+        pub artifact: PathBuf,
+        pub reused: bool,
+    }
+    unsafe extern "C" {
+        #[link_name = "bootstrap.host_file::write_object_stack_report"]
+        fn write_object_stack_report(input: UnitSpan, output: UnitSpan, parent: UnitSpan,
+            context: *mut std::ffi::c_void, render: unsafe extern "C" fn(*mut std::ffi::c_void) -> HostFilePart)
+            -> HostWriteResult;
+    }
+
+    impl ObjectCompilation {
+        #[doc(hidden)]
+        pub fn write_stack_report(&self, output: &Path, budget: Option<u64>) -> std::io::Result<()> {
+            struct Report<'a> {
+                object: &'a Object,
+                budget: Option<u64>,
+                text: String,
+            }
+
+            unsafe extern "C" fn render(context: *mut std::ffi::c_void) -> HostFilePart {
+                let report = unsafe { &mut *context.cast::<Report<'_>>() };
+                report.text = report.object.stack_report(report.budget);
+                report.text.as_bytes().into()
+            }
+
+            let input = host_path(&self.artifact)?;
+            let parent = host_path(output.parent().unwrap_or(Path::new("")))?;
+            let output = host_path(output)?;
+            let mut report = Report { object: &self.object, budget, text: String::new() };
+            unsafe {
+                write_object_stack_report(
+                    UnitSpan::of(&input[..input.len() - 1]),
+                    UnitSpan::of(&output[..output.len() - 1]),
+                    UnitSpan::of(&parent[..parent.len() - 1]),
+                    std::ptr::from_mut(&mut report).cast(), render,
+                )
+            }.into_result()
+        }
+    }
+
+    fn error(value: impl ToString) -> Error { Error::other(value.to_string()) }
+    pub fn compile_object(
+        path: &Path, root: &Path, dependencies: &[Object], kind: ObjectKind<'_>, output: &Path,
+    ) -> Result<ObjectCompilation> {
+        crate::Compiler::available()?.build_object(path, root, dependencies, kind, output)
+    }
+    impl crate::Compiler {
+        /// Builds one object using the normal inputs, cache and compiler workers.
+        /// If this request executes an ordinary-function borrow solve, the observer
+        /// receives its start and return on the worker, with the actual function
+        /// names and source spans. The return describes the solve, not the build.
+        pub fn build_object_observed(
+            &self, path: &Path, root: &Path, dependencies: &[Object], kind: ObjectKind<'_>, output: &Path,
+            observe: impl for<'a> Fn(crate::compiler::BorrowSolveEvent<'a>) + Send + Sync + 'static,
+        ) -> Result<ObjectCompilation> {
+            let mut compiler = self.clone();
+            compiler.borrow_solve_observer = Some(std::sync::Arc::new(observe));
+            compiler.build_object(path, root, dependencies, kind, output)
+        }
+        pub fn build_object(
+            &self, path: &Path, root: &Path, dependencies: &[Object], kind: ObjectKind<'_>, output: &Path,
+        ) -> Result<ObjectCompilation> {
+            self.build_object_graph(path, root, kind, output, Imports::new(dependencies))
+        }
+
+        /// Builds an object using the declared interfaces of compiled providers.
+        pub fn build_object_with_interfaces(
+            &self, path: &Path, root: &Path, interfaces: Vec<CompiledInterface>, kind: ObjectKind<'_>, output: &Path,
+        ) -> Result<ObjectCompilation> {
+            self.build_object_graph(path, root, kind, output, Imports::interfaces(interfaces))
+        }
+    }
+    pub(super) struct ModuleEmission {
+        pub(super) contracts: crate::module::ContractBuild,
+        pub(super) code: crate::module::ModuleCodeBuild,
+        manifest: Vec<u8>,
+        artifact: PathBuf,
+        replace_existing: bool,
+    }
+    impl ModuleEmission {
+        pub(super) fn emit(self, worker: &crate::compiler::Worker) -> Result<ObjectCompilation> {
+            let Self { contracts, code, manifest, artifact, replace_existing } = self;
+            let code = code.assemble();
+            let object = contracts.contract.emit(&code, worker).map_err(error)?;
+            drop(code);
+            let bytes = object.build_bytes(&manifest).map_err(error)?;
+            publish(&artifact, replace_existing, &bytes, None, ArtifactPublication::Generation)?;
+            Ok(ObjectCompilation { object, artifact, reused: false })
+        }
+    }
+
+    pub(super) fn prepare_importing(
+        worker: &crate::compiler::Worker, path: &Path, root: &Path,
+        kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: &super::Inputs,
+        load: impl FnOnce() -> crate::codec::Result<Imports>,
+    ) -> Result<ObjectCompilation> {
+        let source = declare_importing(worker, path, root, kind, output, inputs, load, None)?;
+        build_declared(worker, kind, source)
+    }
+
+    pub(super) struct DeclaredObject {
+        pub(super) module: String,
+        pub(super) declarations: std::sync::Arc<crate::Declarations>,
+        requested: Vec<crate::ast::Result<crate::frontend::ExportRequest>>,
+        imports: Imports,
+        used: std::cell::RefCell<super::InputDeclarations>,
+        path: PathBuf,
+        root: PathBuf,
+        artifact: PathBuf,
+        replace_existing: bool,
+    }
+
+    impl DeclaredObject {
+        pub(super) fn interface(&self) -> crate::module::ModuleInterface {
+            crate::module::ModuleInterface::declared(&self.declarations, &self.module)
+        }
+    }
+
+    pub(super) fn declare_importing(
+        worker: &crate::compiler::Worker, path: &Path, root: &Path,
+        kind: ObjectKind<'_>, output: super::Artifact<'_>, inputs: &super::Inputs,
+        load: impl FnOnce() -> crate::codec::Result<Imports>, jobs: Option<&mut Vec<crate::frontend::WorldJob>>,
+    ) -> Result<DeclaredObject> {
+        // .h是模块来源；纯类型模块不依赖伪造的.b。
+        let header = source_path::with_extension(path, u16::from(b'h'));
+        let artifact = output.path.to_path_buf();
+        let imports = load().map_err(|value| crate::ast::Diagnostic {
+                source: crate::ast::Source { path: path.to_path_buf(), text: "".into() },
+                span: crate::ast::Span::default(), code: "B270", message: value.to_string(),
+            })?;
+        let imported = (!imports.modules.is_empty()).then_some(&imports);
+        let requests = match kind { ObjectKind::Module(requests) => requests, _ => &[] };
+        let used = std::cell::RefCell::default();
+        let (declarations, module, requests) = crate::frontend::read_declarations(
+            path, root, imported, requests, worker, Some(inputs), Some(&used),
+        )?;
+        let requested = requests.map(|request| request.map(std::borrow::Cow::into_owned)).collect();
+        let world = crate::frontend::prepare_declared_world(declarations, worker, path, Some(used), jobs)?;
+        Ok(DeclaredObject {
+            module, declarations: world.declarations, requested, imports,
+            used: world.build_declarations.unwrap(), path: header, root: root.to_path_buf(), artifact,
+            replace_existing: output.replace_existing,
+        })
+    }
+
+    fn reuse_object(
+        artifact: &Path,
+        source: &identity::SourceInputs,
+        declarations: &crate::Declarations,
+        imported: Option<&Imports>,
+    ) -> Result<Option<ObjectCompilation>> {
+        let Some(bytes) = crate::object::ObjectBytes::read_optional(artifact)? else { return Ok(None); };
+        let reader = crate::object::ObjectReader::new(&bytes).map_err(error)?;
+        let Some(bytes) = reader.build_inputs().map_err(error)? else { return Ok(None); };
+        let Some(stored) = identity::match_source(bytes, source)? else { return Ok(None); };
+        let inputs = reader.reuse_inputs().map_err(error)?;
+        if !stored.matches_object(declarations, imported, inputs.imports()) {
+            return Ok(None);
+        }
+        Ok(inputs.restore().map_err(error)?.map(|object| ObjectCompilation {
+            object, artifact: artifact.to_path_buf(), reused: true,
+        }))
+    }
+
+    pub(super) enum ModulePreparation {
+        Reused(ObjectCompilation),
+        Source(Box<ModuleSource>),
+    }
+
+    pub(super) struct ModuleSource {
+        input: DeclaredObject,
+        identity: identity::SourceInputs,
+        interface: Option<crate::module::ModuleInterface>,
+    }
+
+    pub(super) fn module_source(
+        worker: &crate::compiler::Worker, input: DeclaredObject, instances: &[String],
+        interface: Option<crate::module::ModuleInterface>,
+    ) -> Result<Box<ModuleSource>> {
+        let world = crate::World::new(input.declarations.clone(), worker.clone());
+        let identity = identity::sources(&input.path, &input.root, identity::Selection::Module(instances.to_vec()),
+            worker.compiler().max_parameter_bytes(), &world, &input.module, true)?;
+        Ok(Box::new(ModuleSource { input, identity, interface }))
+    }
+
+    pub(super) fn prepare_module(
+        worker: &crate::compiler::Worker, input: DeclaredObject, instances: &[String],
+        interface: Option<crate::module::ModuleInterface>,
+    ) -> Result<ModulePreparation> {
+        let source = module_source(worker, input, instances, interface)?;
+        let input = &source.input;
+        let imported = (!input.imports.modules.is_empty()).then_some(&input.imports);
+        let (reused, _) = produce(
+            input.replace_existing, (),
+            |_| reuse_object(&input.artifact, &source.identity, &input.declarations, imported)
+                .map(|value| value.map(Some)),
+            |_| Ok(None),
+        )?;
+        if let Some(object) = reused {
+            return Ok(ModulePreparation::Reused(object));
+        }
+        Ok(ModulePreparation::Source(source))
+    }
+
+    struct BindingReceipt {
+        instances: crate::ast::Result<crate::check::BoundModuleInstances>,
+        declarations: super::InputDeclarations,
+    }
+
+    enum InstanceWork {
+        Arguments(crate::check::ModuleInstanceArguments),
+        Bound(crate::ast::Result<crate::generics::Instance>, super::InputDeclarations),
+    }
+
+    struct InstanceBindings {
+        declaration: u64,
+        plan: crate::check::ModulePlan,
+        work: Vec<UnsafeCell<Option<InstanceWork>>>,
+    }
+
+    // The B graph gives each instance slot to one job, then joins all jobs before moving the slots.
+    unsafe impl Sync for InstanceBindings {}
+
+    enum BindingOutput {
+        Bound(BindingReceipt),
+        Expanded(InstanceBindings, super::InputDeclarations),
+    }
+
+    impl BindingOutput {
+        fn finish(self) -> BindingReceipt {
+            match self {
+                Self::Bound(receipt) => receipt,
+                Self::Expanded(expanded, mut declarations) => {
+                    let instances = expanded.work.into_iter().map(|slot| {
+                        let Some(InstanceWork::Bound(instance, used)) = slot.into_inner() else { unreachable!() };
+                        declarations.merge(used);
+                        instance
+                    }).collect::<crate::ast::Result<Vec<_>>>();
+                    BindingReceipt {
+                        instances: instances.map(|instances| crate::check::BoundModuleInstances::new(instances, expanded.plan)),
+                        declarations,
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) struct ModuleBindings {
+        source: Box<ModuleSource>,
+        work: Vec<(crate::check::ModuleBinding, OnceLock<BindingOutput>)>,
+    }
+
+    impl ModuleSource {
+        pub(super) fn bind(self: Box<Self>) -> ModuleBindings {
+            let work = crate::check::module_bindings(&self.input.declarations, &self.input.module,
+                self.input.requested.len()).into_iter().map(|binding| (binding, OnceLock::new())).collect();
+            ModuleBindings { source: self, work }
+        }
+
+        fn complete(
+            self,
+            worker: &crate::compiler::Worker,
+            build: impl FnOnce(&crate::World, &str, crate::frontend::ExportRequests<'_>, Option<&Imports>, crate::module::ModuleInterface)
+                -> crate::ast::Result<(crate::module::ContractBuild, crate::module::ModuleBody)>,
+        ) -> Result<ModuleEmission> {
+            let Self { input, identity: source, interface } = self;
+            let DeclaredObject { module, declarations, requested, imports, used, artifact, replace_existing, .. } = input;
+            let imported = (!imports.modules.is_empty()).then_some(&imports);
+            let mut world = crate::World::new(declarations, worker.clone());
+            world.build_declarations = Some(used);
+            let interface = interface.unwrap_or_else(|| crate::module::ModuleInterface::declared(&world.declarations, &module));
+            let requests = crate::frontend::ExportRequests::Owned(requested.into_iter());
+            let (contract, body) = build(&world, &module, requests, imported, interface)?;
+            let direct = world.build_declarations.as_ref().unwrap().borrow();
+            let declarations = super::used_declarations(&world, &direct);
+            let imports = identity::references(&world.declarations, imported,
+                contract.contract.definitions.imports.keys(), declarations.iter());
+            let manifest = identity::encode(&source, &imports, None, &declarations);
+            Ok(ModuleEmission { contracts: contract, code: body.into_build(), manifest, artifact, replace_existing })
+        }
+    }
+
+    impl ModuleBindings {
+        pub(super) fn declarations(&self) -> &std::sync::Arc<crate::Declarations> { &self.source.input.declarations }
+
+        pub(super) fn len(&self) -> usize { self.work.len() }
+
+        pub(super) fn bind(&self, worker: &crate::compiler::Worker, index: usize) -> usize {
+            let (binding, output) = &self.work[index];
+            let input = &self.source.input;
+            let mut world = crate::World::new(input.declarations.clone(), worker.clone());
+            world.build_declarations = Some(RefCell::default());
+            let instances = match *binding {
+                crate::check::ModuleBinding::Declaration { index, plan } => {
+                    match unsafe { world.run(crate::check::module_instance_arguments(&world, index)) } {
+                        Ok(arguments) if arguments.len() > 1 => {
+                            let count = arguments.len();
+                            output.get_or_init(|| BindingOutput::Expanded(InstanceBindings {
+                                declaration: index, plan,
+                                work: arguments.into_iter()
+                                    .map(|input| UnsafeCell::new(Some(InstanceWork::Arguments(input)))).collect(),
+                            }, world.build_declarations.unwrap().into_inner()));
+                            return count;
+                        }
+                        Ok(mut arguments) => arguments.pop().map(|argument|
+                            unsafe { world.run(crate::check::bind_module_instance(&world, index, argument)) }
+                        ).transpose().map(|instance| crate::check::BoundModuleInstances::new(instance.into_iter().collect(), plan)),
+                        Err(error) => Err(error),
+                    }
+                }
+                crate::check::ModuleBinding::Requested(_) => {
+                    let imported = (!input.imports.modules.is_empty()).then_some(&input.imports);
+                    unsafe { world.run(crate::check::bind_module_instances(
+                        &world, &input.module, imported, &input.requested, *binding,
+                    )) }
+                }
+            };
+            output.get_or_init(|| BindingOutput::Bound(BindingReceipt {
+                instances, declarations: world.build_declarations.unwrap().into_inner(),
+            }));
+            0
+        }
+
+        /// The graph hands each concrete instance input to one job.
+        pub(super) unsafe fn bind_instance(&self, worker: &crate::compiler::Worker, declaration: usize, index: usize) {
+            let BindingOutput::Expanded(instances, _) = self.work[declaration].1.get().unwrap() else { unreachable!() };
+            let slot = unsafe { &mut *instances.work[index].get() };
+            let Some(InstanceWork::Arguments(arguments)) = slot.take() else { unreachable!() };
+            let mut world = crate::World::new(self.source.input.declarations.clone(), worker.clone());
+            world.build_declarations = Some(RefCell::default());
+            let instance = unsafe { world.run(crate::check::bind_module_instance(&world, instances.declaration, arguments)) };
+            *slot = Some(InstanceWork::Bound(instance, world.build_declarations.unwrap().into_inner()));
+        }
+
+        pub(super) fn prepare(self, worker: &crate::compiler::Worker) -> Result<ModuleViews> {
+            let Self { mut source, work } = self;
+            let mut bindings = work.into_iter().map(|(_, output)| output.into_inner().unwrap().finish());
+            let mut world = crate::World::new(source.input.declarations.clone(), worker.clone());
+            world.build_declarations = Some(std::mem::take(&mut source.input.used));
+            let views = unsafe { world.run(crate::check::prepare_module_views(&world, async || {
+                let receipt = bindings.next()?;
+                world.build_declarations.as_ref().unwrap().borrow_mut().merge(receipt.declarations);
+                Some(receipt.instances)
+            })) }?;
+            source.input.used = world.build_declarations.take().unwrap();
+            Ok(ModuleViews { source, views: Arc::new(views) })
+        }
+    }
+
+    pub(super) struct ModuleViews {
+        source: Box<ModuleSource>,
+        views: Arc<crate::check::ModuleViews>,
+    }
+
+    impl ModuleViews {
+        pub(super) fn len(&self) -> usize { self.views.len() }
+
+        pub(super) fn dependencies(&self) -> &[crate::check::ViewDependency] { self.views.dependencies() }
+
+        pub(super) fn solve(&self, worker: &crate::compiler::Worker, index: usize) {
+            self.views.solve(worker, index);
+        }
+
+        pub(super) fn view_jobs(&self) -> Arc<crate::check::ModuleViews> { self.views.clone() }
+
+        pub(super) fn finish(self, worker: &crate::compiler::Worker) -> Result<ModuleEmission> {
+            let Self { source, views } = self;
+            let views = Arc::into_inner(views).expect("all view jobs have finished");
+            source.complete(worker, |world, module, _, _, interface| {
+                unsafe { world.run(crate::check::finish_module_views(world, module, interface, views)) }
+            })
+        }
+    }
+
+    fn build_declared(
+        worker: &crate::compiler::Worker, kind: ObjectKind<'_>, source: DeclaredObject,
+    ) -> Result<ObjectCompilation> {
+        let selection = match kind {
+            ObjectKind::Module(_) => unreachable!("B plans module objects through their published contracts"),
+            ObjectKind::Application(entry) => identity::Selection::Application(entry.into()),
+            ObjectKind::Library { entry, prefix } => identity::Selection::Library {
+                entry: entry.into(), prefix: prefix.into(),
+            },
+        };
+        let DeclaredObject { module, declarations, imports, used, path, root, artifact, replace_existing, .. } = source;
+        let imported = (!imports.modules.is_empty()).then_some(&imports);
+        let mut world = crate::World::new(declarations, worker.clone());
+        world.build_declarations = Some(used);
+        let definitions = &world.declarations;
+        let source = identity::sources(&path, &root, selection,
+            worker.compiler().max_parameter_bytes(), &world, &module, false)?;
+        let (object, _) = produce(
+            replace_existing, (),
+            |_| reuse_object(&artifact, &source, definitions, imported),
+            |_| {
+                let object = match kind {
+                    ObjectKind::Application(entry) => {
+                        crate::compile_world(&world, module, false, Some((crate::EntryKind::Application, entry)), None)?
+                            .applications.remove(0).compile_in(worker).map_err(error)?
+                    }
+                    ObjectKind::Library { entry, prefix } => {
+                        let compilation = crate::compile_world(&world, module, true, Some((crate::EntryKind::Domain, entry)), None)?;
+                        let program = compilation.programs.first()
+                            .ok_or_else(|| Error::other("DLL 编译需要无前置条件的具体 program"))?;
+                        crate::dll::compile_in(worker, program, prefix).map_err(error)?
+                    }
+                    ObjectKind::Module(_) => unreachable!(),
+                };
+                let direct = world.build_declarations.as_ref().unwrap().borrow();
+                let declarations = super::used_declarations(&world, &direct);
+                let imports = identity::references(definitions, imported, object.imports.keys().map(String::as_str), declarations.iter());
+                let stored = identity::encode(&source, &imports, None, &declarations);
+                let bytes = object.build_bytes(&stored).map_err(error)?;
+                publish(&artifact, replace_existing, &bytes, None, ArtifactPublication::Generation)?;
+                Ok(ObjectCompilation { object, artifact: artifact.clone(), reused: false })
+            },
+        )?;
+        Ok(object)
+    }
+}
+mod identity {
+    //! 构建输入只交接已消费的声明与实际实现；COFF和入口映像共用同一编码。
+    use super::{ByteField, UsedDeclarations, UsedDeclarationIter, Result};
+    use crate::{frontend::declarations::{ResolutionCatalog, import_name}, names::Bytes};
+    use std::{ffi::c_void, io::Error, ptr};
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Declaration {
+        Constant(String),
+        Record(String),
+        TypeSet(String),
+        External(String),
+        Implementation(String),
+        ValueName { name: String, module: String, imports: Vec<String> },
+        RecordName { name: String, module: String, imports: Vec<String> },
+        TypeSetName { name: String, module: String, imports: Vec<String> },
+        CompiledContract { name: String, provider: String },
+    }
+    impl Declaration {
+        fn fields(&self) -> (u32, &str, Option<(&str, &[String])>) {
+            match self {
+                Self::Constant(name) => (0, name, None),
+                Self::Record(name) => (1, name, None),
+                Self::TypeSet(name) => (2, name, None),
+                Self::External(name) => (3, name, None),
+                Self::ValueName { name, module, imports } => (4, name, Some((module, imports))),
+                Self::RecordName { name, module, imports } => (5, name, Some((module, imports))),
+                Self::TypeSetName { name, module, imports } => (6, name, Some((module, imports))),
+                Self::Implementation(name) => (7, name, None),
+                Self::CompiledContract { name, provider } => (8, name, Some((provider, &[]))),
+            }
+        }
+    }
+
+    /// The original build request, not a target inferred from a file extension.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Selection {
+        Application(String),
+        Module(Vec<String>),
+        Library { entry: String, prefix: String },
+        Entry { entry: String, target: String },
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SourceInput {
+        pub module: String,
+        /// Native OsStr encoding, preserved without lossy Unicode replacement.
+        pub path: Vec<u8>,
+        pub scope: String,
+        /// Hash of the source portion named by scope, not necessarily the full file.
+        pub fingerprint: [u8; 32],
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SourceInputs {
+        pub path: Vec<u8>,
+        pub root: Vec<u8>,
+        pub working_directory: Vec<u8>,
+        pub module: String,
+        pub compiler: String,
+        pub max_parameter_bytes: u32,
+        pub selection: Selection,
+        pub sources: Vec<SourceInput>,
+        pub requirements: Vec<(String, String)>,
+    }
+    pub struct Inputs {
+        pub source: SourceInputs,
+        pub imports: [u8; 32],
+        pub native: Option<[u8; 32]>,
+        pub declarations: Vec<Declaration>,
+    }
+    #[repr(C)]
+    struct CompiledSymbol {
+        name: ByteField,
+        provider: ByteField,
+        contract: ByteField,
+        declaration: ByteField,
+    }
+
+    #[repr(C)]
+    struct ReferenceKey {
+        name: ByteField,
+        module_name: ByteField,
+        imports: *const c_void,
+        import_count: usize,
+        tag: u32,
+    }
+
+    #[repr(C)]
+    struct FunctionReference {
+        declaration: ByteField,
+        constant: u32,
+        external: u32,
+        implementation: u32,
+        execution: u32,
+    }
+
+    #[repr(C)]
+    struct ReferenceHost<'a> {
+        symbol_stream: *mut c_void,
+        context: *const c_void,
+        next_symbol: unsafe extern "C" fn(*mut c_void) -> ByteField,
+        symbol: unsafe extern "C" fn(*const c_void, ByteField) -> CompiledSymbol,
+        requirement: unsafe extern "C" fn(*const c_void, ByteField, ByteField) -> u32,
+        function: unsafe extern "C" fn(*const c_void, ByteField) -> FunctionReference,
+        record: unsafe extern "C" fn(*const c_void, ByteField) -> ByteField,
+        type_set: unsafe extern "C" fn(*const c_void, ByteField) -> ByteField,
+        contract: unsafe extern "C" fn(*const c_void, ByteField, ByteField) -> ByteField,
+        value_names: ResolutionCatalog<'a>,
+        record_names: ResolutionCatalog<'a>,
+        type_set_names: ResolutionCatalog<'a>,
+    }
+
+    #[repr(C)]
+    struct ReferenceEntries {
+        stream: *mut c_void,
+        next: unsafe extern "C" fn(*mut c_void) -> ReferenceKey,
+        name: unsafe extern "C" fn(*const c_void, u64) -> Bytes,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.build_dependencies::dependency_digest"]
+        fn dependency_digest(declaration_count: usize, imported: u32, host: ReferenceHost<'_>,
+            entries: ReferenceEntries, output: &mut [u8; 32]);
+    }
+
+    type NameField = unsafe extern "C" fn(*const c_void, usize) -> ByteField;
+
+    unsafe extern "C" fn name_field(names: *const c_void, index: usize) -> ByteField {
+        let name = unsafe { &*names.cast::<String>().add(index) };
+        name.as_bytes().into()
+    }
+
+    struct ReferenceSources<'a> {
+        declarations: &'a crate::Declarations,
+        imported: Option<&'a crate::module::Imports>,
+    }
+
+    pub(super) const ABSENT: ByteField = ByteField { bytes: ptr::null(), length: 0 };
+
+    pub(super) unsafe fn reference_text(field: &ByteField) -> &str {
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(field.bytes, field.length)) }
+    }
+
+    unsafe extern "C" fn next_symbol<'a, I: Iterator<Item = &'a str>>(stream: *mut c_void) -> ByteField {
+        unsafe { &mut *stream.cast::<I>() }.next().map_or(ABSENT, |name| name.as_bytes().into())
+    }
+
+    unsafe extern "C" fn next_declaration<'a, I: Iterator<Item = &'a Declaration>>(stream: *mut c_void) -> ReferenceKey {
+        match unsafe { &mut *stream.cast::<I>() }.next() {
+            Some(entry) => {
+                let (tag, name, scope) = entry.fields();
+                let (module_name, imports, import_count) = scope.map_or((ABSENT, ptr::null(), 0), |(module, imports)| {
+                    (module.as_bytes().into(), imports.as_ptr().cast(), imports.len())
+                });
+                ReferenceKey { name: name.as_bytes().into(), module_name, imports, import_count, tag }
+            }
+            None => ReferenceKey { name: ABSENT, module_name: ABSENT, imports: ptr::null(), import_count: 0, tag: 0 },
+        }
+    }
+
+    unsafe extern "C" fn reference_symbol(context: *const c_void, symbol: ByteField) -> CompiledSymbol {
+        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
+        let symbol = unsafe { reference_text(&symbol) };
+        match source.declarations.compiled_function(symbol) {
+            Some((name, definition, contract)) => {
+                let span = definition.function.span();
+                CompiledSymbol {
+                    name: name.as_bytes().into(),
+                    provider: definition.module.as_bytes().into(),
+                    contract: contract.into(),
+                    declaration: definition.source.text[span.start..span.end].as_bytes().into(),
+                }
+            }
+            None => CompiledSymbol { name: ABSENT, provider: ABSENT, contract: ABSENT, declaration: ABSENT },
+        }
+    }
+
+    unsafe extern "C" fn reference_requirement(context: *const c_void, provider: ByteField, name: ByteField) -> u32 {
+        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
+        let (provider, name) = unsafe { (reference_text(&provider), reference_text(&name)) };
+        source.imported.and_then(|imports| imports.modules.get(provider))
+            .and_then(|module| module.interface.requirements.get(name))
+            .map_or(0, |requirement| *requirement as u32 + 1)
+    }
+
+    unsafe extern "C" fn reference_function(context: *const c_void, name: ByteField) -> FunctionReference {
+        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
+        let name = unsafe { reference_text(&name) };
+        match source.declarations.functions.get(name) {
+            Some(definition) => {
+                let function = &definition.function;
+                let span = function.span();
+                FunctionReference {
+                    declaration: definition.source.text[span.start..span.end].as_bytes().into(),
+                    constant: u32::from(function.kind() == crate::ast::FunctionKind::Constant),
+                    external: u32::from(function.external().is_some()),
+                    implementation: u32::from(function.body().is_some()),
+                    execution: definition.execution as u32,
+                }
+            }
+            None => FunctionReference { declaration: ABSENT, constant: 0, external: 0, implementation: 0, execution: 0 },
+        }
+    }
+
+    unsafe extern "C" fn reference_record(context: *const c_void, name: ByteField) -> ByteField {
+        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
+        let name = unsafe { reference_text(&name) };
+        source.declarations.records.get(name).map_or(ABSENT, |(record, source, ..)| {
+            let span = record.span();
+            source.text[span.start..span.end].as_bytes().into()
+        })
+    }
+
+    unsafe extern "C" fn reference_type_set(context: *const c_void, name: ByteField) -> ByteField {
+        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
+        let name = unsafe { reference_text(&name) };
+        source.declarations.type_sets.get(name).map_or(ABSENT, |(set, source, ..)| {
+            let span = set.span();
+            source.text[span.start..span.end].as_bytes().into()
+        })
+    }
+
+    unsafe extern "C" fn reference_contract(context: *const c_void, provider: ByteField, name: ByteField) -> ByteField {
+        let source = unsafe { &*context.cast::<ReferenceSources<'_>>() };
+        let (provider, name) = unsafe { (reference_text(&provider), reference_text(&name)) };
+        source.imported.and_then(|imports| imports.modules.get(provider))
+            .and_then(|module| module.definitions.get(name))
+            .map_or(ABSENT, |bytes| bytes.as_slice().into())
+    }
+
+    fn reference_host<'a, 'symbol, S>(
+        sources: &'a ReferenceSources<'_>, symbols: &mut S,
+    ) -> ReferenceHost<'a>
+    where
+        S: Iterator<Item = &'symbol str>,
+    {
+        ReferenceHost {
+            symbol_stream: ptr::from_mut(symbols).cast(),
+            context: ptr::from_ref(sources).cast(),
+            next_symbol: next_symbol::<S>,
+            symbol: reference_symbol,
+            requirement: reference_requirement,
+            function: reference_function,
+            record: reference_record,
+            type_set: reference_type_set,
+            contract: reference_contract,
+            value_names: sources.declarations.functions.resolution_catalog(),
+            record_names: sources.declarations.records.resolution_catalog(),
+            type_set_names: sources.declarations.type_sets.resolution_catalog(),
+        }
+    }
+
+    pub(super) fn references<'symbol, 'declaration, S, D>(
+        declarations: &crate::Declarations, imported: Option<&crate::module::Imports>, symbols: S, mut used: D,
+    ) -> [u8; 32]
+    where
+        S: IntoIterator<Item = &'symbol str>,
+        D: ExactSizeIterator<Item = &'declaration Declaration>,
+    {
+        let sources = ReferenceSources { declarations, imported };
+        let mut symbols = symbols.into_iter();
+        let host = reference_host(&sources, &mut symbols);
+        let entries = ReferenceEntries {
+            stream: ptr::from_mut(&mut used).cast(), next: next_declaration::<D>, name: import_name,
+        };
+        let mut digest = [0; 32];
+        unsafe { dependency_digest(used.len(), u32::from(imported.is_some()), host, entries, &mut digest) };
+        digest
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.build_dependencies::matches_dependency_reuse"]
+        fn matches_dependency_reuse(declarations: ByteField, count: usize, imported: u32, host: ReferenceHost<'_>, expected: *const [u8; 32]) -> bool;
+    }
+
+    impl ReuseInputs<'_> {
+        pub(super) fn matches_object<'symbol>(
+            &self, declarations: &crate::Declarations, imported: Option<&crate::module::Imports>,
+            symbols: impl Iterator<Item = &'symbol str>,
+        ) -> bool {
+            self.manifest.native_digest.is_null() && self.matches_entry(declarations, imported, symbols)
+        }
+
+        pub(super) fn matches_entry<'symbol>(
+            &self, declarations: &crate::Declarations, imported: Option<&crate::module::Imports>,
+            symbols: impl Iterator<Item = &'symbol str>,
+        ) -> bool {
+            let sources = ReferenceSources { declarations, imported };
+            let mut symbols = symbols;
+            let host = reference_host(&sources, &mut symbols);
+            let declarations = &self.manifest.declarations;
+            unsafe { matches_dependency_reuse(ByteField { bytes: declarations.bytes.bytes, length: declarations.bytes.length }, declarations.count,
+                u32::from(imported.is_some()), host, self.manifest.imports_digest.cast()) }
+        }
+    }
+
+    #[repr(C)]
+    struct SourceFile {
+        source: *const c_void,
+        name: ByteField,
+    }
+
+    #[repr(C)]
+    struct SourceContent {
+        source: *const c_void,
+        text: ByteField,
+    }
+
+    #[repr(C)]
+    struct ModuleSources {
+        interface: SourceContent,
+        implementation: SourceContent,
+    }
+
+    #[repr(C)]
+    struct SourceDefinition {
+        source: *const c_void,
+        name: ByteField,
+        start: usize,
+        signature_end: usize,
+        constant: u32,
+        external: u32,
+    }
+
+    impl SourceDefinition {
+        fn declaration(source: &crate::ast::Source, start: usize) -> Self {
+            Self { source: ptr::from_ref(source).cast(), name: ABSENT,
+                start, signature_end: usize::MAX, constant: 0, external: 0 }
+        }
+    }
+
+    #[repr(C)]
+    struct SourceRequirement {
+        name: ByteField,
+        public: u32,
+        root: u32,
+        execution: u32,
+    }
+
+    #[repr(u32)]
+    #[allow(dead_code)] // The B source capture selects the projected range.
+    enum SourceScope { Full, Preamble, Signatures }
+
+    #[repr(C)]
+    struct SourceHost {
+        output: *mut c_void,
+        declarations: *mut c_void,
+        requirements: *mut c_void,
+        module_sources: unsafe extern "C" fn(*const c_void) -> ModuleSources,
+        next_definition: unsafe extern "C" fn(*mut c_void) -> SourceDefinition,
+        next_requirement: unsafe extern "C" fn(*mut c_void) -> SourceRequirement,
+        path_order: unsafe extern "C" fn(*const *const crate::ast::Source, *const *const crate::ast::Source) -> i32,
+        text_range: unsafe extern "C" fn(*const c_void, usize, usize) -> ByteField,
+        emit_source: unsafe extern "C" fn(*mut c_void, SourceFile, SourceScope, *const [u8; 32]),
+        emit_requirement: unsafe extern "C" fn(*mut c_void, ByteField, u32),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.build_dependencies::capture_sources"]
+        fn capture_sources(
+            modules: &crate::frontend::declarations::Catalog, root: ByteField, host: SourceHost, exports: u32,
+        );
+    }
+
+    unsafe extern "C" fn module_sources(module: *const c_void) -> ModuleSources {
+        let module = unsafe { &*module.cast::<crate::ModuleDeclaration>() };
+        let content = |source: &crate::ast::Source| SourceContent {
+            source: ptr::from_ref(source).cast(),
+            text: source.text.as_bytes().into(),
+        };
+        ModuleSources { interface: content(&module.interface.source), implementation: content(module.source()) }
+    }
+
+    unsafe extern "C" fn next_source_definition<I: Iterator<Item = SourceDefinition>>(context: *mut c_void) -> SourceDefinition {
+        unsafe { &mut *context.cast::<I>() }.next().unwrap_or(SourceDefinition {
+            source: ptr::null(), name: ABSENT, start: 0, signature_end: usize::MAX, constant: 0, external: 0,
+        })
+    }
+
+    unsafe extern "C" fn next_source_requirement<I: Iterator<Item = SourceRequirement>>(context: *mut c_void) -> SourceRequirement {
+        unsafe { &mut *context.cast::<I>() }.next().unwrap_or(SourceRequirement { name: ABSENT, public: 0, root: 0, execution: 0 })
+    }
+
+    #[derive(Default)]
+    struct CapturedSources {
+        sources: Vec<SourceInput>,
+        requirements: Vec<(String, String)>,
+    }
+
+    unsafe extern "C" fn source_path_order(left: *const *const crate::ast::Source, right: *const *const crate::ast::Source) -> i32 {
+        let (left, right) = unsafe { (&**left, &**right) };
+        left.path.cmp(&right.path) as i32
+    }
+
+    unsafe extern "C" fn source_text_range(source: *const c_void, start: usize, end: usize) -> ByteField {
+        let source = unsafe { &*source.cast::<crate::ast::Source>() };
+        source.text[start..end].trim_end().as_bytes().into()
+    }
+
+    unsafe extern "C" fn emit_source(context: *mut c_void, file: SourceFile, scope: SourceScope, fingerprint: *const [u8; 32]) {
+        let out = unsafe { &mut *context.cast::<CapturedSources>() };
+        let source = unsafe { &*file.source.cast::<crate::ast::Source>() };
+        let scope = match scope {
+            SourceScope::Full => "full_source",
+            SourceScope::Preamble => "preamble",
+            SourceScope::Signatures => "preamble_and_function_signatures",
+        };
+        out.sources.push(SourceInput {
+            module: unsafe { reference_text(&file.name) }.into(),
+            path: source.path.as_os_str().as_encoded_bytes().to_vec(),
+            scope: scope.into(),
+            fingerprint: unsafe { *fingerprint },
+        });
+    }
+
+    unsafe extern "C" fn emit_source_requirement(context: *mut c_void, name: ByteField, execution: u32) {
+        let out = unsafe { &mut *context.cast::<CapturedSources>() };
+        let name = unsafe { reference_text(&name) };
+        let label = ["invocation", "domain", "host"][execution as usize];
+        out.requirements.push((name.into(), label.into()));
+    }
+
+    fn capture<I, R>(world: &crate::World, module: &str, mut declarations: I, mut requirements: R, exports: bool) -> CapturedSources
+    where
+        I: Iterator<Item = SourceDefinition>,
+        R: Iterator<Item = SourceRequirement>,
+    {
+        let mut output = CapturedSources::default();
+        let host = SourceHost {
+            output: ptr::from_mut(&mut output).cast(),
+            declarations: ptr::from_mut(&mut declarations).cast(),
+            requirements: ptr::from_mut(&mut requirements).cast(),
+            module_sources,
+            next_definition: next_source_definition::<I>,
+            next_requirement: next_source_requirement::<R>,
+            path_order: source_path_order,
+            text_range: source_text_range,
+            emit_source,
+            emit_requirement: emit_source_requirement,
+        };
+        unsafe { capture_sources(world.modules.catalog(), module.as_bytes().into(), host, u32::from(exports)) };
+        output
+    }
+
+    pub(super) fn sources(path: &std::path::Path, root: &std::path::Path,
+        selection: Selection, max_parameter_bytes: u32, world: &crate::World,
+        module: &str, exports: bool,
+    ) -> Result<SourceInputs> {
+        let declarations = world.declarations.functions.iter().map(|(name, definition)| {
+            let function = &definition.function;
+            SourceDefinition {
+                source: ptr::from_ref(&definition.source).cast(),
+                name: name.as_bytes().into(),
+                start: function.span().start,
+                signature_end: function.signature_end(),
+                constant: u32::from(function.kind() == crate::ast::FunctionKind::Constant),
+                external: u32::from(function.external().is_some()),
+            }
+        }).chain(world.declarations.records.values().map(|(record, source, ..)| {
+            SourceDefinition::declaration(source, record.span().start)
+        })).chain(world.declarations.type_sets.values().map(|(set, source, ..)| {
+            SourceDefinition::declaration(source, set.span().start)
+        }));
+        let requirements = world.functions.iter().map(|(name, definition)| SourceRequirement {
+            name: name.as_bytes().into(),
+            public: u32::from(definition.public), root: u32::from(definition.module == module),
+            execution: definition.execution as u32,
+        });
+        let CapturedSources { sources, requirements } = capture(world, module, declarations, requirements, exports);
+        Ok(SourceInputs {
+            path: path.as_os_str().as_encoded_bytes().to_vec(),
+            root: root.as_os_str().as_encoded_bytes().to_vec(),
+            working_directory: std::env::current_dir()?.as_os_str().as_encoded_bytes().to_vec(),
+            module: module.into(),
+            compiler: env!("BLINK_COMPILER_ID").into(), max_parameter_bytes,
+            selection, sources, requirements,
+        })
+    }
+    #[repr(C)]
+    struct ManifestIdentity {
+        path: ByteField,
+        root: ByteField,
+        working_directory: ByteField,
+        module_name: ByteField,
+        compiler: ByteField,
+        max_parameter_bytes: u32,
+    }
+
+    #[repr(C)]
+    struct ManifestVariant {
+        first: ByteField,
+        second: ByteField,
+        tag: u32,
+    }
+
+    #[repr(C)]
+    struct ManifestReferences {
+        bytes: ByteField,
+        count: usize,
+    }
+
+    #[repr(C)]
+    struct ManifestReadResult {
+        identity: ManifestIdentity,
+        imports_digest: *const u8,
+        native_digest: *const u8,
+        declarations: ManifestReferences,
+        same_source: u32,
+        status: u32,
+    }
+
+    #[repr(C)]
+    struct ManifestExpected {
+        identity: ManifestIdentity,
+        selection: ManifestSelection,
+        context: *const c_void,
+        source_count: usize,
+        requirement_count: usize,
+    }
+
+    #[repr(C)]
+    struct ManifestWriter {
+        output: *mut c_void,
+        append: unsafe extern "C" fn(*mut c_void, ByteField),
+    }
+
+    #[repr(C)]
+    struct ManifestReceiver {
+        context: *mut c_void,
+        valid_text: unsafe extern "C" fn(*mut c_void, ByteField, u32) -> u32,
+        name: unsafe extern "C" fn(*mut c_void, ByteField),
+        selection: unsafe extern "C" fn(*mut c_void, ManifestVariant),
+        source: unsafe extern "C" fn(*mut c_void, ManifestSource),
+        requirement: unsafe extern "C" fn(*mut c_void, ManifestRequirement),
+        declaration: unsafe extern "C" fn(*mut c_void, ManifestVariant),
+        current_name: NameField,
+        current_source: unsafe extern "C" fn(*const c_void, usize) -> ManifestSource,
+        current_requirement: unsafe extern "C" fn(*const c_void, usize) -> ManifestRequirement,
+        json: ManifestWriter,
+        artifact_digest: ByteField,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.metadata_read::read_manifest"]
+        fn read_manifest(
+            input: ByteField, receiver: ManifestReceiver, expected: *const ManifestExpected,
+        ) -> ManifestReadResult;
+    }
+
+    #[derive(Default)]
+    struct ManifestProjection {
+        selection: Option<Selection>,
+        sources: Vec<SourceInput>,
+        requirements: Vec<(String, String)>,
+        declarations: Vec<Declaration>,
+        names: Vec<String>,
+        invalid_text: Option<std::str::Utf8Error>,
+    }
+
+    unsafe fn own_manifest_bytes(field: ByteField) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(field.bytes, field.length) }.to_vec()
+    }
+
+    unsafe fn own_manifest_text(field: ByteField) -> String {
+        // B passes these exact immutable ranges through validate_manifest_text before projection.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(field.bytes, field.length)) }.into()
+    }
+
+    unsafe extern "C" fn validate_manifest_text(context: *mut c_void, field: ByteField, required: u32) -> u32 {
+        let bytes = unsafe { std::slice::from_raw_parts(field.bytes, field.length) };
+        match std::str::from_utf8(bytes) {
+            Ok(_) => 1,
+            Err(error) => {
+                if required != 0 {
+                    unsafe { &mut *context.cast::<ManifestProjection>() }.invalid_text = Some(error);
+                }
+                0
+            }
+        }
+    }
+
+    unsafe extern "C" fn append_manifest(output: *mut c_void, field: ByteField) {
+        let output = unsafe { &mut *output.cast::<Vec<u8>>() };
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(field.bytes, field.length) });
+    }
+
+    unsafe extern "C" fn collect_manifest_name(context: *mut c_void, field: ByteField) {
+        unsafe { &mut *context.cast::<ManifestProjection>() }.names.push(unsafe { own_manifest_text(field) });
+    }
+
+    unsafe extern "C" fn collect_manifest_selection(context: *mut c_void, variant: ManifestVariant) {
+        let output = unsafe { &mut *context.cast::<ManifestProjection>() };
+        output.selection = Some(match variant.tag {
+            0 => Selection::Application(unsafe { own_manifest_text(variant.first) }),
+            1 => Selection::Module(std::mem::take(&mut output.names)),
+            2 => Selection::Library {
+                entry: unsafe { own_manifest_text(variant.first) },
+                prefix: unsafe { own_manifest_text(variant.second) },
+            },
+            _ => Selection::Entry {
+                entry: unsafe { own_manifest_text(variant.first) },
+                target: unsafe { own_manifest_text(variant.second) },
+            },
+        });
+    }
+
+    unsafe extern "C" fn collect_manifest_source(context: *mut c_void, row: ManifestSource) {
+        unsafe { &mut *context.cast::<ManifestProjection>() }.sources.push(SourceInput {
+            module: unsafe { own_manifest_text(row.module_name) },
+            path: unsafe { own_manifest_bytes(row.path) },
+            scope: unsafe { own_manifest_text(row.scope) },
+            fingerprint: unsafe { *row.fingerprint.cast::<[u8; 32]>() },
+        });
+    }
+
+    unsafe extern "C" fn collect_manifest_requirement(context: *mut c_void, row: ManifestRequirement) {
+        unsafe { &mut *context.cast::<ManifestProjection>() }.requirements.push((
+            unsafe { own_manifest_text(row.name) },
+            unsafe { own_manifest_text(row.kind) },
+        ));
+    }
+
+    unsafe extern "C" fn collect_manifest_declaration(context: *mut c_void, variant: ManifestVariant) {
+        let output = unsafe { &mut *context.cast::<ManifestProjection>() };
+        let name = unsafe { own_manifest_text(variant.first) };
+        let declaration = match variant.tag {
+            0 => Declaration::Constant(name),
+            1 => Declaration::Record(name),
+            2 => Declaration::TypeSet(name),
+            3 => Declaration::External(name),
+            7 => Declaration::Implementation(name),
+            8 => Declaration::CompiledContract { name, provider: unsafe { own_manifest_text(variant.second) } },
+            tag => {
+                let module = unsafe { own_manifest_text(variant.second) };
+                let imports = std::mem::take(&mut output.names);
+                match tag {
+                    4 => Declaration::ValueName { name, module, imports },
+                    5 => Declaration::RecordName { name, module, imports },
+                    _ => Declaration::TypeSetName { name, module, imports },
+                }
+            }
+        };
+        output.declarations.push(declaration);
+    }
+
+    fn read_manifest_fields(
+        bytes: &[u8], projection: &mut ManifestProjection, expected: Option<&ManifestExpected>,
+        json: Option<(&mut Vec<u8>, &[u8; 32])>,
+    ) -> Result<Option<ManifestReadResult>> {
+        let (json, digest) = json.map_or((ptr::null_mut(), &[][..]), |(out, digest)| {
+            (ptr::from_mut(out).cast(), &digest[..])
+        });
+        let receiver = ManifestReceiver {
+            context: ptr::from_mut(projection).cast(),
+            valid_text: validate_manifest_text,
+            name: collect_manifest_name,
+            selection: collect_manifest_selection,
+            source: collect_manifest_source,
+            requirement: collect_manifest_requirement,
+            declaration: collect_manifest_declaration,
+            current_name: name_field,
+            current_source: manifest_source,
+            current_requirement: manifest_requirement,
+            json: ManifestWriter { output: json, append: append_manifest },
+            artifact_digest: digest.into(),
+        };
+        // All incoming fields borrow the original bytes and live through this B call.
+        let expected = expected.map_or(ptr::null(), ptr::from_ref);
+        let manifest = unsafe { read_manifest(bytes.into(), receiver, expected) };
+        match manifest.status {
+            0 => {}
+            1 => return Ok(None),
+            8 => return Err(Error::other("模块接口被截断").into()),
+            9 => return Err(Error::other("模块接口长度溢出").into()),
+            10 => return Err(Error::other("模块布尔值编码错误").into()),
+            11 => return Err(Error::other(projection.invalid_text.unwrap()).into()),
+            12 => return Err(Error::other("模块枚举编码错误：Selection").into()),
+            13 => return Err(Error::other("模块枚举编码错误：Declaration").into()),
+            _ => return Err(Error::other("模块接口有未消费内容").into()),
+        }
+        Ok(Some(manifest))
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Option<Inputs>> {
+        let mut projection = ManifestProjection::default();
+        let Some(manifest) = read_manifest_fields(bytes, &mut projection, None, None)? else { return Ok(None); };
+        let identity = manifest.identity;
+        Ok(Some(Inputs {
+            source: SourceInputs {
+                path: unsafe { own_manifest_bytes(identity.path) },
+                root: unsafe { own_manifest_bytes(identity.root) },
+                working_directory: unsafe { own_manifest_bytes(identity.working_directory) },
+                module: unsafe { own_manifest_text(identity.module_name) },
+                compiler: unsafe { own_manifest_text(identity.compiler) },
+                max_parameter_bytes: identity.max_parameter_bytes,
+                selection: projection.selection.unwrap(),
+                sources: projection.sources,
+                requirements: projection.requirements,
+            },
+            imports: unsafe { *manifest.imports_digest.cast::<[u8; 32]>() },
+            native: unsafe { manifest.native_digest.cast::<[u8; 32]>().as_ref() }.copied(),
+            declarations: projection.declarations,
+        }))
+    }
+
+    pub(super) fn decode_json(bytes: &[u8], digest: &[u8; 32]) -> Result<Option<String>> {
+        let mut output = Vec::new();
+        if read_manifest_fields(bytes, &mut ManifestProjection::default(), None, Some((&mut output, digest)))?.is_none() {
+            return Ok(None);
+        }
+        // B emits ASCII syntax and only borrows text after UTF-8 validation.
+        Ok(Some(unsafe { String::from_utf8_unchecked(output) }))
+    }
+
+    pub(super) struct ReuseInputs<'a> {
+        manifest: ManifestReadResult,
+        bytes: std::marker::PhantomData<&'a [u8]>,
+    }
+
+    pub(super) fn match_source<'a>(bytes: &'a [u8], source: &SourceInputs) -> Result<Option<ReuseInputs<'a>>> {
+        let expected = ManifestExpected {
+            identity: ManifestIdentity::borrow(source),
+            selection: ManifestSelection::borrow(&source.selection),
+            context: ptr::from_ref(source).cast(),
+            source_count: source.sources.len(),
+            requirement_count: source.requirements.len(),
+        };
+        let mut projection = ManifestProjection::default();
+        Ok(read_manifest_fields(bytes, &mut projection, Some(&expected), None)?
+            .map(|manifest| ReuseInputs { manifest, bytes: std::marker::PhantomData }))
+    }
+
+    #[repr(C)]
+    struct ManifestSelection {
+        first: ByteField,
+        second: ByteField,
+        instances: *const c_void,
+        instance_count: usize,
+        tag: u32,
+    }
+
+    #[repr(C)]
+    struct ManifestSource {
+        module_name: ByteField,
+        path: ByteField,
+        scope: ByteField,
+        fingerprint: *const u8,
+    }
+
+    #[repr(C)]
+    struct ManifestRequirement {
+        name: ByteField,
+        kind: ByteField,
+    }
+
+    #[repr(C)]
+    struct ManifestDeclaration {
+        name: ByteField,
+        module_name: ByteField,
+        imports: *const c_void,
+        import_count: usize,
+        tag: u32,
+    }
+
+    #[repr(C)]
+    struct BuildManifest {
+        path: ByteField,
+        root: ByteField,
+        working_directory: ByteField,
+        module_name: ByteField,
+        compiler: ByteField,
+        max_parameter_bytes: u32,
+        selection: ManifestSelection,
+        context: *const c_void,
+        source_count: usize,
+        requirement_count: usize,
+        imports_digest: *const u8,
+        native_digest: *const u8,
+        declarations: *mut c_void,
+        declaration_count: usize,
+    }
+
+    #[repr(C)]
+    struct ManifestHost {
+        name: NameField,
+        source: unsafe extern "C" fn(*const c_void, usize) -> ManifestSource,
+        requirement: unsafe extern "C" fn(*const c_void, usize) -> ManifestRequirement,
+        declaration: unsafe extern "C" fn(*mut c_void) -> ManifestDeclaration,
+    }
+
+    unsafe extern "C" fn manifest_source(context: *const c_void, index: usize) -> ManifestSource {
+        let input = unsafe { &*context.cast::<SourceInputs>() };
+        let source = &input.sources[index];
+        ManifestSource {
+            module_name: source.module.as_bytes().into(),
+            path: source.path.as_slice().into(),
+            scope: source.scope.as_bytes().into(),
+            fingerprint: source.fingerprint.as_ptr(),
+        }
+    }
+
+    unsafe extern "C" fn manifest_requirement(context: *const c_void, index: usize) -> ManifestRequirement {
+        let input = unsafe { &*context.cast::<SourceInputs>() };
+        let (name, kind) = &input.requirements[index];
+        ManifestRequirement { name: name.as_bytes().into(), kind: kind.as_bytes().into() }
+    }
+
+    unsafe extern "C" fn manifest_declaration(context: *mut c_void) -> ManifestDeclaration {
+        let declarations = unsafe { &mut *context.cast::<UsedDeclarationIter<'_>>() };
+        // The B writer calls this once per entry in the original set for each pass.
+        let (tag, name, query) = unsafe { declarations.next().unwrap_unchecked() }.fields();
+        let (module, names) = query.unwrap_or(("", &[]));
+        ManifestDeclaration {
+            name: name.as_bytes().into(), module_name: module.as_bytes().into(),
+            imports: names.as_ptr().cast(), import_count: names.len(), tag,
+        }
+    }
+
+    const MANIFEST_HOST: ManifestHost = ManifestHost {
+        name: name_field, source: manifest_source,
+        requirement: manifest_requirement, declaration: manifest_declaration,
+    };
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.metadata::encode_build_manifest"]
+        fn encode_build_manifest(input: &BuildManifest, host: ManifestHost, output: ManifestWriter);
+    }
+
+    impl ManifestIdentity {
+        fn borrow(source: &SourceInputs) -> Self {
+            Self {
+                path: source.path.as_slice().into(), root: source.root.as_slice().into(),
+                working_directory: source.working_directory.as_slice().into(),
+                module_name: source.module.as_bytes().into(), compiler: source.compiler.as_bytes().into(),
+                max_parameter_bytes: source.max_parameter_bytes,
+            }
+        }
+    }
+
+    impl ManifestSelection {
+        fn borrow(selection: &Selection) -> Self {
+            let (tag, first, second, instances) = match selection {
+                Selection::Application(entry) => (0, entry.as_str(), "", &[][..]),
+                Selection::Module(instances) => (1, "", "", instances.as_slice()),
+                Selection::Library { entry, prefix } => (2, entry.as_str(), prefix.as_str(), &[][..]),
+                Selection::Entry { entry, target } => (3, entry.as_str(), target.as_str(), &[][..]),
+            };
+            Self {
+                first: first.as_bytes().into(), second: second.as_bytes().into(),
+                instances: instances.as_ptr().cast(), instance_count: instances.len(), tag,
+            }
+        }
+    }
+
+    pub(super) fn encode(
+        source: &SourceInputs, imports: &[u8; 32], native: Option<&[u8; 32]>, declarations: &UsedDeclarations<'_>,
+    ) -> Vec<u8> {
+        let identity = ManifestIdentity::borrow(source);
+        let mut rows = declarations.iter();
+        let input = BuildManifest {
+            path: identity.path, root: identity.root, working_directory: identity.working_directory,
+            module_name: identity.module_name, compiler: identity.compiler,
+            max_parameter_bytes: identity.max_parameter_bytes,
+            selection: ManifestSelection::borrow(&source.selection),
+            context: ptr::from_ref(source).cast(),
+            source_count: source.sources.len(), requirement_count: source.requirements.len(),
+            imports_digest: imports.as_ptr(),
+            native_digest: native.map_or(ptr::null(), |digest| digest.as_ptr()),
+            declarations: ptr::from_mut(&mut rows).cast(),
+            declaration_count: declarations.len(),
+        };
+        let mut output = Vec::new();
+        let writer = ManifestWriter { output: ptr::from_mut(&mut output).cast(), append: append_manifest };
+        unsafe { encode_build_manifest(&input, MANIFEST_HOST, writer); }
+        output
+    }
+}
 mod inputs;
 pub use code_observation::{code_facts, image_code_facts, source_facts, image_source_facts};
 pub(crate) use inputs::Inputs;
 pub use identity::{Declaration, Inputs as InputFacts, Selection, SourceInput, SourceInputs};
 pub use object::{ObjectCompilation, ObjectKind, compile_object};
-use crate::{file_bytes::FileBytes, native::program::ModuleLink};
+use crate::{file_bytes::{ArtifactPublication, FileBytes}, native::program::ModuleLink};
 use crate::resource::{BuildImageStatus, ByteField, decode_build_image as decode};
 use crate::{Compiler, ExecutableProgram, TemplateProgram, ast::Target, object::Object, resource, source_path};
 use inputs::{Capture, CapturedUnit, ProviderInterface};
@@ -18,7 +1327,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    sync::Arc,
     thread,
 };
 
@@ -100,25 +1409,21 @@ struct Artifact<'a> {
 }
 
 #[repr(u32)]
-enum ArtifactReuse { Missing, Retain, Refresh, Failed }
+enum ArtifactReuse { Missing, Retain, Failed }
 
 #[repr(u32)]
-#[allow(dead_code)] // The native producer sets the outcome after publication.
+#[allow(dead_code)] // The native producer reports the completed command.
 enum BuiltArtifact { Fresh, Reused, Failed }
-
-#[repr(u32)]
-enum ArtifactGeneration { Prepared, Ready, Failed }
 
 #[repr(C)]
 struct ArtifactProduction {
     inspect: unsafe extern "C" fn(*mut c_void) -> ArtifactReuse,
-    compile: unsafe extern "C" fn(*mut c_void) -> ArtifactGeneration,
-    publish: unsafe extern "C" fn(*mut c_void, bool) -> bool,
+    compile: unsafe extern "C" fn(*mut c_void) -> u32,
 }
 
 unsafe extern "C" {
     #[link_name = "bootstrap.build_graph::build_artifact"]
-    fn build_artifact(context: *mut c_void, replace_existing: bool, host: ArtifactProduction) -> BuiltArtifact;
+    fn build_artifact(context: *mut c_void, replace_existing: u32, host: ArtifactProduction) -> BuiltArtifact;
 }
 
 enum ArtifactIdentity {
@@ -135,39 +1440,25 @@ impl ArtifactIdentity {
     }
 }
 
-struct Publication<B> {
-    bytes: B,
-    identity: Option<ArtifactIdentity>,
-}
-
-struct ArtifactProduct<T, B> {
-    value: T,
-    publication: Option<Publication<B>>,
-}
-
-struct Production<'a, C, T, B, R, G> {
-    path: &'a Path,
-    replace_existing: bool,
+struct Production<C, T, R, G> {
     context: C,
     reuse: Option<R>,
     generate: Option<G>,
-    result: std::mem::MaybeUninit<Result<ArtifactProduct<T, B>>>,
+    result: MaybeUninit<Result<T>>,
 }
 
-impl<C, T, B, R, G> Production<'_, C, T, B, R, G>
+impl<C, T, R, G> Production<C, T, R, G>
 where
-    B: AsRef<[u8]>,
-    R: FnOnce(&mut C) -> Result<Option<ArtifactProduct<T, B>>>,
-    G: FnOnce(&mut C) -> Result<ArtifactProduct<T, B>>,
+    R: FnOnce(&mut C) -> Result<Option<T>>,
+    G: FnOnce(&mut C) -> Result<T>,
 {
     unsafe extern "C" fn inspect(context: *mut c_void) -> ArtifactReuse {
         let state = unsafe { &mut *context.cast::<Self>() };
         match state.reuse.take().unwrap()(&mut state.context) {
             Ok(None) => ArtifactReuse::Missing,
             Ok(Some(product)) => {
-                let reuse = if product.publication.is_some() { ArtifactReuse::Refresh } else { ArtifactReuse::Retain };
                 state.result.write(Ok(product));
-                reuse
+                ArtifactReuse::Retain
             }
             Err(error) => {
                 state.result.write(Err(error));
@@ -176,54 +1467,28 @@ where
         }
     }
 
-    unsafe extern "C" fn compile(context: *mut c_void) -> ArtifactGeneration {
+    unsafe extern "C" fn compile(context: *mut c_void) -> u32 {
         let state = unsafe { &mut *context.cast::<Self>() };
-        match state.result.write(state.generate.take().unwrap()(&mut state.context)) {
-            Ok(value) if value.publication.is_some() => ArtifactGeneration::Ready,
-            Ok(_) => ArtifactGeneration::Prepared,
-            Err(_) => ArtifactGeneration::Failed,
-        }
+        u32::from(state.result.write(state.generate.take().unwrap()(&mut state.context)).is_ok())
     }
 
-    unsafe extern "C" fn publish(context: *mut c_void, generated: bool) -> bool {
-        let state = unsafe { &mut *context.cast::<Self>() };
-        // B calls publish only for a successful generation or a changed relink.
-        let result = unsafe { state.result.assume_init_read() }.and_then(|mut product| {
-            let publication = product.publication.take().unwrap();
-            let data = publication.bytes.as_ref();
-            let identity = publication.identity.as_ref().map(ArtifactIdentity::bytes);
-            if generated {
-                publish_generation(state.path, state.replace_existing, data, identity)?;
-            } else {
-                publish(state.path, state.replace_existing, data, identity)?;
-            }
-            Ok(product)
-        });
-        state.result.write(result).is_ok()
-    }
+    const HOST: ArtifactProduction = ArtifactProduction { inspect: Self::inspect, compile: Self::compile };
 
-    const HOST: ArtifactProduction = ArtifactProduction {
-        inspect: Self::inspect, compile: Self::compile, publish: Self::publish,
-    };
-
-    fn run(mut self) -> Result<(T, bool)> {
+    fn run(mut self, replace_existing: bool) -> Result<(T, bool)> {
         let context = ptr::from_mut(&mut self).cast();
-        let outcome = unsafe { build_artifact(context, self.replace_existing, Self::HOST) };
+        let outcome = unsafe { build_artifact(context, u32::from(replace_existing), Self::HOST) };
         let reused = matches!(outcome, BuiltArtifact::Reused);
-        // Every terminal path has handed back the original value or error.
-        unsafe { self.result.assume_init() }.map(|product| (product.value, reused))
+        unsafe { self.result.assume_init() }.map(|value| (value, reused))
     }
 }
 
-fn produce<C, T, B: AsRef<[u8]>>(
-    path: &Path, replace_existing: bool, context: C,
-    reuse: impl FnOnce(&mut C) -> Result<Option<ArtifactProduct<T, B>>>,
-    generate: impl FnOnce(&mut C) -> Result<ArtifactProduct<T, B>>,
+fn produce<C, T>(
+    replace_existing: bool, context: C,
+    reuse: impl FnOnce(&mut C) -> Result<Option<T>>,
+    generate: impl FnOnce(&mut C) -> Result<T>,
 ) -> Result<(T, bool)> {
-    Production {
-        path, replace_existing, context, reuse: Some(reuse), generate: Some(generate),
-        result: std::mem::MaybeUninit::uninit(),
-    }.run()
+    Production { context, reuse: Some(reuse), generate: Some(generate), result: MaybeUninit::uninit() }
+        .run(replace_existing)
 }
 
 enum EntryOutput<'a> {
@@ -287,10 +1552,9 @@ impl PreparedEntry {
 
     fn publish(self, changed: bool) -> Result<Compilation> {
         let Self { code: EntryCode { image, identity }, artifact, replace_existing, reused, .. } = self;
-        if !reused {
-            publish_generation(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()))?;
-        } else if changed {
-            publish(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()))?;
+        let publication = ArtifactPublication::entry(reused, changed);
+        if !matches!(publication, ArtifactPublication::None) {
+            publish(&artifact, replace_existing, &resource::compiler_output(&image), Some(identity.bytes()), publication)?;
         }
         Ok(images(image, artifact, reused))
     }
@@ -316,8 +1580,8 @@ fn prepare_entry(
     let source = identity::sources(&path, &root,
         Selection::Entry { entry: entry.into(), target: target_name.into() },
         worker.compiler().max_parameter_bytes(), &world, &module, false)?;
-    let (code, reused) = produce::<_, _, Vec<u8>>(
-        &artifact, replace_existing, (),
+    let (code, reused) = produce(
+        replace_existing, (),
         |_| {
             let file = match FileBytes::read_path(&artifact) {
                 Ok(bytes) => bytes,
@@ -334,10 +1598,7 @@ fn prepare_entry(
             }
             let start = identity.as_ptr().addr() - file.as_ptr().addr();
             let range = start..start + identity.len();
-            Ok(Some(ArtifactProduct {
-                value: EntryCode { image, identity: ArtifactIdentity::Existing { file, range } },
-                publication: None,
-            }))
+            Ok(Some(EntryCode { image, identity: ArtifactIdentity::Existing { file, range } }))
         },
         |_| {
             let compilation =
@@ -361,10 +1622,7 @@ fn prepare_entry(
                 &world.declarations, imported, referenced_symbols(link.as_ref()), declarations.iter(),
             );
             let identity = identity::encode(&source, &imports_identity, None, &declarations);
-            Ok(ArtifactProduct {
-                value: EntryCode { image, identity: ArtifactIdentity::Captured(identity) },
-                publication: None,
-            })
+            Ok(EntryCode { image, identity: ArtifactIdentity::Captured(identity) })
         },
     )?;
     Ok(PreparedEntry { code, declarations: world.declarations.clone(), artifact, replace_existing, reused })
@@ -752,16 +2010,10 @@ fn images(module: resource::Module, artifact: PathBuf, reused: bool) -> Compilat
         reused,
     }
 }
-fn publish_generation(path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>) -> Result<()> {
-    crate::file_bytes::create_dir_all(path.parent().unwrap())?;
-    publish(path, replace_existing, data, identity)
-}
-
-fn publish(path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = format!(".blink-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    let temporary = path.with_file_name(name);
-    Ok(crate::file_bytes::publish(path, &temporary, data, identity, replace_existing)?)
+fn publish(
+    path: &Path, replace_existing: bool, data: &[u8], identity: Option<&[u8]>, mode: ArtifactPublication,
+) -> Result<()> {
+    Ok(crate::file_bytes::publish(path, data, identity, replace_existing, mode)?)
 }
 
 #[derive(Clone, Copy)]

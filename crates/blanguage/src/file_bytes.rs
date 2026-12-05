@@ -1,4 +1,4 @@
-use crate::syntax;
+use crate::{source_path::UnitSpan, syntax};
 use std::{
     io,
     ops::Deref,
@@ -112,6 +112,15 @@ impl From<&[u8]> for HostFilePart {
     }
 }
 
+#[repr(u32)]
+pub(crate) enum ArtifactPublication { None, Generation, Relink }
+
+impl ArtifactPublication {
+    pub(crate) fn entry(reused: bool, changed: bool) -> Self {
+        unsafe { entry_publication(u32::from(reused), u32::from(changed)) }
+    }
+}
+
 #[repr(C)]
 struct HostArtifact {
     data: HostFilePart,
@@ -121,14 +130,12 @@ struct HostArtifact {
 unsafe extern "C" {
     #[link_name = "bootstrap.host_file::read_host_file"]
     fn read_host_file(path: *const u16, units: usize) -> HostFileRead;
+    #[link_name = "bootstrap.artifact_publish::entry_publication"]
+    fn entry_publication(reused: u32, changed: u32) -> ArtifactPublication;
     #[link_name = "bootstrap.artifact_publish::publish_host_file"]
     fn publish_host_file(
-        target: *const u16,
-        target_units: usize,
-        temporary: *const u16,
-        temporary_units: usize,
-        artifact: HostArtifact,
-        replace_existing: u32,
+        target: UnitSpan, parent: UnitSpan, artifact: HostArtifact,
+        replace_existing: u32, mode: ArtifactPublication,
     ) -> HostPublishResult;
     #[link_name = "blink.windows.path_core::create_output_directories"]
     fn create_output_directories(path: *const u16, units: usize) -> u32;
@@ -238,19 +245,17 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn publish(
-    path: &Path, temporary: &Path, data: &[u8], identity: Option<&[u8]>, replace_existing: bool,
+    path: &Path, data: &[u8], identity: Option<&[u8]>, replace_existing: bool, mode: ArtifactPublication,
 ) -> io::Result<()> {
     let artifact = HostArtifact {
         data: data.into(),
-        identity: identity.map_or(HostFilePart { data: std::ptr::null(), bytes: 0 }, HostFilePart::from),
+        identity: identity.map_or_else(HostFilePart::absent, HostFilePart::from),
     };
-    let temporary = host_path(temporary)?;
+    let parent = host_path(path.parent().unwrap_or(Path::new("")))?;
     let target = host_path(path)?;
     let published = unsafe {
-        publish_host_file(
-            target.as_ptr(), target.len() - 1, temporary.as_ptr(), temporary.len() - 1,
-            artifact, u32::from(replace_existing),
-        )
+        publish_host_file(UnitSpan::of(&target[..target.len()-1]), UnitSpan::of(&parent[..parent.len()-1]),
+            artifact, u32::from(replace_existing), mode)
     };
     published.into_result((!replace_existing).then_some(path))
 }

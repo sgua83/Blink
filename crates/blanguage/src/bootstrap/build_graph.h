@@ -66,19 +66,16 @@ extern "C" GraphPlan prepare_graph(GraphSource source,GraphPreparation host) on 
 // The returned ID names the first original provider, or the maximum u64 if absent.
 extern "C" u64 lookup_capture_provider(ProviderNames providers,NameBytes name) on cpu;
 
-enum ArtifactReuse : u32 { Missing = 0; Retain = 1; Refresh = 2; Failed = 3; };
+enum ArtifactReuse : u32 { Missing = 0; Retain = 1; Failed = 2; };
 enum BuiltArtifact : u32 { Fresh = 0; Reused = 1; Failed = 2; };
-
-enum ArtifactGeneration : u32 { Prepared = 0; Ready = 1; Failed = 2; };
 
 struct ArtifactProduction {
     cfn<ArtifactReuse,address> cached;
-    cfn<ArtifactGeneration,address> generate;
-    cfn<bool,address,bool> publish;
+    cfn<u32,address> generate;
 };
 
-extern "C" BuiltArtifact build_artifact(address context,bool replace,ArtifactProduction host) on cpu
-    requires nonzero(host.cached) requires nonzero(host.generate) requires nonzero(host.publish);
+extern "C" BuiltArtifact build_artifact(address context,u32 replace,ArtifactProduction host) on cpu
+    requires nonzero(host.cached) requires nonzero(host.generate);
 
 struct GraphOutput { address slots; u64 stride; address error; };
 struct GraphJoin { cfn<void,address,address,u64> join; cfn<void,address> drop_output; };

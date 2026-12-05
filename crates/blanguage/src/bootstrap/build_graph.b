@@ -10,21 +10,14 @@ extern "C" address HeapReAlloc(handle heap,u32 flags,address data,usize bytes) o
 extern "C" i32 HeapFree(handle heap,u32 flags,address data) on cpu from "KERNEL32.dll";
 extern "C" void RtlMoveMemory(address to,address from,usize bytes) on cpu from "KERNEL32.dll";
 
-extern "C" BuiltArtifact build_artifact(address context,bool replace,ArtifactProduction host) on cpu
-    requires nonzero(host.cached) requires nonzero(host.generate) requires nonzero(host.publish) {
-    if (replace) {
+extern "C" BuiltArtifact build_artifact(address context,u32 replace,ArtifactProduction host) on cpu
+    requires nonzero(host.cached) requires nonzero(host.generate) {
+    if (replace != 0) {
         let cached = host.cached(context);
         if (cached == ArtifactReuse::Failed) { return BuiltArtifact::Failed; }
         if (cached == ArtifactReuse::Retain) { return BuiltArtifact::Reused; }
-        if (cached == ArtifactReuse::Refresh) {
-            if (!host.publish(context,false)) { return BuiltArtifact::Failed; }
-            return BuiltArtifact::Reused;
-        }
     }
-    let generated=host.generate(context);
-    if (generated==ArtifactGeneration::Failed ||
-        (generated==ArtifactGeneration::Ready && !host.publish(context,true))) { return BuiltArtifact::Failed; }
-    return BuiltArtifact::Fresh;
+    return host.generate(context) != 0 ? BuiltArtifact::Fresh : BuiltArtifact::Failed;
 }
 
 const u64 OUT_OF_RANGE = 1u64;

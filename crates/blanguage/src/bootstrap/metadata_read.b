@@ -768,5 +768,9 @@ extern "C" ManifestReadResult read_manifest(ReadBytes input, ManifestReceiver re
     }
     ReadBytes payload = ReadBytes(at(input.bytes,cursor.position),input.length-cursor.position);
     ManifestScan scan = ManifestScan(MetaCursor(payload,0u64),0,expected,true,u32(signature.value>>32u64));
-    return manifest_records(scan,receiver);
+    ManifestReadResult result = manifest_records(scan,receiver);
+    if (expected != address() && result.status == 0 && result.same_source == 0) {
+        result.status = MANIFEST_ABSENT;
+    }
+    return result;
 }
