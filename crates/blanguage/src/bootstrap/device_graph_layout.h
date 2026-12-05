@@ -10,7 +10,7 @@ struct DeviceFactEnvelope {
  u32 limits;
 };
 
-// The caller supplies one component row per identity and one index per atom.
+// The original fact, code and equality rows stay borrowed during classification.
 struct DeviceEnvelopeInput {
  address facts;
  address codes;
@@ -20,8 +20,7 @@ struct DeviceEnvelopeInput {
  u32 names;
 };
 struct DeviceEnvelopeComponent { u32 parent; u32 root; u32 count; };
-extern "C" DeviceFactEnvelope device_fact_envelope(
- DeviceEnvelopeInput input,address components,address indices) on cpu;
+extern "C" DeviceFactEnvelope device_fact_envelope(DeviceEnvelopeInput input) on cpu;
 
 // Physical result spans and scratch used by one dependency level.
 struct DeviceFrontierNode {

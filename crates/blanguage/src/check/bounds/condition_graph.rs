@@ -522,21 +522,159 @@ impl Drop for DeviceClause {
     }
 }
 
-impl DeviceClause {
-    fn prepare(&mut self) -> std::io::Result<Option<(crate::compiler::GraphWork, super::device_graph::GraphMap)>> {
-        use super::device_graph::{PreparedRequired, prepare_required};
+#[repr(C)]
+struct DeviceWords {
+    data: *mut u32,
+    words: usize,
+}
 
-        let mut round = MaybeUninit::uninit();
-        if !unsafe { device_round(self.0.as_ptr(), round.as_mut_ptr()) } {
-            return Ok(None);
+#[repr(C)]
+struct RawDeviceRequest {
+    input: [DeviceWords; 5],
+    capacity: [u32; 4],
+    plans: DeviceWords,
+    layers: DeviceWords,
+    jobs: DeviceWords,
+    outputs: DeviceWords,
+}
+
+#[repr(C)]
+struct SourceDeviceRequest {
+    owner: Slot,
+    request: RawDeviceRequest,
+    widest: u32,
+}
+
+#[repr(C)]
+struct SourceDeviceBuffers {
+    graph: *mut u32,
+    nodes: *mut u32,
+    atoms: *mut u32,
+    codes: *mut u32,
+    roots: *mut u32,
+    plans: *mut u32,
+    layers: *mut u32,
+    jobs: *mut u32,
+    query: *mut u32,
+}
+
+#[derive(Default)]
+struct DeviceBuffers {
+    inputs: [Vec<u32>; 5],
+    plans: Vec<[u32; 7]>,
+    layers: Vec<[u32; 2]>,
+    jobs: Vec<u32>,
+    outputs: Vec<u32>,
+}
+
+impl DeviceBuffers {
+    unsafe extern "C" fn reserve(context: Slot, nodes: usize, atoms: usize, names: usize) -> SourceDeviceBuffers {
+        let buffers = unsafe { &mut *context.cast::<Self>() };
+        buffers.inputs = [15, nodes * 6, atoms * 7, (atoms + 1) * 8, names].map(Vec::with_capacity);
+        buffers.plans.reserve_exact(nodes);
+        buffers.layers.reserve_exact(nodes);
+        buffers.jobs.reserve_exact(nodes);
+        buffers.outputs.reserve_exact(1);
+        let [graph, nodes, atoms, codes, roots] = buffers.inputs.each_mut().map(Vec::as_mut_ptr);
+        SourceDeviceBuffers {
+            graph,
+            nodes,
+            atoms,
+            codes,
+            roots,
+            plans: buffers.plans.as_mut_ptr().cast(),
+            layers: buffers.layers.as_mut_ptr().cast(),
+            jobs: buffers.jobs.as_mut_ptr(),
+            query: buffers.outputs.as_mut_ptr(),
         }
-        let round = unsafe { round.assume_init() };
-        match prepare_required(round.nodes, round.root, round.environment, round.roots, round.records)? {
-            PreparedRequired::Host => Ok(None),
-            PreparedRequired::Device(work, mapping) => Ok(Some((work, mapping))),
+    }
+
+    fn publish(mut self, source: SourceDeviceRequest) -> crate::compiler::GraphWork {
+        let request = source.request;
+        let inputs = std::array::from_fn(|index| {
+            let mut words = std::mem::take(&mut self.inputs[index]);
+            let count = request.input[index].words;
+            unsafe { words.set_len(count) };
+            let stride = [15, 6, 7, 8, 1][index];
+            ((count / stride) as u32, std::sync::Arc::new(words))
+        });
+        unsafe {
+            self.plans.set_len(request.plans.words / 7);
+            self.layers.set_len(request.layers.words / 2);
+            self.jobs.set_len(request.jobs.words);
+            self.outputs.set_len(request.outputs.words);
+        }
+        crate::compiler::GraphWork {
+            inputs,
+            capacity: request.capacity,
+            plans: self.plans,
+            layers: self.layers,
+            jobs: self.jobs,
+            widest: source.widest,
+            outputs: self.outputs,
         }
     }
 }
+
+unsafe extern "C" {
+    #[link_name = "bootstrap.device_graph_source::prepare_device_source"]
+    fn prepare_device_source(
+        round: RequiredDeviceRound<'_>, context: Slot,
+        allocate: unsafe extern "C" fn(Slot, usize, usize, usize) -> SourceDeviceBuffers,
+        output: *mut SourceDeviceRequest,
+    ) -> bool;
+    #[link_name = "bootstrap.device_graph_results::restore_device_source"]
+    fn restore_device_source(owner: Slot, rows: *const [u32; 7], count: usize, output: &mut Facts) -> u32;
+    #[link_name = "bootstrap.device_graph_members::release_device_source"]
+    fn release_device_source(owner: Slot);
+}
+
+struct DeviceGraphMap(std::ptr::NonNull<std::ffi::c_void>);
+
+// The cited facts remain with the retained query until this round completes.
+unsafe impl Send for DeviceGraphMap {}
+
+impl Drop for DeviceGraphMap {
+    fn drop(&mut self) {
+        unsafe { release_device_source(self.0.as_ptr()) };
+    }
+}
+
+impl DeviceGraphMap {
+    fn restore(&self, rows: &[[u32; 7]], facts: &mut Facts) -> std::io::Result<()> {
+        let status = unsafe { restore_device_source(self.0.as_ptr(), rows.as_ptr(), rows.len(), facts) };
+        let message = match status {
+            0 => return Ok(()),
+            1 => "device result identity is not owned by the query",
+            2 => "device result pair is not owned by the query",
+            3 => "device result uses an unknown KnownBits scalar",
+            4 => "device result uses an unknown fact code",
+            5 => "device returned an incomplete fact",
+            _ => "duplicate device fact",
+        };
+        Err(std::io::Error::other(message))
+    }
+}
+
+impl DeviceClause {
+    fn prepare(&mut self) -> Option<(crate::compiler::GraphWork, DeviceGraphMap)> {
+        let mut round = MaybeUninit::uninit();
+        if !unsafe { device_round(self.0.as_ptr(), round.as_mut_ptr()) } {
+            return None;
+        }
+        let mut buffers = DeviceBuffers::default();
+        let mut source = MaybeUninit::uninit();
+        if !unsafe { prepare_device_source(
+            round.assume_init(), (&raw mut buffers).cast(), DeviceBuffers::reserve, source.as_mut_ptr(),
+        ) } {
+            return None;
+        }
+        let source = unsafe { source.assume_init() };
+        let mapping = DeviceGraphMap(unsafe { std::ptr::NonNull::new_unchecked(source.owner) });
+        Some((buffers.publish(source), mapping))
+    }
+}
+
 
 pub(super) async fn required_on_device(
     source: &Clause, environment: &Facts, device: &crate::compiler::GraphDevice,
@@ -577,10 +715,10 @@ async fn solve_on_device(
     let mut clause = DeviceClause(owner);
     loop {
         let mut facts = Facts::new();
-        let outcome = if let Some((work, mapping)) = clause.prepare()? {
+        let outcome = if let Some((work, mapping)) = clause.prepare() {
             match device.evaluate(work).await.map_err(std::io::Error::other)? {
                 GraphAnswer::Evaluated(Some(rows)) => {
-                    mapping.restore(rows, &mut facts).map_err(std::io::Error::other)?;
+                    mapping.restore(&rows, &mut facts)?;
                     DeviceOutcome::Facts
                 }
                 GraphAnswer::Evaluated(None) => DeviceOutcome::Impossible,

@@ -211,8 +211,24 @@ impl CompileCommandLine {
         })
     }
 }
-mod compiler_gpus;
 mod worker_protocol;
+fn attach_compiler_devices(compiler: blanguage::Compiler) -> std::io::Result<blanguage::Compiler> {
+    use blcompute::compiler_devices::{Image, attach, configured_grants};
+    use std::io;
+
+    let Some(selection) = std::env::var_os("BLINK_BOOTSTRAP_GPUS") else {
+        return Ok(compiler);
+    };
+    let selection = selection.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Vulkan adapter list is not UTF-8")
+    })?;
+    let grants = configured_grants(selection)?;
+    let image = unsafe {
+        Image::from_compiler_output_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/compiler_proof.blri")))
+    }?;
+    unsafe { attach(compiler, grants, image) }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -319,7 +335,7 @@ unsafe extern "C-unwind" fn with_compiler(context: *mut c_void, line: &CompileCo
     let compiler = {
         let invocation = unsafe { &mut *context.cast::<CompileInvocation<'_>>() };
         match line.compiler(std::mem::take(&mut invocation.operands.processors))
-            .and_then(compiler_gpus::attach)
+            .and_then(attach_compiler_devices)
         {
             Ok(compiler) => compiler,
             Err(error) => {

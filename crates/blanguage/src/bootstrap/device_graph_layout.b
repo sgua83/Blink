@@ -1,6 +1,11 @@
 module bootstrap.device_graph_layout;
 import bootstrap.names;
 
+extern "C" handle GetProcessHeap() on cpu from "KERNEL32.dll";
+extern "C" address HeapAlloc(handle heap,u32 flags,usize bytes) on cpu from "KERNEL32.dll";
+extern "C" i32 HeapFree(handle heap,u32 flags,address storage) on cpu from "KERNEL32.dll";
+extern "C" never abort() on cpu from "ucrtbase.dll";
+
 u64 obligation_sum(u64 left,u64 right) on cpu {
  u64 maximum=18446744073709551615u64;
  return left>maximum-right ? maximum : left+right;
@@ -145,8 +150,13 @@ u64 envelope_product(u64 value,u64 multiplier) on cpu {
  return value>maximum/multiplier ? maximum : value*multiplier;
 }
 
-extern "C" DeviceFactEnvelope device_fact_envelope(
- DeviceEnvelopeInput input,address components,address indices) on cpu {
+extern "C" DeviceFactEnvelope device_fact_envelope(DeviceEnvelopeInput input) on cpu {
+ let heap=GetProcessHeap();
+ usize component_bytes=u64(input.names)*size_of<DeviceEnvelopeComponent>();
+ usize bytes=component_bytes+u64(input.count)*size_of<u32>();
+ address components=HeapAlloc(heap,0,bytes);
+ if(components==address()){abort();}
+ address indices=unsafe_address(address_bits(components)+component_bytes);
  EnvelopeOrder order=EnvelopeOrder(input,components);
  for(name in 0..input.names) {
   unsafe_position<DeviceEnvelopeComponent>(envelope_component(components,name))=
@@ -231,6 +241,7 @@ extern "C" DeviceFactEnvelope device_fact_envelope(
  u64 known=obligation_sum(original_bits,envelope_product(bit_shapes,input.alternatives));
  u64 projection=obligation_sum(projected_names,known);
  u64 universe=obligation_sum(obligation_sum(equalities,pair_rows),projection);
+ HeapFree(heap,0,components);
  return DeviceFactEnvelope(universe,projection,largest==0u64 ? 0u64 : largest-1u64,
   equalities_per_join,known,limits);
 }

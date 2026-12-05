@@ -186,12 +186,249 @@ pub struct BorrowSolveEvent<'a> {
 pub(crate) type BorrowSolveObserver = dyn for<'a> Fn(BorrowSolveEvent<'a>) + Send + Sync;
 
 #[cfg(feature = "compiler")]
-mod device_work;
+mod graph_replies {
+    use super::{Compiler, Worker};
+    use std::{
+        cell::UnsafeCell,
+        ffi::c_void,
+        future::Future,
+        io,
+        mem::{ManuallyDrop, MaybeUninit},
+        pin::Pin,
+        sync::{Arc, mpsc},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    #[doc(hidden)]
+    pub struct GraphWork {
+        pub inputs: [(u32, Arc<Vec<u32>>); 5],
+        pub capacity: [u32; 4],
+        pub plans: Vec<[u32; 7]>,
+        pub layers: Vec<[u32; 2]>,
+        pub jobs: Vec<u32>,
+        pub widest: u32,
+        // Local node IDs whose values leave this physical request.
+        pub outputs: Vec<u32>,
+    }
+
+    impl GraphWork {
+        #[doc(hidden)]
+        pub fn reserved_bytes(&self) -> u64 {
+            let input_words = self
+                .inputs
+                .iter()
+                .map(|(_, words)| words.len() as u64)
+                .sum::<u64>();
+            let layout_words =
+                7 * self.plans.len() as u64 + 2 * (self.layers.len() + self.jobs.len()) as u64;
+            let [_, work, arena, readback] = self.capacity.map(u64::from);
+            // Device results and their transfer storage belong to the current layer.
+            let export_rows = readback + self.outputs.len() as u64;
+            8 * (input_words + layout_words)
+                + 4 * work
+                + 32 * arena
+                + 56 * export_rows
+                + 44 * u64::from(self.widest)
+                + 24
+        }
+    }
+
+    #[doc(hidden)]
+    #[derive(Clone)]
+    pub enum GraphAnswer {
+        Evaluated(Option<Vec<[u32; 7]>>),
+        NotAdmitted,
+    }
+
+    pub type GraphResult = Result<GraphAnswer, String>;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ReplyState {
+        mutex: u64,
+        result: u32,
+        wake: u32,
+    }
+
+    #[repr(C)]
+    struct ReplySlots {
+        result: *mut c_void,
+        wake: *mut c_void,
+        result_size: usize,
+        wake_size: usize,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.device_reply::finish_device_reply"]
+        fn finish_device_reply(
+            state: *mut ReplyState, slots: ReplySlots, result: *const c_void, wake: *mut Waker,
+        ) -> bool;
+        #[link_name = "bootstrap.device_reply::take_device_reply"]
+        fn take_device_reply(
+            state: *mut ReplyState, slots: ReplySlots, result: *mut GraphResult, wake: *const c_void,
+            prior: *mut Waker,
+        ) -> u32;
+    }
+
+    struct ReplyCell {
+        state: UnsafeCell<ReplyState>,
+        result: UnsafeCell<MaybeUninit<GraphResult>>,
+        wake: UnsafeCell<MaybeUninit<Waker>>,
+    }
+
+    impl Default for ReplyCell {
+        fn default() -> Self {
+            Self {
+                state: UnsafeCell::new(ReplyState::default()),
+                result: UnsafeCell::new(MaybeUninit::uninit()),
+                wake: UnsafeCell::new(MaybeUninit::uninit()),
+            }
+        }
+    }
+
+    // The B mailbox serializes access to the two move-only slots.
+    unsafe impl Sync for ReplyCell {}
+
+    impl ReplyCell {
+        fn slots(&self) -> ReplySlots {
+            ReplySlots {
+                result: self.result.get().cast(),
+                wake: self.wake.get().cast(),
+                result_size: size_of::<GraphResult>(),
+                wake_size: size_of::<Waker>(),
+            }
+        }
+
+        fn finish(&self, result: GraphResult) {
+            let result = ManuallyDrop::new(result);
+            let mut wake = MaybeUninit::uninit();
+            let have_wake = unsafe { finish_device_reply(
+                self.state.get(), self.slots(), (&raw const result).cast(), wake.as_mut_ptr(),
+            ) };
+            if have_wake {
+                unsafe { wake.assume_init() }.wake();
+            }
+        }
+    }
+
+    impl Drop for ReplyCell {
+        fn drop(&mut self) {
+            let state = self.state.get_mut();
+            if state.result != 0 {
+                unsafe { self.result.get_mut().assume_init_drop() };
+            }
+            if state.wake != 0 {
+                unsafe { self.wake.get_mut().assume_init_drop() };
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub struct GraphReply {
+        pending: Option<Arc<ReplyCell>>,
+    }
+
+    impl GraphReply {
+        pub fn finish(mut self, result: GraphResult) {
+            self.pending.take().unwrap().finish(result);
+        }
+    }
+
+    impl Drop for GraphReply {
+        fn drop(&mut self) {
+            if let Some(pending) = self.pending.take() {
+                pending.finish(Err("compiler device abandoned an accepted reply".into()));
+            }
+        }
+    }
+
+    type Submit = dyn Fn(GraphWork, Vec<GraphReply>) + Send + Sync;
+    pub(crate) struct Device(Box<Submit>);
+
+    struct PendingReply(Arc<ReplyCell>);
+
+    impl Future for PendingReply {
+        type Output = GraphResult;
+
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            let incoming = ManuallyDrop::new(context.waker().clone());
+            let mut ready = MaybeUninit::uninit();
+            let mut prior = MaybeUninit::uninit();
+            let outcome = unsafe { take_device_reply(
+                self.0.state.get(), self.0.slots(), ready.as_mut_ptr(), (&raw const incoming).cast(),
+                prior.as_mut_ptr(),
+            ) };
+            match outcome {
+                1 => {
+                    drop(ManuallyDrop::into_inner(incoming));
+                    Poll::Ready(unsafe { ready.assume_init() })
+                }
+                2 => {
+                    unsafe { prior.assume_init_drop() };
+                    Poll::Pending
+                }
+                _ => Poll::Pending,
+            }
+        }
+    }
+
+    impl Device {
+        pub(crate) async fn evaluate(&self, work: GraphWork) -> GraphResult {
+            let pending = Arc::new(ReplyCell::default());
+            (self.0)(work, vec![GraphReply { pending: Some(pending.clone()) }]);
+            PendingReply(pending).await
+        }
+    }
+
+    impl Compiler {
+        /// Adds the executor selected by this compilation invocation.
+        /// The executor owes one reply for each output, including capacity refusal.
+        ///
+        /// # Safety
+        /// Every evaluated reply must satisfy the compiler's condition-query semantics
+        /// for its original request. The compiler consumes the reply as proof.
+        #[doc(hidden)]
+        pub unsafe fn with_graph_device(
+            mut self,
+            submit: impl Fn(GraphWork, Vec<GraphReply>) + Send + Sync + 'static,
+        ) -> Self {
+            self.device = Some(Arc::new(Device(Box::new(submit))));
+            self
+        }
+
+        pub(crate) fn graph_device(&self) -> Option<Arc<Device>> {
+            self.device.clone()
+        }
+    }
+
+    impl Worker {
+        pub(crate) fn wait_for_device<T>(&self, operation: impl Future<Output = T>) -> io::Result<T> {
+            struct ReplyReady(mpsc::SyncSender<()>);
+
+            impl Wake for ReplyReady {
+                fn wake(self: Arc<Self>) {
+                    let _ = self.0.try_send(());
+                }
+            }
+
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let wake = Waker::from(Arc::new(ReplyReady(sender)));
+            let mut context = Context::from_waker(&wake);
+            let mut operation = std::pin::pin!(operation);
+            loop {
+                match operation.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => return Ok(result),
+                    Poll::Pending => self.wait_for_work(|| receiver.recv())?.map_err(io::Error::other)?,
+                }
+            }
+        }
+    }
+}
 #[cfg(feature = "compiler")]
 #[doc(hidden)]
-pub use device_work::{GraphAnswer, GraphReply, GraphResult, GraphWork};
+pub use graph_replies::{GraphAnswer, GraphReply, GraphResult, GraphWork};
 #[cfg(feature = "compiler")]
-pub(crate) use device_work::Device as GraphDevice;
+pub(crate) use graph_replies::Device as GraphDevice;
 
 #[derive(Clone)]
 pub struct Compiler {
@@ -200,7 +437,7 @@ pub struct Compiler {
     #[cfg(feature = "compiler")]
     pub(crate) borrow_solve_observer: Option<Arc<BorrowSolveObserver>>,
     #[cfg(feature = "compiler")]
-    device: Option<Arc<device_work::Device>>,
+    device: Option<Arc<GraphDevice>>,
 }
 struct Resources {
     workers: usize,

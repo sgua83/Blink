@@ -1,6 +1,5 @@
 //! 范围属于实际参与比较的值；布尔值保存命题，分支只精化仍持有该值的绑定。
 mod condition_graph;
-mod device_graph;
 pub(super) use condition_graph::native_equivalent;
 pub(crate) use condition_graph::RequiredCache;
 mod selection_proof;
