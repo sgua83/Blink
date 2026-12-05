@@ -1,4 +1,3 @@
-use super::DecodeError;
 use iced_x86::{
     ConstantOffsets, Decoder, DecoderOptions, Instruction, InstructionInfo, InstructionInfoFactory,
     MemorySize, OpKind, Register,
@@ -6,6 +5,27 @@ use iced_x86::{
 use std::{ffi::c_void, fmt, fmt::Write, ptr, slice, str};
 
 pub(crate) use crate::json::ArtifactSink as Sink;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    pub offset: usize,
+    pub ip: u64,
+    pub reason: String,
+}
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "x64 instruction decode failed at byte {} / IP 0x{:016x}: {}", self.offset, self.ip, self.reason)
+    }
+}
+impl std::error::Error for DecodeError {}
+
+/// Decodes exactly this declared instruction range in 64-bit mode. Does not classify code/data.
+/// IP is the caller's address for byte zero; successful decoding is not execution evidence.
+pub fn instructions_json(raw: &[u8], ip: u64) -> Result<String, DecodeError> {
+    let mut output = String::new();
+    emit(raw, ip, Sink::string(&mut output))?;
+    Ok(output)
+}
 
 #[repr(C)]
 struct Bytes {

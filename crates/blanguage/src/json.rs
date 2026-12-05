@@ -13,7 +13,7 @@ unsafe extern "C" {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub(crate) struct ArtifactSink {
+pub struct ArtifactSink {
     context: *mut c_void,
     append: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 }
@@ -53,6 +53,13 @@ unsafe extern "C" fn append(output: *mut c_void, bytes: *const u8, count: usize)
     // The encoder lends a UTF-8 input range or its own ASCII escape sequence.
     let value = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, count)) };
     unsafe { &mut *output.cast::<String>() }.push_str(value);
+}
+
+impl std::fmt::Write for ArtifactSink {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        self.append(value);
+        Ok(())
+    }
 }
 
 pub(crate) fn string(out: &mut String, value: &str) {

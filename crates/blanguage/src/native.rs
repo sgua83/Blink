@@ -11,15 +11,19 @@ pub use codegen::*;
 pub(crate) use codegen::{emit_application,emit_function,program};
 
 #[cfg(feature = "compiler")]
-mod disassemble;
+#[path = "native/instruction_json.rs"]
+mod instruction_json;
 #[cfg(feature = "compiler")]
-pub use disassemble::{DecodeError, instructions_json};
+pub use instruction_json::{DecodeError, instructions_json};
 #[cfg(feature = "compiler")]
-pub(crate) use disassemble::{Sink as ArtifactSink, emit as append_instructions};
+#[doc(hidden)]
+pub use crate::json::ArtifactSink;
+#[cfg(feature = "compiler")]
+pub(crate) use instruction_json::emit as append_instructions;
+#[cfg(feature = "compiler")]
+#[doc(hidden)]
+pub use report::ImageStage;
 
-#[cfg(feature = "compiler")]
-#[path = "native/relocation_view.rs"]
-mod relocation_view;
 #[cfg(feature = "compiler")]
 #[path = "native/image_json.rs"]
 mod image_json;
@@ -35,8 +39,8 @@ mod report {
     use super::*;
     use crate::{TemplateProgram, ir::ProgramInterface, resource};
     use std::{collections::btree_map, ffi::c_void, ops::Range, ptr};
-    use disassemble::{Sink, emit};
-    use relocation_view::BorrowedBytes as Bytes;
+    use instruction_json::{Sink, emit};
+    use image::BorrowedBytes as Bytes;
 
     type Addr = *const c_void;
     type Context = *mut c_void;
@@ -60,7 +64,7 @@ mod report {
     #[repr(C)]
     struct Regions { total: usize, main: usize, tails: Bytes, retained: u32 }
     #[repr(C)]
-    struct Stage { kind: u32, continuation: u32, values: u32, words: usize, source: usize, target: usize,
+    pub struct ImageStage { kind: u32, continuation: u32, values: u32, words: usize, source: usize, target: usize,
         first: Addr, second: Addr, third: Addr, initialize: Bytes, stride: usize }
     #[repr(C)]
     struct ImageEmit { context: Context, leaf: unsafe extern "C" fn(Context, u32, Addr, ImageRange, Sink) -> u32 }
@@ -87,7 +91,7 @@ mod report {
         fn write_source(view: Regions, range: ImageRange, sink: Sink, source: Addr,
             origin: unsafe extern "C" fn(Addr, Sink, ImageRange, u32));
         #[link_name = "bootstrap.artifact_encoding::write_native_stage_report"]
-        fn write_stage(view: Stage, range: ImageRange, sink: Sink, emit: ImageEmit) -> u32;
+        fn write_stage(view: ImageStage, range: ImageRange, sink: Sink, emit: ImageEmit) -> u32;
         #[link_name = "bootstrap.artifact_encoding::write_native_program_report"]
         fn write_program(view: Program, range: ImageRange, sink: Sink, image: Addr,
             part: unsafe extern "C" fn(Addr, u32, usize) -> Part, emit: ImageEmit) -> u32;
@@ -104,11 +108,16 @@ mod report {
 
         /// Observes emitted code using the caller's address for byte zero.
         pub fn code_json(&self, ip: u64) -> Result<String> {
-            report(|sink| self.report_into(ImageRange::default(), ip, sink))
+            report(|sink| self.code_json_into(ip, sink))
+        }
+
+        #[doc(hidden)]
+        pub fn code_json_into(&self, ip: u64, sink: Sink) -> Result<()> {
+            image_json::write(self, ip, sink)
         }
 
         fn report_into(&self, range: ImageRange, ip: u64, sink: Sink) -> Result<()> {
-            if range.selected == 0 { return image_json::write(self, ip, sink); }
+            if range.selected == 0 { return self.code_json_into(ip, sink); }
             unsafe extern "C" fn origin(source: Addr, sink: Sink, range: ImageRange, kind: u32) {
                 let source = unsafe { &*source.cast::<CodeSources>() };
                 source.write_origin(range, kind, sink);
@@ -149,8 +158,12 @@ mod report {
         pub fn code_json(&self) -> Result<String> { report(|sink| self.report_into(ImageRange::default(), sink)) }
 
         fn report_into(&self, range: ImageRange, sink: Sink) -> Result<()> {
-            let empty = || Bytes::new::<NativeCode>(&[]);
-            let view = match self {
+            emit_image(sink, |sink, host| unsafe { write_stage(self.image_stage(), range, sink, host) })
+        }
+
+        #[doc(hidden)]
+        pub fn image_stage(&self) -> ImageStage {
+            match self {
                 Self::Element { main, continuation, result } => {
                     let (tag, second, third, source, target) = match continuation {
                         None => (0, ptr::null(), ptr::null(), 0, 0),
@@ -161,14 +174,13 @@ mod report {
                         Some(ContinuationCode::Scan { prefix, apply, source, target }) =>
                             (5, addr(prefix), addr(apply), *source, *target),
                     };
-                    Stage { kind: 0, continuation: tag, values: matches!(result, RangeResult::Values(_)).into(),
-                        words: result.words(), source, target, first: addr(main), second, third, initialize: empty(), stride: 0 }
+                    ImageStage { kind: 0, continuation: tag, values: matches!(result, RangeResult::Values(_)).into(),
+                        words: result.words(), source, target, first: addr(main), second, third, initialize: Bytes::new::<NativeCode>(&[]), stride: 0 }
                 }
-                Self::Sort(code) => Stage { kind: 1, continuation: 0, values: 0, words: 0, source: code.source,
+                Self::Sort(code) => ImageStage { kind: 1, continuation: 0, values: 0, words: 0, source: code.source,
                     target: code.target, first: addr(&code.histogram), second: addr(&code.scatter), third: addr(&code.gather),
                     initialize: Bytes::new(&code.initialize), stride: std::mem::size_of::<NativeCode>() },
-            };
-            emit_image(sink, |sink, host| unsafe { write_stage(view, range, sink, host) })
+            }
         }
     }
 

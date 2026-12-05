@@ -14,6 +14,8 @@ pub(crate) mod properties;
 #[cfg(feature = "compiler")]
 pub(crate) use properties::{ReferenceNeed, ReferenceWalk, SourceMember, StorageMode, StorageNeed, StorageWalk, source_member, dataset_count, dataset_path, dataset_paths, dataset_indices, Host as DatasetPathTypeHost, DATASET_PATH_TYPES, PathHost, path_host, MemberHost, MemberIssue, member_host};
 pub use layout::interface_layout_json;
+#[doc(hidden)]
+pub use layout::interface_layout_into;
 #[cfg(feature = "compiler")]
 pub(crate) use layout::{ExpandedLayout, dll_identifier};
 mod external;

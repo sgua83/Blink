@@ -1,5 +1,5 @@
-use super::{DecodeError, NativeCode, Relocation, report::Result, relocation_view::{BorrowedBytes, RelocationRow, relocation}};
-use super::disassemble::{Sink, emit};
+use super::{DecodeError, NativeCode, Relocation, RelocationRow, image::BorrowedBytes, report::Result};
+use super::instruction_json::{Sink, emit};
 use std::{ffi::c_void, ptr};
 
 #[repr(C)]
@@ -80,8 +80,7 @@ pub(super) fn write(code: &NativeCode, ip: u64, sink: Sink) -> Result<()> {
     let source = Source {
         context: ptr::from_mut(&mut query).cast(),
         call_site,
-        relocation,
-        reference_at,
+        relocation: Relocation::encoded, reference_at,
         decode,
         origin,
     };

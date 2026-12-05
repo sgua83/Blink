@@ -5,15 +5,11 @@ type Result<T> = std::result::Result<T, Error>;
 use blanguage::{
     Compiler,
     ast::Target,
-    ir::{Operation, Program, interface_layout_json},
-    native::{self, ContinuationCode, NativeCode, NativeSymbol, Relocation, StageCode},
+    ir::{Operation, Program, interface_layout_into},
+    native::{self, ArtifactSink, ImageStage, NativeCode, Relocation, RelocationRow},
     spirv::{self, ShaderCode, TerminalScan},
 };
 use std::{ffi::c_void, io, ptr, slice};
-
-#[path = "native/relocation_view.rs"]
-mod relocation_view;
-use relocation_view::{RelocationRow, relocation};
 
 type GpuImage<'a> = spirv::ProgramImage<&'a Program>;
 type CpuImage<'a> = native::ProgramImage<&'a Program>;
@@ -70,37 +66,10 @@ struct GpuAdditional {
     terminal_tail: Span,
 }
 
-#[repr(u32)]
-enum CpuContinuation {
-    None,
-    ReductionTail,
-    ScanAdd,
-    CompactScatter,
-    SegmentedFinish,
-    Scan,
-}
-
 #[repr(C)]
 struct CpuStage {
-    main: *const NativeCode,
-    continuation: CpuContinuation,
-    first: *const NativeCode,
-    second: *const NativeCode,
+    image: ImageStage,
     custom_scan: bool,
-    initialize: Span,
-    histogram: *const NativeCode,
-    scatter: *const NativeCode,
-    gather: *const NativeCode,
-}
-
-// B selects the next payload and borrows its bytes during its synchronous write.
-#[repr(u32)]
-#[expect(dead_code, reason = "the B command module supplies the ABI discriminants")]
-enum FileContent {
-    Native,
-    NativeJson,
-    Layout,
-    LayoutJson,
 }
 
 #[repr(C)]
@@ -119,27 +88,22 @@ impl OutputDirectory {
 }
 
 #[repr(C)]
-struct ExportPayload {
-    bytes: Span,
-    ready: u32,
-}
-
-#[repr(C)]
 struct ExportHost {
     context: *mut c_void,
     directory: OutputDirectory,
     open_image: unsafe extern "C" fn(*mut c_void, Target) -> Span,
     close_image: unsafe extern "C" fn(*mut c_void),
     gpu_stage: unsafe extern "C" fn(*const c_void, usize) -> GpuStage,
-    append_layout: unsafe extern "C" fn(*mut c_void, *const u8, usize),
     gpu_additional: unsafe extern "C" fn(*const c_void, usize) -> GpuAdditional,
     gpu_sort_shader: unsafe extern "C" fn(Span, usize) -> Span,
     cpu_stage: unsafe extern "C" fn(*const c_void, usize) -> CpuStage,
-    cpu_initializer: unsafe extern "C" fn(Span, usize) -> *const NativeCode,
     relocations: unsafe extern "C" fn(*const NativeCode) -> Span,
     relocation: unsafe extern "C" fn(*const Relocation, usize) -> RelocationRow,
     spirv_error: unsafe extern "C" fn(*mut c_void, u64, Span),
-    render: unsafe extern "C" fn(*mut c_void, FileContent, Span) -> ExportPayload,
+    layout: Span,
+    native_bytes: unsafe extern "C" fn(*const NativeCode) -> Span,
+    native_json: unsafe extern "C" fn(*mut c_void, *const NativeCode, ArtifactSink) -> u32,
+    layout_json: unsafe extern "C" fn(*mut c_void, ArtifactSink),
     io_error: unsafe extern "C" fn(*mut c_void, u32, u32),
 }
 
@@ -156,9 +120,7 @@ unsafe extern "C" {
 struct Export<'a> {
     compiler: &'a Compiler,
     program: &'a Program,
-    layout: String,
     image: *mut Option<ExportedImage<'a>>,
-    material: Vec<u8>,
     error: Option<Error>,
 }
 
@@ -174,9 +136,7 @@ pub fn program(
     let mut export = Export {
         compiler,
         program,
-        layout,
         image: ptr::from_mut(&mut image),
-        material: Vec::new(),
         error: None,
     };
     // B only borrows these objects synchronously. The image outlives every
@@ -186,28 +146,29 @@ pub fn program(
             program.target(),
             Span::new(name),
             ordinal,
-            host(ptr::from_mut(&mut export).cast(), directory),
+            host(ptr::from_mut(&mut export).cast(), directory, Span::new(layout.as_bytes())),
         );
     }
     export.error.map_or(Ok(()), Err)
 }
 
-fn host(context: *mut c_void, directory: OutputDirectory) -> ExportHost {
+fn host(context: *mut c_void, directory: OutputDirectory, layout: Span) -> ExportHost {
     ExportHost {
         context,
         directory,
         open_image,
         close_image,
         gpu_stage,
-        append_layout,
         gpu_additional,
         gpu_sort_shader,
         cpu_stage,
-        cpu_initializer,
         relocations,
-        relocation,
+        relocation: Relocation::encoded,
         spirv_error,
-        render,
+        layout,
+        native_bytes,
+        native_json,
+        layout_json,
         io_error,
     }
 }
@@ -236,12 +197,6 @@ unsafe extern "C" fn open_image(context: *mut c_void, target: Target) -> Span {
 unsafe extern "C" fn close_image(context: *mut c_void) {
     let export = unsafe { &*context.cast::<Export>() };
     unsafe { *export.image = None; }
-}
-
-unsafe extern "C" fn append_layout(context: *mut c_void, data: *const u8, length: usize) {
-    let export = unsafe { &mut *context.cast::<Export>() };
-    let text = unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(data, length)) };
-    export.layout.push_str(text);
 }
 
 unsafe extern "C" fn gpu_stage(image: *const c_void, index: usize) -> GpuStage {
@@ -290,61 +245,10 @@ unsafe extern "C" fn gpu_sort_shader(shaders: Span, index: usize) -> Span {
 
 unsafe extern "C" fn cpu_stage(image: *const c_void, index: usize) -> CpuStage {
     let image = unsafe { &*image.cast::<CpuImage>() };
-    match &image.stages()[index] {
-        StageCode::Element {
-            main, continuation, ..
-        } => {
-            use CpuContinuation as Kind;
-            let (continuation, first, second) = match continuation {
-                None => (Kind::None, ptr::null(), ptr::null()),
-                Some(ContinuationCode::ReductionTail(code)) => {
-                    (Kind::ReductionTail, ptr::from_ref(code), ptr::null())
-                }
-                Some(ContinuationCode::ScanAdd(code)) => {
-                    (Kind::ScanAdd, ptr::from_ref(code), ptr::null())
-                }
-                Some(ContinuationCode::CompactScatter(code)) => {
-                    (Kind::CompactScatter, ptr::from_ref(code), ptr::null())
-                }
-                Some(ContinuationCode::SegmentedFinish(code)) => {
-                    (Kind::SegmentedFinish, ptr::from_ref(code), ptr::null())
-                }
-                Some(ContinuationCode::Scan { prefix, apply, .. }) => {
-                    (Kind::Scan, ptr::from_ref(prefix), ptr::from_ref(apply))
-                }
-            };
-            CpuStage {
-                main,
-                continuation,
-                first,
-                second,
-                custom_scan: matches!(
-                    image.program().stages()[index].operation,
-                    Operation::CustomScan(_)
-                ),
-                initialize: Span::absent(),
-                histogram: ptr::null(),
-                scatter: ptr::null(),
-                gather: ptr::null(),
-            }
-        }
-        StageCode::Sort(sort) => CpuStage {
-            main: ptr::null(),
-            continuation: CpuContinuation::None,
-            first: ptr::null(),
-            second: ptr::null(),
-            custom_scan: false,
-            initialize: Span::new(&sort.initialize),
-            histogram: &sort.histogram,
-            scatter: &sort.scatter,
-            gather: &sort.gather,
-        },
+    CpuStage {
+        image: image.stages()[index].image_stage(),
+        custom_scan: matches!(image.program().stages()[index].operation, Operation::CustomScan(_)),
     }
-}
-
-unsafe extern "C" fn cpu_initializer(codes: Span, index: usize) -> *const NativeCode {
-    let codes = unsafe { codes.as_slice::<NativeCode>() };
-    &codes[index]
 }
 
 unsafe extern "C" fn relocations(code: *const NativeCode) -> Span {
@@ -373,27 +277,20 @@ unsafe extern "C" fn io_error(context: *mut c_void, kind: u32, status: u32) {
     export.error = Some(output_error(kind, status).into());
 }
 
-impl Export<'_> {
-    fn generated(&mut self, text: String) -> Span {
-        self.material = text.into_bytes();
-        Span::new(&self.material)
+unsafe extern "C" fn native_bytes(code: *const NativeCode) -> Span {
+    Span::new(&unsafe { &*code }.bytes)
+}
+
+unsafe extern "C" fn native_json(context: *mut c_void, code: *const NativeCode, sink: ArtifactSink) -> u32 {
+    match unsafe { &*code }.code_json_into(0, sink) {
+        Ok(()) => 1,
+        Err(error) => {
+            unsafe { &mut *context.cast::<Export>() }.error = Some(error);
+            0
+        }
     }
 }
 
-unsafe extern "C" fn render(context: *mut c_void, content: FileContent, data: Span) -> ExportPayload {
-    let export = unsafe { &mut *context.cast::<Export>() };
-    let code = data.data.cast::<NativeCode>();
-    let bytes = match content {
-        FileContent::Native => Span::new(&unsafe { &*code }.bytes),
-        FileContent::NativeJson => match unsafe { &*code }.code_json(0) {
-            Ok(text) => export.generated(text),
-            Err(error) => {
-                export.error = Some(error.into());
-                return ExportPayload { bytes: Span::absent(), ready: 0 };
-            }
-        },
-        FileContent::Layout => Span::new(export.layout.as_bytes()),
-        FileContent::LayoutJson => export.generated(interface_layout_json(export.program)),
-    };
-    ExportPayload { bytes, ready: 1 }
+unsafe extern "C" fn layout_json(context: *mut c_void, sink: ArtifactSink) {
+    interface_layout_into(unsafe { &*context.cast::<Export>() }.program, sink);
 }

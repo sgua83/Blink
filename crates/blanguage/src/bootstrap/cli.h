@@ -103,14 +103,9 @@ struct CompileCommandLine {
     u64 has_parameter_limit;
 };
 
-// Slices borrow original values during the image callback. The shader
-// and initializer accessors interpret the original Rust element layout.
+// Slices borrow the original images during synchronous export.
 struct ExportSpan { address data; u64 length; };
 enum ExportTarget:u32 { Compute=0; Cpu=1; Gpu=2; };
-enum ExportContent:u32 {
-    Native=0; NativeJson=1; Layout=2; LayoutJson=3;
-};
-
 struct ExportGpuStage {
     ExportSpan main;
     ExportSpan tail;
@@ -129,21 +124,10 @@ struct ExportGpuAdditional {
     ExportSpan terminal_tail;
 };
 
-enum ExportContinuation:u32 { None=0; ReductionTail=1; ScanAdd=2; CompactScatter=3; SegmentedFinish=4; Scan=5; };
-
 struct ExportCpuStage {
-    address main;
-    ExportContinuation continuation;
-    address first;
-    address second;
+    ImageStage image;
     bool custom_scan;
-    ExportSpan initialize;
-    address histogram;
-    address scatter;
-    address gather;
 };
-
-struct ExportPayload { ExportSpan bytes; u32 ready; };
 
 struct ExportHost {
     address context;
@@ -151,24 +135,26 @@ struct ExportHost {
     cfn<ExportSpan,address,ExportTarget> open_image;
     cfn<void,address> close_image;
     cfn<ExportGpuStage,address,u64> gpu_stage;
-    cfn<void,address,address,u64> append_layout;
     cfn<ExportGpuAdditional,address,u64> gpu_additional;
     cfn<ExportSpan,ExportSpan,u64> gpu_sort_shader;
     cfn<ExportCpuStage,address,u64> cpu_stage;
-    cfn<address,ExportSpan,u64> cpu_initializer;
     cfn<ExportSpan,address> relocations;
     cfn<RelocationRow,address,u64> relocation;
     cfn<void,address,u64,ExportSpan> spirv_error;
-    cfn<ExportPayload,address,ExportContent,ExportSpan> render;
+    ExportSpan layout;
+    cfn<ExportSpan,address> native_bytes;
+    cfn<u32,address,address,ArtifactSink> native_json;
+    cfn<void,address,ArtifactSink> layout_json;
     cfn<void,address,u32,u32> io_error;
 };
 
 extern "C" void export_program_artifacts(ExportTarget target, ExportSpan name, u64 ordinal, ExportHost host) on cpu
     requires nonzero(host.open_image) requires nonzero(host.close_image)
-    requires nonzero(host.gpu_stage) requires nonzero(host.append_layout)
+    requires nonzero(host.gpu_stage)
     requires nonzero(host.gpu_additional) requires nonzero(host.gpu_sort_shader)
-    requires nonzero(host.spirv_error) requires nonzero(host.render) requires nonzero(host.io_error)
-    requires nonzero(host.cpu_stage) requires nonzero(host.cpu_initializer)
+    requires nonzero(host.spirv_error) requires nonzero(host.io_error)
+    requires nonzero(host.cpu_stage)
+    requires nonzero(host.native_bytes) requires nonzero(host.native_json) requires nonzero(host.layout_json)
     requires nonzero(host.relocations) requires nonzero(host.relocation);
 
 struct CompileDispatchHost {

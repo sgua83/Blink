@@ -1,6 +1,7 @@
 //! JSON of the original value and program interface layouts. Blink controls the
 //! traversal and writes the schema. The host lends values and owns the buffers.
 use super::{ProgramInterface, Scalar, Ty};
+use crate::json::ArtifactSink;
 #[cfg(feature = "compiler")]
 use crate::ast::TypeName;
 #[cfg(feature = "compiler")]
@@ -173,9 +174,15 @@ struct Output {
     parts: Vec<Part>,
 }
 
+struct Emission<'a> {
+    sink: ArtifactSink,
+    parts: &'a mut Vec<Part>,
+}
+
 impl Output {
-    fn handle(&mut self) -> *mut c_void {
-        ptr::from_mut(self).cast()
+    fn emit<R>(&mut self, write: impl FnOnce(*mut c_void) -> R) -> R {
+        let mut emission = Emission { sink: ArtifactSink::string(&mut self.text), parts: &mut self.parts };
+        write(ptr::from_mut(&mut emission).cast())
     }
 }
 
@@ -183,7 +190,7 @@ impl Ty {
     /// Describes this actual value layout. Referenced storage is separate from its descriptor.
     pub fn layout_json(&self) -> String {
         let mut out = Output::default();
-        unsafe { write_value(out.handle(), ptr::from_ref(self).cast(), SINK, SOURCE) };
+        out.emit(|output| unsafe { write_value(output, ptr::from_ref(self).cast(), SINK, SOURCE) });
         out.text
     }
 }
@@ -207,7 +214,7 @@ impl<'a> ExpandedLayout<'a> {
 
     pub(crate) fn next(&mut self) -> Option<&TypeName> {
         loop {
-            let request = unsafe { next_reference(self.out.handle(), SINK, SOURCE) };
+            let request = self.out.emit(|output| unsafe { next_reference(output, SINK, SOURCE) });
             match request.need {
                 Need::Done => return None,
                 Need::Resolve => return unsafe { &*request.value.cast::<Ty>() }.dataset.as_deref(),
@@ -222,12 +229,12 @@ impl<'a> ExpandedLayout<'a> {
     pub(crate) fn expand(&mut self, value: Ty) {
         let repeated = !self.active.insert(value.name.clone());
         if repeated {
-            unsafe { resolved_element(self.out.handle(), ptr::from_ref(&value).cast(), 1, SINK, SOURCE) };
+            self.out.emit(|output| unsafe { resolved_element(output, ptr::from_ref(&value).cast(), 1, SINK, SOURCE) });
         } else {
             let value = Box::new(value);
             let pointer = ptr::from_ref(value.as_ref()).cast();
             self.resolved.push(value);
-            unsafe { resolved_element(self.out.handle(), pointer, 0, SINK, SOURCE) };
+            self.out.emit(|output| unsafe { resolved_element(output, pointer, 0, SINK, SOURCE) });
         }
     }
 
@@ -238,32 +245,39 @@ impl<'a> ExpandedLayout<'a> {
 
 /// JSON of the existing interface's data layouts, including interfaces loaded from an image.
 pub fn interface_layout_json<P: ProgramInterface + ?Sized>(program: &P) -> String {
-    let mut out = Output::default();
+    let mut output = String::new();
+    interface_layout_into(program, ArtifactSink::string(&mut output));
+    output
+}
+
+#[doc(hidden)]
+pub fn interface_layout_into<P: ProgramInterface + ?Sized>(program: &P, sink: ArtifactSink) {
+    let mut parts = Vec::new();
+    let mut output = Emission { sink, parts: &mut parts };
     let interface = LayoutInterface {
         owner: interface_header::<P>, buffer: interface_buffer::<P>, uniform: interface_uniform::<P>,
     };
-    unsafe { write_interface(out.handle(), ptr::from_ref(&program).cast(), SINK, SOURCE, interface) };
-    out.text
+    unsafe { write_interface(ptr::from_mut(&mut output).cast(), ptr::from_ref(&program).cast(), SINK, SOURCE, interface) };
 }
 
 unsafe extern "C" fn sink_text(out: *mut c_void, value: Text) {
-    unsafe { &mut *out.cast::<Output>() }.text.push_str(unsafe { value.as_str() });
+    unsafe { &mut *out.cast::<Emission>() }.sink.append(unsafe { value.as_str() });
 }
 
 unsafe extern "C" fn sink_string(out: *mut c_void, value: Text) {
-    crate::json::string(&mut unsafe { &mut *out.cast::<Output>() }.text, unsafe { value.as_str() });
+    unsafe { &*out.cast::<Emission>() }.sink.quoted(unsafe { value.as_str() });
 }
 
 unsafe extern "C" fn sink_number(out: *mut c_void, value: u64) {
-    write!(unsafe { &mut *out.cast::<Output>() }.text, "{value}").unwrap();
+    write!(unsafe { &mut *out.cast::<Emission>() }.sink, "{value}").unwrap();
 }
 
 unsafe extern "C" fn push_part(out: *mut c_void, part: Part) {
-    unsafe { &mut *out.cast::<Output>() }.parts.push(part);
+    unsafe { &mut *out.cast::<Emission>() }.parts.push(part);
 }
 
 unsafe extern "C" fn pop_part(out: *mut c_void) -> Part {
-    unsafe { &mut *out.cast::<Output>() }.parts.pop()
+    unsafe { &mut *out.cast::<Emission>() }.parts.pop()
         .unwrap_or(Part { kind: PartKind::Done, value: ptr::null(), index: 0 })
 }
 
@@ -333,7 +347,7 @@ unsafe extern "C" fn view(value: *const c_void) -> *const c_void {
 unsafe extern "C" fn dataset_name(out: *mut c_void, value: *const c_void) {
     let reference = unsafe { &*value.cast::<Ty>() }.dataset.as_deref().unwrap();
     let name = crate::ast::type_name(reference);
-    crate::json::string(&mut unsafe { &mut *out.cast::<Output>() }.text, &name);
+    unsafe { &*out.cast::<Emission>() }.sink.quoted(&name);
 }
 
 unsafe extern "C" fn cleanup(value: *const c_void) -> Text {
