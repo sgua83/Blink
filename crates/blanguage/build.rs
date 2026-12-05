@@ -213,6 +213,7 @@ fn native_modules(out: &Path, compiler: bool) -> Result<(), Box<dyn std::error::
                 "relation_order" => &["ordered_tree"],
                 "stage_fusion" => &["ordered_tree"],
                 "value_proof_capture" => &["fact_key", "ordered_tree", "proof_facts", "proof_origins", "proof_columns", "proof_ranges", "proof_range_storage", "known_bits", "scalar_fold", "condition_slots", "clause_storage", "value_conditions", "branch_refinement", "scalar_ranges"],
+                "task_callbacks" => &["shared_ir_dataflow"],
                 "task_parameters" => &["type_layout", "shared_type_layout", "ordered_tree", "names", "fact_key", "output_bindings", "integer_ranges"],
                 "task_sources" => &["clause_storage", "proof_facts", "fact_key", "condition_index", "ordered_tree", "proof_range_storage", "scalar_fold"],
                 "predicate_cases" => &["clause_storage", "condition_evaluation", "fact_key", "ordered_tree", "proof_facts", "scalar_values", "proof_range_storage", "float_ranges", "scalar_fold", "condition_slots", "value_conditions", "builtin_type", "scalar_ranges"],

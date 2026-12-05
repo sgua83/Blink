@@ -154,7 +154,7 @@ struct TaskConditionWords {
     cfn<TaskWord,address,SnapshotOperand> word;
     cfn<usize,address,u8,u64> constant;
     cfn<void,address,usize> append;
-    cfn<void,address,TaskSnapshotRow> finish;
+    cfn<void,address,NameBytes,address> finish;
 };
 extern "C" u32 materialize_task_conditions(address snapshots,address context,TaskConditionWords host) on cpu
     requires nonzero(host.word) requires nonzero(host.constant) requires nonzero(host.append)

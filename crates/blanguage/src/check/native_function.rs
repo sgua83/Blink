@@ -6,7 +6,280 @@ use std::{collections::{btree_map, btree_set}, ffi::c_void, ptr};
 use crate::{ir::dataflow::{self, Host as IrHost, Span as IrSpan}, names::Bytes};
 mod owned_cleanup;
 mod task_completion;
-mod task_callbacks;
+mod task_callbacks {
+    //! B generates callback inputs and selection writes through the native Builder.
+    use super::*;
+    use crate::check::application::TaskOutputSelection;
+    use std::{ffi::c_void, ptr};
+
+    #[repr(C)]
+    struct InputHost {
+        frame: unsafe extern "C" fn(*mut c_void) -> u32,
+        parameter: unsafe extern "C" fn(*mut c_void, usize),
+    }
+
+    #[repr(C)]
+    struct SelectionInputs {
+        packet: crate::ir::dataflow::Node,
+        registers: crate::ir::dataflow::Span,
+        result: crate::ir::dataflow::Node,
+        input_words: [Reg; 2],
+        output_words: [Reg; 2],
+    }
+
+    #[repr(C)]
+    struct SelectionLoad {
+        source: [Reg; 2],
+        original: Reg,
+        word: u32,
+        scalar: Scalar,
+        returned: u32,
+    }
+
+    #[repr(C)]
+    struct SelectionHost {
+        ir: crate::ir::dataflow::Host,
+        load: unsafe extern "C" fn(*mut c_void, SelectionLoad),
+    }
+
+    unsafe extern "C" {
+        #[link_name = "bootstrap.task_callbacks::callback_inputs"]
+        fn callback_inputs(frame: u32, count: usize, context: *mut c_void, host: InputHost) -> u32;
+        #[link_name = "bootstrap.task_callbacks::selection_inputs"]
+        fn selection_inputs(inputs: SelectionInputs, context: *mut c_void, host: SelectionHost);
+        #[link_name = "bootstrap.task_callbacks::selection_ready"]
+        fn selection_ready(
+            owners: usize,
+            base: u32,
+            stride: u32,
+            context: *mut c_void,
+            emit: unsafe extern "C" fn(*mut c_void, usize, u32),
+        );
+    }
+
+    struct CallbackInputs<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        arguments: &'a [(&'a str, Ty)],
+        span: Span,
+        inputs: Vec<Reg>,
+        abi: Vec<CallParameter>,
+        frame_inputs: usize,
+        error: Option<crate::ast::Diagnostic>,
+    }
+
+    unsafe extern "C" fn frame_input(context: *mut c_void) -> u32 {
+        let context = unsafe { &mut *context.cast::<CallbackInputs<'_, '_>>() };
+        context.builder.application = Some(application::Context::default());
+        match context.builder.application_frame(context.span) {
+            Ok(frame) => {
+                context.inputs.extend(frame.regs);
+                context.frame_inputs = context.inputs.len();
+                context.abi.push(CallParameter::value(frame.ty)
+                    .with_origin(Some(Arc::new(ParameterOrigin::Frame))));
+                0
+            }
+            Err(error) => {
+                context.error = Some(error);
+                1
+            }
+        }
+    }
+
+    unsafe extern "C" fn parameter_input(context: *mut c_void, index: usize) {
+        let context = unsafe { &mut *context.cast::<CallbackInputs<'_, '_>>() };
+        let ty = &context.arguments[index].1;
+        context.inputs.extend(ty.components.iter().map(|&(scalar, _)| context.builder.reg(scalar)));
+        context.abi.push(CallParameter::value(ty.clone()));
+    }
+
+    struct SelectionWriter<'a, 'b> {
+        builder: &'a mut Builder<'b>,
+        zero: Reg,
+        snapshot: BTreeMap<Reg, Reg>,
+        returned_regs: Vec<Reg>,
+    }
+
+    unsafe extern "C" fn selection_load(context: *mut c_void, input: SelectionLoad) {
+        let context = unsafe { &mut *context.cast::<SelectionWriter<'_, '_>>() };
+        let dst = context.builder.reg(input.scalar);
+        context.builder.emit(InstKind::LoadIndexed {
+            dst,
+            source: IndexedSource::Pointer {
+                address: input.source, index: context.zero, stride: 1, aliases: Vec::new(),
+            },
+            offset: context.zero,
+            word: input.word,
+        });
+        if input.returned != 0 {
+            context.returned_regs.push(dst);
+        } else {
+            context.snapshot.insert(input.original, dst);
+        }
+    }
+
+    struct ReadyOutput<'a, 'b, 'c> {
+        builder: &'a mut Builder<'b>,
+        item: &'a TaskOutputSelection<'c>,
+        selected: &'a [owned_presence::Presence],
+        output: [Reg; 2],
+        zero: Reg,
+    }
+
+    unsafe extern "C" fn ready_output(context: *mut c_void, owner: usize, word: u32) {
+        let context = unsafe { &mut *context.cast::<ReadyOutput<'_, '_, '_>>() };
+        let offset = context.item.owners[owner].0;
+        let ready = outputs::resource_guard(&context.item.guard.ty, offset, context.selected);
+        let value = context.builder.presence_register(&ready, None);
+        context.builder.emit(InstKind::StoreIndexed {
+            source: IndexedSource::Pointer {
+                address: context.output,
+                index: context.zero,
+                stride: 1,
+                aliases: Vec::new(),
+            },
+            offset: context.zero,
+            word,
+            value,
+        });
+    }
+
+    impl Builder<'_> {
+        pub(in crate::check::native_function) async fn task_callback(
+            &mut self,
+            name: String,
+            arguments: &[(&str, Ty)],
+            frame: bool,
+            span: Span,
+            emit: impl std::ops::AsyncFnOnce(&mut Builder<'_>, &[Reg]) -> Result<()>,
+        ) -> Result<String> {
+            let parameters: Arc<[Param]> = arguments.iter().map(|(name, ty)| Param {
+                name: (*name).into(),
+                ty: ty.syntax(),
+                access: Access::Value,
+                span,
+            }).collect::<Vec<_>>().into();
+            let lexical = LexicalScope::Values {
+                source: self.scope.source().clone(),
+                module: self.scope.module().into(),
+                imports: self.scope.imports().clone(),
+                bindings: self.scope.bindings().clone(),
+                span,
+                parameters: parameters.clone(),
+                source_definition: None,
+                source_context: Arc::new(SourceContext {
+                    instance: Some(Arc::from(name.as_str())),
+                    inlined_at: Box::default(),
+                    domain_path: Arc::from([]),
+                }),
+            };
+            let program = Arc::new(unsafe {
+                self.world.call(function_program(
+                    self.world,
+                    &name,
+                    parameters.iter().map(|parameter| std::future::ready(Ok(parameter))),
+                    (lexical.source(), lexical.module(), lexical.imports(), FunctionKind::Value),
+                    Target::Cpu,
+                    None,
+                    |_| {},
+                )).await
+            }?);
+            let (definition, context) = lexical.syntax_context(Some(&name));
+            let mut builder = Box::new(Builder::from_checked(
+                self.world, &lexical, &program, 0, definition, context, BindingUses::default(),
+            ));
+            builder.in_function = true;
+            let mut context = CallbackInputs {
+                builder: &mut builder,
+                arguments,
+                span,
+                inputs: Vec::new(),
+                abi: Vec::new(),
+                frame_inputs: 0,
+                error: None,
+            };
+            let host = InputHost { frame: frame_input, parameter: parameter_input };
+            unsafe {
+                callback_inputs(u32::from(frame), arguments.len(), ptr::from_mut(&mut context).cast(), host);
+            }
+            let CallbackInputs { inputs, abi, frame_inputs, error, .. } = context;
+            if let Some(error) = error {
+                return Err(error);
+            }
+            builder.functions = std::mem::take(&mut self.functions);
+            emit(&mut builder, &inputs[frame_inputs..]).await?;
+            let checked = unsafe {
+                self.world.call(finish_checked_function(
+                    builder, program.clone(), &name, span, None, None, abi, inputs, BTreeSet::new(),
+                    None, vec![None; parameters.len()],
+                )).await
+            }?;
+            self.functions = finish_declaration(self.world, &lexical, false, checked)?;
+            if frame {
+                let contract = &mut self.functions.units.get_mut(&name).unwrap().as_mut().unwrap().contract;
+                contract.frame = true;
+                contract.fallible = true;
+            }
+            Ok(name)
+        }
+
+        pub(in crate::check) async fn task_selection(
+            &mut self,
+            packet: &Value,
+            result: &Ty,
+            outputs: &[TaskOutputSelection<'_>],
+            span: Span,
+        ) -> Result<String> {
+            let name = format!("{}::@task_selection{}", self.scope.module(), self.functions.units.len());
+            let pointer = Ty::vector(Scalar::U32, 2);
+            unsafe {
+                self.world.call(self.task_callback(
+                    name, &[("input", pointer.clone()), ("output", pointer)], false, span,
+                    async |builder, registers| {
+                        let [a, b, c, d] = *registers else { unreachable!() };
+                        let (input, output) = ([a, b], [c, d]);
+                        let zero = builder.constant(Scalar::U32, 0).regs[0];
+                        let inputs = SelectionInputs {
+                            packet: crate::ir::dataflow::Node::ty(&packet.ty),
+                            registers: crate::ir::dataflow::Span::slice(&packet.regs),
+                            result: crate::ir::dataflow::Node::ty(result),
+                            input_words: input,
+                            output_words: output,
+                        };
+                        let mut context = SelectionWriter {
+                            builder, zero, snapshot: BTreeMap::new(), returned_regs: Vec::new(),
+                        };
+                        let host = SelectionHost { ir: crate::ir::dataflow::HOST, load: selection_load };
+                        selection_inputs(inputs, ptr::from_mut(&mut context).cast(), host);
+                        let SelectionWriter { snapshot, returned_regs, .. } = context;
+                        let returned = Value {
+                            ty: result.clone(),
+                            regs: returned_regs,
+                            proof: bounds::Proof::default(),
+                            uniform: false,
+                            literal: false,
+                            constant: None,
+                        };
+                        for item in outputs {
+                            let selected = builder.world.call(item.guard.guards(
+                                builder, Some(&returned), span, |operand| match operand {
+                                    bounds::Operand::Value(ValueIdentity::Register(reg)) => snapshot.get(&reg)
+                                        .map(|reg| bounds::Operand::Value(ValueIdentity::Register(*reg))),
+                                    _ => Some(operand),
+                                },
+                            )).await?;
+                            let mut context = ReadyOutput { builder, item, selected: &selected, output, zero };
+                            selection_ready(
+                                item.owners.len(), item.base, Scalar::Bool.size(),
+                                ptr::from_mut(&mut context).cast(), ready_output,
+                            );
+                        }
+                        Ok(())
+                    },
+                )).await
+            }
+        }
+    }
+}
 mod failure_lowering;
 mod model;
 pub(super) use model::{rebind_model,translate_returned,translate_in_place};

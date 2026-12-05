@@ -566,7 +566,7 @@ extern "C" u32 materialize_task_conditions(address snapshots,address context,Tas
             append_task_word(context,host.constant,host.append,word);
             index+=1u64;
         }
-        host.finish(context,row);
+        host.finish(context,row.name,row.type);
         current=next_task_snapshot(snapshots,address_of(cursor));
     }
     return 1;

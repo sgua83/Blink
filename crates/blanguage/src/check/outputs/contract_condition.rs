@@ -589,7 +589,7 @@ async fn path(
     builder: &mut Builder<'_>,
     definition: Contract<'_>,
     value: &OutputCondition,
-    inputs: &BTreeMap<String, Value>,
+    inputs: ConditionInputs<'_>,
     returned: Option<&Value>,
     span: Span,
 ) -> Result<Value> {
@@ -599,7 +599,7 @@ async fn path(
     struct Roots<'a> {
         world: &'a World,
         definition: ConditionScope<'a>,
-        inputs: &'a BTreeMap<String, Value>,
+        inputs: ConditionInputs<'a>,
     }
     unsafe extern "C" fn input(ctx: Address, name: Bytes, captured_length: u32) -> Address {
         let roots = unsafe { borrowed::<Roots<'_>>(ctx) };
@@ -787,7 +787,7 @@ impl Lowering<'_, '_> {
 
 pub(super) async fn lower(
     builder: &mut Builder<'_>, definition: Contract<'_>, condition: &OutputCondition,
-    inputs: &BTreeMap<String, Value>, returned: Option<&Value>, span: Span,
+    inputs: ConditionInputs<'_>, returned: Option<&Value>, span: Span,
 ) -> Result<Option<Value>> {
     let world = builder.world;
     let mut state = Lowering { builder, span, current: None, error: None };
