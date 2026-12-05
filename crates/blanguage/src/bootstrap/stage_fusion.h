@@ -84,8 +84,8 @@ enum VfRole:u32 { Value=0; Quotient=1; Remainder=2; };
 struct VfExpression { u32 kind; u32 operation; u64 first; u64 second; u64 third; u64 count; };
 struct VfOptional { u64 value; u32 present; };
 struct VfDivision { u64 instruction; u64 quotient; u64 remainder; u32 mask; };
-struct VfMemory { u64 value; u64 origin; u32 present; };
-struct VfReuse { address origin; VfReuseKind kind; VfRole role; u32 paired; };
+struct VfMemory { u64 value; address producer; u32 present; };
+struct VfReuse { address producer; VfReuseKind kind; VfRole role; u32 paired; };
 struct VfResultLocation { u64 index; u64 count; ResultRole role; };
 struct VfOriginHost {
     u64 stride;
@@ -106,13 +106,6 @@ struct VfReductionOrigins {
 };
 struct VfRows { usize data; u64 count; u64 capacity; };
 struct VfRegisters { VfRows aliases; VfRows locals; };
-struct VfMemoryHost {
-    usize stride;
-    usize origin_offset;
-    cfn<void,address,address> capture_origin;
-    cfn<void,address,address> copy_origin;
-    cfn<void,address> drop_origin;
-};
 struct VfHost {
     Host values;
     cfn<InstructionStorage,address> storage;
@@ -122,7 +115,6 @@ struct VfHost {
     cfn<void,address,VfDivisionChoice,u64,u64> rewrite_division;
     cfn<void,address,address,address,address,u64,u64,u64> pair;
     VfOriginHost origin;
-    VfMemoryHost memory;
 };
 // All pointers borrow this invocation's actual nodes or native owning containers.
 extern "C" u64 value_root(address values,u64 reg) on cpu;
@@ -141,7 +133,6 @@ extern "C" void value_block(address block,address output,address context,
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture)
 
-    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate);
 
 extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter writer,VfReductionOrigins origins) on cpu
@@ -150,7 +141,6 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
 
-    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input);

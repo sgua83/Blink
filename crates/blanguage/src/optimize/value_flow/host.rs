@@ -2,7 +2,7 @@
 use super::*;
 use super::super::{BlockSpan, InstructionStorage, instruction_span, instruction_storage};
 use crate::ir::{dataflow::{self, Span}, rewrite};
-use std::mem::{offset_of, size_of, MaybeUninit};
+use std::mem::{size_of, MaybeUninit};
 
 #[repr(C)]
 #[derive(Default)]
@@ -13,28 +13,13 @@ struct Rows { data: usize, count: usize, capacity: usize }
 struct Registers { aliases: Rows }
 
 #[repr(C)]
-struct MemoryEntry {
-    binding: usize,
-    index: Reg,
-    word: u32,
-    has_origin: u32,
-    value: Reg,
-}
-
-#[repr(C)]
-struct MemoryRow {
-    entry: MemoryEntry,
-    origin: MaybeUninit<OperationOrigin>,
-}
-
-#[repr(C)]
 #[derive(Default)]
 pub(super) struct Values {
     registers: Registers,
 }
 
 #[repr(C)]
-struct Reuse { origin: *const OperationOrigin, kind: ReuseKind, role: ResultRole, paired: u32 }
+struct Reuse { producer: *const Inst, kind: ReuseKind, role: ResultRole, paired: u32 }
 
 #[repr(C)]
 #[derive(Default)]
@@ -97,15 +82,6 @@ impl Drop for Reuses {
 enum DivisionChoice { Quotient = 1, Remainder, Both }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct MemoryHost {
-    stride: usize,
-    origin_offset: usize,
-    capture_origin: unsafe extern "C" fn(*mut MemoryRow, *const Inst),
-    copy_origin: unsafe extern "C" fn(*mut MemoryRow, *const MemoryRow),
-    drop_origin: unsafe extern "C" fn(*mut MemoryRow),
-}
-#[repr(C)]
 struct Host {
     values: dataflow::Host,
     storage: unsafe extern "C" fn(*mut Inst) -> InstructionStorage,
@@ -115,7 +91,6 @@ struct Host {
     rewrite_division: unsafe extern "C" fn(*mut IntegerDivisionResult, DivisionChoice, Reg, Reg),
     pair: unsafe extern "C" fn(*mut Inst, *const Inst, *const Inst, *const IntegerDivisor, Reg, Reg, Reg),
     origin: OriginHost,
-    memory: MemoryHost,
 }
 
 unsafe extern "C" {
@@ -189,7 +164,7 @@ unsafe extern "C" fn pair(retained: *mut Inst, quotient_from: *const Inst, remai
 unsafe extern "C" fn capture_origin(row: *mut OriginRow, result: Reg, instruction: *const Inst, reuse: Reuse) {
     let read = OperationOrigin::from_instruction(unsafe { &*instruction });
     let store = if matches!(reuse.kind, ReuseKind::IndexedStoreRead) {
-        MaybeUninit::new(unsafe { &*reuse.origin }.clone())
+        MaybeUninit::new(OperationOrigin::from_instruction(unsafe { &*reuse.producer }))
     } else {
         MaybeUninit::uninit()
     };
@@ -212,28 +187,7 @@ const ORIGIN_HOST: OriginHost = OriginHost {
 };
 
 
-unsafe extern "C" fn capture_memory_origin(target: *mut MemoryRow, source: *const Inst) {
-    let origin = OperationOrigin::from_instruction(unsafe { &*source });
-    unsafe { ptr::addr_of_mut!((*target).origin).write(MaybeUninit::new(origin)); }
-}
-
-unsafe extern "C" fn copy_memory_origin(target: *mut MemoryRow, source: *const MemoryRow) {
-    let origin = unsafe { (*source).origin.assume_init_ref() }.clone();
-    unsafe { ptr::addr_of_mut!((*target).origin).write(MaybeUninit::new(origin)); }
-}
-
-unsafe extern "C" fn drop_memory_origin(row: *mut MemoryRow) {
-    unsafe { (*row).origin.assume_init_drop(); }
-}
-
-const MEMORY_HOST: MemoryHost = MemoryHost {
-    stride: size_of::<MemoryRow>(),
-    origin_offset: offset_of!(MemoryRow, origin),
-    capture_origin: capture_memory_origin,
-    copy_origin: copy_memory_origin,
-    drop_origin: drop_memory_origin,
-};
 const HOST: Host = Host {
     values: dataflow::HOST, storage: instruction_storage, rewrite: rewrite::HOST, instruction_span, truncate,
-    rewrite_division, pair, origin: ORIGIN_HOST, memory: MEMORY_HOST,
+    rewrite_division, pair, origin: ORIGIN_HOST,
 };

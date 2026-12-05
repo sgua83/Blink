@@ -537,15 +537,13 @@ void vf_move_rows(address target,address source,VfRegMap map) on cpu {
     unsafe_position<VfRows>(origin)=vf_empty_rows();
 }
 
-VfRows vf_copy_rows(VfRows original) on cpu {
+VfRows vf_copy_rows(VfRows original,usize stride) on cpu {
     VfRows copy=vf_empty_rows();
-    vf_reserve(copy,original.count,size_of<LocalValue>());
-    u64 index=0u64;
-    while(index<original.count){
-        unsafe_position<LocalValue>(vf_row(copy,index))=unsafe_position<LocalValue>(vf_row(original,index));
-        index+=1u64;
+    if(original.count!=0u64){
+        vf_reserve(copy,original.count,stride);
+        RtlMoveMemory(unsafe_address(copy.data),unsafe_address(original.data),original.count*stride);
+        copy.count=original.count;
     }
-    copy.count=original.count;
     return copy;
 }
 
@@ -674,7 +672,8 @@ VfPath vf_snapshot(address values) on cpu {
 }
 
 
-struct VfMemoryEntry { u64 binding; u64 index; u32 word; u32 has_origin; u64 value; };
+// A producer borrows its retained instruction slot until this traversal releases the fact.
+struct VfMemoryEntry { u64 binding; u64 index; u32 word; u64 value; address producer; };
 
 struct VfValues { VfRegisters registers; VfRows memory; };
 
@@ -686,16 +685,16 @@ address vf_memory_rows(address values) on cpu {
     return address_of(unsafe_position<VfValues>(values).memory);
 }
 
-address vf_memory_row(VfRows rows,u64 index,u64 stride) on cpu {
-    return unsafe_address(rows.data+index*stride);
+address vf_memory_row(VfRows rows,u64 index) on cpu {
+    return unsafe_address(rows.data+index*size_of<VfMemoryEntry>());
 }
 
-u64 vf_memory_lower(VfRows rows,u64 binding,u64 index,u32 word,u64 stride) on cpu {
+u64 vf_memory_lower(VfRows rows,u64 binding,u64 index,u32 word) on cpu {
     u64 start=0u64;
     u64 end=rows.count;
     while(start<end){
         u64 middle=start+(end-start)/2u64;
-        VfMemoryEntry row=unsafe_position<VfMemoryEntry>(vf_memory_row(rows,middle,stride));
+        VfMemoryEntry row=unsafe_position<VfMemoryEntry>(vf_memory_row(rows,middle));
         bool before=row.binding<binding || (row.binding==binding &&
             (row.index<index || (row.index==index && row.word<word)));
         if(before){start=middle+1u64;}
@@ -704,120 +703,80 @@ u64 vf_memory_lower(VfRows rows,u64 binding,u64 index,u32 word,u64 stride) on cp
     return start;
 }
 
-void vf_clear_memory(address state,VfMemoryHost memory) on cpu
-    requires nonzero(memory.drop_origin) {
-    VfRows rows=unsafe_position<VfRows>(state);
-    u64 index=0u64;
-    while(index<rows.count){
-        address row=vf_memory_row(rows,index,memory.stride);
-        if(unsafe_position<VfMemoryEntry>(row).has_origin!=0){memory.drop_origin(row);}
-        index+=1u64;
-    }
-    unsafe_position<VfRows>(state).count=0u64;
+void vf_clear_memory(address values) on cpu {
+    unsafe_position<VfRows>(vf_memory_rows(values)).count=0u64;
 }
 
-void vf_release_memory(address state,VfMemoryHost memory) on cpu
- requires nonzero(memory.drop_origin) {
-    vf_clear_memory(state,memory);
-    vf_release(unsafe_position<VfRows>(state));
-}
-
-void vf_copy_memory(address target,address source,VfMemoryHost memory) on cpu
- requires nonzero(memory.copy_origin) {
-    VfRows original=unsafe_position<VfRows>(source);
-    VfRows rows=vf_empty_rows();
-    vf_reserve(rows,original.count,memory.stride);
-    u64 index=0u64;
-    while(index<original.count){
-        address src=vf_memory_row(original,index,memory.stride);
-        address dst=vf_memory_row(rows,index,memory.stride);
-        VfMemoryEntry entry=unsafe_position<VfMemoryEntry>(src);
-        unsafe_position<VfMemoryEntry>(dst)=entry;
-        if(entry.has_origin!=0){memory.copy_origin(dst,src);}
-        index+=1u64;
-    }
-    rows.count=original.count;
-    unsafe_position<VfRows>(target)=rows;
-}
-
-VfMemory vf_memory_get(address values,u64 binding,u64 index,u32 word,VfMemoryHost memory) on cpu {
+VfMemory vf_memory_get(address values,u64 binding,u64 index,u32 word) on cpu {
     VfRows rows=unsafe_position<VfRows>(vf_memory_rows(values));
-    u64 at=vf_memory_lower(rows,binding,index,word,memory.stride);
+    u64 at=vf_memory_lower(rows,binding,index,word);
     if(at<rows.count){
-        address element=vf_memory_row(rows,at,memory.stride);
+        address element=vf_memory_row(rows,at);
         VfMemoryEntry row=unsafe_position<VfMemoryEntry>(element);
         if(row.binding==binding && row.index==index && row.word==word){
-            u64 origin=row.has_origin!=0 ? address_bits(element)+memory.origin_offset : 0u64;
-            return VfMemory(row.value,origin,1);
+            return VfMemory(row.value,row.producer,1);
         }
     }
-    return VfMemory(0u64,0u64,0);
+    return VfMemory(0u64,address(),0);
 }
 
-void vf_memory_insert(address values,u64 binding,u64 index,u32 word,u64 value,address instruction,VfMemoryHost memory) on cpu
- requires nonzero(memory.capture_origin) {
+void vf_memory_insert(address values,u64 binding,u64 index,u32 word,u64 value,address producer) on cpu {
     address state=vf_memory_rows(values);
     VfRows rows=unsafe_position<VfRows>(state);
-    u64 at=vf_memory_lower(rows,binding,index,word,memory.stride);
-    vf_reserve(rows,rows.count+1u64,memory.stride);
+    u64 at=vf_memory_lower(rows,binding,index,word);
+    vf_reserve(rows,rows.count+1u64,size_of<VfMemoryEntry>());
     if(at<rows.count){
-        RtlMoveMemory(vf_memory_row(rows,at+1u64,memory.stride),vf_memory_row(rows,at,memory.stride),(rows.count-at)*memory.stride);
+        RtlMoveMemory(vf_memory_row(rows,at+1u64),vf_memory_row(rows,at),(rows.count-at)*size_of<VfMemoryEntry>());
     }
-    address dst=vf_memory_row(rows,at,memory.stride);
-    bool written=address_bits(instruction)!=0u64;
-    unsafe_position<VfMemoryEntry>(dst)=VfMemoryEntry(binding,index,word,u32(written),value);
-    if(written){memory.capture_origin(dst,instruction);}
+    address dst=vf_memory_row(rows,at);
+    unsafe_position<VfMemoryEntry>(dst)=VfMemoryEntry(binding,index,word,value,producer);
     rows.count+=1u64;
     unsafe_position<VfRows>(state)=rows;
 }
 
-void vf_memory_forget(address values,u64 binding,bool store,u64 index,u32 word,VfMemoryHost memory) on cpu
- requires nonzero(memory.drop_origin) {
+void vf_memory_forget(address values,u64 binding,bool store,u64 index,u32 word) on cpu {
     address state=vf_memory_rows(values);
     VfRows rows=unsafe_position<VfRows>(state);
-    u64 read=vf_memory_lower(rows,binding,0u64,0,memory.stride);
+    u64 read=vf_memory_lower(rows,binding,0u64,0);
     u64 write=read;
     // The contiguous binding range is the only range a write can invalidate.
     while(read<rows.count){
-        address old=vf_memory_row(rows,read,memory.stride);
+        address old=vf_memory_row(rows,read);
         VfMemoryEntry entry=unsafe_position<VfMemoryEntry>(old);
         if(entry.binding!=binding){break;}
         if(store && entry.index==index && entry.word!=word){
-            if(write!=read){RtlMoveMemory(vf_memory_row(rows,write,memory.stride),old,memory.stride);}
+            if(write!=read){RtlMoveMemory(vf_memory_row(rows,write),old,size_of<VfMemoryEntry>());}
             write+=1u64;
-        }else if(entry.has_origin!=0){memory.drop_origin(old);}
+        }
         read+=1u64;
     }
     if(write!=read){
         if(read<rows.count){
-            RtlMoveMemory(vf_memory_row(rows,write,memory.stride),vf_memory_row(rows,read,memory.stride),(rows.count-read)*memory.stride);
+            RtlMoveMemory(vf_memory_row(rows,write),vf_memory_row(rows,read),(rows.count-read)*size_of<VfMemoryEntry>());
         }
         unsafe_position<VfRows>(state).count=rows.count-(read-write);
     }
 }
 
-void vf_forget_alias(View alias,address values,bool memory,VfHost host) on cpu
- requires nonzero(host.memory.drop_origin) {
+void vf_forget_alias(View alias,address values,bool memory) on cpu {
     if(alias.tag==ALIAS_LOCAL){vf_remove_range(vf_registers(values),alias.a,alias.a+alias.b);}
-    else if(memory){vf_memory_forget(values,alias.a,false,0u64,0,host.memory);}
+    else if(memory){vf_memory_forget(values,alias.a,false,0u64,0);}
 }
-void vf_forget_indexed(View indexed,address values,bool memory,VfHost host) on cpu
-    requires nonzero(host.values.inspect)
- requires nonzero(host.memory.drop_origin) {
+void vf_forget_indexed(View indexed,address values,bool memory,Host ir) on cpu
+    requires nonzero(ir.inspect) {
     if(indexed.tag==INDEXED_DATA && memory){
-        vf_memory_forget(values,indexed.a,false,0u64,0,host.memory);
+        vf_memory_forget(values,indexed.a,false,0u64,0);
     }else if(indexed.tag==INDEXED_POINTER){
         usize index=0u64;
         while(index<indexed.second.count){
-            View alias=host.values.inspect(Node(span_item_at(indexed.second,index),N_MEMORY_ALIAS));
-            vf_forget_alias(alias,values,memory,host);
+            View alias=ir.inspect(Node(span_item_at(indexed.second,index),N_MEMORY_ALIAS));
+            vf_forget_alias(alias,values,memory);
             index+=1u64;
         }
     }
 }
 void vf_forget_call(Node source,address values,VfHost host) on cpu
-    requires nonzero(host.values.inspect)
- requires nonzero(host.memory.drop_origin) {
+    requires nonzero(host.values.inspect) {
     Host ir=host.values;
     View call=ir.inspect(source);
     usize index=0u64;
@@ -828,8 +787,8 @@ void vf_forget_call(Node source,address values,VfHost host) on cpu
             View storage=ir.inspect(reference.left);
             if(storage.tag==STORAGE_INDEXED){
                 View indexed=ir.inspect(storage.left);
-                if(indexed.tag==INDEXED_POINTER){vf_forget_indexed(indexed,values,true,host);}
-                else{vf_clear_memory(vf_memory_rows(values),host.memory);}
+                if(indexed.tag==INDEXED_POINTER){vf_forget_indexed(indexed,values,true,ir);}
+                else{vf_clear_memory(values);}
             }else{
                 vf_remove_range(vf_registers(values),storage.a,storage.a+storage.b);
             }
@@ -839,7 +798,7 @@ void vf_forget_call(Node source,address values,VfHost host) on cpu
     index=0u64;
     while(index<call.second.count){
         View effect=ir.inspect(Node(span_item_at(call.second,index),N_MEMORY_EFFECT));
-        if(accessed(effect.a,1)){vf_forget_alias(ir.inspect(effect.left),values,true,host);}
+        if(accessed(effect.a,1)){vf_forget_alias(ir.inspect(effect.left),values,true);}
         index+=1u64;
     }
 }
@@ -853,15 +812,14 @@ void vf_merge(inout VfPath left,VfPath right) on cpu {
     }
 }
 
-bool vf_resume(address values,inout VfFlow flow,VfFlow step,VfHost host,bool keep_exits) on cpu
- requires nonzero(host.memory.drop_origin) {
+bool vf_resume(address values,inout VfFlow flow,VfFlow step,bool keep_exits) on cpu {
     if(keep_exits){vf_merge(flow.exits,step.exits);}
     else{vf_release(step.exits.rows);}
     address local=vf_rows_at(vf_registers(values),VfRegMap::Locals);
     bool continuing=step.next.reached!=0;
     vf_release(unsafe_position<VfRows>(local));
     unsafe_position<VfRows>(local)=step.next.rows;
-    vf_clear_memory(vf_memory_rows(values),host.memory);
+    vf_clear_memory(values);
     return continuing;
 }
 
@@ -869,14 +827,12 @@ VfValues vf_empty_values() on cpu {
     return VfValues(VfRegisters(vf_empty_rows(),vf_empty_rows()),vf_empty_rows());
 }
 
-VfValues vf_fork_values(address values,VfHost host) on cpu
- requires nonzero(host.memory.copy_origin) {
+VfValues vf_fork_values(address values) on cpu {
     VfRegisters original=unsafe_position<VfRegisters>(vf_registers(values));
-    VfRows aliases=vf_copy_rows(original.aliases);
-    VfRows locals=vf_copy_rows(original.locals);
-    VfValues child=VfValues(VfRegisters(aliases,locals),vf_empty_rows());
-    vf_copy_memory(vf_memory_rows(address_of(child)),vf_memory_rows(values),host.memory);
-    return child;
+    VfRows aliases=vf_copy_rows(original.aliases,size_of<LocalValue>());
+    VfRows locals=vf_copy_rows(original.locals,size_of<LocalValue>());
+    VfRows memory=vf_copy_rows(unsafe_position<VfRows>(vf_memory_rows(values)),size_of<VfMemoryEntry>());
+    return VfValues(VfRegisters(aliases,locals),memory);
 }
 
 VfValues vf_take_values(address values) on cpu {
@@ -885,10 +841,9 @@ VfValues vf_take_values(address values) on cpu {
     return child;
 }
 
-void vf_release_values(address values,VfHost host) on cpu
- requires nonzero(host.memory.drop_origin) {
+void vf_release_values(address values) on cpu {
     vf_release_registers(vf_registers(values));
-    vf_release_memory(vf_memory_rows(values),host.memory);
+    vf_release(unsafe_position<VfRows>(vf_memory_rows(values)));
 }
 
 struct VfExpressions { VfRows entries; VfRows arguments; VfRows buckets; };
@@ -1314,9 +1269,7 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
     requires nonzero(host.values.inspect) requires nonzero(host.storage)
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
-    requires nonzero(host.origin.capture)
-
-    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin) {
+    requires nonzero(host.origin.capture) {
     address register_state=vf_registers(values);
     u32 kind=node.tag;
     address none=address();
@@ -1384,10 +1337,10 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
     if(kind==OP_RAISE || kind==OP_BREAK_VALUE || kind==OP_CONTINUE_VALUE){return VfAction::Stop;}
     if(kind==OP_ATOMIC){
         if(host.values.inspect(node.right).tag!=0){
-            vf_forget_indexed(host.values.inspect(node.left),values,false,host);
+            vf_forget_indexed(host.values.inspect(node.left),values,false,host.values);
         }
-        vf_clear_memory(vf_memory_rows(values),host.memory);
-    } else if(kind==OP_APPEND || kind==OP_TILE_BARRIER){vf_clear_memory(vf_memory_rows(values),host.memory);}
+        vf_clear_memory(values);
+    } else if(kind==OP_APPEND || kind==OP_TILE_BARRIER){vf_clear_memory(values);}
     else if(kind==OP_LOAD_LOCAL){
         VfOptional old=vf_get(register_state,VfRegMap::Locals,node.b);
         if(old.present!=0){
@@ -1398,21 +1351,22 @@ VfAction value_instruction(View node,address instruction,address retained_at,add
         vf_put(register_state,VfRegMap::Locals,node.b,node.a);
     } else if(kind==OP_STORE_LOCAL){vf_put(register_state,VfRegMap::Locals,node.a,node.b);}
     else if(kind==OP_STORE_LOCAL_INDEXED){vf_remove_range(register_state,node.a,node.a+node.b);}
-    else if(kind==OP_STORE_INDEXED){vf_forget_indexed(host.values.inspect(node.left),values,true,host);}
+    else if(kind==OP_STORE_INDEXED){vf_forget_indexed(host.values.inspect(node.left),values,true,host.values);}
     else if(kind==OP_LOAD){
-        VfMemory old=vf_memory_get(values,node.b,node.c,u32(node.d),host.memory);
+        VfMemory old=vf_memory_get(values,node.b,node.c,u32(node.d));
         if(old.present!=0){
             vf_put(register_state,VfRegMap::Aliases,node.a,old.value);
             VfReuseKind reuse;
-            if(old.origin!=0u64){reuse=VfReuseKind::IndexedStoreRead;}
+            if(old.producer!=address()){reuse=VfReuseKind::IndexedStoreRead;}
             else {reuse=VfReuseKind::IndexedRead;}
-            vf_note_origin(context,old.value,instruction,VfReuse(unsafe_address(old.origin),reuse,VfRole::Value,0),host);
+            vf_note_origin(context,old.value,instruction,VfReuse(old.producer,reuse,VfRole::Value,0),host);
             return VfAction::Discard;
         }
-        vf_memory_insert(values,node.b,node.c,u32(node.d),node.a,none,host.memory);
+        vf_memory_insert(values,node.b,node.c,u32(node.d),node.a,none);
     } else if(kind==OP_STORE){
-        vf_memory_forget(values,node.a,true,node.b,u32(node.c),host.memory);
-        vf_memory_insert(values,node.a,node.b,u32(node.c),node.d,instruction,host.memory);
+        vf_memory_forget(values,node.a,true,node.b,u32(node.c));
+        // Retained instructions stay at this prefix slot through all descendant consumers.
+        vf_memory_insert(values,node.a,node.b,u32(node.c),node.d,retained_at);
     } else if(kind==OP_INVOKE){vf_forget_call(node.left,values,host);}
     return VfAction::Keep;
 }
@@ -1421,8 +1375,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
 
 
     requires nonzero(host.rewrite.inspect) requires nonzero(host.rewrite_division) requires nonzero(host.pair)
-    requires nonzero(host.origin.capture) requires nonzero(host.memory.capture_origin)
-    requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin) {
+    requires nonzero(host.origin.capture) {
     address values=value_frame_values(frame);
     address register_state=vf_registers(values);
     Span code=unsafe_position<ValueFrame>(frame).code;
@@ -1443,7 +1396,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
         return ValueChild(host.storage(instruction).first_code,vf_take_values(values),false);
     }
     if(kind==OP_BRANCH){
-        VfValues yes=vf_fork_values(values,host);
+        VfValues yes=vf_fork_values(values);
         unsafe_position<ValueFrame>(frame).join.else_values=vf_take_values(values);
         unsafe_position<ValueFrame>(frame).pending=ValuePending::BranchThen;
         return ValueChild(host.storage(instruction).first_code,yes,false);
@@ -1452,7 +1405,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
         visit_local_writes(node.first,host.values,register_state,c_function(vf_remove_local));
         visit_local_writes(node.second,host.values,register_state,c_function(vf_remove_local));
         unsafe_position<ValueFrame>(frame).join.flow.next=vf_snapshot(register_state);
-        vf_clear_memory(vf_memory_rows(values),host.memory);
+        vf_clear_memory(values);
         unsafe_position<ValueFrame>(frame).pending=ValuePending::LoopTest;
         return ValueChild(host.storage(instruction).first_code,vf_take_values(values),true);
     }
@@ -1466,8 +1419,7 @@ ValueChild value_frame_step(address frame,address expressions,address context,Sp
 
 ValueChild value_frame_join(address frame,address descendant,VfFlow child,address expressions,VfHost host,
     bool keep_exits) on cpu
-    requires nonzero(host.values.inspect) requires nonzero(host.storage)
-    requires nonzero(host.memory.drop_origin) {
+    requires nonzero(host.values.inspect) requires nonzero(host.storage) {
     address values=value_frame_values(frame);
     address registers=vf_registers(values);
     address child_values=value_frame_values(descendant);
@@ -1482,7 +1434,7 @@ ValueChild value_frame_join(address frame,address descendant,VfFlow child,addres
         result.exits=vf_no_path();
     } else if(pending==ValuePending::BranchThen){
         vf_move_rows(registers,child_registers,VfRegMap::Aliases);
-        vf_release_values(child_values,host);
+        vf_release_values(child_values);
         unsafe_position<ValueFrame>(frame).join.flow=child;
         VfValues next=unsafe_position<ValueFrame>(frame).join.else_values;
         unsafe_position<ValueFrame>(frame).join.else_values=vf_empty_values();
@@ -1517,8 +1469,8 @@ ValueChild value_frame_join(address frame,address descendant,VfFlow child,addres
         vf_rewind_expressions(expressions,unsafe_position<ValueFrame>(frame).join.mark);
         vf_move_rows(registers,child_registers,VfRegMap::Aliases);
     }
-    bool continuing=vf_resume(values,unsafe_position<ValueFrame>(frame).flow,result,host,keep_exits);
-    vf_release_values(child_values,host);
+    bool continuing=vf_resume(values,unsafe_position<ValueFrame>(frame).flow,result,keep_exits);
+    vf_release_values(child_values);
     value_frame_keep(frame,continuing ? VfAction::Keep : VfAction::Stop);
     return value_no_child();
 }
@@ -1529,8 +1481,6 @@ void vf_walk_values(address block,address values,address expressions,address con
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture)
-
-    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
     ValueChild root=ValueChild(block,vf_take_values(values),keep_expressions);
     VfRows frames=value_frame_push(vf_empty_rows(),0u64,root,expressions,host);
@@ -1564,8 +1514,6 @@ extern "C" void value_block(address block,address output,address context,
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture)
-
-    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate) {
     VfExpressions expressions=VfExpressions(vf_empty_rows(),vf_empty_rows(),vf_empty_rows());
     address table=address_of(expressions);
@@ -1575,7 +1523,7 @@ extern "C" void value_block(address block,address output,address context,
     vf_release_expressions(table);
     unsafe_position<VfRows>(output)=values.registers.aliases;
     values.registers.aliases=vf_empty_rows();
-    vf_release_values(state,host);
+    vf_release_values(state);
 }
 
 address vf_reduction_part(address blocks,u64 part) on cpu {
@@ -1591,8 +1539,6 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     requires nonzero(host.rewrite.inspect)
     requires nonzero(host.rewrite_division) requires nonzero(host.pair)
     requires nonzero(host.origin.capture) requires nonzero(host.origin.discard)
-
-    requires nonzero(host.memory.capture_origin) requires nonzero(host.memory.drop_origin) requires nonzero(host.memory.copy_origin)
     requires nonzero(host.instruction_span) requires nonzero(host.truncate)
     requires nonzero(writer.collect) requires nonzero(writer.attach)
     requires nonzero(origins.accept) requires nonzero(origins.finish_input) {
@@ -1605,7 +1551,7 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
     address entry_block=vf_reduction_part(input.parts,0u64);
     vf_walk_values(entry_block,state,table,book,input.registers,host,true);
     VfRows seed=unsafe_position<VfRegisters>(vf_registers(state)).aliases;
-    VfRegisters aliases=VfRegisters(vf_copy_rows(seed),vf_empty_rows());
+    VfRegisters aliases=VfRegisters(vf_copy_rows(seed,size_of<LocalValue>()),vf_empty_rows());
     address merged=address_of(aliases);
     u64 last=3u64;
     while(last!=0u64 && host.instruction_span(vf_reduction_part(input.parts,last)).count==0u64){last-=1u64;}
@@ -1614,15 +1560,15 @@ extern "C" void value_reduction(VfReduction input,VfHost host,VfOriginWriter wri
         address block=vf_reduction_part(input.parts,part);
         if(host.instruction_span(block).count!=0u64){
             bool final_part=part==last;
-            VfValues working=final_part ? vf_take_values(state) : vf_fork_values(state,host);
+            VfValues working=final_part ? vf_take_values(state) : vf_fork_values(state);
             address active=address_of(working);
             vf_walk_values(block,active,table,book,input.registers,host,final_part);
             vf_merge_aliases(merged,vf_registers(active));
-            vf_release_values(active,host);
+            vf_release_values(active);
         }
         part+=1u64;
     }
-    vf_release_values(state,host);
+    vf_release_values(state);
     vf_release_expressions(table);
     if(pending.facts.count!=0u64){
         vf_order_origins(book,host.origin.stride);
