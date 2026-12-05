@@ -21,11 +21,8 @@ path = "../blanguage/src/main.rs"
 blink-plugin = { path = "../blink-plugin", optional = true }
 blanguage = { path = "../blanguage", default-features = false }
 
-[build-dependencies]
-blanguage = { path = "../blanguage", optional = true }
-
 [features]
 default = ["compiler"]
-compiler = ["dep:blanguage", "blanguage/compiler", "gpu-library"]
+compiler = ["blanguage/compiler", "gpu-library"]
 gpu-library = ["dep:blink-plugin"]
 installed = ["blanguage/installed"]
