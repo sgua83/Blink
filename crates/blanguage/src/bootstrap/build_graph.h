@@ -55,6 +55,7 @@ struct GraphPreparation {
     CaptureSource capture;
     cfn<PreparedPath,address,u64,bool> prepare;
     cfn<bool,address,u64> header;
+    u32 device;
 };
 
 // Preparation owns destination registration and assigns the final capture indices.

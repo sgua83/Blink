@@ -42,7 +42,7 @@ struct WorkHost {
  cfn<void,address,u32> system_error;
 };
 
-extern "C" address create_build_queue(u64 jobs) on cpu;
+extern "C" address create_build_queue(u64 jobs,u32 device) on cpu;
 extern "C" void release_build_queue(address queue) on cpu;
 extern "C" void set_build_node(address queue,u64 index,BuildNode node) on cpu;
 extern "C" bool reserve_build_edges(address queue,u64 required) on cpu;

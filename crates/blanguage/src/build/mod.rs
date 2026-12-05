@@ -1562,6 +1562,7 @@ struct GraphPreparation {
     capture: CaptureSource,
     prepare: unsafe extern "C" fn(*mut c_void, usize, bool) -> PreparedPath,
     header: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+    device: u32,
 }
 
 struct GraphCapture<'graph, 'source> {
@@ -1769,6 +1770,7 @@ impl Compiler {
                     key: capture_key, provider: capture_provider_name, capture: capture_unit,
                 },
                 prepare: prepare_graph_unit, header: prepare_graph_header,
+                device: u32::from(self.graph_device().is_some()),
             }) };
             check_graph(&plan, &capture)?;
             capture.error?;

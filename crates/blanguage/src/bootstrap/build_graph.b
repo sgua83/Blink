@@ -307,13 +307,13 @@ void release_allocation(handle heap,address data) on cpu {
     if (data!=address()) { HeapFree(heap,0,data); }
 }
 
-GraphStorage allocate_storage(u64 units,u64 jobs,handle heap) on cpu {
+GraphStorage allocate_storage(u64 units,u64 jobs,handle heap,u32 device) on cpu {
     u64 captures=units*size_of<GraphRange>();
     u64 contracts=captures+units*8u64;
     u64 interfaces=contracts+units*8u64;
     let memory=HeapAlloc(heap,0,interfaces+units*8u64);
     if (memory==address()) { return GraphStorage(address(),address(),address(),address(),address()); }
-    let queue=create_build_queue(jobs);
+    let queue=create_build_queue(jobs,device);
     if (queue==address()) {
         HeapFree(heap,0,memory);
         return GraphStorage(address(),address(),address(),address(),address());
@@ -570,7 +570,7 @@ bool write_schedule(GraphInput input,GraphStorage output,Scratch work,Providers 
     return true;
 }
 
-GraphPlan plan(GraphSource source) on cpu
+GraphPlan plan(GraphSource source,u32 device) on cpu
     requires nonzero(source.row) requires nonzero(source.edge) {
     u64 edge_count=0u64;
     u64 modules=0u64;
@@ -583,7 +583,7 @@ GraphPlan plan(GraphSource source) on cpu
     }
     handle heap=GetProcessHeap();
     u64 jobs=source.count+modules;
-    GraphStorage output=allocate_storage(source.count,jobs,heap);
+    GraphStorage output=allocate_storage(source.count,jobs,heap,device);
     if (output.providers==address()) { return failure(ERROR_NOT_ENOUGH_MEMORY,0u64); }
 
     u64 stride=source.count*8u64;
@@ -670,7 +670,7 @@ extern "C" GraphPlan prepare_graph(GraphSource source,GraphPreparation host) on 
     requires nonzero(source.row) requires nonzero(source.edge)
     requires nonzero(host.capture.key) requires nonzero(host.capture.provider) requires nonzero(host.capture.capture)
     requires nonzero(host.prepare) requires nonzero(host.header) {
-    GraphPlan graph=plan(source);
+    GraphPlan graph=plan(source,host.device);
     if (graph.status!=0u64) { return graph; }
     PreparationStatus problem=prepare_units(source.count,host);
     if (problem.kind==0u64) {
